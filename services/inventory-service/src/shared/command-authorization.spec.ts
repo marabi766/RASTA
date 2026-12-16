@@ -34,6 +34,7 @@ import type { WarehouseRepository, WarehouseRow } from '../warehouse/warehouse.r
 import { WarehouseService } from '../warehouse/warehouse.service';
 import { CommandRunner } from './command-runner';
 import {
+  CREATE_SHIPMENT_ENDPOINT,
   DELIVER_SHIPMENT_ENDPOINT,
   DISPATCH_SHIPMENT_ENDPOINT,
   ShipmentController,
@@ -232,6 +233,7 @@ function shipmentFixture(
     originWarehouseId: 'WHS_1',
     orderReference: null,
     legCount: 1,
+    commandKeyHash: commandKeyHash(CREATE_SHIPMENT_ENDPOINT, headers['idempotency-key']),
     createdBy: 'other-operator',
     createdAt,
     dispatchedAt: endedAt,
@@ -417,9 +419,11 @@ describe('shipment creation authority before idempotency', () => {
   const dto = {
     originWarehouseId,
     consigneeOrganizationId: OTHER,
-    legs: [{ carrierName: 'Sample carrier' }],
+    orderReference: 'ORD_00000000000000000000000001',
+    legs: [{ carrierName: 'باربری اول' }, { carrierName: 'باربری دوم', carrierReference: 'REF-2' }],
   };
   const id = 'SHP_00000000000000000000000001';
+  const otherId = 'SHP_00000000000000000000000002';
 
   function shipmentProbe(key: (typeof keys)[number], roles = [OPERATOR]) {
     const p = keyProbe(key, roles, dto, id);
@@ -427,12 +431,48 @@ describe('shipment creation authority before idempotency', () => {
     p.tx.$queryRaw.mockResolvedValue([{ held: 1 }]);
     p.tx.$queryRawUnsafe.mockResolvedValue([{ now: new Date('2026-03-02T00:00:00Z') }]);
     const find = jest.fn().mockResolvedValue(origin);
-    const findVisible = jest.fn().mockResolvedValue({ id, organizationId: ORG });
+    const legs = dto.legs.map((leg, index) => ({
+      id: `leg-${index + 1}`,
+      sequence: index + 1,
+      carrierName: leg.carrierName,
+      carrierReference: leg.carrierReference ?? null,
+    }));
+    const row: ShipmentRow = {
+      ...shipmentFixture(id, ORG, OTHER, true).shipmentRow,
+      originWarehouseId,
+      createdBy: USER,
+      orderReference: dto.orderReference,
+      legCount: legs.length,
+    };
+    const original: ShipmentRow = {
+      ...row,
+      status: 'CREATED',
+      version: 1,
+      dispatchedAt: null,
+      deliveredAt: null,
+      updatedAt: createdAt,
+    };
+    const receipt = toShipmentView(original, legs);
+    const retained = { ...p.stored, responseBody: receipt };
+    p.read.mockResolvedValue(retained);
+    const event = {
+      organizationId: ORG,
+      shipmentId: id,
+      recordedBy: USER,
+      commandKeyHash: row.commandKeyHash,
+      type: 'CREATED',
+      shipmentVersion: 1,
+      recordedAt: createdAt,
+      occurredAt: createdAt,
+    };
+    p.tracking.mockResolvedValue(event);
+    const findVisible = jest.fn().mockResolvedValue(row);
+    const legsOf = jest.fn().mockResolvedValue(new Map([[id, legs]]));
     const insert = jest.fn();
     const unused = {} as never;
     const controller = new ShipmentController(
       new ShipmentService(
-        { findVisible, insert } as unknown as ShipmentRepository,
+        { findVisible, insert, legsOf } as unknown as ShipmentRepository,
         { find } as unknown as WarehouseRepository,
         p.access,
         unused,
@@ -442,7 +482,21 @@ describe('shipment creation authority before idempotency', () => {
       p.store,
     );
     const invoke = () => runWithContext(p.context, () => controller.create(dto, headers));
-    return { ...p, invoke, find, findVisible, insert, release };
+    return {
+      ...p,
+      invoke,
+      find,
+      findVisible,
+      insert,
+      release,
+      legsOf,
+      legs,
+      row,
+      original,
+      receipt,
+      retained,
+      event,
+    };
   }
 
   describe.each([
@@ -474,11 +528,140 @@ describe('shipment creation authority before idempotency', () => {
     expect(p.find.mock.invocationCallOrder[0]).toBeLessThan(p.create.mock.invocationCallOrder[0]!);
   });
 
-  it('replays a visible shipment for an owned origin without inserting again', async () => {
+  it.each(['CREATED', 'DISPATCHED', 'DELIVERED'])(
+    'replays only the original receipt while %s',
+    async (status) => {
+      const p = shipmentProbe('retained');
+      if (status === 'CREATED') p.findVisible.mockResolvedValue(p.original);
+      if (status === 'DISPATCHED') {
+        p.findVisible.mockResolvedValue({
+          ...p.row,
+          status,
+          version: 2,
+          deliveredAt: null,
+          updatedAt: endedAt,
+        });
+      }
+      await expect(p.invoke()).resolves.toStrictEqual(p.receipt);
+      expect(p.find.mock.invocationCallOrder[0]).toBeLessThan(p.read.mock.invocationCallOrder[0]!);
+      expect(p.find.mock.invocationCallOrder[1]).toBeGreaterThan(
+        p.read.mock.invocationCallOrder[0]!,
+      );
+      expect(p.tracking).toHaveBeenCalledWith({
+        where: { organizationId: ORG, commandKeyHash: p.row.commandKeyHash },
+      });
+      expect(p.insert).not.toHaveBeenCalled();
+      expect(p.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses a revoked operator after reading the key', async () => {
+    const roles = [OPERATOR];
+    const p = shipmentProbe('retained', roles);
+    p.read.mockImplementationOnce(async () => {
+      roles.pop();
+      return p.retained;
+    });
+    await expect(p.invoke()).rejects.toMatchObject({ status: 403, code: 'INSUFFICIENT_ROLE' });
+    expect(p.tracking).not.toHaveBeenCalled();
+  });
+
+  it('refuses lost origin access before looking up the retained command', async () => {
     const p = shipmentProbe('retained');
-    await expect(p.invoke()).resolves.toEqual({ id });
-    expect(p.find.mock.invocationCallOrder[0]).toBeLessThan(p.read.mock.invocationCallOrder[0]!);
-    expect(p.insert).not.toHaveBeenCalled();
+    p.find.mockResolvedValueOnce(origin).mockResolvedValue(null);
+    await expect(p.invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+    expect(p.tracking).not.toHaveBeenCalled();
+  });
+
+  it('rejects a shipment visible only as consignee', async () => {
+    const p = shipmentProbe('retained');
+    p.findVisible.mockResolvedValue({
+      ...p.row,
+      organizationId: OTHER,
+      consigneeOrganizationId: ORG,
+    });
+    await expect(p.invoke()).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(p.legsOf).not.toHaveBeenCalled();
+  });
+
+  it('never follows a swapped receipt id to another visible shipment', async () => {
+    const p = shipmentProbe('retained');
+    p.read.mockResolvedValue({ ...p.retained, responseBody: { ...p.receipt, id: otherId } });
+    p.findVisible.mockResolvedValue({ ...p.row, id: otherId });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.findVisible).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { privateNote: 'hidden' },
+    { organizationId: OTHER },
+    { version: 3 },
+    { updatedAt: deliveredAt.toISOString() },
+    { dispatchedAt: endedAt.toISOString() },
+    { consigneeOrganizationId: ORG },
+    { orderReference: null },
+  ])('refuses an altered public receipt %j', async (patch) => {
+    const p = shipmentProbe('retained');
+    p.read.mockResolvedValue({ ...p.retained, responseBody: { ...p.receipt, ...patch } });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+
+  it('refuses a live delivery view or internal leg fields in place of a creation receipt', async () => {
+    const p = shipmentProbe('retained');
+    p.read.mockResolvedValueOnce({ ...p.retained, responseBody: toShipmentView(p.row, p.legs) });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    p.read.mockResolvedValue({ ...p.retained, responseBody: { ...p.receipt, legs: p.legs } });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+
+  it.each([
+    null,
+    { shipmentId: otherId },
+    { organizationId: OTHER },
+    { commandKeyHash: 'unrelated' },
+    { recordedBy: 'other-operator' },
+    { type: 'DISPATCHED' },
+    { shipmentVersion: 2 },
+    { occurredAt: endedAt },
+    { recordedAt: endedAt },
+  ])('requires the original tracking event despite a plausible receipt %j', async (patch) => {
+    const p = shipmentProbe('retained');
+    p.tracking.mockResolvedValue(patch && { ...p.event, ...patch });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.legsOf).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { createdBy: 'other-operator' },
+    { commandKeyHash: 'unrelated' },
+    { legCount: 1 },
+    { originWarehouseId: 'WHS_00000000000000000000000002' },
+    { consigneeOrganizationId: ORG },
+    { orderReference: null },
+    { createdAt: endedAt },
+  ])('checks persisted creation facts even when the receipt agrees %j', async (patch) => {
+    const p = shipmentProbe('retained');
+    p.findVisible.mockResolvedValue({ ...p.row, ...patch });
+    const responseBody = toShipmentView({ ...p.original, ...patch }, p.legs);
+    p.read.mockResolvedValue({ ...p.retained, responseBody });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+
+  it.each([{ carrierName: 'جایگزین' }, { carrierReference: 'other' }, { sequence: 2 }])(
+    'matches ordered legs against the submitted route even if the cached route also changed %j',
+    async (patch) => {
+      const p = shipmentProbe('retained');
+      const legs = p.legs.map((leg, index) => (index === 0 ? { ...leg, ...patch } : leg));
+      p.legsOf.mockResolvedValue(new Map([[id, legs]]));
+      p.read.mockResolvedValue({ ...p.retained, responseBody: toShipmentView(p.original, legs) });
+      await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    },
+  );
+
+  it('rejects an incomplete route after delivery', async () => {
+    const p = shipmentProbe('retained');
+    p.legsOf.mockResolvedValue(new Map([[id, p.legs.slice(1)]]));
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
   });
 
   it('still checks shipment visibility before returning a retained result', async () => {

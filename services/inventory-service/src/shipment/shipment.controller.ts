@@ -105,7 +105,7 @@ export class ShipmentController {
       dto,
       201,
       (fence) => this.shipments.create(dto, { fence, keyHash }),
-      (stored) => this.shipments.assertVisible(stored.id),
+      (stored) => this.shipments.assertCreateReplay(dto, keyHash, stored),
     );
     return result;
   }

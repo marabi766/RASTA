@@ -17,7 +17,7 @@ import {
   type ShipmentView,
   type TrackingView,
 } from './dto';
-import { ShipmentRepository, type ShipmentRow } from './shipment.repository';
+import { ShipmentRepository, type ShipmentLegRow, type ShipmentRow } from './shipment.repository';
 import { SHIPMENT_VERSION_OF, canMove } from './shipment.state-machine';
 import { toShipmentView, toTrackingView } from './views';
 
@@ -134,6 +134,66 @@ export class ShipmentService {
     });
   }
 
+  /** Resolve the creation by the tenant's command, independently of the cached shipment id. */
+  async assertCreateReplay(
+    dto: CreateShipmentDto,
+    keyHash: string,
+    stored: unknown,
+  ): Promise<void> {
+    const { organizationId, userId } = this.access.assertOperator();
+    await this.requireOrigin(organizationId, dto.originWarehouseId);
+    const parsed = shipmentViewSchema.safeParse(stored);
+    requireEvidence(parsed.success && parsed.data.status === 'CREATED');
+    const version = SHIPMENT_VERSION_OF.CREATED;
+    const event = await this.prisma.client.trackingEvent.findFirst({
+      where: { organizationId, commandKeyHash: keyHash },
+    });
+    requireEvidence(
+      event &&
+        event.organizationId === organizationId &&
+        event.commandKeyHash === keyHash &&
+        event.type === 'CREATED' &&
+        event.shipmentVersion === version &&
+        event.recordedBy === userId &&
+        event.shipmentId === parsed.data.id,
+    );
+    const row = await this.owned(organizationId, event.shipmentId);
+    requireEvidence(
+      row.commandKeyHash === keyHash &&
+        row.createdBy === userId &&
+        row.originWarehouseId === dto.originWarehouseId &&
+        row.consigneeOrganizationId === dto.consigneeOrganizationId &&
+        row.orderReference === (dto.orderReference ?? null) &&
+        row.legCount === dto.legs.length &&
+        event.occurredAt.getTime() === row.createdAt.getTime() &&
+        event.recordedAt.getTime() === row.createdAt.getTime(),
+    );
+    const legs = await this.replayLegs(row);
+    requireEvidence(
+      legs.every((leg, index) => {
+        const submitted = dto.legs[index];
+        return (
+          submitted &&
+          leg.carrierName === submitted.carrierName &&
+          leg.carrierReference === (submitted.carrierReference ?? null)
+        );
+      }),
+    );
+    // Later moves change the live timestamps and status, never the original public receipt.
+    const receipt = toShipmentView(
+      {
+        ...row,
+        status: 'CREATED',
+        version,
+        dispatchedAt: null,
+        deliveredAt: null,
+        updatedAt: row.createdAt,
+      },
+      legs,
+    );
+    requireEvidence(isDeepStrictEqual(stored, receipt));
+  }
+
   // -- dispatch and deliver -----------------------------------------------------------------
 
   /** Check origin authority before key access. State and version belong to the locked move. */
@@ -181,23 +241,8 @@ export class ShipmentService {
     );
 
     // Delivery can follow the retained dispatch. The route and dispatch time never change.
-    requireEvidence(
-      (row.status === to || canMove(to, row.status)) &&
-        row.version === SHIPMENT_VERSION_OF[row.status] &&
-        row.dispatchedAt &&
-        row.dispatchedAt >= row.createdAt &&
-        (row.status === 'DELIVERED'
-          ? row.deliveredAt && row.deliveredAt >= row.dispatchedAt
-          : row.deliveredAt === null) &&
-        row.updatedAt.getTime() === (row.deliveredAt ?? row.dispatchedAt).getTime(),
-    );
-    const legs = (await this.shipments.legsOf([row])).get(id);
-    requireEvidence(
-      legs &&
-        legs.length > 0 &&
-        legs.length === row.legCount &&
-        legs.every((leg, index) => leg.sequence === index + 1),
-    );
+    requireEvidence(row.status === to || canMove(to, row.status));
+    const legs = await this.replayLegs(row);
     const receipt = toShipmentView(
       { ...row, status: to, version, updatedAt: at, deliveredAt: to === 'DELIVERED' ? at : null },
       legs,
@@ -352,9 +397,31 @@ export class ShipmentService {
     return pageOf(rows, query.limit, (row) => toShipmentView(row, legs.get(row.id) ?? []));
   }
 
-  /** Whether the caller may still see this shipment (the replay of a command). */
-  async assertVisible(id: string): Promise<void> {
-    await this.visible(id);
+  private async replayLegs(row: ShipmentRow): Promise<ShipmentLegRow[]> {
+    requireEvidence(
+      row.version === SHIPMENT_VERSION_OF[row.status] &&
+        row.updatedAt.getTime() ===
+          (row.deliveredAt ?? row.dispatchedAt ?? row.createdAt).getTime(),
+    );
+    if (row.status === 'CREATED') {
+      requireEvidence(row.dispatchedAt === null && row.deliveredAt === null);
+    } else {
+      requireEvidence(
+        row.dispatchedAt &&
+          row.dispatchedAt >= row.createdAt &&
+          (row.status === 'DELIVERED'
+            ? row.deliveredAt && row.deliveredAt >= row.dispatchedAt
+            : row.deliveredAt === null),
+      );
+    }
+    const legs = (await this.shipments.legsOf([row])).get(row.id);
+    requireEvidence(
+      legs &&
+        legs.length > 0 &&
+        legs.length === row.legCount &&
+        legs.every((leg, index) => leg.sequence === index + 1),
+    );
+    return legs;
   }
 
   private async visible(id: string): Promise<ShipmentRow> {
