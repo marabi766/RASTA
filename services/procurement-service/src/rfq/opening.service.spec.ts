@@ -3,6 +3,7 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { generateSealingKeyPair } from '@rasta/sealing';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
+import { EventPublisher } from '../events/publisher';
 import { QUOTATION_SEALING } from '../quotation/sealing';
 import { idempotentRequest, type ClaimFence, type IdempotentRequest } from '../shared/idempotency';
 import { EnvKekProvider } from './key-provider';
@@ -24,6 +25,16 @@ beforeAll(async () => {
   pair = await generateSealingKeyPair();
 }, 60000);
 
+const closedAt = new Date('2031-02-01T11:00:00.000Z');
+const openingTime = new Date('2031-02-01T12:00:00.000Z');
+const later = new Date('2031-02-01T13:00:00.000Z');
+
+interface Fact {
+  eventName: string;
+  eventVersion: number;
+  payload: { tenantId: string; actor: { id: string }; payload: Record<string, unknown> };
+}
+
 function fixture(forge = false) {
   const env = {
     RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
@@ -38,6 +49,9 @@ function fixture(forge = false) {
     id,
     organizationId,
     status: 'CLOSED',
+    closedAt,
+    updatedAt: closedAt,
+    cancelledAt: null as Date | null,
     version: 2,
     keyId,
     kekId: wrapped.kekId,
@@ -86,23 +100,35 @@ function fixture(forge = false) {
   const local = [{ ...link, rfqId: id, organizationId, receivedAt }];
   const fetchChain = jest.fn().mockResolvedValue(audit);
   const read = jest.fn().mockResolvedValue([{ organizationId, roles }]);
-  const enqueue = jest.fn();
+  const events: Fact[] = [];
+  const publisher = new EventPublisher(env);
+  const enqueue = jest.spyOn(publisher, 'enqueue');
   const tx = {
+    $queryRawUnsafe: jest.fn(async () => [{ allocated: events.length + 1 }]),
+    outboxMessage: {
+      create: jest.fn(async ({ data }: { data: Fact }) => events.push(data)),
+      findMany: jest.fn(async ({ where }: { where: { eventName: string } }) =>
+        events.filter((fact) => fact.eventName === where.eventName),
+      ),
+    },
     $queryRaw: jest.fn(),
     quotation: { findMany: jest.fn().mockResolvedValue([row]) },
     quotationReceipt: { findMany: jest.fn().mockResolvedValue(local) },
   };
   const lockRfq = jest.fn().mockResolvedValue(rfq);
-  const moveRfq = jest
-    .fn()
-    .mockImplementation(() =>
-      Object.assign(rfq, { status: 'EVALUATING', version: rfq.version + 1 }),
-    );
+  const moveRfq = jest.fn().mockImplementation(() =>
+    Object.assign(rfq, {
+      status: 'EVALUATING',
+      updatedAt: openingTime,
+      version: rfq.version + 1,
+    }),
+  );
   const repository = { findRfq: jest.fn().mockResolvedValue(rfq), lockRfq, moveRfq };
   const prisma = {
     client: tx,
     transaction: async (work: (t: typeof tx) => Promise<unknown>) => work(tx),
   };
+  const targets = new Map<string, string>();
   const saved = new Map<string, OpeningResult>();
   const execute = async (
     _endpoint: string,
@@ -110,10 +136,16 @@ function fixture(forge = false) {
     _body: unknown,
     _status: number,
     work: (fence: ClaimFence<OpeningResult>) => Promise<OpeningResult>,
-    guard: { project: (stored: unknown) => Promise<OpeningResult> },
+    guard: { project: (stored: unknown, target?: string) => Promise<OpeningResult> },
   ): Promise<{ result: OpeningResult }> => {
-    if (saved.has(key)) return { result: await guard.project(saved.get(key)) };
-    const result = await work({ hold: jest.fn(), complete: async (_tx, value) => value });
+    if (saved.has(key)) return { result: await guard.project(saved.get(key), targets.get(key)) };
+    const result = await work({
+      hold: jest.fn(),
+      complete: async (_tx, value, target) => {
+        if (target) targets.set(key, target);
+        return value;
+      },
+    });
     saved.set(key, result);
     return { result };
   };
@@ -125,8 +157,8 @@ function fixture(forge = false) {
       { read },
       { fetchChain },
       keys,
-      { now: jest.fn().mockResolvedValue(receivedAt) },
-      { enqueue },
+      { now: jest.fn().mockResolvedValue(openingTime) },
+      publisher,
       { execute },
       env,
     ] as unknown as ConstructorParameters<typeof RfqOpeningService>),
@@ -136,6 +168,7 @@ function fixture(forge = false) {
     proposal?: OpeningProposal,
     overrides: Partial<RequestContext> = {},
     key = proposal ? 'confirm-key' : 'propose-key',
+    expectedVersion = 2,
   ): Promise<OpeningResult> =>
     runWithContext(
       {
@@ -155,7 +188,7 @@ function fixture(forge = false) {
       () =>
         service.open(
           id,
-          { expectedVersion: 2, ...(proposal ? { proposal } : {}) },
+          { expectedVersion, ...(proposal ? { proposal } : {}) },
           idempotentRequest({ 'idempotency-key': key }),
         ),
     );
@@ -176,6 +209,8 @@ function fixture(forge = false) {
     local,
     audit,
     saved,
+    events,
+    targets,
   };
 }
 
@@ -200,6 +235,167 @@ describe('RFQ opening', () => {
       expect(f.unwrap).not.toHaveBeenCalled();
     },
   );
+  it('rejects syntactically valid but unverifiable digests on either retry', async () => {
+    const f = fixture();
+    const proposal = await f.propose();
+    await f.call(second, proposal);
+    const forged = {
+      ...proposal,
+      digest: proposal.digest.replace(/.$/, (c) => (c === '0' ? '1' : '0')),
+    };
+    f.saved.set('propose-key', forged);
+    await expect(f.propose()).rejects.toMatchObject({ status: 500 });
+    await expect(f.call(second, forged)).rejects.toMatchObject({ status: 500 });
+    expect(f.unwrap).toHaveBeenCalledTimes(1);
+    expect(f.enqueue).toHaveBeenCalledTimes(2);
+  });
+
+  it('requires a committed proposal even for a valid signed proposal retry', async () => {
+    const f = fixture();
+    await f.propose();
+    f.events.pop();
+    await expect(f.propose()).rejects.toMatchObject({ status: 500 });
+    expect(f.enqueue).toHaveBeenCalledTimes(1);
+    expect(f.unwrap).not.toHaveBeenCalled();
+  });
+
+  it('requires the command and its proposal to agree on the closed version', async () => {
+    const f = fixture();
+    const proposal = await f.propose();
+    const opened = await f.call(second, proposal);
+    f.saved.set('confirm-key', { ...opened, version: 4 });
+    await expect(f.call(second, proposal, {}, 'confirm-key', 3)).rejects.toMatchObject({
+      status: 500,
+    });
+    expect(f.moveRfq).toHaveBeenCalledTimes(1);
+    expect(f.enqueue).toHaveBeenCalledTimes(2);
+  });
+
+  it('binds proposal retries to the identity, key and frozen snapshot', async () => {
+    const f = fixture();
+    const proposal = await f.propose();
+    for (const changes of [{ issuer: 'another' }, { subject: 'another' }])
+      await expect(f.call(first, undefined, changes)).rejects.toMatchObject({ status: 500 });
+    const other = await f.call(first, undefined, {}, 'other-key');
+    f.saved.set('propose-key', other);
+    await expect(f.propose()).rejects.toMatchObject({ status: 500 });
+    f.saved.set('propose-key', proposal);
+    f.rfq.wrapTag.fill(0);
+    await expect(f.propose()).rejects.toMatchObject({ status: 500 });
+    expect(f.unwrap).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['CLOSED', 2],
+    ['CANCELLED', 3],
+    ['EVALUATING', 4],
+    ['EVALUATED', 3],
+    ['CANCELLED', 6],
+  ] as const)(
+    'rejects opening against %s v%i even with an opening event',
+    async (status, version) => {
+      const f = fixture();
+      const proposal = await f.propose();
+      await f.call(second, proposal);
+      Object.assign(f.rfq, {
+        status,
+        version,
+        updatedAt: status === 'CLOSED' ? closedAt : later,
+        cancelledAt: status === 'CANCELLED' ? later : null,
+      });
+      await expect(f.call(second, proposal)).rejects.toMatchObject({ status: 500 });
+      if (version === 2 || (status === 'CANCELLED' && version === 3))
+        expect(await f.propose()).toEqual(proposal);
+      expect(f.moveRfq).toHaveBeenCalledTimes(1);
+      expect(f.enqueue).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([
+    ['EVALUATED', 4],
+    ['AWARDED', 5],
+    ['CANCELLED', 4],
+    ['CANCELLED', 5],
+  ] as const)('preserves historical receipts after %s v%i', async (status, version) => {
+    const f = fixture();
+    const proposal = await f.propose();
+    const opened = await f.call(second, proposal);
+    f.targets.clear(); // Completions before the salt binding.
+    Object.assign(f.rfq, {
+      status,
+      version,
+      updatedAt: later,
+      cancelledAt: status === 'CANCELLED' ? later : null,
+    });
+    expect(await f.propose()).toEqual(proposal);
+    expect(await f.call(second, proposal)).toEqual(opened);
+    expect(f.unwrap).toHaveBeenCalledTimes(1);
+    expect(f.moveRfq).toHaveBeenCalledTimes(1);
+    expect(f.enqueue).toHaveBeenCalledTimes(2);
+    expect(f.tx.outboxMessage.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId,
+          aggregateId: id,
+          eventName: 'QUOTATIONS_OPENED',
+        }),
+      }),
+    );
+  });
+
+  it.each([
+    'missing',
+    'duplicate',
+    'eventVersion',
+    'tenant',
+    'actor',
+    'proposedBy',
+    'actorId',
+    'quotationCount',
+    'rfqVersion',
+    'proposal',
+  ])('refuses inconsistent opening evidence (%s)', async (field) => {
+    const f = fixture();
+    const proposal = await f.propose();
+    await f.call(second, proposal);
+    const event = f.events[1]!;
+    switch (field) {
+      case 'missing':
+        f.events.pop();
+        break;
+      case 'duplicate':
+        f.events.push(event);
+        break;
+      case 'eventVersion':
+        event.eventVersion++;
+        break;
+      case 'tenant':
+        event.payload.tenantId = supplier;
+        break;
+      case 'actor':
+        event.payload.actor.id = first;
+        break;
+      case 'proposal':
+        f.events[0]!.payload.actor.id = second;
+        break;
+      default:
+        event.payload.payload[field] =
+          field === 'actorId' ? first : field === 'proposedBy' ? second : 9;
+    }
+    await expect(f.call(second, proposal)).rejects.toMatchObject({ status: 500 });
+    expect(f.unwrap).toHaveBeenCalledTimes(1);
+    expect(f.enqueue).toHaveBeenCalledTimes(2);
+  });
+
+  it('binds confirmation retries to the actual second actor and rechecks separation', async () => {
+    const f = fixture();
+    const proposal = await f.propose();
+    await f.call(second, proposal);
+    await expect(f.call('USR_THIRD', proposal)).rejects.toMatchObject({ status: 500 });
+    await expect(f.call(first, proposal)).rejects.toMatchObject({ status: 403 });
+    expect(f.moveRfq).toHaveBeenCalledTimes(1);
+  });
+
   it('replays each step under fresh authorization, verifies once and never returns the offer', async () => {
     const f = fixture();
     const proposal = await f.propose();

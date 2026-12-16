@@ -19,6 +19,7 @@ import { DatabaseClock } from '../shared/clock';
 import { IdempotencyStore, type IdempotentRequest, type ClaimFence } from '../shared/idempotency';
 import { ENV, RFQ_KEY_PROVIDER } from '../tokens';
 import type { RfqKeyProvider } from './key-provider';
+import { assertOpeningEvidence, closedAtProposal, invalidOpeningResult } from './opening-replay';
 import { OpeningMemberships } from './opening-memberships.client';
 import {
   OPEN_ENDPOINT,
@@ -91,7 +92,7 @@ export class RfqOpeningService {
     const actor = currentActor({ requirePlatformUserId: true });
     if (!context.organizationId) throw RastaError.notFound('Rfq', id);
     const rfq = await this.repository.findRfq(id);
-    if (!rfq) throw RastaError.notFound('Rfq', id);
+    if (!rfq || rfq.id !== id) throw RastaError.notFound('Rfq', id);
     assertOwnedBy(rfq, { organizationId: context.organizationId }, 'Rfq');
     try {
       if (context.roles.some((role) => ['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'].includes(role)))
@@ -107,19 +108,50 @@ export class RfqOpeningService {
         dto.proposal ? 200 : 202,
         (fence) => this.execute(rfq, dto, actor, fence),
         {
-          project: async (stored) => {
+          project: async (stored, targetId) => {
             const checked = (dto.proposal ? openedSchema : openingProposalSchema).safeParse(stored);
             if (
               !checked.success ||
-              checked.data.version !== dto.expectedVersion + (dto.proposal ? 1 : 0) ||
-              ('proposedBy' in checked.data && checked.data.proposedBy !== actor.userId)
+              checked.data.version !== dto.expectedVersion + (dto.proposal ? 1 : 0)
             )
-              throw RastaError.internal('Invalid stored opening result');
+              invalidOpeningResult();
             if (checked.data.rfqId !== id) throw RastaError.notFound('Rfq', id);
             const current = await this.repository.findRfq(id);
-            if (!current) throw RastaError.notFound('Rfq', id);
+            if (!current || current.id !== id) throw RastaError.notFound('Rfq', id);
             assertOwnedBy(current, caller, 'Rfq');
-            await this.authorize(current, actor);
+            const rows = await this.authorize(current, actor);
+            const proposal = 'proposedBy' in checked.data ? checked.data : dto.proposal;
+            // Older completions have no independent salt binding. Always verify the signed
+            // proposal and both committed actors, even when the binding matches.
+            if (
+              !proposal ||
+              proposal.version !== dto.expectedVersion ||
+              (targetId !== undefined && targetId !== proposal.salt)
+            )
+              invalidOpeningResult();
+            const closed = closedAtProposal(current, proposal, !!dto.proposal);
+            const audit = await this.receipts(closed);
+            if (!this.validProposal(closed, proposal, openingSnapshot(closed, rows, audit)))
+              invalidOpeningResult();
+            if (dto.proposal) {
+              await this.requireConfirmer(current, proposal, actor, rows);
+            } else if (
+              proposal.proposedBy !== actor.userId ||
+              proposal.issuerHash !== hash(proposal.salt, actor.issuer) ||
+              proposal.subjectHash !== hash(proposal.salt, actor.subject)
+            )
+              invalidOpeningResult();
+            await assertOpeningEvidence(
+              this.prisma.client,
+              current,
+              proposal,
+              dto.proposal
+                ? {
+                    actorId: actor.userId,
+                    quotationCount: rows.filter((row) => row.status === 'SUBMITTED').length,
+                  }
+                : undefined,
+            );
             return checked.data;
           },
         },
@@ -168,6 +200,14 @@ export class RfqOpeningService {
     return rows;
   }
 
+  private receipts(rfq: Rfq): ReturnType<typeof checkReceipts> {
+    return checkReceipts(rfq, {
+      access: this.access,
+      evidence: this.evidence,
+      quotationReceipt: this.prisma.client.quotationReceipt,
+    });
+  }
+
   private async execute(
     rfq: Rfq,
     dto: OpenQuotations,
@@ -178,19 +218,12 @@ export class RfqOpeningService {
     const { proposal, expectedVersion } = dto;
     assertClosed(rfq, expectedVersion);
     const rows = await this.authorize(rfq, actor);
-    const audit = await checkReceipts(rfq, {
-      access: this.access,
-      evidence: this.evidence,
-      quotationReceipt: this.prisma.client.quotationReceipt,
-    });
+    const audit = await this.receipts(rfq);
     const snapshot = openingSnapshot(rfq, rows, audit);
     if (proposal) {
-      this.verifyProposal(rfq, proposal, snapshot, actor);
-      await this.live(
-        proposal.proposedBy,
-        organizationId,
-        new Set(rows.map((row) => row.supplierOrganizationId)),
-      );
+      if (!this.validProposal(rfq, proposal, snapshot))
+        throw RastaError.forbidden('Invalid opening proposal');
+      await this.requireConfirmer(rfq, proposal, actor, rows);
     }
     return this.prisma.transaction(
       async (tx) => {
@@ -207,7 +240,7 @@ export class RfqOpeningService {
         if (!proposal) {
           const result = this.propose(locked, actor, snapshot, now);
           await this.audit(tx, locked, now, { outcome: 'PROPOSED' });
-          return fence.complete(tx, result);
+          return fence.complete(tx, result, result.salt);
         }
         verifyEnvelopes(this.keys, locked, current, audit);
         const moved = await this.repository.moveRfq(tx, locked, 'EVALUATING', { updatedAt: now });
@@ -226,7 +259,11 @@ export class RfqOpeningService {
             quotationCount: current.filter((row) => row.status === 'SUBMITTED').length,
           },
         });
-        return fence.complete(tx, { rfqId: id, status: 'EVALUATING', version: moved.version });
+        return fence.complete(
+          tx,
+          { rfqId: id, status: 'EVALUATING', version: moved.version },
+          proposal.salt,
+        );
       },
       { timeoutMs: this.env.PROCUREMENT_RFQ_OPEN_TIMEOUT_MS },
     );
@@ -254,17 +291,24 @@ export class RfqOpeningService {
     }
   }
 
-  private verifyProposal(rfq: Rfq, p: OpeningProposal, snapshot: string, actor: Actor): void {
-    if (
-      p.rfqId !== rfq.id ||
-      p.version !== rfq.version ||
-      !this.keys.matchesRequestDigest(
+  private validProposal(rfq: Rfq, p: OpeningProposal, snapshot: string): boolean {
+    return (
+      p.rfqId === rfq.id &&
+      p.version === rfq.version &&
+      this.keys.matchesRequestDigest(
         p.digest,
         { organizationId: rfq.organizationId, userId: p.proposedBy },
         proofData(p, snapshot),
       )
-    )
-      throw RastaError.forbidden('Invalid opening proposal');
+    );
+  }
+
+  private async requireConfirmer(
+    rfq: Rfq,
+    p: OpeningProposal,
+    actor: Actor,
+    rows: Quotation[],
+  ): Promise<void> {
     const { salt } = p;
     if (
       compareActors(
@@ -277,6 +321,11 @@ export class RfqOpeningService {
       ) !== 'DISTINCT'
     )
       throw RastaError.forbidden('Opening requires two distinct people');
+    await this.live(
+      p.proposedBy,
+      rfq.organizationId,
+      new Set(rows.map((row) => row.supplierOrganizationId)),
+    );
   }
 
   private audit(
