@@ -17,7 +17,8 @@ import {
 } from '@/lib/order-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { actingOrganizationId, tenantCredential } from './session-organization';
+import { OVERSIGHT_ROLE, SUPER_ROLE } from './roles-guard';
+import { sessionAuthority, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { renderableDate } from './instant';
 import type { WebSession } from './session';
@@ -117,20 +118,22 @@ const returnOrderSchema = orderSchema.extend({
 });
 export type ReturnOrder = z.infer<typeof returnOrderSchema>;
 
-function matchesRequestedOrder(session: WebSession, orderId: string): (order: Order) => boolean {
-  const organizationId = actingOrganizationId(session);
-  return (order) =>
-    order.id === orderId &&
-    (order.buyerOrganizationId === organizationId ||
-      order.supplierOrganizationId === organizationId);
+function isOrderParty(order: Order, organizationId: string): boolean {
+  return (
+    order.buyerOrganizationId === organizationId || order.supplierOrganizationId === organizationId
+  );
 }
 
 export function fetchReturnOrder(
   session: WebSession,
   orderId: string,
 ): Promise<ReadResult<ReturnOrder>> {
-  const schema = returnOrderSchema.refine(matchesRequestedOrder(session, orderId));
-  return read(session, `/v1/orders/${encodeURIComponent(orderId)}`, schema);
+  return read(
+    session,
+    `/v1/orders/${encodeURIComponent(orderId)}`,
+    returnOrderSchema,
+    (order, organizationId) => order.id === orderId && isOrderParty(order, organizationId),
+  );
 }
 export type OrderLine = z.infer<typeof orderLineSchema>;
 
@@ -154,7 +157,12 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
+  visible: (data: z.infer<S>, organizationId: string, roles: readonly string[]) => boolean,
 ): Promise<ReadResult<z.infer<S>>> {
+  const authority = sessionAuthority(session);
+  if (!authority?.organizationId || authority.roles.includes(OVERSIGHT_ROLE)) {
+    return { kind: 'FORBIDDEN' };
+  }
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -163,14 +171,14 @@ async function read<S extends z.ZodTypeAny>(
     });
 
     const parsed = schema.safeParse(response.data);
-    if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
+    if (!parsed.success || !visible(parsed.data, authority.organizationId, authority.roles)) {
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
     if (error instanceof GatewayRequestError) {
       if (error.status === 403) return { kind: 'FORBIDDEN' };
-      // marketplace-service answers 404, not 403, for an order the caller is
-      // not a party to — refusing by name would confirm the order exists. The
-      // screen must render it as absent for the same reason.
+      // Preserve marketplace's 404 for orders outside the caller's visibility.
       if (error.status === 404) return { kind: 'NOT_FOUND' };
       return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
     }
@@ -182,25 +190,37 @@ export function fetchOrders(
   session: WebSession,
   query: OrderListQuery,
 ): Promise<ReadResult<OrderPage>> {
-  const organizationId = actingOrganizationId(session);
   const { role } = query;
   const search = new URLSearchParams({ role, limit: String(ORDERS_PER_PAGE) });
   if (query.status) search.set('status', query.status);
   if (query.cursor) search.set('cursor', query.cursor);
   // A single out-of-scope row also invalidates the gateway's cursor.
-  const schema = orderPageSchema.refine(({ items }) =>
-    items.every(
-      (order) =>
-        (role === 'BUYER' && order.buyerOrganizationId === organizationId) ||
-        (role === 'SUPPLIER' && order.supplierOrganizationId === organizationId),
-    ),
+  return read(
+    session,
+    `/v1/orders?${search.toString()}`,
+    orderPageSchema,
+    ({ items }, organizationId) =>
+      items.every(
+        (order) =>
+          (role === 'BUYER' && order.buyerOrganizationId === organizationId) ||
+          (role === 'SUPPLIER' && order.supplierOrganizationId === organizationId),
+      ),
   );
-  return read(session, `/v1/orders?${search.toString()}`, schema);
 }
 
+// Mirrors marketplace's assertOrderVisible for detail only. The service
+// separately checks the buyer's subtree when a reviewer decides a dispute.
+const PLATFORM_ROLES = [SUPER_ROLE, 'UNION_ADMIN'] as const;
+
 export function fetchOrder(session: WebSession, orderId: string): Promise<ReadResult<Order>> {
-  const schema = orderSchema.refine(matchesRequestedOrder(session, orderId));
-  return read(session, `/v1/orders/${encodeURIComponent(orderId)}`, schema);
+  return read(
+    session,
+    `/v1/orders/${encodeURIComponent(orderId)}`,
+    orderSchema,
+    (order, organizationId, roles) =>
+      order.id === orderId &&
+      (isOrderParty(order, organizationId) || PLATFORM_ROLES.some((role) => roles.includes(role))),
+  );
 }
 
 // ---------------------------------------------------------------------------

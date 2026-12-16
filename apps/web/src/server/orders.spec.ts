@@ -209,6 +209,109 @@ describe('binding order reads to the selected organization', () => {
     supplierOrganizationId: ORDER.buyerOrganizationId,
   };
 
+  describe('platform detail access', () => {
+    const disputed = {
+      ...foreign,
+      status: 'DISPUTED',
+      openDisputeId: 'DSP_1',
+      availableActions: ['RESOLVE_DISPUTE'],
+    };
+    const memberships = {
+      org_ids: ['ORG_UNION', 'ORG_OTHER'],
+      org_roles: ['ORG_UNION:UNION_ADMIN', 'ORG_OTHER:ORGANIZATION_ADMIN'],
+    };
+    const reviewer: WebSession = {
+      ...SESSION,
+      organizationId: 'ORG_UNION',
+      accessToken: actingAccessToken('ORG_OTHER', [], memberships),
+    };
+
+    it('uses the pinned union for detail only and loses access on switching away', async () => {
+      const { impl, seen } = answering(disputed);
+      const switched = { ...reviewer, organizationId: 'ORG_OTHER' };
+      await withFetch(impl, async () => {
+        const detail = await fetchOrder(reviewer, ORDER.id);
+        expect(detail).toMatchObject({
+          kind: 'OK',
+          data: { id: ORDER.id, openDisputeId: 'DSP_1', availableActions: ['RESOLVE_DISPUTE'] },
+        });
+        expect(JSON.stringify(detail)).not.toMatch(/economic|placedBy/);
+        expect(await fetchOrder(switched, ORDER.id)).toStrictEqual(malformed);
+        expect(await fetchOrder(reviewer, 'ORD_2')).toStrictEqual(malformed);
+        expect(await fetchReturnOrder(reviewer, ORDER.id)).toStrictEqual(malformed);
+      });
+      expect(seen.map((call) => call.headers['x-organization-id'])).toEqual([
+        'ORG_UNION',
+        'ORG_OTHER',
+        'ORG_UNION',
+        'ORG_UNION',
+      ]);
+    });
+
+    it('cannot borrow reviewer access from the token default after refresh', async () => {
+      const outsider = {
+        ...reviewer,
+        organizationId: 'ORG_OTHER',
+        accessToken: actingAccessToken('ORG_UNION', [], memberships),
+      };
+      const { impl } = answering(disputed);
+      expect(await withFetch(impl, () => fetchOrder(outsider, ORDER.id))).toStrictEqual(malformed);
+    });
+
+    it.each([null, 'ORG_REMOVED'])(
+      'refuses an unavailable pin (%s) before dispatch',
+      async (organizationId) => {
+        const { impl, seen } = answering(disputed);
+        const session = { ...reviewer, organizationId };
+        expect(await withFetch(impl, () => fetchOrder(session, ORDER.id))).toEqual({
+          kind: 'FORBIDDEN',
+        });
+        expect(seen).toHaveLength(0);
+      },
+    );
+
+    it('respects global system detail visibility without inventing actions', async () => {
+      const admin = {
+        ...SESSION,
+        accessToken: actingAccessToken('ORG_BUYER', ['OPERATOR'], {
+          realm_access: { roles: ['SYSTEM_ADMIN'] },
+        }),
+      };
+      const { impl } = answering({ ...foreign, availableActions: [] });
+      expect(await withFetch(impl, () => fetchOrder(admin, ORDER.id))).toMatchObject({
+        kind: 'OK',
+        data: { id: ORDER.id, availableActions: [] },
+      });
+    });
+
+    it.each(['UNION_ADMIN', 'SYSTEM_ADMIN'])('denies AUDITOR mixed with %s', async (role) => {
+      const auditor = {
+        ...SESSION,
+        accessToken: actingAccessToken('ORG_BUYER', [role, 'AUDITOR']),
+      };
+      const { impl, seen } = answering(disputed);
+      await withFetch(impl, async () => {
+        expect(await fetchOrder(auditor, ORDER.id)).toEqual({ kind: 'FORBIDDEN' });
+        expect(await fetchReturnOrder(auditor, ORDER.id)).toEqual({ kind: 'FORBIDDEN' });
+        expect(await fetchOrders(auditor, { role: 'BUYER' })).toEqual({ kind: 'FORBIDDEN' });
+      });
+      expect(seen).toHaveLength(0);
+    });
+
+    it.each(['BUYER', 'SUPPLIER'] as const)('keeps %s lists party-only', async (role) => {
+      const { impl } = answering({ items: [disputed], nextCursor: 'private-cursor' });
+      expect(await withFetch(impl, () => fetchOrders(reviewer, { role }))).toStrictEqual(malformed);
+    });
+
+    it.each([
+      [403, 'FORBIDDEN'],
+      [404, 'NOT_FOUND'],
+    ] as const)('honours a service %i for a reviewer', async (status, kind) => {
+      const { impl } = answering(disputed, status);
+      expect(await withFetch(impl, () => fetchOrder(reviewer, ORDER.id))).toEqual({ kind });
+    });
+  });
+
   describe.each([fetchOrder, fetchReturnOrder])('%p', (readOrder) => {
     it('rejects a different order even for the same parties', async () => {
       const { impl } = answering(ORDER);
