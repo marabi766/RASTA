@@ -969,6 +969,73 @@ describe('POST /orders — supplier standing at placement', () => {
       await expect(replay(stored)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
   });
 
+  type WaitingStage = 'FUNDS_HELD' | 'CONFIRMED' | 'AWAITING_RECEIPT_CONFIRMATION';
+
+  function waitingOrder(status: WaitingStage) {
+    const h = placement();
+    Object.assign(h.row, {
+      status,
+      confirmedAt: status === 'FUNDS_HELD' ? null : new Date(instant),
+      fulfilledAt: status === 'AWAITING_RECEIPT_CONFIRMATION' ? new Date(instant) : null,
+      economicTransactionId: 'TX_1',
+      reminderCount: 1,
+      lastReminderAt: new Date(instant),
+    });
+    h.tx.order.update.mockImplementation(({ data }: { data: { status: string } }) =>
+      Object.assign(h.row, data),
+    );
+    return h;
+  }
+
+  it.each([
+    ['cancel', 'FUNDS_HELD'],
+    ['cancel', 'CONFIRMED'],
+    ['cancel', 'AWAITING_RECEIPT_CONFIRMATION'],
+    ['confirmReceipt', 'AWAITING_RECEIPT_CONFIRMATION'],
+  ] as const)('pins %s reminders from %s and verifies legacy evidence', async (command, status) => {
+    const h = waitingOrder(status);
+    const send = () =>
+      as(BUYER_ORG, () =>
+        command === 'cancel'
+          ? h.controller.cancel(OWN_ORDER, { reason: 'Ordered against the wrong asset.' }, KEY)
+          : h.controller.confirmReceipt(OWN_ORDER, {}, KEY),
+      );
+    const first = await send();
+    expect(first).toMatchObject({ reminderCount: 1, lastReminderAt: instant });
+    const receipt = h.receipt();
+    expect(receipt.claimToken).toMatch(/^result:v1:/);
+    // Matching the current row alone must not replace the locked snapshot.
+    const changed = { reminderCount: 2, lastReminderAt: '2026-01-02T00:00:00.000Z' };
+    Object.assign(h.row, { ...changed, lastReminderAt: new Date(changed.lastReminderAt) });
+    receipt.responseBody = { ...first, ...changed };
+    await expect(send()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    Object.assign(h.row, { reminderCount: 1, lastReminderAt: new Date(instant) });
+    receipt.responseBody = first;
+
+    for (const token of [receipt.claimToken, null]) {
+      receipt.claimToken = token;
+      await expect(send()).resolves.toStrictEqual(first);
+      for (const patch of [
+        { reminderCount: 0, lastReminderAt: null },
+        { economicTransactionId: null },
+        { reminderCount: 0, lastReminderAt: null, economicTransactionId: null },
+        { lastReminderAt: '2026-01-01T00:00:00.001Z' },
+        { reminderCount: 2 },
+      ]) {
+        receipt.responseBody = { ...first, ...patch };
+        await expect(send()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      }
+      receipt.responseBody = first;
+    }
+    await expect(send()).resolves.toStrictEqual(first);
+    expect(h.repository.lockOrder).toHaveBeenCalledTimes(1);
+    expect(h.tx.order.update).toHaveBeenCalledTimes(1);
+    expect(h.repository.recordHistory).toHaveBeenCalledTimes(1);
+    expect(h.events.enqueue).toHaveBeenCalledTimes(command === 'cancel' ? 0 : 1);
+    expect(h.saga.signal).toHaveBeenCalledTimes(1);
+    expect(h.assertSimulated).toHaveBeenCalledTimes(1);
+  });
+
   it('replays a pending cancellation after a late hold without disclosing its transaction', async () => {
     const h = placement();
     const reason = 'Ordered against the wrong asset by mistake.';
@@ -1095,50 +1162,131 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.saga.signal).not.toHaveBeenCalled();
   });
 
-  it('pins each dispute to its own claim across SETTLE and reopening with the same reason', async () => {
-    const h = placement();
-    Object.assign(h.row, {
-      status: 'CONFIRMED',
-      confirmedAt: new Date(instant),
-      economicTransactionId: 'TX_1',
-    });
-    const history = new Map<string, { id: string; raisedFromStatus: string }>();
+  function disputeCommands(status: WaitingStage) {
+    const h = waitingOrder(status);
+    const history = new Map<string, { id: string; raisedFromStatus: string; status: string }>();
     h.tx.orderDispute.create.mockImplementation(({ data }: { data: { id: string } }) => {
-      const dispute = { id: data.id, raisedFromStatus: h.row.status };
+      const dispute = { id: data.id, raisedFromStatus: h.row.status, status: 'OPEN' };
       history.set(data.id, dispute);
       Object.assign(h.row, { disputes: [dispute] });
       return dispute;
     });
-    h.tx.orderDispute.update.mockImplementation(() => Object.assign(h.row, { disputes: [] }));
-    h.tx.order.update.mockImplementation(({ data }: { data: { status: string } }) =>
-      Object.assign(h.row, data),
-    );
+    h.tx.orderDispute.update.mockImplementation(({ data }: { data: { status: string } }) => {
+      Object.assign(h.row.disputes[0]!, data);
+      Object.assign(h.row, { disputes: [] });
+    });
     h.disputes.findFirst.mockImplementation(({ where }: { where: { id: string } }) =>
       history.get(where.id),
     );
     const reason = 'The delivered parts do not match the order.';
     const raise = (key: string, org = BUYER_ORG, userId?: string) =>
       as(org, () => h.controller.dispute(OWN_ORDER, { reason }, key), userId);
+    const resolve = (disputeId: string, outcome: 'SETTLE' | 'REFUND') => {
+      const dto = {
+        disputeId,
+        outcome,
+        resolution: 'Evidence accepted.',
+        responsibility: 'SUPPLIER',
+      } as const;
+      h.tx.orderDispute.findFirst.mockResolvedValue(history.get(disputeId));
+      return () =>
+        as(
+          BUYER_ORG,
+          () => h.controller.resolveDispute(OWN_ORDER, dto, KEY + '-decision'),
+          'USR_OPERATOR',
+          ['SYSTEM_ADMIN'],
+        );
+    };
+    return { h, raise, resolve, reason };
+  }
+
+  it.each([
+    ['FUNDS_HELD', 'SETTLE'],
+    ['CONFIRMED', 'SETTLE'],
+    ['AWAITING_RECEIPT_CONFIRMATION', 'SETTLE'],
+    ['AWAITING_RECEIPT_CONFIRMATION', 'REFUND'],
+  ] as const)('pins filing and %s dispute reminders through %s', async (status, outcome) => {
+    const { h, raise, resolve, reason } = disputeCommands(status);
+    const file = () => raise(KEY);
+    const filed = await file();
+    const filing = h.receipt();
+    const id = filed.openDisputeId!;
+    const legacyFiling = (body: unknown) =>
+      as(BUYER_ORG, () =>
+        h.orders.replayCommand(OWN_ORDER, 'raiseDispute', { reason }, body, BUYER_ORG, id),
+      );
+    const erased = { reminderCount: 0, lastReminderAt: null };
+    const invalid = { code: 'INTERNAL_ERROR' };
+    await expect(legacyFiling(filed)).resolves.toStrictEqual(filed);
+    await expect(legacyFiling({ ...filed, ...erased })).rejects.toMatchObject(invalid);
+    const decide = resolve(id, outcome);
+    const decided = await decide();
+    const decision = h.receipt();
+    const later = { reminderCount: 3, lastReminderAt: '2026-01-03T00:00:00.000Z' };
+    if (outcome === 'SETTLE')
+      Object.assign(h.row, { ...later, lastReminderAt: new Date(later.lastReminderAt) });
+
+    for (const [receipt, send, first] of [
+      [filing, file, filed],
+      [decision, decide, decided],
+    ] as const) {
+      expect(receipt.claimToken).toMatch(/^result:v1:/);
+      await expect(send()).resolves.toStrictEqual(first);
+      for (const patch of [
+        erased,
+        { reminderCount: 2 },
+        { lastReminderAt: '2026-01-01T00:00:00.001Z' },
+        later,
+      ]) {
+        receipt.responseBody = { ...first, ...patch };
+        await expect(send()).rejects.toMatchObject(invalid);
+      }
+      receipt.responseBody = first;
+      await expect(send()).resolves.toStrictEqual(first);
+    }
+    expect(h.repository.countRemindersBefore).not.toHaveBeenCalled();
+
+    decision.claimToken = null;
+    if (outcome === 'REFUND') {
+      await expect(legacyFiling(filed)).resolves.toStrictEqual(filed);
+      await expect(decide()).resolves.toStrictEqual(decided);
+      decision.responseBody = { ...decided, ...erased };
+      await expect(decide()).rejects.toMatchObject(invalid);
+    } else {
+      // The current pair is plausible but could have advanced after SETTLE.
+      h.repository.countRemindersBefore.mockResolvedValue(1);
+      await expect(legacyFiling({ ...filed, ...later })).rejects.toMatchObject(invalid);
+      decision.responseBody = { ...decided, ...later };
+      await expect(decide()).rejects.toMatchObject(invalid);
+      if (status !== 'FUNDS_HELD') {
+        // If every reminder is from an earlier phase, the current time is still provable.
+        Object.assign(h.row, { reminderCount: 1, lastReminderAt: new Date(instant) });
+        decision.responseBody = decided;
+        await expect(legacyFiling(filed)).resolves.toStrictEqual(filed);
+        await expect(decide()).resolves.toStrictEqual(decided);
+        expect(h.repository.countRemindersBefore).toHaveBeenCalledWith(
+          OWN_ORDER,
+          BUYER_ORG,
+          status === 'CONFIRMED' ? 'confirm' : 'fulfill',
+        );
+      }
+    }
+    expect(h.repository.lockOrder).toHaveBeenCalledTimes(2);
+    expect(h.tx.orderDispute.create).toHaveBeenCalledTimes(1);
+    expect(h.tx.orderDispute.update).toHaveBeenCalledTimes(1);
+    expect(h.tx.order.update).toHaveBeenCalledTimes(2);
+    expect(h.repository.recordHistory).toHaveBeenCalledTimes(2);
+    expect(h.events.enqueue).toHaveBeenCalledTimes(2);
+    expect(h.saga.signal).toHaveBeenCalledTimes(2);
+    expect(h.assertSimulated).toHaveBeenCalledTimes(1);
+  });
+
+  it('pins each dispute to its own claim across SETTLE and reopening with the same reason', async () => {
+    const { h, raise, resolve } = disputeCommands('CONFIRMED');
     const first = await raise(KEY);
     const a = h.receipt();
     const disputeId = first.openDisputeId!;
-    h.tx.orderDispute.findFirst.mockResolvedValueOnce(history.get(disputeId));
-    await as(
-      BUYER_ORG,
-      () =>
-        h.controller.resolveDispute(
-          OWN_ORDER,
-          {
-            disputeId,
-            outcome: 'SETTLE',
-            resolution: 'Evidence accepted.',
-            responsibility: 'SUPPLIER',
-          },
-          KEY + '-settle',
-        ),
-      'USR_OPERATOR',
-      ['SYSTEM_ADMIN'],
-    );
+    await resolve(disputeId, 'SETTLE')();
     const otherKey = KEY + '-again';
     const second = await raise(otherKey);
     const b = h.receipt();

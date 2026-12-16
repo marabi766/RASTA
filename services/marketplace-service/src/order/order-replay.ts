@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { OrderStatus } from '../generated/prisma';
-import { hashCallerRequest, invalidReplay, type RecordResponse } from '../shared/idempotency';
+import { hashCallerRequest, invalidReplay } from '../shared/idempotency';
 import type { OrderView } from './dto';
 import { ORDER_ACTIONS } from './order-actions';
 
@@ -28,11 +28,18 @@ export function reminderBinding({
   return hashCallerRequest({ id, status, reminderCount, lastReminderAt });
 }
 
-/** Snapshot the locked order in the same transaction that completes the claim. */
-export function bindReminders(
-  record: RecordResponse<OrderView> | undefined,
-): RecordResponse<OrderView> | undefined {
-  return record && ((tx, view) => record(tx, view, reminderBinding(view)));
+// Dispute IDs and hex digests contain no dots. A bare ID is a legacy filing.
+const DISPUTE_SEPARATOR = '.';
+
+export function transitionResult(view: OrderView, disputeId?: string): string {
+  const binding = reminderBinding(view);
+  return disputeId === undefined ? binding : disputeId + DISPUTE_SEPARATOR + binding;
+}
+
+export function filingResult(result: string): { disputeId: string; binding?: string } {
+  const [disputeId, binding, extra] = result.split(DISPUTE_SEPARATOR);
+  if (!disputeId || binding === '' || extra !== undefined) throw invalidReplay();
+  return { disputeId, binding };
 }
 
 function matches(expected: object, stored: Record<string, unknown>): boolean {
@@ -63,6 +70,7 @@ export function projectOrder(stored: unknown, current: OrderView, stage: Receipt
 
   // Later reminders can advance both fields. Bounds alone cannot prove an earlier timestamp.
   const { reminderCount, lastReminderAt } = data;
+  if (pending && reminderCount !== 0) throw invalidReplay();
   if (stage.reminderBinding !== undefined) {
     const binding = reminderBinding({
       id: current.id,
@@ -71,7 +79,14 @@ export function projectOrder(stored: unknown, current: OrderView, stage: Receipt
       lastReminderAt,
     });
     if (binding !== stage.reminderBinding) throw invalidReplay();
-  } else if (!fulfilled && reminderCount !== 0) throw invalidReplay();
+  } else if (
+    stage.status !== 'PENDING' &&
+    (reminderCount !== current.reminderCount || lastReminderAt !== current.lastReminderAt)
+  ) {
+    // Unbound receipts are admissible only when the service proved reminders
+    // could not have advanced since the command. Placement always starts at zero.
+    throw invalidReplay();
+  }
   if (
     reminderCount > current.reminderCount ||
     (reminderCount === 0) !== (lastReminderAt === null) ||

@@ -38,7 +38,13 @@ import {
 } from '../observability/metrics';
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
 import { z } from 'zod';
-import { bindReminders, projectOrder, reminderBinding, type ReceiptStage } from './order-replay';
+import {
+  filingResult,
+  projectOrder,
+  reminderBinding,
+  transitionResult,
+  type ReceiptStage,
+} from './order-replay';
 import { cancelOrderSchema, raiseDisputeSchema, resolveDisputeSchema } from './dto';
 import { invalidReplay, type RecordResponse } from '../shared/idempotency';
 import {
@@ -448,7 +454,7 @@ export class OrderService {
         };
       }
       case 'confirmReceipt':
-        return { status: 'RECEIPT_CONFIRMED' };
+        return { status: 'RECEIPT_CONFIRMED', reminderBinding: resultId };
       case 'cancel': {
         const dto = cancelOrderSchema.safeParse(body);
         if (
@@ -465,30 +471,47 @@ export class OrderService {
         )
           origin = 'PENDING';
         if (!COMMAND_FROM.CANCEL.includes(origin)) throw invalidReplay();
-        return { status: 'CANCELLING', origin, cancellationReason: dto.data.reason };
+        return {
+          status: 'CANCELLING',
+          origin,
+          cancellationReason: dto.data.reason,
+          reminderBinding: resultId,
+        };
       }
       case 'raiseDispute': {
         const dto = raiseDisputeSchema.safeParse(body);
         // A buyer can reopen for the same reason after SETTLE. Only the
         // completed claim identifies this filing, even after it was resolved.
         if (!dto.success || !resultId) throw invalidReplay();
+        const { disputeId, binding } = filingResult(resultId);
         const dispute = await this.prisma.client.orderDispute.findFirst({
           where: {
             organizationId: row.organizationId,
             orderId: row.id,
-            id: resultId,
+            id: disputeId,
             raisedBy: getContext().userId ?? SERVICE_NAME,
             reason: dto.data.reason,
           },
-          select: { id: true, raisedFromStatus: true },
+          select: { id: true, raisedFromStatus: true, status: true },
         });
         if (
-          dispute?.id !== resultId ||
+          dispute?.id !== disputeId ||
           !dispute.raisedFromStatus ||
           !DISPUTE_ORIGINS.includes(dispute.raisedFromStatus)
         )
           throw invalidReplay();
-        return { status: 'DISPUTED', origin: dispute.raisedFromStatus, disputeId: dispute.id };
+        if (
+          binding === undefined &&
+          dispute.status !== 'OPEN' &&
+          dispute.status !== 'RESOLVED_REFUND'
+        )
+          await this.verifyLegacyResumption(row, dispute.raisedFromStatus);
+        return {
+          status: 'DISPUTED',
+          origin: dispute.raisedFromStatus,
+          disputeId,
+          reminderBinding: binding,
+        };
       }
       case 'resolveDispute': {
         const dto = resolveDisputeSchema.safeParse(body);
@@ -519,11 +542,27 @@ export class OrderService {
             status: 'CANCELLING',
             origin: origin ?? priorStage(row),
             cancellationReason: resolution,
+            reminderBinding: resultId,
           };
         if (!origin || !DISPUTE_ORIGINS.includes(origin)) throw invalidReplay();
-        return { status: origin };
+        if (resultId === undefined) await this.verifyLegacyResumption(row, origin);
+        return { status: origin, reminderBinding: resultId };
       }
     }
+  }
+
+  // SETTLE resumes the same phase. Its history cannot order reminders within
+  // that phase relative to a legacy filing or decision. Only earlier phases
+  // can prove the current count and timestamp still belong to that receipt.
+  private async verifyLegacyResumption(row: OrderRow, origin: OrderStatus): Promise<void> {
+    if (row.reminderCount === 0 || origin === 'RECEIPT_CONFIRMED') return;
+    if (origin !== 'CONFIRMED' && origin !== 'AWAITING_RECEIPT_CONFIRMATION') throw invalidReplay();
+    const before = await this.repository.countRemindersBefore(
+      row.id,
+      row.organizationId,
+      origin === 'CONFIRMED' ? 'confirm' : 'fulfill',
+    );
+    if (before !== row.reminderCount) throw invalidReplay();
   }
 
   async list(query: ListOrdersQuery): Promise<{ items: OrderView[]; nextCursor: string | null }> {
@@ -541,7 +580,7 @@ export class OrderService {
   /** The supplier accepts the order. */
   async confirm(orderId: string, record?: RecordResponse<OrderView>): Promise<OrderView> {
     return this.transition(orderId, 'CONFIRMED', {
-      record: bindReminders(record),
+      record,
       from: COMMAND_FROM.CONFIRM,
       authorise: COMMAND_AUTHORISATION.confirm,
       apply: async (tx, order) => {
@@ -588,7 +627,7 @@ export class OrderService {
     );
 
     return this.transition(orderId, 'AWAITING_RECEIPT_CONFIRMATION', {
-      record: bindReminders(record),
+      record,
       from: COMMAND_FROM.FULFILL,
       authorise: COMMAND_AUTHORISATION.fulfill,
       apply: async (tx, order) => {
@@ -1766,13 +1805,13 @@ export class OrderService {
       });
 
       const loaded = await this.load(tx, order.id);
-      if (destination === 'DISPUTED') {
-        if (!created?.disputeId || loaded.openDisputeId !== created.disputeId)
-          throw invalidReplay();
-        await handlers.record?.(tx, loaded, created.disputeId);
-      } else {
-        await handlers.record?.(tx, loaded);
-      }
+      if (
+        destination === 'DISPUTED' &&
+        (!created?.disputeId || loaded.openDisputeId !== created.disputeId)
+      )
+        throw invalidReplay();
+      // Complete the claim with the snapshot read under this transaction's order lock.
+      await handlers.record?.(tx, loaded, transitionResult(loaded, created?.disputeId));
       target = destination;
       return loaded;
     });
