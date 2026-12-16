@@ -39,7 +39,7 @@ const dto = createTransactionSchema.parse({
   holdNotAfter: '2031-01-01T00:00:00.000Z',
 });
 
-function fixture(profile: string | undefined, transactionType = order) {
+function fixture(profile: string | undefined, transactionType = order, store?: IdempotencyStore) {
   const provider = { simulated: true };
   const env = {
     RASTA_PROVINCE_PROFILE: profile,
@@ -60,7 +60,7 @@ function fixture(profile: string | undefined, transactionType = order) {
   } as never;
   const repository = {
     lockForUpdate: jest.fn(async () => row),
-    findByIdForParty: async () => row,
+    findByIdForParty: jest.fn(async (): Promise<typeof row | null> => row),
     findBySource: jest.fn().mockResolvedValue(row),
     heldProven: async () => new Set([id]),
     create: jest.fn(),
@@ -100,7 +100,7 @@ function fixture(profile: string | undefined, transactionType = order) {
     walletRepository as never,
     repository as never,
     unused,
-    unused,
+    hierarchy as never,
     env,
     provider,
   );
@@ -114,15 +114,16 @@ function fixture(profile: string | undefined, transactionType = order) {
       options: { mayReplay: () => Promise<void> },
     ) => options.mayReplay(),
   };
+  const grantFor = jest.fn();
   const controller = new SettlementController(
     settlements,
     service,
+    { grantFor } as never,
     unused,
-    unused,
-    replay as never,
-    unused,
+    store ?? (replay as never),
+    hierarchy as never,
   );
-  const replaySettlement = () => controller.settle(key, { transactionId: id });
+  const settle = () => controller.settle(key, { transactionId: id });
   function expectNoEffects(): void {
     for (const effect of [
       ...Object.values(walletRepository),
@@ -143,7 +144,8 @@ function fixture(profile: string | undefined, transactionType = order) {
     tx,
     wallets,
     repository,
-    replaySettlement,
+    settle,
+    grantFor,
     expectNoEffects,
   };
 }
@@ -154,8 +156,7 @@ it.each([
 ])(
   'blocks order commands and replays for $profile when simulated=$simulated',
   async ({ profile, simulated, denied }) => {
-    const { service, settlements, provider, row, tx, replaySettlement, expectNoEffects } =
-      fixture(profile);
+    const { service, settlements, provider, row, tx, settle, expectNoEffects } = fixture(profile);
     expect(service.isSimulated()).toBe(true);
     provider.simulated = simulated;
     expect(service.isSimulated()).toBe(simulated);
@@ -186,7 +187,7 @@ it.each([
       row.status = 'PENDING_SETTLEMENT';
       await expect(settlements.settle(id, 'marketplace-service')).rejects.toMatchObject(denied);
       row.status = 'SETTLED';
-      await expect(replaySettlement()).rejects.toMatchObject(denied);
+      await expect(settle()).rejects.toMatchObject(denied);
     });
     expectNoEffects();
     expect(tx.$executeRaw).toHaveBeenCalledTimes(1); // Settlement savepoint only.
@@ -243,13 +244,13 @@ it.each([
 });
 
 it.each([parts, rewards])('conceals other tenants’ orders under %s', async (profile) => {
-  const { service, replaySettlement, expectNoEffects } = fixture(profile);
+  const { service, settle, expectNoEffects } = fixture(profile);
   const hidden = { code: 'NOT_FOUND' };
   await runWithContext(admin('ORG-OTHER'), async () => {
     await expect(service.refund(id, 'refund')).rejects.toMatchObject(hidden);
     await expect(service.assertMayReplay(id, 'REFUND')).rejects.toMatchObject(hidden);
     await expect(service.assertMayReplay(id, 'READ')).rejects.toMatchObject(hidden);
-    await expect(replaySettlement()).rejects.toMatchObject(hidden);
+    await expect(settle()).rejects.toMatchObject(hidden);
   });
   expectNoEffects();
 });
@@ -259,7 +260,7 @@ it.each([
   [rewards, 'PROCUREMENT_ORDER'],
   [undefined, 'MAINTENANCE_SERVICE'],
 ])('allows eligible refund access under %s for %s', async (profile, transactionType) => {
-  const { service, wallets, replaySettlement } = fixture(profile, transactionType);
+  const { service, wallets, settle } = fixture(profile, transactionType);
   const stop = new Error('test stops at the wallet boundary');
   wallets.refundHold.mockRejectedValue(stop);
   await runWithContext(admin(payee), async () => {
@@ -268,7 +269,7 @@ it.each([
   });
   expect(wallets.refundHold).toHaveBeenCalledTimes(1);
   await runWithContext(admin(payer), async () => {
-    await expect(replaySettlement()).resolves.toBeUndefined();
+    await expect(settle()).resolves.toBeUndefined();
   });
 });
 
@@ -280,8 +281,8 @@ function commandFixture(
   keyState: 'fresh' | 'conflicting' | 'retained',
   type = order,
 ) {
-  const setup = fixture(profile, type);
   const store = new IdempotencyStore({} as never, {} as never);
+  const setup = fixture(profile, type, store);
   const claim = jest.spyOn(store, 'claim');
   if (keyState === 'conflicting') claim.mockRejectedValue(RastaError.idempotencyKeyReused());
   else if (keyState === 'retained')
@@ -298,6 +299,89 @@ function commandFixture(
   };
   return { ...setup, issue, run, claim, release };
 }
+
+describe('settlement authorization before key access', () => {
+  describe.each(['fresh', 'conflicting', 'retained'] as const)('%s key', (state) => {
+    it.each([
+      { scenario: 'foreign party', caller: admin('ORG-OTHER'), code: 'NOT_FOUND' },
+      { scenario: 'missing transaction', caller: saga, missing: true, code: 'NOT_FOUND' },
+      { scenario: 'payee without payer authority', caller: admin(payee), code: 'TENANT_MISMATCH' },
+      { scenario: 'revoked authority', caller: union, code: 'FORBIDDEN' },
+      { scenario: 'disabled order', caller: saga, profile: rewards, code: 'FORBIDDEN' },
+      {
+        scenario: 'unavailable provider',
+        caller: saga,
+        simulated: false,
+        code: 'UPSTREAM_UNAVAILABLE',
+      },
+    ])(
+      'refuses $scenario without consulting the store',
+      async ({ profile = parts, missing, simulated = true, caller, code }) => {
+        const setup = commandFixture(profile, state);
+        const { repository, hierarchy, settle, run, claim, release, grantFor, expectNoEffects } =
+          setup;
+        if (missing) repository.findByIdForParty.mockResolvedValue(null);
+        setup.provider.simulated = simulated;
+        await runWithContext(caller, async () => {
+          await expect(settle()).rejects.toMatchObject({ code });
+        });
+        expect(repository.findByIdForParty).toHaveBeenCalledWith(id, undefined);
+        if (caller === union)
+          expect(hierarchy.withinVersion).toHaveBeenCalledWith(union.organizationId, payer);
+        expect(run).not.toHaveBeenCalled();
+        expect(claim).not.toHaveBeenCalled();
+        expect(release).not.toHaveBeenCalled();
+        expect(repository.lockForUpdate).not.toHaveBeenCalled();
+        expect(grantFor).not.toHaveBeenCalled();
+        expectNoEffects();
+      },
+    );
+  });
+
+  it.each(['fresh', 'retained'] as const)('rechecks authority after a %s claim', async (state) => {
+    const { settle, row, hierarchy, claim, repository, release, grantFor, expectNoEffects } =
+      commandFixture(parts, state);
+    row.status = state === 'fresh' ? 'PENDING_SETTLEMENT' : 'SETTLED';
+    hierarchy.withinVersion.mockResolvedValueOnce({ hierarchyVersion: 1 });
+    await runWithContext(union, async () => {
+      await expect(settle()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    });
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(hierarchy.withinVersion).toHaveBeenCalledTimes(2);
+    expect(repository.lockForUpdate).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+    expect(release).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+    expect(grantFor).not.toHaveBeenCalled();
+    expectNoEffects();
+  });
+
+  it('preserves conflicts for the authorized payer', async () => {
+    const { settle, claim, expectNoEffects } = commandFixture(parts, 'conflicting');
+    await runWithContext(saga, async () => {
+      await expect(settle()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    });
+    expect(claim).toHaveBeenCalledTimes(1);
+    expectNoEffects();
+  });
+
+  it('replays the original response for the authorized payer without settling again', async () => {
+    const { settle, row, claim, repository, release, grantFor, expectNoEffects } = commandFixture(
+      parts,
+      'retained',
+    );
+    row.status = 'SETTLED';
+    const body = { transactionId: id, settlementId: 'SET_SAMPLE', netAmountMinor: '1000' };
+    claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body });
+    await runWithContext(saga, async () => {
+      await expect(settle()).resolves.toEqual(body);
+    });
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(repository.findByIdForParty).toHaveBeenCalledTimes(2);
+    expect(repository.lockForUpdate).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+    expect(grantFor).not.toHaveBeenCalled();
+    expectNoEffects();
+  });
+});
 
 describe.each(commands)('%s authorization before key access', (command) => {
   describe.each(['fresh', 'conflicting', 'retained'] as const)('%s key', (state) => {

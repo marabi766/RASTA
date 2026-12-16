@@ -94,29 +94,28 @@ export class SettlementController {
       'transaction’s business line and settlement fails closed (docs/24 Q-29): nothing moves, ' +
       'the refusal is recorded (SETTLEMENT_REFUSED), and the same settlement succeeds once a ' +
       'rule for the line — a 0% rule included (Q-08) — is in force. ' +
-      'Requires an `Idempotency-Key`; a retry returns the first response.',
+      'Requires an `Idempotency-Key`. Access is checked before key lookup and again ' +
+      'before returning a stored response.',
   })
   async settle(
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(settleTransactionSchema)) dto: SettleTransactionDto,
-  ) {
+  ): Promise<ReturnType<typeof toSettlementView>> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
     const actor = getContext().userId ?? SERVICE_NAME;
 
-    return this.idempotency.run(
+    // Even a conflict reveals key use. Check access before claiming the key.
+    // Fresh settlements recheck payer authority and availability under the row lock.
+    const mayReplay = () => this.authorizeSettlement(dto.transactionId);
+    await mayReplay();
+
+    return this.idempotency.run<ReturnType<typeof toSettlementView>>(
       'POST /v1/settlements',
       key,
       dto,
       201,
       async (answer) => {
-        // Authorization before the lock: the caller must be entitled to commit
-        // the paying organization. Read outside the settlement transaction so an
-        // unauthorised request never takes a row lock at all. Asked again under
-        // the lock (`settlementBooks`), and that answer is the one the
-        // settlement commits on.
-        await this.authorizeSettlement(dto.transactionId);
-
         // The response is stored with the settlement, in its transaction: a
         // failure after that commit replays it, never frees the key.
         const result = await this.settlements.settle(
@@ -130,8 +129,7 @@ export class SettlementController {
         // a settlement back.
         await this.grantSettlementRewards(result.payeeOrganizationId, result.transactionId);
       },
-      // The same check, before a stored settlement is shown to anyone.
-      { mayReplay: () => this.authorizeSettlement(dto.transactionId) },
+      { mayReplay },
     );
   }
 
