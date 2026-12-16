@@ -448,6 +448,83 @@ describe('provincial module selection over HTTP', () => {
   });
 });
 
+describe('settlement return evidence through the provincial gateway', () => {
+  const path = '/v1/settlements/S1/returns/R1';
+
+  it.each([{ modules: ['rewards'] }, { modules: ['procurement', 'rfq'] }] as const)(
+    'blocks parts evidence before dispatch with economic available via $modules',
+    async ({ modules }) => {
+      const port = await startGateway(service.port, modules);
+      for (const caller of ['A', 'B']) {
+        for (const target of [path, '/v1/settlements/S1/RETURNS/R1/?module=parts']) {
+          expect(await send(port, { caller, path: target })).toMatchObject({
+            status: 403,
+            code: 'FORBIDDEN',
+          });
+        }
+      }
+      expect(received).toHaveLength(0);
+      expect(proxy.circuitStates()).toEqual({});
+
+      const general = ['/v1/settlements', '/v1/settlements/S1'];
+      for (const target of general) {
+        expect(await send(port, { path: target })).toMatchObject({ status: 200 });
+      }
+      expect(received.map((call) => call.path)).toEqual(general);
+    },
+  );
+
+  it('pins the active tenant and relays the owner’s payer-only response with parts enabled', async () => {
+    const port = await startGateway(service.port, ['parts'], {
+      sub: 'subject-buyer',
+      rastaUserId: 'USR_BUYER',
+      organizationId: 'ORG_A',
+      organizationIds: ['ORG_A', 'ORG_B'],
+      organizationRoles: ['ORG_A:ORGANIZATION_ADMIN', 'ORG_B:ORGANIZATION_ADMIN'],
+      roles: [],
+      expiresAt: Date.now() + 60_000,
+    });
+    const api = request(`http://127.0.0.1:${port}`);
+    const headers = { 'x-test-caller': 'ANON', authorization: 'Bearer test-user' };
+    const evidence = { returnRequestId: 'R1' };
+    // The economic service owns object authorization. Only ORG_A paid S1.
+    behaviour = (req) => {
+      if (req.headers['x-organization-id'] !== 'ORG_A') {
+        throw RastaError.notFound('Settlement', 'S1');
+      }
+      return evidence;
+    };
+
+    await api.get(path).set('x-test-caller', 'ANON').expect(401);
+    await api
+      .get(path)
+      .set(headers)
+      .set('x-organization-id', 'ORG_C')
+      .expect(403)
+      .expect(({ body }) => expect(body.code).toBe('TENANT_MISMATCH'));
+    expect(received).toHaveLength(0);
+
+    await api.get(path).set(headers).set('x-organization-id', 'ORG_A').expect(200, evidence);
+    await api
+      .get(path)
+      .set(headers)
+      .set('x-organization-id', 'ORG_B')
+      .expect(404)
+      .expect(({ body }) => expect(body).not.toHaveProperty('returnRequestId'));
+    expect(received.map((call) => call.headers['x-organization-id'])).toEqual(['ORG_A', 'ORG_B']);
+    for (const call of received) {
+      expect(call).toMatchObject({
+        method: 'GET',
+        path,
+        headers: { authorization: headers.authorization, 'x-user-roles': 'ORGANIZATION_ADMIN' },
+      });
+      await expect(
+        internalTokens.verify(String(call.headers['x-internal-token']), 'economic-service'),
+      ).resolves.toMatchObject({ callerService: 'api-gateway', purpose: 'RELAY' });
+    }
+  });
+});
+
 describe('aggregation settings through the provincial gateway', () => {
   const path = '/v1/aggregation-settings';
   const settings = { windowHours: 48, minQuantity: 25, shortfallPolicy: 'REFER' };

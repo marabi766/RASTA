@@ -123,6 +123,8 @@ function apiModule(resource?: string, operation?: string): ProvinceModule | unde
     case 'orders':
     case 'returns':
       return 'parts';
+    case 'settlements':
+      return operation === 'returns' ? 'parts' : undefined;
     case 'aggregations':
       return operation === 'rfq' ? 'rfq' : 'procurement';
     case 'demand-requests':
