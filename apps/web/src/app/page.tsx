@@ -29,13 +29,13 @@ import {
   sessionRoles,
 } from '@/server/session-organization';
 
-import { AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS, portalNavAppearance } from './nav';
+import { AGGREGATIONS, BUYER_RFQS, INCOMING_SHIPMENTS, SUPPLIER_INVITATIONS, portalNavAppearance } from './nav';
 import styles from './workspace-home.module.css';
 
 const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
 const ORGANIZATION_WORK = [
   '/marketplace', '/orders', '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS,
-  '/suppliers', '/inventory', '/returns',
+  '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
 ] as const;
 
@@ -48,6 +48,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   '/usage': 'مرور و ثبت کارکرد ماشین‌آلات',
   '/projects': 'مشاهده و پیگیری پروژه‌ها',
   '/inventory': 'انبارها و موجودی کالاها',
+  [INCOMING_SHIPMENTS]: 'پیگیری محموله‌های ارسالی به سازمان شما',
   '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
   '/orders': 'مشاهده و پیگیری سفارش‌ها',
   '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
@@ -84,12 +85,12 @@ export default async function HomePage() {
   const roles = sessionRoles(session) ?? [];
   const isPlatform = roles.includes('SYSTEM_ADMIN') && actingOrganization === null;
   const navigation = visiblePortalNavigation(session);
-  const visiblePaths = new Set(navigation.map(({ href }) => href));
+  const visibleDestinations = new Set(navigation.map(({ destination, href }) => destination ?? href));
   const overviewRequests = actingOrganization ? [
     {href:'/assets', label:'ماشین‌آلات', read:fetchAssets},
     {href:'/projects', label:'پروژه‌های عمرانی', read:fetchProjects},
     {href:'/inventory', label:'انبارها', read:fetchWarehouses},
-  ].filter(({ href }) => visiblePaths.has(href)) : [];
+  ].filter(({ href }) => visibleDestinations.has(href)) : [];
   const [result, province, overview] = await Promise.all([
     fetchCurrentUser(session),
     isPlatform ? fetchProvinceSnapshot(session) : null,
@@ -103,7 +104,7 @@ export default async function HomePage() {
     result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
   const membershipName = membership?.organizationName ?? null;
   const organization =
-    !membershipName && actingOrganization && visiblePaths.has('/organizations')
+    !membershipName && actingOrganization && visibleDestinations.has('/organizations')
       ? await fetchOrganization(session, actingOrganization)
       : null;
   const organizationName = membershipName ??

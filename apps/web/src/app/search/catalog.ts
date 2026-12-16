@@ -1,5 +1,5 @@
 import { visiblePortalNavigation } from '@/app/PortalSidebar';
-import { AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS } from '@/app/nav';
+import { AGGREGATIONS, BUYER_RFQS, INCOMING_SHIPMENTS, SUPPLIER_INVITATIONS } from '@/app/nav';
 import { ownValue } from '@/lib/own-key';
 import { fetchOrganization, fetchOrganizationDirectory } from '@/server/organizations';
 import type { WebSession } from '@/server/session';
@@ -25,6 +25,7 @@ const MODULE_ALIASES: Readonly<Record<string, readonly string[]>> = {
   '/tenders': ['مناقصه', 'فراخوان', 'پیشنهاد قیمت'],
   '/contracts': ['قرارداد', 'پیمان', 'صورت وضعیت'],
   '/inventory': ['موجودی', 'انبارداری', 'محموله'],
+  [INCOMING_SHIPMENTS]: ['محموله', 'دریافت', 'انبار'],
   '/suppliers': ['تأمین کننده', 'فروشنده'],
   '/procurement/demands': ['درخواست خرید', 'نیاز', 'تدارکات', 'خرید تجمیعی'],
   [AGGREGATIONS]: ['تجمیع تقاضا', 'خرید تجمیعی'],
@@ -97,10 +98,10 @@ export async function loadSearchCatalog(
       group: 'module',
       aliases: ownValue(MODULE_ALIASES, destination),
     }));
-  const visiblePaths = new Set(modules.map(({ href }) => href));
-  const operationalReads = readOperationalSearchSources(session, visiblePaths);
+  const visibleDestinations = new Set(modules.map(({ id }) => id));
+  const operationalReads = readOperationalSearchSources(session, visibleDestinations);
   const [organizations, ...records] = await Promise.all([
-    visiblePaths.has('/organizations')
+    visibleDestinations.has('/organizations')
       ? readWithinSearchDeadline(readOrganizations(session))
       : { entries: [], available: true },
     ...operationalReads,

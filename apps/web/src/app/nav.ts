@@ -81,9 +81,10 @@ export const DEMANDS_NAV_ITEM: SidebarItem = {
 
 export const AGGREGATIONS = '/procurement/discovery';
 export const BUYER_RFQS = 'buyer-rfqs';
+export const INCOMING_SHIPMENTS = 'incoming-shipments';
 export const SUPPLIER_INVITATIONS = 'supplier-invitations';
 
-/** Stable destination for presentation and search when href also carries an organization tag. */
+/** Stable destination for presentation and search, including views sharing the same route. */
 export type PortalItem = SidebarItem & { readonly destination?: string };
 
 const NAV_AFTER_PROJECTS: readonly SidebarItem[] = [
@@ -102,6 +103,11 @@ export const SETTLEMENTS_NAV_ITEM: SidebarItem = { href: '/settlements', label: 
 
 /** Shown only to a role that may read warehouses (`server/portal-nav.ts`). */
 export const INVENTORY_NAV_ITEM: SidebarItem = { href: '/inventory', label: 'انبار' };
+const INCOMING_SHIPMENTS_NAV_ITEM: PortalItem = {
+  href: INVENTORY_NAV_ITEM.href,
+  destination: INCOMING_SHIPMENTS,
+  label: 'محموله‌های دریافتی',
+};
 
 /** The navigation for a caller, with role-gated entries only when they apply. */
 export function portalNavFor(options: {
@@ -110,6 +116,7 @@ export function portalNavFor(options: {
   readonly canReadContracts?: boolean;
   readonly canReadSettlements?: boolean;
   readonly canReadInventory?: boolean;
+  readonly canReadIncomingShipments?: boolean;
   readonly canReadSuppliers?: boolean;
   readonly canReadReturns?: boolean;
   readonly canReadDemands?: boolean;
@@ -129,6 +136,9 @@ export function portalNavFor(options: {
     ...(options.canReadTenders ? [TENDERS_ITEM] : []),
     ...(options.canReadContracts ? [CONTRACTS_ITEM] : []),
     ...(options.canReadInventory ? [INVENTORY_NAV_ITEM] : []),
+    ...(!options.canReadInventory && options.canReadIncomingShipments
+      ? [INCOMING_SHIPMENTS_NAV_ITEM]
+      : []),
     ...(options.canReadSuppliers ? [SUPPLIERS_ITEM] : []),
     ...(options.canReadDemands ? [DEMANDS_NAV_ITEM] : []),
     ...(context && options.canReadDemands
@@ -197,6 +207,7 @@ const NAVIGATION_APPEARANCE: Readonly<Partial<Record<string, NavigationAppearanc
   '/returns': { icon: Undo2, group: PROCUREMENT_GROUP },
   '/marketplace': { icon: Store, group: PROCUREMENT_GROUP },
   '/inventory': { icon: Warehouse, group: PROCUREMENT_GROUP },
+  [INCOMING_SHIPMENTS]: { icon: Truck, group: PROCUREMENT_GROUP },
   '/suppliers': { icon: Handshake, group: PROCUREMENT_GROUP },
   '/procurement/demands': { icon: ClipboardList, group: PROCUREMENT_GROUP },
   [AGGREGATIONS]: { icon: Files, group: PROCUREMENT_GROUP },

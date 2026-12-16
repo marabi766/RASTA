@@ -4,6 +4,7 @@ import { canReadSettlements } from '@/app/portal-nav';
 import { contextTagFor } from './context-tag';
 import { discoveryCapabilities } from './discovery-capabilities';
 import { webServerEnv, type WebServerEnv } from './env';
+import { inventoryReadAccess } from './inventory-access';
 import { provincePageEnabled } from './province';
 import { canReadReturns } from './returns';
 import type { WebSession } from './session';
@@ -141,22 +142,13 @@ export function canReadContracts(
   return sides.employer || sides.contractor;
 }
 
-/**
- * Whether inventory-service would let these roles read, so the Inventory link
- * is worth drawing. Unlike projects, `SYSTEM_ADMIN` is not admitted: the
- * service refuses the platform administrator, and `AUDITOR`, whatever else the
- * person holds. Everyone else needs a configured operator or reader role.
- */
+/** Warehouse readers and independent consignee readers both have an Inventory destination. */
 export function canReadInventory(
   roles: readonly string[],
   settings: Pick<WebServerEnv, 'WEB_INVENTORY_ROLES' | 'WEB_INVENTORY_READER_ROLES'>,
 ): boolean {
-  if (roles.includes('AUDITOR') || roles.includes('SYSTEM_ADMIN')) return false;
-  return roles.some(
-    (role) =>
-      settings.WEB_INVENTORY_ROLES.includes(role) ||
-      settings.WEB_INVENTORY_READER_ROLES.includes(role),
-  );
+  const access = inventoryReadAccess(roles, settings);
+  return access.origin || access.consignee;
 }
 
 /**
@@ -211,6 +203,7 @@ export function portalNavForSession(
   const read = authority?.roles ?? null;
   const roles = read ?? [];
   const env = webServerEnv();
+  const inventory = inventoryReadAccess(roles, env);
   const discovery = discoveryCapabilities(authority);
   const hasDiscovery =
     discovery.canReadDemands || discovery.canReadBuyerRfqs || discovery.canReadSupplierInvitations;
@@ -220,7 +213,8 @@ export function portalNavForSession(
     canReadTenders: canReadTenders(roles, env),
     canReadContracts: canReadContracts(roles, env),
     canReadSettlements: canReadSettlements(read),
-    canReadInventory: canReadInventory(roles, env),
+    canReadInventory: inventory.origin,
+    canReadIncomingShipments: inventory.consignee,
     canReadSuppliers: canReadSuppliers(roles),
     canReadReturns: canReadReturns(read),
     ...discovery,

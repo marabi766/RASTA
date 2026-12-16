@@ -5,7 +5,7 @@ import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
 import { sessionRoles, tenantCredential, type GatewayCredential } from './session-organization';
-import { isTenantRole } from './realm-roles';
+import { inventoryReadAccess } from './inventory-access';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
@@ -135,32 +135,11 @@ export type ShipmentSummary = z.infer<typeof shipmentSchema>;
 type ShipmentSide = 'origin' | 'consignee';
 type ShipmentVisibility = Readonly<Record<ShipmentSide, boolean>>;
 
-// Q-113 grants consignee reads independently of warehouse access. Mirror the
-// inventory-service setting and its default, even when both parties coincide.
-const DEFAULT_CONSIGNEE_READER = 'ORGANIZATION_ADMIN';
-
 function shipmentVisibility(session: WebSession, side?: ShipmentSide): ShipmentVisibility {
-  const roles = sessionRoles(session) ?? [];
-  if (roles.includes('AUDITOR') || roles.includes('SYSTEM_ADMIN')) {
-    return { origin: false, consignee: false };
-  }
-  const { WEB_INVENTORY_ROLES, WEB_INVENTORY_READER_ROLES } = webServerEnv();
-  const consigneeReaders = (
-    process.env.INVENTORY_CONSIGNEE_READER_ROLES ?? DEFAULT_CONSIGNEE_READER
-  )
-    .split(',')
-    .map((role) => role.trim())
-    .filter((role) => role.length > 0);
+  const access = inventoryReadAccess(sessionRoles(session) ?? [], webServerEnv());
   return {
-    origin:
-      (side === undefined || side === 'origin') &&
-      roles.some(
-        (role) => WEB_INVENTORY_ROLES.includes(role) || WEB_INVENTORY_READER_ROLES.includes(role),
-      ),
-    consignee:
-      (side === undefined || side === 'consignee') &&
-      consigneeReaders.every((role) => isTenantRole(role) && role !== 'AUDITOR') &&
-      consigneeReaders.some((role) => roles.includes(role)),
+    origin: access.origin && (side === undefined || side === 'origin'),
+    consignee: access.consignee && (side === undefined || side === 'consignee'),
   };
 }
 

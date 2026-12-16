@@ -189,6 +189,21 @@ const INVENTORY_DEFAULTS = {
 };
 
 describe('canReadInventory', () => {
+  it('accepts a consignee grant independently and retains warehouse access if it is invalid', () => {
+    const env = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      INVENTORY_CONSIGNEE_READER_ROLES: 'DRIVER, PROCUREMENT_USER',
+    });
+    try {
+      expect(canReadInventory(['PROCUREMENT_USER'], INVENTORY_DEFAULTS)).toBe(true);
+      process.env.INVENTORY_CONSIGNEE_READER_ROLES = 'PROCUREMENT_USER,AUDITOR';
+      expect(canReadInventory(['PROCUREMENT_USER'], INVENTORY_DEFAULTS)).toBe(false);
+      expect(canReadInventory(['ORGANIZATION_ADMIN'], INVENTORY_DEFAULTS)).toBe(true);
+    } finally {
+      env.restore();
+    }
+  });
+
   it('shows the link to the configured operator and reader roles', () => {
     expect(canReadInventory(['ORGANIZATION_ADMIN'], INVENTORY_DEFAULTS)).toBe(true);
     const settings = {

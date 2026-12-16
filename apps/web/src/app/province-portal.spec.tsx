@@ -135,6 +135,68 @@ it.each([
   },
 );
 
+describe('incoming shipment navigation', () => {
+  beforeEach(() => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample',
+      modules: ['inventory'],
+    });
+    process.env.WEB_INVENTORY_ROLES = 'OPERATOR';
+    process.env.WEB_INVENTORY_READER_ROLES = 'DRIVER';
+    process.env.INVENTORY_CONSIGNEE_READER_ROLES = 'PROCUREMENT_USER, ORGANIZATION_ADMIN';
+  });
+
+  async function expectIncoming(actor: WebSession, visible: boolean): Promise<void> {
+    const { entries, home } = await portal(actor, []);
+    const labels = visible ? ['محموله‌های دریافتی'] : [];
+    for (const selector of ['nav', '[aria-labelledby="home-shortcuts"]']) {
+      const links = home.querySelectorAll(`${selector} a[href="/inventory"]`);
+      expect(Array.from(links, (link) => link.getAttribute('aria-label') ?? link.textContent)).toEqual(
+        labels,
+      );
+    }
+    expect(entries.filter(({ href }) => href === '/inventory').map(({ title }) => title)).toEqual(
+      labels,
+    );
+    expect(home.querySelector('ul[aria-label="خلاصهٔ سازمان"] a[href="/inventory"]')).toBeNull();
+    expect(mockReadWarehouses).not.toHaveBeenCalled();
+  }
+
+  it('offers incoming shipments only in the recipient organization without operations', async () => {
+    const [supplier, recipient] = switchingSessions();
+    await expectIncoming(recipient, true);
+    await expectIncoming(supplier, false);
+    const { inventoryCallerOf, mayOperateInventory } = await import('@/server/inventory-commands');
+    expect(mayOperateInventory(inventoryCallerOf(recipient))).toBe(false);
+  });
+
+  it('respects disabled inventory for a recipient', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample',
+      modules: ['insurance'],
+    });
+    await expectIncoming(session(['PROCUREMENT_USER']), false);
+  });
+
+  it.each([
+    '',
+    'PROCUREMENT_USER,UNKNOWN',
+    'PROCUREMENT_USER,AUDITOR',
+    'PROCUREMENT_USER,SYSTEM_ADMIN',
+  ])(
+    'rejects the entire invalid consignee grant %s',
+    async (grant) => {
+      process.env.INVENTORY_CONSIGNEE_READER_ROLES = grant;
+      await expectIncoming(session(['PROCUREMENT_USER']), false);
+    },
+  );
+
+  it('vetoes auditors and platform administrators even with the recipient role', async () => {
+    await expectIncoming(session(['PROCUREMENT_USER', 'AUDITOR']), false);
+    await expectIncoming(session(['PROCUREMENT_USER'], ['SYSTEM_ADMIN']), false);
+  });
+});
+
 it.each(['insurance', 'inventory'])(
   'hides excluded links and skips excluded reads with only %s',
   async (enabled) => {
