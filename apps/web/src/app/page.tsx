@@ -1,20 +1,24 @@
+import { ArrowUpLeft, LayoutGrid, ShieldCheck, UserRound } from 'lucide-react';
 import { redirect } from 'next/navigation';
 import {
   Alert,
   AppShell,
-  Button,
   ErrorState,
-  Grid,
   Identifier,
-  PageHeader,
+  IsolatedText,
   Section,
   StatusBadge,
   TopBar,
 } from '@/ui';
 import { currentSession } from '@/server/current-session';
+import { fetchAssets } from '@/server/assets';
+import { fetchWarehouses } from '@/server/inventory';
+import { fetchProjects } from '@/server/projects';
 import { roleLabel, userStatusLabel } from '@/lib/organization-fields';
 import { displayName, fetchCurrentUser, membershipIn } from '@/server/identity';
-import { PortalSidebar } from '@/app/PortalSidebar';
+import { fetchOrganization } from '@/server/organizations';
+import { PortalSidebar, visiblePortalNavigation } from '@/app/PortalSidebar';
+import Link from 'next/link';
 import {
   actingOrganizationId,
   actingOrganizationLabel,
@@ -22,26 +26,29 @@ import {
   sessionRoles,
 } from '@/server/session-organization';
 
-/**
- * The dashboard (docs/16 § 16.6, `/`).
- *
- * The first screen in this portal that shows something real. It replaces the
- * placeholder EXP-001 left here, which said in its own comment that the domain
- * screens belonged to EXP-002 and that a page looking finished while nothing
- * behind it worked would be a claim this repository does not make.
- *
- * Everything on it is fetched on the server, through the gateway, with the
- * session's own token. No token and no fetch ever happens in the browser
- * (ADR-059).
- *
- * ## What it deliberately still does not do
- *
- * It does not summarise assets, work orders or notifications. Those screens
- * are the rest of `EXP-002` and the stories after it, and a dashboard tile
- * with a plausible number behind it would be exactly the claim the placeholder
- * refused to make. What it shows is what is true today: who you are, which
- * organization you are acting for, and what that organization has granted you.
- */
+import { portalNavAppearance } from './nav';
+import styles from './workspace-home.module.css';
+
+const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
+const ORGANIZATION_WORK = [
+  '/assets', '/usage', '/organizations', '/projects', '/inventory', '/orders', '/maintenance', '/drivers', '/help',
+] as const;
+
+const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)[number], string> = {
+  '/platform': 'وضعیت سراسری و مدیریت سامانه',
+  '/platform/organizations': 'فهرست و پروندهٔ سازمان‌ها',
+  '/work-report': 'مشاهده و پیگیری فعالیت‌ها',
+  '/organizations': 'اعضا، نقش‌ها و پروندهٔ سازمان',
+  '/assets': 'فهرست و پروندهٔ ماشین‌آلات',
+  '/usage': 'مرور و ثبت کارکرد ماشین‌آلات',
+  '/projects': 'مشاهده و پیگیری پروژه‌ها',
+  '/inventory': 'انبارها و موجودی کالاها',
+  '/orders': 'مشاهده و پیگیری سفارش‌ها',
+  '/maintenance': 'برنامه و سوابق نگهداری',
+  '/drivers': 'راننده‌ها و تخصیص ماشین‌آلات',
+  '/help': 'راهنمای کار با بخش‌های سامانه',
+};
+
 export const dynamic = 'force-dynamic';
 
 export default async function HomePage() {
@@ -51,8 +58,6 @@ export default async function HomePage() {
   // of an error (docs/16 § 16.11).
   if (!session) redirect('/login');
 
-  const result = await fetchCurrentUser(session);
-
   // The organisation's name when the page already has it (the membership the
   // user is acting under); the code stays as secondary text, and is all the
   // header has before — or without — that read. Acting under: the
@@ -60,120 +65,156 @@ export default async function HomePage() {
   // identity's `activeOrganizationId`, nor the token's `org_id`, which a switch
   // made elsewhere moves (task 118).
   const actingOrganization = actingOrganizationId(session);
+  const navigation = visiblePortalNavigation(session);
+  const visiblePaths = new Set(navigation.map(({ href }) => href));
+  const overviewRequests = actingOrganization ? [
+    {href:'/assets', label:'ماشین‌آلات', read:fetchAssets},
+    {href:'/projects', label:'پروژه‌های عمرانی', read:fetchProjects},
+    {href:'/inventory', label:'انبارها', read:fetchWarehouses},
+  ].filter(({ href }) => visiblePaths.has(href)) : [];
+  const [result, overview] = await Promise.all([
+    fetchCurrentUser(session),
+    Promise.all(overviewRequests.map(async ({ href, label, read }) => {
+      const response = await read(session);
+      if (response.kind !== 'OK') return null;
+      return { href, label, count: response.data.items.length, more: response.data.hasMore };
+    })),
+  ]);
   const membership =
     result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
-  const organizationName = membership?.organizationName ?? null;
+  const membershipName = membership?.organizationName ?? null;
+  const organization = !membershipName && actingOrganization
+    ? await fetchOrganization(session, actingOrganization)
+    : null;
+  const organizationName = membershipName ??
+    (organization?.kind === 'OK' && organization.data.id === actingOrganization ? organization.data.name : null);
   // The roles drawn are the ones every request is decided on: the token's for
   // the organization this session is pinned to and every call names
   // (`sessionRoles`, task 118) — not the membership rows, and never the
   // token's active organization's, which a switch made elsewhere moves.
   const roles = sessionRoles(session) ?? [];
+  const isPlatform = roles.includes('SYSTEM_ADMIN') && actingOrganization === null;
+  const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
+  const shortcuts = workOrder.flatMap(href => {
+    const item = navigation.find(entry => entry.href === href);
+    return item ? [{ ...item, href }] : [];
+  }).slice(0, 6);
+  const scopeName = organizationName ?? (
+    actingOrganization ? 'سازمان فعال' : isPlatform ? 'مدیریت سراسری رستا' : 'حساب کاربری رستا'
+  );
 
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={organizationName ?? actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            {/* ADR-059 § 5: SameSite=Strict plus a token, because "almost
-                always" is not a guarantee for a state change. */}
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={organizationName ?? (actingOrganization ? 'سازمان فعال' : actingOrganizationLabel(session))}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/" />}
     >
-      <PageHeader title="خانه" description="وضعیت حساب و سازمان فعال شما." />
+      <header className={styles.hero}>
+        <div className={styles.heroContent}>
+          <h1 className={styles.eyebrow}><LayoutGrid size={18} aria-hidden /> خانه</h1>
+          <p className={styles.scopeName}>{scopeName}</p>
+          {result.kind === 'USER' ? (
+            <p className={styles.welcome}><UserRound size={17} aria-hidden /> <IsolatedText>{displayName(result.user)}</IsolatedText></p>
+          ) : null}
+        </div>
+        <div className={styles.network} aria-hidden="true" />
+      </header>
+
+      {result.kind === 'USER' && !actingOrganization && !isPlatform ? (
+        <Alert tone="info">
+          دسترسی به بخش‌های عملیاتی به عضویت سازمانی نیاز دارد.{' '}
+          <Link href="/help" className="font-semibold underline underline-offset-4">راهنمای دسترسی</Link>
+        </Alert>
+      ) : null}
 
       {result.kind === 'UNAVAILABLE' ? (
         <ErrorState correlationId={result.correlationId} code={`UPSTREAM_${result.status}`} />
       ) : null}
-
       {result.kind === 'MALFORMED' ? (
         <ErrorState correlationId={result.correlationId} code="CONTRACT_MISMATCH" />
       ) : null}
 
-      {result.kind === 'USER' ? (
-        <>
-          <Section headingId="account" title="حساب شما">
-            <Grid columns={2}>
-              <dl className="flex flex-col gap-4">
-                <div className="flex flex-col gap-1">
-                  <dt className="text-sm text-content-subtle">نام</dt>
-                  <dd className="text-xl text-content">{displayName(result.user)}</dd>
-                </div>
-                <div className="flex flex-col gap-1">
-                  <dt className="text-sm text-content-subtle">نام کاربری</dt>
-                  <dd className="text-content">
-                    <Identifier>{result.user.username}</Identifier>
-                  </dd>
-                </div>
-              </dl>
-              <dl className="flex flex-col gap-4">
-                <div className="flex flex-col gap-1">
-                  <dt className="text-sm text-content-subtle">وضعیت حساب</dt>
-                  <dd>
-                    <StatusBadge
-                      status={result.user.status}
-                      label={userStatusLabel(result.user.status)}
-                    />
-                  </dd>
-                </div>
-                <div className="flex flex-col gap-1">
-                  <dt className="text-sm text-content-subtle">سازمان فعال</dt>
-                  <dd className="text-content">
-                    {actingOrganization ? (
-                      organizationName ? (
-                        <>
-                          <span className="text-xl">{organizationName}</span>
-                          <span className="ms-2 text-sm text-content-muted">
-                            کد <Identifier>{actingOrganization}</Identifier>
-                          </span>
-                        </>
-                      ) : (
-                        <Identifier>{actingOrganization}</Identifier>
-                      )
-                    ) : (
-                      'انتخاب نشده'
-                    )}
-                  </dd>
-                </div>
-              </dl>
-            </Grid>
-          </Section>
+      {overview.some(item => item !== null) ? (
+        <ul className={styles.overview} aria-label="خلاصهٔ سازمان">
+          {overview.map(item => {
+            if (!item) return null;
+            const Icon = portalNavAppearance(item.href)?.icon;
+            const count = item.count.toLocaleString('fa-IR');
+            return (
+              <li key={item.href}>
+                <Link href={item.href} className={styles.overviewLink}>
+                  {Icon ? <Icon size={19} strokeWidth={1.8} aria-hidden /> : null}
+                  <span>{item.label}</span>
+                  <bdi>{item.more ? `${count}+` : count}</bdi>
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
 
-          <Section headingId="roles" title="دسترسی شما در این سازمان">
-            {/* The acting organization's roles as the token grants them:
-                identity's `effectiveRoles` are its active organization's,
-                which may be another one. */}
+      {shortcuts.length > 0 ? (
+        <section className={styles.shortcuts} aria-labelledby="home-shortcuts">
+          <h2 id="home-shortcuts" className="text-lg font-bold text-content">دسترسی سریع</h2>
+          <ul className={styles.shortcutGrid}>
+            {shortcuts.map(({ href, label }) => {
+              const Icon = portalNavAppearance(href)?.icon;
+              return (
+                <li key={href}>
+                  <Link href={href} className={styles.shortcut} aria-label={label} aria-describedby={`shortcut-${href.slice(1).replaceAll('/', '-')}`}>
+                    <span className={styles.shortcutIcon}>{Icon ? <Icon size={22} strokeWidth={1.8} aria-hidden /> : null}</span>
+                    <span className={styles.shortcutText}>
+                      <strong>{label}</strong>
+                      <small id={`shortcut-${href.slice(1).replaceAll('/', '-')}`}>{WORK_DESCRIPTION[href]}</small>
+                    </span>
+                    <ArrowUpLeft size={17} className={styles.shortcutArrow} aria-hidden />
+                  </Link>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ) : null}
+
+      {result.kind === 'USER' ? (
+        <div className={styles.detailGrid}>
+          <Section headingId="account" title={<span className={styles.sectionTitle}><UserRound size={19} aria-hidden /> حساب شما</span>}>
+            <dl className={styles.account}>
+              <div>
+                <dt>نام کاربری</dt>
+                <dd><Identifier>{result.user.username}</Identifier></dd>
+              </div>
+              <div>
+                <dt>وضعیت حساب</dt>
+                <dd><StatusBadge status={result.user.status} label={userStatusLabel(result.user.status)} /></dd>
+              </div>
+            </dl>
+          </Section>
+          <Section
+            headingId="roles"
+            title={
+              <span className={styles.sectionTitle}>
+                <ShieldCheck size={19} aria-hidden />
+                {actingOrganization === null ? 'دسترسی سراسری حساب' : 'دسترسی شما در این سازمان'}
+              </span>
+            }
+          >
             {roles.length > 0 ? (
               <ul className="flex flex-wrap gap-2">
-                {roles.map((role) => (
-                  <li key={role}>
-                    {/* The Persian name; the code (a closed Latin vocabulary) is
-                        what the service authorises on and is not for the reader.
-                        A role this portal has no name for yet shows as sent. */}
-                    <span className="inline-block rounded-md bg-muted-surface px-2 py-1 text-sm text-content">
-                      {roleLabel(role)}
-                    </span>
-                  </li>
-                ))}
+                {roles.map(role => <li key={role} className={styles.role}>{roleLabel(role)}</li>)}
               </ul>
             ) : (
               <Alert tone="info" title="نقشی در این سازمان ثبت نشده">
-                تا وقتی مدیر سازمان نقشی به شما ندهد، صفحه‌های عملیاتی چیزی نشان نمی‌دهند.
+                برای فعال شدن دسترسی، با مدیر سازمان تماس بگیرید.
               </Alert>
             )}
-            <p className="mt-4 text-sm text-content-muted">
-              {membership
-                ? 'این فهرست از ورود فعلی شما برای همین سازمان خوانده می‌شود و مرجع مجوزدهی نیست؛ هر درخواست جداگانه در سرور بررسی می‌شود.'
-                : 'عضویتی برای سازمان فعال یافت نشد.'}
-            </p>
           </Section>
-        </>
+        </div>
       ) : null}
     </AppShell>
   );

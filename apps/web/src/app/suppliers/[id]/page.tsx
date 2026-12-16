@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { SUPPLIER_NOTICES } from '@/lib/supplier-commands';
@@ -10,10 +10,11 @@ import { supplierActor } from '@/server/supplier-commands';
 import { supplierWriteScope } from '@/server/supplier-unresolved';
 import { readUnresolved } from '@/server/unresolved-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
 import { SupplierDetailScreen } from './SupplierDetailScreen';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 import { NO_COMMANDS, supplierCommandsFor } from './SupplierCommands';
 import { pageParams } from '@/server/page-context';
 
@@ -52,14 +53,7 @@ export default async function SupplierPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/suppliers" />}
     >

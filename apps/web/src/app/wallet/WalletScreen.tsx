@@ -314,6 +314,9 @@ export function WalletScreen({
       {/* Over the balances and the history too, whichever of them read (Q-14): «حالت نمایشی», or
           that the provider is unknown — never an unlabelled balance. */}
       <DemoModeNotice mode={demoModeOf(provider)} />
+      {demoModeOf(provider) === 'UNKNOWN' ? (
+        <p role="status" className="text-sm text-content-muted">اطلاعات پرداخت موقتاً در دسترس نیست.</p>
+      ) : null}
 
       {wallet.kind === 'FORBIDDEN' ? <NoAccessState /> : null}
       {wallet.kind === 'UNAVAILABLE' ? (

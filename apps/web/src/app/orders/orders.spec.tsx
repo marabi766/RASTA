@@ -248,7 +248,7 @@ describe('the command forms', () => {
   it('says the provider could not be read and nothing was sent when the action withheld a money command (PR 361 r4)', () => {
     currentState = { kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' };
     renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] });
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(screen.getByText('درخواست ارسال نشد')).toBeInTheDocument();
     expect(screen.getByText(/فرستاده نشد و چیزی تغییر نکرد/)).toBeInTheDocument();
     expect(screen.queryByText(/این درخواست معتبر شناخته نشد/)).toBeNull();
   });
@@ -489,9 +489,9 @@ describe('the order page while the provider is unknown (Q-14)', () => {
     );
   const WITHHELD = 'اقدام‌های مالی این سفارش اکنون در دسترس نیست';
 
-  it('says so in place of the label, and withholds what releases money but not the dispute that stops it', () => {
+  it('withholds what releases money but not the dispute that stops it', () => {
     renderUnknown({ ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'] });
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
     expect(screen.queryByText('حالت نمایشی')).toBeNull();
     expect(screen.getByText(WITHHELD)).toBeInTheDocument();
     expect(formsOffered()).toEqual(['command-RAISE_DISPUTE']);
@@ -504,7 +504,7 @@ describe('the order page while the provider is unknown (Q-14)', () => {
     ['CONFIRMED', 'FULFILL'],
   ] as const)('offers the supplier of a %s order %s, and withholds nothing', (status, command) => {
     renderUnknown({ ...ORDER, status, availableActions: [command] });
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
     expect(screen.queryByText(WITHHELD)).toBeNull();
     expect(formsOffered()).toEqual([`command-${command}`]);
   });
@@ -541,7 +541,7 @@ describe('the order page while the provider is unknown (Q-14)', () => {
     expect(formsOffered()).toEqual(['command-REVIEW']);
   });
 
-  it('says so on the list too', () => {
+  it('keeps the list free of a payment alert', () => {
     render(
       <OrdersScreen
         result={{ kind: 'OK', data: { items: [ORDER], nextCursor: null } }}
@@ -549,7 +549,7 @@ describe('the order page while the provider is unknown (Q-14)', () => {
         demoMode="UNKNOWN"
       />,
     );
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
   });
 });
 

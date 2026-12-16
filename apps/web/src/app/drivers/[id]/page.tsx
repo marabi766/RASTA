@@ -1,12 +1,12 @@
 import { redirect } from 'next/navigation';
-import { AppShell, Button, TopBar } from '@/ui';
+import { AppShell, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { canManageDrivers, fetchDriver, fetchDriverAssignments } from '@/server/drivers';
 import { mintSubmissionId } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { DriverDetailScreen } from './DriverDetailScreen';
 import {
-  actingOrganizationLabel,
   actingScope,
   sessionWriteRoles,
 } from '@/server/session-organization';
@@ -50,14 +50,7 @@ export default async function DriverDetailPage({ params }: { params: Promise<{ i
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/drivers" />}
     >

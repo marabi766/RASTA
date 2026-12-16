@@ -184,7 +184,7 @@ describe('the whole screen: «حالت نمایشی» (Q-14)', () => {
   it('is drawn once, above the balances, while the provider is simulated', () => {
     const { getAllByText, queryByText } = render_();
     expect(getAllByText('حالت نمایشی')).toHaveLength(1);
-    expect(queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
+    expect(queryByText('اطلاعات پرداخت موقتاً در دسترس نیست.')).toBeNull();
   });
 
   it('is absent once the provider is real', () => {
@@ -195,7 +195,7 @@ describe('the whole screen: «حالت نمایشی» (Q-14)', () => {
       },
     });
     expect(queryByText('حالت نمایشی')).toBeNull();
-    expect(queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
+    expect(queryByText('اطلاعات پرداخت موقتاً در دسترس نیست.')).toBeNull();
     expect(container.querySelector('[name="amountMinor"]')).toBeInTheDocument();
   });
 
@@ -211,7 +211,7 @@ describe('the whole screen: «حالت نمایشی» (Q-14)', () => {
         provider,
         wallet: { kind: 'UNAVAILABLE', status: 503, correlationId: 'COR_9' },
       });
-      expect(getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+      expect(getByText('اطلاعات پرداخت موقتاً در دسترس نیست.')).toBeInTheDocument();
       expect(queryByText('حالت نمایشی')).toBeNull();
       expect(getByText('تراکنش‌ها')).toBeInTheDocument();
     },

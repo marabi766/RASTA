@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { INVENTORY_COMMANDS } from '@/lib/inventory-commands';
 import { currentSession } from '@/server/current-session';
@@ -16,11 +16,12 @@ import {
 import { mintInventorySubmission } from '@/server/inventory-replay';
 import { submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import type { OfferedInventoryCommand } from '../../InventoryCommands';
 import { ShipmentScreen } from './ShipmentScreen';
 import { pageContext, pageParams } from '@/server/page-context';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 
 /**
  * The `/inventory/shipments/[id]` route — one shipment and its tracking
@@ -82,14 +83,7 @@ export default async function ShipmentPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/inventory" />}
     >

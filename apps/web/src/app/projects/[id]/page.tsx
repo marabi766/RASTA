@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, ButtonLink, EmptyState, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, EmptyState, PageHeader, TopBar } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import {
   PROJECT_NOTICES,
@@ -48,6 +48,7 @@ import type { WebSession } from '@/server/session';
 import { mintSubmissionId } from '@/server/submission';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { NeedsSection, type AddNeedSlot, type NeedTokens } from './NeedsSection';
 import { ApprovalsSection, ProjectApprovals, type DecisionTokens } from './ProjectApprovals';
@@ -59,7 +60,6 @@ import {
 } from './ProjectCommands';
 import { ProjectDetailScreen } from './ProjectDetailScreen';
 import {
-  actingOrganizationLabel,
   actingScope,
   sessionWriteRoles,
 } from '@/server/session-organization';
@@ -319,14 +319,7 @@ export default async function ProjectPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/projects" />}
     >

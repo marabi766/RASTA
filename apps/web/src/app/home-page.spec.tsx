@@ -10,7 +10,7 @@ import type { CurrentUser } from '@/server/identity';
  * is never drawn as its raw code in the Persian page — the demo run of
  * 2026-10-24 showed ORGANIZATION_ADMIN / FLEET_MANAGER / PROCUREMENT_USER under
  * «دسترسی شما در این سازمان». The organisation shows by its Persian name, with
- * the code only as secondary text.
+ * the technical id omitted from the heading and top bar.
  */
 
 let user: CurrentUser;
@@ -45,7 +45,13 @@ jest.mock('@/server/identity', () => ({
   ...jest.requireActual('@/server/identity'),
   fetchCurrentUser: async () => ({ kind: 'USER', user }),
 }));
-jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/server/organizations', () => ({
+  fetchOrganization: async () => ({ kind: 'NOT_FOUND' }),
+}));
+jest.mock('@/app/PortalSidebar', () => ({
+  PortalSidebar: () => null,
+  visiblePortalNavigation: () => [],
+}));
 
 const RAW_CODE = /[A-Z_]{3,}/;
 
@@ -122,7 +128,7 @@ describe('the account status', () => {
 });
 
 describe('the organisation', () => {
-  it('shows the Persian name in the header and the card, the code as secondary text', async () => {
+  it('shows the Persian name in the header and the card, without drawing the internal id', async () => {
     user = makeUser();
     const { container } = await renderHome();
     const header = container.querySelector('header')!;
@@ -131,17 +137,17 @@ describe('the organisation', () => {
 
     const card = container.querySelector('main, body')!.textContent ?? '';
     expect(card).toContain('دهیاری نمونه یک');
-    expect(card).toContain('ORG-DEH-0001'); // secondary «کد …»
+    expect(card).not.toContain('ORG-DEH-0001');
   });
 
-  it('falls back to the code when no name has replicated yet', async () => {
+  it('falls back to a readable label when a name is unavailable', async () => {
     user = makeUser({
       memberships: [
         { organizationId: 'ORG-DEH-0001', organizationName: null, roles: [], status: 'ACTIVE' },
       ],
     });
     const { container } = await renderHome();
-    expect(container.querySelector('header')!.textContent).toContain('ORG-DEH-0001');
+    expect(container.querySelector('header')!.textContent).toContain('سازمان فعال');
   });
 });
 
@@ -174,7 +180,7 @@ describe('the organization the session is pinned to, not identity’s or the tok
     const { container } = await renderHome();
     const text = container.textContent ?? '';
     expect(container.querySelector('header')!.textContent).toContain('دهیاری نمونه یک');
-    expect(text).toContain('ORG-DEH-0001');
+    expect(text).not.toContain('ORG-DEH-0001');
     expect(text).not.toContain('دهیاری نمونه دو');
     expect(text).not.toContain('ORG-DEH-0002');
     const roles = container.querySelector('#roles, [aria-labelledby="roles"]') as HTMLElement;

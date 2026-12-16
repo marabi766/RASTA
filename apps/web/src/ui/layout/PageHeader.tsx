@@ -28,7 +28,7 @@ export function PageHeader({
   className?: string;
 }) {
   return (
-    <header className={cn('flex flex-col gap-3', className)}>
+    <header data-workspace-page-header className={cn('flex flex-col gap-3', className)}>
       {breadcrumb}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex flex-col gap-1">

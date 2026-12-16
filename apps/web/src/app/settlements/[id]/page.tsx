@@ -1,12 +1,13 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchSettlement } from '@/server/settlements';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { SettlementDetailScreen } from '../SettlementDetailScreen';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 
 /**
  * The `/settlements/[id]` route. No role check here: economic-service answers
@@ -26,14 +27,7 @@ export default async function SettlementPage({ params }: { params: Promise<{ id:
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/settlements" />}
     >

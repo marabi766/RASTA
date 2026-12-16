@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import Link from 'next/link';
 import type { ReactNode } from 'react';
 
@@ -139,7 +140,7 @@ function SupplierRow({ supplier, own }: { supplier: SupplierSummary; own: boolea
       </p>
       <p className="mt-1 text-sm text-content-muted">
         شناسه <Identifier>{supplier.id}</Identifier> · شناسه‌ی سازمان{' '}
-        <Identifier>{supplier.organizationId}</Identifier> · ثبت در{' '}
+        <OrganizationReference id={supplier.organizationId} /> · ثبت در{' '}
         {formatJalaliDateLong(supplier.registeredAt)}
       </p>
     </li>

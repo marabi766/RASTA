@@ -70,14 +70,14 @@ function screen(
 const page = (...items: Offer[]): ReadResult<OffersPage> => ({ kind: 'OK', data: { items } });
 
 describe('the order section while the provider is unknown (Q-14)', () => {
-  it('withholds the form — placing an order holds its amount — and says the provider is unknown', () => {
-    const { getByText, queryByRole } = screen(
+  it('withholds the form — placing an order holds its amount — and shows the unavailable action', () => {
+    const { getByText, queryByRole, queryByText } = screen(
       page(OFFER('OFR_1', 'ORG-DEH-0002')),
       ORDERING,
       { kind: 'OK', data: PRODUCT },
       'UNKNOWN',
     );
-    expect(getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
     expect(getByText('ثبت سفارش اکنون در دسترس نیست')).toBeInTheDocument();
     expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
   });

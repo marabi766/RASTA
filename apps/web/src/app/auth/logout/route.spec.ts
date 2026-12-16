@@ -74,7 +74,10 @@ describe('logout', () => {
     const response = await POST(
       new Request('http://localhost:3200/auth/logout', { method: 'POST', body }),
     );
-    expect(response.status).toBe(307);
+    expect(response.status).toBe(303);
+    const target = new URL(response.headers.get('location')!);
+    expect(target.searchParams.get('ui_locales')).toBe('fa');
+    expect(target.searchParams.get('kc_locale')).toBe('fa');
     expect(response.headers.get('location')).toMatch(/^http:\/\/keycloak\.test\/realms\/rasta\//);
     expect(response.headers.getSetCookie().join('\n')).toMatch(/rasta_session=;/);
   });

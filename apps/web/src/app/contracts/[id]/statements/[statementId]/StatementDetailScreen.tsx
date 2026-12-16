@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import type { ReactNode } from 'react';
 
 import {
@@ -184,7 +185,7 @@ function StepRow({ step }: { step: StatementStep }) {
         )}
       </div>
       <p className="mt-1 text-content-muted">
-        مرجع: <Identifier>{step.authorityOrganizationId}</Identifier> — نقش{' '}
+        مرجع: <OrganizationReference id={step.authorityOrganizationId} /> — نقش{' '}
         {roleLabel(step.authorityRole)}
       </p>
       <p className="mt-1 text-content-muted">
@@ -286,10 +287,10 @@ export function StatementDetailScreen({
             <Identifier>{statement.contractId}</Identifier>
           </Term>
           <Term label="کارفرما">
-            <Identifier>{statement.organizationId}</Identifier>
+            <OrganizationReference id={statement.organizationId} />
           </Term>
           <Term label="پیمانکار">
-            <Identifier>{statement.contractorOrganizationId}</Identifier>
+            <OrganizationReference id={statement.contractorOrganizationId} />
           </Term>
           <Term label="ثبت پیش‌نویس">{formatJalaliDateTime(statement.createdAt)}</Term>
           <Term label="ارسال">

@@ -1,5 +1,5 @@
 import { redirect } from 'next/navigation';
-import { AppShell, Button, TopBar } from '@/ui';
+import { AppShell, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { fetchMaintenanceRequest, fetchRepairOrder } from '@/server/maintenance';
@@ -15,6 +15,7 @@ import {
 } from '@/lib/repair-order-fields';
 import { readFlash } from '@/server/flash';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { RequestDetailScreen, type OrderForms } from './RequestDetailScreen';
 import { ApproveRequestForm, AssignWorkshopForm, CancelRequestForm } from './RequestCommandForms';
 import {
@@ -26,7 +27,6 @@ import {
   StartRepairForm,
 } from './RepairOrderForms';
 import {
-  actingOrganizationLabel,
   actingScope,
   sessionWriteRoles,
 } from '@/server/session-organization';
@@ -142,14 +142,7 @@ export default async function MaintenanceRequestPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/maintenance" />}
     >

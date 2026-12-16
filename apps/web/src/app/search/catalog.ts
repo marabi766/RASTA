@@ -1,0 +1,112 @@
+import { visiblePortalNavigation } from '@/app/PortalSidebar';
+import { fetchOrganization, fetchOrganizationDirectory } from '@/server/organizations';
+import type { WebSession } from '@/server/session';
+import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
+
+import type { SearchEntry } from './match';
+import {
+  readOperationalSearchSources,
+  readWithinSearchDeadline,
+  type SearchRecordCoverage,
+} from './records';
+
+const MODULE_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  '/': ['خانه', 'میز کار', 'پیشخوان', 'داشبورد'],
+  '/assets': ['دارایی', 'ماشین آلات', 'ماشین', 'تجهیزات'],
+  '/drivers': ['ناوگان', 'رانندگان', 'تخصیص خودرو'],
+  '/usage': ['کارکرد ماشین', 'ساعت کار', 'بهره برداری'],
+  '/maintenance': ['تعمیر', 'سرویس', 'درخواست تعمیر'],
+  '/orders': ['سفارش خرید', 'خرید'],
+  '/marketplace': ['بازارچه', 'کالا', 'خدمات', 'خرید کالا'],
+  '/returns': ['مرجوعی', 'عودت', 'بازگشت خرید'],
+  '/projects': ['عمران', 'پروژه', 'پیمان'],
+  '/tenders': ['مناقصه', 'فراخوان', 'پیشنهاد قیمت'],
+  '/contracts': ['قرارداد', 'پیمان', 'صورت وضعیت'],
+  '/inventory': ['موجودی', 'انبارداری', 'محموله'],
+  '/suppliers': ['تأمین کننده', 'فروشنده'],
+  '/procurement/demands': ['درخواست خرید', 'نیاز', 'تدارکات'],
+  '/wallet': ['پرداخت', 'مالی', 'کیف پول'],
+  '/settlements': ['تسویه حساب', 'مطالبات'],
+  '/organizations': ['اعضا', 'عضویت', 'نقش سازمانی', 'سازمان‌ها'],
+  '/help': ['راهنما', 'آموزش', 'پشتیبانی'],
+  '/work-report': ['گزارش فعالیت', 'گزارش کار', 'رویدادها'],
+};
+
+type OrganizationResults = { entries: SearchEntry[]; available: boolean };
+
+async function readOrganizations(session: WebSession): Promise<OrganizationResults> {
+  const organizationId = actingOrganizationId(session);
+  if (organizationId !== null) {
+    const result = await fetchOrganization(session, organizationId);
+    if (result.kind !== 'OK') {
+      return { entries: [], available: result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND' };
+    }
+    if (result.data.id !== organizationId) return { entries: [], available: false };
+    return {
+      entries: [
+        {
+          id: 'active-organization',
+          title: result.data.name,
+          description: 'سازمان فعال',
+          href: '/organizations#organization-profile',
+          group: 'organization',
+        },
+      ],
+      available: true,
+    };
+  }
+
+  if (!sessionRoles(session)?.includes('SYSTEM_ADMIN')) return { entries: [], available: true };
+
+  const directory = await fetchOrganizationDirectory(session);
+  if (directory.kind !== 'OK') {
+    return { entries: [], available: directory.kind === 'FORBIDDEN' };
+  }
+  return {
+    entries: directory.data.map((entry) => ({
+      id: entry.id,
+      title: entry.name,
+      description: [entry.metadata?.directoryOffice, entry.metadata?.directoryCounty]
+        .filter(Boolean)
+        .join(' · '),
+      href: '/organizations#organization-directory',
+      group: 'organization',
+    })),
+    available: true,
+  };
+}
+
+export async function loadSearchCatalog(
+  session: WebSession,
+): Promise<{
+  entries: SearchEntry[];
+  organizationsAvailable: boolean;
+  recordCoverage: SearchRecordCoverage[];
+}> {
+  const modules: SearchEntry[] = visiblePortalNavigation(session)
+    .filter(({ href }) => href !== '/search')
+    .map(({ href, label }) => ({
+      id: href,
+      title: label,
+      href,
+      group: 'module',
+      aliases: MODULE_ALIASES[href],
+    }));
+  const operationalReads = readOperationalSearchSources(
+    session,
+    new Set(modules.map(({ href }) => href)),
+  );
+  const [organizations, ...records] = await Promise.all([
+    readWithinSearchDeadline(readOrganizations(session)),
+    ...operationalReads,
+  ]);
+  return {
+    entries: [
+      ...modules,
+      ...(organizations?.entries ?? []),
+      ...records.flatMap(({ entries }) => entries),
+    ],
+    organizationsAvailable: organizations?.available ?? false,
+    recordCoverage: records.flatMap(({ coverage }) => coverage ? [coverage] : []),
+  };
+}

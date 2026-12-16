@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { CONTRACT_COMMANDS } from '@/lib/contract-command-fields';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { contractCallerOf } from '@/server/contract-commands';
@@ -17,10 +17,11 @@ import { readFlash } from '@/server/flash';
 import { mintStatementSubmission } from '@/server/statement-replay';
 import { submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { ContractDetailScreen } from './ContractDetailScreen';
 import { contractCommandOffers } from './contract-offers';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -127,14 +128,7 @@ export default async function ContractPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/contracts" />}
     >

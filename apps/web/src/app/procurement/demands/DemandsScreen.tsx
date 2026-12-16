@@ -84,6 +84,9 @@ function DemandRow({ demand, context }: { demand: DemandRecord; context: string 
         کالا <Identifier>{demand.productId}</Identifier> · مقدار{' '}
         {toPersianDigits(String(demand.quantity))}
       </p>
+      {demand.note ? (
+        <p className="mt-2 wrap-anywhere text-sm text-content-muted">{demand.note}</p>
+      ) : null}
       <p className="mt-1 text-sm text-content-muted">
         ثبت در {formatJalaliDateTime(demand.submittedAt)}
       </p>

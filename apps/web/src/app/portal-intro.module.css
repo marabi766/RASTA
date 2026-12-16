@@ -1,0 +1,99 @@
+.intro {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  overflow: hidden;
+  isolation: isolate;
+  align-content: center;
+  justify-items: center;
+  background: radial-gradient(ellipse at 50% 87%, #15564d 0%, #0b292e 46%, #081d27 95%);
+  color: #effdf8;
+  pointer-events: auto;
+}
+
+:global(html[data-rasta-intro='active']) .intro {
+  display: grid;
+  animation: reveal-portal 5s ease both;
+}
+
+.intro::before,
+.intro::after {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  content: '';
+  pointer-events: none;
+}
+
+.intro::before {
+  background: url('/brand/matrix-white.svg') 0 0 / 624px 704px repeat;
+  opacity: 0.24;
+  animation: intro-code 17s linear infinite;
+}
+
+.intro::after {
+  background: url('/brand/operations.svg') center / min(95vw, 760px) auto no-repeat;
+  animation: network-reveal 4.45s ease-out both;
+}
+
+.scene {
+  display: grid;
+  gap: 0.8rem;
+  justify-items: center;
+  font-family: var(--font-vazirmatn), sans-serif;
+  font-size: clamp(2rem, 7vw, 4rem);
+  font-weight: 800;
+  text-shadow: 0 2px 32px #063a39;
+  animation: brand-reveal 4.5s ease both;
+}
+
+.scene img {
+  border: 1px solid #b7e2d070;
+  border-radius: 29%;
+  box-shadow: 0 18px 45px #04181b70;
+}
+
+@keyframes intro-code {
+  to {
+    background-position-y: 704px;
+  }
+}
+
+@keyframes network-reveal {
+  0% {
+    opacity: 0;
+    transform: translateY(28px) scale(0.96);
+  }
+  36%,
+  92%,
+  100% {
+    opacity: 0.76;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes brand-reveal {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.86);
+  }
+  26%,
+  89%,
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes reveal-portal {
+  0%,
+  88% {
+    opacity: 1;
+    visibility: visible;
+  }
+  100% {
+    opacity: 0;
+    visibility: hidden;
+  }
+}

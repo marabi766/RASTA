@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 100">
+  <title>Rasta</title>
+  <defs>
+    <linearGradient id="case" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop stop-color="#1B3F46"/><stop offset="1" stop-color="#0A232E"/>
+    </linearGradient>
+    <linearGradient id="shine">
+      <stop stop-color="#52E8A8" stop-opacity="0"/><stop offset=".53" stop-color="#6CF8B9"/><stop offset="1" stop-color="#52E8A8" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="monogram"><path clip-rule="evenodd" d="M20 59V21h21c10.5 0 17 5.7 17 14.2 0 6.3-3.3 10.8-8.4 13.1L61 59H48L36 47h-5v12H20Zm11-29v8h9.6c4.2 0 6-1.6 6-4s-1.8-4-6-4H31Z"/></clipPath>
+  </defs>
+  <rect id="frame" x="80" y="10" width="80" height="80" rx="22" fill="url(#case)" stroke="#A1E5D4" stroke-opacity=".52">
+    <animate attributeName="x" from="80" to="20" begin=".9s" dur="1.28s" fill="freeze" calcMode="spline" keyTimes="0;1" keySplines=".28 .75 .38 1"/>
+    <animate attributeName="width" from="80" to="200" begin=".9s" dur="1.28s" fill="freeze" calcMode="spline" keyTimes="0;1" keySplines=".28 .75 .38 1"/>
+  </rect>
+  <g transform="translate(80 10)" fill="#F4FBFA">
+    <animateTransform attributeName="transform" type="translate" from="80 10" to="16 10" begin=".9s" dur="1.28s" fill="freeze" calcMode="spline" keyTimes="0;1" keySplines=".28 .75 .38 1"/>
+    <path id="letter-r" fill-rule="evenodd" d="M20 59V21h21c10.5 0 17 5.7 17 14.2 0 6.3-3.3 10.8-8.4 13.1L61 59H48L36 47h-5v12H20Zm11-29v8h9.6c4.2 0 6-1.6 6-4s-1.8-4-6-4H31Z"/>
+    <g clip-path="url(#monogram)">
+      <rect x="-29" y="16" width="27" height="54" fill="url(#shine)" opacity=".83" transform="skewX(-15)">
+        <animate attributeName="x" from="-29" to="102" begin=".15s" dur="1.1s" fill="freeze"/>
+      </rect>
+    </g>
+    <circle cx="60" cy="20" r="2.8" fill="#A5EAD8">
+      <animate attributeName="opacity" from="1" to="0" begin=".92s" dur=".28s" fill="freeze"/>
+    </circle>
+  </g>
+  <g id="remaining-letters" fill="#F4FBFA" fill-rule="evenodd">
+    <path d="M82 69 91.3 31h10.4L111 69h-8.8l-1.5-7h-8.5l-1.5 7ZM94 54h5l-2.5-12Z" opacity="0"><animate attributeName="opacity" from="0" to="1" begin="1.16s" dur=".23s" fill="freeze"/></path>
+    <path d="M117 60h15c2 0 3-1 3-2.5 0-1.4-1.1-2.1-3.1-2.9l-6.3-2.1c-6-2-9-5.6-9-10.7 0-6.7 4.6-10.8 12-10.8H142v9h-13.5c-1.9 0-2.9.8-2.9 2.1 0 1.4 1.2 2.1 3.4 2.9l5 1.7c6.1 2 8.8 5.6 8.8 11 0 7.3-4.6 11.3-12.1 11.3H117Z" opacity="0"><animate attributeName="opacity" from="0" to="1" begin="1.38s" dur=".23s" fill="freeze"/></path>
+    <path d="M146 31h27v9h-9v29h-9V40h-9Z" opacity="0"><animate attributeName="opacity" from="0" to="1" begin="1.6s" dur=".23s" fill="freeze"/></path>
+    <path d="M175 69 184.3 31h10.4L204 69h-8.8l-1.5-7h-8.5l-1.5 7ZM187 54h5l-2.5-12Z" opacity="0"><animate attributeName="opacity" from="0" to="1" begin="1.82s" dur=".23s" fill="freeze"/></path>
+  </g>
+</svg>
+

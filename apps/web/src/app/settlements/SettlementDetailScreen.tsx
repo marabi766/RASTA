@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import { Alert, EmptyState, ErrorState, Identifier, NoAccessState, Section } from '@/ui';
 import { formatJalaliDateLong } from '@/lib/format';
 import { SETTLEMENT_SIMULATION_NOTICE } from '@/lib/settlement-fields';
@@ -62,10 +63,10 @@ export function SettlementDetailScreen({ result }: SettlementDetailScreenProps) 
       <Section headingId="parties" title="طرف‌ها و شناسه‌ها">
         <dl className="text-sm">
           <Row term="پرداخت‌کننده">
-            <Identifier>{s.payerOrganizationId}</Identifier>
+            <OrganizationReference id={s.payerOrganizationId} />
           </Row>
           <Row term="دریافت‌کننده">
-            <Identifier>{s.payeeOrganizationId}</Identifier>
+            <OrganizationReference id={s.payeeOrganizationId} />
           </Row>
           <Row term="تراکنش">
             <Identifier>{s.transactionId}</Identifier>

@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import type { ReactNode } from 'react';
 
 import {
@@ -198,7 +199,7 @@ export function RequestView({
             </span>
             <span className="text-content-muted">
               {' '}
-              · سازمان <Identifier>{step.authorityOrganizationId}</Identifier> · نقش{' '}
+              · سازمان <OrganizationReference id={step.authorityOrganizationId} /> · نقش{' '}
               {roleLabel(step.authorityRole)} · {stepStatusLabel(step.status)}
               {step.decidedAt ? ` · ${formatJalaliDateTime(step.decidedAt)}` : ''}
             </span>
@@ -366,7 +367,7 @@ function OwnerBids({ bids, criteria }: OwnerBidsSectionProps) {
             <div>
               <dt className="text-sm text-content-muted">پیشنهاددهنده</dt>
               <dd>
-                <Identifier>{bid.bidderOrganizationId}</Identifier>
+                <OrganizationReference id={bid.bidderOrganizationId} />
               </dd>
             </div>
             <div>

@@ -1,8 +1,8 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import {
   Button,
   EmptyState,
   ErrorState,
-  Identifier,
   NoAccessState,
   PageHeader,
   Section,
@@ -170,7 +170,7 @@ function OfferRows({
                 <td className="p-3">
                   <div>{standing.name ?? OFFER_SUPPLIER_NAME_UNKNOWN}</div>
                   <div className="text-xs text-content-muted">
-                    <Identifier>{offer.supplierOrganizationId}</Identifier>
+                    <OrganizationReference id={offer.supplierOrganizationId} />
                   </div>
                 </td>
                 <td className="p-3">{formatMoney(offer.unitPriceMinor)}</td>

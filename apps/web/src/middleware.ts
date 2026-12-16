@@ -85,7 +85,7 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
 
   const response =
     gate === 'REDIRECT'
-      ? NextResponse.redirect(noOrganizationUrl(request))
+      ? NextResponse.redirect(noOrganizationUrl())
       : NextResponse.next({ request: { headers: requestHeaders } });
   applyRenewal(response, renewal);
   response.headers.set('Content-Security-Policy', csp);
@@ -163,12 +163,9 @@ function tenantGateFor(request: NextRequest): TenantGate {
   });
 }
 
-/** This origin's `/account/no-organization`, with no query carried over. */
-function noOrganizationUrl(request: NextRequest) {
-  const target = request.nextUrl.clone();
-  target.pathname = NO_ORGANIZATION_PATH;
-  target.search = '';
-  return target;
+/** The configured public origin also works behind a TLS-terminating proxy. */
+function noOrganizationUrl() {
+  return new URL(NO_ORGANIZATION_PATH, webServerEnv().WEB_PUBLIC_ORIGIN);
 }
 
 function applyRenewal(response: NextResponse, renewal: SessionRenewal): void {

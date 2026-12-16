@@ -21,6 +21,11 @@ export const NO_ORGANIZATION_PATH = '/account/no-organization';
  * The person's own routes: home (their profile), sign-in and sign-out, the
  * session probe and the account pages. Exact paths, or a prefix followed by `/`.
  */
+const PLATFORM_PAGE_READS = new Set([
+  '/organizations', '/platform', '/platform/organizations', '/work-report', '/work-report/export',
+  '/help', '/search',
+]);
+
 const TENANTLESS_EXACT: ReadonlySet<string> = new Set(['/', '/login']);
 const TENANTLESS_PREFIXES: readonly string[] = ['/auth/', '/account/'];
 
@@ -51,5 +56,8 @@ export function tenantGate(request: {
 }): TenantGate {
   if (request.organization !== null) return 'PASS';
   if (!isTenantBoundPath(request.pathname)) return 'PASS';
-  return request.method === 'GET' || request.method === 'HEAD' ? 'REDIRECT' : 'HIDE';
+  const isPageRead = request.method === 'GET' || request.method === 'HEAD';
+  // These pages enforce their own role checks and only perform scoped or platform reads.
+  if (isPageRead && PLATFORM_PAGE_READS.has(request.pathname)) return 'PASS';
+  return isPageRead ? 'REDIRECT' : 'HIDE';
 }

@@ -1,8 +1,51 @@
-import { Sidebar } from '@/ui';
+import { Sidebar, type SidebarItem } from '@/ui';
+import { canReadFleetInsights } from '@/server/fleet-insights';
 import { portalNavForSession } from '@/server/portal-nav';
+import { globalRealmRoles } from '@/server/realm-roles';
 import type { WebSession } from '@/server/session';
+import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
 
 import { PageThemeOwner } from './PageThemeOwner';
+import {
+  FLEET_INSIGHTS_NAV_ITEM,
+  PLATFORM_ADMIN_NAV_ITEM,
+  PLATFORM_ORGANIZATIONS_NAV_ITEM,
+  PORTAL_HELP_NAV_ITEM,
+  WORK_REPORT_NAV_ITEM,
+  portalNavAppearance,
+} from './nav';
+
+export function visiblePortalNavigation(session: WebSession): readonly SidebarItem[] {
+  const items = portalNavForSession(session);
+  const hasOrganization = actingOrganizationId(session) !== null;
+  const isSystemAdmin = globalRealmRoles(session.accessToken).includes('SYSTEM_ADMIN');
+  const roles = sessionRoles(session) ?? [];
+  const isAuditor = roles.includes('AUDITOR');
+  const canUseMarketplace = roles.some(role =>
+    ['SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'SUPPLIER'].includes(role),
+  );
+  const scopedItems = items.filter(({ href }) => {
+    if (href === '/') return true;
+    if (isAuditor) return false;
+    if (!hasOrganization) return href === '/organizations' && isSystemAdmin;
+    if (href === '/orders' || href === '/marketplace') return canUseMarketplace;
+    if (href === '/wallet' || href === '/settlements') {
+      return process.env.WEB_ECONOMIC_NAV_AVAILABLE !== 'false';
+    }
+    return true;
+  });
+  const canReadWorkReport =
+    !roles.includes('AUDITOR') &&
+    (isSystemAdmin || (hasOrganization && roles.includes('UNION_ADMIN')));
+
+  return [
+    ...scopedItems,
+    ...(canReadFleetInsights(session) ? [FLEET_INSIGHTS_NAV_ITEM] : []),
+    ...(isSystemAdmin ? [PLATFORM_ADMIN_NAV_ITEM, PLATFORM_ORGANIZATIONS_NAV_ITEM] : []),
+    ...(canReadWorkReport ? [WORK_REPORT_NAV_ITEM] : []),
+    PORTAL_HELP_NAV_ITEM,
+  ];
+}
 
 /**
  * The portal sidebar, with the navigation this person may be offered.
@@ -21,11 +64,19 @@ export function PortalSidebar({
 }: {
   session: WebSession;
   currentHref: string;
-}) {
+}): React.JSX.Element {
+  const navigation = visiblePortalNavigation(session).map((item) => {
+    const appearance = portalNavAppearance(item.href);
+    if (!appearance) return item;
+
+    const { icon: Icon, group } = appearance;
+    return { ...item, icon: <Icon size={19} strokeWidth={1.8} />, group };
+  });
+
   return (
     <>
       <PageThemeOwner subject={session.subject} />
-      <Sidebar items={portalNavForSession(session)} currentHref={currentHref} />
+      <Sidebar items={navigation} currentHref={currentHref} collapsible />
     </>
   );
 }

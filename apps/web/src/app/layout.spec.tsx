@@ -6,6 +6,7 @@ import RootLayout, { metadata } from './layout';
 
 let preference: { theme: 'light' | 'dark'; cookieName: string; secure: boolean };
 jest.mock('@/server/theme', () => ({ readThemePreference: async () => preference }));
+jest.mock('next/headers', () => ({ headers: async () => new Headers() }));
 
 beforeEach(() => {
   preference = { theme: 'light', cookieName: 'rasta_theme', secure: true };
@@ -46,7 +47,7 @@ describe('the document shell', () => {
       key === '_owner' ? undefined : value,
     );
     expect(source).not.toContain('dangerouslySetInnerHTML');
-    expect(source).not.toContain('"script"');
+    expect(source).toContain('/brand/intro.js');
   });
 
   it('names the product in the document title', () => {

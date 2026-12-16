@@ -1,5 +1,6 @@
 'use client';
 
+import { Moon, Sun } from 'lucide-react';
 import { useLayoutEffect, useSyncExternalStore } from 'react';
 
 import { Button } from '../action/Button';
@@ -124,7 +125,7 @@ const never = () => () => undefined;
  * nothing, on exactly the connections where scripts fail; the server HTML
  * already carries the theme, so nothing is lost by its absence.
  */
-export function ThemeSwitch() {
+export function ThemeSwitch({ iconOnly = false }: { iconOnly?: boolean } = {}) {
   const ready = useSyncExternalStore(
     never,
     () => true,
@@ -156,10 +157,16 @@ export function ThemeSwitch() {
       type="button"
       tone="secondary"
       aria-pressed={theme === 'dark'}
+      aria-label={iconOnly ? 'حالت تیره' : undefined}
+      title={iconOnly ? 'تغییر حالت روشن و تیره' : undefined}
       onClick={choose}
-      className="shrink-0 whitespace-nowrap aria-pressed:bg-surface-sunken"
+      className={
+        iconOnly
+          ? 'size-11 shrink-0 rounded-xl p-0 aria-pressed:bg-surface-sunken'
+          : 'shrink-0 whitespace-nowrap aria-pressed:bg-surface-sunken'
+      }
     >
-      حالت تیره
+      {iconOnly ? (theme === 'dark' ? <Sun size={20} aria-hidden /> : <Moon size={20} aria-hidden />) : 'حالت تیره'}
     </Button>
   );
 }

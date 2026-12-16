@@ -7,107 +7,255 @@ import {
   useState,
   useSyncExternalStore,
   type ComponentPropsWithoutRef,
-  type ReactNode,
 } from 'react';
 
-import { jalaliOfCalendarDay, jalaliOfWallClock } from '@/lib/format';
+import { toPersianDigits } from '@/lib/format';
 
-/**
- * A native date (or date-and-time) input that says which calendar it is in and
- * shows what it holds in Jalali.
- *
- * The browser's own control is Gregorian and Latin whatever the page is: the
- * demo run (2026-10-24, defect 7) showed «mm/dd/yyyy» on a screen where every
- * other date is Jalali. docs/16 § 16.3 asks for Jalali input; a full Jalali
- * picker is a separate follow-up, and until then this is the honest interim:
- *
- *  - a line under the control that **names the format** in Persian (always in
- *    the HTML, so it is there without JavaScript too);
- *  - once the page runs, the chosen day **in Jalali** beside it, the one the
- *    server will store (`jalaliOfCalendarDay` is pinned to the servers' own
- *    Tehran readings), announced politely when it changes.
- *
- * Nothing about the value changes: the input keeps its `name`, its
- * `defaultValue` and its native `YYYY-MM-DD` / `YYYY-MM-DDTHH:mm` value, so the
- * calendar-day and instant semantics of the actions are untouched, and an empty
- * or impossible value is still sent as it is and refused by the server.
- *
- * The echo reads the element, not React state: React 19 resets an uncontrolled
- * form after its action answers, which fires no `change`, so the echo also
- * listens for the form's `reset` and re-reads when the default changes.
- */
+import {
+  canonicalDateInput,
+  currentJalaliDate,
+  displayJalaliInput,
+  jalaliDaysInMonth,
+  JALALI_MONTHS,
+  splitJalaliInput,
+  toJalaliInput,
+} from '@/lib/format/jalali-input';
+
+import { controlClassName } from './Field';
+
 export type JalaliDateInputProps = Omit<ComponentPropsWithoutRef<'input'>, 'type'> & {
   type: 'date' | 'datetime-local';
 };
 
-const FORMAT_LINE: Record<JalaliDateInputProps['type'], string> = {
-  date: 'تاریخ را میلادی و به قالب مرورگر وارد کنید؛ معادل شمسی آن در همین‌جا دیده می‌شود.',
-  'datetime-local':
-    'تاریخ را میلادی و به قالب مرورگر، ساعت را به وقت تهران وارد کنید؛ معادل شمسی آن در همین‌جا دیده می‌شود.',
-};
+const subscribeNever = () => () => undefined;
+const FORMAT_ERROR = 'تاریخ شمسی را به قالب نشان‌داده‌شده وارد کنید.';
 
-function echoOf(type: JalaliDateInputProps['type'], value: string): string | null {
-  return type === 'date' ? jalaliOfCalendarDay(value) : jalaliOfWallClock(value);
+/** Display the Jalali calendar while submitting the form's existing Gregorian value. */
+export function JalaliDateInput(props: JalaliDateInputProps) {
+  const hydrated = useSyncExternalStore(
+    subscribeNever,
+    () => true,
+    () => false,
+  );
+  const formatId = useId();
+  const withTime = props.type === 'datetime-local';
+  const describedBy = [props['aria-describedby'], formatId].filter(Boolean).join(' ');
+
+  // Keep the native, named control functional when JavaScript is unavailable.
+  if (!hydrated) {
+    return (
+      <>
+        <input {...props} aria-describedby={describedBy} />
+        <p id={formatId} className="text-xs text-content-subtle">
+          تاریخ را میلادی{withTime ? ' و ساعت را به وقت تهران' : ''} وارد کنید.
+        </p>
+      </>
+    );
+  }
+
+  return (
+    <JalaliControl
+      key={String(props.defaultValue ?? '')}
+      {...props}
+      aria-describedby={describedBy}
+      formatId={formatId}
+    />
+  );
 }
 
-export function JalaliDateInput({ type, ...input }: JalaliDateInputProps): ReactNode {
-  const ref = useRef<HTMLInputElement>(null);
-  const base = useId();
-  const formatId = `${base}-format`;
-  const echoId = `${base}-jalali`;
-  const [echo, setEcho] = useState<string | null>(null);
-  const ready = useHydrated();
-  const defaultValue = input.defaultValue;
+function JalaliControl({
+  type,
+  defaultValue,
+  name,
+  form,
+  disabled,
+  readOnly,
+  min,
+  max,
+  formatId,
+  ...input
+}: JalaliDateInputProps & { formatId: string }) {
+  const withTime = type === 'datetime-local';
+  const initial = toJalaliInput(String(defaultValue ?? ''));
+  const [value, setValue] = useState(initial);
+  const [showCalendar, setShowCalendar] = useState(false);
+  const control = useRef<HTMLInputElement>(null);
+  const calendar = useRef<HTMLDetailsElement>(null);
+  const toggle = useRef<HTMLElement>(null);
+  const canonical = canonicalDateInput(value, withTime);
+  const outOfRange =
+    canonical !== null &&
+    ((min !== undefined && canonical < String(min)) ||
+      (max !== undefined && canonical > String(max)));
+  const error = outOfRange
+    ? 'تاریخ خارج از بازهٔ مجاز است.'
+    : value.trim() !== '' && canonical === null
+      ? FORMAT_ERROR
+      : '';
 
-  // `defaultValue` in the dependencies: a refused form comes back with its own
-  // value in the DOM without an event the listeners would see.
   useEffect(() => {
-    const element = ref.current;
-    if (!element) return;
-    const read = () => setEcho(echoOf(type, element.value));
-    const afterReset = () => setTimeout(read, 0);
-    read();
-    element.addEventListener('input', read);
-    element.addEventListener('change', read);
-    element.form?.addEventListener('reset', afterReset);
-    return () => {
-      element.removeEventListener('input', read);
-      element.removeEventListener('change', read);
-      element.form?.removeEventListener('reset', afterReset);
+    const element = control.current;
+    const owner = element?.form;
+    const reset = () => {
+      setValue(initial);
+      if (calendar.current) calendar.current.open = false;
     };
-  }, [type, defaultValue]);
+    owner?.addEventListener('reset', reset);
+    return () => owner?.removeEventListener('reset', reset);
+  }, [initial]);
 
-  const describedBy = [input['aria-describedby'], formatId, ready ? echoId : null]
-    .filter(Boolean)
-    .join(' ');
+  useEffect(() => {
+    control.current?.setCustomValidity(error);
+  }, [error]);
+
+  function selectDate(date: string) {
+    setValue(date);
+    if (calendar.current) calendar.current.open = false;
+    control.current?.focus();
+  }
 
   return (
     <>
-      <input {...input} ref={ref} type={type} aria-describedby={describedBy} />
+      <input
+        {...input}
+        ref={control}
+        type="text"
+        form={form}
+        value={value}
+        onChange={(event) => {
+          setValue(event.currentTarget.value);
+          input.onChange?.(event);
+        }}
+        disabled={disabled}
+        readOnly={readOnly}
+        placeholder={withTime ? '۱۴۰۵/۰۶/۲۸ ۰۹:۳۰' : '۱۴۰۵/۰۶/۲۸'}
+        dir="ltr"
+        autoComplete="off"
+        data-jalali-for={name}
+        aria-invalid={error ? true : input['aria-invalid']}
+      />
+      <input type="hidden" name={name} form={form} value={canonical ?? ''} disabled={disabled} />
       <p id={formatId} className="text-xs text-content-subtle">
-        {FORMAT_LINE[type]}
+        {withTime ? 'تاریخ شمسی و ساعت به وقت تهران' : 'تاریخ شمسی به ترتیب سال، ماه و روز'}
       </p>
-      {ready ? (
-        <output
-          id={echoId}
-          htmlFor={input.id}
-          className="text-sm text-content"
-          data-testid="jalali-echo"
+      {disabled || readOnly ? null : (
+        <details
+          ref={calendar}
+          className="text-sm"
+          onToggle={(event) => setShowCalendar(event.currentTarget.open)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Escape' || !calendar.current?.open) return;
+            event.preventDefault();
+            calendar.current.open = false;
+            toggle.current?.focus();
+          }}
         >
-          {echo ? `معادل شمسی: ${echo}` : 'تاریخی انتخاب نشده است'}
-        </output>
-      ) : null}
+          <summary
+            ref={toggle}
+            className="w-fit cursor-pointer rounded text-content underline underline-offset-4"
+          >
+            انتخاب از تقویم شمسی
+          </summary>
+          {showCalendar ? (
+            <CalendarFields key={value} value={value} withTime={withTime} onSelect={selectDate} />
+          ) : null}
+        </details>
+      )}
     </>
   );
 }
 
-const subscribeNever = () => () => undefined;
+function CalendarFields({
+  value,
+  withTime,
+  onSelect,
+}: {
+  value: string;
+  withTime: boolean;
+  onSelect: (date: string) => void;
+}) {
+  const [todayYear, todayMonth, todayDay] = currentJalaliDate();
+  const parsed = canonicalDateInput(value, withTime) ? splitJalaliInput(value) : null;
+  const [year, setYear] = useState(parsed?.[0] ?? todayYear);
+  const [month, setMonth] = useState(parsed?.[1] ?? todayMonth);
+  const [day, setDay] = useState(parsed?.[2] ?? todayDay);
+  const [time, setTime] = useState(toPersianDigits(parsed?.[3] ?? ''));
+  const lastDay = jalaliDaysInMonth(year, month);
+  const selection = displayJalaliInput(year, month, Math.min(day, lastDay), time);
+  const firstYear = todayYear - 100;
+  const lastYear = todayYear + 25;
+  const years = Array.from({ length: lastYear - firstYear + 1 }, (_, index) => firstYear + index);
+  if (year < firstYear) years.unshift(year);
+  if (year > lastYear) years.push(year);
 
-/** False in the server's HTML and while hydrating, true once the client runs. */
-function useHydrated(): boolean {
-  return useSyncExternalStore(
-    subscribeNever,
-    () => true,
-    () => false,
+  return (
+    <fieldset className="mt-2 rounded-lg border border-border bg-surface-raised p-3">
+      <legend className="px-1 font-medium">تقویم شمسی</legend>
+      <div className="grid grid-cols-3 gap-2">
+        <label className="flex min-w-0 flex-col gap-1">
+          سال
+          <select
+            value={year}
+            onChange={(event) => setYear(Number(event.target.value))}
+            className={controlClassName}
+          >
+            {years.map((option) => (
+              <option key={option} value={option}>
+                {toPersianDigits(String(option))}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex min-w-0 flex-col gap-1">
+          ماه
+          <select
+            value={month}
+            onChange={(event) => setMonth(Number(event.target.value))}
+            className={controlClassName}
+          >
+            {JALALI_MONTHS.map((label, index) => (
+              <option key={label} value={index + 1}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex min-w-0 flex-col gap-1">
+          روز
+          <select
+            value={Math.min(day, lastDay)}
+            onChange={(event) => setDay(Number(event.target.value))}
+            className={controlClassName}
+          >
+            {Array.from({ length: lastDay }, (_, index) => index + 1).map((option) => (
+              <option key={option} value={option}>
+                {toPersianDigits(String(option))}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {withTime ? (
+        <label className="mt-2 flex flex-col gap-1">
+          ساعت به وقت تهران
+          <input
+            className={controlClassName}
+            dir="ltr"
+            autoComplete="off"
+            placeholder="۰۹:۳۰"
+            value={time}
+            onChange={(event) => setTime(event.target.value)}
+          />
+        </label>
+      ) : null}
+      <button
+        type="button"
+        className="mt-2 min-h-10 rounded-md border border-border px-3 font-medium disabled:opacity-50"
+        onClick={() => onSelect(selection)}
+        disabled={!canonicalDateInput(selection, withTime)}
+      >
+        اعمال تاریخ
+      </button>
+    </fieldset>
   );
 }

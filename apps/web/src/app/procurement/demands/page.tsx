@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 
-import { Alert, AppShell, Button, PageHeader, TopBar } from '@/ui';
+import { Alert, AppShell, PageHeader, TopBar } from '@/ui';
 import { PENDING_UNCHECKED_MESSAGE, isDemandStatus } from '@/lib/demand-commands';
 import { currentSession } from '@/server/current-session';
 import { canUseDemands } from '@/server/demand-commands';
@@ -9,13 +9,13 @@ import { fetchDemands, type DemandListQuery } from '@/server/demands';
 import { webServerEnv } from '@/server/env';
 import { pageContext, pageParams } from '@/server/page-context';
 import {
-  actingOrganizationLabel,
   actingScope,
   sessionWriteRoles,
 } from '@/server/session-organization';
 import { readReleaseFeedback } from '@/server/release-feedback';
 import { readUnresolved, releaseToken } from '@/server/unresolved-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { ReleaseFeedback } from '@/app/ReleaseFeedback';
 
 import { DemandForm } from './DemandForm';
@@ -68,14 +68,7 @@ export default async function DemandsPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/procurement/demands" />}
     >

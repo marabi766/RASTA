@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { DISPUTE_COMMANDS } from '@/lib/transaction-dispute-fields';
 import { currentSession } from '@/server/current-session';
@@ -10,10 +10,10 @@ import { mintDisputeSubmission } from '@/server/dispute-replay';
 import { submissionBinding } from '@/server/submission';
 import { disputeCommandsFor, fetchTransaction } from '@/server/transactions';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { TransactionDetailScreen } from './TransactionDetailScreen';
 import {
-  actingOrganizationLabel,
   actingScope,
   sessionAuthority,
 } from '@/server/session-organization';
@@ -73,14 +73,7 @@ export default async function TransactionPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/wallet" />}
     >

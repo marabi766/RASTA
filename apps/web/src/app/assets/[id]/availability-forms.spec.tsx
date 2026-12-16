@@ -166,8 +166,9 @@ describe('the declare form', () => {
     for (const name of ['available', 'reason'])
       expect(container.querySelector(`[name="${name}"]`)).toBeRequired();
     for (const name of ['fromAt', 'toAt']) {
-      expect(container.querySelector(`[name="${name}"]`)).toHaveAttribute('type', 'date');
-      expect(container.querySelector(`[name="${name}"]`)).not.toBeRequired();
+      const input = container.querySelector(`[data-jalali-for="${name}"]`);
+      expect(input).toHaveAttribute('type', 'text');
+      expect(input).not.toBeRequired();
     }
     expect(screen.getByText(/خالی یعنی از همین اکنون/)).toBeInTheDocument();
     expect(screen.getByText(/خالی یعنی تا زمانی که ابطال شود/)).toBeInTheDocument();

@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import Link from 'next/link';
 
 import {
@@ -116,7 +117,7 @@ export function ShipmentScreen({
           <div>
             <dt className="text-content-muted">سازمان گیرنده</dt>
             <dd>
-              <Identifier>{data.consigneeOrganizationId}</Identifier>
+              <OrganizationReference id={data.consigneeOrganizationId} />
             </dd>
           </div>
           {data.orderReference ? (

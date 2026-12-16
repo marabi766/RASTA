@@ -1,3 +1,27 @@
+import {
+  Activity,
+  Banknote,
+  Building2,
+  ChartNoAxesCombined,
+  CircleGauge,
+  CircleHelp,
+  ClipboardList,
+  Construction,
+  FileText,
+  Gavel,
+  Handshake,
+  House,
+  Shield,
+  ShoppingCart,
+  Store,
+  Truck,
+  Undo2,
+  Users,
+  Wallet,
+  Warehouse,
+  Wrench,
+  type LucideIcon,
+} from 'lucide-react';
 import type { SidebarItem } from '@/ui';
 
 /**
@@ -99,4 +123,53 @@ export function portalNavFor(options: {
   const at = items.findIndex((item) => item.href === '/wallet');
   const index = at === -1 ? items.length : at + 1;
   return [...items.slice(0, index), SETTLEMENTS_NAV_ITEM, ...items.slice(index)];
+}
+
+export const FLEET_INSIGHTS_NAV_ITEM: SidebarItem = { href: '/fleet-insights', label: 'تحلیل ناوگان' };
+export const PLATFORM_ORGANIZATIONS_NAV_ITEM: SidebarItem = {
+  href: '/platform/organizations',
+  label: 'مدیریت سازمان‌ها',
+};
+export const PLATFORM_ADMIN_NAV_ITEM: SidebarItem = { href: '/platform', label: 'مدیریت سامانه' };
+export const WORK_REPORT_NAV_ITEM: SidebarItem = { href: '/work-report', label: 'گزارش کار' };
+export const PORTAL_HELP_NAV_ITEM: SidebarItem = { href: '/help', label: 'راهنما' };
+
+const FLEET_GROUP = 'ناوگان';
+const PROCUREMENT_GROUP = 'تدارکات و بازار';
+const CONSTRUCTION_GROUP = 'عملیات عمرانی';
+const FINANCE_GROUP = 'مالی';
+const ADMINISTRATION_GROUP = 'مدیریت';
+
+interface NavigationAppearance {
+  readonly icon: LucideIcon;
+  readonly group?: string;
+}
+
+const NAVIGATION_APPEARANCE: Readonly<Partial<Record<string, NavigationAppearance>>> = {
+  '/': { icon: House },
+  '/assets': { icon: Truck, group: FLEET_GROUP },
+  '/drivers': { icon: Users, group: FLEET_GROUP },
+  '/usage': { icon: CircleGauge, group: FLEET_GROUP },
+  '/fleet-insights': { icon: ChartNoAxesCombined, group: FLEET_GROUP },
+  '/maintenance': { icon: Wrench, group: FLEET_GROUP },
+  '/orders': { icon: ShoppingCart, group: PROCUREMENT_GROUP },
+  '/returns': { icon: Undo2, group: PROCUREMENT_GROUP },
+  '/marketplace': { icon: Store, group: PROCUREMENT_GROUP },
+  '/inventory': { icon: Warehouse, group: PROCUREMENT_GROUP },
+  '/suppliers': { icon: Handshake, group: PROCUREMENT_GROUP },
+  '/procurement/demands': { icon: ClipboardList, group: PROCUREMENT_GROUP },
+  '/projects': { icon: Construction, group: CONSTRUCTION_GROUP },
+  '/tenders': { icon: Gavel, group: CONSTRUCTION_GROUP },
+  '/contracts': { icon: FileText, group: CONSTRUCTION_GROUP },
+  '/wallet': { icon: Wallet, group: FINANCE_GROUP },
+  '/settlements': { icon: Banknote, group: FINANCE_GROUP },
+  '/organizations': { icon: Building2, group: ADMINISTRATION_GROUP },
+  '/platform': { icon: Shield, group: ADMINISTRATION_GROUP },
+  '/platform/organizations': { icon: Building2, group: ADMINISTRATION_GROUP },
+  '/work-report': { icon: Activity, group: ADMINISTRATION_GROUP },
+  '/help': { icon: CircleHelp, group: 'پشتیبانی' },
+};
+
+export function portalNavAppearance(href: string): NavigationAppearance | undefined {
+  return Object.hasOwn(NAVIGATION_APPEARANCE, href) ? NAVIGATION_APPEARANCE[href] : undefined;
 }

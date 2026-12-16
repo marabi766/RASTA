@@ -441,9 +441,9 @@ describe('the contract page: «حالت نمایشی» (Q-14)', () => {
     expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
   });
 
-  it('says the provider is unknown in its place; signing moves no money, so nothing is withheld', () => {
+  it('still offers signing when disclosure is unavailable', () => {
     contractPage(DRAFT, {}, { demoMode: 'UNKNOWN' });
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
     expect(screen.queryByText('حالت نمایشی')).toBeNull();
     expect(screen.queryByText(/اکنون در دسترس نیست/)).toBeNull();
   });
