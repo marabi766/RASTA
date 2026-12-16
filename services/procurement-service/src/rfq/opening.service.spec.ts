@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { generateSealingKeyPair } from '@rasta/sealing';
+import { expectNotDisclosed } from '@rasta/testing';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import { EventPublisher } from '../events/publisher';
@@ -42,6 +43,8 @@ function snapshot(asOf = openingTime.toISOString(), memberships = [{ organizatio
 }
 
 interface Fact {
+  id: string;
+  streamSeq: bigint;
   organizationId: string;
   aggregateId: string;
   createdAt: Date;
@@ -147,16 +150,33 @@ function fixture(forge = false) {
         proofs.push({ ...data, expiresAt: new Date(data.expiresAt) }),
       ),
       findMany: jest.fn(
-        async ({ where, take }: { where: ReturnType<typeof withdrawalScope>; take: number }) =>
+        async ({
+          where,
+          take,
+        }: {
+          where: ReturnType<typeof withdrawalScope> & { key?: string };
+          take: number;
+        }) =>
           proofs
             .filter(
-              (p) => p.organizationId === where.organizationId && p.endpoint === where.endpoint,
+              (p) =>
+                p.organizationId === where.organizationId &&
+                p.endpoint === where.endpoint &&
+                (!where.key || p.key === where.key),
             )
             .slice(0, take),
       ),
     },
     outboxMessage: {
-      create: jest.fn(async ({ data }: { data: Fact }) => events.push(data)),
+      create: jest.fn(async ({ data }: { data: Omit<Fact, 'streamSeq'> & { streamSeq: number } }) =>
+        events.push({ ...data, streamSeq: BigInt(data.streamSeq) }),
+      ),
+      findFirst: jest.fn(
+        async ({ where }: { where: Pick<Fact, 'id' | 'organizationId'> }) =>
+          events.find(
+            (fact) => fact.organizationId === where.organizationId && fact.id === where.id,
+          ) ?? null,
+      ),
       findMany: jest.fn(async ({ where, take }: { where: FactFilter; take: number }) =>
         events
           .filter(
@@ -453,6 +473,130 @@ describe('RFQ opening', () => {
     },
   );
 
+  it.each([167, 169])(
+    'confirms at hour %i and replays after the proposal relay row ages out',
+    async (hour) => {
+      const f = fixture();
+      const proposal = await f.propose();
+      const hourMs = 60 * 60 * 1000;
+      const event = f.events[0]!;
+      event.publishedAt = new Date(atOffset(1000));
+      const advance = (hours: number): void => {
+        const now = new Date(atOffset(hours * hourMs));
+        f.now.mockResolvedValue(now);
+        f.read.mockResolvedValue(snapshot(now.toISOString()));
+        if (f.events.includes(event) && now.getTime() - event.publishedAt!.getTime() > 168 * hourMs)
+          expect(f.events.shift()).toBe(event);
+      };
+      advance(hour);
+      const opened = await f.call(second, proposal);
+      advance(hour + 2);
+      expect(f.events.map((row) => row.eventName)).toEqual(['QUOTATIONS_OPENED']);
+      expect(await f.call(second, proposal)).toEqual(opened);
+      expect(f.unwrap).toHaveBeenCalledTimes(1);
+      expect(f.moveRfq).toHaveBeenCalledTimes(1);
+      expect(f.enqueue).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('replays both receipts after a short retention purge without exposing actors or prices', async () => {
+    const f = fixture();
+    const proposal = await f.propose();
+    const result = await f.call(second, proposal);
+    const delayed = new Date(atOffset(2 * 60 * 60 * 1000));
+    f.now.mockResolvedValue(delayed);
+    f.read.mockResolvedValue(snapshot(delayed.toISOString()));
+    expect(f.events.splice(0)).toHaveLength(2);
+    expect(f.proofs).toHaveLength(2);
+    for (const proof of f.proofs) {
+      expect(proof.expiresAt.getTime()).toBeGreaterThan(delayed.getTime());
+      expectNotDisclosed(proof, [
+        price,
+        supplier,
+        first,
+        second,
+        proposal.digest,
+        proposal.subjectHash,
+      ]);
+    }
+    expect(await f.propose()).toEqual(proposal);
+    expect(await f.call(second, proposal)).toEqual(result);
+    expect(f.moveRfq).toHaveBeenCalledTimes(1);
+    expect(f.unwrap).toHaveBeenCalledTimes(1);
+    expect(f.enqueue).toHaveBeenCalledTimes(2);
+    expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['missing', 'tenant', 'digest', 'sequence', 'event', 'time', 'retained payload'])(
+    'blocks delayed confirmation before unwrap with conflicting proposal evidence (%s)',
+    async (change) => {
+      const f = fixture();
+      const proposal = await f.propose();
+      const delayed = new Date(atOffset(169 * 60 * 60 * 1000));
+      f.now.mockResolvedValue(delayed);
+      f.read.mockResolvedValue(snapshot(delayed.toISOString()));
+      const proof = f.proofs[0]!;
+      if (change === 'retained payload') f.events[0]!.payload.payload.actorId = second;
+      else f.events.shift();
+      if (change === 'missing') f.proofs.shift();
+      if (change === 'tenant') proof.organizationId = supplier;
+      if (change === 'digest') proof.requestHash += 'x';
+      if (change === 'sequence') proof.responseBody = '2';
+      if (change === 'event') proof.claimToken += 'x';
+      if (change === 'time') proof.createdAt = later;
+      await expectRefusal(f, proposal);
+    },
+  );
+
+  it.each(['missing', 'tenant', 'digest', 'sequence', 'time', 'expiry'])(
+    'refuses a corrupt confirmation proof after relay cleanup (%s)',
+    async (change) => {
+      const f = fixture();
+      const proposal = await f.propose();
+      await f.call(second, proposal);
+      const delayed = new Date(atOffset(2 * 60 * 60 * 1000));
+      f.now.mockResolvedValue(delayed);
+      f.read.mockResolvedValue(snapshot(delayed.toISOString()));
+      f.events.length = 0;
+      const proof = f.proofs[1]!;
+      if (change === 'missing') f.proofs.pop();
+      if (change === 'tenant') proof.organizationId = supplier;
+      if (change === 'digest') proof.requestHash += 'x';
+      if (change === 'sequence') proof.responseBody = '3';
+      if (change === 'time') proof.createdAt = later;
+      if (change === 'expiry') proof.expiresAt = later;
+      await expect(f.call(second, proposal)).rejects.toMatchObject({ status: 500 });
+      expect(f.moveRfq).toHaveBeenCalledTimes(1);
+      expect(f.unwrap).toHaveBeenCalledTimes(1);
+      expect(f.enqueue).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('binds a purged opening to the selected proposal even without a receipt target', async () => {
+    const f = fixture();
+    const other = await f.propose();
+    f.now.mockResolvedValue(new Date(atOffset(1)));
+    const chosen = openingProposalSchema.parse(await f.call(first, undefined, {}, 'chosen-key'));
+    const result = await f.call(second, chosen);
+    const delayed = new Date(atOffset(2 * 60 * 60 * 1000));
+    f.now.mockResolvedValue(delayed);
+    f.read.mockResolvedValue(snapshot(delayed.toISOString()));
+    f.events.length = 0;
+    f.targets.clear();
+    await expect(f.call(second, other)).rejects.toMatchObject({ status: 500 });
+    expect(await f.call(second, chosen)).toEqual(result);
+    expect(f.unwrap).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not certify two indistinguishable proposal events for the same actor and instant', async () => {
+    const f = fixture();
+    await f.propose();
+    await expect(f.call(first, undefined, {}, 'other-key')).rejects.toMatchObject({ status: 500 });
+    expect(f.proofs).toHaveLength(1);
+    expect(f.saved.has('other-key')).toBe(false);
+    expect(f.unwrap).not.toHaveBeenCalled();
+  });
+
   it('selects the exact committed proposal when several were issued', async () => {
     const f = fixture();
     await f.propose();
@@ -535,6 +679,7 @@ describe('RFQ opening', () => {
     const proposal = await f.propose();
     for (const changes of [{ issuer: 'another' }, { subject: 'another' }])
       await expect(f.call(first, undefined, changes)).rejects.toMatchObject({ status: 500 });
+    f.now.mockResolvedValue(new Date(atOffset(1)));
     const other = await f.call(first, undefined, {}, 'other-key');
     f.saved.set('propose-key', other);
     await expect(f.propose()).rejects.toMatchObject({ status: 500 });

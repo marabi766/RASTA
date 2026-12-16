@@ -24,6 +24,7 @@ import {
   closedAtProposal,
   invalidOpeningResult,
   proposalEvidence,
+  recordOpeningDecision,
 } from './opening-replay';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import {
@@ -154,6 +155,7 @@ export class RfqOpeningService {
               invalidOpeningResult();
             await assertOpeningEvidence(
               this.prisma.client,
+              { keys: this.keys, clock: this.clock },
               current,
               proposal,
               dto.proposal
@@ -255,7 +257,9 @@ export class RfqOpeningService {
         const current = await openingRows(tx, locked);
         if ((await openingSnapshot(tx, locked, current, audit, this.keys)) !== snapshot)
           integrityFailure();
-        const evidence = proposal && (await proposalEvidence(tx, locked, proposal));
+        const evidence =
+          proposal &&
+          (await proposalEvidence(tx, { keys: this.keys, clock: this.clock }, locked, proposal));
         // Evidence checks and lock waits can outlive either participant's authorization.
         const now = await this.clock.now(tx);
         for (const asOf of membershipTimes) assertFreshMemberships(asOf, now, this.env);
@@ -269,10 +273,15 @@ export class RfqOpeningService {
         if (!proposal) {
           const result = this.propose(locked, actor, snapshot, now);
           await this.audit(tx, locked, now, { outcome: 'PROPOSED' });
+          await recordOpeningDecision(tx, this.keys, locked, result);
           return fence.complete(tx, result, result.salt);
         }
         verifyEnvelopes(this.keys, locked, current, audit);
         const moved = await this.repository.moveRfq(tx, locked, 'EVALUATING', { updatedAt: now });
+        const confirmation = {
+          actorId: actor.userId,
+          quotationCount: current.filter((row) => row.status === 'SUBMITTED').length,
+        };
         await this.publisher.enqueue(tx, {
           eventName: 'QUOTATIONS_OPENED',
           organizationId,
@@ -282,12 +291,12 @@ export class RfqOpeningService {
             rfqId: id,
             organizationId,
             rfqVersion: moved.version,
-            actorId: actor.userId,
+            ...confirmation,
             proposedBy: proposal.proposedBy,
             outcome: 'OPENED',
-            quotationCount: current.filter((row) => row.status === 'SUBMITTED').length,
           },
         });
+        await recordOpeningDecision(tx, this.keys, moved, proposal, confirmation);
         return fence.complete(
           tx,
           { rfqId: id, status: 'EVALUATING', version: moved.version },
