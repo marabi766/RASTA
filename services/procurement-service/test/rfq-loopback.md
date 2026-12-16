@@ -38,19 +38,81 @@ pnpm --filter @rasta/sealing --filter '@rasta/api-gateway...' --workspace-concur
 
 The test intercepts the supported selectors below the Prisma tenant extension.
 It simulates invitation joins, locks and temporary idempotency claims. Redis rate limiting,
-the database clock, Kafka and scheduled work use fixtures. A stale withdrawal must reach
-revision checking one millisecond before close (409) and fail on the window at equality
+the database clock, supplier standing, Kafka and scheduled work use fixtures. Only the
+invited supplier with the supplier role can obtain a standing response. Stale submissions
+and withdrawals must reach revision checking one millisecond before close (409)
+and fail on the window at equality
 and one millisecond later (422). A successful write fails the test. The RFQ stays
 published across all three cases to isolate the clock check from the close sweeper.
 
 The test observes serialized responses, headers and request URLs at both HTTP hops
 before the portal can filter data. It checks rendered HTML, login redirects, error
-envelopes, web console calls and both child output streams for seeded price, answer
-and ciphertext markers. Both services must emit logs. The public withdrawal path
-contains `quotations`, so errors may echo that route but never a quotations field.
+envelopes, web console calls and both child output streams for synthetic prices,
+line totals, answers, notes and ciphertext markers. Both services must emit logs.
+The quotation routes contain `quotations`, so errors may echo the route but never a quotations field.
 Observations stay in memory. No request headers are copied into the observations.
 
-## Local evidence
+## Submission refusal evidence
+
+Tested `c0e29ec91b4f01ab59bc969db9943f82602e5c4a`, tree
+`928795f1ee056fbcd8e14c3196554a562de56f0f`, against clean local base
+`f83054062242705e3962aa2a66c2ef1420f638b2`. Only the web loopback (+90/−37)
+and procurement fixture (+15) changed. No untracked files. This record follows
+in a documentation commit. The adversarial diff review used that local base because
+`origin/main` was unavailable in the isolated clone.
+
+On 2026-12-16 UTC, 684 focused tests passed across 29 suites. No failures, skips
+or timeouts in these Jest runs. Coverage was not measured. The unaffected suites
+ran before the fixture edits. Counts exclude the nine baseline cases and an
+intermediate 14-case run. Only terminal summaries are retained.
+
+| Check                         | Start–end UTC     | Exit | Result                                                           |
+| ----------------------------- | ----------------- | ---- | ---------------------------------------------------------------- |
+| Gateway build                 | 05:40:01–05:40:05 | 0    | Compiled                                                         |
+| Gateway Jest                  | 05:40:50–05:41:04 | 0    | 171/171, 6 suites                                                |
+| Procurement Jest              | 05:40:59–05:41:18 | 0    | 192/192, 12 suites                                               |
+| Web Jest                      | 05:41:18–05:41:36 | 0    | 286/286, 8 suites                                                |
+| Gateway typecheck             | 05:42:21–05:42:31 | 0    | Clean                                                            |
+| Event contracts               | 05:42:22–05:42:25 | 0    | 21/21, 2 suites                                                  |
+| Initial ESLint                | 05:43:39–05:43:58 | 1    | Web loopback 29:41, `@typescript-eslint/consistent-type-imports` |
+| Procurement typecheck         | 05:43:55–05:44:12 | 0    | Clean                                                            |
+| Web loopback                  | 05:44:40–05:44:48 | 0    | 14/14, 1 suite                                                   |
+| ESLint after type-only import | 05:44:41–05:44:53 | 0    | Both files clean                                                 |
+| Web typecheck                 | 05:44:54–05:45:02 | 0    | Clean                                                            |
+| Prettier                      | 05:45:05–05:45:07 | 0    | Both files clean                                                 |
+
+Commands use the offline environment, `bounded`, `focused_jest` and `files`
+definitions in the earlier evidence below.
+
+```bash
+(cd services/api-gateway && bounded pnpm run build)
+(cd services/api-gateway && focused_jest src/config/routes.spec.ts src/http/{error-path,gateway-hardening}.spec.ts src/proxy/{proxy.service,proxy.internal-header,rate-limit-scope}.spec.ts)
+(cd services/procurement-service && focused_jest src/access/access.spec.ts src/demand/{aggregation-window.sweeper,demand.state-machine}.spec.ts src/quotation/quotation.spec.ts src/rfq/{early-rejection,rfq-close.sweeper,rfq.state-machine,supplier-standing.client}.spec.ts src/prisma/tenant-scope.spec.ts src/shared/{idempotency,refusal,body-parser}.spec.ts)
+(cd apps/web && focused_jest src/app/procurement/discovery/{discovery,routes}.spec.tsx src/server/{rfqs,gateway,demands}.spec.ts src/app/procurement/demands/demands.spec.tsx src/app/procurement/demands/demand-actions.spec.ts src/server/demand-commands.contract.spec.ts)
+(cd packages/contracts && focused_jest src/events/procurement-{quotation,rfq}.spec.ts)
+(cd apps/web && focused_jest src/test/procurement/rfq-loopback.integration.ts --testRegex='rfq-loopback\.integration\.ts$')
+for package in services/api-gateway services/procurement-service apps/web; do
+  (cd "$package" && bounded pnpm run typecheck)
+done
+bounded pnpm exec eslint "${files[@]}"
+bounded pnpm exec prettier --check "${files[@]}"
+```
+
+### Adversarial review and blockers
+
+Compared PUT with withdrawal under the same roles and clock boundaries. Buyer and
+wrong-role requests returned 403. The uninvited supplier received 404 even when the
+price times quantity exceeded signed bigint, preventing a quantity probe. The invited
+supplier received 422 for that total and 400 for an invalid revision. Repeating stale
+requests with the same key preserved the refusal. Both hops recorded all five PUT
+refusal statuses. No seeded content appeared in the inspected channels.
+
+The profile blocker above and infrastructure limits below still apply. The test
+supplies capabilities and synthetic standing. No successful write or live integration
+was attempted. Full web lint, repository builds and CI were outside this focused run.
+The earlier unrelated lint finding below remains unverified on this revision.
+
+## Earlier local evidence
 
 Tested code `4f3b6ced2f07974f625699e24fc4e33de0b1643d`,
 tree `730c49be67df5c82e8de685b0021fe7614e10479`, on clean base
@@ -159,7 +221,7 @@ journey check and required CI gates remain pending. No production behavior chang
 | 15   | No      | Fixture refuses domain writes and publishes no events.                            |
 | 16   | No      | No new text input.                                                                |
 | 17   | No      | No changes to length validation.                                                  |
-| 18   | No      | Synthetic price is a string used for disclosure checks only.                      |
+| 18   | Yes     | A decimal string price within bigint overflows on three units and returns 422.    |
 | 19   | No      | Existing Persian pages rendered without new copy.                                 |
 | 20   | Yes     | Child disconnect closes both servers and the test checks clean exit.              |
 | 21   | Yes     | Fresh ports, keys and in-memory records per run.                                  |
