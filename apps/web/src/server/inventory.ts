@@ -63,6 +63,16 @@ const stockItemSchema = z.object({
 
 export type StockItemSummary = z.infer<typeof stockItemSchema>;
 
+const stockIdentity = stockItemSchema.pick({ warehouseId: true }).extend({
+  organizationId: warehouseIdentity.shape.organizationId,
+});
+const stockPageIdentity = z.object({ items: z.array(stockIdentity) });
+// MovementView carries the warehouse but omits its owner. Reject a conflicting
+// owner if supplied, and never expose either field in the ledger projection.
+const movementPageIdentity = z.object({
+  items: z.array(stockIdentity.partial({ organizationId: true })),
+});
+
 const signedQuantity = z.number().int().min(-MAX_STOCK_QUANTITY).max(MAX_STOCK_QUANTITY);
 
 /**
@@ -121,6 +131,26 @@ const shipmentSchema = z.object({
 
 export type ShipmentSummary = z.infer<typeof shipmentSchema>;
 
+type ShipmentSide = 'origin' | 'consignee';
+const shipmentIdentity = shipmentSchema.pick({
+  id: true,
+  organizationId: true,
+  consigneeOrganizationId: true,
+});
+const shipmentPageIdentity = z.object({ items: z.array(shipmentIdentity) });
+
+function matchesShipmentSide(
+  shipment: Pick<ShipmentSummary, 'organizationId' | 'consigneeOrganizationId'>,
+  tenant: string | null,
+  side?: ShipmentSide,
+): boolean {
+  const origin = shipment.organizationId === tenant;
+  const consignee = shipment.consigneeOrganizationId === tenant;
+  if (side === 'origin') return origin;
+  if (side === 'consignee') return consignee;
+  return side === undefined && (origin || consignee);
+}
+
 const trackingSchema = z.object({
   shipmentId: z.string().min(1),
   status: z.string().min(1),
@@ -135,6 +165,18 @@ const trackingSchema = z.object({
 });
 
 export type ShipmentTracking = z.infer<typeof trackingSchema>;
+
+// TrackingView names the consignee and warehouse, but only inventory-service
+// can authorize the warehouse's owner when its organization id is absent.
+const trackingIdentity = shipmentSchema
+  .pick({
+    originWarehouseId: true,
+    consigneeOrganizationId: true,
+  })
+  .extend({
+    shipmentId: trackingSchema.shape.shipmentId,
+    organizationId: shipmentSchema.shape.organizationId.optional(),
+  });
 
 function pageSchema<S extends z.ZodTypeAny>(item: S) {
   return z.object({
@@ -163,7 +205,7 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
-  matchesRequest?: (body: unknown, organizationId: string | null) => boolean,
+  matchesRequest: (body: unknown, organizationId: string | null) => boolean,
 ): Promise<ReadResult<z.infer<S>>> {
   const credential = tenantCredential(session);
   try {
@@ -173,7 +215,7 @@ async function read<S extends z.ZodTypeAny>(
       credential,
     });
 
-    if (matchesRequest && !matchesRequest(response.data, credential.organizationId)) {
+    if (!matchesRequest(response.data, credential.organizationId)) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
     const parsed = schema.safeParse(response.data);
@@ -231,7 +273,15 @@ export function fetchStock(
 ): Promise<ReadResult<StockPage>> {
   const search = new URLSearchParams({ limit: String(STOCK_PER_PAGE), warehouseId });
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/stock?${search.toString()}`, stockPageSchema);
+  return read(session, `/v1/stock?${search.toString()}`, stockPageSchema, (body, tenant) => {
+    const page = stockPageIdentity.safeParse(body);
+    return (
+      page.success &&
+      page.data.items.every(
+        (item) => item.organizationId === tenant && item.warehouseId === warehouseId,
+      )
+    );
+  });
 }
 
 /** The ledger of one warehouse, newest first (`GET /v1/stock/movements`). */
@@ -242,7 +292,22 @@ export function fetchMovements(
 ): Promise<ReadResult<MovementPage>> {
   const search = new URLSearchParams({ limit: String(MOVEMENTS_PER_PAGE), warehouseId });
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/stock/movements?${search.toString()}`, movementPageSchema);
+  return read(
+    session,
+    `/v1/stock/movements?${search.toString()}`,
+    movementPageSchema,
+    (body, tenant) => {
+      const page = movementPageIdentity.safeParse(body);
+      return (
+        page.success &&
+        page.data.items.every(
+          (item) =>
+            item.warehouseId === warehouseId &&
+            (item.organizationId === undefined || item.organizationId === tenant),
+        )
+      );
+    },
+  );
 }
 
 /**
@@ -251,24 +316,48 @@ export function fetchMovements(
  */
 export function fetchShipments(
   session: WebSession,
-  query: { readonly side?: 'origin' | 'consignee'; readonly cursor?: string } = {},
+  { side, cursor }: { readonly side?: ShipmentSide; readonly cursor?: string } = {},
 ): Promise<ReadResult<ShipmentPage>> {
   const search = new URLSearchParams({ limit: String(SHIPMENTS_PER_PAGE) });
-  if (query.side) search.set('side', query.side);
-  if (query.cursor) search.set('cursor', query.cursor);
-  return read(session, `/v1/shipments?${search.toString()}`, shipmentPageSchema);
+  if (side) search.set('side', side);
+  if (cursor) search.set('cursor', cursor);
+  return read(session, `/v1/shipments?${search.toString()}`, shipmentPageSchema, (body, tenant) => {
+    const page = shipmentPageIdentity.safeParse(body);
+    return page.success && page.data.items.every((item) => matchesShipmentSide(item, tenant, side));
+  });
 }
 
 export function fetchShipment(
   session: WebSession,
   shipmentId: string,
 ): Promise<ReadResult<ShipmentSummary>> {
-  return read(session, `/v1/shipments/${encodeURIComponent(shipmentId)}`, shipmentSchema);
+  return read(
+    session,
+    `/v1/shipments/${encodeURIComponent(shipmentId)}`,
+    shipmentSchema,
+    (body, tenant) => {
+      const item = shipmentIdentity.safeParse(body);
+      return item.success && item.data.id === shipmentId && matchesShipmentSide(item.data, tenant);
+    },
+  );
 }
 
 export function fetchShipmentTracking(
   session: WebSession,
   shipmentId: string,
 ): Promise<ReadResult<ShipmentTracking>> {
-  return read(session, `/v1/shipments/${encodeURIComponent(shipmentId)}/tracking`, trackingSchema);
+  return read(
+    session,
+    `/v1/shipments/${encodeURIComponent(shipmentId)}/tracking`,
+    trackingSchema,
+    (body, tenant) => {
+      const item = trackingIdentity.safeParse(body);
+      if (!item.success || item.data.shipmentId !== shipmentId) return false;
+      const { organizationId, consigneeOrganizationId } = item.data;
+      return (
+        organizationId === undefined ||
+        matchesShipmentSide({ organizationId, consigneeOrganizationId }, tenant)
+      );
+    },
+  );
 }

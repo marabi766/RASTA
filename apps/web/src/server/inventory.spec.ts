@@ -1,9 +1,17 @@
 /**
  * @jest-environment node
  */
-import { fetchStock, fetchWarehouse, fetchWarehouses } from './inventory';
+import {
+  fetchMovements,
+  fetchShipment,
+  fetchShipments,
+  fetchShipmentTracking,
+  fetchStock,
+  fetchWarehouse,
+  fetchWarehouses,
+} from './inventory';
 import type { WebSession } from './session';
-import { NoActingOrganization } from './session-organization';
+import { NoActingOrganization, UnresolvedSessionOrganization } from './session-organization';
 import { readOperationalSearchSources } from '@/app/search/records';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -83,7 +91,7 @@ const OTHER_WAREHOUSE = {
 
 const STOCK_ITEM = {
   id: 'SKI_01HZZZZZZZZZZZZZZZZZZZZZZZ',
-  organizationId: 'ORG_SECRET',
+  organizationId: WAREHOUSE.organizationId,
   warehouseId: WAREHOUSE_ID,
   productId: 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ',
   onHandQuantity: 120,
@@ -257,7 +265,9 @@ describe('reading stock', () => {
     const result = await withFetch(impl, () => fetchStock(SESSION, WAREHOUSE_ID));
 
     const serialized = JSON.stringify(result);
-    expect(serialized).not.toContain('ORG_SECRET');
+    expect(result.kind).toBe('OK');
+    expect(serialized).not.toContain(STOCK_ITEM.organizationId);
+    expect(serialized).not.toContain('"organizationId"');
     expect(serialized).not.toContain('"version"');
     expect(serialized).not.toContain('createdAt');
   });
@@ -297,6 +307,182 @@ describe('reading stock', () => {
   });
 });
 
+const MOVEMENT = {
+  id: 'MOV_1',
+  stockItemId: STOCK_ITEM.id,
+  warehouseId: WAREHOUSE_ID,
+  type: 'RECEIPT',
+  onHandDelta: 1,
+  reservedDelta: 0,
+  onHandAfter: 1,
+  reservedAfter: 0,
+  itemVersion: 1,
+  createdAt: WAREHOUSE.createdAt,
+  createdBy: 'USR_PRIVATE',
+};
+
+const INCOMING = {
+  id: 'SHP_1',
+  organizationId: OTHER_WAREHOUSE.organizationId,
+  originWarehouseId: OTHER_WAREHOUSE.id,
+  consigneeOrganizationId: WAREHOUSE.organizationId,
+  status: 'CREATED',
+  createdAt: WAREHOUSE.createdAt,
+  version: 1,
+};
+const UNRELATED = { ...INCOMING, consigneeOrganizationId: 'ORG_THIRD' };
+const TRACKING = {
+  shipmentId: INCOMING.id,
+  originWarehouseId: INCOMING.originWarehouseId,
+  consigneeOrganizationId: INCOMING.consigneeOrganizationId,
+  status: INCOMING.status,
+  events: [],
+};
+
+describe('inventory response binding', () => {
+  const withheld = { kind: 'MALFORMED', correlationId: expect.any(String) };
+
+  it.each([
+    { reason: 'foreign tenant', change: { organizationId: OTHER_WAREHOUSE.organizationId } },
+    { reason: 'missing tenant', change: { organizationId: undefined } },
+    { reason: 'different warehouse', change: { warehouseId: OTHER_WAREHOUSE.id } },
+  ])('withholds the whole stock page for $reason', async ({ change }) => {
+    const row = { ...STOCK_ITEM, id: 'SKI_2', ...change };
+    const { impl } = answering(page([STOCK_ITEM, row], 'CUR_PRIVATE'));
+    expect(await withFetch(impl, () => fetchStock(SESSION, WAREHOUSE_ID))).toStrictEqual(withheld);
+  });
+
+  it.each([
+    { warehouseId: OTHER_WAREHOUSE.id },
+    { warehouseId: undefined },
+    { organizationId: OTHER_WAREHOUSE.organizationId },
+  ])('withholds the whole movement page for %j', async (change) => {
+    const row = { ...MOVEMENT, id: 'MOV_2', ...change };
+    const { impl } = answering(page([MOVEMENT, row], 'CUR_PRIVATE'));
+    expect(await withFetch(impl, () => fetchMovements(SESSION, WAREHOUSE_ID))).toStrictEqual(
+      withheld,
+    );
+  });
+
+  it('allows the recipient to read incoming shipments and tracking without extra fields', async () => {
+    const { impl } = answering(page([INCOMING]));
+    expect(
+      await withFetch(impl, () => fetchShipments(SESSION, { side: 'consignee' })),
+    ).toMatchObject({
+      kind: 'OK',
+      data: { items: [INCOMING] },
+    });
+    expect(
+      await withFetch(answering(INCOMING).impl, () => fetchShipment(SESSION, INCOMING.id)),
+    ).toMatchObject({
+      kind: 'OK',
+      data: INCOMING,
+    });
+    expect(
+      await withFetch(answering(TRACKING).impl, () => fetchShipmentTracking(SESSION, INCOMING.id)),
+    ).toStrictEqual({
+      kind: 'OK',
+      data: { shipmentId: INCOMING.id, status: INCOMING.status, events: [] },
+    });
+  });
+
+  it('withholds all rows and the cursor when a third party shipment slips in', async () => {
+    const { impl } = answering(page([INCOMING, { ...UNRELATED, id: 'SHP_2' }], 'CUR_PRIVATE'));
+    expect(await withFetch(impl, () => fetchShipments(SESSION))).toStrictEqual(withheld);
+  });
+
+  it.each(['origin', 'consignee'] as const)(
+    'enforces the original %s filter even if changed in flight',
+    async (side) => {
+      const outgoing = {
+        ...INCOMING,
+        organizationId: WAREHOUSE.organizationId,
+        originWarehouseId: WAREHOUSE_ID,
+        consigneeOrganizationId: OTHER_WAREHOUSE.organizationId,
+      };
+      const { impl } = answering(page([side === 'origin' ? INCOMING : outgoing]));
+      const query = { side };
+      const result = await withFetch(impl, () => {
+        const pending = fetchShipments(SESSION, query);
+        query.side = side === 'origin' ? 'consignee' : 'origin';
+        return pending;
+      });
+      expect(result).toStrictEqual(withheld);
+    },
+  );
+
+  it.each([UNRELATED, { ...INCOMING, id: 'SHP_2' }])(
+    'rejects unauthorized or substituted shipment %#',
+    async (body) => {
+      expect(
+        await withFetch(answering(body).impl, () => fetchShipment(SESSION, INCOMING.id)),
+      ).toStrictEqual(withheld);
+    },
+  );
+
+  it.each([
+    { shipmentId: 'SHP_2' },
+    { consigneeOrganizationId: undefined },
+    { originWarehouseId: '' },
+    {
+      organizationId: UNRELATED.organizationId,
+      consigneeOrganizationId: UNRELATED.consigneeOrganizationId,
+    },
+  ])('rejects unbound tracking for %j', async (change) => {
+    const { impl } = answering({ ...TRACKING, ...change });
+    expect(await withFetch(impl, () => fetchShipmentTracking(SESSION, INCOMING.id))).toStrictEqual(
+      withheld,
+    );
+  });
+
+  it.each([
+    {
+      name: 'warehouse',
+      body: { ...WAREHOUSE, organizationId: OTHER_WAREHOUSE.organizationId },
+      read: (session: WebSession) => fetchWarehouse(session, WAREHOUSE_ID),
+    },
+    {
+      name: 'stock',
+      body: page([{ ...STOCK_ITEM, organizationId: OTHER_WAREHOUSE.organizationId }]),
+      read: (session: WebSession) => fetchStock(session, WAREHOUSE_ID),
+    },
+    {
+      name: 'shipment list',
+      body: page([UNRELATED]),
+      read: (session: WebSession) => fetchShipments(session),
+    },
+    {
+      name: 'shipment detail',
+      body: UNRELATED,
+      read: (session: WebSession) => fetchShipment(session, INCOMING.id),
+    },
+  ])('rejects the new tenant’s $name if the session switches in flight', async ({ body, read }) => {
+    const session = { ...SESSION };
+    const result = await withFetch<unknown>(answering(body).impl, () => {
+      const pending = read(session);
+      session.organizationId = OTHER_WAREHOUSE.organizationId;
+      session.accessToken = actingAccessToken(session.organizationId);
+      return pending;
+    });
+    expect(result).toStrictEqual(withheld);
+  });
+
+  it('makes no shipment or tracking request after the pinned tenant loses access', async () => {
+    const session = { ...SESSION, accessToken: actingAccessToken(OTHER_WAREHOUSE.organizationId) };
+    const { impl, urls } = answering(INCOMING);
+    await expect(withFetch(impl, () => fetchShipments(session))).rejects.toThrow(
+      UnresolvedSessionOrganization,
+    );
+    await expect(withFetch(impl, () => fetchShipment(session, INCOMING.id))).rejects.toThrow(
+      UnresolvedSessionOrganization,
+    );
+    await expect(
+      withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id)),
+    ).rejects.toThrow(UnresolvedSessionOrganization);
+    expect(urls).toEqual([]);
+  });
+});
+
 describe('what the service answers instead', () => {
   it.each([
     [403, 'FORBIDDEN'],
@@ -308,6 +494,10 @@ describe('what the service answers instead', () => {
       () => fetchWarehouses(SESSION),
       () => fetchWarehouse(SESSION, WAREHOUSE_ID),
       () => fetchStock(SESSION, WAREHOUSE_ID),
+      () => fetchMovements(SESSION, WAREHOUSE_ID),
+      () => fetchShipments(SESSION),
+      () => fetchShipment(SESSION, INCOMING.id),
+      () => fetchShipmentTracking(SESSION, INCOMING.id),
     ];
     for (const run of reads) {
       const { impl } = answering(body, status);
