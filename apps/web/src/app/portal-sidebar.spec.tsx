@@ -44,6 +44,8 @@ it('includes the platform link only for system admins and preserves scoped opera
     '/platform',
     '/platform/organizations',
     '/work-report',
+    '/activity-center',
+    '/calendar',
     '/help',
   ]);
 
@@ -56,6 +58,8 @@ it('includes the platform link only for system admins and preserves scoped opera
     '/assets',
     '/organizations',
     '/fleet-insights',
+    '/activity-center',
+    '/calendar',
     '/help',
   ]);
 });

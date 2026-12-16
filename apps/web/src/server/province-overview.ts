@@ -1,6 +1,7 @@
 import { organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
+import { formatJalaliDate } from '@/lib/format/datetime';
 import { normalizePersianText, withoutBidiControls } from '@/lib/format';
 
 import {
@@ -16,6 +17,7 @@ import {
   readPlatformData,
 } from './platform-organizations';
 import { provinceProfile } from './province';
+import { actingOrganizationId } from './session-organization';
 import type { WebSession } from './session';
 
 const DIRECTORY_LIMIT = 100;
@@ -38,7 +40,7 @@ const directoryPage = z.object({
   : nextCursor === null);
 
 const requestPage = z.object({
-  items: z.array(pendingReference).max(PENDING_PAGE_SIZE),
+  items: z.array(pendingReference.extend({ createdAt: z.iso.datetime({ offset: true }).optional() })).max(PENDING_PAGE_SIZE),
   hasMore: z.boolean(),
   nextCursor: pendingCursor.nullable(),
 }).refine(({ items, hasMore, nextCursor }) => hasMore
@@ -112,15 +114,46 @@ function provincialOffice(row: z.infer<typeof organization>, provinceId: string)
   }];
 }
 
-export async function fetchProvinceSnapshot(session: WebSession): Promise<ProvinceSnapshot | null> {
+async function loadCoverage(session: WebSession) {
   if (!canReadPlatformOrganizations(session)) return null;
   const rows = await collect(session, directoryPath, directoryPage);
   if (!rows) return null;
   const { provinceId } = provinceProfile();
   const offices = rows.flatMap(row => provincialOffice(row, provinceId));
-  if (!offices.length) return { total: rows.length, offices: [], pending: null };
+  const requests = offices.length
+    ? await collect(session, cursor => REGISTRATION_REQUESTS + pendingSearch(cursor), requestPage)
+    : null;
+  return { total: rows.length, provinceId, offices, requests };
+}
 
-  const requests = await collect(session, cursor => REGISTRATION_REQUESTS + pendingSearch(cursor), requestPage);
+interface RegistrationDay {
+  county: string;
+  date: string;
+  count: number;
+}
+
+export async function registrationAgenda(session: WebSession): Promise<RegistrationDay[] | null> {
+  if (actingOrganizationId(session) !== null) return null;
+  const coverage = await loadCoverage(session);
+  if (!coverage?.requests) return null;
+  const counties = new Map(coverage.offices.map(({ id, county }) => [id, county]));
+  const days = new Map<string, RegistrationDay>();
+  for (const request of coverage.requests) {
+    const county = counties.get(request.requestedOrganizationId);
+    if (!county) continue;
+    if (!request.createdAt) return null;
+    const date = formatJalaliDate(request.createdAt);
+    const key = date + county;
+    days.set(key, { county, date, count: (days.get(key)?.count ?? 0) + 1 });
+  }
+  return [...days.values()];
+}
+
+export async function fetchProvinceSnapshot(session: WebSession): Promise<ProvinceSnapshot | null> {
+  const coverage = await loadCoverage(session);
+  if (!coverage) return null;
+  const { total, provinceId, offices, requests } = coverage;
+  if (!offices.length) return { total, offices: [], pending: null };
   const counts = new Map(offices.map(({ id }) => [id, 0]));
   let pending = 0;
   for (const { requestedOrganizationId: id } of requests ?? []) {
@@ -131,7 +164,7 @@ export async function fetchProvinceSnapshot(session: WebSession): Promise<Provin
   }
   return {
     ...(provinceId === 'یزد' || provinceId === 'yazd' ? { map: 'yazd' as const } : {}),
-    total: rows.length,
+    total,
     pending: requests ? pending : null,
     offices: offices.map(office => ({ ...office, pending: requests ? counts.get(office.id) ?? 0 : null })),
   };

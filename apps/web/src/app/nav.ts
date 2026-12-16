@@ -1,6 +1,8 @@
 import {
   Activity,
   Banknote,
+  Bell,
+  CalendarDays,
   Building2,
   ChartNoAxesCombined,
   CircleGauge,
@@ -167,6 +169,10 @@ export const PLATFORM_ORGANIZATIONS_NAV_ITEM: SidebarItem = {
 };
 export const PLATFORM_ADMIN_NAV_ITEM: SidebarItem = { href: '/platform', label: 'مدیریت سامانه' };
 export const WORK_REPORT_NAV_ITEM: SidebarItem = { href: '/work-report', label: 'گزارش کار' };
+export const ACTIVITY_NAV_ITEMS: readonly SidebarItem[] = [
+  { href: '/activity-center', label: 'مرکز اعلان‌ها' },
+  { href: '/calendar', label: 'تقویم شمسی' },
+];
 export const PORTAL_HELP_NAV_ITEM: SidebarItem = { href: '/help', label: 'راهنما' };
 
 const FLEET_GROUP = 'ناوگان';
@@ -205,6 +211,8 @@ const NAVIGATION_APPEARANCE: Readonly<Partial<Record<string, NavigationAppearanc
   '/platform': { icon: Shield, group: ADMINISTRATION_GROUP },
   '/platform/organizations': { icon: Building2, group: ADMINISTRATION_GROUP },
   '/work-report': { icon: Activity, group: ADMINISTRATION_GROUP },
+  '/activity-center': { icon: Bell, group: 'پیگیری' },
+  '/calendar': { icon: CalendarDays, group: 'پیگیری' },
   '/help': { icon: CircleHelp, group: 'پشتیبانی' },
 };
 

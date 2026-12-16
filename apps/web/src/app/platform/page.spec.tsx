@@ -2,7 +2,7 @@
 
 import { currentSession } from '@/server/current-session';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
-import { fetchProvinceSnapshot } from '@/server/province-overview';
+import { fetchProvinceSnapshot, registrationAgenda } from '@/server/province-overview';
 import type { WebSession } from '@/server/session';
 import { credentialAllowsRequest, credentialHeaders } from '@/server/session-organization';
 import { actingAccessToken } from '@/test/session-token';
@@ -216,4 +216,42 @@ it('keeps the matched directory but withholds all pending counts after a failed 
     offices: [{ id: first.id, name: first.name, county: 'نمونه', district: '', grade: null, pending: null }],
   });
   expect(gateway.mock.calls.at(-1)?.[0].path).toBe(pendingPath + '&cursor=page_2');
+});
+
+it('limits the registration calendar to unpinned realm administrators', async () => {
+  expect(await registrationAgenda(session(first.id, ['SYSTEM_ADMIN']))).toBeNull();
+  expect(await registrationAgenda({
+    ...session(first.id, []), organizationId: null, accessToken: actingAccessToken(null, []),
+  })).toBeNull();
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('groups local pending requests into Tehran days with no applicant or organization details', async () => {
+  const admin = {
+    ...session(first.id, ['SYSTEM_ADMIN']), organizationId: null,
+    accessToken: actingAccessToken(null, [], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+  };
+  const requests = [
+    '2024-03-19T20:29:59Z', '2024-03-19T20:30:00Z', '2024-03-20T08:30:00Z', '2024-03-20T08:40:00Z',
+  ].map((createdAt, i) => ({
+    createdAt, id: 'REG_' + String(i).padStart(26, '0'), status: 'PENDING',
+    fullName: 'private', requestedOrganizationId: i === 3 ? second.id : first.id,
+  }));
+  gateway.mockResolvedValueOnce(page([office])).mockResolvedValueOnce(page(requests));
+  expect(await registrationAgenda(admin)).toEqual([
+    { county: 'نمونه', date: '۱۴۰۲/۱۲/۲۹', count: 1 },
+    { county: 'نمونه', date: '۱۴۰۳/۰۱/۰۱', count: 2 },
+  ]);
+  for (const [{ credential, path }] of gateway.mock.calls) {
+    const { pathname, search } = new URL(path, 'https://gateway.test');
+    expect(credentialHeaders(credential)['x-organization-id']).toBeUndefined();
+    expect(credentialAllowsRequest(credential, 'GET', pathname, search)).toBe(true);
+    expect(credentialAllowsRequest(credential, 'POST', pathname, search)).toBe(false);
+    expect(credentialAllowsRequest(credential, 'GET', '/v1/notifications', '')).toBe(false);
+    expect(credentialAllowsRequest(credential, 'GET', '/v1/registration-requests', '?limit=100')).toBe(false);
+  }
+  gateway.mockResolvedValueOnce(page([office])).mockResolvedValueOnce(page([
+    requests[0], { ...requests[1], createdAt: undefined },
+  ]));
+  expect(await registrationAgenda(admin)).toBeNull();
 });

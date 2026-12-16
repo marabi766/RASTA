@@ -7,6 +7,7 @@ import { actingOrganizationId, sessionRoles } from '@/server/session-organizatio
 
 import { PageThemeOwner } from './PageThemeOwner';
 import {
+  ACTIVITY_NAV_ITEMS,
   FLEET_INSIGHTS_NAV_ITEM,
   PLATFORM_ADMIN_NAV_ITEM,
   PLATFORM_ORGANIZATIONS_NAV_ITEM,
@@ -44,6 +45,7 @@ export function visiblePortalNavigation(session: WebSession): readonly PortalIte
     ...(canReadFleetInsights(session) ? [FLEET_INSIGHTS_NAV_ITEM] : []),
     ...(isSystemAdmin ? [PLATFORM_ADMIN_NAV_ITEM, PLATFORM_ORGANIZATIONS_NAV_ITEM] : []),
     ...(canReadWorkReport ? [WORK_REPORT_NAV_ITEM] : []),
+    ...(hasOrganization || isSystemAdmin ? ACTIVITY_NAV_ITEMS : []),
     PORTAL_HELP_NAV_ITEM,
   ];
 }
