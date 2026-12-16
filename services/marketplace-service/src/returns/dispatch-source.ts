@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
+import { assertReturnShipmentsEnabled } from '../config/return-shipments';
 import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import { ID_PREFIX, newId } from '../events/publisher';
 import { returnRefusalsTotal } from '../observability/metrics';
@@ -119,6 +120,7 @@ export class ReturnDispatchSourceService {
   /** Resolved before any query, so a token minted with no organization is a 403 that reads nothing. */
   private supplier(): string {
     assertDispatchSourceCaller();
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return getOrganizationId();
   }
 

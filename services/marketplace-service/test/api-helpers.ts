@@ -251,6 +251,7 @@ export async function startApi(eligibleSupplier?: string): Promise<ApiHarness> {
   const inventory = await startInventoryFake(INTERNAL_SECRET);
   let upstreams: OrderUpstreams | undefined;
   const previous = {
+    RASTA_PROVINCE_PROFILE: process.env.RASTA_PROVINCE_PROFILE,
     INVENTORY_SERVICE_URL: process.env.INVENTORY_SERVICE_URL,
     MARKETPLACE_INVENTORY_REQUEST_TIMEOUT_MS: process.env.MARKETPLACE_INVENTORY_REQUEST_TIMEOUT_MS,
     SUPPLIER_SERVICE_URL: process.env.SUPPLIER_SERVICE_URL,
@@ -258,6 +259,10 @@ export async function startApi(eligibleSupplier?: string): Promise<ApiHarness> {
   };
   try {
     upstreams = await startOrderUpstreams(INTERNAL_SECRET, eligibleSupplier);
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'test',
+      modules: ['parts', 'inventory', 'return-shipments'],
+    });
     process.env.INVENTORY_SERVICE_URL = inventory.url;
     process.env.MARKETPLACE_INVENTORY_REQUEST_TIMEOUT_MS = '500';
     process.env.SUPPLIER_SERVICE_URL = upstreams.url;

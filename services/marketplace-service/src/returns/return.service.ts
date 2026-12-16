@@ -3,6 +3,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { ERROR_CODES } from '@rasta/contracts';
 import { RastaError, getContext } from '@rasta/nest-common';
 import { assertOrderVisible } from '../access/access';
+import { assertReturnShipmentsEnabled } from '../config/return-shipments';
 import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import { MARKETPLACE_EVENTS } from '../events/events';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
@@ -237,6 +238,10 @@ export class ReturnService {
     return this.decide(id, 'REJECTED', 'reject', idempotencyKey, record);
   }
 
+  assertDispatchEnabled(): void {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
+  }
+
   /**
    * REQUESTED|AUTHORIZED → CANCELLED. The buyer withdraws it, before any goods moved:
    *
@@ -269,13 +274,18 @@ export class ReturnService {
    * or the request is not (or no longer) unreserved AUTHORIZED: the checks under the lock answer
    * those, and a request found AUTHORIZED there without this confirmation is refused.
    */
-  private async confirmNoGoods(id: string, expected: CancelReturnDto['expectedStatus']) {
+  private async confirmNoGoods(
+    id: string,
+    expected: CancelReturnDto['expectedStatus'],
+  ): Promise<boolean> {
     if (expected !== 'AUTHORIZED') return false;
     // The parties first: nobody else makes this service ask inventory anything.
     const row = await this.visible(id);
     RETURN_AUTHORISATION.cancel(row);
     if (row.status !== 'AUTHORIZED' || row.dispatchReservedAt !== null) return false;
 
+    // A historical dispatch may predate reservations. A disabled lookup cannot prove absence.
+    this.assertDispatchEnabled();
     const shipment = await this.goods.shipmentOf(row.supplierOrganizationId, row.id);
     if (shipment) {
       returnRefusalsTotal.inc({ service: SERVICE_NAME, reason: 'DISPATCHED' });
@@ -309,6 +319,7 @@ export class ReturnService {
     idempotencyKey: string,
     record?: RecordResponse<ReturnRequestView>,
   ): Promise<ReturnRequestView> {
+    this.assertDispatchEnabled();
     const context = getContext();
     const actor = context.userId ?? context.callerService ?? SERVICE_NAME;
     const keyHash = commandKeyHash(
@@ -566,6 +577,7 @@ export class ReturnService {
    * still visible to it, and — for a decision — it is still the party that command requires.
    */
   async assertReplayVisible(id: string, command: Exclude<ReturnCommand, 'request'>): Promise<void> {
+    if (command === 'reconcile') this.assertDispatchEnabled();
     const row = await this.visible(id);
     RETURN_AUTHORISATION[command](row);
   }

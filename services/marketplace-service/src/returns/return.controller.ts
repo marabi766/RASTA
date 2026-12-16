@@ -184,7 +184,11 @@ export class ReturnController {
       'No reservation standing: 422 RETURN_DISPATCH_NOT_RESERVED. Inventory that cannot be ' +
       'asked: 503/504, nothing written. No body.',
   })
-  reconcileDispatch(@Param('id') id: string, @Headers('idempotency-key') idempotencyKey?: string) {
+  async reconcileDispatch(
+    @Param('id') id: string,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ): Promise<ReturnRequestView> {
+    this.returns.assertDispatchEnabled();
     const key = requireIdempotencyKey(idempotencyKey);
     return this.run(
       'POST /v1/returns/:id/dispatch-reconciliation',
