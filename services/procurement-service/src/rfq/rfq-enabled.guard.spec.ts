@@ -28,6 +28,7 @@ import { QuotationService } from '../quotation/quotation.service';
 import { DatabaseClock } from '../shared/clock';
 import {
   IdempotencyStore,
+  completedTargetToken,
   hashRequest,
   type ClaimFence,
   type IdempotentRequest,
@@ -38,8 +39,9 @@ import { EnvKekProvider, type RequestDigestContext } from './key-provider';
 import { OpeningMemberships } from './opening-memberships.client';
 import { RfqOpeningController } from './opening.controller';
 import { RfqOpeningService } from './opening.service';
+import { closeProof } from './replay';
 import { RfqClose } from './rfq-close';
-import { AggregationRfqController, RfqController } from './rfq.controller';
+import { AggregationRfqController, CLOSE_RFQ_ENDPOINT, RfqController } from './rfq.controller';
 import { RfqRepository } from './rfq.repository';
 import { RfqService } from './rfq.service';
 
@@ -216,7 +218,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
       _body: unknown,
       _status: number,
       _work: (fence: ClaimFence<object>) => Promise<object>,
-      replay: { project(stored: unknown): Promise<object> },
+      replay: { project(stored: unknown, proof?: string): Promise<object> },
     ): Promise<{ result: object; executed: boolean }> => {
       let stored: object;
       if (endpoint.includes('/quotations/')) {
@@ -230,7 +232,11 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
             ? cancelled
             : issued;
       }
-      return { result: await replay.project(stored), executed: false };
+      const proof =
+        endpoint === CLOSE_RFQ_ENDPOINT
+          ? closeProof(keys, _key.key, 'USR_TEST', closed)
+          : undefined;
+      return { result: await replay.project(stored, proof), executed: false };
     },
   );
   const findAggregation = jest.fn().mockResolvedValue({
@@ -424,6 +430,7 @@ function keyStore(
   stored: object,
   status: number,
   digest: (requester: RequestDigestContext) => string,
+  closeResult?: RfqView,
 ) {
   const fresh = 'test-fresh';
   const conflict = 'test-conflict';
@@ -440,6 +447,14 @@ function keyStore(
         organizationId: where.organizationId,
         userId: where.key === conflict ? 'USR_OTHER' : 'USR_TEST',
       }),
+      claimToken: closeResult
+        ? completedTargetToken(
+            where.organizationId,
+            CLOSE_RFQ_ENDPOINT,
+            where.key,
+            closeProof(app.get(RFQ_KEY_PROVIDER), where.key, 'USR_TEST', closeResult),
+          )
+        : 'legacy',
       responseBody: stored,
       responseStatus: status,
     })),
@@ -642,8 +657,12 @@ it.each(buyerCommands)(
         { response: { id: rfqId } },
       ];
       for (const { response, http } of cases) {
-        const { store, retained } = keyStore(app, response, http ?? status, ({ userId }) =>
-          hashRequest({ caller: userId, body: { id, ...body } }),
+        const { store, retained } = keyStore(
+          app,
+          response,
+          http ?? status,
+          ({ userId }) => hashRequest({ caller: userId, body: { id, ...body } }),
+          stored === closed ? closed : undefined,
         );
         execute.mockImplementation((...args) => store.execute(...args));
         const denied = await api(app, buyer)
@@ -697,26 +716,134 @@ it('rejects intact receipts that do not match the issue or cancellation request'
   }
 });
 
-it('replays a no-op close only when its status and version were reached', async () => {
-  const { app, repository, execute, enqueue } = await start(profile('procurement', 'rfq'));
+it('pins each close to its fenced outcome across advancement, including an eventless no-op', async () => {
+  const { app, repository, execute, tx, memberships, enqueue } = await start(
+    profile('procurement', 'rfq'),
+  );
   try {
     const evaluating: RfqView = { ...closed, status: 'EVALUATING', version: 3 };
-    const { store, retained } = keyStore(app, evaluating, 200, ({ userId }) =>
+    const requestHash = hashRequest({ caller: 'USR_TEST', body: { id: rfqId } });
+    const { store, idempotencyKey, retained } = keyStore(app, closed, 200, () => requestHash);
+    execute.mockImplementation((...args) => store.execute(...args));
+    jest.spyOn(app.get(DatabaseClock), 'now').mockResolvedValue(rfq.quotationClosingAt);
+    jest.spyOn(app.get(OpeningMemberships), 'read').mockResolvedValue({
+      asOf: issueBody.quotationClosingAt,
+      memberships: await memberships('USR_TEST'),
+    });
+    type Completion = {
+      state: string;
+      responseBody: RfqView;
+      responseStatus: number;
+      expiresAt: Date;
+      claimToken: string;
+    };
+    const updateMany = jest.fn(async (_write: { data: Completion }) => ({ count: 1 }));
+    Object.assign(tx, {
+      $queryRaw: jest.fn().mockResolvedValue([{ held: 1 }]),
+      idempotencyKey: { updateMany },
+    });
+    const send = (key: string) =>
+      api(app, buyer).post(`${detail}/close`).set('Idempotency-Key', key);
+    const noOp = 'test-no-op';
+    idempotencyKey.create.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+    repository.findRfq.mockResolvedValue(buyerRow(issued));
+    repository.lockRfq.mockResolvedValue(buyerRow(issued));
+    repository.moveRfq.mockResolvedValue(buyerRow(closed));
+    await send(retained).expect(200, closed);
+    repository.findRfq.mockResolvedValue(buyerRow(evaluating));
+    repository.lockRfq.mockResolvedValue(buyerRow(evaluating));
+    await send(noOp).expect(200, evaluating);
+
+    const advanced = buyerRow({ ...evaluating, status: 'EVALUATED', version: 4 });
+    repository.findRfq.mockResolvedValue(advanced);
+    repository.lockRfq.mockResolvedValue(advanced);
+    for (const [index, key, original, substitute] of [
+      [0, retained, closed, evaluating],
+      [1, noOp, evaluating, closed],
+    ] as const) {
+      const row = { ...updateMany.mock.calls[index]![0].data, requestHash };
+      idempotencyKey.findFirst.mockResolvedValueOnce({ ...row, responseBody: substitute });
+      const rejected = await send(key).expect(500);
+      expect(rejected.body.code).toBe('INTERNAL_ERROR');
+      expect(rejected.text).not.toContain(supplier);
+      idempotencyKey.findFirst.mockResolvedValueOnce(row);
+      await send(key).expect(200, original);
+    }
+    expect(updateMany).toHaveBeenCalledTimes(2);
+    expect(repository.moveRfq).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  } finally {
+    await app.close();
+  }
+});
+
+it('refuses missing or transplanted close proofs even with a recomputed completion checksum', async () => {
+  const { app, keys, execute, enqueue } = await start(profile('procurement', 'rfq'));
+  try {
+    const { store, retained, idempotencyKey } = keyStore(app, closed, 200, ({ userId }) =>
       hashRequest({ caller: userId, body: { id: rfqId } }),
     );
     execute.mockImplementation((...args) => store.execute(...args));
     const retry = () => api(app, buyer).post(`${detail}/close`).set('Idempotency-Key', retained);
-    // Cancellation at version 3 rules out evaluation at that same version.
+    const row = await idempotencyKey.findFirst({ where: { organizationId: buyer, key: retained } });
     await retry().expect(500);
-    repository.lockRfq.mockResolvedValue(
-      buyerRow({ ...evaluating, status: 'EVALUATED', version: 4 }),
-    );
-    await retry().expect(200, evaluating);
+    for (const proof of [
+      closeProof(keys, 'another-key', 'USR_TEST', closed),
+      closeProof(keys, retained, 'USR_OTHER', closed),
+      closeProof(keys, retained, 'USR_TEST', { ...closed, organizationId: 'ORG_OTHER' }),
+      closeProof(keys, retained, 'USR_TEST', { ...closed, id: 'RFQ_OTHER' }),
+      closeProof(keys, retained, 'USR_TEST', { ...closed, closedAt: issued.issuedAt }),
+      // Relabel a valid signature to agree with the retained CLOSED v2 response.
+      closeProof(keys, retained, 'USR_TEST', {
+        ...closed,
+        status: 'EVALUATING',
+        version: 3,
+      }).replace('EVALUATING.', 'CLOSED.'),
+    ]) {
+      idempotencyKey.findFirst.mockResolvedValueOnce({
+        ...row,
+        claimToken: completedTargetToken(buyer, CLOSE_RFQ_ENDPOINT, retained, proof),
+      });
+      const denied = await retry().expect(500);
+      expect(denied.text).not.toContain(proof);
+    }
     expect(enqueue).not.toHaveBeenCalled();
   } finally {
     await app.close();
   }
 });
+
+it.each([
+  { status: 'EVALUATING', version: 3 },
+  { status: 'EVALUATED', version: 4 },
+  { status: 'AWARDED', version: 5 },
+] as const)(
+  'replays a no-op close at $status only when that version was reached',
+  async ({ status, version }) => {
+    const { app, repository, execute, enqueue } = await start(profile('procurement', 'rfq'));
+    try {
+      const outcome: RfqView = { ...closed, status, version };
+      const { store, retained } = keyStore(
+        app,
+        outcome,
+        200,
+        ({ userId }) => hashRequest({ caller: userId, body: { id: rfqId } }),
+        outcome,
+      );
+      execute.mockImplementation((...args) => store.execute(...args));
+      const retry = () => api(app, buyer).post(`${detail}/close`).set('Idempotency-Key', retained);
+      // Cancellation at version 3 rules out evaluation at that same version.
+      await retry().expect(500);
+      const awarded = buyerRow({ ...closed, status: 'AWARDED', version: 5 });
+      repository.findRfq.mockResolvedValue(awarded);
+      repository.lockRfq.mockResolvedValue(awarded);
+      await retry().expect(200, outcome);
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  },
+);
 
 it.each(buyerCommands)(
   'authorizes $path before fresh, conflicting and retained keys',
@@ -734,6 +861,7 @@ it.each(buyerCommands)(
         stored,
         status,
         ({ userId }) => hashRequest({ caller: userId, body: { id, ...body } }),
+        stored === closed ? closed : undefined,
       );
       execute.mockImplementation((...args) => store.execute(...args));
       const send = (key: string, org = buyer) =>

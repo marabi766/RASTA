@@ -24,7 +24,7 @@ import {
 } from './dto';
 import type { RfqKeyProvider, WrappedKey } from './key-provider';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
-import { projectRfqReplay, type BuyerCommand } from './replay';
+import { closeProof, projectRfqReplay, type BuyerCommand } from './replay';
 import { RfqClose } from './rfq-close';
 import { RfqRepository } from './rfq.repository';
 import {
@@ -258,7 +258,7 @@ export class RfqService {
    * (`RfqClose`). Idempotent: an RFQ already closed — CLOSED or any status only a close leads to —
    * answers as it is, with no second event. A cancelled one is final (422).
    */
-  async close(id: string, fence: ClaimFence<RfqView>): Promise<RfqView> {
+  async close(id: string, key: string, fence: ClaimFence<RfqView>): Promise<RfqView> {
     const done = { closed: false };
     const view = await this.withCommandLock('close', id, fence, async (tx, rfq, actor) => {
       const { userId, now, asOf } = actor;
@@ -279,7 +279,8 @@ export class RfqService {
           rfqId: id,
         });
       }
-      return fence.complete(tx, await this.lockedBuyerView(current, asOf, tx));
+      const result = await this.lockedBuyerView(current, asOf, tx);
+      return fence.complete(tx, result, closeProof(this.keys, key, userId, result));
     });
     if (done.closed) rfqCommandsTotal.inc({ service: SERVICE_NAME, command: 'close' });
     return view;
@@ -433,8 +434,16 @@ export class RfqService {
   }
 
   async replayCommand(rfqId: string, command: BuyerCommand, stored: unknown): Promise<RfqView> {
-    return this.withCommandLock(command.command, rfqId, undefined, async (tx, rfq, { asOf }) =>
-      projectRfqReplay(await this.lockedBuyerView(rfq, asOf, tx), command, stored),
+    return this.withCommandLock(
+      command.command,
+      rfqId,
+      undefined,
+      async (tx, rfq, { asOf, userId }) =>
+        projectRfqReplay(
+          await this.lockedBuyerView(rfq, asOf, tx),
+          { ...command, keys: this.keys, userId },
+          stored,
+        ),
     );
   }
 

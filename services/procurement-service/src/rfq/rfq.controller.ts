@@ -189,8 +189,11 @@ export class RfqController {
       key,
       { id },
       200,
-      (fence) => this.rfqs.close(id, fence),
-      { project: (stored) => this.rfqs.replayCommand(id, { command: 'close' }, stored) },
+      (fence) => this.rfqs.close(id, key.key, fence),
+      {
+        project: (stored, proof) =>
+          this.rfqs.replayCommand(id, { command: 'close', key: key.key, proof }, stored),
+      },
     );
     return result;
   }
