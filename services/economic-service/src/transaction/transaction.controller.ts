@@ -17,17 +17,14 @@ import {
   RECORDED_SOURCE_REFUSAL,
   refusesUnfencedOrderHold,
 } from './recorded-sources';
-import {
-  TransactionService,
-  type TransactionCommand,
-  type TransactionDetail,
-} from './transaction.service';
+import { TransactionService, type TransactionDetail } from './transaction.service';
 import { IdempotencyStore, targeted, type TerminalRefusals } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import { assertNotAuditor } from '../access/access';
 import {
   storedSettlementAuthorisationView,
+  storedTerminalTransactionView,
   storedTransactionDetailView,
   toTransactionDetailView,
   toTransactionView,
@@ -235,7 +232,7 @@ export class TransactionController {
   // then check again on replay. Fresh writes still authorize under the row lock.
   private async preauthorize(
     id: string,
-    command: TransactionCommand,
+    command: 'DISPUTE' | 'RESOLVE_DISPUTE',
   ): Promise<{
     mayReplay: () => Promise<void>;
     stored: typeof storedTransactionDetailView;
@@ -359,7 +356,7 @@ export class TransactionController {
   }
 
   @Post(':id/refund')
-  @HttpCode(200)
+  @HttpCode(HttpStatus.OK)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @AllowService('marketplace-service')
   @ApiOperation({
@@ -380,23 +377,28 @@ export class TransactionController {
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(refundTransactionSchema)) dto: RefundTransactionDto,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
-    const guards = await this.preauthorize(id, 'REFUND');
+    await this.transactions.assertMayReplay(id, 'REFUND');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/refund',
       key,
       targeted(id, dto),
-      200,
+      HttpStatus.OK,
       (answer) => this.transactions.refund(id, dto.reason, answer.map(detailView)),
-      guards,
+      {
+        mayReplay: () => this.transactions.terminalReplayEvidence(id, 'REFUND', dto.reason),
+        bindResponse: { recordedActor: (evidence) => evidence.actor },
+        stored: (body, status, evidence, verified) =>
+          storedTerminalTransactionView(body, status, evidence.transaction, verified),
+      },
     );
   }
 
   @Post(':id/cancel')
-  @HttpCode(200)
+  @HttpCode(HttpStatus.OK)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @AllowService('marketplace-service')
   @ApiOperation({
@@ -411,18 +413,23 @@ export class TransactionController {
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(cancelTransactionSchema)) dto: CancelTransactionDto,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
-    const guards = await this.preauthorize(id, 'CANCEL');
+    await this.transactions.assertMayReplay(id, 'CANCEL');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/cancel',
       key,
       targeted(id, dto),
-      200,
+      HttpStatus.OK,
       (answer) => this.transactions.cancel(id, dto.reason, answer.map(detailView)),
-      guards,
+      {
+        mayReplay: () => this.transactions.terminalReplayEvidence(id, 'CANCEL', dto.reason),
+        bindResponse: { recordedActor: (evidence) => evidence.actor },
+        stored: (body, status, evidence, verified) =>
+          storedTerminalTransactionView(body, status, evidence.transaction, verified),
+      },
     );
   }
 }

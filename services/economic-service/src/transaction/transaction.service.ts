@@ -29,6 +29,7 @@ import { LedgerService } from '../ledger/ledger.service';
 import { CommissionService } from '../commission/commission.service';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { financialTransactionDuration, transactionsCreatedTotal } from '../observability/metrics';
+import { canonicalText } from '../shared/canonical';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import { moduleSelected } from '../config/province-profile';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
@@ -819,6 +820,40 @@ export class TransactionService {
    */
   async assertMayReplay(transactionId: string, act: TransactionAct): Promise<void> {
     await this.authorisedReplayTransaction(transactionId, act);
+  }
+
+  /** Both outcomes are terminal. The authorised row still records the original command. */
+  async terminalReplayEvidence(
+    transactionId: string,
+    command: 'REFUND' | 'CANCEL',
+    reason: string,
+  ): Promise<{ transaction: ReplayTransaction; actor: string }> {
+    const transaction = await this.authorisedReplayTransaction(transactionId, command);
+    const refund = command === 'REFUND';
+    const actor = refund ? transaction.refundedBy : transaction.cancelledBy;
+    const at = refund ? transaction.refundedAt : transaction.cancelledAt;
+    const contradictory = refund
+      ? transaction.cancelledAt || transaction.cancelledBy
+      : transaction.refundedAt ||
+        transaction.refundedBy ||
+        transaction.settlementAuthorisedAt ||
+        transaction.disputedAt;
+    if (
+      transaction.id !== transactionId ||
+      transaction.status !== (refund ? 'REFUNDED' : 'CANCELLED') ||
+      !actor ||
+      !at ||
+      contradictory ||
+      canonicalText(transaction.failureReason) !== canonicalText(reason) ||
+      transaction.settledAt ||
+      transaction.settlement ||
+      transaction.commission ||
+      transaction.commissionAmountMinor !== 0n ||
+      transaction.netAmountMinor !== 0n
+    ) {
+      throw RastaError.internal('Inconsistent terminal transaction evidence');
+    }
+    return { transaction, actor };
   }
 
   /** Permanent evidence of the original confirmation, even after settlement or dispute (D-053). */

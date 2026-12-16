@@ -1,3 +1,4 @@
+import { HttpStatus } from '@nestjs/common';
 import { RastaError } from '@rasta/nest-common';
 import { formatMinor } from './money';
 import type { JournalView, LedgerAccountView, LedgerEntryView } from '../ledger/dto';
@@ -333,6 +334,66 @@ export function matchesView(value: unknown, expected: unknown): boolean {
   );
 }
 
+function beforeSettlementView(
+  row: Parameters<typeof toTransactionDetailView>[0],
+  stored: Record<string, unknown>,
+): TransactionDetailView {
+  // Both legs carry the gross until settlement. Relation order is unspecified.
+  const legs = [{ role: 'PAYER', organizationId: row.organizationId }];
+  if (row.counterpartyOrganizationId) {
+    legs.push({ role: 'PAYEE', organizationId: row.counterpartyOrganizationId });
+    if (Array.isArray(stored.legs) && stored.legs[0]?.role === 'PAYEE') legs.reverse();
+  }
+  return toTransactionDetailView({
+    ...row,
+    heldProven: false,
+    commissionAmountMinor: 0n,
+    netAmountMinor: 0n,
+    commission: null,
+    settlement: null,
+    settledAt: null,
+    legs: legs.map((leg) => ({
+      ...leg,
+      amountMinor: row.grossAmountMinor,
+      currency: row.currency,
+    })),
+  });
+}
+
+function checkedTransactionView(
+  stored: Record<string, unknown>,
+  expected: TransactionDetailView,
+  verified: boolean,
+  invalid: () => RastaError,
+): TransactionDetailView {
+  // Older responses did not attribute a resolution by identity (D-060).
+  if (!verified && !('resolvedDisputeId' in stored)) {
+    expected.resolvedDisputeId = null;
+    if (!matchesView({ ...stored, resolvedDisputeId: null }, expected)) throw invalid();
+  } else if (!matchesView(stored, expected)) throw invalid();
+  return expected;
+}
+
+export function storedTerminalTransactionView(
+  body: unknown,
+  status: number | null,
+  row: Parameters<typeof toTransactionDetailView>[0],
+  verified = false,
+): TransactionDetailView {
+  const invalid = () => RastaError.internal('Inconsistent terminal transaction response');
+  if (status !== HttpStatus.OK || !body || typeof body !== 'object' || Array.isArray(body)) {
+    throw invalid();
+  }
+  const stored = body as Record<string, unknown>;
+  const expected = beforeSettlementView(row, stored);
+  // Unlike a confirmation, these terminal outcomes can never have repriced legs.
+  const { legs } = toTransactionDetailView(row);
+  if (!matchesView(legs, expected.legs) && !matchesView(legs.reverse(), expected.legs)) {
+    throw invalid();
+  }
+  return checkedTransactionView(stored, expected, verified, invalid);
+}
+
 const disputeFields = [
   'disputeId',
   'resolvedDisputeId',
@@ -358,28 +419,10 @@ export function storedSettlementAuthorisationView(
     throw invalid();
   }
   const stored = body as Record<string, unknown>;
-  // Both legs carried the gross at confirmation. Relation order is unspecified.
-  const legs = [{ role: 'PAYER', organizationId: row.organizationId }];
-  if (row.counterpartyOrganizationId) {
-    legs.push({ role: 'PAYEE', organizationId: row.counterpartyOrganizationId });
-    if (Array.isArray(stored.legs) && stored.legs[0]?.role === 'PAYEE') legs.reverse();
-  }
-  const expected = toTransactionDetailView({
-    ...row,
-    status: 'PENDING_SETTLEMENT',
-    heldProven: false,
-    commissionAmountMinor: 0n,
-    netAmountMinor: 0n,
-    commission: null,
-    settlement: null,
-    settledAt: null,
-    failureReason: null,
-    legs: legs.map((leg) => ({
-      ...leg,
-      amountMinor: row.grossAmountMinor,
-      currency: row.currency,
-    })),
-  });
+  const expected = beforeSettlementView(
+    { ...row, status: 'PENDING_SETTLEMENT', failureReason: null },
+    stored,
+  );
 
   if (verified) {
     // The completed key binds these exact public fields, even after another
@@ -412,12 +455,7 @@ export function storedSettlementAuthorisationView(
     )
       throw invalid();
   }
-  // Older responses did not attribute a resolution by identity (D-060).
-  if (!verified && !('resolvedDisputeId' in stored)) {
-    expected.resolvedDisputeId = null;
-    if (!matchesView({ ...stored, resolvedDisputeId: null }, expected)) throw invalid();
-  } else if (!matchesView(stored, expected)) throw invalid();
-  return expected;
+  return checkedTransactionView(stored, expected, verified, invalid);
 }
 
 // ---------------------------------------------------------------------------

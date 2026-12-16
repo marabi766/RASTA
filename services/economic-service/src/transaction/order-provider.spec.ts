@@ -398,7 +398,7 @@ describe('settlement authorization before key access', () => {
   });
 });
 
-describe('settlement authorisation replay', () => {
+describe('transaction command replay', () => {
   const authorisedAt = new Date('2026-10-10T00:00:00Z');
   const later = new Date('2026-10-11T00:00:00Z');
   const foreign = 'ORG-FOREIGN';
@@ -588,6 +588,201 @@ describe('settlement authorisation replay', () => {
     },
   );
 
+  function recordingStore({
+    tx,
+    row,
+    repository,
+    service,
+  }: Pick<ReturnType<typeof confirmation>, 'tx' | 'row' | 'repository' | 'service'>) {
+    tx.$queryRaw.mockResolvedValue([{ now: authorisedAt }]);
+    repository.transition.mockImplementation((_tx, _id, _from, status: string, data: object) => {
+      Object.assign(row, data, { status });
+      return 1;
+    });
+
+    // Exercise the real claim, completion and replay path against a single in-memory key.
+    const record: Record<string, unknown> = {};
+    const idempotencyKey = {
+      ...tx.idempotencyKey,
+      create: jest.fn(({ data }: { data: object }) => {
+        if (record.state) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+        Object.assign(record, data);
+      }),
+      findUnique: jest.fn(async () => record),
+      deleteMany: jest.fn(),
+    };
+    tx.idempotencyKey.updateMany.mockImplementation(
+      ({ where, data }: { where: object; data: object }) => {
+        expect(record).toMatchObject(where);
+        Object.assign(record, data);
+        return { count: 1 };
+      },
+    );
+    const client = {
+      idempotencyKey,
+      $transaction: async (run: (t: typeof tx) => Promise<unknown>) =>
+        run({ ...tx, idempotencyKey }),
+    };
+    const store = new IdempotencyStore(
+      { client } as never,
+      { ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24 } as never,
+    );
+    const controller = new TransactionController(service, store);
+
+    return { controller, record, idempotencyKey };
+  }
+
+  describe.each(['refund', 'cancel'] as const)('%s replay', (command) => {
+    const refund = command === 'refund';
+    const actorField = refund ? 'refundedBy' : 'cancelledBy';
+    const timeField = refund ? 'refundedAt' : 'cancelledAt';
+    const noAuthority = {
+      settlementAuthorisedAt: null,
+      settlementAuthorisedBy: null,
+      settlementAuthorisedService: null,
+      settlementAuthorisationKey: null,
+    };
+    function terminal() {
+      const setup = confirmation();
+      const { row } = setup;
+      Object.assign(row, {
+        status: refund ? 'REFUNDED' : 'CANCELLED',
+        failureReason: 'requested',
+        refundedAt: refund ? later : null,
+        refundedBy: refund ? 'economic-service' : null,
+        cancelledAt: refund ? null : later,
+        cancelledBy: refund ? null : 'economic-service',
+        ...(!refund && noAuthority),
+      });
+      const replay = (body: unknown, status: number | null = 200) => {
+        setup.claim.mockResolvedValue({ kind: 'REPLAY', status, body });
+        return runWithContext(saga, () => setup.issue(command));
+      };
+      return { ...setup, row, replay, body: toTransactionDetailView(row) };
+    }
+
+    it.each([201, null, 409])('refuses recorded HTTP %s', async (status) => {
+      const { body, replay, expectReadOnly } = terminal();
+      await expect(replay(body, status)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expectReadOnly();
+    });
+
+    it.each([
+      { id: 'TX_B' },
+      { organizationId: foreign },
+      { counterpartyOrganizationId: foreign },
+      { grossAmountMinor: '9007199254740992' },
+      { netAmountMinor: '1' },
+      { commissionAmountMinor: '1' },
+      { currency: 'USD' },
+      { failureReason: 'private' },
+      { status: refund ? 'CANCELLED' : 'REFUNDED' },
+      { legs: [] },
+      { settlement: { journalId: 'foreign' } },
+    ])('rejects altered field %#', async (patch) => {
+      const { body, replay, expectReadOnly } = terminal();
+      const result = replay({ ...body, ...patch, private: 'private' });
+      await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      await expect(result).rejects.not.toThrow(/private|ORG-FOREIGN|TX_B/);
+      expectReadOnly();
+    });
+
+    it.each([
+      { [actorField]: foreign },
+      { [timeField]: null },
+      { failureReason: 'private' },
+      { status: 'HELD' },
+      { [refund ? 'cancelledAt' : 'refundedAt']: later },
+    ])('requires independent terminal evidence %#', async (patch) => {
+      const { row, replay, expectReadOnly } = terminal();
+      Object.assign(row, patch);
+      await expect(replay(toTransactionDetailView(row))).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expectReadOnly();
+    });
+
+    it.each([null, 'private', []])('refuses malformed response %#', async (value) => {
+      const { replay, expectReadOnly } = terminal();
+      await expect(replay(value)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expectReadOnly();
+    });
+
+    it('rejects a foreign leg even when both the row and body carry it', async () => {
+      const { row, replay, expectReadOnly } = terminal();
+      row.legs.forEach((leg) => {
+        if (leg.role === 'PAYER') leg.organizationId = foreign;
+      });
+      await expect(replay(toTransactionDetailView(row))).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expectReadOnly();
+    });
+
+    it('checks nested amounts and projects only public historical fields', async () => {
+      const { body, replay, expectNoEffects } = terminal();
+      await expect(
+        replay({ ...body, legs: body.legs.map((leg) => ({ ...leg, amountMinor: '1' })) }),
+      ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      const legs = body.legs.slice().reverse();
+      const stored: Record<string, unknown> = {
+        ...body,
+        private: 'private',
+        legs: legs.map((leg) => ({ ...leg, secret: 'private' })),
+      };
+      delete stored.resolvedDisputeId;
+      await expect(replay(stored)).resolves.toStrictEqual({ ...body, legs });
+      expectNoEffects();
+    });
+
+    it('rechecks party access after reading the key', async () => {
+      const { row, repository, body, replay, expectReadOnly } = terminal();
+      repository.findByIdForParty.mockResolvedValueOnce(row).mockResolvedValueOnce(null);
+      await expect(replay(body)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expectReadOnly();
+    });
+
+    it('replays a committed response only for its original principal, without new effects', async () => {
+      const setup = confirmation(true);
+      const { row, ledger, wallets, repository } = setup;
+      Object.assign(row, {
+        status: refund ? 'HELD' : 'CREATED',
+        fundsHeld: refund,
+        ...noAuthority,
+      });
+      const { controller, record, idempotencyKey } = recordingStore(setup);
+      const caller = { ...admin(refund ? payee : payer), issuer: 'issuer', subject: 'subject' };
+      const issue = (actor = caller) =>
+        runWithContext(actor, () => controller[command](id, key, { reason: 'requested' }));
+      const original = await issue();
+      expect(original).toStrictEqual(toTransactionDetailView(row));
+      await expect(issue({ ...caller, userId: 'subject' })).resolves.toStrictEqual(original);
+      await expect(issue({ ...caller, subject: 'other' })).rejects.toMatchObject({
+        code: 'IDEMPOTENCY_KEY_REUSED',
+      });
+      await expect(
+        runWithContext(caller, () => controller[command](id, key, { reason: 'different' })),
+      ).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+      record.responseBody = { ...original, private: 'private' };
+      await expect(issue()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      // A genuine pre-digest key still needs the original actor and public evidence.
+      const binding = record.claimToken;
+      record.claimToken = null;
+      await expect(issue()).resolves.toStrictEqual(original);
+      record.claimToken = binding;
+      record.responseBody = original;
+      Object.assign(row, { [actorField]: foreign });
+      await expect(issue()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      record.actorHash = null;
+      await expect(issue()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+      expect(repository.transition).toHaveBeenCalledTimes(1);
+      expect(repository.lockForUpdate).toHaveBeenCalledTimes(1);
+      expect(ledger.enqueue).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(wallets.refundHold).toHaveBeenCalledTimes(refund ? 1 : 0);
+    });
+  });
+
   it.each([false, true])(
     'replays the committed D1 receipt across D2 without repeating the effect, human=%s',
     async (human) => {
@@ -599,40 +794,12 @@ describe('settlement authorisation replay', () => {
         settlementAuthorisedService: null,
         settlementAuthorisationKey: null,
       });
-      tx.$queryRaw.mockResolvedValue([{ now: authorisedAt }]);
-      repository.transition.mockImplementation((_tx, _id, _from, status: string, data: object) => {
-        Object.assign(row, data, { status });
-        return 1;
+      const { controller, record, idempotencyKey } = recordingStore({
+        tx,
+        row,
+        repository,
+        service,
       });
-
-      // Exercise the real claim, completion and replay path against a single in-memory key.
-      const record: Record<string, unknown> = {};
-      const idempotencyKey = {
-        ...tx.idempotencyKey,
-        create: jest.fn(({ data }: { data: object }) => {
-          if (record.state) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
-          Object.assign(record, data);
-        }),
-        findUnique: jest.fn(async () => record),
-        deleteMany: jest.fn(),
-      };
-      tx.idempotencyKey.updateMany.mockImplementation(
-        ({ where, data }: { where: object; data: object }) => {
-          expect(record).toMatchObject(where);
-          Object.assign(record, data);
-          return { count: 1 };
-        },
-      );
-      const client = {
-        idempotencyKey,
-        $transaction: async (run: (t: typeof tx) => Promise<unknown>) =>
-          run({ ...tx, idempotencyKey }),
-      };
-      const store = new IdempotencyStore(
-        { client } as never,
-        { ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24 } as never,
-      );
-      const controller = new TransactionController(service, store);
       const caller = human ? { ...admin(payer), issuer: 'issuer', subject: 'subject' } : saga;
       const issue = () => runWithContext(caller, () => controller.authorise(id, key));
       const original = await issue();

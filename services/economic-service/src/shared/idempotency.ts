@@ -24,6 +24,7 @@ export { CLAIM_WAIT_MS };
 interface Fingerprints {
   readonly requestHash: string;
   readonly canonicalHash: string;
+  readonly requireActor: boolean;
 }
 
 /**
@@ -39,8 +40,11 @@ function receiptToken(
   key: string,
   status: number | null,
   body: unknown,
+  attribution?: string,
 ): string {
-  const digest = hashRequestBody([nonce, organizationId, endpoint, key, status, body]);
+  const fields = [nonce, organizationId, endpoint, key, status, body];
+  if (attribution !== undefined) fields.push(requestActor(), attribution);
+  const digest = hashRequestBody(fields);
   return `${nonce}:receipt-v1:${digest}`;
 }
 
@@ -175,6 +179,7 @@ export class IdempotencyStore {
     body: unknown,
     fingerprintVersion?: string,
     fence?: Fence,
+    requireActor = false,
   ): Promise<Claim> {
     const fingerprint = (value: unknown) =>
       fingerprintVersion ? `${fingerprintVersion}:${this.hash(value)}` : this.hash(value);
@@ -189,6 +194,7 @@ export class IdempotencyStore {
     // (`canonicalBodyPipe`): only hashed, never executed.
     const canonical = canonicalForm(body);
     const fingerprints: Fingerprints = {
+      requireActor,
       requestHash,
       canonicalHash: canonical === undefined ? requestHash : fingerprint(canonical),
     };
@@ -253,7 +259,7 @@ export class IdempotencyStore {
   private async claimOnce(
     endpoint: string,
     key: string,
-    { requestHash, canonicalHash }: Fingerprints,
+    { requestHash, canonicalHash, requireActor }: Fingerprints,
     actorHash: string,
     deadline: number,
     fence?: Fence,
@@ -320,7 +326,8 @@ export class IdempotencyStore {
     // Another body, or another actor: a different request under the same key,
     // refused alike and with nothing of the record (review of #287, finding
     // 1). A record from before actors were bound has none; it is answered only
-    // through the replay guard, and only until it expires.
+    // through the replay guard, and only until it expires. Commands requiring
+    // actor attribution cannot accept those older records.
     //
     // The same body: the hash the previous release stored or compares, or —
     // in either column — this one's canonical hash. A record the previous
@@ -332,7 +339,10 @@ export class IdempotencyStore {
       existing.requestHash === requestHash ||
       existing.requestHash === canonicalHash ||
       existing.canonicalHash === canonicalHash;
-    if (!sameBody || (existing.actorHash !== null && existing.actorHash !== actorHash)) {
+    if (
+      !sameBody ||
+      ((requireActor || existing.actorHash !== null) && existing.actorHash !== actorHash)
+    ) {
       throw RastaError.idempotencyKeyReused();
     }
 
@@ -396,6 +406,7 @@ export class IdempotencyStore {
     status: number,
     body: unknown,
     bindResponse = false,
+    attribution?: string,
   ): Promise<void> {
     const organizationId = getOrganizationId();
     const { count } = await tx.idempotencyKey.updateMany({
@@ -405,7 +416,7 @@ export class IdempotencyStore {
         responseStatus: status,
         responseBody: body as object,
         ...(bindResponse && {
-          claimToken: receiptToken(token, organizationId, endpoint, key, status, body),
+          claimToken: receiptToken(token, organizationId, endpoint, key, status, body, attribution),
         }),
       },
     });
@@ -463,21 +474,34 @@ export class IdempotencyStore {
       mayReplay: ReplayGuard<T, Evidence>;
       fingerprintVersion?: string;
       terminalRefusals?: TerminalRefusals;
-      /** Bind a JSON receipt whose historical fields the live object can overwrite. */
-      bindResponse?: boolean;
+      /** Bind the receipt and optionally verify the persisted command actor on retry. */
+      bindResponse?: boolean | { recordedActor: (evidence: Evidence) => string };
       /** Project against the same object the guard just authorised, using the recorded status. */
       stored?: (answer: T, status: number | null, evidence: Evidence, verified?: true) => T;
       notAfter?: { at: Date; refusal: string };
     },
   ): Promise<T> {
     const fence = fenceOf(options.notAfter, options.terminalRefusals);
-    const claim = await this.claim(endpoint, key, body, options.fingerprintVersion, fence);
+    // Bind the original display ID alongside the stable principal. A refreshed
+    // token can change the former without changing who owns the receipt.
+    const binding = options.bindResponse;
+    const attributed = typeof binding === 'object';
+    const actor = attributed ? (getContext().userId ?? SERVICE_NAME) : undefined;
+    const claim = await this.claim(
+      endpoint,
+      key,
+      body,
+      options.fingerprintVersion,
+      fence,
+      attributed,
+    );
     if (claim.kind === 'REPLAY') {
       const refused = claim.status !== null && claim.status >= REFUSAL_STATUS_FLOOR;
       // Before anything of the record leaves: what a fresh request would be
       // refused, the replay is refused too.
       const evidence = await options.mayReplay(refused ? undefined : (claim.body as T));
       if (refused) throw replayedRefusal(claim.body, options.terminalRefusals);
+      const recordedActor = attributed ? binding.recordedActor(evidence) : undefined;
       if (claim.receipt !== undefined) {
         const [nonce] = claim.receipt.split(':');
         if (
@@ -485,11 +509,23 @@ export class IdempotencyStore {
           !options.bindResponse ||
           !options.stored ||
           claim.receipt !==
-            receiptToken(nonce, getOrganizationId(), endpoint, key, claim.status, claim.body)
+            receiptToken(
+              nonce,
+              getOrganizationId(),
+              endpoint,
+              key,
+              claim.status,
+              claim.body,
+              recordedActor,
+            )
         ) {
           throw RastaError.internal('Inconsistent idempotency receipt');
         }
         return options.stored(claim.body as T, claim.status, evidence, true);
+      }
+      // Legacy keys have no receipt digest. Require direct attribution.
+      if (attributed && recordedActor !== actor) {
+        throw RastaError.internal('Inconsistent idempotency attribution');
       }
       return options.stored
         ? options.stored(claim.body as T, claim.status, evidence)
@@ -508,7 +544,8 @@ export class IdempotencyStore {
           token,
           successStatus,
           response,
-          options.bindResponse,
+          Boolean(binding),
+          actor,
         );
         answered = { response };
       },
