@@ -58,6 +58,9 @@ export const PROCUREMENT_TOPIC = 'rasta.procurement.v1';
 /** The port `.env.example` and the gateway's `PROCUREMENT_SERVICE_URL` both name. */
 export const DEFAULT_PORT = '3107';
 
+/** The longest aggregation window, shared by defaults, recorded settings and snapshots. */
+export const MAX_WINDOW_HOURS = 8760;
+
 /** The closed set of what a window that ends short of its threshold does (ADR-070 § 2, Q-10). */
 export const SHORTFALL_POLICIES = ['EXTEND', 'REFER', 'CLOSE'] as const;
 export type ShortfallPolicy = (typeof SHORTFALL_POLICIES)[number];
@@ -252,7 +255,7 @@ export const procurementEnvSchema = baseEnvSchema
       .pipe(roleList('PROCUREMENT_DEMAND_ROLES', { min: 1 })),
 
     /** Q-10: seven days. At most a year: a window nobody closes is not a window. */
-    PROCUREMENT_AGGREGATION_WINDOW_HOURS: boundedWholeNumberEnv(1, 8760, 168),
+    PROCUREMENT_AGGREGATION_WINDOW_HOURS: boundedWholeNumberEnv(1, MAX_WINDOW_HOURS, 168),
 
     /**
      * Q-10: no threshold. A whole quantity of the product's base unit, as a demand's is (Q-105).

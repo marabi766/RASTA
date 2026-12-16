@@ -2,8 +2,7 @@ import { z } from 'zod';
 import { SHORTFALL_POLICIES } from '../config/env';
 import { MAX_QUANTITY, settingSnapshotSchema } from '../demand/dto';
 
-/** The longest window: a year (the environment default's bound, plan PR 3). */
-export const MAX_WINDOW_HOURS = 8760;
+export { MAX_WINDOW_HOURS } from '../config/env';
 
 /**
  * A new version of the caller organization's aggregation settings (ADR-070 plan PR 3, Q-119 (2)).
@@ -20,12 +19,9 @@ export const MAX_WINDOW_HOURS = 8760;
  */
 export const recordAggregationSettingSchema = z
   .object({
-    windowHours: z
-      .number()
-      .int()
-      .min(1)
-      .max(MAX_WINDOW_HOURS)
-      .describe('How long a window stays open from the demand that opens it, in hours.'),
+    windowHours: settingSnapshotSchema.shape.windowHours.describe(
+      'How long a window stays open from the demand that opens it, in hours.',
+    ),
     minQuantity: z
       .number()
       .int()
@@ -41,15 +37,10 @@ export const recordAggregationSettingSchema = z
         'What a window that ends short of the threshold does: EXTEND (carried into the next ' +
           'window), REFER (a fact only) or CLOSE.',
       ),
-    expectedCurrentVersion: z
-      .number()
-      .int()
-      .min(1)
-      .nullable()
-      .describe(
-        'The setting version the caller saw in force, or null when none was (the environment ' +
-          'defaults). Any other current version is 409 OPTIMISTIC_LOCK_FAILED and nothing is written.',
-      ),
+    expectedCurrentVersion: settingSnapshotSchema.shape.settingVersion.describe(
+      'The setting version the caller saw in force, or null when none was (the environment ' +
+        'defaults). Any other current version is 409 OPTIMISTIC_LOCK_FAILED and nothing is written.',
+    ),
   })
   .strict();
 export type RecordAggregationSettingDto = z.infer<typeof recordAggregationSettingSchema>;

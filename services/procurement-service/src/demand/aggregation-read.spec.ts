@@ -201,6 +201,39 @@ async function startApp(
 }
 
 it.each([
+  { windowHours: 1, settingVersion: 1 },
+  { windowHours: 8760, settingVersion: 2 },
+  { windowHours: 168, settingVersion: null },
+])('accepts a bounded setting snapshot %j', (setting) => {
+  const view = toAggregationView(cancelled, undefined);
+  expect(
+    aggregationViewSchema.parse({ ...view, setting: { ...view.setting, ...setting } }),
+  ).toMatchObject({ setting });
+});
+
+it.each([{ windowHours: 0 }, { windowHours: 8761 }, { settingVersion: 0 }, { settingVersion: -1 }])(
+  'withholds detail and the entire list for a malformed stored snapshot %j',
+  async (patch) => {
+    const app = await startApp(enabled, buyer);
+    try {
+      const api = request(app.getHttpServer());
+      const repo = jest.mocked(app.get(DemandRepository));
+      const invalid = { ...cancelled, ...patch };
+      repo.findAggregation.mockResolvedValue(invalid);
+      repo.listAggregations.mockResolvedValue([{ ...cancelled, id: 'AGG_2' }, invalid]);
+      for (const url of [path, `${path}/${invalid.id}`]) {
+        const response = await api.get(url).expect(500);
+        expect(response.body.code).toBe('INTERNAL_ERROR');
+        expect(response.text).not.toContain(cancel.reason);
+        expect(response.text).not.toContain(issued.productId);
+      }
+    } finally {
+      await app.close();
+    }
+  },
+);
+
+it.each([
   { name: 'enabled', profile: enabled, expected: issued.rfqId },
   { name: 'enabled alongside rewards', profile: mixed, expected: issued.rfqId },
   {

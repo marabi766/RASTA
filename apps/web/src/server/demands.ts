@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAX_WINDOW_HOURS, SHORTFALL_OPTIONS } from '@/lib/aggregation-settings';
 import { MAX_QUANTITY } from '@/lib/demand-commands';
 
 import type { ReadResult } from './assets';
@@ -68,10 +69,10 @@ const aggregationFields = z.object({
   demandCount: z.number().int().min(0),
   extensionCount: z.number().int().min(0),
   setting: z.object({
-    windowHours: z.number().int().min(1),
+    windowHours: z.number().int().min(1).max(MAX_WINDOW_HOURS),
     minQuantity: z.number().int().min(0).max(MAX_QUANTITY),
-    shortfallPolicy: z.enum(['EXTEND', 'REFER', 'CLOSE']),
-    settingVersion: z.number().int().nullable(),
+    shortfallPolicy: z.enum(SHORTFALL_OPTIONS),
+    settingVersion: z.number().int().min(1).nullable(),
   }),
   closedAt: utcInstant.nullable(),
   cancelledAt: utcInstant.nullable(),

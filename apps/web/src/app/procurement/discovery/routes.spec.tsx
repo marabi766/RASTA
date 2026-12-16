@@ -951,7 +951,41 @@ describe('READY aggregation cancellation', () => {
     expect(await aggregation()).not.toContain('cancel-aggregation');
   });
 
+  function snapshot(windowHours: number, settingVersion: number | null): AggregationRecord {
+    // Keep the timestamps consistent even for an overlong window.
+    const closesAt = new Date(Date.parse(ready.openedAt) + windowHours * 3_600_000).toISOString();
+    return {
+      ...ready,
+      extensionCount: 0,
+      closesAt,
+      closedAt: closesAt,
+      setting: { ...ready.setting, windowHours, settingVersion },
+    };
+  }
+
   it.each([
+    [1, 1],
+    [8760, 7],
+    [168, null],
+  ] as const)(
+    'allows READY actions for %i hours and setting version %s',
+    async (hours, version) => {
+      process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+      const valid = snapshot(hours, version);
+      answer({ items: [valid], nextCursor: null });
+      expect(await list()).toContain('product-marker');
+      answer(valid);
+      const html = await aggregation();
+      expect(html).toContain('issue-rfq');
+      expect(html).toContain('cancel-aggregation');
+    },
+  );
+
+  it.each([
+    snapshot(0, 1),
+    snapshot(8761, 1),
+    snapshot(24, 0),
+    snapshot(24, -1),
     { demandCount: 0, totalQuantity: 0, setting: { ...ready.setting, minQuantity: 0 } },
     { totalQuantity: ready.setting.minQuantity - 1 },
     { demandCount: 11, totalQuantity: 10 },
@@ -968,6 +1002,10 @@ describe('READY aggregation cancellation', () => {
     const html = await aggregation();
     expect(html).toContain('پنجره تجمیع خوانده نشد');
     expect(html).not.toMatch(/issue-rfq|cancel-aggregation|product-marker/);
+    answer({ items: [{ ...ready, id: 'AGG-2' }, invalid], nextCursor: null });
+    const page = await list();
+    expect(page).toContain('فهرست خوانده نشد');
+    expect(page).not.toContain('product-marker');
   });
 
   it('never signs a foreign or inconsistent target', () => {

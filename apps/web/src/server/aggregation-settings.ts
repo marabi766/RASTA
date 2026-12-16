@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { MAX_WINDOW_HOURS, SHORTFALL_OPTIONS } from '@/lib/aggregation-settings';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { toLatinDigits } from '@/lib/format';
 import type { SessionRefusal } from '@/lib/session-refusal';
@@ -21,10 +20,7 @@ const PATH = '/v1/aggregation-settings';
 const PURPOSE = 'aggregation-settings';
 const RELOAD = 'آخرین تنظیمات را دوباره بخوانید و سپس تغییر دهید.';
 const version = z.number().int().positive().lt(Number.MAX_SAFE_INTEGER).nullable();
-const fields = aggregationSchema.shape.setting.omit({ settingVersion: true }).extend({
-  windowHours: z.number().int().positive().max(MAX_WINDOW_HOURS),
-  shortfallPolicy: z.enum(SHORTFALL_OPTIONS),
-});
+const fields = aggregationSchema.shape.setting.omit({ settingVersion: true });
 const receipt = fields
   .extend({ settingVersion: version, recordedAt: utcInstant.nullable() })
   .strict()
