@@ -148,12 +148,6 @@ describe('asset registration under an Idempotency-Key', () => {
     specifications: {},
   });
 
-  /** What the controller passes the store: the registered asset is still the caller's to see. */
-  const stillVisible = async (stored: AssetView): Promise<AssetView> => {
-    await assets.assertVisible(stored.id);
-    return stored;
-  };
-
   const create = (
     dto: CreateAssetDto,
     key: string | undefined,
@@ -232,6 +226,23 @@ describe('asset registration under an Idempotency-Key', () => {
       expect(rows.map((row) => row.id)).toEqual([original.id]);
       expect(await createdEvents([original.id])).toBe(1);
       expect((await keyRow(org.a, key))[0]?.state).toBe('COMPLETED');
+    });
+
+    it('rejects a completed response copied from another registration of the same request', async () => {
+      const dto = machine();
+      const key = id('KEY');
+      const original = await create(dto, key);
+      const other = await create(dto, id('KEY'));
+      expect(other.id).not.toBe(original.id);
+      await asActor(manager, () =>
+        prisma.client.idempotencyKey.updateMany({
+          where: { organizationId: org.a, endpoint: CREATE_ASSET_ENDPOINT, key },
+          data: { responseBody: { ...other, specifications: {}, privateNote: 'hidden' } },
+        }),
+      );
+      await expect(create(dto, key)).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+      expect(await assetsNamed(dto.name)).toHaveLength(2);
+      expect(await createdEvents([original.id, other.id])).toBe(2);
     });
 
     it('is refused with a different body, and registers nothing', async () => {
@@ -341,7 +352,7 @@ describe('asset registration under an Idempotency-Key', () => {
               },
               complete: fence.complete,
             }),
-          stillVisible,
+          (stored, binding) => assets.replayRegistration(key, dto, stored, binding),
         ),
       );
       await a.reached;
@@ -480,7 +491,7 @@ describe('asset registration under an Idempotency-Key', () => {
               complete: fence.complete,
             });
           },
-          stillVisible,
+          (stored, binding) => assets.replayRegistration(key, dto, stored, binding),
         ),
       );
       await a.reached;
@@ -547,7 +558,7 @@ describe('asset registration under an Idempotency-Key', () => {
             await holder.opened;
             return assets.create(dto, fence);
           },
-          stillVisible,
+          (stored, binding) => assets.replayRegistration(key, dto, stored, binding),
         ),
       ).then(
         (outcome) => ({ outcome }),

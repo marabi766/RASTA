@@ -16,7 +16,7 @@ import { TENANT_SCOPED_MODELS } from '../prisma/prisma.service';
 import { AssetController } from './asset.controller';
 import { AssetRepository } from './asset.repository';
 import { AssetService } from './asset.service';
-import { IdempotencyStore } from './idempotency';
+import { hashRequest, IdempotencyStore } from './idempotency';
 
 const ASSET = '/v1/assets/AST_1';
 const POLICY = {
@@ -88,7 +88,7 @@ async function start(
         {
           requestId: 'req-sample',
           correlationId: 'corr-sample',
-          userId: 'user-sample',
+          userId: req.get('test-user') ?? 'user-sample',
           organizationId,
           organizationIds: [organizationId],
           roles: [req.get('test-role') ?? 'FLEET_MANAGER'],
@@ -848,5 +848,144 @@ describe.each([false, true])('direct lifecycle refusals with insurance=%s', (ena
     expect(hasOpenClaims).toHaveBeenCalledTimes(1);
     expect(create).not.toHaveBeenCalled();
     expect(release).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('asset registration replay', () => {
+  const path = '/v1/assets';
+  const registration = {
+    name: 'لودر نمونه',
+    type: 'LOADER',
+    specifications: { engine: { cylinders: 6, model: 'test' } },
+  };
+  const createdAt = new Date('2026-01-01T00:00:00.000Z');
+  let app: INestApplication;
+  let claim: Record<string, unknown> | undefined;
+  let original: Record<string, unknown>;
+  let row: Record<string, unknown>;
+  const create = jest.fn(({ data }: { data: object }) => {
+    row = { ...data, version: 1, createdAt, updatedAt: createdAt, deletedAt: null };
+    return row;
+  });
+  const idempotencyKey = {
+    create: jest.fn(({ data }: { data: object }) => {
+      if (claim) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+      claim = { ...data };
+    }),
+    updateMany: jest.fn(({ data }: { data: object }) => {
+      claim = { ...claim, ...data };
+      return { count: 1 };
+    }),
+    findFirst: jest.fn(() => claim),
+  };
+  const tx = {
+    asset: { create },
+    idempotencyKey,
+    $queryRaw: jest.fn().mockResolvedValue([{ held: 1 }]),
+  };
+  const transaction = (work: (client: typeof tx) => Promise<unknown>): Promise<unknown> => work(tx);
+  const findById = jest.fn(async (id: string): Promise<object | null> => ({ ...row, id }));
+  const enqueueEvent = jest.fn();
+  const assets = new AssetService({
+    transaction,
+    findById,
+    enqueueEvent,
+  } as unknown as AssetRepository);
+  const store = new IdempotencyStore({ transaction, client: { idempotencyKey } } as never, {
+    ASSET_IDEMPOTENCY_TTL_HOURS: 24,
+    ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
+  });
+  const post = (body: object = registration, key = KEY) =>
+    request(app.getHttpServer()).post(path).set('Idempotency-Key', key).send(body);
+
+  beforeAll(async () => {
+    jest.spyOn(assets, 'appendTimeline').mockResolvedValue(undefined);
+    app = await start(['parts'], assets, {}, {}, store.execute.bind(store));
+  });
+  afterAll(async () => app.close());
+  beforeEach(async () => {
+    jest.clearAllMocks();
+    claim = undefined;
+    original = (await post().expect(201)).body;
+  });
+  afterEach(() => {
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(enqueueEvent).toHaveBeenCalledTimes(1);
+    expect(assets.appendTimeline).toHaveBeenCalledTimes(1);
+    expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects another visible ID even for the same creator and creation time', async () => {
+    const id = 'AST_01J0000000000000000000000A';
+    claim = { ...claim, responseBody: { ...original, id } };
+    await post().expect(503);
+    expect(findById).not.toHaveBeenCalled();
+  });
+
+  it('returns only the original public 201 after edits and reordered request fields', async () => {
+    row = { ...row, name: 'نام جدید', version: 2, status: 'ACTIVE', specifications: {} };
+    claim = { ...claim, responseBody: { ...original, privateNote: 'hidden', createdBy: 'other' } };
+    const response = await post({
+      ...registration,
+      specifications: { engine: { model: 'test', cylinders: 6 } },
+    }).expect(201);
+    expect(response.body).toEqual(original);
+    expect(findById).toHaveBeenCalledWith(original.id);
+  });
+
+  it.each([
+    { organizationId: 'org-b' },
+    { name: 'hidden' },
+    { version: 2 },
+    { specifications: { privateNote: 'hidden' } },
+    { updatedAt: '2026-02-01T00:00:00.000Z' },
+  ])('refuses substituted registration fields %j', async (changes) => {
+    claim = { ...claim, responseBody: { ...original, ...changes, privateNote: 'hidden' } };
+    const response = await post().expect(503);
+    expect(response.text).not.toContain('hidden');
+  });
+
+  it.each([{ responseBody: null }, { responseStatus: 200 }, { claimToken: 'unbound' }])(
+    'fails closed on a malformed or unbound completed claim %j',
+    async (changes) => {
+      claim = { ...claim, ...changes };
+      await post().expect(503);
+    },
+  );
+
+  it('rechecks tenant ownership and deletion, including transfer away', async () => {
+    findById.mockResolvedValueOnce(null);
+    await post().expect(404);
+    row = { ...row, organizationId: 'org-b' };
+    await post().expect(404);
+    row = { ...row, organizationId: 'org-a', deletedAt: createdAt };
+    await post().expect(404);
+    await post().set('test-org', 'org-b').expect(503);
+    expect(idempotencyKey.findFirst).toHaveBeenLastCalledWith({
+      where: { organizationId: 'org-b', endpoint: 'POST /v1/assets', key: KEY },
+    });
+  });
+
+  it('rejects a snapshot copied to a claim for a different location or actor', async () => {
+    const body = { ...registration, location: { siteName: 'محل نمونه' } };
+    claim = { ...claim, requestHash: hashRequest({ caller: 'user-sample', body }) };
+    await post(body).expect(503);
+
+    const caller = 'another-user';
+    claim = { ...claim, requestHash: hashRequest({ caller, body: registration }) };
+    row = { ...row, createdBy: caller };
+    await post().set('test-user', caller).expect(503);
+    expect(findById).not.toHaveBeenCalled();
+  });
+
+  it('rejects a replaced asset, a transplanted claim, changed input and unauthorized callers', async () => {
+    await post().set('test-role', 'DRIVER').expect(403);
+    await post().set('test-user', 'another-user').expect(409);
+    await post({ ...registration, name: 'نام دیگر' }).expect(409);
+    await post(registration, 'another-key').expect(503);
+    row = { ...row, createdBy: 'another-user' };
+    await post().expect(503);
+    row = { ...row, createdBy: 'user-sample', createdAt: new Date('2026-02-01T00:00:00.000Z') };
+    await post().expect(503);
   });
 });

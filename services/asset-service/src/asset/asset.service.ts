@@ -29,7 +29,7 @@ import {
   type TransitionActor,
 } from './lifecycle';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { ClaimFence } from './idempotency';
+import { registrationBinding, type ClaimFence } from './idempotency';
 import { storedAmountRefusal } from '../insurance/negative-amount';
 import {
   DEFAULT_TRANSFER_INSURANCE_POLICY,
@@ -101,16 +101,6 @@ export class AssetService {
     const asset = await this.repository.findById(id);
     if (!asset) throw RastaError.notFound('Asset', id);
     return toView(asset);
-  }
-
-  /**
-   * The caller's organization may see this asset now — the rule {@link get}
-   * applies — or `404`, exactly as for one that does not exist. An
-   * idempotent replay passes this before it answers (`ReplayGuard`): a stored
-   * 201 must not outlive the asset leaving the caller's tenant.
-   */
-  async assertVisible(id: string): Promise<void> {
-    if (!(await this.repository.findById(id))) throw RastaError.notFound('Asset', id);
   }
 
   async list(query: ListAssetsQuery) {
@@ -404,6 +394,64 @@ export class AssetService {
       const view = toView(asset);
       return fence ? fence.complete(tx, view) : view;
     });
+  }
+
+  async replayRegistration(
+    key: string,
+    dto: CreateAssetDto,
+    stored: unknown,
+    binding?: string,
+  ): Promise<AssetView> {
+    const organizationId = getOrganizationId();
+    // Project the public registration fields before checking the commitment.
+    // Free-form specifications must match in full, including nested keys.
+    const parsed = z
+      .object({
+        id: z.string().min(1),
+        organizationId: z.literal(organizationId),
+        name: z.literal(dto.name),
+        type: z.literal(dto.type),
+        assetTag: z.literal(dto.assetTag ?? null),
+        manufacturer: z.literal(dto.manufacturer ?? null),
+        model: z.literal(dto.model ?? null),
+        serialNumber: z.literal(dto.serialNumber ?? null),
+        manufactureYear: z.literal(dto.manufactureYear ?? null),
+        status: z.literal('REGISTERED'),
+        commissionedAt: z.null(),
+        decommissionedAt: z.null(),
+        specifications: z.unknown(),
+        version: z.literal(1),
+        createdAt: z.iso.datetime(),
+        updatedAt: z.iso.datetime(),
+      })
+      .safeParse(stored);
+    if (
+      !parsed.success ||
+      !isDeepStrictEqual(parsed.data.specifications, dto.specifications) ||
+      binding !== registrationBinding(key, dto, parsed.data)
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+
+    // Current ownership and immutable creation facts only. Edits must leave
+    // the original 201 intact, including its initial status and version.
+    const view = { ...parsed.data, specifications: dto.specifications };
+    const asset = await this.repository.findById(view.id);
+    if (
+      !asset ||
+      asset.id !== view.id ||
+      asset.organizationId !== organizationId ||
+      asset.deletedAt !== null
+    ) {
+      throw RastaError.notFound('Asset', view.id);
+    }
+    if (
+      asset.createdBy !== (getContext().userId ?? 'SYSTEM') ||
+      asset.createdAt.toISOString() !== view.createdAt
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+    return view;
   }
 
   async update(id: string, dto: UpdateAssetDto): Promise<AssetView> {

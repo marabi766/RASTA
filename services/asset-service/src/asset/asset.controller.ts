@@ -13,7 +13,12 @@ import { Roles } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetService } from './asset.service';
 import { ProvinceAssetInterceptor } from './province-asset.interceptor';
-import { IdempotencyStore, requiredIdempotencyKey } from './idempotency';
+import {
+  CREATE_ASSET_ENDPOINT,
+  CREATE_ASSET_STATUS,
+  IdempotencyStore,
+  requiredIdempotencyKey,
+} from './idempotency';
 import { InsuranceService } from '../insurance/insurance.service';
 import { ClaimService } from '../insurance/claim.service';
 import {
@@ -60,7 +65,7 @@ import {
 } from './dto';
 
 /** The route template an Idempotency-Key is stored under (#169). */
-export const CREATE_ASSET_ENDPOINT = 'POST /v1/assets';
+export { CREATE_ASSET_ENDPOINT };
 /** Likewise for the two records an asset takes (EXP-002 slice 6); the asset id is part of what is hashed. */
 export const RECORD_POLICY_ENDPOINT = 'POST /v1/assets/{id}/insurance-policies';
 export const RECORD_INSPECTION_ENDPOINT = 'POST /v1/assets/{id}/inspections';
@@ -195,7 +200,7 @@ export class AssetController {
       'that arrives while the first is still being processed waits for its answer, and past ' +
       'a few seconds answers 409 CONFLICT with Retry-After. A replay of a registration whose ' +
       'asset has since been transferred to another organization answers 404, as for an asset ' +
-      'that does not exist.',
+      'that does not exist. An unverifiable registration snapshot answers 503 without registering again.',
   })
   @ApiHeader({
     name: 'Idempotency-Key',
@@ -213,13 +218,9 @@ export class AssetController {
       CREATE_ASSET_ENDPOINT,
       key,
       dto,
-      201,
+      CREATE_ASSET_STATUS,
       (fence) => this.assets.create(dto, fence),
-      // The machine registered may have been transferred away since.
-      async (stored) => {
-        await this.assets.assertVisible(stored.id);
-        return stored;
-      },
+      (stored, binding) => this.assets.replayRegistration(key, dto, stored, binding),
     );
     return result;
   }
