@@ -86,7 +86,7 @@ export function OrderCommandForm({
         <input type="hidden" name="disputeId" value={disputeId ?? ''} />
       ) : null}
 
-      <h3 id={headingId} className="text-base font-medium">
+      <h3 id={headingId} tabIndex={-1} className="scroll-mt-24 text-base font-medium">
         {COMMAND_LABELS[command]}
       </h3>
       <p className="text-sm text-content-muted">{COMMAND_CONSEQUENCES[command]}</p>

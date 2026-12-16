@@ -11,6 +11,7 @@ import {
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
 import {
   BRANCH_EXPLANATIONS,
+  COMMAND_LABELS,
   orderStatusLabel,
   stepperFor,
   type OrderCommand,
@@ -45,6 +46,8 @@ import { ownValue } from '@/lib/own-key';
 
 export interface OrderDetailScreenProps {
   readonly result: ReadResult<Order>;
+  /** The active organization is the buyer. This selects copy only, never commands. */
+  readonly isBuyer?: boolean;
   readonly csrfToken: string;
   /** One fresh id per form — `submission.ts`: one per form, never shared. */
   readonly mintSubmissionId: () => string;
@@ -136,21 +139,58 @@ function Lines({ order }: { order: Order }) {
   );
 }
 
+function buyerGuidance(status: string, offered: readonly OrderCommand[]): string {
+  switch (status) {
+    case 'PENDING':
+      return 'منتظر نتیجهٔ نگه‌داشت وجه در کیف پول سازمان بمانید. سفارش را دوباره ثبت نکنید.';
+    case 'FUNDS_HELD':
+      return 'منتظر پذیرش سفارش از سوی فروشنده بمانید.';
+    case 'CONFIRMED':
+      return 'فروشنده سفارش را پذیرفته است. منتظر ارسال کالا یا انجام خدمت و ثبت تحویل بمانید.';
+    case 'AWAITING_RECEIPT_CONFIRMATION': {
+      const receipt = offered.includes('CONFIRM_RECEIPT')
+        ? 'فروشنده تحویل را ثبت کرده است. فقط پس از دریافت و بررسی اقلام، دریافت را تأیید کنید.'
+        : 'فروشنده تحویل را ثبت کرده است. سفارش در انتظار تأیید دریافت از سوی خریدار است.';
+      return offered.includes('RAISE_DISPUTE')
+        ? `${receipt} اگر سفارش نرسیده یا مغایرتی دارد، می‌توانید اختلاف ثبت کنید.`
+        : receipt;
+    }
+    case 'RECEIPT_CONFIRMED':
+      return 'دریافت ثبت شده است. وضعیت تسویه را از همین صفحه پیگیری کنید.';
+    case 'SETTLING':
+      return 'تسویه در جریان است. منتظر نتیجهٔ آن بمانید.';
+    case 'DISPUTED':
+      return 'منتظر تصمیم اپراتور پلتفرم دربارهٔ اختلاف بمانید. وضعیت سفارش را از همین صفحه پیگیری کنید.';
+    case 'CANCELLING':
+      return 'لغو هنوز نهایی نشده است. وضعیت سفارش را دوباره بررسی کنید.';
+    case 'CANCELLED':
+      return 'سفارش لغو شده است و دیگر در انتظار تحویل نیست.';
+    case 'FAILED':
+      return 'سفارش ناموفق بود. دیگر لازم نیست منتظر تحویل بمانید.';
+    case 'COMPLETED':
+      return offered.includes('REVIEW')
+        ? 'سفارش تکمیل شده است. می‌توانید دربارهٔ آن نظر بدهید.'
+        : 'سفارش تکمیل شده است و پیگیری دیگری لازم نیست.';
+    default:
+      return 'راهنمای این مرحله در دسترس نیست.';
+  }
+}
+
 function WhatNext({
   order,
+  isBuyer,
   csrfToken,
   mintSubmissionId,
   demoMode,
 }: {
   order: Order;
+  isBuyer: boolean;
   csrfToken: string;
   mintSubmissionId: () => string;
   demoMode: DemoMode;
 }) {
-  if (order.availableActions.length === 0) {
-    // Not "you may not": for a buyer at FUNDS_HELD this is simply the
-    // supplier's turn, and for a finished order there is nothing left. The
-    // stepper above already says which.
+  if (!isBuyer && order.availableActions.length === 0) {
+    // An empty action list can simply mean it is another party's turn.
     return <p className="text-sm text-content-muted">در این مرحله اقدامی از سوی شما لازم نیست.</p>;
   }
 
@@ -162,6 +202,16 @@ function WhatNext({
 
   return (
     <div className="flex flex-col gap-4">
+      {isBuyer ? <p className="text-sm">{buyerGuidance(order.status, offered)}</p> : null}
+      {isBuyer && offered.length > 0 ? (
+        <nav aria-label="رفتن به فرم اقدام" className="flex flex-wrap gap-4 text-sm">
+          {offered.map((command) => (
+            <a key={command} href={`#command-${command}`} className="underline">
+              {COMMAND_LABELS[command]}
+            </a>
+          ))}
+        </nav>
+      ) : null}
       {offered.length < order.availableActions.length ? (
         <MoneyActionWithheld title="اقدام‌های مالی این سفارش اکنون در دسترس نیست" />
       ) : null}
@@ -179,18 +229,21 @@ function WhatNext({
   );
 }
 
+// A signed flash proves a past command. The order can already be at a later
+// stage when the buyer visits that URL again.
 const DONE_MESSAGES: Readonly<Record<OrderCommand, string>> = {
   CONFIRM: 'سفارش پذیرفته شد.',
-  FULFILL: 'تحویل ثبت شد. سفارش منتظر تأیید خریدار است.',
-  CONFIRM_RECEIPT: 'دریافت تأیید شد. تسویه با فروشنده آغاز می‌شود.',
-  RAISE_DISPUTE: 'اختلاف ثبت شد. تسویه تا تصمیم اپراتور متوقف است.',
+  FULFILL: 'تحویل ثبت شد.',
+  CONFIRM_RECEIPT: 'دریافت تأیید شد.',
+  RAISE_DISPUTE: 'اختلاف ثبت شد.',
   RESOLVE_DISPUTE: 'تصمیم دربارهٔ اختلاف ثبت شد.',
-  CANCEL: 'درخواست لغو ثبت شد. پس از بازگشت وجه، سفارش لغوشده می‌شود.',
+  CANCEL: 'درخواست لغو ثبت شد.',
   REVIEW: 'نظر شما ثبت شد.',
 };
 
 export function OrderDetailScreen({
   result,
+  isBuyer = false,
   csrfToken,
   mintSubmissionId,
   done,
@@ -232,8 +285,10 @@ export function OrderDetailScreen({
       {done ? <Alert tone="success">{DONE_MESSAGES[done]}</Alert> : null}
       {placed ? (
         <Alert tone="success">
-          سفارش ثبت شد. هنوز قطعی نیست: وجه آن باید نگه داشته شود و تأمین‌کننده آن را بپذیرد؛ هر
-          مرحله در نمودار زیر دیده می‌شود.
+          سفارش ثبت شد.{' '}
+          {order.status === 'PENDING' || order.status === 'FUNDS_HELD'
+            ? 'سفارش هنوز قطعی نیست.'
+            : null}
         </Alert>
       ) : null}
 
@@ -273,6 +328,7 @@ export function OrderDetailScreen({
       <Section headingId="order-next" title="اقدام بعدی شما">
         <WhatNext
           order={order}
+          isBuyer={isBuyer}
           csrfToken={csrfToken}
           mintSubmissionId={mintSubmissionId}
           demoMode={demoMode}

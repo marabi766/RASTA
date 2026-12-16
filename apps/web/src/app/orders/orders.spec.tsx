@@ -79,11 +79,12 @@ const ORDER: Order = {
 
 const ok = (order: Order): ReadResult<Order> => ({ kind: 'OK', data: order });
 
-const renderDetail = (order: Order) =>
+const renderDetail = (order: Order, isBuyer = false) =>
   render(
     <OrderDetailScreen
       demoMode="REAL"
       result={ok(order)}
+      isBuyer={isBuyer}
       csrfToken={CSRF}
       mintSubmissionId={mint}
     />,
@@ -141,6 +142,92 @@ describe('one order, two viewers', () => {
 
     renderDetail({ ...atFundsHeld, availableActions: ['RAISE_DISPUTE', 'CANCEL'] });
     expect(formsOffered()).not.toContain('command-CONFIRM');
+  });
+});
+
+describe('buyer follow-up', () => {
+  const next = () => within(screen.getByRole('region', { name: 'اقدام بعدی شما' }));
+
+  it.each([
+    ['PENDING', /منتظر نتیجهٔ نگه‌داشت وجه/],
+    ['FUNDS_HELD', /منتظر پذیرش سفارش/],
+    ['CONFIRMED', /منتظر ارسال کالا/],
+    ['AWAITING_RECEIPT_CONFIRMATION', /در انتظار تأیید دریافت/],
+    ['RECEIPT_CONFIRMED', /وضعیت تسویه را/],
+    ['SETTLING', /تسویه در جریان است/],
+    ['DISPUTED', /منتظر تصمیم اپراتور/],
+    ['CANCELLING', /لغو هنوز نهایی نشده/],
+    ['CANCELLED', /سفارش لغو شده/],
+    ['FAILED', /سفارش ناموفق بود/],
+    ['COMPLETED', /سفارش تکمیل شده/],
+    ['constructor', /راهنمای این مرحله در دسترس نیست/],
+  ] as const)('explains %s without inferring any command', (status, guidance) => {
+    renderDetail({ ...ORDER, status }, true);
+    expect(next().getByText(guidance)).toBeInTheDocument();
+    expect(
+      next().queryByText(/تأیید کنید|اختلاف ثبت کنید|نظر بدهید|پرداخت شد|تسویه شد/),
+    ).toBeNull();
+    expect(next().queryByRole('link')).toBeNull();
+    expect(formsOffered()).toEqual([]);
+    expect(minted).toBe(0);
+  });
+
+  it('links only to the actual forms and leaves the financial acknowledgement in place', async () => {
+    const { container } = renderDetail(
+      {
+        ...ORDER,
+        availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'],
+      },
+      true,
+    );
+    expect(next().getByText(/فقط پس از دریافت و بررسی اقلام.*اختلاف ثبت کنید/)).toBeInTheDocument();
+    const links = next().getAllByRole<HTMLAnchorElement>('link');
+    expect(links.map((link) => link.hash)).toEqual(formsOffered().map((id) => `#${id}`));
+    for (const link of links) {
+      expect(container.querySelector(link.hash)).toHaveTextContent(link.textContent!);
+    }
+    const receipt = next().getByRole('form', { name: 'تأیید دریافت' });
+    expect(within(receipt).getByRole('checkbox')).toBeRequired();
+    expect(minted).toBe(3);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('does not suggest a dispute when only receipt is offered', () => {
+    renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] }, true);
+    expect(next().getByText(/فقط پس از دریافت/)).toBeInTheDocument();
+    expect(next().queryByText(/اختلاف/)).toBeNull();
+  });
+
+  it('offers feedback only when the completed order still allows a review', () => {
+    renderDetail({ ...ORDER, status: 'COMPLETED', availableActions: ['REVIEW'] }, true);
+    expect(next().getByText(/نظر بدهید/)).toBeInTheDocument();
+    expect(next().getByRole('link', { name: 'ثبت نظر' })).toHaveAttribute(
+      'href',
+      '#command-REVIEW',
+    );
+  });
+
+  it('keeps buyer guidance off the supplier view', () => {
+    renderDetail({ ...ORDER, status: 'CONFIRMED', availableActions: ['FULFILL'] });
+    expect(next().queryByText(/منتظر ارسال کالا/)).toBeNull();
+    expect(next().queryByRole('link')).toBeNull();
+    expect(formsOffered()).toEqual(['command-FULFILL']);
+  });
+
+  it('does not promise settlement from a previous receipt flash during a dispute', () => {
+    render(
+      <OrderDetailScreen
+        isBuyer
+        demoMode="SIMULATED"
+        result={ok({ ...ORDER, status: 'DISPUTED' })}
+        csrfToken={CSRF}
+        mintSubmissionId={mint}
+        done="CONFIRM_RECEIPT"
+      />,
+    );
+    expect(next().getByText(/منتظر تصمیم اپراتور/)).toBeInTheDocument();
+    expect(screen.queryByText(/تسویه با فروشنده آغاز/)).toBeNull();
+    expect(formsOffered()).toEqual([]);
   });
 });
 
@@ -370,6 +457,8 @@ describe('an order this viewer may not see', () => {
       <OrderDetailScreen
         demoMode="REAL"
         result={{ kind: 'NOT_FOUND' }}
+        isBuyer
+        placed
         csrfToken={CSRF}
         mintSubmissionId={mint}
       />,
@@ -377,6 +466,9 @@ describe('an order this viewer may not see', () => {
     // marketplace-service answers 404 for both precisely so an order's
     // existence cannot be learned by asking for it.
     expect(screen.getByText('سفارشی با این شناسه یافت نشد')).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'اقدام بعدی شما' })).toBeNull();
+    expect(screen.queryByText(/سفارش ثبت شد/)).toBeNull();
+    expect(minted).toBe(0);
   });
 });
 
@@ -430,7 +522,7 @@ describe('an order that was just placed', () => {
     const { container } = render(
       <OrderDetailScreen
         demoMode="REAL"
-        result={ok(ORDER)}
+        result={ok({ ...ORDER, status: 'PENDING' })}
         csrfToken={CSRF}
         mintSubmissionId={mint}
         placed
@@ -439,6 +531,21 @@ describe('an order that was just placed', () => {
     expect(screen.getByText(/سفارش ثبت شد/)).toBeInTheDocument();
     expect(container.textContent).toMatch(/هنوز قطعی نیست/);
     expect(container.textContent).not.toMatch(/پرداخت شد|پذیرفته شد/);
+  });
+
+  it('does not describe a completed order as pending on a return to the signed placement URL', () => {
+    render(
+      <OrderDetailScreen
+        demoMode="SIMULATED"
+        result={ok({ ...ORDER, status: 'COMPLETED' })}
+        csrfToken={CSRF}
+        mintSubmissionId={mint}
+        placed
+        isBuyer
+      />,
+    );
+    expect(screen.getByText(/سفارش ثبت شد/)).toBeInTheDocument();
+    expect(screen.queryByText(/هنوز قطعی نیست/)).toBeNull();
   });
 
   it('says nothing of the kind on an ordinary visit', () => {
@@ -478,10 +585,11 @@ describe('accessibility', () => {
 });
 
 describe('the order page while the provider is unknown (Q-14)', () => {
-  const renderUnknown = (order: Order) =>
+  const renderUnknown = (order: Order, isBuyer = false) =>
     render(
       <OrderDetailScreen
         result={ok(order)}
+        isBuyer={isBuyer}
         csrfToken={CSRF}
         mintSubmissionId={mint}
         demoMode="UNKNOWN"
@@ -490,7 +598,16 @@ describe('the order page while the provider is unknown (Q-14)', () => {
   const WITHHELD = 'اقدام‌های مالی این سفارش اکنون در دسترس نیست';
 
   it('withholds what releases money but not the dispute that stops it', () => {
-    renderUnknown({ ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'] });
+    renderUnknown(
+      { ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'] },
+      true,
+    );
+    expect(screen.getByRole('link', { name: 'ثبت اختلاف' })).toHaveAttribute(
+      'href',
+      '#command-RAISE_DISPUTE',
+    );
+    expect(screen.queryByRole('link', { name: /تأیید دریافت|لغو سفارش/ })).toBeNull();
+    expect(screen.queryByText(/دریافت را تأیید کنید/)).toBeNull();
     expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
     expect(screen.queryByText('حالت نمایشی')).toBeNull();
     expect(screen.getByText(WITHHELD)).toBeInTheDocument();
