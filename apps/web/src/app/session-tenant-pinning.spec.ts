@@ -73,9 +73,14 @@ const { forgetSharedRefreshes, renewSession } =
   require('@/server/session-refresh') as typeof import('@/server/session-refresh');
 const { openSession, sealSession } =
   require('@/server/session') as typeof import('@/server/session');
-const { NoActingOrganization } =
+const { NoActingOrganization, UnresolvedSessionOrganization } =
   require('@/server/session-organization') as typeof import('@/server/session-organization');
-const { fetchWallet } = require('@/server/wallet') as typeof import('@/server/wallet');
+const { fetchWallet, fetchHolds, topUpWallet } =
+  require('@/server/wallet') as typeof import('@/server/wallet');
+const { useUnresolvedStore } =
+  require('@/server/unresolved-request') as typeof import('@/server/unresolved-request');
+const { memoryUnresolvedStore } =
+  require('@/server/unresolved-request-store') as typeof import('@/server/unresolved-request-store');
 const { pageContext } = require('@/server/page-context') as typeof import('@/server/page-context');
 const { CONTEXT_PARAM } = require('@/lib/page-context') as typeof import('@/lib/page-context');
 const { actingAccessToken } =
@@ -132,6 +137,7 @@ let sent: Sent[] = [];
 let opened: Set<string>;
 /** Credits, by wallet, with the key they were sent under (a replay is not a second credit). */
 let credits: Map<string, Map<string, bigint>>;
+let responseFault: 'FOREIGN_WALLET' | 'MISSING_JOURNAL' | undefined;
 const originalFetch = globalThis.fetch;
 
 function actedFor(accessToken: string, header: string | null): string | null {
@@ -153,6 +159,8 @@ beforeEach(() => {
   sent = [];
   opened = new Set();
   credits = new Map();
+  responseFault = undefined;
+  useUnresolvedStore(memoryUnresolvedStore());
   jar.cookie = undefined;
   jar.state = null;
   forgetSharedRefreshes();
@@ -181,8 +189,8 @@ beforeEach(() => {
       let balance = 0n;
       for (const amount of credits.get(walletId)?.values() ?? []) balance += amount;
       return json(200, {
-        id: walletId,
-        organizationId: organization,
+        id: responseFault === 'FOREIGN_WALLET' ? WALLET_B : walletId,
+        organizationId: responseFault === 'FOREIGN_WALLET' ? B : organization,
         currency: 'IRR',
         status: 'ACTIVE',
         ledgerBalanceMinor: balance.toString(),
@@ -214,7 +222,8 @@ beforeEach(() => {
       return json(201, {
         paymentIntentId: 'PAY_00000000000000000000000001',
         transactionId: 'TXN_00000000000000000000000002',
-        journalId: 'JRN_00000000000000000000000003',
+        journalId:
+          responseFault === 'MISSING_JOURNAL' ? undefined : 'JRN_00000000000000000000000003',
         status: 'CAPTURED',
         amountMinor: TOP_UP_MINOR,
         currency: 'IRR',
@@ -242,6 +251,7 @@ beforeEach(() => {
 });
 
 afterAll(() => {
+  useUnresolvedStore();
   globalThis.fetch = originalFetch;
 });
 
@@ -365,6 +375,46 @@ describe('a refresh after the account was switched to B elsewhere', () => {
     expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
     // Oracle (addendum H): reading A's wallet opened no wallet in B.
     expect([...opened]).toEqual([A]);
+  });
+
+  it('withholds B’s wallet, its holds and the top-up form on a mismatched reply for A', async () => {
+    await refreshWith(signedInForA(), switched);
+    responseFault = 'FOREIGN_WALLET';
+    const screen = propsOf(await wallet(), WalletScreen);
+    expect(screen).toMatchObject({
+      wallet: { kind: 'MALFORMED' },
+      holds: { kind: 'MALFORMED' },
+      submissionId: '',
+    });
+    expect(screen.wallet).not.toHaveProperty('data');
+    expect(sent.some(({ path }) => path.endsWith('/holds'))).toBe(false);
+    expect([...opened]).toEqual([A]);
+  });
+
+  it('holds a credited request with no journal on reload and blocks another dispatch', async () => {
+    await refreshWith(signedInForA(), switched);
+    const screen = propsOf(await wallet(), WalletScreen) as {
+      submissionId: string;
+      csrfToken: string;
+    };
+    const form = topUpForm(screen.csrfToken, screen.submissionId);
+    responseFault = 'MISSING_JOURNAL';
+    expect(await submit(WALLET_A, form)).toMatchObject({
+      kind: 'UNCONFIRMED',
+      submissionId: screen.submissionId,
+    });
+    responseFault = undefined;
+    const held = { kind: 'HELD', submissionId: screen.submissionId };
+    expect(propsOf(await wallet(), WalletScreen)).toMatchObject({
+      wallet: { kind: 'OK', data: { id: WALLET_A, availableBalanceMinor: TOP_UP_MINOR } },
+      topUpState: held,
+    });
+    expect(await submit(WALLET_A, form)).toMatchObject(held);
+    expect(sent.filter(({ method }) => method === 'POST')).toHaveLength(1);
+    expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
+    expect(credits).toEqual(
+      new Map([[WALLET_A, new Map([[screen.submissionId, BigInt(TOP_UP_MINOR)]])]]),
+    );
   });
 
   it('a form drawn for A is sent for A, and its replay too — B’s wallet is never credited, never opened', async () => {
@@ -579,10 +629,21 @@ describe('a session that acts for no organization (addendum B)', () => {
       accessTokenExpiresAt: now() + 900,
     });
 
-  it('sends no tenant read at all — never a header-less one the guard would answer for B', async () => {
-    await expect(fetchWallet(none())).rejects.toThrow(NoActingOrganization);
-    expect(sent).toEqual([]);
-  });
+  it.each([
+    { organizationId: null, error: NoActingOrganization },
+    { organizationId: A, error: UnresolvedSessionOrganization },
+  ])(
+    'refuses wallet reads and writes before fetch for pin $organizationId without authority',
+    async ({ organizationId, error }) => {
+      const session = { ...none(), organizationId };
+      await expect(fetchWallet(session)).rejects.toThrow(error);
+      await expect(fetchHolds(session, WALLET_A)).rejects.toThrow(error);
+      await expect(
+        topUpWallet(session, WALLET_A, { amountMinor: TOP_UP_MINOR }, 'sub_invalid'),
+      ).rejects.toThrow(error);
+      expect(sent).toEqual([]);
+    },
+  );
 
   it('an action hidden from it by middleware answers NO_ORGANIZATION, nothing sent', async () => {
     // What `tenant-gate.ts` hands the action: no session, marked.

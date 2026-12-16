@@ -98,6 +98,22 @@ describe('the wallet', () => {
     expect(typeof result.data.availableBalanceMinor).toBe('string');
   });
 
+  it.each([
+    { organizationId: 'ORG_2' },
+    { currency: 'USD' },
+    { id: 'WLT/../secret' },
+    { availableBalanceMinor: '1.50' },
+  ])('rejects a mismatched or malformed wallet %j', async (changes) => {
+    const { impl } = answering({ ...WALLET, ...changes });
+    expect(await withFetch(impl, () => fetchWallet(SESSION))).toMatchObject({ kind: 'MALFORMED' });
+  });
+
+  it('checks the requested currency even when it differs from the default', async () => {
+    const { impl } = answering({ ...WALLET, currency: 'USD' });
+    expect((await withFetch(impl, () => fetchWallet(SESSION, 'USD'))).kind).toBe('OK');
+    expect((await withFetch(impl, () => fetchWallet(SESSION, 'EUR'))).kind).toBe('MALFORMED');
+  });
+
   it.each(['organizationId', 'currency'])('rejects a wallet missing %s', async (field) => {
     const { impl } = answering({ ...WALLET, [field]: undefined });
     const result = await withFetch(impl, () => fetchWallet(SESSION));
@@ -116,10 +132,32 @@ describe('the wallet', () => {
 });
 
 describe('escrow holds', () => {
-  it('reads holds through the requested wallet’s endpoint', async () => {
-    const { impl, urls } = answering({ items: [] });
+  const hold = {
+    id: 'HLD_00000000000000000000000001',
+    walletId: WALLET.id,
+    amountMinor: '50000',
+    currency: WALLET.currency,
+    status: 'ACTIVE',
+    reference: 'TEST',
+    referenceType: 'TEST',
+    placedAt: WALLET.createdAt,
+  };
+
+  it.each([
+    { walletId: 'WLT_00000000000000000000000002' },
+    { currency: 'USD' },
+    { amountMinor: '-1' },
+  ])('rejects the whole page when a later hold conflicts %j', async (changes) => {
+    const other = { ...hold, id: 'HLD_00000000000000000000000002', ...changes };
+    const { impl } = answering({ items: [hold, other] });
     const result = await withFetch(impl, () => fetchHolds(SESSION, WALLET.id));
-    expect(result).toEqual({ kind: 'OK', data: { items: [] } });
+    expect(result.kind).toBe('MALFORMED');
+  });
+
+  it('reads holds through the requested wallet’s endpoint', async () => {
+    const { impl, urls } = answering({ items: [hold] });
+    const result = await withFetch(impl, () => fetchHolds(SESSION, WALLET.id));
+    expect(result).toMatchObject({ kind: 'OK', data: { items: [hold] } });
     expect(urls).toEqual([`${ENV.API_GATEWAY_URL}/v1/wallets/${WALLET.id}/holds`]);
   });
 
@@ -163,7 +201,27 @@ describe('wallet top-up', () => {
     expect(urls).toHaveLength(0);
   });
 
-  it.each(['paymentIntentId', 'transactionId', 'currency', 'simulated'])(
+  it('accepts a matching capture when the service omits failureReason', async () => {
+    const { impl } = answering({ ...receipt, failureReason: undefined }, 201);
+    const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
+    expect(result).toMatchObject({ kind: 'CREATED', data: receipt });
+  });
+
+  it.each([
+    { amountMinor: '50001' },
+    { currency: 'USD' },
+    { provider: 'unrecognized' },
+    { simulated: false },
+    { journalId: receipt.transactionId },
+    { status: 'FAILED' },
+    { failureReason: 'DECLINED' },
+  ])('leaves a contradictory receipt unconfirmed %j', async (changes) => {
+    const { impl } = answering({ ...receipt, ...changes }, 201);
+    const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
+    expect(result.kind).toBe('UNKNOWN_OUTCOME');
+  });
+
+  it.each(['paymentIntentId', 'transactionId', 'journalId', 'currency', 'simulated'])(
     'keeps the outcome unknown for a 201 receipt missing %s',
     async (field) => {
       const { impl, urls } = answering({ ...receipt, [field]: undefined }, 201);

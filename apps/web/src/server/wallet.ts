@@ -1,3 +1,4 @@
+import { ID_PREFIXES, prefixedIdSchema, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
@@ -23,14 +24,18 @@ import type { ReadResult } from './assets';
  * that sentence rather than writing its own, so the two can never disagree.
  */
 
+const walletIdSchema = seedIdSchema(ID_PREFIXES.wallet);
+const minorUnits = z.string().regex(/^-?\d+$/);
+const positiveMinorUnits = z.string().regex(/^[1-9]\d*$/);
+
 const walletSchema = z.object({
-  id: z.string(),
+  id: walletIdSchema,
   organizationId: z.string(),
   currency: z.string(),
   status: z.string(),
-  ledgerBalanceMinor: z.string(),
-  pendingBalanceMinor: z.string(),
-  availableBalanceMinor: z.string(),
+  ledgerBalanceMinor: minorUnits,
+  pendingBalanceMinor: minorUnits,
+  availableBalanceMinor: minorUnits,
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -39,8 +44,8 @@ export type Wallet = z.infer<typeof walletSchema>;
 
 const holdSchema = z.object({
   id: z.string(),
-  walletId: z.string(),
-  amountMinor: z.string(),
+  walletId: walletIdSchema,
+  amountMinor: positiveMinorUnits,
   currency: z.string(),
   status: z.string(),
   reference: z.string(),
@@ -137,8 +142,15 @@ async function read<S extends z.ZodTypeAny>(
   }
 }
 
-export function fetchWallet(session: WebSession, currency = 'IRR'): Promise<ReadResult<Wallet>> {
-  return read(session, `/v1/wallets/me?currency=${encodeURIComponent(currency)}`, walletSchema);
+export function fetchWallet(session: WebSession, currency = IRR.code): Promise<ReadResult<Wallet>> {
+  const { organizationId } = session;
+  return read(
+    session,
+    `/v1/wallets/me?currency=${encodeURIComponent(currency)}`,
+    walletSchema.refine(
+      (wallet) => wallet.organizationId === organizationId && wallet.currency === currency,
+    ),
+  );
 }
 
 export function fetchHolds(
@@ -152,7 +164,9 @@ export function fetchHolds(
   return read(
     session,
     `/v1/wallets/${encodeURIComponent(walletId)}/holds${query ? `?${query}` : ''}`,
-    holdsPageSchema,
+    holdsPageSchema.refine(({ items }) =>
+      items.every((hold) => hold.walletId === walletId && hold.currency === IRR.code),
+    ),
   );
 }
 
@@ -187,15 +201,18 @@ export function fetchPaymentProvider(
 // Top-up — the one write in this module
 // ---------------------------------------------------------------------------
 
+// Only a capture from the enabled MVP provider confirms this write. A contradictory
+// 2xx must stay unresolved, even if the credit has already been posted.
 const topUpResultSchema = z.object({
-  paymentIntentId: z.string(),
-  transactionId: z.string(),
-  status: z.string(),
-  amountMinor: z.string(),
-  currency: z.string(),
-  provider: z.string(),
-  simulated: z.boolean(),
-  failureReason: z.string().nullable().prefault(null),
+  paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
+  transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+  journalId: prefixedIdSchema(ID_PREFIXES.journal),
+  status: z.literal('CAPTURED'),
+  amountMinor: positiveMinorUnits,
+  currency: z.literal(IRR.code),
+  provider: z.literal('mock'),
+  simulated: z.literal(true),
+  failureReason: z.null().prefault(null),
 });
 
 export type TopUpResult = z.infer<typeof topUpResultSchema>;
@@ -258,11 +275,12 @@ export function topUpWallet(
   submissionId: string,
   fetchImpl?: typeof fetch,
 ): Promise<WriteResult<TopUpResult, TopUpFormField>> {
+  const { amountMinor } = request;
   return writeThroughGateway(session, {
     path: `/v1/wallets/${encodeURIComponent(walletId)}/top-up`,
     body: request,
     submissionId,
-    schema: topUpResultSchema,
+    schema: topUpResultSchema.refine((receipt) => receipt.amountMinor === amountMinor),
     mapping: TOP_UP_FIELD_MAPPING,
     fetchImpl,
   });
