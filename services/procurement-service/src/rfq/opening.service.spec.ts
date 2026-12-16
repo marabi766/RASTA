@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { generateSealingKeyPair } from '@rasta/sealing';
 import { ProcurementAccess } from '../access/access';
@@ -44,8 +45,18 @@ interface Fact {
   createdAt: Date;
   eventName: string;
   eventVersion: number;
-  payload: { tenantId: string; actor: { id: string }; payload: Record<string, unknown> };
+  payload: {
+    tenantId: string;
+    occurredAt: string;
+    actor: { id: string };
+    payload: Record<string, unknown>;
+  };
 }
+
+type FactFilter = Pick<Fact, 'eventName' | 'organizationId' | 'aggregateId'> & {
+  createdAt?: Date;
+  payload?: { equals: unknown };
+};
 
 function fixture(forge = false) {
   const env = {
@@ -126,14 +137,17 @@ function fixture(forge = false) {
     $queryRawUnsafe: jest.fn(async () => [{ allocated: events.length + 1 }]),
     outboxMessage: {
       create: jest.fn(async ({ data }: { data: Fact }) => events.push(data)),
-      findMany: jest.fn(
-        async ({ where }: { where: Pick<Fact, 'eventName' | 'organizationId' | 'aggregateId'> }) =>
-          events.filter(
+      findMany: jest.fn(async ({ where, take }: { where: FactFilter; take: number }) =>
+        events
+          .filter(
             (fact) =>
               fact.eventName === where.eventName &&
               fact.organizationId === where.organizationId &&
-              fact.aggregateId === where.aggregateId,
-          ),
+              fact.aggregateId === where.aggregateId &&
+              (!where.createdAt || fact.createdAt.getTime() === where.createdAt.getTime()) &&
+              (!where.payload || isDeepStrictEqual(fact.payload.payload, where.payload.equals)),
+          )
+          .slice(0, take),
       ),
     },
     $queryRaw: jest.fn(),
@@ -141,13 +155,15 @@ function fixture(forge = false) {
     quotationReceipt: { findMany: jest.fn().mockResolvedValue(local) },
   };
   const lockRfq = jest.fn().mockResolvedValue(rfq);
-  const moveRfq = jest.fn().mockImplementation(() =>
-    Object.assign(rfq, {
-      status: 'EVALUATING',
-      updatedAt: openingTime,
-      version: rfq.version + 1,
-    }),
-  );
+  const moveRfq = jest
+    .fn()
+    .mockImplementation((_tx, _rfq, _status, { updatedAt }: { updatedAt: Date }) =>
+      Object.assign(rfq, {
+        status: 'EVALUATING',
+        updatedAt,
+        version: rfq.version + 1,
+      }),
+    );
   const repository = { findRfq: jest.fn().mockResolvedValue(rfq), lockRfq, moveRfq };
   const prisma = {
     client: tx,
@@ -261,6 +277,7 @@ function fixture(forge = false) {
     propose,
     withdraw,
     sign,
+    keys,
     fetchChain,
     read,
     now,
@@ -279,7 +296,155 @@ function fixture(forge = false) {
   };
 }
 
+async function expectRefusal(
+  f: ReturnType<typeof fixture>,
+  proposal?: OpeningProposal,
+): Promise<void> {
+  const saved = new Map(f.saved);
+  const targets = new Map(f.targets);
+  f.enqueue.mockClear();
+  await expect(f.call(proposal ? second : first, proposal)).rejects.toMatchObject({
+    status: 422,
+    code: 'BUSINESS_RULE_VIOLATION',
+    message: expect.not.stringContaining(price),
+  });
+  expect(f.unwrap).not.toHaveBeenCalled();
+  expect(f.moveRfq).not.toHaveBeenCalled();
+  expect(f.rfq.status).toBe('CLOSED');
+  expect(f.saved).toEqual(saved);
+  expect(f.targets).toEqual(targets);
+  expect(f.enqueue).toHaveBeenCalledTimes(1);
+  expect(f.enqueue).toHaveBeenCalledWith(
+    f.tx,
+    expect.objectContaining({
+      eventName: 'RFQ_OPENING',
+      payload: {
+        rfqId: id,
+        organizationId,
+        rfqVersion: 2,
+        actorId: proposal ? second : first,
+        outcome: 'DENIED',
+        refusalCode: 'BUSINESS_RULE_VIOLATION',
+      },
+    }),
+  );
+}
+
 describe('RFQ opening', () => {
+  it('refuses to sign without a recorded closure', async () => {
+    const f = fixture();
+    Object.assign(f.rfq, { closedAt: null });
+    await expectRefusal(f);
+    expect(f.sign).not.toHaveBeenCalled();
+  });
+
+  it('refuses to sign if the locked clock rolls back before closure', async () => {
+    const f = fixture();
+    f.read.mockResolvedValue(snapshot(closedAt.toISOString()));
+    f.now.mockResolvedValueOnce(closedAt).mockResolvedValue(new Date(closedAt.getTime() - 1));
+    await expectRefusal(f);
+    expect(f.sign).not.toHaveBeenCalled();
+  });
+
+  it('rejects a signed and evidenced legacy proposal made before closure', async () => {
+    const f = fixture();
+    const proposal = await f.propose();
+    const [context, proof] = f.sign.mock.calls[0]!;
+    const before = new Date(closedAt.getTime() - 1);
+    const proposedAt = before.toISOString();
+    const digest = f.keys.requestDigest(context, proof.replace(proposal.proposedAt, proposedAt));
+    const event = f.events[0]!;
+    event.createdAt = before;
+    event.payload.occurredAt = proposedAt;
+    await expectRefusal(f, { ...proposal, proposedAt, digest });
+    expect(f.lockRfq).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses a rollback at confirmation and permits the same key once time recovers', async () => {
+    const f = fixture();
+    const proposal = await f.propose();
+    f.now
+      .mockResolvedValueOnce(openingTime)
+      .mockResolvedValueOnce(openingTime)
+      .mockResolvedValueOnce(new Date(atOffset(-1)));
+    await expectRefusal(f, proposal);
+    const result = await f.call(second, proposal);
+    expect(await f.call(second, proposal)).toEqual(result);
+    expect(f.unwrap).toHaveBeenCalledTimes(1);
+    expect(f.moveRfq).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows closure, proposal and confirmation in the same millisecond, including retries', async () => {
+    const f = fixture();
+    f.read.mockResolvedValue(snapshot(closedAt.toISOString()));
+    f.now.mockResolvedValue(closedAt);
+    const proposal = await f.propose();
+    const result = await f.call(second, proposal);
+    expect(await f.propose()).toEqual(proposal);
+    expect(await f.call(second, proposal)).toEqual(result);
+    expect(f.unwrap).toHaveBeenCalledTimes(1);
+    expect(f.moveRfq).toHaveBeenCalledTimes(1);
+    expect(f.enqueue).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    'missing',
+    'actor',
+    'tenant',
+    'organization',
+    'rfq',
+    'time',
+    'other instant',
+    'version',
+    'extra',
+    'ambiguous',
+  ])(
+    'refuses conflicting or missing committed proposal evidence under lock (%s)',
+    async (conflict) => {
+      const f = fixture();
+      const proposal = await f.propose();
+      f.lockRfq.mockImplementation(() => {
+        const event = f.events[0]!;
+        if (conflict === 'missing') f.events.shift();
+        if (conflict === 'actor') event.payload.actor.id = second;
+        if (conflict === 'tenant') event.payload.tenantId = supplier;
+        if (conflict === 'organization') event.organizationId = supplier;
+        if (conflict === 'rfq') event.aggregateId = 'RFQ_' + '5'.repeat(26);
+        if (conflict === 'time') event.payload.occurredAt = later.toISOString();
+        if (conflict === 'other instant') {
+          event.createdAt = closedAt;
+          event.payload.occurredAt = closedAt.toISOString();
+        }
+        if (conflict === 'version') event.payload.payload.rfqVersion = 3;
+        if (conflict === 'extra') event.payload.payload.extra = price;
+        if (conflict === 'ambiguous') f.events.push({ ...event, eventVersion: 2 });
+        return f.rfq;
+      });
+      await expectRefusal(f, proposal);
+    },
+  );
+
+  it('selects the exact committed proposal when several were issued', async () => {
+    const f = fixture();
+    await f.propose();
+    f.now.mockResolvedValue(new Date(atOffset(1)));
+    const proposal = openingProposalSchema.parse(await f.call(first, undefined, {}, 'later-key'));
+    const result = await f.call(second, proposal);
+    expect(f.tx.outboxMessage.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId,
+          aggregateId: id,
+          eventName: 'RFQ_OPENING',
+          createdAt: new Date(proposal.proposedAt),
+          payload: { path: ['payload'], equals: f.events[1]!.payload.payload },
+        }),
+      }),
+    );
+    expect(await f.call(second, proposal)).toEqual(result);
+    expect(f.unwrap).toHaveBeenCalledTimes(1);
+  });
+
   it('conceals RFQs from service callers', async () => {
     const f = fixture();
     await expect(f.call(first, undefined, { authType: 'SERVICE' })).rejects.toMatchObject({

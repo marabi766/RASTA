@@ -38,13 +38,14 @@ export function closedAtProposal(current: Rfq, proposal: OpeningProposal, confir
 }
 
 type Decision = ProcurementEventPayload<'RFQ_OPENING' | 'QUOTATIONS_OPENED'>;
+type DecisionFact = { at: Date; sequence: bigint };
 
 /** Read the local transaction's evidence even if the relay has not published it yet. */
 async function decision(
   db: ExtendedPrismaClient,
   expected: Decision,
   proposalTime?: Date,
-): Promise<{ at: Date; sequence: bigint }> {
+): Promise<DecisionFact | undefined> {
   const { organizationId, rfqId, actorId } = expected;
   const eventName = proposalTime ? 'RFQ_OPENING' : 'QUOTATIONS_OPENED';
   const scope = openingFactScope(organizationId, rfqId, eventName);
@@ -56,13 +57,14 @@ async function decision(
         payload: { path: ['payload'], equals: expected },
       }),
     },
-    // Multiple proposals are legal, but only one opening can commit.
+    // Other proposals are legal. Two matches for this exact actor, version and instant
+    // would leave the committed evidence ambiguous.
     orderBy: { streamSeq: 'asc' },
-    take: proposalTime ? 1 : 2,
+    take: 2,
     select: openingFactSelect,
   });
   const [row] = rows;
-  if (!row || rows.length !== 1) invalidOpeningResult();
+  if (!row || rows.length !== 1) return undefined;
   const fact = openingFact(row, scope);
   if (
     !fact ||
@@ -70,8 +72,26 @@ async function decision(
     fact.actorId !== actorId ||
     !isDeepStrictEqual(fact.payload, expected)
   )
-    invalidOpeningResult();
+    return undefined;
   return { at: fact.at, sequence: fact.sequence };
+}
+
+export function proposalEvidence(
+  db: ExtendedPrismaClient,
+  current: Rfq,
+  proposal: OpeningProposal,
+): Promise<DecisionFact | undefined> {
+  return decision(
+    db,
+    {
+      rfqId: current.id,
+      organizationId: current.organizationId,
+      rfqVersion: proposal.version,
+      actorId: proposal.proposedBy,
+      outcome: 'PROPOSED',
+    },
+    new Date(proposal.proposedAt),
+  );
 }
 
 export async function assertOpeningEvidence(
@@ -80,27 +100,19 @@ export async function assertOpeningEvidence(
   proposal: OpeningProposal,
   confirmation?: { actorId: string; quotationCount: number },
 ): Promise<void> {
-  const { rfqId, version, proposedBy, proposedAt } = proposal;
-  const scope = { rfqId, organizationId: current.organizationId };
-  const proposed = await decision(
-    db,
-    {
-      ...scope,
-      rfqVersion: version,
-      actorId: proposedBy,
-      outcome: 'PROPOSED',
-    },
-    new Date(proposedAt),
-  );
+  const proposed = await proposalEvidence(db, current, proposal);
+  if (!proposed) invalidOpeningResult();
   if (!confirmation) return;
   const opened = await decision(db, {
-    ...scope,
+    rfqId: current.id,
+    organizationId: current.organizationId,
     ...confirmation,
-    rfqVersion: version + 1,
-    proposedBy,
+    rfqVersion: proposal.version + 1,
+    proposedBy: proposal.proposedBy,
     outcome: 'OPENED',
   });
   if (
+    !opened ||
     opened.sequence <= proposed.sequence ||
     opened.at < proposed.at ||
     opened.at > current.updatedAt ||

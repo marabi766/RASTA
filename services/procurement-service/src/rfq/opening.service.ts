@@ -19,7 +19,12 @@ import { DatabaseClock } from '../shared/clock';
 import { IdempotencyStore, type IdempotentRequest, type ClaimFence } from '../shared/idempotency';
 import { ENV, RFQ_KEY_PROVIDER } from '../tokens';
 import type { RfqKeyProvider } from './key-provider';
-import { assertOpeningEvidence, closedAtProposal, invalidOpeningResult } from './opening-replay';
+import {
+  assertOpeningEvidence,
+  closedAtProposal,
+  invalidOpeningResult,
+  proposalEvidence,
+} from './opening-replay';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import {
   OPEN_ENDPOINT,
@@ -243,9 +248,17 @@ export class RfqOpeningService {
         await assertLocalReceipts(locked, tx.quotationReceipt, audit);
         const current = await openingRows(tx, locked);
         if ((await openingSnapshot(tx, locked, current, audit)) !== snapshot) integrityFailure();
+        const evidence = proposal && (await proposalEvidence(tx, locked, proposal));
         // Evidence checks and lock waits can outlive either participant's authorization.
         const now = await this.clock.now(tx);
         for (const asOf of membershipTimes) assertFreshMemberships(asOf, now, this.env);
+        const proposedAt = proposal ? evidence?.at : now;
+        if (
+          !locked.closedAt ||
+          !proposedAt ||
+          !(locked.closedAt <= proposedAt && proposedAt <= now)
+        )
+          integrityFailure();
         if (!proposal) {
           const result = this.propose(locked, actor, snapshot, now);
           await this.audit(tx, locked, now, { outcome: 'PROPOSED' });
