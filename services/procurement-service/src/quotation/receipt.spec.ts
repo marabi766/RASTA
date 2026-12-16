@@ -1,3 +1,6 @@
+import { randomBytes } from 'node:crypto';
+import { withdrawalProof } from '../../test/withdrawal-proof';
+import { EnvKekProvider } from '../rfq/key-provider';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
@@ -6,6 +9,7 @@ import { IdempotencyStore } from '../shared/idempotency';
 import { QuotationController } from './quotation.controller';
 import { QuotationService } from './quotation.service';
 
+const keys = new EnvKekProvider('test:' + randomBytes(32).toString('base64'), 'test');
 const rfqId = 'RFQ_01H00000000000000000000000';
 const issuedAt = new Date('2031-01-09T08:00:00.000Z');
 const receivedAt = new Date('2031-01-10T07:59:59.999Z');
@@ -15,6 +19,9 @@ const now = new Date('2031-01-11T08:00:00.000Z');
 const snapshot = {
   organizationId: 'ORG_BUYER',
   invited: true,
+  key: null,
+  updatedBy: 'USR_1',
+  updatedAt: receivedAt,
   issuedAt,
   quotationClosingAt,
   quotationId: 'QOT_01H00000000000000000000000',
@@ -47,7 +54,7 @@ function setup() {
       { enqueue },
       { now: () => now },
       {},
-      { requestDigest: () => 'digest', matchesRequestDigest: (hash: string) => hash === 'digest' },
+      keys,
       {},
     ] as unknown as ConstructorParameters<typeof QuotationService>),
   );
@@ -143,11 +150,15 @@ const expected = {
 // Drive the actual duplicate-claim path with a matching digest and an untrusted JSON response.
 function replaySetup(responseBody: unknown, responseStatus: number | null = 200) {
   const fixture = setup();
+  let requestHash: string;
   const client = {
     idempotencyKey: {
-      create: jest.fn().mockRejectedValue(Object.assign(new Error('duplicate'), { code: 'P2002' })),
-      findFirst: jest.fn().mockResolvedValue({
-        requestHash: 'digest',
+      create: async ({ data }: { data: { requestHash: string } }) => {
+        requestHash = data.requestHash;
+        throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+      },
+      findFirst: async () => ({
+        requestHash,
         state: 'COMPLETED',
         responseBody,
         responseStatus,
@@ -189,6 +200,33 @@ function replaySetup(responseBody: unknown, responseStatus: number | null = 200)
   return { ...fixture, put, withdraw };
 }
 
+const withdrawal = {
+  organizationId: snapshot.organizationId,
+  rfqId,
+  quotationId: snapshot.quotationId,
+  supplierOrganizationId: 'ORG_INVITED',
+  revision: snapshot.revision,
+  withdrawnBy: snapshot.updatedBy,
+  withdrawnAt: withdrawnAt.toISOString(),
+};
+
+function withdrawnRow(at = withdrawnAt, revision = snapshot.revision, actor = snapshot.updatedBy) {
+  return {
+    ...snapshot,
+    status: 'WITHDRAWN',
+    revision,
+    withdrawnAt: at,
+    updatedAt: at,
+    updatedBy: actor,
+    ...withdrawalProof(keys, {
+      ...withdrawal,
+      revision,
+      withdrawnBy: actor,
+      withdrawnAt: at.toISOString(),
+    }),
+  };
+}
+
 const invalidTimes = [
   { receivedAt: new Date(issuedAt.getTime() - 1), withdrawnAt: null },
   { receivedAt: quotationClosingAt, withdrawnAt: null },
@@ -198,9 +236,74 @@ const invalidTimes = [
 
 describe('confidential quotation command replays after closing', () => {
   const withdrawn = { ...expected, status: 'WITHDRAWN', withdrawnAt: withdrawnAt.toISOString() };
-  const finalRow = { ...snapshot, status: 'WITHDRAWN', withdrawnAt };
+  const finalRow = withdrawnRow();
   const invalid = { code: 'INTERNAL_ERROR' };
   const otherRfq = 'RFQ_01H00000000000000000000001';
+
+  it.each([
+    ['missing proof', { key: null }],
+    ['changed claim', { claimToken: 'changed' }],
+    ['changed digest', { requestHash: 'invalid' }],
+    ['changed actor', { updatedBy: 'USR_OTHER' }],
+    ['changed update time', { updatedAt: receivedAt }],
+    ['changed completion time', { createdAt: receivedAt }],
+    ['changed acknowledgement', { responseBody: false }],
+    ...Object.entries({
+      organizationId: 'ORG_OTHER_BUYER',
+      rfqId: otherRfq,
+      quotationId: 'QOT_01H00000000000000000000001',
+      supplierOrganizationId: 'ORG_OTHER_SUPPLIER',
+      revision: 1,
+    }).map(
+      ([field, value]) =>
+        [
+          'swapped proof for another ' + field,
+          { requestHash: withdrawalProof(keys, { ...withdrawal, [field]: value }).requestHash },
+        ] as const,
+    ),
+  ] as const)(
+    'audits inconsistent withdrawal and refuses GET and retry for %s',
+    async (_label, patch) => {
+      const { read, withdraw, receiptSnapshot, enqueue } = replaySetup(withdrawn);
+      receiptSnapshot.mockResolvedValue({ ...finalRow, ...patch });
+      await expect(read()).rejects.toMatchObject(invalid);
+      expect(enqueue.mock.calls[0][1].payload).toMatchObject({
+        action: 'READ_OWN_RECEIPT',
+        outcome: 'INCONSISTENT',
+      });
+      await expect(withdraw(2)).rejects.toMatchObject(invalid);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects a rewritten time even if the stored response and timestamps all match', async () => {
+    const { read, withdraw, receiptSnapshot } = replaySetup({
+      ...withdrawn,
+      withdrawnAt: receivedAt.toISOString(),
+    });
+    receiptSnapshot.mockResolvedValue({
+      ...finalRow,
+      withdrawnAt: receivedAt,
+      updatedAt: receivedAt,
+      createdAt: receivedAt,
+    });
+    await expect(read()).rejects.toMatchObject(invalid);
+    await expect(withdraw(2)).rejects.toMatchObject(invalid);
+  });
+
+  it('rejects a quotation reverted to submitted despite a permanent withdrawal', async () => {
+    const { read, put, receiptSnapshot } = replaySetup(expected);
+    receiptSnapshot.mockResolvedValue({ ...finalRow, status: 'SUBMITTED', withdrawnAt: null });
+    await expect(read()).rejects.toMatchObject(invalid);
+    await expect(put(1)).rejects.toMatchObject(invalid);
+  });
+
+  it('allows a supplier colleague to read but binds the retry to the withdrawing user', async () => {
+    const { read, withdraw, receiptSnapshot } = replaySetup(withdrawn);
+    receiptSnapshot.mockResolvedValue(withdrawnRow(withdrawnAt, 2, 'USR_COLLEAGUE'));
+    await expect(read()).resolves.toStrictEqual(withdrawn);
+    await expect(withdraw(2)).rejects.toMatchObject(invalid);
+  });
 
   it.each(invalidTimes)('rejects matching stored and current times %o', async (times) => {
     const status = times.withdrawnAt ? 'WITHDRAWN' : 'SUBMITTED';
@@ -281,7 +384,7 @@ describe('confidential quotation command replays after closing', () => {
         ...original,
         private: 'sealed',
       });
-      receiptSnapshot.mockResolvedValue({ ...finalRow, revision: 3 });
+      receiptSnapshot.mockResolvedValue(withdrawnRow(withdrawnAt, 3));
       historicalReceipt
         .mockResolvedValueOnce(link)
         .mockResolvedValueOnce({ ...link, receipt: snapshot.receipt });
@@ -387,11 +490,7 @@ describe('supplier receipt recovery after closing', () => {
   });
   it('retains the revision when withdrawal and receipt share a millisecond', async () => {
     const { read, receiptSnapshot } = setup();
-    receiptSnapshot.mockResolvedValue({
-      ...snapshot,
-      status: 'WITHDRAWN',
-      withdrawnAt: receivedAt,
-    });
+    receiptSnapshot.mockResolvedValue(withdrawnRow(receivedAt));
     await expect(read()).resolves.toMatchObject({
       status: 'WITHDRAWN',
       revision: 2,

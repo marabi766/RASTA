@@ -84,9 +84,16 @@ describe('QuotationRepository.receiptSnapshot', () => {
     expect(sql).toContain('r.quotation_closing_at AS "quotationClosingAt"');
     expect(sql).toContain('i.supplier_organization_id = ?');
     expect(sql).toContain('q.supplier_organization_id = i.supplier_organization_id');
+    expect(sql).toContain(
+      'LEFT JOIN idempotency_key proof ON proof.organization_id = q.organization_id',
+    );
+    expect(sql).toContain('proof.endpoint = ? AND proof.key = q.id');
+    expect(sql).toContain('q.updated_at AS "updatedAt"');
+    expect(sql).toContain('q.updated_by AS "updatedBy"');
     expect(params).toEqual([
       revised.supplierOrganizationId,
       true,
+      `internal:quotation-withdrawal:v1:${revised.rfqId}`,
       revised.rfqId,
       revised.supplierOrganizationId,
     ]);

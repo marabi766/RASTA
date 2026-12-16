@@ -35,7 +35,7 @@ import {
   type LockedRfqForQuotation,
   type ReceiptSnapshot,
 } from './quotation.repository';
-import { recordWithdrawal } from './withdrawal-evidence';
+import { confirmsWithdrawal, recordWithdrawal } from './withdrawal-evidence';
 import { QUOTATION_SEALING } from './sealing';
 
 type QuotationRefusal = ReasonOf<'quotation'>;
@@ -62,6 +62,8 @@ function projectReceipt(
   rfqId: string,
   row: ReceiptSnapshot,
   allowed: boolean,
+  supplierOrganizationId: string,
+  keys: RfqKeyProvider,
 ):
   | { outcome: 'READ'; receipt: QuotationReceiptView }
   | { outcome: 'EMPTY' | 'DENIED' | 'INCONSISTENT' } {
@@ -92,6 +94,23 @@ function projectReceipt(
     (parsed.data.status === 'WITHDRAWN') !== (row.withdrawnAt !== null)
   )
     return { outcome: 'INCONSISTENT' };
+  if (row.withdrawnAt !== null) {
+    if (
+      !row.key ||
+      !row.updatedBy ||
+      row.updatedAt?.getTime() !== row.withdrawnAt.getTime() ||
+      !confirmsWithdrawal(keys, row, {
+        organizationId: row.organizationId,
+        rfqId,
+        quotationId: parsed.data.quotationId,
+        supplierOrganizationId,
+        revision: parsed.data.revision,
+        withdrawnBy: row.updatedBy,
+        withdrawnAt: row.withdrawnAt.toISOString(),
+      })
+    )
+      return { outcome: 'INCONSISTENT' };
+  } else if (row.key !== null) return { outcome: 'INCONSISTENT' };
   return { outcome: 'READ', receipt: parsed.data };
 }
 
@@ -166,7 +185,7 @@ export class QuotationService {
     const result = await this.prisma.transaction(async (tx) => {
       const row = await this.repository.receiptSnapshot(tx, organizationId, rfqId, !refusal);
       if (!row) return null;
-      const projection = projectReceipt(rfqId, row, !refusal);
+      const projection = projectReceipt(rfqId, row, !refusal, organizationId, this.keys);
       const at = await this.clock.now(tx);
       await this.publisher.enqueue(tx, {
         eventName: 'QUOTATION_ACCESSED',
@@ -370,7 +389,7 @@ export class QuotationService {
     );
     if (!row?.invited || !row.quotationId) throw RastaError.notFound('Quotation', rfqId);
 
-    const current = projectReceipt(rfqId, row, true);
+    const current = projectReceipt(rfqId, row, true, supplier.organizationId, this.keys);
     const parsed = replayReceiptSchema.safeParse(stored);
     const invalid = () => RastaError.internal('Quotation receipt is inconsistent');
     if (current.outcome !== 'READ' || !parsed.success) throw invalid();
@@ -386,7 +405,9 @@ export class QuotationService {
       revision < 1 ||
       revision > current.receipt.revision ||
       (withdrawing &&
-        (current.receipt.status !== 'WITHDRAWN' || revision !== current.receipt.revision)) ||
+        (current.receipt.status !== 'WITHDRAWN' ||
+          revision !== current.receipt.revision ||
+          row.updatedBy !== currentActor({ requirePlatformUserId: true }).userId)) ||
       !SHA256_HEX.test(receipt.receipt) ||
       !SHA256_HEX.test(receipt.contentCommitment)
     )

@@ -1,8 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { runUnscoped } from '@rasta/nest-common';
 import type { SealedEnvelope } from '@rasta/sealing';
-import type { Quotation, QuotationReceipt } from '../generated/prisma';
+import type { IdempotencyKey, Quotation, QuotationReceipt } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { withdrawalEndpoint } from './withdrawal-evidence';
 
 export class QuotationWindowClosed extends Error {}
 
@@ -20,7 +21,7 @@ export interface LockedRfqForQuotation {
 }
 
 /** One snapshot of the caller's relationship and, only when allowed, its latest receipt. */
-export interface ReceiptSnapshot {
+export type ReceiptSnapshot = {
   organizationId: string;
   invited: boolean;
   issuedAt: Date;
@@ -32,7 +33,9 @@ export interface ReceiptSnapshot {
   contentCommitment: string | null;
   receipt: string | null;
   withdrawnAt: Date | null;
-}
+  updatedAt: Date | null;
+  updatedBy: string | null;
+} & (IdempotencyKey | { key: null });
 
 export interface ReceiptSlot {
   seq: number;
@@ -59,7 +62,8 @@ export interface ReceiptSlot {
 @Injectable()
 export class QuotationRepository {
   /** A related caller can be audited under the buyer. Never select sealed columns, even
-   * after closing. Match the receipt to this revision in the same statement as the invitation. */
+   * after closing. Join the permanent completion independently of mutable status so a
+   * reverted withdrawal is detectable. A null proof key means no completion exists. */
   async receiptSnapshot(
     tx: ExtendedPrismaClient,
     organizationId: string,
@@ -71,7 +75,11 @@ export class QuotationRepository {
              r.issued_at AS "issuedAt", r.quotation_closing_at AS "quotationClosingAt",
              q.id AS "quotationId", q.status, q.revision, q.received_at AS "receivedAt",
              q.content_commitment AS "contentCommitment", q.withdrawn_at AS "withdrawnAt",
-             link.receipt
+             q.updated_at AS "updatedAt", q.updated_by AS "updatedBy", link.receipt,
+             proof.key, proof.endpoint, proof.claim_token AS "claimToken",
+             proof.request_hash AS "requestHash", proof.state, proof.response_status AS "responseStatus",
+             (proof.response_body = 'true'::jsonb) AS "responseBody",
+             proof.created_at AS "createdAt", proof.expires_at AS "expiresAt"
         FROM rfq r
         LEFT JOIN rfq_invitation i ON i.organization_id = r.organization_id AND i.rfq_id = r.id
              AND i.supplier_organization_id = ${organizationId} AND i.supplier_organization_id <> r.organization_id
@@ -81,6 +89,8 @@ export class QuotationRepository {
              AND link.rfq_id = q.rfq_id AND link.quotation_id = q.id AND link.revision = q.revision
              AND link.ciphertext_sha256 = q.ciphertext_sha256
              AND link.content_commitment = q.content_commitment AND link.received_at = q.received_at
+        LEFT JOIN idempotency_key proof ON proof.organization_id = q.organization_id
+             AND proof.endpoint = ${withdrawalEndpoint(rfqId)} AND proof.key = q.id
        WHERE r.id = ${rfqId} AND (r.organization_id = ${organizationId} OR i.rfq_id IS NOT NULL)`;
     return rows[0] ?? null;
   }

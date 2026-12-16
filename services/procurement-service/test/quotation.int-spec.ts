@@ -78,6 +78,8 @@ describe('sealed quotations', () => {
           .set('idempotency-key', k)
           .type('json')
           .send(body),
+      read: (rfqId: string) =>
+        http().get(`/v1/rfqs/${rfqId}/quotations/mine`).set('authorization', `Bearer ${token}`),
       withdraw: (rfqId: string, expectedRevision: number, k = key()) =>
         http()
           .post(`/v1/rfqs/${rfqId}/quotations/mine/withdraw`)
@@ -351,6 +353,7 @@ describe('sealed quotations', () => {
       maxWaitMs: 2000,
     });
     expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toEqual([]);
+    await supplier.read(rfq.id).expect(200, withdrawn.body);
     const replay = await supplier.withdraw(rfq.id, 1, k);
     expect(replay.status).toBe(200);
     expect(replay.body).toEqual(withdrawn.body);

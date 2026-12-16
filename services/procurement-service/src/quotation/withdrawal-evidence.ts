@@ -14,6 +14,10 @@ const PERMANENT = new Date('9999-12-31T23:59:59.999Z');
 const COMPLETED = 'COMPLETED';
 const ACKNOWLEDGED = 200;
 
+export function withdrawalEndpoint(rfqId: string): string {
+  return `internal:quotation-withdrawal:v1:${rfqId}`;
+}
+
 export function withdrawalScope(
   organizationId: string,
   rfqId: string,
@@ -21,7 +25,7 @@ export function withdrawalScope(
   organizationId: string;
   endpoint: string;
 } {
-  return { organizationId, endpoint: `internal:quotation-withdrawal:v1:${rfqId}` };
+  return { organizationId, endpoint: withdrawalEndpoint(rfqId) };
 }
 
 function binding(payload: QuotationWithdrawnPayload, claimToken: string): string {

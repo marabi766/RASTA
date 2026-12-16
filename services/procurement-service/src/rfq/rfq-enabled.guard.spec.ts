@@ -21,6 +21,7 @@ import { DemandRepository } from '../demand/demand.repository';
 import { EventPublisher } from '../events/publisher';
 import { PrismaService } from '../prisma/prisma.service';
 import { QuotationController } from '../quotation/quotation.controller';
+import { withdrawalProof } from '../../test/withdrawal-proof';
 import { QuotationRepository, type ReceiptSnapshot } from '../quotation/quotation.repository';
 import { QuotationService } from '../quotation/quotation.service';
 import { DatabaseClock } from '../shared/clock';
@@ -113,17 +114,29 @@ function buyerRow(view: RfqView) {
   };
 }
 
-function quotationReplay(path: string, body: object) {
+function quotationReplay(path: string, body: object, keys: EnvKekProvider) {
   const withdrawn = path.endsWith('/withdraw');
   const snapshot = {
     ...receiptWindow,
-    organizationId: buyer,
     invited: true,
     quotationId,
     status: withdrawn ? 'WITHDRAWN' : 'SUBMITTED',
     revision: !withdrawn && 'expectedRevision' in body ? 2 : 1,
     receivedAt: rfq.issuedAt,
     withdrawnAt: withdrawn ? rfq.issuedAt : null,
+    updatedAt: rfq.issuedAt,
+    updatedBy: 'USR_TEST',
+    ...(withdrawn
+      ? withdrawalProof(keys, {
+          organizationId: buyer,
+          rfqId,
+          quotationId,
+          supplierOrganizationId: supplier,
+          revision: 1,
+          withdrawnBy: 'USR_TEST',
+          withdrawnAt: rfq.issuedAt.toISOString(),
+        })
+      : { organizationId: buyer, key: null }),
     receipt: 'a'.repeat(64),
     contentCommitment: 'b'.repeat(64),
   };
@@ -206,7 +219,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     ): Promise<{ result: object; executed: boolean }> => {
       let stored: object;
       if (endpoint.includes('/quotations/')) {
-        const quotation = quotationReplay(endpoint, _body as object);
+        const quotation = quotationReplay(endpoint, _body as object, keys);
         receiptSnapshot.mockResolvedValueOnce(quotation.snapshot);
         stored = quotation.stored;
       } else {
@@ -253,6 +266,9 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
         organizationId: buyer,
         invited: true,
         quotationId: null,
+        key: null,
+        updatedAt: null,
+        updatedBy: null,
         status: null,
         revision: null,
         receivedAt: null,
@@ -477,6 +493,28 @@ it('conceals foreign invitations on receipt reads and audits only the related de
   }
 });
 
+it('audits a missing withdrawal proof without disclosing receipt or actor data', async () => {
+  const { app, keys, receiptSnapshot, enqueue } = await start(profile('procurement', 'rfq'));
+  try {
+    const { snapshot } = quotationReplay(mine + '/withdraw', { expectedRevision: 1 }, keys);
+    receiptSnapshot.mockResolvedValueOnce({ ...snapshot, key: null });
+    const response = await api(app, supplier).get(mine).expect(500);
+    expect(response.body.code).toBe('INTERNAL_ERROR');
+    expect(response.text).not.toContain(quotationId);
+    expect(response.text).not.toContain(snapshot.updatedBy);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue.mock.calls[0][1].payload).toStrictEqual({
+      rfqId,
+      organizationId: buyer,
+      action: 'READ_OWN_RECEIPT',
+      outcome: 'INCONSISTENT',
+      accessedAt: rfq.issuedAt.toISOString(),
+    });
+  } finally {
+    await app.close();
+  }
+});
+
 it('returns only receipt metadata to the invited supplier and conceals a revoked invitation', async () => {
   const { app, receiptSnapshot, enqueue } = await start(profile('procurement', 'rfq'));
   try {
@@ -492,6 +530,9 @@ it('returns only receipt metadata to the invited supplier and conceals a revoked
     receiptSnapshot.mockResolvedValueOnce({
       ...receiptWindow,
       ...metadata,
+      key: null,
+      updatedAt: rfq.issuedAt,
+      updatedBy: 'USR_TEST',
       organizationId: buyer,
       invited: true,
     });
@@ -1387,7 +1428,7 @@ it.each([
       profile('procurement', 'rfq'),
     );
     try {
-      const { stored, snapshot } = quotationReplay(path, body);
+      const { stored, snapshot } = quotationReplay(path, body, keys);
       receiptSnapshot.mockResolvedValueOnce(snapshot);
       const { fresh, conflict, retained, idempotencyKey, transaction, store } = keyStore(
         app,
