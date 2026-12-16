@@ -10,6 +10,7 @@ import {
   Post,
   Put,
   Res,
+  UseGuards,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { ApiNoContentResponse, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -28,6 +29,7 @@ import {
   type QuotationReceiptView,
   type WithdrawQuotationDto,
 } from './dto';
+import { RfqEnabledGuard } from '../rfq/rfq-enabled.guard';
 import { QuotationService } from './quotation.service';
 
 /** The route templates the idempotency store keys on: a closed set, never an id. */
@@ -59,6 +61,7 @@ const SUPPLIER_NOTE =
  * (A-10); who may act and when is `QuotationService`.
  */
 @ApiTags('rfqs')
+@UseGuards(RfqEnabledGuard)
 @Controller({ path: 'rfqs', version: '1' })
 export class QuotationController {
   constructor(

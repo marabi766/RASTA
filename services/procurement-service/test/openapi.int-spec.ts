@@ -42,6 +42,10 @@ describe('the published OpenAPI contract (real application)', () => {
     supplier = await startSupplierStub({ slowMs: 1500 });
     api = await startApi(
       {
+        RASTA_PROVINCE_PROFILE: JSON.stringify({
+          provinceId: 'test',
+          modules: ['procurement', 'rfq'],
+        }),
         PROCUREMENT_AGGREGATION_WINDOW_HOURS: '168',
         PROCUREMENT_AGGREGATION_MIN_QUANTITY: '0',
         PROCUREMENT_AGGREGATION_SHORTFALL_POLICY: 'EXTEND',

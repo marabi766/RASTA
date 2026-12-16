@@ -1,4 +1,14 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Param,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
 import {
@@ -16,6 +26,7 @@ import {
   type ListRfqsQuery,
   type RfqView,
 } from './dto';
+import { RfqEnabledGuard } from './rfq-enabled.guard';
 import { RfqService } from './rfq.service';
 
 /** The route templates the idempotency store keys on: a closed set, never an id. */
@@ -58,6 +69,7 @@ const READ_NOTE =
  * may act is `ProcurementAccess`, from configuration.
  */
 @ApiTags('aggregations')
+@UseGuards(RfqEnabledGuard)
 @Controller({ path: 'aggregations', version: '1' })
 export class AggregationRfqController {
   constructor(
@@ -116,6 +128,7 @@ export class AggregationRfqController {
 
 /** The RFQ API (ADR-070 § 3, § 10; plan PR 6): reads for both sides, the buyer's close and cancel. */
 @ApiTags('rfqs')
+@UseGuards(RfqEnabledGuard)
 @Controller({ path: 'rfqs', version: '1' })
 export class RfqController {
   constructor(
