@@ -10,6 +10,7 @@ import {
 } from '@rasta/nest-common';
 import { loadGatewayEnv, type GatewayEnv } from '../config/env';
 import { SERVICE_NAMES, type ServiceUrls } from '../config/routes';
+import { testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
 import { ProxyService, proxyOptionsOf } from './proxy.service';
 import type { RateLimiter, RateLimitRule } from './rate-limiter';
@@ -109,7 +110,13 @@ async function startGateway(upstream: Upstream, env: GatewayEnv) {
     new InternalTokenService(randomBytes(32).toString('hex'), 'rasta-internal', 300),
     proxyOptionsOf(env),
   );
-  const controller = new GatewayController(proxy, allowingLimiter, env, RevocationGate.off());
+  const controller = new GatewayController(
+    proxy,
+    allowingLimiter,
+    env,
+    RevocationGate.off(),
+    testProfile,
+  );
 
   const app = new ExpressAdapter().getInstance();
   app.all(/^\/v1\/.*/, (req: never, res: never) => {

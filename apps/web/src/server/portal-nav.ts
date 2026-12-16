@@ -4,6 +4,7 @@ import type { SidebarItem } from '@/ui';
 
 import { webServerEnv, type WebServerEnv } from './env';
 import { canUseDemands } from './demand-commands';
+import { provincePageEnabled } from './province';
 import { canReadReturns } from './returns';
 import type { WebSession } from './session';
 import { sessionRoles } from './session-organization';
@@ -218,5 +219,5 @@ export function portalNavForSession(
     canReadSuppliers: canReadSuppliers(roles),
     canReadReturns: canReadReturns(read),
     canReadDemands: canUseDemands(read, env),
-  });
+  }).filter((item) => provincePageEnabled(item.href));
 }

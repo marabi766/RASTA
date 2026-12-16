@@ -128,5 +128,10 @@ export {
 
 export { CLAIM_TRANSACTION_MAX_WAIT_MS, claimedItemBudgetMs } from './claimed-item-budget';
 
-export { PROVINCE_MODULE_REGISTRY, parseProvinceProfile } from './province-profile';
+export {
+  PROVINCE_MODULE_REGISTRY,
+  loadProvinceProfile,
+  parseProvinceProfile,
+  provinceApiModule,
+} from './province-profile';
 export type { ProvinceModule, ProvinceProfile } from './province-profile';

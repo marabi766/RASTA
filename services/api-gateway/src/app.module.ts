@@ -8,6 +8,7 @@ import {
   type MiddlewareConsumer,
   type NestModule,
 } from '@nestjs/common';
+import { loadProvinceProfile } from '@rasta/config';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
@@ -32,7 +33,7 @@ import { ProxyService, proxyOptionsOf } from './proxy/proxy.service';
 import { RateLimiter } from './proxy/rate-limiter';
 import { loadGatewayEnv, SERVICE_NAME, type GatewayEnv } from './config/env';
 import { RevocationGate } from './revocation/revocation-gate';
-import { GATEWAY_ENV, GATEWAY_LOGGER } from './tokens';
+import { GATEWAY_ENV, GATEWAY_LOGGER, PROVINCE_PROFILE } from './tokens';
 
 /**
  * Health and metrics for the gateway itself.
@@ -133,6 +134,7 @@ export class GatewayMetricsController {
     StrictQueryParserInstaller,
 
     { provide: GATEWAY_ENV, useFactory: () => loadGatewayEnv() },
+    { provide: PROVINCE_PROFILE, useFactory: () => loadProvinceProfile() },
 
     {
       provide: GATEWAY_LOGGER,

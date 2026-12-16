@@ -1,5 +1,7 @@
+import { parseProvinceProfile, type ProvinceModule } from '@rasta/config';
 import { EventEmitter } from 'node:events';
 import { randomBytes } from 'node:crypto';
+import { testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { RateLimiter, RateLimitRule } from './rate-limiter';
@@ -80,6 +82,7 @@ async function send(
     limiter,
     env,
     RevocationGate.off(),
+    testProfile,
   );
   await runWithContext(context, () =>
     controller.handle(requestFor(method, path, headers), response()),
@@ -114,5 +117,65 @@ describe('the catalogue at the gateway: Idempotency-Key on writes, never on read
     ['GET', '/v1/offers'],
   ])('forwards %s %s with no key at all', async (method, path) => {
     expect(await send(method, path)).toBe(true);
+  });
+});
+
+describe('province profile at the last gateway check before forwarding', () => {
+  function harness(modules: ProvinceModule[]) {
+    const forward = jest.fn(async () => ({ status: 200, headers: {}, body: {} }));
+    const controller = new GatewayController(
+      { forward } as unknown as ProxyService,
+      limiter,
+      env,
+      RevocationGate.off(),
+      parseProvinceProfile({ provinceId: 'isolated', modules }),
+    );
+    const actor: RequestContext = {
+      ...context,
+      roles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'SUPPLIER'],
+    };
+    const call = (method: string, path: string) =>
+      runWithContext(actor, () =>
+        controller.handle(requestFor(method, path, { 'idempotency-key': KEY }), response()),
+      );
+    return { forward, call };
+  }
+
+  it.each([
+    ['procurement', 'GET', '/v1/rfqs'],
+    ['procurement', 'GET', '/v1/rfqs/R1/quotations/mine'],
+    ['procurement', 'POST', '/v1/rfqs/R1/quotations/mine/withdraw'],
+    ['procurement', 'POST', '/v1/aggregations/A1/rfq'],
+    ['procurement', 'POST', '/v1//aggregations/A1/RFQ/'],
+    ['procurement', 'GET', '/v1/orders/O1'],
+    ['procurement', 'POST', '/v1/orders'],
+    ['parts', 'GET', '/v1/aggregations'],
+    ['parts', 'POST', '/v1/demand-requests'],
+    ['parts', 'POST', '/v1/aggregations/A1/rfq'],
+  ] as const)(
+    'with only %s, denies %s %s even with the same key',
+    async (enabled, method, path) => {
+      const { call, forward } = harness([enabled]);
+      await expect(call(method, path)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(call(method, path)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(forward).not.toHaveBeenCalled();
+    },
+  );
+
+  it('lets each selection through independently of the others', async () => {
+    const parts = harness(['parts']);
+    await parts.call('POST', '/v1/orders');
+    expect(parts.forward).toHaveBeenCalledTimes(1);
+    const grouped = harness(['procurement']);
+    await grouped.call('POST', '/v1/demand-requests');
+    await grouped.call('POST', '/v1/aggregations/A1/cancel');
+    expect(grouped.forward).toHaveBeenCalledTimes(2);
+    const confidential = harness(['procurement', 'rfq']);
+    await confidential.call('POST', '/v1/aggregations/A1/rfq');
+    await confidential.call('GET', '/v1/rfqs/R1');
+    await expect(confidential.call('POST', '/v1/orders')).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    expect(confidential.forward).toHaveBeenCalledTimes(2);
   });
 });

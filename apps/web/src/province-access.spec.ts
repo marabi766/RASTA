@@ -1,0 +1,166 @@
+/** @jest-environment node */
+import { randomBytes } from 'node:crypto';
+import type { ProvinceModule } from '@rasta/config';
+import { NextRequest } from 'next/server';
+import { z } from 'zod';
+
+import { REPLAY_FIELD } from '@/lib/form-fields';
+import { CSRF_FIELD } from '@/server/csrf';
+import { DEMAND_SUBMIT_UNRESOLVED, mintDemandStamp } from '@/server/demand-replay';
+import { SESSION_COOKIE, sealSession, type WebSession } from '@/server/session';
+import { mintSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
+import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
+import { actingAccessToken } from '@/test/session-token';
+import { IDLE_DEMAND_FORM } from './app/procurement/demands/demand-form-state';
+
+const origin = 'http://localhost:3200';
+const baseUrl = 'http://gateway.test:3000';
+const secret = randomBytes(32).toString('hex');
+const now = Math.floor(Date.now() / 1000);
+const session: WebSession = {
+  subject: 'user-1',
+  username: 'buyer',
+  organizationId: 'ORG-BUYER',
+  accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER', 'ORGANIZATION_ADMIN']),
+  accessTokenExpiresAt: now + 600,
+  refreshToken: 'test-refresh',
+  csrfToken: 'csrf-token-for-this-session',
+  issuedAt: now,
+};
+jest.mock('@/server/current-session', () => ({ currentSession: async () => session }));
+
+beforeAll(() => {
+  Object.assign(process.env, {
+    API_GATEWAY_URL: baseUrl,
+    OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+    OIDC_CLIENT_ID: 'rasta-web',
+    WEB_PUBLIC_ORIGIN: origin,
+    WEB_SESSION_SECRET: secret,
+  });
+});
+
+function restart(...modules: ProvinceModule[]): void {
+  jest.resetModules();
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
+}
+
+afterEach(() => jest.restoreAllMocks());
+
+it.each([
+  ['parts', '/marketplace', '/procurement/demands'],
+  ['procurement', '/procurement/demands', '/orders'],
+  ['procurement', '/procurement/demands', '/marketplace'],
+  ['procurement', '/procurement/demands', '/returns'],
+  ['procurement', '/procurement/demands', '/procurement/rfqs'],
+  ['procurement', '/procurement/demands', '/procurement/aggregations/A1/rfq'],
+] as const)(
+  'shows only enabled links and blocks direct requests with %s (%s, %s)',
+  async (enabled, visible, hidden) => {
+    restart(enabled);
+    const { middleware } = await import('./middleware');
+    const { portalNavForSession } = await import('./server/portal-nav');
+    const links = portalNavForSession(session).map((item) => item.href);
+    expect(links).toContain(visible);
+    expect(links).not.toContain(hidden);
+    const cookie = SESSION_COOKIE + '=' + sealSession(session, secret);
+    const request = (path: string, method = 'GET') =>
+      middleware(
+        new NextRequest(origin + path, {
+          method,
+          headers: {
+            cookie,
+            ...(method === 'POST' ? { 'next-action': 'example', 'content-length': '0' } : {}),
+          },
+        }),
+      );
+    expect((await request(visible)).headers.get('x-middleware-next')).toBe('1');
+    for (const response of [
+      await request(hidden),
+      await request(hidden + '.rsc'),
+      await request(hidden, 'POST'),
+    ]) {
+      expect(response.status).toBe(404);
+      expect(response.headers.get('cache-control')).toContain('no-store');
+      expect(response.headers.get('content-security-policy')).toBeTruthy();
+      expect(response.headers.has('x-middleware-next')).toBe(false);
+    }
+  },
+);
+
+it.each([
+  ['procurement', '/v1/rfqs', '/v1/aggregations/A1/rfq'],
+  ['procurement', '/v1/rfqs/R1', '/v1/rfqs/R1/quotations'],
+  ['procurement', '/v1/products', '/v1/orders'],
+  ['parts', '/v1/aggregations', '/v1/demand-requests'],
+] as const)(
+  'denies server reads and keyed writes under %s (%s, %s)',
+  async (enabled, read, path) => {
+    restart(enabled);
+    const { tenantCredential } = await import('./server/session-organization');
+    const { callGateway } = await import('./server/gateway');
+    const { writeThroughGateway } = await import('./server/write');
+    const fetchImpl = jest.fn();
+    await expect(
+      callGateway({ baseUrl, path: read, credential: tenantCredential(session), fetchImpl }),
+    ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+    const submissionId = mintSubmissionId(session);
+    const send = () =>
+      writeThroughGateway(session, {
+        path,
+        body: {},
+        submissionId,
+        schema: z.object({}),
+        mapping: { paths: {} },
+        fetchImpl,
+      });
+    await expect(send()).resolves.toMatchObject({ kind: 'FORBIDDEN' });
+    await expect(send()).resolves.toMatchObject({ kind: 'FORBIDDEN' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  },
+);
+
+it('preserves an unresolved demand across a restart that disables retries and releases', async () => {
+  // resetModules clears spy history. Keep one count across all three server loads.
+  let dispatches = 0;
+  jest.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+    dispatches++;
+    throw new Error('lost response');
+  });
+  const store = memoryUnresolvedStore();
+  const scope = DEMAND_SUBMIT_UNRESOLVED;
+  async function boot(module: ProvinceModule) {
+    restart(module);
+    const held = await import('./server/unresolved-request');
+    held.useUnresolvedStore(store);
+    const { submitDemandRequest } = await import('./app/procurement/demands/demand-actions');
+    return { ...held, submitDemandRequest };
+  }
+  const enabled = await boot('procurement');
+  const form = new FormData();
+  const key = mintSubmissionId(session);
+  form.set(CSRF_FIELD, session.csrfToken);
+  form.set(SUBMISSION_FIELD, key);
+  form.set(REPLAY_FIELD, mintDemandStamp(session, key));
+  form.set('productId', 'PRD_01J00000000000000000000000');
+  form.set('quantity', '۱۲');
+  form.set('note', '');
+  await expect(enabled.submitDemandRequest(IDLE_DEMAND_FORM, form)).resolves.toMatchObject({
+    kind: 'UNCONFIRMED',
+  });
+  expect(dispatches).toBe(1);
+  const prior = await enabled.readUnresolved(session, scope);
+  if (prior.kind !== 'PENDING') throw new Error('expected a held demand');
+  const token = enabled.releaseToken(session, scope, prior.request);
+  const disabled = await boot('parts');
+  await expect(disabled.submitDemandRequest(IDLE_DEMAND_FORM, form)).resolves.toMatchObject({
+    kind: 'NOT_CHECKED',
+  });
+  expect(await disabled.readUnresolved(session, scope)).toEqual({ kind: 'UNAVAILABLE' });
+  expect(await disabled.releaseUnresolved(session, scope, token)).toBe('UNAVAILABLE');
+  expect(dispatches).toBe(1);
+  const restored = await boot('procurement');
+  expect(await restored.readUnresolved(session, scope)).toMatchObject({
+    kind: 'PENDING',
+    request: prior.request,
+  });
+});

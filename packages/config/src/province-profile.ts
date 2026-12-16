@@ -62,3 +62,50 @@ export function parseProvinceProfile(input: unknown): ProvinceProfile {
 
   return Object.freeze({ provinceId, modules: Object.freeze(modules) });
 }
+
+/** One explicit deployment selection, including in development. Never echo the JSON. */
+export function loadProvinceProfile(source: NodeJS.ProcessEnv = process.env): ProvinceProfile {
+  const raw = source.RASTA_PROVINCE_PROFILE;
+  let input: unknown;
+  try {
+    input = JSON.parse(raw ?? '');
+  } catch {
+    throw new EnvValidationError([
+      { path: 'RASTA_PROVINCE_PROFILE', message: 'A JSON province profile is required' },
+    ]);
+  }
+  return parseProvinceProfile(input);
+}
+
+/** Classify a v1 pathname before either proxy sends a request. Queries carry no authority. */
+export function provinceApiModule(pathname: string): ProvinceModule | undefined {
+  const [version, resource, , operation] = pathname
+    .split('/')
+    .filter(Boolean)
+    .map((segment) =>
+      segment
+        .replace(/%([\da-f]{2})/gi, (_, hex: string) =>
+          String.fromCharCode(Number.parseInt(hex, 16)),
+        )
+        .toLowerCase(),
+    );
+  if (version !== 'v1') return undefined;
+  switch (resource) {
+    case 'products':
+    case 'offers':
+    case 'cart':
+    case 'orders':
+    case 'returns':
+      return 'parts';
+    case 'aggregations':
+      return operation === 'rfq' ? 'rfq' : 'procurement';
+    case 'demand-requests':
+    case 'aggregation-settings':
+      return 'procurement';
+    case 'rfqs':
+    case 'purchase-orders':
+      return 'rfq';
+    default:
+      return undefined;
+  }
+}

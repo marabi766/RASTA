@@ -4,6 +4,7 @@ import Redis from 'ioredis';
 import { assertRedisDiagnosticsSafe, protectRedisReadyCheck } from '@rasta/config';
 import { z } from 'zod';
 
+import { moduleEnabled } from './province';
 import { webServerEnv } from './env';
 import type { RedisLike } from './refresh-coordinator';
 import type { WebSession } from './session';
@@ -116,6 +117,11 @@ const PURPOSE_SLUG = /^[a-z0-9-]{1,40}$/;
 export interface UnresolvedScope {
   readonly purpose: string;
   readonly target?: string;
+}
+
+// A deployment change must not let a stale action release or replace a held demand.
+function scopeEnabled(scope: UnresolvedScope): boolean {
+  return scope.purpose !== 'procurement-demand' || moduleEnabled('procurement');
 }
 
 /** What a page or an action may know of a held request. */
@@ -327,6 +333,7 @@ export async function readUnresolved(
   scope: UnresolvedScope,
   includeRefusalReason = false,
 ): Promise<UnresolvedRead> {
+  if (!scopeEnabled(scope)) return { kind: 'UNAVAILABLE' };
   const unavailable = (reason: UnresolvedStoreUnavailable['reason']): UnresolvedRead =>
     includeRefusalReason ? { kind: 'UNAVAILABLE', reason } : { kind: 'UNAVAILABLE' };
   try {
@@ -420,6 +427,7 @@ export async function reserveUnresolved(
   scope: UnresolvedScope,
   input: ReserveInput,
 ): Promise<ReserveOutcome> {
+  if (!scopeEnabled(scope)) return { kind: 'UNAVAILABLE' };
   try {
     const keys = keysFor(session, scope);
     const policy = policyOf(scope.purpose);
@@ -586,6 +594,7 @@ export async function releaseUnresolved(
 ): Promise<ReleaseOutcome> {
   const named = verifyPayload(session, RELEASE_PURPOSE, token, releaseSchema, tokenNow);
   if (named === null || named.scope !== scopeLabel(scope)) return 'STALE';
+  if (!scopeEnabled(scope)) return 'UNAVAILABLE';
   try {
     const result = await defaultStore().release(
       keysFor(session, scope),

@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { webServerEnv } from '@/server/env';
+import { provincePageEnabled } from '@/server/province';
 import { refuseBeforeBody } from '@/server/request-gate';
 import { renewSession, type SessionRenewal } from '@/server/session-refresh';
 import { SESSION_COOKIE, openSession, sessionCookieOptions } from '@/server/session';
@@ -86,7 +87,18 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
   const response =
     gate === 'REDIRECT'
       ? NextResponse.redirect(noOrganizationUrl())
-      : NextResponse.next({ request: { headers: requestHeaders } });
+      : provincePageEnabled(request.nextUrl.pathname)
+        ? NextResponse.next({ request: { headers: requestHeaders } })
+        : new NextResponse(
+            '<!doctype html><html lang="fa" dir="rtl"><title>صفحه پیدا نشد</title><p>صفحه پیدا نشد.</p></html>',
+            {
+              status: 404,
+              headers: {
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'private, no-store',
+              },
+            },
+          );
   applyRenewal(response, renewal);
   response.headers.set('Content-Security-Policy', csp);
   response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');

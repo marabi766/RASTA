@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { refusedBeforeSending } from '@rasta/config';
+import { provinceApiModule, refusedBeforeSending } from '@rasta/config';
 import { z } from 'zod';
 
 import { readBoundedJson } from './bounded-body';
+import { moduleEnabled } from './province';
 import { credentialFetch } from './credential-fetch';
 import { credentialHeaders, type GatewayCredential } from './session-organization';
 import { MAX_REQUEST_TIMEOUT_MS } from './unresolved-request-policy';
@@ -310,6 +311,13 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     throw new Error('a replay deadline needs an idempotency key and a positive safe integer');
   }
   const correlationId = call.correlationId ?? randomUUID();
+  // Actions can be posted to another page. Enforce the resolved API target independently.
+  if (!moduleEnabled(provinceApiModule(new URL(url).pathname))) {
+    throw new GatewayRequestError(403, correlationId, {
+      code: 'FORBIDDEN',
+      message: 'This operation is disabled for this deployment',
+    });
+  }
   // Absent: credentialFetch's own fetch, the only raw one (Q-155 boundary).
   const fetchImpl = call.fetchImpl;
 

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { createServer, request as httpRequest, type Server } from 'node:http';
+import { createServer, request as httpRequest, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { ExpressAdapter } from '@nestjs/platform-express';
 import {
@@ -9,6 +9,7 @@ import {
   runWithContext,
   type RequestContext,
 } from '@rasta/nest-common';
+import { testProfile } from '../../test/province';
 import { GatewayController } from '../proxy/gateway.controller';
 import { ProxyService, READINESS_PATH, type ProxyOptions } from '../proxy/proxy.service';
 import type { RateLimiter, RateLimitRule } from '../proxy/rate-limiter';
@@ -46,7 +47,7 @@ const PLATFORM_ENV = {
 interface Upstream {
   url: string;
   received: string[];
-  respond: (res: import('node:http').ServerResponse) => void;
+  respond: (res: ServerResponse) => void;
   close: () => Promise<void>;
 }
 
@@ -150,6 +151,7 @@ async function startGateway(options: {
     limiter,
     PLATFORM_ENV,
     RevocationGate.off(),
+    testProfile,
   );
 
   const adapter = new ExpressAdapter();

@@ -6,3 +6,4 @@
  */
 export const GATEWAY_ENV = Symbol('GATEWAY_ENV');
 export const GATEWAY_LOGGER = Symbol('GATEWAY_LOGGER');
+export const PROVINCE_PROFILE = Symbol('PROVINCE_PROFILE');

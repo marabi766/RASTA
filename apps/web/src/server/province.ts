@@ -1,0 +1,40 @@
+import { loadProvinceProfile, type ProvinceModule, type ProvinceProfile } from '@rasta/config';
+
+// Next may load separate server bundles for middleware, instrumentation and actions.
+// Each validates the same deployment setting before its first use.
+let profile: ProvinceProfile | undefined;
+
+export function provinceProfile(): ProvinceProfile {
+  return (profile ??= loadProvinceProfile());
+}
+
+export function moduleEnabled(required: ProvinceModule | undefined): boolean {
+  return required === undefined || provinceProfile().modules.includes(required);
+}
+
+export function provincePageEnabled(pathname: string): boolean {
+  let path: string;
+  try {
+    path = decodeURIComponent(pathname)
+      .toLowerCase()
+      .replace(/\.rsc$/, '');
+  } catch {
+    return false;
+  }
+  const [root, section, , operation] = path.split('/').filter(Boolean);
+  switch (root) {
+    case 'marketplace':
+    case 'orders':
+    case 'returns':
+      return moduleEnabled('parts');
+    case 'procurement':
+      return moduleEnabled(
+        section === 'rfqs' || section === 'rfq' || operation === 'rfq' ? 'rfq' : 'procurement',
+      );
+    case 'rfqs':
+    case 'purchase-orders':
+      return moduleEnabled('rfq');
+    default:
+      return true;
+  }
+}

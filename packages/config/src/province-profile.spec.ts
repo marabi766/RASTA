@@ -2,6 +2,8 @@ import {
   EnvValidationError,
   PROVINCE_MODULE_REGISTRY,
   parseProvinceProfile,
+  loadProvinceProfile,
+  provinceApiModule,
   type ProvinceModule,
   type ProvinceProfile,
 } from './index';
@@ -95,5 +97,41 @@ describe('parseProvinceProfile', () => {
       expect(error).toBeInstanceOf(EnvValidationError);
       expect(String(error)).not.toContain('sample');
     }
+  });
+});
+
+describe('deployment selection', () => {
+  it.each([undefined, '', 'private-input', '{"provinceId":"private-input","modules":["rfq"]}'])(
+    'rejects missing, malformed or inconsistent profiles without disclosing input (#%#)',
+    (raw) => {
+      const load = () => loadProvinceProfile({ RASTA_PROVINCE_PROFILE: raw });
+      expect(load).toThrow(EnvValidationError);
+      expect(load).not.toThrow(/private-input/);
+    },
+  );
+
+  it('keeps only the explicitly enabled modules', () => {
+    const profile = { provinceId, modules: ['procurement'] };
+    expect(loadProvinceProfile({ RASTA_PROVINCE_PROFILE: JSON.stringify(profile) })).toEqual(
+      profile,
+    );
+  });
+
+  it.each([
+    ['/v1/products', 'parts'],
+    ['/v1/offers/a', 'parts'],
+    ['/v1/cart', 'parts'],
+    ['/v1/orders/a', 'parts'],
+    ['/v1/returns', 'parts'],
+    ['/v1/demand-requests/a/withdraw', 'procurement'],
+    ['/v1/aggregations/a/cancel', 'procurement'],
+    ['/v1/aggregation-settings', 'procurement'],
+    ['/v1//aggregations/a/%72FQ/', 'rfq'],
+    ['/v1/rfqs/a/quotations/mine', 'rfq'],
+    ['/v1/purchase-orders', 'rfq'],
+    ['/v1/repair-orders', undefined],
+    ['/v1/suppliers', undefined],
+  ])('classifies %s', (path, expected) => {
+    expect(provinceApiModule(path)).toBe(expected);
   });
 });

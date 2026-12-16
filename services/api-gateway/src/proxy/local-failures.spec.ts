@@ -1,3 +1,4 @@
+import type { Request } from 'express';
 import { randomBytes } from 'node:crypto';
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -23,8 +24,9 @@ import {
   type RequestContext,
 } from '@rasta/nest-common';
 import { SERVICE_NAMES, type ServiceUrls } from '../config/routes';
-import { GATEWAY_ENV } from '../tokens';
+import { GATEWAY_ENV, PROVINCE_PROFILE } from '../tokens';
 import { RevocationGate } from '../revocation/revocation-gate';
+import { testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
 import {
   FORWARDABLE_METHODS,
@@ -68,7 +70,7 @@ let behaviour: 'ok' | 'crash' | 'cut' = 'ok';
 class ServiceController {
   @All('v1/*path')
   @Public('A stand-in for the routed service')
-  handle(@Req() req: import('express').Request, @Body() body: unknown) {
+  handle(@Req() req: Request, @Body() body: unknown) {
     received.push({ method: req.method, headers: req.headers, body });
     if (behaviour === 'crash') throw new Error('the service crashed');
     if (behaviour === 'cut') req.socket.destroy();
@@ -111,7 +113,7 @@ const CALLERS: Record<string, RequestContext> = {
   UNSENDABLE: caller('USR_C', 'ORG_C', ['ROLE\nINJECTED']),
 };
 
-function selectCaller(req: import('express').Request, _res: unknown, next: () => void): void {
+function selectCaller(req: Request, _res: unknown, next: () => void): void {
   runWithContext({ ...CALLERS[String(req.headers['x-test-caller'] ?? 'A')]! }, next);
 }
 
@@ -120,6 +122,7 @@ let proxy: ProxyService;
 @Module({
   controllers: [GatewayController],
   providers: [
+    { provide: PROVINCE_PROFILE, useValue: testProfile },
     { provide: ProxyService, useFactory: () => proxy },
     // The list is off, as in every build without the identity-topic reader (EXT-005 PR 2).
     { provide: RevocationGate, useValue: RevocationGate.off() },

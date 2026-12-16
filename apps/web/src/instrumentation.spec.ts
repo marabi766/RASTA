@@ -9,6 +9,7 @@ import { register } from './instrumentation';
  */
 
 const COMPLETE = {
+  RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'example', modules: ['parts'] }),
   API_GATEWAY_URL: 'http://gateway:3000',
   OIDC_ISSUER_URL: 'http://keycloak:8080/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -30,6 +31,7 @@ function environment(values: Record<string, string | undefined>): void {
 
 let exit: jest.SpyInstance;
 beforeEach(() => {
+  jest.resetModules();
   exit = jest.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
 });
 
@@ -41,6 +43,21 @@ afterEach(() => {
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe('register', () => {
+  it.each([undefined, '{', JSON.stringify({ provinceId: 'sample', modules: ['rfq'] })])(
+    'stops for an absent or invalid profile (%#)',
+    async (value) => {
+      environment({
+        ...COMPLETE,
+        RASTA_PROVINCE_PROFILE: value,
+        NODE_ENV: 'production',
+        NEXT_RUNTIME: 'nodejs',
+      });
+      await expect(register()).rejects.toThrow();
+      await tick();
+      expect(exit).toHaveBeenCalledWith(1);
+    },
+  );
+
   it('refuses to start a production server without WEB_REDIS_URL', async () => {
     environment({
       ...COMPLETE,
@@ -74,13 +91,20 @@ describe('register', () => {
   });
 
   it.each([
-    ['a development server', { NODE_ENV: 'development', NEXT_RUNTIME: 'nodejs' }],
+    [
+      'a development server',
+      {
+        NODE_ENV: 'development',
+        NEXT_RUNTIME: 'nodejs',
+        RASTA_PROVINCE_PROFILE: COMPLETE.RASTA_PROVINCE_PROFILE,
+      },
+    ],
     [
       'a production build',
       { NODE_ENV: 'production', NEXT_RUNTIME: 'nodejs', NEXT_PHASE: 'phase-production-build' },
     ],
     ['the edge runtime', { NODE_ENV: 'production', NEXT_RUNTIME: 'edge' }],
-  ])('does not check %s', async (_label, values) => {
+  ])('allows %s without production credentials', async (_label, values) => {
     environment(values);
     await expect(register()).resolves.toBeUndefined();
     await tick();
