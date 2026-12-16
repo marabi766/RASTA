@@ -24,6 +24,8 @@
 
 import { isValidElement, type ReactElement } from 'react';
 
+import { organizationProfile, renderTenantPage } from '@/test/tenant-identity';
+
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
@@ -53,7 +55,6 @@ jest.mock('next/navigation', () => ({
 }));
 
 /* eslint-disable @typescript-eslint/no-require-imports */
-const { TopBar } = require('@/ui') as typeof import('@/ui');
 const { WalletScreen } = require('./wallet/WalletScreen') as typeof import('./wallet/WalletScreen');
 const WalletPage = (require('./wallet/page') as { default: WalletPageFn }).default;
 const HomePage = (require('./page') as { default: () => Promise<ReactElement> }).default;
@@ -209,6 +210,12 @@ beforeEach(() => {
         failureReason: null,
       });
     }
+    if (method === 'GET' && url.pathname === `/v1/organizations/${organization}`) {
+      return json(
+        200,
+        organizationProfile(organization, organization === A ? 'سازمان نخست' : 'سازمان دوم'),
+      );
+    }
     if (method === 'GET' && url.pathname === '/v1/users/me') {
       return json(200, {
         id: 'USR_1',
@@ -324,7 +331,9 @@ describe('a refresh after the account was switched to B elsewhere', () => {
   it('the wallet page is A’s: labelled A, keyed A, and every read names A and is answered for A', async () => {
     await refreshWith(signedInForA(), switched);
     const tree = await wallet();
-    expect(propsOf(tree, TopBar).organizationName).toBe(A);
+    const { labels } = await renderTenantPage(tree);
+    expect(labels).toEqual(['سازمان نخست']);
+    expect(sent.some(({ path }) => path === `/v1/organizations/${A}`)).toBe(true);
     expect(tree.key).toBe(`organization:${A}`);
     const screen = propsOf(tree, WalletScreen) as {
       wallet: { kind: string; data?: { id: string } };
@@ -366,13 +375,20 @@ describe('a refresh after the account was switched to B elsewhere', () => {
 
   it('home draws A and A’s roles — not B’s — and asks for the person’s own record naming A', async () => {
     await refreshWith(signedInForA(), token(B, { [A]: ['FLEET_MANAGER'], [B]: [ADMIN] }));
-    const { renderToStaticMarkup } = jest.requireActual(
-      'react-dom/server',
-    ) as typeof import('react-dom/server');
-    const html = renderToStaticMarkup(await HomePage());
+    const { html, labels } = await renderTenantPage(await HomePage());
+    expect(labels).toEqual(['سازمان نخست']);
     expect(html).toContain('مدیر ناوگان');
     expect(html).not.toContain('مدیر سازمان');
-    expect(sent).toEqual([expect.objectContaining({ path: '/v1/users/me', header: A })]);
+    expect(sent.map(({ path }) => path).sort()).toEqual([
+      '/v1/assets',
+      `/v1/organizations/${A}`,
+      '/v1/users/me',
+    ]);
+    expect(
+      sent.every(
+        ({ method, header, actedFor }) => method === 'GET' && header === A && actedFor === A,
+      ),
+    ).toBe(true);
   });
 });
 
@@ -512,8 +528,8 @@ describe('a session that acts for no organization (addendum B)', () => {
     const { renderToStaticMarkup } = jest.requireActual(
       'react-dom/server',
     ) as typeof import('react-dom/server');
-    const html = renderToStaticMarkup(await HomePage());
-    expect(html).toContain('انتخاب نشده');
+    const { labels } = await renderTenantPage(await HomePage());
+    expect(labels).toEqual(['بدون سازمان فعال']);
     expect(sent).toEqual([expect.objectContaining({ path: '/v1/users/me', header: null })]);
     expect(renderToStaticMarkup(await NoOrganizationPage())).toContain(NO_ORGANIZATION_TITLE);
   });

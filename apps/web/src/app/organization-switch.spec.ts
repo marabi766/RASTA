@@ -23,6 +23,8 @@
 
 import { isValidElement, type ReactElement } from 'react';
 
+import { organizationProfile, renderTenantPage } from '@/test/tenant-identity';
+
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
@@ -55,7 +57,6 @@ type Page = (props: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) => Promise<ReactElement>;
 const page = (path: string): Page => (require(path) as { default: Page }).default;
-const { TopBar } = require('@/ui') as typeof import('@/ui');
 const { OffersScreen } =
   require('./marketplace/[productId]/OffersScreen') as typeof import('./marketplace/[productId]/OffersScreen');
 const { forgetSharedRefreshes } =
@@ -207,16 +208,39 @@ it('the sign-in for B is pinned to B', () => {
   expect(inA.organizationId).toBe(A);
 });
 
-it.each([
+describe.each([
   ['/drivers', './drivers/page', {}],
   ['/marketplace/[productId]', './marketplace/[productId]/page', { productId: 'PRD_1' }],
   ['/organizations', './organizations/page', {}],
   ['/wallet', './wallet/page', {}],
   ['/', './page', {}],
-])('%s is labelled B, and keyed to B', async (_route, path, params) => {
-  const tree = await run(path, params);
-  expect(propsOf(tree, TopBar).organizationName).toBe(B);
-  expect(tree.key).toBe(`organization:${B}`);
+])('%s after signing in for B', (_route, path, params) => {
+  const previous = organizationProfile(A, 'سازمان پیشین');
+  const current = organizationProfile(B, 'سازمان کنونی');
+  const profilePath = `/v1/organizations/${B}`;
+
+  it.each([
+    ['current profile', { status: 200, body: current }, current.name],
+    ['previous profile', { status: 200, body: previous }, 'سازمان فعال'],
+    ['unavailable profile', { status: 503 }, 'سازمان فعال'],
+  ])('renders only B’s identity or its safe fallback with a %s', async (_case, response, label) => {
+    answer = (request) => (request === profilePath ? response : { status: 404 });
+    const tree = await run(path, params);
+    expect(tree.key).toBe(`organization:${B}`);
+
+    const { html, labels } = await renderTenantPage(tree);
+    expect(labels).toEqual([label]);
+    expect(html.includes(previous.name)).toBe(false);
+    expect(html.includes(A)).toBe(false);
+    expect(asked.some((request) => request.path === profilePath)).toBe(true);
+    expect(asked.some((request) => request.path === `/v1/organizations/${A}`)).toBe(false);
+    expect(
+      asked.every(
+        ({ organization, authorization }) =>
+          organization === B && authorization === `Bearer ${inB.accessToken}`,
+      ),
+    ).toBe(true);
+  });
 });
 
 it('the marketplace’s self-order filter is B’s: A’s offer is orderable, B’s own is not', async () => {

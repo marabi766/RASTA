@@ -64,7 +64,10 @@ export async function fetchOrganization(
     });
 
     const parsed = organizationSchema.safeParse(response.data);
-    if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
+    // The profile also populates editable fields, even when the top bar hides a stale name.
+    if (!parsed.success || parsed.data.id !== organizationId) {
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
     if (error instanceof GatewayRequestError) {
