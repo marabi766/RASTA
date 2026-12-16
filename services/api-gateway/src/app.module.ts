@@ -5,6 +5,7 @@ import {
   Module,
   Res,
   VERSION_NEUTRAL,
+  type DynamicModule,
   type MiddlewareConsumer,
   type NestModule,
 } from '@nestjs/common';
@@ -30,7 +31,7 @@ import type { Response } from 'express';
 import { GatewayController } from './proxy/gateway.controller';
 import { ProxyService, proxyOptionsOf } from './proxy/proxy.service';
 import { RateLimiter } from './proxy/rate-limiter';
-import { loadGatewayEnv, SERVICE_NAME, type GatewayEnv } from './config/env';
+import { SERVICE_NAME, type GatewayEnv } from './config/env';
 import { RevocationGate } from './revocation/revocation-gate';
 import { GATEWAY_ENV, GATEWAY_LOGGER, PROVINCE_PROFILE } from './tokens';
 
@@ -132,7 +133,6 @@ export class GatewayMetricsController {
     // Over 1000 query segments is a 400, never a silent truncation (FU-072).
     StrictQueryParserInstaller,
 
-    { provide: GATEWAY_ENV, useFactory: () => loadGatewayEnv() },
     {
       provide: PROVINCE_PROFILE,
       inject: [GATEWAY_ENV],
@@ -225,6 +225,11 @@ export class GatewayMetricsController {
   ],
 })
 export class AppModule implements NestModule {
+  // Route selection and proxy targets must use the same validated startup snapshot.
+  static forRoot(env: GatewayEnv): DynamicModule {
+    return { module: AppModule, providers: [{ provide: GATEWAY_ENV, useValue: env }] };
+  }
+
   configure(consumer: MiddlewareConsumer): void {
     consumer.apply(RequestContextMiddleware).forRoutes('*');
   }
