@@ -334,7 +334,7 @@ describe('/orders/[id] while the provider is unknown (finding 1)', () => {
   });
 });
 
-describe('/marketplace/[productId] while the provider is unknown (finding 1)', () => {
+describe('/marketplace/[productId] pilot order placement', () => {
   const PRODUCT = {
     id: 'PRD_1',
     sku: 'SKU-1',
@@ -357,19 +357,33 @@ describe('/marketplace/[productId] while the provider is unknown (finding 1)', (
     version: 1,
     supplierQualification: 'UNAVAILABLE',
   };
-  const read = (disclosure: Answer) => {
-    signedIn('ORG-DEH-0001', ['ORGANIZATION_ADMIN']);
+  const read = async (disclosure: Answer) => {
+    const bearer = signedIn('ORG-DEH-0001', ['ORGANIZATION_ADMIN']);
     answers['/v1/products/PRD_1'] = { status: 200, body: PRODUCT };
     answers['/v1/products/PRD_1/offers'] = { status: 200, body: { items: [OFFER] } };
     answers[DISCLOSURE] = disclosure;
-    return run('./marketplace/[productId]/page', { productId: 'PRD_1' });
+    const tree = await run('./marketplace/[productId]/page', { productId: 'PRD_1' });
+    expect(asked.filter(({ path }) => path === DISCLOSURE)).toEqual([
+      { path: DISCLOSURE, authorization: bearer },
+    ]);
+    expect(asked.map(({ path }) => path)).not.toContain('/v1/orders');
+    return tree;
   };
 
-  it('withholds the place-order form — it holds the amount in escrow', async () => {
+  it('withholds the place-order form and explains a disclosure outage', async () => {
     const screen = drawn(await read({ status: 503 }), OffersScreen);
     expect(screen.props.demoMode).toBe('UNKNOWN');
-    expect(screen.html).toContain(UNKNOWN);
+    expect(screen.html).toContain('اطلاعات روش پرداخت خوانده نشد');
     expect(screen.html).toContain('ثبت سفارش اکنون در دسترس نیست');
+    expect(screen.html).not.toContain(LABEL);
+    expect(screen.html).not.toContain('name="offerId"');
+  });
+
+  it('withholds the place-order form for a real provider', async () => {
+    const screen = drawn(await read({ status: 200, body: { simulated: false } }), OffersScreen);
+    expect(screen.props.demoMode).toBe('REAL');
+    expect(screen.html).toContain('فقط با پرداخت شبیه‌سازی‌شده');
+    expect(screen.html).not.toContain(LABEL);
     expect(screen.html).not.toContain('name="offerId"');
   });
 

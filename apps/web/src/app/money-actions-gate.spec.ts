@@ -15,7 +15,7 @@
  * by path, so "nothing was sent" is the gateway never being asked for the
  * write — not a stub left uncalled.
  *
- * And the other side, so the gate is not simply shut: a provider that answers
+ * And the other side, so the gate is not simply shut: a permitted provider
  * gets the write sent, and a command that moves no money is sent without the
  * provider being asked at all.
  */
@@ -123,6 +123,7 @@ const failures = (malformed: unknown): [string, Answer][] => [
 const REQUEST_ID = 'MNT_01J00000000000000000000000';
 const REPAIR_ORDER = 'RPO_01J00000000000000000000000';
 const ORDER_ID = 'ORD_1';
+const PLACE_ORDER_PATH = '/v1/orders';
 const WALLET_ID = 'WLT_1';
 
 /** A form as the page drew it: this session's CSRF token and a submission id minted for it. */
@@ -239,7 +240,7 @@ const GATED: readonly GatedAction[] = [
         }),
       }),
     submit: (form) => submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form),
-    write: '/v1/orders',
+    write: PLACE_ORDER_PATH,
   },
   {
     name: 'wallet top-up (deposits), by the wallet’s own provider read',
@@ -292,13 +293,19 @@ describe.each(GATED)('$name', (action) => {
   it.each([
     ['simulated', true],
     ['real', false],
-  ])('the same form is sent while the provider is %s', async (_, simulated) => {
+  ])('checks the retained form against the current %s provider', async (_, simulated) => {
+    answers[action.read] = action.known;
+    const form = action.draw();
     const known = action.known as { status: number; body: Record<string, unknown> };
     answers[action.read] = { status: 200, body: { ...known.body, simulated } };
-    const form = action.draw();
 
-    await submitted(() => action.submit(form));
+    const state = await submitted(() => action.submit(form));
 
+    if (action.write === PLACE_ORDER_PATH && !simulated) {
+      expect(asked).toEqual([{ method: 'GET', path: action.read }]);
+      expect(state).toMatchObject({ kind: 'INVALID' });
+      return;
+    }
     expect(writes(action.write)).toEqual([{ method: 'POST', path: action.write }]);
     // Read before the write, not after.
     expect(asked.findIndex((call) => call.path === action.read)).toBeLessThan(
@@ -310,24 +317,22 @@ describe.each(GATED)('$name', (action) => {
 describe('a retry of an unconfirmed order is the same hold, and is gated too', () => {
   it('is not sent while the provider is unknown, and the original stays unknown', async () => {
     answers[DISCLOSURE] = disclosed;
-    const form = drawnForm({ offerId: 'OFR_SEED_AGGREGATE_D2', quantity: '3' });
+    const offerId = 'OFR_SEED_AGGREGATE_D2';
+    const offerStamp = stampOffer(SESSION, { id: offerId, version: 1 });
+    const form = drawnForm({ offerId, quantity: '3', [`offerStamp:${offerId}`]: offerStamp });
     const submissionId = String(form.get(SUBMISSION_FIELD));
     const previous = {
       kind: 'UNCONFIRMED',
       correlationId: 'COR_1',
       submissionId,
-      values: {
-        offerId: 'OFR_SEED_AGGREGATE_D2',
-        quantity: '3',
-        offerStamp: 'stamp-OFR_SEED_AGGREGATE_D2',
-      },
+      values: { offerId, quantity: '3', offerStamp },
     } as const;
 
     answers[DISCLOSURE] = { status: 503 };
     const state = await submitPlaceOrder(previous, form);
 
     expect(state).toEqual({ ...previous, retryRefused: true });
-    expect(writes('/v1/orders')).toEqual([]);
+    expect(asked).toEqual([{ method: 'GET', path: DISCLOSURE }]);
   });
 });
 

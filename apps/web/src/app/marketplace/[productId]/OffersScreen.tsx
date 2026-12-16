@@ -12,7 +12,7 @@ import {
   TableScroll,
 } from '@/ui';
 import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
-import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
+import type { DemoMode } from '@/lib/demo-mode';
 import { productKindLabel } from '@/lib/labels';
 import {
   OFFER_SUPPLIER_NAME_UNKNOWN,
@@ -63,7 +63,7 @@ export interface OffersScreenProps {
   readonly suppliers?: ReadonlyMap<string, SupplierSummary>;
   readonly productId: string;
   readonly sort?: string;
-  /** What the provider says (`fetchDemoMode`, Q-14): «حالت نمایشی», nothing, or that it is unknown. */
+  /** The pilot only offers order placement on a confirmed simulated provider. */
   readonly demoMode: DemoMode;
   /**
    * What placing an order needs from the page: the signed-in session's CSRF
@@ -228,8 +228,12 @@ function OrderSection({
 
   return (
     <Section headingId="place-order" title="سفارش از یکی از پیشنهادها">
-      {/* Placing an order holds its amount in escrow: not offered while the provider is unknown (Q-14). */}
-      {!mayOffer(demoMode, MONEY_EFFECTS.placeOrder) ? (
+      {demoMode === 'REAL' ? (
+        <EmptyState
+          title="ثبت سفارش اکنون در دسترس نیست"
+          description="در دورهٔ آزمایشی، ثبت سفارش فقط با پرداخت شبیه‌سازی‌شده امکان‌پذیر است."
+        />
+      ) : demoMode !== 'SIMULATED' ? (
         <MoneyActionWithheld title="ثبت سفارش اکنون در دسترس نیست" />
       ) : (
         <PlaceOrderForm

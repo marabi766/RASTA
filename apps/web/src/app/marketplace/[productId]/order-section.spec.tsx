@@ -53,7 +53,7 @@ function screen(
   offers: ReadResult<OffersPage>,
   ordering: typeof ORDERING | null = ORDERING,
   product: ReadResult<Product> = { kind: 'OK', data: PRODUCT },
-  demoMode: DemoMode = 'REAL',
+  demoMode: DemoMode = 'SIMULATED',
 ) {
   return render(
     <OffersScreen
@@ -70,18 +70,35 @@ function screen(
 
 const page = (...items: Offer[]): ReadResult<OffersPage> => ({ kind: 'OK', data: { items } });
 
-describe('the order section while the provider is unknown (Q-14)', () => {
-  it('withholds the form — placing an order holds its amount — and shows the unavailable action', () => {
-    const { getByText, queryByRole, queryByText } = screen(
-      page(OFFER('OFR_1', 'ORG-DEH-0002')),
-      ORDERING,
-      { kind: 'OK', data: PRODUCT },
-      'UNKNOWN',
-    );
-    expect(queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
-    expect(getByText('ثبت سفارش اکنون در دسترس نیست')).toBeInTheDocument();
-    expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
-  });
+describe('pilot order placement (Q-14)', () => {
+  it.each(['REAL', 'UNKNOWN'] as const)(
+    'keeps offers readable without minting order credentials for %s',
+    (mode) => {
+      const ordering = {
+        ...ORDERING,
+        mintSubmissionId: jest.fn(ORDERING.mintSubmissionId),
+        stampOffer: jest.fn(ORDERING.stampOffer),
+      };
+      const { getByText, getByRole, queryByRole, queryByText } = screen(
+        page(OFFER('OFR_1', 'ORG-DEH-0002')),
+        ordering,
+        { kind: 'OK', data: PRODUCT },
+        mode,
+      );
+      expect(getByRole('table')).toBeInTheDocument();
+      expect(queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
+      expect(queryByText('حالت نمایشی')).toBeNull();
+      expect(getByText('ثبت سفارش اکنون در دسترس نیست')).toBeInTheDocument();
+      expect(
+        getByText(
+          mode === 'REAL' ? /فقط با پرداخت شبیه‌سازی‌شده/ : /اطلاعات روش پرداخت خوانده نشد/,
+        ),
+      ).toBeInTheDocument();
+      expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+      expect(ordering.mintSubmissionId).not.toHaveBeenCalled();
+      expect(ordering.stampOffer).not.toHaveBeenCalled();
+    },
+  );
 
   it('offers it, labelled, while the provider is simulated', () => {
     const { getByText, getByRole } = screen(

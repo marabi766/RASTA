@@ -2,10 +2,9 @@
 
 import { redirect } from 'next/navigation';
 
-import { MONEY_EFFECTS } from '@/lib/demo-mode';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
-import { mayDispatch } from '@/server/money-gate';
+import { fetchDemoMode } from '@/server/demo-mode';
 import { drawnOfferVersion } from '@/server/offer-stamp';
 import {
   placeOrder,
@@ -24,8 +23,7 @@ import { ORDER_PLACED } from '@/lib/order-fields';
  * The place-order form's one server action.
  *
  * Same order as every write in this portal (ADR-059 § 3, § 5): session, CSRF,
- * submission id, the form, the provider read again (placing an order holds
- * money, so nothing is sent while it is unknown — `mayDispatch`), then the
+ * submission id, the form, a fresh disclosure confirming simulation, then the
  * gateway — each gate returning before the next runs. A retry is gated the same
  * way: it is the same hold. An order is placed against an *offer*, which the form posts; the
  * service — not the portal — decides whether that offer is published, large
@@ -108,9 +106,20 @@ async function attempt(
   if (offerVersion === null) return { kind: 'REFUSED', reason: 'SUBMISSION' };
   const request = placeOrderRequest(parsed.line, offerVersion);
 
-  if (!(await mayDispatch(session, MONEY_EFFECTS.placeOrder))) {
-    return { kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' };
+  // The general money gate also permits real providers. Pilot orders hold
+  // funds, so require explicit simulation on every attempt, including retries.
+  const mode = await fetchDemoMode(session).catch(() => 'UNKNOWN' as const);
+  if (mode === 'REAL') {
+    return {
+      kind: 'INVALID',
+      submissionId,
+      values,
+      fieldErrors: {},
+      message:
+        'درخواست ارسال نشد. در دورهٔ آزمایشی، ثبت سفارش فقط با پرداخت شبیه‌سازی‌شده امکان‌پذیر است. صفحه را تازه کنید.',
+    };
   }
+  if (mode !== 'SIMULATED') return { kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' };
 
   const result = await placeOrder(session, request, submissionId);
 

@@ -37,9 +37,10 @@ jest.mock('@/server/current-session', () => ({
   missingSessionReason: () => missingSessionReason(),
 }));
 jest.mock('next/navigation', () => ({ redirect: (url: string) => redirect(url) }));
-// The provider gate is open here: what it refuses, against a fake gateway, is
-// `app/money-actions-gate.spec.ts`.
-jest.mock('@/server/money-gate', () => ({ mayDispatch: async () => true }));
+const fetchDemoMode = jest.fn();
+jest.mock('@/server/demo-mode', () => ({
+  fetchDemoMode: (...args: unknown[]) => fetchDemoMode(...args),
+}));
 jest.mock('@/server/place-order', () => {
   const actual = jest.requireActual('@/server/place-order');
   return { ...actual, placeOrder: (...args: unknown[]) => placeOrder(...args) };
@@ -89,6 +90,7 @@ beforeEach(() => {
   currentSession.mockResolvedValue(SESSION);
   missingSessionReason.mockReset();
   missingSessionReason.mockResolvedValue('NO_SESSION');
+  fetchDemoMode.mockReset().mockResolvedValue('SIMULATED');
   placeOrder.mockReset();
   placeOrder.mockResolvedValue({
     kind: 'CREATED',
@@ -123,6 +125,7 @@ describe('placing an order — the full order of checks', () => {
       kind: 'REFUSED',
       reason: 'CSRF',
     });
+    expect(fetchDemoMode).not.toHaveBeenCalled();
     expect(placeOrder).not.toHaveBeenCalled();
   });
 
@@ -162,6 +165,48 @@ describe('placing an order — the full order of checks', () => {
   });
 });
 
+describe('pilot order placement', () => {
+  it.each(['REAL', 'UNKNOWN', 'OUTAGE'] as const)(
+    'ignores client claims of simulation when disclosure changes to %s',
+    async (mode) => {
+      const form = formData({ ...GOOD, demoMode: 'SIMULATED', simulated: 'true' });
+      if (mode === 'OUTAGE') fetchDemoMode.mockRejectedValueOnce(new Error('offline'));
+      else fetchDemoMode.mockResolvedValueOnce(mode);
+
+      const state = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form);
+
+      expect(fetchDemoMode).toHaveBeenCalledTimes(1);
+      expect(fetchDemoMode).toHaveBeenCalledWith(SESSION);
+      expect(placeOrder).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+      if (mode === 'REAL') {
+        expect(state).toMatchObject({
+          kind: 'INVALID',
+          message: expect.stringContaining('فقط با پرداخت شبیه‌سازی‌شده'),
+        });
+      } else {
+        expect(state).toEqual({ kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' });
+      }
+    },
+  );
+
+  it.each(['REAL', 'UNKNOWN'] as const)(
+    'keeps the original unconfirmed order without resending when disclosure becomes %s',
+    async (mode) => {
+      const form = formData(GOOD);
+      placeOrder.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME', correlationId: 'COR_FIRST' });
+      const first = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form);
+      expect(first.kind).toBe('UNCONFIRMED');
+      fetchDemoMode.mockResolvedValueOnce(mode);
+
+      expect(await submitPlaceOrder(first, form)).toEqual({ ...first, retryRefused: true });
+      expect(fetchDemoMode).toHaveBeenCalledTimes(2);
+      expect(placeOrder).toHaveBeenCalledTimes(1);
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe('placing an order — what the service answers', () => {
   it('sends the one-line body under the submission id the form carried, then goes to the order', async () => {
     const submission = mintSubmissionId(SESSION);
@@ -169,6 +214,9 @@ describe('placing an order — what the service answers', () => {
       submitPlaceOrder(IDLE_PLACE_ORDER_FORM, formData(GOOD, { submission })),
     ).rejects.toThrow(/NEXT_REDIRECT/);
 
+    expect(fetchDemoMode).toHaveBeenCalledTimes(1);
+    expect(fetchDemoMode).toHaveBeenCalledWith(SESSION);
+    expect(placeOrder).toHaveBeenCalledTimes(1);
     expect(placeOrder).toHaveBeenCalledWith(
       SESSION,
       { lines: [{ offerId: 'OFR_SEED_AGGREGATE_D2', offerVersion: DRAWN, quantity: 3 }] },
