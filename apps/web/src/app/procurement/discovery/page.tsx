@@ -6,10 +6,12 @@ import {
 } from '@/server/rfq-navigation';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
+import { canUseDemands } from '@/server/demand-commands';
+import { webServerEnv } from '@/server/env';
 import { fetchAggregations } from '@/server/aggregations';
 import { fetchRfqs } from '@/server/rfqs';
 import { pageContext, pageParams } from '@/server/page-context';
-import { actingScope } from '@/server/session-organization';
+import { actingScope, sessionRoles } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { DiscoveryScreen } from './DiscoveryScreen';
@@ -43,11 +45,13 @@ export default async function DiscoveryPage(props: {
         title="خریدهای تجمیعی و استعلام‌ها"
         description="پنجره‌های تجمیع سازمان و استعلام‌های قابل دسترس را ببینید."
       />
-      <div className="mt-2">
-        <ButtonLink href="/procurement/demands" tone="quiet">
-          بازگشت به نیازها
-        </ButtonLink>
-      </div>
+      {canUseDemands(sessionRoles(session), webServerEnv()) ? (
+        <div className="mt-2">
+          <ButtonLink href="/procurement/demands" tone="quiet">
+            بازگشت به نیازها
+          </ButtonLink>
+        </div>
+      ) : null}
       <div className="mt-4">
         <DiscoveryScreen
           view={view}

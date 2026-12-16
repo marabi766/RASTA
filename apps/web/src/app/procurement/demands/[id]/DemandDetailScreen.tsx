@@ -1,4 +1,4 @@
-import { Fact } from '../../ProcurementFacts';
+import { Fact, formatCount } from '../../ProcurementFacts';
 import { AggregationSection } from '../../AggregationSection';
 
 import {
@@ -33,8 +33,6 @@ export interface DemandDetailScreenProps {
   /** From a flash the server signed for this session and this demand only. */
   readonly notice?: DemandNotice;
 }
-
-const count = (value: number): string => toPersianDigits(String(value));
 
 export function DemandDetailScreen({
   result,
@@ -77,9 +75,9 @@ export function DemandDetailScreen({
           <Fact label="کالا">
             <Identifier>{demand.productId}</Identifier>
           </Fact>
-          <Fact label="مقدار">{count(demand.quantity)}</Fact>
+          <Fact label="مقدار">{formatCount(demand.quantity)}</Fact>
           <Fact label="ثبت در">{formatJalaliDateTime(demand.submittedAt)}</Fact>
-          <Fact label="نسخه">{count(demand.version)}</Fact>
+          <Fact label="نسخه">{toPersianDigits(String(demand.version))}</Fact>
           <Fact label="یادداشت">
             {demand.note === null ? 'ندارد' : <IsolatedText>{demand.note}</IsolatedText>}
           </Fact>

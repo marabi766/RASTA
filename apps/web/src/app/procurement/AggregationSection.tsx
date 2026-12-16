@@ -1,14 +1,7 @@
 import Link from 'next/link';
-import { Fact, ProcurementTime } from './ProcurementFacts';
-import {
-  EmptyState,
-  ErrorState,
-  Identifier,
-  IsolatedText,
-  NoAccessState,
-  Section,
-  StatusBadge,
-} from '@/ui';
+import { Fact, formatCount, ProcurementTime } from './ProcurementFacts';
+import { ProcurementReadError } from './ProcurementReadError';
+import { EmptyState, Identifier, IsolatedText, NoAccessState, Section, StatusBadge } from '@/ui';
 import { toPersianDigits } from '@/lib/format';
 import { aggregationStatusLabel, shortfallPolicyLabel } from '@/lib/labels';
 import { ownText } from '@/lib/own-key';
@@ -24,8 +17,6 @@ const progress: Record<AggregationRecord['status'], string> = {
   CANCELLED: 'تجمیع پیش از صدور استعلام لغو شده است.',
 };
 
-const count = (value: number): string => toPersianDigits(String(value));
-
 export function AggregationSection({
   result,
   context,
@@ -40,7 +31,7 @@ export function AggregationSection({
     return (
       <Section headingId="aggregation" title="پنجره تجمیع">
         {result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED' ? (
-          <ErrorState
+          <ProcurementReadError
             description={
               embedded
                 ? 'پنجره تجمیع این نیاز خوانده نشد. کمی بعد دوباره تلاش کنید.'
@@ -65,7 +56,7 @@ export function AggregationSection({
     <Section
       headingId="aggregation"
       title="پنجره تجمیع"
-      description={ownText(progress, window.status)}
+      description={<>{ownText(progress, window.status)} زمان‌ها به وقت تهران هستند.</>}
     >
       <dl className="grid gap-4 sm:grid-cols-2">
         <Fact label="وضعیت">
@@ -83,24 +74,24 @@ export function AggregationSection({
         <Fact label="پایان پنجره (نیاز از این لحظه به بعد نمی‌پیوندد)">
           <ProcurementTime value={window.closesAt} />
         </Fact>
-        <Fact label="جمع مقدار نیازهای زنده">{count(window.totalQuantity)}</Fact>
-        <Fact label="شمار نیازهای زنده">{count(window.demandCount)}</Fact>
-        <Fact label="آستانه">{count(window.setting.minQuantity)}</Fact>
+        <Fact label="جمع مقدار نیازهای زنده">{formatCount(window.totalQuantity)}</Fact>
+        <Fact label="شمار نیازهای زنده">{formatCount(window.demandCount)}</Fact>
+        <Fact label="آستانه">{formatCount(window.setting.minQuantity)}</Fact>
         {window.status === 'OPEN' && window.demandCount > 0 ? (
           <Fact label="مقدار باقی‌مانده تا آستانه">
-            {count(Math.max(0, window.setting.minQuantity - window.totalQuantity))}
+            {formatCount(Math.max(0, window.setting.minQuantity - window.totalQuantity))}
           </Fact>
         ) : null}
         <Fact label="سیاست کمبود مقدار در پایان پنجره">
           {shortfallPolicyLabel(window.setting.shortfallPolicy)}
         </Fact>
-        <Fact label="طول پنجره (ساعت)">{count(window.setting.windowHours)}</Fact>
+        <Fact label="طول پنجره (ساعت)">{formatCount(window.setting.windowHours)}</Fact>
         <Fact label="نسخه تنظیمات هنگام آغاز">
           {window.setting.settingVersion === null
             ? 'پیش‌فرض سامانه'
-            : count(window.setting.settingVersion)}
+            : toPersianDigits(String(window.setting.settingVersion))}
         </Fact>
-        <Fact label="شمار تمدیدها">{count(window.extensionCount)}</Fact>
+        <Fact label="شمار تمدیدها">{formatCount(window.extensionCount)}</Fact>
         {window.closedAt === null ? null : (
           <Fact label="پایان یافته در">
             <ProcurementTime value={window.closedAt} />

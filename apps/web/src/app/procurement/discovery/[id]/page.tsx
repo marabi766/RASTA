@@ -3,7 +3,6 @@ import {
   AppShell,
   ButtonLink,
   EmptyState,
-  ErrorState,
   Identifier,
   IsolatedText,
   NoAccessState,
@@ -12,9 +11,10 @@ import {
   StatusBadge,
   TopBar,
 } from '@/ui';
-import { Fact, ProcurementTime } from '../../ProcurementFacts';
+import { Fact, formatCount, ProcurementTime } from '../../ProcurementFacts';
+import { ProcurementReadError } from '../../ProcurementReadError';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
-import { formatScaledDecimal, toPersianDigits } from '@/lib/format';
+import { formatScaledDecimal } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { fetchRfq, type RfqDetail, type RfqSide } from '@/server/rfqs';
 import { pageContext, pageParams } from '@/server/page-context';
@@ -60,7 +60,7 @@ export default async function RfqPage(props: {
           tone="quiet"
           href={discoveryHref(pageContext(session), side === 'BUYER' ? 'buyer' : 'supplier')}
         >
-          بازگشت به استعلام‌ها
+          {side === 'BUYER' ? 'بازگشت به استعلام‌های سازمان' : 'بازگشت به دعوت‌های تأمین‌کننده'}
         </ButtonLink>
       </div>
       <div className="mt-4">
@@ -69,7 +69,7 @@ export default async function RfqPage(props: {
         ) : result.kind === 'NOT_FOUND' ? (
           <EmptyState title="استعلام یافت نشد" description="استعلام در دسترس نیست یا وجود ندارد." />
         ) : result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED' ? (
-          <ErrorState
+          <ProcurementReadError
             description="استعلام خوانده نشد. دوباره تلاش کنید."
             correlationId={result.correlationId}
           />
@@ -101,7 +101,7 @@ function RfqDetails({ rfq, side }: { rfq: RfqDetail; side: RfqSide }): React.JSX
           <Fact label="کالا">
             <Identifier>{rfq.productId}</Identifier>
           </Fact>
-          <Fact label="مقدار هنگام انتشار">{toPersianDigits(String(rfq.totalQuantity))}</Fact>
+          <Fact label="مقدار هنگام انتشار">{formatCount(rfq.totalQuantity)}</Fact>
           <Fact label="زمان انتشار">
             <ProcurementTime value={rfq.issuedAt} />
           </Fact>
@@ -133,15 +133,18 @@ function RfqDetails({ rfq, side }: { rfq: RfqDetail; side: RfqSide }): React.JSX
       >
         <ul className="flex flex-col gap-3">
           {rfq.criteria.map((criterion) => (
-            <li key={criterion.code} className="break-words rounded-lg border border-border p-3">
+            <li key={criterion.code} className="rounded-lg border border-border p-3 wrap-anywhere">
               <p>
                 <IsolatedText>{criterion.label}</IsolatedText> ·{' '}
                 <Identifier>{criterion.code}</Identifier>
               </p>
               <p className="text-sm text-content-muted">
-                وزن {formatScaledDecimal(String(criterion.weightBp), PERCENT_SCALE)}٪ ·{' '}
-                {scoringMethodLabel(criterion.scoringMethod)} · سقف امتیاز{' '}
-                {toPersianDigits(String(criterion.maxScore))}
+                وزن{' '}
+                <bdi dir="ltr">
+                  {formatScaledDecimal(String(criterion.weightBp), PERCENT_SCALE)}٪
+                </bdi>{' '}
+                · {scoringMethodLabel(criterion.scoringMethod)} · سقف امتیاز{' '}
+                {formatCount(criterion.maxScore)}
               </p>
             </li>
           ))}

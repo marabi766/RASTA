@@ -17,6 +17,8 @@ import type { DemandFormState } from './demand-form-state';
 import { DemandsScreen } from './DemandsScreen';
 import { UnresolvedDemandNotice } from './UnresolvedDemandNotice';
 
+jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
+
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- CommonJS, shared with the .mjs checks
 const { authoredFiles } = require('../../../../../../scripts/authored-source-inventory.cjs') as {
   authoredFiles: (dir: string) => string[];
@@ -87,6 +89,7 @@ describe('the list', () => {
       screen.getByText(labels.demandStatusLabel('WITHDRAWN'), { selector: 'span' }),
     ).toBeTruthy();
     const link = screen.getByRole('link', { name: /DMR_1/ });
+    expect(screen.getByText(/۱٬۲۰۰/)).toBeTruthy();
     expect(link.getAttribute('href')).toContain('/procurement/demands/DMR_1');
   });
 
@@ -160,8 +163,9 @@ describe('the detail', () => {
       'بودجه تغییر کرد',
       labels.aggregationStatusLabel('CANCELLED'),
       labels.shortfallPolicyLabel('EXTEND'),
-      '۱۲۰۰',
-      '۴۰۰۰',
+      '۱٬۲۰۰',
+      '۴٬۰۰۰',
+      '۳٬۰۰۰',
       demandCommands.DEMAND_NOTICE_TEXT.submitted,
     ]) {
       expect(text).toContain(expected);

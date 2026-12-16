@@ -13,6 +13,7 @@ jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('next/navigation', () => ({
+  useRouter: () => ({ refresh: jest.fn() }),
   redirect: (url: string) => {
     throw new Error(url);
   },
@@ -114,10 +115,12 @@ it('preserves a tagged list view on login and discards another organization’s 
   );
   session.mockResolvedValueOnce(supplier);
   answer({ items: [rfq], nextCursor: null });
-  expect(await list(query)).toContain('product-marker');
+  const invitations = await list(query);
+  expect(invitations).toContain('product-marker');
+  expect(invitations).not.toContain('بازگشت به نیازها');
   expect(String(gateway.mock.calls[0]?.[0])).toContain('side=SUPPLIER&limit=20&cursor=next');
   answer({ items: [], nextCursor: null });
-  await list(query);
+  expect(await list(query)).toContain('بازگشت به نیازها');
   expect(String(gateway.mock.calls[1]?.[0])).toMatch(/aggregations\?limit=20$/);
 });
 
@@ -342,6 +345,19 @@ it('shows the saved window, extensions and remaining quantity without promoting 
   expect(reached).not.toContain('مشاهده استعلام');
 });
 
+it('groups large quantities and the remaining threshold consistently', async () => {
+  answer({
+    ...windowRecord,
+    totalQuantity: 1234,
+    setting: { ...windowRecord.setting, minQuantity: 10000 },
+  });
+  const html = await aggregation();
+  expect(html).toContain('به وقت تهران');
+  expect(html).toContain('۱٬۲۳۴');
+  expect(html).toContain('آستانه</dt><dd>۱۰٬۰۰۰');
+  expect(html).toContain('باقی‌مانده تا آستانه</dt><dd>۸٬۷۶۶');
+});
+
 it.each([
   ['READY', 'EXTEND', 'آماده استعلام'],
   ['LAPSED', 'CLOSE', 'منقضی‌شده'],
@@ -405,8 +421,9 @@ it('shows published criteria and the precise exclusive deadline to the invitee w
   answer({
     ...rfq,
     quotationClosingAt: '2026-12-20T08:00:15.045Z',
+    totalQuantity: 1234567,
     criteria: [
-      { ...rfq.criteria[0], weightBp: 7525, answer: 'answer-marker' },
+      { ...rfq.criteria[0], weightBp: 7525, maxScore: 1000000, answer: 'answer-marker' },
       { code: 'SPEC', label: 'انطباق', weightBp: 2475, scoringMethod: 'PASS_FAIL', maxScore: 1 },
     ],
   });
@@ -414,7 +431,10 @@ it('shows published criteria and the precise exclusive deadline to the invitee w
   for (const text of [
     'منتشرشده',
     'کیفیت کالا',
-    '۷۵٫۲۵٪',
+    '<bdi dir="ltr">۷۵٫۲۵٪</bdi>',
+    '۱٬۰۰۰٬۰۰۰',
+    '۱٬۲۳۴٬۵۶۷',
+    'بازگشت به دعوت‌های تأمین‌کننده',
     'قبول یا رد',
     '۱۱:۳۰:۱۵.۰۴۵',
     '2026-12-20T08:00:15.045Z',

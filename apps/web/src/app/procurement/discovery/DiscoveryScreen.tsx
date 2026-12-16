@@ -2,22 +2,25 @@ import { ownText } from '@/lib/own-key';
 import type { DiscoveryView as View } from '@/server/rfq-navigation';
 import Link from 'next/link';
 import { AggregationLink, rfqHref } from '../ProcurementLinks';
-import {
-  ButtonLink,
-  EmptyState,
-  ErrorState,
-  Identifier,
-  NoAccessState,
-  Section,
-  StatusBadge,
-} from '@/ui';
-import { ProcurementTime } from '../ProcurementFacts';
-import { toPersianDigits } from '@/lib/format';
+import { ButtonLink, EmptyState, Identifier, NoAccessState, Section, StatusBadge } from '@/ui';
+import { formatCount, ProcurementTime } from '../ProcurementFacts';
+import { ProcurementReadError } from '../ProcurementReadError';
 import { aggregationStatusLabel } from '@/lib/labels';
 import { contextHref } from '@/lib/page-context';
 import type { ReadResult } from '@/server/assets';
 import type { AggregationDiscoveryPage } from '@/server/aggregations';
 import type { RfqDiscoveryPage } from '@/server/rfqs';
+
+const viewLabels: Record<View, string> = {
+  aggregations: 'خریدهای تجمیعی',
+  buyer: 'استعلام‌های سازمان',
+  supplier: 'دعوت‌های تأمین‌کننده',
+};
+const emptyDescriptions: Record<View, string> = {
+  aggregations: 'برای سازمان فعال پنجره تجمیعی یافت نشد.',
+  buyer: 'برای سازمان فعال استعلامی یافت نشد.',
+  supplier: 'دعوت‌نامه‌ای برای سازمان فعال یافت نشد.',
+};
 
 export function discoveryHref(context: string, view: View, cursor?: string): string {
   return contextHref(context, '/procurement/discovery', { view, cursor });
@@ -47,20 +50,14 @@ export function DiscoveryScreen({
   return (
     <div className="flex flex-col gap-4">
       <nav aria-label="بخش تدارکات" className="flex flex-wrap gap-2">
-        {(
-          [
-            ['aggregations', 'خریدهای تجمیعی'],
-            ['buyer', 'استعلام‌های سازمان'],
-            ['supplier', 'دعوت‌های تأمین‌کننده'],
-          ] as const
-        ).map(([key, label]) => (
+        {(['aggregations', 'buyer', 'supplier'] as const).map((key) => (
           <Link
-            className="rounded-md border border-border px-3 py-2"
+            className="rounded-md border border-border px-3 py-2 aria-[current=page]:bg-surface-sunken aria-[current=page]:font-bold aria-[current=page]:underline aria-[current=page]:underline-offset-4"
             aria-current={view === key ? 'page' : undefined}
             key={key}
             href={discoveryHref(context, key)}
           >
-            {label}
+            {viewLabels[key]}
           </Link>
         ))}
       </nav>
@@ -72,17 +69,18 @@ export function DiscoveryScreen({
           description="سازمان فعال یا فهرست در دسترس یافت نشد."
         />
       ) : result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED' ? (
-        <ErrorState
-          description="فهرست خوانده نشد. صفحه را دوباره بارگذاری کنید."
+        <ProcurementReadError
+          description="فهرست خوانده نشد. کمی بعد دوباره تلاش کنید."
           correlationId={result.correlationId}
         />
       ) : (
         <Section
           headingId="discovery-list"
-          title={view === 'aggregations' ? 'خریدهای تجمیعی' : 'استعلام‌ها'}
+          title={viewLabels[view]}
+          description={result.data.items.length > 0 ? 'زمان‌ها به وقت تهران هستند.' : undefined}
         >
-          {view === 'aggregations' ? (
-            <p className="mb-3 text-sm text-content-muted">
+          {view === 'aggregations' && result.data.items.length > 0 ? (
+            <p className="text-sm text-content-muted">
               پس از پایان مهلت، ثبت وضعیت نهایی پنجره ممکن است کمی زمان ببرد. برای وضعیت تازه صفحه
               را دوباره بارگذاری کنید.
             </p>
@@ -95,13 +93,16 @@ export function DiscoveryScreen({
                   ? 'ممکن است در صفحه بعد مواردی وجود داشته باشد.'
                   : cursor
                     ? 'فهرست ممکن است تغییر کرده باشد؛ از ابتدا آن را ببینید.'
-                    : 'در این فهرست موردی یافت نشد.'
+                    : emptyDescriptions[view]
               }
             />
           ) : (
             <ul className="flex flex-col gap-3">
               {result.data.items.map((row) => (
-                <li key={row.id} className="rounded-lg border border-border bg-surface-raised p-4">
+                <li
+                  key={row.id}
+                  className="flex flex-col items-start gap-2 rounded-lg border border-border bg-surface-raised p-3 wrap-anywhere sm:p-4"
+                >
                   {'demandCount' in row ? (
                     <>
                       <p>
@@ -110,12 +111,11 @@ export function DiscoveryScreen({
                       <StatusBadge status={row.status} label={aggregationStatusLabel(row.status)} />
                       <p>
                         کالا <Identifier>{row.productId}</Identifier> · مقدار{' '}
-                        {toPersianDigits(String(row.totalQuantity))} · تعداد نیاز{' '}
-                        {toPersianDigits(String(row.demandCount))}
+                        {formatCount(row.totalQuantity)} · تعداد نیاز {formatCount(row.demandCount)}
                       </p>
                       <p>
-                        آستانه: {toPersianDigits(String(row.setting.minQuantity))} · شمار تمدیدها:{' '}
-                        {toPersianDigits(String(row.extensionCount))}
+                        آستانه: {formatCount(row.setting.minQuantity)} · شمار تمدیدها:{' '}
+                        {formatCount(row.extensionCount)}
                       </p>
                       <p>
                         آغاز پنجره: <ProcurementTime value={row.openedAt} />
@@ -125,7 +125,7 @@ export function DiscoveryScreen({
                       </p>
                       {row.rfqId ? (
                         <Link className="underline" href={rfqHref(context, row.rfqId, 'BUYER')}>
-                          مشاهده استعلام
+                          مشاهده استعلام <Identifier>{row.rfqId}</Identifier>
                         </Link>
                       ) : null}
                     </>
@@ -140,7 +140,7 @@ export function DiscoveryScreen({
                       <StatusBadge status={row.status} label={rfqLabel(row.status)} />
                       <p>
                         کالا <Identifier>{row.productId}</Identifier> · مقدار{' '}
-                        {toPersianDigits(String(row.totalQuantity))}
+                        {formatCount(row.totalQuantity)}
                       </p>
                       <p>
                         مهلت پیشنهاد: <ProcurementTime value={row.quotationClosingAt} />
