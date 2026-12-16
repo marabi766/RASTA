@@ -279,3 +279,56 @@ describe('stored inspection text with a bidi override (#220)', () => {
     expect(isolated).toEqual(expect.arrayContaining(['INSP-4471', 'لاستیکها فرسوده‌اند']));
   });
 });
+
+describe('fixture comparison', () => {
+  const comparison = {
+    source: 'FIXTURE',
+    window: {
+      coverage: 'THIRD_PARTY',
+      validFrom: '2027-01-11T00:00:00Z',
+      validTo: '2028-01-11T00:00:00Z',
+    },
+    offers: {
+      sampleA: {
+        status: 'AVAILABLE',
+        currency: 'IRR',
+        premiumMinor: '9223372036854775807',
+        deductibleMinor: '0',
+      },
+      sampleB: { status: 'UNAVAILABLE' },
+    },
+  } as const;
+  const title = 'مقایسهٔ آزمایشی بیمه';
+
+  it('labels fixtures, shows exact rials and offers no transaction', async () => {
+    const { container } = render(
+      <AssetRecords policies={ok([])} inspections={ok([])} now={NOW} quotes={ok(comparison)} />,
+    );
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.getByText(/همهٔ نام‌ها و مبالغ نمونه‌اند/)).toBeInTheDocument();
+    expect(section.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(section.getByText('۰ ریال')).toBeInTheDocument();
+    expect(section.getByText('پیشنهاد در دسترس نیست.')).toBeInTheDocument();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.queryByRole('link')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it.each(['FORBIDDEN', 'NOT_FOUND'] as const)('hides the section for %s', (kind) => {
+    render(<AssetRecords policies={ok([])} inspections={ok([])} now={NOW} quotes={{ kind }} />);
+    expect(screen.queryByText(title)).toBeNull();
+  });
+
+  it('withholds amounts when the proposed window has already started', () => {
+    render(
+      <AssetRecords
+        policies={ok([])}
+        inspections={ok([])}
+        now={new Date(comparison.window.validFrom)}
+        quotes={ok(comparison)}
+      />,
+    );
+    expect(screen.getByText('مقایسهٔ بیمه در دسترس نیست.')).toBeInTheDocument();
+    expect(screen.queryByText(/ریال/)).toBeNull();
+  });
+});

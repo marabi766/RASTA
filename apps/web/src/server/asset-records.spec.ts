@@ -9,6 +9,7 @@ import {
   canRecordAssetCompliance,
   fetchInspections,
   fetchInsurancePolicies,
+  fetchInsuranceQuotes,
   parseRecordInspectionForm,
   parseRecordPolicyForm,
   recordInspection,
@@ -521,6 +522,74 @@ describe('reading', () => {
     }) as typeof fetch;
     return { impl, urls };
   }
+
+  describe('insurance comparison', () => {
+    const previous = process.env.RASTA_PROVINCE_PROFILE;
+    beforeEach(() => {
+      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+        provinceId: 'test',
+        modules: ['insurance'],
+      });
+    });
+    afterEach(() => {
+      if (previous === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+      else process.env.RASTA_PROVINCE_PROFILE = previous;
+    });
+
+    const comparison = {
+      source: 'FIXTURE',
+      window: {
+        coverage: 'THIRD_PARTY',
+        validFrom: '2027-01-11T00:00:00Z',
+        validTo: '2028-01-11T00:00:00Z',
+      },
+      offers: {
+        sampleA: {
+          status: 'AVAILABLE',
+          currency: 'IRR',
+          premiumMinor: '500000',
+          deductibleMinor: '0',
+        },
+        sampleB: { status: 'UNAVAILABLE' },
+      },
+    };
+
+    it.each(['', 'invalid', '{"provinceId":"test","modules":["parts"]}'])(
+      'skips requests without an explicit opt-in (%s)',
+      async (profile) => {
+        process.env.RASTA_PROVINCE_PROFILE = profile;
+        const { impl, urls } = answering(comparison);
+        expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toBeUndefined();
+        expect(urls).toEqual([]);
+      },
+    );
+
+    it('reads only the asset comparison through the session gateway', async () => {
+      const { impl, urls } = answering(comparison);
+      expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
+        kind: 'OK',
+        data: comparison,
+      });
+      expect(urls).toEqual([`http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes`]);
+    });
+
+    it.each([{ source: 'LIVE' }, { policyNumber: 'private' }])(
+      'refuses a response outside the fixture contract',
+      async (extra) => {
+        const { impl } = answering({ ...comparison, ...extra });
+        expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
+          kind: 'MALFORMED',
+        });
+      },
+    );
+
+    it('preserves the service refusal', async () => {
+      const { impl } = answering({}, 403);
+      expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
+        kind: 'FORBIDDEN',
+      });
+    });
+  });
 
   const POLICY = {
     id: 'INS_1',

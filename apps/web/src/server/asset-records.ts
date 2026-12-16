@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import { legacyParse } from '@rasta/contracts';
+import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
+import {
+  insuranceComparisonSchema,
+  type InsuranceComparison,
+} from '@rasta/contracts/dist/common/insurance-quotes';
 
 import {
   POLICY_COVERAGES,
@@ -172,6 +177,19 @@ const inspectionSchema = z.object({
 });
 
 export type InspectionSummary = z.infer<typeof inspectionSchema>;
+
+export async function fetchInsuranceQuotes(
+  session: WebSession,
+  assetId: string,
+): Promise<ReadResult<InsuranceComparison> | undefined> {
+  const profile = parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE);
+  if (!profile?.modules.includes('insurance')) return undefined;
+  return readFromGateway(
+    session,
+    `/v1/assets/${encodeURIComponent(assetId)}/insurance-quotes`,
+    insuranceComparisonSchema,
+  );
+}
 
 export function fetchInsurancePolicies(
   session: WebSession,

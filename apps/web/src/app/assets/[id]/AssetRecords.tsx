@@ -1,3 +1,4 @@
+import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
 import type { ReactNode } from 'react';
 
 import {
@@ -38,6 +39,7 @@ import { ownValue } from '@/lib/own-key';
  */
 
 export interface AssetRecordsProps {
+  readonly quotes?: ReadResult<InsuranceComparison> | undefined;
   readonly policies: ReadResult<InsurancePolicySummary[]>;
   readonly inspections: ReadResult<InspectionSummary[]>;
   /** The server's clock when the page was drawn. */
@@ -226,8 +228,43 @@ function InspectionList({
   );
 }
 
+const samples = { sampleA: 'بیمه‌گر نمونهٔ الف', sampleB: 'بیمه‌گر نمونهٔ ب' } as const;
+
+function InsuranceQuotes({ data }: { data: InsuranceComparison }) {
+  return (
+    <div dir="rtl" className="flex flex-col gap-3">
+      <dl className="grid gap-3 sm:grid-cols-2">
+        <Pair term="پوشش">{policyCoverageLabel(data.window.coverage)}</Pair>
+        <Pair term="دورهٔ پوشش">
+          {formatJalaliDateLong(data.window.validFrom)} تا{' '}
+          {formatJalaliDateLong(data.window.validTo)}
+        </Pair>
+      </dl>
+      <ul className="grid gap-3 sm:grid-cols-2">
+        {(['sampleA', 'sampleB'] as const).map((id) => {
+          const offer = data.offers[id];
+          return (
+            <li key={id} className="flex flex-col gap-3 rounded-lg border border-border p-4">
+              <h3 className="font-medium text-content">{samples[id]}</h3>
+              {offer.status === 'AVAILABLE' ? (
+                <dl className="grid gap-3">
+                  <Pair term="حق بیمه">{formatMoney(offer.premiumMinor)}</Pair>
+                  <Pair term="فرانشیز">{formatMoney(offer.deductibleMinor)}</Pair>
+                </dl>
+              ) : (
+                <p className="text-sm text-content-muted">پیشنهاد در دسترس نیست.</p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 export function AssetRecords({
   policies,
+  quotes,
   inspections,
   now,
   policyForm,
@@ -247,6 +284,20 @@ export function AssetRecords({
         )}
         {policyForm}
       </Section>
+
+      {quotes && quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND' ? (
+        <Section
+          headingId="insurance-quotes"
+          title="مقایسهٔ آزمایشی بیمه"
+          description="همهٔ نام‌ها و مبالغ نمونه‌اند. استعلام واقعی، صدور، تمدید و پرداخت انجام نمی‌شود."
+        >
+          {quotes.kind === 'OK' && Date.parse(quotes.data.window.validFrom) > now.getTime() ? (
+            <InsuranceQuotes data={quotes.data} />
+          ) : (
+            <Alert tone="info">مقایسهٔ بیمه در دسترس نیست.</Alert>
+          )}
+        </Section>
+      ) : null}
 
       <Section
         headingId="inspections"

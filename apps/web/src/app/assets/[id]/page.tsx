@@ -7,6 +7,7 @@ import {
   canRecordAssetCompliance,
   fetchInspections,
   fetchInsurancePolicies,
+  fetchInsuranceQuotes,
   sealAssetRecordBaseline,
 } from '@/server/asset-records';
 import { RECORD_NOTICES } from '@/lib/asset-record-fields';
@@ -49,10 +50,7 @@ import { AttachDocumentForm } from './AssetDocumentForm';
 import { AssetAvailability } from './AssetAvailability';
 import { DeclareAvailabilityForm, RevokeAvailabilityForm } from './AvailabilityForms';
 import { ownValue } from '@/lib/own-key';
-import {
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -184,6 +182,8 @@ export default async function AssetDossierPage({
     result.kind === 'OK' &&
     result.data.asset.status !== 'DECOMMISSIONED';
 
+  const quotes = recordForms ? await fetchInsuranceQuotes(session, id) : undefined;
+
   // The attach form: a role asset-service admits for the POST, on a machine that
   // is still a live record. UX as everywhere — the service decides again.
   const documentForm =
@@ -208,7 +208,10 @@ export default async function AssetDossierPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/assets" />}
     >
@@ -237,6 +240,7 @@ export default async function AssetDossierPage({
         records={
           <AssetRecords
             policies={policies}
+            quotes={quotes}
             inspections={inspections}
             now={now}
             policyForm={
