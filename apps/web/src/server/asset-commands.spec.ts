@@ -20,6 +20,7 @@ import {
 import { EMPTY_REGISTER_ASSET_FORM, EMPTY_UPDATE_ASSET_FORM } from '@/lib/asset-form-fields';
 import { GENERIC_REFUSAL_MESSAGE } from './write';
 import type { WebSession } from './session';
+import { NoActingOrganization, UnresolvedSessionOrganization } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
 /**
@@ -553,6 +554,69 @@ describe('writing', () => {
     ...UPDATE,
     serialNumber: 'SN-PRIVATE',
   };
+
+  describe.each([
+    {
+      method: 'POST',
+      status: 201,
+      reply: REGISTERED,
+      send: (session: WebSession, impl: typeof fetch) =>
+        registerAsset(session, REGISTER, 'sub_sample_register', impl),
+    },
+    {
+      method: 'PATCH',
+      status: 200,
+      reply: EDITED,
+      send: (session: WebSession, impl: typeof fetch) =>
+        updateAsset(session, EDITED.id, UPDATE, 4, 'sub_sample_edit', impl),
+    },
+  ])('$method organization binding', ({ status, reply, send }) => {
+    const memberships = ['ORG_1', 'ORG_2'];
+    const switched = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG_2', [], {
+        org_ids: memberships,
+        org_roles: ['ORG_1:FLEET_MANAGER', 'ORG_2:FLEET_MANAGER'],
+      }),
+    };
+
+    it.each([
+      ['membership', actingAccessToken('ORG_2', ['FLEET_MANAGER'])],
+      ['last role', actingAccessToken('ORG_2', ['FLEET_MANAGER'], { org_ids: memberships })],
+    ])('sends nothing when the pin loses its %s', async (_reason, accessToken) => {
+      const { calls, impl } = recording(status, reply);
+      await expect(send({ ...SESSION, accessToken }, impl)).rejects.toThrow(
+        UnresolvedSessionOrganization,
+      );
+      expect(calls).toHaveLength(0);
+    });
+
+    it('never borrows the active organization for an unpinned session', async () => {
+      const { calls, impl } = recording(status, reply);
+      await expect(send({ ...switched, organizationId: null }, impl)).rejects.toThrow(
+        NoActingOrganization,
+      );
+      expect(calls).toHaveLength(0);
+    });
+
+    it('confirms only the pinned organization after an account switch elsewhere', async () => {
+      const pinned = recording(status, reply);
+      const foreign = recording(status, { ...reply, organizationId: 'ORG_2' });
+      expect(await send(switched, pinned.impl)).toEqual({
+        kind: 'CREATED',
+        data: { id: reply.id },
+        correlationId: expect.any(String),
+      });
+      expect(await send(switched, foreign.impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+      for (const { calls } of [pinned, foreign]) {
+        expect(calls).toHaveLength(1);
+        expect(calls[0].headers['x-organization-id']).toBe('ORG_1');
+      }
+    });
+  });
 
   it('registers with a POST, the submission id in the Idempotency-Key header, and keeps only the id', async () => {
     const { impl, calls } = recording(201, { ...REGISTERED, extra: 1 });

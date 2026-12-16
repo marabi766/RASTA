@@ -22,6 +22,7 @@ import { BIDI_CONTROL } from './drivers';
 import { signPayload, verifyPayload } from './signed-payload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import type { WebSession } from './session';
+import { actingOrganizationId } from './session-organization';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
 
@@ -288,7 +289,7 @@ export const REGISTER_ASSET_FIELD_MAPPING: FieldMapping<RegisterAssetField> = {
 };
 
 function registrationConfirmation(
-  organizationId: WebSession['organizationId'],
+  organizationId: string | null,
   request: RegisterAssetRequest,
 ): z.ZodType<WrittenAsset> {
   if (!organizationId) return z.never();
@@ -315,7 +316,7 @@ function registrationConfirmation(
     .transform(({ id }) => ({ id }));
 }
 
-export function registerAsset(
+export async function registerAsset(
   session: WebSession,
   request: RegisterAssetRequest,
   submissionId: string,
@@ -325,7 +326,7 @@ export function registerAsset(
     path: '/v1/assets',
     body: request,
     submissionId,
-    schema: registrationConfirmation(session.organizationId, request),
+    schema: registrationConfirmation(actingOrganizationId(session), request),
     mapping: REGISTER_ASSET_FIELD_MAPPING,
     fetchImpl,
   });
@@ -478,7 +479,7 @@ function updateConfirmation(
     .transform(({ id }) => ({ id }));
 }
 
-export function updateAsset(
+export async function updateAsset(
   session: WebSession,
   assetId: string,
   request: UpdateAssetRequest,
@@ -496,7 +497,7 @@ export function updateAsset(
     // restore what somebody else changed.
     body: { ...request, expectedVersion },
     submissionId,
-    schema: updateConfirmation(assetId, session.organizationId, request, expectedVersion),
+    schema: updateConfirmation(assetId, actingOrganizationId(session), request, expectedVersion),
     mapping: UPDATE_ASSET_FIELD_MAPPING,
     fetchImpl,
   });
