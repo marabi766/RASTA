@@ -15,6 +15,8 @@ import {
   type CommissionSubject,
 } from './rule-engine';
 import { ECONOMIC_EVENTS } from '../events/events';
+import type { IdempotentAnswer } from '../shared/idempotency';
+import { toCommissionRuleView } from '../shared/views';
 import { formatMinor, parseMinor } from '../shared/money';
 import { nextValidTo } from '../shared/rule-validity';
 import { after, resolveCursor } from '../shared/cursor';
@@ -25,7 +27,18 @@ import { visibleHistoryDimensions } from '../config/province-profile';
 import { historyLineScope, transactionHistoryScope } from '../shared/history';
 import { ENV } from '../tokens';
 import type { BusinessLine, Prisma, TransactionType } from '../generated/prisma';
-import type { CreateCommissionRuleDto, UpdateCommissionRuleDto } from './dto';
+import type {
+  CommissionRuleView as RuleResponse,
+  CreateCommissionRuleDto,
+  UpdateCommissionRuleDto,
+} from './dto';
+
+// The actor is bound to the receipt digest, never exposed in the HTTP response.
+// updatedBy on the live rule can already belong to a later change.
+export interface CommissionRuleReceipt {
+  actor: string;
+  rule: RuleResponse;
+}
 
 /**
  * Commission: the rules, and what they produced (docs/10 § 10.7, ADR-023).
@@ -368,7 +381,10 @@ export class CommissionService {
    * (`ex_commission_rule_*_no_overlap`), and two concurrent creates cannot
    * both pass; the loser is a 409.
    */
-  async createRule(dto: CreateCommissionRuleDto): Promise<CommissionRuleRow> {
+  async createRule(
+    dto: CreateCommissionRuleDto,
+    answer?: IdempotentAnswer<CommissionRuleReceipt>,
+  ): Promise<CommissionRuleRow> {
     const scope = {
       organizationId: dto.organizationId ?? null,
       businessLine: dto.businessLine,
@@ -416,6 +432,7 @@ export class CommissionService {
           () => tx.commissionRule.create({ data }),
         );
         await this.recordRuleChange(tx, { rule: created, before: null, actor });
+        await answer?.respond(tx, { actor, rule: toCommissionRuleView(created) });
         return created;
       })
       .catch(overlapAsConflict);
@@ -451,7 +468,11 @@ export class CommissionService {
    * change was actually applied to; and under the scope lock, so no pricing
    * reads the scope between this change and its commit (R2).
    */
-  async updateRule(id: string, dto: UpdateCommissionRuleDto): Promise<CommissionRuleRow> {
+  async updateRule(
+    id: string,
+    dto: UpdateCommissionRuleDto,
+    answer?: IdempotentAnswer<CommissionRuleReceipt>,
+  ): Promise<CommissionRuleRow> {
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma
@@ -489,6 +510,7 @@ export class CommissionService {
         );
 
         await this.recordRuleChange(tx, { rule: updated, before: existing, actor });
+        await answer?.respond(tx, { actor, rule: toCommissionRuleView(updated) });
         return updated;
       })
       .catch(overlapAsConflict);
@@ -520,6 +542,48 @@ export class CommissionService {
         after: commissionRuleTerms(input.rule),
       },
     });
+  }
+
+  /** Recheck the immutable scope, never reapply effective-date logic to a retry. */
+  async authorizeRuleReplay(
+    target: CreateCommissionRuleDto | string,
+    receipt: CommissionRuleReceipt | undefined,
+  ): Promise<string> {
+    const rule = receipt?.rule;
+    if (
+      typeof receipt?.actor !== 'string' ||
+      !receipt.actor ||
+      typeof rule?.id !== 'string' ||
+      !rule.id ||
+      (rule.organizationId !== null && typeof rule.organizationId !== 'string')
+    ) {
+      throw RastaError.internal('Missing commission rule receipt');
+    }
+    const matchesTarget =
+      typeof target === 'string'
+        ? target === rule.id
+        : (target.organizationId ?? null) === rule.organizationId &&
+          target.businessLine === rule.businessLine &&
+          (target.transactionType ?? null) === rule.transactionType;
+    if (!matchesTarget) {
+      throw RastaError.internal('Inconsistent commission rule target');
+    }
+    const scope = await runUnscoped('SYSTEM_ADMIN manages platform and organization rules', () =>
+      this.prisma.client.commissionRule.findUnique({
+        where: { id: rule.id, organizationId: rule.organizationId },
+        select: { organizationId: true, businessLine: true, transactionType: true },
+      }),
+    );
+    if (
+      !scope ||
+      scope.organizationId !== rule.organizationId ||
+      scope.businessLine !== rule.businessLine ||
+      scope.transactionType !== rule.transactionType
+    ) {
+      throw RastaError.forbidden('Commission rule scope unavailable');
+    }
+    this.assertRuleEnabled(scope);
+    return receipt.actor;
   }
 
   private enabledRuleScopes(): { lines: BusinessLine[]; types: TransactionType[] } {

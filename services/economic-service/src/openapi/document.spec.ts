@@ -153,23 +153,23 @@ describe('enrichOpenApiDocument', () => {
     },
   );
 
-  it('publishes reward rule creation as idempotent, with its key’s errors (economic audit F1)', () => {
-    // The service requires the key itself: the gateway's `rewards` prefix
-    // does not (api-gateway routes.ts), so it is this document that tells a
-    // client a retry is safe only with one.
+  it.each([
+    ['/v1/rewards/rules', 'post', '201'],
+    ['/v1/commissions/rules', 'post', '201'],
+    ['/v1/commissions/rules/{id}', 'patch', '200'],
+  ] as const)('publishes idempotency headers and errors for %s %s', (path, method, status) => {
     const document = emptyDocument();
-    document.paths = { '/v1/rewards/rules': { post: nest('201') } } as never;
+    document.paths = { [path]: { [method]: nest(status) } } as never;
 
     const enriched = enrichOpenApiDocument(document);
-    const create = (enriched.paths['/v1/rewards/rules'] as Record<string, never>)
-      .post as unknown as {
+    const create = (enriched.paths[path] as Record<string, never>)[method] as unknown as {
       parameters: { name: string; in: string; required: boolean }[];
       responses: Record<string, { description?: string; headers?: Record<string, unknown> }>;
     };
     const key = create.parameters.find((parameter) => parameter.name === 'Idempotency-Key');
     expect(key).toMatchObject({ in: 'header', required: true });
     expect(Object.keys(create.responses).sort()).toEqual(
-      ['201', '400', '401', '403', '404', '409', '422', '500'].sort(),
+      [status, '400', '401', '403', '404', '409', '422', '500'].sort(),
     );
     expect(create.responses['400']?.description).toContain('Idempotency-Key');
     expect(create.responses['409']?.description).toContain('idempotency key reused');

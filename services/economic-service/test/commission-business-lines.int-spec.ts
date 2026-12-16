@@ -1,3 +1,4 @@
+import { ulid } from 'ulid';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { BUSINESS_LINES, type BusinessLine } from '@rasta/contracts';
@@ -79,6 +80,7 @@ describe('commission by business line (ADR-045)', () => {
     for (const line of BUSINESS_LINES) {
       const created = await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', asSystem())
         .send({
           organizationId: payee,
@@ -344,6 +346,7 @@ describe('commission by business line (ADR-045)', () => {
     // D-057) — and the close is recorded with the line it lacks.
     await request(http)
       .patch(`/v1/commissions/rules/${legacy.id}`)
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({ status: 'INACTIVE' })
       .expect(200);
@@ -373,6 +376,7 @@ describe('commission by business line (ADR-045)', () => {
       ]) {
         const refused = await request(http)
           .post('/v1/commissions/rules')
+          .set('Idempotency-Key', ulid())
           .set('authorization', asSystem())
           .send(body)
           .expect(400);
@@ -400,16 +404,19 @@ describe('commission by business line (ADR-045)', () => {
     it('lets no organization administrator write or close a rule, its own included', async () => {
       await request(http)
         .post('/v1/commissions/rules')
+        .set('Idempotency-Key', ulid())
         .set('authorization', as(payee))
         .send({ organizationId: payee, businessLine: 'PARTS', rateBasisPoints: 1 })
         .expect(403);
       await request(http)
         .patch(`/v1/commissions/rules/${ruleOf.PARTS}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', as(payee))
         .send({ status: 'INACTIVE' })
         .expect(403);
       await request(http)
         .patch(`/v1/commissions/rules/${ruleOf.PARTS}`)
+        .set('Idempotency-Key', ulid())
         .set('authorization', as(stranger))
         .send({ status: 'INACTIVE' })
         .expect(403);
@@ -570,6 +577,7 @@ describe('commission by business line (ADR-045)', () => {
       for (const line of ['PARTS', 'INSURANCE'] as const) {
         await request(http)
           .post('/v1/commissions/rules')
+          .set('Idempotency-Key', ulid())
           .set('authorization', asSystem())
           .send({ organizationId: pager, businessLine: line, rateBasisPoints: RATE[line] })
           .expect(201);

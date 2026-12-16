@@ -149,6 +149,8 @@ const QUERY_SCHEMAS: Record<string, JsonSchema> = {
  * others would make the gateway's rule wrong rather than coarse.
  */
 const IDEMPOTENT_ROUTES = new Set([
+  'POST /v1/commissions/rules',
+  'PATCH /v1/commissions/rules/{id}',
   'POST /v1/wallets/{id}/top-up',
   'POST /v1/transactions',
   'POST /v1/transactions/{id}/authorise-settlement',

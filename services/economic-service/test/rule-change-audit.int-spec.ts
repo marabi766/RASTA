@@ -59,9 +59,49 @@ describe('rule change audit records', () => {
     await harness.close();
   });
 
+  it('commits one audit event per command across concurrent creates and delayed withdrawals', async () => {
+    const auth = asSystem();
+    const key = ulid();
+    const tomorrow = new Date(Date.now() + 86_400_000).toISOString();
+    const create = () =>
+      request(http)
+        .post('/v1/commissions/rules')
+        .set('authorization', auth)
+        .set('Idempotency-Key', key)
+        .send({
+          organizationId: org,
+          businessLine: 'PARTS',
+          rateBasisPoints: 125,
+          validFrom: tomorrow,
+        });
+    const pair = await Promise.all([create(), create()]);
+    const { body } = await create().expect(201);
+    expect(pair.some((response) => response.status === 201)).toBe(true);
+    for (const response of pair) {
+      if (response.status === 409) expect(response.headers['retry-after']).toBeDefined();
+      else {
+        expect(response.status).toBe(201);
+        expect(response.body).toEqual(body);
+      }
+    }
+    const edit = (command: string, status: string) =>
+      request(http)
+        .patch(`/v1/commissions/rules/${body.id}`)
+        .set('authorization', auth)
+        .set('Idempotency-Key', command)
+        .send({ status });
+    const first = await edit(key, 'INACTIVE').expect(200);
+    await edit(ulid(), 'ACTIVE').expect(200);
+    await edit(key, 'INACTIVE').expect(200, first.body);
+    await edit(key, 'ACTIVE').expect(409);
+    const changes = await recordsFor('COMMISSION_RULE_CHANGED', body.id);
+    expect(changes.map((r) => r.after.status)).toEqual(['ACTIVE', 'INACTIVE', 'ACTIVE']);
+  });
+
   it('records a commission rule’s creation, its close, and not a refused reprice', async () => {
     const created = await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({ organizationId: org, businessLine: 'LOGISTICS', rateBasisPoints: 120 })
       .expect(201);
@@ -85,6 +125,7 @@ describe('rule change audit records', () => {
 
     await request(http)
       .patch(`/v1/commissions/rules/${ruleId}`)
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({ rateBasisPoints: 300 })
       .expect(400);
@@ -93,6 +134,7 @@ describe('rule change audit records', () => {
     const inAnHour = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     await request(http)
       .patch(`/v1/commissions/rules/${ruleId}`)
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({ validTo: inAnHour, label: 'بسته — جایگزین دارد' })
       .expect(200);
@@ -110,6 +152,7 @@ describe('rule change audit records', () => {
     // (docs/23 D-057) — the terms audit-service keeps (F5).
     await request(http)
       .patch(`/v1/commissions/rules/${ruleId}`)
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({ status: 'INACTIVE' })
       .expect(200);
@@ -128,6 +171,7 @@ describe('rule change audit records', () => {
     const start = Date.now() + (365 + Math.floor(Math.random() * 100_000)) * 86_400_000;
     const created = await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({
         businessLine: 'PROCUREMENT',

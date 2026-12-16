@@ -56,12 +56,17 @@ describe('commission pricing integrity (docs/23 D-057)', () => {
   const farFuture = () => Date.now() + (3650 + Math.floor(Math.random() * 300_000)) * 24 * HOUR;
 
   function createRule(body: Record<string, unknown>) {
-    return request(http).post('/v1/commissions/rules').set('authorization', asSystem()).send(body);
+    return request(http)
+      .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
+      .set('authorization', asSystem())
+      .send(body);
   }
 
   function patchRule(ruleId: string, body: Record<string, unknown>) {
     return request(http)
       .patch(`/v1/commissions/rules/${ruleId}`)
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send(body);
   }
