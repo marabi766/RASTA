@@ -1,4 +1,4 @@
-import { redirect } from 'next/navigation';
+import { discoveryLogin, rfqSide, defaultView } from '@/server/rfq-navigation';
 import {
   AppShell,
   ButtonLink,
@@ -15,25 +15,30 @@ import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { fetchRfq } from '@/server/rfqs';
 import { pageContext, pageParams } from '@/server/page-context';
-import { actingScope } from '@/server/session-organization';
+import { actingScope, actingOrganizationId } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
 
 export const dynamic = 'force-dynamic';
-export default async function RfqPage({
-  params,
-  searchParams,
-}: {
+export default async function RfqPage(props: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
-  const { id } = await params;
+}): Promise<React.JSX.Element> {
+  const { id } = await props.params;
   const session = await currentSession();
-  if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/procurement/discovery/${id}`)}`);
+  if (!session) return discoveryLogin(props, id);
+  const { searchParams } = props;
   const query = await pageParams(session, searchParams);
-  const side = query.side === 'SUPPLIER' ? 'SUPPLIER' : 'BUYER';
-  const result = await fetchRfq(session, id, side);
+  const hint = rfqSide(query.side);
+  const result = await fetchRfq(session, id, hint);
+  // A bare link has no side. Only the authenticated detail endpoint verifies invitations.
+  const side =
+    result.kind === 'OK'
+      ? result.data.organizationId === actingOrganizationId(session)
+        ? 'BUYER'
+        : 'SUPPLIER'
+      : (hint ?? (defaultView(session) === 'supplier' ? 'SUPPLIER' : 'BUYER'));
   return (
     <AppShell
       key={actingScope(session)}

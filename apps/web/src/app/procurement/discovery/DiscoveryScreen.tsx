@@ -1,3 +1,5 @@
+import { ownText } from '@/lib/own-key';
+import type { DiscoveryView as View } from '@/server/rfq-navigation';
 import Link from 'next/link';
 import {
   ButtonLink,
@@ -15,7 +17,6 @@ import type { ReadResult } from '@/server/assets';
 import type { AggregationDiscoveryPage } from '@/server/aggregations';
 import type { RfqDiscoveryPage } from '@/server/rfqs';
 
-export type View = 'aggregations' | 'buyer' | 'supplier';
 export function discoveryHref(context: string, view: View, cursor?: string): string {
   return contextHref(context, '/procurement/discovery', { view, cursor });
 }
@@ -28,7 +29,7 @@ const rfqLabels: Record<string, string> = {
   AWARDED: 'تعیین برنده‌شده',
 };
 export function rfqLabel(status: string): string {
-  return rfqLabels[status] ?? status;
+  return ownText(rfqLabels, status) ?? 'وضعیت نامشخص';
 }
 export function DiscoveryScreen({
   view,

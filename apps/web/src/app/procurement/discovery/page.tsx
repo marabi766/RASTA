@@ -1,4 +1,9 @@
-import { redirect } from 'next/navigation';
+import {
+  discoveryLogin,
+  discoveryView,
+  discoveryCursor,
+  defaultView,
+} from '@/server/rfq-navigation';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchAggregations } from '@/server/aggregations';
@@ -7,21 +12,18 @@ import { pageContext, pageParams } from '@/server/page-context';
 import { actingScope } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
-import { DiscoveryScreen, type View } from './DiscoveryScreen';
+import { DiscoveryScreen } from './DiscoveryScreen';
 
 export const dynamic = 'force-dynamic';
-export default async function DiscoveryPage({
-  searchParams,
-}: {
+export default async function DiscoveryPage(props: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<React.JSX.Element> {
   const session = await currentSession();
-  if (!session) redirect('/login?returnTo=/procurement/discovery');
+  if (!session) return discoveryLogin(props);
+  const { searchParams } = props;
   const params = await pageParams(session, searchParams);
-  const view: View =
-    params.view === 'buyer' || params.view === 'supplier' ? params.view : 'aggregations';
-  const cursor =
-    typeof params.cursor === 'string' && params.cursor.trim() ? params.cursor : undefined;
+  const view = discoveryView(params.view) ?? defaultView(session);
+  const cursor = discoveryCursor(params.cursor);
   const result =
     view === 'aggregations'
       ? await fetchAggregations(session, cursor)

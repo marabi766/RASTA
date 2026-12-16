@@ -1,0 +1,57 @@
+import { redirect } from 'next/navigation';
+import { cursorPaginationSchema } from '@rasta/contracts';
+import { contextHref } from '@/lib/page-context';
+import { canUseDemands } from './demand-commands';
+import { webServerEnv } from './env';
+import type { PageParams } from './page-context';
+import type { RfqSide } from './rfqs';
+import type { WebSession } from './session';
+import { sessionRoles } from './session-organization';
+
+export type DiscoveryView = 'buyer' | 'supplier' | 'aggregations';
+
+export function defaultView(session: WebSession): DiscoveryView {
+  const roles = sessionRoles(session);
+  if (canUseDemands(roles, webServerEnv())) return 'aggregations';
+  // A landing preference only. The service decides the configured grants and invitations.
+  return roles?.includes('SUPPLIER') ? 'supplier' : 'buyer';
+}
+
+export function discoveryView(value: unknown): DiscoveryView | undefined {
+  return value === 'buyer' || value === 'supplier' || value === 'aggregations' ? value : undefined;
+}
+
+export function rfqSide(value: unknown): RfqSide | undefined {
+  return value === 'BUYER' || value === 'SUPPLIER' ? value : undefined;
+}
+
+export function discoveryCursor(value: unknown): string | undefined {
+  const parsed = cursorPaginationSchema.shape.cursor.safeParse(value);
+  return parsed.success && parsed.data?.trim() ? parsed.data : undefined;
+}
+
+// Anonymous requests have no session to validate the tag against. Carry only the
+// existing tag and navigation fields. After login pageParams verifies the tag
+// against the new pin before any query field can influence a read.
+const CONTEXT_TAG = /^[A-Za-z0-9_-]{16}$/u;
+export async function discoveryLogin(
+  props: { searchParams: Promise<PageParams> },
+  id?: string,
+): Promise<never> {
+  const query = await props.searchParams;
+  const path =
+    id === undefined
+      ? '/procurement/discovery'
+      : `/procurement/discovery/${encodeURIComponent(id)}`;
+  const target =
+    typeof query.ctx === 'string' && CONTEXT_TAG.test(query.ctx)
+      ? contextHref(
+          query.ctx,
+          path,
+          id === undefined
+            ? { view: discoveryView(query.view), cursor: discoveryCursor(query.cursor) }
+            : { side: rfqSide(query.side) },
+        )
+      : path;
+  redirect(`/login?returnTo=${encodeURIComponent(target)}`);
+}
