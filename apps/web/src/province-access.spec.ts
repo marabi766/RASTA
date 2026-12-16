@@ -54,6 +54,8 @@ it.each([
   ['procurement', '/procurement/demands', '/procurement/rfqs'],
   ['procurement', '/procurement/demands', '/procurement/aggregations/A1/rfq'],
   ['procurement', '/procurement/discovery', '/procurement/discovery/R1'],
+  ['procurement', '/procurement/discovery', '/procurement/discovery/R1?view=aggregations'],
+  ['procurement', '/procurement/discovery', '/procurement/%64iscovery/R1/'],
   ['procurement', '/procurement/discovery', '/procurement/discovery?view=buyer'],
   ['procurement', '/procurement/discovery', '/procurement/discovery?view=supplier'],
   ['procurement', '/procurement/discovery', '/procurement/discovery?view=all&view=%62uyer'],
@@ -92,6 +94,18 @@ it.each([
     }
   },
 );
+
+it('allows direct discovery views and details through middleware when RFQ is enabled', async () => {
+  restart('procurement', 'rfq');
+  const { middleware } = await import('./middleware');
+  const cookie = SESSION_COOKIE + '=' + sealSession(session, secret);
+  for (const suffix of ['', '?view=buyer', '?view=supplier', '/R1', '/R1.rsc?view=buyer']) {
+    const request = new NextRequest(origin + '/procurement/discovery' + suffix, {
+      headers: { cookie },
+    });
+    expect((await middleware(request)).headers.get('x-middleware-next')).toBe('1');
+  }
+});
 
 it.each([
   ['procurement', '/v1/rfqs', '/v1/aggregations/A1/rfq'],

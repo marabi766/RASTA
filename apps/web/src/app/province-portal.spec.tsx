@@ -156,8 +156,7 @@ function traverse(direction: 'back' | 'forward'): Promise<void> {
   });
 }
 
-it('drops stale links, counts, records, tabs and cursors when switching organizations', async () => {
-  process.env.WEB_PROJECT_READER_ROLES = 'SUPPLIER';
+function switchingSessions(): readonly [WebSession, WebSession] {
   const a = {
     ...session(['SUPPLIER']),
     accessToken: actingAccessToken('ORG-A', ['SUPPLIER'], {
@@ -165,7 +164,45 @@ it('drops stale links, counts, records, tabs and cursors when switching organiza
       org_roles: ['ORG-A:SUPPLIER', 'ORG-B:PROCUREMENT_USER'],
     }),
   };
-  const b = { ...a, organizationId: 'ORG-B' };
+  return [a, { ...a, organizationId: 'ORG-B' }];
+}
+
+it.each([false, true])(
+  'scopes discovery to the active organization with RFQ enabled=%s',
+  async (rfq) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample',
+      modules: rfq ? ['procurement', 'rfq'] : ['procurement'],
+    });
+    const { discoveryCapabilities } = await import('@/server/discovery-capabilities');
+    const { sessionAuthority } = await import('@/server/session-organization');
+    const grants = (actor: WebSession) => discoveryCapabilities(sessionAuthority(actor));
+    const [a, b] = switchingSessions();
+    expect(grants(a)).toEqual({
+      canReadDemands: false,
+      canReadBuyerRfqs: false,
+      canReadSupplierInvitations: rfq,
+    });
+    const { entries: invited } = await portal(a, rfq ? [supplier] : []);
+    expect(searchEntries(invited, 'دعوت تأمین‌کننده')).toHaveLength(rfq ? 1 : 0);
+    expect(grants(b)).toEqual({
+      canReadDemands: true,
+      canReadBuyerRfqs: rfq,
+      canReadSupplierInvitations: false,
+    });
+    const { entries: buying } = await portal(b, rfq ? [...grouped, buyer] : grouped);
+    expect(searchEntries(buying, 'دعوت تأمین‌کننده')).toHaveLength(0);
+    expect(grants({ ...b, organizationId: 'ORG-C' })).toEqual({
+      canReadDemands: false,
+      canReadBuyerRfqs: false,
+      canReadSupplierInvitations: false,
+    });
+  },
+);
+
+it('drops stale links, counts, records, tabs and cursors when switching organizations', async () => {
+  process.env.WEB_PROJECT_READER_ROLES = 'SUPPLIER';
+  const [a, b] = switchingSessions();
   const { entries: invited, home: first } = await portal(a, [...purchase, supplier]);
   const projectCount = '[aria-label="خلاصهٔ سازمان"] a[href="/projects"] bdi';
   expect(first.querySelector(projectCount)?.textContent).toBe('۱');

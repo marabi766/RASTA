@@ -2,12 +2,12 @@ import { portalNavFor, type PortalItem } from '@/app/nav';
 import { canReadSettlements } from '@/app/portal-nav';
 
 import { contextTagFor } from './context-tag';
+import { discoveryCapabilities } from './discovery-capabilities';
 import { webServerEnv, type WebServerEnv } from './env';
-import { canUseDemands } from './demand-commands';
 import { provincePageEnabled } from './province';
 import { canReadReturns } from './returns';
 import type { WebSession } from './session';
-import { sessionOrganization, sessionRoles } from './session-organization';
+import { sessionAuthority } from './session-organization';
 
 /**
  * Which navigation a signed-in person is shown.
@@ -195,7 +195,7 @@ export function canReadSuppliers(roles: readonly string[]): boolean {
 
 /**
  * The navigation for a person, from the roles their access token carries for
- * the organization the session is pinned to (`sessionRoles`): the set the backend services
+ * the organization the session is pinned to (`sessionAuthority`): the set the backend services
  * act on (`rolesForRequest`). Not `/v1/users/me`, whose membership rows run
  * ahead of the token until it is refreshed — a role removed there still works
  * and a role added is still refused, and a link drawn from the rows would
@@ -207,16 +207,14 @@ export function canReadSuppliers(roles: readonly string[]): boolean {
 export function portalNavForSession(
   session: Pick<WebSession, 'accessToken' | 'organizationId'>,
 ): readonly PortalItem[] {
-  const read = sessionRoles(session);
+  const authority = sessionAuthority(session);
+  const read = authority?.roles ?? null;
   const roles = read ?? [];
   const env = webServerEnv();
-  const canReadDemands = canUseDemands(read, env);
-  const organization = sessionOrganization(session);
-  const discovery =
-    process.env.WEB_HAS_DISCOVERY_PAGES === 'true' &&
-    !!organization &&
-    !roles.includes('AUDITOR') &&
-    !roles.includes('SYSTEM_ADMIN');
+  const discovery = discoveryCapabilities(authority);
+  const hasDiscovery =
+    discovery.canReadDemands || discovery.canReadBuyerRfqs || discovery.canReadSupplierInvitations;
+  const organization = authority?.organizationId;
   return portalNavFor({
     canReadProjects: canReadProjects(roles, env),
     canReadTenders: canReadTenders(roles, env),
@@ -225,17 +223,9 @@ export function portalNavForSession(
     canReadInventory: canReadInventory(roles, env),
     canReadSuppliers: canReadSuppliers(roles),
     canReadReturns: canReadReturns(read),
-    canReadDemands,
-    ...(discovery
-      ? {
-          discoveryContext: contextTagFor(env.WEB_SESSION_SECRET, organization),
-          canReadBuyerRfqs:
-            canReadDemands ||
-            roles.some((role) => env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES.includes(role)),
-          canReadSupplierInvitations: roles.some((role) =>
-            env.WEB_PROCUREMENT_SUPPLIER_ROLES.includes(role),
-          ),
-        }
+    ...discovery,
+    ...(process.env.WEB_HAS_DISCOVERY_PAGES === 'true' && organization && hasDiscovery
+      ? { discoveryContext: contextTagFor(env.WEB_SESSION_SECRET, organization) }
       : {}),
   }).filter((item) => provincePageEnabled(item.href));
 }

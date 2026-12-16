@@ -12,6 +12,13 @@ export function moduleEnabled(required: ProvinceModule | undefined): boolean {
   return required === undefined || provinceProfile().modules.includes(required);
 }
 
+/** Deployment gate only. A detail is always an RFQ, including links without a view. */
+export function provinceDiscoveryEnabled(
+  view: 'aggregations' | 'buyer' | 'supplier' | 'detail',
+): boolean {
+  return moduleEnabled(view === 'aggregations' ? 'procurement' : 'rfq');
+}
+
 export function provincePageEnabled(href: string): boolean {
   const queryAt = href.indexOf('?');
   const pathname = queryAt < 0 ? href : href.slice(0, queryAt);
@@ -31,10 +38,13 @@ export function provincePageEnabled(href: string): boolean {
       return moduleEnabled('parts');
     case 'procurement':
       if (section === 'discovery') {
+        if (detail) return provinceDiscoveryEnabled('detail');
         const views = new URLSearchParams(queryAt < 0 ? '' : href.slice(queryAt)).getAll('view');
-        if (detail || views.some((view) => ['buyer', 'supplier'].includes(view.trim().toLowerCase()))) {
-          return moduleEnabled('rfq');
+        for (const value of views) {
+          const view = value.trim().toLowerCase();
+          if (view === 'buyer' || view === 'supplier') return provinceDiscoveryEnabled(view);
         }
+        return provinceDiscoveryEnabled('aggregations');
       }
       return moduleEnabled(
         section === 'rfqs' || section === 'rfq' || operation === 'rfq' ? 'rfq' : 'procurement',
