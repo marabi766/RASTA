@@ -122,15 +122,46 @@ export function parseProvinceProfile(input: unknown): ProvinceProfile {
   return Object.freeze({ provinceId, modules: Object.freeze(modules) });
 }
 
+/**
+ * In valid JSON each object member has one colon outside strings. Compare the
+ * root count with the keys retained by JSON.parse, which collapses duplicates
+ * after decoding escapes. Nested objects have their own key scope.
+ */
+function hasDuplicateProfileFields(raw: string, input: unknown): boolean {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return false;
+
+  let depth = 0;
+  let fields = 0;
+  let inString = false;
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i];
+    if (inString && char === '\\') {
+      i++; // Skip the escaped character, including a quote or another backslash.
+    } else if (char === '"') {
+      inString = !inString;
+    } else if (!inString) {
+      if (char === '{') depth++;
+      if (char === '}') depth--;
+      if (depth === 1 && char === ':') fields++;
+    }
+  }
+  return fields !== Object.keys(input).length;
+}
+
 /** One explicit deployment selection, including in development. Never echo the JSON. */
 export function loadProvinceProfile(source: NodeJS.ProcessEnv = process.env): ProvinceProfile {
-  const raw = source.RASTA_PROVINCE_PROFILE;
+  const raw = source.RASTA_PROVINCE_PROFILE ?? '';
   let input: unknown;
   try {
-    input = JSON.parse(raw ?? '');
+    input = JSON.parse(raw);
   } catch {
     throw new EnvValidationError([
       { path: 'RASTA_PROVINCE_PROFILE', message: 'A JSON province profile is required' },
+    ]);
+  }
+  if (hasDuplicateProfileFields(raw, input)) {
+    throw new EnvValidationError([
+      { path: 'RASTA_PROVINCE_PROFILE', message: 'Duplicate province profile field' },
     ]);
   }
   return parseProvinceProfile(input);

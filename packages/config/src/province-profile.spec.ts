@@ -118,6 +118,38 @@ describe('deployment selection', () => {
   const purchasingModules = ['parts', 'procurement', 'rfq'];
 
   it.each([
+    '{"provinceId":"sample-a","modules":["parts"],"provinceId":"sample-b"}',
+    '{"provinceId":"sample-b","modules":["parts"],"provinceId":"sample-a"}',
+    '{"provinceId":"sample-a","province\\u0049d":"sample-b","modules":["parts"]}',
+    '{"\\u0070rovinceId":"sample-b","provinceId":"sample-a","modules":["parts"]}',
+    '{"modules":["parts"],"provinceId":"sample-a","modules":["procurement","rfq"]}',
+    '{"modules":["procurement","rfq"],"provinceId":"sample-a","modules":["parts"]}',
+    '{"provinceId":"sample-a","modules":["parts"],"mod\\u0075les":["procurement","rfq"]}',
+    '{"provinceId":"sample-a","\\u006dodules":["procurement","rfq"],"modules":["parts"]}',
+    '{"provinceId":"sample-a","modules":["parts"],"sample-key":{},"sample-key":true}',
+  ])('rejects duplicate top-level keys without disclosing keys or values (#%#)', (raw) => {
+    expect.assertions(3);
+    try {
+      loadProvinceProfile({ RASTA_PROVINCE_PROFILE: raw });
+    } catch (error) {
+      expect(error).toBeInstanceOf(EnvValidationError);
+      expect(error).toMatchObject({
+        issues: [{ path: 'RASTA_PROVINCE_PROFILE', message: 'Duplicate province profile field' }],
+      });
+      expect(String(error)).not.toMatch(/sample|parts|procurement|rfq/);
+    }
+  });
+
+  it('preserves key-like text, escaped quotes and backslashes in an opaque ID', () => {
+    const profile = {
+      provinceId: 'آزمایش-\\",{"modules":["parts"],"provinceId":"sample"}\\',
+      modules: purchasingModules,
+    };
+    const raw = JSON.stringify(profile, null, 2);
+    expect(loadProvinceProfile({ RASTA_PROVINCE_PROFILE: raw })).toStrictEqual(profile);
+  });
+
+  it.each([
     ['high', 'sample\uD800'],
     ['low', 'sample\uDC00'],
     ['embedded', 'sample\uDFFF-id'],
