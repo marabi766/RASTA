@@ -867,7 +867,7 @@ describe('confidential RFQ issuance from a buyer aggregation', () => {
     organizationId: rfq.organizationId,
     productId: rfq.productId,
     status: 'READY',
-    openedAt: rfq.issuedAt,
+    openedAt: '2026-12-16T07:00:00.000Z',
     closesAt: rfq.issuedAt,
     totalQuantity: rfq.totalQuantity,
     demandCount: 2,

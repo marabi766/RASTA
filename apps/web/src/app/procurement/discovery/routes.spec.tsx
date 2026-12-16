@@ -4,6 +4,7 @@ import SettingsPage from '../aggregation-settings/page';
 import { submitAggregationSetting } from '../aggregation-settings/setting-actions';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { mintAggregationCancel } from '@/server/aggregation-cancel';
+import { mintRfqIssue } from '@/server/rfq-issue';
 import type { AggregationRecord } from '@/server/demands';
 import { submitAggregationCancel } from './aggregations/[id]/cancel-actions';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -671,13 +672,7 @@ it('shows quantities, settings and the RFQ link only for the demand’s own prod
 });
 
 it('withholds the RFQ link for a different window of the same buyer', async () => {
-  answer({
-    ...windowRecord,
-    id: 'AGG-2',
-    status: 'RFQ_ISSUED',
-    rfqId: rfq.id,
-    closedAt: rfq.issuedAt,
-  });
+  answer({ ...issued, id: 'AGG-2' });
   const html = await aggregation();
   expect(html).toContain('پنجره تجمیع یافت نشد');
   expect(html).not.toMatch(/product-marker|RFQ-1|AGG-2/);
@@ -704,7 +699,7 @@ it.each([
   { status: 'RFQ_ISSUED', rfqId: null },
   { status: 'RFQ_ISSUED', rfqId: 'AGG-2' },
 ])('rejects inconsistent window links in list and detail for %j', async (fields) => {
-  const invalid = { ...windowRecord, ...fields };
+  const invalid = { ...(fields.status === 'OPEN' ? windowRecord : issued), ...fields };
   answer(invalid);
   const html = await aggregation();
   expect(html).toContain('پنجره تجمیع خوانده نشد');
@@ -801,8 +796,15 @@ it.each([
       status,
       closedAt: windowRecord.closesAt,
       totalQuantity: shortfallPolicy === 'EXTEND' ? 5 : 3,
-      setting: { ...windowRecord.setting, shortfallPolicy, settingVersion: null },
+      extensionCount: shortfallPolicy === 'EXTEND' ? 1 : 0,
+      setting: {
+        windowHours: shortfallPolicy === 'EXTEND' ? 24 : 48,
+        minQuantity: 5,
+        shortfallPolicy,
+        settingVersion: null,
+      },
       cancelledAt: status === 'CANCELLED' ? rfq.quotationClosingAt : null,
+      cancelReason: status === 'CANCELLED' ? 'synthetic-reason' : null,
     });
     const html = await aggregation();
     expect(html).toContain(label);
@@ -819,7 +821,8 @@ it('does not imply readiness for an empty window with zero threshold', async () 
     demandCount: 0,
     totalQuantity: 0,
     closedAt: windowRecord.closesAt,
-    setting: { ...windowRecord.setting, minQuantity: 0 },
+    extensionCount: 0,
+    setting: { ...windowRecord.setting, windowHours: 48, minQuantity: 0 },
   });
   const html = await aggregation();
   expect(html).toContain('منقضی‌شده');
@@ -951,9 +954,17 @@ describe('READY aggregation cancellation', () => {
   it.each([
     { demandCount: 0, totalQuantity: 0, setting: { ...ready.setting, minQuantity: 0 } },
     { totalQuantity: ready.setting.minQuantity - 1 },
+    { demandCount: 11, totalQuantity: 10 },
+    { openedAt: ready.closesAt, closesAt: ready.openedAt },
+    { closedAt: null },
+    { closedAt: ready.openedAt },
+    { cancelReason: reason },
   ])('withholds issuer actions for an invalid READY response %j', async (fields) => {
     process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
-    answer({ ...ready, ...fields });
+    const invalid = { ...ready, ...fields };
+    expect(mintRfqIssue(buyer, invalid)).toBeNull();
+    expect(mintAggregationCancel(buyer, invalid)).toBeNull();
+    answer(invalid);
     const html = await aggregation();
     expect(html).toContain('پنجره تجمیع خوانده نشد');
     expect(html).not.toMatch(/issue-rfq|cancel-aggregation|product-marker/);
@@ -1034,6 +1045,8 @@ describe('READY aggregation cancellation', () => {
     issued,
     { ...receipt, organizationId: 'ORG-B' },
     { ...receipt, version: ready.version },
+    { ...receipt, demandCount: 11, totalQuantity: 10 },
+    { ...receipt, cancelledAt: ready.openedAt },
     { ...receipt, cancelReason: 'other-reason' },
     { ...receipt, rfqId: rfq.id },
   ])('does not confirm inconsistent receipt %#', async (response) => {

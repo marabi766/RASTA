@@ -72,7 +72,7 @@ const windowRecord: AggregationRecord = {
   organizationId: demand.organizationId,
   productId: demand.productId,
   status: 'OPEN',
-  openedAt: new Date(now - 60000).toISOString(),
+  openedAt: new Date(now + 60000 - 24 * 60 * 60 * 1000).toISOString(),
   closesAt: new Date(now + 60000).toISOString(),
   totalQuantity: 29,
   demandCount: 2,

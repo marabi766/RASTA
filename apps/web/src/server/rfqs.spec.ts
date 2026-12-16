@@ -312,6 +312,7 @@ it.each([rfq.id, null])(
     const issued = {
       ...aggregation,
       status: 'RFQ_ISSUED',
+      closedAt: aggregation.closesAt,
       rfqId,
     };
     const projected = { rfqId: null, status: issued.status };
@@ -329,19 +330,48 @@ it.each([rfq.id, null])(
 );
 describe('aggregation readiness against the window snapshot', () => {
   const ready = { ...aggregation, status: 'READY', closedAt: aggregation.closesAt };
+  const empty = { demandCount: 0, totalQuantity: 0 };
+  const zero = { ...ready.setting, minQuantity: 0 };
+  const close = { ...ready.setting, shortfallPolicy: 'CLOSE' };
+  const refer = { ...ready.setting, shortfallPolicy: 'REFER' };
+  const extended = { ...aggregation, extensionCount: 2, closesAt: '2026-12-22T08:00:00Z' };
+  const cancelled = {
+    ...ready,
+    status: 'CANCELLED',
+    cancelledAt: ready.closedAt,
+    cancelReason: 'synthetic-reason',
+  };
 
   it.each([
-    { demandCount: 0, totalQuantity: 0, minQuantity: 0 },
-    { demandCount: 0, totalQuantity: 3, minQuantity: 3 },
-    { demandCount: 1, totalQuantity: 2, minQuantity: 3 },
-  ])('rejects the detail and entire mixed page for invalid READY %j', async (fields) => {
-    const invalid = {
-      ...ready,
-      id: 'AGG-2',
-      demandCount: fields.demandCount,
-      totalQuantity: fields.totalQuantity,
-      setting: { ...ready.setting, minQuantity: fields.minQuantity },
-    };
+    { ...empty, setting: zero },
+    { demandCount: 0 },
+    { totalQuantity: 2 },
+    { demandCount: 11, totalQuantity: 10 },
+    { ...aggregation, totalQuantity: 0 },
+    { ...aggregation, demandCount: 0 },
+    { openedAt: ready.closesAt },
+    { openedAt: ready.closesAt, closesAt: ready.openedAt },
+    { closedAt: null },
+    { closedAt: undefined },
+    { closedAt: '2026-12-20T11:29:59.999+03:30' },
+    { openedAt: '2026-12-19T08:00:00.0001Z', closesAt: '2026-12-20T08:00:00.0001Z' },
+    { status: 'OPEN' },
+    { extensionCount: 1 },
+    { ...extended, setting: close },
+    { ...extended, setting: zero },
+    { status: 'REFERRED', setting: close },
+    { status: 'REFERRED', setting: refer },
+    { status: 'REFERRED', setting: close, totalQuantity: 2 },
+    { status: 'REFERRED', setting: refer, ...empty },
+    { status: 'LAPSED', setting: close },
+    { status: 'LAPSED', setting: refer, totalQuantity: 2 },
+    { status: 'LAPSED', totalQuantity: 2 },
+    { status: 'RFQ_ISSUED', rfqId: rfq.id, totalQuantity: 2 },
+    { cancelledAt: ready.closedAt },
+    { ...cancelled, cancelledAt: ready.openedAt },
+    { ...cancelled, totalQuantity: 2 },
+  ])('rejects the detail and entire mixed page for inconsistent window %#', async (fields) => {
+    const invalid = { ...ready, ...fields, id: 'AGG-2' };
     const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
     reply(invalid);
     expect(await fetchAggregation(session, invalid.id)).toStrictEqual(malformed);
@@ -351,23 +381,41 @@ describe('aggregation readiness against the window snapshot', () => {
 
   it.each([
     ready,
-    { ...ready, setting: { ...ready.setting, minQuantity: 0 } },
-    { ...aggregation, demandCount: 0, totalQuantity: 0 },
+    { ...ready, demandCount: 3, setting: zero },
+    { ...ready, status: 'LAPSED', ...empty, setting: zero },
+    { ...ready, status: 'LAPSED', ...empty, setting: refer },
+    { ...ready, status: 'LAPSED', totalQuantity: 2, setting: close },
+    { ...ready, status: 'REFERRED', totalQuantity: 2, setting: refer },
+    { ...aggregation, ...empty },
     { ...aggregation, totalQuantity: 2 },
     aggregation,
+    extended,
+    { ...extended, ...empty, status: 'LAPSED', closedAt: extended.closesAt },
+    { ...extended, status: 'READY', closedAt: '2026-12-22T11:31:00+03:30' },
+    cancelled,
   ])('preserves $status with $totalQuantity units at minimum $setting.minQuantity', async (row) => {
     reply(row);
     expect(await fetchAggregation(session, row.id)).toEqual({ kind: 'OK', data: row });
     reply({ items: [row], nextCursor: null });
-    expect(await fetchAggregations(session)).toMatchObject({
+    const page = await fetchAggregations(session);
+    expect(page).toMatchObject({
       kind: 'OK',
       data: { items: [{ status: row.status, totalQuantity: row.totalQuantity }] },
     });
+    if (page.kind === 'OK') {
+      for (const field of ['cancelReason', 'cancelledAt', 'closedAt', 'version'])
+        expect(page.data.items[0]).not.toHaveProperty(field);
+    }
   });
 });
 it('rejects links on unissued windows even when RFQ is disabled', async () => {
   process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
-  const invalid = { ...aggregation, status: 'READY', rfqId: rfq.id };
+  const invalid = {
+    ...aggregation,
+    status: 'READY',
+    closedAt: aggregation.closesAt,
+    rfqId: rfq.id,
+  };
   reply({ items: [invalid], nextCursor: null });
   expect((await fetchAggregations(session)).kind).toBe('MALFORMED');
   reply(invalid);

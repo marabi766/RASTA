@@ -5,7 +5,7 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from './csrf';
 import { demandReasonSchema } from './demand-commands';
 import { demandReplayWindowSeconds } from './demand-replay';
-import { aggregationSchema, type AggregationRecord } from './demands';
+import { aggregationSchema, readyAggregationSchema, type AggregationRecord } from './demands';
 import { utcInstant } from './instant';
 import { canCancelAggregation } from './rfq-discovery-policy';
 import type { WebSession } from './session';
@@ -50,16 +50,13 @@ export function mintAggregationCancel(
   row: AggregationRecord,
   now = Date.now(),
 ): AggregationCancelFields | null {
-  const parsed = target.safeParse(row);
   if (
-    !parsed.success ||
     issuerOrganization(session) !== row.organizationId ||
-    row.status !== 'READY' ||
-    row.rfqId !== null ||
-    row.cancelledAt !== null ||
-    row.cancelReason !== null
+    !readyAggregationSchema.safeParse(row).success
   )
     return null;
+  const parsed = target.safeParse(row);
+  if (!parsed.success) return null;
 
   const ttl = demandReplayWindowSeconds();
   const baseline = signPayload(
@@ -120,7 +117,7 @@ export async function cancelAggregation(
     body,
     submissionId,
     replayDeadline,
-    schema: aggregationSchema.extend({
+    schema: aggregationSchema.safeExtend({
       id: z.literal(id),
       organizationId: z.literal(organizationId),
       productId: z.literal(productId),
@@ -128,7 +125,7 @@ export async function cancelAggregation(
       status: z.literal('CANCELLED'),
       cancelReason: z.literal(body.reason),
       closedAt: z.literal(closedAt),
-      cancelledAt: utcInstant.refine((at) => Date.parse(at) >= Date.parse(closedAt)),
+      cancelledAt: utcInstant,
       rfqId: z.null(),
     }),
     mapping: {

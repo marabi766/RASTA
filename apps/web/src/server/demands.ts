@@ -6,6 +6,7 @@ import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
 import { discoveryViews } from './rfq-capability';
+import { compareRfqInstants } from './rfq-instant';
 import { aggregationIdSchema, hasConsistentRfqLink, rfqIdSchema } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
@@ -56,7 +57,7 @@ const demandPageSchema = z.object({
   nextCursor: z.string().min(1).nullable(),
 });
 
-export const aggregationSchema = z.object({
+const aggregationFields = z.object({
   id: aggregationIdSchema,
   organizationId: z.string().min(1),
   productId: z.string(),
@@ -78,16 +79,49 @@ export const aggregationSchema = z.object({
   rfqId: rfqIdSchema.nullable(),
   version: z.number().int().min(1),
 });
-export type AggregationRecord = z.infer<typeof aggregationSchema>;
+export type AggregationRecord = z.infer<typeof aggregationFields>;
 
-/** ADR-070 § 2: even a zero threshold requires a live demand when the window closes. */
-export function hasConsistentReadiness(
-  row: Pick<AggregationRecord, 'status' | 'demandCount' | 'totalQuantity' | 'setting'>,
-): boolean {
-  return (
-    row.status !== 'READY' || (row.demandCount > 0 && row.totalQuantity >= row.setting.minQuantity)
-  );
+/** ADR-070 § 2: validate the service outcome against its original window snapshot. */
+function hasConsistentWindow(row: AggregationRecord): boolean {
+  const { demandCount, totalQuantity, extensionCount, setting, status, closedAt } = row;
+  const empty = demandCount === 0;
+  if (demandCount > totalQuantity || (empty && totalQuantity !== 0)) return false;
+
+  // Only a nonempty shortfall can extend, and each live demand contributes at least one.
+  const { minQuantity, shortfallPolicy, windowHours } = setting;
+  if (extensionCount > 0 && (shortfallPolicy !== 'EXTEND' || minQuantity <= 1)) return false;
+  const duration = windowHours * (extensionCount + 1);
+  if (compareRfqInstants(row.closesAt, row.openedAt, duration) !== 0) return false;
+  if (status !== 'CANCELLED' && (row.cancelledAt !== null || row.cancelReason !== null))
+    return false;
+  if (status === 'OPEN') return closedAt === null;
+  if (closedAt === null || compareRfqInstants(closedAt, row.closesAt) < 0) return false;
+
+  const reached = !empty && totalQuantity >= minQuantity;
+  switch (status) {
+    case 'LAPSED':
+      return empty || (!reached && shortfallPolicy === 'CLOSE');
+    case 'REFERRED':
+      return !empty && !reached && shortfallPolicy === 'REFER';
+    case 'CANCELLED':
+      return (
+        reached &&
+        !!row.cancelReason?.trim() &&
+        row.cancelledAt !== null &&
+        compareRfqInstants(row.cancelledAt, closedAt) >= 0
+      );
+    case 'READY':
+    case 'RFQ_ISSUED':
+      return reached;
+  }
 }
+
+export const aggregationSchema = aggregationFields.refine(hasConsistentWindow);
+export const readyAggregationSchema = aggregationSchema.safeExtend({
+  status: z.literal('READY'),
+  productId: z.string().min(1),
+  rfqId: z.null(),
+});
 
 export const DEMANDS_PER_PAGE = 20;
 
@@ -210,9 +244,7 @@ export async function fetchAggregation(
   const result = await readOwned(
     session,
     `/v1/aggregations/${encodeURIComponent(aggregationId)}`,
-    aggregationSchema
-      .refine(hasConsistentReadiness)
-      .refine((row) => hasConsistentRfqLink(row, canReadRfq)),
+    aggregationSchema.refine((row) => hasConsistentRfqLink(row, canReadRfq)),
     (data, organizationId) => data.id === aggregationId && data.organizationId === organizationId,
     'NOT_FOUND',
     views,

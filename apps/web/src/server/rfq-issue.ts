@@ -5,7 +5,7 @@ import { toLatinDigits } from '@/lib/format';
 import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
-import type { AggregationRecord } from './demands';
+import { readyAggregationSchema, type AggregationRecord } from './demands';
 import { pageHref } from './page-context';
 import { canIssueRfq, discoveryViews } from './rfq-capability';
 import { aggregationIdSchema } from './rfq-links';
@@ -57,14 +57,7 @@ export function mintRfqIssue(
   row: AggregationRecord,
   now = Date.now(),
 ): IssueFields | null {
-  if (
-    issuer(session) !== row.organizationId ||
-    row.status !== 'READY' ||
-    row.cancelledAt !== null ||
-    row.rfqId !== null ||
-    !row.productId ||
-    row.totalQuantity < 1
-  )
+  if (issuer(session) !== row.organizationId || !readyAggregationSchema.safeParse(row).success)
     return null;
   const ttl = demandReplayWindowSeconds();
   const baseline = signPayload(
