@@ -75,6 +75,7 @@ import { ENV, LOGGER, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from './tokens';
 import { AggregationRfqController, RfqController } from './rfq/rfq.controller';
 import { RfqRepository } from './rfq/rfq.repository';
 import { RfqClose } from './rfq/rfq-close';
+import { reviewedRfqRegistration, type RfqRegistration } from './province-rfq';
 import { RfqService } from './rfq/rfq.service';
 import { RfqCloseService } from './rfq/rfq-close.service';
 import { RfqCloseSweeper } from './rfq/rfq-close.sweeper';
@@ -120,13 +121,6 @@ const disabledQuotationService = Object.freeze({
   assertReplayVisible: denyDisabledRfq,
 } satisfies Pick<QuotationService, keyof QuotationService>);
 
-/** The opening controller and its membership dependency must be installed together. */
-export interface RfqOpeningRegistration {
-  readonly controller: Type;
-  readonly memberships: Provider;
-  readonly providers: readonly Provider[];
-}
-
 // Preserve the authenticated denial without constructing opening, identity or evidence clients.
 // ProvinceGuard rejects this route before dispatch. Fail closed even if invoked directly.
 @ApiExcludeController()
@@ -139,18 +133,44 @@ class DisabledRfqOpeningController {
   }
 }
 
+// Check the runtime bindings too. An incomplete import must fail before Nest builds providers.
+function completeRegistration(registration: RfqRegistration): boolean {
+  const bindings = [
+    registration.controller,
+    registration.buyerService,
+    registration.memberships,
+    registration.evidence,
+    registration.opening,
+    registration.evaluation,
+  ];
+  return (
+    bindings.every((binding) => typeof binding === 'function') &&
+    new Set(bindings).size === bindings.length
+  );
+}
+
 /** Project the validated startup environment once, before HTTP or workers can run. */
 class ProcurementSelection {
   readonly procurement: boolean;
   readonly rfq: boolean;
   readonly rfqControllers: ReadonlySet<Type>;
 
-  constructor({ profile }: ProcurementRuntimeEnv, opening?: RfqOpeningRegistration) {
+  readonly registration: RfqRegistration | undefined;
+
+  constructor({ profile }: ProcurementRuntimeEnv) {
     this.procurement = profile.modules.includes('procurement');
     this.rfq = profile.modules.includes('rfq');
     const controllers: Type[] = [AggregationRfqController, RfqController, QuotationController];
-    if (!this.rfq) controllers.push(DisabledRfqOpeningController);
-    else if (opening) controllers.push(opening.controller);
+    if (this.rfq) {
+      const registration = reviewedRfqRegistration();
+      if (!registration || !completeRegistration(registration)) {
+        throw new Error('Enabled RFQ requires the complete reviewed RFQ registration');
+      }
+      this.registration = registration;
+      controllers.push(registration.controller);
+    } else {
+      controllers.push(DisabledRfqOpeningController);
+    }
     this.rfqControllers = new Set(controllers);
   }
 }
@@ -521,18 +541,22 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     private readonly selection: ProcurementSelection,
   ) {}
 
-  static forRoot(env: ProcurementRuntimeEnv, opening?: RfqOpeningRegistration): DynamicModule {
+  static forRoot(env: ProcurementRuntimeEnv): DynamicModule {
     // Keep routes mounted for authenticated 403s. The same explicit list scopes ProvinceGuard.
-    const selection = new ProcurementSelection(env, opening);
+    const selection = new ProcurementSelection(env);
+    const { registration } = selection;
     // Both issuing an RFQ and sealing a quotation require live supplier standing (ADR-070).
-    const rfqProviders: Provider[] = selection.rfq
+    const rfqProviders: Provider[] = registration
       ? [
           SupplierStandingClient,
           { provide: SUPPLIER_STANDING, useExisting: SupplierStandingClient },
-          RfqService,
+          { provide: RfqService, useClass: registration.buyerService },
           QuotationRepository,
           QuotationService,
-          ...(opening ? [opening.memberships, ...opening.providers] : []),
+          registration.memberships,
+          registration.evidence,
+          registration.opening,
+          registration.evaluation,
         ]
       : [
           { provide: RfqService, useValue: disabledRfqService },

@@ -25,7 +25,7 @@ import {
 import request from 'supertest';
 import { actor, apiAuthOptions, apiEnvironment, buyer, client } from '../test/api-helpers';
 import { ProcurementAccess } from './access/access';
-import { AppModule, type RfqOpeningRegistration } from './app.module';
+import { AppModule } from './app.module';
 import { loadProcurementRuntimeEnv, SERVICE_NAME, type ProcurementRuntimeEnv } from './config/env';
 import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
 import { DemandRepository } from './demand/demand.repository';
@@ -35,6 +35,7 @@ import { rfqCloseDue, windowSweepDue } from './observability/metrics';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { PrismaService } from './prisma/prisma.service';
+import * as provincialRfq from './province-rfq';
 import { QuotationRepository } from './quotation/quotation.repository';
 import { QuotationService } from './quotation/quotation.service';
 import { criteriaDigest, rfqViewSchema, TOTAL_WEIGHT_BP, type Criterion } from './rfq/dto';
@@ -46,6 +47,12 @@ import { SupplierStandingClient } from './rfq/supplier-standing.client';
 import { DatabaseClock } from './shared/clock';
 import { IdempotencyStore } from './shared/idempotency';
 import { ENV, LOGGER, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from './tokens';
+
+// Copy the module exports so routing tests can replace the binding without a runtime injection hook.
+jest.mock('./province-rfq', () => ({
+  __esModule: true,
+  ...jest.requireActual<typeof import('./province-rfq')>('./province-rfq'),
+}));
 
 const now = new Date('2026-12-01T00:00:00Z');
 const upkeepIntervalMs = 30_000;
@@ -135,13 +142,13 @@ function liveMemberships(): { organizations: Set<string>; readonly reads: number
   };
 }
 
-function boot(...modules: ProvinceModule[]): ReturnType<typeof bootProfile> {
-  return bootProfile(modules);
+function bootWithRoutingProbes(...modules: ProvinceModule[]): ReturnType<typeof bootProfile> {
+  return bootProfile(modules, modules.includes('rfq') ? probeRegistration : undefined);
 }
 
 async function bootProfile(
   modules: readonly ProvinceModule[],
-  opening?: RfqOpeningRegistration,
+  registration?: provincialRfq.RfqRegistration,
   kek?: string,
 ) {
   const startup = loadProcurementRuntimeEnv({
@@ -202,6 +209,18 @@ async function bootProfile(
       if (tenant !== rfq.organizationId) throw new Error('Unexpected RFQ tenant');
       return status && status !== rfq.status ? [] : [rfq];
     }),
+    findRfq: jest.fn(async (id: string) =>
+      getOrganizationId() === buyerId && id === rfq.id ? rfq : null,
+    ),
+    buyerRecord: jest.fn(async (row: typeof rfq) => ({
+      rfq: row,
+      criteria: childrenOf([row], { ...scope, ...criterion, position: 1 }).get(row.id),
+      invitations: childrenOf([row], {
+        ...scope,
+        supplierOrganizationId: bidderId,
+        invitedAt: rfq.issuedAt,
+      }).get(row.id),
+    })),
     bidderIds: jest.fn(bidderIds),
     criteriaOf: jest.fn(async (rows: Page) =>
       childrenOf(rows, { ...scope, ...criterion, position: 1 }),
@@ -265,7 +284,10 @@ async function bootProfile(
   const pendingCount = jest.fn(async () => 0);
   const purgeExpired = jest.fn();
   const databaseStop = jest.fn();
-  const mod = await Test.createTestingModule({ imports: [AppModule.forRoot(startup, opening)] })
+  if (registration) {
+    jest.spyOn(provincialRfq, 'reviewedRfqRegistration').mockReturnValue(registration);
+  }
+  const mod = await Test.createTestingModule({ imports: [AppModule.forRoot(startup)] })
     .overrideProvider(LOGGER)
     .useValue({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() })
     .overrideProvider(PrismaService)
@@ -360,12 +382,12 @@ it('keeps API fixture overrides local even when profile validation fails', () =>
 });
 
 it('rejects an incomplete RFQ profile during startup', async () => {
-  await expect(boot('parts', 'rfq')).rejects.toThrow('rfq requires procurement');
+  await expect(bootWithRoutingProbes('parts', 'rfq')).rejects.toThrow('rfq requires procurement');
 });
 
 it('boots without the RFQ service or opening dependencies when only procurement is enabled', async () => {
   const identity = liveMemberships();
-  const { app, repository, enqueue } = await boot('procurement');
+  const { app, repository, enqueue } = await bootWithRoutingProbes('procurement');
   running = app;
   const rfqs = app.get(RfqService);
   expect(rfqs).not.toBeInstanceOf(RfqService);
@@ -383,8 +405,26 @@ it('boots without the RFQ service or opening dependencies when only procurement 
 });
 
 // Exercise the integration boundary only. No opening implementation or key material in this probe.
+const check = jest.fn();
+const memberships = jest.fn();
+const evidence = jest.fn();
+const evaluation = jest.fn();
+
 class OpeningMembershipsProbe {
-  readonly check = jest.fn();
+  readonly check = check;
+  constructor() {
+    memberships();
+  }
+}
+class EvidenceProbe {
+  constructor() {
+    evidence();
+  }
+}
+class EvaluationProbe {
+  constructor() {
+    evaluation();
+  }
 }
 
 @Injectable()
@@ -414,6 +454,39 @@ class OpeningControllerProbe {
   }
 }
 
+const probeRegistration: provincialRfq.RfqRegistration = {
+  controller: OpeningControllerProbe,
+  buyerService: RfqService,
+  memberships: OpeningMembershipsProbe,
+  evidence: EvidenceProbe,
+  opening: OpeningProbe,
+  evaluation: EvaluationProbe,
+};
+
+const enabledProfiles = deployments.filter(({ rfqs }) => rfqs);
+const missingRegistration = 'Enabled RFQ requires the complete reviewed RFQ registration';
+
+it.each(enabledProfiles)(
+  'refuses $modules without a reviewed registration even with a key',
+  async ({ modules }) => {
+    await expect(
+      bootProfile(modules, undefined, randomBytes(32).toString('base64')),
+    ).rejects.toThrow(missingRegistration);
+  },
+);
+
+it.each(Object.keys(probeRegistration))('rejects a registration missing %s', async (binding) => {
+  const incomplete = { ...probeRegistration };
+  Reflect.deleteProperty(incomplete, binding);
+  await expect(bootProfile(mixed, incomplete)).rejects.toThrow(missingRegistration);
+});
+
+it('rejects a duplicated dependency in place of evaluation', async () => {
+  await expect(
+    bootProfile(mixed, { ...probeRegistration, evaluation: EvidenceProbe }),
+  ).rejects.toThrow(missingRegistration);
+});
+
 it.each([
   { modules: ['parts', 'procurement', 'rfq'], enabled: true, register: true },
   { modules: ['parts', 'procurement'], enabled: false, register: true },
@@ -423,21 +496,13 @@ it.each([
   'gates opening with $modules and registration=$register',
   async ({ modules, enabled, register }) => {
     const identity = liveMemberships();
-    const { check } = new OpeningMembershipsProbe();
-    const memberships = jest.fn(() => ({ check }));
-    const evidence = jest.fn(() => ({}));
-    const registration: RfqOpeningRegistration = {
-      controller: OpeningControllerProbe,
-      memberships: { provide: OpeningMembershipsProbe, useFactory: memberships },
-      providers: [OpeningProbe, { provide: Symbol('evidence'), useFactory: evidence }],
-    };
     const configured = jest.spyOn(EnvKekProvider.prototype, 'configured', 'get');
     const unwrap = jest.spyOn(EnvKekProvider.prototype, 'unwrap');
     const wrap = jest.spyOn(EnvKekProvider.prototype, 'wrap');
     // Even a well-formed key left in the environment must stay out of a disabled provider.
     const { app, enqueue, repository } = await bootProfile(
       modules,
-      register ? registration : undefined,
+      register ? probeRegistration : undefined,
       enabled ? undefined : randomBytes(32).toString('base64'),
     );
     running = app;
@@ -465,6 +530,7 @@ it.each([
     }
     expect(memberships).toHaveBeenCalledTimes(Number(enabled));
     expect(evidence).toHaveBeenCalledTimes(Number(enabled));
+    expect(evaluation).toHaveBeenCalledTimes(Number(enabled));
     expect(identity.reads).toBe(0);
     expect(check.mock.calls).toEqual(
       enabled
@@ -486,7 +552,7 @@ it.each([
 
 it.each(deployments)('starts workers for $modules', async ({ modules, demands, rfqs }) => {
   jest.useFakeTimers({ now });
-  const active = await boot(...modules);
+  const active = await bootWithRoutingProbes(...modules);
   const { app, env, repository, enqueue, windows, backlog, relay, rfqStart, pendingCount } = active;
   running = app;
   await jest.advanceTimersByTimeAsync(
@@ -549,7 +615,7 @@ it.each(['resolved', 'rejected'])(
   'drains upkeep before disconnect and ignores a late %s window sample',
   async (outcome) => {
     jest.useFakeTimers({ now });
-    const active = await boot(...mixed);
+    const active = await bootWithRoutingProbes(...mixed);
     running = active.app;
     await jest.advanceTimersByTimeAsync(0);
     const windowsDue = jest.spyOn(windowSweepDue, 'set');
@@ -589,7 +655,7 @@ it.each(['resolved', 'rejected'])(
 
 it('recovers overdue windows and RFQs on restart and samples each backlog independently', async () => {
   jest.useFakeTimers({ now });
-  const disabled = await boot('inventory');
+  const disabled = await bootWithRoutingProbes('inventory');
   running = disabled.app;
   await jest.advanceTimersByTimeAsync(upkeepIntervalMs);
   expect(disabled.repository.claimDue).not.toHaveBeenCalled();
@@ -600,7 +666,7 @@ it('recovers overdue windows and RFQs on restart and samples each backlog indepe
   await disabled.app.close();
   running = undefined;
 
-  const active = await boot(...mixed);
+  const active = await bootWithRoutingProbes(...mixed);
   running = active.app;
   const windowsDue = jest.spyOn(windowSweepDue, 'set');
   const rfqsDue = jest.spyOn(rfqCloseDue, 'set');
@@ -633,7 +699,7 @@ it.each(deployments)(
   'uses the same selection for routes, tenant queries and workers with $modules',
   async ({ modules, demands, rfqs }) => {
     const identity = liveMemberships();
-    const active = await boot(...modules);
+    const active = await bootWithRoutingProbes(...modules);
     const { app, listDemands, listAggregations, repository, readTenants } = active;
     const demandStatus = demands ? 400 : 403;
     const rfqStatus = rfqs ? 400 : 403;
@@ -647,7 +713,20 @@ it.each(deployments)(
       for (const token of [SupplierStandingClient, SUPPLIER_STANDING, QuotationRepository]) {
         expect(() => app.get(token)).toThrow(/could not find/i);
       }
-      await client({ app }, firstBuyer).rfq(rfqId).expect(403);
+      for (const response of [
+        await client({ app }, firstBuyer).rfq(rfqId).expect(403),
+        await request(app.getHttpServer())
+          .get(buyerList)
+          .set('Authorization', 'Bearer ' + firstBuyer)
+          .expect(403),
+      ]) {
+        expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
+        expect(response.text).not.toContain(bidderId);
+        expect(response.text).not.toContain(criterion.label);
+      }
+      expect(repository.findRfq).not.toHaveBeenCalled();
+      expect(repository.buyerRecord).not.toHaveBeenCalled();
+      expect(repository.listRfqs).not.toHaveBeenCalled();
     }
     // The guard must keep the selection used at boot, even if the environment changes.
     process.env.RASTA_PROVINCE_PROFILE = '{}';
@@ -717,12 +796,14 @@ it.each(deployments)(
   },
 );
 
-describe.each(deployments.filter(({ rfqs }) => rfqs))('buyer list with $modules', ({ modules }) => {
+// These HTTP contracts require the real implementation. Never substitute the routing probe.
+const reviewedProfiles = provincialRfq.reviewedRfqRegistration() ? describe : describe.skip;
+reviewedProfiles.each(enabledProfiles)('buyer list with $modules', ({ modules }) => {
   it.each(['bidder conflict', 'buyer revocation'])(
     'refuses a new %s with the same token',
     async (change) => {
       const identity = liveMemberships();
-      const { app, repository } = await boot(...modules);
+      const { app, repository } = await bootProfile(modules);
       running = app;
       const api = request(app.getHttpServer());
       const list = () => api.get(buyerList).set('Authorization', `Bearer ${firstBuyer}`);
@@ -765,4 +846,35 @@ describe.each(deployments.filter(({ rfqs }) => rfqs))('buyer list with $modules'
       expect(denied.body).not.toHaveProperty('items');
     },
   );
+});
+
+reviewedProfiles.each(enabledProfiles)('confidential RFQ with $modules', ({ modules }) => {
+  it.each(['bidder conflict', 'buyer revocation'])('refuses detail after %s', async (change) => {
+    const identity = liveMemberships();
+    const { app } = await bootProfile(modules);
+    running = app;
+    const api = client({ app }, firstBuyer);
+    const allowed = await api.rfq(rfqId).expect(200);
+    expect(rfqViewSchema.parse(allowed.body)).toMatchObject({
+      id: rfqId,
+      organizationId: buyerId,
+      invitedSupplierOrganizationIds: [bidderId],
+    });
+    const before = identity.reads;
+    if (change === 'bidder conflict') identity.organizations.add(bidderId);
+    else identity.organizations.delete(buyerId);
+    const denied = await api.rfq(rfqId);
+    expect({
+      status: denied.status,
+      recheckedMembership: identity.reads > before,
+      disclosedInvitation: denied.text.includes(bidderId),
+      disclosedCriterion: denied.text.includes(criterion.label),
+    }).toEqual({
+      status: 403,
+      recheckedMembership: true,
+      disclosedInvitation: false,
+      disclosedCriterion: false,
+    });
+    expect(denied.body).toMatchObject({ code: 'FORBIDDEN' });
+  });
 });
