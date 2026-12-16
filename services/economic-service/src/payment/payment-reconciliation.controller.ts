@@ -7,7 +7,9 @@ import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import { assertNotAuditor } from '../access/access';
 import {
   PaymentReconciliationOperator,
+  reconciliationReceipt,
   type OperatorActor,
+  type RequeueReceipt,
   type ReconciliationTaskView,
   type ResolutionView,
 } from './payment-reconciliation.operator';
@@ -78,14 +80,17 @@ export class PaymentReconciliationController {
     @Body(canonicalBodyPipe(operatorDecisionSchema)) dto: OperatorDecisionDto,
   ): Promise<ReconciliationTaskView> {
     const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id);
-    return this.idempotency.run<ReconciliationTaskView>(
+    const receipt = await this.idempotency.run<RequeueReceipt, RequeueReceipt>(
       'POST /v1/payment-intents/:id/reconciliation/requeue',
       key,
       targeted(id, boundTo(actor, dto)),
       200,
       (answer) => this.operator.requeue(id, dto.reason, answer),
-      { mayReplay },
+      reconciliationReceipt<RequeueReceipt>(actor, mayReplay, (stored) =>
+        this.operator.requeueEvidence(id, actor, dto.reason, stored),
+      ),
     );
+    return receipt.task;
   }
 
   @Post(':id/reconciliation/resolutions')
@@ -107,13 +112,15 @@ export class PaymentReconciliationController {
     @Body(canonicalBodyPipe(proposeResolutionSchema)) dto: ProposeResolutionDto,
   ): Promise<ResolutionView> {
     const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id);
-    return this.idempotency.run<ResolutionView>(
+    return this.idempotency.run<ResolutionView, ResolutionView>(
       'POST /v1/payment-intents/:id/reconciliation/resolutions',
       key,
       targeted(id, boundTo(actor, dto)),
       200,
       (answer) => this.operator.propose(id, dto, answer),
-      { mayReplay },
+      reconciliationReceipt<ResolutionView>(actor, mayReplay, (stored) =>
+        this.operator.resolutionEvidence(id, actor, dto, stored),
+      ),
     );
   }
 
@@ -135,13 +142,20 @@ export class PaymentReconciliationController {
     @Body(canonicalBodyPipe(operatorDecisionSchema)) dto: OperatorDecisionDto,
   ): Promise<ResolutionView> {
     const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id, resolutionId);
-    return this.idempotency.run<ResolutionView>(
+    return this.idempotency.run<ResolutionView, ResolutionView>(
       'POST /v1/payment-intents/:id/reconciliation/resolutions/:resolutionId/approve',
       key,
       targeted(`${id}/${resolutionId}`, boundTo(actor, dto)),
       200,
       (answer) => this.operator.approve(id, resolutionId, dto.reason, answer),
-      { mayReplay },
+      reconciliationReceipt<ResolutionView>(actor, mayReplay, (stored) =>
+        this.operator.resolutionEvidence(
+          id,
+          actor,
+          { resolutionId, status: 'APPROVED', reason: dto.reason },
+          stored,
+        ),
+      ),
     );
   }
 
@@ -159,13 +173,20 @@ export class PaymentReconciliationController {
     @Body(canonicalBodyPipe(operatorDecisionSchema)) dto: OperatorDecisionDto,
   ): Promise<ResolutionView> {
     const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id, resolutionId);
-    return this.idempotency.run<ResolutionView>(
+    return this.idempotency.run<ResolutionView, ResolutionView>(
       'POST /v1/payment-intents/:id/reconciliation/resolutions/:resolutionId/reject',
       key,
       targeted(`${id}/${resolutionId}`, boundTo(actor, dto)),
       200,
       (answer) => this.operator.reject(id, resolutionId, dto.reason, answer),
-      { mayReplay },
+      reconciliationReceipt<ResolutionView>(actor, mayReplay, (stored) =>
+        this.operator.resolutionEvidence(
+          id,
+          actor,
+          { resolutionId, status: 'REJECTED', reason: dto.reason },
+          stored,
+        ),
+      ),
     );
   }
 }

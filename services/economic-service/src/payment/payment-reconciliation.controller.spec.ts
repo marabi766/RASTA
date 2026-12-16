@@ -39,9 +39,22 @@ function fixture(
 ) {
   const readIntent = lookup(intentRow);
   const readResolution = lookup(resolutionRow);
+  const lockOpenTask = jest.fn();
+  const apply = jest
+    .fn()
+    .mockResolvedValue({ action: 'RETURN_HOLD', resolution: 'REFUND_NOT_REACHED' });
+  const requeue = jest.fn().mockResolvedValue(1);
+  const enqueue = jest.fn();
   const client = {
-    paymentIntent: { findFirst: readIntent },
-    paymentReconciliationResolution: { findFirst: readResolution },
+    paymentIntent: { findFirst: readIntent, findFirstOrThrow: jest.fn() },
+    paymentReconciliationResolution: {
+      findFirst: readResolution,
+      create: jest.fn(),
+      updateMany: jest.fn(),
+    },
+    paymentReconciliationTask: { findFirstOrThrow: jest.fn() },
+    paymentReconciliationRequeue: { create: jest.fn(), findFirst: jest.fn() },
+    idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
   };
   const transaction = jest.fn((work: (tx: typeof client) => Promise<unknown>) => work(client));
   const prisma = { client, transaction } as unknown as PrismaService;
@@ -53,10 +66,17 @@ function fixture(
   const operator = new PaymentReconciliationOperator(
     prisma,
     { lockIntent } as unknown as PaymentService,
-    {} as PaymentReconciler,
-    {} as PaymentReconciliationRepository,
-    {} as WalletRepository,
-    {} as LedgerService,
+    { apply } as unknown as PaymentReconciler,
+    {
+      lockOpenTask,
+      requeue,
+      operatorOwnershipOf: jest.fn(),
+    } as unknown as PaymentReconciliationRepository,
+    {
+      lock: jest.fn().mockResolvedValue([{ id: 'wallet', organizationId, status: 'ACTIVE' }]),
+      findActiveHold: jest.fn().mockResolvedValue({}),
+    } as unknown as WalletRepository,
+    { enqueue } as unknown as LedgerService,
     {} as PaymentProvider,
     env,
   );
@@ -69,7 +89,10 @@ function fixture(
   else claim.mockResolvedValue({ kind: 'REPLAY', status: 200, body: { id: 'sample-stored' } });
 
   const controller = new PaymentReconciliationController(operator, store);
-  const request = (role: 'SYSTEM_ADMIN' | 'UNION_ADMIN' = 'SYSTEM_ADMIN'): Promise<unknown> =>
+  const request = (
+    role: 'SYSTEM_ADMIN' | 'UNION_ADMIN' = 'SYSTEM_ADMIN',
+    requestKey = key,
+  ): Promise<unknown> =>
     runWithContext(
       createSystemContext({
         correlationId: 'sample-reconciliation',
@@ -83,15 +106,15 @@ function fixture(
         organizationIds: [organizationId],
       }),
       async () => {
-        if (route === 'requeue') return controller.requeue(id, key, { reason });
+        if (route === 'requeue') return controller.requeue(id, requestKey, { reason });
         if (route === 'propose') {
-          return controller.propose(id, key, {
+          return controller.propose(id, requestKey, {
             reason,
             evidenceReference: 'sample-evidence',
             providerOutcome: 'NOT_REACHED',
           });
         }
-        return controller[route](id, resolutionId, key, { reason });
+        return controller[route](id, resolutionId, requestKey, { reason });
       },
     );
 
@@ -101,7 +124,22 @@ function fixture(
     expect(release).not.toHaveBeenCalled();
     expect(transaction).not.toHaveBeenCalled();
   }
-  return { request, readIntent, readResolution, lockIntent, claim, release, expectNoStoreAccess };
+  return {
+    client,
+    transaction,
+    lockOpenTask,
+    apply,
+    requeue,
+    enqueue,
+    env,
+    request,
+    readIntent,
+    readResolution,
+    lockIntent,
+    claim,
+    release,
+    expectNoStoreAccess,
+  };
 }
 
 describe.each(routes)('%s reconciliation target authorization', (route) => {
@@ -167,4 +205,214 @@ describe.each(routes)('%s reconciliation target authorization', (route) => {
     expect(lockIntent).toHaveBeenCalledWith(expect.anything(), id, organizationId);
     expect(release).toHaveBeenCalledTimes(1);
   });
+});
+
+// Exercise the actual operator, transaction answer and receipt digest. Only
+// persistence, claim acquisition and effect dependencies are test doubles.
+async function committed(route: (typeof routes)[number], fourEyes = true) {
+  const test = fixture(route, 'fresh');
+  const { client, readResolution, claim, request } = test;
+  test.env.ECONOMIC_PAYMENT_RECONCILIATION_RESOLUTION_FOUR_EYES = fourEyes;
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  const task = {
+    id: 'task',
+    organizationId,
+    paymentIntentId: id,
+    kind: 'REFUND',
+    createdAt: now,
+    status: 'PENDING',
+    attempts: 0,
+    lastOutcome: 'REQUEUED',
+    nextAttemptAt: now,
+    escalatedAt: now,
+    resolution: null,
+    resolvedBy: null,
+    doneAt: null,
+  };
+  test.lockIntent.mockResolvedValue('CAPTURED');
+  client.paymentIntent.findFirstOrThrow.mockResolvedValue({
+    ...intent,
+    status: 'CAPTURED',
+    failureReason: 'REFUND_UNKNOWN',
+    amountMinor: 100n,
+    walletId: 'wallet',
+    currency: 'IRR',
+    createdBy: 'creator',
+    createdByIssuer: 'https://issuer.test',
+    createdBySubject: 'creator',
+  });
+  test.lockOpenTask.mockResolvedValue({ ...task, status: 'ESCALATED', leased: false });
+  client.paymentReconciliationTask.findFirstOrThrow.mockResolvedValue(task);
+
+  const proposal = {
+    ...resolution,
+    taskId: task.id,
+    status: 'PENDING_APPROVAL',
+    fourEyes,
+    proposedAt: now,
+    proposedBy: 'proposer',
+    proposedBySubject: 'proposer',
+    proposedByIssuer: 'https://issuer.test',
+    providerOutcome: 'NOT_REACHED',
+    evidenceReference: 'sample-evidence',
+    reason: 'initial proposal',
+    decidedBy: null,
+    decisionReason: null,
+    decidedAt: null,
+  };
+  readResolution.mockImplementation(async ({ where }) => (where.status ? null : proposal));
+  const resolutions = client.paymentReconciliationResolution;
+  resolutions.create.mockImplementation(({ data }: { data: object }) =>
+    Object.assign(proposal, data),
+  );
+  resolutions.updateMany.mockImplementation(({ data }: { data: object }) => {
+    Object.assign(proposal, data);
+    return { count: 1 };
+  });
+  const audit = client.paymentReconciliationRequeue;
+  const requeueRow = { id: '', task };
+  audit.create.mockImplementation(({ data }: { data: object }) => Object.assign(requeueRow, data));
+  audit.findFirst.mockResolvedValue(requeueRow);
+  const record: Record<string, unknown> = route === 'requeue' ? requeueRow : proposal;
+
+  const original = await request();
+  const { data } = client.idempotencyKey.updateMany.mock.calls[0][0] as {
+    data: { responseStatus: number; responseBody: Record<string, unknown>; claimToken: string };
+  };
+  const replay = {
+    kind: 'REPLAY' as const,
+    status: data.responseStatus,
+    body: structuredClone(data.responseBody),
+    receipt: data.claimToken,
+  };
+  claim.mockResolvedValue(replay);
+  return { ...test, original, replay, task, record };
+}
+
+describe.each(routes)('%s reconciliation receipts', (route) => {
+  it('returns the original public snapshot once the task or proposal has advanced', async () => {
+    const { request, original, record, task, transaction, client, apply, enqueue, requeue } =
+      await committed(route);
+    Object.assign(task, {
+      status: 'DONE',
+      attempts: 4,
+      nextAttemptAt: new Date(),
+      doneAt: new Date(),
+    });
+    if (route === 'propose') {
+      Object.assign(record, {
+        status: 'APPROVED',
+        decidedAt: new Date(),
+        decidedBy: 'later',
+        decisionReason: 'private later decision',
+      });
+      expect(original).toMatchObject({
+        status: 'PENDING_APPROVAL',
+        decidedBy: null,
+        decisionReason: null,
+      });
+    }
+    const result = await request();
+    expect(result).toStrictEqual(original);
+    expect(result).not.toHaveProperty('requeueId');
+    expect(result).not.toHaveProperty('correlationId');
+    expect(result).not.toHaveProperty('proposedBySubject');
+    const lookup =
+      route === 'requeue'
+        ? client.paymentReconciliationRequeue
+        : client.paymentReconciliationResolution;
+    expect(lookup.findFirst).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: {
+          id: record.id,
+          organizationId,
+          paymentIntentId: id,
+          task: { organizationId, paymentIntentId: id },
+          ...(route === 'requeue' && { taskId: task.id }),
+        },
+      }),
+    );
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenCalledTimes(route === 'approve' ? 1 : 0);
+    expect(enqueue).toHaveBeenCalledTimes(route === 'approve' ? 0 : 1);
+    expect(requeue).toHaveBeenCalledTimes(route === 'requeue' ? 1 : 0);
+    expect(client.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a different key, extra private data, swapped identity or absent digest', async () => {
+    const { request, replay, transaction, claim } = await committed(route);
+    const failure = { code: 'INTERNAL_ERROR' };
+    await expect(request('SYSTEM_ADMIN', 'another-sample-key')).rejects.toMatchObject(failure);
+    claim.mockResolvedValueOnce({
+      ...replay,
+      body: { ...replay.body, privateField: 'private value' },
+    });
+    await expect(request()).rejects.toMatchObject(failure);
+    const altered =
+      route === 'requeue'
+        ? { task: { ...(replay.body.task as object), attempts: 9 } }
+        : { status: route === 'approve' ? 'REJECTED' : 'APPROVED' };
+    claim.mockResolvedValueOnce({ ...replay, body: { ...replay.body, ...altered } });
+    await expect(request()).rejects.toMatchObject(failure);
+    const swap =
+      route === 'requeue' ? { requeueId: 'another' } : { id: 'another', status: 'APPROVED' };
+    claim.mockResolvedValueOnce({
+      ...replay,
+      body: { ...replay.body, ...swap, privateField: 'private value' },
+    });
+    await expect(request()).rejects.toMatchObject(failure);
+    claim.mockResolvedValueOnce({ kind: 'REPLAY', status: 200, body: replay.body });
+    await expect(request()).rejects.toMatchObject(failure);
+    expect(transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks committed attribution and terms independently of a valid digest', async () => {
+    const { record, request, transaction } = await committed(route);
+    const fields =
+      route === 'requeue'
+        ? ['requestedBy', 'requestedByIssuer', 'requestedBySubject', 'reason']
+        : route === 'propose'
+          ? [
+              'proposedBy',
+              'proposedByIssuer',
+              'proposedBySubject',
+              'reason',
+              'providerOutcome',
+              'evidenceReference',
+            ]
+          : [
+              'decidedBy',
+              'decidedByIssuer',
+              'decidedBySubject',
+              'decisionReason',
+              'decidedAt',
+              'status',
+            ];
+    for (const field of ['organizationId', 'paymentIntentId', 'taskId', 'id', ...fields]) {
+      const was = record[field];
+      record[field] = field === 'decidedAt' ? null : 'different';
+      await expect(request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      record[field] = was;
+    }
+    expect(transaction).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('requires the exact requeue audit even after another requeue of the same task', async () => {
+  const { client, record, request, requeue } = await committed('requeue');
+  client.paymentReconciliationRequeue.findFirst
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ ...record, id: 'later-requeue' });
+  await expect(request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  await expect(request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(requeue).toHaveBeenCalledTimes(1);
+});
+
+it('verifies a single-resolver approval inline without applying it again', async () => {
+  const { original, request, record, apply } = await committed('propose', false);
+  expect(original).toMatchObject({ status: 'APPROVED', fourEyes: false });
+  await expect(request()).resolves.toStrictEqual(original);
+  Object.assign(record, { decidedBySubject: 'different' });
+  await expect(request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(apply).toHaveBeenCalledTimes(1);
 });

@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
 import {
   RastaError,
@@ -26,6 +26,7 @@ import type {
 } from '../generated/prisma';
 import type { PaymentProvider } from './provider';
 import { PaymentService, REFUND_HOLD_REFERENCE_TYPE } from './payment.service';
+import { verifiedPaymentView } from './payment-replay';
 import { LeaseLost, PaymentReconciler } from './payment-reconciler';
 import {
   PaymentReconciliationRepository,
@@ -112,6 +113,50 @@ export interface OperatorActor {
   userId: string;
   issuer: string;
   subject: string;
+}
+
+/** Internal only. A task may have several otherwise identical requeues. */
+export interface RequeueReceipt {
+  requeueId: string;
+  task: ReconciliationTaskView;
+}
+
+function invalidReceipt(): RastaError {
+  return RastaError.internal('Inconsistent reconciliation receipt');
+}
+
+function historicalTime(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    !Number.isFinite(Date.parse(value)) ||
+    new Date(value).toISOString() !== value
+  ) {
+    throw invalidReceipt();
+  }
+  return value;
+}
+
+export function reconciliationReceipt<T>(
+  actor: OperatorActor,
+  authorize: () => Promise<void>,
+  evidence: (stored: T) => Promise<T>,
+): {
+  bindResponse: { recordedActor: () => string };
+  mayReplay: (stored: T | undefined) => Promise<T>;
+  stored: (body: T, status: number | null, view: T, verified?: true) => T;
+} {
+  return {
+    // Both evidence readers require the recorded user, issuer and subject.
+    bindResponse: { recordedActor: () => actor.userId },
+    mayReplay: async (stored) => {
+      await authorize();
+      if (!stored) throw invalidReceipt();
+      return evidence(stored);
+    },
+    // A matching row alone cannot tie a legacy response to this particular key.
+    stored: (body, status, view, verified) =>
+      verifiedPaymentView(body, status, HttpStatus.OK, verified ? view : undefined),
+  };
 }
 
 /**
@@ -229,6 +274,119 @@ export class PaymentReconciliationOperator {
     if (!resolution) throw RastaError.notFound('PaymentReconciliationResolution', resolutionId);
   }
 
+  async requeueEvidence(
+    paymentIntentId: string,
+    actor: OperatorActor,
+    reason: string,
+    stored: RequeueReceipt,
+  ): Promise<RequeueReceipt> {
+    const { task, requeueId } = stored;
+    if (typeof requeueId !== 'string' || !requeueId || typeof task?.id !== 'string' || !task.id) {
+      throw invalidReceipt();
+    }
+    const organizationId = getOrganizationId();
+    const row = await this.prisma.client.paymentReconciliationRequeue.findFirst({
+      where: {
+        id: requeueId,
+        organizationId,
+        paymentIntentId,
+        taskId: task.id,
+        task: { organizationId, paymentIntentId },
+      },
+      include: { task: { select: { id: true, kind: true, createdAt: true } } },
+    });
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.paymentIntentId !== paymentIntentId ||
+      row.id !== requeueId ||
+      row.taskId !== task.id ||
+      row.requestedBy !== actor.userId ||
+      row.requestedByIssuer !== actor.issuer ||
+      row.requestedBySubject !== actor.subject ||
+      row.reason !== reason
+    ) {
+      throw invalidReceipt();
+    }
+    // The sweeper can already have changed both timestamps and completed the task.
+    return {
+      requeueId: row.id,
+      task: {
+        id: row.task.id,
+        kind: row.task.kind,
+        createdAt: row.task.createdAt.toISOString(),
+        status: 'PENDING',
+        attempts: 0,
+        lastOutcome: 'REQUEUED',
+        nextAttemptAt: historicalTime(task.nextAttemptAt),
+        escalatedAt: task.escalatedAt === null ? null : historicalTime(task.escalatedAt),
+        resolution: null,
+        resolvedBy: null,
+        doneAt: null,
+      },
+    };
+  }
+
+  async resolutionEvidence(
+    paymentIntentId: string,
+    actor: OperatorActor,
+    input:
+      ProposeResolution | { resolutionId: string; status: 'APPROVED' | 'REJECTED'; reason: string },
+    stored: ResolutionView,
+  ): Promise<ResolutionView> {
+    const decision = 'resolutionId' in input;
+    const id = decision ? input.resolutionId : stored.id;
+    if (typeof id !== 'string' || !id || stored.id !== id) throw invalidReceipt();
+    const organizationId = getOrganizationId();
+    const row = await this.prisma.client.paymentReconciliationResolution.findFirst({
+      where: { id, organizationId, paymentIntentId, task: { organizationId, paymentIntentId } },
+    });
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.paymentIntentId !== paymentIntentId ||
+      row.id !== id ||
+      row.taskId !== stored.taskId
+    ) {
+      throw invalidReceipt();
+    }
+    if (!decision) {
+      if (
+        row.proposedBy !== actor.userId ||
+        row.proposedByIssuer !== actor.issuer ||
+        row.proposedBySubject !== actor.subject ||
+        row.providerOutcome !== input.providerOutcome ||
+        row.evidenceReference !== input.evidenceReference ||
+        row.reason !== input.reason
+      ) {
+        throw invalidReceipt();
+      }
+      // The proposal's receipt predates any second resolver's decision.
+      if (row.fourEyes) {
+        return {
+          ...toResolutionView(row),
+          status: 'PENDING_APPROVAL',
+          decidedBy: null,
+          decidedAt: null,
+          decisionReason: null,
+        };
+      }
+    }
+    // Without four eyes the proposal itself committed the approval.
+    if (
+      row.fourEyes !== decision ||
+      row.status !== (decision ? input.status : 'APPROVED') ||
+      row.decidedBy !== actor.userId ||
+      row.decidedByIssuer !== actor.issuer ||
+      row.decidedBySubject !== actor.subject ||
+      !row.decidedAt ||
+      row.decisionReason !== input.reason
+    ) {
+      throw invalidReceipt();
+    }
+    return toResolutionView(row);
+  }
+
   /**
    * Puts the open task back for the sweeper, due now, attempts reset. Moves
    * nothing. The reason is kept in an append-only, tenant-scoped requeue row
@@ -242,7 +400,7 @@ export class PaymentReconciliationOperator {
   async requeue(
     paymentIntentId: string,
     reason: string,
-    answer?: IdempotentAnswer<ReconciliationTaskView>,
+    answer?: IdempotentAnswer<RequeueReceipt>,
   ): Promise<ReconciliationTaskView> {
     const actor = this.authorize();
     const organizationId = getOrganizationId();
@@ -287,7 +445,7 @@ export class PaymentReconciliationOperator {
         where: { id: task.id, organizationId },
       });
       const requeuedView = toTaskView(row);
-      await answer?.respond(tx, requeuedView);
+      await answer?.respond(tx, { requeueId: requeued.id, task: requeuedView });
       return { requeueId: requeued.id, view: requeuedView };
     });
     this.logAction('REQUEUED', paymentIntentId, requeueId, actor.userId);
