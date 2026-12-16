@@ -256,11 +256,13 @@ describe('nothing outside the boundary reads the stored copy', () => {
       return true;
     // A caller can retain the minted credential to check the response tenant.
     // Reject a binding from a previous function or a shadowed session/credential.
-    const mint = '\n  const credential = tenantCredential(session);';
-    const start = beforeCall.lastIndexOf(mint);
-    if (start < 0 || !/^\s*credential,\s*$/m.test(body)) return false;
-    const between = beforeCall.slice(start + mint.length);
-    return !/\b(?:session|credential)\b|\n\}/.test(between);
+    // The binding can be inside the reader's try block. Respect that block's
+    // closing brace at any indentation, just like a function's closing brace.
+    const mint = /^[ \t]+const credential = tenantCredential\(session\);[ \t]*$/gm;
+    const binding = [...beforeCall.matchAll(mint)].at(-1);
+    if (!binding || !/^\s*credential,\s*$/m.test(body)) return false;
+    const between = beforeCall.slice(binding.index + binding[0].length);
+    return !/\b(?:session|credential)\b|^[ \t]*\}/m.test(between);
   }
 
   /**
@@ -347,6 +349,10 @@ describe('nothing outside the boundary reads the stored copy', () => {
     expect(usesSessionCredential(body, '')).toBe(false);
     const binding = '\n  const credential = tenantCredential(session);';
     expect(usesSessionCredential('credential,', binding)).toBe(true);
+    const nested = '\n  try {\n    const credential = tenantCredential(session);';
+    expect(usesSessionCredential('credential,', nested + '\n    const response = await ')).toBe(true);
+    expect(usesSessionCredential('credential,', nested + '\n  } catch {\n    ')).toBe(false);
+    expect(usesSessionCredential('credential,', nested.replace('session', 'other'))).toBe(false);
     expect(usesSessionCredential('credential,', binding.replace('session', 'other'))).toBe(false);
     expect(usesSessionCredential('credential,', binding + '\n}\nfunction other() {')).toBe(false);
     expect(usesSessionCredential('credential,', binding + '\n{ const credential = other;')).toBe(
