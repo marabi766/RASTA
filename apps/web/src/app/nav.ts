@@ -7,10 +7,12 @@ import {
   CircleHelp,
   ClipboardList,
   Construction,
+  Files,
   FileText,
   Gavel,
   Handshake,
   House,
+  Mail,
   Shield,
   ShoppingCart,
   Store,
@@ -22,6 +24,7 @@ import {
   Wrench,
   type LucideIcon,
 } from 'lucide-react';
+import { contextHref } from '@/lib/page-context';
 import type { SidebarItem } from '@/ui';
 
 /**
@@ -74,6 +77,13 @@ export const DEMANDS_NAV_ITEM: SidebarItem = {
   label: 'نیازهای تدارکات',
 };
 
+export const AGGREGATIONS = '/procurement/discovery';
+export const BUYER_RFQS = 'buyer-rfqs';
+export const SUPPLIER_INVITATIONS = 'supplier-invitations';
+
+/** Stable destination for presentation and search when href also carries an organization tag. */
+export type PortalItem = SidebarItem & { readonly destination?: string };
+
 const NAV_AFTER_PROJECTS: readonly SidebarItem[] = [
   { href: '/wallet', label: 'کیف پول' },
   { href: '/organizations', label: 'سازمان و اعضا' },
@@ -101,7 +111,11 @@ export function portalNavFor(options: {
   readonly canReadSuppliers?: boolean;
   readonly canReadReturns?: boolean;
   readonly canReadDemands?: boolean;
-}): readonly SidebarItem[] {
+  readonly discoveryContext?: string;
+  readonly canReadBuyerRfqs?: boolean;
+  readonly canReadSupplierInvitations?: boolean;
+}): readonly PortalItem[] {
+  const context = options.discoveryContext;
   const before = options.canReadReturns
     ? NAV_BEFORE_PROJECTS.flatMap((item) =>
         item.href === '/orders' ? [item, RETURNS_NAV_ITEM] : [item],
@@ -115,6 +129,27 @@ export function portalNavFor(options: {
     ...(options.canReadInventory ? [INVENTORY_NAV_ITEM] : []),
     ...(options.canReadSuppliers ? [SUPPLIERS_ITEM] : []),
     ...(options.canReadDemands ? [DEMANDS_NAV_ITEM] : []),
+    ...(context && options.canReadDemands
+      ? [{ href: AGGREGATIONS, label: 'تجمیع نیازهای خرید' }]
+      : []),
+    ...(context && options.canReadBuyerRfqs
+      ? [
+          {
+            destination: BUYER_RFQS,
+            href: contextHref(context, AGGREGATIONS, { view: 'buyer' }),
+            label: 'استعلام‌های خرید',
+          },
+        ]
+      : []),
+    ...(context && options.canReadSupplierInvitations
+      ? [
+          {
+            destination: SUPPLIER_INVITATIONS,
+            href: contextHref(context, AGGREGATIONS, { view: 'supplier' }),
+            label: 'دعوت‌نامه‌های استعلام قیمت',
+          },
+        ]
+      : []),
     ...NAV_AFTER_PROJECTS,
   ];
   if (!options.canReadSettlements) return items;
@@ -158,6 +193,9 @@ const NAVIGATION_APPEARANCE: Readonly<Partial<Record<string, NavigationAppearanc
   '/inventory': { icon: Warehouse, group: PROCUREMENT_GROUP },
   '/suppliers': { icon: Handshake, group: PROCUREMENT_GROUP },
   '/procurement/demands': { icon: ClipboardList, group: PROCUREMENT_GROUP },
+  [AGGREGATIONS]: { icon: Files, group: PROCUREMENT_GROUP },
+  [BUYER_RFQS]: { icon: FileText, group: PROCUREMENT_GROUP },
+  [SUPPLIER_INVITATIONS]: { icon: Mail, group: PROCUREMENT_GROUP },
   '/projects': { icon: Construction, group: CONSTRUCTION_GROUP },
   '/tenders': { icon: Gavel, group: CONSTRUCTION_GROUP },
   '/contracts': { icon: FileText, group: CONSTRUCTION_GROUP },

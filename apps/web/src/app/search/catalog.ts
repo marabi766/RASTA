@@ -1,4 +1,5 @@
 import { visiblePortalNavigation } from '@/app/PortalSidebar';
+import { AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS } from '@/app/nav';
 import { fetchOrganization, fetchOrganizationDirectory } from '@/server/organizations';
 import type { WebSession } from '@/server/session';
 import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
@@ -17,14 +18,17 @@ const MODULE_ALIASES: Readonly<Record<string, readonly string[]>> = {
   '/usage': ['کارکرد ماشین', 'ساعت کار', 'بهره برداری'],
   '/maintenance': ['تعمیر', 'سرویس', 'درخواست تعمیر'],
   '/orders': ['سفارش خرید', 'خرید'],
-  '/marketplace': ['بازارچه', 'کالا', 'خدمات', 'خرید کالا'],
+  '/marketplace': ['بازارچه', 'کالا', 'خدمات', 'خرید کالا', 'خرید مستقیم قطعات'],
   '/returns': ['مرجوعی', 'عودت', 'بازگشت خرید'],
   '/projects': ['عمران', 'پروژه', 'پیمان'],
   '/tenders': ['مناقصه', 'فراخوان', 'پیشنهاد قیمت'],
   '/contracts': ['قرارداد', 'پیمان', 'صورت وضعیت'],
   '/inventory': ['موجودی', 'انبارداری', 'محموله'],
   '/suppliers': ['تأمین کننده', 'فروشنده'],
-  '/procurement/demands': ['درخواست خرید', 'نیاز', 'تدارکات'],
+  '/procurement/demands': ['درخواست خرید', 'نیاز', 'تدارکات', 'خرید تجمیعی'],
+  [AGGREGATIONS]: ['تجمیع تقاضا', 'خرید تجمیعی'],
+  [BUYER_RFQS]: ['استعلام محرمانه', 'استعلام قیمت خریدار', 'RFQ'],
+  [SUPPLIER_INVITATIONS]: ['استعلام محرمانه', 'دعوت تأمین‌کننده', 'RFQ'],
   '/wallet': ['پرداخت', 'مالی', 'کیف پول'],
   '/settlements': ['تسویه حساب', 'مطالبات'],
   '/organizations': ['اعضا', 'عضویت', 'نقش سازمانی', 'سازمان‌ها'],
@@ -85,12 +89,12 @@ export async function loadSearchCatalog(
 }> {
   const modules: SearchEntry[] = visiblePortalNavigation(session)
     .filter(({ href }) => href !== '/search')
-    .map(({ href, label }) => ({
-      id: href,
+    .map(({ href, label, destination = href }) => ({
+      id: destination,
       title: label,
       href,
       group: 'module',
-      aliases: MODULE_ALIASES[href],
+      aliases: MODULE_ALIASES[destination],
     }));
   const operationalReads = readOperationalSearchSources(
     session,

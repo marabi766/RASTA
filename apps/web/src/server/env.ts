@@ -501,6 +501,15 @@ const schema = z.object({
     'PROCUREMENT_USER,ORGANIZATION_ADMIN',
     [PLATFORM_ROLE],
   ),
+  // Mirror the procurement service's buyer and invited-supplier list grants.
+  WEB_PROCUREMENT_RFQ_ISSUER_ROLES: roleList(
+    'WEB_PROCUREMENT_RFQ_ISSUER_ROLES',
+    'ORGANIZATION_ADMIN',
+    [PLATFORM_ROLE],
+  ),
+  WEB_PROCUREMENT_SUPPLIER_ROLES: roleList('WEB_PROCUREMENT_SUPPLIER_ROLES', 'SUPPLIER', [
+    PLATFORM_ROLE,
+  ]),
 
   /**
    * How long, in hours, procurement-service answers a demand command re-sent

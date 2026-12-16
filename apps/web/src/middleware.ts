@@ -87,7 +87,7 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
   const response =
     gate === 'REDIRECT'
       ? NextResponse.redirect(noOrganizationUrl())
-      : provincePageEnabled(request.nextUrl.pathname)
+      : provincePageEnabled(request.nextUrl.pathname + request.nextUrl.search)
         ? NextResponse.next({ request: { headers: requestHeaders } })
         : new NextResponse(
             '<!doctype html><html lang="fa" dir="rtl"><title>صفحه پیدا نشد</title><p>صفحه پیدا نشد.</p></html>',

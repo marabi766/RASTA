@@ -1,4 +1,4 @@
-import { Sidebar, type SidebarItem } from '@/ui';
+import { Sidebar } from '@/ui';
 import { canReadFleetInsights } from '@/server/fleet-insights';
 import { portalNavForSession } from '@/server/portal-nav';
 import { globalRealmRoles } from '@/server/realm-roles';
@@ -12,10 +12,11 @@ import {
   PLATFORM_ORGANIZATIONS_NAV_ITEM,
   PORTAL_HELP_NAV_ITEM,
   WORK_REPORT_NAV_ITEM,
+  type PortalItem,
   portalNavAppearance,
 } from './nav';
 
-export function visiblePortalNavigation(session: WebSession): readonly SidebarItem[] {
+export function visiblePortalNavigation(session: WebSession): readonly PortalItem[] {
   const items = portalNavForSession(session);
   const hasOrganization = actingOrganizationId(session) !== null;
   const isSystemAdmin = globalRealmRoles(session.accessToken).includes('SYSTEM_ADMIN');
@@ -66,7 +67,7 @@ export function PortalSidebar({
   currentHref: string;
 }): React.JSX.Element {
   const navigation = visiblePortalNavigation(session).map((item) => {
-    const appearance = portalNavAppearance(item.href);
+    const appearance = portalNavAppearance(item.destination ?? item.href);
     if (!appearance) return item;
 
     const { icon: Icon, group } = appearance;
@@ -76,7 +77,11 @@ export function PortalSidebar({
   return (
     <>
       <PageThemeOwner subject={session.subject} />
-      <Sidebar items={navigation} currentHref={currentHref} collapsible />
+      <Sidebar
+        items={navigation}
+        currentHref={navigation.find((item) => item.destination === currentHref)?.href ?? currentHref}
+        collapsible
+      />
     </>
   );
 }

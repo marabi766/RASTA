@@ -1,13 +1,13 @@
-import { portalNavFor } from '@/app/nav';
+import { portalNavFor, type PortalItem } from '@/app/nav';
 import { canReadSettlements } from '@/app/portal-nav';
-import type { SidebarItem } from '@/ui';
 
+import { contextTagFor } from './context-tag';
 import { webServerEnv, type WebServerEnv } from './env';
 import { canUseDemands } from './demand-commands';
 import { provincePageEnabled } from './province';
 import { canReadReturns } from './returns';
 import type { WebSession } from './session';
-import { sessionRoles } from './session-organization';
+import { sessionOrganization, sessionRoles } from './session-organization';
 
 /**
  * Which navigation a signed-in person is shown.
@@ -206,10 +206,17 @@ export function canReadSuppliers(roles: readonly string[]): boolean {
  */
 export function portalNavForSession(
   session: Pick<WebSession, 'accessToken' | 'organizationId'>,
-): readonly SidebarItem[] {
+): readonly PortalItem[] {
   const read = sessionRoles(session);
   const roles = read ?? [];
   const env = webServerEnv();
+  const canReadDemands = canUseDemands(read, env);
+  const organization = sessionOrganization(session);
+  const discovery =
+    process.env.WEB_HAS_DISCOVERY_PAGES === 'true' &&
+    !!organization &&
+    !roles.includes('AUDITOR') &&
+    !roles.includes('SYSTEM_ADMIN');
   return portalNavFor({
     canReadProjects: canReadProjects(roles, env),
     canReadTenders: canReadTenders(roles, env),
@@ -218,6 +225,11 @@ export function portalNavForSession(
     canReadInventory: canReadInventory(roles, env),
     canReadSuppliers: canReadSuppliers(roles),
     canReadReturns: canReadReturns(read),
-    canReadDemands: canUseDemands(read, env),
+    canReadDemands,
+    ...(discovery ? { discoveryContext: contextTagFor(env.WEB_SESSION_SECRET, organization) } : {}),
+    canReadBuyerRfqs:
+      canReadDemands || roles.some((role) => env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES.includes(role)),
+    canReadSupplierInvitations:
+      roles.some((role) => env.WEB_PROCUREMENT_SUPPLIER_ROLES.includes(role)),
   }).filter((item) => provincePageEnabled(item.href));
 }

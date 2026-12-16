@@ -12,7 +12,9 @@ export function moduleEnabled(required: ProvinceModule | undefined): boolean {
   return required === undefined || provinceProfile().modules.includes(required);
 }
 
-export function provincePageEnabled(pathname: string): boolean {
+export function provincePageEnabled(href: string): boolean {
+  const queryAt = href.indexOf('?');
+  const pathname = queryAt < 0 ? href : href.slice(0, queryAt);
   let path: string;
   try {
     path = decodeURIComponent(pathname)
@@ -21,13 +23,19 @@ export function provincePageEnabled(pathname: string): boolean {
   } catch {
     return false;
   }
-  const [root, section, , operation] = path.split('/').filter(Boolean);
+  const [root, section, detail, operation] = path.split('/').filter(Boolean);
   switch (root) {
     case 'marketplace':
     case 'orders':
     case 'returns':
       return moduleEnabled('parts');
     case 'procurement':
+      if (section === 'discovery') {
+        const views = new URLSearchParams(queryAt < 0 ? '' : href.slice(queryAt)).getAll('view');
+        if (detail || views.some((view) => ['buyer', 'supplier'].includes(view.trim().toLowerCase()))) {
+          return moduleEnabled('rfq');
+        }
+      }
       return moduleEnabled(
         section === 'rfqs' || section === 'rfq' || operation === 'rfq' ? 'rfq' : 'procurement',
       );

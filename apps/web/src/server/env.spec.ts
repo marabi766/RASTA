@@ -170,6 +170,25 @@ describe('who is shown the Inventory link', () => {
   );
 });
 
+describe('procurement discovery grants', () => {
+  it('mirrors the default issuer and supplier roles', () => {
+    const env = loadWebServerEnv(REQUIRED);
+    expect(env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES).toEqual(['ORGANIZATION_ADMIN']);
+    expect(env.WEB_PROCUREMENT_SUPPLIER_ROLES).toEqual(['SUPPLIER']);
+  });
+
+  it.each(['WEB_PROCUREMENT_RFQ_ISSUER_ROLES', 'WEB_PROCUREMENT_SUPPLIER_ROLES'])(
+    'rejects platform and oversight grants in %s',
+    (key) => {
+      for (const role of ['SYSTEM_ADMIN', 'AUDITOR']) {
+        expect(() => loadWebServerEnv({ ...REQUIRED, [key]: `SUPPLIER,${role}` })).toThrow(
+          new RegExp(key),
+        );
+      }
+    },
+  );
+});
+
 describe('who is shown the Contracts link', () => {
   it("defaults to contract-service's own default: ORGANIZATION_ADMIN reads", () => {
     const env = loadWebServerEnv(REQUIRED);

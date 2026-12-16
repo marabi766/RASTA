@@ -26,12 +26,13 @@ import {
   sessionRoles,
 } from '@/server/session-organization';
 
-import { portalNavAppearance } from './nav';
+import { AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS, portalNavAppearance } from './nav';
 import styles from './workspace-home.module.css';
 
 const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
 const ORGANIZATION_WORK = [
-  '/marketplace', '/orders', '/procurement/demands', '/suppliers', '/inventory', '/returns',
+  '/marketplace', '/orders', '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS,
+  '/suppliers', '/inventory', '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
 ] as const;
 
@@ -47,6 +48,9 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
   '/orders': 'مشاهده و پیگیری سفارش‌ها',
   '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
+  [AGGREGATIONS]: 'پیگیری وضعیت و مهلت تجمیع نیازها',
+  [BUYER_RFQS]: 'مشاهدهٔ استعلام‌های محرمانهٔ سازمان خریدار',
+  [SUPPLIER_INVITATIONS]: 'استعلام‌هایی که سازمان شما به آن‌ها دعوت شده است',
   '/suppliers': 'بررسی مشخصات و وضعیت تأمین‌کنندگان',
   '/returns': 'پیگیری درخواست‌های بازگشت کالا',
   '/maintenance': 'برنامه و سوابق نگهداری',
@@ -101,11 +105,11 @@ export default async function HomePage() {
   const isPlatform = roles.includes('SYSTEM_ADMIN') && actingOrganization === null;
   const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
   const shortcuts = workOrder.flatMap(href => {
-    const item = navigation.find(entry => entry.href === href);
+    const item = navigation.find(entry => (entry.destination ?? entry.href) === href);
     if (!item) return [];
     const label = href === '/marketplace' ? 'بازارگاه قطعات'
       : href === '/procurement/demands' ? 'خرید تجمیعی' : item.label;
-    return [{ ...item, href, label }];
+    return [{ ...item, destination: href, label }];
   }).slice(0, 6);
   const scopeName = organizationName ?? (
     actingOrganization ? 'سازمان فعال' : isPlatform ? 'مدیریت سراسری رستا' : 'حساب کاربری رستا'
@@ -170,15 +174,16 @@ export default async function HomePage() {
         <section className={styles.shortcuts} aria-labelledby="home-shortcuts">
           <h2 id="home-shortcuts" className="text-lg font-bold text-content">دسترسی سریع</h2>
           <ul className={styles.shortcutGrid}>
-            {shortcuts.map(({ href, label }) => {
-              const Icon = portalNavAppearance(href)?.icon;
+            {shortcuts.map(({ href, label, destination }) => {
+              const Icon = portalNavAppearance(destination)?.icon;
+              const descriptionId = `shortcut-${destination.replace(/^\//, '').replace(/[^a-z0-9-]/g, '-')}`;
               return (
                 <li key={href}>
-                  <Link href={href} className={styles.shortcut} aria-label={label} aria-describedby={`shortcut-${href.slice(1).replaceAll('/', '-')}`}>
+                  <Link href={href} className={styles.shortcut} aria-label={label} aria-describedby={descriptionId}>
                     <span className={styles.shortcutIcon}>{Icon ? <Icon size={22} strokeWidth={1.8} aria-hidden /> : null}</span>
                     <span className={styles.shortcutText}>
                       <strong>{label}</strong>
-                      <small id={`shortcut-${href.slice(1).replaceAll('/', '-')}`}>{WORK_DESCRIPTION[href]}</small>
+                      <small id={descriptionId}>{WORK_DESCRIPTION[destination]}</small>
                     </span>
                     <ArrowUpLeft size={17} className={styles.shortcutArrow} aria-hidden />
                   </Link>

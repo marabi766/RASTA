@@ -1,0 +1,153 @@
+import { randomBytes } from 'node:crypto';
+import type { WebSession } from '@/server/session';
+import { actingAccessToken } from '@/test/session-token';
+import { searchEntries, type SearchEntry } from './search/match';
+
+let mockSession: WebSession;
+jest.mock('@/server/current-session', () => ({ currentSession: async () => mockSession }));
+jest.mock('@/server/identity', () => ({
+  ...jest.requireActual('@/server/identity'),
+  fetchCurrentUser: async () => ({
+    kind: 'USER',
+    user: { id: 'U1', username: 'test', status: 'ACTIVE', memberships: [] },
+  }),
+}));
+jest.mock('@/server/organizations', () => ({
+  fetchOrganization: async () => ({ kind: 'NOT_FOUND' }),
+  fetchOrganizationDirectory: async () => ({ kind: 'FORBIDDEN' }),
+}));
+jest.mock('@/server/assets', () => ({ fetchAssets: async () => ({ kind: 'FORBIDDEN' }) }));
+jest.mock('@/server/projects', () => ({ fetchProjects: async () => ({ kind: 'FORBIDDEN' }) }));
+jest.mock('@/server/inventory', () => ({ fetchWarehouses: async () => ({ kind: 'FORBIDDEN' }) }));
+
+beforeEach(() => {
+  jest.resetModules();
+  jest.replaceProperty(process, 'env', {
+    ...process.env,
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+    OIDC_CLIENT_ID: 'rasta-web',
+    WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+    WEB_SESSION_SECRET: randomBytes(32).toString('hex'),
+    WEB_HAS_DISCOVERY_PAGES: 'true',
+  });
+});
+afterEach(() => jest.restoreAllMocks());
+
+function session(roles: string[], global: string[] = []): WebSession {
+  return {
+    subject: 'U1',
+    username: 'test',
+    organizationId: 'ORG-A',
+    accessToken: actingAccessToken('ORG-A', roles, { realm_access: { roles: global } }),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'test-refresh',
+    csrfToken: 'test-csrf',
+    issuedAt: 1_900_000_000,
+  };
+}
+
+const purchase = ['/marketplace', '/orders'];
+const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
+const buyer = '/procurement/discovery?view=buyer';
+const supplier = '/procurement/discovery?view=supplier';
+const journey = (href: string): boolean =>
+  purchase.includes(href) || href.startsWith('/procurement/');
+
+async function portal(actor: WebSession, expected: readonly string[]): Promise<SearchEntry[]> {
+  mockSession = actor;
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { default: HomePage } = await import('./page');
+  const { loadSearchCatalog } = await import('./search/catalog');
+  const home = document.createElement('div');
+  home.innerHTML = renderToStaticMarkup(await HomePage());
+  const links = (selector: string): string[] =>
+    Array.from(home.querySelectorAll(selector), (a) => a.getAttribute('href') ?? '').filter(
+      journey,
+    );
+  const { entries } = await loadSearchCatalog(actor);
+  const hrefs = entries.map(({ href }) => href).filter(journey);
+  expect(hrefs.map((href) => href.split('&ctx=')[0]).sort()).toEqual([...expected].sort());
+  expect(links('nav a').sort()).toEqual([...hrefs].sort());
+  expect(links('[aria-labelledby="home-shortcuts"] a')).toEqual(
+    expected.map((path) => hrefs.find((href) => href.split('&ctx=')[0] === path)),
+  );
+  for (const href of hrefs) {
+    if (href.includes('?')) expect(href).toMatch(/&ctx=[A-Za-z0-9_-]+$/);
+    expect(href).not.toContain(actor.organizationId);
+  }
+  return entries;
+}
+
+it.each([
+  { modules: ['parts'], links: purchase },
+  { modules: ['procurement'], links: grouped },
+  { modules: ['procurement', 'rfq'], links: [...grouped, buyer, supplier] },
+  { modules: ['parts', 'procurement'], links: [...purchase, ...grouped] },
+  { modules: ['parts', 'procurement', 'rfq'], links: [...purchase, ...grouped, buyer, supplier] },
+])('agrees across sidebar, home and search with $modules', async ({ modules, links }) => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
+  const entries = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
+  expect(searchEntries(entries, 'RFQ')).toHaveLength(modules.includes('rfq') ? 2 : 0);
+  expect(searchEntries(entries, 'خرید مستقیم قطعات')).toHaveLength(
+    modules.includes('parts') ? 1 : 0,
+  );
+  expect(searchEntries(entries, 'خرید تجمیعی')).toHaveLength(
+    modules.includes('procurement') ? 2 : 0,
+  );
+});
+
+it('keeps the existing journeys usable in a build without discovery pages', async () => {
+  process.env.WEB_HAS_DISCOVERY_PAGES = 'false';
+  await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), [...purchase, grouped[0]]);
+});
+
+it('uses configured issuer and invitation grants independently of demand and parts roles', async () => {
+  process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'FLEET_MANAGER';
+  process.env.WEB_PROCUREMENT_SUPPLIER_ROLES = 'WORKSHOP';
+  await portal(session(['FLEET_MANAGER']), [buyer]);
+  await portal(session(['WORKSHOP']), [supplier]);
+  await portal(session(['SUPPLIER']), purchase);
+});
+
+it('excludes oversight and platform roles from confidential discovery even with tenant grants', async () => {
+  const roles = ['PROCUREMENT_USER', 'SUPPLIER'];
+  await portal(session([...roles, 'AUDITOR']), []);
+  await portal(session(roles, ['SYSTEM_ADMIN']), purchase);
+});
+
+function traverse(direction: 'back' | 'forward'): Promise<void> {
+  return new Promise((resolve) => {
+    window.addEventListener('popstate', () => resolve(), { once: true });
+    history[direction]();
+  });
+}
+
+it('rebuilds links on a switch and discards stale tabs and cursors on history traversal', async () => {
+  const a = {
+    ...session(['SUPPLIER']),
+    accessToken: actingAccessToken('ORG-A', ['SUPPLIER'], {
+      org_ids: ['ORG-A', 'ORG-B'],
+      org_roles: ['ORG-A:SUPPLIER', 'ORG-B:PROCUREMENT_USER'],
+    }),
+  };
+  const b = { ...a, organizationId: 'ORG-B' };
+  const invited = await portal(a, [...purchase, supplier]);
+  const buying = await portal(b, [...purchase, ...grouped, buyer]);
+  const { pageParams } = await import('@/server/page-context');
+  const params = (actor: WebSession) =>
+    pageParams(actor, Object.fromEntries(new URLSearchParams(location.search)));
+  const [invitation] = searchEntries(invited, 'دعوت تأمین‌کننده');
+  const [rfq] = searchEntries(buying, 'RFQ');
+  if (!invitation || !rfq) throw new Error('Missing RFQ navigation');
+  history.replaceState(null, '', invitation.href + '&cursor=first');
+  expect(await params(a)).toEqual({ view: 'supplier', cursor: 'first' });
+  history.pushState(null, '', rfq.href);
+  await traverse('back');
+  expect(location.search).toContain('cursor=first');
+  expect(await params(b)).toEqual({});
+  await traverse('forward');
+  expect(await params(b)).toEqual({ view: 'buyer' });
+  expect(await params(a)).toEqual({});
+  history.replaceState(null, '', '/');
+});

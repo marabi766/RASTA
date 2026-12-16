@@ -53,10 +53,16 @@ it.each([
   ['procurement', '/procurement/demands', '/returns'],
   ['procurement', '/procurement/demands', '/procurement/rfqs'],
   ['procurement', '/procurement/demands', '/procurement/aggregations/A1/rfq'],
+  ['procurement', '/procurement/discovery', '/procurement/discovery/R1'],
+  ['procurement', '/procurement/discovery', '/procurement/discovery?view=buyer'],
+  ['procurement', '/procurement/discovery', '/procurement/discovery?view=supplier'],
+  ['procurement', '/procurement/discovery', '/procurement/discovery?view=all&view=%62uyer'],
+  ['parts', '/orders', '/procurement/discovery'],
 ] as const)(
   'shows only enabled links and blocks direct requests with %s (%s, %s)',
   async (enabled, visible, hidden) => {
     restart(enabled);
+    jest.replaceProperty(process, 'env', { ...process.env, WEB_HAS_DISCOVERY_PAGES: 'true' });
     const { middleware } = await import('./middleware');
     const { portalNavForSession } = await import('./server/portal-nav');
     const links = portalNavForSession(session).map((item) => item.href);
@@ -76,7 +82,7 @@ it.each([
     expect((await request(visible)).headers.get('x-middleware-next')).toBe('1');
     for (const response of [
       await request(hidden),
-      await request(hidden + '.rsc'),
+      await request(hidden.replace(/^[^?]+/, '$&.rsc')),
       await request(hidden, 'POST'),
     ]) {
       expect(response.status).toBe(404);
