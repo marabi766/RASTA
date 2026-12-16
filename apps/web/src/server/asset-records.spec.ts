@@ -526,12 +526,14 @@ describe('reading', () => {
   describe('insurance comparison', () => {
     const previous = process.env.RASTA_PROVINCE_PROFILE;
     beforeEach(() => {
+      jest.useFakeTimers({ now: new Date('2027-01-10T23:59:59.999Z') });
       process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
         provinceId: 'test',
         modules: ['insurance'],
       });
     });
     afterEach(() => {
+      jest.useRealTimers();
       if (previous === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
       else process.env.RASTA_PROVINCE_PROFILE = previous;
     });
@@ -571,6 +573,49 @@ describe('reading', () => {
         data: comparison,
       });
       expect(urls).toEqual([`http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes`]);
+    });
+
+    it.each([
+      ['short', comparison.window.validFrom, '2027-01-11T01:00:00Z'],
+      ['extended', comparison.window.validFrom, '2028-01-12T00:00:00Z'],
+      ['shifted', '2027-01-11T05:00:00Z', '2028-01-11T05:00:00Z'],
+      ['day after tomorrow', '2027-01-12T00:00:00Z', '2028-01-12T00:00:00Z'],
+    ])('discards the entire response for a wrong term (%s)', async (_, validFrom, validTo) => {
+      const { impl } = answering({
+        ...comparison,
+        window: { ...comparison.window, validFrom, validTo },
+      });
+      const result = await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET));
+      expect(result).toMatchObject({ kind: 'MALFORMED' });
+      expect(result).not.toHaveProperty('data');
+    });
+
+    it('checks tomorrow when the response arrives across UTC midnight', async () => {
+      const { impl } = answering(comparison);
+      const delayed: typeof fetch = (...args) => {
+        jest.setSystemTime(new Date(comparison.window.validFrom));
+        return impl(...args);
+      };
+      expect(await withFetch(delayed, () => fetchInsuranceQuotes(SESSION, ASSET))).toMatchObject({
+        kind: 'MALFORMED',
+      });
+    });
+
+    it('accepts a year rollover with exactly 365 days across a leap day', async () => {
+      jest.setSystemTime(new Date('2027-12-31T23:59:59.999Z'));
+      const payload = {
+        ...comparison,
+        window: {
+          ...comparison.window,
+          validFrom: '2028-01-01T00:00:00.000Z',
+          validTo: '2028-12-31T00:00:00.000Z',
+        },
+      };
+      const { impl } = answering(payload);
+      expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toEqual({
+        kind: 'OK',
+        data: payload,
+      });
     });
 
     it.each([{ source: 'LIVE' }, { policyNumber: 'private' }])(

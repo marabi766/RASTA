@@ -1,6 +1,7 @@
 import type { AssetEnv } from '../config/env';
 import { z } from 'zod';
 import {
+  INSURANCE_FIXTURE_DAYS,
   insuranceOfferSchema,
   insuranceWindowSchema,
   type InsuranceComparison,
@@ -22,7 +23,6 @@ const responseSchema = z.strictObject({
   window: insuranceWindowSchema,
   offer: insuranceOfferSchema,
 });
-const SAMPLE_DAYS = 365;
 
 function fixture(premiumMinor: bigint, deductibleMinor: bigint): InsuranceProvider {
   return {
@@ -73,7 +73,7 @@ export class FixtureInsuranceComparison {
     const start = new Date(now);
     start.setUTCHours(24, 0, 0, 0);
     const end = new Date(start);
-    end.setUTCDate(end.getUTCDate() + SAMPLE_DAYS);
+    end.setUTCDate(end.getUTCDate() + INSURANCE_FIXTURE_DAYS);
     const window = Object.freeze({
       coverage: 'THIRD_PARTY',
       validFrom: start.toISOString(),

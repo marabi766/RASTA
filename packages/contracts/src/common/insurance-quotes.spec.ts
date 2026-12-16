@@ -58,4 +58,15 @@ describe('insurance comparison wire contract', () => {
       expect(insuranceWindowSchema.safeParse({ ...window, validTo }).success).toBe(false);
     },
   );
+
+  it.each([
+    ['one hour', window.validFrom, '2028-02-29T01:00:00Z'],
+    ['364 days', window.validFrom, '2029-02-27T00:00:00Z'],
+    ['366 days', window.validFrom, '2029-03-01T00:00:00Z'],
+    ['shifted', '2028-02-29T01:00:00Z', '2029-02-28T01:00:00Z'],
+    ['fractional start', '2028-02-29T00:00:00.0001Z', window.validTo],
+    ['fractional end', window.validFrom, '2029-02-28T00:00:00.0001Z'],
+  ])('rejects a non-fixture term (%s)', (_, validFrom, validTo) => {
+    expect(insuranceWindowSchema.safeParse({ ...window, validFrom, validTo }).success).toBe(false);
+  });
 });

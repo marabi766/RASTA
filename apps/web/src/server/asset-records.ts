@@ -178,6 +178,14 @@ const inspectionSchema = z.object({
 
 export type InspectionSummary = z.infer<typeof inspectionSchema>;
 
+// ADR-046. Read the server clock at validation time, including on requests spanning midnight.
+export function insuranceComparisonSchemaFor(clock: () => Date): typeof insuranceComparisonSchema {
+  return insuranceComparisonSchema.refine(({ window }) => {
+    const tomorrow = new Date(clock());
+    return Date.parse(window.validFrom) === tomorrow.setUTCHours(24, 0, 0, 0);
+  });
+}
+
 export async function fetchInsuranceQuotes(
   session: WebSession,
   assetId: string,
@@ -187,7 +195,7 @@ export async function fetchInsuranceQuotes(
   return readFromGateway(
     session,
     `/v1/assets/${encodeURIComponent(assetId)}/insurance-quotes`,
-    insuranceComparisonSchema,
+    insuranceComparisonSchemaFor(() => new Date()),
   );
 }
 

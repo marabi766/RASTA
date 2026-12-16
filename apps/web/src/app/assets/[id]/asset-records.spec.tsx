@@ -319,16 +319,27 @@ describe('fixture comparison', () => {
     expect(screen.queryByText(title)).toBeNull();
   });
 
-  it('withholds amounts when the proposed window has already started', () => {
+  it.each([
+    ['already started', new Date(comparison.window.validFrom), comparison.window],
+    ['one hour', NOW, { ...comparison.window, validTo: '2027-01-11T01:00:00Z' }],
+    ['extended', NOW, { ...comparison.window, validTo: '2028-01-12T00:00:00Z' }],
+    [
+      'shifted',
+      NOW,
+      { ...comparison.window, validFrom: '2027-01-11T01:00:00Z', validTo: '2028-01-11T01:00:00Z' },
+    ],
+    ['too early to quote', new Date('2027-01-09T23:59:59.999Z'), comparison.window],
+  ] as const)('withholds both samples for an invalid window (%s)', (_, now, window) => {
     render(
       <AssetRecords
         policies={ok([])}
         inspections={ok([])}
-        now={new Date(comparison.window.validFrom)}
-        quotes={ok(comparison)}
+        now={now}
+        quotes={ok({ ...comparison, window })}
       />,
     );
     expect(screen.getByText('مقایسهٔ بیمه در دسترس نیست.')).toBeInTheDocument();
+    expect(screen.queryByText(/بیمه‌گر نمونه/)).toBeNull();
     expect(screen.queryByText(/ریال/)).toBeNull();
   });
 });

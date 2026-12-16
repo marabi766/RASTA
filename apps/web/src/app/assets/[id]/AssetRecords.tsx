@@ -15,6 +15,7 @@ import { formatJalaliDateLong, formatMoney, toPersianDigits } from '@/lib/format
 import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import type { ReadResult } from '@/server/assets';
 import {
+  insuranceComparisonSchemaFor,
   validityWindowOf,
   type InspectionSummary,
   type InsurancePolicySummary,
@@ -291,7 +292,8 @@ export function AssetRecords({
           title="مقایسهٔ آزمایشی بیمه"
           description="همهٔ نام‌ها و مبالغ نمونه‌اند. استعلام واقعی، صدور، تمدید و پرداخت انجام نمی‌شود."
         >
-          {quotes.kind === 'OK' && Date.parse(quotes.data.window.validFrom) > now.getTime() ? (
+          {quotes.kind === 'OK' &&
+          insuranceComparisonSchemaFor(() => now).safeParse(quotes.data).success ? (
             <InsuranceQuotes data={quotes.data} />
           ) : (
             <Alert tone="info">مقایسهٔ بیمه در دسترس نیست.</Alert>
