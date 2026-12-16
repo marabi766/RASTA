@@ -333,7 +333,7 @@ export class DemandService {
   }
 
   /**
-   * Cancellation and RFQ issuance require the issuer's role and ownership before key lookup.
+   * Cancellation requires the issuer's role and ownership before key lookup.
    * Leave status and version to fresh commands so a retry can see its own completed operation.
    */
   async assertIssuerAggregationVisible(id: string): Promise<void> {

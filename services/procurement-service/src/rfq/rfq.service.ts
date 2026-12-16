@@ -38,8 +38,7 @@ import { toRfqView } from './views';
 
 /** How many invitees' standings are asked of supplier-service at once. */
 export const STANDING_CONCURRENCY = 10;
-type BuyerAction = 'list' | 'read' | 'close' | 'cancel' | 'issueReplay';
-const BUYER_EXCLUDED_ROLES = ['SYSTEM_ADMIN', 'AUDITOR', 'SUPPLIER'];
+type BuyerAction = 'list' | 'read' | 'close' | 'cancel' | 'issueReplay' | 'issue';
 
 /**
  * RFQs: issued from a READY aggregation, closed at their deadline, cancelled (ADR-070 § 3, plan
@@ -86,13 +85,32 @@ export class RfqService {
     private readonly memberships: OpeningMemberships,
   ) {}
 
+  private async ownedAggregation(id: string): Promise<DemandAggregation> {
+    const organizationId = this.requireOrganization();
+    const aggregation = await this.demands.findAggregation(id);
+    if (!aggregation || aggregation.id !== id) throw RastaError.notFound('DemandAggregation', id);
+    assertOwnedBy(aggregation, { organizationId }, 'DemandAggregation');
+    return aggregation;
+  }
+
+  /** Authorize before a key conflict can disclose an earlier request. */
+  async assertIssueVisible(id: string): Promise<void> {
+    const aggregation = await this.ownedAggregation(id);
+    await this.withBuyerAccess('issue', { aggregation }, async () => undefined);
+  }
+
   async issue(
     aggregationId: string,
     dto: IssueRfqDto,
     fence: ClaimFence<RfqView>,
   ): Promise<RfqView> {
-    const acting = this.access.assertRfqIssuer();
-    const actor = currentActor({ requirePlatformUserId: true });
+    const aggregation = await this.ownedAggregation(aggregationId);
+    const acting = await this.withBuyerAccess('issue', { aggregation }, async (caller, userId) => {
+      assertIssuable(aggregation, dto.expectedVersion);
+      // A READY aggregation has no quotations. Invitees are not bidders (ADR-070 § 5).
+      await this.verifyMemberships('issue', caller, userId, new Set());
+      return { organizationId: caller.organizationId, userId };
+    });
     const correlationId = getContext().correlationId;
     const invitees = dto.invitedSupplierOrganizationIds;
 
@@ -109,12 +127,6 @@ export class RfqService {
         { invitees: invitees.length, limit: this.env.PROCUREMENT_RFQ_MAX_INVITEES },
       );
     }
-
-    // As the caller saw it: a missing, stale or unready aggregation asks nobody anything.
-    const seen = await this.demands.findAggregation(aggregationId);
-    if (!seen) throw RastaError.notFound('DemandAggregation', aggregationId);
-    assertOwnedBy(seen, acting, 'DemandAggregation');
-    assertIssuable(seen, dto.expectedVersion);
 
     // Outside any transaction, fail closed (ADR-070 § 7).
     await this.assertInviteesEligible(invitees);
@@ -165,7 +177,7 @@ export class RfqService {
             tag: key.wrapped.tag,
           },
           issuedAt: now,
-          issuedBy: actor.userId,
+          issuedBy: acting.userId,
           issuedCorrelationId: correlationId,
         });
         await this.demands.issueRfq(tx, window, rfqId, now);
@@ -188,7 +200,7 @@ export class RfqService {
             criteriaCount: dto.criteria.length,
             criteriaDigest: digest,
             keyId,
-            issuedBy: actor.userId,
+            issuedBy: acting.userId,
             issuedAt: now.toISOString(),
           },
         });
@@ -367,11 +379,7 @@ export class RfqService {
 
   /** Resolve the target from the buyer's aggregation after the claim wait, never from stored JSON. */
   async replayIssue(aggregationId: string, dto: IssueRfqDto, stored: unknown): Promise<RfqView> {
-    const acting = this.access.assertRfqIssuer();
-    const aggregation = await this.demands.findAggregation(aggregationId);
-    if (!aggregation || aggregation.id !== aggregationId)
-      throw RastaError.notFound('DemandAggregation', aggregationId);
-    assertOwnedBy(aggregation, acting, 'DemandAggregation');
+    const aggregation = await this.ownedAggregation(aggregationId);
     if (
       !aggregation.rfqId ||
       aggregation.status !== 'RFQ_ISSUED' ||
@@ -380,7 +388,7 @@ export class RfqService {
       throw RastaError.internal('RFQ issue is inconsistent');
     const rfq = await this.repository.findRfq(aggregation.rfqId);
     if (!rfq) throw RastaError.notFound('Rfq', aggregation.rfqId);
-    assertOwnedBy(rfq, acting, 'Rfq');
+    assertOwnedBy(rfq, aggregation, 'Rfq');
     if (rfq.id !== aggregation.rfqId || rfq.aggregationId !== aggregationId)
       throw RastaError.internal('RFQ issue is inconsistent');
     return this.withBuyerAccess('issueReplay', rfq, async (caller, userId) => {
@@ -422,9 +430,6 @@ export class RfqService {
   }
 
   private assertBuyerRole(caller: RfqCaller, action: BuyerAction): void {
-    if (caller.roles.some((role) => BUYER_EXCLUDED_ROLES.includes(role))) {
-      throw RastaError.forbidden('Role excluded from buyer RFQ access');
-    }
     this.access.assertRfqBuyerRole(
       caller,
       action === 'read' || action === 'list' ? 'read' : 'command',
@@ -434,13 +439,14 @@ export class RfqService {
   /** Ownership precedes role checks. A denial must survive a rolled-back command (ADR-070 § 5). */
   private async withBuyerAccess<T>(
     action: BuyerAction,
-    rfq: Rfq | undefined,
+    target: Rfq | { aggregation: DemandAggregation } | undefined,
     work: (caller: RfqCaller, userId: string) => Promise<T>,
   ): Promise<T> {
     const context = getContext();
     const organizationId = this.requireOrganization();
-    if (rfq) assertOwnedBy(rfq, { organizationId }, 'Rfq');
+    if (target && !('aggregation' in target)) assertOwnedBy(target, { organizationId }, 'Rfq');
     try {
+      this.access.assertProcurementEnabled();
       const caller = this.access.assertRfqCaller();
       this.assertBuyerRole(caller, action);
       const actor = currentActor({ requirePlatformUserId: true });
@@ -454,6 +460,17 @@ export class RfqService {
         };
         await this.prisma.transaction(async (tx) => {
           const occurredAt = await this.clock.now(tx);
+          if (target && 'aggregation' in target) {
+            const aggregationId = target.aggregation.id;
+            return this.publisher.enqueue(tx, {
+              eventName: 'RFQ_ISSUE_DENIED',
+              aggregateId: aggregationId,
+              organizationId,
+              occurredAt,
+              payload: { ...payload, aggregationId },
+            });
+          }
+          const rfq = target;
           if (!rfq) {
             return this.publisher.enqueue(tx, {
               eventName: 'RFQ_BUYER_LIST_DENIED',

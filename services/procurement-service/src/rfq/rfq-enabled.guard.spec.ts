@@ -18,7 +18,6 @@ import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
 import { DemandRepository } from '../demand/demand.repository';
-import { DemandService } from '../demand/demand.service';
 import { EventPublisher } from '../events/publisher';
 import { PrismaService } from '../prisma/prisma.service';
 import { QuotationController } from '../quotation/quotation.controller';
@@ -276,7 +275,6 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
       { provide: RfqOpeningService, useValue: { open } },
       { provide: OpeningMemberships, useValue: { read: memberships } },
       RfqService,
-      DemandService,
       { provide: DemandRepository, useValue: { findAggregation } },
       RfqClose,
       ProcurementAccess,
@@ -685,16 +683,17 @@ it.each(buyerCommands)(
       expect(reused.text).not.toContain(supplier);
 
       jest.clearAllMocks();
-      for (const role of ['SYSTEM_ADMIN', 'AUDITOR']) {
+      const findTarget = path === issue ? findAggregation : findRfq;
+      for (const role of ['SYSTEM_ADMIN', 'SUPPLIER', 'AUDITOR']) {
         buyerRoles.splice(0, buyerRoles.length, issuer, role);
         const responses = [await send(fresh), await send(conflict), await send(retained)];
         expect(responses.map((response) => response.status)).toEqual([403, 403, 403]);
         for (const denied of responses) expect(denied.text).not.toContain(supplier);
       }
       for (const call of calls) {
-        if (path !== issue && (call === findRfq || call === enqueue)) {
-          // The global guard stops AUDITOR. SYSTEM_ADMIN reaches the service on all three keys.
-          expect(call).toHaveBeenCalledTimes(3);
+        if (call === findTarget || call === enqueue) {
+          // The global guard stops AUDITOR. Both other roles reach the service on all three keys.
+          expect(call).toHaveBeenCalledTimes(6);
         } else expect(call).not.toHaveBeenCalled();
       }
 
@@ -704,15 +703,11 @@ it.each(buyerCommands)(
         expect(denied.body.code).toBe('INSUFFICIENT_ROLE');
         expect(denied.text).not.toContain(supplier);
         // On buyer commands ownership precedes the role check, even for an invited supplier.
-        if (path !== issue) await send(key, supplier).expect(404);
+        await send(key, supplier).expect(404);
       }
       buyerRoles.splice(0, buyerRoles.length, issuer);
-      if (path === issue) {
-        expect(findRfq).not.toHaveBeenCalled();
-        expect(findAggregation).not.toHaveBeenCalled();
-      }
+      if (path === issue) expect(findRfq).not.toHaveBeenCalled();
       jest.clearAllMocks();
-      const findTarget = path === issue ? findAggregation : findRfq;
       for (const key of [conflict, fresh, retained]) {
         const foreign = await send(key, 'ORG_OTHER').expect(404);
         findTarget.mockResolvedValueOnce(null);
@@ -805,6 +800,58 @@ it('keeps invited supplier views redacted and independent of buyer membership ch
   }
 });
 
+it.each([
+  ['live supplier', 403, 'FORBIDDEN'],
+  ['revoked membership', 403, 'INSUFFICIENT_ROLE'],
+  ['identity outage', 503, 'UPSTREAM_UNAVAILABLE'],
+] as const)('checks %s on fresh issue after claiming the key', async (scenario, status, code) => {
+  const { app, findAggregation, execute, memberships, enqueue, tx, repository } = await start(
+    profile('procurement', 'rfq'),
+  );
+  try {
+    findAggregation.mockResolvedValue({
+      id: aggregationId,
+      organizationId: buyer,
+      status: 'READY',
+      version: issueBody.expectedVersion,
+    });
+    const hold = jest.fn();
+    const complete = jest.fn();
+    execute.mockImplementationOnce(async (_endpoint, _key, _body, _status, work) => ({
+      result: await work({ hold, complete }),
+      executed: true,
+    }));
+    if (scenario === 'identity outage')
+      memberships.mockRejectedValueOnce(new Error('private upstream details'));
+    else
+      memberships.mockResolvedValueOnce(
+        scenario === 'live supplier'
+          ? [{ organizationId: buyer, roles: ['SUPPLIER', 'ORGANIZATION_ADMIN'] }]
+          : [],
+      );
+    const response = await api(app, buyer).post(issue).send(issueBody).expect(status);
+    expect(response.body.code).toBe(code);
+    expect(response.text).not.toContain('private');
+    expect(response.text).not.toContain(supplier);
+    expect(memberships).toHaveBeenCalledWith('USR_TEST');
+    expect(hold).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+    expect(repository.buyerRecord).not.toHaveBeenCalled();
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({
+        eventName: 'RFQ_ISSUE_DENIED',
+        aggregateId: aggregationId,
+        organizationId: buyer,
+        payload: { aggregationId, organizationId: buyer, actorId: 'USR_TEST', refusalCode: code },
+      }),
+    );
+  } finally {
+    await app.close();
+  }
+});
+
 describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list', 'issue replay'])(
   'RFQ buyer access on %s',
   (mode) => {
@@ -888,7 +935,7 @@ describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list
         expect(repository.buyerRecord).not.toHaveBeenCalled();
         expect(complete).not.toHaveBeenCalled();
         expect(repository.invitationsOf).not.toHaveBeenCalled();
-        if (scenario.endsWith('dual role') && !replayIssue) expect(execute).not.toHaveBeenCalled();
+        if (scenario.endsWith('dual role')) expect(execute).not.toHaveBeenCalled();
         if (scenario.endsWith('dual role') || scenario === 'token bidder')
           expect(memberships).not.toHaveBeenCalled();
         if (locked && scenario === 'new bidder during verification') {
@@ -898,7 +945,22 @@ describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list
           );
         } else expect(repository.lockRfq).not.toHaveBeenCalled();
         if (status === 404) expect(enqueue).not.toHaveBeenCalled();
-        else {
+        else if (replayIssue && scenario === 'dual role') {
+          expect(enqueue).toHaveBeenCalledTimes(1);
+          expect(enqueue).toHaveBeenCalledWith(
+            tx,
+            expect.objectContaining({
+              eventName: 'RFQ_ISSUE_DENIED',
+              aggregateId: aggregationId,
+              payload: {
+                aggregationId,
+                organizationId: buyer,
+                actorId: 'USR_TEST',
+                refusalCode: 'FORBIDDEN',
+              },
+            }),
+          );
+        } else {
           expect(enqueue).toHaveBeenCalledTimes(1);
           expect(enqueue).toHaveBeenCalledWith(
             tx,

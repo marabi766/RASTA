@@ -44,6 +44,7 @@ import { procurementEnabled, type ProcurementEnv } from '../config/env';
 
 const PLATFORM_ROLE = 'SYSTEM_ADMIN';
 const OVERSIGHT_ROLE = 'AUDITOR';
+const BUYER_EXCLUDED_ROLES = [PLATFORM_ROLE, OVERSIGHT_ROLE, 'SUPPLIER'];
 const UNION_ADMIN_ROLE = 'UNION_ADMIN';
 
 /** Who is acting: the organization the signed token names, and nothing else. */
@@ -108,6 +109,9 @@ export class ProcurementAccess {
     if (!granted.some((role) => caller.roles.includes(role))) {
       throw RastaError.insufficientRole(granted, [...caller.roles]);
     }
+    if (caller.roles.some((role) => BUYER_EXCLUDED_ROLES.includes(role))) {
+      throw RastaError.forbidden('Role excluded from buyer RFQ access');
+    }
   }
 
   /** Whether the caller holds, in its own organization, a role that reads the RFQs it is invited to. */
@@ -117,7 +121,10 @@ export class ProcurementAccess {
 
   /** The buyer's list of its RFQs: the read roles, judged first (there is no row to find). */
   assertRfqBuyerReader(): Acting {
-    return this.assertBuyerRole(this.rfqReaderRoles());
+    this.assertProcurementEnabled();
+    const caller = this.assertRfqCaller();
+    this.assertRfqBuyerRole(caller, 'read');
+    return { organizationId: caller.organizationId };
   }
 
   /** The supplier's list of the RFQs it is invited to: `PROCUREMENT_SUPPLIER_ROLES`, judged first. */
@@ -160,7 +167,10 @@ export class ProcurementAccess {
    * `PROCUREMENT_RFQ_ISSUER_ROLES` names (ADR-070 § 3, default `ORGANIZATION_ADMIN`).
    */
   assertRfqIssuer(): Acting {
-    return this.assertBuyerRole(this.rfqIssuerRoles);
+    this.assertProcurementEnabled();
+    const caller = this.assertRfqCaller();
+    this.assertRfqBuyerRole(caller, 'command');
+    return { organizationId: caller.organizationId };
   }
 
   /** Records the organization's aggregation settings (Q-119 (2)). */

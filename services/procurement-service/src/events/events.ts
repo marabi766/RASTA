@@ -52,6 +52,7 @@ export const PROCUREMENT_EVENTS = {
   AGGREGATION_SETTING_CHANGED: 'AGGREGATION_SETTING_CHANGED',
   ...PROCUREMENT_RFQ_EVENTS,
   ...PROCUREMENT_QUOTATION_EVENTS,
+  RFQ_ISSUE_DENIED: 'RFQ_ISSUE_DENIED',
   RFQ_BUYER_ACCESS_DENIED: 'RFQ_BUYER_ACCESS_DENIED',
   RFQ_BUYER_LIST_DENIED: 'RFQ_BUYER_LIST_DENIED',
   RFQ_CANCELLATION_DENIED: 'RFQ_CANCELLATION_DENIED',
@@ -233,6 +234,12 @@ export const PROCUREMENT_EVENT_SCHEMAS = {
   AGGREGATION_SETTING_CHANGED: aggregationSettingChangedPayload,
   ...PROCUREMENT_RFQ_EVENT_SCHEMAS,
   ...PROCUREMENT_QUOTATION_EVENT_SCHEMAS,
+  RFQ_ISSUE_DENIED: z.strictObject({
+    aggregationId: id,
+    organizationId: id,
+    actorId: id,
+    refusalCode: z.enum(ERROR_CODES),
+  }),
   RFQ_BUYER_ACCESS_DENIED: z.strictObject({
     ...rfqDecisionFields,
     action: z.enum(['read', 'close', 'issueReplay']),

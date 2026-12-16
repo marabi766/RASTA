@@ -70,6 +70,12 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     quotationCount: 1,
     outcome: 'OPENED',
   },
+  RFQ_ISSUE_DENIED: {
+    aggregationId: 'AGG_1',
+    organizationId: 'ORG_BUYER',
+    actorId: 'USR_1',
+    refusalCode: 'FORBIDDEN',
+  },
   RFQ_BUYER_ACCESS_DENIED: {
     actorId: 'USR_1',
     rfqId: RFQ,
@@ -203,7 +209,9 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
 const KEY_OF = (name: ProcurementEventName): string =>
   name === 'AGGREGATION_SETTING_CHANGED' || name === 'RFQ_BUYER_LIST_DENIED'
     ? 'ORG_BUYER'
-    : name.startsWith('RFQ_') || name.startsWith('QUOTATION_') || name === 'QUOTATIONS_OPENED'
+    : (name.startsWith('RFQ_') && name !== 'RFQ_ISSUE_DENIED') ||
+        name.startsWith('QUOTATION_') ||
+        name === 'QUOTATIONS_OPENED'
       ? RFQ
       : 'AGG_1';
 
@@ -225,6 +233,7 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       'QUOTATION_REVISED',
       'QUOTATION_WITHDRAWN',
       'QUOTATION_ACCESSED',
+      'RFQ_ISSUE_DENIED',
       'RFQ_BUYER_ACCESS_DENIED',
       'RFQ_BUYER_LIST_DENIED',
       'RFQ_CANCELLATION_DENIED',

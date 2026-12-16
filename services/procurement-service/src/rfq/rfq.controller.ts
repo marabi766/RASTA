@@ -11,7 +11,6 @@ import {
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
-import { DemandService } from '../demand/demand.service';
 import {
   IdempotencyStore,
   idempotentRequest,
@@ -84,7 +83,6 @@ export class AggregationRfqController {
   constructor(
     private readonly rfqs: RfqService,
     private readonly idempotency: IdempotencyStore,
-    private readonly demands: DemandService,
   ) {}
 
   @RequirePlatformUserId()
@@ -113,10 +111,9 @@ export class AggregationRfqController {
       'RFQ_ISSUED and RFQ_ISSUED (identifiers, the quantity, the nature, the deadline, the invitees, ' +
       'the criteria by count and digest — never a label). One RFQ per aggregation. ' +
       'The caller holds a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in ' +
-      'the organization the request acts for — any other role is 403 INSUFFICIENT_ROLE before ' +
-      'anything is read — and the aggregation is that organization’s: one of any other ' +
-      'organization and one that does not exist are both 404 (S-03). AUDITOR, the platform ' +
-      `administrator and a service token are refused (403) before anything is read. Replay checks buyer access again. ${BUYER_CHECKS} ${COMMAND_NOTE}`,
+      'the acting organization. Foreign and missing aggregations both return 404. ' +
+      'RFQ_ISSUE_DENIED records access denials on the owned aggregation. Replay checks ' +
+      `buyer access again against the issued RFQ. ${BUYER_CHECKS} ${COMMAND_NOTE}`,
   })
   async issue(
     @Param('id') id: string,
@@ -125,7 +122,7 @@ export class AggregationRfqController {
   ): Promise<RfqView> {
     const key = idempotentRequest(headers);
     // A conflicting key can be rejected before either callback runs.
-    await this.demands.assertIssuerAggregationVisible(id);
+    await this.rfqs.assertIssueVisible(id);
     const { result } = await this.idempotency.execute<RfqView>(
       ISSUE_RFQ_ENDPOINT,
       key,

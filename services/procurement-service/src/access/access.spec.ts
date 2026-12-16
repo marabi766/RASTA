@@ -128,6 +128,14 @@ describe('ProcurementAccess.assertRfqIssuer (cancelling an aggregation, ADR-070 
     expect(issuer(access, overrides as Partial<RequestContext>)).toEqual({ code });
   });
 
+  it('excludes suppliers even alongside an issuer grant or explicitly configured as issuers', () => {
+    const configured = new ProcurementAccess(env({ PROCUREMENT_RFQ_ISSUER_ROLES: 'SUPPLIER' }));
+    expect(issuer(access, { roles: ['ORGANIZATION_ADMIN', 'SUPPLIER'] })).toEqual({
+      code: 'FORBIDDEN',
+    });
+    expect(issuer(configured, { roles: ['SUPPLIER'] })).toEqual({ code: 'FORBIDDEN' });
+  });
+
   it('follows its own configuration, apart from the demand roles', () => {
     const configured = new ProcurementAccess(
       env({ PROCUREMENT_RFQ_ISSUER_ROLES: 'PROCUREMENT_USER' }),
