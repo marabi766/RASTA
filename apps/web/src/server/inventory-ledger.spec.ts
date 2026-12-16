@@ -11,7 +11,7 @@ import { actingAccessToken } from '@/test/session-token';
  * outcomes a degraded service or a stranger's id become.
  */
 
-const SESSION: WebSession = {
+const SESSION = {
   subject: 'USR_1',
   username: 'owner',
   organizationId: 'ORG_OWNER',
@@ -20,7 +20,7 @@ const SESSION: WebSession = {
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf',
   issuedAt: 1_900_000_000,
-};
+} satisfies WebSession;
 
 beforeEach(() => {
   jest.replaceProperty(process, 'env', {
@@ -262,18 +262,111 @@ describe('the shipments', () => {
     ).toStrictEqual(WITHHELD);
   });
 
-  it('reads consignee tracking without disclosing identity fields', async () => {
+  it.each([undefined, INCOMING.organizationId])(
+    'binds consignee tracking to the incoming detail without disclosing identities %#',
+    async (organizationId) => {
+      const { impl, urls } = answering({
+        ...TRACKING,
+        organizationId,
+        consigneeOrganizationId: INCOMING.consigneeOrganizationId,
+      });
+      expect(
+        await withFetch(impl, () => fetchShipmentTracking(recipient, SHIPMENT_ID, INCOMING)),
+      ).toStrictEqual({
+        kind: 'OK',
+        data: { shipmentId: SHIPMENT_ID, status: SHIPMENT.status, events: [] },
+      });
+      expect(urls).toEqual([`http://gateway.test:3000/v1/shipments/${SHIPMENT_ID}/tracking`]);
+    },
+  );
+
+  it.each([
+    { originWarehouseId: 'WHS_OTHER' },
+    { consigneeOrganizationId: 'ORG_OTHER' },
+    { organizationId: FOREIGN.organizationId },
+    { shipmentId: 'SHP_OTHER' },
+  ])('rejects a substitution even with an explicit origin owner %j', async (change) => {
+    const { impl } = answering({ ...TRACKING, organizationId: SHIPMENT.organizationId, ...change });
+    expect(
+      await withFetch(impl, () => fetchShipmentTracking(SESSION, SHIPMENT_ID, SHIPMENT)),
+    ).toStrictEqual(WITHHELD);
+  });
+
+  it.each([
+    { originWarehouseId: 'WHS_OTHER' },
+    { organizationId: 'ORG_OTHER' },
+    { organizationId: SESSION.organizationId },
+  ])('rejects substituted incoming tracking even for the right consignee %j', async (change) => {
     const { impl, urls } = answering({
       ...TRACKING,
-      consigneeOrganizationId: SESSION.organizationId,
+      consigneeOrganizationId: INCOMING.consigneeOrganizationId,
+      ...change,
     });
+    expect(
+      await withFetch(impl, () => fetchShipmentTracking(recipient, SHIPMENT_ID, INCOMING)),
+    ).toStrictEqual(WITHHELD);
+    expect(urls).toHaveLength(1);
+  });
+
+  it.each([
+    { session: SESSION, detail: FOREIGN },
+    { session: SESSION, detail: { ...SHIPMENT, id: 'SHP_OTHER' } },
+    { session: recipient, detail: SHIPMENT },
+    { session: SESSION, detail: INCOMING },
+    { session: reader('AUDITOR', 'DRIVER'), detail: SHIPMENT },
+  ])(
+    'rechecks the supplied shipment against the request and roles %#',
+    async ({ session, detail }) => {
+      const { impl } = answering({
+        ...TRACKING,
+        organizationId: detail.organizationId,
+        consigneeOrganizationId: detail.consigneeOrganizationId,
+      });
+      expect(
+        await withFetch(impl, () => fetchShipmentTracking(session, SHIPMENT_ID, detail)),
+      ).toStrictEqual(WITHHELD);
+    },
+  );
+
+  it('pins the supplied origin detail before tracking starts', async () => {
+    const detail = { ...SHIPMENT };
+    const { impl, urls } = answering({ ...TRACKING, organizationId: SHIPMENT.organizationId });
+    const result = await withFetch(impl, () => {
+      const pending = fetchShipmentTracking(SESSION, SHIPMENT_ID, detail);
+      detail.originWarehouseId = 'WHS_OTHER';
+      return pending;
+    });
+    expect(result.kind).toBe('OK');
+    expect(urls).toHaveLength(1);
+  });
+
+  it('checks incoming endpoints against detail even without a supplied shipment', async () => {
+    const tracking = answering({ ...TRACKING, consigneeOrganizationId: SESSION.organizationId });
+    const detail = answering({ ...INCOMING, originWarehouseId: 'WHS_OTHER' });
+    const impl = trackingWithDetail(tracking.impl, detail.impl);
+    expect(
+      await withFetch(impl, () => fetchShipmentTracking(recipient, SHIPMENT_ID)),
+    ).toStrictEqual(WITHHELD);
+    expect(detail.urls).toHaveLength(1);
+  });
+
+  it('accepts a verified incoming shipment on a standalone read', async () => {
+    const tracking = answering({ ...TRACKING, consigneeOrganizationId: SESSION.organizationId });
+    const impl = trackingWithDetail(tracking.impl, answering(INCOMING).impl);
     expect(
       await withFetch(impl, () => fetchShipmentTracking(recipient, SHIPMENT_ID)),
     ).toStrictEqual({
       kind: 'OK',
       data: { shipmentId: SHIPMENT_ID, status: SHIPMENT.status, events: [] },
     });
-    expect(urls).toHaveLength(1);
+  });
+
+  it('rejects a claimed origin owner when the fetched shipment belongs to another tenant', async () => {
+    const tracking = answering({ ...TRACKING, organizationId: SHIPMENT.organizationId });
+    const impl = trackingWithDetail(tracking.impl, answering(FOREIGN).impl);
+    expect(await withFetch(impl, () => fetchShipmentTracking(SESSION, SHIPMENT_ID))).toStrictEqual(
+      WITHHELD,
+    );
   });
 
   it.each([

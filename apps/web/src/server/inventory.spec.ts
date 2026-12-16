@@ -384,7 +384,9 @@ describe('inventory response binding', () => {
       data: INCOMING,
     });
     expect(
-      await withFetch(answering(TRACKING).impl, () => fetchShipmentTracking(admin, INCOMING.id)),
+      await withFetch(answering(TRACKING).impl, () =>
+        fetchShipmentTracking(admin, INCOMING.id, INCOMING),
+      ),
     ).toStrictEqual({
       kind: 'OK',
       data: { shipmentId: INCOMING.id, status: INCOMING.status, events: [] },
@@ -400,7 +402,9 @@ describe('inventory response binding', () => {
       await withFetch(answering(INCOMING).impl, () => fetchShipment(SESSION, INCOMING.id)),
     ).toStrictEqual(withheld);
     expect(
-      await withFetch(answering(TRACKING).impl, () => fetchShipmentTracking(SESSION, INCOMING.id)),
+      await withFetch(answering(TRACKING).impl, () =>
+        fetchShipmentTracking(SESSION, INCOMING.id, INCOMING),
+      ),
     ).toStrictEqual(withheld);
   });
 
@@ -448,9 +452,9 @@ describe('inventory response binding', () => {
     },
   ])('rejects unbound tracking for %j', async (change) => {
     const { impl } = answering({ ...TRACKING, ...change });
-    expect(await withFetch(impl, () => fetchShipmentTracking(admin, INCOMING.id))).toStrictEqual(
-      withheld,
-    );
+    expect(
+      await withFetch(impl, () => fetchShipmentTracking(admin, INCOMING.id, INCOMING)),
+    ).toStrictEqual(withheld);
   });
 
   it.each([

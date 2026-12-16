@@ -176,8 +176,11 @@ const trackingSchema = z.object({
 
 export type ShipmentTracking = z.infer<typeof trackingSchema>;
 
-// TrackingView names the consignee and warehouse. Verify a missing owner
-// against the same shipment before accepting the origin side.
+// ADR-056 TrackingView names both endpoints but normally omits the owner.
+// Bind every tracking response to the shipment, including consignee reads.
+const trackingDetail = shipmentIdentity.extend({
+  originWarehouseId: shipmentSchema.shape.originWarehouseId,
+});
 const trackingIdentity = shipmentSchema
   .pick({
     originWarehouseId: true,
@@ -369,29 +372,38 @@ export function fetchShipment(
 export function fetchShipmentTracking(
   session: WebSession,
   shipmentId: string,
+  shipment?: Readonly<z.infer<typeof trackingDetail>>,
 ): Promise<ReadResult<ShipmentTracking>> {
   const visibility = shipmentVisibility(session);
   const path = `/v1/shipments/${encodeURIComponent(shipmentId)}`;
+  // Snapshot the page's detail before the request. Standalone reads must
+  // resolve the same identity using the credential pinned by read().
+  const supplied = shipment === undefined ? undefined : trackingDetail.safeParse(shipment);
   return read(session, `${path}/tracking`, trackingSchema, async (body, tenant, credential) => {
     const item = trackingIdentity.safeParse(body);
     if (!item.success || item.data.shipmentId !== shipmentId) return false;
     const { organizationId, consigneeOrganizationId, originWarehouseId } = item.data;
-    if (visibility.consignee && consigneeOrganizationId === tenant) return true;
-    if (!visibility.origin) return false;
-    if (organizationId !== undefined) return organizationId === tenant;
+    const possibleOrigin =
+      visibility.origin && (organizationId === undefined || organizationId === tenant);
+    const possibleConsignee = visibility.consignee && consigneeOrganizationId === tenant;
+    if (!possibleOrigin && !possibleConsignee) return false;
 
-    const detail = await callGateway<unknown>({
-      baseUrl: webServerEnv().API_GATEWAY_URL,
-      path,
-      credential,
-    });
-    const shipment = shipmentSchema.safeParse(detail.data);
+    let detail = supplied;
+    if (detail === undefined) {
+      const response = await callGateway<unknown>({
+        baseUrl: webServerEnv().API_GATEWAY_URL,
+        path,
+        credential,
+      });
+      detail = shipmentSchema.safeParse(response.data);
+    }
     return (
-      shipment.success &&
-      shipment.data.id === shipmentId &&
-      shipment.data.organizationId === tenant &&
-      shipment.data.originWarehouseId === originWarehouseId &&
-      shipment.data.consigneeOrganizationId === consigneeOrganizationId
+      detail.success &&
+      detail.data.id === shipmentId &&
+      matchesShipmentSide(detail.data, tenant, visibility) &&
+      (organizationId === undefined || organizationId === detail.data.organizationId) &&
+      detail.data.originWarehouseId === originWarehouseId &&
+      detail.data.consigneeOrganizationId === consigneeOrganizationId
     );
   });
 }
