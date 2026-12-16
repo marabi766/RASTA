@@ -29,6 +29,7 @@ import {
 } from '../shared/idempotency';
 import { ENV } from '../tokens';
 import { criteriaDigest, type IssueRfqDto } from './dto';
+import { RfqClose } from './rfq-close';
 import { AggregationRfqController, RfqController } from './rfq.controller';
 import { RfqRepository } from './rfq.repository';
 import { RfqService } from './rfq.service';
@@ -135,6 +136,9 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     invitationsOf: jest.fn().mockResolvedValue(new Map()),
     // Deliberately return the buyer's row even to a different tenant.
     findRfq: jest.fn().mockResolvedValue(rfq),
+    lockRfq: jest.fn(),
+    moveRfq: jest.fn(),
+    countStandingQuotations: jest.fn().mockResolvedValue(0),
     buyerRecord: jest.fn().mockResolvedValue({ rfq, criteria: [] }),
     invitedRecord: jest.fn(async (org: string) => (org === supplier ? { rfq } : null)),
   };
@@ -156,11 +160,13 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     },
   );
   const enqueue = jest.fn();
-  const transaction = async (work: (tx: object) => Promise<unknown>) => work({});
+  const tx = {};
+  const transaction = async (work: (tx: object) => Promise<unknown>) => work(tx);
   const module = await Test.createTestingModule({
     controllers: [AggregationRfqController, RfqController, QuotationController],
     providers: [
       RfqService,
+      RfqClose,
       ProcurementAccess,
       QuotationService,
       AllExceptionsFilter,
@@ -175,7 +181,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
       { provide: IdempotencyStore, useValue: { execute } },
       { provide: RfqRepository, useValue: repository },
       { provide: QuotationRepository, useValue: { findOwn, receiptSnapshot } },
-      { provide: PrismaService, useValue: { transaction } },
+      { provide: PrismaService, useValue: { transaction, client: tx } },
       { provide: DatabaseClock, useValue: { now: () => rfq.issuedAt } },
       { provide: EventPublisher, useValue: { enqueue } },
     ],
@@ -193,6 +199,8 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
   await app.init();
   return {
     app,
+    repository,
+    tx,
     buyerRoles,
     findRfq: repository.findRfq,
     execute,
@@ -434,17 +442,118 @@ it.each([
         // On buyer commands ownership precedes the role check, even for an invited supplier.
         if (path !== issue) await send(key, supplier).expect(404);
       }
-      if (path === issue) expect(findRfq).not.toHaveBeenCalled();
+      buyerRoles.splice(0, buyerRoles.length, issuer);
+      if (path === issue) {
+        expect(findRfq).not.toHaveBeenCalled();
+      } else {
+        // Even a command role cannot distinguish a foreign RFQ from a missing one via a key.
+        for (const key of [fresh, conflict, retained]) {
+          const foreign = await send(key, 'ORG_OTHER').expect(404);
+          findRfq.mockResolvedValueOnce(null);
+          const missing = await send(key).expect(404);
+          for (const response of [foreign, missing]) {
+            expect(response.body).toStrictEqual({
+              code: 'NOT_FOUND',
+              message: 'Rfq not found',
+              path,
+              correlationId: expect.any(String),
+              timestamp: expect.any(String),
+            });
+          }
+        }
+      }
       expect(execute).not.toHaveBeenCalled();
       expect(transaction).not.toHaveBeenCalled();
       for (const operation of Object.values(idempotencyKey))
         expect(operation).not.toHaveBeenCalled();
 
       // The RFQ can disappear from view while a duplicate waits for the original claim.
-      buyerRoles.splice(0, buyerRoles.length, issuer);
       if (path !== issue) findRfq.mockResolvedValueOnce(rfq);
       findRfq.mockResolvedValueOnce(null);
       await send(retained).expect(404);
+    } finally {
+      await app.close();
+    }
+  },
+);
+
+it.each([
+  { command: 'close', body: {}, status: 'CLOSED' },
+  {
+    command: 'cancel',
+    body: { expectedVersion: 1, reasonCode: 'BUYER_REQUEST' },
+    status: 'CANCELLED',
+  },
+])(
+  'replays an authorized $command with one transition and one outbox event',
+  async ({ command, body, status }) => {
+    const { app, repository, tx, execute, enqueue } = await start(profile('procurement', 'rfq'));
+    try {
+      const published = {
+        ...rfq,
+        aggregationId,
+        productId: 'PRD_TEST',
+        totalQuantity: 1,
+        procurementNature: issueBody.procurementNature,
+        criteriaDigest: criteriaDigest(issueBody.criteria),
+        quotationClosingAt: rfq.issuedAt,
+        status: 'PUBLISHED',
+        version: 1,
+      };
+      repository.lockRfq.mockResolvedValue(published);
+      repository.moveRfq.mockImplementation(
+        (...[_tx, current, next, changes]: Parameters<RfqRepository['moveRfq']>) => ({
+          ...current,
+          ...changes,
+          status: next,
+          version: current.version + 1,
+        }),
+      );
+      repository.buyerRecord.mockImplementation((current: typeof published) => ({
+        rfq: current,
+        criteria: issueBody.criteria,
+        invitations: [{ supplierOrganizationId: supplier }],
+      }));
+
+      // Keep the single claim and the response written by the real command's fence.
+      let row: object | undefined;
+      const idempotencyKey = {
+        create: jest.fn(({ data }: { data: object }) => {
+          if (row) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+          row = data;
+        }),
+        findFirst: jest.fn(() => row),
+        updateMany: jest.fn(({ data }: { data: object }) => {
+          row = { ...row, ...data };
+          return { count: 1 };
+        }),
+      };
+      Object.assign(tx, { idempotencyKey, $queryRaw: jest.fn().mockResolvedValue([{ held: 1 }]) });
+      const store = new IdempotencyStore(
+        app.get(PrismaService),
+        app.get(ENV),
+        app.get(DatabaseClock),
+      );
+      execute.mockImplementation((...args) => store.execute(...args));
+
+      const send = () => api(app, buyer).post(`${detail}/${command}`).send(body);
+      const first = await send().expect(200);
+      expect(first.body).toMatchObject({ id: rfqId, status, version: 2 });
+      await send().expect(200, first.body);
+      expect(repository.lockRfq).toHaveBeenCalledWith(tx, buyer, rfqId);
+      expect(repository.lockRfq).toHaveBeenCalledTimes(1);
+      expect(repository.moveRfq).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledWith(
+        tx,
+        expect.objectContaining({
+          eventName: `RFQ_${status}`,
+          organizationId: buyer,
+          aggregateId: rfqId,
+        }),
+      );
+      expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.findFirst).toHaveBeenCalledTimes(1);
     } finally {
       await app.close();
     }
