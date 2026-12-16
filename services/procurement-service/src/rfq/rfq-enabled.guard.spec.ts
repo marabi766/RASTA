@@ -17,6 +17,8 @@ import { canonicalize } from '@rasta/sealing';
 import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
+import { DemandRepository } from '../demand/demand.repository';
+import { DemandService } from '../demand/demand.service';
 import { EventPublisher } from '../events/publisher';
 import { PrismaService } from '../prisma/prisma.service';
 import { QuotationController } from '../quotation/quotation.controller';
@@ -132,6 +134,11 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
       return { result, executed: false };
     },
   );
+  const findAggregation = jest.fn().mockResolvedValue({
+    id: aggregationId,
+    organizationId: buyer,
+    status: 'RFQ_ISSUED',
+  });
   const repository = {
     listRfqs: jest.fn().mockResolvedValue([]),
     listInvited: jest.fn().mockResolvedValue([]),
@@ -170,6 +177,8 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     controllers: [AggregationRfqController, RfqController, QuotationController],
     providers: [
       RfqService,
+      DemandService,
+      { provide: DemandRepository, useValue: { findAggregation } },
       RfqClose,
       ProcurementAccess,
       QuotationService,
@@ -209,12 +218,14 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     repository,
     tx,
     buyerRoles,
+    findAggregation,
     findRfq: repository.findRfq,
     execute,
     receiptSnapshot,
     enqueue,
     calls: [
       execute,
+      findAggregation,
       receipt,
       hasher,
       findOwn,
@@ -424,7 +435,7 @@ it.each([
   'authorizes $path before fresh, conflicting and retained keys',
   async ({ path, id, body, status }) => {
     const issuer = 'PROCUREMENT_USER';
-    const { app, buyerRoles, execute, findRfq, calls } = await start(
+    const { app, buyerRoles, execute, findRfq, findAggregation, calls } = await start(
       profile('procurement', 'rfq'),
       ['SUPPLIER'],
       issuer,
@@ -467,23 +478,24 @@ it.each([
       buyerRoles.splice(0, buyerRoles.length, issuer);
       if (path === issue) {
         expect(findRfq).not.toHaveBeenCalled();
-      } else {
-        // Even a command role cannot distinguish a foreign RFQ from a missing one via a key.
-        for (const key of [fresh, conflict, retained]) {
-          const foreign = await send(key, 'ORG_OTHER').expect(404);
-          findRfq.mockResolvedValueOnce(null);
-          const missing = await send(key).expect(404);
-          for (const response of [foreign, missing]) {
-            expect(response.body).toStrictEqual({
-              code: 'NOT_FOUND',
-              message: 'Rfq not found',
-              path,
-              correlationId: expect.any(String),
-              timestamp: expect.any(String),
-            });
-          }
+        expect(findAggregation).not.toHaveBeenCalled();
+      }
+      const findTarget = path === issue ? findAggregation : findRfq;
+      for (const key of [conflict, fresh, retained]) {
+        const foreign = await send(key, 'ORG_OTHER').expect(404);
+        findTarget.mockResolvedValueOnce(null);
+        const missing = await send(key).expect(404);
+        for (const response of [foreign, missing]) {
+          expect(response.body).toStrictEqual({
+            code: 'NOT_FOUND',
+            message: path === issue ? 'DemandAggregation not found' : 'Rfq not found',
+            path,
+            correlationId: expect.any(String),
+            timestamp: expect.any(String),
+          });
         }
       }
+      expect(findTarget).toHaveBeenCalledWith(id);
       expect(execute).not.toHaveBeenCalled();
       expect(transaction).not.toHaveBeenCalled();
       for (const operation of Object.values(idempotencyKey))
