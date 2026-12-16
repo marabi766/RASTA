@@ -44,6 +44,17 @@ const dto = createTransactionSchema.parse({
   sourceReference: 'ORD_1',
   holdNotAfter: '2031-01-01T00:00:00.000Z',
 });
+const orderFact = {
+  organizationId: payer,
+  counterpartyOrganizationId: payee,
+  transactionType: order,
+  grossAmountMinor: 1000n,
+  currency: 'IRR',
+  occurredAt: new Date('2026-01-01T00:00:00Z'),
+  sourceType: 'ORDER',
+  sourceReference: 'ORD_1',
+  causationId: 'EVT_1',
+} as const;
 
 function fixture(profile: ProvinceProfileInput, transactionType = order, store?: IdempotencyStore) {
   const provider = { simulated: true };
@@ -83,6 +94,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     findByIdempotencyKey: jest.fn(),
     heldProven: async () => new Set([id]),
     create: jest.fn(),
+    createForSource: jest.fn(),
     transition: jest.fn(),
   };
   const wallet = { id: 'WAL_1', organizationId: payer };
@@ -158,6 +170,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
       ...Object.values(commissions),
       tx.settlement.create,
       repository.create,
+      repository.createForSource,
       repository.transition,
       tx.transaction.updateMany,
     ])
@@ -263,16 +276,10 @@ it.each([
     await runWithContext(saga, async () => {
       await expect(
         service.recordAuthorisedObligation(tx as never, {
-          organizationId: payer,
-          counterpartyOrganizationId: payee,
+          ...orderFact,
           transactionType,
           businessLine: null,
-          grossAmountMinor: 1000n,
-          currency: 'IRR',
-          occurredAt: new Date('2026-01-01T00:00:00Z'),
           sourceType,
-          sourceReference: 'ORD_1',
-          causationId: 'EVT_1',
         }),
       ).rejects.toMatchObject({ code: 'FORBIDDEN' });
     });
@@ -458,15 +465,71 @@ it('checks the recorded commission line on command replay', async () => {
   setup.expectNoEffects();
 });
 
-it('rejects a disabled creation line before claiming a key or reserving funds', async () => {
-  const setup = commandFixture(parts, 'retained');
-  const input = { ...dto, businessLine: 'PROCUREMENT' as const };
+it.each([
+  [parts, 'PROCUREMENT'],
+  [{ ...parts, modules: ['parts', 'procurement'] }, 'PROCUREMENT'],
+  [JSON.stringify(parts), 'INSURANCE'],
+  [rfq, 'PROCUREMENT'],
+] as const)(
+  'rejects order creation under %p with %s before replay or effects',
+  async (profile, businessLine) => {
+    const setup = commandFixture(profile, 'retained');
+    const { controller, service, repository, tx } = setup;
+    const input = createTransactionSchema.parse({ ...dto, businessLine });
+    const denied = { code: 'FORBIDDEN' };
+    await runWithContext(saga, async () => {
+      await expect(controller.create(key, input)).rejects.toMatchObject(denied);
+      await expect(service.create(input)).rejects.toMatchObject(denied);
+      await expect(service.creationReplayEvidence(key, input)).rejects.toMatchObject(denied);
+      await expect(
+        service.recordAuthorisedObligation(tx as never, { ...orderFact, businessLine }),
+      ).rejects.toMatchObject(denied);
+    });
+    expect(setup.run).not.toHaveBeenCalled();
+    expect(setup.claim).not.toHaveBeenCalled();
+    expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
+    expect(repository.findBySource).not.toHaveBeenCalled();
+    expect(setup.beginTransaction).not.toHaveBeenCalled();
+    setup.expectNoEffects();
+  },
+);
+
+it('does not interpret a missing event line as an explicit legacy null', async () => {
+  const { service, tx, repository, expectNoEffects } = fixture(parts);
+  await expect(
+    // @ts-expect-error A malformed event input omits the required nullable dimension.
+    service.recordAuthorisedObligation(tx as never, orderFact),
+  ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  expect(repository.findBySource).not.toHaveBeenCalled();
+  expectNoEffects();
+});
+
+it.each([
+  [parts, null],
+  [parts, 'PARTS'],
+  [allOrders, 'PROCUREMENT'],
+] as const)('preserves the selected order line under %p with %s', async (profile, businessLine) => {
+  const { service, tx, repository, commissions } = fixture(profile);
+  const stop = new Error('test stops at pricing');
+  repository.findBySource.mockResolvedValue(null);
+  commissions.pricingOf.mockRejectedValue(stop);
   await runWithContext(saga, async () => {
-    await expect(setup.controller.create(key, input)).rejects.toMatchObject({ code: 'FORBIDDEN' });
-    await expect(setup.service.create(input)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    service.assertCanCreate(businessLine === null ? dto : { ...dto, businessLine });
+    await expect(
+      service.recordAuthorisedObligation(tx as never, { ...orderFact, businessLine }),
+    ).rejects.toBe(stop);
   });
-  expect(setup.claim).not.toHaveBeenCalled();
-  setup.expectNoEffects();
+  expect(repository.findBySource).toHaveBeenCalledWith(
+    tx,
+    payer,
+    'ORDER',
+    orderFact.sourceReference,
+  );
+  expect(commissions.pricingOf).toHaveBeenCalledWith(
+    tx,
+    expect.objectContaining({ organizationId: payee, transactionType: order, businessLine }),
+  );
+  expect(repository.createForSource).not.toHaveBeenCalled();
 });
 
 it.each<[ProvinceProfileInput, string]>([

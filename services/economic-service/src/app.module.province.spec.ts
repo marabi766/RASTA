@@ -103,7 +103,8 @@ describe('provincial economic startup', () => {
       expect(relayStart).toHaveBeenCalledTimes(1);
       const transactions = app.get(TransactionService);
       expect(transactions.isSimulated()).toBe(true);
-      const createOrder = (): void => transactions.assertCreationEnabled(ORDER_OBLIGATION_TYPE);
+      const createOrder = (): void =>
+        transactions.assertCreationEnabled(ORDER_OBLIGATION_TYPE, null);
       if (orders) expect(createOrder).not.toThrow();
       else expect(createOrder).toThrow(expect.objectContaining({ code: 'FORBIDDEN' }));
     } finally {

@@ -106,7 +106,8 @@ export class TransactionService {
     }
   }
 
-  assertCreationEnabled(transactionType: string, businessLine: BusinessLine | null = null): void {
+  // Only the optional HTTP field may be normalized to null. Events must supply both dimensions.
+  assertCreationEnabled(transactionType: string, businessLine: BusinessLine | null): void {
     // Neither a caller name nor a PO reference proves the owner's immutable approved terms.
     // Keep creation and its replays closed until those terms can be verified (ADR-061 § 4).
     if (transactionType === GROUPED_ORDER_TYPE) {
