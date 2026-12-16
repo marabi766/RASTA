@@ -8,6 +8,7 @@ import {
   ORDER_COMMAND_TABLE,
   fetchOrder,
   fetchOrders,
+  fetchReturnOrder,
   DISPUTE_FORM_STALE,
   RECEIPT_NOTE_REFUSAL,
   issueOrderCommand,
@@ -116,6 +117,7 @@ const ORDER = {
   createdAt: '2026-09-19T08:00:00.000Z',
   placedBy: 'USR_1',
   economicTransactionId: 'TX_1',
+  economicSettlementId: 'STL_1',
   availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'],
 };
 
@@ -187,11 +189,87 @@ describe('reading an order', () => {
       kind: 'NOT_FOUND',
     });
   });
+});
 
-  it('asks the list for one side, in the service’s own term', async () => {
-    const { impl, seen } = answering({ items: [ORDER], nextCursor: null });
-    await withFetch(impl, () => fetchOrders(SESSION, { role: 'SUPPLIER' }));
-    expect(seen[0]!.url).toContain('role=SUPPLIER');
+describe('binding order reads to the selected organization', () => {
+  // Refresh changed the token default, but the session is still pinned to the buyer.
+  const buyer: WebSession = {
+    ...SESSION,
+    accessToken: actingAccessToken('ORG_SUPPLIER', [], {
+      org_ids: ['ORG_BUYER', 'ORG_SUPPLIER'],
+      org_roles: ['ORG_BUYER:ORGANIZATION_ADMIN', 'ORG_SUPPLIER:ORGANIZATION_ADMIN'],
+    }),
+  };
+  const supplier: WebSession = { ...buyer, organizationId: 'ORG_SUPPLIER' };
+  const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+  const foreign = { ...ORDER, buyerOrganizationId: 'ORG_X', supplierOrganizationId: 'ORG_Y' };
+  const reversed = {
+    ...ORDER,
+    buyerOrganizationId: ORDER.supplierOrganizationId,
+    supplierOrganizationId: ORDER.buyerOrganizationId,
+  };
+
+  describe.each([fetchOrder, fetchReturnOrder])('%p', (readOrder) => {
+    it('rejects a different order even for the same parties', async () => {
+      const { impl } = answering(ORDER);
+      expect(await withFetch(impl, () => readOrder(buyer, 'ORD_2'))).toStrictEqual(malformed);
+    });
+
+    it('rejects the requested ID when neither party matches', async () => {
+      const { impl } = answering(foreign);
+      expect(await withFetch(impl, () => readOrder(buyer, ORDER.id))).toStrictEqual(malformed);
+    });
+
+    it('stops disclosing a buyer order after switching to an unrelated organization', async () => {
+      const { impl } = answering({ ...ORDER, supplierOrganizationId: 'ORG_X' });
+      await withFetch(impl, async () => {
+        expect((await readOrder(buyer, ORDER.id)).kind).toBe('OK');
+        expect(await readOrder(supplier, ORDER.id)).toStrictEqual(malformed);
+      });
+    });
+  });
+
+  it('allows the supplier to read economic references only for return verification', async () => {
+    const { impl } = answering(ORDER);
+    await withFetch(impl, async () => {
+      const detail = await fetchOrder(supplier, ORDER.id);
+      if (detail.kind !== 'OK') throw new Error('expected supplier order');
+      expect(detail.data).not.toHaveProperty('economicTransactionId');
+      expect(detail.data).not.toHaveProperty('economicSettlementId');
+      expect(await fetchReturnOrder(supplier, ORDER.id)).toMatchObject({
+        kind: 'OK',
+        data: { economicTransactionId: 'TX_1', economicSettlementId: 'STL_1' },
+      });
+    });
+  });
+
+  describe.each([
+    { role: 'BUYER', session: buyer, switched: supplier },
+    { role: 'SUPPLIER', session: supplier, switched: buyer },
+  ] as const)('listing as $role', ({ role, session, switched }) => {
+    it.each([foreign, reversed])(
+      'rejects the entire page for a later row with buyer $buyerOrganizationId',
+      async (invalid) => {
+        const items = [ORDER, { ...invalid, id: 'ORD_2' }];
+        const { impl } = answering({ items, nextCursor: 'private-cursor' });
+        expect(await withFetch(impl, () => fetchOrders(session, { role }))).toStrictEqual(
+          malformed,
+        );
+      },
+    );
+
+    it('releases the page and cursor only for the selected side', async () => {
+      const { impl, seen } = answering({ items: [ORDER], nextCursor: 'next' });
+      const result = await withFetch(impl, () => fetchOrders(session, { role }));
+      expect(seen[0]!.url).toContain(`role=${role}`);
+      expect(seen[0]!.headers['x-organization-id']).toBe(session.organizationId);
+      expect(result).toMatchObject({
+        kind: 'OK',
+        data: { items: [{ id: ORDER.id, totalAmountMinor: HUGE }], nextCursor: 'next' },
+      });
+      expect(JSON.stringify(result)).not.toContain('economic');
+      expect(await withFetch(impl, () => fetchOrders(switched, { role }))).toStrictEqual(malformed);
+    });
   });
 });
 

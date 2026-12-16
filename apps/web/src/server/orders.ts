@@ -17,7 +17,7 @@ import {
 } from '@/lib/order-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { renderableDate } from './instant';
 import type { WebSession } from './session';
@@ -117,11 +117,20 @@ const returnOrderSchema = orderSchema.extend({
 });
 export type ReturnOrder = z.infer<typeof returnOrderSchema>;
 
+function matchesRequestedOrder(session: WebSession, orderId: string): (order: Order) => boolean {
+  const organizationId = actingOrganizationId(session);
+  return (order) =>
+    order.id === orderId &&
+    (order.buyerOrganizationId === organizationId ||
+      order.supplierOrganizationId === organizationId);
+}
+
 export function fetchReturnOrder(
   session: WebSession,
   orderId: string,
 ): Promise<ReadResult<ReturnOrder>> {
-  return read(session, `/v1/orders/${encodeURIComponent(orderId)}`, returnOrderSchema);
+  const schema = returnOrderSchema.refine(matchesRequestedOrder(session, orderId));
+  return read(session, `/v1/orders/${encodeURIComponent(orderId)}`, schema);
 }
 export type OrderLine = z.infer<typeof orderLineSchema>;
 
@@ -173,14 +182,25 @@ export function fetchOrders(
   session: WebSession,
   query: OrderListQuery,
 ): Promise<ReadResult<OrderPage>> {
-  const search = new URLSearchParams({ role: query.role, limit: String(ORDERS_PER_PAGE) });
+  const organizationId = actingOrganizationId(session);
+  const { role } = query;
+  const search = new URLSearchParams({ role, limit: String(ORDERS_PER_PAGE) });
   if (query.status) search.set('status', query.status);
   if (query.cursor) search.set('cursor', query.cursor);
-  return read(session, `/v1/orders?${search.toString()}`, orderPageSchema);
+  // A single out-of-scope row also invalidates the gateway's cursor.
+  const schema = orderPageSchema.refine(({ items }) =>
+    items.every(
+      (order) =>
+        (role === 'BUYER' && order.buyerOrganizationId === organizationId) ||
+        (role === 'SUPPLIER' && order.supplierOrganizationId === organizationId),
+    ),
+  );
+  return read(session, `/v1/orders?${search.toString()}`, schema);
 }
 
 export function fetchOrder(session: WebSession, orderId: string): Promise<ReadResult<Order>> {
-  return read(session, `/v1/orders/${encodeURIComponent(orderId)}`, orderSchema);
+  const schema = orderSchema.refine(matchesRequestedOrder(session, orderId));
+  return read(session, `/v1/orders/${encodeURIComponent(orderId)}`, schema);
 }
 
 // ---------------------------------------------------------------------------
