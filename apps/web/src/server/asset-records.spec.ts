@@ -373,12 +373,19 @@ describe('sending', () => {
     expect(calls[1]!.body).toEqual(calls[0]!.body);
   });
 
-  it('encodes the asset id into the path, so an id with a slash cannot address another endpoint', async () => {
+  it('forbids decoded dot segments before sending a policy', async () => {
     const { impl, calls } = recording(201, CREATED);
-    await recordInsurancePolicy(SESSION, '../../drivers/x', POLICY_BODY, 's', impl);
-    expect(calls[0]!.url).toBe(
-      'http://gateway.test:3000/v1/assets/..%2F..%2Fdrivers%2Fx/insurance-policies',
-    );
+    const result = await recordInsurancePolicy(SESSION, '../../drivers/x', POLICY_BODY, 's', impl);
+    expect(result.kind).toBe('FORBIDDEN');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('encodes a slash in the asset id when sending a policy', async () => {
+    const { impl, calls } = recording(201, CREATED);
+    await recordInsurancePolicy(SESSION, 'A/B', POLICY_BODY, 's', impl);
+    expect(calls.map(({ url }) => url)).toEqual([
+      'http://gateway.test:3000/v1/assets/A%2FB/insurance-policies',
+    ]);
   });
 
   it('treats an answer that does not look like the record as unconfirmed, never as "nothing happened"', async () => {
@@ -567,10 +574,17 @@ describe('reading', () => {
     expect(result).toMatchObject({ kind: 'OK', data: [{ certificateNo: 'INSP-1' }] });
   });
 
-  it('encodes the asset id into the path', async () => {
+  it('forbids decoded dot segments before requesting inspections', async () => {
     const { impl, urls } = answering([]);
-    await withFetch(impl, () => fetchInspections(SESSION, '../x'));
-    expect(urls[0]).toBe('http://gateway.test:3000/v1/assets/..%2Fx/inspections');
+    const result = await withFetch(impl, () => fetchInspections(SESSION, '../x'));
+    expect(result.kind).toBe('FORBIDDEN');
+    expect(urls).toHaveLength(0);
+  });
+
+  it('encodes a slash in the asset id when requesting inspections', async () => {
+    const { impl, urls } = answering([]);
+    await withFetch(impl, () => fetchInspections(SESSION, 'A/B'));
+    expect(urls).toEqual(['http://gateway.test:3000/v1/assets/A%2FB/inspections']);
   });
 
   it('an empty list is an answer, not a failure', async () => {
