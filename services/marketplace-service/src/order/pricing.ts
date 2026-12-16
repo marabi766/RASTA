@@ -16,8 +16,8 @@ import { RastaError } from '@rasta/nest-common';
  *
  * The one thing a line does name is the offer **version** the buyer read
  * (D-156). It is not a price and never becomes one: it is compared with the
- * locked row's own version, and any difference refuses the order. So the price
- * charged is the row's, and the row is the one the buyer saw.
+ * locked row's own version, and any difference refuses the order. Both the
+ * price and the lead time come from that same version.
  */
 
 /** The offer and product fields locked together for placement. */
@@ -113,8 +113,7 @@ export function priceOrder(
 
     // Only after the offer is known to be one this buyer may read: a stranger
     // to it has had its 404 above and learns nothing here. Strict equality, so
-    // a version from the future is as stale as one from the past — neither is
-    // the price on the row.
+    // a version from the future is as stale as one from the past.
     if (offer.version !== line.offerVersion) throw offerVersionChanged(index);
 
     // Supplier standing for this flow covers GOODS_SUPPLY only.
@@ -226,8 +225,7 @@ function amountExceedsLimit(path: string): RastaError {
 
 /**
  * The closed reason (`details[].code`) an order is refused for when a line's
- * offer has been repriced since the buyer read it (D-156): the offer row locked
- * for pricing is at another version than the line names.
+ * quoted price or lead time has changed since the buyer read it (D-156).
  */
 export const OFFER_VERSION_CHANGED = 'OFFER_VERSION_CHANGED';
 

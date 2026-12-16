@@ -301,15 +301,10 @@ export class CatalogueService {
   }
 
   /**
-   * Reprices an offer, or changes what is available.
-   *
-   * The version is incremented and a history row written in the same
-   * transaction. That pair is what makes "which price did this order agree to"
-   * answerable years later: an `OrderLine` records the version, and this table
-   * says what that version cost.
-   *
-   * **Orders already placed are untouched.** They copied the price at
-   * placement (ADR-037 § 5), so a supplier cannot reprice work already sold.
+   * Price and lead time together define the buyer's quote. Each new version
+   * needs its own price snapshot for the OrderLine foreign key, even when
+   * only delivery changes. Placed orders retain their original price and
+   * promised delivery date (ADR-037 § 5, ADR-052 § 1-a).
    */
   async updateOffer(
     offerId: string,
@@ -371,8 +366,8 @@ export class CatalogueService {
         return unchanged;
       }
 
-      const repriced = changedFields.includes('unitPriceMinor');
-      const nextVersion = repriced ? existing.version + 1 : existing.version;
+      const termsChanged =
+        changedFields.includes('unitPriceMinor') || changedFields.includes('leadTimeDays');
       const willPublish = nextStatus === 'PUBLISHED';
       const publishedAt =
         willPublish && !existing.publishedAt
@@ -393,7 +388,8 @@ export class CatalogueService {
         tx.offer.update({
           where: { id: offerId },
           data: {
-            ...(repriced ? { unitPriceMinor: nextPrice, version: nextVersion } : {}),
+            ...(changedFields.includes('unitPriceMinor') ? { unitPriceMinor: nextPrice } : {}),
+            ...(termsChanged ? { version: existing.version + 1 } : {}),
             ...(changedFields.includes('availableQuantity')
               ? { availableQuantity: dto.availableQuantity }
               : {}),
@@ -401,14 +397,14 @@ export class CatalogueService {
             ...(changedFields.includes('status') ? { status: nextStatus } : {}),
             publishedAt,
             // Like OrderRepository, advance at least one TIMESTAMP(3) tick
-            // even on same-millisecond writes or clock skew. version tracks price.
+            // even on same-millisecond writes or clock skew.
             updatedAt: new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1)),
             updatedBy: actor,
           },
         }),
       );
 
-      if (repriced) {
+      if (termsChanged) {
         // Owned by the supplier whose offer it records, never by whoever
         // changed it — the history is the offer's, and an operator correction
         // must not file a row under the operator's organization.
@@ -418,9 +414,9 @@ export class CatalogueService {
               id: newId(ID_PREFIX.priceHistory),
               organizationId: existing.organizationId,
               offerId,
-              version: nextVersion,
-              unitPriceMinor: nextPrice,
-              currency: existing.currency,
+              version: updated.version,
+              unitPriceMinor: updated.unitPriceMinor,
+              currency: updated.currency,
               changedBy: actor,
             },
           }),

@@ -325,6 +325,7 @@ describe('supplier catalogue edits', () => {
           h.service.updateOffer('OFR_1', {
             availableQuantity: 0,
             unitPriceMinor: '1',
+            leadTimeDays: 60,
             expectedRevision,
           }),
         ),
@@ -333,6 +334,65 @@ describe('supplier catalogue edits', () => {
     expect(h.tx.offer.update).not.toHaveBeenCalled();
     expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
     expect(h.enqueued).toHaveLength(0);
+  });
+
+  it('invalidates a one-day quote at the same price when delivery changes to 60 days', async () => {
+    const initial = {
+      ...offerRow({ leadTimeDays: 1 }),
+      productStatus: 'ACTIVE',
+      productKind: 'GOOD',
+      productName: 'واشر',
+    };
+    const line = { offerId: initial.id, offerVersion: initial.version, quantity: 2 };
+    const h = harness(initial);
+    const changed = await asSupplier(() => h.service.updateOffer(initial.id, { leadTimeDays: 60 }));
+    const locked = new Map([
+      [
+        initial.id,
+        {
+          ...initial,
+          version: changed.version,
+          leadTimeDays: changed.leadTimeDays,
+          unitPriceMinor: BigInt(changed.unitPriceMinor),
+        },
+      ],
+    ]);
+    expect(() => priceOrder([line], locked)).toThrow(
+      expect.objectContaining({
+        code: 'OPTIMISTIC_LOCK_FAILED',
+        details: [
+          expect.objectContaining({ path: 'lines[0].offerVersion', code: 'OFFER_VERSION_CHANGED' }),
+        ],
+      }),
+    );
+    expect(h.tx.offerPriceHistory.create).toHaveBeenCalledTimes(1);
+    expect(h.tx.offerPriceHistory.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        organizationId: SUPPLIER,
+        offerId: initial.id,
+        version: 2,
+        unitPriceMinor: 250000n,
+        currency: 'IRR',
+      }),
+    });
+    expect(h.enqueued[0]?.payload).toMatchObject({
+      version: 2,
+      leadTimeDays: 60,
+      unitPriceMinor: '250000',
+    });
+    expect(priceOrder([{ ...line, offerVersion: 2 }], locked)).toMatchObject({
+      maxLeadTimeDays: 60,
+      totalAmountMinor: 500000n,
+    });
+  });
+
+  it('advances once when price and delivery change together', async () => {
+    const h = harness();
+    const changed = await asSupplier(() =>
+      h.service.updateOffer('OFR_1', { unitPriceMinor: '300000', leadTimeDays: 0 }),
+    );
+    expect(changed).toMatchObject({ version: 2, unitPriceMinor: '300000', leadTimeDays: 0 });
+    expect(h.tx.offerPriceHistory.create).toHaveBeenCalledTimes(1);
   });
 
   it('retains the agreed order price and requires the new version on subsequent purchases', async () => {

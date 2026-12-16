@@ -63,6 +63,7 @@ describe('order API', () => {
     options: {
       price?: string;
       quantity?: number;
+      leadTimeDays?: number;
       minimum?: number;
       kind?: 'GOOD' | 'SERVICE';
     } = {},
@@ -89,7 +90,7 @@ describe('order API', () => {
         unitPriceMinor: options.price ?? '250000',
         currency: 'IRR',
         availableQuantity: options.quantity ?? 20,
-        leadTimeDays: 3,
+        leadTimeDays: options.leadTimeDays ?? 3,
         minimumQuantity: options.minimum ?? 1,
         publish: true,
       })
@@ -701,6 +702,50 @@ describe('order API', () => {
           .send({ lines: [{ offerId, offerVersion: 2, quantity: 1 }] })
           .expect(201);
         expect(fresh.body.lines[0]).toMatchObject({ offerVersion: 2, unitPriceMinor: '987654' });
+      });
+
+      it('preserves both prices and committed replay but rejects a new order on stale delivery', async () => {
+        const offerId = await publishOffer({ quantity: 10, leadTimeDays: 1 });
+        const send = (key: string, offerVersion: number) =>
+          request(http)
+            .post('/v1/orders')
+            .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+            .set('idempotency-key', key)
+            .send({ lines: [{ offerId, offerVersion, quantity: 2 }] });
+        const committedKey = apiKey('api-replay-delivery');
+        const first = await send(committedKey, 1).expect(201);
+        await request(http)
+          .patch(`/v1/offers/${offerId}`)
+          .set('idempotency-key', apiKey('delivery'))
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`)
+          .send({ leadTimeDays: 60 })
+          .expect(200);
+        const key = apiKey('api-fresh-delivery');
+        const before = await effects(key, [offerId]);
+        const stale = await send(key, 1).expect(409);
+        expect(stale.body).toMatchObject({
+          code: 'OPTIMISTIC_LOCK_FAILED',
+          details: [{ path: 'lines[0].offerVersion', code: 'OFFER_VERSION_CHANGED' }],
+        });
+        const replay = await send(committedKey, 1).expect(201);
+        expect(replay.body).toEqual(first.body);
+        expect(await effects(key, [offerId])).toEqual(before);
+        const fresh = await send(key, 2).expect(201);
+        expect(fresh.body.lines[0]).toMatchObject({ offerVersion: 2, unitPriceMinor: '250000' });
+        expect(await available(offerId)).toBe(6);
+        const history = await runUnscoped(
+          'check the supplier price snapshots for both orders',
+          () =>
+            harness.prisma.client.offerPriceHistory.findMany({
+              where: { organizationId: supplierOrg, offerId },
+              select: { version: true, unitPriceMinor: true, currency: true },
+              orderBy: { version: 'asc' },
+            }),
+        );
+        expect(history).toEqual([
+          { version: 1, unitPriceMinor: 250000n, currency: 'IRR' },
+          { version: 2, unitPriceMinor: 250000n, currency: 'IRR' },
+        ]);
       });
 
       it('answers a stranger to an unpublished offer 404 whatever version it names', async () => {

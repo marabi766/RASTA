@@ -556,26 +556,50 @@ describe('POST /orders — supplier standing at placement', () => {
     h.expectNoEffects();
   });
 
-  it('replays a committed order after archival without pricing or reserving again', async () => {
-    const h = placement();
-    h.request.mockResolvedValueOnce(Response.json(approved));
-    const committed = await h.place();
-    expect(h.create.mock.calls[0]?.[0].data.lines.create).toEqual([
-      expect.objectContaining({ productName: 'واشر', lineTotalMinor: 400n }),
-    ]);
-    h.offer.product_status = 'ARCHIVED';
-    h.offer.product_name = 'واشر بایگانی شده';
-    await expect(h.place()).resolves.toEqual(committed);
-    expect(h.repository.lockOffers).toHaveBeenCalledTimes(1);
-    expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
-    expect(h.create).toHaveBeenCalledTimes(1);
-    expect(h.events.enqueue).toHaveBeenCalledTimes(1);
-    expect(h.saga.start.mock.calls).toEqual([[committed.id], [committed.id]]);
-  });
+  it.each([
+    { change: 'archival', patch: { product_status: 'ARCHIVED', product_name: 'واشر بایگانی شده' } },
+    { change: 'a delivery change', patch: { version: 2, lead_time_days: 60 } },
+  ])(
+    'replays a committed order after $change without pricing or reserving again',
+    async ({ patch }) => {
+      const h = placement();
+      h.request.mockResolvedValueOnce(Response.json(approved));
+      const committed = await h.place();
+      expect(h.create.mock.calls[0]?.[0].data.lines.create).toEqual([
+        expect.objectContaining({ productName: 'واشر', lineTotalMinor: 400n }),
+      ]);
+      Object.assign(h.offer, patch);
+      await expect(h.place()).resolves.toEqual(committed);
+      expect(h.repository.lockOffers).toHaveBeenCalledTimes(1);
+      expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
+      expect(h.create).toHaveBeenCalledTimes(1);
+      expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+      const { createdAt, promisedDeliveryAt } = h.events.enqueue.mock.calls[0]![1].payload;
+      const tomorrow = new Date(createdAt);
+      tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+      expect(promisedDeliveryAt).toBe(tomorrow.toISOString());
+      expect(h.create.mock.calls[0]?.[0].data.promisedDeliveryAt).toEqual(tomorrow);
+      expect(h.saga.start.mock.calls).toEqual([[committed.id], [committed.id]]);
+    },
+  );
 
   it('refuses a stale price before asking for eligibility or reserving stock', async () => {
     const h = placement(2);
     await expect(h.place()).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+    expect(h.request).not.toHaveBeenCalled();
+    h.expectNoEffects();
+  });
+
+  it('rejects stale delivery on the locked row before eligibility, writes or reservations', async () => {
+    const h = placement(2);
+    h.offer.lead_time_days = 60;
+    await expect(h.place()).rejects.toMatchObject({
+      code: 'OPTIMISTIC_LOCK_FAILED',
+      details: [
+        expect.objectContaining({ path: 'lines[0].offerVersion', code: 'OFFER_VERSION_CHANGED' }),
+      ],
+    });
+    expect(h.repository.lockOffers).toHaveBeenCalledTimes(1);
     expect(h.request).not.toHaveBeenCalled();
     h.expectNoEffects();
   });
