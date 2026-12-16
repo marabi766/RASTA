@@ -4,12 +4,16 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { currentSession } from '@/server/current-session';
 import { listSellerOffers } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
+import { boundQuery } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 import SellerOffersPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/env', () => ({
-  webServerEnv: () => ({ API_GATEWAY_URL: 'http://gateway.test' }),
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test',
+    WEB_SESSION_SECRET: 's'.repeat(32),
+  }),
 }));
 
 const session: WebSession = {
@@ -43,9 +47,12 @@ function response(body: unknown, status = 200): Response {
   });
 }
 
-async function renderPage(active: WebSession = session) {
+async function renderPage(
+  active: WebSession = session,
+  params: Record<string, string | string[] | undefined> = {},
+): Promise<{ key: string | null; html: string }> {
   jest.mocked(currentSession).mockResolvedValue(active);
-  const page = await SellerOffersPage();
+  const page = await SellerOffersPage({ searchParams: Promise.resolve(params) });
   const { children } = page.props as { children: ReactNode };
   return { key: page.key, html: renderToStaticMarkup(children) };
 }
@@ -60,10 +67,11 @@ afterEach(() => {
 it('reads offers and disclosure afresh for each pin, including when the token is active elsewhere', async () => {
   const requests = jest
     .mocked(fetch)
-    .mockResolvedValueOnce(response({ items: [draft, published] }))
+    .mockResolvedValueOnce(response({ nextCursor: null, items: [draft, published] }))
     .mockResolvedValueOnce(response({ simulated: true }))
     .mockResolvedValueOnce(
       response({
+        nextCursor: null,
         items: [
           {
             ...draft,
@@ -114,7 +122,7 @@ it('reads offers and disclosure afresh for each pin, including when the token is
 it.each(['SUPPLIER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN'])(
   'allows %s to read in the pinned organization',
   async (role) => {
-    jest.mocked(fetch).mockResolvedValueOnce(response({ items: [] }));
+    jest.mocked(fetch).mockResolvedValueOnce(response({ nextCursor: null, items: [] }));
     const result = await listSellerOffers({
       ...session,
       accessToken: actingAccessToken('ORG_A', [role]),
@@ -148,7 +156,7 @@ it.each([
   jest
     .mocked(fetch)
     .mockResolvedValueOnce(
-      response(status === 200 ? { items: [] } : { message: 'PRIVATE' }, status),
+      response(status === 200 ? { nextCursor: null, items: [] } : { message: 'PRIVATE' }, status),
     );
   const { html } = await renderPage();
   expect(html).toContain(message);
@@ -171,9 +179,73 @@ it.each([
 ])('rejects the entire response on a foreign or malformed row (case %#)', async (change) => {
   jest
     .mocked(fetch)
-    .mockResolvedValueOnce(response({ items: [published, { ...draft, ...change }] }));
+    .mockResolvedValueOnce(
+      response({ nextCursor: null, items: [published, { ...draft, ...change }] }),
+    );
   const { html } = await renderPage();
   expect(html).toContain('CONTRACT_MISMATCH');
   expect(html).not.toMatch(/OFR_|PRD_|<table|هنوز پیشنهادی/);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('follows the rendered link past 100 and resets it when the active organization changes', async () => {
+  const items = Array.from({ length: 100 }, (_, i) => ({ ...draft, id: 'OFR_' + (200 - i) }));
+  const requests = jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items, nextCursor: 'OFR_101' }))
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockResolvedValueOnce(response({ items: [{ ...draft, id: 'OFR_100' }], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }));
+  const first = await renderPage();
+  const href = first.html.match(/href="(\/marketplace\/offers\?[^"]+)"/)?.[1];
+  if (!href) throw new Error('Missing continuation link');
+  const params = Object.fromEntries(
+    new URL(href.replaceAll('&amp;', '&'), 'http://gateway.test').searchParams,
+  );
+  expect(params.cursor).toBe('OFR_101');
+  expect(first.html).toContain('صفحهٔ بعد');
+
+  const last = await renderPage(session, params);
+  expect(last.html).toContain('OFR_100');
+  expect(last.html).toContain('صفحهٔ نخست');
+  expect(last.html).not.toContain('صفحهٔ بعد');
+  expect(String(requests.mock.calls[2]?.[0])).toBe('http://gateway.test/v1/offers?cursor=OFR_101');
+  expect(new Headers(requests.mock.calls[2]?.[1]?.headers).get('x-organization-id')).toBe('ORG_A');
+
+  const switched = await renderPage({ ...session, organizationId: 'ORG_B' }, params);
+  expect(switched.html).not.toMatch(/OFR_|صفحهٔ نخست|صفحهٔ بعد/);
+  expect(String(requests.mock.calls[4]?.[0])).toBe('http://gateway.test/v1/offers');
+  expect(new Headers(requests.mock.calls[4]?.[1]?.headers).get('x-organization-id')).toBe('ORG_B');
+});
+
+it('offers a restart for an unknown or foreign cursor without showing the upstream error', async () => {
+  jest.mocked(fetch).mockResolvedValueOnce(response({ message: 'PRIVATE' }, 400));
+  const { html } = await renderPage(session, boundQuery(session, { cursor: 'OFR_FOREIGN' }));
+  expect(html).toContain('پیوند این صفحه معتبر نیست');
+  expect(html).toContain('href="/marketplace/offers"');
+  expect(html).not.toMatch(/PRIVATE|FOREIGN|<table|هنوز پیشنهادی/);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([{ cursor: 'a&limit=1' }, { cursor: ['a', 'b'] }])(
+  'refuses malformed cursor %# locally',
+  async (params) => {
+    const { html } = await renderPage(session, boundQuery(session, params));
+    expect(html).toContain('پیوند این صفحه معتبر نیست');
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  { items: [draft] },
+  { items: [], nextCursor: draft.id },
+  { items: [draft], nextCursor: 'OFR_FOREIGN' },
+  { items: [published], nextCursor: published.id },
+])('withholds malformed or repeated continuations (case %#)', async (body) => {
+  jest.mocked(fetch).mockResolvedValueOnce(response(body));
+  const { html } = await renderPage(session, boundQuery(session, { cursor: published.id }));
+  expect(html).toContain('CONTRACT_MISMATCH');
+  expect(html).not.toMatch(/OFR_|<table|صفحهٔ بعد/);
   expect(fetch).toHaveBeenCalledTimes(1);
 });

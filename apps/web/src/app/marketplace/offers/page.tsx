@@ -6,11 +6,13 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatMoney, groupDigits, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
+import { pageHref, pageParams } from '@/server/page-context';
 import { listSellerOffers, type SellerOffer } from '@/server/seller-offers';
 import { actingScope } from '@/server/session-organization';
 import {
   Alert,
   AppShell,
+  ButtonLink,
   EmptyState,
   ErrorState,
   Identifier,
@@ -71,11 +73,18 @@ function OffersTable({ offers }: { offers: readonly SellerOffer[] }): ReactEleme
   );
 }
 
-export default async function SellerOffersPage(): Promise<ReactElement> {
+export default async function SellerOffersPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}): Promise<ReactElement> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/marketplace/offers');
 
-  const result = await listSellerOffers(session);
+  const { cursor } = await pageParams(session, searchParams);
+  const result = await listSellerOffers(session, cursor);
+  const nextCursor = result.kind === 'OK' ? result.data.nextCursor : null;
+  const showFirst = cursor !== undefined && result.kind !== 'FORBIDDEN';
   const mode =
     result.kind === 'OK' && result.data.items.length > 0 ? await fetchDemoMode(session) : null;
 
@@ -102,6 +111,11 @@ export default async function SellerOffersPage(): Promise<ReactElement> {
       )}
       <Section headingId="seller-offers" title="فهرست پیشنهادها">
         {result.kind === 'FORBIDDEN' && <NoAccessState />}
+        {result.kind === 'INVALID_CURSOR' && (
+          <Alert tone="warning" title="پیوند این صفحه معتبر نیست">
+            فهرست پیشنهادها را از صفحهٔ نخست باز کنید.
+          </Alert>
+        )}
         {(result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') && (
           <ErrorState
             title="دریافت پیشنهادها ممکن نشد"
@@ -112,18 +126,40 @@ export default async function SellerOffersPage(): Promise<ReactElement> {
         {result.kind === 'OK' &&
           (result.data.items.length === 0 ? (
             <EmptyState
-              title="هنوز پیشنهادی ثبت نشده است"
-              description="این سازمان فعلاً پیشنهاد فروشی ندارد."
+              title={showFirst ? 'به پایان فهرست رسیدید' : 'هنوز پیشنهادی ثبت نشده است'}
+              description={
+                showFirst
+                  ? 'پیشنهاد دیگری برای نمایش وجود ندارد.'
+                  : 'این سازمان فعلاً پیشنهاد فروشی ندارد.'
+              }
             />
           ) : (
             <>
               <p className="mb-3 text-sm text-content-muted">
-                این فهرست حداکثر ۱۰۰ پیشنهاد را نشان می‌دهد. موجودی را فروشنده اعلام کرده است و ممکن
-                است با موجودی انبار متفاوت باشد.
+                پیشنهادها به ترتیب نزولی شناسه نمایش داده می‌شوند. موجودی را فروشنده اعلام کرده است
+                و ممکن است با موجودی انبار متفاوت باشد.
               </p>
               <OffersTable offers={result.data.items} />
             </>
           ))}
+        {(showFirst || nextCursor) && (
+          <nav aria-label="صفحه‌بندی پیشنهادها" className="mt-4 flex flex-wrap gap-3">
+            {showFirst && (
+              <ButtonLink href="/marketplace/offers" tone="quiet">
+                صفحهٔ نخست
+              </ButtonLink>
+            )}
+            {nextCursor && (
+              <ButtonLink
+                href={pageHref(session, '/marketplace/offers', { cursor: nextCursor })}
+                tone="secondary"
+                rel="next"
+              >
+                صفحهٔ بعد
+              </ButtonLink>
+            )}
+          </nav>
+        )}
       </Section>
     </AppShell>
   );

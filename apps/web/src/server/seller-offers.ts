@@ -30,11 +30,19 @@ const sellerOffer = z.object({
   availableQuantity: z.number().int().min(0).max(MAX_DECLARED_QUANTITY),
 });
 
-const sellerPage = z.object({ items: z.array(sellerOffer) });
+const MAX_PAGE_SIZE = 100;
+const sellerPage = z
+  .object({ items: z.array(sellerOffer).max(MAX_PAGE_SIZE), nextCursor: catalogueId.nullable() })
+  .refine(({ items, nextCursor }) => nextCursor === null || nextCursor === items.at(-1)?.id);
 export type SellerOffer = z.infer<typeof sellerOffer>;
-type SellerOffersResult = Exclude<ReadResult<z.infer<typeof sellerPage>>, { kind: 'NOT_FOUND' }>;
+type SellerOffersResult =
+  | Exclude<ReadResult<z.infer<typeof sellerPage>>, { kind: 'NOT_FOUND' }>
+  | { kind: 'INVALID_CURSOR' };
 
-export async function listSellerOffers(session: WebSession): Promise<SellerOffersResult> {
+export async function listSellerOffers(
+  session: WebSession,
+  cursor?: string | string[],
+): Promise<SellerOffersResult> {
   const authority = sessionAuthority(session);
   if (
     !authority?.organizationId ||
@@ -44,10 +52,13 @@ export async function listSellerOffers(session: WebSession): Promise<SellerOffer
     return { kind: 'FORBIDDEN' };
   }
 
+  const anchor = catalogueId.optional().safeParse(cursor);
+  if (!anchor.success) return { kind: 'INVALID_CURSOR' };
+  const query = anchor.data ? `?cursor=${encodeURIComponent(anchor.data)}` : '';
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
-      path: '/v1/offers',
+      path: `/v1/offers${query}`,
       credential: tenantCredential(session),
     });
 
@@ -56,7 +67,8 @@ export async function listSellerOffers(session: WebSession): Promise<SellerOffer
     if (
       !parsed.success ||
       parsed.data.items.some(
-        (offer) => offer.supplierOrganizationId !== authority.organizationId,
+        (offer) =>
+          offer.supplierOrganizationId !== authority.organizationId || offer.id === anchor.data,
       ) ||
       new Set(parsed.data.items.map((offer) => offer.id)).size !== parsed.data.items.length
     ) {
@@ -65,6 +77,7 @@ export async function listSellerOffers(session: WebSession): Promise<SellerOffer
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
     if (!(error instanceof GatewayRequestError)) throw error;
+    if (error.status === 400 && anchor.data) return { kind: 'INVALID_CURSOR' };
     if (error.status === 403) return { kind: 'FORBIDDEN' };
     return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
   }
