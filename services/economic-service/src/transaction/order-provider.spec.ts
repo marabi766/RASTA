@@ -1,5 +1,7 @@
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
 import type { ProvinceProfileInput } from '../config/province-profile';
+import type { AccountPurpose } from '../generated/prisma';
+import { isPlatformPurpose } from '../ledger/accounts';
 import { SettlementController } from '../settlement/settlement.controller';
 import { SettlementService } from '../settlement/settlement.service';
 import { IdempotencyStore } from '../shared/idempotency';
@@ -57,6 +59,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     counterpartyOrganizationId: payee,
   };
   const journal = { findFirst: jest.fn() };
+  const walletHold = { findMany: jest.fn() };
   const commissions = { chargeFor: jest.fn(), record: jest.fn() };
   const tx = {
     settlement: { create: jest.fn() },
@@ -66,7 +69,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
   };
   const prisma = {
-    client: { journal },
+    client: { journal, walletHold },
     transaction: (run: (client: typeof tx) => Promise<unknown>) => run(tx),
   } as never;
   const repository = {
@@ -92,7 +95,8 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     markHoldReleased: jest.fn(),
   };
   const ledger = {
-    ownerOf: () => 'ORG-PLATFORM',
+    ownerOf: (purpose: AccountPurpose, organizationId: string) =>
+      isPlatformPurpose(purpose) ? 'ORG-PLATFORM' : organizationId,
     post: jest.fn(),
     enqueue: jest.fn(),
     resolveAccount: jest.fn(),
@@ -164,6 +168,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     tx,
     ledger,
     journal,
+    walletHold,
     commissions,
     walletRepository,
     wallet,
@@ -481,10 +486,10 @@ describe('settlement receipt', () => {
       entries: [
         {
           direction: 'DEBIT',
-          organizationId: 'ORG-PLATFORM',
+          organizationId: payer,
           amountMinor: 1000n,
           currency: 'IRR',
-          account: { purpose: 'ESCROW', organizationId: 'ORG-PLATFORM', currency: 'IRR' },
+          account: { purpose: 'ESCROW', organizationId: payer, currency: 'IRR' },
         },
         {
           direction: 'CREDIT',
@@ -507,6 +512,13 @@ describe('settlement receipt', () => {
       ],
     };
     setup.journal.findFirst.mockResolvedValue(journal);
+    const release = {
+      status: 'RELEASED',
+      resolvedJournalId: journal.id,
+      amountMinor: money.grossAmountMinor,
+      currency: money.currency,
+    };
+    setup.walletHold.findMany.mockResolvedValue([release]);
     const body = {
       transactionId: id,
       settlementId: settlement.id,
@@ -524,8 +536,59 @@ describe('settlement receipt', () => {
       setup.claim.mockResolvedValue({ kind: 'REPLAY', status, body: value, receipt: token });
       return runWithContext(saga, setup.settle);
     };
-    return { setup, transaction, settlement, commission, journal, body, replay };
+    return { setup, transaction, settlement, commission, journal, release, body, replay };
   }
+
+  describe.each(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED'])('debit proof in %s', (status) => {
+    it('rejects a wallet debit when the journal released escrow', async () => {
+      const { setup, transaction, journal, replay } = receipt();
+      transaction.status = status;
+      journal.entries[0]!.account.purpose = 'WALLET';
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      setup.expectNoEffects();
+    });
+
+    it('replays a direct wallet debit and rejects an escrow substitution', async () => {
+      const { setup, transaction, journal, replay, body } = receipt();
+      transaction.status = status;
+      transaction.fundsHeld = false;
+      setup.walletHold.findMany.mockResolvedValue([]);
+      journal.entries[0]!.account.purpose = 'WALLET';
+      await expect(replay()).resolves.toStrictEqual(body);
+      journal.entries[0]!.account.purpose = 'ESCROW';
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      setup.expectNoEffects();
+      expect(setup.grantFor).not.toHaveBeenCalled();
+      expect(setup.release).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([{ resolvedJournalId: 'JRN_2' }, { amountMinor: 999n }, { currency: 'USD' }])(
+    'requires a direct debit when the release differs in %p',
+    async (patch) => {
+      const { setup, release, replay, journal, body } = receipt();
+      Object.assign(release, patch);
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      journal.entries[0]!.account.purpose = 'WALLET';
+      await expect(replay()).resolves.toStrictEqual(body);
+      setup.expectNoEffects();
+    },
+  );
+
+  it.each(['WALLET', 'ESCROW'])(
+    'rejects an active payer hold even with a valid %s debit',
+    async (purpose) => {
+      const { setup, journal, release, replay, transaction } = receipt();
+      transaction.fundsHeld = purpose === 'ESCROW';
+      journal.entries[0]!.account.purpose = purpose;
+      const active = { ...release, status: 'ACTIVE', resolvedJournalId: null };
+      setup.walletHold.findMany.mockResolvedValue(
+        transaction.fundsHeld ? [release, active] : [active],
+      );
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      setup.expectNoEffects();
+    },
+  );
 
   it.each([true, false])(
     'distinguishes a zero rate from no matching rule (matched=%s)',
@@ -633,6 +696,17 @@ describe('settlement receipt', () => {
     settlement.settledBy = journal.postedBy = union.userId;
     await expect(runWithContext(union, setup.settle)).resolves.toStrictEqual(body);
     expect(setup.hierarchy.withinVersion).toHaveBeenCalledTimes(2);
+    expect(setup.walletHold.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: payer,
+          wallet: { organizationId: payer },
+          reference: id,
+          referenceType: 'TRANSACTION',
+          status: { in: ['ACTIVE', 'RELEASED'] },
+        }),
+      }),
+    );
     expect(setup.journal.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({ where: expect.objectContaining({ organizationId: payer }) }),
     );
@@ -675,7 +749,7 @@ describe('settlement receipt', () => {
     });
     ledger.resolveAccount.mockImplementation((_tx, purpose, org) => ({
       id: purpose,
-      organizationId: purpose === 'WALLET' ? org : 'ORG-PLATFORM',
+      organizationId: ledger.ownerOf(purpose, org),
     }));
     ledger.post.mockResolvedValue({ id: journal.id });
     setup.repository.transition.mockResolvedValue(1);

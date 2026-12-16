@@ -241,6 +241,29 @@ export class SettlementService {
       throw RastaError.internal('Inconsistent settlement journal');
 
     const { grossAmountMinor, netAmountMinor, commissionAmountMinor, currency } = settlement;
+    // Mirror transaction_holds and trg_settlement_creation_proven (20261105120000).
+    // Even after reversal, only the original journal's release proves an escrow debit.
+    const holds = await runUnscoped(
+      'verify the authorised payer’s transaction holds on delegated settlement replay',
+      () =>
+        this.prisma.client.walletHold.findMany({
+          where: {
+            organizationId,
+            wallet: { organizationId },
+            reference: transactionId,
+            referenceType: 'TRANSACTION',
+            status: { in: ['ACTIVE', 'RELEASED'] },
+          },
+          select: { status: true, resolvedJournalId: true, amountMinor: true, currency: true },
+        }),
+    );
+    const released = holds.some(
+      (hold) =>
+        hold.status === 'RELEASED' &&
+        hold.resolvedJournalId === journal.id &&
+        hold.amountMinor === grossAmountMinor &&
+        hold.currency === currency,
+    );
     const hasLeg = (
       direction: 'DEBIT' | 'CREDIT',
       purpose: 'ESCROW' | 'WALLET' | 'COMMISSION_REVENUE',
@@ -260,10 +283,8 @@ export class SettlementService {
     const expectedCount = 1 + Number(netAmountMinor > 0n) + Number(commissionAmountMinor > 0n);
     if (
       journal.entries?.length !== expectedCount ||
-      !(
-        hasLeg('DEBIT', 'WALLET', organizationId, grossAmountMinor) ||
-        hasLeg('DEBIT', 'ESCROW', this.ledger.ownerOf('ESCROW', organizationId), grossAmountMinor)
-      ) ||
+      holds.some((hold) => hold.status === 'ACTIVE') ||
+      !hasLeg('DEBIT', released ? 'ESCROW' : 'WALLET', organizationId, grossAmountMinor) ||
       (netAmountMinor > 0n && !hasLeg('CREDIT', 'WALLET', payeeOrganizationId, netAmountMinor)) ||
       (commissionAmountMinor > 0n &&
         !hasLeg(
