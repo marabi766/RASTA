@@ -35,9 +35,9 @@ function workspaceVersion(name) {
   return JSON.parse(readFileSync(file, 'utf8')).version;
 }
 
-/** @param {string[]} modules */
-function profile(modules) {
-  return JSON.stringify({ provinceId: 'آزمایش', modules });
+/** @param {string[]} modules @param {string} [provinceId] */
+function profile(modules, provinceId = 'آزمایش') {
+  return JSON.stringify({ provinceId, modules });
 }
 
 /** @param {string} path @param {string} data */
@@ -58,6 +58,16 @@ function run(script, args, env) {
   assert.equal(result.signal, null);
   assert.doesNotMatch(result.stdout + result.stderr, /offline-private-canary|آزمایش/);
   return result;
+}
+
+/** @param {string} build @param {string} selection */
+function measure(build, selection) {
+  const measured = run(join(import.meta.dirname, 'province-build-digest.mjs'), [build], {
+    RASTA_PROVINCE_PROFILE: selection,
+  });
+  assert.equal(measured.status, 0, measured.stderr);
+  assert.match(measured.stdout, /^[a-f0-9]{64}\n$/);
+  return measured.stdout.trim();
 }
 
 /**
@@ -139,18 +149,13 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild
     }
   }
   prepareBuild?.(build);
-  const measured = run(join(import.meta.dirname, 'province-build-digest.mjs'), [build], {
-    RASTA_PROVINCE_PROFILE: profile(buildModules),
-  });
-  assert.equal(measured.status, 0, measured.stderr);
-  assert.match(measured.stdout, /^[a-f0-9]{64}\n$/);
-  const pin = measured.stdout.trim();
+  const pin = measure(build, profile(buildModules));
   renameSync(build, stage);
   put(join(stage, 'construction-service/dist/main.js'), marker);
-  /** @param {string[]} modules @param {string | null} digest */
-  function pack(modules = buildModules, digest = pin) {
+  /** @param {string[]} modules @param {string | null} digest @param {string} [provinceId] */
+  function pack(modules = buildModules, digest = pin, provinceId) {
     return run(join(import.meta.dirname, 'province-bundle.mjs'), [stage, output], {
-      RASTA_PROVINCE_PROFILE: profile(modules),
+      RASTA_PROVINCE_PROFILE: profile(modules, provinceId),
       RASTA_PROVINCE_BUILD_SHA256: digest ?? undefined,
       DATABASE_URL_ASSET: url,
       DATABASE_URL_ASSET_MIGRATOR: marker,
@@ -165,7 +170,7 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild
       ...env,
     });
   }
-  return { stage, output, runtime, pack, start };
+  return { stage, output, runtime, pack, start, pin };
 }
 
 for (const [modules, services] of [
@@ -228,8 +233,26 @@ for (const [modules, services] of [
   });
 }
 
+for (const { change, modules, provinceId } of [
+  { change: 'province', modules: ['parts'], provinceId: marker },
+  { change: 'modules', modules: ['parts', 'rewards'] },
+]) {
+  test('a change of ' + change + ' invalidates the pin even with identical services', (t) => {
+    const { pack, stage, output, pin } = fixture(t, ['parts']);
+    const changed = measure(stage, profile(modules, provinceId));
+    assert.notEqual(changed, pin);
+    const result = pack(modules, pin, provinceId);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (build digest).\n');
+    assert.equal(existsSync(output), false);
+    const matching = pack(modules, changed, provinceId);
+    assert.equal(matching.status, 0, matching.stderr);
+  });
+}
+
 test('only an independent, well-formed matching build pin authorizes assembly', (t) => {
-  const { pack, stage, output } = fixture(t);
+  const { pack, stage, output, pin } = fixture(t);
   const wrongPin = '0'.repeat(64);
   put(join(stage, 'RASTA_PROVINCE_BUILD_SHA256'), wrongPin);
   for (const digest of [null, marker, wrongPin]) {
@@ -246,7 +269,9 @@ test('only an independent, well-formed matching build pin authorizes assembly', 
   }
   // Neither module order nor ignored build cache is part of the shipped tree.
   put(join(stage, 'web/.next/cache/fixture'), 'different');
-  const result = pack(['rfq', 'procurement', 'parts']);
+  const reordered = ['rfq', 'procurement', 'parts'];
+  assert.equal(measure(stage, profile(reordered)), pin);
+  const result = pack(reordered);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, '');
 });

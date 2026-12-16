@@ -18,8 +18,7 @@ import {
   deploymentEntries,
   omittedEntry,
 } from './province-build-digest.mjs';
-import { provinceBundlePlan } from './province-bundle-plan.mjs';
-import { profileDigest } from './province-start.mjs';
+import { prepareBundle } from './province-bundle-plan.mjs';
 
 const PRIVATE_FILE = /^(?:\.env.*|\.npmrc|\.netrc|\.pgpass|\.git|.*\.(?:pem|key|p12|pfx))$/i;
 const WORKSPACE_SCOPE = '@rasta/';
@@ -130,12 +129,11 @@ function copyDeployment(stage, target, app) {
 /** @param {string[]} args @param {NodeJS.ProcessEnv} env */
 async function assemble(args, env) {
   if (args.length !== 2) return 'Expected a staging directory and a new output directory.';
-  const plan = await provinceBundlePlan(env);
-  if ('error' in plan) return plan.error;
+  const selection = await prepareBundle(env);
+  if ('error' in selection) return selection.error;
+  const { plan, digest } = selection;
   const pin = env.RASTA_PROVINCE_BUILD_SHA256;
   if (!pin || !/^[a-f0-9]{64}$/.test(pin)) return 'Missing or invalid province build digest.';
-  const config = await import('../packages/config/dist/index.js');
-  const digest = profileDigest(config.loadProvinceProfile(env));
   const stage = realpathSync(args[0]);
   const dest = resolve(args[1]);
   const output = join(realpathSync(dirname(dest)), basename(dest));
@@ -160,7 +158,7 @@ async function assemble(args, env) {
     }
     // Measure the actual relocated bytes before exposing any runtime directory.
     current = 'build digest';
-    if (deploymentDigest(partial, apps) !== pin) throw new Error();
+    if (deploymentDigest(partial, apps, digest) !== pin) throw new Error();
     current = 'bundle';
     writeFileSync(
       join(output, 'provisioning.json'),

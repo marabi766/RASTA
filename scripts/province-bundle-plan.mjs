@@ -40,7 +40,7 @@ export async function provinceBundlePlan(source, readStems = databaseServiceStem
  * @param {() => string[]} readStems
  * @returns {Promise<{plan: BundlePlan, digest: string} | {error: string}>}
  */
-async function prepareBundle(source, readStems) {
+export async function prepareBundle(source, readStems = databaseServiceStems) {
   // Root scripts have no workspace dependency on @rasta/config. Use its built
   // package entry point and keep import failures out of the CLI diagnostics.
   const config = await import('../packages/config/dist/index.js').catch(() => null);
@@ -127,7 +127,7 @@ async function run(args) {
         'Expected RASTA_PROVINCE_PROFILE and no arguments, --check-restore-targets or --check-restore-manifest.',
     };
 
-  const selection = await prepareBundle(process.env, databaseServiceStems);
+  const selection = await prepareBundle(process.env);
   if ('error' in selection) return selection;
   if (!mode) return selection.plan;
 

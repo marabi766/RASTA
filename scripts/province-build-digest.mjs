@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, lstatSync, openSync, readdirSync, readlinkSync, readSync } from 'node:fs';
 import { join } from 'node:path';
-import { provinceBundlePlan } from './province-bundle-plan.mjs';
+import { prepareBundle } from './province-bundle-plan.mjs';
 
 const WEB_FILES = ['.next', 'public', 'next.config.mjs', 'discovery-pages.cjs', 'upload-limit.cjs'];
 const OMIT_NEXT = new Set(['cache', 'diagnostics', 'trace', 'types', 'standalone']);
@@ -45,10 +45,13 @@ function fileDigest(path, chunk) {
  * the complete node_modules walk and must stay inside it after relocation.
  * @param {string} root
  * @param {string[]} apps
+ * @param {string} profileDigest Canonical selection from the trusted planner.
  * @returns {string}
  */
-export function deploymentDigest(root, apps) {
-  const hash = createHash('sha256').update('rasta-province-build-v1\n');
+export function deploymentDigest(root, apps, profileDigest) {
+  if (!/^[a-f0-9]{64}$/.test(profileDigest)) throw new Error('Invalid profile digest.');
+  const hash = createHash('sha256').update('rasta-province-build-v2\n');
+  hash.update(JSON.stringify(['profile', profileDigest]) + '\n');
   const chunk = Buffer.allocUnsafe(CHUNK_BYTES);
   for (const app of apps) {
     for (const entry of deploymentEntries(app)) {
@@ -81,9 +84,10 @@ export function deploymentDigest(root, apps) {
 
 if (import.meta.main) {
   try {
-    const plan = await provinceBundlePlan(process.env);
-    if ('error' in plan || process.argv.length !== 3) throw new Error();
-    process.stdout.write(deploymentDigest(process.argv[2], deploymentApps(plan.services)) + '\n');
+    const selection = await prepareBundle(process.env);
+    if ('error' in selection || process.argv.length !== 3) throw new Error();
+    const apps = deploymentApps(selection.plan.services);
+    process.stdout.write(deploymentDigest(process.argv[2], apps, selection.digest) + '\n');
   } catch {
     process.stderr.write('Cannot digest province build.\n');
     process.exitCode = 1;
