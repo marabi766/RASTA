@@ -22,7 +22,7 @@ import {
   runWithContext,
 } from '@rasta/nest-common';
 import request from 'supertest';
-import { apiEnvironment } from '../test/api-helpers';
+import { apiEnvironment, client } from '../test/api-helpers';
 import { ProcurementAccess } from './access/access';
 import { AppModule, type RfqOpeningRegistration } from './app.module';
 import { loadProcurementRuntimeEnv, SERVICE_NAME, type ProcurementRuntimeEnv } from './config/env';
@@ -38,6 +38,7 @@ import { criteriaDigest, rfqViewSchema, TOTAL_WEIGHT_BP, type Criterion } from '
 import { EnvKekProvider } from './rfq/key-provider';
 import { RfqCloseSweeper } from './rfq/rfq-close.sweeper';
 import { RfqRepository, type RfqPageFilter } from './rfq/rfq.repository';
+import { RfqService } from './rfq/rfq.service';
 import { DatabaseClock } from './shared/clock';
 import { IdempotencyStore } from './shared/idempotency';
 import { ENV, LOGGER, RFQ_KEY_PROVIDER } from './tokens';
@@ -372,6 +373,22 @@ it('rejects an incomplete RFQ profile during startup', async () => {
   await expect(boot('parts', 'rfq')).rejects.toThrow('rfq requires procurement');
 });
 
+it('boots without the RFQ service or opening dependencies when only procurement is enabled', async () => {
+  const identity = liveMemberships();
+  const { app, repository, enqueue } = await boot('procurement');
+  running = app;
+  const rfqs = app.get(RfqService);
+  expect(rfqs).not.toBeInstanceOf(RfqService);
+  await expect(async () => rfqs.getRfq(rfqId)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  const response = await client({ app }, 'synthetic')
+    .openQuotations('RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA', { expectedVersion: 1 })
+    .expect(403);
+  expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
+  expect(identity.reads).toBe(0);
+  expect(repository.lockRfq).not.toHaveBeenCalled();
+  expect(enqueue).not.toHaveBeenCalled();
+});
+
 // Exercise the integration boundary only. No opening implementation or key material in this probe.
 class OpeningMembershipsProbe {
   readonly check = jest.fn();
@@ -615,6 +632,7 @@ it.each(deployments)(
     const demandStatus = demands ? 400 : 403;
     const rfqStatus = rfqs ? 400 : 403;
     running = app;
+    expect(app.get(RfqService) instanceof RfqService).toBe(rfqs);
     // The guard must keep the selection used at boot, even if the environment changes.
     process.env.RASTA_PROVINCE_PROFILE = '{}';
     const api = request(app.getHttpServer());

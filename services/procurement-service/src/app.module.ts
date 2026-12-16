@@ -97,6 +97,22 @@ import {
 const UPKEEP_INTERVAL_MS = 30_000;
 const MODULE_DISABLED = 'Module disabled for this deployment';
 
+function denyDisabledRfq(): never {
+  throw RastaError.forbidden(MODULE_DISABLED);
+}
+
+// Keep the controllers resolvable for authenticated denials without building RfqService
+// or its live membership client. A new public operation must also fail closed here.
+const disabledRfqService = Object.freeze({
+  issue: denyDisabledRfq,
+  assertIssueVisible: denyDisabledRfq,
+  listRfqs: denyDisabledRfq,
+  getRfq: denyDisabledRfq,
+  close: denyDisabledRfq,
+  cancel: denyDisabledRfq,
+  assertCommandVisible: denyDisabledRfq,
+} satisfies Pick<RfqService, keyof RfqService>);
+
 /** The opening controller and its membership dependency must be installed together. */
 export interface RfqOpeningRegistration {
   readonly controller: Type;
@@ -112,7 +128,7 @@ class DisabledRfqOpeningController {
   @RequirePlatformUserId()
   @Post(':id/open-quotations')
   deny(): never {
-    throw RastaError.forbidden(MODULE_DISABLED);
+    return denyDisabledRfq();
   }
 }
 
@@ -339,7 +355,6 @@ export class ProcurementUpkeep {
     // their sealing keys (wrapped by PROCUREMENT_RFQ_KEKS; none configured, no RFQ is issued).
     RfqRepository,
     RfqClose,
-    RfqService,
     RfqCloseService,
     SupplierStandingClient,
     { provide: SUPPLIER_STANDING, useExisting: SupplierStandingClient },
@@ -514,6 +529,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
       providers: [
         { provide: ENV, useValue: env },
         { provide: ProcurementSelection, useValue: selection },
+        selection.rfq ? RfqService : { provide: RfqService, useValue: disabledRfqService },
         ...(selection.rfq && opening ? [opening.memberships, ...opening.providers] : []),
       ],
     };

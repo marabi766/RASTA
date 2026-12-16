@@ -269,7 +269,11 @@ export const key = (): string => `key-${ulid()}`;
  * Shortcuts over the HTTP API for the suites, as one caller. Each returns the supertest response,
  * so a suite asserts the status itself.
  */
-export function client(api: ApiHarness, token: string, headers: Record<string, string> = {}) {
+export function client(
+  api: Pick<ApiHarness, 'app'>,
+  token: string,
+  headers: Record<string, string> = {},
+) {
   const http = () => request(api.app.getHttpServer());
   const withHeaders = (test: request.Test) => {
     let built = test.set('authorization', `Bearer ${token}`);
@@ -297,6 +301,8 @@ export function client(api: ApiHarness, token: string, headers: Record<string, s
     rfq: (id: string) => get(`/v1/rfqs/${id}`),
     rfqs: (query = '?side=BUYER') => get(`/v1/rfqs${query}`),
     closeRfq: (id: string, k?: string) => post(`/v1/rfqs/${id}/close`, {}, k),
+    openQuotations: (id: string, body: object, k?: string) =>
+      post(`/v1/rfqs/${id}/open-quotations`, body, k),
     cancelRfq: (
       id: string,
       expectedVersion: number,
