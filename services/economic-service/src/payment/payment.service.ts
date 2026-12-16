@@ -24,9 +24,19 @@ import {
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentProvider, RefundResult } from './provider';
+import {
+  assertTopUpCreator,
+  captureEvidence,
+  failedTopUpView,
+  matchesPaymentProvider,
+  topUpRequestHash,
+  refundReason,
+  replayTopUp,
+  replayRefund,
+  type PaymentReplay,
+} from './payment-replay';
 import type { TopUpDto } from './dto';
 import {
-  hashRequestBody,
   TerminalRefusalError,
   type IdempotentAnswer,
   type TerminalRefusals,
@@ -125,12 +135,7 @@ export class PaymentService {
     // The request this intent is for, kept on the row (Codex round 3 on #121,
     // H2): by the time a retry reaches `resume`, the API's idempotency record
     // of the first attempt is gone, so this is what proves it is the same one.
-    const requestHash = hashRequestBody({
-      walletId,
-      amountMinor: formatMinor(amountMinor),
-      currency: wallet.currency,
-      instrument: dto.instrument ?? null,
-    });
+    const requestHash = topUpRequestHash(walletId, amountMinor, wallet.currency, dto.instrument);
 
     // A retry with the same key resumes the intent the first attempt left
     // (Codex round 2 on #121, F2). Inserting another collided with the unique
@@ -140,7 +145,20 @@ export class PaymentService {
         organizationId_idempotencyKey: { organizationId, idempotencyKey: dto.idempotencyKey },
       },
     });
-    if (existing) return this.resume(existing, requestHash, actor, answer);
+    // The intent identifies the previous attempt. Its terms must still agree
+    // with the independent request and the caller's own wallet.
+    const target: CaptureTarget = {
+      intentId: existing?.id ?? `${ID_PREFIXES.payment}_${ulid()}`,
+      organizationId,
+      walletId,
+      ledgerAccountId: wallet.ledgerAccountId,
+      amountMinor,
+      currency: wallet.currency,
+      idempotencyKey: dto.idempotencyKey,
+      requestHash,
+      recovering: !!existing,
+    };
+    if (existing) return this.resume(existing, target, actor, answer);
 
     // The balance this top-up would leave is checked before the provider is
     // asked for anything, and reserved (Codex review of PR #121, finding 1).
@@ -148,13 +166,12 @@ export class PaymentService {
     // then cannot record left the provider CAPTURED over an intent that was
     // not. Under the wallet's row lock, so two concurrent top-ups each count
     // the other: intents still CREATED or AUTHORIZED are money on its way in.
-    const intentId = `${ID_PREFIXES.payment}_${ulid()}`;
+    const { intentId } = target;
     await this.prisma.transaction(async (tx) => {
-      const [locked] = await this.walletRepository.lock(tx, [walletId]);
-      if (!locked) throw RastaError.notFound('Wallet', walletId);
+      const locked = await this.lockCaptureWallet(tx, target);
 
       const inFlight = await tx.paymentIntent.aggregate({
-        where: { walletId, status: { in: ['CREATED', 'AUTHORIZED'] } },
+        where: { organizationId, walletId, status: { in: ['CREATED', 'AUTHORIZED'] } },
         _sum: { amountMinor: true },
       });
       const projected = locked.ledgerBalanceMinor + (inFlight._sum.amountMinor ?? 0n) + amountMinor;
@@ -258,11 +275,10 @@ export class PaymentService {
       );
     }
 
-    const intent = { intentId, walletId, organizationId, amountMinor, currency: wallet.currency };
-    const recorded = await this.recordCaptureOrFindIt(intent, actor, answer);
+    const recorded = await this.recordCaptureOrFindIt(target, actor, answer);
     if (recorded.captured) return recorded.captured;
     return this.returnUncreditedCapture(
-      intent,
+      target,
       authorization.providerReference,
       dto.idempotencyKey,
       recorded.cause,
@@ -342,28 +358,74 @@ export class PaymentService {
    * then became visible. Once the lock is granted the writer has resolved, and
    * the reads after it see what it left.
    */
-  private async committedCapture({
-    intentId,
-    organizationId,
-  }: CaptureTarget): Promise<TopUpResult | null> {
-    const intent = await this.prisma.transaction(async (tx) => {
-      await this.lockIntent(tx, intentId, organizationId);
-      const row = await tx.paymentIntent.findUniqueOrThrow({ where: { id: intentId } });
+  private async committedCapture(target: CaptureTarget): Promise<TopUpResult | null> {
+    const { intentId, organizationId } = target;
+    return this.prisma.transaction(async (tx) => {
+      const row = await this.lockCaptureIntent(tx, target);
+      if (row.status === 'CAPTURED') return this.capturedView(tx, row, target);
       const transaction = await tx.transaction.findFirst({
         where: {
+          organizationId,
           sourceType: ECONOMIC_RECORDED_SOURCE_TYPES.PAYMENT_INTENT,
           sourceReference: intentId,
         },
       });
-      if (row.status !== 'CAPTURED' && !transaction) return null;
-      if (row.status !== 'CAPTURED') {
-        throw RastaError.internal(
-          `Payment intent ${intentId} disagrees with its top-up transaction`,
-        );
-      }
-      return row;
+      if (!transaction && !row.transactionId) return null;
+      throw RastaError.internal(`Payment intent ${intentId} disagrees with its top-up transaction`);
     });
-    return intent ? this.capturedView(intent) : null;
+  }
+
+  private assertCaptureTarget(intent: PaymentIntent, target: CaptureTarget): void {
+    if (target.recovering) assertTopUpCreator(intent);
+    if (intent.requestHash !== target.requestHash) throw RastaError.idempotencyKeyReused();
+    if (
+      intent.id !== target.intentId ||
+      intent.organizationId !== target.organizationId ||
+      intent.walletId !== target.walletId ||
+      intent.idempotencyKey !== target.idempotencyKey ||
+      intent.amountMinor !== target.amountMinor ||
+      intent.currency !== target.currency ||
+      !matchesPaymentProvider(intent, this.provider) ||
+      (target.recovering && !intent.simulated)
+    ) {
+      throw RastaError.internal('Inconsistent payment replay');
+    }
+  }
+
+  private async lockCaptureIntent(
+    tx: ExtendedPrismaClient,
+    target: CaptureTarget,
+    expectedStatus?: PaymentIntent['status'],
+  ): Promise<PaymentIntent> {
+    const { intentId, organizationId } = target;
+    const status = await this.lockIntent(tx, intentId, organizationId);
+    if (!status || (expectedStatus && status !== expectedStatus)) {
+      throw RastaError.invalidStateTransition('PaymentIntent', String(status), 'CAPTURED');
+    }
+    const row = await tx.paymentIntent.findUniqueOrThrow({
+      where: { id: intentId, organizationId },
+    });
+    this.assertCaptureTarget(row, target);
+    if (row.status !== status) throw RastaError.internal('Inconsistent payment replay');
+    return row;
+  }
+
+  private async lockCaptureWallet(
+    tx: ExtendedPrismaClient,
+    target: CaptureTarget,
+  ): Promise<LockedWallet> {
+    const [wallet] = await this.walletRepository.lock(tx, [target.walletId], target.organizationId);
+    if (
+      !wallet ||
+      wallet.id !== target.walletId ||
+      wallet.organizationId !== target.organizationId ||
+      wallet.ledgerAccountId !== target.ledgerAccountId ||
+      wallet.currency !== target.currency ||
+      wallet.status !== 'ACTIVE'
+    ) {
+      throw RastaError.internal('Inconsistent payment wallet');
+    }
+    return wallet;
   }
 
   /**
@@ -402,19 +464,42 @@ export class PaymentService {
     return row?.status;
   }
 
+  async topUpReplay(walletId: string, dto: TopUpDto): Promise<PaymentReplay<TopUpResult>> {
+    const wallet = await this.ownWallet(walletId);
+    return replayTopUp(this.prisma.client, wallet, dto, this.provider);
+  }
+
+  async refundReplay(
+    intentId: string,
+    reason: string,
+    hasResponse: boolean,
+  ): Promise<PaymentReplay<RefundResultView> | undefined> {
+    const intent = await this.ownIntent(intentId);
+    const wallet = await this.ownWallet(intent.walletId);
+    return replayRefund(this.prisma.client, wallet, intent, reason, this.provider, hasResponse);
+  }
+
   /**
    * A captured intent as the response that captured it. The balances are the
    * wallet's now, which a retry reads as current; the ids are the originals.
    */
-  private async capturedView(intent: PaymentIntent): Promise<TopUpResult> {
-    const journal = await this.prisma.client.journal.findFirstOrThrow({
-      where: { transactionId: intent.transactionId, journalType: 'WALLET_TOP_UP' },
-    });
-    const wallet = await this.wallets.getById(intent.walletId);
+  private async capturedView(
+    tx: ExtendedPrismaClient,
+    intent: PaymentIntent,
+    target: CaptureTarget,
+  ): Promise<TopUpResult> {
+    if (intent.failureReason && UNFINISHED_REFUND.has(intent.failureReason)) {
+      throw RastaError.businessRule(
+        'A refund of this top-up has not finished; its outcome is being reconciled',
+        { paymentIntentId: intent.id, status: intent.status, outcome: intent.failureReason },
+      );
+    }
+    const wallet = await this.lockCaptureWallet(tx, target);
+    const { transactionId, journalId } = await captureEvidence(tx, wallet, intent);
     return {
       paymentIntentId: intent.id,
-      transactionId: intent.transactionId,
-      journalId: journal.id,
+      transactionId,
+      journalId,
       status: 'CAPTURED',
       amountMinor: intent.amountMinor,
       currency: intent.currency,
@@ -445,47 +530,30 @@ export class PaymentService {
    */
   private async resume(
     intent: PaymentIntent,
-    requestHash: string,
+    target: CaptureTarget,
     actor: string,
     answer: IdempotentAnswer<TopUpResult> | undefined,
   ): Promise<TopUpResult> {
-    // The whole request, first (Codex round 3 on #121, H2): a retry that
-    // changed the instrument was resumed as if it were the original. An intent
-    // written before the hash existed has none and is never resumed. The key
-    // itself stays out of the error entirely (S-09).
-    if (intent.requestHash !== requestHash) {
-      throw RastaError.idempotencyKeyReused();
-    }
-    if (intent.status === 'CAPTURED') {
-      // Captured, and a refund of it not finished: answering CAPTURED would
-      // describe money that may already be back with the payer (round 1 on
-      // #143, finding 3).
-      if (intent.failureReason && UNFINISHED_REFUND.has(intent.failureReason)) {
-        throw RastaError.businessRule(
-          'A refund of this top-up has not finished; its outcome is being reconciled',
-          { paymentIntentId: intent.id, status: intent.status, outcome: intent.failureReason },
-        );
-      }
-      return this.answerAlone(answer, await this.capturedView(intent));
+    // Check before even a status-specific refusal can disclose the intent.
+    this.assertCaptureTarget(intent, target);
+    if (intent.status === 'CAPTURED' || intent.status === 'FAILED') {
+      return this.prisma.transaction(async (tx) => {
+        const row = await this.lockCaptureIntent(tx, target, intent.status);
+        if (row.transactionId !== intent.transactionId) {
+          throw RastaError.internal('Inconsistent payment replay');
+        }
+        const result: TopUpResult =
+          row.status === 'CAPTURED'
+            ? await this.capturedView(tx, row, target)
+            : await failedTopUpView(tx, await this.lockCaptureWallet(tx, target), row, this.provider);
+        await answer?.respond(tx, result);
+        return result;
+      });
     }
     // Refunded since: answering CAPTURED would describe money that went back
     // (round 3, M3). Terminal, and not replayable under this key.
     if (intent.status === 'REFUNDED') {
       throw RastaError.invalidStateTransition('PaymentIntent', 'REFUNDED', 'CAPTURED');
-    }
-    if (intent.status === 'FAILED') {
-      return this.answerAlone(answer, {
-        paymentIntentId: intent.id,
-        transactionId: null,
-        journalId: null,
-        status: 'FAILED',
-        amountMinor: intent.amountMinor,
-        currency: intent.currency,
-        balances: null,
-        provider: intent.provider,
-        simulated: intent.simulated,
-        failureReason: intent.failureReason ?? 'UNKNOWN',
-      });
     }
     // Only a provider that answered "declined" makes a capture creditable
     // here; `CAPTURED_REFUND_UNKNOWN` falls through to the refusal (U6).
@@ -496,13 +564,7 @@ export class PaymentService {
       );
     }
 
-    const target = {
-      intentId: intent.id,
-      walletId: intent.walletId,
-      organizationId: intent.organizationId,
-      amountMinor: intent.amountMinor,
-      currency: intent.currency,
-    };
+    if (intent.transactionId !== null) throw RastaError.internal('Inconsistent payment recovery');
     const recorded = await this.recordCaptureOrFindIt(target, actor, answer);
     if (recorded.captured) return recorded.captured;
     // Still uncreditable: the same refusal the first attempt gave, and the
@@ -649,19 +711,6 @@ export class PaymentService {
   }
 
   /**
-   * The answer to a same-key retry that found its outcome already recorded on
-   * the intent and changed nothing: stored on its own, since there is no
-   * effect to store it with. A failure here applied nothing and frees the key.
-   */
-  private async answerAlone(
-    answer: IdempotentAnswer<TopUpResult> | undefined,
-    result: TopUpResult,
-  ): Promise<TopUpResult> {
-    if (answer) await this.prisma.transaction((tx) => answer.respond(tx, result));
-    return result;
-  }
-
-  /**
    * Records a successful capture: the transaction, the journal, the balance
    * and the event, in one transaction.
    *
@@ -672,10 +721,11 @@ export class PaymentService {
    * really in.
    */
   private async completeCapture(
-    { intentId, walletId, organizationId, amountMinor, currency }: CaptureTarget,
+    target: CaptureTarget,
     actor: string,
     answer: IdempotentAnswer<TopUpResult> | undefined,
   ): Promise<TopUpResult> {
+    const { intentId, walletId, organizationId, amountMinor, currency } = target;
     const stop = financialTransactionDuration.startTimer({
       service: SERVICE_NAME,
       operation: 'top-up',
@@ -686,12 +736,14 @@ export class PaymentService {
         // The intent's row lock first, held to COMMIT: a read-back after an
         // ambiguous failure waits on it (round 3, H1). And only an AUTHORIZED
         // intent is captured, so two resumes of one intent cannot both credit.
-        const status = await this.lockIntent(tx, intentId, organizationId);
-        if (status !== 'AUTHORIZED') {
-          throw RastaError.invalidStateTransition('PaymentIntent', String(status), 'CAPTURED');
+        const row = await this.lockCaptureIntent(tx, target, 'AUTHORIZED');
+        if (
+          row.transactionId !== null ||
+          (target.recovering && row.failureReason !== CAPTURED_NOT_CREDITED)
+        ) {
+          throw RastaError.internal('Inconsistent payment recovery');
         }
-        const [locked] = await this.walletRepository.lock(tx, [walletId]);
-        if (!locked) throw RastaError.internal('Wallet vanished while locking it');
+        const locked = await this.lockCaptureWallet(tx, target);
 
         const capturedAt = new Date();
         const transactionId = `${ID_PREFIXES.transaction}_${ulid()}`;
@@ -728,11 +780,21 @@ export class PaymentService {
           postedBy: actor,
         });
 
-        await tx.paymentIntent.update({
-          where: { id: intentId },
+        const updated = await tx.paymentIntent.update({
+          where: { id: intentId, organizationId },
           // Resolved: a stranded marker does not outlive its recovery (M1).
           data: { status: 'CAPTURED', capturedAt, transactionId, failureReason: null },
         });
+
+        this.assertCaptureTarget(updated, target);
+        const evidence = await captureEvidence(tx, locked, updated);
+        if (
+          updated.status !== 'CAPTURED' ||
+          evidence.transactionId !== transactionId ||
+          evidence.journalId !== credited.journalId
+        ) {
+          throw RastaError.internal('Inconsistent payment recovery');
+        }
 
         await this.ledger.enqueue(tx, {
           eventName: ECONOMIC_EVENTS.PAYMENT_COMPLETED,
@@ -1161,7 +1223,7 @@ export class PaymentService {
     const reversal = await this.ledger.reverse(
       tx,
       topUpJournal.id,
-      `Refund of payment ${row.id}: ${reason}`,
+      refundReason(row.id, reason),
       actor,
     );
 
@@ -1480,7 +1542,7 @@ export class PaymentService {
    */
   async ownWallet(walletId: string) {
     const wallet = await this.wallets.getById(walletId);
-    if (wallet.organizationId !== getOrganizationId()) {
+    if (wallet.id !== walletId || wallet.organizationId !== getOrganizationId()) {
       throw RastaError.notFound('Wallet', walletId);
     }
     return wallet;
@@ -1712,6 +1774,10 @@ function topUpTransactionOf(intent: PaymentIntent): string {
 
 /** The intent a capture is written for. */
 interface CaptureTarget {
+  recovering: boolean;
+  requestHash: string;
+  idempotencyKey: string;
+  ledgerAccountId: string;
   intentId: string;
   walletId: string;
   organizationId: string;

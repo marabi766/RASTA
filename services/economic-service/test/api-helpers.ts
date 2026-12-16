@@ -20,7 +20,9 @@ import { loadEconomicEnv, type EconomicEnv } from '../src/config/env';
 import { TEST_PROVINCE } from './province';
 import type { PaymentProvider } from '../src/payment/provider';
 import { PrismaService } from '../src/prisma/prisma.service';
-import { databaseUrl, PLATFORM_ORGANIZATION_ID } from './helpers';
+import { LegacyRewardService } from './legacy-rewards.fixture';
+import { RewardService } from '../src/reward/reward.service';
+import { databaseUrl, ITEST_REWARD_PROFILE, PLATFORM_ORGANIZATION_ID } from './helpers';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Writable } from 'node:stream';
 import { ulid } from 'ulid';
@@ -325,6 +327,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHarnes
   const publisher = new InMemoryEventPublisher();
 
   let builder = Test.createTestingModule({ imports: [AppModule.forRoot(environment)] });
+  if (options.environment?.RASTA_PROVINCE_PROFILE === ITEST_REWARD_PROFILE) {
+    builder = builder.overrideProvider(RewardService).useClass(LegacyRewardService);
+  }
   if (options.paymentProvider) {
     builder = builder.overrideProvider(PAYMENT_PROVIDER).useValue(options.paymentProvider);
   }

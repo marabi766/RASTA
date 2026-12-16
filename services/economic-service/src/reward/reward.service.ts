@@ -30,6 +30,7 @@ import { ENV } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import { Prisma } from '../generated/prisma';
 import { reportAfterCommit } from '../prisma/commit-reporting';
+import { rewardCreationCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
 import type { CreateRewardRuleDto, UpdateRewardRuleDto } from './dto';
 
@@ -62,12 +63,31 @@ import type { CreateRewardRuleDto, UpdateRewardRuleDto } from './dto';
  */
 @Injectable()
 export class RewardService {
+  readonly moduleEnabled: boolean;
+
+  // The legacy worker subscribes to both fleet and maintenance. Neither is
+  // eligible in this fork. Enabling awards requires approved, scoped sources
+  // and a replay policy for retained events, independent of module selection.
+  get grantsEnabled(): boolean {
+    return false;
+  }
+
+  assertAwardsAvailable(): void {
+    if (!this.grantsEnabled) {
+      throw RastaError.forbidden(
+        'تا زمان تأیید رویدادهای مجاز، اعطای پاداش و تغییر قواعد آن در دسترس نیست.',
+      );
+    }
+  }
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledger: LedgerService,
     private readonly wallets: WalletService,
     @Inject(ENV) private readonly env: EconomicEnv,
-  ) {}
+  ) {
+    this.moduleEnabled = env.RASTA_PROVINCE_PROFILE?.modules.includes('rewards') === true;
+  }
 
   // ==========================================================================
   // Granting
@@ -103,6 +123,9 @@ export class RewardService {
      */
     onlyRuleIds?: readonly string[];
   }): Promise<GrantOutcome[]> {
+    // Also covers the separate post-commit settlement hook.
+    if (!this.grantsEnabled) return [];
+
     const userId = input.userId;
     if (!userId) {
       rewardsSkippedTotal.inc({ service: SERVICE_NAME, reason: 'no_actor' });
@@ -524,8 +547,9 @@ export class RewardService {
     organizationId: string,
     triggerEvent: string,
     occurredAt: Date,
-    tx: ExtendedPrismaClient = this.prisma.client,
+    tx?: ExtendedPrismaClient,
   ): Promise<string[]> {
+    if (!this.grantsEnabled) return [];
     const rules = await this.candidateRules(organizationId, triggerEvent, occurredAt, tx);
     return applicableRules(rules as RewardRuleView[], organizationId, triggerEvent, occurredAt)
       .map((rule) => rule.id)
@@ -575,7 +599,12 @@ export class RewardService {
    * response was lost replays this rule, and never creates a second one that
    * would pay for the same fact again (economic audit F1).
    */
-  async createRule(dto: CreateRewardRuleDto, answer: IdempotentAnswer<RewardRuleRow>) {
+  async createRule(
+    dto: CreateRewardRuleDto,
+    answer: IdempotentAnswer<RewardRuleRow>,
+    key?: string,
+  ) {
+    this.assertAwardsAvailable();
     const actor = getContext().userId ?? SERVICE_NAME;
 
     if (dto.rewardType === 'CASHBACK' && !this.env.ECONOMIC_REWARD_CASHBACK_ENABLED) {
@@ -640,7 +669,24 @@ export class RewardService {
           },
         }),
       );
-      await this.recordRuleChange(tx, { rule: created, before: null, actor });
+      const reservation = key
+        ? await tx.idempotencyKey.findUniqueOrThrow({
+            where: {
+              organizationId_endpoint_key: {
+                organizationId: getOrganizationId(),
+                endpoint: RULE_ENDPOINT.reward,
+                key,
+              },
+            },
+            select: { organizationId: true, key: true, claimToken: true, actorHash: true },
+          })
+        : undefined;
+      await this.recordRuleChange(tx, {
+        rule: created,
+        before: null,
+        actor,
+        ...(reservation ? { causationId: rewardCreationCause(reservation) } : {}),
+      });
       await answer.respond(tx, created);
       return created;
     });
@@ -658,6 +704,7 @@ export class RewardService {
    * ({@link nextValidTo}).
    */
   async updateRule(id: string, dto: UpdateRewardRuleDto) {
+    this.assertAwardsAvailable();
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma.transaction(async (tx) => {
@@ -712,11 +759,17 @@ export class RewardService {
    */
   private async recordRuleChange(
     tx: ExtendedPrismaClient,
-    input: { rule: RewardRuleRow; before: RewardRuleRow | null; actor: string },
+    input: {
+      rule: RewardRuleRow;
+      before: RewardRuleRow | null;
+      actor: string;
+      causationId?: string;
+    },
   ): Promise<void> {
     await this.ledger.enqueue(tx, {
       eventName: ECONOMIC_EVENTS.REWARD_RULE_CHANGED,
       aggregateId: input.rule.id,
+      ...(input.causationId ? { causationId: input.causationId } : {}),
       organizationId: input.rule.organizationId ?? getOrganizationId(),
       payload: {
         ruleId: input.rule.id,

@@ -27,7 +27,7 @@ import { RecognitionService } from './reward/recognition.service';
 import { RewardController } from './reward/reward.controller';
 import { RewardService } from './reward/reward.service';
 import { IdempotencyStore } from './shared/idempotency';
-import { ENV } from './tokens';
+import { ENV, PAYMENT_PROVIDER } from './tokens';
 import { TransactionController } from './transaction/transaction.controller';
 import { TransactionService } from './transaction/transaction.service';
 
@@ -79,7 +79,8 @@ describe.each([
   let caller: RequestContext;
   // Stop new work at the domain boundary. No payment, grant or transaction is simulated.
   const create = jest.fn().mockRejectedValue(RastaError.notFound('Transaction'));
-  const assertMayReplay = jest.fn().mockRejectedValue(RastaError.notFound('Transaction'));
+  const creationReplayEvidence = jest.fn().mockRejectedValue(RastaError.notFound('Transaction'));
+  const assertNoCreationForKey = jest.fn().mockResolvedValue(undefined);
   const createRule = jest.fn().mockRejectedValue(RastaError.notFound('Rule'));
   const listRules = jest.fn().mockResolvedValue([]);
   const findUnique = jest.fn();
@@ -92,8 +93,9 @@ describe.each([
           provide: ENV,
           useValue: loadEconomicEnv({ ...ECONOMIC_TEST_SOURCE, RASTA_PROVINCE_PROFILE: json }),
         },
-        { provide: TransactionService, useValue: { create, assertMayReplay } },
-        { provide: RewardService, useValue: { createRule, listRules } },
+        { provide: PAYMENT_PROVIDER, useValue: { simulated: true } },
+        TransactionService,
+        RewardService,
         { provide: ParticipationService, useValue: {} },
         { provide: RecognitionService, useValue: {} },
         { provide: PrismaService, useValue: { client: { idempotencyKey: { findUnique } } } },
@@ -106,7 +108,15 @@ describe.each([
         },
         { provide: APP_FILTER, useClass: AllExceptionsFilter },
       ],
-    }).compile();
+    })
+      .useMocker(() => ({}))
+      .compile();
+    Object.assign(module.get(TransactionService), {
+      create,
+      creationReplayEvidence,
+      assertNoCreationForKey,
+    });
+    Object.assign(module.get(RewardService), { createRule, listRules });
     app = module.createNestApplication();
     app.enableVersioning({ type: VersioningType.URI });
     app.use((_req: unknown, _res: unknown, next: () => void) => runWithContext(caller, next));
@@ -140,32 +150,43 @@ describe.each([
       expect(response.text).not.toContain('outside-tenant');
       expect(store.claim).toHaveBeenCalledTimes(parts ? 1 : 0);
       expect(create).toHaveBeenCalledTimes(parts && !replay ? 1 : 0);
-      expect(assertMayReplay).toHaveBeenCalledTimes(parts && replay ? 1 : 0);
-      if (parts && replay) expect(assertMayReplay).toHaveBeenCalledWith('outside-tenant', 'READ');
+      expect(creationReplayEvidence).toHaveBeenCalledTimes(parts && replay ? 1 : 0);
+      if (parts && replay)
+        expect(creationReplayEvidence).toHaveBeenCalledWith(
+          key,
+          expect.objectContaining({
+            transactionType: order.transactionType,
+            sourceReference: order.sourceReference,
+          }),
+        );
     },
   );
 
-  it('replays a stored hold refusal without new work or amount disclosure', async () => {
-    caller = { ...actor, authType: 'SERVICE', callerService: 'marketplace-service', roles: [] };
-    const refusal = 'HOLD_DEADLINE_PASSED';
-    const storedAmount = '987654321';
-    jest.mocked(store.claim).mockResolvedValue({
-      kind: 'REPLAY',
-      status: 422,
-      body: { refusal, grossAmountMinor: storedAmount },
-    });
-    const response = await request(app.getHttpServer())
-      .post('/v1/transactions')
-      .set('Idempotency-Key', key)
-      .send(order)
-      .expect(parts ? 422 : 403);
-    if (parts) expect(response.body.code).toBe(refusal);
-    else expect(response.text).not.toContain(refusal);
-    expect(response.text).not.toContain(storedAmount);
-    expect(store.claim).toHaveBeenCalledTimes(parts ? 1 : 0);
-    expect(create).not.toHaveBeenCalled();
-    expect(assertMayReplay).not.toHaveBeenCalled();
-  });
+  it.each([false, true])(
+    'checks stored refusals without amount disclosure (tampered %s)',
+    async (tampered) => {
+      caller = { ...actor, authType: 'SERVICE', callerService: 'marketplace-service', roles: [] };
+      const refusal = 'HOLD_DEADLINE_PASSED';
+      const storedAmount = '987654321';
+      jest.mocked(store.claim).mockResolvedValue({
+        kind: 'REPLAY',
+        status: 422,
+        body: tampered ? { refusal, grossAmountMinor: storedAmount } : { refusal },
+      });
+      const response = await request(app.getHttpServer())
+        .post('/v1/transactions')
+        .set('Idempotency-Key', key)
+        .send(order)
+        .expect(parts ? (tampered ? 500 : 422) : 403);
+      expect(assertNoCreationForKey).toHaveBeenCalledTimes(parts && !tampered ? 1 : 0);
+      if (parts && !tampered) expect(response.body.code).toBe(refusal);
+      else expect(response.text).not.toContain(refusal);
+      expect(response.text).not.toContain(storedAmount);
+      expect(store.claim).toHaveBeenCalledTimes(parts ? 1 : 0);
+      expect(create).not.toHaveBeenCalled();
+      expect(creationReplayEvidence).not.toHaveBeenCalled();
+    },
+  );
 
   it('does not let even a system administrator claim an ORDER key', async () => {
     await request(app.getHttpServer())
@@ -184,61 +205,47 @@ describe.each([
     expect(listRules).toHaveBeenCalledTimes(rewards ? 1 : 0);
   });
 
-  it.each([
-    { mode: 'new', status: 404 },
-    { mode: 'current', status: 201 },
-    { mode: 'legacy', status: 201 },
-    { mode: 'legacy-other-actor', status: 409 },
-  ])('gates a $mode reward rule request before either key lookup', async ({ mode, status }) => {
-    const body = { id: 'stored-rule' };
-    const legacy = mode === 'legacy' || mode === 'legacy-other-actor';
-    if (legacy) {
-      findUnique.mockResolvedValueOnce({
-        expiresAt: new Date('2100-01-01'),
-        state: 'COMPLETED',
-        responseStatus: 201,
-        responseBody: body,
-        requestHash: store.hash(rule),
-        actorHash: store.hash({
-          authType: actor.authType,
-          issuer: actor.issuer,
-          subject: mode === 'legacy-other-actor' ? 'other-user' : actor.subject,
-        }),
-      });
-    }
-    if (mode === 'current') {
-      jest.mocked(store.claim).mockResolvedValue({ kind: 'REPLAY', status: 201, body });
-    }
-    const response = await request(app.getHttpServer())
-      .post('/v1/rewards/rules')
-      .set('Idempotency-Key', key)
-      .send(rule)
-      .expect(rewards ? status : 403);
-    expect(findUnique).toHaveBeenCalledTimes(rewards ? 1 : 0);
-    if (rewards) {
-      expect(findUnique).toHaveBeenCalledWith({
-        where: {
-          organizationId_endpoint_key: {
-            organizationId: actor.organizationId,
-            endpoint: 'POST /v1/rewards/rules',
-            key,
-          },
-        },
-      });
-    }
-    expect(store.claim).toHaveBeenCalledTimes(rewards && !legacy ? 1 : 0);
-    expect(createRule).toHaveBeenCalledTimes(rewards && mode === 'new' ? 1 : 0);
-    if (rewards && status === 201) expect(response.body).toEqual(body);
-    else expect(response.text).not.toContain(body.id);
-  });
+  it.each(['new', 'current', 'legacy', 'legacy-other-actor'])(
+    'blocks %s reward writes before either key lookup',
+    async (mode) => {
+      const body = { id: 'stored-rule' };
+      const legacy = mode === 'legacy' || mode === 'legacy-other-actor';
+      if (legacy) {
+        findUnique.mockResolvedValueOnce({
+          expiresAt: new Date('2100-01-01'),
+          state: 'COMPLETED',
+          responseStatus: 201,
+          responseBody: body,
+          requestHash: store.hash(rule),
+          actorHash: store.hash({
+            authType: actor.authType,
+            issuer: actor.issuer,
+            subject: mode === 'legacy-other-actor' ? 'other-user' : actor.subject,
+          }),
+        });
+      }
+      if (mode === 'current') {
+        jest.mocked(store.claim).mockResolvedValue({ kind: 'REPLAY', status: 201, body });
+      }
+      const response = await request(app.getHttpServer())
+        .post('/v1/rewards/rules')
+        .set('Idempotency-Key', key)
+        .send(rule)
+        .expect(403);
+      expect(findUnique).not.toHaveBeenCalled();
+      expect(store.claim).not.toHaveBeenCalled();
+      expect(createRule).not.toHaveBeenCalled();
+      expect(response.text).not.toContain(body.id);
+    },
+  );
 
-  it('keeps procurement independent and rejects unauthorized reward administrators', async () => {
+  it('blocks unverified procurement origination and rejects unauthorized reward administrators', async () => {
     await request(app.getHttpServer())
       .post('/v1/transactions')
       .set('Idempotency-Key', key)
       .send({ transactionType: 'PROCUREMENT_ORDER', grossAmountMinor: '1' })
-      .expect(404);
-    expect(create).toHaveBeenCalledTimes(1);
+      .expect(403);
+    expect(create).not.toHaveBeenCalled();
     caller = { ...actor, roles: ['OPERATOR'] };
     await request(app.getHttpServer())
       .post('/v1/rewards/rules')
@@ -246,6 +253,6 @@ describe.each([
       .send(rule)
       .expect(403);
     expect(findUnique).not.toHaveBeenCalled();
-    expect(store.claim).toHaveBeenCalledTimes(1);
+    expect(store.claim).not.toHaveBeenCalled();
   });
 });

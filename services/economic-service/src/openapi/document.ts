@@ -18,7 +18,7 @@ import {
   trialBalanceQuerySchema,
 } from '../ledger/dto';
 import { listHoldsQuerySchema, walletQuerySchema } from '../wallet/dto';
-import { listSettlementsQuerySchema } from '../settlement/dto';
+import { returnReversalSchema, listSettlementsQuerySchema } from '../settlement/dto';
 import {
   listPaymentsQuerySchema,
   operatorDecisionSchema,
@@ -208,6 +208,7 @@ const ERRORS: Record<string, readonly number[]> = {
   'POST /v1/settlements': WRITE,
   'GET /v1/settlements': LIST,
   'GET /v1/settlements/{id}': READ_ONE,
+  'GET /v1/settlements/{id}/returns/{returnRequestId}': [...READ_ONE, 400, 503],
   'GET /v1/ledger/accounts': COMMON,
   'GET /v1/ledger/accounts/{id}/entries': [...LIST, 404],
   'GET /v1/ledger/journals/{id}': READ_ONE,
@@ -265,8 +266,8 @@ const ROUTE_STATUS_TEXT: Record<string, Partial<Record<number, string>>> = {
       'and test, `ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE`), so a new obligation must name ' +
       '`businessLine`. Only marketplace-service recording its own `ORDER` may leave it out ' +
       '(docs/24 Q-130) — or HOLD_DEADLINE_PASSED: the `holdNotAfter` the caller fixed has passed ' +
-      "by this service's clock, and this key answers that from now on — or HOLD_DEADLINE_REQUIRED: " +
-      'an `ORDER` sent without `holdNotAfter`; the key stays free',
+      "by this service's clock and no transaction exists for this payer and key — or " +
+      'HOLD_DEADLINE_REQUIRED: an `ORDER` sent without `holdNotAfter`; the key stays free',
   },
   'POST /v1/settlements': {
     422:
@@ -339,10 +340,15 @@ const RETRY_AFTER_HEADER = {
  * by `api-wallet.int-spec.ts` with `schemaMismatches`, both ways.
  */
 const OTHER_VIEW_SCHEMAS: Record<string, JsonSchema> = {
+  ReturnReversal: toJsonSchema(returnReversalSchema),
   TransactionCapabilities: {
     type: 'object',
-    required: ['heldProven', 'orderHoldDeadlineRequired'],
+    required: ['heldProven', 'orderHoldDeadlineRequired', 'simulated'],
     properties: {
+      simulated: {
+        type: 'boolean',
+        description: 'Only true permits new marketplace order financial commands.',
+      },
       heldProven: {
         type: 'boolean',
         description:
@@ -375,6 +381,7 @@ const OTHER_VIEW_SCHEMAS: Record<string, JsonSchema> = {
 };
 
 const OTHER_RESPONSES: Record<string, string> = {
+  'GET /v1/settlements/{id}/returns/{returnRequestId}': 'ReturnReversal',
   'GET /v1/wallets/provider/disclosure': 'PaymentDisclosure',
   'GET /v1/transactions/capabilities': 'TransactionCapabilities',
 };

@@ -1,12 +1,23 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AllowService, RastaError, Roles, getOrganizationId, zodPipe } from '@rasta/nest-common';
 import { WalletService } from './wallet.service';
+import { type PaymentReplay, verifiedPaymentView } from '../payment/payment-replay';
 import { PaymentService, type TopUpResult } from '../payment/payment.service';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
 import { assertNotAuditor, assertWalletVisible } from '../access/access';
-import { toHoldView, toWalletView, type HoldRow, type WalletRow } from '../shared/views';
+import { toHoldView, toWalletView, type WalletRow } from '../shared/views';
 import {
   listHoldsQuerySchema,
   walletQuerySchema,
@@ -130,8 +141,9 @@ export class WalletController {
   @ApiOperation({
     summary: 'Escrow holds on this wallet',
     description:
-      'Filter by `status`. An ACTIVE hold is money committed to an obligation and not yet ' +
-      'settled; the sum of them is the wallet pending balance.',
+      'Returns up to 100 recent visible holds, optionally filtered by `status`. ' +
+      'When Parts is disabled, marketplace order holds are omitted. The pending balance ' +
+      'still includes all ACTIVE holds, including those omitted from this list.',
   })
   async holds(
     @Param('id') id: string,
@@ -140,13 +152,13 @@ export class WalletController {
     const wallet = await this.wallets.getById(id);
     assertWalletVisible(wallet);
     const rows = await this.wallets.listHolds(id, query.status);
-    return { items: rows.map((row) => toHoldView(row as HoldRow)) };
+    return { items: rows.map(toHoldView) };
   }
 
   // ---- Writes --------------------------------------------------------------
 
   @Post(':id/top-up')
-  @HttpCode(201)
+  @HttpCode(HttpStatus.CREATED)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @ApiOperation({
     summary: 'Add funds through the payment provider — simulated in this MVP',
@@ -156,7 +168,8 @@ export class WalletController {
       'first response and does not charge again. The wallet is credited only on capture, ' +
       'never on authorisation, so a failed capture leaves no balance to claw back. ' +
       'A replayed response is the **historical** one: a top-up captured and since refunded, ' +
-      'or whose refund is unfinished, still replays `CAPTURED`. The current state is ' +
+      'or whose refund is unfinished, still replays `CAPTURED`. A historical balance without ' +
+      'a verifiable receipt returns 500 INTERNAL_ERROR. The current state is ' +
       '`GET /v1/payment-intents/{id}` — its `status` and `failureReason` (docs/06 § 6.8).',
   })
   async topUp(
@@ -166,21 +179,29 @@ export class WalletController {
       canonicalBodyPipe(topUpSchema.omit({ idempotencyKey: true }).partial({ instrument: true })),
     )
     body: Omit<TopUpDto, 'idempotencyKey'>,
-  ) {
+  ): Promise<ReturnType<typeof toTopUpView>> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    // A key conflict can disclose prior use before the replay guard runs.
+    await this.payments.ownWallet(id);
+    const command = { ...body, idempotencyKey: key };
 
-    return this.idempotency.run(
+    return this.idempotency.run<ReturnType<typeof toTopUpView>, PaymentReplay<TopUpResult>>(
       'POST /v1/wallets/:id/top-up',
       key,
       targeted(id, body),
-      201,
-      (answer) =>
-        this.payments.topUp(id, { ...body, idempotencyKey: key }, answer.map(toTopUpView)),
+      HttpStatus.CREATED,
+      (answer) => this.payments.topUp(id, command, answer.map(toTopUpView)),
       {
-        mayReplay: async () => {
-          await this.payments.ownWallet(id);
-        },
+        bindResponse: true,
+        mayReplay: () => this.payments.topUpReplay(id, command),
+        stored: (stored, status, project, verified) =>
+          verifiedPaymentView(
+            stored,
+            status,
+            HttpStatus.CREATED,
+            toTopUpView(project(stored, verified)),
+          ),
       },
     );
   }

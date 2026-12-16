@@ -26,7 +26,27 @@ describe('the economic fixture environment', () => {
     expect(env.RASTA_PROVINCE_PROFILE).toEqual(api.RASTA_PROVINCE_PROFILE);
     expect(Object.isFrozen(env.RASTA_PROVINCE_PROFILE.modules)).toBe(true);
     // Exercise the real constructors without starting Prisma or any workers.
-    expect(wire(newPrisma(), env).rewards).toBeInstanceOf(RewardService);
+    const { transactions, rewards } = wire(newPrisma(), env);
+    expect(rewards).toBeInstanceOf(RewardService);
+    expect(rewards.grantsEnabled).toBe(false);
+    const { modules } = env.RASTA_PROVINCE_PROFILE;
+    expect(rewards.moduleEnabled).toBe(modules.includes('rewards'));
+    expect(testEnv(modules).RASTA_PROVINCE_PROFILE).toEqual(env.RASTA_PROVINCE_PROFILE);
+    expect(transactions.isSimulated()).toBe(true);
+    const direct = (): void => transactions.assertCreationEnabled('MARKETPLACE_ORDER', null);
+    if (modules.includes('parts')) expect(direct).not.toThrow();
+    else expect(direct).toThrow();
+    expect(() => transactions.assertCreationEnabled('PROCUREMENT_ORDER', 'PROCUREMENT')).toThrow();
+  });
+
+  it('validates module lists before constructing any service', () => {
+    jest.replaceProperty(process, 'env', {
+      ...ECONOMIC_TEST_SOURCE,
+      NODE_ENV: 'test',
+      KAFKA_ALLOW_PLAINTEXT: 'true',
+    });
+    expect(() => testEnv([])).toThrow(EnvValidationError);
+    expect(() => testEnv(['rfq'])).toThrow(EnvValidationError);
   });
 
   it('isolates each API profile and issuer across valid and invalid configurations', () => {
@@ -79,6 +99,7 @@ describe('the economic fixture environment', () => {
       NODE_ENV: 'test',
       OIDC_ISSUER_URL: 'https://host-environment.invalid/realms/other',
     });
+    expect(wire(newPrisma(), testEnv()).rewards.grantsEnabled).toBe(true);
     expect(testEnv().OIDC_ISSUER_URL).toBe(ITEST_ISSUER);
   });
 });

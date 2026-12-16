@@ -1,0 +1,1655 @@
+import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
+import type { ProvinceProfileInput } from '../config/province-profile';
+import type { AccountPurpose } from '../generated/prisma';
+import { isPlatformPurpose } from '../ledger/accounts';
+import { SettlementController } from '../settlement/settlement.controller';
+import { SettlementService } from '../settlement/settlement.service';
+import { IdempotencyStore } from '../shared/idempotency';
+import { toTransactionDetailView } from '../shared/views';
+import { createTransactionSchema } from './dto';
+import { TransactionController } from './transaction.controller';
+import { TransactionService } from './transaction.service';
+
+const parts = { provinceId: 'sample', modules: ['parts'] };
+const rfq = { provinceId: 'sample', modules: ['procurement', 'rfq'] };
+const allOrders = { provinceId: 'sample', modules: ['parts', 'procurement', 'rfq'] };
+const rewards = { provinceId: 'sample', modules: ['rewards'] };
+const disabled = { code: 'FORBIDDEN', message: 'Parts orders are disabled for this deployment' };
+const order = 'MARKETPLACE_ORDER';
+const payer = 'ORG-BUYER';
+const payee = 'ORG-SELLER';
+const id = 'TX_1';
+const key = 'order-command-key';
+const saga = createSystemContext({
+  organizationId: payer,
+  correlationId: 'COR_1',
+  callerService: 'marketplace-service',
+});
+const admin = (organizationId: string) => ({
+  correlationId: 'COR_2',
+  requestId: 'REQ_1',
+  startedAt: Date.now(),
+  authType: 'USER' as const,
+  userId: 'USR_1',
+  organizationId,
+  organizationIds: [organizationId],
+  roles: ['ORGANIZATION_ADMIN'],
+});
+const dto = createTransactionSchema.parse({
+  transactionType: order,
+  holdFunds: true,
+  counterpartyOrganizationId: payee,
+  grossAmountMinor: '1000',
+  sourceType: 'ORDER',
+  sourceReference: 'ORD_1',
+  holdNotAfter: '2031-01-01T00:00:00.000Z',
+});
+const orderFact = {
+  organizationId: payer,
+  counterpartyOrganizationId: payee,
+  transactionType: order,
+  grossAmountMinor: 1000n,
+  currency: 'IRR',
+  occurredAt: new Date('2026-01-01T00:00:00Z'),
+  sourceType: 'ORDER',
+  sourceReference: 'ORD_1',
+  causationId: 'EVT_1',
+} as const;
+
+function fixture(profile: ProvinceProfileInput, transactionType = order, store?: IdempotencyStore) {
+  const provider = { simulated: true };
+  const env = {
+    RASTA_PROVINCE_PROFILE: profile,
+    ECONOMIC_REFUND_BY_PAYEE_ENABLED: true,
+  } as never;
+  const row = {
+    id,
+    organizationId: payer,
+    transactionType,
+    businessLine: null as string | null,
+    status: 'HELD',
+    fundsHeld: true,
+    currency: 'IRR',
+    counterpartyOrganizationId: payee,
+  };
+  const journal = { findFirst: jest.fn() };
+  const walletHold = { findMany: jest.fn() };
+  const commissions = { pricingOf: jest.fn(), chargeFor: jest.fn(), record: jest.fn() };
+  const tx = {
+    settlement: { create: jest.fn() },
+    $executeRaw: jest.fn(),
+    $queryRaw: jest.fn(),
+    transaction: { updateMany: jest.fn() },
+    idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+  };
+  const beginTransaction = jest.fn((run: (client: typeof tx) => Promise<unknown>) => run(tx));
+  const prisma = {
+    client: { journal, walletHold },
+    transaction: beginTransaction,
+  } as never;
+  const repository = {
+    lockForUpdate: jest.fn(async () => row),
+    findByIdForParty: jest.fn(async (): Promise<typeof row | null> => row),
+    findBySource: jest.fn().mockResolvedValue(row),
+    findByIdempotencyKey: jest.fn(),
+    heldProven: async () => new Set([id]),
+    create: jest.fn(),
+    createForSource: jest.fn(),
+    transition: jest.fn(),
+  };
+  const wallet = { id: 'WAL_1', organizationId: payer };
+  const walletRepository = {
+    findByOrganizationUnscoped: jest.fn().mockResolvedValue(wallet),
+    recomputeFromLedger: jest.fn(),
+    lock: jest.fn().mockResolvedValue([wallet]),
+    findActiveHold: jest.fn().mockResolvedValue({ id: 'HOLD_1' }),
+  };
+  const wallets = {
+    getOrOpen: jest.fn(),
+    placeHold: jest.fn(),
+    refundHold: jest.fn(),
+    resolveCounterpartyWallet: jest.fn(),
+    markHoldReleased: jest.fn(),
+  };
+  const ledger = {
+    ownerOf: (purpose: AccountPurpose, organizationId: string) =>
+      isPlatformPurpose(purpose) ? 'ORG-PLATFORM' : organizationId,
+    post: jest.fn(),
+    enqueue: jest.fn(),
+    resolveAccount: jest.fn(),
+  };
+  const hierarchy = { withinVersion: jest.fn().mockResolvedValue(null) };
+  const service = new TransactionService(
+    prisma,
+    repository as never,
+    wallets as never,
+    walletRepository as never,
+    env,
+    ledger as never,
+    commissions as never,
+    hierarchy as never,
+    provider,
+  );
+  const settlements = new SettlementService(
+    prisma,
+    ledger as never,
+    wallets as never,
+    walletRepository as never,
+    repository as never,
+    commissions as never,
+    hierarchy as never,
+    env,
+    provider,
+  );
+  const replay = {
+    run: (
+      _route: string,
+      _key: string,
+      _body: unknown,
+      _status: number,
+      _work: unknown,
+      options: { mayReplay: () => Promise<void> },
+    ) => options.mayReplay(),
+  };
+  const grantFor = jest.fn();
+  const controller = new SettlementController(
+    settlements,
+    service,
+    { grantFor } as never,
+    store ?? (replay as never),
+    hierarchy as never,
+  );
+  const settle = () => controller.settle(key, { transactionId: id });
+  function expectNoEffects(): void {
+    for (const effect of [
+      ...Object.values(walletRepository),
+      ...Object.values(wallets),
+      ledger.post,
+      ledger.enqueue,
+      ledger.resolveAccount,
+      ...Object.values(commissions),
+      tx.settlement.create,
+      repository.create,
+      repository.createForSource,
+      repository.transition,
+      tx.transaction.updateMany,
+    ])
+      expect(effect).not.toHaveBeenCalled();
+  }
+  return {
+    service,
+    beginTransaction,
+    hierarchy,
+    settlements,
+    provider,
+    row,
+    tx,
+    ledger,
+    journal,
+    walletHold,
+    commissions,
+    walletRepository,
+    wallet,
+    wallets,
+    repository,
+    settle,
+    grantFor,
+    expectNoEffects,
+  };
+}
+
+it.each([
+  { source: 'validated object', profile: parts },
+  { source: 'JSON', profile: JSON.stringify(parts) },
+])('admits simulated order creation and settlement with a $source profile', async ({ profile }) => {
+  const { service, settlements, row, wallets, walletRepository, tx, repository, ledger } =
+    fixture(profile);
+  const stop = new Error('test stops at the wallet boundary');
+  wallets.getOrOpen.mockRejectedValue(stop);
+  walletRepository.findByOrganizationUnscoped.mockRejectedValue(stop);
+
+  await runWithContext(saga, async () => {
+    await expect(service.create(dto)).rejects.toBe(stop);
+    row.status = 'PENDING_SETTLEMENT';
+    await expect(settlements.settle(id, 'marketplace-service')).rejects.toBe(stop);
+  });
+  expect(wallets.getOrOpen).toHaveBeenCalledWith('IRR');
+  expect(walletRepository.findByOrganizationUnscoped).toHaveBeenCalledWith(tx, payer, 'IRR');
+  expect(repository.create).not.toHaveBeenCalled();
+  expect(tx.settlement.create).not.toHaveBeenCalled();
+  expect(ledger.post).not.toHaveBeenCalled();
+});
+
+it.each([
+  { profile: parts, simulated: false, denied: { code: 'UPSTREAM_UNAVAILABLE' } },
+  { profile: rewards, simulated: true, denied: disabled },
+])(
+  'blocks order commands and replays for $profile when simulated=$simulated',
+  async ({ profile, simulated, denied }) => {
+    const { service, settlements, provider, row, tx, settle, expectNoEffects } = fixture(profile);
+    expect(service.isSimulated()).toBe(true);
+    provider.simulated = simulated;
+    expect(service.isSimulated()).toBe(simulated);
+    await runWithContext(saga, async () => {
+      await expect(service.create(dto)).rejects.toMatchObject(denied);
+      await expect(service.authoriseSettlement(id)).rejects.toMatchObject(denied);
+      await expect(service.cancel(id, 'cancel')).rejects.toMatchObject(denied);
+      for (const act of [
+        'READ',
+        'AUTHORISE_SETTLEMENT',
+        'REFUND',
+        'CANCEL',
+        'RESOLVE_DISPUTE',
+      ] as const) {
+        await expect(service.assertMayReplay(id, act)).rejects.toMatchObject(denied);
+      }
+      if (simulated) {
+        await expect(service.dispute(id, { reason: 'problem' })).rejects.toMatchObject(denied);
+        await expect(service.assertMayReplay(id, 'DISPUTE')).rejects.toMatchObject(denied);
+      } else {
+        await expect(service.assertMayReplay(id, 'DISPUTE')).resolves.toBeUndefined();
+      }
+      row.status = 'DISPUTED';
+      await expect(service.resolveDispute(id, { resolution: 'release' })).rejects.toMatchObject(
+        denied,
+      );
+      await expect(service.refund(id, 'refund')).rejects.toMatchObject(denied);
+      row.status = 'PENDING_SETTLEMENT';
+      await expect(settlements.settle(id, 'marketplace-service')).rejects.toMatchObject(denied);
+      row.status = 'SETTLED';
+      await expect(settle()).rejects.toMatchObject(denied);
+    });
+    expectNoEffects();
+    expect(tx.$executeRaw).toHaveBeenCalledTimes(1); // Settlement savepoint only.
+  },
+);
+
+it.each([
+  [order, 'ORDER', rewards],
+  ['MAINTENANCE_SERVICE', 'MAINTENANCE', rewards],
+  ['CONSTRUCTION_STATEMENT', 'STATEMENT', rewards],
+  ['PROCUREMENT_ORDER', 'PURCHASE_ORDER', rfq],
+] as const)(
+  'blocks disabled %s obligations before looking up an event duplicate',
+  async (transactionType, sourceType, profile) => {
+    const { service, tx, repository, expectNoEffects } = fixture(profile);
+    await runWithContext(saga, async () => {
+      await expect(
+        service.recordAuthorisedObligation(tx as never, {
+          ...orderFact,
+          transactionType,
+          businessLine: null,
+          sourceType,
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    });
+    expect(repository.findBySource).not.toHaveBeenCalled();
+    expectNoEffects();
+  },
+);
+
+it('refuses disabled creation before claiming a key or replaying a terminal refusal', async () => {
+  const { service, expectNoEffects } = fixture(rewards);
+  const store = { run: jest.fn() };
+  const controller = new TransactionController(service, store as never);
+  await runWithContext(saga, async () => {
+    await expect(controller.create(key, dto)).rejects.toMatchObject(disabled);
+  });
+  expect(store.run).not.toHaveBeenCalled();
+  expectNoEffects();
+});
+
+it.each([
+  rewards,
+  { ...parts, modules: ['parts', 'parts'] },
+  { ...parts, modules: ['parts', 'rfq'] },
+  { ...parts, modules: ['parts', 'unknown'] },
+  { ...parts, unexpected: true },
+  undefined,
+  '{',
+  '{"provinceId":"a","modules":["procurement"],"mod\\u0075les" : ["parts"]}',
+  '{"\\u006dodules":["procurement"],"provinceId":"a","modules":["parts"]}',
+  '{"modules":["parts"],"\\u006dodules":["procurement"],"provinceId":"a"}',
+  '{"modules":["parts"],"modules":["parts"],"provinceId":"a"}',
+  '{"provinceId":"a","modules":["parts"],"provinceId":"a"}',
+  '{"province\\u0049d":"a","provinceId":"b","modules":["parts"]}',
+  '{"provinceId":"a\\ud800","modules":["parts"]}',
+  '{"provinceId":"\\udfff","modules":["parts"]}',
+  JSON.stringify({ provinceId: 'sample', modules: ['parts', 'parts'] }),
+  JSON.stringify({ provinceId: 'sample', modules: ['parts', 'rfq'] }),
+  JSON.stringify({ provinceId: 'sample', modules: ['parts', 'unknown'] }),
+])('blocks an authorized payee admin before touching escrow with profile %s', async (profile) => {
+  const { service, expectNoEffects } = fixture(profile);
+  await runWithContext(admin(payee), async () => {
+    await expect(service.refund(id, 'refund')).rejects.toMatchObject(disabled);
+    await expect(service.assertMayReplay(id, 'REFUND')).rejects.toMatchObject(disabled);
+  });
+  expectNoEffects();
+});
+
+it.each([parts, rewards])('conceals other tenants’ orders under %s', async (profile) => {
+  const { service, settle, expectNoEffects } = fixture(profile);
+  const hidden = { code: 'NOT_FOUND' };
+  await runWithContext(admin('ORG-OTHER'), async () => {
+    await expect(service.refund(id, 'refund')).rejects.toMatchObject(hidden);
+    await expect(service.assertMayReplay(id, 'REFUND')).rejects.toMatchObject(hidden);
+    await expect(service.assertMayReplay(id, 'READ')).rejects.toMatchObject(hidden);
+    await expect(settle()).rejects.toMatchObject(hidden);
+  });
+  expectNoEffects();
+});
+
+it.each<[ProvinceProfileInput, string, string | null]>([
+  [parts, order, null],
+  [rfq, 'PROCUREMENT_ORDER', null],
+  [JSON.stringify(allOrders), 'PROCUREMENT_ORDER', 'PARTS'],
+  [allOrders, order, 'PROCUREMENT'],
+])(
+  'allows eligible refund access under %s for %s with line %s',
+  async (profile, transactionType, line) => {
+    const { service, wallets, settle, row } = fixture(profile, transactionType);
+    row.businessLine = line;
+    const stop = new Error('test stops at the wallet boundary');
+    wallets.refundHold.mockRejectedValue(stop);
+    await runWithContext(admin(payee), async () => {
+      await expect(service.assertMayReplay(id, 'READ')).resolves.toBeUndefined();
+      await expect(service.assertMayReplay(id, 'REFUND')).resolves.toBeUndefined();
+      await expect(service.refund(id, 'refund')).rejects.toBe(stop);
+    });
+    expect(wallets.refundHold).toHaveBeenCalledTimes(1);
+    await runWithContext(admin(payer), async () => {
+      // An eligible payer reaches replay verification, but HELD cannot prove a settlement.
+      await expect(settle()).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Inconsistent settlement evidence',
+      });
+    });
+  },
+);
+
+const commands = ['authorise', 'dispute', 'resolveDispute', 'refund', 'cancel'] as const;
+const union = { ...admin('ORG-UNION'), roles: ['UNION_ADMIN'] };
+
+function commandFixture(
+  profile: ProvinceProfileInput,
+  keyState: 'fresh' | 'conflicting' | 'retained',
+  type = order,
+) {
+  const store = new IdempotencyStore({} as never, {} as never);
+  const setup = fixture(profile, type, store);
+  const claim = jest.spyOn(store, 'claim');
+  if (keyState === 'conflicting') claim.mockRejectedValue(RastaError.idempotencyKeyReused());
+  else if (keyState === 'retained')
+    claim.mockResolvedValue({ kind: 'REPLAY', status: 200, body: { id } });
+  else claim.mockResolvedValue({ kind: 'PROCEED', token: 'claim-token' });
+  const release = jest.spyOn(store, 'release').mockResolvedValue(undefined);
+  const run = jest.spyOn(store, 'run');
+  const controller = new TransactionController(setup.service, store);
+  const issue = (command: (typeof commands)[number]) => {
+    if (command === 'authorise') return controller.authorise(id, key);
+    if (command === 'resolveDispute')
+      return controller.resolveDispute(id, key, { resolution: 'resolved' });
+    return controller[command](id, key, { reason: 'requested' });
+  };
+  return { ...setup, controller, issue, run, claim, release };
+}
+
+it.each([
+  [parts, order, 'PROCUREMENT'],
+  [{ ...parts, modules: ['parts', 'procurement'] }, order, 'PROCUREMENT'],
+  [rfq, 'PROCUREMENT_ORDER', 'PARTS'],
+  [parts, 'PROCUREMENT_ORDER', 'PARTS'],
+  [rfq, order, 'PROCUREMENT'],
+  [allOrders, order, 'UNKNOWN'],
+] as const)('checks both dimensions under %p for %s with %s', async (profile, type, line) => {
+  const setup = commandFixture(profile, 'retained', type);
+  setup.row.businessLine = line;
+  const denied = { code: 'FORBIDDEN' };
+  await runWithContext(saga, async () => {
+    await expect(setup.service.assertMayReplay(id, 'READ')).rejects.toMatchObject(denied);
+    for (const command of commands)
+      await expect(setup.issue(command)).rejects.toMatchObject(denied);
+    await expect(setup.settle()).rejects.toMatchObject(denied);
+    await expect(setup.settlements.settle(id, 'marketplace-service')).rejects.toMatchObject(denied);
+  });
+  await runWithContext(admin(payee), async () => {
+    await expect(setup.service.refund(id, 'refund')).rejects.toMatchObject(denied);
+    await expect(setup.service.assertMayReplay(id, 'REFUND')).rejects.toMatchObject(denied);
+  });
+  await runWithContext(admin('ORG-OTHER'), async () => {
+    await expect(setup.service.refund(id, 'refund')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+  expect(setup.claim).not.toHaveBeenCalled();
+  expect(setup.grantFor).not.toHaveBeenCalled();
+  setup.expectNoEffects();
+});
+
+describe.each([...commands, 'settle'] as const)('%s after preflight', (command) => {
+  it.each(['fresh', 'retained'] as const)(
+    'rechecks the stored line for a %s key',
+    async (state) => {
+      const setup = commandFixture(parts, state);
+      setup.row.businessLine = 'PROCUREMENT';
+      setup.repository.findByIdForParty.mockResolvedValueOnce({
+        ...setup.row,
+        businessLine: 'PARTS',
+      });
+      await runWithContext(command === 'refund' ? admin(payee) : saga, async () => {
+        await expect(
+          command === 'settle' ? setup.settle() : setup.issue(command),
+        ).rejects.toMatchObject({
+          code: 'FORBIDDEN',
+          message: 'Transaction business line is disabled',
+        });
+      });
+      expect(setup.claim).toHaveBeenCalledTimes(1);
+      expect(setup.repository.lockForUpdate).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+      expect(setup.release).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+      expect(setup.grantFor).not.toHaveBeenCalled();
+      expect(setup.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      setup.expectNoEffects();
+    },
+  );
+});
+
+it('checks the recorded commission line on command replay', async () => {
+  const setup = commandFixture(parts, 'retained');
+  Object.assign(setup.row, { commission: { businessLine: 'PROCUREMENT' } });
+  await runWithContext(admin(payee), async () => {
+    await expect(setup.service.assertMayReplay(id, 'READ')).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await expect(setup.issue('refund')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+  expect(setup.claim).not.toHaveBeenCalled();
+  setup.expectNoEffects();
+});
+
+it.each([
+  [parts, 'PROCUREMENT'],
+  [{ ...parts, modules: ['parts', 'procurement'] }, 'PROCUREMENT'],
+  [JSON.stringify(parts), 'INSURANCE'],
+  [rfq, 'PROCUREMENT'],
+] as const)(
+  'rejects order creation under %p with %s before replay or effects',
+  async (profile, businessLine) => {
+    const setup = commandFixture(profile, 'retained');
+    const { controller, service, repository, tx } = setup;
+    const input = createTransactionSchema.parse({ ...dto, businessLine });
+    const denied = { code: 'FORBIDDEN' };
+    await runWithContext(saga, async () => {
+      await expect(controller.create(key, input)).rejects.toMatchObject(denied);
+      await expect(service.create(input)).rejects.toMatchObject(denied);
+      await expect(service.creationReplayEvidence(key, input)).rejects.toMatchObject(denied);
+      await expect(
+        service.recordAuthorisedObligation(tx as never, { ...orderFact, businessLine }),
+      ).rejects.toMatchObject(denied);
+    });
+    expect(setup.run).not.toHaveBeenCalled();
+    expect(setup.claim).not.toHaveBeenCalled();
+    expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
+    expect(repository.findBySource).not.toHaveBeenCalled();
+    expect(setup.beginTransaction).not.toHaveBeenCalled();
+    setup.expectNoEffects();
+  },
+);
+
+it('does not interpret a missing event line as an explicit legacy null', async () => {
+  const { service, tx, repository, expectNoEffects } = fixture(parts);
+  await expect(
+    // @ts-expect-error A malformed event input omits the required nullable dimension.
+    service.recordAuthorisedObligation(tx as never, orderFact),
+  ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  expect(repository.findBySource).not.toHaveBeenCalled();
+  expectNoEffects();
+});
+
+it.each([
+  [parts, null],
+  [parts, 'PARTS'],
+  [allOrders, 'PROCUREMENT'],
+] as const)('preserves the selected order line under %p with %s', async (profile, businessLine) => {
+  const { service, tx, repository, commissions } = fixture(profile);
+  const stop = new Error('test stops at pricing');
+  repository.findBySource.mockResolvedValue(null);
+  commissions.pricingOf.mockRejectedValue(stop);
+  await runWithContext(saga, async () => {
+    service.assertCanCreate(businessLine === null ? dto : { ...dto, businessLine });
+    await expect(
+      service.recordAuthorisedObligation(tx as never, { ...orderFact, businessLine }),
+    ).rejects.toBe(stop);
+  });
+  expect(repository.findBySource).toHaveBeenCalledWith(
+    tx,
+    payer,
+    'ORDER',
+    orderFact.sourceReference,
+  );
+  expect(commissions.pricingOf).toHaveBeenCalledWith(
+    tx,
+    expect.objectContaining({ organizationId: payee, transactionType: order, businessLine }),
+  );
+  expect(repository.createForSource).not.toHaveBeenCalled();
+});
+
+it.each<[ProvinceProfileInput, string]>([
+  [parts, 'PROCUREMENT_ORDER'],
+  [rewards, 'PROCUREMENT_ORDER'],
+  [{ provinceId: 'sample', modules: ['procurement'] }, 'PROCUREMENT_ORDER'],
+  [{ provinceId: 'sample', modules: ['parts', 'procurement'] }, 'PROCUREMENT_ORDER'],
+  [{ provinceId: 'sample', modules: ['rewards', 'procurement'] }, 'PROCUREMENT_ORDER'],
+  [undefined, 'PROCUREMENT_ORDER'],
+  ['{', 'PROCUREMENT_ORDER'],
+  [{ provinceId: 'sample', modules: ['rfq'] }, 'PROCUREMENT_ORDER'],
+  [allOrders, 'MAINTENANCE_SERVICE'],
+  [allOrders, 'LOGISTICS'],
+  [allOrders, 'CONSTRUCTION_STATEMENT'],
+])('denies %s without consulting retained keys or moving money for %s', async (profile, type) => {
+  const { controller, service, issue, settle, settlements, run, claim, grantFor, expectNoEffects } =
+    commandFixture(profile, 'retained', type);
+  const input = createTransactionSchema.parse({
+    transactionType: type,
+    counterpartyOrganizationId: payee,
+    grossAmountMinor: '1000',
+    holdFunds: true,
+  });
+  const denied = { code: 'FORBIDDEN' };
+  await runWithContext(admin(payer), async () => {
+    await expect(controller.create(key, input)).rejects.toMatchObject(denied);
+    await expect(service.create(input)).rejects.toMatchObject(denied);
+    await expect(service.assertMayReplay(id, 'READ')).rejects.toMatchObject(denied);
+    for (const command of commands) await expect(issue(command)).rejects.toMatchObject(denied);
+    await expect(settle()).rejects.toMatchObject(denied);
+    await expect(settlements.settle(id, 'USR_1')).rejects.toMatchObject(denied);
+  });
+  await runWithContext(admin(payee), async () => {
+    await expect(service.refund(id, 'refund')).rejects.toMatchObject(denied);
+  });
+  await runWithContext(admin('ORG-OTHER'), async () => {
+    await expect(service.assertMayReplay(id, 'READ')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+  expect(run).not.toHaveBeenCalled();
+  expect(claim).not.toHaveBeenCalled();
+  expect(grantFor).not.toHaveBeenCalled();
+  expectNoEffects();
+});
+
+describe('grouped origination', () => {
+  const procurement = createSystemContext({
+    organizationId: payer,
+    correlationId: 'COR_3',
+    callerService: 'procurement-service',
+  });
+  const contract = createSystemContext({
+    organizationId: payer,
+    correlationId: 'COR_4',
+    callerService: 'contract-service',
+  });
+  const po = { sourceType: 'PURCHASE_ORDER', sourceReference: 'PO_SAMPLE' };
+  it.each([
+    { name: 'administrator without a PO', caller: admin(payer), terms: {} },
+    { name: 'contract service without a PO', caller: contract, terms: {} },
+    { name: 'another tenant claiming the PO', caller: admin('ORG-OTHER'), terms: po },
+    {
+      name: 'marketplace source',
+      caller: saga,
+      terms: { sourceType: 'ORDER', sourceReference: 'ORD_1' },
+    },
+    { name: 'unverified PO', caller: procurement, terms: po },
+    { name: 'substituted amount', caller: procurement, terms: { ...po, grossAmountMinor: '1' } },
+    {
+      name: 'substituted payee',
+      caller: procurement,
+      terms: { ...po, counterpartyOrganizationId: 'ORG-OTHER' },
+    },
+    { name: 'obligation without a hold', caller: procurement, terms: { ...po, holdFunds: false } },
+  ])('refuses $name before replay or financial effects', async ({ caller, terms }) => {
+    const type = 'PROCUREMENT_ORDER';
+    const { controller, service, repository, beginTransaction, run, claim, expectNoEffects } =
+      commandFixture(rfq, 'retained', type);
+    const input = createTransactionSchema.parse({
+      transactionType: type,
+      businessLine: 'PROCUREMENT',
+      counterpartyOrganizationId: payee,
+      grossAmountMinor: '1000',
+      holdFunds: true,
+      ...terms,
+    });
+    const denied = { code: 'FORBIDDEN', message: 'Grouped purchase order origination is disabled' };
+    await runWithContext(caller, async () => {
+      await expect(service.create(input)).rejects.toMatchObject(denied);
+      await expect(controller.create(key, input)).rejects.toMatchObject(denied);
+      await expect(service.creationReplayEvidence(key, input)).rejects.toMatchObject(denied);
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
+    expect(beginTransaction).not.toHaveBeenCalled();
+    expectNoEffects();
+  });
+});
+
+it.each([
+  { caller: admin(payer), sourceType: undefined, sourceReference: undefined },
+  { caller: admin(payer), sourceType: 'CUSTOM', sourceReference: 'ORD_1' },
+  { caller: admin(payer), sourceType: 'ORDER', sourceReference: 'ORD_1' },
+  { caller: saga, sourceType: 'ORDER', sourceReference: undefined },
+])('requires the marketplace owner and order reference before replay %#', async (input) => {
+  const { controller, service, run, claim, expectNoEffects } = commandFixture(parts, 'retained');
+  const { caller, ...source } = input;
+  const request = createTransactionSchema.parse({ ...dto, ...source });
+  await runWithContext(caller, async () => {
+    const invalid = { code: 'VALIDATION_FAILED' };
+    await expect(controller.create(key, request)).rejects.toMatchObject(invalid);
+    await expect(service.create(request)).rejects.toMatchObject(invalid);
+  });
+  expect(run).not.toHaveBeenCalled();
+  expect(claim).not.toHaveBeenCalled();
+  expectNoEffects();
+});
+
+describe('settlement authorization before key access', () => {
+  describe.each(['fresh', 'conflicting', 'retained'] as const)('%s key', (state) => {
+    it.each([
+      { scenario: 'foreign party', caller: admin('ORG-OTHER'), code: 'NOT_FOUND' },
+      { scenario: 'missing transaction', caller: saga, missing: true, code: 'NOT_FOUND' },
+      { scenario: 'payee without payer authority', caller: admin(payee), code: 'TENANT_MISMATCH' },
+      { scenario: 'revoked authority', caller: union, code: 'FORBIDDEN' },
+      { scenario: 'disabled order', caller: saga, profile: rewards, code: 'FORBIDDEN' },
+      {
+        scenario: 'unavailable provider',
+        caller: saga,
+        simulated: false,
+        code: 'UPSTREAM_UNAVAILABLE',
+      },
+    ])(
+      'refuses $scenario without consulting the store',
+      async ({ profile = parts, missing, simulated = true, caller, code }) => {
+        const setup = commandFixture(profile, state);
+        const { repository, hierarchy, settle, run, claim, release, grantFor, expectNoEffects } =
+          setup;
+        if (missing) repository.findByIdForParty.mockResolvedValue(null);
+        setup.provider.simulated = simulated;
+        await runWithContext(caller, async () => {
+          await expect(settle()).rejects.toMatchObject({ code });
+        });
+        expect(repository.findByIdForParty).toHaveBeenCalledWith(id, undefined);
+        if (caller === union)
+          expect(hierarchy.withinVersion).toHaveBeenCalledWith(union.organizationId, payer);
+        expect(run).not.toHaveBeenCalled();
+        expect(claim).not.toHaveBeenCalled();
+        expect(release).not.toHaveBeenCalled();
+        expect(repository.lockForUpdate).not.toHaveBeenCalled();
+        expect(grantFor).not.toHaveBeenCalled();
+        expectNoEffects();
+      },
+    );
+  });
+
+  it.each(['fresh', 'retained'] as const)('rechecks authority after a %s claim', async (state) => {
+    const { settle, row, hierarchy, claim, repository, release, grantFor, expectNoEffects } =
+      commandFixture(parts, state);
+    row.status = state === 'fresh' ? 'PENDING_SETTLEMENT' : 'SETTLED';
+    hierarchy.withinVersion.mockResolvedValueOnce({ hierarchyVersion: 1 });
+    await runWithContext(union, async () => {
+      await expect(settle()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    });
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(hierarchy.withinVersion).toHaveBeenCalledTimes(2);
+    expect(repository.lockForUpdate).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+    expect(release).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+    expect(grantFor).not.toHaveBeenCalled();
+    expectNoEffects();
+  });
+
+  it('preserves conflicts for the authorized payer', async () => {
+    const { settle, claim, expectNoEffects } = commandFixture(parts, 'conflicting');
+    await runWithContext(saga, async () => {
+      await expect(settle()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    });
+    expect(claim).toHaveBeenCalledTimes(1);
+    expectNoEffects();
+  });
+});
+
+describe('settlement receipt', () => {
+  function receipt() {
+    const setup = commandFixture(parts, 'retained');
+    const settledAt = new Date('2030-01-02T03:04:05.000Z');
+    const settledBy = 'economic-service';
+    const money = {
+      grossAmountMinor: 1000n,
+      commissionAmountMinor: 100n,
+      netAmountMinor: 900n,
+      currency: 'IRR',
+    };
+    const settlement = {
+      id: 'SET_1',
+      transactionId: id,
+      organizationId: payer,
+      payerOrganizationId: payer,
+      payeeOrganizationId: payee,
+      actingOrganizationId: payer,
+      settledBy,
+      settledAt,
+      journalId: 'JRN_1',
+      ...money,
+    };
+    const commission = {
+      organizationId: payee,
+      transactionId: id,
+      journalId: settlement.journalId,
+      ruleId: 'RULE_1',
+      amountMinor: 100n,
+      grossAmountMinor: 1000n,
+      currency: 'IRR',
+      appliedAt: settledAt,
+      businessLine: 'PARTS',
+      outcome: 'RULE_APPLIED',
+    };
+    const transaction = Object.assign(setup.row, {
+      status: 'SETTLED',
+      settledAt,
+      settlement,
+      commission,
+      businessLine: 'PARTS',
+      ...money,
+    });
+    const journal = {
+      id: settlement.journalId,
+      organizationId: payer,
+      transactionId: id,
+      journalType: 'SETTLEMENT',
+      postedBy: settledBy,
+      postedAt: settledAt,
+      reversesId: null,
+      entries: [
+        {
+          direction: 'DEBIT',
+          organizationId: payer,
+          amountMinor: 1000n,
+          currency: 'IRR',
+          account: { purpose: 'ESCROW', organizationId: payer, currency: 'IRR' },
+        },
+        {
+          direction: 'CREDIT',
+          organizationId: payee,
+          amountMinor: 900n,
+          currency: 'IRR',
+          account: { purpose: 'WALLET', organizationId: payee, currency: 'IRR' },
+        },
+        {
+          direction: 'CREDIT',
+          organizationId: 'ORG-PLATFORM',
+          amountMinor: 100n,
+          currency: 'IRR',
+          account: {
+            purpose: 'COMMISSION_REVENUE',
+            organizationId: 'ORG-PLATFORM',
+            currency: 'IRR',
+          },
+        },
+      ],
+    };
+    setup.journal.findFirst.mockResolvedValue(journal);
+    const release = {
+      status: 'RELEASED',
+      resolvedJournalId: journal.id,
+      amountMinor: money.grossAmountMinor,
+      currency: money.currency,
+    };
+    setup.walletHold.findMany.mockResolvedValue([release]);
+    const body = {
+      transactionId: id,
+      settlementId: settlement.id,
+      journalId: journal.id,
+      grossAmountMinor: '1000',
+      commissionAmountMinor: '100',
+      netAmountMinor: '900',
+      currency: 'IRR',
+      commissionRuleMatched: true,
+      commissionOutcome: 'RULE_APPLIED',
+      businessLine: 'PARTS',
+      settledAt: settledAt.toISOString(),
+    };
+    const replay = (value: unknown = body, status = 201, token?: string) => {
+      setup.claim.mockResolvedValue({ kind: 'REPLAY', status, body: value, receipt: token });
+      return runWithContext(saga, setup.settle);
+    };
+    return { setup, transaction, settlement, commission, journal, release, body, replay };
+  }
+
+  it('withholds a retained receipt when its business line is disabled', async () => {
+    const { setup, transaction, commission, body, replay } = receipt();
+    const stored = await runWithContext(saga, () => setup.service.get(id));
+    const disabled = { businessLine: 'PROCUREMENT' };
+    Object.assign(transaction, disabled);
+    Object.assign(commission, disabled);
+    await expect(replay({ ...body, ...disabled })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      setup.settlements.replayEvidence(id, Object.assign(stored, disabled)),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(setup.journal.findFirst).not.toHaveBeenCalled();
+    setup.expectNoEffects();
+  });
+
+  describe.each(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED'])('debit proof in %s', (status) => {
+    it('rejects a wallet debit when the journal released escrow', async () => {
+      const { setup, transaction, journal, replay } = receipt();
+      transaction.status = status;
+      journal.entries[0]!.account.purpose = 'WALLET';
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      setup.expectNoEffects();
+    });
+
+    it('replays a direct wallet debit and rejects an escrow substitution', async () => {
+      const { setup, transaction, journal, replay, body } = receipt();
+      transaction.status = status;
+      transaction.fundsHeld = false;
+      setup.walletHold.findMany.mockResolvedValue([]);
+      journal.entries[0]!.account.purpose = 'WALLET';
+      await expect(replay()).resolves.toStrictEqual(body);
+      journal.entries[0]!.account.purpose = 'ESCROW';
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      setup.expectNoEffects();
+      expect(setup.grantFor).not.toHaveBeenCalled();
+      expect(setup.release).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([{ resolvedJournalId: 'JRN_2' }, { amountMinor: 999n }, { currency: 'USD' }])(
+    'requires a direct debit when the release differs in %p',
+    async (patch) => {
+      const { setup, release, replay, journal, body } = receipt();
+      Object.assign(release, patch);
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      journal.entries[0]!.account.purpose = 'WALLET';
+      await expect(replay()).resolves.toStrictEqual(body);
+      setup.expectNoEffects();
+    },
+  );
+
+  it.each(['WALLET', 'ESCROW'])(
+    'rejects an active payer hold even with a valid %s debit',
+    async (purpose) => {
+      const { setup, journal, release, replay, transaction } = receipt();
+      transaction.fundsHeld = purpose === 'ESCROW';
+      journal.entries[0]!.account.purpose = purpose;
+      const active = { ...release, status: 'ACTIVE', resolvedJournalId: null };
+      setup.walletHold.findMany.mockResolvedValue(
+        transaction.fundsHeld ? [release, active] : [active],
+      );
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      setup.expectNoEffects();
+    },
+  );
+
+  it.each([true, false])(
+    'distinguishes a zero rate from no matching rule (matched=%s)',
+    async (matched) => {
+      const { setup, transaction, settlement, commission, journal, replay, body } = receipt();
+      const amounts = { commissionAmountMinor: 0n, netAmountMinor: 1000n };
+      Object.assign(transaction, amounts, { businessLine: null });
+      Object.assign(settlement, amounts);
+      const outcome = matched ? 'RULE_APPLIED' : 'NO_ACTIVE_RULE';
+      Object.assign(commission, {
+        amountMinor: 0n,
+        businessLine: null,
+        outcome,
+        ruleId: matched ? 'RULE_1' : null,
+      });
+      journal.entries.pop();
+      journal.entries[1]!.amountMinor = 1000n;
+      const expected = {
+        ...body,
+        businessLine: null,
+        commissionRuleMatched: matched,
+        commissionOutcome: outcome,
+        commissionAmountMinor: '0',
+        netAmountMinor: '1000',
+      };
+      await expect(replay(expected)).resolves.toStrictEqual(expected);
+      setup.expectNoEffects();
+    },
+  );
+
+  it('rejects another transaction and inflated proceeds on a legacy key', async () => {
+    const { setup, body, replay } = receipt();
+    await expect(
+      replay({ ...body, transactionId: 'TX_2', netAmountMinor: '999999', privateField: 'hidden' }),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    setup.expectNoEffects();
+  });
+
+  it('projects only the original public fields for a legacy key after reversal', async () => {
+    const { setup, transaction, body, replay } = receipt();
+    transaction.status = 'REVERSED';
+    await expect(replay({ ...body, privateField: 'hidden' })).resolves.toStrictEqual(body);
+    expect(setup.repository.findByIdForParty).toHaveBeenCalledTimes(2);
+    expect(setup.repository.lockForUpdate).not.toHaveBeenCalled();
+    expect(setup.grantFor).not.toHaveBeenCalled();
+    expect(setup.release).not.toHaveBeenCalled();
+    setup.expectNoEffects();
+  });
+
+  it.each([
+    { settlementId: 'SET_2' },
+    { journalId: 'JRN_2' },
+    { transactionId: 'TX_2' },
+    { grossAmountMinor: '1001' },
+    { commissionAmountMinor: '0' },
+    { netAmountMinor: '999999' },
+    { netAmountMinor: 900 },
+    { currency: 'USD' },
+    { commissionOutcome: 'NO_ACTIVE_RULE' },
+    { commissionRuleMatched: false },
+    { businessLine: null },
+    { settledAt: '2031-01-02T03:04:05.000Z' },
+  ])('refuses legacy field substitution %j', async (patch) => {
+    const { setup, body, replay } = receipt();
+    await expect(replay({ ...body, ...patch })).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    setup.expectNoEffects();
+  });
+
+  it('rejects an incomplete legacy answer or wrong status', async () => {
+    const { setup, body, replay } = receipt();
+    await expect(replay({ transactionId: id })).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    await expect(replay(body, 200)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    setup.expectNoEffects();
+  });
+
+  it.each([
+    ['transaction', { status: 'HELD' }],
+    ['transaction', { settlement: null }],
+    ['transaction', { commission: null }],
+    ['transaction', { netAmountMinor: 901n }],
+    ['settlement', { organizationId: 'ORG-OTHER' }],
+    ['settlement', { actingOrganizationId: 'ORG-OTHER' }],
+    ['settlement', { transactionId: 'TX_2' }],
+    ['settlement', { payeeOrganizationId: 'ORG-OTHER' }],
+    ['commission', { journalId: 'JRN_2' }],
+    ['commission', { ruleId: null }],
+    ['commission', { amountMinor: 101n }],
+    ['journal', { transactionId: 'TX_2' }],
+    ['journal', { organizationId: 'ORG-OTHER' }],
+    ['journal', { journalType: 'REVERSAL' }],
+    ['journal', { postedBy: 'USR_2' }],
+    ['journal', { entries: [] }],
+  ] as const)('rejects inconsistent %s evidence %#', async (part, patch) => {
+    const evidence = receipt();
+    Object.assign(evidence[part], patch);
+    await expect(evidence.replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    evidence.setup.expectNoEffects();
+  });
+
+  it('replays a delegated settlement only under renewed authority for the payer', async () => {
+    const { setup, settlement, journal, body } = receipt();
+    setup.hierarchy.withinVersion.mockResolvedValue({ hierarchyVersion: 1 });
+    setup.claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body });
+    settlement.actingOrganizationId = union.organizationId;
+    settlement.settledBy = journal.postedBy = union.userId;
+    await expect(runWithContext(union, setup.settle)).resolves.toStrictEqual(body);
+    expect(setup.hierarchy.withinVersion).toHaveBeenCalledTimes(2);
+    expect(setup.walletHold.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: payer,
+          wallet: { organizationId: payer },
+          reference: id,
+          referenceType: 'TRANSACTION',
+          status: { in: ['ACTIVE', 'RELEASED'] },
+        }),
+      }),
+    );
+    expect(setup.journal.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ organizationId: payer }) }),
+    );
+    setup.expectNoEffects();
+  });
+
+  it('requires the original actor for legacy keys and verifies the payer journal and proceeds', async () => {
+    const { setup, journal, replay, settlement } = receipt();
+    setup.journal.findFirst.mockResolvedValueOnce(null);
+    await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(setup.journal.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: journal.id,
+          organizationId: payer,
+          transactionId: id,
+        }),
+      }),
+    );
+    journal.entries[1]!.organizationId = 'ORG-OTHER';
+    await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    journal.entries[1]!.organizationId = payee;
+    settlement.settledBy = journal.postedBy = 'USR_2';
+    await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    setup.expectNoEffects();
+  });
+
+  it('binds a fresh response and retries without another journal or reward', async () => {
+    const { setup, transaction, journal, settlement, commission, replay } = receipt();
+    const { wallets, walletRepository, ledger, commissions, claim, tx } = setup;
+    const recipient = { id: 'WAL_2', organizationId: payee };
+    wallets.resolveCounterpartyWallet.mockResolvedValue(recipient);
+    walletRepository.lock.mockResolvedValue([setup.wallet, recipient]);
+    walletRepository.findActiveHold.mockResolvedValue({ amountMinor: 1000n });
+    commissions.chargeFor.mockResolvedValue({
+      matched: true,
+      outcome: 'RULE_APPLIED',
+      amountMinor: 100n,
+      ruleId: commission.ruleId,
+    });
+    ledger.resolveAccount.mockImplementation((_tx, purpose, org) => ({
+      id: purpose,
+      organizationId: ledger.ownerOf(purpose, org),
+    }));
+    ledger.post.mockResolvedValue({ id: journal.id });
+    setup.repository.transition.mockResolvedValue(1);
+    claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'claim-token' });
+    Object.assign(transaction, {
+      status: 'PENDING_SETTLEMENT',
+      settlementAuthorised: true,
+      settlementBarred: false,
+      settlement: null,
+      commission: null,
+      settledAt: null,
+    });
+    const first = await runWithContext(saga, setup.settle);
+    const { responseBody, claimToken } = tx.idempotencyKey.updateMany.mock.calls[0]![0].data;
+    expect(claimToken).toMatch(/^claim-token:/);
+    Object.assign(settlement, tx.settlement.create.mock.calls[0]![0].data);
+    journal.postedAt = commission.appliedAt = settlement.settledAt;
+    Object.assign(transaction, {
+      status: 'PARTIALLY_REVERSED',
+      settlement,
+      commission,
+      settledAt: settlement.settledAt,
+    });
+    await expect(replay(responseBody, 201, claimToken)).resolves.toStrictEqual(first);
+    await expect(
+      replay({ ...responseBody, privateField: 'hidden' }, 201, claimToken),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    journal.entries[1]!.account.organizationId = 'ORG-OTHER';
+    await expect(replay(responseBody, 201, claimToken)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    journal.entries[1]!.account.organizationId = payee;
+    journal.entries[0]!.amountMinor = 999n;
+    await expect(replay(responseBody, 201, claimToken)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(ledger.post).toHaveBeenCalledTimes(1);
+    expect(setup.grantFor).toHaveBeenCalledTimes(1);
+    expect(tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(setup.release).not.toHaveBeenCalled();
+  });
+});
+
+describe('transaction command replay', () => {
+  const authorisedAt = new Date('2026-10-10T00:00:00Z');
+  const later = new Date('2026-10-11T00:00:00Z');
+  const foreign = 'ORG-FOREIGN';
+  const gross = 9_007_199_254_740_993n;
+  const authority = {
+    authorisedAt: authorisedAt.toISOString(),
+    service: saga.callerService,
+    idempotencyKey: key,
+  };
+
+  function confirmation(human = false) {
+    const setup = commandFixture(parts, 'retained');
+    const row = Object.assign(setup.row, {
+      status: 'PENDING_SETTLEMENT',
+      grossAmountMinor: gross,
+      commissionAmountMinor: 0n,
+      netAmountMinor: 0n,
+      businessLine: null,
+      occurredAt: authorisedAt,
+      createdAt: authorisedAt,
+      createdBy: 'economic-service',
+      sourceType: 'ORDER',
+      sourceReference: 'ORD_1',
+      disputedAt: null,
+      disputedBy: null,
+      disputeReason: null,
+      disputeId: null,
+      disputeResolvedAt: null,
+      disputeResolvedBy: null,
+      disputeResolution: null,
+      resolvedDisputeId: null,
+      settledAt: null,
+      failureReason: null,
+      settlementAuthorisedAt: authorisedAt,
+      settlementAuthorisedBy: human ? 'USR_1' : 'economic-service',
+      settlementAuthorisedService: human ? null : 'marketplace-service',
+      settlementAuthorisationKey: human ? null : key,
+      commission: null,
+      settlement: null,
+      legs: [
+        { role: 'PAYER', organizationId: payer, amountMinor: gross, currency: 'IRR' },
+        { role: 'PAYEE', organizationId: payee, amountMinor: gross, currency: 'IRR' },
+      ],
+    });
+    const body = toTransactionDetailView(row);
+    const replay = (stored: unknown, status: number | null = 200) => {
+      setup.claim.mockResolvedValue({ kind: 'REPLAY', status, body: stored });
+      const caller = human ? { ...admin(payer), userId: 'refreshed-subject' } : saga;
+      return runWithContext(caller, () => setup.issue('authorise'));
+    };
+    function expectReadOnly(): void {
+      expect(setup.repository.findByIdForParty.mock.calls).toEqual([[id], [id]]);
+      expect(setup.repository.lockForUpdate).not.toHaveBeenCalled();
+      expect(setup.release).not.toHaveBeenCalled();
+      setup.expectNoEffects();
+    }
+    return { ...setup, row, body, replay, expectReadOnly };
+  }
+
+  it.each([201, 204, null, 409])(
+    'rejects a recorded HTTP %s even with the right body',
+    async (status) => {
+      const { body, replay, expectReadOnly } = confirmation();
+      await expect(replay(body, status)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expectReadOnly();
+    },
+  );
+
+  it.each([200, 201])('keeps a foreign dispute private at HTTP %i', async (status) => {
+    const { body, replay, expectReadOnly } = confirmation();
+    const corrupt = {
+      ...body,
+      id: 'TX_B',
+      status: 'DISPUTED',
+      organizationId: foreign,
+      disputeReason: 'private reason',
+      audit: 'private history',
+    };
+    const result = replay(corrupt, status);
+    await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    await expect(result).rejects.not.toThrow(/private|ORG-FOREIGN|TX_B/);
+    expectReadOnly();
+  });
+
+  it.each([
+    { id: 'TX_B' },
+    { organizationId: foreign },
+    { counterpartyOrganizationId: foreign },
+    { status: 'DISPUTED' },
+    { disputeReason: 'private' },
+    { grossAmountMinor: '9007199254740992' },
+    { currency: 'USD' },
+    { sourceReference: 'ORD_B' },
+    { netAmountMinor: '1' },
+    { settlement: { journalId: 'other' } },
+    { settlementAuthorisation: null },
+    { settlementAuthorisation: { ...authority, authorisedAt: later.toISOString() } },
+    { settlementAuthorisation: { ...authority, service: 'contract-service' } },
+    { settlementAuthorisation: { ...authority, idempotencyKey: 'other-key' } },
+  ])('refuses inconsistent public field %#', async (patch) => {
+    const { body, replay, expectReadOnly } = confirmation();
+    await expect(replay({ ...body, ...patch })).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it.each([
+    { settlementAuthorisedAt: null },
+    { settlementAuthorisedBy: null },
+    { settlementAuthorisedService: 'contract-service' },
+    { settlementAuthorisationKey: 'other-key' },
+  ])('requires permanent evidence for this caller and key %#', async (patch) => {
+    const { row, body, replay, expectReadOnly } = confirmation();
+    Object.assign(row, patch);
+    await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it('refuses a foreign leg even if both top-level parties match', async () => {
+    const { body, replay, expectReadOnly } = confirmation();
+    body.legs[1]!.organizationId = foreign;
+    await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it('rechecks visibility before inspecting a corrupt record', async () => {
+    const { row, repository, replay, expectReadOnly } = confirmation();
+    repository.findByIdForParty.mockResolvedValueOnce(row).mockResolvedValueOnce(null);
+    await expect(replay(null, 201)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expectReadOnly();
+  });
+
+  it.each([null, 'invalid', []])('refuses a malformed HTTP 200 body %#', async (stored) => {
+    const { replay, expectReadOnly } = confirmation();
+    await expect(replay(stored)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it('refuses a human confirmation carrying a client key', async () => {
+    const { body, replay, expectReadOnly } = confirmation(true);
+    const settlementAuthorisation = { ...body.settlementAuthorisation, idempotencyKey: key };
+    await expect(replay({ ...body, settlementAuthorisation })).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expectReadOnly();
+  });
+
+  const resolvedD1 = {
+    disputeId: 'DSP_1',
+    resolvedDisputeId: 'DSP_1',
+    disputedAt: new Date('2026-10-08T00:00:00Z'),
+    disputedBy: 'USR_1',
+    disputeReason: 'original',
+    disputeResolvedAt: new Date('2026-10-09T00:00:00Z'),
+    disputeResolvedBy: 'USR_2',
+    disputeResolution: 'resolved',
+  };
+
+  it.each([false, true])('verifies a prior resolution with altered reason=%s', async (altered) => {
+    const { row, replay, expectReadOnly } = confirmation();
+    Object.assign(row, resolvedD1);
+    const body = toTransactionDetailView(row);
+    const result = replay(altered ? { ...body, disputeReason: 'foreign' } : body);
+    if (altered) await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    else await expect(result).resolves.toStrictEqual(body);
+    expectReadOnly();
+  });
+
+  it('rejects a legacy receipt that erased the entire resolved dispute', async () => {
+    const { row, body, replay, expectReadOnly } = confirmation();
+    Object.assign(row, resolvedD1);
+    await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it.each([false, true])(
+    'fails closed on unverifiable legacy history after D2, resolved=%s',
+    async (resolved) => {
+      const { row, body, replay, expectReadOnly } = confirmation();
+      Object.assign(
+        row,
+        resolvedD1,
+        { disputeId: 'DSP_2', disputedAt: later },
+        resolved && { resolvedDisputeId: 'DSP_2', disputeResolvedAt: later },
+      );
+      await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expectReadOnly();
+    },
+  );
+
+  function recordingStore({
+    tx,
+    row,
+    repository,
+    service,
+  }: Pick<ReturnType<typeof confirmation>, 'tx' | 'row' | 'repository' | 'service'>) {
+    tx.$queryRaw.mockResolvedValue([{ now: authorisedAt }]);
+    repository.transition.mockImplementation((_tx, _id, _from, status: string, data: object) => {
+      Object.assign(row, data, { status });
+      return 1;
+    });
+
+    // Exercise the real claim, completion and replay path against a single in-memory key.
+    const record: Record<string, unknown> = {};
+    const idempotencyKey = {
+      ...tx.idempotencyKey,
+      create: jest.fn(({ data }: { data: object }) => {
+        if (record.state) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+        Object.assign(record, data);
+      }),
+      findUnique: jest.fn(async () => record),
+      deleteMany: jest.fn(),
+    };
+    tx.idempotencyKey.updateMany.mockImplementation(
+      ({ where, data }: { where: object; data: object }) => {
+        expect(record).toMatchObject(where);
+        Object.assign(record, data);
+        return { count: 1 };
+      },
+    );
+    const client = {
+      idempotencyKey,
+      $transaction: async (run: (t: typeof tx) => Promise<unknown>) =>
+        run({ ...tx, idempotencyKey }),
+    };
+    const store = new IdempotencyStore(
+      { client } as never,
+      { ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24 } as never,
+    );
+    const controller = new TransactionController(service, store);
+
+    return { controller, record, idempotencyKey };
+  }
+
+  describe.each(['refund', 'cancel'] as const)('%s replay', (command) => {
+    const refund = command === 'refund';
+    const actorField = refund ? 'refundedBy' : 'cancelledBy';
+    const timeField = refund ? 'refundedAt' : 'cancelledAt';
+    const noAuthority = {
+      settlementAuthorisedAt: null,
+      settlementAuthorisedBy: null,
+      settlementAuthorisedService: null,
+      settlementAuthorisationKey: null,
+    };
+    function terminal() {
+      const setup = confirmation();
+      const { row } = setup;
+      Object.assign(row, {
+        status: refund ? 'REFUNDED' : 'CANCELLED',
+        failureReason: 'requested',
+        refundedAt: refund ? later : null,
+        refundedBy: refund ? 'economic-service' : null,
+        cancelledAt: refund ? null : later,
+        cancelledBy: refund ? null : 'economic-service',
+        ...(!refund && noAuthority),
+      });
+      const replay = (body: unknown, status: number | null = 200) => {
+        setup.claim.mockResolvedValue({ kind: 'REPLAY', status, body });
+        return runWithContext(saga, () => setup.issue(command));
+      };
+      return { ...setup, row, replay, body: toTransactionDetailView(row) };
+    }
+
+    it.each([201, null, 409])('refuses recorded HTTP %s', async (status) => {
+      const { body, replay, expectReadOnly } = terminal();
+      await expect(replay(body, status)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expectReadOnly();
+    });
+
+    it.each([
+      { id: 'TX_B' },
+      { organizationId: foreign },
+      { counterpartyOrganizationId: foreign },
+      { grossAmountMinor: '9007199254740992' },
+      { netAmountMinor: '1' },
+      { commissionAmountMinor: '1' },
+      { currency: 'USD' },
+      { failureReason: 'private' },
+      { status: refund ? 'CANCELLED' : 'REFUNDED' },
+      { legs: [] },
+      { settlement: { journalId: 'foreign' } },
+    ])('rejects altered field %#', async (patch) => {
+      const { body, replay, expectReadOnly } = terminal();
+      const result = replay({ ...body, ...patch, private: 'private' });
+      await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      await expect(result).rejects.not.toThrow(/private|ORG-FOREIGN|TX_B/);
+      expectReadOnly();
+    });
+
+    it.each([
+      { [actorField]: foreign },
+      { [timeField]: null },
+      { failureReason: 'private' },
+      { status: 'HELD' },
+      { [refund ? 'cancelledAt' : 'refundedAt']: later },
+    ])('requires independent terminal evidence %#', async (patch) => {
+      const { row, replay, expectReadOnly } = terminal();
+      Object.assign(row, patch);
+      await expect(replay(toTransactionDetailView(row))).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expectReadOnly();
+    });
+
+    it.each([null, 'private', []])('refuses malformed response %#', async (value) => {
+      const { replay, expectReadOnly } = terminal();
+      await expect(replay(value)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expectReadOnly();
+    });
+
+    it('rejects a foreign leg even when both the row and body carry it', async () => {
+      const { row, replay, expectReadOnly } = terminal();
+      row.legs.forEach((leg) => {
+        if (leg.role === 'PAYER') leg.organizationId = foreign;
+      });
+      await expect(replay(toTransactionDetailView(row))).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expectReadOnly();
+    });
+
+    it('checks nested amounts and projects only public historical fields', async () => {
+      const { body, replay, expectNoEffects } = terminal();
+      await expect(
+        replay({ ...body, legs: body.legs.map((leg) => ({ ...leg, amountMinor: '1' })) }),
+      ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      const legs = body.legs.slice().reverse();
+      const stored: Record<string, unknown> = {
+        ...body,
+        private: 'private',
+        legs: legs.map((leg) => ({ ...leg, secret: 'private' })),
+      };
+      delete stored.resolvedDisputeId;
+      await expect(replay(stored)).resolves.toStrictEqual({ ...body, legs });
+      expectNoEffects();
+    });
+
+    it('rechecks party access after reading the key', async () => {
+      const { row, repository, body, replay, expectReadOnly } = terminal();
+      repository.findByIdForParty.mockResolvedValueOnce(row).mockResolvedValueOnce(null);
+      await expect(replay(body)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expectReadOnly();
+    });
+
+    it('replays a committed response only for its original principal, without new effects', async () => {
+      const setup = confirmation(true);
+      const { row, ledger, wallets, repository } = setup;
+      Object.assign(row, {
+        status: refund ? 'HELD' : 'CREATED',
+        fundsHeld: refund,
+        ...noAuthority,
+      });
+      const { controller, record, idempotencyKey } = recordingStore(setup);
+      const caller = { ...admin(refund ? payee : payer), issuer: 'issuer', subject: 'subject' };
+      const issue = (actor = caller) =>
+        runWithContext(actor, () => controller[command](id, key, { reason: 'requested' }));
+      const original = await issue();
+      expect(original).toStrictEqual(toTransactionDetailView(row));
+      await expect(issue({ ...caller, userId: 'subject' })).resolves.toStrictEqual(original);
+      await expect(issue({ ...caller, subject: 'other' })).rejects.toMatchObject({
+        code: 'IDEMPOTENCY_KEY_REUSED',
+      });
+      await expect(
+        runWithContext(caller, () => controller[command](id, key, { reason: 'different' })),
+      ).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+      record.responseBody = { ...original, private: 'private' };
+      await expect(issue()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      // A genuine pre-digest key still needs the original actor and public evidence.
+      const binding = record.claimToken;
+      record.claimToken = null;
+      await expect(issue()).resolves.toStrictEqual(original);
+      record.claimToken = binding;
+      record.responseBody = original;
+      Object.assign(row, { [actorField]: foreign });
+      await expect(issue()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      record.actorHash = null;
+      await expect(issue()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+      expect(repository.transition).toHaveBeenCalledTimes(1);
+      expect(repository.lockForUpdate).toHaveBeenCalledTimes(1);
+      expect(ledger.enqueue).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(wallets.refundHold).toHaveBeenCalledTimes(refund ? 1 : 0);
+    });
+  });
+
+  it.each([false, true])(
+    'replays the committed D1 receipt across D2 without repeating the effect, human=%s',
+    async (human) => {
+      const { row, body: erased, service, repository, tx, ledger, wallets } = confirmation(human);
+      Object.assign(row, resolvedD1, {
+        status: 'HELD',
+        settlementAuthorisedAt: null,
+        settlementAuthorisedBy: null,
+        settlementAuthorisedService: null,
+        settlementAuthorisationKey: null,
+      });
+      const { controller, record, idempotencyKey } = recordingStore({
+        tx,
+        row,
+        repository,
+        service,
+      });
+      const caller = human ? { ...admin(payer), issuer: 'issuer', subject: 'subject' } : saga;
+      const issue = () => runWithContext(caller, () => controller.authorise(id, key));
+      const original = await issue();
+      expect(original).toStrictEqual(toTransactionDetailView(row));
+      expect(original.disputeId).toBe('DSP_1');
+      expect(original.resolvedDisputeId).toBe('DSP_1');
+      expect(record.responseBody).toStrictEqual(original);
+      await expect(
+        runWithContext({ ...caller, organizationId: foreign }, () => controller.authorise(id, key)),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(idempotencyKey.findUnique).not.toHaveBeenCalled();
+
+      // Even if the live row still matches, a damaged binding cannot fall back to legacy.
+      const binding = record.claimToken;
+      record.claimToken = `${binding}:damaged`;
+      await expect(issue()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      record.claimToken = binding;
+      // JSONB does not preserve the insertion order of object keys.
+      record.responseBody = Object.fromEntries(Object.entries(original).reverse());
+      await expect(issue()).resolves.toStrictEqual(original);
+
+      Object.assign(row, {
+        status: 'DISPUTED',
+        disputeId: 'DSP_2',
+        disputedAt: later,
+        disputeReason: 'private',
+      });
+      await expect(issue()).resolves.toStrictEqual(original);
+      Object.assign(row, {
+        status: 'PENDING_SETTLEMENT',
+        resolvedDisputeId: 'DSP_2',
+        disputeResolvedAt: later,
+        disputeResolution: 'private resolution',
+      });
+      await expect(issue()).resolves.toStrictEqual(original);
+
+      const { resolvedDisputeId, ...missing } = original;
+      expect(resolvedDisputeId).toBe('DSP_1');
+      for (const corrupt of [
+        erased,
+        missing,
+        toTransactionDetailView(row),
+        { ...original, disputeReason: 'private' },
+        { ...original, disputeResolution: 'private' },
+        { ...original, disputedBy: foreign },
+        { ...original, disputeId: 'DSP_2' },
+      ]) {
+        record.responseBody = corrupt;
+        const result = issue();
+        await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+        await expect(result).rejects.not.toThrow(/private|ORG-FOREIGN/);
+      }
+
+      repository.findByIdForParty.mockResolvedValueOnce(row).mockResolvedValueOnce(null);
+      await expect(issue()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      record.responseBody = original;
+      await expect(issue()).resolves.toStrictEqual(original);
+      expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
+      expect(repository.transition).toHaveBeenCalledTimes(1);
+      expect(repository.lockForUpdate).toHaveBeenCalledTimes(1);
+      expect(ledger.enqueue).toHaveBeenCalledTimes(1);
+      expect(ledger.post).not.toHaveBeenCalled();
+      for (const effect of Object.values(wallets)) expect(effect).not.toHaveBeenCalled();
+    },
+  );
+
+  it('projects only the original public fields after a new dispute', async () => {
+    const { row, body, replay, expectReadOnly } = confirmation();
+    Object.assign(row, {
+      status: 'DISPUTED',
+      disputeId: 'DSP_2',
+      disputeReason: 'private',
+      disputedAt: later,
+    });
+    const stored = {
+      ...body,
+      internal: 'private',
+      settlementAuthorisation: { ...authority, internal: 'private' },
+      legs: body.legs.map((leg) => ({ ...leg, internal: 'private' })).reverse(),
+    };
+    await expect(replay(stored)).resolves.toStrictEqual({
+      ...body,
+      legs: [...body.legs].reverse(),
+    });
+    expectReadOnly();
+  });
+
+  it('preserves a human confirmation across token refresh and later settlement', async () => {
+    const { row, body, replay, expectReadOnly } = confirmation(true);
+    Object.assign(row, {
+      status: 'SETTLED',
+      settledAt: later,
+      netAmountMinor: gross - 1n,
+      commissionAmountMinor: 1n,
+      settlement: { id: 'STL_1', journalId: 'JRN_1', settledAt: later },
+    });
+    const { resolvedDisputeId, ...legacy } = body;
+    expect(resolvedDisputeId).toBeNull();
+    expect(body.settlementAuthorisation?.idempotencyKey).toBeNull();
+    await expect(replay(legacy)).resolves.toStrictEqual(body);
+    expectReadOnly();
+  });
+});
+
+describe.each(commands)('%s authorization before key access', (command) => {
+  describe.each(['fresh', 'conflicting', 'retained'] as const)('%s key', (state) => {
+    it.each([
+      { scenario: 'disabled order', profile: rewards, caller: saga, refusal: disabled },
+      {
+        scenario: 'foreign party',
+        profile: rewards,
+        caller: { ...saga, organizationId: 'ORG-OTHER' },
+        refusal: { code: 'NOT_FOUND' },
+      },
+      {
+        scenario: 'revoked authority',
+        profile: parts,
+        caller: union,
+        refusal: { code: 'FORBIDDEN' },
+      },
+    ])('refuses $scenario without consulting the store', async ({ profile, caller, refusal }) => {
+      const { issue, run, claim, repository, hierarchy, expectNoEffects } = commandFixture(
+        profile,
+        state,
+      );
+      await runWithContext(caller, async () => {
+        await expect(issue(command)).rejects.toMatchObject(refusal);
+      });
+      if (caller === union)
+        expect(hierarchy.withinVersion).toHaveBeenCalledWith(union.organizationId, payer);
+      expect(run).not.toHaveBeenCalled();
+      expect(claim).not.toHaveBeenCalled();
+      expect(repository.lockForUpdate).not.toHaveBeenCalled();
+      expectNoEffects();
+    });
+  });
+
+  it('preserves conflicts for an authorized caller', async () => {
+    const { issue, claim, expectNoEffects } = commandFixture(parts, 'conflicting');
+    await runWithContext(saga, async () => {
+      await expect(issue(command)).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    });
+    expect(claim).toHaveBeenCalledTimes(1);
+    expectNoEffects();
+  });
+
+  it.each(['fresh', 'retained'] as const)('rechecks authority after a %s claim', async (state) => {
+    const { issue, hierarchy, repository, claim, release, expectNoEffects } = commandFixture(
+      rfq,
+      state,
+      'PROCUREMENT_ORDER',
+    );
+    hierarchy.withinVersion.mockResolvedValueOnce({ hierarchyVersion: 1 });
+    await runWithContext(union, async () => {
+      await expect(issue(command)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    });
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(hierarchy.withinVersion).toHaveBeenCalledTimes(2);
+    expect(repository.lockForUpdate).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+    expect(release).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+    expectNoEffects();
+  });
+});

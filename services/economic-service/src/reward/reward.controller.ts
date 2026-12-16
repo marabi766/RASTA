@@ -9,8 +9,11 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Roles, zodPipe } from '@rasta/nest-common';
+import { ApiForbiddenResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
+import { PrismaService } from '../prisma/prisma.service';
+import { RuleReplay, ruleReplay } from './rule-replay';
+import { RULE_ENDPOINT } from './rule-reservation';
 import { RewardService } from './reward.service';
 import { ParticipationService } from './participation.service';
 import { toParticipationRuleApiView, toParticipationView } from './participation-views';
@@ -69,6 +72,10 @@ import {
  * level, the distance to it, or a badge not held.
  */
 @ApiTags('rewards')
+@ApiForbiddenResponse({
+  description:
+    'Access denied or rewards disabled. Rule writes are unavailable pending approval of provincial reward events.',
+})
 @Controller({ path: 'rewards', version: '1' })
 export class RewardController {
   constructor(
@@ -76,7 +83,18 @@ export class RewardController {
     private readonly participation: ParticipationService,
     private readonly recognition: RecognitionService,
     private readonly idempotency: IdempotencyStore,
-  ) {}
+    prisma: PrismaService,
+  ) {
+    this.replays = new RuleReplay(prisma);
+  }
+
+  private readonly replays: RuleReplay;
+
+  // A retained receipt is a read. Check the current profile before touching any key.
+  private assertAccess(): void {
+    assertNotAuditor();
+    if (this.rewards.moduleEnabled !== true) throw RastaError.forbidden();
+  }
 
   // ---- The caller's own standing -------------------------------------------
 
@@ -95,7 +113,7 @@ export class RewardController {
       'benefit (docs/24 Q-13).',
   })
   async me(@Query(zodPipe(myRewardsQuerySchema)) query: MyRewardsQuery) {
-    assertNotAuditor();
+    this.assertAccess();
     const result = await this.rewards.myRewards(query.limit);
     return {
       balance: result.balance
@@ -121,7 +139,7 @@ export class RewardController {
       'user, and no comparison with anybody else.',
   })
   async myParticipation(@Query(zodPipe(myParticipationQuerySchema)) query: MyParticipationQuery) {
-    assertNotAuditor();
+    this.assertAccess();
     return toParticipationView(await this.participation.myParticipation(query.limit));
   }
 
@@ -143,7 +161,7 @@ export class RewardController {
       'user, and no route lists who holds what (docs/24 Q-30).',
   })
   async myRecognition(@Query(zodPipe(myRecognitionQuerySchema)) _query: MyRecognitionQuery) {
-    assertNotAuditor();
+    this.assertAccess();
     return toRecognitionView(await this.recognition.myRecognition());
   }
 
@@ -156,7 +174,7 @@ export class RewardController {
     description: 'Platform-wide. The first item is the version in force. Names no person.',
   })
   async listRecognitionRules() {
-    assertNotAuditor();
+    this.assertAccess();
     const rows = await this.recognition.listRules();
     return { items: rows.map(toRecognitionRuleApiView) };
   }
@@ -183,18 +201,17 @@ export class RewardController {
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(createRecognitionRuleSchema)) dto: CreateRecognitionRuleDto,
   ) {
-    assertNotAuditor();
+    this.assertAccess();
+    this.rewards.assertAwardsAvailable();
     const key = requireIdempotencyKey(idempotencyKey);
 
     return this.idempotency.run(
-      'POST /v1/rewards/recognition-rules',
+      RULE_ENDPOINT.recognition,
       key,
       dto,
       201,
       (answer) => this.recognition.createRule(dto, answer.map(toRecognitionRuleApiView)),
-      // As the participation rule: platform-wide, listed to every
-      // administrator, and the role checks have run as the caller now is.
-      { mayReplay: async () => undefined },
+      ruleReplay((stored) => this.replays.recognition(key, dto, stored)),
     );
   }
 
@@ -207,7 +224,7 @@ export class RewardController {
     description: 'Platform-wide. The first item is the version in force.',
   })
   async listParticipationRules() {
-    assertNotAuditor();
+    this.assertAccess();
     const rows = await this.participation.listRules();
     return { items: rows.map(toParticipationRuleApiView) };
   }
@@ -232,19 +249,17 @@ export class RewardController {
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(createParticipationRuleSchema)) dto: CreateParticipationRuleDto,
   ) {
-    assertNotAuditor();
+    this.assertAccess();
+    this.rewards.assertAwardsAvailable();
     const key = requireIdempotencyKey(idempotencyKey);
 
     return this.idempotency.run(
-      'POST /v1/rewards/participation-rules',
+      RULE_ENDPOINT.participation,
       key,
       dto,
       201,
       (answer) => this.participation.createRule(dto, answer.map(toParticipationRuleApiView)),
-      // Nothing to re-check: a version is platform-wide and listed to every
-      // administrator, and the role and oversight checks above have already
-      // run as the caller now is. The record answers only its own actor.
-      { mayReplay: async () => undefined },
+      ruleReplay((stored) => this.replays.participation(key, dto, stored)),
     );
   }
 
@@ -257,7 +272,7 @@ export class RewardController {
     description: 'Platform-wide rules and this organization own.',
   })
   async listRules(@Query(zodPipe(listRewardRulesQuerySchema)) query: ListRewardRulesQuery) {
-    assertNotAuditor();
+    this.assertAccess();
     const rows = await this.rewards.listRules(query.triggerEvent);
     return { items: rows.map(toRewardRuleView) };
   }
@@ -283,37 +298,38 @@ export class RewardController {
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body() raw: unknown,
   ) {
-    assertNotAuditor();
+    this.assertAccess();
+    this.rewards.assertAwardsAvailable();
     const key = requireIdempotencyKey(idempotencyKey);
 
+    const legacyBody = () =>
+      zodPipe(legacyCreateRewardRuleSchema).transform(
+        canonicalPipe(legacyCreateRewardRuleSchema).transform(raw, { type: 'body' }),
+        { type: 'body' },
+      );
+    const legacy = ruleReplay((stored) => this.replays.reward(key, legacyBody(), stored));
     const retained = await this.idempotency.replayLegacy(
-      'POST /v1/rewards/rules',
+      RULE_ENDPOINT.reward,
       key,
-      () =>
-        zodPipe(legacyCreateRewardRuleSchema).transform(
-          canonicalPipe(legacyCreateRewardRuleSchema).transform(raw, { type: 'body' }),
-          { type: 'body' },
-        ),
-      async () => undefined,
+      legacyBody,
+      legacy.mayReplay,
     );
-    if (retained) return retained.body;
+    if (retained) return legacy.stored();
     const dto = zodPipe(createRewardRuleSchema).transform(
       canonicalPipe(createRewardRuleSchema).transform(raw, { type: 'body' }),
       { type: 'body' },
     );
 
     return this.idempotency.run(
-      'POST /v1/rewards/rules',
+      RULE_ENDPOINT.reward,
       key,
       dto,
       201,
-      (answer) => this.rewards.createRule(dto, answer.map(toRewardRuleView)),
-      // Nothing to re-check before the stored rule is shown: the route is
-      // SYSTEM_ADMIN's alone, and the role and oversight checks above have run
-      // as the caller now is; a system administrator reaches every rule
-      // (PATCH /v1/rewards/rules/{id} reads by id alone). The record answers
-      // only the actor who made it (`IdempotencyStore`).
-      { mayReplay: async () => undefined, fingerprintVersion: REWARD_FINGERPRINT_VERSION },
+      (answer) => this.rewards.createRule(dto, answer.map(toRewardRuleView), key),
+      {
+        ...ruleReplay((stored) => this.replays.reward(key, dto, stored)),
+        fingerprintVersion: REWARD_FINGERPRINT_VERSION,
+      },
     );
   }
 
@@ -334,7 +350,7 @@ export class RewardController {
     @Param('id') id: string,
     @Body(zodPipe(updateRewardRuleSchema)) dto: UpdateRewardRuleDto,
   ) {
-    assertNotAuditor();
+    this.assertAccess();
     return toRewardRuleView(await this.rewards.updateRule(id, dto));
   }
 }

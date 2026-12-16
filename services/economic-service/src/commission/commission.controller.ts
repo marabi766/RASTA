@@ -52,7 +52,9 @@ export class CommissionController {
   @ApiOperation({
     summary: 'Commission charged to this organization',
     description:
-      'One row per settled transaction, including those charged nothing. `outcome` ' +
+      'One row per visible settled transaction, including those charged nothing. ' +
+      'Results and cursors require an enabled transaction type and enabled non-null ' +
+      'business lines on both commission and transaction. Legacy null lines are allowed. `outcome` ' +
       '`NO_ACTIVE_RULE` (and a null `ruleId`) means no active rule matched — evidence that the ' +
       'step ran, which its absence could not provide, and never the same thing as a rule ' +
       'configured at zero (ADR-045 § 2). Filter by `businessLine` and `outcome` to report ' +
@@ -76,8 +78,10 @@ export class CommissionController {
   @ApiOperation({
     summary: 'Commission rules that could apply to this organization',
     description:
-      'Platform-wide rules and this organization own. Never another organization negotiated ' +
-      'rate. **No commercial rate is seeded.** The pilot runs on an explicit 0% rule per ' +
+      'Returns platform-wide rules and rules negotiated for the caller’s organization. Each ' +
+      'specified business line and transaction type must be enabled in this deployment. ' +
+      'Filters match exactly, so a transaction type filter excludes line-wide rules. ' +
+      '**No commercial rate is seeded.** The pilot runs on an explicit 0% rule per ' +
       'business line, created by the operator before the release (docs/24 Q-08): a settlement ' +
       'priced by one reports `commissionRuleMatched: true` with nothing charged, and one whose ' +
       'line no active rule covers is refused with 422 NO_ACTIVE_RULE outside development and ' +
@@ -98,7 +102,8 @@ export class CommissionController {
       'The rate is an integer in basis points — 250 is exactly 2.5%, which a decimal ' +
       'percentage cannot promise (ADR-022). A rule prices one `businessLine` (ADR-045), ' +
       'optionally narrowed to one `transactionType`; the narrowed rule wins over the line-wide ' +
-      'one. Rules are versioned in time: a transaction is ' +
+      'one. The deployment must enable the line and any specified type (403), for both ' +
+      'platform and organization rules. Rules are versioned in time: a transaction is ' +
       'always charged the rate in force when it *occurred*, recorded with it when its source ' +
       'fact is recorded, so an old obligation settled today is not repriced. `validFrom` ' +
       'defaults to now and may not be earlier (422): a rule is never backdated. An active rule ' +
@@ -128,8 +133,9 @@ export class CommissionController {
       'status stays, so what it priced it still prices); before its start it withdraws the ' +
       'rule, and `status: ACTIVE` reinstates a withdrawn rule only while its start is ahead. An ' +
       'extension or reinstatement that would overlap an active rule of the same scope is a 409. ' +
-      'Every change publishes `COMMISSION_RULE_CHANGED` (v2) with the actor and the terms ' +
-      'before and after.',
+      'The deployment must enable every line or type on the stored rule (403), including ' +
+      'the type on a legacy rule. Every change publishes `COMMISSION_RULE_CHANGED` (v2) ' +
+      'with the actor and the terms before and after.',
   })
   async updateRule(
     @Param('id') id: string,

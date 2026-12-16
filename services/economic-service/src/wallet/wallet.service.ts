@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { ID_PREFIXES } from '@rasta/contracts';
 import {
@@ -18,7 +18,11 @@ import { assertSufficient, balancesFrom, type Balances } from './balances';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { formatMinor } from '../shared/money';
 import { holdsActiveTotal, holdsRefusedTotal } from '../observability/metrics';
-import { SERVICE_NAME } from '../config/env';
+import { SERVICE_NAME, type EconomicEnv } from '../config/env';
+import { visibleTransactionTypes } from '../config/province-profile';
+import type { HoldRow } from '../shared/views';
+import { ENV } from '../tokens';
+import type { ListHoldsQuery } from './dto';
 
 /** Fixed words, which a payee can read: the hold's id goes to the log alone. */
 export const HOLD_NOT_FUNDED =
@@ -63,6 +67,7 @@ export class WalletService {
     private readonly repository: WalletRepository,
     private readonly ledger: LedgerService,
     private readonly prisma: PrismaService,
+    @Inject(ENV) private readonly env: Pick<EconomicEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   // ==========================================================================
@@ -640,8 +645,13 @@ export class WalletService {
     return wallet;
   }
 
-  listHolds(walletId: string, status?: 'ACTIVE' | 'RELEASED' | 'REFUNDED') {
-    return this.repository.listHolds(walletId, status);
+  listHolds(walletId: string, status?: ListHoldsQuery['status']): Promise<HoldRow[]> {
+    return this.repository.listHolds(
+      getOrganizationId(),
+      walletId,
+      status,
+      visibleTransactionTypes(this.env.RASTA_PROVINCE_PROFILE),
+    );
   }
 
   /** Operational gauges. Cross-tenant by nature; no tenant ever sees them. */

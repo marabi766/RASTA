@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import { RewardService } from './reward.service';
 import { LedgerService } from '../ledger/ledger.service';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { SERVICE_NAME } from '../config/env';
@@ -46,6 +47,7 @@ export class RecognitionService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledger: LedgerService,
+    private readonly rewards: RewardService,
     private readonly participation: ParticipationService,
   ) {}
 
@@ -94,6 +96,7 @@ export class RecognitionService {
     dto: CreateRecognitionRuleDto,
     answer: IdempotentAnswer<RecognitionRuleRow>,
   ): Promise<RecognitionRuleRow> {
+    this.rewards.assertAwardsAvailable();
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma.transaction(async (tx) => {

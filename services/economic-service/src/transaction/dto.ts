@@ -107,8 +107,8 @@ export const createTransactionSchema = z
     holdFunds: z.boolean().prefault(false),
     /**
      * The instant after which this hold may no longer be placed, fixed by the caller at
-     * its first send and the same on every retry: past it by this service's clock, 422
-     * `HOLD_DEADLINE_PASSED` with nothing recorded (`IdempotencyStore`, D-132). In the
+     * its first send and the same on every retry. After that instant, 422
+     * `HOLD_DEADLINE_PASSED` requires no transaction for this payer and key (D-132). In the
      * request's hash, so one key never answers two deadlines. Required for an `ORDER`:
      * without it, 422 `HOLD_DEADLINE_REQUIRED` with nothing recorded (D-150,
      * `TransactionService.create`); any other source may hold without one.

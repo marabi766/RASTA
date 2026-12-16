@@ -145,7 +145,7 @@ async function checkOrderAccess(
     .expect(400);
   expect(reads.findMany).not.toHaveBeenCalled();
 
-  // An existing obligation remains discoverable for reconciliation after parts is disabled.
+  // History is restricted to enabled order types and business lines, even for the payer.
   const occurredAt = new Date('2026-01-01T00:00:00Z');
   const row: TransactionRowLike = {
     ...lookup,
@@ -170,7 +170,14 @@ async function checkOrderAccess(
     settledAt: null,
     failureReason: null,
   };
-  reads.findMany.mockResolvedValueOnce([row]);
+  const rfq = env.RASTA_PROVINCE_PROFILE.modules.includes('rfq');
+  const types = [
+    'WALLET_TOP_UP',
+    ...(parts ? ['MARKETPLACE_ORDER'] : []),
+    ...(rfq ? ['PROCUREMENT_ORDER'] : []),
+  ];
+  const lines = [...(parts ? ['PARTS'] : []), ...(rfq ? ['PROCUREMENT'] : [])];
+  reads.findMany.mockResolvedValueOnce(parts ? [row] : []);
   const page = await api
     .get(path)
     .set('X-Internal-Token', token)
@@ -178,20 +185,36 @@ async function checkOrderAccess(
     .expect(200);
   expect(reads.findMany).toHaveBeenCalledTimes(1);
   expect(reads.findMany).toHaveBeenCalledWith(
-    expect.objectContaining({ where: { AND: [{ organizationId: payer }, lookup] }, take: 2 }),
+    expect.objectContaining({
+      where: {
+        AND: [
+          {
+            organizationId: payer,
+            AND: {
+              transactionType: { in: types },
+              OR: [{ businessLine: null }, { businessLine: { in: lines } }],
+            },
+          },
+          lookup,
+        ],
+      },
+      take: 2,
+    }),
   );
   expect(page.body).toEqual({
-    items: [
-      {
-        ...row,
-        occurredAt: occurredAt.toISOString(),
-        createdAt: occurredAt.toISOString(),
-        grossAmountMinor: '9007199254740993',
-        commissionAmountMinor: '0',
-        netAmountMinor: '9007199254740993',
-        heldProven: false,
-      },
-    ],
+    items: parts
+      ? [
+          {
+            ...row,
+            occurredAt: occurredAt.toISOString(),
+            createdAt: occurredAt.toISOString(),
+            grossAmountMinor: '9007199254740993',
+            commissionAmountMinor: '0',
+            netAmountMinor: '9007199254740993',
+            heldProven: false,
+          },
+        ]
+      : [],
     nextCursor: null,
     hasMore: false,
   });
@@ -227,7 +250,6 @@ describe('province order access and worker lifecycle', () => {
     groupId: 'economic-service.statement-settlement',
     topics: ['rasta.contract.v1'],
   };
-  const reward = { groupId: 'economic-service.reward-trigger', topics: ['rasta.fleet.v1'] };
 
   it.each([
     { profile: provinceJson('parts'), owners: {}, groups: [] },
@@ -239,16 +261,16 @@ describe('province order access and worker lifecycle', () => {
     { profile: TEST_PROVINCE, owners: {}, groups: [] },
     { profile: PURCHASING_PROVINCE, owners: { ...maintenance, ...fleet }, groups: [approval] },
     { profile: TEST_PROVINCE, owners: contract, groups: [statement] },
-    { profile: TEST_PROVINCE, owners: fleet, groups: [reward] },
+    { profile: TEST_PROVINCE, owners: fleet, groups: [] },
     {
       profile: TEST_PROVINCE,
       owners: maintenance,
-      groups: [approval, { ...reward, topics: approval.topics }],
+      groups: [approval],
     },
     {
       profile: TEST_PROVINCE,
       owners: { ...maintenance, ...contract, ...fleet },
-      groups: [approval, statement, { ...reward, topics: [...reward.topics, ...approval.topics] }],
+      groups: [approval, statement],
     },
   ])(
     'checks order access and drains selected groups for $profile with $owners',
@@ -316,7 +338,8 @@ describe('province order access and worker lifecycle', () => {
             expect.objectContaining({ options: expect.objectContaining(group) }),
           );
         }
-        if (!groups.length) expect(module.get(SOURCE_FACTS)).toBeNull();
+        expect(module.get(RewardTriggerConsumer)).toBeNull();
+        if (!Object.keys(owners).length) expect(module.get(SOURCE_FACTS)).toBeNull();
         const parts = [provinceJson('parts'), PURCHASING_PROVINCE, TEST_PROVINCE].includes(profile);
         await checkOrderAccess(app, env, reads, parts);
       } finally {
@@ -409,7 +432,7 @@ describe('AppModule shutdown wiring (Codex r1 on #277)', () => {
       const consumer = new Consumer(
         buildOf(consumerStop),
         {} as never,
-        {} as never,
+        { grantsEnabled: true } as never,
         {} as never,
         null as never,
       );

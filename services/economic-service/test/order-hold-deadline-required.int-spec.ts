@@ -5,6 +5,7 @@ import { runUnscoped, type JsonSchema } from '@rasta/nest-common';
 import { enrichOpenApiDocument } from '../src/openapi/document';
 import { schemaMismatches } from '../src/openapi/schema-mismatches';
 import { TransactionService } from '../src/transaction/transaction.service';
+import type { WalletView } from '../src/wallet/dto';
 import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
 import { cleanup, id, ORDER_HOLD_DEADLINE } from './helpers';
 
@@ -52,17 +53,21 @@ describe('an order hold without its deadline (HTTP, real database)', () => {
   afterEach(() => jest.restoreAllMocks());
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [payer, payee, walletless]);
-    await harness.close();
+    if (!harness) return;
+    try {
+      await cleanup(harness.prisma, [payer, payee, walletless]);
+    } finally {
+      await harness.close();
+    }
   });
 
-  async function wallet() {
+  async function wallet(): Promise<WalletView> {
     return (
       await request(http)
         .get('/v1/wallets/me')
         .set('authorization', `Bearer ${admin(payer)}`)
         .expect(200)
-    ).body as { id: string; availableBalanceMinor: string };
+    ).body as WalletView;
   }
 
   /**
@@ -112,7 +117,7 @@ describe('an order hold without its deadline (HTTP, real database)', () => {
   const obligations = (orderId: string) =>
     runUnscoped('the suite reads what the requests recorded', () =>
       harness.prisma.client.transaction.findMany({
-        where: { sourceType: 'ORDER', sourceReference: orderId },
+        where: { organizationId: payer, sourceType: 'ORDER', sourceReference: orderId },
         select: { id: true, status: true },
       }),
     );
@@ -219,20 +224,98 @@ describe('an order hold without its deadline (HTTP, real database)', () => {
     expect((await wallet()).availableBalanceMinor).toBe(before);
   });
 
-  it('then this build’s counted send under the same key holds, once', async () => {
+  it('replays the counted send with one simulated hold and one balanced journal', async () => {
     const orderId = id('ORD');
+    const before = await wallet();
     refused(await hold(orderId));
+
+    const capabilities = await request(http)
+      .get('/v1/transactions/capabilities')
+      .set('x-internal-token', await asSaga())
+      .expect('Cache-Control', 'no-store')
+      .expect(200);
+    expect(capabilities.body).toMatchObject({
+      simulated: true,
+      heldProven: true,
+      orderHoldDeadlineRequired: true,
+    });
 
     const placed = await hold(orderId, ORDER_HOLD_DEADLINE);
     expect(placed.status).toBe(201);
-    expect(placed.body).toMatchObject({ status: 'HELD', sourceReference: orderId });
+    expect(placed.body).toMatchObject({
+      id: expect.any(String),
+      status: 'HELD',
+      heldProven: true,
+      sourceReference: orderId,
+      grossAmountMinor: AMOUNT,
+      currency: 'IRR',
+    });
+    const replay = await hold(orderId, ORDER_HOLD_DEADLINE);
+    expect(replay.status).toBe(201);
+    expect(replay.body).toEqual(placed.body);
+
     // The older build's retry after it: answered by the key, never a second hold.
     const older = await hold(orderId);
     expect({ status: older.status, code: older.body.code }).toEqual({
       status: 409,
       code: 'IDEMPOTENCY_KEY_REUSED',
     });
-    expect(await obligations(orderId)).toEqual([{ id: placed.body.id, status: 'HELD' }]);
+    const transactionId = placed.body.id as string;
+    expect(await obligations(orderId)).toEqual([{ id: transactionId, status: 'HELD' }]);
+
+    const amountMinor = BigInt(AMOUNT);
+    expect(await wallet()).toMatchObject({
+      id: before.id,
+      availableBalanceMinor: (BigInt(before.availableBalanceMinor) - amountMinor).toString(),
+      pendingBalanceMinor: (BigInt(before.pendingBalanceMinor) + amountMinor).toString(),
+      ledgerBalanceMinor: before.ledgerBalanceMinor,
+    });
+
+    await runUnscoped('verify the payer’s stored hold and its posting after replay', async () => {
+      const holds = await harness.prisma.client.walletHold.findMany({
+        where: { organizationId: payer, reference: transactionId },
+        select: {
+          walletId: true,
+          referenceType: true,
+          status: true,
+          amountMinor: true,
+          currency: true,
+          placedJournalId: true,
+        },
+      });
+      expect(holds).toEqual([
+        {
+          walletId: before.id,
+          referenceType: 'TRANSACTION',
+          status: 'ACTIVE',
+          amountMinor,
+          currency: 'IRR',
+          placedJournalId: expect.any(String),
+        },
+      ]);
+      const journals = await harness.prisma.client.journal.findMany({
+        where: { organizationId: payer, transactionId },
+        select: {
+          id: true,
+          journalType: true,
+          entries: {
+            where: { organizationId: payer },
+            orderBy: { direction: 'asc' },
+            select: { direction: true, amountMinor: true, currency: true },
+          },
+        },
+      });
+      expect(journals).toEqual([
+        {
+          id: holds[0]!.placedJournalId,
+          journalType: 'FUNDS_HELD',
+          entries: [
+            { direction: 'DEBIT', amountMinor, currency: 'IRR' },
+            { direction: 'CREDIT', amountMinor, currency: 'IRR' },
+          ],
+        },
+      ]);
+    });
   });
 
   it('racing the two builds under one key: exactly the counted send holds', async () => {

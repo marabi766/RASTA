@@ -324,7 +324,12 @@ export function economicLogger(
         sources: SourceFacts | null,
       ): RewardTriggerConsumer | null => {
         // Never subscribe or advance this group's offsets while rewards are disabled.
-        if (!moduleSelected(env.RASTA_PROVINCE_PROFILE, 'rewards') || !sources) return null;
+        if (
+          !moduleSelected(env.RASTA_PROVINCE_PROFILE, 'rewards') ||
+          !sources ||
+          !rewards.grantsEnabled
+        )
+          return null;
         const topics = [
           ...(env.FLEET_SERVICE_URL ? FLEET_TOPICS : []),
           ...(env.MAINTENANCE_SERVICE_URL ? MAINTENANCE_TOPICS : []),

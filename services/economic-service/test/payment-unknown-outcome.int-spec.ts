@@ -77,7 +77,7 @@ describe('payment outcomes that must not be guessed (real database)', () => {
 
   async function topUp(organizationId: string, amountMinor: bigint, idempotencyKey: string) {
     const wallet = await asActor({ organizationId }, () => wiring.wallets.getOrOpen('IRR'));
-    const result = await asActor({ organizationId }, () =>
+    const result = await asActor({ organizationId, subject: 'sample-top-up-creator' }, () =>
       payments.topUp(wallet.id, { amountMinor: amountMinor.toString(), idempotencyKey }),
     );
     return { walletId: wallet.id, result };

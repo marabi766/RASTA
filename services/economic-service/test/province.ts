@@ -21,3 +21,13 @@ export const ECONOMIC_TEST_SOURCE: NodeJS.ProcessEnv = {
   FLEET_SERVICE_URL: 'http://localhost:3104',
   CONTRACT_SERVICE_URL: 'http://localhost:3111',
 };
+
+export const DUPLICATE_PROFILE_KEYS = [
+  '{"provinceId":"profile-probe","modules":["parts"],"modules":["procurement","rfq","rewards"]}',
+  '{"provinceId":"profile-probe","modules":["procurement","rfq","rewards"],"modules":["parts"]}',
+  '{"provinceId":"profile-probe","modules":["parts"],"m\\u006fdules":["procurement","rfq","rewards"]}',
+  '{"m\\u006fdules":["procurement","rfq","rewards"],"provinceId":"profile-probe","modules":["parts"]}',
+  '{"m\\u006fdules":["parts"],"provinceId":"profile-probe","modules":["procurement","rfq","rewards"]}',
+  '{"provinceId":"profile-probe","modules":["procurement","rfq","rewards"],"province\\u0049d":"other"}',
+  '{"provinceId":"profile-probe","provinceId":"profile-probe","modules":["procurement","rfq","rewards"]}',
+];

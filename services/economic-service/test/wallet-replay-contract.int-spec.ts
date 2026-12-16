@@ -20,6 +20,8 @@ const context: RequestContext = {
   organizationIds: [organizationId],
   roles: ['ORGANIZATION_ADMIN'],
   userId: 'USR-test',
+  issuer: 'https://test.invalid',
+  subject: 'test-owner',
   authType: 'USER',
   requestId: 'request-test',
   correlationId: 'correlation-test',
@@ -29,10 +31,17 @@ const context: RequestContext = {
 // The web session test consumes this same wire receipt. Exercise both recovery
 // from the intent after key expiry and replay of the completed response.
 it('replays a legacy mock decline only to the wallet owner without a new payment', async () => {
-  const getById = jest
-    .fn()
-    .mockResolvedValue({ organizationId, status: 'ACTIVE', currency: 'IRR' });
-  const findUnique = jest.fn().mockResolvedValue({
+  const wallet = {
+    id: walletId,
+    organizationId,
+    status: 'ACTIVE',
+    currency: 'IRR',
+    ledgerAccountId: 'test-ledger',
+  };
+  const getById = jest.fn().mockResolvedValue(wallet);
+  const intent = {
+    createdByIssuer: context.issuer,
+    createdBySubject: context.subject,
     id: 'PAY_00000000000000000000000004',
     organizationId,
     walletId,
@@ -50,9 +59,16 @@ it('replays a legacy mock decline only to the wallet owner without a new payment
     simulated: true,
     transactionId: null,
     failureReason: 'DECLINED',
-  });
+  };
+  const findUnique = jest.fn().mockResolvedValue(intent);
   const updateMany = jest.fn().mockResolvedValue({ count: 1 });
-  const tx = { idempotencyKey: { updateMany } };
+  const lock = jest.fn().mockResolvedValue([wallet]);
+  const tx = {
+    idempotencyKey: { updateMany, deleteMany: jest.fn() },
+    paymentIntent: { findUnique, findUniqueOrThrow: jest.fn().mockResolvedValue(intent) },
+    $queryRaw: jest.fn().mockResolvedValue([{ status: intent.status }]),
+    transaction: { findFirst: jest.fn().mockResolvedValue(null) },
+  };
   const moduleRef = await Test.createTestingModule({
     controllers: [WalletController],
     providers: [
@@ -61,19 +77,18 @@ it('replays a legacy mock decline only to the wallet owner without a new payment
       {
         provide: PrismaService,
         useValue: {
-          client: { paymentIntent: { findUnique } },
+          client: tx,
           transaction: (work: (client: typeof tx) => Promise<void>): Promise<void> => work(tx),
         },
       },
       { provide: WalletService, useValue: { getById } },
+      { provide: WalletRepository, useValue: { lock } },
+      { provide: PAYMENT_PROVIDER, useValue: { name: 'mock', simulated: true } },
       // Any attempt to charge, credit or reconcile would fail this replay.
-      ...[
-        WalletRepository,
-        LedgerService,
-        PaymentReconciliationRepository,
-        ENV,
-        PAYMENT_PROVIDER,
-      ].map((provide) => ({ provide, useValue: {} })),
+      ...[LedgerService, PaymentReconciliationRepository, ENV].map((provide) => ({
+        provide,
+        useValue: {},
+      })),
     ],
   }).compile();
 
@@ -97,14 +112,20 @@ it('replays a legacy mock decline only to the wallet owner without a new payment
         claimToken: 'test-claim',
         state: 'IN_PROGRESS',
       },
-      data: { state: 'COMPLETED', responseStatus: 201, responseBody: legacyDecline },
+      data: expect.objectContaining({
+        state: 'COMPLETED',
+        responseStatus: 201,
+        responseBody: legacyDecline,
+        claimToken: expect.any(String),
+      }),
     });
 
     claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: first });
     await expect(submit()).resolves.toStrictEqual(legacyDecline);
-    getById.mockResolvedValueOnce({ organizationId: 'ORG-OTHER' });
+    getById.mockResolvedValueOnce({ id: walletId, organizationId: 'ORG-OTHER' });
     await expect(submit()).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    expect(findUnique).toHaveBeenCalledTimes(1);
+    expect(findUnique).toHaveBeenCalledTimes(2);
+    expect(lock).toHaveBeenCalledWith(tx, [walletId], organizationId);
     expect(updateMany).toHaveBeenCalledTimes(1);
   } finally {
     await moduleRef.close();

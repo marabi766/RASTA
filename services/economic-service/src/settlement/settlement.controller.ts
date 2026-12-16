@@ -4,6 +4,7 @@ import {
   Get,
   Headers,
   HttpCode,
+  HttpStatus,
   Logger,
   Param,
   Post,
@@ -16,21 +17,26 @@ import {
   Roles,
   getContext,
   getOrganizationId,
-  runUnscoped,
   zodPipe,
 } from '@rasta/nest-common';
 
 import { SettlementService, type SettlementResult } from './settlement.service';
-import { TransactionService } from '../transaction/transaction.service';
+import { TransactionService, type ReplayTransaction } from '../transaction/transaction.service';
 import { RewardService } from '../reward/reward.service';
-import { PrismaService } from '../prisma/prisma.service';
+import { matchesView } from '../shared/views';
 import { IdempotencyStore } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import { assertNotAuditor, canActFinanciallyFor } from '../access/access';
 import { OrganizationHierarchy } from '../organization/organization-hierarchy';
 import { settleTransactionSchema, type SettleTransactionDto } from '../transaction/dto';
-import { listSettlementsQuerySchema, type ListSettlementsQuery } from './dto';
+import {
+  settlementIdSchema,
+  returnIdSchema,
+  type ReturnReversal,
+  listSettlementsQuerySchema,
+  type ListSettlementsQuery,
+} from './dto';
 import { SERVICE_NAME } from '../config/env';
 
 /**
@@ -64,7 +70,6 @@ export class SettlementController {
     private readonly settlements: SettlementService,
     private readonly transactions: TransactionService,
     private readonly rewards: RewardService,
-    private readonly prisma: PrismaService,
     private readonly idempotency: IdempotencyStore,
     private readonly hierarchy: OrganizationHierarchy,
   ) {}
@@ -88,29 +93,31 @@ export class SettlementController {
       'transaction’s business line and settlement fails closed (docs/24 Q-29): nothing moves, ' +
       'the refusal is recorded (SETTLEMENT_REFUSED), and the same settlement succeeds once a ' +
       'rule for the line — a 0% rule included (Q-08) — is in force. ' +
-      'Requires an `Idempotency-Key`; a retry returns the first response.',
+      'Requires an `Idempotency-Key`. Access is checked before key lookup and again ' +
+      'before returning a stored response. A disabled transaction type or business line ' +
+      'blocks both settlement and replay (403 FORBIDDEN).',
   })
   async settle(
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(settleTransactionSchema)) dto: SettleTransactionDto,
-  ) {
+  ): Promise<ReturnType<typeof toSettlementView>> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
     const actor = getContext().userId ?? SERVICE_NAME;
 
-    return this.idempotency.run(
+    // Even a conflict reveals key use. Check access before claiming the key.
+    // Fresh settlements recheck payer authority and availability under the row lock.
+    await this.authorizeSettlement(dto.transactionId);
+
+    return this.idempotency.run<
+      ReturnType<typeof toSettlementView>,
+      SettlementResult & { settledBy: string }
+    >(
       'POST /v1/settlements',
       key,
       dto,
-      201,
+      HttpStatus.CREATED,
       async (answer) => {
-        // Authorization before the lock: the caller must be entitled to commit
-        // the paying organization. Read outside the settlement transaction so an
-        // unauthorised request never takes a row lock at all. Asked again under
-        // the lock (`settlementBooks`), and that answer is the one the
-        // settlement commits on.
-        await this.authorizeSettlement(dto.transactionId);
-
         // The response is stored with the settlement, in its transaction: a
         // failure after that commit replays it, never frees the key.
         const result = await this.settlements.settle(
@@ -124,8 +131,21 @@ export class SettlementController {
         // a settlement back.
         await this.grantSettlementRewards(result.payeeOrganizationId, result.transactionId);
       },
-      // The same check, before a stored settlement is shown to anyone.
-      { mayReplay: () => this.authorizeSettlement(dto.transactionId) },
+      {
+        bindResponse: { recordedActor: (evidence) => evidence.settledBy },
+        mayReplay: async () =>
+          this.settlements.replayEvidence(
+            dto.transactionId,
+            await this.authorizeSettlement(dto.transactionId),
+          ),
+        stored: (body, status, evidence) => {
+          const expected = toSettlementView(evidence);
+          if (status !== HttpStatus.CREATED || !matchesView(body, expected)) {
+            throw RastaError.internal('Inconsistent settlement response');
+          }
+          return expected;
+        },
+      },
     );
   }
 
@@ -135,9 +155,11 @@ export class SettlementController {
    * union administrator for an organization within its union's subtree
    * (`canActFinanciallyFor`, docs/24 Q-136). Asked of a replay too, the same way.
    */
-  private async authorizeSettlement(transactionId: string): Promise<void> {
+  private async authorizeSettlement(transactionId: string): Promise<ReplayTransaction> {
     const transaction = await this.transactions.get(transactionId);
     await canActFinanciallyFor('SETTLE', transaction.organizationId, this.hierarchy);
+    this.settlements.assertSettlementEnabled(transaction);
+    return transaction;
   }
 
   /**
@@ -182,10 +204,10 @@ export class SettlementController {
   @ApiOperation({
     summary: 'Settlements this organization paid, or was paid',
     description:
-      'Set `incoming=true` for the payee view. Cursor-paginated: `cursor` is the id of the last ' +
-      'settlement of the previous page of the same view. One that is not a row of that view — ' +
-      'unknown, another organization’s, or from the other view — is refused with 400 ' +
-      'VALIDATION_FAILED, identically in every case.',
+      'Set `incoming=true` for the payee view. Results and cursors require an enabled ' +
+      'transaction type and, when present, an enabled business line. ' +
+      'Use the last settlement ID from the same view as `cursor`. Hidden, unknown, foreign and ' +
+      'opposite-view cursors all return 400 VALIDATION_FAILED.',
   })
   async list(@Query(zodPipe(listSettlementsQuerySchema)) query: ListSettlementsQuery) {
     assertNotAuditor();
@@ -207,35 +229,32 @@ export class SettlementController {
     };
   }
 
+  @Get(':id/returns/:returnRequestId')
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
+  @ApiOperation({
+    summary: 'Return-linked settlement reversal for the payer',
+    description:
+      'Simulated economic record only. Neither return eligibility nor a refund command. No proposed amounts or review details.',
+  })
+  returnReversal(
+    @Param('id', zodPipe(settlementIdSchema)) id: string,
+    @Param('returnRequestId', zodPipe(returnIdSchema)) returnRequestId: string,
+  ): Promise<ReturnReversal> {
+    assertNotAuditor();
+    return this.settlements.returnReversal(getOrganizationId(), id, returnRequestId);
+  }
+
   @Get(':id')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @ApiOperation({
     summary: 'One settlement',
     description:
-      'Visible to the organization that paid and to the one that was paid. Anyone else gets ' +
-      '404, never 403.',
+      'Only the payer and payee can read a settlement. Foreign settlements and those ' +
+      'with a disabled transaction type or business line return 404.',
   })
   async get(@Param('id') id: string) {
     assertNotAuditor();
-    const organizationId = getOrganizationId();
-
-    // Read across the guard and then check explicitly, for the same reason as
-    // the list above: a settlement names two organizations and both are
-    // entitled to it, which a single-tenant filter cannot express.
-    const row = await runUnscoped(
-      'a settlement is visible to both the paying and the paid organization',
-      () => this.prisma.client.settlement.findUnique({ where: { id } }),
-    );
-
-    // "Not found" covers both absent and belonging to someone else —
-    // deliberately indistinguishable, so identifiers cannot be walked to map
-    // who trades with whom (docs/09).
-    if (
-      !row ||
-      (row.organizationId !== organizationId && row.payeeOrganizationId !== organizationId)
-    ) {
-      throw RastaError.notFound('Settlement', id);
-    }
+    const row = await this.settlements.get(getOrganizationId(), id);
     return {
       id: row.id,
       transactionId: row.transactionId,

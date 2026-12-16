@@ -5,9 +5,14 @@ import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/n
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { WalletService } from '../wallet/wallet.service';
 import { WalletRepository } from '../wallet/wallet.repository';
-import { TransactionRepository, type TransactionFilter } from './transaction.repository';
+import {
+  TransactionRepository,
+  type TransactionFilter,
+  type TransactionRow,
+} from './transaction.repository';
 import { nextStatus } from './state-machine';
 import {
+  ORDER_OBLIGATION_TYPE,
   assertMayDisputeDirectly,
   assertMayRefund,
   assertTransactionVisible,
@@ -25,13 +30,25 @@ import { LedgerService } from '../ledger/ledger.service';
 import { CommissionService } from '../commission/commission.service';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { financialTransactionDuration, transactionsCreatedTotal } from '../observability/metrics';
+import { canonicalText } from '../shared/canonical';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { ENV } from '../tokens';
+import { visibleHistoryDimensions } from '../config/province-profile';
+import { ENV, PAYMENT_PROVIDER } from '../tokens';
+import {
+  assertOrderCommand,
+  assertOrderSelection,
+  assertTransactionLines,
+  type OrderDimensions,
+  type ProviderMode,
+} from '../transaction/order-provider';
 import type { IdempotentAnswer } from '../shared/idempotency';
 import { databaseNow } from '../shared/database-clock';
 import type { BusinessLine, Prisma, TransactionStatus, TransactionType } from '../generated/prisma';
 import {
   BUSINESS_LINE_REQUIRED_MESSAGE,
+  mayRecordSource,
+  ORDER_SOURCE_TYPE,
+  RECORDED_SOURCE_REFUSAL,
   mayRecordWithoutLine,
   refuseUnfencedOrderHold,
 } from './recorded-sources';
@@ -41,6 +58,8 @@ import {
   type DisputeTransactionDto,
   type ResolveDisputeDto,
 } from './dto';
+
+const GROUPED_ORDER_TYPE = 'PROCUREMENT_ORDER' satisfies TransactionType;
 
 /**
  * Transactions — the obligations everything else in this service acts on.
@@ -66,7 +85,40 @@ export class TransactionService {
     private readonly ledger: LedgerService,
     private readonly commissions: CommissionService,
     private readonly hierarchy: OrganizationHierarchy,
+    @Inject(PAYMENT_PROVIDER) private readonly provider: ProviderMode,
   ) {}
+
+  isSimulated(): boolean {
+    return this.provider.simulated === true;
+  }
+
+  // Recheck the same rules before consulting a retained key and before writing.
+  assertCanCreate(dto: CreateTransactionDto): void {
+    this.assertCreationEnabled(dto.transactionType, dto.businessLine ?? null);
+    if (
+      !mayRecordSource(getContext(), dto.sourceType, dto.transactionType) ||
+      (dto.transactionType === ORDER_OBLIGATION_TYPE &&
+        (dto.sourceType !== ORDER_SOURCE_TYPE || !dto.sourceReference))
+    ) {
+      throw RastaError.validation([
+        { path: 'sourceType', code: 'custom', message: RECORDED_SOURCE_REFUSAL },
+      ]);
+    }
+  }
+
+  // Only the optional HTTP field may be normalized to null. Events must supply both dimensions.
+  assertCreationEnabled(transactionType: string, businessLine: BusinessLine | null): void {
+    // Neither a caller name nor a PO reference proves the owner's immutable approved terms.
+    // Keep creation and its replays closed until those terms can be verified (ADR-061 § 4).
+    if (transactionType === GROUPED_ORDER_TYPE) {
+      throw RastaError.forbidden('Grouped purchase order origination is disabled');
+    }
+    this.assertProviderEnabled({ transactionType, businessLine });
+  }
+
+  private assertProviderEnabled(transaction: OrderDimensions): void {
+    assertOrderCommand(transaction, this.provider, this.env.RASTA_PROVINCE_PROFILE);
+  }
 
   // ==========================================================================
   // Creating
@@ -89,6 +141,7 @@ export class TransactionService {
     answer?: IdempotentAnswer<TransactionDetail>,
   ): Promise<TransactionDetail> {
     const organizationId = getOrganizationId();
+    this.assertCanCreate(dto);
     const actor = getContext().userId ?? SERVICE_NAME;
     const grossAmountMinor = parseMinor(dto.grossAmountMinor, 'grossAmountMinor');
 
@@ -298,6 +351,7 @@ export class TransactionService {
       causationId: string;
     },
   ): Promise<{ id: string; created: boolean }> {
+    this.assertCreationEnabled(input.transactionType, input.businessLine);
     const existing = await this.repository.findBySource(
       tx,
       input.organizationId,
@@ -764,20 +818,23 @@ export class TransactionService {
   ): Promise<FinancialAuthority> {
     assertTransactionVisible(transaction);
     refuseStatementWithdrawal(transaction, command);
-    if (command === 'REFUND') {
-      return assertMayRefund(
-        transaction,
-        { payeeMayRefund: this.env.ECONOMIC_REFUND_BY_PAYEE_ENABLED },
-        this.hierarchy,
-      );
-    }
-    const authority = await canActFinanciallyFor(
-      command,
-      transaction.organizationId,
-      this.hierarchy,
-    );
+    const authority =
+      command === 'REFUND'
+        ? await assertMayRefund(
+            transaction,
+            { payeeMayRefund: this.env.ECONOMIC_REFUND_BY_PAYEE_ENABLED },
+            this.hierarchy,
+          )
+        : await canActFinanciallyFor(command, transaction.organizationId, this.hierarchy);
     if (command === 'DISPUTE' || command === 'RESOLVE_DISPUTE') {
       assertMayDisputeDirectly(transaction);
+    }
+    // A dispute can still freeze funds if simulation stops. Selection applies to every command.
+    if (command === 'DISPUTE') {
+      assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
+      assertTransactionLines(transaction, this.env.RASTA_PROVINCE_PROFILE);
+    } else {
+      this.assertProviderEnabled(transaction);
     }
     return authority;
   }
@@ -790,10 +847,127 @@ export class TransactionService {
    * shows the transaction, so it goes only to whom the transaction would.
    */
   async assertMayReplay(transactionId: string, act: TransactionAct): Promise<void> {
+    await this.authorisedReplayTransaction(transactionId, act);
+  }
+
+  /** Even a settled or cancelled creation contradicts a "nothing held" answer. */
+  async assertNoCreationForKey(key: string, client: ExtendedPrismaClient): Promise<void> {
+    if ((await this.repository.findByIdempotencyKey(getOrganizationId(), key, client)) !== null) {
+      throw RastaError.internal('Inconsistent transaction refusal evidence');
+    }
+  }
+
+  /** Resolve the payer's creation independently of any ID in the cached answer. */
+  async creationReplayEvidence(key: string, dto: CreateTransactionDto): Promise<TransactionRow> {
+    const organizationId = getOrganizationId();
+    this.assertCanCreate(dto);
+    const row = await this.repository.findByIdempotencyKey(organizationId, key);
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.idempotencyKey !== key ||
+      !row.createdBy ||
+      row.transactionType !== dto.transactionType ||
+      row.businessLine !== (dto.businessLine ?? null) ||
+      row.sourceType !== (dto.sourceType ?? null) ||
+      row.sourceReference !== (dto.sourceReference ?? null) ||
+      row.counterpartyOrganizationId !== (dto.counterpartyOrganizationId ?? null) ||
+      row.grossAmountMinor !== parseMinor(dto.grossAmountMinor, 'grossAmountMinor') ||
+      row.currency !== (dto.currency ?? 'IRR') ||
+      (dto.holdFunds && (row.status === 'CREATED' || !row.counterpartyOrganizationId)) ||
+      (dto.occurredAt !== undefined && row.occurredAt.getTime() !== Date.parse(dto.occurredAt))
+    ) {
+      throw RastaError.internal('Inconsistent transaction creation evidence');
+    }
+    assertTransactionVisible(row);
+
+    // Reconstruct the original snapshot. Settlement can change the amounts on
+    // the legs, and a later dispute or refund must never appear in a 201.
+    return {
+      ...row,
+      status: dto.holdFunds ? 'HELD' : 'CREATED',
+      commissionAmountMinor: 0n,
+      netAmountMinor: 0n,
+      settledAt: null,
+      disputedAt: null,
+      disputedBy: null,
+      disputeReason: null,
+      disputeResolvedAt: null,
+      disputeResolvedBy: null,
+      disputeResolution: null,
+      failureReason: null,
+    };
+  }
+
+  /** Both outcomes are terminal. The authorised row still records the original command. */
+  async terminalReplayEvidence(
+    transactionId: string,
+    command: 'REFUND' | 'CANCEL',
+    reason: string,
+  ): Promise<{ transaction: ReplayTransaction; actor: string }> {
+    const transaction = await this.authorisedReplayTransaction(transactionId, command);
+    const refund = command === 'REFUND';
+    const actor = refund ? transaction.refundedBy : transaction.cancelledBy;
+    const at = refund ? transaction.refundedAt : transaction.cancelledAt;
+    const contradictory = refund
+      ? transaction.cancelledAt || transaction.cancelledBy
+      : transaction.refundedAt ||
+        transaction.refundedBy ||
+        transaction.settlementAuthorisedAt ||
+        transaction.disputedAt;
+    if (
+      transaction.id !== transactionId ||
+      transaction.status !== (refund ? 'REFUNDED' : 'CANCELLED') ||
+      !actor ||
+      !at ||
+      contradictory ||
+      canonicalText(transaction.failureReason) !== canonicalText(reason) ||
+      transaction.settledAt ||
+      transaction.settlement ||
+      transaction.commission ||
+      transaction.commissionAmountMinor !== 0n ||
+      transaction.netAmountMinor !== 0n
+    ) {
+      throw RastaError.internal('Inconsistent terminal transaction evidence');
+    }
+    return { transaction, actor };
+  }
+
+  /** Permanent evidence of the original confirmation, even after settlement or dispute (D-053). */
+  async settlementReplayEvidence(transactionId: string, key: string): Promise<ReplayTransaction> {
+    const transaction = await this.authorisedReplayTransaction(
+      transactionId,
+      'AUTHORISE_SETTLEMENT',
+    );
+    const context = getContext();
+    const service = context.authType === 'SERVICE' ? context.callerService : null;
+    if (
+      transaction.id !== transactionId ||
+      !transaction.settlementAuthorisedAt ||
+      // The store binds issuer + subject. The displayed user id can change on token refresh.
+      !transaction.settlementAuthorisedBy ||
+      (context.authType === 'SERVICE' && !service) ||
+      transaction.settlementAuthorisedService !== service ||
+      transaction.settlementAuthorisationKey !== (service ? key : null)
+    ) {
+      throw RastaError.internal('Settlement authorisation evidence is inconsistent');
+    }
+    return transaction;
+  }
+
+  private async authorisedReplayTransaction(
+    transactionId: string,
+    act: TransactionAct,
+  ): Promise<ReplayTransaction> {
     const transaction = await this.repository.findByIdForParty(transactionId);
     if (!transaction) throw RastaError.notFound('Transaction', transactionId);
-    if (act === 'READ') assertTransactionVisible(transaction);
-    else await this.authorizeAct(transaction, act);
+    if (act === 'READ') {
+      assertTransactionVisible(transaction);
+      this.assertProviderEnabled(transaction);
+    } else {
+      await this.authorizeAct(transaction, act);
+    }
+    return transaction;
   }
 
   /**
@@ -876,23 +1050,34 @@ export class TransactionService {
    * would hide it from the payee, who is legitimately a party to it. The
    * explicit check refuses everyone else with a 404 (docs/09).
    */
-  async get(id: string, client?: ExtendedPrismaClient): Promise<TransactionDetail> {
+  async get(
+    id: string,
+    client?: ExtendedPrismaClient,
+  ): Promise<ReplayTransaction & { heldProven: boolean }> {
     const transaction = await this.repository.findByIdForParty(id, client);
     // Not logged: a settlement passes the client's body text here, and one that
     // names nothing is just that text (S-09). A path id is in the logged path.
     if (!transaction) throw RastaError.notFound('Transaction');
     assertTransactionVisible(transaction);
+    if (transaction.transactionType !== 'WALLET_TOP_UP') {
+      assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
+    }
+    assertTransactionLines(transaction, this.env.RASTA_PROVINCE_PROFILE);
     const proven =
       transaction.status === 'HELD' ? await this.repository.heldProven([id], client) : null;
-    return { ...transaction, heldProven: proven?.has(id) === true } as unknown as TransactionDetail;
+    return { ...transaction, heldProven: proven?.has(id) === true };
   }
 
   /** Asked only of what reads as HELD: a page is at most 100, and no other status claims escrow. */
-  async list(filter: TransactionFilter) {
-    const page = await this.repository.list(getOrganizationId(), filter);
-    const proven = await this.repository.heldProven(
-      page.items.filter((row) => row.status === 'HELD').map((row) => row.id),
-    );
+  async list(filter: TransactionFilter): Promise<{
+    items: (TransactionRow & { heldProven: boolean })[];
+    nextCursor: string | null;
+    hasMore: boolean;
+  }> {
+    const dimensions = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
+    const page = await this.repository.list(getOrganizationId(), filter, dimensions);
+    const heldIds = page.items.filter((row) => row.status === 'HELD').map((row) => row.id);
+    const proven = heldIds.length ? await this.repository.heldProven(heldIds) : new Set<string>();
     return {
       ...page,
       items: page.items.map((row) => ({ ...row, heldProven: proven.has(row.id) })),
@@ -939,12 +1124,15 @@ export const STATEMENT_WITHDRAWAL_REFUSED =
 
 /** What a caller asks to do to a transaction — see `TransactionService.authorizeAct`. */
 export type TransactionAct = 'READ' | TransactionCommand;
+export type ReplayTransaction = NonNullable<
+  Awaited<ReturnType<TransactionRepository['findByIdForParty']>>
+>;
 
 /** The facts `authorizeAct` reads off a transaction. */
-type ActedTransaction = RefundableTransaction & {
-  sourceType: string | null;
-  transactionType: string;
-};
+type ActedTransaction = RefundableTransaction &
+  OrderDimensions & {
+    sourceType: string | null;
+  };
 
 /** The five financial commands made on `/v1/transactions/:id` (settlement is its own resource). */
 export type TransactionCommand = Exclude<FinancialCommand, 'SETTLE'>;

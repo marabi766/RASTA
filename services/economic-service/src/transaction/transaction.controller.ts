@@ -1,17 +1,28 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { AllowService, RastaError, Roles, getContext, zodPipe } from '@rasta/nest-common';
 import {
-  mayRecordSource,
-  RECORDED_SOURCE_REFUSAL,
-  refusesUnfencedOrderHold,
-} from './recorded-sources';
+  Body,
+  Controller,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
+import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { AllowService, RastaError, Roles, zodPipe } from '@rasta/nest-common';
+import { refusesUnfencedOrderHold } from './recorded-sources';
 import { TransactionService, type TransactionDetail } from './transaction.service';
 import { IdempotencyStore, targeted, type TerminalRefusals } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import { assertNotAuditor } from '../access/access';
 import {
+  matchesView,
+  storedDisputeView,
+  storedSettlementAuthorisationView,
+  storedTerminalTransactionView,
   storedTransactionDetailView,
   toTransactionDetailView,
   toTransactionView,
@@ -30,7 +41,11 @@ import {
   type ListTransactionsQuery,
   type RefundTransactionDto,
   type ResolveDisputeDto,
+  type TransactionDetailView,
 } from './dto';
+
+const COMMAND_SELECTION =
+  'Commands and replays return 403 FORBIDDEN if the deployment disables the transaction type or any recorded business line. ';
 
 /**
  * The transaction API (docs/06 § 6.10).
@@ -91,7 +106,8 @@ export class TransactionController {
     description:
       'By default the transactions this organization owes. Set `includeIncoming=true` for the ' +
       'payee view — what it is owed. Filter by status, type, source type, source reference and an ' +
-      '`occurredAt` window. Cursor-paginated.',
+      '`occurredAt` window. Results and cursors require an enabled transaction type and, ' +
+      'when present, an enabled business line.',
   })
   async list(@Query(zodPipe(listTransactionsQuerySchema)) query: ListTransactionsQuery) {
     assertNotAuditor();
@@ -109,6 +125,7 @@ export class TransactionController {
 
   /** Before `:id`, which an older release answers this path with: a 404, so not capable. */
   @Get('capabilities')
+  @Header('Cache-Control', 'no-store')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @AllowService('marketplace-service')
   @ApiOperation({
@@ -119,8 +136,12 @@ export class TransactionController {
       'hold without `holdNotAfter` is refused (D-150); the saga takes its order row as proof ' +
       'that no hold can land only while this answers true (FU-233). No tenant data.',
   })
-  capabilities() {
-    return { heldProven: true, orderHoldDeadlineRequired: refusesUnfencedOrderHold() };
+  capabilities(): { heldProven: boolean; simulated: boolean; orderHoldDeadlineRequired: boolean } {
+    return {
+      heldProven: true,
+      simulated: this.transactions.isSimulated(),
+      orderHoldDeadlineRequired: refusesUnfencedOrderHold(),
+    };
   }
 
   @Get(':id')
@@ -129,8 +150,9 @@ export class TransactionController {
   @ApiOperation({
     summary: 'One transaction, with its legs, commission and settlement',
     description:
-      'Visible to the payer and to the payee. Anyone else gets 404, never 403 — a 403 would ' +
-      'confirm that the transaction exists. The dispute fields describe the latest dispute: ' +
+      'Visible to the payer, payee and authorized platform administrators. Unrelated tenants ' +
+      'get 404. Authorized readers get 403 for a disabled transaction type or business ' +
+      'line. The dispute fields describe the latest dispute: ' +
       'who raised it and why, and who resolved it, when and how. `resolvedDisputeId` names ' +
       'the dispute that resolution decided: equal to `disputeId`, it is the latest dispute’s; ' +
       'different, an earlier one’s. Null on a transaction resolved before it was kept and not ' +
@@ -142,7 +164,7 @@ export class TransactionController {
   })
   async get(@Param('id') id: string) {
     const transaction = await this.transactions.get(id);
-    return toTransactionDetailView(transaction as never);
+    return detailView(transaction);
   }
 
   // ---- Writes --------------------------------------------------------------
@@ -154,6 +176,10 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Record an obligation, optionally holding the funds for it',
     description:
+      COMMAND_SELECTION +
+      'Creation and creation replay for PROCUREMENT_ORDER are disabled (403 FORBIDDEN) ' +
+      'pending verification of approved purchase order terms. Marketplace orders require ' +
+      'parts, marketplace-service and an ORDER source with its order reference. ' +
       'With `holdFunds=true` the money is moved into escrow in the same transaction, so there ' +
       'is no window in which the obligation exists and the funds are still spendable. ' +
       'Refused with 422 INSUFFICIENT_BALANCE if the wallet cannot cover it — and the whole ' +
@@ -164,54 +190,84 @@ export class TransactionController {
       'commission rule (docs/24 Q-29, on outside development and test), `businessLine` is ' +
       'required — 422 BUSINESS_LINE_REQUIRED, nothing recorded — except for marketplace-service ' +
       'recording its own `ORDER` (docs/24 Q-130). With `holdNotAfter`, past that instant by this ' +
-      "service's clock: 422 HOLD_DEADLINE_PASSED, nothing recorded or held, and the key answers " +
-      'it from then on. An `ORDER` without `holdNotAfter`: 422 HOLD_DEADLINE_REQUIRED, nothing ' +
-      'recorded or held, the key left free; an answer already stored under the key is replayed.',
+      "service's clock, 422 HOLD_DEADLINE_PASSED requires no transaction for this payer and key. " +
+      'A retained success replays. If a transaction survives its receipt, a late request returns ' +
+      '500 INTERNAL_ERROR and requires reconciliation. An `ORDER` without `holdNotAfter` gets ' +
+      '422 HOLD_DEADLINE_REQUIRED with the key left free unless a stored answer replays.',
   })
   async create(
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(createTransactionSchema)) dto: CreateTransactionDto,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
-    // With the schema's rule, and like it before any replay: a source type
-    // its owner records (`ORDER`) is that owner's alone (recorded-sources.ts).
-    if (!mayRecordSource(getContext(), dto.sourceType, dto.transactionType)) {
-      throw RastaError.validation([
-        { path: 'sourceType', code: 'custom', message: RECORDED_SOURCE_REFUSAL },
-      ]);
-    }
+    // Even a terminal refusal can replay without a transaction row.
+    this.transactions.assertCanCreate(dto);
     const key = requireIdempotencyKey(idempotencyKey);
 
     return this.idempotency.run(
       'POST /v1/transactions',
       key,
       dto,
-      201,
+      HttpStatus.CREATED,
       (answer) => this.transactions.create({ ...dto, idempotencyKey: key }, answer.map(detailView)),
-      // No target in the path: the stored answer names the transaction it made. A
-      // recorded refusal names none: it says nothing but its own name, to its own actor.
       {
-        mayReplay: async (stored) => {
-          if (stored !== undefined) {
-            await this.transactions.assertMayReplay(createdId(stored), 'READ');
-          }
+        // A success must have a transaction. A deadline refusal must have none.
+        mayReplay: async (stored) =>
+          stored === undefined ? undefined : this.transactions.creationReplayEvidence(key, dto),
+        bindResponse: {
+          recordedActor: (row) => {
+            if (!row) throw RastaError.internal('Missing transaction creation evidence');
+            return row.createdBy;
+          },
         },
-        stored: storedTransactionDetailView,
-        terminalRefusals: CREATE_REFUSALS,
+        stored: storedCreationView,
         ...(dto.holdNotAfter === undefined
           ? {}
-          : { notAfter: { at: new Date(dto.holdNotAfter), refusal: 'HOLD_DEADLINE_PASSED' } }),
+          : {
+              terminalRefusals: CREATE_REFUSALS,
+              notAfter: {
+                at: new Date(dto.holdNotAfter),
+                refusal: 'HOLD_DEADLINE_PASSED',
+                verifyRefusal: (client) => this.transactions.assertNoCreationForKey(key, client),
+              },
+            }),
       },
     );
   }
 
+  // A conflict reveals that a key exists. Check access before even looking it up,
+  // then check again on replay. Fresh writes still authorize under the row lock.
+  private async preauthorize(id: string, dto: DisputeTransactionDto | ResolveDisputeDto) {
+    const command = 'reason' in dto ? 'DISPUTE' : 'RESOLVE_DISPUTE';
+    await this.transactions.assertMayReplay(id, command);
+    return {
+      mayReplay: async (body: TransactionDetailView | undefined) => {
+        await this.transactions.assertMayReplay(id, command);
+        const transaction = detailRow(await this.transactions.get(id));
+        const actor = command === 'DISPUTE' ? body?.disputedBy : body?.disputeResolvedBy;
+        if (typeof actor !== 'string' || !actor || transaction.id !== id) {
+          throw RastaError.internal('Inconsistent dispute attribution');
+        }
+        return { transaction, actor };
+      },
+      bindResponse: { recordedActor: (evidence: DisputeEvidence) => evidence.actor },
+      stored: (
+        body: TransactionDetailView,
+        status: number | null,
+        evidence: DisputeEvidence,
+        verified?: true,
+      ) => storedDisputeView(body, status, evidence.transaction, dto, verified),
+    };
+  }
+
   @Post(':id/authorise-settlement')
-  @HttpCode(200)
+  @HttpCode(HttpStatus.OK)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @AllowService('marketplace-service', 'contract-service')
   @ApiOperation({
     summary: 'Confirm receipt — authorise the transaction to be settled',
     description:
+      COMMAND_SELECTION +
       'The product document control: settlement happens after the user confirms receipt ' +
       '(docs/10 § 10.5). Separate from settlement itself, because confirming that goods ' +
       'arrived and releasing the money are two decisions, often by two people.',
@@ -219,19 +275,26 @@ export class TransactionController {
   async authorise(
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    await this.transactions.assertMayReplay(id, 'AUTHORISE_SETTLEMENT');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/authorise-settlement',
       key,
       targeted(id),
-      200,
+      HttpStatus.OK,
       (answer) => this.transactions.authoriseSettlement(id, answer.map(detailView), key),
       {
-        mayReplay: () => this.transactions.assertMayReplay(id, 'AUTHORISE_SETTLEMENT'),
-        stored: storedTransactionDetailView,
+        bindResponse: true,
+        mayReplay: () => this.transactions.settlementReplayEvidence(id, key),
+        stored: (body, status, transaction, verified) => {
+          if (status !== HttpStatus.OK) {
+            throw RastaError.internal('Unexpected settlement authorisation response status');
+          }
+          return storedSettlementAuthorisationView(body, transaction, verified);
+        },
       },
     );
   }
@@ -243,6 +306,7 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Register an objection — settlement stops completely',
     description:
+      COMMAND_SELECTION +
       'A registered objection halts settlement entirely and indefinitely (docs/10 § 10.5). ' +
       'There is no timeout that clears it and no automatic resolution: the state machine has ' +
       'no path from DISPUTED to SETTLED. A human resolves it, or the funds are refunded. ' +
@@ -255,20 +319,18 @@ export class TransactionController {
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(disputeTransactionSchema)) dto: DisputeTransactionDto,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    const guards = await this.preauthorize(id, dto);
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/dispute',
       key,
       targeted(id, dto),
-      200,
+      HttpStatus.OK,
       (answer) => this.transactions.dispute(id, dto, answer.map(detailView)),
-      {
-        mayReplay: () => this.transactions.assertMayReplay(id, 'DISPUTE'),
-        stored: storedTransactionDetailView,
-      },
+      guards,
     );
   }
 
@@ -279,6 +341,7 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Resolve a dispute back to where its settlement authority stands',
     description:
+      COMMAND_SELECTION +
       'Records who decided and what they decided, and lifts the dispute. It does not settle, ' +
       'and it does not authorise: the transaction returns to PENDING_SETTLEMENT when its ' +
       'settlement was authorised (or nothing was ever held), and to HELD when its funds are ' +
@@ -298,30 +361,29 @@ export class TransactionController {
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(resolveDisputeSchema)) dto: ResolveDisputeDto,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    const guards = await this.preauthorize(id, dto);
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/resolve-dispute',
       key,
       targeted(id, dto),
-      200,
+      HttpStatus.OK,
       (answer) => this.transactions.resolveDispute(id, dto, answer.map(detailView)),
-      {
-        mayReplay: () => this.transactions.assertMayReplay(id, 'RESOLVE_DISPUTE'),
-        stored: storedTransactionDetailView,
-      },
+      guards,
     );
   }
 
   @Post(':id/refund')
-  @HttpCode(200)
+  @HttpCode(HttpStatus.OK)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @AllowService('marketplace-service')
   @ApiOperation({
     summary: 'Return escrowed funds to the payer',
     description:
+      COMMAND_SELECTION +
       'The cancellation branch of the hold cycle (docs/10 § 10.5). Posts a refund journal ' +
       'rather than reversing the hold: the hold really happened and was then cancelled, and an ' +
       'auditor needs to be able to tell those apart. Requires an `Idempotency-Key`. ' +
@@ -337,30 +399,34 @@ export class TransactionController {
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(refundTransactionSchema)) dto: RefundTransactionDto,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    await this.transactions.assertMayReplay(id, 'REFUND');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/refund',
       key,
       targeted(id, dto),
-      200,
+      HttpStatus.OK,
       (answer) => this.transactions.refund(id, dto.reason, answer.map(detailView)),
       {
-        mayReplay: () => this.transactions.assertMayReplay(id, 'REFUND'),
-        stored: storedTransactionDetailView,
+        mayReplay: () => this.transactions.terminalReplayEvidence(id, 'REFUND', dto.reason),
+        bindResponse: { recordedActor: (evidence) => evidence.actor },
+        stored: (body, status, evidence, verified) =>
+          storedTerminalTransactionView(body, status, evidence.transaction, verified),
       },
     );
   }
 
   @Post(':id/cancel')
-  @HttpCode(200)
+  @HttpCode(HttpStatus.OK)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @AllowService('marketplace-service')
   @ApiOperation({
     summary: 'Abandon a transaction nothing has moved against',
     description:
+      COMMAND_SELECTION +
       'Only from CREATED. Once funds are held the correct act is a refund, which returns them ' +
       'explicitly rather than leaving them in escrow behind a cancelled obligation. An ' +
       'approved contract statement’s obligation (`sourceType = STATEMENT`) is never ' +
@@ -370,22 +436,35 @@ export class TransactionController {
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(cancelTransactionSchema)) dto: CancelTransactionDto,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    await this.transactions.assertMayReplay(id, 'CANCEL');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/cancel',
       key,
       targeted(id, dto),
-      200,
+      HttpStatus.OK,
       (answer) => this.transactions.cancel(id, dto.reason, answer.map(detailView)),
       {
-        mayReplay: () => this.transactions.assertMayReplay(id, 'CANCEL'),
-        stored: storedTransactionDetailView,
+        mayReplay: () => this.transactions.terminalReplayEvidence(id, 'CANCEL', dto.reason),
+        bindResponse: { recordedActor: (evidence) => evidence.actor },
+        stored: (body, status, evidence, verified) =>
+          storedTerminalTransactionView(body, status, evidence.transaction, verified),
       },
     );
   }
+}
+
+interface DisputeEvidence {
+  transaction: Parameters<typeof toTransactionDetailView>[0];
+  actor: string;
+}
+
+function detailRow(transaction: TransactionDetail): Parameters<typeof toTransactionDetailView>[0] {
+  // The service returns the full repository row but declares a narrower detail type.
+  return transaction as TransactionDetail & Parameters<typeof toTransactionDetailView>[0];
 }
 
 /**
@@ -393,8 +472,8 @@ export class TransactionController {
  * inside the command's own transaction, from the row it wrote, and stored
  * there as the key's answer (`IdempotentAnswer`).
  */
-function detailView(transaction: TransactionDetail) {
-  return toTransactionDetailView(transaction as never);
+function detailView(transaction: TransactionDetail): TransactionDetailView {
+  return toTransactionDetailView(detailRow(transaction));
 }
 
 /** What a creation records as its key's answer. Everything else frees the key. */
@@ -405,11 +484,39 @@ const CREATE_REFUSALS: TerminalRefusals = {
   },
 };
 
-/** The transaction a stored creation answer names. */
-function createdId(stored: unknown): string {
-  const id = (stored as { id?: unknown } | undefined)?.id;
-  if (typeof id !== 'string') {
-    throw RastaError.internal('A stored transaction creation names no transaction');
+/** Return only the public projection, including for keys predating receipt binding. */
+function storedCreationView(
+  stored: TransactionDetailView,
+  status: number | null,
+  row: TransactionRowLike | undefined,
+  verified?: true,
+): TransactionDetailView {
+  const invalid = () => RastaError.internal('Inconsistent transaction creation receipt');
+  if (status !== HttpStatus.CREATED || !row || !stored || typeof stored !== 'object') {
+    throw invalid();
   }
-  return id;
+  const legs = [{ role: 'PAYER', organizationId: row.organizationId }];
+  if (row.counterpartyOrganizationId) {
+    legs.push({ role: 'PAYEE', organizationId: row.counterpartyOrganizationId });
+    // The database does not guarantee relation order.
+    if (Array.isArray(stored.legs) && stored.legs[0]?.role === 'PAYEE') legs.reverse();
+  }
+  const expected = toTransactionDetailView({
+    ...row,
+    heldProven: row.status === 'HELD',
+    legs: legs.map((leg) => ({
+      ...leg,
+      amountMinor: row.grossAmountMinor,
+      currency: row.currency,
+    })),
+    settlementAuthorisedAt: null,
+    disputeId: null,
+    resolvedDisputeId: null,
+    commission: null,
+    settlement: null,
+  });
+  if (!matchesView(verified ? stored : storedTransactionDetailView(stored), expected)) {
+    throw invalid();
+  }
+  return expected;
 }

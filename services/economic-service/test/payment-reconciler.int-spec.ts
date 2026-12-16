@@ -719,7 +719,7 @@ describe('the payment reconciler (real database)', () => {
       if (lose) loseRefundResponse();
       else jest.spyOn(provider, 'refund').mockRejectedValueOnce(new Error('connect ETIMEDOUT'));
       await expect(
-        asActor({ organizationId }, () =>
+        asActor({ organizationId, subject: 'sample-top-up-creator' }, () =>
           payments.topUp(wallet.id, { amountMinor: '800', idempotencyKey: key }),
         ),
       ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
@@ -765,7 +765,7 @@ describe('the payment reconciler (real database)', () => {
         expect.objectContaining({ status: 'DONE', resolution: 'UNCREDITED_NOT_REACHED' }),
       ]);
 
-      const retried = await asActor({ organizationId }, () =>
+      const retried = await asActor({ organizationId, subject: 'sample-top-up-creator' }, () =>
         payments.topUp(made.walletId, { amountMinor: '800', idempotencyKey: made.key }),
       );
       expect(retried).toMatchObject({ paymentIntentId: made.intentId, status: 'CAPTURED' });

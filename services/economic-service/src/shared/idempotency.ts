@@ -24,6 +24,55 @@ export { CLAIM_WAIT_MS };
 interface Fingerprints {
   readonly requestHash: string;
   readonly canonicalHash: string;
+  readonly requireActor: boolean;
+}
+
+/**
+ * On completion the reservation no longer needs a fence. Keep its nonce and
+ * append a versioned digest outside the public JSON, in the same atomic write.
+ * Old reservations are bare UUIDs (or null). The completed key is trusted
+ * metadata, just like its request and actor fingerprints.
+ */
+function receiptToken(
+  nonce: string,
+  organizationId: string,
+  endpoint: string,
+  key: string,
+  status: number | null,
+  body: unknown,
+  attribution?: string,
+): string {
+  const fields = [nonce, organizationId, endpoint, key, status, body];
+  if (attribution !== undefined) fields.push(requestActor(), attribution);
+  const digest = hashRequestBody(fields);
+  return `${nonce}:receipt-v1:${digest}`;
+}
+
+// Only an old reservation (a bare randomUUID or null) may lack a digest.
+const LEGACY_NONCE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** A refusal has no success body or recorded transaction actor to authenticate it. */
+function refusalRecord(
+  nonce: string,
+  endpoint: string,
+  key: string,
+  error: TerminalRefusalError,
+): { responseStatus: number; responseBody: { refusal: string }; claimToken: string } {
+  const responseBody = { refusal: error.refusal };
+  const digest = hashRequestBody([
+    nonce,
+    getOrganizationId(),
+    endpoint,
+    key,
+    requestActor(),
+    error.status,
+    responseBody,
+  ]);
+  return {
+    responseStatus: error.status,
+    responseBody,
+    claimToken: `${nonce}:refusal-v1:${digest}`,
+  };
 }
 
 /**
@@ -123,8 +172,8 @@ interface Fingerprints {
  * claim is committed apart from its work and that work can stall too. Past that second
  * check only an UPDATE and a COMMIT remain, and PostgreSQL ends a transaction idle longer
  * than {@link FENCE_COMMIT_IDLE_MS}. An expired or purged record is claimed anew and judged
- * again, so the answer outlives the record; a stored success is still replayed, as it
- * took effect in time.
+ * again. The durable effect can outlive that record, so every deadline refusal must
+ * be checked against it, even on replay. A stored success still replays.
  */
 @Injectable()
 export class IdempotencyStore {
@@ -146,6 +195,7 @@ export class IdempotencyStore {
    *                                  and should do the work
    *   `{ kind: 'REPLAY' }`         — a stored response, for {@link run} to
    *                                  return once its replay guard has passed
+   *   `{ kind: 'REFUSED' }`        — a deadline refusal verified and recorded here
    *
    * and throws for the conflict cases — another body or another actor under
    * the key, or the key in flight — because they are errors rather than
@@ -157,6 +207,7 @@ export class IdempotencyStore {
     body: unknown,
     fingerprintVersion?: string,
     fence?: Fence,
+    requireActor = false,
   ): Promise<Claim> {
     const fingerprint = (value: unknown) =>
       fingerprintVersion ? `${fingerprintVersion}:${this.hash(value)}` : this.hash(value);
@@ -171,6 +222,7 @@ export class IdempotencyStore {
     // (`canonicalBodyPipe`): only hashed, never executed.
     const canonical = canonicalForm(body);
     const fingerprints: Fingerprints = {
+      requireActor,
       requestHash,
       canonicalHash: canonical === undefined ? requestHash : fingerprint(canonical),
     };
@@ -235,7 +287,7 @@ export class IdempotencyStore {
   private async claimOnce(
     endpoint: string,
     key: string,
-    { requestHash, canonicalHash }: Fingerprints,
+    { requestHash, canonicalHash, requireActor }: Fingerprints,
     actorHash: string,
     deadline: number,
     fence?: Fence,
@@ -251,7 +303,10 @@ export class IdempotencyStore {
       // Waits behind an uncommitted removal of the same key — within the budget only.
       const refused = await this.withinBudget(endpoint, deadline, async (tx) => {
         // Read here, so the verdict and the row that records it are one commit.
-        const past = fence !== undefined && (await databaseNow(tx)) > fence.notAfter;
+        const refusal =
+          fence !== undefined && (await databaseNow(tx)) > fence.notAfter
+            ? refusalRecord(claimToken, endpoint, key, fence.refusal)
+            : undefined;
         await tx.idempotencyKey.create({
           data: {
             key,
@@ -260,22 +315,21 @@ export class IdempotencyStore {
             requestHash,
             canonicalHash,
             actorHash,
-            claimToken,
             expiresAt,
-            ...(past
-              ? {
-                  state: 'COMPLETED' as const,
-                  responseStatus: fence.refusal.status,
-                  responseBody: { refusal: fence.refusal.refusal },
-                }
-              : { state: 'IN_PROGRESS' as const }),
+            ...(refusal
+              ? { state: 'COMPLETED' as const, ...refusal }
+              : { state: 'IN_PROGRESS' as const, claimToken }),
           },
         });
-        return past;
+        // Own the key first. A concurrent success must win the insert and replay,
+        // or its durable transaction must rule out this refusal before commit.
+        if (refusal && fence) {
+          await fence.verifyRefusal(tx);
+          return fence.refusal;
+        }
+        return undefined;
       });
-      return refused && fence
-        ? { kind: 'REPLAY', status: fence.refusal.status, body: { refusal: fence.refusal.refusal } }
-        : { kind: 'PROCEED', token: claimToken };
+      return refused ? { kind: 'REFUSED', error: refused } : { kind: 'PROCEED', token: claimToken };
     } catch (error) {
       if (!isUniqueViolation(error)) throw error;
     }
@@ -302,7 +356,8 @@ export class IdempotencyStore {
     // Another body, or another actor: a different request under the same key,
     // refused alike and with nothing of the record (review of #287, finding
     // 1). A record from before actors were bound has none; it is answered only
-    // through the replay guard, and only until it expires.
+    // through the replay guard, and only until it expires. Commands requiring
+    // actor attribution cannot accept those older records.
     //
     // The same body: the hash the previous release stored or compares, or —
     // in either column — this one's canonical hash. A record the previous
@@ -314,7 +369,10 @@ export class IdempotencyStore {
       existing.requestHash === requestHash ||
       existing.requestHash === canonicalHash ||
       existing.canonicalHash === canonicalHash;
-    if (!sameBody || (existing.actorHash !== null && existing.actorHash !== actorHash)) {
+    if (
+      !sameBody ||
+      ((requireActor || existing.actorHash !== null) && existing.actorHash !== actorHash)
+    ) {
       throw RastaError.idempotencyKeyReused();
     }
 
@@ -323,8 +381,12 @@ export class IdempotencyStore {
     idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
     return {
       kind: 'REPLAY',
-      status: existing.responseStatus ?? 200,
+      status: existing.responseStatus,
       body: existing.responseBody,
+      ...(existing.claimToken != null &&
+        !LEGACY_NONCE.test(existing.claimToken) && {
+          receipt: existing.claimToken,
+        }),
     };
   }
 
@@ -374,13 +436,12 @@ export class IdempotencyStore {
     endpoint: string,
     key: string,
     token: string,
-    status: number,
-    body: unknown,
+    result: { responseStatus: number; responseBody: object; claimToken?: string },
   ): Promise<void> {
     const organizationId = getOrganizationId();
     const { count } = await tx.idempotencyKey.updateMany({
       where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
-      data: { state: 'COMPLETED', responseStatus: status, responseBody: body as object },
+      data: { state: 'COMPLETED', ...result },
     });
     if (count !== 1) throw claimLost(endpoint);
   }
@@ -426,29 +487,92 @@ export class IdempotencyStore {
    * `refusal` must be declared in `terminalRefusals`, and past `at` the work neither starts
    * nor commits.
    */
-  async run<T>(
+  async run<T, Evidence = void>(
     endpoint: string,
     key: string,
     body: unknown,
     successStatus: number,
     work: (answer: IdempotentAnswer<T>) => Promise<unknown>,
     options: {
-      mayReplay: ReplayGuard<T>;
+      mayReplay: ReplayGuard<T, Evidence>;
       fingerprintVersion?: string;
       terminalRefusals?: TerminalRefusals;
-      stored?: (answer: T) => T;
-      notAfter?: { at: Date; refusal: string };
+      /** Bind the receipt and optionally verify the persisted command actor on retry. */
+      bindResponse?: boolean | { recordedActor: (evidence: Evidence) => string };
+      /** Project against the same object the guard just authorised, using the recorded status. */
+      stored?: (answer: T, status: number | null, evidence: Evidence, verified?: true) => T;
+      notAfter?: Deadline;
     },
   ): Promise<T> {
     const fence = fenceOf(options.notAfter, options.terminalRefusals);
-    const claim = await this.claim(endpoint, key, body, options.fingerprintVersion, fence);
+    // Bind the original display ID alongside the stable principal. A refreshed
+    // token can change the former without changing who owns the receipt.
+    const binding = options.bindResponse;
+    const attributed = typeof binding === 'object';
+    const actor = attributed ? (getContext().userId ?? SERVICE_NAME) : undefined;
+    const claim = await this.claim(
+      endpoint,
+      key,
+      body,
+      options.fingerprintVersion,
+      fence,
+      attributed,
+    );
+    if (claim.kind === 'REFUSED') {
+      await options.mayReplay(undefined);
+      throw claim.error;
+    }
     if (claim.kind === 'REPLAY') {
-      const refused = claim.status >= REFUSAL_STATUS_FLOOR;
+      const refused = claim.status !== null && claim.status >= REFUSAL_STATUS_FLOOR;
       // Before anything of the record leaves: what a fresh request would be
       // refused, the replay is refused too.
-      await options.mayReplay(refused ? undefined : (claim.body as T));
-      if (refused) throw replayedRefusal(claim.body, options.terminalRefusals);
-      return options.stored ? options.stored(claim.body as T) : (claim.body as T);
+      const evidence = await options.mayReplay(refused ? undefined : (claim.body as T));
+      if (refused) {
+        const error = replayedRefusal(claim.body, claim.status, options.terminalRefusals);
+        if (claim.receipt !== undefined) {
+          const [nonce] = claim.receipt.split(':');
+          if (!nonce || claim.receipt !== refusalRecord(nonce, endpoint, key, error).claimToken) {
+            throw RastaError.internal('Inconsistent idempotency refusal receipt');
+          }
+        }
+        if (fence && error.refusal === fence.refusal.refusal) {
+          await fence.verifyRefusal(this.prisma.client);
+        } else if (binding && claim.receipt === undefined) {
+          // A legacy deadline can be proved independently above. Ownership
+          // alone cannot establish that the provider declined this command.
+          throw RastaError.internal('Missing idempotency refusal receipt');
+        }
+        throw error;
+      }
+      const recordedActor = attributed ? binding.recordedActor(evidence) : undefined;
+      if (claim.receipt !== undefined) {
+        const [nonce] = claim.receipt.split(':');
+        if (
+          !nonce ||
+          !options.bindResponse ||
+          !options.stored ||
+          claim.receipt !==
+            receiptToken(
+              nonce,
+              getOrganizationId(),
+              endpoint,
+              key,
+              claim.status,
+              claim.body,
+              recordedActor,
+            )
+        ) {
+          throw RastaError.internal('Inconsistent idempotency receipt');
+        }
+        return options.stored(claim.body as T, claim.status, evidence, true);
+      }
+      // Legacy keys have no receipt digest. Require direct attribution.
+      if (attributed && recordedActor !== actor) {
+        throw RastaError.internal('Inconsistent idempotency attribution');
+      }
+      return options.stored
+        ? options.stored(claim.body as T, claim.status, evidence)
+        : (claim.body as T);
     }
     const { token } = claim;
 
@@ -456,7 +580,21 @@ export class IdempotencyStore {
     const answer = new IdempotentAnswer<T>(
       async (tx, response) => {
         await refuseWhenPast(tx, fence);
-        await this.complete(tx, endpoint, key, token, successStatus, response);
+        await this.complete(tx, endpoint, key, token, {
+          responseStatus: successStatus,
+          responseBody: response as object,
+          ...(binding && {
+            claimToken: receiptToken(
+              token,
+              getOrganizationId(),
+              endpoint,
+              key,
+              successStatus,
+              response,
+              actor,
+            ),
+          }),
+        });
         answered = { response };
       },
       async (tx, refusal) => {
@@ -465,15 +603,28 @@ export class IdempotencyStore {
         // for it.
         if (!declaredBy(options.terminalRefusals, refusal)) return;
         await refuseWhenPast(tx, fence);
-        await this.complete(tx, endpoint, key, token, refusal.status, {
-          refusal: refusal.refusal,
-        });
+        await this.complete(tx, endpoint, key, token, refusalRecord(token, endpoint, key, refusal));
       },
     );
 
     try {
       await work(answer);
     } catch (error) {
+      if (fence && error === fence.refusal) {
+        // The stalled work rolled back. Reacquire ownership before checking for
+        // an earlier effect. Losing the claim cannot certify a deadline refusal.
+        try {
+          await this.withinBudget(endpoint, Date.now() + CLAIM_WAIT_MS, async (tx) => {
+            const result = refusalRecord(token, endpoint, key, fence.refusal);
+            await this.complete(tx, endpoint, key, token, result);
+            await fence.verifyRefusal(tx);
+          });
+        } catch (failure) {
+          await this.release(endpoint, key, token);
+          throw failure;
+        }
+        throw error;
+      }
       // Unconditional, and safe to be: an answer stored in a transaction that
       // committed left the row COMPLETED, which the release never removes —
       // whatever failed afterwards, a retry replays it. A transaction that
@@ -519,11 +670,7 @@ export class IdempotencyStore {
     try {
       const { count } = await this.prisma.client.idempotencyKey.updateMany({
         where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
-        data: {
-          state: 'COMPLETED',
-          responseStatus: error.status,
-          responseBody: { refusal: error.refusal },
-        },
+        data: { state: 'COMPLETED', ...refusalRecord(token, endpoint, key, error) },
       });
       return count === 1;
     } catch {
@@ -577,15 +724,22 @@ export interface TerminalRefusal {
 
 export type TerminalRefusals = Readonly<Record<string, TerminalRefusal>>;
 
+interface Deadline {
+  readonly at: Date;
+  readonly refusal: string;
+  readonly verifyRefusal: (client: ExtendedPrismaClient) => Promise<void>;
+}
+
 /** A deadline for {@link IdempotencyStore.run}, with the refusal that answers past it. */
 interface Fence {
   readonly notAfter: Date;
   readonly refusal: TerminalRefusalError;
+  readonly verifyRefusal: Deadline['verifyRefusal'];
 }
 
 /** An undeclared refusal could never be replayed: a fault, before anything is claimed. */
 function fenceOf(
-  notAfter: { at: Date; refusal: string } | undefined,
+  notAfter: Deadline | undefined,
   refusals: TerminalRefusals = {},
 ): Fence | undefined {
   if (!notAfter) return undefined;
@@ -594,6 +748,7 @@ function fenceOf(
   }
   return {
     notAfter: notAfter.at,
+    verifyRefusal: notAfter.verifyRefusal,
     refusal: new TerminalRefusalError(
       notAfter.refusal,
       refusals[notAfter.refusal] as TerminalRefusal,
@@ -670,7 +825,9 @@ export class IdempotentAnswer<T> {
 
 /** What {@link IdempotencyStore.claim} reserved, or the stored answer it found. */
 export type Claim =
-  { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number; body: unknown };
+  | { kind: 'PROCEED'; token: string }
+  | { kind: 'REFUSED'; error: TerminalRefusalError }
+  | { kind: 'REPLAY'; status: number | null; body: unknown; receipt?: string };
 
 /**
  * The endpoint's own object checks, run again before a stored answer is
@@ -684,7 +841,7 @@ export type Claim =
  * recorded refusal. A route with no target in its path (creating a
  * transaction) has only the response to name its object.
  */
-export type ReplayGuard<T> = (stored: T | undefined) => Promise<void>;
+export type ReplayGuard<T, Evidence = void> = (stored: T | undefined) => Promise<Evidence>;
 
 /**
  * Who sent this request, as the record binds it: for a person the verified
@@ -728,18 +885,25 @@ function declaredBy(refusals: TerminalRefusals | undefined, error: TerminalRefus
  * longer declares is a fault, answered as a server error — never as a success
  * and never as a refusal nobody can name.
  */
-function replayedRefusal(stored: unknown, refusals: TerminalRefusals = {}): RastaError {
+function replayedRefusal(
+  stored: unknown,
+  status: number | null,
+  refusals: TerminalRefusals = {},
+): TerminalRefusalError {
   const name =
-    typeof stored === 'object' && stored !== null
+    typeof stored === 'object' &&
+    stored !== null &&
+    Object.keys(stored).length === 1 &&
+    Object.hasOwn(stored, 'refusal')
       ? (stored as { refusal?: unknown }).refusal
       : undefined;
   if (typeof name === 'string' && isDeclared(refusals, name)) {
     const definition = refusals[name] as TerminalRefusal;
-    if (ERROR_STATUS[definition.code] >= REFUSAL_STATUS_FLOOR) {
+    if (ERROR_STATUS[definition.code] === status) {
       return new TerminalRefusalError(name, definition);
     }
   }
-  return RastaError.internal('A recorded refusal is not declared by its endpoint');
+  throw RastaError.internal('Inconsistent recorded refusal');
 }
 
 /**

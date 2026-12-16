@@ -15,7 +15,7 @@ import { IdempotentAnswer } from '../src/shared/idempotency';
 import { SettlementService } from '../src/settlement/settlement.service';
 import { PaymentReconciliationRepository } from '../src/payment/payment-reconciliation.repository';
 import { loadEconomicEnv, type EconomicEnv } from '../src/config/env';
-import { TEST_PROVINCE } from './province';
+import { LegacyRewardService } from './legacy-rewards.fixture';
 import type {
   HierarchyQuestion,
   OrganizationHierarchy,
@@ -113,6 +113,13 @@ export function newPrisma(): PrismaService {
 /** The one issuer the suites' tokens are verified against (`OIDC_ISSUER_URL` in `testEnv`). */
 export const ITEST_ISSUER = 'http://itest.invalid/realms/rasta';
 
+// Only legacy engine fixtures exercise historical reward writes.
+const LEGACY_REWARD_TEST_PROVINCE = 'legacy-itest';
+export const ITEST_REWARD_PROFILE = JSON.stringify({
+  provinceId: LEGACY_REWARD_TEST_PROVINCE,
+  modules: ['parts', 'procurement', 'rfq', 'insurance', 'rewards'],
+});
+
 /**
  * The environment the services see.
  * Select the province before validation so the profile and owner URLs
@@ -122,7 +129,7 @@ export const ITEST_ISSUER = 'http://itest.invalid/realms/rasta';
  * platform accounts a developer's local stack is using — and so `cleanup` can
  * delete what it created.
  */
-export function testEnv(profile = TEST_PROVINCE): EconomicEnv {
+export function testEnv(profile: string | readonly string[] = ITEST_REWARD_PROFILE): EconomicEnv {
   return loadEconomicEnv({
     // Placeholder endpoints allow a suite to run without a Keycloak realm.
     // These are placeholders rather
@@ -140,7 +147,10 @@ export function testEnv(profile = TEST_PROVINCE): EconomicEnv {
     FLEET_SERVICE_URL: 'http://127.0.0.1:9',
     CONTRACT_SERVICE_URL: 'http://127.0.0.1:9',
     ...process.env,
-    RASTA_PROVINCE_PROFILE: profile,
+    RASTA_PROVINCE_PROFILE:
+      typeof profile === 'string'
+        ? profile
+        : JSON.stringify({ provinceId: 'economic-test', modules: profile }),
     // asActor uses this existing fixture issuer: inherited host settings must not split identities.
     OIDC_ISSUER_URL: ITEST_ISSUER,
     DATABASE_URL: databaseUrl(),
@@ -193,13 +203,13 @@ export function wire(prisma: PrismaService, env: EconomicEnv = testEnv()): Wirin
   const ledgerRepository = new LedgerRepository(prisma);
   const ledger = new LedgerService(ledgerRepository, prisma, env, silentLogger);
   const walletRepository = new WalletRepository(prisma);
-  const wallets = new WalletService(walletRepository, ledger, prisma);
+  const wallets = new WalletService(walletRepository, ledger, prisma, env);
   const transactionRepository = new TransactionRepository(prisma);
   // No suite built here asks the hierarchy: a union administrator acting for
   // another organization is `union-admin-financial-authority.int-spec.ts`'s,
   // over HTTP. Asked anyway, it fails closed as an unreachable owner would.
   const hierarchy = unreachableHierarchy as unknown as OrganizationHierarchy;
-  const commissions = new CommissionService(prisma, ledger);
+  const commissions = new CommissionService(prisma, ledger, env);
   const transactions = new TransactionService(
     prisma,
     transactionRepository,
@@ -209,8 +219,13 @@ export function wire(prisma: PrismaService, env: EconomicEnv = testEnv()): Wirin
     ledger,
     commissions,
     hierarchy,
+    { simulated: true },
   );
-  const rewards = new RewardService(prisma, ledger, wallets, env);
+  const Rewards =
+    JSON.stringify(env.RASTA_PROVINCE_PROFILE) === ITEST_REWARD_PROFILE
+      ? LegacyRewardService
+      : RewardService;
+  const rewards = new Rewards(prisma, ledger, wallets, env);
   const settlements = new SettlementService(
     prisma,
     ledger,
@@ -220,6 +235,7 @@ export function wire(prisma: PrismaService, env: EconomicEnv = testEnv()): Wirin
     commissions,
     hierarchy,
     env,
+    { simulated: true },
   );
 
   const paymentReconciliation = new PaymentReconciliationRepository(prisma, env);
