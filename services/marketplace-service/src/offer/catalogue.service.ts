@@ -1,6 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { Injectable } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import { Prisma } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { MARKETPLACE_EVENTS } from '../events/events';
@@ -133,38 +135,30 @@ export class CatalogueService {
       () =>
         this.prisma.client.$transaction(
           async (tx) => {
-            const published = {
-              status: 'PUBLISHED',
-              product: {
-                status: 'ACTIVE',
-                ...(query.category ? { category: query.category } : {}),
-                ...(query.q
-                  ? { searchText: { contains: query.q, mode: 'insensitive' as const } }
-                  : {}),
-              },
-            } as const;
-            const ranked = await tx.offer.groupBy({
-              by: ['productId'],
-              where: {
-                ...published,
-                minimumQuantity: { gte: 1, lte: MAX_ORDER_LINE_QUANTITY },
-                availableQuantity: { gte: tx.offer.fields.minimumQuantity },
-              },
-              orderBy: [{ _min: orderBy[0] }, { productId: 'asc' }],
-              take: query.limit,
-            });
+            // Prisma groupBy cannot compare price with a per-row amount ceiling.
+            // Filter the aggregate, not the rows: a product with no attainable
+            // minimum still fills a spare slot by ID. Divide before comparing
+            // so even MAX_AMOUNT_MINOR at minimum two cannot overflow BIGINT.
+            const key =
+              query.sort === 'LEAD_TIME_ASC'
+                ? Prisma.sql`o.lead_time_days`
+                : Prisma.sql`o.unit_price_minor`;
+            const direction = query.sort === 'PRICE_DESC' ? Prisma.sql`DESC` : Prisma.sql`ASC`;
+            const ranked = await tx.$queryRaw<{ productId: string }[]>(Prisma.sql`
+              SELECT o.product_id AS "productId"
+              FROM offer o JOIN product p ON p.id = o.product_id
+              WHERE o.status = 'PUBLISHED' AND p.status = 'ACTIVE'
+                ${query.category ? Prisma.sql`AND p.category = ${query.category}` : Prisma.empty}
+                ${query.q ? Prisma.sql`AND p.search_text ILIKE ${`%${query.q}%`}` : Prisma.empty}
+              GROUP BY o.product_id
+              ORDER BY MIN(${key}) FILTER (
+                WHERE o.minimum_quantity BETWEEN 1 AND ${MAX_ORDER_LINE_QUANTITY}
+                  AND o.available_quantity >= o.minimum_quantity
+                  AND o.unit_price_minor <= CAST(${MAX_AMOUNT_MINOR} AS BIGINT) / NULLIF(o.minimum_quantity, 0)
+              ) ${direction} NULLS LAST, o.product_id ASC
+              LIMIT ${query.limit}
+            `);
             const ids = ranked.map(({ productId }) => productId);
-            // A short page already contains every product with adequate stock
-            // in this snapshot. Only unavailable products remain outside it.
-            if (ids.length < query.limit) {
-              const remaining = await tx.offer.groupBy({
-                by: ['productId'],
-                where: { ...published, ...(ids.length ? { productId: { notIn: [...ids] } } : {}) },
-                orderBy: { productId: 'asc' },
-                take: query.limit - ids.length,
-              });
-              ids.push(...remaining.map(({ productId }) => productId));
-            }
             if (!ids.length) return [];
             const products = await tx.product.findMany({
               where: { id: { in: ids }, status: 'ACTIVE' },
@@ -781,7 +775,8 @@ function comparisonOffers(rows: readonly OfferRow[]): OfferView[] {
     const fits =
       row.minimumQuantity >= 1 &&
       row.minimumQuantity <= MAX_ORDER_LINE_QUANTITY &&
-      row.availableQuantity >= row.minimumQuantity;
+      row.availableQuantity >= row.minimumQuantity &&
+      row.unitPriceMinor * BigInt(row.minimumQuantity) <= MAX_AMOUNT_MINOR;
     const group = fits ? available : unavailable;
     group.push(toOfferView(row));
   }

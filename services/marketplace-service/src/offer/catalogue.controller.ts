@@ -79,8 +79,9 @@ export class ProductController {
     summary: 'Search the catalogue',
     description:
       'Rank products before limiting by lowest unit price (PRICE_ASC by default or PRICE_DESC) ' +
-      'or shortest lead time (LEAD_TIME_ASC) among published offers whose minimum fits stock ' +
-      'and the direct order line limit. Unavailable products and offers come last. ' +
+      'or shortest lead time (LEAD_TIME_ASC) among published offers whose minimum fits stock, ' +
+      'the direct order quantity limit and the maximum order amount. ' +
+      'Unavailable products and offers come last. ' +
       'Product ties use ascending ID. Offers follow the selected sort within each availability group.',
   })
   async search(@Query(zodPipe(searchProductsQuerySchema)) query: SearchProductsQuery) {

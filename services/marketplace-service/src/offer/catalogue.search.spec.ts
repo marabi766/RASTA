@@ -1,3 +1,4 @@
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -5,10 +6,10 @@ import { CatalogueService } from './catalogue.service';
 import { searchProductsQuerySchema } from './dto';
 
 function catalogue() {
-  const groupBy = jest.fn();
+  const $queryRaw = jest.fn();
   const findMany = jest.fn();
   const tx = {
-    offer: { groupBy, fields: { minimumQuantity: 'minimumQuantity' } },
+    $queryRaw,
     product: { findMany },
   };
   const $transaction = jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx));
@@ -36,7 +37,7 @@ function catalogue() {
           }),
         ),
     );
-  return { search, groupBy, findMany, $transaction };
+  return { search, $queryRaw, findMany, $transaction };
 }
 
 describe('catalogue ranking', () => {
@@ -47,8 +48,8 @@ describe('catalogue ranking', () => {
   ])(
     'limits matching published groups by $key and restores rank after loading',
     async ({ sort, key }) => {
-      const { search, groupBy, findMany, $transaction } = catalogue();
-      groupBy.mockResolvedValue([{ productId: 'PRD_3' }, { productId: 'PRD_1' }]);
+      const { search, $queryRaw, findMany, $transaction } = catalogue();
+      $queryRaw.mockResolvedValue([{ productId: 'PRD_3' }, { productId: 'PRD_1' }]);
       const firstPrice = sort === 'PRICE_DESC' ? 9007199254740997n : 9007199254740995n;
       findMany.mockResolvedValue([
         { id: 'PRD_1', offers: [{ unitPriceMinor: 9007199254740996n, leadTimeDays: 2 }] },
@@ -59,22 +60,22 @@ describe('catalogue ranking', () => {
       expect($transaction).toHaveBeenCalledWith(expect.any(Function), {
         isolationLevel: 'RepeatableRead',
       });
-      expect(groupBy).toHaveBeenCalledTimes(1);
-      expect(groupBy).toHaveBeenCalledWith({
-        by: ['productId'],
-        where: {
-          status: 'PUBLISHED',
-          minimumQuantity: { gte: 1, lte: 1_000_000 },
-          availableQuantity: { gte: 'minimumQuantity' },
-          product: {
-            status: 'ACTIVE',
-            category: 'PARTS',
-            searchText: { contains: 'واشر', mode: 'insensitive' },
-          },
-        },
-        orderBy: [{ _min: key }, { productId: 'asc' }],
-        take: 2,
-      });
+      expect($queryRaw).toHaveBeenCalledTimes(1);
+
+      const { sql, values } = $queryRaw.mock.calls[0][0];
+      const statement = sql.replace(/\s+/g, ' ');
+      expect(statement).toContain(
+        "WHERE o.status = 'PUBLISHED' AND p.status = 'ACTIVE' AND p.category = ? AND p.search_text ILIKE ?",
+      );
+      const field = sort === 'LEAD_TIME_ASC' ? 'lead_time_days' : 'unit_price_minor';
+      const direction = sort === 'PRICE_DESC' ? 'DESC' : 'ASC';
+      expect(statement).toContain(
+        `GROUP BY o.product_id ORDER BY MIN(o.${field}) FILTER ( WHERE o.minimum_quantity BETWEEN 1 AND ? ` +
+          'AND o.available_quantity >= o.minimum_quantity ' +
+          'AND o.unit_price_minor <= CAST(? AS BIGINT) / NULLIF(o.minimum_quantity, 0) ' +
+          `) ${direction} NULLS LAST, o.product_id ASC LIMIT ?`,
+      );
+      expect(values).toEqual(['PARTS', '%واشر%', 1_000_000, MAX_AMOUNT_MINOR, 2]);
       expect(findMany).toHaveBeenCalledWith({
         where: { status: 'ACTIVE', id: { in: ['PRD_3', 'PRD_1'] } },
         include: { offers: { where: { status: 'PUBLISHED' }, orderBy: [key, { id: 'asc' }] } },
@@ -85,11 +86,17 @@ describe('catalogue ranking', () => {
   );
 
   it('fills only spare slots by ID and retains unavailable offers after exact-stock offers', async () => {
-    const { search, groupBy, findMany } = catalogue();
-    groupBy.mockResolvedValueOnce([{ productId: 'B' }]).mockResolvedValueOnce([{ productId: 'A' }]);
+    const { search, $queryRaw, findMany } = catalogue();
+    $queryRaw.mockResolvedValueOnce([{ productId: 'B' }, { productId: 'A' }]);
     const empty = { minimumQuantity: 1, availableQuantity: 0, unitPriceMinor: 1n };
     const short = { minimumQuantity: 3, availableQuantity: 2, unitPriceMinor: 2n };
     const exact = { minimumQuantity: 3, availableQuantity: 3, unitPriceMinor: 9007199254740995n };
+    const ceiling = { minimumQuantity: 1, availableQuantity: 1, unitPriceMinor: MAX_AMOUNT_MINOR };
+    const overflow = {
+      minimumQuantity: 2,
+      availableQuantity: 2,
+      unitPriceMinor: MAX_AMOUNT_MINOR / 2n + 1n,
+    };
     const overCap = {
       minimumQuantity: 1_000_001,
       availableQuantity: 1_000_001,
@@ -97,36 +104,24 @@ describe('catalogue ranking', () => {
     };
     findMany.mockResolvedValue([
       { id: 'A', offers: [empty] },
-      { id: 'B', offers: [empty, short, overCap, exact] },
+      { id: 'B', offers: [empty, short, overCap, exact, overflow, ceiling] },
     ]);
     const { items } = await search();
-    expect(groupBy).toHaveBeenNthCalledWith(2, {
-      by: ['productId'],
-      where: {
-        status: 'PUBLISHED',
-        product: {
-          status: 'ACTIVE',
-          category: 'PARTS',
-          searchText: { contains: 'واشر', mode: 'insensitive' },
-        },
-        productId: { notIn: ['B'] },
-      },
-      orderBy: { productId: 'asc' },
-      take: 1,
-    });
     expect(items.map(({ id }) => id)).toEqual(['B', 'A']);
     expect(items[0].offers?.map((o) => o.unitPriceMinor)).toEqual([
       '9007199254740995',
+      String(ceiling.unitPriceMinor),
       '1',
       '2',
       '3',
+      String(overflow.unitPriceMinor),
     ]);
     expect(items[1].offers?.[0].availableQuantity).toBe(0);
   });
 
   it('still returns comparisons when no product has sufficient stock', async () => {
-    const { search, groupBy, findMany } = catalogue();
-    groupBy.mockResolvedValueOnce([]).mockResolvedValueOnce([{ productId: 'A' }]);
+    const { search, $queryRaw, findMany } = catalogue();
+    $queryRaw.mockResolvedValueOnce([{ productId: 'A' }]);
     findMany.mockResolvedValue([
       { id: 'A', offers: [{ minimumQuantity: 2, availableQuantity: 1, unitPriceMinor: 2n }] },
     ]);
@@ -136,8 +131,8 @@ describe('catalogue ranking', () => {
   });
 
   it('skips the detail read for an empty page', async () => {
-    const { search, groupBy, findMany } = catalogue();
-    groupBy.mockResolvedValue([]);
+    const { search, $queryRaw, findMany } = catalogue();
+    $queryRaw.mockResolvedValue([]);
     await expect(search()).resolves.toEqual({ items: [] });
     expect(findMany).not.toHaveBeenCalled();
   });

@@ -1,3 +1,4 @@
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
@@ -502,6 +503,47 @@ describe('catalogue API', () => {
           }
         }
       }
+    });
+
+    it('ranks by orderable offers before LIMIT even at the BIGINT boundary', async () => {
+      const category = sku();
+      const mixed = (await createProduct(supplierOrg, { category })).body.id;
+      const single = (await createProduct(supplierOrg, { category })).body.id;
+      const unavailable = (await createProduct(supplierOrg, { category })).body.id;
+      const tooHigh = '5000000000000000000';
+      const ceiling = String(MAX_AMOUNT_MINOR);
+      for (const [id, org, unitPriceMinor, minimumQuantity, leadTimeDays] of [
+        [mixed, supplierOrg, tooHigh, 2, 0],
+        [mixed, otherSupplierOrg, ceiling, 1, 4],
+        [single, supplierOrg, '6000000000000000000', 1, 2],
+        [unavailable, supplierOrg, String(MAX_AMOUNT_MINOR / 2n + 1n), 2, 0],
+      ] as const) {
+        const response = await publish(id, org, { unitPriceMinor, minimumQuantity, leadTimeDays });
+        expect(response.status).toBe(201);
+      }
+      const comparison = [{ unitPriceMinor: ceiling }, { unitPriceMinor: tooHigh }];
+      for (const [sort, expected] of [
+        ['PRICE_ASC', [single, mixed, unavailable]],
+        ['PRICE_DESC', [mixed, single, unavailable]],
+        ['LEAD_TIME_ASC', [single, mixed, unavailable]],
+      ] as const) {
+        for (const limit of [1, 3]) {
+          const response = await request(http)
+            .get('/v1/products')
+            .query({ category, sort, limit })
+            .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+            .expect(200);
+          const items: { id: string; offers: { unitPriceMinor: string }[] }[] = response.body.items;
+          expect(items.map(({ id }) => id)).toEqual(expected.slice(0, limit));
+          if (limit === 3)
+            expect(items.find(({ id }) => id === mixed)?.offers).toMatchObject(comparison);
+        }
+      }
+      const detail = await request(http)
+        .get(`/v1/products/${mixed}/offers`)
+        .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+        .expect(200);
+      expect(detail.body.items).toMatchObject(comparison);
     });
 
     it('orders offers cheapest first by default', async () => {
