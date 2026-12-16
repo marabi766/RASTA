@@ -2,6 +2,7 @@ import { Activity, LifeBuoy, ShieldCheck } from 'lucide-react';
 import { notFound, redirect } from 'next/navigation';
 
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { Presentation } from '@/app/Presentation';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { roleLabel } from '@/lib/organization-fields';
 import { currentSession } from '@/server/current-session';
@@ -31,7 +32,7 @@ export default async function PlatformPage() {
       topBar={<TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />}
       sidebar={<PortalSidebar session={session} currentHref="/platform" />}
     >
-      <PageHeader title="مدیریت سامانه" description="سازمان‌ها، حدود دسترسی و رویدادهای ثبت‌شدهٔ رستا." />
+      <PageHeader actions={<Presentation />} title="مدیریت سامانه" description="سازمان‌ها، حدود دسترسی و رویدادهای ثبت‌شدهٔ رستا." />
       <ProvinceBoard data={province} />
       <div className="grid gap-4 lg:grid-cols-2">
         {workReportScope(session) === 'platform' && (

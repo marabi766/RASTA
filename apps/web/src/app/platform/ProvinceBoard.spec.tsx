@@ -1,5 +1,6 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 
+import { Presentation } from '@/app/Presentation';
 import { ProvinceBoard } from './ProvinceBoard';
 
 const offices = Array.from({ length: 10 }, (_, index) => ({
@@ -56,4 +57,26 @@ it('omits totals on incomplete directories and retains the management route', ()
   render(<ProvinceBoard data={null} />);
   expect(screen.getByRole('link', { name: 'همه سازمان‌ها' })).toHaveAttribute('href', '/platform/organizations');
   expect(screen.getByText('فهرست کامل سازمان‌ها در دسترس نیست.')).toBeVisible();
+});
+
+it('offers a sourced map only for the configured outline and shares the county filter', () => {
+  const view = render(<ProvinceBoard data={data} />);
+  expect(screen.queryByText('نقشه شهرستان‌ها')).toBeNull();
+  const local = offices.map((o, i) => i === 9 ? { ...o, county: 'میبد' } : o);
+  view.rerender(<ProvinceBoard data={{ ...data, offices: local, map: 'yazd' }} />);
+  click('نقشه شهرستان‌ها');
+  expect(screen.getByText(/ODbL/)).toBeInTheDocument();
+  click(/میبد تعداد/);
+  expect(screen.getByRole('button', { name: /میبد،/ })).toHaveAttribute('aria-pressed', 'true');
+  expect(screen.getAllByRole('link', { name: /اعضای/ })).toHaveLength(1);
+  click('درجه مصوب');
+  expect(screen.queryByText(/ODbL/)).toBeNull();
+});
+
+it('allows leaving presentation mode by keyboard', () => {
+  render(<Presentation />);
+  click('نمای ارائه');
+  expect(screen.getByRole('button')).toHaveAttribute('aria-pressed', 'true');
+  fireEvent.keyDown(window, { key: 'Escape' });
+  expect(screen.getByRole('button')).toHaveAttribute('aria-pressed', 'false');
 });

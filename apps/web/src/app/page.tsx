@@ -16,6 +16,7 @@ import { fetchWarehouses } from '@/server/inventory';
 import { fetchProjects } from '@/server/projects';
 import { roleLabel, userStatusLabel } from '@/lib/organization-fields';
 import { displayName, fetchCurrentUser, membershipIn } from '@/server/identity';
+import { Presentation } from '@/app/Presentation';
 import { ProvinceBoard } from '@/app/platform/ProvinceBoard';
 import { fetchProvinceSnapshot } from '@/server/province-overview';
 import { fetchOrganization } from '@/server/organizations';
@@ -135,6 +136,7 @@ export default async function HomePage() {
           <header className="flex flex-wrap items-center justify-between gap-2 text-content">
             <h1 className="flex items-center gap-2 text-xl font-bold"><LayoutGrid size={18} aria-hidden /> خانه</h1>
             {result.kind === 'USER' && <IsolatedText>{displayName(result.user)}</IsolatedText>}
+            <Presentation />
           </header>
           <ProvinceBoard data={province} compact />
         </>

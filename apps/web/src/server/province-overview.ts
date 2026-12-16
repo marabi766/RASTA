@@ -85,6 +85,7 @@ interface Office {
 }
 
 export interface ProvinceSnapshot {
+  map?: 'yazd';
   total: number;
   pending: number | null;
   offices: (Office & { pending: number | null })[];
@@ -129,6 +130,7 @@ export async function fetchProvinceSnapshot(session: WebSession): Promise<Provin
     pending++;
   }
   return {
+    ...(provinceId === 'یزد' || provinceId === 'yazd' ? { map: 'yazd' as const } : {}),
     total: rows.length,
     pending: requests ? pending : null,
     offices: offices.map(office => ({ ...office, pending: requests ? counts.get(office.id) ?? 0 : null })),

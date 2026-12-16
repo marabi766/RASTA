@@ -7,6 +7,8 @@ import { normalizePersianText, toPersianDigits, withoutBidiControls } from '@/li
 import type { ProvinceSnapshot } from '@/server/province-overview';
 import { Button, ButtonLink, controlClassName, IsolatedText, Section } from '@/ui';
 
+import { YazdMap } from './YazdMap';
+
 const PAGE_SIZE = 8;
 type Office = ProvinceSnapshot['offices'][number];
 
@@ -43,6 +45,7 @@ export function ProvinceBoard({ data, compact = false }: {
 
 function Distribution({ data, compact }: { data: ProvinceSnapshot; compact: boolean }): React.JSX.Element {
   const searchId = useId();
+  const [showMap, setShowMap] = useState(false);
   const [byGrade, setByGrade] = useState(false);
   const [group, setGroup] = useState('');
   const [onlyPending, setOnlyPending] = useState(false);
@@ -69,6 +72,11 @@ function Distribution({ data, compact }: { data: ProvinceSnapshot; compact: bool
   const current = Math.max(0, Math.min(page, pages - 1));
   const rows = filtered.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE);
 
+  function choose(key: string): void {
+    setGroup(group === key ? '' : key);
+    setPage(0);
+  }
+
   function reset(): void {
     setSearch('');
     setGroup('');
@@ -84,6 +92,11 @@ function Distribution({ data, compact }: { data: ProvinceSnapshot; compact: bool
           {' '}دهیاری در {number(counties.size)} شهرستان
         </p>
         <div className="flex flex-wrap gap-1" role="group" aria-label="دسته‌بندی نمودار">
+          {data.map === 'yazd' && !byGrade && (
+            <Button type="button" tone="secondary" aria-pressed={showMap} onClick={() => setShowMap(!showMap)}>
+              نقشه شهرستان‌ها
+            </Button>
+          )}
           {['شهرستان', 'درجه مصوب'].map((title, index) => {
             const grade = index === 1;
             return (
@@ -96,11 +109,14 @@ function Distribution({ data, compact }: { data: ProvinceSnapshot; compact: bool
           })}
         </div>
       </div>
+      {data.map === 'yazd' && showMap && !byGrade && (
+        <YazdMap counts={totals} selected={group} choose={choose} />
+      )}
       <div role="group" aria-label="فیلتر دهیاری‌ها" className="flex gap-2 overflow-x-auto p-1">
         {groups.map(([key, count]) => (
           <button type="button" key={key} aria-pressed={group === key}
             aria-label={key + '، ' + number(count) + ' دهیاری'}
-            onClick={() => { setGroup(group === key ? '' : key); setPage(0); }}
+            onClick={() => choose(key)}
             className="flex min-w-20 shrink-0 grow flex-col items-center gap-1 rounded-md border border-border px-2 py-3 text-sm text-content hover:bg-surface-sunken focus-visible:outline-2 focus-visible:outline-focus aria-pressed:border-accent aria-pressed:bg-surface-sunken">
             <span className="flex h-24 flex-col items-center justify-end gap-1 font-bold text-accent-on-surface">
               {number(count)}

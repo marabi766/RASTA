@@ -477,3 +477,7 @@
     scrollbar-width: thin;
   }
 }
+
+[data-rasta-workspace]:has([data-present][aria-pressed='true']) :is([data-workspace-topbar], nav[data-rail]) {
+  display: none;
+}
