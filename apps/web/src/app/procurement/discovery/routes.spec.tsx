@@ -5,6 +5,8 @@ import { currentSession } from '@/server/current-session';
 import type * as serverEnv from '@/server/env';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
+import type * as unresolved from '@/server/unresolved-request';
+import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import DemandPage from '../demands/[id]/page';
 import DemandsPage from '../demands/page';
@@ -13,9 +15,6 @@ import Loading from './loading';
 import DiscoveryPage from './page';
 import RfqPage from './[id]/page';
 
-function setProfile(capabilities: unknown): void {
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ capabilities });
-}
 let mockDemandRoles: string | undefined;
 jest.mock('@/server/env', () => {
   const env = jest.requireActual<typeof serverEnv>('@/server/env');
@@ -34,9 +33,7 @@ jest.mock('@/server/credential-fetch', () => {
 });
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/unresolved-request', () => ({
-  ...jest.requireActual<typeof import('@/server/unresolved-request')>(
-    '@/server/unresolved-request',
-  ),
+  ...jest.requireActual<typeof unresolved>('@/server/unresolved-request'),
   readUnresolved: jest.fn().mockResolvedValue({ kind: 'UNAVAILABLE' }),
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
@@ -102,7 +99,7 @@ beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
   mockDemandRoles = undefined;
-  setProfile({ procurement: true, rfq: true });
+  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
   session.mockResolvedValue(buyer);
 });
 afterEach(() => {
@@ -463,19 +460,22 @@ it('allows both sides for combined grants and defaults to windows', async () => 
   expect(await detail({ side: 'BUYER', ctx: pageContext(both) })).toContain('استعلام یافت نشد');
 });
 
-it.each([undefined, { procurement: false, rfq: true }])(
-  'closes window routes without procurement (%j)',
-  async (capabilities) => {
-    setProfile(capabilities);
-    await expect(list()).rejects.toThrow('not found');
-    await expect(list({ view: 'aggregations' })).rejects.toThrow('not found');
-    await expect(aggregation()).rejects.toThrow('not found');
-    expect(gateway).not.toHaveBeenCalled();
-    expect(await renderDemand(demand.productId)).not.toMatch(/AGG-1|RFQ-1|procurement\/discovery/);
-    expect(gateway).toHaveBeenCalledTimes(1);
-    expect(String(gateway.mock.calls[0]?.[0])).toContain('/v1/demand-requests/DMR-1');
-  },
-);
+const invalidProfiles = [
+  { modules: undefined },
+  { modules: ['rfq'] },
+  { modules: ['procurement', true] },
+];
+
+it.each(invalidProfiles)('closes window routes without procurement (%j)', async ({ modules }) => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules });
+  await expect(list()).rejects.toThrow('not found');
+  await expect(list({ view: 'aggregations' })).rejects.toThrow('not found');
+  await expect(aggregation()).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
+  expect(await renderDemand(demand.productId)).not.toMatch(/AGG-1|RFQ-1|procurement\/discovery/);
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(String(gateway.mock.calls[0]?.[0])).toContain('/v1/demand-requests/DMR-1');
+});
 
 it.each([
   [true, true, 'FLEET_MANAGER', 'خریدهای تجمیعی و استعلام‌ها'],
@@ -487,7 +487,10 @@ it.each([
   async (procurement, enabled, role, label) => {
     mockDemandRoles = 'FLEET_MANAGER';
     session.mockResolvedValue(member('ORG-A', role));
-    setProfile({ procurement, rfq: enabled });
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'test',
+      modules: [...(procurement ? ['procurement'] : []), ...(enabled ? ['rfq'] : [])],
+    });
     answer({ items: [], nextCursor: null });
     const html = renderToStaticMarkup(await DemandsPage({ searchParams: Promise.resolve({}) }));
     expect(html.includes('href="/procurement/discovery"')).toBe(label !== null);
@@ -501,7 +504,7 @@ describe('aggregation-only profile', () => {
   const hidden =
     /view=buyer|view=supplier|استعلام‌های سازمان|دعوت‌های تأمین‌کننده|مشاهده استعلام|صفحه استعلام|RFQ-1/;
   beforeEach(() => {
-    setProfile({ procurement: true, rfq: false });
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
   });
 
   it('does not fall back to windows for a supplier without a demand grant', async () => {
@@ -568,10 +571,10 @@ describe('aggregation-only profile', () => {
   });
 });
 
-it.each([undefined, { procurement: false, rfq: true }, { procurement: true, rfq: 'true' }])(
-  'denies RFQ reads without affirmative server capabilities (%j)',
-  async (capabilities) => {
-    setProfile(capabilities);
+it.each(invalidProfiles)(
+  'denies RFQ reads without valid server modules (%j)',
+  async ({ modules }) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules });
     await expect(detail()).rejects.toThrow('not found');
     await expect(list({ view: 'buyer', ctx: pageContext(buyer) })).rejects.toThrow('not found');
     expect(gateway).not.toHaveBeenCalled();

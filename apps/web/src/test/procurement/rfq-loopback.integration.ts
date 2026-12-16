@@ -24,12 +24,9 @@ import { GET as callback } from '@/app/auth/callback/route';
 import LoginPage from '@/app/login/page';
 import DiscoveryPage from '@/app/procurement/discovery/page';
 import RfqPage from '@/app/procurement/discovery/[id]/page';
+import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 
 let mockSessionCookie: string | undefined;
-// Each child gets only its synthetic deployment profile, never a host profile.
-const enabled = { capabilities: { procurement: true, rfq: true } };
-const disabled = { capabilities: { procurement: true, rfq: false } };
-type Profile = typeof enabled;
 let mockWebEnv: serverEnv.WebServerEnv;
 jest.mock('@/server/env', () => ({
   ...jest.requireActual<typeof serverEnv>('@/server/env'),
@@ -155,7 +152,7 @@ beforeAll(async () => {
   if (!address || typeof address === 'string') throw new Error('Issuer unavailable');
   issuer = 'http://127.0.0.1:' + address.port;
   accessToken = await signAccessToken('ORG-A');
-  gateway = await startGateway(enabled);
+  gateway = await startGateway(rfqProfile);
   baseUrl = gateway.url;
   useWebProfile(gateway);
   expect(rfqEnabled()).toBe(true);
@@ -175,8 +172,7 @@ function useWebProfile({ profileJson, url }: GatewayFixture): void {
   });
 }
 
-async function startGateway(profile: Profile): Promise<GatewayFixture> {
-  const profileJson = JSON.stringify(profile);
+async function startGateway(profileJson: string): Promise<GatewayFixture> {
   const child = fork('test/rfq-loopback.ts', [], {
     silent: true,
     cwd: resolve(process.cwd(), '../../services/procurement-service'),
@@ -588,7 +584,7 @@ describe('procurement enabled with RFQ disabled', () => {
   ];
   const writes = ['PUT', 'POST'] as const;
   beforeAll(async () => {
-    restricted = await startGateway(disabled);
+    restricted = await startGateway(procurementProfile);
     useWebProfile(restricted);
     expect(procurementEnabled()).toBe(true);
     expect(rfqEnabled()).toBe(false);
@@ -601,6 +597,7 @@ describe('procurement enabled with RFQ disabled', () => {
     checkPrivacy(restricted.responses);
     // Only the explicit HTTP probes below may reach the gateway.
     const probes = reads.length + writes.length + buyerCommands.length;
+    expect(probes).toBe(12);
     expect(restricted.responses.filter(({ hop }) => hop === 'gateway').length).toBe(probes);
     // A downstream role denial can also return 403. Count both hops independently.
     expect(restricted.arrivals).toEqual({ gateway: probes, procurement: 0 });

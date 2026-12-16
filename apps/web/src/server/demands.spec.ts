@@ -6,6 +6,7 @@ import {
   DEMAND_REFUSAL_MESSAGES,
   KEY_REUSED_MESSAGE,
 } from '@/lib/demand-commands';
+import { rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
 import { canUseDemands, provenUnwritten, submitDemand } from './demand-commands';
@@ -26,7 +27,7 @@ import type { WebSession } from './session';
  */
 
 Object.assign(process.env, {
-  RASTA_PROVINCE_PROFILE: JSON.stringify({ capabilities: { procurement: true, rfq: true } }),
+  RASTA_PROVINCE_PROFILE: rfqProfile,
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',

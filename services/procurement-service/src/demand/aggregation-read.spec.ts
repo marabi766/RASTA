@@ -48,8 +48,8 @@ const issued = Object.freeze({
   rfqId: 'RFQ_prior',
   version: 4,
 });
-const enabled = JSON.stringify({ capabilities: { procurement: true, rfq: true } });
-const disabled = JSON.stringify({ capabilities: { procurement: true, rfq: false } });
+const enabled = JSON.stringify({ provinceId: 'test', modules: ['procurement', 'rfq'] });
+const disabled = JSON.stringify({ provinceId: 'test', modules: ['procurement'] });
 const path = '/v1/aggregations';
 
 async function startReads(
@@ -101,19 +101,36 @@ it.each([
   { name: 'procurement only', profile: disabled, expected: null },
   { name: 'missing', profile: undefined, expected: null },
   { name: 'invalid JSON', profile: '{', expected: null },
+  { name: 'procurement off', profile: '{"provinceId":"test","modules":["rfq"]}', expected: null },
   {
-    name: 'procurement off',
-    profile: '{"capabilities":{"procurement":false,"rfq":true}}',
+    name: 'legacy flags',
+    profile: '{"capabilities":{"procurement":true,"rfq":true}}',
+    expected: null,
+  },
+  { name: 'missing province', profile: '{"modules":["procurement","rfq"]}', expected: null },
+  {
+    name: 'empty province',
+    profile: '{"provinceId":"","modules":["procurement","rfq"]}',
     expected: null,
   },
   {
-    name: 'string flag',
-    profile: '{"capabilities":{"procurement":true,"rfq":"true"}}',
+    name: 'string modules',
+    profile: '{"provinceId":"test","modules":"procurement,rfq"}',
+    expected: null,
+  },
+  {
+    name: 'duplicate module',
+    profile: '{"provinceId":"test","modules":["procurement","rfq","rfq"]}',
+    expected: null,
+  },
+  {
+    name: 'unknown module',
+    profile: '{"provinceId":"test","modules":["procurement","rfq","extra"]}',
     expected: null,
   },
   {
     name: 'extra flag',
-    profile: '{"capabilities":{"procurement":true,"rfq":true,"extra":true}}',
+    profile: '{"provinceId":"test","modules":["procurement","rfq"],"rfq":true}',
     expected: null,
   },
 ])(

@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
 import { fetchAggregation, fetchDemandAggregation } from './demands';
@@ -8,9 +9,7 @@ import { UnresolvedSessionOrganization } from './session-organization';
 beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-    capabilities: { procurement: true, rfq: true },
-  });
+  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
 });
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -152,9 +151,7 @@ it('rejects a bare response belonging to the other side', async () => {
 it.each([rfq.id, null])(
   'withholds issued links on both reads without a buyer grant (upstream %s)',
   async (rfqId) => {
-    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-      capabilities: { procurement: true, rfq: false },
-    });
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
     const issued = {
       ...aggregation,
       status: 'RFQ_ISSUED',
@@ -174,9 +171,7 @@ it.each([rfq.id, null])(
   },
 );
 it('rejects links on unissued windows even when RFQ is disabled', async () => {
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-    capabilities: { procurement: true, rfq: false },
-  });
+  process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
   const invalid = { ...aggregation, status: 'READY', rfqId: rfq.id };
   reply({ items: [invalid], nextCursor: null });
   expect((await fetchAggregations(session)).kind).toBe('MALFORMED');
@@ -186,7 +181,13 @@ it('rejects links on unissued windows even when RFQ is disabled', async () => {
 it.each([
   '{',
   '{}',
-  '{"capabilities":{"rfq":true}}',
+  '{"capabilities":{"procurement":true,"rfq":true}}',
+  '{"modules":["procurement","rfq"]}',
+  '{"provinceId":"","modules":["procurement","rfq"]}',
+  '{"provinceId":"test","modules":"procurement,rfq"}',
+  '{"provinceId":"test","modules":["procurement","rfq","rfq"]}',
+  '{"provinceId":"test","modules":["procurement","rfq","extra"]}',
+  '{"provinceId":"test","modules":["procurement","rfq"],"rfq":true}',
   '{"capabilities":{"procurement":true,"rfq":true,"buyer":false}}',
 ])('fails closed for an invalid profile %s', async (raw) => {
   process.env.RASTA_PROVINCE_PROFILE = raw;

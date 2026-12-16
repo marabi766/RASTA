@@ -7,6 +7,7 @@ import { Test } from '@nestjs/testing';
 import { installNestLogger, OutboxPurgeScheduler, OutboxRelay } from '@rasta/nest-common';
 import type { RequestHandler } from 'express';
 import { AppModule } from '../src/app.module';
+import type { ProcurementEnv } from '../src/config/env';
 import { AggregationWindowSweeper } from '../src/demand/aggregation-window.sweeper';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -14,7 +15,7 @@ import { RfqCloseSweeper } from '../src/rfq/rfq-close.sweeper';
 import type { SupplierStandingSource } from '../src/rfq/supplier-standing.client';
 import { useProcurementBodyParser } from '../src/shared/body-parser';
 import { DatabaseClock } from '../src/shared/clock';
-import { SUPPLIER_STANDING } from '../src/tokens';
+import { ENV, SUPPLIER_STANDING } from '../src/tokens';
 
 const now = new Date('2026-12-20T08:00:00Z');
 const buyer = 'ORG-A';
@@ -245,6 +246,10 @@ async function start(): Promise<void> {
   const procurement = (await builder.compile()).createNestApplication<NestExpressApplication>({
     logger: false,
   });
+  // A rejected profile must not masquerade as procurement-only mode.
+  const profile = procurement.get<ProcurementEnv>(ENV).RASTA_PROVINCE_PROFILE;
+  if (!profile?.modules.includes('procurement'))
+    throw new Error('Invalid procurement fixture profile');
   installNestLogger(procurement);
   procurement.use(observe('procurement'));
   useProcurementBodyParser(procurement);

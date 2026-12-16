@@ -28,7 +28,7 @@ export function toAggregationView(
   row: DemandAggregation,
   profile: ProcurementEnv['RASTA_PROVINCE_PROFILE'],
 ): AggregationView {
-  const flags = profile?.capabilities;
+  const modules = profile?.modules;
   return {
     id: row.id,
     organizationId: row.organizationId,
@@ -48,7 +48,7 @@ export function toAggregationView(
     closedAt: row.closedAt?.toISOString() ?? null,
     cancelledAt: row.cancelledAt?.toISOString() ?? null,
     cancelReason: row.cancelReason,
-    rfqId: flags?.procurement && flags.rfq ? row.rfqId : null,
+    rfqId: modules?.includes('procurement') && modules.includes('rfq') ? row.rfqId : null,
     version: row.version,
   };
 }

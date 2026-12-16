@@ -3,16 +3,24 @@ import { redirect } from 'next/navigation';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
 import { demandReplayWindowSeconds } from '@/server/demand-replay';
 import { mintWithdrawal } from '@/server/demand-withdrawal';
 import type { AggregationRecord, DemandRecord } from '@/server/demands';
 import type { WebSession } from '@/server/session';
+import { procurementProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
 import DemandPage from './page';
 import { submitDemandWithdrawal } from './withdraw-actions';
 
+jest.mock('@/server/credential-fetch', () => {
+  const actual = jest.requireActual<typeof transport>('@/server/credential-fetch');
+  const credentialFetch: typeof actual.credentialFetch = (input, init) =>
+    actual.credentialFetch(input, init, gateway);
+  return { ...actual, credentialFetch };
+});
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
@@ -23,7 +31,7 @@ jest.mock('next/navigation', () => ({
 }));
 
 Object.assign(process.env, {
-  RASTA_PROVINCE_PROFILE: JSON.stringify({ capabilities: { procurement: true, rfq: false } }),
+  RASTA_PROVINCE_PROFILE: procurementProfile,
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -82,19 +90,15 @@ const withdrawn = {
   version: demand.version + 1,
 };
 
-const originalFetch = global.fetch;
 const gateway = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>();
 beforeEach(() => {
   jest.clearAllMocks();
   gateway.mockReset();
-  global.fetch = gateway;
   jest.mocked(currentSession).mockResolvedValue(buyer);
 });
-afterEach(() => {
-  global.fetch = originalFetch;
-});
 
-function form(baseline = mintWithdrawal(buyer, demand, windowRecord)!.baseline): FormData {
+function form(baseline = mintWithdrawal(buyer, demand, windowRecord)?.baseline): FormData {
+  if (!baseline) throw new Error('Expected a withdrawal baseline');
   const data = new FormData();
   data.set(CSRF_FIELD, buyer.csrfToken);
   data.set(BASELINE_FIELD, baseline);
@@ -124,10 +128,13 @@ it('posts the rendered version twice under one key and reads fresh totals after 
           totalQuantity: 29 - stored.size * 12,
           demandCount: 2 - stored.size,
         });
-      case '/v1/demand-requests/DMD-TEST/withdraw':
-        posts.push(init!);
-        stored.add(new Headers(init?.headers).get('idempotency-key')!);
+      case '/v1/demand-requests/DMD-TEST/withdraw': {
+        const key = new Headers(init?.headers).get('idempotency-key');
+        if (!init || !key) throw new Error('Missing withdrawal request or idempotency key');
+        posts.push(init);
+        stored.add(key);
         return Response.json(withdrawn);
+      }
       default:
         throw new Error('unexpected path');
     }
@@ -207,7 +214,8 @@ it('refuses a stamp outside the idempotency window before posting', async () => 
     },
     issued,
   );
-  expect(await submitDemandWithdrawal(null, form(stamp!.baseline))).toMatchObject({
+  if (!stamp) throw new Error('Expected an expired withdrawal stamp');
+  expect(await submitDemandWithdrawal(null, form(stamp.baseline))).toMatchObject({
     kind: 'RELOAD',
   });
   expect(gateway).not.toHaveBeenCalled();

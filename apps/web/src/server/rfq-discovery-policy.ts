@@ -7,15 +7,18 @@ import type { TokenAuthority } from './realm-roles';
 // server profile contract confined here. No client input or implicit enablement.
 const profile = z
   .object({
-    capabilities: z.object({ procurement: z.boolean(), rfq: z.boolean() }).strict(),
+    provinceId: z.string().regex(/^[a-z][a-z0-9-]*$/),
+    modules: z
+      .array(z.enum(['procurement', 'rfq']))
+      .refine((modules) => new Set(modules).size === modules.length),
   })
   .strict();
 
-function discoveryProfile(): z.infer<typeof profile>['capabilities'] | undefined {
+function discoveryProfile(): z.infer<typeof profile>['modules'] | undefined {
   const raw = process.env.RASTA_PROVINCE_PROFILE;
   if (!raw) return undefined;
   try {
-    return profile.safeParse(JSON.parse(raw)).data?.capabilities;
+    return profile.safeParse(JSON.parse(raw)).data?.modules;
   } catch {
     return undefined;
   }
@@ -45,10 +48,9 @@ function splitRoles(value: string): string[] {
 }
 
 function discoveryPolicy(): { procurement: boolean; rfq: z.infer<typeof rfqGrants> | undefined } {
-  const flags = discoveryProfile();
-  if (!flags?.procurement || !flags.rfq) {
-    return { procurement: flags?.procurement === true, rfq: undefined };
-  }
+  const modules = discoveryProfile();
+  const procurement = modules?.includes('procurement') === true;
+  if (!procurement || !modules?.includes('rfq')) return { procurement, rfq: undefined };
   const rfq = rfqGrants.safeParse({
     issuers: splitRoles(process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES ?? 'ORGANIZATION_ADMIN'),
     suppliers: splitRoles(process.env.WEB_PROCUREMENT_SUPPLIER_ROLES ?? 'SUPPLIER'),

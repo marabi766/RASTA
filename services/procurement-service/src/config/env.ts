@@ -151,7 +151,10 @@ function roleList(name: string, options: { min: number }) {
 // withholds links even for windows issued before the profile changed.
 const provinceProfile = z
   .object({
-    capabilities: z.object({ procurement: z.boolean(), rfq: z.boolean() }).strict(),
+    provinceId: z.string().regex(/^[a-z][a-z0-9-]*$/),
+    modules: z
+      .array(z.enum(['procurement', 'rfq']))
+      .refine((modules) => new Set(modules).size === modules.length),
   })
   .strict();
 

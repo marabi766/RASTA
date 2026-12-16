@@ -6,13 +6,11 @@ import type * as serverEnv from '@/server/env';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
+import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { submitRfqClose } from './close-actions';
 import RfqPage from './page';
 
-function setProfile(capabilities: unknown): void {
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ capabilities });
-}
 let mockDemandRoles: string | undefined;
 jest.mock('@/server/env', () => {
   const env = jest.requireActual<typeof serverEnv>('@/server/env');
@@ -96,7 +94,7 @@ beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
   mockDemandRoles = undefined;
-  setProfile({ procurement: true, rfq: true });
+  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
   session.mockResolvedValue(buyer);
 });
 afterEach(() => {
@@ -276,9 +274,9 @@ it.each([
 it('refuses disabled discovery, an expired form and a missing session before dispatch', async () => {
   jest.useFakeTimers({ now: Date.now() });
   const form = await closeForm();
-  setProfile({ procurement: true, rfq: false });
+  process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
   expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
-  setProfile({ procurement: true, rfq: true });
+  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
   jest.setSystemTime(Date.now() + 365 * 24 * 60 * 60 * 1000);
   expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
   session.mockResolvedValue(null);
