@@ -17,14 +17,16 @@ import { NO_ORGANIZATION_PATH } from '@/server/tenant-gate';
 import { Alert, AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
 
 import { markNotificationRead } from './actions';
-import { Agenda, type AgendaItem } from './Agenda';
+import { Agenda, type AgendaItem, type JalaliDay } from './Agenda';
 
 export async function Center({
   calendar,
+  initialDate,
   unreadOnly = false,
   failed = false,
 }: {
   calendar: boolean;
+  initialDate?: JalaliDay;
   unreadOnly?: boolean;
   failed?: boolean;
 }): Promise<React.JSX.Element> {
@@ -131,10 +133,12 @@ export async function Center({
       )}
       {inbox || registrations ? (
         <Agenda
-          key={unreadOnly ? 'unread' : 'all'}
+          key={JSON.stringify([unreadOnly, initialDate])}
           items={items}
           personal={personal}
           calendar={calendar}
+          initialDate={initialDate}
+          unreadOnly={unreadOnly}
           today={currentJalaliDate()}
         />
       ) : (

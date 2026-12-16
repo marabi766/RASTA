@@ -9,7 +9,7 @@ import {
   jalaliDaysInMonth,
   JALALI_MONTHS,
 } from '@/lib/format/jalali-input';
-import { Button, IsolatedText, Section } from '@/ui';
+import { Button, ButtonLink, IsolatedText, Section } from '@/ui';
 
 export interface AgendaItem {
   key: string;
@@ -23,7 +23,7 @@ export interface AgendaItem {
   action?: React.ReactNode;
 }
 
-type JalaliDay = [number, number, number];
+export type JalaliDay = [number, number, number];
 const WEEK = ['ش', 'ی', 'د', 'س', 'چ', 'پ', 'ج'];
 const PAGE_SIZE = 12;
 const fa = (n: number): string => toPersianDigits(String(n));
@@ -39,27 +39,32 @@ export function Agenda({
   personal,
   calendar,
   today,
+  initialDate,
+  unreadOnly = false,
 }: {
   items: AgendaItem[];
   personal: boolean;
   calendar: boolean;
   today: JalaliDay;
+  initialDate?: JalaliDay;
+  unreadOnly?: boolean;
 }): React.JSX.Element {
-  const [[year, month, day], setDate] = useState<JalaliDay>([today[0], today[1], 0]);
-  const [calendarUnread, setCalendarUnread] = useState(false);
+  const [[year, month, day], setDate] = useState<JalaliDay>(initialDate ?? [today[0], today[1], 0]);
   const [limit, setLimit] = useState(PAGE_SIZE);
-  const filtered = calendar && calendarUnread ? items.filter((item) => item.unread) : items;
   const counts = new Map<string, number>();
-  for (const { date, count = 1 } of filtered) counts.set(date, (counts.get(date) ?? 0) + count);
+  for (const { date, count = 1 } of items) counts.set(date, (counts.get(date) ?? 0) + count);
   const previous: JalaliDay = month === 1 ? [year - 1, 12, 0] : [year, month - 1, 0];
   const next: JalaliDay = month === 12 ? [year + 1, 1, 0] : [year, month + 1, 0];
   const monthLabel = JALALI_MONTHS[month - 1] + ' ' + fa(year);
   const selected = displayJalaliInput(year, month, day || 1);
   const visible = calendar
-    ? filtered.filter((item) =>
+    ? items.filter((item) =>
         day ? item.date === selected : item.date.startsWith(selected.slice(0, -2)),
       )
-    : filtered;
+    : items;
+  const date = (day ? [year, month, day] : [year, month])
+    .map((part, index) => String(part).padStart(index === 0 ? 4 : 2, '0'))
+    .join('-');
 
   function select(value: JalaliDay): void {
     setDate(value);
@@ -150,17 +155,12 @@ export function Agenda({
             {fa(visible.reduce((sum, item) => sum + (item.count ?? 1), 0))} مورد
           </span>
           {personal && calendar && (
-            <Button
-              type="button"
-              tone={calendarUnread ? 'primary' : 'secondary'}
-              aria-pressed={calendarUnread}
-              onClick={() => {
-                setCalendarUnread(!calendarUnread);
-                setLimit(PAGE_SIZE);
-              }}
+            <ButtonLink
+              tone="secondary"
+              href={'/calendar?date=' + date + (unreadOnly ? '' : '&state=UNREAD')}
             >
-              فقط خوانده‌نشده‌ها
-            </Button>
+              {unreadOnly ? 'همهٔ اعلان‌ها' : 'فقط خوانده‌نشده‌ها'}
+            </ButtonLink>
           )}
         </div>
         {!visible.length && <p className="text-content-muted">موردی برای نمایش وجود ندارد.</p>}

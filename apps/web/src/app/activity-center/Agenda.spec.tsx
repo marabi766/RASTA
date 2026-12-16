@@ -12,7 +12,7 @@ function click(name: string): void {
   fireEvent.click(screen.getByRole('button', { name }));
 }
 
-it('aligns Nowruz to Wednesday in a Saturday-first calendar and filters messages by day and state', () => {
+it('aligns Nowruz to Wednesday and carries the whole month into the unread query', () => {
   render(<Agenda items={items} personal calendar today={[1403, 1, 1]} />);
   const label = '۱ فروردین ۱۴۰۳، ۱ مورد';
   const first = screen.getByRole('button', { name: label });
@@ -23,10 +23,40 @@ it('aligns Nowruz to Wednesday in a Saturday-first calendar and filters messages
   expect(screen.queryByText('دوم')).toBeNull();
   click('کل ماه');
   expect(screen.getByText('دوم')).toBeTruthy();
-  click('فقط خوانده‌نشده‌ها');
-  expect(screen.queryByText('دوم')).toBeNull();
-  expect(screen.getByRole('button', { name: '۲ فروردین ۱۴۰۳، ۰ مورد' })).toBeTruthy();
-  expect(screen.getByText('نخست')).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'فقط خوانده‌نشده‌ها' })).toHaveAttribute(
+    'href',
+    '/calendar?date=1403-01&state=UNREAD',
+  );
+});
+
+it('uses the returned unread page for counts and articles and keeps the selected day on clear', () => {
+  const { unmount } = render(<Agenda items={items} personal calendar today={[1403, 1, 1]} />);
+  click('ماه قبل');
+  click('۲۹ اسفند ۱۴۰۲، ۱ مورد');
+  expect(screen.getByRole('link', { name: 'فقط خوانده‌نشده‌ها' })).toHaveAttribute(
+    'href',
+    '/calendar?date=1402-12-29&state=UNREAD',
+  );
+  unmount();
+
+  const older = { ...items[0]!, date: '۱۴۰۲/۱۲/۲۹' };
+  render(
+    <Agenda
+      items={[older]}
+      personal
+      calendar
+      today={[1403, 1, 1]}
+      initialDate={[1402, 12, 29]}
+      unreadOnly
+    />,
+  );
+  expect(screen.getByRole('button', { name: '۲۹ اسفند ۱۴۰۲، ۱ مورد', pressed: true })).toBeTruthy();
+  expect(screen.getByText(older.title)).toBeInTheDocument();
+  expect(screen.queryByText('سال قبل')).toBeNull();
+  expect(screen.getByRole('link', { name: 'همهٔ اعلان‌ها' })).toHaveAttribute(
+    'href',
+    '/calendar?date=1402-12-29',
+  );
 });
 
 it('crosses the year boundary, respects Esfand length and returns to today', () => {

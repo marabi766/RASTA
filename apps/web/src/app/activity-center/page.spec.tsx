@@ -1,8 +1,10 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 
+import CalendarPage from '@/app/calendar/page';
 import { currentSession } from '@/server/current-session';
 import { callGateway } from '@/server/gateway';
 import { personalInbox } from '@/server/notifications';
+import { registrationAgenda } from '@/server/province-overview';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { actingAccessToken } from '@/test/session-token';
@@ -13,6 +15,12 @@ import ActivityPage from './page';
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/notifications', () => {
+  const actual =
+    jest.requireActual<typeof import('@/server/notifications')>('@/server/notifications');
+  return { ...actual, personalInbox: jest.fn(actual.personalInbox) };
+});
+jest.mock('@/server/province-overview', () => ({ registrationAgenda: jest.fn() }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'https://gateway.test',
@@ -75,6 +83,18 @@ function linkedState(name: string): string | undefined {
   return url.searchParams.get('state') ?? undefined;
 }
 
+async function calendarPage(params: Record<string, string | string[]>): Promise<React.JSX.Element> {
+  const page = await CalendarPage({ searchParams: Promise.resolve(params) });
+  expect(page.type).toBe(Center);
+  return Center(page.props);
+}
+
+function calendarQuery(name: string): Record<string, string> {
+  const url = new URL(screen.getByRole<HTMLAnchorElement>('link', { name }).href);
+  expect(url.pathname).toBe('/calendar');
+  return Object.fromEntries(url.searchParams);
+}
+
 beforeEach(() => {
   current.mockResolvedValue(session);
   gateway.mockImplementation(async ({ path }) => {
@@ -111,6 +131,66 @@ it('finds an unread message behind 100 newer read messages and restores the inbo
   for (const [request] of gateway.mock.calls) {
     expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG-TEST-B');
   }
+});
+
+it('counts and lists an unread message behind 100 newer reads on the selected Jalali day', async () => {
+  const view = render(await calendarPage({ date: '1403-01' }));
+  expect(screen.getByText('اعلان تازه 0')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: '۱ فروردین ۱۴۰۳، ۰ مورد' }));
+  expect(screen.queryByRole('article')).toBeNull();
+
+  view.rerender(await calendarPage(calendarQuery('فقط خوانده‌نشده‌ها')));
+  expect(
+    screen.getByRole('button', { name: '۱ فروردین ۱۴۰۳، ۱ مورد', pressed: true }),
+  ).toBeVisible();
+  expect(screen.getByRole('button', { name: '۲ فروردین ۱۴۰۳، ۰ مورد' })).toBeVisible();
+  expect(screen.getByRole('article')).toHaveTextContent(unread.title);
+  expect(screen.queryByRole('button', { name: /علامت‌گذاری/ })).toBeNull();
+
+  view.rerender(await calendarPage(calendarQuery('همهٔ اعلان‌ها')));
+  expect(
+    screen.getByRole('button', { name: '۱ فروردین ۱۴۰۳، ۰ مورد', pressed: true }),
+  ).toBeVisible();
+  expect(screen.queryByRole('article')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: '۲ فروردین ۱۴۰۳، ۱۰۰ مورد' }));
+  expect(screen.getByText('اعلان تازه 0')).toBeInTheDocument();
+  expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+    '/v1/notifications?limit=100',
+    '/v1/notifications?limit=100&state=UNREAD',
+    '/v1/notifications?limit=100',
+  ]);
+  for (const [request] of gateway.mock.calls) {
+    expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG-TEST-B');
+  }
+});
+
+it('keeps a platform-only calendar on registrations even with an unread query', async () => {
+  const admin = {
+    ...session,
+    organizationId: null,
+    accessToken: actingAccessToken(null, [], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+  };
+  current.mockResolvedValueOnce(admin);
+  jest
+    .mocked(registrationAgenda)
+    .mockResolvedValueOnce([{ county: 'نمونه', date: '۱۴۰۳/۰۱/۰۱', count: 2 }]);
+  render(await calendarPage({ state: 'UNREAD', date: '1403-01-01' }));
+  expect(registrationAgenda).toHaveBeenCalledWith(admin);
+  expect(screen.getByRole('article')).toHaveTextContent('شهرستان نمونه');
+  expect(screen.queryByRole('link', { name: /همهٔ اعلان‌ها|فقط خوانده‌نشده‌ها/ })).toBeNull();
+  expect(personalInbox).not.toHaveBeenCalled();
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('ignores repeated calendar filters and invalid Jalali dates', async () => {
+  const page = await CalendarPage({
+    searchParams: Promise.resolve({ state: ['UNREAD', 'READ'], date: '1402-12-30' }),
+  });
+  expect(page.props.initialDate).toBeUndefined();
+  await Center(page.props);
+  expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+    '/v1/notifications?limit=100',
+  ]);
 });
 
 it('does not request unread notifications without a tenant', async () => {
