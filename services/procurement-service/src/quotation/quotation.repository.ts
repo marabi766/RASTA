@@ -251,14 +251,18 @@ export class QuotationRepository {
     await runUnscoped(CHAIN, () => tx.quotationReceipt.create({ data: input }));
   }
 
-  /** The receipt issued for one revision of the supplier's own quotation, or null. */
+  /** Confirm only a link matching the sealed revision, as in receiptSnapshot. */
   async receiptOf(tx: ExtendedPrismaClient, quotation: Quotation): Promise<string | null> {
     const link = await runUnscoped(OWN_QUOTATION, () =>
       tx.quotationReceipt.findFirst({
         where: {
           organizationId: quotation.organizationId,
+          rfqId: quotation.rfqId,
           quotationId: quotation.id,
           revision: quotation.revision,
+          ciphertextSha256: quotation.ciphertextSha256,
+          contentCommitment: quotation.contentCommitment,
+          receivedAt: quotation.receivedAt,
         },
         select: { receipt: true },
       }),

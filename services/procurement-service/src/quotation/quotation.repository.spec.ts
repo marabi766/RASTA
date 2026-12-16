@@ -1,0 +1,140 @@
+import { isDeepStrictEqual } from 'node:util';
+import { runWithContext } from '@rasta/nest-common';
+import { ProcurementAccess } from '../access/access';
+import type { ProcurementEnv } from '../config/env';
+import type { Quotation } from '../generated/prisma';
+import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { QuotationRepository } from './quotation.repository';
+import { QuotationService } from './quotation.service';
+
+const submittedAt = new Date('2031-01-10T07:00:00.000Z');
+const receivedAt = new Date('2031-01-10T07:30:00.000Z');
+const withdrawnAt = new Date('2031-01-10T07:45:00.000Z');
+const revised: Quotation = {
+  id: 'QOT_SAMPLE',
+  organizationId: 'ORG_BUYER',
+  supplierOrganizationId: 'ORG_INVITED',
+  rfqId: 'RFQ_SAMPLE',
+  status: 'SUBMITTED',
+  revision: 2,
+  sealVersion: 1,
+  keyId: 'sample-key',
+  nonce: new Uint8Array(),
+  ciphertext: new Uint8Array(),
+  tag: new Uint8Array(),
+  wrappedContentKey: new Uint8Array(),
+  ciphertextSha256: 'a'.repeat(64),
+  contentCommitment: 'b'.repeat(64),
+  submittedAt,
+  submittedBy: 'USR_SAMPLE',
+  receivedAt,
+  withdrawnAt: null,
+  updatedAt: receivedAt,
+  updatedBy: 'USR_SAMPLE',
+};
+const withdrawn = { ...revised, status: 'WITHDRAWN', withdrawnAt, updatedAt: withdrawnAt };
+
+function linkFor(quotation: Quotation) {
+  return {
+    organizationId: quotation.organizationId,
+    rfqId: quotation.rfqId,
+    quotationId: quotation.id,
+    revision: quotation.revision,
+    ciphertextSha256: quotation.ciphertextSha256,
+    contentCommitment: quotation.contentCommitment,
+    receivedAt: new Date(quotation.receivedAt),
+    receipt: 'c'.repeat(64),
+  };
+}
+
+// Apply only the equalities actually sent to Prisma. An omitted predicate lets a bad link through.
+function receiptStore(link: ReturnType<typeof linkFor>) {
+  const findFirst = jest.fn(({ where }: { where: Record<string, unknown> }) => {
+    const matches = Object.entries(where).every(([field, value]) =>
+      isDeepStrictEqual(link[field as keyof typeof link], value),
+    );
+    return Promise.resolve(matches ? { receipt: link.receipt } : null);
+  });
+  return { findFirst };
+}
+
+const mismatches = [
+  { organizationId: 'ORG_OTHER' },
+  { quotationId: 'QOT_OTHER' },
+  { revision: 1 },
+  { rfqId: 'RFQ_OTHER' },
+  { ciphertextSha256: 'd'.repeat(64) },
+  { contentCommitment: 'e'.repeat(64) },
+  { receivedAt: new Date('2031-01-10T07:30:00.001Z') },
+];
+
+describe('QuotationRepository.receiptOf', () => {
+  it.each(mismatches)('returns null for a link differing only in %o', async (difference) => {
+    const quotationReceipt = receiptStore({ ...linkFor(revised), ...difference });
+    const tx = { quotationReceipt } as unknown as ExtendedPrismaClient;
+    await expect(new QuotationRepository().receiptOf(tx, revised)).resolves.toBeNull();
+  });
+
+  it.each([
+    ['submission', { ...revised, revision: 1, receivedAt: submittedAt }],
+    ['revision', revised],
+    ['withdrawal', withdrawn],
+  ] as const)('returns only the matching receipt after %s', async (_, quotation) => {
+    const link = linkFor(quotation);
+    const quotationReceipt = receiptStore(link);
+    const tx = { quotationReceipt } as unknown as ExtendedPrismaClient;
+    await expect(new QuotationRepository().receiptOf(tx, quotation)).resolves.toBe(link.receipt);
+    expect(quotationReceipt.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ select: { receipt: true } }),
+    );
+  });
+
+  it.each(mismatches)('aborts withdrawal confirmation on %o', async (difference) => {
+    const rfq = {
+      id: revised.rfqId,
+      organizationId: revised.organizationId,
+      status: 'PUBLISHED',
+      quotationClosingAt: new Date('2031-01-10T08:00:00.000Z'),
+    };
+    const tx = {
+      $queryRaw: jest.fn().mockResolvedValueOnce([rfq]).mockResolvedValueOnce([]),
+      quotation: {
+        findFirst: jest.fn().mockResolvedValueOnce(revised).mockResolvedValueOnce(withdrawn),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      quotationReceipt: receiptStore({ ...linkFor(revised), ...difference }),
+    };
+    const service = new QuotationService(
+      ...([
+        { transaction: (work: (t: object) => Promise<unknown>) => work(tx) },
+        new QuotationRepository(),
+        { invitedRecord: async () => ({ rfq }) },
+        new ProcurementAccess({ PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'] } as ProcurementEnv),
+        { enqueue: jest.fn() },
+        { now: () => withdrawnAt },
+        {},
+        {},
+        {},
+      ] as unknown as ConstructorParameters<typeof QuotationService>),
+    );
+    const fence = { hold: jest.fn(), complete: jest.fn() };
+    const command = runWithContext(
+      {
+        requestId: 'req-sample',
+        correlationId: 'corr-sample',
+        authType: 'USER',
+        roles: ['SUPPLIER'],
+        startedAt: 0,
+        organizationId: revised.supplierOrganizationId,
+        organizationIds: [revised.supplierOrganizationId],
+        userId: revised.submittedBy,
+        platformUserId: true,
+      },
+      () => service.withdraw(rfq.id, { expectedRevision: revised.revision }, fence),
+    );
+    await expect(command).rejects.toThrow(
+      `quotation ${revised.id} has no receipt for its revision`,
+    );
+    expect(fence.complete).not.toHaveBeenCalled();
+  });
+});
