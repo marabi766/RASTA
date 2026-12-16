@@ -1,3 +1,5 @@
+import { organizationIdSchema } from '@rasta/contracts';
+
 /**
  * Keeps a session that acts for no organization away from every tenant-bound
  * route, before the route runs (task 118, audit F2 addendum B).
@@ -59,6 +61,10 @@ export function tenantGate(request: {
   if (!isTenantBoundPath(request.pathname)) return 'PASS';
   const isPageRead = request.method === 'GET' || request.method === 'HEAD';
   // These pages enforce their own role checks and only perform scoped or platform reads.
+  if (request.method === 'GET') {
+    const directory = /^\/platform\/organizations\/([^/]+)\/members$/.exec(request.pathname);
+    if (directory && organizationIdSchema.safeParse(directory[1]).success) return 'PASS';
+  }
   if (isPageRead && PLATFORM_PAGE_READS.has(request.pathname)) return 'PASS';
   return isPageRead ? 'REDIRECT' : 'HIDE';
 }

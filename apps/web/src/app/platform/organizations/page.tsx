@@ -1,4 +1,4 @@
-import { ArrowLeft, Building2, GitBranch, Search } from 'lucide-react';
+import { ArrowLeft, Building2, GitBranch, Search, Users } from 'lucide-react';
 import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
 
@@ -15,6 +15,7 @@ import {
   ORGANIZATION_TYPE_LABELS,
   PENDING_MEMBERSHIPS_PATH,
   PLATFORM_ORGANIZATIONS_PATH,
+  organizationDirectoryHref,
   platformOrganizationsHref,
   readPlatformOrganizationFilters,
   type PlatformOrganization,
@@ -149,6 +150,14 @@ function OrganizationCard({
         </div>
       </dl>
       <div className="mt-auto flex flex-wrap gap-x-3 gap-y-1">
+        <Link
+          href={organizationDirectoryHref(context, organization.id, filters)}
+          prefetch={false}
+          className="inline-flex min-h-11 items-center gap-2 rounded text-sm font-bold text-accent-on-surface"
+        >
+          <Users aria-hidden="true" size={16} />
+          اعضا و متقاضیان<span className="sr-only"> {organization.name}</span>
+        </Link>
         <Link href={detailLink} className="inline-flex min-h-11 items-center gap-2 rounded text-sm font-bold text-accent-on-surface">
           <GitBranch size={16} aria-hidden="true" />
           مسیر سازمان

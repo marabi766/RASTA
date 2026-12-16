@@ -478,7 +478,15 @@ describe('a session that acts for no organization never reaches a tenant-bound r
     renew.mockResolvedValue({ kind: 'VALID' });
   });
 
-  it.each(['/wallet', '/drivers', '/transactions/TXN_1', '/some-new-page'])(
+  it.each([
+    '/wallet',
+    '/drivers',
+    '/transactions/TXN_1',
+    '/some-new-page',
+    '/platform/organizations/ORG-TEST-B/members/edit',
+    '/platform/organizations/ORG-TEST-B/finance',
+    '/platform/organizations/not-an-org/members',
+  ])(
     'a page request for %s is sent to the page that says why — nothing is drawn',
     async (path) => {
       const response = await middleware(request(path));
@@ -489,7 +497,7 @@ describe('a session that acts for no organization never reaches a tenant-bound r
     },
   );
 
-  it.each(['/wallet', '/organizations'])(
+  it.each(['/wallet', '/organizations', '/platform/organizations/ORG-TEST-B/members'])(
     'an action POST to %s answers NO_ORGANIZATION',
     async (path) => {
       const response = await middleware(request(path, 'POST'));
@@ -506,6 +514,7 @@ describe('a session that acts for no organization never reaches a tenant-bound r
     '/',
     '/login',
     '/account/no-organization',
+    '/platform/organizations/ORG-TEST-B/members',
     '/account/recovery',
     '/auth/logout',
     '/organizations',

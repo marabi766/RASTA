@@ -12,12 +12,14 @@ import { actingAccessToken } from '@/test/session-token';
 
 import {
   canReadPlatformOrganizations,
+  fetchOrganizationDirectory,
   fetchPendingMemberships,
   fetchPlatformOrganization,
   fetchPlatformOrganizations,
   platformOrganizationsHref,
   readPlatformOrganizationFilters,
 } from '@/server/platform-organizations';
+import OrganizationMembersPage from './[id]/members/page';
 import PlatformOrganizationsPage from './page';
 import PendingMembershipsPage from './pending/page';
 
@@ -99,6 +101,13 @@ it('keeps the active context on the GET form, pagination, hierarchy and detail l
   expect(gateway.mock.calls[1]![0].path).toBe('/v1/organizations/' + firstId);
   expect(screen.getByText('org_test_a')).toBeInTheDocument();
 
+  const members = linkUrl(/اعضا و متقاضیان/);
+  expect(members.pathname).toBe('/platform/organizations/' + firstId + '/members');
+  expect(Object.fromEntries(members.searchParams)).toEqual({
+    ...listQuery,
+    organization: firstId,
+    ...tag,
+  });
   expect(linkUrl(/درخواست‌های عضویت/).pathname).toBe('/platform/organizations/pending');
   const form = screen.getByRole('searchbox').closest('form')!;
   expect(form.method).toBe('get');
@@ -414,5 +423,135 @@ describe('pending membership directory', () => {
     reply(row(secondId));
     reply(row(secondId));
     await expect(fetchPendingMemberships(admin, {})).resolves.toEqual({ kind: 'UNAVAILABLE' });
+  });
+});
+
+describe('selected organization directory', () => {
+  const active = session(secondId, true);
+  const tag = { [CONTEXT_PARAM]: pageContext(active) };
+  const path = '/v1/users/organization-directory/' + firstId;
+  const applicant = { name: 'مینا پارسا', roles: ['DRIVER'] };
+  const data = {
+    organizationId: firstId,
+    members: [{ name: 'علی نوری', roles: ['OPERATOR'] }],
+    pending: [applicant],
+    membersAfter: 'M_40',
+    pendingAfter: 'P_40',
+  };
+
+  function directory(
+    viewer: WebSession | null,
+    query: Record<string, string | string[]> = {},
+    id: string = firstId,
+  ): Promise<React.JSX.Element> {
+    jest.mocked(currentSession).mockResolvedValueOnce(viewer);
+    return OrganizationMembersPage({
+      params: Promise.resolve({ id }),
+      searchParams: Promise.resolve(query),
+    });
+  }
+
+  function reply(payload: unknown): void {
+    gateway
+      .mockResolvedValueOnce({ correlationId: 'selected', data: row() })
+      .mockResolvedValueOnce({ correlationId: 'directory', data: payload });
+  }
+
+  it('only exempts the exact GET path for an unassigned session', () => {
+    const target = {
+      pathname: '/platform/organizations/' + firstId + '/members',
+      organization: null,
+    };
+    expect(tenantGate({ ...target, method: 'GET' })).toBe('PASS');
+    expect(tenantGate({ ...target, method: 'HEAD' })).toBe('REDIRECT');
+    expect(tenantGate({ ...target, method: 'POST' })).toBe('HIDE');
+  });
+
+  it('rejects unauthorized users, invalid organizations and repeated cursors before reads', async () => {
+    const local = session(firstId, false);
+    await expect(directory(null)).rejects.toThrow('NEXT_REDIRECT');
+    await expect(directory(local)).rejects.toThrow('NEXT_HTTP_ERROR_FALLBACK;404');
+    await expect(fetchOrganizationDirectory(local, firstId, {})).resolves.toEqual({
+      kind: 'FORBIDDEN',
+    });
+    await expect(directory(active, {}, 'invalid')).rejects.toThrow('NEXT_HTTP_ERROR_FALLBACK;404');
+    await expect(directory(active, { ...tag, membersAfter: ['a', 'b'] })).rejects.toThrow(
+      'NEXT_HTTP_ERROR_FALLBACK;404',
+    );
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('reads the selected organization with the pinned credential and pages lists independently', async () => {
+    reply(data);
+    const query = { ...tag, ...listQuery, membersAfter: 'M_1', pendingAfter: 'P_1' };
+    render(await directory(active, query));
+    expect(gateway.mock.calls.map(([call]) => call.path)).toEqual([
+      '/v1/organizations/' + firstId,
+      path + '?membersAfter=M_1&pendingAfter=P_1',
+    ]);
+    for (const [call] of gateway.mock.calls) {
+      expect(credentialHeaders(call.credential)['x-organization-id']).toBe(secondId);
+    }
+    expect(screen.getByText('علی نوری')).toBeInTheDocument();
+    expect(screen.getByText('اپراتور')).toBeInTheDocument();
+    expect(screen.getByText(applicant.name)).toBeInTheDocument();
+    expect(screen.getByText('راننده')).toBeInTheDocument();
+    expect(Object.fromEntries(linkUrl(/صفحهٔ بعد اعضای فعال/).searchParams)).toEqual({
+      ...query,
+      membersAfter: 'M_40',
+    });
+    expect(Object.fromEntries(linkUrl(/صفحهٔ بعد در انتظار/).searchParams)).toEqual({
+      ...query,
+      pendingAfter: 'P_40',
+    });
+    expect(Object.fromEntries(linkUrl(/ابتدای فهرست اعضای فعال/).searchParams)).toEqual({
+      ...tag,
+      ...listQuery,
+      pendingAfter: 'P_1',
+    });
+    expect(Object.fromEntries(linkUrl(/بازگشت به مدیریت سازمان‌ها/).searchParams)).toEqual({
+      ...tag,
+      ...listQuery,
+    });
+  });
+
+  it('discards stale cursors for an unassigned admin and sends no tenant header', async () => {
+    reply({ ...data, members: [], pending: [], membersAfter: null, pendingAfter: null });
+    render(
+      await directory(session(null, true), { ...tag, pendingAfter: 'P_1', membersAfter: 'M_2' }),
+    );
+    expect(gateway.mock.calls[1]?.[0].path).toBe(path);
+    for (const [call] of gateway.mock.calls) {
+      expect(credentialHeaders(call.credential)).not.toHaveProperty('x-organization-id');
+    }
+    expect(screen.getAllByText('این صفحه خالی است')).toHaveLength(2);
+    expect(screen.queryByRole('link', { name: /صفحهٔ بعد/ })).toBeNull();
+  });
+
+  it('stops before reading people if organization detail names a different organization', async () => {
+    gateway.mockResolvedValueOnce({ correlationId: 'wrong', data: row(secondId) });
+    render(await directory(active));
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/فهرست اعضا در دسترس نیست/)).toBeInTheDocument();
+  });
+
+  it('rejects a response that would repeat the current page', async () => {
+    reply(data);
+    render(await directory(active, { ...tag, membersAfter: data.membersAfter }));
+    expect(screen.getByText(/فهرست اعضا در دسترس نیست/)).toBeInTheDocument();
+    expect(screen.queryByText(applicant.name)).toBeNull();
+  });
+
+  it.each([
+    { ...data, organizationId: secondId },
+    { ...data, members: [{ ...applicant, name: '۰۹۰۰۰۰۰۰۰۰۰' }] },
+    { ...data, pending: [{ ...applicant, email: 'private@example.test' }] },
+    { ...data, pending: [{ ...applicant, name: 'private@example.test' }] },
+    { ...data, members: [{ ...applicant, roles: ['private'] }] },
+  ])('hides the entire directory on a scope or privacy violation %#', async (payload) => {
+    reply(payload);
+    render(await directory(active));
+    expect(screen.getByText(/فهرست اعضا در دسترس نیست/)).toBeInTheDocument();
+    expect(screen.queryByText(/مینا پارسا|علی نوری|private/)).toBeNull();
   });
 });

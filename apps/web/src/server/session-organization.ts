@@ -1,5 +1,6 @@
 import { organizationIdSchema } from '@rasta/contracts';
 
+import { DIRECTORY_PREFIX, isDirectoryRead } from './organization-directory-query';
 import { isPendingSearch, REGISTRATION_REQUESTS } from './pending-registration-query';
 import {
   globalRealmRoles,
@@ -264,7 +265,9 @@ export function credentialAllowsRequest(
 ): boolean {
   const scope = minted.get(credential);
   if (scope === 'tenant') {
-    if (pathname === REGISTRATION_REQUESTS) return false;
+    if (pathname === REGISTRATION_REQUESTS || pathname.toLowerCase().startsWith(DIRECTORY_PREFIX)) {
+      return false;
+    }
     return (
       pathname !== AUDIT_EVENTS || (method === 'GET' && workReportScope(credential) === 'tenant')
     );
@@ -281,6 +284,7 @@ export function credentialAllowsRequest(
     return false;
   }
 
+  if (pathname.startsWith(DIRECTORY_PREFIX)) return isDirectoryRead(pathname, search);
   if (pathname === REGISTRATION_REQUESTS) return isPendingSearch(search);
   if (pathname === AUDIT_EVENTS) return workReportScope(credential) === 'platform';
   if (pathname === ORGANIZATIONS) return true;

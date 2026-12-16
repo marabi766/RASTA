@@ -20,7 +20,12 @@ import {
   neverSent,
   parseRetryAfter,
 } from './gateway';
-import { personalCredential, platformCredential, tenantCredential } from './session-organization';
+import {
+  personalCredential,
+  platformCredential,
+  tenantCredential,
+  UnresolvedSessionOrganization,
+} from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
 /**
@@ -101,6 +106,8 @@ describe('what goes on the wire', () => {
   describe('credential scopes', () => {
     const globalAdmin = { realm_access: { roles: ['SYSTEM_ADMIN'] } };
     const platform = actingAccessToken(null, [], globalAdmin);
+    const directory = '/v1/users/organization-directory/ORG-TEST-B';
+    const assigned = actingAccessToken(ORG, ['OPERATOR'], globalAdmin);
     const pending = '/v1/registration-requests?status=PENDING&limit=5';
     const switched = actingAccessToken('ORG-B', [], {
       org_ids: [ORG, 'ORG-B'],
@@ -110,6 +117,8 @@ describe('what goes on the wire', () => {
     it.each([
       ['/v1/users/me', null, actingAccessToken(null), personalCredential],
       ['/v1/users/me', ORG, switched, personalCredential],
+      [directory, null, platform, platformCredential],
+      [directory + '?membersAfter=M_2&pendingAfter=P_2', ORG, assigned, platformCredential],
       [pending, null, platform, platformCredential],
       [pending + '&cursor=next_2', ORG, actingAccessToken(ORG, ['OPERATOR'], globalAdmin), platformCredential],
       ['/v1/organizations?limit=100', null, platform, platformCredential],
@@ -138,8 +147,24 @@ describe('what goes on the wire', () => {
       },
     );
 
+    it('refuses to issue credentials when a forged global role is the only tenant grant', () => {
+      const session = { organizationId: ORG, accessToken: actingAccessToken(ORG, ['SYSTEM_ADMIN']) };
+      for (const issue of [personalCredential, platformCredential, tenantCredential]) {
+        expect(() => issue(session)).toThrow(UnresolvedSessionOrganization);
+      }
+    });
+
+    const forgedAdmin = actingAccessToken(ORG, ['ORGANIZATION_ADMIN', 'SYSTEM_ADMIN']);
     const deniedReads = [
-      [pending, ORG, actingAccessToken(ORG, ['SYSTEM_ADMIN'])],
+      [directory, ORG, actingAccessToken(ORG, ['ORGANIZATION_ADMIN'])],
+      [directory, ORG, forgedAdmin],
+      [directory, null, assigned],
+      [directory + '?membersAfter=x&membersAfter=y', null, platform],
+      [directory + '?pendingAfter=%2F', null, platform],
+      [directory + '?organizationId=ORG-TEST-A', null, platform],
+      [directory + '/roles', null, platform],
+      ['/v1/users/organization-directory/all', null, platform],
+      [pending, ORG, forgedAdmin],
       [pending, null, actingAccessToken(ORG, ['OPERATOR'], globalAdmin)],
       ['/v1/registration-requests', null, platform],
       ['/v1/registration-requests?status=APPROVED&limit=5', null, platform],
@@ -156,14 +181,18 @@ describe('what goes on the wire', () => {
       ['/v1/organizations/ORG-B%2Fmembers', null, platform],
       ['/v1/organizations/../orders', null, platform],
       ['/v1/dashboards/fleet', ORG, TOKEN],
-      ['/v1/organizations', ORG, actingAccessToken(ORG, ['SYSTEM_ADMIN'])],
+      ['/v1/organizations', ORG, forgedAdmin],
       ['/v1/organizations', null, actingAccessToken(ORG, ['OPERATOR'], globalAdmin)],
       ['/v1/audit-events', ORG, TOKEN],
+      ['/v1/audit-events', ORG, actingAccessToken(ORG, ['SYSTEM_ADMIN', 'UNION_ADMIN'])],
       ['/v1/audit-events', ORG, actingAccessToken(ORG, ['AUDITOR', 'UNION_ADMIN'], globalAdmin)],
       ['/v1/audit-events', null, actingAccessToken(ORG, ['UNION_ADMIN'], globalAdmin)],
     ] as const;
 
     it.each([
+      [directory, ORG, assigned, tenantCredential],
+      [directory.toUpperCase(), ORG, assigned, tenantCredential],
+      [directory, null, platform, personalCredential],
       [pending, ORG, actingAccessToken(ORG, ['OPERATOR'], globalAdmin), tenantCredential],
       [pending, null, platform, personalCredential],
       ['/v1/organizations', null, platform, personalCredential],
@@ -181,7 +210,7 @@ describe('what goes on the wire', () => {
       [
         '/v1/audit-events',
         ORG,
-        actingAccessToken(ORG, ['SYSTEM_ADMIN', 'UNION_ADMIN']),
+        actingAccessToken(ORG, ['UNION_ADMIN'], globalAdmin),
         tenantCredential,
       ],
       ...deniedReads.map((row) => [...row, personalCredential] as const),
@@ -204,6 +233,7 @@ describe('what goes on the wire', () => {
 
     it.each([
       ['/v1/users/me', personalCredential],
+      [directory, platformCredential],
       [pending, platformCredential],
       ['/v1/organizations', platformCredential],
     ] as const)('never sends a write to the read path %s', async (path, issue) => {

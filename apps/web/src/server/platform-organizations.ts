@@ -2,10 +2,17 @@ import { organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
 import { normalizePersianText, withoutBidiControls } from '@/lib/format';
+import { ROLE_LABELS } from '@/lib/organization-fields';
 import { contextHref } from '@/lib/page-context';
 
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
+import {
+  DIRECTORY_PREFIX,
+  directoryCursor,
+  directorySearch,
+  type DirectoryQuery,
+} from './organization-directory-query';
 import type { PageParams } from './page-context';
 import {
   PENDING_PAGE_SIZE,
@@ -171,12 +178,63 @@ const MISSING_ORGANIZATION_LABEL = 'یافت نشد';
 const organizationLabel = z.string().trim().min(2).max(200)
   .regex(/^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Nd}\p{Mark}\s‌()«»'’\-.,/\u060c]+$/u);
 
+const directoryName = z
+  .string()
+  .trim()
+  .min(1)
+  .max(201)
+  .refine((value) => !/\p{Nd}/u.test(value))
+  .regex(/^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Mark}\s‌'’.-]+$/u);
+const directoryRoles = Object.keys(ROLE_LABELS);
+const directoryPerson = z.strictObject({
+  name: directoryName,
+  roles: z.array(z.enum(directoryRoles)).max(directoryRoles.length),
+});
+const DIRECTORY_PAGE_SIZE = 40;
+const directorySchema = z.strictObject({
+  organizationId: organizationIdSchema,
+  members: z.array(directoryPerson).max(DIRECTORY_PAGE_SIZE),
+  pending: z.array(directoryPerson).max(DIRECTORY_PAGE_SIZE),
+  membersAfter: directoryCursor.nullable(),
+  pendingAfter: directoryCursor.nullable(),
+});
+export type OrganizationDirectory = z.infer<typeof directorySchema>;
+
+export function fetchOrganizationDirectory(
+  session: WebSession,
+  organizationId: OrganizationId,
+  query: DirectoryQuery,
+): Promise<PlatformOrganizationResult<OrganizationDirectory>> {
+  return read(
+    session,
+    DIRECTORY_PREFIX + encodeURIComponent(organizationId) + directorySearch(query),
+    directorySchema.refine(
+      (data) =>
+        data.organizationId === organizationId &&
+        data.membersAfter !== query.membersAfter &&
+        data.pendingAfter !== query.pendingAfter,
+    ),
+  );
+}
+
+export function organizationDirectoryHref(
+  context: string,
+  id: OrganizationId,
+  filters: PlatformOrganizationFilters,
+  query: DirectoryQuery = {},
+): string {
+  return contextHref(context, PLATFORM_ORGANIZATIONS_PATH + '/' + id + '/members', {
+    ...Object.fromEntries(searchParams(filters)),
+    organization: filters.organization,
+    ...query,
+  });
+}
+
 // Project the identity response at the boundary. It also contains private account fields.
 const pendingRequest = z.object({
   id: z.string().regex(/^REG_[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
   status: z.literal('PENDING'),
-  fullName: z.string().trim().min(1).max(201)
-    .regex(/^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Mark}\s‌'’.-]+$/u),
+  fullName: directoryName,
   requestedOrganizationId: organizationIdSchema,
 });
 const pendingPage = z.object({
