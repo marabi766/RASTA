@@ -359,6 +359,42 @@ describe('audit route with the user authentication guard', () => {
 });
 
 describe('provincial module selection over HTTP', () => {
+  it.each([
+    ['insurance', '/v1/insurance-policies', '/v1/warehouses'],
+    ['inventory', '/v1/warehouses', '/v1/insurance-policies'],
+  ] as const)('sends only selected traffic with %s alone', async (module, allowed, other) => {
+    const port = await startGateway(service.port, [module]);
+    const blocked = [
+      other,
+      '/v1/drivers',
+      '/v1/usage-records',
+      '/v1/maintenance-requests',
+      '/v1/kpis',
+      '/v1/projects',
+      '/v1/tenders',
+      '/v1/contracts',
+      '/v1/suppliers',
+      '/v1/wallets',
+      '/v1/transactions',
+      '/v1/settlements',
+      '/v1/orders',
+      '/v1/aggregations',
+      '/v1/rfqs',
+    ];
+    for (const caller of ['A', 'B']) {
+      for (const path of blocked) {
+        expect(await send(port, { caller, path })).toMatchObject({
+          status: 403,
+          code: 'FORBIDDEN',
+        });
+      }
+    }
+    expect(received).toHaveLength(0);
+    expect(proxy.circuitStates()).toEqual({});
+    expect(await send(port, { caller: 'B', path: allowed })).toMatchObject({ status: 200 });
+    expect(received.map(({ headers }) => headers['x-organization-id'])).toEqual(['ORG_B']);
+  });
+
   it('refuses excluded services before transport or circuit admission even with all URLs set', async () => {
     const port = await startGateway(service.port, ['parts']);
     const blocked = [

@@ -42,6 +42,52 @@ export interface ProvinceProfile {
   readonly modules: readonly ProvinceModule[];
 }
 
+export const PROVINCE_SERVICE_NAMES = [
+  'identity',
+  'organization',
+  'asset',
+  'fleet',
+  'maintenance',
+  'marketplace',
+  'procurement',
+  'supplier',
+  'inventory',
+  'construction',
+  'contract',
+  'economic',
+  'notification',
+  'document',
+  'audit',
+  'analytics',
+] as const;
+
+export type ProvinceService = (typeof PROVINCE_SERVICE_NAMES)[number];
+
+// The provincial distribution only exposes shared services and the dependencies
+// of explicitly selected modules. A URL in the host environment grants no access.
+const SHARED_SERVICES: readonly ProvinceService[] = [
+  'identity',
+  'organization',
+  'asset',
+  'notification',
+  'document',
+  'audit',
+];
+
+const MODULE_SERVICES: Record<ProvinceModule, readonly ProvinceService[]> = {
+  parts: ['marketplace', 'supplier', 'economic'],
+  procurement: ['procurement', 'supplier'],
+  rfq: ['procurement', 'economic'],
+  inventory: ['inventory'],
+  'return-shipments': ['inventory'],
+  rewards: ['economic'],
+  insurance: ['asset'],
+};
+
+export function provinceServices(profile: ProvinceProfile): ReadonlySet<ProvinceService> {
+  return new Set([...SHARED_SERVICES, ...profile.modules.flatMap((m) => MODULE_SERVICES[m])]);
+}
+
 /** Validate an explicit profile at startup and retain exactly the requested modules. */
 export function parseProvinceProfile(input: unknown): ProvinceProfile {
   if (

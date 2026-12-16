@@ -130,10 +130,12 @@ export { CLAIM_TRANSACTION_MAX_WAIT_MS, claimedItemBudgetMs } from './claimed-it
 
 export {
   PROVINCE_MODULE_REGISTRY,
+  PROVINCE_SERVICE_NAMES,
   loadProvinceProfile,
   parseProvinceProfile,
   provinceApiModule,
   provinceAssetOperation,
+  provinceServices,
 } from './province-profile';
 export { restrictedAssetDossier, restrictedAssetTimeline } from './province-asset-views';
-export type { ProvinceModule, ProvinceProfile } from './province-profile';
+export type { ProvinceModule, ProvinceProfile, ProvinceService } from './province-profile';

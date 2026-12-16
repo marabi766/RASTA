@@ -2,7 +2,8 @@ import { z } from 'zod';
 import {
   loadEnv,
   serviceUrlSchema,
-  type ProvinceModule,
+  PROVINCE_SERVICE_NAMES,
+  provinceServices,
   type ProvinceProfile,
 } from '@rasta/config';
 
@@ -75,24 +76,7 @@ export interface RouteRule {
   };
 }
 
-export const SERVICE_NAMES = [
-  'identity',
-  'organization',
-  'asset',
-  'fleet',
-  'maintenance',
-  'marketplace',
-  'procurement',
-  'supplier',
-  'inventory',
-  'construction',
-  'contract',
-  'economic',
-  'notification',
-  'document',
-  'audit',
-  'analytics',
-] as const;
+export const SERVICE_NAMES = PROVINCE_SERVICE_NAMES;
 
 export type ServiceName = (typeof SERVICE_NAMES)[number];
 
@@ -305,27 +289,6 @@ export function resolveRoute(path: string): RouteRule | undefined {
   return ROUTES.find((route) => route.prefix === segment);
 }
 
-// The provincial distribution only exposes shared services and the dependencies
-// of explicitly selected modules. A URL in the host environment grants no access.
-const SHARED_SERVICES: readonly ServiceName[] = [
-  'identity',
-  'organization',
-  'asset',
-  'notification',
-  'document',
-  'audit',
-];
-
-const MODULE_SERVICES: Record<ProvinceModule, readonly ServiceName[]> = {
-  parts: ['marketplace', 'supplier', 'economic'],
-  procurement: ['procurement', 'supplier'],
-  rfq: ['procurement', 'economic'],
-  inventory: ['inventory'],
-  'return-shipments': ['inventory'],
-  rewards: ['economic'],
-  insurance: ['asset'],
-};
-
 type ServiceUrlKey = `${Uppercase<ServiceName>}_SERVICE_URL`;
 export type ServiceUrls = Readonly<Partial<Record<ServiceUrlKey, string>>>;
 
@@ -337,10 +300,7 @@ export function loadServiceUrls(profile: ProvinceProfile, source: NodeJS.Process
   // Profile validation already requires the parent modules (e.g. procurement
   // for RFQ). Only these keys enter the parsed object, even on a shared host.
   const shape: Record<string, typeof serviceUrlSchema> = {};
-  for (const service of [
-    ...SHARED_SERVICES,
-    ...profile.modules.flatMap((m) => MODULE_SERVICES[m]),
-  ]) {
+  for (const service of provinceServices(profile)) {
     shape[serviceUrlKey(service)] = serviceUrlSchema;
   }
   return Object.freeze(loadEnv(z.object(shape), source));
