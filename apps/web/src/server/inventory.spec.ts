@@ -490,23 +490,34 @@ describe('inventory response binding', () => {
     expect(result).toStrictEqual(withheld);
   });
 
-  it('makes no shipment or tracking request after the pinned tenant loses access', async () => {
-    const session = { ...SESSION, accessToken: actingAccessToken(OTHER_WAREHOUSE.organizationId) };
-    const { impl, urls } = answering(INCOMING);
-    await expect(withFetch(impl, () => fetchShipments(session))).rejects.toThrow(
-      UnresolvedSessionOrganization,
-    );
-    await expect(withFetch(impl, () => fetchShipment(session, INCOMING.id))).rejects.toThrow(
-      UnresolvedSessionOrganization,
-    );
-    await expect(
-      withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id)),
-    ).rejects.toThrow(UnresolvedSessionOrganization);
-    await expect(
-      withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id, INCOMING)),
-    ).rejects.toThrow(UnresolvedSessionOrganization);
-    expect(urls).toEqual([]);
-  });
+  it.each([
+    ['membership', actingAccessToken(OTHER_WAREHOUSE.organizationId)],
+    [
+      'last role',
+      actingAccessToken(OTHER_WAREHOUSE.organizationId, ['OPERATOR'], {
+        org_ids: [WAREHOUSE.organizationId, OTHER_WAREHOUSE.organizationId],
+      }),
+    ],
+  ])(
+    'makes no shipment or tracking request when the pin loses its %s',
+    async (_reason, accessToken) => {
+      const session = { ...SESSION, accessToken };
+      const { impl, urls } = answering(INCOMING);
+      await expect(withFetch(impl, () => fetchShipments(session))).rejects.toThrow(
+        UnresolvedSessionOrganization,
+      );
+      await expect(withFetch(impl, () => fetchShipment(session, INCOMING.id))).rejects.toThrow(
+        UnresolvedSessionOrganization,
+      );
+      await expect(
+        withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id)),
+      ).rejects.toThrow(UnresolvedSessionOrganization);
+      await expect(
+        withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id, INCOMING)),
+      ).rejects.toThrow(UnresolvedSessionOrganization);
+      expect(urls).toEqual([]);
+    },
+  );
 });
 
 describe('what the service answers instead', () => {

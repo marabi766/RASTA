@@ -3,13 +3,8 @@ import { z } from 'zod';
 import { SYSTEM_MOVEMENT_ACTOR } from '@/lib/inventory-commands';
 import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
-import { callGateway, GatewayRequestError } from './gateway';
-import {
-  sessionAuthority,
-  sessionRoles,
-  tenantCredential,
-  type GatewayCredential,
-} from './session-organization';
+import { callGateway, GatewayRequestError, type GatewayResponse } from './gateway';
+import { sessionAuthority, sessionRoles, tenantCredential } from './session-organization';
 import { inventoryReadAccess } from './inventory-access';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
@@ -255,18 +250,22 @@ async function read<S extends z.ZodTypeAny>(
   matchesRequest: (
     body: unknown,
     organizationId: string | null,
-    credential: GatewayCredential,
+    get: (path: string) => Promise<GatewayResponse<unknown>>,
   ) => boolean | Promise<boolean>,
 ): Promise<ReadResult<z.infer<S>>> {
   const credential = tenantCredential(session);
   try {
-    const response = await callGateway<unknown>({
-      baseUrl: webServerEnv().API_GATEWAY_URL,
-      path,
-      credential,
-    });
+    // Keep tracking and its optional detail check on the same tenant and bearer.
+    const baseUrl = webServerEnv().API_GATEWAY_URL;
+    const get = (requestPath: string): Promise<GatewayResponse<unknown>> =>
+      callGateway<unknown>({
+        baseUrl,
+        path: requestPath,
+        credential,
+      });
+    const response = await get(path);
 
-    if (!(await matchesRequest(response.data, credential.organizationId, credential))) {
+    if (!(await matchesRequest(response.data, credential.organizationId, get))) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
     const parsed = schema.safeParse(response.data);
@@ -409,7 +408,7 @@ export function fetchShipmentTracking(
   // Both paths require the same validated detail. Snapshot it before I/O
   // and never replace a malformed page result with a different response.
   const supplied = shipment === undefined ? undefined : shipmentSchema.safeParse(shipment);
-  return read(session, `${path}/tracking`, trackingSchema, async (body, tenant, credential) => {
+  return read(session, `${path}/tracking`, trackingSchema, async (body, tenant, get) => {
     const item = trackingIdentity.safeParse(body);
     if (!item.success || item.data.shipmentId !== shipmentId) return false;
     const { organizationId, consigneeOrganizationId, originWarehouseId } = item.data;
@@ -420,11 +419,7 @@ export function fetchShipmentTracking(
 
     let detail = supplied;
     if (detail === undefined) {
-      const response = await callGateway<unknown>({
-        baseUrl: webServerEnv().API_GATEWAY_URL,
-        path,
-        credential,
-      });
+      const response = await get(path);
       detail = shipmentSchema.safeParse(response.data);
     }
     return (
