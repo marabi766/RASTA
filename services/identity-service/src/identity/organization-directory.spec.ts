@@ -119,6 +119,17 @@ describe('Organization directory', () => {
     expect(next.membersAfter).toBeNull();
   });
 
+  it('rejects phone numbers written in Persian digits in legacy names', async () => {
+    const h = setup();
+    h.members.mockResolvedValue([
+      { user: { ...user, lastName: '۰۹۰۰۰۰۰۰۰۰۰' }, id: 'm', roles: ['DRIVER'] },
+    ]);
+    await expect(h.read()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Invalid directory record',
+    });
+  });
+
   it('fails closed on contact data in a legacy role', async () => {
     const h = setup();
     h.requests.mockResolvedValue([{ user, id: 'r', requestedRoles: ['private@example.invalid'] }]);

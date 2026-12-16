@@ -74,10 +74,12 @@ export const directoryQuery = z.strictObject({
 });
 export type DirectoryQuery = z.infer<typeof directoryQuery>;
 
+// Arabic-script letters and decimal digits share a script. Keep phone numbers out of names.
+const directoryName = personName.refine((value) => !/\p{Nd}/u.test(value));
 export const directoryPerson = z
   .object({
-    firstName: personName,
-    lastName: personName,
+    firstName: directoryName,
+    lastName: directoryName,
     roles: z.array(roleSchema).max(PLATFORM_ROLES.length),
   })
   .transform(({ firstName, lastName, roles }) => ({ name: firstName + ' ' + lastName, roles }));
