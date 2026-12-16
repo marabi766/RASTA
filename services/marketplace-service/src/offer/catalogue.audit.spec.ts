@@ -205,7 +205,11 @@ describe('updateOffer — audit', () => {
     const h = harness(offerRow({ status: 'DRAFT', publishedAt: null }));
 
     await asSupplier(() =>
-      h.service.updateOffer('OFR_1', { unitPriceMinor: '300000', leadTimeDays: 3 } as never),
+      h.service.updateOffer('OFR_1', {
+        unitPriceMinor: '300000',
+        leadTimeDays: 3,
+        expectedVersion: 1,
+      }),
     );
 
     expect(h.enqueued).toHaveLength(1);
@@ -224,6 +228,7 @@ describe('updateOffer — audit', () => {
 
       await asSupplier(() =>
         h.service.updateOffer('OFR_1', {
+          expectedVersion: 1,
           leadTimeDays: 3,
           unitPriceMinor: '250000',
         }),
@@ -272,7 +277,7 @@ it('compares only published offers for active products across suppliers', async 
   );
 });
 
-describe('publication of a reviewed draft', () => {
+describe('reviewed seller changes', () => {
   const draft = offerRow({ status: 'DRAFT', publishedAt: null, unitPriceMinor: 100n });
   const publish = { status: 'PUBLISHED', expectedRevision: T0.toISOString() } as const;
   const later = new Date(T0.getTime() + 1);
@@ -321,58 +326,113 @@ describe('publication of a reviewed draft', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
-  it('replays a committed publication after withdrawal only while the owner can still see it', async () => {
-    const h = harness(draft);
-    const idempotencyKey = {
-      create: jest.fn().mockResolvedValueOnce({}).mockRejectedValue({ code: 'P2002' }),
-      findUnique: jest.fn(),
-    };
-    const claimTx = { idempotencyKey, $queryRaw: jest.fn() };
-    const prisma = {
-      client: {
-        idempotencyKey,
-        $transaction: (fn: (tx: typeof claimTx) => Promise<unknown>) => fn(claimTx),
-      },
-    } as unknown as PrismaService;
-    const store = new IdempotencyStore(prisma, {
-      MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
-      MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
-    } as MarketplaceEnv);
-    const controller = new OfferController(h.service, store);
-    const submit = () =>
-      asSupplier(() => controller.update(draft.id, publish, 'publish-draft-once'));
-    const first = await submit();
-    expect(first).toMatchObject({ status: 'PUBLISHED', unitPriceMinor: '100' });
-    idempotencyKey.findUnique.mockResolvedValue({
-      ...idempotencyKey.create.mock.calls[0][0].data,
-      ...h.tx.idempotencyKey.updateMany.mock.calls[0][0].data,
-    });
-    h.tx.offer.findUnique.mockResolvedValue(offerRow({ status: 'WITHDRAWN', updatedAt: later }));
-    await expect(submit()).resolves.toEqual(first);
-    h.tx.offer.findUnique.mockResolvedValue(offerRow({ organizationId: 'ORG_OTHER' }));
-    await expect(submit()).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    expect(h.tx.$executeRaw).toHaveBeenCalledTimes(1);
-    expect(h.tx.offer.update).toHaveBeenCalledTimes(1);
-    expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
-    expect(h.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
-    expect(h.enqueued.map((event) => event.eventName)).toEqual([
-      MARKETPLACE_EVENTS.OFFER_PUBLISHED,
-    ]);
-  });
+  it.each([
+    { action: 'publication', initial: draft, patch: publish, price: '100', version: 1 },
+    {
+      action: 'repricing',
+      initial: offerRow({ unitPriceMinor: 100n }),
+      patch: { unitPriceMinor: '110', expectedVersion: 1, expectedRevision: T0.toISOString() },
+      price: '110',
+      version: 2,
+    },
+  ])(
+    'replays committed $action after a newer quote only while visible to its owner',
+    async ({ initial, patch, price, version }) => {
+      const h = harness(initial);
+      const idempotencyKey = {
+        create: jest.fn().mockResolvedValueOnce({}).mockRejectedValue({ code: 'P2002' }),
+        findUnique: jest.fn(),
+      };
+      const claimTx = { idempotencyKey, $queryRaw: jest.fn() };
+      const prisma = {
+        client: {
+          idempotencyKey,
+          $transaction: (fn: (tx: typeof claimTx) => Promise<unknown>) => fn(claimTx),
+        },
+      } as unknown as PrismaService;
+      const store = new IdempotencyStore(prisma, {
+        MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
+        MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
+      } as MarketplaceEnv);
+      const controller = new OfferController(h.service, store);
+      const submit = () =>
+        asSupplier(() => controller.update(initial.id, patch, 'seller-edit-once'));
+      const first = await submit();
+      expect(first).toMatchObject({ status: 'PUBLISHED', unitPriceMinor: price, version });
+      idempotencyKey.findUnique.mockResolvedValue({
+        ...idempotencyKey.create.mock.calls[0][0].data,
+        ...h.tx.idempotencyKey.updateMany.mock.calls[0][0].data,
+      });
+      h.tx.offer.findUnique.mockResolvedValue(
+        offerRow({
+          status: 'WITHDRAWN',
+          updatedAt: later,
+          version: version + 1,
+          unitPriceMinor: 900n,
+        }),
+      );
+      await expect(submit()).resolves.toEqual(first);
+      h.tx.offer.findUnique.mockResolvedValue(offerRow({ organizationId: 'ORG_OTHER' }));
+      await expect(submit()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(h.tx.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(h.tx.offer.update).toHaveBeenCalledTimes(1);
+      expect(h.tx.offerPriceHistory.create).toHaveBeenCalledTimes(version - initial.version);
+      expect(h.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(h.enqueued.map((event) => event.eventName)).toEqual([
+        MARKETPLACE_EVENTS.OFFER_PUBLISHED,
+      ]);
+    },
+  );
 });
 
 describe('supplier catalogue edits', () => {
   it('requires a precise revision for absolute stock, even zero or a mixed edit', () => {
-    const patch = { availableQuantity: 0, unitPriceMinor: '2' };
+    const patch = { availableQuantity: 0, unitPriceMinor: '2', expectedVersion: 1 };
     for (const expectedRevision of [undefined, 'not-a-date', '2026-10-20T12:00:00Z']) {
       expect(updateOfferSchema.safeParse({ ...patch, expectedRevision }).success).toBe(false);
     }
     const expectedRevision = T0.toISOString();
     expect(updateOfferSchema.safeParse({ ...patch, expectedRevision }).success).toBe(true);
     expect(updateOfferSchema.safeParse({ expectedRevision }).success).toBe(false);
-    expect(updateOfferSchema.safeParse({ unitPriceMinor: '2' }).success).toBe(true);
+    expect(
+      updateOfferSchema.safeParse({ ...patch, expectedVersion: undefined, expectedRevision })
+        .success,
+    ).toBe(false);
     expect(toOfferView(offerRow())).not.toHaveProperty('revision');
   });
+
+  it.each([
+    ['concurrent price change', 900n, 2, { unitPriceMinor: '110', expectedVersion: 1 }],
+    ['price changed back', 100n, 3, { unitPriceMinor: '110', expectedVersion: 1 }],
+    ['stale no-op', 110n, 2, { unitPriceMinor: '110', expectedVersion: 1 }],
+    ['stale delivery edit', 900n, 2, { leadTimeDays: 60, expectedVersion: 1 }],
+    ['missing price version', 100n, 1, { unitPriceMinor: '110' }],
+  ] as const)(
+    'rejects %s under the lock without side effects',
+    async (_, unitPriceMinor, version, patch) => {
+      const h = harness(offerRow({ unitPriceMinor: 100n }));
+      const record = jest.fn();
+      // Hold the timestamp constant to isolate the version precondition.
+      h.tx.$executeRaw.mockImplementationOnce(async () => {
+        h.tx.offer.findUnique.mockResolvedValue(offerRow({ unitPriceMinor, version }));
+        return 1;
+      });
+      await expect(
+        asSupplier(() =>
+          h.service.updateOffer('OFR_1', { ...patch, expectedRevision: T0.toISOString() }, record),
+        ),
+      ).rejects.toMatchObject({
+        code: 'CONFLICT',
+        details: [
+          expect.objectContaining({ path: 'expectedVersion', code: 'OFFER_VERSION_STALE' }),
+        ],
+      });
+      expect(h.tx.offer.update).not.toHaveBeenCalled();
+      expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+      expect(h.enqueued).toEqual([]);
+      expect(record).not.toHaveBeenCalled();
+    },
+  );
 
   it('advances even ahead of the clock and rejects a second editor before history, replay or audit', async () => {
     const updatedAt = new Date('2099-10-20T12:00:00.000Z');
@@ -392,7 +452,7 @@ describe('supplier catalogue edits', () => {
     const record = jest.fn();
     for (const patch of [
       { availableQuantity: 10 },
-      { availableQuantity: 10, expectedRevision, unitPriceMinor: '1' },
+      { availableQuantity: 10, expectedRevision, expectedVersion: 1, unitPriceMinor: '1' },
       { availableQuantity: 4, expectedRevision },
       { status: 'WITHDRAWN' as const, expectedRevision },
     ]) {
@@ -417,6 +477,7 @@ describe('supplier catalogue edits', () => {
           h.service.updateOffer('OFR_1', {
             availableQuantity: 0,
             unitPriceMinor: '1',
+            expectedVersion: 2,
             leadTimeDays: 60,
             status: 'PUBLISHED',
             expectedRevision,
@@ -438,7 +499,9 @@ describe('supplier catalogue edits', () => {
     };
     const line = { offerId: initial.id, offerVersion: initial.version, quantity: 2 };
     const h = harness(initial);
-    const changed = await asSupplier(() => h.service.updateOffer(initial.id, { leadTimeDays: 60 }));
+    const changed = await asSupplier(() =>
+      h.service.updateOffer(initial.id, { leadTimeDays: 60, expectedVersion: 1 }),
+    );
     const locked = new Map([
       [
         initial.id,
@@ -482,7 +545,11 @@ describe('supplier catalogue edits', () => {
   it('advances once when price and delivery change together', async () => {
     const h = harness();
     const changed = await asSupplier(() =>
-      h.service.updateOffer('OFR_1', { unitPriceMinor: '300000', leadTimeDays: 0 }),
+      h.service.updateOffer('OFR_1', {
+        unitPriceMinor: '300000',
+        leadTimeDays: 0,
+        expectedVersion: 1,
+      }),
     );
     expect(changed).toMatchObject({ version: 2, unitPriceMinor: '300000', leadTimeDays: 0 });
     expect(h.tx.offerPriceHistory.create).toHaveBeenCalledTimes(1);
@@ -500,7 +567,7 @@ describe('supplier catalogue edits', () => {
     const placed = priceOrder([line], catalogue);
     const h = harness(initial);
     const changed = await asSupplier(() =>
-      h.service.updateOffer(initial.id, { unitPriceMinor: '9007199254740993' }),
+      h.service.updateOffer(initial.id, { unitPriceMinor: '9007199254740993', expectedVersion: 1 }),
     );
     expect(h.tx.offerPriceHistory.create).toHaveBeenCalledWith({
       data: expect.objectContaining({

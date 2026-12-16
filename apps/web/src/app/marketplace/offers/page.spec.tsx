@@ -32,6 +32,7 @@ const session: WebSession = {
 };
 const nextRevision = '2026-10-20T12:00:00.001Z';
 const draft: SellerOffer = {
+  version: 1,
   revision: '2026-10-20T12:00:00.000Z',
   id: 'OFR_PRIVATE_A',
   productId: 'PRD_A',
@@ -188,6 +189,8 @@ it.each([
   { currency: 'USD' },
   { unitPriceMinor: 123 },
   { unitPriceMinor: '1.2' },
+  { version: undefined },
+  { version: 0 },
   { revision: undefined },
   { revision: 'invalid' },
   { availableQuantity: -1 },
@@ -269,7 +272,7 @@ it.each([
 });
 
 const idle = { kind: 'IDLE' } as const;
-const saved = { ...draft, leadTimeDays: 3, minimumQuantity: 1, version: 1, status: 'PUBLISHED' };
+const saved = { ...draft, leadTimeDays: 3, minimumQuantity: 1, status: 'PUBLISHED' };
 
 function formFor(offer: SellerOffer | null = null): FormData {
   const { stamp, submissionId } = mintSellerForm(session, offer);
@@ -351,9 +354,15 @@ describe('seller writes', () => {
         name === 'publish' ? draft : { ...published, availableQuantity: draft.availableQuantity };
       const form = formFor(offer);
       form.set(name, value);
-      const calls = jest
-        .mocked(fetch)
-        .mockResolvedValueOnce(response({ ...saved, ...offer, ...patch, revision: nextRevision }));
+      const calls = jest.mocked(fetch).mockResolvedValueOnce(
+        response({
+          ...saved,
+          ...offer,
+          ...patch,
+          version: name === 'unitPriceMinor' ? offer.version + 1 : offer.version,
+          revision: nextRevision,
+        }),
+      );
       await expect(submitSellerOffer(idle, form)).rejects.toThrow('NEXT_REDIRECT');
       const [url, init] = calls.mock.calls[0]!;
       expect(String(url)).toBe('http://gateway.test/v1/offers/' + offer.id);
@@ -363,9 +372,41 @@ describe('seller writes', () => {
       expect(JSON.parse(String(init?.body))).toEqual({
         ...patch,
         expectedRevision: offer.revision,
+        ...(name === 'unitPriceMinor' ? { expectedVersion: offer.version } : {}),
       });
     },
   );
+
+  it('uses the signed price version and refuses stale repricing without a blind retry', async () => {
+    const offer = {
+      ...published,
+      unitPriceMinor: '100',
+      availableQuantity: draft.availableQuantity,
+    };
+    const form = formFor(offer);
+    form.set('unitPriceMinor', '110');
+    form.set('expectedVersion', '2');
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'INVALID' });
+    expect(fetch).not.toHaveBeenCalled();
+    form.delete('expectedVersion');
+    const calls = jest.mocked(fetch).mockResolvedValueOnce(
+      response(
+        {
+          code: 'CONFLICT',
+          message: 'Conflict',
+          details: [{ path: 'expectedVersion', code: 'OFFER_VERSION_STALE', message: 'Changed' }],
+        },
+        409,
+      ),
+    );
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+    expect(calls).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(calls.mock.calls[0]![1]?.body))).toEqual({
+      unitPriceMinor: '110',
+      expectedRevision: offer.revision,
+      expectedVersion: 1,
+    });
+  });
 
   it('replays the original stock revision and key after an uncertain edit', async () => {
     const calls = jest
@@ -444,16 +485,23 @@ describe('seller writes', () => {
 
   it('does not confirm a different supplier, target or price on a successful HTTP response', async () => {
     for (const other of [
+      { version: 1 },
+      { version: 3 },
       { revision: draft.revision },
       { supplierOrganizationId: 'ORG_B' },
       { id: 'OFR_B' },
       { unitPriceMinor: '1' },
     ]) {
-      jest
-        .mocked(fetch)
-        .mockResolvedValueOnce(
-          response({ ...saved, ...draft, revision: nextRevision, unitPriceMinor: '2', ...other }),
-        );
+      jest.mocked(fetch).mockResolvedValueOnce(
+        response({
+          ...saved,
+          ...draft,
+          revision: nextRevision,
+          version: 2,
+          unitPriceMinor: '2',
+          ...other,
+        }),
+      );
       const form = formFor(draft);
       form.set('unitPriceMinor', '2');
       await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'UNCONFIRMED' });

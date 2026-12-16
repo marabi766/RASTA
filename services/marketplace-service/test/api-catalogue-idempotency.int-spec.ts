@@ -201,22 +201,42 @@ describe('catalogue writes are idempotent (real database)', () => {
 
     it('refuses a request with no Idempotency-Key with 400, and changes nothing', async () => {
       const { id: offerId } = await newOffer();
-      const response = await patchOffer(offerId, { unitPriceMinor: '300000' }).expect(400);
+      const response = await patchOffer(offerId, {
+        unitPriceMinor: '300000',
+        expectedVersion: 1,
+      }).expect(400);
 
       expect(response.body.code).toBe('VALIDATION_FAILED');
       expect(await count.priceVersions(offerId)).toBe(1);
     });
 
-    it('replays the same key and body: one repricing, one version', async () => {
-      const { id: offerId } = await newOffer();
+    it('replays a committed price edit but rejects a fresh stale edit after the price returns', async () => {
+      const { id } = await newOffer();
       const key = apiKey('idem-patch-replay');
-
-      const first = await patchOffer(offerId, { unitPriceMinor: '300000' }, key).expect(200);
-      const replay = await patchOffer(offerId, { unitPriceMinor: '300000' }, key).expect(200);
-
+      const body = { unitPriceMinor: '300000', expectedVersion: 1 };
+      await patchOffer(
+        id,
+        { unitPriceMinor: body.unitPriceMinor },
+        apiKey('missing-version'),
+      ).expect(400);
+      const first = await patchOffer(id, body, key).expect(200);
       expect(first.body.version).toBe(2);
+      const restored = await patchOffer(
+        id,
+        { unitPriceMinor: '250000', expectedVersion: 2 },
+        apiKey('restore'),
+      ).expect(200);
+      expect(restored.body.version).toBe(3);
+      const stale = await patchOffer(id, body, apiKey('stale-price')).expect(409);
+      expect(stale.body.details).toEqual([
+        expect.objectContaining({ path: 'expectedVersion', code: 'OFFER_VERSION_STALE' }),
+      ]);
+      const replay = await patchOffer(id, body, key).expect(200);
       expect(replay.body).toEqual(first.body);
-      expect(await count.priceVersions(offerId)).toBe(2);
+      const reused = await patchOffer(id, { ...body, expectedVersion: 3 }, key).expect(409);
+      expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      expect(await count.priceVersions(id)).toBe(3);
+      expect(await count.eventsFor(id)).toBe(3);
     });
 
     it('requires a fresh draft and replays its committed publication without undoing withdrawal', async () => {
@@ -228,9 +248,11 @@ describe('catalogue writes are idempotent (real database)', () => {
       const id = created.body.id as string;
       const publish = { status: 'PUBLISHED' };
       await patchOffer(id, publish, apiKey('missing-revision')).expect(400);
-      const changed = await patchOffer(id, { unitPriceMinor: '900' }, apiKey('reprice')).expect(
-        200,
-      );
+      const changed = await patchOffer(
+        id,
+        { unitPriceMinor: '900', expectedVersion: 1 },
+        apiKey('reprice'),
+      ).expect(200);
       const stale = await patchOffer(
         id,
         { ...publish, expectedRevision: created.body.revision },

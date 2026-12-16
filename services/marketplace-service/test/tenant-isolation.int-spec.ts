@@ -204,7 +204,7 @@ describe('tenant isolation (real database)', () => {
 
       await expect(
         asActor({ organizationId: org.other, roles: ['SUPPLIER'] }, () =>
-          wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '1' }),
+          wiring.catalogue.updateOffer(offerId, { expectedVersion: 1, unitPriceMinor: '1' }),
         ),
       ).rejects.toThrow(expect.objectContaining({ code: 'NOT_FOUND' }));
 

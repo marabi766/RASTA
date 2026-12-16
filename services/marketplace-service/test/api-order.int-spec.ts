@@ -626,7 +626,7 @@ describe('order API', () => {
           .patch(`/v1/offers/${offerId}`)
           .set('idempotency-key', apiKey('reprice'))
           .set('authorization', `Bearer ${supplier(supplierOrg)}`)
-          .send({ unitPriceMinor: price })
+          .send({ expectedVersion: 1, unitPriceMinor: price })
           .expect(200);
         return response.body.version as number;
       }
@@ -718,7 +718,7 @@ describe('order API', () => {
           .patch(`/v1/offers/${offerId}`)
           .set('idempotency-key', apiKey('delivery'))
           .set('authorization', `Bearer ${supplier(supplierOrg)}`)
-          .send({ leadTimeDays: 60 })
+          .send({ expectedVersion: 1, leadTimeDays: 60 })
           .expect(200);
         const key = apiKey('api-fresh-delivery');
         const before = await effects(key, [offerId]);

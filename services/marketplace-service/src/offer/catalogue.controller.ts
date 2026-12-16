@@ -183,7 +183,9 @@ export class OfferController {
       'your latest seller read. Only a DRAFT can transition to PUBLISHED. Omit status to ' +
       'edit a published offer. A stale revision or invalid publication transition returns ' +
       '409 CONFLICT (OFFER_REVISION_STALE). ' +
-      'A price change increments the version and writes a history row. Orders already ' +
+      'When setting unitPriceMinor or leadTimeDays, also send expectedVersion from the ' +
+      'seller read. A version mismatch returns 409 CONFLICT (OFFER_VERSION_STALE). ' +
+      'Changing price or delivery increments the version and writes a history row. Orders already ' +
       'placed keep the price they agreed to — a supplier cannot reprice work already sold. ' +
       'Requires an `Idempotency-Key`; the offer id is part of the request, so the same key ' +
       'on another offer is refused with 409 IDEMPOTENCY_KEY_REUSED.',

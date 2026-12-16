@@ -68,7 +68,22 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
     ...toJsonSchema(updateOfferSchema),
     // Zod's cross-field refinements have no automatic JSON Schema equivalent.
     minProperties: 1,
-    not: { required: ['expectedRevision'], maxProperties: 1 },
+    allOf: [
+      {
+        anyOf: [
+          { required: ['unitPriceMinor'] },
+          { required: ['leadTimeDays'] },
+          { required: ['availableQuantity'] },
+          { required: ['status'] },
+        ],
+      },
+      {
+        anyOf: [
+          { required: ['expectedVersion'] },
+          { not: { anyOf: [{ required: ['unitPriceMinor'] }, { required: ['leadTimeDays'] }] } },
+        ],
+      },
+    ],
     anyOf: [
       { required: ['expectedRevision'] },
       {

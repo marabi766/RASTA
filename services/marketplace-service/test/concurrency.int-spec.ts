@@ -275,7 +275,9 @@ describe('concurrency (real database)', () => {
       availableQuantity: 5,
     });
     // The buyer reads v1, then the supplier reprices before the order arrives.
-    await asSupplier(() => wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '175000' }));
+    await asSupplier(() =>
+      wiring.catalogue.updateOffer(offerId, { expectedVersion: 1, unitPriceMinor: '175000' }),
+    );
     const before = await footprint(offerId);
     expect(before.version).toBe(2);
 
@@ -351,6 +353,28 @@ describe('concurrency (real database)', () => {
     expect(after.totalAmountMinor).toBe('250000');
   });
 
+  it('refuses the second seller edit waiting on a repricing of the same version', async () => {
+    const { offerId } = await publishOffer(wiring, org.supplier, { unitPriceMinor: '100' });
+    let second: Promise<unknown> | undefined;
+    await asSupplier(() =>
+      wiring.catalogue.updateOffer(
+        offerId,
+        { unitPriceMinor: '900', expectedVersion: 1 },
+        async (tx) => {
+          second = asSupplier(() =>
+            wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '110', expectedVersion: 1 }),
+          ).catch((error: unknown) => error);
+          await lockWaiter(tx);
+        },
+      ),
+    );
+    expect(await second).toMatchObject({
+      code: 'CONFLICT',
+      details: [expect.objectContaining({ path: 'expectedVersion', code: 'OFFER_VERSION_STALE' })],
+    });
+    expect((await footprint(offerId)).version).toBe(2);
+  });
+
   it('refuses an order that waited on a reprice holding the offer lock (reprice first)', async () => {
     const { offerId } = await publishOffer(wiring, org.supplier, { unitPriceMinor: '100000' });
     const before = await footprint(offerId);
@@ -359,15 +383,19 @@ describe('concurrency (real database)', () => {
     // The reprice's last statement runs under its offer lock: the order starts
     // there, blocks on the same row, and is let through only by the commit.
     await asSupplier(() =>
-      wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '120000' }, async (tx) => {
-        placing = asBuyer(() =>
-          wiring.orders.place(
-            { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
-            key('behind-reprice'),
-          ),
-        ).catch((error: unknown) => error);
-        await lockWaiter(tx);
-      }),
+      wiring.catalogue.updateOffer(
+        offerId,
+        { expectedVersion: 1, unitPriceMinor: '120000' },
+        async (tx) => {
+          placing = asBuyer(() =>
+            wiring.orders.place(
+              { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
+              key('behind-reprice'),
+            ),
+          ).catch((error: unknown) => error);
+          await lockWaiter(tx);
+        },
+      ),
     );
 
     expect(await placing).toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
@@ -386,7 +414,7 @@ describe('concurrency (real database)', () => {
           // The order's last statement, under its offer lock: the reprice
           // blocks on `updateOffer`'s own FOR UPDATE of the same row.
           repricing = asSupplier(() =>
-            wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '130000' }),
+            wiring.catalogue.updateOffer(offerId, { expectedVersion: 1, unitPriceMinor: '130000' }),
           );
           await lockWaiter(tx);
         },
@@ -428,7 +456,10 @@ describe('concurrency (real database)', () => {
         order(org.buyer, 'a'),
         order(org.other, 'b'),
         asSupplier(() =>
-          wiring.catalogue.updateOffer(offerId, { unitPriceMinor: String(100_000 + round + 1) }),
+          wiring.catalogue.updateOffer(offerId, {
+            expectedVersion: read,
+            unitPriceMinor: String(100_000 + round + 1),
+          }),
         ),
       ]);
       for (const result of [a, b]) {
@@ -454,7 +485,7 @@ describe('concurrency (real database)', () => {
     );
 
     await asActor({ organizationId: org.supplier, roles: ['SUPPLIER'] }, () =>
-      wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '999999' }),
+      wiring.catalogue.updateOffer(offerId, { expectedVersion: 1, unitPriceMinor: '999999' }),
     );
 
     const after = await asBuyer(() => wiring.orders.get(order.id));

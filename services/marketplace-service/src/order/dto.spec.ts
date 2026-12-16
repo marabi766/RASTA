@@ -326,14 +326,33 @@ describe('an offer update must change something', () => {
     expect(updateOfferSchema.safeParse({}).success).toBe(false);
   });
 
-  it('accepts a repricing alone', () => {
-    expect(updateOfferSchema.safeParse({ unitPriceMinor: '9000' }).success).toBe(true);
+  it.each([{ unitPriceMinor: '9000' }, { leadTimeDays: 0 }])(
+    'requires a positive quote version for %j',
+    (patch) => {
+      for (const expectedVersion of [undefined, 0, -1, 1.5, '1', null]) {
+        expect(updateOfferSchema.safeParse({ ...patch, expectedVersion }).success).toBe(false);
+      }
+      const reviewed = { ...patch, expectedVersion: 1 };
+      expect(updateOfferSchema.parse(reviewed)).toEqual(reviewed);
+    },
+  );
+
+  it('rejects preconditions without a change', () => {
+    expect(updateOfferSchema.safeParse({ expectedVersion: 1 }).success).toBe(false);
+    expect(
+      updateOfferSchema.safeParse({
+        expectedVersion: 1,
+        expectedRevision: '2026-10-20T12:00:00.000Z',
+      }).success,
+    ).toBe(false);
   });
 
   it('refuses a version the client picked', () => {
     // The version is incremented by the service on a repricing; letting a
     // client set it would break the link an OrderLine records.
-    expect(updateOfferSchema.safeParse({ unitPriceMinor: '1', version: 9 }).success).toBe(false);
+    expect(
+      updateOfferSchema.safeParse({ unitPriceMinor: '1', expectedVersion: 1, version: 9 }).success,
+    ).toBe(false);
   });
 });
 

@@ -100,7 +100,9 @@ describe('an order line agrees to a published offer price, in the database (D-15
       );
     const first = await place(1, 'ph-v1-a');
     await place(1, 'ph-v1-b', org.other);
-    await asSupplier(() => wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '125000' }));
+    await asSupplier(() =>
+      wiring.catalogue.updateOffer(offerId, { expectedVersion: 1, unitPriceMinor: '125000' }),
+    );
     const second = await place(2, 'ph-v2');
     orderAtV1 = first.id;
     lineAtV1 = first.lines[0]!.id;

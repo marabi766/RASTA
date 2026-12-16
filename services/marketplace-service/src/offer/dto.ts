@@ -54,6 +54,7 @@ export const updateOfferSchema = z
   .object({
     unitPriceMinor: amountMinorSchema.optional(),
     expectedRevision: offerRevision.optional(),
+    expectedVersion: z.number().int().min(1).optional(),
     availableQuantity: z.number().int().min(0).max(10_000_000).optional(),
     leadTimeDays: z.number().int().min(0).max(365).optional(),
     status: z.enum(['DRAFT', 'PUBLISHED', 'SUSPENDED', 'WITHDRAWN']).optional(),
@@ -68,9 +69,22 @@ export const updateOfferSchema = z
       message: 'Stock edits and publication require the revision of the offer you read',
     },
   )
-  .refine((value) => Object.keys(value).some((key) => key !== 'expectedRevision'), {
-    message: 'At least one field must change',
-  });
+  .refine(
+    (value) =>
+      value.expectedVersion !== undefined ||
+      (value.unitPriceMinor === undefined && value.leadTimeDays === undefined),
+    {
+      path: ['expectedVersion'],
+      message: 'Price and delivery edits require the offer version you read',
+    },
+  )
+  .refine(
+    ({ unitPriceMinor, availableQuantity, leadTimeDays, status }) =>
+      [unitPriceMinor, availableQuantity, leadTimeDays, status].some(
+        (value) => value !== undefined,
+      ),
+    { message: 'At least one field must change' },
+  );
 
 export type UpdateOfferPriceDto = z.infer<typeof updateOfferSchema>;
 

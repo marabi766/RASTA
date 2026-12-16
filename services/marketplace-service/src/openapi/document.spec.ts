@@ -65,9 +65,31 @@ describe('enrichOpenApiDocument', () => {
       content: {
         'application/json': {
           schema: {
-            properties: { expectedRevision: { type: 'string' } },
+            properties: {
+              expectedRevision: { type: 'string' },
+              expectedVersion: { type: 'integer', minimum: 1 },
+            },
             minProperties: 1,
-            not: { required: ['expectedRevision'], maxProperties: 1 },
+            allOf: [
+              {
+                anyOf: [
+                  { required: ['unitPriceMinor'] },
+                  { required: ['leadTimeDays'] },
+                  { required: ['availableQuantity'] },
+                  { required: ['status'] },
+                ],
+              },
+              {
+                anyOf: [
+                  { required: ['expectedVersion'] },
+                  {
+                    not: {
+                      anyOf: [{ required: ['unitPriceMinor'] }, { required: ['leadTimeDays'] }],
+                    },
+                  },
+                ],
+              },
+            ],
             anyOf: [
               { required: ['expectedRevision'] },
               {

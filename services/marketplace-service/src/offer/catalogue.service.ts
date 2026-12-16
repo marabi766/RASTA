@@ -330,6 +330,19 @@ export class CatalogueService {
 
       assertOfferOwner(existing);
 
+      // Price and delivery share the buyer's quote version. Even a price that
+      // has returned to its original value belongs to a different quote.
+      const editsTerms = dto.unitPriceMinor !== undefined || dto.leadTimeDays !== undefined;
+      if (
+        (editsTerms || dto.expectedVersion !== undefined) &&
+        dto.expectedVersion !== existing.version
+      ) {
+        const message = 'The offer terms changed. Review the current offer before editing.';
+        throw new RastaError('CONFLICT', message, {
+          details: [{ path: 'expectedVersion', code: 'OFFER_VERSION_STALE', message }],
+        });
+      }
+
       // Compare under the same row lock as reservations and restorations, before
       // even a no-op. A previously observed quantity can recur after cancellation.
       // Explicit publication is a draft transition. The revision covers all

@@ -21,6 +21,7 @@ const catalogueId = z
   .regex(/^[A-Za-z0-9_-]+$/);
 
 const sellerOffer = z.object({
+  version: z.number().int().positive(),
   revision: z.iso.datetime({ precision: 3 }),
   id: catalogueId,
   productId: catalogueId,
@@ -177,6 +178,7 @@ export async function saveSellerOffer(
     if (!Object.keys(body).length) return { kind: 'UNCHANGED' };
     // Only the signed baseline can supply the revision, including on retries.
     body.expectedRevision = offer.revision;
+    if (body.unitPriceMinor !== undefined) body.expectedVersion = offer.version;
   } else {
     const parsed = creation.safeParse(input);
     if (!parsed.success) return { kind: 'INVALID' };
@@ -207,14 +209,16 @@ export async function saveSellerOffer(
     submissionId,
     body,
     mapping: {
-      paths: { expectedRevision: 'expectedRevision' },
-      byDetailCode: { OFFER_REVISION_STALE: 'پیشنهاد تغییر کرده است.' },
+      paths: { expectedRevision: 'snapshot', expectedVersion: 'snapshot' },
+      byDetailCode: {
+        OFFER_REVISION_STALE: 'پیشنهاد تغییر کرده است.',
+        OFFER_VERSION_STALE: 'شرایط پیشنهاد تغییر کرده است.',
+      },
     },
     schema: sellerOffer
       .extend({
         leadTimeDays: z.number().int().min(0).max(MAX_LEAD_DAYS),
         minimumQuantity: z.number().int().min(1).max(MAX_DECLARED_QUANTITY),
-        version: z.number().int().positive(),
       })
       .refine(
         (saved) =>
@@ -222,12 +226,14 @@ export async function saveSellerOffer(
           (offer
             ? saved.id === offer.id &&
               saved.productId === offer.productId &&
+              saved.version === offer.version + (body.unitPriceMinor === undefined ? 0 : 1) &&
               saved.revision > offer.revision
             : saved.status === 'PUBLISHED') &&
           Object.entries(expected).every(
             ([key, value]) =>
               key === 'publish' ||
               key === 'expectedRevision' ||
+              key === 'expectedVersion' ||
               saved[key as keyof typeof saved] === value,
           ),
       ),
@@ -242,7 +248,7 @@ export async function saveSellerOffer(
     case 'FORBIDDEN':
       return { kind: 'FORBIDDEN' };
     case 'INVALID':
-      return result.fieldErrors.expectedRevision ? { kind: 'STALE' } : { kind: 'INVALID' };
+      return result.fieldErrors.snapshot ? { kind: 'STALE' } : { kind: 'INVALID' };
     case 'UNAVAILABLE':
       return { kind: 'UNAVAILABLE' };
   }
