@@ -6,6 +6,7 @@ import { webServerEnv } from './env';
 import { discoveryViews } from './rfq-capability';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
+import { compareRfqInstants, validRfqWindow } from './rfq-instant';
 import { aggregationIdSchema, discoveryCursorSchema, rfqIdSchema } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
@@ -13,7 +14,7 @@ import { actingOrganizationId, tenantCredential } from './session-organization';
 export type RfqSide = 'BUYER' | 'SUPPLIER';
 // Project only fields shown in discovery. Quotes, free-text cancellation
 // reasons and invitation lists must never reach the screens.
-const summary = z.object({
+const summaryFields = z.object({
   id: rfqIdSchema,
   organizationId: organizationIdSchema,
   aggregationId: aggregationIdSchema,
@@ -25,6 +26,9 @@ const summary = z.object({
   invitedSupplierOrganizationIds: z.unknown().optional(),
   cancelReason: z.unknown().optional(),
 });
+const summary = summaryFields.refine(({ issuedAt, quotationClosingAt }) =>
+  validRfqWindow(issuedAt, quotationClosingAt),
+);
 
 function project<T extends z.infer<typeof summary>>({
   invitedSupplierOrganizationIds,
@@ -60,7 +64,7 @@ const criterion = z
   })
   .refine((value) => value.scoringMethod !== 'PASS_FAIL' || value.maxScore === 1);
 
-export const rfqDetailSchema = summary.extend({
+export const rfqDetailSchema = summary.safeExtend({
   version: z.number().int().positive(),
   procurementNature: z.enum(PROCUREMENT_NATURES),
   closedAt: utcInstant.nullable(),
@@ -73,27 +77,16 @@ export const rfqDetailSchema = summary.extend({
     .refine((rows) => rows.reduce((sum, row) => sum + row.weightBp, 0) === TOTAL_WEIGHT_BP),
 });
 
-// utcInstant accepts offsets and fractions finer than Date.parse's milliseconds.
-function isBefore(left: string, right: string): boolean {
-  const difference = Date.parse(left) - Date.parse(right);
-  if (difference !== 0) return difference < 0;
-  const a = /\.(\d+)/.exec(left)?.[1] ?? '';
-  const b = /\.(\d+)/.exec(right)?.[1] ?? '';
-  const precision = Math.max(a.length, b.length);
-  return a.padEnd(precision, '0') < b.padEnd(precision, '0');
-}
-
 function validLifecycle(row: z.infer<typeof rfqDetailSchema>): boolean {
   const { status, issuedAt, quotationClosingAt, closedAt, cancelledAt } = row;
-  if (!isBefore(issuedAt, quotationClosingAt)) return false;
-  if (closedAt !== null && isBefore(closedAt, quotationClosingAt)) return false;
+  if (closedAt !== null && compareRfqInstants(closedAt, quotationClosingAt) < 0) return false;
 
   // ADR-070 §3 permits cancellation both before and after the close transition.
   switch (status) {
     case 'PUBLISHED':
       return closedAt === null && cancelledAt === null;
     case 'CANCELLED':
-      return cancelledAt !== null && !isBefore(cancelledAt, closedAt ?? issuedAt);
+      return cancelledAt !== null && compareRfqInstants(cancelledAt, closedAt ?? issuedAt) >= 0;
     case 'CLOSED':
     case 'EVALUATING':
     case 'EVALUATED':

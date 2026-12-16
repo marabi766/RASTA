@@ -6,6 +6,7 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
 import { utcInstant } from './instant';
+import { compareRfqInstants, validRfqWindow } from './rfq-instant';
 import { canIssueRfq } from './rfq-capability';
 import { rfqIdSchema } from './rfq-links';
 import type { RfqDetail } from './rfqs';
@@ -109,7 +110,8 @@ export async function closeRfq(
       organizationId: z.literal(organizationId),
       status: z.enum(['CLOSED', 'EVALUATING', 'EVALUATED', 'AWARDED']),
       quotationClosingAt: z.literal(quotationClosingAt),
-      closedAt: utcInstant.refine((value) => Date.parse(value) >= Date.parse(quotationClosingAt)),
+      issuedAt: utcInstant.refine((value) => validRfqWindow(value, quotationClosingAt)).optional(),
+      closedAt: utcInstant.refine((value) => compareRfqInstants(value, quotationClosingAt) >= 0),
       cancelledAt: z.null(),
     }),
     mapping: {

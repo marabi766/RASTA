@@ -125,8 +125,8 @@ const detail = (query: Query = {}): Promise<string> =>
 const closed = { ...rfq, status: 'CLOSED', closedAt: rfq.quotationClosingAt };
 const privateText = 'sealed-marker';
 
-async function closeForm(): Promise<FormData> {
-  answer(rfq);
+async function closeForm(target = rfq): Promise<FormData> {
+  answer(target);
   const html = await detail();
   expect(html).toContain('بستن استعلام');
   expect(html).not.toContain(privateText);
@@ -319,12 +319,27 @@ it('does not turn a configured demand grant into issuer authority after a tenant
   expect(html).not.toContain('بستن استعلام');
 });
 
+it('withholds an early close and accepts the exact signed deadline across offsets', async () => {
+  const quotationClosingAt = '2026-12-20T08:00:00.0009Z';
+  const form = await closeForm({ ...rfq, quotationClosingAt });
+  answer({ ...closed, quotationClosingAt, closedAt: '2026-12-20T08:00:00.0001Z' });
+  const outcome = await submitRfqClose(null, form);
+  expect(outcome).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
+  expect(await submitRfqClose(outcome, form)).toEqual(outcome);
+  const fresh = await closeForm({ ...rfq, quotationClosingAt });
+  answer({ ...closed, quotationClosingAt, closedAt: '2026-12-20T11:30:00.00090+03:30' });
+  await expect(submitRfqClose(null, fresh)).rejects.toThrow(
+    '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(buyer),
+  );
+});
+
 it.each([
   { status: 'PUBLISHED' },
   { id: 'RFQ-2' },
   { organizationId: 'ORG-B' },
   { closedAt: null },
   { closedAt: new Date(Date.parse(rfq.quotationClosingAt) - 1).toISOString() },
+  { issuedAt: '2026-12-20T11:30:00.0001+03:30' },
   { quotationClosingAt: rfq.issuedAt },
   { cancelledAt: rfq.quotationClosingAt },
 ])('does not confirm inconsistent success %j', async (patch) => {
@@ -537,6 +552,15 @@ describe('invited supplier quotation', () => {
       [{ ...quote, rfqId: 'RFQ-2' }, 200],
       [{ ...quote, note: privateText }, 200],
       [{ ...quote, withdrawnAt: rfq.issuedAt }, 200],
+      [
+        {
+          ...quote,
+          status: 'WITHDRAWN',
+          receivedAt: '2026-12-16T08:00:00.0009Z',
+          withdrawnAt: '2026-12-16T08:00:00.0001Z',
+        },
+        200,
+      ],
     ] as const) {
       answer(rfq);
       answer(data, status);
@@ -548,8 +572,8 @@ describe('invited supplier quotation', () => {
     }
   });
 
-  async function draft(): Promise<FormData> {
-    answer(rfq);
+  async function draft(target = rfq): Promise<FormData> {
+    answer(target);
     emptyReceipt();
     const html = await detail();
     expect(html).toContain('پیشنهاد محرمانه');
@@ -562,6 +586,45 @@ describe('invited supplier quotation', () => {
     form.set('note', '  ' + privateText + '  ');
     return form;
   }
+
+  it('checks the exact half-open quotation window before confirming a receipt', async () => {
+    const target = {
+      ...rfq,
+      issuedAt: '2026-12-16T08:00:00.0009Z',
+      quotationClosingAt: '2026-12-20T08:00:00.0009Z',
+    };
+    answer(target);
+    emptyReceipt();
+    expect(await detail()).not.toContain('answer.QUALITY');
+    jest.setSystemTime(Date.parse(target.issuedAt) + 1);
+    const form = await draft(target);
+    for (const receivedAt of ['2026-12-16T08:00:00.0001Z', target.quotationClosingAt]) {
+      answer(target);
+      answer({ ...quote, receivedAt });
+      expect(await submitQuotation(null, form)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: expect.any(String),
+      });
+    }
+    answer(target);
+    answer({ ...quote, receivedAt: '2026-12-20T11:30:00.0008+03:30' });
+    const first = await submitQuotation(null, form);
+    if (first.kind !== 'CONFIRMED' || !first.next) throw new Error('missing next stamp');
+    form.set(BASELINE_FIELD, first.next.baseline);
+    form.set('operation', 'REVISE');
+    form.set('expectedRevision', '1');
+    answer(target);
+    answer({
+      ...quote,
+      revision: 2,
+      receipt: 'c'.repeat(64),
+      receivedAt: '2026-12-20T08:00:00.0007Z',
+    });
+    expect(await submitQuotation(null, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: expect.any(String),
+    });
+  });
 
   it('creates, replaces and finally withdraws the signed revision with separate keys', async () => {
     const form = await draft();
@@ -932,6 +995,7 @@ describe('confidential RFQ issuance from a buyer aggregation', () => {
   it.each([
     { organizationId: 'ORG-B' },
     { aggregationId: 'AGG-2' },
+    { issuedAt: '2026-12-20T11:30:00+03:30' },
     { criteria: rfq.criteria },
     { totalQuantity: ready.totalQuantity + 1 },
     { status: 'CANCELLED' },

@@ -173,7 +173,7 @@ export async function issueRfq(session: WebSession, form: FormData): Promise<Iss
     replayDeadline,
     body,
     schema: rfqDetailSchema
-      .extend({
+      .safeExtend({
         organizationId: z.literal(organizationId),
         aggregationId: z.literal(stamp.id),
         productId: z.literal(stamp.productId),
@@ -187,7 +187,6 @@ export async function issueRfq(session: WebSession, form: FormData): Promise<Iss
       })
       .refine(
         (row) =>
-          Date.parse(row.issuedAt) < Date.parse(row.quotationClosingAt) &&
           row.criteria.length === body.criteria.length &&
           row.criteria.every((criterion, index) => {
             const expected = body.criteria[index];

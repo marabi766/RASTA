@@ -9,6 +9,7 @@ import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
 import { utcInstant } from './instant';
 import { canAccessQuotation } from './rfq-capability';
+import { compareRfqInstants } from './rfq-instant';
 import { rfqIdSchema } from './rfq-links';
 import { fetchRfq, type RfqDetail } from './rfqs';
 import type { WebSession } from './session';
@@ -66,7 +67,7 @@ function open(rfq: RfqDetail, now: number): boolean {
     rfq.status === 'PUBLISHED' &&
     rfq.closedAt === null &&
     rfq.cancelledAt === null &&
-    Date.parse(rfq.issuedAt) <= now &&
+    compareRfqInstants(rfq.issuedAt, new Date(now).toISOString()) <= 0 &&
     now < Date.parse(rfq.quotationClosingAt)
   );
 }
@@ -191,15 +192,18 @@ export async function readQuotation(
 }
 
 function validSnapshot(receipt: QuotationReceipt, rfq: RfqDetail): boolean {
-  const received = Date.parse(receipt.receivedAt);
-  const closing = Date.parse(rfq.quotationClosingAt);
-  if (receipt.rfqId !== rfq.id || received < Date.parse(rfq.issuedAt) || received >= closing)
+  const { receivedAt, withdrawnAt } = receipt;
+  if (
+    receipt.rfqId !== rfq.id ||
+    compareRfqInstants(receivedAt, rfq.issuedAt) < 0 ||
+    compareRfqInstants(receivedAt, rfq.quotationClosingAt) >= 0
+  )
     return false;
   return receipt.status === 'SUBMITTED'
-    ? receipt.withdrawnAt === null
-    : receipt.withdrawnAt !== null &&
-        Date.parse(receipt.withdrawnAt) >= received &&
-        Date.parse(receipt.withdrawnAt) < closing;
+    ? withdrawnAt === null
+    : withdrawnAt !== null &&
+        compareRfqInstants(withdrawnAt, receivedAt) >= 0 &&
+        compareRfqInstants(withdrawnAt, rfq.quotationClosingAt) < 0;
 }
 
 function matches(
@@ -209,7 +213,6 @@ function matches(
   withdraw: boolean,
   expectedRevision = 0,
 ): boolean {
-  const received = Date.parse(receipt.receivedAt);
   if (!validSnapshot(receipt, rfq) || (previous && previous.quotationId !== receipt.quotationId))
     return false;
   if (!withdraw)
@@ -217,7 +220,8 @@ function matches(
       receipt.status === 'SUBMITTED' &&
       receipt.revision === expectedRevision + 1 &&
       (!previous ||
-        (received >= Date.parse(previous.receivedAt) && previous.receipt !== receipt.receipt))
+        (compareRfqInstants(receipt.receivedAt, previous.receivedAt) >= 0 &&
+          previous.receipt !== receipt.receipt))
     );
   return (
     receipt.status === 'WITHDRAWN' &&

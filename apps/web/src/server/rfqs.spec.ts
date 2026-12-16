@@ -500,7 +500,7 @@ it('fails closed on inconsistent criteria or missing lifecycle timestamps', asyn
   }
 });
 
-describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ detail lifecycle', (side) => {
+describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ lifecycle', (side) => {
   const reader =
     side === 'BUYER'
       ? session
@@ -509,6 +509,29 @@ describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ detail lifecycle', (side) 
   const deadline = rfq.quotationClosingAt;
   const early = '2026-12-20T11:29:59.999+03:30';
   const late = '2026-12-20T08:01:00.000Z';
+
+  it.each([
+    ['2026-12-20T11:30:00.0001+03:30', 'OK'],
+    ['2026-12-20T11:30:00.00090+03:30', 'MALFORMED'],
+    ['2026-12-20T03:00:00.00091-05:00', 'MALFORMED'],
+    [late, 'MALFORMED'],
+  ])(
+    'checks issuance %s against the same strict deadline on both reads',
+    async (issuedAt, kind) => {
+      const row = {
+        ...rfq,
+        organizationId,
+        issuedAt,
+        quotationClosingAt: '2026-12-20T08:00:00.0009Z',
+      };
+      reply({ items: [{ ...rfq, organizationId, id: 'RFQ-2' }, row], nextCursor: 'private' });
+      const page = await fetchRfqs(reader, side);
+      expect(page.kind).toBe(kind);
+      if (kind === 'MALFORMED') expect(page).not.toHaveProperty('data');
+      reply(row);
+      expect((await fetchRfq(reader, rfq.id, side)).kind).toBe(kind);
+    },
+  );
 
   function readDetail(fields: {
     status: string;

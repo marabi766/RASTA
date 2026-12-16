@@ -11,6 +11,7 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
 import { utcInstant } from './instant';
+import { compareRfqInstants, validRfqWindow } from './rfq-instant';
 import { canIssueRfq } from './rfq-capability';
 import { rfqIdSchema } from './rfq-links';
 import type { RfqDetail } from './rfqs';
@@ -112,7 +113,7 @@ export function mintRfqCancel(
   });
   if (!input.success) return null;
   const { closedAt, rfqIssuedAt } = input.data;
-  if (closedAt !== null && Date.parse(closedAt) < Date.parse(rfqIssuedAt)) return null;
+  if (closedAt !== null && compareRfqInstants(closedAt, rfqIssuedAt) < 0) return null;
 
   const ttl = demandReplayWindowSeconds();
   const baseline = signPayload(
@@ -171,8 +172,15 @@ export async function cancelRfq(
       status: z.literal('CANCELLED'),
       cancelReasonCode: z.literal(reasonCode),
       issuedAt: z.literal(rfqIssuedAt),
+      quotationClosingAt: utcInstant
+        .refine(
+          (deadline) =>
+            validRfqWindow(rfqIssuedAt, deadline) &&
+            (closedAt === null || compareRfqInstants(closedAt, deadline) >= 0),
+        )
+        .optional(),
       closedAt: z.literal(closedAt),
-      cancelledAt: utcInstant.refine((at) => Date.parse(at) >= Date.parse(closedAt ?? rfqIssuedAt)),
+      cancelledAt: utcInstant.refine((at) => compareRfqInstants(at, closedAt ?? rfqIssuedAt) >= 0),
     }),
     mapping: {
       paths: {},
