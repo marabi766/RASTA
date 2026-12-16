@@ -1,4 +1,11 @@
-import { tokenActiveOrganization, tokenAuthority, type TokenAuthority } from './realm-roles';
+import { organizationIdSchema } from '@rasta/contracts';
+
+import {
+  globalRealmRoles,
+  tokenActiveOrganization,
+  tokenAuthority,
+  type TokenAuthority,
+} from './realm-roles';
 import type { WebSession } from './session';
 
 /** What every reader here needs of a session: its token and its pinned organization. */
@@ -38,7 +45,7 @@ export type SessionTokens = Pick<WebSession, 'accessToken' | 'organizationId'>;
  * A session pinned to **no** organization (a token with no `org_id` at sign-in)
  * acts for none: it sends no header, its tenant-bound pages and actions are
  * refused before anything is sent (`tenant-gate.ts`, `tenantCredential`), and
- * only the person's own pages work (`personalCredential`).
+ * only profile and authorized platform reads can leave the portal.
  *
  * This only decides what the portal draws, which form it accepts and which
  * organization it asks for: the token is not verified here, and the gateway
@@ -194,17 +201,21 @@ export interface GatewayCredential {
   readonly organizationId: string | null;
 }
 
-const minted = new WeakSet<GatewayCredential>();
+type CredentialScope = 'tenant' | 'personal';
+const minted = new WeakMap<GatewayCredential, CredentialScope>();
 
-function mint(accessToken: string, organizationId: string | null): GatewayCredential {
+function mint(
+  accessToken: string,
+  organizationId: string | null,
+  scope: CredentialScope,
+): GatewayCredential {
   const credential: GatewayCredential = Object.freeze({ accessToken, organizationId });
-  minted.add(credential);
+  minted.set(credential, scope);
   return credential;
 }
 
 /**
- * For every call that reads or writes a tenant's data — every call but the
- * person's own profile. Carries the session's organization; throws for a
+ * For tenant reads and writes. Carries the session's organization; throws for a
  * session that acts for none (`NoActingOrganization`) or cannot act
  * (`UnresolvedSessionOrganization`), so nothing is sent that the guard could
  * answer for the token's active organization instead.
@@ -213,18 +224,51 @@ export function tenantCredential(session: SessionTokens): GatewayCredential {
   const organizationId = sessionOrganization(session);
   if (organizationId === undefined) throw new UnresolvedSessionOrganization();
   if (organizationId === null) throw new NoActingOrganization();
-  return mint(session.accessToken, organizationId);
+  return mint(session.accessToken, organizationId, 'tenant');
 }
 
 /**
- * For the person's own record (`/v1/users/me`), which a session pinned to no
- * organization may read too. Still carries the session's organization when it
- * has one, so even this read is answered for the organization the page shows.
+ * For profile and authorized platform reads. Retains the pin when present.
+ * The gateway checks the resolved target even when a page already checked roles.
  */
 export function personalCredential(session: SessionTokens): GatewayCredential {
   const organizationId = sessionOrganization(session);
   if (organizationId === undefined) throw new UnresolvedSessionOrganization();
-  return mint(session.accessToken, organizationId);
+  return mint(session.accessToken, organizationId, 'personal');
+}
+
+const ORGANIZATIONS = '/v1/organizations';
+
+/** Never let a headerless platform read fall back to a newly active tenant after refresh. */
+export function credentialAllowsRequest(
+  credential: GatewayCredential,
+  method: string | undefined,
+  pathname: string,
+): boolean {
+  const scope = minted.get(credential);
+  if (scope === 'tenant') return true;
+  if (scope !== 'personal' || method !== 'GET') return false;
+  if (pathname === '/v1/users/me') return true;
+  if (
+    credential.organizationId === null &&
+    pinnedOrganizationFor(credential.accessToken) !== null
+  ) {
+    return false;
+  }
+
+  const platform = globalRealmRoles(credential.accessToken).includes('SYSTEM_ADMIN');
+  if (pathname === '/v1/audit-events') {
+    const roles = sessionRoles(credential);
+    return (
+      roles !== null && !roles.includes('AUDITOR') && (platform || roles.includes('UNION_ADMIN'))
+    );
+  }
+  if (!platform) return false;
+  if (pathname === ORGANIZATIONS) return true;
+  return (
+    pathname.startsWith(ORGANIZATIONS + '/') &&
+    organizationIdSchema.safeParse(pathname.slice(ORGANIZATIONS.length + 1)).success
+  );
 }
 
 /**

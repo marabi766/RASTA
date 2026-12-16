@@ -20,7 +20,7 @@ import {
   neverSent,
   parseRetryAfter,
 } from './gateway';
-import { tenantCredential } from './session-organization';
+import { personalCredential, tenantCredential } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
 /**
@@ -97,6 +97,82 @@ describe('what goes on the wire', () => {
     }) as typeof fetch;
     return { impl, calls };
   }
+
+  describe('personal credentials', () => {
+    const globalAdmin = { realm_access: { roles: ['SYSTEM_ADMIN'] } };
+    const platform = actingAccessToken(null, [], globalAdmin);
+    const switched = actingAccessToken('ORG-B', [], {
+      org_ids: [ORG, 'ORG-B'],
+      org_roles: [ORG + ':UNION_ADMIN', 'ORG-B:OPERATOR'],
+    });
+
+    it.each([
+      ['/v1/users/me', null, actingAccessToken(null)],
+      ['/v1/users/me', ORG, switched],
+      ['/v1/organizations?limit=100', null, platform],
+      ['/v1/organizations/ORG-B', ORG, actingAccessToken(ORG, ['OPERATOR'], globalAdmin)],
+      ['/v1/audit-events?limit=10', null, platform],
+      ['/v1/audit-events', ORG, switched],
+    ] as const)(
+      'sends GET %s with the session pin %s',
+      async (path, organizationId, accessToken) => {
+        const { impl, calls } = fakeFetch(new Response('{}'));
+        await callGateway({
+          baseUrl: GATEWAY,
+          path,
+          credential: personalCredential({ organizationId, accessToken }),
+          fetchImpl: impl,
+        });
+        expect(calls).toHaveLength(1);
+        const headers = new Headers(calls[0]!.init.headers);
+        expect(headers.get('x-organization-id')).toBe(organizationId);
+        expect(headers.get('authorization')).toBe('Bearer ' + accessToken);
+      },
+    );
+
+    it.each([
+      ['/v1/orders', null, platform],
+      ['/v1/demand-requests', null, platform],
+      ['/v1/rfqs/a/quotations/mine', null, platform],
+      ['/v1/organizations/ORG-B/members', null, platform],
+      ['/v1/organizations/ORG-B%2Fmembers', null, platform],
+      ['/v1/organizations/../orders', null, platform],
+      ['/v1/dashboards/fleet', ORG, TOKEN],
+      ['/v1/organizations', ORG, actingAccessToken(ORG, ['SYSTEM_ADMIN'])],
+      ['/v1/organizations', null, actingAccessToken(ORG, ['OPERATOR'], globalAdmin)],
+      ['/v1/audit-events', ORG, TOKEN],
+      ['/v1/audit-events', ORG, actingAccessToken(ORG, ['AUDITOR', 'UNION_ADMIN'], globalAdmin)],
+      ['/v1/audit-events', null, actingAccessToken(ORG, ['UNION_ADMIN'], globalAdmin)],
+    ] as const)(
+      'refuses GET %s outside the session authority (%s) before fetch',
+      async (path, organizationId, accessToken) => {
+        const { impl, calls } = fakeFetch(new Response('{}'));
+        await expect(
+          callGateway({
+            baseUrl: GATEWAY,
+            path,
+            credential: personalCredential({ organizationId, accessToken }),
+            fetchImpl: impl,
+          }),
+        ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+        expect(calls).toHaveLength(0);
+      },
+    );
+
+    it('never sends a write even to an authorized read path', async () => {
+      const { impl, calls } = fakeFetch(new Response('{}'));
+      await expect(
+        callGatewayWrite({
+          baseUrl: GATEWAY,
+          path: '/v1/organizations',
+          method: 'POST',
+          credential: personalCredential({ organizationId: null, accessToken: platform }),
+          fetchImpl: impl,
+        }),
+      ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+      expect(calls).toHaveLength(0);
+    });
+  });
 
   it('carries the bearer token and a correlation id, and never caches', () => {
     const { impl, calls } = fakeFetch(

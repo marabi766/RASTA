@@ -5,7 +5,11 @@ import { z } from 'zod';
 import { readBoundedJson } from './bounded-body';
 import { moduleEnabled } from './province';
 import { credentialFetch } from './credential-fetch';
-import { credentialHeaders, type GatewayCredential } from './session-organization';
+import {
+  credentialAllowsRequest,
+  credentialHeaders,
+  type GatewayCredential,
+} from './session-organization';
 import { MAX_REQUEST_TIMEOUT_MS } from './unresolved-request-policy';
 
 /**
@@ -159,7 +163,7 @@ export interface GatewayCall {
   readonly path: string;
   /**
    * The bearer **and** the organization this call acts for, minted from the
-   * session by `tenantCredential` (or, for the person's own record only,
+   * session by `tenantCredential` (or, for profile and authorized platform reads,
    * `personalCredential`) in `session-organization.ts` — never a bare token.
    * Sent as `Authorization` and `X-Organization-Id`, so the guard acts for the
    * organization the session is pinned to and refuses the call if the token
@@ -311,8 +315,15 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     throw new Error('a replay deadline needs an idempotency key and a positive safe integer');
   }
   const correlationId = call.correlationId ?? randomUUID();
+  const pathname = new URL(url).pathname;
+  if (!credentialAllowsRequest(call.credential, method, pathname)) {
+    throw new GatewayRequestError(403, correlationId, {
+      code: 'FORBIDDEN',
+      message: 'Credential does not permit this operation',
+    });
+  }
   // Actions can be posted to another page. Enforce the resolved API target independently.
-  if (!moduleEnabled(provinceApiModule(new URL(url).pathname))) {
+  if (!moduleEnabled(provinceApiModule(pathname))) {
     throw new GatewayRequestError(403, correlationId, {
       code: 'FORBIDDEN',
       message: 'This operation is disabled for this deployment',

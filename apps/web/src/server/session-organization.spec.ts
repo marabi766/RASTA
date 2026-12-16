@@ -248,7 +248,7 @@ describe('nothing outside the boundary reads the stored copy', () => {
   /**
    * Every gateway call names the session's organization (task 118): the
    * credential is the only way to send a bearer, and every call site mints it
-   * from the session — `personalCredential` only for the person's own record.
+   * from the session. The gateway also checks the resolved target of personal reads.
    */
   function gatewayCalls(): { file: string; body: string; verified: boolean }[] {
     const CALL = /callGateway(?:<[^>]*>)?\(\{([\s\S]*?)\}\)/g;
@@ -270,11 +270,26 @@ describe('nothing outside the boundary reads the stored copy', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('reserves personalCredential for the current user profile', () => {
+  it('limits personal credentials to the profile and three role-checked read sites', () => {
     const personal = gatewayCalls().filter(({ body }) => body.includes('personalCredential('));
-    expect(
-      personal.map(({ file, body }) => ({ file, me: body.includes("'/v1/users/me'") })),
-    ).toEqual([{ file: 'server/identity.ts', me: true }]);
+    expect(personal.map(({ file, body }) => [file, body.trim().replace(/\s+/g, ' ')])).toEqual([
+      [
+        'server/identity.ts',
+        "baseUrl: env.API_GATEWAY_URL, path: '/v1/users/me', credential: personalCredential(session),",
+      ],
+      [
+        'server/organizations.ts',
+        "baseUrl: webServerEnv().API_GATEWAY_URL, path: '/v1/organizations?limit=100', credential: personalCredential(session),",
+      ],
+      [
+        'server/platform-organizations.ts',
+        'baseUrl: webServerEnv().API_GATEWAY_URL, path, credential: personalCredential(session),',
+      ],
+      [
+        'server/work-report.ts',
+        "baseUrl: webServerEnv().API_GATEWAY_URL, path: '/v1/audit-events?' + params, credential: personalCredential(session),",
+      ],
+    ]);
   });
 
   it('no source but the boundary names the header, mints a credential or reads authority from a bare token', () => {
@@ -313,7 +328,9 @@ describe('nothing outside the boundary reads the stored copy', () => {
     expect(usesSessionCredential('credential,', binding + '\n{ const credential = other;')).toBe(
       false,
     );
-    expect(usesSessionCredential('credential,', binding + '\n{ const session = other;')).toBe(false);
+    expect(usesSessionCredential('credential,', binding + '\n{ const session = other;')).toBe(
+      false,
+    );
     expect(/x-organization-id/i.test("headers: { 'X-Organization-Id': org }")).toBe(true);
   });
 
