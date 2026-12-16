@@ -75,8 +75,9 @@ export class LedgerController {
     summary: 'One account statement, newest first',
     description:
       'Cursor-paginated. Entries are append-only: nothing in this list can ever change, and a ' +
-      'correction appears as a later reversal rather than as an edit. For disabled orders or ' +
-      'unverified links, transactionId is null and description contains the journal type.',
+      'correction appears as a later reversal rather than as an edit. For disabled orders, ' +
+      'disabled rewards or unverified links, transactionId is null and description contains ' +
+      'the journal type.',
   })
   async entries(
     @Param('id') id: string,
@@ -95,8 +96,8 @@ export class LedgerController {
     description:
       'Returns 404 for a journal belonging to another organization. A journal that has been ' +
       'reversed is unchanged — the reversal is a separate journal whose `reversesId` points ' +
-      'back here. For disabled orders or unverified links, transactionId and reversalReason ' +
-      'are null and description contains the journal type.',
+      'back here. For disabled orders, disabled rewards or unverified links, transactionId and ' +
+      'reversalReason are null and description contains the journal type.',
   })
   async journal(@Param('id') id: string): Promise<JournalView> {
     assertNotAuditor();

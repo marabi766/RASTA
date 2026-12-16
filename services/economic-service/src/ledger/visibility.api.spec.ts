@@ -65,22 +65,27 @@ const settlement = {
   transactionId: 'TX_OTHER',
   description: 'settlement',
 };
+const reward: JournalRow = {
+  ...hold,
+  id: 'grant',
+  journalType: 'REWARD_GRANT',
+  transactionId: null,
+  description: 'Reward RWD_SAMPLE for SAMPLE_TRIGGER',
+};
+// A malformed grant must not inherit visibility from a valid transaction.
+const linkedReward = { ...reward, id: 'linked-grant', transactionId: procurement.transactionId };
 const rows = [
   hold,
+  reward,
   procurement,
   reversal,
   settlement,
+  linkedReward,
   { ...hold, id: 'missing', transactionId: 'TX_UNKNOWN' },
   { ...hold, id: 'wrong-owner', transactionId: 'TX_OTHER' },
   { ...hold, id: 'unlinked', transactionId: null },
   { ...reversal, id: 'inconsistent', transactionId: 'TX_GROUP' },
-  {
-    ...hold,
-    id: 'reward',
-    journalType: 'REWARD_GRANT',
-    transactionId: null,
-    description: 'reward credit',
-  },
+  { ...reward, id: 'reversing-grant', reversesId: reward.id },
 ];
 function entry(journal: JournalRow): EntryRow {
   return {
@@ -98,7 +103,7 @@ describe('ledger HTTP visibility', () => {
   let db: DatabaseSync;
   let roles: string[];
   let organizationId: string;
-  const env = { RASTA_PROVINCE_PROFILE: '' };
+  const env: { RASTA_PROVINCE_PROFILE: string | undefined } = { RASTA_PROVINCE_PROFILE: undefined };
   // Execute the repository query with its bound parameters, omitting only PostgreSQL enum casts.
   const read = jest.fn(async (query: Prisma.Sql) =>
     db.prepare(query.sql.replace(/::"TransactionType"/g, '')).all(...(query.values as string[])),
@@ -247,16 +252,68 @@ describe('ledger HTTP visibility', () => {
     });
     expect(read).toHaveBeenCalledTimes(1);
   });
-  it('preserves ordinary non-order and reward details', async () => {
-    for (const j of [procurement, rows[rows.length - 1]!]) {
-      const response = await request(app.getHttpServer())
-        .get(path + '/journals/' + j.id)
+  it('preserves ordinary non-order details', async () => {
+    const response = await request(app.getHttpServer())
+      .get(path + '/journals/' + procurement.id)
+      .expect(200);
+    expect(response.body).toMatchObject({
+      transactionId: procurement.transactionId,
+      description: procurement.description,
+    });
+  });
+  it.each([
+    { selection: undefined, enabled: false },
+    { selection: profile(['parts']), enabled: false },
+    { selection: '{"modules":["rewards"]', enabled: false },
+    { selection: profile(['rewards', 'rewards']), enabled: false },
+    { selection: profile(['rewards', 'rfq']), enabled: false },
+    { selection: profile(['rewards']), enabled: true },
+    { selection: profile(['parts', 'rewards']), enabled: true },
+  ])(
+    'gates reward text on journals and statements for $selection',
+    async ({ selection, enabled }) => {
+      env.RASTA_PROVINCE_PROFILE = selection;
+      const journal = await request(app.getHttpServer())
+        .get(path + '/journals/' + reward.id)
         .expect(200);
-      expect(response.body).toMatchObject({
-        transactionId: j.transactionId,
-        description: j.description,
+      const page = await request(app.getHttpServer()).get(statement).expect(200);
+      const description = enabled ? reward.description : reward.journalType;
+      expect(journal.body).toMatchObject({
+        description,
+        transactionId: null,
+        entries: reward.entries.map((e) => ({ ...e, amountMinor: '9007199254740993' })),
       });
-    }
+      expect(page.body.items).toContainEqual(
+        expect.objectContaining({
+          journalId: reward.id,
+          description,
+          amountMinor: '9007199254740993',
+        }),
+      );
+      for (const journalId of [linkedReward.id, 'reversing-grant']) {
+        expect(page.body.items).toContainEqual(
+          expect.objectContaining({
+            journalId,
+            description: reward.journalType,
+            transactionId: null,
+          }),
+        );
+      }
+      if (!enabled) {
+        for (const response of [journal, page]) {
+          expect(response.text).not.toContain('RWD_SAMPLE');
+          expect(response.text).not.toContain('SAMPLE_TRIGGER');
+        }
+      }
+    },
+  );
+  it('does not grant access to orders or foreign rewards when only rewards are enabled', async () => {
+    env.RASTA_PROVINCE_PROFILE = profile(['rewards']);
+    db.prepare('UPDATE journal SET organization_id = ? WHERE id = ?').run('seller', reward.id);
+    const page = await request(app.getHttpServer()).get(statement).expect(200);
+    expect(page.text).not.toContain('TX_PRIVATE');
+    expect(page.text).not.toContain('RWD_SAMPLE');
+    expect(page.text).not.toContain('SAMPLE_TRIGGER');
   });
   it('does not disclose a cross-tenant header when only a third party owns a leg', async () => {
     db.exec("UPDATE ledger_entry SET organization_id = 'third-party'");

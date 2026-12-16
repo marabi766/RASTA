@@ -333,10 +333,11 @@ export class LedgerService {
   }
 
   private disclosableJournalIds(ids: readonly string[]): Promise<ReadonlySet<string>> {
-    return this.repository.disclosableJournalIds(
-      ids,
-      moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts'),
-    );
+    const profile = this.env.RASTA_PROVINCE_PROFILE;
+    return this.repository.disclosableJournalIds(ids, {
+      partsEnabled: moduleSelected(profile, 'parts'),
+      rewardsEnabled: moduleSelected(profile, 'rewards'),
+    });
   }
 
   async getAccount(id: string) {

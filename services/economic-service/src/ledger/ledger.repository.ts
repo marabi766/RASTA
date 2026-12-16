@@ -225,13 +225,17 @@ export class LedgerRepository {
    */
   async disclosableJournalIds(
     ids: readonly string[],
-    partsEnabled: boolean,
+    selection: { partsEnabled: boolean; rewardsEnabled: boolean },
   ): Promise<ReadonlySet<string>> {
     if (!ids.length) return new Set();
     const organizationId = getOrganizationId();
-    const allowedType = partsEnabled
+    const allowedType = selection.partsEnabled
       ? Prisma.empty
       : Prisma.sql`AND t.transaction_type <> ${ORDER_OBLIGATION_TYPE}::"TransactionType"`;
+    // Reward credits have no transaction. A stray link must never authorize their free text.
+    const allowedReward = selection.rewardsEnabled
+      ? Prisma.sql`OR (j.journal_type = 'REWARD_GRANT' AND j.transaction_id IS NULL AND j.reverses_id IS NULL)`
+      : Prisma.empty;
     const rows = await this.client.$queryRaw<{ id: string }[]>(Prisma.sql`
       SELECT j.id FROM journal j
       LEFT JOIN "transaction" t ON t.id = j.transaction_id AND t.organization_id = j.organization_id
@@ -242,9 +246,9 @@ export class LedgerRepository {
           SELECT 1 FROM ledger_entry e WHERE e.journal_id = j.id AND e.organization_id = ${organizationId}
         ))
         AND (
-          (t.id IS NOT NULL ${allowedType}
+          (j.journal_type <> 'REWARD_GRANT' AND t.id IS NOT NULL ${allowedType}
             AND (j.reverses_id IS NULL OR original.transaction_id = t.id))
-          OR (j.transaction_id IS NULL AND j.journal_type = 'REWARD_GRANT' AND j.reverses_id IS NULL)
+          ${allowedReward}
         )
     `);
     return new Set(rows.map(({ id }) => id));
