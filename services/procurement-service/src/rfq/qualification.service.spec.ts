@@ -88,6 +88,7 @@ async function fixture() {
   const current = { ...bid };
   const proofs: IdempotencyKey[] = [];
   const records: IdempotencyKey[] = [];
+  const heads: IdempotencyKey[] = [];
   let inTx = false;
   const outside = jest.fn();
   const now = jest.fn(async () => at);
@@ -109,7 +110,7 @@ async function fixture() {
       ),
       findFirst: jest.fn(
         async ({ where }: { where: Pick<IdempotencyKey, 'organizationId' | 'endpoint' | 'key'> }) =>
-          records.find(
+          [...records, ...heads].find(
             (r) =>
               r.organizationId === where.organizationId &&
               r.endpoint === where.endpoint &&
@@ -118,8 +119,34 @@ async function fixture() {
       ),
       create: jest.fn(async ({ data }: { data: IdempotencyKey }) => {
         expect(inTx).toBe(true);
-        records.push(data);
+        if (data.endpoint === 'internal:rfq-scoring-head:v1:' + id) heads.push(data);
+        else records.push(data);
       }),
+      updateMany: jest.fn(
+        async ({
+          where,
+          data,
+        }: {
+          where: Pick<
+            IdempotencyKey,
+            'organizationId' | 'endpoint' | 'key' | 'requestHash' | 'state'
+          >;
+          data: Pick<IdempotencyKey, 'requestHash' | 'responseBody'>;
+        }) => {
+          expect(inTx).toBe(true);
+          const head = heads.find(
+            (row) =>
+              row.organizationId === where.organizationId &&
+              row.endpoint === where.endpoint &&
+              row.key === where.key &&
+              row.requestHash === where.requestHash &&
+              row.state === where.state,
+          );
+          if (!head) return { count: 0 };
+          Object.assign(head, data);
+          return { count: 1 };
+        },
+      ),
     },
   };
   let tail = Promise.resolve();
@@ -296,6 +323,7 @@ async function fixture() {
     locked,
     current,
     records,
+    heads,
     proofs,
     read,
     live,
@@ -783,6 +811,108 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
 
 describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   const other = { userId: 'USR_TWO', subject: 'sub2' };
+
+  const correction: Scoring = { ...score, expectedRevision: 1, scoreScaled: 900 };
+  it.each([recusal, correction])(
+    'rejects replay of a surviving score and reuse of sequence two after losing the last $kind',
+    async (last) => {
+      const f = await fixture();
+      await f.call();
+      const first = await f.call(score, {}, 'first');
+      const second = await f.call(last, {}, 'second');
+      await expect(f.call(score, {}, 'first')).resolves.toEqual(first);
+      await expect(f.call(last, {}, 'second')).resolves.toEqual(second);
+      expect(f.records.pop()?.responseBody).toMatchObject({ command: last });
+      await expect(f.call(score, {}, 'first')).rejects.toMatchObject({ status: 500 });
+      await expect(f.call(correction, {}, 'new')).rejects.toMatchObject({ status: 500 });
+      expect(f.records).toHaveLength(2);
+      expect(f.enqueue).toHaveBeenCalledTimes(3);
+      expect(f.saved.has('new')).toBe(false);
+    },
+  );
+
+  it('refuses to restart scoring after complete deletion of the decision log', async () => {
+    const f = await fixture();
+    await f.call();
+    await f.call(score, {}, 'first');
+    await f.call(recusal, {}, 'out');
+    f.records.splice(1);
+    await expect(f.call(score, {}, 'new')).rejects.toMatchObject({ status: 500 });
+    await expect(f.call(recusal, {}, 'out')).rejects.toMatchObject({ status: 500 });
+    expect(f.records).toHaveLength(1);
+    expect(f.enqueue).toHaveBeenCalledTimes(3);
+  });
+
+  it('pins the exact tail even when another individually authentic decision has the same sequence', async () => {
+    const f = await fixture();
+    await f.call();
+    const initial = { ...f.heads[0]! };
+    await f.call(recusal, {}, 'out');
+    const recused = { ...f.heads[0]! };
+    // Simulate two valid branches from the same qualification, then mix their evidence.
+    f.records.pop();
+    f.heads[0] = initial;
+    await f.call(score, {}, 'first');
+    f.heads[0] = recused;
+    await expect(f.call(score, {}, 'first')).rejects.toMatchObject({ status: 500 });
+    await expect(f.call(correction, {}, 'new')).rejects.toMatchObject({ status: 500 });
+  });
+
+  it.each(['missing', 'foreign tenant', 'forged reset'])(
+    'never seeds scoring from a %s head, including after a qualification retry',
+    async (damage) => {
+      const f = await fixture();
+      await f.call();
+      expect(f.heads).toMatchObject([
+        {
+          organizationId,
+          key: quotationId,
+          responseBody: { count: 0, tailDigest: null },
+        },
+      ]);
+      await f.call(recusal, {}, 'out');
+      f.records.pop();
+      if (damage === 'missing') f.heads.pop();
+      if (damage === 'foreign tenant') f.heads[0]!.organizationId = supplier;
+      if (damage === 'forged reset') f.heads[0]!.responseBody = { count: 0, tailDigest: null };
+      await f.call(approve, {}, 'after-expiry');
+      await expect(f.call(score, {}, 'new')).rejects.toMatchObject({ status: 500 });
+      expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(f.records).toHaveLength(1);
+      expect(f.enqueue).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('requires exactly one matching head update before appending or completing a claim', async () => {
+    const f = await fixture();
+    await f.call();
+    const initial = { ...f.heads[0]! };
+    f.tx.idempotencyKey.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(f.call(score, {}, 'first')).rejects.toMatchObject({ status: 500 });
+    expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          organizationId,
+          endpoint: initial.endpoint,
+          key: quotationId,
+          requestHash: initial.requestHash,
+          state: 'COMPLETED',
+        },
+      }),
+    );
+    expect(f.records).toHaveLength(1);
+    expect(f.saved.has('first')).toBe(false);
+    expect(f.enqueue).toHaveBeenCalledTimes(1);
+    const receipt = await f.call(score, {}, 'first');
+    const updated = { ...f.heads[0]! };
+    expect(updated.responseBody).toEqual({
+      count: 1,
+      tailDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    await expect(f.call(score, {}, 'first')).resolves.toEqual(receipt);
+    expect(f.heads).toEqual([updated]);
+    expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(2);
+  });
 
   it.each([score, recusal])('requires opening evidence on $kind replay', async (command) => {
     const f = await fixture();

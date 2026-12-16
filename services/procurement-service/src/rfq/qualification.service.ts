@@ -16,7 +16,7 @@ import type { RfqKeyProvider } from './key-provider';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import { previousQualification, recordQualification, type OpenBid } from './qualification-record';
 import { QUALIFY_ENDPOINT, type Evaluation, type EvaluationResult } from './qualification.dto';
-import { recordScoring, replayScoring, scoringHasher } from './scoring-record';
+import { initializeScoring, recordScoring, replayScoring, scoringHasher } from './scoring-record';
 import { RfqRepository } from './rfq.repository';
 import {
   assertFreshStanding,
@@ -141,6 +141,8 @@ export class RfqQualificationService {
               { actorId, command, eligibleAsOf },
               now,
             );
+            if (command.qualified)
+              await initializeScoring(tx, this.keys, locked, current, { actorId, at: now });
             await this.publisher.enqueue(tx, {
               eventName: 'RFQ_QUALIFICATION',
               organizationId,

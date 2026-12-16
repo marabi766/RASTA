@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { currentActor, RastaError } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
 import { z } from 'zod';
@@ -22,6 +23,9 @@ const recordSchema = z.strictObject({
 });
 type RecordBody = z.infer<typeof recordSchema>;
 type Entry = RecordBody & { at: Date };
+type Head = { count: number; tailDigest: string | null };
+type Qualification = { actorId: string; at: Date };
+type Address = { organizationId: string; endpoint: string; key: string };
 
 export function scoringHasher(
   keys: RfqKeyProvider,
@@ -73,10 +77,23 @@ function scope(rfq: Rfq, bid: OpenBid): { organizationId: string; endpoint: stri
   };
 }
 
-function binding(rfq: Rfq, bid: OpenBid, key: string, body: RecordBody, at: Date): object {
+function headScope(rfq: Rfq, bid: OpenBid): Address {
   return {
-    ...scope(rfq, bid),
-    key,
+    organizationId: rfq.organizationId,
+    endpoint: 'internal:rfq-scoring-head:v1:' + rfq.id,
+    key: bid.id,
+  };
+}
+
+function binding(
+  rfq: Rfq,
+  bid: OpenBid,
+  address: Address,
+  body: RecordBody | Head,
+  at: Date,
+): object {
+  return {
+    ...address,
     version: rfq.version,
     criteriaDigest: rfq.criteriaDigest,
     revision: bid.revision,
@@ -85,6 +102,54 @@ function binding(rfq: Rfq, bid: OpenBid, key: string, body: RecordBody, at: Date
     body,
     at: at.toISOString(),
   };
+}
+
+// Chain the salted decision MACs in sequence order. The head has its own MAC and
+// lives outside the decision namespace, including when there are no decisions.
+function advance(head: Head, requestHash: string): Head {
+  return {
+    count: head.count + 1,
+    tailDigest: createHash('sha256')
+      .update(canonicalize([head.tailDigest, requestHash]))
+      .digest('hex'),
+  };
+}
+
+function signedHead(
+  keys: RfqKeyProvider,
+  rfq: Rfq,
+  bid: OpenBid,
+  qualification: Qualification,
+  body: Head,
+): { responseBody: Head; requestHash: string } {
+  return {
+    responseBody: body,
+    requestHash: scoringHasher(keys, rfq.organizationId, qualification.actorId).hash(
+      binding(rfq, bid, headScope(rfq, bid), body, qualification.at),
+    ),
+  };
+}
+
+// Only a new positive qualification may establish an empty history. Never
+// reconstruct a missing head from a potentially truncated prefix.
+export async function initializeScoring(
+  tx: ExtendedPrismaClient,
+  keys: RfqKeyProvider,
+  rfq: Rfq,
+  bid: OpenBid,
+  qualification: Qualification,
+): Promise<void> {
+  await tx.idempotencyKey.create({
+    data: {
+      ...headScope(rfq, bid),
+      ...signedHead(keys, rfq, bid, qualification, { count: 0, tailDigest: null }),
+      state: 'COMPLETED',
+      responseStatus: 201,
+      claimToken: randomUUID(),
+      createdAt: qualification.at,
+      expiresAt: permanent,
+    },
+  });
 }
 
 function sequence(index: number): string {
@@ -96,13 +161,14 @@ async function history(
   keys: RfqKeyProvider,
   rfq: Rfq,
   bid: OpenBid,
-): Promise<Entry[]> {
+): Promise<{ entries: Entry[]; head: Head; headHash: string; qualification: Qualification }> {
   const qualification = await readQualification(db, keys, rfq, bid);
   if (!qualification?.command.qualified)
     throw ruleRefusal('Qualified quotation required', 'qualification', ['QUOTATION_NOT_QUALIFIED']);
   const where = scope(rfq, bid);
   const rows = await db.idempotencyKey.findMany({ where, orderBy: { key: 'asc' } });
-  return rows.map((row, index) => {
+  let head: Head = { count: 0, tailDigest: null };
+  const entries = rows.map((row, index) => {
     const parsed = recordSchema.safeParse(row.responseBody);
     if (
       !parsed.success ||
@@ -115,12 +181,32 @@ async function history(
       parsed.data.command.quotationId !== bid.id ||
       !scoringHasher(keys, rfq.organizationId, parsed.data.actorId).matches(
         row.requestHash,
-        binding(rfq, bid, row.key, parsed.data, row.createdAt),
+        binding(rfq, bid, { ...where, key: row.key }, parsed.data, row.createdAt),
       )
     )
       throw RastaError.internal('Invalid scoring history');
+    head = advance(head, row.requestHash);
     return { ...parsed.data, at: row.createdAt };
   });
+  const address = headScope(rfq, bid);
+  const stored = await db.idempotencyKey.findFirst({ where: address });
+  if (
+    !stored ||
+    stored.organizationId !== address.organizationId ||
+    stored.endpoint !== address.endpoint ||
+    stored.key !== address.key ||
+    stored.state !== 'COMPLETED' ||
+    stored.responseStatus !== 201 ||
+    stored.createdAt.getTime() !== qualification.at.getTime() ||
+    stored.expiresAt.getTime() !== permanent.getTime() ||
+    !isDeepStrictEqual(stored.responseBody, head) ||
+    !scoringHasher(keys, rfq.organizationId, qualification.actorId).matches(
+      stored.requestHash,
+      binding(rfq, bid, address, head, qualification.at),
+    )
+  )
+    throw RastaError.internal('Invalid scoring history');
+  return { entries, head, headHash: stored.requestHash, qualification };
 }
 
 function receipt(rfq: Rfq, bid: OpenBid, command: Scoring, at: Date): ScoringResult {
@@ -143,8 +229,8 @@ export async function replayScoring(
   command: Scoring,
 ): Promise<ScoringResult> {
   const requested = decision(bid, command);
-  const rows = await history(db, keys, rfq, bid);
-  const match = rows.find(
+  const { entries } = await history(db, keys, rfq, bid);
+  const match = entries.find(
     (row) =>
       row.actorId === requested.actorId && canonicalize(row.command) === canonicalize(command),
   );
@@ -164,7 +250,7 @@ export async function recordScoring(
   freshTime: () => Promise<Date>,
 ): Promise<ScoringResult> {
   const body = decision(bid, command);
-  const rows = await history(tx, keys, rfq, bid);
+  const { entries, head, headHash, qualification } = await history(tx, keys, rfq, bid);
   const criteria = await tx.rfqCriterion.findMany({
     where: { organizationId: rfq.organizationId, rfqId: rfq.id },
     orderBy: { position: 'asc' },
@@ -178,19 +264,23 @@ export async function recordScoring(
   )
     throw RastaError.internal('Invalid frozen criteria');
   assertScoringAllowed(
-    rows.map((row) => ({ evaluator: evaluator(bid, row), command: row.command })),
+    entries.map((row) => ({ evaluator: evaluator(bid, row), command: row.command })),
     { evaluator: evaluator(bid, body), command },
     frozen.data,
   );
   const at = await freshTime();
-  const key = sequence(rows.length);
+  const address = { ...scope(rfq, bid), key: sequence(head.count) };
   const requestHash = scoringHasher(keys, rfq.organizationId, body.actorId).hash(
-    binding(rfq, bid, key, body, at),
+    binding(rfq, bid, address, body, at),
   );
+  const updated = await tx.idempotencyKey.updateMany({
+    where: { ...headScope(rfq, bid), requestHash: headHash, state: 'COMPLETED' },
+    data: signedHead(keys, rfq, bid, qualification, advance(head, requestHash)),
+  });
+  if (updated.count !== 1) throw RastaError.internal('Invalid scoring history');
   await tx.idempotencyKey.create({
     data: {
-      ...scope(rfq, bid),
-      key,
+      ...address,
       requestHash,
       responseBody: body,
       state: 'COMPLETED',
