@@ -96,7 +96,55 @@ const HOLD = {
   placedAt: '2026-02-01T00:00:00.000Z',
 };
 
+const MAX_MINOR = '9223372036854775807';
+const OVER_MAX = '9223372036854775808';
+
 describe('the wallet', () => {
+  it.each([
+    ['0', '0', '0'],
+    [MAX_MINOR, MAX_MINOR, '0'],
+    [MAX_MINOR, '0', MAX_MINOR],
+    [MAX_MINOR, '1', '9223372036854775806'],
+  ])('preserves exact balances for %s minus %s', async (ledger, pending, available) => {
+    const wallet = {
+      ...WALLET,
+      ledgerBalanceMinor: ledger,
+      pendingBalanceMinor: pending,
+      availableBalanceMinor: available,
+    };
+    expect(await withFetch(answering(wallet).impl, () => fetchWallet(SESSION))).toEqual({
+      kind: 'OK',
+      data: wallet,
+    });
+  });
+
+  it.each([
+    ['inflated available', '100', '10', '900'],
+    ['one unit off above safe integer precision', MAX_MINOR, '1', MAX_MINOR],
+    ['negative ledger', '-1', '0', '-1'],
+    ['negative pending', '100', '-1', '101'],
+    ['overdrawn wallet', '100', '101', '-1'],
+    ['overflowing ledger', OVER_MAX, '1', MAX_MINOR],
+    ['fractional ledger', '100.5', '10', '90'],
+    ['fractional pending', '100', '10.5', '90'],
+    ['fractional available', '100', '10', '90.5'],
+    ['blank', '100', '', '100'],
+    ['hexadecimal', '100', '0xa', '90'],
+    ['padded', '100', '010', '90'],
+    ['JSON number', 100, '10', '90'],
+  ])('returns only MALFORMED and correlation for %s', async (_, ledger, pending, available) => {
+    const { impl } = answering({
+      ...WALLET,
+      ledgerBalanceMinor: ledger,
+      pendingBalanceMinor: pending,
+      availableBalanceMinor: available,
+    });
+    expect(await withFetch(impl, () => fetchWallet(SESSION))).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
   it('checks the requested currency even when it is not the default', async () => {
     const usd = { ...WALLET, currency: 'USD' };
     const { impl, urls } = answering(usd);
@@ -140,6 +188,26 @@ describe('the wallet', () => {
 });
 
 describe('escrow holds', () => {
+  it.each(['1', MAX_MINOR])('accepts a positive hold of %s minor units', async (amountMinor) => {
+    const hold = { ...HOLD, amountMinor };
+    const { impl } = answering({ items: [hold] });
+    expect(await withFetch(impl, () => fetchHolds(SESSION, WALLET.id))).toEqual({
+      kind: 'OK',
+      data: { items: [{ ...hold, resolvedAt: null, resolutionNote: null }] },
+    });
+  });
+
+  it.each(['0', '-1', '1.5', '1e3', ' 1', '01', OVER_MAX, '9'.repeat(100), 1])(
+    'rejects the entire holds page for invalid amount %p',
+    async (amountMinor) => {
+      const { impl } = answering({ items: [HOLD, { ...HOLD, id: 'HLD_2', amountMinor }] });
+      expect(await withFetch(impl, () => fetchHolds(SESSION, WALLET.id))).toEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    },
+  );
+
   it('accepts a matching hold in the selected wallet currency only', async () => {
     const usd = { ...HOLD, currency: 'USD' };
     const { impl } = answering({ items: [usd] });
@@ -207,6 +275,9 @@ describe('wallet page response isolation', () => {
     ],
     ['previous wallet after a switch', { ...refreshed, organizationId: 'ORG_2' }, WALLET],
     ['wrong currency', SESSION, { ...WALLET, currency: 'USD' }],
+    ['inconsistent balances', SESSION, { ...WALLET, availableBalanceMinor: '900000' }],
+    ['fractional balance', SESSION, { ...WALLET, pendingBalanceMinor: '1.5' }],
+    ['fractional hold in mixed holds', SESSION, WALLET, { amountMinor: '1.5' }],
     ['wrong wallet in mixed holds', SESSION, WALLET, { walletId: 'WLT_2' }],
     ['wrong currency in mixed holds', SESSION, WALLET, { currency: 'USD' }],
   ] as const)(

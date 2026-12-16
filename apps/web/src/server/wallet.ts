@@ -1,3 +1,4 @@
+import { amountMinorSchema, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
 import { actingOrganizationId, tenantCredential } from './session-organization';
@@ -24,24 +25,37 @@ import type { ReadResult } from './assets';
  * that sentence rather than writing its own, so the two can never disagree.
  */
 
-const walletSchema = z.object({
-  id: z.string(),
-  organizationId: z.string(),
-  currency: z.string(),
-  status: z.string(),
-  ledgerBalanceMinor: z.string(),
-  pendingBalanceMinor: z.string(),
-  availableBalanceMinor: z.string(),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-});
+// economic-service emits canonical decimals. Abort before either the contract
+// or the wallet refinement can call BigInt on oversized or malformed text.
+const balanceMinor = z
+  .string()
+  .max(MAX_AMOUNT_MINOR.toString().length, { abort: true })
+  .regex(/^(0|[1-9]\d*)$/, { abort: true })
+  .pipe(amountMinorSchema);
+
+const walletSchema = z
+  .object({
+    id: z.string(),
+    organizationId: z.string(),
+    currency: z.string(),
+    status: z.string(),
+    ledgerBalanceMinor: balanceMinor,
+    pendingBalanceMinor: balanceMinor,
+    availableBalanceMinor: balanceMinor,
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .refine(
+    ({ availableBalanceMinor, ledgerBalanceMinor, pendingBalanceMinor }) =>
+      BigInt(availableBalanceMinor) === BigInt(ledgerBalanceMinor) - BigInt(pendingBalanceMinor),
+  );
 
 export type Wallet = z.infer<typeof walletSchema>;
 
 const holdSchema = z.object({
   id: z.string(),
   walletId: z.string(),
-  amountMinor: z.string(),
+  amountMinor: balanceMinor.refine((amount) => amount !== '0'),
   currency: z.string(),
   status: z.string(),
   reference: z.string(),
