@@ -1,9 +1,11 @@
+import { randomBytes } from 'node:crypto';
 import { Logger } from '@nestjs/common';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import { QuotationService } from '../quotation/quotation.service';
 import { criteriaDigest } from './dto';
+import { EnvKekProvider } from './key-provider';
 import { RfqService } from './rfq.service';
 import type { StandingOfOrganization } from './supplier-standing.client';
 
@@ -57,16 +59,22 @@ function fixture(
     id === supplier ? { ...eligible, ...changes } : { ...eligible, organizationId: id },
   );
   const standing = { fetchStanding };
-  const transaction = jest.fn(async (work: (tx: object) => Promise<unknown>) => work({}));
+  const createProof = jest.fn();
+  const transaction = jest.fn(async (work: (tx: object) => Promise<unknown>) =>
+    work({ idempotencyKey: { create: createProof } }),
+  );
   const prisma = { client: {}, transaction };
   const fence = { hold: jest.fn(), complete: jest.fn() };
   const publisher = { enqueue: jest.fn() };
-  const keys = { wrap: jest.fn() };
+  const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
+  jest.spyOn(keys, 'wrap');
   const window = {
     id: 'AGG_1',
     organizationId: buyer,
     version: 1,
     status: 'READY',
+    productId: 'PRD_1',
+    totalQuantity: 1n,
     demandIdsSha256: 'digest',
   };
   const criteria = [
@@ -208,12 +216,43 @@ function fixture(
       expect(write).not.toHaveBeenCalled();
     }
   };
-  return { run, transaction, keys, wait, assertNoWrites, rfqs, demands, publisher, fence };
+  return {
+    run,
+    transaction,
+    createProof,
+    keys,
+    wait,
+    assertNoWrites,
+    rfqs,
+    demands,
+    publisher,
+    fence,
+  };
 }
+
+it('cannot complete issuance without inserting issuer evidence in the same transaction', async () => {
+  const f = fixture('issue', {}, { lockWaitMs: 0 });
+  const failure = new Error('proof insert failed');
+  f.createProof.mockRejectedValueOnce(failure);
+  await expect(f.run()).rejects.toBe(failure);
+  expect(f.transaction).toHaveBeenCalledTimes(1);
+  const [tx, issued] = f.rfqs.insertRfq.mock.calls[0]!;
+  expect(tx.idempotencyKey.create).toBe(f.createProof);
+  expect(f.createProof.mock.calls[0]?.[0].data).toMatchObject({
+    organizationId: buyer,
+    key: issued.id,
+    createdAt: issued.issuedAt,
+    responseBody: {
+      issuer: expect.stringMatching(/^[0-9a-f]{64}$/),
+      subject: expect.stringMatching(/^[0-9a-f]{64}$/),
+    },
+  });
+  expect(f.publisher.enqueue).not.toHaveBeenCalled();
+  expect(f.fence.complete).not.toHaveBeenCalled();
+});
 
 it('audits issue membership expired at lock while supplier standing remains fresh', async () => {
   const f = fixture('issue', {}, { membershipAgeMs: 29_900, lockWaitMs: 101 });
-  f.keys.wrap.mockReturnValue({});
   await expect(f.run()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
   expect(f.wait).toHaveBeenCalledTimes(1);
   expect(f.rfqs.insertRfq).not.toHaveBeenCalled();

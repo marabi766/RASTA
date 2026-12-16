@@ -9,6 +9,8 @@ import {
   type RequestHasher,
   type IdempotentRequest,
 } from '../shared/idempotency';
+import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { recordIssuer } from './issuer-proof';
 import { criteriaDigest, type Criterion } from './dto';
 import { EnvKekProvider } from './key-provider';
 import {
@@ -60,6 +62,8 @@ function fixture() {
     id,
     organizationId,
     issuedBy: actorId,
+    issuedAt: at,
+    kekId: 'v1',
     version: 3,
     status: 'EVALUATING',
     closedAt: at,
@@ -94,7 +98,15 @@ function fixture() {
             (r) => r.organizationId === where.organizationId && r.endpoint === where.endpoint,
           ),
       ),
-      findFirst: jest.fn(async () => records[0] ?? null),
+      findFirst: jest.fn(
+        async ({ where }: { where: Pick<IdempotencyKey, 'organizationId' | 'endpoint' | 'key'> }) =>
+          records.find(
+            (r) =>
+              r.organizationId === where.organizationId &&
+              r.endpoint === where.endpoint &&
+              r.key === where.key,
+          ) ?? null,
+      ),
       create: jest.fn(async ({ data }: { data: IdempotencyKey }) => {
         expect(inTx).toBe(true);
         records.push(data);
@@ -185,31 +197,41 @@ function fixture() {
       env,
     ] as unknown as ConstructorParameters<typeof RfqQualificationService>),
   );
+  const context = (overrides: Partial<RequestContext>): RequestContext =>
+    ({
+      requestId: 'req',
+      correlationId: 'corr',
+      startedAt: 0,
+      authType: 'USER',
+      userId: actorId,
+      issuer: 'issuer',
+      subject: 'sub1',
+      platformUserId: true,
+      roles,
+      organizationId,
+      organizationIds: [organizationId],
+      ...overrides,
+    }) as RequestContext;
+  const issue = async (overrides: Partial<RequestContext> = {}): Promise<void> => {
+    rfq.issuedBy = locked.issuedBy = 'USR_ISSUER';
+    env.PROCUREMENT_COI_RULES.push('EVALUATOR_NOT_RFQ_ISSUER');
+    await runWithContext(
+      context({ userId: rfq.issuedBy, subject: 'issuer-subject', ...overrides }),
+      () =>
+        prisma.transaction((db) => recordIssuer(db as unknown as ExtendedPrismaClient, keys, rfq)),
+    );
+  };
   const call = (
     command: Evaluation = approve,
     overrides: Partial<RequestContext> = {},
     key = 'first-key',
   ): Promise<EvaluationResult> =>
-    runWithContext(
-      {
-        requestId: 'req',
-        correlationId: 'corr',
-        startedAt: 0,
-        authType: 'USER',
-        userId: actorId,
-        issuer: 'issuer',
-        subject: 'sub1',
-        platformUserId: true,
-        roles,
-        organizationId,
-        organizationIds: [organizationId],
-        ...overrides,
-      } as RequestContext,
-      () =>
-        service.qualify(id, command, idempotentRequest({ 'idempotency-key': key.padEnd(8, '-') })),
+    runWithContext(context(overrides), () =>
+      service.qualify(id, command, idempotentRequest({ 'idempotency-key': key.padEnd(8, '-') })),
     );
   return {
     call,
+    issue,
     criteria,
     env,
     rfq,
@@ -231,6 +253,84 @@ function fixture() {
     saved,
   };
 }
+
+describe('EVALUATOR_NOT_RFQ_ISSUER', () => {
+  const denied = { status: 403, details: [{ code: 'CONFLICT_OF_INTEREST' }] };
+  it.each([
+    { subject: 'issuer-subject' },
+    { userId: 'USR_ISSUER' },
+    { userId: 'issuer-subject' },
+    { subject: 'USR_ISSUER' },
+    { issuer: 'other-realm' },
+    { issuer: '' },
+    { subject: '  ' },
+  ])('refuses same or uncertain identity %j before key access', async (ctx) => {
+    const f = fixture();
+    await f.issue();
+    await expect(f.call(approve, ctx)).rejects.toMatchObject(denied);
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.records).toHaveLength(1);
+    expect(f.enqueue.mock.calls[0]?.[1]).toMatchObject({
+      payload: { outcome: 'DENIED', refusalCode: 'FORBIDDEN' },
+    });
+    expect(JSON.stringify(f.records)).not.toContain('issuer-subject');
+    expect(f.enqueue.mock.calls[0]?.[1].payload).not.toHaveProperty('subject');
+    expect(f.enqueue.mock.calls[0]?.[1].payload).not.toHaveProperty('issuer');
+  });
+
+  it('refuses incomplete issuer credentials at issuance', async () => {
+    const f = fixture();
+    await expect(f.issue({ subject: '' })).rejects.toMatchObject({ status: 403 });
+    expect(f.records).toHaveLength(0);
+  });
+
+  it.each(['legacy', 'tenant', 'rfq', 'modified', 'incomplete', 'expired'])(
+    'fails closed on %s issuer evidence',
+    async (condition) => {
+      const f = fixture();
+      await f.issue();
+      const row = f.records[0]!;
+      if (condition === 'legacy') f.records.pop();
+      if (condition === 'tenant') row.organizationId = supplier;
+      if (condition === 'rfq') row.key = 'RFQ_OTHER';
+      if (condition === 'modified')
+        row.responseBody = { ...(row.responseBody as { issuer: string }), subject: 'b'.repeat(64) };
+      if (condition === 'incomplete') row.responseBody = {};
+      if (condition === 'expired') row.expiresAt = at;
+      await expect(f.call()).rejects.toMatchObject(denied);
+      expect(f.execute).not.toHaveBeenCalled();
+    },
+  );
+
+  it('binds the locked RFQ to the original issuing user', async () => {
+    const f = fixture();
+    await f.issue();
+    f.locked.issuedBy = 'USR_CHANGED';
+    await expect(f.call()).rejects.toMatchObject(denied);
+    expect(f.records).toHaveLength(1);
+    expect(f.saved.size).toBe(0);
+  });
+
+  it('allows a distinct evaluator once and checks evidence again after a replay wait', async () => {
+    const f = fixture();
+    await f.issue();
+    const receipt = await f.call();
+    await expect(f.call()).resolves.toEqual(receipt);
+    await expect(f.call(approve, { subject: 'issuer-subject' })).rejects.toMatchObject(denied);
+    expect(f.execute).toHaveBeenCalledTimes(2);
+    f.repository.findRfq
+      .mockResolvedValueOnce(f.rfq)
+      .mockResolvedValueOnce({ ...f.rfq, issuedBy: 'USR_CHANGED' });
+    await expect(f.call()).rejects.toMatchObject(denied);
+    expect(f.execute).toHaveBeenCalledTimes(3);
+    expect(f.records).toHaveLength(2);
+    expect(f.enqueue.mock.calls.map(([, event]) => event.payload.outcome)).toEqual([
+      'QUALIFIED',
+      'DENIED',
+      'DENIED',
+    ]);
+  });
+});
 
 describe('RFQ qualification (ADR-070 §§5,7)', () => {
   it('binds one permanent decision to the exact opened revision and emits a minimal event in the fenced transaction', async () => {
@@ -454,6 +554,22 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   const score: Scoring = { kind: 'SCORE', quotationId, criterionCode: 'fit', scoreScaled: 750 };
   const recusal: Scoring = { kind: 'RECUSAL', quotationId, reasonCode: 'CONFLICT_OF_INTEREST' };
   const other = { userId: 'USR_TWO', subject: 'sub2' };
+
+  it.each([score, recusal])(
+    'blocks the issuer from submitting $kind under a second ID',
+    async (command) => {
+      const f = fixture();
+      await f.issue();
+      await f.call();
+      await expect(f.call(command, { subject: 'issuer-subject' }, 'scoring')).rejects.toMatchObject(
+        {
+          status: 403,
+          details: [{ code: 'CONFLICT_OF_INTEREST' }],
+        },
+      );
+      expect(f.execute).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('serializes competing corrections, preserves the first score and replays its exact receipt', async () => {
     const f = fixture();

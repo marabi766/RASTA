@@ -22,6 +22,7 @@ import {
   type ListRfqsQuery,
   type RfqView,
 } from './dto';
+import { recordIssuer } from './issuer-proof';
 import type { RfqKeyProvider, WrappedKey } from './key-provider';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import { closeProof, projectRfqReplay, type BuyerCommand } from './replay';
@@ -196,9 +197,14 @@ export class RfqService {
           );
         }
 
-        await this.repository.insertRfq(tx, {
+        const issuance = {
           id: rfqId,
           organizationId: acting.organizationId,
+          issuedAt: now,
+          issuedBy: acting.userId,
+        };
+        await this.repository.insertRfq(tx, {
+          ...issuance,
           aggregationId,
           productId: window.productId,
           totalQuantity: Number(window.totalQuantity),
@@ -215,10 +221,9 @@ export class RfqService {
             ciphertext: key.wrapped.ciphertext,
             tag: key.wrapped.tag,
           },
-          issuedAt: now,
-          issuedBy: acting.userId,
           issuedCorrelationId: correlationId,
         });
+        await recordIssuer(tx, this.keys, { ...issuance, kekId: key.wrapped.kekId });
         await this.demands.issueRfq(tx, window, rfqId, now);
 
         await this.publisher.enqueue(tx, {

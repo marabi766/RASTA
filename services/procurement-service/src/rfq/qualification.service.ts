@@ -10,6 +10,7 @@ import { DatabaseClock } from '../shared/clock';
 import { IdempotencyStore, type IdempotentRequest } from '../shared/idempotency';
 import { ruleRefusal } from '../shared/refusal';
 import { ENV, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from '../tokens';
+import { compareRfqIssuer } from './issuer-proof';
 import type { RfqKeyProvider } from './key-provider';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import { previousQualification, recordQualification, type OpenBid } from './qualification-record';
@@ -98,12 +99,8 @@ export class RfqQualificationService {
             this.assertOpen(locked, current);
             if (locked.version !== rfq.version || !isDeepStrictEqual(current, bid))
               throw RastaError.optimisticLockFailed('Rfq', id);
-            this.checkMemberships(
-              locked,
-              actorId,
-              await this.repository.bidderIds(locked, tx),
-              live,
-            );
+            this.checkMemberships(locked, await this.repository.bidderIds(locked, tx), live);
+            await this.checkIssuer(tx, locked);
 
             if (command.kind !== 'QUALIFICATION') {
               const decision = await recordScoring(
@@ -249,17 +246,18 @@ export class RfqQualificationService {
     this.access.assertRfqBuyerRole({ organizationId, roles }, 'read');
   }
 
-  private checkMemberships(
-    rfq: Rfq,
-    userId: string,
-    bidders: Set<string>,
-    live?: Memberships,
-  ): void {
+  private async checkIssuer(db: ExtendedPrismaClient, rfq: Rfq): Promise<void> {
+    if (
+      this.env.PROCUREMENT_COI_RULES.includes('EVALUATOR_NOT_RFQ_ISSUER') &&
+      (await compareRfqIssuer(db, this.keys, rfq)) !== 'DISTINCT'
+    )
+      conflict();
+  }
+
+  private checkMemberships(rfq: Rfq, bidders: Set<string>, live?: Memberships): void {
     const token = getContext();
     this.role(rfq.organizationId, token.roles);
     if (
-      (this.env.PROCUREMENT_COI_RULES.includes('EVALUATOR_NOT_RFQ_ISSUER') &&
-        rfq.issuedBy === userId) ||
       token.organizationIds.some((id) => bidders.has(id)) ||
       live?.memberships.some((m) => bidders.has(m.organizationId))
     )
@@ -273,12 +271,13 @@ export class RfqQualificationService {
 
   private async authorize(rfq: Rfq, userId: string): Promise<Memberships> {
     const bidders = await this.repository.bidderIds(rfq);
-    this.checkMemberships(rfq, userId, bidders);
+    this.checkMemberships(rfq, bidders);
+    await this.checkIssuer(this.prisma.client, rfq);
     const live = await this.memberships.read(userId).catch(() => {
       throw RastaError.upstreamUnavailable('identity-service');
     });
     assertFreshMemberships(live.asOf, await this.clock.now(this.prisma.client), this.env);
-    this.checkMemberships(rfq, userId, bidders, live);
+    this.checkMemberships(rfq, bidders, live);
     return live;
   }
 
