@@ -111,7 +111,15 @@ function fixture(t) {
       POSTGRES_PASSWORD_ASSET_MIGRATOR: marker,
     });
   }
-  return { stage, output, runtime, pack };
+  /** @param {string} app @param {NodeJS.ProcessEnv} env */
+  function start(app, env) {
+    return run(join(runtime, app, 'start.mjs'), [], {
+      FIXTURE_CONFIG: config,
+      RASTA_PROVINCE_PROFILE: profile(['rfq', 'parts', 'procurement']),
+      ...env,
+    });
+  }
+  return { stage, output, runtime, pack, start };
 }
 
 for (const [modules, services] of [
@@ -157,18 +165,17 @@ for (const [modules, services] of [
 }
 
 test('launch guard binds the province and accepts only its own runtime role', (t) => {
-  const { pack, runtime } = fixture(t);
+  const { pack, start } = fixture(t);
   assert.equal(pack(['parts', 'procurement', 'rfq']).status, 0);
-  /** @param {string} app @param {NodeJS.ProcessEnv} env */
-  function start(app, env) {
-    return run(join(runtime, app, 'start.mjs'), [], {
-      FIXTURE_CONFIG: config,
-      RASTA_PROVINCE_PROFILE: profile(['rfq', 'parts', 'procurement']),
-      ...env,
-    });
+  for (const app of ['api-gateway', 'web']) {
+    const result = start(app, {});
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'production');
   }
-  for (const app of ['api-gateway', 'web', 'asset-service']) {
-    const result = start(app, app === 'asset-service' ? { DATABASE_URL_ASSET: url } : {});
+  for (const service of combined) {
+    const result = start(service + '-service', {
+      ['DATABASE_URL_' + service.toUpperCase()]: url.replaceAll('rasta_asset', 'rasta_' + service),
+    });
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, 'production');
   }
@@ -189,6 +196,51 @@ test('launch guard binds the province and accepts only its own runtime role', (t
     assert.equal(result.stdout, '');
     assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
   }
+});
+
+const assetEnv = { DATABASE_URL_ASSET: url };
+const identityEnv = { DATABASE_URL_IDENTITY: url.replaceAll('rasta_asset', 'rasta_identity') };
+for (const { app, databaseSetting, forgedEnv, validEnv } of [
+  {
+    app: 'asset-service',
+    databaseSetting: 'DATABASE_URL_IDENTITY',
+    forgedEnv: identityEnv,
+    validEnv: assetEnv,
+  },
+  { app: 'identity-service', databaseSetting: null, forgedEnv: {}, validEnv: identityEnv },
+  { app: 'web', databaseSetting: 'DATABASE_URL_ASSET', forgedEnv: assetEnv, validEnv: {} },
+  { app: 'api-gateway', databaseSetting: 'DATABASE_URL_ASSET', forgedEnv: assetEnv, validEnv: {} },
+]) {
+  test(app + ' refuses inconsistent database metadata before loading its entry point', (t) => {
+    const { pack, runtime, start } = fixture(t);
+    assert.equal(pack(['parts', 'procurement', 'rfq']).status, 0);
+    const path = join(runtime, app, 'selection.json');
+    const selection = JSON.parse(readFileSync(path, 'utf8'));
+    put(path, JSON.stringify({ ...selection, databaseSetting }));
+    // Neither honoring the forgery nor silently ignoring it is safe.
+    for (const env of [forgedEnv, validEnv]) {
+      const result = start(app, env);
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+    }
+  });
+}
+
+test('a matching database setting cannot enable a service outside the profile', (t) => {
+  const { pack, runtime, start } = fixture(t);
+  assert.equal(pack(['parts', 'procurement', 'rfq']).status, 0);
+  const dir = join(runtime, 'asset-service');
+  put(join(dir, 'package.json'), JSON.stringify({ name: '@rasta/inventory-service' }));
+  const path = join(dir, 'selection.json');
+  const { digest } = JSON.parse(readFileSync(path, 'utf8'));
+  put(path, JSON.stringify({ digest, databaseSetting: 'DATABASE_URL_INVENTORY' }));
+  const result = start('asset-service', {
+    DATABASE_URL_INVENTORY: url.replaceAll('rasta_asset', 'rasta_inventory'),
+  });
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
 });
 
 test('missing module, artifact or production dependency leaves no output', (t) => {
