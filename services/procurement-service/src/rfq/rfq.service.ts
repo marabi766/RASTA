@@ -46,6 +46,11 @@ export const STANDING_CONCURRENCY = 10;
 const IDENTITY_SERVICE = 'identity-service';
 type BuyerAction = 'list' | 'read' | 'close' | 'cancel' | 'issueReplay' | 'issue';
 
+/** Buyer receipts omit actor IDs. Verify the persisted actor only after current access checks. */
+function assertReplayActor(persisted: string | null, userId: string): void {
+  if (persisted !== userId) throw RastaError.internal('RFQ response is inconsistent');
+}
+
 /**
  * RFQs: issued from a READY aggregation, closed at their deadline, cancelled (ADR-070 § 3, plan
  * PR 6).
@@ -429,6 +434,7 @@ export class RfqService {
     if (!rfq) throw RastaError.internal('RFQ issue is inconsistent');
     return this.withBuyerAccess('issueReplay', rfq, async (caller, userId) => {
       const view = await this.unlockedBuyerView('issueReplay', caller, userId, rfq);
+      assertReplayActor(rfq.issuedBy, userId);
       return projectRfqReplay(view, { command: 'issue', dto }, stored);
     });
   }
@@ -438,12 +444,11 @@ export class RfqService {
       command.command,
       rfqId,
       undefined,
-      async (tx, rfq, { asOf, userId }) =>
-        projectRfqReplay(
-          await this.lockedBuyerView(rfq, asOf, tx),
-          { ...command, keys: this.keys, userId },
-          stored,
-        ),
+      async (tx, rfq, { asOf, userId }) => {
+        const view = await this.lockedBuyerView(rfq, asOf, tx);
+        if (command.command === 'cancel') assertReplayActor(rfq.cancelledBy, userId);
+        return projectRfqReplay(view, { ...command, keys: this.keys, userId }, stored);
+      },
     );
   }
 
