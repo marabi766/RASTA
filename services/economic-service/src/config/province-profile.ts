@@ -2,8 +2,8 @@ import { RastaError } from '@rasta/nest-common';
 import { z } from 'zod';
 
 // Local boundary for the deployment profile until @rasta/config ships the provincial registry.
-// Each dot-separated segment starts with a Unicode letter or number.
-const provinceIdPattern = /^[\p{L}\p{N}][\p{L}\p{N}_-]*(?:\.[\p{L}\p{N}][\p{L}\p{N}_-]*)*$/u;
+// Province IDs are opaque. Reject whitespace and control or format characters without trimming.
+const provinceIdPattern = /^[^\s\p{Cc}\p{Cf}]+$/u;
 const profileSchema = z.strictObject({
   provinceId: z.string().regex(provinceIdPattern),
   modules: z.array(

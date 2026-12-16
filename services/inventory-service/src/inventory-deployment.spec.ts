@@ -40,7 +40,7 @@ it.each([
   profile('inventory', 'return-shipments'),
   profile('inventory', 'inventory'),
   profile('inventory', 'unknown'),
-  '{"provinceId":"a..b","modules":["inventory"]}',
+  '{"provinceId":"a b","modules":["inventory"]}',
   '{"provinceId":"a","modules":["inventory"],"extra":1}',
 ])('fails closed for inventory selection %p', (raw) => {
   expect(moduleSelected(raw, 'inventory')).toBe(false);

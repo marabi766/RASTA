@@ -23,7 +23,7 @@ const supplier = 'SUPPLIER';
 const placement = { lines: [{ offerId: 'OFR_1', offerVersion: 1, quantity: 2 }] };
 const reason = 'The delivered parts do not match the order.';
 const disabled = JSON.stringify({ provinceId: 'test', modules: ['insurance'] });
-const enabled = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
+const enabled = JSON.stringify({ provinceId: 'region:01', modules: ['parts'] });
 
 // Exercise the service port without a gateway. Only token verification and downstream
 // calls are doubles. Nest still applies request context, authentication, roles and DTOs.

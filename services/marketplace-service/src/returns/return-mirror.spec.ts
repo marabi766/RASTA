@@ -350,7 +350,7 @@ describe('ReturnMirrorConsumer without a database', () => {
 
   const selection = (provinceId: string, ...modules: string[]): string =>
     JSON.stringify({ provinceId, modules });
-  const profile = (...modules: string[]): string => selection('test', ...modules);
+  const profile = (...modules: string[]): string => selection('region:01', ...modules);
   const required = ['parts', 'inventory', 'return-shipments'];
   const enabled = {
     SERVICE_NAME: 'marketplace-service',
@@ -363,14 +363,21 @@ describe('ReturnMirrorConsumer without a database', () => {
   };
   const backlog = Object.keys(PAYLOADS).map((name) => envelope(name));
 
-  it.each(['یزد', 'ir.yazd', 'ir.یزد'])(
-    'selects the mirror for %s with only the required modules',
-    (provinceId) => {
-      const build = jest.fn();
-      const env = { ...enabled, RASTA_PROVINCE_PROFILE: selection(provinceId, ...required) };
-      expect(returnMirrorConsumerFactory(env, build)).toBe(build);
-    },
-  );
+  it.each([
+    'یزد',
+    'ir.yazd',
+    'ir.یزد',
+    'region:01',
+    'ir+01',
+    'ir..yazd',
+    '.یزد',
+    'ir.yazd.',
+    'ir/یزد',
+  ])('selects the mirror for %s with only the required modules', (provinceId) => {
+    const build = jest.fn();
+    const env = { ...enabled, RASTA_PROVINCE_PROFILE: selection(provinceId, ...required) };
+    expect(returnMirrorConsumerFactory(env, build)).toBe(build);
+  });
 
   it.each([
     ['parts only', profile('parts')],
@@ -382,11 +389,14 @@ describe('ReturnMirrorConsumer without a database', () => {
     ['empty province', JSON.stringify({ provinceId: ' ', modules: required })],
     ['non-string province', JSON.stringify({ provinceId: 1, modules: required })],
     ['extra field', JSON.stringify({ provinceId: 'یزد', modules: required, extra: true })],
-    ['empty segment', selection('ir..yazd', ...required)],
-    ['leading separator', selection('.یزد', ...required)],
-    ['trailing separator', selection('ir.yazd.', ...required)],
+    ['empty string', selection('', ...required)],
+    ['leading whitespace', selection(' region:01', ...required)],
+    ['trailing whitespace', selection('ir+01\n', ...required)],
     ['embedded whitespace', selection('ir. یزد', ...required)],
-    ['path separator', selection('ir/یزد', ...required)],
+    ['non-breaking space', selection('ir\u00a001', ...required)],
+    ['control', selection('ir\u000001', ...required)],
+    ['C1 control', selection('ir\u008001', ...required)],
+    ['bidi override', selection('ir\u202e01', ...required)],
     ['missing inventory in dotted profile', selection('ir.yazd', 'parts', 'return-shipments')],
     ['missing parts in Unicode profile', selection('یزد', 'inventory', 'return-shipments')],
     ['missing parts', profile('inventory', 'return-shipments')],
@@ -535,7 +545,7 @@ describe('ReturnMirrorConsumer without a database', () => {
     expect(subscription.stop).toHaveBeenCalledTimes(1);
   }
 
-  it.each(['test', 'یزد', 'ir.yazd', 'ir.یزد'])(
+  it.each(['test', 'یزد', 'ir.yazd', 'ir.یزد', 'region:01', 'ir+01'])(
     'resumes the backlog for %s after re-enablement, applying only the buyer’s ordered steps once',
     replayBacklog,
   );

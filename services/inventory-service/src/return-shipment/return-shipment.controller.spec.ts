@@ -6,7 +6,7 @@ import { InternalReturnRequestController } from './internal-return-request.contr
 import { ReturnShipmentController } from './return-shipment.controller';
 import type { ReturnShipmentService } from './return-shipment.service';
 
-const profile = (...modules: string[]): string => JSON.stringify({ provinceId: 'test', modules });
+const profile = (...modules: string[]): string => JSON.stringify({ provinceId: 'ir+01', modules });
 const selected = (provinceId: string): string =>
   JSON.stringify({ provinceId, modules: ['parts', 'inventory', 'return-shipments'] });
 const headers = { 'idempotency-key': 'key-abcdefgh' };
@@ -48,10 +48,13 @@ describe('return shipment deployment selection', () => {
   it.each([
     undefined,
     '{',
-    selected('ir..yazd'),
-    selected('ir/یزد'),
+    selected(''),
     selected(' یزد'),
-    selected('ir.yazd.'),
+    selected('ir+01\n'),
+    selected('ir\u00a001'),
+    selected('ir\u000001'),
+    selected('ir\u008001'),
+    selected('ir\u202e01'),
     profile('parts'),
     profile('parts', 'inventory'),
     profile('inventory', 'return-shipments'),
@@ -116,7 +119,18 @@ describe('return shipment deployment selection', () => {
     expect(fence.withdraw).toHaveBeenCalledWith(dispatch.returnRequestId, withdrawal);
   }
 
-  it.each(['test', 'یزد', 'ir.yazd', 'ir.یزد'])(
+  it.each([
+    'test',
+    'یزد',
+    'ir.yazd',
+    'ir.یزد',
+    'region:01',
+    'ir+01',
+    'ir..yazd',
+    '.یزد',
+    'ir.yazd.',
+    'ir/یزد',
+  ])(
     'passes selected operations through for %s and rechecks visibility before replay',
     checkReplay,
   );

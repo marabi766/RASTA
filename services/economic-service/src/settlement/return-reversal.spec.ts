@@ -61,27 +61,43 @@ describe('simulated post-settlement return evidence', () => {
   const selection = (provinceId: string, ...dependencies: string[]): string =>
     JSON.stringify({ provinceId, modules: ['parts', 'return-shipments', ...dependencies] });
 
-  it.each(['یزد', 'ir.yazd', 'ir.یزد'])(
-    'keeps return evidence scoped to the payer for %s',
-    async (id) => {
-      const { tx, read } = fixture();
-      const profile = selection(id, 'inventory');
-      await expect(read('other', true, profile)).rejects.toMatchObject({ code: 'NOT_FOUND' });
-      await expect(read('payer', false, profile)).rejects.toMatchObject({
-        code: 'UPSTREAM_UNAVAILABLE',
-      });
-      expect(tx.settlementReversal.findFirst).not.toHaveBeenCalled();
-      tx.settlementReversal.findFirst.mockResolvedValue({
-        ...amounts,
-        status: 'PROPOSED',
-        journalId: null,
-      });
-      expect((await read('payer', true, profile)).outcome).toEqual({ status: 'PENDING' });
-    },
-  );
+  it.each([
+    'یزد',
+    'ir.yazd',
+    'ir.یزد',
+    'region:01',
+    'ir+01',
+    'ir..yazd',
+    '.یزد',
+    'ir.yazd.',
+    'ir/یزد',
+  ])('keeps return evidence scoped to the payer for %s', async (id) => {
+    const { tx, read } = fixture();
+    const profile = selection(id, 'inventory');
+    await expect(read('other', true, profile)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(read('payer', false, profile)).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE',
+    });
+    expect(tx.settlementReversal.findFirst).not.toHaveBeenCalled();
+    tx.settlementReversal.findFirst.mockResolvedValue({
+      ...amounts,
+      status: 'PROPOSED',
+      journalId: null,
+    });
+    expect((await read('payer', true, profile)).outcome).toEqual({ status: 'PENDING' });
+  });
 
   it.each([
-    selection('ir..yazd', 'inventory'),
+    selection('', 'inventory'),
+    selection(' region:01', 'inventory'),
+    selection('ir+01\n', 'inventory'),
+    selection('ir\u00a001', 'inventory'),
+    selection('ir\u000001', 'inventory'),
+    selection('ir\u008001', 'inventory'),
+    selection('ir\u202e01', 'inventory'),
+    selection('region:01', 'inventory', 'parts'),
+    selection('ir+01'),
+    selection('region:01', 'inventory', 'rfq'),
     selection('یزد'),
     selection('ir.yazd', 'inventory', 'rfq'),
   ])(
