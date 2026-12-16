@@ -92,7 +92,13 @@ export function loadProvinceProfile(source: NodeJS.ProcessEnv = process.env): Pr
 
 /** Classify a v1 pathname before either proxy sends a request. Queries carry no authority. */
 export function provinceApiModule(pathname: string): ProvinceModule | undefined {
-  const [version, resource, , operation] = pathname
+  const [version, resource, , operation] = apiSegments(pathname);
+  if (version !== 'v1') return undefined;
+  return apiModule(resource, operation);
+}
+
+function apiSegments(pathname: string): string[] {
+  return pathname
     .split('/')
     .filter(Boolean)
     .map((segment) =>
@@ -102,7 +108,14 @@ export function provinceApiModule(pathname: string): ProvinceModule | undefined 
         )
         .toLowerCase(),
     );
-  if (version !== 'v1') return undefined;
+}
+
+export function provinceAssetOperation(pathname: string): string | undefined {
+  const [version, resource, , operation] = apiSegments(pathname);
+  return version === 'v1' && resource === 'assets' ? operation : undefined;
+}
+
+function apiModule(resource?: string, operation?: string): ProvinceModule | undefined {
   switch (resource) {
     case 'products':
     case 'offers':
@@ -129,7 +142,9 @@ export function provinceApiModule(pathname: string): ProvinceModule | undefined 
     case 'insurance-policies':
       return 'insurance';
     case 'assets':
-      return operation === 'insurance-policies' ? 'insurance' : undefined;
+      return operation === 'insurance-policies' || operation === 'insurance-claims'
+        ? 'insurance'
+        : undefined;
     default:
       return undefined;
   }

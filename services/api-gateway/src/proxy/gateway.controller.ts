@@ -10,6 +10,7 @@ import {
   ProxyService,
   type ProxyResponse,
 } from './proxy.service';
+import { assetProjection } from './province-assets';
 import { RateLimiter } from './rate-limiter';
 import { isSafeMethod, rateLimitFor } from './rate-limit-rule';
 import { resolveRoute, type RouteRule } from '../config/routes';
@@ -86,6 +87,8 @@ export class GatewayController {
       throw RastaError.forbidden('This operation is disabled for this deployment');
     }
 
+    const project = assetProjection(request, this.profile);
+
     // The caller's disconnect travels with the request, so a probe whose
     // caller has gone gives its slot back instead of holding it to the deadline.
     const cancellation = clientCancellation(response);
@@ -111,6 +114,7 @@ export class GatewayController {
       cancellation.dispose();
     }
 
+    if (project) result = project(result);
     for (const [name, value] of Object.entries(result.headers)) {
       response.setHeader(name, value);
     }

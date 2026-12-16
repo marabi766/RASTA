@@ -133,5 +133,7 @@ export {
   loadProvinceProfile,
   parseProvinceProfile,
   provinceApiModule,
+  provinceAssetOperation,
 } from './province-profile';
+export { restrictedAssetDossier, restrictedAssetTimeline } from './province-asset-views';
 export type { ProvinceModule, ProvinceProfile } from './province-profile';

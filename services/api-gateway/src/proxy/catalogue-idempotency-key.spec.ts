@@ -159,6 +159,8 @@ describe('province profile at the last gateway check before forwarding', () => {
     ['procurement', 'GET', '/v1/rewards/me'],
     ['procurement', 'POST', '/v1/rewards/rules'],
     ['procurement', 'GET', '/v1/insurance-policies'],
+    ['parts', 'GET', '/v1/assets/A1/insurance-claims'],
+    ['parts', 'POST', '/v1/assets/A1/insurance-claims/C1/settlement'],
     ['procurement', 'GET', '/v1/assets/A1/insurance-policies'],
     ['procurement', 'POST', '/v1/assets/A1/insurance-policies'],
     ['parts', 'GET', '/v1/aggregations'],

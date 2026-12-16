@@ -150,6 +150,8 @@ describe('deployment selection', () => {
     ['/v1/rewards', 'rewards'],
     ['/v1/insurance-policies/P1', 'insurance'],
     ['/v1/assets/A1//%69nsurance-Policies/', 'insurance'],
+    ['/v1/assets/A1//%69nsurance-Claims/C1/decision', 'insurance'],
+    ['/v1/assets/A1/dossier', undefined],
     ['/v1/assets/A1/inspections', undefined],
     ['/v1/assets/insurance-policies', undefined],
     ['/v1/repair-orders', undefined],
