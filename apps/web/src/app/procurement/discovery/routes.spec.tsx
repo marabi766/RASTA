@@ -45,6 +45,18 @@ const rfq = {
   organizationId: 'ORG-A',
   aggregationId: 'AGG-1',
   productId: 'product-marker',
+  procurementNature: 'INQUIRY',
+  closedAt: null,
+  cancelledAt: null,
+  criteria: [
+    {
+      code: 'QUALITY',
+      label: 'کیفیت کالا',
+      weightBp: 10000,
+      scoringMethod: 'MANUAL_SCORE',
+      maxScore: 10,
+    },
+  ],
   status: 'PUBLISHED',
   totalQuantity: 3,
   quotationClosingAt: '2026-12-20T08:00:00.000Z',
@@ -290,3 +302,66 @@ it('hides foreign records and distinguishes malformed settings from absence', as
   expect(await aggregation()).toContain('پنجره تجمیع خوانده نشد');
   expect(renderToStaticMarkup(<Loading />)).toContain('aria-busy="true"');
 });
+
+it('shows published criteria and the precise exclusive deadline to the invitee without bid data', async () => {
+  session.mockResolvedValueOnce(supplier);
+  answer({
+    ...rfq,
+    quotationClosingAt: '2026-12-20T08:00:15.045Z',
+    criteria: [
+      { ...rfq.criteria[0], weightBp: 7525, answer: 'answer-marker' },
+      { code: 'SPEC', label: 'انطباق', weightBp: 2475, scoringMethod: 'PASS_FAIL', maxScore: 1 },
+    ],
+  });
+  const html = await detail();
+  for (const text of [
+    'منتشرشده',
+    'کیفیت کالا',
+    '۷۵٫۲۵٪',
+    'قبول یا رد',
+    '۱۱:۳۰:۱۵.۰۴۵',
+    '2026-12-20T08:00:15.045Z',
+  ]) {
+    expect(html).toContain(text);
+  }
+  expect(html).not.toMatch(/sealed-marker|answer-marker|AGG-1|زمان بسته شدن|زمان لغو/);
+  expect(gateway).toHaveBeenCalledTimes(1);
+  const [url, init] = gateway.mock.calls[0];
+  expect(String(url)).toMatch(/\/v1\/rfqs\/RFQ-1$/);
+  expect(init).toMatchObject({
+    method: 'GET',
+    cache: 'no-store',
+    redirect: 'manual',
+    body: undefined,
+  });
+  const headers = new Headers(init.headers);
+  expect(headers.get('x-organization-id')).toBe('ORG-B');
+  expect(headers.has('authorization')).toBe(true);
+  expect(headers.has('idempotency-key')).toBe(false);
+  expect(headers.has('idempotency-replay-deadline')).toBe(false);
+});
+
+it('shows recorded closure and cancellation separately without disclosing buyer prose or invitees', async () => {
+  answer({
+    ...rfq,
+    status: 'CANCELLED',
+    closedAt: rfq.quotationClosingAt,
+    cancelledAt: '2026-12-21T08:00:00.000Z',
+    cancelReason: 'private-marker',
+    invitedSupplierOrganizationIds: ['invitee-marker'],
+  });
+  const html = await detail();
+  expect(html).toContain('زمان بسته شدن');
+  expect(html).toContain('زمان لغو');
+  expect(html).not.toMatch(/private-marker|invitee-marker|sealed-marker/);
+});
+
+it.each([403, 503])(
+  'shows RFQ detail refusal or unavailability on %i with no leaked payload',
+  async (status) => {
+    answer(rfq, status);
+    const html = await detail();
+    expect(html).toContain(status === 403 ? 'این استعلام برای نقش شما' : 'استعلام خوانده نشد');
+    expect(html).not.toMatch(/product-marker|sealed-marker|AGG-1/);
+  },
+);

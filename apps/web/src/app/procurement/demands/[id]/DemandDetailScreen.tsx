@@ -1,4 +1,5 @@
-import { AggregationSection, Fact } from '../../AggregationSection';
+import { Fact } from '../../ProcurementFacts';
+import { AggregationSection } from '../../AggregationSection';
 
 import {
   Alert,

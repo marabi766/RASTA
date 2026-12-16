@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import type { ReactNode } from 'react';
+import { Fact, ProcurementTime } from './ProcurementFacts';
 import {
   EmptyState,
   ErrorState,
@@ -9,7 +9,7 @@ import {
   Section,
   StatusBadge,
 } from '@/ui';
-import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
+import { toPersianDigits } from '@/lib/format';
 import { aggregationStatusLabel, shortfallPolicyLabel } from '@/lib/labels';
 import { ownText } from '@/lib/own-key';
 import type { AggregationRecord, ReadResult } from '@/server/demands';
@@ -23,21 +23,6 @@ const progress: Record<AggregationRecord['status'], string> = {
   LAPSED: 'پنجره بدون صدور استعلام پایان یافته است.',
   CANCELLED: 'تجمیع پیش از صدور استعلام لغو شده است.',
 };
-
-export function Fact({
-  label,
-  children,
-}: {
-  label: string;
-  children: ReactNode;
-}): React.JSX.Element {
-  return (
-    <div className="flex flex-col gap-1">
-      <dt className="text-sm text-content-muted">{label}</dt>
-      <dd>{children}</dd>
-    </div>
-  );
-}
 
 const count = (value: number): string => toPersianDigits(String(value));
 
@@ -92,9 +77,11 @@ export function AggregationSection({
         <Fact label="کالا">
           <Identifier>{window.productId}</Identifier>
         </Fact>
-        <Fact label="باز شده در">{formatJalaliDateTime(window.openedAt)}</Fact>
+        <Fact label="باز شده در">
+          <ProcurementTime value={window.openedAt} />
+        </Fact>
         <Fact label="پایان پنجره (نیاز از این لحظه به بعد نمی‌پیوندد)">
-          {formatJalaliDateTime(window.closesAt)}
+          <ProcurementTime value={window.closesAt} />
         </Fact>
         <Fact label="جمع مقدار نیازهای زنده">{count(window.totalQuantity)}</Fact>
         <Fact label="شمار نیازهای زنده">{count(window.demandCount)}</Fact>
@@ -115,10 +102,14 @@ export function AggregationSection({
         </Fact>
         <Fact label="شمار تمدیدها">{count(window.extensionCount)}</Fact>
         {window.closedAt === null ? null : (
-          <Fact label="پایان یافته در">{formatJalaliDateTime(window.closedAt)}</Fact>
+          <Fact label="پایان یافته در">
+            <ProcurementTime value={window.closedAt} />
+          </Fact>
         )}
         {window.cancelledAt === null ? null : (
-          <Fact label="لغو شده در">{formatJalaliDateTime(window.cancelledAt)}</Fact>
+          <Fact label="لغو شده در">
+            <ProcurementTime value={window.cancelledAt} />
+          </Fact>
         )}
         {!embedded || window.cancelReason === null ? null : (
           <Fact label="دلیل لغو">

@@ -5,15 +5,18 @@ import {
   EmptyState,
   ErrorState,
   Identifier,
+  IsolatedText,
   NoAccessState,
   PageHeader,
   Section,
   StatusBadge,
   TopBar,
 } from '@/ui';
-import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
+import { Fact, ProcurementTime } from '../../ProcurementFacts';
+import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
+import { formatScaledDecimal, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
-import { fetchRfq } from '@/server/rfqs';
+import { fetchRfq, type RfqDetail, type RfqSide } from '@/server/rfqs';
 import { pageContext, pageParams } from '@/server/page-context';
 import { actingScope, actingOrganizationId } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -71,21 +74,79 @@ export default async function RfqPage(props: {
             correlationId={result.correlationId}
           />
         ) : (
-          <Section headingId="rfq-detail" title="مشخصات استعلام">
-            <p>
-              شناسه <Identifier>{result.data.id}</Identifier>
-            </p>
-            <StatusBadge status={result.data.status} label={rfqLabel(result.data.status)} />
-            <p>
-              کالا <Identifier>{result.data.productId}</Identifier>
-            </p>
-            <p>مقدار {toPersianDigits(String(result.data.totalQuantity))}</p>
-            <p>مهلت پیشنهاد: {formatJalaliDateTime(result.data.quotationClosingAt)}</p>
-            <p>زمان انتشار: {formatJalaliDateTime(result.data.issuedAt)}</p>
-            {side === 'BUYER' ? <AggregationLink id={result.data.aggregationId} /> : null}
-          </Section>
+          <RfqDetails rfq={result.data} side={side} />
         )}
       </div>
     </AppShell>
+  );
+}
+
+const PERCENT_SCALE = 2;
+
+function RfqDetails({ rfq, side }: { rfq: RfqDetail; side: RfqSide }): React.JSX.Element {
+  return (
+    <div className="flex flex-col gap-4">
+      <Section
+        headingId="rfq-detail"
+        title="مشخصات استعلام"
+        description="مهلت به وقت تهران است. از لحظه پایان مهلت، پیشنهاد پذیرفته نمی‌شود. وضعیت نمایش‌داده‌شده آخرین وضعیت ثبت‌شده است."
+      >
+        <dl className="grid gap-4 sm:grid-cols-2">
+          <Fact label="وضعیت">
+            <StatusBadge status={rfq.status} label={rfqLabel(rfq.status)} />
+          </Fact>
+          <Fact label="شناسه استعلام">
+            <Identifier>{rfq.id}</Identifier>
+          </Fact>
+          <Fact label="کالا">
+            <Identifier>{rfq.productId}</Identifier>
+          </Fact>
+          <Fact label="مقدار هنگام انتشار">{toPersianDigits(String(rfq.totalQuantity))}</Fact>
+          <Fact label="زمان انتشار">
+            <ProcurementTime value={rfq.issuedAt} />
+          </Fact>
+          <Fact label="پایان مهلت پیشنهاد">
+            <ProcurementTime value={rfq.quotationClosingAt} />
+          </Fact>
+          {rfq.closedAt ? (
+            <Fact label="زمان بسته شدن">
+              <ProcurementTime value={rfq.closedAt} />
+            </Fact>
+          ) : null}
+          {rfq.cancelledAt ? (
+            <Fact label="زمان لغو">
+              <ProcurementTime value={rfq.cancelledAt} />
+            </Fact>
+          ) : null}
+          <Fact label="نوع خرید">{tenderNatureLabel(rfq.procurementNature)}</Fact>
+          {side === 'BUYER' ? (
+            <Fact label="منبع استعلام">
+              <AggregationLink id={rfq.aggregationId} />
+            </Fact>
+          ) : null}
+        </dl>
+      </Section>
+      <Section
+        headingId="rfq-criteria"
+        title="معیارهای اعلام‌شده در استعلام"
+        description="این صفحه فقط مشخصات استعلام را نشان می‌دهد. محتوای پیشنهادها محرمانه است."
+      >
+        <ul className="flex flex-col gap-3">
+          {rfq.criteria.map((criterion) => (
+            <li key={criterion.code} className="break-words rounded-lg border border-border p-3">
+              <p>
+                <IsolatedText>{criterion.label}</IsolatedText> ·{' '}
+                <Identifier>{criterion.code}</Identifier>
+              </p>
+              <p className="text-sm text-content-muted">
+                وزن {formatScaledDecimal(String(criterion.weightBp), PERCENT_SCALE)}٪ ·{' '}
+                {scoringMethodLabel(criterion.scoringMethod)} · سقف امتیاز{' '}
+                {toPersianDigits(String(criterion.maxScore))}
+              </p>
+            </li>
+          ))}
+        </ul>
+      </Section>
+    </div>
   );
 }

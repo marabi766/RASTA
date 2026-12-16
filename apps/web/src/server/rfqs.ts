@@ -1,4 +1,4 @@
-import { RFQ_STATES } from '@rasta/contracts';
+import { RFQ_STATES, PROCUREMENT_NATURES, plainText } from '@rasta/contracts';
 import { MAX_QUANTITY } from '@/lib/demand-commands';
 import { z } from 'zod';
 import type { ReadResult } from './assets';
@@ -9,25 +9,68 @@ import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
 export type RfqSide = 'BUYER' | 'SUPPLIER';
-// Quotes, invitation lists, cancellation text and criteria are never retained.
-const item = z
-  .object({
-    id: z.string().min(1),
-    organizationId: z.string().min(1),
-    aggregationId: z.string().min(1),
-    productId: z.string(),
-    status: z.enum(RFQ_STATES),
-    totalQuantity: z.number().int().min(1).max(MAX_QUANTITY),
-    quotationClosingAt: utcInstant,
-    issuedAt: utcInstant,
-    invitedSupplierOrganizationIds: z.unknown().optional(),
-    cancelReason: z.unknown().optional(),
-  })
-  .transform(({ invitedSupplierOrganizationIds, cancelReason, ...row }) => ({
+// Project only fields shown in discovery. Quotes, free-text cancellation
+// reasons and invitation lists must never reach the screens.
+const summary = z.object({
+  id: z.string().min(1),
+  organizationId: z.string().min(1),
+  aggregationId: z.string().min(1),
+  productId: z.string(),
+  status: z.enum(RFQ_STATES),
+  totalQuantity: z.number().int().min(1).max(MAX_QUANTITY),
+  quotationClosingAt: utcInstant,
+  issuedAt: utcInstant,
+  invitedSupplierOrganizationIds: z.unknown().optional(),
+  cancelReason: z.unknown().optional(),
+});
+
+function project<T extends z.infer<typeof summary>>({
+  invitedSupplierOrganizationIds,
+  cancelReason,
+  ...row
+}: T) {
+  return {
     ...row,
     // A foreign buyer projection must never be treated as an invitation.
     buyerFields: invitedSupplierOrganizationIds !== undefined || cancelReason !== undefined,
-  }));
+  };
+}
+
+const item = summary.transform(project);
+
+// Frozen at issue by procurement-service (rfq/dto.ts). These are the published
+// requirements, never supplier answers, evaluations or quotation amounts.
+const MAX_CRITERIA = 50;
+const MAX_LABEL_LENGTH = 200;
+const MAX_SCORE = 1_000_000;
+const TOTAL_WEIGHT_BP = 10_000;
+const criterion = z
+  .object({
+    code: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,49}$/),
+    label: plainText()
+      .min(1)
+      .refine((value) => Array.from(value).length <= MAX_LABEL_LENGTH),
+    weightBp: z.number().int().min(1).max(TOTAL_WEIGHT_BP),
+    scoringMethod: z.enum(['MANUAL_SCORE', 'PASS_FAIL']),
+    maxScore: z.number().int().min(1).max(MAX_SCORE),
+  })
+  .refine((value) => value.scoringMethod !== 'PASS_FAIL' || value.maxScore === 1);
+
+const detail = summary
+  .extend({
+    procurementNature: z.enum(PROCUREMENT_NATURES),
+    closedAt: utcInstant.nullable(),
+    cancelledAt: utcInstant.nullable(),
+    criteria: z
+      .array(criterion)
+      .min(1)
+      .max(MAX_CRITERIA)
+      .refine((rows) => new Set(rows.map((row) => row.code)).size === rows.length)
+      .refine((rows) => rows.reduce((sum, row) => sum + row.weightBp, 0) === TOTAL_WEIGHT_BP),
+  })
+  .transform(project);
+export type RfqDetail = z.infer<typeof detail>;
+
 const page = z.object({ items: z.array(item), nextCursor: z.string().min(1).nullable() });
 export type RfqDiscoveryPage = z.infer<typeof page>;
 export type RfqDiscovery = z.infer<typeof item>;
@@ -86,11 +129,11 @@ export function fetchRfq(
   session: WebSession,
   id: string,
   side?: RfqSide,
-): Promise<ReadResult<RfqDiscovery>> {
+): Promise<ReadResult<RfqDetail>> {
   return read(
     session,
     `/v1/rfqs/${encodeURIComponent(id)}`,
-    item,
+    detail,
     (row, org) => row.id === id && matches(row, org, side),
     'NOT_FOUND',
   );

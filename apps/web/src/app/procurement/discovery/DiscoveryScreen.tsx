@@ -11,7 +11,8 @@ import {
   Section,
   StatusBadge,
 } from '@/ui';
-import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
+import { ProcurementTime } from '../ProcurementFacts';
+import { toPersianDigits } from '@/lib/format';
 import { aggregationStatusLabel } from '@/lib/labels';
 import { contextHref } from '@/lib/page-context';
 import type { ReadResult } from '@/server/assets';
@@ -42,7 +43,7 @@ export function DiscoveryScreen({
   context: string;
   cursor?: string;
   result: ReadResult<AggregationDiscoveryPage | RfqDiscoveryPage>;
-}) {
+}): React.JSX.Element {
   return (
     <div className="flex flex-col gap-4">
       <nav aria-label="بخش تدارکات" className="flex flex-wrap gap-2">
@@ -116,8 +117,12 @@ export function DiscoveryScreen({
                         آستانه: {toPersianDigits(String(row.setting.minQuantity))} · شمار تمدیدها:{' '}
                         {toPersianDigits(String(row.extensionCount))}
                       </p>
-                      <p>آغاز پنجره: {formatJalaliDateTime(row.openedAt)}</p>
-                      <p>پایان پنجره: {formatJalaliDateTime(row.closesAt)}</p>
+                      <p>
+                        آغاز پنجره: <ProcurementTime value={row.openedAt} />
+                      </p>
+                      <p>
+                        پایان پنجره: <ProcurementTime value={row.closesAt} />
+                      </p>
                       {row.rfqId ? (
                         <Link className="underline" href={rfqHref(context, row.rfqId, 'BUYER')}>
                           مشاهده استعلام
@@ -137,7 +142,9 @@ export function DiscoveryScreen({
                         کالا <Identifier>{row.productId}</Identifier> · مقدار{' '}
                         {toPersianDigits(String(row.totalQuantity))}
                       </p>
-                      <p>مهلت پیشنهاد: {formatJalaliDateTime(row.quotationClosingAt)}</p>
+                      <p>
+                        مهلت پیشنهاد: <ProcurementTime value={row.quotationClosingAt} />
+                      </p>
                       {view === 'buyer' ? <AggregationLink id={row.aggregationId} /> : null}
                     </>
                   )}

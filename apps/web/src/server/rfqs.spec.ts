@@ -25,6 +25,18 @@ const rfq = {
   organizationId: 'ORG-A',
   aggregationId: 'AGG-1',
   productId: 'P1',
+  procurementNature: 'INQUIRY',
+  closedAt: null,
+  cancelledAt: null,
+  criteria: [
+    {
+      code: 'QUALITY',
+      label: 'کیفیت کالا',
+      weightBp: 10000,
+      scoringMethod: 'MANUAL_SCORE',
+      maxScore: 10,
+    },
+  ],
   status: 'PUBLISHED',
   totalQuantity: 3,
   quotationClosingAt: '2026-12-20T08:00:00.000Z',
@@ -74,11 +86,12 @@ it('rejects foreign buyer rows and mismatched detail', async () => {
   expect((await fetchRfq(session, 'RFQ-1', 'BUYER')).kind).toBe('NOT_FOUND');
 });
 it('uses the supplier endpoint and rejects an own-buyer row', async () => {
+  const supplier = { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
   const request = reply({ items: [{ ...rfq, organizationId: 'ORG-B' }], nextCursor: null });
-  expect((await fetchRfqs(session, 'SUPPLIER')).kind).toBe('OK');
+  expect((await fetchRfqs(supplier, 'SUPPLIER')).kind).toBe('OK');
   expect(String(request.mock.calls[0]?.[0])).toContain('side=SUPPLIER');
   reply({ items: [rfq], nextCursor: null });
-  expect((await fetchRfqs(session, 'SUPPLIER')).kind).toBe('MALFORMED');
+  expect((await fetchRfqs(supplier, 'SUPPLIER')).kind).toBe('MALFORMED');
 });
 it('rejects foreign aggregation pages and missing cursors', async () => {
   reply({ items: [{ ...aggregation, organizationId: 'ORG-B' }], nextCursor: null });
@@ -93,4 +106,27 @@ it('distinguishes refusals, missing resources and service errors', async () => {
   expect((await fetchRfq(session, 'RFQ-1', 'BUYER')).kind).toBe('NOT_FOUND');
   reply({}, 503);
   expect((await fetchRfqs(session, 'BUYER')).kind).toBe('UNAVAILABLE');
+});
+
+it('fails closed on inconsistent criteria or missing lifecycle timestamps', async () => {
+  for (const fields of [
+    { closedAt: undefined },
+    { cancelledAt: 'bad' },
+    { criteria: [{ ...rfq.criteria[0], weightBp: 9999 }] },
+    { criteria: [{ ...rfq.criteria[0], scoringMethod: 'PASS_FAIL' }] },
+    { criteria: [0, 1].map(() => ({ ...rfq.criteria[0], weightBp: 5000 })) },
+    { totalQuantity: 2147483648 },
+  ]) {
+    reply({ ...rfq, ...fields });
+    expect((await fetchRfq(session, rfq.id)).kind).toBe('MALFORMED');
+  }
+});
+
+it('never sends a discovery request without an acting organization', async () => {
+  const empty = { ...session, organizationId: null, accessToken: actingAccessToken(null) };
+  const request = reply({});
+  expect(await fetchRfqs(empty, 'SUPPLIER')).toEqual({ kind: 'NOT_FOUND' });
+  expect(await fetchRfq(empty, rfq.id)).toEqual({ kind: 'NOT_FOUND' });
+  expect(await fetchAggregations(empty)).toEqual({ kind: 'NOT_FOUND' });
+  expect(request).not.toHaveBeenCalled();
 });
