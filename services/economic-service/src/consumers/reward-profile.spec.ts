@@ -35,8 +35,8 @@ function profile(...modules: string[]): string {
   return JSON.stringify({ provinceId: 'test', modules });
 }
 
-function fixture(raw?: string) {
-  const env = loadEconomicEnv({
+function environment(raw?: string) {
+  return loadEconomicEnv({
     DATABASE_URL: 'postgresql://localhost:5432/test',
     KAFKA_BROKERS: 'localhost:9092',
     KAFKA_SSL: 'true',
@@ -50,6 +50,9 @@ function fixture(raw?: string) {
     CONTRACT_SERVICE_URL: 'http://localhost:3111',
     RASTA_PROVINCE_PROFILE: raw,
   });
+}
+
+function storage() {
   const marked = new Set<string>();
   const processedEvent = {
     findUnique: jest.fn(
@@ -102,6 +105,12 @@ function fixture(raw?: string) {
   });
   const prisma = { client, transaction: managed.$transaction } as unknown as PrismaService;
   const enqueue = jest.fn();
+  return { client, prisma, enqueue, marked };
+}
+
+function fixture(raw?: string, state = storage()) {
+  const env = environment(raw);
+  const { client, prisma, enqueue, marked } = state;
   const rewards = new RewardService(
     prisma,
     { enqueue } as unknown as LedgerService,
@@ -140,13 +149,16 @@ describe('provincial reward grants', () => {
     '{',
     profile(),
     profile('procurement', 'rfq'),
+    profile('insurance', 'parts', 'procurement', 'rfq'),
+    profile('rfq', 'rewards'),
+    profile('parts', 'rewards', 'insurance', 'rfq'),
     profile('rewards', 'unknown'),
     profile('rewards', 'rewards'),
     '{"provinceId":"-","modules":["rewards"]}',
     '{"provinceId":"test","modules":"rewards"}',
     '{"provinceId":"test","modules":["rewards"],"extra":true}',
   ])('stays dormant without an explicit valid opt-in (%#)', async (raw) => {
-    const { consumer, build, rewards, sources, grant, client } = fixture(raw);
+    const { consumer, build, rewards, sources, grant, client, enqueue } = fixture(raw);
     await consumer.onModuleInit();
     expect(build).not.toHaveBeenCalled();
     await expect(consumer.handle(event)).resolves.toBe('SKIPPED');
@@ -168,8 +180,23 @@ describe('provincial reward grants', () => {
     ).resolves.toEqual([]);
     expect(client.rewardRule.findMany).not.toHaveBeenCalled();
     expect(client.reward.create).not.toHaveBeenCalled();
+    expect(client.rewardBalance.update).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
     await consumer.stop();
     await consumer.onApplicationShutdown();
+  });
+
+  it.each([
+    { provinceId: 'test', modules: ['parts', 'rewards'] },
+    { provinceId: 'test', modules: ['rewards', 'insurance'] },
+    { provinceId: 'آزمایشی', modules: ['rewards'] },
+    { provinceId: 'test', modules: ['procurement', 'rfq', 'rewards'] },
+  ])('starts the reward group for the complete selection %j', async (selection) => {
+    const { env, consumer, start } = fixture(JSON.stringify(selection));
+    expect(env.RASTA_PROVINCE_PROFILE).toEqual(selection);
+    await consumer.onModuleInit();
+    expect(start).toHaveBeenCalledTimes(1);
+    await consumer.stop();
   });
 
   it('starts both settlement providers even with a malformed reward profile', async () => {
@@ -198,16 +225,35 @@ describe('provincial reward grants', () => {
     }
   });
 
-  it('resumes retained facts once across redelivery and re-emission', async () => {
+  it('grants one retained fact once after restart, redelivery and re-emission', async () => {
+    const state = storage();
+    const selection = {
+      provinceId: 'آزمایشی',
+      modules: ['parts', 'insurance', 'rfq', 'procurement'],
+    };
+    const disabled = fixture(JSON.stringify(selection), state);
+    expect(disabled.env.RASTA_PROVINCE_PROFILE).toEqual(selection);
+    await disabled.consumer.onModuleInit();
+    expect(disabled.build).not.toHaveBeenCalled();
+    await expect(disabled.consumer.handle(event)).resolves.toBe('SKIPPED');
+    expect(disabled.sources.calls).toHaveLength(0);
+    expect(state.marked.size).toBe(0);
+    expect(state.client.rewardSourceEvaluation.createMany).not.toHaveBeenCalled();
+    expect(state.enqueue).not.toHaveBeenCalled();
+    await disabled.consumer.stop();
+
     const { consumer, build, start, stop, grant, sources, client, enqueue, marked } = fixture(
-      profile('procurement', 'rfq', 'rewards'),
+      JSON.stringify({ ...selection, modules: [...selection.modules, 'rewards'] }),
+      state,
     );
     sources.recorded(usage, { recordedBy: 'USR_OWNER', recordedAt: event.occurredAt });
     await consumer.onModuleInit();
     expect(start).toHaveBeenCalledTimes(1);
     const deliver = build.mock.calls[0]?.[0];
     if (!deliver) throw new Error('Missing reward handler');
-    await deliver(event);
+    await expect(deliver(event)).resolves.toBeUndefined();
+    expect(marked).toEqual(new Set([event.eventId]));
+    expect(client.reward.create).toHaveBeenCalledTimes(1);
     await expect(deliver(event)).resolves.toBe('SKIPPED');
     await expect(deliver({ ...event, eventId: 'evt-2' })).resolves.toBe('SKIPPED');
     expect(sources.calls).toEqual([

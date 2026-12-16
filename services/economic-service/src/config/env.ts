@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { businessLineSchema } from '@rasta/contracts';
+import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import {
   authEnvSchema,
   baseEnvSchema,
@@ -28,17 +29,6 @@ const BACKOFF_MAX_BELOW_BASE = fixed(
   'must not be below ECONOMIC_PAYMENT_RECONCILER_BACKOFF_SECONDS',
 );
 
-// Local profile contract until the shared provincial loader is available.
-// Invalid profiles disable rewards without taking settlement offline.
-const provinceProfile = z
-  .object({
-    provinceId: z.string().regex(/^[a-z][a-z0-9-]*$/),
-    modules: z
-      .array(z.enum(['procurement', 'rfq', 'rewards']))
-      .refine((modules) => new Set(modules).size === modules.length),
-  })
-  .strict();
-
 /**
  * economic-service configuration.
  *
@@ -55,17 +45,8 @@ export const economicEnvSchema = baseEnvSchema
   .merge(authEnvSchema)
   .extend({
     CORS_ORIGINS: z.string().prefault(''),
-    RASTA_PROVINCE_PROFILE: z
-      .string()
-      .optional()
-      .transform((raw) => {
-        if (!raw) return undefined;
-        try {
-          return provinceProfile.safeParse(JSON.parse(raw)).data;
-        } catch {
-          return undefined;
-        }
-      }),
+    // Invalid profiles disable rewards without taking settlement offline.
+    RASTA_PROVINCE_PROFILE: z.string().optional().transform(parseProcurementProfile),
 
     /**
      * The organization that plays the platform operator role.

@@ -43,8 +43,44 @@ The fixture now uses TLS settings and a random synthetic SASL credential. At 08:
 disabling the grant guard and startup guard separately each caused 10 failures with the profile
 command plus `-t 'stays dormant'` (exit 1 each, three filtered out). Both files were restored byte for byte.
 
+## Mixed profiles on d5776d7
+
+On 2026-12-16 UTC, the reward profile spec alone initially failed 5 cases and passed 15
+(09:39:09–09:39:14, exit 1). The old parser rejected parts, insurance and Persian IDs,
+accepted RFQ without procurement and prevented the restart scenario.
+
+Economic, procurement and web now share the contract parser in this checkout. Self-review
+covered all 32 module subsets, malformed selections, disabled settlement grants and restart
+with shared in-memory state. Replaying a retained fact with the same and a new event ID
+produced one owner check, evaluation, points grant, balance update and outbox event.
+
+The same timeout and synthetic inputs as above apply. Each command below exited 0.
+
+```bash
+# packages/contracts
+pnpm build # 09:40:07–09:40:09
+pnpm exec jest --runInBand --runTestsByPath src/common/procurement-profile.spec.ts # 09:40:20–09:40:22, 47 passed
+pnpm typecheck # 09:40:28–09:40:36
+pnpm exec eslint src/common/procurement-profile{,.spec}.ts # 09:41:52–09:41:56
+# services/economic-service
+pnpm typecheck # 09:40:36–09:41:09
+pnpm exec jest --runInBand --runTestsByPath src/config/env.spec.ts src/consumers/{reward-profile,reward-trigger.dead-letter,reward-trigger.refusal}.spec.ts src/provenance/confirm.spec.ts src/reward/{grant-failure,rule-engine}.spec.ts # 09:41:30–09:41:39, 178 passed
+pnpm exec eslint src/config/env.ts src/consumers/reward-profile.spec.ts # 09:41:56–09:42:06
+pnpm exec tsc -p tsconfig.json # 09:42:06–09:42:18
+# services/procurement-service
+pnpm typecheck # 09:41:09–09:41:25
+pnpm exec jest --runInBand --runTestsByPath src/app.module.rfq.spec.ts src/demand/aggregation-read.spec.ts src/rfq/rfq-enabled.guard.spec.ts # 09:41:39–09:41:47, 34 passed
+# apps/web
+pnpm typecheck # 09:41:25–09:41:37
+```
+
+In `apps/web`, `pnpm exec jest --runInBand --runTestsByPath src/server/rfqs.spec.ts src/app/procurement/discovery/routes.spec.tsx`
+passed 121 and failed 3 (09:41:47–09:41:53, exit 1). The routes suite alone reproduced
+3 failures with 75 passes (09:42:18–09:42:22, exit 1). Supplier detail also reads
+`/quotations/mine`, missing from the expected request sequence.
+
 ## Pending integration
 
-This checkout lacks a shared profile loader. The web and procurement validators reject the
-`rewards` module. Align the allowlists before using a common profile. PostgreSQL, Kafka,
-concurrent replay, monetary posting, integration and E2E checks remain unverified here.
+Core commit `4065b44` is unavailable here. Compare identifier constraints and module rules
+on the integrated tree. PostgreSQL, Kafka offsets, concurrent replay, monetary posting,
+integration and E2E checks remain unverified here.
