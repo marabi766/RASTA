@@ -58,9 +58,9 @@ export class ProductController {
   @ApiOperation({
     summary: 'Search the catalogue',
     description:
-      'Text matching runs on a trigram index. Sorting accepts price and lead time only — ' +
-      'supplier rating lives in supplier-service, which does not exist, and accepting ' +
-      '`RATING` while ordering by something else would be a lie about the result.',
+      'Before applying limit, rank products by the lowest published unit price ' +
+      '(PRICE_ASC by default or PRICE_DESC) or shortest published lead time (LEAD_TIME_ASC). ' +
+      'Ties use ascending product ID. Published offers follow the selected sort within each product.',
   })
   async search(@Query(zodPipe(searchProductsQuerySchema)) query: SearchProductsQuery) {
     return this.catalogue.searchProducts(query);

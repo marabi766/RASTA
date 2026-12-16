@@ -416,13 +416,54 @@ describe('catalogue API', () => {
       expect(response.body.items.map((p: { id: string }) => p.id)).not.toContain(product.body.id);
     });
 
-    it.each(['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC'])('sorts by %s', async (sort) => {
-      const response = await request(http)
-        .get(`/v1/products?sort=${sort}&limit=10`)
-        .set('authorization', `Bearer ${buyer(buyerOrg)}`)
-        .expect(200);
+    it('ranks products by published minima before limiting, breaking ties by ID', async () => {
+      const category = sku();
+      const ids: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        const product = await createProduct(supplierOrg, { category });
+        expect(product.status).toBe(201);
+        ids.push(product.body.id);
+      }
+      const [a, b, c, d] = ids.sort();
+      // The cheapest product also has the most expensive and fastest offer.
+      // A private draft on the costliest product must affect neither ranking nor output.
+      const low = '9007199254740995';
+      const mid = '9007199254740996';
+      const high = '9007199254740997';
+      const premium = '10000000000000000';
+      for (const [id, org, unitPriceMinor, leadTimeDays, visible] of [
+        [a, supplierOrg, mid, 3, true],
+        [b, supplierOrg, low, 5, true],
+        [b, otherSupplierOrg, premium, 1, true],
+        [c, supplierOrg, high, 4, true],
+        [c, otherSupplierOrg, '0', 0, false],
+        [d, supplierOrg, mid, 2, true],
+      ] as const) {
+        const offer = await publish(id, org, { unitPriceMinor, leadTimeDays, publish: visible });
+        expect(offer.status).toBe(201);
+      }
 
-      expect(Array.isArray(response.body.items)).toBe(true);
+      for (const [sort, expected] of [
+        ['PRICE_ASC', [b, a, d, c]],
+        ['PRICE_DESC', [c, a, d, b]],
+        ['LEAD_TIME_ASC', [b, d, a, c]],
+      ] as const) {
+        for (const limit of [1, 2, 4]) {
+          const response = await request(http)
+            .get('/v1/products')
+            .query({ category, sort, limit })
+            .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+            .expect(200);
+          const items: { id: string; offers: { unitPriceMinor: string }[] }[] = response.body.items;
+          expect(items.map(({ id }) => id)).toEqual(expected.slice(0, limit));
+          if (limit === 4) {
+            const prices = (id: string) =>
+              items.find((item) => item.id === id)?.offers.map((offer) => offer.unitPriceMinor);
+            expect(prices(b)).toEqual(sort === 'PRICE_ASC' ? [low, premium] : [premium, low]);
+            expect(prices(c)).toEqual([high]);
+          }
+        }
+      }
     });
 
     it('orders offers cheapest first by default', async () => {

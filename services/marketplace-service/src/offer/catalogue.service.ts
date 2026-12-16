@@ -101,11 +101,8 @@ export class CatalogueService {
   /**
    * Catalogue search (ADR-042).
    *
-   * Text matching runs against the trigram index on `search_text`. Sorting
-   * accepts price and lead time only: supplier rating lives in
-   * supplier-service, which does not exist, and accepting `RATING` while
-   * sorting by something else would tell a client its ordering was applied
-   * when it was not (ADR-041).
+   * Rank matching products by their starting price (even for PRICE_DESC)
+   * or shortest delivery time. Only load offers for the selected page.
    */
   async searchProducts(query: SearchProductsQuery): Promise<{ items: ProductView[] }> {
     assertNotAuditor();
@@ -115,29 +112,43 @@ export class CatalogueService {
       mode: query.q ? 'TEXT' : 'FILTER',
     });
 
+    const orderBy = orderingFor(query.sort);
     const rows = await runUnscoped(
-      'a marketplace shows every organization the catalogue; only published offers are joined',
+      'buyers rank active catalogue products and compare only published offers across suppliers',
       () =>
-        this.prisma.client.product.findMany({
-          where: {
-            status: 'ACTIVE',
-            ...(query.category ? { category: query.category } : {}),
-            ...(query.q ? { searchText: { contains: query.q, mode: 'insensitive' } } : {}),
-            // A product with no published offer is not for sale, so it is not
-            // a search result.
-            offers: { some: { status: 'PUBLISHED' } },
+        this.prisma.client.$transaction(
+          async (tx) => {
+            const ranked = await tx.offer.groupBy({
+              by: ['productId'],
+              where: {
+                status: 'PUBLISHED',
+                product: {
+                  status: 'ACTIVE',
+                  ...(query.category ? { category: query.category } : {}),
+                  ...(query.q ? { searchText: { contains: query.q, mode: 'insensitive' } } : {}),
+                },
+              },
+              orderBy: [{ _min: orderBy[0] }, { productId: 'asc' }],
+              take: query.limit,
+            });
+            if (!ranked.length) return [];
+
+            const ids = ranked.map(({ productId }) => productId);
+            const products = await tx.product.findMany({
+              where: { id: { in: ids }, status: 'ACTIVE' },
+              include: { offers: { where: { status: 'PUBLISHED' }, orderBy } },
+            });
+            // IN does not preserve the aggregate order.
+            const byId = new Map(products.map((product) => [product.id, product]));
+            return ids.map((id) => {
+              const product = byId.get(id);
+              if (!product) throw RastaError.internal('Ranked catalogue product missing');
+              return product;
+            });
           },
-          include: {
-            offers: {
-              where: { status: 'PUBLISHED' },
-              orderBy: orderingFor(query.sort),
-            },
-          },
-          // Deterministic and neutral: the tiebreak is the id, so no
-          // organization can be favoured by ordering (`docs/04` § 4.8).
-          orderBy: { id: 'asc' },
-          take: query.limit,
-        }),
+          // A concurrent reprice must not change the snapshot between ranking and display.
+          { isolationLevel: 'RepeatableRead' },
+        ),
     );
 
     return { items: rows.map((row) => toProductView(row, row.offers)) };
