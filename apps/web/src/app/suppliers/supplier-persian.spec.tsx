@@ -192,7 +192,7 @@ describe('the shared navigation both supplier screens render', () => {
   // Whatever the role, the sidebar of /suppliers and /suppliers/[id] is this component.
   it.each([
     ['a supplier', ['SUPPLIER']],
-    ['a platform operator', ['PLATFORM_OPERATOR', 'PLATFORM_ADMIN']],
+    ['a platform administrator', ['SYSTEM_ADMIN']],
     ['a project manager and contractor', ['PROJECT_MANAGER', 'CONTRACTOR', 'ORG_ADMIN']],
   ])(
     '%s sees the standard orthography in the sidebar, on either supplier screen',
@@ -205,6 +205,13 @@ describe('the shared navigation both supplier screens render', () => {
       unmount();
     },
   );
+
+  it('refuses an organization that grants only unknown roles', () => {
+    const invalid = sessionWith(['PLATFORM_OPERATOR', 'PLATFORM_ADMIN']);
+    expect(() => render(<PortalSidebar session={invalid} currentHref="/suppliers" />)).toThrow(
+      'The session organization cannot be resolved',
+    );
+  });
 
   it('draws the supplier entry, spelled with its hamza', () => {
     const { container } = render(
