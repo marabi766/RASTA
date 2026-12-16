@@ -318,6 +318,7 @@ describe('what is sent to the gateway', () => {
     name: string;
     path: string;
     body: unknown;
+    decision?: 'APPROVED' | 'REJECTED';
     run: (impl: typeof fetch) => Promise<{ kind: string }>;
   }[] = [
     {
@@ -341,12 +342,14 @@ describe('what is sent to the gateway', () => {
     },
     {
       name: 'approve',
+      decision: 'APPROVED',
       path: '/v1/suppliers/SUP_1/qualifications/QUA_1/approve',
       body: { note: 'خوب' },
       run: (impl) => approveQualification(S, 'SUP_1', 'QUA_1', { note: 'خوب' }, impl),
     },
     {
       name: 'reject',
+      decision: 'REJECTED',
       path: '/v1/suppliers/SUP_1/qualifications/QUA_1/reject',
       body: { reason: 'دلیل کافی نیست' },
       run: (impl) => rejectQualification(S, 'SUP_1', 'QUA_1', { reason: 'دلیل کافی نیست' }, impl),
@@ -370,9 +373,16 @@ describe('what is sent to the gateway', () => {
   it.each(CALLS)(
     '$name: POSTs the body to $path with the bearer token and no Idempotency-Key',
     async (call) => {
-      const { impl, seen } = gateway(200, OK);
+      const answer = call.decision
+        ? { id: 'QUA_1', state: call.decision, decisionNote: 'private' }
+        : OK;
+      const { impl, seen } = gateway(200, answer);
       const result = await call.run(impl);
-      expect(result.kind).toBe('CREATED');
+      expect(result).toEqual({
+        kind: 'CREATED',
+        data: { id: answer.id },
+        correlationId: expect.any(String),
+      });
       expect(seen).toHaveLength(1);
       expect(seen[0]!.url).toBe(`http://gateway.test:3000${call.path}`);
       expect(seen[0]!.method).toBe('POST');
@@ -382,9 +392,36 @@ describe('what is sent to the gateway', () => {
     },
   );
 
-  it('encodes the supplier and qualification ids into the path', async () => {
-    const { impl, seen } = gateway(200, OK);
-    await approveQualification(S, '../x?y', 'a/b', {}, impl);
+  for (const { name, decision, run } of CALLS) {
+    if (!decision) continue;
+    const reversed = decision === 'APPROVED' ? 'REJECTED' : 'APPROVED';
+    it.each([
+      { id: 'QUA_2', state: decision },
+      { id: 'QUA_2', state: reversed },
+      { id: 'QUA_1', state: reversed },
+      { id: 'QUA_1', state: 'SUBMITTED' },
+      { id: 'QUA_1' },
+      { id: '', state: decision },
+      { id: '   ', state: decision },
+      { id: ' QUA_1 ', state: decision },
+    ])(`${name}: leaves a mismatched decision %j unconfirmed without retry`, async (answer) => {
+      const { impl, seen } = gateway(200, answer);
+      expect(await run(impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+      expect(seen).toHaveLength(1);
+    });
+  }
+
+  it('cannot confirm a blank qualification even if the answer echoes it', async () => {
+    const { impl } = gateway(200, { id: '   ', state: 'APPROVED' });
+    expect((await approveQualification(S, 'SUP_1', '   ', {}, impl)).kind).toBe('UNKNOWN_OUTCOME');
+  });
+
+  it('encodes ids in the path but matches the original qualification id in the answer', async () => {
+    const { impl, seen } = gateway(200, { id: 'a/b', state: 'APPROVED' });
+    expect((await approveQualification(S, '../x?y', 'a/b', {}, impl)).kind).toBe('CREATED');
     expect(seen[0]!.url).toBe(
       'http://gateway.test:3000/v1/suppliers/..%2Fx%3Fy/qualifications/a%2Fb/approve',
     );

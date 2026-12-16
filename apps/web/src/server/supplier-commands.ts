@@ -264,6 +264,19 @@ export const submitQualification = (
 const decisionPath = (supplierId: string, qualificationId: string, verb: string): string =>
   `${supplierPath(supplierId)}/qualifications/${encodeURIComponent(qualificationId)}/${verb}`;
 
+// Only the signed target in the requested terminal state can clear the write hold.
+function decisionAnswer(
+  qualificationId: string,
+  state: 'APPROVED' | 'REJECTED',
+): z.ZodType<WrittenSupplier> {
+  return z
+    .object({
+      id: z.literal(qualificationId).refine((id) => id.trim().length > 0),
+      state: z.literal(state),
+    })
+    .transform(({ id }) => ({ id }));
+}
+
 export const approveQualification = (
   session: WebSession,
   supplierId: string,
@@ -275,7 +288,7 @@ export const approveQualification = (
     path: decisionPath(supplierId, qualificationId, 'approve'),
     body,
     idempotency: 'NONE',
-    schema: answerSchema,
+    schema: decisionAnswer(qualificationId, 'APPROVED'),
     mapping: APPROVE_FIELD_MAPPING,
     fetchImpl,
   });
@@ -291,7 +304,7 @@ export const rejectQualification = (
     path: decisionPath(supplierId, qualificationId, 'reject'),
     body,
     idempotency: 'NONE',
-    schema: answerSchema,
+    schema: decisionAnswer(qualificationId, 'REJECTED'),
     mapping: REJECT_FIELD_MAPPING,
     fetchImpl,
   });
