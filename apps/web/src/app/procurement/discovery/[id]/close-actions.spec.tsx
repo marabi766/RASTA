@@ -239,10 +239,62 @@ it('does not confirm a gateway timeout or disclose its response body', async () 
   const form = await closeForm();
   answer({ message: privateText }, 504);
   expect(await submitRfqClose(null, form)).toEqual({
-    kind: 'UNKNOWN_OUTCOME',
+    kind: 'UNCONFIRMED',
     correlationId: expect.any(String),
   });
 });
+
+it.each(['lost reply', 'in progress'])(
+  'holds one close through session loss and queued submits until a fresh read (%s)',
+  async (outcome) => {
+    const form = await closeForm();
+    gateway.mockImplementationOnce(async () => {
+      if (outcome === 'lost reply') throw new Error(privateText);
+      return Response.json(
+        { code: 'CONFLICT', message: privateText, correlationId: 'corr-1' },
+        { status: 409, headers: { 'Retry-After': '3' } },
+      );
+    });
+    const first = await submitRfqClose(null, form);
+    const headers = new Headers(gateway.mock.calls[0]?.[1]?.headers);
+    const correlationId = headers.get('x-correlation-id');
+    expect(correlationId).toBeTruthy();
+    expect(headers.get('idempotency-key')).toBeTruthy();
+    expect(first).toEqual({ kind: 'UNCONFIRMED', correlationId });
+
+    session.mockResolvedValue(null);
+    const held = await submitRfqClose(first, form);
+    expect(held).toEqual(first);
+    session.mockResolvedValue(buyer);
+    answer(closed);
+    expect(await submitRfqClose(held, form)).toEqual(first);
+    form.delete(CSRF_FIELD);
+    expect(await submitRfqClose(held, form)).toEqual(first);
+    expect(gateway).toHaveBeenCalledTimes(1);
+
+    const refreshed = await detail();
+    expect(refreshed).toContain('product-marker');
+    expect(refreshed).not.toContain('بستن استعلام');
+    expect(refreshed).not.toContain(privateText);
+  },
+);
+
+it.each(['UNKNOWN_OUTCOME', 'IN_PROGRESS', 'UNCONFIRMED'] as const)(
+  'locks queued %s closes and returns only a validated tracking ID',
+  async (kind) => {
+    const form = await closeForm();
+    const previous = { kind, correlationId: 'COR-ORIGINAL', values: { price: privateText } };
+    expect(await submitRfqClose(previous, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: previous.correlationId,
+    });
+    expect(await submitRfqClose({ ...previous, correlationId: privateText }, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: '-',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
 
 it('does not turn a configured demand grant into issuer authority after a tenant switch', async () => {
   mockDemandRoles = 'FLEET_MANAGER';
@@ -273,7 +325,7 @@ it.each([
   const form = await closeForm();
   answer({ ...closed, ...patch });
   const result = await submitRfqClose(null, form);
-  expect(result).toEqual({ kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) });
+  expect(result).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
   expect(JSON.stringify(result)).not.toContain(privateText);
 });
 

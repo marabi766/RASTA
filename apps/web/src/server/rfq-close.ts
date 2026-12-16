@@ -33,7 +33,7 @@ export interface RfqCloseFields {
 export type RfqCloseState =
   | { kind: 'REFUSED'; reason: SessionRefusal }
   | { kind: 'RELOAD'; message: string }
-  | { kind: 'UNKNOWN_OUTCOME'; correlationId: string };
+  | { kind: 'UNCONFIRMED'; correlationId: string };
 
 function issuerOrganization(session: WebSession): string | null {
   if (!canIssueRfq(session)) return null;
@@ -125,9 +125,8 @@ export async function closeRfq(
     case 'CREATED':
       return { kind: 'CLOSED', id };
     case 'UNKNOWN_OUTCOME':
-      return { kind: 'UNKNOWN_OUTCOME', correlationId: result.correlationId };
     case 'IN_PROGRESS':
-      return { kind: 'RELOAD', message: `درخواست در حال بررسی است. ${RELOAD}` };
+      return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
     case 'INVALID':
       return { kind: 'RELOAD', message: result.message ?? RELOAD };
     case 'NOT_FOUND':
