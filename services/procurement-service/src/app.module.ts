@@ -44,6 +44,8 @@ import { PrismaOutboxStore } from './outbox/outbox.store';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { EventPublisher } from './events/publisher';
 import { ProcurementAccess } from './access/access';
+import { PolicyHierarchy } from './policy/policy-hierarchy.client';
+import { PurchaseOrderPolicies } from './policy/policy.service';
 import { DemandRepository } from './demand/demand.repository';
 import { DemandService } from './demand/demand.service';
 import { AggregationSettingController } from './setting/setting.controller';
@@ -170,6 +172,8 @@ import {
     EventPublisher,
     DatabaseClock,
     ProcurementAccess,
+    PolicyHierarchy,
+    PurchaseOrderPolicies,
     DemandRepository,
     AggregationSettingRepository,
     AggregationSettingService,

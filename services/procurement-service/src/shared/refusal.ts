@@ -18,6 +18,7 @@ export const REFUSAL_AREAS = {
   rfqCancellation: 'RFQ cannot be cancelled',
   qualification: 'Qualification refused',
   quotation: 'Quotation refused',
+  purchaseOrder: 'Purchase order refused',
 } as const;
 export type RefusalArea = keyof typeof REFUSAL_AREAS;
 
@@ -137,6 +138,7 @@ export const REFUSAL_REASONS = {
     /** The RFQ's chain holds the 10,000 links audit-service returns: one more could never be opened. */
     QUOTATION_RECEIPT_LIMIT: 422,
   },
+  purchaseOrder: { APPROVAL_POLICY_REQUIRED: 422 },
 } as const satisfies Record<RefusalArea, Record<string, 403 | 409 | 422>>;
 
 export type ReasonOf<A extends RefusalArea> = Extract<keyof (typeof REFUSAL_REASONS)[A], string>;

@@ -296,6 +296,8 @@ export const procurementEnvSchema = baseEnvSchema
       .prefault('ORGANIZATION_ADMIN')
       .pipe(roleList('PROCUREMENT_RFQ_OPEN_ROLES', { min: 1 })),
     PROCUREMENT_RFQ_OPEN_TIMEOUT_MS: boundedWholeNumberEnv(5000, 120000, 30000),
+    ORGANIZATION_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3102'),
+    PROCUREMENT_ORGANIZATION_REQUEST_TIMEOUT_MS: boundedWholeNumberEnv(100, 60_000, 5000),
     IDENTITY_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3101'),
     PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: boundedWholeNumberEnv(1, 60_000, 30_000),
     PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: boundedWholeNumberEnv(0, 5000, 5000),
