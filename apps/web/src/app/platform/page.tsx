@@ -9,6 +9,7 @@ import { currentSession } from '@/server/current-session';
 import { fetchCurrentUser } from '@/server/identity';
 import { fetchOrganizationDirectory } from '@/server/organizations';
 import { globalRealmRoles } from '@/server/realm-roles';
+import { actingScope } from '@/server/session-organization';
 import { AppShell, ButtonLink, PageHeader, Section, TopBar } from '@/ui';
 
 export const metadata = { title: 'مدیریت سامانه | رستا' };
@@ -25,6 +26,7 @@ export default async function PlatformPage() {
 
   return (
     <AppShell
+      key={actingScope(session)}
       topBar={<TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />}
       sidebar={<PortalSidebar session={session} currentHref="/platform" />}
     >
