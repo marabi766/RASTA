@@ -208,9 +208,7 @@ async function fixture(
   const repository = {
     findRfq: jest.fn(async () => rfq),
     lockRfq: jest.fn(async () => locked),
-    bidderIds: jest.fn(
-      async () => new Set([supplier, ...siblings.map((row) => row.supplierOrganizationId)]),
-    ),
+    bidderIds: jest.fn(),
   };
   const live = { asOf, memberships: [{ organizationId, roles }] };
   const read = jest.fn(async () => {
@@ -490,6 +488,90 @@ const unverifiedOpening = {
   details: undefined,
 };
 
+const sealedOpening = {
+  ...unverifiedOpening,
+  message: 'Evaluation requires an opened, standing quotation',
+};
+
+const bidderConflict = {
+  status: 403,
+  code: 'FORBIDDEN',
+  details: [{ code: 'CONFLICT_OF_INTEREST' }],
+};
+
+describe.each(['PUBLISHED', 'CLOSED', 'invalid proof'])('bidder privacy with %s', (phase) => {
+  const denial = phase === 'invalid proof' ? unverifiedOpening : sealedOpening;
+  describe.each([
+    ['submitted', supplier],
+    ['withdrawn', 'ORG_WITHDRAWN'],
+    ['absent', secondSupplier],
+  ])('%s affiliation', (_, affiliation) => {
+    it.each(['token', 'live'])(
+      'redacts matrix, writes and retries for %s membership',
+      async (source) => {
+        const f = await fixture();
+        await f.call();
+        await f.call(score, {}, 'score-key');
+        await f.call(recusal, {}, 'recuse-key');
+        const saved = new Map(f.saved);
+        if (phase === 'invalid proof') f.withdrawn.revision++;
+        else {
+          f.rfq.status = f.locked.status = phase;
+          if (phase === 'PUBLISHED') f.rfq.closedAt = f.locked.closedAt = null;
+        }
+        const ctx = source === 'token' ? { organizationIds: [organizationId, affiliation] } : {};
+        if (source === 'live') f.live.memberships.push({ organizationId: affiliation, roles: [] });
+        f.enqueue.mockClear();
+        f.execute.mockClear();
+        f.fetchStanding.mockClear();
+        f.tx.quotation.findMany.mockClear();
+        f.tx.rfqCriterion.findMany.mockClear();
+        f.tx.idempotencyKey.create.mockClear();
+        f.tx.idempotencyKey.updateMany.mockClear();
+
+        await expect(f.matrix(ctx)).rejects.toMatchObject(denial);
+        expect(f.enqueue).toHaveBeenCalledTimes(1);
+        expect(f.enqueue).toHaveBeenCalledWith(f.tx, {
+          eventName: 'QUOTATION_ACCESSED',
+          aggregateId: id,
+          organizationId,
+          occurredAt: at,
+          payload: {
+            rfqId: id,
+            organizationId,
+            action: 'READ_BUYER_QUOTATIONS',
+            outcome: 'DENIED',
+            accessedAt: asOf,
+          },
+        });
+        // The matrix denial must append its access audit, even while sealed.
+        expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
+        expect(f.records.at(-1)?.endpoint).toBe('internal:quotation_access_log:v1:' + id);
+        f.tx.idempotencyKey.create.mockClear();
+        for (const [command, key] of [
+          [approve, 'first-key'],
+          [score, 'score-key'],
+          [recusal, 'recuse-key'],
+        ] as const) {
+          for (const requestKey of [key, 'fresh-key']) {
+            f.enqueue.mockClear();
+            await expect(f.call(command, ctx, requestKey)).rejects.toMatchObject(denial);
+            expectConflictAudit(f, command);
+          }
+        }
+        if (phase !== 'invalid proof') expect(f.tx.quotation.findMany).not.toHaveBeenCalled();
+        expect(f.repository.bidderIds).not.toHaveBeenCalled();
+        expect(f.tx.rfqCriterion.findMany).not.toHaveBeenCalled();
+        expect(f.execute).not.toHaveBeenCalled();
+        expect(f.fetchStanding).not.toHaveBeenCalled();
+        expect(f.tx.idempotencyKey.create).not.toHaveBeenCalled();
+        expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+        expect(f.saved).toEqual(saved);
+      },
+    );
+  });
+});
+
 describe.each([approve, score, recusal])('opening evidence for $kind', (command) => {
   it.each([quotationId, withdrawnId, absentId])(
     'conceals target %s when confirmation is missing',
@@ -542,12 +624,9 @@ describe.each(['PUBLISHED', 'CLOSED'])('sealed RFQ in %s', (status) => {
   describe.each([quotationId, absentId])('target %s', (target) => {
     it.each([approve, score, recusal])('conceals bid existence for $kind', async (command) => {
       const f = await sealed();
-      await expect(f.call({ ...command, quotationId: target })).rejects.toMatchObject({
-        status: 409,
-        code: 'CONFLICT',
-        message: 'Evaluation requires an opened, standing quotation',
-        details: undefined,
-      });
+      await expect(f.call({ ...command, quotationId: target })).rejects.toMatchObject(
+        sealedOpening,
+      );
       expectConflictAudit(f, command);
       expect(f.tx.quotation.findMany).not.toHaveBeenCalled();
       expect(f.execute).not.toHaveBeenCalled();
@@ -892,7 +971,9 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
       f.live.memberships.push({ organizationId: 'ORG_WITHDRAWN', roles: [] });
     else if (which === 'issuer') f.env.PROCUREMENT_COI_RULES.push('EVALUATOR_NOT_RFQ_ISSUER');
     else ctx.roles = [...roles, which];
-    await expect(f.call(approve, ctx)).rejects.toMatchObject({ status: 403 });
+    await expect(f.call(approve, ctx)).rejects.toMatchObject(
+      which.endsWith(' conflict') ? bidderConflict : { status: 403 },
+    );
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.enqueue).toHaveBeenCalledWith(
       f.tx,
@@ -1021,17 +1102,43 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     if (which === 'supplier') f.current.supplierOrganizationId = 'ORG_OTHER';
     if (which === 'commitment') f.current.contentCommitment = 'changed';
     await expect(f.call()).rejects.toMatchObject({ status: 409 });
-    if (which === 'late close') expect(f.tx.quotation.findMany).toHaveBeenCalledTimes(1);
+    if (which === 'late close') expect(f.tx.quotation.findMany).toHaveBeenCalledTimes(2);
     expect(f.records).toHaveLength(0);
+  });
+  describe.each([false, true])('affiliation after a claim wait (replay %s)', (replay) => {
+    it.each([false, true])('checks proof before conflict (valid %s)', async (valid) => {
+      const f = await fixture();
+      if (replay) await f.call();
+      const saved = new Map(f.saved);
+      f.fetchStanding.mockClear();
+      f.enqueue.mockClear();
+      f.tx.idempotencyKey.create.mockClear();
+      f.tx.idempotencyKey.updateMany.mockClear();
+      f.read.mockResolvedValueOnce(f.live).mockImplementationOnce(async () => {
+        if (!valid) f.withdrawn.revision++;
+        return {
+          asOf,
+          memberships: [
+            ...f.live.memberships,
+            { organizationId: f.withdrawn.supplierOrganizationId, roles: [] },
+          ],
+        };
+      });
+      await expect(f.call()).rejects.toMatchObject(valid ? bidderConflict : unverifiedOpening);
+      if (!valid) expectConflictAudit(f, approve);
+      expect(f.fetchStanding).not.toHaveBeenCalled();
+      expect(f.tx.idempotencyKey.create).not.toHaveBeenCalled();
+      expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      expect(f.saved).toEqual(saved);
+    });
   });
   it('rechecks all bidder organizations under lock', async () => {
     const f = await fixture();
-    f.live.memberships.push({ organizationId: 'ORG_LATE', roles: [] });
-    f.repository.bidderIds
-      .mockResolvedValueOnce(new Set([supplier]))
-      .mockResolvedValueOnce(new Set([supplier]))
-      .mockResolvedValueOnce(new Set([supplier, 'ORG_LATE']));
-    await expect(f.call()).rejects.toMatchObject({ status: 403 });
+    f.repository.lockRfq.mockImplementationOnce(async () => {
+      f.live.memberships.push({ organizationId: f.withdrawn.supplierOrganizationId, roles: [] });
+      return f.locked;
+    });
+    await expect(f.call()).rejects.toMatchObject(bidderConflict);
     expect(f.records).toHaveLength(0);
   });
   it.each(['MAC', 'receipt', 'revision'])('rejects altered %s on replay', async (which) => {
@@ -1536,7 +1643,6 @@ describe('buyer evaluation matrix', () => {
     let context: Partial<RequestContext> = {};
     if (which === 'token bidder') context = { organizationIds: [organizationId, supplier] };
     if (which === 'withdrawn live bidder') {
-      f.repository.bidderIds.mockResolvedValueOnce(new Set([supplier]));
       f.live.memberships.push({ organizationId: f.withdrawn.supplierOrganizationId, roles: [] });
     }
     if (which === 'issuer') {
@@ -1547,7 +1653,9 @@ describe('buyer evaluation matrix', () => {
     if (which === 'auditor') context = { roles: [...roles, 'AUDITOR'] };
     if (which === 'supplier') context = { roles: [...roles, 'SUPPLIER'] };
     if (which === 'admin') context = { roles: [...roles, 'SYSTEM_ADMIN'] };
-    await expect(f.matrix(context)).rejects.toMatchObject({ status: 403 });
+    await expect(f.matrix(context)).rejects.toMatchObject(
+      which.endsWith('bidder') ? bidderConflict : { status: 403 },
+    );
     expect(f.tx.rfqCriterion.findMany).not.toHaveBeenCalled();
     expect(f.enqueue).toHaveBeenLastCalledWith(
       f.tx,

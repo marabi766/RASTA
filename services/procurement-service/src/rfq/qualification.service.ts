@@ -85,12 +85,7 @@ export class RfqQualificationService {
         try {
           if (grant instanceof RastaError) throw grant;
           const locked = await this.lock(tx, rfq);
-          const bids = await this.verifiedBids(tx, locked);
-          this.checkMemberships(
-            locked,
-            new Set(bids.map((bid) => bid.supplierOrganizationId)),
-            grant,
-          );
+          const bids = await this.verifiedBids(tx, locked, grant);
           await this.checkIssuer(tx, locked);
           view = await evaluationMatrix(
             tx,
@@ -141,8 +136,8 @@ export class RfqQualificationService {
     const audit = { rfqId: id, organizationId, actorId, rfqVersion: rfq.version };
     try {
       // Reject conflicts before even an idempotency collision can be observed.
-      await this.authorize(rfq, actorId);
-      const bid = await this.bid(this.prisma.client, rfq, quotationId);
+      const grant = await this.authorize(rfq, actorId);
+      const bid = await this.bid(this.prisma.client, rfq, quotationId, grant);
       const { result } = await this.store.execute<EvaluationResult>(
         QUALIFY_ENDPOINT,
         request,
@@ -150,6 +145,9 @@ export class RfqQualificationService {
         201,
         async (fence) => {
           const live = await this.authorize(rfq, actorId);
+          // A claim wait can outlast the initial proof. Recheck before any standing lookup.
+          if (command.kind === 'QUALIFICATION')
+            await this.recheckBid(this.prisma.client, rfq, bid, live);
           const prior =
             command.kind === 'QUALIFICATION' &&
             (await previousQualification(this.prisma.client, this.keys, rfq, bid, actorId, command))
@@ -280,17 +278,29 @@ export class RfqQualificationService {
     bid: Bid,
     live: Memberships,
   ): Promise<{ locked: Rfq; current: Bid }> {
-    const { id } = rfq;
     const locked = await this.lock(tx, rfq);
-    const current = await this.bid(tx, locked, bid.id);
-    if (!isDeepStrictEqual(current, bid)) throw RastaError.optimisticLockFailed('Rfq', id);
-    this.checkMemberships(locked, await this.repository.bidderIds(locked, tx), live);
+    const current = await this.recheckBid(tx, locked, bid, live);
     await this.checkIssuer(tx, locked);
 
     return { locked, current };
   }
 
-  private async verifiedBids(db: ExtendedPrismaClient, rfq: Rfq): Promise<Bid[]> {
+  private async recheckBid(
+    db: ExtendedPrismaClient,
+    rfq: Rfq,
+    bid: Bid,
+    live: Memberships,
+  ): Promise<Bid> {
+    const current = await this.bid(db, rfq, bid.id, live);
+    if (!isDeepStrictEqual(current, bid)) throw RastaError.optimisticLockFailed('Rfq', rfq.id);
+    return current;
+  }
+
+  private async verifiedBids(
+    db: ExtendedPrismaClient,
+    rfq: Rfq,
+    live: Memberships,
+  ): Promise<Bid[]> {
     // Opening advances only the RFQ. Reject before resolving any quotation ID, also under lock.
     if (rfq.status !== 'EVALUATING' || !rfq.closedAt || rfq.cancelledAt) evaluationUnavailable();
 
@@ -316,11 +326,24 @@ export class RfqQualificationService {
     if (rows.length > MAX_INVITEES_LIMIT || !(await confirmsEvaluation(db, this.keys, rfq, rows)))
       throw new RastaError('CONFLICT', 'Evaluation requires verified opening evidence');
 
+    // A conflict discloses participation. Use only this authenticated set, withdrawals included.
+    this.checkRoles(rfq, live);
+    const bidders = new Set(rows.map((row) => row.supplierOrganizationId));
+    if (
+      getContext().organizationIds.some((id) => bidders.has(id)) ||
+      live.memberships.some((m) => bidders.has(m.organizationId))
+    )
+      conflict();
     return rows;
   }
 
-  private async bid(db: ExtendedPrismaClient, rfq: Rfq, id: string): Promise<Bid> {
-    const rows = await this.verifiedBids(db, rfq);
+  private async bid(
+    db: ExtendedPrismaClient,
+    rfq: Rfq,
+    id: string,
+    live: Memberships,
+  ): Promise<Bid> {
+    const rows = await this.verifiedBids(db, rfq, live);
     const row = rows.find((item) => item.id === id);
     if (!row) throw RastaError.notFound('Quotation', id);
     if (row.status !== 'SUBMITTED' || row.withdrawnAt !== null) evaluationUnavailable();
@@ -344,31 +367,23 @@ export class RfqQualificationService {
       conflict();
   }
 
-  private checkMemberships(rfq: Rfq, bidders: Set<string>, live?: Memberships): void {
-    const token = getContext();
-    this.role(rfq.organizationId, token.roles);
-    if (
-      token.organizationIds.some((id) => bidders.has(id)) ||
-      live?.memberships.some((m) => bidders.has(m.organizationId))
-    )
-      conflict();
-    if (live)
-      this.role(
-        rfq.organizationId,
-        live.memberships.find((m) => m.organizationId === rfq.organizationId)?.roles ?? [],
-      );
+  private checkRoles(rfq: Rfq, live: Memberships): void {
+    this.role(rfq.organizationId, getContext().roles);
+    this.role(
+      rfq.organizationId,
+      live.memberships.find((m) => m.organizationId === rfq.organizationId)?.roles ?? [],
+    );
   }
 
   private async authorize(rfq: Rfq, userId: string): Promise<Memberships> {
     this.access.assertRfqCaller();
-    const bidders = await this.repository.bidderIds(rfq);
-    this.checkMemberships(rfq, bidders);
+    this.role(rfq.organizationId, getContext().roles);
     await this.checkIssuer(this.prisma.client, rfq);
     const live = await this.memberships.read(userId).catch(() => {
       throw RastaError.upstreamUnavailable('identity-service');
     });
     assertFreshMemberships(live.asOf, await this.clock.now(this.prisma.client), this.env);
-    this.checkMemberships(rfq, bidders, live);
+    this.checkRoles(rfq, live);
     return live;
   }
 
