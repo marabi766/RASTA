@@ -1,8 +1,15 @@
-import { loadProvinceProfile, type ProvinceModule, type ProvinceProfile } from '@rasta/config';
+import {
+  loadProvinceProfile,
+  provinceServices,
+  type ProvinceModule,
+  type ProvinceProfile,
+  type ProvinceService,
+} from '@rasta/config';
 
 // Next may load separate server bundles for middleware, instrumentation and actions.
 // Each validates the same deployment setting before its first use.
 let profile: ProvinceProfile | undefined;
+let services: ReadonlySet<ProvinceService> | undefined;
 
 export function provinceProfile(): ProvinceProfile {
   return (profile ??= loadProvinceProfile());
@@ -10,6 +17,10 @@ export function provinceProfile(): ProvinceProfile {
 
 export function moduleEnabled(required: ProvinceModule | undefined): boolean {
   return required === undefined || provinceProfile().modules.includes(required);
+}
+
+function serviceEnabled(service: ProvinceService): boolean {
+  return (services ??= provinceServices(provinceProfile())).has(service);
 }
 
 /** Deployment gate only. 'detail' denotes the confidential RFQ route. */
@@ -20,8 +31,9 @@ export function provinceDiscoveryEnabled(
 }
 
 export function provincePageEnabled(href: string): boolean {
-  const queryAt = href.indexOf('?');
-  const pathname = queryAt < 0 ? href : href.slice(0, queryAt);
+  const [target = ''] = href.split('#', 1);
+  const queryAt = target.indexOf('?');
+  const pathname = queryAt < 0 ? target : target.slice(0, queryAt);
   let path: string;
   try {
     path = decodeURIComponent(pathname)
@@ -32,6 +44,24 @@ export function provincePageEnabled(href: string): boolean {
   }
   const [root, section, detail, operation, child] = path.split('/').filter(Boolean);
   switch (root) {
+    case 'drivers':
+    case 'usage':
+      return serviceEnabled('fleet');
+    case 'maintenance':
+      return serviceEnabled('maintenance');
+    case 'fleet-insights':
+      return serviceEnabled('analytics');
+    case 'projects':
+    case 'tenders':
+      return serviceEnabled('construction');
+    case 'contracts':
+      return serviceEnabled('contract');
+    case 'suppliers':
+      return serviceEnabled('supplier');
+    case 'wallet':
+    case 'transactions':
+    case 'settlements':
+      return serviceEnabled('economic');
     case 'marketplace':
     case 'orders':
     case 'returns':
@@ -46,7 +76,7 @@ export function provincePageEnabled(href: string): boolean {
           !child &&
           !/%2f/i.test(pathname);
         if (detail && !isAggregationWindow) return provinceDiscoveryEnabled('detail');
-        const views = new URLSearchParams(queryAt < 0 ? '' : href.slice(queryAt)).getAll('view');
+        const views = new URLSearchParams(queryAt < 0 ? '' : target.slice(queryAt)).getAll('view');
         for (const value of views) {
           const view = value.trim().toLowerCase();
           if (view === 'buyer' || view === 'supplier') return provinceDiscoveryEnabled(view);

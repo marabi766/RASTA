@@ -94,6 +94,27 @@ it('rejects RFQ without grouped demands before selecting links', async () => {
 });
 
 it.each([
+  { modules: ['parts'], suppliers: true, finance: true },
+  { modules: ['procurement'], suppliers: true, finance: false },
+  { modules: ['procurement', 'rfq'], suppliers: true, finance: true },
+  { modules: ['rewards'], suppliers: false, finance: true },
+] as const)('uses service dependencies for $modules', async ({ modules, suppliers, finance }) => {
+  restart(...modules);
+  const { provincePageEnabled } = await import('./server/province');
+  expect(provincePageEnabled('/suppliers/S1')).toBe(suppliers);
+  for (const href of ['/wallet', '/transactions/T1', '/settlements/S1']) {
+    expect(provincePageEnabled(href)).toBe(finance);
+  }
+  expect(provincePageEnabled('/maintenance#report-request')).toBe(false);
+});
+
+it.each([
+  ...(['insurance', 'inventory'] as const).flatMap((enabled) =>
+    [
+      '/drivers', '/usage', '/maintenance', '/fleet-insights', '/projects/P1', '/tenders/T1',
+      '/contracts/C1', '/%73uppliers/S1', '/wallet', '/transactions/T1', '/settlements/S1',
+    ].map((path) => [enabled, '/assets', path] as const),
+  ),
   ['parts', '/marketplace', '/procurement/demands'],
   ['procurement', '/procurement/demands', '/orders'],
   ['procurement', '/procurement/demands', '/marketplace'],

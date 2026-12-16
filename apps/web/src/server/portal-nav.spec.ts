@@ -16,6 +16,13 @@ import {
 } from './portal-nav';
 import { pinnedTokens } from '@/test/session-token';
 
+// Exercise the role matrix independently of service selection. province-portal.spec.tsx
+// covers the intersection with the deployed profile using real session grants.
+jest.mock('./province', () => ({
+  ...jest.requireActual<typeof import('./province')>('./province'),
+  provincePageEnabled: () => true,
+}));
+
 /**
  * Who is shown the Projects link. It mirrors construction-service's defaults
  * (writers `ORGANIZATION_ADMIN`, readers none; `SYSTEM_ADMIN` always; `AUDITOR`

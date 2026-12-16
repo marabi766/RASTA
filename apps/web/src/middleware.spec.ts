@@ -72,7 +72,7 @@ async function run(overrides: Partial<Record<(typeof ENV_KEYS)[number], string>>
   try {
     // Awaited inside the `try`: the middleware is async, and restoring the
     // environment before it has read it would test the wrong configuration.
-    return await middleware(new NextRequest('http://localhost:3200/drivers'));
+    return await middleware(new NextRequest('http://localhost:3200/assets'));
   } finally {
     for (const key of touched) setEnv(key, previous[key]);
   }
@@ -135,7 +135,7 @@ describe('the other headers', () => {
 
 describe('the session cookie, renewed before the route runs', () => {
   const withSession = (value: string) =>
-    new NextRequest('http://localhost:3200/drivers', {
+    new NextRequest('http://localhost:3200/assets', {
       headers: { cookie: `${SESSION_COOKIE}=${value}` },
     });
 
@@ -367,7 +367,7 @@ describe('an organization switch elsewhere does not move the session (task 118)'
     issuedAt: now - 60,
   };
   const request = (session: WebSession) =>
-    new NextRequest('http://localhost:3200/drivers', {
+    new NextRequest('http://localhost:3200/assets', {
       headers: { cookie: `${SESSION_COOKIE}=${sealSession(session, SECRET)}` },
     });
   /** The real renewal, with a provider whose next token acts for `answer`. */

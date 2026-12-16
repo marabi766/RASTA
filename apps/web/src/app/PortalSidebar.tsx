@@ -1,6 +1,7 @@
 import { Sidebar } from '@/ui';
 import { canReadFleetInsights } from '@/server/fleet-insights';
 import { portalNavForSession } from '@/server/portal-nav';
+import { provincePageEnabled } from '@/server/province';
 import { globalRealmRoles } from '@/server/realm-roles';
 import type { WebSession } from '@/server/session';
 import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
@@ -42,7 +43,9 @@ export function visiblePortalNavigation(session: WebSession): readonly PortalIte
 
   return [
     ...scopedItems,
-    ...(canReadFleetInsights(session) ? [FLEET_INSIGHTS_NAV_ITEM] : []),
+    ...(provincePageEnabled(FLEET_INSIGHTS_NAV_ITEM.href) && canReadFleetInsights(session)
+      ? [FLEET_INSIGHTS_NAV_ITEM]
+      : []),
     ...(isSystemAdmin ? [PLATFORM_ADMIN_NAV_ITEM, PLATFORM_ORGANIZATIONS_NAV_ITEM] : []),
     ...(canReadWorkReport ? [WORK_REPORT_NAV_ITEM] : []),
     ...(hasOrganization || isSystemAdmin ? ACTIVITY_NAV_ITEMS : []),

@@ -135,6 +135,31 @@ it.each([
   },
 );
 
+it.each(['insurance', 'inventory'])(
+  'hides excluded links and skips excluded reads with only %s',
+  async (enabled) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: [enabled] });
+    const actor = session(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'SUPPLIER']);
+    const { entries, home } = await portal(actor, []);
+    const inventory = enabled === 'inventory';
+    const excluded = [
+      'drivers', 'usage', 'maintenance', 'fleet-insights', 'projects', 'tenders',
+      'contracts', 'suppliers', 'wallet', 'transactions', 'settlements', 'returns', 'rewards',
+    ];
+    for (const hrefs of [
+      Array.from(home.querySelectorAll('a'), (link) => link.getAttribute('href') ?? ''),
+      entries.map(({ href }) => href),
+    ]) {
+      expect(hrefs).toContain('/assets');
+      expect(hrefs.includes('/inventory')).toBe(inventory);
+      for (const href of hrefs) expect(excluded).not.toContain(href.split(/[/?#]/)[1]);
+    }
+    expect(mockReadProjects).not.toHaveBeenCalled();
+    expect(mockReadWarehouses).toHaveBeenCalledTimes(inventory ? 2 : 0);
+    expect(searchEntries(entries, 'انبار نخست')).toHaveLength(inventory ? 1 : 0);
+  },
+);
+
 it('keeps the existing journeys usable in a build without discovery pages', async () => {
   process.env.WEB_HAS_DISCOVERY_PAGES = 'false';
   await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), [...purchase, grouped[0]]);
@@ -227,19 +252,19 @@ it.each([false, true])(
 );
 
 it('drops stale links, counts, records, tabs and cursors when switching organizations', async () => {
-  process.env.WEB_PROJECT_READER_ROLES = 'SUPPLIER';
+  process.env.WEB_INVENTORY_READER_ROLES = 'SUPPLIER';
   const [a, b] = switchingSessions();
   const { entries: invited, home: first } = await portal(a, [...purchase, supplier]);
-  const projectCount = '[aria-label="خلاصهٔ سازمان"] a[href="/projects"] bdi';
-  expect(first.querySelector(projectCount)?.textContent).toBe('۱');
+  const warehouseCount = '[aria-label="خلاصهٔ سازمان"] a[href="/inventory"] bdi';
+  expect(first.querySelector(warehouseCount)?.textContent).toBe('۱');
   expect(first.textContent).toContain('سازمان نخست');
-  expect(searchEntries(invited, 'پروژه نخست')).toHaveLength(1);
+  expect(searchEntries(invited, 'انبار نخست')).toHaveLength(1);
   expect(searchEntries(invited, 'سازمان نخست')).toHaveLength(1);
-  expect(mockReadProjects).toHaveBeenCalledTimes(2);
-  mockReadProjects.mockClear();
+  expect(mockReadWarehouses).toHaveBeenCalledTimes(2);
+  mockReadWarehouses.mockClear();
   const { entries: buying, home: second } = await portal(b, [...purchase, ...grouped, buyer]);
-  expect(mockReadProjects).not.toHaveBeenCalled();
-  expect(second.querySelector('a[href="/projects"]')).toBeNull();
+  expect(mockReadWarehouses).not.toHaveBeenCalled();
+  expect(second.querySelector('a[href="/inventory"]')).toBeNull();
   expect(second.textContent).not.toContain('سازمان نخست');
   expect(second.textContent).toContain('سازمان دوم');
   expect(searchEntries(buying, 'نخست')).toHaveLength(0);

@@ -57,7 +57,6 @@ it('includes the platform link only for system admins and preserves scoped opera
     '/',
     '/assets',
     '/organizations',
-    '/fleet-insights',
     '/activity-center',
     '/calendar',
     '/help',
