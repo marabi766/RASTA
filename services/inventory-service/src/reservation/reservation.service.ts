@@ -55,6 +55,18 @@ export class ReservationService {
 
   // -- reserve ------------------------------------------------------------------------------
 
+  /** Check ownership before key access. Availability and expiry can change before a replay. */
+  async assertCanReserve(dto: ReserveStockDto): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    const ids = dto.lines.map((line) => line.stockItemId);
+    const items = await this.stock.findItemOwners(organizationId, ids);
+    const owned = new Set(
+      items.filter((item) => item.organizationId === organizationId).map((item) => item.id),
+    );
+    const missing = ids.find((id) => !owned.has(id));
+    if (missing !== undefined) throw RastaError.notFound('StockItem', missing);
+  }
+
   /** Reserves every line, or none. One reservation per line, returned in the lines' order. */
   async reserve(
     dto: ReserveStockDto,

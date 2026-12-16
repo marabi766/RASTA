@@ -199,6 +199,16 @@ export class StockRepository {
     return this.prisma.client.stockItem.findFirst({ where: { organizationId, id } });
   }
 
+  async findItemOwners(
+    organizationId: string,
+    ids: string[],
+  ): Promise<Pick<StockItemRow, 'id' | 'organizationId'>[]> {
+    return this.prisma.client.stockItem.findMany({
+      where: { organizationId, id: { in: ids } },
+      select: { id: true, organizationId: true },
+    });
+  }
+
   async findCommandItem(
     organizationId: string,
     target: { id: string } | { warehouseId: string; productId: string },

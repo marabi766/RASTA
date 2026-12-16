@@ -91,6 +91,7 @@ export class ReservationController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ReservationBatchView> {
     const request = idempotentRequest(headers);
+    await this.reservations.assertCanReserve(dto);
     const keyHash = commandKeyHash(RESERVE_STOCK_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReservationBatchView>(
       RESERVE_STOCK_ENDPOINT,

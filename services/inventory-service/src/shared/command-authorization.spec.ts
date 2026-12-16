@@ -112,6 +112,7 @@ function keyProbe(
   const batch = jest.fn();
   const movements = jest.fn();
   const item = jest.fn();
+  const items = jest.fn();
   const movement = jest.fn();
   const history = jest.fn();
   const prisma = {
@@ -119,7 +120,7 @@ function keyProbe(
     client: {
       idempotencyKey: { findFirst: read },
       stockReservation: { findFirst: findReservation, findMany: batch },
-      stockItem: { findFirst: item },
+      stockItem: { findFirst: item, findMany: items },
       stockMovement: { findMany: movements, findFirst: movement, aggregate: history },
     },
   } as unknown as PrismaService;
@@ -143,6 +144,7 @@ function keyProbe(
     expectNoKeyAccess,
     batch,
     item,
+    items,
     movement,
     history,
     movements,
@@ -189,20 +191,22 @@ const reserveMovement = {
 
 function reservationProbe({ prisma, access, store }: ReturnType<typeof keyProbe>) {
   const unused = {} as never;
-  const runLocked = jest.fn();
+  const stock = new StockRepository(prisma);
+  const runner = new CommandRunner(prisma, unused, env);
+  const runLocked = jest.spyOn(runner, 'runLocked');
   const controller = new ReservationController(
     new ReservationService(
       new ReservationRepository(prisma),
-      unused,
+      stock,
       unused,
       access,
       unused,
-      { runLocked } as never,
+      runner,
       env,
     ),
     store,
   );
-  return { controller, runLocked };
+  return { controller, runLocked, stock };
 }
 
 function probe(command: Command, target: Target, key: (typeof keys)[number], roles = [OPERATOR]) {
@@ -409,7 +413,10 @@ describe('shipment creation authority before idempotency', () => {
     const p = shipmentProbe('retained');
     p.findVisible.mockResolvedValue(null);
     await expect(p.invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
-    expect(p.findVisible).toHaveBeenCalledWith(expect.objectContaining({ organizationId: ORG }), id);
+    expect(p.findVisible).toHaveBeenCalledWith(
+      expect.objectContaining({ organizationId: ORG }),
+      id,
+    );
     expect(p.insert).not.toHaveBeenCalled();
   });
 
@@ -795,7 +802,7 @@ describe.each(['issue', 'release'] as const)('%s retained evidence', (command) =
   });
 });
 
-describe('retained reserve batch', () => {
+describe('reserve batch', () => {
   const expiresAt = new Date('2026-03-01T10:20:00Z');
   const first = { ...active, expiresAt };
   const second = { ...first, id: 'RSV_2', stockItemId: 'item-2', quantity: 1 };
@@ -814,10 +821,70 @@ describe('retained reserve batch', () => {
   const a = toReservationView(first);
   const b = toReservationView(second);
   const responseBody = { reservations: [a, b] };
+  const owned = { id: first.stockItemId, organizationId: ORG };
+  const foreign = { id: second.stockItemId, organizationId: OTHER };
+  function reserveProbe(key: (typeof keys)[number], request = dto, roles = [OPERATOR]) {
+    const p = keyProbe(key, roles, request, active.id);
+    const { controller, runLocked, stock } = reservationProbe(p);
+    p.items.mockResolvedValue([{ id: second.stockItemId, organizationId: ORG }, owned]);
+    return {
+      ...p,
+      roles,
+      runLocked,
+      stock,
+      invoke: () => runWithContext(p.context, () => controller.reserve(request, headers)),
+    };
+  }
+
+  describe.each([
+    { target: 'missing', rows: [], lines: dto.lines.slice(1) },
+    { target: 'foreign', rows: [foreign], lines: dto.lines.slice(1) },
+    { target: 'owned and missing', rows: [owned], lines: dto.lines },
+    { target: 'owned and foreign', rows: [owned, foreign], lines: dto.lines },
+    { target: 'wrong item', rows: [owned, owned], lines: dto.lines },
+  ])('$target stock', ({ rows, lines }) => {
+    it.each(keys)('returns 404 before accessing a %s key', async (key) => {
+      const p = reserveProbe(key, { ...dto, lines });
+      p.items.mockResolvedValue(rows);
+      await expect(p.invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+      expect(p.items).toHaveBeenCalledWith({
+        where: { organizationId: ORG, id: { in: lines.map((line) => line.stockItemId) } },
+        select: { id: true, organizationId: true },
+      });
+      p.expectNoKeyAccess();
+      expect(p.runLocked).not.toHaveBeenCalled();
+      expect(p.batch).not.toHaveBeenCalled();
+    });
+  });
+
+  it('refuses non-operators before looking up stock or the key', async () => {
+    const p = reserveProbe('conflicting', dto, []);
+    await expect(p.invoke()).rejects.toMatchObject({ status: 403, code: 'INSUFFICIENT_ROLE' });
+    expect(p.items).not.toHaveBeenCalled();
+    p.expectNoKeyAccess();
+  });
+
+  it('preserves conflicts for an entirely owned batch', async () => {
+    const p = reserveProbe('conflicting');
+    await expect(p.invoke()).rejects.toMatchObject({ status: 409, code: 'IDEMPOTENCY_KEY_REUSED' });
+    expect(p.items.mock.invocationCallOrder[0]).toBeLessThan(p.create.mock.invocationCallOrder[0]!);
+    expect(p.runLocked).not.toHaveBeenCalled();
+  });
+
+  it('rechecks stock under lock and releases the claim if an item disappeared', async () => {
+    const p = reserveProbe('fresh');
+    const release = jest.spyOn(p.store, 'release').mockResolvedValue(undefined);
+    const lock = jest.spyOn(p.stock, 'lockInOrder').mockResolvedValue([]);
+    p.tx.$queryRaw.mockResolvedValue([{ held: 1 }]);
+    await expect(p.invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+    expect(p.create).toHaveBeenCalledTimes(1);
+    expect(lock).toHaveBeenCalledWith(p.tx, ORG, [first.stockItemId, second.stockItemId]);
+    expect(p.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
   function retry(request = dto) {
-    const roles = [OPERATOR];
-    const p = keyProbe('retained', roles, request, active.id);
-    const { controller, runLocked } = reservationProbe(p);
+    const p = reserveProbe('retained', request);
     const retained = { ...p.stored, responseBody };
     p.read.mockResolvedValue(retained);
     p.batch.mockResolvedValue([expired, first]);
@@ -830,13 +897,7 @@ describe('retained reserve batch', () => {
       },
       reserveMovement,
     ]);
-    return {
-      ...p,
-      roles,
-      retained,
-      runLocked,
-      invoke: () => runWithContext(p.context, () => controller.reserve(request, headers)),
-    };
+    return { ...p, retained };
   }
 
   it('replays the ordered creation snapshots after expiry without running a command', async () => {
