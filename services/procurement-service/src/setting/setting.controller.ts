@@ -1,6 +1,7 @@
-import { Body, Controller, Get, Headers, HttpCode, Post } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, Post, UseGuards } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
+import { ProcurementEnabledGuard } from '../access/procurement-enabled.guard';
 import {
   IdempotencyStore,
   idempotentRequest,
@@ -23,6 +24,7 @@ const SETTING_NOTE =
   'before anything is read.';
 
 @ApiTags('aggregation-settings')
+@UseGuards(ProcurementEnabledGuard)
 @Controller({ path: 'aggregation-settings', version: '1' })
 export class AggregationSettingController {
   constructor(

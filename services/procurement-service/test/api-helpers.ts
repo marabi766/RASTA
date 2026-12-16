@@ -141,7 +141,10 @@ export function internalToken(callerService: string, organizationId?: string): P
 }
 
 function applyEnvironment(overrides: Record<string, string>): () => void {
-  const wanted = { ...overrides };
+  const wanted = {
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['procurement'] }),
+    ...overrides,
+  };
   const before = new Map(Object.keys(wanted).map((name) => [name, process.env[name]]));
   Object.assign(process.env, wanted);
   process.env.DATABASE_URL = databaseUrl();

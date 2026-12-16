@@ -521,13 +521,13 @@ export const PROCUREMENT_ENV_MESSAGES = seal();
 
 export type ProcurementEnv = z.infer<typeof procurementEnvSchema>;
 
+export function procurementEnabled(profile: ProcurementEnv['RASTA_PROVINCE_PROFILE']): boolean {
+  return profile?.modules.includes('procurement') === true;
+}
+
 /** RFQ depends on procurement. Only a validated selection of both enables it. */
 export function rfqEnabled(profile: ProcurementEnv['RASTA_PROVINCE_PROFILE']): boolean {
-  return (
-    profile !== undefined &&
-    profile.modules.includes('procurement') &&
-    profile.modules.includes('rfq')
-  );
+  return procurementEnabled(profile) && profile?.modules.includes('rfq') === true;
 }
 
 /**

@@ -1,6 +1,17 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Param,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
+import { ProcurementEnabledGuard } from '../access/procurement-enabled.guard';
 import {
   IdempotencyStore,
   idempotentRequest,
@@ -48,6 +59,7 @@ const COMMAND_NOTE =
  * handler names a role — who may act is `ProcurementAccess`, from configuration.
  */
 @ApiTags('demand-requests')
+@UseGuards(ProcurementEnabledGuard)
 @Controller({ path: 'demand-requests', version: '1' })
 export class DemandController {
   constructor(
@@ -156,6 +168,7 @@ export class DemandController {
  * window's end is the system's — the sweeper's, or the next demand's.
  */
 @ApiTags('aggregations')
+@UseGuards(ProcurementEnabledGuard)
 @Controller({ path: 'aggregations', version: '1' })
 export class AggregationController {
   constructor(

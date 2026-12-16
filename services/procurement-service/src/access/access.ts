@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
 import { ENV } from '../tokens';
-import type { ProcurementEnv } from '../config/env';
+import { procurementEnabled, type ProcurementEnv } from '../config/env';
 
 /**
  * Authorization for procurement-service (AGENTS.md S-02, S-03; ADR-070 § 10).
@@ -60,12 +60,14 @@ export type RfqBuyerGrant = 'read' | 'command';
 
 @Injectable()
 export class ProcurementAccess {
+  private readonly enabled: boolean;
   private readonly demandRoles: readonly string[];
   private readonly rfqIssuerRoles: readonly string[];
   private readonly settingRoles: readonly string[];
   private readonly supplierRoles: readonly string[];
 
   constructor(@Inject(ENV) env: ProcurementEnv) {
+    this.enabled = procurementEnabled(env.RASTA_PROVINCE_PROFILE);
     this.demandRoles = env.PROCUREMENT_DEMAND_ROLES;
     this.rfqIssuerRoles = env.PROCUREMENT_RFQ_ISSUER_ROLES;
     this.settingRoles = env.PROCUREMENT_AGGREGATION_SETTING_ROLES;
@@ -172,7 +174,12 @@ export class ProcurementAccess {
     return this.assertBuyerRole([...new Set([...this.settingRoles, ...this.demandRoles])]);
   }
 
+  assertProcurementEnabled(): void {
+    if (!this.enabled) throw RastaError.forbidden('Procurement is disabled');
+  }
+
   private assertBuyerRole(granted: readonly string[]): Acting {
+    this.assertProcurementEnabled();
     assertNotAuditor();
     assertNotServiceCaller();
     const context = getContext();

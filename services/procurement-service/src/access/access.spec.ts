@@ -18,6 +18,7 @@ function env(overrides: NodeJS.ProcessEnv = {}): ProcurementEnv {
     OIDC_AUDIENCE: 'rasta-api',
     INTERNAL_TOKEN_SECRET: ['only', 'this', 'spec', 'reads', 'it'].join('-').padEnd(40, '-'),
     DATABASE_URL: 'postgresql://u:p@localhost:5433/rasta_procurement?schema=public',
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['procurement', 'rfq'] }),
     ...overrides,
   });
 }
@@ -48,6 +49,11 @@ function outcome(access: ProcurementAccess, overrides: Partial<RequestContext>) 
 
 describe('ProcurementAccess.assertBuyer', () => {
   const access = new ProcurementAccess(env());
+
+  it('refuses direct buyer access without procurement even for an administrator', () => {
+    const off = new ProcurementAccess(env({ RASTA_PROVINCE_PROFILE: undefined }));
+    expect(outcome(off, { roles: ['ORGANIZATION_ADMIN'] })).toEqual({ code: 'FORBIDDEN' });
+  });
 
   it.each([['PROCUREMENT_USER'], ['ORGANIZATION_ADMIN']])(
     'lets %s of the buyer’s own organization act, for that organization only',

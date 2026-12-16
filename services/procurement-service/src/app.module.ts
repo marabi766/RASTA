@@ -69,7 +69,13 @@ import { QuotationRepository } from './quotation/quotation.repository';
 import { QuotationService } from './quotation/quotation.service';
 import { SupplierStandingClient } from './rfq/supplier-standing.client';
 import { EnvKekProvider } from './rfq/key-provider';
-import { loadProcurementEnv, rfqEnabled, SERVICE_NAME, type ProcurementEnv } from './config/env';
+import {
+  loadProcurementEnv,
+  procurementEnabled,
+  rfqEnabled,
+  SERVICE_NAME,
+  type ProcurementEnv,
+} from './config/env';
 import {
   rfqCloseDue,
   rfqCloseOldestDueAgeSeconds,
@@ -100,9 +106,10 @@ import {
  * buyer after it: the same command.
  *
  * The profile is read at boot. Drain all enabled replicas before treating automatic closure
- * as paused. Disabling RFQ leaves published rows, sealed quotations and deadlines intact.
+ * as paused. Disabling procurement preserves open windows and their original deadlines.
+ * Disabling RFQ leaves published rows, sealed quotations and deadlines intact.
  * The relay still delivers committed events. On re-enable the normal fenced sweep picks up
- * overdue RFQs as leases expire and rechecks the deadline under lock (ADR-070 § 3).
+ * overdue windows and RFQs as leases expire and rechecks the deadline under lock (ADR-070 § 3).
  */
 @Module({
   controllers: [
@@ -365,8 +372,9 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     // service's database guards.
     await this.prisma.assertRuntimeRole();
 
+    const processWindows = procurementEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const closeRfqs = rfqEnabled(this.env.RASTA_PROVINCE_PROFILE);
-    this.sweeper.start();
+    if (processWindows) this.sweeper.start();
     if (closeRfqs) this.rfqSweeper.start();
     this.relay.start();
     this.purge.start();
@@ -379,14 +387,19 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
           { service: SERVICE_NAME },
           await this.store.oldestPendingAgeSeconds(),
         );
-        // Windows past their end not yet ended, and ended ones whose demands still follow
-        // (ADR-070 § 2): alert when the oldest keeps ageing or one keeps failing.
-        const backlog = await this.sweeps.backlog();
-        windowSweepDue.set({ service: SERVICE_NAME }, backlog.due);
-        windowSweepOldestDueAgeSeconds.set({ service: SERVICE_NAME }, backlog.oldestDueAgeSeconds);
-        windowDemandsToFollow.set({ service: SERVICE_NAME }, backlog.demandsToFollow);
-        windowSweepMaxAttempts.set({ service: SERVICE_NAME }, backlog.maxAttempts);
-        windowMaxExtensionCount.set({ service: SERVICE_NAME }, backlog.maxExtensionCount);
+        if (processWindows) {
+          // Windows past their end not yet ended, and ended ones whose demands still follow
+          // (ADR-070 § 2): alert when the oldest keeps ageing or one keeps failing.
+          const backlog = await this.sweeps.backlog();
+          windowSweepDue.set({ service: SERVICE_NAME }, backlog.due);
+          windowSweepOldestDueAgeSeconds.set(
+            { service: SERVICE_NAME },
+            backlog.oldestDueAgeSeconds,
+          );
+          windowDemandsToFollow.set({ service: SERVICE_NAME }, backlog.demandsToFollow);
+          windowSweepMaxAttempts.set({ service: SERVICE_NAME }, backlog.maxAttempts);
+          windowMaxExtensionCount.set({ service: SERVICE_NAME }, backlog.maxExtensionCount);
+        }
         if (closeRfqs) {
           const rfqBacklog = await this.rfqs.closeBacklog();
           rfqCloseDue.set({ service: SERVICE_NAME }, rfqBacklog.due);

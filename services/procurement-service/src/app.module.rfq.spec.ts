@@ -5,7 +5,8 @@ import { OutboxPurgeScheduler, OutboxRelay } from '@rasta/nest-common';
 import { AppModule } from './app.module';
 import { loadProcurementEnv } from './config/env';
 import { WindowSweepRepository } from './demand/window-sweep.repository';
-import { WindowSweepService } from './demand/window-sweep.service';
+import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
+import { DemandRepository } from './demand/demand.repository';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { PrismaService } from './prisma/prisma.service';
@@ -57,7 +58,67 @@ function publishedRfq() {
   return { row, repository, tx };
 }
 
-async function runProfile(raw: string | undefined, rfq: ReturnType<typeof publishedRfq>) {
+function overdueWindow() {
+  const row = {
+    id: aggregationId,
+    organizationId: 'ORG_OTHER',
+    productId: 'PRD_01JABCDEFGHJKMNPQRSTVWXYZ3',
+    status: 'OPEN',
+    sweepFence: 'window-fence',
+    closesAt: new Date(deadline),
+    totalQuantity: 10n,
+    demandCount: 1,
+    minQuantity: 10,
+    windowHours: 24,
+    shortfallPolicy: 'CLOSE',
+    settingVersion: 1,
+    demandsToFollow: 0,
+    endDigestCounted: 0,
+    endDigestState: null,
+    closedAt: null,
+  };
+  const backlog = jest.fn().mockResolvedValue({
+    due: 0,
+    oldestDueAgeSeconds: 0,
+    demandsToFollow: 0,
+    maxAttempts: 0,
+    maxExtensionCount: 0,
+  });
+  const sweeps = {
+    claimDue: jest.fn().mockResolvedValue([]),
+    backlog,
+    lockForSweep: jest.fn(async () => ({ ...row })),
+    release: jest.fn(async () => {
+      Object.assign(row, { sweepFence: null });
+    }),
+    recordFailure: jest.fn(),
+  };
+  const repository = {
+    endWindow: jest.fn(
+      async (
+        _tx: unknown,
+        _window: unknown,
+        status: string,
+        now: Date,
+        input: { digestState: unknown },
+      ) => {
+        Object.assign(row, { status, closedAt: now, endDigestState: input.digestState });
+      },
+    ),
+    aggregationAfter: jest.fn(async () => ({ ...row })),
+    nextDemandIds: jest.fn().mockResolvedValue(['DMR_1']),
+    digestWritten: jest.fn(async () => {
+      row.endDigestState = null;
+    }),
+  };
+  return { row, sweeps, repository };
+}
+
+async function runProfile(
+  raw: string | undefined,
+  rfq: ReturnType<typeof publishedRfq>,
+  window = overdueWindow(),
+) {
   const env = loadProcurementEnv({
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
@@ -67,15 +128,6 @@ async function runProfile(raw: string | undefined, rfq: ReturnType<typeof publis
     DATABASE_URL: 'postgresql://localhost:5433/rasta_procurement',
     RASTA_PROVINCE_PROFILE: raw,
   });
-  const window = { id: 'AGG_2', organizationId: 'ORG_OTHER', fence: 'window-fence' };
-  const backlog = jest.fn().mockResolvedValue({
-    due: 0,
-    oldestDueAgeSeconds: 0,
-    demandsToFollow: 0,
-    maxAttempts: 0,
-    maxExtensionCount: 0,
-  });
-  const step = jest.fn().mockResolvedValue({ result: 'ENDED', pending: false });
   const purgeExpired = jest.fn();
   const ref = await Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(ENV)
@@ -103,27 +155,20 @@ async function runProfile(raw: string | undefined, rfq: ReturnType<typeof publis
     .overrideProvider(DatabaseClock)
     .useValue({ now: () => new Date(closedAt) })
     .overrideProvider(WindowSweepRepository)
-    .useValue({
-      claimDue: jest.fn().mockResolvedValueOnce([window]).mockResolvedValue([]),
-      backlog,
-    })
-    .overrideProvider(WindowSweepService)
-    .useValue({ step })
+    .useValue(window.sweeps)
+    .overrideProvider(DemandRepository)
+    .useValue(window.repository)
     .overrideProvider(RfqRepository)
     .useValue(rfq.repository)
     .compile();
   const app = ref.get(AppModule);
+  const windowStart = jest.spyOn(ref.get(AggregationWindowSweeper), 'start');
   const start = jest.spyOn(ref.get(RfqCloseSweeper), 'start');
   try {
     await app.onModuleInit();
     await jest.advanceTimersByTimeAsync(gaugeIntervalMs);
-    expect(step).toHaveBeenCalledWith(
-      { aggregationId: window.id, organizationId: window.organizationId, fence: window.fence },
-      env.PROCUREMENT_WINDOW_SWEEP_LEASE_SECONDS,
-    );
-    expect(backlog).toHaveBeenCalledTimes(2);
     expect(purgeExpired).toHaveBeenCalledTimes(2);
-    return start;
+    return { start, windowStart };
   } finally {
     await ref.close();
   }
@@ -142,13 +187,22 @@ describe('AppModule RFQ deadline processing', () => {
     undefined,
     '{',
     profile('rfq'),
-    profile('procurement'),
-    profile('procurement', 'rewards'),
+    profile('parts'),
+    profile('rewards'),
+    profile(),
     profile('procurement', 'rfq', 'rewards', 'extra'),
     profile('procurement', 'rfq', 'rfq'),
-  ])('leaves published RFQs untouched while demand runs for profile %s', async (raw) => {
+  ])('leaves windows and published RFQs untouched for profile %s', async (raw) => {
     const rfq = publishedRfq();
-    const start = await runProfile(raw, rfq);
+    const window = overdueWindow();
+    const { start, windowStart } = await runProfile(raw, rfq, window);
+    expect(windowStart).not.toHaveBeenCalled();
+    for (const operation of [
+      ...Object.values(window.sweeps),
+      ...Object.values(window.repository),
+    ]) {
+      expect(operation).not.toHaveBeenCalled();
+    }
     expect(start).not.toHaveBeenCalled();
     expect(rfq.repository.closeBacklog).not.toHaveBeenCalled();
     expect(rfq.repository.claimDue).not.toHaveBeenCalled();
@@ -158,13 +212,51 @@ describe('AppModule RFQ deadline processing', () => {
     expect(rfq.row).toMatchObject({ status: 'PUBLISHED', quotationClosingAt: new Date(deadline) });
   });
 
+  it.each([profile('procurement'), profile('procurement', 'rewards')])(
+    'recovers an overdue window exactly once with %s while RFQ stays paused',
+    async (raw) => {
+      const rfq = publishedRfq();
+      const window = overdueWindow();
+      const { row, sweeps, repository } = window;
+      const claim = { id: row.id, organizationId: row.organizationId, fence: row.sweepFence };
+      sweeps.claimDue.mockResolvedValueOnce([claim]).mockResolvedValueOnce([claim]);
+      await runProfile(profile('parts'), rfq, window);
+      expect(row).toMatchObject({ status: 'OPEN', closesAt: new Date(deadline) });
+      expect(sweeps.claimDue).not.toHaveBeenCalled();
+      expect(sweeps.backlog).not.toHaveBeenCalled();
+      expect(rfq.tx.outboxMessage.create).not.toHaveBeenCalled();
+
+      const { start, windowStart } = await runProfile(raw, rfq, window);
+      expect(start).not.toHaveBeenCalled();
+      expect(rfq.repository.claimDue).not.toHaveBeenCalled();
+      expect(rfq.repository.closeBacklog).not.toHaveBeenCalled();
+      expect(rfq.row.status).toBe('PUBLISHED');
+      expect(windowStart).toHaveBeenCalledTimes(1);
+      expect(sweeps.backlog).toHaveBeenCalledTimes(2);
+      expect(sweeps.lockForSweep).toHaveBeenCalledTimes(2);
+      expect(sweeps.lockForSweep).toHaveBeenCalledWith(rfq.tx, 'ORG_OTHER', aggregationId);
+      expect(sweeps.recordFailure).not.toHaveBeenCalled();
+      expect(repository.endWindow).toHaveBeenCalledTimes(1);
+      expect(row.status).toBe('READY');
+      expect(rfq.tx.outboxMessage.create).toHaveBeenCalledTimes(1);
+      expect(rfq.tx.outboxMessage.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          organizationId: 'ORG_OTHER',
+          aggregateId: aggregationId,
+          eventName: 'DEMAND_AGGREGATED',
+        }),
+      });
+    },
+  );
+
   it.each([profile('rfq', 'procurement'), profile('rfq', 'rewards', 'procurement')])(
     'resumes overdue RFQs with %s and enqueues one close even on replay',
     async (raw) => {
       const rfq = publishedRfq();
       await runProfile(profile('procurement'), rfq);
       expect(rfq.row.status).toBe('PUBLISHED');
-      const start = await runProfile(raw, rfq);
+      const { start, windowStart } = await runProfile(raw, rfq);
+      expect(windowStart).toHaveBeenCalledTimes(1);
       expect(start).toHaveBeenCalledTimes(1);
       expect(rfq.repository.closeBacklog).toHaveBeenCalledTimes(2);
       expect(rfq.repository.lockRfq).toHaveBeenCalledTimes(2);

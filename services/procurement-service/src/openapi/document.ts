@@ -11,6 +11,7 @@ import {
   RETRY_AFTER_MIN_SECONDS,
   toJsonSchema,
 } from '@rasta/nest-common';
+import { ProcurementAccess } from '../access/access';
 import { AggregationController, DemandController } from '../demand/demand.controller';
 import { DemandService } from '../demand/demand.service';
 import { ENV } from '../tokens';
@@ -212,7 +213,8 @@ const DESCRIPTION =
   'and reaches its threshold (a quantity, never an amount), otherwise its snapshot’s shortfall ' +
   'policy: EXTEND, REFER (a fact only) or CLOSE — before joining the window that follows. A ' +
   'window no demand arrives after is ended on time by the window sweeper, with the same ' +
-  'transition. RFQ and quotation routes require a valid deployment profile selecting both procurement and rfq. ' +
+  'transition. Demand, aggregation and settings routes require a valid deployment profile selecting procurement. ' +
+  'RFQ and quotation routes additionally require rfq. ' +
   'Otherwise authenticated requests receive 403 FORBIDDEN before any read, command or idempotent replay. ' +
   'A READY aggregation may be cancelled with a reason by a role of the RFQ issuer, or an RFQ issued from it: by a person of the buyer, with its procurement ' +
   'nature, deadline, frozen criteria and explicit invitations, each invitee’s standing asked of ' +
@@ -252,6 +254,7 @@ export function buildProcurementOpenApiDocument(app: INestApplication): OpenAPIO
     AggregationSettingController,
   ],
   providers: [
+    { provide: ProcurementAccess, useValue: {} },
     { provide: ENV, useValue: {} },
     { provide: DemandService, useValue: {} },
     { provide: RfqService, useValue: {} },
