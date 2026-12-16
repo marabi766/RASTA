@@ -35,6 +35,7 @@ function order(overrides: Partial<LockedOrderRow> = {}): LockedOrderRow {
     economicTransactionId: null,
     correlationId: 'COR_1',
     cancellationCause: null,
+    fulfilledAt: null,
     receiptConfirmed: false,
     ...overrides,
   };
@@ -62,7 +63,8 @@ function harness(
   const tx = {
     order: { update: jest.fn(async () => undefined) },
     orderDispute: { update: jest.fn(async () => undefined) },
-    orderLine: { findMany: jest.fn(async () => []) },
+    fulfillment: { findFirst: jest.fn(async (): Promise<{ id: string } | null> => null) },
+    orderLine: { findMany: jest.fn(async () => [{ offerId: 'OFR_1', quantity: 3 }]) },
   };
   const prisma = {
     transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
@@ -120,6 +122,87 @@ const parties = {
   totalAmountMinor: '500000',
   currency: 'IRR',
 };
+
+describe('stock under compensation', () => {
+  const fulfilledAt = new Date('2026-10-14T10:00:00Z');
+
+  it('releases the reservation when funding fails before fulfillment', async () => {
+    const row = order();
+    const h = harness(row);
+    await expect(h.asSaga(() => h.service.markFailed(row.id, 'refused', sagaStep()))).resolves.toBe(
+      'FAILED',
+    );
+    expect(h.repository.restoreAvailability).toHaveBeenCalledWith(
+      h.tx,
+      [{ offerId: 'OFR_1', quantity: 3 }],
+      row.supplierOrganizationId,
+    );
+  });
+
+  it('propagates a failed fulfillment lookup without recording a completed step', async () => {
+    const row = order({ status: 'CANCELLING' });
+    const h = harness(row);
+    const failure = new Error('lookup unavailable');
+    h.tx.fulfillment.findFirst.mockRejectedValue(failure);
+    await expect(
+      h.asSaga(() => h.service.markCancelled(row.id, 'cancel', sagaStep())),
+    ).rejects.toBe(failure);
+    expect(h.repository.restoreAvailability).not.toHaveBeenCalled();
+    expect(h.repository.recordSagaStep).not.toHaveBeenCalled();
+    expect(h.enqueued).toEqual([]);
+  });
+
+  it.each(['BUYER', 'SUPPLIER'])('releases an unfulfilled %s cancellation once', async (cause) => {
+    const row = order({ status: 'CANCELLING', cancellationCause: cause });
+    const h = harness(row);
+    const step = sagaStep();
+    const cancel = () => h.asSaga(() => h.service.markCancelled(row.id, 'cancel', step));
+    await expect(cancel()).resolves.toBe('CANCELLED');
+    jest.mocked(h.repository.findSagaStep).mockResolvedValue({ result: { status: 'CANCELLED' } });
+    await expect(cancel()).resolves.toBe('CANCELLED');
+
+    const where = { orderId: row.id, organizationId: BUYER };
+    expect(h.tx.fulfillment.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where }));
+    expect(h.tx.orderLine.findMany).toHaveBeenCalledWith(expect.objectContaining({ where }));
+    expect(h.repository.restoreAvailability).toHaveBeenCalledTimes(1);
+    expect(h.repository.restoreAvailability).toHaveBeenCalledWith(
+      h.tx,
+      [{ offerId: 'OFR_1', quantity: 3 }],
+      row.supplierOrganizationId,
+    );
+    expect(h.enqueued).toHaveLength(1);
+    expect(h.repository.recordHistory).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['before receipt', fulfilledAt, false],
+    ['after receipt', fulfilledAt, true],
+    ['with only receipt evidence', null, true],
+    ['with only the fulfillment record', null, false],
+  ] as const)('closes a dispute refund %s without restocking', async (_, timestamp, received) => {
+    const row = order({
+      status: 'CANCELLING',
+      cancellationCause: 'SUPPLIER',
+      fulfilledAt: timestamp,
+      receiptConfirmed: received,
+    });
+    const h = harness(row);
+    if (!timestamp && !received) h.tx.fulfillment.findFirst.mockResolvedValue({ id: 'FUL_1' });
+    const cancel = () => h.asSaga(() => h.service.markCancelled(row.id, 'RESTOCK', sagaStep()));
+    await expect(cancel()).resolves.toBe('CANCELLED');
+    row.status = 'CANCELLED';
+    await expect(cancel()).resolves.toBe('CANCELLED');
+    expect(h.tx.orderLine.findMany).not.toHaveBeenCalled();
+    expect(h.repository.restoreAvailability).not.toHaveBeenCalled();
+    expect(h.repository.recordHistory).toHaveBeenCalledTimes(1);
+    expect(h.enqueued).toEqual([
+      expect.objectContaining({
+        eventName: MARKETPLACE_EVENTS.ORDER_CANCELLED,
+        organizationId: BUYER,
+      }),
+    ]);
+  });
+});
 
 describe('the saga’s transitions are audited', () => {
   it.each<
@@ -266,6 +349,7 @@ describe('a retried saga step answers what its first attempt answered (D-053)', 
         activity,
       );
       expect(h.tx.order.update).not.toHaveBeenCalled();
+      expect(h.repository.restoreAvailability).not.toHaveBeenCalled();
       expect(h.repository.recordHistory).not.toHaveBeenCalled();
       expect(h.repository.recordSagaStep).not.toHaveBeenCalled();
       expect(h.enqueued).toEqual([]);

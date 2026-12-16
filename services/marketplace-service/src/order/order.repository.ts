@@ -97,22 +97,24 @@ export class OrderRepository {
     }
   }
 
-  /** Restores availability when an order is cancelled before delivery. */
+  /** Releases a reservation on the locked order's own supplier offers. */
   async restoreAvailability(
     tx: ExtendedPrismaClient,
     lines: readonly { offerId: string; quantity: number }[],
+    supplierOrganizationId: string,
   ): Promise<void> {
     for (const line of lines) {
-      await runUnscoped(
-        'a cancelled order returns what it reserved to its supplier',
+      const released = await runUnscoped(
+        'the buyer saga releases its reservation on the supplier’s offer',
         () =>
           tx.$executeRaw`
           UPDATE "offer"
           SET available_quantity = available_quantity + ${line.quantity},
               updated_at = GREATEST(updated_at + INTERVAL '1 millisecond', clock_timestamp() AT TIME ZONE 'UTC')
-          WHERE id = ${line.offerId}
+          WHERE id = ${line.offerId} AND organization_id = ${supplierOrganizationId}
         `,
       );
+      if (released !== 1) throw RastaError.notFound('Offer', line.offerId);
     }
   }
 
@@ -146,7 +148,7 @@ export class OrderRepository {
       () => tx.$queryRaw<RawLockedOrderRow[]>`
         SELECT id, organization_id, supplier_organization_id, status::text AS status,
                total_amount_minor, currency, economic_transaction_id, correlation_id,
-               cancellation_cause::text AS cancellation_cause,
+               cancellation_cause::text AS cancellation_cause, fulfilled_at,
                (receipt_confirmed_at IS NOT NULL AND receipt_confirmed_by IS NOT NULL)
                  AS receipt_confirmed
         FROM "order"
@@ -171,6 +173,7 @@ export class OrderRepository {
       economicTransactionId: row.economic_transaction_id,
       correlationId: row.correlation_id,
       cancellationCause: row.cancellation_cause,
+      fulfilledAt: row.fulfilled_at,
       receiptConfirmed: row.receipt_confirmed,
     };
   }
@@ -653,6 +656,7 @@ interface RawLockedOrderRow {
   economic_transaction_id: string | null;
   correlation_id: string;
   cancellation_cause: string | null;
+  fulfilled_at: Date | null;
   receipt_confirmed: boolean;
 }
 
@@ -682,6 +686,7 @@ export interface LockedOrderRow {
    * finishes. Null for every order that never entered `CANCELLING`.
    */
   cancellationCause: string | null;
+  fulfilledAt: Date | null;
   /**
    * The buyer's receipt is recorded — who and when (ADR-038 § 5). What lets
    * an operator's SETTLE return an order to RECEIPT_CONFIRMED (D-083).

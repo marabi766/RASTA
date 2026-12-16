@@ -876,12 +876,10 @@ export class OrderService {
       yieldTo: ['CANCELLING'],
       reason,
       apply: async (tx, order) => {
-        await runUnscoped('the saga records a failure on an order it could not fund', () =>
-          tx.order.update({
-            where: { id: order.id },
-            data: { status: 'FAILED', failureReason: reason },
-          }),
-        );
+        await tx.order.update({
+          where: { id: order.id, organizationId: order.organizationId },
+          data: { status: 'FAILED', failureReason: reason },
+        });
         // No reason on the wire: it is economic-service's refusal text. It
         // stays on the row, behind the API (L7-14).
         await this.events.enqueue(tx, {
@@ -890,11 +888,7 @@ export class OrderService {
           organizationId: order.organizationId,
           payload: { ...this.partiesOf(order), failedAt: new Date().toISOString() },
         });
-        // Nothing was delivered, so what the order reserved goes back.
-        const lines = await runUnscoped('a failed order returns what it reserved', () =>
-          tx.orderLine.findMany({ where: { orderId: order.id } }),
-        );
-        await this.repository.restoreAvailability(tx, lines);
+        await this.releaseUnfulfilledReservation(tx, order);
       },
     });
   }
@@ -1114,17 +1108,12 @@ export class OrderService {
       reason,
       apply: async (tx, order) => {
         const cancelledAt = new Date();
-        await runUnscoped('the saga closes an order whose compensation completed', () =>
-          tx.order.update({
-            where: { id: order.id },
-            data: { status: 'CANCELLED', cancelledAt, cancellationReason: reason },
-          }),
-        );
+        await tx.order.update({
+          where: { id: order.id, organizationId: order.organizationId },
+          data: { status: 'CANCELLED', cancelledAt, cancellationReason: reason },
+        });
 
-        const lines = await runUnscoped('a cancelled order returns what it reserved', () =>
-          tx.orderLine.findMany({ where: { orderId: order.id } }),
-        );
-        await this.repository.restoreAvailability(tx, lines);
+        await this.releaseUnfulfilledReservation(tx, order);
 
         await this.events.enqueue(tx, {
           eventName: MARKETPLACE_EVENTS.ORDER_CANCELLED,
@@ -1149,6 +1138,30 @@ export class OrderService {
         });
       },
     });
+  }
+
+  /**
+   * Called under the same order lock as fulfill(), which covers every line.
+   * A refund cannot restock fulfilled goods. That requires an inspected inventory
+   * disposition and a separate stock operation (ADR-048 § 4, Q-133).
+   */
+  private async releaseUnfulfilledReservation(
+    tx: ExtendedPrismaClient,
+    order: LockedOrderRow,
+  ): Promise<void> {
+    if (order.fulfilledAt !== null || order.receiptConfirmed) return;
+
+    const where = { organizationId: order.organizationId, orderId: order.id };
+    // A fulfillment record alone also rules out releasing the reservation.
+    const fulfillment = await tx.fulfillment.findFirst({ where, select: { id: true } });
+    if (fulfillment !== null) return;
+
+    const lines = await tx.orderLine.findMany({
+      where,
+      select: { offerId: true, quantity: true },
+      orderBy: { offerId: 'asc' },
+    });
+    await this.repository.restoreAvailability(tx, lines, order.supplierOrganizationId);
   }
 
   /**

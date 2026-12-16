@@ -336,46 +336,63 @@ describe('order lifecycle (real database)', () => {
     ).rejects.toThrow();
   });
 
-  it('propagates the dispute’s own responsibility onto the cancellation it causes', async () => {
-    // ADR-052 § 1-c: a REFUND resolution moves the order to CANCELLING and,
-    // once the saga's compensation finishes, to CANCELLED. The cause on that
-    // eventual ORDER_CANCELLED must be the dispute's own structured
-    // responsibility — never re-decided, never parsed from either free-text
-    // field.
-    const { offerId } = await publishOffer(wiring, org.supplier, { availableQuantity: 5 });
-    const order = await placeOrder(offerId, 1);
-    await asSaga(() => wiring.orders.markFundsHeld(order.id, `TXN_${ulid()}`, sagaStep()));
-    await asBuyer(() =>
-      wiring.orders.raiseDispute(order.id, { reason: 'the goods never left the warehouse' }),
-    );
+  it.each([
+    { stage: 'reserved', expected: 5 },
+    { stage: 'fulfilled', expected: 2 },
+    { stage: 'received', expected: 2 },
+  ])(
+    'preserves responsibility and stock on a replayed $stage dispute refund',
+    async ({ stage, expected }) => {
+      const { offerId } = await publishOffer(wiring, org.supplier, { availableQuantity: 5 });
+      const order = await placeOrder(offerId, 3);
+      await asSaga(() => wiring.orders.markFundsHeld(order.id, `TXN_${ulid()}`, sagaStep()));
+      if (stage !== 'reserved') {
+        await asSupplier(() => wiring.orders.confirm(order.id));
+        await asSupplier(() => wiring.orders.fulfill(order.id, {}));
+      }
+      if (stage === 'received') await asBuyer(() => wiring.orders.confirmReceipt(order.id, {}));
+      await asBuyer(() =>
+        wiring.orders.raiseDispute(order.id, { reason: 'the supplied specification is incorrect' }),
+      );
 
-    await asActor({ organizationId: org.other, roles: ['SYSTEM_ADMIN'], userId: 'USR-OPS' }, () =>
-      resolveOpenDispute(wiring, order.id, {
-        outcome: 'REFUND',
-        resolution: 'the supplier never shipped the goods',
-        responsibility: 'SUPPLIER',
-      }),
-    );
+      await asActor({ organizationId: org.other, roles: ['SYSTEM_ADMIN'], userId: 'USR-OPS' }, () =>
+        resolveOpenDispute(wiring, order.id, {
+          outcome: 'REFUND',
+          resolution: 'the supplier listed the wrong specification',
+          responsibility: 'SUPPLIER',
+        }),
+      );
 
-    const cancelling = await asBuyer(() => wiring.orders.get(order.id));
-    expect(cancelling.status).toBe('CANCELLING');
+      const cancelling = await asBuyer(() => wiring.orders.get(order.id));
+      expect(cancelling.status).toBe('CANCELLING');
+      const step = sagaStep();
+      const compensate = () =>
+        asSaga(() => wiring.orders.markCancelled(order.id, 'refunded after dispute', step));
+      await expect(compensate()).resolves.toBe('CANCELLED');
+      await expect(compensate()).resolves.toBe('CANCELLED');
 
-    await asSaga(() =>
-      wiring.orders.markCancelled(order.id, 'the supplier never shipped the goods', sagaStep()),
-    );
+      const closed = await asBuyer(() => wiring.orders.get(order.id));
+      expect(closed.status).toBe('CANCELLED');
+      const offer = await asSupplier(() =>
+        prisma.client.offer.findUniqueOrThrow({
+          where: { id: offerId, organizationId: org.supplier },
+        }),
+      );
+      expect(offer.availableQuantity).toBe(expected);
 
-    const closed = await asBuyer(() => wiring.orders.get(order.id));
-    expect(closed.status).toBe('CANCELLED');
-
-    const rows = await outboxFor(prisma, org.buyer);
-    const cancelledEvent = rows.find(
-      (row) =>
-        row.eventName === 'ORDER_CANCELLED' &&
-        (row.payload as { payload?: { orderId?: string } })?.payload?.orderId === order.id,
-    );
-    const payload = (cancelledEvent?.payload as { payload: Record<string, unknown> }).payload;
-    expect(payload.cancellationCause).toBe('SUPPLIER');
-  });
+      // ADR-052 § 1-c: the dispute's structured responsibility survives compensation.
+      const rows = await outboxFor(prisma, org.buyer);
+      const cancellations = rows.filter(
+        (row) =>
+          row.eventName === 'ORDER_CANCELLED' &&
+          (row.payload as { payload?: { orderId?: string } })?.payload?.orderId === order.id,
+      );
+      expect(cancellations).toHaveLength(1);
+      expect(cancellations[0]?.payload).toMatchObject({
+        payload: { cancellationCause: 'SUPPLIER' },
+      });
+    },
+  );
 
   it('refuses to resolve a dispute on an order that has none', async () => {
     const { offerId } = await publishOffer(wiring, org.supplier);
@@ -567,6 +584,25 @@ describe('order lifecycle (real database)', () => {
     expect(promisedDays).toBe(9);
   });
 
+  it('cannot release a reservation against a different supplier’s offer', async () => {
+    const { offerId } = await publishOffer(wiring, org.other, { availableQuantity: 4 });
+    await expect(
+      asSaga(() =>
+        prisma.transaction((tx) =>
+          wiring.repository.restoreAvailability(tx, [{ offerId, quantity: 3 }], org.supplier),
+        ),
+      ),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    const offer = await asSupplier(
+      () =>
+        prisma.client.offer.findUniqueOrThrow({
+          where: { id: offerId, organizationId: org.other },
+        }),
+      org.other,
+    );
+    expect(offer.availableQuantity).toBe(4);
+  });
+
   it('returns availability when an order is cancelled', async () => {
     const { offerId } = await publishOffer(wiring, org.supplier, { availableQuantity: 4 });
     const order = await placeOrder(offerId, 3);
@@ -575,10 +611,12 @@ describe('order lifecycle (real database)', () => {
     await asBuyer(() => wiring.orders.cancel(order.id, { reason: 'no longer needed' }));
     await asSaga(() => wiring.orders.markCancelled(order.id, 'no longer needed', sagaStep()));
 
-    const offer = await runUnscoped('the suite reads the offer the cancelled order released', () =>
-      prisma.client.offer.findUnique({ where: { id: offerId } }),
+    const offer = await asSupplier(() =>
+      prisma.client.offer.findUniqueOrThrow({
+        where: { id: offerId, organizationId: org.supplier },
+      }),
     );
-    expect(offer?.availableQuantity).toBe(4);
+    expect(offer.availableQuantity).toBe(4);
 
     const final = await asBuyer(() => wiring.orders.get(order.id));
     expect(final.status).toBe('CANCELLED');
