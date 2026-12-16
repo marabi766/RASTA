@@ -822,6 +822,48 @@ export class TransactionService {
     await this.authorisedReplayTransaction(transactionId, act);
   }
 
+  /** Resolve the payer's creation independently of any ID in the cached answer. */
+  async creationReplayEvidence(key: string, dto: CreateTransactionDto): Promise<TransactionRow> {
+    const organizationId = getOrganizationId();
+    const row = await this.repository.findByIdempotencyKey(organizationId, key);
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.idempotencyKey !== key ||
+      !row.createdBy ||
+      row.transactionType !== dto.transactionType ||
+      row.businessLine !== (dto.businessLine ?? null) ||
+      row.sourceType !== (dto.sourceType ?? null) ||
+      row.sourceReference !== (dto.sourceReference ?? null) ||
+      row.counterpartyOrganizationId !== (dto.counterpartyOrganizationId ?? null) ||
+      row.grossAmountMinor !== parseMinor(dto.grossAmountMinor, 'grossAmountMinor') ||
+      row.currency !== (dto.currency ?? 'IRR') ||
+      (dto.holdFunds && (row.status === 'CREATED' || !row.counterpartyOrganizationId)) ||
+      (dto.occurredAt !== undefined && row.occurredAt.getTime() !== Date.parse(dto.occurredAt))
+    ) {
+      throw RastaError.internal('Inconsistent transaction creation evidence');
+    }
+    assertTransactionVisible(row);
+    this.assertCreationEnabled(row.transactionType);
+
+    // Reconstruct the original snapshot. Settlement can change the amounts on
+    // the legs, and a later dispute or refund must never appear in a 201.
+    return {
+      ...row,
+      status: dto.holdFunds ? 'HELD' : 'CREATED',
+      commissionAmountMinor: 0n,
+      netAmountMinor: 0n,
+      settledAt: null,
+      disputedAt: null,
+      disputedBy: null,
+      disputeReason: null,
+      disputeResolvedAt: null,
+      disputeResolvedBy: null,
+      disputeResolution: null,
+      failureReason: null,
+    };
+  }
+
   /** Both outcomes are terminal. The authorised row still records the original command. */
   async terminalReplayEvidence(
     transactionId: string,

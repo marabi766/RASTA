@@ -23,6 +23,7 @@ import { canonicalBodyPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import { assertNotAuditor } from '../access/access';
 import {
+  matchesView,
   storedDisputeView,
   storedSettlementAuthorisationView,
   storedTerminalTransactionView,
@@ -193,7 +194,7 @@ export class TransactionController {
   async create(
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(createTransactionSchema)) dto: CreateTransactionDto,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     // With the schema's rule, and like it before any replay: a source type
     // its owner records (`ORDER`) is that owner's alone (recorded-sources.ts).
@@ -210,17 +211,19 @@ export class TransactionController {
       'POST /v1/transactions',
       key,
       dto,
-      201,
+      HttpStatus.CREATED,
       (answer) => this.transactions.create({ ...dto, idempotencyKey: key }, answer.map(detailView)),
-      // No target in the path: the stored answer names the transaction it made. A
-      // recorded refusal names none: it says nothing but its own name, to its own actor.
       {
-        mayReplay: async (stored) => {
-          if (stored !== undefined) {
-            await this.transactions.assertMayReplay(createdId(stored), 'READ');
-          }
+        // A terminal refusal has no row. Only a success needs creation evidence.
+        mayReplay: async (stored) =>
+          stored === undefined ? undefined : this.transactions.creationReplayEvidence(key, dto),
+        bindResponse: {
+          recordedActor: (row) => {
+            if (!row) throw RastaError.internal('Missing transaction creation evidence');
+            return row.createdBy;
+          },
         },
-        stored: storedTransactionDetailView,
+        stored: storedCreationView,
         terminalRefusals: CREATE_REFUSALS,
         ...(dto.holdNotAfter === undefined
           ? {}
@@ -473,11 +476,39 @@ const CREATE_REFUSALS: TerminalRefusals = {
   },
 };
 
-/** The transaction a stored creation answer names. */
-function createdId(stored: unknown): string {
-  const id = (stored as { id?: unknown } | undefined)?.id;
-  if (typeof id !== 'string') {
-    throw RastaError.internal('A stored transaction creation names no transaction');
+/** Return only the public projection, including for keys predating receipt binding. */
+function storedCreationView(
+  stored: TransactionDetailView,
+  status: number | null,
+  row: TransactionRowLike | undefined,
+  verified?: true,
+): TransactionDetailView {
+  const invalid = () => RastaError.internal('Inconsistent transaction creation receipt');
+  if (status !== HttpStatus.CREATED || !row || !stored || typeof stored !== 'object') {
+    throw invalid();
   }
-  return id;
+  const legs = [{ role: 'PAYER', organizationId: row.organizationId }];
+  if (row.counterpartyOrganizationId) {
+    legs.push({ role: 'PAYEE', organizationId: row.counterpartyOrganizationId });
+    // The database does not guarantee relation order.
+    if (Array.isArray(stored.legs) && stored.legs[0]?.role === 'PAYEE') legs.reverse();
+  }
+  const expected = toTransactionDetailView({
+    ...row,
+    heldProven: row.status === 'HELD',
+    legs: legs.map((leg) => ({
+      ...leg,
+      amountMinor: row.grossAmountMinor,
+      currency: row.currency,
+    })),
+    settlementAuthorisedAt: null,
+    disputeId: null,
+    resolvedDisputeId: null,
+    commission: null,
+    settlement: null,
+  });
+  if (!matchesView(verified ? stored : storedTransactionDetailView(stored), expected)) {
+    throw invalid();
+  }
+  return expected;
 }

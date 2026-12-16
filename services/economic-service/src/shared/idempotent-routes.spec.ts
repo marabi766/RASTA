@@ -4,6 +4,7 @@ import { ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { RouteParamtypes } from '@nestjs/common/enums/route-paramtypes.enum';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import {
+  createTransactionSchema,
   disputeTransactionSchema,
   resolveDisputeSchema,
   type DisputeTransactionDto,
@@ -11,6 +12,7 @@ import {
 } from '../transaction/dto';
 import { TransactionController } from '../transaction/transaction.controller';
 import { TransactionService } from '../transaction/transaction.service';
+import { WalletService } from '../wallet/wallet.service';
 import { IdempotencyStore } from './idempotency';
 import { canonicalBodyPipe, isCanonicalBodyPipe } from './canonical';
 
@@ -130,6 +132,34 @@ describe('every idempotent route canonicalizes its body (task 129)', () => {
   });
 });
 
+function keyStore(now: Date) {
+  const record: Record<string, unknown> = {};
+  const idempotencyKey = {
+    create: jest.fn(({ data }: { data: object }) => {
+      if (record.state) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+      Object.assign(record, data);
+    }),
+    findUnique: jest.fn(async () => record),
+    updateMany: jest.fn(({ where, data }: { where: object; data: object }) => {
+      expect(record).toMatchObject(where);
+      Object.assign(record, data);
+      return { count: 1 };
+    }),
+    deleteMany: jest.fn(),
+  };
+  const tx = {
+    idempotencyKey,
+    $queryRaw: jest.fn().mockResolvedValue([{ now }]),
+  };
+  const transaction = (run: (client: typeof tx) => Promise<unknown>) => run(tx);
+  const prisma = { transaction, client: { idempotencyKey, $transaction: transaction } } as never;
+  const env = {
+    ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
+  } as never;
+  return { record, idempotencyKey, prisma, env };
+}
+
 describe.each(['dispute', 'resolveDispute'] as const)('transaction %s retries', (command) => {
   const resolving = command === 'resolveDispute';
   const id = 'TX_1';
@@ -200,30 +230,7 @@ describe.each(['dispute', 'resolveDispute'] as const)('transaction %s retries', 
         { role: 'PAYEE', organizationId: payee, amountMinor: gross, currency: 'IRR' },
       ],
     };
-    const record: Record<string, unknown> = {};
-    const idempotencyKey = {
-      create: jest.fn(({ data }: { data: object }) => {
-        if (record.state) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
-        Object.assign(record, data);
-      }),
-      findUnique: jest.fn(async () => record),
-      updateMany: jest.fn(({ where, data }: { where: object; data: object }) => {
-        expect(record).toMatchObject(where);
-        Object.assign(record, data);
-        return { count: 1 };
-      }),
-      deleteMany: jest.fn(),
-    };
-    const tx = {
-      idempotencyKey,
-      $queryRaw: jest.fn().mockResolvedValue([{ now: resolving ? decided : opened }]),
-    };
-    const transaction = (run: (client: typeof tx) => Promise<unknown>) => run(tx);
-    const prisma = { transaction, client: { idempotencyKey, $transaction: transaction } } as never;
-    const env = {
-      ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
-      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
-    } as never;
+    const { record, idempotencyKey, prisma, env } = keyStore(resolving ? decided : opened);
     const repository = {
       findByIdForParty: jest.fn(async (): Promise<typeof row | null> => row),
       heldProven: async () => new Set([id]),
@@ -464,5 +471,278 @@ describe.each(['dispute', 'resolveDispute'] as const)('transaction %s retries', 
       await expect(issue()).rejects.toMatchObject(invalid);
     }
     expectOneEffect();
+  });
+});
+
+describe('transaction creation retries', () => {
+  const payer = 'ORG-PAYER';
+  const payee = 'ORG-PAYEE';
+  const key = 'order-creation-key';
+  const gross = 9_007_199_254_740_993n;
+  const now = new Date('2026-10-01T10:00:00Z');
+  const caller = createSystemContext({
+    organizationId: payer,
+    correlationId: 'COR_1',
+    callerService: 'marketplace-service',
+  });
+  const order = createTransactionSchema.parse({
+    transactionType: 'MARKETPLACE_ORDER',
+    counterpartyOrganizationId: payee,
+    grossAmountMinor: gross.toString(),
+    sourceType: 'ORDER',
+    sourceReference: 'ORD_1',
+    holdFunds: true,
+    holdNotAfter: '2026-10-01T11:00:00Z',
+  });
+  const invalid = { code: 'INTERNAL_ERROR' };
+
+  // Run the real key, creation and hold paths up to the journal boundary.
+  function fixture() {
+    const { prisma, env, record, idempotencyKey } = keyStore(now);
+    const wallet = {
+      id: 'WAL_1',
+      organizationId: payer,
+      status: 'ACTIVE',
+      currency: 'IRR',
+      availableBalanceMinor: gross,
+      pendingBalanceMinor: 0n,
+    };
+    const wallets = {
+      findByOrganization: async () => wallet,
+      lock: async () => [wallet],
+      findActiveHold: async () => null,
+      createHold: jest.fn(),
+      recomputeFromLedger: jest.fn(),
+    };
+    const ledger = {
+      resolveAccount: async (_tx: unknown, id: string) => ({ id, organizationId: payer }),
+      post: jest.fn().mockResolvedValue({ id: 'JRN_1' }),
+      enqueue: jest.fn(),
+    };
+    const row: Record<string, unknown> = {
+      createdAt: now,
+      commissionAmountMinor: 0n,
+      netAmountMinor: 0n,
+      disputedBy: null,
+      disputeReason: null,
+      disputeResolvedBy: null,
+      disputeResolution: null,
+      failureReason: null,
+    };
+    const repository = {
+      create: jest.fn((_tx, data: object, legs: object[]) => Object.assign(row, data, { legs })),
+      transition: jest.fn((_tx, _id, _from, status: string) => {
+        row.status = status;
+        return 1;
+      }),
+      findByIdForParty: jest.fn(async (id: string) => ({ ...row, id })),
+      findByIdempotencyKey: jest.fn(async (): Promise<typeof row | null> => row),
+      heldProven: async () => new Set([row.id]),
+    };
+    const service = new TransactionService(
+      prisma,
+      repository as never,
+      new WalletService(wallets as never, ledger as never, prisma),
+      wallets as never,
+      env,
+      ledger as never,
+      { pricingOf: async () => ({}) } as never,
+      {} as never,
+      { simulated: true },
+    );
+    const controller = new TransactionController(service, new IdempotencyStore(prisma, env));
+    const issue = (dto = order, actor = caller) =>
+      runWithContext(actor, () => controller.create(key, dto));
+    function expectOneEffect(): void {
+      for (const effect of [
+        repository.create,
+        repository.transition,
+        wallets.createHold,
+        ledger.post,
+        idempotencyKey.updateMany,
+      ]) {
+        expect(effect).toHaveBeenCalledTimes(1);
+      }
+      expect(ledger.enqueue).toHaveBeenCalledTimes(2);
+      expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
+    }
+    return { issue, row, record, repository, ledger, wallets, expectOneEffect };
+  }
+
+  it('replays the original 201 after settlement with just one hold and balanced journal', async () => {
+    const { issue, row, record, repository, ledger, wallets, expectOneEffect } = fixture();
+    const original = await issue();
+    expect(record).toMatchObject({
+      responseStatus: 201,
+      claimToken: expect.stringContaining(':receipt-v1:'),
+    });
+    expect(original).toMatchObject({
+      status: 'HELD',
+      heldProven: true,
+      grossAmountMinor: gross.toString(),
+    });
+    Object.assign(row, {
+      status: 'SETTLED',
+      settledAt: now,
+      commissionAmountMinor: 1n,
+      netAmountMinor: gross - 1n,
+      disputeId: 'DSP_1',
+      disputeReason: 'private',
+      settlementAuthorisedAt: now,
+      settlementAuthorisationKey: 'private',
+      legs: [],
+    });
+    await expect(issue()).resolves.toStrictEqual(original);
+    expect(repository.findByIdempotencyKey).toHaveBeenCalledWith(payer, key);
+    expect(repository.findByIdForParty).toHaveBeenCalledTimes(1);
+    expect(wallets.createHold).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        reference: original.id,
+        referenceType: 'TRANSACTION',
+        amountMinor: gross,
+        currency: 'IRR',
+        placedJournalId: 'JRN_1',
+      }),
+    );
+    expect(ledger.post.mock.calls[0][1]).toMatchObject({
+      transactionId: original.id,
+      journalType: 'FUNDS_HELD',
+      entries: [
+        { direction: 'DEBIT', amountMinor: gross, currency: 'IRR' },
+        { direction: 'CREDIT', amountMinor: gross, currency: 'IRR' },
+      ],
+    });
+    expectOneEffect();
+  });
+
+  it.each([
+    { id: 'TX_OTHER_VISIBLE' },
+    { grossAmountMinor: (gross - 1n).toString() },
+    { createdBy: 'USR_OTHER' },
+    { currency: 'USD' },
+    { counterpartyOrganizationId: 'ORG-OTHER' },
+    { heldProven: false },
+    { status: 'SETTLED' },
+    { settlement: { journalId: 'private' } },
+  ])('rejects a substituted legacy receipt %j even if its ID is visible', async (edit) => {
+    const { issue, record, repository, expectOneEffect } = fixture();
+    const original = await issue();
+    Object.assign(record, { claimToken: null, responseBody: { ...original, ...edit } });
+    await expect(issue()).rejects.toMatchObject(invalid);
+    expect(repository.findByIdForParty).toHaveBeenCalledTimes(1);
+    expectOneEffect();
+  });
+
+  it.each([
+    { organizationId: 'ORG-OTHER' },
+    { idempotencyKey: 'another-key' },
+    { createdBy: 'USR_OTHER' },
+    { counterpartyOrganizationId: 'ORG-OTHER' },
+    { currency: 'USD' },
+    { grossAmountMinor: gross - 1n },
+    { sourceReference: 'ORD_2' },
+  ])('rejects mismatched creation evidence %#', async (edit) => {
+    const { issue, row, record, expectOneEffect } = fixture();
+    const original = await issue();
+    Object.assign(row, edit);
+    Object.assign(record, {
+      claimToken: null,
+      responseBody: { ...original, ...edit, grossAmountMinor: String(row.grossAmountMinor) },
+    });
+    await expect(issue()).rejects.toMatchObject(invalid);
+    expectOneEffect();
+  });
+
+  it('projects only public legacy fields and requires a complete 201 and a payer row', async () => {
+    const { issue, record, repository, expectOneEffect } = fixture();
+    const original = await issue();
+    const { resolvedDisputeId: _missing, ...legacy } = original;
+    const legs = original.legs.slice().reverse();
+    record.responseBody = {
+      ...legacy,
+      correlationId: 'private',
+      legs: legs.map((leg) => ({ ...leg, id: 'private' })),
+    };
+    await expect(issue()).rejects.toMatchObject(invalid);
+    record.claimToken = null;
+    await expect(issue()).resolves.toStrictEqual({ ...original, legs });
+    record.responseStatus = 200;
+    await expect(issue()).rejects.toMatchObject(invalid);
+    record.responseStatus = 201;
+    record.responseBody = { ...original, legs: [{ ...legs[0], amountMinor: '1' }, legs[1]] };
+    await expect(issue()).rejects.toMatchObject(invalid);
+    record.responseBody = original;
+    repository.findByIdempotencyKey.mockResolvedValueOnce(null);
+    await expect(issue()).rejects.toMatchObject(invalid);
+    expectOneEffect();
+  });
+
+  it('refuses changed requests and unattributed keys before disclosing the row', async () => {
+    const { issue, record, repository, expectOneEffect } = fixture();
+    await issue();
+    const conflict = { code: 'IDEMPOTENCY_KEY_REUSED' };
+    await expect(
+      issue({ ...order, grossAmountMinor: (gross - 1n).toString() }),
+    ).rejects.toMatchObject(conflict);
+    record.actorHash = null;
+    await expect(issue()).rejects.toMatchObject(conflict);
+    expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
+    expectOneEffect();
+  });
+
+  it('rejects a foreign payer row even when storage returns the same key', async () => {
+    const { issue, repository, expectOneEffect } = fixture();
+    await issue();
+    await expect(issue(order, { ...caller, organizationId: 'ORG-OTHER' })).rejects.toMatchObject(
+      invalid,
+    );
+    expect(repository.findByIdempotencyKey).toHaveBeenLastCalledWith('ORG-OTHER', key);
+    expectOneEffect();
+  });
+
+  it('replays a payer-only creation without a hold for the same principal', async () => {
+    const { issue, wallets, ledger, repository } = fixture();
+    const admin = {
+      ...caller,
+      authType: 'USER' as const,
+      callerService: undefined,
+      userId: 'USR_ADMIN',
+      issuer: 'issuer',
+      subject: 'subject',
+      roles: ['SYSTEM_ADMIN'],
+    };
+    const dto = createTransactionSchema.parse({
+      transactionType: 'MAINTENANCE_SERVICE',
+      grossAmountMinor: '100',
+    });
+    const original = await issue(dto, admin);
+    expect(original).toMatchObject({
+      status: 'CREATED',
+      heldProven: false,
+      legs: [{ role: 'PAYER' }],
+    });
+    await expect(issue(dto, { ...admin, subject: 'another' })).rejects.toMatchObject({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    await expect(issue(dto, { ...admin, userId: 'USR_REFRESHED' })).resolves.toStrictEqual(
+      original,
+    );
+    expect(repository.create).toHaveBeenCalledTimes(1);
+    expect(wallets.createHold).not.toHaveBeenCalled();
+    expect(ledger.post).not.toHaveBeenCalled();
+  });
+
+  it('retains the deadline refusal without requiring a transaction or touching funds', async () => {
+    const { issue, repository, wallets, ledger } = fixture();
+    const expired = { ...order, holdNotAfter: '2026-10-01T09:00:00Z' };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(issue(expired)).rejects.toMatchObject({ code: 'HOLD_DEADLINE_PASSED' });
+      expect(repository.create).toHaveBeenCalledTimes(0);
+    }
+    expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
+    expect(wallets.createHold).not.toHaveBeenCalled();
+    expect(ledger.post).not.toHaveBeenCalled();
+    expect(ledger.enqueue).not.toHaveBeenCalled();
   });
 });
