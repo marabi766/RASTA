@@ -201,7 +201,11 @@ export class RfqController {
       'RFQ_NOT_CANCELLABLE; `expectedVersion` that is not the current version is 409 ' +
       'OPTIMISTIC_LOCK_FAILED. The aggregation stays RFQ_ISSUED (Q-121 (4)): its requesters ' +
       'register new demands. RFQ_CANCELLED carries the code, never the reason. ' +
-      `${BUYER_COMMAND_NOTE} ${COMMAND_NOTE}`,
+      'Cancellation and replay check ownership first (404), then token and live issuer roles. ' +
+      'SUPPLIER or membership in any bidder organization is forbidden (403). Identity ' +
+      'unavailable returns 503. RFQ_CANCELLATION_DENIED audits access denials without bid data. ' +
+      'Requires PROCUREMENT_RFQ_ISSUER_ROLES in the buyer organization. AUDITOR, SYSTEM_ADMIN ' +
+      `and service tokens are excluded. ${COMMAND_NOTE}`,
   })
   async cancel(
     @Param('id') id: string,
@@ -209,7 +213,7 @@ export class RfqController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<RfqView> {
     const key = idempotentRequest(headers);
-    await this.rfqs.assertCommandVisible(id);
+    await this.rfqs.assertCancellationVisible(id);
     const { result } = await this.idempotency.execute<RfqView>(
       CANCEL_RFQ_ENDPOINT,
       key,

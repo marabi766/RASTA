@@ -70,6 +70,13 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     quotationCount: 1,
     outcome: 'OPENED',
   },
+  RFQ_CANCELLATION_DENIED: {
+    actorId: 'USR_1',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 2,
+    refusalCode: 'FORBIDDEN',
+  },
   RFQ_OPENING: {
     actorId: 'USR_1',
     rfqId: RFQ,
@@ -205,6 +212,7 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       'QUOTATION_REVISED',
       'QUOTATION_WITHDRAWN',
       'QUOTATION_ACCESSED',
+      'RFQ_CANCELLATION_DENIED',
       'RFQ_OPENING',
       'QUOTATIONS_OPENED',
     ];

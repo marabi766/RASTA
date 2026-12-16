@@ -7,7 +7,7 @@ import { buildProcurementOpenApiDocument, formatDocument } from '../src/openapi/
 import { actor, buyer, client, key, startApi, TestClock, type ApiHarness } from './api-helpers';
 import { cleanup, newOrganizationId, newProductId } from './helpers';
 import { responseSchemaOf, validateBody } from './openapi-body';
-import { kekEnvironment } from './rfq-helpers';
+import { kekEnvironment, stubIssuerMembership } from './rfq-helpers';
 import { startSupplierStub, type SupplierStub } from './supplier-stub';
 
 /**
@@ -55,6 +55,7 @@ describe('the published OpenAPI contract (real application)', () => {
       },
       { clock },
     );
+    stubIssuerMembership(api);
     document = buildProcurementOpenApiDocument(api.app);
   });
 

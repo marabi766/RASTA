@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { getContext } from '@rasta/nest-common';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { eventEnvelopeSchema } from '@rasta/contracts';
 import { actor, buyer, client, startApi, TestClock, type ApiHarness } from './api-helpers';
 import { cleanup, newOrganizationId, newProductId } from './helpers';
@@ -58,6 +60,14 @@ export interface RfqHarness {
   /** The event payloads of `eventName` the organization's outbox holds, oldest first. */
   events(organizationId: string, eventName: string): Promise<Record<string, unknown>[]>;
   close(): Promise<void>;
+}
+
+/** Synthetic identity for suites exercising RFQ cancellation without a live provider. */
+export function stubIssuerMembership(api: ApiHarness): void {
+  api.get(OpeningMemberships).read = async () => {
+    const { organizationId, roles } = getContext();
+    return organizationId ? [{ organizationId, roles: [...roles] }] : [];
+  };
 }
 
 export async function startRfqApi(env: Record<string, string> = {}): Promise<RfqHarness> {

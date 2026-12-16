@@ -34,6 +34,7 @@ import {
 import { ENV, RFQ_KEY_PROVIDER } from '../tokens';
 import { criteriaDigest, type IssueRfqDto, type RfqView } from './dto';
 import { EnvKekProvider, type RequestDigestContext } from './key-provider';
+import { OpeningMemberships } from './opening-memberships.client';
 import { RfqOpeningController } from './opening.controller';
 import { RfqOpeningService } from './opening.service';
 import { RfqClose } from './rfq-close';
@@ -165,6 +166,8 @@ function profile(...modules: string[]): string {
 
 async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: string) {
   const buyerRoles = ['ORGANIZATION_ADMIN'];
+  const tokenOrganizations = [buyer];
+  const memberships = jest.fn(async () => [{ organizationId: buyer, roles: [...buyerRoles] }]);
   const env = loadProcurementEnv({
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
@@ -182,7 +185,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
         sub: 'person',
         rastaUserId: 'USR_TEST',
         organizationId,
-        organizationIds: [organizationId],
+        organizationIds: organizationId === buyer ? tokenOrganizations : [organizationId],
         organizationRoles: roles.map((role) => `${organizationId}:${role}`),
         roles,
         username: 'test',
@@ -229,7 +232,8 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     invitationsOf: jest.fn().mockResolvedValue(new Map()),
     // Deliberately return the buyer's row even to a different tenant.
     findRfq: jest.fn().mockResolvedValue(buyerRow(cancelled)),
-    lockRfq: jest.fn(),
+    lockRfq: jest.fn().mockResolvedValue(buyerRow(cancelled)),
+    bidderIds: jest.fn().mockResolvedValue(new Set([supplier])),
     moveRfq: jest.fn(),
     countStandingQuotations: jest.fn().mockResolvedValue(0),
     buyerRecord: jest.fn().mockImplementation((current: unknown) => ({
@@ -270,6 +274,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     ],
     providers: [
       { provide: RfqOpeningService, useValue: { open } },
+      { provide: OpeningMemberships, useValue: { read: memberships } },
       RfqService,
       DemandService,
       { provide: DemandRepository, useValue: { findAggregation } },
@@ -312,6 +317,8 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     repository,
     tx,
     buyerRoles,
+    tokenOrganizations,
+    memberships,
     findAggregation,
     findRfq: repository.findRfq,
     execute,
@@ -319,6 +326,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     enqueue,
     open,
     calls: [
+      memberships,
       open,
       execute,
       findAggregation,
@@ -651,7 +659,7 @@ it.each(buyerCommands)(
   'authorizes $path before fresh, conflicting and retained keys',
   async ({ path, id, body, status, stored }) => {
     const issuer = 'PROCUREMENT_USER';
-    const { app, buyerRoles, execute, findRfq, findAggregation, calls } = await start(
+    const { app, buyerRoles, execute, findRfq, findAggregation, calls, enqueue } = await start(
       profile('procurement', 'rfq'),
       ['SUPPLIER'],
       issuer,
@@ -681,7 +689,12 @@ it.each(buyerCommands)(
         expect(responses.map((response) => response.status)).toEqual([403, 403, 403]);
         for (const denied of responses) expect(denied.text).not.toContain(supplier);
       }
-      for (const call of calls) expect(call).not.toHaveBeenCalled();
+      for (const call of calls) {
+        if (path.endsWith('/cancel') && (call === findRfq || call === enqueue)) {
+          // The global guard stops AUDITOR. SYSTEM_ADMIN reaches the service on all three keys.
+          expect(call).toHaveBeenCalledTimes(3);
+        } else expect(call).not.toHaveBeenCalled();
+      }
 
       buyerRoles.splice(0, buyerRoles.length, 'ORGANIZATION_ADMIN');
       for (const key of [fresh, conflict, retained]) {
@@ -727,11 +740,105 @@ it.each(buyerCommands)(
   },
 );
 
+describe.each(['cancel', 'replay'])('RFQ cancellation access on %s', (mode) => {
+  it.each([
+    ['dual role', 403],
+    ['live SUPPLIER', 403],
+    ['live SYSTEM_ADMIN', 403],
+    ['live AUDITOR', 403],
+    ['revoked issuer', 403],
+    ['token bidder', 403],
+    ['live bidder', 403],
+    ['new bidder under lock', 403],
+    ['identity outage', 503],
+    ['foreign dual role', 404],
+  ] as const)('rejects %s without disclosing the buyer response', async (scenario, status) => {
+    const { app, repository, execute, tokenOrganizations, buyerRoles, memberships, enqueue, tx } =
+      await start(profile('procurement', 'rfq'));
+    try {
+      const current = buyerRow(
+        mode === 'cancel' ? { ...closed, status: 'EVALUATING', version: 3 } : cancelled,
+      );
+      repository.findRfq.mockResolvedValue(current);
+      repository.lockRfq.mockResolvedValue(current);
+      const complete = jest.fn();
+      if (mode === 'cancel') {
+        execute.mockImplementation(async (_endpoint, _key, _body, _status, work) => ({
+          result: await work({ hold: jest.fn(), complete }),
+          executed: true,
+        }));
+      }
+      if (scenario.endsWith('dual role')) buyerRoles.push('SUPPLIER');
+      if (scenario.startsWith('live ') && scenario !== 'live bidder')
+        memberships.mockResolvedValue([
+          { organizationId: buyer, roles: [...buyerRoles, scenario.slice('live '.length)] },
+        ]);
+      if (scenario === 'revoked issuer') memberships.mockResolvedValue([]);
+      if (scenario === 'token bidder' || scenario === 'dual role')
+        tokenOrganizations.push(supplier);
+      if (scenario === 'identity outage')
+        memberships.mockRejectedValue(new Error('private upstream details'));
+      if (scenario === 'live bidder' || scenario === 'new bidder under lock') {
+        memberships.mockResolvedValue([
+          { organizationId: buyer, roles: buyerRoles },
+          { organizationId: supplier, roles: [] },
+        ]);
+        if (scenario === 'new bidder under lock')
+          repository.bidderIds.mockResolvedValueOnce(new Set());
+      }
+      const response = await api(app, status === 404 ? 'ORG_OTHER' : buyer)
+        .post(detail + '/cancel')
+        .send({
+          ...cancelBody,
+          expectedVersion: current.version - (mode === 'replay' ? 1 : 0),
+          reason: 'private reason',
+        })
+        .expect(status);
+      if (status === 503) expect(response.body.code).toBe('UPSTREAM_UNAVAILABLE');
+      if (scenario.includes('bidder'))
+        expect(response.body.details).toMatchObject([{ code: 'CONFLICT_OF_INTEREST' }]);
+      expect(response.text).not.toContain(supplier);
+      expect(response.text).not.toContain('private');
+      expect(repository.moveRfq).not.toHaveBeenCalled();
+      expect(repository.buyerRecord).not.toHaveBeenCalled();
+      expect(complete).not.toHaveBeenCalled();
+      if (scenario.endsWith('dual role')) expect(execute).not.toHaveBeenCalled();
+      if (scenario.endsWith('dual role') || scenario === 'token bidder')
+        expect(memberships).not.toHaveBeenCalled();
+      if (scenario === 'new bidder under lock') {
+        expect(repository.bidderIds).toHaveBeenLastCalledWith(current, tx);
+        expect(repository.lockRfq.mock.invocationCallOrder[0]).toBeLessThan(
+          repository.bidderIds.mock.invocationCallOrder[1]!,
+        );
+      } else expect(repository.lockRfq).not.toHaveBeenCalled();
+      if (status === 404) expect(enqueue).not.toHaveBeenCalled();
+      else {
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(enqueue).toHaveBeenCalledWith(
+          tx,
+          expect.objectContaining({
+            eventName: 'RFQ_CANCELLATION_DENIED',
+            payload: {
+              rfqId,
+              organizationId: buyer,
+              rfqVersion: current.version,
+              actorId: 'USR_TEST',
+              refusalCode: response.body.code,
+            },
+          }),
+        );
+      }
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 it.each([
   { command: 'close', body: {}, status: 'CLOSED' },
   {
     command: 'cancel',
-    body: { expectedVersion: 1, reasonCode: 'BUYER_REQUEST' },
+    body: { expectedVersion: 3, reasonCode: 'BUYER_REQUEST' },
     status: 'CANCELLED',
   },
 ])(
@@ -739,7 +846,7 @@ it.each([
   async ({ command, body, status }) => {
     const { app, repository, tx, execute, enqueue } = await start(profile('procurement', 'rfq'));
     try {
-      const published = {
+      const initial = {
         ...rfq,
         aggregationId,
         productId: 'PRD_TEST',
@@ -747,10 +854,11 @@ it.each([
         procurementNature: issueBody.procurementNature,
         criteriaDigest: criteriaDigest(issueBody.criteria),
         quotationClosingAt: rfq.issuedAt,
-        status: 'PUBLISHED',
-        version: 1,
+        status: command === 'cancel' ? 'EVALUATING' : 'PUBLISHED',
+        version: command === 'cancel' ? 3 : 1,
       };
-      repository.lockRfq.mockResolvedValue(published);
+      repository.findRfq.mockResolvedValue(initial);
+      repository.lockRfq.mockResolvedValue(initial);
       repository.moveRfq.mockImplementation(
         (...[_tx, current, next, changes]: Parameters<RfqRepository['moveRfq']>) => ({
           ...current,
@@ -759,7 +867,7 @@ it.each([
           version: current.version + 1,
         }),
       );
-      repository.buyerRecord.mockImplementation((current: typeof published) => ({
+      repository.buyerRecord.mockImplementation((current: typeof initial) => ({
         rfq: current,
         criteria: issueBody.criteria,
         invitations: [{ supplierOrganizationId: supplier }],
@@ -788,11 +896,12 @@ it.each([
 
       const send = () => api(app, buyer).post(`${detail}/${command}`).send(body);
       const first = await send().expect(200);
-      expect(first.body).toMatchObject({ id: rfqId, status, version: 2 });
+      expect(first.body).toMatchObject({ id: rfqId, status, version: initial.version + 1 });
       repository.findRfq.mockResolvedValue(buyerRow(first.body));
+      repository.lockRfq.mockResolvedValue(buyerRow(first.body));
       await send().expect(200, first.body);
       expect(repository.lockRfq).toHaveBeenCalledWith(tx, buyer, rfqId);
-      expect(repository.lockRfq).toHaveBeenCalledTimes(1);
+      expect(repository.lockRfq).toHaveBeenCalledTimes(command === 'cancel' ? 2 : 1);
       expect(repository.moveRfq).toHaveBeenCalledTimes(1);
       expect(enqueue).toHaveBeenCalledTimes(1);
       expect(enqueue).toHaveBeenCalledWith(

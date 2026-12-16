@@ -280,6 +280,15 @@ export class RfqRepository {
     return after;
   }
 
+  /** ADR-070 § 5 includes withdrawn bids. Only organization ids are needed for this check. */
+  async bidderIds(rfq: Rfq, tx: ExtendedPrismaClient = this.prisma.client): Promise<Set<string>> {
+    const rows = await tx.quotation.findMany({
+      where: { organizationId: rfq.organizationId, rfqId: rfq.id },
+      select: { supplierOrganizationId: true },
+    });
+    return new Set(rows.map((row) => row.supplierOrganizationId));
+  }
+
   /** The quotations standing on the buyer's RFQ — SUBMITTED, not withdrawn (plan PR 8). */
   countStandingQuotations(tx: ExtendedPrismaClient, rfq: Rfq): Promise<number> {
     return tx.quotation.count({

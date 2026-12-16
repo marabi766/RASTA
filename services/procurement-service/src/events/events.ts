@@ -52,6 +52,7 @@ export const PROCUREMENT_EVENTS = {
   AGGREGATION_SETTING_CHANGED: 'AGGREGATION_SETTING_CHANGED',
   ...PROCUREMENT_RFQ_EVENTS,
   ...PROCUREMENT_QUOTATION_EVENTS,
+  RFQ_CANCELLATION_DENIED: 'RFQ_CANCELLATION_DENIED',
   RFQ_OPENING: 'RFQ_OPENING',
   QUOTATIONS_OPENED: 'QUOTATIONS_OPENED',
 } as const;
@@ -212,7 +213,7 @@ export const aggregationSettingChangedPayload = z
     message: 'previousVersion is the version before settingVersion, null before the first',
   });
 
-const openingFields = {
+const rfqDecisionFields = {
   actorId: id,
   rfqId: id,
   organizationId: id,
@@ -230,16 +231,20 @@ export const PROCUREMENT_EVENT_SCHEMAS = {
   AGGREGATION_SETTING_CHANGED: aggregationSettingChangedPayload,
   ...PROCUREMENT_RFQ_EVENT_SCHEMAS,
   ...PROCUREMENT_QUOTATION_EVENT_SCHEMAS,
+  RFQ_CANCELLATION_DENIED: z.strictObject({
+    ...rfqDecisionFields,
+    refusalCode: z.enum(ERROR_CODES),
+  }),
   RFQ_OPENING: z.discriminatedUnion('outcome', [
-    z.strictObject({ ...openingFields, outcome: z.literal('PROPOSED') }),
+    z.strictObject({ ...rfqDecisionFields, outcome: z.literal('PROPOSED') }),
     z.strictObject({
-      ...openingFields,
+      ...rfqDecisionFields,
       outcome: z.literal('DENIED'),
       refusalCode: z.enum(ERROR_CODES),
     }),
   ]),
   QUOTATIONS_OPENED: z.strictObject({
-    ...openingFields,
+    ...rfqDecisionFields,
     outcome: z.literal('OPENED'),
     proposedBy: id,
     quotationCount: z.number().int().nonnegative(),

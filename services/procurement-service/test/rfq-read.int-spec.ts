@@ -97,19 +97,23 @@ describe('reading RFQs, as the buyer and as an invited supplier', () => {
     [
       'the platform administrator, beside a supplier role of an invitee',
       () => actor(invitees[0]!, ['SYSTEM_ADMIN', 'SUPPLIER']),
+      404,
     ],
-  ])('%s: 403 on every RFQ route, before anything is read', async (_label, token) => {
-    const as = client(h.api, token());
-    for (const response of [
-      await as.rfq(rfq.id),
-      await as.rfqs('?side=BUYER'),
-      await as.rfqs('?side=SUPPLIER'),
-      await as.closeRfq(rfq.id),
-      await as.cancelRfq(rfq.id, 1),
-    ]) {
-      expect(response.status).toBe(403);
-    }
-  });
+  ])(
+    '%s: excluded on every RFQ route, cancellation checks ownership first',
+    async (_label, token, cancelStatus = 403) => {
+      const as = client(h.api, token());
+      for (const response of [
+        await as.rfq(rfq.id),
+        await as.rfqs('?side=BUYER'),
+        await as.rfqs('?side=SUPPLIER'),
+        await as.closeRfq(rfq.id),
+      ]) {
+        expect(response.status).toBe(403);
+      }
+      expect((await as.cancelRfq(rfq.id, 1)).status).toBe(cancelStatus);
+    },
+  );
 
   it('a service token, even one signed for the buyer: 403 on every RFQ route', async () => {
     const token = await internalToken('economic-service', buyerOrg);
@@ -122,6 +126,11 @@ describe('reading RFQs, as the buyer and as an invited supplier', () => {
         .set('x-internal-token', token)
         .set('idempotency-key', key())
         .send({}),
+      await http()
+        .post(`/v1/rfqs/${rfq.id}/cancel`)
+        .set('x-internal-token', token)
+        .set('idempotency-key', key())
+        .send({ expectedVersion: 1, reasonCode: 'BUYER_REQUEST' }),
     ]) {
       expect(response.status).toBe(403);
     }

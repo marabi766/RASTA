@@ -366,13 +366,25 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         if (status === '400' && !query && !body && !idempotent) continue;
         // 409 and 422 are a command's: a read has no state to move and no rule to refuse.
         if ((status === '409' || status === '422') && !idempotent) continue;
+        const cancellation = key === 'POST /v1/rfqs/{id}/cancel';
+        if (cancellation && status === '503') {
+          operation.responses[status] = {
+            description:
+              'Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No cancellation or replay.',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
+          };
+          continue;
+        }
         // 503 and 504 are a command's that asks another service first.
         if ((status === '503' || status === '504') && !UPSTREAM_COMMANDS.has(key)) continue;
         // 422 is a business rule's: a command with no closed refusal reason has none to answer
         // (recording a setting: its bounds are 400, a stale version 409).
         if (status === '422' && !REFUSAL_AREA_OF[key] && key !== OPEN_ENDPOINT) continue;
         operation.responses[status] ??= {
-          description,
+          description:
+            cancellation && status === '403'
+              ? 'Issuer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).'
+              : description,
           ...(status === '409' && idempotent
             ? { headers: { 'Retry-After': RETRY_AFTER_HEADER } }
             : {}),

@@ -2782,7 +2782,7 @@
     },
     "/v1/rfqs/{id}/cancel": {
       "post": {
-        "description": "Any status but AWARDED → CANCELLED (ADR-070 § 3): an AWARDED or CANCELLED RFQ is 422 RFQ_NOT_CANCELLABLE; `expectedVersion` that is not the current version is 409 OPTIMISTIC_LOCK_FAILED. The aggregation stays RFQ_ISSUED (Q-121 (4)): its requesters register new demands. RFQ_CANCELLED carries the code, never the reason. The buyer’s own RFQ only, by a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in its organization: another role of the buyer is 403 INSUFFICIENT_ROLE; an invited supplier, any third organization and an id that does not exist are the same 404 (S-03). AUDITOR, the platform administrator and a service token are refused (403) before anything is read. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
+        "description": "Any status but AWARDED → CANCELLED (ADR-070 § 3): an AWARDED or CANCELLED RFQ is 422 RFQ_NOT_CANCELLABLE; `expectedVersion` that is not the current version is 409 OPTIMISTIC_LOCK_FAILED. The aggregation stays RFQ_ISSUED (Q-121 (4)): its requesters register new demands. RFQ_CANCELLED carries the code, never the reason. Cancellation and replay check ownership first (404), then token and live issuer roles. SUPPLIER or membership in any bidder organization is forbidden (403). Identity unavailable returns 503. RFQ_CANCELLATION_DENIED audits access denials without bid data. Requires PROCUREMENT_RFQ_ISSUER_ROLES in the buyer organization. AUDITOR, SYSTEM_ADMIN and service tokens are excluded. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
         "operationId": "RfqController_cancel_v1",
         "parameters": [
           {
@@ -2981,7 +2981,7 @@
             }
           },
           "403": {
-            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "description": "Issuer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3078,6 +3078,16 @@
           },
           "500": {
             "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No cancellation or replay.",
             "content": {
               "application/json": {
                 "schema": {
