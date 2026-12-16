@@ -462,6 +462,69 @@ it('fails closed on inconsistent criteria or missing lifecycle timestamps', asyn
   }
 });
 
+describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ detail lifecycle', (side) => {
+  const reader =
+    side === 'BUYER'
+      ? session
+      : { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
+  const organizationId = side === 'BUYER' ? 'ORG-A' : 'ORG-B';
+  const deadline = rfq.quotationClosingAt;
+  const early = '2026-12-20T11:29:59.999+03:30';
+  const late = '2026-12-20T08:01:00.000Z';
+
+  function readDetail(fields: {
+    status: string;
+    issuedAt?: string;
+    closedAt?: string | null;
+    cancelledAt?: string | null;
+  }): ReturnType<typeof fetchRfq> {
+    reply({ ...rfq, organizationId, ...fields });
+    return fetchRfq(reader, rfq.id, side);
+  }
+
+  it.each([
+    { status: 'PUBLISHED', issuedAt: deadline },
+    { status: 'PUBLISHED', issuedAt: late },
+    { status: 'PUBLISHED', closedAt: deadline },
+    { status: 'PUBLISHED', cancelledAt: early },
+    { status: 'CANCELLED', cancelledAt: null },
+    { status: 'CANCELLED', closedAt: deadline, cancelledAt: null },
+    { status: 'CANCELLED', cancelledAt: '2026-12-16T07:59:59.999Z' },
+    { status: 'CANCELLED', closedAt: early, cancelledAt: late },
+    { status: 'CANCELLED', closedAt: late, cancelledAt: deadline },
+    { status: 'CANCELLED', closedAt: '2026-12-20T08:00:00.0001Z', cancelledAt: deadline },
+  ])('rejects inconsistent timestamps %j', async (fields) => {
+    expect(await readDetail(fields)).toMatchObject({ kind: 'MALFORMED' });
+  });
+
+  it.each(['CLOSED', 'EVALUATING', 'EVALUATED', 'AWARDED'])(
+    'requires closure at or after the deadline and no cancellation for %s',
+    async (status) => {
+      for (const closedAt of [null, early]) {
+        expect((await readDetail({ status, closedAt })).kind).toBe('MALFORMED');
+      }
+      expect((await readDetail({ status, closedAt: deadline, cancelledAt: late })).kind).toBe(
+        'MALFORMED',
+      );
+      expect((await readDetail({ status, closedAt: deadline })).kind).toBe('OK');
+    },
+  );
+
+  it.each([
+    { closedAt: null, cancelledAt: rfq.issuedAt },
+    { closedAt: null, cancelledAt: early },
+    { closedAt: null, cancelledAt: late },
+    { closedAt: deadline, cancelledAt: late },
+    { closedAt: '2026-12-20T11:30:00+03:30', cancelledAt: deadline },
+    { closedAt: late, cancelledAt: late },
+  ])('accepts cancellation %j', async (timestamps) => {
+    const fields = { status: 'CANCELLED', ...timestamps };
+    const result = await readDetail(fields);
+    expect(result).toMatchObject({ kind: 'OK', data: fields });
+    expect(result).not.toHaveProperty('data.quotations');
+  });
+});
+
 it('never sends a discovery request without an acting organization', async () => {
   const empty = { ...session, organizationId: null, accessToken: actingAccessToken(null) };
   const request = reply({});

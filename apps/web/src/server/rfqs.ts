@@ -72,7 +72,37 @@ export const rfqDetailSchema = summary.extend({
     .refine((rows) => new Set(rows.map((row) => row.code)).size === rows.length)
     .refine((rows) => rows.reduce((sum, row) => sum + row.weightBp, 0) === TOTAL_WEIGHT_BP),
 });
-const detail = rfqDetailSchema.transform(project);
+
+// utcInstant accepts offsets and fractions finer than Date.parse's milliseconds.
+function isBefore(left: string, right: string): boolean {
+  const difference = Date.parse(left) - Date.parse(right);
+  if (difference !== 0) return difference < 0;
+  const a = /\.(\d+)/.exec(left)?.[1] ?? '';
+  const b = /\.(\d+)/.exec(right)?.[1] ?? '';
+  const precision = Math.max(a.length, b.length);
+  return a.padEnd(precision, '0') < b.padEnd(precision, '0');
+}
+
+function validLifecycle(row: z.infer<typeof rfqDetailSchema>): boolean {
+  const { status, issuedAt, quotationClosingAt, closedAt, cancelledAt } = row;
+  if (!isBefore(issuedAt, quotationClosingAt)) return false;
+  if (closedAt !== null && isBefore(closedAt, quotationClosingAt)) return false;
+
+  // ADR-070 §3 permits cancellation both before and after the close transition.
+  switch (status) {
+    case 'PUBLISHED':
+      return closedAt === null && cancelledAt === null;
+    case 'CANCELLED':
+      return cancelledAt !== null && !isBefore(cancelledAt, closedAt ?? issuedAt);
+    case 'CLOSED':
+    case 'EVALUATING':
+    case 'EVALUATED':
+    case 'AWARDED':
+      return closedAt !== null && cancelledAt === null;
+  }
+}
+
+const detail = rfqDetailSchema.refine(validLifecycle).transform(project);
 export type RfqDetail = z.infer<typeof detail>;
 
 const page = z.object({ items: z.array(item), nextCursor: discoveryCursorSchema.nullable() });
