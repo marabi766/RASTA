@@ -11,8 +11,10 @@ import { AggregationWindowSweeper } from '../src/demand/aggregation-window.sweep
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { RfqCloseSweeper } from '../src/rfq/rfq-close.sweeper';
+import type { SupplierStandingSource } from '../src/rfq/supplier-standing.client';
 import { useProcurementBodyParser } from '../src/shared/body-parser';
 import { DatabaseClock } from '../src/shared/clock';
+import { SUPPLIER_STANDING } from '../src/tokens';
 
 const now = new Date('2026-12-20T08:00:00Z');
 const buyer = 'ORG-A';
@@ -207,6 +209,19 @@ async function start(): Promise<void> {
   const builder = Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(PrismaService)
     .useValue(storage(database))
+    .overrideProvider(SUPPLIER_STANDING)
+    .useValue({
+      async fetchStanding(organizationId: string) {
+        if (organizationId !== 'ORG-B') throw new Error('Unexpected supplier standing lookup');
+        return {
+          organizationId,
+          contractingApprovedAt: null,
+          goodsSupplyApprovedAt: now.toISOString(),
+          suspensions: [],
+          asOf: now.toISOString(),
+        };
+      },
+    } satisfies SupplierStandingSource)
     .overrideProvider(DatabaseClock)
     .useValue({ now: () => now });
   for (const provider of [

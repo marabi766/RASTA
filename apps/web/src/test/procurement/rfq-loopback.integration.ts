@@ -11,6 +11,7 @@ import { SignJWT } from 'jose';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { credentialFetch } from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
+import type * as ServerEnv from '@/server/env';
 import { callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { LOGIN_ATTEMPT_COOKIE } from '@/server/login-attempt';
@@ -26,7 +27,7 @@ import RfqPage from '@/app/procurement/discovery/[id]/page';
 let mockSessionCookie: string | undefined;
 // This suite exercises the authenticated RFQ journey in an enabled deployment.
 jest.mock('@/server/env', () => {
-  const env = jest.requireActual<typeof import('@/server/env')>('@/server/env');
+  const env = jest.requireActual<typeof ServerEnv>('@/server/env');
   return {
     ...env,
     webServerEnv: () => ({
@@ -93,8 +94,18 @@ let child: ChildProcess;
 let baseUrl: string;
 let accessToken: string;
 const subject = 'USR-APITEST-12345678';
-const secrets =
-  /۹۸۷[,٬]?۶۵۴[,٬]?۳۲۱|sealed-marker|answer-marker|987[,٬]?654[,٬]?321|unitPriceMinor|ciphertext/i;
+// Both synthetic prices contain 987654321. Also reject disclosure of the line totals
+// for the fixture's three units, even if a projection drops the unit price.
+const prices = /۹۸۷[,٬]?۶۵۴[,٬]?۳۲۱|987[,٬]?654[,٬]?321/;
+const totals = /(?:۲|۱۴)[,٬]?۹۶۲[,٬]?۹۶۲[,٬]?۹۶۳|(?:2|14)[,٬]?962[,٬]?962[,٬]?963/;
+const secrets = new RegExp(
+  [
+    prices.source,
+    totals.source,
+    'sealed-marker|answer-marker|note-marker|unitPriceMinor|ciphertext',
+  ].join('|'),
+  'i',
+);
 const sealed = new RegExp(secrets.source + '|quotations', 'i');
 const buyerOnly = /ORG-PRIVATE|invitedSupplierOrganizationIds|"cancelReason"/;
 type Observation = {
@@ -174,13 +185,18 @@ afterAll(async () => {
   expect(await exit).toEqual([0, null]);
   await Promise.all(drained);
   for (const hop of ['gateway', 'procurement']) {
-    const statuses = observed.filter((entry) => entry.hop === hop).map((entry) => entry.status);
+    const responses = observed.filter((entry) => entry.hop === hop);
+    const statuses = responses.map((entry) => entry.status);
     expect(statuses).toEqual(expect.arrayContaining([200, 403, 404, 409, 422]));
+    const submissions = responses.filter(({ url }) => url.endsWith('/quotations/mine'));
+    expect(submissions.map(({ status }) => status)).toEqual(
+      expect.arrayContaining([400, 403, 404, 409, 422]),
+    );
     if (hop === 'gateway') expect(statuses).toContain(401);
   }
   for (const { body, status, url, headers, buyerRequest } of observed) {
     expect(typeof body).toBe('string');
-    // Error envelopes include the public /quotations/mine/withdraw route as "path".
+    // Error envelopes include the public quotation route as "path".
     // Check marker values everywhere and reject the collection key even on that route.
     expectNotDisclosed(body, status >= 400 ? [secrets, /"quotations"\s*:/i] : [sealed]);
     if (!buyerRequest) expectNotDisclosed(body, [buyerOnly]);
@@ -374,36 +390,73 @@ it('refuses missing and invalid credentials, foreign membership and the wrong ro
   await read('ORG-D', '?side=SUPPLIER&limit=20', 403);
 });
 
-it.each(['RFQ-1', 'RFQ-2', 'RFQ-3'])(
-  'applies invitation before deadline and revision checks for %s',
-  async (id) => {
-    const idempotencyKey = randomUUID();
-    const withdraw = (org: string) =>
-      callGatewayWrite({
-        baseUrl,
-        credential: tenantCredential(member(org)),
-        method: 'POST',
-        path: '/v1/rfqs/' + id + '/quotations/mine/withdraw',
-        body: { expectedRevision: 2 },
-        idempotencyKey,
-      });
-    async function expectRefusal(org: string, expected: object): Promise<void> {
-      const error: unknown = await withdraw(org).catch((reason: unknown) => reason);
-      if (!(error instanceof GatewayRequestError)) throw new Error('Expected gateway refusal');
-      expect(error).toMatchObject(expected);
-      expectNotDisclosed(JSON.stringify(error.problem), [
-        sealed,
-        buyerOnly,
-        /product-marker|AGG-1|کیفیت کالا/,
-      ]);
-    }
-    await expectRefusal('ORG-D', { status: 403 });
-    await expectRefusal('ORG-C', { status: 404 });
-    const failure =
-      id === 'RFQ-1'
-        ? { status: 409, problem: { code: 'OPTIMISTIC_LOCK_FAILED' } }
-        : { status: 422, problem: { details: [{ code: 'QUOTATION_WINDOW_CLOSED' }] } };
-    await expectRefusal('ORG-B', failure);
-    await expectRefusal('ORG-B', failure);
+const content = {
+  unitPriceMinor: '987654321',
+  answers: [{ criterionCode: 'QUALITY', answer: 'answer-marker' }],
+  note: 'note-marker',
+};
+
+async function expectRefusal(request: Promise<unknown>, expected: object): Promise<void> {
+  const error: unknown = await request.catch((reason: unknown) => reason);
+  if (!(error instanceof GatewayRequestError)) throw new Error('Expected gateway refusal');
+  expectNotDisclosed(error.message, [secrets, buyerOnly]);
+  expectNotDisclosed(JSON.stringify(error.problem), [
+    sealed,
+    buyerOnly,
+    /product-marker|AGG-1|کیفیت کالا/,
+  ]);
+  expect(error).toMatchObject(expected);
+}
+
+describe.each(['PUT', 'POST'] as const)('quotation %s', (method) => {
+  it.each(['RFQ-1', 'RFQ-2', 'RFQ-3'])(
+    'applies invitation before deadline and revision checks for %s',
+    async (id) => {
+      const idempotencyKey = randomUUID();
+      const submit = (org: string) =>
+        callGatewayWrite({
+          baseUrl,
+          credential: tenantCredential(member(org)),
+          method,
+          path: '/v1/rfqs/' + id + '/quotations/mine' + (method === 'POST' ? '/withdraw' : ''),
+          body: method === 'PUT' ? { expectedRevision: 2, content } : { expectedRevision: 2 },
+          idempotencyKey,
+        });
+      await expectRefusal(submit('ORG-A'), { status: 403 });
+      await expectRefusal(submit('ORG-D'), { status: 403 });
+      await expectRefusal(submit('ORG-C'), { status: 404 });
+      const failure =
+        id === 'RFQ-1'
+          ? { status: 409, problem: { code: 'OPTIMISTIC_LOCK_FAILED' } }
+          : { status: 422, problem: { details: [{ code: 'QUOTATION_WINDOW_CLOSED' }] } };
+      await expectRefusal(submit('ORG-B'), failure);
+      await expectRefusal(submit('ORG-B'), failure);
+    },
+  );
+});
+
+it.each([
+  {
+    reason: 'invalid revision',
+    body: { expectedRevision: 0, content },
+    expected: { status: 400, problem: { code: 'VALIDATION_FAILED' } },
   },
-);
+  {
+    reason: 'total beyond signed bigint',
+    body: { content: { ...content, unitPriceMinor: '4987654321000000000' } },
+    expected: { status: 422, problem: { details: [{ code: 'QUOTATION_AMOUNT_OUT_OF_RANGE' }] } },
+  },
+])('keeps quotation content private on refusal for $reason', async ({ body, expected }) => {
+  const submit = (org: string) =>
+    callGatewayWrite({
+      baseUrl,
+      credential: tenantCredential(member(org)),
+      method: 'PUT',
+      path: '/v1/rfqs/RFQ-1/quotations/mine',
+      body,
+      idempotencyKey: randomUUID(),
+    });
+  // A domain error about quantity would give an uninvited caller a way to probe the RFQ.
+  if (expected.status === 422) await expectRefusal(submit('ORG-C'), { status: 404 });
+  await expectRefusal(submit('ORG-B'), expected);
+});
