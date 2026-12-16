@@ -12,8 +12,11 @@ checks run in a child process.
 
 ## Profile coverage
 
-The loopback supplies both procurement and RFQ capabilities on the server environment
-fixture. The web discovery route tests also exercise an aggregation-only profile.
+Each loopback child receives an explicit synthetic `RASTA_PROVINCE_PROFILE`.
+The web loader gets the same JSON. Both fixtures set `capabilities.procurement`
+to true and vary `capabilities.rfq`. Only the pre-profile web loader needs the
+capability fixture fallback. Gateway enforcement always runs from the local build.
+The web discovery route tests also exercise an aggregation-only profile.
 Bare discovery then opens the organization's windows for demand readers. Explicit buyer and supplier
 views and direct RFQ detail requests return 404 before any gateway call. An issued
 window keeps its status while its RFQ identifier and link stay hidden on the list,
@@ -27,21 +30,20 @@ old tab and cursor. The service still checks object access and invitations.
 The web tier uses the configured demand roles and the service defaults for issuer
 and supplier roles. Check those defaults before using custom service grants.
 
-**Integration blocker.** This branch lacks the coordinator's profile changes
-(`4065b44`, `4c393b7`). The provisional `server/rfq-capability.ts` binding expects
-validated server capabilities for both `procurement` and `rfq`. Without that binding
-both windows and RFQ remain disabled. Verify the coordinator's actual export and exercise both
-profiles without the environment fixture before accepting the combined build.
+**Integration blocker.** The isolated base has no `loadProvinceProfile` or
+`RASTA_PROVINCE_PROFILE` reference. Objects `4065b44`, `4c393b7` and `f5e9f98`
+are unavailable locally. The JSON shape remains provisional. Verify both inputs
+against the pinned loader, rebuild the combined gateway and repeat both journeys.
 
 ## Running locally
 
 Run in Bash from the repository root with installed workspace dependencies.
-Rebuild the gateway after changing its sources. Generation requires no database.
+Use the installed generated procurement client. Rebuild the gateway after changing its sources.
 
 ```bash
-pnpm --filter @rasta/sealing --filter '@rasta/api-gateway...' --workspace-concurrency=2 run build
-(cd services/procurement-service && pnpm db:generate)
-(cd apps/web && timeout --kill-after=20s 12m pnpm exec jest --runInBand --runTestsByPath src/test/procurement/rfq-loopback.integration.ts --testRegex='rfq-loopback\.integration\.ts$')
+export COREPACK_ENABLE_NETWORK=0 npm_config_offline=true
+timeout --kill-after=20s 12m pnpm --filter @rasta/sealing --filter '@rasta/api-gateway...' --workspace-concurrency=2 run build
+(cd apps/web && timeout --kill-after=20s 12m pnpm exec jest --runInBand --runTestsByPath src/test/procurement/rfq-loopback.integration.ts --testRegex='rfq-loopback\.integration\.ts$' --verbose)
 ```
 
 The test intercepts the supported selectors below the Prisma tenant extension.
@@ -60,7 +62,65 @@ line totals, answers, notes and ciphertext markers. Both services must emit logs
 The quotation routes contain `quotations`, so errors may echo the route but never a quotations field.
 Observations stay in memory. No request headers are copied into the observations.
 
-## Submission refusal evidence
+## Blocking finding on the local gateway
+
+Evidence: executed. With RFQ disabled, all nine authenticated requests reached
+procurement. The expected result is nine gateway 403 responses and zero arrivals.
+The three lists and the buyer and invited supplier details returned 200. Another
+buyer and the uninvited supplier received 404 for detail. The invited supplier's
+stale PUT and withdrawal POST returned 409. The disabled page checks passed.
+This result applies only to the local gateway. Acceptance remains blocked.
+
+Adversarial diff review against `8df329f` checked that the disabled page requests
+cannot silently reach the gateway. The test requires exactly nine gateway responses
+from the direct probes. A separate counter at procurement entry includes requests
+even if they abort or return 403. Enabled requests exercise that same counter.
+The child closes both servers and drains observations before disconnecting.
+Only refusal paths exercise writes. No change to production permissions or money handling.
+
+## Profile test evidence
+
+Tested `7c090dcb015e201528fb88bb68163fbe49f305e9`, tree
+`87863aa915f60271d830603e7a165ced7697cdf5`, against clean base
+`8df329f1f85c49a9ba409edea116d6f0fd048c66`. The two files in `files` below
+changed by +157/−43 and +13/−2 respectively. No untracked files. This record
+follows separately. On 2026-12-16 UTC, 18 focused suites passed (380 tests).
+The loopback added 15 passes and 9 failures plus the zero-arrival assertion
+failure in teardown. No skips or timeouts. Coverage unmeasured. Only terminal
+summaries retained. Earlier runs of the same suite are excluded from totals.
+
+| Check                       | Start–end UTC     | Exit | Result                                   |
+| --------------------------- | ----------------- | ---- | ---------------------------------------- |
+| Local gateway build         | 05:56:51–05:57:08 | 0    | 8 packages                               |
+| Procurement checks          | 05:57:50–05:57:59 | 0    | 99/99                                    |
+| Web checks                  | 05:58:11–05:58:18 | 0    | 164/164                                  |
+| Gateway typecheck           | 06:01:46–06:01:58 | 0    | Clean                                    |
+| Contracts                   | 06:02:27–06:02:33 | 0    | 21/21                                    |
+| Gateway proxy               | 06:02:34–06:02:44 | 0    | 12/12                                    |
+| Initial format and lint     | 06:03:04–06:03:18 | 1    | Web 36:32 consistent-type-imports, fixed |
+| State machines and sweepers | 06:03:10–06:03:16 | 0    | 84/84                                    |
+| Final loopback              | 06:04:46–06:04:56 | 1    | 15/24, 9 upstream arrivals               |
+| Final format and lint       | 06:04:51–06:05:04 | 0    | Both test files                          |
+| Web typecheck               | 06:05:55–06:06:06 | 0    | Clean                                    |
+| Procurement typecheck       | 06:05:56–06:06:13 | 0    | Clean                                    |
+
+Build and loopback commands appear above. The final output filter used Bash
+`pipefail` to preserve Jest failures. Additional commands use the `bounded`,
+`focused_jest` and `files` definitions under Earlier local evidence.
+
+```bash
+(cd services/procurement-service && focused_jest src/access/access.spec.ts src/quotation/quotation.spec.ts src/rfq/early-rejection.spec.ts src/prisma/tenant-scope.spec.ts src/shared/{idempotency,refusal,body-parser}.spec.ts)
+(cd apps/web && focused_jest src/app/procurement/discovery/{discovery,routes}.spec.tsx src/server/{rfqs,gateway}.spec.ts)
+(cd packages/contracts && focused_jest src/events/procurement-{quotation,rfq}.spec.ts)
+(cd services/api-gateway && focused_jest src/proxy/proxy.service.spec.ts)
+(cd services/procurement-service && focused_jest src/demand/{aggregation-window.sweeper,demand.state-machine}.spec.ts src/rfq/{rfq-close.sweeper,rfq.state-machine}.spec.ts)
+bounded pnpm exec prettier --check "${files[@]}" && bounded pnpm exec eslint "${files[@]}" --max-warnings=0
+(cd services/api-gateway && bounded pnpm run typecheck)
+(cd apps/web && bounded pnpm run typecheck)
+(cd services/procurement-service && bounded pnpm run typecheck)
+```
+
+## Earlier submission refusal evidence
 
 Tested `c0e29ec91b4f01ab59bc969db9943f82602e5c4a`, tree
 `928795f1ee056fbcd8e14c3196554a562de56f0f`, against clean local base
@@ -231,6 +291,6 @@ journey check and required CI gates remain pending. No production behavior chang
 | 17   | No      | No changes to length validation.                                                  |
 | 18   | Yes     | A decimal string price within bigint overflows on three units and returns 422.    |
 | 19   | No      | Existing Persian pages rendered without new copy.                                 |
-| 20   | Yes     | Child disconnect closes both servers and the test checks clean exit.              |
+| 20   | Yes     | Both servers close and IPC drains before the test checks clean exit.              |
 | 21   | Yes     | Fresh ports, keys and in-memory records per run.                                  |
 | 22   | No      | Test-only addition without a production fix.                                      |
