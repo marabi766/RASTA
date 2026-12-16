@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { runWithContext, type RequestContext } from '@rasta/nest-common';
+import { InternalTokenService, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { OrderController } from './order.controller';
 import {
   IdempotencyStore,
@@ -7,7 +7,8 @@ import {
   targeted,
   type RecordResponse,
 } from '../shared/idempotency';
-import type { OrderService } from './order.service';
+import { OrderSupplierStanding } from './order-supplier-standing';
+import { OrderService } from './order.service';
 import type { OrderSagaClient } from '../temporal/saga.client';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { MarketplaceEnv } from '../config/env';
@@ -363,5 +364,192 @@ describe('targeted — the request identity of a command on one order', () => {
   it('with no body, is exactly `{ id }`, the shape confirm always hashed', () => {
     // The store hashes it together with the caller since #253.
     expect(hashRequestBody(targeted(OWN_ORDER))).toBe(hashRequestBody({ id: OWN_ORDER }));
+  });
+});
+
+describe('POST /orders — supplier standing at placement', () => {
+  const seller = 'ORG_SELLER';
+  const instant = '2026-01-01T00:00:00.000Z';
+  const approved = {
+    organizationId: seller,
+    contractingApprovedAt: null,
+    goodsSupplyApprovedAt: instant,
+    suspensions: [],
+    asOf: instant,
+  };
+  const suspension = { suspensionId: 'SUS_1', suspendedAt: instant, reinstatedAt: null };
+  const suspended = { ...approved, suspensions: [suspension] };
+  const rendered = { lines: [{ offerId: 'OFR_1', offerVersion: 1, quantity: 2 }] };
+
+  function placement() {
+    const table = inMemoryKeyTable();
+    const env = {
+      MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
+      MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
+      SUPPLIER_SERVICE_URL: 'http://supplier.invalid/',
+      MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS: 100,
+    } as MarketplaceEnv;
+    const tokens = new InternalTokenService(randomBytes(48).toString('hex'), 'rasta-internal', 300);
+    const standing = new OrderSupplierStanding(env, tokens);
+    const row = {
+      id: OWN_ORDER,
+      organizationId: BUYER_ORG,
+      supplierOrganizationId: seller,
+      status: 'PENDING',
+      totalAmountMinor: 400n,
+      currency: 'IRR',
+      createdAt: new Date(instant),
+      disputes: [],
+      lines: [],
+    };
+    const tx = {
+      ...table.tx,
+      product: { findMany: jest.fn().mockResolvedValue([]) },
+      order: { create: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
+    };
+    const prisma = {
+      transaction: (fn: (client: typeof tx) => Promise<unknown>) => fn(tx),
+    } as unknown as PrismaService;
+    const repository = {
+      lockOffers: jest.fn().mockResolvedValue([
+        {
+          id: 'OFR_1',
+          organization_id: seller,
+          product_id: 'PRD_1',
+          unit_price_minor: 200n,
+          currency: 'IRR',
+          available_quantity: 3,
+          minimum_quantity: 1,
+          version: 1,
+          status: 'PUBLISHED',
+          lead_time_days: 1,
+        },
+      ]),
+      consumeAvailability: jest.fn(),
+      findForParty: jest.fn().mockResolvedValue(row),
+    };
+    const events = { enqueue: jest.fn() };
+    const saga = { start: jest.fn() };
+    const orders = new OrderService(
+      prisma,
+      repository as never,
+      events as never,
+      env,
+      { withinVersion: () => Promise.reject(new Error('unexpected hierarchy question')) },
+      standing,
+    );
+    const controller = new OrderController(
+      orders,
+      saga as unknown as OrderSagaClient,
+      new IdempotencyStore(table.prisma, env),
+    );
+    const request = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const place = (org = BUYER_ORG, userId?: string) =>
+      as(org, () => controller.place(rendered, KEY), userId);
+    function expectNoEffects(): void {
+      expect(tx.order.create).not.toHaveBeenCalled();
+      expect(repository.consumeAvailability).not.toHaveBeenCalled();
+      expect(events.enqueue).not.toHaveBeenCalled();
+      expect(saga.start).not.toHaveBeenCalled();
+      expect(table.rows.size).toBe(0);
+    }
+    return { place, request, repository, events, saga, expectNoEffects };
+  }
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('refuses a suspension after rendering even when the offer version still matches', async () => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(Response.json(suspended));
+    await expect(h.place()).rejects.toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+      details: [expect.objectContaining({ code: 'SUPPLIER_NOT_ELIGIBLE' })],
+    });
+    expect(h.request.mock.calls[0]?.[0]).toBe(
+      'http://supplier.invalid/v1/suppliers/standing-snapshot/' + seller,
+    );
+    h.expectNoEffects();
+  });
+
+  it('requires goods approval even for an approved contractor', async () => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(
+      Response.json({
+        ...approved,
+        goodsSupplyApprovedAt: null,
+        contractingApprovedAt: instant,
+      }),
+    );
+    await expect(h.place()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    h.expectNoEffects();
+  });
+
+  it.each([
+    ['access denied', () => new Response(null, { status: 403 })],
+    ['outage', () => new Response(null, { status: 503 })],
+    ['invalid JSON', () => new Response('invalid')],
+    [
+      'missing approval field',
+      () => Response.json({ ...approved, goodsSupplyApprovedAt: undefined }),
+    ],
+    ['another seller', () => Response.json({ ...approved, organizationId: VICTIM_ORG })],
+    ['private fields', () => Response.json({ ...approved, reason: 'private' })],
+  ] as const)('leaves no effects on unresolved standing (%s)', async (_label, response) => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(response());
+    await expect(h.place()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    h.expectNoEffects();
+  });
+
+  it('bounds the read while the offer is locked', async () => {
+    const h = placement();
+    h.request.mockImplementationOnce(
+      (_url, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), {
+            once: true,
+          });
+        }),
+    );
+    await expect(h.place()).rejects.toMatchObject({ code: 'UPSTREAM_TIMEOUT' });
+    h.expectNoEffects();
+  });
+
+  it('keeps replay bound to the original user and current order visibility', async () => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    await h.place();
+    await expect(h.place(BUYER_ORG, 'USR_OTHER')).rejects.toMatchObject({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    h.repository.findForParty.mockResolvedValueOnce(null);
+    await expect(h.place()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(h.request).toHaveBeenCalledTimes(1);
+    expect(h.saga.start).toHaveBeenCalledTimes(1);
+    expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries an unresolved read, then replays the committed result despite a suspension', async () => {
+    const h = placement();
+    h.request
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(
+        Response.json({ ...approved, suspensions: [{ ...suspension, reinstatedAt: instant }] }),
+      )
+      .mockImplementation(async () => Response.json(suspended));
+    await expect(h.place()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    h.expectNoEffects();
+    const committed = await h.place();
+    expect(committed).toMatchObject({ id: OWN_ORDER, status: 'PENDING', totalAmountMinor: '400' });
+    await expect(h.place()).resolves.toEqual(committed);
+    expect(h.repository.findForParty).toHaveBeenCalledWith(OWN_ORDER);
+    expect(h.request).toHaveBeenCalledTimes(2);
+    // A different buyer's identical key is a fresh placement.
+    await expect(h.place(VICTIM_ORG)).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
+    expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+    expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER], [OWN_ORDER]]);
   });
 });

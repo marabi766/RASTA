@@ -39,6 +39,16 @@ export const marketplaceEnvSchema = baseEnvSchema
   .extend({
     CORS_ORIGINS: z.string().prefault(''),
 
+    /** Authoritative supplier standing for direct orders. */
+    SUPPLIER_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3108'),
+    // Placement holds offer locks during this call. Reserve half the transaction for local work.
+    MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .min(100)
+      .max(Math.floor(PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS / 2))
+      .prefault(2_000),
+
     /** Where the order saga sends its financial commands (ADR-040). */
     ECONOMIC_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3112'),
 

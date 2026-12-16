@@ -194,7 +194,9 @@ export function wire(
   const events = new EventPublisher(env);
   const idempotency = new IdempotencyStore(prisma, env);
   const repository = new OrderRepository(prisma);
-  const orders = new OrderService(prisma, repository, events, env, hierarchy);
+  const orders = new OrderService(prisma, repository, events, env, hierarchy, {
+    assertEligible: async () => undefined,
+  });
   const returns = new ReturnService(prisma, new ReturnRepository(prisma), events, env, goods);
   const catalogue = new CatalogueService(prisma, events);
 

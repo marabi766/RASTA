@@ -41,6 +41,7 @@ import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { EventPublisher } from './events/publisher';
 import { IdempotencyStore } from './shared/idempotency';
 import { OrderRepository } from './order/order.repository';
+import { OrderSupplierStanding } from './order/order-supplier-standing';
 import { OrderService } from './order/order.service';
 import { OrderController } from './order/order.controller';
 import { ReturnDispatchSourceService } from './returns/dispatch-source';
@@ -134,6 +135,7 @@ import { loadMarketplaceEnv, SERVICE_NAME, type MarketplaceEnv } from './config/
     EventPublisher,
     IdempotencyStore,
     OrderRepository,
+    OrderSupplierStanding,
     OrderService,
     ReturnRepository,
     ReturnService,

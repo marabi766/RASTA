@@ -312,3 +312,23 @@ it('refuses a shutdown deadline shorter than the starter database stop budget', 
       ]),
     );
 });
+
+describe('supplier standing while offer rows are locked', () => {
+  it('defaults to supplier-service with a two-second deadline', () => {
+    const env = loadMarketplaceEnv({ ...BASE });
+    expect(env.SUPPLIER_SERVICE_URL).toBe('http://localhost:3108');
+    expect(env.MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS).toBe(2_000);
+  });
+
+  it.each(['99', '2501', 'unbounded'])('rejects a deadline of %s at startup', (value) => {
+    expect(() =>
+      loadMarketplaceEnv({ ...BASE, MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS: value }),
+    ).toThrow(EnvValidationError);
+  });
+
+  it('rejects a malformed supplier URL', () => {
+    expect(() => loadMarketplaceEnv({ ...BASE, SUPPLIER_SERVICE_URL: 'supplier-service' })).toThrow(
+      EnvValidationError,
+    );
+  });
+});

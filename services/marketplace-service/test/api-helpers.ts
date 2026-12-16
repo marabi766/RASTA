@@ -9,6 +9,7 @@ import {
 import { mintTestInternalToken } from '@rasta/testing';
 import { createHash, randomBytes } from 'node:crypto';
 import { ulid } from 'ulid';
+import { OrderSupplierStanding } from '../src/order/order-supplier-standing';
 import { AppModule } from '../src/app.module';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { InMemoryEventPublisher, KafkaEventPublisher } from '../src/outbox/kafka.publisher';
@@ -253,6 +254,8 @@ export async function startApi(): Promise<ApiHarness> {
   const publisher = new InMemoryEventPublisher();
 
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+    .overrideProvider(OrderSupplierStanding)
+    .useValue({ assertEligible: async () => undefined })
     .overrideProvider(KafkaEventPublisher)
     .useValue(publisher)
     .overrideProvider(OutboxRelay)

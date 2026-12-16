@@ -24,6 +24,7 @@ import {
   OrganizationHierarchy,
   type HierarchyQuestion,
 } from '../organization/organization-hierarchy';
+import { OrderSupplierStanding } from './order-supplier-standing';
 import { ENV } from '../tokens';
 import { ECONOMIC_SERVICE, SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import { ORDER_HOLD_TRANSACTION_MS, ORDER_HOLD_WAIT_MS } from '../config/operation-budgets';
@@ -137,6 +138,8 @@ export class OrderService {
     private readonly events: EventPublisher,
     @Inject(ENV) private readonly env: MarketplaceEnv,
     @Inject(OrganizationHierarchy) private readonly hierarchy: HierarchyQuestion,
+    @Inject(OrderSupplierStanding)
+    private readonly standing: Pick<OrderSupplierStanding, 'assertEligible'>,
   ) {}
 
   // =========================================================================
@@ -203,6 +206,10 @@ export class OrderService {
           // caller as an internal error; this reaches them as what it is.
           throw RastaError.businessRule('An organization cannot order from itself');
         }
+
+        // Only a fresh placement reaches here. The locked rows establish the
+        // single seller, whose standing may have changed since the page rendered.
+        await this.standing.assertEligible(priced.supplierOrganizationId);
 
         const orderId = newId(ID_PREFIX.order);
 

@@ -82,10 +82,17 @@ function harness(
     ),
   } as unknown as EventPublisher;
 
-  const service = new OrderService(prisma, repository, events, {} as MarketplaceEnv, {
-    // The saga steps under test ask no hierarchy question.
-    withinVersion: () => Promise.reject(new Error('not asked by the saga')),
-  });
+  const service = new OrderService(
+    prisma,
+    repository,
+    events,
+    {} as MarketplaceEnv,
+    {
+      // The saga steps under test ask no hierarchy question.
+      withinVersion: () => Promise.reject(new Error('not asked by the saga')),
+    },
+    { assertEligible: () => Promise.reject(new Error('unexpected standing read')) },
+  );
   const asSaga = <T>(fn: () => Promise<T>) =>
     runWithContext(
       createSystemContext({
