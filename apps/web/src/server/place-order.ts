@@ -21,6 +21,7 @@ import {
 } from '@/lib/place-order-fields';
 
 import type { WebSession } from './session';
+import { actingOrganizationId } from './session-organization';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
@@ -233,6 +234,7 @@ export async function placeOrder(
   submissionId: string,
   fetchImpl?: typeof fetch,
 ): Promise<PlaceOrderResult> {
+  const buyerOrganizationId = actingOrganizationId(session);
   const result = await writeThroughGateway(session, {
     path: '/v1/orders',
     body: request,
@@ -247,7 +249,7 @@ export async function placeOrder(
     const [submitted] = request.lines;
     const [line] = order.lines;
     if (
-      order.buyerOrganizationId !== session.organizationId ||
+      order.buyerOrganizationId !== buyerOrganizationId ||
       order.supplierOrganizationId === order.buyerOrganizationId ||
       request.lines.length !== 1 ||
       !submitted ||

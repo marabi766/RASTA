@@ -171,8 +171,8 @@ const RECEIPT = {
   createdAt: '2026-01-01T00:00:00.000Z',
 };
 
-function send(fetchImpl: jest.Mock) {
-  return placeOrder(SESSION, REQUEST, SUBMISSION, fetchImpl as unknown as typeof fetch);
+function send(fetchImpl: jest.Mock, session: WebSession = SESSION): ReturnType<typeof placeOrder> {
+  return placeOrder(session, REQUEST, SUBMISSION, fetchImpl as unknown as typeof fetch);
 }
 
 function problem(status: number, code: string, message: string, details?: unknown[]) {
@@ -201,22 +201,35 @@ describe('what reaches the gateway', () => {
     });
   });
 
-  it('confirms only the matching replay, retrying the original body and key after a foreign receipt', async () => {
+  it('retries the same body and key until the receipt matches the pinned buyer after refresh', async () => {
+    const refreshed = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG-OTHER', [], {
+        org_ids: ['ORG-DEH-0001', 'ORG-OTHER'],
+        org_roles: ['ORG-DEH-0001:ORGANIZATION_ADMIN', 'ORG-OTHER:ORGANIZATION_ADMIN'],
+      }),
+    };
     const fetchImpl = jest
       .fn<Promise<Response>, [string, RequestInit]>()
       .mockResolvedValueOnce(jsonResponse(201, { ...RECEIPT, buyerOrganizationId: 'ORG-OTHER' }))
       .mockResolvedValueOnce(jsonResponse(201, RECEIPT));
-    const first = await send(fetchImpl);
+    const first = await send(fetchImpl, refreshed);
     const firstHeaders = fetchImpl.mock.calls[0]?.[1].headers as Record<string, string>;
     expect(firstHeaders['x-correlation-id']).toEqual(expect.any(String));
     expect(first).toEqual({
       kind: 'UNKNOWN_OUTCOME',
       correlationId: firstHeaders['x-correlation-id'],
     });
-    expect(await send(fetchImpl)).toMatchObject({ kind: 'CREATED', data: { id: RECEIPT.id } });
+    expect(await send(fetchImpl, refreshed)).toMatchObject({
+      kind: 'CREATED',
+      data: { id: RECEIPT.id },
+    });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     for (const [, init] of fetchImpl.mock.calls) {
-      expect(init.headers).toMatchObject({ 'idempotency-key': SUBMISSION });
+      expect(init.headers).toMatchObject({
+        'x-organization-id': SESSION.organizationId,
+        'idempotency-key': SUBMISSION,
+      });
       expect(JSON.parse(String(init.body))).toEqual(REQUEST);
     }
   });
