@@ -439,44 +439,124 @@ describe('the standing reads check their caller in the service too, not only in 
     expect(await codeOf(() => asRole('ORG-SELLER', ['PLATFORM_ADMIN'], read))).toBe('FORBIDDEN');
   });
 
-  it('checks one active goods seller with no open suspension and returns only its decision', async () => {
+  describe('direct order eligibility', () => {
     const organizationId = 'ORG-SELLER';
-    const findFirst = jest
-      .fn()
-      .mockResolvedValueOnce({ organizationId })
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ organizationId: 'ORG-OTHER' })
-      .mockRejectedValueOnce(new Error('offline'));
-    const prisma = new FakePrisma();
-    const repository = new SupplierRepository({ client: { supplier: { findFirst } } } as never);
-    const service = new SupplierService(
-      prisma.asPrismaService(),
-      repository,
-      new FakeEvents(prisma).asEventPublisher(),
-      PARTS_ENV,
-    );
-    const read = () =>
-      asService('marketplace-service', () => service.orderEligibility(), organizationId);
-    expect(orderEligibilitySchema.parse(await read())).toEqual({ organizationId, eligible: true });
-    expect(findFirst).toHaveBeenCalledWith({
-      where: {
+    const registeredAt = new Date('2026-01-01T00:00:00Z');
+    const submittedAt = new Date('2026-01-02T00:00:00Z');
+    const suspendedAt = new Date('2026-01-03T00:00:00Z');
+    const now = new Date('2026-01-04T00:00:00Z');
+    const future = new Date('2026-01-04T00:00:00.001Z');
+    const approval = { submittedAt, decidedAt: now };
+    const seller = { organizationId, registeredAt, qualifications: [approval], suspensions: [] };
+
+    function harness() {
+      const findFirst = jest.fn().mockResolvedValue(seller);
+      const clock = jest.fn().mockResolvedValue([{ now }]);
+      const tx = { supplier: { findFirst }, $queryRawUnsafe: clock };
+      const transaction = jest.fn((read: (client: typeof tx) => Promise<boolean>) => read(tx));
+      const prisma = new FakePrisma();
+      const repository = new SupplierRepository({ client: { $transaction: transaction } } as never);
+      const service = new SupplierService(
+        prisma.asPrismaService(),
+        repository,
+        new FakeEvents(prisma).asEventPublisher(),
+        PARTS_ENV,
+      );
+      const read = () =>
+        asService('marketplace-service', () => service.orderEligibility(), organizationId);
+      return { read, findFirst, clock, transaction };
+    }
+
+    it('uses one database instant and only the signed active seller’s standing dates', async () => {
+      const { read, findFirst, clock, transaction } = harness();
+      expect(orderEligibilitySchema.parse(await read())).toEqual({
         organizationId,
-        status: 'ACTIVE',
-        qualifications: {
-          some: {
-            organizationId,
-            state: 'APPROVED',
-            capability: 'GOODS_SUPPLY',
-            decidedAt: { not: null },
+        eligible: true,
+      });
+      expect(transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
+      expect(clock).toHaveBeenCalledTimes(1);
+      expect(clock).toHaveBeenCalledWith('SELECT now() AS now');
+      expect(findFirst).toHaveBeenCalledWith({
+        where: { organizationId, status: 'ACTIVE' },
+        select: {
+          organizationId: true,
+          registeredAt: true,
+          qualifications: {
+            where: { organizationId, state: 'APPROVED', capability: 'GOODS_SUPPLY' },
+            select: { submittedAt: true, decidedAt: true },
+          },
+          suspensions: {
+            where: { organizationId },
+            orderBy: [{ suspendedAt: 'asc' }, { reinstatedAt: 'asc' }],
+            select: { suspendedAt: true, reinstatedAt: true },
           },
         },
-        suspensions: { none: { organizationId, reinstatedAt: null } },
-      },
-      select: { organizationId: true },
+      });
     });
-    await expect(read()).resolves.toEqual({ organizationId, eligible: false });
-    await expect(read()).resolves.toEqual({ organizationId, eligible: false });
-    await expect(read()).rejects.toThrow('offline');
+
+    it.each([
+      ['missing seller', null],
+      ['another tenant', { ...seller, organizationId: 'ORG-OTHER' }],
+      ['no approved goods qualification', { ...seller, qualifications: [] }],
+      ['duplicate approvals', { ...seller, qualifications: [approval, approval] }],
+      ['undated approval', { ...seller, qualifications: [{ submittedAt, decidedAt: null }] }],
+      ['future approval', { ...seller, qualifications: [{ submittedAt, decidedAt: future }] }],
+      [
+        'decision before submission',
+        { ...seller, qualifications: [{ submittedAt, decidedAt: registeredAt }] },
+      ],
+      ['submission before registration', { ...seller, registeredAt: suspendedAt }],
+      [
+        'open suspension despite active status',
+        { ...seller, suspensions: [{ suspendedAt, reinstatedAt: null }] },
+      ],
+      ['future reinstatement', { ...seller, suspensions: [{ suspendedAt, reinstatedAt: future }] }],
+      [
+        'future suspension',
+        { ...seller, suspensions: [{ suspendedAt: future, reinstatedAt: future }] },
+      ],
+      [
+        'reinstatement before suspension',
+        { ...seller, suspensions: [{ suspendedAt, reinstatedAt: submittedAt }] },
+      ],
+      [
+        'overlapping suspensions',
+        {
+          ...seller,
+          suspensions: [
+            { suspendedAt: submittedAt, reinstatedAt: now },
+            { suspendedAt, reinstatedAt: now },
+          ],
+        },
+      ],
+    ])('denies %s', async (_reason, row) => {
+      const { read, findFirst } = harness();
+      findFirst.mockResolvedValueOnce(row);
+      await expect(read()).resolves.toEqual({ organizationId, eligible: false });
+    });
+
+    it('accepts approval and reinstatement effective at the database instant', async () => {
+      const { read, findFirst } = harness();
+      findFirst.mockResolvedValueOnce({
+        ...seller,
+        suspensions: [
+          { suspendedAt: submittedAt, reinstatedAt: suspendedAt },
+          { suspendedAt, reinstatedAt: now },
+        ],
+      });
+      await expect(read()).resolves.toEqual({ organizationId, eligible: true });
+    });
+
+    it('propagates clock and seller read failures without guessing standing', async () => {
+      const { read, findFirst, clock } = harness();
+      clock.mockResolvedValueOnce([]);
+      await expect(read()).rejects.toThrow('SELECT now() did not return a timestamp');
+      expect(findFirst).not.toHaveBeenCalled();
+      findFirst.mockRejectedValueOnce(new Error('offline'));
+      await expect(read()).rejects.toThrow('offline');
+    });
   });
 
   it('projects only standing identifiers and instants and uses the last visible supplier as cursor', () => {

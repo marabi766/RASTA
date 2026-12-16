@@ -1188,12 +1188,17 @@ describe('POST /orders — supplier standing at placement', () => {
       expect(statuses).toEqual([403]);
       h.expectNoEffects();
 
-      h.repository.lockOffers.mockResolvedValueOnce([{ ...h.offer, organization_id: 'ORG-OTHER' }]);
-      await expect(h.place()).rejects.toMatchObject({
-        code: 'BUSINESS_RULE_VIOLATION',
-        details: [expect.objectContaining({ code: 'SUPPLIER_NOT_ELIGIBLE' })],
-      });
-      h.expectNoEffects();
+      const ineligible = ['ORG-OTHER', 'ORG-FUTURE-APPROVAL', 'ORG-FUTURE-LIFT', 'ORG-OPEN'];
+      for (const organizationId of ineligible) {
+        h.repository.lockOffers.mockResolvedValueOnce([
+          { ...h.offer, organization_id: organizationId },
+        ]);
+        await expect(h.place()).rejects.toMatchObject({
+          code: 'BUSINESS_RULE_VIOLATION',
+          details: [expect.objectContaining({ code: 'SUPPLIER_NOT_ELIGIBLE' })],
+        });
+        h.expectNoEffects();
+      }
 
       const committed = await h.place();
       expect(committed).toMatchObject({ id: OWN_ORDER, totalAmountMinor: '400' });
@@ -1202,7 +1207,7 @@ describe('POST /orders — supplier standing at placement', () => {
       h.repository.lockOffers.mockClear();
       await expect(h.place()).resolves.toEqual(committed);
       expect(h.repository.lockOffers).not.toHaveBeenCalled();
-      expect(statuses).toEqual([403, 200, 200]);
+      expect(statuses).toEqual([403, ...ineligible.map(() => 200), 200]);
       const line = expect.objectContaining({
         ...rendered.lines[0],
         unitPriceMinor: 200n,
