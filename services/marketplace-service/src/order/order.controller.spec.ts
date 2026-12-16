@@ -8,6 +8,7 @@ import {
   type RequestContext,
 } from '@rasta/nest-common';
 import { OrderController } from './order.controller';
+import { reminderBinding } from './order-replay';
 import { OrderRepository } from './order.repository';
 import {
   IdempotencyStore,
@@ -1036,7 +1037,52 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.assertSimulated).toHaveBeenCalledTimes(1);
   });
 
-  it('replays a pending cancellation after a late hold without disclosing its transaction', async () => {
+  it.each([
+    ['PENDING', null, 'TX_LATE'],
+    ['FUNDS_HELD', 'TX_HELD', null],
+  ] as const)(
+    'pins a zero-reminder cancellation from %s before replay',
+    async (status, tx, swap) => {
+      const h = waitingOrder('FUNDS_HELD');
+      Object.assign(h.row, {
+        status,
+        economicTransactionId: tx,
+        reminderCount: 0,
+        lastReminderAt: null,
+      });
+      const body = { reason: 'Ordered against the wrong asset by mistake.' };
+      const send = () => as(BUYER_ORG, () => h.controller.cancel(OWN_ORDER, body, KEY));
+      const first = await send();
+      expect(first).toMatchObject({
+        status: 'CANCELLING',
+        economicTransactionId: tx,
+        reminderCount: 0,
+      });
+      const receipt = h.receipt();
+      expect(receipt.claimToken).toMatch(/^result:v1:/);
+      await expect(send()).resolves.toStrictEqual(first);
+      // A hold in flight at cancellation can still be recorded before compensation.
+      Object.assign(h.row, { economicTransactionId: tx ?? 'TX_LATE' });
+      await expect(send()).resolves.toStrictEqual(first);
+      Object.assign(h.row, { status: 'CANCELLED', cancelledAt: new Date(instant) });
+      await expect(send()).resolves.toStrictEqual(first);
+
+      receipt.responseBody = { ...first, economicTransactionId: swap };
+      await expect(send()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      if (tx !== null) {
+        // Matching both the current row and the cached response cannot replace the locked ID.
+        Object.assign(h.row, { economicTransactionId: 'TX_OTHER' });
+        receipt.responseBody = { ...first, economicTransactionId: 'TX_OTHER' };
+        await expect(send()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      }
+      expect(h.repository.lockOrder).toHaveBeenCalledTimes(1);
+      expect(h.tx.order.update).toHaveBeenCalledTimes(1);
+      expect(h.repository.recordHistory).toHaveBeenCalledTimes(1);
+      expect(h.saga.signal).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects ambiguous legacy cancellations even with a valid reminder digest', async () => {
     const h = placement();
     const reason = 'Ordered against the wrong asset by mistake.';
     await as(BUYER_ORG, async () => {
@@ -1045,18 +1091,24 @@ describe('POST /orders — supplier standing at placement', () => {
         status: 'CANCELLING',
         cancellationReason: reason,
       } as never);
-      Object.assign(h.row, {
-        status: 'CANCELLED',
-        cancellationReason: reason,
-        economicTransactionId: 'TX_LATE',
-        cancelledAt: new Date(instant),
-      });
-      const replay = (reason: string) =>
-        h.orders.replayCommand(OWN_ORDER, 'cancel', { reason }, stored, BUYER_ORG);
-      await expect(replay(reason)).resolves.toStrictEqual(stored);
+      Object.assign(h.row, { status: 'CANCELLING', cancellationReason: reason });
+      const replay = (reason: string, receipt = stored, resultId?: string) =>
+        h.orders.replayCommand(OWN_ORDER, 'cancel', { reason }, receipt, BUYER_ORG, resultId);
       await expect(replay('Different cancellation reason')).rejects.toMatchObject({
         code: 'INTERNAL_ERROR',
       });
+      for (const binding of [undefined, reminderBinding(stored)]) {
+        Object.assign(h.row, { economicTransactionId: null });
+        await expect(replay(reason, stored, binding)).resolves.toStrictEqual(stored);
+        Object.assign(h.row, { economicTransactionId: 'TX_LATE' });
+        for (const economicTransactionId of [null, 'TX_LATE']) {
+          await expect(
+            replay(reason, { ...stored, economicTransactionId }, binding),
+          ).rejects.toMatchObject({
+            code: 'INTERNAL_ERROR',
+          });
+        }
+      }
     });
   });
 

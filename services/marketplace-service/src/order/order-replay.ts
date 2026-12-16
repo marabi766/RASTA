@@ -31,8 +31,26 @@ export function reminderBinding({
 // Dispute IDs and hex digests contain no dots. A bare ID is a legacy filing.
 const DISPUTE_SEPARATOR = '.';
 
-export function transitionResult(view: OrderView, disputeId?: string): string {
+export function cancellationResult(
+  origin: OrderStatus,
+  economicTransactionId: string | null,
+  reminders: string,
+): string {
+  if ((origin === 'PENDING') !== (economicTransactionId === null)) throw invalidReplay();
+  return hashCallerRequest({ origin, economicTransactionId, reminders });
+}
+
+export function transitionResult(
+  view: OrderView,
+  locked: { status: OrderStatus; economicTransactionId: string | null },
+  disputeId?: string,
+): string {
   const binding = reminderBinding(view);
+  // Refunds are pinned separately by the operator's dispute decision.
+  if (view.status === 'CANCELLING' && locked.status !== 'DISPUTED') {
+    if (view.economicTransactionId !== locked.economicTransactionId) throw invalidReplay();
+    return cancellationResult(locked.status, locked.economicTransactionId, binding);
+  }
   return disputeId === undefined ? binding : disputeId + DISPUTE_SEPARATOR + binding;
 }
 

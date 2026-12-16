@@ -39,6 +39,7 @@ import {
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
 import { z } from 'zod';
 import {
+  cancellationResult,
   filingResult,
   projectOrder,
   reminderBinding,
@@ -419,7 +420,7 @@ export class OrderService {
     resultId?: string,
   ): Promise<OrderView> {
     const row = await this.replayOrder(id, command, buyer);
-    const stage = await this.receiptStage(row, command, body, stored, resultId);
+    const stage = await this.receiptStage(row, command, body, resultId);
     return projectOrder(stored, toView({ ...row, status: stage.status }), stage);
   }
 
@@ -427,7 +428,6 @@ export class OrderService {
     row: OrderRow,
     command: Exclude<OrderCommand, 'place' | 'review'>,
     body: unknown,
-    stored: unknown,
     resultId?: string,
   ): Promise<ReceiptStage> {
     switch (command) {
@@ -463,19 +463,30 @@ export class OrderService {
           (row.status !== 'CANCELLING' && row.status !== 'CANCELLED')
         )
           throw invalidReplay();
+        // Reminders stop at cancellation. Only an in-flight hold can add a
+        // transaction afterwards, and PENDING can never have had reminders.
+        const reminders = reminderBinding({
+          id: row.id,
+          status: 'CANCELLING',
+          reminderCount: row.reminderCount,
+          lastReminderAt: row.lastReminderAt?.toISOString() ?? null,
+        });
         let origin = priorStage(row);
-        // A hold already in flight can be recorded after a PENDING cancellation.
-        if (
-          origin === 'FUNDS_HELD' &&
-          z.object({ economicTransactionId: z.null() }).safeParse(stored).success
-        )
-          origin = 'PENDING';
         if (!COMMAND_FROM.CANCEL.includes(origin)) throw invalidReplay();
+        const possibleLateHold = origin === 'FUNDS_HELD' && row.reminderCount === 0;
+        if (resultId === undefined || resultId === reminders) {
+          // Neither legacy format proves which side of a hold won the lock.
+          if (possibleLateHold) throw invalidReplay();
+        } else if (resultId !== cancellationResult(origin, row.economicTransactionId, reminders)) {
+          if (!possibleLateHold || resultId !== cancellationResult('PENDING', null, reminders))
+            throw invalidReplay();
+          origin = 'PENDING';
+        }
         return {
           status: 'CANCELLING',
           origin,
           cancellationReason: dto.data.reason,
-          reminderBinding: resultId,
+          reminderBinding: reminders,
         };
       }
       case 'raiseDispute': {
@@ -1811,7 +1822,7 @@ export class OrderService {
       )
         throw invalidReplay();
       // Complete the claim with the snapshot read under this transaction's order lock.
-      await handlers.record?.(tx, loaded, transitionResult(loaded, created?.disputeId));
+      await handlers.record?.(tx, loaded, transitionResult(loaded, order, created?.disputeId));
       target = destination;
       return loaded;
     });
