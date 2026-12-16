@@ -15,10 +15,12 @@ import { DEMAND_NOTICE_TEXT, type DemandNotice } from '@/lib/demand-commands';
 import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
 import { demandStatusLabel } from '@/lib/labels';
 import type { AggregationRecord, DemandRecord, ReadResult } from '@/server/demands';
+import type { WithdrawalFields } from '@/server/demand-withdrawal';
+import { WithdrawalForm } from './WithdrawalForm';
 
 /**
  * One demand (`/procurement/demands/[id]`): its status and what it carries, and
- * the aggregation window it joined, read-only.
+ * the aggregation window it joined, with withdrawal when the server permits it.
  *
  * Another organization's demand answers 404 from the service — and the read
  * module answers it so too for any record that does not name this session's
@@ -31,6 +33,7 @@ export interface DemandDetailScreenProps {
   readonly allowBuyerRfq?: boolean;
   /** Null when the window was not requested for the active organization. */
   readonly aggregation: ReadResult<AggregationRecord> | null;
+  readonly withdrawal?: WithdrawalFields | null;
   /** From a flash the server signed for this session and this demand only. */
   readonly notice?: DemandNotice;
 }
@@ -38,6 +41,7 @@ export interface DemandDetailScreenProps {
 export function DemandDetailScreen({
   result,
   aggregation,
+  withdrawal,
   allowBuyerRfq = false,
   notice,
   context,
@@ -99,6 +103,11 @@ export function DemandDetailScreen({
         context={context}
         embedded
       />
+      {withdrawal && (
+        <Section headingId="withdraw" title="پس گرفتن نیاز">
+          <WithdrawalForm key={withdrawal.baseline} {...withdrawal} />
+        </Section>
+      )}
     </div>
   );
 }

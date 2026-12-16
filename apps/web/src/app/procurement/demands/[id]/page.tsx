@@ -7,6 +7,7 @@ import { withContext } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { discoveryViews } from '@/server/rfq-navigation';
 import { fetchDemand, fetchDemandAggregation } from '@/server/demands';
+import { mintWithdrawal } from '@/server/demand-withdrawal';
 import { readFlash } from '@/server/flash';
 import { pageContext, pageParams } from '@/server/page-context';
 import { actingScope } from '@/server/session-organization';
@@ -30,7 +31,7 @@ export default async function DemandPage({
 }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<React.JSX.Element> {
   const { id } = await params;
   const session = await currentSession();
   if (!session) {
@@ -71,6 +72,11 @@ export default async function DemandPage({
           context={pageContext(session)}
           result={result}
           aggregation={aggregation}
+          withdrawal={
+            result.kind === 'OK' && aggregation?.kind === 'OK'
+              ? mintWithdrawal(session, result.data, aggregation.data)
+              : null
+          }
           allowBuyerRfq={views.includes('buyer')}
           notice={readFlash(
             session,

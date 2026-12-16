@@ -1,0 +1,287 @@
+/** @jest-environment node */
+import { redirect } from 'next/navigation';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { currentSession } from '@/server/current-session';
+import { demandReplayWindowSeconds } from '@/server/demand-replay';
+import { mintWithdrawal } from '@/server/demand-withdrawal';
+import type { AggregationRecord, DemandRecord } from '@/server/demands';
+import type { WebSession } from '@/server/session';
+import { actingAccessToken } from '@/test/session-token';
+
+import DemandPage from './page';
+import { submitDemandWithdrawal } from './withdraw-actions';
+
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+jest.mock('next/navigation', () => ({
+  redirect: jest.fn(() => {
+    throw new Error('redirect');
+  }),
+}));
+
+Object.assign(process.env, {
+  RASTA_PROVINCE_PROFILE: JSON.stringify({ capabilities: { procurement: true, rfq: false } }),
+  API_GATEWAY_URL: 'http://gateway.test:3000',
+  OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+  OIDC_CLIENT_ID: 'rasta-web',
+  WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+  WEB_SESSION_SECRET: 'synthetic-key-for-demand-withdrawal-tests',
+});
+
+const buyer: WebSession = {
+  subject: 'user-1',
+  username: 'buyer',
+  organizationId: 'ORG-BUYER',
+  accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER']),
+  accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
+  refreshToken: 'test-refresh',
+  csrfToken: 'csrf-token-for-this-session',
+  issuedAt: 1_900_000_000,
+};
+
+const now = Date.now();
+const demand: DemandRecord = {
+  id: 'DMD-TEST',
+  organizationId: 'ORG-BUYER',
+  productId: 'PRD_01J00000000000000000000000',
+  quantity: 12,
+  status: 'SUBMITTED',
+  aggregationId: 'AGG_1',
+  note: null,
+  submittedAt: new Date(now).toISOString(),
+  withdrawnAt: null,
+  withdrawReason: null,
+  version: 3,
+};
+const windowRecord: AggregationRecord = {
+  id: demand.aggregationId,
+  organizationId: demand.organizationId,
+  productId: demand.productId,
+  status: 'OPEN',
+  openedAt: new Date(now - 60000).toISOString(),
+  closesAt: new Date(now + 60000).toISOString(),
+  totalQuantity: 29,
+  demandCount: 2,
+  extensionCount: 0,
+  setting: { windowHours: 24, minQuantity: 100, shortfallPolicy: 'EXTEND', settingVersion: null },
+  closedAt: null,
+  cancelledAt: null,
+  cancelReason: null,
+  rfqId: null,
+  version: 1,
+};
+const reason = 'نیاز برطرف شده است';
+const withdrawn = {
+  ...demand,
+  status: 'WITHDRAWN',
+  withdrawReason: reason,
+  withdrawnAt: new Date(now).toISOString(),
+  version: demand.version + 1,
+};
+
+const originalFetch = global.fetch;
+const gateway = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>();
+beforeEach(() => {
+  jest.clearAllMocks();
+  gateway.mockReset();
+  global.fetch = gateway;
+  jest.mocked(currentSession).mockResolvedValue(buyer);
+});
+afterEach(() => {
+  global.fetch = originalFetch;
+});
+
+function form(baseline = mintWithdrawal(buyer, demand, windowRecord)!.baseline): FormData {
+  const data = new FormData();
+  data.set(CSRF_FIELD, buyer.csrfToken);
+  data.set(BASELINE_FIELD, baseline);
+  data.set('reason', '  ' + reason + ' ');
+  return data;
+}
+
+async function detail(): Promise<string> {
+  return renderToStaticMarkup(
+    await DemandPage({
+      params: Promise.resolve({ id: demand.id }),
+      searchParams: Promise.resolve({}),
+    }),
+  );
+}
+
+it('posts the rendered version twice under one key and reads fresh totals after redirect', async () => {
+  const stored = new Set<string>();
+  const posts: RequestInit[] = [];
+  gateway.mockImplementation(async (url, init) => {
+    switch (new URL(String(url)).pathname) {
+      case '/v1/demand-requests/DMD-TEST':
+        return Response.json(stored.size ? withdrawn : demand);
+      case '/v1/aggregations/AGG_1':
+        return Response.json({
+          ...windowRecord,
+          totalQuantity: 29 - stored.size * 12,
+          demandCount: 2 - stored.size,
+        });
+      case '/v1/demand-requests/DMD-TEST/withdraw':
+        posts.push(init!);
+        stored.add(new Headers(init?.headers).get('idempotency-key')!);
+        return Response.json(withdrawn);
+      default:
+        throw new Error('unexpected path');
+    }
+  });
+
+  const before = await detail();
+  expect(before).toContain('پس گرفتن نیاز');
+  expect(before).toContain('<dd>۲۹</dd>');
+  const stamp = before.match(new RegExp(`name="${BASELINE_FIELD}" value="([^"]+)"`))?.[1];
+  expect(stamp).toBeTruthy();
+  const data = form(stamp);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
+  }
+  expect(redirect).toHaveBeenCalledWith(
+    expect.stringMatching(/^\/procurement\/demands\/DMD-TEST(\?|$)/),
+  );
+  expect(posts).toHaveLength(2);
+  expect(stored.size).toBe(1);
+  for (const post of posts) {
+    expect(post.method).toBe('POST');
+    expect(JSON.parse(String(post.body))).toEqual({ expectedVersion: 3, reason });
+    const headers = new Headers(post.headers);
+    expect(headers.get('authorization')).toBe(`Bearer ${buyer.accessToken}`);
+    expect(headers.get('x-organization-id')).toBe('ORG-BUYER');
+    expect(headers.get('idempotency-key')).toBeTruthy();
+    expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(now);
+  }
+  const after = await detail();
+  expect(after).toContain(reason);
+  expect(after).toContain('<dd>۱۷</dd>');
+  expect(after).toContain('<dd>۱</dd>');
+  expect(after).not.toContain('name="reason"');
+});
+
+it.each([
+  [409, 'OPTIMISTIC_LOCK_FAILED', null, 'نسخهٔ نیاز تغییر کرده'],
+  [422, 'BUSINESS_RULE_VIOLATION', 'AGGREGATION_WINDOW_ENDED', 'مهلت پس گرفتن'],
+  [422, 'BUSINESS_RULE_VIOLATION', 'DEMAND_NOT_SUBMITTED', 'دیگر قابل پس گرفتن نیست'],
+  [409, 'IDEMPOTENCY_KEY_REUSED', null, 'اطلاعات دیگری'],
+  [404, 'NOT_FOUND', null, 'در دسترس نیست'],
+  [403, 'INSUFFICIENT_ROLE', null, 'در دسترس نیست'],
+] as const)(
+  'handles %i %s %s without echoing private text',
+  async (status, code, detailCode, text) => {
+    const details = detailCode
+      ? [{ path: 'withdrawal', code: detailCode, message: reason }]
+      : undefined;
+    gateway.mockResolvedValue(
+      Response.json({ code, message: reason, details, correlationId: 'corr-1' }, { status }),
+    );
+    const state = await submitDemandWithdrawal(null, form());
+    expect(state).toEqual({ kind: 'RELOAD', message: expect.stringContaining(text) });
+    expect(JSON.stringify(state)).not.toContain(reason);
+    expect(redirect).not.toHaveBeenCalled();
+  },
+);
+
+it('discloses no foreign record and never requests its window', async () => {
+  gateway.mockResolvedValue(
+    Response.json({ ...demand, organizationId: 'ORG-OTHER', note: reason }),
+  );
+  const html = await detail();
+  expect(html).not.toContain(reason);
+  expect(html).not.toContain('name="reason"');
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
+it('refuses a stamp outside the idempotency window before posting', async () => {
+  const issued = now - (demandReplayWindowSeconds() + 1) * 1000;
+  const stamp = mintWithdrawal(
+    buyer,
+    demand,
+    {
+      ...windowRecord,
+      openedAt: new Date(issued).toISOString(),
+    },
+    issued,
+  );
+  expect(await submitDemandWithdrawal(null, form(stamp!.baseline))).toMatchObject({
+    kind: 'RELOAD',
+  });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('leaves a gateway timeout unconfirmed without disclosing the upstream body', async () => {
+  gateway.mockResolvedValue(Response.json({ message: reason }, { status: 504 }));
+  const state = await submitDemandWithdrawal(null, form());
+  expect(state).toMatchObject({ kind: 'UNKNOWN_OUTCOME' });
+  expect(JSON.stringify(state)).not.toContain(reason);
+  expect(redirect).not.toHaveBeenCalled();
+});
+
+it('does not offer a form for a foreign, unrelated, final or elapsed window or demand', () => {
+  for (const other of [
+    { organizationId: 'ORG-OTHER' },
+    { id: 'AGG_2' },
+    { productId: 'other' },
+    { status: 'READY' as const },
+  ]) {
+    expect(mintWithdrawal(buyer, demand, { ...windowRecord, ...other })).toBeNull();
+  }
+  expect(mintWithdrawal(buyer, demand, windowRecord, Date.parse(windowRecord.closesAt))).toBeNull();
+  for (const other of [
+    { organizationId: 'ORG-OTHER' },
+    { id: '..' },
+    { status: 'REFERRED' },
+    withdrawn,
+  ]) {
+    expect(mintWithdrawal(buyer, { ...demand, ...other }, windowRecord)).toBeNull();
+  }
+});
+
+it.each([
+  {
+    organizationId: 'ORG-OTHER',
+    accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER']),
+  },
+  { accessToken: actingAccessToken('ORG-BUYER', ['SUPPLIER']) },
+  { accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER', 'AUDITOR']) },
+  { accessToken: actingAccessToken('ORG-BUYER', ['SYSTEM_ADMIN', 'PROCUREMENT_USER']) },
+  { accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER']) },
+  { subject: 'other-user' },
+])('rejects a changed principal, tenant or permission before any mutation (%#)', async (change) => {
+  jest.mocked(currentSession).mockResolvedValue({ ...buyer, ...change });
+  expect(await submitDemandWithdrawal(null, form())).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each([CSRF_FIELD, BASELINE_FIELD])('refuses tampered %s before the gateway', async (field) => {
+  const data = form();
+  data.set(field, String(data.get(field)) + 'x');
+  expect(await submitDemandWithdrawal(null, data)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each(['  کوتاه  ', '😀'.repeat(7), 'آ'.repeat(501), reason + '\u202e', reason + '\0'])(
+  'validates the trimmed reason before posting (%#)',
+  async (value) => {
+    const data = form();
+    data.set('reason', value);
+    expect(await submitDemandWithdrawal(null, data)).toMatchObject({ kind: 'INVALID_REASON' });
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  { organizationId: 'ORG-OTHER' },
+  { id: 'DMD-OTHER' },
+  { version: 3 },
+  { status: 'SUBMITTED' },
+  { withdrawReason: 'other' },
+])('never confirms a mismatched success response (%#)', async (change) => {
+  gateway.mockResolvedValue(Response.json({ ...withdrawn, ...change }));
+  expect(await submitDemandWithdrawal(null, form())).toMatchObject({ kind: 'UNKNOWN_OUTCOME' });
+  expect(redirect).not.toHaveBeenCalled();
+});
