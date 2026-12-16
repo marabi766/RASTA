@@ -20,7 +20,7 @@ import { callGateway, GatewayRequestError } from './gateway';
 import { OVERSIGHT_ROLE, SUPER_ROLE } from './roles-guard';
 import { sessionAuthority, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
-import { renderableDate } from './instant';
+import { renderableDate, utcInstant } from './instant';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -248,6 +248,8 @@ export function orderCommandFormValues(form: FormData): OrderCommandFormValues {
   };
 }
 
+const DISPUTE_ID = /^DSP_[0-9A-HJKMNP-TV-Z]{26}$/;
+
 /**
  * What an operator reads when the decision form names no dispute the page
  * knew of. Plain words: nothing was sent, and the page must be reloaded.
@@ -332,7 +334,7 @@ const COMMAND_SCHEMAS = {
       // time: a decision drawn for one dispute must not decide another raised
       // since. Missing — a page drawn from a service that did not send it — is
       // refused here rather than posted unnamed.
-      disputeId: z.string().regex(/^DSP_[0-9A-HJKMNP-TV-Z]{26}$/, DISPUTE_FORM_STALE),
+      disputeId: z.string().regex(DISPUTE_ID, DISPUTE_FORM_STALE),
       outcome: z.enum(DISPUTE_OUTCOMES, { error: formMessage('نتیجه را انتخاب کنید') }),
       resolution: z
         .string()
@@ -504,6 +506,92 @@ export const ORDER_COMMAND_FIELD_MAPPING: FieldMapping<OrderCommandField> = {
   },
 };
 
+// A replay returns the original snapshot. Read-side defaults (especially a
+// missing openDisputeId) cannot stand in for evidence of a successful write.
+const commandOrderSchema = orderSchema.extend({
+  id: z.string().regex(/^\S+$/),
+  buyerOrganizationId: z.string().regex(/^\S+$/),
+  supplierOrganizationId: z.string().regex(/^\S+$/),
+  confirmedAt: utcInstant.nullable(),
+  fulfilledAt: utcInstant.nullable(),
+  receiptConfirmedAt: utcInstant.nullable(),
+  openDisputeId: z.string().regex(DISPUTE_ID).nullable(),
+  cancellationReason: z.string().regex(/\S/).nullable(),
+  completedAt: z.null(),
+  cancelledAt: z.null(),
+  failureReason: z.null(),
+});
+
+/** SETTLE resumes the recorded stage, without creating a receipt (D-083). */
+function matchesOrderStage(order: Order): boolean {
+  const confirmed = order.confirmedAt !== null;
+  const fulfilled = order.fulfilledAt !== null;
+  const received = order.receiptConfirmedAt !== null;
+  switch (order.status) {
+    case 'FUNDS_HELD':
+      return !confirmed && !fulfilled && !received;
+    case 'CONFIRMED':
+      return confirmed && !fulfilled && !received;
+    case 'AWAITING_RECEIPT_CONFIRMATION':
+      return confirmed && fulfilled && !received;
+    case 'RECEIPT_CONFIRMED':
+      return confirmed && fulfilled && received;
+    default:
+      return false;
+  }
+}
+
+function commandResponse(
+  session: WebSession,
+  orderId: string,
+  { command, body }: OrderCommandRequest,
+): z.ZodType<{ id: string }> {
+  if (command === 'REVIEW') {
+    // The review receipt carries its own id and the recorded rating, no OrderView.
+    return z
+      .object({
+        id: z.string().regex(/^REV_[0-9A-HJKMNP-TV-Z]{26}$/),
+        rating: z.number().int().min(1).max(5),
+      })
+      .refine(({ rating }) => rating === body.rating)
+      .transform(({ id }) => ({ id }));
+  }
+
+  const authority = sessionAuthority(session);
+  return commandOrderSchema
+    .refine((order): boolean => {
+      if (!authority?.organizationId || authority.roles.includes(OVERSIGHT_ROLE)) return false;
+      if (order.id !== orderId || order.buyerOrganizationId === order.supplierOrganizationId)
+        return false;
+      if ((order.openDisputeId !== null) !== (command === 'RAISE_DISPUTE')) return false;
+      if ((order.cancellationReason !== null) !== (order.status === 'CANCELLING')) return false;
+
+      const buyer = order.buyerOrganizationId === authority.organizationId;
+      const supplier = order.supplierOrganizationId === authority.organizationId;
+      switch (command) {
+        case 'CONFIRM':
+          return supplier && order.status === 'CONFIRMED' && matchesOrderStage(order);
+        case 'FULFILL':
+          return (
+            supplier && order.status === 'AWAITING_RECEIPT_CONFIRMATION' && matchesOrderStage(order)
+          );
+        case 'CONFIRM_RECEIPT':
+          return buyer && order.status === 'RECEIPT_CONFIRMED' && matchesOrderStage(order);
+        case 'RAISE_DISPUTE':
+          return buyer && order.status === 'DISPUTED';
+        case 'CANCEL':
+          return buyer && order.status === 'CANCELLING' && order.cancellationReason === body.reason;
+        case 'RESOLVE_DISPUTE':
+          if (!PLATFORM_ROLES.some((role) => authority.roles.includes(role))) return false;
+          if (body.outcome === 'REFUND') {
+            return order.status === 'CANCELLING' && order.cancellationReason === body.resolution;
+          }
+          return body.outcome === 'SETTLE' && matchesOrderStage(order);
+      }
+    })
+    .transform(({ id }) => ({ id }));
+}
+
 export function issueOrderCommand(
   session: WebSession,
   orderId: string,
@@ -515,9 +603,7 @@ export function issueOrderCommand(
     path: `/v1/orders/${encodeURIComponent(orderId)}/${COMMAND_PATHS[request.command]}`,
     body: request.body,
     submissionId,
-    // Every command answers with the order, except `reviews`, which answers
-    // with the review. Both carry an `id`, which is all a redirect needs.
-    schema: z.object({ id: z.string() }),
+    schema: commandResponse(session, orderId, request),
     mapping: ORDER_COMMAND_FIELD_MAPPING,
     fetchImpl,
   });

@@ -14,6 +14,7 @@ import {
   issueOrderCommand,
   orderCommandFormValues,
   parseOrderCommand,
+  type OrderCommandRequest,
 } from './orders';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
@@ -609,6 +610,115 @@ describe('the commands that cannot be walked back', () => {
 });
 
 describe('issuing a command', () => {
+  const key = 'sub_aaaaaaaaaaaaaaaaaaaa';
+  const supplier = {
+    ...SESSION,
+    organizationId: ORDER.supplierOrganizationId,
+    accessToken: actingAccessToken(ORDER.supplierOrganizationId),
+  };
+  const operator = {
+    ...SESSION,
+    organizationId: 'ORG_UNION',
+    accessToken: actingAccessToken('ORG_UNION', ['UNION_ADMIN']),
+  };
+  const disputeId = 'DSP_01JC0000000000000000000000';
+  const review = { id: 'REV_01JC0000000000000000000000', rating: 4 };
+  const reason = 'قطعه با سفارش مطابق نیست';
+  const decision = { disputeId, resolution: reason, responsibility: 'SUPPLIER' };
+  const fulfilled = { ...ORDER, openDisputeId: null };
+  const confirmed = { ...fulfilled, status: 'CONFIRMED', fulfilledAt: null };
+  const held = { ...confirmed, status: 'FUNDS_HELD', confirmedAt: null };
+  const received = {
+    ...fulfilled,
+    status: 'RECEIPT_CONFIRMED',
+    receiptConfirmedAt: '2026-09-22T08:00:00.000Z',
+  };
+  const disputed = { ...fulfilled, status: 'DISPUTED', openDisputeId: disputeId };
+  const cancelling = { ...fulfilled, status: 'CANCELLING', cancellationReason: reason };
+  const confirm = { command: 'CONFIRM', body: {} } as const;
+  const fulfill = { command: 'FULFILL', body: {} } as const;
+  const receipt = { command: 'CONFIRM_RECEIPT', body: {} } as const;
+  const raise = { command: 'RAISE_DISPUTE', body: { reason } } as const;
+  const cancel = { command: 'CANCEL', body: { reason } } as const;
+  const refund = { command: 'RESOLVE_DISPUTE', body: { ...decision, outcome: 'REFUND' } } as const;
+  const settle = { command: 'RESOLVE_DISPUTE', body: { ...decision, outcome: 'SETTLE' } } as const;
+  const rate = { command: 'REVIEW', body: { rating: review.rating } } as const;
+
+  it.each<[WebSession, OrderCommandRequest, { id: string }]>([
+    [supplier, confirm, confirmed],
+    [supplier, fulfill, fulfilled],
+    [SESSION, receipt, received],
+    [SESSION, raise, disputed],
+    [SESSION, cancel, cancelling],
+    [operator, refund, cancelling],
+    [operator, settle, held],
+    [operator, settle, confirmed],
+    [operator, settle, fulfilled],
+    [operator, settle, received],
+    [SESSION, rate, review],
+  ])(
+    'returns only the verified id for a fresh and replayed response %#',
+    async (session, request, response) => {
+      const { impl, seen } = answering(response, request.command === 'REVIEW' ? 201 : 200);
+      const send = () => issueOrderCommand(session, ORDER.id, request, key, impl);
+      const expected = {
+        kind: 'CREATED',
+        data: { id: response.id },
+        correlationId: expect.any(String),
+      };
+      await expect(send()).resolves.toStrictEqual(expected);
+      await expect(send()).resolves.toStrictEqual(expected);
+      expect(seen.map((call) => call.headers['idempotency-key'])).toEqual([key, key]);
+      expect(seen.map((call) => call.body)).toEqual([request.body, request.body]);
+    },
+  );
+
+  it.each<[string, WebSession, OrderCommandRequest, unknown]>([
+    ['id alone', SESSION, receipt, { id: ORDER.id }],
+    ['another order', SESSION, receipt, { ...received, id: 'ORD_2' }],
+    ['empty id', SESSION, receipt, { ...received, id: '' }],
+    ['another buyer', SESSION, receipt, { ...received, buyerOrganizationId: 'ORG_OTHER' }],
+    ['another supplier', supplier, fulfill, { ...fulfilled, supplierOrganizationId: 'ORG_OTHER' }],
+    ['buyer accepting as supplier', SESSION, confirm, confirmed],
+    ['non-operator decision', SESSION, settle, received],
+    ['numeric money', SESSION, receipt, { ...received, totalAmountMinor: 123 }],
+    ['wrong status', SESSION, receipt, fulfilled],
+    ['no receipt', SESSION, receipt, { ...received, receiptConfirmedAt: null }],
+    ['bad instant', SESSION, receipt, { ...received, receiptConfirmedAt: '2026-02-31' }],
+    ['missing confirmation', supplier, confirm, { ...confirmed, confirmedAt: undefined }],
+    ['missing fulfillment', supplier, fulfill, { ...fulfilled, fulfilledAt: null }],
+    ['unexpected dispute', SESSION, receipt, { ...received, openDisputeId: disputeId }],
+    ['missing dispute', SESSION, raise, { ...disputed, openDisputeId: null }],
+    ['invalid dispute', SESSION, raise, { ...disputed, openDisputeId: review.id }],
+    ['different reason', SESSION, cancel, { ...cancelling, cancellationReason: 'علت دیگری' }],
+    ['already cancelled', SESSION, cancel, { ...cancelling, status: 'CANCELLED' }],
+    [
+      'different resolution',
+      operator,
+      refund,
+      { ...cancelling, cancellationReason: 'تصمیم دیگری' },
+    ],
+    ['refund resumed', operator, refund, received],
+    ['settle refunded', operator, settle, cancelling],
+    ['dispute still open', operator, settle, { ...held, openDisputeId: disputeId }],
+    ['no closure evidence', operator, settle, ORDER],
+    ['settle without receipt', operator, settle, { ...received, receiptConfirmedAt: null }],
+    ['settled immediately', operator, settle, { ...received, status: 'SETTLING' }],
+    ['order as review', SESSION, rate, { ...received, rating: review.rating }],
+    ['empty review id', SESSION, rate, { ...review, id: '' }],
+    ['malformed review id', SESSION, rate, { ...review, id: 'REV_wrong' }],
+    ['missing rating', SESSION, rate, { id: review.id }],
+    ['coerced rating', SESSION, rate, { ...review, rating: '4' }],
+    ['different rating', SESSION, rate, { ...review, rating: 5 }],
+  ])('leaves %s unconfirmed on first send and replay', async (_, session, request, response) => {
+    const { impl, seen } = answering(response, request.command === 'REVIEW' ? 201 : 200);
+    const send = () => issueOrderCommand(session, ORDER.id, request, key, impl);
+    const unknown = { kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) };
+    await expect(send()).resolves.toStrictEqual(unknown);
+    await expect(send()).resolves.toStrictEqual(unknown);
+    expect(seen.map((call) => call.headers['idempotency-key'])).toEqual([key, key]);
+  });
+
   it('posts to the command’s own path with the submission id as the idempotency key', async () => {
     const { impl, seen } = answering({ id: 'ORD_1' });
 

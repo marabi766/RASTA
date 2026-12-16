@@ -68,7 +68,8 @@ export function OrderCommandForm({
   const invalid = state.kind === 'INVALID';
   const values: OrderCommandFormValues = invalid ? state.values : EMPTY_ORDER_COMMAND_FORM;
   const errors: Partial<Record<OrderCommandField, string>> = invalid ? state.fieldErrors : {};
-  const currentSubmissionId = invalid ? state.submissionId : submissionId;
+  const currentSubmissionId =
+    invalid || state.kind === 'UNCONFIRMED' ? (state.submissionId ?? submissionId) : submissionId;
   const irreversible = IRREVERSIBLE_COMMANDS.has(command);
   const headingId = `command-${command}`;
   const formRef = useRef<HTMLFormElement>(null);

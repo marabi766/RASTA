@@ -279,6 +279,14 @@ describe('the screen renders what the service sent, and derives nothing', () => 
 });
 
 describe('the command forms', () => {
+  it('keeps the unresolved receipt key even when the page supplies a fresh one', () => {
+    const submissionId = mint();
+    currentState = { kind: 'UNCONFIRMED', correlationId: 'corr-first', submissionId };
+    const { container } = renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] });
+    expect(container.querySelector(`input[name="${SUBMISSION_FIELD}"]`)).toHaveValue(submissionId);
+    expect(screen.getByText(/ممکن است ذخیره شده باشد/)).toBeInTheDocument();
+  });
+
   it.each([
     ['', '۱'],
     ['3', '۳'],
