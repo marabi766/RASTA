@@ -332,28 +332,33 @@ it.each([parts, rewards])('conceals other tenants’ orders under %s', async (pr
   expectNoEffects();
 });
 
-it.each<[ProvinceProfileInput, string]>([
-  [parts, order],
-  [rfq, 'PROCUREMENT_ORDER'],
-  [JSON.stringify(allOrders), 'PROCUREMENT_ORDER'],
-])('allows eligible refund access under %s for %s', async (profile, transactionType) => {
-  const { service, wallets, settle } = fixture(profile, transactionType);
-  const stop = new Error('test stops at the wallet boundary');
-  wallets.refundHold.mockRejectedValue(stop);
-  await runWithContext(admin(payee), async () => {
-    await expect(service.assertMayReplay(id, 'READ')).resolves.toBeUndefined();
-    await expect(service.assertMayReplay(id, 'REFUND')).resolves.toBeUndefined();
-    await expect(service.refund(id, 'refund')).rejects.toBe(stop);
-  });
-  expect(wallets.refundHold).toHaveBeenCalledTimes(1);
-  await runWithContext(admin(payer), async () => {
-    // An eligible payer reaches replay verification, but HELD cannot prove a settlement.
-    await expect(settle()).rejects.toMatchObject({
-      code: 'INTERNAL_ERROR',
-      message: 'Inconsistent settlement evidence',
+it.each<[ProvinceProfileInput, string, string | null]>([
+  [parts, order, null],
+  [rfq, 'PROCUREMENT_ORDER', null],
+  [JSON.stringify(allOrders), 'PROCUREMENT_ORDER', 'PARTS'],
+  [allOrders, order, 'PROCUREMENT'],
+])(
+  'allows eligible refund access under %s for %s with line %s',
+  async (profile, transactionType, line) => {
+    const { service, wallets, settle, row } = fixture(profile, transactionType);
+    row.businessLine = line;
+    const stop = new Error('test stops at the wallet boundary');
+    wallets.refundHold.mockRejectedValue(stop);
+    await runWithContext(admin(payee), async () => {
+      await expect(service.assertMayReplay(id, 'READ')).resolves.toBeUndefined();
+      await expect(service.assertMayReplay(id, 'REFUND')).resolves.toBeUndefined();
+      await expect(service.refund(id, 'refund')).rejects.toBe(stop);
     });
-  });
-});
+    expect(wallets.refundHold).toHaveBeenCalledTimes(1);
+    await runWithContext(admin(payer), async () => {
+      // An eligible payer reaches replay verification, but HELD cannot prove a settlement.
+      await expect(settle()).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Inconsistent settlement evidence',
+      });
+    });
+  },
+);
 
 const commands = ['authorise', 'dispute', 'resolveDispute', 'refund', 'cancel'] as const;
 const union = { ...admin('ORG-UNION'), roles: ['UNION_ADMIN'] };
@@ -381,6 +386,88 @@ function commandFixture(
   };
   return { ...setup, controller, issue, run, claim, release };
 }
+
+it.each([
+  [parts, order, 'PROCUREMENT'],
+  [{ ...parts, modules: ['parts', 'procurement'] }, order, 'PROCUREMENT'],
+  [rfq, 'PROCUREMENT_ORDER', 'PARTS'],
+  [parts, 'PROCUREMENT_ORDER', 'PARTS'],
+  [rfq, order, 'PROCUREMENT'],
+  [allOrders, order, 'UNKNOWN'],
+] as const)('checks both dimensions under %p for %s with %s', async (profile, type, line) => {
+  const setup = commandFixture(profile, 'retained', type);
+  setup.row.businessLine = line;
+  const denied = { code: 'FORBIDDEN' };
+  await runWithContext(saga, async () => {
+    await expect(setup.service.assertMayReplay(id, 'READ')).rejects.toMatchObject(denied);
+    for (const command of commands)
+      await expect(setup.issue(command)).rejects.toMatchObject(denied);
+    await expect(setup.settle()).rejects.toMatchObject(denied);
+    await expect(setup.settlements.settle(id, 'marketplace-service')).rejects.toMatchObject(denied);
+  });
+  await runWithContext(admin(payee), async () => {
+    await expect(setup.service.refund(id, 'refund')).rejects.toMatchObject(denied);
+    await expect(setup.service.assertMayReplay(id, 'REFUND')).rejects.toMatchObject(denied);
+  });
+  await runWithContext(admin('ORG-OTHER'), async () => {
+    await expect(setup.service.refund(id, 'refund')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+  expect(setup.claim).not.toHaveBeenCalled();
+  expect(setup.grantFor).not.toHaveBeenCalled();
+  setup.expectNoEffects();
+});
+
+describe.each([...commands, 'settle'] as const)('%s after preflight', (command) => {
+  it.each(['fresh', 'retained'] as const)(
+    'rechecks the stored line for a %s key',
+    async (state) => {
+      const setup = commandFixture(parts, state);
+      setup.row.businessLine = 'PROCUREMENT';
+      setup.repository.findByIdForParty.mockResolvedValueOnce({
+        ...setup.row,
+        businessLine: 'PARTS',
+      });
+      await runWithContext(command === 'refund' ? admin(payee) : saga, async () => {
+        await expect(
+          command === 'settle' ? setup.settle() : setup.issue(command),
+        ).rejects.toMatchObject({
+          code: 'FORBIDDEN',
+          message: 'Transaction business line is disabled',
+        });
+      });
+      expect(setup.claim).toHaveBeenCalledTimes(1);
+      expect(setup.repository.lockForUpdate).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+      expect(setup.release).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+      expect(setup.grantFor).not.toHaveBeenCalled();
+      expect(setup.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      setup.expectNoEffects();
+    },
+  );
+});
+
+it('checks the recorded commission line on command replay', async () => {
+  const setup = commandFixture(parts, 'retained');
+  Object.assign(setup.row, { commission: { businessLine: 'PROCUREMENT' } });
+  await runWithContext(admin(payee), async () => {
+    await expect(setup.service.assertMayReplay(id, 'READ')).rejects.toMatchObject({
+      code: 'FORBIDDEN',
+    });
+    await expect(setup.issue('refund')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+  expect(setup.claim).not.toHaveBeenCalled();
+  setup.expectNoEffects();
+});
+
+it('rejects a disabled creation line before claiming a key or reserving funds', async () => {
+  const setup = commandFixture(parts, 'retained');
+  const input = { ...dto, businessLine: 'PROCUREMENT' as const };
+  await runWithContext(saga, async () => {
+    await expect(setup.controller.create(key, input)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(setup.service.create(input)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+  expect(setup.claim).not.toHaveBeenCalled();
+  setup.expectNoEffects();
+});
 
 it.each<[ProvinceProfileInput, string]>([
   [parts, 'PROCUREMENT_ORDER'],
@@ -671,10 +758,15 @@ describe('settlement receipt', () => {
 
   it('withholds a retained receipt when its business line is disabled', async () => {
     const { setup, transaction, commission, body, replay } = receipt();
+    const stored = await runWithContext(saga, () => setup.service.get(id));
     const disabled = { businessLine: 'PROCUREMENT' };
     Object.assign(transaction, disabled);
     Object.assign(commission, disabled);
     await expect(replay({ ...body, ...disabled })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(
+      setup.settlements.replayEvidence(id, Object.assign(stored, disabled)),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(setup.journal.findFirst).not.toHaveBeenCalled();
     setup.expectNoEffects();
   });
 

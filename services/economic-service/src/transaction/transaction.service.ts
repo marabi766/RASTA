@@ -35,8 +35,10 @@ import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import { visibleHistoryDimensions } from '../config/province-profile';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import {
-  assertOrderProvider,
+  assertOrderCommand,
   assertOrderSelection,
+  assertTransactionLines,
+  type OrderDimensions,
   type ProviderMode,
 } from '../transaction/order-provider';
 import type { IdempotentAnswer } from '../shared/idempotency';
@@ -92,7 +94,7 @@ export class TransactionService {
 
   // Recheck the same rules before consulting a retained key and before writing.
   assertCanCreate(dto: CreateTransactionDto): void {
-    this.assertCreationEnabled(dto.transactionType);
+    this.assertCreationEnabled(dto.transactionType, dto.businessLine ?? null);
     if (
       !mayRecordSource(getContext(), dto.sourceType, dto.transactionType) ||
       (dto.transactionType === ORDER_OBLIGATION_TYPE &&
@@ -104,17 +106,17 @@ export class TransactionService {
     }
   }
 
-  assertCreationEnabled(transactionType: string): void {
+  assertCreationEnabled(transactionType: string, businessLine: BusinessLine | null = null): void {
     // Neither a caller name nor a PO reference proves the owner's immutable approved terms.
     // Keep creation and its replays closed until those terms can be verified (ADR-061 § 4).
     if (transactionType === GROUPED_ORDER_TYPE) {
       throw RastaError.forbidden('Grouped purchase order origination is disabled');
     }
-    this.assertProviderEnabled(transactionType);
+    this.assertProviderEnabled({ transactionType, businessLine });
   }
 
-  private assertProviderEnabled(transactionType: string): void {
-    assertOrderProvider(transactionType, this.provider, this.env.RASTA_PROVINCE_PROFILE);
+  private assertProviderEnabled(transaction: OrderDimensions): void {
+    assertOrderCommand(transaction, this.provider, this.env.RASTA_PROVINCE_PROFILE);
   }
 
   // ==========================================================================
@@ -348,7 +350,7 @@ export class TransactionService {
       causationId: string;
     },
   ): Promise<{ id: string; created: boolean }> {
-    this.assertCreationEnabled(input.transactionType);
+    this.assertCreationEnabled(input.transactionType, input.businessLine);
     const existing = await this.repository.findBySource(
       tx,
       input.organizationId,
@@ -829,8 +831,9 @@ export class TransactionService {
     // A dispute can still freeze funds if simulation stops. Selection applies to every command.
     if (command === 'DISPUTE') {
       assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
+      assertTransactionLines(transaction, this.env.RASTA_PROVINCE_PROFILE);
     } else {
-      this.assertProviderEnabled(transaction.transactionType);
+      this.assertProviderEnabled(transaction);
     }
     return authority;
   }
@@ -959,7 +962,7 @@ export class TransactionService {
     if (!transaction) throw RastaError.notFound('Transaction', transactionId);
     if (act === 'READ') {
       assertTransactionVisible(transaction);
-      this.assertProviderEnabled(transaction.transactionType);
+      this.assertProviderEnabled(transaction);
     } else {
       await this.authorizeAct(transaction, act);
     }
@@ -1058,11 +1061,7 @@ export class TransactionService {
     if (transaction.transactionType !== 'WALLET_TOP_UP') {
       assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
     }
-    const { lines } = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
-    const recordedLines = [transaction.businessLine, transaction.commission?.businessLine ?? null];
-    if (recordedLines.some((line) => line !== null && !lines.includes(line))) {
-      throw RastaError.forbidden('Transaction business line is disabled');
-    }
+    assertTransactionLines(transaction, this.env.RASTA_PROVINCE_PROFILE);
     const proven =
       transaction.status === 'HELD' ? await this.repository.heldProven([id], client) : null;
     return { ...transaction, heldProven: proven?.has(id) === true };
@@ -1129,10 +1128,10 @@ export type ReplayTransaction = NonNullable<
 >;
 
 /** The facts `authorizeAct` reads off a transaction. */
-type ActedTransaction = RefundableTransaction & {
-  sourceType: string | null;
-  transactionType: string;
-};
+type ActedTransaction = RefundableTransaction &
+  OrderDimensions & {
+    sourceType: string | null;
+  };
 
 /** The five financial commands made on `/v1/transactions/:id` (settlement is its own resource). */
 export type TransactionCommand = Exclude<FinancialCommand, 'SETTLE'>;

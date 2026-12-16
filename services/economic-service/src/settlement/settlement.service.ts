@@ -32,7 +32,11 @@ import { transactionHistoryScope } from '../shared/history';
 import { readReturnReversal } from './return-reversal';
 import type { ReturnReversal } from './dto';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
-import { assertOrderProvider, type ProviderMode } from '../transaction/order-provider';
+import {
+  assertOrderCommand,
+  type OrderDimensions,
+  type ProviderMode,
+} from '../transaction/order-provider';
 import type { DraftEntry } from '../ledger/journal';
 import type { IdempotentAnswer } from '../shared/idempotency';
 import {
@@ -122,8 +126,8 @@ export class SettlementService {
     @Inject(PAYMENT_PROVIDER) private readonly provider: ProviderMode,
   ) {}
 
-  assertSettlementEnabled(transactionType: string): void {
-    assertOrderProvider(transactionType, this.provider, this.env.RASTA_PROVINCE_PROFILE);
+  assertSettlementEnabled(transaction: OrderDimensions): void {
+    assertOrderCommand(transaction, this.provider, this.env.RASTA_PROVINCE_PROFILE);
   }
 
   /** Reconstruct the original result, even after reversals. Never reprice a retry. */
@@ -131,6 +135,7 @@ export class SettlementService {
     transactionId: string,
     transaction: ReplayTransaction,
   ): Promise<SettlementResult & { settledBy: string }> {
+    this.assertSettlementEnabled(transaction);
     const { settlement, commission, organizationId, counterpartyOrganizationId, settledAt } =
       transaction;
     const invalid = () => RastaError.internal('Inconsistent settlement evidence');
@@ -394,7 +399,7 @@ export class SettlementService {
       this.hierarchy,
     );
 
-    this.assertSettlementEnabled(transaction.transactionType);
+    this.assertSettlementEnabled(transaction);
 
     // The state machine is the gate. `PENDING_SETTLEMENT` is only reachable
     // once the authorising fact arrived, and `DISPUTED` has no edge to

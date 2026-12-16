@@ -94,7 +94,8 @@ export class SettlementController {
       'the refusal is recorded (SETTLEMENT_REFUSED), and the same settlement succeeds once a ' +
       'rule for the line — a 0% rule included (Q-08) — is in force. ' +
       'Requires an `Idempotency-Key`. Access is checked before key lookup and again ' +
-      'before returning a stored response.',
+      'before returning a stored response. A disabled transaction type or business line ' +
+      'blocks both settlement and replay (403 FORBIDDEN).',
   })
   async settle(
     @Headers('idempotency-key') idempotencyKey: string | undefined,
@@ -157,7 +158,7 @@ export class SettlementController {
   private async authorizeSettlement(transactionId: string): Promise<ReplayTransaction> {
     const transaction = await this.transactions.get(transactionId);
     await canActFinanciallyFor('SETTLE', transaction.organizationId, this.hierarchy);
-    this.settlements.assertSettlementEnabled(transaction.transactionType);
+    this.settlements.assertSettlementEnabled(transaction);
     return transaction;
   }
 

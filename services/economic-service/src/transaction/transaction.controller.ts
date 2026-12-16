@@ -44,6 +44,9 @@ import {
   type TransactionDetailView,
 } from './dto';
 
+const COMMAND_SELECTION =
+  'Commands and replays return 403 FORBIDDEN if the deployment disables the transaction type or any recorded business line. ';
+
 /**
  * The transaction API (docs/06 § 6.10).
  *
@@ -173,6 +176,7 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Record an obligation, optionally holding the funds for it',
     description:
+      COMMAND_SELECTION +
       'Creation and creation replay for PROCUREMENT_ORDER are disabled (403 FORBIDDEN) ' +
       'pending verification of approved purchase order terms. Marketplace orders require ' +
       'parts, marketplace-service and an ORDER source with its order reference. ' +
@@ -263,6 +267,7 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Confirm receipt — authorise the transaction to be settled',
     description:
+      COMMAND_SELECTION +
       'The product document control: settlement happens after the user confirms receipt ' +
       '(docs/10 § 10.5). Separate from settlement itself, because confirming that goods ' +
       'arrived and releasing the money are two decisions, often by two people.',
@@ -301,6 +306,7 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Register an objection — settlement stops completely',
     description:
+      COMMAND_SELECTION +
       'A registered objection halts settlement entirely and indefinitely (docs/10 § 10.5). ' +
       'There is no timeout that clears it and no automatic resolution: the state machine has ' +
       'no path from DISPUTED to SETTLED. A human resolves it, or the funds are refunded. ' +
@@ -335,6 +341,7 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Resolve a dispute back to where its settlement authority stands',
     description:
+      COMMAND_SELECTION +
       'Records who decided and what they decided, and lifts the dispute. It does not settle, ' +
       'and it does not authorise: the transaction returns to PENDING_SETTLEMENT when its ' +
       'settlement was authorised (or nothing was ever held), and to HELD when its funds are ' +
@@ -376,6 +383,7 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Return escrowed funds to the payer',
     description:
+      COMMAND_SELECTION +
       'The cancellation branch of the hold cycle (docs/10 § 10.5). Posts a refund journal ' +
       'rather than reversing the hold: the hold really happened and was then cancelled, and an ' +
       'auditor needs to be able to tell those apart. Requires an `Idempotency-Key`. ' +
@@ -418,6 +426,7 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Abandon a transaction nothing has moved against',
     description:
+      COMMAND_SELECTION +
       'Only from CREATED. Once funds are held the correct act is a refund, which returns them ' +
       'explicitly rather than leaving them in escrow behind a cancelled obligation. An ' +
       'approved contract statement’s obligation (`sourceType = STATEMENT`) is never ' +
