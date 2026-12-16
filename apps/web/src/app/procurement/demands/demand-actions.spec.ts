@@ -25,6 +25,7 @@ import {
   UnresolvedStoreUnavailable,
   type UnresolvedStore,
 } from '@/server/unresolved-request-store';
+import { procurementProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
 import {
@@ -35,7 +36,7 @@ import {
 
 /**
  * The demand form's write path: the order is the assertion (session, CSRF,
- * submission id, signed deadline, form, reservation, gateway), each refusal
+ * pinned demand grant, submission id, signed deadline, form, reservation, gateway), each refusal
  * proves nothing was sent, the submission id travels as the Idempotency-Key, and
  * an unconfirmed submission holds the slot on the server until it is resolved or
  * knowingly released (checklist A, B 3).
@@ -73,6 +74,7 @@ jest.mock('@/server/demand-commands', () => {
 });
 
 Object.assign(process.env, {
+  WEB_PROCUREMENT_DEMAND_ROLES: 'PROCUREMENT_USER',
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -138,6 +140,7 @@ async function sendAndLose(fields = VALID) {
 }
 
 beforeEach(() => {
+  process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
   currentSession.mockResolvedValue(SESSION);
   submitDemand.mockReset();
   submitDemand.mockResolvedValue(CREATED);
@@ -145,6 +148,67 @@ beforeEach(() => {
   useUnresolvedStore(memoryUnresolvedStore());
 });
 afterEach(() => jest.restoreAllMocks());
+
+describe.each([
+  {
+    change: 'procurement is disabled',
+    revoke: () => {
+      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+        provinceId: 'test',
+        modules: ['parts'],
+      });
+    },
+  },
+  {
+    change: 'only another organization retains the demand role',
+    revoke: () => {
+      currentSession.mockResolvedValue({
+        ...SESSION,
+        accessToken: actingAccessToken('ORG-SECOND', ['PROCUREMENT_USER'], {
+          org_ids: [SESSION.organizationId, 'ORG-SECOND'],
+          org_roles: [`${SESSION.organizationId}:DRIVER`, 'ORG-SECOND:PROCUREMENT_USER'],
+        }),
+      });
+    },
+  },
+])('signed submissions after $change', ({ revoke }) => {
+  it('refuses a fresh form before reservation or dispatch', async () => {
+    const store = memoryUnresolvedStore();
+    useUnresolvedStore(store);
+    const reserve = jest.spyOn(store, 'reserve');
+    const form = formData();
+    revoke();
+
+    expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'SUBMISSION' });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(submitDemand).not.toHaveBeenCalled();
+    expect(await held()).toEqual({ kind: 'NONE' });
+  });
+
+  it('leaves the hold untouched until the same retry is authorized again', async () => {
+    const store = memoryUnresolvedStore();
+    useUnresolvedStore(store);
+    const form = await sendAndLose();
+    const pending = await heldRequest();
+    const reserve = jest.spyOn(store, 'reserve');
+    const settle = jest.spyOn(store, 'settle');
+    revoke();
+
+    expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'SUBMISSION' });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+    expect(submitDemand).toHaveBeenCalledTimes(1);
+    expect(await heldRequest()).toEqual(pending);
+
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    currentSession.mockResolvedValue(SESSION);
+    submitDemand.mockResolvedValue(CREATED);
+    await expect(submit(form)).rejects.toThrow('NEXT_REDIRECT:');
+    expect(submitDemand).toHaveBeenCalledTimes(2);
+    expect(submitDemand.mock.calls[1]).toEqual(submitDemand.mock.calls[0]);
+    expect(await held()).toEqual({ kind: 'NONE' });
+  });
+});
 
 describe('what is refused before anything is sent', () => {
   it.each([
