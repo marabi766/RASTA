@@ -76,7 +76,17 @@ function visibleEvents(entries: Activity): Activity {
 export function restrictedAssetTimeline(body: unknown): z.infer<typeof timeline> | undefined {
   const parsed = timeline.safeParse(body);
   if (!parsed.success) return undefined;
-  return { ...parsed.data, items: visibleEvents(parsed.data.items) };
+  const { data } = parsed;
+  const items = visibleEvents(data.items);
+  // An older upstream may have paginated on a row we just removed. Never
+  // forward that identifier or advertise a continuation we cannot verify.
+  if (
+    data.nextCursor &&
+    data.items.some((entry) => entry['id'] === data.nextCursor && !items.includes(entry))
+  ) {
+    return { items, nextCursor: null, hasMore: false };
+  }
+  return { ...data, items };
 }
 
 export function restrictedAssetDossier(body: unknown): z.infer<typeof dossier> | undefined {

@@ -1,4 +1,27 @@
-import { restrictedAssetDossier } from './province-asset-views';
+import { restrictedAssetDossier, restrictedAssetTimeline } from './province-asset-views';
+
+describe('restricted timeline disclosure', () => {
+  const inspection = { id: 'public', category: 'INSPECTION' };
+  const hidden = { id: 'private', category: 'DOCUMENT', detail: { kind: 'OTHER', claimId: null } };
+
+  it('discards a legacy cursor identifying a removed event', () => {
+    for (const visible of [[], [inspection]]) {
+      expect(
+        restrictedAssetTimeline({
+          items: [...visible, hidden],
+          hasMore: true,
+          nextCursor: hidden.id,
+        }),
+      ).toStrictEqual({ items: visible, hasMore: false, nextCursor: null });
+    }
+  });
+
+  it('preserves a visible continuation across repeated projections', () => {
+    const page = { items: [inspection], nextCursor: inspection.id, hasMore: true };
+    const filtered = restrictedAssetTimeline({ ...page, items: [hidden, inspection] });
+    expect(restrictedAssetTimeline(filtered)).toStrictEqual(page);
+  });
+});
 
 const restriction = 'اعزام این دستگاه محدود شده است';
 const status = 'Asset status is OUT_OF_SERVICE';
