@@ -2,6 +2,7 @@ import { render } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import type { DemoMode } from '@/lib/demo-mode';
+import { saveUnresolvedOrder } from '@/lib/unresolved-order';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 
 import { OffersScreen } from './OffersScreen';
@@ -95,6 +96,24 @@ describe('the order section while the provider is unknown (Q-14)', () => {
 });
 
 describe('the order section', () => {
+  it('keeps recovery available when the last external offer disappears', () => {
+    const submissionId = 'sub_PREVIOUS_ORDER';
+    const values = { offerId: 'OFR_1', quantity: '3', offerStamp: 'stamp-original' };
+    try {
+      saveUnresolvedOrder('PRD_1', { submissionId, values, correlationId: null }, ORDERING.binding);
+      const { getByRole, queryByText } = screen(page());
+      const form = getByRole('form', { name: 'ثبت سفارش' });
+      expect(form).toHaveTextContent(/ممکن است سفارش ثبت شده باشد/);
+      expect(form.querySelector('[name="submission"]')).toHaveValue(submissionId);
+      expect(form.querySelector('[name="offerStamp:OFR_1"]')).toHaveValue(values.offerStamp);
+      expect(getByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeEnabled();
+      expect(queryByText('شروع سفارش تازه')).toBeNull();
+      expect(form.querySelector('select')).toBeNull();
+    } finally {
+      window.sessionStorage.clear();
+    }
+  });
+
   it('offers the form with the offers of other organizations', () => {
     const { getByRole, container } = screen(
       page(OFFER('OFR_1', 'ORG-DEH-0002'), OFFER('OFR_2', 'ORG-DEH-0003')),

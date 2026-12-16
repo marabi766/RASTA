@@ -4,7 +4,7 @@ import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import Link from 'next/link';
 import { useCallback, useState } from 'react';
 
-import { Alert, Button, Field, controlClassName } from '@/ui';
+import { Alert, Button, EmptyState, Field, controlClassName } from '@/ui';
 import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatMoney, toPersianDigits } from '@/lib/format';
@@ -99,10 +99,14 @@ export function PlaceOrderForm(props: PlaceOrderFormProps) {
       : null;
   };
   return (
-    <UnresolvedForm source={orderQuarantine} account={binding} scope={productId} restore={restore}>
-      {(restored) => (
-        <OrderForm key={props.submissionId} {...props} initial={restored ?? IDLE_PLACE_ORDER_FORM} />
-      )}
+    <UnresolvedForm
+      key={props.submissionId}
+      source={orderQuarantine}
+      account={binding}
+      scope={productId}
+      restore={restore}
+    >
+      {(restored) => <OrderForm {...props} initial={restored ?? IDLE_PLACE_ORDER_FORM} />}
     </UnresolvedForm>
   );
 }
@@ -211,8 +215,7 @@ function OrderForm({
     [productId, binding, sessionMaxAgeSeconds],
   );
   const [state, action, pending] = useSlotActionState(send, initial);
-  // Each definite refusal rotates the entry's submission id. Keep missing offers
-  // above that keyed entry, only for this page's snapshot of the offers.
+  // Keep missing offers across refusals, only for this page's snapshot.
   const [missing, setMissing] = useState<ReadonlySet<string>>(() => new Set());
   if (state.kind === 'NOT_FOUND' && !missing.has(state.values.offerId)) {
     setMissing(new Set(missing).add(state.values.offerId));
@@ -234,6 +237,16 @@ function OrderForm({
 
   if (state.kind === 'OFFER_CHANGED') {
     return <OfferChanged state={state} newOrderHref={newOrderHref} />;
+  }
+
+  // An empty catalogue rules out a fresh order, never a replay of a prior send.
+  if (offers.length === 0) {
+    return (
+      <EmptyState
+        title="پیشنهادی برای سفارش نیست"
+        description="هیچ پیشنهاد منتشرشده‌ای از سازمانی غیر از سازمان شما برای این کالا یا خدمت نیست."
+      />
+    );
   }
 
   const kept = state.kind === 'INVALID' || state.kind === 'NOT_FOUND';
@@ -516,8 +529,7 @@ function OfferChanged({
 }
 
 /**
- * Sent, maybe placed, not confirmed. The service stores its idempotency answer
- * after the order's transaction, so even a 5xx can follow a committed order —
+ * Sent, maybe placed, not confirmed. A response can be lost after commit —
  * this never says "not placed". The retry re-sends the kept values under the kept
  * submission id (the service replays or completes the first request); starting a
  * new order is a separate, labelled action and the only one that mints a new id.
@@ -544,7 +556,8 @@ function UnconfirmedOrder({
   // A restored order from another login, or a call the gate refused because the
   // session ended: its id cannot be sent now, and sending it after a re-login is
   // not an option either (the id is bound to the old login).
-  const canRetry = !state.viewOnly && !state.sessionEnded;
+  const canRetry = !state.viewOnly && !state.sessionEnded && state.values.offerStamp !== '';
+  const canStartNew = !pending && offers.length > 0;
   return (
     <form action={action} aria-labelledby="place-order-heading" className="flex flex-col gap-4">
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
@@ -596,6 +609,12 @@ function UnconfirmedOrder({
         {offer ? `${offer.supplierOrganizationId} — ` : ''}
         تعداد {toPersianDigits(state.values.quantity)}
       </p>
+      {canRetry ? (
+        <p className="text-sm text-content-muted">
+          درخواست با همان نسخهٔ پیشنهاد و تعداد اولیه فرستاده می‌شود. اگر سفارش ثبت شود، ممکن است
+          مبلغ آن از کیف پول شبیه‌سازی‌شدهٔ سازمان نگه داشته شود. سامانه به بانک واقعی وصل نیست.
+        </p>
+      ) : null}
       <div className="flex flex-wrap gap-2">
         {canRetry ? (
           <Button type="submit" disabled={pending}>
@@ -603,19 +622,23 @@ function UnconfirmedOrder({
           </Button>
         ) : null}
         {/* A full navigation: the page mints a fresh submission id. Forgets the unresolved order first. */}
-        <a
-          href={newOrderHref}
-          {...setAsideOnOpen(onStartNew)}
-          className="underline self-center text-sm"
-        >
-          شروع سفارش تازه
-        </a>
+        {canStartNew ? (
+          <a
+            href={newOrderHref}
+            {...setAsideOnOpen(onStartNew)}
+            className="underline self-center text-sm"
+          >
+            شروع سفارش تازه
+          </a>
+        ) : null}
       </div>
       <p className="text-sm text-content-muted">
         {canRetry
           ? '«ارسال دوباره» همان درخواست را با همان شناسهٔ ارسال می‌فرستد و ممکن است سفارش پیشین را برگرداند، اما این تضمین نیست؛ فهرست سفارش‌ها مرجع است. '
           : 'فهرست سفارش‌ها مرجع است. '}
-        «شروع سفارش تازه» درخواست جدیدی است.
+        {canStartNew
+          ? '«شروع سفارش تازه» درخواست جدیدی است و ممکن است به ثبت سفارش تکراری بینجامد.'
+          : null}
       </p>
     </form>
   );

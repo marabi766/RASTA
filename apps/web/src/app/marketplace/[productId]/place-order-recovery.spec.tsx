@@ -324,6 +324,50 @@ describe('an unresolved order survives a navigation (F1)', () => {
     expect(container.querySelector('[name="submission"]')).not.toHaveValue(PAGE_KEY);
   });
 
+  it('a refresh after a lost response restores the first key and stamp despite a reprice', async () => {
+    submit.mockRejectedValueOnce(new Error('lost response'));
+    const first = render(<PlaceOrderForm {...pageProps()} />);
+    await fillAndSend(first.container);
+    first.rerender(
+      <PlaceOrderForm
+        {...pageProps({
+          submissionId: KEY,
+          offers: [{ ...OFFER, version: 2, unitPriceMinor: '500000' }],
+          offerStamps: { [OFFER.id]: 'stamp-new' },
+        })}
+      />,
+    );
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.getByText(/ممکن است سفارش ثبت شده باشد/)).toBeInTheDocument();
+    submit.mockResolvedValueOnce({ ...UNCONFIRMED, submissionId: PAGE_KEY, retryRefused: true });
+    await retry(first.container);
+    const form = submit.mock.calls[1]![1];
+    expect(form.get('submission')).toBe(PAGE_KEY);
+    expect(form.get('offerStamp:OFR_1')).toBe('stamp-OFR_1');
+    expect(stored()).toMatchObject({ submissionId: PAGE_KEY, values: UNCONFIRMED.values });
+  });
+
+  it('cannot start a second order while a retry is in flight', async () => {
+    plant();
+    let answer!: (state: PlaceOrderFormState) => void;
+    submit.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    const { container } = loadPage();
+    await retry(container);
+    expect(screen.queryByRole('link', { name: 'شروع سفارش تازه' })).toBeNull();
+    expect(screen.getByRole('button')).toBeDisabled();
+    await act(async () => answer({ ...UNCONFIRMED, retryRefused: true }));
+    expect(screen.getByRole('link', { name: 'شروع سفارش تازه' })).toBeInTheDocument();
+    expect(stored()).toMatchObject({ submissionId: KEY });
+  });
+
+  it('does not substitute a fresh stamp for a legacy request without one', () => {
+    plant({ values: { offerId: 'OFR_1', quantity: '3' } });
+    loadPage();
+    expect(screen.getByText(/ممکن است سفارش ثبت شده باشد/)).toBeInTheDocument();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(stored()).toMatchObject({ submissionId: KEY });
+  });
+
   it('a retry sends the remembered key and values', async () => {
     plant();
     submit.mockResolvedValueOnce({ ...UNCONFIRMED, retryUnknown: true });

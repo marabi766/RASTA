@@ -297,7 +297,47 @@ describe('placing an order — what the service answers', () => {
     expect(firstCall[2]).toBe(submission);
   });
 
-  // Order commits, recording the idempotency response fails (UNCONFIRMED); the
+  it.each(['submission', 'quantity', 'offer', 'version'] as const)(
+    'does not dispatch a retry with a different valid %s',
+    async (change) => {
+      const submission = mintSubmissionId(SESSION);
+      placeOrder.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME', correlationId: 'COR_FIRST' });
+      const first = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, formData(GOOD, { submission }));
+      const offerId = change === 'offer' ? 'OFR_OTHER' : GOOD.offerId;
+      const retry = formData(
+        {
+          offerId,
+          quantity: change === 'quantity' ? '4' : GOOD.quantity,
+          offerStamp:
+            change === 'version' || change === 'offer'
+              ? stampOffer(SESSION, {
+                  id: offerId,
+                  version: change === 'version' ? DRAWN + 1 : DRAWN,
+                })
+              : GOOD.offerStamp,
+        },
+        { submission: change === 'submission' ? mintSubmissionId(SESSION) : submission },
+      );
+      expect(await submitPlaceOrder(first, retry)).toEqual({ ...first, retryRefused: true });
+      expect(placeOrder).toHaveBeenCalledTimes(1);
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['viewOnly', 'sessionEnded'] as const)('never resends a %s order', async (reason) => {
+    const submission = mintSubmissionId(SESSION);
+    const previous = {
+      kind: 'UNCONFIRMED',
+      submissionId: submission,
+      correlationId: 'COR_FIRST',
+      values: GOOD,
+      [reason]: true,
+    } as const;
+    expect(await submitPlaceOrder(previous, formData(GOOD, { submission }))).toEqual(previous);
+    expect(placeOrder).not.toHaveBeenCalled();
+  });
+
+  // Order commits, the response is lost (UNCONFIRMED), then the
   // record expires and the offer is withdrawn: pricing refuses the retry before
   // the order-key check. A refusal proves nothing about the first request.
   it.each([

@@ -40,8 +40,9 @@ export async function submitPlaceOrder(
   previous: PlaceOrderFormState,
   form: FormData,
 ): Promise<PlaceOrderFormState> {
-  const state = await attempt(form);
+  const state = await attempt(form, previous);
   if (previous.kind !== 'UNCONFIRMED') return state;
+  if (previous.viewOnly || previous.sessionEnded) return previous;
 
   // A retry of an unconfirmed submission: no answer to it but a successful one
   // (which redirects, above) may claim the first request did not commit. The
@@ -64,7 +65,10 @@ function sentQuantity(request: PlaceOrderRequest): string {
   return String(request.lines[0].quantity);
 }
 
-async function attempt(form: FormData): Promise<PlaceOrderFormState> {
+async function attempt(
+  form: FormData,
+  previous: PlaceOrderFormState,
+): Promise<PlaceOrderFormState> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
 
@@ -75,6 +79,19 @@ async function attempt(form: FormData): Promise<PlaceOrderFormState> {
   if (!isBoundSubmissionId(submissionId, session)) return { kind: 'REFUSED', reason: 'SUBMISSION' };
 
   const values = placeOrderFormValues(form);
+  // A second valid key could create a second order. The previous view can only
+  // restrict dispatch: the session, key and signed stamp still verify independently.
+  if (
+    previous.kind === 'UNCONFIRMED' &&
+    (previous.viewOnly ||
+      previous.sessionEnded ||
+      submissionId !== previous.submissionId ||
+      values.offerId !== previous.values?.offerId ||
+      values.quantity !== previous.values.quantity ||
+      values.offerStamp !== previous.values.offerStamp)
+  ) {
+    return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  }
   const parsed = parsePlaceOrderForm(values);
   if (!parsed.ok) {
     return {

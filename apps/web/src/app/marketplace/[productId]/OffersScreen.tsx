@@ -226,11 +226,6 @@ function OrderSection({
       {/* Placing an order holds its amount in escrow: not offered while the provider is unknown (Q-14). */}
       {!mayOffer(demoMode, MONEY_EFFECTS.placeOrder) ? (
         <MoneyActionWithheld title="ثبت سفارش اکنون در دسترس نیست" />
-      ) : orderable.length === 0 ? (
-        <EmptyState
-          title="پیشنهادی برای سفارش نیست"
-          description="هیچ پیشنهاد منتشرشده‌ای از سازمانی غیر از سازمان شما برای این کالا یا خدمت نیست."
-        />
       ) : (
         <PlaceOrderForm
           offers={orderable}
