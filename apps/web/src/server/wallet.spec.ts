@@ -138,10 +138,12 @@ describe('the wallet', () => {
     expect(await withFetch(impl, () => fetchWallet(SESSION))).toMatchObject({ kind: 'MALFORMED' });
   });
 
-  it('checks the requested currency even when it differs from the default', async () => {
+  it('withholds unsupported wallet currencies even when the response matches the request', async () => {
     const { impl } = answering({ ...WALLET, currency: 'USD' });
-    expect((await withFetch(impl, () => fetchWallet(SESSION, 'USD'))).kind).toBe('OK');
-    expect((await withFetch(impl, () => fetchWallet(SESSION, 'EUR'))).kind).toBe('MALFORMED');
+    expect((await withFetch(impl, () => fetchWallet(SESSION, 'USD'))).kind).toBe('MALFORMED');
+    expect((await withFetch(answering(WALLET).impl, () => fetchWallet(SESSION, 'EUR'))).kind).toBe(
+      'MALFORMED',
+    );
   });
 
   it.each(['organizationId', 'currency'])('rejects a wallet missing %s', async (field) => {

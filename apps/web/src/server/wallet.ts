@@ -63,7 +63,7 @@ const balancesSchema = z
 const walletSchema = balancesSchema.safeExtend({
   id: walletIdSchema,
   organizationId: z.string(),
-  currency: z.string(),
+  currency: z.literal(IRR.code),
   status: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -75,7 +75,7 @@ const holdSchema = z.object({
   id: z.string(),
   walletId: walletIdSchema,
   amountMinor: boundedPositiveMinor,
-  currency: z.string(),
+  currency: z.literal(IRR.code),
   status: z.string(),
   reference: z.string(),
   referenceType: z.string(),
@@ -224,9 +224,7 @@ export function fetchHolds(
   return read(
     session,
     `/v1/wallets/${encodeURIComponent(walletId)}/holds${query ? `?${query}` : ''}`,
-    holdsPageSchema.refine(({ items }) =>
-      items.every((hold) => hold.walletId === walletId && hold.currency === IRR.code),
-    ),
+    holdsPageSchema.refine(({ items }) => items.every((hold) => hold.walletId === walletId)),
   );
 }
 
