@@ -132,6 +132,7 @@ export class ReservationController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ReservationView> {
     const request = idempotentRequest(headers);
+    await this.reservations.assertCanEnd(id);
     const keyHash = commandKeyHash(RELEASE_RESERVATION_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReservationView>(
       RELEASE_RESERVATION_ENDPOINT,
@@ -170,6 +171,7 @@ export class ReservationController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ReservationView> {
     const request = idempotentRequest(headers);
+    await this.reservations.assertCanEnd(id);
     const keyHash = commandKeyHash(ISSUE_RESERVATION_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReservationView>(
       ISSUE_RESERVATION_ENDPOINT,

@@ -5,7 +5,16 @@ import { PrismaClient as Owner } from '../src/generated/prisma';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { databaseClock } from '../src/shared/clock';
 import { IdempotencyStore, idempotentRequest } from '../src/shared/idempotency';
-import { actor, client, key, orgAdmin, startApi, type ApiHarness } from './api-helpers';
+import {
+  actor,
+  client,
+  key,
+  orgAdmin,
+  seedShipment,
+  seedStock,
+  startApi,
+  type ApiHarness,
+} from './api-helpers';
 import {
   cleanup,
   newOrderLineId,
@@ -325,9 +334,14 @@ describe('Idempotency-Replay-Deadline', () => {
   it('is enforced by every keyed command the API publishes, before its work', async () => {
     const a = org();
     const as = client(api, orgAdmin(a));
+    // Target authorization precedes the replay fence on moves and reservation endings.
+    const { warehouseId, shipmentId } = await seedShipment(api, a, org());
+    const { stockItemId } = await seedStock(api, a, 2, { warehouseId });
+    const reserved = await as.reserve([{ stockItemId, quantity: 1 }]);
+    expect(reserved.status).toBe(201);
+    const reservationId = reserved.body.reservations[0].id as string;
+    const before = (await keysOf(a)).map((row) => row.claimToken).sort();
     const past = String(Date.now() - 1);
-    const warehouseId = 'WHS_00000000000000000000000000';
-    const stockItemId = 'SKI_00000000000000000000000000';
     const missing = '00000000000000000000000000';
     const orderLineId = newOrderLineId();
     const version = { expectedVersion: 1 };
@@ -343,11 +357,11 @@ describe('Idempotency-Replay-Deadline', () => {
         { lines: [{ stockItemId, quantity: 1 }] },
       ],
       'POST /v1/stock/reservations/{id}/release': [
-        `/v1/stock/reservations/RSV_${missing}/release`,
+        `/v1/stock/reservations/${reservationId}/release`,
         version,
       ],
       'POST /v1/stock/reservations/{id}/issue': [
-        `/v1/stock/reservations/RSV_${missing}/issue`,
+        `/v1/stock/reservations/${reservationId}/issue`,
         version,
       ],
       'POST /v1/shipments': [
@@ -358,8 +372,8 @@ describe('Idempotency-Replay-Deadline', () => {
           legs: [{ carrierName: 'Carrier' }],
         },
       ],
-      'POST /v1/shipments/{id}/dispatch': [`/v1/shipments/SHP_${missing}/dispatch`, version],
-      'POST /v1/shipments/{id}/deliver': [`/v1/shipments/SHP_${missing}/deliver`, version],
+      'POST /v1/shipments/{id}/dispatch': [`/v1/shipments/${shipmentId}/dispatch`, version],
+      'POST /v1/shipments/{id}/deliver': [`/v1/shipments/${shipmentId}/deliver`, version],
       'POST /v1/return-shipments': [
         '/v1/return-shipments',
         {
@@ -410,6 +424,6 @@ describe('Idempotency-Replay-Deadline', () => {
         code: 'REPLAY_WINDOW_CLOSED',
       });
     }
-    expect(await keysOf(a)).toEqual([]);
+    expect((await keysOf(a)).map((row) => row.claimToken).sort()).toEqual(before);
   });
 });

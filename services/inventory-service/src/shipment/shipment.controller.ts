@@ -129,6 +129,7 @@ export class ShipmentController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ShipmentView> {
     const request = idempotentRequest(headers);
+    await this.shipments.assertCanMove(id);
     const keyHash = commandKeyHash(DISPATCH_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ShipmentView>(
       DISPATCH_SHIPMENT_ENDPOINT,
@@ -163,6 +164,7 @@ export class ShipmentController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ShipmentView> {
     const request = idempotentRequest(headers);
+    await this.shipments.assertCanMove(id);
     const keyHash = commandKeyHash(DELIVER_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ShipmentView>(
       DELIVER_SHIPMENT_ENDPOINT,

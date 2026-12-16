@@ -245,6 +245,18 @@ export class ReservationService {
 
   // -- release and issue --------------------------------------------------------------------
 
+  /** A replay can name an ended reservation. Check ownership only before key access. */
+  async assertCanEnd(id: string): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    await this.owned(organizationId, id);
+  }
+
+  private async owned(organizationId: string, id: string): Promise<ReservationRow> {
+    const row = await this.reservations.find(organizationId, id);
+    if (!row) throw RastaError.notFound('StockReservation', id);
+    return row;
+  }
+
   /** Ends an ACTIVE reservation without the stock leaving: reserved falls, on hand does not. */
   async release(
     id: string,
@@ -270,8 +282,7 @@ export class ReservationService {
     command: Command<ReservationView>,
   ): Promise<ReservationView> {
     const acting = this.access.assertOperator();
-    const found = await this.reservations.find(acting.organizationId, id);
-    if (!found) throw RastaError.notFound('StockReservation', id);
+    const found = await this.owned(acting.organizationId, id);
     const correlationId = getContext().correlationId;
     const status = kind === 'release' ? 'RELEASED' : 'CONSUMED';
 
@@ -363,9 +374,7 @@ export class ReservationService {
 
   async get(id: string): Promise<ReservationView> {
     const { organizationId } = this.access.assertReader();
-    const row = await this.reservations.find(organizationId, id);
-    if (!row) throw RastaError.notFound('StockReservation', id);
-    return toReservationView(row);
+    return toReservationView(await this.owned(organizationId, id));
   }
 
   async list(query: ListReservationsQuery): Promise<CursorPage<ReservationView>> {

@@ -121,6 +121,13 @@ export class ShipmentService {
 
   // -- dispatch and deliver -----------------------------------------------------------------
 
+  /** Check origin authority before key access. State and version belong to the locked move. */
+  async assertCanMove(id: string): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    const row = await this.visible(id);
+    if (row.organizationId !== organizationId) throw consigneeCannotMove();
+  }
+
   /** CREATED → DISPATCHED: the shipment left its origin warehouse. */
   async dispatch(
     id: string,
@@ -231,11 +238,7 @@ export class ShipmentService {
         id,
         tx,
       );
-      if (asConsignee) {
-        return RastaError.forbidden(
-          'A shipment is moved by the owner of its origin warehouse; its consignee reads it',
-        );
-      }
+      if (asConsignee) return consigneeCannotMove();
     }
     return RastaError.notFound('Shipment', id);
   }
@@ -282,6 +285,12 @@ export class ShipmentService {
     if (!row) throw RastaError.notFound('Shipment', id);
     return row;
   }
+}
+
+function consigneeCannotMove(): RastaError {
+  return RastaError.forbidden(
+    'A shipment is moved by the owner of its origin warehouse; its consignee reads it',
+  );
 }
 
 /** What every shipment event says about the shipment (`@rasta/contracts`, inventory-shipments). */
