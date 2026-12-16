@@ -5,7 +5,16 @@ import { createRequire } from 'node:module';
 
 const WEB_PACKAGE = '@rasta/web';
 const DATABASE_PREFIX = 'DATABASE_URL_';
-const TARGET_PARAMETERS = new Set(['user', 'database', 'dbname', 'db', 'service']);
+const TARGET_PARAMETERS = new Set([
+  'user',
+  'database',
+  'dbname',
+  'db',
+  'service',
+  'host',
+  'hostaddr',
+  'port',
+]);
 
 /**
  * @param {{provinceId: string, modules: readonly string[]}} profile

@@ -228,6 +228,18 @@ test('launch guard requires one explicit restore target for the runtime role', a
     '/rasta_asset?DBNAME=rasta_asset',
     '/rasta_asset?service=other',
     '/rasta_asset?user=rasta_asset',
+    '/rasta_asset?host=other.invalid',
+    '/rasta_asset?hostaddr=192.0.2.1',
+    '/rasta_asset?port=6543',
+    '/rasta_asset?HoSt=db.invalid',
+    '/rasta_asset?HostAddr=192.0.2.1',
+    '/rasta_asset?PoRt=5432',
+    '/rasta_asset?schema=public&h%6Fst=other.invalid',
+    '/rasta_asset?host%61ddr=192.0.2.1',
+    '/rasta_asset?sslmode=require&%70ort=6543',
+    '/rasta_asset?host=db.invalid&host=other.invalid',
+    '/rasta_asset?hostaddr=192.0.2.1&hostaddr=192.0.2.2',
+    '/rasta_asset?port=6543&port=5432',
   ]) {
     await t.test(target || 'absent path', () => {
       const result = start('asset-service', { DATABASE_URL_ASSET: assetServer + target });
