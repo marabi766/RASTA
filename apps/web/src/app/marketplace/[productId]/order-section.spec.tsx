@@ -1,6 +1,7 @@
 import { render } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
+import type { SupplierSummary } from '@/server/suppliers';
 import type { DemoMode } from '@/lib/demo-mode';
 import { saveUnresolvedOrder } from '@/lib/unresolved-order';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
@@ -49,11 +50,29 @@ const ORDERING = {
   sessionMaxAgeSeconds: 3600,
 };
 
+function qualified(organizationId: string): SupplierSummary {
+  return {
+    id: 'SUP_' + organizationId,
+    organizationId,
+    displayName: 'بازرگانی البرز',
+    status: 'ACTIVE',
+    capabilities: ['GOODS_SUPPLY'],
+    qualifiedFor: ['GOODS_SUPPLY'],
+    registeredAt: '2026-08-01T08:00:00.000Z',
+  };
+}
+
 function screen(
   offers: ReadResult<OffersPage>,
   ordering: typeof ORDERING | null = ORDERING,
   product: ReadResult<Product> = { kind: 'OK', data: PRODUCT },
   demoMode: DemoMode = 'SIMULATED',
+  suppliers = new Map(
+    (offers.kind === 'OK' ? offers.data.items : []).map(({ supplierOrganizationId: id }) => [
+      id,
+      qualified(id),
+    ]),
+  ),
 ) {
   return render(
     <OffersScreen
@@ -61,6 +80,7 @@ function screen(
       demoMode={demoMode}
       product={product}
       offers={offers}
+      suppliers={suppliers}
       productId="PRD_1"
       sort="PRICE_ASC"
       ordering={ordering ?? undefined}
@@ -139,23 +159,82 @@ describe('the order section', () => {
     expect(getByText(/اطلاعات پیشنهادها معتبر نیست/)).toBeInTheDocument();
   });
 
-  it('keeps recovery available when the last external offer disappears', () => {
-    const submissionId = 'sub_PREVIOUS_ORDER';
-    const values = { offerId: 'OFR_1', quantity: '3', offerStamp: 'stamp-original' };
-    try {
-      saveUnresolvedOrder('PRD_1', { submissionId, values, correlationId: null }, ORDERING.binding);
-      const { getByRole, queryByText } = screen(page());
-      const form = getByRole('form', { name: 'ثبت سفارش' });
-      expect(form).toHaveTextContent(/ممکن است سفارش ثبت شده باشد/);
-      expect(form.querySelector('[name="submission"]')).toHaveValue(submissionId);
-      expect(form.querySelector('[name="offerStamp:OFR_1"]')).toHaveValue(values.offerStamp);
-      expect(getByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeEnabled();
-      expect(queryByText('شروع سفارش تازه')).toBeNull();
-      expect(form.querySelector('select')).toBeNull();
-    } finally {
-      window.sessionStorage.clear();
-    }
+  const suspended: SupplierSummary = {
+    ...qualified(first.supplierOrganizationId),
+    status: 'SUSPENDED',
+  };
+
+  it('only signs and presents confirmed external suppliers for new orders', () => {
+    const stampOffer = jest.fn(ORDERING.stampOffer);
+    const valid = OFFER('OFR_5', 'ORG_5');
+    const { getByRole, getByText } = screen(
+      page(first, OFFER('OFR_2', 'ORG_2'), OFFER('OFR_3', 'ORG_3'), OFFER('OFR_4', 'ORG_4'), valid),
+      { ...ORDERING, stampOffer },
+      undefined,
+      undefined,
+      new Map<string, SupplierSummary>([
+        [suspended.organizationId, suspended],
+        ['ORG_2', { ...qualified('ORG_2'), qualifiedFor: [] }],
+        ['ORG_3', qualified('ORG_5')],
+        ['ORG_5', qualified('ORG_5')],
+      ]),
+    );
+    expect(getByText('معلق')).toBeInTheDocument();
+    expect(stampOffer.mock.calls).toEqual([[valid]]);
+    const form = getByRole('form', { name: 'ثبت سفارش' });
+    expect([...form.querySelectorAll('option')].map((option) => option.value)).toEqual([
+      '',
+      valid.id,
+    ]);
+    expect(form.querySelectorAll('[name^="offerStamp:"]')).toHaveLength(1);
+    expect(form.querySelector('[name="offerStamp:OFR_5"]')).toHaveValue('stamp-OFR_5');
   });
+
+  it('does not sign offers when the directory is unavailable', () => {
+    const stampOffer = jest.fn(ORDERING.stampOffer);
+    const { queryByRole } = screen(
+      page(first),
+      { ...ORDERING, stampOffer },
+      undefined,
+      undefined,
+      new Map(),
+    );
+    expect(stampOffer).not.toHaveBeenCalled();
+    expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+  });
+
+  it.each([page(), page(first)])(
+    'keeps recovery available after withdrawal or suspension %#',
+    (offers) => {
+      const submissionId = 'sub_PREVIOUS_ORDER';
+      const values = { offerId: 'OFR_1', quantity: '3', offerStamp: 'stamp-original' };
+      try {
+        saveUnresolvedOrder(
+          'PRD_1',
+          { submissionId, values, correlationId: null },
+          ORDERING.binding,
+        );
+        const stampOffer = jest.fn(ORDERING.stampOffer);
+        const { getByRole, queryByText } = screen(
+          offers,
+          { ...ORDERING, stampOffer },
+          undefined,
+          undefined,
+          new Map([[suspended.organizationId, suspended]]),
+        );
+        expect(stampOffer).not.toHaveBeenCalled();
+        const form = getByRole('form', { name: 'ثبت سفارش' });
+        expect(form).toHaveTextContent(/ممکن است سفارش ثبت شده باشد/);
+        expect(form.querySelector('[name="submission"]')).toHaveValue(submissionId);
+        expect(form.querySelector('[name="offerStamp:OFR_1"]')).toHaveValue(values.offerStamp);
+        expect(getByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeEnabled();
+        expect(queryByText('شروع سفارش تازه')).toBeNull();
+        expect(form.querySelector('select')).toBeNull();
+      } finally {
+        window.sessionStorage.clear();
+      }
+    },
+  );
 
   it('offers the form with the offers of other organizations', () => {
     const { getByRole, container } = screen(

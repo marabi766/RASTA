@@ -220,10 +220,12 @@ function OrderSection({
 }) {
   // A plain link back to this page: a full navigation, so a new submission id is minted.
   const newOrderHref = `/marketplace/${encodeURIComponent(productId)}`;
-  // An organization cannot order from itself; the service refuses it, and
-  // offering the choice only to refuse it would be a form built to fail.
+  // Keep the full comparison visible, but only sign offers with confirmed standing.
   const orderable = offers.items.filter(
-    (offer) => offer.supplierOrganizationId !== ordering.organizationId,
+    ({ supplierOrganizationId }) =>
+      supplierOrganizationId !== ordering.organizationId &&
+      offerSupplierStanding(supplierOrganizationId, suppliers.get(supplierOrganizationId)).state ===
+        'QUALIFIED',
   );
 
   return (
