@@ -168,22 +168,22 @@ describe('province worker lifecycle', () => {
       }));
       const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
       const stop = jest.spyOn(EventConsumer.prototype, 'stop').mockResolvedValue(undefined);
+      // Resolve the consumers' real service graph. Only the account write needs a stand-in.
+      const ensureAccounts = jest
+        .spyOn(LedgerService.prototype, 'ensurePlatformAccounts')
+        .mockResolvedValue(undefined);
       const builder = Test.createTestingModule({ imports: [AppModule.forRoot(env)] })
         .overrideProvider(LOGGER)
-        .useValue({})
-        .overrideProvider(LedgerService)
-        .useValue({ ensurePlatformAccounts: jest.fn().mockResolvedValue(undefined) })
-        .overrideProvider(RewardService)
-        .useValue({})
-        .overrideProvider(TransactionService)
         .useValue({});
       for (const peer of peers) builder.overrideProvider(peer.provide).useValue(peer.useValue);
       const module = await builder.compile();
       try {
-        expect(module.get<EconomicEnv>(ENV).RASTA_PROVINCE_PROFILE).toBe(
-          env.RASTA_PROVINCE_PROFILE,
-        );
+        expect(module.get<EconomicEnv>(ENV)).toBe(env);
+        expect(module.get(TransactionService)).toBeInstanceOf(TransactionService);
+        expect(module.get(RewardService)).toBeInstanceOf(RewardService);
         await module.init();
+        expect(ensureAccounts).toHaveBeenCalledTimes(1);
+        expect(ensureAccounts.mock.contexts[0]).toBe(module.get(LedgerService));
         expect(start).toHaveBeenCalledTimes(groups.length);
         for (const group of groups) {
           expect(start.mock.contexts).toContainEqual(
