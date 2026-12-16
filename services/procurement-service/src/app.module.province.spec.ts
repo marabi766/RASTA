@@ -32,7 +32,7 @@ import { rfqCloseDue, windowSweepDue } from './observability/metrics';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { PrismaService } from './prisma/prisma.service';
-import type { EnvKekProvider } from './rfq/key-provider';
+import { EnvKekProvider } from './rfq/key-provider';
 import { RfqCloseSweeper } from './rfq/rfq-close.sweeper';
 import { RfqRepository } from './rfq/rfq.repository';
 import { DatabaseClock } from './shared/clock';
@@ -92,8 +92,14 @@ function boot(...modules: ProvinceModule[]): ReturnType<typeof bootProfile> {
   return bootProfile(modules);
 }
 
-async function bootProfile(modules: readonly ProvinceModule[], opening?: RfqOpeningRegistration) {
+async function bootProfile(
+  modules: readonly ProvinceModule[],
+  opening?: RfqOpeningRegistration,
+  kek?: string,
+) {
   const startup = loadProcurementRuntimeEnv({
+    PROCUREMENT_RFQ_KEKS: kek && `synthetic:${kek}`,
+    PROCUREMENT_RFQ_KEK_CURRENT: kek && 'synthetic',
     RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'آزمایش', modules }),
     NODE_ENV: 'test',
     KAFKA_BROKERS: 'localhost:9092',
@@ -337,23 +343,35 @@ class OpeningControllerProbe {
 }
 
 it.each([
-  { modules: ['parts', 'procurement', 'rfq'], enabled: true },
-  { modules: ['parts', 'procurement'], enabled: false },
+  { modules: ['parts', 'procurement', 'rfq'], enabled: true, register: true },
+  { modules: ['parts', 'procurement'], enabled: false, register: true },
+  { modules: ['parts', 'procurement'], enabled: false, register: false },
+  { modules: ['parts'], enabled: false, register: false },
 ] as const)(
-  'gates the registered opening controller with $modules',
-  async ({ modules, enabled }) => {
-    const { app, enqueue } = await bootProfile(modules, {
+  'gates opening with $modules and registration=$register',
+  async ({ modules, enabled, register }) => {
+    const identity = liveMemberships();
+    const { check } = new OpeningMembershipsProbe();
+    const memberships = jest.fn(() => ({ check }));
+    const evidence = jest.fn(() => ({}));
+    const registration: RfqOpeningRegistration = {
       controller: OpeningControllerProbe,
-      memberships: OpeningMembershipsProbe,
-      providers: [OpeningProbe],
-    });
+      memberships: { provide: OpeningMembershipsProbe, useFactory: memberships },
+      providers: [OpeningProbe, { provide: Symbol('evidence'), useFactory: evidence }],
+    };
+    const configured = jest.spyOn(EnvKekProvider.prototype, 'configured', 'get');
+    const unwrap = jest.spyOn(EnvKekProvider.prototype, 'unwrap');
+    const wrap = jest.spyOn(EnvKekProvider.prototype, 'wrap');
+    // Even a well-formed key left in the environment must stay out of a disabled provider.
+    const { app, enqueue, repository } = await bootProfile(
+      modules,
+      register ? registration : undefined,
+      enabled ? undefined : randomBytes(32).toString('base64'),
+    );
     running = app;
-    const { check } = app.get(OpeningMembershipsProbe);
-    const keys = app.get<EnvKekProvider>(RFQ_KEY_PROVIDER);
-    const configured = jest.spyOn(keys, 'configured', 'get');
-    const unwrap = jest.spyOn(keys, 'unwrap');
     const api = request(app.getHttpServer());
-    const path = '/v1/rfqs/R1/open-quotations';
+    const id = 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA';
+    const path = `/v1/rfqs/${id}/open-quotations`;
     await api.post(path).expect(401);
     await api.post(path).set('Authorization', 'Bearer reader').expect(403);
     expect(check).not.toHaveBeenCalled();
@@ -362,13 +380,22 @@ it.each([
     const result = await api
       .post(path)
       .set('Authorization', 'Bearer synthetic')
+      .set('Idempotency-Key', 'synthetic-opening-command')
+      .send({ expectedVersion: 1 })
       .expect(enabled ? 503 : 403);
     expect(result.body).toMatchObject({ code: enabled ? 'UPSTREAM_UNAVAILABLE' : 'FORBIDDEN' });
+    expect(memberships).toHaveBeenCalledTimes(Number(enabled));
+    expect(evidence).toHaveBeenCalledTimes(Number(enabled));
+    expect(identity.reads).toBe(0);
     expect(check).toHaveBeenCalledTimes(Number(enabled));
-    if (enabled) expect(check).toHaveBeenCalledWith('ORG-A', 'R1');
+    if (enabled) expect(check).toHaveBeenCalledWith(buyerId, id);
     expect(configured).toHaveBeenCalledTimes(Number(enabled));
     expect(unwrap).not.toHaveBeenCalled();
+    expect(wrap).not.toHaveBeenCalled();
+    expect(repository.lockRfq).not.toHaveBeenCalled();
+    expect(repository.moveRfq).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
+    if (!enabled) expect(app.get<EnvKekProvider>(RFQ_KEY_PROVIDER).configured).toBe(false);
   },
 );
 

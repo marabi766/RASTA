@@ -1,6 +1,8 @@
 import {
+  Controller,
   Injectable,
   Module,
+  Post,
   type CanActivate,
   type DynamicModule,
   type ExecutionContext,
@@ -12,6 +14,7 @@ import {
   type Type,
 } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { ApiExcludeController } from '@nestjs/swagger';
 import {
   AllExceptionsFilter,
   AuthGuard,
@@ -24,6 +27,7 @@ import {
   outboxPurgeSettings,
   RastaError,
   RequestContextMiddleware,
+  RequirePlatformUserId,
   RolesGuard,
   TokenVerifier,
   toLogContext,
@@ -91,6 +95,7 @@ import {
 } from './observability/metrics';
 
 const UPKEEP_INTERVAL_MS = 30_000;
+const MODULE_DISABLED = 'Module disabled for this deployment';
 
 /** The opening controller and its membership dependency must be installed together. */
 export interface RfqOpeningRegistration {
@@ -99,15 +104,30 @@ export interface RfqOpeningRegistration {
   readonly providers: readonly Provider[];
 }
 
+// Preserve the authenticated denial without constructing opening, identity or evidence clients.
+// ProvinceGuard rejects this route before dispatch. Fail closed even if invoked directly.
+@ApiExcludeController()
+@Controller({ path: 'rfqs', version: '1' })
+class DisabledRfqOpeningController {
+  @RequirePlatformUserId()
+  @Post(':id/open-quotations')
+  deny(): never {
+    throw RastaError.forbidden(MODULE_DISABLED);
+  }
+}
+
 /** Project the validated startup environment once, before HTTP or workers can run. */
 class ProcurementSelection {
   readonly procurement: boolean;
   readonly rfq: boolean;
   readonly rfqControllers: ReadonlySet<Type>;
 
-  constructor({ profile }: ProcurementRuntimeEnv, controllers: readonly Type[]) {
+  constructor({ profile }: ProcurementRuntimeEnv, opening?: RfqOpeningRegistration) {
     this.procurement = profile.modules.includes('procurement');
     this.rfq = profile.modules.includes('rfq');
+    const controllers: Type[] = [AggregationRfqController, RfqController, QuotationController];
+    if (!this.rfq) controllers.push(DisabledRfqOpeningController);
+    else if (opening) controllers.push(opening.controller);
     this.rfqControllers = new Set(controllers);
   }
 }
@@ -131,7 +151,7 @@ class ProvinceGuard implements CanActivate {
       default:
         if (this.selection.rfq && this.selection.rfqControllers.has(controller)) return true;
     }
-    throw RastaError.forbidden('Module disabled for this deployment');
+    throw RastaError.forbidden(MODULE_DISABLED);
   }
 }
 
@@ -325,9 +345,11 @@ export class ProcurementUpkeep {
     { provide: SUPPLIER_STANDING, useExisting: SupplierStandingClient },
     {
       provide: RFQ_KEY_PROVIDER,
-      inject: [ENV],
-      useFactory: (env: ProcurementEnv) =>
-        new EnvKekProvider(env.PROCUREMENT_RFQ_KEKS, env.PROCUREMENT_RFQ_KEK_CURRENT),
+      inject: [ENV, ProcurementSelection],
+      useFactory: (env: ProcurementEnv, selection: ProcurementSelection): EnvKekProvider =>
+        selection.rfq
+          ? new EnvKekProvider(env.PROCUREMENT_RFQ_KEKS, env.PROCUREMENT_RFQ_KEK_CURRENT)
+          : new EnvKekProvider(undefined, undefined),
     },
     // ADR-070 § 4, plan PR 8: an invited supplier's sealed quotation and the RFQ's receipt chain.
     QuotationRepository,
@@ -485,15 +507,14 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
 
   static forRoot(env: ProcurementRuntimeEnv, opening?: RfqOpeningRegistration): DynamicModule {
     // Keep routes mounted for authenticated 403s. The same explicit list scopes ProvinceGuard.
-    const controllers: Type[] = [AggregationRfqController, RfqController, QuotationController];
-    if (opening) controllers.push(opening.controller);
+    const selection = new ProcurementSelection(env, opening);
     return {
       module: AppModule,
-      controllers,
+      controllers: [...selection.rfqControllers],
       providers: [
         { provide: ENV, useValue: env },
-        { provide: ProcurementSelection, useValue: new ProcurementSelection(env, controllers) },
-        ...(opening ? [opening.memberships, ...opening.providers] : []),
+        { provide: ProcurementSelection, useValue: selection },
+        ...(selection.rfq && opening ? [opening.memberships, ...opening.providers] : []),
       ],
     };
   }
