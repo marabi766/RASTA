@@ -39,6 +39,14 @@ it.each([
   profile('inventory', 'rfq'),
   profile('inventory', 'return-shipments'),
   profile('inventory', 'inventory'),
+  '{"provinceId":"a","modules":["procurement"],"mod\\u0075les" : ["inventory"]}',
+  '{"\\u006dodules":["procurement"],"provinceId":"a","modules":["inventory"]}',
+  '{"modules":["inventory"],"\\u006dodules":["procurement"],"provinceId":"a"}',
+  '{"modules":["inventory"],"modules":["inventory"],"provinceId":"a"}',
+  '{"provinceId":"a","modules":["inventory"],"provinceId":"a"}',
+  '{"province\\u0049d":"a","provinceId":"b","modules":["inventory"]}',
+  '{"provinceId":"a\\ud800","modules":["inventory"]}',
+  '{"provinceId":"\\udfff","modules":["inventory"]}',
   profile('inventory', 'unknown'),
   '{"provinceId":"a b","modules":["inventory"]}',
   '{"provinceId":"a","modules":["inventory"],"extra":1}',
@@ -189,6 +197,20 @@ function fixture() {
   };
 }
 
+it('ignores key-like text inside an opaque identifier', () => {
+  const raw = JSON.stringify({ provinceId: 'a"modules":b', modules: ['inventory'] });
+  expect(moduleSelected(raw, 'inventory')).toBe(true);
+});
+
+it('accepts escaped field names and paired surrogates', () => {
+  expect(
+    moduleSelected(
+      '{"mod\\u0075les":["inventory"],"province\\u0049d":"نمونه:\\ud83d\\ude80"}',
+      'inventory',
+    ),
+  ).toBe(true);
+});
+
 it('blocks reads, writes and repeated keys before storage, even for an authenticated operator', async () => {
   const f = fixture();
   const app = await f.boot(profile('parts'));
@@ -239,7 +261,11 @@ it('blocks reads, writes and repeated keys before storage, even for an authentic
   }
 });
 
-it.each([profile('parts'), profile('inventory', 'rfq')])(
+it.each([
+  profile('parts'),
+  profile('inventory', 'rfq'),
+  '{"provinceId":"a","modules":["procurement"],"mod\\u0075les" : ["inventory"]}',
+])(
   'preserves due work under %p and releases each reservation once after reactivation',
   async (raw) => {
     const f = fixture();

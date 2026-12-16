@@ -34,6 +34,16 @@ describe('provincial economic startup', () => {
   });
 
   it.each([
+    {
+      profile: '{"mod\\u0075les":["parts"],"province\\u0049d":"نمونه:\\ud83d\\ude80"}',
+      urls: {},
+      orders: true,
+    },
+    {
+      profile: '{"provinceId":"a","modules":["procurement"],"mod\\u0075les" : ["parts"]}',
+      urls: legacyUrls,
+      orders: false,
+    },
     { profile: parts, urls: {}, orders: true },
     { profile: parts, urls: legacyUrls, orders: true },
     { profile: undefined, urls: legacyUrls, orders: false },

@@ -78,6 +78,14 @@ describe('supplier deployment selection', () => {
     '{"provinceId":"a","modules":["procurement"],"extra":true}',
     '{"provinceId":"a b","modules":["parts"]}',
     '{"provinceId":"a","modules":"parts"}',
+    '{"provinceId":"a","modules":["procurement"],"mod\\u0075les" : ["parts","procurement","rfq"]}',
+    '{"\\u006dodules":["procurement"],"provinceId":"a","modules":["parts","procurement","rfq"]}',
+    '{"modules":["parts","procurement","rfq"],"\\u006dodules":["procurement"],"provinceId":"a"}',
+    '{"modules":["parts","procurement","rfq"],"modules":["parts","procurement","rfq"],"provinceId":"a"}',
+    '{"provinceId":"a","modules":["parts","procurement","rfq"],"provinceId":"a"}',
+    '{"province\\u0049d":"a","provinceId":"b","modules":["parts","procurement","rfq"]}',
+    '{"provinceId":"a\\ud800","modules":["parts","procurement","rfq"]}',
+    '{"provinceId":"\\udfff","modules":["parts","procurement","rfq"]}',
     profile(),
     profile('insurance'),
     profile('parts', 'unknown'),
@@ -176,6 +184,7 @@ describe('supplier deployment selection', () => {
 
   it.each([
     profile('parts'),
+    '{"mod\\u0075les":["parts"],"province\\u0049d":"نمونه:\\ud83d\\ude80"}',
     profile('parts', 'procurement', 'rfq', 'inventory', 'return-shipments'),
   ])('uses only the signed seller in %s', async (raw) => {
     const { suppliers, eligibility, read, expectNoEffects } = harness(raw);

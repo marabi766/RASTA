@@ -272,6 +272,14 @@ describe('OrderSagaWorker liveness (FU-104)', () => {
   it.each([
     undefined,
     '{',
+    '{"provinceId":"a","modules":["procurement"],"mod\\u0075les" : ["parts"]}',
+    '{"\\u006dodules":["procurement"],"provinceId":"a","modules":["parts"]}',
+    '{"modules":["parts"],"\\u006dodules":["procurement"],"provinceId":"a"}',
+    '{"modules":["parts"],"modules":["parts"],"provinceId":"a"}',
+    '{"provinceId":"a","modules":["parts"],"provinceId":"a"}',
+    '{"province\\u0049d":"a","provinceId":"b","modules":["parts"]}',
+    '{"provinceId":"a\\ud800","modules":["parts"]}',
+    '{"provinceId":"\\udfff","modules":["parts"]}',
     JSON.stringify({ provinceId: 'test', modules: ['insurance'] }),
     JSON.stringify({ provinceId: 'test', modules: ['parts', 'rfq'] }),
   ])('never connects or runs a worker without valid parts selection (%#)', async (raw) => {

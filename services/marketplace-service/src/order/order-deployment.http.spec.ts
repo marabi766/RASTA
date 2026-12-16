@@ -85,6 +85,13 @@ describe('direct order HTTP access', () => {
   });
 
   it.each([
+    {
+      path: '',
+      role: buyer,
+      body: placement,
+      profile: '{"provinceId":"a","modules":["procurement"],"mod\\u0075les":["parts"]}',
+    },
+    { path: '', role: buyer, profile: '{"provinceId":"\\ud800","modules":["parts"]}' },
     { path: '', role: buyer },
     { path: '/ORD_1', role: supplier },
     { path: '', role: buyer, body: placement },
@@ -109,7 +116,8 @@ describe('direct order HTTP access', () => {
       role: buyer,
       body: { reason, lines: [{ orderLineId: 'LINE_1', quantity: 1 }] },
     },
-  ])('blocks $role on /orders$path before any effects (#$#)', async ({ path, role, body }) => {
+  ])('blocks $role on /orders$path (#$#)', async ({ path, role, body, profile }) => {
+    env.RASTA_PROVINCE_PROFILE = profile ?? disabled;
     const url = '/v1/orders' + path;
     const client = request(app.getHttpServer());
     const call = body
@@ -145,7 +153,8 @@ describe('direct order HTTP access', () => {
   });
 
   it('keeps authentication and roles mandatory when parts is selected', async () => {
-    env.RASTA_PROVINCE_PROFILE = enabled;
+    env.RASTA_PROVINCE_PROFILE =
+      '{"mod\\u0075les":["parts"],"province\\u0049d":"نمونه:\\ud83d\\ude80"}';
     const client = request(app.getHttpServer());
     await client.get('/v1/orders').expect(401);
     await client
