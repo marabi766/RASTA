@@ -1,4 +1,5 @@
 import {
+  Inject,
   Module,
   type MiddlewareConsumer,
   type NestModule,
@@ -68,7 +69,7 @@ import { QuotationRepository } from './quotation/quotation.repository';
 import { QuotationService } from './quotation/quotation.service';
 import { SupplierStandingClient } from './rfq/supplier-standing.client';
 import { EnvKekProvider } from './rfq/key-provider';
-import { loadProcurementEnv, SERVICE_NAME, type ProcurementEnv } from './config/env';
+import { loadProcurementEnv, rfqEnabled, SERVICE_NAME, type ProcurementEnv } from './config/env';
 import {
   rfqCloseDue,
   rfqCloseOldestDueAgeSeconds,
@@ -97,6 +98,11 @@ import {
  * before the issue's transaction, fail closed (ADR-070 § 7) — with a tenant-less internal token.
  * An RFQ closes at its deadline by the leased, fenced `RfqCloseSweeper`, or by a person of the
  * buyer after it: the same command.
+ *
+ * The profile is read at boot. Drain all enabled replicas before treating automatic closure
+ * as paused. Disabling RFQ leaves published rows, sealed quotations and deadlines intact.
+ * The relay still delivers committed events. On re-enable the normal fenced sweep picks up
+ * overdue RFQs as leases expire and rechecks the deadline under lock (ADR-070 § 3).
  */
 @Module({
   controllers: [
@@ -344,6 +350,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     private readonly sweeps: WindowSweepRepository,
     private readonly rfqSweeper: RfqCloseSweeper,
     private readonly rfqs: RfqRepository,
+    @Inject(ENV) private readonly env: ProcurementEnv,
   ) {}
 
   configure(consumer: MiddlewareConsumer): void {
@@ -358,8 +365,9 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     // service's database guards.
     await this.prisma.assertRuntimeRole();
 
+    const closeRfqs = rfqEnabled(this.env.RASTA_PROVINCE_PROFILE);
     this.sweeper.start();
-    this.rfqSweeper.start();
+    if (closeRfqs) this.rfqSweeper.start();
     this.relay.start();
     this.purge.start();
 
@@ -379,10 +387,14 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
         windowDemandsToFollow.set({ service: SERVICE_NAME }, backlog.demandsToFollow);
         windowSweepMaxAttempts.set({ service: SERVICE_NAME }, backlog.maxAttempts);
         windowMaxExtensionCount.set({ service: SERVICE_NAME }, backlog.maxExtensionCount);
-        // PUBLISHED RFQs past their deadline not yet closed (plan PR 6).
-        const rfqBacklog = await this.rfqs.closeBacklog();
-        rfqCloseDue.set({ service: SERVICE_NAME }, rfqBacklog.due);
-        rfqCloseOldestDueAgeSeconds.set({ service: SERVICE_NAME }, rfqBacklog.oldestDueAgeSeconds);
+        if (closeRfqs) {
+          const rfqBacklog = await this.rfqs.closeBacklog();
+          rfqCloseDue.set({ service: SERVICE_NAME }, rfqBacklog.due);
+          rfqCloseOldestDueAgeSeconds.set(
+            { service: SERVICE_NAME },
+            rfqBacklog.oldestDueAgeSeconds,
+          );
+        }
       } catch {
         // Upkeep must never take the service down. The relay's own logging covers a
         // persistent database problem.

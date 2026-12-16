@@ -148,7 +148,7 @@ function roleList(name: string, options: { min: number }) {
 }
 
 // Match the portal's strict deployment profile. A missing or invalid profile
-// withholds links even for windows issued before the profile changed.
+// withholds links and pauses automatic closure, including for previously issued RFQs.
 const provinceProfile = z
   .object({
     provinceId: z.string().regex(/^[a-z][a-z0-9-]*$/),
@@ -540,6 +540,15 @@ export const procurementEnvSchema = baseEnvSchema
 export const PROCUREMENT_ENV_MESSAGES = seal();
 
 export type ProcurementEnv = z.infer<typeof procurementEnvSchema>;
+
+/** RFQ depends on procurement. Only a validated selection of both enables it. */
+export function rfqEnabled(profile: ProcurementEnv['RASTA_PROVINCE_PROFILE']): boolean {
+  return (
+    profile !== undefined &&
+    profile.modules.includes('procurement') &&
+    profile.modules.includes('rfq')
+  );
+}
 
 /**
  * The longest replay window (seconds, the portal's skew allowance included) this service can accept

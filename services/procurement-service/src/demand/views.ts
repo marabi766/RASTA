@@ -1,5 +1,5 @@
 import type { DemandAggregation, DemandRequest } from '../generated/prisma';
-import type { ProcurementEnv, ShortfallPolicy } from '../config/env';
+import { rfqEnabled, type ProcurementEnv, type ShortfallPolicy } from '../config/env';
 import type { AggregationStateName, DemandStateName } from './demand.state-machine';
 import type { AggregationView, DemandView } from './dto';
 
@@ -28,7 +28,6 @@ export function toAggregationView(
   row: DemandAggregation,
   profile: ProcurementEnv['RASTA_PROVINCE_PROFILE'],
 ): AggregationView {
-  const modules = profile?.modules;
   return {
     id: row.id,
     organizationId: row.organizationId,
@@ -48,7 +47,7 @@ export function toAggregationView(
     closedAt: row.closedAt?.toISOString() ?? null,
     cancelledAt: row.cancelledAt?.toISOString() ?? null,
     cancelReason: row.cancelReason,
-    rfqId: modules?.includes('procurement') && modules.includes('rfq') ? row.rfqId : null,
+    rfqId: rfqEnabled(profile) ? row.rfqId : null,
     version: row.version,
   };
 }
