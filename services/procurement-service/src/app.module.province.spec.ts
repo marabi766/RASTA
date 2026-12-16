@@ -41,6 +41,10 @@ import { ENV, LOGGER, RFQ_KEY_PROVIDER } from './tokens';
 
 const now = new Date('2026-12-01T00:00:00Z');
 const upkeepIntervalMs = 30_000;
+const identityUrl = 'http://identity.test';
+const buyerId = 'ORG-A';
+const bidderId = 'ORG-B';
+const buyerList = '/v1/rfqs?side=BUYER';
 const mixed = ['inventory', 'procurement', 'rfq'] as const;
 const deployments = [
   { modules: ['parts'], demands: false, rfqs: false },
@@ -50,6 +54,39 @@ const deployments = [
   { modules: ['parts', 'procurement'], demands: true, rfqs: false },
   { modules: ['parts', 'procurement', 'rfq'], demands: true, rfqs: true },
 ] as const;
+
+// ADR-070 §5. Return identity facts only. The buyer service decides whether to disclose a page.
+function liveMemberships(): { organizations: Set<string>; readonly reads: number } {
+  // An unrelated membership must neither cause a conflict nor suffice after buyer revocation.
+  const organizations = new Set([buyerId, 'ORG-C']);
+  let reads = 0;
+  jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    reads++;
+    const req = new Request(input, init);
+    if (
+      req.url !== identityUrl + '/v1/users/U1/organizations' ||
+      req.method !== 'GET' ||
+      !req.headers.get('x-internal-token') ||
+      req.headers.has('authorization')
+    ) {
+      throw new Error('Unexpected identity request');
+    }
+    return Response.json({
+      userId: 'U1',
+      memberships: Array.from(organizations, (organizationId) => ({
+        organizationId,
+        roles: ['ORGANIZATION_ADMIN'],
+      })),
+      asOf: new Date().toISOString(),
+    });
+  });
+  return {
+    organizations,
+    get reads() {
+      return reads;
+    },
+  };
+}
 
 function boot(...modules: ProvinceModule[]): ReturnType<typeof bootProfile> {
   return bootProfile(modules);
@@ -64,6 +101,7 @@ async function bootProfile(modules: readonly ProvinceModule[], opening?: RfqOpen
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
     OIDC_JWKS_URI: 'http://localhost:8080/realms/rasta/protocol/openid-connect/certs',
     OIDC_AUDIENCE: 'rasta-api',
+    IDENTITY_SERVICE_URL: identityUrl,
     INTERNAL_TOKEN_SECRET: randomBytes(32).toString('hex'),
     DATABASE_URL: 'postgresql://u:p@localhost:5433/rasta_procurement?schema=public',
   });
@@ -71,7 +109,7 @@ async function bootProfile(modules: readonly ProvinceModule[], opening?: RfqOpen
   jest.replaceProperty(process, 'env', {});
   const rfq = {
     id: 'R1',
-    organizationId: 'ORG-A',
+    organizationId: buyerId,
     aggregationId: 'A1',
     status: 'PUBLISHED',
     version: 1,
@@ -88,6 +126,12 @@ async function bootProfile(modules: readonly ProvinceModule[], opening?: RfqOpen
   const listAggregations = jest.fn(emptyPage);
   const repository = {
     listRfqs: jest.fn(emptyPage),
+    bidderIds: jest.fn(async (organizationId = getOrganizationId()) => {
+      if (organizationId !== rfq.organizationId || getOrganizationId() !== organizationId) {
+        throw new Error('Unexpected bidder tenant');
+      }
+      return [bidderId];
+    }),
     criteriaOf: jest.fn(async () => new Map()),
     invitationsOf: jest.fn(async () => new Map()),
     claimDue: jest
@@ -476,6 +520,7 @@ it('recovers overdue windows and RFQs on restart and samples each backlog indepe
 it.each(deployments)(
   'uses the same selection for routes, tenant queries and workers with $modules',
   async ({ modules, demands, rfqs }) => {
+    const identity = liveMemberships();
     const active = await boot(...modules);
     const { app, listDemands, listAggregations, repository, readTenants } = active;
     const demandStatus = demands ? 400 : 403;
@@ -504,10 +549,12 @@ it.each(deployments)(
     expect(active.windowStart).toHaveBeenCalledTimes(Number(demands));
     expect(active.rfqStart).toHaveBeenCalledTimes(Number(rfqs));
     expect(readTenants).toEqual([]);
+    expect(repository.bidderIds).not.toHaveBeenCalled();
+    expect(identity.reads).toBe(0);
     for (const [path, enabled, read] of [
       ['/v1/demand-requests', demands, listDemands],
       ['/v1/aggregations', demands, listAggregations],
-      ['/v1/rfqs?side=BUYER', rfqs, repository.listRfqs],
+      [buyerList, rfqs, repository.listRfqs],
     ] as const) {
       const response = await api
         .get(path)
@@ -523,5 +570,38 @@ it.each(deployments)(
     }
     expect(repository.criteriaOf).toHaveBeenCalledTimes(Number(rfqs));
     expect(repository.invitationsOf).toHaveBeenCalledTimes(Number(rfqs));
+    if (!rfqs) {
+      expect(repository.bidderIds).not.toHaveBeenCalled();
+      expect(identity.reads).toBe(0);
+    }
   },
 );
+
+describe.each(deployments.filter(({ rfqs }) => rfqs))('buyer list with $modules', ({ modules }) => {
+  it.each(['bidder conflict', 'buyer revocation'])(
+    'refuses a new %s with the same token',
+    async (change) => {
+      const identity = liveMemberships();
+      const { app, repository } = await boot(...modules);
+      running = app;
+      const api = request(app.getHttpServer());
+      const list = () => api.get(buyerList).set('Authorization', 'Bearer synthetic');
+      const reads = () => ({
+        bidders: repository.bidderIds.mock.calls.length,
+        memberships: identity.reads,
+      });
+      await list().expect(200, { items: [], nextCursor: null });
+      const before = reads();
+      if (change === 'bidder conflict') identity.organizations.add(bidderId);
+      else identity.organizations.delete(buyerId);
+      const denied = await list();
+      expect({ before, after: reads(), status: denied.status }).toEqual({
+        before: { bidders: 1, memberships: 1 },
+        after: { bidders: 2, memberships: 2 },
+        status: 403,
+      });
+      expect(denied.body).not.toHaveProperty('items');
+      expect(denied.text).not.toContain(bidderId);
+    },
+  );
+});
