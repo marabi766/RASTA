@@ -424,6 +424,8 @@ describe('enum settings are refused without the value written (#385 r2 F2)', () 
 describe('strict whole-number timing budgets', () => {
   it.each([
     ['PROCUREMENT_AGGREGATION_WINDOW_HOURS', 1, 8760, 168],
+    ['PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS', 1, 60_000, 30_000],
+    ['PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS', 0, 5000, 5000],
     ['PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS', 100, 60_000, 5000],
     ['PROCUREMENT_RFQ_CLOSE_SWEEP_INTERVAL_MS', 500, 300_000, 5000],
     ['PROCUREMENT_RFQ_CLOSE_SWEEP_BATCH_SIZE', 1, 500, 20],

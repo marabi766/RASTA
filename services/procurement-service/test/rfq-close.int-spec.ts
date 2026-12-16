@@ -437,7 +437,10 @@ describe('closing and cancelling an RFQ', () => {
     const k = key();
     expect((await dual.cancelRfq(rfq.id, 1)).status).toBe(403);
     expect((await admin.cancelRfq(rfq.id, 1, 'private reason', k)).status).toBe(200);
-    jest.spyOn(h.api.get(OpeningMemberships), 'read').mockResolvedValueOnce([]);
+    jest.spyOn(h.api.get(OpeningMemberships), 'read').mockResolvedValueOnce({
+      asOf: (await h.clock.now(h.api.prisma.client)).toISOString(),
+      memberships: [],
+    });
     const denied = await admin.cancelRfq(rfq.id, 1, 'private reason', k);
     expect(denied.status).toBe(403);
     expect(denied.text).not.toContain('private reason');

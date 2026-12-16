@@ -25,7 +25,7 @@ describe('live RFQ opening membership check', () => {
   });
   it('requires an authenticated service lookup across all organizations', async () => {
     transport.mockResolvedValue(Response.json(body));
-    await expect(read()).resolves.toEqual(body.memberships);
+    await expect(read()).resolves.toEqual({ asOf: body.asOf, memberships: body.memberships });
     const [url, init] = transport.mock.calls[0]!;
     expect(url).toBe('https://identity.test/v1/users/USR_TEST/organizations');
     expect(init).toMatchObject({ method: 'GET', redirect: 'manual' });
@@ -38,6 +38,8 @@ describe('live RFQ opening membership check', () => {
     expect(claims.organizationId).toBeUndefined();
   });
   it.each([
+    Response.json({ ...body, asOf: undefined }),
+    Response.json({ ...body, asOf: 'invalid' }),
     Response.json({ ...body, userId: 'USR_OTHER' }),
     Response.json({ ...body, memberships: [membership, membership] }),
     Response.json({ ...body, memberships: null }),

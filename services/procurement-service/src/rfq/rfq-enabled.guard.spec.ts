@@ -166,7 +166,9 @@ function profile(...modules: string[]): string {
 async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: string) {
   const buyerRoles = ['ORGANIZATION_ADMIN'];
   const tokenOrganizations = [buyer];
-  const memberships = jest.fn(async () => [{ organizationId: buyer, roles: [...buyerRoles] }]);
+  const memberships = jest.fn(async (_userId: string) => [
+    { organizationId: buyer, roles: [...buyerRoles] },
+  ]);
   const env = loadProcurementEnv({
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
@@ -273,7 +275,15 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     ],
     providers: [
       { provide: RfqOpeningService, useValue: { open } },
-      { provide: OpeningMemberships, useValue: { read: memberships } },
+      {
+        provide: OpeningMemberships,
+        useValue: {
+          read: async (userId: string) => ({
+            asOf: rfq.issuedAt.toISOString(),
+            memberships: await memberships(userId),
+          }),
+        },
+      },
       RfqService,
       { provide: DemandRepository, useValue: { findAggregation } },
       RfqClose,
@@ -870,6 +880,8 @@ describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list
       ['live bidder', 403],
       ['new bidder during verification', 403],
       ['identity outage', 503],
+      ['stale membership', 503],
+      ['future membership', 503],
       ...(list ? [] : [['foreign dual role', 404] as const]),
     ] as const)('rejects %s without disclosing the buyer response', async (scenario, status) => {
       const { app, repository, execute, tokenOrganizations, buyerRoles, memberships, enqueue, tx } =
@@ -902,6 +914,13 @@ describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list
           tokenOrganizations.push(supplier);
         if (scenario === 'identity outage')
           memberships.mockRejectedValue(new Error('private upstream details'));
+        if (scenario === 'stale membership' || scenario === 'future membership') {
+          const offset = scenario === 'stale membership' ? -30_001 : 5001;
+          jest.spyOn(app.get(OpeningMemberships), 'read').mockResolvedValueOnce({
+            asOf: new Date(rfq.issuedAt.getTime() + offset).toISOString(),
+            memberships: [{ organizationId: buyer, roles: buyerRoles }],
+          });
+        }
         if (scenario === 'live bidder' || scenario === 'new bidder during verification') {
           memberships.mockResolvedValue([
             { organizationId: buyer, roles: buyerRoles },

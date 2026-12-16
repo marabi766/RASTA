@@ -285,6 +285,8 @@ export const procurementEnvSchema = baseEnvSchema
       .pipe(roleList('PROCUREMENT_RFQ_OPEN_ROLES', { min: 1 })),
     PROCUREMENT_RFQ_OPEN_TIMEOUT_MS: boundedWholeNumberEnv(5000, 120000, 30000),
     IDENTITY_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3101'),
+    PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: boundedWholeNumberEnv(1, 60_000, 30_000),
+    PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: boundedWholeNumberEnv(0, 5000, 5000),
     PROCUREMENT_IDENTITY_REQUEST_TIMEOUT_MS: boundedWholeNumberEnv(100, 60000, 5000),
     /** ADR-070 § 3: who cancels a READY aggregation and issues its RFQ. */
     PROCUREMENT_RFQ_ISSUER_ROLES: z

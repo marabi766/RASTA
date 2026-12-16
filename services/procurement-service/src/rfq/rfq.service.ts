@@ -23,7 +23,7 @@ import {
   type RfqView,
 } from './dto';
 import type { RfqKeyProvider, WrappedKey } from './key-provider';
-import { OpeningMemberships } from './opening-memberships.client';
+import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import { projectRfqReplay, type BuyerCommand } from './replay';
 import { RfqClose } from './rfq-close';
 import { RfqRepository } from './rfq.repository';
@@ -521,9 +521,10 @@ export class RfqService {
     };
     check(bidders);
     // Resolve identity after any claim wait and before acquiring database locks (§ 7).
-    const live = await this.memberships.read(userId).catch(() => {
+    const { memberships: live, asOf } = await this.memberships.read(userId).catch(() => {
       throw RastaError.upstreamUnavailable('identity-service');
     });
+    assertFreshMemberships(asOf, await this.clock.now(this.prisma.client), this.env);
     for (const membership of live) organizations.add(membership.organizationId);
     check(bidders);
     const roles = live.find((m) => m.organizationId === caller.organizationId)?.roles ?? [];

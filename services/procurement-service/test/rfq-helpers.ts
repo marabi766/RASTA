@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { getContext } from '@rasta/nest-common';
+import { DatabaseClock } from '../src/shared/clock';
 import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { eventEnvelopeSchema } from '@rasta/contracts';
 import { actor, buyer, client, startApi, TestClock, type ApiHarness } from './api-helpers';
@@ -66,7 +67,8 @@ export interface RfqHarness {
 export function stubIssuerMembership(api: ApiHarness): void {
   api.get(OpeningMemberships).read = async () => {
     const { organizationId, roles } = getContext();
-    return organizationId ? [{ organizationId, roles: [...roles] }] : [];
+    const asOf = (await api.get(DatabaseClock).now(api.prisma.client)).toISOString();
+    return { asOf, memberships: organizationId ? [{ organizationId, roles: [...roles] }] : [] };
   };
 }
 

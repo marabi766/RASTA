@@ -20,7 +20,7 @@ import { IdempotencyStore, type IdempotentRequest, type ClaimFence } from '../sh
 import { ENV, RFQ_KEY_PROVIDER } from '../tokens';
 import type { RfqKeyProvider } from './key-provider';
 import { assertOpeningEvidence, closedAtProposal, invalidOpeningResult } from './opening-replay';
-import { OpeningMemberships } from './opening-memberships.client';
+import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import {
   OPEN_ENDPOINT,
   openedSchema,
@@ -119,7 +119,7 @@ export class RfqOpeningService {
             const current = await this.repository.findRfq(id);
             if (!current || current.id !== id) throw RastaError.notFound('Rfq', id);
             assertOwnedBy(current, caller, 'Rfq');
-            const rows = await this.authorize(current, actor);
+            const { rows, membershipTimes } = await this.authorize(current, actor);
             const proposal = 'proposedBy' in checked.data ? checked.data : dto.proposal;
             // Older completions have no independent salt binding. Always verify the signed
             // proposal and both committed actors, even when the binding matches.
@@ -134,7 +134,7 @@ export class RfqOpeningService {
             if (!this.validProposal(closed, proposal, openingSnapshot(closed, rows, audit)))
               invalidOpeningResult();
             if (dto.proposal) {
-              await this.requireConfirmer(current, proposal, actor, rows);
+              membershipTimes.push(await this.requireConfirmer(current, proposal, actor, rows));
             } else if (
               proposal.proposedBy !== actor.userId ||
               proposal.issuerHash !== hash(proposal.salt, actor.issuer) ||
@@ -152,6 +152,8 @@ export class RfqOpeningService {
                   }
                 : undefined,
             );
+            const now = await this.clock.now(this.prisma.client);
+            for (const asOf of membershipTimes) assertFreshMemberships(asOf, now, this.env);
             return checked.data;
           },
         },
@@ -182,22 +184,27 @@ export class RfqOpeningService {
     userId: string,
     organizationId: string,
     suppliers: Set<string>,
-  ): Promise<void> {
-    const memberships = await this.memberships.read(userId).catch(() => {
+  ): Promise<string> {
+    const { memberships, asOf } = await this.memberships.read(userId).catch(() => {
       throw RastaError.upstreamUnavailable('identity-service');
     });
+    assertFreshMemberships(asOf, await this.clock.now(this.prisma.client), this.env);
     if (memberships.some((m) => suppliers.has(m.organizationId))) conflict();
     const roles = memberships.find((m) => m.organizationId === organizationId)?.roles ?? [];
     this.requireRole(roles);
     this.access.assertRfqBuyerRole({ organizationId, roles }, 'read');
+    return asOf;
   }
 
-  private async authorize(rfq: Rfq, actor: Actor): Promise<Quotation[]> {
+  private async authorize(
+    rfq: Rfq,
+    actor: Actor,
+  ): Promise<{ rows: Quotation[]; membershipTimes: string[] }> {
     const rows = await openingRows(this.prisma.client, rfq);
     const suppliers = new Set(rows.map((row) => row.supplierOrganizationId));
     if (getContext().organizationIds.some((id) => suppliers.has(id))) conflict();
-    await this.live(actor.userId, rfq.organizationId, suppliers);
-    return rows;
+    const asOf = await this.live(actor.userId, rfq.organizationId, suppliers);
+    return { rows, membershipTimes: [asOf] };
   }
 
   private receipts(rfq: Rfq): ReturnType<typeof checkReceipts> {
@@ -217,13 +224,13 @@ export class RfqOpeningService {
     const { id, organizationId } = rfq;
     const { proposal, expectedVersion } = dto;
     assertClosed(rfq, expectedVersion);
-    const rows = await this.authorize(rfq, actor);
+    const { rows, membershipTimes } = await this.authorize(rfq, actor);
     const audit = await this.receipts(rfq);
     const snapshot = openingSnapshot(rfq, rows, audit);
     if (proposal) {
       if (!this.validProposal(rfq, proposal, snapshot))
         throw RastaError.forbidden('Invalid opening proposal');
-      await this.requireConfirmer(rfq, proposal, actor, rows);
+      membershipTimes.push(await this.requireConfirmer(rfq, proposal, actor, rows));
     }
     return this.prisma.transaction(
       async (tx) => {
@@ -236,7 +243,9 @@ export class RfqOpeningService {
         await assertLocalReceipts(locked, tx.quotationReceipt, audit);
         const current = await openingRows(tx, locked);
         if (openingSnapshot(locked, current, audit) !== snapshot) integrityFailure();
+        // Evidence checks and lock waits can outlive either participant's authorization.
         const now = await this.clock.now(tx);
+        for (const asOf of membershipTimes) assertFreshMemberships(asOf, now, this.env);
         if (!proposal) {
           const result = this.propose(locked, actor, snapshot, now);
           await this.audit(tx, locked, now, { outcome: 'PROPOSED' });
@@ -308,7 +317,7 @@ export class RfqOpeningService {
     p: OpeningProposal,
     actor: Actor,
     rows: Quotation[],
-  ): Promise<void> {
+  ): Promise<string> {
     const { salt } = p;
     if (
       compareActors(
@@ -321,7 +330,7 @@ export class RfqOpeningService {
       ) !== 'DISTINCT'
     )
       throw RastaError.forbidden('Opening requires two distinct people');
-    await this.live(
+    return this.live(
       p.proposedBy,
       rfq.organizationId,
       new Set(rows.map((row) => row.supplierOrganizationId)),

@@ -29,6 +29,13 @@ const closedAt = new Date('2031-02-01T11:00:00.000Z');
 const openingTime = new Date('2031-02-01T12:00:00.000Z');
 const later = new Date('2031-02-01T13:00:00.000Z');
 
+const maxAge = 30_000;
+const maxFuture = 5000;
+const atOffset = (ms: number): string => new Date(openingTime.getTime() + ms).toISOString();
+function snapshot(asOf = openingTime.toISOString(), memberships = [{ organizationId, roles }]) {
+  return { asOf, memberships };
+}
+
 interface Fact {
   eventName: string;
   eventVersion: number;
@@ -39,6 +46,8 @@ function fixture(forge = false) {
   const env = {
     RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
     PROCUREMENT_RFQ_OPEN_ROLES: roles,
+    PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: maxAge,
+    PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: maxFuture,
     PROCUREMENT_RFQ_ISSUER_ROLES: roles,
     PROCUREMENT_DEMAND_ROLES: ['PROCUREMENT_USER'],
   } as ProcurementEnv;
@@ -99,7 +108,8 @@ function fixture(forge = false) {
   const audit = { rfqId: id, genesis, head, links: [link] };
   const local = [{ ...link, rfqId: id, organizationId, receivedAt }];
   const fetchChain = jest.fn().mockResolvedValue(audit);
-  const read = jest.fn().mockResolvedValue([{ organizationId, roles }]);
+  const read = jest.fn().mockResolvedValue(snapshot());
+  const now = jest.fn().mockResolvedValue(openingTime);
   const events: Fact[] = [];
   const publisher = new EventPublisher(env);
   const enqueue = jest.spyOn(publisher, 'enqueue');
@@ -157,7 +167,7 @@ function fixture(forge = false) {
       { read },
       { fetchChain },
       keys,
-      { now: jest.fn().mockResolvedValue(openingTime) },
+      { now },
       publisher,
       { execute },
       env,
@@ -199,6 +209,7 @@ function fixture(forge = false) {
     propose,
     fetchChain,
     read,
+    now,
     unwrap,
     enqueue,
     moveRfq,
@@ -396,8 +407,106 @@ describe('RFQ opening', () => {
     expect(f.moveRfq).toHaveBeenCalledTimes(1);
   });
 
+  describe.each([
+    ['stale', snapshot('2001-01-01T00:00:00.000Z'), 503, 'UPSTREAM_UNAVAILABLE'],
+    ['future', snapshot('2099-01-01T00:00:00.000Z'), 503, 'UPSTREAM_UNAVAILABLE'],
+    ['too old by 1ms', snapshot(atOffset(-maxAge - 1)), 503, 'UPSTREAM_UNAVAILABLE'],
+    ['ahead by 1ms over skew', snapshot(atOffset(maxFuture + 1)), 503, 'UPSTREAM_UNAVAILABLE'],
+    ['revoked', snapshot(undefined, []), 403, 'FORBIDDEN'],
+    [
+      'conflicted',
+      snapshot(undefined, [
+        { organizationId, roles },
+        { organizationId: supplier, roles: [] },
+      ]),
+      403,
+      'FORBIDDEN',
+    ],
+  ] as const)('%s membership', (_label, rejected, status, code) => {
+    it.each([
+      ['proposal', first, first, false],
+      ['proposal replay', first, first, true],
+      ['confirmation', second, first, false],
+      ['confirmation', second, second, false],
+      ['confirmation replay', second, first, true],
+      ['confirmation replay', second, second, true],
+    ] as const)(
+      'denies %s by %s for %s and audits only the closed code',
+      async (_step, actor, who, replay) => {
+        const f = fixture();
+        const proposal = actor === second ? await f.propose() : undefined;
+        if (replay) await f.call(actor, proposal);
+        const saved = new Map(f.saved);
+        f.unwrap.mockClear();
+        f.moveRfq.mockClear();
+        f.enqueue.mockClear();
+        f.read.mockImplementation(async (user: string) => (user === who ? rejected : snapshot()));
+        await expect(f.call(actor, proposal)).rejects.toMatchObject({ status, code });
+        expect(f.unwrap).not.toHaveBeenCalled();
+        expect(f.moveRfq).not.toHaveBeenCalled();
+        expect(f.saved).toEqual(saved);
+        expect(f.enqueue).toHaveBeenCalledTimes(1);
+        expect(f.enqueue).toHaveBeenCalledWith(
+          f.tx,
+          expect.objectContaining({
+            eventName: 'RFQ_OPENING',
+            payload: {
+              rfqId: id,
+              organizationId,
+              rfqVersion: f.rfq.version,
+              actorId: actor,
+              outcome: 'DENIED',
+              refusalCode: code,
+            },
+          }),
+        );
+      },
+    );
+  });
+
+  it.each([
+    [first, false],
+    [second, false],
+    [first, true],
+    [second, true],
+  ] as const)(
+    'rechecks %s after waiting for evidence or locks (replay=%s)',
+    async (who, replay) => {
+      const f = fixture();
+      const proposal = await f.propose();
+      if (replay) await f.call(second, proposal);
+      f.unwrap.mockClear();
+      f.moveRfq.mockClear();
+      f.read.mockImplementation(async (user: string) =>
+        user === who ? snapshot(atOffset(-maxAge)) : snapshot(),
+      );
+      f.now
+        .mockResolvedValueOnce(openingTime)
+        .mockResolvedValueOnce(openingTime)
+        .mockResolvedValue(new Date(openingTime.getTime() + 1));
+      await expect(f.call(second, proposal)).rejects.toMatchObject({
+        status: 503,
+        code: 'UPSTREAM_UNAVAILABLE',
+      });
+      expect(f.unwrap).not.toHaveBeenCalled();
+      expect(f.moveRfq).not.toHaveBeenCalled();
+      expect(f.enqueue).toHaveBeenLastCalledWith(
+        f.tx,
+        expect.objectContaining({
+          payload: expect.objectContaining({
+            outcome: 'DENIED',
+            refusalCode: 'UPSTREAM_UNAVAILABLE',
+          }),
+        }),
+      );
+    },
+  );
+
   it('replays each step under fresh authorization, verifies once and never returns the offer', async () => {
     const f = fixture();
+    f.read.mockImplementation(async (user: string) =>
+      snapshot(atOffset(user === first ? -maxAge : maxFuture)),
+    );
     const proposal = await f.propose();
     expect(await f.propose()).toEqual(proposal);
     expect(f.unwrap).not.toHaveBeenCalled();
@@ -439,7 +548,7 @@ describe('RFQ opening', () => {
       'sub-' + first,
     ])
       expect(visible).not.toContain(JSON.stringify(secret));
-    f.read.mockResolvedValue([]);
+    f.read.mockResolvedValue(snapshot(undefined, []));
     await expect(f.call(second, proposal)).rejects.toMatchObject({ status: 403 });
     expect(f.moveRfq).toHaveBeenCalledTimes(1);
   });
@@ -471,10 +580,12 @@ describe('RFQ opening', () => {
     f.row.status = 'WITHDRAWN';
     f.row.withdrawnAt = receivedAt;
     const proposal = await f.propose();
-    f.read.mockImplementation(async (user: string) => [
-      { organizationId, roles },
-      ...(who === user ? [{ organizationId: supplier, roles: [] }] : []),
-    ]);
+    f.read.mockImplementation(async (user: string) =>
+      snapshot(undefined, [
+        { organizationId, roles },
+        ...(who === user ? [{ organizationId: supplier, roles: [] }] : []),
+      ]),
+    );
     await expect(f.call(second, proposal)).rejects.toMatchObject({ status: 403 });
     expect(f.unwrap).not.toHaveBeenCalled();
   });
@@ -511,7 +622,7 @@ describe('RFQ opening', () => {
     const f = fixture();
     const proposal = await f.propose();
     f.read.mockImplementation(async (user: string) =>
-      user === first ? [] : [{ organizationId, roles }],
+      user === first ? snapshot(undefined, []) : snapshot(),
     );
     await expect(f.call(second, proposal)).rejects.toMatchObject({ status: 403 });
     expect(f.unwrap).not.toHaveBeenCalled();

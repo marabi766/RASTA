@@ -23,6 +23,17 @@ const liveSchema = z.strictObject({
     .max(1000),
 });
 
+type MembershipSnapshot = Pick<z.infer<typeof liveSchema>, 'asOf' | 'memberships'>;
+
+export function assertFreshMemberships(asOf: string, now: Date, env: ProcurementEnv): void {
+  const age = now.getTime() - Date.parse(asOf);
+  if (!(
+    age >= -env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS &&
+    age <= env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS
+  ))
+    throw RastaError.upstreamUnavailable(IDENTITY);
+}
+
 @Injectable()
 export class OpeningMemberships {
   constructor(
@@ -30,7 +41,7 @@ export class OpeningMemberships {
     private readonly tokens: InternalTokenService,
     @Optional() @Inject('OPENING_IDENTITY_TRANSPORT') private readonly transport?: typeof fetch,
   ) {}
-  async read(userId: string): Promise<z.infer<typeof liveSchema>['memberships']> {
+  async read(userId: string): Promise<MembershipSnapshot> {
     try {
       if (userId === '.' || userId === '..') throw RastaError.upstreamUnavailable(IDENTITY);
       // Identity's cross-organization COI endpoint requires a tenant-less SERVICE token.
@@ -59,7 +70,7 @@ export class OpeningMemberships {
               answer.memberships.length
           )
             throw RastaError.upstreamUnavailable(IDENTITY);
-          return answer.memberships;
+          return { asOf: answer.asOf, memberships: answer.memberships };
         },
       );
     } catch {
