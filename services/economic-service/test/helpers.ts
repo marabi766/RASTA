@@ -111,6 +111,7 @@ export function newPrisma(): PrismaService {
 
 /** The one issuer the suites' tokens are verified against (`OIDC_ISSUER_URL` in `testEnv`). */
 export const ITEST_ISSUER = 'http://itest.invalid/realms/rasta';
+export const ITEST_REWARD_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['rewards'] });
 
 /**
  * The environment the services see.
@@ -137,6 +138,7 @@ export function testEnv(): EconomicEnv {
     FLEET_SERVICE_URL: 'http://127.0.0.1:9',
     CONTRACT_SERVICE_URL: 'http://127.0.0.1:9',
     ...process.env,
+    RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE,
     // asActor uses this existing fixture issuer: inherited host settings must not split identities.
     OIDC_ISSUER_URL: ITEST_ISSUER,
     DATABASE_URL: databaseUrl(),

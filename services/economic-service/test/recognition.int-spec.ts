@@ -10,7 +10,7 @@ import { RewardService } from '../src/reward/reward.service';
 import { RECOGNITION_RULE_LOCK_KEY } from '../src/reward/recognition.service';
 import { PrismaClient } from '../src/generated/prisma';
 import { admin, apiTenant, bearer, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id, ITEST_ACTOR, ownerDatabaseUrl } from './helpers';
+import { cleanup, id, ITEST_ACTOR, ITEST_REWARD_PROFILE, ownerDatabaseUrl } from './helpers';
 import { FakeSourceFacts } from './source-facts.fake';
 
 /**
@@ -153,7 +153,7 @@ describe('levels and badges (COM-012 criterion 2)', () => {
   };
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE } });
     http = harness.app.getHttpServer() as Server;
     consumer = new RewardTriggerConsumer(
       noBroker,

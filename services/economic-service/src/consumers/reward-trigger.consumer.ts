@@ -155,14 +155,14 @@ import type { SourceFacts } from '../provenance/source-facts.client';
  */
 export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(RewardTriggerConsumer.name);
-  private readonly consumer: EventConsumer;
+  private readonly consumer?: EventConsumer;
   private readonly worker = new WorkerBoundary(() =>
     this.logger.warn('Reward worker ABANDONED; submitted write outcome UNCONFIRMED'),
   );
   private stopped = false;
   private readonly drain = new WorkerDrain(
     this.worker,
-    { stop: (options) => this.consumer.stop(options) },
+    { stop: (options) => this.consumer?.stop(options) ?? Promise.resolve() },
     () => this.logger.warn('Reward worker ABANDONED; submitted write outcome UNCONFIRMED'),
   );
 
@@ -174,11 +174,15 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
     private readonly rewards: RewardService,
     private readonly sources: SourceFacts,
   ) {
-    this.consumer = build((envelope) => this.handle(envelope));
+    // Stay out of the group while disabled. On restart the same group resumes
+    // retained records under the usual owner, cutover and replay checks.
+    if (rewards.grantsEnabled) {
+      this.consumer = build((envelope) => this.handle(envelope));
+    }
   }
 
   async onModuleInit(): Promise<void> {
-    await this.consumer.start();
+    await this.consumer?.start();
   }
 
   /** Drains broker and direct deliveries under the coordinator's one deadline. */
@@ -193,6 +197,7 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
   }
 
   handle(envelope: EventEnvelope): Promise<HandlerOutcome> {
+    if (!this.consumer) return Promise.resolve('SKIPPED');
     return this.worker.run(() => {
       this.worker.assertActive();
       if (this.stopped) throw new WorkerAbandonedError();

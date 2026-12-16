@@ -26,7 +26,7 @@ import { SettlementAuthorityConsumer } from '../src/consumers/settlement-authori
 import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
 import { StatementSettlementConsumer } from '../src/consumers/statement-settlement.consumer';
 import type { SourceFacts } from '../src/provenance/source-facts.client';
-import { databaseUrl, PLATFORM_ORGANIZATION_ID } from './helpers';
+import { databaseUrl, ITEST_REWARD_PROFILE, PLATFORM_ORGANIZATION_ID } from './helpers';
 
 /**
  * The whole shutdown path through the real AppModule, with both Kafka
@@ -205,6 +205,7 @@ async function boot(options: {
 }): Promise<Booted> {
   const source: NodeJS.ProcessEnv = {
     ...process.env,
+    RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE,
     NODE_ENV: 'test',
     DATABASE_URL: databaseUrl(),
     KAFKA_BROKERS: process.env.KAFKA_BROKERS ?? 'localhost:9092',

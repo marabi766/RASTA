@@ -1,0 +1,265 @@
+import { randomBytes } from 'node:crypto';
+import type { FactoryProvider, OnModuleInit } from '@nestjs/common';
+import { MODULE_METADATA } from '@nestjs/common/constants';
+import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
+import { EventConsumer, type HandlerOutcome } from '@rasta/nest-common';
+import { FakeSourceFacts } from '../../test/source-facts.fake';
+import { AppModule } from '../app.module';
+import { loadEconomicEnv } from '../config/env';
+import { CONSUMED_EVENTS } from '../events/consumed';
+import type { LedgerService } from '../ledger/ledger.service';
+import { withCommitReporting } from '../prisma/commit-reporting';
+import type { PrismaService } from '../prisma/prisma.service';
+import { RewardService } from '../reward/reward.service';
+import type { WalletService } from '../wallet/wallet.service';
+import { RewardTriggerConsumer } from './reward-trigger.consumer';
+import { SettlementAuthorityConsumer } from './settlement-authority.consumer';
+import { StatementSettlementConsumer } from './statement-settlement.consumer';
+
+const usage = { organizationId: 'ORG_A', assetId: 'AST_1', usageRecordId: 'USG_1' };
+const event = {
+  eventId: 'evt-1',
+  eventName: CONSUMED_EVENTS.USAGE_RECORDED,
+  eventVersion: 1,
+  occurredAt: '2026-10-03T10:00:00.000Z',
+  producer: 'fleet-service',
+  producerVersion: '1.0.0',
+  aggregateType: 'UsageRecord',
+  aggregateId: usage.usageRecordId,
+  tenantId: usage.organizationId,
+  correlationId: 'corr-reward-profile',
+  payload: usage,
+} as EventEnvelope;
+
+function profile(...modules: string[]): string {
+  return JSON.stringify({ provinceId: 'test', modules });
+}
+
+function fixture(raw?: string) {
+  const env = loadEconomicEnv({
+    DATABASE_URL: 'postgresql://localhost:5432/test',
+    KAFKA_BROKERS: 'localhost:9092',
+    KAFKA_SSL: 'true',
+    KAFKA_SASL_PASSWORD: randomBytes(32).toString('hex'),
+    OIDC_ISSUER_URL: 'http://localhost:8080/realms/test',
+    OIDC_JWKS_URI: 'http://localhost:8080/certs',
+    OIDC_AUDIENCE: 'test-api',
+    INTERNAL_TOKEN_SECRET: randomBytes(32).toString('hex'),
+    MAINTENANCE_SERVICE_URL: 'http://localhost:3105',
+    FLEET_SERVICE_URL: 'http://localhost:3104',
+    CONTRACT_SERVICE_URL: 'http://localhost:3111',
+    RASTA_PROVINCE_PROFILE: raw,
+  });
+  const marked = new Set<string>();
+  const processedEvent = {
+    findUnique: jest.fn(
+      async ({ where }: { where: { eventId_consumerName: { eventId: string } } }) =>
+        marked.has(where.eventId_consumerName.eventId) ? where.eventId_consumerName : null,
+    ),
+    create: jest.fn(async ({ data }: { data: { eventId: string } }) => marked.add(data.eventId)),
+  };
+  let evaluation: unknown = null;
+  const rewardSourceEvaluation = {
+    findUnique: jest.fn(async () => evaluation),
+    createMany: jest.fn(async ({ data }: { data: unknown[] }) => {
+      evaluation = data[0];
+      return { count: 1 };
+    }),
+  };
+  const validFrom = new Date('2026-01-01T00:00:00Z');
+  const rule = {
+    id: 'rule-1',
+    organizationId: usage.organizationId,
+    triggerEvent: event.eventName,
+    rewardType: 'POINTS',
+    points: 5,
+    condition: null,
+    creditPerPointMinor: null,
+    periodCap: null,
+    periodType: null,
+    validFrom,
+    validTo: null,
+    status: 'ACTIVE',
+    statusHistory: [{ id: 1n, status: 'ACTIVE', effectiveAt: validFrom }],
+  };
+  const client = {
+    $executeRaw: async () => 1,
+    $queryRaw: async () => [{ totalPoints: 0, levelId: null, lifetimeCreditMinor: 0n }],
+    reward: {
+      findUnique: async () => null,
+      aggregate: async () => ({ _sum: { points: null } }),
+      create: jest.fn(),
+    },
+    rewardBalance: { update: jest.fn() },
+    rewardLevel: { findMany: async () => [] },
+    processedEvent,
+    rewardSourceEvaluation,
+    rewardRule: { findMany: jest.fn(async () => [rule]) },
+    rewardEvaluationCutover: { findUnique: async () => ({ cutoverAt: new Date(0) }) },
+  };
+  const managed = withCommitReporting({
+    $transaction: async (work: (tx: typeof client) => Promise<unknown>) => work(client),
+  });
+  const prisma = { client, transaction: managed.$transaction } as unknown as PrismaService;
+  const enqueue = jest.fn();
+  const rewards = new RewardService(
+    prisma,
+    { enqueue } as unknown as LedgerService,
+    {} as WalletService,
+    env,
+  );
+  const grant = jest.spyOn(rewards, 'grantFor');
+  const sources = new FakeSourceFacts();
+  const start = jest.fn(async () => undefined);
+  const stop = jest.fn(async () => undefined);
+  const build = jest.fn(
+    (_handler: (input: EventEnvelope) => Promise<HandlerOutcome>) =>
+      ({ start, stop }) as unknown as EventConsumer,
+  );
+  const consumer = new RewardTriggerConsumer(build, prisma, rewards, sources);
+  return {
+    consumer,
+    build,
+    start,
+    stop,
+    rewards,
+    grant,
+    sources,
+    client,
+    enqueue,
+    marked,
+    env,
+    prisma,
+  };
+}
+
+describe('provincial reward grants', () => {
+  it.each([
+    undefined,
+    '',
+    '{',
+    profile(),
+    profile('procurement', 'rfq'),
+    profile('rewards', 'unknown'),
+    profile('rewards', 'rewards'),
+    '{"provinceId":"-","modules":["rewards"]}',
+    '{"provinceId":"test","modules":"rewards"}',
+    '{"provinceId":"test","modules":["rewards"],"extra":true}',
+  ])('stays dormant without an explicit valid opt-in (%#)', async (raw) => {
+    const { consumer, build, rewards, sources, grant, client } = fixture(raw);
+    await consumer.onModuleInit();
+    expect(build).not.toHaveBeenCalled();
+    await expect(consumer.handle(event)).resolves.toBe('SKIPPED');
+    expect(sources.calls).toHaveLength(0);
+    expect(client.processedEvent.findUnique).not.toHaveBeenCalled();
+    expect(client.processedEvent.create).not.toHaveBeenCalled();
+    expect(client.rewardSourceEvaluation.findUnique).not.toHaveBeenCalled();
+    expect(client.rewardSourceEvaluation.createMany).not.toHaveBeenCalled();
+    expect(grant).not.toHaveBeenCalled();
+    await expect(
+      rewards.grantFor({
+        organizationId: usage.organizationId,
+        userId: 'USR_1',
+        triggerEvent: 'SETTLEMENT_COMPLETED',
+        sourceReference: 'TX_1',
+        occurredAt: new Date(event.occurredAt),
+        payload: { transactionId: 'TX_1' },
+      }),
+    ).resolves.toEqual([]);
+    expect(client.rewardRule.findMany).not.toHaveBeenCalled();
+    expect(client.reward.create).not.toHaveBeenCalled();
+    await consumer.stop();
+    await consumer.onApplicationShutdown();
+  });
+
+  it('starts both settlement providers even with a malformed reward profile', async () => {
+    const { env, prisma, rewards, sources } = fixture('{');
+    const providers: FactoryProvider<OnModuleInit>[] = Reflect.getMetadata(
+      MODULE_METADATA.PROVIDERS,
+      AppModule,
+    );
+    const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
+    try {
+      for (const token of [
+        RewardTriggerConsumer,
+        SettlementAuthorityConsumer,
+        StatementSettlementConsumer,
+      ]) {
+        const provider = providers.find((entry) => entry.provide === token);
+        if (!provider) throw new Error(`Missing consumer factory for ${token.name}`);
+        const service = token === RewardTriggerConsumer ? rewards : {};
+        const instance = await provider.useFactory(env, {}, prisma, service, sources);
+        await instance.onModuleInit();
+        expect(start).toHaveBeenCalledTimes(token === RewardTriggerConsumer ? 0 : 1);
+        start.mockClear();
+      }
+    } finally {
+      start.mockRestore();
+    }
+  });
+
+  it('resumes retained facts once across redelivery and re-emission', async () => {
+    const { consumer, build, start, stop, grant, sources, client, enqueue, marked } = fixture(
+      profile('procurement', 'rfq', 'rewards'),
+    );
+    sources.recorded(usage, { recordedBy: 'USR_OWNER', recordedAt: event.occurredAt });
+    await consumer.onModuleInit();
+    expect(start).toHaveBeenCalledTimes(1);
+    const deliver = build.mock.calls[0]?.[0];
+    if (!deliver) throw new Error('Missing reward handler');
+    await deliver(event);
+    await expect(deliver(event)).resolves.toBe('SKIPPED');
+    await expect(deliver({ ...event, eventId: 'evt-2' })).resolves.toBe('SKIPPED');
+    expect(sources.calls).toEqual([
+      { owner: 'fleet', organizationId: usage.organizationId, id: usage.usageRecordId },
+    ]);
+    expect(client.rewardSourceEvaluation.createMany).toHaveBeenCalledTimes(1);
+    expect(grant).toHaveBeenCalledTimes(1);
+    expect(grant).toHaveBeenCalledWith(
+      expect.objectContaining({
+        organizationId: usage.organizationId,
+        userId: 'USR_OWNER',
+        sourceReference: usage.usageRecordId,
+        onlyRuleIds: ['rule-1'],
+      }),
+    );
+    expect(client.reward.create).toHaveBeenCalledTimes(1);
+    expect(client.rewardBalance.update).toHaveBeenCalledTimes(1);
+    expect(client.rewardBalance.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          organizationId_userId: { organizationId: usage.organizationId, userId: 'USR_OWNER' },
+        },
+        data: expect.objectContaining({ totalPoints: 5 }),
+      }),
+    );
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(
+      client,
+      expect.objectContaining({
+        eventName: 'REWARD_GRANTED',
+        organizationId: usage.organizationId,
+        payload: expect.objectContaining({ points: 5, creditAmountMinor: '0', monetised: false }),
+      }),
+    );
+    expect(marked).toEqual(new Set(['evt-1', 'evt-2']));
+    await consumer.stop();
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses another tenant or an unavailable owner without consuming the fact', async () => {
+    const { consumer, grant, sources, client, marked } = fixture(profile('rewards'));
+    sources.recorded({ ...usage, organizationId: 'ORG_B' });
+    const refusal = { reason: DLQ_REASONS.SOURCE_UNCONFIRMED };
+    await expect(consumer.handle({ ...event, tenantId: 'ORG_B' })).rejects.toMatchObject(refusal);
+    expect(sources.calls).toHaveLength(0);
+    expect(client.processedEvent.findUnique).not.toHaveBeenCalled();
+    await expect(consumer.handle(event)).rejects.toMatchObject(refusal);
+    expect(sources.calls[0]?.organizationId).toBe(usage.organizationId);
+    sources.unavailable = true;
+    await expect(consumer.handle(event)).rejects.toThrow();
+    expect(grant).not.toHaveBeenCalled();
+    expect(client.rewardSourceEvaluation.createMany).not.toHaveBeenCalled();
+    expect(marked.size).toBe(0);
+  });
+});

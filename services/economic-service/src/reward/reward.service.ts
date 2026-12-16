@@ -62,12 +62,16 @@ import type { CreateRewardRuleDto, UpdateRewardRuleDto } from './dto';
  */
 @Injectable()
 export class RewardService {
+  readonly grantsEnabled: boolean;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledger: LedgerService,
     private readonly wallets: WalletService,
     @Inject(ENV) private readonly env: EconomicEnv,
-  ) {}
+  ) {
+    this.grantsEnabled = env.RASTA_PROVINCE_PROFILE?.modules.includes('rewards') === true;
+  }
 
   // ==========================================================================
   // Granting
@@ -103,6 +107,9 @@ export class RewardService {
      */
     onlyRuleIds?: readonly string[];
   }): Promise<GrantOutcome[]> {
+    // Also covers the separate post-commit settlement hook.
+    if (!this.grantsEnabled) return [];
+
     const userId = input.userId;
     if (!userId) {
       rewardsSkippedTotal.inc({ service: SERVICE_NAME, reason: 'no_actor' });
