@@ -23,6 +23,7 @@ import { canonicalBodyPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import { assertNotAuditor } from '../access/access';
 import {
+  storedDisputeView,
   storedSettlementAuthorisationView,
   storedTerminalTransactionView,
   storedTransactionDetailView,
@@ -163,7 +164,7 @@ export class TransactionController {
   })
   async get(@Param('id') id: string) {
     const transaction = await this.transactions.get(id);
-    return toTransactionDetailView(transaction as never);
+    return detailView(transaction);
   }
 
   // ---- Writes --------------------------------------------------------------
@@ -230,16 +231,27 @@ export class TransactionController {
 
   // A conflict reveals that a key exists. Check access before even looking it up,
   // then check again on replay. Fresh writes still authorize under the row lock.
-  private async preauthorize(
-    id: string,
-    command: 'DISPUTE' | 'RESOLVE_DISPUTE',
-  ): Promise<{
-    mayReplay: () => Promise<void>;
-    stored: typeof storedTransactionDetailView;
-  }> {
-    const mayReplay = () => this.transactions.assertMayReplay(id, command);
-    await mayReplay();
-    return { mayReplay, stored: storedTransactionDetailView };
+  private async preauthorize(id: string, dto: DisputeTransactionDto | ResolveDisputeDto) {
+    const command = 'reason' in dto ? 'DISPUTE' : 'RESOLVE_DISPUTE';
+    await this.transactions.assertMayReplay(id, command);
+    return {
+      mayReplay: async (body: TransactionDetailView | undefined) => {
+        await this.transactions.assertMayReplay(id, command);
+        const transaction = detailRow(await this.transactions.get(id));
+        const actor = command === 'DISPUTE' ? body?.disputedBy : body?.disputeResolvedBy;
+        if (typeof actor !== 'string' || !actor || transaction.id !== id) {
+          throw RastaError.internal('Inconsistent dispute attribution');
+        }
+        return { transaction, actor };
+      },
+      bindResponse: { recordedActor: (evidence: DisputeEvidence) => evidence.actor },
+      stored: (
+        body: TransactionDetailView,
+        status: number | null,
+        evidence: DisputeEvidence,
+        verified?: true,
+      ) => storedDisputeView(body, status, evidence.transaction, dto, verified),
+    };
   }
 
   @Post(':id/authorise-settlement')
@@ -299,16 +311,16 @@ export class TransactionController {
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(disputeTransactionSchema)) dto: DisputeTransactionDto,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
-    const guards = await this.preauthorize(id, 'DISPUTE');
+    const guards = await this.preauthorize(id, dto);
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/dispute',
       key,
       targeted(id, dto),
-      200,
+      HttpStatus.OK,
       (answer) => this.transactions.dispute(id, dto, answer.map(detailView)),
       guards,
     );
@@ -340,16 +352,16 @@ export class TransactionController {
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(resolveDisputeSchema)) dto: ResolveDisputeDto,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
-    const guards = await this.preauthorize(id, 'RESOLVE_DISPUTE');
+    const guards = await this.preauthorize(id, dto);
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/resolve-dispute',
       key,
       targeted(id, dto),
-      200,
+      HttpStatus.OK,
       (answer) => this.transactions.resolveDispute(id, dto, answer.map(detailView)),
       guards,
     );
@@ -434,13 +446,23 @@ export class TransactionController {
   }
 }
 
+interface DisputeEvidence {
+  transaction: Parameters<typeof toTransactionDetailView>[0];
+  actor: string;
+}
+
+function detailRow(transaction: TransactionDetail): Parameters<typeof toTransactionDetailView>[0] {
+  // The service returns the full repository row but declares a narrower detail type.
+  return transaction as TransactionDetail & Parameters<typeof toTransactionDetailView>[0];
+}
+
 /**
  * The response every transaction command answers with. Built by the service
  * inside the command's own transaction, from the row it wrote, and stored
  * there as the key's answer (`IdempotentAnswer`).
  */
-function detailView(transaction: TransactionDetail) {
-  return toTransactionDetailView(transaction as never);
+function detailView(transaction: TransactionDetail): TransactionDetailView {
+  return toTransactionDetailView(detailRow(transaction));
 }
 
 /** What a creation records as its key's answer. Everything else frees the key. */

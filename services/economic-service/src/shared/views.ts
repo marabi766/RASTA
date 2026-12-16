@@ -1,9 +1,15 @@
 import { HttpStatus } from '@nestjs/common';
 import { RastaError } from '@rasta/nest-common';
+import { canonicalText } from './canonical';
 import { formatMinor } from './money';
 import type { JournalView, LedgerAccountView, LedgerEntryView } from '../ledger/dto';
 import type { WalletHoldView, WalletView } from '../wallet/dto';
-import type { TransactionDetailView, TransactionView } from '../transaction/dto';
+import type {
+  DisputeTransactionDto,
+  ResolveDisputeDto,
+  TransactionDetailView,
+  TransactionView,
+} from '../transaction/dto';
 import type { CommissionRuleView, CommissionView } from '../commission/dto';
 import type { RewardBalanceView, RewardRuleApiView, RewardView } from '../reward/dto';
 import type { PaymentIntentView } from '../payment/dto';
@@ -405,6 +411,117 @@ const disputeFields = [
   'disputeResolution',
 ] as const;
 
+function restoreDisputeFields(
+  stored: Record<string, unknown>,
+  expected: TransactionDetailView,
+  invalid: () => RastaError,
+): void {
+  for (const field of disputeFields) {
+    const value = stored[field];
+    if (value !== null && typeof value !== 'string') throw invalid();
+    expected[field] = value;
+  }
+}
+
+/** Rebuild the public snapshot at the command, before any settlement or refund. */
+export function storedDisputeView(
+  body: unknown,
+  status: number | null,
+  row: Parameters<typeof toTransactionDetailView>[0],
+  dto: DisputeTransactionDto | ResolveDisputeDto,
+  verified = false,
+): TransactionDetailView {
+  const invalid = () => RastaError.internal('Inconsistent dispute response');
+  if (
+    status !== HttpStatus.OK ||
+    !body ||
+    typeof body !== 'object' ||
+    Array.isArray(body) ||
+    !row.disputeId
+  ) {
+    throw invalid();
+  }
+  const stored = body as Record<string, unknown>;
+  const expected = beforeSettlementView({ ...row, failureReason: null }, stored);
+  const live = toTransactionDetailView(row);
+  if (
+    !row.settledAt &&
+    (row.commissionAmountMinor !== 0n ||
+      row.netAmountMinor !== 0n ||
+      row.commission ||
+      row.settlement ||
+      (!matchesView(live.legs, expected.legs) && !matchesView(live.legs.reverse(), expected.legs)))
+  ) {
+    throw invalid();
+  }
+
+  // Leaving a dispute requires its resolution, except for a direct refund.
+  // A new dispute retains the preceding resolution until it too is decided.
+  const resolved = live.resolvedDisputeId === live.disputeId;
+  if (
+    (live.status === 'DISPUTED' && resolved) ||
+    (live.status !== 'DISPUTED' && live.status !== 'REFUNDED' && !resolved) ||
+    (live.disputeId !== stored.disputeId && !live.resolvedDisputeId) ||
+    ('resolution' in dto && live.disputeId === stored.disputeId && !resolved)
+  ) {
+    throw invalid();
+  }
+
+  // Only the receipt can witness history overwritten by another dispute, a
+  // later authorisation or a change to the proof of escrow. Legacy keys must
+  // still be corroborated by the current record, including the outcome.
+  if (verified) {
+    restoreDisputeFields(stored, expected, invalid);
+    if (stored.settlementAuthorisation === null) expected.settlementAuthorisation = null;
+    if (
+      expected.disputeId === live.disputeId &&
+      (expected.disputedBy !== live.disputedBy ||
+        expected.disputedAt !== live.disputedAt ||
+        expected.disputeReason !== live.disputeReason)
+    )
+      throw invalid();
+    if (
+      expected.resolvedDisputeId === live.resolvedDisputeId &&
+      (expected.disputeResolvedBy !== live.disputeResolvedBy ||
+        expected.disputeResolvedAt !== live.disputeResolvedAt ||
+        expected.disputeResolution !== live.disputeResolution)
+    )
+      throw invalid();
+  }
+
+  if (
+    !expected.disputeId ||
+    !expected.disputedAt ||
+    !expected.disputedBy ||
+    !expected.disputeReason
+  ) {
+    throw invalid();
+  }
+  if ('reason' in dto) {
+    if (
+      expected.disputeId === expected.resolvedDisputeId ||
+      canonicalText(expected.disputeReason) !== canonicalText(dto.reason)
+    )
+      throw invalid();
+    expected.status = 'DISPUTED';
+  } else {
+    if (
+      expected.disputeId !== expected.resolvedDisputeId ||
+      (dto.disputeId !== undefined && dto.disputeId !== expected.disputeId) ||
+      !expected.disputeResolvedAt ||
+      !expected.disputeResolvedBy ||
+      canonicalText(expected.disputeResolution) !== canonicalText(dto.resolution)
+    )
+      throw invalid();
+    const outcome = verified ? stored.status : live.status;
+    if (outcome !== 'HELD' && outcome !== 'PENDING_SETTLEMENT') throw invalid();
+    expected.status = outcome;
+    expected.heldProven =
+      outcome === 'HELD' && (verified ? stored.heldProven === true : live.heldProven);
+  }
+  return checkedTransactionView(stored, expected, verified, invalid);
+}
+
 /**
  * Replay the confirmation at PENDING_SETTLEMENT, even if a later command
  * settled or disputed it. Never substitute the live breakdown or dispute.
@@ -427,11 +544,7 @@ export function storedSettlementAuthorisationView(
   if (verified) {
     // The completed key binds these exact public fields, even after another
     // dispute and resolution have replaced both halves of the live record.
-    for (const field of disputeFields) {
-      const value = stored[field];
-      if (value !== null && typeof value !== 'string') throw invalid();
-      expected[field] = value;
-    }
+    restoreDisputeFields(stored, expected, invalid);
   } else {
     // Legacy receipts have no digest. Establish the history independently of
     // the answer. A later first dispute leaves no earlier resolution behind.
