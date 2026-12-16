@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { ID_PREFIXES } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
@@ -20,7 +20,10 @@ import { nextValidTo } from '../shared/rule-validity';
 import { after, resolveCursor } from '../shared/cursor';
 import { databaseNow } from '../shared/database-clock';
 import { commissionApplicationsTotal } from '../observability/metrics';
-import { SERVICE_NAME } from '../config/env';
+import { ORDER_OBLIGATION_TYPE } from '../access/access';
+import { SERVICE_NAME, type EconomicEnv } from '../config/env';
+import { moduleSelected } from '../config/province-profile';
+import { ENV } from '../tokens';
 import type { BusinessLine, Prisma, TransactionType } from '../generated/prisma';
 import type { CreateCommissionRuleDto, UpdateCommissionRuleDto } from './dto';
 
@@ -70,6 +73,7 @@ export class CommissionService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledger: LedgerService,
+    @Inject(ENV) private readonly env: EconomicEnv,
   ) {}
 
   // ==========================================================================
@@ -557,8 +561,8 @@ export class CommissionService {
    * the cursor, which is resolved in the same scope as the page
    * (shared/cursor.ts).
    *
-   * "The same scope" includes the filters: the tenant and the requested
-   * `businessLine` / `outcome` form one predicate, and both the cursor lookup
+   * The tenant, deployment profile and requested `businessLine` / `outcome`
+   * form one predicate, and both the cursor lookup
    * and the page read through it. A cursor naming the caller's own commission
    * from another filtered view is therefore refused like an unknown or foreign
    * one, instead of being accepted as a boundary that silently skips the rows
@@ -572,8 +576,12 @@ export class CommissionService {
     cursor?: string,
     filter: { businessLine?: BusinessLine; outcome?: CommissionOutcome } = {},
   ) {
-    const scope = {
+    const scope: Prisma.CommissionWhereInput = {
       organizationId: getOrganizationId(),
+      // Legacy orders can have a null line. Only the linked transaction identifies them.
+      ...(moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts')
+        ? {}
+        : { transaction: { transactionType: { not: ORDER_OBLIGATION_TYPE } } }),
       ...(filter.businessLine ? { businessLine: filter.businessLine } : {}),
       ...(filter.outcome ? { outcome: filter.outcome } : {}),
     };

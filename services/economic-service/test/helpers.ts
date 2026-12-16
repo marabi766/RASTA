@@ -196,7 +196,7 @@ export function wire(prisma: PrismaService, env: EconomicEnv = testEnv()): Wirin
   // another organization is `union-admin-financial-authority.int-spec.ts`'s,
   // over HTTP. Asked anyway, it fails closed as an unreachable owner would.
   const hierarchy = unreachableHierarchy as unknown as OrganizationHierarchy;
-  const commissions = new CommissionService(prisma, ledger);
+  const commissions = new CommissionService(prisma, ledger, env);
   const transactions = new TransactionService(
     prisma,
     transactionRepository,

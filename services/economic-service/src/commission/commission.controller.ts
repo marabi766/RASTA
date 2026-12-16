@@ -52,7 +52,9 @@ export class CommissionController {
   @ApiOperation({
     summary: 'Commission charged to this organization',
     description:
-      'One row per settled transaction, including those charged nothing. `outcome` ' +
+      'One row per visible settled transaction, including those charged nothing. ' +
+      'When Parts is disabled, marketplace orders are excluded from both results and cursors, ' +
+      'even when the business line is null. `outcome` ' +
       '`NO_ACTIVE_RULE` (and a null `ruleId`) means no active rule matched — evidence that the ' +
       'step ran, which its absence could not provide, and never the same thing as a rule ' +
       'configured at zero (ADR-045 § 2). Filter by `businessLine` and `outcome` to report ' +
