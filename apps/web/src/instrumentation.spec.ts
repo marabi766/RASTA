@@ -57,11 +57,27 @@ describe('register', () => {
     const web = workflow.jobs['web-browser'].steps;
     const browser = web.find((step) => step.run?.includes('playwright test'))?.env;
     expect(browser?.WEB_LIVE_STACK_E2E).toBe('true');
+    expect(browser?.RASTA_PROVINCIAL_E2E).toBe('true');
+    const apiStep = workflow.jobs.e2e.steps.find((step) => step.run?.includes('playwright test'));
+    expect(apiStep?.env?.RASTA_PROVINCIAL_E2E).toBe('true');
+    const apiRun = apiStep?.run;
+    expect(apiRun).toContain('--project=procurement-api');
+    expect(apiRun).not.toMatch(/--project=(contract|construction)-api/);
     const profile = browser?.RASTA_PROVINCE_PROFILE;
     expect(typeof profile).toBe('string');
     for (const steps of [web, workflow.jobs.e2e.steps]) {
       const gateway = steps.find((step) => step.run?.includes('cd services/api-gateway'));
       expect(gateway?.env?.RASTA_PROVINCE_PROFILE).toBe(profile);
+      const migration = steps.find((step) =>
+        step.run?.includes('@rasta/procurement-service run db:migrate'),
+      );
+      expect(migration?.env?.DATABASE_URL_PROCUREMENT_MIGRATOR).toBeTruthy();
+      const procurementUrl = gateway?.env?.PROCUREMENT_SERVICE_URL;
+      expect(procurementUrl).toBe('http://localhost:3107');
+      expect(gateway?.run).toContain('cd services/procurement-service');
+      expect(gateway?.run).toContain('PROCUREMENT_RFQ_KEK_CURRENT=');
+      expect(gateway?.run).toContain(procurementUrl + '/health/ready');
+      expect(gateway?.run).toContain('[ "$procurement" = "200" ]');
     }
     const asset = web.find((step) => step.run?.includes('cd services/asset-service'));
     expect(asset?.env?.RASTA_PROVINCE_PROFILE).toBe(profile);

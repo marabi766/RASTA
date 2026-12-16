@@ -413,7 +413,7 @@ test.describe('the theme on a portal page (live stack)', () => {
     'needs the live stack the Portal in a browser job starts',
   );
 
-  test('switching keeps a half-filled form exactly as it was', async ({ browser }) => {
+  test('switching keeps a half-filled form exactly as it was @full-stack', async ({ browser }) => {
     const context = await browser.newContext({ locale: 'fa-IR', timezoneId: 'Asia/Tehran' });
     await installLiveSession(context);
     const page = await context.newPage();

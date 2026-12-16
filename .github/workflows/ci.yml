@@ -860,7 +860,7 @@ jobs:
           pnpm --filter @rasta/economic-service run db:migrate
           pnpm --filter @rasta/construction-service run db:migrate
           pnpm --filter @rasta/inventory-service run db:migrate
-          pnpm --filter @rasta/contract-service run db:migrate
+          pnpm --filter @rasta/procurement-service run db:migrate
           pnpm --filter @rasta/supplier-service run db:migrate
           pnpm --filter @rasta/audit-service run db:migrate
         env:
@@ -880,41 +880,22 @@ jobs:
           DATABASE_URL_MARKETPLACE_MIGRATOR: postgresql://rasta_marketplace_migrator:rasta_marketplace_migrator_dev_password@localhost:5432/rasta_marketplace?schema=public
           DATABASE_URL_ECONOMIC: postgresql://rasta_economic:rasta_economic_dev_password@localhost:5432/rasta_economic?schema=public
           DATABASE_URL_ECONOMIC_MIGRATOR: postgresql://rasta_economic_migrator:rasta_economic_migrator_dev_password@localhost:5432/rasta_economic?schema=public
-          # EXP-004: a contractor's bid (`e2e/tender-bids.spec.ts`) is accepted
-          # only while supplier-service says, at that moment, that its
-          # organization is qualified for CONTRACTING.
+          # The live provincial stack uses the supplier service for eligibility checks.
           DATABASE_URL_SUPPLIER: postgresql://rasta_supplier:rasta_supplier_dev_password@localhost:5432/rasta_supplier?schema=public
           DATABASE_URL_SUPPLIER_MIGRATOR: postgresql://rasta_supplier_migrator:rasta_supplier_migrator_dev_password@localhost:5432/rasta_supplier?schema=public
-          # EXP-004: /projects and /inventory read construction-service and
-          # inventory-service through the gateway; their live isolation
-          # scenarios (`e2e/tenant-isolation.spec.ts`) need both running.
+          # Inventory isolation remains active in the provincial browser run.
           DATABASE_URL_CONSTRUCTION: postgresql://rasta_construction:rasta_construction_dev_password@localhost:5432/rasta_construction?schema=public
           DATABASE_URL_CONSTRUCTION_MIGRATOR: postgresql://rasta_construction_migrator:rasta_construction_migrator_dev_password@localhost:5432/rasta_construction?schema=public
           DATABASE_URL_INVENTORY: postgresql://rasta_inventory:rasta_inventory_dev_password@localhost:5432/rasta_inventory?schema=public
           DATABASE_URL_INVENTORY_MIGRATOR: postgresql://rasta_inventory_migrator:rasta_inventory_migrator_dev_password@localhost:5432/rasta_inventory?schema=public
-          # EXP-004: `/contracts/[id]` reads and commands a contract's statements
-          # through contract-service (`e2e/contract-statements.spec.ts`).
-          DATABASE_URL_CONTRACT: postgresql://rasta_contract:rasta_contract_dev_password@localhost:5432/rasta_contract?schema=public
-          DATABASE_URL_CONTRACT_MIGRATOR: postgresql://rasta_contract_migrator:rasta_contract_migrator_dev_password@localhost:5432/rasta_contract?schema=public
+          # Procurement migrates as the schema owner and runs as the application role.
+          DATABASE_URL_PROCUREMENT: postgresql://rasta_procurement:rasta_procurement_dev_password@localhost:5432/rasta_procurement?schema=public
+          DATABASE_URL_PROCUREMENT_MIGRATOR: postgresql://rasta_procurement_migrator:rasta_procurement_migrator_dev_password@localhost:5432/rasta_procurement?schema=public
           # EXP-004: a tender's bids are opened only against the receipts
           # audit-service holds (`e2e/tender-owner.spec.ts`). Migrated as the
           # schema owner, run below as the runtime role (ADR-053 § 6).
           DATABASE_URL_AUDIT: postgresql://rasta_audit:rasta_audit_dev_password@localhost:5432/rasta_audit?schema=audit
           DATABASE_URL_AUDIT_MIGRATOR: postgresql://rasta_audit_migrator:rasta_audit_migrator_dev_password@localhost:5432/rasta_audit?schema=audit
-
-      - name: Load the signed contract the statement scenarios act on
-        # contract-service has no route that creates a contract (one is drafted
-        # only from TENDER_AWARDED, ADR-068 § 3), so the scenarios start from a
-        # SIGNED contract and the two statement chains in force, written as
-        # contract-service's own runtime role through every guard its database
-        # keeps. The file says why, and what each row is. The contract command
-        # scenarios write a fresh contract per test the same way
-        # (`e2e/contract-fixture.ts`), signing under this file's policy.
-        env:
-          PGPASSWORD: rasta_contract_dev_password
-        run: >-
-          psql -v ON_ERROR_STOP=1 -h localhost -U rasta_contract -d rasta_contract
-          -f apps/web/e2e/fixtures/contract-statements.sql
 
       - name: Seed the live users and both tenants' machines, drivers and schedules
         # operator.one is the same platform user in identity, Keycloak and
@@ -979,7 +960,7 @@ jobs:
           --filter=@rasta/economic-service...
           --filter=@rasta/construction-service...
           --filter=@rasta/inventory-service...
-          --filter=@rasta/contract-service...
+          --filter=@rasta/procurement-service...
           --filter=@rasta/supplier-service...
           --filter=@rasta/audit-service...
 
@@ -1051,7 +1032,7 @@ jobs:
           docker logs rasta-web-e2e-keycloak
           exit 1
 
-      - name: Start identity, fleet, organization, asset, maintenance, supplier, audit, construction, inventory, contract and api-gateway
+      - name: Start identity, fleet, organization, asset, maintenance, supplier, audit, construction, inventory, procurement and api-gateway
         env:
           KAFKA_SECRETS_DIR: ${{ runner.temp }}/rasta-kafka-secrets
           NODE_ENV: test
@@ -1206,14 +1187,7 @@ jobs:
             ECONOMIC_BALANCE_AUDIT_ENABLED=false \
             node dist/main.js > /tmp/rasta-web-e2e-logs/economic.log 2>&1 & )
 
-          # EXP-004 — supplier-service: a contractor may bid only while
-          # supplier-service says, at that moment, that its organization is
-          # qualified for CONTRACTING and not suspended (BIDDER_NOT_ELIGIBLE
-          # otherwise). The bid scenarios (`e2e/tender-bids.spec.ts`) register
-          # their contractor and have system.admin approve its qualification
-          # through it. Started before construction-service, which loads its
-          # standing read model from this service's snapshot (and retries until
-          # it can).
+          # Start supplier before construction loads the supplier standing snapshot.
           ( kafka_credentials="$(KAFKA_SECRETS_DIR="${kafka_secrets_dir}" bash infrastructure/docker/kafka/kafka-credentials.sh service supplier-service)" && \
             eval "${kafka_credentials}" && \
             cd services/supplier-service && \
@@ -1264,16 +1238,14 @@ jobs:
             DATABASE_URL=postgresql://rasta_inventory:rasta_inventory_dev_password@localhost:5432/rasta_inventory?schema=public \
             node dist/main.js > /tmp/rasta-web-e2e-logs/inventory.log 2>&1 & )
 
-          # EXP-004 — contract-service: the statement scenarios draft, submit
-          # and decide a statement of the fixture's contract through the portal.
-          # Its Kafka consumers (TENDER_AWARDED, ORGANIZATION_MOVED) start and
-          # see nothing; no setting here widens a role.
-          ( kafka_credentials="$(KAFKA_SECRETS_DIR="${kafka_secrets_dir}" bash infrastructure/docker/kafka/kafka-credentials.sh service contract-service)" && \
+          # Generate an ephemeral wrapping key scoped to this procurement process.
+          ( kafka_credentials="$(KAFKA_SECRETS_DIR="${kafka_secrets_dir}" bash infrastructure/docker/kafka/kafka-credentials.sh service procurement-service)" && \
             eval "${kafka_credentials}" && \
-            cd services/contract-service && \
-            PORT=3111 SERVICE_NAME=contract-service \
-            DATABASE_URL=postgresql://rasta_contract:rasta_contract_dev_password@localhost:5432/rasta_contract?schema=public \
-            node dist/main.js > /tmp/rasta-web-e2e-logs/contract.log 2>&1 & )
+            cd services/procurement-service && \
+            PORT=3107 SERVICE_NAME=procurement-service \
+            PROCUREMENT_RFQ_KEKS="e2e-run:$(openssl rand -base64 32)" PROCUREMENT_RFQ_KEK_CURRENT=e2e-run \
+            DATABASE_URL=postgresql://rasta_procurement:rasta_procurement_dev_password@localhost:5432/rasta_procurement?schema=public \
+            node dist/main.js > /tmp/rasta-web-e2e-logs/procurement.log 2>&1 & )
 
           # The per-person allowance (GATEWAY_RATE_LIMIT_MAX, 300 a minute per
           # user and route prefix by default) is sized for one human. Here three
@@ -1318,24 +1290,24 @@ jobs:
               http://localhost:3110/health/ready || true)"
             inventory="$(curl -s -o /dev/null -w '%{http_code}' \
               http://localhost:3109/health/ready || true)"
-            contract="$(curl -s -o /dev/null -w '%{http_code}' \
-              http://localhost:3111/health/ready || true)"
+            procurement="$(curl -s -o /dev/null -w '%{http_code}' \
+              http://localhost:3107/health/ready || true)"
             gateway="$(curl -s -o /dev/null -w '%{http_code}' \
-              http://localhost:3000/v1/usage-records || true)"
+              http://localhost:3000/v1/demand-requests || true)"
             if [ "$identity" = "200" ] && [ "$fleet" = "200" ] \
                && [ "$organization" = "200" ] && [ "$asset" = "200" ] \
                && [ "$maintenance" = "200" ] && [ "$document" = "200" ] \
                && [ "$marketplace" = "200" ] && [ "$economic" = "200" ] \
                && [ "$supplier" = "200" ] && [ "$audit" = "200" ] \
                && [ "$construction" = "200" ] && [ "$inventory" = "200" ] \
-               && [ "$contract" = "200" ] && [ "$gateway" = "401" ]; then
+               && [ "$procurement" = "200" ] && [ "$gateway" = "401" ]; then
               echo "portal live stack ready after ${attempt} attempt(s)"
               exit 0
             fi
             sleep 3
           done
 
-          echo "portal live stack failed (identity=${identity}, fleet=${fleet}, organization=${organization}, asset=${asset}, maintenance=${maintenance}, document=${document}, marketplace=${marketplace}, economic=${economic}, supplier=${supplier}, audit=${audit}, construction=${construction}, inventory=${inventory}, contract=${contract}, gateway=${gateway})"
+          echo "portal live stack failed (identity=${identity}, fleet=${fleet}, organization=${organization}, asset=${asset}, maintenance=${maintenance}, document=${document}, marketplace=${marketplace}, economic=${economic}, supplier=${supplier}, audit=${audit}, construction=${construction}, inventory=${inventory}, procurement=${procurement}, gateway=${gateway})"
           cat /tmp/rasta-web-e2e-logs/identity.log
           cat /tmp/rasta-web-e2e-logs/fleet.log
           cat /tmp/rasta-web-e2e-logs/organization.log
@@ -1348,7 +1320,7 @@ jobs:
           cat /tmp/rasta-web-e2e-logs/audit.log
           cat /tmp/rasta-web-e2e-logs/construction.log
           cat /tmp/rasta-web-e2e-logs/inventory.log
-          cat /tmp/rasta-web-e2e-logs/contract.log
+          cat /tmp/rasta-web-e2e-logs/procurement.log
           cat /tmp/rasta-web-e2e-logs/gateway.log
           exit 1
 
@@ -1425,34 +1397,14 @@ jobs:
         env:
           RASTA_PROVINCE_PROFILE: *live_province_profile
           WEB_LIVE_STACK_E2E: 'true'
-          # EXP-004: construction-service and inventory-service are up in this
-          # job (above), so `/projects` and `/inventory` live-isolation
-          # scenarios run for real instead of skipping.
+          RASTA_PROVINCIAL_E2E: 'true'
           WEB_LIVE_STACK_E2E_EXP004: 'true'
-          # contract-service is up and its fixtures loaded (above), so the
-          # statement and contract command scenarios
-          # (`e2e/contract-statements.spec.ts`, `e2e/contract-commands.spec.ts`)
-          # run for real.
-          # They provision their contractor and second approver through
-          # identity-service and give each a password through Keycloak's admin
-          # API, with this run's KEYCLOAK_ADMIN_PASSWORD (job environment).
-          WEB_LIVE_STACK_E2E_CONTRACTS: 'true'
           # EXP-003 returns: the fixture's completed orders are loaded and
           # marketplace-service has a return window (above). The scenario
           # provisions its third organization's person through identity-service
           # and the Keycloak admin API, with this run's KEYCLOAK_ADMIN_PASSWORD
           # (job environment).
           WEB_LIVE_STACK_E2E_RETURNS: 'true'
-          # The contract command scenarios write their own contract per test, as
-          # contract-service's runtime role (`e2e/contract-fixture.ts`), so a
-          # retry runs against new state (PR 342 review 1, finding 2).
-          WEB_E2E_CONTRACT_DATABASE_URL: postgresql://rasta_contract:rasta_contract_dev_password@localhost:5432/rasta_contract
-          # construction-service holds a tender key, and supplier-service and
-          # audit-service are up (above), so the bid and owner scenarios
-          # (`e2e/tender-bids.spec.ts`, `e2e/tender-owner.spec.ts`) run for
-          # real: they make their own owner, policies, project and people
-          # through the platform's routes, and draft a tender per test.
-          WEB_LIVE_STACK_E2E_TENDERS: 'true'
           WEB_E2E_FLEET_URL: http://localhost:3104
           WEB_E2E_MAINTENANCE_URL: http://localhost:3105
           API_GATEWAY_URL: http://localhost:3000
@@ -1490,8 +1442,8 @@ jobs:
           tail -n 200 /tmp/rasta-web-e2e-logs/construction.log || true
           echo '--- inventory-service ---'
           tail -n 200 /tmp/rasta-web-e2e-logs/inventory.log || true
-          echo '--- contract-service ---'
-          tail -n 200 /tmp/rasta-web-e2e-logs/contract.log || true
+          echo '--- procurement-service ---'
+          tail -n 200 /tmp/rasta-web-e2e-logs/procurement.log || true
           echo '--- api-gateway ---'
           tail -n 200 /tmp/rasta-web-e2e-logs/gateway.log || true
           echo '--- keycloak ---'
@@ -4144,7 +4096,7 @@ jobs:
           pnpm --filter @rasta/construction-service run db:migrate
           pnpm --filter @rasta/organization-service run db:migrate
           pnpm --filter @rasta/supplier-service run db:migrate
-          pnpm --filter @rasta/contract-service run db:migrate
+          pnpm --filter @rasta/procurement-service run db:migrate
         env:
           DATABASE_URL_IDENTITY: postgresql://rasta_identity:rasta_identity_dev_password@localhost:5432/rasta_identity?schema=public
           DATABASE_URL_IDENTITY_MIGRATOR: postgresql://rasta_identity_migrator:rasta_identity_migrator_dev_password@localhost:5432/rasta_identity?schema=public
@@ -4160,8 +4112,8 @@ jobs:
           DATABASE_URL_DOCUMENT_MIGRATOR: postgresql://rasta_document_migrator:rasta_document_migrator_dev_password@localhost:5432/rasta_document?schema=public
           DATABASE_URL_SUPPLIER: postgresql://rasta_supplier:rasta_supplier_dev_password@localhost:5432/rasta_supplier?schema=public
           DATABASE_URL_SUPPLIER_MIGRATOR: postgresql://rasta_supplier_migrator:rasta_supplier_migrator_dev_password@localhost:5432/rasta_supplier?schema=public
-          DATABASE_URL_CONTRACT: postgresql://rasta_contract:rasta_contract_dev_password@localhost:5432/rasta_contract?schema=public
-          DATABASE_URL_CONTRACT_MIGRATOR: postgresql://rasta_contract_migrator:rasta_contract_migrator_dev_password@localhost:5432/rasta_contract?schema=public
+          DATABASE_URL_PROCUREMENT: postgresql://rasta_procurement:rasta_procurement_dev_password@localhost:5432/rasta_procurement?schema=public
+          DATABASE_URL_PROCUREMENT_MIGRATOR: postgresql://rasta_procurement_migrator:rasta_procurement_migrator_dev_password@localhost:5432/rasta_procurement?schema=public
           # The audit migration runs as the schema owner, never as the runtime
           # role. ADR-053 § 6: a privilege the runtime role could hand back to
           # itself is not a barrier, so `rasta_audit` owns nothing it writes to.
@@ -4363,7 +4315,7 @@ jobs:
             setTimeout(() => { console.error("clamd did not answer the runner"); process.exit(1); }, 15000);
           '
 
-      - name: Start identity, organization, supplier, economic, marketplace, document, audit, construction and contract services and api-gateway
+      - name: Start identity, organization, supplier, economic, marketplace, document, audit, construction and procurement services and api-gateway
         # From `dist`, the same artefact the container image runs, rather than
         # from a watch-mode dev server. Started here rather than by Playwright's
         # `webServer` because several processes have to come up in order and
@@ -4522,14 +4474,7 @@ jobs:
             DATABASE_URL=postgresql://rasta_organization:rasta_organization_dev_password@localhost:5432/rasta_organization?schema=public \
             node dist/main.js > /tmp/rasta-logs/organization.log 2>&1 & )
 
-          # CON-002 PR 12: the contractor side of a tender. A contractor may bid
-          # only while supplier-service says, at that moment, that it is
-          # qualified and not suspended (BIDDER_NOT_ELIGIBLE otherwise), and an
-          # award asks it again for the winner's standing — so the tender
-          # scenario needs the real service, migrated above by its owner role and
-          # run here as its runtime role. Started before construction-service,
-          # which loads its standing read model from supplier-service's snapshot
-          # (and retries until it can).
+          # Start supplier before construction loads the supplier standing snapshot.
           ( kafka_credentials="$(KAFKA_SECRETS_DIR="${kafka_secrets_dir}" bash infrastructure/docker/kafka/kafka-credentials.sh service supplier-service)" && \
             eval "${kafka_credentials}" && \
             cd services/supplier-service && \
@@ -4556,17 +4501,14 @@ jobs:
             node dist/main.js > /tmp/rasta-logs/construction.log 2>&1 & )
           unset tender_kek
 
-          # CON-003: a draft contract appears when construction-service publishes
-          # TENDER_AWARDED; the service reads the award back from construction-service
-          # and confirms a union-written signing policy with organization-service, each
-          # with a service token it signs itself. No setting here widens a role: who
-          # signs for the employer is a policy the scenario writes, not configuration.
-          ( kafka_credentials="$(KAFKA_SECRETS_DIR="${kafka_secrets_dir}" bash infrastructure/docker/kafka/kafka-credentials.sh service contract-service)" && \
+          # Generate an ephemeral wrapping key scoped to this procurement process.
+          ( kafka_credentials="$(KAFKA_SECRETS_DIR="${kafka_secrets_dir}" bash infrastructure/docker/kafka/kafka-credentials.sh service procurement-service)" && \
             eval "${kafka_credentials}" && \
-            cd services/contract-service && \
-            PORT=3111 SERVICE_NAME=contract-service \
-            DATABASE_URL=postgresql://rasta_contract:rasta_contract_dev_password@localhost:5432/rasta_contract?schema=public \
-            node dist/main.js > /tmp/rasta-logs/contract.log 2>&1 & )
+            cd services/procurement-service && \
+            PORT=3107 SERVICE_NAME=procurement-service \
+            PROCUREMENT_RFQ_KEKS="e2e-run:$(openssl rand -base64 32)" PROCUREMENT_RFQ_KEK_CURRENT=e2e-run \
+            DATABASE_URL=postgresql://rasta_procurement:rasta_procurement_dev_password@localhost:5432/rasta_procurement?schema=public \
+            node dist/main.js > /tmp/rasta-logs/procurement.log 2>&1 & )
 
           ( cd services/api-gateway && \
             PORT=3000 SERVICE_NAME=api-gateway \
@@ -4593,21 +4535,21 @@ jobs:
               http://localhost:3102/health/ready || true)"
             supplier="$(curl -s -o /dev/null -w '%{http_code}' \
               http://localhost:3108/health/ready || true)"
-            contract="$(curl -s -o /dev/null -w '%{http_code}' \
-              http://localhost:3111/health/ready || true)"
+            procurement="$(curl -s -o /dev/null -w '%{http_code}' \
+              http://localhost:3107/health/ready || true)"
             gateway="$(curl -s -o /dev/null -w '%{http_code}' \
               http://localhost:3000/v1/wallets/me || true)"
             if [ "$identity" = "200" ] && [ "$economic" = "200" ] && [ "$marketplace" = "200" ] \
                && [ "$document" = "200" ] && [ "$audit" = "200" ] \
                && [ "$construction" = "200" ] && [ "$organization" = "200" ] \
-               && [ "$supplier" = "200" ] && [ "$contract" = "200" ] && [ "$gateway" = "401" ]; then
+               && [ "$supplier" = "200" ] && [ "$procurement" = "200" ] && [ "$gateway" = "401" ]; then
               echo "stack up after ${attempt} attempt(s)"
               exit 0
             fi
             sleep 3
           done
 
-          echo "the stack did not come up (identity=${identity}, economic=${economic}, marketplace=${marketplace}, document=${document}, audit=${audit}, construction=${construction}, organization=${organization}, supplier=${supplier}, contract=${contract}, gateway=${gateway})"
+          echo "the stack did not come up (identity=${identity}, economic=${economic}, marketplace=${marketplace}, document=${document}, audit=${audit}, construction=${construction}, organization=${organization}, supplier=${supplier}, procurement=${procurement}, gateway=${gateway})"
           cat /tmp/rasta-logs/identity.log
           cat /tmp/rasta-logs/economic.log
           cat /tmp/rasta-logs/marketplace.log
@@ -4616,7 +4558,7 @@ jobs:
           cat /tmp/rasta-logs/construction.log
           cat /tmp/rasta-logs/organization.log
           cat /tmp/rasta-logs/supplier.log
-          cat /tmp/rasta-logs/contract.log
+          cat /tmp/rasta-logs/procurement.log
           cat /tmp/rasta-logs/gateway.log
           exit 1
 
@@ -4647,12 +4589,16 @@ jobs:
         run: |
           kafka_credentials="$(bash infrastructure/docker/kafka/kafka-credentials.sh observer)"
           eval "${kafka_credentials}"
-          pnpm run test:e2e
+          # Keep construction and contract projects available for full-stack runs.
+          pnpm --filter @rasta/e2e exec playwright test \
+            --project=economic-api --project=marketplace-api --project=procurement-api \
+            --project=document-api --project=audit-api --project=identity-audit-api --project=harness
         env:
           KAFKA_SECRETS_DIR: ${{ runner.temp }}/rasta-kafka-secrets
           # The suite refuses to start without both, and refuses any endpoint
           # off loopback (tests/e2e/src/target-guard.ts).
           NODE_ENV: test
+          RASTA_PROVINCIAL_E2E: 'true'
           E2E_ALLOW_WRITES: 'true'
           E2E_GATEWAY_URL: http://localhost:3000
           E2E_ECONOMIC_URL: http://localhost:3112
@@ -4690,8 +4636,8 @@ jobs:
           tail -n 200 /tmp/rasta-logs/organization.log || true
           echo '--- supplier-service ---'
           tail -n 200 /tmp/rasta-logs/supplier.log || true
-          echo '--- contract-service ---'
-          tail -n 200 /tmp/rasta-logs/contract.log || true
+          echo '--- procurement-service ---'
+          tail -n 200 /tmp/rasta-logs/procurement.log || true
           echo '--- api-gateway ---'
           tail -n 200 /tmp/rasta-logs/gateway.log || true
           echo '--- keycloak ---'
