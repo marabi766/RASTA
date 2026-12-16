@@ -1235,17 +1235,26 @@ export class OrderService {
     saga: SagaStep,
     activity: SagaActivity,
     call: () => Promise<T>,
+    reconcile?: () => Promise<{ result: T } | null>,
   ): Promise<T> {
     const recorded = await this.repository.findSagaStep(this.prisma.client, order, saga, activity);
     // Written below by this same activity from a value of type T, under a key
     // no other activity can hold (findSagaStep refuses a mismatch).
     if (recorded) return (recorded.result ?? undefined) as T;
 
-    // A dispute freezes funds. All other economic activities require a fresh
-    // check, including retries after a worker restart or a provider change.
-    if (activity !== 'disputeObligation') await this.economic.assertSimulated(order.organizationId);
-
-    const result = await call();
+    // Read-only evidence of a prior send survives a provider change. Even
+    // a void answer is conclusive when wrapped in a result (D-138).
+    const prior = await reconcile?.();
+    let result: T;
+    if (prior) {
+      result = prior.result;
+    } else {
+      // A dispute freezes funds. Every other send, including a retry, must
+      // still pass a fresh check for this buyer.
+      if (activity !== 'disputeObligation')
+        await this.economic.assertSimulated(order.organizationId);
+      result = await call();
+    }
     try {
       await this.repository.recordSagaStep(
         this.prisma.client,

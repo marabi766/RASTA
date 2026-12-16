@@ -1,3 +1,4 @@
+import { uncachedSagaStep } from '../../test/fixtures/uncached-saga-step';
 import { Logger } from '@nestjs/common';
 import { createActivities } from './activities';
 import { economicCallsUnconfirmedTotal, releasesUnconfirmedTotal } from '../observability/metrics';
@@ -237,7 +238,7 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
     const activities = createActivities({
       orders: {
         describe: async () => order,
-        onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+        onceForSaga: uncachedSagaStep,
         claimHoldSend: async (_o: unknown, proposed?: string) => ({
           holdNotAfter: proposed ?? null,
           claims: 1,
@@ -901,7 +902,7 @@ describe('the deadline of a hold (D-132)', () => {
           totalAmountMinor: '1000',
           economicTransactionId: null,
         }),
-        onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+        onceForSaga: uncachedSagaStep,
         claimHoldSend: async (_o: unknown, proposed?: string) => ({
           holdNotAfter: rowDeadline ?? proposed ?? null,
           claims: 1,
@@ -1005,7 +1006,7 @@ describe('no authorisation past the order as it stands (FU-178)', () => {
           correlationId: 'COR',
           receiptConfirmed: true,
         }),
-        onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+        onceForSaga: uncachedSagaStep,
         whileOrderHeld: async (_id: string, fn: (held: unknown) => unknown) => {
           trace.push('hold');
           try {
@@ -1157,7 +1158,7 @@ describe('no authorisation past the order as it stands (FU-178)', () => {
     const economic = createActivities({
       orders: {
         describe: async () => ({ id: 'ORD', buyerOrganizationId: 'ORG', correlationId: 'COR' }),
-        onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+        onceForSaga: uncachedSagaStep,
         whileOrderHeld: held,
         // The durable call record (#836, FU-145); a refund answers the open ones on it.
         openSagaCall: async () => ({ generation: 1, started: true }),
@@ -1218,7 +1219,7 @@ describe('a fenced authorisation never confirms its call record (D-151)', () => 
           correlationId: 'COR',
           receiptConfirmed: true,
         }),
-        onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),
+        onceForSaga: uncachedSagaStep,
         whileOrderHeld: async (_id: string, fn: (held: unknown) => unknown) =>
           fn({ receiptConfirmed: true, ...row }),
         openSagaCall: async () => {

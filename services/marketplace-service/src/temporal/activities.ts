@@ -517,7 +517,7 @@ export function createActivities(deps: ActivityDependencies) {
    * Fenced, nothing is sent, and `fence`'s answer is recorded like any other. The
    * lock is released before anything else runs: the record, or a reconciliation.
    *
-   * In doubt, the obligation is asked first. An earlier attempt's effect is
+   * In doubt, the obligation is asked before the provider check. An earlier attempt's effect is
    * answered from there and never by sending again. Only when it shows no effect
    * yet, and `fence` still passes, does the same key go out again. A fenced
    * attempt in doubt has therefore asked economic-service before the saga moves on.
@@ -548,6 +548,50 @@ export function createActivities(deps: ActivityDependencies) {
     const inDoubt = confirmed !== undefined && (confirmed.inDoubt || currentAttempt() !== 1);
     const unanswered = (refusal: unknown): unknown =>
       confirmed && !inDoubt ? provenIfListed(refusal) : refusal;
+    const askObligation = (
+      order: Awaited<ReturnType<OrderService['describe']>>,
+      transactionId: string,
+    ) =>
+      deps.economic
+        .readObligation({
+          orderId: order.id,
+          transactionId,
+          buyerOrganizationId: order.buyerOrganizationId,
+          correlationId: order.correlationId,
+        })
+        .catch((failure: unknown) => {
+          throw reconciliationReadFailed(activity, failure);
+        });
+
+    const fence = confirmed?.fence;
+    const passes = fence
+      ? (row: HeldOrderRow): { answer: T } | null => {
+          try {
+            return fence(row, inDoubt);
+          } catch (fenceRefusal) {
+            throw unanswered(fenceRefusal);
+          }
+        }
+      : undefined;
+    const reconcile =
+      applied && passes && inDoubt
+        ? async (): Promise<{ result: T } | null> => {
+            const order = await deps.orders.describe(orderId);
+            // Its refusal comes first: an obligation is not asked for an order
+            // that may not ask. What it lets through is decided again below.
+            passes(order);
+            const transaction = await askObligation(order, applied.transactionId);
+            const answer = transaction ? applied.answer(transaction) : null;
+            if (answer) {
+              logger.warn(
+                `Saga step ${activity} of order ${order.id} is in doubt, and the transaction's state ` +
+                  `(${transaction?.status}) answers it; answering from economic-service's record`,
+              );
+            }
+            return answer;
+          }
+        : undefined;
+
     return asSystemFor(orderId, ({ id, buyerOrganizationId }) =>
       deps.orders.onceForSaga(
         { id, organizationId: buyerOrganizationId },
@@ -555,42 +599,8 @@ export function createActivities(deps: ActivityDependencies) {
         activity,
         async () => {
           const order = await deps.orders.describe(id);
-          const askObligation = (transactionId: string) =>
-            deps.economic
-              .readObligation({
-                orderId: order.id,
-                transactionId,
-                buyerOrganizationId: order.buyerOrganizationId,
-                correlationId: order.correlationId,
-              })
-              .catch((failure: unknown) => {
-                throw reconciliationReadFailed(activity, failure);
-              });
-
           let refusal: unknown;
-          const fence = confirmed?.fence;
-          if (applied && fence) {
-            const passes = (row: HeldOrderRow): { answer: T } | null => {
-              try {
-                return fence(row, inDoubt);
-              } catch (fenceRefusal) {
-                throw unanswered(fenceRefusal);
-              }
-            };
-            if (inDoubt) {
-              // Its refusal comes first: an obligation is not asked for an order
-              // that may not ask. What it lets through is decided again below.
-              passes(order);
-              const transaction = await askObligation(applied.transactionId);
-              const answer = transaction ? applied.answer(transaction) : null;
-              if (answer) {
-                logger.warn(
-                  `Saga step ${activity} of order ${order.id} is in doubt, and the transaction's state ` +
-                    `(${transaction?.status}) answers it; answering from economic-service's record`,
-                );
-                return answer.result;
-              }
-            }
+          if (applied && passes) {
             const held = await deps.orders.whileOrderHeld(
               order.id,
               async (row): Promise<{ answer: T } | { failure: unknown }> => {
@@ -621,7 +631,7 @@ export function createActivities(deps: ActivityDependencies) {
           }
 
           if (!applied || !(inDoubt || refusedForState(refusal))) throw unanswered(refusal);
-          const transaction = await askObligation(applied.transactionId);
+          const transaction = await askObligation(order, applied.transactionId);
           const answer = transaction ? applied.answer(transaction) : null;
           if (!answer) {
             if (inDoubt && transaction && confirmed?.isFinal?.(transaction)) {
@@ -640,6 +650,7 @@ export function createActivities(deps: ActivityDependencies) {
           );
           return answer.result;
         },
+        reconcile,
       ),
     );
   }

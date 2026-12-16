@@ -1,4 +1,6 @@
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import type { EconomicClient } from '../economic/economic.client';
+import { createActivities } from '../temporal/activities';
 import type { EventPublisher } from '../events/publisher';
 import { MARKETPLACE_EVENTS, validateMarketplacePayload } from '../events/events';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -608,4 +610,106 @@ describe('an economic-service step runs once per scheduled activity (D-053)', ()
     ).rejects.toThrow('economic-service unavailable');
     expect(h.repository.recordSagaStep).not.toHaveBeenCalled();
   });
+});
+
+describe('authorisation recovery across a provider change', () => {
+  const transactionId = 'TXN_1';
+  const subject = { id: parties.orderId, organizationId: BUYER };
+  const request = {
+    orderId: parties.orderId,
+    buyerOrganizationId: BUYER,
+    transactionId,
+    correlationId: 'COR_1',
+  };
+
+  function worker(step: SagaStep, attempt: number, economic: EconomicClient) {
+    const row = order({ status: 'RECEIPT_CONFIRMED', receiptConfirmed: true });
+    const h = harness(row);
+    jest.spyOn(h.service, 'describe').mockResolvedValue({
+      ...parties,
+      id: row.id,
+      status: row.status,
+      receiptConfirmed: true,
+      economicTransactionId: transactionId,
+      correlationId: row.correlationId,
+    });
+    jest
+      .spyOn(h.service, 'openSagaCall')
+      .mockResolvedValue({ generation: 1, started: attempt === 1 });
+    const confirm = jest.spyOn(h.service, 'confirmSagaCall').mockResolvedValue(undefined);
+    jest.spyOn(h.service, 'whileOrderHeld').mockImplementation(async (_id, fn) => fn(row));
+    const activities = createActivities({
+      orders: h.service,
+      economic,
+      currentStep: () => step,
+      currentAttempt: () => attempt,
+    });
+    return { ...h, confirm, activities };
+  }
+
+  it('recovers a committed send after losing the reply and restarting, without a second send', async () => {
+    const step = sagaStep();
+    let status = 'HELD';
+    const authoriseSettlement = jest.fn(async () => {
+      status = 'PENDING_SETTLEMENT';
+      throw new Error('reply lost');
+    });
+    const readObligation = jest.fn(async () => ({ status }));
+    const economic = { authoriseSettlement, readObligation } as unknown as EconomicClient;
+    const first = worker(step, 1, economic);
+    await expect(first.activities.authoriseSettlement(subject.id, transactionId)).rejects.toThrow(
+      'reply lost',
+    );
+    expect(first.assertSimulated).toHaveBeenCalledWith(BUYER);
+    expect(first.repository.recordSagaStep).not.toHaveBeenCalled();
+    expect(first.confirm).not.toHaveBeenCalled();
+    expect(readObligation).not.toHaveBeenCalled();
+
+    const retry = worker(step, 2, economic);
+    retry.assertSimulated.mockRejectedValue(new Error('simulation unavailable'));
+    await expect(
+      retry.activities.authoriseSettlement(subject.id, transactionId),
+    ).resolves.toBeUndefined();
+    expect(readObligation).toHaveBeenCalledTimes(1);
+    expect(readObligation).toHaveBeenCalledWith(request);
+    expect(retry.assertSimulated).not.toHaveBeenCalled();
+    expect(authoriseSettlement).toHaveBeenCalledTimes(1);
+    expect(authoriseSettlement).toHaveBeenCalledWith(request);
+    expect(retry.repository.recordSagaStep).toHaveBeenCalledWith(
+      undefined,
+      subject,
+      step,
+      'authoriseSettlement',
+      undefined,
+    );
+    expect(retry.confirm).toHaveBeenCalledWith(subject, 'authoriseSettlement', transactionId, {
+      command: step,
+      generation: 1,
+      started: false,
+    });
+  });
+
+  it.each([
+    ['still held', { status: 'HELD' }],
+    ['foreign obligation', null],
+  ] as const)(
+    'blocks a new send after a mode change when the read proves nothing (%s)',
+    async (_reason, evidence) => {
+      const authoriseSettlement = jest.fn();
+      const readObligation = jest.fn(async () => evidence);
+      const retry = worker(sagaStep(), 1, {
+        authoriseSettlement,
+        readObligation,
+      } as unknown as EconomicClient);
+      retry.assertSimulated.mockRejectedValue(new Error('simulation unavailable'));
+      await expect(
+        retry.activities.authoriseSettlement(subject.id, transactionId, true),
+      ).rejects.toThrow('simulation unavailable');
+      expect(readObligation).toHaveBeenCalledWith(request);
+      expect(retry.assertSimulated).toHaveBeenCalledWith(BUYER);
+      expect(authoriseSettlement).not.toHaveBeenCalled();
+      expect(retry.repository.recordSagaStep).not.toHaveBeenCalled();
+      expect(retry.confirm).not.toHaveBeenCalled();
+    },
+  );
 });
