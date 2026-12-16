@@ -26,6 +26,8 @@ import {
   settlementsCompletedTotal,
 } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
+import { readReturnReversal } from './return-reversal';
+import type { ReturnReversal } from './dto';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { assertOrderProvider, type ProviderMode } from '../transaction/order-provider';
 import type { DraftEntry } from '../ledger/journal';
@@ -116,6 +118,20 @@ export class SettlementService {
     @Inject(ENV) private readonly env: EconomicEnv,
     @Inject(PAYMENT_PROVIDER) private readonly provider: ProviderMode,
   ) {}
+
+  returnReversal(
+    organizationId: string,
+    settlementId: string,
+    returnRequestId: string,
+  ): Promise<ReturnReversal> {
+    return readReturnReversal(
+      this.prisma.client,
+      this.provider,
+      organizationId,
+      settlementId,
+      returnRequestId,
+    );
+  }
 
   /**
    * Settles one transaction.

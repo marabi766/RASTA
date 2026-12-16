@@ -28,3 +28,29 @@ export const listSettlementsQuerySchema = z
   .strict();
 
 export type ListSettlementsQuery = z.infer<typeof listSettlementsQuerySchema>;
+
+export const settlementIdSchema = z.string().regex(/^STL_[0-9A-HJKMNP-TV-Z]{26}$/);
+export const returnIdSchema = z.string().regex(/^RET_[0-9A-HJKMNP-TV-Z]{26}$/);
+
+// Proposals, actors, evidence and reasons never cross this boundary.
+export const returnReversalSchema = z
+  .object({
+    settlementId: settlementIdSchema,
+    transactionId: z.string().min(1),
+    orderId: z.string().min(1),
+    returnRequestId: returnIdSchema,
+    payerOrganizationId: z.string().min(1),
+    payeeOrganizationId: z.string().min(1),
+    grossAmountMinor: z.string().regex(/^[1-9]\d*$/),
+    currency: z.literal('IRR'),
+    simulated: z.literal(true),
+    outcome: z.union([
+      z.object({ status: z.enum(['UNLINKED', 'PENDING', 'REJECTED']) }).strict(),
+      z
+        .object({ status: z.literal('APPLIED'), grossMinor: z.string().regex(/^[1-9]\d*$/) })
+        .strict(),
+    ]),
+  })
+  .strict();
+
+export type ReturnReversal = z.infer<typeof returnReversalSchema>;

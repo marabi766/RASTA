@@ -30,7 +30,13 @@ import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import { assertNotAuditor, canActFinanciallyFor } from '../access/access';
 import { OrganizationHierarchy } from '../organization/organization-hierarchy';
 import { settleTransactionSchema, type SettleTransactionDto } from '../transaction/dto';
-import { listSettlementsQuerySchema, type ListSettlementsQuery } from './dto';
+import {
+  settlementIdSchema,
+  returnIdSchema,
+  type ReturnReversal,
+  listSettlementsQuerySchema,
+  type ListSettlementsQuery,
+} from './dto';
 import { SERVICE_NAME } from '../config/env';
 
 /**
@@ -205,6 +211,21 @@ export class SettlementController {
         settledAt: row.settledAt.toISOString(),
       })),
     };
+  }
+
+  @Get(':id/returns/:returnRequestId')
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
+  @ApiOperation({
+    summary: 'Return-linked settlement reversal for the payer',
+    description:
+      'Simulated economic record only. Neither return eligibility nor a refund command. No proposed amounts or review details.',
+  })
+  returnReversal(
+    @Param('id', zodPipe(settlementIdSchema)) id: string,
+    @Param('returnRequestId', zodPipe(returnIdSchema)) returnRequestId: string,
+  ): Promise<ReturnReversal> {
+    assertNotAuditor();
+    return this.settlements.returnReversal(getOrganizationId(), id, returnRequestId);
   }
 
   @Get(':id')
