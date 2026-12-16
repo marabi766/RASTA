@@ -137,7 +137,7 @@ let sent: Sent[] = [];
 let opened: Set<string>;
 /** Credits, by wallet, with the key they were sent under (a replay is not a second credit). */
 let credits: Map<string, Map<string, bigint>>;
-let declinedKey: string | undefined;
+let failedReceipt: { key: string; reason: string } | undefined;
 let responseFault: 'FOREIGN_WALLET' | 'MISSING_JOURNAL' | undefined;
 const originalFetch = globalThis.fetch;
 
@@ -160,7 +160,7 @@ beforeEach(() => {
   sent = [];
   opened = new Set();
   credits = new Map();
-  declinedKey = undefined;
+  failedReceipt = undefined;
   responseFault = undefined;
   useUnresolvedStore(memoryUnresolvedStore());
   jar.cookie = undefined;
@@ -218,7 +218,7 @@ beforeEach(() => {
       const key = headers.get('idempotency-key');
       if (!key || init?.body !== JSON.stringify({ amountMinor: TOP_UP_MINOR }))
         return json(400, { code: 'VALIDATION_ERROR', message: 'invalid top-up' });
-      if (key === declinedKey) {
+      if (key === failedReceipt?.key) {
         return json(201, {
           paymentIntentId: 'PAY_00000000000000000000000004',
           transactionId: null,
@@ -228,7 +228,7 @@ beforeEach(() => {
           amountMinor: TOP_UP_MINOR,
           currency: 'IRR',
           ...MOCK_PROVIDER,
-          failureReason: 'CAPTURE_DECLINED',
+          failureReason: failedReceipt.reason,
         });
       }
       const entries = credits.get(walletId) ?? new Map<string, bigint>();
@@ -406,38 +406,76 @@ describe('a refresh after the account was switched to B elsewhere', () => {
     expect([...opened]).toEqual([A]);
   });
 
-  it('replays a terminal decline without credit and accepts a fresh request exactly once', async () => {
-    await refreshWith(signedInForA(), switched);
-    type Screen = { submissionId: string; csrfToken: string };
-    const first = propsOf(await wallet(), WalletScreen) as Screen;
-    declinedKey = first.submissionId;
-    const form = topUpForm(first.csrfToken, first.submissionId);
-    const declined = { kind: 'DECLINED', correlationId: expect.any(String) };
-    expect(await submit(WALLET_A, form)).toEqual(declined);
-    expect(await submit(WALLET_A, form)).toEqual(declined);
-    expect(credits.size).toBe(0);
+  it.each([
+    'PROVIDER_DECLINED',
+    'CAPTURE_DECLINED',
+    'WALLET_BALANCE_LIMIT',
+    'CAPTURE_NOT_CREDITED',
+  ])(
+    'replays terminal %s without credit and accepts a fresh request exactly once',
+    async (reason) => {
+      await refreshWith(signedInForA(), switched);
+      type Screen = { submissionId: string; csrfToken: string };
+      const first = propsOf(await wallet(), WalletScreen) as Screen;
+      failedReceipt = { key: first.submissionId, reason };
+      const form = topUpForm(first.csrfToken, first.submissionId);
+      const declined = { kind: 'DECLINED', correlationId: expect.any(String) };
+      expect(await submit(WALLET_A, form)).toEqual(declined);
+      expect(await submit(WALLET_A, form)).toEqual(declined);
+      expect(credits.size).toBe(0);
 
-    const next = propsOf(await wallet(), WalletScreen) as Screen;
-    expect(next).toMatchObject({
-      topUpState: { kind: 'IDLE' },
-      wallet: { kind: 'OK', data: { id: WALLET_A, availableBalanceMinor: '0' } },
-    });
-    expect(next.submissionId).not.toBe(first.submissionId);
-    const fresh = topUpForm(next.csrfToken, next.submissionId);
-    expect(await submit(WALLET_A, fresh)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
-    expect(await submit(WALLET_A, fresh)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
-    expect(credits).toEqual(
-      new Map([[WALLET_A, new Map([[next.submissionId, BigInt(TOP_UP_MINOR)]])]]),
-    );
-    const writes = sent.filter(({ method }) => method === 'POST');
-    expect(writes.map(({ key }) => key)).toEqual([
-      first.submissionId,
-      first.submissionId,
-      next.submissionId,
-      next.submissionId,
-    ]);
-    expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
-  });
+      const next = propsOf(await wallet(), WalletScreen) as Screen;
+      expect(next).toMatchObject({
+        topUpState: { kind: 'IDLE' },
+        wallet: { kind: 'OK', data: { id: WALLET_A, availableBalanceMinor: '0' } },
+      });
+      expect(next.submissionId).not.toBe(first.submissionId);
+      const fresh = topUpForm(next.csrfToken, next.submissionId);
+      expect(await submit(WALLET_A, fresh)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
+      expect(await submit(WALLET_A, fresh)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
+      expect(credits).toEqual(
+        new Map([[WALLET_A, new Map([[next.submissionId, BigInt(TOP_UP_MINOR)]])]]),
+      );
+      const writes = sent.filter(({ method }) => method === 'POST');
+      expect(writes.map(({ key }) => key)).toEqual([
+        first.submissionId,
+        first.submissionId,
+        next.submissionId,
+        next.submissionId,
+      ]);
+      expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
+    },
+  );
+
+  it.each(['UNKNOWN', 'CAPTURED_REFUND_UNKNOWN', 'CAPTURED_NOT_CREDITED', 'FUTURE_DECLINE'])(
+    'holds ambiguous %s across reload and blocks retries from either tab',
+    async (reason) => {
+      await refreshWith(signedInForA(), switched);
+      type Screen = { submissionId: string; csrfToken: string };
+      const { submissionId, csrfToken } = propsOf(await wallet(), WalletScreen) as Screen;
+      const other = propsOf(await wallet(), WalletScreen) as Screen;
+      expect(other.submissionId).not.toBe(submissionId);
+      const form = topUpForm(csrfToken, submissionId);
+      failedReceipt = { key: submissionId, reason };
+      const values = { amountMinor: TOP_UP_MINOR };
+      expect(await submit(WALLET_A, form)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: expect.any(String),
+        submissionId,
+        values,
+      });
+
+      failedReceipt = undefined;
+      const held = { kind: 'HELD', submissionId, values };
+      expect(propsOf(await wallet(), WalletScreen)).toMatchObject({ topUpState: held });
+      expect(await submit(WALLET_A, form)).toMatchObject(held);
+      expect(await submit(WALLET_A, topUpForm(other.csrfToken, other.submissionId))).toMatchObject(
+        held,
+      );
+      expect(sent.filter(({ method }) => method === 'POST')).toHaveLength(1);
+      expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
+    },
+  );
 
   it('holds a credited request with no journal on reload and blocks another dispatch', async () => {
     await refreshWith(signedInForA(), switched);

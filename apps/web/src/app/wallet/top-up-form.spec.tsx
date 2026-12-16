@@ -47,6 +47,19 @@ describe('TopUpForm', () => {
     expect(container.querySelector('form')).toBeNull();
   });
 
+  it('keeps an unconfirmed top-up locked without claiming the balance is unchanged', () => {
+    const { container, getByRole } = renderForm({
+      kind: 'UNCONFIRMED',
+      correlationId: 'COR_4',
+      submissionId: SUBMISSION,
+      values: { amountMinor: '1000' },
+    });
+    expect(container).toHaveTextContent('ممکن است ذخیره شده باشد');
+    expect(container).toHaveTextContent('COR_4');
+    expect(container).not.toHaveTextContent(/مبلغی به کیف پول اضافه نشد|موجودی تغییر نکرد/);
+    expect(getByRole('button')).toBeDisabled();
+  });
+
   it('has no card field, bank name or trust-badge wording — a simulation says so, not a payment box', () => {
     const { container } = renderForm();
     expect(container.querySelector('[name="cardNumber"]')).toBeNull();

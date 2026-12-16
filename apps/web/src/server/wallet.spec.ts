@@ -255,8 +255,18 @@ describe('wallet top-up', () => {
     });
   });
 
-  it('returns only the terminal decline and tracking code for a verified failure', async () => {
-    const { impl } = answering(decline, 201);
+  it.each([
+    'PROVIDER_DECLINED',
+    'INSUFFICIENT_FUNDS',
+    'ISSUER_TIMEOUT',
+    'NOT_PERMITTED',
+    'PROVIDER_UNAVAILABLE',
+    'UNSUPPORTED_DIRECTIVE',
+    'CAPTURE_DECLINED',
+    'WALLET_BALANCE_LIMIT',
+    'CAPTURE_NOT_CREDITED',
+  ])('returns only the terminal decline and tracking code for %s', async (failureReason) => {
+    const { impl } = answering({ ...decline, failureReason }, 201);
     expect(await topUpWallet(SESSION, WALLET.id, request, submissionId, impl)).toEqual({
       kind: 'DECLINED',
       correlationId: expect.any(String),
@@ -266,6 +276,12 @@ describe('wallet top-up', () => {
   it.each([
     { failureReason: undefined },
     { failureReason: null },
+    { failureReason: 'UNKNOWN' },
+    { failureReason: 'CAPTURED_REFUND_UNKNOWN' },
+    { failureReason: 'CAPTURED_NOT_CREDITED' },
+    { failureReason: 'REFUND_UNKNOWN' },
+    { failureReason: 'ALREADY_REFUNDED' },
+    { failureReason: 'FUTURE_DECLINE' },
     { failureReason: 'sensitive text' },
     { failureReason: 'A'.repeat(65) },
     { transactionId: receipt.transactionId },
@@ -319,6 +335,7 @@ describe('wallet top-up', () => {
     { journalId: receipt.transactionId },
     { status: 'FAILED' },
     { failureReason: 'DECLINED' },
+    { failureReason: 'CAPTURE_DECLINED' },
     { balances: null },
     { balances: { ...balances, availableBalanceMinor: '999' } },
     { balances: { ...balances, availableBalanceMinor: '1.50' } },

@@ -285,6 +285,22 @@ const topUpReceipt = z.object({
   idempotencyKey: z.string().optional(),
 });
 
+// Only a terminal mock failure can release the submission. Timeout and
+// availability codes here are explicit mock replies, never transport errors.
+const terminalMockFailure = z.enum([
+  // MockPaymentProvider directives and PaymentService decline fallbacks.
+  'PROVIDER_DECLINED',
+  'INSUFFICIENT_FUNDS',
+  'ISSUER_TIMEOUT',
+  'NOT_PERMITTED',
+  'PROVIDER_UNAVAILABLE',
+  'UNSUPPORTED_DIRECTIVE',
+  'CAPTURE_DECLINED',
+  // Confirmed compensation only. CAPTURED_NOT_CREDITED can still credit (ADR-064).
+  'WALLET_BALANCE_LIMIT',
+  'CAPTURE_NOT_CREDITED',
+]);
+
 const topUpResultSchema = z.discriminatedUnion('status', [
   topUpReceipt.extend({
     status: z.literal('CAPTURED'),
@@ -297,7 +313,7 @@ const topUpResultSchema = z.discriminatedUnion('status', [
     status: z.literal('FAILED'),
     transactionId: z.null(),
     journalId: z.null(),
-    failureReason: z.string().regex(/^[A-Z][A-Z_]{0,63}$/),
+    failureReason: terminalMockFailure,
     balances: z.null(),
   }),
 ]);
