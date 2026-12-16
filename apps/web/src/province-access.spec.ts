@@ -114,6 +114,42 @@ it.each([
   expect((await middleware(linkedWindow)).headers.get('x-middleware-next')).toBe('1');
 });
 
+describe.each([{ modules: ['procurement'] }, { modules: ['procurement', 'rfq'] }] as const)(
+  'direct discovery access with $modules',
+  ({ modules }) => {
+    it.each([
+      ['/aggregations/A1', 'procurement'],
+      ['/aggregations/A1?view=aggregations', 'procurement'],
+      ['/aggregations/A1?view=buyer', 'rfq'],
+      ['/aggregations/A1?view=aggregations&view=%73upplier', 'rfq'],
+      ['/R1?view=aggregations', 'rfq'],
+    ] as const)('gates %s on %s for HTML and RSC', async (suffix, required) => {
+      restart(...modules);
+      const { provincePageEnabled } = await import('./server/province');
+      const { middleware } = await import('./middleware');
+      const cookie = SESSION_COOKIE + '=' + sealSession(session, secret);
+      const href = '/procurement/discovery' + suffix;
+      const allowed = modules.some((module) => module === required);
+      expect(provincePageEnabled(href)).toBe(allowed);
+      for (const rsc of [false, true]) {
+        const url = new URL(href, origin);
+        if (rsc) {
+          url.pathname += '.rsc';
+          url.searchParams.set('_rsc', 'sample');
+        }
+        const response = await middleware(
+          new NextRequest(url, { headers: { cookie, ...(rsc ? { RSC: '1' } : {}) } }),
+        );
+        expect(response.headers.get('x-middleware-next')).toBe(allowed ? '1' : null);
+        if (!allowed) {
+          expect(response.status).toBe(404);
+          expect(response.headers.get('cache-control')).toContain('no-store');
+        }
+      }
+    });
+  },
+);
+
 it('allows direct discovery views and details through middleware when RFQ is enabled', async () => {
   restart('procurement', 'rfq');
   const { middleware } = await import('./middleware');
