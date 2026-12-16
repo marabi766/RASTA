@@ -1,6 +1,7 @@
-import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
 import { SettlementController } from '../settlement/settlement.controller';
 import { SettlementService } from '../settlement/settlement.service';
+import { IdempotencyStore } from '../shared/idempotency';
 import { createTransactionSchema } from './dto';
 import { TransactionController } from './transaction.controller';
 import { TransactionService } from './transaction.service';
@@ -58,7 +59,7 @@ function fixture(profile: string | undefined, transactionType = order) {
     transaction: (run: (client: typeof tx) => Promise<unknown>) => run(tx),
   } as never;
   const repository = {
-    lockForUpdate: async () => row,
+    lockForUpdate: jest.fn(async () => row),
     findByIdForParty: async () => row,
     findBySource: jest.fn().mockResolvedValue(row),
     heldProven: async () => new Set([id]),
@@ -80,6 +81,7 @@ function fixture(profile: string | undefined, transactionType = order) {
   };
   const ledger = { post: jest.fn(), enqueue: jest.fn(), resolveAccount: jest.fn() };
   const unused = {} as never;
+  const hierarchy = { withinVersion: jest.fn().mockResolvedValue(null) };
   const service = new TransactionService(
     prisma,
     repository as never,
@@ -88,7 +90,7 @@ function fixture(profile: string | undefined, transactionType = order) {
     env,
     ledger as never,
     unused,
-    unused,
+    hierarchy as never,
     provider,
   );
   const settlements = new SettlementService(
@@ -134,6 +136,7 @@ function fixture(profile: string | undefined, transactionType = order) {
   }
   return {
     service,
+    hierarchy,
     settlements,
     provider,
     row,
@@ -266,5 +269,92 @@ it.each([
   expect(wallets.refundHold).toHaveBeenCalledTimes(1);
   await runWithContext(admin(payer), async () => {
     await expect(replaySettlement()).resolves.toBeUndefined();
+  });
+});
+
+const commands = ['authorise', 'dispute', 'resolveDispute', 'refund', 'cancel'] as const;
+const union = { ...admin('ORG-UNION'), roles: ['UNION_ADMIN'] };
+
+function commandFixture(
+  profile: string,
+  keyState: 'fresh' | 'conflicting' | 'retained',
+  type = order,
+) {
+  const setup = fixture(profile, type);
+  const store = new IdempotencyStore({} as never, {} as never);
+  const claim = jest.spyOn(store, 'claim');
+  if (keyState === 'conflicting') claim.mockRejectedValue(RastaError.idempotencyKeyReused());
+  else if (keyState === 'retained')
+    claim.mockResolvedValue({ kind: 'REPLAY', status: 200, body: { id } });
+  else claim.mockResolvedValue({ kind: 'PROCEED', token: 'claim-token' });
+  const release = jest.spyOn(store, 'release').mockResolvedValue(undefined);
+  const run = jest.spyOn(store, 'run');
+  const controller = new TransactionController(setup.service, store);
+  const issue = (command: (typeof commands)[number]) => {
+    if (command === 'authorise') return controller.authorise(id, key);
+    if (command === 'resolveDispute')
+      return controller.resolveDispute(id, key, { resolution: 'resolved' });
+    return controller[command](id, key, { reason: 'requested' });
+  };
+  return { ...setup, issue, run, claim, release };
+}
+
+describe.each(commands)('%s authorization before key access', (command) => {
+  describe.each(['fresh', 'conflicting', 'retained'] as const)('%s key', (state) => {
+    it.each([
+      { scenario: 'disabled order', profile: rewards, caller: saga, refusal: disabled },
+      {
+        scenario: 'foreign party',
+        profile: rewards,
+        caller: { ...saga, organizationId: 'ORG-OTHER' },
+        refusal: { code: 'NOT_FOUND' },
+      },
+      {
+        scenario: 'revoked authority',
+        profile: parts,
+        caller: union,
+        refusal: { code: 'FORBIDDEN' },
+      },
+    ])('refuses $scenario without consulting the store', async ({ profile, caller, refusal }) => {
+      const { issue, run, claim, repository, hierarchy, expectNoEffects } = commandFixture(
+        profile,
+        state,
+      );
+      await runWithContext(caller, async () => {
+        await expect(issue(command)).rejects.toMatchObject(refusal);
+      });
+      if (caller === union)
+        expect(hierarchy.withinVersion).toHaveBeenCalledWith(union.organizationId, payer);
+      expect(run).not.toHaveBeenCalled();
+      expect(claim).not.toHaveBeenCalled();
+      expect(repository.lockForUpdate).not.toHaveBeenCalled();
+      expectNoEffects();
+    });
+  });
+
+  it('preserves conflicts for an authorized caller', async () => {
+    const { issue, claim, expectNoEffects } = commandFixture(parts, 'conflicting');
+    await runWithContext(saga, async () => {
+      await expect(issue(command)).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    });
+    expect(claim).toHaveBeenCalledTimes(1);
+    expectNoEffects();
+  });
+
+  it.each(['fresh', 'retained'] as const)('rechecks authority after a %s claim', async (state) => {
+    const { issue, hierarchy, repository, claim, release, expectNoEffects } = commandFixture(
+      parts,
+      state,
+      'MAINTENANCE_SERVICE',
+    );
+    hierarchy.withinVersion.mockResolvedValueOnce({ hierarchyVersion: 1 });
+    await runWithContext(union, async () => {
+      await expect(issue(command)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    });
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(hierarchy.withinVersion).toHaveBeenCalledTimes(2);
+    expect(repository.lockForUpdate).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+    expect(release).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
+    expectNoEffects();
   });
 });

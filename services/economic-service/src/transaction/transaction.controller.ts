@@ -16,7 +16,11 @@ import {
   RECORDED_SOURCE_REFUSAL,
   refusesUnfencedOrderHold,
 } from './recorded-sources';
-import { TransactionService, type TransactionDetail } from './transaction.service';
+import {
+  TransactionService,
+  type TransactionCommand,
+  type TransactionDetail,
+} from './transaction.service';
 import { IdempotencyStore, targeted, type TerminalRefusals } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
@@ -222,6 +226,20 @@ export class TransactionController {
     );
   }
 
+  // A conflict reveals that a key exists. Check access before even looking it up,
+  // then check again on replay. Fresh writes still authorize under the row lock.
+  private async preauthorize(
+    id: string,
+    command: TransactionCommand,
+  ): Promise<{
+    mayReplay: () => Promise<void>;
+    stored: typeof storedTransactionDetailView;
+  }> {
+    const mayReplay = () => this.transactions.assertMayReplay(id, command);
+    await mayReplay();
+    return { mayReplay, stored: storedTransactionDetailView };
+  }
+
   @Post(':id/authorise-settlement')
   @HttpCode(200)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
@@ -239,6 +257,7 @@ export class TransactionController {
   ) {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    const guards = await this.preauthorize(id, 'AUTHORISE_SETTLEMENT');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/authorise-settlement',
@@ -246,10 +265,7 @@ export class TransactionController {
       targeted(id),
       200,
       (answer) => this.transactions.authoriseSettlement(id, answer.map(detailView), key),
-      {
-        mayReplay: () => this.transactions.assertMayReplay(id, 'AUTHORISE_SETTLEMENT'),
-        stored: storedTransactionDetailView,
-      },
+      guards,
     );
   }
 
@@ -275,6 +291,7 @@ export class TransactionController {
   ) {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    const guards = await this.preauthorize(id, 'DISPUTE');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/dispute',
@@ -282,10 +299,7 @@ export class TransactionController {
       targeted(id, dto),
       200,
       (answer) => this.transactions.dispute(id, dto, answer.map(detailView)),
-      {
-        mayReplay: () => this.transactions.assertMayReplay(id, 'DISPUTE'),
-        stored: storedTransactionDetailView,
-      },
+      guards,
     );
   }
 
@@ -318,6 +332,7 @@ export class TransactionController {
   ) {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    const guards = await this.preauthorize(id, 'RESOLVE_DISPUTE');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/resolve-dispute',
@@ -325,10 +340,7 @@ export class TransactionController {
       targeted(id, dto),
       200,
       (answer) => this.transactions.resolveDispute(id, dto, answer.map(detailView)),
-      {
-        mayReplay: () => this.transactions.assertMayReplay(id, 'RESOLVE_DISPUTE'),
-        stored: storedTransactionDetailView,
-      },
+      guards,
     );
   }
 
@@ -357,6 +369,7 @@ export class TransactionController {
   ) {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    const guards = await this.preauthorize(id, 'REFUND');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/refund',
@@ -364,10 +377,7 @@ export class TransactionController {
       targeted(id, dto),
       200,
       (answer) => this.transactions.refund(id, dto.reason, answer.map(detailView)),
-      {
-        mayReplay: () => this.transactions.assertMayReplay(id, 'REFUND'),
-        stored: storedTransactionDetailView,
-      },
+      guards,
     );
   }
 
@@ -390,6 +400,7 @@ export class TransactionController {
   ) {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    const guards = await this.preauthorize(id, 'CANCEL');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/cancel',
@@ -397,10 +408,7 @@ export class TransactionController {
       targeted(id, dto),
       200,
       (answer) => this.transactions.cancel(id, dto.reason, answer.map(detailView)),
-      {
-        mayReplay: () => this.transactions.assertMayReplay(id, 'CANCEL'),
-        stored: storedTransactionDetailView,
-      },
+      guards,
     );
   }
 }
