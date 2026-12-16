@@ -1,17 +1,14 @@
-import { webServerEnv, type WebServerEnv } from './env';
+import { discoveryCapabilities } from './rfq-discovery-policy';
+import type { WebSession } from './session';
+import { sessionAuthority } from './session-organization';
 
-// The coordinator owns profile validation. Keep the optional binding here so
-// a web build without the server profile cannot grant RFQ access by default.
-type DiscoveryEnvironment = WebServerEnv & {
-  readonly capabilities?: { readonly procurement: boolean; readonly rfq: boolean };
-};
+export { procurementEnabled, rfqEnabled } from './rfq-discovery-policy';
 
-export function procurementEnabled(): boolean {
-  const { capabilities }: DiscoveryEnvironment = webServerEnv();
-  return capabilities?.procurement === true;
-}
+const VIEWS = ['aggregations', 'buyer', 'supplier'] as const;
+export type DiscoveryView = (typeof VIEWS)[number];
 
-export function rfqEnabled(): boolean {
-  const { capabilities }: DiscoveryEnvironment = webServerEnv();
-  return capabilities?.procurement === true && capabilities.rfq === true;
+// Use the current pin for every read, including the first render after login or a switch.
+export function discoveryViews(session: WebSession): readonly DiscoveryView[] {
+  const grants = discoveryCapabilities(sessionAuthority(session));
+  return VIEWS.filter((view) => grants[view] === true);
 }

@@ -153,7 +153,7 @@ export function DiscoveryScreen({
                       <p>
                         مهلت پیشنهاد: <ProcurementTime value={row.quotationClosingAt} />
                       </p>
-                      {view === 'buyer' && views.includes('aggregations') ? (
+                      {view === 'buyer' && views.includes('aggregations') && row.aggregationId ? (
                         <AggregationLink id={row.aggregationId} />
                       ) : null}
                     </>

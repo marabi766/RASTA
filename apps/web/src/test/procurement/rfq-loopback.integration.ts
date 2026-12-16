@@ -6,7 +6,6 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { format } from 'node:util';
-import * as config from '@rasta/config';
 import { expectNotDisclosed } from '@rasta/testing';
 import { SignJWT } from 'jose';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -162,7 +161,8 @@ beforeAll(async () => {
 }, 30000);
 
 function webEnvironment(profile: Profile, url: string): serverEnv.WebServerEnv {
-  const validated = serverEnv.loadWebServerEnv({
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify(profile);
+  return serverEnv.loadWebServerEnv({
     NODE_ENV: 'test',
     API_GATEWAY_URL: url,
     OIDC_ISSUER_URL: issuer,
@@ -171,10 +171,6 @@ function webEnvironment(profile: Profile, url: string): serverEnv.WebServerEnv {
     WEB_SESSION_SECRET: randomBytes(32).toString('hex'),
     RASTA_PROVINCE_PROFILE: JSON.stringify(profile),
   });
-  // Only the pre-profile branch needs the web fixture. A combined build must bind
-  // its own capabilities, including when a missing binding would disable discovery.
-  if ('loadProvinceProfile' in config || 'capabilities' in validated) return validated;
-  return { ...validated, ...profile };
 }
 
 async function startGateway(profile: Profile): Promise<GatewayFixture> {
@@ -560,6 +556,7 @@ describe('procurement enabled with RFQ disabled', () => {
       }
       await expect(detail()).rejects.toThrow('NEXT_NOT_FOUND');
     } finally {
+      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify(enabled);
       mockWebEnv = original;
     }
   });

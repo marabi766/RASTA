@@ -142,7 +142,7 @@ function RfqDetails({
             </Fact>
           ) : null}
           <Fact label="نوع خرید">{tenderNatureLabel(rfq.procurementNature)}</Fact>
-          {showWindow ? (
+          {showWindow && rfq.aggregationId ? (
             <Fact label="منبع استعلام">
               <AggregationLink id={rfq.aggregationId} />
             </Fact>

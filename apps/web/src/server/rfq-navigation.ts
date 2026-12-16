@@ -1,15 +1,10 @@
 import { notFound, redirect } from 'next/navigation';
 import { contextHref } from '@/lib/page-context';
-import { canUseDemands, hasProcurementRole } from './demand-commands';
-import { webServerEnv } from './env';
 import type { PageParams } from './page-context';
 import { discoveryCursorSchema, rfqIdSchema } from './rfq-links';
 import type { RfqSide } from './rfqs';
-import type { WebSession } from './session';
-import { procurementEnabled, rfqEnabled } from './rfq-capability';
-import { sessionWriteRoles } from './session-organization';
-
-export type DiscoveryView = 'buyer' | 'supplier' | 'aggregations';
+import type { DiscoveryView } from './rfq-capability';
+export { discoveryViews, type DiscoveryView } from './rfq-capability';
 
 // Reject even an untagged RFQ URL before login or a fallback aggregation read.
 // Only pageParams can authorize carrying a cursor into the active organization.
@@ -18,23 +13,6 @@ export async function requireAggregationView(props: {
 }): Promise<void> {
   const { view } = await props.searchParams;
   if (view !== undefined && view !== 'aggregations') notFound();
-}
-
-// Mirror ADR-070's default issuer and supplier grants. Only the service can
-// authorize a specific RFQ or confirm an invitation for this organization.
-const ISSUER_ROLES = ['ORGANIZATION_ADMIN'];
-const SUPPLIER_ROLES = ['SUPPLIER'];
-
-export function discoveryViews(session: WebSession): readonly DiscoveryView[] {
-  if (!procurementEnabled()) return [];
-  const roles = sessionWriteRoles(session);
-  const demands = canUseDemands(roles, webServerEnv());
-  const views: DiscoveryView[] = demands ? ['aggregations'] : [];
-  if (rfqEnabled()) {
-    if (demands || hasProcurementRole(roles, ISSUER_ROLES)) views.push('buyer');
-    if (hasProcurementRole(roles, SUPPLIER_ROLES)) views.push('supplier');
-  }
-  return views;
 }
 
 // An untagged URL can be refused, but cannot select a tab, side or cursor.

@@ -12,7 +12,9 @@ import Loading from './loading';
 import DiscoveryPage from './page';
 import RfqPage from './[id]/page';
 
-let mockCapabilities: unknown;
+function setProfile(capabilities: unknown): void {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ capabilities });
+}
 let mockDemandRoles: string[] | undefined;
 jest.mock('@/server/env', () => {
   const env = jest.requireActual<typeof serverEnv>('@/server/env');
@@ -20,7 +22,6 @@ jest.mock('@/server/env', () => {
     ...env,
     webServerEnv: () => ({
       ...env.webServerEnv(),
-      capabilities: mockCapabilities,
       ...(mockDemandRoles ? { WEB_PROCUREMENT_DEMAND_ROLES: mockDemandRoles } : {}),
     }),
   };
@@ -94,7 +95,7 @@ const session = jest.mocked(currentSession);
 const gateway = jest.fn();
 beforeEach(() => {
   mockDemandRoles = undefined;
-  mockCapabilities = { procurement: true, rfq: true };
+  setProfile({ procurement: true, rfq: true });
   session.mockResolvedValue(buyer);
 });
 afterEach(() => {
@@ -150,6 +151,43 @@ it('preserves a tagged list view on login and discards another organization’s 
   expect(windows).toContain('view=buyer');
   expect(windows).not.toMatch(/view=supplier|product-marker|cursor=next/);
   expect(String(gateway.mock.calls[1]?.[0])).toMatch(/aggregations\?limit=20$/);
+});
+
+it('rechecks the invitation grant after login even when the organization is unchanged', async () => {
+  const ctx = pageContext(supplier);
+  const query = { ctx, side: 'SUPPLIER' };
+  session.mockResolvedValueOnce(null).mockResolvedValue(member('ORG-B', 'PROCUREMENT_USER'));
+  await expect(detail(query)).rejects.toThrow(
+    '/login?returnTo=' +
+      encodeURIComponent('/procurement/discovery/RFQ-1?side=SUPPLIER&ctx=' + ctx),
+  );
+  await expect(detail(query)).rejects.toThrow('not found');
+  await expect(list({ view: 'supplier', ctx })).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('recomputes tabs and linked identifiers on a pin switch within one token', async () => {
+  const accessToken = actingAccessToken('ORG-A', ['PROCUREMENT_USER'], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:PROCUREMENT_USER', 'ORG-B:SUPPLIER'],
+  });
+  const a = { ...buyer, accessToken };
+  const b = { ...supplier, accessToken };
+  session.mockResolvedValueOnce(a).mockResolvedValue(b);
+  const query = { ctx: pageContext(a), view: 'buyer', cursor: 'old' };
+  answer({ items: [rfq], nextCursor: null });
+  const own = await list(query);
+  expect(own).toContain('AGG-1');
+  expect(own).not.toContain('view=supplier');
+  answer({ items: [rfq], nextCursor: null });
+  const invitation = await list(query);
+  expect(invitation).toContain('product-marker');
+  expect(invitation).not.toMatch(/AGG-1|view=buyer|view=aggregations|cursor=old/);
+  const url = String(gateway.mock.calls[1]?.[0]);
+  expect(url).toContain('side=SUPPLIER');
+  expect(url).not.toContain('cursor=');
+  await expect(aggregation()).rejects.toThrow('not found');
+  expect(gateway).toHaveBeenCalledTimes(2);
 });
 
 it('uses the service-authorized side for a bare invitation and rechecks after switching to the buyer', async () => {
@@ -371,7 +409,7 @@ it('allows both sides for combined grants and defaults to windows', async () => 
 it.each([undefined, { procurement: false, rfq: true }])(
   'closes window routes without procurement (%j)',
   async (capabilities) => {
-    mockCapabilities = capabilities;
+    setProfile(capabilities);
     await expect(list()).rejects.toThrow('not found');
     await expect(list({ view: 'aggregations' })).rejects.toThrow('not found');
     await expect(aggregation()).rejects.toThrow('not found');
@@ -386,7 +424,7 @@ describe('aggregation-only profile', () => {
   const hidden =
     /view=buyer|view=supplier|استعلام‌های سازمان|دعوت‌های تأمین‌کننده|مشاهده استعلام|صفحه استعلام|RFQ-1/;
   beforeEach(() => {
-    mockCapabilities = { procurement: true, rfq: false };
+    setProfile({ procurement: true, rfq: false });
   });
 
   it('does not fall back to windows for a supplier without a demand grant', async () => {
@@ -453,7 +491,7 @@ describe('aggregation-only profile', () => {
 it.each([undefined, { procurement: false, rfq: true }, { procurement: true, rfq: 'true' }])(
   'denies RFQ reads without affirmative server capabilities (%j)',
   async (capabilities) => {
-    mockCapabilities = capabilities;
+    setProfile(capabilities);
     await expect(detail()).rejects.toThrow('not found');
     await expect(list({ view: 'buyer', ctx: pageContext(buyer) })).rejects.toThrow('not found');
     expect(gateway).not.toHaveBeenCalled();

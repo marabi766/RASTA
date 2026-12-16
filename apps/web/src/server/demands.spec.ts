@@ -26,6 +26,7 @@ import type { WebSession } from './session';
  */
 
 Object.assign(process.env, {
+  RASTA_PROVINCE_PROFILE: JSON.stringify({ capabilities: { procurement: true, rfq: true } }),
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -238,10 +239,11 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
     expect(await fetchDemand(session('ORG-OTHER'), 'DMR_1')).toEqual({ kind: 'NOT_FOUND' });
   });
 
-  it('does not attach a local window to a demand from a different organization', async () => {
-    gateway(ok(aggregation()));
+  it('never sends another organization’s demand link to the gateway', async () => {
+    const { seen } = gateway(ok(aggregation()));
     const foreign = demand({ organizationId: 'ORG-OTHER' });
     expect(await fetchDemandAggregation(S, foreign)).toStrictEqual({ kind: 'NOT_FOUND' });
+    expect(seen).toHaveLength(0);
   });
 
   it('a required nullable field left out is malformed, never defaulted', async () => {

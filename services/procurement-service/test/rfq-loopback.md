@@ -13,9 +13,9 @@ checks run in a child process.
 ## Profile coverage
 
 Each loopback child receives an explicit synthetic `RASTA_PROVINCE_PROFILE`.
-The web loader gets the same JSON. Both fixtures set `capabilities.procurement`
-to true and vary `capabilities.rfq`. Only the pre-profile web loader needs the
-capability fixture fallback. Gateway enforcement always runs from the local build.
+The web process reads the same JSON without injecting grants into `webServerEnv()`.
+Both fixtures set `capabilities.procurement` to true and vary `capabilities.rfq`.
+Gateway enforcement always runs from the local build.
 The web discovery route tests also exercise an aggregation-only profile.
 Bare discovery then opens the organization's windows for demand readers. Explicit buyer and supplier
 views and direct RFQ detail requests return 404 before any gateway call. An issued
@@ -30,10 +30,12 @@ old tab and cursor. The service still checks object access and invitations.
 The web tier uses the configured demand roles and the service defaults for issuer
 and supplier roles. Check those defaults before using custom service grants.
 
-**Integration blocker.** The isolated base has no `loadProvinceProfile` or
-`RASTA_PROVINCE_PROFILE` reference. Objects `4065b44`, `4c393b7` and `f5e9f98`
-are unavailable locally. The JSON shape remains provisional. Verify both inputs
-against the pinned loader, rebuild the combined gateway and repeat both journeys.
+**Integration blocker.** The isolated base lacks the core `discoveryCapabilities`
+export and province loader. The RFQ-local policy accepts only the exact synthetic
+profile above. Missing, extended or malformed profiles disable discovery. Replace
+the provisional policy import in `server/rfq-capability.ts` with the core export,
+verify both fixtures against that loader, rebuild the combined gateway and repeat
+both journeys before enabling a provincial deployment.
 
 ## Running locally
 

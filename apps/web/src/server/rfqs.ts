@@ -3,7 +3,7 @@ import { MAX_QUANTITY } from '@/lib/demand-commands';
 import { z } from 'zod';
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
-import { rfqEnabled } from './rfq-capability';
+import { discoveryViews } from './rfq-capability';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
 import { aggregationIdSchema, discoveryCursorSchema, rfqIdSchema } from './rfq-links';
@@ -29,10 +29,12 @@ const summary = z.object({
 function project<T extends z.infer<typeof summary>>({
   invitedSupplierOrganizationIds,
   cancelReason,
+  aggregationId,
   ...row
 }: T) {
   return {
     ...row,
+    aggregationId: aggregationId as string | null,
     // A foreign buyer projection must never be treated as an invitation.
     buyerFields: invitedSupplierOrganizationIds !== undefined || cancelReason !== undefined,
   };
@@ -81,12 +83,23 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
-  valid: (data: z.infer<S>, org: string) => boolean,
+  side: RfqSide | undefined,
+  valid: (data: z.infer<S>, authorizeAndRedact: (row: RfqDiscovery) => boolean) => boolean,
   foreign: 'NOT_FOUND' | 'MALFORMED',
 ): Promise<ReadResult<z.infer<S>>> {
-  if (!rfqEnabled()) return { kind: 'FORBIDDEN' };
   const org = actingOrganizationId(session);
   if (!org) return { kind: 'NOT_FOUND' };
+  const views = discoveryViews(session);
+  const buyer = (side === undefined || side === 'BUYER') && views.includes('buyer');
+  const supplier = (side === undefined || side === 'SUPPLIER') && views.includes('supplier');
+  if (!buyer && !supplier) return { kind: 'FORBIDDEN' };
+  const authorizeAndRedact = (row: RfqDiscovery): boolean => {
+    const own = row.organizationId === org;
+    // Only the service can confirm invitations. Never accept a foreign buyer projection.
+    if (own ? !buyer : !supplier || row.buyerFields) return false;
+    if (!own || !views.includes('aggregations')) row.aggregationId = null;
+    return true;
+  };
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -95,7 +108,7 @@ async function read<S extends z.ZodTypeAny>(
     });
     const parsed = schema.safeParse(response.data);
     if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
-    if (!valid(parsed.data, org))
+    if (!valid(parsed.data, authorizeAndRedact))
       return foreign === 'NOT_FOUND'
         ? { kind: 'NOT_FOUND' }
         : { kind: 'MALFORMED', correlationId: response.correlationId };
@@ -108,11 +121,6 @@ async function read<S extends z.ZodTypeAny>(
   }
 }
 
-const matches = (row: RfqDiscovery, org: string, side?: RfqSide): boolean => {
-  if (row.organizationId === org) return side !== 'SUPPLIER';
-  // Only procurement-service can verify an invitation, using the request's pinned credential.
-  return side !== 'BUYER' && !row.buyerFields;
-};
 export function fetchRfqs(
   session: WebSession,
   side: RfqSide,
@@ -124,7 +132,9 @@ export function fetchRfqs(
     session,
     `/v1/rfqs?${query}`,
     page,
-    (data, org) => data.nextCursor !== cursor && data.items.every((row) => matches(row, org, side)),
+    side,
+    (data, authorizeAndRedact) =>
+      data.nextCursor !== cursor && data.items.every(authorizeAndRedact),
     'MALFORMED',
   );
 }
@@ -138,7 +148,8 @@ export function fetchRfq(
     session,
     `/v1/rfqs/${encodeURIComponent(id)}`,
     detail,
-    (row, org) => row.id === id && matches(row, org, side),
+    side,
+    (row, authorizeAndRedact) => row.id === id && authorizeAndRedact(row),
     'NOT_FOUND',
   );
 }

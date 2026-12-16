@@ -3,6 +3,7 @@ import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { aggregationSchema } from './demands';
+import { discoveryViews } from './rfq-capability';
 import { discoveryCursorSchema, hasConsistentRfqLink } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
@@ -25,6 +26,8 @@ export async function fetchAggregations(
 ): Promise<ReadResult<AggregationDiscoveryPage>> {
   const organizationId = actingOrganizationId(session);
   if (!organizationId) return { kind: 'NOT_FOUND' };
+  const views = discoveryViews(session);
+  if (!views.includes('aggregations')) return { kind: 'FORBIDDEN' };
   const query = new URLSearchParams({ limit: '20' });
   if (cursor) query.set('cursor', cursor);
   try {
@@ -40,6 +43,10 @@ export async function fetchAggregations(
       parsed.data.items.some((row) => row.organizationId !== organizationId)
     )
       return { kind: 'MALFORMED', correlationId: response.correlationId };
+    // Validate the issued-window invariant before withholding its link.
+    if (!views.includes('buyer')) {
+      for (const window of parsed.data.items) window.rfqId = null;
+    }
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
     if (!(error instanceof GatewayRequestError)) throw error;

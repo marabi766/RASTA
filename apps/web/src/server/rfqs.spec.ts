@@ -3,10 +3,13 @@ import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
 import { fetchAggregation, fetchDemandAggregation } from './demands';
 import { fetchRfq, fetchRfqs } from './rfqs';
-import { rfqEnabled } from './rfq-capability';
 import type { WebSession } from './session';
 import { UnresolvedSessionOrganization } from './session-organization';
-jest.mock('./rfq-capability', () => ({ rfqEnabled: jest.fn(() => true) }));
+beforeEach(() => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+    capabilities: { procurement: true, rfq: true },
+  });
+});
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
@@ -75,15 +78,74 @@ function reply(body: unknown, status = 200): jest.Mock {
   return mock;
 }
 it('refuses direct RFQ reads before the gateway when disabled', async () => {
-  jest
-    .mocked(rfqEnabled)
-    .mockReturnValueOnce(false)
-    .mockReturnValueOnce(false)
-    .mockReturnValueOnce(false);
+  delete process.env.RASTA_PROVINCE_PROFILE;
   const gateway = reply(rfq);
   expect(await fetchRfq(session, rfq.id)).toEqual({ kind: 'FORBIDDEN' });
   expect(await fetchRfqs(session, 'BUYER')).toEqual({ kind: 'FORBIDDEN' });
   expect(await fetchRfqs(session, 'SUPPLIER')).toEqual({ kind: 'FORBIDDEN' });
+  expect(gateway).not.toHaveBeenCalled();
+});
+it('refuses unauthorized list, detail and linked reads before the gateway', async () => {
+  const supplier = { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
+  const gateway = reply(rfq);
+  expect((await fetchAggregations(supplier)).kind).toBe('FORBIDDEN');
+  expect((await fetchAggregation(supplier, aggregation.id)).kind).toBe('FORBIDDEN');
+  expect((await fetchDemandAggregation(supplier, rfq)).kind).toBe('FORBIDDEN');
+  expect((await fetchRfqs(supplier, 'BUYER')).kind).toBe('FORBIDDEN');
+  expect((await fetchRfq(supplier, rfq.id, 'BUYER')).kind).toBe('FORBIDDEN');
+  expect((await fetchRfqs(session, 'SUPPLIER')).kind).toBe('FORBIDDEN');
+  expect((await fetchRfq(session, rfq.id, 'SUPPLIER')).kind).toBe('FORBIDDEN');
+  expect(gateway).not.toHaveBeenCalled();
+});
+it.each(['AUDITOR', 'SYSTEM_ADMIN'])('excludes %s despite other grants', async (role) => {
+  const excluded = {
+    ...session,
+    accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER', role]),
+  };
+  const gateway = reply(rfq);
+  expect((await fetchAggregations(excluded)).kind).toBe('FORBIDDEN');
+  expect((await fetchRfq(excluded, rfq.id)).kind).toBe('FORBIDDEN');
+  expect(gateway).not.toHaveBeenCalled();
+});
+it('rejects a bare response belonging to the other side', async () => {
+  reply({ ...rfq, organizationId: 'ORG-B' });
+  expect((await fetchRfq(session, rfq.id)).kind).toBe('NOT_FOUND');
+  reply(rfq);
+  const supplier = { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
+  expect((await fetchRfq(supplier, rfq.id)).kind).toBe('NOT_FOUND');
+});
+it('redacts linked RFQs from both validated window projections without a buyer grant', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+    capabilities: { procurement: true, rfq: false },
+  });
+  const issued = {
+    ...aggregation,
+    status: 'RFQ_ISSUED',
+    rfqId: rfq.id,
+    closedAt: null,
+    cancelledAt: null,
+    cancelReason: null,
+    version: 1,
+  };
+  const projected = { rfqId: null, status: issued.status };
+  reply({ items: [issued], nextCursor: null });
+  expect(await fetchAggregations(session)).toMatchObject({
+    kind: 'OK',
+    data: { items: [projected] },
+  });
+  reply(issued);
+  expect(await fetchDemandAggregation(session, rfq)).toMatchObject({ kind: 'OK', data: projected });
+});
+it.each([
+  '{',
+  '{}',
+  '{"capabilities":{"rfq":true}}',
+  '{"capabilities":{"procurement":true,"rfq":true,"buyer":false}}',
+])('fails closed for an invalid profile %s', async (raw) => {
+  process.env.RASTA_PROVINCE_PROFILE = raw;
+  const gateway = reply(rfq);
+  expect((await fetchAggregations(session)).kind).toBe('FORBIDDEN');
+  expect((await fetchRfq(session, rfq.id)).kind).toBe('FORBIDDEN');
   expect(gateway).not.toHaveBeenCalled();
 });
 it('requests buyer RFQs and discards quotation data', async () => {
@@ -127,7 +189,7 @@ it('keeps only published requirements from an authorized invitation with generat
   const published = {
     id: invitation.id,
     organizationId: invitation.organizationId,
-    aggregationId: invitation.aggregationId,
+    aggregationId: null,
     productId: rfq.productId,
     status: rfq.status,
     totalQuantity: rfq.totalQuantity,

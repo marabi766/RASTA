@@ -5,6 +5,7 @@ import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
+import { discoveryViews } from './rfq-capability';
 import { aggregationIdSchema, hasConsistentRfqLink, rfqIdSchema } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
@@ -180,19 +181,23 @@ export function fetchDemand(
 }
 
 /** Standalone discovery identifies a window by its id in the acting organization. */
-export function fetchAggregation(
+export async function fetchAggregation(
   session: WebSession,
   aggregationId: string,
 ): Promise<ReadResult<AggregationRecord>> {
-  if (!aggregationIdSchema.safeParse(aggregationId).success)
-    return Promise.resolve({ kind: 'NOT_FOUND' });
-  return readOwned(
+  if (!aggregationIdSchema.safeParse(aggregationId).success) return { kind: 'NOT_FOUND' };
+  if (!actingOrganizationId(session)) return { kind: 'NOT_FOUND' };
+  const views = discoveryViews(session);
+  if (!views.includes('aggregations')) return { kind: 'FORBIDDEN' };
+  const result = await readOwned(
     session,
     `/v1/aggregations/${encodeURIComponent(aggregationId)}`,
     aggregationDetail,
     (data, organizationId) => data.id === aggregationId && data.organizationId === organizationId,
     'NOT_FOUND',
   );
+  if (result.kind === 'OK' && !views.includes('buyer')) result.data.rfqId = null;
+  return result;
 }
 
 /** Only expose the window and its RFQ link for the product this demand joined. */
@@ -200,6 +205,7 @@ export async function fetchDemandAggregation(
   session: WebSession,
   demand: Pick<DemandRecord, 'aggregationId' | 'organizationId' | 'productId'>,
 ): Promise<ReadResult<AggregationRecord>> {
+  if (actingOrganizationId(session) !== demand.organizationId) return { kind: 'NOT_FOUND' };
   const result = await fetchAggregation(session, demand.aggregationId);
   if (result.kind !== 'OK') return result;
   if (
