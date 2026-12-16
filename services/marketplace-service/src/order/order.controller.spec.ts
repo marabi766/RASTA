@@ -68,6 +68,7 @@ function inMemoryKeyTable() {
     organizationId: string;
     endpoint: string;
     requestHash: string;
+    claimToken: string | null;
     state: 'IN_PROGRESS' | 'COMPLETED';
     expiresAt: Date;
     responseStatus?: number;
@@ -108,12 +109,20 @@ function inMemoryKeyTable() {
       where,
       data,
     }: {
-      where: { organizationId: string; endpoint: string; key: string; state: string };
+      where: {
+        organizationId: string;
+        endpoint: string;
+        key: string;
+        state: string;
+        claimToken: string;
+      };
       data: Partial<Row>;
     }) => {
       const row = rows.get(id(where.organizationId, where.endpoint, where.key));
-      if (row && row.state === where.state) Object.assign(row, data);
-      return { count: row ? 1 : 0 };
+      if (!row || row.state !== where.state || row.claimToken !== where.claimToken)
+        return { count: 0 };
+      Object.assign(row, data);
+      return { count: 1 };
     },
     deleteMany: async ({
       where,
@@ -454,7 +463,8 @@ describe('POST /orders — supplier standing at placement', () => {
     };
     const tx = {
       ...table.tx,
-      order: { create: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
+      order: { create: jest.fn(), update: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
+      orderDispute: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
     };
     const disputes = { findFirst: jest.fn() };
     const prisma = {
@@ -478,6 +488,8 @@ describe('POST /orders — supplier standing at placement', () => {
     };
     const repository = {
       lockOffers: jest.fn().mockResolvedValue([offer]),
+      lockOrder: jest.fn().mockImplementation(() => ({ ...row })),
+      recordHistory: jest.fn(),
       consumeAvailability: jest.fn(),
       findForParty: jest.fn().mockResolvedValue(row),
       findForReplay: jest.fn().mockResolvedValue(row),
@@ -954,6 +966,110 @@ describe('POST /orders — supplier standing at placement', () => {
     );
   });
 
+  it('refuses to complete a claim when the loaded order names a different dispute', async () => {
+    const h = placement();
+    Object.assign(h.row, { status: 'CONFIRMED' });
+    h.tx.orderDispute.create.mockResolvedValueOnce({ id: 'DSP_CREATED' });
+    h.tx.order.findUnique.mockResolvedValueOnce({
+      ...h.row,
+      status: 'DISPUTED',
+      disputes: [{ id: 'DSP_OTHER' }],
+    });
+    const complete = jest.spyOn(h.store, 'complete');
+    await expect(
+      as(BUYER_ORG, () =>
+        h.controller.dispute(
+          OWN_ORDER,
+          { reason: 'The delivered parts do not match the order.' },
+          KEY,
+        ),
+      ),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.tx.orderDispute.create).toHaveBeenCalledTimes(1);
+    expect(complete).not.toHaveBeenCalled();
+    expect(h.receipt()).toBeUndefined();
+    expect(h.saga.signal).not.toHaveBeenCalled();
+  });
+
+  it('pins each dispute to its own claim across SETTLE and reopening with the same reason', async () => {
+    const h = placement();
+    Object.assign(h.row, {
+      status: 'CONFIRMED',
+      confirmedAt: new Date(instant),
+      economicTransactionId: 'TX_1',
+    });
+    const history = new Map<string, { id: string; raisedFromStatus: string }>();
+    h.tx.orderDispute.create.mockImplementation(({ data }: { data: { id: string } }) => {
+      const dispute = { id: data.id, raisedFromStatus: h.row.status };
+      history.set(data.id, dispute);
+      Object.assign(h.row, { disputes: [dispute] });
+      return dispute;
+    });
+    h.tx.orderDispute.update.mockImplementation(() => Object.assign(h.row, { disputes: [] }));
+    h.tx.order.update.mockImplementation(({ data }: { data: { status: string } }) =>
+      Object.assign(h.row, data),
+    );
+    h.disputes.findFirst.mockImplementation(({ where }: { where: { id: string } }) =>
+      history.get(where.id),
+    );
+    const reason = 'The delivered parts do not match the order.';
+    const raise = (key: string, org = BUYER_ORG, userId?: string) =>
+      as(org, () => h.controller.dispute(OWN_ORDER, { reason }, key), userId);
+    const first = await raise(KEY);
+    const a = h.receipt();
+    const disputeId = first.openDisputeId!;
+    h.tx.orderDispute.findFirst.mockResolvedValueOnce(history.get(disputeId));
+    await as(
+      BUYER_ORG,
+      () =>
+        h.controller.resolveDispute(
+          OWN_ORDER,
+          {
+            disputeId,
+            outcome: 'SETTLE',
+            resolution: 'Evidence accepted.',
+            responsibility: 'SUPPLIER',
+          },
+          KEY + '-settle',
+        ),
+      'USR_OPERATOR',
+      ['SYSTEM_ADMIN'],
+    );
+    const otherKey = KEY + '-again';
+    const second = await raise(otherKey);
+    const b = h.receipt();
+    expect(second.openDisputeId).not.toBe(disputeId);
+
+    const invalid = { code: 'INTERNAL_ERROR' };
+    [a.responseBody, b.responseBody] = [b.responseBody, a.responseBody];
+    await expect(raise(KEY)).rejects.toMatchObject(invalid);
+    await expect(raise(otherKey)).rejects.toMatchObject(invalid);
+    await expect(raise(KEY)).rejects.toMatchObject(invalid);
+    const binding = a.claimToken;
+    a.claimToken = b.claimToken;
+    await expect(raise(KEY)).rejects.toMatchObject(invalid);
+    [a.responseBody, b.responseBody] = [b.responseBody, a.responseBody];
+    a.claimToken = null;
+    await expect(raise(KEY)).rejects.toMatchObject(invalid);
+    a.claimToken = '00000000-0000-4000-8000-000000000001';
+    await expect(raise(KEY)).rejects.toMatchObject(invalid);
+    a.claimToken = binding;
+    await expect(raise(KEY)).resolves.toStrictEqual(first);
+    await expect(raise(otherKey)).resolves.toStrictEqual(second);
+    await expect(raise(KEY, BUYER_ORG, 'USR_OTHER')).rejects.toMatchObject({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    await expect(raise(KEY, VICTIM_ORG)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect([a.state, b.state]).toEqual(['COMPLETED', 'COMPLETED']);
+    expect(h.tx.orderDispute.create).toHaveBeenCalledTimes(2);
+    expect(h.tx.orderDispute.update).toHaveBeenCalledTimes(1);
+    expect(h.tx.order.update).toHaveBeenCalledTimes(3);
+    expect(h.repository.recordHistory).toHaveBeenCalledTimes(3);
+    expect(h.events.enqueue).toHaveBeenCalledTimes(3);
+    expect(h.saga.signal).toHaveBeenCalledTimes(3);
+    expect(h.assertSimulated).toHaveBeenCalledTimes(1);
+  });
+
   it('requires the original dispute even after its resolution', async () => {
     const h = placement();
     const reason = 'The delivered parts do not match the order.';
@@ -966,7 +1082,7 @@ describe('POST /orders — supplier standing at placement', () => {
     await as(BUYER_ORG, async () => {
       const stored = toView({ ...h.row, status: 'DISPUTED', disputes: [{ id }] } as never);
       const replay = () =>
-        h.orders.replayCommand(OWN_ORDER, 'raiseDispute', { reason }, stored, BUYER_ORG);
+        h.orders.replayCommand(OWN_ORDER, 'raiseDispute', { reason }, stored, BUYER_ORG, id);
       h.disputes.findFirst.mockResolvedValueOnce({ id, raisedFromStatus: 'CONFIRMED' });
       await expect(replay()).resolves.toStrictEqual(stored);
       expect(h.disputes.findFirst).toHaveBeenCalledWith(
@@ -975,6 +1091,7 @@ describe('POST /orders — supplier standing at placement', () => {
             organizationId: BUYER_ORG,
             orderId: OWN_ORDER,
             id,
+            raisedBy: `USR-${BUYER_ORG}`,
             reason,
           }),
         }),

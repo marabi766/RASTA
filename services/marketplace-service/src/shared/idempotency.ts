@@ -55,9 +55,14 @@ function claimLost(endpoint: string): RastaError {
 /**
  * Stores the response for replay **inside the work's own transaction** `tx`,
  * as its last statement. The work and its completed key commit together, or
- * neither does.
+ * neither does. Supply the created row's ID separately when identical
+ * requests on the same target can produce different historical receipts.
  */
-export type RecordResponse<T> = (tx: ExtendedPrismaClient, response: T) => Promise<void>;
+export type RecordResponse<T> = (
+  tx: ExtendedPrismaClient,
+  response: T,
+  resultId?: string,
+) => Promise<void>;
 
 /**
  * Runs before a stored response is replayed: the **current** read and object
@@ -66,7 +71,27 @@ export type RecordResponse<T> = (tx: ExtendedPrismaClient, response: T) => Promi
  * no state-transition check. Throws what the live endpoint would answer (403
  * or 404); the stored body is then never returned (#253).
  */
-export type ReplayGuard<T> = (stored: unknown) => Promise<T>;
+export type ReplayGuard<T> = (stored: unknown, resultId?: string) => Promise<T>;
+
+type Claim =
+  | { kind: 'PROCEED'; token: string }
+  | { kind: 'REPLAY'; status: number; body: unknown; resultId?: string };
+
+// Only IN_PROGRESS needs the random lease fence. At completion we can use
+// the same text column to pin a created ID independently of responseBody.
+// The checksum detects copying the binding alongside a receipt to another key.
+const RESULT_PREFIX = 'result:v1:';
+
+function bindResult(
+  organizationId: string,
+  endpoint: string,
+  key: string,
+  resultId: string,
+): string {
+  if (!resultId || resultId.includes(':')) throw invalidReplay();
+  const checksum = hashRequestBody({ organizationId, endpoint, key, resultId });
+  return `${RESULT_PREFIX}${resultId}:${checksum}`;
+}
 
 /** A completed claim remains pinned on corruption. Never log the body or key. */
 export function invalidReplay(): RastaError {
@@ -208,13 +233,7 @@ export class IdempotencyStore {
    * and throws for the two conflict cases, because they are errors rather than
    * outcomes.
    */
-  async claim(
-    endpoint: string,
-    key: string,
-    body: unknown,
-  ): Promise<
-    { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number; body: unknown }
-  > {
+  async claim(endpoint: string, key: string, body: unknown): Promise<Claim> {
     const requestHash = this.hash(body);
     const deadline = Date.now() + CLAIM_WAIT_MS;
     for (let attempt = 1; attempt <= CLAIM_ATTEMPTS; attempt += 1) {
@@ -249,11 +268,7 @@ export class IdempotencyStore {
     key: string,
     requestHash: string,
     deadline: number,
-  ): Promise<
-    | { kind: 'PROCEED'; token: string }
-    | { kind: 'REPLAY'; status: number; body: unknown }
-    | typeof RETRY_CLAIM
-  > {
+  ): Promise<Claim | typeof RETRY_CLAIM> {
     const organizationId = getOrganizationId();
     const now = new Date();
 
@@ -305,11 +320,19 @@ export class IdempotencyStore {
     if (existing.state === 'IN_PROGRESS') throw inFlight(endpoint);
     if (existing.state !== 'COMPLETED' || existing.responseStatus == null) throw invalidReplay();
 
-    return {
+    const replay: Claim = {
       kind: 'REPLAY',
       status: existing.responseStatus,
       body: existing.responseBody,
     };
+    const binding = existing.claimToken;
+    if (binding?.startsWith(RESULT_PREFIX)) {
+      const [resultId] = binding.slice(RESULT_PREFIX.length).split(':');
+      if (!resultId || binding !== bindResult(organizationId, endpoint, key, resultId))
+        throw invalidReplay();
+      replay.resultId = resultId;
+    }
+    return replay;
   }
 
   /**
@@ -360,12 +383,16 @@ export class IdempotencyStore {
     token: string,
     status: number,
     body: unknown,
+    resultId?: string,
   ): Promise<void> {
     const organizationId = getOrganizationId();
     const { count } = await tx.idempotencyKey.updateMany({
       where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
       data: {
         state: 'COMPLETED',
+        ...(resultId === undefined
+          ? {}
+          : { claimToken: bindResult(organizationId, endpoint, key, resultId) }),
         responseStatus: status,
         responseBody: body as object,
         expiresAt: this.expiry(new Date()),
@@ -492,7 +519,10 @@ export class IdempotencyStore {
     const claim = await this.claim(endpoint, key, body);
     if (claim.kind === 'REPLAY') {
       if (claim.status !== successStatus) throw invalidReplay();
-      const result = await stillVisible(claim.body);
+      const result =
+        claim.resultId === undefined
+          ? await stillVisible(claim.body)
+          : await stillVisible(claim.body, claim.resultId);
       idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
       return { result, executed: false };
     }
@@ -500,8 +530,8 @@ export class IdempotencyStore {
     let recorded = false;
     let result: T;
     try {
-      result = await work(async (tx, response) => {
-        await this.complete(tx, endpoint, key, claim.token, successStatus, response);
+      result = await work(async (tx, response, resultId) => {
+        await this.complete(tx, endpoint, key, claim.token, successStatus, response, resultId);
         recorded = true;
       });
     } catch (error) {

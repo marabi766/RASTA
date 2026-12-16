@@ -403,9 +403,10 @@ export class OrderService {
     body: unknown,
     stored: unknown,
     buyer: string,
+    resultId?: string,
   ): Promise<OrderView> {
     const row = await this.replayOrder(id, command, buyer);
-    const stage = await this.receiptStage(row, command, body, stored);
+    const stage = await this.receiptStage(row, command, body, stored, resultId);
     return projectOrder(stored, toView({ ...row, status: stage.status }), stage);
   }
 
@@ -414,6 +415,7 @@ export class OrderService {
     command: Exclude<OrderCommand, 'place' | 'review'>,
     body: unknown,
     stored: unknown,
+    resultId?: string,
   ): Promise<ReceiptStage> {
     switch (command) {
       case 'confirm':
@@ -442,19 +444,24 @@ export class OrderService {
       }
       case 'raiseDispute': {
         const dto = raiseDisputeSchema.safeParse(body);
-        const receipt = z.object({ openDisputeId: z.string().min(1) }).safeParse(stored);
-        if (!dto.success || !receipt.success) throw invalidReplay();
+        // A buyer can reopen for the same reason after SETTLE. Only the
+        // completed claim identifies this filing, even after it was resolved.
+        if (!dto.success || !resultId) throw invalidReplay();
         const dispute = await this.prisma.client.orderDispute.findFirst({
           where: {
             organizationId: row.organizationId,
             orderId: row.id,
-            id: receipt.data.openDisputeId,
+            id: resultId,
             raisedBy: getContext().userId ?? SERVICE_NAME,
             reason: dto.data.reason,
           },
           select: { id: true, raisedFromStatus: true },
         });
-        if (!dispute?.raisedFromStatus || !DISPUTE_ORIGINS.includes(dispute.raisedFromStatus))
+        if (
+          dispute?.id !== resultId ||
+          !dispute.raisedFromStatus ||
+          !DISPUTE_ORIGINS.includes(dispute.raisedFromStatus)
+        )
           throw invalidReplay();
         return { status: 'DISPUTED', origin: dispute.raisedFromStatus, disputeId: dispute.id };
       }
@@ -701,6 +708,7 @@ export class OrderService {
             raisedAt: new Date().toISOString(),
           },
         });
+        return { disputeId: dispute.id };
       },
     });
 
@@ -1655,7 +1663,11 @@ export class OrderService {
       record: RecordResponse<OrderView> | undefined;
       /** Awaited under the row lock, before the transition is checked or applied. */
       authorise: (order: LockedOrderRow) => unknown;
-      apply: (tx: ExtendedPrismaClient, order: LockedOrderRow, to: OrderStatus) => Promise<void>;
+      apply: (
+        tx: ExtendedPrismaClient,
+        order: LockedOrderRow,
+        to: OrderStatus,
+      ) => Promise<void | { disputeId: string }>;
       reason?: string;
       /**
        * The states this particular command may be issued from.
@@ -1709,7 +1721,7 @@ export class OrderService {
         throw error;
       }
 
-      await handlers.apply(tx, order, destination);
+      const created = await handlers.apply(tx, order, destination);
 
       await this.repository.recordHistory(tx, {
         orderId: order.id,
@@ -1721,7 +1733,13 @@ export class OrderService {
       });
 
       const loaded = await this.load(tx, order.id);
-      await handlers.record?.(tx, loaded);
+      if (destination === 'DISPUTED') {
+        if (!created?.disputeId || loaded.openDisputeId !== created.disputeId)
+          throw invalidReplay();
+        await handlers.record?.(tx, loaded, created.disputeId);
+      } else {
+        await handlers.record?.(tx, loaded);
+      }
       target = destination;
       return loaded;
     });

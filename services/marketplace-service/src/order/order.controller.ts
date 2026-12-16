@@ -361,7 +361,8 @@ export class OrderController {
       targeted(id, body),
       200,
       step.work,
-      (stored) => this.orders.replayCommand(id, step.command, body, stored, buyer),
+      (stored, resultId) =>
+        this.orders.replayCommand(id, step.command, body, stored, buyer, resultId),
     );
     if (executed) await this.saga.signal(id, ...step.signal);
     return result;
