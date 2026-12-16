@@ -1,4 +1,4 @@
-import { moneySchema } from '@rasta/contracts';
+import { MAX_AMOUNT_MINOR, moneySchema } from '@rasta/contracts';
 import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 import type { Offer } from '@/server/marketplace';
 
@@ -7,7 +7,20 @@ const MAX_OFFER_VERSION = 2_147_483_647;
 const MAX_OFFER_ID_LENGTH = 64;
 
 export function maximumQuantity(offer: Offer): number {
-  return Math.min(offer.availableQuantity, PLACE_ORDER_LIMITS.quantity.max);
+  if (!validOfferPrice(offer)) return 0;
+  const cap = PLACE_ORDER_LIMITS.quantity.max;
+  const price = BigInt(offer.unitPriceMinor);
+  // Only convert a bounded unit count to number. A zero total is rejected on submit.
+  const byAmount = price > 0n ? MAX_AMOUNT_MINOR / price : BigInt(cap);
+  return Math.min(offer.availableQuantity, byAmount < BigInt(cap) ? Number(byAmount) : cap);
+}
+
+export function minimumAmountIssue(offer: Offer): string | null {
+  return Number.isSafeInteger(offer.minimumQuantity) &&
+    validOfferPrice(offer) &&
+    BigInt(offer.unitPriceMinor) * BigInt(offer.minimumQuantity) > MAX_AMOUNT_MINOR
+    ? 'مبلغ حداقل سفارش از سقف مجاز بیشتر است'
+    : null;
 }
 
 export function hasPermittedQuantity(offer: Offer): boolean {

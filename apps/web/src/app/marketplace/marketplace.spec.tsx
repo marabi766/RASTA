@@ -1,3 +1,4 @@
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { globalFetchStub } from '@rasta/testing';
 import { render, screen } from '@testing-library/react';
 import { axe } from 'jest-axe';
@@ -109,8 +110,25 @@ describe('the marketplace search', () => {
       expect(screen.getByRole('cell', { name: '۱ روز' })).toBeInTheDocument();
     });
 
+    const excessive = {
+      ...OFFER,
+      unitPriceMinor: '5000000000000000000',
+      minimumQuantity: 2,
+      leadTimeDays: 0,
+    };
+    it('excludes an overflowing minimum from both starting price and delivery', () => {
+      const single = { ...OFFER, id: 'OFR_2', unitPriceMinor: '6000000000000000000' };
+      expectPrice([excessive, single], formatMoney(single.unitPriceMinor));
+      expect(screen.getByRole('cell', { name: '۵ روز' })).toBeInTheDocument();
+    });
+
+    it('keeps an exact maximum total eligible for the starting price', () => {
+      const unitPriceMinor = String(MAX_AMOUNT_MINOR / 7n);
+      expectPrice([{ ...OFFER, unitPriceMinor, minimumQuantity: 7 }], formatMoney(unitPriceMinor));
+    });
+
     it('shows no price or delivery promise when every offer is unavailable', () => {
-      expectPrice(unavailable, 'ناموجود برای سفارش');
+      expectPrice([...unavailable, { ...excessive, id: 'OFR_7' }], 'ناموجود برای سفارش');
       expect(screen.queryByText(/ریال|روز/)).not.toBeInTheDocument();
     });
 

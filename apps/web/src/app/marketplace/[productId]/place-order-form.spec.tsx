@@ -144,7 +144,7 @@ describe('PlaceOrderForm', () => {
 
   it.each([
     ['0', /مبلغ سفارش باید بیشتر از صفر باشد/],
-    [String(MAX_AMOUNT_MINOR / 2n + 1n), /مبلغ سفارش از سقف مجاز بیشتر است/],
+    [String(MAX_AMOUNT_MINOR / 2n + 1n), /مبلغ حداقل سفارش از سقف مجاز بیشتر است/],
   ] as const)('blocks an unrecordable total at unit price %s', (unitPriceMinor, reason) => {
     const { getByRole, getByText, queryByText } = renderForm({ kind: 'IDLE' }, false, {
       ...OFFER,
@@ -157,12 +157,24 @@ describe('PlaceOrderForm', () => {
     expect(getByText(reason)).toBeInTheDocument();
   });
 
+  it('disables only the supplier whose minimum exceeds the amount limit', () => {
+    const { getAllByRole } = renderForm(undefined, false, {
+      ...OFFER,
+      unitPriceMinor: '5000000000000000000',
+    });
+    const [, unavailable, other] = getAllByRole('option');
+    expect(unavailable).toBeDisabled();
+    expect(unavailable).toHaveTextContent('مبلغ حداقل سفارش از سقف مجاز بیشتر است');
+    expect(other).toBeEnabled();
+  });
+
   it('accepts the exact maximum after reducing an overflowing quantity', () => {
     const { getByRole, getByText } = renderForm({ kind: 'IDLE' }, false, {
       ...OFFER,
       unitPriceMinor: String(MAX_AMOUNT_MINOR / 7n),
     });
     fireEvent.change(getByRole('combobox'), { target: { value: OFFER.id } });
+    expect(getByText('عدد صحیح از ۲ تا ۷ وارد کنید.')).toBeInTheDocument();
     fireEvent.change(getByRole('textbox'), { target: { value: '8' } });
     expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
     fireEvent.change(getByRole('textbox'), { target: { value: '7' } });

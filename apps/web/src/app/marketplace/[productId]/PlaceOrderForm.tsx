@@ -35,7 +35,12 @@ import { setAsideOnOpen } from '@/lib/set-aside-link';
 import { ownText } from '@/lib/own-key';
 
 import { submitPlaceOrder } from './place-order-actions';
-import { maximumQuantity, hasPermittedQuantity, validOfferPrice } from '../offer-snapshot';
+import {
+  maximumQuantity,
+  hasPermittedQuantity,
+  minimumAmountIssue,
+  validOfferPrice,
+} from '../offer-snapshot';
 import {
   IDLE_PLACE_ORDER_FORM,
   withRetryNote,
@@ -424,7 +429,7 @@ function OrderEntry({
               const reason = missing.has(item.id)
                 ? 'دیگر در دسترس نیست'
                 : !hasPermittedQuantity(item)
-                  ? 'تعداد مجاز برای سفارش ندارد'
+                  ? (minimumAmountIssue(item) ?? 'تعداد مجاز برای سفارش ندارد')
                   : null;
               const price = validOfferPrice(item)
                 ? formatMoney(item.unitPriceMinor)
@@ -519,7 +524,7 @@ function OrderEntry({
           <p>مبلغ سفارش از سقف مجاز بیشتر است. تعداد را کاهش دهید یا پیشنهاد دیگری انتخاب کنید.</p>
         ) : (
           <p>
-            {unavailable && offer
+            {unavailable && offer && priceValid
               ? 'این پیشنهاد در دسترس نیست؛ پیشنهاد دیگری انتخاب کنید.'
               : !offer
                 ? 'برای دیدن برآورد، پیشنهاد و تعداد را انتخاب کنید.'

@@ -102,6 +102,14 @@ describe('the offers table', () => {
     }
   });
 
+  it('discloses price and delivery alongside an over-limit minimum', () => {
+    const offer = { ...OFFER, unitPriceMinor: '5000000000000000000', minimumQuantity: 2 };
+    const { getByText } = render_(undefined, { kind: 'OK', data: { items: [offer] } });
+    const row = getByText('مبلغ حداقل سفارش از سقف مجاز بیشتر است').closest('tr');
+    expect(row).toHaveTextContent(formatMoney(offer.unitPriceMinor));
+    expect(row).toHaveTextContent('۵ روز');
+  });
+
   it('lists a supplier’s price, quantity and lead time', () => {
     const { getByText } = render_();
     expect(getByText(formatMoney(OFFER.unitPriceMinor))).toBeInTheDocument();

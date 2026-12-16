@@ -25,7 +25,7 @@ import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplac
 import type { SupplierSummary } from '@/server/suppliers';
 
 import { PlaceOrderForm } from './PlaceOrderForm';
-import { hasPermittedQuantity, validOfferSnapshot } from '../offer-snapshot';
+import { hasPermittedQuantity, minimumAmountIssue, validOfferSnapshot } from '../offer-snapshot';
 import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
 
@@ -192,7 +192,7 @@ function OfferRows({
                         ? 'ناموجود'
                         : offer.availableQuantity < offer.minimumQuantity
                           ? 'موجودی کمتر از حداقل سفارش'
-                          : 'حداقل سفارش بیش از سقف مجاز'}
+                          : (minimumAmountIssue(offer) ?? 'حداقل سفارش بیش از سقف مجاز')}
                     </div>
                   )}
                 </td>
