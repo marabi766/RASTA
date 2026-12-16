@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
@@ -10,6 +10,7 @@ import {
   type IdempotentRequest,
 } from '../shared/idempotency';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { writeOpeningProof } from './opening-proof';
 import { recordIssuer } from './issuer-proof';
 import { criteriaDigest, type Criterion } from './dto';
 import { EnvKekProvider } from './key-provider';
@@ -39,7 +40,7 @@ const reject: Qualification = {
   reasonCode: 'NOT_ELIGIBLE',
 };
 
-function fixture() {
+async function fixture() {
   const env = {
     RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
     PROCUREMENT_RFQ_EVALUATOR_ROLES: roles,
@@ -67,6 +68,7 @@ function fixture() {
     version: 3,
     status: 'EVALUATING',
     closedAt: at,
+    updatedAt: at,
     cancelledAt: null,
   };
   const bid = {
@@ -76,11 +78,12 @@ function fixture() {
     revision: 2,
     contentCommitment: 'digest',
     supplierOrganizationId: supplier,
-    status: 'SUBMITTED',
+    status: 'SUBMITTED' as 'SUBMITTED' | 'WITHDRAWN',
     withdrawnAt: null as Date | null,
   };
   const locked = { ...rfq };
   const current = { ...bid };
+  const proofs: IdempotencyKey[] = [];
   const records: IdempotencyKey[] = [];
   let inTx = false;
   const outside = jest.fn();
@@ -88,14 +91,17 @@ function fixture() {
   const enqueue = jest.fn();
   const hold = jest.fn();
   const tx = {
-    quotation: { findFirst: jest.fn(async () => (inTx ? current : bid)) },
+    quotation: { findMany: jest.fn(async () => [inTx ? current : bid]) },
 
     rfqCriterion: { findMany: jest.fn(async () => criteria) },
     idempotencyKey: {
       findMany: jest.fn(
-        async ({ where }: { where: { organizationId: string; endpoint: string } }) =>
-          records.filter(
-            (r) => r.organizationId === where.organizationId && r.endpoint === where.endpoint,
+        async ({ where }: { where: { organizationId: string; endpoint: string; key?: string } }) =>
+          [...proofs, ...records].filter(
+            (r) =>
+              r.organizationId === where.organizationId &&
+              r.endpoint === where.endpoint &&
+              (where.key === undefined || r.key === where.key),
           ),
       ),
       findFirst: jest.fn(
@@ -155,6 +161,54 @@ function fixture() {
     return standing;
   });
   const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
+  const openingDb = {
+    idempotencyKey: { create: async ({ data }: { data: IdempotencyKey }) => proofs.push(data) },
+  } as unknown as ExtendedPrismaClient;
+  const proposal = {
+    rfqId: id,
+    version: 2,
+    proposedAt: asOf,
+    proposedBy: 'USR_PROPOSER',
+    salt: randomUUID(),
+    issuerHash: 'a'.repeat(64),
+    subjectHash: 'b'.repeat(64),
+    digest: 'proposal-digest',
+  };
+  const fact = { eventId: randomUUID(), at, sequence: 1n };
+  await writeOpeningProof(
+    openingDb,
+    keys,
+    {
+      organizationId,
+      rfqId: id,
+      rfqVersion: proposal.version,
+      actorId: proposal.proposedBy,
+      outcome: 'PROPOSED',
+    },
+    proposal,
+    fact,
+  );
+  await writeOpeningProof(
+    openingDb,
+    keys,
+    {
+      organizationId,
+      rfqId: id,
+      rfqVersion: rfq.version,
+      actorId: 'USR_CONFIRMER',
+      proposedBy: proposal.proposedBy,
+      quotationCount: 1,
+      outcome: 'OPENED',
+    },
+    proposal,
+    { eventId: randomUUID(), at, sequence: 2n },
+    {
+      snapshot: 'snapshot',
+      proposed: { ...fact, requestHash: proofs[0]!.requestHash },
+      closedAt: at,
+      bids: [bid],
+    },
+  );
   const digests = new Map<string, string>();
   const saved = new Map<string, EvaluationResult>();
   const execute = jest.fn(
@@ -239,6 +293,7 @@ function fixture() {
     locked,
     current,
     records,
+    proofs,
     read,
     live,
     standing,
@@ -265,7 +320,7 @@ describe('EVALUATOR_NOT_RFQ_ISSUER', () => {
     { issuer: '' },
     { subject: '  ' },
   ])('refuses same or uncertain identity %j before key access', async (ctx) => {
-    const f = fixture();
+    const f = await fixture();
     await f.issue();
     await expect(f.call(approve, ctx)).rejects.toMatchObject(denied);
     expect(f.execute).not.toHaveBeenCalled();
@@ -279,7 +334,7 @@ describe('EVALUATOR_NOT_RFQ_ISSUER', () => {
   });
 
   it('refuses incomplete issuer credentials at issuance', async () => {
-    const f = fixture();
+    const f = await fixture();
     await expect(f.issue({ subject: '' })).rejects.toMatchObject({ status: 403 });
     expect(f.records).toHaveLength(0);
   });
@@ -287,7 +342,7 @@ describe('EVALUATOR_NOT_RFQ_ISSUER', () => {
   it.each(['legacy', 'tenant', 'rfq', 'modified', 'incomplete', 'expired'])(
     'fails closed on %s issuer evidence',
     async (condition) => {
-      const f = fixture();
+      const f = await fixture();
       await f.issue();
       const row = f.records[0]!;
       if (condition === 'legacy') f.records.pop();
@@ -303,7 +358,7 @@ describe('EVALUATOR_NOT_RFQ_ISSUER', () => {
   );
 
   it('binds the locked RFQ to the original issuing user', async () => {
-    const f = fixture();
+    const f = await fixture();
     await f.issue();
     f.locked.issuedBy = 'USR_CHANGED';
     await expect(f.call()).rejects.toMatchObject(denied);
@@ -312,7 +367,7 @@ describe('EVALUATOR_NOT_RFQ_ISSUER', () => {
   });
 
   it('allows a distinct evaluator once and checks evidence again after a replay wait', async () => {
-    const f = fixture();
+    const f = await fixture();
     await f.issue();
     const receipt = await f.call();
     await expect(f.call()).resolves.toEqual(receipt);
@@ -333,8 +388,66 @@ describe('EVALUATOR_NOT_RFQ_ISSUER', () => {
 });
 
 describe('RFQ qualification (ADR-070 §§5,7)', () => {
+  it.each([
+    'missing proposal',
+    'missing confirmation',
+    'proposal MAC',
+    'confirmation MAC',
+    'foreign proposal',
+    'other RFQ',
+    'duplicate',
+    'legacy',
+    'event ID',
+    'timestamp',
+    'supplier',
+    'revision',
+    'commitment',
+  ])('rejects %s present before either bid read without creating a decision', async (change) => {
+    const f = await fixture();
+    const proposal = f.proofs[0]!;
+    const confirmation = f.proofs[1]!;
+    if (change === 'missing proposal') f.proofs.shift();
+    if (change === 'missing confirmation') f.proofs.pop();
+    if (change === 'proposal MAC') proposal.requestHash = 'altered';
+    if (change === 'confirmation MAC') confirmation.requestHash = 'altered';
+    if (change === 'foreign proposal') proposal.organizationId = supplier;
+    if (change === 'other RFQ') confirmation.endpoint += '-other';
+    if (change === 'duplicate') f.proofs.push(proposal);
+    if (change === 'legacy') confirmation.responseBody = { sequence: '2', reviewDigest: 'legacy' };
+    if (change === 'event ID') proposal.claimToken = randomUUID();
+    if (change === 'timestamp') f.rfq.updatedAt = new Date(at.getTime() + 1);
+    for (const row of [f.bid, f.current]) {
+      if (change === 'supplier') row.supplierOrganizationId = 'ORG_OTHER';
+      if (change === 'revision') row.revision++;
+      if (change === 'commitment') row.contentCommitment = 'altered';
+    }
+    await expect(f.call()).rejects.toMatchObject({ status: 409 });
+    expect(f.fetchStanding).not.toHaveBeenCalled();
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.records).toHaveLength(0);
+    expect(f.enqueue.mock.calls.map(([, event]) => event.payload.outcome)).toEqual(['DENIED']);
+  });
+  it.each([false, true])(
+    'revalidates both proofs after the lock wait (replay %s)',
+    async (replay) => {
+      const f = await fixture();
+      if (replay) await f.call();
+      f.repository.lockRfq.mockImplementationOnce(async () => {
+        if (replay) f.proofs[0]!.requestHash = 'altered';
+        else f.proofs.pop();
+        return f.locked;
+      });
+      await expect(f.call()).rejects.toMatchObject({ status: 409 });
+      expect(f.records).toHaveLength(replay ? 1 : 0);
+      expect(f.saved.size).toBe(replay ? 1 : 0);
+      expect(f.enqueue.mock.calls.map(([, event]) => event.payload.outcome)).toEqual(
+        replay ? ['QUALIFIED', 'DENIED'] : ['DENIED'],
+      );
+    },
+  );
+
   it('binds one permanent decision to the exact opened revision and emits a minimal event in the fenced transaction', async () => {
-    const f = fixture();
+    const f = await fixture();
     const receipt = await f.call();
     expect(receipt).toEqual({
       rfqId: id,
@@ -349,8 +462,8 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     expect(f.hold.mock.invocationCallOrder[0]).toBeLessThan(
       f.repository.lockRfq.mock.invocationCallOrder[0]!,
     );
-    expect(f.tx.quotation.findFirst).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { organizationId, rfqId: id, id: quotationId } }),
+    expect(f.tx.quotation.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { organizationId, rfqId: id }, orderBy: { id: 'asc' } }),
     );
     expect(f.records[0]).toMatchObject({
       organizationId,
@@ -378,7 +491,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     expect(f.fetchStanding).toHaveBeenCalledTimes(1);
   });
   it('preserves a competing decision committed during the remote standing check', async () => {
-    const f = fixture();
+    const f = await fixture();
     f.fetchStanding.mockImplementationOnce(async () => {
       await f.call(reject, { userId: 'USR_TWO' }, 'competing-key');
       return f.standing;
@@ -397,7 +510,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     ]);
   });
   it('does not replace a disqualification or let a different actor adopt it', async () => {
-    const f = fixture();
+    const f = await fixture();
     await expect(f.call(reject)).resolves.toMatchObject({ decision: 'DISQUALIFIED' });
     await expect(f.call(approve, {}, 'second-key')).rejects.toMatchObject({ status: 409 });
     await expect(f.call(reject, { userId: 'USR_TWO' }, 'third-key')).rejects.toMatchObject({
@@ -410,7 +523,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
   it.each(['buyer', 'quotation', 'other RFQ', 'service'])(
     'returns a silent 404 for foreign %s',
     async (which) => {
-      const f = fixture();
+      const f = await fixture();
       if (which === 'buyer') f.rfq.organizationId = supplier;
       if (which === 'quotation') f.bid.organizationId = supplier;
       if (which === 'other RFQ') f.bid.rfqId = 'another';
@@ -433,7 +546,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     'live conflict',
     'issuer',
   ])('audits and blocks %s before key access', async (which) => {
-    const f = fixture();
+    const f = await fixture();
     const ctx: { roles?: string[]; organizationIds?: string[] } = {};
     if (which === 'missing role') ctx.roles = ['PROCUREMENT_USER'];
     else if (which === 'live role') f.live.memberships = [];
@@ -450,7 +563,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     );
   });
   it('rechecks live membership after a replay wait', async () => {
-    const f = fixture();
+    const f = await fixture();
     await f.call();
     f.read.mockResolvedValueOnce(f.live).mockResolvedValueOnce({ asOf, memberships: [] });
     await expect(f.call()).rejects.toMatchObject({ status: 403 });
@@ -459,7 +572,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
   it.each(['suspended', 'contracting only'])(
     'refuses %s suppliers without writing a decision',
     async (which) => {
-      const f = fixture();
+      const f = await fixture();
       if (which === 'suspended')
         f.standing.suspensions.push({ suspensionId: 'x', suspendedAt: asOf, reinstatedAt: null });
       else {
@@ -477,7 +590,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
   it.each(['supplier', 'identity', 'wrong supplier', 'expired standing', 'expired membership'])(
     'fails closed on %s and permits retry',
     async (which) => {
-      const f = fixture();
+      const f = await fixture();
       if (which === 'supplier')
         f.fetchStanding.mockRejectedValueOnce(RastaError.upstreamUnavailable('supplier-service'));
       if (which === 'identity') f.read.mockRejectedValueOnce(new Error('offline'));
@@ -505,7 +618,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     'supplier',
     'commitment',
   ])('blocks %s even across the lock wait', async (which) => {
-    const f = fixture();
+    const f = await fixture();
     if (which === 'closed') f.rfq.status = 'CLOSED';
     if (which === 'withdrawn') f.bid.status = 'WITHDRAWN';
     if (which === 'late withdrawal') f.current.withdrawnAt = at;
@@ -518,7 +631,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     expect(f.records).toHaveLength(0);
   });
   it('rechecks all bidder organizations under lock', async () => {
-    const f = fixture();
+    const f = await fixture();
     f.live.memberships.push({ organizationId: 'ORG_LATE', roles: [] });
     f.repository.bidderIds
       .mockResolvedValueOnce(new Set([supplier]))
@@ -528,12 +641,12 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     expect(f.records).toHaveLength(0);
   });
   it.each(['MAC', 'receipt', 'revision'])('rejects altered %s on replay', async (which) => {
-    const f = fixture();
+    const f = await fixture();
     await f.call();
     if (which === 'MAC') f.records[0]!.requestHash = 'invalid';
     if (which === 'receipt') f.saved.get('first-key')!.decision = 'DISQUALIFIED';
     if (which === 'revision') f.bid.revision++;
-    await expect(f.call()).rejects.toMatchObject({ status: 500 });
+    await expect(f.call()).rejects.toMatchObject({ status: which === 'revision' ? 409 : 500 });
     expect(f.records).toHaveLength(1);
   });
   it('accepts only closed reasons on negative decisions and no supplier or price override', () => {
@@ -555,10 +668,26 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   const recusal: Scoring = { kind: 'RECUSAL', quotationId, reasonCode: 'CONFLICT_OF_INTEREST' };
   const other = { userId: 'USR_TWO', subject: 'sub2' };
 
+  it.each([score, recusal])('requires opening evidence on $kind replay', async (command) => {
+    const f = await fixture();
+    await f.call();
+    await f.call(command, {}, 'scoring');
+    f.repository.lockRfq.mockImplementationOnce(async () => {
+      f.proofs.pop();
+      return f.locked;
+    });
+    await expect(f.call(command, {}, 'scoring')).rejects.toMatchObject({ status: 409 });
+    expect(f.enqueue.mock.calls.map(([, event]) => event.payload.outcome)).toEqual([
+      'QUALIFIED',
+      command.kind === 'SCORE' ? 'SCORED' : 'RECUSED',
+      'DENIED',
+    ]);
+  });
+
   it.each([score, recusal])(
     'blocks the issuer from submitting $kind under a second ID',
     async (command) => {
-      const f = fixture();
+      const f = await fixture();
       await f.issue();
       await f.call();
       await expect(f.call(command, { subject: 'issuer-subject' }, 'scoring')).rejects.toMatchObject(
@@ -572,7 +701,7 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   );
 
   it('serializes competing corrections, preserves the first score and replays its exact receipt', async () => {
-    const f = fixture();
+    const f = await fixture();
     await f.call();
     const first = await f.call(score, {}, 'original');
     expect(first).toEqual({
@@ -593,10 +722,13 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
       status: 'rejected',
       reason: expect.objectContaining({ status: 409, code: 'OPTIMISTIC_LOCK_FAILED' }),
     });
+    expect(f.repository.lockRfq).toHaveBeenCalledTimes(4);
     await expect(f.call(score, {}, 'original')).resolves.toEqual(first);
     await expect(f.call(score, { subject: 'changed' }, 'original')).rejects.toMatchObject({
       status: 403,
     });
+    // Both replays must lock the RFQ before reading the previous score.
+    expect(f.repository.lockRfq).toHaveBeenCalledTimes(6);
     await expect(f.call({ ...score, scoreScaled: 600 }, {}, 'original')).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
     });
@@ -629,11 +761,11 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
         outcome: 'SCORED',
       },
     });
-    expect(f.repository.lockRfq).toHaveBeenCalledTimes(5);
+    expect(f.repository.lockRfq).toHaveBeenCalledTimes(7);
   });
 
   it('keeps the active slot when another person recuses and rejects cross-claim re-entry', async () => {
-    const f = fixture();
+    const f = await fixture();
     await f.call();
     await f.call(score, {}, 'active');
     await f.call(recusal, other, 'out');
@@ -649,7 +781,7 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   });
 
   it('allows only one active person and releases only their own slot on irreversible recusal', async () => {
-    const f = fixture();
+    const f = await fixture();
     await f.call();
     await f.call(score, {}, 'score');
     await expect(f.call(score, other, 'second')).rejects.toMatchObject({ status: 409 });
@@ -677,13 +809,13 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   it.each([score, recusal])(
     'rejects $kind without verified qualification or after evaluation under lock',
     async (command) => {
-      const f = fixture();
+      const f = await fixture();
       await expect(f.call(command)).rejects.toMatchObject({ status: 422 });
       await f.call(reject);
       await expect(f.call(command, {}, 'disqualified')).rejects.toMatchObject({ status: 422 });
       f.records[0]!.requestHash = 'invalid';
       await expect(f.call(command, {}, 'tampered')).rejects.toMatchObject({ status: 500 });
-      const g = fixture();
+      const g = await fixture();
       await g.call();
       g.locked.status = 'EVALUATED';
       await expect(g.call(command, {}, 'late')).rejects.toMatchObject({ status: 409 });
@@ -695,7 +827,7 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   it.each([score, recusal])(
     'checks buyer, live bidder conflicts, platform identity and fresh membership for $kind',
     async (command) => {
-      const f = fixture();
+      const f = await fixture();
       await f.call();
       await expect(f.call(command, { organizationId: supplier }, 'tenant')).rejects.toMatchObject({
         status: 404,
@@ -730,7 +862,7 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   );
 
   it('uses the frozen criteria and independent cell revisions and rejects altered history on replay or correction', async () => {
-    const f = fixture();
+    const f = await fixture();
     await f.call();
     for (const [criterionCode, scoreScaled] of [
       ['unknown', 0],

@@ -13,6 +13,7 @@ import { idempotentRequest, type ClaimFence, type IdempotentRequest } from '../s
 import { criteriaDigest, MAX_CRITERIA, type Criterion } from './dto';
 import { EnvKekProvider } from './key-provider';
 import { openingProposalSchema, type OpeningResult, type OpeningProposal } from './opening.dto';
+import { confirmsEvaluation } from './opening-proof';
 import { RfqOpeningService } from './opening.service';
 import { RfqRepository } from './rfq.repository';
 
@@ -1561,6 +1562,15 @@ describe('buyer quotation review', () => {
       expectNotDisclosed([f.proofs, f.events], [price, supplier, quotationId, 'پاسخ']);
     },
   );
+  it('authenticates both permanent opening decisions for evaluation without unsealing again', async () => {
+    const f = await opened();
+    const db = f.tx as unknown as Parameters<typeof confirmsEvaluation>[0];
+    const bids = [f.row] as Parameters<typeof confirmsEvaluation>[3];
+    await expect(confirmsEvaluation(db, f.keys, f.rfq, bids)).resolves.toBe(true);
+    await expect(confirmsEvaluation(db, f.keys, f.rfq, [])).resolves.toBe(false);
+    expect(f.unwrap).not.toHaveBeenCalled();
+    expectNotDisclosed(f.proofs, [price, supplier, quotationId, 'پاسخ']);
+  });
   it('discloses verified contents only after confirmation and keeps audit records minimal', async () => {
     const f = await opened();
     expect(await f.review()).toStrictEqual({

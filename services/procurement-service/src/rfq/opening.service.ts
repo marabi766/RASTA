@@ -450,6 +450,7 @@ export class RfqOpeningService {
           await recordOpeningDecision(tx, this.keys, locked, result);
           return fence.complete(tx, result, result.salt);
         }
+        if (!evidence) integrityFailure();
         verifyEnvelopes(this.keys, locked, current, audit);
         const moved = await this.repository.moveRfq(tx, locked, 'EVALUATING', { updatedAt: now });
         const confirmation = {
@@ -470,7 +471,12 @@ export class RfqOpeningService {
             outcome: 'OPENED',
           },
         });
-        await recordOpeningDecision(tx, this.keys, moved, proposal, confirmation, snapshot);
+        await recordOpeningDecision(tx, this.keys, moved, proposal, confirmation, {
+          snapshot,
+          proposed: evidence,
+          closedAt: locked.closedAt,
+          bids: current,
+        });
         return fence.complete(
           tx,
           { rfqId: id, status: 'EVALUATING', version: moved.version },

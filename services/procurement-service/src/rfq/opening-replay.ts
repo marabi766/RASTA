@@ -7,6 +7,8 @@ import {
   writeOpeningProof,
   type Decision,
   type DecisionFact,
+  type SignedFact,
+  type OpeningSnapshot,
 } from './opening-proof';
 import type { Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
@@ -118,13 +120,13 @@ export async function recordOpeningDecision(
   current: Rfq,
   proposal: OpeningProposal,
   confirmation?: Confirmation,
-  snapshot?: string,
+  opening?: OpeningSnapshot,
 ): Promise<void> {
   const payload = decisionPayload(current, proposal, confirmation);
   const fact = await relayDecision(tx, payload, proposal);
   if (!fact || (confirmation && fact.at.getTime() !== current.updatedAt.getTime()))
     invalidOpeningResult();
-  await writeOpeningProof(tx, keys, payload, proposal, fact, snapshot);
+  await writeOpeningProof(tx, keys, payload, proposal, fact, opening);
 }
 
 async function decision(
@@ -133,12 +135,15 @@ async function decision(
   current: Rfq,
   proposal: OpeningProposal,
   confirmation?: Confirmation,
-): Promise<DecisionFact | undefined> {
+): Promise<SignedFact | undefined> {
   const payload = decisionPayload(current, proposal, confirmation);
   const proof = await readOpeningProof(db, verification.keys, payload, proposal);
   if (!proof || (!confirmation && proof.at.toISOString() !== proposal.proposedAt)) return undefined;
   const retained = await relayDecision(db, payload, proposal);
-  if (retained !== null) return isDeepStrictEqual(retained, proof) ? proof : undefined;
+  if (retained !== null) {
+    const { eventId, at, sequence } = proof;
+    return isDeepStrictEqual(retained, { eventId, at, sequence }) ? proof : undefined;
+  }
 
   // A changed timestamp, routing field or payload can escape the exact lookup.
   // Never interpret that as cleanup while the original event ID still exists.
@@ -156,7 +161,7 @@ export function proposalEvidence(
   verification: Verification,
   current: Rfq,
   proposal: OpeningProposal,
-): Promise<DecisionFact | undefined> {
+): Promise<SignedFact | undefined> {
   return decision(db, verification, current, proposal);
 }
 
