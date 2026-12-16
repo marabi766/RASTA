@@ -49,10 +49,10 @@ function CopyrightFooter(): React.JSX.Element {
   return (
     <footer className="rasta-site-footer">
       <p lang="fa" dir="rtl">
-        © {persianYear} شرکت رستا تدبیر تأمین. تمامی حقوق محفوظ است.
+        © {persianYear} شرکت رستا نوآور انفورماتیک. تمامی حقوق محفوظ است.
       </p>
       <p lang="en" dir="ltr">
-        © {year} Rasta Tadbir Tamin Co. All rights reserved.
+        © {year} Rasta Noavar Informatics Co. All rights reserved.
       </p>
     </footer>
   );
