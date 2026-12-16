@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { ERROR_CODES } from '@rasta/contracts';
 import { RastaError, getContext } from '@rasta/nest-common';
@@ -12,7 +13,13 @@ import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.servi
 import { invalidReplay, type RecordResponse } from '../shared/idempotency';
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
 import { ENV } from '../tokens';
-import type { CancelReturnDto, CreateReturnDto, ListReturnsQuery, ReturnRequestView } from './dto';
+import type {
+  CancelReturnDto,
+  CreateReturnDto,
+  DecideReturnDto,
+  ListReturnsQuery,
+  ReturnRequestView,
+} from './dto';
 import {
   RETURN_AUTHORISATION,
   assertReturnVisible,
@@ -108,7 +115,7 @@ export class ReturnService {
   ): Promise<ReturnRequestView> {
     const context = getContext();
     const actor = context.userId ?? context.callerService ?? SERVICE_NAME;
-    const keyHash = commandKeyHash('POST /v1/orders/:id/returns', orderId, idempotencyKey);
+    const keyHash = returnCommandHash('request', orderId, idempotencyKey);
 
     try {
       return await this.fileRequest(orderId, dto, keyHash, actor, record);
@@ -337,11 +344,7 @@ export class ReturnService {
     this.assertDispatchEnabled();
     const context = getContext();
     const actor = context.userId ?? context.callerService ?? SERVICE_NAME;
-    const keyHash = commandKeyHash(
-      'POST /v1/returns/:id/dispatch-reconciliation',
-      id,
-      idempotencyKey,
-    );
+    const keyHash = returnCommandHash('reconcile', id, idempotencyKey);
 
     const row = await this.visible(id);
     RETURN_AUTHORISATION.reconcile(row);
@@ -435,7 +438,7 @@ export class ReturnService {
   ): Promise<ReturnRequestView> {
     const context = getContext();
     const actor = context.userId ?? context.callerService ?? SERVICE_NAME;
-    const keyHash = commandKeyHash(`POST /v1/returns/:id/${command}`, id, idempotencyKey);
+    const keyHash = returnCommandHash(command, id, idempotencyKey);
 
     return this.prisma.transaction(async (tx) => {
       const locked = await this.repository.lockRequest(tx, id);
@@ -594,40 +597,104 @@ export class ReturnService {
   async assertReplayVisible(
     id: string,
     command: Exclude<ReturnCommand, 'request'>,
-    receipt?: ReturnRequestView,
+    retry?: {
+      key: string;
+      body: DecideReturnDto | CancelReturnDto | undefined;
+      receipt: ReturnRequestView;
+    },
   ): Promise<void> {
     if (command === 'reconcile') this.assertDispatchEnabled();
     const row = await this.visibleParties(id);
     RETURN_AUTHORISATION[command](row);
-    if (receipt) this.checkReceipt(row, command, receipt);
-  }
-
-  /** A replay of the request itself: the caller must still see the request it created. */
-  async assertRequestReplayVisible(id: string, receipt: ReturnRequestView): Promise<void> {
-    const row = await this.visibleParties(id);
-    RETURN_AUTHORISATION.request(row);
-    this.checkReceipt(row, 'request', receipt);
-  }
-
-  private checkReceipt(
-    row: ReturnParties,
-    command: ReturnCommand,
-    receipt: ReturnRequestView,
-  ): void {
-    const status = {
-      request: 'REQUESTED',
-      authorize: 'AUTHORIZED',
-      reject: 'REJECTED',
-      cancel: 'CANCELLED',
-      reconcile: 'AUTHORIZED',
-    }[command];
+    if (!retry) return;
+    const { key, body, receipt } = retry;
     if (
-      receipt.status !== status ||
-      receipt.orderId !== row.orderId ||
-      receipt.buyerOrganizationId !== row.organizationId ||
-      receipt.supplierOrganizationId !== row.supplierOrganizationId
+      command === 'cancel' &&
+      (!body || !('expectedStatus' in body) || body.expectedStatus !== receipt.cancelledFrom)
     )
       throw invalidReplay();
+    await this.checkReceipt(row, command, key, receipt);
+  }
+
+  async assertRequestReplayVisible(
+    orderId: string,
+    dto: CreateReturnDto,
+    key: string,
+    receipt: ReturnRequestView,
+  ): Promise<void> {
+    const order = await this.repository.findOrderParties(orderId);
+    this.assertRequestBuyer(order, orderId);
+    // Stored lines follow their generated ids, not necessarily the submission order.
+    const submitted = new Map(dto.lines.map((line) => [line.orderLineId, line.quantity]));
+    if (receipt.reason !== dto.reason || receipt.lines.length !== submitted.size)
+      throw invalidReplay();
+    for (const { orderLineId, quantity } of receipt.lines) {
+      if (submitted.get(orderLineId) !== quantity) throw invalidReplay();
+      submitted.delete(orderLineId);
+    }
+    await this.checkReceipt({ ...order, id: receipt.id, orderId }, 'request', key, receipt);
+  }
+
+  private async checkReceipt(
+    parties: ReturnParties,
+    command: ReturnCommand,
+    key: string,
+    receipt: ReturnRequestView,
+  ): Promise<void> {
+    const status = (
+      {
+        request: 'REQUESTED',
+        authorize: 'AUTHORIZED',
+        reject: 'REJECTED',
+        cancel: 'CANCELLED',
+        reconcile: 'AUTHORIZED',
+      } as const
+    )[command];
+    const from = receipt.cancelledFrom === 'AUTHORIZED' ? 'AUTHORIZED' : 'REQUESTED';
+    const version = versionAfter(status, from);
+    if (
+      receipt.status !== status ||
+      receipt.version !== version ||
+      receipt.id !== parties.id ||
+      receipt.orderId !== parties.orderId ||
+      receipt.buyerOrganizationId !== parties.organizationId ||
+      receipt.supplierOrganizationId !== parties.supplierOrganizationId
+    )
+      throw invalidReplay();
+
+    const context = getContext();
+    const target = command === 'request' ? parties.orderId : parties.id;
+    const row = await this.repository.findRecordedReturn(
+      parties,
+      returnCommandHash(command, target, key),
+      context.userId ?? context.callerService ?? SERVICE_NAME,
+      command === 'reconcile' ? 'release' : { status, version },
+    );
+    if (!row) throw invalidReplay();
+
+    // Reconstruct the original view. Later decisions and physical progress must neither
+    // invalidate a genuine retry nor disclose anything from after the recorded command.
+    const authorized = status === 'AUTHORIZED' || (status === 'CANCELLED' && from === 'AUTHORIZED');
+    const expected = toReturnView({
+      ...row,
+      status,
+      version,
+      authorizedAt: authorized ? row.authorizedAt : null,
+      authorizedBy: authorized ? row.authorizedBy : null,
+      rejectedAt: status === 'REJECTED' ? row.rejectedAt : null,
+      rejectedBy: status === 'REJECTED' ? row.rejectedBy : null,
+      cancelledAt: status === 'CANCELLED' ? row.cancelledAt : null,
+      cancelledBy: status === 'CANCELLED' ? row.cancelledBy : null,
+      cancelledFrom: status === 'CANCELLED' ? row.cancelledFrom : null,
+      returnShipmentId: null,
+      inTransitAt: null,
+      receivedAt: null,
+      inspectedAt: null,
+      inspectionReportDocumentId: null,
+      resolvedAt: null,
+      dispatchReservedAt: null,
+    });
+    if (!isDeepStrictEqual(receipt, expected)) throw invalidReplay();
   }
 
   private async visibleParties(id: string): Promise<ReturnParties> {
@@ -785,4 +852,10 @@ export function notReservedRefusal(returnRequestId: string): RastaError {
  */
 export function commandKeyHash(route: string, target: string, key: string): string {
   return createHash('sha256').update(`${route}\n${target}\n${key}`).digest('hex');
+}
+
+function returnCommandHash(command: ReturnCommand, target: string, key: string): string {
+  if (command === 'request') return commandKeyHash('POST /v1/orders/:id/returns', target, key);
+  const action = command === 'reconcile' ? 'dispatch-reconciliation' : command;
+  return commandKeyHash(`POST /v1/returns/:id/${action}`, target, key);
 }

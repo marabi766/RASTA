@@ -92,6 +92,38 @@ export class ReturnRepository {
     );
   }
 
+  /** Bind a receipt to the authorized parties and the command committed alongside it. */
+  async findRecordedReturn(
+    parties: ReturnParties,
+    commandKeyHash: string,
+    actor: string,
+    outcome: { status: ReturnStatus; version: number } | 'release',
+  ): Promise<ReturnRequestRow | null> {
+    const { id, organizationId, supplierOrganizationId, orderId } = parties;
+    const proof = { organizationId, returnRequestId: id, commandKeyHash };
+    const recorded =
+      outcome === 'release'
+        ? { releases: { some: { ...proof, releasedBy: actor } } }
+        : {
+            history: {
+              some: {
+                ...proof,
+                actorId: actor,
+                toStatus: outcome.status,
+                version: outcome.version,
+              },
+            },
+          };
+    return runUnscoped(
+      'a supplier may verify a command only on its authorized buyer-owned return',
+      () =>
+        this.prisma.client.returnRequest.findUnique({
+          where: { id, organizationId, supplierOrganizationId, orderId, ...recorded },
+          include: { lines: { where: { organizationId }, orderBy: { id: 'asc' } } },
+        }),
+    );
+  }
+
   /**
    * Locks the order a request is made against, so two requests for one order serialise — and an
    * order that moves on (a dispute, say) is read in the state the request is judged against.

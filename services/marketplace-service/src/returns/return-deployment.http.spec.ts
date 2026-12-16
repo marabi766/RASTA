@@ -15,9 +15,9 @@ import { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { ENV } from '../tokens';
 import { RETURN_GOODS_OWNER } from './return-goods';
-import { ReturnController } from './return.controller';
+import { OrderReturnsController, ReturnController } from './return.controller';
 import { ReturnRepository } from './return.repository';
-import { ReturnService } from './return.service';
+import { commandKeyHash, ReturnService } from './return.service';
 
 const parts = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
 const buyer = 'PROCUREMENT_USER';
@@ -35,7 +35,10 @@ const row = {
   supplierOrganizationId: 'ORG_SELLER',
   status: 'REQUESTED',
   requestedAt: new Date('2026-01-01T00:00:00Z'),
-  lines: [],
+  lines: [
+    { orderLineId: 'LINE_B', productId: 'PART_B', quantity: 2 },
+    { orderLineId: 'LINE_A', productId: 'PART_A', quantity: 1 },
+  ],
 };
 
 const receipt = {
@@ -46,9 +49,9 @@ const receipt = {
   buyerOrganizationId: row.organizationId,
   supplierOrganizationId: row.supplierOrganizationId,
   reason: 'stored-private-reason',
-  lines: [],
+  lines: row.lines,
   requestedAt: row.requestedAt.toISOString(),
-  requestedBy: 'USR_BUYER',
+  requestedBy: 'USR_TEST',
   authorizedAt: '2026-01-02T00:00:00.000Z',
   authorizedBy: 'USR_TEST',
   rejectedAt: null,
@@ -65,11 +68,46 @@ const receipt = {
   dispatchReservedAt: null,
 };
 
+const order = {
+  id: row.orderId,
+  organizationId: row.organizationId,
+  supplierOrganizationId: row.supplierOrganizationId,
+};
+const creation = {
+  reason: receipt.reason,
+  lines: [
+    { orderLineId: 'LINE_A', quantity: 1 },
+    { orderLineId: 'LINE_B', quantity: 2 },
+  ],
+};
+const requested = {
+  ...receipt,
+  status: 'REQUESTED',
+  version: 1,
+  authorizedAt: null,
+  authorizedBy: null,
+};
+const current = {
+  ...receipt,
+  ...row,
+  status: 'IN_TRANSIT',
+  version: 3,
+  authorizedAt: new Date(receipt.authorizedAt),
+  returnShipmentId: 'SHIP_LATER',
+  inTransitAt: new Date('2026-01-03T00:00:00Z'),
+};
+
 // Use the real guards, service and replay path. A prior response is available if a
 // command gets as far as claiming its key, even when the deployment has changed.
 describe('direct return HTTP access', () => {
   const env = { RASTA_PROVINCE_PROFILE: parts as string | undefined };
+  const findUnique = jest.fn().mockResolvedValue(current);
+  const repository = new ReturnRepository({
+    client: { returnRequest: { findUnique } },
+  } as unknown as PrismaService);
   const repo = {
+    findOrderParties: jest.fn().mockResolvedValue(order),
+    findRecordedReturn: jest.fn(repository.findRecordedReturn.bind(repository)),
     list: jest.fn().mockResolvedValue([row]),
     findWithLines: jest.fn().mockResolvedValue(row),
     findReturnParties: jest.fn().mockResolvedValue(row),
@@ -85,7 +123,7 @@ describe('direct return HTTP access', () => {
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
-      controllers: [ReturnController],
+      controllers: [ReturnController, OrderReturnsController],
       providers: [
         ReturnService,
         IdempotencyStore,
@@ -128,7 +166,11 @@ describe('direct return HTTP access', () => {
     jest.spyOn(store, 'claim').mockResolvedValue({
       kind: 'REPLAY',
       status: 200,
-      body: { ...receipt, privateNote: 'SENTINEL' },
+      body: {
+        ...receipt,
+        privateNote: 'SENTINEL',
+        lines: receipt.lines.map((line) => ({ ...line, unitPrice: 'SENTINEL' })),
+      },
     });
     app = moduleRef.createNestApplication();
     app.enableVersioning({ type: VersioningType.URI });
@@ -236,22 +278,202 @@ describe('direct return HTTP access', () => {
     expect(enqueue).not.toHaveBeenCalled();
   });
 
-  it.each([{ buyerOrganizationId: 'OTHER' }, { status: 'REJECTED' }, { orderId: 'OTHER' }])(
-    'withholds a mismatched decision %p',
-    async (change) => {
-      jest
-        .mocked(store.claim)
-        .mockResolvedValueOnce({ kind: 'REPLAY', status: 200, body: { ...receipt, ...change } });
-      const response = await request(app.getHttpServer())
-        .post(item + '/decisions')
-        .set('Authorization', 'Bearer ' + supplier)
-        .set('Idempotency-Key', key)
-        .send(decision)
-        .expect(500);
-      expect(response.text).not.toContain(receipt.reason);
-      expect(transaction).not.toHaveBeenCalled();
+  it.each([
+    { id: 'RET_OTHER', status: 'REJECTED', buyerOrganizationId: 'OTHER', privateNote: 'SENTINEL' },
+    { id: 'RET_OTHER' },
+    { buyerOrganizationId: 'OTHER' },
+    { supplierOrganizationId: 'OTHER' },
+    { status: 'REJECTED' },
+    { orderId: 'OTHER' },
+    { version: 3 },
+    { lines: [] },
+    { lines: [row.lines[0], row.lines[0]] },
+    { lines: row.lines.map((line) => ({ ...line, productId: 'OTHER' })) },
+    { reason: 'SENTINEL' },
+    { authorizedBy: 'OTHER' },
+    { requestedBy: 'OTHER' },
+    { authorizedAt: null },
+    { rejectedAt: receipt.authorizedAt },
+    { inspectionReportDocumentId: 'SENTINEL' },
+    { returnShipmentId: current.returnShipmentId },
+    { dispatchReservedAt: receipt.authorizedAt },
+  ])('withholds a mismatched decision %p', async (change) => {
+    jest
+      .mocked(store.claim)
+      .mockResolvedValueOnce({ kind: 'REPLAY', status: 200, body: { ...receipt, ...change } });
+    const response = await request(app.getHttpServer())
+      .post(item + '/decisions')
+      .set('Authorization', 'Bearer ' + supplier)
+      .set('Idempotency-Key', key)
+      .send(decision)
+      .expect(500);
+    expect(response.text).not.toContain(receipt.reason);
+    expect(response.text).not.toContain('SENTINEL');
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  function retry(path: string, role: string) {
+    return request(app.getHttpServer())
+      .post(path)
+      .set('Authorization', 'Bearer ' + role)
+      .set('Idempotency-Key', key);
+  }
+
+  function replay(body: object, status = 200): void {
+    jest.mocked(store.claim).mockResolvedValueOnce({ kind: 'REPLAY', status, body });
+  }
+
+  const createPath = '/v1/orders/' + row.orderId + '/returns';
+
+  it('replays the original request after dispatch only for the recorded creation key and parties', async () => {
+    replay(requested, 201);
+    await retry(createPath, buyer).send(creation).expect(201, requested);
+    expect(findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          ...order,
+          id,
+          orderId: row.orderId,
+          history: {
+            some: {
+              organizationId: row.organizationId,
+              returnRequestId: id,
+              actorId: 'USR_TEST',
+              toStatus: 'REQUESTED',
+              version: 1,
+              commandKeyHash: commandKeyHash('POST /v1/orders/:id/returns', row.orderId, key),
+            },
+          },
+        },
+      }),
+    );
+    expect(transaction).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { reason: 'different reason' },
+    { lines: creation.lines.slice(1) },
+    { lines: creation.lines.map((line) => ({ ...line, quantity: 3 })) },
+    {
+      lines: creation.lines.map((line) => ({ ...line, orderLineId: line.orderLineId + '_OTHER' })),
     },
-  );
+  ])('checks the actual creation submission %p', async (change) => {
+    replay(requested, 201);
+    const response = await retry(createPath, buyer)
+      .send({ ...creation, ...change })
+      .expect(500);
+    expect(response.text).not.toContain(receipt.reason);
+    expect(findUnique).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('withholds another request on the same order without matching command history', async () => {
+    replay({ ...requested, id: 'RET_OTHER' }, 201);
+    findUnique.mockResolvedValueOnce(null);
+    const response = await retry(createPath, buyer).send(creation).expect(500);
+    expect(response.text).not.toContain(receipt.reason);
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('checks order access again after claiming a creation receipt', async () => {
+    replay(requested, 201);
+    repo.findOrderParties.mockResolvedValueOnce(order).mockResolvedValueOnce(null);
+    await retry(createPath, buyer).send(creation).expect(404);
+    expect(findUnique).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('rejects wrong stored success codes before reading command history', async () => {
+    replay(requested, 200);
+    await retry(createPath, buyer).send(creation).expect(500);
+    replay(receipt, 201);
+    await retry(item + '/decisions', supplier)
+      .send(decision)
+      .expect(500);
+    expect(findUnique).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('replays rejection with the original decision stamps', async () => {
+    const rejected = {
+      ...requested,
+      status: 'REJECTED',
+      version: 2,
+      rejectedAt: receipt.authorizedAt,
+      rejectedBy: 'USR_TEST',
+    };
+    findUnique.mockResolvedValueOnce({
+      ...row,
+      ...rejected,
+      requestedAt: row.requestedAt,
+      rejectedAt: new Date(rejected.rejectedAt),
+    });
+    replay(rejected);
+    await retry(item + '/decisions', supplier)
+      .send({ decision: 'REJECT' })
+      .expect(200, rejected);
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('requires the cancellation predecessor the buyer actually submitted', async () => {
+    const cancelled = {
+      ...receipt,
+      status: 'CANCELLED',
+      version: 3,
+      cancelledFrom: 'AUTHORIZED',
+      cancelledAt: '2026-01-03T00:00:00.000Z',
+      cancelledBy: 'USR_TEST',
+    };
+    replay(cancelled);
+    await retry(item + '/cancellation', buyer)
+      .send(cancel)
+      .expect(500);
+    expect(findUnique).not.toHaveBeenCalled();
+    findUnique.mockResolvedValueOnce({
+      ...row,
+      ...cancelled,
+      requestedAt: row.requestedAt,
+      authorizedAt: current.authorizedAt,
+      cancelledAt: new Date(cancelled.cancelledAt),
+    });
+    replay(cancelled);
+    await retry(item + '/cancellation', buyer)
+      .send({ expectedStatus: 'AUTHORIZED' })
+      .expect(200, cancelled);
+    expect(goods.shipmentOf).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('verifies a recorded release independently of a later dispatch', async () => {
+    env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'test',
+      modules: ['parts', 'inventory', 'return-shipments'],
+    });
+    await retry(item + '/dispatch-reconciliation', buyer).expect(200, receipt);
+    expect(findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          releases: {
+            some: {
+              returnRequestId: id,
+              organizationId: row.organizationId,
+              releasedBy: 'USR_TEST',
+              commandKeyHash: commandKeyHash(
+                'POST /v1/returns/:id/dispatch-reconciliation',
+                id,
+                key,
+              ),
+            },
+          },
+        }),
+      }),
+    );
+    findUnique.mockResolvedValueOnce(null);
+    await retry(item + '/dispatch-reconciliation', buyer).expect(500);
+    expect(goods.withdraw).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+  });
 
   it('withholds a stored cancellation if the return no longer belongs to the buyer', async () => {
     repo.findReturnParties
