@@ -72,6 +72,29 @@ describe('idempotent stock commands', () => {
     expect((await owner.stockItem(stockItemId)).body.reservedQuantity).toBe(2);
   });
 
+  it('replays historical receipts and adjustments after later stock changes', async () => {
+    const a = org();
+    const { stockItemId, warehouseId, productId } = await seedStock(api, a, 5);
+    const owner = client(api, orgAdmin(a));
+    const receiveKey = key();
+    const adjustKey = key();
+    const receipt = await owner.receive(warehouseId, 3, productId, receiveKey);
+    expect(receipt.status).toBe(201);
+    expect((await owner.reserve([{ stockItemId, quantity: 2 }])).status).toBe(201);
+    const adjustment = await owner.adjust(stockItemId, -1, adjustKey);
+    expect(adjustment.status).toBe(201);
+    expect((await owner.adjust(stockItemId, 4)).status).toBe(201);
+
+    const receivedAgain = await owner.receive(warehouseId, 3, productId, receiveKey);
+    const adjustedAgain = await owner.adjust(stockItemId, -1, adjustKey);
+    expect(receivedAgain.status).toBe(201);
+    expect(receivedAgain.body).toEqual(receipt.body);
+    expect(adjustedAgain.status).toBe(201);
+    expect(adjustedAgain.body).toEqual(adjustment.body);
+    expect(await raw.stockMovement.count({ where: { organizationId: a, stockItemId } })).toBe(5);
+    await expectReconciled(raw, [a]);
+  });
+
   it.each(['issue', 'release'] as const)(
     'replays reserve and %s after the terminal transition with one movement each',
     async (kind) => {

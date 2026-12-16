@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
 import { InventoryAccess } from '../access/access';
@@ -19,6 +20,7 @@ import type {
   StockItemView,
   StockMovementView,
 } from './dto';
+import { stockChangeViewSchema } from './dto';
 import { stockFacts } from './facts';
 import { StockRepository } from './stock.repository';
 import { toStockItemView, toStockMovementView } from './views';
@@ -254,10 +256,86 @@ export class StockService {
     return pageOf(rows, query.limit, toStockMovementView);
   }
 
-  /** Whether the caller may still see this stock item (the replay of a command). */
-  async assertVisible(id: string): Promise<void> {
-    await this.get(id);
+  /** Resolve from the request alone. The retained JSON is never an object lookup authority. */
+  async verifyReplay(
+    dto: ReceiveStockDto | AdjustStockDto,
+    keyHash: string,
+    stored: unknown,
+  ): Promise<void> {
+    const { organizationId, userId } = this.access.assertOperator();
+    const receipt = 'warehouseId' in dto;
+    const target = receipt
+      ? { warehouseId: dto.warehouseId, productId: dto.productId }
+      : { id: dto.stockItemId };
+    const item = await this.stock.findCommandItem(organizationId, target);
+    if (
+      !item ||
+      item.organizationId !== organizationId ||
+      (receipt
+        ? item.warehouseId !== dto.warehouseId || item.productId !== dto.productId
+        : item.id !== dto.stockItemId)
+    ) {
+      throw invalidReplay();
+    }
+
+    const movement = await this.stock.findCommandMovement(organizationId, item.id, keyHash);
+    if (
+      !movement ||
+      movement.organizationId !== organizationId ||
+      movement.stockItemId !== item.id ||
+      movement.warehouseId !== item.warehouseId ||
+      movement.commandKeyHash !== keyHash ||
+      movement.createdBy !== userId ||
+      movement.type !== (receipt ? 'RECEIPT' : 'ADJUSTMENT') ||
+      movement.onHandDelta !== (receipt ? dto.quantity : dto.quantityDelta) ||
+      movement.sourceReference !== (dto.sourceReference ?? null) ||
+      movement.reservationId !== null ||
+      movement.reservedDelta !== 0 ||
+      movement.itemVersion < 1 ||
+      movement.itemVersion > item.version ||
+      movement.reservedAfter < 0 ||
+      movement.onHandAfter < movement.reservedAfter
+    ) {
+      throw invalidReplay();
+    }
+
+    // Only the latest version can use the current updatedAt. Rebuild an older
+    // version's GREATEST clamp from creation and the append-only ledger prefix.
+    let updatedAt = item.updatedAt;
+    if (movement.itemVersion < item.version) {
+      const latest = await this.stock.latestMovementTime(
+        organizationId,
+        item.id,
+        movement.itemVersion,
+      );
+      if (!latest || latest < movement.createdAt) throw invalidReplay();
+      updatedAt = latest < item.createdAt ? item.createdAt : latest;
+    } else if (
+      item.onHandQuantity !== movement.onHandAfter ||
+      item.reservedQuantity !== movement.reservedAfter ||
+      updatedAt < movement.createdAt
+    ) {
+      throw invalidReplay();
+    }
+    const expected: StockChangeView = {
+      stockItem: toStockItemView({
+        ...item,
+        onHandQuantity: movement.onHandAfter,
+        reservedQuantity: movement.reservedAfter,
+        availableQuantity: movement.onHandAfter - movement.reservedAfter,
+        version: movement.itemVersion,
+        updatedAt,
+      }),
+      movement: toStockMovementView(movement),
+    };
+    if (!stockChangeViewSchema.safeParse(stored).success || !isDeepStrictEqual(stored, expected)) {
+      throw invalidReplay();
+    }
   }
+}
+
+function invalidReplay(): RastaError {
+  return RastaError.internal('Stored stock response could not be verified');
 }
 
 /** The final refusal of an adjustment that would leave on hand below what is reserved. */

@@ -107,7 +107,7 @@ export class StockController {
       dto,
       201,
       (fence) => this.stock.receive(dto, { fence, keyHash }),
-      (stored) => this.stock.assertVisible(stored.stockItem.id),
+      (stored) => this.stock.verifyReplay(dto, keyHash, stored),
     );
     return result;
   }
@@ -145,7 +145,7 @@ export class StockController {
       dto,
       201,
       (fence) => this.stock.adjust(dto, { fence, keyHash }),
-      (stored) => this.stock.assertVisible(stored.stockItem.id),
+      (stored) => this.stock.verifyReplay(dto, keyHash, stored),
     );
     return result;
   }
