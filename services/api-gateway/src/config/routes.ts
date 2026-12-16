@@ -181,10 +181,11 @@ export const ROUTES: readonly RouteRule[] = [
   // RUN-005 (ADR-048): a return request is asked, authorized, rejected or cancelled once; a
   // retried POST must not file two, so the key is required here and again by the service.
   { prefix: 'returns', service: 'marketplace', requiresIdempotencyKey: true },
-  { prefix: 'demand-requests', service: 'procurement' },
-  { prefix: 'aggregations', service: 'procurement' },
+  // Mirror the procurement service's key requirement for unsafe methods (ADR-070).
+  { prefix: 'demand-requests', service: 'procurement', requiresIdempotencyKey: true },
+  { prefix: 'aggregations', service: 'procurement', requiresIdempotencyKey: true },
   { prefix: 'aggregation-settings', service: 'procurement', requiresIdempotencyKey: true },
-  { prefix: 'rfqs', service: 'procurement' },
+  { prefix: 'rfqs', service: 'procurement', requiresIdempotencyKey: true },
   { prefix: 'purchase-orders', service: 'procurement', requiresIdempotencyKey: true },
   { prefix: 'suppliers', service: 'supplier' },
   // Every unsafe method of inventory-service creates a warehouse, moves stock or creates,

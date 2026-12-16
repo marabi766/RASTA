@@ -134,15 +134,18 @@ describe('province profile at the last gateway check before forwarding', () => {
       ...context,
       roles: ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'SUPPLIER'],
     };
-    const call = (method: string, path: string) =>
-      runWithContext(actor, () =>
-        controller.handle(requestFor(method, path, { 'idempotency-key': KEY }), response()),
-      );
+    const call = (
+      method: string,
+      path: string,
+      headers: Record<string, string> = { 'idempotency-key': KEY },
+    ) =>
+      runWithContext(actor, () => controller.handle(requestFor(method, path, headers), response()));
     return { forward, call };
   }
 
   it.each([
     ['procurement', 'GET', '/v1/rfqs'],
+    ['procurement', 'GET', '/v1/rfqs/R1'],
     ['procurement', 'GET', '/v1/rfqs/R1/quotations/mine'],
     ['procurement', 'POST', '/v1/rfqs/R1/quotations/mine/withdraw'],
     ['procurement', 'POST', '/v1/aggregations/A1/rfq'],
@@ -164,7 +167,10 @@ describe('province profile at the last gateway check before forwarding', () => {
     ['procurement', 'GET', '/v1/assets/A1/insurance-policies'],
     ['procurement', 'POST', '/v1/assets/A1/insurance-policies'],
     ['parts', 'GET', '/v1/aggregations'],
+    ['parts', 'GET', '/v1/aggregations/A1'],
+    ['parts', 'GET', '/v1/demand-requests/D1'],
     ['parts', 'POST', '/v1/demand-requests'],
+    ['parts', 'POST', '/v1/demand-requests/D1/withdraw'],
     ['parts', 'POST', '/v1/aggregations/A1/rfq'],
   ] as const)(
     'with only %s, denies %s %s even with the same key',
@@ -201,17 +207,42 @@ describe('province profile at the last gateway check before forwarding', () => {
     expect(insurance.forward).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ['POST', '/v1/demand-requests'],
+    ['POST', '/v1/demand-requests/D1/withdraw'],
+    ['POST', '/v1/aggregations/A1/cancel'],
+    ['POST', '/v1/aggregations/A1/rfq'],
+    ['POST', '/v1/rfqs/R1/close'],
+    ['POST', '/v1/rfqs/R1/cancel'],
+    ['PUT', '/v1/rfqs/R1/quotations/mine'],
+    ['POST', '/v1/rfqs/R1/quotations/mine/withdraw'],
+  ] as const)('requires a key for %s %s', async (method, path) => {
+    const { call, forward } = harness(['procurement', 'rfq']);
+    const invalidHeaders: Record<string, string>[] = [{}, { 'idempotency-key': '   ' }];
+    for (const headers of invalidHeaders) {
+      await expect(call(method, path, headers)).rejects.toMatchObject({
+        code: 'VALIDATION_FAILED',
+      });
+    }
+    expect(forward).not.toHaveBeenCalled();
+    await call(method, path);
+    expect(forward).toHaveBeenCalledTimes(1);
+  });
+
   it('lets each selection through independently of the others', async () => {
     const parts = harness(['parts']);
     await parts.call('POST', '/v1/orders');
     expect(parts.forward).toHaveBeenCalledTimes(1);
     const grouped = harness(['procurement']);
+    await grouped.call('GET', '/v1/demand-requests/D1', {});
+    await grouped.call('GET', '/v1/aggregations/A1', {});
     await grouped.call('POST', '/v1/demand-requests');
     await grouped.call('POST', '/v1/aggregations/A1/cancel');
-    expect(grouped.forward).toHaveBeenCalledTimes(2);
+    await grouped.call('POST', '/v1/demand-requests/D1/withdraw');
+    expect(grouped.forward).toHaveBeenCalledTimes(5);
     const confidential = harness(['procurement', 'rfq']);
     await confidential.call('POST', '/v1/aggregations/A1/rfq');
-    await confidential.call('GET', '/v1/rfqs/R1');
+    await confidential.call('GET', '/v1/rfqs/R1', {});
     await expect(confidential.call('POST', '/v1/orders')).rejects.toMatchObject({
       code: 'FORBIDDEN',
     });
