@@ -5,10 +5,12 @@ import { SealingError, type SealedEnvelope } from '@rasta/sealing';
 import { MAX_INVITEES_LIMIT } from '../config/env';
 import type { Quotation, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { criteriaDigest, MAX_CRITERIA } from '../rfq/dto';
 import type { RfqKeyProvider } from '../rfq/key-provider';
 import { openingFact, openingFactScope, openingFactSelect } from '../rfq/opening-evidence';
 import type { RfqChain } from '../rfq/rfq-evidence.client';
 import { deadlinePassed } from '../rfq/rfq.state-machine';
+import { toCriterionView } from '../rfq/views';
 import { confirmsWithdrawal, withdrawalScope } from './withdrawal-evidence';
 import { QUOTATION_SEALING } from './sealing';
 
@@ -34,6 +36,7 @@ export async function openingRows(tx: ExtendedPrismaClient, rfq: Rfq): Promise<Q
 export async function lockOpeningRows(tx: ExtendedPrismaClient, rfq: Rfq): Promise<void> {
   await tx.$queryRaw`SELECT id FROM quotation WHERE organization_id=${rfq.organizationId} AND rfq_id=${rfq.id} ORDER BY id FOR UPDATE`;
   await tx.$queryRaw`SELECT seq FROM quotation_receipt WHERE organization_id=${rfq.organizationId} AND rfq_id=${rfq.id} ORDER BY seq FOR SHARE`;
+  await tx.$queryRaw`SELECT position FROM rfq_criterion WHERE organization_id=${rfq.organizationId} AND rfq_id=${rfq.id} ORDER BY position FOR SHARE`;
   const { endpoint } = withdrawalScope(rfq.organizationId, rfq.id);
   await tx.$queryRaw`SELECT key FROM idempotency_key WHERE organization_id=${rfq.organizationId} AND endpoint=${endpoint} ORDER BY key FOR SHARE`;
 }
@@ -121,6 +124,30 @@ async function assertWithdrawals(
   }
 }
 
+/** Rebuild the issue-order digest on every read, including locked snapshots and replays. */
+async function verifiedCriteriaDigest(db: ExtendedPrismaClient, rfq: Rfq): Promise<string> {
+  const criteria = await db.rfqCriterion.findMany({
+    where: { organizationId: rfq.organizationId, rfqId: rfq.id },
+    orderBy: { position: 'asc' },
+    take: MAX_CRITERIA + 1,
+  });
+  if (
+    criteria.length === 0 ||
+    criteria.length > MAX_CRITERIA ||
+    criteria.length !== rfq.criteriaCount ||
+    criteria.some(
+      (row, index) =>
+        row.organizationId !== rfq.organizationId ||
+        row.rfqId !== rfq.id ||
+        row.position !== index + 1,
+    )
+  )
+    integrityFailure();
+  const digest = criteriaDigest(criteria.map(toCriterionView));
+  if (digest !== rfq.criteriaDigest) integrityFailure();
+  return digest;
+}
+
 /** Bind even withdrawn quotations and the wrapped key to the proposal without releasing either. */
 export async function openingSnapshot(
   db: ExtendedPrismaClient,
@@ -130,6 +157,7 @@ export async function openingSnapshot(
   keys: RfqKeyProvider,
 ): Promise<string> {
   if (!rfq.closedAt || !(rfq.quotationClosingAt <= rfq.closedAt)) integrityFailure();
+  const digest = await verifiedCriteriaDigest(db, rfq);
   const first = new Map<string, string>();
   const latest = new Map<string, RfqChain['links'][number]>();
   for (const link of audit.links) {
@@ -183,7 +211,7 @@ export async function openingSnapshot(
         rfq.keyId,
         rfq.kekId,
         rfq.totalQuantity,
-        rfq.criteriaDigest,
+        digest,
         rfq.quotationClosingAt,
         rfq.publicKeyPem,
         rfq.wrapNonce,

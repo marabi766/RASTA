@@ -10,6 +10,7 @@ import type { IdempotencyKey } from '../generated/prisma';
 import { recordWithdrawal, withdrawalScope } from '../quotation/withdrawal-evidence';
 import { QUOTATION_SEALING } from '../quotation/sealing';
 import { idempotentRequest, type ClaimFence, type IdempotentRequest } from '../shared/idempotency';
+import { criteriaDigest, MAX_CRITERIA, type Criterion } from './dto';
 import { EnvKekProvider } from './key-provider';
 import { openingProposalSchema, type OpeningResult, type OpeningProposal } from './opening.dto';
 import { RfqOpeningService } from './opening.service';
@@ -18,6 +19,10 @@ import { RfqRepository } from './rfq.repository';
 const id = 'RFQ_' + '1'.repeat(26);
 const organizationId = 'ORG_' + '2'.repeat(26);
 const supplier = 'ORG_' + '3'.repeat(26);
+const issued: Criterion[] = [
+  { code: 'QUALITY', label: 'کیفیت', weightBp: 6000, scoringMethod: 'MANUAL_SCORE', maxScore: 100 },
+  { code: 'DELIVERY', label: 'تحویل', weightBp: 4000, scoringMethod: 'PASS_FAIL', maxScore: 1 },
+];
 const quotationId = 'QOT_' + '4'.repeat(26);
 const keyId = 'RFK_1';
 const roles = ['ORGANIZATION_ADMIN'];
@@ -78,9 +83,18 @@ function fixture(forge = false) {
   const wrapped = keys.wrap(pair.privateKeyDer, { rfqId: id, keyId });
   const unwrap = jest.spyOn(keys, 'unwrap');
   const sign = jest.spyOn(keys, 'requestDigest');
+  const criteria = issued.map((criterion, index) => ({
+    ...criterion,
+    organizationId,
+    rfqId: id,
+    position: index + 1,
+  }));
+  const readCriteria = jest.fn().mockResolvedValue(criteria);
   const rfq = {
     id,
     organizationId,
+    criteriaCount: issued.length,
+    criteriaDigest: criteriaDigest(issued),
     status: 'CLOSED',
     closedAt,
     issuedAt: receivedAt,
@@ -192,6 +206,7 @@ function fixture(forge = false) {
       ),
     },
     $queryRaw: jest.fn(),
+    rfqCriterion: { findMany: jest.fn().mockResolvedValue(criteria) },
     quotation: { findMany: jest.fn().mockResolvedValue([row]) },
     quotationReceipt: { findMany: jest.fn().mockResolvedValue(local) },
   };
@@ -206,7 +221,7 @@ function fixture(forge = false) {
       }),
     );
   const prisma = {
-    client: tx,
+    client: { ...tx, rfqCriterion: { findMany: readCriteria } },
     transaction: async (work: (t: typeof tx) => Promise<unknown>) => work(tx),
   };
   const repository = Object.assign(
@@ -320,6 +335,8 @@ function fixture(forge = false) {
     sign,
     keys,
     fetchChain,
+    criteria,
+    readCriteria,
     read,
     now,
     unwrap,
@@ -373,6 +390,76 @@ async function expectRefusal(
 }
 
 describe('RFQ opening', () => {
+  describe.each(['missing', 'altered'])('%s criteria', (change) => {
+    function corrupt(f: ReturnType<typeof fixture>): void {
+      if (change === 'missing') f.criteria.length = 0;
+      else f.criteria[0]!.label = 'تغییر یافته';
+    }
+
+    it('refuses the proposal before signing or locking', async () => {
+      const f = fixture();
+      corrupt(f);
+      await expectRefusal(f);
+      expect(f.sign).not.toHaveBeenCalled();
+      expect(f.lockRfq).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('rechecks the locked rows on confirm=%s', async (confirm) => {
+      const f = fixture();
+      const proposal = confirm ? await f.propose() : undefined;
+      f.lockRfq.mockImplementationOnce(() => {
+        corrupt(f);
+        return f.rfq;
+      });
+      await expectRefusal(f, proposal);
+      if (!confirm) expect(f.sign).not.toHaveBeenCalled();
+    });
+
+    it('rejects both replays without repeating opening or replacing claims', async () => {
+      const f = fixture();
+      const proposal = await f.propose();
+      await f.call(second, proposal);
+      const saved = new Map(f.saved);
+      const targets = new Map(f.targets);
+      corrupt(f);
+      await expect(f.propose()).rejects.toMatchObject({ status: 422 });
+      await expect(f.call(second, proposal)).rejects.toMatchObject({ status: 422 });
+      expect(f.unwrap).toHaveBeenCalledTimes(1);
+      expect(f.moveRfq).toHaveBeenCalledTimes(1);
+      expect(f.saved).toEqual(saved);
+      expect(f.targets).toEqual(targets);
+      expect(f.events.map((event) => event.payload.payload.outcome)).toEqual([
+        'PROPOSED',
+        'OPENED',
+        'DENIED',
+        'DENIED',
+      ]);
+    });
+  });
+
+  it.each([{ organizationId: supplier }, { rfqId: 'RFQ_OTHER' }, { position: 3 }])(
+    'refuses criteria with inconsistent scope or position %o',
+    async (patch) => {
+      const f = fixture();
+      Object.assign(f.criteria[1]!, patch);
+      await expectRefusal(f);
+    },
+  );
+
+  it('refuses criteria inconsistent with the issued count', async () => {
+    const f = fixture();
+    f.rfq.criteriaCount++;
+    await expectRefusal(f);
+  });
+
+  it('refuses reordered criteria even with consecutive positions and the issued count', async () => {
+    const f = fixture();
+    f.criteria.reverse().forEach((row, index) => {
+      row.position = index + 1;
+    });
+    await expectRefusal(f);
+  });
+
   it.each(['issuedAt', 'quotationClosingAt', 'closedAt', 'submittedAt', 'updatedAt'] as const)(
     'refuses impossible %s before signing or unwrapping',
     async (field) => {
@@ -1067,6 +1154,15 @@ describe('RFQ opening', () => {
     expect(f.tx.quotation.findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { organizationId, rfqId: id } }),
     );
+    const criteriaQuery = {
+      where: { organizationId, rfqId: id },
+      orderBy: { position: 'asc' },
+      take: MAX_CRITERIA + 1,
+    };
+    expect(f.readCriteria).toHaveBeenCalledTimes(4);
+    expect(f.readCriteria).toHaveBeenCalledWith(criteriaQuery);
+    expect(f.tx.rfqCriterion.findMany).toHaveBeenCalledTimes(2);
+    expect(f.tx.rfqCriterion.findMany).toHaveBeenCalledWith(criteriaQuery);
     const visible = JSON.stringify([
       proposal,
       result,
@@ -1089,7 +1185,14 @@ describe('RFQ opening', () => {
     await expect(f.call(first, undefined, { organizationId: supplier })).rejects.toMatchObject({
       status: 404,
     });
-    for (const fn of [f.accessKey, f.fetchChain, f.read, f.enqueue, f.tx.quotation.findMany])
+    for (const fn of [
+      f.accessKey,
+      f.fetchChain,
+      f.read,
+      f.enqueue,
+      f.tx.quotation.findMany,
+      f.readCriteria,
+    ])
       expect(fn).not.toHaveBeenCalled();
   });
   it.each([
