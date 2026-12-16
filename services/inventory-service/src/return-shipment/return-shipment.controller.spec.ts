@@ -30,6 +30,7 @@ function fixture(raw: string | undefined) {
     dispatch: jest.fn().mockResolvedValue(shipment),
     assertDestination: jest.fn(),
     assertCanMove: jest.fn(),
+    assertReplay: jest.fn(),
   };
   const fence = { shipmentOf: jest.fn(), withdraw: jest.fn() };
   const execute = jest.fn();
@@ -108,11 +109,15 @@ describe('return shipment deployment selection', () => {
     await expect(controller.list(query)).resolves.toEqual({ items: [shipment] });
     await expect(controller.create(dispatch, headers)).resolves.toEqual(shipment);
     await expect(controller.create(dispatch, headers)).resolves.toEqual(shipment);
-    shipments.assertCanMove.mockRejectedValueOnce(
+    shipments.assertReplay.mockRejectedValueOnce(
       RastaError.notFound('ReturnShipment', shipment.id),
     );
     await expect(controller.create(dispatch, headers)).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    expect(shipments.assertCanMove).toHaveBeenCalledWith(shipment.id);
+    expect(shipments.assertReplay).toHaveBeenCalledWith(
+      { status: 'IN_TRANSIT', dto: dispatch },
+      expect.any(String),
+      shipment,
+    );
     expect(shipments.dispatch).toHaveBeenCalledTimes(1);
     await internal.shipmentOf(dispatch.returnRequestId);
     await internal.withdraw(dispatch.returnRequestId, withdrawal);

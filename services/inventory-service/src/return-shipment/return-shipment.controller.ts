@@ -150,10 +150,7 @@ export class ReturnShipmentController {
       dto,
       201,
       (fence) => this.shipments.dispatch(dto, { fence, keyHash }),
-      async (stored) => {
-        await this.shipments.assertDestination(dto.destinationWarehouseId);
-        await this.shipments.assertCanMove(stored.id);
-      },
+      (stored) => this.shipments.assertReplay({ status: 'IN_TRANSIT', dto }, keyHash, stored),
     );
     return result;
   }
@@ -189,7 +186,7 @@ export class ReturnShipmentController {
       { id, ...dto },
       200,
       (fence) => this.shipments.receive(id, dto, { fence, keyHash }),
-      (stored) => this.shipments.assertCanMove(stored.id),
+      (stored) => this.shipments.assertReplay({ status: 'RECEIVED', id, dto }, keyHash, stored),
     );
     return result;
   }
@@ -226,7 +223,7 @@ export class ReturnShipmentController {
       { id, ...dto },
       200,
       (fence) => this.shipments.inspect(id, dto, { fence, keyHash }),
-      (stored) => this.shipments.assertCanMove(stored.id),
+      (stored) => this.shipments.assertReplay({ status: 'INSPECTED', id, dto }, keyHash, stored),
     );
     return result;
   }
@@ -271,7 +268,7 @@ export class ReturnShipmentController {
       { id, ...dto },
       200,
       (fence) => this.shipments.resolve(id, dto, { fence, keyHash }),
-      (stored) => this.shipments.assertCanMove(stored.id),
+      (stored) => this.shipments.assertReplay({ status: 'RESOLVED', id, dto }, keyHash, stored),
     );
     return result;
   }
