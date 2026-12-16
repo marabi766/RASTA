@@ -290,3 +290,61 @@ export async function fetchBuyerQuotations(
     'MALFORMED',
   );
 }
+
+// ADR-070. The matrix is a separate audited read. It never needs the
+// quotation contents, supplier identities or individual evaluator decisions.
+const evaluationSchema = z.strictObject({
+  rfqId: rfqIdSchema,
+  ready: z.boolean(),
+  readinessBlockedBy: z
+    .enum(['PENDING_QUALIFICATION', 'NO_QUALIFIED_QUOTATIONS', 'INCOMPLETE_SCORING'])
+    .nullable(),
+  rows: z.array(
+    z.strictObject({
+      quotationId: seedIdSchema(ID_PREFIXES.quotation),
+      totalScaled: z.string().regex(/^(0|[1-9][0-9]*)$/),
+      rank: z.number().int().positive(),
+      tied: z.boolean(),
+    }),
+  ),
+});
+export type BuyerEvaluation = z.infer<typeof evaluationSchema>;
+
+function consistentEvaluation({ ready, readinessBlockedBy, rows }: BuyerEvaluation): boolean {
+  if (ready !== (readinessBlockedBy === null) || (ready && !rows.length)) return false;
+  if (readinessBlockedBy === 'NO_QUALIFIED_QUOTATIONS' && rows.length) return false;
+  if (new Set(rows.map((row) => row.quotationId)).size !== rows.length) return false;
+  // Validate the service's competition ranks (1, 1, 3) without sorting or breaking ties.
+  return rows.every(({ totalScaled, rank, tied }, index) => {
+    const previous = rows[index - 1];
+    if (previous && BigInt(previous.totalScaled) < BigInt(totalScaled)) return false;
+    const sameAsPrevious = previous?.totalScaled === totalScaled;
+    return (
+      rank === (sameAsPrevious ? previous.rank : index + 1) &&
+      tied === (sameAsPrevious || rows[index + 1]?.totalScaled === totalScaled)
+    );
+  });
+}
+
+export function canRequestEvaluation(session: WebSession, rfq: RfqDetail): boolean {
+  return (
+    rfq.status === 'EVALUATING' &&
+    rfqIdSchema.safeParse(rfq.id).success &&
+    canRequestReview(session, rfq)
+  );
+}
+
+export async function fetchBuyerEvaluation(
+  session: WebSession,
+  rfq: RfqDetail,
+): Promise<ReadResult<BuyerEvaluation>> {
+  if (!canRequestEvaluation(session, rfq)) return { kind: 'FORBIDDEN' };
+  return read(
+    session,
+    `/v1/rfqs/${encodeURIComponent(rfq.id)}/evaluation`,
+    evaluationSchema,
+    'BUYER',
+    (data) => data.rfqId === rfq.id && consistentEvaluation(data),
+    'MALFORMED',
+  );
+}

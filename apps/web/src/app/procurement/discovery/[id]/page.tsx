@@ -26,7 +26,15 @@ import { formatScaledDecimal, formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { mintRfqCancelOptions, type RfqCancelOptions } from '@/server/rfq-cancel';
 import { mintRfqClose, type RfqCloseFields } from '@/server/rfq-close';
-import { canRequestReview, fetchBuyerQuotations, fetchRfq, type RfqDetail } from '@/server/rfqs';
+import {
+  canRequestEvaluation,
+  canRequestReview,
+  fetchBuyerEvaluation,
+  fetchBuyerQuotations,
+  fetchRfq,
+  type BuyerEvaluation,
+  type RfqDetail,
+} from '@/server/rfqs';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import { actingScope, actingOrganizationId } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -117,7 +125,7 @@ export default async function RfqPage(props: {
                 title="بررسی پیشنهادهای دریافتی"
                 description="هر بار مشاهده ثبت می‌شود. تا پیش از گشایش فقط تعداد و زمان دریافت پیشنهادهای فعال نمایش داده می‌شود."
               >
-                {query.review === '1' ? (
+                {query.review === '1' && query.evaluation === undefined ? (
                   <BuyerQuotations
                     session={session}
                     rfq={result.data}
@@ -137,10 +145,95 @@ export default async function RfqPage(props: {
                 )}
               </Section>
             )}
+            {side === 'BUYER' && canRequestEvaluation(session, result.data) && (
+              <Section
+                headingId="rfq-evaluation"
+                title="ارزیابی پیشنهادها"
+                description="هر بار مشاهده برای ارزیاب مجاز ثبت می‌شود. رتبه‌ها موقت‌اند و به معنی انتخاب برنده یا صدور سفارش خرید نیستند."
+              >
+                {query.side === 'BUYER' &&
+                query.evaluation === '1' &&
+                query.review === undefined ? (
+                  <Evaluation result={await fetchBuyerEvaluation(session, result.data)} />
+                ) : (
+                  <ButtonLink
+                    href={
+                      pageHref(session, `/procurement/discovery/${encodeURIComponent(id)}`, {
+                        side: 'BUYER',
+                        evaluation: '1',
+                      }) + '#rfq-evaluation'
+                    }
+                  >
+                    مشاهده ارزیابی
+                  </ButtonLink>
+                )}
+              </Section>
+            )}
           </>
         )}
       </div>
     </AppShell>
+  );
+}
+
+// Scores in hundredths, weighted in basis points.
+const WEIGHTED_TOTAL_SCALE = 6;
+const evaluationBlockers = {
+  PENDING_QUALIFICATION: 'بررسی صلاحیت برخی پیشنهادها هنوز تمام نشده است.',
+  NO_QUALIFIED_QUOTATIONS: 'هیچ پیشنهادی تأیید صلاحیت نشده است.',
+  INCOMPLETE_SCORING: 'امتیازدهی به برخی پیشنهادهای واجد شرایط کامل نیست.',
+} satisfies Record<NonNullable<BuyerEvaluation['readinessBlockedBy']>, string>;
+
+function Evaluation({
+  result,
+}: {
+  result: Awaited<ReturnType<typeof fetchBuyerEvaluation>>;
+}): React.JSX.Element {
+  if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
+    return (
+      <ProcurementReadError
+        description="مشاهده ارزیابی ممکن نشد. صفحه را تازه کنید."
+        correlationId={result.correlationId}
+      />
+    );
+  if (result.kind !== 'OK')
+    return <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert>;
+  const { readinessBlockedBy, rows } = result.data;
+  return (
+    <div className="flex flex-col gap-3">
+      {readinessBlockedBy ? (
+        <Alert tone="warning">{evaluationBlockers[readinessBlockedBy]}</Alert>
+      ) : (
+        <p>ارزیابی برای بررسی نهایی آماده است.</p>
+      )}
+      {rows.length ? (
+        <>
+          <p>فقط پیشنهادهای واجد شرایط با امتیازدهی کامل نمایش داده می‌شوند.</p>
+          <ul className="flex flex-col gap-3">
+            {rows.map((row) => (
+              <li key={row.quotationId}>
+                <dl className="grid gap-3 sm:grid-cols-3">
+                  <Fact label="شناسه پیشنهاد">
+                    <Identifier>{row.quotationId}</Identifier>
+                  </Fact>
+                  <Fact label="امتیاز وزنی کل">
+                    <bdi dir="ltr">
+                      {formatScaledDecimal(row.totalScaled, WEIGHTED_TOTAL_SCALE)}
+                    </bdi>
+                  </Fact>
+                  <Fact label="رتبه موقت">
+                    {formatCount(row.rank)}
+                    {row.tied && ' (مشترک)'}
+                  </Fact>
+                </dl>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p>هنوز امتیاز کاملی برای نمایش وجود ندارد.</p>
+      )}
+    </div>
   );
 }
 

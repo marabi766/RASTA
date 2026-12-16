@@ -13,7 +13,7 @@ import {
   canCancelAggregation,
   provinceDiscoveryEnabled,
 } from './rfq-discovery-policy';
-import { fetchRfq, fetchRfqs } from './rfqs';
+import { fetchBuyerEvaluation, fetchRfq, fetchRfqs, rfqDetailSchema } from './rfqs';
 import type { WebSession } from './session';
 import { sessionRoles, UnresolvedSessionOrganization } from './session-organization';
 
@@ -164,10 +164,36 @@ describe('server grant snapshot', () => {
   });
 });
 
+const opened = {
+  ...rfqDetailSchema.parse({
+    ...rfq,
+    closedAt: rfq.quotationClosingAt,
+    version: 3,
+    status: 'EVALUATING',
+  }),
+  buyerFields: false,
+};
+it('rechecks the acting tenant and conflicts before a direct evaluation read', async () => {
+  const gateway = reply(rfq);
+  const switched = {
+    ...session,
+    organizationId: 'ORG-B',
+    accessToken: actingAccessToken('ORG-B', ['ORGANIZATION_ADMIN']),
+  };
+  expect((await fetchBuyerEvaluation(switched, opened)).kind).toBe('FORBIDDEN');
+  for (const role of ['SUPPLIER', 'UNION_ADMIN', 'AUDITOR', 'SYSTEM_ADMIN']) {
+    const accessToken = actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', role]);
+    expect((await fetchBuyerEvaluation({ ...session, accessToken }, opened)).kind).toBe(
+      'FORBIDDEN',
+    );
+  }
+  expect(gateway).not.toHaveBeenCalled();
+});
 it('refuses direct RFQ reads before the gateway when disabled', async () => {
   delete process.env.RASTA_PROVINCE_PROFILE;
   const gateway = reply(rfq);
   expect(await fetchRfq(session, rfq.id)).toEqual({ kind: 'FORBIDDEN' });
+  expect(await fetchBuyerEvaluation(session, opened)).toEqual({ kind: 'FORBIDDEN' });
   expect(await fetchRfqs(session, 'BUYER')).toEqual({ kind: 'FORBIDDEN' });
   expect(await fetchRfqs(session, 'SUPPLIER')).toEqual({ kind: 'FORBIDDEN' });
   expect(gateway).not.toHaveBeenCalled();

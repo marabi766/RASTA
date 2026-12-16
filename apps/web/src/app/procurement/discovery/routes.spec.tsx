@@ -1492,6 +1492,137 @@ describe('organization aggregation settings', () => {
   });
 });
 
+describe('provisional buyer evaluation', () => {
+  const evaluator = member('ORG-A', 'ORGANIZATION_ADMIN');
+  const opened = { ...rfq, closedAt: rfq.quotationClosingAt, version: 3, status: 'EVALUATING' };
+  const first = { quotationId: 'QOT-1', totalScaled: '9007199254740993', rank: 1, tied: true };
+  const second = { ...first, quotationId: 'QOT-2' };
+  const third = { quotationId: 'QOT-3', totalScaled: '0', rank: 3, tied: false };
+  const matrix = {
+    rfqId: rfq.id,
+    ready: true,
+    readinessBlockedBy: null,
+    rows: [first, second, third],
+  };
+  const query = (): Query => ({ ctx: pageContext(evaluator), side: 'BUYER', evaluation: '1' });
+  beforeEach(() => {
+    session.mockResolvedValue(evaluator);
+  });
+
+  it('only reads the audited matrix on demand and preserves exact scores and shared ranks', async () => {
+    answer(opened);
+    const link = await detail();
+    expect(link).toContain('evaluation=1');
+    expect(link).toContain('#rfq-evaluation');
+    expect(gateway).toHaveBeenCalledTimes(1);
+    answer(opened);
+    answer(matrix);
+    const html = await detail(query());
+    expect(gateway).toHaveBeenCalledTimes(3);
+    const [url, init] = gateway.mock.calls[2]!;
+    expect(String(url)).toBe('http://gateway.test:3000/v1/rfqs/RFQ-1/evaluation');
+    expect(init).toMatchObject({
+      method: 'GET',
+      cache: 'no-store',
+      redirect: 'manual',
+      body: undefined,
+    });
+    const headers = new Headers(init.headers);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+    expect(headers.get('authorization')).toBe(`Bearer ${evaluator.accessToken}`);
+    expect(headers.has('idempotency-key')).toBe(false);
+    expect(html).toContain('ارزیابی برای بررسی نهایی آماده است');
+    expect(html.match(/۹۰۰۷۱۹۹۲۵۴٫۷۴۰۹۹۳/g)).toHaveLength(2);
+    expect(html.match(/۱ \(مشترک\)/g)).toHaveLength(2);
+    expect(html).toMatch(/QOT-1.*QOT-2.*QOT-3.*>۰<.*رتبه موقت.*>۳</);
+    expect(html).not.toMatch(/sealed-marker|قیمت واحد|\/award|\/purchase-orders/);
+  });
+
+  it.each([
+    ['PENDING_QUALIFICATION', 'بررسی صلاحیت برخی پیشنهادها', matrix.rows],
+    ['INCOMPLETE_SCORING', 'امتیازدهی به برخی پیشنهادهای واجد شرایط', matrix.rows],
+    ['NO_QUALIFIED_QUOTATIONS', 'هیچ پیشنهادی تأیید صلاحیت نشده', []],
+  ] as const)('explains %s without discarding completed scores', async (blocker, message, rows) => {
+    answer(opened);
+    answer({ ...matrix, ready: false, readinessBlockedBy: blocker, rows });
+    const html = await detail(query());
+    expect(html).toContain(message);
+    expect(html).toContain(rows.length ? 'QOT-1' : 'هنوز امتیاز کاملی');
+    expect(html).not.toContain('برای بررسی نهایی آماده است');
+  });
+
+  it.each([
+    { rfqId: 'RFQ-2' },
+    { organizationId: 'ORG-B' },
+    { ready: false },
+    { readinessBlockedBy: 'PENDING_QUALIFICATION' },
+    { ready: false, readinessBlockedBy: 'NO_QUALIFIED_QUOTATIONS' },
+    { rows: [] },
+    { rows: [first, first] },
+    { rows: [first, { ...second, tied: false }] },
+    { rows: [first, second, { ...third, rank: 2 }] },
+    { rows: [first, second, { ...third, totalScaled: '9007199254740994' }] },
+    { rows: [first, second, { ...third, totalScaled: '0.1' }] },
+    { rows: [first, second, { ...third, unitPriceMinor: 'private-price' }] },
+  ])('rejects the entire inconsistent or overexposed matrix %#', async (change) => {
+    answer(opened);
+    answer({ ...matrix, ...change });
+    const html = await detail(query());
+    expect(html).toContain('مشاهده ارزیابی ممکن نشد');
+    expect(html).not.toMatch(/QOT-|private-price|ORG-B|برای بررسی نهایی آماده است/);
+  });
+
+  it.each([403, 404, 409, 422, 503])('respects evaluator denial or failure %i', async (status) => {
+    answer(opened);
+    answer({ ...matrix, reason: 'private-conflict' }, status);
+    const html = await detail(query());
+    expect(html).toMatch(/دسترسی به ارزیابی این استعلام|مشاهده ارزیابی ممکن نشد/);
+    expect(html).not.toMatch(/QOT-|private-conflict|برای بررسی نهایی آماده است/);
+    expect(gateway).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    rfq,
+    { ...opened, version: 2, status: 'CLOSED' },
+    { ...opened, version: 4, status: 'EVALUATED' },
+    { ...opened, version: 5, status: 'AWARDED' },
+    { ...opened, organizationId: 'ORG-B' },
+  ])('skips foreign or ineligible RFQ %#', async (row) => {
+    answer(row);
+    expect(await detail(query())).not.toContain('rfq-evaluation');
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+  it('drops the previous organization’s request after switching tenants', async () => {
+    session.mockResolvedValue(member('ORG-B', 'ORGANIZATION_ADMIN'));
+    answer({ ...opened, organizationId: 'ORG-B' });
+    expect(await detail(query())).toContain('مشاهده ارزیابی');
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(new Headers(gateway.mock.calls[0]![1].headers).get('x-organization-id')).toBe('ORG-B');
+  });
+  it.each([{ ctx: undefined }, { side: undefined }, { evaluation: ['1', '1'] }, { review: '1' }])(
+    'does not disclose either projection for ambiguous intent %#',
+    async (change) => {
+      answer(opened);
+      await detail({ ...query(), ...change });
+      expect(gateway).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('blocks disabled RFQ before discovery', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    await expect(detail(query())).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+  });
+  it.each([
+    member('ORG-A', 'ORGANIZATION_ADMIN', 'SUPPLIER'),
+    member('ORG-A', 'ORGANIZATION_ADMIN', 'AUDITOR'),
+    platformMember('ORGANIZATION_ADMIN'),
+  ])('rejects conflicted roles before discovery %#', async (actor) => {
+    session.mockResolvedValue(actor);
+    await expect(detail(query())).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+  });
+});
+
 describe('buyer quotation review', () => {
   const receivedAt = '2026-12-17T08:00:00.000Z';
   const openedRfq = { ...rfq, closedAt: rfq.quotationClosingAt, version: 3, status: 'EVALUATING' };
