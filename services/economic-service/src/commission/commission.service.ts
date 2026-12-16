@@ -367,17 +367,19 @@ export class CommissionService {
    * (`ex_commission_rule_*_no_overlap`), and two concurrent creates cannot
    * both pass; the loser is a 409.
    */
-  async createRule(dto: CreateCommissionRuleDto) {
+  async createRule(dto: CreateCommissionRuleDto): Promise<CommissionRuleRow> {
+    const scope = {
+      organizationId: dto.organizationId ?? null,
+      businessLine: dto.businessLine,
+      transactionType: dto.transactionType ?? null,
+    };
+    this.assertRuleEnabled(scope);
     const actor = getContext().userId ?? SERVICE_NAME;
     const id = `CMR_${ulid()}`;
 
     return this.prisma
       .transaction(async (tx) => {
-        const now = await lockScopeForChange(tx, {
-          organizationId: dto.organizationId ?? null,
-          businessLine: dto.businessLine,
-          transactionType: dto.transactionType ?? null,
-        });
+        const now = await lockScopeForChange(tx, scope);
         const validFrom = dto.validFrom ? new Date(dto.validFrom) : now;
         const validTo = dto.validTo ? new Date(dto.validTo) : null;
 
@@ -392,9 +394,7 @@ export class CommissionService {
 
         const data: Prisma.CommissionRuleUncheckedCreateInput = {
           id,
-          organizationId: dto.organizationId ?? null,
-          businessLine: dto.businessLine,
-          transactionType: dto.transactionType ?? null,
+          ...scope,
           rateBasisPoints: dto.rateBasisPoints,
           minAmountMinor: dto.minAmountMinor
             ? parseMinor(dto.minAmountMinor, 'minAmountMinor')
@@ -450,7 +450,7 @@ export class CommissionService {
    * change was actually applied to; and under the scope lock, so no pricing
    * reads the scope between this change and its commit (R2).
    */
-  async updateRule(id: string, dto: UpdateCommissionRuleDto) {
+  async updateRule(id: string, dto: UpdateCommissionRuleDto): Promise<CommissionRuleRow> {
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma
@@ -467,6 +467,7 @@ export class CommissionService {
               FROM commission_rule WHERE id = ${id} FOR NO KEY UPDATE`,
         );
         if (!locked) throw RastaError.notFound('CommissionRule', id);
+        this.assertRuleEnabled(locked);
         // After every wait: the instant this change is decided at (R1).
         const now = await lockScopeForChange(tx, locked);
 
@@ -520,6 +521,31 @@ export class CommissionService {
     });
   }
 
+  private enabledRuleScopes(): { lines: BusinessLine[]; types: TransactionType[] } {
+    const profile = this.env.RASTA_PROVINCE_PROFILE;
+    const types: TransactionType[] = visibleTransactionTypes(profile).filter(
+      (type) => type !== 'WALLET_TOP_UP',
+    );
+    const lines: BusinessLine[] = [];
+    if (types.includes('MARKETPLACE_ORDER')) lines.push('PARTS');
+    // Demand aggregation alone does not enable commissionable procurement orders.
+    if (types.includes('PROCUREMENT_ORDER')) lines.push('PROCUREMENT');
+    if (moduleSelected(profile, 'insurance')) lines.push('INSURANCE');
+    return { lines, types };
+  }
+
+  /** ADR-045: every specified dimension must be enabled, including on legacy rules. */
+  private assertRuleEnabled({ businessLine, transactionType }: ScopeOfRule): void {
+    const { lines, types } = this.enabledRuleScopes();
+    if (
+      (businessLine === null && transactionType === null) ||
+      (businessLine !== null && !lines.includes(businessLine)) ||
+      (transactionType !== null && !types.includes(transactionType))
+    ) {
+      throw RastaError.forbidden('Commission rule scope is disabled');
+    }
+  }
+
   /**
    * Lists rules the caller may see.
    *
@@ -531,15 +557,7 @@ export class CommissionService {
     filter: { businessLine?: BusinessLine; transactionType?: TransactionType } = {},
   ): Promise<CommissionRuleRow[]> {
     const organizationId = getOrganizationId();
-    const profile = this.env.RASTA_PROVINCE_PROFILE;
-    const types: TransactionType[] = visibleTransactionTypes(profile).filter(
-      (type) => type !== 'WALLET_TOP_UP',
-    );
-    const lines: BusinessLine[] = [];
-    if (types.includes('MARKETPLACE_ORDER')) lines.push('PARTS');
-    // Demand aggregation alone does not enable commissionable procurement orders.
-    if (types.includes('PROCUREMENT_ORDER')) lines.push('PROCUREMENT');
-    if (moduleSelected(profile, 'insurance')) lines.push('INSURANCE');
+    const { lines, types } = this.enabledRuleScopes();
 
     if (lines.length === 0 && types.length === 0) return [];
     if (filter.businessLine && !lines.includes(filter.businessLine)) return [];
@@ -627,11 +645,7 @@ export class CommissionService {
 type CommissionRuleRow = Prisma.CommissionRuleGetPayload<Record<string, never>>;
 
 /** What a rule's scope lock is named by: whose, which line — or, before lines, which type. */
-interface ScopeOfRule {
-  organizationId: string | null;
-  businessLine: string | null;
-  transactionType: string | null;
-}
+type ScopeOfRule = Pick<CommissionRuleRow, 'organizationId' | 'businessLine' | 'transactionType'>;
 
 /**
  * Takes the platform's and the tenant's pricing lock for one subject, shared,

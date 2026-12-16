@@ -4,6 +4,8 @@ import type { Logger } from '@rasta/logging';
 import { AllExceptionsFilter, RolesGuard, runWithContext } from '@rasta/nest-common';
 import type { NextFunction, Request, Response } from 'express';
 import request from 'supertest';
+import { commissionRuleChangedPayloadV2, ECONOMIC_EVENTS } from '../events/events';
+import { LedgerService } from '../ledger/ledger.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { INVALID_CURSOR_MESSAGE } from '../shared/cursor';
 import type { CommissionRow, CommissionRuleRow } from '../shared/views';
@@ -138,10 +140,19 @@ describe('commission HTTP visibility', () => {
     findMany: jest.fn(async (query: Query) => visible(query)),
   };
   const commissionRule = {
+    create: jest.fn(async ({ data }: { data: CommissionRuleRow }) => ({
+      ...data,
+      updatedAt: shared.appliedAt,
+    })),
+    findUniqueOrThrow: jest.fn(),
+    update: jest.fn(),
     findMany: jest.fn(async ({ where }: { where: RuleWhere }) =>
       rules.filter((row) => matchesRule(row, where)),
     ),
   };
+  const tx = { commissionRule, $queryRaw: jest.fn() };
+  const transaction = jest.fn((work: (client: typeof tx) => Promise<unknown>) => work(tx));
+  const enqueue = jest.fn<Promise<void>, [unknown, { payload: unknown }]>();
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -149,7 +160,11 @@ describe('commission HTTP visibility', () => {
       providers: [
         CommissionService,
         RolesGuard,
-        { provide: PrismaService, useValue: { client: { commission, commissionRule } } },
+        {
+          provide: PrismaService,
+          useValue: { client: { commission, commissionRule }, transaction },
+        },
+        { provide: LedgerService, useValue: { enqueue } },
         { provide: ENV, useValue: env },
       ],
     })
@@ -205,6 +220,166 @@ describe('commission HTTP visibility', () => {
       return item.id;
     });
   }
+
+  describe('rule writes', () => {
+    const tenant = 'ORG-SAMPLE';
+    const partsOnly = profile(['parts']);
+    const rfq = profile(['procurement', 'rfq']);
+    const both = profile(['parts', 'procurement', 'rfq']);
+    const partsWide = rule('parts-wide', 'PARTS', null, null);
+    const partsOwn = rule('parts-own', 'PARTS', 'MARKETPLACE_ORDER', tenant);
+    const rfqWide = rule('rfq-wide', 'PROCUREMENT', null, null);
+    const rfqOwn = rule('rfq-own', 'PROCUREMENT', 'PROCUREMENT_ORDER', tenant);
+    const mixed = rule('mixed', 'PARTS', 'PROCUREMENT_ORDER', null);
+    const denied = [
+      { selection: partsOnly, row: rfqOwn },
+      { selection: partsOnly, row: rule('platform', 'PROCUREMENT', 'PROCUREMENT_ORDER', null) },
+      { selection: partsOnly, row: rfqWide },
+      { selection: profile(['procurement']), row: rfqWide },
+      { selection: profile(['parts', 'procurement']), row: mixed },
+      { selection: partsOnly, row: rule('line', 'PROCUREMENT', 'MARKETPLACE_ORDER', tenant) },
+      { selection: rfq, row: partsOwn },
+      { selection: undefined, row: partsWide },
+      { selection: profile(['rfq']), row: rfqOwn },
+    ];
+    const enabled = [
+      { selection: partsOnly, row: partsWide },
+      { selection: partsOnly, row: partsOwn },
+      { selection: rfq, row: rfqWide },
+      { selection: rfq, row: rfqOwn },
+      { selection: both, row: mixed },
+      { selection: profile(['insurance']), row: rule('insurance', 'INSURANCE', null, tenant) },
+    ];
+
+    beforeEach(() => {
+      roles = ['SYSTEM_ADMIN'];
+      tx.$queryRaw.mockReset().mockResolvedValue([{ at: shared.appliedAt }]);
+      transaction.mockClear();
+      commissionRule.create.mockClear();
+      commissionRule.findUniqueOrThrow.mockReset();
+      commissionRule.update.mockReset();
+      enqueue.mockReset();
+    });
+
+    function create(row: CommissionRuleRow): request.Test {
+      return request(app.getHttpServer())
+        .post(`${path}/rules`)
+        .send({
+          organizationId: row.organizationId ?? undefined,
+          businessLine: row.businessLine ?? undefined,
+          transactionType: row.transactionType ?? undefined,
+          rateBasisPoints: row.rateBasisPoints,
+          maxAmountMinor: row.maxAmountMinor?.toString(),
+          status: 'ACTIVE',
+        });
+    }
+
+    function edit(row: CommissionRuleRow): request.Test {
+      const { organizationId, businessLine, transactionType } = row;
+      tx.$queryRaw.mockResolvedValueOnce([{ organizationId, businessLine, transactionType }]);
+      commissionRule.findUniqueOrThrow.mockResolvedValue(row);
+      commissionRule.update.mockImplementation(
+        async ({ data }: { data: Partial<CommissionRuleRow> }) => ({
+          ...row,
+          ...data,
+          updatedAt: shared.appliedAt,
+        }),
+      );
+      return request(app.getHttpServer()).patch(`${path}/rules/${row.id}`).send({ label: 'نمونه' });
+    }
+
+    function expectNoChanges(): void {
+      expect(commissionRule.create).not.toHaveBeenCalled();
+      expect(commissionRule.update).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    }
+
+    function expectChange(row: CommissionRuleRow, change: 'CREATED' | 'UPDATED'): void {
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledWith(
+        tx,
+        expect.objectContaining({
+          eventName: ECONOMIC_EVENTS.COMMISSION_RULE_CHANGED,
+          organizationId: row.organizationId ?? shared.organizationId,
+        }),
+      );
+      const payload = commissionRuleChangedPayloadV2.parse(enqueue.mock.calls[0]?.[1].payload);
+      expect(payload).toMatchObject({
+        change,
+        changedBy: 'USR_READER',
+        before: change === 'CREATED' ? null : { label: null },
+        after: {
+          organizationId: row.organizationId,
+          businessLine: row.businessLine,
+          transactionType: row.transactionType,
+          maxAmountMinor: '9007199254740993',
+          label: change === 'CREATED' ? null : 'نمونه',
+        },
+      });
+    }
+
+    it('requires a business line for new rules even when the legacy type is enabled', async () => {
+      env.RASTA_PROVINCE_PROFILE = partsOnly;
+      await create(rule('legacy', null, 'MARKETPLACE_ORDER', tenant)).expect(400);
+      expect(transaction).not.toHaveBeenCalled();
+      expectNoChanges();
+    });
+
+    it.each(denied)(
+      'rejects new $row.id under $selection before locking',
+      async ({ selection, row }) => {
+        env.RASTA_PROVINCE_PROFILE = selection;
+        await create(row).expect(403);
+        expect(transaction).not.toHaveBeenCalled();
+        expectNoChanges();
+      },
+    );
+
+    it.each([
+      ...denied,
+      { selection: partsOnly, row: rule('legacy', null, 'PROCUREMENT_ORDER', null) },
+      { selection: both, row: rule('wallet', null, 'WALLET_TOP_UP', tenant) },
+      { selection: both, row: rule('empty', null, null, tenant) },
+    ])(
+      'rejects locked $row.id under $selection before reading terms',
+      async ({ selection, row }) => {
+        env.RASTA_PROVINCE_PROFILE = selection;
+        await edit(row).expect(403);
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+        expect(commissionRule.findUniqueOrThrow).not.toHaveBeenCalled();
+        expectNoChanges();
+      },
+    );
+
+    it.each(enabled)('creates enabled $row.id under $selection', async ({ selection, row }) => {
+      env.RASTA_PROVINCE_PROFILE = selection;
+      await create(row).expect(201);
+      expect(commissionRule.create).toHaveBeenCalledTimes(1);
+      expectChange(row, 'CREATED');
+    });
+
+    it.each([
+      ...enabled,
+      { selection: partsOnly, row: rule('legacy', null, 'MARKETPLACE_ORDER', tenant) },
+      { selection: rfq, row: rule('legacy', null, 'PROCUREMENT_ORDER', null) },
+    ])('edits enabled $row.id under $selection', async ({ selection, row }) => {
+      env.RASTA_PROVINCE_PROFILE = selection;
+      await edit(row).expect(200);
+      expect(commissionRule.update).toHaveBeenCalledTimes(1);
+      expectChange(row, 'UPDATED');
+    });
+
+    it.each([['ORGANIZATION_ADMIN'], ['UNION_ADMIN'], ['SYSTEM_ADMIN', 'AUDITOR']])(
+      'denies %s before accessing a tenant rule',
+      async (...deniedRoles) => {
+        roles = deniedRoles;
+        await create(rfqOwn).expect(403);
+        await edit(rfqOwn).expect(403);
+        expect(transaction).not.toHaveBeenCalled();
+        expectNoChanges();
+      },
+    );
+  });
 
   it.each([profile(['parts']), profile(['parts', 'procurement'])])(
     'limits rules to parts without RFQ under %s',
