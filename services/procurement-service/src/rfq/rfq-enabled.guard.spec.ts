@@ -310,7 +310,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     },
   );
   const enqueue = jest.fn();
-  const tx = {};
+  const tx = { idempotencyKey: { create: jest.fn() } };
   const transaction = async (work: (tx: object) => Promise<unknown>) => work(tx);
   const keys = new EnvKekProvider(`test:${randomBytes(32).toString('base64')}`, 'test');
   const open = jest.fn();
@@ -532,12 +532,13 @@ function keyStore(
 }
 
 it('conceals foreign invitations on receipt reads and audits only the related denial', async () => {
-  const { app, receiptSnapshot, enqueue } = await start(profile('procurement', 'rfq'), [
+  const { app, receiptSnapshot, enqueue, tx } = await start(profile('procurement', 'rfq'), [
     'FLEET_MANAGER',
   ]);
   try {
     const client = api(app, supplier);
     const invited = await client.get(mine);
+    expect(tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
     expect(enqueue).toHaveBeenCalledTimes(1);
     const uninvited = await api(app, otherSupplier).get(mine);
     const absent = mine.replace(rfqId, 'RFQ_01H00000000000000000000001');
@@ -555,7 +556,17 @@ it('conceals foreign invitations on receipt reads and audits only the related de
       });
     }
     expect(enqueue).toHaveBeenCalledTimes(1);
-    expect(enqueue).toHaveBeenCalledWith(expect.anything(), {
+    expect(tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
+    expect(tx.idempotencyKey.create.mock.calls[0][0].data).toMatchObject({
+      organizationId: buyer,
+      responseBody: {
+        rfqId,
+        accessorOrganizationId: supplier,
+        outcome: 'DENIED',
+        refusalCode: 'INSUFFICIENT_ROLE',
+      },
+    });
+    expect(enqueue).toHaveBeenCalledWith(tx, {
       eventName: 'QUOTATION_ACCESSED',
       aggregateId: rfqId,
       organizationId: buyer,

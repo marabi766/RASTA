@@ -39,7 +39,7 @@ const snapshot = {
 };
 
 function setup() {
-  const tx = {};
+  const tx = { idempotencyKey: { create: jest.fn() } };
   const receiptSnapshot = jest.fn().mockResolvedValue(snapshot);
   const invitedRecord = jest.fn().mockResolvedValue({ rfq: { id: rfqId } });
   const historicalReceipt = jest.fn().mockResolvedValue(null);
@@ -498,6 +498,34 @@ describe('supplier receipt recovery after closing', () => {
     await expect(read()).resolves.toStrictEqual(expected);
     await expect(read()).resolves.toStrictEqual(expected);
     expect(receiptSnapshot).toHaveBeenCalledWith(tx, 'ORG_INVITED', rfqId, true);
+    const inserts = tx.idempotencyKey.create.mock.calls;
+    expect(inserts).toHaveLength(2);
+    expect(inserts[0][0].data.key).not.toEqual(inserts[1][0].data.key);
+    for (const [{ data }] of inserts) {
+      expect(data).toStrictEqual({
+        organizationId: 'ORG_BUYER',
+        endpoint: `internal:quotation_access_log:v1:${rfqId}`,
+        key: expect.any(String),
+        claimToken: expect.any(String),
+        requestHash: expect.stringMatching(/^hmac-v1:/),
+        state: 'COMPLETED',
+        responseStatus: 200,
+        responseBody: {
+          organizationId: 'ORG_BUYER',
+          rfqId,
+          accessorType: 'USER',
+          accessorOrganizationId: 'ORG_INVITED',
+          accessorId: 'USR_1',
+          correlationId: 'corr',
+          action: 'READ_OWN_RECEIPT',
+          outcome: 'READ',
+          refusalCode: null,
+          accessedAt: now.toISOString(),
+        },
+        createdAt: now,
+        expiresAt: new Date('9999-12-31T23:59:59.999Z'),
+      });
+    }
     expect(enqueue).toHaveBeenCalledTimes(2);
     expect(enqueue).toHaveBeenCalledWith(tx, {
       eventName: 'QUOTATION_ACCESSED',
@@ -536,6 +564,10 @@ describe('supplier receipt recovery after closing', () => {
       code: 'INTERNAL_ERROR',
       message: 'Quotation receipt is inconsistent',
     });
+    expect(tx.idempotencyKey.create.mock.calls[0][0].data.responseBody).toMatchObject({
+      outcome: 'INCONSISTENT',
+      refusalCode: 'INTERNAL_ERROR',
+    });
     expect(enqueue).toHaveBeenCalledTimes(1);
     expect(enqueue).toHaveBeenCalledWith(tx, {
       eventName: 'QUOTATION_ACCESSED',
@@ -552,9 +584,13 @@ describe('supplier receipt recovery after closing', () => {
     });
   });
   it('only treats a missing quotation for an invited supplier as empty', async () => {
-    const { read, receiptSnapshot, enqueue } = setup();
+    const { read, receiptSnapshot, enqueue, tx } = setup();
     receiptSnapshot.mockResolvedValue({ ...snapshot, quotationId: null });
     await expect(read()).resolves.toBeNull();
+    expect(tx.idempotencyKey.create.mock.calls[0][0].data.responseBody).toMatchObject({
+      outcome: 'EMPTY',
+      refusalCode: null,
+    });
     expect(enqueue.mock.calls[0][1].payload.outcome).toBe('EMPTY');
   });
   it('accepts a first revision following another supplier but rejects it as genesis', async () => {
@@ -599,15 +635,49 @@ describe('supplier receipt recovery after closing', () => {
     ...['AUDITOR', 'UNION_ADMIN', 'SYSTEM_ADMIN'].map((role) => ({
       roles: ['SUPPLIER', role],
     })),
-    { roles: ['SUPPLIER'], authType: 'SERVICE' as const },
+    {
+      roles: ['SUPPLIER'],
+      authType: 'SERVICE' as const,
+      callerService: 'test-service',
+      userId: undefined,
+    },
   ])('conceals the invitation from unauthorized callers %o', async (context) => {
     const { read, receiptSnapshot, enqueue, tx } = setup();
     await expect(read(context)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(receiptSnapshot).toHaveBeenCalledWith(tx, 'ORG_INVITED', rfqId, false);
+    expect(tx.idempotencyKey.create.mock.calls[0][0].data).toMatchObject({
+      organizationId: 'ORG_BUYER',
+      responseBody: {
+        accessorOrganizationId: 'ORG_INVITED',
+        accessorId: 'callerService' in context ? 'test-service' : 'USR_1',
+        outcome: 'DENIED',
+        refusalCode: context.roles.includes('FLEET_MANAGER') ? 'INSUFFICIENT_ROLE' : 'FORBIDDEN',
+      },
+    });
     expect(enqueue.mock.calls[0][1].payload.outcome).toBe('DENIED');
   });
+  it.each(['AUDITOR', 'UNION_ADMIN', 'SYSTEM_ADMIN'])(
+    'audits a prohibited buyer %s even with the supplier grant',
+    async (role) => {
+      const { read, receiptSnapshot, enqueue, tx } = setup();
+      receiptSnapshot.mockResolvedValue({ ...snapshot, invited: false });
+      await expect(
+        read({ organizationId: 'ORG_BUYER', roles: ['SUPPLIER', role] }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(receiptSnapshot).toHaveBeenCalledWith(tx, 'ORG_BUYER', rfqId, false);
+      expect(tx.idempotencyKey.create.mock.calls[0][0].data).toMatchObject({
+        organizationId: 'ORG_BUYER',
+        responseBody: {
+          accessorOrganizationId: 'ORG_BUYER',
+          outcome: 'DENIED',
+          refusalCode: 'FORBIDDEN',
+        },
+      });
+      expect(enqueue.mock.calls[0][1].payload.outcome).toBe('DENIED');
+    },
+  );
   it('never gives the buyer a supplier receipt', async () => {
-    const { read, receiptSnapshot, enqueue } = setup();
+    const { read, receiptSnapshot, enqueue, tx } = setup();
     receiptSnapshot.mockResolvedValue({ ...snapshot, invited: false });
     await expect(read({ organizationId: 'ORG_BUYER' })).rejects.toMatchObject({
       code: 'NOT_FOUND',
@@ -619,6 +689,9 @@ describe('supplier receipt recovery after closing', () => {
       code: 'INSUFFICIENT_ROLE',
     });
     expect(enqueue.mock.calls[1][1].payload.outcome).toBe('DENIED');
+    expect(tx.idempotencyKey.create.mock.calls[1][0].data.responseBody.refusalCode).toBe(
+      'INSUFFICIENT_ROLE',
+    );
   });
   it('leaves no record under a foreign tenant after loss of invitation', async () => {
     const { read, receiptSnapshot, enqueue, tx } = setup();
@@ -627,11 +700,19 @@ describe('supplier receipt recovery after closing', () => {
       code: 'NOT_FOUND',
     });
     expect(receiptSnapshot).toHaveBeenCalledWith(tx, 'ORG_OTHER', rfqId, true);
+    expect(tx.idempotencyKey.create).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+  it.each([['SUPPLIER'], ['AUDITOR']])('fails closed on a log failure for %s', async (role) => {
+    const { read, enqueue, tx } = setup();
+    tx.idempotencyKey.create.mockRejectedValue(new Error('log unavailable'));
+    await expect(read({ roles: [role] })).rejects.toThrow('log unavailable');
     expect(enqueue).not.toHaveBeenCalled();
   });
   it('withholds the receipt when the audit cannot commit', async () => {
-    const { read, enqueue } = setup();
+    const { read, enqueue, tx } = setup();
     enqueue.mockRejectedValue(new Error('outbox unavailable'));
     await expect(read()).rejects.toThrow('outbox unavailable');
+    expect(tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
   });
 });

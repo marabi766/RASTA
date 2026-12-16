@@ -423,6 +423,50 @@ describe('sealed quotations', () => {
     expect(confirmsWithdrawal(keys, after[0]!, payload)).toBe(true);
   });
 
+  it('rolls back both buyer access records on failure and commits a related refusal before 404', async () => {
+    const { buyer, rfq, invitees } = await issued();
+    const supplier = supplierAs(invitees[0]!);
+    const submitted = await supplier.put(rfq.id, { content: content() }).expect(200);
+    const endpoint = `internal:quotation_access_log:v1:${rfq.id}`;
+    const records = () => h.api.prisma.client.$queryRaw<{ response_body: unknown }[]>`
+      SELECT response_body FROM idempotency_key
+       WHERE organization_id = ${buyer} AND endpoint = ${endpoint}`;
+    const publisher = h.api.get(EventPublisher);
+    const enqueue = publisher.enqueue.bind(publisher);
+    let staged = false;
+    jest.spyOn(publisher, 'enqueue').mockImplementationOnce(async (tx, event) => {
+      await enqueue(tx, event);
+      const rows = await tx.$queryRaw<{ key: string }[]>`
+        SELECT key FROM idempotency_key WHERE organization_id = ${buyer} AND endpoint = ${endpoint}`;
+      staged = rows.length === 1 && event.eventName === 'QUOTATION_ACCESSED';
+      throw new Error('Simulated failure after outbox insert');
+    });
+    await supplier.read(rfq.id).expect(500);
+    expect(staged).toBe(true);
+    expect(await records()).toEqual([]);
+    expect(await h.events(buyer, 'QUOTATION_ACCESSED')).toEqual([]);
+
+    await supplier.read(rfq.id).expect(200, submitted.body);
+    await supplierAs(buyer, ['AUDITOR']).read(rfq.id).expect(404);
+    const committed = await records();
+    expect(committed).toHaveLength(2);
+    expect(committed.map((row) => row.response_body)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          accessorOrganizationId: invitees[0],
+          outcome: 'READ',
+          refusalCode: null,
+        }),
+        expect.objectContaining({
+          accessorOrganizationId: buyer,
+          outcome: 'DENIED',
+          refusalCode: 'FORBIDDEN',
+        }),
+      ]),
+    );
+    expect(await h.events(buyer, 'QUOTATION_ACCESSED')).toHaveLength(2);
+  });
+
   describe('the deadline: half-open, on the database clock, after the lock', () => {
     it('rejects pre-issuance and regressing writes without changing the receipt chain', async () => {
       const { buyer, rfq, invitees } = await issued();

@@ -36,6 +36,7 @@ import {
   type LockedRfqForQuotation,
   type ReceiptSnapshot,
 } from './quotation.repository';
+import { recordQuotationAccess } from './quotation-access-log';
 import { confirmsWithdrawal, recordWithdrawal } from './withdrawal-evidence';
 import { matchesReceipt, QUOTATION_SEALING, SHA256_HEX } from './sealing';
 
@@ -163,7 +164,7 @@ export class QuotationService {
   ) {}
 
   /** Only the recorded actions must fall within the RFQ window. Re-authorize the person and invitation
-   * on every read. Commit the access event before returning data or raising a refusal. */
+   * on every read. Commit both access records before returning data or raising a refusal. */
   async readOwnReceipt(rfqId: string): Promise<QuotationReceiptView | null> {
     const { organizationId } = getContext();
     if (!organizationId) throw RastaError.forbidden('An organization is required');
@@ -184,22 +185,23 @@ export class QuotationService {
     const result = await this.prisma.transaction(async (tx) => {
       const row = await this.repository.receiptSnapshot(tx, organizationId, rfqId, !refusal);
       if (!row) return null;
-      const projection = projectReceipt(rfqId, row, !refusal, organizationId, this.keys);
-      const at = await this.clock.now(tx);
-      await this.publisher.enqueue(tx, {
-        eventName: 'QUOTATION_ACCESSED',
-        aggregateId: rfqId,
+      const isBuyer = row.organizationId === organizationId;
+      if (!isBuyer && !row.invited) return null;
+      const projection = projectReceipt(
+        rfqId,
+        row,
+        !refusal && !isBuyer,
+        organizationId,
+        this.keys,
+      );
+      await recordQuotationAccess(tx, this.publisher, this.keys, {
         organizationId: row.organizationId,
-        occurredAt: at,
-        payload: {
-          rfqId,
-          organizationId: row.organizationId,
-          action: 'READ_OWN_RECEIPT',
-          outcome: projection.outcome,
-          accessedAt: at.toISOString(),
-        },
+        rfqId,
+        at: await this.clock.now(tx),
+        outcome: projection.outcome,
+        missingRole: refusal?.code === ERROR_CODES.INSUFFICIENT_ROLE,
       });
-      return { ...projection, isBuyer: row.organizationId === organizationId };
+      return { ...projection, isBuyer };
     });
     // Only the buyer may learn about a missing grant on its own RFQ. A foreign
     // invitation can justify a denial audit, but must never change the response.
