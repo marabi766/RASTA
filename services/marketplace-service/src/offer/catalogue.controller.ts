@@ -5,13 +5,17 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Inject,
   Param,
   Patch,
   Post,
   Query,
 } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiForbiddenResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles, zodPipe } from '@rasta/nest-common';
+import type { MarketplaceEnv } from '../config/env';
+import { assertPartsEnabled } from '../config/province-profile';
+import { ENV } from '../tokens';
 import { IdempotencyStore, requireIdempotencyKey, targeted } from '../shared/idempotency';
 import { CatalogueService } from './catalogue.service';
 import {
@@ -29,6 +33,10 @@ import {
   type SearchProductsQuery,
   type UpdateOfferPriceDto,
 } from './dto';
+
+const catalogueForbidden = {
+  description: 'Requires the parts module and an authorized role in the active organization.',
+};
 
 /**
  * Products and search (`docs/06` § Marketplace).
@@ -49,11 +57,13 @@ import {
  * offer it names before the stored body is returned (#253).
  */
 @ApiTags('products')
+@ApiForbiddenResponse(catalogueForbidden)
 @Controller({ path: 'products', version: '1' })
 export class ProductController {
   constructor(
     private readonly catalogue: CatalogueService,
     private readonly idempotency: IdempotencyStore,
+    @Inject(ENV) private readonly env: Pick<MarketplaceEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   @Get()
@@ -66,6 +76,7 @@ export class ProductController {
       'Ties use ascending product ID. Published offers follow the selected sort within each product.',
   })
   async search(@Query(zodPipe(searchProductsQuerySchema)) query: SearchProductsQuery) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.catalogue.searchProducts(query);
   }
 
@@ -77,6 +88,7 @@ export class ProductController {
       'Visible regardless of which organization catalogued it — the same open read as search.',
   })
   async get(@Param('id') id: string) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.catalogue.getProduct(id);
   }
 
@@ -90,6 +102,7 @@ export class ProductController {
     @Param('id') productId: string,
     @Query(zodPipe(searchProductsQuerySchema)) query: SearchProductsQuery,
   ) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return { items: await this.catalogue.offersFor(productId, query.sort) };
   }
 
@@ -107,6 +120,7 @@ export class ProductController {
     @Body(zodPipe(createProductSchema)) dto: CreateProductDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     return this.idempotency.run<ProductView>(
       'POST /v1/products',
@@ -127,11 +141,13 @@ export class ProductController {
  * than 403 so the attempt cannot confirm the offer exists.
  */
 @ApiTags('offers')
+@ApiForbiddenResponse(catalogueForbidden)
 @Controller({ path: 'offers', version: '1' })
 export class OfferController {
   constructor(
     private readonly catalogue: CatalogueService,
     private readonly idempotency: IdempotencyStore,
+    @Inject(ENV) private readonly env: Pick<MarketplaceEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   @Get()
@@ -145,6 +161,7 @@ export class OfferController {
   async listOwn(
     @Query(zodPipe(listOwnOffersQuerySchema)) query: ListOwnOffersQuery,
   ): Promise<OwnOffersPage> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.catalogue.listOwnOffers(query);
   }
 
@@ -163,6 +180,7 @@ export class OfferController {
     @Body(zodPipe(createOfferSchema)) dto: CreateOfferDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     return this.idempotency.run<SellerOfferView>(
       'POST /v1/offers',
@@ -195,6 +213,7 @@ export class OfferController {
     @Body(zodPipe(updateOfferSchema)) dto: UpdateOfferPriceDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     return this.idempotency.run<SellerOfferView>(
       'PATCH /v1/offers/:id',

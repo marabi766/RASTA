@@ -354,7 +354,9 @@ describe('reviewed seller changes', () => {
         MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
         MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
       } as MarketplaceEnv);
-      const controller = new OfferController(h.service, store);
+      const enabled = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
+      const env = { RASTA_PROVINCE_PROFILE: enabled };
+      const controller = new OfferController(h.service, store, env);
       const submit = () =>
         asSupplier(() => controller.update(initial.id, patch, 'seller-edit-once'));
       const first = await submit();
@@ -371,6 +373,13 @@ describe('reviewed seller changes', () => {
           unitPriceMinor: 900n,
         }),
       );
+      // Even a completed response must be inaccessible after parts is deselected.
+      env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['insurance'] });
+      await expect(submit()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(idempotencyKey.create).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.findUnique).not.toHaveBeenCalled();
+
+      env.RASTA_PROVINCE_PROFILE = enabled;
       await expect(submit()).resolves.toEqual(first);
       h.tx.offer.findUnique.mockResolvedValue(offerRow({ organizationId: 'ORG_OTHER' }));
       await expect(submit()).rejects.toMatchObject({ code: 'NOT_FOUND' });
