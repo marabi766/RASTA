@@ -4,7 +4,8 @@ import { SYSTEM_MOVEMENT_ACTOR } from '@/lib/inventory-commands';
 import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { sessionRoles, tenantCredential, type GatewayCredential } from './session-organization';
+import { isTenantRole } from './realm-roles';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
@@ -132,6 +133,37 @@ const shipmentSchema = z.object({
 export type ShipmentSummary = z.infer<typeof shipmentSchema>;
 
 type ShipmentSide = 'origin' | 'consignee';
+type ShipmentVisibility = Readonly<Record<ShipmentSide, boolean>>;
+
+// Q-113 grants consignee reads independently of warehouse access. Mirror the
+// inventory-service setting and its default, even when both parties coincide.
+const DEFAULT_CONSIGNEE_READER = 'ORGANIZATION_ADMIN';
+
+function shipmentVisibility(session: WebSession, side?: ShipmentSide): ShipmentVisibility {
+  const roles = sessionRoles(session) ?? [];
+  if (roles.includes('AUDITOR') || roles.includes('SYSTEM_ADMIN')) {
+    return { origin: false, consignee: false };
+  }
+  const { WEB_INVENTORY_ROLES, WEB_INVENTORY_READER_ROLES } = webServerEnv();
+  const consigneeReaders = (
+    process.env.INVENTORY_CONSIGNEE_READER_ROLES ?? DEFAULT_CONSIGNEE_READER
+  )
+    .split(',')
+    .map((role) => role.trim())
+    .filter((role) => role.length > 0);
+  return {
+    origin:
+      (side === undefined || side === 'origin') &&
+      roles.some(
+        (role) => WEB_INVENTORY_ROLES.includes(role) || WEB_INVENTORY_READER_ROLES.includes(role),
+      ),
+    consignee:
+      (side === undefined || side === 'consignee') &&
+      consigneeReaders.every((role) => isTenantRole(role) && role !== 'AUDITOR') &&
+      consigneeReaders.some((role) => roles.includes(role)),
+  };
+}
+
 const shipmentIdentity = shipmentSchema.pick({
   id: true,
   organizationId: true,
@@ -142,13 +174,12 @@ const shipmentPageIdentity = z.object({ items: z.array(shipmentIdentity) });
 function matchesShipmentSide(
   shipment: Pick<ShipmentSummary, 'organizationId' | 'consigneeOrganizationId'>,
   tenant: string | null,
-  side?: ShipmentSide,
+  visibility: ShipmentVisibility,
 ): boolean {
-  const origin = shipment.organizationId === tenant;
-  const consignee = shipment.consigneeOrganizationId === tenant;
-  if (side === 'origin') return origin;
-  if (side === 'consignee') return consignee;
-  return side === undefined && (origin || consignee);
+  return (
+    (visibility.origin && shipment.organizationId === tenant) ||
+    (visibility.consignee && shipment.consigneeOrganizationId === tenant)
+  );
 }
 
 const trackingSchema = z.object({
@@ -166,8 +197,8 @@ const trackingSchema = z.object({
 
 export type ShipmentTracking = z.infer<typeof trackingSchema>;
 
-// TrackingView names the consignee and warehouse, but only inventory-service
-// can authorize the warehouse's owner when its organization id is absent.
+// TrackingView names the consignee and warehouse. Verify a missing owner
+// against the same shipment before accepting the origin side.
 const trackingIdentity = shipmentSchema
   .pick({
     originWarehouseId: true,
@@ -205,7 +236,11 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
-  matchesRequest: (body: unknown, organizationId: string | null) => boolean,
+  matchesRequest: (
+    body: unknown,
+    organizationId: string | null,
+    credential: GatewayCredential,
+  ) => boolean | Promise<boolean>,
 ): Promise<ReadResult<z.infer<S>>> {
   const credential = tenantCredential(session);
   try {
@@ -215,7 +250,7 @@ async function read<S extends z.ZodTypeAny>(
       credential,
     });
 
-    if (!matchesRequest(response.data, credential.organizationId)) {
+    if (!(await matchesRequest(response.data, credential.organizationId, credential))) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
     const parsed = schema.safeParse(response.data);
@@ -318,12 +353,17 @@ export function fetchShipments(
   session: WebSession,
   { side, cursor }: { readonly side?: ShipmentSide; readonly cursor?: string } = {},
 ): Promise<ReadResult<ShipmentPage>> {
+  const visibility = shipmentVisibility(session, side);
   const search = new URLSearchParams({ limit: String(SHIPMENTS_PER_PAGE) });
   if (side) search.set('side', side);
   if (cursor) search.set('cursor', cursor);
   return read(session, `/v1/shipments?${search.toString()}`, shipmentPageSchema, (body, tenant) => {
     const page = shipmentPageIdentity.safeParse(body);
-    return page.success && page.data.items.every((item) => matchesShipmentSide(item, tenant, side));
+    return (
+      (visibility.origin || visibility.consignee) &&
+      page.success &&
+      page.data.items.every((item) => matchesShipmentSide(item, tenant, visibility))
+    );
   });
 }
 
@@ -331,13 +371,18 @@ export function fetchShipment(
   session: WebSession,
   shipmentId: string,
 ): Promise<ReadResult<ShipmentSummary>> {
+  const visibility = shipmentVisibility(session);
   return read(
     session,
     `/v1/shipments/${encodeURIComponent(shipmentId)}`,
     shipmentSchema,
     (body, tenant) => {
       const item = shipmentIdentity.safeParse(body);
-      return item.success && item.data.id === shipmentId && matchesShipmentSide(item.data, tenant);
+      return (
+        item.success &&
+        item.data.id === shipmentId &&
+        matchesShipmentSide(item.data, tenant, visibility)
+      );
     },
   );
 }
@@ -346,18 +391,28 @@ export function fetchShipmentTracking(
   session: WebSession,
   shipmentId: string,
 ): Promise<ReadResult<ShipmentTracking>> {
-  return read(
-    session,
-    `/v1/shipments/${encodeURIComponent(shipmentId)}/tracking`,
-    trackingSchema,
-    (body, tenant) => {
-      const item = trackingIdentity.safeParse(body);
-      if (!item.success || item.data.shipmentId !== shipmentId) return false;
-      const { organizationId, consigneeOrganizationId } = item.data;
-      return (
-        organizationId === undefined ||
-        matchesShipmentSide({ organizationId, consigneeOrganizationId }, tenant)
-      );
-    },
-  );
+  const visibility = shipmentVisibility(session);
+  const path = `/v1/shipments/${encodeURIComponent(shipmentId)}`;
+  return read(session, `${path}/tracking`, trackingSchema, async (body, tenant, credential) => {
+    const item = trackingIdentity.safeParse(body);
+    if (!item.success || item.data.shipmentId !== shipmentId) return false;
+    const { organizationId, consigneeOrganizationId, originWarehouseId } = item.data;
+    if (visibility.consignee && consigneeOrganizationId === tenant) return true;
+    if (!visibility.origin) return false;
+    if (organizationId !== undefined) return organizationId === tenant;
+
+    const detail = await callGateway<unknown>({
+      baseUrl: webServerEnv().API_GATEWAY_URL,
+      path,
+      credential,
+    });
+    const shipment = shipmentSchema.safeParse(detail.data);
+    return (
+      shipment.success &&
+      shipment.data.id === shipmentId &&
+      shipment.data.organizationId === tenant &&
+      shipment.data.originWarehouseId === originWarehouseId &&
+      shipment.data.consigneeOrganizationId === consigneeOrganizationId
+    );
+  });
 }
