@@ -126,7 +126,7 @@ export function platformOrganizationsHref(context: string, filters: PlatformOrga
   });
 }
 
-async function read<T>(
+export async function readPlatformData<T>(
   session: WebSession,
   path: string,
   schema: z.ZodType<T>,
@@ -157,14 +157,14 @@ export function fetchPlatformOrganizations(
 ): Promise<PlatformOrganizationResult<PlatformOrganizationPage>> {
   const params = searchParams(filters);
   params.set('limit', String(PAGE_SIZE));
-  return read(session, '/v1/organizations?' + params, organizationPageSchema);
+  return readPlatformData(session, '/v1/organizations?' + params, organizationPageSchema);
 }
 
 export function fetchPlatformOrganization(
   session: WebSession,
   organizationId: OrganizationId,
 ): Promise<PlatformOrganizationResult<PlatformOrganization>> {
-  return read(
+  return readPlatformData(
     session,
     '/v1/organizations/' + encodeURIComponent(organizationId),
     organizationSchema.refine(({ id }) => id === organizationId),
@@ -177,6 +177,9 @@ const MISSING_ORGANIZATION_LABEL = 'یافت نشد';
 // Match the organization directory's displayName contract before pairing it with an applicant.
 const organizationLabel = z.string().trim().min(2).max(200)
   .regex(/^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Nd}\p{Mark}\s‌()«»'’\-.,/\u060c]+$/u);
+
+export const organizationSummary = organizationSchema.pick({ id: true, type: true })
+  .extend({ name: organizationLabel });
 
 const directoryName = z
   .string()
@@ -205,7 +208,7 @@ export function fetchOrganizationDirectory(
   organizationId: OrganizationId,
   query: DirectoryQuery,
 ): Promise<PlatformOrganizationResult<OrganizationDirectory>> {
-  return read(
+  return readPlatformData(
     session,
     DIRECTORY_PREFIX + encodeURIComponent(organizationId) + directorySearch(query),
     directorySchema.refine(
@@ -231,12 +234,12 @@ export function organizationDirectoryHref(
 }
 
 // Project the identity response at the boundary. It also contains private account fields.
-const pendingRequest = z.object({
+export const pendingReference = z.object({
   id: z.string().regex(/^REG_[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
   status: z.literal('PENDING'),
-  fullName: directoryName,
   requestedOrganizationId: organizationIdSchema,
 });
+const pendingRequest = pendingReference.extend({ fullName: directoryName });
 const pendingPage = z.object({
   items: z.array(pendingRequest).max(PENDING_PAGE_SIZE),
   nextCursor: pendingCursor.nullable(),
@@ -264,7 +267,7 @@ export async function fetchPendingMemberships(
   const query = pendingParams.safeParse(params);
   if (!query.success) return { kind: 'UNAVAILABLE' };
   const { cursor } = query.data;
-  const page = await read(session, REGISTRATION_REQUESTS + pendingSearch(cursor), pendingPage);
+  const page = await readPlatformData(session, REGISTRATION_REQUESTS + pendingSearch(cursor), pendingPage);
   if (page.kind !== 'OK') return { kind: page.kind === 'FORBIDDEN' ? 'FORBIDDEN' : 'UNAVAILABLE' };
 
   const { items, nextCursor } = page.data;

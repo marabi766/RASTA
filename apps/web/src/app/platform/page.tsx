@@ -1,16 +1,17 @@
-import { Activity, Building2, LifeBuoy, ShieldCheck } from 'lucide-react';
+import { Activity, LifeBuoy, ShieldCheck } from 'lucide-react';
 import { notFound, redirect } from 'next/navigation';
 
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
-import { toPersianDigits } from '@/lib/format';
 import { roleLabel } from '@/lib/organization-fields';
 import { currentSession } from '@/server/current-session';
 import { fetchCurrentUser } from '@/server/identity';
-import { fetchOrganizationDirectory } from '@/server/organizations';
+import { fetchProvinceSnapshot } from '@/server/province-overview';
 import { globalRealmRoles } from '@/server/realm-roles';
-import { actingScope } from '@/server/session-organization';
+import { actingScope, workReportScope } from '@/server/session-organization';
 import { AppShell, ButtonLink, PageHeader, Section, TopBar } from '@/ui';
+
+import { ProvinceBoard } from './ProvinceBoard';
 
 export const metadata = { title: 'مدیریت سامانه | رستا' };
 
@@ -19,8 +20,8 @@ export default async function PlatformPage() {
   if (!session) redirect('/login?returnTo=/platform');
   if (!globalRealmRoles(session.accessToken).includes('SYSTEM_ADMIN')) notFound();
 
-  const [directory, identity] = await Promise.all([
-    fetchOrganizationDirectory(session),
+  const [province, identity] = await Promise.all([
+    fetchProvinceSnapshot(session),
     fetchCurrentUser(session),
   ]);
 
@@ -31,21 +32,15 @@ export default async function PlatformPage() {
       sidebar={<PortalSidebar session={session} currentHref="/platform" />}
     >
       <PageHeader title="مدیریت سامانه" description="سازمان‌ها، حدود دسترسی و رویدادهای ثبت‌شدهٔ رستا." />
-      <div className="grid gap-4 lg:grid-cols-3">
-        <Section headingId="platform-directory" title="فهرست سازمان‌ها">
-          <Building2 className="text-accent-on-surface" aria-hidden />
-          <p className="text-sm text-content-muted">
-            {directory.kind === 'OK'
-              ? toPersianDigits(String(directory.data.length)) + ' سازمان در فهرست قابل مشاهده است.'
-              : 'فهرست سازمان‌ها در حال حاضر در دسترس نیست.'}
-          </p>
-          <ButtonLink href="/platform/organizations" tone="secondary" className="mt-auto self-start">مدیریت سازمان‌ها</ButtonLink>
-        </Section>
-        <Section headingId="platform-reports" title="گزارش کار">
-          <Activity className="text-accent-on-surface" aria-hidden />
-          <p className="text-sm text-content-muted">رویدادهای واقعی سامانه را با فیلتر بازه و نتیجه پیگیری کنید.</p>
-          <ButtonLink href="/work-report" tone="secondary" className="mt-auto self-start">بازکردن گزارش</ButtonLink>
-        </Section>
+      <ProvinceBoard data={province} />
+      <div className="grid gap-4 lg:grid-cols-2">
+        {workReportScope(session) === 'platform' && (
+          <Section headingId="platform-reports" title="گزارش کار">
+            <Activity className="text-accent-on-surface" aria-hidden />
+            <p className="text-sm text-content-muted">رویدادهای واقعی سامانه را با فیلتر بازه و نتیجه پیگیری کنید.</p>
+            <ButtonLink href="/work-report" tone="secondary" className="mt-auto self-start">بازکردن گزارش</ButtonLink>
+          </Section>
+        )}
         <Section headingId="platform-help" title="راهنمای پنل">
           <LifeBuoy className="text-accent-on-surface" aria-hidden />
           <p className="text-sm text-content-muted">مسیر کار با منوها و نحوهٔ فعال شدن دسترسی سازمانی را ببینید.</p>

@@ -86,6 +86,9 @@ async function renderHome() {
 
 describe('the roles list', () => {
   it('names every known role in Persian and shows no raw code', async () => {
+    mockToken.current = tokenFor(Object.keys(ROLE_LABELS).filter(role => role !== 'SYSTEM_ADMIN'), {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    });
     user = makeUser();
     const { container } = await renderHome();
     const roles = container.querySelector('#roles, [aria-labelledby="roles"]') as HTMLElement;
@@ -95,6 +98,15 @@ describe('the roles list', () => {
       expect(roles.textContent).toContain(label);
     }
     expect(roles.textContent).not.toMatch(RAW_CODE);
+  });
+
+  it('does not present a tenant-only SYSTEM_ADMIN claim as a global grant', async () => {
+    mockToken.current = tokenFor(['OPERATOR', 'SYSTEM_ADMIN']);
+    user = makeUser();
+    const { container } = await renderHome();
+    expect(container.textContent).toContain(ROLE_LABELS.OPERATOR);
+    expect(container.textContent).not.toContain(ROLE_LABELS.SYSTEM_ADMIN);
+    expect(container.textContent).not.toContain('نمای دهیاری‌های استان');
   });
 
   it('draws only roles the guard acts on: one this portal does not know is not a grant (task 118)', async () => {

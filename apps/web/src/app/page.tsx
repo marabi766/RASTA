@@ -16,6 +16,8 @@ import { fetchWarehouses } from '@/server/inventory';
 import { fetchProjects } from '@/server/projects';
 import { roleLabel, userStatusLabel } from '@/lib/organization-fields';
 import { displayName, fetchCurrentUser, membershipIn } from '@/server/identity';
+import { ProvinceBoard } from '@/app/platform/ProvinceBoard';
+import { fetchProvinceSnapshot } from '@/server/province-overview';
 import { fetchOrganization } from '@/server/organizations';
 import { PortalSidebar, visiblePortalNavigation } from '@/app/PortalSidebar';
 import Link from 'next/link';
@@ -74,6 +76,12 @@ export default async function HomePage() {
   // identity's `activeOrganizationId`, nor the token's `org_id`, which a switch
   // made elsewhere moves (task 118).
   const actingOrganization = actingOrganizationId(session);
+  // The roles drawn are the ones every request is decided on: the token's for
+  // the organization this session is pinned to and every call names
+  // (`sessionRoles`, task 118) — not the membership rows, and never the
+  // token's active organization's, which a switch made elsewhere moves.
+  const roles = sessionRoles(session) ?? [];
+  const isPlatform = roles.includes('SYSTEM_ADMIN') && actingOrganization === null;
   const navigation = visiblePortalNavigation(session);
   const visiblePaths = new Set(navigation.map(({ href }) => href));
   const overviewRequests = actingOrganization ? [
@@ -81,8 +89,9 @@ export default async function HomePage() {
     {href:'/projects', label:'پروژه‌های عمرانی', read:fetchProjects},
     {href:'/inventory', label:'انبارها', read:fetchWarehouses},
   ].filter(({ href }) => visiblePaths.has(href)) : [];
-  const [result, overview] = await Promise.all([
+  const [result, province, overview] = await Promise.all([
     fetchCurrentUser(session),
+    isPlatform ? fetchProvinceSnapshot(session) : null,
     Promise.all(overviewRequests.map(async ({ href, label, read }) => {
       const response = await read(session);
       if (response.kind !== 'OK') return null;
@@ -98,12 +107,6 @@ export default async function HomePage() {
       : null;
   const organizationName = membershipName ??
     (organization?.kind === 'OK' && organization.data.id === actingOrganization ? organization.data.name : null);
-  // The roles drawn are the ones every request is decided on: the token's for
-  // the organization this session is pinned to and every call names
-  // (`sessionRoles`, task 118) — not the membership rows, and never the
-  // token's active organization's, which a switch made elsewhere moves.
-  const roles = sessionRoles(session) ?? [];
-  const isPlatform = roles.includes('SYSTEM_ADMIN') && actingOrganization === null;
   const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
   const shortcuts = workOrder.flatMap(href => {
     const item = navigation.find(entry => (entry.destination ?? entry.href) === href);
@@ -127,16 +130,26 @@ export default async function HomePage() {
       }
       sidebar={<PortalSidebar session={session} currentHref="/" />}
     >
-      <header className={styles.hero}>
-        <div className={styles.heroContent}>
-          <h1 className={styles.eyebrow}><LayoutGrid size={18} aria-hidden /> خانه</h1>
-          <p className={styles.scopeName}>{scopeName}</p>
-          {result.kind === 'USER' ? (
-            <p className={styles.welcome}><UserRound size={17} aria-hidden /> <IsolatedText>{displayName(result.user)}</IsolatedText></p>
-          ) : null}
-        </div>
-        <div className={styles.network} aria-hidden="true" />
-      </header>
+      {isPlatform ? (
+        <>
+          <header className="flex flex-wrap items-center justify-between gap-2 text-content">
+            <h1 className="flex items-center gap-2 text-xl font-bold"><LayoutGrid size={18} aria-hidden /> خانه</h1>
+            {result.kind === 'USER' && <IsolatedText>{displayName(result.user)}</IsolatedText>}
+          </header>
+          <ProvinceBoard data={province} compact />
+        </>
+      ) : (
+        <header className={styles.hero}>
+          <div className={styles.heroContent}>
+            <h1 className={styles.eyebrow}><LayoutGrid size={18} aria-hidden /> خانه</h1>
+            <p className={styles.scopeName}>{scopeName}</p>
+            {result.kind === 'USER' ? (
+              <p className={styles.welcome}><UserRound size={17} aria-hidden /> <IsolatedText>{displayName(result.user)}</IsolatedText></p>
+            ) : null}
+          </div>
+          <div className={styles.network} aria-hidden="true" />
+        </header>
+      )}
 
       {result.kind === 'USER' && !actingOrganization && !isPlatform ? (
         <Alert tone="info">
