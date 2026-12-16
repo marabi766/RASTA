@@ -1,5 +1,6 @@
 'use client';
 
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import Link from 'next/link';
 import { useCallback, useState } from 'react';
 
@@ -283,7 +284,7 @@ function OrderEntry({
     offer !== undefined && offer.currency === 'IRR' && /^[0-9]+$/.test(offer.unitPriceMinor);
   const unavailable = !offer || (state.kind === 'NOT_FOUND' && state.values.offerId === offerId);
   const stamp = offer ? ownText(offerStamps, offer.id) : undefined;
-  const valid =
+  const ready =
     !unavailable &&
     priceValid &&
     !!stamp &&
@@ -293,7 +294,8 @@ function OrderEntry({
     Number.isSafeInteger(offer.availableQuantity) &&
     Number(count) >= offer.minimumQuantity &&
     Number(count) <= offer.availableQuantity;
-  const total = valid && offer && count ? BigInt(offer.unitPriceMinor) * BigInt(count) : null;
+  const total = ready ? BigInt(offer.unitPriceMinor) * BigInt(count) : null;
+  const valid = total !== null && total > 0n && total <= MAX_AMOUNT_MINOR;
 
   return (
     <form action={action} aria-labelledby="place-order-heading" className="flex flex-col gap-4">
@@ -387,7 +389,7 @@ function OrderEntry({
             </p>
           </>
         ) : null}
-        {total !== null ? (
+        {valid ? (
           <>
             <p>
               تعداد: {toPersianDigits(count ?? '')} {product?.unit}
@@ -395,6 +397,10 @@ function OrderEntry({
             <p>جمع برآوردی: {formatMoney(total)}</p>
             <p>موجودی و شرایط هنگام ثبت دوباره توسط سامانه بررسی می‌شود.</p>
           </>
+        ) : total === 0n ? (
+          <p>مبلغ سفارش باید بیشتر از صفر باشد. پیشنهاد دیگری انتخاب کنید.</p>
+        ) : total !== null ? (
+          <p>مبلغ سفارش از سقف مجاز بیشتر است. تعداد را کاهش دهید یا پیشنهاد دیگری انتخاب کنید.</p>
         ) : (
           <p>
             {unavailable && offer

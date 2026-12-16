@@ -1,3 +1,4 @@
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { fireEvent, render, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
@@ -113,6 +114,34 @@ describe('PlaceOrderForm', () => {
       expect(queryByText(/جمع برآوردی:/)).toBeNull();
     },
   );
+
+  it.each([
+    ['0', /مبلغ سفارش باید بیشتر از صفر باشد/],
+    [String(MAX_AMOUNT_MINOR / 2n + 1n), /مبلغ سفارش از سقف مجاز بیشتر است/],
+  ] as const)('blocks an unrecordable total at unit price %s', (unitPriceMinor, reason) => {
+    const { getByRole, getByText, queryByText } = renderForm({ kind: 'IDLE' }, false, {
+      ...OFFER,
+      unitPriceMinor,
+    });
+    fireEvent.change(getByRole('combobox'), { target: { value: OFFER.id } });
+    fireEvent.change(getByRole('textbox'), { target: { value: '۲' } });
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+    expect(queryByText(/جمع برآوردی:/)).toBeNull();
+    expect(getByText(reason)).toBeInTheDocument();
+  });
+
+  it('accepts the exact maximum after reducing an overflowing quantity', () => {
+    const { getByRole, getByText } = renderForm({ kind: 'IDLE' }, false, {
+      ...OFFER,
+      unitPriceMinor: String(MAX_AMOUNT_MINOR / 7n),
+    });
+    fireEvent.change(getByRole('combobox'), { target: { value: OFFER.id } });
+    fireEvent.change(getByRole('textbox'), { target: { value: '8' } });
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+    fireEvent.change(getByRole('textbox'), { target: { value: '7' } });
+    expect(getByText(`جمع برآوردی: ${formatMoney(MAX_AMOUNT_MINOR)}`)).toBeInTheDocument();
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
+  });
 
   it('withholds the estimate when the offer price is invalid', () => {
     const { getByRole, getByText, queryByText } = renderForm({ kind: 'IDLE' }, false, {
