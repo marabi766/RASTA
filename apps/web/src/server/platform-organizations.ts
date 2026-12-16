@@ -165,6 +165,8 @@ export function fetchPlatformOrganization(
 }
 
 const pendingParams = z.strictObject({ cursor: pendingCursor.optional() });
+const MISSING_ORGANIZATION_LABEL = 'یافت نشد';
+
 // Match the organization directory's displayName contract before pairing it with an applicant.
 const organizationLabel = z.string().trim().min(2).max(200)
   .regex(/^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Nd}\p{Mark}\s‌()«»'’\-.,/\u060c]+$/u);
@@ -213,15 +215,23 @@ export async function fetchPendingMemberships(
   }
 
   const ids = new Set(items.map((item) => item.requestedOrganizationId));
-  const results = await Promise.all([...ids].map((id) => fetchPlatformOrganization(session, id)));
+  const results = await Promise.all([...ids].map(async (id) => ({
+    id,
+    result: await fetchPlatformOrganization(session, id),
+  })));
   const labels = new Map<OrganizationId, string>();
-  for (const result of results) {
+  for (const { id, result } of results) {
+    // Registration can reference an unresolved organization. Only its directory 404 is recoverable.
+    if (result.kind === 'NOT_FOUND') {
+      labels.set(id, MISSING_ORGANIZATION_LABEL);
+      continue;
+    }
     if (result.kind !== 'OK') {
       return { kind: result.kind === 'FORBIDDEN' ? 'FORBIDDEN' : 'UNAVAILABLE' };
     }
     const label = organizationLabel.safeParse(result.data.name);
     if (!label.success) return { kind: 'UNAVAILABLE' };
-    labels.set(result.data.id, label.data);
+    labels.set(id, label.data);
   }
 
   const rows: PendingMembership[] = [];

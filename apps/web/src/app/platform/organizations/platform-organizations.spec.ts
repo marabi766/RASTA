@@ -36,11 +36,13 @@ const firstId = organizationIdSchema.parse('ORG-TEST-A');
 const secondId = organizationIdSchema.parse('ORG-TEST-B');
 
 function session(organizationId: string | null, platform: boolean): WebSession {
+  // Pin a real tenant role even when testing a spurious tenant-level SYSTEM_ADMIN claim.
+  const tenantRoles = platform ? ['OPERATOR'] : ['ORGANIZATION_ADMIN', 'SYSTEM_ADMIN'];
   return {
     subject: 'USR_ORG_TEST',
     username: 'organization-reader',
     organizationId,
-    accessToken: actingAccessToken(organizationId, ['SYSTEM_ADMIN'], {
+    accessToken: actingAccessToken(organizationId, tenantRoles, {
       realm_access: { roles: platform ? ['SYSTEM_ADMIN'] : [] },
     }),
     refreshToken: 'test-refresh',
@@ -301,6 +303,49 @@ describe('pending membership directory', () => {
     expect(screen.getByText('نمونه آخر')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /صفحهٔ بعد/ })).toBeNull();
     expect(linkUrl(/ابتدای فهرست/).pathname).toBe(path);
+  });
+
+  it('keeps the mixed page and tagged cursor without disclosing missing organization IDs', async () => {
+    reply(first);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(404, 'test-missing-organization'));
+    reply(row(firstId));
+    const view = render(await directory(admin));
+
+    expect(gateway).toHaveBeenCalledTimes(3);
+    expect(screen.getAllByText('در انتظار تأیید هویت')).toHaveLength(items.length);
+    items.forEach(({ fullName, requestedOrganizationId }) => {
+      expect(screen.getByText(fullName).closest('li')).toHaveTextContent(
+        requestedOrganizationId === firstId ? 'سازمان الف' : 'یافت نشد',
+      );
+    });
+    expect(view.container.innerHTML).not.toContain(secondId);
+    expect(view.container.innerHTML).not.toContain('private-test-field');
+    expect(view.container.innerHTML).not.toContain('test-missing-organization');
+    expect(Object.fromEntries(linkUrl(/صفحهٔ بعد/).searchParams)).toEqual({
+      cursor: nextCursor, [CONTEXT_PARAM]: pageContext(admin),
+    });
+  });
+
+  it('does not treat a missing registration page as a missing organization', async () => {
+    gateway.mockRejectedValueOnce(new GatewayRequestError(404, 'test-missing-page'));
+    await expect(fetchPendingMemberships(admin, {})).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([401, 403, 503])('a missing organization cannot mask a directory error (%i)', async (status) => {
+    reply(first);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(404, 'test-missing-organization'));
+    gateway.mockRejectedValueOnce(new GatewayRequestError(status, 'test-directory-error'));
+    await expect(fetchPendingMemberships(admin, {})).resolves.toEqual({
+      kind: status === 403 ? 'FORBIDDEN' : 'UNAVAILABLE',
+    });
+  });
+
+  it('withholds the page when a lookup returns the ID of the missing organization', async () => {
+    reply(first);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(404, 'test-missing-organization'));
+    reply(row(secondId));
+    await expect(fetchPendingMemberships(admin, {})).resolves.toEqual({ kind: 'UNAVAILABLE' });
   });
 
   it('returns only the two display fields and the paging token', async () => {
