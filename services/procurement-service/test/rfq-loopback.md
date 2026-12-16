@@ -66,21 +66,60 @@ Observations stay in memory. No request headers are copied into the observations
 
 ## Blocking finding on the local gateway
 
-Evidence: executed. With RFQ disabled, all nine authenticated requests reached
-procurement. The expected result is nine gateway 403 responses and zero arrivals.
-The three lists and the buyer and invited supplier details returned 200. Another
-buyer and the uninvited supplier received 404 for detail. The invited supplier's
-stale PUT and withdrawal POST returned 409. The disabled page checks passed.
-This result applies only to the local gateway. Acceptance remains blocked.
+**Evidence: executed. Acceptance blocked.** With RFQ disabled, the rebuilt
+gateway forwarded all 12 authenticated API probes to procurement. Expect 12
+gateway refusals (403) and zero procurement arrivals. Three lists and two
+authorized details returned 200. Another buyer and an uninvited supplier got
+404 for detail. Stale submission and withdrawal returned 409. Issuance under
+`/v1/aggregations/AGG-2/rfq`, close and cancel returned 403 downstream.
+This checkout has no gateway changes since `cf41c6b` and no province profile
+loader in the gateway or shared packages. Rebuild with the integrated core
+and repeat both profiles before acceptance.
 
-Adversarial diff review against `8df329f` checked that the disabled page requests
-cannot silently reach the gateway. The test requires exactly nine gateway responses
-from the direct probes. A separate counter at procurement entry includes requests
-even if they abort or return 403. Enabled requests exercise that same counter.
-The child closes both servers and drains observations before disconnecting.
-Only refusal paths exercise writes. No change to production permissions or money handling.
+**STATUS SELF-CHECK** All 17 enabled cases passed, including invitations,
+organization changes, role refusals and deadline boundaries. Sealed data checks
+passed. Anonymous, buyer, invited and uninvited disabled page checks passed
+without gateway traffic. Adversarial review found that a downstream role
+refusal can satisfy a status-only check. Independent entry counters include
+aborted requests at each hop and are checked after draining the child. Enabled
+probes exercise both counters. The simulated lock matches organization and RFQ
+ID together. Only refusal paths exercise writes. No production changes.
 
-## Profile test evidence
+## Two-hop test evidence
+
+Tested `5029f1d0c1e7638ad4afdd34fdf36d1b4cdbb8b3`, tree
+`59f921cc27ebc9c55e66fc0caa64a2fab5aa83f8`, against clean base
+`1450b4ab7b2ac96813c631fe7b1af21822d175ee`. The web loopback changed
++96/-34 lines and the procurement fixture +6/-1. No untracked files.
+This record follows separately. Times below are UTC on 2026-12-16.
+
+| Check                 | UTC finish | Exit | Result                                                 |
+| --------------------- | ---------- | ---- | ------------------------------------------------------ |
+| Gateway build         | 06:38:52   | 0    | 8 packages                                             |
+| Initial loopback      | 06:42:47   | 1    | 19 passed, 11 failed, missing fixture lock fixed       |
+| ESLint                | 06:44:13   | 0    | Both test files                                        |
+| Procurement           | 06:44:20   | 0    | 183/183                                                |
+| Final loopback        | 06:44:29   | 1    | 24 passed, 9 failed, teardown received 12 instead of 0 |
+| Web                   | 06:44:31   | 0    | 175/175                                                |
+| Web typecheck         | 06:44:41   | 0    | Clean                                                  |
+| Contracts             | 06:44:42   | 0    | 21/21                                                  |
+| Gateway proxy         | 06:44:47   | 0    | 12/12                                                  |
+| Procurement typecheck | 06:44:53   | 0    | Clean                                                  |
+| Gateway typecheck     | 06:45:01   | 0    | Clean                                                  |
+
+Build and loopback used the commands under Running locally. The remaining
+commands match the earlier profile checks below with both procurement groups
+in one invocation and the runbook included in the format check.
+
+```bash
+(cd services/procurement-service && focused_jest src/access/access.spec.ts src/quotation/quotation.spec.ts src/rfq/{early-rejection,rfq-close.sweeper,rfq.state-machine}.spec.ts src/prisma/tenant-scope.spec.ts src/shared/{idempotency,refusal,body-parser}.spec.ts src/demand/{aggregation-window.sweeper,demand.state-machine}.spec.ts)
+bounded pnpm exec prettier --check "${files[@]}" services/procurement-service/test/rfq-loopback.md
+```
+
+No skips or timeouts. Coverage unmeasured. Only terminal summaries retained.
+Independent review, real infrastructure and integrated CI evidence remain pending.
+
+## Earlier profile test evidence
 
 Tested `7c090dcb015e201528fb88bb68163fbe49f305e9`, tree
 `87863aa915f60271d830603e7a165ced7697cdf5`, against clean base
