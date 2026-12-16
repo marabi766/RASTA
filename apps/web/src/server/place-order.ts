@@ -160,6 +160,8 @@ export const PLACE_ORDER_FIELD_MAPPING: FieldMapping<PlaceOrderField> = {
   },
   byDetailCode: {
     OFFER_VERSION_CHANGED: OFFER_CHANGED_MESSAGE,
+    SUPPLIER_NOT_ELIGIBLE:
+      'این تأمین‌کننده اکنون شرایط ثبت سفارش را ندارد. صفحه را تازه کنید و پیشنهاد دیگری برگزینید.',
   },
   byCode: {
     OPTIMISTIC_LOCK_FAILED: OFFER_CHANGED_MESSAGE,

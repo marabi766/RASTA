@@ -273,6 +273,22 @@ describe('what the service can answer', () => {
     expect(JSON.stringify(result)).not.toContain('English');
   });
 
+  it('explains changed eligibility without disclosing a supplier decision', async () => {
+    const result = await send(
+      jest.fn(async () =>
+        problem(422, 'BUSINESS_RULE_VIOLATION', 'private', [
+          { path: 'lines', code: 'SUPPLIER_NOT_ELIGIBLE', message: 'private' },
+        ]),
+      ),
+    );
+    expect(result).toMatchObject({
+      kind: 'INVALID',
+      message:
+        'این تأمین‌کننده اکنون شرایط ثبت سفارش را ندارد. صفحه را تازه کنید و پیشنهاد دیگری برگزینید.',
+    });
+    expect(JSON.stringify(result)).not.toContain('private');
+  });
+
   it('translates the self-order refusal and says it in Persian', async () => {
     const result = await send(
       jest.fn(async () =>
