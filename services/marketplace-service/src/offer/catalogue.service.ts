@@ -119,10 +119,11 @@ export class CatalogueService {
    * Catalogue search (ADR-042).
    *
    * Rank by the lowest unit price (even for PRICE_DESC) or shortest lead time
-   * among offers whose minimum fits available stock and a direct order line.
+   * among other suppliers' goods whose minimum fits stock and a direct order line.
    */
   async searchProducts(query: SearchProductsQuery): Promise<{ items: ProductView[] }> {
     assertNotAuditor();
+    const buyerOrganizationId = getOrganizationId();
 
     productSearchesTotal.inc({
       service: SERVICE_NAME,
@@ -152,7 +153,8 @@ export class CatalogueService {
                 ${query.q ? Prisma.sql`AND p.search_text ILIKE ${`%${query.q}%`}` : Prisma.empty}
               GROUP BY o.product_id
               ORDER BY MIN(${key}) FILTER (
-                WHERE o.minimum_quantity BETWEEN 1 AND ${MAX_ORDER_LINE_QUANTITY}
+                WHERE p.kind = 'GOOD' AND o.organization_id <> ${buyerOrganizationId}
+                  AND o.minimum_quantity BETWEEN 1 AND ${MAX_ORDER_LINE_QUANTITY}
                   AND o.available_quantity >= o.minimum_quantity
                   AND o.unit_price_minor <= CAST(${MAX_AMOUNT_MINOR} AS BIGINT) / NULLIF(o.minimum_quantity, 0)
               ) ${direction} NULLS LAST, o.product_id ASC
@@ -177,7 +179,12 @@ export class CatalogueService {
         ),
     );
 
-    return { items: rows.map((row) => toProductView(row, row.offers)) };
+    return {
+      items: rows.map((row) => ({
+        ...toProductView(row),
+        offers: comparisonOffers(row.offers, row.kind, buyerOrganizationId),
+      })),
+    };
   }
 
   /**
@@ -205,18 +212,20 @@ export class CatalogueService {
     return toProductView(row);
   }
 
-  /** Available offers first, with the selected sort within each group. */
+  /** Directly orderable offers first, with the selected sort within each group. */
   async offersFor(productId: string, sort: SearchProductsQuery['sort']): Promise<OfferView[]> {
     assertNotAuditor();
+    const buyerOrganizationId = getOrganizationId();
 
     const rows = await runUnscoped('a buyer compares offers across suppliers', () =>
       this.prisma.client.offer.findMany({
         where: { productId, status: 'PUBLISHED', product: { status: 'ACTIVE' } },
+        include: { product: { select: { kind: true } } },
         orderBy: orderingFor(sort),
       }),
     );
 
-    return comparisonOffers(rows);
+    return rows.length ? comparisonOffers(rows, rows[0].product.kind, buyerOrganizationId) : [];
   }
 
   // =========================================================================
@@ -768,11 +777,17 @@ type OfferRow = {
   version: number;
 };
 
-function comparisonOffers(rows: readonly OfferRow[]): OfferView[] {
+function comparisonOffers(
+  rows: readonly OfferRow[],
+  kind: ProductRow['kind'],
+  buyerOrganizationId: string,
+): OfferView[] {
   const available: OfferView[] = [];
   const unavailable: OfferView[] = [];
   for (const row of rows) {
     const fits =
+      kind === 'GOOD' &&
+      row.organizationId !== buyerOrganizationId &&
       row.minimumQuantity >= 1 &&
       row.minimumQuantity <= MAX_ORDER_LINE_QUANTITY &&
       row.availableQuantity >= row.minimumQuantity &&
@@ -783,7 +798,7 @@ function comparisonOffers(rows: readonly OfferRow[]): OfferView[] {
   return available.concat(unavailable);
 }
 
-export function toProductView(row: ProductRow, offers?: OfferRow[]): ProductView {
+export function toProductView(row: ProductRow): ProductView {
   return {
     id: row.id,
     sku: row.sku,
@@ -793,7 +808,6 @@ export function toProductView(row: ProductRow, offers?: OfferRow[]): ProductView
     kind: row.kind,
     unit: row.unit,
     status: row.status,
-    ...(offers ? { offers: comparisonOffers(offers) } : {}),
   };
 }
 

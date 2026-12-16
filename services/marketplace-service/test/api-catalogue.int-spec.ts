@@ -505,6 +505,56 @@ describe('catalogue API', () => {
       }
     });
 
+    it('ranks goods from other suppliers before LIMIT while retaining all published comparisons', async () => {
+      const category = sku();
+      const service = (await createProduct(supplierOrg, { category, kind: 'SERVICE' })).body.id;
+      const own = (await createProduct(supplierOrg, { category })).body.id;
+      const mixed = (await createProduct(supplierOrg, { category })).body.id;
+      const single = (await createProduct(supplierOrg, { category })).body.id;
+      for (const [id, org, unitPriceMinor, leadTimeDays] of [
+        [service, otherSupplierOrg, '1', 0],
+        [own, supplierOrg, '2', 1],
+        [mixed, supplierOrg, '3', 2],
+        [mixed, otherSupplierOrg, '9', 6],
+        [single, otherSupplierOrg, '6', 4],
+      ] as const) {
+        expect((await publish(id, org, { unitPriceMinor, leadTimeDays })).status).toBe(201);
+      }
+
+      for (const [org, other, first, second, unavailable] of [
+        [supplierOrg, otherSupplierOrg, single, mixed, own],
+        [otherSupplierOrg, supplierOrg, own, mixed, single],
+      ] as const) {
+        const authorization = `Bearer ${buyer(org)}`;
+        const comparison = [{ supplierOrganizationId: other }, { supplierOrganizationId: org }];
+        for (const sort of ['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC']) {
+          const ranked = sort === 'PRICE_DESC' ? [second, first] : [first, second];
+          const expected = [...ranked, ...[unavailable, service].sort()];
+          for (const limit of [1, 2, 4]) {
+            const response = await request(http)
+              .get('/v1/products')
+              .query({ category, sort, limit })
+              .set('authorization', authorization)
+              .expect(200);
+            const items: { id: string; offers: { supplierOrganizationId: string }[] }[] =
+              response.body.items;
+            expect(items.map(({ id }) => id)).toEqual(expected.slice(0, limit));
+            if (limit === 4) {
+              const offers = (id: string) => items.find((item) => item.id === id)?.offers;
+              expect(offers(mixed)).toMatchObject(comparison);
+              expect(offers(unavailable)).toMatchObject([{ supplierOrganizationId: org }]);
+              expect(offers(service)).toMatchObject([{ supplierOrganizationId: otherSupplierOrg }]);
+            }
+          }
+        }
+        const detail = await request(http)
+          .get(`/v1/products/${mixed}/offers`)
+          .set('authorization', authorization)
+          .expect(200);
+        expect(detail.body.items).toMatchObject(comparison);
+      }
+    });
+
     it('ranks by orderable offers before LIMIT even at the BIGINT boundary', async () => {
       const category = sku();
       const mixed = (await createProduct(supplierOrg, { category })).body.id;

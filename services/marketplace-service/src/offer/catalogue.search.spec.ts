@@ -13,20 +13,28 @@ function catalogue() {
     product: { findMany },
   };
   const $transaction = jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx));
-  const prisma = { client: { $transaction } } as unknown as PrismaService;
+  const findOffers = jest.fn();
+  const prisma = {
+    client: { $transaction, offer: { findMany: findOffers } },
+  } as unknown as PrismaService;
   const service = new CatalogueService(prisma, {} as EventPublisher);
-  const search = (sort?: string, roles = ['PROCUREMENT_USER']) =>
+  const asBuyer = <T>(organizationId: string, read: () => T, roles = ['PROCUREMENT_USER']) =>
     runWithContext(
       {
         correlationId: 'COR_1',
         requestId: 'REQ_1',
-        organizationId: 'ORG_BUYER',
+        organizationId,
         userId: 'USR_BUY',
         roles,
-        organizationIds: [],
+        organizationIds: [organizationId],
         authType: 'USER',
         startedAt: 0,
       } as RequestContext,
+      read,
+    );
+  const search = (sort?: string, roles?: string[], buyer = 'ORG_BUYER') =>
+    asBuyer(
+      buyer,
       () =>
         service.searchProducts(
           searchProductsQuerySchema.parse({
@@ -36,8 +44,10 @@ function catalogue() {
             limit: '2',
           }),
         ),
+      roles,
     );
-  return { search, $queryRaw, findMany, $transaction };
+  const offersFor = (buyer: string) => asBuyer(buyer, () => service.offersFor('A', 'PRICE_ASC'));
+  return { search, offersFor, findOffers, $queryRaw, findMany, $transaction };
 }
 
 describe('catalogue ranking', () => {
@@ -70,18 +80,45 @@ describe('catalogue ranking', () => {
       const field = sort === 'LEAD_TIME_ASC' ? 'lead_time_days' : 'unit_price_minor';
       const direction = sort === 'PRICE_DESC' ? 'DESC' : 'ASC';
       expect(statement).toContain(
-        `GROUP BY o.product_id ORDER BY MIN(o.${field}) FILTER ( WHERE o.minimum_quantity BETWEEN 1 AND ? ` +
+        `GROUP BY o.product_id ORDER BY MIN(o.${field}) FILTER ( ` +
+          "WHERE p.kind = 'GOOD' AND o.organization_id <> ? " +
+          'AND o.minimum_quantity BETWEEN 1 AND ? ' +
           'AND o.available_quantity >= o.minimum_quantity ' +
           'AND o.unit_price_minor <= CAST(? AS BIGINT) / NULLIF(o.minimum_quantity, 0) ' +
           `) ${direction} NULLS LAST, o.product_id ASC LIMIT ?`,
       );
-      expect(values).toEqual(['PARTS', '%واشر%', 1_000_000, MAX_AMOUNT_MINOR, 2]);
+      expect(values).toEqual(['PARTS', '%واشر%', 'ORG_BUYER', 1_000_000, MAX_AMOUNT_MINOR, 2]);
       expect(findMany).toHaveBeenCalledWith({
         where: { status: 'ACTIVE', id: { in: ['PRD_3', 'PRD_1'] } },
         include: { offers: { where: { status: 'PUBLISHED' }, orderBy: [key, { id: 'asc' }] } },
       });
       expect(items.map(({ id }) => id)).toEqual(['PRD_3', 'PRD_1']);
       expect(items[0].offers?.[0].unitPriceMinor).toBe(firstPrice.toString());
+    },
+  );
+
+  it.each([
+    { kind: 'GOOD', buyer: 'ORG_A', expected: ['ORG_B', 'ORG_A'] },
+    { kind: 'GOOD', buyer: 'ORG_B', expected: ['ORG_A', 'ORG_B'] },
+    { kind: 'SERVICE', buyer: 'ORG_A', expected: ['ORG_A', 'ORG_B'] },
+  ])(
+    'keeps both sellers and prioritizes direct orders for $kind and $buyer',
+    async ({ kind, buyer, expected }) => {
+      const { search, offersFor, findOffers, $queryRaw, findMany } = catalogue();
+      const stock = { minimumQuantity: 1, availableQuantity: 1 };
+      const offers = [
+        { ...stock, organizationId: 'ORG_A', unitPriceMinor: 1n },
+        { ...stock, organizationId: 'ORG_B', unitPriceMinor: 2n },
+      ];
+      $queryRaw.mockResolvedValue([{ productId: 'A' }]);
+      findMany.mockResolvedValue([{ id: 'A', kind, offers }]);
+      findOffers.mockResolvedValue(offers.map((offer) => ({ ...offer, product: { kind } })));
+      const { items } = await search('PRICE_ASC', undefined, buyer);
+      expect($queryRaw.mock.calls[0][0].values).toContain(buyer);
+      expect(items[0].offers?.map((row) => row.supplierOrganizationId)).toEqual(expected);
+      const detail = await offersFor(buyer);
+      expect(detail).toEqual(items[0].offers);
+      expect(detail[0]).not.toHaveProperty('product');
     },
   );
 
@@ -103,8 +140,15 @@ describe('catalogue ranking', () => {
       unitPriceMinor: 3n,
     };
     findMany.mockResolvedValue([
-      { id: 'A', offers: [empty] },
-      { id: 'B', offers: [empty, short, overCap, exact, overflow, ceiling] },
+      { id: 'A', kind: 'GOOD', offers: [empty] },
+      {
+        id: 'B',
+        kind: 'GOOD',
+        offers: [empty, short, overCap, exact, overflow, ceiling].map((offer) => ({
+          ...offer,
+          organizationId: 'ORG_OTHER',
+        })),
+      },
     ]);
     const { items } = await search();
     expect(items.map(({ id }) => id)).toEqual(['B', 'A']);
