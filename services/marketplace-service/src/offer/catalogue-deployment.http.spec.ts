@@ -15,6 +15,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { ENV } from '../tokens';
 import { OfferController, ProductController } from './catalogue.controller';
+import { OrderSupplierStanding } from '../order/order-supplier-standing';
 import { CatalogueService } from './catalogue.service';
 import { createOfferSchema, createProductSchema, updateOfferSchema } from './dto';
 
@@ -57,6 +58,7 @@ describe('catalogue deployment access', () => {
       controllers: [ProductController, OfferController],
       providers: [
         CatalogueService,
+        { provide: OrderSupplierStanding, useValue: { isEligible: jest.fn() } },
         IdempotencyStore,
         { provide: ENV, useValue: env },
         {

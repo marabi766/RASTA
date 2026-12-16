@@ -14,10 +14,16 @@ function catalogue() {
   };
   const $transaction = jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx));
   const findOffers = jest.fn();
+  const candidates = jest
+    .fn()
+    .mockResolvedValue(
+      ['ORG_A', 'ORG_B', 'ORG_OTHER'].map((organizationId) => ({ organizationId })),
+    );
+  const isEligible = jest.fn().mockResolvedValue(true);
   const prisma = {
-    client: { $transaction, offer: { findMany: findOffers } },
+    client: { $queryRaw: candidates, $transaction, offer: { findMany: findOffers } },
   } as unknown as PrismaService;
-  const service = new CatalogueService(prisma, {} as EventPublisher);
+  const service = new CatalogueService(prisma, {} as EventPublisher, { isEligible });
   const asBuyer = <T>(organizationId: string, read: () => T, roles = ['PROCUREMENT_USER']) =>
     runWithContext(
       {
@@ -47,7 +53,16 @@ function catalogue() {
       roles,
     );
   const offersFor = (buyer: string) => asBuyer(buyer, () => service.offersFor('A', 'PRICE_ASC'));
-  return { search, offersFor, findOffers, $queryRaw, findMany, $transaction };
+  return {
+    candidates,
+    isEligible,
+    search,
+    offersFor,
+    findOffers,
+    $queryRaw,
+    findMany,
+    $transaction,
+  };
 }
 
 describe('catalogue ranking', () => {
@@ -85,9 +100,18 @@ describe('catalogue ranking', () => {
           'AND o.minimum_quantity BETWEEN 1 AND ? ' +
           'AND o.available_quantity >= o.minimum_quantity ' +
           'AND o.unit_price_minor <= CAST(? AS BIGINT) / NULLIF(o.minimum_quantity, 0) ' +
+          'AND o.organization_id = ANY(?::text[]) ' +
           `) ${direction} NULLS LAST, o.product_id ASC LIMIT ?`,
       );
-      expect(values).toEqual(['PARTS', '%واشر%', 'ORG_BUYER', 1_000_000, MAX_AMOUNT_MINOR, 2]);
+      expect(values).toEqual([
+        'PARTS',
+        '%واشر%',
+        'ORG_BUYER',
+        1_000_000,
+        MAX_AMOUNT_MINOR,
+        ['ORG_A', 'ORG_B', 'ORG_OTHER'],
+        2,
+      ]);
       expect(findMany).toHaveBeenCalledWith({
         where: { status: 'ACTIVE', id: { in: ['PRD_3', 'PRD_1'] } },
         include: { offers: { where: { status: 'PUBLISHED' }, orderBy: [key, { id: 'asc' }] } },
@@ -181,9 +205,66 @@ describe('catalogue ranking', () => {
     expect(findMany).not.toHaveBeenCalled();
   });
 
+  it('checks all candidates before ranking, keeping suspended, expired and unknown comparisons', async () => {
+    const { candidates, isEligible, search, offersFor, findOffers, $queryRaw, findMany } =
+      catalogue();
+    const sellers = ['SUSPENDED', 'EXPIRED', 'UNKNOWN', 'ELIGIBLE'];
+    const offers = [...sellers, 'NEW'].map((organizationId, index) => ({
+      organizationId,
+      minimumQuantity: 1,
+      availableQuantity: 1,
+      unitPriceMinor: BigInt(index + 1),
+      leadTimeDays: index,
+    }));
+    candidates.mockResolvedValue(sellers.map((organizationId) => ({ organizationId })));
+    isEligible.mockImplementation(async (id: string) => {
+      if (id === 'UNKNOWN') throw new Error('unavailable');
+      return id === 'ELIGIBLE';
+    });
+    $queryRaw.mockResolvedValue([{ productId: 'A' }]);
+    findMany.mockResolvedValue([{ id: 'A', kind: 'GOOD', offers }]);
+    findOffers.mockResolvedValue(offers.map((offer) => ({ ...offer, product: { kind: 'GOOD' } })));
+
+    const { items } = await search('LEAD_TIME_ASC');
+    const discovery = candidates.mock.calls[0][0];
+    expect(discovery.sql).toContain('SELECT DISTINCT o.organization_id');
+    expect(discovery.sql).toContain("o.status = 'PUBLISHED'");
+    expect(discovery.sql).not.toContain('LIMIT');
+    expect(discovery.values).toEqual(['PARTS', '%واشر%', 'ORG_BUYER', 1_000_000, MAX_AMOUNT_MINOR]);
+    expect(isEligible.mock.calls).toEqual(sellers.map((id) => [id]));
+    expect($queryRaw.mock.calls[0][0].values.at(-2)).toEqual(['ELIGIBLE']);
+    const expected = ['ELIGIBLE', 'SUSPENDED', 'EXPIRED', 'UNKNOWN', 'NEW'].map((id) => ({
+      supplierOrganizationId: id,
+      supplierQualification: id === 'ELIGIBLE' ? 'QUALIFIED' : 'UNAVAILABLE',
+    }));
+    expect(items[0].offers).toMatchObject(expected);
+    expect(await offersFor('ORG_BUYER')).toMatchObject(expected);
+  });
+
+  it('rechecks standing on each search and preserves comparisons after approval lapses', async () => {
+    const { candidates, isEligible, search, $queryRaw, findMany } = catalogue();
+    const seller = { organizationId: 'ORG_A' };
+    candidates.mockResolvedValue([seller, seller]);
+    isEligible.mockResolvedValueOnce(true).mockResolvedValue(false);
+    $queryRaw.mockResolvedValue([{ productId: 'A' }]);
+    findMany.mockResolvedValue([
+      {
+        id: 'A',
+        kind: 'GOOD',
+        offers: [{ ...seller, minimumQuantity: 1, availableQuantity: 1, unitPriceMinor: 5n }],
+      },
+    ]);
+    expect((await search()).items[0].offers?.[0].supplierQualification).toBe('QUALIFIED');
+    expect((await search()).items[0].offers?.[0].supplierQualification).toBe('UNAVAILABLE');
+    expect(isEligible).toHaveBeenCalledTimes(2);
+    expect($queryRaw.mock.calls[1][0].values.at(-2)).toEqual([]);
+  });
+
   it('denies auditors before ranking offers', async () => {
-    const { search, $transaction } = catalogue();
+    const { search, $transaction, candidates, isEligible } = catalogue();
     await expect(search(undefined, ['AUDITOR'])).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(candidates).not.toHaveBeenCalled();
+    expect(isEligible).not.toHaveBeenCalled();
     expect($transaction).not.toHaveBeenCalled();
   });
 });

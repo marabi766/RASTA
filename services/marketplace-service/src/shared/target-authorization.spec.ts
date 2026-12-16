@@ -333,7 +333,11 @@ function setup(
     {} as never,
   );
   const sales = new OrderController(orders, { signal } as never, store, env);
-  const catalogue = new OfferController(new CatalogueService(prisma, {} as never), store, env);
+  const catalogue = new OfferController(
+    new CatalogueService(prisma, {} as never, { isEligible: async () => false }),
+    store,
+    env,
+  );
   const filing = new OrderReturnsController(returns, store, env);
   const decisions = new ReturnController(returns, store, env);
   const commands = {

@@ -22,6 +22,8 @@ import {
   submitReviewSchema,
 } from '../order/dto';
 import {
+  cataloguePageSchema,
+  comparisonPageSchema,
   createOfferSchema,
   createProductSchema,
   listOwnOffersQuerySchema,
@@ -104,6 +106,8 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
 };
 
 const SUCCESS_SCHEMAS: Record<string, JsonSchema> = {
+  'GET /v1/products': toJsonSchema(cataloguePageSchema),
+  'GET /v1/products/{id}/offers': toJsonSchema(comparisonPageSchema),
   'GET /v1/offers': toJsonSchema(ownOffersPageSchema),
   'POST /v1/offers': toJsonSchema(sellerOfferSchema),
   'PATCH /v1/offers/{id}': toJsonSchema(sellerOfferSchema),

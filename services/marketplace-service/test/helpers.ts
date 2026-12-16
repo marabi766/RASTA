@@ -206,7 +206,7 @@ export function wire(
     { assertSimulated: async () => undefined },
   );
   const returns = new ReturnService(prisma, new ReturnRepository(prisma), events, env, goods);
-  const catalogue = new CatalogueService(prisma, events);
+  const catalogue = new CatalogueService(prisma, events, { isEligible: async () => false });
 
   return { prisma, env, events, idempotency, repository, orders, returns, catalogue };
 }

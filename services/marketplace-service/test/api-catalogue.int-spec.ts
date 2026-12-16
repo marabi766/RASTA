@@ -28,16 +28,17 @@ describe('catalogue API', () => {
   let http: Server;
 
   const supplierOrg = apiTenant('CAT-SUP');
+  const suspendedOrg = apiTenant('CAT-SUSPENDED');
   const otherSupplierOrg = apiTenant('CAT-SUP2');
   const buyerOrg = apiTenant('CAT-BUY');
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi([supplierOrg, otherSupplierOrg]);
     http = harness.app.getHttpServer() as Server;
   });
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [supplierOrg, otherSupplierOrg, buyerOrg]);
+    await cleanup(harness.prisma, [supplierOrg, otherSupplierOrg, suspendedOrg, buyerOrg]);
     await harness.close();
   });
 
@@ -454,6 +455,10 @@ describe('catalogue API', () => {
       const high = '9007199254740997';
       const premium = '10000000000000000';
       for (const [id, org, unitPriceMinor, leadTimeDays, visible] of [
+        // The lowest price and fastest delivery belong to an ineligible seller.
+        // On c this must not displace b at limit one or lower c's descending rank.
+        [c, suspendedOrg, '1', 0, true],
+        [e, suspendedOrg, '1', 0, true],
         [a, supplierOrg, mid, 3, true],
         [b, supplierOrg, low, 5, true],
         [b, otherSupplierOrg, premium, 1, true],
@@ -499,7 +504,11 @@ describe('catalogue API', () => {
             expect(prices(a)).toEqual([mid, '1']);
             expect(prices(d)).toEqual([mid, '2']);
             expect(prices(b)).toEqual(sort === 'PRICE_ASC' ? [low, premium] : [premium, low]);
-            expect(prices(c)).toEqual([high]);
+            expect(prices(c)).toEqual([high, '1']);
+            expect(items.find(({ id }) => id === c)?.offers).toMatchObject([
+              { supplierOrganizationId: supplierOrg, supplierQualification: 'QUALIFIED' },
+              { supplierOrganizationId: suspendedOrg, supplierQualification: 'UNAVAILABLE' },
+            ]);
           }
         }
       }

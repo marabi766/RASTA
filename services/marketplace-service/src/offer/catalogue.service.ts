@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { Prisma } from '../generated/prisma';
@@ -9,6 +9,7 @@ import { MARKETPLACE_EVENTS } from '../events/events';
 import { assertNotAuditor, assertOfferOwner, hasPlatformScope } from '../access/access';
 import { SERVICE_NAME } from '../config/env';
 import { productSearchesTotal } from '../observability/metrics';
+import { OrderSupplierStanding } from '../order/order-supplier-standing';
 import { MAX_ORDER_LINE_QUANTITY } from '../order/dto';
 import type {
   CreateOfferDto,
@@ -23,6 +24,8 @@ import type {
 } from './dto';
 import { isUniqueViolation } from '../shared/prisma-errors';
 import { hashCallerRequest, invalidReplay, type RecordResponse } from '../shared/idempotency';
+
+const MAX_CONCURRENT_STANDING_CHECKS = 6;
 
 // Price history omits stock and status. Pin the entire seller view, including
 // the assigned ID and revision, to the caller and validated request. The store
@@ -48,6 +51,8 @@ export class CatalogueService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: EventPublisher,
+    @Inject(OrderSupplierStanding)
+    private readonly standing: Pick<OrderSupplierStanding, 'isEligible'>,
   ) {}
 
   // =========================================================================
@@ -119,7 +124,7 @@ export class CatalogueService {
    * Catalogue search (ADR-042).
    *
    * Rank by the lowest unit price (even for PRICE_DESC) or shortest lead time
-   * among other suppliers' goods whose minimum fits stock and a direct order line.
+   * among verified GOODS_SUPPLY suppliers other than the buyer, using only goods whose minimum fits stock and a direct order line.
    */
   async searchProducts(query: SearchProductsQuery): Promise<{ items: ProductView[] }> {
     assertNotAuditor();
@@ -131,6 +136,27 @@ export class CatalogueService {
     });
 
     const orderBy = orderingFor(query.sort);
+    const matching = Prisma.sql`FROM offer o JOIN product p ON p.id = o.product_id
+      WHERE o.status = 'PUBLISHED' AND p.status = 'ACTIVE'
+        ${query.category ? Prisma.sql`AND p.category = ${query.category}` : Prisma.empty}
+        ${query.q ? Prisma.sql`AND p.search_text ILIKE ${`%${query.q}%`}` : Prisma.empty}`;
+    const attainable = Prisma.sql`p.kind = 'GOOD' AND o.organization_id <> ${buyerOrganizationId}
+      AND o.minimum_quantity BETWEEN 1 AND ${MAX_ORDER_LINE_QUANTITY}
+      AND o.available_quantity >= o.minimum_quantity
+      AND o.unit_price_minor <= CAST(${MAX_AMOUNT_MINOR} AS BIGINT) / NULLIF(o.minimum_quantity, 0)`;
+    // Discover every possible contributor before LIMIT. Keep network I/O out
+    // of both the unscoped read and the ranking transaction. A newly published
+    // seller absent from this check is comparison-only until the next search.
+    const candidates = await runUnscoped(
+      'identify suppliers of published goods matching this buyer search',
+      () =>
+        this.prisma.client.$queryRaw<{ organizationId: string }[]>(Prisma.sql`
+        SELECT DISTINCT o.organization_id AS "organizationId"
+        ${matching} AND ${attainable}
+      `),
+    );
+    const eligible = await this.eligibleSuppliers(candidates);
+
     const rows = await runUnscoped(
       'buyers rank active catalogue products and compare only published offers across suppliers',
       () =>
@@ -147,16 +173,10 @@ export class CatalogueService {
             const direction = query.sort === 'PRICE_DESC' ? Prisma.sql`DESC` : Prisma.sql`ASC`;
             const ranked = await tx.$queryRaw<{ productId: string }[]>(Prisma.sql`
               SELECT o.product_id AS "productId"
-              FROM offer o JOIN product p ON p.id = o.product_id
-              WHERE o.status = 'PUBLISHED' AND p.status = 'ACTIVE'
-                ${query.category ? Prisma.sql`AND p.category = ${query.category}` : Prisma.empty}
-                ${query.q ? Prisma.sql`AND p.search_text ILIKE ${`%${query.q}%`}` : Prisma.empty}
+              ${matching}
               GROUP BY o.product_id
               ORDER BY MIN(${key}) FILTER (
-                WHERE p.kind = 'GOOD' AND o.organization_id <> ${buyerOrganizationId}
-                  AND o.minimum_quantity BETWEEN 1 AND ${MAX_ORDER_LINE_QUANTITY}
-                  AND o.available_quantity >= o.minimum_quantity
-                  AND o.unit_price_minor <= CAST(${MAX_AMOUNT_MINOR} AS BIGINT) / NULLIF(o.minimum_quantity, 0)
+                WHERE ${attainable} AND o.organization_id = ANY(${[...eligible]}::text[])
               ) ${direction} NULLS LAST, o.product_id ASC
               LIMIT ${query.limit}
             `);
@@ -182,7 +202,7 @@ export class CatalogueService {
     return {
       items: rows.map((row) => ({
         ...toProductView(row),
-        offers: comparisonOffers(row.offers, row.kind, buyerOrganizationId),
+        offers: comparisonOffers(row.offers, row.kind, buyerOrganizationId, eligible),
       })),
     };
   }
@@ -225,7 +245,31 @@ export class CatalogueService {
       }),
     );
 
-    return rows.length ? comparisonOffers(rows, rows[0].product.kind, buyerOrganizationId) : [];
+    if (!rows.length) return [];
+    const kind = rows[0].product.kind;
+    const eligible = await this.eligibleSuppliers(
+      rows.filter((row) => fitsDirectOrder(row, kind, buyerOrganizationId)),
+    );
+    return comparisonOffers(rows, kind, buyerOrganizationId, eligible);
+  }
+
+  private async eligibleSuppliers(
+    candidates: readonly { organizationId: string }[],
+  ): Promise<ReadonlySet<string>> {
+    const sellers = new Set(candidates.map(({ organizationId }) => organizationId));
+    const pending = sellers.values();
+    const eligible = new Set<string>();
+    const check = async (): Promise<void> => {
+      for (const id of pending) {
+        // Only a fresh positive decision may contribute terms. A failed
+        // lookup leaves this seller visible without disclosing the reason.
+        if (await this.standing.isEligible(id).catch(() => false)) eligible.add(id);
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(sellers.size, MAX_CONCURRENT_STANDING_CHECKS) }, check),
+    );
+    return eligible;
   }
 
   // =========================================================================
@@ -777,23 +821,35 @@ type OfferRow = {
   version: number;
 };
 
+function fitsDirectOrder(
+  row: OfferRow,
+  kind: ProductRow['kind'],
+  buyerOrganizationId: string,
+): boolean {
+  return (
+    kind === 'GOOD' &&
+    row.organizationId !== buyerOrganizationId &&
+    row.minimumQuantity >= 1 &&
+    row.minimumQuantity <= MAX_ORDER_LINE_QUANTITY &&
+    row.availableQuantity >= row.minimumQuantity &&
+    row.unitPriceMinor * BigInt(row.minimumQuantity) <= MAX_AMOUNT_MINOR
+  );
+}
+
 function comparisonOffers(
   rows: readonly OfferRow[],
   kind: ProductRow['kind'],
   buyerOrganizationId: string,
+  eligible: ReadonlySet<string>,
 ): OfferView[] {
   const available: OfferView[] = [];
   const unavailable: OfferView[] = [];
   for (const row of rows) {
-    const fits =
-      kind === 'GOOD' &&
-      row.organizationId !== buyerOrganizationId &&
-      row.minimumQuantity >= 1 &&
-      row.minimumQuantity <= MAX_ORDER_LINE_QUANTITY &&
-      row.availableQuantity >= row.minimumQuantity &&
-      row.unitPriceMinor * BigInt(row.minimumQuantity) <= MAX_AMOUNT_MINOR;
-    const group = fits ? available : unavailable;
-    group.push(toOfferView(row));
+    const qualified =
+      eligible.has(row.organizationId) && fitsDirectOrder(row, kind, buyerOrganizationId);
+    const view = toOfferView(row);
+    if (qualified) available.push({ ...view, supplierQualification: 'QUALIFIED' });
+    else unavailable.push(view);
   }
   return available.concat(unavailable);
 }
@@ -815,7 +871,7 @@ function toSellerOfferView(row: OfferRow & { updatedAt: Date }): SellerOfferView
   return { ...toOfferView(row), revision: row.updatedAt.toISOString() };
 }
 
-export function toOfferView(row: OfferRow): OfferView {
+export function toOfferView(row: OfferRow): Omit<SellerOfferView, 'revision'> {
   return {
     id: row.id,
     productId: row.productId,

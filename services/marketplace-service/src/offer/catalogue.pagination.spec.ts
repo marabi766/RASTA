@@ -45,6 +45,7 @@ function fixture(count: number) {
   const service = new CatalogueService(
     { client: { offer: { findMany } } } as unknown as PrismaService,
     {} as EventPublisher,
+    { isEligible: async () => false },
   );
   function list(
     query: unknown,

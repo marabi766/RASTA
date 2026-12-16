@@ -136,17 +136,15 @@ const offerViewSchema = z.object({
   minimumQuantity: z.number().int(),
   status: z.string(),
   version: z.number().int(),
-  /**
-   * Whether the supplier's qualification could be established (ADR-041).
-   *
-   * Always `UNAVAILABLE` until supplier-service exists — never `false`. A
-   * `false` would say the check ran and the supplier failed it, and a UI
-   * rendering "unverified" on that basis would be reporting something nobody
-   * checked.
-   */
+  // Seller reads and immutable write receipts never carry live standing.
   supplierQualification: z.literal('UNAVAILABLE'),
 });
-export type OfferView = z.infer<typeof offerViewSchema>;
+// Buyer comparisons disclose only a positive current GOODS_SUPPLY check.
+const comparisonOfferSchema = offerViewSchema.extend({
+  supplierQualification: z.enum(['QUALIFIED', 'UNAVAILABLE']),
+});
+export type OfferView = z.infer<typeof comparisonOfferSchema>;
+export const comparisonPageSchema = z.object({ items: z.array(comparisonOfferSchema) });
 
 export const sellerOfferSchema = offerViewSchema.extend({ revision: offerRevision });
 export type SellerOfferView = z.infer<typeof sellerOfferSchema>;
@@ -176,6 +174,10 @@ export const productReceiptSchema = z.object({
   kind: z.string(),
   unit: z.string(),
   status: z.string(),
+});
+
+export const cataloguePageSchema = z.object({
+  items: z.array(productReceiptSchema.extend({ offers: z.array(comparisonOfferSchema) })),
 });
 
 export interface ProductView {

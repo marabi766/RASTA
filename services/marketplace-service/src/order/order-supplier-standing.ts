@@ -26,7 +26,7 @@ export class OrderSupplierStanding {
     private readonly tokens: InternalTokenService,
   ) {}
 
-  async assertEligible(organizationId: string): Promise<void> {
+  async isEligible(organizationId: string): Promise<boolean> {
     const sender = await new InternalHttpClient(this.tokens).authorize({
       from: SERVICE_NAME,
       to: SUPPLIER_SERVICE,
@@ -35,7 +35,7 @@ export class OrderSupplierStanding {
     });
     const url =
       this.env.SUPPLIER_SERVICE_URL.replace(/\/+$/, '') + '/v1/suppliers/order-eligibility';
-    const eligible = await upstreamExchange(
+    return upstreamExchange(
       SUPPLIER_SERVICE,
       this.env.MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS,
       (signal) =>
@@ -67,7 +67,10 @@ export class OrderSupplierStanding {
         return parsed.data.eligible;
       },
     );
-    if (!eligible) {
+  }
+
+  async assertEligible(organizationId: string): Promise<void> {
+    if (!(await this.isEligible(organizationId))) {
       const message = 'Supplier is not eligible for this order';
       throw new RastaError(ERROR_CODES.BUSINESS_RULE_VIOLATION, message, {
         details: [{ path: 'lines', code: 'SUPPLIER_NOT_ELIGIBLE', message }],

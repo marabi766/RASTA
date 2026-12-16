@@ -106,7 +106,11 @@ function harness(existingOffer = offerRow()) {
     ),
   } as unknown as EventPublisher;
 
-  return { tx, enqueued, service: new CatalogueService(prisma, events) };
+  return {
+    tx,
+    enqueued,
+    service: new CatalogueService(prisma, events, { isEligible: async () => false }),
+  };
 }
 
 function replayHarness(initial = offerRow()) {

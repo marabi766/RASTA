@@ -80,7 +80,7 @@ export class ProductController {
     description:
       'Rank products before limiting by lowest unit price (PRICE_ASC by default or PRICE_DESC) ' +
       'or shortest lead time (LEAD_TIME_ASC) among published goods from other organizations ' +
-      'whose minimum fits stock, ' +
+      'with verified current GOODS_SUPPLY eligibility whose minimum fits stock, ' +
       'the direct order quantity limit and the maximum order amount. ' +
       'Products and offers unavailable for direct ordering remain visible and come last. ' +
       'Product ties use ascending ID. Offers follow the selected sort within each availability group.',
@@ -108,7 +108,7 @@ export class ProductController {
     summary: 'Offers for one product',
     description:
       'Published offers from every supplier, with directly orderable goods from other organizations first. ' +
-      'Each group defaults to cheapest first.',
+      'Only verified GOODS_SUPPLY sellers qualify. Each group defaults to cheapest first.',
   })
   async offers(
     @Param('id') productId: string,

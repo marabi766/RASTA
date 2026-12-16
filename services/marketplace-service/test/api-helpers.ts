@@ -242,7 +242,7 @@ const inertWorker = {
   stop: async () => undefined,
 };
 
-export async function startApi(eligibleSupplier?: string): Promise<ApiHarness> {
+export async function startApi(eligibleSupplier?: string | readonly string[]): Promise<ApiHarness> {
   applyEnvironment();
   // The owner of a return's goods, asked before an AUTHORIZED return is cancelled and when a
   // dispatch reservation is reconciled (Q-133 (9)): a stand-in on a real port that verifies this

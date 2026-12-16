@@ -21,8 +21,11 @@ export interface OrderUpstreams {
 /** Read-only placement probes. No payment or workflow routes exist on this listener. */
 export async function startOrderUpstreams(
   secret: string,
-  eligibleSupplier?: string,
+  eligibleSupplier?: string | readonly string[],
 ): Promise<OrderUpstreams> {
+  const eligible = new Set(
+    typeof eligibleSupplier === 'string' ? [eligibleSupplier] : eligibleSupplier,
+  );
   const tokens = new InternalTokenService(secret, 'rasta-internal', 300);
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -61,12 +64,12 @@ export async function startOrderUpstreams(
     }
     fixture.eligibilityChecks.push(organizationId);
     if (fixture.supplier === 'unavailable') return send(503);
-    if (fixture.supplier === 'wrong-tenant' && organizationId === eligibleSupplier) {
+    if (fixture.supplier === 'wrong-tenant' && eligible.has(organizationId)) {
       return send(200, { organizationId: OTHER_SUPPLIER, eligible: true });
     }
     return send(200, {
       organizationId,
-      eligible: organizationId === eligibleSupplier && fixture.supplier === 'eligible',
+      eligible: eligible.has(organizationId) && fixture.supplier === 'eligible',
     });
   }
 
