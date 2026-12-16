@@ -1,5 +1,6 @@
 import { QUOTATION_RECEIPT_GENESIS_LABEL } from '@rasta/contracts';
-import { SealingScheme, type SealingLabels } from '@rasta/sealing';
+import { SealingScheme, type SealedEnvelope, type SealingLabels } from '@rasta/sealing';
+import type { Quotation } from '../generated/prisma';
 
 /**
  * The domain-separation labels of a quotation (ADR-070 § 4; plan PR 4: procurement puts its own
@@ -18,6 +19,19 @@ export const QUOTATION_SEALING_LABELS: SealingLabels = Object.freeze({
 
 /** An RFQ is the scheme's scope, a quotation its entry, the supplier organization its submitter. */
 export const QUOTATION_SEALING = new SealingScheme(QUOTATION_SEALING_LABELS);
+
+export function quotationEnvelope(row: Quotation): SealedEnvelope {
+  return {
+    version: row.sealVersion,
+    keyId: row.keyId,
+    nonce: Buffer.from(row.nonce),
+    tag: Buffer.from(row.tag),
+    ciphertext: Buffer.from(row.ciphertext),
+    wrappedContentKey: Buffer.from(row.wrappedContentKey),
+    contentCommitment: row.contentCommitment,
+    ciphertextSha256: row.ciphertextSha256,
+  };
+}
 
 export const SHA256_HEX = /^[0-9a-f]{64}$/;
 

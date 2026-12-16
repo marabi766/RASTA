@@ -1,7 +1,7 @@
 import { createHash, createPrivateKey } from 'node:crypto';
 import { quotationWithdrawnPayloadSchema } from '@rasta/contracts';
 import { RastaError } from '@rasta/nest-common';
-import { SealingError, type SealedEnvelope } from '@rasta/sealing';
+import { SealingError } from '@rasta/sealing';
 import { MAX_INVITEES_LIMIT } from '../config/env';
 import type { Quotation, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
@@ -12,7 +12,7 @@ import type { RfqChain } from '../rfq/rfq-evidence.client';
 import { deadlinePassed } from '../rfq/rfq.state-machine';
 import { matchesIssuedCriteria } from '../rfq/views';
 import { confirmsWithdrawal, withdrawalScope } from './withdrawal-evidence';
-import { QUOTATION_SEALING } from './sealing';
+import { QUOTATION_SEALING, quotationEnvelope } from './sealing';
 
 export function integrityFailure(): never {
   throw RastaError.businessRule('RFQ receipt verification failed', { reason: 'INTEGRITY' });
@@ -39,19 +39,6 @@ export async function lockOpeningRows(tx: ExtendedPrismaClient, rfq: Rfq): Promi
   await tx.$queryRaw`SELECT position FROM rfq_criterion WHERE organization_id=${rfq.organizationId} AND rfq_id=${rfq.id} ORDER BY position FOR SHARE`;
   const { endpoint } = withdrawalScope(rfq.organizationId, rfq.id);
   await tx.$queryRaw`SELECT key FROM idempotency_key WHERE organization_id=${rfq.organizationId} AND endpoint=${endpoint} ORDER BY key FOR SHARE`;
-}
-
-function envelope(row: Quotation): SealedEnvelope {
-  return {
-    version: row.sealVersion,
-    keyId: row.keyId,
-    nonce: Buffer.from(row.nonce),
-    tag: Buffer.from(row.tag),
-    ciphertext: Buffer.from(row.ciphertext),
-    wrappedContentKey: Buffer.from(row.wrappedContentKey),
-    contentCommitment: row.contentCommitment,
-    ciphertextSha256: row.ciphertextSha256,
-  };
 }
 
 /** Withdrawal is terminal and appends no receipt. Match the entire set, including
@@ -162,7 +149,7 @@ export async function openingSnapshot(
       row.keyId !== rfq.keyId ||
       link.ciphertextSha256 !== row.ciphertextSha256 ||
       link.contentCommitment !== row.contentCommitment ||
-      QUOTATION_SEALING.ciphertextDigest(envelope(row)) !== link.ciphertextSha256 ||
+      QUOTATION_SEALING.ciphertextDigest(quotationEnvelope(row)) !== link.ciphertextSha256 ||
       (row.status === 'WITHDRAWN') !== (row.withdrawnAt !== null) ||
       !['SUBMITTED', 'WITHDRAWN'].includes(row.status)
     )
@@ -246,7 +233,7 @@ export function verifyEnvelopes(
             revision: row.revision,
             keyId: rfq.keyId,
           },
-          sealed: envelope(row),
+          sealed: quotationEnvelope(row),
           receipts,
         });
       }

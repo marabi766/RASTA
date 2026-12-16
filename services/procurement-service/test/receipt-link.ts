@@ -7,6 +7,7 @@ export function receiptLink(
   revision: number,
   receivedAt: Date,
   predecessor?: { seq: number; receipt: string },
+  digests = { ciphertextSha256: 'a'.repeat(64), contentCommitment: 'b'.repeat(64) },
 ): {
   seq: number;
   previousReceipt: string;
@@ -14,7 +15,8 @@ export function receiptLink(
   ciphertextSha256: string;
   contentCommitment: string;
 } {
-  const evidence = { ciphertextSha256: 'a'.repeat(64), contentCommitment: 'b'.repeat(64) };
+  const { ciphertextSha256, contentCommitment } = digests;
+  const evidence = { ciphertextSha256, contentCommitment };
   const digest = (previous: string, version: number): string =>
     QUOTATION_SEALING.nextReceipt(rfqId, previous, {
       entryId: quotationId,

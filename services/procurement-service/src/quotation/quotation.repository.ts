@@ -9,7 +9,12 @@ import type {
 } from '../generated/prisma';
 import { MAX_CRITERIA } from '../rfq/dto';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
-import { matchesReceipt, type ReceiptEvidence } from './sealing';
+import {
+  matchesReceipt,
+  QUOTATION_SEALING,
+  quotationEnvelope,
+  type ReceiptEvidence,
+} from './sealing';
 import { withdrawalEndpoint } from './withdrawal-evidence';
 
 export class QuotationWindowClosed extends Error {}
@@ -371,15 +376,18 @@ export class QuotationRepository {
     );
   }
 
-  /** Confirm only a link matching the sealed revision, as in receiptSnapshot. */
+  /** Bind the stored bytes to the receipt before a revision can overwrite them. */
   async receiptOf(tx: ExtendedPrismaClient, quotation: Quotation): Promise<string | null> {
+    const digest = QUOTATION_SEALING.ciphertextDigest(quotationEnvelope(quotation));
+    if (digest !== quotation.ciphertextSha256) return null;
+
     const link = await runUnscoped(OWN_QUOTATION, () =>
       linkedReceipt(tx, {
         organizationId: quotation.organizationId,
         rfqId: quotation.rfqId,
         quotationId: quotation.id,
         revision: quotation.revision,
-        ciphertextSha256: quotation.ciphertextSha256,
+        ciphertextSha256: digest,
         contentCommitment: quotation.contentCommitment,
         receivedAt: quotation.receivedAt,
       }),

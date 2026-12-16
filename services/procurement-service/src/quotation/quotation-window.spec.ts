@@ -320,13 +320,32 @@ describe('receipt evidence under the RFQ append lock', () => {
     const f = fixture('revise', 4, 1);
     const { own, repository, tx } = f;
     f.receiptOf.mockRestore();
-    const first = receiptLink(own.rfqId, own.id, own.revision, own.receivedAt);
-    Object.assign(own, {
-      ciphertextSha256: first.ciphertextSha256,
-      contentCommitment: first.contentCommitment,
+    const sealed = QUOTATION_SEALING.seal({
+      publicKeyPem,
+      binding: {
+        scopeId: own.rfqId,
+        entryId: own.id,
+        submitterId: own.supplierOrganizationId,
+        revision: own.revision,
+        keyId: f.rfq.keyId,
+      },
+      content: {
+        unitPriceMinor: '2',
+        answers: f.locked.map(({ code }) => ({ criterionCode: code, answer: 'yes' })),
+      },
+    });
+    const lockedQuote = Object.assign(own, {
+      sealVersion: sealed.version,
+      keyId: sealed.keyId,
+      nonce: new Uint8Array(sealed.nonce),
+      ciphertext: new Uint8Array(sealed.ciphertext),
+      tag: new Uint8Array(sealed.tag),
+      wrappedContentKey: new Uint8Array(sealed.wrappedContentKey),
+      contentCommitment: sealed.contentCommitment,
+      ciphertextSha256: sealed.ciphertextSha256,
     });
     const current = {
-      ...first,
+      ...receiptLink(own.rfqId, own.id, own.revision, own.receivedAt, undefined, sealed),
       organizationId: own.organizationId,
       rfqId: own.rfqId,
       quotationId: own.id,
@@ -351,27 +370,34 @@ describe('receipt evidence under the RFQ append lock', () => {
       repository.findOwn.mockResolvedValue({ ...own, ...data });
       return { count: 1 };
     });
-    return { ...f, current, links };
+    return { ...f, lockedQuote, current, links };
   }
 
-  it.each(['missing', 'corrupt'] as const)(
-    'rejects a %s receipt before any write or reseal',
-    async (fault) => {
-      const f = revisionFixture();
-      const seal = jest.spyOn(SealingScheme.prototype, 'seal');
-      if (fault === 'missing') f.links.pop();
-      else f.current.receipt = '0'.repeat(64);
+  it.each([
+    'missing receipt',
+    'corrupt receipt',
+    'ciphertext',
+    'tag',
+    'nonce',
+    'wrappedContentKey',
+    'keyId',
+  ] as const)('rejects damaged evidence (%s) before any write or reseal', async (fault) => {
+    const f = revisionFixture();
+    const seal = jest.spyOn(SealingScheme.prototype, 'seal');
+    if (fault === 'missing receipt') f.links.pop();
+    else if (fault === 'corrupt receipt') f.current.receipt = '0'.repeat(64);
+    else if (fault === 'keyId') f.lockedQuote.keyId = 'RFK_OTHER';
+    else f.lockedQuote[fault][0]! ^= 1;
 
-      await expect(f.run()).rejects.toMatchObject({
-        status: 500,
-        message: 'Quotation receipt is inconsistent',
-      });
-      expect(f.fence.hold).toHaveBeenCalledWith(f.tx);
-      expect(seal).not.toHaveBeenCalled();
-      expect(f.tx.$queryRaw).not.toHaveBeenCalled();
-      f.expectNoEffects();
-    },
-  );
+    await expect(f.run()).rejects.toMatchObject({
+      status: 500,
+      message: 'Quotation receipt is inconsistent',
+    });
+    expect(f.fence.hold).toHaveBeenCalledWith(f.tx);
+    expect(seal).not.toHaveBeenCalled();
+    expect(f.tx.$queryRaw).not.toHaveBeenCalled();
+    f.expectNoEffects();
+  });
 
   it('rejects a revision when only the intervening supplier’s receipt is corrupt', async () => {
     const f = revisionFixture();
@@ -421,6 +447,7 @@ describe('receipt evidence under the RFQ append lock', () => {
       },
     });
     expect(view).toMatchObject({ quotationId: current.quotationId, revision: 2 });
+    expect(tx.quotation.updateMany).toHaveBeenCalledTimes(1);
     expect(links).toHaveLength(3);
     expect(publisher.enqueue).toHaveBeenCalledTimes(1);
     expect(publisher.enqueue).toHaveBeenCalledWith(

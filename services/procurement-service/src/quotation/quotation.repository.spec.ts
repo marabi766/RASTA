@@ -8,10 +8,18 @@ import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { MAX_CRITERIA } from '../rfq/dto';
 import { QuotationRepository } from './quotation.repository';
 import { QuotationService } from './quotation.service';
+import { QUOTATION_SEALING } from './sealing';
 
 const submittedAt = new Date('2031-01-10T07:00:00.000Z');
 const receivedAt = new Date('2031-01-10T07:30:00.000Z');
 const withdrawnAt = new Date('2031-01-10T07:45:00.000Z');
+const envelope = {
+  keyId: 'sample-key',
+  nonce: Buffer.from('sample-nonce'),
+  ciphertext: Buffer.from('sample-ciphertext'),
+  tag: Buffer.from('sample-tag'),
+  wrappedContentKey: Buffer.from('sample-wrapped-key'),
+};
 const revised: Quotation = {
   id: 'QOT_SAMPLE',
   organizationId: 'ORG_BUYER',
@@ -20,12 +28,8 @@ const revised: Quotation = {
   status: 'SUBMITTED',
   revision: 2,
   sealVersion: 1,
-  keyId: 'sample-key',
-  nonce: new Uint8Array(),
-  ciphertext: new Uint8Array(),
-  tag: new Uint8Array(),
-  wrappedContentKey: new Uint8Array(),
-  ciphertextSha256: 'a'.repeat(64),
+  ...envelope,
+  ciphertextSha256: QUOTATION_SEALING.ciphertextDigest(envelope),
   contentCommitment: 'b'.repeat(64),
   submittedAt,
   submittedBy: 'USR_SAMPLE',
@@ -50,6 +54,7 @@ function linkFor(quotation: Quotation, predecessor?: { seq: number; receipt: str
       quotation.revision,
       quotation.receivedAt,
       predecessor,
+      quotation,
     ),
   };
 }
