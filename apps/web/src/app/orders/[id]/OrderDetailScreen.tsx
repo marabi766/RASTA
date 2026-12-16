@@ -3,6 +3,7 @@ import {
   EmptyState,
   ErrorState,
   Identifier,
+  IsolatedText,
   NoAccessState,
   Section,
   StatusBadge,
@@ -98,7 +99,7 @@ function Stepper({ order }: { order: Order }) {
 function Lines({ order }: { order: Order }) {
   return (
     <TableScroll label="اقلام سفارش">
-      <table className="w-full text-sm">
+      <table className="w-full text-sm [&_td]:whitespace-nowrap [&_td]:p-2 [&_th]:px-2">
         <caption className="sr-only">اقلام سفارش</caption>
         <thead>
           <tr className="text-content-muted">
@@ -119,10 +120,16 @@ function Lines({ order }: { order: Order }) {
         <tbody>
           {order.lines.map((line) => (
             <tr key={line.offerId} className="border-t border-border">
-              <td className="py-2">{line.productName}</td>
-              <td className="py-2">{toPersianDigits(String(line.quantity))}</td>
-              <td className="py-2">{formatOrderAmount(line.unitPriceMinor, line.currency)}</td>
-              <td className="py-2">{formatOrderAmount(line.lineTotalMinor, line.currency)}</td>
+              <th scope="row" className="min-w-32 wrap-anywhere py-2 text-start font-normal">
+                <IsolatedText>{line.productName}</IsolatedText>
+              </th>
+              <td>{toPersianDigits(String(line.quantity))}</td>
+              <td>
+                <IsolatedText>{formatOrderAmount(line.unitPriceMinor, line.currency)}</IsolatedText>
+              </td>
+              <td>
+                <IsolatedText>{formatOrderAmount(line.lineTotalMinor, line.currency)}</IsolatedText>
+              </td>
             </tr>
           ))}
         </tbody>
@@ -131,7 +138,11 @@ function Lines({ order }: { order: Order }) {
             <th scope="row" colSpan={3} className="py-2 text-start">
               مبلغ کل
             </th>
-            <td className="py-2">{formatOrderAmount(order.totalAmountMinor, order.currency)}</td>
+            <td>
+              <IsolatedText>
+                {formatOrderAmount(order.totalAmountMinor, order.currency)}
+              </IsolatedText>
+            </td>
           </tr>
         </tfoot>
       </table>
@@ -294,7 +305,7 @@ export function OrderDetailScreen({
 
       <Section headingId="order-summary" title="وضعیت سفارش">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <p className="text-sm">
+          <p className="min-w-0 wrap-anywhere text-sm">
             سفارش <Identifier>{order.id}</Identifier> · ثبت در{' '}
             {formatJalaliDateLong(order.createdAt)}
           </p>
@@ -307,7 +318,9 @@ export function OrderDetailScreen({
           </Alert>
         ) : null}
         {order.cancellationReason ? (
-          <p className="mt-2 text-sm">دلیل لغو: {order.cancellationReason}</p>
+          <p className="mt-2 wrap-anywhere text-sm">
+            دلیل لغو: <IsolatedText>{order.cancellationReason}</IsolatedText>
+          </p>
         ) : null}
         {order.failureReason ? (
           // The reason is economic-service's English refusal text (the saga

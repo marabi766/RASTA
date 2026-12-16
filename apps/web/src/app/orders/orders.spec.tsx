@@ -79,16 +79,17 @@ const ORDER: Order = {
 
 const ok = (order: Order): ReadResult<Order> => ({ kind: 'OK', data: order });
 
-const renderDetail = (order: Order, isBuyer = false) =>
-  render(
-    <OrderDetailScreen
-      demoMode="REAL"
-      result={ok(order)}
-      isBuyer={isBuyer}
-      csrfToken={CSRF}
-      mintSubmissionId={mint}
-    />,
-  );
+const detail = (order: Order, isBuyer = false) => (
+  <OrderDetailScreen
+    demoMode="REAL"
+    result={ok(order)}
+    isBuyer={isBuyer}
+    csrfToken={CSRF}
+    mintSubmissionId={mint}
+  />
+);
+
+const renderDetail = (order: Order, isBuyer = false) => render(detail(order, isBuyer));
 
 const formsOffered = () =>
   screen.queryAllByRole('form').map((f) => f.getAttribute('aria-labelledby'));
@@ -277,6 +278,48 @@ describe('the screen renders what the service sent, and derives nothing', () => 
 });
 
 describe('the command forms', () => {
+  it.each([
+    ['', '۱'],
+    ['3', '۳'],
+  ])('focuses the radio entry point for rejected rating "%s"', (rating, label) => {
+    currentState = {
+      kind: 'INVALID',
+      command: 'REVIEW',
+      submissionId: mint(),
+      values: { ...EMPTY_ORDER_COMMAND_FORM, command: 'REVIEW', rating },
+      fieldErrors: { rating: 'امتیاز را بررسی کنید' },
+      message: null,
+    };
+    renderDetail({ ...ORDER, status: 'COMPLETED', availableActions: ['REVIEW'] }, true);
+    expect(screen.getByRole('radio', { name: label })).toHaveFocus();
+    expect(screen.getByRole('group', { name: 'امتیاز' })).toHaveAccessibleDescription(
+      'امتیاز را بررسی کنید',
+    );
+  });
+
+  it.each([true, false])(
+    'focuses the rejected field only while still in the form (%s)',
+    (inside) => {
+      const order: Order = { ...ORDER, availableActions: ['RAISE_DISPUTE'] };
+      const { rerender } = renderDetail(order);
+      const submit = within(screen.getByRole('form')).getByRole('button');
+      const lines = screen.getByRole('group', { name: 'اقلام سفارش' });
+      (inside ? submit : lines).focus();
+      currentState = {
+        kind: 'INVALID',
+        command: 'RAISE_DISPUTE',
+        submissionId: mint(),
+        values: { ...EMPTY_ORDER_COMMAND_FORM, command: 'RAISE_DISPUTE' },
+        fieldErrors: { reason: 'دلیل اختلاف را کامل کنید' },
+        message: null,
+      };
+      rerender(detail(order));
+      const reason = screen.getByLabelText(/دلیل اختلاف/);
+      expect(reason).toHaveAccessibleDescription(/دلیل اختلاف را کامل کنید/);
+      expect(inside ? reason : lines).toHaveFocus();
+    },
+  );
+
   it('asks for an acknowledgement before releasing money', () => {
     renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] });
     expect(screen.getByLabelText('می‌دانم این اقدام بازگشت‌پذیر نیست.')).toBeRequired();
@@ -369,6 +412,7 @@ describe('the command forms', () => {
     };
     renderDetail({ ...ORDER, status: 'FUNDS_HELD', availableActions: ['CONFIRM'] });
     expect(screen.getByText(/وضعیت سفارش اجازه‌ی این اقدام را نمی‌دهد/)).toBeInTheDocument();
+    expect(within(screen.getByRole('form')).getByRole('heading')).toHaveFocus();
   });
 
   // Q-110: marketplace-service refuses a non-empty receipt note and has nowhere
@@ -434,6 +478,37 @@ describe('the stepper and the amounts', () => {
   it('explains why a disputed order has stopped', () => {
     renderDetail({ ...ORDER, status: 'DISPUTED' });
     expect(screen.getByText(/تسویه متوقف شده/)).toBeInTheDocument();
+  });
+
+  it('keeps long mixed-script lines keyboard reachable with distinct, exact rial amounts', () => {
+    const product = 'فیلتر ' + 'AB-12'.repeat(30);
+    renderDetail({
+      ...ORDER,
+      status: 'CANCELLED',
+      cancellationReason: 'کد \u202eSKU-9',
+      totalAmountMinor: '27021597764222979',
+      lines: ORDER.lines.map((line) => ({
+        ...line,
+        productName: '\u202e' + product,
+        quantity: 3,
+        unitPriceMinor: '9007199254740993',
+        lineTotalMinor: '27021597764222979',
+      })),
+    });
+    const lines = screen.getByRole('group', { name: 'اقلام سفارش' });
+    expect(lines).toHaveAttribute('tabindex', '0');
+    lines.focus();
+    expect(lines).toHaveFocus();
+    expect(within(lines).getByRole('rowheader', { name: product })).toHaveClass('wrap-anywhere');
+    expect(within(lines).getByText(product, { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+    expect(screen.getByText('کد SKU-9', { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+    const cells = within(lines).getAllByRole('cell');
+    expect(cells.map((cell) => cell.textContent)).toEqual([
+      '۳',
+      '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال',
+      '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال',
+      '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال',
+    ]);
   });
 
   it('formats the total from the string it arrived as, in Persian digits', () => {

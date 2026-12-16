@@ -1,6 +1,6 @@
 'use client';
 
-import { useActionState } from 'react';
+import { useActionState, useEffect, useRef } from 'react';
 
 import { Alert, Button, Field, controlClassName } from '@/ui';
 import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
@@ -72,9 +72,26 @@ export function OrderCommandForm({
   const currentSubmissionId = invalid ? state.submissionId : submissionId;
   const irreversible = IRREVERSIBLE_COMMANDS.has(command);
   const headingId = `command-${command}`;
+  const formRef = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    const form = formRef.current;
+    if (!form || state.kind === 'IDLE') return;
+    // Disabling the pending submit button can move focus to the body. Leave
+    // anyone who has moved on to another command or the line items there.
+    if (document.activeElement !== document.body && !form.contains(document.activeElement)) return;
+    const invalidField = form.querySelector<HTMLElement>('[aria-invalid="true"]');
+    const target =
+      invalidField instanceof HTMLFieldSetElement
+        ? (invalidField.querySelector<HTMLInputElement>('input:checked') ??
+          invalidField.querySelector('input'))
+        : invalidField;
+    (target ?? form.querySelector('h3'))?.focus();
+  }, [state]);
 
   return (
     <form
+      ref={formRef}
       action={action}
       aria-labelledby={headingId}
       className="flex flex-col gap-3 rounded-lg border border-border bg-surface-raised p-4"
@@ -321,7 +338,7 @@ function Choice({
   const errorId = `${name}-error`;
   return (
     <fieldset
-      className="flex flex-col gap-2"
+      className="flex min-w-0 flex-col gap-2"
       aria-invalid={error ? true : undefined}
       aria-describedby={error ? errorId : undefined}
     >
