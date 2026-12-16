@@ -1,4 +1,4 @@
-import { DISPLAY_TEXT_PATTERN, legacyParse } from '@rasta/contracts';
+import { assetIdSchema, DISPLAY_TEXT_PATTERN, legacyParse } from '@rasta/contracts';
 import { z } from 'zod';
 
 import { firstIssuePerField } from '@/lib/form-issues';
@@ -192,9 +192,7 @@ const SERVICE_MESSAGES: Readonly<Record<string, string>> = {
   'Asset already exists': 'ماشینی با این شمارهٔ سریال یا شمارهٔ دارایی پیش‌تر ثبت شده است',
 };
 
-const responseSchema = z.object({ id: z.string().min(1) });
-
-export type WrittenAsset = z.infer<typeof responseSchema>;
+export type WrittenAsset = { id: string };
 
 export { firstIssuePerField };
 
@@ -289,6 +287,34 @@ export const REGISTER_ASSET_FIELD_MAPPING: FieldMapping<RegisterAssetField> = {
   messages: SERVICE_MESSAGES,
 };
 
+function registrationConfirmation(
+  organizationId: WebSession['organizationId'],
+  request: RegisterAssetRequest,
+): z.ZodType<WrittenAsset> {
+  if (!organizationId) return z.never();
+
+  // Both creation and replay return the original AssetView. Omitted values are
+  // stored as null. Location is a separate record and isn't in this response.
+  const { assetTag, serialNumber } = request;
+  return z
+    .object({
+      id: assetIdSchema,
+      organizationId: z.literal(organizationId),
+      status: z.literal('REGISTERED'),
+      version: z.literal(1),
+      name: z.literal(request.name),
+      type: z.literal(request.type),
+      assetTag: z.literal(assetTag === undefined ? null : canonicalAssetIdentifier(assetTag)),
+      manufacturer: z.literal(request.manufacturer ?? null),
+      model: z.literal(request.model ?? null),
+      serialNumber: z.literal(
+        serialNumber === undefined ? null : canonicalAssetIdentifier(serialNumber),
+      ),
+      manufactureYear: z.literal(request.manufactureYear ?? null),
+    })
+    .transform(({ id }) => ({ id }));
+}
+
 export function registerAsset(
   session: WebSession,
   request: RegisterAssetRequest,
@@ -299,7 +325,7 @@ export function registerAsset(
     path: '/v1/assets',
     body: request,
     submissionId,
-    schema: responseSchema,
+    schema: registrationConfirmation(session.organizationId, request),
     mapping: REGISTER_ASSET_FIELD_MAPPING,
     fetchImpl,
   });
