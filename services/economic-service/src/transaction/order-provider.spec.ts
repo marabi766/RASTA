@@ -55,7 +55,12 @@ function fixture(profile: string | undefined, transactionType = order, store?: I
     currency: 'IRR',
     counterpartyOrganizationId: payee,
   };
-  const tx = { $executeRaw: jest.fn(), transaction: { updateMany: jest.fn() } };
+  const tx = {
+    $executeRaw: jest.fn(),
+    $queryRaw: jest.fn(),
+    transaction: { updateMany: jest.fn() },
+    idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+  };
   const prisma = {
     transaction: (run: (client: typeof tx) => Promise<unknown>) => run(tx),
   } as never;
@@ -143,6 +148,7 @@ function fixture(profile: string | undefined, transactionType = order, store?: I
     provider,
     row,
     tx,
+    ledger,
     wallets,
     repository,
     settle,
@@ -449,7 +455,7 @@ describe('settlement authorisation replay', () => {
       expect(setup.release).not.toHaveBeenCalled();
       setup.expectNoEffects();
     }
-    return { row, body, replay, expectReadOnly, repository: setup.repository };
+    return { ...setup, row, body, replay, expectReadOnly };
   }
 
   it.each([201, 204, null, 409])(
@@ -539,24 +545,160 @@ describe('settlement authorisation replay', () => {
     expectReadOnly();
   });
 
+  const resolvedD1 = {
+    disputeId: 'DSP_1',
+    resolvedDisputeId: 'DSP_1',
+    disputedAt: new Date('2026-10-08T00:00:00Z'),
+    disputedBy: 'USR_1',
+    disputeReason: 'original',
+    disputeResolvedAt: new Date('2026-10-09T00:00:00Z'),
+    disputeResolvedBy: 'USR_2',
+    disputeResolution: 'resolved',
+  };
+
   it.each([false, true])('verifies a prior resolution with altered reason=%s', async (altered) => {
     const { row, replay, expectReadOnly } = confirmation();
-    Object.assign(row, {
-      disputeId: 'DSP_1',
-      resolvedDisputeId: 'DSP_1',
-      disputedAt: new Date('2026-10-08T00:00:00Z'),
-      disputedBy: 'USR_1',
-      disputeReason: 'original',
-      disputeResolvedAt: new Date('2026-10-09T00:00:00Z'),
-      disputeResolvedBy: 'USR_2',
-      disputeResolution: 'resolved',
-    });
+    Object.assign(row, resolvedD1);
     const body = toTransactionDetailView(row);
     const result = replay(altered ? { ...body, disputeReason: 'foreign' } : body);
     if (altered) await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     else await expect(result).resolves.toStrictEqual(body);
     expectReadOnly();
   });
+
+  it('rejects a legacy receipt that erased the entire resolved dispute', async () => {
+    const { row, body, replay, expectReadOnly } = confirmation();
+    Object.assign(row, resolvedD1);
+    await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it.each([false, true])(
+    'fails closed on unverifiable legacy history after D2, resolved=%s',
+    async (resolved) => {
+      const { row, body, replay, expectReadOnly } = confirmation();
+      Object.assign(
+        row,
+        resolvedD1,
+        { disputeId: 'DSP_2', disputedAt: later },
+        resolved && { resolvedDisputeId: 'DSP_2', disputeResolvedAt: later },
+      );
+      await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expectReadOnly();
+    },
+  );
+
+  it.each([false, true])(
+    'replays the committed D1 receipt across D2 without repeating the effect, human=%s',
+    async (human) => {
+      const { row, body: erased, service, repository, tx, ledger, wallets } = confirmation(human);
+      Object.assign(row, resolvedD1, {
+        status: 'HELD',
+        settlementAuthorisedAt: null,
+        settlementAuthorisedBy: null,
+        settlementAuthorisedService: null,
+        settlementAuthorisationKey: null,
+      });
+      tx.$queryRaw.mockResolvedValue([{ now: authorisedAt }]);
+      repository.transition.mockImplementation((_tx, _id, _from, status: string, data: object) => {
+        Object.assign(row, data, { status });
+        return 1;
+      });
+
+      // Exercise the real claim, completion and replay path against a single in-memory key.
+      const record: Record<string, unknown> = {};
+      const idempotencyKey = {
+        ...tx.idempotencyKey,
+        create: jest.fn(({ data }: { data: object }) => {
+          if (record.state) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+          Object.assign(record, data);
+        }),
+        findUnique: jest.fn(async () => record),
+        deleteMany: jest.fn(),
+      };
+      tx.idempotencyKey.updateMany.mockImplementation(
+        ({ where, data }: { where: object; data: object }) => {
+          expect(record).toMatchObject(where);
+          Object.assign(record, data);
+          return { count: 1 };
+        },
+      );
+      const client = {
+        idempotencyKey,
+        $transaction: async (run: (t: typeof tx) => Promise<unknown>) =>
+          run({ ...tx, idempotencyKey }),
+      };
+      const store = new IdempotencyStore(
+        { client } as never,
+        { ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24 } as never,
+      );
+      const controller = new TransactionController(service, store);
+      const caller = human ? { ...admin(payer), issuer: 'issuer', subject: 'subject' } : saga;
+      const issue = () => runWithContext(caller, () => controller.authorise(id, key));
+      const original = await issue();
+      expect(original).toStrictEqual(toTransactionDetailView(row));
+      expect(original.disputeId).toBe('DSP_1');
+      expect(original.resolvedDisputeId).toBe('DSP_1');
+      expect(record.responseBody).toStrictEqual(original);
+      await expect(
+        runWithContext({ ...caller, organizationId: foreign }, () => controller.authorise(id, key)),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(idempotencyKey.findUnique).not.toHaveBeenCalled();
+
+      // Even if the live row still matches, a damaged binding cannot fall back to legacy.
+      const binding = record.claimToken;
+      record.claimToken = `${binding}:damaged`;
+      await expect(issue()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      record.claimToken = binding;
+      // JSONB does not preserve the insertion order of object keys.
+      record.responseBody = Object.fromEntries(Object.entries(original).reverse());
+      await expect(issue()).resolves.toStrictEqual(original);
+
+      Object.assign(row, {
+        status: 'DISPUTED',
+        disputeId: 'DSP_2',
+        disputedAt: later,
+        disputeReason: 'private',
+      });
+      await expect(issue()).resolves.toStrictEqual(original);
+      Object.assign(row, {
+        status: 'PENDING_SETTLEMENT',
+        resolvedDisputeId: 'DSP_2',
+        disputeResolvedAt: later,
+        disputeResolution: 'private resolution',
+      });
+      await expect(issue()).resolves.toStrictEqual(original);
+
+      const { resolvedDisputeId, ...missing } = original;
+      expect(resolvedDisputeId).toBe('DSP_1');
+      for (const corrupt of [
+        erased,
+        missing,
+        toTransactionDetailView(row),
+        { ...original, disputeReason: 'private' },
+        { ...original, disputeResolution: 'private' },
+        { ...original, disputedBy: foreign },
+        { ...original, disputeId: 'DSP_2' },
+      ]) {
+        record.responseBody = corrupt;
+        const result = issue();
+        await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+        await expect(result).rejects.not.toThrow(/private|ORG-FOREIGN/);
+      }
+
+      repository.findByIdForParty.mockResolvedValueOnce(row).mockResolvedValueOnce(null);
+      await expect(issue()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      record.responseBody = original;
+      await expect(issue()).resolves.toStrictEqual(original);
+      expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
+      expect(repository.transition).toHaveBeenCalledTimes(1);
+      expect(repository.lockForUpdate).toHaveBeenCalledTimes(1);
+      expect(ledger.enqueue).toHaveBeenCalledTimes(1);
+      expect(ledger.post).not.toHaveBeenCalled();
+      for (const effect of Object.values(wallets)) expect(effect).not.toHaveBeenCalled();
+    },
+  );
 
   it('projects only the original public fields after a new dispute', async () => {
     const { row, body, replay, expectReadOnly } = confirmation();

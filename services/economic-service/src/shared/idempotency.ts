@@ -27,6 +27,24 @@ interface Fingerprints {
 }
 
 /**
+ * On completion the reservation no longer needs a fence. Keep its nonce and
+ * append a versioned digest outside the public JSON, in the same atomic write.
+ * Old reservations are bare UUIDs (or null). The completed key is trusted
+ * metadata, just like its request and actor fingerprints.
+ */
+function receiptToken(
+  nonce: string,
+  organizationId: string,
+  endpoint: string,
+  key: string,
+  status: number | null,
+  body: unknown,
+): string {
+  const digest = hashRequestBody([nonce, organizationId, endpoint, key, status, body]);
+  return `${nonce}:receipt-v1:${digest}`;
+}
+
+/**
  * Idempotent financial writes (docs/06 § 6.8).
  *
  * The platform has declared this mechanism since the API architecture was
@@ -325,6 +343,7 @@ export class IdempotencyStore {
       kind: 'REPLAY',
       status: existing.responseStatus,
       body: existing.responseBody,
+      ...(existing.claimToken?.includes(':') && { receipt: existing.claimToken }),
     };
   }
 
@@ -376,11 +395,19 @@ export class IdempotencyStore {
     token: string,
     status: number,
     body: unknown,
+    bindResponse = false,
   ): Promise<void> {
     const organizationId = getOrganizationId();
     const { count } = await tx.idempotencyKey.updateMany({
       where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
-      data: { state: 'COMPLETED', responseStatus: status, responseBody: body as object },
+      data: {
+        state: 'COMPLETED',
+        responseStatus: status,
+        responseBody: body as object,
+        ...(bindResponse && {
+          claimToken: receiptToken(token, organizationId, endpoint, key, status, body),
+        }),
+      },
     });
     if (count !== 1) throw claimLost(endpoint);
   }
@@ -436,8 +463,10 @@ export class IdempotencyStore {
       mayReplay: ReplayGuard<T, Evidence>;
       fingerprintVersion?: string;
       terminalRefusals?: TerminalRefusals;
+      /** Bind a JSON receipt whose historical fields the live object can overwrite. */
+      bindResponse?: boolean;
       /** Project against the same object the guard just authorised, using the recorded status. */
-      stored?: (answer: T, status: number | null, evidence: Evidence) => T;
+      stored?: (answer: T, status: number | null, evidence: Evidence, verified?: true) => T;
       notAfter?: { at: Date; refusal: string };
     },
   ): Promise<T> {
@@ -449,6 +478,19 @@ export class IdempotencyStore {
       // refused, the replay is refused too.
       const evidence = await options.mayReplay(refused ? undefined : (claim.body as T));
       if (refused) throw replayedRefusal(claim.body, options.terminalRefusals);
+      if (claim.receipt !== undefined) {
+        const [nonce] = claim.receipt.split(':');
+        if (
+          !nonce ||
+          !options.bindResponse ||
+          !options.stored ||
+          claim.receipt !==
+            receiptToken(nonce, getOrganizationId(), endpoint, key, claim.status, claim.body)
+        ) {
+          throw RastaError.internal('Inconsistent idempotency receipt');
+        }
+        return options.stored(claim.body as T, claim.status, evidence, true);
+      }
       return options.stored
         ? options.stored(claim.body as T, claim.status, evidence)
         : (claim.body as T);
@@ -459,7 +501,15 @@ export class IdempotencyStore {
     const answer = new IdempotentAnswer<T>(
       async (tx, response) => {
         await refuseWhenPast(tx, fence);
-        await this.complete(tx, endpoint, key, token, successStatus, response);
+        await this.complete(
+          tx,
+          endpoint,
+          key,
+          token,
+          successStatus,
+          response,
+          options.bindResponse,
+        );
         answered = { response };
       },
       async (tx, refusal) => {
@@ -673,7 +723,8 @@ export class IdempotentAnswer<T> {
 
 /** What {@link IdempotencyStore.claim} reserved, or the stored answer it found. */
 export type Claim =
-  { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number | null; body: unknown };
+  | { kind: 'PROCEED'; token: string }
+  | { kind: 'REPLAY'; status: number | null; body: unknown; receipt?: string };
 
 /**
  * The endpoint's own object checks, run again before a stored answer is

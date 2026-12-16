@@ -271,12 +271,13 @@ export class TransactionController {
       HttpStatus.OK,
       (answer) => this.transactions.authoriseSettlement(id, answer.map(detailView), key),
       {
+        bindResponse: true,
         mayReplay: () => this.transactions.settlementReplayEvidence(id, key),
-        stored: (body, status, transaction) => {
+        stored: (body, status, transaction, verified) => {
           if (status !== HttpStatus.OK) {
             throw RastaError.internal('Unexpected settlement authorisation response status');
           }
-          return storedSettlementAuthorisationView(body, transaction);
+          return storedSettlementAuthorisationView(body, transaction, verified);
         },
       },
     );

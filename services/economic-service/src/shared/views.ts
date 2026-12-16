@@ -333,6 +333,17 @@ export function matchesView(value: unknown, expected: unknown): boolean {
   );
 }
 
+const disputeFields = [
+  'disputeId',
+  'resolvedDisputeId',
+  'disputedAt',
+  'disputedBy',
+  'disputeReason',
+  'disputeResolvedAt',
+  'disputeResolvedBy',
+  'disputeResolution',
+] as const;
+
 /**
  * Replay the confirmation at PENDING_SETTLEMENT, even if a later command
  * settled or disputed it. Never substitute the live breakdown or dispute.
@@ -340,22 +351,13 @@ export function matchesView(value: unknown, expected: unknown): boolean {
 export function storedSettlementAuthorisationView(
   body: unknown,
   row: Parameters<typeof toTransactionDetailView>[0],
+  verified = false,
 ): TransactionDetailView {
   const invalid = () => RastaError.internal('Inconsistent settlement authorisation response');
   if (!body || typeof body !== 'object' || Array.isArray(body) || !row.settlementAuthorisedAt) {
     throw invalid();
   }
   const stored = body as Record<string, unknown>;
-  const priorDispute = stored.disputeId !== null;
-  if (
-    priorDispute &&
-    (!row.disputeId ||
-      row.disputeId !== row.resolvedDisputeId ||
-      !row.disputeResolvedAt ||
-      row.disputeResolvedAt > row.settlementAuthorisedAt)
-  )
-    throw invalid();
-
   // Both legs carried the gross at confirmation. Relation order is unspecified.
   const legs = [{ role: 'PAYER', organizationId: row.organizationId }];
   if (row.counterpartyOrganizationId) {
@@ -377,19 +379,41 @@ export function storedSettlementAuthorisationView(
       amountMinor: row.grossAmountMinor,
       currency: row.currency,
     })),
-    ...(!priorDispute && {
-      disputeId: null,
-      resolvedDisputeId: null,
-      disputedAt: null,
-      disputedBy: null,
-      disputeReason: null,
-      disputeResolvedAt: null,
-      disputeResolvedBy: null,
-      disputeResolution: null,
-    }),
   });
+
+  if (verified) {
+    // The completed key binds these exact public fields, even after another
+    // dispute and resolution have replaced both halves of the live record.
+    for (const field of disputeFields) {
+      const value = stored[field];
+      if (value !== null && typeof value !== 'string') throw invalid();
+      expected[field] = value;
+    }
+  } else {
+    // Legacy receipts have no digest. Establish the history independently of
+    // the answer. A later first dispute leaves no earlier resolution behind.
+    // Once a subsequent resolution has overwritten it, fail closed.
+    const noResolution =
+      expected.resolvedDisputeId === null &&
+      !row.disputeResolvedAt &&
+      row.disputeResolvedBy === null &&
+      row.disputeResolution === null;
+    if (noResolution) {
+      if (row.disputeId && row.disputedAt && row.disputedAt > row.settlementAuthorisedAt) {
+        for (const field of disputeFields) expected[field] = null;
+      } else if (disputeFields.some((field) => expected[field] !== null)) throw invalid();
+    } else if (
+      !row.disputeId ||
+      row.disputeId !== row.resolvedDisputeId ||
+      !row.disputedAt ||
+      !row.disputeResolvedAt ||
+      row.disputedAt > row.disputeResolvedAt ||
+      row.disputeResolvedAt > row.settlementAuthorisedAt
+    )
+      throw invalid();
+  }
   // Older responses did not attribute a resolution by identity (D-060).
-  if (!('resolvedDisputeId' in stored)) {
+  if (!verified && !('resolvedDisputeId' in stored)) {
     expected.resolvedDisputeId = null;
     if (!matchesView({ ...stored, resolvedDisputeId: null }, expected)) throw invalid();
   } else if (!matchesView(stored, expected)) throw invalid();
