@@ -316,6 +316,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
   const review = jest.fn();
   const open = jest.fn();
   const qualify = jest.fn();
+  const matrix = jest.fn();
   const module = await Test.createTestingModule({
     controllers: [
       AggregationRfqController,
@@ -326,7 +327,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     ],
     providers: [
       { provide: RfqOpeningService, useValue: { open, review } },
-      { provide: RfqQualificationService, useValue: { qualify } },
+      { provide: RfqQualificationService, useValue: { qualify, matrix } },
       {
         provide: OpeningMemberships,
         useValue: {
@@ -387,11 +388,13 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     open,
     review,
     qualify,
+    matrix,
     calls: [
       memberships,
       open,
       review,
       qualify,
+      matrix,
       execute,
       findAggregation,
       receipt,
@@ -410,6 +413,30 @@ function api(app: INestApplication, org: string) {
     .set('Authorization', `Bearer ${org}`)
     .set('Idempotency-Key', 'test-key');
 }
+
+it('requires authentication and a valid RFQ id for the uncached matrix without a write key', async () => {
+  const { app, matrix } = await start(profile('procurement', 'rfq'));
+  const server = app.getHttpServer();
+  const path = detail + '/evaluation';
+  try {
+    await request(server).get(path).expect(401);
+    await request(server)
+      .get('/v1/rfqs/bad/evaluation')
+      .set('Authorization', 'Bearer ' + buyer)
+      .expect(400);
+    expect(matrix).not.toHaveBeenCalled();
+    const view = { rfqId, ready: false, readinessBlockedBy: 'PENDING_QUALIFICATION', rows: [] };
+    matrix.mockResolvedValueOnce(view);
+    await request(server)
+      .get(path)
+      .set('Authorization', 'Bearer ' + buyer)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, view);
+    expect(matrix).toHaveBeenCalledWith(rfqId);
+  } finally {
+    await app.close();
+  }
+});
 
 it('requires authentication, a key and a strict qualification decision', async () => {
   const { app, qualify } = await start(profile('procurement', 'rfq'));
@@ -1762,6 +1789,9 @@ it.each([
 ])('blocks every RFQ route without storage or replay for profile %#', async (raw) => {
   const { app, calls } = await start(raw);
   try {
+    await api(app, buyer)
+      .get(detail + '/evaluation')
+      .expect(403);
     await api(app, buyer)
       .post(detail + '/evaluations')
       .send({ kind: 'QUALIFICATION', quotationId, qualified: true })

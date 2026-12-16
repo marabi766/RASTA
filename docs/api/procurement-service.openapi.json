@@ -3165,6 +3165,156 @@
         }
       }
     },
+    "/v1/rfqs/{id}/evaluation": {
+      "get": {
+        "description": "Buyer evaluators only during EVALUATING. Readiness requires all standing quotations decided, at least one qualified and every qualified quotation fully scored by a non-recused evaluator. This read does not freeze the matrix or select a supplier.",
+        "operationId": "getEvaluationMatrix",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "rfqId": {
+                      "type": "string",
+                      "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                    },
+                    "ready": {
+                      "type": "boolean"
+                    },
+                    "readinessBlockedBy": {
+                      "type": "string",
+                      "enum": [
+                        "PENDING_QUALIFICATION",
+                        "NO_QUALIFIED_QUOTATIONS",
+                        "INCOMPLETE_SCORING"
+                      ],
+                      "nullable": true
+                    },
+                    "rows": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "quotationId": {
+                            "type": "string",
+                            "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                          },
+                          "totalScaled": {
+                            "type": "string",
+                            "pattern": "^[0-9]+$"
+                          },
+                          "rank": {
+                            "type": "integer",
+                            "minimum": 0
+                          },
+                          "tied": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": ["quotationId", "totalScaled", "rank", "tied"],
+                        "additionalProperties": false
+                      }
+                    }
+                  },
+                  "required": ["rfqId", "ready", "readinessBlockedBy", "rows"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid RFQ identifier.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found — also returned for a demand, aggregation or RFQ of any other organization, and for an RFQ that does not invite the caller’s organization (on an RFQ’s close and cancel, an invited supplier too), so its existence is never disclosed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "RFQ changed or lacks a verified opening in EVALUATING.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Integrity or audit failure. No matrix returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Membership verification or key unavailable. No matrix returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Read provisional ranks for complete, qualified quotations",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/rfqs/{id}/evaluations": {
       "post": {
         "description": "Buyer evaluators only during EVALUATING. QUALIFIED requires current GOODS_SUPPLY approval and no open suspension. DISQUALIFIED requires a closed reason code. Qualification is final. SCORE and RECUSAL require a qualified quotation. One active evaluator may append scores scaled by 100 within frozen criterion bounds. Recusal permanently excludes that evaluator on this quotation.",

@@ -115,7 +115,7 @@ describe('the committed OpenAPI document', () => {
     expect(readFileSync(committedPath, 'utf8')).toBe(generated);
   });
 
-  it('publishes exactly the operations the planned contract gives ADR-070 plan PRs 1 to 3, 6, 8, 9 opening and review and qualification, each closed', () => {
+  it('publishes exactly the operations the planned contract gives ADR-070 plan PRs 1 to 3, 6, 8, 9 opening and review, qualification and matrix, each closed', () => {
     const planned = JSON.parse(
       readFileSync(join(docs, 'procurement-service.planned.openapi.json'), 'utf8'),
     ) as { paths: Record<string, Record<string, { 'x-step'?: string }>> };
@@ -124,8 +124,8 @@ describe('the committed OpenAPI document', () => {
         Object.entries(item)
           .filter(
             ([method, operation]) =>
-              (path === '/v1/rfqs/{id}/evaluations' &&
-                method === 'post' &&
+              (((path === '/v1/rfqs/{id}/evaluations' && method === 'post') ||
+                (path === '/v1/rfqs/{id}/evaluation' && method === 'get')) &&
                 operation['x-step'] === 'PR 10') ||
               (((path === '/v1/rfqs/{id}/open-quotations' && method === 'post') ||
                 (path === '/v1/rfqs/{id}/quotations' && method === 'get')) &&
@@ -174,6 +174,10 @@ describe('the committed OpenAPI document', () => {
 
   it('documents 400 on the lists and commands, 404 on every route by id, 409 and 422 on commands and verified review', () => {
     const byKey = new Map(operations().map((o) => [o.key, o.operation.responses]));
+    const matrix = byKey.get('GET /v1/rfqs/{id}/evaluation')!;
+    for (const code of ['200', '400', '403', '404', '409', '500', '503'])
+      expect(matrix[code]).toBeDefined();
+    expect(matrix['201']).toBeUndefined();
     const review = byKey.get('GET /v1/rfqs/{id}/quotations')!;
     expect(review['200']).toMatchObject({
       content: {

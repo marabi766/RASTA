@@ -3,7 +3,7 @@ import { isoDateTime } from '@rasta/contracts';
 import { RastaError } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
 import { z } from 'zod';
-import type { Quotation, Rfq } from '../generated/prisma';
+import type { IdempotencyKey, Quotation, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RfqKeyProvider } from './key-provider';
 import {
@@ -105,18 +105,55 @@ function result(rfq: Rfq, bid: OpenBid, command: Qualification, at: Date): Quali
   };
 }
 
+type QualificationState = (Pending & { decision?: never }) | { decision: Recorded & { at: Date } };
+
 export async function readQualification(
   db: ExtendedPrismaClient,
   keys: RfqKeyProvider,
   rfq: Rfq,
   bid: OpenBid,
-): Promise<(Pending & { decision?: never }) | { decision: Recorded & { at: Date } }> {
+): Promise<QualificationState> {
+  const [record] = await readQualifications(db, keys, rfq, [bid]);
+  if (!record) throw RastaError.internal('Missing qualification evidence');
+  return record.state;
+}
+
+// Read decisions and their heads in one snapshot, including during unlocked preflight.
+export async function readQualifications(
+  db: ExtendedPrismaClient,
+  keys: RfqKeyProvider,
+  rfq: Rfq,
+  bids: readonly OpenBid[],
+): Promise<{ bid: OpenBid; state: QualificationState }[]> {
+  const first = bids[0];
+  if (!first) return [];
+  const rows = await db.idempotencyKey.findMany({
+    where: {
+      organizationId: rfq.organizationId,
+      endpoint: { in: [scope(rfq, first).endpoint, headScope(rfq, first).endpoint] },
+      key: { in: bids.map((bid) => bid.id) },
+    },
+  });
+  const grouped = new Map<string, IdempotencyKey[]>();
+  for (const row of rows) {
+    const group = grouped.get(row.key) ?? [];
+    group.push(row);
+    grouped.set(row.key, group);
+  }
+  return bids.map((bid) => ({
+    bid,
+    state: verifyQualification(keys, rfq, bid, grouped.get(bid.id) ?? []),
+  }));
+}
+
+function verifyQualification(
+  keys: RfqKeyProvider,
+  rfq: Rfq,
+  bid: OpenBid,
+  rows: readonly IdempotencyKey[],
+): QualificationState {
   const where = scope(rfq, bid);
   const headKey = headScope(rfq, bid);
-  // One snapshot even during the unlocked preflight for supplier standing.
-  const rows = await db.idempotencyKey.findMany({
-    where: { ...where, endpoint: { in: [where.endpoint, headKey.endpoint] } },
-  });
   const row = rows.find((entry) => entry.endpoint === where.endpoint);
   const head = rows.find((entry) => entry.endpoint === headKey.endpoint);
   if (

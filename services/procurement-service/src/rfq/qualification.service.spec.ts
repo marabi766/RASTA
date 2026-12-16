@@ -15,6 +15,7 @@ import { recordIssuer } from './issuer-proof';
 import { criteriaDigest, type Criterion } from './dto';
 import { EnvKekProvider } from './key-provider';
 import {
+  evaluationMatrixSchema,
   qualificationSchema,
   type Qualification,
   type Evaluation,
@@ -44,8 +45,12 @@ const reject: Qualification = {
   reasonCode: 'NOT_ELIGIBLE',
 };
 
+const secondSupplier = 'ORG_' + '7'.repeat(26);
+const pass: Scoring = { kind: 'SCORE', quotationId, criterionCode: 'pass', scoreScaled: 100 };
+
 async function fixture(
   keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1'),
+  two = false,
 ) {
   const env = {
     RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
@@ -94,6 +99,9 @@ async function fixture(
     status: 'WITHDRAWN' as const,
     withdrawnAt: at,
   };
+  const siblings = two
+    ? [{ ...bid, id: absentId, supplierOrganizationId: secondSupplier }, withdrawn]
+    : [withdrawn];
   const locked = { ...rfq };
   const current = { ...bid };
   const proofs: IdempotencyKey[] = [];
@@ -106,7 +114,7 @@ async function fixture(
   const enqueue = jest.fn();
   const hold = jest.fn();
   const tx = {
-    quotation: { findMany: jest.fn(async () => [inTx ? current : bid, withdrawn]) },
+    quotation: { findMany: jest.fn(async () => [inTx ? current : bid, ...siblings]) },
 
     rfqCriterion: { findMany: jest.fn(async () => criteria) },
     idempotencyKey: {
@@ -114,24 +122,35 @@ async function fixture(
         async ({
           where,
         }: {
-          where: { organizationId: string; endpoint: string | { in: string[] }; key?: string };
+          where: {
+            organizationId: string;
+            endpoint: string | { in: string[] };
+            key?: string | { in: string[] };
+          };
         }) =>
-          [...proofs, ...records, ...evidence].filter(
+          [...proofs, ...records, ...evidence, ...heads].filter(
             (r) =>
               r.organizationId === where.organizationId &&
               (typeof where.endpoint === 'string'
                 ? r.endpoint === where.endpoint
                 : where.endpoint.in.includes(r.endpoint)) &&
-              (where.key === undefined || r.key === where.key),
+              (where.key === undefined ||
+                (typeof where.key === 'string'
+                  ? r.key === where.key
+                  : where.key.in.includes(r.key))),
           ),
       ),
       findFirst: jest.fn(
-        async ({ where }: { where: Pick<IdempotencyKey, 'organizationId' | 'endpoint' | 'key'> }) =>
+        async ({
+          where,
+        }: {
+          where: Pick<IdempotencyKey, 'organizationId' | 'endpoint'> & { key?: string };
+        }) =>
           [...records, ...heads].find(
             (r) =>
               r.organizationId === where.organizationId &&
               r.endpoint === where.endpoint &&
-              r.key === where.key,
+              (where.key === undefined || r.key === where.key),
           ) ?? null,
       ),
       create: jest.fn(async ({ data }: { data: IdempotencyKey }) => {
@@ -189,7 +208,9 @@ async function fixture(
   const repository = {
     findRfq: jest.fn(async () => rfq),
     lockRfq: jest.fn(async () => locked),
-    bidderIds: jest.fn(async () => new Set([supplier, 'ORG_WITHDRAWN'])),
+    bidderIds: jest.fn(
+      async () => new Set([supplier, ...siblings.map((row) => row.supplierOrganizationId)]),
+    ),
   };
   const live = { asOf, memberships: [{ organizationId, roles }] };
   const read = jest.fn(async () => {
@@ -203,9 +224,9 @@ async function fixture(
     suspensions: [],
     asOf,
   };
-  const fetchStanding = jest.fn(async () => {
+  const fetchStanding = jest.fn(async (org: string) => {
     outside(inTx);
-    return standing;
+    return two && org === secondSupplier ? { ...standing, organizationId: org } : standing;
   });
   const openingDb = {
     idempotencyKey: {
@@ -249,7 +270,7 @@ async function fixture(
       rfqVersion: rfq.version,
       actorId: 'USR_CONFIRMER',
       proposedBy: proposal.proposedBy,
-      quotationCount: 1,
+      quotationCount: two ? 2 : 1,
       outcome: 'OPENED',
     },
     proposal,
@@ -258,7 +279,7 @@ async function fixture(
       snapshot: 'snapshot',
       proposed: { ...fact, requestHash: proofs[0]!.requestHash },
       closedAt: at,
-      bids: [bid, withdrawn],
+      bids: [bid, ...siblings],
     },
   );
   const digests = new Map<string, string>();
@@ -280,7 +301,7 @@ async function fixture(
         hold,
         complete: async (db, value, target) => {
           expect(db).toBe(tx);
-          expect(target).toBe(quotationId);
+          expect(target).toBe(value.quotationId);
           return value;
         },
       });
@@ -337,6 +358,8 @@ async function fixture(
     );
   return {
     call,
+    matrix: (overrides: Partial<RequestContext> = {}) =>
+      runWithContext(context(overrides), () => service.matrix(id)),
     issue,
     criteria,
     env,
@@ -1364,5 +1387,222 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
     });
     await expect(f.call(recusal, {}, 'out')).rejects.toMatchObject({ status: 500 });
     expect(f.records).toHaveLength(4);
+  });
+});
+
+describe('buyer evaluation matrix', () => {
+  const row = { quotationId, totalScaled: '6200000', rank: 1, tied: false };
+  const empty = { rfqId: id, ready: false, rows: [] };
+  const other = { userId: 'USR_TWO', subject: 'sub2' };
+
+  it('distinguishes pending, disqualified and incomplete without exposing any partial score', async () => {
+    const f = await fixture();
+    await expect(f.matrix()).resolves.toEqual({
+      ...empty,
+      readinessBlockedBy: 'PENDING_QUALIFICATION',
+    });
+    await f.call(reject);
+    await expect(f.matrix()).resolves.toEqual({
+      ...empty,
+      readinessBlockedBy: 'NO_QUALIFIED_QUOTATIONS',
+    });
+    const g = await fixture();
+    await g.call();
+    await g.call(score, {}, 'fit');
+    await expect(g.matrix()).resolves.toEqual({
+      ...empty,
+      readinessBlockedBy: 'INCOMPLETE_SCORING',
+    });
+  });
+
+  it('uses the latest score, excludes withdrawals and resets readiness after recusal until a replacement is complete', async () => {
+    const f = await fixture();
+    await f.call();
+    await f.call({ ...score, scoreScaled: 0 }, {}, 'zero');
+    await f.call({ ...score, expectedRevision: 1 }, {}, 'update');
+    await f.call(pass, {}, 'pass');
+    await expect(f.matrix()).resolves.toEqual({
+      rfqId: id,
+      ready: true,
+      readinessBlockedBy: null,
+      rows: [row],
+    });
+    await f.call(recusal, {}, 'out');
+    await expect(f.matrix()).resolves.toEqual({
+      ...empty,
+      readinessBlockedBy: 'INCOMPLETE_SCORING',
+    });
+    await f.call({ ...score, scoreScaled: 0 }, other, 'next');
+    await expect(f.matrix()).resolves.toEqual({
+      ...empty,
+      readinessBlockedBy: 'INCOMPLETE_SCORING',
+    });
+    await f.call({ ...pass, scoreScaled: 0 }, other, 'zero-pass');
+    await expect(f.matrix()).resolves.toEqual({
+      rfqId: id,
+      ready: true,
+      readinessBlockedBy: null,
+      rows: [{ ...row, totalScaled: '0' }],
+    });
+  });
+
+  it('keeps provisional ranks until all decisions are in, returns ties without choosing a winner, and audits each read', async () => {
+    const f = await fixture(undefined, true);
+    await f.call();
+    await f.call(score, {}, 'fit');
+    await f.call(pass, {}, 'pass');
+    await expect(f.matrix()).resolves.toEqual({
+      ...empty,
+      readinessBlockedBy: 'PENDING_QUALIFICATION',
+      rows: [row],
+    });
+    await f.call({ ...approve, quotationId: absentId }, {}, 'qualify2');
+    await expect(f.matrix()).resolves.toEqual({
+      ...empty,
+      readinessBlockedBy: 'INCOMPLETE_SCORING',
+      rows: [row],
+    });
+    await f.call({ ...score, quotationId: absentId }, {}, 'fit2');
+    await f.call({ ...pass, quotationId: absentId }, {}, 'pass2');
+    const view = {
+      rfqId: id,
+      ready: true,
+      readinessBlockedBy: null,
+      rows: [
+        { ...row, tied: true },
+        { ...row, quotationId: absentId, tied: true },
+      ],
+    };
+    f.enqueue.mockClear();
+    f.execute.mockClear();
+    f.fetchStanding.mockClear();
+    const lookup = f.tx.idempotencyKey.findMany;
+    lookup.mockClear();
+    f.tx.idempotencyKey.findFirst.mockClear();
+    expect(evaluationMatrixSchema.parse(await f.matrix())).toEqual(view);
+    // One qualification and one scoring query across both bids, plus opening and issuer proofs.
+    const batches = lookup.mock.calls.filter(([args]) => typeof args.where.endpoint !== 'string');
+    expect(batches).toHaveLength(2);
+    for (const [args] of batches) expect(args.where.organizationId).toBe(organizationId);
+    expect(f.tx.idempotencyKey.findFirst).not.toHaveBeenCalled();
+    await expect(f.matrix()).resolves.toEqual(view);
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.fetchStanding).not.toHaveBeenCalled();
+    expect(f.locked.status).toBe('EVALUATING');
+    expect(f.enqueue).toHaveBeenCalledTimes(2);
+    for (const [, event] of f.enqueue.mock.calls)
+      expect(event).toEqual({
+        eventName: 'QUOTATION_ACCESSED',
+        aggregateId: id,
+        organizationId,
+        occurredAt: at,
+        payload: {
+          rfqId: id,
+          organizationId,
+          action: 'READ_BUYER_QUOTATIONS',
+          outcome: 'READ',
+          accessedAt: asOf,
+        },
+      });
+    expect(f.tx.quotation.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({ where: { organizationId, rfqId: id } }),
+    );
+  });
+
+  it('hides foreign RFQs and service callers before membership, audit or disclosure', async () => {
+    const f = await fixture();
+    await expect(
+      f.matrix({ organizationId: supplier, organizationIds: [supplier] }),
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(f.matrix({ authType: 'SERVICE' })).rejects.toMatchObject({ status: 404 });
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.tx.quotation.findMany).not.toHaveBeenCalled();
+    f.locked.organizationId = supplier;
+    await expect(f.matrix()).rejects.toMatchObject({ status: 404 });
+    expect(f.tx.quotation.findMany).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'token bidder',
+    'withdrawn live bidder',
+    'issuer',
+    'missing live role',
+    'auditor',
+    'supplier',
+    'admin',
+  ])('denies and audits %s before reading scores', async (which) => {
+    const f = await fixture();
+    let context: Partial<RequestContext> = {};
+    if (which === 'token bidder') context = { organizationIds: [organizationId, supplier] };
+    if (which === 'withdrawn live bidder') {
+      f.repository.bidderIds.mockResolvedValueOnce(new Set([supplier]));
+      f.live.memberships.push({ organizationId: f.withdrawn.supplierOrganizationId, roles: [] });
+    }
+    if (which === 'issuer') {
+      await f.issue();
+      context = { userId: f.rfq.issuedBy, subject: 'issuer-subject' };
+    }
+    if (which === 'missing live role') f.live.memberships = [];
+    if (which === 'auditor') context = { roles: [...roles, 'AUDITOR'] };
+    if (which === 'supplier') context = { roles: [...roles, 'SUPPLIER'] };
+    if (which === 'admin') context = { roles: [...roles, 'SYSTEM_ADMIN'] };
+    await expect(f.matrix(context)).rejects.toMatchObject({ status: 403 });
+    expect(f.tx.rfqCriterion.findMany).not.toHaveBeenCalled();
+    expect(f.enqueue).toHaveBeenLastCalledWith(
+      f.tx,
+      expect.objectContaining({
+        eventName: 'QUOTATION_ACCESSED',
+        payload: expect.objectContaining({ outcome: 'DENIED' }),
+      }),
+    );
+  });
+
+  it('fails closed on unavailable or expired identity evidence and audit failure', async () => {
+    const f = await fixture();
+    f.read.mockRejectedValueOnce(new Error('offline'));
+    await expect(f.matrix()).rejects.toMatchObject({ status: 503 });
+    f.now.mockResolvedValueOnce(at).mockResolvedValueOnce(new Date(at.getTime() + 31000));
+    await expect(f.matrix()).rejects.toMatchObject({ status: 503 });
+    f.enqueue.mockRejectedValueOnce(new Error('audit unavailable'));
+    await expect(f.matrix()).rejects.toThrow('audit unavailable');
+  });
+
+  it.each([
+    'opening',
+    'withdrawal',
+    'version',
+    'phase',
+    'criteria',
+    'qualification',
+    'score',
+    'recusal',
+    'truncated',
+    'foreign head',
+    'orphan',
+  ])('rejects invalid %s even with another pending quotation', async (which) => {
+    const f = await fixture(undefined, true);
+    await f.call({ ...approve, quotationId: absentId });
+    await f.call({ ...score, quotationId: absentId }, {}, 'fit');
+    await f.call({ ...recusal, quotationId: absentId }, {}, 'out');
+    if (which === 'opening') f.proofs.pop();
+    if (which === 'withdrawal') f.withdrawn.revision++;
+    if (which === 'version') f.locked.version++;
+    if (which === 'phase') f.locked.status = 'EVALUATED';
+    if (which === 'criteria') f.criteria[0]!.label = 'تغییر';
+    if (which === 'qualification') f.records[0]!.requestHash = 'invalid';
+    if (which === 'score') f.records[1]!.requestHash = 'invalid';
+    if (which === 'recusal') f.records[2]!.requestHash = 'invalid';
+    if (which === 'truncated') f.records.pop();
+    if (which === 'foreign head') f.heads[0]!.organizationId = supplier;
+    if (which === 'orphan') f.heads.push({ ...f.heads[0]!, key: quotationId });
+    const conflict = ['opening', 'withdrawal', 'version', 'phase'].includes(which);
+    await expect(f.matrix()).rejects.toMatchObject({ status: conflict ? 409 : 500 });
+    expect(f.enqueue).toHaveBeenLastCalledWith(
+      f.tx,
+      expect.objectContaining({
+        payload: expect.objectContaining({ outcome: conflict ? 'DENIED' : 'INCONSISTENT' }),
+      }),
+    );
   });
 });

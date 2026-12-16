@@ -3,15 +3,20 @@ import { isDeepStrictEqual } from 'node:util';
 import { currentActor, RastaError } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
 import { z } from 'zod';
-import type { Rfq } from '../generated/prisma';
+import type { IdempotencyKey, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RequestHasher } from '../shared/idempotency';
 import { ruleRefusal } from '../shared/refusal';
-import { criteriaDigest, issueRfqSchema } from './dto';
+import { criteriaDigest, issueRfqSchema, type Criterion } from './dto';
 import type { RfqKeyProvider } from './key-provider';
-import { readQualification, type OpenBid } from './qualification-record';
-import { scoringSchema, type Scoring, type ScoringResult } from './qualification.dto';
-import { assertScoringAllowed, type Evaluator } from './scoring';
+import { readQualification, readQualifications, type OpenBid } from './qualification-record';
+import {
+  scoringSchema,
+  type EvaluationMatrix,
+  type Scoring,
+  type ScoringResult,
+} from './qualification.dto';
+import { assertScoringAllowed, rankTotals, weightedTotal, type Evaluator } from './scoring';
 
 const permanent = new Date('9999-12-31T23:59:59.999Z');
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
@@ -156,17 +161,39 @@ function sequence(index: number): string {
   return String(index + 1).padStart(String(Number.MAX_SAFE_INTEGER).length, '0');
 }
 
+type ScoringHistory = {
+  entries: Entry[];
+  head: Head;
+  headHash: string;
+  qualification: Qualification;
+};
+
 async function history(
   db: ExtendedPrismaClient,
   keys: RfqKeyProvider,
   rfq: Rfq,
   bid: OpenBid,
-): Promise<{ entries: Entry[]; head: Head; headHash: string; qualification: Qualification }> {
+): Promise<ScoringHistory> {
   const { decision: qualification } = await readQualification(db, keys, rfq, bid);
   if (!qualification?.command.qualified)
     throw ruleRefusal('Qualified quotation required', 'qualification', ['QUOTATION_NOT_QUALIFIED']);
+  const rows = await db.idempotencyKey.findMany({
+    where: scope(rfq, bid),
+    orderBy: { key: 'asc' },
+  });
+  const stored = await db.idempotencyKey.findFirst({ where: headScope(rfq, bid) });
+  return verifyHistory(keys, rfq, bid, qualification, rows, stored);
+}
+
+function verifyHistory(
+  keys: RfqKeyProvider,
+  rfq: Rfq,
+  bid: OpenBid,
+  qualification: Qualification,
+  rows: readonly IdempotencyKey[],
+  stored: IdempotencyKey | null | undefined,
+): ScoringHistory {
   const where = scope(rfq, bid);
-  const rows = await db.idempotencyKey.findMany({ where, orderBy: { key: 'asc' } });
   let head: Head = { count: 0, tailDigest: null };
   const entries = rows.map((row, index) => {
     const parsed = recordSchema.safeParse(row.responseBody);
@@ -189,7 +216,6 @@ async function history(
     return { ...parsed.data, at: row.createdAt };
   });
   const address = headScope(rfq, bid);
-  const stored = await db.idempotencyKey.findFirst({ where: address });
   if (
     !stored ||
     stored.organizationId !== address.organizationId ||
@@ -251,22 +277,11 @@ export async function recordScoring(
 ): Promise<ScoringResult> {
   const body = decision(bid, command);
   const { entries, head, headHash, qualification } = await history(tx, keys, rfq, bid);
-  const criteria = await tx.rfqCriterion.findMany({
-    where: { organizationId: rfq.organizationId, rfqId: rfq.id },
-    orderBy: { position: 'asc' },
-    select: { code: true, label: true, weightBp: true, maxScore: true, scoringMethod: true },
-  });
-  const frozen = issueRfqSchema.shape.criteria.safeParse(criteria);
-  if (
-    !frozen.success ||
-    frozen.data.length !== rfq.criteriaCount ||
-    criteriaDigest(frozen.data) !== rfq.criteriaDigest
-  )
-    throw RastaError.internal('Invalid frozen criteria');
+  const criteria = await frozenCriteria(tx, rfq);
   assertScoringAllowed(
     entries.map((row) => ({ evaluator: evaluator(bid, row), command: row.command })),
     { evaluator: evaluator(bid, body), command },
-    frozen.data,
+    criteria,
   );
   const at = await freshTime();
   const address = { ...scope(rfq, bid), key: sequence(head.count) };
@@ -291,4 +306,97 @@ export async function recordScoring(
     },
   });
   return receipt(rfq, bid, command, at);
+}
+
+async function frozenCriteria(tx: ExtendedPrismaClient, rfq: Rfq): Promise<Criterion[]> {
+  const criteria = await tx.rfqCriterion.findMany({
+    where: { organizationId: rfq.organizationId, rfqId: rfq.id },
+    orderBy: { position: 'asc' },
+    select: { code: true, label: true, weightBp: true, maxScore: true, scoringMethod: true },
+  });
+  const frozen = issueRfqSchema.shape.criteria.safeParse(criteria);
+  if (
+    !frozen.success ||
+    frozen.data.length !== rfq.criteriaCount ||
+    criteriaDigest(frozen.data) !== rfq.criteriaDigest
+  )
+    throw RastaError.internal('Invalid frozen criteria');
+  return frozen.data;
+}
+
+// Called under the RFQ lock with the standing subset of the authenticated opening.
+// Never short-circuit on an incomplete bid: all other evidence must still verify.
+export async function evaluationMatrix(
+  tx: ExtendedPrismaClient,
+  keys: RfqKeyProvider,
+  rfq: Rfq,
+  bids: readonly OpenBid[],
+): Promise<EvaluationMatrix> {
+  const criteria = await frozenCriteria(tx, rfq);
+  const qualifications = await readQualifications(tx, keys, rfq, bids);
+  const heads = new Map<string, IdempotencyKey>();
+  const scores = new Map<string, IdempotencyKey[]>();
+  const first = bids[0];
+  if (first) {
+    const headEndpoint = headScope(rfq, first).endpoint;
+    for (const bid of bids) scores.set(scope(rfq, bid).endpoint, []);
+    const records = await tx.idempotencyKey.findMany({
+      where: {
+        organizationId: rfq.organizationId,
+        endpoint: { in: [headEndpoint, ...scores.keys()] },
+      },
+      orderBy: { key: 'asc' },
+    });
+    for (const record of records) {
+      if (record.endpoint === headEndpoint) {
+        if (heads.has(record.key)) throw RastaError.internal('Duplicate scoring head');
+        heads.set(record.key, record);
+      } else {
+        const entries = scores.get(record.endpoint);
+        if (!entries) throw RastaError.internal('Unexpected scoring history');
+        entries.push(record);
+      }
+    }
+  }
+
+  const totals = new Map<string, bigint>();
+  let pending = false;
+  let qualified = 0;
+  for (const {
+    bid,
+    state: { decision },
+  } of qualifications) {
+    const head = heads.get(bid.id);
+    const rows = scores.get(scope(rfq, bid).endpoint) ?? [];
+    if (!decision?.command.qualified) {
+      if (head || rows.length) throw RastaError.internal('Unexpected scoring history');
+      if (!decision) pending = true;
+      continue;
+    }
+    qualified++;
+    const { entries } = verifyHistory(keys, rfq, bid, decision, rows, head);
+    const total = weightedTotal(
+      criteria,
+      entries.map((row) => ({ evaluator: evaluator(bid, row), command: row.command })),
+    );
+    if (total !== null) totals.set(bid.id, total);
+  }
+
+  const readinessBlockedBy = pending
+    ? 'PENDING_QUALIFICATION'
+    : !qualified
+      ? 'NO_QUALIFIED_QUOTATIONS'
+      : totals.size !== qualified
+        ? 'INCOMPLETE_SCORING'
+        : null;
+  return {
+    rfqId: rfq.id,
+    ready: readinessBlockedBy === null,
+    readinessBlockedBy,
+    rows: Array.from(rankTotals(totals), ([quotationId, rank]) => {
+      const total = totals.get(quotationId);
+      if (total === undefined) throw RastaError.internal('Missing ranked total');
+      return { quotationId, totalScaled: total.toString(), ...rank };
+    }),
+  };
 }

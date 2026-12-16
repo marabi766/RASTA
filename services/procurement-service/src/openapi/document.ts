@@ -40,6 +40,7 @@ import { RfqQualificationController } from '../rfq/qualification.controller';
 import { RfqQualificationService } from '../rfq/qualification.service';
 import {
   QUALIFY_ENDPOINT,
+  evaluationMatrixSchema,
   evaluationSchema,
   evaluationResultSchema,
 } from '../rfq/qualification.dto';
@@ -89,6 +90,13 @@ const cursorPageOf = (item: z.ZodTypeAny) =>
     .strict();
 
 /** Success responses, each with the status the handler actually answers. */
+const MATRIX_ENDPOINT = 'GET /v1/rfqs/{id}/evaluation';
+const MATRIX_ERRORS: Record<string, string> = {
+  400: 'Invalid RFQ identifier.',
+  409: 'RFQ changed or lacks a verified opening in EVALUATING.',
+  500: 'Integrity or audit failure. No matrix returned.',
+  503: 'Membership verification or key unavailable. No matrix returned.',
+};
 const REVIEW_ENDPOINT = 'GET /v1/rfqs/{id}/quotations';
 const REVIEW_ERRORS: Record<string, string> = {
   400: 'Invalid RFQ identifier.',
@@ -111,6 +119,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   'GET /v1/rfqs': { status: '200', schema: cursorPageOf(rfqViewSchema) },
   'GET /v1/rfqs/{id}': { status: '200', schema: rfqViewSchema },
   'POST /v1/rfqs/{id}/close': { status: '200', schema: rfqViewSchema },
+  [MATRIX_ENDPOINT]: { status: '200', schema: evaluationMatrixSchema },
   [QUALIFY_ENDPOINT]: { status: '201', schema: evaluationResultSchema },
   [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
   'POST /v1/rfqs/{id}/cancel': { status: '200', schema: rfqViewSchema },
@@ -148,6 +157,7 @@ const IDEMPOTENT_COMMANDS: ReadonlySet<string> = new Set([
 
 const RFQ_BUYER_CHECKS: ReadonlySet<string> = new Set([
   REVIEW_ENDPOINT,
+  MATRIX_ENDPOINT,
   'GET /v1/rfqs',
   'GET /v1/rfqs/{id}',
   'POST /v1/rfqs/{id}/close',
@@ -392,9 +402,15 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
       for (const [status, description] of Object.entries(ERROR_DESCRIPTIONS)) {
         // A route with no `{id}` names no existing row, so it cannot answer 404.
         if (status === '404' && !path.includes('{id}')) continue;
-        if (key === REVIEW_ENDPOINT && REVIEW_ERRORS[status]) {
+        const readError =
+          key === MATRIX_ENDPOINT
+            ? MATRIX_ERRORS[status]
+            : key === REVIEW_ENDPOINT
+              ? REVIEW_ERRORS[status]
+              : undefined;
+        if (readError) {
           operation.responses[status] = {
-            description: REVIEW_ERRORS[status],
+            description: readError,
             content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
           };
           continue;

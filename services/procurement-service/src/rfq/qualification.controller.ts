@@ -1,9 +1,24 @@
-import { Body, Controller, Headers, HttpCode, Param, Post, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  Param,
+  Post,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
 import { idempotentRequest, type IdempotencyHeaders } from '../shared/idempotency';
 import { openingId } from './opening.dto';
-import { evaluationSchema, type Evaluation, type EvaluationResult } from './qualification.dto';
+import {
+  evaluationSchema,
+  type Evaluation,
+  type EvaluationMatrix,
+  type EvaluationResult,
+} from './qualification.dto';
 import { RfqQualificationService } from './qualification.service';
 import { RfqEnabledGuard } from './rfq-enabled.guard';
 
@@ -12,6 +27,19 @@ import { RfqEnabledGuard } from './rfq-enabled.guard';
 @Controller({ path: 'rfqs', version: '1' })
 export class RfqQualificationController {
   constructor(private readonly qualification: RfqQualificationService) {}
+
+  @RequirePlatformUserId()
+  @Get(':id/evaluation')
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    operationId: 'getEvaluationMatrix',
+    summary: 'Read provisional ranks for complete, qualified quotations',
+    description:
+      'Buyer evaluators only during EVALUATING. Readiness requires all standing quotations decided, at least one qualified and every qualified quotation fully scored by a non-recused evaluator. This read does not freeze the matrix or select a supplier.',
+  })
+  matrix(@Param('id', zodPipe(openingId)) id: string): Promise<EvaluationMatrix> {
+    return this.qualification.matrix(id);
+  }
 
   @RequirePlatformUserId()
   @Post(':id/evaluations')

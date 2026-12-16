@@ -72,3 +72,20 @@ export const evaluationResultSchema = z.union([
   ...scoringResultSchema.options,
 ]);
 export type EvaluationResult = z.infer<typeof evaluationResultSchema>;
+
+export const evaluationMatrixSchema = z.strictObject({
+  rfqId: openingId,
+  ready: z.boolean(),
+  readinessBlockedBy: z
+    .enum(['PENDING_QUALIFICATION', 'NO_QUALIFIED_QUOTATIONS', 'INCOMPLETE_SCORING'])
+    .nullable(),
+  rows: z.array(
+    z.strictObject({
+      quotationId: quotationIdSchema,
+      totalScaled: z.string().regex(/^[0-9]+$/),
+      rank: z.number().int().positive(),
+      tied: z.boolean(),
+    }),
+  ),
+});
+export type EvaluationMatrix = z.infer<typeof evaluationMatrixSchema>;

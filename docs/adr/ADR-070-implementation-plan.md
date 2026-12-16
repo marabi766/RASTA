@@ -366,8 +366,18 @@ procurement در organization-service در PR 11) ولی امتیازی را ع�
 رویداد `RFQ_SCORING` در موفقیت شناسهٔ پیشنهاد و نتیجهٔ `SCORED` یا `RECUSED` و هنگام منع عملیات
 کد خطا را همراه شناسه‌های ممیزی ثبت می‌کند. نمره، قیمت، تأمین‌کننده و دلیل کناره‌گیری منتشر نمی‌شوند.
 
-- `quotation_qualification`، `quotation_evaluation`، `quotation_evaluation_score`، کناره‌گیری (همه الحاقی، Trigger با `FOR SHARE`)؛ `evaluate` و
-  `GET /v1/rfqs/{id}/evaluation` (ماتریس، `ready`، `readinessBlockedBy`)؛ `QUOTATIONS_EVALUATED` بی امتیاز.
+`GET /v1/rfqs/{id}/evaluation` در وضعیت `EVALUATING` برای ارزیاب مجاز خریدار است. کنترل تعارض منافع
+شامل پیشنهادهای پس‌گرفته‌شده هم می‌شود. زیر قفل استعلام، گواه گشایش، معیارها و سوابق صلاحیت،
+امتیاز و کناره‌گیری بررسی می‌شوند. خرابی شواهد مانع بازگشت کل ماتریس است. خواندن با
+`READ_BUYER_QUOTATIONS` ممیزی می‌شود. فقط شناسهٔ پیشنهادهای واجد صلاحیت با امتیاز کامل،
+جمع وزنی به‌صورت رشته، رتبه و نشان تساوی برمی‌گردد. رتبه‌های مساوی مشترک‌اند و برنده تعیین نمی‌شود.
+
+تا تعیین تکلیف همهٔ پیشنهادهای باقی‌مانده، `readinessBlockedBy` برابر `PENDING_QUALIFICATION` است.
+پس از آن، نبود پیشنهاد واجد صلاحیت با `NO_QUALIFIED_QUOTATIONS` و ناقص بودن امتیاز ارزیاب
+کناره‌نگرفته با `INCOMPLETE_SCORING` مشخص می‌شود. در غیر این صورت `ready=true` و مانع `null` است.
+این خواندن رتبه‌ها را نهایی نمی‌کند و مجوز واگذاری یا صدور سفارش نیست.
+
+- `quotation_qualification`، `quotation_evaluation`، `quotation_evaluation_score`، کناره‌گیری (همه الحاقی، Trigger با `FOR SHARE`)؛ `evaluate` و `QUOTATIONS_EVALUATED` بی امتیاز.
 - آزمون: همان مجموعهٔ CON-002 PR 9 (یک شخص یک ارزیاب، هویت نامعلوم، جمع بیش از 2^53، تساوی).
 
 ### PR 11 — سیاست موافقت سفارش (`L`)
