@@ -7,6 +7,7 @@ import {
 } from '@rasta/nest-common';
 import { AppModule } from './app.module';
 import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
+import { PolicyReconciliation } from './policy/policy-reconciliation';
 import { ENV } from './tokens';
 
 /**
@@ -55,7 +56,12 @@ describe('AppModule shutdown wiring (D-052)', () => {
     const before = Date.now();
     await shutdown.stop();
 
-    const stopped = [OutboxRelay, OutboxPurgeScheduler, AggregationWindowSweeper];
+    const stopped = [
+      OutboxRelay,
+      OutboxPurgeScheduler,
+      AggregationWindowSweeper,
+      PolicyReconciliation,
+    ];
     expect(inject).toEqual(expect.arrayContaining(stopped));
     for (const token of stopped) expect(stops.get(token)).toHaveLength(1);
     const deadlines = new Set(stopped.map((token) => stops.get(token)?.[0]?.deadlineAt));

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import { PLATFORM_ROLES } from '@rasta/nest-common';
 import {
+  organizationIdSchema,
   DEFAULT_RFQ_CANCELLATION_CODES,
   PROCUREMENT_MAX_REPLAY_WINDOW_SECONDS,
   RESERVED_RFQ_CANCELLATION_CODES,
@@ -408,6 +409,14 @@ export const procurementEnvSchema = baseEnvSchema
     // default. Only asOf crosses clocks. Events on the supplier's clock may never exceed asOf.
     PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS: boundedWholeNumberEnv(1, 60_000, 30_000),
     PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS: boundedWholeNumberEnv(0, 5000, 5000),
+
+    // Empty until the policy migration, hierarchy access and consumer grant are approved.
+    PROCUREMENT_POLICY_RECONCILE_BUYERS: commaList()
+      .prefault('')
+      .pipe(z.array(organizationIdSchema))
+      .transform((ids) => [...new Set(ids)]),
+    PROCUREMENT_POLICY_RECONCILE_INTERVAL_MS: boundedWholeNumberEnv(500, 300_000, 5000),
+    PROCUREMENT_POLICY_RECONCILE_BATCH_SIZE: boundedWholeNumberEnv(1, 100, 20),
 
     /**
      * The sweeper that closes RFQs at their deadline (ADR-070 § 3, plan PR 6; the shape of the

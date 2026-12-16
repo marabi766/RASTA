@@ -128,14 +128,18 @@ async function runProfile(
     INTERNAL_TOKEN_SECRET: randomBytes(24).toString('hex'),
     DATABASE_URL: 'postgresql://localhost:5433/rasta_procurement',
     RASTA_PROVINCE_PROFILE: raw,
+    PROCUREMENT_POLICY_RECONCILE_BUYERS: 'ORG-POLICY',
+    PROCUREMENT_POLICY_RECONCILE_INTERVAL_MS: String(gaugeIntervalMs),
   });
   const purgeExpired = jest.fn();
+  const policyPage = jest.fn().mockResolvedValue(null);
   const ref = await Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(ENV)
     .useValue(env)
     .overrideProvider(PrismaService)
     .useValue({
       assertRuntimeRole: jest.fn(),
+      client: { purchaseOrderPolicy: { findFirst: policyPage } },
       stop: jest.fn(),
       transaction: (work: (tx: typeof rfq.tx) => Promise<unknown>) => work(rfq.tx),
     })
@@ -169,7 +173,7 @@ async function runProfile(
     await app.onModuleInit();
     await jest.advanceTimersByTimeAsync(gaugeIntervalMs);
     expect(purgeExpired).toHaveBeenCalledTimes(2);
-    return { start, windowStart };
+    return { start, windowStart, policyPage };
   } finally {
     await ref.close();
   }
@@ -197,7 +201,7 @@ describe('AppModule RFQ deadline processing', () => {
   ])('leaves windows and published RFQs untouched for profile %#', async (raw) => {
     const rfq = publishedRfq();
     const window = overdueWindow();
-    const { start, windowStart } = await runProfile(raw, rfq, window);
+    const { start, windowStart, policyPage } = await runProfile(raw, rfq, window);
     expect(windowStart).not.toHaveBeenCalled();
     for (const operation of [
       ...Object.values(window.sweeps),
@@ -206,6 +210,7 @@ describe('AppModule RFQ deadline processing', () => {
       expect(operation).not.toHaveBeenCalled();
     }
     expect(start).not.toHaveBeenCalled();
+    expect(policyPage).not.toHaveBeenCalled();
     expect(rfq.repository.closeBacklog).not.toHaveBeenCalled();
     expect(rfq.repository.claimDue).not.toHaveBeenCalled();
     expect(rfq.repository.lockRfq).not.toHaveBeenCalled();
@@ -228,8 +233,9 @@ describe('AppModule RFQ deadline processing', () => {
       expect(sweeps.backlog).not.toHaveBeenCalled();
       expect(rfq.tx.outboxMessage.create).not.toHaveBeenCalled();
 
-      const { start, windowStart } = await runProfile(raw, rfq, window);
+      const { start, windowStart, policyPage } = await runProfile(raw, rfq, window);
       expect(start).not.toHaveBeenCalled();
+      expect(policyPage).not.toHaveBeenCalled();
       expect(rfq.repository.claimDue).not.toHaveBeenCalled();
       expect(rfq.repository.closeBacklog).not.toHaveBeenCalled();
       expect(rfq.row.status).toBe('PUBLISHED');
@@ -257,9 +263,15 @@ describe('AppModule RFQ deadline processing', () => {
       const rfq = publishedRfq();
       await runProfile(profile('procurement'), rfq);
       expect(rfq.row.status).toBe('PUBLISHED');
-      const { start, windowStart } = await runProfile(raw, rfq);
+      const { start, windowStart, policyPage } = await runProfile(raw, rfq);
       expect(windowStart).toHaveBeenCalledTimes(1);
       expect(start).toHaveBeenCalledTimes(1);
+      expect(policyPage).toHaveBeenCalledTimes(1);
+      expect(policyPage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ organizationId: 'ORG-POLICY' }),
+        }),
+      );
       expect(rfq.repository.closeBacklog).toHaveBeenCalledTimes(2);
       expect(rfq.repository.lockRfq).toHaveBeenCalledTimes(2);
       expect(rfq.repository.lockRfq).toHaveBeenCalledWith(rfq.tx, 'ORG_BUYER', rfqId);

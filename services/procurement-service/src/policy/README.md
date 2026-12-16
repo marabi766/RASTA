@@ -4,7 +4,7 @@
 and [PR 11–12](../../../../docs/adr/ADR-070-implementation-plan.md) separate policy activation
 from approval of a particular purchase. The eight policy routes remain in the
 [planned API](../../../../docs/api/procurement-service.planned.openapi.json).
-The internal command boundary has no HTTP handler, scheduled worker or order issuer.
+The internal command boundary has no HTTP handler or order issuer.
 
 ## Decisions available to procurement
 
@@ -52,6 +52,29 @@ on `rasta.procurement.v1`, keyed by buyer. Its payload contains only `organizati
 records retirement before activation. Both changes and the command receipt commit
 together. These events grant no authority to issue or pay.
 
+## Reconciliation after organization moves (D-041)
+
+The RFQ profile starts a scheduled worker only for buyers explicitly listed in
+`PROCUREMENT_POLICY_RECONCILE_BUYERS` (comma-separated, empty by default). Keep
+the list empty until the storage and service permissions below are approved.
+For each enrolled buyer, pending and active union policies form the durable work
+list. Each tick visits one buyer in rotation and reads one page in policy version
+order. A pass ends at the highest eligible policy version seen at its start.
+New submissions cannot indefinitely delay a retry. Restarting repeats the scan.
+
+`PROCUREMENT_POLICY_RECONCILE_INTERVAL_MS` defaults to 5000 (500–300000).
+`PROCUREMENT_POLICY_RECONCILE_BATCH_SIZE` defaults to 20 (1–100).
+`PolicyReconciliation.handle` validates an organization move and requests at most
+one extra page midway through an interval. An ancestor move may affect descendants
+absent from the event. The event selects neither buyer nor hierarchy version.
+Duplicate and reordered hints never reset progress. Periodic passes continue
+without hints, including after a lost wake-up or unavailable hierarchy lookup.
+
+Each check uses the buyer's system context and a fresh correlation ID. The command
+re-reads hierarchy with the union's signed scope and compares the row under lock.
+Temporary failures and conflicts defer the check to the next pass. Neither the
+handler nor the sweep can approve a policy or issue an order.
+
 ## Blockers to enabling PR 11
 
 1. Organization-service must authorize procurement for `GET /v1/organizations/{id}`.
@@ -62,9 +85,10 @@ together. These events grant no authority to issue or pay.
    append-only audit and its tenant/workflow/policy foreign key in PostgreSQL. Verify
    migration round trips, concurrent approvals, tenant isolation and rollback on a real
    test database. The command unit tests use an in-memory transaction double.
-3. Connect an idempotent organization move consumer and a reconciliation sweep (D-041).
-   Use the event only to schedule checks. Re-read the hierarchy and guard against
-   concurrent changes before recording suspension. Retry unavailable lookups.
+3. Procurement has no RUN-006 consumer grant. Register and authorize the group,
+   topic, dead-letter topic and monitoring before binding an `EventConsumer` on
+   `rasta.organization.v1` to `PolicyReconciliation.handle`. Verify real delivery,
+   replay, recovery and buyer enrollment. The handler currently has no Kafka binding.
 4. Bind the eight routes with existing authentication, CSRF, object checks, validated
    DTOs, idempotency, refusal audit and API tests. Verify isolation, retry and concurrent
    replacement against storage before promoting the planned contract.

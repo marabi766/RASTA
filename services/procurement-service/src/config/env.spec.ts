@@ -504,3 +504,16 @@ describe('FU-320 complete claimed-item lease budget', () => {
     },
   );
 });
+
+describe('policy reconciliation configuration', () => {
+  it('requires explicit buyer enrollment and bounds the recurring work', () => {
+    expect(load().PROCUREMENT_POLICY_RECONCILE_BUYERS).toEqual([]);
+    expect(
+      load({ PROCUREMENT_POLICY_RECONCILE_BUYERS: 'ORG-A, ORG-B, ORG-A' })
+        .PROCUREMENT_POLICY_RECONCILE_BUYERS,
+    ).toEqual(['ORG-A', 'ORG-B']);
+    expect(() => load({ PROCUREMENT_POLICY_RECONCILE_BUYERS: '*' })).toThrow();
+    expect(() => load({ PROCUREMENT_POLICY_RECONCILE_INTERVAL_MS: '0' })).toThrow();
+    expect(() => load({ PROCUREMENT_POLICY_RECONCILE_BATCH_SIZE: '101' })).toThrow();
+  });
+});

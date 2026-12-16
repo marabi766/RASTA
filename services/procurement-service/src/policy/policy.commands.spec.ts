@@ -1,5 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { createSystemContext, InternalTokenService, runWithContext } from '@rasta/nest-common';
+import type { EventEnvelope } from '@rasta/contracts';
+import {
+  createSystemContext,
+  getContext,
+  type EventHandler,
+  UnprocessableEventError,
+  InternalTokenService,
+  runWithContext,
+} from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import { SERVICE_NAME, type ProcurementEnv } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
@@ -13,6 +21,7 @@ import {
   type ClaimFence,
 } from '../shared/idempotency';
 import { PolicyHierarchy } from './policy-hierarchy.client';
+import { PolicyReconciliation } from './policy-reconciliation';
 import { PolicyCommands } from './policy.commands';
 import { PolicyRepository } from './policy.repository';
 import { PurchaseOrderPolicies } from './policy.service';
@@ -52,16 +61,45 @@ function fixture() {
     events: [] as Parameters<EventPublisher['enqueue']>[1][],
     receipts: new Map<string, Receipt>(),
   };
+  type Eligible = Pick<Row, 'organizationId' | 'workflowKey' | 'authorRole'> & {
+    status: { in: string[] };
+  };
+  function eligible({ status, ...scope }: Eligible): Row[] {
+    return state.rows.filter((row) => matches(row, scope) && status.in.includes(row.status));
+  }
+  const findMany = jest.fn(
+    async ({
+      where,
+      take,
+    }: {
+      where: Eligible & { policyVersion: { gt: number; lte: number } };
+      take: number;
+    }) => {
+      const {
+        policyVersion: { gt, lte },
+        ...scope
+      } = where;
+      return eligible(scope)
+        .filter((row) => row.policyVersion > gt && row.policyVersion <= lte)
+        .sort((a, b) => a.policyVersion - b.policyVersion)
+        .slice(0, take)
+        .map(({ id, policyVersion }) => ({ id, policyVersion }));
+    },
+  );
   const delegates = {
     purchaseOrderPolicy: {
+      findMany,
       findFirst({
         where,
         orderBy,
       }: {
-        where: Partial<Row>;
+        where: Partial<Row> | Eligible;
         orderBy?: { hierarchyVersion?: string; policyVersion?: string };
       }) {
-        const rows = state.rows.filter((r) => matches(r, where));
+        const rows =
+          typeof where.status === 'object'
+            ? eligible(where as Eligible)
+            : state.rows.filter((r) => matches(r, where as Partial<Row>));
         if (orderBy?.hierarchyVersion)
           rows.sort((a, b) => Number(b.hierarchyVersion - a.hierarchyVersion));
         if (orderBy?.policyVersion) rows.sort((a, b) => b.policyVersion - a.policyVersion);
@@ -205,7 +243,28 @@ function fixture() {
       () => commands.reconcile({ organizationId: buyer, id }),
     );
   }
-  return { state, execute, pending, approve, reconcile, withinVersion, enqueue, complete };
+  const logger = { warn: jest.fn(), error: jest.fn() };
+  function worker(batchSize = 2, buyers = [buyer]): PolicyReconciliation {
+    return new PolicyReconciliation(
+      prisma as unknown as PrismaService,
+      commands,
+      { batchSize, intervalMs: 1000, buyers },
+      logger,
+    );
+  }
+  return {
+    state,
+    execute,
+    pending,
+    approve,
+    reconcile,
+    withinVersion,
+    enqueue,
+    complete,
+    worker,
+    findMany,
+    logger,
+  };
 }
 
 describe('policy command transactions', () => {
@@ -457,5 +516,243 @@ describe('policy command transactions', () => {
     await expect(reconcile(id, 'ORG-OTHER')).rejects.toMatchObject({ status: 403 });
     expect(state.audits).toHaveLength(2);
     expect(state.receipts.size).toBe(2);
+  });
+});
+
+function moved(version: number, organizationId = buyer): EventEnvelope {
+  return {
+    eventId: 'move-' + version,
+    producer: 'organization-service',
+    producerVersion: '1.0.0',
+    eventName: 'ORGANIZATION_MOVED',
+    eventVersion: 1,
+    aggregateType: 'Organization',
+    aggregateId: organizationId,
+    tenantId: organizationId,
+    correlationId: 'untrusted',
+    occurredAt: now.toISOString(),
+    payload: { organizationId, hierarchyVersion: version, reason: 'sensitive' },
+  };
+}
+
+describe('union policy reconciliation', () => {
+  afterEach(() => jest.useRealTimers());
+
+  it('coalesces duplicate and reordered ancestor moves and uses only signed current evidence', async () => {
+    const { pending, worker, state, withinVersion } = fixture();
+    await pending();
+    jest.useFakeTimers();
+    const tokens = new InternalTokenService(randomBytes(24).toString('hex'), 'rasta-internal', 300);
+    const transport = jest
+      .fn<Promise<Response>, Parameters<typeof fetch>>()
+      .mockImplementation(async (_url, init) =>
+        Response.json(
+          { id: buyer, hierarchyVersion: 8 },
+          {
+            headers: { 'x-correlation-id': new Headers(init?.headers).get('x-correlation-id')! },
+          },
+        ),
+      );
+    const hierarchy = new PolicyHierarchy(
+      {
+        ...env,
+        ORGANIZATION_SERVICE_URL: 'https://organization.test',
+        PROCUREMENT_ORGANIZATION_REQUEST_TIMEOUT_MS: 5000,
+      },
+      tokens,
+      transport,
+    );
+    withinVersion.mockImplementation(hierarchy.withinVersion.bind(hierarchy));
+    const sweep = worker();
+    sweep.start();
+    sweep.start();
+    const handler: EventHandler = sweep.handle;
+    const ancestor = 'ORG-ANCESTOR';
+    const delivery = { topic: 'rasta.organization.v1', partition: 0 };
+    await Promise.all([
+      handler(moved(90, ancestor), delivery),
+      handler(moved(90, ancestor), delivery),
+      handler(moved(4, ancestor), delivery),
+    ]);
+    expect(transport).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(500);
+    expect(transport).toHaveBeenCalledTimes(1);
+    const [url, init] = transport.mock.calls[0]!;
+    expect(String(url)).toBe('https://organization.test/v1/organizations/' + buyer);
+    const headers = new Headers(init?.headers);
+    expect(headers.get('x-correlation-id')).not.toBe('untrusted');
+    expect(
+      await tokens.verify(headers.get('x-internal-token')!, 'organization-service'),
+    ).toMatchObject({
+      organizationId: author.organizationId,
+    });
+    expect(state.rows[0]).toMatchObject({
+      status: 'PENDING_PLATFORM_APPROVAL',
+      version: 3,
+      hierarchyVersion: 8n,
+    });
+    await handler(moved(4, ancestor), delivery);
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(state.events).toHaveLength(3);
+    expect(state.audits).toHaveLength(3);
+    await sweep.stop();
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(transport).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not start a timer or read policies without enrolled buyers', async () => {
+    jest.useFakeTimers();
+    const { worker, findMany } = fixture();
+    const timers = jest.getTimerCount();
+    const sweep = worker(1, []);
+    sweep.start();
+    await sweep.runOnce();
+    expect(jest.getTimerCount()).toBe(timers);
+    expect(findMany).not.toHaveBeenCalled();
+  });
+
+  it('rejects mismatched provenance without disclosing move details or scheduling a wake-up', async () => {
+    const { worker, pending, findMany } = fixture();
+    await pending();
+    jest.useFakeTimers();
+    const sweep = worker();
+    sweep.start();
+    expect(await sweep.handle({ ...moved(1), eventName: 'ORGANIZATION_CREATED' })).toBe('SKIPPED');
+    for (const change of [
+      { tenantId: 'ORG-OTHER' },
+      { aggregateId: 'ORG-OTHER' },
+      { producer: 'other-service' },
+      { eventVersion: 2 },
+      { aggregateType: 'Other' },
+      { payload: { reason: 'sensitive' } },
+    ]) {
+      await expect(sweep.handle({ ...moved(1), ...change })).rejects.toBeInstanceOf(
+        UnprocessableEventError,
+      );
+    }
+    await jest.advanceTimersByTimeAsync(500);
+    expect(findMany).not.toHaveBeenCalled();
+    await sweep.stop();
+  });
+
+  it('bounds each page and retries an outage even as new policies arrive, with no foreign reads', async () => {
+    const { worker, pending, approve, state, withinVersion, findMany, logger } = fixture();
+    const first = await pending();
+    await approve(first);
+    await pending();
+    const template = state.rows[1]!;
+    state.rows.push(
+      { ...template, organizationId: 'ORG-OTHER' },
+      { ...template, id: 'platform', policyVersion: 3, authorRole: 'SYSTEM_ADMIN' },
+      { ...template, id: 'draft', policyVersion: 4, status: 'DRAFT' },
+    );
+    const sweep = worker(1);
+    withinVersion.mockClear().mockRejectedValueOnce(new Error('sensitive')).mockResolvedValue(null);
+    await sweep.runOnce();
+    expect(logger.warn.mock.calls).toEqual([
+      [expect.stringMatching(/^Policy reconciliation deferred correlationId=[0-9A-Z]{26}$/)],
+    ]);
+    expect(state.rows[0]).toMatchObject({ version: 3, status: 'ACTIVE' });
+    expect(state.events).toHaveLength(5);
+    state.rows.push({ ...template, policyVersion: 5, id: 'later' });
+    await sweep.runOnce();
+    expect(state.rows[1]).toMatchObject({ version: 3, status: 'SUSPENDED' });
+    await sweep.runOnce();
+    expect(state.rows[0]).toMatchObject({ version: 4, status: 'SUSPENDED', active: null });
+    expect(state.rows.slice(2).map((row) => row.version)).toEqual([2, 2, 2, 2]);
+    expect(withinVersion.mock.calls).toEqual(Array(3).fill([author.organizationId, buyer]));
+    expect(findMany.mock.calls.map(([args]) => args.where.policyVersion)).toEqual([
+      { gt: 0, lte: 2 },
+      { gt: 1, lte: 2 },
+      { gt: 0, lte: 5 },
+    ]);
+    expect(findMany).toHaveBeenCalledWith({
+      where: {
+        organizationId: buyer,
+        workflowKey: WORKFLOW,
+        authorRole: 'UNION_ADMIN',
+        status: { in: ['PENDING_PLATFORM_APPROVAL', 'ACTIVE'] },
+        policyVersion: { gt: 0, lte: 2 },
+      },
+      take: 1,
+      orderBy: { policyVersion: 'asc' },
+      select: { id: true, policyVersion: true },
+    });
+  });
+
+  it('rotates buyers, isolates lookup correlations and skips overlapping ticks', async () => {
+    const { worker, pending, withinVersion, state, findMany } = fixture();
+    await pending();
+    await pending();
+    const seen: string[] = [];
+    withinVersion.mockClear().mockImplementation(async () => {
+      seen.push(getContext().correlationId);
+      return 7;
+    });
+    const sweep = worker(2, ['ORG-EMPTY', buyer]);
+    await sweep.runOnce();
+    expect(withinVersion).not.toHaveBeenCalled();
+    await Promise.all([sweep.runOnce(), sweep.runOnce()]);
+    expect(findMany).toHaveBeenCalledTimes(1);
+    expect(withinVersion).toHaveBeenCalledTimes(2);
+    expect(new Set(seen).size).toBe(2);
+    expect(state.events).toHaveLength(4);
+  });
+
+  it('locks competing decisions and retries a stale result without a second suspension', async () => {
+    const { worker, pending, withinVersion, state, logger } = fixture();
+    await pending();
+    let resume!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    withinVersion
+      .mockClear()
+      .mockImplementationOnce(async () => {
+        await barrier;
+        return null;
+      })
+      .mockImplementationOnce(async () => {
+        resume();
+        return null;
+      });
+    const first = worker();
+    const second = worker();
+    await Promise.all([first.handle(moved(8)), second.handle(moved(9))]);
+    await Promise.all([first.runOnce(), first.runOnce(), second.runOnce()]);
+    expect(withinVersion).toHaveBeenCalledTimes(2);
+    expect(logger.warn).toHaveBeenCalledTimes(1);
+    await second.runOnce();
+    expect(state.rows[0]).toMatchObject({ status: 'SUSPENDED', version: 3 });
+    expect(state.audits).toHaveLength(3);
+    expect(state.events).toHaveLength(3);
+  });
+
+  it('refuses a late hierarchy decision after the shared shutdown deadline', async () => {
+    const { worker, pending, withinVersion, state } = fixture();
+    await pending();
+    const sweep = worker();
+    let resume!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    let started!: (tenant: string | undefined) => void;
+    const lookup = new Promise<string | undefined>((resolve) => {
+      started = resolve;
+    });
+    withinVersion.mockImplementationOnce(async () => {
+      started(getContext().organizationId);
+      await barrier;
+      return null;
+    });
+    const running = sweep.runOnce();
+    expect(await lookup).toBe(buyer);
+    await sweep.stop({ deadlineAt: Date.now() });
+    resume();
+    await running;
+    expect(state.rows[0]).toMatchObject({ status: 'PENDING_PLATFORM_APPROVAL', version: 2 });
+    expect(state.events).toHaveLength(2);
+    expect(state.audits).toHaveLength(2);
   });
 });

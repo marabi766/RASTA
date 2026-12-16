@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { Injectable } from '@nestjs/common';
 import { organizationIdSchema } from '@rasta/contracts';
-import { getContext, RastaError } from '@rasta/nest-common';
+import { assertWorkerActive, getContext, RastaError } from '@rasta/nest-common';
 import { z } from 'zod';
 import { SERVICE_NAME } from '../config/env';
 import { ID_PREFIX, newId } from '../events/publisher';
@@ -170,6 +170,7 @@ export class PolicyCommands {
       throw RastaError.forbidden();
     const before = await this.rows.get(this.prisma.client, key);
     const after = await this.policies.reconcile(before);
+    assertWorkerActive();
     await this.prisma.transaction(async (tx) => {
       await this.rows.lock(tx, key.organizationId, before);
       if (before === after) return;

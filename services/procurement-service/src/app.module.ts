@@ -46,6 +46,7 @@ import { EventPublisher } from './events/publisher';
 import { ProcurementAccess } from './access/access';
 import { PolicyHierarchy } from './policy/policy-hierarchy.client';
 import { PolicyRepository } from './policy/policy.repository';
+import { PolicyReconciliation } from './policy/policy-reconciliation';
 import { PolicyCommands } from './policy/policy.commands';
 import { PurchaseOrderPolicies } from './policy/policy.service';
 import { DemandRepository } from './demand/demand.repository';
@@ -99,16 +100,16 @@ import {
 /**
  * procurement-service wiring (COM-007 PRs 1 to 3 and 6, ADR-070).
  *
- * ## No consumer, no workflow — by decision
+ * ## Demand windows and policy reconciliation
  *
  * The procurement boundary starts with an organization's demands and the window each joins: a
  * command API for the buyer and the outbox that announces every change. No Temporal (ADR-070
- * § 11: a window is a column and every decision reads the database clock after the lock) and no
- * consumer (nothing here listens to another service yet). A window whose end has passed is ended
+ * § 11: a window is a column and every decision reads the database clock after the lock). Policy
+ * reconciliation checks hierarchy on a bounded schedule. A window whose end has passed is ended
  * on time by the leased, fenced `AggregationWindowSweeper` (plan PR 2) — or first by the next
  * demand for its product, in that demand's transaction, with the same transition.
  *
- * ## One call out: supplier-service, at an RFQ's issue (plan PR 6)
+ * ## Supplier checks via supplier-service, at an RFQ's issue (plan PR 6)
  *
  * Issuing an RFQ asks supplier-service for each invitee's standing now — an authoritative read
  * before the issue's transaction, fail closed (ADR-070 § 7) — with a tenant-less internal token.
@@ -178,6 +179,26 @@ import {
     PurchaseOrderPolicies,
     PolicyRepository,
     PolicyCommands,
+    {
+      provide: PolicyReconciliation,
+      inject: [PrismaService, PolicyCommands, ENV, LOGGER],
+      useFactory: (
+        prisma: PrismaService,
+        commands: PolicyCommands,
+        env: ProcurementEnv,
+        logger: Logger,
+      ) =>
+        new PolicyReconciliation(
+          prisma,
+          commands,
+          {
+            buyers: env.PROCUREMENT_POLICY_RECONCILE_BUYERS,
+            intervalMs: env.PROCUREMENT_POLICY_RECONCILE_INTERVAL_MS,
+            batchSize: env.PROCUREMENT_POLICY_RECONCILE_BATCH_SIZE,
+          },
+          logger,
+        ),
+    },
     DemandRepository,
     AggregationSettingRepository,
     AggregationSettingService,
@@ -307,7 +328,7 @@ import {
         }),
     },
     {
-      // D-052: the relay, the purge and both sweepers stop together in the destroy phase, by
+      // D-052: the relay, the purge and the workers stop together in the destroy phase, by
       // one deadline inside SHUTDOWN_TIMEOUT_MS — so no sweep writes an outbox row after the relay
       // drained; the publisher closes last, by the same deadline (D-052 phase 4b).
       provide: OutboxShutdown,
@@ -316,6 +337,7 @@ import {
         OutboxPurgeScheduler,
         AggregationWindowSweeper,
         RfqCloseSweeper,
+        PolicyReconciliation,
         KafkaEventPublisher,
         PrismaService,
         ENV,
@@ -325,6 +347,7 @@ import {
         purge: OutboxPurgeScheduler,
         sweeper: AggregationWindowSweeper,
         rfqSweeper: RfqCloseSweeper,
+        reconciliation: PolicyReconciliation,
         publisher: KafkaEventPublisher,
         prisma: PrismaService,
         env: ProcurementEnv,
@@ -332,7 +355,7 @@ import {
         new OutboxShutdown({
           relay,
           purge,
-          workers: [sweeper, rfqSweeper],
+          workers: [sweeper, rfqSweeper, reconciliation],
           publishers: [publisher],
           databases: [prisma],
           budgetMs: outboxShutdownBudgetMs(env),
@@ -377,6 +400,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     private readonly sweeps: WindowSweepRepository,
     private readonly rfqSweeper: RfqCloseSweeper,
     private readonly rfqs: RfqRepository,
+    private readonly reconciliation: PolicyReconciliation,
     @Inject(ENV) private readonly env: ProcurementEnv,
   ) {}
 
@@ -394,6 +418,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
 
     const processWindows = procurementEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const closeRfqs = rfqEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    if (closeRfqs) this.reconciliation.start();
     if (processWindows) this.sweeper.start();
     if (closeRfqs) this.rfqSweeper.start();
     this.relay.start();
