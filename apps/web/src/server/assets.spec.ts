@@ -216,9 +216,16 @@ describe('the dossier', () => {
 
   it('encodes the id into the path rather than interpolating it', async () => {
     const { impl, urls } = answering(DOSSIER);
-    await withFetch(impl, () => fetchDossier(SESSION, 'AST/../secret'));
+    await withFetch(impl, () => fetchDossier(SESSION, 'AST/1'));
     // An id with a slash would otherwise address a different endpoint.
-    expect(new URL(urls[0]!).pathname).toBe('/v1/assets/AST%2F..%2Fsecret/dossier');
+    expect(new URL(urls[0]!).pathname).toBe('/v1/assets/AST%2F1/dossier');
+  });
+
+  it('refuses an encoded traversal before sending credentials', async () => {
+    const { impl, urls } = answering(DOSSIER);
+    const result = await withFetch(impl, () => fetchDossier(SESSION, 'AST/../secret'));
+    expect(result).toStrictEqual({ kind: 'FORBIDDEN' });
+    expect(urls).toEqual([]);
   });
 
   it('keeps every blocker, not only the first', async () => {
