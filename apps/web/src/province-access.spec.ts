@@ -41,10 +41,57 @@ beforeAll(() => {
 
 function restart(...modules: ProvinceModule[]): void {
   jest.resetModules();
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'آزمایش', modules });
 }
 
 afterEach(() => jest.restoreAllMocks());
+
+it.each([true, false])(
+  'keeps orders and demands alongside discovery (pages built: %s)',
+  async (built) => {
+    restart('parts', 'procurement', 'rfq');
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      WEB_HAS_DISCOVERY_PAGES: String(built),
+    });
+    const { portalNavForSession } = await import('./server/portal-nav');
+    const { contextTagFor } = await import('./server/context-tag');
+    const items = portalNavForSession(session);
+    expect(items.map((item) => item.href)).toEqual(
+      expect.arrayContaining(['/orders', '/marketplace', '/procurement/demands']),
+    );
+    const supplier = portalNavForSession({
+      ...session,
+      accessToken: actingAccessToken(session.organizationId, ['SUPPLIER']),
+    });
+    expect(items.some((item) => item.destination === 'supplier-invitations')).toBe(false);
+    expect(supplier.some((item) => item.destination === 'buyer-rfqs')).toBe(false);
+    if (!built) {
+      expect(
+        [...items, ...supplier].some((item) => item.href.startsWith('/procurement/discovery')),
+      ).toBe(false);
+      return;
+    }
+    for (const [links, destination, view] of [
+      [items, 'buyer-rfqs', 'buyer'],
+      [supplier, 'supplier-invitations', 'supplier'],
+    ] as const) {
+      const url = new URL(
+        links.find((item) => item.destination === destination)?.href ?? '/',
+        origin,
+      );
+      expect(url.pathname).toBe('/procurement/discovery');
+      expect(url.searchParams.get('view')).toBe(view);
+      expect(url.searchParams.get('ctx')).toBe(contextTagFor(secret, session.organizationId));
+    }
+  },
+);
+
+it('rejects RFQ without grouped demands before selecting links', async () => {
+  restart('parts', 'rfq');
+  const { provinceProfile } = await import('./server/province');
+  expect(provinceProfile).toThrow('rfq requires procurement');
+});
 
 it.each([
   ['parts', '/marketplace', '/procurement/demands'],
@@ -159,7 +206,7 @@ describe.each([{ modules: ['procurement'] }, { modules: ['procurement', 'rfq'] }
 );
 
 it('allows direct discovery views and details through middleware when RFQ is enabled', async () => {
-  restart('procurement', 'rfq');
+  restart('parts', 'procurement', 'rfq');
   const { middleware } = await import('./middleware');
   const cookie = SESSION_COOKIE + '=' + sealSession(session, secret);
   for (const suffix of ['', '?view=buyer', '?view=supplier', '/R1', '/R1.rsc?view=buyer']) {
@@ -220,7 +267,7 @@ it.each([false, true])(
       WEB_PROCUREMENT_DEMAND_ROLES: 'FLEET_MANAGER',
       WEB_PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP',
     });
-    if (rfq) restart('procurement', 'rfq');
+    if (rfq) restart('parts', 'procurement', 'rfq');
     else restart('procurement');
     const { discoveryCapabilities } = await import('./server/discovery-capabilities');
     const { sessionAuthority, tenantCredential } = await import('./server/session-organization');
