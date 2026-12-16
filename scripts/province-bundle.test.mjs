@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -20,6 +21,17 @@ const marker = 'offline-private-canary';
 const assetServer = 'postgresql://rasta_asset:' + marker + '@db.invalid';
 const url = assetServer + '/rasta_asset';
 const config = resolve(import.meta.dirname, '../packages/config/dist/index.js');
+
+/** @param {string} name */
+function workspaceVersion(name) {
+  const file = resolve(
+    import.meta.dirname,
+    '../packages',
+    name.slice('@rasta/'.length),
+    'package.json',
+  );
+  return JSON.parse(readFileSync(file, 'utf8')).version;
+}
 
 /** @param {string[]} modules */
 function profile(modules) {
@@ -46,8 +58,12 @@ function run(script, args, env) {
   return result;
 }
 
-/** @param {import('node:test').TestContext} t @param {string[]} buildModules */
-function fixture(t, buildModules = ['parts', 'procurement', 'rfq']) {
+/**
+ * @param {import('node:test').TestContext} t
+ * @param {string[]} buildModules
+ * @param {(build: string) => void} [prepareBuild]
+ */
+function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild) {
   const root = mkdtempSync(join(import.meta.dirname, '.province-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const build = join(root, 'trusted-build');
@@ -77,15 +93,22 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq']) {
     const deps = join(dir, 'node_modules');
     for (const name of Object.keys(manifest.dependencies)) {
       if (name === '@rasta/config') continue;
-      put(join(deps, name, 'package.json'), JSON.stringify({ name }));
-      if (name.startsWith('@rasta/')) put(join(deps, name, 'dist/index.js'));
+      const workspace = name.startsWith('@rasta/');
+      const version = workspace ? workspaceVersion(name) : undefined;
+      put(join(deps, name, 'package.json'), JSON.stringify({ name, version }));
+      if (workspace) put(join(deps, name, 'dist/index.js'));
     }
     // A portable pnpm link and a synthetic entry point. Only the guard loads real config.
     put(
       join(deps, '.pnpm/config/dist/index.js'),
       'module.exports = require(process.env.FIXTURE_CONFIG);',
     );
-    put(join(deps, '.pnpm/config/package.json'), '{"name":"@rasta/config","main":"dist/index.js"}');
+    const configManifest = JSON.stringify({
+      name: '@rasta/config',
+      version: workspaceVersion('@rasta/config'),
+      main: 'dist/index.js',
+    });
+    put(join(deps, '.pnpm/config/package.json'), configManifest);
     symlinkSync('../.pnpm/config', join(deps, '@rasta/config'));
     const sentinel = 'process.stdout.write(process.env.NODE_ENV)';
     if (web) {
@@ -106,14 +129,12 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq']) {
       put(join(dir, 'dist/main.js'), sentinel);
       if (app === 'api-gateway') {
         put(join(dir, 'dist/proxy/gateway.controller.js'), 'throw Error("must not load");');
-        put(
-          join(deps, '.pnpm/other/package.json'),
-          '{"name":"@rasta/config","main":"dist/index.js"}',
-        );
+        put(join(deps, '.pnpm/other/package.json'), configManifest);
         put(join(deps, '.pnpm/other/dist/index.js'), 'throw Error("other build");');
       } else put(join(dir, 'dist/generated/prisma/index.js'));
     }
   }
+  prepareBuild?.(build);
   const measured = run(join(import.meta.dirname, 'province-build-digest.mjs'), [build], {
     RASTA_PROVINCE_PROFILE: profile(buildModules),
   });
@@ -177,6 +198,12 @@ for (const [modules, services] of [
       const staged = JSON.parse(readFileSync(join(stage, app, 'package.json'), 'utf8'));
       const bundled = JSON.parse(readFileSync(join(runtime, app, 'package.json'), 'utf8'));
       assert.equal(bundled.version, staged.version);
+      const linked = join(runtime, app, 'node_modules/@rasta/config');
+      assert.ok(lstatSync(linked).isSymbolicLink());
+      assert.equal(
+        JSON.parse(readFileSync(join(linked, 'package.json'), 'utf8')).version,
+        workspaceVersion('@rasta/config'),
+      );
       const selection = JSON.parse(readFileSync(join(runtime, app, 'selection.json'), 'utf8'));
       assert.equal(
         selection.databaseSetting,
@@ -383,6 +410,29 @@ for (const app of ['web', 'api-gateway', 'procurement-service']) {
 
       const result = pack(['parts', 'procurement', 'rfq']);
       assert.equal(result.status, 1);
+      assert.equal(result.stderr, `Incomplete or unsafe province deployment (${app}).\n`);
+      assert.equal(existsSync(output), false);
+    });
+  }
+}
+
+for (const [app, dependency] of [
+  ['web', '@rasta/config'],
+  ['api-gateway', '@rasta/contracts'],
+  ['procurement-service', '@rasta/sealing'],
+]) {
+  for (const problem of ['missing', 'mismatched']) {
+    test(`${app} rejects a ${problem} ${dependency} version even with a matching pin`, (t) => {
+      const { pack, output } = fixture(t, ['procurement'], (build) => {
+        const path = join(build, app, 'node_modules', dependency, 'package.json');
+        const staged = JSON.parse(readFileSync(path, 'utf8'));
+        if (problem === 'missing') delete staged.version;
+        else staged.version = '0.0.0-' + marker;
+        put(path, JSON.stringify(staged));
+      });
+      const result = pack();
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
       assert.equal(result.stderr, `Incomplete or unsafe province deployment (${app}).\n`);
       assert.equal(existsSync(output), false);
     });

@@ -22,6 +22,7 @@ import { provinceBundlePlan } from './province-bundle-plan.mjs';
 import { profileDigest } from './province-start.mjs';
 
 const PRIVATE_FILE = /^(?:\.env.*|\.npmrc|\.netrc|\.pgpass|\.git|.*\.(?:pem|key|p12|pfx))$/i;
+const WORKSPACE_SCOPE = '@rasta/';
 
 /** @param {string} root @param {string} path */
 function inside(root, path) {
@@ -36,6 +37,11 @@ function manifest(path) {
   return JSON.parse(readFileSync(file, 'utf8'));
 }
 
+/** @param {unknown} staged @param {unknown} expected */
+function verifyVersion(staged, expected) {
+  if (typeof staged !== 'string' || staged.trim() === '' || staged !== expected) throw new Error();
+}
+
 /** @param {string} stage @param {string} target @param {string} app */
 function copyDeployment(stage, target, app) {
   const source = join(stage, app);
@@ -43,13 +49,8 @@ function copyDeployment(stage, target, app) {
   const expected = manifest(resolve(import.meta.dirname, '..', web ? 'apps' : 'services', app));
   if (!lstatSync(source).isDirectory()) throw new Error();
   const staged = manifest(source);
-  if (
-    staged.name !== expected.name ||
-    typeof staged.version !== 'string' ||
-    staged.version.trim() === '' ||
-    staged.version !== expected.version
-  )
-    throw new Error();
+  if (staged.name !== expected.name) throw new Error();
+  verifyVersion(staged.version, expected.version);
   mkdirSync(target);
   // Don't inherit deployment scripts, local paths or registry metadata.
   writeFileSync(
@@ -105,8 +106,17 @@ function copyDeployment(stage, target, app) {
     : ['dist/main.js'];
   for (const dep of Object.keys(expected.dependencies)) {
     const dir = join('node_modules', dep);
-    if (manifest(join(target, dir)).name !== dep) throw new Error();
-    if (dep.startsWith('@rasta/')) required.push(join(dir, 'dist/index.js'));
+    const installed = manifest(join(target, dir));
+    if (installed.name !== dep) throw new Error();
+    if (dep.startsWith(WORKSPACE_SCOPE)) {
+      // Resolve workspace:* from the repository, using only the app's declared dependency name.
+      const workspace = manifest(
+        resolve(import.meta.dirname, '../packages', dep.slice(WORKSPACE_SCOPE.length)),
+      );
+      if (workspace.name !== dep) throw new Error();
+      verifyVersion(installed.version, workspace.version);
+      required.push(join(dir, 'dist/index.js'));
+    }
   }
   if (!web && app !== 'api-gateway') required.push('dist/generated/prisma/index.js');
   for (const file of required) {
