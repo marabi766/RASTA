@@ -177,6 +177,8 @@ export class RfqController {
   })
   async close(@Param('id') id: string, @Headers() headers: IdempotencyHeaders): Promise<RfqView> {
     const key = idempotentRequest(headers);
+    // Conflicts skip both callbacks. Check the target now and the stored RFQ again on replay.
+    await this.rfqs.assertCommandVisible(id);
     const { result } = await this.idempotency.execute<RfqView>(
       CLOSE_RFQ_ENDPOINT,
       key,
@@ -207,6 +209,7 @@ export class RfqController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<RfqView> {
     const key = idempotentRequest(headers);
+    await this.rfqs.assertCommandVisible(id);
     const { result } = await this.idempotency.execute<RfqView>(
       CANCEL_RFQ_ENDPOINT,
       key,

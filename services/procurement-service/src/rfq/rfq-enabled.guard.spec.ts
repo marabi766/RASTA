@@ -361,6 +361,96 @@ it('checks the configured issuer before fresh, conflicting and replayed keys aft
   }
 });
 
+it.each([
+  { path: issue, id: aggregationId, body: issueBody, status: 201 },
+  { path: `${detail}/close`, id: rfqId, body: {}, status: 200 },
+  {
+    path: `${detail}/cancel`,
+    id: rfqId,
+    body: { expectedVersion: 1, reasonCode: 'BUYER_REQUEST' },
+    status: 200,
+  },
+])(
+  'authorizes $path before fresh, conflicting and retained keys',
+  async ({ path, id, body, status }) => {
+    const issuer = 'PROCUREMENT_USER';
+    const { app, buyerRoles, execute, findRfq, calls } = await start(
+      profile('procurement', 'rfq'),
+      ['SUPPLIER'],
+      issuer,
+    );
+    try {
+      const fresh = 'test-fresh';
+      const conflict = 'test-conflict';
+      const retained = 'test-retained';
+      const stored = { id: rfqId, invitedSupplierOrganizationIds: [supplier] };
+      const idempotencyKey = {
+        create: jest.fn(async ({ data }: { data: { key: string } }) => {
+          if (data.key !== fresh) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+        }),
+        findFirst: jest.fn(async ({ where }: { where: { key: string } }) => ({
+          state: 'COMPLETED',
+          expiresAt: new Date('2099-01-01T00:00:00Z'),
+          requestHash: hashRequest({
+            caller: where.key === conflict ? 'USR_OTHER' : 'USR_TEST',
+            body: { id, ...body },
+          }),
+          responseBody: stored,
+          responseStatus: status,
+        })),
+        deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+      };
+      const client = { idempotencyKey, $queryRaw: jest.fn() };
+      const transaction = jest.fn((work: (tx: typeof client) => Promise<unknown>) => work(client));
+      const store = new IdempotencyStore(
+        { client, transaction } as unknown as PrismaService,
+        app.get(ENV),
+        app.get(DatabaseClock),
+      );
+      execute.mockImplementation((...args) => store.execute(...args));
+      const send = (key: string, org = buyer) =>
+        api(app, org).post(path).set('Idempotency-Key', key).send(body);
+
+      buyerRoles[0] = issuer;
+      await send(retained).expect(status, stored);
+      const reused = await send(conflict).expect(409);
+      expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      expect(reused.text).not.toContain(supplier);
+
+      jest.clearAllMocks();
+      for (const role of ['SYSTEM_ADMIN', 'AUDITOR']) {
+        buyerRoles.splice(0, buyerRoles.length, issuer, role);
+        const responses = [await send(fresh), await send(conflict), await send(retained)];
+        expect(responses.map((response) => response.status)).toEqual([403, 403, 403]);
+        for (const denied of responses) expect(denied.text).not.toContain(supplier);
+      }
+      for (const call of calls) expect(call).not.toHaveBeenCalled();
+
+      buyerRoles.splice(0, buyerRoles.length, 'ORGANIZATION_ADMIN');
+      for (const key of [fresh, conflict, retained]) {
+        const denied = await send(key).expect(403);
+        expect(denied.body.code).toBe('INSUFFICIENT_ROLE');
+        expect(denied.text).not.toContain(supplier);
+        // On buyer commands ownership precedes the role check, even for an invited supplier.
+        if (path !== issue) await send(key, supplier).expect(404);
+      }
+      if (path === issue) expect(findRfq).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+      expect(transaction).not.toHaveBeenCalled();
+      for (const operation of Object.values(idempotencyKey))
+        expect(operation).not.toHaveBeenCalled();
+
+      // The RFQ can disappear from view while a duplicate waits for the original claim.
+      buyerRoles.splice(0, buyerRoles.length, issuer);
+      if (path !== issue) findRfq.mockResolvedValueOnce(rfq);
+      findRfq.mockResolvedValueOnce(null);
+      await send(retained).expect(404);
+    } finally {
+      await app.close();
+    }
+  },
+);
+
 it.each(['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'])(
   'blocks an invited supplier with %s before claiming or replaying a quotation key',
   async (role) => {
