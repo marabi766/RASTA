@@ -3,12 +3,20 @@ import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-com
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import type { IdempotencyKey } from '../generated/prisma';
-import { idempotentRequest, type ClaimFence, type IdempotentRequest } from '../shared/idempotency';
+import {
+  idempotentRequest,
+  type ClaimFence,
+  type RequestHasher,
+  type IdempotentRequest,
+} from '../shared/idempotency';
+import { criteriaDigest, type Criterion } from './dto';
 import { EnvKekProvider } from './key-provider';
 import {
   qualificationSchema,
   type Qualification,
-  type QualificationResult,
+  type Evaluation,
+  type Scoring,
+  type EvaluationResult,
 } from './qualification.dto';
 import { RfqQualificationService } from './qualification.service';
 import type { StandingOfOrganization } from './supplier-standing.client';
@@ -41,7 +49,14 @@ function fixture() {
     PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS: 15000,
     PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS: 5000,
   } as ProcurementEnv;
+
+  const criteria: Criterion[] = [
+    { code: 'fit', label: 'تناسب', scoringMethod: 'MANUAL_SCORE', weightBp: 8000, maxScore: 10 },
+    { code: 'pass', label: 'پذیرش', scoringMethod: 'PASS_FAIL', weightBp: 2000, maxScore: 1 },
+  ];
   const rfq = {
+    criteriaCount: criteria.length,
+    criteriaDigest: criteriaDigest(criteria),
     id,
     organizationId,
     issuedBy: actorId,
@@ -70,7 +85,15 @@ function fixture() {
   const hold = jest.fn();
   const tx = {
     quotation: { findFirst: jest.fn(async () => (inTx ? current : bid)) },
+
+    rfqCriterion: { findMany: jest.fn(async () => criteria) },
     idempotencyKey: {
+      findMany: jest.fn(
+        async ({ where }: { where: { organizationId: string; endpoint: string } }) =>
+          records.filter(
+            (r) => r.organizationId === where.organizationId && r.endpoint === where.endpoint,
+          ),
+      ),
       findFirst: jest.fn(async () => records[0] ?? null),
       create: jest.fn(async ({ data }: { data: IdempotencyKey }) => {
         expect(inTx).toBe(true);
@@ -78,14 +101,23 @@ function fixture() {
       }),
     },
   };
+  let tail = Promise.resolve();
   const prisma = {
     client: tx,
     transaction: async (work: (db: typeof tx) => Promise<unknown>) => {
+      // Model the database's serialized lock grants for competing transactions.
+      const prior = tail;
+      let release!: () => void;
+      tail = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await prior;
       inTx = true;
       try {
         return await work(tx);
       } finally {
         inTx = false;
+        release();
       }
     },
   };
@@ -111,16 +143,20 @@ function fixture() {
     return standing;
   });
   const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
-  const saved = new Map<string, QualificationResult>();
+  const digests = new Map<string, string>();
+  const saved = new Map<string, EvaluationResult>();
   const execute = jest.fn(
     async (
       _endpoint: string,
       { key }: IdempotentRequest,
-      _body: unknown,
+      body: unknown,
       _status: number,
-      work: (fence: ClaimFence<QualificationResult>) => Promise<QualificationResult>,
-      guard: { project: (stored: unknown, target?: string) => Promise<QualificationResult> },
+      work: (fence: ClaimFence<EvaluationResult>) => Promise<EvaluationResult>,
+      guard: { project: (stored: unknown, target?: string) => Promise<EvaluationResult> },
+      hasher?: RequestHasher,
     ) => {
+      if (hasher && saved.has(key) && !hasher.matches(digests.get(key)!, body))
+        throw new RastaError('IDEMPOTENCY_KEY_REUSED', 'Key already used');
       if (saved.has(key)) return { result: await guard.project(saved.get(key), quotationId) };
       const result = await work({
         hold,
@@ -130,6 +166,7 @@ function fixture() {
           return value;
         },
       });
+      if (hasher) digests.set(key, hasher.hash(body));
       saved.set(key, result);
       return { result };
     },
@@ -149,10 +186,10 @@ function fixture() {
     ] as unknown as ConstructorParameters<typeof RfqQualificationService>),
   );
   const call = (
-    command: Qualification = approve,
+    command: Evaluation = approve,
     overrides: Partial<RequestContext> = {},
     key = 'first-key',
-  ): Promise<QualificationResult> =>
+  ): Promise<EvaluationResult> =>
     runWithContext(
       {
         requestId: 'req',
@@ -168,10 +205,12 @@ function fixture() {
         organizationIds: [organizationId],
         ...overrides,
       } as RequestContext,
-      () => service.qualify(id, command, idempotentRequest({ 'idempotency-key': key })),
+      () =>
+        service.qualify(id, command, idempotentRequest({ 'idempotency-key': key.padEnd(8, '-') })),
     );
   return {
     call,
+    criteria,
     env,
     rfq,
     bid,
@@ -408,5 +447,201 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
       { ...approve, kind: 'SCORE' },
     ])
       expect(qualificationSchema.safeParse(value).success).toBe(false);
+  });
+});
+
+describe('RFQ scoring and recusal (ADR-070 §5)', () => {
+  const score: Scoring = { kind: 'SCORE', quotationId, criterionCode: 'fit', scoreScaled: 750 };
+  const recusal: Scoring = { kind: 'RECUSAL', quotationId, reasonCode: 'CONFLICT_OF_INTEREST' };
+  const other = { userId: 'USR_TWO', subject: 'sub2' };
+
+  it('serializes competing corrections, preserves the first score and replays its exact receipt', async () => {
+    const f = fixture();
+    await f.call();
+    const first = await f.call(score, {}, 'original');
+    expect(first).toEqual({
+      rfqId: id,
+      quotationId,
+      decision: 'SCORED',
+      revision: 2,
+      scoreRevision: 1,
+      decidedAt: asOf,
+    });
+    const results = await Promise.allSettled(
+      [950, 1000].map((scoreScaled, index) =>
+        f.call({ ...score, scoreScaled, expectedRevision: 1 }, {}, 'correction-' + index),
+      ),
+    );
+    expect(results).toContainEqual({ status: 'fulfilled', value: { ...first, scoreRevision: 2 } });
+    expect(results).toContainEqual({
+      status: 'rejected',
+      reason: expect.objectContaining({ status: 409, code: 'OPTIMISTIC_LOCK_FAILED' }),
+    });
+    await expect(f.call(score, {}, 'original')).resolves.toEqual(first);
+    await expect(f.call(score, { subject: 'changed' }, 'original')).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(f.call({ ...score, scoreScaled: 600 }, {}, 'original')).rejects.toMatchObject({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    await expect(f.call(score, other, 'original')).rejects.toMatchObject({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    await expect(f.call(score, {}, 'new-key')).rejects.toMatchObject({ status: 409 });
+    expect(f.records).toHaveLength(3);
+    expect(f.records[1]?.responseBody).toMatchObject({ actorId, command: score });
+    expect(f.tx.rfqCriterion.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { organizationId, rfqId: id } }),
+    );
+    expect(f.tx.idempotencyKey.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organizationId, endpoint: 'internal:rfq-scoring:v1:' + id + ':' + quotationId },
+      }),
+    );
+    expect(f.enqueue.mock.calls.filter(([, e]) => e.payload.outcome === 'SCORED')).toHaveLength(2);
+    expect(f.enqueue.mock.calls[1]?.[1]).toEqual({
+      organizationId,
+      aggregateId: id,
+      eventName: 'RFQ_SCORING',
+      occurredAt: at,
+      payload: {
+        rfqId: id,
+        organizationId,
+        quotationId,
+        actorId,
+        rfqVersion: 3,
+        outcome: 'SCORED',
+      },
+    });
+    expect(f.repository.lockRfq).toHaveBeenCalledTimes(5);
+  });
+
+  it('keeps the active slot when another person recuses and rejects cross-claim re-entry', async () => {
+    const f = fixture();
+    await f.call();
+    await f.call(score, {}, 'active');
+    await f.call(recusal, other, 'out');
+    await expect(
+      f.call(score, { userId: 'sub2', subject: 'third' }, 'alias'),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      f.call(score, { userId: 'USR_3', subject: 'third' }, 'third'),
+    ).rejects.toMatchObject({ status: 409 });
+    await expect(
+      f.call({ ...score, expectedRevision: 1 }, {}, 'correction'),
+    ).resolves.toMatchObject({ scoreRevision: 2 });
+  });
+
+  it('allows only one active person and releases only their own slot on irreversible recusal', async () => {
+    const f = fixture();
+    await f.call();
+    await f.call(score, {}, 'score');
+    await expect(f.call(score, other, 'second')).rejects.toMatchObject({ status: 409 });
+    await expect(f.call(recusal, { userId: 'ALIAS' }, 'alias')).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(f.call(score, { ...other, issuer: 'unrelated' }, 'unknown')).rejects.toMatchObject(
+      { status: 422 },
+    );
+    await expect(f.call(score, { subject: 'changed' }, 'changed')).rejects.toMatchObject({
+      status: 403,
+    });
+    const receipt = await f.call(recusal, {}, 'out');
+    expect(receipt.decision).toBe('RECUSED');
+    await expect(f.call(recusal, {}, 'out')).resolves.toEqual(receipt);
+    await expect(f.call(score, { userId: 'ALIAS' }, 'back')).rejects.toMatchObject({ status: 403 });
+    await expect(f.call(recusal, {}, 'again')).rejects.toMatchObject({ status: 403 });
+    await expect(f.call(score, other, 'new')).resolves.toMatchObject({ scoreRevision: 1 });
+    expect(f.records).toHaveLength(4);
+    expect(JSON.stringify(f.enqueue.mock.calls.map(([, e]) => e))).not.toContain(
+      recusal.reasonCode,
+    );
+  });
+
+  it.each([score, recusal])(
+    'rejects $kind without verified qualification or after evaluation under lock',
+    async (command) => {
+      const f = fixture();
+      await expect(f.call(command)).rejects.toMatchObject({ status: 422 });
+      await f.call(reject);
+      await expect(f.call(command, {}, 'disqualified')).rejects.toMatchObject({ status: 422 });
+      f.records[0]!.requestHash = 'invalid';
+      await expect(f.call(command, {}, 'tampered')).rejects.toMatchObject({ status: 500 });
+      const g = fixture();
+      await g.call();
+      g.locked.status = 'EVALUATED';
+      await expect(g.call(command, {}, 'late')).rejects.toMatchObject({ status: 409 });
+      expect(g.records).toHaveLength(1);
+      expect(f.records).toHaveLength(1);
+    },
+  );
+
+  it.each([score, recusal])(
+    'checks buyer, live bidder conflicts, platform identity and fresh membership for $kind',
+    async (command) => {
+      const f = fixture();
+      await f.call();
+      await expect(f.call(command, { organizationId: supplier }, 'tenant')).rejects.toMatchObject({
+        status: 404,
+      });
+      await expect(f.call(command, { platformUserId: false }, 'person')).rejects.toMatchObject({
+        status: 403,
+      });
+      await expect(f.call(command, { subject: '' }, 'unknown')).rejects.toMatchObject({
+        status: 422,
+      });
+      await expect(f.call(command, { roles: ['AUDITOR'] }, 'role')).rejects.toMatchObject({
+        status: 403,
+      });
+      await expect(
+        f.call(command, { organizationIds: [organizationId, supplier] }, 'bidder'),
+      ).rejects.toMatchObject({ status: 403 });
+      f.repository.lockRfq.mockImplementationOnce(async () => {
+        f.now.mockResolvedValueOnce(new Date(at.getTime() + 31000));
+        return f.locked;
+      });
+      await expect(f.call(command, {}, 'stale')).rejects.toMatchObject({ status: 503 });
+      await f.call(command, {}, 'accepted');
+      f.live.memberships.push({ organizationId: supplier, roles: [] });
+      await expect(f.call(command, {}, 'accepted')).rejects.toMatchObject({ status: 403 });
+      await expect(f.call(command, {}, 'new')).rejects.toMatchObject({ status: 403 });
+      expect(f.records).toHaveLength(2);
+      expect(f.enqueue.mock.calls.at(-1)?.[1]).toMatchObject({
+        eventName: 'RFQ_SCORING',
+        payload: { outcome: 'DENIED', refusalCode: 'FORBIDDEN' },
+      });
+    },
+  );
+
+  it('uses the frozen criteria and independent cell revisions and rejects altered history on replay or correction', async () => {
+    const f = fixture();
+    await f.call();
+    for (const [criterionCode, scoreScaled] of [
+      ['unknown', 0],
+      ['pass', 50],
+      ['fit', 1001],
+    ] as const) {
+      await expect(
+        f.call({ ...score, criterionCode, scoreScaled }, {}, criterionCode),
+      ).rejects.toMatchObject({ status: 422 });
+    }
+    await f.call({ ...score, scoreScaled: 1000 }, {}, 'maximum');
+    await f.call({ ...score, criterionCode: 'pass', scoreScaled: 0 }, {}, 'fail');
+    await expect(
+      f.call(
+        { ...score, criterionCode: 'pass', scoreScaled: 100, expectedRevision: 1 },
+        {},
+        'pass',
+      ),
+    ).resolves.toMatchObject({ scoreRevision: 2 });
+    f.criteria[0]!.maxScore++;
+    await expect(f.call(score, {}, 'tampered')).rejects.toMatchObject({ status: 500 });
+    f.criteria[0]!.maxScore--;
+    f.records[1]!.requestHash = 'invalid';
+    await expect(f.call({ ...score, scoreScaled: 1000 }, {}, 'maximum')).rejects.toMatchObject({
+      status: 500,
+    });
+    await expect(f.call(recusal, {}, 'out')).rejects.toMatchObject({ status: 500 });
+    expect(f.records).toHaveLength(4);
   });
 });

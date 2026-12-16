@@ -103,7 +103,13 @@ export const REFUSAL_REASONS = {
     RFQ_NOT_CANCELLABLE: 422,
   },
   /** Submitting, revising and withdrawing a quotation (ADR-070 § 4, plan PR 8). */
-  qualification: { SUPPLIER_NOT_ELIGIBLE: 422 },
+  qualification: {
+    SUPPLIER_NOT_ELIGIBLE: 422,
+    QUOTATION_NOT_QUALIFIED: 422,
+    ACTOR_IDENTITY_UNKNOWN: 422,
+    INVALID_CRITERION: 422,
+    SCORE_OUT_OF_RANGE: 422,
+  },
   quotation: {
     /**
      * The RFQ is not PUBLISHED, or the database clock read after the RFQ's share lock is at or past

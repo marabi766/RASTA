@@ -58,6 +58,7 @@ export const PROCUREMENT_EVENTS = {
   RFQ_CANCELLATION_DENIED: 'RFQ_CANCELLATION_DENIED',
   RFQ_OPENING: 'RFQ_OPENING',
   RFQ_QUALIFICATION: 'RFQ_QUALIFICATION',
+  RFQ_SCORING: 'RFQ_SCORING',
   QUOTATIONS_OPENED: 'QUOTATIONS_OPENED',
 } as const;
 
@@ -268,6 +269,18 @@ export const PROCUREMENT_EVENT_SCHEMAS = {
       ...rfqDecisionFields,
       quotationId: id,
       outcome: z.enum(['QUALIFIED', 'DISQUALIFIED']),
+    }),
+    z.strictObject({
+      ...rfqDecisionFields,
+      outcome: z.literal('DENIED'),
+      refusalCode: z.enum(ERROR_CODES),
+    }),
+  ]),
+  RFQ_SCORING: z.discriminatedUnion('outcome', [
+    z.strictObject({
+      ...rfqDecisionFields,
+      quotationId: id,
+      outcome: z.enum(['SCORED', 'RECUSED']),
     }),
     z.strictObject({
       ...rfqDecisionFields,

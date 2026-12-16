@@ -13,11 +13,8 @@ import { ENV, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from '../tokens';
 import type { RfqKeyProvider } from './key-provider';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
 import { previousQualification, recordQualification, type OpenBid } from './qualification-record';
-import {
-  QUALIFY_ENDPOINT,
-  type Qualification,
-  type QualificationResult,
-} from './qualification.dto';
+import { QUALIFY_ENDPOINT, type Evaluation, type EvaluationResult } from './qualification.dto';
+import { recordScoring, replayScoring, scoringHasher } from './scoring-record';
 import { RfqRepository } from './rfq.repository';
 import {
   assertFreshStanding,
@@ -54,9 +51,9 @@ export class RfqQualificationService {
 
   async qualify(
     id: string,
-    command: Qualification,
+    command: Evaluation,
     request: IdempotentRequest,
-  ): Promise<QualificationResult> {
+  ): Promise<EvaluationResult> {
     this.access.assertProcurementEnabled();
     const context = getContext();
     const { organizationId } = context;
@@ -71,23 +68,25 @@ export class RfqQualificationService {
       await this.authorize(rfq, actorId);
       const bid = await this.bid(this.prisma.client, rfq, quotationId);
       this.assertOpen(rfq, bid);
-      const { result } = await this.store.execute<QualificationResult>(
+      const { result } = await this.store.execute<EvaluationResult>(
         QUALIFY_ENDPOINT,
         request,
         { id, actorId, command },
         201,
         async (fence) => {
           const live = await this.authorize(rfq, actorId);
-          const prior = await previousQualification(
-            this.prisma.client,
-            this.keys,
-            rfq,
-            bid,
-            actorId,
-            command,
-          );
+          const prior =
+            command.kind === 'QUALIFICATION' &&
+            (await previousQualification(
+              this.prisma.client,
+              this.keys,
+              rfq,
+              bid,
+              actorId,
+              command,
+            ));
           const eligibleAsOf =
-            command.qualified && !prior
+            command.kind === 'QUALIFICATION' && command.qualified && !prior
               ? await this.eligible(id, bid.supplierOrganizationId)
               : null;
           return this.prisma.transaction(async (tx) => {
@@ -105,6 +104,29 @@ export class RfqQualificationService {
               await this.repository.bidderIds(locked, tx),
               live,
             );
+
+            if (command.kind !== 'QUALIFICATION') {
+              const decision = await recordScoring(
+                tx,
+                this.keys,
+                locked,
+                current,
+                command,
+                async () => {
+                  const now = await this.clock.now(tx);
+                  assertFreshMemberships(live.asOf, now, this.env);
+                  return now;
+                },
+              );
+              await this.publisher.enqueue(tx, {
+                eventName: 'RFQ_SCORING',
+                organizationId,
+                aggregateId: id,
+                occurredAt: new Date(decision.decidedAt),
+                payload: { ...audit, quotationId, outcome: decision.decision },
+              });
+              return fence.complete(tx, decision, quotationId);
+            }
             const existing = await previousQualification(
               tx,
               this.keys,
@@ -142,26 +164,33 @@ export class RfqQualificationService {
             const row = await this.bid(this.prisma.client, current, quotationId);
             await this.authorize(current, actorId);
             this.assertOpen(current, row);
-            const previous = await previousQualification(
-              this.prisma.client,
-              this.keys,
-              current,
-              row,
-              actorId,
-              command,
-            );
+
+            const previous =
+              command.kind !== 'QUALIFICATION'
+                ? await replayScoring(this.prisma.client, this.keys, current, row, command)
+                : await previousQualification(
+                    this.prisma.client,
+                    this.keys,
+                    current,
+                    row,
+                    actorId,
+                    command,
+                  );
             if (!previous || targetId !== quotationId || !isDeepStrictEqual(stored, previous))
               throw RastaError.internal('Invalid qualification replay');
             return previous;
           },
         },
+        command.kind === 'QUALIFICATION'
+          ? undefined
+          : scoringHasher(this.keys, organizationId, actorId),
       );
       return result;
     } catch (error) {
       if (error instanceof RastaError && [403, 409, 422, 503, 504].includes(error.status)) {
         await this.prisma.transaction(async (tx) => {
           await this.publisher.enqueue(tx, {
-            eventName: 'RFQ_QUALIFICATION',
+            eventName: command.kind === 'QUALIFICATION' ? 'RFQ_QUALIFICATION' : 'RFQ_SCORING',
             organizationId,
             aggregateId: id,
             occurredAt: await this.clock.now(tx),
@@ -208,7 +237,7 @@ export class RfqQualificationService {
       bid.status !== 'SUBMITTED' ||
       bid.withdrawnAt !== null
     )
-      throw new RastaError('CONFLICT', 'Qualification requires an opened, standing quotation');
+      throw new RastaError('CONFLICT', 'Evaluation requires an opened, standing quotation');
   }
 
   private role(organizationId: string, roles: readonly string[]): void {

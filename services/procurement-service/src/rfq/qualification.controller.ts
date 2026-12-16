@@ -3,11 +3,7 @@ import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
 import { idempotentRequest, type IdempotencyHeaders } from '../shared/idempotency';
 import { openingId } from './opening.dto';
-import {
-  qualificationSchema,
-  type Qualification,
-  type QualificationResult,
-} from './qualification.dto';
+import { evaluationSchema, type Evaluation, type EvaluationResult } from './qualification.dto';
 import { RfqQualificationService } from './qualification.service';
 import { RfqEnabledGuard } from './rfq-enabled.guard';
 
@@ -22,15 +18,15 @@ export class RfqQualificationController {
   @HttpCode(201)
   @ApiHeader({ name: 'Idempotency-Key', required: true })
   @ApiOperation({
-    summary: 'Record a single qualification decision for an opened quotation',
+    summary: 'Record qualification, a criterion score or recusal for an opened quotation',
     description:
-      'Buyer evaluators only during EVALUATING. QUALIFIED requires current GOODS_SUPPLY approval and no open suspension. DISQUALIFIED requires a closed reason code. Decisions cannot be replaced.',
+      'Buyer evaluators only during EVALUATING. QUALIFIED requires current GOODS_SUPPLY approval and no open suspension. DISQUALIFIED requires a closed reason code. Qualification is final. SCORE and RECUSAL require a qualified quotation. One active evaluator may append scores scaled by 100 within frozen criterion bounds. Recusal permanently excludes that evaluator on this quotation.',
   })
   qualify(
     @Param('id', zodPipe(openingId)) id: string,
-    @Body(zodPipe(qualificationSchema)) dto: Qualification,
+    @Body(zodPipe(evaluationSchema)) dto: Evaluation,
     @Headers() headers: IdempotencyHeaders,
-  ): Promise<QualificationResult> {
+  ): Promise<EvaluationResult> {
     return this.qualification.qualify(id, dto, idempotentRequest(headers));
   }
 }

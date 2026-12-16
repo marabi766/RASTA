@@ -48,6 +48,37 @@ describe('the committed OpenAPI document', () => {
     expect(field.safeParse('   ').success).toBe(false);
   });
 
+  it('publishes strict qualification, score and recusal commands and receipts', () => {
+    const operation =
+      buildProcurementOpenApiDocument(app).paths['/v1/rfqs/{id}/evaluations']!.post!;
+    const variant = (required: string[]) =>
+      expect.objectContaining({ additionalProperties: false, required });
+    expect(operation.requestBody).toMatchObject({
+      content: {
+        'application/json': {
+          schema: {
+            anyOf: [
+              variant(['kind', 'quotationId', 'qualified']),
+              variant(['kind', 'quotationId', 'qualified', 'reasonCode']),
+              variant(['kind', 'quotationId', 'criterionCode', 'scoreScaled']),
+              variant(['kind', 'quotationId', 'reasonCode']),
+            ],
+          },
+        },
+      },
+    });
+    const fields = ['rfqId', 'quotationId', 'revision', 'decision', 'decidedAt'];
+    expect(operation.responses['201']).toMatchObject({
+      content: {
+        'application/json': {
+          schema: {
+            anyOf: [variant(fields), variant([...fields, 'scoreRevision']), variant(fields)],
+          },
+        },
+      },
+    });
+  });
+
   const committedPath = join(docs, 'procurement-service.openapi.json');
 
   type Operation = {

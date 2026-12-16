@@ -56,14 +56,12 @@ function result(rfq: Rfq, bid: OpenBid, command: Qualification, at: Date): Quali
   };
 }
 
-export async function previousQualification(
+export async function readQualification(
   db: ExtendedPrismaClient,
   keys: RfqKeyProvider,
   rfq: Rfq,
   bid: OpenBid,
-  actorId: string,
-  command: Qualification,
-): Promise<QualificationResult | undefined> {
+): Promise<(Recorded & { at: Date }) | undefined> {
   const where = scope(rfq, bid);
   const row = await db.idempotencyKey.findFirst({ where });
   if (!row) return undefined;
@@ -85,12 +83,23 @@ export async function previousQualification(
     )
   )
     throw RastaError.internal('Invalid qualification record');
-  if (
-    parsed.data.actorId !== actorId ||
-    canonicalize(parsed.data.command) !== canonicalize(command)
-  )
+
+  return { ...parsed.data, at: row.createdAt };
+}
+
+export async function previousQualification(
+  db: ExtendedPrismaClient,
+  keys: RfqKeyProvider,
+  rfq: Rfq,
+  bid: OpenBid,
+  actorId: string,
+  command: Qualification,
+): Promise<QualificationResult | undefined> {
+  const prior = await readQualification(db, keys, rfq, bid);
+  if (!prior) return undefined;
+  if (prior.actorId !== actorId || canonicalize(prior.command) !== canonicalize(command))
     throw new RastaError('CONFLICT', 'Quotation already decided');
-  return result(rfq, bid, command, row.createdAt);
+  return result(rfq, bid, command, prior.at);
 }
 
 export async function recordQualification(

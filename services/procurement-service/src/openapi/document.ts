@@ -40,8 +40,8 @@ import { RfqQualificationController } from '../rfq/qualification.controller';
 import { RfqQualificationService } from '../rfq/qualification.service';
 import {
   QUALIFY_ENDPOINT,
-  qualificationSchema,
-  qualificationResultSchema,
+  evaluationSchema,
+  evaluationResultSchema,
 } from '../rfq/qualification.dto';
 import { RfqOpeningService } from '../rfq/opening.service';
 import { RfqOpeningController } from '../rfq/opening.controller';
@@ -111,7 +111,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   'GET /v1/rfqs': { status: '200', schema: cursorPageOf(rfqViewSchema) },
   'GET /v1/rfqs/{id}': { status: '200', schema: rfqViewSchema },
   'POST /v1/rfqs/{id}/close': { status: '200', schema: rfqViewSchema },
-  [QUALIFY_ENDPOINT]: { status: '201', schema: qualificationResultSchema },
+  [QUALIFY_ENDPOINT]: { status: '201', schema: evaluationResultSchema },
   [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
   'POST /v1/rfqs/{id}/cancel': { status: '200', schema: rfqViewSchema },
   [REVIEW_ENDPOINT]: { status: '200', schema: quotationListSchema },
@@ -130,7 +130,7 @@ const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/aggregations/{id}/cancel': cancelAggregationSchema,
   'POST /v1/aggregation-settings': recordAggregationSettingSchema,
   'POST /v1/aggregations/{id}/rfq': issueRfqSchema,
-  [QUALIFY_ENDPOINT]: qualificationSchema,
+  [QUALIFY_ENDPOINT]: evaluationSchema,
   [OPEN_ENDPOINT]: openQuotationsSchema,
   'POST /v1/rfqs/{id}/cancel': cancelRfqSchema,
   'PUT /v1/rfqs/{id}/quotations/mine': putQuotationSchema,

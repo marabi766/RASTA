@@ -437,10 +437,36 @@ it('requires authentication, a key and a strict qualification decision', async (
       .post(path)
       .send({ ...body, actorId: 'USR_OTHER' })
       .expect(400);
+    const score = { kind: 'SCORE', quotationId, criterionCode: 'fit', scoreScaled: 0 };
+    const recusal = { kind: 'RECUSAL', quotationId, reasonCode: 'OTHER' };
+    for (const invalid of [
+      { ...score, actorId: 'USR_OTHER' },
+      { ...score, weightBp: 100 },
+      { ...score, price: '1' },
+      { ...score, scoreScaled: -1 },
+      { ...score, scoreScaled: 0.5 },
+      { ...score, scoreScaled: 100_000_001 },
+      { ...score, expectedRevision: -1 },
+      { ...recusal, reasonCode: 'arbitrary' },
+      { ...recusal, scoreScaled: 0 },
+    ])
+      await api(app, buyer).post(path).send(invalid).expect(400);
     expect(qualify).not.toHaveBeenCalled();
     qualify.mockResolvedValueOnce(result);
     await api(app, buyer).post(path).send(body).expect(201, result);
     expect(qualify).toHaveBeenCalledWith(rfqId, body, expect.objectContaining({ key: 'test-key' }));
+    for (const [command, receipt] of [
+      [score, { ...result, decision: 'SCORED', scoreRevision: 1 }],
+      [recusal, { ...result, decision: 'RECUSED' }],
+    ] as const) {
+      qualify.mockResolvedValueOnce(receipt);
+      await api(app, buyer).post(path).send(command).expect(201, receipt);
+      expect(qualify).toHaveBeenLastCalledWith(
+        rfqId,
+        command,
+        expect.objectContaining({ key: 'test-key' }),
+      );
+    }
   } finally {
     await app.close();
   }

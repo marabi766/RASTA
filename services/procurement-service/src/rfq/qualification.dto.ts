@@ -1,5 +1,6 @@
 import { isoDateTime, quotationSubmittedPayloadSchema } from '@rasta/contracts';
 import { z } from 'zod';
+import { criterionSchema, MAX_CRITERION_SCORE } from './dto';
 import { openingId } from './opening.dto';
 
 export const QUALIFY_ENDPOINT = 'POST /v1/rfqs/{id}/evaluations';
@@ -27,3 +28,47 @@ export const qualificationResultSchema = z.strictObject({
   decidedAt: z.string().check(isoDateTime()),
 });
 export type QualificationResult = z.infer<typeof qualificationResultSchema>;
+
+export const SCORE_SCALE = 100;
+export const scoringSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('SCORE'),
+    quotationId: quotationIdSchema,
+    criterionCode: criterionSchema.shape.code,
+    scoreScaled: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(MAX_CRITERION_SCORE * SCORE_SCALE),
+    expectedRevision: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Previous score revision for this evaluator and criterion. Omit only for the first score (0).',
+      ),
+  }),
+  z.strictObject({
+    kind: z.literal('RECUSAL'),
+    quotationId: quotationIdSchema,
+    reasonCode: z.enum(['CONFLICT_OF_INTEREST', 'OTHER']),
+  }),
+]);
+export type Scoring = z.infer<typeof scoringSchema>;
+export const evaluationSchema = z.union([...qualificationSchema.options, ...scoringSchema.options]);
+export type Evaluation = z.infer<typeof evaluationSchema>;
+
+export const scoringResultSchema = z.discriminatedUnion('decision', [
+  qualificationResultSchema.extend({
+    decision: z.literal('SCORED'),
+    scoreRevision: z.number().int().positive(),
+  }),
+  qualificationResultSchema.extend({ decision: z.literal('RECUSED') }),
+]);
+export type ScoringResult = z.infer<typeof scoringResultSchema>;
+export const evaluationResultSchema = z.union([
+  qualificationResultSchema,
+  ...scoringResultSchema.options,
+]);
+export type EvaluationResult = z.infer<typeof evaluationResultSchema>;

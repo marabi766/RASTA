@@ -3167,7 +3167,7 @@
     },
     "/v1/rfqs/{id}/evaluations": {
       "post": {
-        "description": "Buyer evaluators only during EVALUATING. QUALIFIED requires current GOODS_SUPPLY approval and no open suspension. DISQUALIFIED requires a closed reason code. Decisions cannot be replaced.",
+        "description": "Buyer evaluators only during EVALUATING. QUALIFIED requires current GOODS_SUPPLY approval and no open suspension. DISQUALIFIED requires a closed reason code. Qualification is final. SCORE and RECUSAL require a qualified quotation. One active evaluator may append scores scaled by 100 within frozen criterion bounds. Recusal permanently excludes that evaluator on this quotation.",
         "operationId": "RfqQualificationController_qualify_v1",
         "parameters": [
           {
@@ -3206,33 +3206,104 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "rfqId": {
-                      "type": "string",
-                      "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string",
+                          "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "quotationId": {
+                          "type": "string",
+                          "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "decision": {
+                          "type": "string",
+                          "enum": ["QUALIFIED", "DISQUALIFIED"]
+                        },
+                        "decidedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "Z$",
+                          "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                        }
+                      },
+                      "required": ["rfqId", "quotationId", "revision", "decision", "decidedAt"],
+                      "additionalProperties": false
                     },
-                    "quotationId": {
-                      "type": "string",
-                      "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                    {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string",
+                          "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "quotationId": {
+                          "type": "string",
+                          "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "decision": {
+                          "const": "SCORED"
+                        },
+                        "decidedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "Z$",
+                          "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                        },
+                        "scoreRevision": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "rfqId",
+                        "quotationId",
+                        "revision",
+                        "decision",
+                        "decidedAt",
+                        "scoreRevision"
+                      ],
+                      "additionalProperties": false
                     },
-                    "revision": {
-                      "type": "integer",
-                      "minimum": 0
-                    },
-                    "decision": {
-                      "type": "string",
-                      "enum": ["QUALIFIED", "DISQUALIFIED"]
-                    },
-                    "decidedAt": {
-                      "type": "string",
-                      "format": "date-time",
-                      "pattern": "Z$",
-                      "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                    {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string",
+                          "pattern": "^RFQ_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "quotationId": {
+                          "type": "string",
+                          "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "decision": {
+                          "const": "RECUSED"
+                        },
+                        "decidedAt": {
+                          "type": "string",
+                          "format": "date-time",
+                          "pattern": "Z$",
+                          "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                        }
+                      },
+                      "required": ["rfqId", "quotationId", "revision", "decision", "decidedAt"],
+                      "additionalProperties": false
                     }
-                  },
-                  "required": ["rfqId", "quotationId", "revision", "decision", "decidedAt"],
-                  "additionalProperties": false
+                  ]
                 }
               }
             }
@@ -3299,7 +3370,7 @@
             }
           },
           "422": {
-            "description": "Well-formed but refused by the lifecycle (BUSINESS_RULE_VIOLATION): on submit, a demand that would take the total of the window it joins past 2147483647, the most an RFQ and a purchase order can state (AGGREGATION_QUANTITY_LIMIT_EXCEEDED; nothing is written), or one that would join a window already holding PROCUREMENT_WINDOW_MAX_LIVE_DEMANDS live demands, a technical limit that keeps the window’s close within one transaction (AGGREGATION_DEMAND_LIMIT_REACHED; the demand is not written, but a window that was due to end under EXTEND keeps the extension the same request made, with its AGGREGATION_WINDOW_EXTENDED event, so a full window still moves on); on withdraw, a demand that is not SUBMITTED (DEMAND_NOT_SUBMITTED) or whose window has ended — its aggregation is no longer OPEN, or the database clock is at or past closesAt (AGGREGATION_WINDOW_ENDED: the demand set is frozen); on cancel, an aggregation that is not READY (AGGREGATION_NOT_READY); on an RFQ’s issue, an aggregation that is not READY, a deadline not after the database clock, an invitee not eligible to supply goods now, the buyer as an invitee, or more invitees than PROCUREMENT_RFQ_MAX_INVITEES (AGGREGATION_NOT_READY, QUOTATION_CLOSING_NOT_IN_FUTURE, INVITEE_NOT_ELIGIBLE, INVITEE_IS_BUYER, INVITEE_LIMIT_EXCEEDED); on an RFQ’s close, before its deadline or once cancelled (QUOTATION_DEADLINE_NOT_REACHED, RFQ_CANCELLED); on its cancel, a reason code not on PROCUREMENT_RFQ_CANCELLATION_CODES or an AWARDED or CANCELLED RFQ (CANCELLATION_CODE_NOT_ALLOWED, RFQ_NOT_CANCELLABLE). When refused for a closed reason, `details` names it: one entry, `path` the area (submission, withdrawal, cancellation, rfqIssue, rfqClose or rfqCancellation) and `code` the reason, one of those listed here. Branch on `code` and `details[].code`, never on `message`. (qualification: SUPPLIER_NOT_ELIGIBLE)",
+            "description": "Well-formed but refused by the lifecycle (BUSINESS_RULE_VIOLATION): on submit, a demand that would take the total of the window it joins past 2147483647, the most an RFQ and a purchase order can state (AGGREGATION_QUANTITY_LIMIT_EXCEEDED; nothing is written), or one that would join a window already holding PROCUREMENT_WINDOW_MAX_LIVE_DEMANDS live demands, a technical limit that keeps the window’s close within one transaction (AGGREGATION_DEMAND_LIMIT_REACHED; the demand is not written, but a window that was due to end under EXTEND keeps the extension the same request made, with its AGGREGATION_WINDOW_EXTENDED event, so a full window still moves on); on withdraw, a demand that is not SUBMITTED (DEMAND_NOT_SUBMITTED) or whose window has ended — its aggregation is no longer OPEN, or the database clock is at or past closesAt (AGGREGATION_WINDOW_ENDED: the demand set is frozen); on cancel, an aggregation that is not READY (AGGREGATION_NOT_READY); on an RFQ’s issue, an aggregation that is not READY, a deadline not after the database clock, an invitee not eligible to supply goods now, the buyer as an invitee, or more invitees than PROCUREMENT_RFQ_MAX_INVITEES (AGGREGATION_NOT_READY, QUOTATION_CLOSING_NOT_IN_FUTURE, INVITEE_NOT_ELIGIBLE, INVITEE_IS_BUYER, INVITEE_LIMIT_EXCEEDED); on an RFQ’s close, before its deadline or once cancelled (QUOTATION_DEADLINE_NOT_REACHED, RFQ_CANCELLED); on its cancel, a reason code not on PROCUREMENT_RFQ_CANCELLATION_CODES or an AWARDED or CANCELLED RFQ (CANCELLATION_CODE_NOT_ALLOWED, RFQ_NOT_CANCELLABLE). When refused for a closed reason, `details` names it: one entry, `path` the area (submission, withdrawal, cancellation, rfqIssue, rfqClose or rfqCancellation) and `code` the reason, one of those listed here. Branch on `code` and `details[].code`, never on `message`. (qualification: SUPPLIER_NOT_ELIGIBLE, QUOTATION_NOT_QUALIFIED, ACTOR_IDENTITY_UNKNOWN, INVALID_CRITERION, SCORE_OUT_OF_RANGE)",
             "content": {
               "application/json": {
                 "schema": {
@@ -3321,7 +3392,13 @@
                           },
                           "code": {
                             "type": "string",
-                            "enum": ["SUPPLIER_NOT_ELIGIBLE"]
+                            "enum": [
+                              "SUPPLIER_NOT_ELIGIBLE",
+                              "QUOTATION_NOT_QUALIFIED",
+                              "ACTOR_IDENTITY_UNKNOWN",
+                              "INVALID_CRITERION",
+                              "SCORE_OUT_OF_RANGE"
+                            ]
                           },
                           "message": {
                             "type": "string"
@@ -3384,7 +3461,7 @@
             }
           }
         },
-        "summary": "Record a single qualification decision for an opened quotation",
+        "summary": "Record qualification, a criterion score or recusal for an opened quotation",
         "tags": ["rfqs"],
         "security": [
           {
@@ -3395,7 +3472,95 @@
           "required": true,
           "content": {
             "application/json": {
-              "schema": {}
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "QUALIFICATION"
+                      },
+                      "quotationId": {
+                        "type": "string",
+                        "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                      },
+                      "qualified": {
+                        "const": true
+                      }
+                    },
+                    "required": ["kind", "quotationId", "qualified"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "QUALIFICATION"
+                      },
+                      "quotationId": {
+                        "type": "string",
+                        "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                      },
+                      "qualified": {
+                        "const": false
+                      },
+                      "reasonCode": {
+                        "type": "string",
+                        "enum": ["NOT_ELIGIBLE", "NON_RESPONSIVE", "INTEGRITY_VIOLATION", "OTHER"]
+                      }
+                    },
+                    "required": ["kind", "quotationId", "qualified", "reasonCode"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "SCORE"
+                      },
+                      "quotationId": {
+                        "type": "string",
+                        "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                      },
+                      "criterionCode": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,49}$",
+                        "description": "Identifies the criterion within the RFQ; what scores will refer to."
+                      },
+                      "scoreScaled": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100000000
+                      },
+                      "expectedRevision": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Previous score revision for this evaluator and criterion. Omit only for the first score (0)."
+                      }
+                    },
+                    "required": ["kind", "quotationId", "criterionCode", "scoreScaled"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "const": "RECUSAL"
+                      },
+                      "quotationId": {
+                        "type": "string",
+                        "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                      },
+                      "reasonCode": {
+                        "type": "string",
+                        "enum": ["CONFLICT_OF_INTEREST", "OTHER"]
+                      }
+                    },
+                    "required": ["kind", "quotationId", "reasonCode"],
+                    "additionalProperties": false
+                  }
+                ]
+              }
             }
           }
         }

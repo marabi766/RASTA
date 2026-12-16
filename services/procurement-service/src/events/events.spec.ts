@@ -69,6 +69,14 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     quotationId: 'QOT_1',
     outcome: 'QUALIFIED',
   },
+  RFQ_SCORING: {
+    actorId: 'USR_2',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 3,
+    quotationId: 'QOT_1',
+    outcome: 'SCORED',
+  },
   QUOTATIONS_OPENED: {
     actorId: 'USR_2',
     proposedBy: 'USR_1',
@@ -247,6 +255,7 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       'RFQ_CANCELLATION_DENIED',
       'RFQ_OPENING',
       'RFQ_QUALIFICATION',
+      'RFQ_SCORING',
       'QUOTATIONS_OPENED',
     ];
     expect(Object.keys(PROCUREMENT_EVENTS)).toEqual(names);
@@ -272,6 +281,29 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       }
     },
   );
+
+  it('keeps scoring decisions and denials free of scores, identities of suppliers and reasons', () => {
+    const { quotationId, ...audit } = PUBLISHED.RFQ_SCORING;
+    for (const payload of [
+      PUBLISHED.RFQ_SCORING,
+      { ...audit, quotationId, outcome: 'RECUSED' },
+      { ...audit, outcome: 'DENIED', refusalCode: 'FORBIDDEN' },
+    ]) {
+      expect(validateProcurementPayload('RFQ_SCORING', payload)).toEqual(payload);
+      for (const field of [
+        'scoreScaled',
+        'criterionCode',
+        'reasonCode',
+        'price',
+        'supplierOrganizationId',
+        'total',
+        'subject',
+      ])
+        expect(() =>
+          validateProcurementPayload('RFQ_SCORING', { ...payload, [field]: 'x' }),
+        ).toThrow();
+    }
+  });
 
   it('keeps prices, reasons and supplier identifiers out of qualification events', () => {
     for (const extra of [
