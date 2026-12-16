@@ -157,6 +157,8 @@ function storage(url: string) {
 // Only send synthetic responses over the test's private IPC channel. Never copy request headers.
 function observe(hop: 'gateway' | 'procurement'): RequestHandler {
   return (req, res, next) => {
+    // Count arrivals independently of response completion, including aborted requests.
+    if (hop === 'procurement') process.send?.('procurement-request');
     const url = req.originalUrl;
     const send = res.send;
     let serialized: string | undefined;
@@ -181,6 +183,7 @@ function observe(hop: 'gateway' | 'procurement'): RequestHandler {
 async function start(): Promise<void> {
   if (
     process.env.NODE_ENV !== 'test' ||
+    !process.env.RASTA_PROVINCE_PROFILE ||
     !process.send ||
     !/^http:\/\/127\.0\.0\.1:\d+$/.test(process.env.OIDC_ISSUER_URL ?? '')
   )
@@ -255,11 +258,19 @@ async function start(): Promise<void> {
   installNestLogger(proxy);
   proxy.use(observe('gateway'));
   await proxy.listen(0, '127.0.0.1');
-  process.send(await proxy.getUrl());
-  process.once('disconnect', async () => {
+  async function close(): Promise<void> {
     await proxy.close();
     await procurement.close();
+  }
+  process.once('disconnect', close);
+  process.once('message', async (command: unknown) => {
+    if (command !== 'shutdown') throw new Error('Unexpected RFQ fixture command');
+    process.off('disconnect', close);
+    await close();
+    // Keep IPC open until the parent has received every preceding observation.
+    process.send?.('drained');
   });
+  process.send(await proxy.getUrl());
 }
 
 void start().catch((error) => {

@@ -6,14 +6,16 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { format } from 'node:util';
+import * as config from '@rasta/config';
 import { expectNotDisclosed } from '@rasta/testing';
 import { SignJWT } from 'jose';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { credentialFetch } from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
-import type * as ServerEnv from '@/server/env';
+import * as serverEnv from '@/server/env';
 import { callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
+import { procurementEnabled, rfqEnabled } from '@/server/rfq-capability';
 import { LOGIN_ATTEMPT_COOKIE } from '@/server/login-attempt';
 import type { TokenResponse } from '@/server/oidc';
 import { SESSION_COOKIE, type WebSession } from '@/server/session';
@@ -25,17 +27,15 @@ import DiscoveryPage from '@/app/procurement/discovery/page';
 import RfqPage from '@/app/procurement/discovery/[id]/page';
 
 let mockSessionCookie: string | undefined;
-// This suite exercises the authenticated RFQ journey in an enabled deployment.
-jest.mock('@/server/env', () => {
-  const env = jest.requireActual<typeof ServerEnv>('@/server/env');
-  return {
-    ...env,
-    webServerEnv: () => ({
-      ...env.webServerEnv(),
-      capabilities: { procurement: true, rfq: true },
-    }),
-  };
-});
+// Each child gets only its synthetic deployment profile, never a host profile.
+const enabled = { capabilities: { procurement: true, rfq: true } };
+const disabled = { capabilities: { procurement: true, rfq: false } };
+type Profile = typeof enabled;
+let mockWebEnv: serverEnv.WebServerEnv;
+jest.mock('@/server/env', () => ({
+  ...jest.requireActual<typeof serverEnv>('@/server/env'),
+  webServerEnv: () => mockWebEnv,
+}));
 jest.mock('next/headers', () => ({
   cookies: async () => ({
     get: (name: string) =>
@@ -45,6 +45,9 @@ jest.mock('next/headers', () => ({
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('next/navigation', () => ({
+  notFound: () => {
+    throw new Error('NEXT_NOT_FOUND');
+  },
   useRouter: () => ({ refresh: jest.fn() }),
   redirect: (url: string) => {
     throw new Error(url);
@@ -90,7 +93,7 @@ const provider = createServer((req, res) => {
 });
 const origin = 'http://localhost:3200';
 let issuer: string;
-let child: ChildProcess;
+let gateway: GatewayFixture;
 let baseUrl: string;
 let accessToken: string;
 const subject = 'USR-APITEST-12345678';
@@ -116,7 +119,12 @@ type Observation = {
   body: string;
   headers: object;
 };
-const observed: Observation[] = [];
+type GatewayFixture = {
+  child: ChildProcess;
+  url: string;
+  responses: Observation[];
+  arrivals: number;
+};
 let logs = '';
 
 function signAccessToken(org: string): Promise<string> {
@@ -147,11 +155,39 @@ beforeAll(async () => {
   if (!address || typeof address === 'string') throw new Error('Issuer unavailable');
   issuer = 'http://127.0.0.1:' + address.port;
   accessToken = await signAccessToken('ORG-A');
-  child = fork('test/rfq-loopback.ts', [], {
+  gateway = await startGateway(enabled);
+  baseUrl = gateway.url;
+  mockWebEnv = webEnvironment(enabled, baseUrl);
+  expect(rfqEnabled()).toBe(true);
+}, 30000);
+
+function webEnvironment(profile: Profile, url: string): serverEnv.WebServerEnv {
+  const validated = serverEnv.loadWebServerEnv({
+    NODE_ENV: 'test',
+    API_GATEWAY_URL: url,
+    OIDC_ISSUER_URL: issuer,
+    OIDC_CLIENT_ID: 'rasta-web',
+    WEB_PUBLIC_ORIGIN: origin,
+    WEB_SESSION_SECRET: randomBytes(32).toString('hex'),
+    RASTA_PROVINCE_PROFILE: JSON.stringify(profile),
+  });
+  // Only the pre-profile branch needs the web fixture. A combined build must bind
+  // its own capabilities, including when a missing binding would disable discovery.
+  if ('loadProvinceProfile' in config || 'capabilities' in validated) return validated;
+  return { ...validated, ...profile };
+}
+
+async function startGateway(profile: Profile): Promise<GatewayFixture> {
+  const child = fork('test/rfq-loopback.ts', [], {
     silent: true,
     cwd: resolve(process.cwd(), '../../services/procurement-service'),
     execArgv: ['-r', '@swc-node/register'],
-    env: { NODE_ENV: 'test', PATH: process.env.PATH, OIDC_ISSUER_URL: issuer },
+    env: {
+      NODE_ENV: 'test',
+      PATH: process.env.PATH,
+      OIDC_ISSUER_URL: issuer,
+      RASTA_PROVINCE_PROFILE: JSON.stringify(profile),
+    },
   });
   for (const stream of [child.stdout, child.stderr]) {
     stream?.setEncoding('utf8').on('data', (chunk: string) => {
@@ -166,24 +202,31 @@ beforeAll(async () => {
   ]);
   if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url))
     throw new Error('Expected loopback gateway');
-  baseUrl = url;
-  child.on('message', (message: Observation) => observed.push(message));
-  Object.assign(process.env, {
-    API_GATEWAY_URL: baseUrl,
-    OIDC_ISSUER_URL: issuer,
-    OIDC_CLIENT_ID: 'rasta-web',
-    WEB_PUBLIC_ORIGIN: origin,
-    WEB_SESSION_SECRET: randomBytes(32).toString('hex'),
+  const fixture: GatewayFixture = { child, url, responses: [], arrivals: 0 };
+  child.on('message', (message: Observation | 'procurement-request' | 'drained') => {
+    if (message === 'drained') child.disconnect();
+    else if (message === 'procurement-request') fixture.arrivals++;
+    else fixture.responses.push(message);
   });
-}, 30000);
-afterAll(async () => {
-  provider.close();
+  return fixture;
+}
+
+async function stopGateway({ child }: GatewayFixture): Promise<void> {
   if (!child?.connected) throw new Error('RFQ fixture disconnected prematurely');
   const exit = once(child, 'exit');
   const drained = [child.stdout, child.stderr].map((stream) => stream && finished(stream));
-  child.disconnect();
+  child.send('shutdown');
   expect(await exit).toEqual([0, null]);
   await Promise.all(drained);
+}
+
+afterAll(async () => {
+  provider.close();
+  if (!gateway) return; // Startup errors already fail beforeAll.
+  await stopGateway(gateway);
+  const observed = gateway.responses;
+  checkPrivacy(observed);
+  expect(gateway.arrivals).toBe(observed.filter((entry) => entry.hop === 'procurement').length);
   for (const hop of ['gateway', 'procurement']) {
     const responses = observed.filter((entry) => entry.hop === hop);
     const statuses = responses.map((entry) => entry.status);
@@ -194,6 +237,11 @@ afterAll(async () => {
     );
     if (hop === 'gateway') expect(statuses).toContain(401);
   }
+  for (const service of ['api-gateway', 'procurement-service'])
+    expect(logs.includes('"service":"' + service + '"')).toBe(true);
+});
+
+function checkPrivacy(observed: Observation[]): void {
   for (const { body, status, url, headers, buyerRequest } of observed) {
     expect(typeof body).toBe('string');
     // Error envelopes include the public quotation route as "path".
@@ -205,9 +253,7 @@ afterAll(async () => {
     expectNotDisclosed(JSON.stringify(headers), [secrets]);
   }
   expectNotDisclosed(logs, [secrets, /"quotations"\s*:/i]);
-  for (const service of ['api-gateway', 'procurement-service'])
-    expect(logs.includes('"service":"' + service + '"')).toBe(true);
-});
+}
 
 beforeEach(() => {
   for (const method of ['debug', 'info', 'log', 'warn', 'error'] as const) {
@@ -304,8 +350,9 @@ async function read(
   path: string,
   status: number,
   token = accessToken,
+  url = baseUrl,
 ): Promise<string> {
-  const response = await credentialFetch(baseUrl + '/v1/rfqs' + path, {
+  const response = await credentialFetch(url + '/v1/rfqs' + path, {
     method: 'GET',
     signal: AbortSignal.timeout(5000),
     headers: {
@@ -396,7 +443,10 @@ const content = {
   note: 'note-marker',
 };
 
-async function expectRefusal(request: Promise<unknown>, expected: object): Promise<void> {
+async function expectRefusal(
+  request: Promise<unknown>,
+  expected: { status: number; problem?: object },
+): Promise<void> {
   const error: unknown = await request.catch((reason: unknown) => reason);
   if (!(error instanceof GatewayRequestError)) throw new Error('Expected gateway refusal');
   expectNotDisclosed(error.message, [secrets, buyerOnly]);
@@ -405,7 +455,25 @@ async function expectRefusal(request: Promise<unknown>, expected: object): Promi
     buyerOnly,
     /product-marker|AGG-1|کیفیت کالا/,
   ]);
-  expect(error).toMatchObject(expected);
+  expect(error.status).toBe(expected.status);
+  if (expected.problem) expect(error.problem).toMatchObject(expected.problem);
+}
+
+function quotationRequest(
+  url: string,
+  org: string,
+  method: 'PUT' | 'POST',
+  id: string,
+  idempotencyKey: string,
+): Promise<unknown> {
+  return callGatewayWrite({
+    baseUrl: url,
+    credential: tenantCredential(member(org)),
+    method,
+    path: '/v1/rfqs/' + id + '/quotations/mine' + (method === 'POST' ? '/withdraw' : ''),
+    body: method === 'PUT' ? { expectedRevision: 2, content } : { expectedRevision: 2 },
+    idempotencyKey,
+  });
 }
 
 describe.each(['PUT', 'POST'] as const)('quotation %s', (method) => {
@@ -413,15 +481,7 @@ describe.each(['PUT', 'POST'] as const)('quotation %s', (method) => {
     'applies invitation before deadline and revision checks for %s',
     async (id) => {
       const idempotencyKey = randomUUID();
-      const submit = (org: string) =>
-        callGatewayWrite({
-          baseUrl,
-          credential: tenantCredential(member(org)),
-          method,
-          path: '/v1/rfqs/' + id + '/quotations/mine' + (method === 'POST' ? '/withdraw' : ''),
-          body: method === 'PUT' ? { expectedRevision: 2, content } : { expectedRevision: 2 },
-          idempotencyKey,
-        });
+      const submit = (org: string) => quotationRequest(baseUrl, org, method, id, idempotencyKey);
       await expectRefusal(submit('ORG-A'), { status: 403 });
       await expectRefusal(submit('ORG-D'), { status: 403 });
       await expectRefusal(submit('ORG-C'), { status: 404 });
@@ -459,4 +519,58 @@ it.each([
   // A domain error about quantity would give an uninvited caller a way to probe the RFQ.
   if (expected.status === 422) await expectRefusal(submit('ORG-C'), { status: 404 });
   await expectRefusal(submit('ORG-B'), expected);
+});
+
+describe('procurement enabled with RFQ disabled', () => {
+  let restricted: GatewayFixture;
+  const reads = [
+    ['ORG-A', '?side=BUYER&limit=20'],
+    ['ORG-B', '?side=SUPPLIER&limit=20'],
+    ['ORG-C', '?side=SUPPLIER&limit=20'],
+    ['ORG-A', '/RFQ-1'],
+    ['ORG-E', '/RFQ-1'],
+    ['ORG-B', '/RFQ-1'],
+    ['ORG-C', '/RFQ-1'],
+  ];
+  const writes = ['PUT', 'POST'] as const;
+
+  beforeAll(async () => {
+    restricted = await startGateway(disabled);
+  }, 30000);
+
+  afterAll(async () => {
+    if (!restricted) return;
+    await stopGateway(restricted);
+    checkPrivacy(restricted.responses);
+    // Only the explicit HTTP probes below may reach the gateway.
+    expect(restricted.responses.filter(({ hop }) => hop === 'gateway').length).toBe(
+      reads.length + writes.length,
+    );
+    expect(restricted.arrivals).toBe(0);
+  });
+
+  it('hides both RFQ tabs and direct details before requesting data', async () => {
+    const original = mockWebEnv;
+    mockWebEnv = webEnvironment(disabled, restricted.url);
+    try {
+      expect(procurementEnabled()).toBe(true);
+      expect(rfqEnabled()).toBe(false);
+      for (const view of ['buyer', 'supplier']) {
+        await expect(list(view, '')).rejects.toThrow('NEXT_NOT_FOUND');
+      }
+      await expect(detail()).rejects.toThrow('NEXT_NOT_FOUND');
+    } finally {
+      mockWebEnv = original;
+    }
+  });
+
+  it.each(reads)('denies %s reading %s at the gateway', async (org, path) => {
+    await read(org, path, 403, accessToken, restricted.url);
+  });
+
+  it.each(writes)('denies invited supplier %s before revision checks', async (method) => {
+    await expectRefusal(quotationRequest(restricted.url, 'ORG-B', method, 'RFQ-1', randomUUID()), {
+      status: 403,
+    });
+  });
 });
