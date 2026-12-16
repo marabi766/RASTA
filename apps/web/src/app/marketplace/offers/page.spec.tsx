@@ -304,6 +304,35 @@ describe('seller writes', () => {
     jest.mocked(currentSession).mockResolvedValue(session);
   });
 
+  describe.each([
+    { action: 'create', offer: null },
+    { action: 'edit', offer: draft },
+  ])('$action', ({ offer }) => {
+    it.each(['0', '000', ' ۰۰۰ ', '٠٠٠', '0۰٠'])(
+      'rejects a zero price (%s) before dispatch',
+      async (price) => {
+        const form = formFor(offer);
+        form.set('unitPriceMinor', price);
+        await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+        expect(fetch).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('creates an offer with zero stock and an exact padded price above the safe integer limit', async () => {
+    const form = formFor();
+    form.set('unitPriceMinor', '۰۰۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
+    form.set('availableQuantity', '٠٠٠');
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ ...saved, availableQuantity: 0 }, 201));
+    await expect(submitSellerOffer(idle, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(JSON.parse(String(calls.mock.calls[0]![1]?.body))).toMatchObject({
+      unitPriceMinor: '9007199254740993',
+      availableQuantity: 0,
+    });
+  });
+
   it('binds duplicate publish submissions to one key and fresh forms to a new key', async () => {
     const calls = jest.mocked(fetch).mockImplementation(async () => response(saved, 201));
     const form = formFor();

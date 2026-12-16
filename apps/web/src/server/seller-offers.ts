@@ -120,7 +120,7 @@ export function mintSellerForm(
 const digits = z.string().trim().transform(toLatinDigits);
 const count = digits.pipe(z.string().regex(/^\d{1,8}$/)).transform(Number);
 const fields = {
-  unitPriceMinor: digits.pipe(amountMinorSchema),
+  unitPriceMinor: digits.pipe(amountMinorSchema.regex(/[1-9]/)),
   availableQuantity: count.pipe(sellerOffer.shape.availableQuantity),
 };
 const creation = z.strictObject({
