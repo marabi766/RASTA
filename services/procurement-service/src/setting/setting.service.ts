@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, currentActor, getContext } from '@rasta/nest-common';
 import type { AggregationSetting } from '../generated/prisma';
@@ -103,9 +104,38 @@ export class AggregationSettingService {
     }
   }
 
-  /** The rule a fresh recording applies, checked before a stored answer is replayed. */
+  /** Check permission before looking up an idempotency key. */
   assertMayRecord(): void {
     this.access.assertSettingWriter();
+  }
+
+  /** Recheck the writer after the claim wait and rebuild only the version this command wrote. */
+  async replayRecord(
+    dto: RecordAggregationSettingDto,
+    stored: unknown,
+  ): Promise<AggregationSettingView> {
+    const { organizationId } = this.access.assertSettingWriter();
+    const { userId } = currentActor({ requirePlatformUserId: true });
+    const version = (dto.expectedCurrentVersion ?? 0) + 1;
+    const row = await this.repository.byVersion(organizationId, version);
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.recordedBy !== userId ||
+      row.version !== version ||
+      row.windowHours !== dto.windowHours ||
+      row.minQuantity !== dto.minQuantity ||
+      row.shortfallPolicy !== dto.shortfallPolicy
+    ) {
+      throw RastaError.internal('Aggregation setting does not match the command');
+    }
+
+    // Exact equality also requires the original UTC timestamp and excludes any private fields.
+    const view = this.viewOf(row);
+    if (!isDeepStrictEqual(stored, view)) {
+      throw RastaError.internal('Aggregation setting response is inconsistent');
+    }
+    return view;
   }
 
   /**

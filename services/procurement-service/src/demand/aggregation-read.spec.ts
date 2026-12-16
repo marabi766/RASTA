@@ -10,7 +10,7 @@ import {
 import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
-import type { DemandAggregation, DemandRequest } from '../generated/prisma';
+import type { AggregationSetting, DemandAggregation, DemandRequest } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
 import { ENV } from '../tokens';
 import { AggregationSettingController } from '../setting/setting.controller';
@@ -70,10 +70,27 @@ const submit = {
 };
 const reason = { expectedVersion: 1, reason: 'test reason' };
 const setting = {
-  windowHours: 24,
+  windowHours: 1,
   minQuantity: 10,
-  shortfallPolicy: 'CLOSE',
+  shortfallPolicy: 'REFER',
   expectedCurrentVersion: null,
+};
+const recordedSetting: AggregationSetting = {
+  organizationId: buyer.organizationId!,
+  version: 1,
+  windowHours: setting.windowHours,
+  minQuantity: setting.minQuantity,
+  shortfallPolicy: setting.shortfallPolicy,
+  recordedBy: buyer.userId!,
+  recordedAt: new Date('2026-01-01T10:00:00Z'),
+  correlationId: 'test-setting-correlation',
+};
+const settingView = {
+  settingVersion: recordedSetting.version,
+  windowHours: setting.windowHours,
+  minQuantity: setting.minQuantity,
+  shortfallPolicy: setting.shortfallPolicy,
+  recordedAt: recordedSetting.recordedAt.toISOString(),
 };
 const demand: DemandRequest = {
   ...submit,
@@ -134,7 +151,11 @@ async function startApp(
       AggregationSettingService,
       {
         provide: AggregationSettingRepository,
-        useValue: { current: jest.fn(), record: jest.fn() },
+        useValue: {
+          current: jest.fn(),
+          byVersion: jest.fn().mockResolvedValue(recordedSetting),
+          record: jest.fn(),
+        },
       },
       {
         provide: IdempotencyStore,
@@ -467,7 +488,7 @@ it.each([
   ...commands,
   {
     url: settings,
-    view: { id: demand.id, note: demand.note },
+    view: settingView,
     role: grants.PROCUREMENT_AGGREGATION_SETTING_ROLES,
     body: setting,
     changed: { ...setting, minQuantity: 5 },
@@ -567,6 +588,99 @@ it.each([
     }
   },
 );
+
+it('replays the original setting after a later version without reading or writing current settings', async () => {
+  const body = { ...setting, expectedCurrentVersion: 1 };
+  const view = { ...settingView, settingVersion: 2 };
+  const { store, existing } = completedStore(body, undefined, 201, view);
+  const roles = [grants.PROCUREMENT_AGGREGATION_SETTING_ROLES];
+  const app = await startApp(enabled, { ...buyer, roles, path: settings }, { grants, store });
+  try {
+    const repo = jest.mocked(app.get(AggregationSettingRepository));
+    repo.current.mockResolvedValue({ ...recordedSetting, version: 3, minQuantity: 500 });
+    repo.byVersion.mockResolvedValue({ ...recordedSetting, version: 2 });
+    const result = await request(app.getHttpServer())
+      .post(settings)
+      .set('Idempotency-Key', existing)
+      .send(body)
+      .expect(201);
+    expect(result.body).toStrictEqual(view);
+    expect(repo.byVersion).toHaveBeenCalledWith(buyer.organizationId, 2);
+    expect(repo.current).not.toHaveBeenCalled();
+    expect(repo.record).not.toHaveBeenCalled();
+  } finally {
+    await app.close();
+  }
+});
+
+it('rejects corrupted setting replays and rechecks the writer after a duplicate claim', async () => {
+  const { store, existing, idempotencyKey, retained, duplicate } = completedStore(
+    setting,
+    undefined,
+    201,
+    settingView,
+  );
+  const roles = [grants.PROCUREMENT_AGGREGATION_SETTING_ROLES];
+  const app = await startApp(enabled, { ...buyer, roles, path: settings }, { grants, store });
+  try {
+    const api = request(app.getHttpServer());
+    const send = () => api.post(settings).set('Idempotency-Key', existing).send(setting);
+    const repo = jest.mocked(app.get(AggregationSettingRepository));
+    const write = jest.spyOn(app.get(AggregationSettingService), 'record');
+    const reject = async (responseBody: unknown, responseStatus = 201): Promise<void> => {
+      idempotencyKey.findFirst.mockResolvedValueOnce({ ...retained, responseBody, responseStatus });
+      const denied = await send().expect(500);
+      expect(denied.body.code).toBe('INTERNAL_ERROR');
+      expect(denied.text).not.toContain('private extra');
+      expect(denied.text).not.toContain('recordedAt');
+    };
+    const otherTerms = { windowHours: 300, minQuantity: 500, shortfallPolicy: 'CLOSE' };
+    await reject({ ...settingView, ...otherTerms, settingVersion: 98, internal: 'private extra' });
+    await reject(settingView, 200);
+    await reject(null);
+    for (const patch of [
+      { settingVersion: null },
+      { settingVersion: 98 },
+      { windowHours: 300 },
+      { minQuantity: 500 },
+      { shortfallPolicy: 'CLOSE' },
+      { recordedAt: null },
+      { recordedAt: '2026-02-30T00:00:00.000Z' },
+      { recordedAt: '2026-01-01T10:00:01.000Z' },
+      { internal: 'private extra' },
+    ])
+      await reject({ ...settingView, ...patch });
+
+    // A matching retained body and row must still belong to this caller and command.
+    repo.byVersion.mockResolvedValueOnce(null);
+    await reject(settingView);
+    for (const patch of [{ organizationId: 'ORG-B' }, { recordedBy: 'USR_2' }]) {
+      repo.byVersion.mockResolvedValueOnce({ ...recordedSetting, ...patch });
+      await reject(settingView);
+    }
+    repo.byVersion.mockResolvedValueOnce({ ...recordedSetting, version: 98 });
+    await reject({ ...settingView, settingVersion: 98 });
+    for (const patch of [
+      { windowHours: 300 },
+      { minQuantity: 500 },
+      { shortfallPolicy: 'CLOSE' },
+    ]) {
+      repo.byVersion.mockResolvedValueOnce({ ...recordedSetting, ...patch });
+      await reject({ ...settingView, ...patch });
+    }
+    repo.byVersion.mockClear();
+    idempotencyKey.create.mockImplementationOnce(async () => {
+      roles.length = 0;
+      throw duplicate;
+    });
+    await send().expect(403);
+    expect(repo.byVersion).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
+  } finally {
+    await app.close();
+  }
+});
 
 it.each(commands)(
   'rejects corrupted completed claims without disclosing or executing $url',

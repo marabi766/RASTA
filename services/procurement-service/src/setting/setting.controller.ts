@@ -83,7 +83,7 @@ export class AggregationSettingController {
       dto,
       201,
       (fence) => this.settings.record(dto, fence),
-      async () => this.settings.assertMayRecord(),
+      { project: (stored) => this.settings.replayRecord(dto, stored) },
     );
     return result;
   }

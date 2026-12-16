@@ -399,6 +399,12 @@ describe('aggregation settings (plan PR 3)', () => {
     expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
     expect(await versions(organizationId)).toHaveLength(1);
     expect(await events(organizationId)).toHaveLength(1);
+
+    await setter.recordSetting({ windowHours: 24, expectedCurrentVersion: 1 }).expect(201);
+    const historical = await setter.recordSetting({ windowHours: 12 }, k).expect(201);
+    expect(historical.body).toStrictEqual(first.body);
+    expect(await versions(organizationId)).toHaveLength(2);
+    expect(await events(organizationId)).toHaveLength(2);
   });
 
   it('holds the bounds of R2-1: MAX_QUANTITY accepted, one more refused; the length 1 to 8760; a closed policy', async () => {
