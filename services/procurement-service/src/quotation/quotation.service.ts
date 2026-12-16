@@ -43,6 +43,7 @@ type QuotationRefusal = ReasonOf<'quotation'>;
 const receiptRfqId = prefixedIdSchema(ID_PREFIX.rfq);
 const receiptQuotationId = prefixedIdSchema(ID_PREFIX.quotation);
 const replayReceiptSchema = quotationReceiptViewSchema.strip();
+const INCONSISTENT_RECEIPT = 'Quotation receipt is inconsistent';
 type ReplayCommand =
   | { command: 'PUT'; expectedRevision: number | undefined }
   | { command: 'WITHDRAW'; expectedRevision: number };
@@ -204,7 +205,7 @@ export class QuotationService {
     if (result?.isBuyer && refusal?.code === ERROR_CODES.INSUFFICIENT_ROLE) throw refusal;
     if (!result || result.outcome === 'DENIED') throw RastaError.notFound('Rfq', rfqId);
     if (result.outcome === 'EMPTY') return null;
-    if (result.outcome !== 'READ') throw RastaError.internal('Quotation receipt is inconsistent');
+    if (result.outcome !== 'READ') throw RastaError.internal(INCONSISTENT_RECEIPT);
     return result.receipt;
   }
 
@@ -283,6 +284,10 @@ export class QuotationService {
         revision = current.revision + 1;
         if (revision > this.env.PROCUREMENT_QUOTATION_MAX_REVISIONS) {
           throw refused(rfqId, 'QUOTATION_REVISION_LIMIT');
+        }
+        // Verify the locked seal before replacing it. The RFQ head may belong to another supplier.
+        if (!(await this.repository.receiptOf(tx, current))) {
+          throw RastaError.internal(INCONSISTENT_RECEIPT);
         }
       }
 
@@ -388,7 +393,7 @@ export class QuotationService {
 
     const current = projectReceipt(rfqId, row, true, supplier.organizationId, this.keys);
     const parsed = replayReceiptSchema.safeParse(stored);
-    const invalid = () => RastaError.internal('Quotation receipt is inconsistent');
+    const invalid = () => RastaError.internal(INCONSISTENT_RECEIPT);
     if (current.outcome !== 'READ' || !parsed.success) throw invalid();
     const receipt = parsed.data;
     const withdrawing = request.command === 'WITHDRAW';
