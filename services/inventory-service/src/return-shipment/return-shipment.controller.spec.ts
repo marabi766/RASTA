@@ -28,7 +28,8 @@ function fixture(raw: string | undefined) {
     get: jest.fn(),
     tracking: jest.fn(),
     dispatch: jest.fn().mockResolvedValue(shipment),
-    assertVisible: jest.fn(),
+    assertDestination: jest.fn(),
+    assertCanMove: jest.fn(),
   };
   const fence = { shipmentOf: jest.fn(), withdraw: jest.fn() };
   const execute = jest.fn();
@@ -107,11 +108,11 @@ describe('return shipment deployment selection', () => {
     await expect(controller.list(query)).resolves.toEqual({ items: [shipment] });
     await expect(controller.create(dispatch, headers)).resolves.toEqual(shipment);
     await expect(controller.create(dispatch, headers)).resolves.toEqual(shipment);
-    shipments.assertVisible.mockRejectedValueOnce(
+    shipments.assertCanMove.mockRejectedValueOnce(
       RastaError.notFound('ReturnShipment', shipment.id),
     );
     await expect(controller.create(dispatch, headers)).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    expect(shipments.assertVisible).toHaveBeenCalledWith(shipment.id);
+    expect(shipments.assertCanMove).toHaveBeenCalledWith(shipment.id);
     expect(shipments.dispatch).toHaveBeenCalledTimes(1);
     await internal.shipmentOf(dispatch.returnRequestId);
     await internal.withdraw(dispatch.returnRequestId, withdrawal);
@@ -131,7 +132,7 @@ describe('return shipment deployment selection', () => {
     'ir.yazd.',
     'ir/یزد',
   ])(
-    'passes selected operations through for %s and rechecks visibility before replay',
+    'passes selected operations through for %s and rechecks movement authority before replay',
     checkReplay,
   );
 });

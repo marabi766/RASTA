@@ -142,6 +142,7 @@ export class ReturnShipmentController {
   ): Promise<ReturnShipmentView> {
     assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const request = idempotentRequest(headers);
+    await this.shipments.assertDestination(dto.destinationWarehouseId);
     const keyHash = commandKeyHash(CREATE_RETURN_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReturnShipmentView>(
       CREATE_RETURN_SHIPMENT_ENDPOINT,
@@ -149,7 +150,10 @@ export class ReturnShipmentController {
       dto,
       201,
       (fence) => this.shipments.dispatch(dto, { fence, keyHash }),
-      (stored) => this.shipments.assertVisible(stored.id),
+      async (stored) => {
+        await this.shipments.assertDestination(dto.destinationWarehouseId);
+        await this.shipments.assertCanMove(stored.id);
+      },
     );
     return result;
   }
@@ -177,6 +181,7 @@ export class ReturnShipmentController {
   ): Promise<ReturnShipmentView> {
     assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const request = idempotentRequest(headers);
+    await this.shipments.assertCanMove(id);
     const keyHash = commandKeyHash(RECEIVE_RETURN_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReturnShipmentView>(
       RECEIVE_RETURN_SHIPMENT_ENDPOINT,
@@ -184,7 +189,7 @@ export class ReturnShipmentController {
       { id, ...dto },
       200,
       (fence) => this.shipments.receive(id, dto, { fence, keyHash }),
-      (stored) => this.shipments.assertVisible(stored.id),
+      (stored) => this.shipments.assertCanMove(stored.id),
     );
     return result;
   }
@@ -213,6 +218,7 @@ export class ReturnShipmentController {
   ): Promise<ReturnShipmentView> {
     assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const request = idempotentRequest(headers);
+    await this.shipments.assertCanMove(id);
     const keyHash = commandKeyHash(INSPECT_RETURN_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReturnShipmentView>(
       INSPECT_RETURN_SHIPMENT_ENDPOINT,
@@ -220,7 +226,7 @@ export class ReturnShipmentController {
       { id, ...dto },
       200,
       (fence) => this.shipments.inspect(id, dto, { fence, keyHash }),
-      (stored) => this.shipments.assertVisible(stored.id),
+      (stored) => this.shipments.assertCanMove(stored.id),
     );
     return result;
   }
@@ -257,6 +263,7 @@ export class ReturnShipmentController {
   ): Promise<ReturnShipmentView> {
     assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const request = idempotentRequest(headers);
+    await this.shipments.assertCanMove(id);
     const keyHash = commandKeyHash(RESOLVE_RETURN_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReturnShipmentView>(
       RESOLVE_RETURN_SHIPMENT_ENDPOINT,
@@ -264,7 +271,7 @@ export class ReturnShipmentController {
       { id, ...dto },
       200,
       (fence) => this.shipments.resolve(id, dto, { fence, keyHash }),
-      (stored) => this.shipments.assertVisible(stored.id),
+      (stored) => this.shipments.assertCanMove(stored.id),
     );
     return result;
   }

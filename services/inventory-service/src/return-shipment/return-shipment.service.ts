@@ -10,7 +10,7 @@ import { CommandRunner } from '../shared/command-runner';
 import { pageOf, type CursorPage } from '../shared/dto';
 import { refusal } from '../shared/refusal';
 import { ENV } from '../tokens';
-import { WarehouseRepository } from '../warehouse/warehouse.repository';
+import { WarehouseRepository, type WarehouseRow } from '../warehouse/warehouse.repository';
 import type {
   CreateReturnShipmentDto,
   InspectReturnShipmentDto,
@@ -82,6 +82,22 @@ export class ReturnShipmentService {
   ) {}
 
   // -- dispatch -----------------------------------------------------------------------------
+
+  /** Check only ownership before key access. A successful dispatch must remain replayable. */
+  async assertDestination(id: string): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    await this.requireDestination(organizationId, id);
+  }
+
+  private async requireDestination(
+    organizationId: string,
+    id: string,
+    tx?: ExtendedPrismaClient,
+  ): Promise<WarehouseRow> {
+    const warehouse = await this.warehouses.find(organizationId, id, tx);
+    if (!warehouse) throw RastaError.notFound('Warehouse', id);
+    return warehouse;
+  }
 
   /** Records goods of a return as on their way to one of the owner's warehouses: IN_TRANSIT. */
   async dispatch(
@@ -225,8 +241,7 @@ export class ReturnShipmentService {
   ) {
     // Another organization's warehouse, or none: 404 — a return arrives in its owner's
     // warehouse and no other (the composite foreign key says the same).
-    const warehouse = await this.warehouses.find(organizationId, dto.destinationWarehouseId, tx);
-    if (!warehouse) throw RastaError.notFound('Warehouse', dto.destinationWarehouseId);
+    const warehouse = await this.requireDestination(organizationId, dto.destinationWarehouseId, tx);
 
     // One consignment per return (Q-133): a second dispatch under another key is refused, with
     // the unique index behind this read for two that race.
@@ -240,6 +255,15 @@ export class ReturnShipmentService {
       );
     }
     return warehouse;
+  }
+
+  /** Check authority before claiming a key and again on replay. State and version require the lock. */
+  async assertCanMove(id: string): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    const reader = this.access.assertReturnShipmentReader();
+    const row = await this.shipments.findVisible(reader, id);
+    if (!row) throw RastaError.notFound('ReturnShipment', id);
+    if (row.organizationId !== organizationId) throw senderCannotMove();
   }
 
   // -- receive ------------------------------------------------------------------------------
@@ -558,11 +582,7 @@ export class ReturnShipmentService {
         id,
         tx,
       );
-      if (asSender) {
-        return RastaError.forbidden(
-          'A return shipment is moved by the owner of its destination warehouse; its sender reads it',
-        );
-      }
+      if (asSender) return senderCannotMove();
     }
     return RastaError.notFound('ReturnShipment', id);
   }
@@ -617,18 +637,12 @@ export class ReturnShipmentService {
       );
     });
   }
+}
 
-  /** Whether the caller may still see this return shipment (the replay of a command). */
-  async assertVisible(id: string): Promise<void> {
-    await this.visible(id);
-  }
-
-  private async visible(id: string): Promise<ReturnShipmentRow> {
-    const reader = this.access.assertReturnShipmentReader();
-    const row = await this.shipments.findVisible(reader, id);
-    if (!row) throw RastaError.notFound('ReturnShipment', id);
-    return row;
-  }
+function senderCannotMove(): RastaError {
+  return RastaError.forbidden(
+    'A return shipment is moved by the owner of its destination warehouse; its sender reads it',
+  );
 }
 
 /** What every return-shipment event says about the shipment (`@rasta/contracts`, inventory-returns). */
