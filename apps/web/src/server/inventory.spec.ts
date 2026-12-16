@@ -3,6 +3,8 @@
  */
 import { fetchStock, fetchWarehouse, fetchWarehouses } from './inventory';
 import type { WebSession } from './session';
+import { NoActingOrganization } from './session-organization';
+import { readOperationalSearchSources } from '@/app/search/records';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
@@ -63,13 +65,20 @@ const WAREHOUSE_ID = 'WHS_01HZZZZZZZZZZZZZZZZZZZZZZZ';
 
 const WAREHOUSE = {
   id: WAREHOUSE_ID,
-  organizationId: 'ORG_SECRET',
+  organizationId: 'ORG_OWNER',
   name: 'انبار مرکزی',
   location: { latitude: 35.7, longitude: 51.4 },
   status: 'ACTIVE',
   createdAt: '2026-09-19T08:00:00.000Z',
   updatedAt: '2026-09-20T08:00:00.000Z',
   version: 3,
+};
+
+const OTHER_WAREHOUSE = {
+  ...WAREHOUSE,
+  id: 'WHS_OTHER',
+  organizationId: 'ORG_OTHER',
+  name: 'انبار خصوصی',
 };
 
 const STOCK_ITEM = {
@@ -104,21 +113,101 @@ describe('reading warehouses', () => {
     expect(bare.urls[0]).toBe('http://gateway.test:3000/v1/warehouses?limit=20');
   });
 
-  it('keeps only what is rendered: no coordinates, organization id or version', async () => {
-    const { impl } = answering(page([WAREHOUSE]));
-    const result = await withFetch(impl, () => fetchWarehouses(SESSION));
+  it('projects only the pinned tenant’s warehouse even when the token is active elsewhere', async () => {
+    const session = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG_OTHER', ['OPERATOR'], {
+        org_ids: ['ORG_OTHER', 'ORG_OWNER'],
+        org_roles: ['ORG_OTHER:OPERATOR', 'ORG_OWNER:OPERATOR'],
+      }),
+    };
+    const summary = { id: WAREHOUSE_ID, name: WAREHOUSE.name, createdAt: WAREHOUSE.createdAt };
+    const list = answering(page([WAREHOUSE]));
+    const detail = answering(WAREHOUSE);
+    expect(await withFetch(list.impl, () => fetchWarehouses(session))).toStrictEqual({
+      kind: 'OK',
+      data: page([summary]),
+    });
+    expect(await withFetch(detail.impl, () => fetchWarehouse(session, WAREHOUSE_ID))).toStrictEqual(
+      {
+        kind: 'OK',
+        data: summary,
+      },
+    );
+    const sources = await withFetch(list.impl, () =>
+      Promise.all(readOperationalSearchSources(session, new Set(['/inventory']))),
+    );
+    expect(sources).toMatchObject([
+      {
+        entries: [{ title: WAREHOUSE.name, identifier: WAREHOUSE_ID }],
+        coverage: { group: 'warehouse', state: 'READY', count: 1 },
+      },
+    ]);
+  });
 
-    const serialized = JSON.stringify(result);
-    expect(serialized).not.toContain('ORG_SECRET');
-    expect(serialized).not.toContain('latitude');
-    expect(serialized).not.toContain('version');
-    expect(result.kind === 'OK' && result.data.items[0]?.name).toBe('انبار مرکزی');
+  it.each([
+    { reason: 'missing tenant', items: [{ ...WAREHOUSE, organizationId: undefined }] },
+    { reason: 'null tenant', items: [{ ...WAREHOUSE, organizationId: null }] },
+    { reason: 'foreign tenant', items: [OTHER_WAREHOUSE] },
+    { reason: 'mixed tenants', items: [WAREHOUSE, OTHER_WAREHOUSE] },
+  ])('withholds the entire page and search links for $reason', async ({ items }) => {
+    const { impl } = answering(page(items, 'CUR_PRIVATE'));
+    const result = await withFetch(impl, () => fetchWarehouses(SESSION));
+    const sources = await withFetch(impl, () =>
+      Promise.all(readOperationalSearchSources(SESSION, new Set(['/inventory']))),
+    );
+    expect(result).toStrictEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+    expect(sources).toMatchObject([
+      {
+        entries: [],
+        coverage: { group: 'warehouse', state: 'UNAVAILABLE', count: 0, limited: false },
+      },
+    ]);
+    const serialized = JSON.stringify(sources);
+    for (const { id, name } of items) {
+      expect(serialized).not.toContain(id);
+      expect(serialized).not.toContain(name);
+    }
+    expect(serialized).not.toContain('CUR_PRIVATE');
+  });
+
+  it.each([
+    { reason: 'missing tenant', body: { ...WAREHOUSE, organizationId: undefined } },
+    { reason: 'null tenant', body: { ...WAREHOUSE, organizationId: null } },
+    { reason: 'foreign tenant', body: { ...OTHER_WAREHOUSE, id: WAREHOUSE_ID } },
+    { reason: 'substituted ID', body: { ...OTHER_WAREHOUSE, organizationId: 'ORG_OWNER' } },
+  ])('rejects warehouse detail with $reason', async ({ body }) => {
+    const { impl } = answering(body);
+    const result = await withFetch(impl, () => fetchWarehouse(SESSION, WAREHOUSE_ID));
+    expect(result).toStrictEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+
+  it('makes no warehouse request without a tenant pin', async () => {
+    const session = { ...SESSION, organizationId: null, accessToken: actingAccessToken(null) };
+    const { impl, urls } = answering(WAREHOUSE);
+    await expect(withFetch(impl, () => fetchWarehouses(session))).rejects.toThrow(
+      NoActingOrganization,
+    );
+    await expect(withFetch(impl, () => fetchWarehouse(session, WAREHOUSE_ID))).rejects.toThrow(
+      NoActingOrganization,
+    );
+    expect(readOperationalSearchSources(session, new Set(['/inventory']))).toEqual([]);
+    expect(urls).toEqual([]);
   });
 
   it('encodes the id into the path', async () => {
+    const id = 'WHS/x?y';
+    const { impl, urls } = answering({ ...WAREHOUSE, id });
+    const result = await withFetch(impl, () => fetchWarehouse(SESSION, id));
+    expect(urls[0]).toBe('http://gateway.test:3000/v1/warehouses/WHS%2Fx%3Fy');
+    expect(result.kind).toBe('OK');
+  });
+
+  it('refuses an encoded traversal before sending a warehouse request', async () => {
     const { impl, urls } = answering(WAREHOUSE);
-    await withFetch(impl, () => fetchWarehouse(SESSION, '../x?y'));
-    expect(urls[0]).toBe('http://gateway.test:3000/v1/warehouses/..%2Fx%3Fy');
+    const result = await withFetch(impl, () => fetchWarehouse(SESSION, '../x?y'));
+    expect(result).toStrictEqual({ kind: 'FORBIDDEN' });
+    expect(urls).toEqual([]);
   });
 
   it.each(['createdAt'] as const)('refuses a malformed or missing %s', async (field) => {

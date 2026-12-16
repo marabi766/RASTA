@@ -44,6 +44,13 @@ const warehouseSchema = z.object({
 
 export type WarehouseSummary = z.infer<typeof warehouseSchema>;
 
+// Check ownership before the display schema strips organizationId. A single
+// unverified row invalidates the page, including its cursor and search links.
+const warehouseIdentity = warehouseSchema.pick({ id: true }).extend({
+  organizationId: z.string().min(1),
+});
+const warehousePageIdentity = z.object({ items: z.array(warehouseIdentity) });
+
 const stockItemSchema = z.object({
   id: z.string().min(1),
   warehouseId: z.string().min(1),
@@ -156,14 +163,19 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
+  matchesRequest?: (body: unknown, organizationId: string | null) => boolean,
 ): Promise<ReadResult<z.infer<S>>> {
+  const credential = tenantCredential(session);
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
       path,
-      credential: tenantCredential(session),
+      credential,
     });
 
+    if (matchesRequest && !matchesRequest(response.data, credential.organizationId)) {
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
     const parsed = schema.safeParse(response.data);
     if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
     return { kind: 'OK', data: parsed.data };
@@ -185,14 +197,30 @@ export function fetchWarehouses(
 ): Promise<ReadResult<WarehousePage>> {
   const search = new URLSearchParams({ limit: String(WAREHOUSES_PER_PAGE) });
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/warehouses?${search.toString()}`, warehousePageSchema);
+  return read(
+    session,
+    `/v1/warehouses?${search.toString()}`,
+    warehousePageSchema,
+    (body, tenant) => {
+      const page = warehousePageIdentity.safeParse(body);
+      return page.success && page.data.items.every((item) => item.organizationId === tenant);
+    },
+  );
 }
 
 export function fetchWarehouse(
   session: WebSession,
   warehouseId: string,
 ): Promise<ReadResult<WarehouseSummary>> {
-  return read(session, `/v1/warehouses/${encodeURIComponent(warehouseId)}`, warehouseSchema);
+  return read(
+    session,
+    `/v1/warehouses/${encodeURIComponent(warehouseId)}`,
+    warehouseSchema,
+    (body, tenant) => {
+      const item = warehouseIdentity.safeParse(body);
+      return item.success && item.data.organizationId === tenant && item.data.id === warehouseId;
+    },
+  );
 }
 
 /** The stock items of one warehouse, newest first. */
