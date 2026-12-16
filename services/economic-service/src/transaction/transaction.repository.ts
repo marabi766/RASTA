@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { runUnscoped } from '@rasta/nest-common';
+import { ORDER_OBLIGATION_TYPE } from '../access/access';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type {
   BusinessLine,
@@ -285,6 +286,7 @@ export class TransactionRepository {
   async list(
     organizationId: string,
     filter: TransactionFilter,
+    partsEnabled: boolean,
   ): Promise<{ items: TransactionRow[]; nextCursor: string | null; hasMore: boolean }> {
     const window: Prisma.TransactionWhereInput = {
       ...(filter.status ? { status: filter.status } : {}),
@@ -305,12 +307,17 @@ export class TransactionRepository {
     // on the row is the payer. It is narrowed to exactly the caller's own id on
     // the counterparty column, so it can only ever return rows the caller is a
     // party to.
-    const scope: Prisma.TransactionWhereInput = filter.includeIncoming
-      ? { OR: [{ organizationId }, { counterpartyOrganizationId: organizationId }] }
-      : { organizationId };
+    // Deployment visibility belongs to both reads. Keep it separate from the
+    // caller's filter so an explicit transactionType cannot override it.
+    const scope: Prisma.TransactionWhereInput = {
+      ...(filter.includeIncoming
+        ? { OR: [{ organizationId }, { counterpartyOrganizationId: organizationId }] }
+        : { organizationId }),
+      ...(partsEnabled ? {} : { transactionType: { not: ORDER_OBLIGATION_TYPE } }),
+    };
 
     const read = async () => {
-      // The cursor is resolved in the list's party scope, not in its filter
+      // The cursor is resolved in the list's visibility scope, not in its filter
       // window: a transaction's status moves while a client pages, so a row
       // that matched `status=HELD` on page one may not on page two, and
       // refusing it then would break paging rather than protect anything.

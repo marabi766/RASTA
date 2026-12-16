@@ -6,6 +6,7 @@ import {
   fundWallet,
   newPrisma,
   tenants,
+  testEnv,
   wire,
   type Wiring,
   unanswered,
@@ -124,6 +125,58 @@ describe('tenant isolation (real database)', () => {
   });
 
   describe('transactions', () => {
+    it('excludes retained parts orders from detail, cursors and both sides of a procurement page', async () => {
+      const sourceType = `VISIBILITY_${ulid()}`;
+      const restricted = wire(prisma, {
+        ...testEnv(),
+        RASTA_PROVINCE_PROFILE: JSON.stringify({
+          provinceId: 'sample',
+          modules: ['procurement', 'rfq'],
+        }),
+      }).transactions;
+      const create = (
+        transactionType: 'MARKETPLACE_ORDER' | 'PROCUREMENT_ORDER',
+        occurredAt: string,
+      ) =>
+        asActor({ organizationId: org.a }, () =>
+          wiring.transactions.create({
+            transactionType,
+            occurredAt,
+            sourceType,
+            sourceReference: ulid(),
+            counterpartyOrganizationId: org.b,
+            grossAmountMinor: '1000',
+            currency: 'IRR',
+            holdFunds: true,
+          }),
+        );
+      // One hidden row ahead of the visible item and another in its lookahead.
+      await create('MARKETPLACE_ORDER', '2026-01-01T00:00:00.000Z');
+      const visible = await create('PROCUREMENT_ORDER', '2026-01-02T00:00:00.000Z');
+      const hidden = await create('MARKETPLACE_ORDER', '2026-01-03T00:00:00.000Z');
+
+      for (const organizationId of [org.a, org.b, org.c]) {
+        await asActor({ organizationId }, async () => {
+          const filter = { sourceType, limit: 1, includeIncoming: organizationId !== org.a };
+          const unrelated = organizationId === org.c;
+          await expect(restricted.get(hidden.id)).rejects.toMatchObject({
+            code: unrelated ? 'NOT_FOUND' : 'FORBIDDEN',
+          });
+          await expect(restricted.list({ ...filter, cursor: hidden.id })).rejects.toMatchObject({
+            code: 'VALIDATION_FAILED',
+          });
+          await expect(restricted.list(filter)).resolves.toMatchObject({
+            items: unrelated ? [] : [{ id: visible.id, heldProven: true }],
+            hasMore: false,
+            nextCursor: null,
+          });
+        });
+      }
+      await expect(
+        asActor({ organizationId: org.a }, () => wiring.transactions.get(hidden.id)),
+      ).resolves.toMatchObject({ id: hidden.id, heldProven: true });
+    });
+
     it('shows a transaction to its payer and its payee, and to nobody else', async () => {
       const transaction = await asActor({ organizationId: org.a }, () =>
         wiring.transactions.create({

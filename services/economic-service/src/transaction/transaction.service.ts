@@ -5,7 +5,11 @@ import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/n
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { WalletService } from '../wallet/wallet.service';
 import { WalletRepository } from '../wallet/wallet.repository';
-import { TransactionRepository, type TransactionFilter } from './transaction.repository';
+import {
+  TransactionRepository,
+  type TransactionFilter,
+  type TransactionRow,
+} from './transaction.repository';
 import { nextStatus } from './state-machine';
 import {
   assertMayDisputeDirectly,
@@ -26,6 +30,7 @@ import { CommissionService } from '../commission/commission.service';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { financialTransactionDuration, transactionsCreatedTotal } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
+import { moduleSelected } from '../config/province-profile';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import {
   assertOrderProvider,
@@ -909,17 +914,22 @@ export class TransactionService {
     // names nothing is just that text (S-09). A path id is in the logged path.
     if (!transaction) throw RastaError.notFound('Transaction');
     assertTransactionVisible(transaction);
+    assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
     const proven =
       transaction.status === 'HELD' ? await this.repository.heldProven([id], client) : null;
     return { ...transaction, heldProven: proven?.has(id) === true } as unknown as TransactionDetail;
   }
 
   /** Asked only of what reads as HELD: a page is at most 100, and no other status claims escrow. */
-  async list(filter: TransactionFilter) {
-    const page = await this.repository.list(getOrganizationId(), filter);
-    const proven = await this.repository.heldProven(
-      page.items.filter((row) => row.status === 'HELD').map((row) => row.id),
-    );
+  async list(filter: TransactionFilter): Promise<{
+    items: (TransactionRow & { heldProven: boolean })[];
+    nextCursor: string | null;
+    hasMore: boolean;
+  }> {
+    const partsEnabled = moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts');
+    const page = await this.repository.list(getOrganizationId(), filter, partsEnabled);
+    const heldIds = page.items.filter((row) => row.status === 'HELD').map((row) => row.id);
+    const proven = heldIds.length ? await this.repository.heldProven(heldIds) : new Set<string>();
     return {
       ...page,
       items: page.items.map((row) => ({ ...row, heldProven: proven.has(row.id) })),
