@@ -143,6 +143,8 @@ describe('AppModule RFQ deadline processing', () => {
     '{',
     profile('rfq'),
     profile('procurement'),
+    profile('procurement', 'rewards'),
+    profile('procurement', 'rfq', 'rewards', 'extra'),
     profile('procurement', 'rfq', 'rfq'),
   ])('leaves published RFQs untouched while demand runs for profile %s', async (raw) => {
     const rfq = publishedRfq();
@@ -156,37 +158,40 @@ describe('AppModule RFQ deadline processing', () => {
     expect(rfq.row).toMatchObject({ status: 'PUBLISHED', quotationClosingAt: new Date(deadline) });
   });
 
-  it('resumes overdue RFQs on re-enable and enqueues one close even on replay', async () => {
-    const rfq = publishedRfq();
-    await runProfile(profile('procurement'), rfq);
-    expect(rfq.row.status).toBe('PUBLISHED');
-    const start = await runProfile(profile('rfq', 'procurement'), rfq);
-    expect(start).toHaveBeenCalledTimes(1);
-    expect(rfq.repository.closeBacklog).toHaveBeenCalledTimes(2);
-    expect(rfq.repository.lockRfq).toHaveBeenCalledTimes(2);
-    expect(rfq.repository.lockRfq).toHaveBeenCalledWith(rfq.tx, 'ORG_BUYER', rfqId);
-    expect(rfq.repository.moveRfq).toHaveBeenCalledTimes(1);
-    expect(rfq.row.status).toBe('CLOSED');
-    expect(rfq.tx.outboxMessage.create).toHaveBeenCalledTimes(1);
-    expect(rfq.tx.outboxMessage.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        organizationId: 'ORG_BUYER',
-        aggregateId: rfqId,
-        eventName: 'RFQ_CLOSED',
-        payload: expect.objectContaining({
-          payload: {
-            rfqId,
-            organizationId: 'ORG_BUYER',
-            aggregationId,
-            rfqVersion: 2,
-            quotationClosingAt: deadline,
-            trigger: 'SWEEPER',
-            closedBy: null,
-            closedAt,
-            quotationCount: 1,
-          },
+  it.each([profile('rfq', 'procurement'), profile('rfq', 'rewards', 'procurement')])(
+    'resumes overdue RFQs with %s and enqueues one close even on replay',
+    async (raw) => {
+      const rfq = publishedRfq();
+      await runProfile(profile('procurement'), rfq);
+      expect(rfq.row.status).toBe('PUBLISHED');
+      const start = await runProfile(raw, rfq);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(rfq.repository.closeBacklog).toHaveBeenCalledTimes(2);
+      expect(rfq.repository.lockRfq).toHaveBeenCalledTimes(2);
+      expect(rfq.repository.lockRfq).toHaveBeenCalledWith(rfq.tx, 'ORG_BUYER', rfqId);
+      expect(rfq.repository.moveRfq).toHaveBeenCalledTimes(1);
+      expect(rfq.row.status).toBe('CLOSED');
+      expect(rfq.tx.outboxMessage.create).toHaveBeenCalledTimes(1);
+      expect(rfq.tx.outboxMessage.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          organizationId: 'ORG_BUYER',
+          aggregateId: rfqId,
+          eventName: 'RFQ_CLOSED',
+          payload: expect.objectContaining({
+            payload: {
+              rfqId,
+              organizationId: 'ORG_BUYER',
+              aggregationId,
+              rfqVersion: 2,
+              quotationClosingAt: deadline,
+              trigger: 'SWEEPER',
+              closedBy: null,
+              closedAt,
+              quotationCount: 1,
+            },
+          }),
         }),
-      }),
-    });
-  });
+      });
+    },
+  );
 });

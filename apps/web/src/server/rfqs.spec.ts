@@ -148,6 +148,49 @@ it('rejects a bare response belonging to the other side', async () => {
   const supplier = { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
   expect((await fetchRfq(supplier, rfq.id)).kind).toBe('NOT_FOUND');
 });
+it('restores a historical RFQ link on both reads when RFQ is re-enabled alongside rewards', async () => {
+  const issued = {
+    ...aggregation,
+    status: 'RFQ_ISSUED',
+    closedAt: aggregation.closesAt,
+    rfqId: rfq.id,
+  };
+  for (const enabled of [true, false, true]) {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'test',
+      modules: enabled ? ['rewards', 'rfq', 'procurement'] : ['rewards', 'procurement'],
+    });
+    const projected = { ...issued, rfqId: enabled ? rfq.id : null };
+    reply({ items: [projected], nextCursor: null });
+    expect(await fetchAggregations(session)).toMatchObject({
+      kind: 'OK',
+      data: { items: [{ status: issued.status, rfqId: projected.rfqId }] },
+    });
+    reply(projected);
+    expect(await fetchDemandAggregation(session, rfq)).toMatchObject({
+      kind: 'OK',
+      data: { status: issued.status, rfqId: projected.rfqId },
+    });
+  }
+});
+it('rejects a redacted or foreign issued window when the buyer can read RFQs', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+    provinceId: 'test',
+    modules: ['procurement', 'rfq', 'rewards'],
+  });
+  const issued = { ...aggregation, status: 'RFQ_ISSUED', closedAt: aggregation.closesAt };
+  for (const row of [issued, { ...issued, organizationId: 'ORG-B', rfqId: rfq.id }]) {
+    reply({ items: [row], nextCursor: 'private' });
+    expect(await fetchAggregations(session)).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+    reply(row);
+    expect((await fetchDemandAggregation(session, rfq)).kind).toBe(
+      row.rfqId === null ? 'MALFORMED' : 'NOT_FOUND',
+    );
+  }
+});
 it.each([rfq.id, null])(
   'withholds issued links on both reads without a buyer grant (upstream %s)',
   async (rfqId) => {

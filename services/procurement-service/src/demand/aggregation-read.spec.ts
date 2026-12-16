@@ -50,6 +50,7 @@ const issued = Object.freeze({
 });
 const enabled = JSON.stringify({ provinceId: 'test', modules: ['procurement', 'rfq'] });
 const disabled = JSON.stringify({ provinceId: 'test', modules: ['procurement'] });
+const mixed = JSON.stringify({ provinceId: 'test', modules: ['procurement', 'rfq', 'rewards'] });
 const path = '/v1/aggregations';
 
 async function startReads(
@@ -98,6 +99,12 @@ async function startReads(
 
 it.each([
   { name: 'enabled', profile: enabled, expected: issued.rfqId },
+  { name: 'enabled alongside rewards', profile: mixed, expected: issued.rfqId },
+  {
+    name: 'rewards without RFQ',
+    profile: '{"provinceId":"test","modules":["procurement","rewards"]}',
+    expected: null,
+  },
   { name: 'procurement only', profile: disabled, expected: null },
   { name: 'missing', profile: undefined, expected: null },
   { name: 'invalid JSON', profile: '{', expected: null },
@@ -178,7 +185,7 @@ it.each([
   },
   { name: 'supplier', context: { ...buyer, roles: ['SUPPLIER'] }, status: 403 },
 ])('refuses both reads to a $name even with links enabled', async ({ context, status }) => {
-  const app = await startReads(enabled, context);
+  const app = await startReads(mixed, context);
   try {
     const api = request(app.getHttpServer());
     for (const url of [path, `${path}/${issued.id}`]) {

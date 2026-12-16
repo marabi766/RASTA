@@ -46,12 +46,15 @@ Replaced grants, lost membership and excluded roles prevent protected reads.
 The close action rechecks the issuer grant even for an already signed form.
 
 **Integration blocker.** The pinned core loader is absent from this clone.
-The provisional web and procurement validators accept a lowercase province slug
-and a unique list limited to `procurement` and `rfq`. Missing or malformed profiles,
-legacy capability objects, additional fields and other modules hide RFQ links.
-On the combined branch, verify both fixtures against the core loader, use its
-exports in place of the local validators and retain the separate issuer check
-for closing. Rebuild the gateway and repeat both journeys.
+The portal and procurement service share the procurement profile schema in
+`packages/contracts/src/common/procurement-profile.ts`. It accepts a lowercase
+province slug and a unique selection of `procurement`, `rfq` and `rewards`.
+Only the first two together enable RFQ links and automatic closure. A missing
+or malformed profile, legacy capability object, additional field or unknown
+module withholds links and pauses closure. Historical windows retain their
+stored links for re-enablement. Verify the fixtures, including mixed profiles,
+against the core loader on the combined branch and retain the separate issuer
+check for closing. Rebuild the gateway and repeat both journeys.
 
 ## Running locally
 

@@ -1,28 +1,8 @@
 import { z } from 'zod';
+import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import { canUseDemands, hasProcurementRole } from './demand-commands';
 import { webServerEnv } from './env';
 import type { TokenAuthority } from './realm-roles';
-
-// This isolated branch predates the shared province loader. Keep its provisional
-// server profile contract confined here. No client input or implicit enablement.
-const profile = z
-  .object({
-    provinceId: z.string().regex(/^[a-z][a-z0-9-]*$/),
-    modules: z
-      .array(z.enum(['procurement', 'rfq']))
-      .refine((modules) => new Set(modules).size === modules.length),
-  })
-  .strict();
-
-function discoveryProfile(): z.infer<typeof profile>['modules'] | undefined {
-  const raw = process.env.RASTA_PROVINCE_PROFILE;
-  if (!raw) return undefined;
-  try {
-    return profile.safeParse(JSON.parse(raw)).data?.modules;
-  } catch {
-    return undefined;
-  }
-}
 
 // Mirror procurement-service's permitted tenant roles and ADR-070 defaults.
 // An invalid override must never silently restore the default grant.
@@ -48,7 +28,7 @@ function splitRoles(value: string): string[] {
 }
 
 function discoveryPolicy(): { procurement: boolean; rfq: z.infer<typeof rfqGrants> | undefined } {
-  const modules = discoveryProfile();
+  const modules = parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE)?.modules;
   const procurement = modules?.includes('procurement') === true;
   if (!procurement || !modules?.includes('rfq')) return { procurement, rfq: undefined };
   const rfq = rfqGrants.safeParse({
