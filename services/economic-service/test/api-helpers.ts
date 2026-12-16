@@ -164,6 +164,7 @@ const decodeClaims = (token: string): TestClaims => {
  * deployment uses, and worth exercising rather than bypassing.
  */
 function applyEnvironment(): void {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
   process.env.DATABASE_URL = databaseUrl();
   process.env.SERVICE_NAME ??= 'economic-service';
   process.env.PORT ??= '3112';

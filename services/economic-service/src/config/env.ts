@@ -194,6 +194,9 @@ export const economicEnvSchema = baseEnvSchema
      */
     ECONOMIC_REWARD_CASHBACK_ENABLED: booleanEnv(false),
 
+    // Required for parts orders only. Other financial operations remain available.
+    RASTA_PROVINCE_PROFILE: z.string().optional(),
+
     /**
      * Whether the payee's financial administrator may return escrowed funds
      * to the payer (docs/24 Q-62).

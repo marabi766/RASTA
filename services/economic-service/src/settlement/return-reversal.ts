@@ -15,11 +15,12 @@ import { returnReversalSchema, type ReturnReversal } from './dto';
 export async function readReturnReversal(
   db: ExtendedPrismaClient,
   provider: ProviderMode,
+  profile: string | undefined,
   organizationId: string,
   settlementId: string,
   returnRequestId: string,
 ): Promise<ReturnReversal> {
-  assertOrderProvider(ORDER_OBLIGATION_TYPE, provider);
+  assertOrderProvider(ORDER_OBLIGATION_TYPE, provider, profile);
   const absent = (): never => {
     throw RastaError.notFound('Settlement', settlementId);
   };

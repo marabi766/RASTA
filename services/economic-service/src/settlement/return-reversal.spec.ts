@@ -41,10 +41,15 @@ function fixture() {
     journal: { findFirst: jest.fn().mockResolvedValue({ id: 'journal' }) },
   };
   const db = { $transaction: jest.fn((read: (client: typeof tx) => unknown) => read(tx)) };
-  const read = (tenant = 'payer', simulated = true) =>
+  const read = (
+    tenant = 'payer',
+    simulated = true,
+    profile = JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
+  ) =>
     readReturnReversal(
       db as unknown as ExtendedPrismaClient,
       { simulated },
+      profile,
       tenant,
       settlementId,
       returnRequestId,
@@ -112,6 +117,13 @@ describe('simulated post-settlement return evidence', () => {
       expect(tx.settlementReversal.findFirst).not.toHaveBeenCalled();
     },
   );
+
+  it('withholds reversal evidence before access when parts are off', async () => {
+    const { db, read } = fixture();
+    const profile = JSON.stringify({ provinceId: 'sample', modules: ['rewards'] });
+    await expect(read('payer', true, profile)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(db.$transaction).not.toHaveBeenCalled();
+  });
 
   it('refuses other providers before access', async () => {
     const { db, read } = fixture();

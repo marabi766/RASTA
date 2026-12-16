@@ -137,6 +137,7 @@ export function testEnv(): EconomicEnv {
     FLEET_SERVICE_URL: 'http://127.0.0.1:9',
     CONTRACT_SERVICE_URL: 'http://127.0.0.1:9',
     ...process.env,
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
     // asActor uses this existing fixture issuer: inherited host settings must not split identities.
     OIDC_ISSUER_URL: ITEST_ISSUER,
     DATABASE_URL: databaseUrl(),

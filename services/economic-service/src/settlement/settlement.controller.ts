@@ -144,6 +144,7 @@ export class SettlementController {
   private async authorizeSettlement(transactionId: string): Promise<void> {
     const transaction = await this.transactions.get(transactionId);
     await canActFinanciallyFor('SETTLE', transaction.organizationId, this.hierarchy);
+    this.settlements.assertSettlementEnabled(transaction.transactionType);
   }
 
   /**

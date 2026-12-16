@@ -196,6 +196,8 @@ export class TransactionController {
       ]);
     }
     const key = requireIdempotencyKey(idempotencyKey);
+    // A terminal refusal can replay without a transaction row.
+    this.transactions.assertCreationEnabled(dto.transactionType);
 
     return this.idempotency.run(
       'POST /v1/transactions',

@@ -119,6 +119,10 @@ export class SettlementService {
     @Inject(PAYMENT_PROVIDER) private readonly provider: ProviderMode,
   ) {}
 
+  assertSettlementEnabled(transactionType: string): void {
+    assertOrderProvider(transactionType, this.provider, this.env.RASTA_PROVINCE_PROFILE);
+  }
+
   returnReversal(
     organizationId: string,
     settlementId: string,
@@ -127,6 +131,7 @@ export class SettlementService {
     return readReturnReversal(
       this.prisma.client,
       this.provider,
+      this.env.RASTA_PROVINCE_PROFILE,
       organizationId,
       settlementId,
       returnRequestId,
@@ -220,7 +225,7 @@ export class SettlementService {
       this.hierarchy,
     );
 
-    assertOrderProvider(transaction.transactionType, this.provider);
+    this.assertSettlementEnabled(transaction.transactionType);
 
     // Hoisted to a local so the narrowing survives the awaits below. A
     // top-up has no counterparty and never reaches settlement; anything else

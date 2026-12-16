@@ -27,7 +27,11 @@ import { ECONOMIC_EVENTS } from '../events/events';
 import { financialTransactionDuration, transactionsCreatedTotal } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
-import { assertOrderProvider, type ProviderMode } from '../transaction/order-provider';
+import {
+  assertOrderProvider,
+  assertOrderSelection,
+  type ProviderMode,
+} from '../transaction/order-provider';
 import type { IdempotentAnswer } from '../shared/idempotency';
 import { databaseNow } from '../shared/database-clock';
 import type { BusinessLine, Prisma, TransactionStatus, TransactionType } from '../generated/prisma';
@@ -74,6 +78,10 @@ export class TransactionService {
     return this.provider.simulated === true;
   }
 
+  assertCreationEnabled(transactionType: string): void {
+    assertOrderProvider(transactionType, this.provider, this.env.RASTA_PROVINCE_PROFILE);
+  }
+
   // ==========================================================================
   // Creating
   // ==========================================================================
@@ -117,7 +125,7 @@ export class TransactionService {
       throw new RastaError(ERROR_CODES.BUSINESS_LINE_REQUIRED, BUSINESS_LINE_REQUIRED_MESSAGE);
     }
 
-    assertOrderProvider(dto.transactionType, this.provider);
+    this.assertCreationEnabled(dto.transactionType);
 
     // Resolved *before* the transaction opens, and that placement is the fix
     // for a real defect the concurrency suite caught: `getOrOpen` opens its own
@@ -306,6 +314,7 @@ export class TransactionService {
       causationId: string;
     },
   ): Promise<{ id: string; created: boolean }> {
+    this.assertCreationEnabled(input.transactionType);
     const existing = await this.repository.findBySource(
       tx,
       input.organizationId,
@@ -569,7 +578,6 @@ export class TransactionService {
         const transaction = await this.repository.lockForUpdate(tx, transactionId);
         if (!transaction) throw RastaError.notFound('Transaction', transactionId);
         const lockedRowAuthority = await this.authorizeAct(transaction, 'REFUND');
-        assertOrderProvider(transaction.transactionType, this.provider);
 
         const target = nextStatus(transactionId, transaction.status, 'REFUND');
 
@@ -710,7 +718,6 @@ export class TransactionService {
       // lock is taken after the row's, so this answer is already the last
       // thing read before the write — nothing to ask again (docs/23 D-054).
       const authority = await this.authorizeAct(transaction, event);
-      if (event !== 'DISPUTE') assertOrderProvider(transaction.transactionType, this.provider);
 
       // A resolution goes where the transaction's recorded authority stands,
       // read with the lock above — never further (D-083, `resolvedStatus`).
@@ -774,20 +781,26 @@ export class TransactionService {
   ): Promise<FinancialAuthority> {
     assertTransactionVisible(transaction);
     refuseStatementWithdrawal(transaction, command);
-    if (command === 'REFUND') {
-      return assertMayRefund(
-        transaction,
-        { payeeMayRefund: this.env.ECONOMIC_REFUND_BY_PAYEE_ENABLED },
-        this.hierarchy,
-      );
-    }
-    const authority = await canActFinanciallyFor(
-      command,
-      transaction.organizationId,
-      this.hierarchy,
-    );
+    const authority =
+      command === 'REFUND'
+        ? await assertMayRefund(
+            transaction,
+            { payeeMayRefund: this.env.ECONOMIC_REFUND_BY_PAYEE_ENABLED },
+            this.hierarchy,
+          )
+        : await canActFinanciallyFor(command, transaction.organizationId, this.hierarchy);
     if (command === 'DISPUTE' || command === 'RESOLVE_DISPUTE') {
       assertMayDisputeDirectly(transaction);
+    }
+    // A dispute can still freeze funds if simulation stops. Selection applies to every command.
+    if (command === 'DISPUTE') {
+      assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
+    } else {
+      assertOrderProvider(
+        transaction.transactionType,
+        this.provider,
+        this.env.RASTA_PROVINCE_PROFILE,
+      );
     }
     return authority;
   }
@@ -802,8 +815,12 @@ export class TransactionService {
   async assertMayReplay(transactionId: string, act: TransactionAct): Promise<void> {
     const transaction = await this.repository.findByIdForParty(transactionId);
     if (!transaction) throw RastaError.notFound('Transaction', transactionId);
-    if (act === 'READ') assertTransactionVisible(transaction);
-    else await this.authorizeAct(transaction, act);
+    if (act === 'READ') {
+      assertTransactionVisible(transaction);
+      this.assertCreationEnabled(transaction.transactionType);
+    } else {
+      await this.authorizeAct(transaction, act);
+    }
   }
 
   /**
