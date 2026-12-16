@@ -115,12 +115,14 @@ export const ITEST_ISSUER = 'http://itest.invalid/realms/rasta';
 
 /**
  * The environment the services see.
+ * Select the province before validation so the profile and owner URLs
+ * always come from the same startup input, as they do in AppModule.forRoot.
  *
  * The platform organization is test-specific so a run cannot post into the
  * platform accounts a developer's local stack is using — and so `cleanup` can
  * delete what it created.
  */
-export function testEnv(): EconomicEnv {
+export function testEnv(profile = TEST_PROVINCE): EconomicEnv {
   return loadEconomicEnv({
     // Placeholder endpoints allow a suite to run without a Keycloak realm.
     // These are placeholders rather
@@ -138,7 +140,7 @@ export function testEnv(): EconomicEnv {
     FLEET_SERVICE_URL: 'http://127.0.0.1:9',
     CONTRACT_SERVICE_URL: 'http://127.0.0.1:9',
     ...process.env,
-    RASTA_PROVINCE_PROFILE: TEST_PROVINCE,
+    RASTA_PROVINCE_PROFILE: profile,
     // asActor uses this existing fixture issuer: inherited host settings must not split identities.
     OIDC_ISSUER_URL: ITEST_ISSUER,
     DATABASE_URL: databaseUrl(),

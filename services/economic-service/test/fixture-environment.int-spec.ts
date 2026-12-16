@@ -1,10 +1,33 @@
 import { EnvValidationError } from '@rasta/config';
+import { RewardService } from '../src/reward/reward.service';
 import { apiEnvironment, apiTokenVerifier, bearer } from './api-helpers';
-import { ITEST_ISSUER, testEnv } from './helpers';
-import { ECONOMIC_TEST_SOURCE, provinceJson, TEST_PROVINCE } from './province';
+import { ITEST_ISSUER, newPrisma, testEnv, wire } from './helpers';
+import { ECONOMIC_TEST_SOURCE, provinceJson, PURCHASING_PROVINCE, TEST_PROVINCE } from './province';
 
 describe('the economic fixture environment', () => {
   afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    provinceJson('parts'),
+    provinceJson('procurement'),
+    provinceJson('procurement', 'rfq'),
+    PURCHASING_PROVINCE,
+    TEST_PROVINCE,
+  ])('constructs services with the same validated selection as HTTP for %s', (profile) => {
+    jest.replaceProperty(process, 'env', {
+      ...ECONOMIC_TEST_SOURCE,
+      NODE_ENV: 'test',
+      KAFKA_ALLOW_PLAINTEXT: 'true',
+      RASTA_PROVINCE_PROFILE: 'invalid host profile',
+    });
+    const env = testEnv(profile);
+    const api = apiEnvironment({ RASTA_PROVINCE_PROFILE: profile });
+    expect(env.RASTA_PROVINCE_PROFILE).toEqual(JSON.parse(profile));
+    expect(env.RASTA_PROVINCE_PROFILE).toEqual(api.RASTA_PROVINCE_PROFILE);
+    expect(Object.isFrozen(env.RASTA_PROVINCE_PROFILE.modules)).toBe(true);
+    // Exercise the real constructors without starting Prisma or any workers.
+    expect(wire(newPrisma(), env).rewards).toBeInstanceOf(RewardService);
+  });
 
   it('isolates each API profile and issuer across valid and invalid configurations', () => {
     const host = {
@@ -25,6 +48,7 @@ describe('the economic fixture environment', () => {
     expect(() => apiEnvironment({ RASTA_PROVINCE_PROFILE: provinceJson('rfq') })).toThrow(
       EnvValidationError,
     );
+    expect(() => testEnv(provinceJson('rfq'))).toThrow(EnvValidationError);
     expect(process.env).toEqual(host);
     const next = apiEnvironment();
     expect(next.RASTA_PROVINCE_PROFILE).toEqual(JSON.parse(TEST_PROVINCE));
