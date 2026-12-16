@@ -15,7 +15,7 @@ const SESSION: WebSession = {
   subject: 'USR_1',
   username: 'owner',
   organizationId: 'ORG_OWNER',
-  accessToken: actingAccessToken('ORG_OWNER'),
+  accessToken: actingAccessToken('ORG_OWNER', ['ORGANIZATION_ADMIN']),
   accessTokenExpiresAt: 2_000_000_000,
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf',
@@ -29,6 +29,9 @@ beforeEach(() => {
     OIDC_CLIENT_ID: 'rasta-web',
     WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
     WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
+    WEB_INVENTORY_ROLES: 'ORGANIZATION_ADMIN,OPERATOR',
+    WEB_INVENTORY_READER_ROLES: 'FLEET_MANAGER',
+    INVENTORY_CONSIGNEE_READER_ROLES: 'ORGANIZATION_ADMIN, CONTRACTOR',
   });
 });
 
@@ -130,6 +133,149 @@ describe('the ledger', () => {
 });
 
 describe('the shipments', () => {
+  const incoming = {
+    ...SHIPMENT,
+    id: 'SHP_INCOMING',
+    organizationId: 'ORG_SENDER',
+    consigneeOrganizationId: 'ORG_OWNER',
+  };
+  const foreign = { ...SHIPMENT, organizationId: 'ORG_SENDER' };
+  const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+  const trackingBody = {
+    shipmentId: SHIPMENT_ID,
+    originWarehouseId: WAREHOUSE_ID,
+    consigneeOrganizationId: SHIPMENT.consigneeOrganizationId,
+    status: 'CREATED',
+    events: [],
+  };
+
+  it('rejects a whole mixed page including its cursor and hides a foreign detail', async () => {
+    const page = answering({ items: [incoming, foreign], nextCursor: 'private', hasMore: true });
+    expect(await withFetch(page.impl, () => fetchShipments(SESSION))).toEqual(malformed);
+    expect(
+      await withFetch(answering(foreign).impl, () => fetchShipment(SESSION, SHIPMENT_ID)),
+    ).toEqual(malformed);
+  });
+
+  it('permits both authorized sides together but enforces the requested list side', async () => {
+    const { impl } = answering({ items: [SHIPMENT, incoming] });
+    expect(await withFetch(impl, () => fetchShipments(SESSION))).toMatchObject({
+      kind: 'OK',
+      data: { items: [{ id: SHIPMENT_ID }, { id: incoming.id }] },
+    });
+    for (const side of ['origin', 'consignee'] as const) {
+      expect(await withFetch(impl, () => fetchShipments(SESSION, { side }))).toEqual(malformed);
+    }
+  });
+
+  it.each([
+    ['OPERATOR', SHIPMENT, incoming],
+    ['FLEET_MANAGER', SHIPMENT, incoming],
+    ['CONTRACTOR', incoming, SHIPMENT],
+  ] as const)(
+    'limits %s to its configured side on lists and detail',
+    async (role, allowed, denied) => {
+      const session = { ...SESSION, accessToken: actingAccessToken('ORG_OWNER', [role]) };
+      for (const [row, kind] of [
+        [allowed, 'OK'],
+        [denied, 'MALFORMED'],
+      ] as const) {
+        const page = answering({ items: [row] });
+        expect(await withFetch(page.impl, () => fetchShipments(session))).toMatchObject({ kind });
+        expect(
+          await withFetch(answering(row).impl, () => fetchShipment(session, row.id)),
+        ).toMatchObject({ kind });
+      }
+    },
+  );
+
+  it.each(['AUDITOR', 'SYSTEM_ADMIN'])(
+    'refuses %s even alongside an administrator grant',
+    async (role) => {
+      const session = {
+        ...SESSION,
+        accessToken: actingAccessToken('ORG_OWNER', ['ORGANIZATION_ADMIN', role]),
+      };
+      expect(
+        await withFetch(answering({ items: [incoming] }).impl, () => fetchShipments(session)),
+      ).toEqual(malformed);
+      expect(
+        await withFetch(answering(SHIPMENT).impl, () => fetchShipment(session, SHIPMENT_ID)),
+      ).toEqual(malformed);
+    },
+  );
+
+  it('recomputes authority for the pinned tenant even when the token still names the origin', async () => {
+    const owner = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG_OWNER', [], {
+        org_ids: ['ORG_OWNER', 'ORG_CONSIGNEE', 'ORG_OTHER'],
+        org_roles: [
+          'ORG_OWNER:ORGANIZATION_ADMIN',
+          'ORG_CONSIGNEE:OPERATOR',
+          'ORG_OTHER:ORGANIZATION_ADMIN',
+        ],
+      }),
+    };
+    const detail = answering(SHIPMENT);
+    expect(await withFetch(detail.impl, () => fetchShipment(owner, SHIPMENT_ID))).toMatchObject({
+      kind: 'OK',
+    });
+    for (const organizationId of ['ORG_CONSIGNEE', 'ORG_OTHER']) {
+      const switched = { ...owner, organizationId };
+      expect(await withFetch(detail.impl, () => fetchShipment(switched, SHIPMENT_ID))).toEqual(
+        malformed,
+      );
+      const tracking = answering(trackingBody);
+      expect(
+        await withFetch(tracking.impl, () =>
+          fetchShipmentTracking(switched, SHIPMENT_ID, SHIPMENT),
+        ),
+      ).toEqual({ kind: 'NOT_FOUND' });
+      expect(tracking.urls).toEqual([]);
+    }
+  });
+
+  it('refuses another authorized shipment for the requested id before tracking', async () => {
+    const detail = answering(SHIPMENT);
+    expect(await withFetch(detail.impl, () => fetchShipment(SESSION, incoming.id))).toEqual(
+      malformed,
+    );
+    const tracking = answering(trackingBody);
+    expect(
+      await withFetch(tracking.impl, () => fetchShipmentTracking(SESSION, incoming.id, SHIPMENT)),
+    ).toEqual({ kind: 'NOT_FOUND' });
+    expect(tracking.urls).toEqual([]);
+  });
+
+  it.each(['shipmentId', 'originWarehouseId', 'consigneeOrganizationId'])(
+    'rejects tracking with a mismatched %s',
+    async (field) => {
+      const tracking = answering({ ...trackingBody, [field]: 'OTHER' });
+      expect(
+        await withFetch(tracking.impl, () => fetchShipmentTracking(SESSION, SHIPMENT_ID, SHIPMENT)),
+      ).toEqual(malformed);
+    },
+  );
+
+  it('verifies detail first when tracking is requested directly', async () => {
+    const denied = answering(foreign);
+    expect(await withFetch(denied.impl, () => fetchShipmentTracking(SESSION, SHIPMENT_ID))).toEqual(
+      malformed,
+    );
+    expect(denied.urls).toEqual([`http://gateway.test:3000/v1/shipments/${SHIPMENT_ID}`]);
+
+    const detail = answering(SHIPMENT);
+    const tracking = answering(trackingBody);
+    const gateway: typeof fetch = (url, options) =>
+      String(url).endsWith('/tracking') ? tracking.impl(url, options) : detail.impl(url, options);
+    expect(
+      await withFetch(gateway, () => fetchShipmentTracking(SESSION, SHIPMENT_ID)),
+    ).toMatchObject({ kind: 'OK', data: { shipmentId: SHIPMENT_ID } });
+    expect(detail.urls).toHaveLength(1);
+    expect(tracking.urls).toHaveLength(1);
+  });
+
   it('lists with the side the caller asks for, keeps the owner and the version', async () => {
     const { impl, urls } = answering({ items: [SHIPMENT], nextCursor: null, hasMore: false });
     const result = await withFetch(impl, () =>
@@ -175,7 +321,11 @@ describe('the shipments', () => {
         },
       ],
     });
-    const read = await withFetch(tracking.impl, () => fetchShipmentTracking(SESSION, SHIPMENT_ID));
+    const read = await withFetch(tracking.impl, () =>
+      fetchShipmentTracking(SESSION, SHIPMENT_ID, SHIPMENT),
+    );
+    if (read.kind === 'OK')
+      expect(Object.keys(read.data).sort()).toEqual(['events', 'shipmentId', 'status']);
     expect(read).toMatchObject({
       kind: 'OK',
       data: { events: [{ type: 'CREATED' }, { type: 'DISPATCHED' }] },
@@ -202,7 +352,7 @@ describe('the shipments', () => {
     ).toEqual({ kind: 'FORBIDDEN' });
     expect(
       await withFetch(answering({ code: 'SERVICE_UNAVAILABLE', message: 'x' }, 503).impl, () =>
-        fetchShipmentTracking(SESSION, SHIPMENT_ID),
+        fetchShipmentTracking(SESSION, SHIPMENT_ID, SHIPMENT),
       ),
     ).toMatchObject({ kind: 'UNAVAILABLE', status: 503 });
   });

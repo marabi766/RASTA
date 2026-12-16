@@ -4,7 +4,7 @@ import { SYSTEM_MOVEMENT_ACTOR } from '@/lib/inventory-commands';
 import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { sessionAuthority, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
@@ -217,30 +217,102 @@ export function fetchMovements(
   return read(session, `/v1/stock/movements?${search.toString()}`, movementPageSchema);
 }
 
+type ShipmentSide = 'origin' | 'consignee';
+
+// Mirror InventoryAccess.assertShipmentReader (ADR-056). The consignee grant
+// is independent of warehouse access. Mirror the service setting on the web
+// server too when overriding its default.
+const DEFAULT_CONSIGNEE_READER = 'ORGANIZATION_ADMIN';
+const REFUSED_SHIPMENT_ROLES = ['AUDITOR', 'SYSTEM_ADMIN'];
+
+function shipmentReader(
+  session: WebSession,
+  side?: ShipmentSide,
+): (shipment: ShipmentSummary) => boolean {
+  const authority = sessionAuthority(session);
+  if (!authority?.organizationId) return () => false;
+  const { organizationId, roles } = authority;
+  if (REFUSED_SHIPMENT_ROLES.some((role) => roles.includes(role))) return () => false;
+
+  const env = webServerEnv();
+  const consigneeRoles = (process.env.INVENTORY_CONSIGNEE_READER_ROLES ?? DEFAULT_CONSIGNEE_READER)
+    .split(',')
+    .map((role) => role.trim())
+    .filter(Boolean);
+  const asOrigin =
+    side !== 'consignee' &&
+    roles.some(
+      (role) =>
+        env.WEB_INVENTORY_ROLES.includes(role) || env.WEB_INVENTORY_READER_ROLES.includes(role),
+    );
+  const asConsignee = side !== 'origin' && roles.some((role) => consigneeRoles.includes(role));
+  return (shipment) =>
+    (asOrigin && shipment.organizationId === organizationId) ||
+    (asConsignee && shipment.consigneeOrganizationId === organizationId);
+}
+
+export function matchesShipmentRequest(
+  session: WebSession,
+  shipmentId: string,
+  shipment: ShipmentSummary,
+): boolean {
+  return shipment.id === shipmentId && shipmentReader(session)(shipment);
+}
+
 /**
  * The shipments the viewer's roles open, newest first: those leaving the
  * organization's warehouses (`origin`) and those sent to it (`consignee`).
  */
 export function fetchShipments(
   session: WebSession,
-  query: { readonly side?: 'origin' | 'consignee'; readonly cursor?: string } = {},
+  query: { readonly side?: ShipmentSide; readonly cursor?: string } = {},
 ): Promise<ReadResult<ShipmentPage>> {
   const search = new URLSearchParams({ limit: String(SHIPMENTS_PER_PAGE) });
   if (query.side) search.set('side', query.side);
   if (query.cursor) search.set('cursor', query.cursor);
-  return read(session, `/v1/shipments?${search.toString()}`, shipmentPageSchema);
+  const visible = shipmentReader(session, query.side);
+  return read(
+    session,
+    `/v1/shipments?${search.toString()}`,
+    shipmentPageSchema.refine(({ items }) => items.every(visible)),
+  );
 }
 
 export function fetchShipment(
   session: WebSession,
   shipmentId: string,
 ): Promise<ReadResult<ShipmentSummary>> {
-  return read(session, `/v1/shipments/${encodeURIComponent(shipmentId)}`, shipmentSchema);
+  return read(
+    session,
+    `/v1/shipments/${encodeURIComponent(shipmentId)}`,
+    shipmentSchema.refine((shipment) => matchesShipmentRequest(session, shipmentId, shipment)),
+  );
 }
 
-export function fetchShipmentTracking(
+export async function fetchShipmentTracking(
   session: WebSession,
   shipmentId: string,
+  shipment?: ShipmentSummary,
 ): Promise<ReadResult<ShipmentTracking>> {
-  return read(session, `/v1/shipments/${encodeURIComponent(shipmentId)}/tracking`, trackingSchema);
+  // A standalone tracking read needs the same proof as the detail page.
+  if (!shipment) {
+    const detail = await fetchShipment(session, shipmentId);
+    if (detail.kind !== 'OK') return detail;
+    shipment = detail.data;
+  } else if (!matchesShipmentRequest(session, shipmentId, shipment)) {
+    return { kind: 'NOT_FOUND' };
+  }
+  // Tracking omits the origin organization. Bind its immutable endpoints to
+  // the authorized detail, then discard them. Status may legitimately advance.
+  return read(
+    session,
+    `/v1/shipments/${encodeURIComponent(shipmentId)}/tracking`,
+    trackingSchema
+      .extend({
+        shipmentId: z.literal(shipmentId),
+        originWarehouseId: z.literal(shipment.originWarehouseId),
+        consigneeOrganizationId: z.literal(shipment.consigneeOrganizationId),
+      })
+      .transform(({ shipmentId, status, events }) => ({ shipmentId, status, events })),
+  );
 }

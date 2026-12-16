@@ -335,6 +335,8 @@ describe('/inventory/shipments/[id]', () => {
   it('draws the consignee no move, and says which side it is on', async () => {
     mockSession.current = signedInWith(['ORGANIZATION_ADMIN'], 'ORG-DEH-0002');
     const props = await shipment();
+    expect(mockFetched).toEqual(['fetchShipment', 'fetchShipmentTracking']);
+    expect(mockArgs.fetchShipmentTracking).toEqual([mockSession.current, SHIPMENT_ID, SHIPMENT]);
     expect(props.offered).toEqual([]);
     expect(props.consigneeOnly).toBe(true);
     expect(props.canOperate).toBe(true);
@@ -351,12 +353,33 @@ describe('/inventory/shipments/[id]', () => {
     expect(props.consigneeOnly).toBe(false);
   });
 
-  it('offers nothing while the shipment is not shown (404, degraded), and still passes the tracking on', async () => {
-    mockAnswers.fetchShipment = { kind: 'NOT_FOUND' };
-    expect((await shipment()).offered).toEqual([]);
-    mockAnswers.fetchShipment = { kind: 'UNAVAILABLE', status: 503, correlationId: 'c' };
-    expect((await shipment()).offered).toEqual([]);
+  it.each([
+    { kind: 'NOT_FOUND' },
+    { kind: 'FORBIDDEN' },
+    { kind: 'MALFORMED', correlationId: 'c' },
+    { kind: 'UNAVAILABLE', status: 503, correlationId: 'c' },
+  ])('skips tracking and commands on $kind detail', async (failure) => {
+    mockAnswers.fetchShipment = failure;
+    const props = await shipment();
+    expect(mockFetched).toEqual(['fetchShipment']);
+    expect(props.tracking).toEqual(failure);
+    expect(props.offered).toEqual([]);
   });
+
+  it.each([
+    ['another id', { ...SHIPMENT, id: 'SHP_OTHER' }],
+    ['another tenant', { ...SHIPMENT, organizationId: 'ORG_OTHER' }],
+  ])(
+    'withholds detail, tracking and stamps for %s even on a successful read',
+    async (_label, row) => {
+      mockAnswers.fetchShipment = ok(row);
+      const props = await shipment();
+      expect(mockFetched).toEqual(['fetchShipment']);
+      expect(props.shipment).toEqual({ kind: 'NOT_FOUND' });
+      expect(props.tracking).toEqual({ kind: 'NOT_FOUND' });
+      expect(props.offered).toEqual([]);
+    },
+  );
 
   it('shows a confirmation only when this session earned it for this shipment', async () => {
     const session = mockSession.current as Parameters<typeof mintFlash>[0];
