@@ -183,6 +183,8 @@ it.each([
   ['parts', '/v1/assets/A1/insurance-policies', '/v1/assets/A1/insurance-policies'],
   ['parts', '/v1/assets/A1/insurance-claims', '/v1/assets/A1/insurance-claims'],
   ['parts', '/v1/aggregations', '/v1/demand-requests'],
+  ['parts', '/v1/demand-requests/D1', '/v1/demand-requests/D1/withdraw'],
+  ['parts', '/v1/aggregations/A1', '/v1/aggregations/A1/cancel'],
 ] as const)(
   'denies server reads and keyed writes under %s (%s, %s)',
   async (enabled, read, path) => {
@@ -207,6 +209,82 @@ it.each([
     await expect(send()).resolves.toMatchObject({ kind: 'FORBIDDEN' });
     await expect(send()).resolves.toMatchObject({ kind: 'FORBIDDEN' });
     expect(fetchImpl).not.toHaveBeenCalled();
+  },
+);
+
+it.each([false, true])(
+  'pins direct reads and withdrawal retries to the selected buyer with RFQ enabled=%s',
+  async (rfq) => {
+    jest.replaceProperty(process, 'env', {
+      ...process.env,
+      WEB_PROCUREMENT_DEMAND_ROLES: 'FLEET_MANAGER',
+      WEB_PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP',
+    });
+    if (rfq) restart('procurement', 'rfq');
+    else restart('procurement');
+    const { discoveryCapabilities } = await import('./server/discovery-capabilities');
+    const { sessionAuthority, tenantCredential } = await import('./server/session-organization');
+    const { callGateway } = await import('./server/gateway');
+    const { writeThroughGateway } = await import('./server/write');
+    const buyer = {
+      ...session,
+      accessToken: actingAccessToken('ORG-A', ['WORKSHOP'], {
+        org_ids: ['ORG-A', 'ORG-B'],
+        org_roles: ['ORG-A:WORKSHOP', 'ORG-B:FLEET_MANAGER'],
+      }),
+      organizationId: 'ORG-B',
+    };
+    const supplier = { ...buyer, organizationId: 'ORG-A' };
+    expect(discoveryCapabilities(sessionAuthority(supplier))).toEqual({
+      canReadDemands: false,
+      canReadBuyerRfqs: false,
+      canReadSupplierInvitations: rfq,
+    });
+    expect(discoveryCapabilities(sessionAuthority(buyer))).toEqual({
+      canReadDemands: true,
+      canReadBuyerRfqs: rfq,
+      canReadSupplierInvitations: false,
+    });
+
+    // The deployment allows dispatch. A refusal by the owner must still propagate.
+    const fetchImpl = jest.fn<Promise<Response>, Parameters<typeof fetch>>(async () =>
+      Response.json({ code: 'FORBIDDEN', message: 'Denied' }, { status: 403 }),
+    );
+    const demand = '/v1/demand-requests/D1';
+    const reads = [demand, '/v1/aggregations/A1'];
+    if (rfq) reads.push('/v1/rfqs/R1');
+    for (const path of reads) {
+      await expect(
+        callGateway({ baseUrl, path, credential: tenantCredential(buyer), fetchImpl }),
+      ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+    }
+    const submissionId = mintSubmissionId(buyer);
+    const withdraw = () =>
+      writeThroughGateway(buyer, {
+        path: demand + '/withdraw',
+        body: { expectedVersion: 1, reason: 'درخواست آزمایشی' },
+        submissionId,
+        schema: z.object({}),
+        mapping: { paths: {} },
+        fetchImpl,
+      });
+    await expect(withdraw()).resolves.toMatchObject({ kind: 'FORBIDDEN' });
+    await expect(withdraw()).resolves.toMatchObject({ kind: 'FORBIDDEN' });
+    expect(
+      fetchImpl.mock.calls.map(([url, init]) => {
+        const headers = new Headers(init?.headers);
+        return [
+          String(url),
+          init?.method,
+          headers.get('x-organization-id'),
+          headers.get('idempotency-key'),
+        ];
+      }),
+    ).toEqual([
+      ...reads.map((path) => [baseUrl + path, 'GET', 'ORG-B', null]),
+      [baseUrl + demand + '/withdraw', 'POST', 'ORG-B', submissionId],
+      [baseUrl + demand + '/withdraw', 'POST', 'ORG-B', submissionId],
+    ]);
   },
 );
 
