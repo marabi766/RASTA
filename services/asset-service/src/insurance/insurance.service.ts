@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
-import { RastaError, getContext, runUnscoped } from '@rasta/nest-common';
+import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
+import { INSURANCE_QUOTE_ROLES, type FixtureInsuranceComparison } from './insurance-quotes';
+import { RastaError, assertRolesAdmitted, getContext, runUnscoped } from '@rasta/nest-common';
 import { AssetRepository, isUniqueViolation } from '../asset/asset.repository';
 import { AssetService } from '../asset/asset.service';
 import type { ClaimFence } from '../asset/idempotency';
@@ -45,11 +47,28 @@ export class InsuranceService {
     private readonly repository: AssetRepository,
     private readonly assets: AssetService,
     private readonly expiryWarningDays: number,
+    private readonly quotes?: FixtureInsuranceComparison,
   ) {}
 
   // =========================================================================
   // Policies
   // =========================================================================
+
+  async compareQuotes(assetId: string): Promise<InsuranceComparison> {
+    const { authType, userId, organizationId, roles } = getContext();
+    if (!this.quotes || authType !== 'USER' || !userId || !organizationId) {
+      throw RastaError.forbidden('Insurance comparison unavailable');
+    }
+    assertRolesAdmitted(roles, { required: INSURANCE_QUOTE_ROLES });
+    const asset = await this.repository.client.asset.findFirst({
+      where: { id: assetId, organizationId, deletedAt: null },
+      select: { organizationId: true, status: true },
+    });
+    if (!asset || asset.organizationId !== organizationId || asset.status === 'DECOMMISSIONED') {
+      throw RastaError.notFound('Asset', assetId);
+    }
+    return this.quotes.compare(new Date());
+  }
 
   async listPolicies(assetId: string): Promise<InsurancePolicyView[]> {
     await this.assertAssetExists(assetId);

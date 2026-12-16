@@ -58,6 +58,7 @@ import { AssetController } from './asset/asset.controller';
 import { AssetInternalController, TransferRecordService } from './asset/transfer-record';
 import { AssetSnapshotService } from './asset/asset-snapshot';
 import { InsurancePolicyStandingService } from './insurance/policy-standing';
+import { FixtureInsuranceComparison } from './insurance/insurance-quotes';
 import { InsuranceService } from './insurance/insurance.service';
 import { InsuranceExpirySweepScheduler } from './insurance/expiry-sweep.scheduler';
 import { ClaimService } from './insurance/claim.service';
@@ -196,7 +197,12 @@ const CONSUMED_TOPICS = [
       provide: InsuranceService,
       inject: [AssetRepository, AssetService, ENV],
       useFactory: (repository: AssetRepository, assets: AssetService, env: AssetEnv) =>
-        new InsuranceService(repository, assets, env.EXPIRY_WARNING_DAYS),
+        new InsuranceService(
+          repository,
+          assets,
+          env.EXPIRY_WARNING_DAYS,
+          FixtureInsuranceComparison.forProfile(env.RASTA_PROVINCE_PROFILE),
+        ),
     },
 
     {

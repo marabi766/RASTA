@@ -1,6 +1,12 @@
-import { Controller, Get, Headers, HttpCode, Param, Patch, Post } from '@nestjs/common';
-import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Roles } from '@rasta/nest-common';
+import { Controller, Get, Header, Headers, HttpCode, Param, Patch, Post } from '@nestjs/common';
+import { ApiHeader, ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { INSURANCE_QUOTE_ROLES } from '../insurance/insurance-quotes';
+import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
+import {
+  insuranceComparisonSchema,
+  type InsuranceComparison,
+} from '@rasta/contracts/dist/common/insurance-quotes';
+import { Roles, toJsonSchema, zodPipe } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetService } from './asset.service';
 import { IdempotencyStore, requiredIdempotencyKey } from './idempotency';
@@ -8,6 +14,7 @@ import { InsuranceService } from '../insurance/insurance.service';
 import { ClaimService } from '../insurance/claim.service';
 import {
   activateAssetSchema,
+  assetIdSchema,
   attachClaimDocumentSchema,
   attachDocumentSchema,
   changeStatusSchema,
@@ -142,6 +149,17 @@ export class AssetController {
   @ApiOperation({ summary: 'Full history, newest first' })
   timeline(@Param('id') id: string, @ValidatedQuery(timelineQuerySchema) query: TimelineQuery) {
     return this.assets.timeline(id, query);
+  }
+
+  @Get(':id/insurance-quotes')
+  @Roles(...INSURANCE_QUOTE_ROLES)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Compare sample third-party premiums and deductibles in IRR (fixtures only)',
+  })
+  @ApiOkResponse({ schema: toJsonSchema(insuranceComparisonSchema) as SchemaObject })
+  insuranceQuotes(@Param('id', zodPipe(assetIdSchema)) id: string): Promise<InsuranceComparison> {
+    return this.insurance.compareQuotes(id);
   }
 
   @Get(':id/insurance-policies')
