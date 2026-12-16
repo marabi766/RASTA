@@ -17,11 +17,14 @@ import { CatalogueService } from './catalogue.service';
 import {
   createOfferSchema,
   createProductSchema,
+  listOwnOffersQuerySchema,
   searchProductsQuerySchema,
   updateOfferSchema,
   type CreateOfferDto,
   type CreateProductDto,
+  type ListOwnOffersQuery,
   type OfferView,
+  type OwnOffersPage,
   type ProductView,
   type SearchProductsQuery,
   type UpdateOfferPriceDto,
@@ -135,10 +138,14 @@ export class OfferController {
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'SUPPLIER', 'ORGANIZATION_ADMIN')
   @ApiOperation({
     summary: 'List the caller’s own offers',
-    description: 'Every state, including drafts. Scoped to the calling organization.',
+    description:
+      'All states including drafts, descending by ID within the calling organization. ' +
+      'Pass nextCursor as cursor to continue. A null nextCursor ends the list.',
   })
-  async listOwn() {
-    return { items: await this.catalogue.listOwnOffers() };
+  async listOwn(
+    @Query(zodPipe(listOwnOffersQuerySchema)) query: ListOwnOffersQuery,
+  ): Promise<OwnOffersPage> {
+    return this.catalogue.listOwnOffers(query);
   }
 
   @Post()

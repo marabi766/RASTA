@@ -24,6 +24,8 @@ import {
 import {
   createOfferSchema,
   createProductSchema,
+  listOwnOffersQuerySchema,
+  ownOffersPageSchema,
   searchProductsQuerySchema,
   updateOfferSchema,
 } from '../offer/dto';
@@ -69,9 +71,14 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
   'POST /v1/returns/{id}/cancellation': toJsonSchema(cancelReturnSchema),
 };
 
+const SUCCESS_SCHEMAS: Record<string, JsonSchema> = {
+  'GET /v1/offers': toJsonSchema(ownOffersPageSchema),
+};
+
 /** Query schemas, so filtering and pagination are described, not implied. */
 const QUERY_SCHEMAS: Record<string, JsonSchema> = {
   'GET /v1/orders': toJsonSchema(listOrdersQuerySchema),
+  'GET /v1/offers': toJsonSchema(listOwnOffersQuerySchema),
   'GET /v1/products': toJsonSchema(searchProductsQuerySchema),
   'GET /v1/products/{id}/offers': toJsonSchema(searchProductsQuerySchema),
   'GET /v1/returns': toJsonSchema(listReturnsQuerySchema),
@@ -141,7 +148,7 @@ const ERRORS: Record<string, readonly number[]> = {
   'GET /v1/products': COMMON,
   'GET /v1/products/{id}/offers': READ_ONE,
   'POST /v1/products': WRITE,
-  'GET /v1/offers': COMMON,
+  'GET /v1/offers': [...COMMON, 400],
   'POST /v1/offers': WRITE,
   'PATCH /v1/offers/{id}': WRITE,
   // A malformed filter is refused with 400 before anything is read.
@@ -298,7 +305,7 @@ export function enrichOpenApiDocument(
             : successStatus(method);
       operation.responses[success] = {
         description: 'Success',
-        content: { 'application/json': { schema: {} } },
+        content: { 'application/json': { schema: SUCCESS_SCHEMAS[key] ?? {} } },
       };
 
       for (const status of ERRORS[key] ?? []) {

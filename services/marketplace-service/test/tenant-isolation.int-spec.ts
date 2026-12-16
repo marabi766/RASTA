@@ -216,9 +216,13 @@ describe('tenant isolation (real database)', () => {
 
     it('shows a supplier only its own offers', async () => {
       await publishOffer(wiring, org.supplier);
-      await publishOffer(wiring, org.other);
+      const { offerId } = await publishOffer(wiring, org.other);
 
-      const own = await asSupplier(() => wiring.catalogue.listOwnOffers());
+      const { items: own } = await asSupplier(() => wiring.catalogue.listOwnOffers({ limit: 100 }));
+      expect(own.length).toBeGreaterThan(0);
+      await expect(
+        asSupplier(() => wiring.catalogue.listOwnOffers({ limit: 1, cursor: offerId })),
+      ).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
       expect(own.every((offer) => offer.supplierOrganizationId === org.supplier)).toBe(true);
     });
 

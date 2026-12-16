@@ -1,0 +1,125 @@
+import { runWithContext, type RequestContext } from '@rasta/nest-common';
+import type { EventPublisher } from '../events/publisher';
+import type { PrismaService } from '../prisma/prisma.service';
+import { CatalogueService } from './catalogue.service';
+import { listOwnOffersQuerySchema, ownOffersPageSchema, type OwnOffersPage } from './dto';
+
+function offer(n: number, organizationId = 'ORG_A') {
+  return {
+    organizationId,
+    id: 'OFR_' + String(n).padStart(4, '0'),
+    productId: 'PRD_1',
+    unitPriceMinor: 9007199254740993n,
+    currency: 'IRR',
+    availableQuantity: 3,
+    leadTimeDays: 2,
+    minimumQuantity: 1,
+    version: 1,
+    status: 'DRAFT',
+  };
+}
+
+function fixture(count: number) {
+  const rows = Array.from({ length: count }, (_, i) => offer(i + 1));
+  rows.push(offer(102, 'ORG_B'));
+  const findMany = jest.fn(
+    ({
+      where,
+      orderBy,
+      take,
+    }: {
+      where: { organizationId: string; id?: { lte: string } };
+      orderBy: { id: string };
+      take: number;
+    }) => {
+      expect(orderBy).toEqual({ id: 'desc' });
+      return rows
+        .filter(
+          (r) => r.organizationId === where.organizationId && (!where.id || r.id <= where.id.lte),
+        )
+        .sort((a, b) => b.id.localeCompare(a.id))
+        .slice(0, take);
+    },
+  );
+  const service = new CatalogueService(
+    { client: { offer: { findMany } } } as unknown as PrismaService,
+    {} as EventPublisher,
+  );
+  function list(
+    query: unknown,
+    organizationId = 'ORG_A',
+    roles = ['SUPPLIER'],
+  ): Promise<OwnOffersPage> {
+    return runWithContext(
+      {
+        correlationId: 'COR_1',
+        requestId: 'REQ_1',
+        organizationId,
+        userId: 'USR_SELLER',
+        roles,
+        organizationIds: ['ORG_A', 'ORG_B'],
+        authType: 'USER',
+        startedAt: 0,
+      } as RequestContext,
+      () => service.listOwnOffers(listOwnOffersQuerySchema.parse(query)),
+    );
+  }
+  return { rows, findMany, list };
+}
+
+describe('supplier offer pages', () => {
+  it('reaches offer 101 exactly once despite a newer insert between reads', async () => {
+    const { rows, list, findMany } = fixture(101);
+    const first = ownOffersPageSchema.parse(await list({}));
+    expect(first.items).toHaveLength(100);
+    expect(first.nextCursor).toBe(offer(2).id);
+    expect(first.items[0]?.unitPriceMinor).toBe('9007199254740993');
+    rows.push(offer(103));
+    const last = await list({ cursor: first.nextCursor });
+    expect(last.nextCursor).toBeNull();
+    expect([...first.items, ...last.items].map((row) => row.id)).toEqual(
+      Array.from({ length: 101 }, (_, i) => offer(101 - i).id),
+    );
+    expect(findMany.mock.calls.map(([args]) => args.take)).toEqual([101, 102]);
+  });
+
+  it('ends a full final page without an empty continuation', async () => {
+    const { list } = fixture(4);
+    const first = await list({ limit: '2' });
+    expect(first.nextCursor).toBe(offer(3).id);
+    const last = await list({ limit: '2', cursor: first.nextCursor });
+    expect(last.items.map((row) => row.id)).toEqual([offer(2).id, offer(1).id]);
+    expect(last.nextCursor).toBeNull();
+  });
+
+  it('rejects missing and foreign anchors identically after switching organizations', async () => {
+    const { list } = fixture(3);
+    const b = await list({}, 'ORG_B');
+    expect(b.items.map((row) => row.id)).toEqual([offer(102).id]);
+    for (const cursor of [b.items[0]?.id, offer(999).id]) {
+      await expect(list({ cursor })).rejects.toMatchObject({
+        code: 'VALIDATION_FAILED',
+        status: 400,
+        message: 'Invalid offer cursor',
+      });
+    }
+  });
+
+  it('vetoes auditors before listing', async () => {
+    const { list, findMany } = fixture(1);
+    await expect(list({}, 'ORG_A', ['SUPPLIER', 'AUDITOR'])).rejects.toMatchObject({ status: 403 });
+    expect(findMany).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { limit: '0' },
+    { limit: '101' },
+    { limit: '1.2' },
+    { cursor: ['a', 'b'] },
+    { cursor: 'a/b' },
+    { cursor: 'x'.repeat(65) },
+    { organizationId: 'ORG_B' },
+  ])('refuses invalid pagination or a tenant override (case %#)', (query) => {
+    expect(listOwnOffersQuerySchema.safeParse(query).success).toBe(false);
+  });
+});

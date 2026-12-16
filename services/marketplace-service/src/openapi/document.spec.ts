@@ -29,6 +29,30 @@ describe('enrichOpenApiDocument', () => {
   /** The default the environment schema carries, unless a test names another. */
   const OPTIONS = { idempotencyTtlHours: 24 };
 
+  it('documents the seller cursor, bounded limit and nullable continuation', () => {
+    const document = emptyDocument();
+    document.paths = { '/v1/offers': { get: { responses: {} } } };
+    const operation = enrichOpenApiDocument(document, OPTIONS).paths['/v1/offers']?.get;
+    expect(operation?.parameters).toMatchObject([
+      { name: 'cursor', required: false, schema: { type: 'string' } },
+      { name: 'limit', required: false, schema: { type: 'integer', minimum: 1, maximum: 100 } },
+    ]);
+    expect(operation?.responses['400']).toBeDefined();
+    expect(operation?.responses['200']).toMatchObject({
+      content: {
+        'application/json': {
+          schema: {
+            required: expect.arrayContaining(['items', 'nextCursor']),
+            properties: {
+              items: { type: 'array' },
+              nextCursor: { type: 'string', nullable: true },
+            },
+          },
+        },
+      },
+    });
+  });
+
   it('publishes the one error shape every service returns, even for an empty document', () => {
     // Referenced rather than inlined per response, so a client generates a
     // single error type instead of one per endpoint.

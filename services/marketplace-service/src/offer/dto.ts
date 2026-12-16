@@ -61,6 +61,19 @@ export const updateOfferSchema = z
 
 export type UpdateOfferPriceDto = z.infer<typeof updateOfferSchema>;
 
+const MAX_OWN_OFFERS = 100;
+const offerId = z
+  .string()
+  .max(64)
+  .regex(/^[A-Za-z0-9_-]+$/);
+export const listOwnOffersQuerySchema = z
+  .object({
+    cursor: offerId.optional(),
+    limit: numberInput(z.number().int().min(1).max(MAX_OWN_OFFERS)).prefault(MAX_OWN_OFFERS),
+  })
+  .strict();
+export type ListOwnOffersQuery = z.infer<typeof listOwnOffersQuerySchema>;
+
 export const searchProductsQuerySchema = z
   .object({
     /** Free text, matched against the trigram index (ADR-042). */
@@ -77,17 +90,17 @@ export type SearchProductsQuery = z.infer<typeof searchProductsQuerySchema>;
 // Views
 // ---------------------------------------------------------------------------
 
-export interface OfferView {
-  id: string;
-  productId: string;
-  supplierOrganizationId: string;
-  unitPriceMinor: string;
-  currency: string;
-  availableQuantity: number;
-  leadTimeDays: number;
-  minimumQuantity: number;
-  status: string;
-  version: number;
+const offerViewSchema = z.object({
+  id: offerId,
+  productId: z.string(),
+  supplierOrganizationId: z.string(),
+  unitPriceMinor: amountMinorSchema,
+  currency: z.string(),
+  availableQuantity: z.number().int(),
+  leadTimeDays: z.number().int(),
+  minimumQuantity: z.number().int(),
+  status: z.string(),
+  version: z.number().int(),
   /**
    * Whether the supplier's qualification could be established (ADR-041).
    *
@@ -96,8 +109,15 @@ export interface OfferView {
    * rendering "unverified" on that basis would be reporting something nobody
    * checked.
    */
-  supplierQualification: 'UNAVAILABLE';
-}
+  supplierQualification: z.literal('UNAVAILABLE'),
+});
+export type OfferView = z.infer<typeof offerViewSchema>;
+
+export const ownOffersPageSchema = z.object({
+  items: z.array(offerViewSchema).max(MAX_OWN_OFFERS),
+  nextCursor: offerId.nullable(),
+});
+export type OwnOffersPage = z.infer<typeof ownOffersPageSchema>;
 
 export interface ProductView {
   id: string;

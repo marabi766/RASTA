@@ -364,6 +364,18 @@ describe('catalogue API', () => {
       ).toBe(true);
     });
 
+    it('rejects another supplier’s cursor and out-of-range limits', async () => {
+      const product = await createProduct();
+      const foreign = await publish(product.body.id, otherSupplierOrg);
+      for (const query of [{ cursor: foreign.body.id }, { limit: '101' }]) {
+        await request(http)
+          .get('/v1/offers')
+          .query(query)
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`)
+          .expect(400);
+      }
+    });
+
     it('refuses a buyer role with 403', async () => {
       await request(http)
         .get('/v1/offers')

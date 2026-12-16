@@ -1061,7 +1061,7 @@ GET    /v1/maintenance-schedules/due     سررسیدهای پیش رو
 GET    /v1/products                          جست‌وجو (q, category, sort)
 GET    /v1/products/{id}/offers              پیشنهادهای تأمین‌کنندگان
 POST   /v1/products                      [K] تعریف کالا
-GET    /v1/offers                            عرضه‌های خودِ تأمین‌کننده
+GET    /v1/offers                            عرضه‌های خودِ تأمین‌کننده (cursor, limit)
 POST   /v1/offers                        [K] انتشار عرضه
 PATCH  /v1/offers/{id}                   [K] تغییر قیمت/موجودی → نسخه +۱
 POST   /v1/orders                        [K] ثبت سفارش — قیمت از سرور
@@ -1075,6 +1075,11 @@ POST   /v1/orders/{id}/disputes/resolve  [K] تصمیم اپراتور پلتف�
 POST   /v1/orders/{id}/cancel            [K] لغو → جبران مالی
 POST   /v1/orders/{id}/reviews           [K] ارزیابی — فقط پس از تکمیل
 ```
+
+در `GET /v1/offers` همهٔ وضعیت‌ها از جمله پیش‌نویس، به ترتیب نزولی شناسهٔ عرضه در سازمان فعال برمی‌گردند.
+اندازهٔ صفحه (`limit`) از ۱ تا ۱۰۰ و پیش‌فرض ۱۰۰ است. پاسخ شامل `items` و `nextCursor` است.
+برای ادامه، مقدار `nextCursor` را در `cursor` بفرستید. صفحهٔ بعد از عرضهٔ پس از این شناسه آغاز می‌شود.
+مقدار `null` پایان فهرست است. شناسهٔ نامعتبر، ناشناخته یا متعلق به سازمان دیگر خطای ۴۰۰ می‌دهد.
 
 **پنج نکته که در فهرست بالا پیدا نیست:**
 

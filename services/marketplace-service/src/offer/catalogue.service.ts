@@ -9,7 +9,9 @@ import { productSearchesTotal } from '../observability/metrics';
 import type {
   CreateOfferDto,
   CreateProductDto,
+  ListOwnOffersQuery,
   OfferView,
+  OwnOffersPage,
   ProductView,
   SearchProductsQuery,
   UpdateOfferPriceDto,
@@ -488,10 +490,22 @@ export class CatalogueService {
   }
 
   /** A supplier's own offers, in whatever state. */
-  async listOwnOffers(): Promise<OfferView[]> {
+  async listOwnOffers({ cursor, limit }: ListOwnOffersQuery): Promise<OwnOffersPage> {
     assertNotAuditor();
-    const rows = await this.prisma.client.offer.findMany({ orderBy: { id: 'desc' }, take: 100 });
-    return rows.map(toOfferView);
+    // Read the anchor and one extra row in the same tenant-scoped snapshot.
+    // A missing or foreign ID must never act as a range boundary.
+    const start = cursor ? 1 : 0;
+    const end = start + limit;
+    const rows = await this.prisma.client.offer.findMany({
+      where: { organizationId: getOrganizationId(), ...(cursor && { id: { lte: cursor } }) },
+      orderBy: { id: 'desc' },
+      take: end + 1,
+    });
+    if (cursor && rows[0]?.id !== cursor) {
+      throw new RastaError('VALIDATION_FAILED', 'Invalid offer cursor');
+    }
+    const items = rows.slice(start, end).map(toOfferView);
+    return { items, nextCursor: rows.length > end ? (items.at(-1)?.id ?? null) : null };
   }
 }
 
