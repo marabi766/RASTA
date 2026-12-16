@@ -300,6 +300,13 @@ test('explicit restore coverage neither inherits cluster exclusions nor narrows 
 test('restore coverage requires a nonempty one-to-one mapping without coercion', () => {
   const mismatch = { message: 'Restore target coverage mismatch.' };
   assert.throws(() => matchRestoreTargets([], []), mismatch);
+  for (const targets of [
+    ['rasta_asset'],
+    ['rasta_asset', 'rasta_asset'],
+    ['rasta_asset', 'rasta_foreign'],
+  ]) {
+    assert.throws(() => matchRestoreTargets(['asset', 'audit'], targets), mismatch);
+  }
   assert.throws(
     () => matchRestoreTargets(['asset', 'asset'], ['rasta_asset', 'rasta_audit']),
     mismatch,

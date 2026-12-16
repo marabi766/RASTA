@@ -6,6 +6,7 @@
 // (e.g. "rasta_identity" for identity) to this command with --check-restore-targets.
 // Supply exactly the selected names, never URLs. No dump or restore is performed.
 import { databaseServiceStems, registeredDatabaseSettings } from './database-services.mjs';
+import { matchRestoreTargets } from './restore-targets.mjs';
 
 const CHECK_RESTORE_TARGETS = '--check-restore-targets';
 const MAX_TARGET_BYTES = 64 * 1024;
@@ -74,7 +75,7 @@ async function readRestoreTargets() {
 
 /**
  * @param {string[]} args
- * @returns {Promise<BundlePlan | {restoreTargets: {service: string, database: string}[]} | {error: string}>}
+ * @returns {Promise<BundlePlan | {restoreTargets: ReturnType<typeof matchRestoreTargets>} | {error: string}>}
  */
 async function run(args) {
   if (args.length && (args.length !== 1 || args[0] !== CHECK_RESTORE_TARGETS))
@@ -85,7 +86,6 @@ async function run(args) {
   const plan = await provinceBundlePlan(process.env);
   if ('error' in plan || !args.length) return plan;
 
-  const { matchRestoreTargets } = await import('./backup-restore-drill-lib.mjs');
   try {
     return { restoreTargets: matchRestoreTargets(plan.services, await readRestoreTargets()) };
   } catch {

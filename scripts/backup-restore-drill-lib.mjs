@@ -17,6 +17,8 @@ import {
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
+export { matchRestoreTargets } from './restore-targets.mjs';
+
 // No broad comment/whitespace filtering: only these two generated version lines,
 // at the fixed dump-header position, are removed. SQL comments and bodies retain every byte.
 export const SCHEMA_DUMP_FLAGS = [
@@ -732,28 +734,6 @@ export function checkDatabaseCoverage(actual, expected) {
     )
   )
     throw new Error('Database coverage mismatch');
-}
-
-/**
- * Offline target list for an already validated bundle. Unlike a full cluster
- * inventory, this explicit list must never include infrastructure databases.
- * Only names derived from the plan may appear in the result or diagnostics.
- * @param {readonly string[]} services
- * @param {unknown} targets
- * @returns {{service: string, database: string}[]}
- */
-export function matchRestoreTargets(services, targets) {
-  const mismatch = 'Restore target coverage mismatch.';
-  if (!services.length || !Array.isArray(targets) || targets.length !== services.length)
-    throw new Error(mismatch);
-
-  const remaining = new Set(targets);
-  return services.map((service) => {
-    const database = `rasta_${service.replaceAll('-', '_')}`;
-    // Each owner consumes exactly one distinct target, independent of input order.
-    if (!remaining.delete(database)) throw new Error(mismatch);
-    return { service, database };
-  });
 }
 
 /** Schema files are independent of bootstrap's RASTA_SERVICES; discovery fails closed. */
