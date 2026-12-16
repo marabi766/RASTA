@@ -1,8 +1,11 @@
 /**
  * @jest-environment node
  */
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
+
 import { fetchSettlement, fetchSettlements, SETTLEMENTS_PER_PAGE } from './settlements';
 import type { WebSession } from './session';
+import { UnresolvedSessionOrganization } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
@@ -56,8 +59,9 @@ function withFetch<T>(handler: typeof fetch, run: () => Promise<T>): Promise<T> 
   });
 }
 
-/** Past 2^53: a `number` could not hold it, and would not say so. */
-const HUGE = '90071992547409931234';
+const MAX = MAX_AMOUNT_MINOR.toString();
+const OVERFLOW = (MAX_AMOUNT_MINOR + 1n).toString();
+const MAX_LESS_ONE = (MAX_AMOUNT_MINOR - 1n).toString();
 
 const row = (n: number, overrides: Record<string, unknown> = {}) => ({
   id: `SET_${n}`,
@@ -65,13 +69,80 @@ const row = (n: number, overrides: Record<string, unknown> = {}) => ({
   journalId: 'JRN_1',
   payerOrganizationId: 'ORG_A',
   payeeOrganizationId: 'ORG_B',
-  grossAmountMinor: HUGE,
-  commissionAmountMinor: '100',
-  netAmountMinor: '90071992547409931134',
+  grossAmountMinor: MAX,
+  commissionAmountMinor: '1',
+  netAmountMinor: MAX_LESS_ONE,
   currency: 'IRR',
   settledAt: '2026-09-20T08:00:00.000Z',
   settledBy: 'USR_9',
   ...overrides,
+});
+
+describe('settlement reads', () => {
+  it('refuses an organization outside the token before either gateway call', async () => {
+    const session = { ...SESSION, organizationId: 'ORG_B' };
+    const { impl, urls } = answering({});
+    await withFetch(impl, async () => {
+      await expect(fetchSettlement(session, 'SET_1')).rejects.toThrow(
+        UnresolvedSessionOrganization,
+      );
+      await expect(fetchSettlements(session, { view: 'PAID' })).rejects.toThrow(
+        UnresolvedSessionOrganization,
+      );
+    });
+    expect(urls).toEqual([]);
+  });
+
+  it.each([
+    ['1', '0', '1'],
+    [MAX, '0', MAX],
+    [MAX, MAX, '0'],
+    [MAX, '1', MAX_LESS_ONE],
+  ])('preserves %s minus %s = %s as strings on both reads', async (gross, commission, net) => {
+    const amounts = {
+      grossAmountMinor: gross,
+      commissionAmountMinor: commission,
+      netAmountMinor: net,
+    };
+    const item = row(1, amounts);
+    const detail = await withFetch(answering(item).impl, () => fetchSettlement(SESSION, item.id));
+    const page = await withFetch(answering({ items: [item] }).impl, () =>
+      fetchSettlements(SESSION, { view: 'PAID' }),
+    );
+    expect(detail).toMatchObject({ kind: 'OK', data: amounts });
+    expect(detail).not.toHaveProperty('data.settledBy');
+    expect(page).toMatchObject({ kind: 'OK', data: { items: [amounts], nextCursor: null } });
+  });
+
+  describe.each([
+    ['zero gross', '0', '0', '0'],
+    ['negative gross', '-1', '0', '1'],
+    ['negative commission', '1', '-1', '2'],
+    ['negative net', '1', '2', '-1'],
+    ['gross overflow', OVERFLOW, '1', MAX],
+    ['commission overflow', MAX, OVERFLOW, '0'],
+    ['net overflow', MAX, '0', OVERFLOW],
+    ['one unit too high above safe integer precision', MAX, '1', MAX],
+    ['one unit too low', '2', '0', '1'],
+    ['fractional net', '1', '0', '1.5'],
+    ['padded commission', '1', '00', '1'],
+    ['non-string gross', 1, '0', '1'],
+  ])('%s', (_reason, grossAmountMinor, commissionAmountMinor, netAmountMinor) => {
+    const invalid = row(2, { grossAmountMinor, commissionAmountMinor, netAmountMinor });
+    const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+
+    it('rejects the detail', async () => {
+      const { impl } = answering(invalid);
+      expect(await withFetch(impl, () => fetchSettlement(SESSION, invalid.id))).toEqual(malformed);
+    });
+
+    it('rejects the entire page', async () => {
+      const { impl } = answering({ items: [row(1), invalid] });
+      expect(await withFetch(impl, () => fetchSettlements(SESSION, { view: 'PAID' }))).toEqual(
+        malformed,
+      );
+    });
+  });
 });
 
 describe('fetchSettlements', () => {
@@ -83,15 +154,6 @@ describe('fetchSettlements', () => {
     const received = answering({ items: [] });
     await withFetch(received.impl, () => fetchSettlements(SESSION, { view: 'RECEIVED' }));
     expect(new URL(received.urls[0]!).searchParams.get('incoming')).toBe('true');
-  });
-
-  it('keeps amounts as the strings they arrived as', async () => {
-    const { impl } = answering({ items: [row(1)] });
-    const result = await withFetch(impl, () => fetchSettlements(SESSION, { view: 'PAID' }));
-
-    if (result.kind !== 'OK') throw new Error('expected OK');
-    expect(result.data.items[0]?.grossAmountMinor).toBe(HUGE);
-    expect(result.data.nextCursor).toBeNull();
   });
 
   it('does not carry the user who settled', async () => {
@@ -123,10 +185,12 @@ describe('fetchSettlements', () => {
     expect(result.data.nextCursor).toBeNull();
   });
 
-  it('refuses a fractional amount as MALFORMED', async () => {
-    const { impl } = answering({ items: [row(1, { netAmountMinor: '12.5' })] });
+  it('rejects the entire page when only the lookahead row is inconsistent', async () => {
+    const items = Array.from({ length: SETTLEMENTS_PER_PAGE }, (_, i) => row(i));
+    items.push(row(SETTLEMENTS_PER_PAGE, { netAmountMinor: MAX }));
+    const { impl } = answering({ items });
     const result = await withFetch(impl, () => fetchSettlements(SESSION, { view: 'PAID' }));
-    expect(result.kind).toBe('MALFORMED');
+    expect(result).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
   });
 
   it.each([

@@ -1,3 +1,4 @@
+import { MAX_AMOUNT_MINOR, amountMinorSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
 import { callGateway, GatewayRequestError } from './gateway';
@@ -18,8 +19,8 @@ export type { ReadResult };
  *
  * ## Money
  *
- * Amounts stay strings end to end (ADR-022), exactly as `orders.ts`: checked
- * to be whole minor units and never turned into a `number`.
+ * Amounts stay decimal strings (ADR-022). Check the final split with bigint
+ * on every row, including the lookahead, before deriving a cursor.
  *
  * ## Paging
  *
@@ -30,24 +31,35 @@ export type { ReadResult };
  * page" that is empty whenever the total is a multiple of the page size.
  */
 
-const minorUnits = z.string().regex(/^-?\d+$/, 'amount must be whole minor units');
+// Bound canonical digits before amountMinorSchema converts them to bigint.
+const minorUnits = z
+  .string()
+  .max(MAX_AMOUNT_MINOR.toString().length)
+  .regex(/^(0|[1-9]\d*)$/)
+  .pipe(amountMinorSchema);
 
 /**
  * `settledBy` (a user id) is on the detail response and not declared, so Zod
  * drops it: nothing renders it, and a React tree is serialized into the page.
  */
-const settlementSchema = z.object({
+const settlementFields = z.object({
   id: z.string(),
   transactionId: z.string(),
   journalId: z.string(),
   payerOrganizationId: z.string(),
   payeeOrganizationId: z.string(),
-  grossAmountMinor: minorUnits,
+  grossAmountMinor: minorUnits.refine((value) => value !== '0'),
   commissionAmountMinor: minorUnits,
   netAmountMinor: minorUnits,
   currency: z.string(),
   settledAt: z.string(),
 });
+
+const settlementSchema = settlementFields.refine(
+  ({ grossAmountMinor, commissionAmountMinor, netAmountMinor }) =>
+    BigInt(grossAmountMinor) - BigInt(commissionAmountMinor) === BigInt(netAmountMinor),
+  { when: ({ issues }) => issues.length === 0 },
+);
 
 export type Settlement = z.infer<typeof settlementSchema>;
 
