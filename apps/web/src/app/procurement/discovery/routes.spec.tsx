@@ -11,11 +11,16 @@ import DiscoveryPage from './page';
 import RfqPage from './[id]/page';
 
 let mockCapabilities: unknown;
+let mockDemandRoles: string[] | undefined;
 jest.mock('@/server/env', () => {
   const env = jest.requireActual<typeof import('@/server/env')>('@/server/env');
   return {
     ...env,
-    webServerEnv: () => ({ ...env.webServerEnv(), capabilities: mockCapabilities }),
+    webServerEnv: () => ({
+      ...env.webServerEnv(),
+      capabilities: mockCapabilities,
+      ...(mockDemandRoles ? { WEB_PROCUREMENT_DEMAND_ROLES: mockDemandRoles } : {}),
+    }),
   };
 });
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -39,12 +44,12 @@ Object.assign(process.env, {
   WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
 });
 
-function member(organizationId: string, role: string): WebSession {
+function member(organizationId: string, ...roles: string[]): WebSession {
   return {
     subject: 'user',
     username: 'test',
     organizationId,
-    accessToken: actingAccessToken(organizationId, [role]),
+    accessToken: actingAccessToken(organizationId, roles),
     accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
     refreshToken: 'refresh',
     csrfToken: 'csrf',
@@ -80,6 +85,7 @@ const original = global.fetch;
 const session = jest.mocked(currentSession);
 const gateway = jest.fn();
 beforeEach(() => {
+  mockDemandRoles = undefined;
   mockCapabilities = { procurement: true, rfq: true };
   global.fetch = gateway;
   session.mockResolvedValue(buyer);
@@ -91,7 +97,7 @@ afterEach(() => {
 function answer(data: unknown, status = 200): void {
   gateway.mockResolvedValueOnce(Response.json(data, { status }));
 }
-type Query = Record<string, string>;
+type Query = Record<string, string | string[] | undefined>;
 const detail = (query: Query = {}) =>
   RfqPage({
     params: Promise.resolve({ id: rfq.id }),
@@ -130,10 +136,13 @@ it('preserves a tagged list view on login and discards another organization’s 
   answer({ items: [rfq], nextCursor: null });
   const invitations = await list(query);
   expect(invitations).toContain('product-marker');
-  expect(invitations).not.toContain('بازگشت به نیازها');
+  expect(invitations).not.toMatch(/بازگشت به نیازها|view=buyer|view=aggregations|خریدهای تجمیعی/);
   expect(String(gateway.mock.calls[0]?.[0])).toContain('side=SUPPLIER&limit=20&cursor=next');
   answer({ items: [], nextCursor: null });
-  expect(await list(query)).toContain('بازگشت به نیازها');
+  const windows = await list(query);
+  expect(windows).toContain('بازگشت به نیازها');
+  expect(windows).toContain('view=buyer');
+  expect(windows).not.toMatch(/view=supplier|product-marker|cursor=next/);
   expect(String(gateway.mock.calls[1]?.[0])).toMatch(/aggregations\?limit=20$/);
 });
 
@@ -146,16 +155,15 @@ it('uses the service-authorized side for a bare invitation and rechecks after sw
   expect(gateway).toHaveBeenCalledTimes(2);
 });
 
-it.each([member('ORG-C', 'SUPPLIER'), member('ORG-B', 'FLEET_MANAGER')])(
-  'renders the same absence when the service refuses a third party or wrong role',
-  async (caller) => {
-    session.mockResolvedValueOnce(caller);
-    answer(rfq, 404);
-    const html = await detail({ side: 'SUPPLIER', ctx: pageContext(supplier) });
-    expect(html).toContain('استعلام یافت نشد');
-    expect(html).not.toContain('product-marker');
-  },
-);
+it('shows no detail for a supplier the service has not invited', async () => {
+  const third = member('ORG-C', 'SUPPLIER');
+  session.mockResolvedValueOnce(third);
+  answer(rfq, 404);
+  const html = await detail({ side: 'SUPPLIER', ctx: pageContext(third) });
+  expect(html).toContain('استعلام یافت نشد');
+  expect(html).not.toContain('product-marker');
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
 
 it.each(['__proto__', 'constructor', 'toString', 'UNKNOWN'])(
   'handles invalid status %s on both routes',
@@ -216,14 +224,14 @@ it.each([
   },
 );
 
-it('keeps object and tagged side checks for detail reads', async () => {
+it('checks object and organization on bare detail even when the response has a valid shape', async () => {
   answer({ ...rfq, id: 'RFQ-2' });
   expect(await detail()).toContain('استعلام یافت نشد');
-  answer(rfq);
-  expect(await detail({ side: 'SUPPLIER', ctx: pageContext(buyer) })).toContain('استعلام یافت نشد');
+  answer({ ...rfq, organizationId: 'ORG-B' });
+  expect(await detail()).toContain('استعلام یافت نشد');
   session.mockResolvedValueOnce(supplier);
-  answer(rfq);
-  expect(await detail({ side: 'BUYER', ctx: pageContext(supplier) })).toContain('استعلام یافت نشد');
+  answer({ ...rfq, organizationId: 'ORG-B' });
+  expect(await detail()).toContain('استعلام یافت نشد');
 });
 
 const windowRecord = {
@@ -282,6 +290,92 @@ const renderDemand = (productId: string): Promise<string> => {
   }).then(renderToStaticMarkup);
 };
 
+it.each([
+  ['unrelated', member('ORG-A', 'FLEET_MANAGER')],
+  ['oversight', member('ORG-A', 'AUDITOR', 'PROCUREMENT_USER', 'SUPPLIER')],
+  ['platform', member('ORG-A', 'SYSTEM_ADMIN', 'ORGANIZATION_ADMIN', 'SUPPLIER')],
+  ['unresolved', { ...buyer, accessToken: 'invalid' }],
+  ['unpinned', { ...buyer, organizationId: null, accessToken: actingAccessToken(null) }],
+] as const)('rejects %s access before any discovery read', async (_label, actor) => {
+  session.mockResolvedValue(actor);
+  await expect(list()).rejects.toThrow('not found');
+  await expect(list({ view: 'buyer' })).rejects.toThrow('not found');
+  await expect(detail()).rejects.toThrow('not found');
+  await expect(aggregation()).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each([
+  [buyer, 'supplier', 'SUPPLIER'],
+  [supplier, 'buyer', 'BUYER'],
+] as const)(
+  'rejects the opposite side for $organizationId before list or detail reads',
+  async (actor, view, side) => {
+    session.mockResolvedValue(actor);
+    for (const tag of [{}, { ctx: pageContext(actor) }]) {
+      await expect(list({ ...tag, view })).rejects.toThrow('not found');
+      await expect(detail({ ...tag, side })).rejects.toThrow('not found');
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
+
+it('refuses supplier-only window reads, including an explicit tab', async () => {
+  session.mockResolvedValue(supplier);
+  await expect(list({ view: 'aggregations', ctx: pageContext(supplier) })).rejects.toThrow(
+    'not found',
+  );
+  await expect(aggregation()).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('rejects ambiguous targets without falling through to a default read', async () => {
+  const ctx = pageContext(buyer);
+  await expect(list({ view: ['buyer', 'supplier'], ctx })).rejects.toThrow('not found');
+  await expect(detail({ side: ['BUYER', 'SUPPLIER'], ctx })).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('keeps an issuer without a demand grant on the buyer side and hides source windows', async () => {
+  mockDemandRoles = ['PURCHASE_TEAM'];
+  session.mockResolvedValue(member('ORG-A', 'ORGANIZATION_ADMIN'));
+  answer({ items: [rfq], nextCursor: null });
+  const html = await list();
+  expect(html).toContain('view=buyer');
+  expect(html).not.toMatch(/view=aggregations|view=supplier|AGG-1|بازگشت به نیازها/);
+  answer(rfq);
+  expect(await detail()).not.toContain('AGG-1');
+  await expect(aggregation()).rejects.toThrow('not found');
+  expect(gateway).toHaveBeenCalledTimes(2);
+});
+
+it('allows both sides for combined grants and defaults to windows', async () => {
+  const both = member('ORG-B', 'PROCUREMENT_USER', 'SUPPLIER');
+  session.mockResolvedValue(both);
+  answer({ items: [], nextCursor: null });
+  const html = await list();
+  for (const view of ['aggregations', 'buyer', 'supplier']) expect(html).toContain('view=' + view);
+  expect(String(gateway.mock.calls[0]?.[0])).toMatch(/aggregations\?limit=20$/);
+  answer(rfq);
+  expect(await detail()).toContain('view=supplier');
+  answer(rfq);
+  expect(await detail({ side: 'BUYER', ctx: pageContext(both) })).toContain('استعلام یافت نشد');
+});
+
+it.each([undefined, { procurement: false, rfq: true }])(
+  'closes window routes without procurement (%j)',
+  async (capabilities) => {
+    mockCapabilities = capabilities;
+    await expect(list()).rejects.toThrow('not found');
+    await expect(list({ view: 'aggregations' })).rejects.toThrow('not found');
+    await expect(aggregation()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+    expect(await renderDemand(demand.productId)).not.toMatch(/AGG-1|RFQ-1|procurement\/discovery/);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(String(gateway.mock.calls[0]?.[0])).toContain('/v1/demand-requests/DMR-1');
+  },
+);
+
 describe('aggregation-only profile', () => {
   const hidden =
     /view=buyer|view=supplier|استعلام‌های سازمان|دعوت‌های تأمین‌کننده|مشاهده استعلام|صفحه استعلام|RFQ-1/;
@@ -289,18 +383,22 @@ describe('aggregation-only profile', () => {
     mockCapabilities = { procurement: true, rfq: false };
   });
 
-  it.each([buyer, supplier])(
-    'lands on aggregations for a bare URL in $organizationId',
-    async (actor) => {
-      session.mockResolvedValue(actor);
-      answer({ items: [], nextCursor: null });
-      const html = await list();
-      expect(html).toContain('خریدهای تجمیعی');
-      expect(html).not.toMatch(hidden);
-      expect(gateway).toHaveBeenCalledTimes(1);
-      expect(String(gateway.mock.calls[0]?.[0])).toMatch(/\/v1\/aggregations\?limit=20$/);
-    },
-  );
+  it('does not fall back to windows for a supplier without a demand grant', async () => {
+    session.mockResolvedValue(supplier);
+    await expect(list()).rejects.toThrow('not found');
+    await expect(list({ view: 'aggregations' })).rejects.toThrow('not found');
+    await expect(aggregation()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('lands on aggregations for a bare buyer URL', async () => {
+    answer({ items: [], nextCursor: null });
+    const html = await list();
+    expect(html).toContain('خریدهای تجمیعی');
+    expect(html).not.toMatch(hidden);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(String(gateway.mock.calls[0]?.[0])).toMatch(/\/v1\/aggregations\?limit=20$/);
+  });
 
   it.each(['buyer', 'supplier'])('rejects explicit %s requests even before login', async (view) => {
     const actor = view === 'buyer' ? buyer : supplier;
@@ -528,8 +626,7 @@ it.each([
   [403, 'برای نقش شما مجاز نیست'],
   [404, 'پنجره تجمیع یافت نشد'],
   [503, 'پنجره تجمیع خوانده نشد'],
-])('does not reuse RFQ access when aggregation answers %i', async (code, message) => {
-  session.mockResolvedValueOnce(supplier);
+])('preserves the service refusal when aggregation answers %i', async (code, message) => {
   answer(windowRecord, code);
   const html = await aggregation();
   expect(html).toContain(message);

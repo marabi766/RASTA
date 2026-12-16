@@ -1,19 +1,19 @@
+import { notFound } from 'next/navigation';
 import {
   discoveryLogin,
   discoveryView,
   discoveryCursor,
-  defaultView,
+  discoveryViews,
+  requirePermittedTarget,
   requireAggregationView,
 } from '@/server/rfq-navigation';
-import { rfqEnabled } from '@/server/rfq-capability';
+import { procurementEnabled, rfqEnabled } from '@/server/rfq-capability';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
-import { canUseDemands } from '@/server/demand-commands';
-import { webServerEnv } from '@/server/env';
 import { fetchAggregations } from '@/server/aggregations';
 import { fetchRfqs } from '@/server/rfqs';
 import { pageContext, pageParams } from '@/server/page-context';
-import { actingScope, sessionRoles } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { DiscoveryScreen } from './DiscoveryScreen';
@@ -22,13 +22,19 @@ export const dynamic = 'force-dynamic';
 export default async function DiscoveryPage(props: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }): Promise<React.JSX.Element> {
-  const allowRfq = rfqEnabled();
-  if (!allowRfq) await requireAggregationView(props);
+  if (!procurementEnabled()) notFound();
+  if (!rfqEnabled()) await requireAggregationView(props);
   const session = await currentSession();
   if (!session) return discoveryLogin(props);
+  const views = discoveryViews(session);
+  const first = views[0];
+  if (!first) notFound();
   const { searchParams } = props;
   const params = await pageParams(session, searchParams);
-  const view = allowRfq ? (discoveryView(params.view) ?? defaultView(session)) : 'aggregations';
+  await requirePermittedTarget(props, params, views, 'view');
+  const view = discoveryView(params.view) ?? first;
+  const windows = views.includes('aggregations');
+  const allowRfq = views.includes('buyer') || views.includes('supplier');
   const cursor = discoveryCursor(params.cursor);
   const result =
     view === 'aggregations'
@@ -46,14 +52,22 @@ export default async function DiscoveryPage(props: {
       sidebar={<PortalSidebar session={session} currentHref="/procurement/demands" />}
     >
       <PageHeader
-        title={allowRfq ? 'خریدهای تجمیعی و استعلام‌ها' : 'خریدهای تجمیعی'}
+        title={
+          !windows
+            ? 'استعلام‌های خرید'
+            : allowRfq
+              ? 'خریدهای تجمیعی و استعلام‌ها'
+              : 'خریدهای تجمیعی'
+        }
         description={
-          allowRfq
-            ? 'پنجره‌های تجمیع سازمان و استعلام‌های قابل دسترس را ببینید.'
-            : 'پنجره‌های تجمیع سازمان فعال را ببینید.'
+          !windows
+            ? 'استعلام‌های قابل دسترس سازمان فعال را ببینید.'
+            : allowRfq
+              ? 'پنجره‌های تجمیع سازمان و استعلام‌های قابل دسترس را ببینید.'
+              : 'پنجره‌های تجمیع سازمان فعال را ببینید.'
         }
       />
-      {canUseDemands(sessionRoles(session), webServerEnv()) ? (
+      {windows ? (
         <div className="mt-2">
           <ButtonLink href="/procurement/demands" tone="quiet">
             بازگشت به نیازها
@@ -62,7 +76,7 @@ export default async function DiscoveryPage(props: {
       ) : null}
       <div className="mt-4">
         <DiscoveryScreen
-          allowRfq={allowRfq}
+          views={views}
           view={view}
           context={pageContext(session)}
           cursor={cursor}

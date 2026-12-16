@@ -6,6 +6,11 @@ type DiscoveryEnvironment = WebServerEnv & {
   readonly capabilities?: { readonly procurement: boolean; readonly rfq: boolean };
 };
 
+export function procurementEnabled(): boolean {
+  const { capabilities }: DiscoveryEnvironment = webServerEnv();
+  return capabilities?.procurement === true;
+}
+
 export function rfqEnabled(): boolean {
   const { capabilities }: DiscoveryEnvironment = webServerEnv();
   return capabilities?.procurement === true && capabilities.rfq === true;

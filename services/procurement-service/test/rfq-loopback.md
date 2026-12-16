@@ -14,15 +14,23 @@ checks run in a child process.
 
 The loopback supplies both procurement and RFQ capabilities on the server environment
 fixture. The web discovery route tests also exercise an aggregation-only profile.
-Bare discovery then opens the organization's windows. Explicit buyer and supplier
+Bare discovery then opens the organization's windows for demand readers. Explicit buyer and supplier
 views and direct RFQ detail requests return 404 before any gateway call. An issued
 window keeps its status while its RFQ identifier and link stay hidden on the list,
 the window page and the linked demand page.
 
+The pinned session determines the visible tabs and the first permitted read.
+Demand readers can see windows and buyer RFQs. Issuers can see buyer RFQs and
+suppliers can see invitations when RFQ is enabled. Auditor and system administrator
+roles exclude discovery even with a second grant. Switching organizations drops the
+old tab and cursor. The service still checks object access and invitations.
+The web tier uses the configured demand roles and the service defaults for issuer
+and supplier roles. Check those defaults before using custom service grants.
+
 **Integration blocker.** This branch lacks the coordinator's profile changes
 (`4065b44`, `4c393b7`). The provisional `server/rfq-capability.ts` binding expects
 validated server capabilities for both `procurement` and `rfq`. Without that binding
-RFQ remains disabled. Verify the coordinator's actual export and exercise both
+both windows and RFQ remain disabled. Verify the coordinator's actual export and exercise both
 profiles without the environment fixture before accepting the combined build.
 
 ## Running locally

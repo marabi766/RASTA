@@ -1,6 +1,11 @@
 import { notFound } from 'next/navigation';
 import { rfqEnabled } from '@/server/rfq-capability';
-import { discoveryLogin, rfqSide, defaultView } from '@/server/rfq-navigation';
+import {
+  discoveryLogin,
+  rfqSide,
+  discoveryViews,
+  requirePermittedTarget,
+} from '@/server/rfq-navigation';
 import {
   AppShell,
   ButtonLink,
@@ -18,7 +23,7 @@ import { ProcurementReadError } from '../../ProcurementReadError';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
 import { formatScaledDecimal } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
-import { fetchRfq, type RfqDetail, type RfqSide } from '@/server/rfqs';
+import { fetchRfq, type RfqDetail } from '@/server/rfqs';
 import { pageContext, pageParams } from '@/server/page-context';
 import { actingScope, actingOrganizationId } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -35,9 +40,15 @@ export default async function RfqPage(props: {
   const { id } = await props.params;
   const session = await currentSession();
   if (!session) return discoveryLogin(props, id);
+  const views = discoveryViews(session);
+  const buyer = views.includes('buyer');
+  const supplier = views.includes('supplier');
+  if (!buyer && !supplier) notFound();
   const { searchParams } = props;
   const query = await pageParams(session, searchParams);
-  const hint = rfqSide(query.side);
+  await requirePermittedTarget(props, query, views, 'side');
+  const hint =
+    rfqSide(query.side) ?? (buyer && supplier ? undefined : buyer ? 'BUYER' : 'SUPPLIER');
   const result = await fetchRfq(session, id, hint);
   // A bare link has no side. Only the authenticated detail endpoint verifies invitations.
   const side =
@@ -45,7 +56,7 @@ export default async function RfqPage(props: {
       ? result.data.organizationId === actingOrganizationId(session)
         ? 'BUYER'
         : 'SUPPLIER'
-      : (hint ?? (defaultView(session) === 'supplier' ? 'SUPPLIER' : 'BUYER'));
+      : (hint ?? 'BUYER');
   return (
     <AppShell
       key={actingScope(session)}
@@ -77,7 +88,10 @@ export default async function RfqPage(props: {
             correlationId={result.correlationId}
           />
         ) : (
-          <RfqDetails rfq={result.data} side={side} />
+          <RfqDetails
+            rfq={result.data}
+            showWindow={side === 'BUYER' && views.includes('aggregations')}
+          />
         )}
       </div>
     </AppShell>
@@ -86,7 +100,13 @@ export default async function RfqPage(props: {
 
 const PERCENT_SCALE = 2;
 
-function RfqDetails({ rfq, side }: { rfq: RfqDetail; side: RfqSide }): React.JSX.Element {
+function RfqDetails({
+  rfq,
+  showWindow,
+}: {
+  rfq: RfqDetail;
+  showWindow: boolean;
+}): React.JSX.Element {
   return (
     <div className="flex flex-col gap-4">
       <Section
@@ -122,7 +142,7 @@ function RfqDetails({ rfq, side }: { rfq: RfqDetail; side: RfqSide }): React.JSX
             </Fact>
           ) : null}
           <Fact label="نوع خرید">{tenderNatureLabel(rfq.procurementNature)}</Fact>
-          {side === 'BUYER' ? (
+          {showWindow ? (
             <Fact label="منبع استعلام">
               <AggregationLink id={rfq.aggregationId} />
             </Fact>

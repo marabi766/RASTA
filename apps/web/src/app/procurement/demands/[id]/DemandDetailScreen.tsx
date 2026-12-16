@@ -28,7 +28,8 @@ import type { AggregationRecord, DemandRecord, ReadResult } from '@/server/deman
 export interface DemandDetailScreenProps {
   readonly context: string;
   readonly result: ReadResult<DemandRecord>;
-  /** The aggregation `result` names; null when the demand itself was not read. */
+  readonly allowBuyerRfq?: boolean;
+  /** Null when the window was not requested for the active organization. */
   readonly aggregation: ReadResult<AggregationRecord> | null;
   /** From a flash the server signed for this session and this demand only. */
   readonly notice?: DemandNotice;
@@ -37,6 +38,7 @@ export interface DemandDetailScreenProps {
 export function DemandDetailScreen({
   result,
   aggregation,
+  allowBuyerRfq = false,
   notice,
   context,
 }: DemandDetailScreenProps): React.JSX.Element {
@@ -91,7 +93,12 @@ export function DemandDetailScreen({
           )}
         </dl>
       </Section>
-      <AggregationSection result={aggregation} context={context} embedded />
+      <AggregationSection
+        allowBuyerRfq={allowBuyerRfq}
+        result={aggregation}
+        context={context}
+        embedded
+      />
     </div>
   );
 }

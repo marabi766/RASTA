@@ -5,6 +5,7 @@ import { DEMAND_NOTICES } from '@/lib/demand-commands';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { withContext } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
+import { discoveryViews } from '@/server/rfq-navigation';
 import { fetchDemand, fetchDemandAggregation } from '@/server/demands';
 import { readFlash } from '@/server/flash';
 import { pageContext, pageParams } from '@/server/page-context';
@@ -37,9 +38,12 @@ export default async function DemandPage({
   }
   const query = await pageParams(session, searchParams);
 
+  const views = discoveryViews(session);
   const result = await fetchDemand(session, id);
   const aggregation =
-    result.kind === 'OK' ? await fetchDemandAggregation(session, result.data) : null;
+    result.kind === 'OK' && views.includes('aggregations')
+      ? await fetchDemandAggregation(session, result.data)
+      : null;
   const flash = query[FLASH_PARAM];
 
   return (
@@ -67,6 +71,7 @@ export default async function DemandPage({
           context={pageContext(session)}
           result={result}
           aggregation={aggregation}
+          allowBuyerRfq={views.includes('buyer')}
           notice={readFlash(
             session,
             typeof flash === 'string' ? flash : undefined,

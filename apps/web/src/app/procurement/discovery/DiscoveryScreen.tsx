@@ -37,22 +37,24 @@ export function rfqLabel(status: string): string {
   return ownText(rfqLabels, status) ?? 'وضعیت نامشخص';
 }
 export function DiscoveryScreen({
-  allowRfq,
+  views,
   view,
   context,
   cursor,
   result,
 }: {
-  allowRfq: boolean;
+  views: readonly View[];
   view: View;
   context: string;
   cursor?: string;
   result: ReadResult<AggregationDiscoveryPage | RfqDiscoveryPage>;
 }): React.JSX.Element {
-  const views: readonly View[] = allowRfq
-    ? ['aggregations', 'buyer', 'supplier']
-    : ['aggregations'];
-  if (!views.includes(view)) return <NoAccessState description="این فهرست در دسترس نیست." />;
+  if (
+    !views.includes(view) ||
+    (result.kind === 'OK' &&
+      result.data.items.some((row) => 'demandCount' in row !== (view === 'aggregations')))
+  )
+    return <NoAccessState description="این فهرست در دسترس نیست." />;
   return (
     <div className="flex flex-col gap-4">
       <nav aria-label="بخش تدارکات" className="flex flex-wrap gap-2">
@@ -129,13 +131,13 @@ export function DiscoveryScreen({
                       <p>
                         پایان پنجره: <ProcurementTime value={row.closesAt} />
                       </p>
-                      {allowRfq && row.rfqId ? (
+                      {views.includes('buyer') && row.rfqId ? (
                         <Link className="underline" href={rfqHref(context, row.rfqId, 'BUYER')}>
                           مشاهده استعلام <Identifier>{row.rfqId}</Identifier>
                         </Link>
                       ) : null}
                     </>
-                  ) : allowRfq ? (
+                  ) : (
                     <>
                       <Link
                         className="font-medium underline"
@@ -151,9 +153,11 @@ export function DiscoveryScreen({
                       <p>
                         مهلت پیشنهاد: <ProcurementTime value={row.quotationClosingAt} />
                       </p>
-                      {view === 'buyer' ? <AggregationLink id={row.aggregationId} /> : null}
+                      {view === 'buyer' && views.includes('aggregations') ? (
+                        <AggregationLink id={row.aggregationId} />
+                      ) : null}
                     </>
-                  ) : null}
+                  )}
                 </li>
               ))}
             </ul>

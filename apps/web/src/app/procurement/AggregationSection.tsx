@@ -5,7 +5,6 @@ import { EmptyState, Identifier, IsolatedText, NoAccessState, Section, StatusBad
 import { toPersianDigits } from '@/lib/format';
 import { aggregationStatusLabel, shortfallPolicyLabel } from '@/lib/labels';
 import { ownText } from '@/lib/own-key';
-import { rfqEnabled } from '@/server/rfq-capability';
 import type { AggregationRecord, ReadResult } from '@/server/demands';
 import { AggregationLink, rfqHref } from './ProcurementLinks';
 
@@ -21,10 +20,12 @@ const progress: Record<AggregationRecord['status'], string> = {
 export function AggregationSection({
   result,
   context,
+  allowBuyerRfq,
   embedded = false,
 }: {
   result: ReadResult<AggregationRecord> | null;
   context: string;
+  allowBuyerRfq: boolean;
   embedded?: boolean;
 }): React.JSX.Element | null {
   if (result === null) return null;
@@ -108,7 +109,7 @@ export function AggregationSection({
             <IsolatedText>{window.cancelReason}</IsolatedText>
           </Fact>
         )}
-        {window.rfqId === null || !rfqEnabled() ? null : (
+        {window.rfqId === null || !allowBuyerRfq ? null : (
           <Fact label="استعلام">
             <Link className="underline" href={rfqHref(context, window.rfqId, 'BUYER')}>
               مشاهده استعلام <Identifier>{window.rfqId}</Identifier>

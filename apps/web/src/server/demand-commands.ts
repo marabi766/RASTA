@@ -32,8 +32,16 @@ import { isProvenRefusal, writeThroughGateway, type FieldMapping, type WriteResu
  * (PR-830 r1 F2). The portal's margin stays as a second guard.
  */
 
-/** Never on the buyer side, whatever the configuration says (procurement-service `access.ts`). */
+/** Never on either side, whatever the configuration says (procurement-service `access.ts`). */
 const REFUSED_ROLES: readonly string[] = ['AUDITOR', 'SYSTEM_ADMIN'];
+
+export function hasProcurementRole(
+  roles: readonly string[] | null,
+  grants: readonly string[],
+): boolean {
+  if (roles === null || roles.some((role) => REFUSED_ROLES.includes(role))) return false;
+  return roles.some((role) => grants.includes(role));
+}
 
 /**
  * Whether the demand screens and form are worth drawing: a role
@@ -46,8 +54,7 @@ export function canUseDemands(
   roles: readonly string[] | null,
   env: Pick<WebServerEnv, 'WEB_PROCUREMENT_DEMAND_ROLES'>,
 ): boolean {
-  if (roles === null || roles.some((role) => REFUSED_ROLES.includes(role))) return false;
-  return roles.some((role) => env.WEB_PROCUREMENT_DEMAND_ROLES.includes(role));
+  return hasProcurementRole(roles, env.WEB_PROCUREMENT_DEMAND_ROLES);
 }
 
 export const DEMAND_FIELD_MAPPING: FieldMapping<DemandField> = {

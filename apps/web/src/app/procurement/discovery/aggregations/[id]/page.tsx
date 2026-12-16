@@ -1,4 +1,6 @@
-import { redirect } from 'next/navigation';
+import { procurementEnabled } from '@/server/rfq-capability';
+import { discoveryViews } from '@/server/rfq-navigation';
+import { notFound, redirect } from 'next/navigation';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchAggregation } from '@/server/demands';
@@ -17,6 +19,7 @@ export default async function AggregationPage({
 }: {
   params: Promise<{ id: string }>;
 }): Promise<React.JSX.Element> {
+  if (!procurementEnabled()) notFound();
   const { id } = await params;
   const session = await currentSession();
   if (!session) {
@@ -25,6 +28,8 @@ export default async function AggregationPage({
       : '/procurement/discovery';
     redirect(`/login?returnTo=${encodeURIComponent(path)}`);
   }
+  const views = discoveryViews(session);
+  if (!views.includes('aggregations')) notFound();
   // An RFQ read grants no demand access. Always ask the aggregation endpoint.
   const result = await fetchAggregation(session, id);
   const context = pageContext(session);
@@ -48,7 +53,11 @@ export default async function AggregationPage({
           بازگشت به خریدهای تجمیعی
         </ButtonLink>
       </div>
-      <AggregationSection result={result} context={context} />
+      <AggregationSection
+        allowBuyerRfq={views.includes('buyer')}
+        result={result}
+        context={context}
+      />
     </AppShell>
   );
 }
