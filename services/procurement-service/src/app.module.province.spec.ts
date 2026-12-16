@@ -27,6 +27,8 @@ import {
 } from '@rasta/nest-common';
 import request from 'supertest';
 import { actor, apiAuthOptions, apiEnvironment, buyer, client, key } from '../test/api-helpers';
+import { startRfqApi } from '../test/rfq-helpers';
+import * as supplierStub from '../test/supplier-stub';
 import { ProcurementAccess } from './access/access';
 import { AppModule } from './app.module';
 import { loadProcurementRuntimeEnv, SERVICE_NAME, type ProcurementRuntimeEnv } from './config/env';
@@ -55,6 +57,11 @@ import { ENV, LOGGER, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from './tokens';
 jest.mock('./province-rfq', () => ({
   __esModule: true,
   ...jest.requireActual<typeof import('./province-rfq')>('./province-rfq'),
+}));
+
+jest.mock('../test/supplier-stub', () => ({
+  __esModule: true,
+  ...jest.requireActual<typeof import('../test/supplier-stub')>('../test/supplier-stub'),
 }));
 
 const now = new Date('2026-12-01T00:00:00Z');
@@ -525,6 +532,29 @@ const probeRegistration: provincialRfq.RfqRegistration = {
 
 const enabledProfiles = deployments.filter(({ rfqs }) => rfqs);
 const missingRegistration = 'Enabled RFQ requires the complete reviewed RFQ registration';
+
+it.each([
+  { modules: ['rfq'], reason: 'rfq requires procurement' },
+  { modules: ['procurement', 'rfq'], reason: missingRegistration },
+])('closes the supplier fixture when startup rejects $modules', async ({ modules, reason }) => {
+  jest.replaceProperty(process, 'env', {
+    NODE_ENV: 'test',
+    DATABASE_URL_PROCUREMENT: 'postgresql://u:p@localhost:5433/rasta_procurement?schema=public',
+  });
+  jest.spyOn(provincialRfq, 'reviewedRfqRegistration').mockReturnValue(undefined);
+  const start = jest.spyOn(supplierStub, 'startSupplierStub');
+  const supplier = await supplierStub.startSupplierStub();
+  const close = jest.spyOn(supplier, 'close');
+  try {
+    start.mockResolvedValueOnce(supplier);
+    await expect(
+      startRfqApi({ RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'آزمایش', modules }) }),
+    ).rejects.toThrow(reason);
+    expect(close).toHaveBeenCalledTimes(1);
+  } finally {
+    if (!close.mock.calls.length) await supplier.close();
+  }
+});
 
 it.each(enabledProfiles)(
   'refuses $modules without a reviewed registration even with a key',

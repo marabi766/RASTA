@@ -61,21 +61,28 @@ export interface RfqHarness {
 }
 
 export async function startRfqApi(env: Record<string, string> = {}): Promise<RfqHarness> {
-  const supplier = await startSupplierStub({ slowMs: 1500 });
   const clock = new TestClock();
   const kek = kekEnvironment();
-  const api = await startApi(
-    {
-      PROCUREMENT_AGGREGATION_WINDOW_HOURS: '10',
-      PROCUREMENT_AGGREGATION_MIN_QUANTITY: '0',
-      PROCUREMENT_AGGREGATION_SHORTFALL_POLICY: 'EXTEND',
-      SUPPLIER_SERVICE_URL: supplier.url,
-      PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS: '1000',
-      ...kek,
-      ...env,
-    },
-    { clock },
-  );
+  const supplier = await startSupplierStub({ slowMs: 1500 });
+  let api: ApiHarness;
+  try {
+    api = await startApi(
+      {
+        PROCUREMENT_AGGREGATION_WINDOW_HOURS: '10',
+        PROCUREMENT_AGGREGATION_MIN_QUANTITY: '0',
+        PROCUREMENT_AGGREGATION_SHORTFALL_POLICY: 'EXTEND',
+        SUPPLIER_SERVICE_URL: supplier.url,
+        PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS: '1000',
+        ...kek,
+        ...env,
+      },
+      { clock },
+    );
+  } catch (error) {
+    // Failed profile validation or registration leaves no harness for the caller to close.
+    await supplier.close();
+    throw error;
+  }
   const organizations: string[] = [];
   const org = () => {
     const id = newOrganizationId();
