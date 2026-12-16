@@ -28,6 +28,9 @@ import type { AvailabilityNotice } from '@/lib/fleet-availability-fields';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import type { DemoMode } from '@/lib/demo-mode';
 import { contextHref } from '@/lib/page-context';
+import { provincePageEnabled } from '@/server/province';
+
+const REPORT_REQUEST_PATH = '/maintenance#report-request';
 
 /**
  * The electronic dossier (docs/16 § 16.6, `/assets/[id]`).
@@ -43,8 +46,6 @@ import { contextHref } from '@/lib/page-context';
  * reason it is false**, not only the first. The screen keeps that shape: an
  * operator who renews the insurance and comes back to find an expired
  * inspection waiting has been told twice what could have been said once.
- *
- * Pure, like the list next to it: every state is reachable in a test.
  */
 
 export interface DossierScreenProps {
@@ -269,16 +270,15 @@ export function DossierScreen({
         title={asset.name}
         description={`${assetTypeLabel(asset.type)} — ${result.data.organizationName ?? 'سازمان نامشخص'}`}
         actions={
-          // Only a link. Whether this person may report work is decided on the
-          // page it leads to, which offers the form to the roles that can use
-          // it and nothing to the rest — so there is no role check to keep in
-          // step with maintenance-service here.
-          <ButtonLink
-            tone="secondary"
-            href={contextHref(context, '/maintenance#report-request', { assetId })}
-          >
-            ثبت درخواست نگهداری
-          </ButtonLink>
+          // The destination still decides which roles may report work.
+          provincePageEnabled(REPORT_REQUEST_PATH) ? (
+            <ButtonLink
+              tone="secondary"
+              href={contextHref(context, REPORT_REQUEST_PATH, { assetId })}
+            >
+              ثبت درخواست نگهداری
+            </ButtonLink>
+          ) : null
         }
       />
 

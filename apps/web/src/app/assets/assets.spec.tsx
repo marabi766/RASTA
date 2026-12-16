@@ -6,12 +6,17 @@ import { DossierScreen } from './[id]/DossierScreen';
 import type { AssetDossier, AssetPage, ReadResult } from '@/server/assets';
 import { TEST_CONTEXT } from '@/test/page-context';
 import { withContext } from '@/lib/page-context';
+import { provincePageEnabled } from '@/server/province';
+
+jest.mock('@/server/province', () => {
+  const province = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+  return { ...province, provincePageEnabled: jest.fn(province.provincePageEnabled) };
+});
 
 /**
  * The two asset screens, in every state the server can put them in.
  *
- * Both are pure functions of a read result, which is what makes this possible
- * without a database, a gateway or a session. The states that matter most are
+ * Both render without a database, a gateway or a session. The states that matter most are
  * the unhappy ones: they are the ones a developer never sees by accident and a
  * user meets on their worst day.
  */
@@ -432,17 +437,18 @@ describe('the electronic dossier', () => {
     });
   });
 
-  it('links to the report form with this machine already filled in', () => {
-    const { getByRole } = render(
+  it('omits the report action when the province excludes maintenance', () => {
+    const { container, queryByText } = render(
       <DossierScreen context={TEST_CONTEXT} demoMode="REAL" result={ok()} assetId="AST_1" />,
     );
-    expect(getByRole('link', { name: 'ثبت درخواست نگهداری' })).toHaveAttribute(
-      'href',
-      withContext(TEST_CONTEXT, '/maintenance?assetId=AST_1#report-request'),
-    );
+    expect(queryByText('ثبت درخواست نگهداری')).toBeNull();
+    expect(container.querySelector('a[href^="/maintenance"]')).toBeNull();
   });
 
-  it('percent-encodes the machine id in that link', () => {
+  it('keeps the encoded machine id and organization context when the report page is enabled', () => {
+    jest
+      .mocked(provincePageEnabled)
+      .mockImplementationOnce((href) => href === '/maintenance#report-request');
     const { getByRole } = render(
       <DossierScreen context={TEST_CONTEXT} demoMode="REAL" result={ok()} assetId="AST/1 x" />,
     );
