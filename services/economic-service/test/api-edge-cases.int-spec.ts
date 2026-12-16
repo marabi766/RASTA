@@ -275,13 +275,23 @@ describe('economic edge cases', () => {
         .expect(404);
     });
 
-    it('lists every rule when no type is named, and pages the charges', async () => {
+    it('lists enabled rules when no type is named', async () => {
+      const partsRule = await request(http)
+        .post('/v1/commissions/rules')
+        .set('authorization', asSystem())
+        .send({ organizationId: org, businessLine: 'PARTS', rateBasisPoints: 100 })
+        .expect(201);
       const all = await request(http)
         .get('/v1/commissions/rules')
         .set('authorization', asOrg())
         .expect(200);
-      expect(all.body.items.length).toBeGreaterThan(0);
+      expect(all.body.items).toContainEqual(expect.objectContaining({ id: partsRule.body.id }));
+      expect(all.body.items).not.toContainEqual(
+        expect.objectContaining({ businessLine: 'LOGISTICS' }),
+      );
+    });
 
+    it('pages the charges', async () => {
       // Two settlements above charged this organization, so there is a second
       // page to reach.
       const first = await request(http)

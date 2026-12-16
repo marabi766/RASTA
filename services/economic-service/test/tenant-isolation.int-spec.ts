@@ -261,10 +261,10 @@ describe('tenant isolation (real database)', () => {
   });
 
   describe('governance rules, which the guard cannot scope automatically', () => {
-    it('shows a platform-wide rule to every organization', async () => {
+    it('shows an enabled platform-wide rule to every organization', async () => {
       await asActor({ organizationId: org.a, roles: ['SYSTEM_ADMIN'] }, () =>
         wiring.commissions.createRule({
-          businessLine: 'LOGISTICS',
+          businessLine: 'PARTS',
           rateBasisPoints: 100,
           status: 'ACTIVE',
           label: 'itest-global',
@@ -272,7 +272,7 @@ describe('tenant isolation (real database)', () => {
       );
 
       const seenByB = await asActor({ organizationId: org.b }, () =>
-        wiring.commissions.listRules({ businessLine: 'LOGISTICS' }),
+        wiring.commissions.listRules({ businessLine: 'PARTS' }),
       );
       expect(seenByB.map((rule) => rule.label)).toContain('itest-global');
     });
@@ -292,18 +292,24 @@ describe('tenant isolation (real database)', () => {
         }),
       );
 
+      const disabled = await asActor({ organizationId: org.a }, () =>
+        wiring.commissions.listRules(),
+      );
+      expect(disabled.map((rule) => rule.label)).not.toContain('itest-private-to-a');
+
+      const rfq = wire(prisma, testEnv(['procurement', 'rfq'])).commissions;
       const seenByB = await asActor({ organizationId: org.b }, () =>
-        wiring.commissions.listRules({ transactionType: 'PROCUREMENT_ORDER' }),
+        rfq.listRules({ transactionType: 'PROCUREMENT_ORDER' }),
       );
       expect(seenByB.map((rule) => rule.label)).not.toContain('itest-private-to-a');
       // Nor through the business-line filter (ADR-045).
       const seenByBPerLine = await asActor({ organizationId: org.b }, () =>
-        wiring.commissions.listRules({ businessLine: 'PROCUREMENT' }),
+        rfq.listRules({ businessLine: 'PROCUREMENT' }),
       );
       expect(seenByBPerLine.map((rule) => rule.label)).not.toContain('itest-private-to-a');
 
       const seenByA = await asActor({ organizationId: org.a }, () =>
-        wiring.commissions.listRules({ transactionType: 'PROCUREMENT_ORDER' }),
+        rfq.listRules({ transactionType: 'PROCUREMENT_ORDER' }),
       );
       expect(seenByA.map((rule) => rule.label)).toContain('itest-private-to-a');
     });

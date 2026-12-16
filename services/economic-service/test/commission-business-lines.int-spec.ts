@@ -450,10 +450,15 @@ describe('commission by business line (ADR-045)', () => {
         expect([line, leaked]).toEqual([line, []]);
       }
       const own = await request(http)
+        .get('/v1/commissions/rules?businessLine=PARTS')
+        .set('authorization', as(payee))
+        .expect(200);
+      expect(own.body.items.map((rule: { id: string }) => rule.id)).toContain(ruleOf.PARTS);
+      const disabled = await request(http)
         .get('/v1/commissions/rules?businessLine=CONSTRUCTION')
         .set('authorization', as(payee))
         .expect(200);
-      expect(own.body.items.map((rule: { id: string }) => rule.id)).toContain(ruleOf.CONSTRUCTION);
+      expect(disabled.body.items).toEqual([]);
     });
 
     it('answers 404 for another organization’s transaction, line and charge included', async () => {

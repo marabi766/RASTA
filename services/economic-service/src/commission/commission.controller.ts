@@ -78,8 +78,10 @@ export class CommissionController {
   @ApiOperation({
     summary: 'Commission rules that could apply to this organization',
     description:
-      'Platform-wide rules and this organization own. Never another organization negotiated ' +
-      'rate. **No commercial rate is seeded.** The pilot runs on an explicit 0% rule per ' +
+      'Returns platform-wide rules and rules negotiated for the caller’s organization. Each ' +
+      'specified business line and transaction type must be enabled in this deployment. ' +
+      'Filters match exactly, so a transaction type filter excludes line-wide rules. ' +
+      '**No commercial rate is seeded.** The pilot runs on an explicit 0% rule per ' +
       'business line, created by the operator before the release (docs/24 Q-08): a settlement ' +
       'priced by one reports `commissionRuleMatched: true` with nothing charged, and one whose ' +
       'line no active rule covers is refused with 422 NO_ACTIVE_RULE outside development and ' +

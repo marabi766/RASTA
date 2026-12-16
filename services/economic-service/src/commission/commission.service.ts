@@ -21,7 +21,7 @@ import { after, resolveCursor } from '../shared/cursor';
 import { databaseNow } from '../shared/database-clock';
 import { commissionApplicationsTotal } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { visibleTransactionTypes } from '../config/province-profile';
+import { moduleSelected, visibleTransactionTypes } from '../config/province-profile';
 import { ENV } from '../tokens';
 import type { BusinessLine, Prisma, TransactionType } from '../generated/prisma';
 import type { CreateCommissionRuleDto, UpdateCommissionRuleDto } from './dto';
@@ -527,8 +527,28 @@ export class CommissionService {
    * organization's negotiated rate, which is why this is not a plain
    * `findMany`.
    */
-  listRules(filter: { businessLine?: BusinessLine; transactionType?: TransactionType } = {}) {
+  async listRules(
+    filter: { businessLine?: BusinessLine; transactionType?: TransactionType } = {},
+  ): Promise<CommissionRuleRow[]> {
     const organizationId = getOrganizationId();
+    const profile = this.env.RASTA_PROVINCE_PROFILE;
+    const types: TransactionType[] = visibleTransactionTypes(profile).filter(
+      (type) => type !== 'WALLET_TOP_UP',
+    );
+    const lines: BusinessLine[] = [];
+    if (types.includes('MARKETPLACE_ORDER')) lines.push('PARTS');
+    // Demand aggregation alone does not enable commissionable procurement orders.
+    if (types.includes('PROCUREMENT_ORDER')) lines.push('PROCUREMENT');
+    if (moduleSelected(profile, 'insurance')) lines.push('INSURANCE');
+
+    if (lines.length === 0 && types.length === 0) return [];
+    if (filter.businessLine && !lines.includes(filter.businessLine)) return [];
+    if (filter.transactionType && !types.includes(filter.transactionType)) return [];
+
+    // ADR-045 makes line and type independent. Check both when present, including
+    // legacy type-only rules and line-wide rules, without admitting a null/null rule.
+    const enabledLine = { in: lines };
+    const enabledType = { in: types };
     return runUnscoped(
       'a tenant sees platform-wide rules and its own; the OR below is the scope',
       () =>
@@ -537,6 +557,13 @@ export class CommissionService {
             ...(filter.businessLine ? { businessLine: filter.businessLine } : {}),
             ...(filter.transactionType ? { transactionType: filter.transactionType } : {}),
             OR: [{ organizationId: null }, { organizationId }],
+            AND: {
+              OR: [
+                { businessLine: enabledLine, transactionType: null },
+                { businessLine: enabledLine, transactionType: enabledType },
+                { businessLine: null, transactionType: enabledType },
+              ],
+            },
           },
           orderBy: [
             { businessLine: { sort: 'asc', nulls: 'last' } },

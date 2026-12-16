@@ -6,7 +6,7 @@ import type { NextFunction, Request, Response } from 'express';
 import request from 'supertest';
 import { PrismaService } from '../prisma/prisma.service';
 import { INVALID_CURSOR_MESSAGE } from '../shared/cursor';
-import type { CommissionRow } from '../shared/views';
+import type { CommissionRow, CommissionRuleRow } from '../shared/views';
 import { ENV } from '../tokens';
 import { CommissionController } from './commission.controller';
 import { CommissionService } from './commission.service';
@@ -33,6 +33,66 @@ const scopeFor = (...types: string[]) => ({
   transaction: { transactionType: { in: ['WALLET_TOP_UP', ...types] } },
 });
 const procurementScope = scopeFor('PROCUREMENT_ORDER');
+
+function rule(
+  id: string,
+  businessLine: string | null,
+  transactionType: string | null,
+  organizationId: string | null = shared.organizationId,
+): CommissionRuleRow {
+  return {
+    id,
+    organizationId,
+    businessLine,
+    transactionType,
+    rateBasisPoints: 125,
+    minAmountMinor: null,
+    maxAmountMinor: 9007199254740993n,
+    validFrom: shared.appliedAt,
+    validTo: null,
+    status: 'ACTIVE',
+    label: null,
+  };
+}
+
+const rules = [
+  rule('parts-wide', 'PARTS', null, null),
+  rule('parts-own', 'PARTS', 'MARKETPLACE_ORDER'),
+  rule('parts-legacy', null, 'MARKETPLACE_ORDER'),
+  rule('rfq-wide', 'PROCUREMENT', null),
+  rule('rfq-own', 'PROCUREMENT', 'PROCUREMENT_ORDER'),
+  rule('rfq-legacy', null, 'PROCUREMENT_ORDER', null),
+  rule('parts-rfq', 'PARTS', 'PROCUREMENT_ORDER', null),
+  rule('rfq-parts', 'PROCUREMENT', 'MARKETPLACE_ORDER'),
+  rule('insurance-wide', 'INSURANCE', null),
+  rule('other-parts', 'PARTS', null, foreign.organizationId),
+  rule('other-rfq', 'PROCUREMENT', 'PROCUREMENT_ORDER', foreign.organizationId),
+  rule('disabled', 'LOGISTICS', null, null),
+  rule('wallet', null, 'WALLET_TOP_UP'),
+  rule('unclassified', null, null),
+];
+
+type Criterion = string | null | { in: string[] };
+interface RuleWhere {
+  organizationId?: Criterion;
+  businessLine?: Criterion;
+  transactionType?: Criterion;
+  OR?: RuleWhere[];
+  AND?: RuleWhere;
+}
+
+function matchesRule(row: CommissionRuleRow, where: RuleWhere): boolean {
+  for (const field of ['organizationId', 'businessLine', 'transactionType'] as const) {
+    const condition = where[field];
+    const value = row[field];
+    if (condition === undefined) continue;
+    if (condition !== null && typeof condition === 'object') {
+      if (value === null || !condition.in.includes(value)) return false;
+    } else if (condition !== value) return false;
+  }
+  if (where.AND && !matchesRule(row, where.AND)) return false;
+  return !where.OR || where.OR.some((branch) => matchesRule(row, branch));
+}
 
 // All fixtures share appliedAt and are already in descending id order.
 interface Query {
@@ -77,6 +137,11 @@ describe('commission HTTP visibility', () => {
     findFirst: jest.fn(async (query: Query) => visible(query)[0] ?? null),
     findMany: jest.fn(async (query: Query) => visible(query)),
   };
+  const commissionRule = {
+    findMany: jest.fn(async ({ where }: { where: RuleWhere }) =>
+      rules.filter((row) => matchesRule(row, where)),
+    ),
+  };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -84,7 +149,7 @@ describe('commission HTTP visibility', () => {
       providers: [
         CommissionService,
         RolesGuard,
-        { provide: PrismaService, useValue: { client: { commission } } },
+        { provide: PrismaService, useValue: { client: { commission, commissionRule } } },
         { provide: ENV, useValue: env },
       ],
     })
@@ -125,9 +190,68 @@ describe('commission HTTP visibility', () => {
   beforeEach(() => {
     commission.findFirst.mockClear();
     commission.findMany.mockClear();
+    commissionRule.findMany.mockClear();
     env.RASTA_PROVINCE_PROFILE = profile(['procurement', 'rfq']);
     roles = ['ORGANIZATION_ADMIN'];
   });
+
+  async function ruleIds(query: Record<string, string> = {}): Promise<string[]> {
+    const response = await request(app.getHttpServer())
+      .get(`${path}/rules`)
+      .query(query)
+      .expect(200);
+    return response.body.items.map((item: { id: string; maxAmountMinor: string }) => {
+      expect(item.maxAmountMinor).toBe('9007199254740993');
+      return item.id;
+    });
+  }
+
+  it.each([profile(['parts']), profile(['parts', 'procurement'])])(
+    'limits rules to parts without RFQ under %s',
+    async (selection) => {
+      env.RASTA_PROVINCE_PROFILE = selection;
+      expect(await ruleIds({ transactionType: 'PROCUREMENT_ORDER' })).toEqual([]);
+      expect(await ruleIds({ businessLine: 'PROCUREMENT' })).toEqual([]);
+      expect(commissionRule.findMany).not.toHaveBeenCalled();
+      expect(await ruleIds()).toEqual(['parts-wide', 'parts-own', 'parts-legacy']);
+      expect(await ruleIds({ businessLine: 'PARTS' })).toEqual(['parts-wide', 'parts-own']);
+      expect(await ruleIds({ transactionType: 'MARKETPLACE_ORDER' })).toEqual([
+        'parts-own',
+        'parts-legacy',
+      ]);
+    },
+  );
+
+  it('scopes RFQ rules to the caller and platform, including line-wide rules', async () => {
+    expect(await ruleIds()).toEqual(['rfq-wide', 'rfq-own', 'rfq-legacy']);
+    expect(await ruleIds({ businessLine: 'PROCUREMENT' })).toEqual(['rfq-wide', 'rfq-own']);
+    expect(await ruleIds({ transactionType: 'PROCUREMENT_ORDER' })).toEqual([
+      'rfq-own',
+      'rfq-legacy',
+    ]);
+    expect(await ruleIds({ businessLine: 'PARTS' })).toEqual([]);
+  });
+
+  it('intersects independent line and type filters when both domains are enabled', async () => {
+    env.RASTA_PROVINCE_PROFILE = profile(['parts', 'procurement', 'rfq']);
+    expect(await ruleIds({ businessLine: 'PARTS', transactionType: 'PROCUREMENT_ORDER' })).toEqual([
+      'parts-rfq',
+    ]);
+  });
+
+  it('allows insurance line-wide rules only with insurance selected', async () => {
+    env.RASTA_PROVINCE_PROFILE = profile(['insurance']);
+    expect(await ruleIds()).toEqual(['insurance-wide']);
+  });
+
+  it.each([undefined, profile(['procurement']), profile(['rfq']), profile(['parts', 'parts'])])(
+    'returns no rules for an absent, invalid or demand-only selection %s',
+    async (selection) => {
+      env.RASTA_PROVINCE_PROFILE = selection;
+      expect(await ruleIds()).toEqual([]);
+      expect(commissionRule.findMany).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([profile(['rewards']), profile(['parts', 'parts']), undefined])(
     'excludes all order and legacy charges under %s',
@@ -224,6 +348,8 @@ describe('commission HTTP visibility', () => {
     async (...denied) => {
       roles = denied;
       await request(app.getHttpServer()).get(path).expect(403);
+      await request(app.getHttpServer()).get(`${path}/rules`).expect(403);
+      expect(commissionRule.findMany).not.toHaveBeenCalled();
       expect(commission.findFirst).not.toHaveBeenCalled();
       expect(commission.findMany).not.toHaveBeenCalled();
     },
