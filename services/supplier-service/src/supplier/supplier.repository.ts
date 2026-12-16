@@ -143,6 +143,27 @@ export interface ReviewQueueFilter {
 export class SupplierRepository {
   constructor(private readonly prisma: PrismaService) {}
 
+  /** Decide from one database snapshot without loading evidence or suspension history. */
+  async isEligibleForOrder(organizationId: string): Promise<boolean> {
+    const row = await this.prisma.client.supplier.findFirst({
+      where: {
+        organizationId,
+        status: 'ACTIVE',
+        qualifications: {
+          some: {
+            organizationId,
+            capability: 'GOODS_SUPPLY',
+            state: 'APPROVED',
+            decidedAt: { not: null },
+          },
+        },
+        suspensions: { none: { organizationId, reinstatedAt: null } },
+      },
+      select: { organizationId: true },
+    });
+    return row?.organizationId === organizationId;
+  }
+
   // -- writes ---------------------------------------------------------------
 
   /**

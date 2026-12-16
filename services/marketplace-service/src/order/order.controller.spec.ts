@@ -9,6 +9,8 @@ import {
 } from '../shared/idempotency';
 import { OrderSupplierStanding } from './order-supplier-standing';
 import { OrderService } from './order.service';
+import type { EconomicClient } from '../economic/economic.client';
+import { createActivities } from '../temporal/activities';
 import type { OrderSagaClient } from '../temporal/saga.client';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { MarketplaceEnv } from '../config/env';
@@ -368,20 +370,13 @@ describe('targeted — the request identity of a command on one order', () => {
 });
 
 describe('POST /orders — supplier standing at placement', () => {
-  const seller = 'ORG_SELLER';
+  const seller = 'ORG-SELLER';
   const instant = '2026-01-01T00:00:00.000Z';
-  const approved = {
-    organizationId: seller,
-    contractingApprovedAt: null,
-    goodsSupplyApprovedAt: instant,
-    suspensions: [],
-    asOf: instant,
-  };
-  const suspension = { suspensionId: 'SUS_1', suspendedAt: instant, reinstatedAt: null };
-  const suspended = { ...approved, suspensions: [suspension] };
+  const approved = { organizationId: seller, eligible: true };
+  const suspended = { ...approved, eligible: false };
   const rendered = { lines: [{ offerId: 'OFR_1', offerVersion: 1, quantity: 2 }] };
 
-  function placement() {
+  function placement(offerVersion = 1) {
     const table = inMemoryKeyTable();
     const env = {
       MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
@@ -397,6 +392,10 @@ describe('POST /orders — supplier standing at placement', () => {
       supplierOrganizationId: seller,
       status: 'PENDING',
       totalAmountMinor: 400n,
+      correlationId: 'corr-placement',
+      economicTransactionId: null,
+      receiptConfirmedAt: null,
+      receiptConfirmedBy: null,
       currency: 'IRR',
       createdAt: new Date(instant),
       disputes: [],
@@ -420,7 +419,7 @@ describe('POST /orders — supplier standing at placement', () => {
           currency: 'IRR',
           available_quantity: 3,
           minimum_quantity: 1,
-          version: 1,
+          version: offerVersion,
           status: 'PUBLISHED',
           lead_time_days: 1,
         },
@@ -455,7 +454,18 @@ describe('POST /orders — supplier standing at placement', () => {
       expect(saga.start).not.toHaveBeenCalled();
       expect(table.rows.size).toBe(0);
     }
-    return { place, request, repository, events, saga, expectNoEffects, assertSimulated };
+    return {
+      place,
+      orders,
+      request,
+      repository,
+      events,
+      saga,
+      expectNoEffects,
+      assertSimulated,
+      tokens,
+      create: tx.order.create,
+    };
   }
 
   afterEach(() => {
@@ -488,22 +498,24 @@ describe('POST /orders — supplier standing at placement', () => {
       code: 'BUSINESS_RULE_VIOLATION',
       details: [expect.objectContaining({ code: 'SUPPLIER_NOT_ELIGIBLE' })],
     });
-    expect(h.request.mock.calls[0]?.[0]).toBe(
-      'http://supplier.invalid/v1/suppliers/standing-snapshot/' + seller,
-    );
+    const [url, init] = h.request.mock.calls[0]!;
+    expect(url).toBe('http://supplier.invalid/v1/suppliers/order-eligibility');
+    const headers = new Headers(init?.headers);
+    expect(headers.get('x-organization-id')).toBeNull();
+    expect(headers.get('authorization')).toBeNull();
+    const token = headers.get('x-internal-token')!;
+    await expect(h.tokens.verify(token, 'supplier-service')).resolves.toMatchObject({
+      callerService: 'marketplace-service',
+      purpose: 'SERVICE',
+      organizationId: seller,
+    });
     h.expectNoEffects();
   });
 
-  it('requires goods approval even for an approved contractor', async () => {
-    const h = placement();
-    h.request.mockResolvedValueOnce(
-      Response.json({
-        ...approved,
-        goodsSupplyApprovedAt: null,
-        contractingApprovedAt: instant,
-      }),
-    );
-    await expect(h.place()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+  it('refuses a stale price before asking for eligibility or reserving stock', async () => {
+    const h = placement(2);
+    await expect(h.place()).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+    expect(h.request).not.toHaveBeenCalled();
     h.expectNoEffects();
   });
 
@@ -511,11 +523,9 @@ describe('POST /orders — supplier standing at placement', () => {
     ['access denied', () => new Response(null, { status: 403 })],
     ['outage', () => new Response(null, { status: 503 })],
     ['invalid JSON', () => new Response('invalid')],
-    [
-      'missing approval field',
-      () => Response.json({ ...approved, goodsSupplyApprovedAt: undefined }),
-    ],
-    ['another seller', () => Response.json({ ...approved, organizationId: VICTIM_ORG })],
+    ['missing decision', () => Response.json({ organizationId: seller })],
+    ['non-boolean decision', () => Response.json({ ...approved, eligible: 'false' })],
+    ['another seller', () => Response.json({ ...approved, organizationId: 'ORG-OTHER' })],
     ['private fields', () => Response.json({ ...approved, reason: 'private' })],
   ] as const)('leaves no effects on unresolved standing (%s)', async (_label, response) => {
     const h = placement();
@@ -552,19 +562,19 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
   });
 
-  it('retries an unresolved read, then replays the committed result despite a suspension', async () => {
+  it('retries an outage and recovers a lost placement response even after suspension', async () => {
     const h = placement();
     h.request
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce(
-        Response.json({ ...approved, suspensions: [{ ...suspension, reinstatedAt: instant }] }),
-      )
+      .mockResolvedValueOnce(Response.json(approved))
       .mockImplementation(async () => Response.json(suspended));
     await expect(h.place()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
     h.expectNoEffects();
-    const committed = await h.place();
-    expect(committed).toMatchObject({ id: OWN_ORDER, status: 'PENDING', totalAmountMinor: '400' });
-    await expect(h.place()).resolves.toEqual(committed);
+    // The HTTP response is lost after the durable commit. Only the retry reaches the buyer.
+    await h.place();
+    const replay = await h.place();
+    expect(replay).toMatchObject({ id: OWN_ORDER, status: 'PENDING', totalAmountMinor: '400' });
+    expect(h.create).toHaveBeenCalledTimes(1);
     expect(h.repository.findForParty).toHaveBeenCalledWith(OWN_ORDER);
     expect(h.request).toHaveBeenCalledTimes(2);
     // A different buyer's identical key is a fresh placement.
@@ -572,5 +582,54 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
     expect(h.events.enqueue).toHaveBeenCalledTimes(1);
     expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER], [OWN_ORDER]]);
+
+    // Redelivery of the same scheduled activity after its completion response is lost.
+    const findSagaStep = jest.fn().mockResolvedValue(null);
+    const recordSagaStep = jest.fn();
+    Object.assign(h.repository, {
+      findSagaStep,
+      recordSagaStep,
+      claimHoldSend: async (_db: unknown, _order: unknown, holdNotAfter: string) => ({
+        holdNotAfter,
+        claims: 1,
+      }),
+      openSagaCall: async () => ({ generation: 1, started: true }),
+      confirmSagaCall: async () => undefined,
+    });
+    const createObligation = jest.fn(async () => ({ id: 'TXN_SIMULATED' }));
+    const readObligation = jest.fn(async () => ({ status: 'HELD', heldProven: true }));
+    let attempt = 1;
+    const activities = createActivities({
+      orders: h.orders,
+      economic: {
+        requiresOrderHoldDeadline: async () => true,
+        createObligation,
+        readObligation,
+      } as unknown as EconomicClient,
+      currentStep: () => ({ key: 'hold-1', scheduledAt: new Date(instant) }),
+      currentAttempt: () => attempt,
+    });
+    const deadline = '2026-01-02T00:00:00.000Z';
+    await activities.createObligation(replay.id, deadline);
+    expect(recordSagaStep).toHaveBeenCalledTimes(1);
+    const [db, owner, step, activity, result] = recordSagaStep.mock.calls[0]!;
+    expect(owner).toEqual({ id: OWN_ORDER, organizationId: BUYER_ORG });
+    findSagaStep.mockResolvedValue({ result });
+    attempt++;
+    await expect(activities.createObligation(replay.id, deadline)).resolves.toEqual({
+      transactionId: 'TXN_SIMULATED',
+    });
+    expect(findSagaStep).toHaveBeenLastCalledWith(db, owner, step, activity);
+    expect(createObligation).toHaveBeenCalledTimes(1);
+    expect(createObligation).toHaveBeenCalledWith({
+      orderId: OWN_ORDER,
+      buyerOrganizationId: BUYER_ORG,
+      supplierOrganizationId: seller,
+      totalAmountMinor: 400n,
+      currency: 'IRR',
+      correlationId: 'corr-placement',
+      holdNotAfter: deadline,
+    });
+    expect(readObligation).toHaveBeenCalledTimes(2);
   });
 });

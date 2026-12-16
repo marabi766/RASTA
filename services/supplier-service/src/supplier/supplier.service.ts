@@ -4,6 +4,7 @@ import type { CursorPage } from '@rasta/contracts';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import {
+  orderEligibilityOrganization,
   assertCallerIsConstructionService,
   assertCallerMayReadStandingOf,
   assertCanBrowseDirectory,
@@ -19,6 +20,7 @@ import type {
   ListQualifiedForQuery,
   RegisterSupplierDto,
   SearchSuppliersQuery,
+  OrderEligibility,
   StandingOf,
   StandingSnapshotPage,
   StandingSnapshotQuery,
@@ -194,6 +196,11 @@ export class SupplierService {
     });
 
     return page(rows as unknown as SupplierRow[], query.limit, toDirectoryView);
+  }
+
+  async orderEligibility(): Promise<OrderEligibility> {
+    const organizationId = orderEligibilityOrganization();
+    return { organizationId, eligible: await this.repository.isEligibleForOrder(organizationId) };
   }
 
   /**

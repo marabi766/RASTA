@@ -36,6 +36,7 @@ describe('supplier standing snapshot', () => {
     pending: apiTenant('SNAP-PENDING'),
     neverQualified: apiTenant('SNAP-NEVER'),
     goods: apiTenant('SNAP-GOODS'),
+    goodsSuspended: apiTenant('SNAP-GOODS-SUSPENDED'),
     goodsPending: apiTenant('SNAP-GOODS-PENDING'),
     both: apiTenant('SNAP-BOTH'),
   };
@@ -142,6 +143,10 @@ describe('supplier standing snapshot', () => {
 
     await register('goods', ['GOODS_SUPPLY']);
     await qualify('goods', 'GOODS_SUPPLY', true);
+
+    await register('goodsSuspended', ['GOODS_SUPPLY']);
+    await qualify('goodsSuspended', 'GOODS_SUPPLY', true);
+    await suspend('goodsSuspended');
 
     await register('goodsPending', ['GOODS_SUPPLY']);
     await qualify('goodsPending', 'GOODS_SUPPLY', false);
@@ -279,6 +284,45 @@ describe('supplier standing snapshot', () => {
         api.prisma.client.suspension.findFirst({ where: { supplierId: ids.suspended } }),
       );
       expect(mine.suspensions.map((s) => s.suspensionId)).toEqual([row!.id]);
+    });
+  });
+
+  describe('direct order eligibility', () => {
+    const path = '/v1/suppliers/order-eligibility';
+    const token = (organizationId: string) =>
+      internalToken('marketplace-service', { organizationId });
+
+    it('only discloses a decision for the signed seller', async () => {
+      for (const organizationId of [
+        orgs.goods,
+        orgs.goodsSuspended,
+        orgs.goodsPending,
+        orgs.approved,
+        platformOrg,
+      ]) {
+        const response = await http()
+          .get(path)
+          .set('x-internal-token', await token(organizationId))
+          .expect(200);
+        expect(response.headers['cache-control']).toBe('no-store');
+        expect(response.body).toEqual({ organizationId, eligible: organizationId === orgs.goods });
+      }
+    });
+
+    it('refuses users, other services and a conflicting tenant header', async () => {
+      await http().get(path).set('authorization', asPlatform()).expect(403);
+      await http()
+        .get(path)
+        .set(
+          'x-internal-token',
+          await internalToken('procurement-service', { organizationId: orgs.goods }),
+        )
+        .expect(403);
+      await http()
+        .get(path)
+        .set('x-internal-token', await token(orgs.approved))
+        .set('x-organization-id', orgs.goods)
+        .expect(403);
     });
   });
 

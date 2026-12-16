@@ -1,4 +1,6 @@
 import { isRastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
+import { SupplierRepository } from './supplier.repository';
+import { orderEligibilitySchema } from './dto';
 import { SupplierService } from './supplier.service';
 import {
   aQualification,
@@ -435,6 +437,57 @@ describe('the standing reads check their caller in the service too, not only in 
       } as unknown as RequestContext,
       fn,
     );
+
+  it('requires a valid signed seller and marketplace identity before the order read', async () => {
+    const { service } = harness();
+    const read = () => service.orderEligibility();
+    for (const seller of [undefined, 'not-an-organization']) {
+      expect(await codeOf(() => asService('marketplace-service', read, seller))).toBe('FORBIDDEN');
+    }
+    expect(await codeOf(() => asService('procurement-service', read, 'ORG-SELLER'))).toBe(
+      'FORBIDDEN',
+    );
+    expect(await codeOf(() => asRole('ORG-SELLER', ['PLATFORM_ADMIN'], read))).toBe('FORBIDDEN');
+  });
+
+  it('checks one active goods seller with no open suspension and returns only its decision', async () => {
+    const organizationId = 'ORG-SELLER';
+    const findFirst = jest
+      .fn()
+      .mockResolvedValueOnce({ organizationId })
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ organizationId: 'ORG-OTHER' })
+      .mockRejectedValueOnce(new Error('offline'));
+    const prisma = new FakePrisma();
+    const repository = new SupplierRepository({ client: { supplier: { findFirst } } } as never);
+    const service = new SupplierService(
+      prisma.asPrismaService(),
+      repository,
+      new FakeEvents(prisma).asEventPublisher(),
+    );
+    const read = () =>
+      asService('marketplace-service', () => service.orderEligibility(), organizationId);
+    expect(orderEligibilitySchema.parse(await read())).toEqual({ organizationId, eligible: true });
+    expect(findFirst).toHaveBeenCalledWith({
+      where: {
+        organizationId,
+        status: 'ACTIVE',
+        qualifications: {
+          some: {
+            organizationId,
+            state: 'APPROVED',
+            capability: 'GOODS_SUPPLY',
+            decidedAt: { not: null },
+          },
+        },
+        suspensions: { none: { organizationId, reinstatedAt: null } },
+      },
+      select: { organizationId: true },
+    });
+    await expect(read()).resolves.toEqual({ organizationId, eligible: false });
+    await expect(read()).resolves.toEqual({ organizationId, eligible: false });
+    await expect(read()).rejects.toThrow('offline');
+  });
 
   it('refuses procurement-service the paged snapshot, before anything is read', async () => {
     const h = harness();

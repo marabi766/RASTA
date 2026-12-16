@@ -1,4 +1,14 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Header,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AllowService, Roles, zodPipe } from '@rasta/nest-common';
 import { SupplierService } from './supplier.service';
@@ -17,6 +27,7 @@ import {
   suspendSupplierSchema,
   type ApproveQualificationDto,
   type ListQualifiedForQuery,
+  type OrderEligibility,
   type RegisterSupplierDto,
   type ReinstateSupplierDto,
   type RejectQualificationDto,
@@ -29,6 +40,7 @@ import {
 import {
   DIRECTORY_ROLES,
   PLATFORM_ROLES,
+  ORDER_ELIGIBILITY_CALLER,
   STANDING_OF_CALLERS,
   SUPPLIER_SIDE_ROLES,
 } from '../access/access';
@@ -105,6 +117,18 @@ export class SupplierController {
   })
   async search(@Query(zodPipe(searchSuppliersQuerySchema)) query: SearchSuppliersQuery) {
     return this.suppliers.search(query);
+  }
+
+  @Get('order-eligibility')
+  @AllowService(ORDER_ELIGIBILITY_CALLER)
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({
+    summary: 'Check the signed seller for a direct order',
+    description:
+      'Only marketplace-service with a seller-bound service token. Returns false for an unknown, suspended or unapproved goods supplier. No profile or history is returned.',
+  })
+  orderEligibility(): Promise<OrderEligibility> {
+    return this.suppliers.orderEligibility();
   }
 
   @Get('standing-snapshot')
