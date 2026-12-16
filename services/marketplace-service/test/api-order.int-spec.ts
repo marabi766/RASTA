@@ -17,6 +17,7 @@ import {
   type ApiHarness,
 } from './api-helpers';
 import { cleanup, testEnv } from './helpers';
+import { OTHER_SUPPLIER } from './order-upstreams';
 import { expectNotDisclosed, recordCalls } from '@rasta/testing';
 import { ORDER_NOTE_NOT_STORED, RECEIPT_NOTE_NOT_STORED } from '../src/order/dto';
 import { OrderSagaClient } from '../src/temporal/saga.client';
@@ -452,6 +453,7 @@ describe('order API', () => {
 
     it.each([
       ['simulated', 'suspended', 422, 'BUSINESS_RULE_VIOLATION'],
+      ['simulated', 'wrong-tenant', 503, 'UPSTREAM_UNAVAILABLE'],
       ['simulated', 'unavailable', 503, 'UPSTREAM_UNAVAILABLE'],
       ['not-simulated', 'eligible', 503, 'UPSTREAM_UNAVAILABLE'],
       ['unavailable', 'eligible', 503, 'UPSTREAM_UNAVAILABLE'],
@@ -473,6 +475,7 @@ describe('order API', () => {
             .send({ lines: [{ offerId, offerVersion: 1, quantity: 2 }] })
             .expect(status);
           expect(response.body.code).toBe(code);
+          expectNotDisclosed(response.body, [OTHER_SUPPLIER, supplierOrg, '250000']);
           if (supplierMode === 'suspended') {
             expect(response.body.details).toEqual([
               expect.objectContaining({ path: 'lines', code: 'SUPPLIER_NOT_ELIGIBLE' }),

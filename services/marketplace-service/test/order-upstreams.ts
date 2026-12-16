@@ -1,3 +1,4 @@
+import { organizationIdSchema } from '@rasta/contracts';
 import { InternalTokenService } from '@rasta/nest-common';
 import { once } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -5,11 +6,12 @@ import type { AddressInfo } from 'node:net';
 
 const CAPABILITIES = '/v1/transactions/capabilities';
 const ELIGIBILITY = '/v1/suppliers/order-eligibility';
+export const OTHER_SUPPLIER = organizationIdSchema.parse('ORG-TEST-OTHER-SELLER');
 
 export interface OrderUpstreams {
   readonly url: string;
   economic: 'simulated' | 'not-simulated' | 'unavailable';
-  supplier: 'eligible' | 'suspended' | 'unavailable';
+  supplier: 'eligible' | 'suspended' | 'wrong-tenant' | 'unavailable';
   readonly capabilityChecks: string[];
   readonly eligibilityChecks: string[];
   reset(): void;
@@ -59,6 +61,9 @@ export async function startOrderUpstreams(
     }
     fixture.eligibilityChecks.push(organizationId);
     if (fixture.supplier === 'unavailable') return send(503);
+    if (fixture.supplier === 'wrong-tenant' && organizationId === eligibleSupplier) {
+      return send(200, { organizationId: OTHER_SUPPLIER, eligible: true });
+    }
     return send(200, {
       organizationId,
       eligible: organizationId === eligibleSupplier && fixture.supplier === 'eligible',

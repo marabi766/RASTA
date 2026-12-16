@@ -53,6 +53,16 @@ describe('signed order placement probes', () => {
     expect(upstreams.eligibilityChecks).toEqual([seller, buyer]);
   });
 
+  it('rejects a valid approval naming a different supplier than the signed tenant', async () => {
+    upstreams.supplier = 'wrong-tenant';
+    await asActor({ organizationId: buyer }, async () => {
+      await expect(standing.assertEligible(seller)).rejects.toMatchObject({
+        code: 'UPSTREAM_UNAVAILABLE',
+      });
+    });
+    expect(upstreams.eligibilityChecks).toEqual([seller]);
+  });
+
   it('rechecks changes in simulation, suspension and availability without cached approvals', async () => {
     await asActor({ organizationId: buyer }, async () => {
       await economic.assertSimulated(buyer);
