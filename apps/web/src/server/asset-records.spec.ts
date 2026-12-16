@@ -320,19 +320,35 @@ describe('sending', () => {
   }
 
   const POLICY_BODY = {
-    policyNumber: 'POL-1',
-    insurerName: 'بیمه ایران',
+    policyNumber: 'POL-۱',
+    insurerName: 'بيـمه  ايران',
     coverage: 'THIRD_PARTY' as const,
     validFrom: '2026-09-30T20:30:00.000Z',
     validTo: '2027-09-30T20:30:00.000Z',
   };
   const INSPECTION_BODY = {
-    certificateNo: 'INSP-1',
+    certificateNo: 'INSP-۱',
     inspectedAt: '2026-09-19T20:30:00.000Z',
     validTo: '2027-09-19T20:30:00.000Z',
     result: 'PASSED' as const,
   };
-  const CREATED = { id: 'INS_01J', policyNumber: 'POL-1' };
+  const CREATED = {
+    ...POLICY_BODY,
+    id: 'INS_01J',
+    policyNumber: 'POL-1',
+    insurerName: 'بیمه ایران',
+    premiumMinor: null,
+    insuredValueMinor: null,
+    status: 'ACTIVE',
+    daysUntilExpiry: 32,
+  };
+  const INSPECTION_CREATED = {
+    ...INSPECTION_BODY,
+    id: 'INSP_01J',
+    centerName: null,
+    notes: null,
+    daysUntilExpiry: -1,
+  };
 
   it.each([
     [
@@ -340,19 +356,25 @@ describe('sending', () => {
       'insurance-policies',
       (impl: typeof fetch) => recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abc', impl),
       POLICY_BODY,
+      CREATED,
     ],
     [
       'an inspection',
       'inspections',
       (impl: typeof fetch) => recordInspection(SESSION, ASSET, INSPECTION_BODY, 'sub_abc', impl),
       INSPECTION_BODY,
+      INSPECTION_CREATED,
     ],
   ])(
     '%s: a POST to its own path, under the submission id as the key, with the token',
-    async (_what, path, call, body) => {
-      const { impl, calls } = recording(201, CREATED);
+    async (_what, path, call, body, reply) => {
+      const { impl, calls } = recording(201, reply);
 
-      expect(await call(impl)).toMatchObject({ kind: 'CREATED', data: { id: 'INS_01J' } });
+      expect(await call(impl)).toEqual({
+        kind: 'CREATED',
+        data: { id: reply.id },
+        correlationId: calls[0]!.headers['x-correlation-id'],
+      });
 
       expect(calls).toHaveLength(1);
       expect(calls[0]).toMatchObject({
@@ -364,6 +386,75 @@ describe('sending', () => {
       expect(calls[0]!.headers.authorization).toBe(`Bearer ${ACCESS_TOKEN_VALUE}`);
     },
   );
+
+  it.each([
+    { id: ' ' },
+    { policyNumber: 'POL-۱' },
+    { insurerName: 'بیمه دیگر' },
+    { coverage: 'COMPREHENSIVE' },
+    { premiumMinor: '0' },
+    { insuredValueMinor: undefined },
+    { validFrom: INSPECTION_BODY.inspectedAt },
+    { validTo: INSPECTION_BODY.validTo },
+    { status: 'CANCELLED' },
+    { daysUntilExpiry: 1.5 },
+    { organizationId: 'ORG_OTHER' },
+  ])('does not confirm a policy with %j', async (change) => {
+    const { impl, calls } = recording(201, { ...CREATED, ...change });
+    expect(await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_a', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: calls[0]!.headers['x-correlation-id'],
+    });
+  });
+
+  it('compares exact rial strings including zero and values beyond safe integer precision', async () => {
+    const amounts = { premiumMinor: '0', insuredValueMinor: '9007199254740993' };
+    const send = (change: object) =>
+      recordInsurancePolicy(
+        SESSION,
+        ASSET,
+        { ...POLICY_BODY, ...amounts },
+        'sub_a',
+        recording(201, { ...CREATED, ...amounts, ...change }).impl,
+      );
+    expect((await send({})).kind).toBe('CREATED');
+    expect((await send({ premiumMinor: null })).kind).toBe('UNKNOWN_OUTCOME');
+    expect((await send({ premiumMinor: 0 })).kind).toBe('UNKNOWN_OUTCOME');
+    expect((await send({ insuredValueMinor: '9007199254740992' })).kind).toBe('UNKNOWN_OUTCOME');
+  });
+
+  it.each([
+    { id: '' },
+    { certificateNo: 'INSP-1' },
+    { centerName: undefined },
+    { inspectedAt: POLICY_BODY.validFrom },
+    { validTo: POLICY_BODY.validTo },
+    { result: 'FAILED' },
+    { notes: '' },
+    { daysUntilExpiry: undefined },
+    { assetId: 'AST_OTHER' },
+  ])('does not confirm an inspection with %j', async (change) => {
+    const { impl, calls } = recording(201, { ...INSPECTION_CREATED, ...change });
+    expect(await recordInspection(SESSION, ASSET, INSPECTION_BODY, 'sub_a', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: calls[0]!.headers['x-correlation-id'],
+    });
+  });
+
+  it('requires submitted inspection text to survive the write', async () => {
+    const text = { centerName: 'مرکز ۱', notes: 'یادداشت' };
+    const send = (change: object) =>
+      recordInspection(
+        SESSION,
+        ASSET,
+        { ...INSPECTION_BODY, ...text },
+        'sub_a',
+        recording(201, { ...INSPECTION_CREATED, ...text, ...change }).impl,
+      );
+    expect((await send({})).kind).toBe('CREATED');
+    expect((await send({ centerName: 'مرکز 1' })).kind).toBe('UNKNOWN_OUTCOME');
+    expect((await send({ notes: null })).kind).toBe('UNKNOWN_OUTCOME');
+  });
 
   it('sends the same key and body for the same submission every time, which is what makes a replay a replay', async () => {
     const { impl, calls } = recording(201, CREATED);

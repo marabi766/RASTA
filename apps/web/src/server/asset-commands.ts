@@ -402,10 +402,10 @@ export const UPDATE_ASSET_FIELD_MAPPING: FieldMapping<UpdateAssetField> = {
   },
 };
 
-// Mirror asset-service's canonicalIdentifier only when checking the stored tag.
+// Mirror asset-service's canonicalIdentifier when checking stored identifiers.
 // Case, punctuation and ZWNJ remain significant. The request keeps its original spelling.
-function storedAssetTag(tag: string): string {
-  return toLatinDigits(normalizePersianLetters(tag.normalize('NFKC')))
+export function canonicalAssetIdentifier(value: string): string {
+  return toLatinDigits(normalizePersianLetters(value.normalize('NFKC')))
     .replace(/ـ/g, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -424,7 +424,7 @@ function updateConfirmation(
     const value = request[field];
     if (value === undefined) continue;
     fields[field] = z.literal(
-      field === 'assetTag' && typeof value === 'string' ? storedAssetTag(value) : value,
+      field === 'assetTag' && typeof value === 'string' ? canonicalAssetIdentifier(value) : value,
     );
   }
   if (

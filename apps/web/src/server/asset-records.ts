@@ -22,7 +22,12 @@ import {
 } from '@/lib/format';
 import { MAX_AMOUNT_MINOR } from '@/lib/repair-order-fields';
 
-import { ASSET_DISPLAY_TEXT, firstIssuePerField, readFields } from './asset-commands';
+import {
+  ASSET_DISPLAY_TEXT,
+  canonicalAssetIdentifier,
+  firstIssuePerField,
+  readFields,
+} from './asset-commands';
 import { readFromGateway, type ReadResult } from './assets';
 import { BIDI_CONTROL, localDateToIso } from './drivers';
 import { webServerEnv } from './env';
@@ -530,8 +535,46 @@ export const RECORD_INSPECTION_FIELD_MAPPING = mappingOf<RecordInspectionField>(
 // Sending
 // ---------------------------------------------------------------------------
 
-const answerSchema = z.object({ id: z.string().min(1) });
-export type WrittenRecord = z.infer<typeof answerSchema>;
+export type WrittenRecord = { id: string };
+
+// A replay carries the original countdown. Validate its shape without recalculating it.
+const recordFields = {
+  id: z.string().regex(/^\S+$/u),
+  daysUntilExpiry: z.number().int(),
+};
+
+// The forms already produce UTC instants and exact decimal rial strings. Require
+// explicit nulls for omitted inputs, even where the list reader tolerates omissions.
+function policyConfirmation(body: RecordPolicyBody): z.ZodType<WrittenRecord> {
+  return z
+    .strictObject({
+      ...recordFields,
+      policyNumber: z.literal(canonicalAssetIdentifier(body.policyNumber)),
+      insurerName: z.literal(canonicalAssetIdentifier(body.insurerName)),
+      coverage: z.literal(body.coverage),
+      premiumMinor: z.literal(body.premiumMinor ?? null),
+      insuredValueMinor: z.literal(body.insuredValueMinor ?? null),
+      validFrom: z.literal(body.validFrom),
+      validTo: z.literal(body.validTo),
+      status: z.literal('ACTIVE'),
+    })
+    .transform(({ id }) => ({ id }));
+}
+
+function inspectionConfirmation(body: RecordInspectionBody): z.ZodType<WrittenRecord> {
+  // Certificate numbers keep their submitted digits in asset-service.
+  return z
+    .strictObject({
+      ...recordFields,
+      certificateNo: z.literal(body.certificateNo),
+      centerName: z.literal(body.centerName ?? null),
+      inspectedAt: z.literal(body.inspectedAt),
+      validTo: z.literal(body.validTo),
+      result: z.literal(body.result),
+      notes: z.literal(body.notes ?? null),
+    })
+    .transform(({ id }) => ({ id }));
+}
 
 function post<F extends string>(
   session: WebSession,
@@ -539,6 +582,7 @@ function post<F extends string>(
   collection: 'insurance-policies' | 'inspections',
   body: object,
   submissionId: string,
+  schema: z.ZodType<WrittenRecord>,
   mapping: FieldMapping<F>,
   fetchImpl?: typeof fetch,
 ): Promise<WriteResult<WrittenRecord, F>> {
@@ -549,7 +593,7 @@ function post<F extends string>(
     // The bound submission id is the `Idempotency-Key`: asset-service stores the
     // answer under it, so a second send is the first one's response.
     submissionId,
-    schema: answerSchema,
+    schema,
     mapping,
     fetchImpl,
   });
@@ -561,13 +605,14 @@ export const recordInsurancePolicy = (
   body: RecordPolicyBody,
   submissionId: string,
   fetchImpl?: typeof fetch,
-) =>
+): Promise<WriteResult<WrittenRecord, RecordPolicyField>> =>
   post(
     session,
     assetId,
     'insurance-policies',
     body,
     submissionId,
+    policyConfirmation(body),
     RECORD_POLICY_FIELD_MAPPING,
     fetchImpl,
   );
@@ -578,13 +623,14 @@ export const recordInspection = (
   body: RecordInspectionBody,
   submissionId: string,
   fetchImpl?: typeof fetch,
-) =>
+): Promise<WriteResult<WrittenRecord, RecordInspectionField>> =>
   post(
     session,
     assetId,
     'inspections',
     body,
     submissionId,
+    inspectionConfirmation(body),
     RECORD_INSPECTION_FIELD_MAPPING,
     fetchImpl,
   );

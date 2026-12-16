@@ -342,6 +342,60 @@ describe.each(CASES)('$name', (testCase) => {
   });
 
   describe('a double submit', () => {
+    it.each(['ID only', 'different premium or result'])(
+      'keeps the signed submission unconfirmed on fresh and replayed 201 replies with %s',
+      async (mismatch) => {
+        const gateway =
+          jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records');
+        const reply =
+          mismatch === 'ID only'
+            ? { id: 'REC_1' }
+            : {
+                id: 'REC_1',
+                daysUntilExpiry: 32,
+                ...testCase.body,
+                ...(testCase.record === 'policy'
+                  ? { status: 'ACTIVE', insuredValueMinor: null, premiumMinor: '120000001' }
+                  : { notes: null, result: 'FAILED' }),
+              };
+        const requests: Headers[] = [];
+        const fetchImpl: typeof fetch = async (_url, init) => {
+          requests.push(new Headers(init?.headers));
+          return Response.json(reply, { status: 201 });
+        };
+        testCase.send.mockImplementation((session, assetId, body, key) =>
+          testCase.record === 'policy'
+            ? gateway.recordInsurancePolicy(session, assetId, body, key, fetchImpl)
+            : gateway.recordInspection(session, assetId, body, key, fetchImpl),
+        );
+        const submission = mintSubmissionId(SESSION);
+        const form = formData(testCase, undefined, { submission });
+        const first = await submit(form);
+        const state = {
+          kind: 'UNCONFIRMED',
+          submissionId: submission,
+          correlationId: requests[0]!.get('x-correlation-id')!,
+        } as const;
+        const retry =
+          testCase.record === 'policy'
+            ? actions.submitRecordPolicy
+            : actions.submitRecordInspection;
+        expect(first).toEqual(state);
+        expect(await retry(ASSET_ID, state, form)).toEqual(state);
+        expect(requests.map((headers) => headers.get('idempotency-key'))).toEqual([
+          submission,
+          submission,
+        ]);
+        for (const [index, headers] of requests.entries()) {
+          expect(await testCase.send.mock.results[index]!.value).toEqual({
+            kind: 'UNKNOWN_OUTCOME',
+            correlationId: headers.get('x-correlation-id'),
+          });
+        }
+        expect(redirect).not.toHaveBeenCalled();
+      },
+    );
+
     it('carries the same submission id both times, so the service answers the second with the first’s result', async () => {
       const submission = mintSubmissionId(SESSION);
       await redirectedTo(submit(formData(testCase, undefined, { submission })));
