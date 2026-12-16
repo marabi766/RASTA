@@ -25,7 +25,7 @@ import {
   type PolicySnapshot,
 } from './policy.state-machine';
 
-interface PolicyScope {
+export interface PolicyScope {
   readonly workflowKey: typeof WORKFLOW;
   readonly organizationId: string;
   readonly authored: boolean;
@@ -144,19 +144,23 @@ export class PurchaseOrderPolicies {
     return Object.freeze({ workflowKey: WORKFLOW, status: 'PENDING_PLATFORM_APPROVAL' });
   }
 
-  read(policy: PolicyRecord): PolicyView {
+  detailScope(): PolicyScope | { readonly platform: true; readonly workflowKey: typeof WORKFLOW } {
     this.person();
-    const { view } = policy;
-    if (view.workflowKey !== WORKFLOW) throw RastaError.notFound(RESOURCE);
-    if (getContext().roles.includes(PLATFORM)) return view;
-    let scope: PolicyScope;
+    if (getContext().roles.includes(PLATFORM)) return { platform: true, workflowKey: WORKFLOW };
     try {
-      scope = this.visibility();
+      return this.visibility();
     } catch (error) {
       if (error instanceof RastaError && error.status === 403) throw RastaError.notFound(RESOURCE);
       throw error;
     }
+  }
+
+  read(policy: PolicyRecord): PolicyView {
+    const scope = this.detailScope();
+    const { view } = policy;
+    if (view.workflowKey !== scope.workflowKey) throw RastaError.notFound(RESOURCE);
     if (
+      'platform' in scope ||
       (scope.authored && scope.organizationId === view.authorOrganizationId) ||
       (scope.governed && scope.organizationId === view.organizationId)
     )

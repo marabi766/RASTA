@@ -3,9 +3,10 @@ import { Injectable } from '@nestjs/common';
 import { RastaError, getContext, runUnscoped } from '@rasta/nest-common';
 import { z } from 'zod';
 import { EventPublisher } from '../events/publisher';
-import type { PurchaseOrderPolicy } from '../generated/prisma';
+import type { Prisma, PurchaseOrderPolicy } from '../generated/prisma';
 import type { ExtendedPrismaClient as Client } from '../prisma/prisma.service';
-import { policyDraft } from './dto';
+import { policyDraft, type PolicyQuery } from './dto';
+import type { PolicyScope, PurchaseOrderPolicies } from './policy.service';
 import {
   PLATFORM,
   RESOURCE,
@@ -64,6 +65,33 @@ function decode(row: PurchaseOrderPolicy): PolicyRecord {
   });
 }
 
+type Where = Prisma.PurchaseOrderPolicyWhereInput;
+type PendingScope = ReturnType<PurchaseOrderPolicies['pendingScope']>;
+type DetailScope = ReturnType<PurchaseOrderPolicies['detailScope']>;
+
+function readRows(
+  scope: DetailScope | PendingScope,
+  read: () => Promise<PurchaseOrderPolicy[]>,
+): Promise<PurchaseOrderPolicy[]> {
+  // Buyer-only reads keep Prisma's tenant guard in addition to the explicit predicate.
+  if ('authored' in scope && !scope.authored) return read();
+  return runUnscoped(
+    'ADR-070 §6: selected author may govern other buyers. Only platform reviewers can read the pending queue or a policy by ID across organizations.',
+    read,
+  );
+}
+
+function visible(scope: PolicyScope): Where {
+  const { organizationId, workflowKey } = scope;
+  return {
+    workflowKey,
+    OR: [
+      ...(scope.authored ? [{ authorOrganizationId: organizationId }] : []),
+      ...(scope.governed ? [{ organizationId }] : []),
+    ],
+  };
+}
+
 export interface PolicyTarget {
   organizationId: string;
   id: string;
@@ -79,6 +107,40 @@ export interface PolicyAudit {
 @Injectable()
 export class PolicyRepository {
   constructor(private readonly events: EventPublisher) {}
+
+  async page(
+    client: Client,
+    scope: PolicyScope | PendingScope,
+    query: PolicyQuery,
+  ): Promise<PolicyRecord[]> {
+    const where: Where =
+      'status' in scope
+        ? { workflowKey: scope.workflowKey, status: scope.status }
+        : { ...visible(scope), ...(query.status && { status: query.status }) };
+    // Seek on the complete key without looking up an arbitrary cursor row.
+    if (query.cursor) {
+      const [id, organizationId] = query.cursor;
+      where.AND = { OR: [{ id: { lt: id } }, { id, organizationId: { lt: organizationId } }] };
+    }
+    const rows = await readRows(scope, () =>
+      client.purchaseOrderPolicy.findMany({
+        where,
+        orderBy: [{ id: 'desc' }, { organizationId: 'desc' }],
+        take: query.limit + 1,
+      }),
+    );
+    return rows.map(decode);
+  }
+
+  async detail(client: Client, scope: DetailScope, id: string): Promise<PolicyRecord> {
+    const filter = 'platform' in scope ? { workflowKey: scope.workflowKey } : visible(scope);
+    // The URL names only an ID. Refuse ambiguous matches across visible buyers.
+    const rows = await readRows(scope, () =>
+      client.purchaseOrderPolicy.findMany({ where: { ...filter, id }, take: 2 }),
+    );
+    if (rows.length !== 1 || !rows[0]) throw RastaError.notFound(RESOURCE);
+    return decode(rows[0]);
+  }
 
   async get(client: Client, target: PolicyTarget): Promise<PolicyRecord> {
     const row = await runUnscoped(ACCESS, () =>

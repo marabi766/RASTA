@@ -47,6 +47,8 @@ import { ProcurementAccess } from './access/access';
 import { PolicyHierarchy } from './policy/policy-hierarchy.client';
 import { PolicyRepository } from './policy/policy.repository';
 import { PolicyReconciliation } from './policy/policy-reconciliation';
+import { PolicyReadController } from './policy/policy-read.controller';
+import { PolicyQueries } from './policy/policy.queries';
 import { PolicyCommands } from './policy/policy.commands';
 import { PurchaseOrderPolicies } from './policy/policy.service';
 import { DemandRepository } from './demand/demand.repository';
@@ -97,6 +99,10 @@ import {
   windowSweepOldestDueAgeSeconds,
 } from './observability/metrics';
 
+// ADR-070 PR 11. Keep routes out of the running API and OpenAPI until the
+// policy migration and its isolation checks have been approved.
+const POLICY_STORAGE_READY = false;
+
 /**
  * procurement-service wiring (COM-007 PRs 1 to 3 and 6, ADR-070).
  *
@@ -124,6 +130,7 @@ import {
  */
 @Module({
   controllers: [
+    ...(POLICY_STORAGE_READY ? [PolicyReadController] : []),
     DemandController,
     AggregationController,
     AggregationRfqController,
@@ -179,6 +186,7 @@ import {
     PurchaseOrderPolicies,
     PolicyRepository,
     PolicyCommands,
+    ...(POLICY_STORAGE_READY ? [PolicyQueries] : []),
     {
       provide: PolicyReconciliation,
       inject: [PrismaService, PolicyCommands, ENV, LOGGER],

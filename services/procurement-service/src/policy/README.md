@@ -6,6 +6,20 @@ from approval of a particular purchase. The eight policy routes remain in the
 [planned API](../../../../docs/api/procurement-service.planned.openapi.json).
 The internal command boundary has no HTTP handler or order issuer.
 
+## Read routes awaiting migration
+
+`POLICY_STORAGE_READY` in `AppModule` keeps the three GET routes unregistered.
+The HTTP tests register them in isolation with synthetic rows. Keep the published
+API unchanged until the storage checks below pass.
+
+The organization list filters by workflow, permitted author or buyer and optional
+status before fetching one extra row. Even a platform administrator selects an
+organization for this list. The separate platform queue fixes the status to
+`PENDING_PLATFORM_APPROVAL`. Both return only policy views and a nullable cursor.
+Clients pass the cursor back unchanged. The buyer breaks ties between identical
+policy IDs within a workflow. Detail returns 404 for zero or multiple visible
+matches because its URL identifies only a policy ID.
+
 ## Decisions available to procurement
 
 - `PurchaseOrderPolicies` takes the actor and selected organization from verified request
@@ -89,9 +103,10 @@ handler nor the sweep can approve a policy or issue an order.
    topic, dead-letter topic and monitoring before binding an `EventConsumer` on
    `rasta.organization.v1` to `PolicyReconciliation.handle`. Verify real delivery,
    replay, recovery and buyer enrollment. The handler currently has no Kafka binding.
-4. Bind the eight routes with existing authentication, CSRF, object checks, validated
-   DTOs, idempotency, refusal audit and API tests. Verify isolation, retry and concurrent
-   replacement against storage before promoting the planned contract.
+4. Bind the five command routes and enable the three read routes. Preserve authentication,
+   CSRF, object checks, validated DTOs, idempotency and refusal audit. Verify isolation,
+   retry and concurrent replacement against storage in API tests before promoting the
+   planned contract.
 
 ## Separate issuance gates
 
