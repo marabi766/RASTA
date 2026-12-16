@@ -17,6 +17,13 @@ describe('purchase order policy hierarchy', () => {
   const scope = 'ORG-UNION';
   const id = 'ORG-BUYER';
   const missing = { code: 'NOT_FOUND', message: 'Organization not found' };
+  const envelope = {
+    ...missing,
+    correlationId: 'corr',
+    traceId: 'test-trace',
+    timestamp: '2026-01-01T00:00:00.000Z',
+    path: '/v1/organizations/' + id,
+  };
   const unavailable = { status: 503, code: 'UPSTREAM_UNAVAILABLE' };
   function check(target = id): Promise<number | null> {
     return runWithContext(
@@ -47,9 +54,21 @@ describe('purchase order policy hierarchy', () => {
       organizationId: scope,
     });
   });
-  it('accepts only a confirmed organization absence as outside scope', async () => {
-    transport.mockResolvedValue(Response.json(missing, { status: 404 }));
+  it.each([missing, envelope])('accepts confirmed organization absence %#', async (body) => {
+    transport.mockResolvedValue(Response.json(body, { status: 404 }));
     await expect(check()).resolves.toBeNull();
+  });
+  it.each([
+    { id },
+    { id: 'ORG-OTHER' },
+    { organizationId: id },
+    { hierarchyVersion: 7 },
+    { data: { id, hierarchyVersion: 7 } },
+    { details: [{ path: 'organization', message: 'conflict', id }] },
+    { path: '/v1/organizations/ORG-OTHER' },
+  ])('refuses contradictory evidence in an organization 404 %#', async (evidence) => {
+    transport.mockResolvedValue(Response.json({ ...envelope, ...evidence }, { status: 404 }));
+    await expect(check()).rejects.toMatchObject(unavailable);
   });
   it.each([
     Response.json({ id }),

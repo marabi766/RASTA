@@ -1,6 +1,13 @@
-import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
+import { randomBytes } from 'node:crypto';
+import {
+  InternalTokenService,
+  RastaError,
+  runWithContext,
+  type RequestContext,
+} from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
+import { PolicyHierarchy } from './policy-hierarchy.client';
 import { PurchaseOrderPolicies } from './policy.service';
 import type { PolicyRecord } from './policy.state-machine';
 
@@ -230,6 +237,44 @@ describe('purchase order policy decisions', () => {
     ])
       await expect(command()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
     expect(record.view.status).toBe('ACTIVE');
+  });
+  it('requires an unambiguous 404 before suspending pending or active union policies', async () => {
+    const transport = jest.fn<Promise<Response>, Parameters<typeof fetch>>();
+    const hierarchy = new PolicyHierarchy(
+      {
+        ...env,
+        ORGANIZATION_SERVICE_URL: 'https://organization.test',
+        PROCUREMENT_ORGANIZATION_REQUEST_TIMEOUT_MS: 5000,
+      },
+      new InternalTokenService(randomBytes(24).toString('hex'), 'rasta-internal', 300),
+      transport,
+    );
+    const reconciler = new PurchaseOrderPolicies(new ProcurementAccess(env), hierarchy, env);
+    const missing = {
+      code: 'NOT_FOUND',
+      message: 'Organization not found',
+      correlationId: 'corr',
+      timestamp: now.toISOString(),
+      path: '/v1/organizations/' + buyer,
+    };
+    for (const record of [await pending(), await active()]) {
+      const { status, version } = record.view;
+      const reconcile = (): Promise<PolicyRecord> =>
+        asActor({}, () => reconciler.reconcile(record));
+      transport.mockResolvedValueOnce(
+        Response.json({ ...missing, id: buyer, hierarchyVersion: 7 }, { status: 404 }),
+      );
+      await expect(reconcile()).rejects.toMatchObject({
+        status: 503,
+        code: 'UPSTREAM_UNAVAILABLE',
+      });
+      expect(record.view).toMatchObject({ status, version });
+
+      transport.mockResolvedValueOnce(Response.json(missing, { status: 404 }));
+      await expect(reconcile()).resolves.toMatchObject({
+        view: { status: 'SUSPENDED', version: version + 1 },
+      });
+    }
   });
   it('suspends moved pending and active union policies once and refuses stale snapshots', async () => {
     const records = [await pending(), await active()];

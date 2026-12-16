@@ -1,5 +1,5 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
-import { organizationIdSchema } from '@rasta/contracts';
+import { apiErrorSchema, errorDetailSchema, organizationIdSchema } from '@rasta/contracts';
 import {
   exchangeWithDeadline,
   getContext,
@@ -18,9 +18,15 @@ const confirmation = z.strictObject({
   id: organizationIdSchema,
   hierarchyVersion: z.int().positive(),
 });
-const outside = z.object({
+// A 404 can suspend a policy. Never strip conflicting evidence from the error envelope.
+const outside = z.strictObject({
   code: z.literal('NOT_FOUND'),
   message: z.literal('Organization not found'),
+  correlationId: apiErrorSchema.shape.correlationId.optional(),
+  traceId: apiErrorSchema.shape.traceId,
+  timestamp: apiErrorSchema.shape.timestamp.optional(),
+  path: apiErrorSchema.shape.path,
+  details: z.array(z.strictObject(errorDetailSchema.shape)).optional(),
 });
 
 @Injectable()
@@ -41,12 +47,11 @@ export class PolicyHierarchy {
         organizationId: organizationIdSchema.parse(scope),
       });
       const base = this.env.ORGANIZATION_SERVICE_URL.replace(/\/+$/, '');
-      const url =
-        base + '/v1/organizations/' + encodeURIComponent(organizationIdSchema.parse(target));
+      const path = '/v1/organizations/' + encodeURIComponent(organizationIdSchema.parse(target));
       return await exchangeWithDeadline(
         this.env.PROCUREMENT_ORGANIZATION_REQUEST_TIMEOUT_MS,
         (signal) =>
-          sender.send(url, {
+          sender.send(base + path, {
             method: 'GET',
             headers: { accept: 'application/json', 'x-correlation-id': getContext().correlationId },
             signal,
@@ -56,7 +61,9 @@ export class PolicyHierarchy {
             throw RastaError.upstreamUnavailable(DIRECTORY);
           const body = await readBoundedJson(response, MAX_RESPONSE_BYTES);
           if (response.status === 404) {
-            outside.parse(body);
+            const absence = outside.parse(body);
+            if (absence.path !== undefined && absence.path !== path)
+              throw RastaError.upstreamUnavailable(DIRECTORY);
             return null;
           }
           const answer = confirmation.parse(body);
