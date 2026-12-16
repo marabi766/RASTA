@@ -233,29 +233,45 @@ describe('nothing outside the boundary reads the stored copy', () => {
     expect(READS.some((pattern) => pattern.test('contract.organizationId'))).toBe(false);
   });
 
+  function usesSessionCredential(body: string, beforeCall: string): boolean {
+    if (/\baccessToken\b/.test(body) || body.match(/\bcredential\b/g)?.length !== 1) return false;
+    if (/\bcredential: (tenantCredential|personalCredential)\(session\),/.test(body)) return true;
+    // A caller can retain the minted credential to check the response tenant.
+    // Reject a binding from a previous function or a shadowed session/credential.
+    const mint = '\n  const credential = tenantCredential(session);';
+    const start = beforeCall.lastIndexOf(mint);
+    if (start < 0 || !/^\s*credential,\s*$/m.test(body)) return false;
+    const between = beforeCall.slice(start + mint.length);
+    return !/\b(?:session|credential)\b|\n\}/.test(between);
+  }
+
   /**
    * Every gateway call names the session's organization (task 118): the
    * credential is the only way to send a bearer, and every call site mints it
    * from the session — `personalCredential` only for the person's own record.
    */
-  it('every callGateway call passes a credential minted from the session', () => {
+  function gatewayCalls(): { file: string; body: string; verified: boolean }[] {
     const CALL = /callGateway(?:<[^>]*>)?\(\{([\s\S]*?)\}\)/g;
-    const calls = sources(SRC)
+    return sources(SRC)
       .filter((path) => !path.endsWith('server/gateway.ts'))
       .flatMap((path) =>
         [...readFileSync(path, 'utf8').matchAll(CALL)].map((match) => ({
           file: relative(SRC, path),
           body: match[1]!,
+          verified: usesSessionCredential(match[1]!, match.input.slice(0, match.index)),
         })),
       );
+  }
+
+  it('every callGateway call passes a credential minted from the session', () => {
+    const calls = gatewayCalls();
     expect(calls.length).toBeGreaterThanOrEqual(24);
-    const offenders = calls.filter(
-      ({ body }) =>
-        !/\bcredential: (tenantCredential|personalCredential)\(session\),/.test(body) ||
-        /\baccessToken\b/.test(body),
-    );
+    const offenders = calls.filter(({ verified }) => !verified);
     expect(offenders).toEqual([]);
-    const personal = calls.filter(({ body }) => body.includes('personalCredential('));
+  });
+
+  it('reserves personalCredential for the current user profile', () => {
+    const personal = gatewayCalls().filter(({ body }) => body.includes('personalCredential('));
     expect(
       personal.map(({ file, body }) => ({ file, me: body.includes("'/v1/users/me'") })),
     ).toEqual([{ file: 'server/identity.ts', me: true }]);
@@ -289,23 +305,45 @@ describe('nothing outside the boundary reads the stored copy', () => {
         CALL,
       ),
     ][0]![1]!;
-    expect(/\bcredential: (tenantCredential|personalCredential)\(session\),/.test(body)).toBe(
+    expect(usesSessionCredential(body, '')).toBe(false);
+    const binding = '\n  const credential = tenantCredential(session);';
+    expect(usesSessionCredential('credential,', binding)).toBe(true);
+    expect(usesSessionCredential('credential,', binding.replace('session', 'other'))).toBe(false);
+    expect(usesSessionCredential('credential,', binding + '\n}\nfunction other() {')).toBe(false);
+    expect(usesSessionCredential('credential,', binding + '\n{ const credential = other;')).toBe(
       false,
     );
+    expect(usesSessionCredential('credential,', binding + '\n{ const session = other;')).toBe(false);
     expect(/x-organization-id/i.test("headers: { 'X-Organization-Id': org }")).toBe(true);
   });
 
-  it('the 33 pages read the organization through the helper', () => {
+  it('the shared tenant label only shows the pinned organization', () => {
+    const label = readFileSync(join(SRC, 'app/PortalTenantName.tsx'), 'utf8');
+    expect(label).toContain('const id = actingOrganizationId(session)');
+    expect(label).toContain('<OrganizationName session={session} id={id} />');
+    expect(label).toContain('fetchOrganization(session, id)');
+    expect(label).toContain('result.data.id === id');
+  });
+
+  it('scopes every shell and labels tenant pages through the session helpers', () => {
     const pages = sources(join(SRC, 'app')).filter((path) => path.endsWith('page.tsx'));
     const shells = pages.filter((path) => readFileSync(path, 'utf8').includes('<AppShell'));
-    expect(shells).toHaveLength(33);
+    expect(shells.length).toBeGreaterThanOrEqual(39);
     for (const path of shells) {
       const text = readFileSync(path, 'utf8');
       expect({ path, scoped: /<AppShell\s+key=\{actingScope\(session\)\}/.test(text) }).toEqual({
         path,
         scoped: true,
       });
-      expect({ path, labelled: /actingOrganization(Label|Id)\(session\)/.test(text) }).toEqual({
+      if (relative(SRC, path) === 'app/platform/organizations/page.tsx') {
+        expect(text).toContain('if (!canReadPlatformOrganizations(session)) notFound()');
+        expect(text).toContain('organizationName="مدیریت سامانه"');
+        continue;
+      }
+      const labelled =
+        /actingOrganization(Label|Id)\(session\)/.test(text) ||
+        /organizationName=\{<PortalTenantName session=\{session\} \/>\}/.test(text);
+      expect({ path, labelled }).toEqual({
         path,
         labelled: true,
       });
