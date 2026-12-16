@@ -348,7 +348,9 @@ describe('ReturnMirrorConsumer without a database', () => {
     },
   );
 
-  const profile = (...modules: string[]): string => JSON.stringify({ provinceId: 'test', modules });
+  const selection = (provinceId: string, ...modules: string[]): string =>
+    JSON.stringify({ provinceId, modules });
+  const profile = (...modules: string[]): string => selection('test', ...modules);
   const required = ['parts', 'inventory', 'return-shipments'];
   const enabled = {
     SERVICE_NAME: 'marketplace-service',
@@ -361,6 +363,15 @@ describe('ReturnMirrorConsumer without a database', () => {
   };
   const backlog = Object.keys(PAYLOADS).map((name) => envelope(name));
 
+  it.each(['یزد', 'ir.yazd', 'ir.یزد'])(
+    'selects the mirror for %s with only the required modules',
+    (provinceId) => {
+      const build = jest.fn();
+      const env = { ...enabled, RASTA_PROVINCE_PROFILE: selection(provinceId, ...required) };
+      expect(returnMirrorConsumerFactory(env, build)).toBe(build);
+    },
+  );
+
   it.each([
     ['parts only', profile('parts')],
     ['parts with inventory', profile('parts', 'inventory')],
@@ -369,6 +380,15 @@ describe('ReturnMirrorConsumer without a database', () => {
     ['malformed JSON', '{'],
     ['missing province', JSON.stringify({ modules: required })],
     ['empty province', JSON.stringify({ provinceId: ' ', modules: required })],
+    ['non-string province', JSON.stringify({ provinceId: 1, modules: required })],
+    ['extra field', JSON.stringify({ provinceId: 'یزد', modules: required, extra: true })],
+    ['empty segment', selection('ir..yazd', ...required)],
+    ['leading separator', selection('.یزد', ...required)],
+    ['trailing separator', selection('ir.yazd.', ...required)],
+    ['embedded whitespace', selection('ir. یزد', ...required)],
+    ['path separator', selection('ir/یزد', ...required)],
+    ['missing inventory in dotted profile', selection('ir.yazd', 'parts', 'return-shipments')],
+    ['missing parts in Unicode profile', selection('یزد', 'inventory', 'return-shipments')],
     ['missing parts', profile('inventory', 'return-shipments')],
     ['missing inventory', profile('parts', 'return-shipments')],
     ['duplicate module', profile(...required, 'parts')],
@@ -421,7 +441,7 @@ describe('ReturnMirrorConsumer without a database', () => {
     ).rejects.toMatchObject({ reason: DLQ_REASONS.SOURCE_UNCONFIRMED });
   });
 
-  it('resumes the backlog after re-enablement, applying only the buyer’s ordered steps once', async () => {
+  async function replayBacklog(provinceId: string): Promise<void> {
     const marked = new Set<string>();
     const processedEvent = {
       findUnique: ({ where }: { where: { eventId_consumerName: { eventId: string } } }) => {
@@ -457,14 +477,14 @@ describe('ReturnMirrorConsumer without a database', () => {
         silent(),
       );
 
-    const disabled = mirror(profile('parts', 'inventory'));
+    const disabled = mirror(selection(provinceId, 'parts', 'inventory'));
     await disabled.start();
     for (const event of backlog) await disabled.handle(event);
     await disabled.stop();
     expect(prisma.transaction).not.toHaveBeenCalled();
     expect(build).not.toHaveBeenCalled();
 
-    const active = mirror(profile(...required, 'procurement', 'rfq'));
+    const active = mirror(selection(provinceId, ...required, 'procurement', 'rfq'));
     await active.start();
     expect(subscription.start).toHaveBeenCalledTimes(1);
     const [handle] = build.mock.calls[0]!;
@@ -513,5 +533,10 @@ describe('ReturnMirrorConsumer without a database', () => {
     expect(processedEvent.create).toHaveBeenCalledTimes(backlog.length);
     await active.stop();
     expect(subscription.stop).toHaveBeenCalledTimes(1);
-  });
+  }
+
+  it.each(['test', 'یزد', 'ir.yazd', 'ir.یزد'])(
+    'resumes the backlog for %s after re-enablement, applying only the buyer’s ordered steps once',
+    replayBacklog,
+  );
 });

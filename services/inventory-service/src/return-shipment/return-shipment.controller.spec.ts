@@ -7,7 +7,8 @@ import { ReturnShipmentController } from './return-shipment.controller';
 import type { ReturnShipmentService } from './return-shipment.service';
 
 const profile = (...modules: string[]): string => JSON.stringify({ provinceId: 'test', modules });
-const enabled = profile('parts', 'inventory', 'return-shipments');
+const selected = (provinceId: string): string =>
+  JSON.stringify({ provinceId, modules: ['parts', 'inventory', 'return-shipments'] });
 const headers = { 'idempotency-key': 'key-abcdefgh' };
 const query = listReturnShipmentsQuerySchema.parse({});
 const shipment = { id: 'shipment' };
@@ -47,6 +48,10 @@ describe('return shipment deployment selection', () => {
   it.each([
     undefined,
     '{',
+    selected('ir..yazd'),
+    selected('ir/یزد'),
+    selected(' یزد'),
+    selected('ir.yazd.'),
     profile('parts'),
     profile('parts', 'inventory'),
     profile('inventory', 'return-shipments'),
@@ -75,8 +80,8 @@ describe('return shipment deployment selection', () => {
     }
   });
 
-  it('passes selected operations through and rechecks visibility before replay', async () => {
-    const { controller, internal, shipments, fence, execute } = fixture(enabled);
+  async function checkReplay(provinceId: string): Promise<void> {
+    const { controller, internal, shipments, fence, execute } = fixture(selected(provinceId));
     execute
       .mockImplementationOnce(
         async (_path, _request, _body, _status, work: () => Promise<unknown>) => ({
@@ -109,5 +114,10 @@ describe('return shipment deployment selection', () => {
     await internal.withdraw(dispatch.returnRequestId, withdrawal);
     expect(fence.shipmentOf).toHaveBeenCalledWith(dispatch.returnRequestId);
     expect(fence.withdraw).toHaveBeenCalledWith(dispatch.returnRequestId, withdrawal);
-  });
+  }
+
+  it.each(['test', 'یزد', 'ir.yazd', 'ir.یزد'])(
+    'passes selected operations through for %s and rechecks visibility before replay',
+    checkReplay,
+  );
 });

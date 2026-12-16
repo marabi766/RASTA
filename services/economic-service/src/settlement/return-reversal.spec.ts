@@ -58,6 +58,41 @@ function fixture() {
 }
 
 describe('simulated post-settlement return evidence', () => {
+  const selection = (provinceId: string, ...dependencies: string[]): string =>
+    JSON.stringify({ provinceId, modules: ['parts', 'return-shipments', ...dependencies] });
+
+  it.each(['یزد', 'ir.yazd', 'ir.یزد'])(
+    'keeps return evidence scoped to the payer for %s',
+    async (id) => {
+      const { tx, read } = fixture();
+      const profile = selection(id, 'inventory');
+      await expect(read('other', true, profile)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      await expect(read('payer', false, profile)).rejects.toMatchObject({
+        code: 'UPSTREAM_UNAVAILABLE',
+      });
+      expect(tx.settlementReversal.findFirst).not.toHaveBeenCalled();
+      tx.settlementReversal.findFirst.mockResolvedValue({
+        ...amounts,
+        status: 'PROPOSED',
+        journalId: null,
+      });
+      expect((await read('payer', true, profile)).outcome).toEqual({ status: 'PENDING' });
+    },
+  );
+
+  it.each([
+    selection('ir..yazd', 'inventory'),
+    selection('یزد'),
+    selection('ir.yazd', 'inventory', 'rfq'),
+  ])(
+    'rejects malformed or incomplete return profiles before a financial read for %s',
+    async (profile) => {
+      const { db, read } = fixture();
+      await expect(read('payer', true, profile)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(db.$transaction).not.toHaveBeenCalled();
+    },
+  );
+
   it('reads the same partial credit on replay, scoped through the transaction and posted journal', async () => {
     const { tx, read } = fixture();
     const first = await read();
