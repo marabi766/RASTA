@@ -1,5 +1,4 @@
 import {
-  Inject,
   Injectable,
   Module,
   type CanActivate,
@@ -9,6 +8,8 @@ import {
   type NestModule,
   type OnApplicationShutdown,
   type OnModuleInit,
+  type Provider,
+  type Type,
 } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import {
@@ -91,15 +92,23 @@ import {
 
 const UPKEEP_INTERVAL_MS = 30_000;
 
+/** The opening controller and its membership dependency must be installed together. */
+export interface RfqOpeningRegistration {
+  readonly controller: Type;
+  readonly memberships: Provider;
+  readonly providers: readonly Provider[];
+}
+
 /** Project the validated startup environment once, before HTTP or workers can run. */
-@Injectable()
 class ProcurementSelection {
   readonly procurement: boolean;
   readonly rfq: boolean;
+  readonly rfqControllers: ReadonlySet<Type>;
 
-  constructor(@Inject(ENV) { profile }: ProcurementRuntimeEnv) {
+  constructor({ profile }: ProcurementRuntimeEnv, controllers: readonly Type[]) {
     this.procurement = profile.modules.includes('procurement');
     this.rfq = profile.modules.includes('rfq');
+    this.rfqControllers = new Set(controllers);
   }
 }
 
@@ -109,7 +118,8 @@ class ProvinceGuard implements CanActivate {
 
   canActivate(context: ExecutionContext): boolean {
     // Issuance shares the aggregations prefix. Use the matched controller, never a URL prefix.
-    switch (context.getClass()) {
+    const controller = context.getClass();
+    switch (controller) {
       case HealthController:
       case MetricsController:
         return true;
@@ -118,11 +128,8 @@ class ProvinceGuard implements CanActivate {
       case AggregationSettingController:
         if (this.selection.procurement) return true;
         break;
-      case AggregationRfqController:
-      case RfqController:
-      case QuotationController:
-        if (this.selection.rfq) return true;
-        break;
+      default:
+        if (this.selection.rfq && this.selection.rfqControllers.has(controller)) return true;
     }
     throw RastaError.forbidden('Module disabled for this deployment');
   }
@@ -236,9 +243,6 @@ export class ProcurementUpkeep {
   controllers: [
     DemandController,
     AggregationController,
-    AggregationRfqController,
-    RfqController,
-    QuotationController,
     AggregationSettingController,
     HealthController,
     MetricsController,
@@ -247,7 +251,6 @@ export class ProcurementUpkeep {
     // Over 1000 query segments is a 400, never a silent truncation (FU-072).
     StrictQueryParserInstaller,
 
-    ProcurementSelection,
     ProcurementUpkeep,
 
     {
@@ -480,8 +483,19 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     private readonly selection: ProcurementSelection,
   ) {}
 
-  static forRoot(env: ProcurementRuntimeEnv): DynamicModule {
-    return { module: AppModule, providers: [{ provide: ENV, useValue: env }] };
+  static forRoot(env: ProcurementRuntimeEnv, opening?: RfqOpeningRegistration): DynamicModule {
+    // Keep routes mounted for authenticated 403s. The same explicit list scopes ProvinceGuard.
+    const controllers: Type[] = [AggregationRfqController, RfqController, QuotationController];
+    if (opening) controllers.push(opening.controller);
+    return {
+      module: AppModule,
+      controllers,
+      providers: [
+        { provide: ENV, useValue: env },
+        { provide: ProcurementSelection, useValue: new ProcurementSelection(env, controllers) },
+        ...(opening ? [opening.memberships, ...opening.providers] : []),
+      ],
+    };
   }
 
   configure(consumer: MiddlewareConsumer): void {

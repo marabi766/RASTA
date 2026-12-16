@@ -1,6 +1,14 @@
 import 'reflect-metadata';
 import { randomBytes } from 'node:crypto';
-import { VersioningType, type INestApplication } from '@nestjs/common';
+import {
+  Controller,
+  Inject,
+  Injectable,
+  Param,
+  Post,
+  VersioningType,
+  type INestApplication,
+} from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type { ProvinceModule } from '@rasta/config';
 import {
@@ -8,10 +16,13 @@ import {
   getOrganizationId,
   OutboxPurgeScheduler,
   OutboxRelay,
+  RastaError,
+  RequirePlatformUserId,
 } from '@rasta/nest-common';
 import request from 'supertest';
 import { apiEnvironment } from '../test/api-helpers';
-import { AppModule } from './app.module';
+import { ProcurementAccess } from './access/access';
+import { AppModule, type RfqOpeningRegistration } from './app.module';
 import { loadProcurementRuntimeEnv, SERVICE_NAME, type ProcurementRuntimeEnv } from './config/env';
 import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
 import { DemandRepository } from './demand/demand.repository';
@@ -21,11 +32,12 @@ import { rfqCloseDue, windowSweepDue } from './observability/metrics';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { PrismaService } from './prisma/prisma.service';
+import type { EnvKekProvider } from './rfq/key-provider';
 import { RfqCloseSweeper } from './rfq/rfq-close.sweeper';
 import { RfqRepository } from './rfq/rfq.repository';
 import { DatabaseClock } from './shared/clock';
 import { IdempotencyStore } from './shared/idempotency';
-import { ENV, LOGGER } from './tokens';
+import { ENV, LOGGER, RFQ_KEY_PROVIDER } from './tokens';
 
 const now = new Date('2026-12-01T00:00:00Z');
 const upkeepIntervalMs = 30_000;
@@ -39,7 +51,11 @@ const deployments = [
   { modules: ['parts', 'procurement', 'rfq'], demands: true, rfqs: true },
 ] as const;
 
-async function boot(...modules: ProvinceModule[]) {
+function boot(...modules: ProvinceModule[]): ReturnType<typeof bootProfile> {
+  return bootProfile(modules);
+}
+
+async function bootProfile(modules: readonly ProvinceModule[], opening?: RfqOpeningRegistration) {
   const startup = loadProcurementRuntimeEnv({
     RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'آزمایش', modules }),
     NODE_ENV: 'test',
@@ -130,7 +146,7 @@ async function boot(...modules: ProvinceModule[]) {
   const pendingCount = jest.fn(async () => 0);
   const purgeExpired = jest.fn();
   const databaseStop = jest.fn();
-  const mod = await Test.createTestingModule({ imports: [AppModule.forRoot(startup)] })
+  const mod = await Test.createTestingModule({ imports: [AppModule.forRoot(startup, opening)] })
     .overrideProvider(LOGGER)
     .useValue({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() })
     .overrideProvider(PrismaService)
@@ -167,15 +183,18 @@ async function boot(...modules: ProvinceModule[]) {
     .useValue({
       serviceName: 'procurement-service',
       tokenVerifier: {
-        verifyUserToken: async () => ({
-          sub: 'person',
-          rastaUserId: 'U1',
-          organizationId: 'ORG-A',
-          organizationIds: ['ORG-A'],
-          organizationRoles: ['ORG-A:ORGANIZATION_ADMIN'],
-          roles: ['ORGANIZATION_ADMIN'],
-          expiresAt: Date.now() + 60000,
-        }),
+        verifyUserToken: async (token: string) => {
+          const role = token === 'reader' ? 'PROCUREMENT_USER' : 'ORGANIZATION_ADMIN';
+          return {
+            sub: 'person',
+            rastaUserId: 'U1',
+            organizationId: 'ORG-A',
+            organizationIds: ['ORG-A'],
+            organizationRoles: [`ORG-A:${role}`],
+            roles: [role],
+            expiresAt: Date.now() + 60000,
+          };
+        },
       },
     })
     .compile();
@@ -240,6 +259,74 @@ it('keeps API fixture overrides local even when profile validation fails', () =>
 it('rejects an incomplete RFQ profile during startup', async () => {
   await expect(boot('parts', 'rfq')).rejects.toThrow('rfq requires procurement');
 });
+
+// Exercise the integration boundary only. No opening implementation or key material in this probe.
+class OpeningMembershipsProbe {
+  readonly check = jest.fn();
+}
+
+@Injectable()
+class OpeningProbe {
+  constructor(
+    private readonly access: ProcurementAccess,
+    private readonly memberships: OpeningMembershipsProbe,
+    @Inject(RFQ_KEY_PROVIDER) private readonly keys: EnvKekProvider,
+  ) {}
+
+  check(id: string): void {
+    const caller = this.access.assertRfqCaller();
+    this.access.assertRfqBuyerRole(caller, 'command');
+    this.memberships.check(caller.organizationId, id);
+    if (!this.keys.configured) throw RastaError.upstreamUnavailable('rfq-key-provider');
+  }
+}
+
+@Controller({ path: 'rfqs', version: '1' })
+class OpeningControllerProbe {
+  constructor(private readonly opening: OpeningProbe) {}
+
+  @RequirePlatformUserId()
+  @Post(':id/open-quotations')
+  check(@Param('id') id: string): void {
+    this.opening.check(id);
+  }
+}
+
+it.each([
+  { modules: ['parts', 'procurement', 'rfq'], enabled: true },
+  { modules: ['parts', 'procurement'], enabled: false },
+] as const)(
+  'gates the registered opening controller with $modules',
+  async ({ modules, enabled }) => {
+    const { app, enqueue } = await bootProfile(modules, {
+      controller: OpeningControllerProbe,
+      memberships: OpeningMembershipsProbe,
+      providers: [OpeningProbe],
+    });
+    running = app;
+    const { check } = app.get(OpeningMembershipsProbe);
+    const keys = app.get<EnvKekProvider>(RFQ_KEY_PROVIDER);
+    const configured = jest.spyOn(keys, 'configured', 'get');
+    const unwrap = jest.spyOn(keys, 'unwrap');
+    const api = request(app.getHttpServer());
+    const path = '/v1/rfqs/R1/open-quotations';
+    await api.post(path).expect(401);
+    await api.post(path).set('Authorization', 'Bearer reader').expect(403);
+    expect(check).not.toHaveBeenCalled();
+    expect(configured).not.toHaveBeenCalled();
+
+    const result = await api
+      .post(path)
+      .set('Authorization', 'Bearer synthetic')
+      .expect(enabled ? 503 : 403);
+    expect(result.body).toMatchObject({ code: enabled ? 'UPSTREAM_UNAVAILABLE' : 'FORBIDDEN' });
+    expect(check).toHaveBeenCalledTimes(Number(enabled));
+    if (enabled) expect(check).toHaveBeenCalledWith('ORG-A', 'R1');
+    expect(configured).toHaveBeenCalledTimes(Number(enabled));
+    expect(unwrap).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  },
+);
 
 it.each(deployments)('starts workers for $modules', async ({ modules, demands, rfqs }) => {
   jest.useFakeTimers({ now });
