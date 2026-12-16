@@ -123,6 +123,7 @@ export class QuotationController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<QuotationReceiptView> {
     const key = idempotentRequest(headers);
+    const hasher = await this.quotations.requestHasher(id);
     const { result } = await this.idempotency.execute<QuotationReceiptView>(
       PUT_QUOTATION_ENDPOINT,
       key,
@@ -130,7 +131,7 @@ export class QuotationController {
       200,
       (fence) => this.quotations.put(id, dto, fence),
       (stored) => this.quotations.assertReplayVisible(stored),
-      this.quotations.requestHasher(),
+      hasher,
     );
     return result;
   }
@@ -153,6 +154,7 @@ export class QuotationController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<QuotationReceiptView> {
     const key = idempotentRequest(headers);
+    const hasher = await this.quotations.requestHasher(id);
     const { result } = await this.idempotency.execute<QuotationReceiptView>(
       WITHDRAW_QUOTATION_ENDPOINT,
       key,
@@ -160,7 +162,7 @@ export class QuotationController {
       200,
       (fence) => this.quotations.withdraw(id, dto, fence),
       (stored) => this.quotations.assertReplayVisible(stored),
-      this.quotations.requestHasher(),
+      hasher,
     );
     return result;
   }

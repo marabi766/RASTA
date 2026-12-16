@@ -13,6 +13,7 @@ import {
   RequestContextMiddleware,
   RolesGuard,
 } from '@rasta/nest-common';
+import { canonicalize } from '@rasta/sealing';
 import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
@@ -28,8 +29,9 @@ import {
   type ClaimFence,
   type IdempotentRequest,
 } from '../shared/idempotency';
-import { ENV } from '../tokens';
+import { ENV, RFQ_KEY_PROVIDER } from '../tokens';
 import { criteriaDigest, type IssueRfqDto } from './dto';
+import { EnvKekProvider, type RequestDigestContext } from './key-provider';
 import { RfqClose } from './rfq-close';
 import { AggregationRfqController, RfqController } from './rfq.controller';
 import { RfqRepository } from './rfq.repository';
@@ -163,6 +165,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
   const enqueue = jest.fn();
   const tx = {};
   const transaction = async (work: (tx: object) => Promise<unknown>) => work(tx);
+  const keys = new EnvKekProvider(`test:${randomBytes(32).toString('base64')}`, 'test');
   const module = await Test.createTestingModule({
     controllers: [AggregationRfqController, RfqController, QuotationController],
     providers: [
@@ -172,6 +175,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
       QuotationService,
       AllExceptionsFilter,
       { provide: ENV, useValue: env },
+      { provide: RFQ_KEY_PROVIDER, useValue: keys },
       { provide: AUTH_OPTIONS, useValue: { serviceName: 'procurement-service', tokenVerifier } },
       { provide: APP_GUARD, useClass: AuthGuard },
       { provide: APP_GUARD, useClass: RolesGuard },
@@ -200,6 +204,8 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
   await app.init();
   return {
     app,
+    keys,
+    findOwn,
     repository,
     tx,
     buyerRoles,
@@ -224,6 +230,41 @@ function api(app: INestApplication, org: string) {
     .agent(app.getHttpServer())
     .set('Authorization', `Bearer ${org}`)
     .set('Idempotency-Key', 'test-key');
+}
+
+function keyStore(
+  app: INestApplication,
+  stored: object,
+  status: number,
+  digest: (requester: RequestDigestContext) => string,
+) {
+  const fresh = 'test-fresh';
+  const conflict = 'test-conflict';
+  const retained = 'test-retained';
+  const idempotencyKey = {
+    create: jest.fn(async ({ data }: { data: { key: string } }) => {
+      if (data.key !== fresh) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+    }),
+    findFirst: jest.fn(async ({ where }: { where: { key: string; organizationId: string } }) => ({
+      state: 'COMPLETED',
+      expiresAt: new Date('2099-01-01T00:00:00Z'),
+      requestHash: digest({
+        organizationId: where.organizationId,
+        userId: where.key === conflict ? 'USR_OTHER' : 'USR_TEST',
+      }),
+      responseBody: stored,
+      responseStatus: status,
+    })),
+    deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+  };
+  const client = { idempotencyKey, $queryRaw: jest.fn() };
+  const transaction = jest.fn((work: (tx: typeof client) => Promise<unknown>) => work(client));
+  const store = new IdempotencyStore(
+    { client, transaction } as unknown as PrismaService,
+    app.get(ENV),
+    app.get(DatabaseClock),
+  );
+  return { fresh, conflict, retained, idempotencyKey, transaction, store };
 }
 
 it('conceals foreign invitations on receipt reads and audits only the related denial', async () => {
@@ -389,32 +430,12 @@ it.each([
       issuer,
     );
     try {
-      const fresh = 'test-fresh';
-      const conflict = 'test-conflict';
-      const retained = 'test-retained';
       const stored = { id: rfqId, invitedSupplierOrganizationIds: [supplier] };
-      const idempotencyKey = {
-        create: jest.fn(async ({ data }: { data: { key: string } }) => {
-          if (data.key !== fresh) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
-        }),
-        findFirst: jest.fn(async ({ where }: { where: { key: string } }) => ({
-          state: 'COMPLETED',
-          expiresAt: new Date('2099-01-01T00:00:00Z'),
-          requestHash: hashRequest({
-            caller: where.key === conflict ? 'USR_OTHER' : 'USR_TEST',
-            body: { id, ...body },
-          }),
-          responseBody: stored,
-          responseStatus: status,
-        })),
-        deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
-      };
-      const client = { idempotencyKey, $queryRaw: jest.fn() };
-      const transaction = jest.fn((work: (tx: typeof client) => Promise<unknown>) => work(client));
-      const store = new IdempotencyStore(
-        { client, transaction } as unknown as PrismaService,
-        app.get(ENV),
-        app.get(DatabaseClock),
+      const { fresh, conflict, retained, idempotencyKey, transaction, store } = keyStore(
+        app,
+        stored,
+        status,
+        ({ userId }) => hashRequest({ caller: userId, body: { id, ...body } }),
       );
       execute.mockImplementation((...args) => store.execute(...args));
       const send = (key: string, org = buyer) =>
@@ -555,6 +576,70 @@ it.each([
       );
       expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
       expect(idempotencyKey.findFirst).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  },
+);
+
+it.each([
+  { command: 'submission', method: 'put', path: mine, body: quote },
+  { command: 'revision', method: 'put', path: mine, body: { ...quote, expectedRevision: 1 } },
+  {
+    command: 'withdrawal',
+    method: 'post',
+    path: `${mine}/withdraw`,
+    body: { expectedRevision: 1 },
+  },
+] as const)(
+  'checks the invitation before key access for quotation $command',
+  async ({ method, path, body }) => {
+    const { app, keys, repository, execute, findOwn, enqueue } = await start(
+      profile('procurement', 'rfq'),
+    );
+    try {
+      const stored = { rfqId, quotationId };
+      const { fresh, conflict, retained, idempotencyKey, transaction, store } = keyStore(
+        app,
+        stored,
+        200,
+        (requester) => keys.requestDigest(requester, canonicalize({ id: rfqId, ...body })),
+      );
+      execute.mockImplementation((...args) => store.execute(...args));
+      const send = (key: string, org = supplier) =>
+        api(app, org)[method](path).set('Idempotency-Key', key).send(body);
+
+      await send(retained).expect(200, stored);
+      expect(findOwn).toHaveBeenCalledWith(expect.anything(), rfq, supplier);
+      const reused = await send(conflict).expect(409);
+      expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+
+      jest.clearAllMocks();
+      for (const key of [fresh, conflict, retained]) {
+        const uninvited = await send(key, otherSupplier);
+        expect(repository.invitedRecord).toHaveBeenLastCalledWith(otherSupplier, rfqId);
+        repository.invitedRecord.mockResolvedValueOnce(null);
+        const missing = await send(key);
+        expect(repository.invitedRecord).toHaveBeenLastCalledWith(supplier, rfqId);
+        for (const response of [uninvited, missing]) {
+          expect(response.status).toBe(404);
+          expect(response.body).toStrictEqual({
+            code: 'NOT_FOUND',
+            message: 'Rfq not found',
+            path,
+            correlationId: expect.any(String),
+            timestamp: expect.any(String),
+          });
+        }
+      }
+      for (const call of [execute, transaction, ...Object.values(idempotencyKey), findOwn, enqueue])
+        expect(call).not.toHaveBeenCalled();
+
+      // Access can change while a duplicate waits for the original claim.
+      repository.invitedRecord.mockResolvedValueOnce({ rfq }).mockResolvedValueOnce(null);
+      await send(retained).expect(404);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(findOwn).not.toHaveBeenCalled();
     } finally {
       await app.close();
     }

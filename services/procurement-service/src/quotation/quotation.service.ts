@@ -169,14 +169,16 @@ export class QuotationService {
   /**
    * The idempotency store's recogniser for this caller's quotation requests — keyed, salted and
    * bound to the organization and the user (`RfqKeyProvider.requestDigest`): the request is the
-   * price. Check roles before the store can claim a key or look up a replay.
+   * price. Check the role and invitation before even a key conflict can be observed.
+   * The write and replay still recheck access after any wait for a claim.
    */
-  requestHasher(): RequestHasher {
+  async requestHasher(rfqId: string): Promise<RequestHasher> {
     const acting = this.access.assertQuotationSupplier();
     const requester = {
       organizationId: acting.organizationId,
       userId: currentActor({ requirePlatformUserId: true }).userId,
     };
+    await this.findInvited(acting, rfqId);
     return {
       hash: (body) => {
         try {
