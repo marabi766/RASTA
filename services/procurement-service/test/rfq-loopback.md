@@ -27,24 +27,29 @@ Demand readers can see windows and buyer RFQs. Issuers can see buyer RFQs and
 suppliers can see invitations when RFQ is enabled. Auditor and system administrator
 roles exclude discovery even with a second grant. Switching organizations drops the
 old tab and cursor. The service still checks object access and invitations.
-The web tier uses the configured demand roles and the service defaults for issuer
-and supplier roles. Check those defaults before using custom service grants.
 
 The web route suite passes `WEB_PROCUREMENT_DEMAND_ROLES` through the server
-environment parser. A synthetic token grants a configured demand role in A and
-the supplier role in B. The suite checks the organization header on both lists
-and both details, including a saved buyer link reopened in B. It also checks
-that a replaced default grant, a lost membership and excluded roles cause no
-gateway read.
+environment parser. The provisional RFQ policy mirrors the service's comma-separated
+`PROCUREMENT_RFQ_ISSUER_ROLES` and `PROCUREMENT_SUPPLIER_ROLES` with
+`WEB_PROCUREMENT_RFQ_ISSUER_ROLES` and `WEB_PROCUREMENT_SUPPLIER_ROLES`.
+Unset values default to `ORGANIZATION_ADMIN` and `SUPPLIER` respectively.
+Overrides replace the defaults. An empty list, unknown role or excluded role
+disables both RFQ views and closing while preserving authorized aggregation reads.
+Keep each web setting aligned with its service counterpart.
 
-**Integration blocker.** At `6b18d1d`, `server/rfq-capability.ts` already calls
-`discoveryCapabilities(sessionAuthority(session))`. The implementation comes
-from `rfq-discovery-policy.ts`, which accepts only the exact synthetic profile
-above. Missing, extended or malformed profiles disable discovery. Neither local
-ref supplies the core province loader. On the combined branch, use the core
-`provinceDiscoveryEnabled` and `discoveryCapabilities` exports, retire the local
-policy and check replacement issuer and supplier grants through the core loader.
-Rebuild the combined gateway and repeat both journeys before acceptance.
+A synthetic token grants a configured demand role in A and a configured supplier
+role in B. The suite checks both list and detail organization headers, stale
+links and cursors, and the Persian demand links with RFQ enabled and disabled.
+Replaced grants, lost membership and excluded roles prevent protected reads.
+The close action rechecks the issuer grant even for an already signed form.
+
+**Integration blocker.** Neither RFQ base `219dc45b2eaa` nor `review/province-ui`
+contains the core province loader. The local `provinceDiscoveryEnabled` and
+`discoveryCapabilities` in `rfq-discovery-policy.ts` accept only the exact synthetic
+profile above. Missing, extended or malformed profiles disable discovery.
+On the combined branch, bind `rfq-capability.ts` to the core exports, preserve
+the separate issuer check for closing, and retire the provisional parser.
+Verify replacement grants with the core loader and repeat both gateway journeys.
 
 ## Running locally
 

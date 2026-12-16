@@ -6,6 +6,8 @@ import { fetchRfq, fetchRfqs } from './rfqs';
 import type { WebSession } from './session';
 import { UnresolvedSessionOrganization } from './session-organization';
 beforeEach(() => {
+  delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
+  delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
     capabilities: { procurement: true, rfq: true },
   });
@@ -61,6 +63,10 @@ const aggregation = {
   setting: { windowHours: 24, minQuantity: 3, shortfallPolicy: 'EXTEND', settingVersion: null },
   openedAt: '2026-12-19T08:00:00.000Z',
   closesAt: '2026-12-20T08:00:00.000Z',
+  closedAt: null,
+  cancelledAt: null,
+  cancelReason: null,
+  version: 1,
   rfqId: null,
 };
 const original = global.fetch;
@@ -97,6 +103,35 @@ it('refuses unauthorized list, detail and linked reads before the gateway', asyn
   expect((await fetchRfq(session, rfq.id, 'SUPPLIER')).kind).toBe('FORBIDDEN');
   expect(gateway).not.toHaveBeenCalled();
 });
+it('refuses a replaced supplier grant before either read, including a bare detail URL', async () => {
+  process.env.WEB_PROCUREMENT_SUPPLIER_ROLES = 'WORKSHOP';
+  const supplier = { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
+  const gateway = reply(rfq);
+  expect((await fetchRfqs(supplier, 'SUPPLIER')).kind).toBe('FORBIDDEN');
+  expect((await fetchRfq(supplier, rfq.id, 'SUPPLIER')).kind).toBe('FORBIDDEN');
+  expect((await fetchRfq(supplier, rfq.id)).kind).toBe('FORBIDDEN');
+  expect(gateway).not.toHaveBeenCalled();
+});
+it.each([
+  ['WEB_PROCUREMENT_RFQ_ISSUER_ROLES', ' , '],
+  ['WEB_PROCUREMENT_RFQ_ISSUER_ROLES', 'ORGANIZATION_ADMIN,UNKNOWN'],
+  ['WEB_PROCUREMENT_SUPPLIER_ROLES', 'SUPPLIER,AUDITOR'],
+  ['WEB_PROCUREMENT_SUPPLIER_ROLES', 'SUPPLIER,SYSTEM_ADMIN'],
+])('disables RFQ reads for invalid %s (%s) but keeps windows available', async (key, value) => {
+  process.env[key] = value;
+  const both = {
+    ...session,
+    accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER']),
+  };
+  const gateway = reply(aggregation);
+  for (const side of ['BUYER', 'SUPPLIER'] as const) {
+    expect((await fetchRfqs(both, side)).kind).toBe('FORBIDDEN');
+    expect((await fetchRfq(both, rfq.id, side)).kind).toBe('FORBIDDEN');
+  }
+  expect(gateway).not.toHaveBeenCalled();
+  expect((await fetchAggregation(both, aggregation.id)).kind).toBe('OK');
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
 it.each(['AUDITOR', 'SYSTEM_ADMIN'])('excludes %s despite other grants', async (role) => {
   const excluded = {
     ...session,
@@ -122,10 +157,6 @@ it('redacts linked RFQs from both validated window projections without a buyer g
     ...aggregation,
     status: 'RFQ_ISSUED',
     rfqId: rfq.id,
-    closedAt: null,
-    cancelledAt: null,
-    cancelReason: null,
-    version: 1,
   };
   const projected = { rfqId: null, status: issued.status };
   reply({ items: [issued], nextCursor: null });

@@ -93,6 +93,8 @@ const rfq = {
 const session = jest.mocked(currentSession);
 const gateway = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>();
 beforeEach(() => {
+  delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
+  delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
   mockDemandRoles = undefined;
   setProfile({ procurement: true, rfq: true });
   session.mockResolvedValue(buyer);
@@ -128,6 +130,20 @@ async function closeForm(): Promise<FormData> {
   gateway.mockClear();
   return form;
 }
+
+it('distinguishes a demand reader from a configured issuer and rechecks the grant before posting', async () => {
+  process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+  answer(rfq);
+  const reader = await detail();
+  expect(reader).toContain('product-marker');
+  expect(reader).not.toContain('بستن استعلام');
+
+  session.mockResolvedValue(member('ORG-A', 'OPERATOR'));
+  const form = await closeForm();
+  process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'FLEET_MANAGER';
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+});
 
 it.each(['CLOSED', 'EVALUATING'])(
   'posts only the signed target and replays one buyer key for %s',

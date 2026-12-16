@@ -21,32 +21,61 @@ function discoveryProfile(): z.infer<typeof profile>['capabilities'] | undefined
   }
 }
 
-// Anonymous routes use these only to refuse a disabled destination before login.
-export function procurementEnabled(): boolean {
-  return discoveryProfile()?.procurement === true;
+// Mirror procurement-service's permitted tenant roles and ADR-070 defaults.
+// An invalid override must never silently restore the default grant.
+const grant = z.enum([
+  'UNION_ADMIN',
+  'ORGANIZATION_ADMIN',
+  'FLEET_MANAGER',
+  'DRIVER',
+  'OPERATOR',
+  'PROCUREMENT_USER',
+  'SUPPLIER',
+  'WORKSHOP',
+  'CONTRACTOR',
+]);
+const roleList = z.array(grant).min(1);
+const rfqGrants = z.object({ issuers: roleList, suppliers: roleList });
+
+function splitRoles(value: string): string[] {
+  return value
+    .split(',')
+    .map((role) => role.trim())
+    .filter(Boolean);
 }
 
-export function rfqEnabled(): boolean {
+function discoveryPolicy(): { procurement: boolean; rfq: z.infer<typeof rfqGrants> | undefined } {
   const flags = discoveryProfile();
-  return flags?.procurement === true && flags.rfq;
+  if (!flags?.procurement || !flags.rfq) {
+    return { procurement: flags?.procurement === true, rfq: undefined };
+  }
+  const rfq = rfqGrants.safeParse({
+    issuers: splitRoles(process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES ?? 'ORGANIZATION_ADMIN'),
+    suppliers: splitRoles(process.env.WEB_PROCUREMENT_SUPPLIER_ROLES ?? 'SUPPLIER'),
+  });
+  return { procurement: true, rfq: rfq.data };
 }
 
-// ADR-070 defaults. Object authorization and invitation checks remain with the service.
-const ISSUER_ROLES = ['ORGANIZATION_ADMIN'];
-const SUPPLIER_ROLES = ['SUPPLIER'];
+// Anonymous routes can reject a disabled target before redirecting to login.
+export function provinceDiscoveryEnabled(): { procurement: boolean; rfq: boolean } {
+  const { procurement, rfq } = discoveryPolicy();
+  return { procurement, rfq: rfq !== undefined };
+}
 
 export function discoveryCapabilities(authority: TokenAuthority | null): {
   aggregations: boolean;
   buyer: boolean;
   supplier: boolean;
+  issuer: boolean;
 } {
-  const flags = discoveryProfile();
+  const { procurement, rfq } = discoveryPolicy();
   const roles = authority?.organizationId ? authority.roles : null;
-  const aggregations = !!flags?.procurement && canUseDemands(roles, webServerEnv());
-  const rfq = !!flags?.procurement && flags.rfq;
+  const aggregations = procurement && canUseDemands(roles, webServerEnv());
+  const issuer = !!rfq && hasProcurementRole(roles, rfq.issuers);
   return {
     aggregations,
-    buyer: rfq && (aggregations || hasProcurementRole(roles, ISSUER_ROLES)),
-    supplier: rfq && hasProcurementRole(roles, SUPPLIER_ROLES),
+    buyer: !!rfq && (aggregations || issuer),
+    supplier: !!rfq && hasProcurementRole(roles, rfq.suppliers),
+    issuer,
   };
 }

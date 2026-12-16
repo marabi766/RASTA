@@ -1,8 +1,19 @@
-import { discoveryCapabilities } from './rfq-discovery-policy';
+import { discoveryCapabilities, provinceDiscoveryEnabled } from './rfq-discovery-policy';
 import type { WebSession } from './session';
 import { sessionAuthority } from './session-organization';
 
-export { procurementEnabled, rfqEnabled } from './rfq-discovery-policy';
+export function procurementEnabled(): boolean {
+  return provinceDiscoveryEnabled().procurement;
+}
+
+export function rfqEnabled(): boolean {
+  return provinceDiscoveryEnabled().rfq;
+}
+
+// A demand reader can see buyer RFQs without being allowed to close one.
+export function canIssueRfq(session: WebSession): boolean {
+  return discoveryCapabilities(sessionAuthority(session)).issuer;
+}
 
 const VIEWS = ['aggregations', 'buyer', 'supplier'] as const;
 export type DiscoveryView = (typeof VIEWS)[number];

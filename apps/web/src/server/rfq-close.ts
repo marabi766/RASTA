@@ -4,21 +4,18 @@ import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import type { SessionRefusal } from '@/lib/session-refusal';
 
 import { verifyCsrf } from './csrf';
-import { hasProcurementRole } from './demand-commands';
 import { demandReplayWindowSeconds } from './demand-replay';
 import { utcInstant } from './instant';
-import { rfqEnabled } from './rfq-capability';
+import { canIssueRfq } from './rfq-capability';
 import { rfqIdSchema } from './rfq-links';
 import type { RfqDetail } from './rfqs';
 import type { WebSession } from './session';
-import { actingOrganizationId, sessionWriteRoles } from './session-organization';
+import { actingOrganizationId } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
 import { isBoundSubmissionId, mintSubmissionId } from './submission';
 import { writeThroughGateway } from './write';
 
 const PURPOSE = 'rfq-close';
-// Match discovery's ADR-070 issuer default. A demand read grant alone cannot close an RFQ.
-const ISSUER_ROLES = ['ORGANIZATION_ADMIN'];
 const RELOAD = 'صفحه را تازه کنید و وضعیت استعلام را بررسی کنید.';
 const baselineSchema = z.object({
   id: rfqIdSchema,
@@ -39,7 +36,7 @@ export type RfqCloseState =
   | { kind: 'UNKNOWN_OUTCOME'; correlationId: string };
 
 function issuerOrganization(session: WebSession): string | null {
-  if (!rfqEnabled() || !hasProcurementRole(sessionWriteRoles(session), ISSUER_ROLES)) return null;
+  if (!canIssueRfq(session)) return null;
   return actingOrganizationId(session);
 }
 
