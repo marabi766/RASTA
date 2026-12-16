@@ -24,11 +24,15 @@ export const createProductSchema = z
 
 export type CreateProductDto = z.infer<typeof createProductSchema>;
 
+const offerPriceSchema = amountMinorSchema
+  .regex(/[1-9]/, 'Offer price must be positive')
+  .describe('Positive integer price in minor units. Leading zeros are allowed.');
+
 export const createOfferSchema = z
   .object({
     productId: z.string().trim().min(1).max(64),
     /** Minor units as a string, never a JSON number (ADR-022). */
-    unitPriceMinor: amountMinorSchema,
+    unitPriceMinor: offerPriceSchema,
     currency: currencySchema.prefault('IRR'),
     /**
      * What the supplier says it can supply.
@@ -52,7 +56,7 @@ const offerRevision = z.iso.datetime({ precision: 3 });
 
 export const updateOfferSchema = z
   .object({
-    unitPriceMinor: amountMinorSchema.optional(),
+    unitPriceMinor: offerPriceSchema.optional(),
     expectedRevision: offerRevision.optional(),
     expectedVersion: z.number().int().min(1).optional(),
     availableQuantity: z.number().int().min(0).max(10_000_000).optional(),

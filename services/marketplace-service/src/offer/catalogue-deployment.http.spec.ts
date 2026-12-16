@@ -138,6 +138,32 @@ describe('catalogue deployment access', () => {
     expectNoEffects();
   });
 
+  describe.each([
+    { command: 'draft', method: 'post', path: '/v1/offers', body: offer },
+    { command: 'publish', method: 'post', path: '/v1/offers', body: { ...offer, publish: true } },
+    { command: 'reprice', method: 'patch', path: '/v1/offers/OFR_TEST', body: priceEdit },
+  ] as const)('$command', ({ method, path, body }) => {
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it.each(['0', '0000'])(
+      'rejects zero price %s before key access or writes',
+      async (unitPriceMinor) => {
+        env.RASTA_PROVINCE_PROFILE = enabled;
+        const run = jest.spyOn(store, 'run');
+        await request(app.getHttpServer())
+          [method](path)
+          .set('Authorization', 'Bearer ' + seller)
+          .set('Idempotency-Key', 'test-zero-price')
+          .send({ ...body, unitPriceMinor })
+          .expect(400);
+        expect(run).not.toHaveBeenCalled();
+        expectNoEffects();
+      },
+    );
+  });
+
   it.each([{ unitPriceMinor: '1' }, { leadTimeDays: 0 }])(
     'rejects %j without a revision before claiming the key',
     async (patch) => {
@@ -344,6 +370,26 @@ describe('catalogue deployment access', () => {
           where: { organizationId: 'ORG_TEST', offerId: created.id, version: { in: [1, 2] } },
         }),
       );
+    });
+
+    it('accepts padded positive prices with zero stock on publication and repricing', async () => {
+      const published = { ...created, availableQuantity: 0, status: 'PUBLISHED' };
+      await retry(
+        'post',
+        {
+          ...offer,
+          publish: true,
+          availableQuantity: 0,
+          unitPriceMinor: '00' + offer.unitPriceMinor,
+        },
+        published,
+      ).expect(201, published);
+      const repriced = { ...edited, availableQuantity: 0 };
+      await retry(
+        'patch',
+        { ...priceEdit, availableQuantity: 0, unitPriceMinor: '00' + priceEdit.unitPriceMinor },
+        repriced,
+      ).expect(200, repriced);
     });
 
     it('requires the original success status for each command', async () => {
