@@ -14,8 +14,9 @@ import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetService } from './asset.service';
 import { ProvinceAssetInterceptor } from './province-asset.interceptor';
 import {
+  ATTACH_DOCUMENT_ENDPOINT,
   CREATE_ASSET_ENDPOINT,
-  CREATE_ASSET_STATUS,
+  CREATED_STATUS,
   IdempotencyStore,
   requiredIdempotencyKey,
 } from './idempotency';
@@ -65,12 +66,10 @@ import {
 } from './dto';
 
 /** The route template an Idempotency-Key is stored under (#169). */
-export { CREATE_ASSET_ENDPOINT };
+export { ATTACH_DOCUMENT_ENDPOINT, CREATE_ASSET_ENDPOINT };
 /** Likewise for the two records an asset takes (EXP-002 slice 6); the asset id is part of what is hashed. */
 export const RECORD_POLICY_ENDPOINT = 'POST /v1/assets/{id}/insurance-policies';
 export const RECORD_INSPECTION_ENDPOINT = 'POST /v1/assets/{id}/inspections';
-/** And the document reference an asset takes (EXP-002 slice 7). */
-export const ATTACH_DOCUMENT_ENDPOINT = 'POST /v1/assets/{id}/documents';
 
 const IDEMPOTENCY_KEY_HEADER = {
   name: 'Idempotency-Key',
@@ -102,7 +101,7 @@ const IDEMPOTENT_ATTACH_DESCRIPTION =
   'processed waits for its answer, and past a few seconds answers 409 CONFLICT with ' +
   'Retry-After. Asset and document access are checked before key lookup and again on ' +
   'replay (404 if inaccessible). An unavailable document service or an unverifiable ' +
-  'completed reference returns 503.';
+  'completed reference (including a legacy key without a response binding) returns 503.';
 
 /**
  * HTTP surface for assets.
@@ -218,7 +217,7 @@ export class AssetController {
       CREATE_ASSET_ENDPOINT,
       key,
       dto,
-      CREATE_ASSET_STATUS,
+      CREATED_STATUS,
       (fence) => this.assets.create(dto, fence),
       (stored, binding) => this.assets.replayRegistration(key, dto, stored, binding),
     );
@@ -336,9 +335,9 @@ export class AssetController {
       // The asset is part of the request: the same key and body on another
       // asset must be refused, not answered with the first asset's reference.
       { assetId: id, ...dto },
-      201,
+      CREATED_STATUS,
       (fence) => this.assets.attachDocument(id, dto, fence),
-      (stored) => this.assets.replayAttachment(id, dto, stored),
+      (stored, binding) => this.assets.replayAttachment(id, dto, key, stored, binding),
     );
     return result;
   }

@@ -10,20 +10,33 @@ import { IN_FLIGHT_WAIT_MS, WAIT_TRANSACTION_SLACK_MS } from '../config/operatio
 export { IN_FLIGHT_WAIT_MS };
 
 export const CREATE_ASSET_ENDPOINT = 'POST /v1/assets';
-export const CREATE_ASSET_STATUS = 201;
+export const ATTACH_DOCUMENT_ENDPOINT = 'POST /v1/assets/{id}/documents';
+export const CREATED_STATUS = 201;
+
+type BoundEndpoint = typeof CREATE_ASSET_ENDPOINT | typeof ATTACH_DOCUMENT_ENDPOINT;
+
+function bindsResponse(endpoint: string): endpoint is BoundEndpoint {
+  return endpoint === CREATE_ASSET_ENDPOINT || endpoint === ATTACH_DOCUMENT_ENDPOINT;
+}
 
 /** Separate from responseBody so replacing the JSON cannot redirect the replay. */
-export function registrationBinding(key: string, request: unknown, view: unknown): string {
+export function responseBinding(
+  endpoint: BoundEndpoint,
+  key: string,
+  request: unknown,
+  view: unknown,
+): string {
   const digest = hashRequest({
     organizationId: getOrganizationId(),
     caller: getContext().userId ?? null,
-    endpoint: CREATE_ASSET_ENDPOINT,
+    endpoint,
     key,
     request,
-    status: CREATE_ASSET_STATUS,
+    status: CREATED_STATUS,
     view,
   });
-  return `registration-v1:${digest}`;
+  const prefix = endpoint === CREATE_ASSET_ENDPOINT ? 'registration-v1' : 'attachment-v1';
+  return `${prefix}:${digest}`;
 }
 
 /** `Retry-After` on the in-flight 409, as docs/06 § 6.8 states it. */
@@ -245,8 +258,9 @@ export class IdempotencyStore {
       hold: (tx) => this.hold(tx, endpoint, key, claim.token),
       complete: async (tx, result) => {
         const value = JSON.parse(JSON.stringify(result)) as T;
-        const binding =
-          endpoint === CREATE_ASSET_ENDPOINT ? registrationBinding(key, body, value) : undefined;
+        const binding = bindsResponse(endpoint)
+          ? responseBinding(endpoint, key, body, value)
+          : undefined;
         await this.storeResponse(tx, endpoint, key, claim.token, successStatus, value, binding);
         stored = { value };
         return value;
@@ -313,8 +327,8 @@ export class IdempotencyStore {
       where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
       data: {
         state: 'COMPLETED',
-        // The UUID fences IN_PROGRESS only. Replace it atomically on registration
-        // completion, still matching the original UUID in the update predicate.
+        // The UUID fences IN_PROGRESS only. Install the binding in this same
+        // update, still matching the original UUID in the predicate.
         ...(binding ? { claimToken: binding } : {}),
         responseStatus: status,
         responseBody: body as object,
@@ -438,7 +452,7 @@ export class IdempotencyStore {
       kind: 'REPLAY',
       status: existing.responseStatus,
       body: existing.responseBody,
-      ...(endpoint === CREATE_ASSET_ENDPOINT ? { binding: existing.claimToken } : {}),
+      ...(bindsResponse(endpoint) ? { binding: existing.claimToken } : {}),
     };
   }
 

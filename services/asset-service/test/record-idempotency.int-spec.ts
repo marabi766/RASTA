@@ -12,7 +12,7 @@ import { ulid } from 'ulid';
 import { AllExceptionsFilter, RolesGuard, runWithContext } from '@rasta/nest-common';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
-import { AssetController } from '../src/asset/asset.controller';
+import { AssetController, ATTACH_DOCUMENT_ENDPOINT } from '../src/asset/asset.controller';
 import { IdempotencyStore } from '../src/asset/idempotency';
 import { InsuranceService } from '../src/insurance/insurance.service';
 import { ClaimService } from '../src/insurance/claim.service';
@@ -709,8 +709,9 @@ describe('attaching a document: whose it is is asked of document-service first',
   const refs = async (assetId: string) =>
     (
       await prisma.client.$queryRawUnsafe<{ document_id: string }[]>(
-        `SELECT document_id FROM asset_document_ref WHERE asset_id = $1`,
+        `SELECT document_id FROM asset_document_ref WHERE asset_id = $1 AND organization_id = $2`,
         assetId,
+        org.a,
       )
     ).map((row) => row.document_id);
 
@@ -718,8 +719,9 @@ describe('attaching a document: whose it is is asked of document-service first',
     (
       await prisma.client.$queryRawUnsafe<{ n: number }[]>(
         `SELECT count(*)::int AS n FROM outbox_message
-         WHERE aggregate_id = $1 AND event_name = 'ASSET_DOCUMENT_ATTACHED'`,
+         WHERE aggregate_id = $1 AND organization_id = $2 AND event_name = 'ASSET_DOCUMENT_ATTACHED'`,
         assetId,
+        org.a,
       )
     )[0]!.n;
 
@@ -818,6 +820,46 @@ describe('attaching a document: whose it is is asked of document-service first',
     const retried = await attach(assetId, documentId, k);
     expect(retried.status).toBe(201);
     expect(await refs(assetId)).toEqual([documentId]);
+  });
+
+  it('binds identical attachments to separate keys even if their response IDs are swapped', async () => {
+    const assetId = await machine();
+    const documentId = `DOC_${ulid()}`;
+    documents.ownedBy(documentId, org.a);
+    const first = key();
+    const second = key();
+    const a = await attach(assetId, documentId, first).expect(201);
+    const b = await attach(assetId, documentId, second).expect(201);
+    expect(a.body.id).not.toBe(b.body.id);
+    expect(b.body).toEqual({ ...a.body, id: b.body.id });
+    await attach(assetId, documentId, first).expect(201, a.body);
+    await attach(assetId, documentId, second).expect(201, b.body);
+
+    for (const [k, responseBody] of [
+      [first, b.body],
+      [second, a.body],
+    ] as const) {
+      const changed = await asActor(manager, () =>
+        prisma.client.idempotencyKey.updateMany({
+          where: {
+            organizationId: org.a,
+            endpoint: ATTACH_DOCUMENT_ENDPOINT,
+            key: k,
+            state: 'COMPLETED',
+          },
+          data: { responseBody },
+        }),
+      );
+      expect(changed.count).toBe(1);
+    }
+    for (const k of [first, second]) {
+      const rejected = await attach(assetId, documentId, k).expect(503);
+      expect(rejected.body.code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(rejected.text).not.toContain(a.body.id);
+      expect(rejected.text).not.toContain(b.body.id);
+    }
+    expect(await attachedEvents(assetId)).toBe(2);
+    expect(await refs(assetId)).toEqual([documentId, documentId]);
   });
 
   it('requires current document access for replay and preserves the completed key across an outage', async () => {

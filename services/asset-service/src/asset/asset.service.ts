@@ -29,7 +29,12 @@ import {
   type TransitionActor,
 } from './lifecycle';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
-import { registrationBinding, type ClaimFence } from './idempotency';
+import {
+  ATTACH_DOCUMENT_ENDPOINT,
+  CREATE_ASSET_ENDPOINT,
+  responseBinding,
+  type ClaimFence,
+} from './idempotency';
 import { storedAmountRefusal } from '../insurance/negative-amount';
 import {
   DEFAULT_TRANSFER_INSURANCE_POLICY,
@@ -428,7 +433,7 @@ export class AssetService {
     if (
       !parsed.success ||
       !isDeepStrictEqual(parsed.data.specifications, dto.specifications) ||
-      binding !== registrationBinding(key, dto, parsed.data)
+      binding !== responseBinding(CREATE_ASSET_ENDPOINT, key, dto, parsed.data)
     ) {
       throw RastaError.upstreamUnavailable('asset');
     }
@@ -1301,7 +1306,9 @@ export class AssetService {
   async replayAttachment(
     id: string,
     dto: AttachDocumentDto,
+    key: string,
     stored: unknown,
+    binding?: string,
   ): Promise<AttachedDocumentView> {
     const { organizationId, documentClass } = await this.checkAttachmentAccess(id, dto);
     // Only the original public fields can leave the service, even for older keys.
@@ -1316,7 +1323,15 @@ export class AssetService {
         expiresAt: z.literal(dto.expiresAt ? new Date(dto.expiresAt).toISOString() : null),
       })
       .safeParse(stored);
-    if (!parsed.success) throw RastaError.upstreamUnavailable('asset');
+    // Two references may agree on every term. Verify the key's original ID
+    // before using the stored ID to select a row.
+    if (
+      !parsed.success ||
+      binding !==
+        responseBinding(ATTACH_DOCUMENT_ENDPOINT, key, { assetId: id, ...dto }, parsed.data)
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
 
     const view = parsed.data;
     const actor = getContext().userId ?? 'SYSTEM';

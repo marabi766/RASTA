@@ -601,50 +601,126 @@ describe.each(['parts', 'insurance'])('attachment replay with %s enabled', (modu
     ownerResourceId: asset.id,
     documentClass: kind,
   };
-  const view = { ...dto, id: 'ADR_1', documentClass: kind, expiresAt: null };
-  const row = {
-    ...dto,
-    id: view.id,
-    issuedAt: new Date(dto.issuedAt),
-    expiresAt: null,
-    assetId: asset.id,
-    organizationId: asset.organizationId,
-    createdBy: 'user-sample',
-    deletedAt: null,
+  let view: typeof dto & { id: string; documentClass: string; expiresAt: null };
+  const claims = new Map<string, Record<string, unknown>>();
+  const refs = new Map<string, object>();
+  const idempotencyKey = {
+    create: jest.fn(({ data }: { data: { key: string } }) => {
+      if (claims.has(data.key)) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+      claims.set(data.key, { ...data });
+    }),
+    updateMany: jest.fn(({ where, data }: { where: { key: string }; data: object }) => {
+      claims.set(where.key, { ...claims.get(where.key), ...data });
+      return { count: 1 };
+    }),
+    findFirst: jest.fn(({ where }: { where: { key: string } }) => claims.get(where.key)),
   };
+  const create = jest.fn(({ data }: { data: { id: string } }) => {
+    refs.set(data.id, { ...data, deletedAt: null });
+    return data;
+  });
+  const tx = {
+    assetDocumentRef: { create },
+    idempotencyKey,
+    $queryRaw: jest.fn().mockResolvedValue([{ held: 1 }]),
+  };
+  const transaction = (work: (client: typeof tx) => Promise<unknown>): Promise<unknown> => work(tx);
   const findById = jest.fn();
   const findFirst = jest.fn();
   const find = jest.fn();
+  const enqueueEvent = jest.fn();
   const assets = new AssetService(
-    { findById, client: { assetDocumentRef: { findFirst } } } as never,
+    {
+      findById,
+      transaction,
+      enqueueEvent,
+      lockAsset: jest.fn().mockResolvedValue(asset),
+      client: { assetDocumentRef: { findFirst } },
+    } as never,
     undefined,
     undefined,
     { find },
   );
   const attach = jest.spyOn(assets, 'attachDocument');
-  const store = new IdempotencyStore({} as never, {
+  const store = new IdempotencyStore({ transaction, client: { idempotencyKey } } as never, {
     ASSET_IDEMPOTENCY_TTL_HOURS: 24,
     ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
   });
   const claim = jest.spyOn(store, 'claim');
-  const retry = () =>
+  const retry = (key = KEY) =>
     request(app.getHttpServer())
       .post(ASSET + '/documents')
-      .set('Idempotency-Key', KEY)
+      .set('Idempotency-Key', key)
       .send(dto);
 
   beforeAll(async () => {
+    jest.spyOn(assets, 'appendTimeline').mockResolvedValue(undefined);
     app = await start([moduleName], assets, {}, {}, store.execute.bind(store));
   });
-  beforeEach(() => {
-    attach.mockClear();
+  beforeEach(async () => {
+    claims.clear();
+    refs.clear();
     findById.mockReset().mockResolvedValue(asset);
     find.mockReset().mockResolvedValue(document);
-    findFirst.mockReset().mockResolvedValue(row);
-    claim.mockReset().mockResolvedValue({ kind: 'REPLAY', status: 201, body: view });
+    findFirst
+      .mockReset()
+      .mockImplementation(({ where }: { where: { id: string } }) => refs.get(where.id));
+    const first = await retry().expect(201);
+    view = { ...dto, id: first.body.id, documentClass: kind, expiresAt: null };
+    expect(first.body).toEqual(view);
+    jest.clearAllMocks();
   });
-  afterEach(() => expect(attach).not.toHaveBeenCalled());
+  afterEach(() => {
+    expect(attach).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+    expect(enqueueEvent).not.toHaveBeenCalled();
+    expect(assets.appendTimeline).not.toHaveBeenCalled();
+    expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+  });
   afterAll(async () => app.close());
+
+  it('rejects swapped IDs across identical attachments by one actor', async () => {
+    const otherKey = 'second-attachment-key';
+    const second = await retry(otherKey).expect(201);
+    expect(second.body.id).not.toBe(view.id);
+    expect(second.body).toEqual({ ...view, id: expect.any(String) });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    jest.clearAllMocks();
+    await retry().expect(201, view);
+    await retry(otherKey).expect(201, second.body);
+    findFirst.mockClear();
+
+    const firstClaim = claims.get(KEY)!;
+    const secondClaim = claims.get(otherKey)!;
+    claims.set(KEY, { ...firstClaim, responseBody: secondClaim.responseBody });
+    claims.set(otherKey, { ...secondClaim, responseBody: firstClaim.responseBody });
+    for (const key of [KEY, otherKey]) {
+      const rejected = await retry(key).expect(503);
+      expect(rejected.body.code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(rejected.text).not.toContain(view.id);
+      expect(rejected.text).not.toContain(second.body.id);
+    }
+    claims.set(KEY, { ...secondClaim, key: KEY });
+    await retry().expect(503);
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on a legacy key without a response binding', async () => {
+    claims.set(KEY, { ...claims.get(KEY), claimToken: 'legacy-claim-token' });
+    await retry().expect(503);
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it('refuses another caller and revokes replay after an ownership transfer', async () => {
+    await retry().expect(201, view);
+    await retry().set('test-user', 'another-user').expect(409);
+    findById.mockResolvedValue({ ...asset, organizationId: 'org-b' });
+    const answer = await retry().expect(404);
+    expect(answer.text).not.toContain(view.id);
+    expect(claim).toHaveBeenCalledTimes(2);
+    expect(findFirst).toHaveBeenCalledTimes(1);
+  });
 
   it('rejects unauthorized roles and missing or foreign assets before key lookup', async () => {
     await retry().set('test-role', 'DRIVER').expect(403);
@@ -679,7 +755,7 @@ describe.each(['parts', 'insurance'])('attachment replay with %s enabled', (modu
   });
 
   it.each([null, 200, 500])('rejects a stored status of %s', async (status) => {
-    claim.mockResolvedValueOnce({ kind: 'REPLAY', status, body: view });
+    claims.set(KEY, { ...claims.get(KEY), responseStatus: status });
     await retry().expect(503);
     expect(findFirst).not.toHaveBeenCalled();
   });
@@ -695,7 +771,7 @@ describe.each(['parts', 'insurance'])('attachment replay with %s enabled', (modu
     { expiresAt: POLICY.validTo },
   ])('rejects corrupt stored terms %# without disclosing the body', async (change) => {
     const body = change && { ...view, ...change, private: 'private' };
-    claim.mockResolvedValueOnce({ kind: 'REPLAY', status: 201, body });
+    claims.set(KEY, { ...claims.get(KEY), responseBody: body });
     const answer = await retry().expect(503);
     expect(answer.text).not.toContain('private');
     expect(findFirst).not.toHaveBeenCalled();
@@ -714,15 +790,15 @@ describe.each(['parts', 'insurance'])('attachment replay with %s enabled', (modu
     { issuedAt: null },
     { expiresAt: new Date(POLICY.validTo) },
   ])('requires the matching committed reference and terms %#', async (change) => {
-    findFirst.mockResolvedValueOnce(change && { ...row, ...change });
+    findFirst.mockResolvedValueOnce(change && { ...refs.get(view.id), ...change });
     await retry().expect(503);
+    expect(findFirst).toHaveBeenCalledTimes(1);
   });
 
   it('projects only the original public fields of a verified reference', async () => {
-    claim.mockResolvedValueOnce({
-      kind: 'REPLAY',
-      status: 201,
-      body: { ...view, claimId: 'private', amountMinor: '123' },
+    claims.set(KEY, {
+      ...claims.get(KEY),
+      responseBody: { ...view, claimId: 'private', amountMinor: '123' },
     });
     await retry().expect(201, view);
     expect(find).toHaveBeenCalledTimes(2);
@@ -732,7 +808,7 @@ describe.each(['parts', 'insurance'])('attachment replay with %s enabled', (modu
         organizationId: asset.organizationId,
         assetId: asset.id,
         id: view.id,
-        createdBy: row.createdBy,
+        createdBy: 'user-sample',
         deletedAt: null,
         asset: { organizationId: asset.organizationId, deletedAt: null },
       },
