@@ -37,20 +37,26 @@ export function rfqLabel(status: string): string {
   return ownText(rfqLabels, status) ?? 'وضعیت نامشخص';
 }
 export function DiscoveryScreen({
+  allowRfq,
   view,
   context,
   cursor,
   result,
 }: {
+  allowRfq: boolean;
   view: View;
   context: string;
   cursor?: string;
   result: ReadResult<AggregationDiscoveryPage | RfqDiscoveryPage>;
 }): React.JSX.Element {
+  const views: readonly View[] = allowRfq
+    ? ['aggregations', 'buyer', 'supplier']
+    : ['aggregations'];
+  if (!views.includes(view)) return <NoAccessState description="این فهرست در دسترس نیست." />;
   return (
     <div className="flex flex-col gap-4">
       <nav aria-label="بخش تدارکات" className="flex flex-wrap gap-2">
-        {(['aggregations', 'buyer', 'supplier'] as const).map((key) => (
+        {views.map((key) => (
           <Link
             className="rounded-md border border-border px-3 py-2 aria-[current=page]:bg-surface-sunken aria-[current=page]:font-bold aria-[current=page]:underline aria-[current=page]:underline-offset-4"
             aria-current={view === key ? 'page' : undefined}
@@ -123,13 +129,13 @@ export function DiscoveryScreen({
                       <p>
                         پایان پنجره: <ProcurementTime value={row.closesAt} />
                       </p>
-                      {row.rfqId ? (
+                      {allowRfq && row.rfqId ? (
                         <Link className="underline" href={rfqHref(context, row.rfqId, 'BUYER')}>
                           مشاهده استعلام <Identifier>{row.rfqId}</Identifier>
                         </Link>
                       ) : null}
                     </>
-                  ) : (
+                  ) : allowRfq ? (
                     <>
                       <Link
                         className="font-medium underline"
@@ -147,7 +153,7 @@ export function DiscoveryScreen({
                       </p>
                       {view === 'buyer' ? <AggregationLink id={row.aggregationId} /> : null}
                     </>
-                  )}
+                  ) : null}
                 </li>
               ))}
             </ul>

@@ -5,13 +5,14 @@ import { EmptyState, Identifier, IsolatedText, NoAccessState, Section, StatusBad
 import { toPersianDigits } from '@/lib/format';
 import { aggregationStatusLabel, shortfallPolicyLabel } from '@/lib/labels';
 import { ownText } from '@/lib/own-key';
+import { rfqEnabled } from '@/server/rfq-capability';
 import type { AggregationRecord, ReadResult } from '@/server/demands';
 import { AggregationLink, rfqHref } from './ProcurementLinks';
 
 const progress: Record<AggregationRecord['status'], string> = {
   OPEN: 'نتیجه پس از پایان پنجره ثبت می‌شود. رسیدن به آستانه به‌تنهایی به معنای صدور استعلام نیست.',
   READY: 'پنجره بسته شده و تجمیع آماده صدور استعلام است.',
-  RFQ_ISSUED: 'برای این تجمیع استعلام صادر شده است. وضعیت آن را در صفحه استعلام ببینید.',
+  RFQ_ISSUED: 'برای این تجمیع استعلام صادر شده است.',
   REFERRED: 'پنجره بدون رسیدن به آستانه پایان یافته و نیازهای آن ارجاع شده‌اند.',
   LAPSED: 'پنجره بدون صدور استعلام پایان یافته است.',
   CANCELLED: 'تجمیع پیش از صدور استعلام لغو شده است.',
@@ -107,7 +108,7 @@ export function AggregationSection({
             <IsolatedText>{window.cancelReason}</IsolatedText>
           </Fact>
         )}
-        {window.rfqId === null ? null : (
+        {window.rfqId === null || !rfqEnabled() ? null : (
           <Fact label="استعلام">
             <Link className="underline" href={rfqHref(context, window.rfqId, 'BUYER')}>
               مشاهده استعلام <Identifier>{window.rfqId}</Identifier>

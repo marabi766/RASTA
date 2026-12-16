@@ -24,6 +24,17 @@ import DiscoveryPage from '@/app/procurement/discovery/page';
 import RfqPage from '@/app/procurement/discovery/[id]/page';
 
 let mockSessionCookie: string | undefined;
+// This suite exercises the authenticated RFQ journey in an enabled deployment.
+jest.mock('@/server/env', () => {
+  const env = jest.requireActual<typeof import('@/server/env')>('@/server/env');
+  return {
+    ...env,
+    webServerEnv: () => ({
+      ...env.webServerEnv(),
+      capabilities: { procurement: true, rfq: true },
+    }),
+  };
+});
 jest.mock('next/headers', () => ({
   cookies: async () => ({
     get: (name: string) =>

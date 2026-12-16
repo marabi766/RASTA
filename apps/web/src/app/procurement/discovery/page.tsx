@@ -3,7 +3,9 @@ import {
   discoveryView,
   discoveryCursor,
   defaultView,
+  requireAggregationView,
 } from '@/server/rfq-navigation';
+import { rfqEnabled } from '@/server/rfq-capability';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { canUseDemands } from '@/server/demand-commands';
@@ -20,11 +22,13 @@ export const dynamic = 'force-dynamic';
 export default async function DiscoveryPage(props: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }): Promise<React.JSX.Element> {
+  const allowRfq = rfqEnabled();
+  if (!allowRfq) await requireAggregationView(props);
   const session = await currentSession();
   if (!session) return discoveryLogin(props);
   const { searchParams } = props;
   const params = await pageParams(session, searchParams);
-  const view = discoveryView(params.view) ?? defaultView(session);
+  const view = allowRfq ? (discoveryView(params.view) ?? defaultView(session)) : 'aggregations';
   const cursor = discoveryCursor(params.cursor);
   const result =
     view === 'aggregations'
@@ -42,8 +46,12 @@ export default async function DiscoveryPage(props: {
       sidebar={<PortalSidebar session={session} currentHref="/procurement/demands" />}
     >
       <PageHeader
-        title="خریدهای تجمیعی و استعلام‌ها"
-        description="پنجره‌های تجمیع سازمان و استعلام‌های قابل دسترس را ببینید."
+        title={allowRfq ? 'خریدهای تجمیعی و استعلام‌ها' : 'خریدهای تجمیعی'}
+        description={
+          allowRfq
+            ? 'پنجره‌های تجمیع سازمان و استعلام‌های قابل دسترس را ببینید.'
+            : 'پنجره‌های تجمیع سازمان فعال را ببینید.'
+        }
       />
       {canUseDemands(sessionRoles(session), webServerEnv()) ? (
         <div className="mt-2">
@@ -54,6 +62,7 @@ export default async function DiscoveryPage(props: {
       ) : null}
       <div className="mt-4">
         <DiscoveryScreen
+          allowRfq={allowRfq}
           view={view}
           context={pageContext(session)}
           cursor={cursor}

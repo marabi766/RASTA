@@ -1,3 +1,5 @@
+import { notFound } from 'next/navigation';
+import { rfqEnabled } from '@/server/rfq-capability';
 import { discoveryLogin, rfqSide, defaultView } from '@/server/rfq-navigation';
 import {
   AppShell,
@@ -29,6 +31,7 @@ export default async function RfqPage(props: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }): Promise<React.JSX.Element> {
+  if (!rfqEnabled()) notFound();
   const { id } = await props.params;
   const session = await currentSession();
   if (!session) return discoveryLogin(props, id);

@@ -1,4 +1,4 @@
-import { redirect } from 'next/navigation';
+import { notFound, redirect } from 'next/navigation';
 import { contextHref } from '@/lib/page-context';
 import { canUseDemands } from './demand-commands';
 import { webServerEnv } from './env';
@@ -9,6 +9,15 @@ import type { WebSession } from './session';
 import { sessionRoles } from './session-organization';
 
 export type DiscoveryView = 'buyer' | 'supplier' | 'aggregations';
+
+// Reject even an untagged RFQ URL before login or a fallback aggregation read.
+// Only pageParams can authorize carrying a cursor into the active organization.
+export async function requireAggregationView(props: {
+  searchParams: Promise<PageParams>;
+}): Promise<void> {
+  const { view } = await props.searchParams;
+  if (view !== undefined && view !== 'aggregations') notFound();
+}
 
 export function defaultView(session: WebSession): DiscoveryView {
   const roles = sessionRoles(session);

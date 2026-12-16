@@ -3,8 +3,10 @@ import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
 import { fetchAggregation, fetchDemandAggregation } from './demands';
 import { fetchRfq, fetchRfqs } from './rfqs';
+import { rfqEnabled } from './rfq-capability';
 import type { WebSession } from './session';
 import { UnresolvedSessionOrganization } from './session-organization';
+jest.mock('./rfq-capability', () => ({ rfqEnabled: jest.fn(() => true) }));
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
@@ -72,6 +74,18 @@ function reply(body: unknown, status = 200): jest.Mock {
   global.fetch = mock;
   return mock;
 }
+it('refuses direct RFQ reads before the gateway when disabled', async () => {
+  jest
+    .mocked(rfqEnabled)
+    .mockReturnValueOnce(false)
+    .mockReturnValueOnce(false)
+    .mockReturnValueOnce(false);
+  const gateway = reply(rfq);
+  expect(await fetchRfq(session, rfq.id)).toEqual({ kind: 'FORBIDDEN' });
+  expect(await fetchRfqs(session, 'BUYER')).toEqual({ kind: 'FORBIDDEN' });
+  expect(await fetchRfqs(session, 'SUPPLIER')).toEqual({ kind: 'FORBIDDEN' });
+  expect(gateway).not.toHaveBeenCalled();
+});
 it('requests buyer RFQs and discards quotation data', async () => {
   const request = reply({ items: [rfq], nextCursor: 'next' });
   const result = await fetchRfqs(session, 'BUYER', 'cursor');

@@ -11,6 +11,7 @@ it.each([
 ] as const)('identifies the active %s list even when empty', (view, name, message) => {
   render(
     <DiscoveryScreen
+      allowRfq
       view={view}
       context="tenant-tag"
       result={{ kind: 'OK', data: { items: [], nextCursor: null } }}
@@ -27,6 +28,7 @@ it('keeps the supplier path focusable and isolates long codes and precise Tehran
   const deadline = '2026-09-18T21:30:01.005Z';
   render(
     <DiscoveryScreen
+      allowRfq
       view="supplier"
       context="tenant-tag"
       cursor="old"
@@ -76,6 +78,7 @@ it('keeps the supplier path focusable and isolates long codes and precise Tehran
 it('retries a failed read in place with a native button', () => {
   render(
     <DiscoveryScreen
+      allowRfq
       view="buyer"
       context="tenant-tag"
       result={{ kind: 'UNAVAILABLE', status: 503, correlationId: 'trace-1' }}
@@ -93,6 +96,7 @@ it('retries a failed read in place with a native button', () => {
 it('offers the next page when an empty page has a cursor', () => {
   render(
     <DiscoveryScreen
+      allowRfq
       view="buyer"
       context="tenant-tag"
       result={{ kind: 'OK', data: { items: [], nextCursor: 'next' } }}
@@ -104,7 +108,14 @@ it('offers the next page when an empty page has a cursor', () => {
   );
 });
 it('does not present a refusal as an empty list', () => {
-  render(<DiscoveryScreen view="supplier" context="tenant-tag" result={{ kind: 'FORBIDDEN' }} />);
+  render(
+    <DiscoveryScreen
+      allowRfq
+      view="supplier"
+      context="tenant-tag"
+      result={{ kind: 'FORBIDDEN' }}
+    />,
+  );
   expect(screen.getByText(/برای نقش شما در دسترس نیست/)).toBeTruthy();
   expect(screen.queryByRole('button')).toBeNull();
   expect(screen.queryByText(/یافت نشد/)).toBeNull();
@@ -112,6 +123,7 @@ it('does not present a refusal as an empty list', () => {
 it('links an aggregation to its RFQ with buyer context', () => {
   render(
     <DiscoveryScreen
+      allowRfq
       view="aggregations"
       context="tenant-tag"
       result={{

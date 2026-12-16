@@ -10,6 +10,23 @@ components are test doubles. Each organization change starts a fresh sign-in.
 The real gateway and procurement guards, read projections and quotation command
 checks run in a child process.
 
+## Profile coverage
+
+The loopback supplies both procurement and RFQ capabilities on the server environment
+fixture. The web discovery route tests also exercise an aggregation-only profile.
+Bare discovery then opens the organization's windows. Explicit buyer and supplier
+views and direct RFQ detail requests return 404 before any gateway call. An issued
+window keeps its status while its RFQ identifier and link stay hidden on the list,
+the window page and the linked demand page.
+
+**Integration blocker.** This branch lacks the coordinator's profile changes
+(`4065b44`, `4c393b7`). The provisional `server/rfq-capability.ts` binding expects
+validated server capabilities for both `procurement` and `rfq`. Without that binding
+RFQ remains disabled. Verify the coordinator's actual export and exercise both
+profiles without the environment fixture before accepting the combined build.
+
+## Running locally
+
 Run in Bash from the repository root with installed workspace dependencies.
 Rebuild the gateway after changing its sources. Generation requires no database.
 

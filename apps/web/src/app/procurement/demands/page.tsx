@@ -7,6 +7,7 @@ import { canUseDemands } from '@/server/demand-commands';
 import { DEMAND_SUBMIT_UNRESOLVED, mintDemandSubmission } from '@/server/demand-replay';
 import { fetchDemands, type DemandListQuery } from '@/server/demands';
 import { webServerEnv } from '@/server/env';
+import { rfqEnabled } from '@/server/rfq-capability';
 import { pageContext, pageParams } from '@/server/page-context';
 import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 import { readReleaseFeedback } from '@/server/release-feedback';
@@ -78,7 +79,7 @@ export default async function DemandsPage({
       />
       <div className="mt-4">
         <ButtonLink href="/procurement/discovery" tone="secondary">
-          خریدهای تجمیعی و استعلام‌ها
+          {rfqEnabled() ? 'خریدهای تجمیعی و استعلام‌ها' : 'خریدهای تجمیعی'}
         </ButtonLink>
       </div>
       <div className="mt-4">

@@ -10,10 +10,21 @@ import Loading from './loading';
 import DiscoveryPage from './page';
 import RfqPage from './[id]/page';
 
+let mockCapabilities: unknown;
+jest.mock('@/server/env', () => {
+  const env = jest.requireActual<typeof import('@/server/env')>('@/server/env');
+  return {
+    ...env,
+    webServerEnv: () => ({ ...env.webServerEnv(), capabilities: mockCapabilities }),
+  };
+});
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('next/navigation', () => ({
+  notFound: () => {
+    throw new Error('not found');
+  },
   useRouter: () => ({ refresh: jest.fn() }),
   redirect: (url: string) => {
     throw new Error(url);
@@ -69,6 +80,7 @@ const original = global.fetch;
 const session = jest.mocked(currentSession);
 const gateway = jest.fn();
 beforeEach(() => {
+  mockCapabilities = { procurement: true, rfq: true };
   global.fetch = gateway;
   session.mockResolvedValue(buyer);
 });
@@ -234,36 +246,117 @@ const windowRecord = {
 const aggregation = () =>
   AggregationPage({ params: Promise.resolve({ id: windowRecord.id }) }).then(renderToStaticMarkup);
 
-it('shows quantities, settings and the RFQ link only for the demand’s own product', async () => {
-  const demand = {
-    id: 'DMR-1',
-    organizationId: buyer.organizationId,
-    aggregationId: windowRecord.id,
-    productId: 'demand-product',
-    quantity: 2,
-    status: 'SUBMITTED',
-    submittedAt: windowRecord.openedAt,
-    withdrawnAt: null,
-    withdrawReason: null,
-    note: null,
-    version: 1,
-  };
-  const renderDemand = (productId: string): Promise<string> => {
-    answer(demand);
-    answer({
-      ...windowRecord,
-      productId,
-      totalQuantity: 125,
-      status: 'RFQ_ISSUED',
-      closedAt: rfq.issuedAt,
-      rfqId: rfq.id,
-    });
-    return DemandPage({
-      params: Promise.resolve({ id: demand.id }),
-      searchParams: Promise.resolve({}),
-    }).then(renderToStaticMarkup);
-  };
+const issued = {
+  ...windowRecord,
+  totalQuantity: 5,
+  status: 'RFQ_ISSUED',
+  closedAt: rfq.issuedAt,
+  rfqId: rfq.id,
+};
+const demand = {
+  id: 'DMR-1',
+  organizationId: buyer.organizationId,
+  aggregationId: windowRecord.id,
+  productId: 'demand-product',
+  quantity: 2,
+  status: 'SUBMITTED',
+  submittedAt: windowRecord.openedAt,
+  withdrawnAt: null,
+  withdrawReason: null,
+  note: null,
+  version: 1,
+};
+const renderDemand = (productId: string): Promise<string> => {
+  answer(demand);
+  answer({
+    ...windowRecord,
+    productId,
+    totalQuantity: 125,
+    status: 'RFQ_ISSUED',
+    closedAt: rfq.issuedAt,
+    rfqId: rfq.id,
+  });
+  return DemandPage({
+    params: Promise.resolve({ id: demand.id }),
+    searchParams: Promise.resolve({}),
+  }).then(renderToStaticMarkup);
+};
 
+describe('aggregation-only profile', () => {
+  const hidden =
+    /view=buyer|view=supplier|استعلام‌های سازمان|دعوت‌های تأمین‌کننده|مشاهده استعلام|صفحه استعلام|RFQ-1/;
+  beforeEach(() => {
+    mockCapabilities = { procurement: true, rfq: false };
+  });
+
+  it.each([buyer, supplier])(
+    'lands on aggregations for a bare URL in $organizationId',
+    async (actor) => {
+      session.mockResolvedValue(actor);
+      answer({ items: [], nextCursor: null });
+      const html = await list();
+      expect(html).toContain('خریدهای تجمیعی');
+      expect(html).not.toMatch(hidden);
+      expect(gateway).toHaveBeenCalledTimes(1);
+      expect(String(gateway.mock.calls[0]?.[0])).toMatch(/\/v1\/aggregations\?limit=20$/);
+    },
+  );
+
+  it.each(['buyer', 'supplier'])('rejects explicit %s requests even before login', async (view) => {
+    const actor = view === 'buyer' ? buyer : supplier;
+    session.mockResolvedValue(actor);
+    const ctx = pageContext(actor);
+    await expect(list({ view, ctx, cursor: 'next' })).rejects.toThrow('not found');
+    await expect(list({ view })).rejects.toThrow('not found');
+    await expect(detail({ side: view.toUpperCase(), ctx })).rejects.toThrow('not found');
+    await expect(detail()).rejects.toThrow('not found');
+    session.mockResolvedValue(null);
+    await expect(list({ view, ctx })).rejects.toThrow('not found');
+    await expect(detail()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('keeps scoped pagination and issued windows accessible without disclosing linked RFQs', async () => {
+    const ctx = pageContext(buyer);
+    answer({ items: [issued], nextCursor: 'next' });
+    const html = await list({ view: 'aggregations', ctx, cursor: 'current' });
+    expect(String(gateway.mock.calls[0]?.[0])).toMatch(
+      /\/v1\/aggregations\?limit=20&cursor=current$/,
+    );
+    expect(html).toContain('view=aggregations&amp;cursor=next&amp;ctx=' + ctx);
+    expect(html).toContain('/procurement/discovery/aggregations/AGG-1');
+    answer(issued);
+    for (const page of [html, await aggregation(), await renderDemand(demand.productId)]) {
+      expect(page).toContain('استعلام صادرشده');
+      expect(page).not.toMatch(hidden);
+    }
+    expect(gateway).toHaveBeenCalledTimes(4);
+  });
+
+  it('drops another tenant’s cursor and rejects its window', async () => {
+    answer({ items: [{ ...issued, organizationId: supplier.organizationId }], nextCursor: null });
+    const html = await list({
+      view: 'aggregations',
+      ctx: pageContext(supplier),
+      cursor: 'foreign',
+    });
+    expect(String(gateway.mock.calls[0]?.[0])).toMatch(/\/v1\/aggregations\?limit=20$/);
+    expect(html).toContain('فهرست خوانده نشد');
+    expect(html).not.toMatch(/foreign|product-marker|AGG-1|RFQ-1/);
+  });
+});
+
+it.each([undefined, { procurement: false, rfq: true }, { procurement: true, rfq: 'true' }])(
+  'denies RFQ reads without affirmative server capabilities (%j)',
+  async (capabilities) => {
+    mockCapabilities = capabilities;
+    await expect(detail()).rejects.toThrow('not found');
+    await expect(list({ view: 'buyer', ctx: pageContext(buyer) })).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
+
+it('shows quantities, settings and the RFQ link only for the demand’s own product', async () => {
   const mismatch = await renderDemand(windowRecord.productId);
   expect(mismatch).toContain(demand.productId);
   expect(mismatch).toContain('پنجره تجمیع یافت نشد');
@@ -339,13 +432,6 @@ it.each([
 );
 
 it('connects the buyer list, window and RFQ in both directions with fresh scoped reads', async () => {
-  const issued = {
-    ...windowRecord,
-    totalQuantity: 5,
-    status: 'RFQ_ISSUED',
-    closedAt: rfq.issuedAt,
-    rfqId: rfq.id,
-  };
   const source = '/procurement/discovery/aggregations/AGG-1';
   const ctx = pageContext(buyer);
   answer({ items: [issued], nextCursor: 'next' });

@@ -3,6 +3,7 @@ import { MAX_QUANTITY } from '@/lib/demand-commands';
 import { z } from 'zod';
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
+import { rfqEnabled } from './rfq-capability';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
 import { aggregationIdSchema, discoveryCursorSchema, rfqIdSchema } from './rfq-links';
@@ -83,6 +84,7 @@ async function read<S extends z.ZodTypeAny>(
   valid: (data: z.infer<S>, org: string) => boolean,
   foreign: 'NOT_FOUND' | 'MALFORMED',
 ): Promise<ReadResult<z.infer<S>>> {
+  if (!rfqEnabled()) return { kind: 'FORBIDDEN' };
   const org = actingOrganizationId(session);
   if (!org) return { kind: 'NOT_FOUND' };
   try {
