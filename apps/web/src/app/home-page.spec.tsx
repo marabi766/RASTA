@@ -48,9 +48,11 @@ jest.mock('@/server/identity', () => ({
 jest.mock('@/server/organizations', () => ({
   fetchOrganization: async () => ({ kind: 'NOT_FOUND' }),
 }));
+const mockNavigation: { href: string; label: string }[] = [];
+beforeEach(() => { mockNavigation.length = 0; });
 jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
-  visiblePortalNavigation: () => [],
+  visiblePortalNavigation: () => mockNavigation,
 }));
 
 const RAW_CODE = /[A-Z_]{3,}/;
@@ -195,5 +197,30 @@ describe('the page', () => {
     const { container } = await renderHome();
     expect(container.textContent).not.toContain('در راه‌اند');
     expect(container.textContent).not.toContain('در ناوبری نمی‌نشینند');
+  });
+});
+
+describe('organization purchasing shortcuts', () => {
+  it('links the authorized buyer directly to the parts market, orders and pooled demand', async () => {
+    mockToken.current = tokenFor(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
+    mockNavigation.push(
+      { href: '/orders', label: 'سفارش‌ها' },
+      { href: '/marketplace', label: 'بازار' },
+      { href: '/procurement/demands', label: 'نیازهای تدارکات' },
+    );
+    user = makeUser();
+    const { container } = await renderHome();
+    const links = Array.from(container.querySelectorAll('[aria-labelledby="home-shortcuts"] a'));
+    expect(links.slice(0, 3).map((a) => a.getAttribute('href'))).toEqual([
+      '/marketplace', '/orders', '/procurement/demands',
+    ]);
+  });
+  it('never adds buyer actions for an auditor', async () => {
+    mockToken.current = tokenFor(['AUDITOR']);
+    mockNavigation.push({ href: '/help', label: 'راهنما' });
+    user = makeUser();
+    const { container } = await renderHome();
+    expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/marketplace"]')).toBeNull();
+    expect(container.querySelector('[aria-labelledby="home-shortcuts"] a[href="/procurement/demands"]')).toBeNull();
   });
 });

@@ -31,7 +31,8 @@ import styles from './workspace-home.module.css';
 
 const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
 const ORGANIZATION_WORK = [
-  '/assets', '/usage', '/organizations', '/projects', '/inventory', '/orders', '/maintenance', '/drivers', '/help',
+  '/marketplace', '/orders', '/procurement/demands', '/suppliers', '/inventory', '/returns',
+  '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
 ] as const;
 
 const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)[number], string> = {
@@ -43,7 +44,11 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   '/usage': 'مرور و ثبت کارکرد ماشین‌آلات',
   '/projects': 'مشاهده و پیگیری پروژه‌ها',
   '/inventory': 'انبارها و موجودی کالاها',
+  '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
   '/orders': 'مشاهده و پیگیری سفارش‌ها',
+  '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
+  '/suppliers': 'بررسی مشخصات و وضعیت تأمین‌کنندگان',
+  '/returns': 'پیگیری درخواست‌های بازگشت کالا',
   '/maintenance': 'برنامه و سوابق نگهداری',
   '/drivers': 'راننده‌ها و تخصیص ماشین‌آلات',
   '/help': 'راهنمای کار با بخش‌های سامانه',
@@ -97,7 +102,10 @@ export default async function HomePage() {
   const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
   const shortcuts = workOrder.flatMap(href => {
     const item = navigation.find(entry => entry.href === href);
-    return item ? [{ ...item, href }] : [];
+    if (!item) return [];
+    const label = href === '/marketplace' ? 'بازارگاه قطعات'
+      : href === '/procurement/demands' ? 'خرید تجمیعی' : item.label;
+    return [{ ...item, href, label }];
   }).slice(0, 6);
   const scopeName = organizationName ?? (
     actingOrganization ? 'سازمان فعال' : isPlatform ? 'مدیریت سراسری رستا' : 'حساب کاربری رستا'
