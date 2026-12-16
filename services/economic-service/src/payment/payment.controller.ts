@@ -93,6 +93,11 @@ export class PaymentController {
   ) {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    // A key conflict can disclose prior use before the replay guard runs.
+    const authorize = async (): Promise<void> => {
+      await this.payments.ownIntent(id);
+    };
+    await authorize();
 
     return this.idempotency.run(
       'POST /v1/payment-intents/:id/refund',
@@ -102,9 +107,7 @@ export class PaymentController {
       (answer) => this.payments.refund(id, dto.reason, answer.map(toRefundView)),
       {
         terminalRefusals: REFUND_REFUSALS,
-        mayReplay: async () => {
-          await this.payments.ownIntent(id);
-        },
+        mayReplay: authorize,
       },
     );
   }

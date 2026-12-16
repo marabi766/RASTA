@@ -169,6 +169,11 @@ export class WalletController {
   ) {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
+    // A key conflict can disclose prior use before the replay guard runs.
+    const authorize = async (): Promise<void> => {
+      await this.payments.ownWallet(id);
+    };
+    await authorize();
 
     return this.idempotency.run(
       'POST /v1/wallets/:id/top-up',
@@ -177,11 +182,7 @@ export class WalletController {
       201,
       (answer) =>
         this.payments.topUp(id, { ...body, idempotencyKey: key }, answer.map(toTopUpView)),
-      {
-        mayReplay: async () => {
-          await this.payments.ownWallet(id);
-        },
-      },
+      { mayReplay: authorize },
     );
   }
 }
