@@ -1,7 +1,13 @@
 /**
  * @jest-environment node
  */
-import { fetchMovements, fetchShipment, fetchShipmentTracking, fetchShipments } from './inventory';
+import {
+  fetchMovements,
+  fetchShipment,
+  fetchShipmentTracking,
+  fetchShipments,
+  matchesShipmentRequest,
+} from './inventory';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -163,6 +169,65 @@ function trackingWithDetail(tracking: typeof fetch, detail: typeof fetch): typeo
 describe('the shipments', () => {
   const recipient = reader('PROCUREMENT_USER');
   const both = reader('DRIVER', 'ORGANIZATION_ADMIN');
+  const platformAdmin = {
+    ...SESSION,
+    accessToken: actingAccessToken(SESSION.organizationId, ['PROCUREMENT_USER'], {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  };
+  const driverElsewhere = {
+    ...SESSION,
+    accessToken: actingAccessToken(SESSION.organizationId, [], {
+      org_ids: [SESSION.organizationId, 'ORG_OTHER'],
+      org_roles: ['ORG_OWNER:SUPPLIER', 'ORG_OTHER:DRIVER'],
+    }),
+  };
+
+  it.each([
+    { session: reader('DRIVER'), detail: SHIPMENT },
+    { session: recipient, detail: INCOMING },
+  ])(
+    'binds the page to the authorized detail and redacts tracking %#',
+    async ({ session, detail }) => {
+      const shipment = answering({ ...detail, createdBy: 'USR_PRIVATE' });
+      const tracking = answering({
+        ...TRACKING,
+        consigneeOrganizationId: detail.consigneeOrganizationId,
+        privateNote: 'withheld',
+      });
+      await withFetch(trackingWithDetail(tracking.impl, shipment.impl), async () => {
+        const result = await fetchShipment(session, SHIPMENT_ID);
+        if (result.kind !== 'OK') throw new Error('Expected authorized shipment');
+        expect(result.data).not.toHaveProperty('createdBy');
+        expect(matchesShipmentRequest(session, SHIPMENT_ID, result.data)).toBe(true);
+        expect(await fetchShipmentTracking(session, SHIPMENT_ID, result.data)).toStrictEqual({
+          kind: 'OK',
+          data: { shipmentId: SHIPMENT_ID, status: detail.status, events: [] },
+        });
+      });
+      expect(shipment.urls).toHaveLength(1);
+      expect(tracking.urls).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    { session: { ...SESSION, accessToken: actingAccessToken('ORG_OTHER') }, detail: SHIPMENT },
+    { session: { ...SESSION, organizationId: null }, detail: SHIPMENT },
+  ])('rejects invalid page authority %#', ({ session, detail }) => {
+    expect(matchesShipmentRequest(session, SHIPMENT_ID, detail)).toBe(false);
+  });
+
+  it.each([{ originWarehouseId: 'WHS_OTHER' }, { consigneeOrganizationId: 'ORG_OTHER' }])(
+    'withholds tracking when the supplied origin detail substitutes %j',
+    async (change) => {
+      const { impl, urls } = answering(TRACKING);
+      const detail = { ...SHIPMENT, ...change };
+      expect(
+        await withFetch(impl, () => fetchShipmentTracking(SESSION, SHIPMENT_ID, detail)),
+      ).toStrictEqual(WITHHELD);
+      expect(urls).toHaveLength(1);
+    },
+  );
 
   it.each([
     { side: 'origin', session: reader('DRIVER'), item: SHIPMENT },
@@ -222,27 +287,8 @@ describe('the shipments', () => {
     { name: 'origin only', session: SESSION, items: [INCOMING], side: 'consignee' },
     { name: 'unauthorized cursor', session: SESSION, items: [], side: 'consignee' },
     { name: 'auditor', session: reader('AUDITOR', 'DRIVER'), items: [SHIPMENT] },
-    {
-      name: 'platform admin',
-      session: {
-        ...SESSION,
-        accessToken: actingAccessToken(SESSION.organizationId, ['PROCUREMENT_USER'], {
-          realm_access: { roles: ['SYSTEM_ADMIN'] },
-        }),
-      },
-      items: [INCOMING],
-    },
-    {
-      name: 'role in another tenant',
-      session: {
-        ...SESSION,
-        accessToken: actingAccessToken(SESSION.organizationId, [], {
-          org_ids: [SESSION.organizationId, 'ORG_OTHER'],
-          org_roles: ['ORG_OWNER:SUPPLIER', 'ORG_OTHER:DRIVER'],
-        }),
-      },
-      items: [SHIPMENT],
-    },
+    { name: 'platform admin', session: platformAdmin, items: [INCOMING] },
+    { name: 'role in another tenant', session: driverElsewhere, items: [SHIPMENT] },
   ] as const)('withholds the whole page and cursor for $name', async (testCase) => {
     const { impl } = answering({ items: testCase.items, nextCursor: 'private', hasMore: true });
     const side = 'side' in testCase ? testCase.side : undefined;
@@ -256,7 +302,13 @@ describe('the shipments', () => {
     { session: recipient, item: SHIPMENT },
     { session: both, item: FOREIGN },
     { session: both, item: { ...SHIPMENT, id: 'SHP_OTHER' } },
+    { session: both, item: { ...SHIPMENT, originWarehouseId: '' } },
+    { session: both, item: { ...SHIPMENT, version: 0 } },
+    { session: reader('AUDITOR', 'DRIVER'), item: SHIPMENT },
+    { session: platformAdmin, item: INCOMING },
+    { session: driverElsewhere, item: SHIPMENT },
   ])('withholds foreign, unauthorized or substituted detail %#', async ({ session, item }) => {
+    expect(matchesShipmentRequest(session, SHIPMENT_ID, item)).toBe(false);
     expect(
       await withFetch(answering(item).impl, () => fetchShipment(session, SHIPMENT_ID)),
     ).toStrictEqual(WITHHELD);

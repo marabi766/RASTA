@@ -4,7 +4,12 @@ import { SYSTEM_MOVEMENT_ACTOR } from '@/lib/inventory-commands';
 import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { sessionRoles, tenantCredential, type GatewayCredential } from './session-organization';
+import {
+  sessionAuthority,
+  sessionRoles,
+  tenantCredential,
+  type GatewayCredential,
+} from './session-organization';
 import { inventoryReadAccess } from './inventory-access';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
@@ -135,8 +140,11 @@ export type ShipmentSummary = z.infer<typeof shipmentSchema>;
 type ShipmentSide = 'origin' | 'consignee';
 type ShipmentVisibility = Readonly<Record<ShipmentSide, boolean>>;
 
-function shipmentVisibility(session: WebSession, side?: ShipmentSide): ShipmentVisibility {
-  const access = inventoryReadAccess(sessionRoles(session) ?? [], webServerEnv());
+function shipmentVisibility(
+  roles: readonly string[] | null,
+  side?: ShipmentSide,
+): ShipmentVisibility {
+  const access = inventoryReadAccess(roles ?? [], webServerEnv());
   return {
     origin: access.origin && (side === undefined || side === 'origin'),
     consignee: access.consignee && (side === undefined || side === 'consignee'),
@@ -158,6 +166,35 @@ function matchesShipmentSide(
   return (
     (visibility.origin && shipment.organizationId === tenant) ||
     (visibility.consignee && shipment.consigneeOrganizationId === tenant)
+  );
+}
+
+function matchesShipmentIdentity(
+  shipment: z.infer<typeof shipmentIdentity>,
+  shipmentId: string,
+  tenant: string | null,
+  visibility: ShipmentVisibility,
+): boolean {
+  return shipment.id === shipmentId && matchesShipmentSide(shipment, tenant, visibility);
+}
+
+/** Recheck the page's detail before using it for tracking or offering a move. */
+export function matchesShipmentRequest(
+  session: WebSession,
+  shipmentId: string,
+  shipment: unknown,
+): boolean {
+  const authority = sessionAuthority(session);
+  if (!authority?.organizationId) return false;
+  const detail = shipmentSchema.safeParse(shipment);
+  return (
+    detail.success &&
+    matchesShipmentIdentity(
+      detail.data,
+      shipmentId,
+      authority.organizationId,
+      shipmentVisibility(authority.roles),
+    )
   );
 }
 
@@ -335,7 +372,7 @@ export function fetchShipments(
   session: WebSession,
   { side, cursor }: { readonly side?: ShipmentSide; readonly cursor?: string } = {},
 ): Promise<ReadResult<ShipmentPage>> {
-  const visibility = shipmentVisibility(session, side);
+  const visibility = shipmentVisibility(sessionRoles(session), side);
   const search = new URLSearchParams({ limit: String(SHIPMENTS_PER_PAGE) });
   if (side) search.set('side', side);
   if (cursor) search.set('cursor', cursor);
@@ -353,18 +390,14 @@ export function fetchShipment(
   session: WebSession,
   shipmentId: string,
 ): Promise<ReadResult<ShipmentSummary>> {
-  const visibility = shipmentVisibility(session);
+  const visibility = shipmentVisibility(sessionRoles(session));
   return read(
     session,
     `/v1/shipments/${encodeURIComponent(shipmentId)}`,
     shipmentSchema,
     (body, tenant) => {
       const item = shipmentIdentity.safeParse(body);
-      return (
-        item.success &&
-        item.data.id === shipmentId &&
-        matchesShipmentSide(item.data, tenant, visibility)
-      );
+      return item.success && matchesShipmentIdentity(item.data, shipmentId, tenant, visibility);
     },
   );
 }
@@ -374,7 +407,7 @@ export function fetchShipmentTracking(
   shipmentId: string,
   shipment?: Readonly<z.infer<typeof trackingDetail>>,
 ): Promise<ReadResult<ShipmentTracking>> {
-  const visibility = shipmentVisibility(session);
+  const visibility = shipmentVisibility(sessionRoles(session));
   const path = `/v1/shipments/${encodeURIComponent(shipmentId)}`;
   // Snapshot the page's detail before the request. Standalone reads must
   // resolve the same identity using the credential pinned by read().
@@ -399,8 +432,7 @@ export function fetchShipmentTracking(
     }
     return (
       detail.success &&
-      detail.data.id === shipmentId &&
-      matchesShipmentSide(detail.data, tenant, visibility) &&
+      matchesShipmentIdentity(detail.data, shipmentId, tenant, visibility) &&
       (organizationId === undefined || organizationId === detail.data.organizationId) &&
       detail.data.originWarehouseId === originWarehouseId &&
       detail.data.consigneeOrganizationId === consigneeOrganizationId
