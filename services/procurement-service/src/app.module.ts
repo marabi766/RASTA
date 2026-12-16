@@ -13,6 +13,7 @@ import {
   type Provider,
   type Type,
 } from '@nestjs/common';
+import { CONTROLLER_WATERMARK } from '@nestjs/common/constants';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { ApiExcludeController } from '@nestjs/swagger';
 import {
@@ -122,30 +123,66 @@ const disabledQuotationService = Object.freeze({
 } satisfies Pick<QuotationService, keyof QuotationService>);
 
 // Preserve the authenticated denial without constructing opening, identity or evidence clients.
-// ProvinceGuard rejects this route before dispatch. Fail closed even if invoked directly.
+// ProvinceGuard rejects these routes before dispatch. Fail closed even if invoked directly.
 @ApiExcludeController()
 @Controller({ path: 'rfqs', version: '1' })
-class DisabledRfqOpeningController {
+class DisabledRfqCommandsController {
   @RequirePlatformUserId()
-  @Post(':id/open-quotations')
+  @Post([':id/open-quotations', ':id/quotations/:quotationId/qualification'])
   deny(): never {
     return denyDisabledRfq();
   }
 }
 
+const evidenceDependencies = [ENV, InternalTokenService] as const;
+
 // Check the runtime bindings too. An incomplete import must fail before Nest builds providers.
-function completeRegistration(registration: RfqRegistration): boolean {
+function completeRegistration(
+  registration: RfqRegistration,
+  controllers: readonly Type[],
+): boolean {
+  const commands = [registration.openingController, registration.qualificationController];
   const bindings = [
-    registration.controller,
+    ...controllers,
+    ...commands,
     registration.buyerService,
     registration.memberships,
-    registration.evidence,
     registration.opening,
     registration.evaluation,
   ];
+  if (
+    !bindings.every((binding) => typeof binding === 'function') ||
+    new Set(bindings).size !== bindings.length ||
+    !commands.every((controller) => Reflect.getMetadata(CONTROLLER_WATERMARK, controller) === true)
+  ) {
+    return false;
+  }
+
+  const { evidence, evidenceToken } = registration;
+  const reservedTokens = new Set<unknown>([
+    ...bindings,
+    ...evidenceDependencies,
+    AUTH_OPTIONS,
+    EXCEPTION_FILTER_LOGGER,
+    LOGGER,
+    RFQ_KEY_PROVIDER,
+    SUPPLIER_STANDING,
+    QuotationRepository,
+    QuotationService,
+    SupplierStandingClient,
+    RfqService,
+  ]);
   return (
-    bindings.every((binding) => typeof binding === 'function') &&
-    new Set(bindings).size === bindings.length
+    (typeof evidenceToken === 'symbol' || typeof evidenceToken === 'function') &&
+    !reservedTokens.has(evidenceToken) &&
+    !!evidence &&
+    typeof evidence === 'object' &&
+    evidence.provide === evidenceToken &&
+    typeof evidence.useFactory === 'function' &&
+    !('useClass' in evidence || 'useExisting' in evidence || 'useValue' in evidence) &&
+    Array.isArray(evidence.inject) &&
+    evidence.inject.length === evidenceDependencies.length &&
+    evidenceDependencies.every((token, index) => token === evidence.inject[index])
   );
 }
 
@@ -163,13 +200,13 @@ class ProcurementSelection {
     const controllers: Type[] = [AggregationRfqController, RfqController, QuotationController];
     if (this.rfq) {
       const registration = reviewedRfqRegistration();
-      if (!registration || !completeRegistration(registration)) {
+      if (!registration || !completeRegistration(registration, controllers)) {
         throw new Error('Enabled RFQ requires the complete reviewed RFQ registration');
       }
       this.registration = registration;
-      controllers.push(registration.controller);
+      controllers.push(registration.openingController, registration.qualificationController);
     } else {
-      controllers.push(DisabledRfqOpeningController);
+      controllers.push(DisabledRfqCommandsController);
     }
     this.rfqControllers = new Set(controllers);
   }
@@ -554,7 +591,11 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
           QuotationRepository,
           QuotationService,
           registration.memberships,
-          registration.evidence,
+          {
+            provide: registration.evidenceToken,
+            inject: [...evidenceDependencies],
+            useFactory: registration.evidence.useFactory,
+          },
           registration.opening,
           registration.evaluation,
         ]

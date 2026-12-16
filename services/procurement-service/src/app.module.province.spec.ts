@@ -16,6 +16,7 @@ import {
   createSystemContext,
   getContext,
   getOrganizationId,
+  InternalTokenService,
   OutboxPurgeScheduler,
   OutboxRelay,
   RastaError,
@@ -26,7 +27,12 @@ import request from 'supertest';
 import { actor, apiAuthOptions, apiEnvironment, buyer, client } from '../test/api-helpers';
 import { ProcurementAccess } from './access/access';
 import { AppModule } from './app.module';
-import { loadProcurementRuntimeEnv, SERVICE_NAME, type ProcurementRuntimeEnv } from './config/env';
+import {
+  loadProcurementRuntimeEnv,
+  SERVICE_NAME,
+  type ProcurementEnv,
+  type ProcurementRuntimeEnv,
+} from './config/env';
 import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
 import { DemandRepository } from './demand/demand.repository';
 import { WindowSweepRepository } from './demand/window-sweep.repository';
@@ -409,6 +415,8 @@ const check = jest.fn();
 const memberships = jest.fn();
 const evidence = jest.fn();
 const evaluation = jest.fn();
+const qualify = jest.fn();
+const evidenceToken = Symbol('test-rfq-evidence');
 
 class OpeningMembershipsProbe {
   readonly check = check;
@@ -417,13 +425,43 @@ class OpeningMembershipsProbe {
   }
 }
 class EvidenceProbe {
-  constructor() {
+  constructor(
+    readonly env: ProcurementEnv,
+    readonly tokens: InternalTokenService,
+  ) {
     evidence();
   }
+
+  unavailable(): never {
+    throw RastaError.upstreamUnavailable('rfq-evidence');
+  }
 }
+
+@Injectable()
 class EvaluationProbe {
-  constructor() {
+  constructor(
+    private readonly access: ProcurementAccess,
+    @Inject(evidenceToken) private readonly client: EvidenceProbe,
+  ) {
     evaluation();
+  }
+
+  check(id: string, quotationId: string): never {
+    const caller = this.access.assertRfqCaller();
+    this.access.assertRfqBuyerRole(caller, 'command');
+    qualify(caller.organizationId, id, quotationId, getContext().userId);
+    return this.client.unavailable();
+  }
+}
+
+@Controller({ path: 'rfqs', version: '1' })
+class QualificationControllerProbe {
+  constructor(private readonly evaluation: EvaluationProbe) {}
+
+  @RequirePlatformUserId()
+  @Post(':id/quotations/:quotationId/qualification')
+  check(@Param('id') id: string, @Param('quotationId') quotationId: string): never {
+    return this.evaluation.check(id, quotationId);
   }
 }
 
@@ -455,10 +493,16 @@ class OpeningControllerProbe {
 }
 
 const probeRegistration: provincialRfq.RfqRegistration = {
-  controller: OpeningControllerProbe,
+  openingController: OpeningControllerProbe,
+  qualificationController: QualificationControllerProbe,
   buyerService: RfqService,
   memberships: OpeningMembershipsProbe,
-  evidence: EvidenceProbe,
+  evidenceToken,
+  evidence: {
+    provide: evidenceToken,
+    inject: [ENV, InternalTokenService],
+    useFactory: (env, tokens): EvidenceProbe => new EvidenceProbe(env, tokens),
+  },
   opening: OpeningProbe,
   evaluation: EvaluationProbe,
 };
@@ -469,6 +513,7 @@ const missingRegistration = 'Enabled RFQ requires the complete reviewed RFQ regi
 it.each(enabledProfiles)(
   'refuses $modules without a reviewed registration even with a key',
   async ({ modules }) => {
+    jest.spyOn(provincialRfq, 'reviewedRfqRegistration').mockReturnValue(undefined);
     await expect(
       bootProfile(modules, undefined, randomBytes(32).toString('base64')),
     ).rejects.toThrow(missingRegistration);
@@ -483,7 +528,54 @@ it.each(Object.keys(probeRegistration))('rejects a registration missing %s', asy
 
 it('rejects a duplicated dependency in place of evaluation', async () => {
   await expect(
-    bootProfile(mixed, { ...probeRegistration, evaluation: EvidenceProbe }),
+    bootProfile(mixed, { ...probeRegistration, evaluation: OpeningProbe }),
+  ).rejects.toThrow(missingRegistration);
+});
+
+it.each([
+  { reason: 'duplicate controller', controller: OpeningControllerProbe },
+  { reason: 'service in place of a controller', controller: EvidenceProbe },
+])('rejects a qualification binding with a $reason', async ({ controller }) => {
+  await expect(
+    bootProfile(mixed, { ...probeRegistration, qualificationController: controller }),
+  ).rejects.toThrow(missingRegistration);
+});
+
+it.each([
+  ['class instead of factory', EvidenceProbe],
+  ['missing provider token', { ...probeRegistration.evidence, provide: undefined }],
+  [
+    'different symbol with the same description',
+    { ...probeRegistration.evidence, provide: Symbol('test-rfq-evidence') },
+  ],
+  ['missing factory', { ...probeRegistration.evidence, useFactory: undefined }],
+  ['ambiguous strategy', { ...probeRegistration.evidence, useValue: {} }],
+  ['missing dependencies', { ...probeRegistration.evidence, inject: undefined }],
+  ['incomplete dependencies', { ...probeRegistration.evidence, inject: [ENV] }],
+  ['reversed dependencies', { ...probeRegistration.evidence, inject: [InternalTokenService, ENV] }],
+  ['wrong dependency', { ...probeRegistration.evidence, inject: [ENV, LOGGER] }],
+  [
+    'extra dependency',
+    { ...probeRegistration.evidence, inject: [ENV, InternalTokenService, LOGGER] },
+  ],
+] as const)('rejects evidence with %s before provider construction', async (_, provider) => {
+  const invalid = { ...probeRegistration };
+  Reflect.set(invalid, 'evidence', provider);
+  await expect(bootProfile(mixed, invalid)).rejects.toThrow(missingRegistration);
+  expect(evidence).not.toHaveBeenCalled();
+});
+
+it.each([
+  { binding: 'key provider', token: RFQ_KEY_PROVIDER },
+  { binding: 'opening service', token: OpeningProbe },
+  { binding: 'internal tokens', token: InternalTokenService },
+])('rejects an evidence token colliding with $binding', async ({ token }) => {
+  await expect(
+    bootProfile(mixed, {
+      ...probeRegistration,
+      evidenceToken: token,
+      evidence: { ...probeRegistration.evidence, provide: token },
+    }),
   ).rejects.toThrow(missingRegistration);
 });
 
@@ -493,8 +585,9 @@ it.each([
   { modules: ['parts', 'procurement'], enabled: false, register: false },
   { modules: ['parts'], enabled: false, register: false },
 ] as const)(
-  'gates opening with $modules and registration=$register',
+  'gates opening and qualification with $modules and registration=$register',
   async ({ modules, enabled, register }) => {
+    const resolveRegistration = jest.spyOn(provincialRfq, 'reviewedRfqRegistration');
     const identity = liveMemberships();
     const configured = jest.spyOn(EnvKekProvider.prototype, 'configured', 'get');
     const unwrap = jest.spyOn(EnvKekProvider.prototype, 'unwrap');
@@ -506,18 +599,29 @@ it.each([
       enabled ? undefined : randomBytes(32).toString('base64'),
     );
     running = app;
+    expect(resolveRegistration).toHaveBeenCalledTimes(Number(enabled));
     const api = request(app.getHttpServer());
     const id = 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA';
     const path = `/v1/rfqs/${id}/open-quotations`;
+    const quotationId = 'Q1';
+    const qualification = `/v1/rfqs/${id}/quotations/${quotationId}/qualification`;
+    const postQualification = (token: string): request.Test =>
+      api.post(qualification).set('Authorization', `Bearer ${token}`);
     await api.post(path).expect(401);
+    await api.post(qualification).expect(401);
+    await postQualification('unknown').expect(401);
+    await postQualification(buyer(buyerId)).expect(403);
     await client({ app }, 'unknown').openQuotations(id, {}).expect(401);
     await client({ app }, buyer(buyerId)).openQuotations(id, {}).expect(403);
     const unlinked = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: null });
+    await postQualification(unlinked).expect(403);
+    await postQualification(firstBuyer).set('X-Organization-Id', bidderId).expect(403);
     await client({ app }, unlinked).openQuotations(id, {}).expect(403);
     await client({ app }, firstBuyer, { 'X-Organization-Id': bidderId })
       .openQuotations(id, {})
       .expect(403);
     expect(check).not.toHaveBeenCalled();
+    expect(qualify).not.toHaveBeenCalled();
     expect(configured).not.toHaveBeenCalled();
 
     // Each buyer must reach the same boundary under their own platform identity.
@@ -527,10 +631,27 @@ it.each([
         .openQuotations(id, { expectedVersion: 1 })
         .expect(enabled ? 503 : 403);
       expect(result.body).toMatchObject({ code: enabled ? 'UPSTREAM_UNAVAILABLE' : 'FORBIDDEN' });
+      const decision = await postQualification(token).expect(enabled ? 503 : 403);
+      expect(decision.body).toMatchObject({ code: enabled ? 'UPSTREAM_UNAVAILABLE' : 'FORBIDDEN' });
     }
     expect(memberships).toHaveBeenCalledTimes(Number(enabled));
     expect(evidence).toHaveBeenCalledTimes(Number(enabled));
     expect(evaluation).toHaveBeenCalledTimes(Number(enabled));
+    if (enabled) {
+      const client = app.get<EvidenceProbe>(evidenceToken);
+      expect(client.env).toBe(app.get(ENV));
+      expect(client.tokens).toBe(app.get(InternalTokenService));
+    } else {
+      expect(() => app.get(evidenceToken)).toThrow();
+    }
+    expect(qualify.mock.calls).toEqual(
+      enabled
+        ? [
+            [buyerId, id, quotationId, 'U1'],
+            [buyerId, id, quotationId, 'U2'],
+          ]
+        : [],
+    );
     expect(identity.reads).toBe(0);
     expect(check.mock.calls).toEqual(
       enabled
