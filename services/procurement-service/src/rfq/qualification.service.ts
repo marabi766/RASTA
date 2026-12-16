@@ -28,6 +28,10 @@ import {
 type Bid = OpenBid & Pick<Quotation, 'organizationId' | 'rfqId' | 'status' | 'withdrawnAt'>;
 type Memberships = Awaited<ReturnType<OpeningMemberships['read']>>;
 
+function evaluationUnavailable(): never {
+  throw new RastaError('CONFLICT', 'Evaluation requires an opened, standing quotation');
+}
+
 function conflict(): never {
   throw new RastaError('FORBIDDEN', 'Qualification is not permitted', {
     details: [
@@ -212,6 +216,9 @@ export class RfqQualificationService {
   }
 
   private async bid(db: ExtendedPrismaClient, rfq: Rfq, id: string): Promise<Bid> {
+    // Opening advances only the RFQ. Reject before resolving any quotation ID, also under lock.
+    if (rfq.status !== 'EVALUATING' || !rfq.closedAt || rfq.cancelledAt) evaluationUnavailable();
+
     const rows = await db.quotation.findMany({
       where: { organizationId: rfq.organizationId, rfqId: rfq.id },
       orderBy: { id: 'asc' },
@@ -233,22 +240,10 @@ export class RfqQualificationService {
       rows.some((item) => item.rfqId !== rfq.id || item.organizationId !== rfq.organizationId)
     )
       throw RastaError.notFound('Quotation', id);
-    this.assertOpen(rfq, row);
+    if (row.status !== 'SUBMITTED' || row.withdrawnAt !== null) evaluationUnavailable();
     if (rows.length > MAX_INVITEES_LIMIT || !(await confirmsEvaluation(db, this.keys, rfq, rows)))
       throw new RastaError('CONFLICT', 'Evaluation requires verified opening evidence');
     return row;
-  }
-
-  // Opening verifies all envelopes atomically. It advances the RFQ only.
-  private assertOpen(rfq: Rfq, bid: Bid): void {
-    if (
-      rfq.status !== 'EVALUATING' ||
-      !rfq.closedAt ||
-      rfq.cancelledAt ||
-      bid.status !== 'SUBMITTED' ||
-      bid.withdrawnAt !== null
-    )
-      throw new RastaError('CONFLICT', 'Evaluation requires an opened, standing quotation');
   }
 
   private role(organizationId: string, roles: readonly string[]): void {

@@ -28,11 +28,14 @@ const id = 'RFQ_' + '1'.repeat(26);
 const organizationId = 'ORG_' + '2'.repeat(26);
 const supplier = 'ORG_' + '3'.repeat(26);
 const quotationId = 'QOT_' + '4'.repeat(26);
+const absentId = 'QOT_' + '5'.repeat(26);
 const actorId = 'USR_ONE';
 const roles = ['ORGANIZATION_ADMIN'];
 const at = new Date('2031-02-01T12:00:00.000Z');
 const asOf = at.toISOString();
 const approve: Qualification = { kind: 'QUALIFICATION', quotationId, qualified: true };
+const score: Scoring = { kind: 'SCORE', quotationId, criterionCode: 'fit', scoreScaled: 750 };
+const recusal: Scoring = { kind: 'RECUSAL', quotationId, reasonCode: 'CONFLICT_OF_INTEREST' };
 const reject: Qualification = {
   kind: 'QUALIFICATION',
   quotationId,
@@ -67,7 +70,7 @@ async function fixture() {
     kekId: 'v1',
     version: 3,
     status: 'EVALUATING',
-    closedAt: at,
+    closedAt: at as Date | null,
     updatedAt: at,
     cancelledAt: null,
   };
@@ -387,6 +390,64 @@ describe('EVALUATOR_NOT_RFQ_ISSUER', () => {
   });
 });
 
+describe.each(['PUBLISHED', 'CLOSED'])('sealed RFQ in %s', (status) => {
+  async function sealed() {
+    const f = await fixture();
+    f.rfq.status = status;
+    if (status === 'PUBLISHED') f.rfq.closedAt = null;
+    return f;
+  }
+
+  describe.each([quotationId, absentId])('target %s', (target) => {
+    it.each([approve, score, recusal])('conceals bid existence for $kind', async (command) => {
+      const f = await sealed();
+      await expect(f.call({ ...command, quotationId: target })).rejects.toMatchObject({
+        status: 409,
+        code: 'CONFLICT',
+        message: 'Evaluation requires an opened, standing quotation',
+        details: undefined,
+      });
+      expect(f.enqueue).toHaveBeenCalledTimes(1);
+      expect(f.enqueue).toHaveBeenCalledWith(f.tx, {
+        eventName: command.kind === 'QUALIFICATION' ? 'RFQ_QUALIFICATION' : 'RFQ_SCORING',
+        organizationId,
+        aggregateId: id,
+        occurredAt: at,
+        payload: {
+          organizationId,
+          actorId,
+          rfqId: id,
+          rfqVersion: f.rfq.version,
+          outcome: 'DENIED',
+          refusalCode: 'CONFLICT',
+        },
+      });
+      expect(f.tx.quotation.findMany).not.toHaveBeenCalled();
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(f.fetchStanding).not.toHaveBeenCalled();
+    });
+
+    it('returns a silent 404 for another tenant', async () => {
+      const f = await sealed();
+      f.rfq.organizationId = 'ORG_FOREIGN';
+      await expect(f.call({ ...approve, quotationId: target })).rejects.toMatchObject({
+        status: 404,
+      });
+      expect(f.read).not.toHaveBeenCalled();
+      expect(f.tx.quotation.findMany).not.toHaveBeenCalled();
+      expect(f.enqueue).not.toHaveBeenCalled();
+    });
+  });
+
+  it('checks live evaluator access before disclosing the phase conflict', async () => {
+    const f = await sealed();
+    f.live.memberships = [];
+    await expect(f.call()).rejects.toMatchObject({ status: 403 });
+    expect(f.tx.quotation.findMany).not.toHaveBeenCalled();
+    expect(f.enqueue.mock.calls[0]?.[1].payload.refusalCode).toBe('FORBIDDEN');
+  });
+});
+
 describe('RFQ qualification (ADR-070 §§5,7)', () => {
   it.each([
     'missing proposal',
@@ -667,7 +728,6 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     },
   );
   it.each([
-    'closed',
     'withdrawn',
     'late withdrawal',
     'late close',
@@ -677,7 +737,6 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     'commitment',
   ])('blocks %s even across the lock wait', async (which) => {
     const f = await fixture();
-    if (which === 'closed') f.rfq.status = 'CLOSED';
     if (which === 'withdrawn') f.bid.status = 'WITHDRAWN';
     if (which === 'late withdrawal') f.current.withdrawnAt = at;
     if (which === 'late close') f.locked.status = 'EVALUATED';
@@ -686,6 +745,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     if (which === 'supplier') f.current.supplierOrganizationId = 'ORG_OTHER';
     if (which === 'commitment') f.current.contentCommitment = 'changed';
     await expect(f.call()).rejects.toMatchObject({ status: 409 });
+    if (which === 'late close') expect(f.tx.quotation.findMany).toHaveBeenCalledTimes(1);
     expect(f.records).toHaveLength(0);
   });
   it('rechecks all bidder organizations under lock', async () => {
@@ -722,8 +782,6 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
 });
 
 describe('RFQ scoring and recusal (ADR-070 §5)', () => {
-  const score: Scoring = { kind: 'SCORE', quotationId, criterionCode: 'fit', scoreScaled: 750 };
-  const recusal: Scoring = { kind: 'RECUSAL', quotationId, reasonCode: 'CONFLICT_OF_INTEREST' };
   const other = { userId: 'USR_TWO', subject: 'sub2' };
 
   it.each([score, recusal])('requires opening evidence on $kind replay', async (command) => {
