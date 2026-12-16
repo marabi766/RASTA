@@ -95,8 +95,24 @@ describe('the portal may call the gateway and nothing else', () => {
     );
   });
 
-  it.each(['/portal-other/v1/ledger', '/portal2/v1/users/me', '../portal%2Fv1/ledger'])(
-    'refuses a sibling of the mount before sending credentials to %s',
+  it.each([MOUNT, MOUNT + '/'])('applies the mount exactly once under %s', (baseUrl) => {
+    const path = '/v1/assets/A%2FB?next=/v1/assets&name=a%2Bb';
+    for (const input of [path, path.slice(1), '/portal' + path]) {
+      expect(gatewayUrl(baseUrl, input)).toBe(MOUNT + path);
+    }
+  });
+
+  it.each([
+    '/portal-other/v1/ledger',
+    '/portal2/v1/users/me',
+    '../portal%2Fv1/ledger',
+    '/v10/users/me',
+    '/v1/%2e%2e/other',
+    '/v1/../../portal-other/v1/users/me',
+    '//other.test/v1/users/me',
+    GATEWAY + '/v1/users/me',
+  ])(
+    'refuses an out-of-scope target before sending credentials to %s',
     async (path) => {
       const baseUrl = MOUNT + '/';
       const fetchImpl = jest.fn(async () => new Response('{}'));
@@ -152,6 +168,8 @@ describe('provincial economic access', () => {
           ['GET', '/v1/commissions', economic],
           ['GET', '/v1/commissions/rules', economic],
           ['GET', '/v1/ledger/accounts', economic],
+          ['GET', '/v1/ledger/accounts', economic, MOUNT],
+          ['POST', '/v1/payment-intents/P1/refund', economic, MOUNT + '/', { reason: 'test refund' }],
           ['GET', '/portal/v1/ledger', economic, MOUNT + '/'],
           ['GET', 'v1/%4CEDGER/journals/J1', economic, GATEWAY + '/portal/'],
           ['GET', '/v1/settlements', economic],
@@ -218,6 +236,9 @@ describe('what goes on the wire', () => {
 
     it.each([
       'v1/registration-requests',
+      pending,
+      '/v1/audit-events?limit=10',
+      '/v1/users%2Forganization-directory/ORG-B',
       '/portal' + pending,
       'other/%2e%2e' + directory,
       'v1/audit-events?limit=10',
@@ -234,14 +255,19 @@ describe('what goes on the wire', () => {
       expect(calls).toHaveLength(0);
     });
 
-    it.each([pending + '&limit=50', pending.replace('registration', '%72egistration')])(
+    it.each([
+      pending + '&limit=50',
+      pending.replace('registration', '%72egistration'),
+      '/portal' + pending + '&limit=50',
+      '/portal' + pending.replace('registration', '%72egistration'),
+    ])(
       'requires an exact path and query for mounted platform GET %s',
       async (path) => {
         const { impl, calls } = fakeFetch(new Response('{}'));
         await expect(
           callGateway({
             baseUrl: MOUNT,
-            path: '/portal' + path,
+            path,
             credential: platformCredential({ organizationId: null, accessToken: platform }),
             fetchImpl: impl,
           }),

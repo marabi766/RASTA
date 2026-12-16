@@ -151,20 +151,30 @@ export function gatewayUrl(baseUrl: string, path: string): string {
   return resolveGatewayTarget(baseUrl, path).url;
 }
 
+const API_PREFIX = '/v1/';
+
 /** Strip the configured mount only after URL resolution and a whole-segment match. */
 function resolveGatewayTarget(
   baseUrl: string,
   path: string,
 ): { url: string; pathname: string; apiPath: string; search: string } {
   const base = new URL(baseUrl);
-  const resolved = new URL(path, base);
-  const { pathname, search } = resolved;
   const mount = base.pathname.replace(/\/+$/, '');
+  // Readers and writes use /v1/... relative to the gateway. Resolve only that
+  // namespace as a child of the mount, never rebase a URL or a sibling path.
+  const applicationPath = path.startsWith(API_PREFIX.slice(1)) ? '/' + path : path;
+  const underMount =
+    mount !== '' && applicationPath.startsWith(API_PREFIX) && !path.startsWith(mount + '/');
+  if (underMount) base.pathname = mount + '/';
+  const resolved = new URL(underMount ? '.' + applicationPath : path, base);
+  const { pathname, search } = resolved;
   if (resolved.origin !== base.origin || (pathname !== mount && !pathname.startsWith(mount + '/'))) {
     throw new GatewayOriginError(resolved.origin);
   }
 
-  return { url: resolved.href, pathname, apiPath: pathname.slice(mount.length) || '/', search };
+  const apiPath = pathname.slice(mount.length) || '/';
+  if (underMount && !apiPath.startsWith(API_PREFIX)) throw new GatewayOriginError(resolved.origin);
+  return { url: resolved.href, pathname, apiPath, search };
 }
 
 /** Also check route aliases without relaxing exact allowlists or changing case-sensitive IDs. */
