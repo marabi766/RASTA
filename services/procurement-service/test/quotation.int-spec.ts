@@ -233,6 +233,8 @@ describe('sealed quotations', () => {
       ]);
       expect(chain[1]!.previous_receipt).toBe(first.receipt);
       expect(chain[2]!.previous_receipt).toBe(other.receipt);
+      await a.read(rfq.id).expect(200, second.body);
+      await b.read(rfq.id).expect(200, other);
       const [revised] = await h.events(buyer, 'QUOTATION_REVISED');
       expect(quotationRevisedPayloadSchema.parse(revised)).toMatchObject({
         revision: 2,

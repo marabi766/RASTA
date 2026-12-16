@@ -1,3 +1,4 @@
+import { receiptLink } from '../../test/receipt-link';
 import 'reflect-metadata';
 import { randomBytes } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
@@ -116,12 +117,13 @@ function buyerRow(view: RfqView) {
 
 function quotationReplay(path: string, body: object, keys: EnvKekProvider) {
   const withdrawn = path.endsWith('/withdraw');
+  const revision = !withdrawn && 'expectedRevision' in body ? 2 : 1;
   const snapshot = {
     ...receiptWindow,
     invited: true,
     quotationId,
     status: withdrawn ? 'WITHDRAWN' : 'SUBMITTED',
-    revision: !withdrawn && 'expectedRevision' in body ? 2 : 1,
+    revision,
     receivedAt: rfq.issuedAt,
     withdrawnAt: withdrawn ? rfq.issuedAt : null,
     updatedAt: rfq.issuedAt,
@@ -137,8 +139,7 @@ function quotationReplay(path: string, body: object, keys: EnvKekProvider) {
           withdrawnAt: rfq.issuedAt.toISOString(),
         })
       : { organizationId: buyer, key: null }),
-    receipt: 'a'.repeat(64),
-    contentCommitment: 'b'.repeat(64),
+    ...receiptLink(rfqId, quotationId, revision, rfq.issuedAt),
   };
   const stored = {
     rfqId,
@@ -275,6 +276,9 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
         withdrawnAt: null,
         contentCommitment: null,
         receipt: null,
+        seq: null,
+        previousReceipt: null,
+        ciphertextSha256: null,
       };
     },
   );
@@ -493,57 +497,50 @@ it('conceals foreign invitations on receipt reads and audits only the related de
   }
 });
 
-it('audits a missing withdrawal proof without disclosing receipt or actor data', async () => {
-  const { app, keys, receiptSnapshot, enqueue } = await start(profile('procurement', 'rfq'));
-  try {
-    const { snapshot } = quotationReplay(mine + '/withdraw', { expectedRevision: 1 }, keys);
-    receiptSnapshot.mockResolvedValueOnce({ ...snapshot, key: null });
-    const response = await api(app, supplier).get(mine).expect(500);
-    expect(response.body.code).toBe('INTERNAL_ERROR');
-    expect(response.text).not.toContain(quotationId);
-    expect(response.text).not.toContain(snapshot.updatedBy);
-    expect(enqueue).toHaveBeenCalledTimes(1);
-    expect(enqueue.mock.calls[0][1].payload).toStrictEqual({
-      rfqId,
-      organizationId: buyer,
-      action: 'READ_OWN_RECEIPT',
-      outcome: 'INCONSISTENT',
-      accessedAt: rfq.issuedAt.toISOString(),
-    });
-  } finally {
-    await app.close();
-  }
-});
+it.each(['missing withdrawal proof', 'corrupt submission digest'])(
+  'audits a %s without disclosing receipt or actor data',
+  async (fault) => {
+    const { app, keys, receiptSnapshot, enqueue } = await start(profile('procurement', 'rfq'));
+    try {
+      const invalid =
+        fault === 'missing withdrawal proof'
+          ? {
+              ...quotationReplay(mine + '/withdraw', { expectedRevision: 1 }, keys).snapshot,
+              key: null,
+            }
+          : { ...quotationReplay(mine, {}, keys).snapshot, receipt: '0'.repeat(64) };
+      receiptSnapshot.mockResolvedValueOnce(invalid);
+      const response = await api(app, supplier).get(mine).expect(500);
+      expect(response.body.code).toBe('INTERNAL_ERROR');
+      expect(response.text).not.toContain(quotationId);
+      expect(response.text).not.toContain(invalid.updatedBy);
+      expect(response.text).not.toContain(invalid.receipt);
+      expect(response.text).not.toContain(invalid.previousReceipt);
+      expect(response.text).not.toContain(invalid.ciphertextSha256);
+      expect(response.text).not.toContain(invalid.contentCommitment);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(enqueue.mock.calls[0][1].payload).toStrictEqual({
+        rfqId,
+        organizationId: buyer,
+        action: 'READ_OWN_RECEIPT',
+        outcome: 'INCONSISTENT',
+        accessedAt: rfq.issuedAt.toISOString(),
+      });
+    } finally {
+      await app.close();
+    }
+  },
+);
 
 it('returns only receipt metadata to the invited supplier and conceals a revoked invitation', async () => {
-  const { app, receiptSnapshot, enqueue } = await start(profile('procurement', 'rfq'));
+  const { app, keys, receiptSnapshot, enqueue } = await start(profile('procurement', 'rfq'));
   try {
-    const metadata = {
-      quotationId,
-      status: 'SUBMITTED',
-      revision: 1,
-      receivedAt: rfq.issuedAt,
-      withdrawnAt: null,
-      receipt: 'a'.repeat(64),
-      contentCommitment: 'b'.repeat(64),
-    };
-    receiptSnapshot.mockResolvedValueOnce({
-      ...receiptWindow,
-      ...metadata,
-      key: null,
-      updatedAt: rfq.issuedAt,
-      updatedBy: 'USR_TEST',
-      organizationId: buyer,
-      invited: true,
-    });
+    const { snapshot, stored } = quotationReplay(mine, {}, keys);
+    receiptSnapshot.mockResolvedValueOnce(snapshot);
     const client = api(app, supplier);
     const response = await client.get(mine).expect(200);
     expect(response.headers['cache-control']).toBe('private, no-store');
-    expect(response.body).toStrictEqual({
-      ...metadata,
-      rfqId,
-      receivedAt: rfq.issuedAt.toISOString(),
-    });
+    expect(response.body).toStrictEqual(stored);
     expect(enqueue.mock.calls[0][1].payload.outcome).toBe('READ');
     receiptSnapshot.mockResolvedValueOnce(null);
     await client.get(mine).expect(404);

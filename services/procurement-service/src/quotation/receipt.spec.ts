@@ -1,3 +1,4 @@
+import { receiptLink } from '../../test/receipt-link';
 import { randomBytes } from 'node:crypto';
 import { withdrawalProof } from '../../test/withdrawal-proof';
 import { EnvKekProvider } from '../rfq/key-provider';
@@ -16,6 +17,7 @@ const receivedAt = new Date('2031-01-10T07:59:59.999Z');
 const withdrawnAt = new Date('2031-01-10T08:00:00.000Z');
 const quotationClosingAt = new Date('2031-01-10T08:00:00.001Z');
 const now = new Date('2031-01-11T08:00:00.000Z');
+const quotationId = 'QOT_01H00000000000000000000000';
 const snapshot = {
   organizationId: 'ORG_BUYER',
   invited: true,
@@ -24,13 +26,12 @@ const snapshot = {
   updatedAt: receivedAt,
   issuedAt,
   quotationClosingAt,
-  quotationId: 'QOT_01H00000000000000000000000',
+  quotationId,
   status: 'SUBMITTED',
   revision: 2,
   receivedAt,
   withdrawnAt: null,
-  receipt: 'a'.repeat(64),
-  contentCommitment: 'b'.repeat(64),
+  ...receiptLink(rfqId, quotationId, 2, receivedAt),
   ciphertext: Buffer.from('private'),
   unitPriceMinor: '123456789',
   note: 'sealed',
@@ -213,6 +214,7 @@ const withdrawal = {
 function withdrawnRow(at = withdrawnAt, revision = snapshot.revision, actor = snapshot.updatedBy) {
   return {
     ...snapshot,
+    ...receiptLink(rfqId, quotationId, revision, receivedAt),
     status: 'WITHDRAWN',
     revision,
     withdrawnAt: at,
@@ -241,6 +243,7 @@ describe('confidential quotation command replays after closing', () => {
   const otherRfq = 'RFQ_01H00000000000000000000001';
 
   it.each([
+    ['corrupt receipt', { receipt: '0'.repeat(64) }],
     ['missing proof', { key: null }],
     ['changed claim', { claimToken: 'changed' }],
     ['changed digest', { requestHash: 'invalid' }],
@@ -321,16 +324,14 @@ describe('confidential quotation command replays after closing', () => {
   it.each([new Date(issuedAt.getTime() - 1), new Date(receivedAt.getTime() + 1)])(
     'rejects a matching historical link outside issuance through latest receipt at %s',
     async (time) => {
+      const link = receiptLink(rfqId, quotationId, 1, time);
       const { put, historicalReceipt } = replaySetup({
         ...expected,
         revision: 1,
+        receipt: link.receipt,
         receivedAt: time.toISOString(),
       });
-      historicalReceipt.mockResolvedValue({
-        receivedAt: time,
-        receipt: expected.receipt,
-        contentCommitment: expected.contentCommitment,
-      });
+      historicalReceipt.mockResolvedValue({ ...link, receivedAt: time });
       await expect(put()).rejects.toMatchObject(invalid);
     },
   );
@@ -366,17 +367,26 @@ describe('confidential quotation command replays after closing', () => {
     await expect(withdraw(2)).rejects.toMatchObject(invalid);
   });
 
+  it('rejects a corrupt historical digest even if the cached receipt agrees', async () => {
+    const receipt = '0'.repeat(64);
+    const { put, historicalReceipt } = replaySetup({ ...expected, revision: 1, receipt });
+    historicalReceipt.mockResolvedValue({
+      ...receiptLink(rfqId, quotationId, 1, receivedAt),
+      receivedAt,
+      receipt,
+    });
+    await expect(put()).rejects.toMatchObject(invalid);
+  });
+
   it.each([1, 2])(
     'confirms historical revision %i against its own immutable link',
     async (revision) => {
-      const link = {
-        receivedAt: revision === 1 ? issuedAt : receivedAt,
-        receipt: 'c'.repeat(64),
-        contentCommitment: 'd'.repeat(64),
-      };
+      const at = revision === 1 ? issuedAt : receivedAt;
+      const link = { ...receiptLink(rfqId, quotationId, revision, at), receivedAt: at };
       const original = {
         ...expected,
-        ...link,
+        receipt: link.receipt,
+        contentCommitment: link.contentCommitment,
         receivedAt: link.receivedAt.toISOString(),
         revision,
       };
@@ -387,7 +397,7 @@ describe('confidential quotation command replays after closing', () => {
       receiptSnapshot.mockResolvedValue(withdrawnRow(withdrawnAt, 3));
       historicalReceipt
         .mockResolvedValueOnce(link)
-        .mockResolvedValueOnce({ ...link, receipt: snapshot.receipt });
+        .mockResolvedValueOnce({ ...link, receipt: '0'.repeat(64) });
       const replay = () => put(revision === 1 ? undefined : revision - 1);
       await expect(replay()).resolves.toStrictEqual(original);
       expect(historicalReceipt).toHaveBeenCalledWith(expect.anything(), {
@@ -526,8 +536,29 @@ describe('supplier receipt recovery after closing', () => {
     await expect(read()).resolves.toBeNull();
     expect(enqueue.mock.calls[0][1].payload.outcome).toBe('EMPTY');
   });
+  it('accepts a first revision following another supplier but rejects it as genesis', async () => {
+    const { read, receiptSnapshot, enqueue } = setup();
+    const previous = receiptLink(rfqId, 'QOT_01H00000000000000000000001', 1, issuedAt);
+    const link = receiptLink(rfqId, quotationId, 1, receivedAt, previous);
+    const row = { ...snapshot, revision: 1, ...link };
+    receiptSnapshot.mockResolvedValueOnce(row).mockResolvedValueOnce({ ...row, seq: 1 });
+    await expect(read()).resolves.toStrictEqual({
+      ...expected,
+      revision: 1,
+      receipt: link.receipt,
+    });
+    await expect(read()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(enqueue.mock.calls[1][1].payload.outcome).toBe('INCONSISTENT');
+  });
   it.each([
     { receipt: null },
+    { receipt: '0'.repeat(64) },
+    { previousReceipt: '0'.repeat(64) },
+    { ciphertextSha256: '0'.repeat(64) },
+    { contentCommitment: '0'.repeat(64) },
+    { receivedAt: issuedAt },
+    { seq: null },
+    { ...receiptLink('RFQ_01H00000000000000000000001', quotationId, 2, receivedAt) },
     { quotationId: 'private' },
     { revision: 0 },
     { status: 'WITHDRAWN' },

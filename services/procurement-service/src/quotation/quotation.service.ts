@@ -36,13 +36,12 @@ import {
   type ReceiptSnapshot,
 } from './quotation.repository';
 import { confirmsWithdrawal, recordWithdrawal } from './withdrawal-evidence';
-import { QUOTATION_SEALING } from './sealing';
+import { matchesReceipt, QUOTATION_SEALING, SHA256_HEX } from './sealing';
 
 type QuotationRefusal = ReasonOf<'quotation'>;
 
 const receiptRfqId = prefixedIdSchema(ID_PREFIX.rfq);
 const receiptQuotationId = prefixedIdSchema(ID_PREFIX.quotation);
-const SHA256_HEX = /^[0-9a-f]{64}$/;
 const replayReceiptSchema = quotationReceiptViewSchema.strip();
 type ReplayCommand =
   | { command: 'PUT'; expectedRevision: number | undefined }
@@ -88,9 +87,7 @@ function projectReceipt(
   if (
     !parsed.success ||
     !receiptQuotationId.safeParse(parsed.data.quotationId).success ||
-    parsed.data.revision < 1 ||
-    !SHA256_HEX.test(parsed.data.receipt) ||
-    !SHA256_HEX.test(parsed.data.contentCommitment) ||
+    !matchesReceipt(rfqId, parsed.data.quotationId, parsed.data.revision, row) ||
     (parsed.data.status === 'WITHDRAWN') !== (row.withdrawnAt !== null)
   )
     return { outcome: 'INCONSISTENT' };
@@ -424,6 +421,8 @@ export class QuotationService {
           });
     if (
       !link ||
+      (revision !== current.receipt.revision &&
+        !matchesReceipt(rfqId, row.quotationId, revision, link)) ||
       !inReceiptWindow(row, link.receivedAt) ||
       !row.receivedAt ||
       link.receivedAt > row.receivedAt ||

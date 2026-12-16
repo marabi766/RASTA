@@ -1,3 +1,4 @@
+import { receiptLink } from '../../test/receipt-link';
 import { isDeepStrictEqual } from 'node:util';
 import { runWithContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
@@ -40,10 +41,8 @@ function linkFor(quotation: Quotation) {
     rfqId: quotation.rfqId,
     quotationId: quotation.id,
     revision: quotation.revision,
-    ciphertextSha256: quotation.ciphertextSha256,
-    contentCommitment: quotation.contentCommitment,
     receivedAt: new Date(quotation.receivedAt),
-    receipt: 'c'.repeat(64),
+    ...receiptLink(quotation.rfqId, quotation.id, quotation.revision, quotation.receivedAt),
   };
 }
 
@@ -53,12 +52,21 @@ function receiptStore(link: ReturnType<typeof linkFor>) {
     const matches = Object.entries(where).every(([field, value]) =>
       isDeepStrictEqual(link[field as keyof typeof link], value),
     );
-    return Promise.resolve(matches ? { receipt: link.receipt } : null);
+    return Promise.resolve(matches ? link : null);
   });
   return { findFirst };
 }
 
+const evidence = {
+  seq: true,
+  previousReceipt: true,
+  ciphertextSha256: true,
+  receivedAt: true,
+  contentCommitment: true,
+  receipt: true,
+};
 const mismatches = [
+  { receipt: '0'.repeat(64) },
   { organizationId: 'ORG_OTHER' },
   { quotationId: 'QOT_OTHER' },
   { revision: 1 },
@@ -80,6 +88,14 @@ describe('QuotationRepository.receiptSnapshot', () => {
     );
     const [parts, ...params] = query.mock.calls[0];
     const sql = (parts as TemplateStringsArray).join('?');
+    expect(sql).toContain('link.seq, link.previous_receipt AS "previousReceipt"');
+    expect(sql).toContain('link.ciphertext_sha256 AS "ciphertextSha256"');
+    expect(sql).toContain('predecessor.organization_id = link.organization_id');
+    expect(sql).toContain('predecessor.rfq_id = link.rfq_id');
+    expect(sql).toContain(
+      'predecessor.seq = link.seq - 1 AND predecessor.receipt = link.previous_receipt',
+    );
+    expect(sql).not.toMatch(/\b(ciphertext|wrapped_content_key|nonce|tag)\b/);
     expect(sql).toContain('r.issued_at AS "issuedAt"');
     expect(sql).toContain('r.quotation_closing_at AS "quotationClosingAt"');
     expect(sql).toContain('i.supplier_organization_id = ?');
@@ -113,7 +129,7 @@ describe('QuotationRepository.historicalReceipt', () => {
     await new QuotationRepository().historicalReceipt(tx, where);
     expect(findFirst).toHaveBeenCalledWith({
       where,
-      select: { receivedAt: true, contentCommitment: true, receipt: true },
+      select: evidence,
     });
   });
 });
@@ -135,7 +151,7 @@ describe('QuotationRepository.receiptOf', () => {
     const tx = { quotationReceipt } as unknown as ExtendedPrismaClient;
     await expect(new QuotationRepository().receiptOf(tx, quotation)).resolves.toBe(link.receipt);
     expect(quotationReceipt.findFirst).toHaveBeenCalledWith(
-      expect.objectContaining({ select: { receipt: true } }),
+      expect.objectContaining({ select: evidence }),
     );
   });
 

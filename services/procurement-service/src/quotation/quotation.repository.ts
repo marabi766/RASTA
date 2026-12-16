@@ -3,6 +3,7 @@ import { runUnscoped } from '@rasta/nest-common';
 import type { SealedEnvelope } from '@rasta/sealing';
 import type { IdempotencyKey, Quotation, QuotationReceipt } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { matchesReceipt, type ReceiptEvidence } from './sealing';
 import { withdrawalEndpoint } from './withdrawal-evidence';
 
 export class QuotationWindowClosed extends Error {}
@@ -21,7 +22,7 @@ export interface LockedRfqForQuotation {
 }
 
 /** One snapshot of the caller's relationship and, only when allowed, its latest receipt. */
-export type ReceiptSnapshot = {
+export type ReceiptSnapshot = ReceiptEvidence & {
   organizationId: string;
   invited: boolean;
   issuedAt: Date;
@@ -29,9 +30,6 @@ export type ReceiptSnapshot = {
   quotationId: string | null;
   status: string | null;
   revision: number | null;
-  receivedAt: Date | null;
-  contentCommitment: string | null;
-  receipt: string | null;
   withdrawnAt: Date | null;
   updatedAt: Date | null;
   updatedBy: string | null;
@@ -76,6 +74,7 @@ export class QuotationRepository {
              q.id AS "quotationId", q.status, q.revision, q.received_at AS "receivedAt",
              q.content_commitment AS "contentCommitment", q.withdrawn_at AS "withdrawnAt",
              q.updated_at AS "updatedAt", q.updated_by AS "updatedBy", link.receipt,
+             link.seq, link.previous_receipt AS "previousReceipt", link.ciphertext_sha256 AS "ciphertextSha256",
              proof.key, proof.endpoint, proof.claim_token AS "claimToken",
              proof.request_hash AS "requestHash", proof.state, proof.response_status AS "responseStatus",
              (proof.response_body = 'true'::jsonb) AS "responseBody",
@@ -89,6 +88,11 @@ export class QuotationRepository {
              AND link.rfq_id = q.rfq_id AND link.quotation_id = q.id AND link.revision = q.revision
              AND link.ciphertext_sha256 = q.ciphertext_sha256
              AND link.content_commitment = q.content_commitment AND link.received_at = q.received_at
+             AND (link.seq = 1 OR EXISTS (
+               SELECT 1 FROM quotation_receipt predecessor
+                WHERE predecessor.organization_id = link.organization_id AND predecessor.rfq_id = link.rfq_id
+                  AND predecessor.seq = link.seq - 1 AND predecessor.receipt = link.previous_receipt
+             ))
         LEFT JOIN idempotency_key proof ON proof.organization_id = q.organization_id
              AND proof.endpoint = ${withdrawalEndpoint(rfqId)} AND proof.key = q.id
        WHERE r.id = ${rfqId} AND (r.organization_id = ${organizationId} OR i.rfq_id IS NOT NULL)`;
@@ -327,13 +331,13 @@ export class QuotationRepository {
   async historicalReceipt(
     tx: ExtendedPrismaClient,
     where: Pick<QuotationReceipt, 'organizationId' | 'rfqId' | 'quotationId' | 'revision'>,
-  ): Promise<Pick<QuotationReceipt, 'receivedAt' | 'contentCommitment' | 'receipt'> | null> {
+  ): Promise<Pick<QuotationReceipt, keyof ReceiptEvidence> | null> {
     return runUnscoped(
       'the invited supplier’s own quotation was verified by receiptSnapshot under this buyer and RFQ (ADR-070 § 10)',
       () =>
         tx.quotationReceipt.findFirst({
           where,
-          select: { receivedAt: true, contentCommitment: true, receipt: true },
+          select: receiptEvidence,
         }),
     );
   }
@@ -351,12 +355,23 @@ export class QuotationRepository {
           contentCommitment: quotation.contentCommitment,
           receivedAt: quotation.receivedAt,
         },
-        select: { receipt: true },
+        select: receiptEvidence,
       }),
     );
-    return link?.receipt ?? null;
+    return link && matchesReceipt(quotation.rfqId, quotation.id, quotation.revision, link)
+      ? link.receipt
+      : null;
   }
 }
+
+const receiptEvidence = {
+  seq: true,
+  previousReceipt: true,
+  ciphertextSha256: true,
+  receivedAt: true,
+  contentCommitment: true,
+  receipt: true,
+} as const;
 
 const OWN_QUOTATION =
   'an invited supplier acts on its own quotation, stored under the buyer named by its own invitation; the buyer and the supplier the token names are both in the predicate (ADR-070 § 10)';
