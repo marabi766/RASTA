@@ -145,6 +145,7 @@ it('rejects invalid CSRF, identifiers, duplicates and unbound submissions before
   duplicate.append('notification', 'other');
   await expect(markNotificationRead(duplicate)).rejects.toThrow('error=state');
   expect(write).not.toHaveBeenCalled();
+  expect(revalidatePath).not.toHaveBeenCalled();
 });
 
 it('refuses a stale form after an organization switch or sign-out', async () => {
@@ -154,13 +155,18 @@ it('refuses a stale form after an organization switch or sign-out', async () => 
     await expect(markNotificationRead(form)).rejects.toThrow('error=state');
   }
   expect(write).not.toHaveBeenCalled();
+  expect(revalidatePath).not.toHaveBeenCalled();
 });
 
 it('reuses the signed key and the pinned tenant on a repeated read acknowledgement', async () => {
   const form = submission();
   for (let i = 0; i < 2; i++) {
+    jest.mocked(revalidatePath).mockClear();
     write.mockResolvedValueOnce({ correlationId: 'test', data: { id: message.id, state: 'READ' } });
     await markNotificationRead(form);
+    expect(revalidatePath).toHaveBeenCalledTimes(2);
+    expect(revalidatePath).toHaveBeenCalledWith('/activity-center');
+    expect(revalidatePath).toHaveBeenCalledWith('/calendar');
   }
   expect(write).toHaveBeenCalledTimes(2);
   for (const [request] of write.mock.calls) {
@@ -172,8 +178,6 @@ it('reuses the signed key and the pinned tenant on a repeated read acknowledgeme
     });
     expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG-TEST-B');
   }
-  expect(revalidatePath).toHaveBeenCalledWith('/calendar');
-  expect(revalidatePath).toHaveBeenCalledWith('/activity-center');
 });
 
 it('does not revalidate after the owner denies object access', async () => {
