@@ -238,9 +238,10 @@ describe('payment authorisation atomicity (real database)', () => {
     amountMinor: bigint,
     idempotencyKey: string,
     instrument?: string,
+    subject = 'sample-top-up-creator',
   ) {
     const wallet = await asActor({ organizationId }, () => wiring.wallets.getOrOpen('IRR'));
-    return asActor({ organizationId }, () =>
+    return asActor({ organizationId, subject }, () =>
       payments.topUp(wallet.id, {
         amountMinor: amountMinor.toString(),
         idempotencyKey,
@@ -341,6 +342,12 @@ describe('payment authorisation atomicity (real database)', () => {
 
     const authorize = jest.spyOn(provider, 'authorize');
     const capture = jest.spyOn(provider, 'capture');
+    await expect(
+      topUpWith(organizationId, 750n, key, undefined, 'another-user'),
+    ).rejects.toMatchObject({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    expect(await eventsOf(organizationId, ECONOMIC_EVENTS.PAYMENT_COMPLETED)).toHaveLength(0);
     const result = await topUpWith(organizationId, 750n, key);
     expect(result).toMatchObject({ status: 'CAPTURED', amountMinor: 750n });
     expect(authorize).not.toHaveBeenCalled();
@@ -388,6 +395,16 @@ describe('payment authorisation atomicity (real database)', () => {
 
     const capturedKey = `REPLAY-C-${ulid()}`;
     const first = await topUpWith(organizationId, 400n, capturedKey);
+    await expect(
+      topUpWith(organizationId, 300n, failedKey, undefined, 'another-user'),
+    ).rejects.toMatchObject({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
+    await expect(
+      topUpWith(organizationId, 400n, capturedKey, undefined, 'another-user'),
+    ).rejects.toMatchObject({
+      code: 'IDEMPOTENCY_KEY_REUSED',
+    });
     expect(await topUpWith(organizationId, 400n, capturedKey)).toMatchObject({
       status: 'CAPTURED',
       paymentIntentId: first.paymentIntentId,

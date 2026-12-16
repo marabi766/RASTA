@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { amountMinorSchema } from '@rasta/contracts';
-import { RastaError } from '@rasta/nest-common';
+import { getContext, RastaError } from '@rasta/nest-common';
 import type { PaymentIntent, Wallet } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { hashRequestBody } from '../shared/idempotency';
@@ -10,6 +10,23 @@ import { ECONOMIC_RECORDED_SOURCE_TYPES } from '../transaction/recorded-sources'
 import { isConsistent, type Balances } from '../wallet/balances';
 import type { TopUpDto } from './dto';
 import type { RefundResultView, TopUpResult } from './payment.service';
+
+// Claims can expire, be purged or predate actor binding. Only the exact
+// verified issuer/subject pair on the durable intent proves who may retry.
+// The platform user id can change and cannot substitute for either field.
+export function assertTopUpCreator(intent: PaymentIntent): void {
+  const { authType, issuer, subject, userId } = getContext();
+  if (
+    authType !== 'USER' ||
+    !userId?.trim() ||
+    !issuer?.trim() ||
+    !subject?.trim() ||
+    intent.createdByIssuer !== issuer ||
+    intent.createdBySubject !== subject
+  ) {
+    throw RastaError.idempotencyKeyReused();
+  }
+}
 
 export function topUpRequestHash(
   walletId: string,
@@ -126,9 +143,10 @@ export async function replayTopUp(
       organizationId_idempotencyKey: { organizationId: wallet.organizationId, idempotencyKey },
     },
   });
+  if (!intent) throw invalid();
+  assertTopUpCreator(intent);
   const amount = parseMinor(dto.amountMinor, 'amountMinor');
   if (
-    !intent ||
     intent.idempotencyKey !== idempotencyKey ||
     intent.amountMinor !== amount ||
     intent.requestHash !== topUpRequestHash(wallet.id, amount, wallet.currency, dto.instrument)

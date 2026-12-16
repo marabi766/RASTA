@@ -12,6 +12,8 @@ import { PaymentService } from './payment.service';
 import type { PaymentProvider } from './provider';
 
 const organizationId = 'org-caller';
+const issuer = 'https://issuer.example';
+const subject = 'sample-creator';
 const foreign = { organizationId: 'org-other' };
 const key = 'sample-payment-key';
 const routes = ['topUp', 'refund'] as const;
@@ -57,6 +59,8 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
     authType: 'USER',
     roles: ['SYSTEM_ADMIN'],
     userId: 'user-sample',
+    issuer,
+    subject,
     organizationId,
     organizationIds: [organizationId],
   });
@@ -152,6 +156,8 @@ const refund = {
 };
 const intent = {
   id: payment.paymentIntentId,
+  createdByIssuer: issuer,
+  createdBySubject: subject,
   organizationId,
   walletId,
   currency,
@@ -193,6 +199,13 @@ function retained(route: (typeof routes)[number]) {
   };
   return { ...f, view, store, rejected };
 }
+
+it('checks the durable creator even when a retained top-up claim permits replay', async () => {
+  const f = retained('topUp');
+  f.paymentIntent.findUnique.mockResolvedValue({ ...intent, createdBySubject: 'another-creator' });
+  await f.rejected('IDEMPOTENCY_KEY_REUSED');
+  expect(f.transaction.findFirst).not.toHaveBeenCalled();
+});
 
 describe.each(routes)('%s retained payment', (route) => {
   it('replays only public historical fields twice without repeating the mutation', async () => {

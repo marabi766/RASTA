@@ -24,7 +24,13 @@ import {
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentProvider, RefundResult } from './provider';
-import { topUpRequestHash, refundReason, replayTopUp, replayRefund } from './payment-replay';
+import {
+  assertTopUpCreator,
+  topUpRequestHash,
+  refundReason,
+  replayTopUp,
+  replayRefund,
+} from './payment-replay';
 import type { TopUpDto } from './dto';
 import {
   TerminalRefusalError,
@@ -461,7 +467,9 @@ export class PaymentService {
     actor: string,
     answer: IdempotentAnswer<TopUpResult> | undefined,
   ): Promise<TopUpResult> {
-    // The whole request, first (Codex round 3 on #121, H2): a retry that
+    // Check before even a status-specific refusal can disclose the intent.
+    assertTopUpCreator(intent);
+    // The whole request (Codex round 3 on #121, H2): a retry that
     // changed the instrument was resumed as if it were the original. An intent
     // written before the hash existed has none and is never resumed. The key
     // itself stays out of the error entirely (S-09).
