@@ -40,6 +40,8 @@ const draft: SellerOffer = {
   unitPriceMinor: '9007199254740993',
   currency: 'IRR',
   availableQuantity: 1234,
+  minimumQuantity: 3,
+  leadTimeDays: 2,
   status: 'DRAFT',
 };
 const published: SellerOffer = {
@@ -119,6 +121,8 @@ it('reads offers and disclosure afresh for each pin, including when the token is
     '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳',
     'ریال',
     '۱٬۲۳۴',
+    'حداقل تعداد سفارش</dt><dd>۳</dd>',
+    'زمان تأمین (روز)</dt><dd>۲</dd>',
     '>۰<',
     'حالت نمایشی',
   ]) {
@@ -195,6 +199,10 @@ it.each([
   { revision: 'invalid' },
   { availableQuantity: -1 },
   { availableQuantity: 1.5 },
+  { minimumQuantity: undefined },
+  { minimumQuantity: 0 },
+  { leadTimeDays: undefined },
+  { leadTimeDays: 366 },
   { status: 'UNKNOWN' },
 ])('rejects the entire response on a foreign or malformed row (case %#)', async (change) => {
   jest
@@ -273,6 +281,7 @@ it.each([
 
 const idle = { kind: 'IDLE' } as const;
 const saved = { ...draft, leadTimeDays: 3, minimumQuantity: 1, status: 'PUBLISHED' };
+const publishedDraft = { ...draft, status: 'PUBLISHED', revision: nextRevision };
 
 function formFor(offer: SellerOffer | null = null): FormData {
   const { stamp, submissionId } = mintSellerForm(session, offer);
@@ -356,7 +365,6 @@ describe('seller writes', () => {
       form.set(name, value);
       const calls = jest.mocked(fetch).mockResolvedValueOnce(
         response({
-          ...saved,
           ...offer,
           ...patch,
           version: name === 'unitPriceMinor' ? offer.version + 1 : offer.version,
@@ -412,9 +420,7 @@ describe('seller writes', () => {
     const calls = jest
       .mocked(fetch)
       .mockResolvedValueOnce(response({}, 503))
-      .mockResolvedValueOnce(
-        response({ ...saved, ...draft, availableQuantity: 0, revision: nextRevision }),
-      );
+      .mockResolvedValueOnce(response({ ...draft, availableQuantity: 0, revision: nextRevision }));
     const form = formFor(draft);
     form.set('availableQuantity', '0');
     const held = await submitSellerOffer(idle, form);
@@ -430,14 +436,19 @@ describe('seller writes', () => {
     }
   });
 
-  it.each([{ unitPriceMinor: '900' }, { availableQuantity: 0 }, { status: 'WITHDRAWN' }])(
+  it.each([
+    { unitPriceMinor: '900' },
+    { availableQuantity: 0 },
+    { status: 'WITHDRAWN' },
+    { minimumQuantity: 1500 },
+    { leadTimeDays: 350 },
+  ])(
     'keeps publication unconfirmed on mismatched terms %j and retries the signed request',
     async (change) => {
-      const confirmation = { ...saved, revision: nextRevision };
       const calls = jest
         .mocked(fetch)
-        .mockResolvedValueOnce(response({ ...confirmation, ...change }))
-        .mockResolvedValueOnce(response(confirmation));
+        .mockResolvedValueOnce(response({ ...publishedDraft, ...change }))
+        .mockResolvedValueOnce(response(publishedDraft));
       const form = formFor(draft);
       form.set('publish', 'yes');
       const held = await submitSellerOffer(idle, form);
@@ -451,6 +462,45 @@ describe('seller writes', () => {
           expectedRevision: draft.revision,
         });
       }
+    },
+  );
+
+  it('confirms a committed publication replay against the originally listed terms', async () => {
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items: [draft], nextCursor: null }))
+      .mockResolvedValueOnce(response({}, 503))
+      .mockResolvedValueOnce(response(publishedDraft));
+    const listed = await listSellerOffers(session);
+    if (listed.kind !== 'OK') throw new Error('Expected seller offers');
+    expect(listed.data.items).toEqual([draft]);
+    const form = formFor(listed.data.items[0]!);
+    form.set('publish', 'yes');
+    const held = await submitSellerOffer(idle, form);
+    expect(held).toMatchObject({ kind: 'UNCONFIRMED' });
+    await expect(submitSellerOffer(held, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(calls).toHaveBeenCalledTimes(3);
+    for (const [url, init] of calls.mock.calls.slice(1)) {
+      expect(String(url)).toBe('http://gateway.test/v1/offers/' + draft.id);
+      expect(init?.method).toBe('PATCH');
+      const headers = new Headers(init?.headers);
+      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+      expect(headers.get('x-organization-id')).toBe('ORG_A');
+      expect(JSON.parse(String(init?.body))).toEqual({
+        status: 'PUBLISHED',
+        expectedRevision: draft.revision,
+      });
+    }
+  });
+
+  it.each(['minimumQuantity', 'leadTimeDays'])(
+    'refuses a posted %s on publication',
+    async (field) => {
+      const form = formFor(draft);
+      form.set('publish', 'yes');
+      form.set(field, '4');
+      await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+      expect(fetch).not.toHaveBeenCalled();
     },
   );
 
@@ -494,7 +544,6 @@ describe('seller writes', () => {
     ]) {
       jest.mocked(fetch).mockResolvedValueOnce(
         response({
-          ...saved,
           ...draft,
           revision: nextRevision,
           version: 2,

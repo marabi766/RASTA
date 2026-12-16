@@ -2,7 +2,7 @@
 
 import { useActionState, useId, useState, type ReactElement } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { toPersianDigits } from '@/lib/format';
+import { groupDigits, toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { SellerOffer } from '@/server/seller-offers';
 import { Alert, Button, Field, controlClassName } from '@/ui';
@@ -83,6 +83,14 @@ export function OfferForm({ csrfToken, submissionId, stamp, offer }: Props): Rea
         {!offer && field('minimumQuantity', 'حداقل تعداد سفارش', 'از ۱ تا ۱۰٬۰۰۰٬۰۰۰')}
         {!offer && field('leadTimeDays', 'زمان تأمین (روز)', 'از صفر تا ۳۶۵')}
       </div>
+      {offer && (
+        <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-sm">
+          <dt>حداقل تعداد سفارش</dt>
+          <dd>{toPersianDigits(groupDigits(String(offer.minimumQuantity)))}</dd>
+          <dt>زمان تأمین (روز)</dt>
+          <dd>{toPersianDigits(String(offer.leadTimeDays))}</dd>
+        </dl>
+      )}
       {offer?.status === 'DRAFT' && (
         <label htmlFor={publishId} className="flex items-center gap-2">
           <input

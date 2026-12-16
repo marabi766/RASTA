@@ -14,6 +14,7 @@ import { sessionAuthority, tenantCredential } from './session-organization';
 // Mirror the catalogue's read/write permission and auditor veto. The service authorizes every read.
 const SELLER_ROLES = new Set(['SUPPLIER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN']);
 const MAX_DECLARED_QUANTITY = 10_000_000;
+const MAX_LEAD_DAYS = 365;
 const MAX_ID_LENGTH = 64;
 const catalogueId = z
   .string()
@@ -30,6 +31,8 @@ const sellerOffer = z.object({
   unitPriceMinor: amountMinorSchema,
   currency: currencySchema,
   availableQuantity: z.number().int().min(0).max(MAX_DECLARED_QUANTITY),
+  minimumQuantity: z.number().int().min(1).max(MAX_DECLARED_QUANTITY),
+  leadTimeDays: z.number().int().min(0).max(MAX_LEAD_DAYS),
 });
 
 const MAX_PAGE_SIZE = 100;
@@ -94,7 +97,6 @@ export const OFFER_SAVED = 'SELLER_OFFER_SAVED';
 const PURPOSE = 'seller-offer';
 // Stay inside even the shortest marketplace retention (one hour), including transit.
 const FORM_SECONDS = 55 * 60;
-const MAX_LEAD_DAYS = 365;
 const baseline = z.object({ submissionId: z.string(), offer: sellerOffer.nullable() });
 
 export function mintSellerForm(
@@ -124,8 +126,8 @@ const fields = {
 const creation = z.strictObject({
   ...fields,
   productId: z.string().trim().pipe(catalogueId),
-  leadTimeDays: count.pipe(z.number().int().max(MAX_LEAD_DAYS)),
-  minimumQuantity: count.pipe(z.number().int().min(1).max(MAX_DECLARED_QUANTITY)),
+  leadTimeDays: count.pipe(sellerOffer.shape.leadTimeDays),
+  minimumQuantity: count.pipe(sellerOffer.shape.minimumQuantity),
 });
 const edit = z.strictObject({ ...fields, publish: z.literal('yes').optional() });
 const metadata = new Set([CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD]);
@@ -199,6 +201,8 @@ export async function saveSellerOffer(
         unitPriceMinor: offer.unitPriceMinor,
         currency: offer.currency,
         availableQuantity: offer.availableQuantity,
+        minimumQuantity: offer.minimumQuantity,
+        leadTimeDays: offer.leadTimeDays,
         status: offer.status,
         ...body,
       }
@@ -215,28 +219,23 @@ export async function saveSellerOffer(
         OFFER_VERSION_STALE: 'شرایط پیشنهاد تغییر کرده است.',
       },
     },
-    schema: sellerOffer
-      .extend({
-        leadTimeDays: z.number().int().min(0).max(MAX_LEAD_DAYS),
-        minimumQuantity: z.number().int().min(1).max(MAX_DECLARED_QUANTITY),
-      })
-      .refine(
-        (saved) =>
-          saved.supplierOrganizationId === organizationId &&
-          (offer
-            ? saved.id === offer.id &&
-              saved.productId === offer.productId &&
-              saved.version === offer.version + (body.unitPriceMinor === undefined ? 0 : 1) &&
-              saved.revision > offer.revision
-            : saved.status === 'PUBLISHED') &&
-          Object.entries(expected).every(
-            ([key, value]) =>
-              key === 'publish' ||
-              key === 'expectedRevision' ||
-              key === 'expectedVersion' ||
-              saved[key as keyof typeof saved] === value,
-          ),
-      ),
+    schema: sellerOffer.refine(
+      (saved) =>
+        saved.supplierOrganizationId === organizationId &&
+        (offer
+          ? saved.id === offer.id &&
+            saved.productId === offer.productId &&
+            saved.version === offer.version + (body.unitPriceMinor === undefined ? 0 : 1) &&
+            saved.revision > offer.revision
+          : saved.status === 'PUBLISHED') &&
+        Object.entries(expected).every(
+          ([key, value]) =>
+            key === 'publish' ||
+            key === 'expectedRevision' ||
+            key === 'expectedVersion' ||
+            saved[key as keyof typeof saved] === value,
+        ),
+    ),
   });
   switch (result.kind) {
     case 'CREATED':
