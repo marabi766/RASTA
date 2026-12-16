@@ -1,5 +1,8 @@
 import {
+  Injectable,
   Module,
+  type CanActivate,
+  type ExecutionContext,
   type MiddlewareConsumer,
   type NestModule,
   type OnApplicationShutdown,
@@ -16,6 +19,7 @@ import {
   OutboxRelay,
   OutboxShutdown,
   outboxPurgeSettings,
+  RastaError,
   RequestContextMiddleware,
   RolesGuard,
   TokenVerifier,
@@ -26,6 +30,7 @@ import {
 } from '@rasta/nest-common';
 import {
   claimedItemBudgetMs,
+  loadProvinceProfile,
   PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS,
   outboxShutdownBudgetMs,
 } from '@rasta/config';
@@ -78,6 +83,34 @@ import {
   windowSweepMaxAttempts,
   windowSweepOldestDueAgeSeconds,
 } from './observability/metrics';
+
+/** One deployment selection for both HTTP and timers. Auth and object checks still apply. */
+@Injectable()
+class ProvinceGuard implements CanActivate {
+  private readonly modules = loadProvinceProfile().modules;
+  readonly procurement = this.modules.includes('procurement');
+  readonly rfq = this.modules.includes('rfq');
+
+  canActivate(context: ExecutionContext): boolean {
+    // Issuance shares the aggregations prefix. Use the matched controller, never a URL prefix.
+    switch (context.getClass()) {
+      case HealthController:
+      case MetricsController:
+        return true;
+      case DemandController:
+      case AggregationController:
+      case AggregationSettingController:
+        if (this.procurement) return true;
+        break;
+      case AggregationRfqController:
+      case RfqController:
+      case QuotationController:
+        if (this.rfq) return true;
+        break;
+    }
+    throw RastaError.forbidden('Module disabled for this deployment');
+  }
+}
 
 /**
  * procurement-service wiring (COM-007 PRs 1 to 3 and 6, ADR-070).
@@ -327,6 +360,8 @@ import {
     // opts out with @Public (AGENTS.md A-12, S-02).
     { provide: APP_GUARD, useClass: AuthGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
+    ProvinceGuard,
+    { provide: APP_GUARD, useExisting: ProvinceGuard },
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
   ],
 })
@@ -344,6 +379,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     private readonly sweeps: WindowSweepRepository,
     private readonly rfqSweeper: RfqCloseSweeper,
     private readonly rfqs: RfqRepository,
+    private readonly province: ProvinceGuard,
   ) {}
 
   configure(consumer: MiddlewareConsumer): void {
@@ -358,8 +394,8 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     // service's database guards.
     await this.prisma.assertRuntimeRole();
 
-    this.sweeper.start();
-    this.rfqSweeper.start();
+    if (this.province.procurement) this.sweeper.start();
+    if (this.province.rfq) this.rfqSweeper.start();
     this.relay.start();
     this.purge.start();
 
@@ -371,18 +407,25 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
           { service: SERVICE_NAME },
           await this.store.oldestPendingAgeSeconds(),
         );
-        // Windows past their end not yet ended, and ended ones whose demands still follow
-        // (ADR-070 § 2): alert when the oldest keeps ageing or one keeps failing.
-        const backlog = await this.sweeps.backlog();
-        windowSweepDue.set({ service: SERVICE_NAME }, backlog.due);
-        windowSweepOldestDueAgeSeconds.set({ service: SERVICE_NAME }, backlog.oldestDueAgeSeconds);
-        windowDemandsToFollow.set({ service: SERVICE_NAME }, backlog.demandsToFollow);
-        windowSweepMaxAttempts.set({ service: SERVICE_NAME }, backlog.maxAttempts);
-        windowMaxExtensionCount.set({ service: SERVICE_NAME }, backlog.maxExtensionCount);
-        // PUBLISHED RFQs past their deadline not yet closed (plan PR 6).
-        const rfqBacklog = await this.rfqs.closeBacklog();
-        rfqCloseDue.set({ service: SERVICE_NAME }, rfqBacklog.due);
-        rfqCloseOldestDueAgeSeconds.set({ service: SERVICE_NAME }, rfqBacklog.oldestDueAgeSeconds);
+        if (this.province.procurement) {
+          const backlog = await this.sweeps.backlog();
+          windowSweepDue.set({ service: SERVICE_NAME }, backlog.due);
+          windowSweepOldestDueAgeSeconds.set(
+            { service: SERVICE_NAME },
+            backlog.oldestDueAgeSeconds,
+          );
+          windowDemandsToFollow.set({ service: SERVICE_NAME }, backlog.demandsToFollow);
+          windowSweepMaxAttempts.set({ service: SERVICE_NAME }, backlog.maxAttempts);
+          windowMaxExtensionCount.set({ service: SERVICE_NAME }, backlog.maxExtensionCount);
+        }
+        if (this.province.rfq) {
+          const rfqBacklog = await this.rfqs.closeBacklog();
+          rfqCloseDue.set({ service: SERVICE_NAME }, rfqBacklog.due);
+          rfqCloseOldestDueAgeSeconds.set(
+            { service: SERVICE_NAME },
+            rfqBacklog.oldestDueAgeSeconds,
+          );
+        }
       } catch {
         // Upkeep must never take the service down. The relay's own logging covers a
         // persistent database problem.
