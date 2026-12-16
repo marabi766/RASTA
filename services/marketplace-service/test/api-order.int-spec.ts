@@ -60,7 +60,12 @@ describe('order API', () => {
 
   /** A published offer from the supplier, ready to be ordered. */
   async function publishOffer(
-    options: { price?: string; quantity?: number; minimum?: number } = {},
+    options: {
+      price?: string;
+      quantity?: number;
+      minimum?: number;
+      kind?: 'GOOD' | 'SERVICE';
+    } = {},
   ): Promise<string> {
     const product = await request(http)
       .post('/v1/products')
@@ -70,7 +75,7 @@ describe('order API', () => {
         sku: `API-SKU-${Date.now()}-${Math.trunc(Math.random() * 1e6)}`,
         name: 'قطعه یدکی آزمایشی',
         category: 'PARTS',
-        kind: 'GOOD',
+        kind: options.kind ?? 'GOOD',
         unit: 'عدد',
       })
       .expect(201);
@@ -486,6 +491,40 @@ describe('order API', () => {
             economic === 'simulated' ? [supplierOrg] : [],
           );
           expect(await effects(key, [offerId])).toEqual(before);
+          expect(start).not.toHaveBeenCalled();
+        } finally {
+          start.mockRestore();
+        }
+      },
+    );
+
+    it.each(['service-only', 'mixed'])(
+      'refuses a %s parts order without effects',
+      async (basket) => {
+        const offerIds = [await publishOffer({ kind: 'SERVICE' })];
+        if (basket === 'mixed') offerIds.unshift(await publishOffer());
+        const key = apiKey('parts-only');
+        const before = await effects(key, offerIds);
+        const start = jest.spyOn(harness.app.get(OrderSagaClient), 'start');
+        try {
+          const response = await request(http)
+            .post('/v1/orders')
+            .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+            .set('idempotency-key', key)
+            .send({ lines: offerIds.map((offerId) => ({ offerId, offerVersion: 1, quantity: 1 })) })
+            .expect(422);
+          expect(response.body.code).toBe('BUSINESS_RULE_VIOLATION');
+          expect(response.body.details).toEqual([
+            expect.objectContaining({ path: 'lines', code: 'ORDER_REQUIRES_GOODS' }),
+          ]);
+          expectNotDisclosed(response.body, [
+            ...offerIds,
+            supplierOrg,
+            '250000',
+            'قطعه یدکی آزمایشی',
+          ]);
+          expect(harness.upstreams.eligibilityChecks).toEqual([]);
+          expect(await effects(key, offerIds)).toEqual(before);
           expect(start).not.toHaveBeenCalled();
         } finally {
           start.mockRestore();

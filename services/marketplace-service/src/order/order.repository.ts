@@ -48,7 +48,7 @@ export class OrderRepository {
    * Raw SQL because Prisma has no expression for `FOR UPDATE`, and the whole
    * correctness of concurrent ordering rests on it: without the lock, two
    * requests both read `availableQuantity: 1` and both succeed.
-   * FOR SHARE keeps product status and the name snapshot stable until commit
+   * FOR SHARE keeps product status, kind and name stable until commit
    * while allowing orders for different offers of the same product to proceed.
    *
    * Crosses the tenant guard deliberately: a buyer prices offers belonging to
@@ -67,7 +67,8 @@ export class OrderRepository {
       () => tx.$queryRaw<LockedOfferRow[]>`
         SELECT o.id, o.organization_id, o.product_id, o.unit_price_minor, o.currency,
                o.available_quantity, o.minimum_quantity, o.version, o.status::text AS status,
-               o.lead_time_days, p.status::text AS product_status, p.name AS product_name
+               o.lead_time_days, p.status::text AS product_status, p.kind::text AS product_kind,
+               p.name AS product_name
         FROM "offer" o
         JOIN "product" p ON p.id = o.product_id
         WHERE o.id = ANY(${ordered}::text[])
@@ -628,6 +629,7 @@ export interface LockedOfferRow {
   organization_id: string;
   product_id: string;
   product_status: string;
+  product_kind: string;
   product_name: string;
   unit_price_minor: bigint;
   currency: string;

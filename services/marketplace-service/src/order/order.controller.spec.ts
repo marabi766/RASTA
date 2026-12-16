@@ -424,6 +424,7 @@ describe('POST /orders — supplier standing at placement', () => {
       organization_id: seller,
       product_id: 'PRD_1',
       product_status: 'ACTIVE',
+      product_kind: 'GOOD',
       product_name: 'واشر',
       unit_price_minor: 200n,
       currency: 'IRR',
@@ -456,8 +457,9 @@ describe('POST /orders — supplier standing at placement', () => {
       new IdempotencyStore(table.prisma, env),
     );
     const request = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const lines = [...rendered.lines];
     const place = (org = BUYER_ORG, userId?: string) =>
-      as(org, () => controller.place(rendered, KEY), userId);
+      as(org, () => controller.place({ lines }, KEY), userId);
     function expectNoEffects(): void {
       expect(tx.order.create).not.toHaveBeenCalled();
       expect(repository.consumeAvailability).not.toHaveBeenCalled();
@@ -467,6 +469,7 @@ describe('POST /orders — supplier standing at placement', () => {
     }
     return {
       place,
+      lines,
       offer,
       orders,
       request,
@@ -523,6 +526,27 @@ describe('POST /orders — supplier standing at placement', () => {
     });
     h.expectNoEffects();
   });
+
+  it.each(['service-only', 'mixed'])(
+    'refuses a %s basket before any reservation',
+    async (basket) => {
+      const h = placement();
+      h.request.mockResolvedValueOnce(Response.json(approved));
+      if (basket === 'mixed') {
+        const service = { ...h.offer, id: 'OFR_2', product_id: 'PRD_2', product_kind: 'SERVICE' };
+        h.lines.push({ offerId: service.id, offerVersion: 1, quantity: 1 });
+        h.repository.lockOffers.mockResolvedValueOnce([service, h.offer]);
+      } else {
+        h.offer.product_kind = 'SERVICE';
+      }
+      await expect(h.place()).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        details: [expect.objectContaining({ path: 'lines', code: 'ORDER_REQUIRES_GOODS' })],
+      });
+      expect(h.request).not.toHaveBeenCalled();
+      h.expectNoEffects();
+    },
+  );
 
   it('refuses a product archived after display before supplier checks or any reservation', async () => {
     const h = placement();
@@ -682,7 +706,11 @@ describe('POST /orders — supplier standing at placement', () => {
 
       const committed = await h.place();
       expect(committed).toMatchObject({ id: OWN_ORDER, totalAmountMinor: '400' });
+      // Replaying the committed goods order must not reprice against today's catalogue.
+      h.offer.product_kind = 'SERVICE';
+      h.repository.lockOffers.mockClear();
       await expect(h.place()).resolves.toEqual(committed);
+      expect(h.repository.lockOffers).not.toHaveBeenCalled();
       expect(statuses).toEqual([403, 200, 200]);
       const line = expect.objectContaining({
         ...rendered.lines[0],

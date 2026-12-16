@@ -278,7 +278,12 @@ describe('supplier catalogue edits', () => {
   });
 
   it('retains the agreed order price and requires the new version on subsequent purchases', async () => {
-    const initial = { ...offerRow(), productStatus: 'ACTIVE', productName: 'واشر' };
+    const initial = {
+      ...offerRow(),
+      productStatus: 'ACTIVE',
+      productKind: 'GOOD',
+      productName: 'واشر',
+    };
     const catalogue = new Map([[initial.id, initial]]);
     const line = { offerId: initial.id, offerVersion: initial.version, quantity: 2 };
     const placed = priceOrder([line], catalogue);

@@ -19,6 +19,7 @@ function offer(overrides: Partial<PriceableOffer> = {}): PriceableOffer {
     organizationId: SUPPLIER,
     productId: 'PRD_1',
     productStatus: 'ACTIVE',
+    productKind: 'GOOD',
     productName: 'واشر',
     unitPriceMinor: 250_000n,
     currency: 'IRR',
@@ -82,6 +83,26 @@ describe('the price comes from the offer', () => {
 
     expect(priced.totalAmountMinor).toBe(540_000n);
     expect(totalOf(priced.lines)).toBe(priced.totalAmountMinor);
+  });
+});
+
+describe('parts orders require goods', () => {
+  it.each(['SERVICE', 'UNKNOWN', ''])('refuses product kind "%s"', (productKind) => {
+    expect(() =>
+      priceOrder(
+        [{ offerId: 'OFR_1', offerVersion: 3, quantity: 1 }],
+        catalogue(offer({ productKind })),
+      ),
+    ).toThrow(expect.objectContaining({ code: 'BUSINESS_RULE_VIOLATION' }));
+  });
+
+  it('does not disclose the kind of an unpublished offer', () => {
+    expect(() =>
+      priceOrder(
+        [{ offerId: 'OFR_1', offerVersion: 3, quantity: 1 }],
+        catalogue(offer({ productKind: 'SERVICE', status: 'DRAFT' })),
+      ),
+    ).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }));
   });
 });
 

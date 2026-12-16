@@ -95,7 +95,8 @@ export class OrderController {
       '(another `offerVersion` included) is 409 `IDEMPOTENCY_KEY_REUSED`. A line total or an ' +
       'order total past the largest storable amount (2^63 - 1 minor units) is refused with ' +
       '422 `BUSINESS_RULE_VIOLATION`, `details[].code` `ORDER_AMOUNT_EXCEEDS_LIMIT`, and ' +
-      'nothing is placed. New orders require current goods supply approval and no open ' +
+      'nothing is placed. Every product in a new order must be a good (422 ORDER_REQUIRES_GOODS). ' +
+      'New orders require current goods supply approval and no open ' +
       'suspension (422 SUPPLIER_NOT_ELIGIBLE). An unresolved check returns 503 or 504 ' +
       'before reservation. A committed replay retains its original result.',
   })

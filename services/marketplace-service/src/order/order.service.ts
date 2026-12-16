@@ -192,6 +192,7 @@ export class OrderService {
               organizationId: row.organization_id,
               productId: row.product_id,
               productStatus: row.product_status,
+              productKind: row.product_kind,
               productName: row.product_name,
               unitPriceMinor: row.unit_price_minor,
               currency: row.currency,

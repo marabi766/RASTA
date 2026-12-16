@@ -21,7 +21,7 @@ import { createOfferSchema, searchProductsQuerySchema, updateOfferSchema } from 
  * nowhere to put one — and these tests are what keep it structural.
  */
 
-describe('an order request cannot carry a price', () => {
+describe('an order request cannot supply catalogue fields', () => {
   const valid = { lines: [{ offerId: 'OFR_1', offerVersion: 1, quantity: 2 }] };
 
   it('accepts an offer id, the offer version the buyer read, and a quantity', () => {
@@ -33,6 +33,7 @@ describe('an order request cannot carry a price', () => {
     ['unitPriceMinor', { unitPriceMinor: '1' }],
     ['lineTotalMinor', { lineTotalMinor: '1' }],
     ['price', { price: 1 }],
+    ['productKind', { productKind: 'GOOD' }],
   ])('refuses a line carrying %s', (_name, extra) => {
     // Refused, not stripped. Stripping is quiet, and a client that believes it
     // sets the price would go on believing it.

@@ -26,6 +26,7 @@ export interface PriceableOffer {
   readonly organizationId: string;
   readonly productId: string;
   readonly productStatus: string;
+  readonly productKind: string;
   readonly productName: string;
   readonly unitPriceMinor: bigint;
   readonly currency: string;
@@ -116,6 +117,14 @@ export function priceOrder(
     // the price on the row.
     if (offer.version !== line.offerVersion) throw offerVersionChanged(index);
 
+    // Supplier standing for this flow covers GOODS_SUPPLY only.
+    if (offer.productKind !== 'GOOD') {
+      const message = 'Parts orders may contain only goods';
+      throw new RastaError(ERROR_CODES.BUSINESS_RULE_VIOLATION, message, {
+        details: [{ path: 'lines', code: ORDER_REQUIRES_GOODS, message }],
+      });
+    }
+
     if (line.quantity < offer.minimumQuantity) {
       throw RastaError.businessRule(
         `Offer ${offer.id} has a minimum quantity of ${offer.minimumQuantity}`,
@@ -197,6 +206,7 @@ export function priceOrder(
  * the largest amount any service stores (a PostgreSQL `BIGINT`).
  */
 export const ORDER_AMOUNT_EXCEEDS_LIMIT = 'ORDER_AMOUNT_EXCEEDS_LIMIT';
+export const ORDER_REQUIRES_GOODS = 'ORDER_REQUIRES_GOODS';
 
 const ORDER_AMOUNT_EXCEEDS_LIMIT_MESSAGE =
   'The order total exceeds the largest amount the platform can record';
