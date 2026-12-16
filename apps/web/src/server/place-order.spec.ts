@@ -149,7 +149,27 @@ function jsonResponse(status: number, body: unknown, headers: Record<string, str
   });
 }
 
-const REQUEST = { lines: [{ offerId: 'OFR_1', offerVersion: 2, quantity: 3 }] };
+const REQUEST = { lines: [{ offerId: 'OFR_1', offerVersion: 2, quantity: 3 }] } as const;
+const LINE = {
+  ...REQUEST.lines[0],
+  id: 'OLN_00000000000000000000000001',
+  productId: 'PRD_TEST',
+  productName: 'قطعهٔ آزمایشی',
+  currency: 'IRR',
+  unitPriceMinor: '3002399751580331',
+  lineTotalMinor: '9007199254740993',
+};
+const RECEIPT = {
+  id: 'ORD_00000000000000000000000001',
+  status: 'PENDING',
+  buyerOrganizationId: SESSION.organizationId,
+  supplierOrganizationId: 'ORG-TEST-SUPPLIER',
+  currency: 'IRR',
+  totalAmountMinor: LINE.lineTotalMinor,
+  lines: [LINE],
+  placedBy: 'test-buyer',
+  createdAt: '2026-01-01T00:00:00.000Z',
+};
 
 function send(fetchImpl: jest.Mock) {
   return placeOrder(SESSION, REQUEST, SUBMISSION, fetchImpl as unknown as typeof fetch);
@@ -166,7 +186,7 @@ function problem(status: number, code: string, message: string, details?: unknow
 
 describe('what reaches the gateway', () => {
   it('posts the body to /v1/orders with the submission id as Idempotency-Key', async () => {
-    const fetchImpl = jest.fn(async () => jsonResponse(201, { id: 'ORD_1', status: 'PENDING' }));
+    const fetchImpl = jest.fn(async () => jsonResponse(201, RECEIPT));
     const result = await send(fetchImpl);
 
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
@@ -174,18 +194,83 @@ describe('what reaches the gateway', () => {
     expect(init.method).toBe('POST');
     expect((init.headers as Record<string, string>)['idempotency-key']).toBe(SUBMISSION);
     expect(JSON.parse(String(init.body))).toEqual(REQUEST);
-    expect(result).toMatchObject({ kind: 'CREATED', data: { id: 'ORD_1' } });
+    expect(result).toEqual({
+      kind: 'CREATED',
+      data: { id: RECEIPT.id },
+      correlationId: expect.any(String),
+    });
   });
 
-  it('sends the same key on a retry, so a retry is the service’s replay and not a second order', async () => {
-    const fetchImpl = jest.fn(async () => jsonResponse(201, { id: 'ORD_1' }));
-    await send(fetchImpl);
-    await send(fetchImpl);
-    const keys = fetchImpl.mock.calls.map(
-      (args) => ((args as unknown[])[1] as RequestInit).headers as Record<string, string>,
-    );
-    expect(keys.map((h) => h['idempotency-key'])).toEqual([SUBMISSION, SUBMISSION]);
+  it('confirms only the matching replay, retrying the original body and key after a foreign receipt', async () => {
+    const fetchImpl = jest
+      .fn<Promise<Response>, [string, RequestInit]>()
+      .mockResolvedValueOnce(jsonResponse(201, { ...RECEIPT, buyerOrganizationId: 'ORG-OTHER' }))
+      .mockResolvedValueOnce(jsonResponse(201, RECEIPT));
+    const first = await send(fetchImpl);
+    const firstHeaders = fetchImpl.mock.calls[0]?.[1].headers as Record<string, string>;
+    expect(firstHeaders['x-correlation-id']).toEqual(expect.any(String));
+    expect(first).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: firstHeaders['x-correlation-id'],
+    });
+    expect(await send(fetchImpl)).toMatchObject({ kind: 'CREATED', data: { id: RECEIPT.id } });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchImpl.mock.calls) {
+      expect(init.headers).toMatchObject({ 'idempotency-key': SUBMISSION });
+      expect(JSON.parse(String(init.body))).toEqual(REQUEST);
+    }
   });
+});
+
+describe('placement receipts', () => {
+  it.each([
+    ['id alone', { id: RECEIPT.id }],
+    ['invalid order id', { ...RECEIPT, id: '..' }],
+    ['failed order', { ...RECEIPT, status: 'FAILED' }],
+    ['missing buyer', { ...RECEIPT, buyerOrganizationId: undefined }],
+    ['self order', { ...RECEIPT, supplierOrganizationId: SESSION.organizationId }],
+    ['no lines', { ...RECEIPT, lines: [] }],
+    ['extra line', { ...RECEIPT, lines: [LINE, LINE], totalAmountMinor: '18014398509481986' }],
+    [
+      'unsupported currency',
+      { ...RECEIPT, currency: 'USD', lines: [{ ...LINE, currency: 'USD' }] },
+    ],
+    ['wrong order currency', { ...RECEIPT, currency: 'USD' }],
+    ['negative total', { ...RECEIPT, totalAmountMinor: '-1' }],
+    ['numeric total', { ...RECEIPT, totalAmountMinor: 9007199254740992 }],
+    ['order off by one above safe precision', { ...RECEIPT, totalAmountMinor: '9007199254740992' }],
+  ])('does not confirm %s', async (_label, receipt) => {
+    expect(await send(jest.fn(async () => jsonResponse(201, receipt)))).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    ['another offer', { offerId: 'OFR_OTHER' }],
+    ['another version', { offerVersion: 3 }],
+    ['no version', { offerVersion: undefined }],
+    ['another quantity', { quantity: 1, lineTotalMinor: LINE.unitPriceMinor }],
+    ['fractional quantity', { quantity: 1.5 }],
+    ['wrong line currency', { currency: 'USD' }],
+    ['noncanonical price', { unitPriceMinor: '0' + LINE.unitPriceMinor }],
+    ['fractional price', { unitPriceMinor: '1.5' }],
+    ['numeric price', { unitPriceMinor: 3002399751580331 }],
+    ['zero value', { unitPriceMinor: '0', lineTotalMinor: '0' }],
+    ['negative value', { unitPriceMinor: '-1', lineTotalMinor: '-3' }],
+    ['overflow', { unitPriceMinor: '4000000000000000000', lineTotalMinor: '12000000000000000000' }],
+    ['line off by one above safe precision', { lineTotalMinor: '9007199254740992' }],
+  ])(
+    'does not confirm a line with %s even when its total matches the order',
+    async (_label, change) => {
+      const line = { ...LINE, ...change };
+      const receipt = { ...RECEIPT, lines: [line], totalAmountMinor: line.lineTotalMinor };
+      expect(await send(jest.fn(async () => jsonResponse(201, receipt)))).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    },
+  );
 });
 
 describe('what the service can answer', () => {

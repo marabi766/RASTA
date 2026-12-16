@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import { legacyParse } from '@rasta/contracts';
+import {
+  amountMinorSchema,
+  currencySchema,
+  ID_PREFIXES,
+  legacyParse,
+  MAX_AMOUNT_MINOR,
+  prefixedIdSchema,
+} from '@rasta/contracts';
 
 import { firstIssuePerField } from '@/lib/form-issues';
 import { BIDI_CONTROL, toLatinDigits, toPersianDigits } from '@/lib/format';
@@ -180,22 +187,45 @@ export const PLACE_ORDER_FIELD_MAPPING: FieldMapping<PlaceOrderField> = {
   fallback: 'سفارش با این اطلاعات پذیرفته نشد و ثبت نشد؛ پیشنهاد و تعداد را بررسی کنید.',
 };
 
-/** What the redirect needs of the placed order: only that it exists. */
-const placedOrderSchema = z.object({ id: z.string().min(1) });
+// OrderView serializes prices and totals as canonical decimal strings (ADR-022).
+const positiveMinor = z
+  .string()
+  .max(MAX_AMOUNT_MINOR.toString().length)
+  .regex(/^[1-9]\d*$/)
+  .pipe(amountMinorSchema);
+
+const placedLineSchema = z.object({
+  id: z.string().trim().min(1),
+  offerId: z.string().min(1),
+  offerVersion: z.number().int().positive(),
+  productId: z.string().trim().min(1),
+  productName: z.string().trim().min(1),
+  quantity: z.number().int().positive().max(LIMITS.quantity.max),
+  unitPriceMinor: positiveMinor,
+  lineTotalMinor: positiveMinor,
+  currency: currencySchema,
+});
+
+// Both placement and an idempotent replay return the original, single-offer snapshot.
+const placementReceiptSchema = z.object({
+  id: prefixedIdSchema(ID_PREFIXES.order),
+  status: z.literal('PENDING'),
+  buyerOrganizationId: z.string().min(1),
+  supplierOrganizationId: z.string().trim().min(1),
+  currency: currencySchema,
+  totalAmountMinor: positiveMinor,
+  lines: z.tuple([placedLineSchema]),
+});
 
 export type PlaceOrderResult =
-  | Exclude<
-      WriteResult<z.infer<typeof placedOrderSchema>, PlaceOrderField>,
-      { readonly kind: 'UNAVAILABLE' }
-    >
+  | Exclude<WriteResult<{ id: string }, PlaceOrderField>, { readonly kind: 'UNAVAILABLE' }>
   /** A definite refusal of the version the page drew (D-156): nothing was placed. */
   | { readonly kind: 'OFFER_CHANGED'; readonly correlationId: string };
 
 /**
- * The service stores its idempotency response *after* its transaction, so a 5xx
- * can follow a committed order. On this write only a definite refusal (a 4xx with
- * a code, mapped above) means "not placed": every `UNAVAILABLE` — a 5xx, or a
- * status with no problem body — is unconfirmed.
+ * The order may have committed even if the response is lost or inconsistent.
+ * A failed receipt check takes the gateway's UNKNOWN_OUTCOME path so the form
+ * retries with the original key. Only the verified id reaches the redirect.
  */
 export async function placeOrder(
   session: WebSession,
@@ -207,10 +237,31 @@ export async function placeOrder(
     path: '/v1/orders',
     body: request,
     submissionId,
-    schema: placedOrderSchema,
+    schema: placementReceiptSchema,
     mapping: PLACE_ORDER_FIELD_MAPPING,
     fetchImpl,
   });
+  if (result.kind === 'CREATED') {
+    // Convert only after schema validation. A Zod refinement can still run on malformed amounts.
+    const { data: order, correlationId } = result;
+    const [submitted] = request.lines;
+    const [line] = order.lines;
+    if (
+      order.buyerOrganizationId !== session.organizationId ||
+      order.supplierOrganizationId === order.buyerOrganizationId ||
+      request.lines.length !== 1 ||
+      !submitted ||
+      line.offerId !== submitted.offerId ||
+      line.offerVersion !== submitted.offerVersion ||
+      line.quantity !== submitted.quantity ||
+      line.currency !== order.currency ||
+      BigInt(line.unitPriceMinor) * BigInt(line.quantity) !== BigInt(line.lineTotalMinor) ||
+      line.lineTotalMinor !== order.totalAmountMinor
+    ) {
+      return { kind: 'UNKNOWN_OUTCOME', correlationId };
+    }
+    return { kind: 'CREATED', data: { id: order.id }, correlationId };
+  }
   if (result.kind === 'UNAVAILABLE') {
     return { kind: 'UNKNOWN_OUTCOME', correlationId: result.correlationId };
   }
