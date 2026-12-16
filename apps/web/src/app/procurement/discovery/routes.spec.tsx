@@ -1030,6 +1030,20 @@ describe('READY aggregation cancellation', () => {
     expect(await submitAggregationCancel(null, form())).toMatchObject({ kind: 'UNCONFIRMED' });
   });
 
+  it('rejects malformed retry metadata without echoing private text or sending a write', async () => {
+    const post = form();
+    for (const prior of [
+      { correlationId: 'private text' },
+      { correlationId: 'COR-FIRST', digest: 'private text' },
+    ]) {
+      expect(await submitAggregationCancel({ kind: 'UNCONFIRMED', ...prior }, post)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: '-',
+      });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
   it('replays a lost reply and unfinished digest only under the signed version, key and body', async () => {
     const post = form();
     post.set('expectedVersion', '999');
@@ -1039,12 +1053,12 @@ describe('READY aggregation cancellation', () => {
     if (first.kind !== 'UNCONFIRMED') throw new Error('Expected uncertain result');
     expect(first.digest).toBeTruthy();
     expect(JSON.stringify(first)).not.toContain(reason);
-    expect(await submitAggregationCancel(first, form())).toMatchObject({ kind: 'UNCONFIRMED' });
+    expect(await submitAggregationCancel(first, form())).toEqual(first);
     post.set('reason', 'changed-reason');
-    expect(await submitAggregationCancel(first, post)).toMatchObject({ kind: 'UNCONFIRMED' });
+    expect(await submitAggregationCancel(first, post)).toEqual(first);
     post.set('reason', reason);
     session.mockResolvedValueOnce(platformMember());
-    expect(await submitAggregationCancel(first, post)).toMatchObject({ kind: 'UNCONFIRMED' });
+    expect(await submitAggregationCancel(first, post)).toEqual(first);
     expect(gateway).toHaveBeenCalledTimes(1);
 
     gateway.mockResolvedValueOnce(
@@ -1056,6 +1070,7 @@ describe('READY aggregation cancellation', () => {
     const second = await submitAggregationCancel(first, post);
     expect(second).toMatchObject({
       kind: 'UNCONFIRMED',
+      correlationId: first.correlationId,
       retryAfterSeconds: 1,
       digest: first.digest,
     });
