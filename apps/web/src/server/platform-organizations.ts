@@ -2,9 +2,11 @@ import { organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
 import { normalizePersianText, withoutBidiControls } from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
 
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
+import type { PageParams } from './page-context';
 import { globalRealmRoles } from './realm-roles';
 import type { WebSession } from './session';
 import { personalCredential } from './session-organization';
@@ -54,7 +56,6 @@ const organizationPageSchema = z.object({
 export type PlatformOrganization = z.infer<typeof organizationSchema>;
 type PlatformOrganizationPage = z.infer<typeof organizationPageSchema>;
 type OrganizationId = z.infer<typeof organizationIdSchema>;
-type PageParams = Record<string, string | string[] | undefined>;
 
 export interface PlatformOrganizationFilters {
   readonly q?: string;
@@ -103,10 +104,11 @@ function searchParams(filters: PlatformOrganizationFilters): URLSearchParams {
   return params;
 }
 
-export function platformOrganizationsHref(filters: PlatformOrganizationFilters): string {
-  const params = searchParams(filters);
-  if (filters.organization) params.set('organization', filters.organization);
-  return params.size > 0 ? PLATFORM_ORGANIZATIONS_PATH + '?' + params : PLATFORM_ORGANIZATIONS_PATH;
+export function platformOrganizationsHref(context: string, filters: PlatformOrganizationFilters): string {
+  return contextHref(context, PLATFORM_ORGANIZATIONS_PATH, {
+    ...Object.fromEntries(searchParams(filters)),
+    organization: filters.organization,
+  });
 }
 
 async function read<T>(

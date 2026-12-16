@@ -2,9 +2,11 @@ import { ArrowLeft, Building2, GitBranch, Search } from 'lucide-react';
 import Link from 'next/link';
 import { notFound, redirect } from 'next/navigation';
 
+import { ContextField } from '@/app/ContextField';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
+import { pageContext, pageParams } from '@/server/page-context';
 import {
   canReadPlatformOrganizations,
   fetchPlatformOrganization,
@@ -40,10 +42,10 @@ const inputStyle =
   'min-h-11 min-w-0 w-full rounded-lg border border-border-strong bg-surface-base px-3 text-content';
 const detailFragment = '#platform-organization-detail';
 
-function FilterForm({ filters }: { filters: PlatformOrganizationFilters }): React.JSX.Element {
-  const resetHref = filters.parentId
-    ? platformOrganizationsHref({ parentId: filters.parentId })
-    : PLATFORM_ORGANIZATIONS_PATH;
+type FilterProps = { filters: PlatformOrganizationFilters; context: string };
+
+function FilterForm({ filters, context }: FilterProps): React.JSX.Element {
+  const resetHref = platformOrganizationsHref(context, { parentId: filters.parentId });
 
   return (
     <form
@@ -51,6 +53,7 @@ function FilterForm({ filters }: { filters: PlatformOrganizationFilters }): Reac
       method="get"
       className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-[2fr_1fr_1fr_auto]"
     >
+      <ContextField context={context} />
       {filters.parentId ? <input name="parentId" value={filters.parentId} type="hidden" /> : null}
       <label htmlFor="organization-query" className="grid min-w-0 gap-2 text-sm">
         <span id="organization-query-label">نام کوتاه، نام کامل یا کد سازمان</span>
@@ -111,13 +114,13 @@ function OrganizationCard({
   organization,
   parentName,
   filters,
-}: {
+  context,
+}: FilterProps & {
   organization: PlatformOrganization;
   parentName?: string;
-  filters: PlatformOrganizationFilters;
 }): React.JSX.Element {
-  const detailLink = platformOrganizationsHref({ ...filters, organization: organization.id }) + detailFragment;
-  const childrenLink = platformOrganizationsHref({ parentId: organization.id });
+  const detailLink = platformOrganizationsHref(context, { ...filters, organization: organization.id }) + detailFragment;
+  const childrenLink = platformOrganizationsHref(context, { parentId: organization.id });
   return (
     <li className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-surface-base p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -205,13 +208,14 @@ export default async function PlatformOrganizationsPage({
   if (!session) redirect('/login?returnTo=/platform/organizations');
   if (!canReadPlatformOrganizations(session)) notFound();
 
-  const filters = readPlatformOrganizationFilters(await searchParams);
+  const filters = readPlatformOrganizationFilters(await pageParams(session, searchParams));
+  const context = pageContext(session);
   const [report, detail] = await Promise.all([
     fetchPlatformOrganizations(session, filters),
     filters.organization ? fetchPlatformOrganization(session, filters.organization) : null,
   ]);
-  const closeHref = platformOrganizationsHref({ ...filters, organization: undefined });
-  const firstPageHref = platformOrganizationsHref({ ...filters, cursor: undefined, organization: undefined });
+  const closeHref = platformOrganizationsHref(context, { ...filters, organization: undefined });
+  const firstPageHref = platformOrganizationsHref(context, { ...filters, cursor: undefined, organization: undefined });
   const organizationNames = new Map(
     report.kind === 'OK' ? report.data.items.map(({ id, name }) => [id, name] as const) : [],
   );
@@ -238,7 +242,7 @@ export default async function PlatformOrganizationsPage({
             <ButtonLink href={PLATFORM_ORGANIZATIONS_PATH} tone="quiet" className="min-h-11">همهٔ سازمان‌ها</ButtonLink>
           </div>
         ) : null}
-        <FilterForm filters={filters} />
+        <FilterForm filters={filters} context={context} />
       </Section>
       {detail ? <OrganizationDetail report={detail} closeHref={closeHref} /> : null}
       <Section headingId="platform-organization-list" title="سازمان‌های ثبت‌شده">
@@ -266,12 +270,13 @@ export default async function PlatformOrganizationsPage({
                   organization={organization}
                   parentName={organization.parentId ? organizationNames.get(organization.parentId) : undefined}
                   filters={filters}
+                  context={context}
                 />
               ))}
             </ul>
             {report.data.hasMore && report.data.nextCursor ? (
               <ButtonLink
-                href={platformOrganizationsHref({
+                href={platformOrganizationsHref(context, {
                   ...filters,
                   cursor: report.data.nextCursor,
                   organization: undefined,

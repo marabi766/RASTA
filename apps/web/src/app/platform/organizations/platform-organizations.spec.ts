@@ -1,7 +1,10 @@
-/** @jest-environment node */
-
 import { organizationIdSchema } from '@rasta/contracts';
+import { render, screen } from '@testing-library/react';
+
+import { CONTEXT_PARAM } from '@/lib/page-context';
+import { currentSession } from '@/server/current-session';
 import { callGateway } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { actingAccessToken } from '@/test/session-token';
@@ -13,9 +16,16 @@ import {
   platformOrganizationsHref,
   readPlatformOrganizationFilters,
 } from '@/server/platform-organizations';
+import PlatformOrganizationsPage from './page';
 
 const mockGatewayUrl = 'https://example.test';
-jest.mock('@/server/env', () => ({ webServerEnv: () => ({ API_GATEWAY_URL: mockGatewayUrl }) }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: mockGatewayUrl,
+    WEB_SESSION_SECRET: 'test-only-platform-organizations-context',
+  }),
+}));
 jest.mock('@/server/gateway', () => ({ ...jest.requireActual('@/server/gateway'), callGateway: jest.fn() }));
 
 const gateway = jest.mocked(callGateway);
@@ -53,6 +63,69 @@ function row(id = firstId, path: string | null = null) {
 }
 
 beforeEach(() => gateway.mockReset());
+
+const listQuery = {
+  q: 'الف',
+  type: 'DEHYARI',
+  status: 'ACTIVE',
+  parentId: secondId,
+  cursor: 'test-cursor',
+};
+
+function linkUrl(name: RegExp): URL {
+  return new URL(screen.getByRole('link', { name }).getAttribute('href')!, mockGatewayUrl);
+}
+
+it('keeps the active context on the GET form, pagination, hierarchy and detail links', async () => {
+  const active = session(secondId, true);
+  const tag = { [CONTEXT_PARAM]: pageContext(active) };
+  jest.mocked(currentSession).mockResolvedValueOnce(active);
+  gateway.mockResolvedValueOnce({
+    correlationId: 'test-list',
+    data: { items: [row()], nextCursor: 'test-next', hasMore: true },
+  }).mockResolvedValueOnce({ correlationId: 'test-detail', data: row(firstId, 'org_test_a') });
+  render(await PlatformOrganizationsPage({
+    searchParams: Promise.resolve({ ...listQuery, organization: firstId, ...tag }),
+  }));
+
+  expect(gateway).toHaveBeenCalledTimes(2);
+  const list = new URL(gateway.mock.calls[0]![0].path, mockGatewayUrl);
+  expect(Object.fromEntries(list.searchParams)).toEqual({ ...listQuery, limit: '25' });
+  expect(gateway.mock.calls[1]![0].path).toBe('/v1/organizations/' + firstId);
+  expect(screen.getByText('org_test_a')).toBeInTheDocument();
+
+  const form = screen.getByRole('searchbox').closest('form')!;
+  expect(form.method).toBe('get');
+  expect(Object.fromEntries(new FormData(form))).toEqual({
+    ...tag, q: listQuery.q, type: listQuery.type, status: listQuery.status, parentId: secondId,
+  });
+  const detail = linkUrl(/مسیر سازمان/);
+  expect(detail.hash).toBe('#platform-organization-detail');
+  expect(Object.fromEntries(detail.searchParams)).toEqual({ ...listQuery, organization: firstId, ...tag });
+  expect(Object.fromEntries(linkUrl(/بستن جزئیات/).searchParams)).toEqual({ ...listQuery, ...tag });
+  expect(Object.fromEntries(linkUrl(/صفحهٔ بعد/).searchParams)).toEqual({
+    ...listQuery, cursor: 'test-next', ...tag,
+  });
+  expect(Object.fromEntries(linkUrl(/زیرمجموعه‌ها/).searchParams)).toEqual({ parentId: firstId, ...tag });
+  expect(Object.fromEntries(linkUrl(/پاک‌کردن فیلترها/).searchParams)).toEqual({ parentId: secondId, ...tag });
+});
+
+it.each<[string, string | string[] | undefined]>([
+  ['missing', undefined],
+  ['foreign', pageContext(session(firstId, true))],
+  ['platform-wide', pageContext(session(null, true))],
+  ['repeated', [pageContext(session(secondId, true)), pageContext(session(firstId, true))]],
+])('discards all query state before reads with %s context', async (_, context) => {
+  jest.mocked(currentSession).mockResolvedValueOnce(session(secondId, true));
+  gateway.mockResolvedValue({ correlationId: 'test-list', data: { items: [], nextCursor: null, hasMore: false } });
+  await PlatformOrganizationsPage({
+    searchParams: Promise.resolve({ ...listQuery, organization: firstId, [CONTEXT_PARAM]: context }),
+  });
+  expect(gateway).toHaveBeenCalledTimes(1);
+  const request = gateway.mock.calls[0]![0];
+  expect(request.path).toBe('/v1/organizations?limit=25');
+  expect(credentialHeaders(request.credential)).toHaveProperty('x-organization-id', secondId);
+});
 
 it('requires the global realm role even when a tenant claims a similarly named role', async () => {
   const localAdministrator = session(firstId, false);
@@ -102,9 +175,12 @@ it('forwards the valid list filters and cursor without sending the detail select
   });
   expect(credentialHeaders(sent.credential)).not.toHaveProperty('x-organization-id');
 
-  const next = new URL(platformOrganizationsHref({ ...filters, organization: undefined, cursor: result.data.nextCursor! }), mockGatewayUrl);
+  const context = pageContext(platform);
+  const next = new URL(platformOrganizationsHref(context, {
+    ...filters, organization: undefined, cursor: result.data.nextCursor!,
+  }), mockGatewayUrl);
   expect(Object.fromEntries(next.searchParams)).toEqual({
-    q: 'الف', type: 'DEHYARI', status: 'ACTIVE', parentId: firstId, cursor: firstId,
+    q: 'الف', type: 'DEHYARI', status: 'ACTIVE', parentId: firstId, cursor: firstId, [CONTEXT_PARAM]: context,
   });
 });
 
