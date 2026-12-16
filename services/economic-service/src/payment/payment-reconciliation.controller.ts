@@ -8,6 +8,8 @@ import { assertNotAuditor } from '../access/access';
 import {
   PaymentReconciliationOperator,
   type OperatorActor,
+  type ReconciliationTaskView,
+  type ResolutionView,
 } from './payment-reconciliation.operator';
 import {
   operatorDecisionSchema,
@@ -46,6 +48,20 @@ export class PaymentReconciliationController {
     return this.operator.view(id);
   }
 
+  // A conflict can reveal prior key use before the replay guard runs.
+  // Check visibility now and again on replay. Execution still checks under lock.
+  private async preauthorize(
+    idempotencyKey: string | undefined,
+    id: string,
+    resolutionId?: string,
+  ): Promise<{ actor: OperatorActor; key: string; mayReplay: () => Promise<void> }> {
+    const actor = this.operator.authorize();
+    const key = requireIdempotencyKey(idempotencyKey);
+    const mayReplay = (): Promise<void> => this.operator.assertMayReplay(id, resolutionId);
+    await mayReplay();
+    return { actor, key, mayReplay };
+  }
+
   @Post(':id/reconciliation/requeue')
   @HttpCode(200)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN')
@@ -56,22 +72,19 @@ export class PaymentReconciliationController {
       'resolver is enough. Refused (409) while the reconciler holds the task, while a ' +
       'resolution awaits approval, or when there is no open task.',
   })
-  requeue(
+  async requeue(
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(operatorDecisionSchema)) dto: OperatorDecisionDto,
-  ) {
-    // Authorization first, then the replay (Codex on #175, MED 3): a cached
-    // answer goes only to a resolver, and only to the one who made it.
-    const actor = this.operator.authorize();
-    const key = requireIdempotencyKey(idempotencyKey);
-    return this.idempotency.run(
+  ): Promise<ReconciliationTaskView> {
+    const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id);
+    return this.idempotency.run<ReconciliationTaskView>(
       'POST /v1/payment-intents/:id/reconciliation/requeue',
       key,
       targeted(id, boundTo(actor, dto)),
       200,
       (answer) => this.operator.requeue(id, dto.reason, answer),
-      { mayReplay: () => this.operator.assertMayReplay(id) },
+      { mayReplay },
     );
   }
 
@@ -88,22 +101,19 @@ export class PaymentReconciliationController {
       'refund out of a wallet that is not active; 409 ALREADY_EXISTS while another awaits ' +
       'approval.',
   })
-  propose(
+  async propose(
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(proposeResolutionSchema)) dto: ProposeResolutionDto,
-  ) {
-    // Authorization first, then the replay (Codex on #175, MED 3): a cached
-    // answer goes only to a resolver, and only to the one who made it.
-    const actor = this.operator.authorize();
-    const key = requireIdempotencyKey(idempotencyKey);
-    return this.idempotency.run(
+  ): Promise<ResolutionView> {
+    const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id);
+    return this.idempotency.run<ResolutionView>(
       'POST /v1/payment-intents/:id/reconciliation/resolutions',
       key,
       targeted(id, boundTo(actor, dto)),
       200,
       (answer) => this.operator.propose(id, dto, answer),
-      { mayReplay: () => this.operator.assertMayReplay(id) },
+      { mayReplay },
     );
   }
 
@@ -118,23 +128,20 @@ export class PaymentReconciliationController {
       'while the reconciler holds the task or once the resolution is decided, and with 422 ' +
       'for a refund out of a wallet that is not active — the resolution then stays pending.',
   })
-  approve(
+  async approve(
     @Param('id') id: string,
     @Param('resolutionId') resolutionId: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(operatorDecisionSchema)) dto: OperatorDecisionDto,
-  ) {
-    // Authorization first, then the replay (Codex on #175, MED 3): a cached
-    // answer goes only to a resolver, and only to the one who made it.
-    const actor = this.operator.authorize();
-    const key = requireIdempotencyKey(idempotencyKey);
-    return this.idempotency.run(
+  ): Promise<ResolutionView> {
+    const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id, resolutionId);
+    return this.idempotency.run<ResolutionView>(
       'POST /v1/payment-intents/:id/reconciliation/resolutions/:resolutionId/approve',
       key,
       targeted(`${id}/${resolutionId}`, boundTo(actor, dto)),
       200,
       (answer) => this.operator.approve(id, resolutionId, dto.reason, answer),
-      { mayReplay: () => this.operator.assertMayReplay(id, resolutionId) },
+      { mayReplay },
     );
   }
 
@@ -145,23 +152,20 @@ export class PaymentReconciliationController {
     summary: 'Reject a proposed resolution',
     description: 'By a second resolver, as for approval. Moves nothing; a new proposal may follow.',
   })
-  reject(
+  async reject(
     @Param('id') id: string,
     @Param('resolutionId') resolutionId: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(operatorDecisionSchema)) dto: OperatorDecisionDto,
-  ) {
-    // Authorization first, then the replay (Codex on #175, MED 3): a cached
-    // answer goes only to a resolver, and only to the one who made it.
-    const actor = this.operator.authorize();
-    const key = requireIdempotencyKey(idempotencyKey);
-    return this.idempotency.run(
+  ): Promise<ResolutionView> {
+    const { actor, key, mayReplay } = await this.preauthorize(idempotencyKey, id, resolutionId);
+    return this.idempotency.run<ResolutionView>(
       'POST /v1/payment-intents/:id/reconciliation/resolutions/:resolutionId/reject',
       key,
       targeted(`${id}/${resolutionId}`, boundTo(actor, dto)),
       200,
       (answer) => this.operator.reject(id, resolutionId, dto.reason, answer),
-      { mayReplay: () => this.operator.assertMayReplay(id, resolutionId) },
+      { mayReplay },
     );
   }
 }
