@@ -61,6 +61,7 @@ const ShipmentPage = (require('./shipments/[id]/page') as { default: Page }).def
 const { InventoryScreen } = require('./InventoryScreen') as typeof import('./InventoryScreen');
 const { ShipmentScreen } =
   require('./shipments/[id]/ShipmentScreen') as typeof import('./shipments/[id]/ShipmentScreen');
+const inventoryReads = require('@/server/inventory') as typeof import('@/server/inventory');
 const { verifyInventoryStamp } =
   require('@/server/inventory-replay') as typeof import('@/server/inventory-replay');
 const { mintFlash } = require('@/server/flash') as typeof import('@/server/flash');
@@ -295,11 +296,54 @@ describe('/inventory', () => {
 });
 
 describe('/inventory/shipments/[id]', () => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it('sends the person to sign in when there is no session', async () => {
     mockSession.current = null;
     await expect(shipment()).rejects.toThrow(
       `NEXT_REDIRECT:/login?returnTo=${encodeURIComponent(`/inventory/shipments/${SHIPMENT_ID}`)}`,
     );
+  });
+
+  it.each([
+    { change: {}, expected: 'OK' },
+    { change: { originWarehouseId: 'WHS_OTHER' }, expected: 'MALFORMED' },
+    { change: { consigneeOrganizationId: 'ORG_OTHER' }, expected: 'MALFORMED' },
+    { change: { organizationId: 'ORG_OTHER' }, expected: 'MALFORMED' },
+  ])('binds tracking to the single displayed detail for $change', async ({ change, expected }) => {
+    const actual = jest.requireActual<typeof inventoryReads>('@/server/inventory');
+    jest.spyOn(inventoryReads, 'fetchShipment').mockImplementation(actual.fetchShipment);
+    jest
+      .spyOn(inventoryReads, 'fetchShipmentTracking')
+      .mockImplementation(actual.fetchShipmentTracking);
+    const path = `/v1/shipments/${SHIPMENT_ID}`;
+    const paths: string[] = [];
+    const tracking = {
+      shipmentId: SHIPMENT_ID,
+      originWarehouseId: WAREHOUSE_ID,
+      consigneeOrganizationId: SHIPMENT.consigneeOrganizationId,
+      status: SHIPMENT.status,
+      events: [],
+      ...change,
+    };
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const request = new URL(String(url)).pathname;
+      // A second detail lookup would corroborate a different tracking response.
+      const detail = paths.length === 0 ? SHIPMENT : { ...SHIPMENT, ...change };
+      paths.push(request);
+      return Response.json(request === path ? detail : tracking);
+    });
+
+    const props = await shipment();
+    expect(props.shipment).toStrictEqual(ok(SHIPMENT));
+    expect(props.tracking).toStrictEqual(
+      expected === 'OK'
+        ? ok({ shipmentId: SHIPMENT_ID, status: SHIPMENT.status, events: [] })
+        : { kind: 'MALFORMED', correlationId: expect.any(String) },
+    );
+    expect(paths).toEqual([path, `${path}/tracking`]);
   });
 
   it('offers the dispatch of a created shipment, its stamp bound to the version the page read', async () => {
@@ -341,6 +385,7 @@ describe('/inventory/shipments/[id]', () => {
     const props = await shipment();
     expect(props.offered).toEqual([]);
     expect(props.consigneeOnly).toBe(true);
+    expect(mockArgs.fetchShipmentTracking).toEqual([mockSession.current, SHIPMENT_ID, SHIPMENT]);
     expect(props.canOperate).toBe(true);
   });
 
@@ -354,13 +399,35 @@ describe('/inventory/shipments/[id]', () => {
     expect(props.offered).toEqual([]);
     expect(props.canOperate).toBe(false);
     expect(props.consigneeOnly).toBe(false);
+    expect(props.shipment.kind).not.toBe('OK');
+    expect(mockFetched).not.toContain('fetchShipmentTracking');
   });
 
-  it('offers nothing while the shipment is not shown (404, degraded), and still passes the tracking on', async () => {
-    mockAnswers.fetchShipment = { kind: 'NOT_FOUND' };
-    expect((await shipment()).offered).toEqual([]);
-    mockAnswers.fetchShipment = { kind: 'UNAVAILABLE', status: 503, correlationId: 'c' };
-    expect((await shipment()).offered).toEqual([]);
+  it.each([
+    { id: 'SHP_OTHER' },
+    { organizationId: 'ORG_OTHER' },
+    { version: 0 },
+  ])('withholds invalid detail, tracking and commands for %j', async (change) => {
+    mockAnswers.fetchShipment = ok({ ...SHIPMENT, ...change });
+    const props = await shipment();
+    expect(props.shipment).toEqual({ kind: 'NOT_FOUND' });
+    expect(props.tracking).toEqual(props.shipment);
+    expect(props.offered).toEqual([]);
+    expect(mockFetched).toEqual(['fetchShipment']);
+  });
+
+  it.each([
+    { kind: 'NOT_FOUND' },
+    { kind: 'FORBIDDEN' },
+    { kind: 'UNAVAILABLE', status: 503, correlationId: 'c' },
+    { kind: 'MALFORMED', correlationId: 'c' },
+  ])('preserves $kind without requesting tracking or offering a move', async (result) => {
+    mockAnswers.fetchShipment = result;
+    const props = await shipment();
+    expect(props.shipment).toEqual(result);
+    expect(props.tracking).toEqual(result);
+    expect(props.offered).toEqual([]);
+    expect(mockFetched).toEqual(['fetchShipment']);
   });
 
   it('shows a confirmation only when this session earned it for this shipment', async () => {
