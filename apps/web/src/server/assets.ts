@@ -51,6 +51,11 @@ const assetSchema = z.object({
 
 export type AssetSummary = z.infer<typeof assetSchema>;
 
+// Check the entire page before assetSchema strips organizationId from each row.
+const assetPageIdentitySchema = z.object({
+  items: z.array(z.object({ organizationId: z.string().min(1) })),
+});
+
 const assetPageSchema = z.object({
   items: z.array(assetSchema),
   nextCursor: z.string().nullable().prefault(null),
@@ -218,7 +223,13 @@ export function fetchAssets(
   if (query.q) params.set('q', query.q);
   if (query.cursor) params.set('cursor', query.cursor);
 
-  return read(session, `/v1/assets?${params.toString()}`, assetPageSchema);
+  return read(session, `/v1/assets?${params.toString()}`, assetPageSchema, (body, tenant) => {
+    const page = assetPageIdentitySchema.safeParse(body);
+    if (!page.success || page.data.items.some((item) => item.organizationId !== tenant)) {
+      return undefined;
+    }
+    return body;
+  });
 }
 
 export function fetchDossier(
