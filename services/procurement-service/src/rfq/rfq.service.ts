@@ -241,7 +241,7 @@ export class RfqService {
 
         const rfq = await this.repository.findRfq(rfqId, tx);
         if (!rfq) throw new Error(`rfq ${rfqId} vanished inside its own transaction`);
-        return fence.complete(tx, await this.buyerView(rfq, acting.asOf, tx));
+        return fence.complete(tx, await this.lockedBuyerView(rfq, acting.asOf, tx));
       });
     } catch (error) {
       if (isLostIssueRace(error)) {
@@ -279,7 +279,7 @@ export class RfqService {
           rfqId: id,
         });
       }
-      return fence.complete(tx, await this.buyerView(current, asOf, tx));
+      return fence.complete(tx, await this.lockedBuyerView(current, asOf, tx));
     });
     if (done.closed) rfqCommandsTotal.inc({ service: SERVICE_NAME, command: 'close' });
     return view;
@@ -337,7 +337,7 @@ export class RfqService {
           cancelledAt: now.toISOString(),
         },
       });
-      return fence.complete(tx, await this.buyerView(cancelled, asOf, tx));
+      return fence.complete(tx, await this.lockedBuyerView(cancelled, asOf, tx));
     });
     rfqCommandsTotal.inc({ service: SERVICE_NAME, command: 'cancel' });
     return view;
@@ -353,10 +353,9 @@ export class RfqService {
     const own = await this.repository.findRfq(id);
     if (own) {
       if (own.id !== id) throw RastaError.notFound('Rfq', id);
-      return this.withBuyerAccess('read', own, async (caller, userId) => {
-        const asOf = await this.verifyUnlockedAccess('read', caller, userId, own);
-        return this.buyerView(own, asOf);
-      });
+      return this.withBuyerAccess('read', own, (caller, userId) =>
+        this.unlockedBuyerView('read', caller, userId, own),
+      );
     }
     const caller = this.access.assertRfqCaller();
     if (this.access.mayReadAsSupplier(caller)) {
@@ -386,7 +385,7 @@ export class RfqService {
       const rows = await this.repository.listRfqs(filter);
       const shown = rows.slice(0, query.limit);
       shown.forEach((row) => assertOwnedBy(row, acting, 'Rfq'));
-      const asOf = await this.verifyUnlockedAccess('list', acting, userId, {
+      const recheck = await this.verifyUnlockedAccess('list', acting, userId, {
         organizationId: acting.organizationId,
         ids: shown.map((row) => row.id),
       });
@@ -394,7 +393,7 @@ export class RfqService {
         this.repository.criteriaOf(shown, false),
         this.repository.invitationsOf(shown),
       ]);
-      assertFreshMemberships(asOf, await this.clock.now(this.prisma.client), this.env);
+      await recheck();
       return page(rows, query.limit, (rfq) =>
         toRfqView(
           {
@@ -428,14 +427,14 @@ export class RfqService {
     const rfq = await this.linkedRfq(aggregation);
     if (!rfq) throw RastaError.internal('RFQ issue is inconsistent');
     return this.withBuyerAccess('issueReplay', rfq, async (caller, userId) => {
-      const asOf = await this.verifyUnlockedAccess('issueReplay', caller, userId, rfq);
-      return projectRfqReplay(await this.buyerView(rfq, asOf), { command: 'issue', dto }, stored);
+      const view = await this.unlockedBuyerView('issueReplay', caller, userId, rfq);
+      return projectRfqReplay(view, { command: 'issue', dto }, stored);
     });
   }
 
   async replayCommand(rfqId: string, command: BuyerCommand, stored: unknown): Promise<RfqView> {
     return this.withCommandLock(command.command, rfqId, undefined, async (tx, rfq, { asOf }) =>
-      projectRfqReplay(await this.buyerView(rfq, asOf, tx), command, stored),
+      projectRfqReplay(await this.lockedBuyerView(rfq, asOf, tx), command, stored),
     );
   }
 
@@ -574,24 +573,40 @@ export class RfqService {
     caller: RfqCaller,
     userId: string,
     scope: Rfq | { organizationId: string; ids: string[] },
-  ): Promise<string> {
+  ): Promise<() => Promise<void>> {
     const { asOf, check } = await this.verifyMemberships(
       action,
       caller,
       userId,
       await this.repository.bidderIds(scope),
     );
-    // Include bidders arriving during the identity call before reading private fields or keys.
-    check(await this.repository.bidderIds(scope));
-    assertFreshMemberships(asOf, await this.clock.now(this.prisma.client), this.env);
-    return asOf;
+    // A first bid can arrive during identity verification or the private read. Reuse the
+    // same tenant scope and both membership snapshots, checking freshness after each query.
+    const recheck = async (): Promise<void> => {
+      check(await this.repository.bidderIds(scope));
+      assertFreshMemberships(asOf, await this.clock.now(this.prisma.client), this.env);
+    };
+    await recheck();
+    return recheck;
   }
 
-  /** A private read may itself wait. Check again before projection or receipt completion. */
-  private async buyerView(
+  private async unlockedBuyerView(
+    action: 'read' | 'issueReplay',
+    caller: RfqCaller,
+    userId: string,
+    rfq: Rfq,
+  ): Promise<RfqView> {
+    const recheck = await this.verifyUnlockedAccess(action, caller, userId, rfq);
+    const record = await this.repository.buyerRecord(rfq, this.prisma.client);
+    await recheck();
+    return toRfqView(record, 'BUYER');
+  }
+
+  /** The transaction excludes new bidders, but membership can still expire during the read. */
+  private async lockedBuyerView(
     rfq: Rfq,
     asOf: string,
-    tx: ExtendedPrismaClient = this.prisma.client,
+    tx: ExtendedPrismaClient,
   ): Promise<RfqView> {
     const record = await this.repository.buyerRecord(rfq, tx);
     assertFreshMemberships(asOf, await this.clock.now(tx), this.env);

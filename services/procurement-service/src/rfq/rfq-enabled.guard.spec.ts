@@ -907,6 +907,95 @@ it('checks one live reader membership per buyer page and only the RFQs shown', a
   }
 });
 
+describe.each(['read', 'list', 'issueReplay'] as const)('unlocked RFQ %s', (action) => {
+  it.each([
+    ['token', 'SUBMITTED', 403],
+    ['live', 'WITHDRAWN', 403],
+    ['unrelated', 'SUBMITTED', action === 'issueReplay' ? 201 : 200],
+    ['expired', 'SUBMITTED', 503],
+  ] as const)('checks a late bid against %s membership (%s)', async (source, status, expected) => {
+    const { app, repository, tokenOrganizations, buyerRoles, memberships, enqueue, tx } =
+      await start(profile('procurement', 'rfq'));
+    try {
+      if (source === 'token') tokenOrganizations.push(supplier);
+      if (source === 'live')
+        memberships.mockResolvedValue([
+          { organizationId: buyer, roles: buyerRoles },
+          { organizationId: supplier, roles: [] },
+        ]);
+      const current = buyerRow(issued);
+      repository.findRfq.mockResolvedValue(current);
+      repository.listRfqs.mockResolvedValue([current]);
+      const list = action === 'list';
+      const invitations = [{ supplierOrganizationId: supplier }];
+      let fetched = false;
+      repository.invitationsOf.mockImplementation(async () => {
+        fetched = true;
+        return new Map([[rfqId, invitations]]);
+      });
+      repository.buyerRecord.mockImplementation(async () => {
+        fetched = true;
+        return { rfq: current, criteria: issueBody.criteria, invitations };
+      });
+
+      // Exercise the real scoped query. The first quotation appears during the private read,
+      // possibly already withdrawn. The final query can itself outlast the identity snapshot.
+      let age = 0;
+      jest
+        .spyOn(app.get(DatabaseClock), 'now')
+        .mockImplementation(async () => new Date(rfq.issuedAt.getTime() + age));
+      const findMany = jest.fn(async () => {
+        if (!fetched) return [];
+        if (source === 'expired') age = 30_001;
+        return [{ supplierOrganizationId: supplier, status }];
+      });
+      Object.assign(tx, { quotation: { findMany } });
+      const real = new RfqRepository(app.get(PrismaService));
+      repository.bidderIds.mockImplementation(real.bidderIds.bind(real));
+
+      const client = api(app, buyer);
+      const response = await (
+        action === 'issueReplay'
+          ? client.post(issue).send(issueBody)
+          : client.get(list ? '/v1/rfqs?side=BUYER' : detail)
+      ).expect(expected);
+      expect(fetched).toBe(true);
+      expect(findMany).toHaveBeenLastCalledWith({
+        where: { organizationId: buyer, rfqId: list ? { in: [rfqId] } : rfqId },
+        select: { supplierOrganizationId: true },
+      });
+      if (source === 'unrelated') {
+        expect(list ? response.body.items[0] : response.body).toMatchObject({
+          invitedSupplierOrganizationIds: [supplier],
+        });
+        expect(enqueue).not.toHaveBeenCalled();
+        return;
+      }
+      if (expected === 403)
+        expect(response.body.details).toMatchObject([{ code: 'CONFLICT_OF_INTEREST' }]);
+      expect(response.text).not.toContain(supplier);
+      expect(response.text).not.toContain(issued.criteriaDigest);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledWith(
+        tx,
+        expect.objectContaining({
+          eventName: list ? 'RFQ_BUYER_LIST_DENIED' : 'RFQ_BUYER_ACCESS_DENIED',
+          aggregateId: list ? buyer : rfqId,
+          organizationId: buyer,
+          payload: {
+            ...(list ? {} : { rfqId, rfqVersion: current.version, action }),
+            organizationId: buyer,
+            actorId: 'USR_TEST',
+            refusalCode: expected === 403 ? 'FORBIDDEN' : 'UPSTREAM_UNAVAILABLE',
+          },
+        }),
+      );
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 it('keeps invited supplier views redacted and independent of buyer membership checks', async () => {
   const { app, repository, memberships } = await start(profile('procurement', 'rfq'));
   try {
