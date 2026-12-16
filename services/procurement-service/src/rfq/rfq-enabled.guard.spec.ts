@@ -8,6 +8,7 @@ import {
   AUTH_OPTIONS,
   AuthGuard,
   EXCEPTION_FILTER_LOGGER,
+  RastaError,
   RequestContextMiddleware,
   RolesGuard,
 } from '@rasta/nest-common';
@@ -20,8 +21,14 @@ import { QuotationController } from '../quotation/quotation.controller';
 import { QuotationRepository, type ReceiptSnapshot } from '../quotation/quotation.repository';
 import { QuotationService } from '../quotation/quotation.service';
 import { DatabaseClock } from '../shared/clock';
-import { IdempotencyStore } from '../shared/idempotency';
+import {
+  IdempotencyStore,
+  hashRequest,
+  type ClaimFence,
+  type IdempotentRequest,
+} from '../shared/idempotency';
 import { ENV } from '../tokens';
+import { criteriaDigest, type IssueRfqDto } from './dto';
 import { AggregationRfqController, RfqController } from './rfq.controller';
 import { RfqRepository } from './rfq.repository';
 import { RfqService } from './rfq.service';
@@ -39,8 +46,9 @@ const rfq = {
 };
 const detail = `/v1/rfqs/${rfqId}`;
 const mine = `${detail}/quotations/mine`;
-const issue = '/v1/aggregations/AGG_01H00000000000000000000000/rfq';
-const issueBody = {
+const aggregationId = 'AGG_01H00000000000000000000000';
+const issue = `/v1/aggregations/${aggregationId}/rfq`;
+const issueBody: IssueRfqDto = {
   expectedVersion: 1,
   procurementNature: 'INQUIRY',
   quotationClosingAt: '2030-01-01T00:00:00.000Z',
@@ -78,7 +86,8 @@ function profile(...modules: string[]): string {
   return JSON.stringify({ provinceId: 'test', modules });
 }
 
-async function start(raw?: string, supplierRoles = ['SUPPLIER']) {
+async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: string) {
+  const buyerRoles = ['ORGANIZATION_ADMIN'];
   const env = loadProcurementEnv({
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
@@ -87,12 +96,11 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER']) {
     INTERNAL_TOKEN_SECRET: randomBytes(24).toString('hex'),
     DATABASE_URL: 'postgresql://localhost:5433/rasta_procurement',
     RASTA_PROVINCE_PROFILE: raw,
+    PROCUREMENT_RFQ_ISSUER_ROLES: issuerRoles,
   });
   const tokenVerifier = {
     verifyUserToken: async (organizationId: string) => {
-      const roles = [supplier, otherSupplier].includes(organizationId)
-        ? supplierRoles
-        : ['ORGANIZATION_ADMIN'];
+      const roles = [supplier, otherSupplier].includes(organizationId) ? supplierRoles : buyerRoles;
       return {
         sub: 'person',
         rastaUserId: 'USR_TEST',
@@ -109,12 +117,12 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER']) {
   const execute = jest.fn(
     async (
       endpoint: string,
-      _key: unknown,
+      _key: IdempotentRequest,
       _body: unknown,
       _status: number,
-      _work: unknown,
+      _work: (fence: ClaimFence<object>) => Promise<object>,
       visible: (stored: object) => Promise<void>,
-    ) => {
+    ): Promise<{ result: object; executed: boolean }> => {
       const result = endpoint.includes('/quotations/') ? { rfqId, quotationId } : { id: rfqId };
       await visible(result);
       return { result, executed: false };
@@ -185,6 +193,8 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER']) {
   await app.init();
   return {
     app,
+    buyerRoles,
+    findRfq: repository.findRfq,
     execute,
     receiptSnapshot,
     enqueue,
@@ -275,6 +285,77 @@ it('returns only receipt metadata to the invited supplier and conceals a revoked
     await client.get(mine).expect(404);
     await api(app, otherSupplier).get(mine).expect(404);
     expect(enqueue).toHaveBeenCalledTimes(1);
+  } finally {
+    await app.close();
+  }
+});
+
+it('checks the configured issuer before fresh, conflicting and replayed keys after role loss', async () => {
+  const { app, buyerRoles, execute, findRfq } = await start(
+    profile('procurement', 'rfq'),
+    ['SUPPLIER'],
+    'PROCUREMENT_USER',
+  );
+  try {
+    const client = api(app, buyer);
+    const issueRfq = jest.spyOn(app.get(RfqService), 'issue').mockResolvedValue({
+      id: rfqId,
+      organizationId: buyer,
+      aggregationId,
+      productId: 'PRD_TEST',
+      totalQuantity: 1,
+      status: 'PUBLISHED',
+      procurementNature: issueBody.procurementNature,
+      quotationClosingAt: issueBody.quotationClosingAt,
+      criteria: issueBody.criteria,
+      criteriaDigest: criteriaDigest(issueBody.criteria),
+      invitedSupplierOrganizationIds: [supplier],
+      issuedAt: rfq.issuedAt.toISOString(),
+      closedAt: null,
+      cancelledAt: null,
+      cancelReasonCode: null,
+      version: 1,
+    });
+    // One buyer and actor. Run the controller's work on a miss and its ownership check on a hit.
+    const stored = new Map<string, { hash: string; result: object }>();
+    execute.mockImplementation(async (_endpoint, { key }, body, _status, work, visible) => {
+      const hash = hashRequest(body);
+      const hit = stored.get(key);
+      if (hit) {
+        if (hit.hash !== hash) throw RastaError.idempotencyKeyReused();
+        await visible(hit.result);
+        return { result: hit.result, executed: false };
+      }
+      const result = await work({ hold: jest.fn(), complete: jest.fn() });
+      stored.set(key, { hash, result });
+      return { result, executed: true };
+    });
+
+    buyerRoles[0] = 'PROCUREMENT_USER';
+    const first = await client.post(issue).send(issueBody).expect(201);
+    await client.post(issue).send(issueBody).expect(201, first.body);
+    expect(findRfq).toHaveBeenCalledWith(rfqId);
+    const conflict = { ...issueBody, expectedVersion: 2 };
+    await client.post(issue).send(conflict).expect(409);
+    expect(issueRfq).toHaveBeenCalledTimes(1);
+
+    buyerRoles[0] = 'ORGANIZATION_ADMIN';
+    execute.mockClear();
+    findRfq.mockClear();
+    const responses = [
+      await client.post(issue).set('Idempotency-Key', 'test-fresh').send(issueBody),
+      await client.post(issue).send(conflict),
+      await client.post(issue).send(issueBody),
+    ];
+    expect(execute).not.toHaveBeenCalled();
+    expect(findRfq).not.toHaveBeenCalled();
+    expect(issueRfq).toHaveBeenCalledTimes(1);
+    for (const response of responses) {
+      expect(response.status).toBe(403);
+      expect(response.body.code).toBe('INSUFFICIENT_ROLE');
+      expect(response.text).not.toContain(rfqId);
+      expect(response.text).not.toContain(supplier);
+    }
   } finally {
     await app.close();
   }

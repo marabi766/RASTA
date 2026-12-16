@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
+import { ProcurementAccess } from '../access/access';
 import {
   IdempotencyStore,
   idempotentRequest,
@@ -75,6 +76,7 @@ export class AggregationRfqController {
   constructor(
     private readonly rfqs: RfqService,
     private readonly idempotency: IdempotencyStore,
+    private readonly access: ProcurementAccess,
   ) {}
 
   @RequirePlatformUserId()
@@ -114,6 +116,8 @@ export class AggregationRfqController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<RfqView> {
     const key = idempotentRequest(headers);
+    // A conflicting key can be rejected before either callback runs.
+    this.access.assertRfqIssuer();
     const { result } = await this.idempotency.execute<RfqView>(
       ISSUE_RFQ_ENDPOINT,
       key,
