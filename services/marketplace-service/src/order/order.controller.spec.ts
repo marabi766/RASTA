@@ -1,5 +1,12 @@
+import { fork } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { InternalTokenService, runWithContext, type RequestContext } from '@rasta/nest-common';
+import { resolve } from 'node:path';
+import {
+  InternalHttpClient,
+  InternalTokenService,
+  runWithContext,
+  type RequestContext,
+} from '@rasta/nest-common';
 import { OrderController } from './order.controller';
 import {
   IdempotencyStore,
@@ -376,15 +383,19 @@ describe('POST /orders — supplier standing at placement', () => {
   const suspended = { ...approved, eligible: false };
   const rendered = { lines: [{ offerId: 'OFR_1', offerVersion: 1, quantity: 2 }] };
 
-  function placement(offerVersion = 1) {
+  function placement(offerVersion = 1, supplier?: { url: string; key: string }) {
     const table = inMemoryKeyTable();
     const env = {
       MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
       MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
-      SUPPLIER_SERVICE_URL: 'http://supplier.invalid/',
-      MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS: 100,
+      SUPPLIER_SERVICE_URL: supplier?.url ?? 'http://supplier.invalid/',
+      MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS: supplier ? 2000 : 100,
     } as MarketplaceEnv;
-    const tokens = new InternalTokenService(randomBytes(48).toString('hex'), 'rasta-internal', 300);
+    const tokens = new InternalTokenService(
+      supplier?.key ?? randomBytes(48).toString('hex'),
+      'rasta-internal',
+      300,
+    );
     const standing = new OrderSupplierStanding(env, tokens);
     const row = {
       id: OWN_ORDER,
@@ -409,21 +420,20 @@ describe('POST /orders — supplier standing at placement', () => {
     const prisma = {
       transaction: (fn: (client: typeof tx) => Promise<unknown>) => fn(tx),
     } as unknown as PrismaService;
+    const offer = {
+      id: 'OFR_1',
+      organization_id: seller,
+      product_id: 'PRD_1',
+      unit_price_minor: 200n,
+      currency: 'IRR',
+      available_quantity: 3,
+      minimum_quantity: 1,
+      version: offerVersion,
+      status: 'PUBLISHED',
+      lead_time_days: 1,
+    };
     const repository = {
-      lockOffers: jest.fn().mockResolvedValue([
-        {
-          id: 'OFR_1',
-          organization_id: seller,
-          product_id: 'PRD_1',
-          unit_price_minor: 200n,
-          currency: 'IRR',
-          available_quantity: 3,
-          minimum_quantity: 1,
-          version: offerVersion,
-          status: 'PUBLISHED',
-          lead_time_days: 1,
-        },
-      ]),
+      lockOffers: jest.fn().mockResolvedValue([offer]),
       consumeAvailability: jest.fn(),
       findForParty: jest.fn().mockResolvedValue(row),
     };
@@ -456,6 +466,7 @@ describe('POST /orders — supplier standing at placement', () => {
     }
     return {
       place,
+      offer,
       orders,
       request,
       repository,
@@ -562,6 +573,115 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
   });
 
+  async function withSupplierApi(
+    run: (supplier: { url: string; key: string }) => Promise<void>,
+  ): Promise<void> {
+    const cwd = resolve(__dirname, '../../../supplier-service');
+    const key = randomBytes(48).toString('hex');
+    const supplier = fork(resolve(cwd, 'test/order-eligibility.fixture.ts'), [], {
+      cwd,
+      execArgv: ['-r', '@swc-node/register'],
+      env: {
+        NODE_ENV: 'test',
+        LOG_LEVEL: 'error',
+        INTERNAL_TOKEN_SECRET: key,
+        TEST_ELIGIBLE_SELLER: seller,
+      },
+    });
+    try {
+      const url = await new Promise<string>((ready, reject) => {
+        const timer = setTimeout(() => reject(new Error('Supplier startup timed out')), 15000);
+        supplier.once('error', (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        supplier.once('exit', (code) => {
+          clearTimeout(timer);
+          reject(new Error(`Supplier exited during startup (${code})`));
+        });
+        supplier.once('message', (message) => {
+          clearTimeout(timer);
+          if (typeof message !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(message)) {
+            reject(new Error('Expected a loopback supplier URL'));
+            return;
+          }
+          ready(message);
+        });
+      });
+      await run({ url, key });
+    } finally {
+      supplier.kill();
+    }
+  }
+
+  it('checks signed eligibility over HTTP before reserving and skips it on replay', async () => {
+    await withSupplierApi(async (supplier) => {
+      const send = globalThis.fetch;
+      const h = placement(1, supplier);
+      // The former unscoped caller is still denied both history and the new decision.
+      const unscoped = await new InternalHttpClient(h.tokens).authorize({
+        from: 'marketplace-service',
+        to: 'supplier-service',
+        purpose: 'SERVICE',
+      });
+      h.request.mockImplementation(send);
+      for (const path of [`standing-snapshot/${seller}`, 'order-eligibility']) {
+        const denied = await unscoped.send(`${supplier.url}/v1/suppliers/${path}`, {
+          method: 'GET',
+          signal: AbortSignal.timeout(2000),
+        });
+        await denied.body?.cancel();
+        expect(denied.status).toBe(403);
+      }
+
+      const statuses: number[] = [];
+      h.request.mockImplementation(async (input, init) => {
+        const headers = new Headers(init?.headers);
+        // A conflicting, unsigned tenant must never override the signed seller.
+        if (statuses.length === 0) headers.set('x-organization-id', VICTIM_ORG);
+        const response = await send(input, { ...init, headers });
+        statuses.push(response.status);
+        return response;
+      });
+      await expect(h.place()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+      expect(statuses).toEqual([403]);
+      h.expectNoEffects();
+
+      h.repository.lockOffers.mockResolvedValueOnce([{ ...h.offer, organization_id: 'ORG-OTHER' }]);
+      await expect(h.place()).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        details: [expect.objectContaining({ code: 'SUPPLIER_NOT_ELIGIBLE' })],
+      });
+      h.expectNoEffects();
+
+      const committed = await h.place();
+      expect(committed).toMatchObject({ id: OWN_ORDER, totalAmountMinor: '400' });
+      await expect(h.place()).resolves.toEqual(committed);
+      expect(statuses).toEqual([403, 200, 200]);
+      const line = expect.objectContaining({
+        ...rendered.lines[0],
+        unitPriceMinor: 200n,
+        lineTotalMinor: 400n,
+        currency: 'IRR',
+      });
+      expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
+      expect(h.repository.consumeAvailability).toHaveBeenCalledWith(expect.anything(), [line]);
+      expect(h.create).toHaveBeenCalledTimes(1);
+      expect(h.create.mock.calls[0]?.[0]).toMatchObject({
+        data: {
+          organizationId: BUYER_ORG,
+          supplierOrganizationId: seller,
+          totalAmountMinor: 400n,
+          currency: 'IRR',
+          lines: { create: [line] },
+        },
+      });
+      expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+      expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER], [OWN_ORDER]]);
+      await expectSingleHoldRequest(h, committed.id);
+    });
+  }, 30000);
+
   it('retries an outage and recovers a lost placement response even after suspension', async () => {
     const h = placement();
     h.request
@@ -582,7 +702,13 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
     expect(h.events.enqueue).toHaveBeenCalledTimes(1);
     expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER], [OWN_ORDER]]);
+    await expectSingleHoldRequest(h, replay.id);
+  });
 
+  async function expectSingleHoldRequest(
+    h: ReturnType<typeof placement>,
+    orderId: string,
+  ): Promise<void> {
     // Redelivery of the same scheduled activity after its completion response is lost.
     const findSagaStep = jest.fn().mockResolvedValue(null);
     const recordSagaStep = jest.fn();
@@ -610,13 +736,13 @@ describe('POST /orders — supplier standing at placement', () => {
       currentAttempt: () => attempt,
     });
     const deadline = '2026-01-02T00:00:00.000Z';
-    await activities.createObligation(replay.id, deadline);
+    await activities.createObligation(orderId, deadline);
     expect(recordSagaStep).toHaveBeenCalledTimes(1);
     const [db, owner, step, activity, result] = recordSagaStep.mock.calls[0]!;
     expect(owner).toEqual({ id: OWN_ORDER, organizationId: BUYER_ORG });
     findSagaStep.mockResolvedValue({ result });
     attempt++;
-    await expect(activities.createObligation(replay.id, deadline)).resolves.toEqual({
+    await expect(activities.createObligation(orderId, deadline)).resolves.toEqual({
       transactionId: 'TXN_SIMULATED',
     });
     expect(findSagaStep).toHaveBeenLastCalledWith(db, owner, step, activity);
@@ -631,5 +757,5 @@ describe('POST /orders — supplier standing at placement', () => {
       holdNotAfter: deadline,
     });
     expect(readObligation).toHaveBeenCalledTimes(2);
-  });
+  }
 });
