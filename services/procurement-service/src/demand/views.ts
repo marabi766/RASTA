@@ -1,5 +1,5 @@
 import type { DemandAggregation, DemandRequest } from '../generated/prisma';
-import type { ShortfallPolicy } from '../config/env';
+import type { ProcurementEnv, ShortfallPolicy } from '../config/env';
 import type { AggregationStateName, DemandStateName } from './demand.state-machine';
 import type { AggregationView, DemandView } from './dto';
 
@@ -24,7 +24,11 @@ export function toDemandView(row: DemandRequest): DemandView {
  * An aggregation row as the API shows it. The total is a bigint column held to MAX_QUANTITY by its
  * CHECK, so it is an exact JavaScript number.
  */
-export function toAggregationView(row: DemandAggregation): AggregationView {
+export function toAggregationView(
+  row: DemandAggregation,
+  profile: ProcurementEnv['RASTA_PROVINCE_PROFILE'],
+): AggregationView {
+  const flags = profile?.capabilities;
   return {
     id: row.id,
     organizationId: row.organizationId,
@@ -44,7 +48,7 @@ export function toAggregationView(row: DemandAggregation): AggregationView {
     closedAt: row.closedAt?.toISOString() ?? null,
     cancelledAt: row.cancelledAt?.toISOString() ?? null,
     cancelReason: row.cancelReason,
-    rfqId: row.rfqId,
+    rfqId: flags?.procurement && flags.rfq ? row.rfqId : null,
     version: row.version,
   };
 }

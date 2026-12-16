@@ -9,14 +9,12 @@ import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
 // Keep the window snapshot, never the buyer's free-text reason on the list.
-const item = aggregationSchema
-  .omit({
-    cancelReason: true,
-    cancelledAt: true,
-    closedAt: true,
-    version: true,
-  })
-  .refine(hasConsistentRfqLink);
+const item = aggregationSchema.omit({
+  cancelReason: true,
+  cancelledAt: true,
+  closedAt: true,
+  version: true,
+});
 const page = z.object({ items: z.array(item), nextCursor: discoveryCursorSchema.nullable() });
 export type AggregationDiscoveryPage = z.infer<typeof page>;
 
@@ -28,6 +26,7 @@ export async function fetchAggregations(
   if (!organizationId) return { kind: 'NOT_FOUND' };
   const views = discoveryViews(session);
   if (!views.includes('aggregations')) return { kind: 'FORBIDDEN' };
+  const canReadRfq = views.includes('buyer');
   const query = new URLSearchParams({ limit: '20' });
   if (cursor) query.set('cursor', cursor);
   try {
@@ -40,11 +39,12 @@ export async function fetchAggregations(
     if (
       !parsed.success ||
       parsed.data.nextCursor === cursor ||
-      parsed.data.items.some((row) => row.organizationId !== organizationId)
+      parsed.data.items.some(
+        (row) => row.organizationId !== organizationId || !hasConsistentRfqLink(row, canReadRfq),
+      )
     )
       return { kind: 'MALFORMED', correlationId: response.correlationId };
-    // Validate the issued-window invariant before withholding its link.
-    if (!views.includes('buyer')) {
+    if (!canReadRfq) {
       for (const window of parsed.data.items) window.rfqId = null;
     }
     return { kind: 'OK', data: parsed.data };

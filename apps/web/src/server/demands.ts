@@ -78,7 +78,6 @@ export const aggregationSchema = z.object({
   rfqId: rfqIdSchema.nullable(),
   version: z.number().int().min(1),
 });
-const aggregationDetail = aggregationSchema.refine(hasConsistentRfqLink);
 export type AggregationRecord = z.infer<typeof aggregationSchema>;
 
 export const DEMANDS_PER_PAGE = 20;
@@ -189,14 +188,15 @@ export async function fetchAggregation(
   if (!actingOrganizationId(session)) return { kind: 'NOT_FOUND' };
   const views = discoveryViews(session);
   if (!views.includes('aggregations')) return { kind: 'FORBIDDEN' };
+  const canReadRfq = views.includes('buyer');
   const result = await readOwned(
     session,
     `/v1/aggregations/${encodeURIComponent(aggregationId)}`,
-    aggregationDetail,
+    aggregationSchema.refine((row) => hasConsistentRfqLink(row, canReadRfq)),
     (data, organizationId) => data.id === aggregationId && data.organizationId === organizationId,
     'NOT_FOUND',
   );
-  if (result.kind === 'OK' && !views.includes('buyer')) result.data.rfqId = null;
+  if (result.kind === 'OK' && !canReadRfq) result.data.rfqId = null;
   return result;
 }
 

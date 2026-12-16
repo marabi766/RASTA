@@ -185,7 +185,12 @@ export const aggregationViewSchema = z
       .nullable()
       .describe('When the READY aggregation was cancelled (UTC, ISO 8601 with Z), or null.'),
     cancelReason: z.string().nullable().describe('Why it was cancelled, or null.'),
-    rfqId: z.string().nullable(),
+    rfqId: z
+      .string()
+      .nullable()
+      .describe(
+        'Null before issue or when the deployment withholds RFQ links. An issued window retains RFQ_ISSUED in either profile.',
+      ),
     version: z.number().int(),
   })
   .strict();

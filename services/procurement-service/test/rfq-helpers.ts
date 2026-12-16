@@ -66,6 +66,7 @@ export async function startRfqApi(env: Record<string, string> = {}): Promise<Rfq
   const kek = kekEnvironment();
   const api = await startApi(
     {
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ capabilities: { procurement: true, rfq: true } }),
       PROCUREMENT_AGGREGATION_WINDOW_HOURS: '10',
       PROCUREMENT_AGGREGATION_MIN_QUANTITY: '0',
       PROCUREMENT_AGGREGATION_SHORTFALL_POLICY: 'EXTEND',

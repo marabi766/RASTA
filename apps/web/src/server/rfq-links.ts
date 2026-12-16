@@ -12,7 +12,11 @@ export const rfqIdSchema = seedIdSchema(ID_PREFIXES.rfq);
 // Procurement's AGG prefix is local to the service. Accept its generated and fixture IDs.
 export const aggregationIdSchema = z.string().regex(/^AGG[_-][A-Za-z0-9][A-Za-z0-9_-]*$/u);
 
-// The service writes RFQ_ISSUED and the link atomically, even if the RFQ is later cancelled.
-export function hasConsistentRfqLink(window: { status: string; rfqId: string | null }): boolean {
-  return (window.status === 'RFQ_ISSUED') === (window.rfqId !== null);
+// An issued window retains its status when the deployment withholds the link.
+export function hasConsistentRfqLink(
+  window: { status: string; rfqId: string | null },
+  canReadRfq: boolean,
+): boolean {
+  if (window.status !== 'RFQ_ISSUED') return window.rfqId === null;
+  return window.rfqId !== null || !canReadRfq;
 }

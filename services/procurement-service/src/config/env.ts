@@ -147,6 +147,14 @@ function roleList(name: string, options: { min: number }) {
   );
 }
 
+// Match the portal's strict deployment profile. A missing or invalid profile
+// withholds links even for windows issued before the profile changed.
+const provinceProfile = z
+  .object({
+    capabilities: z.object({ procurement: z.boolean(), rfq: z.boolean() }).strict(),
+  })
+  .strict();
+
 /**
  * procurement-service configuration (COM-007 PR 1, ADR-070).
  *
@@ -243,6 +251,17 @@ export const procurementEnvSchema = baseEnvSchema
   .merge(authEnvSchema)
   .extend({
     CORS_ORIGINS: z.string().prefault(''),
+    RASTA_PROVINCE_PROFILE: z
+      .string()
+      .optional()
+      .transform((raw) => {
+        if (!raw) return undefined;
+        try {
+          return provinceProfile.safeParse(JSON.parse(raw)).data;
+        } catch {
+          return undefined;
+        }
+      }),
 
     PROCUREMENT_DEMAND_ROLES: z
       .string()

@@ -304,7 +304,10 @@ export class DemandService {
 
       return fence.complete(
         tx,
-        toAggregationView(await this.repository.aggregationAfter(tx, window)),
+        toAggregationView(
+          await this.repository.aggregationAfter(tx, window),
+          this.env.RASTA_PROVINCE_PROFILE,
+        ),
       );
     });
     aggregationCancelledTotal.inc({ service: SERVICE_NAME });
@@ -352,7 +355,7 @@ export class DemandService {
     const aggregation = await this.repository.findAggregation(id);
     if (!aggregation) throw RastaError.notFound('DemandAggregation', id);
     assertOwnedBy(aggregation, acting, 'DemandAggregation');
-    return toAggregationView(aggregation);
+    return toAggregationView(aggregation, this.env.RASTA_PROVINCE_PROFILE);
   }
 
   async listAggregations(query: ListAggregationsQuery): Promise<CursorPage<AggregationView>> {
@@ -366,7 +369,7 @@ export class DemandService {
     const shown = more ? rows.slice(0, query.limit) : rows;
     shown.forEach((row) => assertOwnedBy(row, acting, 'DemandAggregation'));
     return {
-      items: shown.map(toAggregationView),
+      items: shown.map((row) => toAggregationView(row, this.env.RASTA_PROVINCE_PROFILE)),
       nextCursor: more ? (shown[shown.length - 1]?.id ?? null) : null,
     };
   }

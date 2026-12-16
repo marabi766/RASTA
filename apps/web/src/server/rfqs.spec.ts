@@ -149,23 +149,39 @@ it('rejects a bare response belonging to the other side', async () => {
   const supplier = { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
   expect((await fetchRfq(supplier, rfq.id)).kind).toBe('NOT_FOUND');
 });
-it('redacts linked RFQs from both validated window projections without a buyer grant', async () => {
+it.each([rfq.id, null])(
+  'withholds issued links on both reads without a buyer grant (upstream %s)',
+  async (rfqId) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      capabilities: { procurement: true, rfq: false },
+    });
+    const issued = {
+      ...aggregation,
+      status: 'RFQ_ISSUED',
+      rfqId,
+    };
+    const projected = { rfqId: null, status: issued.status };
+    reply({ items: [issued], nextCursor: null });
+    expect(await fetchAggregations(session)).toMatchObject({
+      kind: 'OK',
+      data: { items: [projected] },
+    });
+    reply(issued);
+    expect(await fetchDemandAggregation(session, rfq)).toMatchObject({
+      kind: 'OK',
+      data: projected,
+    });
+  },
+);
+it('rejects links on unissued windows even when RFQ is disabled', async () => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
     capabilities: { procurement: true, rfq: false },
   });
-  const issued = {
-    ...aggregation,
-    status: 'RFQ_ISSUED',
-    rfqId: rfq.id,
-  };
-  const projected = { rfqId: null, status: issued.status };
-  reply({ items: [issued], nextCursor: null });
-  expect(await fetchAggregations(session)).toMatchObject({
-    kind: 'OK',
-    data: { items: [projected] },
-  });
-  reply(issued);
-  expect(await fetchDemandAggregation(session, rfq)).toMatchObject({ kind: 'OK', data: projected });
+  const invalid = { ...aggregation, status: 'READY', rfqId: rfq.id };
+  reply({ items: [invalid], nextCursor: null });
+  expect((await fetchAggregations(session)).kind).toBe('MALFORMED');
+  reply(invalid);
+  expect((await fetchDemandAggregation(session, rfq)).kind).toBe('MALFORMED');
 });
 it.each([
   '{',
