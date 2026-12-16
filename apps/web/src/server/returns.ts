@@ -548,16 +548,21 @@ export function sideOf(
   return null;
 }
 
+function mayRequestFor(caller: ReturnCaller, buyerOrganizationId: string): boolean {
+  return (
+    caller.organizationId === buyerOrganizationId &&
+    rolesGuardAdmits(caller.roles, RETURN_REQUEST_ROLES) &&
+    holdsAny(caller.roles, BUYER_ROLES)
+  );
+}
+
 /**
  * Whether marketplace-service would take a return request of `order` from
  * this caller — the window aside, which it alone knows (Q-132).
  */
 export function canRequestReturn(caller: ReturnCaller, order: Order): boolean {
   return (
-    caller.organizationId !== null &&
-    rolesGuardAdmits(caller.roles, RETURN_REQUEST_ROLES) &&
-    holdsAny(caller.roles, BUYER_ROLES) &&
-    caller.organizationId === order.buyerOrganizationId &&
+    mayRequestFor(caller, order.buyerOrganizationId) &&
     order.status === RETURNABLE_ORDER_STATUS &&
     order.completedAt !== null &&
     order.lines.some((line) => line.id !== null)
@@ -574,6 +579,14 @@ function mayWithdraw(caller: ReturnCaller, request: ReturnRequest): boolean {
     rolesGuardAdmits(caller.roles, RETURN_CANCEL_ROLES) &&
     holdsAny(caller.roles, BUYER_ROLES) &&
     caller.organizationId === request.buyerOrganizationId
+  );
+}
+
+function mayDecide(caller: ReturnCaller, request: ReturnRequest): boolean {
+  return (
+    caller.organizationId === request.supplierOrganizationId &&
+    rolesGuardAdmits(caller.roles, RETURN_DECISION_ROLES) &&
+    holdsAny(caller.roles, SUPPLIER_ROLES)
   );
 }
 
@@ -601,11 +614,7 @@ export function returnCommandsFor(
   if (caller.organizationId === null) return [];
   const status = request.status as ReturnStatus;
   const commands: ReturnDecisionCommand[] = [];
-  const supplier =
-    rolesGuardAdmits(caller.roles, RETURN_DECISION_ROLES) &&
-    holdsAny(caller.roles, SUPPLIER_ROLES) &&
-    caller.organizationId === request.supplierOrganizationId;
-  if (supplier) {
+  if (mayDecide(caller, request)) {
     for (const command of ['AUTHORIZE', 'REJECT'] as const) {
       if (RETURN_COMMAND_FROM[command].includes(status)) commands.push(command);
     }
@@ -736,11 +745,36 @@ export const RETURN_COMMAND_FIELD_MAPPING: FieldMapping<string> = {
   fallback: TEXT.FALLBACK,
 };
 
-/** What a confirmed command answers with: the request, of which a redirect needs only the id. */
-const answerSchema = z.object({ id: z.string().min(1), status: z.string().min(1) });
+// Both a fresh write and a replay carry the original marketplace snapshot.
+// Check it before projecting the two public fields used by the action.
+const confirmationSchema = returnRequestSchema
+  .extend({
+    id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+    buyerOrganizationId: z.string().regex(/^\S+$/),
+    supplierOrganizationId: z.string().regex(/^\S+$/),
+    lines: z.array(returnLineSchema).min(1),
+  })
+  .refine((request) => request.buyerOrganizationId !== request.supplierOrganizationId);
+
+type ReturnAnswer = Pick<ReturnRequest, 'id' | 'status'>;
+
+function publicAnswer({ id, status }: ReturnRequest): ReturnAnswer {
+  return { id, status };
+}
+
+/** Match quantities by line id exactly once, independent of the service's row order. */
+function matchesReturnLines(request: ReturnRequest, body: ReturnRequestBody): boolean {
+  if (request.lines.length !== body.lines.length) return false;
+  const remaining = new Map(body.lines.map((line) => [line.orderLineId, line.quantity]));
+  for (const { orderLineId, quantity } of request.lines) {
+    if (remaining.get(orderLineId) !== quantity) return false;
+    remaining.delete(orderLineId);
+  }
+  return remaining.size === 0;
+}
 
 export type ReturnWriteResult = Exclude<
-  WriteResult<z.infer<typeof answerSchema>, string>,
+  WriteResult<ReturnAnswer, string>,
   { readonly kind: 'UNAVAILABLE' }
 >;
 
@@ -750,9 +784,7 @@ export type ReturnWriteResult = Exclude<
  * definite refusal (a 4xx with a code) means "nothing was written": every
  * `UNAVAILABLE` — a 5xx, or a status with no problem body — is unconfirmed.
  */
-function unconfirmedUnlessDefinite(
-  result: WriteResult<z.infer<typeof answerSchema>, string>,
-): ReturnWriteResult {
+function unconfirmedUnlessDefinite(result: WriteResult<ReturnAnswer, string>): ReturnWriteResult {
   return result.kind === 'UNAVAILABLE'
     ? { kind: 'UNKNOWN_OUTCOME', correlationId: result.correlationId }
     : result;
@@ -766,12 +798,23 @@ export async function issueReturnRequest(
   submissionId: string,
   fetchImpl?: typeof fetch,
 ): Promise<ReturnWriteResult> {
+  const caller = returnCallerOf(session);
+  const schema = confirmationSchema
+    .refine(
+      (request) =>
+        request.status === 'REQUESTED' &&
+        request.orderId === orderId &&
+        mayRequestFor(caller, request.buyerOrganizationId) &&
+        request.reason === body.reason &&
+        matchesReturnLines(request, body),
+    )
+    .transform(publicAnswer);
   return unconfirmedUnlessDefinite(
     await writeThroughGateway(session, {
       path: `/v1/orders/${encodeURIComponent(orderId)}/returns`,
       body: { reason: body.reason, lines: body.lines },
       submissionId,
-      schema: answerSchema,
+      schema,
       mapping: returnRequestFieldMapping(body),
       fetchImpl,
     }),
@@ -791,6 +834,12 @@ export const RETURN_COMMAND_REQUESTS: Readonly<
   CANCEL: { path: 'cancellation', body: { expectedStatus: 'REQUESTED' } },
 };
 
+const CONFIRMED_STATUS: Readonly<Record<ReturnDecisionCommand, ReturnStatus>> = {
+  AUTHORIZE: 'AUTHORIZED',
+  REJECT: 'REJECTED',
+  CANCEL: 'CANCELLED',
+};
+
 /** Authorize, reject or cancel `returnId`. */
 export async function issueReturnCommand(
   session: WebSession,
@@ -800,12 +849,23 @@ export async function issueReturnCommand(
   fetchImpl?: typeof fetch,
 ): Promise<ReturnWriteResult> {
   const { path, body } = RETURN_COMMAND_REQUESTS[command];
+  const caller = returnCallerOf(session);
+  const schema = confirmationSchema
+    .refine(
+      (request) =>
+        request.id === returnId &&
+        request.status === CONFIRMED_STATUS[command] &&
+        (command === 'CANCEL'
+          ? mayWithdraw(caller, request) && request.cancelledFrom === body.expectedStatus
+          : mayDecide(caller, request)),
+    )
+    .transform(publicAnswer);
   return unconfirmedUnlessDefinite(
     await writeThroughGateway(session, {
       path: `/v1/returns/${encodeURIComponent(returnId)}/${path}`,
       body,
       submissionId,
-      schema: answerSchema,
+      schema,
       mapping: RETURN_COMMAND_FIELD_MAPPING,
       fetchImpl,
     }),

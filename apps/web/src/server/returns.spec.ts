@@ -283,18 +283,105 @@ describe('through the gateway', () => {
 
   it('asks with exactly the body the DTO takes, under the submission id', async () => {
     answer = () => json(201, REQUESTED);
-    const body = { reason: 'سه کیسه خیس رسید.', lines: [{ orderLineId: LINE_A, quantity: 3 }] };
-    const result = await issueReturnRequest(SESSION, ORDER_ID, body, 'sub_KEYKEYKEYKEY');
-    expect(result.kind).toBe('CREATED');
+    const body = { reason: REQUESTED.reason, lines: [{ orderLineId: LINE_A, quantity: 3 }] };
+    const result = await issueReturnRequest(buyer, ORDER_ID, body, 'sub_KEYKEYKEYKEY');
+    expect(result).toEqual({
+      kind: 'CREATED',
+      data: { id: RETURN_ID, status: 'REQUESTED' },
+      correlationId: expect.any(String),
+    });
     expect(calls[0]!.url).toBe(`http://gateway.test:3000/v1/orders/${ORDER_ID}/returns`);
     expect(JSON.parse(String(calls[0]!.init.body))).toEqual(body);
     expect(new Headers(calls[0]!.init.headers).get('idempotency-key')).toBe('sub_KEYKEYKEYKEY');
   });
 
+  const withdrawn = { ...CANCELLED, cancelledFrom: 'REQUESTED', authorizedAt: null, version: 2 };
+  describe('mismatched confirmations', () => {
+    const unknown = { kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) };
+    it.each([
+      ['CANCEL', buyer, { ...withdrawn, id: 'RET_OTHER' }],
+      ['CANCEL', buyer, REJECTED],
+      ['CANCEL', supplier, withdrawn],
+      ['CANCEL', SESSION, withdrawn],
+      ['CANCEL', buyer, CANCELLED],
+      ['AUTHORIZE', supplier, { ...AUTHORIZED, id: 'RET_OTHER' }],
+      ['AUTHORIZE', supplier, REJECTED],
+      [
+        'AUTHORIZE',
+        { ...supplier, accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER', 'AUDITOR']) },
+        AUTHORIZED,
+      ],
+      ['AUTHORIZE', buyer, AUTHORIZED],
+      ['REJECT', supplier, AUTHORIZED],
+      ['REJECT', switched, REJECTED],
+      ['REJECT', supplier, { id: RETURN_ID, status: 'REJECTED' }],
+    ] as const)('leaves %s unconfirmed (case %#)', async (command, actor, reply) => {
+      answer = () => json(200, reply);
+      expect(await issueReturnCommand(actor, RETURN_ID, command, 'sub_KEYKEYKEYKEY')).toEqual(
+        unknown,
+      );
+    });
+
+    const a = REQUESTED.lines[0]!;
+    const b = { orderLineId: LINE_B, productId: 'PRD_B', quantity: 1 };
+    const body = {
+      reason: REQUESTED.reason,
+      lines: [a, b].map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
+    };
+    const request = { ...REQUESTED, lines: [a, b] };
+    it.each([
+      ['unsafe redirect id', { id: '../other' }],
+      ['order', { orderId: 'ORD_OTHER' }],
+      ['buyer', { buyerOrganizationId: STRANGER }],
+      ['same organization on both sides', { supplierOrganizationId: BUYER }],
+      ['status', { status: 'AUTHORIZED' }],
+      ['reason', { reason: 'موضوع دیگری' }],
+      ['missing line', { lines: [a] }],
+      ['extra line', { lines: [a, b, { ...b, orderLineId: 'OLN_OTHER' }] }],
+      ['replaced line', { lines: [a, { ...b, orderLineId: 'OLN_OTHER' }] }],
+      ['duplicate line', { lines: [a, a] }],
+      [
+        'swapped quantities',
+        {
+          lines: [
+            { ...a, quantity: b.quantity },
+            { ...b, quantity: a.quantity },
+          ],
+        },
+      ],
+    ] as const)('leaves a creation unconfirmed for a different %s', async (_, patch) => {
+      answer = () => json(201, { ...request, ...patch });
+      expect(await issueReturnRequest(buyer, ORDER_ID, body, 'sub_KEYKEYKEYKEY')).toEqual(unknown);
+    });
+
+    it('requires a buyer role in the pinned organization', async () => {
+      answer = () => json(201, request);
+      expect(await issueReturnRequest(SESSION, ORDER_ID, body, 'sub_KEYKEYKEYKEY')).toEqual(
+        unknown,
+      );
+    });
+
+    it('accepts each requested line exactly once in any order', async () => {
+      answer = () => json(201, { ...request, lines: [b, a] });
+      expect(await issueReturnRequest(buyer, ORDER_ID, body, 'sub_KEYKEYKEYKEY')).toMatchObject({
+        kind: 'CREATED',
+      });
+    });
+  });
+
   it('decides with one word and withdraws naming the status it saw', async () => {
-    answer = () => json(200, AUTHORIZED);
-    await issueReturnCommand(SESSION, RETURN_ID, 'REJECT', 'sub_KEYKEYKEYKEY');
-    await issueReturnCommand(SESSION, RETURN_ID, 'CANCEL', 'sub_KEYKEYKEYKEY');
+    answer = () => json(200, REJECTED);
+    expect(await issueReturnCommand(supplier, RETURN_ID, 'REJECT', 'sub_KEYKEYKEYKEY')).toEqual({
+      kind: 'CREATED',
+      data: { id: RETURN_ID, status: 'REJECTED' },
+      correlationId: expect.any(String),
+    });
+    answer = () => json(200, withdrawn);
+    expect(await issueReturnCommand(buyer, RETURN_ID, 'CANCEL', 'sub_KEYKEYKEYKEY')).toEqual({
+      kind: 'CREATED',
+      data: { id: RETURN_ID, status: 'CANCELLED' },
+      correlationId: expect.any(String),
+    });
     expect(calls.map((call) => [call.url, JSON.parse(String(call.init.body))])).toEqual([
       [`http://gateway.test:3000/v1/returns/${RETURN_ID}/decisions`, { decision: 'REJECT' }],
       [
