@@ -14,6 +14,7 @@ import { QUOTATION_SEALING } from './sealing';
 import { verifyReceipts } from './verify-receipts';
 
 const supplier = 'ORG_SUPPLIER';
+const rfqId = 'RFQ_1';
 const issuedAt = new Date('2031-02-01T10:00:00Z');
 const at = (ms: number): Date => new Date(issuedAt.getTime() + ms);
 const env = {
@@ -33,7 +34,7 @@ function fixture(command: Command, offset: number, revision = 2) {
   const now = at(offset);
   const rfq = {
     ...issuedCriteria,
-    id: 'RFQ_1',
+    id: rfqId,
     organizationId: 'ORG_BUYER',
     status: 'PUBLISHED',
     totalQuantity: 1,
@@ -56,10 +57,11 @@ function fixture(command: Command, offset: number, revision = 2) {
     updatedAt: at(2),
   };
   const tx = {
+    $executeRaw: jest.fn(),
     $queryRaw: jest.fn().mockResolvedValue([{ id: rfq.id }]),
     idempotencyKey: { create: jest.fn() },
     quotation: { create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
-    quotationReceipt: { findFirst: jest.fn() },
+    quotationReceipt: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
   };
   const prisma = {
     client: {},
@@ -69,7 +71,6 @@ function fixture(command: Command, offset: number, revision = 2) {
     lockCriteria: jest.fn(async () => locked),
     lockInvitedRfq: async () => rfq,
     lockOwnQuotation: async () => (command === 'submit' ? null : own),
-    nextReceiptSlot: jest.fn().mockResolvedValue({ seq: 1, previousReceipt: null }),
     insertReceipt: jest.fn(),
     findOwn: jest.fn().mockResolvedValue({ ...own, receivedAt: now }),
   });
@@ -139,7 +140,7 @@ function fixture(command: Command, offset: number, revision = 2) {
     for (const effect of [
       tx.quotation.create,
       tx.quotation.updateMany,
-      repository.nextReceiptSlot,
+      tx.$executeRaw,
       repository.insertReceipt,
       tx.idempotencyKey.create,
       publisher.enqueue,
@@ -277,9 +278,42 @@ describe.each(['submit', 'revise'] as const)('issued criteria before %s', (comma
   });
 });
 
-describe('receipt evidence before revising a locked quotation', () => {
+describe('receipt evidence under the RFQ append lock', () => {
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  function otherLink(quotationId: string, predecessor?: { seq: number; receipt: string }) {
+    return {
+      quotationId,
+      revision: 1,
+      receivedAt: at(2),
+      ...receiptLink(rfqId, quotationId, 1, at(2), predecessor),
+    };
+  }
+
+  const first = otherLink('QOT_A');
+  const second = otherLink('QOT_B', first);
+  it.each([
+    ['corrupt ciphertext hash', [{ ...first, ciphertextSha256: 'c'.repeat(64) }]],
+    ['foreign genesis', [otherLink('QOT_A', { seq: 0, receipt: '0'.repeat(64) })]],
+    ['missing predecessor', [second]],
+    ['sequence gap', [{ ...second, seq: 3 }, first]],
+    ['unrelated predecessor', [second, otherLink('QOT_C')]],
+    ['corrupt predecessor', [second, { ...first, contentCommitment: 'c'.repeat(64) }]],
+  ] as const)('rejects a first submission after another supplier’s %s', async (_, tail) => {
+    const f = fixture('submit', 4, 1);
+    f.tx.quotationReceipt.findMany.mockResolvedValue(tail);
+    f.tx.quotationReceipt.findFirst.mockResolvedValue(tail[0]);
+
+    await expect(f.run()).rejects.toMatchObject({
+      status: 500,
+      message: 'Quotation receipt chain is inconsistent',
+    });
+    expect(f.tx.quotation.create).toHaveBeenCalledTimes(1);
+    expect(f.repository.insertReceipt).not.toHaveBeenCalled();
+    expect(f.publisher.enqueue).not.toHaveBeenCalled();
+    expect(f.fence.complete).not.toHaveBeenCalled();
   });
 
   function revisionFixture() {
@@ -309,10 +343,7 @@ describe('receipt evidence before revising a locked quotation', () => {
           ),
         ) ?? null,
     );
-    repository.nextReceiptSlot.mockImplementation(() => ({
-      seq: links.length + 1,
-      previousReceipt: links.at(-1)?.receipt ?? null,
-    }));
+    tx.quotationReceipt.findMany.mockImplementation(() => links.slice(-2).reverse());
     repository.insertReceipt.mockImplementation((_tx: unknown, link: QuotationReceipt) => {
       links.push(link);
     });
@@ -342,6 +373,24 @@ describe('receipt evidence before revising a locked quotation', () => {
     },
   );
 
+  it('rejects a revision when only the intervening supplier’s receipt is corrupt', async () => {
+    const f = revisionFixture();
+    f.links.push({
+      ...f.current,
+      ...otherLink('QOT_OTHER', f.current),
+      ciphertextSha256: 'c'.repeat(64),
+    });
+
+    await expect(f.run()).rejects.toMatchObject({
+      status: 500,
+      message: 'Quotation receipt chain is inconsistent',
+    });
+    expect(f.tx.quotation.updateMany).toHaveBeenCalledTimes(1);
+    expect(f.repository.insertReceipt).not.toHaveBeenCalled();
+    expect(f.publisher.enqueue).not.toHaveBeenCalled();
+    expect(f.fence.complete).not.toHaveBeenCalled();
+  });
+
   it('confirms the supplier’s revision but appends after the intervening supplier', async () => {
     const { current, links, run, rfq, publisher, fence, tx } = revisionFixture();
     const other = {
@@ -353,6 +402,24 @@ describe('receipt evidence before revising a locked quotation', () => {
     links.push(other);
 
     const view = await run();
+    expect(tx.$executeRaw.mock.invocationCallOrder[0]!).toBeLessThan(
+      tx.quotationReceipt.findMany.mock.invocationCallOrder[0]!,
+    );
+    expect(tx.quotationReceipt.findMany).toHaveBeenCalledWith({
+      where: { organizationId: rfq.organizationId, rfqId: rfq.id },
+      orderBy: { seq: 'desc' },
+      take: 2,
+      select: {
+        seq: true,
+        previousReceipt: true,
+        ciphertextSha256: true,
+        receivedAt: true,
+        contentCommitment: true,
+        receipt: true,
+        quotationId: true,
+        revision: true,
+      },
+    });
     expect(view).toMatchObject({ quotationId: current.quotationId, revision: 2 });
     expect(links).toHaveLength(3);
     expect(publisher.enqueue).toHaveBeenCalledTimes(1);

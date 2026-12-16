@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { runUnscoped } from '@rasta/nest-common';
+import { RastaError, runUnscoped } from '@rasta/nest-common';
 import type { SealedEnvelope } from '@rasta/sealing';
 import type {
   IdempotencyKey,
@@ -309,23 +309,36 @@ export class QuotationRepository {
 
   /**
    * The next place in the RFQ's chain. A transaction-scoped advisory lock keyed by the RFQ
-   * serialises every append (the RFQ row is only shared among suppliers), and the newest link is
-   * read once it is held, so two quotations never take the same place or predecessor. Released at
-   * commit.
+   * serialises every append. Verify the newest link and its predecessor under that lock,
+   * even when both belong to other suppliers. Full-chain verification remains at opening.
    */
   async nextReceiptSlot(
     tx: ExtendedPrismaClient,
     rfq: LockedRfqForQuotation,
   ): Promise<ReceiptSlot> {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`quotation_receipt:${rfq.id}`}, 0))`;
-    const last = await runUnscoped(CHAIN, () =>
-      tx.quotationReceipt.findFirst({
+    const tail = await runUnscoped(CHAIN, () =>
+      tx.quotationReceipt.findMany({
         where: { organizationId: rfq.organizationId, rfqId: rfq.id },
         orderBy: { seq: 'desc' },
-        select: { seq: true, receipt: true },
+        take: RECEIPT_TAIL_LENGTH,
+        select: { ...receiptEvidence, quotationId: true, revision: true },
       }),
     );
-    return { seq: (last?.seq ?? 0) + 1, previousReceipt: last?.receipt ?? null };
+    const [last, predecessor] = tail;
+    if (!last) return { seq: 1, previousReceipt: null };
+
+    // matchesReceipt checks genesis at seq 1. The digest itself does not bind seq.
+    const adjacent = predecessor
+      ? predecessor.seq === last.seq - 1 && predecessor.receipt === last.previousReceipt
+      : last.seq === 1;
+    if (
+      !adjacent ||
+      !tail.every((link) => matchesReceipt(rfq.id, link.quotationId, link.revision, link))
+    ) {
+      throw RastaError.internal('Quotation receipt chain is inconsistent');
+    }
+    return { seq: last.seq + 1, previousReceipt: last.receipt };
   }
 
   async insertReceipt(
@@ -377,6 +390,7 @@ export class QuotationRepository {
   }
 }
 
+const RECEIPT_TAIL_LENGTH = 2;
 const receiptEvidence = {
   seq: true,
   previousReceipt: true,
