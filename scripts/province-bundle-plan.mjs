@@ -2,7 +2,13 @@
 // with RASTA_PROVINCE_PROFILE as in docs/province-profile.md. No .env file,
 // credentials or running services are needed. Migrator settings belong only
 // to provisioning and must never be supplied to the runtime services.
+// For offline recovery preflight, pipe a JSON array of database names
+// (e.g. "rasta_identity" for identity) to this command with --check-restore-targets.
+// Supply exactly the selected names, never URLs. No dump or restore is performed.
 import { databaseServiceStems, registeredDatabaseSettings } from './database-services.mjs';
+
+const CHECK_RESTORE_TARGETS = '--check-restore-targets';
+const MAX_TARGET_BYTES = 64 * 1024;
 
 /**
  * @typedef {{
@@ -53,17 +59,49 @@ export async function provinceBundlePlan(source, readStems = databaseServiceStem
   };
 }
 
+/** @returns {Promise<unknown>} */
+async function readRestoreTargets() {
+  if (process.stdin.isTTY) return null;
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of process.stdin) {
+    bytes += chunk.length;
+    if (bytes > MAX_TARGET_BYTES) return null;
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+/**
+ * @param {string[]} args
+ * @returns {Promise<BundlePlan | {restoreTargets: {service: string, database: string}[]} | {error: string}>}
+ */
+async function run(args) {
+  if (args.length && (args.length !== 1 || args[0] !== CHECK_RESTORE_TARGETS))
+    return {
+      error: 'Expected RASTA_PROVINCE_PROFILE and no arguments or --check-restore-targets.',
+    };
+
+  const plan = await provinceBundlePlan(process.env);
+  if ('error' in plan || !args.length) return plan;
+
+  const { matchRestoreTargets } = await import('./backup-restore-drill-lib.mjs');
+  try {
+    return { restoreTargets: matchRestoreTargets(plan.services, await readRestoreTargets()) };
+  } catch {
+    // JSON parser diagnostics may include the supplied credentials.
+    return { error: 'Invalid or mismatched restore targets.' };
+  }
+}
+
 if (import.meta.main) {
-  const plan =
-    process.argv.length > 2
-      ? { error: 'Expected RASTA_PROVINCE_PROFILE and no arguments.' }
-      : await provinceBundlePlan(process.env).catch(() => ({
-          error: 'Province bundle planning failed.',
-        }));
-  if ('error' in plan) {
-    process.stderr.write(`${plan.error}\n`);
+  const result = await run(process.argv.slice(2)).catch(() => ({
+    error: 'Province bundle planning failed.',
+  }));
+  if ('error' in result) {
+    process.stderr.write(`${result.error}\n`);
     process.exitCode = 1;
   } else {
-    process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   }
 }

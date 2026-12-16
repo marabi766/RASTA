@@ -8,6 +8,7 @@ import { provinceBundlePlan } from './province-bundle-plan.mjs';
 const script = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.url));
 const shared = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
 const provinceId = 'آزمایش';
+const preflight = '--check-restore-targets';
 
 /** @param {...string} modules */
 function profile(...modules) {
@@ -17,19 +18,26 @@ function profile(...modules) {
 /**
  * @param {string | undefined} raw
  * @param {string[]} args
+ * @param {string} input
  */
-function run(raw, args = []) {
-  const result = spawnSync(process.execPath, [script, ...args], {
-    encoding: 'utf8',
-    timeout: 15_000,
-    env: {
-      RASTA_PROVINCE_PROFILE: raw,
-      DATABASE_URL_SUPPLIER: 'synthetic-runtime-value',
-      DATABASE_URL_SUPPLIER_MIGRATOR: 'synthetic-migrator-value',
-      POSTGRES_PASSWORD_SUPPLIER_MIGRATOR: 'synthetic-password-value',
-      DATABASE_URL_CONSTRUCTION: 'synthetic-unselected-value',
+function run(raw, args = [], input = '') {
+  // Neither planning mode should need a writable filesystem or a child process.
+  const result = spawnSync(
+    process.execPath,
+    ['--permission', '--allow-fs-read=.', script, ...args],
+    {
+      input,
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: {
+        RASTA_PROVINCE_PROFILE: raw,
+        DATABASE_URL_SUPPLIER: 'synthetic-runtime-value',
+        DATABASE_URL_SUPPLIER_MIGRATOR: 'synthetic-migrator-value',
+        POSTGRES_PASSWORD_SUPPLIER_MIGRATOR: 'synthetic-password-value',
+        DATABASE_URL_CONSTRUCTION: 'synthetic-unselected-value',
+      },
     },
-  });
+  );
   assert.ifError(result.error);
   assert.equal(result.signal, null);
   return result;
@@ -45,8 +53,8 @@ for (const { modules, dependencies } of [
   },
   { modules: ['insurance'], dependencies: [] },
 ]) {
+  const services = [...shared, ...dependencies].sort();
   test(`${modules.join('+')} lists only selected services and their setting names once`, () => {
-    const services = [...shared, ...dependencies].sort();
     const stems = services.map((name) => name.toUpperCase());
     const result = run(profile(...modules));
     assert.equal(result.status, 0);
@@ -65,7 +73,46 @@ for (const { modules, dependencies } of [
       },
     });
   });
+
+  test(`${modules.join('+')} matches unordered restore targets to selected owners only`, () => {
+    const restoreTargets = services.map((service) => ({ service, database: `rasta_${service}` }));
+    const input = JSON.stringify(restoreTargets.map(({ database }) => database).reverse());
+    const result = run(profile(...modules), [preflight], input);
+    assert.equal(result.status, 0);
+    assert.equal(result.stderr, '');
+    assert.deepEqual(JSON.parse(result.stdout), { restoreTargets });
+  });
 }
+
+test('preflight rejects incomplete, duplicate, foreign or malformed targets without disclosure', () => {
+  const targets = [...shared, 'procurement', 'supplier'].map((name) => `rasta_${name}`);
+  const missingSupplier = targets.slice(0, -1);
+  for (const input of [
+    JSON.stringify(missingSupplier),
+    JSON.stringify([...missingSupplier, 'rasta_procurement']),
+    JSON.stringify([...targets, 'rasta_supplier']),
+    JSON.stringify([...missingSupplier, 'rasta_economic']),
+    JSON.stringify([...targets, 'rasta_marketplace']),
+    JSON.stringify([...targets, 'temporal']),
+    JSON.stringify([...missingSupplier, { database: 'rasta_supplier', url: 'synthetic-private' }]),
+    JSON.stringify([...missingSupplier, 'synthetic-private-url']),
+    '["synthetic-private-input"',
+    ' '.repeat(64 * 1024) + JSON.stringify(targets),
+    '',
+  ]) {
+    const result = run(profile('procurement'), [preflight], input);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Invalid or mismatched restore targets.\n');
+  }
+});
+
+test('preflight requires a validated profile even with an explicit target list', () => {
+  const result = run(profile('rfq'), [preflight], '["rasta_procurement"]');
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, 'Invalid or missing RASTA_PROVINCE_PROFILE.\n');
+});
 
 test('module order does not change the manifest bytes', () => {
   const first = run(profile('parts', 'procurement', 'rfq'));
@@ -97,10 +144,15 @@ for (const [label, raw] of Object.entries({
 }
 
 test('unexpected arguments cannot silently select a different profile', () => {
-  const result = run(profile('parts'), ['synthetic-private-argument']);
-  assert.equal(result.status, 1);
-  assert.equal(result.stdout, '');
-  assert.equal(result.stderr, 'Expected RASTA_PROVINCE_PROFILE and no arguments.\n');
+  for (const args of [['synthetic-private-argument'], [preflight, 'synthetic-private-argument']]) {
+    const result = run(profile('parts'), args);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(
+      result.stderr,
+      'Expected RASTA_PROVINCE_PROFILE and no arguments or --check-restore-targets.\n',
+    );
+  }
 });
 
 test('missing shared or module mappings and ambiguous owners refuse the entire plan', async () => {
