@@ -25,7 +25,7 @@ import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplac
 import type { SupplierSummary } from '@/server/suppliers';
 
 import { PlaceOrderForm } from './PlaceOrderForm';
-import { validOfferSnapshot } from '../offer-snapshot';
+import { hasPermittedQuantity, validOfferSnapshot } from '../offer-snapshot';
 import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
 
@@ -186,6 +186,15 @@ function OfferRows({
                 <td className="p-3">{formatMoney(offer.unitPriceMinor)}</td>
                 <td className="p-3 text-content-muted">
                   {toPersianDigits(String(offer.availableQuantity))}
+                  {!hasPermittedQuantity(offer) && (
+                    <div className="text-xs font-medium">
+                      {offer.availableQuantity === 0
+                        ? 'ناموجود'
+                        : offer.availableQuantity < offer.minimumQuantity
+                          ? 'موجودی کمتر از حداقل سفارش'
+                          : 'حداقل سفارش بیش از سقف مجاز'}
+                    </div>
+                  )}
                 </td>
                 <td className="p-3 text-content-muted">
                   {toPersianDigits(String(offer.minimumQuantity))}

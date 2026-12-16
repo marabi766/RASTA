@@ -1,9 +1,23 @@
 import { moneySchema } from '@rasta/contracts';
+import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 import type { Offer } from '@/server/marketplace';
 
 // The signed version and the service's createOrderSchema both require an INT.
 const MAX_OFFER_VERSION = 2_147_483_647;
 const MAX_OFFER_ID_LENGTH = 64;
+
+export function maximumQuantity(offer: Offer): number {
+  return Math.min(offer.availableQuantity, PLACE_ORDER_LIMITS.quantity.max);
+}
+
+export function hasPermittedQuantity(offer: Offer): boolean {
+  return (
+    Number.isSafeInteger(offer.minimumQuantity) &&
+    Number.isSafeInteger(offer.availableQuantity) &&
+    offer.minimumQuantity >= 1 &&
+    offer.minimumQuantity <= maximumQuantity(offer)
+  );
+}
 
 export function validOfferPrice(offer: Offer): boolean {
   const { unitPriceMinor: amountMinor, currency } = offer;

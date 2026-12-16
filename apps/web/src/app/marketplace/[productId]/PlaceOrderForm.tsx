@@ -35,7 +35,7 @@ import { setAsideOnOpen } from '@/lib/set-aside-link';
 import { ownText } from '@/lib/own-key';
 
 import { submitPlaceOrder } from './place-order-actions';
-import { validOfferPrice } from '../offer-snapshot';
+import { maximumQuantity, hasPermittedQuantity, validOfferPrice } from '../offer-snapshot';
 import {
   IDLE_PLACE_ORDER_FORM,
   withRetryNote,
@@ -272,19 +272,6 @@ function OrderForm({
       csrfToken={csrfToken}
       submissionId={currentSubmissionId}
     />
-  );
-}
-
-function maximumQuantity(offer: Offer): number {
-  return Math.min(offer.availableQuantity, PLACE_ORDER_LIMITS.quantity.max);
-}
-
-function hasPermittedQuantity(offer: Offer): boolean {
-  return (
-    Number.isSafeInteger(offer.minimumQuantity) &&
-    Number.isSafeInteger(offer.availableQuantity) &&
-    offer.minimumQuantity >= 1 &&
-    offer.minimumQuantity <= maximumQuantity(offer)
   );
 }
 

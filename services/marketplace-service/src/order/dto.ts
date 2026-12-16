@@ -9,6 +9,8 @@ import {
 } from '@rasta/contracts';
 import { RESPONSIBILITY_ATTRIBUTION } from '../events/events';
 
+export const MAX_ORDER_LINE_QUANTITY = 1_000_000;
+
 /**
  * Request and response shapes for orders.
  *
@@ -56,7 +58,7 @@ export const createOrderSchema = z
             offerId: z.string().trim().min(1).max(64),
             // `offer.version` is an INT column; a larger number names no version.
             offerVersion: z.number().int().min(1).max(2_147_483_647),
-            quantity: z.number().int().positive().max(1_000_000),
+            quantity: z.number().int().positive().max(MAX_ORDER_LINE_QUANTITY),
           })
           .strict(),
       )

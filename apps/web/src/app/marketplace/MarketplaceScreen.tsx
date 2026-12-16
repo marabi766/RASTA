@@ -11,11 +11,11 @@ import {
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import type { DemoMode } from '@/lib/demo-mode';
 import { productKindLabel } from '@/lib/labels';
-import { formatMoney } from '@/lib/format';
+import { formatMoney, toPersianDigits } from '@/lib/format';
 import type { Product, ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
 import { contextHref, type InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
-import { validOfferSnapshot } from './offer-snapshot';
+import { hasPermittedQuantity, validOfferSnapshot } from './offer-snapshot';
 
 /**
  * `/marketplace` — جست‌وجوی کالا و خدمت (docs/16 § ۱۶٫۶, role
@@ -27,8 +27,8 @@ import { validOfferSnapshot } from './offer-snapshot';
  * with — a page of products, an empty catalogue, a filter that matched
  * nothing, a refusal, an outage — is renderable in a test.
  *
- * The search includes each product's published offers in the requested
- * order. The starting price is the minimum across that same snapshot.
+ * The starting price and shortest lead time may come from different
+ * offers in the same published snapshot.
  */
 
 export interface MarketplaceScreenProps {
@@ -94,15 +94,36 @@ function Filters({ query }: { query: InContext<ProductSearchQuery> }) {
   );
 }
 
-function startingPrice({ id, offers }: Product): string {
-  if (!validOfferSnapshot(id, offers)) return '—';
+function OfferSummary({ product: { id, offers } }: { product: Product }) {
+  if (!offers.length || !validOfferSnapshot(id, offers)) {
+    return (
+      <td colSpan={2} className="p-3 text-content-muted">
+        —
+      </td>
+    );
+  }
 
   let minimum: bigint | undefined;
+  let shortest: number | undefined;
   for (const offer of offers) {
+    if (!hasPermittedQuantity(offer)) continue;
     const price = BigInt(offer.unitPriceMinor);
     if (minimum === undefined || price < minimum) minimum = price;
+    if (shortest === undefined || offer.leadTimeDays < shortest) shortest = offer.leadTimeDays;
   }
-  return minimum === undefined ? '—' : formatMoney(minimum);
+  if (minimum === undefined || shortest === undefined) {
+    return (
+      <td colSpan={2} className="p-3 text-content-muted">
+        ناموجود برای سفارش
+      </td>
+    );
+  }
+  return (
+    <>
+      <td className="p-3">{formatMoney(minimum)}</td>
+      <td className="p-3">{toPersianDigits(String(shortest))} روز</td>
+    </>
+  );
 }
 
 function comparisonHref(
@@ -133,6 +154,9 @@ function ProductRows({ page, query }: { page: ProductPage; query: InContext<Prod
               شروع قیمت
             </th>
             <th scope="col" className="p-3 text-start font-medium">
+              کوتاه‌ترین زمان تحویل
+            </th>
+            <th scope="col" className="p-3 text-start font-medium">
               تعداد پیشنهاد
             </th>
           </tr>
@@ -153,8 +177,10 @@ function ProductRows({ page, query }: { page: ProductPage; query: InContext<Prod
               </td>
               <td className="p-3 text-content-muted">{product.category}</td>
               <td className="p-3 text-content-muted">{productKindLabel(product.kind)}</td>
-              <td className="p-3">{startingPrice(product)}</td>
-              <td className="p-3 text-content-muted">{product.offers.length}</td>
+              <OfferSummary product={product} />
+              <td className="p-3 text-content-muted">
+                {toPersianDigits(String(product.offers.length))}
+              </td>
             </tr>
           ))}
         </tbody>

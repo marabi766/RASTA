@@ -46,7 +46,7 @@ const productSchema = z.object({
   category: z.string(),
   kind: z.string(),
   unit: z.string(),
-  // Offers follow the selected sort. The starting price is always their minimum.
+  // Includes unavailable comparisons. Only offers with a permitted quantity set the starting price.
   offers: z.array(offerSchema).prefault([]),
 });
 

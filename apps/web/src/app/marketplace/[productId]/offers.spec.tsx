@@ -88,6 +88,20 @@ describe('the product header', () => {
 });
 
 describe('the offers table', () => {
+  it('keeps prices and lead times with the reason each offer is unavailable', () => {
+    const items = [
+      { ...OFFER, availableQuantity: 0 },
+      { ...OFFER, id: 'OFR_2', minimumQuantity: 16 },
+      { ...OFFER, id: 'OFR_3', minimumQuantity: 1_000_001, availableQuantity: 1_000_001 },
+    ];
+    const { getByText } = render_(undefined, { kind: 'OK', data: { items } });
+    for (const reason of ['ناموجود', 'موجودی کمتر از حداقل سفارش', 'حداقل سفارش بیش از سقف مجاز']) {
+      const row = getByText(reason).closest('tr');
+      expect(row).toHaveTextContent(formatMoney(OFFER.unitPriceMinor));
+      expect(row).toHaveTextContent('۵ روز');
+    }
+  });
+
   it('lists a supplier’s price, quantity and lead time', () => {
     const { getByText } = render_();
     expect(getByText(formatMoney(OFFER.unitPriceMinor))).toBeInTheDocument();

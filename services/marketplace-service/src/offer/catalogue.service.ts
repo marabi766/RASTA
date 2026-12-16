@@ -7,6 +7,7 @@ import { MARKETPLACE_EVENTS } from '../events/events';
 import { assertNotAuditor, assertOfferOwner, hasPlatformScope } from '../access/access';
 import { SERVICE_NAME } from '../config/env';
 import { productSearchesTotal } from '../observability/metrics';
+import { MAX_ORDER_LINE_QUANTITY } from '../order/dto';
 import type {
   CreateOfferDto,
   CreateProductDto,
@@ -115,8 +116,8 @@ export class CatalogueService {
   /**
    * Catalogue search (ADR-042).
    *
-   * Rank matching products by their starting price (even for PRICE_DESC)
-   * or shortest delivery time. Only load offers for the selected page.
+   * Rank by the lowest unit price (even for PRICE_DESC) or shortest lead time
+   * among offers whose minimum fits available stock and a direct order line.
    */
   async searchProducts(query: SearchProductsQuery): Promise<{ items: ProductView[] }> {
     assertNotAuditor();
@@ -132,22 +133,39 @@ export class CatalogueService {
       () =>
         this.prisma.client.$transaction(
           async (tx) => {
+            const published = {
+              status: 'PUBLISHED',
+              product: {
+                status: 'ACTIVE',
+                ...(query.category ? { category: query.category } : {}),
+                ...(query.q
+                  ? { searchText: { contains: query.q, mode: 'insensitive' as const } }
+                  : {}),
+              },
+            } as const;
             const ranked = await tx.offer.groupBy({
               by: ['productId'],
               where: {
-                status: 'PUBLISHED',
-                product: {
-                  status: 'ACTIVE',
-                  ...(query.category ? { category: query.category } : {}),
-                  ...(query.q ? { searchText: { contains: query.q, mode: 'insensitive' } } : {}),
-                },
+                ...published,
+                minimumQuantity: { gte: 1, lte: MAX_ORDER_LINE_QUANTITY },
+                availableQuantity: { gte: tx.offer.fields.minimumQuantity },
               },
               orderBy: [{ _min: orderBy[0] }, { productId: 'asc' }],
               take: query.limit,
             });
-            if (!ranked.length) return [];
-
             const ids = ranked.map(({ productId }) => productId);
+            // A short page already contains every product with adequate stock
+            // in this snapshot. Only unavailable products remain outside it.
+            if (ids.length < query.limit) {
+              const remaining = await tx.offer.groupBy({
+                by: ['productId'],
+                where: { ...published, ...(ids.length ? { productId: { notIn: [...ids] } } : {}) },
+                orderBy: { productId: 'asc' },
+                take: query.limit - ids.length,
+              });
+              ids.push(...remaining.map(({ productId }) => productId));
+            }
+            if (!ids.length) return [];
             const products = await tx.product.findMany({
               where: { id: { in: ids }, status: 'ACTIVE' },
               include: { offers: { where: { status: 'PUBLISHED' }, orderBy } },
@@ -193,7 +211,7 @@ export class CatalogueService {
     return toProductView(row);
   }
 
-  /** Offers for one product, cheapest first unless asked otherwise. */
+  /** Available offers first, with the selected sort within each group. */
   async offersFor(productId: string, sort: SearchProductsQuery['sort']): Promise<OfferView[]> {
     assertNotAuditor();
 
@@ -204,7 +222,7 @@ export class CatalogueService {
       }),
     );
 
-    return rows.map(toOfferView);
+    return comparisonOffers(rows);
   }
 
   // =========================================================================
@@ -756,6 +774,20 @@ type OfferRow = {
   version: number;
 };
 
+function comparisonOffers(rows: readonly OfferRow[]): OfferView[] {
+  const available: OfferView[] = [];
+  const unavailable: OfferView[] = [];
+  for (const row of rows) {
+    const fits =
+      row.minimumQuantity >= 1 &&
+      row.minimumQuantity <= MAX_ORDER_LINE_QUANTITY &&
+      row.availableQuantity >= row.minimumQuantity;
+    const group = fits ? available : unavailable;
+    group.push(toOfferView(row));
+  }
+  return available.concat(unavailable);
+}
+
 export function toProductView(row: ProductRow, offers?: OfferRow[]): ProductView {
   return {
     id: row.id,
@@ -766,7 +798,7 @@ export function toProductView(row: ProductRow, offers?: OfferRow[]): ProductView
     kind: row.kind,
     unit: row.unit,
     status: row.status,
-    ...(offers ? { offers: offers.map(toOfferView) } : {}),
+    ...(offers ? { offers: comparisonOffers(offers) } : {}),
   };
 }
 

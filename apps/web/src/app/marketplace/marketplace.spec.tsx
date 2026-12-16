@@ -1,4 +1,5 @@
-import { render } from '@testing-library/react';
+import { globalFetchStub } from '@rasta/testing';
+import { render, screen } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { MarketplaceScreen } from './MarketplaceScreen';
@@ -68,15 +69,25 @@ describe('the marketplace search', () => {
       unitPriceMinor: '10000000000000000',
       leadTimeDays: 9,
     };
-    const originalFetch = globalThis.fetch;
+    const unavailable = [
+      { ...OFFER, id: 'OFR_4', availableQuantity: 0, leadTimeDays: 0 },
+      { ...OFFER, id: 'OFR_5', availableQuantity: 2, minimumQuantity: 3, leadTimeDays: 0 },
+      {
+        ...OFFER,
+        id: 'OFR_6',
+        availableQuantity: 1_000_001,
+        minimumQuantity: 1_000_001,
+        leadTimeDays: 0,
+      },
+    ];
+    const transport = globalFetchStub();
+    const send = jest.fn();
 
     beforeEach(() => {
-      globalThis.fetch = jest.fn();
+      send.mockClear();
+      transport.replace(send);
     });
-    afterEach(() => {
-      if (originalFetch === undefined) Reflect.deleteProperty(globalThis, 'fetch');
-      else globalThis.fetch = originalFetch;
-    });
+    afterEach(transport.restore);
 
     function expectPrice(offers: Offer[], price: string, sort?: ProductSearchQuery['sort']): void {
       const { getByRole } = render(
@@ -87,8 +98,25 @@ describe('the marketplace search', () => {
         />,
       );
       expect(getByRole('cell', { name: price })).toBeInTheDocument();
-      expect(globalThis.fetch).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
     }
+
+    it('takes price and delivery minima independently from offers that can meet the minimum', () => {
+      expectPrice(
+        [...unavailable, fastest, { ...cheapest, minimumQuantity: 15 }],
+        formatMoney(cheapest.unitPriceMinor),
+      );
+      expect(screen.getByRole('cell', { name: '۱ روز' })).toBeInTheDocument();
+    });
+
+    it('shows no price or delivery promise when every offer is unavailable', () => {
+      expectPrice(unavailable, 'ناموجود برای سفارش');
+      expect(screen.queryByText(/ریال|روز/)).not.toBeInTheDocument();
+    });
+
+    it('validates unavailable rows before calculating a price', () => {
+      expectPrice([cheapest, { ...unavailable[0], unitPriceMinor: '12.5' }], '—');
+    });
 
     it.each([
       { sort: 'PRICE_ASC', offers: [cheapest, fastest, highest] },
@@ -127,7 +155,7 @@ describe('the marketplace search', () => {
         expect(getByRole('link', { name: mixed.name }).closest('tr')).toHaveTextContent(
           formatMoney(cheapest.unitPriceMinor),
         );
-        expect(globalThis.fetch).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
       },
     );
 

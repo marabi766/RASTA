@@ -78,9 +78,10 @@ export class ProductController {
   @ApiOperation({
     summary: 'Search the catalogue',
     description:
-      'Before applying limit, rank products by the lowest published unit price ' +
-      '(PRICE_ASC by default or PRICE_DESC) or shortest published lead time (LEAD_TIME_ASC). ' +
-      'Ties use ascending product ID. Published offers follow the selected sort within each product.',
+      'Rank products before limiting by lowest unit price (PRICE_ASC by default or PRICE_DESC) ' +
+      'or shortest lead time (LEAD_TIME_ASC) among published offers whose minimum fits stock ' +
+      'and the direct order line limit. Unavailable products and offers come last. ' +
+      'Product ties use ascending ID. Offers follow the selected sort within each availability group.',
   })
   async search(@Query(zodPipe(searchProductsQuerySchema)) query: SearchProductsQuery) {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
@@ -103,7 +104,8 @@ export class ProductController {
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'SUPPLIER')
   @ApiOperation({
     summary: 'Offers for one product',
-    description: 'Published offers from every supplier, cheapest first by default.',
+    description:
+      'Published offers from every supplier, unavailable offers last. Each group defaults to cheapest first.',
   })
   async offers(
     @Param('id') productId: string,
