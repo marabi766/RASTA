@@ -45,7 +45,12 @@ const page = (overrides: Partial<ProductPage> = {}): ReadResult<ProductPage> => 
 describe('the marketplace search', () => {
   it('shows a row per product, linking to its compare page', () => {
     const { getByRole } = render(
-      <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        demoMode="REAL"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+      />,
     );
     expect(getByRole('link', { name: 'شیلنگ هیدرولیک صنعتی' })).toHaveAttribute(
       'href',
@@ -93,6 +98,7 @@ describe('the marketplace search', () => {
     function expectPrice(offers: Offer[], price: string, sort?: ProductSearchQuery['sort']): void {
       const { getByRole } = render(
         <MarketplaceScreen
+          buyerOrganizationId="ORG_BUYER"
           demoMode="REAL"
           result={page({ items: [{ ...PRODUCT, offers }] })}
           query={{ context: TEST_CONTEXT, sort }}
@@ -161,6 +167,7 @@ describe('the marketplace search', () => {
         const items = sort === 'PRICE_ASC' ? [mixed, other] : [other, mixed];
         const { getAllByRole, getByRole } = render(
           <MarketplaceScreen
+            buyerOrganizationId="ORG_BUYER"
             demoMode="REAL"
             result={page({ items })}
             query={{ context: TEST_CONTEXT, sort, q: 'قطعه', category: 'PARTS' }}
@@ -176,6 +183,53 @@ describe('the marketplace search', () => {
         expect(send).not.toHaveBeenCalled();
       },
     );
+
+    it('recomputes both minima for the acting buyer without dropping comparison rows', () => {
+      const offers = [cheapest, fastest];
+      const result = page({ items: [{ ...PRODUCT, offers }] });
+      const view = (buyerOrganizationId: string) => (
+        <MarketplaceScreen
+          buyerOrganizationId={buyerOrganizationId}
+          demoMode="REAL"
+          result={result}
+          query={{ context: TEST_CONTEXT }}
+        />
+      );
+      const { rerender, getByRole } = render(view(cheapest.supplierOrganizationId));
+      expect(getByRole('cell', { name: formatMoney(fastest.unitPriceMinor) })).toBeInTheDocument();
+      expect(getByRole('cell', { name: '۱ روز' })).toBeInTheDocument();
+      expect(getByRole('cell', { name: '۲' })).toBeInTheDocument();
+      rerender(view(fastest.supplierOrganizationId));
+      expect(getByRole('cell', { name: formatMoney(cheapest.unitPriceMinor) })).toBeInTheDocument();
+      expect(getByRole('cell', { name: '۵ روز' })).toBeInTheDocument();
+      expect(getByRole('cell', { name: '۲' })).toBeInTheDocument();
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { kind: 'SERVICE', buyer: 'ORG_BUYER' },
+      { kind: 'UNKNOWN', buyer: 'ORG_BUYER' },
+      { kind: 'GOOD', buyer: OFFER.supplierOrganizationId },
+      { kind: 'GOOD', buyer: null },
+    ])('keeps $kind comparable without quoting a direct order for $buyer', ({ kind, buyer }) => {
+      render(
+        <MarketplaceScreen
+          buyerOrganizationId={buyer}
+          demoMode="REAL"
+          result={page({ items: [{ ...PRODUCT, kind }] })}
+          query={{ context: TEST_CONTEXT }}
+        />,
+      );
+      expect(screen.getByRole('link', { name: PRODUCT.name })).toHaveAttribute(
+        'href',
+        '/marketplace/PRD_1',
+      );
+      expect(screen.getByRole('cell', { name: 'ناموجود برای سفارش' })).toBeInTheDocument();
+      expect(screen.getByRole('cell', { name: '۱' })).toBeInTheDocument();
+      expect(screen.queryByText(formatMoney(OFFER.unitPriceMinor))).not.toBeInTheDocument();
+      expect(screen.queryByText('۵ روز')).not.toBeInTheDocument();
+      expect(send).not.toHaveBeenCalled();
+    });
 
     it('distinguishes a zero price from a missing offer', () => {
       expectPrice([{ ...OFFER, unitPriceMinor: '0' }], formatMoney('0'));
@@ -193,7 +247,12 @@ describe('the marketplace search', () => {
 
   it('translates the kind without translating the data', () => {
     const { getByRole } = render(
-      <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        demoMode="REAL"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+      />,
     );
     const row = getByRole('row', { name: /شیلنگ هیدرولیک صنعتی/ });
     expect(row).toHaveTextContent('کالا');
@@ -203,12 +262,18 @@ describe('the marketplace search', () => {
     const empty = page({ items: [] });
 
     const unfiltered = render(
-      <MarketplaceScreen demoMode="REAL" result={empty} query={{ context: TEST_CONTEXT }} />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        demoMode="REAL"
+        result={empty}
+        query={{ context: TEST_CONTEXT }}
+      />,
     );
     expect(unfiltered.getByText('هنوز کالا یا خدمتی عرضه نشده')).toBeInTheDocument();
 
     const filtered = render(
       <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
         demoMode="REAL"
         result={empty}
         query={{ context: TEST_CONTEXT, q: 'nothing' }}
@@ -220,6 +285,7 @@ describe('the marketplace search', () => {
   it('renders a refusal as a refusal and an outage as an outage', () => {
     const forbidden = render(
       <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
         demoMode="REAL"
         result={{ kind: 'FORBIDDEN' }}
         query={{ context: TEST_CONTEXT }}
@@ -229,6 +295,7 @@ describe('the marketplace search', () => {
 
     const down = render(
       <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
         demoMode="REAL"
         result={{ kind: 'UNAVAILABLE', status: 503, correlationId: 'COR_9' }}
         query={{ context: TEST_CONTEXT }}
@@ -239,7 +306,12 @@ describe('the marketplace search', () => {
 
   it('searches through the URL, with no javascript', () => {
     const { getByRole } = render(
-      <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        demoMode="REAL"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+      />,
     );
     const form = getByRole('form', { name: 'جست‌وجوی کالا و خدمت' });
     expect(form).toHaveAttribute('method', 'get');
@@ -248,7 +320,12 @@ describe('the marketplace search', () => {
 
   it('has no accessibility violations', async () => {
     const { container } = render(
-      <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        demoMode="REAL"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+      />,
     );
     expect(await axe(container)).toHaveNoViolations();
   });
@@ -257,14 +334,24 @@ describe('the marketplace search', () => {
 describe('the marketplace search: «حالت نمایشی» (Q-14)', () => {
   it('is drawn when the provider is simulated', () => {
     const view = render(
-      <MarketplaceScreen result={page()} query={{ context: TEST_CONTEXT }} demoMode="SIMULATED" />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+        demoMode="SIMULATED"
+      />,
     );
     expect(view.getByText('حالت نمایشی')).toBeInTheDocument();
   });
 
   it('is absent when it is not', () => {
     const view = render(
-      <MarketplaceScreen result={page()} query={{ context: TEST_CONTEXT }} demoMode="REAL" />,
+      <MarketplaceScreen
+        buyerOrganizationId="ORG_BUYER"
+        result={page()}
+        query={{ context: TEST_CONTEXT }}
+        demoMode="REAL"
+      />,
     );
     expect(view.queryByText('حالت نمایشی')).toBeNull();
   });

@@ -28,10 +28,11 @@ import { hasPermittedQuantity, validOfferSnapshot } from './offer-snapshot';
  * nothing, a refusal, an outage — is renderable in a test.
  *
  * The starting price and shortest lead time may come from different
- * offers in the same published snapshot.
+ * offers the acting organization can order directly in the same published snapshot.
  */
 
 export interface MarketplaceScreenProps {
+  readonly buyerOrganizationId: string | null;
   readonly result: ReadResult<ProductPage>;
   readonly query: InContext<ProductSearchQuery>;
   /** What the provider says (`fetchDemoMode`, Q-14): «حالت نمایشی», nothing, or that it is unknown. */
@@ -94,7 +95,12 @@ function Filters({ query }: { query: InContext<ProductSearchQuery> }) {
   );
 }
 
-function OfferSummary({ product: { id, offers } }: { product: Product }) {
+type Buyer = Pick<MarketplaceScreenProps, 'buyerOrganizationId'>;
+
+function OfferSummary({
+  product: { id, kind, offers },
+  buyerOrganizationId,
+}: Buyer & { product: Product }) {
   if (!offers.length || !validOfferSnapshot(id, offers)) {
     return (
       <td colSpan={2} className="p-3 text-content-muted">
@@ -106,7 +112,13 @@ function OfferSummary({ product: { id, offers } }: { product: Product }) {
   let minimum: bigint | undefined;
   let shortest: number | undefined;
   for (const offer of offers) {
-    if (!hasPermittedQuantity(offer)) continue;
+    if (
+      kind !== 'GOOD' ||
+      !buyerOrganizationId ||
+      offer.supplierOrganizationId === buyerOrganizationId ||
+      !hasPermittedQuantity(offer)
+    )
+      continue;
     const price = BigInt(offer.unitPriceMinor);
     if (minimum === undefined || price < minimum) minimum = price;
     if (shortest === undefined || offer.leadTimeDays < shortest) shortest = offer.leadTimeDays;
@@ -134,7 +146,11 @@ function comparisonHref(
   return sort ? contextHref(context, path, { sort }) : path;
 }
 
-function ProductRows({ page, query }: { page: ProductPage; query: InContext<ProductSearchQuery> }) {
+function ProductRows({
+  page,
+  query,
+  buyerOrganizationId,
+}: Buyer & { page: ProductPage; query: InContext<ProductSearchQuery> }) {
   return (
     <TableScroll label="فهرست کالا و خدمت">
       <table className="w-full border-collapse text-sm">
@@ -177,7 +193,7 @@ function ProductRows({ page, query }: { page: ProductPage; query: InContext<Prod
               </td>
               <td className="p-3 text-content-muted">{product.category}</td>
               <td className="p-3 text-content-muted">{productKindLabel(product.kind)}</td>
-              <OfferSummary product={product} />
+              <OfferSummary product={product} buyerOrganizationId={buyerOrganizationId} />
               <td className="p-3 text-content-muted">
                 {toPersianDigits(String(product.offers.length))}
               </td>
@@ -189,7 +205,12 @@ function ProductRows({ page, query }: { page: ProductPage; query: InContext<Prod
   );
 }
 
-export function MarketplaceScreen({ result, query, demoMode }: MarketplaceScreenProps) {
+export function MarketplaceScreen({
+  result,
+  query,
+  demoMode,
+  buyerOrganizationId,
+}: MarketplaceScreenProps) {
   const filtered = Boolean(query.q || query.category);
 
   return (
@@ -243,7 +264,7 @@ export function MarketplaceScreen({ result, query, demoMode }: MarketplaceScreen
         ) : null}
 
         {result.kind === 'OK' && result.data.items.length > 0 ? (
-          <ProductRows page={result.data} query={query} />
+          <ProductRows page={result.data} query={query} buyerOrganizationId={buyerOrganizationId} />
         ) : null}
       </Section>
     </>
