@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { legacyParse } from '@rasta/contracts';
+import { MAX_AMOUNT_MINOR, amountMinorSchema, legacyParse } from '@rasta/contracts';
 
 import { firstIssuePerField } from '@/lib/form-issues';
 import { normalizePersianText, toPersianDigits } from '@/lib/format';
@@ -47,8 +47,8 @@ export type { ReadResult };
  *
  * ## Money
  *
- * Amounts stay decimal strings end to end (ADR-022): checked to be whole minor
- * units, never turned into a `number`, only formatted.
+ * Amounts stay decimal strings end to end (ADR-022). Only the consistency
+ * checks use bigint, after validating the service's decimal representation.
  *
  * ## Writing
  *
@@ -66,10 +66,14 @@ export type { ReadResult };
  * states and ids).
  */
 
-/** Whole minor units as a string — never parsed into a `number` here. */
-const minorUnits = z.string().regex(/^-?\d+$/, 'amount must be whole minor units');
+// Bound the input before amountMinorSchema converts digits to bigint.
+const minorUnits = z
+  .string()
+  .max(MAX_AMOUNT_MINOR.toString().length)
+  .regex(/^(0|[1-9]\d*)$/)
+  .pipe(amountMinorSchema);
 
-const transactionSchema = z.object({
+const transactionFields = z.object({
   id: z.string().min(1),
   /** The payer. */
   organizationId: z.string(),
@@ -79,7 +83,7 @@ const transactionSchema = z.object({
   status: z.string(),
   /** Whether HELD is proven (`presentTransactionStatus`). Absent from an older service: not proven. */
   heldProven: z.boolean().optional(),
-  grossAmountMinor: minorUnits,
+  grossAmountMinor: minorUnits.refine((value) => value !== '0'),
   commissionAmountMinor: minorUnits,
   netAmountMinor: minorUnits,
   currency: z.string(),
@@ -120,6 +124,18 @@ const transactionSchema = z.object({
   createdAt: utcInstant,
   settlement: z.object({ id: z.string().min(1), settledAt: utcInstant }).nullable(),
 });
+
+// Mirror economic-service's ck_transaction_amounts. Net is final only at settlement.
+const transactionSchema = transactionFields.refine(
+  ({ grossAmountMinor, commissionAmountMinor, netAmountMinor, status }) => {
+    const gross = BigInt(grossAmountMinor);
+    const commission = BigInt(commissionAmountMinor);
+    return (
+      commission <= gross && (status !== 'SETTLED' || BigInt(netAmountMinor) === gross - commission)
+    );
+  },
+  { when: ({ issues }) => issues.length === 0 },
+);
 
 export type Transaction = z.infer<typeof transactionSchema>;
 

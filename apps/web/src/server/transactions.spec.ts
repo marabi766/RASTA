@@ -12,7 +12,6 @@ import {
   fetchTransaction,
   issueDisputeCommand,
   parseDisputeCommand,
-  type Transaction,
 } from './transactions';
 import { tokenAuthority } from './realm-roles';
 import type { WebSession } from './session';
@@ -57,6 +56,9 @@ function problem(status: number, code: string, message: string, details?: unknow
   });
 }
 
+const MAX_MINOR = '9223372036854775807';
+const OVERFLOW = '9223372036854775808';
+
 /** What `toTransactionDetailView` sends, every field present. */
 const WIRE = {
   id: TXN,
@@ -64,9 +66,9 @@ const WIRE = {
   counterpartyOrganizationId: 'ORG-DEH-0002',
   transactionType: 'MAINTENANCE_SERVICE',
   status: 'HELD',
-  grossAmountMinor: '90071992547409931234',
+  grossAmountMinor: MAX_MINOR,
   commissionAmountMinor: '0',
-  netAmountMinor: '90071992547409931234',
+  netAmountMinor: MAX_MINOR,
   currency: 'IRR',
   occurredAt: '2026-10-01T08:00:00.000Z',
   sourceType: 'E2E',
@@ -120,13 +122,70 @@ describe('reading one transaction', () => {
     expect(result).toMatchObject({ kind: 'OK', data: { heldProven } });
   });
 
-  it('keeps money a decimal string, digit for digit, past 2^53', async () => {
-    const result = await read(WIRE);
-    expect(result.kind).toBe('OK');
-    const data = (result as { data: Transaction }).data;
-    expect(data.grossAmountMinor).toBe('90071992547409931234');
-    expect(typeof data.netAmountMinor).toBe('string');
+  it.each([
+    ['0', MAX_MINOR],
+    ['1', '9223372036854775806'],
+    [MAX_MINOR, '0'],
+  ])(
+    'preserves exact SETTLED amounts at BIGINT max with commission %s',
+    async (commissionAmountMinor, netAmountMinor) => {
+      const amounts = { grossAmountMinor: MAX_MINOR, commissionAmountMinor, netAmountMinor };
+      expect(await read({ ...WIRE, status: 'SETTLED', ...amounts })).toMatchObject({
+        kind: 'OK',
+        data: amounts,
+      });
+    },
+  );
+
+  it('allows a provisional zero net before settlement', async () => {
+    expect(await read({ ...WIRE, grossAmountMinor: '1', netAmountMinor: '0' })).toMatchObject({
+      kind: 'OK',
+      data: { status: 'HELD', netAmountMinor: '0' },
+    });
   });
+
+  it.each([
+    ['grossAmountMinor', '0'],
+    ['grossAmountMinor', '00'],
+    ['grossAmountMinor', '-1'],
+    ['commissionAmountMinor', '-1'],
+    ['netAmountMinor', '-1'],
+    ['grossAmountMinor', OVERFLOW],
+    ['commissionAmountMinor', OVERFLOW],
+    ['netAmountMinor', OVERFLOW],
+    ['commissionAmountMinor', '1.5'],
+    ['netAmountMinor', '9'.repeat(1000)],
+  ])('rejects invalid %s without disclosing the reply (case %#)', async (field, value) => {
+    expect(await read({ ...WIRE, [field]: value })).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('rejects commission one unit above gross even before settlement', async () => {
+    expect(
+      await read({
+        ...WIRE,
+        grossAmountMinor: '9223372036854775806',
+        commissionAmountMinor: MAX_MINOR,
+        netAmountMinor: '0',
+      }),
+    ).toMatchObject({ kind: 'MALFORMED' });
+  });
+
+  it.each(['9223372036854775805', MAX_MINOR, '1e3'])(
+    'rejects inconsistent or malformed SETTLED net %s',
+    async (netAmountMinor) => {
+      expect(
+        await read({
+          ...WIRE,
+          status: 'SETTLED',
+          commissionAmountMinor: '1',
+          netAmountMinor,
+        }),
+      ).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+    },
+  );
 
   it('drops what nothing renders — the creator, the legs and the commission', async () => {
     const result = await read(WIRE);
