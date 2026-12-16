@@ -4,7 +4,8 @@ import { ulid } from 'ulid';
 import { runUnscoped, zodPipe } from '@rasta/nest-common';
 import { bearer, apiTenant, startApi, type ApiHarness } from './api-helpers';
 import { cleanup, id, ITEST_REWARD_PROFILE } from './helpers';
-import { createRewardRuleSchema } from '../src/reward/dto';
+import { RewardService } from '../src/reward/reward.service';
+import { createRewardRuleSchema, type CreateRewardRuleDto } from '../src/reward/dto';
 import { hashRequestBody } from '../src/shared/idempotency';
 
 /**
@@ -315,8 +316,20 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
           validFrom: '2027-01-01T12:00:00.000Z',
           condition: oldCondition,
         };
-        const first = await createRule(body(marker), key).expect(201);
-        const stored = { ...first.body, condition: oldCondition };
+        // Commit the old terms and their unlinked creation audit together.
+        // Rewriting the response alone would describe a different rule.
+        const service = harness.app.get(RewardService);
+        const create = service.createRule.bind(service);
+        const legacy = jest
+          .spyOn(service, 'createRule')
+          .mockImplementationOnce((dto, answer) =>
+            create({ ...dto, condition: oldCondition } as CreateRewardRuleDto, answer),
+          );
+        const first = await createRule(body(marker), key)
+          .expect(201)
+          .finally(() => legacy.mockRestore());
+        const stored = first.body;
+        expect(stored.condition).toEqual(oldCondition);
         await runUnscoped('seed only this tenant retained deployment record', () =>
           harness.prisma.client.idempotencyKey.update({
             where: {
@@ -326,7 +339,7 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
                 key,
               },
             },
-            data: { requestHash: hashRequestBody(oldBody), responseBody: stored },
+            data: { requestHash: hashRequestBody(oldBody) },
           }),
         );
         const replay = await createRule(sent, key).expect(201);

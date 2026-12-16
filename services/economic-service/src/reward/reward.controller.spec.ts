@@ -14,6 +14,8 @@ import {
 } from '@rasta/nest-common';
 import request from 'supertest';
 import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
+import { Prisma, type IdempotencyKey } from '../generated/prisma';
+import { LedgerService } from '../ledger/ledger.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { IdempotentAnswer, IdempotencyStore } from '../shared/idempotency';
 import { ENV } from '../tokens';
@@ -31,7 +33,18 @@ import { RewardService } from './reward.service';
 const root = '/v1/rewards';
 const key = 'reward-profile-key';
 const rule = { triggerEvent: 'USAGE_RECORDED', points: 2 };
-const receipt = { id: 'retained-rule' };
+const participation = {
+  expectedCurrentVersion: 0,
+  windowDays: 7,
+  contributions: [{ triggerEvent: 'USAGE_RECORDED', weight: 1 }],
+};
+const recognition = {
+  expectedCurrentVersion: 0,
+  basis: 'REWARD_POINTS_CUMULATIVE',
+  levels: [{ name: 'یک', threshold: 1 }],
+  badges: [],
+};
+
 const profile = (...modules: string[]): string => JSON.stringify({ provinceId: 'test', modules });
 
 async function start(raw?: string, Service: typeof RewardService = RewardService) {
@@ -56,19 +69,62 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
       };
     },
   };
+  let reservation: IdempotencyKey | undefined;
+  const receipt = (): IdempotencyKey => {
+    if (!reservation) throw new Error('Missing test reservation');
+    return reservation;
+  };
+  function rules() {
+    const findUnique = jest.fn();
+    const create = jest.fn().mockImplementation(({ data }) => {
+      const row = { ...data, createdAt: new Date(), updatedAt: new Date() };
+      findUnique.mockResolvedValue(row);
+      return row;
+    });
+    return {
+      findMany: jest.fn().mockResolvedValue([]),
+      findFirst: jest.fn().mockResolvedValue(null),
+      findUnique,
+      create,
+    };
+  }
+  const rewardRule = rules();
   const snapshot = {
     $queryRaw: jest.fn().mockResolvedValue([{ now: new Date() }]),
-    participationRule: { findFirst: jest.fn().mockResolvedValue(null) },
-    recognitionRule: { findFirst: jest.fn().mockResolvedValue(null) },
+    participationRule: rules(),
+    recognitionRule: rules(),
+    rewardRule: { ...rewardRule, findFirst: rewardRule.findUnique },
+    rewardRuleStatusHistory: { create: jest.fn() },
+    outboxMessage: { findMany: jest.fn() },
+    idempotencyKey: {
+      findUnique: jest.fn(() => reservation ?? null),
+      findUniqueOrThrow: jest.fn(receipt),
+      create: jest.fn().mockImplementation(({ data }) => {
+        if (reservation)
+          throw new Prisma.PrismaClientKnownRequestError('duplicate', {
+            code: 'P2002',
+            clientVersion: 'test',
+          });
+        reservation = { ...data, createdAt: new Date() };
+        return reservation;
+      }),
+      updateMany: jest.fn().mockImplementation(({ data }) => {
+        Object.assign(receipt(), data);
+        return { count: 1 };
+      }),
+      deleteMany: jest.fn(),
+    },
   };
+  const enqueue = jest.fn().mockImplementation((_tx, input) => {
+    snapshot.outboxMessage.findMany.mockResolvedValue([
+      { aggregateId: input.aggregateId, payload: { ...input, tenantId: input.organizationId } },
+    ]);
+  });
   const db = {
+    ...snapshot,
     $transaction: (read: (tx: typeof snapshot) => Promise<unknown>) => read(snapshot),
-    rewardRule: { findMany: jest.fn().mockResolvedValue([]) },
-    participationRule: { findMany: jest.fn().mockResolvedValue([]) },
-    recognitionRule: { findMany: jest.fn().mockResolvedValue([]) },
     rewardBalance: { findUnique: jest.fn().mockResolvedValue(null) },
     reward: { findMany: jest.fn().mockResolvedValue([]) },
-    idempotencyKey: { findUnique: jest.fn() },
   };
   const storage = jest.fn(() => db);
   const module = await Test.createTestingModule({
@@ -79,10 +135,18 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
       RecognitionService,
       IdempotencyStore,
       AllExceptionsFilter,
-      { provide: ENV, useValue: { RASTA_PROVINCE_PROFILE: parseProcurementProfile(raw) } },
+      {
+        provide: ENV,
+        useValue: {
+          ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
+          RASTA_PROVINCE_PROFILE: parseProcurementProfile(raw),
+        },
+      },
+      { provide: LedgerService, useValue: { enqueue } },
       {
         provide: PrismaService,
         useValue: {
+          transaction: db.$transaction,
           get client() {
             return storage();
           },
@@ -100,14 +164,6 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
     .useMocker(() => ({}))
     .compile();
   const store = module.get(IdempotencyStore);
-  db.idempotencyKey.findUnique.mockResolvedValue({
-    expiresAt: new Date(Date.now() + 60_000),
-    actorHash: store.hash({ authType: 'USER', issuer: null, subject: 'admin' }),
-    requestHash: store.hash(legacyCreateRewardRuleSchema.parse(rule)),
-    state: 'COMPLETED',
-    responseBody: receipt,
-    responseStatus: 201,
-  });
   const replay = jest.spyOn(store, 'replayLegacy');
   const run = jest.spyOn(store, 'run');
   const app = module.createNestApplication({ logger: false });
@@ -119,7 +175,7 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
 
   const api = (actor: string) =>
     request.agent(app.getHttpServer()).set('Authorization', 'Bearer ' + actor);
-  return { app, api, storage, replay, run, db };
+  return { app, api, storage, replay, run, db, receipt, enqueue, store };
 }
 
 describe('reward module selection', () => {
@@ -251,17 +307,6 @@ describe('reward module selection', () => {
     harness = await start(profile('rewards'));
     const { api, app, storage, replay, run } = harness;
     const admin = api('admin').set('Idempotency-Key', key);
-    const participation = {
-      expectedCurrentVersion: 0,
-      windowDays: 7,
-      contributions: [{ triggerEvent: 'USAGE_RECORDED', weight: 1 }],
-    };
-    const recognition = {
-      expectedCurrentVersion: 0,
-      basis: 'REWARD_POINTS_CUMULATIVE',
-      levels: [{ name: 'یک', threshold: 1 }],
-      badges: [],
-    };
     const unavailable = 'تا زمان تأیید رویدادهای مجاز';
     for (const response of [
       await admin.post(root + '/rules').send(rule),
@@ -305,27 +350,134 @@ describe('reward module selection', () => {
     expect(run).not.toHaveBeenCalled();
   });
 
-  it('legacy engine control allows replay only under the scoped key, original actor and body', async () => {
-    harness = await start(profile('rewards'), LegacyRewardService);
-    const { api, db, run } = harness;
-    const post = (actor: string) =>
-      api(actor)
-        .post(root + '/rules')
-        .set('Idempotency-Key', key);
-    await post('admin').send(rule).expect(201, receipt);
-    expect(db.idempotencyKey.findUnique).toHaveBeenCalledWith({
-      where: {
-        organizationId_endpoint_key: {
-          organizationId: 'ORG_A',
-          endpoint: 'POST /v1/rewards/rules',
-          key,
+  const paid = {
+    ...rule,
+    creditPerPointMinor: '10',
+    organizationId: 'ORG-TARGET',
+    validFrom: '2027-01-01T12:00:00.000Z',
+  };
+  const condition = { field: 'hours', op: 'gte', value: '7.5' };
+  it.each([
+    [
+      '/recognition-rules',
+      { ...recognition, label: 'الف\r\nدوم' },
+      'recognitionRule',
+      { levels: [] },
+      false,
+    ],
+    [
+      '/participation-rules',
+      { ...participation, label: 'الف\r\nدوم' },
+      'participationRule',
+      { windowDays: 9 },
+      false,
+    ],
+    ['/rules', paid, 'rewardRule', { creditPerPointMinor: '999' }, false],
+    ['/rules', paid, 'rewardRule', { organizationId: 'ORG_B' }, true],
+    [
+      '/rules',
+      { ...rule, condition },
+      'rewardRule',
+      { condition: { ...condition, private: 'hidden' } },
+      false,
+    ],
+  ] as const)(
+    'checks the committed %s receipt (body %j, table %s, substitution %j, legacy %s)',
+    async (path, body, table, substitution, legacy) => {
+      harness = await start(profile('rewards'), LegacyRewardService);
+      const { api, db, receipt, enqueue, store } = harness;
+      const post = (actor = 'admin') =>
+        api(actor)
+          .post(root + path)
+          .set('Idempotency-Key', key);
+      const first = await post().send(body).expect(201);
+      const record = receipt();
+      const row = await db[table].findUnique();
+      if (legacy) {
+        record.requestHash = store.hash(legacyCreateRewardRuleSchema.parse(body));
+        record.claimToken = null;
+        const input = enqueue.mock.calls[0][1];
+        const event = {
+          aggregateId: input.aggregateId,
+          payload: {
+            tenantId: input.organizationId,
+            eventName: input.eventName,
+            aggregateId: input.aggregateId,
+            payload: input.payload,
+          },
+        };
+        db.outboxMessage.findMany.mockResolvedValue([event]);
+        db.outboxMessage.findMany.mockResolvedValueOnce([event, event]);
+        await post().send(body).expect(409);
+      }
+      await post().send(body).expect(201, first.body);
+      expect(db.idempotencyKey.findUnique).toHaveBeenCalledWith({
+        where: {
+          organizationId_endpoint_key: {
+            organizationId: 'ORG_A',
+            endpoint: 'POST ' + root + path,
+            key,
+          },
         },
-      },
-    });
-    await post('second').send(rule).expect(409);
-    await post('admin')
-      .send({ ...rule, points: 3 })
-      .expect(409);
-    expect(run).not.toHaveBeenCalled();
-  });
+      });
+      if (table !== 'rewardRule') {
+        await post()
+          .send({ ...body, label: 'الف\nدوم' })
+          .expect(201, first.body);
+        const changed = { ...row, label: 'different' };
+        db[table].findUnique.mockResolvedValueOnce(changed);
+        record.responseBody = { ...first.body, label: changed.label };
+        await post().send(body).expect(409);
+        record.responseBody = first.body;
+      } else {
+        if (!legacy) {
+          const token = record.claimToken;
+          record.claimToken = 'different';
+          await post().send(body).expect(409);
+          record.claimToken = token;
+        }
+        if ('validFrom' in body) {
+          await post()
+            .send({ ...body, validFrom: '2027-01-01T12:00Z', creditPerPointMinor: '0010' })
+            .expect(201, first.body);
+        }
+        db.rewardRule.findFirst.mockResolvedValue({
+          ...row,
+          label: 'later',
+          status: 'INACTIVE',
+          updatedBy: 'another',
+          updatedAt: new Date(),
+        });
+        db.outboxMessage.findMany.mockResolvedValueOnce([]);
+        if (!legacy) db.outboxMessage.findMany.mockResolvedValueOnce([]);
+        await post().send(body).expect(409);
+        await post()
+          .send({ ...body, points: 3 })
+          .expect(409);
+      }
+      record.responseBody = { ...first.body, private: 'hidden' };
+      await post().send(body).expect(201, first.body);
+      for (const change of [{ id: 'substituted' }, { createdBy: 'another' }, substitution]) {
+        record.responseBody = { ...first.body, ...change, private: 'hidden' };
+        const error = await post().send(body).expect(409);
+        expect(error.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+        expect(error.text).not.toContain('hidden');
+      }
+      record.responseBody = first.body;
+      await post('second').send(body).expect(409);
+      await post('driver').send(body).expect(403);
+      record.organizationId = 'ORG_B';
+      await post().send(body).expect(409);
+      record.organizationId = 'ORG_A';
+      db[table].findUnique.mockResolvedValueOnce({ ...row, createdBy: 'another' });
+      await post().send(body).expect(409);
+      db[table].findUnique.mockResolvedValueOnce(null);
+      await post().send(body).expect(409);
+      record.actorHash = null;
+      await post().send(body).expect(409);
+      expect(db[table].create).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    },
+  );
 });

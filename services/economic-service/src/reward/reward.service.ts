@@ -30,6 +30,7 @@ import { ENV } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import { Prisma } from '../generated/prisma';
 import { reportAfterCommit } from '../prisma/commit-reporting';
+import { rewardCreationCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
 import type { CreateRewardRuleDto, UpdateRewardRuleDto } from './dto';
 
@@ -598,7 +599,11 @@ export class RewardService {
    * response was lost replays this rule, and never creates a second one that
    * would pay for the same fact again (economic audit F1).
    */
-  async createRule(dto: CreateRewardRuleDto, answer: IdempotentAnswer<RewardRuleRow>) {
+  async createRule(
+    dto: CreateRewardRuleDto,
+    answer: IdempotentAnswer<RewardRuleRow>,
+    key?: string,
+  ) {
     this.assertAwardsAvailable();
     const actor = getContext().userId ?? SERVICE_NAME;
 
@@ -664,7 +669,24 @@ export class RewardService {
           },
         }),
       );
-      await this.recordRuleChange(tx, { rule: created, before: null, actor });
+      const reservation = key
+        ? await tx.idempotencyKey.findUniqueOrThrow({
+            where: {
+              organizationId_endpoint_key: {
+                organizationId: getOrganizationId(),
+                endpoint: RULE_ENDPOINT.reward,
+                key,
+              },
+            },
+            select: { organizationId: true, key: true, claimToken: true, actorHash: true },
+          })
+        : undefined;
+      await this.recordRuleChange(tx, {
+        rule: created,
+        before: null,
+        actor,
+        ...(reservation ? { causationId: rewardCreationCause(reservation) } : {}),
+      });
       await answer.respond(tx, created);
       return created;
     });
@@ -737,11 +759,17 @@ export class RewardService {
    */
   private async recordRuleChange(
     tx: ExtendedPrismaClient,
-    input: { rule: RewardRuleRow; before: RewardRuleRow | null; actor: string },
+    input: {
+      rule: RewardRuleRow;
+      before: RewardRuleRow | null;
+      actor: string;
+      causationId?: string;
+    },
   ): Promise<void> {
     await this.ledger.enqueue(tx, {
       eventName: ECONOMIC_EVENTS.REWARD_RULE_CHANGED,
       aggregateId: input.rule.id,
+      ...(input.causationId ? { causationId: input.causationId } : {}),
       organizationId: input.rule.organizationId ?? getOrganizationId(),
       payload: {
         ruleId: input.rule.id,

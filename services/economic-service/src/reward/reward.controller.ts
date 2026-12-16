@@ -11,6 +11,9 @@ import {
 } from '@nestjs/common';
 import { ApiForbiddenResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
+import { PrismaService } from '../prisma/prisma.service';
+import { RuleReplay, ruleReplay } from './rule-replay';
+import { RULE_ENDPOINT } from './rule-reservation';
 import { RewardService } from './reward.service';
 import { ParticipationService } from './participation.service';
 import { toParticipationRuleApiView, toParticipationView } from './participation-views';
@@ -80,7 +83,12 @@ export class RewardController {
     private readonly participation: ParticipationService,
     private readonly recognition: RecognitionService,
     private readonly idempotency: IdempotencyStore,
-  ) {}
+    prisma: PrismaService,
+  ) {
+    this.replays = new RuleReplay(prisma);
+  }
+
+  private readonly replays: RuleReplay;
 
   // A retained receipt is a read. Check the current profile before touching any key.
   private assertAccess(): void {
@@ -198,14 +206,12 @@ export class RewardController {
     const key = requireIdempotencyKey(idempotencyKey);
 
     return this.idempotency.run(
-      'POST /v1/rewards/recognition-rules',
+      RULE_ENDPOINT.recognition,
       key,
       dto,
       201,
       (answer) => this.recognition.createRule(dto, answer.map(toRecognitionRuleApiView)),
-      // As the participation rule: platform-wide, listed to every
-      // administrator, and the role checks have run as the caller now is.
-      { mayReplay: async () => undefined },
+      ruleReplay((stored) => this.replays.recognition(key, dto, stored)),
     );
   }
 
@@ -248,15 +254,12 @@ export class RewardController {
     const key = requireIdempotencyKey(idempotencyKey);
 
     return this.idempotency.run(
-      'POST /v1/rewards/participation-rules',
+      RULE_ENDPOINT.participation,
       key,
       dto,
       201,
       (answer) => this.participation.createRule(dto, answer.map(toParticipationRuleApiView)),
-      // Nothing to re-check: a version is platform-wide and listed to every
-      // administrator, and the role and oversight checks above have already
-      // run as the caller now is. The record answers only its own actor.
-      { mayReplay: async () => undefined },
+      ruleReplay((stored) => this.replays.participation(key, dto, stored)),
     );
   }
 
@@ -299,34 +302,34 @@ export class RewardController {
     this.rewards.assertAwardsAvailable();
     const key = requireIdempotencyKey(idempotencyKey);
 
+    const legacyBody = () =>
+      zodPipe(legacyCreateRewardRuleSchema).transform(
+        canonicalPipe(legacyCreateRewardRuleSchema).transform(raw, { type: 'body' }),
+        { type: 'body' },
+      );
+    const legacy = ruleReplay((stored) => this.replays.reward(key, legacyBody(), stored));
     const retained = await this.idempotency.replayLegacy(
-      'POST /v1/rewards/rules',
+      RULE_ENDPOINT.reward,
       key,
-      () =>
-        zodPipe(legacyCreateRewardRuleSchema).transform(
-          canonicalPipe(legacyCreateRewardRuleSchema).transform(raw, { type: 'body' }),
-          { type: 'body' },
-        ),
-      async () => undefined,
+      legacyBody,
+      legacy.mayReplay,
     );
-    if (retained) return retained.body;
+    if (retained) return legacy.stored();
     const dto = zodPipe(createRewardRuleSchema).transform(
       canonicalPipe(createRewardRuleSchema).transform(raw, { type: 'body' }),
       { type: 'body' },
     );
 
     return this.idempotency.run(
-      'POST /v1/rewards/rules',
+      RULE_ENDPOINT.reward,
       key,
       dto,
       201,
-      (answer) => this.rewards.createRule(dto, answer.map(toRewardRuleView)),
-      // Nothing to re-check before the stored rule is shown: the route is
-      // SYSTEM_ADMIN's alone, and the role and oversight checks above have run
-      // as the caller now is; a system administrator reaches every rule
-      // (PATCH /v1/rewards/rules/{id} reads by id alone). The record answers
-      // only the actor who made it (`IdempotencyStore`).
-      { mayReplay: async () => undefined, fingerprintVersion: REWARD_FINGERPRINT_VERSION },
+      (answer) => this.rewards.createRule(dto, answer.map(toRewardRuleView), key),
+      {
+        ...ruleReplay((stored) => this.replays.reward(key, dto, stored)),
+        fingerprintVersion: REWARD_FINGERPRINT_VERSION,
+      },
     );
   }
 
