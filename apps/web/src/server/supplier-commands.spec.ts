@@ -413,9 +413,71 @@ describe('what is sent to the gateway', () => {
 
   const suspend = CALLS.find((call) => call.name === 'suspend')!;
   const reinstate = CALLS.find((call) => call.name === 'reinstate')!;
+  const oldest = {
+    ...previous,
+    id: 'SSP_Z',
+    suspendedAt: '2026-10-19T08:00:00.000Z',
+    reinstatedAt: '2026-10-20T11:30:00.000+03:30',
+  };
+  it.each([
+    { call: suspend, receipt: suspended, target: opened },
+    { call: reinstate, receipt: active, target: lifted },
+  ])('$call.name accepts shuffled, touching episodes', async ({ call, receipt, target }) => {
+    const { impl, seen } = gateway(200, {
+      ...receipt,
+      suspensions: [target, oldest, { ...previous, reinstatedAt: target.suspendedAt }],
+    });
+    expect(await call.run(impl)).toEqual({
+      kind: 'CREATED',
+      data: OK,
+      correlationId: expect.any(String),
+    });
+    expect(seen).toHaveLength(1);
+  });
+
+  it('uses the service id order for a zero-duration episode at the same instant', async () => {
+    const instant = {
+      ...previous,
+      suspendedAt: opened.suspendedAt,
+      reinstatedAt: opened.suspendedAt,
+    };
+    const { impl } = gateway(200, { ...suspended, suspensions: [opened, instant] });
+    expect((await suspend.run(impl)).kind).toBe('CREATED');
+  });
+
+  it('accepts equal fractional boundaries in different zones and precisions', async () => {
+    const { impl } = gateway(200, {
+      ...active,
+      suspensions: [
+        { ...lifted, suspendedAt: '2026-10-22T08:00:00.00001Z' },
+        { ...previous, reinstatedAt: '2026-10-22T11:30:00.000010+03:30' },
+      ],
+    });
+    expect((await reinstate.run(impl)).kind).toBe('CREATED');
+  });
+
+  const overlapping = { ...oldest, reinstatedAt: '2026-10-20T11:30:00.001+03:30' };
   const intervening = { ...previous, id: 'SSP_X', suspendedAt: previous.reinstatedAt };
   const later = { ...lifted, id: 'SSP_C', suspendedAt: lifted.reinstatedAt };
   it.each<[string, typeof suspend, unknown]>([
+    [
+      'sub-millisecond overlap',
+      suspend,
+      {
+        ...suspended,
+        suspensions: [{ ...previous, reinstatedAt: '2026-10-22T08:00:00.000001Z' }, opened],
+      },
+    ],
+    [
+      'overlap before the baseline',
+      suspend,
+      { ...suspended, suspensions: [previous, opened, overlapping] },
+    ],
+    [
+      'overlap before the lifted episode',
+      reinstate,
+      { ...active, suspensions: [overlapping, lifted, previous] },
+    ],
     ['substituted supplier', suspend, { ...suspended, id: 'SUP_2' }],
     ['wrong status', suspend, { ...suspended, status: 'ACTIVE' }],
     ['id alone', suspend, OK],

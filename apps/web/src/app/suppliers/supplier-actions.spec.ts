@@ -258,21 +258,41 @@ afterEach(() => useUnresolvedStore(undefined));
 describe.each(CASES.filter(({ command }) => command === 'SUSPEND' || command === 'REINSTATE'))(
   '$command — ambiguous supplier detail',
   (testCase) => {
-    it('keeps the signed supplier on hold across fresh forms without a success redirect', async () => {
+    const suspending = testCase.command === 'SUSPEND';
+    const open = {
+      id: OPEN_EPISODE_ID,
+      suspendedAt: '2026-12-03T08:00:00.000Z',
+      reinstatedAt: null,
+      open: true,
+    };
+    const previous = {
+      id: LATEST_EPISODE_ID,
+      suspendedAt: '2026-12-01T08:00:00.000Z',
+      reinstatedAt: '2026-12-04T08:00:00.000Z',
+      open: false,
+    };
+    const lifted = { ...open, open: false, reinstatedAt: '2026-12-05T08:00:00.000Z' };
+    it.each([
+      {
+        label: 'inconsistent detail',
+        receipt: {
+          id: suspending ? OTHER_SUPPLIER_ID : SUPPLIER_ID,
+          status: 'ACTIVE',
+          suspensions: [open],
+        },
+      },
+      {
+        label: 'overlapping history',
+        receipt: {
+          id: SUPPLIER_ID,
+          status: suspending ? 'SUSPENDED' : 'ACTIVE',
+          suspensions: [suspending ? open : lifted, previous],
+        },
+      },
+    ])('$label keeps the supplier on hold across fresh forms', async ({ receipt }) => {
       const actual = jest.requireActual<typeof import('@/server/supplier-commands')>(
         '@/server/supplier-commands',
       );
-      const open = {
-        id: OPEN_EPISODE_ID,
-        suspendedAt: '2026-10-22T08:00:00.000Z',
-        reinstatedAt: null,
-        open: true,
-      };
-      const receipt = {
-        id: testCase.command === 'SUSPEND' ? OTHER_SUPPLIER_ID : SUPPLIER_ID,
-        status: 'ACTIVE',
-        suspensions: [open],
-      };
       const gateway = jest.fn(async () => Response.json(receipt));
       if (testCase.command === 'SUSPEND') {
         suspendSupplier.mockImplementationOnce((session, id, body) =>

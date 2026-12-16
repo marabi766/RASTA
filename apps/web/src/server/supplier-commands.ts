@@ -322,7 +322,7 @@ const receiptEpisode = z
     open: z.boolean(),
   })
   .refine(({ open, suspendedAt, reinstatedAt }) =>
-    reinstatedAt === null ? open : !open && Date.parse(reinstatedAt) >= Date.parse(suspendedAt),
+    reinstatedAt === null ? open : !open && compareInstants(reinstatedAt, suspendedAt) >= 0,
   );
 
 /**
@@ -344,14 +344,18 @@ function suspensionAnswer(
     })
     .refine(({ suspensions }) => {
       if (new Set(suspensions.map(({ id }) => id)).size !== suspensions.length) return false;
-      const latest = latestSuspensionIdOf(suspensions);
-      const open = suspensions.filter((episode) => episode.open);
-      if (expected.status === 'ACTIVE') {
-        return open.length === 0 && latest === expected.suspensionId;
+      const history = suspensions.toSorted(compareSuspensions);
+      // Only the final episode can be open. A new one may start at the instant of reinstatement.
+      for (let index = 1; index < history.length; index++) {
+        const end = history[index - 1]!.reinstatedAt;
+        if (end === null || compareInstants(end, history[index]!.suspendedAt) > 0) return false;
       }
-      if (open.length !== 1 || open[0]?.id !== latest) return false;
-      const prior = suspensions.filter((episode) => !episode.open);
-      return latestSuspensionIdOf(prior) === expected.latestSuspensionId;
+      const latest = history.at(-1);
+      if (!latest) return false;
+      if (expected.status === 'ACTIVE') {
+        return !latest.open && latest.id === expected.suspensionId;
+      }
+      return latest.open && (history.at(-2)?.id ?? null) === expected.latestSuspensionId;
     })
     .transform(({ id }) => ({ id }));
 }
@@ -467,6 +471,25 @@ interface EpisodeOnRecord {
   readonly open: boolean;
 }
 
+function compareInstants(a: string, b: string): number {
+  const delta = Date.parse(a) - Date.parse(b);
+  if (delta !== 0 || a === b) return delta;
+  // Date.parse normalizes offsets but truncates fractional seconds to milliseconds.
+  const left = /\.(\d+)/.exec(a)?.[1] ?? '';
+  const right = /\.(\d+)/.exec(b)?.[1] ?? '';
+  const precision = Math.max(left.length, right.length);
+  const x = left.padEnd(precision, '0');
+  const y = right.padEnd(precision, '0');
+  if (x === y) return 0;
+  return x > y ? 1 : -1;
+}
+
+function compareSuspensions(a: EpisodeOnRecord, b: EpisodeOnRecord): number {
+  const delta = compareInstants(a.suspendedAt, b.suspendedAt);
+  if (delta !== 0 || a.id === b.id) return delta;
+  return a.id > b.id ? 1 : -1;
+}
+
 /**
  * The newest episode on the record — what supplier-service compares a
  * suspension's `latestSuspensionId` with (newest `suspendedAt`, then the larger
@@ -475,9 +498,7 @@ interface EpisodeOnRecord {
 export function latestSuspensionIdOf(suspensions: readonly EpisodeOnRecord[]): string | null {
   let latest: EpisodeOnRecord | null = null;
   for (const episode of suspensions) {
-    const later =
-      latest === null ? 1 : Date.parse(episode.suspendedAt) - Date.parse(latest.suspendedAt);
-    if (later > 0 || (later === 0 && latest !== null && episode.id > latest.id)) latest = episode;
+    if (latest === null || compareSuspensions(episode, latest) > 0) latest = episode;
   }
   return latest?.id ?? null;
 }
