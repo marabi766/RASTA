@@ -1,6 +1,19 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Inject,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
+import type { InventoryEnv } from '../config/env';
+import { assertReturnShipmentsEnabled } from '../config/return-shipments';
+import { ENV } from '../tokens';
 import { commandKeyHash } from '../shared/command';
 import type { CursorPage } from '../shared/dto';
 import {
@@ -54,6 +67,7 @@ export class ReturnShipmentController {
   constructor(
     private readonly shipments: ReturnShipmentService,
     private readonly idempotency: IdempotencyStore,
+    @Inject(ENV) private readonly env: Pick<InventoryEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   @Get()
@@ -67,6 +81,7 @@ export class ReturnShipmentController {
   async list(
     @Query(zodPipe(listReturnShipmentsQuerySchema)) query: ListReturnShipmentsQuery,
   ): Promise<CursorPage<ReturnShipmentView>> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.shipments.list(query);
   }
 
@@ -76,6 +91,7 @@ export class ReturnShipmentController {
     description: RETURN_SHIPMENT_READ_NOTE,
   })
   async get(@Param('id') id: string): Promise<ReturnShipmentView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.shipments.get(id);
   }
 
@@ -89,6 +105,7 @@ export class ReturnShipmentController {
       RETURN_SHIPMENT_READ_NOTE,
   })
   async tracking(@Param('id') id: string): Promise<ReturnTrackingView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.shipments.tracking(id);
   }
 
@@ -123,6 +140,7 @@ export class ReturnShipmentController {
     @Body(zodPipe(createReturnShipmentSchema)) dto: CreateReturnShipmentDto,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ReturnShipmentView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const request = idempotentRequest(headers);
     const keyHash = commandKeyHash(CREATE_RETURN_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReturnShipmentView>(
@@ -157,6 +175,7 @@ export class ReturnShipmentController {
     @Body(zodPipe(receiveReturnShipmentSchema)) dto: ReceiveReturnShipmentDto,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ReturnShipmentView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const request = idempotentRequest(headers);
     const keyHash = commandKeyHash(RECEIVE_RETURN_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReturnShipmentView>(
@@ -192,6 +211,7 @@ export class ReturnShipmentController {
     @Body(zodPipe(inspectReturnShipmentSchema)) dto: InspectReturnShipmentDto,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ReturnShipmentView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const request = idempotentRequest(headers);
     const keyHash = commandKeyHash(INSPECT_RETURN_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReturnShipmentView>(
@@ -235,6 +255,7 @@ export class ReturnShipmentController {
     @Body(zodPipe(resolveReturnShipmentSchema)) dto: ResolveReturnShipmentDto,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ReturnShipmentView> {
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const request = idempotentRequest(headers);
     const keyHash = commandKeyHash(RESOLVE_RETURN_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ReturnShipmentView>(

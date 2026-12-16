@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
 import { InventoryAccess } from '../access/access';
+import { assertReturnShipmentsEnabled } from '../config/return-shipments';
 import type { InventoryEnv } from '../config/env';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
@@ -88,6 +89,7 @@ export class ReturnShipmentService {
     command: Command<ReturnShipmentView>,
   ): Promise<ReturnShipmentView> {
     const acting = this.access.assertOperator();
+    assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const correlationId = getContext().correlationId;
 
     if (dto.buyerOrganizationId === acting.organizationId) {

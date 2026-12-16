@@ -14,6 +14,15 @@ const base: NodeJS.ProcessEnv = {
 
 const load = (overrides: NodeJS.ProcessEnv = {}) => loadInventoryEnv({ ...base, ...overrides });
 
+it('retains explicit provincial selection and does not default to shipments', () => {
+  const profile = JSON.stringify({
+    provinceId: 'test',
+    modules: ['parts', 'inventory', 'return-shipments'],
+  });
+  expect(load().RASTA_PROVINCE_PROFILE).toBeUndefined();
+  expect(load({ RASTA_PROVINCE_PROFILE: profile }).RASTA_PROVINCE_PROFILE).toBe(profile);
+});
+
 describe('the replay fence budget (FU-171, PM decision D-133)', () => {
   it('defaults to a 30 s skew: B = 2 · 30 s + 7 s', () => {
     expect(load().INVENTORY_CLOCK_SKEW_SECONDS).toBe(30);
