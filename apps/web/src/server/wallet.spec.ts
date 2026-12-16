@@ -173,15 +173,26 @@ describe('escrow holds', () => {
     placedAt: WALLET.createdAt,
   };
 
+  it.each(['1', '9223372036854775807'])('preserves hold amount %s exactly', async (amountMinor) => {
+    const item = { ...hold, amountMinor };
+    const { impl } = answering({ items: [item] });
+    const result = await withFetch(impl, () => fetchHolds(SESSION, WALLET.id));
+    expect(result).toMatchObject({ kind: 'OK', data: { items: [item] } });
+  });
+
   it.each([
-    { walletId: 'WLT_00000000000000000000000002' },
-    { currency: 'USD' },
-    { amountMinor: '-1' },
-  ])('rejects the whole page when a later hold conflicts %j', async (changes) => {
+    ['another wallet', { walletId: 'WLT_00000000000000000000000002' }],
+    ['another currency', { currency: 'USD' }],
+    ['negative amount', { amountMinor: '-1' }],
+    ['zero', { amountMinor: '0' }],
+    ['leading zero', { amountMinor: '01' }],
+    ['overflow', { amountMinor: '9223372036854775808' }],
+    ['oversized input', { amountMinor: '9'.repeat(5_000) }],
+  ])('rejects the whole page when a later hold has %s', async (_case, changes) => {
     const other = { ...hold, id: 'HLD_00000000000000000000000002', ...changes };
     const { impl } = answering({ items: [hold, other] });
     const result = await withFetch(impl, () => fetchHolds(SESSION, WALLET.id));
-    expect(result.kind).toBe('MALFORMED');
+    expect(result).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
   });
 
   it('reads holds through the requested wallet’s endpoint', async () => {

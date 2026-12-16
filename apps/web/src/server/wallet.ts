@@ -35,7 +35,6 @@ import type { ReadResult } from './assets';
  */
 
 const walletIdSchema = seedIdSchema(ID_PREFIXES.wallet);
-const positiveMinorUnits = z.string().regex(/^[1-9]\d*$/);
 
 // Bound the input before converting it to bigint, including on malformed reads.
 const boundedMinor = z
@@ -43,6 +42,7 @@ const boundedMinor = z
   .max(MAX_AMOUNT_MINOR.toString().length)
   .regex(/^(0|[1-9]\d*)$/)
   .pipe(amountMinorSchema);
+const boundedPositiveMinor = boundedMinor.refine((value) => value !== '0');
 const boundedSignedMinor = z
   .string()
   .max(MIN_SIGNED_AMOUNT_MINOR.toString().length)
@@ -74,7 +74,7 @@ export type Wallet = z.infer<typeof walletSchema>;
 const holdSchema = z.object({
   id: z.string(),
   walletId: walletIdSchema,
-  amountMinor: positiveMinorUnits,
+  amountMinor: boundedPositiveMinor,
   currency: z.string(),
   status: z.string(),
   reference: z.string(),
@@ -274,7 +274,7 @@ export function fetchPaymentProvider(
 // 2xx must stay unresolved, even if the credit has already been posted.
 const topUpReceipt = z.object({
   paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
-  amountMinor: boundedMinor.pipe(positiveMinorUnits),
+  amountMinor: boundedPositiveMinor,
   currency: z.literal(IRR.code),
   provider: z.literal('mock'),
   simulated: z.literal(true),
