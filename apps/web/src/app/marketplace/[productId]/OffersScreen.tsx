@@ -203,7 +203,11 @@ function OrderSection({
   ordering,
   productId,
   demoMode,
+  product,
+  suppliers,
 }: {
+  product: Product;
+  suppliers: ReadonlyMap<string, SupplierSummary>;
   offers: OffersPage;
   ordering: NonNullable<OffersScreenProps['ordering']>;
   productId: string;
@@ -230,6 +234,16 @@ function OrderSection({
       ) : (
         <PlaceOrderForm
           offers={orderable}
+          product={{ name: product.name, sku: product.sku, unit: product.unit }}
+          supplierNames={Object.fromEntries(
+            orderable.flatMap((offer) => {
+              const name = offerSupplierStanding(
+                offer.supplierOrganizationId,
+                suppliers.get(offer.supplierOrganizationId),
+              ).name;
+              return name ? [[offer.supplierOrganizationId, name]] : [];
+            }),
+          )}
           offerStamps={Object.fromEntries(
             orderable.map((offer) => [offer.id, ordering.stampOffer(offer)]),
           )}
@@ -315,6 +329,8 @@ export function OffersScreen({
       {product.kind === 'OK' && offers.kind === 'OK' && ordering ? (
         <OrderSection
           offers={offers.data}
+          product={product.data}
+          suppliers={suppliers}
           ordering={ordering}
           productId={productId}
           demoMode={demoMode}

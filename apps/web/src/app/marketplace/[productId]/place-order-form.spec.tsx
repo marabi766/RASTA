@@ -1,4 +1,4 @@
-import { render } from '@testing-library/react';
+import { fireEvent, render, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { formatMoney } from '@/lib/format';
@@ -46,12 +46,26 @@ afterEach(() => {
   pending = false;
 });
 
-function renderForm(state: PlaceOrderFormState = { kind: 'IDLE' }, isPending = false) {
+function renderForm(
+  state: PlaceOrderFormState = { kind: 'IDLE' },
+  isPending = false,
+  firstOffer: Offer = OFFER,
+) {
   currentState = state;
   pending = isPending;
   return render(
     <PlaceOrderForm
-      offers={[OFFER, { ...OFFER, id: 'OFR_2', supplierOrganizationId: 'ORG-DEH-0003' }]}
+      offers={[
+        firstOffer,
+        {
+          ...OFFER,
+          id: 'OFR_2',
+          supplierOrganizationId: 'ORG-DEH-0003',
+          unitPriceMinor: '9007199254740993',
+        },
+      ]}
+      product={{ name: 'فیلتر', sku: 'SKU-1', unit: 'عدد' }}
+      supplierNames={{ 'ORG-DEH-0002': 'فروشنده یک', 'ORG-DEH-0003': 'فروشنده دو' }}
       offerStamps={Object.fromEntries(
         [OFFER, { ...OFFER, id: 'OFR_2', supplierOrganizationId: 'ORG-DEH-0003' }].map((o) => [
           o.id,
@@ -69,6 +83,61 @@ function renderForm(state: PlaceOrderFormState = { kind: 'IDLE' }, isPending = f
 }
 
 describe('PlaceOrderForm', () => {
+  it('updates the exact estimate and seller when the offer or quantity changes', () => {
+    const { getByRole, container } = renderForm();
+    const summary = within(getByRole('region', { name: 'خلاصهٔ سفارش' }));
+    const select = getByRole('combobox');
+    const quantity = getByRole('textbox');
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+    fireEvent.change(select, { target: { value: 'OFR_1' } });
+    fireEvent.change(quantity, { target: { value: '۳' } });
+    expect(summary.getByText(/فروشنده یک/)).toBeInTheDocument();
+    expect(summary.getByText(/فیلتر.*SKU-1.*عدد/)).toBeInTheDocument();
+    expect(summary.getByText(`جمع برآوردی: ${formatMoney('900000')}`)).toBeInTheDocument();
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
+    fireEvent.change(select, { target: { value: 'OFR_2' } });
+    expect(summary.getByText(/فروشنده دو/)).toBeInTheDocument();
+    expect(
+      summary.getByText(`جمع برآوردی: ${formatMoney('27021597764222979')}`),
+    ).toBeInTheDocument();
+    expect(container.querySelector('[name*="price" i]')).toBeNull();
+  });
+
+  it.each(['0', '1', '16', '1.5', '1000001', ''])(
+    'does not estimate or enable an invalid quantity %s',
+    (quantity) => {
+      const { getByRole, queryByText } = renderForm();
+      fireEvent.change(getByRole('combobox'), { target: { value: 'OFR_1' } });
+      fireEvent.change(getByRole('textbox'), { target: { value: quantity } });
+      expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+      expect(queryByText(/جمع برآوردی:/)).toBeNull();
+    },
+  );
+
+  it('withholds the estimate when the offer price is invalid', () => {
+    const { getByRole, getByText, queryByText } = renderForm({ kind: 'IDLE' }, false, {
+      ...OFFER,
+      unitPriceMinor: '1.5',
+    });
+    fireEvent.change(getByRole('combobox'), { target: { value: 'OFR_1' } });
+    fireEvent.change(getByRole('textbox'), { target: { value: '3' } });
+    expect(getByText(/قیمت یا اطلاعات پیشنهاد معتبر نیست/)).toBeInTheDocument();
+    expect(queryByText(/جمع برآوردی:/)).toBeNull();
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+  });
+
+  it('does not offer the refused missing offer again but allows another', () => {
+    const { getByRole, getByText } = renderForm({
+      kind: 'NOT_FOUND',
+      submissionId: SUBMISSION,
+      values: { offerId: 'OFR_1', quantity: '3', offerStamp: 'stamp-OFR_1' },
+    });
+    expect(getByText(/این پیشنهاد در دسترس نیست؛/)).toBeInTheDocument();
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+    fireEvent.change(getByRole('combobox'), { target: { value: 'OFR_2' } });
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
+  });
+
   it('carries the CSRF token and the submission id, and no price field', () => {
     const { container } = renderForm();
     expect(container.querySelector('[name="csrf"]')).toHaveValue(CSRF);

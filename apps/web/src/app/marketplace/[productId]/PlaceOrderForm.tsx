@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback } from 'react';
+import { useCallback, useState } from 'react';
 
 import { Alert, Button, Field, controlClassName } from '@/ui';
 import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
@@ -65,6 +65,8 @@ import { UnresolvedForm } from '@/app/UnresolvedQuarantine';
 
 export interface PlaceOrderFormProps {
   readonly offers: readonly Offer[];
+  readonly product?: { readonly name: string; readonly sku: string; readonly unit: string };
+  readonly supplierNames?: Readonly<Record<string, string>>;
   /** The signed stamp of each drawn offer's version, by offer id (`server/offer-stamp.ts`). */
   readonly offerStamps: Readonly<Record<string, string>>;
   readonly csrfToken: string;
@@ -142,6 +144,8 @@ function pendingFrom(form: FormData): Omit<UnresolvedOrder, 'savedAt'> | null {
 function OrderForm({
   offers,
   offerStamps,
+  product,
+  supplierNames,
   csrfToken,
   submissionId,
   newOrderHref,
@@ -229,9 +233,72 @@ function OrderForm({
   const currentSubmissionId = kept ? state.submissionId : submissionId;
 
   return (
+    <OrderEntry
+      key={`${state.kind}:${currentSubmissionId}`}
+      action={action}
+      pending={pending}
+      state={state}
+      values={values}
+      errors={errors}
+      offers={offers}
+      offerStamps={offerStamps}
+      product={product}
+      supplierNames={supplierNames}
+      csrfToken={csrfToken}
+      submissionId={currentSubmissionId}
+    />
+  );
+}
+
+function OrderEntry({
+  action,
+  pending,
+  state,
+  values,
+  errors,
+  offers,
+  offerStamps,
+  product,
+  supplierNames,
+  csrfToken,
+  submissionId,
+}: {
+  action: (form: FormData) => void;
+  pending: boolean;
+  state: PlaceOrderFormState;
+  values: PlaceOrderFormValues;
+  errors: Partial<Record<'offerId' | 'quantity' | 'offerStamp', string>>;
+  offers: readonly Offer[];
+  offerStamps: Readonly<Record<string, string>>;
+  product?: PlaceOrderFormProps['product'];
+  supplierNames?: PlaceOrderFormProps['supplierNames'];
+  csrfToken: string;
+  submissionId: string;
+}) {
+  const [offerId, setOfferId] = useState(values.offerId);
+  const [quantity, setQuantity] = useState(values.quantity);
+  const offer = offers.find((item) => item.id === offerId);
+  const count = canonicalQuantity(quantity);
+  const priceValid =
+    offer !== undefined && offer.currency === 'IRR' && /^[0-9]+$/.test(offer.unitPriceMinor);
+  const unavailable = !offer || (state.kind === 'NOT_FOUND' && state.values.offerId === offerId);
+  const stamp = offer ? ownText(offerStamps, offer.id) : undefined;
+  const valid =
+    !unavailable &&
+    priceValid &&
+    !!stamp &&
+    stamp.length <= PLACE_ORDER_LIMITS.offerStamp.max &&
+    count !== null &&
+    Number.isSafeInteger(offer.minimumQuantity) &&
+    Number.isSafeInteger(offer.availableQuantity) &&
+    Number(count) >= offer.minimumQuantity &&
+    Number(count) <= offer.availableQuantity;
+  const total = valid && offer && count ? BigInt(offer.unitPriceMinor) * BigInt(count) : null;
+
+  return (
     <form action={action} aria-labelledby="place-order-heading" className="flex flex-col gap-4">
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
-      <input type="hidden" name={SUBMISSION_FIELD} value={currentSubmissionId} />
+      <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
       {/* What the page drew, per offer: the action sends the chosen offer's version from it. */}
       {offers.map((offer) => (
         <input
@@ -257,11 +324,10 @@ function OrderForm({
       <Field label="پیشنهاد" required error={errors.offerId}>
         {(control) => (
           <select
-            // Keyed by its default: a select reads `defaultValue` only at mount (docs/16 § ۱۶٫۱).
-            key={values.offerId}
             {...control}
             name="offerId"
-            defaultValue={values.offerId}
+            value={offerId}
+            onChange={(event) => setOfferId(event.target.value)}
             className={controlClassName}
           >
             <option value="" disabled>
@@ -269,7 +335,7 @@ function OrderForm({
             </option>
             {offers.map((offer) => (
               <option key={offer.id} value={offer.id}>
-                {`${offer.supplierOrganizationId} — ${formatMoney(offer.unitPriceMinor)} — کمینه ${toPersianDigits(String(offer.minimumQuantity))} — موجودی ${toPersianDigits(String(offer.availableQuantity))}`}
+                {`${offer.supplierOrganizationId} — ${offer.currency === 'IRR' && /^[0-9]+$/.test(offer.unitPriceMinor) ? formatMoney(offer.unitPriceMinor) : 'قیمت نامعتبر'} — کمینه ${toPersianDigits(String(offer.minimumQuantity))} — موجودی ${toPersianDigits(String(offer.availableQuantity))}`}
               </option>
             ))}
           </select>
@@ -283,14 +349,67 @@ function OrderForm({
             name="quantity"
             inputMode="numeric"
             autoComplete="off"
-            defaultValue={values.quantity}
+            value={quantity}
+            onChange={(event) => setQuantity(event.target.value)}
             className={controlClassName}
           />
         )}
       </Field>
 
+      <section
+        aria-labelledby="order-summary-heading"
+        aria-live="polite"
+        className="rounded-md border border-border p-4 text-sm"
+      >
+        <h4 id="order-summary-heading" className="font-medium">
+          خلاصهٔ سفارش
+        </h4>
+        {product ? (
+          <p>
+            کالا: {product.name} — کد کالا: {product.sku} — واحد: {product.unit}
+          </p>
+        ) : null}
+        {offer ? (
+          <>
+            <p>
+              تأمین‌کننده:{' '}
+              {ownText(supplierNames ?? {}, offer.supplierOrganizationId) ??
+                'نام تأمین‌کننده در دسترس نیست'}{' '}
+              — شناسه: {offer.supplierOrganizationId}
+            </p>
+            <p>
+              قیمت واحد پیشنهاد:{' '}
+              {priceValid ? formatMoney(offer.unitPriceMinor) : 'نامعتبر یا در دسترس نیست'}
+            </p>
+            <p>
+              کمینه: {toPersianDigits(String(offer.minimumQuantity))} — موجودی اعلام‌شده:{' '}
+              {toPersianDigits(String(offer.availableQuantity))}
+            </p>
+          </>
+        ) : null}
+        {total !== null ? (
+          <>
+            <p>
+              تعداد: {toPersianDigits(count ?? '')} {product?.unit}
+            </p>
+            <p>جمع برآوردی: {formatMoney(total)}</p>
+            <p>موجودی و شرایط هنگام ثبت دوباره توسط سامانه بررسی می‌شود.</p>
+          </>
+        ) : (
+          <p>
+            {unavailable && offer
+              ? 'این پیشنهاد در دسترس نیست؛ پیشنهاد دیگری انتخاب کنید.'
+              : !offer
+                ? 'برای دیدن برآورد، پیشنهاد و تعداد را انتخاب کنید.'
+                : !priceValid || !stamp
+                  ? 'قیمت یا اطلاعات پیشنهاد معتبر نیست؛ صفحه را تازه کنید.'
+                  : 'تعداد صحیح و در محدودهٔ کمینه و موجودی وارد کنید.'}
+          </p>
+        )}
+      </section>
+
       <div>
-        <Button type="submit" disabled={pending}>
+        <Button type="submit" disabled={pending || !valid}>
           {pending ? 'در حال ثبت…' : 'ثبت سفارش'}
         </Button>
       </div>
