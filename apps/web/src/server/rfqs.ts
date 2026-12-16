@@ -242,7 +242,10 @@ const reviewSchema = z.discriminatedUnion('opened', [
 export type BuyerReview = z.infer<typeof reviewSchema>;
 
 // The service checks configured roles and fresh memberships on every request.
-export function canRequestReview(session: WebSession, rfq: RfqDetail): boolean {
+export function canRequestReview(
+  session: WebSession,
+  rfq: Pick<RfqDetail, 'organizationId'>,
+): boolean {
   const authority = sessionAuthority(session);
   return (
     authority !== null &&

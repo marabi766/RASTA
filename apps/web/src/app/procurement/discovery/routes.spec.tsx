@@ -11,8 +11,9 @@ import { submitAggregationCancel } from './aggregations/[id]/cancel-actions';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
+import { demandReplayWindowSeconds } from '@/server/demand-replay';
 import type * as serverEnv from '@/server/env';
-import { pageContext } from '@/server/page-context';
+import { pageContext, pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import * as unresolved from '@/server/unresolved-request';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
@@ -23,6 +24,7 @@ import AggregationPage from './aggregations/[id]/page';
 import Loading from './loading';
 import DiscoveryPage from './page';
 import RfqPage from './[id]/page';
+import { submitOpening } from './[id]/opening-actions';
 
 let mockDemandRoles: string | undefined;
 jest.mock('@/server/env', () => {
@@ -1568,5 +1570,228 @@ describe('buyer quotation review', () => {
     answer(openedRfq);
     await detail({ ...query(), ctx: pageContext(supplier) });
     expect(gateway).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('confidential buyer opening', () => {
+  const closed = { ...rfq, status: 'CLOSED', closedAt: rfq.quotationClosingAt, version: 2 };
+  const receipts = {
+    rfqId: rfq.id,
+    opened: false,
+    count: 1,
+    items: [{ receivedAt: rfq.issuedAt }],
+  };
+  const second = {
+    ...buyer,
+    subject: 'second',
+    csrfToken: 'second-token',
+    accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], { sub: 'second' }),
+  };
+  const proposal = {
+    rfqId: rfq.id,
+    version: closed.version,
+    proposedBy: 'private-proposer',
+    proposedAt: closed.closedAt,
+    salt: '62a11111-1234-4567-89ab-000000000000',
+    issuerHash: 'a'.repeat(64),
+    subjectHash: 'b'.repeat(64),
+    digest: `hmac-v1:key:${'c'.repeat(64)}:${'d'.repeat(64)}`,
+  };
+  const opened = { rfqId: rfq.id, status: 'EVALUATING', version: 3 };
+  async function forms(
+    actor = buyer,
+    closedAt = closed.closedAt,
+  ): Promise<{ propose: FormData; confirm: FormData }> {
+    session.mockResolvedValue(actor);
+    answer({ ...closed, closedAt, organizationId: actor.organizationId });
+    answer(receipts);
+    const html = await detail({ ctx: pageContext(actor), side: 'BUYER', review: '1' });
+    expect(html).not.toMatch(/sealed-marker|private-proposer|hmac-v1|قیمت واحد/);
+    const make = (label: string): FormData => {
+      const match = new RegExp(`<option value="([^"]+)">${label}`).exec(html);
+      if (!match?.[1]) throw new Error('Missing opening option');
+      const form = new FormData();
+      form.set(CSRF_FIELD, actor.csrfToken);
+      form.set(BASELINE_FIELD, match[1]);
+      return form;
+    };
+    return { propose: make('درخواست بازگشایی'), confirm: make('تأیید درخواست شخص دیگر') };
+  }
+
+  async function proposeCode(): Promise<string> {
+    const { propose } = await forms();
+    answer(proposal, 202);
+    const result = await submitOpening(null, propose);
+    if (result.kind !== 'PROPOSED') throw new Error('Missing proposal');
+    expect(JSON.stringify(result)).not.toMatch(/private-proposer|hmac-v1|issuerHash|proposedAt/);
+    return result.code;
+  }
+
+  function post(index: number, body: unknown, actor: WebSession = second): string {
+    const call = gateway.mock.calls[index];
+    if (!call) throw new Error('Missing opening request');
+    const [url, init] = call;
+    expect(String(url)).toBe('http://gateway.test:3000/v1/rfqs/RFQ-1/open-quotations');
+    expect(init).toMatchObject({ method: 'POST', cache: 'no-store', redirect: 'manual' });
+    const headers = new Headers(init.headers);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+    expect(headers.get('authorization')).toBe(`Bearer ${actor.accessToken}`);
+    expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
+    expect(JSON.parse(init.body)).toEqual(body);
+    const key = headers.get('idempotency-key');
+    if (!key) throw new Error('Missing key');
+    return key;
+  }
+
+  it('only offers opening after an authorized, consistent closed review', async () => {
+    const query = { ctx: pageContext(buyer), side: 'BUYER', review: '1' };
+    answer(closed);
+    expect(await detail({ ...query, review: undefined })).not.toContain('مرحله بازگشایی');
+    answer(rfq);
+    answer(receipts);
+    expect(await detail(query)).not.toContain('مرحله بازگشایی');
+    answer(closed);
+    answer({ code: 'FORBIDDEN', message: 'private-denial', correlationId: 'COR-1' }, 403);
+    expect(await detail(query)).not.toMatch(/مرحله بازگشایی|private-denial/);
+    answer(closed);
+    answer({ ...receipts, rfqId: 'RFQ-2' });
+    expect(await detail(query)).not.toContain('مرحله بازگشایی');
+  });
+
+  it('separates the two keys and holds a lost confirmation to the exact handoff', async () => {
+    const code = await proposeCode();
+    const first = post(2, { expectedVersion: 2 }, buyer);
+    const { confirm, propose } = await forms(second);
+    confirm.set('handoff', code);
+    gateway.mockRejectedValueOnce(new Error('lost reply'));
+    const unknown = await submitOpening(null, confirm);
+    expect(unknown.kind).toBe('UNCONFIRMED');
+    const key = post(5, { expectedVersion: 2, proposal });
+    expect(key).not.toBe(first);
+    expect(await submitOpening(unknown, propose)).toEqual(unknown);
+    confirm.set('handoff', code + 'x');
+    expect(await submitOpening(unknown, confirm)).toEqual(unknown);
+    expect(gateway).toHaveBeenCalledTimes(6);
+    confirm.set('handoff', code);
+    answer({ code: 'FORBIDDEN', message: 'private-denial', correlationId: 'COR-2' }, 403);
+    expect(await submitOpening(unknown, confirm)).toEqual(unknown);
+    expect(post(6, { expectedVersion: 2, proposal })).toBe(key);
+    answer(opened);
+    await expect(submitOpening(unknown, confirm)).rejects.toEqual(
+      new Error(pageHref(second, '/procurement/discovery/RFQ-1', { side: 'BUYER' })),
+    );
+    expect(post(7, { expectedVersion: 2, proposal })).toBe(key);
+  });
+
+  it('recovers the opaque proposal with the original session key after a lost reply', async () => {
+    const { propose } = await forms();
+    gateway.mockRejectedValueOnce(new Error('lost reply'));
+    const unknown = await submitOpening(null, propose);
+    expect(unknown.kind).toBe('UNCONFIRMED');
+    answer(proposal, 202);
+    expect((await submitOpening(unknown, propose)).kind).toBe('PROPOSED');
+    expect(post(3, { expectedVersion: 2 }, buyer)).toBe(post(2, { expectedVersion: 2 }, buyer));
+  });
+
+  it('stops at the replay deadline even after an unknown outcome', async () => {
+    const { propose } = await forms();
+    gateway.mockRejectedValueOnce(new Error('lost reply'));
+    const unknown = await submitOpening(null, propose);
+    expect(unknown.kind).toBe('UNCONFIRMED');
+    const later = Date.now() + demandReplayWindowSeconds() * 1000;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      expect(await submitOpening(null, propose)).toEqual({ kind: 'RELOAD' });
+      expect(await submitOpening(unknown, propose)).toEqual(unknown);
+      expect(gateway).toHaveBeenCalledTimes(3);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('rejects duplicate handoffs and altered signatures before sending a proposal', async () => {
+    const code = await proposeCode();
+    const { confirm } = await forms(second);
+    confirm.append('handoff', code);
+    confirm.append('handoff', code);
+    expect(await submitOpening(null, confirm)).toEqual({ kind: 'RELOAD' });
+    confirm.set('handoff', code);
+    confirm.set(BASELINE_FIELD, 'x' + String(confirm.get(BASELINE_FIELD)));
+    expect(await submitOpening(null, confirm)).toEqual({ kind: 'RELOAD' });
+    expect(gateway).toHaveBeenCalledTimes(5);
+  });
+
+  it('rejects the same actor across logins, different tenants and stale or changed codes', async () => {
+    const code = await proposeCode();
+    for (const [actor, time, input] of [
+      [{ ...buyer, csrfToken: 'fresh' }, closed.closedAt, code],
+      [{ ...member('ORG-C', 'PROCUREMENT_USER'), subject: 'second' }, closed.closedAt, code],
+      [second, '2026-12-20T08:01:00.000Z', code],
+      [second, closed.closedAt, 'x' + code],
+    ] as const) {
+      const { confirm } = await forms(actor, time);
+      confirm.set('handoff', input);
+      expect(await submitOpening(null, confirm)).toEqual({ kind: 'RELOAD' });
+    }
+    expect(gateway.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
+  });
+
+  it('refuses revoked or bidder roles, pin changes, invalid CSRF and intent confusion before POST', async () => {
+    const { propose, confirm } = await forms();
+    for (const actor of [
+      member('ORG-A', 'DRIVER'),
+      member('ORG-A', 'PROCUREMENT_USER', 'SUPPLIER'),
+      member('ORG-B', 'PROCUREMENT_USER'),
+      { ...buyer, subject: 'other' },
+      { ...buyer, csrfToken: 'rotated' },
+    ]) {
+      session.mockResolvedValue(actor);
+      expect(await submitOpening(null, propose)).toEqual({ kind: 'RELOAD' });
+    }
+    session.mockResolvedValue(buyer);
+    expect(await submitOpening(null, confirm)).toEqual({ kind: 'RELOAD' });
+    propose.set('handoff', 'private');
+    expect(await submitOpening(null, propose)).toEqual({ kind: 'RELOAD' });
+    propose.delete('handoff');
+    propose.append(CSRF_FIELD, buyer.csrfToken);
+    expect(await submitOpening(null, propose)).toEqual({ kind: 'RELOAD' });
+    expect(gateway).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [403, 'FORBIDDEN'],
+    [409, 'OPTIMISTIC_LOCK_FAILED'],
+  ] as const)(
+    'withholds a live refusal or stale snapshot (%s) from the browser',
+    async (status, code) => {
+      const handoff = await proposeCode();
+      const { confirm } = await forms(second);
+      confirm.set('handoff', handoff);
+      answer({ code, message: 'private-denial', correlationId: 'COR-3' }, status);
+      expect(await submitOpening(null, confirm)).toEqual({ kind: 'RELOAD' });
+      post(5, { expectedVersion: 2, proposal });
+    },
+  );
+
+  it.each([
+    { ...proposal, version: 1 },
+    { ...proposal, rfqId: 'RFQ-9' },
+    { ...proposal, proposedAt: rfq.issuedAt },
+    { ...proposal, price: 'private' },
+    opened,
+  ])('never releases a mismatched proposal %#', async (response) => {
+    const { propose } = await forms();
+    answer(response, 202);
+    const state = await submitOpening(null, propose);
+    expect(state.kind).toBe('UNCONFIRMED');
+    expect(JSON.stringify(state)).not.toMatch(/private|hmac-v1/);
+  });
+
+  it('does not announce success on an inconsistent confirmation', async () => {
+    const handoff = await proposeCode();
+    const { confirm } = await forms(second);
+    confirm.set('handoff', handoff);
+    answer({ ...opened, version: 2 });
+    expect((await submitOpening(null, confirm)).kind).toBe('UNCONFIRMED');
   });
 });

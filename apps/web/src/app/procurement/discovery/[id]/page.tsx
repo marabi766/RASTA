@@ -34,6 +34,9 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import { AggregationLink } from '../../ProcurementLinks';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
 import { RfqCancelForm } from './RfqCancelForm';
+import type { WebSession } from '@/server/session';
+import { mintOpening } from '@/server/rfq-opening';
+import { RfqOpeningForm } from './RfqOpeningForm';
 import { RfqCloseForm } from './RfqCloseForm';
 import { readQuotation, type QuotationSnapshot } from '@/server/rfq-quotation';
 import { QuotationForm } from './QuotationForm';
@@ -116,6 +119,7 @@ export default async function RfqPage(props: {
               >
                 {query.review === '1' ? (
                   <BuyerQuotations
+                    session={session}
                     rfq={result.data}
                     result={await fetchBuyerQuotations(session, result.data)}
                   />
@@ -254,9 +258,11 @@ function RfqDetails({
 }
 
 function BuyerQuotations({
+  session,
   rfq,
   result,
 }: {
+  session: WebSession;
   rfq: RfqDetail;
   result: Awaited<ReturnType<typeof fetchBuyerQuotations>>;
 }): React.JSX.Element {
@@ -270,9 +276,18 @@ function BuyerQuotations({
   if (result.kind !== 'OK')
     return <Alert tone="warning">دسترسی به پیشنهادهای این استعلام امکان‌پذیر نیست.</Alert>;
   const { data } = result;
-  if (!data.count) return <p>پیشنهاد فعالی ثبت نشده است.</p>;
+  const fields = !data.opened && mintOpening(session, rfq);
+  const opening = fields && <RfqOpeningForm key={fields.propose} {...fields} />;
+  if (!data.count)
+    return (
+      <>
+        <p>پیشنهاد فعالی ثبت نشده است.</p>
+        {opening}
+      </>
+    );
   return (
     <>
+      {opening}
       <p>تعداد پیشنهادهای فعال: {formatCount(data.count)}</p>
       <ol className="flex flex-col gap-3">
         {data.opened
