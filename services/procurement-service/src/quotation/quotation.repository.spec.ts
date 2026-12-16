@@ -5,6 +5,7 @@ import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import type { Quotation } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { MAX_CRITERIA } from '../rfq/dto';
 import { QuotationRepository } from './quotation.repository';
 import { QuotationService } from './quotation.service';
 
@@ -129,6 +130,32 @@ describe('immediate predecessor of a quotation receipt', () => {
       },
       select: { seq: true },
     });
+  });
+});
+
+describe('QuotationRepository issued criteria locks', () => {
+  it('locks the invited RFQ and reads only that buyer’s criteria in issue order', async () => {
+    const rfq = { id: revised.rfqId, organizationId: revised.organizationId };
+    const query = jest.fn().mockResolvedValueOnce([rfq]).mockResolvedValueOnce([]);
+    const tx = { $queryRaw: query } as unknown as ExtendedPrismaClient;
+    const repository = new QuotationRepository();
+    const locked = await repository.lockInvitedRfq(tx, revised.supplierOrganizationId, rfq.id);
+    expect(locked).toBe(rfq);
+    await repository.lockCriteria(tx, locked!);
+    const [invitation, ...scope] = query.mock.calls[0];
+    const invitedSql = (invitation as TemplateStringsArray).join('?');
+    expect(invitedSql).toContain('r.criteria_count AS "criteriaCount"');
+    expect(invitedSql).toContain('r.criteria_digest AS "criteriaDigest"');
+    expect(invitedSql).toContain('i.organization_id = r.organization_id AND i.rfq_id = r.id');
+    expect(invitedSql).toContain('r.id = ? AND i.supplier_organization_id = ?');
+    expect(invitedSql).toContain('FOR SHARE OF r');
+    expect(scope).toEqual([rfq.id, revised.supplierOrganizationId]);
+    const [parts, ...params] = query.mock.calls[1];
+    const sql = (parts as TemplateStringsArray).join('?').replace(/\s+/g, ' ');
+    expect(sql).toContain(
+      'FROM rfq_criterion WHERE organization_id = ? AND rfq_id = ? ORDER BY position ASC LIMIT ? FOR SHARE',
+    );
+    expect(params).toEqual([rfq.organizationId, rfq.id, MAX_CRITERIA + 1]);
   });
 });
 

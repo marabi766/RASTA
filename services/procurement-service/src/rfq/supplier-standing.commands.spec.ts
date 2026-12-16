@@ -3,6 +3,7 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import { QuotationService } from '../quotation/quotation.service';
+import { criteriaDigest } from './dto';
 import { RfqService } from './rfq.service';
 import type { StandingOfOrganization } from './supplier-standing.client';
 
@@ -68,13 +69,6 @@ function fixture(
     status: 'READY',
     demandIdsSha256: 'digest',
   };
-  const rfq = {
-    id: 'RFQ_1',
-    status: 'PUBLISHED',
-    totalQuantity: 1,
-    issuedAt: new Date(at),
-    quotationClosingAt: new Date(closing),
-  };
   const criteria = [
     {
       code: 'PRICE',
@@ -84,7 +78,26 @@ function fixture(
       maxScore: 100,
     },
   ];
-  const rfqs = { invitedRecord: jest.fn(async () => ({ rfq, criteria })), insertRfq: jest.fn() };
+  const rfq = {
+    id: 'RFQ_1',
+    organizationId: buyer,
+    criteriaCount: criteria.length,
+    criteriaDigest: criteriaDigest(criteria),
+    status: 'PUBLISHED',
+    totalQuantity: 1,
+    issuedAt: new Date(at),
+    quotationClosingAt: new Date(closing),
+  };
+  const rows = criteria.map((criterion, index) => ({
+    ...criterion,
+    organizationId: buyer,
+    rfqId: rfq.id,
+    position: index + 1,
+  }));
+  const rfqs = {
+    invitedRecord: jest.fn(async () => ({ rfq, criteria: rows })),
+    insertRfq: jest.fn(),
+  };
   const memberships = {
     read: async () => ({
       asOf: new Date(Date.parse(at) - membershipAgeMs).toISOString(),
@@ -105,6 +118,7 @@ function fixture(
     },
   };
   const quotations = {
+    lockCriteria: async () => rows,
     lockInvitedRfq: async () => rfq,
     lockOwnQuotation: async () => {
       wait();

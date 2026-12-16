@@ -1,6 +1,9 @@
+import { criterionRows, issuedCriteria } from '../../test/issued-criteria';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { generateSealingKeyPair, SealingScheme } from '@rasta/sealing';
 import { receiptLink } from '../../test/receipt-link';
+import { criteriaDigest } from '../rfq/dto';
+import { toCriterionView } from '../rfq/views';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import type { QuotationReceipt } from '../generated/prisma';
@@ -29,6 +32,7 @@ type Command = 'submit' | 'revise' | 'withdraw';
 function fixture(command: Command, offset: number, revision = 2) {
   const now = at(offset);
   const rfq = {
+    ...issuedCriteria,
     id: 'RFQ_1',
     organizationId: 'ORG_BUYER',
     status: 'PUBLISHED',
@@ -38,6 +42,8 @@ function fixture(command: Command, offset: number, revision = 2) {
     keyId: 'RFK_1',
     publicKeyPem,
   };
+  const seen = { rfq: { ...rfq, issuedAt: at(-5) }, criteria: criterionRows(rfq) };
+  const locked = criterionRows(rfq);
   const own = {
     id: 'QOT_1',
     organizationId: rfq.organizationId,
@@ -60,6 +66,7 @@ function fixture(command: Command, offset: number, revision = 2) {
     transaction: (work: (db: typeof tx) => Promise<unknown>) => work(tx),
   };
   const repository = Object.assign(new QuotationRepository(), {
+    lockCriteria: jest.fn(async () => locked),
     lockInvitedRfq: async () => rfq,
     lockOwnQuotation: async () => (command === 'submit' ? null : own),
     nextReceiptSlot: jest.fn().mockResolvedValue({ seq: 1, previousReceipt: null }),
@@ -67,12 +74,7 @@ function fixture(command: Command, offset: number, revision = 2) {
     findOwn: jest.fn().mockResolvedValue({ ...own, receivedAt: now }),
   });
   const receiptOf = jest.spyOn(repository, 'receiptOf').mockResolvedValue('a'.repeat(64));
-  const rfqs = {
-    invitedRecord: async () => ({
-      rfq: { ...rfq, issuedAt: at(-5) },
-      criteria: [{ code: 'PRICE' }],
-    }),
-  };
+  const rfqs = { invitedRecord: async () => seen };
   const standing = {
     fetchStanding: async () => ({
       organizationId: supplier,
@@ -124,7 +126,10 @@ function fixture(command: Command, offset: number, revision = 2) {
                 ...(command === 'revise' ? { expectedRevision: revision } : {}),
                 content: {
                   unitPriceMinor: '1',
-                  answers: [{ criterionCode: 'PRICE', answer: 'yes' }],
+                  answers: ['PRICE', 'ISO'].map((criterionCode) => ({
+                    criterionCode,
+                    answer: 'yes',
+                  })),
                 },
               },
               fence,
@@ -152,6 +157,8 @@ function fixture(command: Command, offset: number, revision = 2) {
   };
   return {
     run,
+    seen,
+    locked,
     expectRefusal,
     expectNoEffects,
     tx,
@@ -163,6 +170,112 @@ function fixture(command: Command, offset: number, revision = 2) {
     receiptOf,
   };
 }
+
+describe.each(['submit', 'revise'] as const)('issued criteria before %s', (command) => {
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  describe.each(['preflight', 'locked'] as const)('%s', (stage) => {
+    type Rows = ReturnType<typeof criterionRows>;
+    const changes: [string, (rows: Rows) => void][] = [
+      [
+        'label',
+        (rows) => {
+          rows[0]!.label = 'تغییر';
+        },
+      ],
+      [
+        'weights',
+        (rows) => {
+          rows[0]!.weightBp--;
+          rows[1]!.weightBp++;
+        },
+      ],
+      [
+        'order',
+        (rows) => {
+          rows.reverse().forEach((row, index) => {
+            row.position = index + 1;
+          });
+        },
+      ],
+      ['missing criterion', (rows) => rows.pop()],
+      [
+        'empty list',
+        (rows) => {
+          rows.length = 0;
+        },
+      ],
+      [
+        'position gap',
+        (rows) => {
+          rows[1]!.position++;
+        },
+      ],
+      [
+        'other buyer',
+        (rows) => {
+          rows[0]!.organizationId = 'ORG_OTHER';
+        },
+      ],
+      [
+        'other RFQ',
+        (rows) => {
+          rows[0]!.rfqId = 'RFQ_OTHER';
+        },
+      ],
+      [
+        'scoring method',
+        (rows) => {
+          rows[1]!.scoringMethod = 'MANUAL_SCORE';
+        },
+      ],
+      [
+        'maximum score',
+        (rows) => {
+          rows[0]!.maxScore++;
+        },
+      ],
+    ];
+    it.each(changes)('rejects %s before sealing or committing', async (_name, change) => {
+      const f = fixture(command, 4);
+      const seal = jest.spyOn(SealingScheme.prototype, 'seal');
+      change(stage === 'preflight' ? f.seen.criteria : f.locked);
+      await expect(f.run()).rejects.toMatchObject({
+        status: 500,
+        message: 'RFQ criteria are inconsistent',
+      });
+      expect(f.fence.hold).toHaveBeenCalledTimes(stage === 'locked' ? 1 : 0);
+      expect(f.repository.lockCriteria).toHaveBeenCalledTimes(stage === 'locked' ? 1 : 0);
+      expect(seal).not.toHaveBeenCalled();
+      f.expectNoEffects();
+    });
+  });
+  it('rejects a locked count inconsistent with the issued rows', async () => {
+    const f = fixture(command, 4);
+    const seal = jest.spyOn(SealingScheme.prototype, 'seal');
+    f.rfq.criteriaCount++;
+    await expect(f.run()).rejects.toMatchObject({
+      status: 500,
+      message: 'RFQ criteria are inconsistent',
+    });
+    expect(seal).not.toHaveBeenCalled();
+    f.expectNoEffects();
+  });
+  it('rejects replacement of both criteria and digest during the lock wait', async () => {
+    const f = fixture(command, 4);
+    const seal = jest.spyOn(SealingScheme.prototype, 'seal');
+    f.locked[0]!.label = 'تغییر';
+    f.rfq.criteriaDigest = criteriaDigest(f.locked.map(toCriterionView));
+    await expect(f.run()).rejects.toMatchObject({
+      status: 500,
+      message: 'RFQ criteria are inconsistent',
+    });
+    expect(seal).not.toHaveBeenCalled();
+    f.expectNoEffects();
+  });
+});
 
 describe('receipt evidence before revising a locked quotation', () => {
   afterEach(() => {
@@ -279,6 +392,7 @@ describe.each(['submit', 'revise', 'withdraw'] as const)('quotation %s', (comman
       expect.objectContaining({ occurredAt: at(offset) }),
     );
     expect(f.fence.complete).toHaveBeenCalledTimes(1);
+    expect(f.repository.lockCriteria).toHaveBeenCalledTimes(command === 'withdraw' ? 0 : 1);
   });
 
   it('fails closed if the database guard refuses the write', async () => {

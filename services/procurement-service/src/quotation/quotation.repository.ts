@@ -1,7 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { runUnscoped } from '@rasta/nest-common';
 import type { SealedEnvelope } from '@rasta/sealing';
-import type { IdempotencyKey, Quotation, QuotationReceipt } from '../generated/prisma';
+import type {
+  IdempotencyKey,
+  Quotation,
+  QuotationReceipt,
+  RfqCriterion,
+} from '../generated/prisma';
+import { MAX_CRITERIA } from '../rfq/dto';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { matchesReceipt, type ReceiptEvidence } from './sealing';
 import { withdrawalEndpoint } from './withdrawal-evidence';
@@ -17,6 +23,8 @@ export interface LockedRfqForQuotation {
   issuedAt: Date;
   quotationClosingAt: Date;
   totalQuantity: number;
+  criteriaCount: number;
+  criteriaDigest: string;
   keyId: string;
   publicKeyPem: string;
 }
@@ -111,12 +119,24 @@ export class QuotationRepository {
     const rows = await tx.$queryRaw<LockedRfqForQuotation[]>`
       SELECT r.id, r.organization_id AS "organizationId", r.status,
              r.issued_at AS "issuedAt", r.quotation_closing_at AS "quotationClosingAt", r.total_quantity AS "totalQuantity",
+             r.criteria_count AS "criteriaCount", r.criteria_digest AS "criteriaDigest",
              r.key_id AS "keyId", r.public_key_pem AS "publicKeyPem"
         FROM rfq r
         JOIN rfq_invitation i ON i.organization_id = r.organization_id AND i.rfq_id = r.id
        WHERE r.id = ${rfqId} AND i.supplier_organization_id = ${supplierOrganizationId}
          FOR SHARE OF r`;
     return rows[0] ?? null;
+  }
+
+  /** Keep the buyer’s issued rows stable through sealing. Read one extra to detect overflow. */
+  lockCriteria(tx: ExtendedPrismaClient, rfq: LockedRfqForQuotation): Promise<RfqCriterion[]> {
+    return tx.$queryRaw<RfqCriterion[]>`
+      SELECT organization_id AS "organizationId", rfq_id AS "rfqId", position, code, label,
+             weight_bp AS "weightBp", scoring_method AS "scoringMethod", max_score AS "maxScore"
+        FROM rfq_criterion
+       WHERE organization_id = ${rfq.organizationId} AND rfq_id = ${rfq.id}
+       ORDER BY position ASC LIMIT ${MAX_CRITERIA + 1}
+         FOR SHARE`;
   }
 
   /** The supplier's own quotation on the RFQ, `FOR UPDATE`, or null. */

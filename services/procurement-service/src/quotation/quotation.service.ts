@@ -14,6 +14,7 @@ import { ENV, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from '../tokens';
 import { QUOTATION_RECEIPT_CHAIN_LIMIT, SERVICE_NAME, type ProcurementEnv } from '../config/env';
 import { rfqCommandsTotal } from '../observability/metrics';
 import type { RfqKeyProvider } from '../rfq/key-provider';
+import { matchesIssuedCriteria } from '../rfq/views';
 import { RfqRepository, type RfqRecord } from '../rfq/rfq.repository';
 import {
   assertFreshStanding,
@@ -253,7 +254,7 @@ export class QuotationService {
     assertSealable(seen, dto.content);
     const revising = dto.expectedRevision !== undefined;
     const view = await withStandingAudit(revising ? 'revise' : 'submit', rfqId, () =>
-      this.putAuthorized(rfqId, dto, fence, supplier, actor),
+      this.putAuthorized(rfqId, dto, fence, supplier, actor, seen.rfq),
     );
     rfqCommandsTotal.inc({
       service: SERVICE_NAME,
@@ -268,9 +269,15 @@ export class QuotationService {
     fence: ClaimFence<QuotationReceiptView>,
     supplier: Acting,
     actor: string,
+    issued: Pick<LockedRfqForQuotation, 'organizationId' | 'criteriaDigest'>,
   ): Promise<QuotationReceiptView> {
     const eligibleAsOf = await this.assertEligible(rfqId, supplier.organizationId);
-    return this.inWindow(rfqId, supplier, fence, async (tx, rfq, at, own) => {
+    const seal = {
+      organizationId: issued.organizationId,
+      criteriaDigest: issued.criteriaDigest,
+      content: dto.content,
+    };
+    return this.inWindow(rfqId, supplier, fence, seal, async (tx, rfq, at, own) => {
       assertFreshStanding(eligibleAsOf, at, this.env);
       let quotationId: string;
       let revision: number;
@@ -353,7 +360,7 @@ export class QuotationService {
     const actor = currentActor({ requirePlatformUserId: true }).userId;
     await this.findInvited(supplier, rfqId);
 
-    const view = await this.inWindow(rfqId, supplier, fence, async (tx, rfq, at, own) => {
+    const view = await this.inWindow(rfqId, supplier, fence, null, async (tx, rfq, at, own) => {
       const current = this.assertCurrent(own, rfq, dto.expectedRevision, at);
       if ((await this.repository.withdraw(tx, current, { actor, at })) !== 1) {
         throw RastaError.optimisticLockFailed('Quotation', current.id);
@@ -450,7 +457,7 @@ export class QuotationService {
 
   /**
    * One transaction: the claim held, the RFQ share-locked through the invitation, the clock read
-   * after both RFQ and quotation locks and the half-open deadline judged on it, then `work`. A write the database
+   * after all required locks and the half-open deadline judged on it, then `work`. A write the database
    * refuses on its own clock after that is the same 422; a second quotation that raced past
    * `lockOwnQuotation` is the 409 the first one's existence is.
    */
@@ -458,6 +465,7 @@ export class QuotationService {
     rfqId: string,
     supplier: Acting,
     fence: ClaimFence<QuotationReceiptView>,
+    seal: { organizationId: string; criteriaDigest: string; content: QuotationContent } | null,
     work: (
       tx: ExtendedPrismaClient,
       rfq: LockedRfqForQuotation,
@@ -472,6 +480,17 @@ export class QuotationService {
         if (!rfq) throw RastaError.notFound('Rfq', rfqId);
         if (rfq.status !== 'PUBLISHED') throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
         const own = await this.repository.lockOwnQuotation(tx, rfq, supplier.organizationId);
+        if (seal) {
+          if (
+            rfq.id !== rfqId ||
+            rfq.organizationId !== seal.organizationId ||
+            rfq.criteriaDigest !== seal.criteriaDigest
+          ) {
+            throw RastaError.internal('RFQ criteria are inconsistent');
+          }
+          const criteria = await this.repository.lockCriteria(tx, rfq);
+          assertSealable({ rfq, criteria }, seal.content);
+        }
         const at = await this.clock.now(tx);
         if (!(rfq.issuedAt <= at && at < rfq.quotationClosingAt)) {
           throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
@@ -621,12 +640,24 @@ export class QuotationService {
 }
 
 /**
- * The content against what the RFQ was issued with — frozen, so judged once, before anything is
- * sealed: every answer names one of its criteria and each criterion is answered (Q-120), and the
+ * Check the issued criteria before fetching standing and again under lock before sealing.
+ * For valid criteria, every answer names one of its criteria and each criterion is answered (Q-120), and the
  * amount the quotation states — `unitPriceMinor × totalQuantity`, exact in bigint — fits the
  * platform's `bigint` (ADR-070 § 4, § 8). The refusals name a closed code, never a value.
  */
-export function assertSealable(record: RfqRecord, content: QuotationContent): void {
+export function assertSealable(
+  record: {
+    rfq: Pick<
+      LockedRfqForQuotation,
+      'id' | 'organizationId' | 'criteriaCount' | 'criteriaDigest' | 'totalQuantity'
+    >;
+    criteria: RfqRecord['criteria'];
+  },
+  content: QuotationContent,
+): void {
+  if (!matchesIssuedCriteria(record.rfq, record.criteria)) {
+    throw RastaError.internal('RFQ criteria are inconsistent');
+  }
   const codes = new Set(record.criteria.map((criterion) => criterion.code));
   const answered = new Set(content.answers.map((answer) => answer.criterionCode));
   if ([...answered].some((code) => !codes.has(code))) {

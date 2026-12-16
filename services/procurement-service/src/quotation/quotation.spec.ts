@@ -1,7 +1,7 @@
+import { criterionRows, issuedCriteria } from '../../test/issued-criteria';
 import { MAX_CONTENT_BYTES, generateSealingKeyPair, privateKeyFromDer } from '@rasta/sealing';
 import { expectNotDisclosed } from '@rasta/testing';
 import { RastaError, runWithContext, createSystemContext, zodPipe } from '@rasta/nest-common';
-import type { RfqRecord } from '../rfq/rfq.repository';
 import {
   CRITERION_CODES,
   largestQuotationBody,
@@ -18,11 +18,15 @@ import {
 import { assertSealable } from './quotation.service';
 import { QUOTATION_SEALING, QUOTATION_SEALING_LABELS } from './sealing';
 
-const record = (totalQuantity: number, codes = ['PRICE', 'ISO']): RfqRecord =>
-  ({
-    rfq: { id: 'RFQ_01JABCDEFGHJKMNPQRSTVWXYZ2', totalQuantity },
-    criteria: codes.map((code) => ({ code })),
-  }) as unknown as RfqRecord;
+const record = (totalQuantity: number): Parameters<typeof assertSealable>[0] => {
+  const rfq = {
+    id: 'RFQ_01JABCDEFGHJKMNPQRSTVWXYZ2',
+    organizationId: 'ORG_BUYER',
+    totalQuantity,
+    ...issuedCriteria,
+  };
+  return { rfq, criteria: criterionRows(rfq) };
+};
 
 const content = (unitPriceMinor: string, codes = ['PRICE', 'ISO']) => ({
   unitPriceMinor,
@@ -39,7 +43,7 @@ const inContext = <T>(fn: () => T): T =>
   );
 
 /** The closed code a refusal names, or 'ACCEPTED'. */
-const verdict = (rfq: RfqRecord, value: ReturnType<typeof content>): string =>
+const verdict = (rfq: ReturnType<typeof record>, value: ReturnType<typeof content>): string =>
   inContext(() => {
     try {
       assertSealable(rfq, value);

@@ -5,12 +5,12 @@ import { SealingError, type SealedEnvelope } from '@rasta/sealing';
 import { MAX_INVITEES_LIMIT } from '../config/env';
 import type { Quotation, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
-import { criteriaDigest, MAX_CRITERIA } from '../rfq/dto';
+import { MAX_CRITERIA } from '../rfq/dto';
 import type { RfqKeyProvider } from '../rfq/key-provider';
 import { openingFact, openingFactScope, openingFactSelect } from '../rfq/opening-evidence';
 import type { RfqChain } from '../rfq/rfq-evidence.client';
 import { deadlinePassed } from '../rfq/rfq.state-machine';
-import { toCriterionView } from '../rfq/views';
+import { matchesIssuedCriteria } from '../rfq/views';
 import { confirmsWithdrawal, withdrawalScope } from './withdrawal-evidence';
 import { QUOTATION_SEALING } from './sealing';
 
@@ -131,21 +131,8 @@ async function verifiedCriteriaDigest(db: ExtendedPrismaClient, rfq: Rfq): Promi
     orderBy: { position: 'asc' },
     take: MAX_CRITERIA + 1,
   });
-  if (
-    criteria.length === 0 ||
-    criteria.length > MAX_CRITERIA ||
-    criteria.length !== rfq.criteriaCount ||
-    criteria.some(
-      (row, index) =>
-        row.organizationId !== rfq.organizationId ||
-        row.rfqId !== rfq.id ||
-        row.position !== index + 1,
-    )
-  )
-    integrityFailure();
-  const digest = criteriaDigest(criteria.map(toCriterionView));
-  if (digest !== rfq.criteriaDigest) integrityFailure();
-  return digest;
+  if (!matchesIssuedCriteria(rfq, criteria)) integrityFailure();
+  return rfq.criteriaDigest;
 }
 
 /** Bind even withdrawn quotations and the wrapped key to the proposal without releasing either. */

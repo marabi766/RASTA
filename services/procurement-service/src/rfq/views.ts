@@ -1,7 +1,7 @@
 import { RastaError } from '@rasta/nest-common';
 import type { RfqCriterion, RfqInvitation } from '../generated/prisma';
 import type { RfqStateName } from './rfq.state-machine';
-import { criteriaDigest, type Criterion, type RfqView } from './dto';
+import { criteriaDigest, MAX_CRITERIA, type Criterion, type RfqView } from './dto';
 import type { RfqRecord } from './rfq.repository';
 
 /** Which side reads an RFQ: what the view shows follows from it (ADR-070 § 10). */
@@ -15,6 +15,25 @@ export function toCriterionView(row: RfqCriterion): Criterion {
     scoringMethod: row.scoringMethod as Criterion['scoringMethod'],
     maxScore: row.maxScore,
   };
+}
+
+/** Authenticate the complete list in issue order, including the scope omitted from the digest. */
+export function matchesIssuedCriteria(
+  rfq: Pick<RfqRecord['rfq'], 'id' | 'organizationId' | 'criteriaCount' | 'criteriaDigest'>,
+  criteria: RfqRecord['criteria'],
+): boolean {
+  return (
+    criteria.length > 0 &&
+    criteria.length <= MAX_CRITERIA &&
+    criteria.length === rfq.criteriaCount &&
+    criteria.every(
+      (row, index) =>
+        row.organizationId === rfq.organizationId &&
+        row.rfqId === rfq.id &&
+        row.position === index + 1,
+    ) &&
+    criteriaDigest(criteria.map(toCriterionView)) === rfq.criteriaDigest
+  );
 }
 
 /**
