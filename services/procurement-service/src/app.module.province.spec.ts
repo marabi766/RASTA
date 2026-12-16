@@ -987,7 +987,10 @@ it.each(deployments)(
 );
 
 // These HTTP contracts require the real implementation. Never substitute the routing probe.
-const reviewedProfiles = provincialRfq.reviewedRfqRegistration() ? describe : describe.skip;
+const reviewedProfiles =
+  process.env.REQUIRE_REVIEWED_RFQ === '1' || provincialRfq.reviewedRfqRegistration()
+    ? describe
+    : describe.skip;
 reviewedProfiles.each(enabledProfiles)('buyer list with $modules', ({ modules }) => {
   it.each(['bidder conflict', 'buyer revocation'])(
     'refuses a new %s with the same token',

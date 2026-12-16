@@ -164,6 +164,15 @@
 سازندهٔ این کارخواه `InternalTokenService` است. آزمون مسیریابی به‌تنهایی مجوز فعال‌سازی
 نیست. آزمون‌های تعارض منافع و لغو عضویت باید با سرویس واقعی خریدار اجرا شوند.
 
+برای بررسی انتشار در پوشهٔ `services/procurement-service` فرمان زیر را اجرا کنید.
+گزینهٔ `REQUIRE_REVIEWED_RFQ` فقط در آزمون خوانده می‌شود و هر هشت آزمون دسترسی
+به فهرست و جزئیات را حتی در صورت نبود ثبت کامل اجرا می‌کند. در این حالت نبود ثبت
+باعث شکست آزمون‌ها می‌شود و فعال‌سازی استعلام مجاز نیست.
+
+```sh
+REQUIRE_REVIEWED_RFQ=1 timeout --kill-after=20s 12m pnpm exec jest --runInBand --runTestsByPath src/app.module.province.spec.ts
+```
+
 برای بررسی محدودهٔ سفارش خرید، `procurement-service` می‌تواند با توکن داخلی
 `SERVICE` از `GET /v1/organizations/:id` استفاده کند. پاسخ برای سازمان درج‌شده
 در توکن امضاشده و زیرمجموعه‌های آن فقط شامل `id` و `hierarchyVersion` همان
