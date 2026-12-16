@@ -256,13 +256,14 @@ function OrderForm({
 
   return (
     <OrderEntry
-      key={`${state.kind}:${currentSubmissionId}`}
+      key={`${state.kind}:${currentSubmissionId}:${values.offerId}`}
       action={action}
       pending={pending}
       state={state}
       values={values}
       errors={errors}
       missing={missing}
+      newOrderHref={newOrderHref}
       offers={offers}
       offerStamps={offerStamps}
       product={product}
@@ -280,6 +281,7 @@ function OrderEntry({
   values,
   errors,
   missing,
+  newOrderHref,
   offers,
   offerStamps,
   product,
@@ -293,6 +295,7 @@ function OrderEntry({
   values: PlaceOrderFormValues;
   errors: Partial<Record<'offerId' | 'quantity' | 'offerStamp', string>>;
   missing: ReadonlySet<string>;
+  newOrderHref: string;
   offers: readonly Offer[];
   offerStamps: Readonly<Record<string, string>>;
   product?: PlaceOrderFormProps['product'];
@@ -302,13 +305,18 @@ function OrderEntry({
 }) {
   const [offerId, setOfferId] = useState(values.offerId);
   const [quantity, setQuantity] = useState(values.quantity);
+  const [mismatched, setMismatched] = useState(false);
   const offer = offers.find((item) => item.id === offerId);
   const count = canonicalQuantity(quantity);
   const priceValid =
     offer !== undefined && offer.currency === 'IRR' && /^[0-9]+$/.test(offer.unitPriceMinor);
   const unavailable = !offer || missing.has(offerId);
+  // Stock can change without a new price version. A refusal without a field
+  // gives us no verified replacement limits (and can also mean a used key).
+  const needsRefresh = mismatched || (state.kind === 'INVALID' && state.message !== null);
   const stamp = offer ? ownText(offerStamps, offer.id) : undefined;
   const ready =
+    !needsRefresh &&
     !unavailable &&
     priceValid &&
     !!stamp &&
@@ -322,7 +330,31 @@ function OrderEntry({
   const valid = total !== null && total > 0n && total <= MAX_AMOUNT_MINOR;
 
   return (
-    <form action={action} aria-labelledby="place-order-heading" className="flex flex-col gap-4">
+    <form
+      action={action}
+      onReset={() => setOfferId(values.offerId)}
+      onSubmit={(event) => {
+        // A missing or malformed count can only reach local field validation.
+        if (pending || needsRefresh || unavailable || (count !== null && !valid)) {
+          event.preventDefault();
+          return;
+        }
+        // A browser can restore controls without firing change. Never dispatch
+        // a different line or stamp from the one behind the visible estimate.
+        const form = new FormData(event.currentTarget);
+        if (
+          form.get(SUBMISSION_FIELD) !== submissionId ||
+          form.get('offerId') !== offerId ||
+          form.get('quantity') !== quantity ||
+          form.get(offerStampField(offerId)) !== stamp
+        ) {
+          event.preventDefault();
+          setMismatched(true);
+        }
+      }}
+      aria-labelledby="place-order-heading"
+      className="flex flex-col gap-4"
+    >
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
       {/* What the page drew, per offer: the action sends the chosen offer's version from it. */}
@@ -346,13 +378,30 @@ function OrderEntry({
       </p>
 
       <FormBanner state={state} />
+      {mismatched ? (
+        <Alert tone="warning">اطلاعات فرم با خلاصهٔ سفارش یکسان نیست. درخواست ارسال نشد.</Alert>
+      ) : null}
+      {needsRefresh || state.kind === 'NOT_FOUND' ? (
+        <div className="flex flex-wrap gap-4 text-sm">
+          {needsRefresh ? (
+            <Link href="/orders" className="underline">
+              فهرست سفارش‌ها
+            </Link>
+          ) : null}
+          <a href={newOrderHref} className="underline">
+            دیدن دوبارهٔ پیشنهادها
+          </a>
+        </div>
+      ) : null}
 
       <Field label="پیشنهاد" required error={errors.offerId}>
         {(control) => (
           <select
+            key={values.offerId}
             {...control}
             name="offerId"
-            value={offerId}
+            disabled={pending || needsRefresh}
+            defaultValue={values.offerId}
             onChange={(event) => setOfferId(event.target.value)}
             className={controlClassName}
           >
@@ -373,6 +422,7 @@ function OrderEntry({
           <input
             {...control}
             name="quantity"
+            disabled={pending || needsRefresh}
             inputMode="numeric"
             autoComplete="off"
             value={quantity}
@@ -395,7 +445,7 @@ function OrderEntry({
             کالا: {product.name} — کد کالا: {product.sku} — واحد: {product.unit}
           </p>
         ) : null}
-        {offer ? (
+        {offer && !needsRefresh && !unavailable ? (
           <>
             <p>
               تأمین‌کننده:{' '}
@@ -413,7 +463,9 @@ function OrderEntry({
             </p>
           </>
         ) : null}
-        {valid ? (
+        {needsRefresh ? (
+          <p>پیش از ثبت سفارش، پیشنهادها را دوباره ببینید.</p>
+        ) : valid ? (
           <>
             <p>
               تعداد: {toPersianDigits(count ?? '')} {product?.unit}

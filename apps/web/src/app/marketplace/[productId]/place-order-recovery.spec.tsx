@@ -15,6 +15,7 @@ import { PlaceOrderForm, type PlaceOrderFormProps } from './PlaceOrderForm';
 import type { PlaceOrderFormState } from './place-order-form-state';
 import { OTHER_PERSON as OTHER_PERSON_TAG, bindingOf, keyFor } from '@/test/unresolved-binding';
 import { QUARANTINE_TITLE } from '@/app/UnresolvedQuarantine';
+import { OFFER_CHANGED_MESSAGE } from '@/lib/place-order-fields';
 
 /**
  * What survives a reload, the sort form's GET navigation, a call the gate
@@ -192,13 +193,11 @@ it('keeps both missing offers disabled until a fresh page reads the offers', asy
     offerStamps: { OFR_1: 'stamp-OFR_1', OFR_2: 'stamp-OFR_2' },
   };
   const { container, unmount } = loadPage(props);
-  for (const [offerId, submissionId] of [
-    [OFFER.id, KEY],
-    [second.id, 'sub_NEXTNEXTNEXTNEXTNEXTNEXTNEXTNEXTNEXTNEXT'],
-  ] as const) {
+  // The actual action returns the same submission id after each 404.
+  for (const offerId of [OFFER.id, second.id]) {
     submit.mockResolvedValueOnce({
       kind: 'NOT_FOUND',
-      submissionId,
+      submissionId: PAGE_KEY,
       values: { offerId, quantity: '3', offerStamp: `stamp-${offerId}` },
     });
     fireEvent.change(screen.getByRole('combobox'), { target: { value: offerId } });
@@ -209,6 +208,8 @@ it('keeps both missing offers disabled until a fresh page reads the offers', asy
       fireEvent.click(button);
     });
     expect(stored()).toBeNull();
+    expect(screen.getByRole('combobox')).toHaveValue(offerId);
+    expect(screen.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
   }
   expect(submit).toHaveBeenCalledTimes(2);
   fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
@@ -220,6 +221,62 @@ it('keeps both missing offers disabled until a fresh page reads the offers', asy
   fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
   fireEvent.change(screen.getByRole('textbox'), { target: { value: '3' } });
   expect(screen.getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
+});
+
+it('does not send an offer different from the one in the estimate', async () => {
+  const { container } = loadPage({
+    offers: [OFFER, { ...OFFER, id: 'OFR_2', unitPriceMinor: '500000' }],
+    offerStamps: { OFR_1: 'stamp-OFR_1', OFR_2: 'stamp-OFR_2' },
+  });
+  const select = screen.getByRole<HTMLSelectElement>('combobox');
+  fireEvent.change(select, { target: { value: OFFER.id } });
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '۳' } });
+  expect(screen.getByRole('button')).toBeEnabled();
+  // A browser-restored value without a change event leaves the summary stale.
+  select.value = 'OFR_2';
+  submit.mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'COR_1' });
+  await retry(container);
+  expect(submit).not.toHaveBeenCalled();
+  expect(stored()).toBeNull();
+});
+
+it.each([
+  ['a stock refusal', 'سفارش با شرایط کنونی این پیشنهاد جور نیست'],
+  ['a version conflict without field details', OFFER_CHANGED_MESSAGE],
+])('requires a new read after %s instead of resending the stale estimate', async (_, message) => {
+  submit.mockResolvedValueOnce({
+    kind: 'INVALID',
+    submissionId: PAGE_KEY,
+    values: UNCONFIRMED.values,
+    fieldErrors: {},
+    message,
+  });
+  const { container } = loadPage();
+  await fillAndSend(container);
+  expect(screen.getByText(message)).toBeInTheDocument();
+  expect(screen.queryByText(/جمع برآوردی:/)).toBeNull();
+  expect(screen.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+  expect(screen.getByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toHaveAttribute(
+    'href',
+    '/marketplace/PRD_1',
+  );
+  await retry(container);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(stored()).toBeNull();
+});
+
+it('removes the entry and its stale stamp after a definite version refusal', async () => {
+  submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+  const { container } = loadPage();
+  await fillAndSend(container);
+  expect(container).toHaveTextContent(OFFER_CHANGED_MESSAGE);
+  expect(container).toHaveTextContent('COR_STALE');
+  expect(container.querySelector('form')).toBeNull();
+  expect(screen.getByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toHaveAttribute(
+    'href',
+    '/marketplace/PRD_1',
+  );
+  expect(stored()).toBeNull();
 });
 
 describe('the record is a precondition of sending, and logout is final (r6)', () => {
