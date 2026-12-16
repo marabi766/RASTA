@@ -43,6 +43,8 @@ import { AggregationLink } from '../../ProcurementLinks';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
 import { RfqCancelForm } from './RfqCancelForm';
 import type { WebSession } from '@/server/session';
+import { prepareEvaluations } from '@/server/rfq-evaluation';
+import { RfqEvaluationForm } from './RfqEvaluationForm';
 import { mintOpening } from '@/server/rfq-opening';
 import { RfqOpeningForm } from './RfqOpeningForm';
 import { RfqCloseForm } from './RfqCloseForm';
@@ -126,11 +128,12 @@ export default async function RfqPage(props: {
                 description="هر بار مشاهده ثبت می‌شود. تا پیش از گشایش فقط تعداد و زمان دریافت پیشنهادهای فعال نمایش داده می‌شود."
               >
                 {query.review === '1' && query.evaluation === undefined ? (
-                  <BuyerQuotations
-                    session={session}
-                    rfq={result.data}
-                    result={await fetchBuyerQuotations(session, result.data)}
-                  />
+                  await buyerQuotations({
+                    session,
+                    rfq: result.data,
+                    assess: query.side === 'BUYER' && query.assess === '1',
+                    result: await fetchBuyerQuotations(session, result.data),
+                  })
                 ) : (
                   <ButtonLink
                     href={
@@ -350,15 +353,17 @@ function RfqDetails({
   );
 }
 
-function BuyerQuotations({
+async function buyerQuotations({
+  assess,
   session,
   rfq,
   result,
 }: {
   session: WebSession;
   rfq: RfqDetail;
+  assess: boolean;
   result: Awaited<ReturnType<typeof fetchBuyerQuotations>>;
-}): React.JSX.Element {
+}): Promise<React.JSX.Element> {
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
     return (
       <ProcurementReadError
@@ -378,49 +383,74 @@ function BuyerQuotations({
         {opening}
       </>
     );
+  const eligible = data.opened && canRequestEvaluation(session, rfq);
+  // Both reads are audited. Only request the matrix on explicit evaluator intent.
+  const evaluations = eligible && assess ? await prepareEvaluations(session, rfq, data) : null;
   return (
     <>
       {opening}
+      {eligible && !assess && (
+        <ButtonLink
+          href={
+            pageHref(session, `/procurement/discovery/${encodeURIComponent(rfq.id)}`, {
+              side: 'BUYER',
+              review: '1',
+              assess: '1',
+            }) + '#rfq-review'
+          }
+        >
+          بررسی دسترسی و ثبت ارزیابی (مشاهده دوباره ثبت می‌شود)
+        </ButtonLink>
+      )}
+      {eligible && assess && !evaluations && (
+        <Alert tone="warning">دسترسی به ثبت ارزیابی تأیید نشد.</Alert>
+      )}
       <p>تعداد پیشنهادهای فعال: {formatCount(data.count)}</p>
       <ol className="flex flex-col gap-3">
         {data.opened
-          ? data.items.map((item) => (
-              <li
-                key={item.quotationId}
-                className="rounded-lg border border-border p-3 wrap-anywhere"
-              >
-                <dl className="grid gap-3 sm:grid-cols-2">
-                  <Fact label="شناسه تأمین‌کننده">
-                    <Identifier>{item.supplierOrganizationId}</Identifier>
-                  </Fact>
-                  <Fact label="شناسه پیشنهاد">
-                    <Identifier>{item.quotationId}</Identifier>
-                  </Fact>
-                  <Fact label="زمان دریافت">
-                    <ProcurementTime value={item.receivedAt} />
-                  </Fact>
-                  <Fact label="قیمت واحد">
-                    <bdi>{formatMoney(item.content.unitPriceMinor)}</bdi>
-                  </Fact>
-                </dl>
-                {item.content.answers.map((answer) => (
-                  <p key={answer.criterionCode} className="mt-2 whitespace-pre-wrap">
-                    <strong>
-                      <IsolatedText>
-                        {rfq.criteria.find((c) => c.code === answer.criterionCode)?.label ??
-                          answer.criterionCode}
-                      </IsolatedText>
-                    </strong>{' '}
-                    — <IsolatedText>{answer.answer}</IsolatedText>
-                  </p>
-                ))}
-                {item.content.note && (
-                  <p className="mt-2 whitespace-pre-wrap">
-                    یادداشت تأمین‌کننده — <IsolatedText>{item.content.note}</IsolatedText>
-                  </p>
-                )}
-              </li>
-            ))
+          ? data.items.map((item) => {
+              const fields = evaluations?.get(item.quotationId);
+              return (
+                <li
+                  key={item.quotationId}
+                  className="rounded-lg border border-border p-3 wrap-anywhere"
+                >
+                  <dl className="grid gap-3 sm:grid-cols-2">
+                    <Fact label="شناسه تأمین‌کننده">
+                      <Identifier>{item.supplierOrganizationId}</Identifier>
+                    </Fact>
+                    <Fact label="شناسه پیشنهاد">
+                      <Identifier>{item.quotationId}</Identifier>
+                    </Fact>
+                    <Fact label="زمان دریافت">
+                      <ProcurementTime value={item.receivedAt} />
+                    </Fact>
+                    <Fact label="قیمت واحد">
+                      <bdi>{formatMoney(item.content.unitPriceMinor)}</bdi>
+                    </Fact>
+                  </dl>
+                  {item.content.answers.map((answer) => (
+                    <p key={answer.criterionCode} className="mt-2 whitespace-pre-wrap">
+                      <strong>
+                        <IsolatedText>
+                          {rfq.criteria.find((c) => c.code === answer.criterionCode)?.label ??
+                            answer.criterionCode}
+                        </IsolatedText>
+                      </strong>{' '}
+                      — <IsolatedText>{answer.answer}</IsolatedText>
+                    </p>
+                  ))}
+                  {item.content.note && (
+                    <p className="mt-2 whitespace-pre-wrap">
+                      یادداشت تأمین‌کننده — <IsolatedText>{item.content.note}</IsolatedText>
+                    </p>
+                  )}
+                  {fields && (
+                    <RfqEvaluationForm key={fields.baseline} {...fields} criteria={rfq.criteria} />
+                  )}
+                </li>
+              );
+            })
           : data.items.map(({ receivedAt }, index) => (
               <li key={index}>
                 زمان دریافت پیشنهاد {formatCount(index + 1)} —{' '}

@@ -24,6 +24,7 @@ import AggregationPage from './aggregations/[id]/page';
 import Loading from './loading';
 import DiscoveryPage from './page';
 import RfqPage from './[id]/page';
+import { submitEvaluation } from './[id]/evaluation-actions';
 import { submitOpening } from './[id]/opening-actions';
 
 let mockDemandRoles: string | undefined;
@@ -1639,6 +1640,315 @@ describe('buyer quotation review', () => {
   };
   const review = { rfqId: rfq.id, count: 1, opened: true, items: [bid] };
   const query = (): Query => ({ ctx: pageContext(buyer), side: 'BUYER', review: '1' });
+
+  describe('evaluation commands', () => {
+    const matrix = {
+      rfqId: rfq.id,
+      ready: false,
+      readinessBlockedBy: 'PENDING_QUALIFICATION',
+      rows: [],
+    };
+    const receipt = {
+      rfqId: rfq.id,
+      quotationId: bid.quotationId,
+      revision: 1,
+      decidedAt: receivedAt,
+      decision: 'QUALIFIED',
+    };
+    const assess = (): Query => ({ ...query(), assess: '1' });
+    const binary = {
+      ...openedRfq,
+      criteria: [{ ...rfq.criteria[0]!, scoringMethod: 'PASS_FAIL', maxScore: 1 }],
+    };
+
+    function evaluationForms(html: string, decision: string): FormData[] {
+      return Array.from(html.matchAll(/<form\b[^>]*>([\s\S]*?)<\/form>/g))
+        .filter(([markup]) => markup.includes('name="decision"'))
+        .map(([markup]) => {
+          const form = new FormData();
+          for (const [, key, value] of markup.matchAll(
+            /<input[^>]*name="([^"]+)" value="([^"]*)"/g,
+          )) {
+            form.append(key!, value!);
+          }
+          form.set('decision', decision);
+          return form;
+        });
+    }
+
+    async function formFor(decision = 'QUALIFIED', source = openedRfq): Promise<FormData> {
+      answer(source);
+      answer(review);
+      answer(matrix);
+      const forms = evaluationForms(await detail(assess()), decision);
+      expect(forms).toHaveLength(1);
+      return forms[0]!;
+    }
+    function lastKey(command: unknown): string {
+      const [url, init] = gateway.mock.calls.at(-1)!;
+      expect(String(url)).toBe('http://gateway.test:3000/v1/rfqs/RFQ-1/evaluations');
+      expect(init).toMatchObject({ method: 'POST', cache: 'no-store', redirect: 'manual' });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
+      expect(JSON.parse(init.body)).toEqual(command);
+      const key = headers.get('idempotency-key');
+      if (!key) throw new Error('No retry key');
+      return key;
+    }
+
+    it('requires explicit intent, an opened review and live evaluator access', async () => {
+      answer(openedRfq);
+      answer(review);
+      const html = await detail(query());
+      expect(html).toContain('assess=1');
+      expect(html).not.toContain('ثبت تصمیم ارزیابی');
+      expect(gateway).toHaveBeenCalledTimes(2);
+      answer(rfq);
+      answer({ ...review, opened: false, items: [{ receivedAt }] });
+      expect(await detail(assess())).not.toContain('ثبت تصمیم ارزیابی');
+      expect(gateway).toHaveBeenCalledTimes(4);
+      answer(openedRfq);
+      answer(review);
+      answer({ code: 'FORBIDDEN', message: 'private-conflict', correlationId: 'COR-1' }, 403);
+      const denied = await detail(assess());
+      expect(denied).toContain('دسترسی به ثبت ارزیابی تأیید نشد');
+      expect(denied).not.toMatch(/ثبت تصمیم ارزیابی|private-conflict/);
+      expect(String(gateway.mock.calls[6]![0])).toBe(
+        'http://gateway.test:3000/v1/rfqs/RFQ-1/evaluation',
+      );
+    });
+
+    it('withholds every form if the matrix ranks a quotation outside the review', async () => {
+      answer(openedRfq);
+      answer(review);
+      answer({
+        ...matrix,
+        ready: true,
+        readinessBlockedBy: null,
+        rows: [{ quotationId: 'QOT-2', rank: 1, tied: false, totalScaled: '100' }],
+      });
+      expect(await detail(assess())).not.toContain('ثبت تصمیم ارزیابی');
+    });
+
+    it('uses a distinct signed request per reviewed quotation and never sends its contents', async () => {
+      const bids = [bid, { ...bid, quotationId: 'QOT-2', supplierOrganizationId: 'ORG-C' }];
+      answer(openedRfq);
+      answer({ ...review, count: 2, items: bids });
+      answer(matrix);
+      const forms = evaluationForms(await detail(assess()), 'QUALIFIED');
+      expect(forms).toHaveLength(2);
+      const keys = new Set<string>();
+      for (const [index, { quotationId }] of bids.entries()) {
+        answer(openedRfq);
+        answer({ ...receipt, quotationId }, 201);
+        expect(await submitEvaluation(null, forms[index]!)).toMatchObject({ kind: 'RECORDED' });
+        keys.add(lastKey({ kind: 'QUALIFICATION', qualified: true, quotationId }));
+      }
+      expect(keys.size).toBe(2);
+    });
+
+    it('will not retry an unresolved submission past its signed deadline', async () => {
+      const form = await formFor();
+      answer(openedRfq);
+      gateway.mockRejectedValueOnce(new Error('lost'));
+      const unknown = await submitEvaluation(null, form);
+      expect(unknown.kind).toBe('UNCONFIRMED');
+      gateway.mockClear();
+      const later = Date.now() + demandReplayWindowSeconds() * 1000;
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+      try {
+        expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+        expect(await submitEvaluation(unknown, form)).toEqual(unknown);
+        expect(gateway).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('rejects disabled, mixed supplier, oversight, changed tenant, subject and login before any gateway call', async () => {
+      const form = await formFor();
+      gateway.mockClear();
+      process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+      expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+      process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+      for (const actor of [
+        member('ORG-A', 'SUPPLIER', 'PROCUREMENT_USER'),
+        member('ORG-A', 'AUDITOR', 'PROCUREMENT_USER'),
+        member('ORG-B', 'PROCUREMENT_USER'),
+        { ...buyer, subject: 'changed' },
+        { ...buyer, csrfToken: 'new-session' },
+      ]) {
+        session.mockResolvedValue(actor);
+        form.set(CSRF_FIELD, actor.csrfToken);
+        expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+      }
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('refuses substituted IDs, CSRF, duplicate controls, unsigned changes and out-of-scope reasons', async () => {
+      const form = await formFor();
+      gateway.mockClear();
+      for (const key of [
+        CSRF_FIELD,
+        BASELINE_FIELD,
+        'decision',
+        'quotationId',
+        'rfqId',
+        'organizationId',
+        'reasonCode',
+        'submission',
+      ]) {
+        const original = form.get(key);
+        form.append(key, 'change');
+        expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+        form.delete(key);
+        if (original !== null) form.set(key, original);
+      }
+      form.set('decision', 'DISQUALIFIED');
+      form.set('reasonCode', 'CONFLICT_OF_INTEREST');
+      expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+      form.set('decision', 'RECUSED');
+      form.set('reasonCode', 'NOT_ELIGIBLE');
+      expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+      form.set('reasonCode', 'OTHER');
+      form.set(CSRF_FIELD, 'invalid');
+      expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+      form.set(CSRF_FIELD, buyer.csrfToken);
+      form.set(BASELINE_FIELD, String(form.get(BASELINE_FIELD)) + 'x');
+      expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it('checks current lifecycle, owner and RFQ again, and respects a live write refusal', async () => {
+      const form = await formFor();
+      gateway.mockClear();
+      for (const changed of [
+        rfq,
+        { ...openedRfq, id: 'RFQ-2' },
+        { ...openedRfq, organizationId: 'ORG-B' },
+      ]) {
+        answer(changed);
+        expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+      }
+      expect(gateway.mock.calls.map(([, init]) => init.method)).toEqual(['GET', 'GET', 'GET']);
+      answer(openedRfq);
+      answer({ code: 'FORBIDDEN', message: 'private-conflict', correlationId: 'COR-2' }, 403);
+      expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+    });
+
+    it.each([
+      ['QUALIFIED', '', { kind: 'QUALIFICATION', qualified: true }],
+      [
+        'DISQUALIFIED',
+        'NON_RESPONSIVE',
+        { kind: 'QUALIFICATION', qualified: false, reasonCode: 'NON_RESPONSIVE' },
+      ],
+      ['RECUSED', 'CONFLICT_OF_INTEREST', { kind: 'RECUSAL', reasonCode: 'CONFLICT_OF_INTEREST' }],
+    ] as const)(
+      'sends only the bound %s command, with the same key on duplicate submission',
+      async (decision, reason, command) => {
+        const form = await formFor(decision);
+        if (reason) form.set('reasonCode', reason);
+        const send = async (): Promise<string> => {
+          answer(openedRfq);
+          answer({ ...receipt, decision }, 201);
+          expect(await submitEvaluation(null, form)).toEqual({
+            kind: 'RECORDED',
+            decision,
+            scoreRevision: null,
+          });
+          return lastKey({ ...command, quotationId: bid.quotationId });
+        };
+        expect(await send()).toBe(await send());
+      },
+    );
+
+    it('holds a lost score response to the same exact command until a matching receipt', async () => {
+      const form = await formFor('SCORED');
+      form.set('criterionCode', 'QUALITY');
+      form.set('score', '۹٫۲۹');
+      form.set('expectedRevision', '۲');
+      answer(openedRfq);
+      gateway.mockRejectedValueOnce(new Error('lost'));
+      const unknown = await submitEvaluation(null, form);
+      expect(unknown.kind).toBe('UNCONFIRMED');
+      const body = {
+        kind: 'SCORE',
+        quotationId: bid.quotationId,
+        criterionCode: 'QUALITY',
+        scoreScaled: 929,
+        expectedRevision: 2,
+      };
+      const key = lastKey(body);
+      gateway.mockClear();
+      form.set('score', '9.30');
+      expect(await submitEvaluation(unknown, form)).toEqual(unknown);
+      expect(gateway).not.toHaveBeenCalled();
+      form.set('score', '۹٫۲۹');
+      const scored = { ...receipt, decision: 'SCORED', scoreRevision: 3 };
+      for (const mismatch of [
+        { quotationId: 'QOT-2' },
+        { rfqId: 'RFQ-2' },
+        { decision: 'RECUSED' },
+        { scoreRevision: 4 },
+        { private: 'hidden' },
+      ]) {
+        answer(openedRfq);
+        answer({ ...scored, ...mismatch }, 201);
+        expect(await submitEvaluation(unknown, form)).toEqual(unknown);
+        expect(lastKey(body)).toBe(key);
+      }
+      answer(openedRfq);
+      answer(scored, 201);
+      expect(await submitEvaluation(unknown, form)).toMatchObject({
+        kind: 'RECORDED',
+        decision: 'SCORED',
+        scoreRevision: 3,
+      });
+      expect(lastKey(body)).toBe(key);
+    });
+
+    it.each([openedRfq, binary])(
+      'enforces exact bounds, criterion and revision for frozen criteria %#',
+      async (source) => {
+        const form = await formFor('SCORED', source);
+        gateway.mockClear();
+        for (const [code, score, revision] of [
+          ['MISSING', '1', '0'],
+          ['QUALITY', '1.001', '0'],
+          ['QUALITY', '1e0', '0'],
+          ['QUALITY', '-1', '0'],
+          ['QUALITY', '10.01', '0'],
+          ['QUALITY', '1', '1.1'],
+          ...(source === binary ? [['QUALITY', '0.50', '0']] : []),
+        ]) {
+          form.set('criterionCode', code!);
+          form.set('score', score!);
+          form.set('expectedRevision', revision!);
+          answer(source);
+          expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
+        }
+        expect(gateway.mock.calls.every(([, init]) => init.method === 'GET')).toBe(true);
+        form.set('score', source === binary ? '۱' : '۱۰٫۰۰');
+        form.set('expectedRevision', '0');
+        answer(source);
+        answer({ ...receipt, decision: 'SCORED', scoreRevision: 1 }, 201);
+        expect(await submitEvaluation(null, form)).toMatchObject({
+          kind: 'RECORDED',
+          scoreRevision: 1,
+        });
+        lastKey({
+          kind: 'SCORE',
+          quotationId: bid.quotationId,
+          criterionCode: 'QUALITY',
+          scoreScaled: source === binary ? 100 : 1000,
+          expectedRevision: 0,
+        });
+      },
+    );
+  });
   it('requires explicit review in the acting organization and reads only receipt times before opening', async () => {
     answer(rfq);
     expect(await detail()).toContain('review=1');

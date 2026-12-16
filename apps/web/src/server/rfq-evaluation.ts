@@ -1,0 +1,201 @@
+import { ID_PREFIXES, isoDateTime, seedIdSchema } from '@rasta/contracts';
+import { z } from 'zod';
+
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import {
+  DISQUALIFICATION_REASONS,
+  RECUSAL_REASONS,
+  parseRfqScore,
+  parseScoreRevision,
+} from '@/lib/rfq-evaluation';
+import { verifyCsrf } from './csrf';
+import { demandReplayWindowSeconds } from './demand-replay';
+import { rfqIdSchema } from './rfq-links';
+import {
+  canRequestEvaluation,
+  canRequestReview,
+  fetchBuyerEvaluation,
+  fetchRfq,
+  type BuyerReview,
+  type RfqDetail,
+} from './rfqs';
+import type { WebSession } from './session';
+import { signPayload, verifyPayload } from './signed-payload';
+import { isBoundSubmissionId, mintSubmissionId } from './submission';
+import { writeThroughGateway } from './write';
+
+const PURPOSE = 'rfq-evaluation';
+const RELOAD = { kind: 'RELOAD' } as const;
+const baselineSchema = z.object({
+  organizationId: z.string().min(1),
+  id: rfqIdSchema,
+  quotationId: seedIdSchema(ID_PREFIXES.quotation),
+  version: z.number().int().positive(),
+  submissionId: z.string(),
+  issuedAt: z.number().int(),
+  deadline: z.number().int(),
+});
+
+export interface EvaluationFields {
+  csrfToken: string;
+  baseline: string;
+}
+
+// The audited matrix read checks live evaluator permissions and conflicts.
+// Only an opened review supplies the quotation IDs, never a browser parameter.
+export async function prepareEvaluations(
+  session: WebSession,
+  rfq: RfqDetail,
+  review: BuyerReview,
+): Promise<ReadonlyMap<string, EvaluationFields> | null> {
+  if (!review.opened || review.rfqId !== rfq.id || !canRequestEvaluation(session, rfq)) return null;
+  const matrix = await fetchBuyerEvaluation(session, rfq);
+  if (matrix.kind !== 'OK') return null;
+  const ids = new Set(review.items.map((item) => item.quotationId));
+  if (matrix.data.rows.some((row) => !ids.has(row.quotationId))) return null;
+  return new Map(Array.from(ids, (id) => [id, mintEvaluation(session, rfq, id)]));
+}
+
+function mintEvaluation(
+  session: WebSession,
+  rfq: RfqDetail,
+  quotationId: string,
+): EvaluationFields {
+  const now = Date.now();
+  const ttl = demandReplayWindowSeconds();
+  return {
+    csrfToken: session.csrfToken,
+    baseline: signPayload(
+      session,
+      PURPOSE,
+      {
+        organizationId: rfq.organizationId,
+        id: rfq.id,
+        quotationId,
+        version: rfq.version,
+        submissionId: mintSubmissionId(session),
+        issuedAt: now,
+        deadline: now + ttl * 1000,
+      },
+      ttl,
+      now,
+    ),
+  };
+}
+
+const inputSchema = z.discriminatedUnion('decision', [
+  z.strictObject({ decision: z.literal('QUALIFIED') }),
+  z.strictObject({
+    decision: z.literal('DISQUALIFIED'),
+    reasonCode: z.enum(Object.keys(DISQUALIFICATION_REASONS)),
+  }),
+  z.strictObject({
+    decision: z.literal('RECUSED'),
+    reasonCode: z.enum(Object.keys(RECUSAL_REASONS)),
+  }),
+  z.strictObject({
+    decision: z.literal('SCORED'),
+    criterionCode: z.string().min(1).max(50),
+    score: z.string().max(32),
+    expectedRevision: z.string().max(16),
+  }),
+]);
+type Input = z.infer<typeof inputSchema>;
+type Command =
+  | { kind: 'QUALIFICATION'; qualified: true }
+  | { kind: 'QUALIFICATION'; qualified: false; reasonCode: string }
+  | { kind: 'RECUSAL'; reasonCode: string }
+  | { kind: 'SCORE'; criterionCode: string; scoreScaled: number; expectedRevision: number };
+
+function command(input: Input, rfq: RfqDetail): Command | null {
+  switch (input.decision) {
+    case 'QUALIFIED':
+      return { kind: 'QUALIFICATION', qualified: true };
+    case 'DISQUALIFIED':
+      return { kind: 'QUALIFICATION', qualified: false, reasonCode: input.reasonCode };
+    case 'RECUSED':
+      return { kind: 'RECUSAL', reasonCode: input.reasonCode };
+    case 'SCORED': {
+      const criterion = rfq.criteria.find((c) => c.code === input.criterionCode);
+      if (!criterion) return null;
+      const scoreScaled = parseRfqScore(input.score, criterion);
+      const expectedRevision = parseScoreRevision(input.expectedRevision);
+      if (scoreScaled === null || expectedRevision === null) return null;
+      return { kind: 'SCORE', criterionCode: criterion.code, scoreScaled, expectedRevision };
+    }
+  }
+}
+
+export type EvaluationResult =
+  | typeof RELOAD
+  | { kind: 'UNCONFIRMED'; correlationId: string }
+  | { kind: 'RECORDED'; decision: Input['decision']; scoreRevision: number | null };
+
+export async function evaluateQuotation(
+  session: WebSession,
+  form: FormData,
+): Promise<EvaluationResult> {
+  if (new Set(form.keys()).size !== Array.from(form.keys()).length || !verifyCsrf(session, form).ok)
+    return RELOAD;
+  const now = Date.now();
+  const stamp = verifyPayload(session, PURPOSE, form.get(BASELINE_FIELD), baselineSchema, now);
+  if (
+    !stamp ||
+    !canRequestReview(session, stamp) ||
+    !isBoundSubmissionId(stamp.submissionId, session)
+  )
+    return RELOAD;
+  const replayDeadline = Math.min(
+    stamp.deadline,
+    stamp.issuedAt + demandReplayWindowSeconds() * 1000,
+  );
+  if (now >= replayDeadline) return RELOAD;
+  const fields = Object.fromEntries(
+    Array.from(form).filter(([key]) => key !== BASELINE_FIELD && key !== CSRF_FIELD),
+  );
+  const parsed = inputSchema.safeParse(fields);
+  if (!parsed.success) return RELOAD;
+
+  const { id, quotationId, submissionId } = stamp;
+  const current = await fetchRfq(session, id, 'BUYER');
+  if (
+    current.kind !== 'OK' ||
+    current.data.version !== stamp.version ||
+    !canRequestEvaluation(session, current.data)
+  )
+    return RELOAD;
+  const operation = command(parsed.data, current.data);
+  if (!operation || Date.now() >= replayDeadline) return RELOAD;
+
+  const receipt = z.strictObject({
+    rfqId: z.literal(id),
+    quotationId: z.literal(quotationId),
+    revision: z.number().int().positive(),
+    decidedAt: z.string().check(isoDateTime()),
+    decision: z.literal(parsed.data.decision),
+  });
+  const result = await writeThroughGateway(session, {
+    path: `/v1/rfqs/${encodeURIComponent(id)}/evaluations`,
+    body: { ...operation, quotationId },
+    submissionId,
+    replayDeadline,
+    schema:
+      operation.kind === 'SCORE'
+        ? receipt.extend({ scoreRevision: z.literal(operation.expectedRevision + 1) })
+        : receipt,
+    mapping: { paths: {}, fallback: 'وضعیت ارزیابی را دوباره بررسی کنید.' },
+  });
+  switch (result.kind) {
+    case 'CREATED':
+      return {
+        kind: 'RECORDED',
+        decision: parsed.data.decision,
+        scoreRevision: operation.kind === 'SCORE' ? operation.expectedRevision + 1 : null,
+      };
+    case 'IN_PROGRESS':
+    case 'UNKNOWN_OUTCOME':
+      return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
+    default:
+      return RELOAD;
+  }
+}
