@@ -1,4 +1,4 @@
-import { ID_PREFIXES, plainText, seedIdSchema } from '@rasta/contracts';
+import { ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
 import { canonicalLines } from '@/lib/demand-commands';
@@ -7,6 +7,7 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 
 import { verifyCsrf } from './csrf';
+import { demandReasonSchema } from './demand-commands';
 import { demandReplayWindowSeconds } from './demand-replay';
 import type { AggregationRecord, DemandRecord } from './demands';
 import { utcInstant } from './instant';
@@ -28,13 +29,6 @@ const baselineSchema = z.object({
   submissionId: z.string(),
   issuedAt: z.number().int(),
   deadline: z.number().int(),
-});
-
-const MIN_REASON_LENGTH = 8;
-const MAX_REASON_LENGTH = 500;
-const reasonSchema = plainText().refine((value) => {
-  const length = Array.from(value).length;
-  return !value.includes('\0') && length >= MIN_REASON_LENGTH && length <= MAX_REASON_LENGTH;
 });
 
 export interface WithdrawalFields {
@@ -119,7 +113,7 @@ export async function withdrawDemand(
   if (now >= replayDeadline) return { kind: 'RELOAD', message: RELOAD };
 
   const raw = form.get('reason');
-  const reason = reasonSchema.safeParse(typeof raw === 'string' ? canonicalLines(raw) : null);
+  const reason = demandReasonSchema.safeParse(typeof raw === 'string' ? canonicalLines(raw) : null);
   if (form.getAll('reason').length !== 1 || !reason.success) {
     return {
       kind: 'INVALID_REASON',

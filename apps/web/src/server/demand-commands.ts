@@ -1,3 +1,4 @@
+import { plainText } from '@rasta/contracts';
 import { z } from 'zod';
 
 import {
@@ -11,6 +12,13 @@ import {
 import type { WebServerEnv } from './env';
 import type { WebSession } from './session';
 import { isProvenRefusal, writeThroughGateway, type FieldMapping, type WriteResult } from './write';
+
+const MIN_REASON_LENGTH = 8;
+const MAX_REASON_LENGTH = 500;
+export const demandReasonSchema = plainText().refine((value) => {
+  const length = Array.from(value).length;
+  return !value.includes('\0') && length >= MIN_REASON_LENGTH && length <= MAX_REASON_LENGTH;
+});
 
 /**
  * Submitting a demand through the gateway (EXP-004, COM-007;

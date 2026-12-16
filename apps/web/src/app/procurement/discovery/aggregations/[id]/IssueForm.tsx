@@ -1,5 +1,3 @@
-'use client';
-
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
@@ -99,10 +97,12 @@ function Criterion({ index, remove }: { index: number; remove?: () => void }): R
 
 export function IssueForm({
   fields,
+  onLockChange,
   natures,
   maxCriteria,
 }: {
   fields: IssueFields;
+  onLockChange?: (state: 'pending' | 'locked' | null) => void;
   natures: readonly string[];
   maxCriteria: number;
 }): React.JSX.Element {
@@ -121,11 +121,14 @@ export function IssueForm({
     const post = held.current ?? new FormData(event.currentTarget);
     sending.current = true;
     setPending(true);
+    onLockChange?.('pending');
     try {
       const response = await submitRfqIssue(retry, post);
       held.current = response.kind === 'UNCONFIRMED' ? post : null;
       setResult(response);
+      onLockChange?.(response.kind === 'INVALID' ? null : 'locked');
     } catch {
+      onLockChange?.('locked');
       held.current = post;
       setResult(retry ?? { kind: 'UNCONFIRMED', correlationId: '-' });
     } finally {

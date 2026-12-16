@@ -1,5 +1,7 @@
 /** @jest-environment jsdom */
-import { fireEvent, render, screen } from '@testing-library/react';
+import { AggregationActions } from './AggregationActions';
+import { submitAggregationCancel } from './cancel-actions';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { IssueForm } from './IssueForm';
 import { submitRfqIssue } from './issue-actions';
 
@@ -48,4 +50,83 @@ it('preserves the remaining criterion and retries a lost reply with the frozen o
   expect(post.get('code.0')).toBe('QUALITY');
   expect(post.has('code.1')).toBe(false);
   expect(submit.mock.calls[1]![1]).toBe(post);
+});
+
+const mockRefresh = jest.fn();
+jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: mockRefresh }) }));
+jest.mock('./cancel-actions', () => ({ submitAggregationCancel: jest.fn() }));
+
+it('locks issuance and retries only the frozen cancellation after a lost response', async () => {
+  const submit = jest.mocked(submitAggregationCancel);
+  submit
+    .mockRejectedValueOnce(new Error('private-error'))
+    .mockResolvedValueOnce({ kind: 'CONFIRMED' });
+  const fields = { csrfToken: 'csrf', baseline: 'signed-cancel' };
+  render(
+    <AggregationActions
+      issue={{ fields, maxCriteria: 50, natures: ['INQUIRY'] }}
+      cancel={fields}
+    />,
+  );
+  const field = screen.getByLabelText(/دلیل لغو خرید تجمیعی/);
+  const form = field.closest('form');
+  if (!form) throw new Error('Missing cancel form');
+  fireEvent.change(field, { target: { value: 'synthetic-reason' } });
+  fireEvent.submit(form);
+  fireEvent.submit(form);
+  const retry = await screen.findByRole('button', { name: 'بررسی دوباره همین درخواست' });
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(mockRefresh).not.toHaveBeenCalled();
+  expect(screen.queryByLabelText(/دلیل لغو خرید تجمیعی/)).toBeNull();
+  expect(screen.queryByLabelText(/شناسه سازمان‌های دعوت/)).toBeNull();
+  expect(document.body.innerHTML).not.toContain('private-error');
+  fireEvent.click(retry);
+  await screen.findByText('لغو خرید تجمیعی تأیید شد.');
+  expect(mockRefresh).toHaveBeenCalledTimes(1);
+  const post = submit.mock.calls[0]![1];
+  expect(post.get('reason')).toBe('synthetic-reason');
+  expect(submit.mock.calls[1]![1]).toBe(post);
+});
+
+it('preserves the RFQ draft after reason validation and observes the digest retry delay', async () => {
+  jest.useFakeTimers();
+  try {
+    const submit = jest.mocked(submitAggregationCancel).mockClear();
+    submit
+      .mockResolvedValueOnce({ kind: 'INVALID', message: 'دلیل نامعتبر است' })
+      .mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: '-', retryAfterSeconds: 1 });
+    const fields = { csrfToken: 'csrf', baseline: 'signed-cancel' };
+    render(
+      <AggregationActions
+        issue={{ fields, maxCriteria: 50, natures: ['INQUIRY'] }}
+        cancel={fields}
+      />,
+    );
+    const invitees = screen.getByLabelText(/شناسه سازمان‌های دعوت/);
+    fireEvent.change(invitees, { target: { value: 'ORG-B' } });
+    const field = screen.getByLabelText(/دلیل لغو خرید تجمیعی/);
+    const form = field.closest('form');
+    if (!form) throw new Error('Missing cancel form');
+    fireEvent.change(field, { target: { value: '        ' } });
+    await act(async () => {
+      fireEvent.submit(form);
+    });
+    expect(screen.getByDisplayValue('ORG-B')).toBe(invitees);
+    fireEvent.change(field, { target: { value: 'synthetic-reason' } });
+    await act(async () => {
+      fireEvent.submit(form);
+    });
+    const button = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'بررسی دوباره همین درخواست',
+    });
+    expect(button.disabled).toBe(true);
+    fireEvent.submit(form);
+    expect(submit).toHaveBeenCalledTimes(2);
+    act(() => {
+      jest.advanceTimersByTime(1000);
+    });
+    expect(button.disabled).toBe(false);
+  } finally {
+    jest.useRealTimers();
+  }
 });

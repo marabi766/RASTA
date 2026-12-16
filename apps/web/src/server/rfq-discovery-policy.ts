@@ -27,12 +27,26 @@ function splitRoles(value: string): string[] {
     .filter(Boolean);
 }
 
+function issuerRoles(): string[] {
+  return splitRoles(process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES ?? 'ORGANIZATION_ADMIN');
+}
+
+// Cancellation belongs to procurement even when the RFQ module is disabled.
+export function canCancelAggregation(authority: TokenAuthority | null): boolean {
+  const grants = roleList.safeParse(issuerRoles());
+  return (
+    grants.success &&
+    discoveryCapabilities(authority).aggregations &&
+    hasProcurementRole(authority?.roles ?? null, grants.data)
+  );
+}
+
 function discoveryPolicy(): { procurement: boolean; rfq: z.infer<typeof rfqGrants> | undefined } {
   const modules = parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE)?.modules;
   const procurement = modules?.includes('procurement') === true;
   if (!procurement || !modules?.includes('rfq')) return { procurement, rfq: undefined };
   const rfq = rfqGrants.safeParse({
-    issuers: splitRoles(process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES ?? 'ORGANIZATION_ADMIN'),
+    issuers: issuerRoles(),
     suppliers: splitRoles(process.env.WEB_PROCUREMENT_SUPPLIER_ROLES ?? 'SUPPLIER'),
   });
   return { procurement: true, rfq: rfq.data };

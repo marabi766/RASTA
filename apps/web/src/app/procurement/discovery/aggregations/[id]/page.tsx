@@ -1,10 +1,11 @@
 import { mintRfqIssue } from '@/server/rfq-issue';
 import { MAX_CRITERIA, rfqDetailSchema } from '@/server/rfqs';
-import { IssueForm } from './IssueForm';
+import { mintAggregationCancel } from '@/server/aggregation-cancel';
+import { AggregationActions } from './AggregationActions';
 import { procurementEnabled } from '@/server/rfq-capability';
 import { discoveryViews } from '@/server/rfq-navigation';
 import { notFound, redirect } from 'next/navigation';
-import { AppShell, ButtonLink, PageHeader, Section, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchAggregation } from '@/server/demands';
 import { pageContext } from '@/server/page-context';
@@ -36,6 +37,7 @@ export default async function AggregationPage({
   // An RFQ read grants no demand access. Always ask the aggregation endpoint.
   const result = await fetchAggregation(session, id);
   const context = pageContext(session);
+  const cancel = result.kind === 'OK' ? mintAggregationCancel(session, result.data) : null;
   const issue = result.kind === 'OK' ? mintRfqIssue(session, result.data) : null;
   return (
     <AppShell
@@ -62,19 +64,18 @@ export default async function AggregationPage({
         result={result}
         context={context}
       />
-      {issue && (
-        <Section
-          headingId="issue-rfq"
-          title="صدور استعلام محرمانه"
-          description="فقط سازمان‌های دعوت‌شده می‌توانند پیشنهاد بدهند. معیارها پس از صدور ثابت می‌مانند."
-        >
-          <IssueForm
-            key={issue.baseline}
-            fields={issue}
-            maxCriteria={MAX_CRITERIA}
-            natures={rfqDetailSchema.shape.procurementNature.options}
-          />
-        </Section>
+      {(issue || cancel) && (
+        <AggregationActions
+          key={cancel?.baseline ?? issue?.baseline}
+          cancel={cancel}
+          issue={
+            issue && {
+              fields: issue,
+              maxCriteria: MAX_CRITERIA,
+              natures: rfqDetailSchema.shape.procurementNature.options,
+            }
+          }
+        />
       )}
     </AppShell>
   );

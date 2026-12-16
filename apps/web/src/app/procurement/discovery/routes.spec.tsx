@@ -1,4 +1,8 @@
 /** @jest-environment node */
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { mintAggregationCancel } from '@/server/aggregation-cancel';
+import type { AggregationRecord } from '@/server/demands';
+import { submitAggregationCancel } from './aggregations/[id]/cancel-actions';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
@@ -863,3 +867,182 @@ it.each([403, 503])(
     expect(html).not.toMatch(/product-marker|sealed-marker|AGG-1/);
   },
 );
+
+describe('READY aggregation cancellation', () => {
+  const ready: AggregationRecord = {
+    ...issued,
+    organizationId: 'ORG-A',
+    status: 'READY',
+    rfqId: null,
+    setting: { ...windowRecord.setting, shortfallPolicy: 'EXTEND' },
+  };
+  const reason = 'synthetic-reason';
+  const receipt = {
+    ...ready,
+    version: ready.version + 1,
+    status: 'CANCELLED',
+    cancelReason: reason,
+    cancelledAt: '2026-12-17T08:00:00.000Z',
+  };
+  beforeEach(() => {
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'PROCUREMENT_USER';
+  });
+
+  function form(now?: number): FormData {
+    const fields = mintAggregationCancel(buyer, ready, now);
+    if (!fields) throw new Error('Missing cancellation baseline');
+    const data = new FormData();
+    data.set(BASELINE_FIELD, fields.baseline);
+    data.set(CSRF_FIELD, fields.csrfToken);
+    data.set('reason', '  ' + reason + ' ');
+    return data;
+  }
+
+  it('offers cancellation independently of RFQ enablement, only before issuance', async () => {
+    answer(ready);
+    const html = await aggregation();
+    expect(html).toContain('cancel-aggregation');
+    expect(html).not.toContain('issue-rfq');
+    process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+    answer(ready);
+    const both = await aggregation();
+    expect(both).toContain('cancel-aggregation');
+    expect(both).toContain('issue-rfq');
+    answer(issued);
+    expect(await aggregation()).not.toContain('cancel-aggregation');
+    delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
+    answer(ready);
+    expect(await aggregation()).not.toContain('cancel-aggregation');
+  });
+
+  it('never signs a foreign or inconsistent target', () => {
+    for (const patch of [
+      { organizationId: 'ORG-B' },
+      { closedAt: null },
+      { rfqId: rfq.id },
+      { status: 'OPEN' },
+      { cancelledAt: rfq.issuedAt },
+      { cancelReason: reason },
+    ] as const)
+      expect(mintAggregationCancel(buyer, { ...ready, ...patch })).toBeNull();
+  });
+
+  it('rechecks tenant pin, issuer and configured grants on submission', async () => {
+    const post = form();
+    for (const actor of [
+      platformMember(),
+      member('ORG-B', 'PROCUREMENT_USER'),
+      { ...buyer, organizationId: 'ORG-B' },
+      { ...buyer, subject: 'other' },
+    ]) {
+      session.mockResolvedValueOnce(actor);
+      expect(await submitAggregationCancel(null, post)).toMatchObject({ kind: 'RELOAD' });
+    }
+    for (const grant of ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER,SYSTEM_ADMIN', '']) {
+      process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = grant;
+      expect(await submitAggregationCancel(null, post)).toMatchObject({ kind: 'RELOAD' });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('refuses expired or altered baselines, invalid CSRF and ambiguous or unsafe inputs', async () => {
+    expect(await submitAggregationCancel(null, form(0))).toMatchObject({ kind: 'RELOAD' });
+    for (const key of [CSRF_FIELD, BASELINE_FIELD, 'reason']) {
+      const post = form();
+      post.append(key, 'extra');
+      const kind = key === 'reason' ? 'INVALID' : 'RELOAD';
+      expect(await submitAggregationCancel(null, post)).toMatchObject({ kind });
+      post.set(key, 'bad');
+      expect(await submitAggregationCancel(null, post)).toMatchObject({ kind });
+    }
+    for (const bad of [reason + '\u202e', reason + '\0', 'x'.repeat(501)]) {
+      const post = form();
+      post.set('reason', bad);
+      expect(await submitAggregationCancel(null, post)).toMatchObject({ kind: 'INVALID' });
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [409, 'OPTIMISTIC_LOCK_FAILED', 'نسخهٔ خرید'],
+    [422, 'BUSINESS_RULE_VIOLATION', 'دیگر آمادهٔ لغو نیست'],
+    [403, 'FORBIDDEN', 'صفحه را تازه کنید'],
+  ] as const)('requires a fresh read after %s %s', async (status, code, message) => {
+    answer(
+      {
+        code,
+        message: reason,
+        correlationId: 'COR-1',
+        ...(status === 422
+          ? {
+              details: [{ path: 'cancellation', code: 'AGGREGATION_NOT_READY', message: reason }],
+            }
+          : {}),
+      },
+      status,
+    );
+    const result = await submitAggregationCancel(null, form());
+    expect(result).toMatchObject({ kind: 'RELOAD', message: expect.stringContaining(message) });
+    expect(JSON.stringify(result)).not.toContain(reason);
+  });
+
+  it.each([
+    issued,
+    { ...receipt, organizationId: 'ORG-B' },
+    { ...receipt, version: ready.version },
+    { ...receipt, cancelReason: 'other-reason' },
+    { ...receipt, rfqId: rfq.id },
+  ])('does not confirm inconsistent receipt %#', async (response) => {
+    answer(response);
+    expect(await submitAggregationCancel(null, form())).toMatchObject({ kind: 'UNCONFIRMED' });
+  });
+
+  it('replays a lost reply and unfinished digest only under the signed version, key and body', async () => {
+    const post = form();
+    post.set('expectedVersion', '999');
+    post.set('organizationId', 'ORG-B');
+    gateway.mockRejectedValueOnce(new Error(reason));
+    const first = await submitAggregationCancel(null, post);
+    if (first.kind !== 'UNCONFIRMED') throw new Error('Expected uncertain result');
+    expect(first.digest).toBeTruthy();
+    expect(JSON.stringify(first)).not.toContain(reason);
+    expect(await submitAggregationCancel(first, form())).toMatchObject({ kind: 'UNCONFIRMED' });
+    post.set('reason', 'changed-reason');
+    expect(await submitAggregationCancel(first, post)).toMatchObject({ kind: 'UNCONFIRMED' });
+    post.set('reason', reason);
+    session.mockResolvedValueOnce(platformMember());
+    expect(await submitAggregationCancel(first, post)).toMatchObject({ kind: 'UNCONFIRMED' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+
+    gateway.mockResolvedValueOnce(
+      Response.json(
+        { code: 'CONFLICT', message: reason, correlationId: 'COR-1' },
+        { status: 409, headers: { 'Retry-After': '1' } },
+      ),
+    );
+    const second = await submitAggregationCancel(first, post);
+    expect(second).toMatchObject({
+      kind: 'UNCONFIRMED',
+      retryAfterSeconds: 1,
+      digest: first.digest,
+    });
+    if (second.kind !== 'UNCONFIRMED') throw new Error('Expected pending digest');
+    answer(receipt);
+    expect(await submitAggregationCancel(second, post)).toEqual({ kind: 'CONFIRMED' });
+    expect(gateway).toHaveBeenCalledTimes(3);
+    const initial = new Headers(gateway.mock.calls[0]![1].headers);
+    for (const [url, init] of gateway.mock.calls) {
+      expect(String(url)).toBe('http://gateway.test:3000/v1/aggregations/AGG-1/cancel');
+      expect(init.method).toBe('POST');
+      expect(JSON.parse(init.body)).toEqual({ expectedVersion: ready.version, reason });
+      const headers = new Headers(init.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      for (const header of ['idempotency-key', 'idempotency-replay-deadline']) {
+        expect(headers.get(header)).toBeTruthy();
+        expect(headers.get(header)).toBe(initial.get(header));
+      }
+    }
+  });
+});
