@@ -6,6 +6,7 @@ import {
   type OnModuleInit,
 } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { provinceServices } from '@rasta/config';
 import { AUDIT_TRAIL_TOPIC, OPS_REPLAY_TOPIC } from '@rasta/contracts';
 import {
   AllExceptionsFilter,
@@ -54,11 +55,8 @@ import { TenderEvidenceService } from './audit/tender-evidence.service';
 import { TenderGapMonitor } from './audit/tender-gap-monitor';
 import { ReconciliationEvidenceMonitor } from './audit/reconciliation-evidence-monitor';
 import { CONSTRUCTION_TOPIC, TENDER_EVIDENCE_CONSUMER } from './audit/tender-evidence';
-import {
-  AUDIT_DEAD_LETTER_TOPIC,
-  DOMAIN_PROJECTOR_CONSUMER,
-  DOMAIN_TOPICS,
-} from './audit/audit.mapper';
+import { AUDIT_DEAD_LETTER_TOPIC, DOMAIN_PROJECTOR_CONSUMER } from './audit/audit.mapper';
+import { AUDIT_DOMAIN_TOPIC_OWNERS, type AuditDomainTopic } from './audit/audit-producer-topology';
 import { AUDIT_TRAIL_CONSUMER } from './audit/audit-trail.mapper';
 import { OPS_REPLAY_CONSUMER } from './audit/ops-replay.mapper';
 import { auditPartitionRows, initializeExpectedProducerSeries } from './observability/metrics';
@@ -74,16 +72,26 @@ function consumerLogger(logger: Logger): ConstructorParameters<typeof EventConsu
   };
 }
 
+function projectorTopics(env: AuditEnv): AuditDomainTopic[] {
+  // Select by owner so the shared asset service keeps both its asset and insurance topics.
+  const producers = new Set(
+    Array.from(provinceServices(env.profile), (service) => `${service}-service` as const),
+  );
+  return AUDIT_DOMAIN_TOPIC_OWNERS.filter(({ owner }) => producers.has(owner)).map(
+    ({ topic }) => topic,
+  );
+}
+
 /**
  * audit-service wiring — both input paths of ADR-053 § 1 and the read API.
  *
  * ## What is here
  *
- * Two consumer groups, each with its own name, topic set and idempotency
+ * Separate consumer groups, each with its own name, topic set and idempotency
  * namespace:
  *
- *   path A  `audit-service.domain-projector` over the ten produced domain
- *           topics (AUD-001). Total: every envelope becomes a row.
+ *   path A  `audit-service.domain-projector` over all domain topics owned by
+ *           services in the validated province profile (AUD-001).
  *   path B  `audit-service.trail` over `rasta.audit.trail.v1` (AUD-004 Phase
  *           B). Validating: an `AUDIT_EVENT_RECORDED` v1 message whose envelope,
  *           payload or tenant agreement fails is refused, never repaired.
@@ -147,7 +155,7 @@ function consumerLogger(logger: Logger): ConstructorParameters<typeof EventConsu
  * If the broker silently created a missing topic, this service would subscribe
  * to an empty one and report perfect health while recording nothing. Startup
  * failing loudly is the only outcome that cannot be mistaken for working — and
- * that holds for the trail topic as much as for the ten domain topics.
+ * that holds for the trail topic as much as for every required domain topic.
  */
 @Module({
   controllers: [
@@ -262,7 +270,7 @@ function consumerLogger(logger: Logger): ConstructorParameters<typeof EventConsu
                 ...kafkaConnection(env, env.KAFKA_CLIENT_ID),
                 // A constant, never `env.KAFKA_CONSUMER_GROUP` — see the header.
                 groupId: DOMAIN_PROJECTOR_CONSUMER,
-                topics: [...DOMAIN_TOPICS],
+                topics: projectorTopics(env),
                 // The audit store must be able to reconstruct from the start of
                 // whatever the broker still holds. Safe because every write is
                 // idempotent on `(eventId, consumerName)`.
@@ -367,7 +375,7 @@ function consumerLogger(logger: Logger): ConstructorParameters<typeof EventConsu
                 ...kafkaConnection(env, env.KAFKA_CLIENT_ID),
                 // Fixed: also this projection's `processed_event` key.
                 groupId: TENDER_EVIDENCE_CONSUMER,
-                // The construction topic alone; the domain projector reads it too, as audit rows.
+                // Tender evidence has its own subscription, independent of the projector.
                 topics: [CONSTRUCTION_TOPIC],
                 // Replay-safe: every write is idempotent on `(eventId, consumerName)`.
                 fromBeginning: true,
@@ -397,7 +405,7 @@ function consumerLogger(logger: Logger): ConstructorParameters<typeof EventConsu
                 ...kafkaConnection(env, env.KAFKA_CLIENT_ID),
                 // Fixed: also this projection's `processed_event` key.
                 groupId: RFQ_EVIDENCE_CONSUMER,
-                // The procurement topic alone; the domain projector reads it too, as audit rows.
+                // RFQ evidence has its own subscription, independent of the projector.
                 topics: [PROCUREMENT_TOPIC],
                 // Replay-safe: every write is idempotent on `(eventId, consumerName)`.
                 fromBeginning: true,
