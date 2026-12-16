@@ -2,19 +2,21 @@ import { z } from 'zod';
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
-import { aggregationSchema } from './demands';
+import { aggregationSchema, hasConsistentReadiness } from './demands';
 import { discoveryViews } from './rfq-capability';
 import { discoveryCursorSchema, hasConsistentRfqLink } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
 // Keep the window snapshot, never the buyer's free-text reason on the list.
-const item = aggregationSchema.omit({
-  cancelReason: true,
-  cancelledAt: true,
-  closedAt: true,
-  version: true,
-});
+const item = aggregationSchema
+  .omit({
+    cancelReason: true,
+    cancelledAt: true,
+    closedAt: true,
+    version: true,
+  })
+  .refine(hasConsistentReadiness);
 const page = z.object({ items: z.array(item), nextCursor: discoveryCursorSchema.nullable() });
 export type AggregationDiscoveryPage = z.infer<typeof page>;
 

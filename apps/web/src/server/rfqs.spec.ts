@@ -327,6 +327,44 @@ it.each([rfq.id, null])(
     });
   },
 );
+describe('aggregation readiness against the window snapshot', () => {
+  const ready = { ...aggregation, status: 'READY', closedAt: aggregation.closesAt };
+
+  it.each([
+    { demandCount: 0, totalQuantity: 0, minQuantity: 0 },
+    { demandCount: 0, totalQuantity: 3, minQuantity: 3 },
+    { demandCount: 1, totalQuantity: 2, minQuantity: 3 },
+  ])('rejects the detail and entire mixed page for invalid READY %j', async (fields) => {
+    const invalid = {
+      ...ready,
+      id: 'AGG-2',
+      demandCount: fields.demandCount,
+      totalQuantity: fields.totalQuantity,
+      setting: { ...ready.setting, minQuantity: fields.minQuantity },
+    };
+    const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+    reply(invalid);
+    expect(await fetchAggregation(session, invalid.id)).toStrictEqual(malformed);
+    reply({ items: [ready, invalid], nextCursor: 'more' });
+    expect(await fetchAggregations(session)).toStrictEqual(malformed);
+  });
+
+  it.each([
+    ready,
+    { ...ready, setting: { ...ready.setting, minQuantity: 0 } },
+    { ...aggregation, demandCount: 0, totalQuantity: 0 },
+    { ...aggregation, totalQuantity: 2 },
+    aggregation,
+  ])('preserves $status with $totalQuantity units at minimum $setting.minQuantity', async (row) => {
+    reply(row);
+    expect(await fetchAggregation(session, row.id)).toEqual({ kind: 'OK', data: row });
+    reply({ items: [row], nextCursor: null });
+    expect(await fetchAggregations(session)).toMatchObject({
+      kind: 'OK',
+      data: { items: [{ status: row.status, totalQuantity: row.totalQuantity }] },
+    });
+  });
+});
 it('rejects links on unissued windows even when RFQ is disabled', async () => {
   process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
   const invalid = { ...aggregation, status: 'READY', rfqId: rfq.id };

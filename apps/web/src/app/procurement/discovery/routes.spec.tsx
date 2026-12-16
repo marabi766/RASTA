@@ -948,6 +948,17 @@ describe('READY aggregation cancellation', () => {
     expect(await aggregation()).not.toContain('cancel-aggregation');
   });
 
+  it.each([
+    { demandCount: 0, totalQuantity: 0, setting: { ...ready.setting, minQuantity: 0 } },
+    { totalQuantity: ready.setting.minQuantity - 1 },
+  ])('withholds issuer actions for an invalid READY response %j', async (fields) => {
+    process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+    answer({ ...ready, ...fields });
+    const html = await aggregation();
+    expect(html).toContain('پنجره تجمیع خوانده نشد');
+    expect(html).not.toMatch(/issue-rfq|cancel-aggregation|product-marker/);
+  });
+
   it('never signs a foreign or inconsistent target', () => {
     for (const patch of [
       { organizationId: 'ORG-B' },

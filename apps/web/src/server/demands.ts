@@ -80,6 +80,15 @@ export const aggregationSchema = z.object({
 });
 export type AggregationRecord = z.infer<typeof aggregationSchema>;
 
+/** ADR-070 § 2: even a zero threshold requires a live demand when the window closes. */
+export function hasConsistentReadiness(
+  row: Pick<AggregationRecord, 'status' | 'demandCount' | 'totalQuantity' | 'setting'>,
+): boolean {
+  return (
+    row.status !== 'READY' || (row.demandCount > 0 && row.totalQuantity >= row.setting.minQuantity)
+  );
+}
+
 export const DEMANDS_PER_PAGE = 20;
 
 /**
@@ -201,7 +210,9 @@ export async function fetchAggregation(
   const result = await readOwned(
     session,
     `/v1/aggregations/${encodeURIComponent(aggregationId)}`,
-    aggregationSchema.refine((row) => hasConsistentRfqLink(row, canReadRfq)),
+    aggregationSchema
+      .refine(hasConsistentReadiness)
+      .refine((row) => hasConsistentRfqLink(row, canReadRfq)),
     (data, organizationId) => data.id === aggregationId && data.organizationId === organizationId,
     'NOT_FOUND',
     views,

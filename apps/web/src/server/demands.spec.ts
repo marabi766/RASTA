@@ -285,6 +285,15 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
     ]);
   });
 
+  it('rejects a linked READY window below its snapshot even with RFQ disabled', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    gateway(ok(aggregation({ status: 'READY', closedAt: aggregation().closesAt })));
+    expect(await fetchDemandAggregation(S, demand())).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
   it('another organization’s demand is absent — the service’s 404 …', async () => {
     gateway(problem(404, 'NOT_FOUND'));
     expect(await fetchDemand(S, 'DMR_OTHER')).toEqual({ kind: 'NOT_FOUND' });
