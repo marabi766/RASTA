@@ -109,10 +109,18 @@ describe('the wallet', () => {
 });
 
 describe('escrow holds', () => {
-  it('reads via the wallet-scoped endpoint, encoding the id', async () => {
+  it('reads holds through the requested wallet’s endpoint', async () => {
     const { impl, urls } = answering({ items: [] });
-    await withFetch(impl, () => fetchHolds(SESSION, 'WLT/../secret'));
-    expect(new URL(urls[0]!).pathname).toBe('/v1/wallets/WLT%2F..%2Fsecret/holds');
+    const result = await withFetch(impl, () => fetchHolds(SESSION, WALLET.id));
+    expect(result).toEqual({ kind: 'OK', data: { items: [] } });
+    expect(urls).toEqual([`${ENV.API_GATEWAY_URL}/v1/wallets/${WALLET.id}/holds`]);
+  });
+
+  it('refuses traversal in the decoded wallet id before sending a request', async () => {
+    const { impl, urls } = answering({ items: [] });
+    const result = await withFetch(impl, () => fetchHolds(SESSION, 'WLT/../secret'));
+    expect(result).toEqual({ kind: 'FORBIDDEN' });
+    expect(urls).toHaveLength(0);
   });
 
   it('sends the status filter only when the caller set one', async () => {
