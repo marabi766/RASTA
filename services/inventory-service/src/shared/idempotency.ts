@@ -207,7 +207,8 @@ export interface ClaimFence<T> {
  */
 export type ReplayGuard<T> = (stored: T) => Promise<void>;
 
-type Claim = { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number; body: unknown };
+type Claim =
+  { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number | null; body: unknown };
 
 export type IdempotencyEnv = Pick<
   InventoryEnv,
@@ -358,10 +359,13 @@ export class IdempotencyStore {
     const { key, replayDeadlineMs } = request;
     const claim = await this.claim(endpoint, key, body, replayDeadlineMs);
     if (claim.kind === 'REPLAY') {
+      if (claim.status !== successStatus)
+        throw RastaError.internal('Invalid stored response status');
       const stored = claim.body as T;
       await stillVisible(stored);
       // The guard's read was a wait too: the last word before the stored body leaves.
       await this.assertStoredWindowOpen(endpoint, replayDeadlineMs);
+      idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
       return { result: stored, executed: false };
     }
 
@@ -633,10 +637,10 @@ export class IdempotencyStore {
 
     if (existing.state === 'IN_PROGRESS') return IN_FLIGHT;
 
-    idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
+    if (existing.state !== 'COMPLETED') throw RastaError.internal('Invalid stored command state');
     return {
       kind: 'REPLAY',
-      status: existing.responseStatus ?? 200,
+      status: existing.responseStatus,
       body: existing.responseBody,
     };
   }

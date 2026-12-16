@@ -1,5 +1,10 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma, type StockReservationStatus } from '../generated/prisma';
+import {
+  Prisma,
+  type StockMovement,
+  type StockReservation,
+  type StockReservationStatus,
+} from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 
 export interface ReservationRow {
@@ -176,6 +181,26 @@ export class ReservationRepository {
 
   async find(organizationId: string, id: string) {
     return this.prisma.client.stockReservation.findFirst({ where: { organizationId, id } });
+  }
+
+  async reservedBy(
+    organizationId: string,
+    commandKeyHash: string,
+    stockItemIds: string[],
+  ): Promise<StockReservation[]> {
+    return this.prisma.client.stockReservation.findMany({
+      where: { organizationId, commandKeyHash, stockItemId: { in: stockItemIds } },
+    });
+  }
+
+  async commandMovements(
+    organizationId: string,
+    commandKeyHash: string,
+    stockItemIds: string[],
+  ): Promise<StockMovement[]> {
+    return this.prisma.client.stockMovement.findMany({
+      where: { organizationId, commandKeyHash, stockItemId: { in: stockItemIds } },
+    });
   }
 
   async list(

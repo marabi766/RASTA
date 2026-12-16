@@ -72,6 +72,34 @@ describe('idempotent stock commands', () => {
     expect((await owner.stockItem(stockItemId)).body.reservedQuantity).toBe(2);
   });
 
+  it.each(['issue', 'release'] as const)(
+    'replays reserve and %s after the terminal transition with one movement each',
+    async (kind) => {
+      const a = org();
+      const { stockItemId } = await seedStock(api, a, 5);
+      const owner = client(api, orgAdmin(a));
+      const reserveKey = key();
+      const endKey = key();
+      const lines = [{ stockItemId, quantity: 2 }];
+      const reserved = await owner.reserve(lines, {}, reserveKey);
+      expect(reserved.status).toBe(201);
+      const id = reserved.body.reservations[0].id;
+      const ended = await owner[kind](id, endKey);
+      expect(ended.status).toBe(200);
+      expect(await owner.reserve(lines, {}, reserveKey)).toMatchObject({
+        status: 201,
+        body: reserved.body,
+      });
+      expect(await owner[kind](id, endKey)).toMatchObject({ status: 200, body: ended.body });
+      expect(
+        await raw.stockMovement.count({
+          where: { organizationId: a, stockItemId, reservationId: id },
+        }),
+      ).toBe(2);
+      await expectReconciled(raw, [a]);
+    },
+  );
+
   it('refuses the same key with another request (409 IDEMPOTENCY_KEY_REUSED)', async () => {
     const a = org();
     const { stockItemId } = await seedStock(api, a, 5);

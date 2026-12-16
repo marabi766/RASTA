@@ -3,7 +3,15 @@ import { InventoryAccess } from '../access/access';
 import { loadInventoryEnv } from '../config/env';
 import { Prisma } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
-import { ReservationController } from '../reservation/reservation.controller';
+import { toReservationView } from '../reservation/views';
+import { EXPIRY_ACTOR } from '../reservation/expiry';
+import { commandKeyHash } from './command';
+import {
+  ReservationController,
+  RESERVE_STOCK_ENDPOINT,
+  ISSUE_RESERVATION_ENDPOINT,
+  RELEASE_RESERVATION_ENDPOINT,
+} from '../reservation/reservation.controller';
 import { ReservationRepository } from '../reservation/reservation.repository';
 import { ReservationService } from '../reservation/reservation.service';
 import { ReturnShipmentController } from '../return-shipment/return-shipment.controller';
@@ -79,16 +87,20 @@ function keyProbe(
             caller: USER,
             body: key === 'conflicting' ? { id: 'another-id' } : body,
           }),
+          responseStatus: 'id' in body ? 200 : 201,
           responseBody: { id },
         };
   const read = jest.fn().mockResolvedValue(stored);
   const tx = { $queryRaw: jest.fn(), idempotencyKey: { create } };
   const transaction = jest.fn((work: (client: typeof tx) => Promise<unknown>) => work(tx));
+  const batch = jest.fn();
+  const movements = jest.fn();
   const prisma = {
     transaction,
     client: {
       idempotencyKey: { findFirst: read },
-      stockReservation: { findFirst: findReservation },
+      stockReservation: { findFirst: findReservation, findMany: batch },
+      stockMovement: { findMany: movements },
     },
   } as unknown as PrismaService;
   const store = new IdempotencyStore(prisma, env, () => access.assertOperator(), jest.fn());
@@ -99,7 +111,74 @@ function keyProbe(
     expect(create).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
   }
-  return { context, access, prisma, store, create, read, stored, expectNoKeyAccess };
+  return {
+    context,
+    access,
+    prisma,
+    store,
+    create,
+    read,
+    stored,
+    expectNoKeyAccess,
+    batch,
+    movements,
+  };
+}
+
+const headers = { 'idempotency-key': 'test-command-key' };
+const reserveHash = commandKeyHash(RESERVE_STOCK_ENDPOINT, headers['idempotency-key']);
+const createdAt = new Date('2026-03-01T10:00:00Z');
+const endedAt = new Date('2026-03-01T10:30:00Z');
+const active = {
+  id: 'RSV_1',
+  organizationId: ORG,
+  holderOrganizationId: ORG,
+  stockItemId: 'item-1',
+  warehouseId: 'warehouse',
+  quantity: 3,
+  orderReference: null,
+  expiresAt: null,
+  createdAt,
+  updatedAt: createdAt,
+  createdBy: USER,
+  createdCorrelationId: 'original',
+  status: 'ACTIVE',
+  endedAt: null,
+  endedBy: null,
+  version: 1,
+  commandKeyHash: reserveHash,
+} as const;
+const reserveMovement = {
+  organizationId: ORG,
+  warehouseId: active.warehouseId,
+  stockItemId: active.stockItemId,
+  reservationId: active.id,
+  commandKeyHash: reserveHash,
+  correlationId: active.createdCorrelationId,
+  sourceReference: null,
+  createdAt,
+  createdBy: USER,
+  type: 'RESERVE',
+  reservedDelta: active.quantity,
+  onHandDelta: 0,
+};
+
+function reservationProbe({ prisma, access, store }: ReturnType<typeof keyProbe>) {
+  const unused = {} as never;
+  const runLocked = jest.fn();
+  const controller = new ReservationController(
+    new ReservationService(
+      new ReservationRepository(prisma),
+      unused,
+      unused,
+      access,
+      unused,
+      { runLocked } as never,
+      env,
+    ),
+    store,
+  );
+  return { controller, runLocked };
 }
 
 function probe(command: Command, target: Target, key: (typeof keys)[number], roles = [OPERATOR]) {
@@ -107,27 +186,41 @@ function probe(command: Command, target: Target, key: (typeof keys)[number], rol
   const id = shipment ? 'SHP_1' : 'RSV_1';
   const organizationId = target === 'owned' ? ORG : OTHER;
   const consignee = target === 'consignee' ? ORG : 'ORG-C';
+  const issue = command === 'issue';
+  const row = {
+    ...active,
+    id,
+    organizationId,
+    version: 2,
+    createdBy: 'other-operator',
+    status: issue ? ('CONSUMED' as const) : ('RELEASED' as const),
+    endedAt,
+    updatedAt: endedAt,
+    endedBy: USER,
+  };
+  const movement = {
+    ...reserveMovement,
+    type: issue ? 'ISSUE' : 'RELEASE',
+    commandKeyHash: commandKeyHash(
+      issue ? ISSUE_RESERVATION_ENDPOINT : RELEASE_RESERVATION_ENDPOINT,
+      headers['idempotency-key'],
+    ),
+    reservedDelta: -row.quantity,
+    onHandDelta: issue ? -row.quantity : 0,
+    createdAt: endedAt,
+  };
   const findReservation = jest.fn(
     async ({ where }: { where: { organizationId: string; id: string } }) =>
       target !== 'missing' && where.organizationId === organizationId && where.id === id
-        ? {
-            id,
-            organizationId,
-            holderOrganizationId: ORG,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-            expiresAt: null,
-            endedAt: null,
-          }
+        ? row
         : null,
   );
-  const { context, access, prisma, store, create, read, stored, expectNoKeyAccess } = keyProbe(
-    key,
-    roles,
-    { id },
-    id,
-    findReservation,
-  );
+  const harness = keyProbe(key, roles, { id }, id, findReservation);
+  const { context, access, store, create, read, stored, expectNoKeyAccess, movements } = harness;
+  const expected = shipment ? { id } : toReservationView(row);
+  const retained = { ...stored, responseBody: expected };
+  read.mockResolvedValue(retained);
+  movements.mockResolvedValue([movement]);
   const findVisible = jest.fn(async (reader: Visibility, requested: string) =>
     target !== 'missing' &&
     requested === id &&
@@ -148,27 +241,20 @@ function probe(command: Command, target: Target, key: (typeof keys)[number], rol
     ),
     store,
   );
-  const reservations = new ReservationController(
-    new ReservationService(
-      new ReservationRepository(prisma),
-      unused,
-      unused,
-      access,
-      unused,
-      unused,
-      env,
-    ),
-    store,
-  );
-  const headers = { 'idempotency-key': 'test-command-key' };
-  const invoke = (): Promise<unknown> =>
+  const { controller: reservations, runLocked } = reservationProbe(harness);
+  const invoke = (dto: { expectedVersion?: number } = {}): Promise<unknown> =>
     runWithContext(context, (): Promise<unknown> =>
-      shipment ? shipments[command](id, {}, headers) : reservations[command](id, {}, headers),
+      shipment ? shipments[command](id, {}, headers) : reservations[command](id, dto, headers),
     );
   return {
     id,
     invoke,
-    stored,
+    expected,
+    row,
+    movement,
+    movements,
+    runLocked,
+    stored: retained,
     lookup: shipment ? findVisible : findReservation,
     create,
     read,
@@ -219,8 +305,8 @@ describe.each(commands)('%s authority before idempotency', (command) => {
     await expect(invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
   });
   it('checks visibility again after reading the retained response', async () => {
-    const { invoke, id, read, lookup } = probe(command, 'owned', 'retained');
-    await expect(invoke()).resolves.toEqual({ id });
+    const { invoke, expected, read, lookup } = probe(command, 'owned', 'retained');
+    await expect(invoke()).resolves.toEqual(expected);
     expect(lookup).toHaveBeenCalledTimes(2);
     expect(lookup.mock.invocationCallOrder[1]).toBeGreaterThan(read.mock.invocationCallOrder[0]!);
   });
@@ -361,5 +447,209 @@ describe.each(returnCommands)('return shipment %s authority before idempotency',
       return stored;
     });
     await expect(invoke()).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+  });
+});
+
+const invalidReplay = { status: 500, code: 'INTERNAL_ERROR' };
+
+describe.each(['issue', 'release'] as const)('%s retained evidence', (command) => {
+  it('only replays a transition from the requested version', async () => {
+    const p = probe(command, 'owned', 'retained');
+    const retry = (expectedVersion: number): Promise<unknown> => {
+      const requestHash = hashRequest({ caller: USER, body: { id: p.id, expectedVersion } });
+      p.read.mockResolvedValueOnce({ ...p.stored, requestHash });
+      return p.invoke({ expectedVersion });
+    };
+    await expect(retry(1)).resolves.toStrictEqual(p.expected);
+    await expect(retry(1)).resolves.toStrictEqual(p.expected);
+    await expect(retry(2)).rejects.toMatchObject(invalidReplay);
+    expect(p.runLocked).not.toHaveBeenCalled();
+  });
+
+  it('withholds the result without a command movement', async () => {
+    const p = probe(command, 'owned', 'retained');
+    p.movements.mockResolvedValue([]);
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.runLocked).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { id: 'RSV_2' },
+    { status: 'ACTIVE' },
+    { quantity: 4 },
+    { version: 1 },
+    { privateNote: 'private' },
+  ])('rejects a changed projection %j', async (patch) => {
+    const p = probe(command, 'owned', 'retained');
+    p.read.mockResolvedValue({ ...p.stored, responseBody: { ...p.expected, ...patch } });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.runLocked).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { organizationId: OTHER },
+    { reservationId: 'RSV_2' },
+    { type: 'RESERVE' },
+    { commandKeyHash: reserveHash },
+    { reservedDelta: 0 },
+    { onHandDelta: 1 },
+    { createdBy: 'another' },
+    { createdAt },
+  ])('requires the matching movement %j', async (patch) => {
+    const p = probe(command, 'owned', 'retained');
+    p.movements.mockResolvedValue([{ ...p.movement, ...patch }]);
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.runLocked).not.toHaveBeenCalled();
+  });
+
+  it('rejects a null status even on a 200 route', async () => {
+    const p = probe(command, 'owned', 'retained');
+    p.read.mockResolvedValue({ ...p.stored, responseStatus: null });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+
+  it('rechecks the operator after reading the key', async () => {
+    const roles = [OPERATOR];
+    const p = probe(command, 'owned', 'retained', roles);
+    p.read.mockImplementationOnce(async () => {
+      roles.length = 0;
+      return p.stored;
+    });
+    await expect(p.invoke()).rejects.toMatchObject({ status: 403, code: 'INSUFFICIENT_ROLE' });
+    expect(p.movements).not.toHaveBeenCalled();
+  });
+
+  it('checks the terminal state even if the stored view matches the row', async () => {
+    const p = probe(command, 'owned', 'retained');
+    const wrong = {
+      ...p.row,
+      status: command === 'issue' ? ('RELEASED' as const) : ('CONSUMED' as const),
+    };
+    Object.assign(p.row, wrong);
+    p.read.mockResolvedValue({ ...p.stored, responseBody: toReservationView(wrong) });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+});
+
+describe('retained reserve batch', () => {
+  const expiresAt = new Date('2026-03-01T10:20:00Z');
+  const first = { ...active, expiresAt };
+  const second = { ...first, id: 'RSV_2', stockItemId: 'item-2', quantity: 1 };
+  const expired = {
+    ...second,
+    status: 'EXPIRED',
+    endedBy: EXPIRY_ACTOR,
+    endedAt,
+    updatedAt: endedAt,
+    version: 2,
+  };
+  const dto = {
+    lines: [first, second].map(({ stockItemId, quantity }) => ({ stockItemId, quantity })),
+    expiresAt: '2026-03-01T13:50:00+03:30',
+  };
+  const a = toReservationView(first);
+  const b = toReservationView(second);
+  const responseBody = { reservations: [a, b] };
+  function retry(request = dto) {
+    const roles = [OPERATOR];
+    const p = keyProbe('retained', roles, request, active.id);
+    const { controller, runLocked } = reservationProbe(p);
+    const retained = { ...p.stored, responseBody };
+    p.read.mockResolvedValue(retained);
+    p.batch.mockResolvedValue([expired, first]);
+    p.movements.mockResolvedValue([
+      {
+        ...reserveMovement,
+        reservationId: second.id,
+        stockItemId: second.stockItemId,
+        reservedDelta: 1,
+      },
+      reserveMovement,
+    ]);
+    return {
+      ...p,
+      roles,
+      retained,
+      runLocked,
+      invoke: () => runWithContext(p.context, () => controller.reserve(request, headers)),
+    };
+  }
+
+  it('replays the ordered creation snapshots after expiry without running a command', async () => {
+    const p = retry();
+    await expect(p.invoke()).resolves.toStrictEqual(responseBody);
+    const where = {
+      organizationId: ORG,
+      commandKeyHash: reserveHash,
+      stockItemId: { in: [first.stockItemId, second.stockItemId] },
+    };
+    expect(p.batch).toHaveBeenCalledWith({ where });
+    expect(p.movements).toHaveBeenCalledWith({ where });
+    expect(p.runLocked).not.toHaveBeenCalled();
+  });
+
+  it.each(
+    [
+      [],
+      [a],
+      [b, a],
+      [a, a],
+      [a, b, b],
+      [a, { ...b, quantity: 3 }],
+      [{ ...a, privateNote: 'private' }, b],
+      [a, { ...b, status: 'EXPIRED' }],
+    ].map((reservations) => ({ reservations })),
+  )('withholds invalid lines %#', async (body) => {
+    const p = retry();
+    p.read.mockResolvedValue({ ...p.retained, responseBody: body });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.runLocked).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { responseStatus: 200 },
+    { state: 'UNKNOWN' },
+    { responseBody: { ...responseBody, privateNote: 'private' } },
+  ])('rejects invalid stored metadata %#', async (patch) => {
+    const p = retry();
+    p.read.mockResolvedValue({ ...p.retained, ...patch });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+
+  it.each([
+    { organizationId: OTHER },
+    { holderOrganizationId: OTHER },
+    { createdBy: 'another' },
+    { commandKeyHash: 'other' },
+    { orderReference: 'other' },
+    { expiresAt: null },
+    { version: 2 },
+  ])('requires owned creation evidence %j', async (patch) => {
+    const p = retry();
+    p.batch.mockResolvedValue([expired, { ...first, ...patch }]);
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+
+  it('rejects consistent records for a different requested quantity', async () => {
+    const lines = dto.lines.map((line) => ({ ...line, quantity: line.quantity + 1 }));
+    const p = retry({ ...dto, lines });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.runLocked).not.toHaveBeenCalled();
+  });
+
+  it('requires a movement for every input line', async () => {
+    const p = retry();
+    p.movements.mockResolvedValue([reserveMovement]);
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+
+  it('rechecks authority even when the stored batch is empty', async () => {
+    const p = retry();
+    p.read.mockImplementationOnce(async () => {
+      p.roles.length = 0;
+      return { ...p.retained, responseBody: { reservations: [] } };
+    });
+    await expect(p.invoke()).rejects.toMatchObject({ status: 403, code: 'INSUFFICIENT_ROLE' });
+    expect(p.batch).not.toHaveBeenCalled();
   });
 });

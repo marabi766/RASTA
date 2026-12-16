@@ -98,11 +98,7 @@ export class ReservationController {
       dto,
       201,
       (fence) => this.reservations.reserve(dto, { fence, keyHash }),
-      async (stored) => {
-        for (const reservation of stored.reservations) {
-          await this.reservations.assertVisible(reservation.id);
-        }
-      },
+      (stored) => this.reservations.assertReserveReplay(dto, keyHash, stored),
     );
     return result;
   }
@@ -140,7 +136,7 @@ export class ReservationController {
       { id, ...dto },
       200,
       (fence) => this.reservations.release(id, dto, { fence, keyHash }),
-      (stored) => this.reservations.assertVisible(stored.id),
+      (stored) => this.reservations.assertEndReplay('release', id, dto, keyHash, stored),
     );
     return result;
   }
@@ -179,7 +175,7 @@ export class ReservationController {
       { id, ...dto },
       200,
       (fence) => this.reservations.issue(id, dto, { fence, keyHash }),
-      (stored) => this.reservations.assertVisible(stored.id),
+      (stored) => this.reservations.assertEndReplay('issue', id, dto, keyHash, stored),
     );
     return result;
   }

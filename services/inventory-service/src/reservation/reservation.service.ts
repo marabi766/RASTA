@@ -20,6 +20,7 @@ import type {
   ReserveStockDto,
 } from './dto';
 import { ExpiryBacklog, ReservationExpiry, type ExpiryBatch } from './expiry';
+import { verifyEndReplay, verifyReserveReplay } from './replay';
 import { ReservationRepository, type ReservationRow } from './reservation.repository';
 import { canMove, isDue } from './reservation.state-machine';
 import { toReservationView } from './views';
@@ -388,9 +389,29 @@ export class ReservationService {
     return pageOf(rows, query.limit, toReservationView);
   }
 
-  /** Whether the caller may still see this reservation (the replay of a command). */
-  async assertVisible(id: string): Promise<void> {
-    await this.get(id);
+  async assertReserveReplay(dto: ReserveStockDto, keyHash: string, stored: unknown): Promise<void> {
+    const acting = this.access.assertOperator();
+    const items = dto.lines.map((line) => line.stockItemId);
+    const [rows, movements] = await Promise.all([
+      this.reservations.reservedBy(acting.organizationId, keyHash, items),
+      this.reservations.commandMovements(acting.organizationId, keyHash, items),
+    ]);
+    verifyReserveReplay({ acting, keyHash, movements, stored }, dto, rows);
+  }
+
+  async assertEndReplay(
+    kind: 'release' | 'issue',
+    id: string,
+    dto: EndReservationDto,
+    keyHash: string,
+    stored: unknown,
+  ): Promise<void> {
+    const acting = this.access.assertOperator();
+    const row = await this.owned(acting.organizationId, id);
+    const movements = await this.reservations.commandMovements(acting.organizationId, keyHash, [
+      row.stockItemId,
+    ]);
+    verifyEndReplay({ acting, keyHash, movements, stored }, kind, id, dto, row);
   }
 }
 
