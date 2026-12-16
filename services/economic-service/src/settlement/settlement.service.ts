@@ -26,7 +26,8 @@ import {
   settlementsCompletedTotal,
 } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { ENV } from '../tokens';
+import { ENV, PAYMENT_PROVIDER } from '../tokens';
+import { assertOrderProvider, type ProviderMode } from '../transaction/order-provider';
 import type { DraftEntry } from '../ledger/journal';
 import type { IdempotentAnswer } from '../shared/idempotency';
 import {
@@ -113,6 +114,7 @@ export class SettlementService {
     private readonly commissions: CommissionService,
     private readonly hierarchy: OrganizationHierarchy,
     @Inject(ENV) private readonly env: EconomicEnv,
+    @Inject(PAYMENT_PROVIDER) private readonly provider: ProviderMode,
   ) {}
 
   /**
@@ -201,6 +203,8 @@ export class SettlementService {
       transaction.organizationId,
       this.hierarchy,
     );
+
+    assertOrderProvider(transaction.transactionType, this.provider);
 
     // Hoisted to a local so the narrowing survives the awaits below. A
     // top-up has no counterparty and never reaches settlement; anything else

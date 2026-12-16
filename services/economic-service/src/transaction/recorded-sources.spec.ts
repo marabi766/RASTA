@@ -156,10 +156,14 @@ describe('recording without a business line while settlement fails closed (docs/
 
 describe('the capability the saga trusts its order row on (FU-233)', () => {
   it('advertises orderHoldDeadlineRequired, asked of the D-150 rule itself', () => {
-    const controller = new TransactionController(null as never, null as never);
+    const controller = new TransactionController(
+      { isSimulated: () => false } as never,
+      null as never,
+    );
     expect(refusesUnfencedOrderHold()).toBe(true);
     expect(controller.capabilities()).toEqual({
       heldProven: true,
+      simulated: false,
       orderHoldDeadlineRequired: true,
     });
   });

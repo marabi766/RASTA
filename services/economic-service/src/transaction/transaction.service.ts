@@ -26,7 +26,8 @@ import { CommissionService } from '../commission/commission.service';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { financialTransactionDuration, transactionsCreatedTotal } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { ENV } from '../tokens';
+import { ENV, PAYMENT_PROVIDER } from '../tokens';
+import { assertOrderProvider, type ProviderMode } from '../transaction/order-provider';
 import type { IdempotentAnswer } from '../shared/idempotency';
 import { databaseNow } from '../shared/database-clock';
 import type { BusinessLine, Prisma, TransactionStatus, TransactionType } from '../generated/prisma';
@@ -66,7 +67,12 @@ export class TransactionService {
     private readonly ledger: LedgerService,
     private readonly commissions: CommissionService,
     private readonly hierarchy: OrganizationHierarchy,
+    @Inject(PAYMENT_PROVIDER) private readonly provider: ProviderMode,
   ) {}
+
+  isSimulated(): boolean {
+    return this.provider.simulated === true;
+  }
 
   // ==========================================================================
   // Creating
@@ -110,6 +116,8 @@ export class TransactionService {
     ) {
       throw new RastaError(ERROR_CODES.BUSINESS_LINE_REQUIRED, BUSINESS_LINE_REQUIRED_MESSAGE);
     }
+
+    assertOrderProvider(dto.transactionType, this.provider);
 
     // Resolved *before* the transaction opens, and that placement is the fix
     // for a real defect the concurrency suite caught: `getOrOpen` opens its own
@@ -561,6 +569,7 @@ export class TransactionService {
         const transaction = await this.repository.lockForUpdate(tx, transactionId);
         if (!transaction) throw RastaError.notFound('Transaction', transactionId);
         const lockedRowAuthority = await this.authorizeAct(transaction, 'REFUND');
+        assertOrderProvider(transaction.transactionType, this.provider);
 
         const target = nextStatus(transactionId, transaction.status, 'REFUND');
 
@@ -701,6 +710,7 @@ export class TransactionService {
       // lock is taken after the row's, so this answer is already the last
       // thing read before the write — nothing to ask again (docs/23 D-054).
       const authority = await this.authorizeAct(transaction, event);
+      if (event !== 'DISPUTE') assertOrderProvider(transaction.transactionType, this.provider);
 
       // A resolution goes where the transaction's recorded authority stands,
       // read with the lock above — never further (D-083, `resolvedStatus`).

@@ -1,4 +1,14 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AllowService, RastaError, Roles, getContext, zodPipe } from '@rasta/nest-common';
 import {
@@ -109,6 +119,7 @@ export class TransactionController {
 
   /** Before `:id`, which an older release answers this path with: a 404, so not capable. */
   @Get('capabilities')
+  @Header('Cache-Control', 'no-store')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @AllowService('marketplace-service')
   @ApiOperation({
@@ -119,8 +130,12 @@ export class TransactionController {
       'hold without `holdNotAfter` is refused (D-150); the saga takes its order row as proof ' +
       'that no hold can land only while this answers true (FU-233). No tenant data.',
   })
-  capabilities() {
-    return { heldProven: true, orderHoldDeadlineRequired: refusesUnfencedOrderHold() };
+  capabilities(): { heldProven: boolean; simulated: boolean; orderHoldDeadlineRequired: boolean } {
+    return {
+      heldProven: true,
+      simulated: this.transactions.isSimulated(),
+      orderHoldDeadlineRequired: refusesUnfencedOrderHold(),
+    };
   }
 
   @Get(':id')

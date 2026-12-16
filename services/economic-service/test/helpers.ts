@@ -205,6 +205,7 @@ export function wire(prisma: PrismaService, env: EconomicEnv = testEnv()): Wirin
     ledger,
     commissions,
     hierarchy,
+    { simulated: true },
   );
   const rewards = new RewardService(prisma, ledger, wallets, env);
   const settlements = new SettlementService(
@@ -216,6 +217,7 @@ export function wire(prisma: PrismaService, env: EconomicEnv = testEnv()): Wirin
     commissions,
     hierarchy,
     env,
+    { simulated: true },
   );
 
   const paymentReconciliation = new PaymentReconciliationRepository(prisma, env);

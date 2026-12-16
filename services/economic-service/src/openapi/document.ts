@@ -341,8 +341,12 @@ const RETRY_AFTER_HEADER = {
 const OTHER_VIEW_SCHEMAS: Record<string, JsonSchema> = {
   TransactionCapabilities: {
     type: 'object',
-    required: ['heldProven', 'orderHoldDeadlineRequired'],
+    required: ['heldProven', 'orderHoldDeadlineRequired', 'simulated'],
     properties: {
+      simulated: {
+        type: 'boolean',
+        description: 'Only true permits new marketplace order financial commands.',
+      },
       heldProven: {
         type: 'boolean',
         description:
