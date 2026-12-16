@@ -3,9 +3,12 @@
 This opt-in suite renders the Persian discovery list and detail server pages in Node.
 The web client talks over HTTP to the built gateway and the procurement Nest application.
 Each run creates an ephemeral loopback issuer, RSA key pair, services and fixture data.
-The same signed subject has different roles across organizations. The portal session,
-Next redirect boundary and unrelated shell components are test doubles. The real gateway
-and procurement guards, read projections and quotation command checks run in a child process.
+The same signed subject has different roles across organizations. A bare detail link
+passes through the Persian login page, login handler, local PKCE exchange, callback
+and encrypted session reader. Next cookie delivery, redirects and unrelated shell
+components are test doubles. Each organization change starts a fresh sign-in.
+The real gateway and procurement guards, read projections and quotation command
+checks run in a child process.
 
 Run in Bash from the repository root with installed workspace dependencies.
 Rebuild the gateway after changing its sources. Generation requires no database.
@@ -23,42 +26,85 @@ revision checking one millisecond before close (409) and fail on the window at e
 and one millisecond later (422). A successful write fails the test. The RFQ stays
 published across all three cases to isolate the clock check from the close sweeper.
 
+The test observes serialized responses, headers and request URLs at both HTTP hops
+before the portal can filter data. It checks rendered HTML, login redirects, error
+envelopes, web console calls and both child output streams for seeded price, answer
+and ciphertext markers. Both services must emit logs. The public withdrawal path
+contains `quotations`, so errors may echo that route but never a quotations field.
+Observations stay in memory. No request headers are copied into the observations.
+
 ## Local evidence
 
-Base `6753f3eb08a4d6e7d78e5d02df21567f0c99f0bf`, 2026-12-16 UTC.
-Prisma 6.19.3 generated locally. All seven focused runs exited 0, with 344 tests
-in 20 suites, no skips and no coverage measurement. The loopback run passed 8/8
-in 6.769 s. Reproduce the other six groups below in the same shell.
+Tested code `4f3b6ced2f07974f625699e24fc4e33de0b1643d`,
+tree `730c49be67df5c82e8de685b0021fe7614e10479`, on clean base
+`6e7408e7f400671645346375717d925eb6da00f7` in the isolated provincial fork.
+The code commit changed only `apps/web/src/test/procurement/rfq-loopback.integration.ts`
+(+195/−35) and `services/procurement-service/test/rfq-loopback.ts` (+32/−2).
+No untracked files. The following documentation commit records these results only.
+
+All times are UTC on 2026-12-16. The four final Jest runs passed 345 tests in
+20 suites with zero skips. Coverage was not measured. This table records the
+terminal summaries. Raw logs and synthetic HTTP payloads were not saved.
+
+| Check                       | Start–end         | Exit | Result                       |
+| --------------------------- | ----------------- | ---- | ---------------------------- |
+| Gateway build               | 05:19:34–05:19:39 | 0    | Compiled                     |
+| Web loopback                | 05:24:55–05:25:04 | 0    | 9/9, 1 suite, 6.987 s        |
+| ESLint on both test files   | 05:24:56–05:25:10 | 0    | Clean                        |
+| Web typecheck               | 05:26:10–05:26:24 | 0    | Clean                        |
+| Procurement typecheck       | 05:26:11–05:26:37 | 0    | Clean                        |
+| Procurement Jest            | 05:26:35–05:26:54 | 0    | 200/200, 12 suites, 15.868 s |
+| Web Jest                    | 05:26:37–05:26:50 | 0    | 115/115, 5 suites, 9.593 s   |
+| Event contracts             | 05:27:00–05:27:02 | 0    | 21/21, 2 suites, 0.798 s     |
+| Web build                   | 05:27:01–05:28:35 | 0    | Compiled                     |
+| Procurement build           | 05:27:05–05:27:12 | 0    | Prisma 6.19.3 and TypeScript |
+| Prettier on both test files | 05:27:17–05:27:19 | 0    | Clean                        |
+| Procurement lint            | 05:27:48–05:28:11 | 0    | Clean                        |
+
+Commands below use the installed offline workspace, generated client and same
+loopback command shown above. Run from the repository root in Bash.
 
 ```bash
-focused_jest() { timeout --kill-after=20s 12m pnpm exec jest --runInBand --runTestsByPath "$@"; }
-(
-  cd services/procurement-service || exit 1
-  focused_jest src/quotation/quotation.spec.ts src/rfq/{early-rejection,key-provider,rfq-close.sweeper,rfq.state-machine,supplier-standing.client}.spec.ts # 104 passed, 9.313 s
-  focused_jest src/shared/idempotency{,-replay-wait}.spec.ts src/prisma/tenant-scope.spec.ts # 41 passed, 5.687 s
-  focused_jest src/demand/{aggregation-window.sweeper,demand.state-machine}.spec.ts # 32 passed, 2.334 s
-  focused_jest src/access/access.spec.ts # 23 passed, 2.625 s
-)
-(cd packages/contracts && focused_jest src/events/procurement-{rfq,quotation}.spec.ts) # 21 passed, 1.771 s
-(cd apps/web && focused_jest src/app/procurement/discovery/{routes,discovery}.spec.tsx src/server/{rfqs,demands,demand-commands.contract}.spec.ts) # 115 passed, 5.462 s
+export COREPACK_ENABLE_NETWORK=0 npm_config_offline=true
+bounded() { timeout --kill-after=20s 12m "$@"; }
+focused_jest() { bounded pnpm exec jest --runInBand --runTestsByPath "$@"; }
+bounded pnpm --filter @rasta/api-gateway run build
+(cd apps/web && focused_jest src/test/procurement/rfq-loopback.integration.ts --testRegex='rfq-loopback\.integration\.ts$')
+files=(apps/web/src/test/procurement/rfq-loopback.integration.ts services/procurement-service/test/rfq-loopback.ts)
+bounded pnpm exec eslint "${files[@]}"
+(cd apps/web && bounded pnpm typecheck)
+(cd services/procurement-service && bounded pnpm typecheck)
+(cd services/procurement-service && focused_jest src/quotation/quotation.spec.ts src/rfq/{early-rejection,key-provider,rfq-close.sweeper,rfq.state-machine,supplier-standing.client}.spec.ts src/shared/idempotency{,-replay-wait}.spec.ts src/prisma/tenant-scope.spec.ts src/demand/{aggregation-window.sweeper,demand.state-machine}.spec.ts src/access/access.spec.ts)
+(cd apps/web && focused_jest src/app/procurement/discovery/{routes,discovery}.spec.tsx src/server/{rfqs,demands,demand-commands.contract}.spec.ts)
+(cd packages/contracts && focused_jest src/events/procurement-{rfq,quotation}.spec.ts)
+(cd apps/web && bounded env NEXT_TELEMETRY_DISABLED=1 CIRCLE_NODE_TOTAL=2 pnpm build)
+(cd services/procurement-service && bounded env NEXT_TELEMETRY_DISABLED=1 CIRCLE_NODE_TOTAL=2 pnpm build)
+bounded pnpm exec prettier --check "${files[@]}"
+(cd services/procurement-service && bounded pnpm lint)
 ```
 
-The quotation/RFQ group finished at 04:59:21 UTC. The final loopback run
-finished before package checks started at 05:09:11 UTC. In procurement and web,
-`pnpm typecheck` and `NEXT_TELEMETRY_DISABLED=1 CIRCLE_NODE_TOTAL=2 pnpm build`
-exited 0 by 05:12:02 UTC. Procurement `pnpm lint` and focused ESLint passed.
-The initial web package lint exited 134 at 05:12:12 UTC with
-`Reached heap limit Allocation failed - JavaScript heap out of memory`.
+Two earlier loopback attempts on intermediate edits exited 1. At 05:23:06–05:23:20
+Jest reported `Exceeded timeout of 5000 ms for a hook.` during teardown. The test
+now awaits child exit and stream completion separately. At 05:23:52–05:24:00
+`expectNotDisclosed` matched `quotations` in the withdrawal error path. The field
+and value checks above distinguish this public path from quotation content.
+Neither attempt counts as a pass.
 
-Earlier fixture failures were corrected before the final run. Startup probing exposed
-`participant.stop is not a function`. Four read assertions hit the disclosure guard
-on the numeric substring. Two assertions then assumed the supplier API hid
-`aggregationId` and expected 403 for foreign detail (received 404). Both projections
-include the identifier, while the portal shows the link only to buyers. The wrong role
-receives 403 on the supplier list. The web test now uses the approved credential
-transport and keeps test token generation under `src/test`.
+### Security review
+
+The buyer sees the invitation list in the API. The invited supplier receives the
+foreign RFQ without invitees. Both projections include `aggregationId`. Only the
+buyer page renders the aggregation link. An old buyer context gives the invited
+supplier only its own view. Switching to an uninvited supplier or another buyer
+conceals the detail. Missing or tampered tokens return 401, a nonmember request
+returns 403, and a wrong role receives 403 on the supplier list. Each deadline
+probe repeats the invited refusal with the same idempotency key. No seeded
+quotation values surfaced in the checked channels. No financial operation ran.
 
 ## Blocking finding outside RFQ
+
+The base revision recorded the following package-wide lint failure. This run
+checked both changed files and did not rerun full web lint.
 
 In apps/web, `NODE_OPTIONS=--max-old-space-size=3584 timeout --kill-after=20s 12m pnpm lint`
 ran 05:12:24–05:14:07 UTC and exited 1 with 12 errors, 0 warnings on unchanged files.
@@ -72,7 +118,8 @@ src/app/work-report/page.tsx (49, 56, 63) and src/ui/form/JalaliDateInput.tsx
 `quotation.int-spec.ts` requires migrated PostgreSQL and a separate owner connection
 for cleanup. This run cannot establish real locks, transaction rollback, audit or
 outbox persistence, successful writes or committed replay. Browser login, cookie
-switching and CSRF require a separate browser run. No production behavior changed.
+switching and CSRF require a separate browser run. Independent review, the combined
+journey check and required CI gates remain pending. No production behavior changed.
 
 ## STATUS SELF-CHECK
 
@@ -87,9 +134,9 @@ switching and CSRF require a separate browser run. No production behavior change
 | 7    | Yes     | Wrong role and uninvited supplier denied at every deadline.                       |
 | 8    | Yes     | Empty lists require null nextCursor. Direct IDs checked independently.            |
 | 9    | Yes     | Supplier list denial distinguished from empty authorized list.                    |
-| 10   | Yes     | Saved invitation context switched from ORG-B to ORG-C.                            |
+| 10   | Yes     | Fresh sessions switch B to C and A to B or E with saved context.                  |
 | 11   | Yes     | Missing and tampered bearer rejected. Unsupported fixture operations throw.       |
-| 12   | Yes     | Compare list, detail, HTML and refusal data against seeded quotation markers.     |
+| 12   | Yes     | Inspect HTML, both HTTP hops, redirects, refusal data and logs for seeded values. |
 | 13   | Yes     | Second buyer, uninvited supplier and nonmember of an invited organization denied. |
 | 14   | No      | No analytics or aggregate disclosure changes.                                     |
 | 15   | No      | Fixture refuses domain writes and publishes no events.                            |
