@@ -124,7 +124,7 @@ export class AggregationRfqController {
       { id, ...dto },
       201,
       (fence) => this.rfqs.issue(id, dto, fence),
-      (stored) => this.rfqs.assertIssueVisible(stored.id),
+      { project: (stored) => this.rfqs.replayIssue(id, dto, stored) },
     );
     return result;
   }
@@ -185,7 +185,7 @@ export class RfqController {
       { id },
       200,
       (fence) => this.rfqs.close(id, fence),
-      (stored) => this.rfqs.assertCommandVisible(stored.id),
+      { project: (stored) => this.rfqs.replayCommand(id, { command: 'close' }, stored) },
     );
     return result;
   }
@@ -216,7 +216,7 @@ export class RfqController {
       { id, ...dto },
       200,
       (fence) => this.rfqs.cancel(id, dto, fence),
-      (stored) => this.rfqs.assertCommandVisible(stored.id),
+      { project: (stored) => this.rfqs.replayCommand(id, { command: 'cancel', dto }, stored) },
     );
     return result;
   }

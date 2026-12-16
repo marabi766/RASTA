@@ -32,7 +32,7 @@ import {
   type IdempotentRequest,
 } from '../shared/idempotency';
 import { ENV, RFQ_KEY_PROVIDER } from '../tokens';
-import { criteriaDigest, type IssueRfqDto } from './dto';
+import { criteriaDigest, type IssueRfqDto, type RfqView } from './dto';
 import { EnvKekProvider, type RequestDigestContext } from './key-provider';
 import { RfqClose } from './rfq-close';
 import { AggregationRfqController, RfqController } from './rfq.controller';
@@ -69,6 +69,75 @@ const issueBody: IssueRfqDto = {
   ],
   invitedSupplierOrganizationIds: [supplier],
 };
+const issued: RfqView = {
+  id: rfqId,
+  organizationId: buyer,
+  aggregationId,
+  productId: 'PRD_TEST',
+  totalQuantity: 1,
+  status: 'PUBLISHED',
+  procurementNature: issueBody.procurementNature,
+  quotationClosingAt: issueBody.quotationClosingAt,
+  criteria: issueBody.criteria,
+  criteriaDigest: criteriaDigest(issueBody.criteria),
+  invitedSupplierOrganizationIds: [supplier],
+  issuedAt: rfq.issuedAt.toISOString(),
+  closedAt: null,
+  cancelledAt: null,
+  cancelReasonCode: null,
+  version: 1,
+  cancelReason: null,
+};
+const closed: RfqView = {
+  ...issued,
+  status: 'CLOSED',
+  version: 2,
+  closedAt: issueBody.quotationClosingAt,
+};
+const cancelBody = { expectedVersion: 2, reasonCode: 'BUYER_REQUEST' };
+const cancelled: RfqView = {
+  ...closed,
+  status: 'CANCELLED',
+  version: 3,
+  cancelledAt: '2030-01-02T00:00:00.000Z',
+  cancelReasonCode: cancelBody.reasonCode,
+};
+function buyerRow(view: RfqView) {
+  return {
+    ...view,
+    issuedAt: new Date(view.issuedAt),
+    quotationClosingAt: new Date(view.quotationClosingAt),
+    closedAt: view.closedAt ? new Date(view.closedAt) : null,
+    cancelledAt: view.cancelledAt ? new Date(view.cancelledAt) : null,
+  };
+}
+
+function quotationReplay(path: string, body: object) {
+  const withdrawn = path.endsWith('/withdraw');
+  const snapshot = {
+    organizationId: buyer,
+    invited: true,
+    quotationId,
+    status: withdrawn ? 'WITHDRAWN' : 'SUBMITTED',
+    revision: !withdrawn && 'expectedRevision' in body ? 2 : 1,
+    receivedAt: rfq.issuedAt,
+    withdrawnAt: withdrawn ? rfq.issuedAt : null,
+    receipt: 'a'.repeat(64),
+    contentCommitment: 'b'.repeat(64),
+  };
+  const stored = {
+    rfqId,
+    quotationId,
+    status: snapshot.status,
+    revision: snapshot.revision,
+    receivedAt: snapshot.receivedAt.toISOString(),
+    withdrawnAt: snapshot.withdrawnAt?.toISOString() ?? null,
+    receipt: snapshot.receipt,
+    contentCommitment: snapshot.contentCommitment,
+  };
+  return { snapshot, stored };
+}
+
 const quote = {
   content: {
     unitPriceMinor: '82912345',
@@ -85,7 +154,7 @@ const routes: ['get' | 'post' | 'put', string, string, number, object?][] = [
   ['put', mine, supplier, 200, { ...quote, expectedRevision: 1 }],
   ['post', `${mine}/withdraw`, supplier, 200, { expectedRevision: 1 }],
   ['post', `${detail}/close`, buyer, 200],
-  ['post', `${detail}/cancel`, buyer, 200, { expectedVersion: 1, reasonCode: 'BUYER_REQUEST' }],
+  ['post', `${detail}/cancel`, buyer, 200, cancelBody],
 ];
 
 function profile(...modules: string[]): string {
@@ -127,17 +196,29 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
       _body: unknown,
       _status: number,
       _work: (fence: ClaimFence<object>) => Promise<object>,
-      visible: (stored: object) => Promise<void>,
+      replay: { project(stored: unknown): Promise<object> },
     ): Promise<{ result: object; executed: boolean }> => {
-      const result = endpoint.includes('/quotations/') ? { rfqId, quotationId } : { id: rfqId };
-      await visible(result);
-      return { result, executed: false };
+      let stored: object;
+      if (endpoint.includes('/quotations/')) {
+        const quotation = quotationReplay(endpoint, _body as object);
+        receiptSnapshot.mockResolvedValueOnce(quotation.snapshot);
+        stored = quotation.stored;
+      } else {
+        stored = endpoint.endsWith('/close')
+          ? closed
+          : endpoint.endsWith('/cancel')
+            ? cancelled
+            : issued;
+      }
+      return { result: await replay.project(stored), executed: false };
     },
   );
   const findAggregation = jest.fn().mockResolvedValue({
     id: aggregationId,
     organizationId: buyer,
     status: 'RFQ_ISSUED',
+    rfqId,
+    version: issueBody.expectedVersion + 1,
   });
   const repository = {
     listRfqs: jest.fn().mockResolvedValue([]),
@@ -145,11 +226,15 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     criteriaOf: jest.fn().mockResolvedValue(new Map()),
     invitationsOf: jest.fn().mockResolvedValue(new Map()),
     // Deliberately return the buyer's row even to a different tenant.
-    findRfq: jest.fn().mockResolvedValue(rfq),
+    findRfq: jest.fn().mockResolvedValue(buyerRow(cancelled)),
     lockRfq: jest.fn(),
     moveRfq: jest.fn(),
     countStandingQuotations: jest.fn().mockResolvedValue(0),
-    buyerRecord: jest.fn().mockResolvedValue({ rfq, criteria: [] }),
+    buyerRecord: jest.fn().mockImplementation((current: unknown) => ({
+      rfq: current,
+      criteria: issueBody.criteria,
+      invitations: [{ supplierOrganizationId: supplier }],
+    })),
     invitedRecord: jest.fn(async (org: string) => (org === supplier ? { rfq } : null)),
   };
   const findOwn = jest.fn().mockResolvedValue({ id: quotationId });
@@ -359,33 +444,15 @@ it('checks the configured issuer before fresh, conflicting and replayed keys aft
   );
   try {
     const client = api(app, buyer);
-    const issueRfq = jest.spyOn(app.get(RfqService), 'issue').mockResolvedValue({
-      id: rfqId,
-      organizationId: buyer,
-      aggregationId,
-      productId: 'PRD_TEST',
-      totalQuantity: 1,
-      status: 'PUBLISHED',
-      procurementNature: issueBody.procurementNature,
-      quotationClosingAt: issueBody.quotationClosingAt,
-      criteria: issueBody.criteria,
-      criteriaDigest: criteriaDigest(issueBody.criteria),
-      invitedSupplierOrganizationIds: [supplier],
-      issuedAt: rfq.issuedAt.toISOString(),
-      closedAt: null,
-      cancelledAt: null,
-      cancelReasonCode: null,
-      version: 1,
-    });
+    const issueRfq = jest.spyOn(app.get(RfqService), 'issue').mockResolvedValue(issued);
     // One buyer and actor. Run the controller's work on a miss and its ownership check on a hit.
     const stored = new Map<string, { hash: string; result: object }>();
-    execute.mockImplementation(async (_endpoint, { key }, body, _status, work, visible) => {
+    execute.mockImplementation(async (_endpoint, { key }, body, _status, work, replay) => {
       const hash = hashRequest(body);
       const hit = stored.get(key);
       if (hit) {
         if (hit.hash !== hash) throw RastaError.idempotencyKeyReused();
-        await visible(hit.result);
-        return { result: hit.result, executed: false };
+        return { result: await replay.project(hit.result), executed: false };
       }
       const result = await work({ hold: jest.fn(), complete: jest.fn() });
       stored.set(key, { hash, result });
@@ -422,18 +489,113 @@ it('checks the configured issuer before fresh, conflicting and replayed keys aft
   }
 });
 
-it.each([
-  { path: issue, id: aggregationId, body: issueBody, status: 201 },
-  { path: `${detail}/close`, id: rfqId, body: {}, status: 200 },
-  {
-    path: `${detail}/cancel`,
-    id: rfqId,
-    body: { expectedVersion: 1, reasonCode: 'BUYER_REQUEST' },
-    status: 200,
+const buyerCommands = [
+  { path: issue, id: aggregationId, body: issueBody, status: 201, stored: issued },
+  { path: `${detail}/close`, id: rfqId, body: {}, status: 200, stored: closed },
+  { path: `${detail}/cancel`, id: rfqId, body: cancelBody, status: 200, stored: cancelled },
+];
+
+it.each(buyerCommands)(
+  'rejects inconsistent retained responses for $path even when both RFQs are visible',
+  async ({ path, id, body, status, stored }) => {
+    const { app, execute, repository, enqueue } = await start(profile('procurement', 'rfq'));
+    try {
+      const other = 'RFQ_01H00000000000000000000001';
+      repository.findRfq.mockImplementation((target: string) =>
+        buyerRow({ ...cancelled, id: target }),
+      );
+      const wrongOutcome = stored.status === 'PUBLISHED' ? closed : issued;
+      const cases = [
+        { response: stored, http: 500 },
+        { response: { ...stored, id: other } },
+        { response: { ...stored, organizationId: 'ORG_OTHER' } },
+        { response: { ...stored, aggregationId: 'AGG_OTHER' } },
+        { response: wrongOutcome },
+        { response: { ...stored, version: stored.version + 1 } },
+        { response: { ...stored, privateKey: 'private-extra' } },
+        { response: { ...stored, criteria: [{ ...stored.criteria[0], note: 'private-extra' }] } },
+        { response: { ...stored, invitedSupplierOrganizationIds: [otherSupplier] } },
+        { response: { ...stored, cancelReason: 'private-extra' } },
+        { response: { id: rfqId } },
+      ];
+      for (const { response, http } of cases) {
+        const { store, retained } = keyStore(app, response, http ?? status, ({ userId }) =>
+          hashRequest({ caller: userId, body: { id, ...body } }),
+        );
+        execute.mockImplementation((...args) => store.execute(...args));
+        const denied = await api(app, buyer)
+          .post(path)
+          .set('Idempotency-Key', retained)
+          .send(body)
+          .expect(500);
+        expect(denied.body.code).toBe('INTERNAL_ERROR');
+        expect(denied.text).not.toMatch(/private-extra|ORG_OTHER|AGG_OTHER/);
+        expect(denied.text).not.toContain(other);
+        expect(denied.text).not.toContain(supplier);
+      }
+      expect(repository.findRfq).not.toHaveBeenCalledWith(other);
+      expect(repository.moveRfq).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
   },
-])(
+);
+
+it('rejects intact receipts that do not match the issue or cancellation request', async () => {
+  const { app, findRfq, enqueue } = await start(profile('procurement', 'rfq'));
+  try {
+    for (const change of [
+      { expectedVersion: issueBody.expectedVersion + 1 },
+      { invitedSupplierOrganizationIds: [otherSupplier] },
+      { criteria: [{ ...issueBody.criteria[0], label: 'Different criterion' }] },
+      { quotationClosingAt: '2031-01-01T00:00:00.000Z' },
+    ]) {
+      await api(app, buyer)
+        .post(issue)
+        .send({ ...issueBody, ...change })
+        .expect(500);
+    }
+    findRfq.mockResolvedValueOnce(buyerRow({ ...cancelled, aggregationId: 'AGG_OTHER' }));
+    await api(app, buyer).post(issue).send(issueBody).expect(500);
+    for (const change of [
+      { expectedVersion: 1 },
+      { reasonCode: 'OTHER' },
+      { reason: 'different reason' },
+    ]) {
+      await api(app, buyer)
+        .post(`${detail}/cancel`)
+        .send({ ...cancelBody, ...change })
+        .expect(500);
+    }
+    expect(enqueue).not.toHaveBeenCalled();
+  } finally {
+    await app.close();
+  }
+});
+
+it('replays a no-op close only when its status and version were reached', async () => {
+  const { app, findRfq, execute, enqueue } = await start(profile('procurement', 'rfq'));
+  try {
+    const evaluating: RfqView = { ...closed, status: 'EVALUATING', version: 3 };
+    const { store, retained } = keyStore(app, evaluating, 200, ({ userId }) =>
+      hashRequest({ caller: userId, body: { id: rfqId } }),
+    );
+    execute.mockImplementation((...args) => store.execute(...args));
+    const retry = () => api(app, buyer).post(`${detail}/close`).set('Idempotency-Key', retained);
+    // Cancellation at version 3 rules out evaluation at that same version.
+    await retry().expect(500);
+    findRfq.mockResolvedValue(buyerRow({ ...evaluating, status: 'EVALUATED', version: 4 }));
+    await retry().expect(200, evaluating);
+    expect(enqueue).not.toHaveBeenCalled();
+  } finally {
+    await app.close();
+  }
+});
+
+it.each(buyerCommands)(
   'authorizes $path before fresh, conflicting and retained keys',
-  async ({ path, id, body, status }) => {
+  async ({ path, id, body, status, stored }) => {
     const issuer = 'PROCUREMENT_USER';
     const { app, buyerRoles, execute, findRfq, findAggregation, calls } = await start(
       profile('procurement', 'rfq'),
@@ -441,7 +603,7 @@ it.each([
       issuer,
     );
     try {
-      const stored = { id: rfqId, invitedSupplierOrganizationIds: [supplier] };
+      // All three original responses must still replay after cancellation.
       const { fresh, conflict, retained, idempotencyKey, transaction, store } = keyStore(
         app,
         stored,
@@ -573,6 +735,7 @@ it.each([
       const send = () => api(app, buyer).post(`${detail}/${command}`).send(body);
       const first = await send().expect(200);
       expect(first.body).toMatchObject({ id: rfqId, status, version: 2 });
+      repository.findRfq.mockResolvedValue(buyerRow(first.body));
       await send().expect(200, first.body);
       expect(repository.lockRfq).toHaveBeenCalledWith(tx, buyer, rfqId);
       expect(repository.lockRfq).toHaveBeenCalledTimes(1);
@@ -606,11 +769,12 @@ it.each([
 ] as const)(
   'checks the invitation before key access for quotation $command',
   async ({ method, path, body }) => {
-    const { app, keys, repository, execute, findOwn, enqueue } = await start(
+    const { app, keys, repository, execute, findOwn, receiptSnapshot, enqueue } = await start(
       profile('procurement', 'rfq'),
     );
     try {
-      const stored = { rfqId, quotationId };
+      const { stored, snapshot } = quotationReplay(path, body);
+      receiptSnapshot.mockResolvedValueOnce(snapshot);
       const { fresh, conflict, retained, idempotencyKey, transaction, store } = keyStore(
         app,
         stored,
@@ -622,7 +786,7 @@ it.each([
         api(app, org)[method](path).set('Idempotency-Key', key).send(body);
 
       await send(retained).expect(200, stored);
-      expect(findOwn).toHaveBeenCalledWith(expect.anything(), rfq, supplier);
+      expect(receiptSnapshot).toHaveBeenCalledWith(expect.anything(), supplier, rfqId, true);
       const reused = await send(conflict).expect(409);
       expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
 
@@ -644,11 +808,18 @@ it.each([
           });
         }
       }
-      for (const call of [execute, transaction, ...Object.values(idempotencyKey), findOwn, enqueue])
+      for (const call of [
+        execute,
+        transaction,
+        ...Object.values(idempotencyKey),
+        findOwn,
+        receiptSnapshot,
+        enqueue,
+      ])
         expect(call).not.toHaveBeenCalled();
 
       // Access can change while a duplicate waits for the original claim.
-      repository.invitedRecord.mockResolvedValueOnce({ rfq }).mockResolvedValueOnce(null);
+      receiptSnapshot.mockResolvedValueOnce(null);
       await send(retained).expect(404);
       expect(execute).toHaveBeenCalledTimes(1);
       expect(findOwn).not.toHaveBeenCalled();

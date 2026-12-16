@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, currentActor, getContext } from '@rasta/nest-common';
 import { SealingError, generateSealingKeyPair } from '@rasta/sealing';
-import type { DemandAggregation } from '../generated/prisma';
+import type { DemandAggregation, Rfq } from '../generated/prisma';
 import { ProcurementAccess, assertOwnedBy, type RfqCaller } from '../access/access';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
@@ -22,6 +22,7 @@ import {
   type RfqView,
 } from './dto';
 import type { RfqKeyProvider, WrappedKey } from './key-provider';
+import { projectRfqReplay, type BuyerCommand } from './replay';
 import { RfqClose } from './rfq-close';
 import { RfqRepository } from './rfq.repository';
 import {
@@ -362,24 +363,51 @@ export class RfqService {
     );
   }
 
-  /**
-   * Whether the caller may still see what a stored issue named: the rule a fresh issue applies (the
-   * issuer's roles, its own organization), checked before the stored answer is replayed.
-   */
-  async assertIssueVisible(rfqId: string): Promise<void> {
+  /** Resolve the target from the buyer's aggregation after the claim wait, never from stored JSON. */
+  async replayIssue(aggregationId: string, dto: IssueRfqDto, stored: unknown): Promise<RfqView> {
     const acting = this.access.assertRfqIssuer();
-    const rfq = await this.repository.findRfq(rfqId);
-    if (!rfq) throw RastaError.notFound('Rfq', rfqId);
+    const aggregation = await this.demands.findAggregation(aggregationId);
+    if (!aggregation || aggregation.id !== aggregationId)
+      throw RastaError.notFound('DemandAggregation', aggregationId);
+    assertOwnedBy(aggregation, acting, 'DemandAggregation');
+    if (
+      !aggregation.rfqId ||
+      aggregation.status !== 'RFQ_ISSUED' ||
+      aggregation.version !== dto.expectedVersion + 1
+    )
+      throw RastaError.internal('RFQ issue is inconsistent');
+    const rfq = await this.repository.findRfq(aggregation.rfqId);
+    if (!rfq) throw RastaError.notFound('Rfq', aggregation.rfqId);
     assertOwnedBy(rfq, acting, 'Rfq');
+    if (rfq.id !== aggregation.rfqId || rfq.aggregationId !== aggregationId)
+      throw RastaError.internal('RFQ issue is inconsistent');
+    return projectRfqReplay(
+      toRfqView(await this.repository.buyerRecord(rfq), 'BUYER'),
+      { command: 'issue', dto },
+      stored,
+    );
   }
 
-  /** The same for a stored close or cancellation: the buyer's command roles, on its own RFQ. */
+  async replayCommand(rfqId: string, command: BuyerCommand, stored: unknown): Promise<RfqView> {
+    const rfq = await this.commandRfq(rfqId);
+    return projectRfqReplay(
+      toRfqView(await this.repository.buyerRecord(rfq), 'BUYER'),
+      command,
+      stored,
+    );
+  }
+
   async assertCommandVisible(rfqId: string): Promise<void> {
+    await this.commandRfq(rfqId);
+  }
+
+  private async commandRfq(rfqId: string): Promise<Rfq> {
     const caller = this.access.assertRfqCaller();
     const rfq = await this.repository.findRfq(rfqId);
-    if (!rfq) throw RastaError.notFound('Rfq', rfqId);
+    if (!rfq || rfq.id !== rfqId) throw RastaError.notFound('Rfq', rfqId);
     assertOwnedBy(rfq, caller, 'Rfq');
     this.access.assertRfqBuyerRole(caller, 'command');
+    return rfq;
   }
 
   /**
