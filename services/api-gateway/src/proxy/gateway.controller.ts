@@ -87,7 +87,8 @@ export class GatewayController {
       throw RastaError.forbidden('This operation is disabled for this deployment');
     }
 
-    const project = assetProjection(request, this.profile);
+    const query = this.queryString(request);
+    const project = assetProjection(request, this.profile, query);
 
     // The caller's disconnect travels with the request, so a probe whose
     // caller has gone gives its slot back instead of holding it to the deadline.
@@ -98,7 +99,7 @@ export class GatewayController {
         service: route.service,
         method: request.method,
         path: `/v1${path}`,
-        query: this.queryString(request),
+        query,
         headers: request.headers,
         body: request.body,
         signal: cancellation.signal,

@@ -6,7 +6,7 @@ import type { Request, Response } from 'express';
 import request from 'supertest';
 import { RevocationGate } from '../revocation/revocation-gate';
 import { GatewayController } from './gateway.controller';
-import type { ProxyResponse, ProxyService } from './proxy.service';
+import type { ProxyRequest, ProxyResponse, ProxyService } from './proxy.service';
 import type { RateLimiter } from './rate-limiter';
 
 const blockers = ['The most recent technical inspection failed'];
@@ -45,7 +45,7 @@ function dossier(tenant: string) {
 }
 
 function gateway(enabled: boolean, tenant: string) {
-  const forward = jest.fn(async ({ path }: { path: string }): Promise<ProxyResponse> => {
+  const forward = jest.fn(async ({ path }: ProxyRequest): Promise<ProxyResponse> => {
     const owner = getContext().organizationId;
     if (!owner || path.split('/')[3] !== owner + '_asset')
       return { status: 404, headers: {}, body: { code: 'NOT_FOUND' } };
@@ -93,6 +93,56 @@ function gateway(enabled: boolean, tenant: string) {
 
 describe.each(tenants)('asset views for %s', (tenant) => {
   const path = '/v1/assets/' + tenant + '_asset/';
+  it('refuses policy-sensitive list filters before dispatch on every page without insurance', async () => {
+    const { api, forward } = gateway(false, tenant);
+    for (const url of [
+      '/v1/assets?expiringWithinDays=1',
+      '/v1/assets?expiringWithinDays=2',
+      '/v1/assets/?limit=1&cursor=next&%65xpiringWithinDays=2',
+      '/v1/assets?expiringWithinDays=&expiringWithinDays=2',
+    ]) {
+      await api.get(url).expect(403, { code: 'FORBIDDEN' });
+    }
+    await api.head('/v1/assets?expiringWithinDays=2').expect(403);
+    expect(forward).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    'preserves tenant scope and pagination for allowed asset lists with insurance=%s',
+    async (enabled) => {
+      const { api, forward } = gateway(enabled, tenant);
+      const other = tenants.find((id) => id !== tenant);
+      const query = enabled ? '?limit=1&expiringWithinDays=2' : '?limit=1&q=expiringWithinDays';
+      forward.mockImplementation(async ({ query: search }) => {
+        const owner = getContext().organizationId;
+        const first = !new URLSearchParams(search).has('cursor');
+        return {
+          status: 200,
+          headers: {},
+          body: {
+            items: [{ id: owner + (first ? '_first' : '_last') }],
+            nextCursor: first ? owner + '_first' : null,
+            hasMore: first,
+          },
+        };
+      });
+      const first = await api
+        .get('/v1/assets' + query)
+        .set('x-organization-id', String(other))
+        .expect(200, {
+          items: [{ id: tenant + '_first' }],
+          nextCursor: tenant + '_first',
+          hasMore: true,
+        });
+      const next = query + '&cursor=' + first.body.nextCursor;
+      await api
+        .get('/v1/assets' + next)
+        .set('x-organization-id', String(other))
+        .expect(200, { items: [{ id: tenant + '_last' }], nextCursor: null, hasMore: false });
+      expect(forward.mock.calls.map(([call]) => call.query)).toEqual([query, next]);
+    },
+  );
+
   it.each([true, false])(
     'keeps tenant scope and lifecycle decisions with insurance=%s',
     async (enabled) => {
