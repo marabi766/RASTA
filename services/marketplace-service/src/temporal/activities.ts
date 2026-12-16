@@ -9,7 +9,7 @@ import {
   type RequestContext,
 } from '@rasta/nest-common';
 import { ulid } from 'ulid';
-import type { OrderService } from '../order/order.service';
+import type { OrderService, ReminderStage } from '../order/order.service';
 import {
   SagaCallSuperseded,
   type HeldOrderRow,
@@ -1470,9 +1470,9 @@ export function createActivities(deps: ActivityDependencies) {
      * row and increments a counter, which is what makes an overdue order
      * visible to an operator. Once per reminder, however many attempts it took.
      */
-    async recordReminder(orderId: string): Promise<void> {
+    async recordReminder(orderId: string, expectedStage: ReminderStage): Promise<boolean> {
       const step = currentStep();
-      await asSystemFor(orderId, () => deps.orders.recordReminder(orderId, step));
+      return asSystemFor(orderId, () => deps.orders.recordReminder(orderId, step, expectedStage));
     },
   };
 }

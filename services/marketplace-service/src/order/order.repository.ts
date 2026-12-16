@@ -4,7 +4,7 @@ import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.servi
 import type { OrderParties } from '../access/access';
 import { readOrderParties } from '../access/party-lookup';
 import { newId, ID_PREFIX } from '../events/publisher';
-import type { OrderStatus, Prisma } from '../generated/prisma';
+import { type OrderStatus, Prisma } from '../generated/prisma';
 
 /**
  * What every path that builds an order view selects (`toView`): its lines,
@@ -194,7 +194,15 @@ export class OrderRepository {
    * commands on the same order serialise rather than both reading the old
    * status and both deciding their transition is legal.
    */
-  async lockOrder(tx: ExtendedPrismaClient, orderId: string) {
+  async lockOrder(
+    tx: ExtendedPrismaClient,
+    orderId: string,
+    buyerOrganizationId?: string,
+  ): Promise<LockedOrderRow> {
+    const buyerScope =
+      buyerOrganizationId === undefined
+        ? Prisma.empty
+        : Prisma.sql`AND organization_id = ${buyerOrganizationId}`;
     const rows = await runUnscoped(
       'an order is locked for transition by either of its two parties',
       () => tx.$queryRaw<RawLockedOrderRow[]>`
@@ -204,7 +212,7 @@ export class OrderRepository {
                (receipt_confirmed_at IS NOT NULL AND receipt_confirmed_by IS NOT NULL)
                  AS receipt_confirmed
         FROM "order"
-        WHERE id = ${orderId}
+        WHERE id = ${orderId} ${buyerScope}
         FOR UPDATE
       `,
     );

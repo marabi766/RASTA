@@ -447,7 +447,8 @@ describe('a retried saga activity answers what its first attempt answered (D-053
             });
             const row = await rowOf(orderId);
             expect(row.status).toBe('RECEIPT_CONFIRMED');
-            expect(row.reminderCount).toBe(chain + 1);
+            // Receipt already confirmed: neither activity order can count a reminder.
+            expect(row.reminderCount).toBe(0);
             expect(await eventsOf(orderId, 'ORDER_SETTLEMENT_STARTED')).toBe(chain + 1);
             expect(await eventsOf(orderId, 'ORDER_SETTLEMENT_FAILED')).toBe(chain + 1);
           }
@@ -652,22 +653,44 @@ describe('a retried saga activity answers what its first attempt answered (D-053
     it('counts a reminder once, however many attempts it took', async () => {
       const { orderId, saga } = await held();
 
-      await saga.run(4, 1, (a) => a.recordReminder(orderId));
-      await saga.run(4, 2, (a) => a.recordReminder(orderId));
+      await expect(saga.run(4, 1, (a) => a.recordReminder(orderId, 'FUNDS_HELD'))).resolves.toBe(
+        true,
+      );
+      await asSupplier(() => wiring.orders.confirm(orderId));
+      await expect(saga.run(4, 2, (a) => a.recordReminder(orderId, 'FUNDS_HELD'))).resolves.toBe(
+        true,
+      );
 
       const row = await rowOf(orderId);
       expect(row.reminderCount).toBe(1);
       expect((await historyOf(orderId)).filter((h) => h.kind === 'REMINDER')).toHaveLength(1);
     });
 
+    it('skips an obsolete hold reminder after confirmation, including the retry', async () => {
+      const { orderId, saga } = await held();
+      await asSupplier(() => wiring.orders.confirm(orderId));
+
+      for (const attempt of [1, 2]) {
+        await expect(
+          saga.run(4, attempt, (a) => a.recordReminder(orderId, 'FUNDS_HELD')),
+        ).resolves.toBe(false);
+      }
+      expect((await rowOf(orderId)).reminderCount).toBe(0);
+      expect((await historyOf(orderId)).filter((h) => h.kind === 'REMINDER')).toHaveLength(0);
+      await expect(saga.run(5, 1, (a) => a.recordReminder(orderId, 'CONFIRMED'))).resolves.toBe(
+        true,
+      );
+      expect((await rowOf(orderId)).reminderCount).toBe(1);
+    });
+
     it('counts the next reminder: another scheduled activity', async () => {
       const { orderId, saga } = await held();
 
-      await saga.run(4, 1, (a) => a.recordReminder(orderId));
-      await saga.run(4, 2, (a) => a.recordReminder(orderId));
+      await saga.run(4, 1, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
+      await saga.run(4, 2, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
       // The next reminder is scheduled a reminder interval later: a day at least.
       saga.schedule(6, Date.now() + DAY_MS);
-      await saga.run(6, 1, (a) => a.recordReminder(orderId));
+      await saga.run(6, 1, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
 
       expect((await rowOf(orderId)).reminderCount).toBe(2);
       expect((await historyOf(orderId)).filter((h) => h.kind === 'REMINDER')).toHaveLength(2);
@@ -679,11 +702,13 @@ describe('a retried saga activity answers what its first attempt answered (D-053
     // steps are its own decisions, not replays of the old run's.
     const { orderId } = await held();
 
-    await sagaRun(orderId, stubEconomic().economic).run(4, 1, (a) => a.recordReminder(orderId));
+    await sagaRun(orderId, stubEconomic().economic).run(4, 1, (a) =>
+      a.recordReminder(orderId, 'FUNDS_HELD'),
+    );
     // The new run's reminder comes a window after it began waiting again.
     const reset = sagaRun(orderId, stubEconomic().economic);
     reset.schedule(4, Date.now() + DAY_MS);
-    await reset.run(4, 1, (a) => a.recordReminder(orderId));
+    await reset.run(4, 1, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
 
     expect((await rowOf(orderId)).reminderCount).toBe(2);
   });
@@ -1405,10 +1430,10 @@ describe('a retried saga activity answers what its first attempt answered (D-053
 
     it('a reminder counted by an older worker is not counted again', async () => {
       const { orderId, saga } = await held();
-      await saga.run(4, 1, (a) => a.recordReminder(orderId));
+      await saga.run(4, 1, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
       await forgetRecords(orderId);
 
-      await saga.run(4, 2, (a) => a.recordReminder(orderId));
+      await saga.run(4, 2, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
 
       expect((await rowOf(orderId)).reminderCount).toBe(1);
       expect((await historyOf(orderId)).filter((h) => h.kind === 'REMINDER')).toHaveLength(1);

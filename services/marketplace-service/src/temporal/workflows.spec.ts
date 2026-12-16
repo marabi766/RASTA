@@ -253,7 +253,7 @@ function recordingActivities(order: FakeOrder, overrides: Partial<OrderActivitie
     markCancelled: recorded('markCancelled', () => order.step('CANCELLED', ['CANCELLING'])),
     disputeObligation: recorded('disputeObligation', () => undefined),
     resolveObligationDispute: recorded('resolveObligationDispute', () => undefined),
-    recordReminder: recorded('recordReminder', () => undefined),
+    recordReminder: recorded('recordReminder', () => true),
     noteReleaseUnconfirmed: recorded(
       'noteReleaseUnconfirmed',
       (_id: string, round: number, failure: string) => {

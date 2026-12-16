@@ -66,6 +66,13 @@ import type {
 } from './dto';
 import type { OrderStatus, Prisma } from '../generated/prisma';
 
+const REMINDER_STAGES = [
+  'FUNDS_HELD',
+  'CONFIRMED',
+  'AWAITING_RECEIPT_CONFIRMATION',
+] as const satisfies readonly OrderStatus[];
+export type ReminderStage = (typeof REMINDER_STAGES)[number];
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** One Idempotency-Key, at most one order per organization (review of #141). */
@@ -1351,45 +1358,53 @@ export class OrderService {
    * recognised by its history row, written since the activity was scheduled:
    * the previous reminder is at least a day older.
    */
-  async recordReminder(orderId: string, saga: SagaStep): Promise<void> {
-    const counted = await this.prisma.transaction(async (tx) => {
-      const order = await this.repository.lockOrder(tx, orderId);
-      if (await this.repository.findSagaStep(tx, order, saga, 'recordReminder')) return false;
+  async recordReminder(
+    orderId: string,
+    saga: SagaStep,
+    expectedStage: ReminderStage,
+  ): Promise<boolean> {
+    const buyer = getOrganizationId();
+    const outcome = await this.prisma.transaction(async (tx) => {
+      const order = await this.repository.lockOrder(tx, orderId, buyer);
+      if (order.organizationId !== buyer) throw RastaError.notFound('Order');
+      const prior = await this.repository.findSagaStep(tx, order, saga, 'recordReminder');
+      // A null result is a committed reminder from a worker that returned void.
+      if (prior) return { recorded: prior.result === null || prior.result === true };
+
+      // The workflow read may predate a transition. Persist the skip even if a
+      // retry could see the original stage again. Old schedules with no stage
+      // also fail closed.
+      if (order.status !== expectedStage || !REMINDER_STAGES.includes(expectedStage)) {
+        await this.repository.recordSagaStep(tx, order, saga, 'recordReminder', false);
+        return { recorded: false };
+      }
 
       const countedBefore = await this.repository.hasSagaHistorySince(tx, order, {
         kind: 'REMINDER',
+        to: expectedStage,
         since: sagaWindowStart(saga),
       });
-      if (countedBefore) {
-        await this.repository.recordSagaStep(tx, order, saga, 'recordReminder', undefined);
-        return false;
-      }
-
-      await runUnscoped('an overdue order is counted by the saga, for neither party', () =>
-        tx.order.update({
-          where: { id: order.id },
+      if (!countedBefore) {
+        await tx.order.update({
+          where: { id: order.id, organizationId: buyer },
           data: { reminderCount: { increment: 1 }, lastReminderAt: new Date() },
-        }),
-      );
-
-      await this.repository.recordHistory(tx, {
-        orderId: order.id,
-        organizationId: order.organizationId,
-        kind: 'REMINDER',
-        fromStatus: order.status,
-        toStatus: order.status,
-        reason: 'The configured window elapsed and the order is still waiting',
-      });
-      await this.repository.recordSagaStep(tx, order, saga, 'recordReminder', undefined);
-      return true;
+        });
+        await this.repository.recordHistory(tx, {
+          orderId: order.id,
+          organizationId: order.organizationId,
+          kind: 'REMINDER',
+          fromStatus: order.status,
+          toStatus: order.status,
+          reason: 'The configured window elapsed and the order is still waiting',
+        });
+      }
+      await this.repository.recordSagaStep(tx, order, saga, 'recordReminder', true);
+      return { recorded: true, incremented: !countedBefore };
     });
-    if (!counted) return;
-
-    const order = await this.repository.findForParty(orderId);
-    remindersRecordedTotal.inc({
-      service: SERVICE_NAME,
-      status: order?.status ?? 'UNKNOWN',
-    });
+    if (outcome.incremented) {
+      remindersRecordedTotal.inc({ service: SERVICE_NAME, status: expectedStage });
+    }
+    return outcome.recorded;
   }
 
   /**

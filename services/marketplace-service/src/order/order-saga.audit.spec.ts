@@ -1,4 +1,5 @@
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
+import { MockActivityEnvironment } from '@temporalio/testing';
 import type { EconomicClient } from '../economic/economic.client';
 import { createActivities } from '../temporal/activities';
 import { FINAL_ANSWER_CONTRACT } from '../temporal/economic-refusal';
@@ -312,6 +313,142 @@ describe('the saga’s transitions are audited', () => {
   });
 });
 
+describe('reminders under the order lock', () => {
+  it.each([true, false])(
+    'replays the reminder activity decision %s across attempts',
+    async (recorded) => {
+      const row = order({ status: recorded ? 'CONFIRMED' : 'DISPUTED' });
+      const h = harness(row);
+      jest.spyOn(h.service, 'describe').mockImplementation(async () => ({
+        ...parties,
+        id: row.id,
+        status: row.status,
+        receiptConfirmed: false,
+        economicTransactionId: 'TXN_TEST',
+        correlationId: row.correlationId,
+      }));
+      const activities = createActivities({ orders: h.service, economic: {} as EconomicClient });
+      const scheduledAt = new Date('2026-10-14T10:00:00Z');
+      const step = { key: `order-${row.id}/run-1/saga-step-4`, scheduledAt };
+      const run = (attempt: number): Promise<boolean> =>
+        new MockActivityEnvironment({
+          workflowExecution: { workflowId: `order-${row.id}`, runId: 'run-1' },
+          activityId: 'saga-step-4',
+          scheduledTimestampMs: scheduledAt.getTime(),
+          attempt,
+        }).run(() => activities.recordReminder(row.id, 'CONFIRMED'));
+
+      await expect(run(1)).resolves.toBe(recorded);
+      expect(h.repository.recordSagaStep).toHaveBeenCalledWith(
+        h.tx,
+        row,
+        step,
+        'recordReminder',
+        recorded,
+      );
+      row.status = recorded ? 'COMPLETED' : 'CONFIRMED';
+      jest.mocked(h.repository.findSagaStep).mockResolvedValue({ result: recorded });
+      await expect(run(2)).resolves.toBe(recorded);
+      expect(h.repository.findSagaStep).toHaveBeenLastCalledWith(h.tx, row, step, 'recordReminder');
+      expect(h.repository.recordSagaStep).toHaveBeenCalledTimes(1);
+      expect(h.repository.recordHistory).toHaveBeenCalledTimes(recorded ? 1 : 0);
+      expect(h.tx.order.update).toHaveBeenCalledTimes(recorded ? 1 : 0);
+    },
+  );
+
+  it.each(['CONFIRMED', 'DISPUTED', 'RECEIPT_CONFIRMED', 'COMPLETED', 'CANCELLING'] as const)(
+    'persists a skip at %s even if the order returns to the scheduled stage before retry',
+    async (status) => {
+      const row = order({ status });
+      const h = harness(row);
+      const step = sagaStep();
+      const attempt = (): Promise<boolean> =>
+        h.asSaga(() => h.service.recordReminder(row.id, step, 'FUNDS_HELD'));
+
+      await expect(attempt()).resolves.toBe(false);
+      expect(h.repository.lockOrder).toHaveBeenCalledWith(h.tx, row.id, BUYER);
+      expect(h.repository.recordSagaStep).toHaveBeenCalledWith(
+        h.tx,
+        row,
+        step,
+        'recordReminder',
+        false,
+      );
+      row.status = 'FUNDS_HELD';
+      jest.mocked(h.repository.findSagaStep).mockResolvedValue({ result: false });
+      await expect(attempt()).resolves.toBe(false);
+      expect(h.repository.recordSagaStep).toHaveBeenCalledTimes(1);
+      expect(h.repository.hasSagaHistorySince).not.toHaveBeenCalled();
+      expect(h.tx.order.update).not.toHaveBeenCalled();
+      expect(h.repository.recordHistory).not.toHaveBeenCalled();
+      expect(h.enqueued).toHaveLength(0);
+    },
+  );
+
+  it.each(['FUNDS_HELD', 'CONFIRMED', 'AWAITING_RECEIPT_CONFIRMATION'] as const)(
+    'records %s once and replays success after the order moves on',
+    async (stage) => {
+      const row = order({ status: stage });
+      const h = harness(row);
+      const step = sagaStep();
+      const attempt = (): Promise<boolean> =>
+        h.asSaga(() => h.service.recordReminder(row.id, step, stage));
+
+      await expect(attempt()).resolves.toBe(true);
+      expect(h.repository.recordSagaStep).toHaveBeenCalledWith(
+        h.tx,
+        row,
+        step,
+        'recordReminder',
+        true,
+      );
+      row.status = 'DISPUTED';
+      jest.mocked(h.repository.findSagaStep).mockResolvedValue({ result: true });
+      await expect(attempt()).resolves.toBe(true);
+      expect(h.repository.recordSagaStep).toHaveBeenCalledTimes(1);
+      expect(h.tx.order.update).toHaveBeenCalledTimes(1);
+      expect(h.tx.order.update).toHaveBeenCalledWith({
+        where: { id: row.id, organizationId: BUYER },
+        data: { reminderCount: { increment: 1 }, lastReminderAt: expect.any(Date) },
+      });
+      expect(h.repository.recordHistory).toHaveBeenCalledTimes(1);
+      expect(h.repository.recordHistory).toHaveBeenCalledWith(
+        h.tx,
+        expect.objectContaining({
+          organizationId: BUYER,
+          orderId: row.id,
+          kind: 'REMINDER',
+          fromStatus: stage,
+          toStatus: stage,
+        }),
+      );
+      expect(h.enqueued).toHaveLength(0);
+    },
+  );
+
+  it('replays a legacy void result without another write', async () => {
+    const h = harness(order({ status: 'COMPLETED' }), { result: null });
+    await expect(
+      h.asSaga(() => h.service.recordReminder('ORD_1', sagaStep(), 'CONFIRMED')),
+    ).resolves.toBe(true);
+    expect(h.repository.recordSagaStep).not.toHaveBeenCalled();
+    expect(h.tx.order.update).not.toHaveBeenCalled();
+  });
+
+  it('does not expose another buyer’s step or change their order', async () => {
+    const h = harness(order({ status: 'CONFIRMED', organizationId: 'ORG-OTHER' }), {
+      result: true,
+    });
+    await expect(
+      h.asSaga(() => h.service.recordReminder('ORD_1', sagaStep(), 'CONFIRMED')),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(h.repository.findSagaStep).not.toHaveBeenCalled();
+    expect(h.repository.recordSagaStep).not.toHaveBeenCalled();
+    expect(h.tx.order.update).not.toHaveBeenCalled();
+    expect(h.repository.recordHistory).not.toHaveBeenCalled();
+  });
+});
+
 describe('a retried saga step answers what its first attempt answered (D-053)', () => {
   it.each<[string, OrderStatus, (s: OrderService, step: SagaStep) => Promise<OrderStatus>]>([
     ['markFundsHeld', 'FUNDS_HELD', (s, step) => s.markFundsHeld('ORD_1', 'TXN_1', step)],
@@ -533,10 +670,13 @@ describe('a retried saga step answers what its first attempt answered (D-053)', 
       const h = harness(order({ status: 'FUNDS_HELD' }), null, true);
       const step = sagaStep();
 
-      await h.asSaga(() => h.service.recordReminder('ORD_1', step));
+      await expect(
+        h.asSaga(() => h.service.recordReminder('ORD_1', step, 'FUNDS_HELD')),
+      ).resolves.toBe(true);
 
       expect(h.repository.hasSagaHistorySince).toHaveBeenCalledWith(h.tx, expect.anything(), {
         kind: 'REMINDER',
+        to: 'FUNDS_HELD',
         since: new Date(step.scheduledAt.getTime() - SAGA_CLOCK_SKEW_MS),
       });
       expect(h.tx.order.update).not.toHaveBeenCalled();
@@ -546,7 +686,7 @@ describe('a retried saga step answers what its first attempt answered (D-053)', 
         expect.anything(),
         step,
         'recordReminder',
-        undefined,
+        true,
       );
     });
   });

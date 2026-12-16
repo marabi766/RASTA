@@ -114,7 +114,7 @@ describe('work the saga owes (#796 r1)', () => {
       disputeObligation: () => 'ECON_1',
       resolveObligationDispute: () => undefined,
       compensate: () => undefined,
-      recordReminder: () => undefined,
+      recordReminder: () => true,
       // As `OrderService.markSettling`: it yields to what got in first.
       markSettling: () =>
         ['DISPUTED', 'CANCELLING'].includes(state.status)
@@ -652,6 +652,7 @@ describe('work the saga owes (#796 r1)', () => {
       const s = saga({ status: 'FUNDS_HELD', economicTransactionId: TXN }, () => ({
         recordReminder: () => {
           if (refusing) throw refused('NOT_FOUND');
+          return true;
         },
       }));
       await drive(

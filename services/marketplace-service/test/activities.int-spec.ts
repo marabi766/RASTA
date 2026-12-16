@@ -755,7 +755,7 @@ describe('order saga activities (real database)', () => {
       const held = await acts.createObligation(orderId);
       await acts.markFundsHeld(orderId, held.transactionId);
 
-      await acts.recordReminder(orderId);
+      await acts.recordReminder(orderId, 'FUNDS_HELD');
 
       const row = await runUnscoped('the suite reads the reminded order', () =>
         prisma.client.order.findUniqueOrThrow({ where: { id: orderId } }),

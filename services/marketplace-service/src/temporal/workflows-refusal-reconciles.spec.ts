@@ -139,7 +139,7 @@ describe('a first-attempt refusal with the money possibly held (D-127)', () => {
       disputeObligation: () => 'ECON_1',
       resolveObligationDispute: () => undefined,
       compensate: () => undefined,
-      recordReminder: () => undefined,
+      recordReminder: () => true,
       markSettling: () =>
         ['DISPUTED', 'CANCELLING'].includes(state.status)
           ? state.status
