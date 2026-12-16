@@ -1,0 +1,332 @@
+import { VersioningType, type INestApplication } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import {
+  AllExceptionsFilter,
+  RolesGuard,
+  createTenantGuardExtension,
+  runWithContext,
+} from '@rasta/nest-common';
+import type { NextFunction, Request, Response } from 'express';
+import request from 'supertest';
+import { Prisma } from '../generated/prisma';
+import { ClaimService } from '../insurance/claim.service';
+import { InsuranceService } from '../insurance/insurance.service';
+import { TENANT_SCOPED_MODELS } from '../prisma/prisma.service';
+import { AssetController } from './asset.controller';
+import { AssetRepository } from './asset.repository';
+import { AssetService } from './asset.service';
+import { IdempotencyStore } from './idempotency';
+
+const ASSET = '/v1/assets/AST_1';
+const POLICY = {
+  policyNumber: 'POL-0001',
+  insurerName: 'بیمه نمونه',
+  coverage: 'THIRD_PARTY',
+  validFrom: '2025-01-01T00:00:00.000Z',
+  validTo: '2026-01-01T00:00:00.000Z',
+};
+const DOCUMENT = { documentId: 'DOC_1', title: 'مدرک نمونه', kind: 'INSURANCE_POLICY' };
+const CLAIM = {
+  policyId: 'INS_01J0000000000000000000000A',
+  description: 'شرح خسارت نمونه',
+  incidentAt: POLICY.validFrom,
+};
+const CLAIM_WRITES = [
+  ['insurance-claims', CLAIM],
+  ['insurance-claims/CLM_1/documents', { documentId: DOCUMENT.documentId }],
+] as const;
+const KEY = 'sample-repeat-key';
+const TARGETS = [
+  ['insurance-policies', POLICY],
+  ['documents', DOCUMENT],
+] as const;
+
+const executeFresh = async (
+  _endpoint: string,
+  _key: string,
+  _body: unknown,
+  _status: number,
+  work: (f: object) => Promise<unknown>,
+): Promise<{ result: unknown }> => ({
+  result: await work({}),
+});
+
+async function start(
+  modules: string[],
+  assets: object,
+  insurance: object,
+  claims: object,
+  execute: jest.Mock,
+): Promise<INestApplication> {
+  const prior = process.env.RASTA_PROVINCE_PROFILE;
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'example', modules });
+  try {
+    const moduleRef = await Test.createTestingModule({
+      controllers: [AssetController],
+      providers: [
+        { provide: AssetService, useValue: assets },
+        { provide: InsuranceService, useValue: insurance },
+        { provide: ClaimService, useValue: claims },
+        { provide: IdempotencyStore, useValue: { execute } },
+      ],
+    }).compile();
+    const app = moduleRef.createNestApplication();
+    app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+    app.useGlobalFilters(
+      new AllExceptionsFilter({
+        error: jest.fn(),
+        warn: jest.fn(),
+        info: jest.fn(),
+        debug: jest.fn(),
+      } as never),
+    );
+    app.useGlobalGuards(new RolesGuard(new Reflector()));
+    app.use((req: Request, _res: Response, next: NextFunction) => {
+      const organizationId = req.get('test-org') ?? 'org-a';
+      runWithContext(
+        {
+          requestId: 'req-sample',
+          correlationId: 'corr-sample',
+          userId: 'user-sample',
+          organizationId,
+          organizationIds: [organizationId],
+          roles: [req.get('test-role') ?? 'FLEET_MANAGER'],
+          authType: 'USER',
+          startedAt: 0,
+        },
+        next,
+      );
+    });
+    await app.init();
+    return app;
+  } finally {
+    if (prior === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+    else process.env.RASTA_PROVINCE_PROFILE = prior;
+  }
+}
+
+describe('parts-only asset HTTP surface', () => {
+  let app: INestApplication;
+  const blocked = jest.fn();
+  const assets = {
+    list: blocked,
+    attachDocument: jest.fn(),
+    dossier: jest.fn(),
+    timeline: jest.fn(),
+  };
+  const insurance = {
+    listPolicies: blocked,
+    recordPolicy: blocked,
+    listInspections: jest.fn(),
+    recordInspection: jest.fn(),
+  };
+  const claims = {
+    listClaims: blocked,
+    getClaim: blocked,
+    submitClaim: blocked,
+    attachDocument: blocked,
+    startReview: blocked,
+    decide: blocked,
+    recordSettlement: blocked,
+  };
+  const execute = jest.fn().mockResolvedValue({ result: { id: 'stored' } });
+  beforeAll(async () => {
+    app = await start(['parts'], assets, insurance, claims, execute);
+  });
+  afterAll(async () => app.close());
+
+  it.each(['insurance-policies', 'insurance-claims', 'insurance-claims/CLM_1'])(
+    'denies reading %s before service entry',
+    async (path) => {
+      await request(app.getHttpServer())
+        .get(ASSET + '/' + path)
+        .expect(403);
+      await request(app.getHttpServer())
+        .head(ASSET + '/' + path.toUpperCase())
+        .expect(403);
+      expect(blocked).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ...TARGETS,
+    ...CLAIM_WRITES,
+    ['insurance-claims/CLM_1/review', {}],
+    ['insurance-claims/CLM_1/decision', { decision: 'APPROVED', approvedAmountMinor: '25' }],
+    ['insurance-claims/CLM_1/settlement', {}],
+  ] as const)('denies writing %s before mutations or replay', async (path, body) => {
+    await request(app.getHttpServer())
+      .post(ASSET + '/' + path)
+      .set('Idempotency-Key', KEY)
+      .send(body)
+      .expect(403);
+    expect(execute).not.toHaveBeenCalled();
+    expect(blocked).not.toHaveBeenCalled();
+    expect(assets.attachDocument).not.toHaveBeenCalled();
+  });
+
+  it.each(['/v1/assets?expiringWithinDays=10', ASSET + '/timeline?category=INSURANCE'])(
+    'rejects insurance filter on %s',
+    async (path) => {
+      await request(app.getHttpServer()).get(path).expect(403);
+      await request(app.getHttpServer()).head(path).expect(403);
+      expect(blocked).not.toHaveBeenCalled();
+      expect(assets.timeline).not.toHaveBeenCalled();
+    },
+  );
+
+  it('removes policy totals and claim attachments even with cache validators', async () => {
+    const visible = { maintenanceMinor: '1', partsAndOrdersMinor: '2' };
+    assets.dossier.mockResolvedValue({
+      asset: {},
+      compliance: { operable: true, activeInsurance: {} },
+      costs: { ...visible, totalMinor: '9', entryCount: 2 },
+      recentActivity: [{ category: 'INSURANCE' }],
+      documents: [DOCUMENT],
+    });
+    assets.timeline.mockResolvedValue({
+      items: [{ category: 'DOCUMENT', detail: { claimId: 'CLM_1', kind: 'OTHER' } }],
+      nextCursor: 'next',
+    });
+    await request(app.getHttpServer())
+      .get(ASSET + '/dossier')
+      .set('If-None-Match', '*')
+      .expect(200)
+      .expect('Cache-Control', 'private, no-store')
+      .expect({
+        asset: {},
+        compliance: { operable: true },
+        costs: visible,
+        recentActivity: [],
+        documents: [],
+      });
+    await request(app.getHttpServer())
+      .get(ASSET + '/timeline')
+      .expect(200)
+      .expect({ items: [], nextCursor: 'next' });
+  });
+
+  it('fails closed on an unexpected dossier shape', async () => {
+    assets.dossier.mockResolvedValueOnce({ costs: { totalMinor: '917' } });
+    const response = await request(app.getHttpServer())
+      .get(ASSET + '/dossier')
+      .expect(503);
+    expect(response.text).not.toContain('totalMinor');
+  });
+
+  it('still lists and records technical inspections and attaches their documents', async () => {
+    insurance.listInspections.mockResolvedValue([]);
+    await request(app.getHttpServer())
+      .get(ASSET + '/inspections')
+      .expect(200, []);
+    const inspection = {
+      certificateNo: 'ABC',
+      inspectedAt: POLICY.validFrom,
+      validTo: POLICY.validTo,
+      result: 'PASSED',
+    };
+    for (const [path, body] of [
+      ['inspections', inspection],
+      ['documents', { ...DOCUMENT, kind: 'TECHNICAL_INSPECTION' }],
+    ] as const) {
+      execute.mockImplementationOnce(executeFresh);
+      await request(app.getHttpServer())
+        .post(ASSET + '/' + path)
+        .set('Idempotency-Key', KEY)
+        .send(body)
+        .expect(201);
+    }
+    expect(insurance.recordInspection).toHaveBeenCalledTimes(1);
+    expect(assets.attachDocument).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('insurance-enabled asset HTTP surface', () => {
+  let app: INestApplication;
+  const scope = createTenantGuardExtension({
+    scalarFkFamily: 'asset',
+    scopedModels: TENANT_SCOPED_MODELS,
+    datamodel: Prisma.dmmf.datamodel,
+  }).query.$allModels.$allOperations;
+  const findMany = jest.fn().mockResolvedValue([]);
+  const repository = new AssetRepository({
+    client: {
+      asset: {
+        findFirst: (args: Record<string, unknown>) =>
+          scope({
+            model: 'Asset',
+            operation: 'findFirst',
+            args,
+            query: async ({ where }) =>
+              (where as { organizationId: string }).organizationId === 'org-a'
+                ? { id: 'AST_1' }
+                : null,
+          }),
+      },
+      insurancePolicy: { findMany },
+      insuranceClaim: { findMany },
+    },
+  } as never);
+  const assets = new AssetService(repository);
+  const execute = jest.fn();
+  beforeEach(() => {
+    execute.mockReset().mockImplementation(executeFresh);
+  });
+  beforeAll(async () => {
+    const insurance = new InsuranceService(repository, assets, 30, {
+      provinceId: 'example',
+      modules: ['insurance'],
+    });
+    const claims = new ClaimService(repository, assets, {
+      decisionRoles: [],
+      approvalCeilingMinor: null,
+    });
+    app = await start(['insurance'], assets, insurance, claims, execute);
+  });
+  afterAll(async () => app.close());
+
+  it.each(['insurance-policies', 'insurance-claims'])(
+    'limits %s reads to the asset tenant',
+    async (path) => {
+      await request(app.getHttpServer())
+        .get(ASSET + '/' + path)
+        .expect(200, []);
+      await request(app.getHttpServer())
+        .get(ASSET + '/' + path)
+        .set('test-org', 'org-b')
+        .expect(404);
+      expect(findMany).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([...TARGETS, ...CLAIM_WRITES] as const)(
+    'rejects new %s writes for another tenant',
+    async (path, body) => {
+      await request(app.getHttpServer())
+        .post(ASSET + '/' + path)
+        .set('test-org', 'org-b')
+        .set('Idempotency-Key', KEY)
+        .send(body)
+        .expect(404);
+    },
+  );
+
+  it.each(TARGETS)('keeps role and ownership checks on %s replay', async (path, body) => {
+    execute.mockImplementation(
+      async (_endpoint, _key, _body, _status, _work, stillVisible: () => Promise<void>) => {
+        await stillVisible();
+        return { result: { id: 'stored' } };
+      },
+    );
+    const replay = () =>
+      request(app.getHttpServer())
+        .post(ASSET + '/' + path)
+        .set('Idempotency-Key', KEY)
+        .send(body);
+    await replay().set('test-role', 'DRIVER').expect(403);
+    expect(execute).not.toHaveBeenCalled();
+    await replay().expect(201, { id: 'stored' });
+    await replay().set('test-org', 'org-b').expect(404);
+  });
+});

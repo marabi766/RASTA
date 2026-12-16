@@ -1,8 +1,18 @@
-import { Controller, Get, Headers, HttpCode, Param, Patch, Post } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  Param,
+  Patch,
+  Post,
+  UseInterceptors,
+} from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetService } from './asset.service';
+import { ProvinceAssetInterceptor } from './province-asset.interceptor';
 import { IdempotencyStore, requiredIdempotencyKey } from './idempotency';
 import { InsuranceService } from '../insurance/insurance.service';
 import { ClaimService } from '../insurance/claim.service';
@@ -101,6 +111,7 @@ const IDEMPOTENT_ATTACH_DESCRIPTION =
  * machine is in the workshop.
  */
 @ApiTags('assets')
+@UseInterceptors(ProvinceAssetInterceptor)
 @Controller({ path: 'assets', version: '1' })
 export class AssetController {
   constructor(
