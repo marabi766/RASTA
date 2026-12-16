@@ -8,7 +8,7 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
 import { utcInstant } from './instant';
-import { discoveryViews } from './rfq-capability';
+import { canAccessQuotation } from './rfq-capability';
 import { rfqIdSchema } from './rfq-links';
 import { fetchRfq, type RfqDetail } from './rfqs';
 import type { WebSession } from './session';
@@ -82,7 +82,7 @@ export function mintQuotation(
   if (
     !org ||
     org === rfq.organizationId ||
-    !discoveryViews(session).includes('supplier') ||
+    !canAccessQuotation(session) ||
     !open(rfq, issuedAt) ||
     previous?.status === 'WITHDRAWN'
   )
@@ -173,8 +173,7 @@ export async function readQuotation(
   rfq: RfqDetail,
 ): Promise<QuotationSnapshot | null> {
   const org = actingOrganizationId(session);
-  if (!org || org === rfq.organizationId || !discoveryViews(session).includes('supplier'))
-    return null;
+  if (!org || org === rfq.organizationId || !canAccessQuotation(session)) return null;
   try {
     const { data } = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -247,7 +246,7 @@ export async function writeQuotation(
     stamp.deadline,
     stamp.issuedAt + demandReplayWindowSeconds() * 1000,
   );
-  if (now >= replayDeadline) return { kind: 'UNAVAILABLE' };
+  if (now >= replayDeadline || !canAccessQuotation(session)) return { kind: 'UNAVAILABLE' };
 
   // Check current roles and invitation again. Procurement still owns the locked clock and CAS.
   const read = await fetchRfq(session, stamp.id, 'SUPPLIER');

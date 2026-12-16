@@ -1,5 +1,5 @@
 import { notFound } from 'next/navigation';
-import { rfqEnabled } from '@/server/rfq-capability';
+import { canAccessQuotation, rfqEnabled } from '@/server/rfq-capability';
 import {
   discoveryLogin,
   rfqSide,
@@ -95,7 +95,11 @@ export default async function RfqPage(props: {
         ) : (
           <RfqDetails
             rfq={result.data}
-            quotation={side === 'SUPPLIER' ? await readQuotation(session, result.data) : undefined}
+            quotation={
+              side === 'SUPPLIER' && canAccessQuotation(session)
+                ? await readQuotation(session, result.data)
+                : undefined
+            }
             closeFields={mintRfqClose(session, result.data)}
             showWindow={side === 'BUYER' && views.includes('aggregations')}
           />

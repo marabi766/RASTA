@@ -15,6 +15,18 @@ export function canIssueRfq(session: WebSession): boolean {
   return discoveryCapabilities(sessionAuthority(session)).issuer;
 }
 
+// ADR-066 §4: union administrators may discover invitations but cannot access quotations.
+const UNION_ADMIN_ROLE = 'UNION_ADMIN';
+
+export function canAccessQuotation(session: WebSession): boolean {
+  const authority = sessionAuthority(session);
+  return (
+    authority !== null &&
+    !authority.roles.includes(UNION_ADMIN_ROLE) &&
+    discoveryCapabilities(authority).supplier
+  );
+}
+
 const VIEWS = ['aggregations', 'buyer', 'supplier'] as const;
 export type DiscoveryView = (typeof VIEWS)[number];
 

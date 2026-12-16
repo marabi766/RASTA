@@ -7,6 +7,8 @@ import type { AggregationRecord } from '@/server/demands';
 import type * as serverEnv from '@/server/env';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { pageContext } from '@/server/page-context';
+import { mintQuotation, readQuotation } from '@/server/rfq-quotation';
+import { fetchRfq } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
@@ -414,6 +416,66 @@ describe('invited supplier quotation', () => {
   function emptyReceipt(): void {
     gateway.mockResolvedValueOnce(new Response(null, { status: 204 }));
   }
+
+  const mixed = member('ORG-B', 'SUPPLIER', 'UNION_ADMIN');
+
+  it('keeps invited RFQ discovery for a union administrator without requesting a quotation', async () => {
+    session.mockResolvedValueOnce(mixed);
+    answer(rfq);
+    const html = await detail({ side: 'SUPPLIER' });
+    expect(html).toContain('کیفیت کالا');
+    expect(html).toContain('بازگشت به دعوت‌های تأمین‌کننده');
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      'http://gateway.test:3000/v1/rfqs/RFQ-1',
+    ]);
+    expect(html).not.toMatch(/rfq-quotation|answer\.QUALITY|sealed-marker/);
+  });
+
+  it('independently guards receipt reads and form minting using the pinned organization', async () => {
+    answer(rfq);
+    const result = await fetchRfq(mixed, rfq.id, 'SUPPLIER');
+    if (result.kind !== 'OK') throw new Error('Expected supplier discovery');
+    gateway.mockClear();
+    expect(await readQuotation(mixed, result.data)).toBeNull();
+    expect(gateway.mock.calls.map(([url]) => url)).toEqual([]);
+    expect(mintQuotation(mixed, result.data)).toBeNull();
+
+    const otherUnion = {
+      ...supplier,
+      accessToken: actingAccessToken('ORG-C', ['UNION_ADMIN'], {
+        org_ids: ['ORG-B', 'ORG-C'],
+        org_roles: ['ORG-B:SUPPLIER', 'ORG-C:UNION_ADMIN'],
+      }),
+    };
+    expect(mintQuotation(otherUnion, result.data)).not.toBeNull();
+  });
+
+  it.each(['NEW', 'REVISE', 'WITHDRAW'])(
+    'blocks %s retries without a gateway call when the supplier gains UNION_ADMIN',
+    async (operation) => {
+      const form = await draft();
+      form.set('operation', operation);
+      if (operation !== 'NEW') form.set('expectedRevision', '1');
+      if (operation === 'WITHDRAW') {
+        form.delete('unitPriceMinor');
+        form.delete('answer.QUALITY');
+        form.delete('note');
+        form.set('confirm', 'yes');
+      }
+      answer(rfq);
+      answer({ detail: privateText }, 503);
+      const first = await submitQuotation(null, form);
+      if (first.kind !== 'UNCONFIRMED') throw new Error('Expected an uncertain send');
+      expect(gateway.mock.calls[1]?.[0]).toBe(operation === 'WITHDRAW' ? path + '/withdraw' : path);
+      gateway.mockClear();
+      session.mockResolvedValue(mixed);
+      answer(rfq);
+      expect(await submitQuotation(first, form)).toEqual(first);
+      expect(gateway.mock.calls.map(([url]) => url)).toEqual([]);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+      expect(gateway.mock.calls.map(([url]) => url)).toEqual([]);
+    },
+  );
 
   it('recovers the recorded receipt after a lost reply across closing without replay', async () => {
     jest.setSystemTime(Date.parse(rfq.quotationClosingAt) - 1);
