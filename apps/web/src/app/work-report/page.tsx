@@ -1,12 +1,15 @@
 import { Activity, CalendarDays } from 'lucide-react';
 import { notFound, redirect } from 'next/navigation';
 
+import { ContextField } from '@/app/ContextField';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatJalaliDateTime } from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
+import { pageContext, pageParams } from '@/server/page-context';
 import { globalRealmRoles } from '@/server/realm-roles';
-import { sessionRoles } from '@/server/session-organization';
+import { actingScope, sessionRoles } from '@/server/session-organization';
 import { fetchWorkReport, workReportFilters } from '@/server/work-report';
 import { Alert, AppShell, Button, ButtonLink, EmptyState, Identifier, PageHeader, Section, TableScroll, TopBar } from '@/ui';
 
@@ -17,14 +20,15 @@ const actorLabels = { USER: 'کاربر', SERVICE: 'سرویس', SYSTEM: 'سام
 
 type Search = Record<string, string | string[] | undefined>;
 
-export default async function WorkReportPage({ searchParams }: { searchParams: Promise<Search> }) {
+export default async function WorkReportPage({ searchParams }: { searchParams: Promise<Search> }): Promise<React.JSX.Element> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/work-report');
   const platform = globalRealmRoles(session.accessToken).includes('SYSTEM_ADMIN');
   const roles = sessionRoles(session) ?? [];
   if (roles.includes('AUDITOR') || (!platform && !roles.includes('UNION_ADMIN'))) notFound();
 
-  const filters = workReportFilters(await searchParams);
+  const filters = workReportFilters(await pageParams(session, searchParams));
+  const context = pageContext(session);
   const report = await fetchWorkReport(session, filters);
   const filterQuery = {
     days: filters.days,
@@ -36,6 +40,7 @@ export default async function WorkReportPage({ searchParams }: { searchParams: P
 
   return (
     <AppShell
+      key={actingScope(session)}
       topBar={<TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />}
       sidebar={<PortalSidebar session={session} currentHref="/work-report" />}
     >
@@ -46,23 +51,24 @@ export default async function WorkReportPage({ searchParams }: { searchParams: P
         description={platform ? 'دامنهٔ گزارش مطابق دسترسی مدیر سامانه است.' : 'گزارش رویدادهای سازمان فعال شما را نشان می‌دهد.'}
       >
         <form action="/work-report" method="get" className="grid items-end gap-3 sm:grid-cols-2 xl:grid-cols-4">
-          <label className="grid gap-1 text-sm">
+          <ContextField context={context} />
+          <label htmlFor="work-report-days" className="grid gap-1 text-sm">
             بازه
-            <select name="days" className={control} defaultValue={filters.days}>
+            <select id="work-report-days" name="days" className={control} defaultValue={filters.days}>
               <option value="7">۷ روز گذشته</option>
               <option value="30">۳۰ روز گذشته</option>
             </select>
           </label>
-          <label className="grid gap-1 text-sm">
+          <label htmlFor="work-report-actor" className="grid gap-1 text-sm">
             نوع اقدام‌کننده
-            <select name="actorType" className={control} defaultValue={filters.actorType ?? ''}>
+            <select id="work-report-actor" name="actorType" className={control} defaultValue={filters.actorType ?? ''}>
               <option value="">همه</option>
               {Object.entries(actorLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
           </label>
-          <label className="grid gap-1 text-sm">
+          <label htmlFor="work-report-outcome" className="grid gap-1 text-sm">
             نتیجه
-            <select name="outcome" className={control} defaultValue={filters.outcome ?? ''}>
+            <select id="work-report-outcome" name="outcome" className={control} defaultValue={filters.outcome ?? ''}>
               <option value="">همه</option>
               {Object.entries(outcomeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
@@ -74,7 +80,7 @@ export default async function WorkReportPage({ searchParams }: { searchParams: P
         headingId="work-events"
         title={<span className="flex items-center gap-2"><Activity size={19} aria-hidden /> رویدادها</span>}
         actions={platform && report.kind === 'OK' && report.data.items.length > 0 ? (
-          <ButtonLink tone="secondary" href={'/work-report/export?' + new URLSearchParams({
+          <ButtonLink tone="secondary" href={contextHref(context, '/work-report/export', {
             ...filterQuery,
             ...(filters.cursor ? { cursor: filters.cursor } : {}),
           })}>دریافت CSV این صفحه</ButtonLink>
@@ -114,7 +120,7 @@ export default async function WorkReportPage({ searchParams }: { searchParams: P
               </table>
             </TableScroll>
             {report.data.nextCursor && <ButtonLink
-              href={'/work-report?' + new URLSearchParams({
+              href={contextHref(context, '/work-report', {
                 ...filterQuery,
                 cursor: report.data.nextCursor,
               })}

@@ -1,4 +1,5 @@
 import { currentSession } from '@/server/current-session';
+import { handOver } from '@/server/page-context';
 import { globalRealmRoles } from '@/server/realm-roles';
 import { sessionRoles } from '@/server/session-organization';
 import { fetchWorkReport, workReportFilters } from '@/server/work-report';
@@ -16,7 +17,20 @@ export async function GET(request: Request): Promise<Response> {
     sessionRoles(session)?.includes('AUDITOR')
   ) return new Response(null, { status: 403 });
 
-  const filters = workReportFilters(Object.fromEntries(new URL(request.url).searchParams));
+  // An export is for the exact page displayed. Never fall back to a default
+  // report on a context mismatch, ambiguous query or expired snapshot.
+  const params = new URL(request.url).searchParams;
+  const query = Object.fromEntries(params);
+  if (Object.keys(query).length !== params.size) return new Response(null, { status: 400 });
+  const bound = handOver(session, query);
+  const filters = workReportFilters(bound);
+  if (
+    bound.days !== filters.days ||
+    bound.end !== new Date(filters.end).toISOString() ||
+    bound.actorType !== filters.actorType ||
+    bound.outcome !== filters.outcome ||
+    bound.cursor !== filters.cursor
+  ) return new Response(null, { status: 400 });
   const report = await fetchWorkReport(session, filters);
   if (report.kind === 'FORBIDDEN') return new Response(null, { status: 403 });
   if (report.kind === 'UNAVAILABLE') return new Response(null, { status: 503 });
