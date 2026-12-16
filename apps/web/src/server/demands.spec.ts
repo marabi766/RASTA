@@ -184,13 +184,62 @@ describe('the list', () => {
     ]);
   });
 
-  it('after the bounded number of empty pages it keeps the cursor: more may exist, never "none"', async () => {
-    const { seen } = gateway(ok({ items: [], nextCursor: 'MORE' }));
+  it('rejects even a populated page that echoes the requested cursor', async () => {
+    const { seen } = gateway(ok({ items: [demand()], nextCursor: 'A' }));
+    const result = await fetchDemands(S, { cursor: 'A' });
+    expect(seen).toHaveLength(1);
+    expect(result).toEqual({
+      kind: 'MALFORMED',
+      correlationId: seen[0]!.headers.get('x-correlation-id'),
+    });
+  });
+
+  it('stops at the first repeated cursor in an empty A–B–A cycle', async () => {
+    const { seen } = gateway(
+      ok({ items: [], nextCursor: 'A' }),
+      ok({ items: [], nextCursor: 'B' }),
+      ok({ items: [], nextCursor: 'A' }),
+    );
+    const result = await fetchDemands(S);
+    expect(seen.map((call) => new URL(call.url).searchParams.get('cursor'))).toEqual([
+      null,
+      'A',
+      'B',
+    ]);
+    expect(result).toEqual({
+      kind: 'MALFORMED',
+      correlationId: seen[2]!.headers.get('x-correlation-id'),
+    });
+  });
+
+  it('keeps a fresh continuation after five advancing empty pages', async () => {
+    const { seen } = gateway(
+      ...['A', 'B', 'C', 'D', 'MORE'].map((nextCursor) => ok({ items: [], nextCursor })),
+    );
     expect(await fetchDemands(S)).toEqual({
       kind: 'OK',
       data: { items: [], nextCursor: 'MORE' },
     });
     expect(seen).toHaveLength(DEMAND_LIST_MAX_PAGES);
+    expect(seen.map((call) => new URL(call.url).searchParams.get('cursor'))).toEqual([
+      null,
+      'A',
+      'B',
+      'C',
+      'D',
+    ]);
+  });
+
+  it('rejects a return to the initial cursor even at the five-page cap', async () => {
+    const { seen } = gateway(
+      ...['B', 'C', 'D', 'E', 'A'].map((nextCursor) => ok({ items: [], nextCursor })),
+    );
+    const result = await fetchDemands(S, { cursor: 'A' });
+    expect(seen).toHaveLength(DEMAND_LIST_MAX_PAGES);
+    expect(result).toEqual({
+      kind: 'MALFORMED',
+      correlationId: seen[DEMAND_LIST_MAX_PAGES - 1]!.headers.get('x-correlation-id'),
+    });
   });
 
   it('a page holding another organization’s demand is refused whole — none of it is returned', async () => {

@@ -147,14 +147,22 @@ export async function fetchDemands(
   query: DemandListQuery = {},
 ): Promise<ReadResult<DemandPage>> {
   let cursor = query.cursor ?? null;
+  const requested = new Set<string>();
+  // Validate progress before exposing rows or a continuation, including on the last page.
+  const pageSchema = demandPageSchema.refine(
+    ({ nextCursor }) => nextCursor === null || !requested.has(nextCursor),
+  );
   for (let page = 1; ; page += 1) {
     const search = new URLSearchParams({ limit: String(DEMANDS_PER_PAGE) });
     if (query.status) search.set('status', query.status);
-    if (cursor) search.set('cursor', cursor);
+    if (cursor) {
+      requested.add(cursor);
+      search.set('cursor', cursor);
+    }
     const result = await readOwned(
       session,
       `/v1/demand-requests?${search.toString()}`,
-      demandPageSchema,
+      pageSchema,
       // Another organization's row in this organization's list: show none of it.
       (data, organizationId) => data.items.every((item) => item.organizationId === organizationId),
       'MALFORMED',
