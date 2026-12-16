@@ -56,6 +56,7 @@ const CREDENTIAL = tenantCredential({ accessToken: TOKEN, organizationId: ORG })
  */
 
 const GATEWAY = 'http://gateway.test:3000';
+const MOUNT = GATEWAY + '/portal';
 
 describe('the portal may call the gateway and nothing else', () => {
   it('builds a URL for a gateway path', () => {
@@ -84,6 +85,8 @@ describe('the portal may call the gateway and nothing else', () => {
   });
 
   it('keeps a base path when the gateway is mounted under one', () => {
+    expect(gatewayUrl(MOUNT + '/', '/portal')).toBe(MOUNT);
+    expect(gatewayUrl(MOUNT, '/portal/v1/assets')).toBe(MOUNT + '/v1/assets');
     expect(gatewayUrl('https://api.test/rasta/', 'v1/assets')).toBe(
       'https://api.test/rasta/v1/assets',
     );
@@ -91,6 +94,19 @@ describe('the portal may call the gateway and nothing else', () => {
       GatewayOriginError,
     );
   });
+
+  it.each(['/portal-other/v1/ledger', '/portal2/v1/users/me', '../portal%2Fv1/ledger'])(
+    'refuses a sibling of the mount before sending credentials to %s',
+    async (path) => {
+      const baseUrl = MOUNT + '/';
+      const fetchImpl = jest.fn(async () => new Response('{}'));
+      await expect(
+        callGateway({ baseUrl, path, credential: CREDENTIAL, fetchImpl }),
+      ).rejects.toBeInstanceOf(GatewayOriginError);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(() => gatewayUrl(baseUrl, path)).toThrow(GatewayOriginError);
+    },
+  );
 });
 
 describe('provincial economic access', () => {
@@ -110,9 +126,20 @@ describe('provincial economic access', () => {
       });
       // Both the deployment cache and the credential issuer belong to this isolated bundle.
       await jest.isolateModulesAsync(async () => {
-        const { callGateway, callGatewayWrite } = await import('./gateway');
+        const { callGateway, callGatewayWrite, GatewayOriginError } = await import('./gateway');
         const { tenantCredential } = await import('./session-organization');
         const credential = tenantCredential({ accessToken: TOKEN, organizationId: ORG });
+        const siblingFetch = jest.fn(async () => new Response('{}'));
+        await expect(
+          callGateway({
+            baseUrl: MOUNT + '/',
+            path: '/portal-other/v1/ledger',
+            credential,
+            fetchImpl: siblingFetch,
+          }),
+        ).rejects.toBeInstanceOf(GatewayOriginError);
+        expect(siblingFetch).not.toHaveBeenCalled();
+
         for (const [method, path, allowed, baseUrl = GATEWAY, body] of [
           ['GET', '/v1/wallets/me?currency=IRR', economic],
           ['GET', '/v1/wallets/provider', economic],
@@ -125,6 +152,7 @@ describe('provincial economic access', () => {
           ['GET', '/v1/commissions', economic],
           ['GET', '/v1/commissions/rules', economic],
           ['GET', '/v1/ledger/accounts', economic],
+          ['GET', '/portal/v1/ledger', economic, MOUNT + '/'],
           ['GET', 'v1/%4CEDGER/journals/J1', economic, GATEWAY + '/portal/'],
           ['GET', '/v1/settlements', economic],
           ['GET', '/v1/settlements/S1?next=/returns', economic],
@@ -187,6 +215,79 @@ describe('what goes on the wire', () => {
       org_ids: [ORG, 'ORG-B'],
       org_roles: [ORG + ':UNION_ADMIN', 'ORG-B:OPERATOR'],
     });
+
+    it.each([
+      'v1/registration-requests',
+      '/portal' + pending,
+      'other/%2e%2e' + directory,
+      'v1/audit-events?limit=10',
+      '/portal//v1/%72egistration-requests/',
+      'v1/AUDIT-EVENTS',
+      'v1/users%5Corganization-directory/ORG-B',
+      'v1/other%2F..%2Fregistration-requests',
+      'v1/%ZZ',
+    ])('refuses a mounted tenant read of %s before fetch', async (path) => {
+      const { impl, calls } = fakeFetch(new Response('{}'));
+      await expect(
+        callGateway({ baseUrl: MOUNT + '/', path, credential: CREDENTIAL, fetchImpl: impl }),
+      ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+      expect(calls).toHaveLength(0);
+    });
+
+    it.each([pending + '&limit=50', pending.replace('registration', '%72egistration')])(
+      'requires an exact path and query for mounted platform GET %s',
+      async (path) => {
+        const { impl, calls } = fakeFetch(new Response('{}'));
+        await expect(
+          callGateway({
+            baseUrl: MOUNT,
+            path: '/portal' + path,
+            credential: platformCredential({ organizationId: null, accessToken: platform }),
+            fetchImpl: impl,
+          }),
+        ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+        expect(calls).toHaveLength(0);
+      },
+    );
+
+    it('refuses a mounted tenant write to the registration list before fetch', async () => {
+      const { impl, calls } = fakeFetch(new Response('{}'));
+      await expect(
+        callGatewayWrite({
+          baseUrl: MOUNT,
+          path: '/portal/v1/registration-requests',
+          method: 'POST',
+          credential: CREDENTIAL,
+          idempotencyKey: 'test-registration',
+          fetchImpl: impl,
+        }),
+      ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+      expect(calls).toHaveLength(0);
+    });
+
+    it.each([
+      [pending + '&cursor=next_2', null, platform, platformCredential],
+      [directory, ORG, assigned, platformCredential],
+      ['/v1/users/me', ORG, switched, personalCredential],
+      ['/v1/audit-events?limit=10', ORG, switched, tenantCredential],
+    ] as const)(
+      'sends authorized mounted GET %s once with the session pin',
+      async (path, organizationId, accessToken, issue) => {
+        const { impl, calls } = fakeFetch(new Response('{}'));
+        await callGateway({
+          baseUrl: MOUNT + '/',
+          path: 'other/..' + path,
+          credential: issue({ organizationId, accessToken }),
+          fetchImpl: impl,
+        });
+        expect(calls).toHaveLength(1);
+        expect(calls[0]!.url).toBe(MOUNT + path);
+        expect(calls[0]!.init.method).toBe('GET');
+        const headers = new Headers(calls[0]!.init.headers);
+        expect(headers.get('authorization')).toBe('Bearer ' + accessToken);
+        expect(headers.get('x-organization-id')).toBe(organizationId);
+      },
+    );
 
     it.each([
       ['/v1/users/me', null, actingAccessToken(null), personalCredential],

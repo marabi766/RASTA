@@ -21,7 +21,7 @@ import { MAX_REQUEST_TIMEOUT_MS } from './unresolved-request-policy';
  * circuit breaker — and a request that went straight to a service port would
  * run with none of them.
  *
- * That rule was a sentence in an ADR until now. `refuseForeignOrigin` makes it
+ * That rule was a sentence in an ADR until now. `resolveGatewayTarget` makes it
  * a function, and `gateway.spec.ts` makes it a test.
  */
 
@@ -148,14 +148,37 @@ export function neverSent(error: unknown): boolean {
  * gateway base, and that is refused rather than fetched.
  */
 export function gatewayUrl(baseUrl: string, path: string): string {
+  return resolveGatewayTarget(baseUrl, path).url;
+}
+
+/** Strip the configured mount only after URL resolution and a whole-segment match. */
+function resolveGatewayTarget(
+  baseUrl: string,
+  path: string,
+): { url: string; pathname: string; apiPath: string; search: string } {
   const base = new URL(baseUrl);
   const resolved = new URL(path, base);
+  const { pathname, search } = resolved;
+  const mount = base.pathname.replace(/\/+$/, '');
+  if (resolved.origin !== base.origin || (pathname !== mount && !pathname.startsWith(mount + '/'))) {
+    throw new GatewayOriginError(resolved.origin);
+  }
 
-  const sameOrigin = resolved.origin === base.origin;
-  const underBasePath = resolved.pathname.startsWith(base.pathname.replace(/\/+$/, ''));
-  if (!sameOrigin || !underBasePath) throw new GatewayOriginError(resolved.toString());
+  return { url: resolved.href, pathname, apiPath: pathname.slice(mount.length) || '/', search };
+}
 
-  return resolved.toString();
+/** Also check route aliases without relaxing exact allowlists or changing case-sensitive IDs. */
+function credentialRoute(apiPath: string): string | undefined {
+  try {
+    const segments = decodeURIComponent(apiPath).split(/[/\\]/).filter(Boolean);
+    // URL resolution already removed dot segments. Decoding separators must not introduce new ones.
+    if (segments.includes('.') || segments.includes('..')) return undefined;
+    const [version, resource, ...rest] = segments;
+    if (!version || !resource) return apiPath;
+    return '/' + [version.toLowerCase(), resource.toLowerCase(), ...rest].join('/');
+  } catch {
+    return undefined;
+  }
 }
 
 export interface GatewayCall {
@@ -302,7 +325,7 @@ export async function callGatewayWrite<T>(input: GatewayCall): Promise<GatewayRe
 async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>> {
   // Decide from the snapshot before URL coercion, credential checks or body serialization.
   const method = call.method;
-  const url = gatewayUrl(call.baseUrl, call.path);
+  const { url, pathname, apiPath, search } = resolveGatewayTarget(call.baseUrl, call.path);
   // Before anything else: a credential this portal did not mint is refused
   // here, not sent.
   const identity = credentialHeaders(call.credential);
@@ -315,8 +338,12 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     throw new Error('a replay deadline needs an idempotency key and a positive safe integer');
   }
   const correlationId = call.correlationId ?? randomUUID();
-  const { pathname, search } = new URL(url);
-  if (!credentialAllowsRequest(call.credential, method, pathname, search)) {
+  const route = credentialRoute(apiPath);
+  if (
+    route === undefined ||
+    !credentialAllowsRequest(call.credential, method, apiPath, search) ||
+    (route !== apiPath && !credentialAllowsRequest(call.credential, method, route, search))
+  ) {
     throw new GatewayRequestError(403, correlationId, {
       code: 'FORBIDDEN',
       message: 'Credential does not permit this operation',
@@ -324,11 +351,7 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
   }
   // Actions can be posted to another page. Enforce the resolved API target independently.
   // A gateway mounted under a prefix also sees the path relative to its mount.
-  const mount = new URL(call.baseUrl).pathname.replace(/\/+$/, '');
-  if (
-    !provinceApiEnabled(pathname) ||
-    (mount !== '' && !provinceApiEnabled(pathname.slice(mount.length)))
-  ) {
+  if (!provinceApiEnabled(pathname) || (apiPath !== pathname && !provinceApiEnabled(apiPath))) {
     throw new GatewayRequestError(403, correlationId, {
       code: 'FORBIDDEN',
       message: 'This operation is disabled for this deployment',
