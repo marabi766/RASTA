@@ -820,20 +820,24 @@ describe('attaching a document: whose it is is asked of document-service first',
     expect(await refs(assetId)).toEqual([documentId]);
   });
 
-  it('does not ask again to replay: the stored answer is the original one, nothing more is attached', async () => {
+  it('requires current document access for replay and preserves the completed key across an outage', async () => {
     const assetId = await machine();
     const documentId = `DOC_${ulid()}`;
     documents.ownedBy(documentId, org.a);
     const k = key();
 
     const first = await attach(assetId, documentId, k);
-    const askedBefore = documents.asked.length;
-    documents.unavailable(); // even with the service down, a replay is the stored 201
+    expect(first.status).toBe(201);
+    documents.unavailable();
+    const down = await attach(assetId, documentId, k);
+    expect(down.status).toBe(503);
+    expect(down.text).not.toContain(first.body.id);
+    documents.unavailable(false);
     const second = await attach(assetId, documentId, k);
 
     expect(second.status).toBe(201);
     expect(second.body).toEqual(first.body);
-    expect(documents.asked.length).toBe(askedBefore);
+    expect(await attachedEvents(assetId)).toBe(1);
     expect(await refs(assetId)).toEqual([documentId]);
   });
 });

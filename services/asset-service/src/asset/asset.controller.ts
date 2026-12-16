@@ -95,8 +95,9 @@ const IDEMPOTENT_ATTACH_DESCRIPTION =
   'key with a different body, for another asset or from another user answers 409 ' +
   'IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being ' +
   'processed waits for its answer, and past a few seconds answers 409 CONFLICT with ' +
-  'Retry-After. Returns 404 for an asset in another organization — never 403 — and a ' +
-  'replay answers the same 404 once the asset has been transferred to another organization.';
+  'Retry-After. Asset and document access are checked before key lookup and again on ' +
+  'replay (404 if inaccessible). An unavailable document service or an unverifiable ' +
+  'completed reference returns 503.';
 
 /**
  * HTTP surface for assets.
@@ -215,7 +216,10 @@ export class AssetController {
       201,
       (fence) => this.assets.create(dto, fence),
       // The machine registered may have been transferred away since.
-      (stored) => this.assets.assertVisible(stored.id),
+      async (stored) => {
+        await this.assets.assertVisible(stored.id);
+        return stored;
+      },
     );
     return result;
   }
@@ -323,6 +327,7 @@ export class AssetController {
     @ValidatedBody(attachDocumentSchema) dto: AttachDocumentDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<AttachedDocumentView> {
+    await this.assets.checkAttachmentAccess(id, dto);
     const key = requiredIdempotencyKey(idempotencyKey);
     const { result } = await this.idempotency.execute<AttachedDocumentView>(
       ATTACH_DOCUMENT_ENDPOINT,
@@ -332,8 +337,7 @@ export class AssetController {
       { assetId: id, ...dto },
       201,
       (fence) => this.assets.attachDocument(id, dto, fence),
-      // The asset may have been transferred to another organization since.
-      () => this.assets.assertVisible(id),
+      (stored) => this.assets.replayAttachment(id, dto, stored),
     );
     return result;
   }
@@ -360,7 +364,10 @@ export class AssetController {
       201,
       (fence) => this.insurance.recordPolicy(id, dto, fence),
       // The asset may have been transferred to another organization since.
-      () => this.assets.assertVisible(id),
+      async (stored) => {
+        await this.assets.assertVisible(id);
+        return stored;
+      },
     );
     return result;
   }
@@ -385,7 +392,10 @@ export class AssetController {
       201,
       (fence) => this.insurance.recordInspection(id, dto, fence),
       // The asset may have been transferred to another organization since.
-      () => this.assets.assertVisible(id),
+      async (stored) => {
+        await this.assets.assertVisible(id);
+        return stored;
+      },
     );
     return result;
   }

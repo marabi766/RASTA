@@ -57,7 +57,7 @@ async function start(
   assets: object,
   insurance: object,
   claims: object,
-  execute: jest.Mock,
+  execute: jest.Mock | IdempotencyStore['execute'],
 ): Promise<INestApplication> {
   const prior = process.env.RASTA_PROVINCE_PROFILE;
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'example', modules });
@@ -160,6 +160,7 @@ describe('parts-only asset HTTP surface', () => {
   const blocked = jest.fn();
   const assets = {
     list: blocked,
+    checkAttachmentAccess: jest.fn(),
     attachDocument: jest.fn(),
     dossier: jest.fn(),
     timeline: jest.fn(),
@@ -379,7 +380,8 @@ describe('insurance-enabled asset HTTP surface', () => {
     },
   );
 
-  it.each(TARGETS)('keeps role and ownership checks on %s replay', async (path, body) => {
+  it('keeps role and ownership checks on policy replay', async () => {
+    const [path, body] = TARGETS[0];
     execute.mockImplementation(
       async (_endpoint, _key, _body, _status, _work, stillVisible: () => Promise<void>) => {
         await stillVisible();
@@ -395,6 +397,158 @@ describe('insurance-enabled asset HTTP surface', () => {
     expect(execute).not.toHaveBeenCalled();
     await replay().expect(201, { id: 'stored' });
     await replay().set('test-org', 'org-b').expect(404);
+  });
+});
+
+describe.each(['parts', 'insurance'])('attachment replay with %s enabled', (moduleName) => {
+  let app: INestApplication;
+  const asset = { id: 'AST_1', organizationId: 'org-a' };
+  const kind = moduleName === 'parts' ? 'OTHER' : 'INSURANCE_POLICY';
+  const dto = { ...DOCUMENT, kind, issuedAt: POLICY.validFrom };
+  const document = {
+    id: dto.documentId,
+    organizationId: asset.organizationId,
+    status: 'REGISTERED',
+    ownerResourceType: 'Asset',
+    ownerResourceId: asset.id,
+    documentClass: kind,
+  };
+  const view = { ...dto, id: 'ADR_1', documentClass: kind, expiresAt: null };
+  const row = {
+    ...dto,
+    id: view.id,
+    issuedAt: new Date(dto.issuedAt),
+    expiresAt: null,
+    assetId: asset.id,
+    organizationId: asset.organizationId,
+    createdBy: 'user-sample',
+    deletedAt: null,
+  };
+  const findById = jest.fn();
+  const findFirst = jest.fn();
+  const find = jest.fn();
+  const assets = new AssetService(
+    { findById, client: { assetDocumentRef: { findFirst } } } as never,
+    undefined,
+    undefined,
+    { find },
+  );
+  const attach = jest.spyOn(assets, 'attachDocument');
+  const store = new IdempotencyStore({} as never, {
+    ASSET_IDEMPOTENCY_TTL_HOURS: 24,
+    ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
+  });
+  const claim = jest.spyOn(store, 'claim');
+  const retry = () =>
+    request(app.getHttpServer())
+      .post(ASSET + '/documents')
+      .set('Idempotency-Key', KEY)
+      .send(dto);
+
+  beforeAll(async () => {
+    app = await start([moduleName], assets, {}, {}, store.execute.bind(store));
+  });
+  beforeEach(() => {
+    attach.mockClear();
+    findById.mockReset().mockResolvedValue(asset);
+    find.mockReset().mockResolvedValue(document);
+    findFirst.mockReset().mockResolvedValue(row);
+    claim.mockReset().mockResolvedValue({ kind: 'REPLAY', status: 201, body: view });
+  });
+  afterEach(() => expect(attach).not.toHaveBeenCalled());
+  afterAll(async () => app.close());
+
+  it('rejects unauthorized roles and missing or foreign assets before key lookup', async () => {
+    await retry().set('test-role', 'DRIVER').expect(403);
+    expect(findById).not.toHaveBeenCalled();
+    findById.mockResolvedValueOnce(null);
+    await retry().expect(404);
+    await retry().set('test-org', 'org-b').expect(404);
+    expect(find).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null,
+    { ...document, organizationId: 'org-b' },
+    { ...document, ownerResourceId: 'AST_2' },
+    { ...document, status: 'DELETED' },
+    { ...document, documentClass: kind === 'OTHER' ? 'INSURANCE_POLICY' : 'OTHER' },
+  ])('refuses inaccessible documents before key lookup %#', async (result) => {
+    find.mockResolvedValueOnce(result);
+    await retry().expect(404);
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it.each(['asset', 'document'])('rechecks the %s after waiting for the key', async (target) => {
+    claim.mockImplementationOnce(async () => {
+      (target === 'asset' ? findById : find).mockResolvedValue(null);
+      return { kind: 'REPLAY', status: 201, body: view };
+    });
+    await retry().expect(404);
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it.each([null, 200, 500])('rejects a stored status of %s', async (status) => {
+    claim.mockResolvedValueOnce({ kind: 'REPLAY', status, body: view });
+    await retry().expect(503);
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null,
+    { id: '' },
+    { documentId: 'DOC_private' },
+    { kind: 'MANUAL' },
+    { documentClass: kind === 'OTHER' ? 'INSURANCE_POLICY' : 'OTHER' },
+    { title: 'private' },
+    { issuedAt: null },
+    { expiresAt: POLICY.validTo },
+  ])('rejects corrupt stored terms %# without disclosing the body', async (change) => {
+    const body = change && { ...view, ...change, private: 'private' };
+    claim.mockResolvedValueOnce({ kind: 'REPLAY', status: 201, body });
+    const answer = await retry().expect(503);
+    expect(answer.text).not.toContain('private');
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null,
+    { deletedAt: new Date(POLICY.validTo) },
+    { id: 'ADR_2' },
+    { organizationId: 'org-b' },
+    { assetId: 'AST_2' },
+    { createdBy: 'another-user' },
+    { documentId: 'DOC_2' },
+    { kind: 'MANUAL' },
+    { title: 'عنوان دیگر' },
+    { issuedAt: null },
+    { expiresAt: new Date(POLICY.validTo) },
+  ])('requires the matching committed reference and terms %#', async (change) => {
+    findFirst.mockResolvedValueOnce(change && { ...row, ...change });
+    await retry().expect(503);
+  });
+
+  it('projects only the original public fields of a verified reference', async () => {
+    claim.mockResolvedValueOnce({
+      kind: 'REPLAY',
+      status: 201,
+      body: { ...view, claimId: 'private', amountMinor: '123' },
+    });
+    await retry().expect(201, view);
+    expect(find).toHaveBeenCalledTimes(2);
+    expect(find).toHaveBeenCalledWith(dto.documentId, asset.organizationId);
+    expect(findFirst).toHaveBeenCalledWith({
+      where: {
+        organizationId: asset.organizationId,
+        assetId: asset.id,
+        id: view.id,
+        createdBy: row.createdBy,
+        deletedAt: null,
+        asset: { organizationId: asset.organizationId, deletedAt: null },
+      },
+    });
   });
 });
 

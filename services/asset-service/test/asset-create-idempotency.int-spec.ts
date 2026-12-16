@@ -149,7 +149,10 @@ describe('asset registration under an Idempotency-Key', () => {
   });
 
   /** What the controller passes the store: the registered asset is still the caller's to see. */
-  const stillVisible = (stored: AssetView) => assets.assertVisible(stored.id);
+  const stillVisible = async (stored: AssetView): Promise<AssetView> => {
+    await assets.assertVisible(stored.id);
+    return stored;
+  };
 
   const create = (
     dto: CreateAssetDto,

@@ -7,6 +7,7 @@ import {
   type DocumentLookup,
   type ResolvedDocument,
 } from './document-lookup';
+import { z } from 'zod';
 import { ulid } from 'ulid';
 import { ASSET_DOCUMENT_CLASSES } from '@rasta/config';
 import { ID_PREFIXES } from '@rasta/contracts';
@@ -1234,6 +1235,72 @@ export class AssetService {
     return found;
   }
 
+  // Key lookup can wait for a concurrent writer. Check both owners before
+  // touching the key and reauthorize on either path after the wait.
+  async checkAttachmentAccess(id: string, dto: AttachDocumentDto): Promise<ResolvedDocument> {
+    const organizationId = getOrganizationId();
+    const asset = await this.repository.findById(id);
+    if (!asset || asset.id !== id || asset.organizationId !== organizationId) {
+      throw RastaError.notFound('Asset', id);
+    }
+    const document = await this.assertDocumentIsTheirs(organizationId, id, dto.documentId);
+    if (document.documentClass !== ASSET_DOCUMENT_CLASSES[dto.kind]) {
+      throw RastaError.notFound('Document');
+    }
+    return document;
+  }
+
+  async replayAttachment(
+    id: string,
+    dto: AttachDocumentDto,
+    stored: unknown,
+  ): Promise<AttachedDocumentView> {
+    const { organizationId, documentClass } = await this.checkAttachmentAccess(id, dto);
+    // Only the original public fields can leave the service, even for older keys.
+    const parsed = z
+      .object({
+        id: z.string().min(1),
+        documentId: z.literal(dto.documentId),
+        documentClass: z.literal(documentClass),
+        kind: z.literal(dto.kind),
+        title: z.literal(dto.title),
+        issuedAt: z.literal(dto.issuedAt ? new Date(dto.issuedAt).toISOString() : null),
+        expiresAt: z.literal(dto.expiresAt ? new Date(dto.expiresAt).toISOString() : null),
+      })
+      .safeParse(stored);
+    if (!parsed.success) throw RastaError.upstreamUnavailable('asset');
+
+    const view = parsed.data;
+    const actor = getContext().userId ?? 'SYSTEM';
+    const row = await this.repository.client.assetDocumentRef.findFirst({
+      where: {
+        organizationId,
+        assetId: id,
+        id: view.id,
+        deletedAt: null,
+        createdBy: actor,
+        // A transfer can commit during the document-service call.
+        asset: { organizationId, deletedAt: null },
+      },
+    });
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.assetId !== id ||
+      row.createdBy !== actor ||
+      row.deletedAt !== null ||
+      row.id !== view.id ||
+      row.documentId !== view.documentId ||
+      row.kind !== view.kind ||
+      row.title !== view.title ||
+      (row.issuedAt?.toISOString() ?? null) !== view.issuedAt ||
+      (row.expiresAt?.toISOString() ?? null) !== view.expiresAt
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+    return view;
+  }
+
   /**
    * Attaches a reference to a document document-service holds. Under an
    * Idempotency-Key, `fence` is the caller's claim on it (#169, as for the two
@@ -1249,20 +1316,7 @@ export class AssetService {
     dto: AttachDocumentDto,
     fence?: ClaimFence<AttachedDocumentView>,
   ): Promise<AttachedDocumentView> {
-    const asset = await this.repository.findById(id);
-    if (!asset) throw RastaError.notFound('Asset', id);
-
-    // Who owns the document is document-service's to say, asked before anything
-    // is written and outside the transaction (a network call holds no lock). A
-    // refusal or an outage here releases the idempotency claim, so a corrected
-    // retry under the same key runs.
-    const { documentClass } = await this.assertDocumentIsTheirs(
-      asset.organizationId,
-      id,
-      dto.documentId,
-    );
-    if (documentClass !== ASSET_DOCUMENT_CLASSES[dto.kind]) throw RastaError.notFound('Document');
-
+    const { organizationId, documentClass } = await this.checkAttachmentAccess(id, dto);
     const refId = `ADR_${ulid()}`;
     const actor = getContext().userId ?? 'SYSTEM';
 
@@ -1270,13 +1324,13 @@ export class AssetService {
       // The claim is locked by its token before anything else, so an attach
       // whose claim lapsed and was re-taken by a retry commits nothing.
       if (fence) await fence.hold(tx);
-      await this.lockOwned(tx, id, asset.organizationId, 'SHARE');
+      await this.lockOwned(tx, id, organizationId, 'SHARE');
 
       const row = await tx.assetDocumentRef.create({
         data: {
           id: refId,
           assetId: id,
-          organizationId: asset.organizationId,
+          organizationId,
           documentId: dto.documentId,
           kind: dto.kind,
           title: dto.title,
@@ -1291,10 +1345,10 @@ export class AssetService {
         aggregateId: id,
         eventName: ASSET_EVENTS.ASSET_DOCUMENT_ATTACHED,
         topic: ASSET_TOPIC,
-        organizationId: asset.organizationId,
+        organizationId,
         payload: validateAssetPayload(ASSET_EVENTS.ASSET_DOCUMENT_ATTACHED, {
           assetId: id,
-          organizationId: asset.organizationId,
+          organizationId,
           documentId: dto.documentId,
           kind: dto.kind,
           expiresAt: dto.expiresAt ?? null,
@@ -1303,7 +1357,7 @@ export class AssetService {
 
       await this.appendTimeline(tx, {
         assetId: id,
-        organizationId: asset.organizationId,
+        organizationId,
         eventName: ASSET_EVENTS.ASSET_DOCUMENT_ATTACHED,
         sourceEventId: refId,
         category: 'DOCUMENT',

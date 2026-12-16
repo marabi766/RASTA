@@ -122,9 +122,10 @@ export interface ClaimFence<T> {
  * request would answer (for an asset transferred away since: `404 NOT_FOUND`,
  * as for one that never existed); the stored body is then never returned.
  */
-export type ReplayGuard<T> = (stored: T) => Promise<void>;
+export type ReplayGuard<T> = (stored: T) => Promise<T>;
 
-type Claim = { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number; body: unknown };
+type Claim =
+  { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number | null; body: unknown };
 
 export type IdempotencyEnv = Pick<
   AssetEnv,
@@ -204,10 +205,8 @@ export class IdempotencyStore {
   ) {}
 
   /**
-   * Runs `work` at most once for this key, and returns its result — or the
-   * stored result of the request that already ran it, once `stillVisible` has
-   * confirmed the caller may still see what it names. Either way the value is
-   * the JSON the first request answered with.
+   * Runs `work` at most once for this key, and returns its result or
+   * the authorized response projected by the route on a completed replay.
    */
   async execute<T>(
     endpoint: string,
@@ -215,13 +214,12 @@ export class IdempotencyStore {
     body: unknown,
     successStatus: number,
     work: (fence: ClaimFence<T>) => Promise<T>,
-    stillVisible: ReplayGuard<T>,
+    replay: ReplayGuard<T>,
   ): Promise<{ result: T; executed: boolean }> {
     const claim = await this.claim(endpoint, key, body);
     if (claim.kind === 'REPLAY') {
-      const stored = claim.body as T;
-      await stillVisible(stored);
-      return { result: stored, executed: false };
+      if (claim.status !== successStatus) throw RastaError.upstreamUnavailable('asset');
+      return { result: await replay(claim.body as T), executed: false };
     }
 
     let stored: { value: T } | undefined;
@@ -414,7 +412,7 @@ export class IdempotencyStore {
     idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
     return {
       kind: 'REPLAY',
-      status: existing.responseStatus ?? 200,
+      status: existing.responseStatus,
       body: existing.responseBody,
     };
   }
