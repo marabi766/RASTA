@@ -28,6 +28,8 @@ Object.assign(process.env, {
 beforeEach(() => {
   process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
   delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
+  delete process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES;
+  delete process.env.PROCUREMENT_RFQ_CANCELLATION_CODES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
 });
 afterEach(() => {
@@ -202,6 +204,7 @@ it.each(['CLOSED', 'EVALUATING', 'EVALUATED'] as const)(
     const closedAt = '2026-12-02T08:00:00.000Z';
     const target = { ...rfq, status, closedAt, version: 12 };
     const code = 'CUSTOM_REASON';
+    process.env.PROCUREMENT_RFQ_CANCELLATION_CODES = code;
     gateway.mockResolvedValueOnce(
       Response.json({ ...receipt, closedAt, version: 13, cancelReasonCode: code }),
     );

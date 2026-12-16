@@ -61,6 +61,7 @@ const criterion = z
   .refine((value) => value.scoringMethod !== 'PASS_FAIL' || value.maxScore === 1);
 
 export const rfqDetailSchema = summary.extend({
+  version: z.number().int().positive(),
   procurementNature: z.enum(PROCUREMENT_NATURES),
   closedAt: utcInstant.nullable(),
   cancelledAt: utcInstant.nullable(),

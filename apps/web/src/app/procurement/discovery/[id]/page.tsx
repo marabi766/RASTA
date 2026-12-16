@@ -24,6 +24,7 @@ import { ProcurementReadError } from '../../ProcurementReadError';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
 import { formatScaledDecimal } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
+import { mintRfqCancelOptions, type RfqCancelOptions } from '@/server/rfq-cancel';
 import { mintRfqClose, type RfqCloseFields } from '@/server/rfq-close';
 import { fetchRfq, type RfqDetail } from '@/server/rfqs';
 import { pageContext, pageParams } from '@/server/page-context';
@@ -32,6 +33,7 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { AggregationLink } from '../../ProcurementLinks';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
+import { RfqCancelForm } from './RfqCancelForm';
 import { RfqCloseForm } from './RfqCloseForm';
 import { readQuotation, type QuotationSnapshot } from '@/server/rfq-quotation';
 import { QuotationForm } from './QuotationForm';
@@ -100,6 +102,7 @@ export default async function RfqPage(props: {
                 ? await readQuotation(session, result.data)
                 : undefined
             }
+            cancelOptions={side === 'BUYER' ? mintRfqCancelOptions(session, result.data) : null}
             closeFields={mintRfqClose(session, result.data)}
             showWindow={side === 'BUYER' && views.includes('aggregations')}
           />
@@ -113,10 +116,12 @@ const PERCENT_SCALE = 2;
 
 function RfqDetails({
   rfq,
+  cancelOptions,
   closeFields,
   quotation,
   showWindow,
 }: {
+  cancelOptions: RfqCancelOptions | null;
   closeFields: RfqCloseFields | null;
   quotation: QuotationSnapshot | null | undefined;
   rfq: RfqDetail;
@@ -193,6 +198,11 @@ function RfqDetails({
           ))}
         </ul>
       </Section>
+      {cancelOptions && (
+        <Section headingId="rfq-cancel" title="لغو استعلام">
+          <RfqCancelForm key={cancelOptions.reasons[0]?.baseline} {...cancelOptions} />
+        </Section>
+      )}
       {quotation !== undefined && (
         <Section headingId="rfq-quotation" title="پیشنهاد محرمانه">
           {quotation === null ? (

@@ -44,6 +44,7 @@ const session: WebSession = {
   issuedAt: 1900000000,
 };
 const rfq = {
+  version: 7,
   id: 'RFQ-1',
   organizationId: 'ORG-A',
   aggregationId: 'AGG-1',
@@ -412,6 +413,7 @@ it('keeps only published requirements from an authorized invitation with generat
     kind: 'OK',
     data: {
       ...published,
+      version: rfq.version,
       procurementNature: rfq.procurementNature,
       criteria: rfq.criteria,
       closedAt: null,
@@ -419,6 +421,14 @@ it('keeps only published requirements from an authorized invitation with generat
     },
   });
 });
+it.each([undefined, '7', 0, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+  'rejects an invalid detail version (%s)',
+  async (version) => {
+    reply({ ...rfq, version });
+    expect((await fetchRfq(session, rfq.id, 'BUYER')).kind).toBe('MALFORMED');
+  },
+);
+
 it('rejects foreign aggregation pages and missing cursors', async () => {
   reply({ items: [{ ...aggregation, organizationId: 'ORG-B' }], nextCursor: null });
   expect((await fetchAggregations(session)).kind).toBe('MALFORMED');

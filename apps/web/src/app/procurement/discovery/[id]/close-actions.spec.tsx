@@ -14,6 +14,7 @@ import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import AggregationPage from '../aggregations/[id]/page';
 import { submitRfqIssue } from '../aggregations/[id]/issue-actions';
+import { submitRfqCancel } from './cancel-actions';
 import { submitRfqClose } from './close-actions';
 import { submitQuotation } from './quotation-actions';
 import RfqPage from './page';
@@ -73,6 +74,7 @@ function member(organizationId: string, ...roles: string[]): WebSession {
 const buyer = member('ORG-A', 'ORGANIZATION_ADMIN');
 const supplier = member('ORG-B', 'SUPPLIER');
 const rfq = {
+  version: 7,
   id: 'RFQ-1',
   organizationId: 'ORG-A',
   aggregationId: 'AGG-1',
@@ -98,6 +100,8 @@ const rfq = {
 const session = jest.mocked(currentSession);
 const gateway = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>();
 beforeEach(() => {
+  delete process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES;
+  delete process.env.PROCUREMENT_RFQ_CANCELLATION_CODES;
   delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
   mockDemandRoles = undefined;
@@ -344,6 +348,7 @@ it.each([
   });
   expect(html).toContain('product-marker');
   expect(html).not.toContain('بستن استعلام');
+  expect(html).not.toContain('لغو استعلام');
   if (viewer.organizationId === rfq.organizationId) expect(html).not.toContain(BASELINE_FIELD);
   expect(html).not.toContain(privateText);
 });
@@ -976,5 +981,126 @@ describe('confidential RFQ issuance from a buyer aggregation', () => {
     }
     expect(keys.size).toBe(1);
     expect(deadlines.size).toBe(1);
+  });
+});
+
+describe('buyer cancellation from RFQ detail', () => {
+  const code = 'CUSTOM_REASON';
+  const cancelled = {
+    ...rfq,
+    version: rfq.version + 1,
+    status: 'CANCELLED',
+    cancelledAt: rfq.quotationClosingAt,
+    cancelReasonCode: code,
+  };
+
+  async function choices(): Promise<{ form: FormData; other: string }> {
+    process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES = code + ', SECOND_REASON';
+    answer({ ...rfq, cancelReason: privateText, invitedSupplierOrganizationIds: ['ORG-PRIVATE'] });
+    const html = await detail();
+    expect(html).not.toMatch(/sealed-marker|ORG-PRIVATE|درخواست خریدار/);
+    const section = html.split('id="rfq-cancel"')[1] ?? '';
+    expect(section).toContain('دلیل لغو');
+    expect(section).toContain(code);
+    const [first, other] = Array.from(section.matchAll(/<option value="([^"]+)"/g), (m) => m[1]);
+    const csrf = section.match(new RegExp(`name="${CSRF_FIELD}" value="([^"]+)"`))?.[1];
+    if (!csrf || !first || !other) throw new Error('Missing cancellation options');
+    const form = new FormData();
+    form.set(CSRF_FIELD, csrf);
+    form.set(BASELINE_FIELD, first);
+    gateway.mockClear();
+    return { form, other };
+  }
+
+  it.each([rfq, closed, { ...closed, status: 'EVALUATING' }, { ...closed, status: 'EVALUATED' }])(
+    'offers the default reason for $status',
+    async (row) => {
+      answer(row);
+      expect(await detail()).toContain('درخواست خریدار');
+    },
+  );
+
+  it.each([cancelled, { ...closed, status: 'AWARDED' }])(
+    'hides cancellation for $status',
+    async (row) => {
+      answer(row);
+      const html = await detail();
+      expect(html).toContain('product-marker');
+      expect(html).not.toMatch(/لغو استعلام|CUSTOM_REASON|sealed-marker/);
+    },
+  );
+
+  it.each(['', 'BAD CODE', 'ONE,ONE', 'ONE,NO_QUALIFIED_QUOTATION'])(
+    'fails closed for invalid reason configuration (case %#)',
+    async (raw) => {
+      process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES = raw;
+      answer(rfq);
+      expect(await detail()).not.toContain('لغو استعلام');
+    },
+  );
+
+  it('rechecks the acting tenant, issuer, CSRF, session and reason list before dispatch', async () => {
+    const { form } = await choices();
+    for (const viewer of [
+      member('ORG-B', 'ORGANIZATION_ADMIN'),
+      member('ORG-A', 'PROCUREMENT_USER'),
+    ]) {
+      session.mockResolvedValue(viewer);
+      expect(await submitRfqCancel(null, form)).toMatchObject({ kind: 'RELOAD' });
+    }
+    session.mockResolvedValue(null);
+    expect(await submitRfqCancel(null, form)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    session.mockResolvedValue(buyer);
+    form.set(CSRF_FIELD, 'forged');
+    expect(await submitRfqCancel(null, form)).toMatchObject({ kind: 'RELOAD' });
+    form.set(CSRF_FIELD, buyer.csrfToken);
+    process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES = 'SECOND_REASON';
+    expect(await submitRfqCancel(null, form)).toMatchObject({ kind: 'RELOAD' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('requires a new read on conflict without leaking upstream detail or rebasing', async () => {
+    const { form } = await choices();
+    answer({ code: 'OPTIMISTIC_LOCK_FAILED', message: privateText, correlationId: 'corr-1' }, 409);
+    const result = await submitRfqCancel(null, form);
+    expect(result).toEqual({ kind: 'RELOAD', message: expect.stringContaining('نسخهٔ استعلام') });
+    expect(JSON.stringify(result)).not.toContain(privateText);
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('only lets the same signed choice settle a lost reply and preserves its first tracking ID', async () => {
+    const { form, other } = await choices();
+    const first = String(form.get(BASELINE_FIELD));
+    form.set('expectedVersion', '999');
+    form.set('reasonCode', 'SECOND_REASON');
+    gateway.mockRejectedValueOnce(new Error(privateText));
+    const held = await submitRfqCancel(null, form);
+    const headers = new Headers(gateway.mock.calls[0]?.[1]?.headers);
+    expect(held).toMatchObject({
+      kind: 'UNCONFIRMED',
+      correlationId: headers.get('x-correlation-id'),
+    });
+    expect(JSON.stringify(held)).not.toContain(privateText);
+    form.set(BASELINE_FIELD, other);
+    expect(await submitRfqCancel(held, form)).toEqual(held);
+    form.set(BASELINE_FIELD, first);
+    session.mockResolvedValue(member('ORG-B', 'ORGANIZATION_ADMIN'));
+    expect(await submitRfqCancel(held, form)).toEqual(held);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    session.mockResolvedValue(buyer);
+    answer({ ...cancelled, version: rfq.version });
+    expect(await submitRfqCancel(held, form)).toEqual(held);
+    answer(cancelled);
+    await expect(submitRfqCancel(held, form)).rejects.toThrow(
+      '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(buyer),
+    );
+    expect(gateway).toHaveBeenCalledTimes(3);
+    for (const [, init] of gateway.mock.calls) {
+      expect(init?.body).toBe(JSON.stringify({ expectedVersion: rfq.version, reasonCode: code }));
+      for (const field of ['idempotency-key', 'idempotency-replay-deadline']) {
+        expect(headers.get(field)).toBeTruthy();
+        expect(new Headers(init?.headers).get(field)).toBe(headers.get(field));
+      }
+    }
   });
 });

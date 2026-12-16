@@ -1,4 +1,8 @@
-import { RESERVED_RFQ_CANCELLATION_CODES, RFQ_CANCELLATION_CODE_PATTERN } from '@rasta/contracts';
+import {
+  DEFAULT_RFQ_CANCELLATION_CODES,
+  RESERVED_RFQ_CANCELLATION_CODES,
+  RFQ_CANCELLATION_CODE_PATTERN,
+} from '@rasta/contracts';
 import { z } from 'zod';
 
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
@@ -37,14 +41,39 @@ const baselineSchema = command.extend({
 
 type CancelTarget = Pick<
   RfqDetail,
-  'id' | 'organizationId' | 'status' | 'issuedAt' | 'closedAt' | 'cancelledAt'
-> & {
-  readonly version: number;
-};
+  'id' | 'organizationId' | 'status' | 'issuedAt' | 'closedAt' | 'cancelledAt' | 'version'
+>;
 
 export interface RfqCancelFields {
   readonly csrfToken: string;
   readonly baseline: string;
+}
+
+export interface RfqCancelOptions {
+  readonly csrfToken: string;
+  readonly reasons: readonly { code: string; baseline: string }[];
+}
+
+const reasonList = z
+  .array(command.shape.reasonCode)
+  .min(1)
+  .refine((codes) => new Set(codes).size === codes.length);
+
+// Mirror the service's closed list. An invalid override disables cancellation.
+function cancellationCodes(): readonly string[] {
+  const raw =
+    process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES ??
+    process.env.PROCUREMENT_RFQ_CANCELLATION_CODES;
+  if (raw === undefined) return DEFAULT_RFQ_CANCELLATION_CODES;
+  return reasonList.safeParse(raw.split(',').map((code) => code.trim())).data ?? [];
+}
+
+export function mintRfqCancelOptions(session: WebSession, rfq: RfqDetail): RfqCancelOptions | null {
+  const reasons = cancellationCodes().flatMap((code) => {
+    const fields = mintRfqCancel(session, rfq, code);
+    return fields ? [{ code, baseline: fields.baseline }] : [];
+  });
+  return reasons.length ? { csrfToken: session.csrfToken, reasons } : null;
 }
 
 export type RfqCancelState =
@@ -116,7 +145,11 @@ export async function cancelRfq(
 
   const now = Date.now();
   const stamp = verifyPayload(session, PURPOSE, form.get(BASELINE_FIELD), baselineSchema, now);
-  if (!stamp || !isBoundSubmissionId(stamp.submissionId, session))
+  if (
+    !stamp ||
+    !isBoundSubmissionId(stamp.submissionId, session) ||
+    !cancellationCodes().includes(stamp.reasonCode)
+  )
     return { kind: 'RELOAD', message: RELOAD };
   const replayDeadline = Math.min(
     stamp.deadline,

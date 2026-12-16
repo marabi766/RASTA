@@ -86,6 +86,7 @@ function platformMember(...tenantRoles: string[]): WebSession {
   };
 }
 const rfq = {
+  version: 7,
   id: 'RFQ-1',
   organizationId: 'ORG-A',
   aggregationId: 'AGG-1',
