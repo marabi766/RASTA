@@ -5,6 +5,7 @@ import { runUnscoped } from '@rasta/nest-common';
 import { PrismaClient } from '../src/generated/prisma';
 import { INVALID_CURSOR_MESSAGE } from '../src/shared/cursor';
 import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
+import { orderEnvironment, seedHeldOrder } from './historical-order';
 import { aroundCommissionHistory, cleanup, databaseUrl, id, ownerDatabaseUrl } from './helpers';
 
 /**
@@ -52,22 +53,16 @@ describe('commission by business line (ADR-045)', () => {
     BUSINESS_LINES.map((line, index) => [line, 100 + 25 * index]),
   ) as Record<BusinessLine, number>;
 
-  /** How the money moves for each line — the type, which is not the line. */
-  const TYPE: Record<BusinessLine, string> = {
-    PARTS: 'MARKETPLACE_ORDER',
-    INSURANCE: 'MARKETPLACE_ORDER',
-    MAINTENANCE: 'MAINTENANCE_SERVICE',
-    LOGISTICS: 'LOGISTICS',
-    PROCUREMENT: 'PROCUREMENT_ORDER',
-    CONSTRUCTION: 'CONSTRUCTION_STATEMENT',
-    MARKETPLACE_SERVICE: 'MARKETPLACE_ORDER',
-  };
+  // ADR-045 prices the business line independently of the order type.
+  // Only parts and RFQ orders remain eligible for provincial settlement.
+  const orderType = (line: BusinessLine): 'MARKETPLACE_ORDER' | 'PROCUREMENT_ORDER' =>
+    line === 'PROCUREMENT' ? 'PROCUREMENT_ORDER' : 'MARKETPLACE_ORDER';
 
   const GROSS = 2_000_000n;
   const ruleOf: Partial<Record<BusinessLine, string>> = {};
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: orderEnvironment });
     http = harness.app.getHttpServer() as Server;
 
     const wallet = await request(http).get('/v1/wallets/me').set('authorization', as(payer));
@@ -101,19 +96,26 @@ describe('commission by business line (ADR-045)', () => {
     await harness.close();
   });
 
-  /** Creates, authorises and settles one held transaction; returns both bodies. */
+  /** Exercise authorisation, settlement and replay through HTTP on a retained hold. */
   async function settle(
     label: string,
-    body: { transactionType: string; businessLine?: string; counterpartyOrganizationId: string },
-  ) {
-    const created = await request(http)
-      .post('/v1/transactions')
-      .set('authorization', as(payer))
-      .set('idempotency-key', id(`cbl-${label}`))
-      .send({ ...body, grossAmountMinor: String(GROSS), currency: 'IRR', holdFunds: true })
-      .expect(201);
+    body: {
+      transactionType: 'MARKETPLACE_ORDER' | 'PROCUREMENT_ORDER';
+      businessLine?: BusinessLine;
+      counterpartyOrganizationId: string;
+    },
+  ): Promise<{
+    transactionId: string;
+    settled: Record<string, string | boolean | null>;
+    key: string;
+  }> {
+    const { id: transactionId } = await seedHeldOrder(harness.prisma, {
+      ...body,
+      organizationId: payer,
+      grossAmountMinor: GROSS,
+    });
     await request(http)
-      .post(`/v1/transactions/${created.body.id}/authorise-settlement`)
+      .post(`/v1/transactions/${transactionId}/authorise-settlement`)
       .set('authorization', as(payer))
       .set('idempotency-key', id(`cbl-${label}-auth`))
       .expect(200);
@@ -122,9 +124,9 @@ describe('commission by business line (ADR-045)', () => {
       .post('/v1/settlements')
       .set('authorization', as(payer))
       .set('idempotency-key', key)
-      .send({ transactionId: created.body.id })
+      .send({ transactionId })
       .expect(201);
-    return { transactionId: created.body.id as string, settled: settled.body, key };
+    return { transactionId, settled: settled.body, key };
   }
 
   function commissionRowsOf(transactionId: string) {
@@ -148,7 +150,7 @@ describe('commission by business line (ADR-045)', () => {
 
     beforeAll(async () => {
       ({ transactionId, settled, key } = await settle(line.toLowerCase(), {
-        transactionType: TYPE[line],
+        transactionType: orderType(line),
         businessLine: line,
         counterpartyOrganizationId: payee,
       }));
@@ -310,7 +312,7 @@ describe('commission by business line (ADR-045)', () => {
           id: id('CMR'),
           organizationId: unpriced,
           businessLine: null,
-          transactionType: 'LOGISTICS',
+          transactionType: 'MARKETPLACE_ORDER',
           rateBasisPoints: 300,
           validFrom: new Date(Date.now() - 60_000),
           status: 'ACTIVE',
@@ -321,7 +323,7 @@ describe('commission by business line (ADR-045)', () => {
     );
 
     const lineless = await settle('legacy-lineless', {
-      transactionType: 'LOGISTICS',
+      transactionType: 'MARKETPLACE_ORDER',
       counterpartyOrganizationId: unpriced,
     });
     expect(lineless.settled).toMatchObject({
@@ -332,7 +334,7 @@ describe('commission by business line (ADR-045)', () => {
 
     // …and it gains no new meaning: a LOGISTICS-line transaction is not its.
     const lined = await settle('legacy-lined', {
-      transactionType: 'LOGISTICS',
+      transactionType: 'MARKETPLACE_ORDER',
       businessLine: 'LOGISTICS',
       counterpartyOrganizationId: unpriced,
     });
@@ -348,8 +350,13 @@ describe('commission by business line (ADR-045)', () => {
     const [change] = await outboxPayloads('COMMISSION_RULE_CHANGED', legacy.id);
     expect(change).toMatchObject({
       change: 'UPDATED',
-      before: { businessLine: null, transactionType: 'LOGISTICS', status: 'ACTIVE', validTo: null },
-      after: { businessLine: null, transactionType: 'LOGISTICS', status: 'ACTIVE' },
+      before: {
+        businessLine: null,
+        transactionType: 'MARKETPLACE_ORDER',
+        status: 'ACTIVE',
+        validTo: null,
+      },
+      after: { businessLine: null, transactionType: 'MARKETPLACE_ORDER', status: 'ACTIVE' },
     });
     expect((change?.after as { validTo: string | null }).validTo).not.toBeNull();
   });
@@ -510,7 +517,7 @@ describe('commission by business line (ADR-045)', () => {
 
     async function settleFor(label: string, line: BusinessLine): Promise<string> {
       const { transactionId } = await settle(`pager-${label}`, {
-        transactionType: TYPE[line],
+        transactionType: orderType(line),
         businessLine: line,
         counterpartyOrganizationId: pager,
       });
