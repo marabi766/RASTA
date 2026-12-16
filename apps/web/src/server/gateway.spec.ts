@@ -93,6 +93,69 @@ describe('the portal may call the gateway and nothing else', () => {
   });
 });
 
+describe('provincial economic access', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    { modules: ['procurement'], economic: false, returns: false },
+    { modules: ['parts'], economic: true, returns: true },
+    { modules: ['procurement', 'rfq'], economic: true, returns: false },
+    { modules: ['rewards'], economic: true, returns: false },
+  ])(
+    'checks the resolved target before fetch for $modules',
+    async ({ modules, economic, returns }) => {
+      jest.replaceProperty(process, 'env', {
+        ...process.env,
+        RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules }),
+      });
+      // Both the deployment cache and the credential issuer belong to this isolated bundle.
+      await jest.isolateModulesAsync(async () => {
+        const { callGateway, callGatewayWrite } = await import('./gateway');
+        const { tenantCredential } = await import('./session-organization');
+        const credential = tenantCredential({ accessToken: TOKEN, organizationId: ORG });
+        for (const [method, path, allowed, baseUrl = GATEWAY] of [
+          ['GET', '/v1/wallets/me?currency=IRR', economic],
+          ['GET', '/v1/wallets/provider', economic],
+          ['POST', '/v1/wallets/W1/top-up', economic],
+          ['GET', '/v1/transactions?limit=1', economic],
+          ['POST', '/v1/transactions/T1/dispute', economic],
+          ['GET', '/v1/settlements', economic],
+          ['GET', '/v1/settlements/S1?next=/returns', economic],
+          ['GET', '/v1/aggregations/../%57ALLETS//me', economic],
+          ['GET', 'v1/transactions/T1', economic, GATEWAY + '/portal/'],
+          ['POST', '/v1/settlements/S1/returns/R1', returns],
+          ['GET', '/v1/settlements/S1//%72ETURNS/R1', returns],
+          ['GET', 'v1/settlements/S1%2Freturns/R1', returns, GATEWAY + '/portal/'],
+        ] as const) {
+          // A selected service can still refuse the request. Preserve its answer.
+          const fetchImpl = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>(
+            async () => new Response(null, { status: 409 }),
+          );
+          const input = { baseUrl, path, credential, fetchImpl };
+          const idempotencyKey = 'test-economic-request';
+          const request =
+            method === 'GET'
+              ? callGateway(input)
+              : callGatewayWrite({ ...input, method, idempotencyKey });
+          if (!allowed) {
+            await expect(request).rejects.toMatchObject({
+              status: 403,
+              problem: { code: 'FORBIDDEN' },
+            });
+            expect(fetchImpl).not.toHaveBeenCalled();
+            continue;
+          }
+          await expect(request).rejects.toMatchObject({ status: 409 });
+          expect(fetchImpl).toHaveBeenCalledTimes(1);
+          const headers = new Headers(fetchImpl.mock.calls[0]?.[1]?.headers);
+          expect(headers.get('x-organization-id')).toBe(ORG);
+          expect(headers.get('idempotency-key')).toBe(method === 'GET' ? null : idempotencyKey);
+        }
+      });
+    },
+  );
+});
+
 describe('what goes on the wire', () => {
   function fakeFetch(response: Response) {
     const calls: { url: string; init: RequestInit }[] = [];

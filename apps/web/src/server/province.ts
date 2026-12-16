@@ -1,5 +1,6 @@
 import {
   loadProvinceProfile,
+  provinceApiModule,
   provinceServices,
   type ProvinceModule,
   type ProvinceProfile,
@@ -21,6 +22,34 @@ export function moduleEnabled(required: ProvinceModule | undefined): boolean {
 
 function serviceEnabled(service: ProvinceService): boolean {
   return (services ??= provinceServices(provinceProfile())).has(service);
+}
+
+/** A shared service does not grant its module-specific operations, e.g. parts returns. */
+export function provinceApiEnabled(pathname: string): boolean {
+  if (!moduleEnabled(provinceApiModule(pathname))) return false;
+  let path: string;
+  try {
+    path = decodeURIComponent(pathname).toLowerCase();
+  } catch {
+    return false;
+  }
+  const [version, resource] = path.split('/').filter(Boolean);
+  if (version !== 'v1') return true;
+  switch (resource) {
+    case 'settlements': {
+      // Check escaped separators too. The module classifier decodes each segment itself.
+      const separated = pathname.replace(/%2f/gi, '/');
+      return (
+        serviceEnabled('economic') &&
+        (separated === pathname || moduleEnabled(provinceApiModule(separated)))
+      );
+    }
+    case 'wallets':
+    case 'transactions':
+      return serviceEnabled('economic');
+    default:
+      return true;
+  }
 }
 
 /** Deployment gate only. 'detail' denotes the confidential RFQ route. */

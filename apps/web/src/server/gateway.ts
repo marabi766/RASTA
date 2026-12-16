@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { provinceApiModule, refusedBeforeSending } from '@rasta/config';
+import { refusedBeforeSending } from '@rasta/config';
 import { z } from 'zod';
 
 import { readBoundedJson } from './bounded-body';
-import { moduleEnabled } from './province';
+import { provinceApiEnabled } from './province';
 import { credentialFetch } from './credential-fetch';
 import {
   credentialAllowsRequest,
@@ -323,7 +323,12 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     });
   }
   // Actions can be posted to another page. Enforce the resolved API target independently.
-  if (!moduleEnabled(provinceApiModule(pathname))) {
+  // A gateway mounted under a prefix also sees the path relative to its mount.
+  const mount = new URL(call.baseUrl).pathname.replace(/\/+$/, '');
+  if (
+    !provinceApiEnabled(pathname) ||
+    (mount !== '' && !provinceApiEnabled(pathname.slice(mount.length)))
+  ) {
     throw new GatewayRequestError(403, correlationId, {
       code: 'FORBIDDEN',
       message: 'This operation is disabled for this deployment',
