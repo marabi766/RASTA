@@ -13,11 +13,13 @@ import { Test } from '@nestjs/testing';
 import type { ProvinceModule } from '@rasta/config';
 import {
   AUTH_OPTIONS,
+  createSystemContext,
   getOrganizationId,
   OutboxPurgeScheduler,
   OutboxRelay,
   RastaError,
   RequirePlatformUserId,
+  runWithContext,
 } from '@rasta/nest-common';
 import request from 'supertest';
 import { apiEnvironment } from '../test/api-helpers';
@@ -32,9 +34,10 @@ import { rfqCloseDue, windowSweepDue } from './observability/metrics';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { PrismaService } from './prisma/prisma.service';
+import { criteriaDigest, rfqViewSchema, TOTAL_WEIGHT_BP, type Criterion } from './rfq/dto';
 import { EnvKekProvider } from './rfq/key-provider';
 import { RfqCloseSweeper } from './rfq/rfq-close.sweeper';
-import { RfqRepository } from './rfq/rfq.repository';
+import { RfqRepository, type RfqPageFilter } from './rfq/rfq.repository';
 import { DatabaseClock } from './shared/clock';
 import { IdempotencyStore } from './shared/idempotency';
 import { ENV, LOGGER, RFQ_KEY_PROVIDER } from './tokens';
@@ -44,7 +47,16 @@ const upkeepIntervalMs = 30_000;
 const identityUrl = 'http://identity.test';
 const buyerId = 'ORG-A';
 const bidderId = 'ORG-B';
+const rfqId = 'R1';
 const buyerList = '/v1/rfqs?side=BUYER';
+const emptyBuyerList = buyerList + '&status=CLOSED';
+const criterion: Criterion = {
+  code: 'QUALITY',
+  label: 'کیفیت',
+  scoringMethod: 'PASS_FAIL',
+  maxScore: 1,
+  weightBp: TOTAL_WEIGHT_BP,
+};
 const mixed = ['inventory', 'procurement', 'rfq'] as const;
 const deployments = [
   { modules: ['parts'], demands: false, rfqs: false },
@@ -54,6 +66,34 @@ const deployments = [
   { modules: ['parts', 'procurement'], demands: true, rfqs: false },
   { modules: ['parts', 'procurement', 'rfq'], demands: true, rfqs: true },
 ] as const;
+
+type BidderScope = { organizationId: string; ids: readonly string[] };
+
+async function bidderIds({ organizationId, ids }: BidderScope): Promise<Set<string>> {
+  if (organizationId !== buyerId || getOrganizationId() !== organizationId) {
+    throw new Error('Unexpected bidder tenant');
+  }
+  return new Set(ids.includes(rfqId) ? [bidderId] : []);
+}
+
+it('scopes the bidder fixture to the request tenant and selected RFQs', async () => {
+  const context = createSystemContext({ correlationId: 'COR_1', organizationId: buyerId });
+  const scope = { organizationId: buyerId, ids: [rfqId] };
+  await runWithContext(context, async () => {
+    await expect(bidderIds(scope)).resolves.toEqual(new Set([bidderId]));
+    await expect(bidderIds({ ...scope, ids: [] })).resolves.toEqual(new Set());
+    await expect(bidderIds({ ...scope, ids: ['R2'] })).resolves.toEqual(new Set());
+    await expect(bidderIds({ ...scope, organizationId: bidderId })).rejects.toThrow(
+      'Unexpected bidder tenant',
+    );
+  });
+  await runWithContext({ ...context, organizationId: bidderId }, async () => {
+    await expect(bidderIds(scope)).rejects.toThrow('Unexpected bidder tenant');
+    await expect(bidderIds({ ...scope, organizationId: bidderId })).rejects.toThrow(
+      'Unexpected bidder tenant',
+    );
+  });
+});
 
 // ADR-070 §5. Return identity facts only. The buyer service decides whether to disclose a page.
 function liveMemberships(): { organizations: Set<string>; readonly reads: number } {
@@ -114,9 +154,16 @@ async function bootProfile(
   // A second read between preflight and Nest startup would fail or change the selection.
   jest.replaceProperty(process, 'env', {});
   const rfq = {
-    id: 'R1',
+    id: rfqId,
     organizationId: buyerId,
     aggregationId: 'A1',
+    productId: 'P1',
+    totalQuantity: 2,
+    procurementNature: 'INQUIRY',
+    issuedAt: new Date('2026-11-30T00:00:00Z'),
+    criteriaCount: 1,
+    criteriaDigest: criteriaDigest([criterion]),
+    invitationCount: 1,
     status: 'PUBLISHED',
     version: 1,
     sweepFence: 'F1',
@@ -130,16 +177,31 @@ async function bootProfile(
   };
   const listDemands = jest.fn(emptyPage);
   const listAggregations = jest.fn(emptyPage);
+  const scope = { organizationId: rfq.organizationId, rfqId: rfq.id };
+  type Page = readonly (typeof rfq)[];
+  function childrenOf<T>(rows: Page, child: T): Map<string, T[]> {
+    if (
+      getOrganizationId() !== buyerId ||
+      rows.some(({ id, organizationId }) => id !== rfq.id || organizationId !== buyerId)
+    ) {
+      throw new Error('Unexpected RFQ scope');
+    }
+    return new Map(rows.map(({ id }) => [id, [child]]));
+  }
   const repository = {
-    listRfqs: jest.fn(emptyPage),
-    bidderIds: jest.fn(async (organizationId = getOrganizationId()) => {
-      if (organizationId !== rfq.organizationId || getOrganizationId() !== organizationId) {
-        throw new Error('Unexpected bidder tenant');
-      }
-      return [bidderId];
+    listRfqs: jest.fn(async ({ status }: RfqPageFilter) => {
+      const tenant = getOrganizationId();
+      readTenants.push(tenant);
+      if (tenant !== rfq.organizationId) throw new Error('Unexpected RFQ tenant');
+      return status && status !== rfq.status ? [] : [rfq];
     }),
-    criteriaOf: jest.fn(async () => new Map()),
-    invitationsOf: jest.fn(async () => new Map()),
+    bidderIds: jest.fn(bidderIds),
+    criteriaOf: jest.fn(async (rows: Page) =>
+      childrenOf(rows, { ...scope, ...criterion, position: 1 }),
+    ),
+    invitationsOf: jest.fn(async (rows: Page) =>
+      childrenOf(rows, { ...scope, supplierOrganizationId: bidderId, invitedAt: rfq.issuedAt }),
+    ),
     claimDue: jest
       .fn()
       .mockResolvedValueOnce([
@@ -581,8 +643,10 @@ it.each(deployments)(
     for (const [path, enabled, read] of [
       ['/v1/demand-requests', demands, listDemands],
       ['/v1/aggregations', demands, listAggregations],
-      [buyerList, rfqs, repository.listRfqs],
+      [emptyBuyerList, rfqs, repository.listRfqs],
     ] as const) {
+      // The user bids on R1, which is outside the filtered page.
+      if (path === emptyBuyerList) identity.organizations.add(bidderId);
       const response = await api
         .get(path)
         .query({ limit: 3 })
@@ -591,13 +655,24 @@ it.each(deployments)(
       expect(read).toHaveBeenCalledTimes(Number(enabled));
       expect(readTenants.splice(0)).toEqual(enabled ? ['ORG-A'] : []);
       if (enabled) {
-        expect(read).toHaveBeenCalledWith({ limit: 3 });
+        expect(read).toHaveBeenCalledWith(
+          path === emptyBuyerList ? { limit: 3, status: 'CLOSED' } : { limit: 3 },
+        );
         expect(response.body).toEqual({ items: [], nextCursor: null });
+      } else {
+        expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
+        expect(response.body).not.toHaveProperty('items');
       }
     }
     expect(repository.criteriaOf).toHaveBeenCalledTimes(Number(rfqs));
     expect(repository.invitationsOf).toHaveBeenCalledTimes(Number(rfqs));
-    if (!rfqs) {
+    if (rfqs) {
+      expect(repository.criteriaOf).toHaveBeenCalledWith([], false);
+      expect(repository.invitationsOf).toHaveBeenCalledWith([]);
+      for (const [scope] of repository.bidderIds.mock.calls) {
+        expect(scope).toMatchObject({ organizationId: buyerId, ids: [] });
+      }
+    } else {
       expect(repository.bidderIds).not.toHaveBeenCalled();
       expect(identity.reads).toBe(0);
     }
@@ -613,22 +688,43 @@ describe.each(deployments.filter(({ rfqs }) => rfqs))('buyer list with $modules'
       running = app;
       const api = request(app.getHttpServer());
       const list = () => api.get(buyerList).set('Authorization', 'Bearer synthetic');
-      const reads = () => ({
+      const allowed = await list().expect(200);
+      expect(allowed.body).toEqual({ items: [expect.any(Object)], nextCursor: null });
+      expect(rfqViewSchema.parse(allowed.body.items[0])).toMatchObject({
+        id: rfqId,
+        organizationId: buyerId,
+        criteria: [criterion],
+        criteriaDigest: criteriaDigest([criterion]),
+        invitedSupplierOrganizationIds: [bidderId],
+      });
+      const before = {
         bidders: repository.bidderIds.mock.calls.length,
         memberships: identity.reads,
-      });
-      await list().expect(200, { items: [], nextCursor: null });
-      const before = reads();
+      };
       if (change === 'bidder conflict') identity.organizations.add(bidderId);
       else identity.organizations.delete(buyerId);
       const denied = await list();
-      expect({ before, after: reads(), status: denied.status }).toEqual({
-        before: { bidders: 1, memberships: 1 },
-        after: { bidders: 2, memberships: 2 },
+      expect({
+        before,
+        recheckedMembership: identity.reads > before.memberships,
+        status: denied.status,
+        disclosedInvitation: denied.text.includes(bidderId),
+        disclosedCriterion: denied.text.includes(criterion.label),
+      }).toEqual({
+        before: { bidders: 3, memberships: 3 },
+        recheckedMembership: true,
         status: 403,
+        disclosedInvitation: false,
+        disclosedCriterion: false,
       });
+      const selected = { organizationId: buyerId, ids: [rfqId] };
+      const checks = repository.bidderIds.mock.calls;
+      expect(checks.slice(0, before.bidders)).toContainEqual([selected]);
+      if (change === 'bidder conflict') {
+        expect(checks.slice(before.bidders)).toContainEqual([selected]);
+      }
+      expect(denied.body).toMatchObject({ code: 'FORBIDDEN' });
       expect(denied.body).not.toHaveProperty('items');
-      expect(denied.text).not.toContain(bidderId);
     },
   );
 });
