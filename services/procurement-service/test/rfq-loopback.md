@@ -20,7 +20,7 @@ procurement configuration parsed successfully before serving requests.
 Gateway enforcement always runs from the local build.
 The web discovery route tests also exercise an aggregation-only profile.
 Bare discovery then opens the organization's windows for demand readers. Explicit buyer and supplier
-views and direct RFQ detail requests return 404 before any gateway call. An issued
+views and direct RFQ detail requests return 404 before session lookup or any gateway call. An issued
 window keeps its status while its RFQ identifier and link stay hidden on the list,
 the window page and the linked demand page.
 
@@ -38,6 +38,14 @@ Unset values default to `ORGANIZATION_ADMIN` and `SUPPLIER` respectively.
 Overrides replace the defaults. An empty list, unknown role or excluded role
 disables both RFQ views and closing while preserving authorized aggregation reads.
 Keep each web setting aligned with its service counterpart.
+
+The RFQ server tests supply the issuer, supplier and aggregation settings role
+arrays through a synthetic `webServerEnv()` snapshot. Once any of these grants
+is present, missing or invalid grants stay disabled even if process values
+would grant access. A supplier grant for `UNION_ADMIN` permits invitation
+discovery but never quotation access in that organization (ADR-066).
+The demand-only web schema still needs the provisional role reader. Verify the
+real grant schema and profile loader together when integrating Core.
 
 A synthetic token grants a configured demand role in A and a configured supplier
 role in B. The suite checks both list and detail organization headers, stale

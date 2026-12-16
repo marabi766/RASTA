@@ -4,12 +4,23 @@ import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
 import { fetchAggregation, fetchDemandAggregation } from './demands';
+import { loadWebServerEnv, webServerEnv } from './env';
 import { globalRealmRoles } from './realm-roles';
-import { canIssueRfq } from './rfq-capability';
-import { provinceDiscoveryEnabled } from './rfq-discovery-policy';
+import { canAccessQuotation, canIssueRfq, discoveryViews } from './rfq-capability';
+import {
+  aggregationSettingAccess,
+  canCancelAggregation,
+  provinceDiscoveryEnabled,
+} from './rfq-discovery-policy';
 import { fetchRfq, fetchRfqs } from './rfqs';
 import type { WebSession } from './session';
 import { sessionRoles, UnresolvedSessionOrganization } from './session-organization';
+
+jest.mock('./env', () => {
+  const env = jest.requireActual<typeof import('./env')>('./env');
+  return { ...env, webServerEnv: jest.fn(env.webServerEnv) };
+});
+
 beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
@@ -86,6 +97,71 @@ function reply(body: unknown, status = 200): jest.Mock {
   global.fetch = mock;
   return mock;
 }
+describe('server grant snapshot', () => {
+  function configuredGrants() {
+    return {
+      ...loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_DEMAND_ROLES: 'OPERATOR' }),
+      WEB_PROCUREMENT_RFQ_ISSUER_ROLES: ['FLEET_MANAGER'],
+      WEB_PROCUREMENT_SUPPLIER_ROLES: ['WORKSHOP', 'UNION_ADMIN'],
+      WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: ['CONTRACTOR'],
+    };
+  }
+
+  function member(...roles: string[]): WebSession {
+    return { ...session, accessToken: actingAccessToken('ORG-A', roles) };
+  }
+
+  afterEach(() => {
+    const env = jest.requireActual<typeof import('./env')>('./env');
+    jest.mocked(webServerEnv).mockImplementation(env.webServerEnv);
+  });
+
+  it('uses the server grants even when the process values disagree', () => {
+    jest.mocked(webServerEnv).mockReturnValue(configuredGrants());
+    process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'ORGANIZATION_ADMIN';
+    process.env.WEB_PROCUREMENT_SUPPLIER_ROLES = 'SUPPLIER';
+    expect(discoveryViews(member('ORGANIZATION_ADMIN', 'SUPPLIER'))).toEqual([]);
+    expect(discoveryViews(member('OPERATOR'))).toEqual(['aggregations', 'buyer']);
+    expect(discoveryViews(member('FLEET_MANAGER'))).toEqual(['buyer']);
+    expect(canIssueRfq(member('FLEET_MANAGER'))).toBe(true);
+    expect(canIssueRfq(member('OPERATOR'))).toBe(false);
+    expect(discoveryViews(member('WORKSHOP'))).toEqual(['supplier']);
+    expect(canAccessQuotation(member('WORKSHOP'))).toBe(true);
+    const union = member('WORKSHOP', 'UNION_ADMIN');
+    expect(discoveryViews(union)).toEqual(['supplier']);
+    expect(canAccessQuotation(union)).toBe(false);
+    expect(canAccessQuotation(member('UNION_ADMIN'))).toBe(false);
+    const writer = { organizationId: 'ORG-A', roles: ['CONTRACTOR'] };
+    expect(aggregationSettingAccess(writer)).toBe('write');
+    expect(aggregationSettingAccess({ ...writer, roles: ['ORGANIZATION_ADMIN'] })).toBeNull();
+  });
+
+  it.each([[], ['SUPPLIER', 'SYSTEM_ADMIN'], ['AUDITOR'], ['UNKNOWN']])(
+    'keeps windows and cancellation independent of invalid supplier grants (case %#)',
+    (...roles) => {
+      const grants = { ...configuredGrants(), WEB_PROCUREMENT_SUPPLIER_ROLES: roles };
+      jest.mocked(webServerEnv).mockReturnValue(grants);
+      expect(provinceDiscoveryEnabled()).toEqual({ procurement: true, rfq: false });
+      expect(discoveryViews(member('OPERATOR', 'SUPPLIER'))).toEqual(['aggregations']);
+      expect(
+        canCancelAggregation({ organizationId: 'ORG-A', roles: ['OPERATOR', 'FLEET_MANAGER'] }),
+      ).toBe(true);
+      expect(canCancelAggregation({ organizationId: 'ORG-A', roles: ['FLEET_MANAGER'] })).toBe(
+        false,
+      );
+    },
+  );
+
+  it('never restores a missing issuer or settings grant from a default', () => {
+    const grants = { ...loadWebServerEnv(), WEB_PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'] };
+    jest.mocked(webServerEnv).mockReturnValue(grants);
+    const admin = { organizationId: 'ORG-A', roles: ['ORGANIZATION_ADMIN'] };
+    expect(provinceDiscoveryEnabled()).toEqual({ procurement: true, rfq: false });
+    expect(canCancelAggregation(admin)).toBe(false);
+    expect(aggregationSettingAccess(admin)).toBeNull();
+  });
+});
+
 it('refuses direct RFQ reads before the gateway when disabled', async () => {
   delete process.env.RASTA_PROVINCE_PROFILE;
   const gateway = reply(rfq);

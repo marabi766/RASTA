@@ -600,6 +600,7 @@ describe('aggregation-only profile', () => {
 
   it.each(['buyer', 'supplier'])('rejects explicit %s requests even before login', async (view) => {
     const actor = view === 'buyer' ? buyer : supplier;
+    session.mockClear();
     session.mockResolvedValue(actor);
     const ctx = pageContext(actor);
     await expect(list({ view, ctx, cursor: 'next' })).rejects.toThrow('not found');
@@ -609,6 +610,7 @@ describe('aggregation-only profile', () => {
     session.mockResolvedValue(null);
     await expect(list({ view, ctx })).rejects.toThrow('not found');
     await expect(detail()).rejects.toThrow('not found');
+    expect(session).not.toHaveBeenCalled();
     expect(gateway).not.toHaveBeenCalled();
   });
 

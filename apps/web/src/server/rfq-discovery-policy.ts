@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import { canUseDemands, hasProcurementRole } from './demand-commands';
-import { webServerEnv } from './env';
+import { webServerEnv, type WebServerEnv } from './env';
 import type { TokenAuthority } from './realm-roles';
 
 // Mirror procurement-service's permitted tenant roles and ADR-070 defaults.
@@ -18,7 +18,11 @@ const grant = z.enum([
   'CONTRACTOR',
 ]);
 const roleList = z.array(grant).min(1);
-const rfqGrants = z.object({ issuers: roleList, suppliers: roleList });
+type DiscoveryGrants = {
+  WEB_PROCUREMENT_RFQ_ISSUER_ROLES?: readonly string[];
+  WEB_PROCUREMENT_SUPPLIER_ROLES?: readonly string[];
+  WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES?: readonly string[];
+};
 
 function splitRoles(value: string): string[] {
   return value
@@ -27,35 +31,56 @@ function splitRoles(value: string): string[] {
     .filter(Boolean);
 }
 
-function issuerRoles(): string[] {
-  return splitRoles(process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES ?? 'ORGANIZATION_ADMIN');
+function discoveryGrants(env: WebServerEnv & DiscoveryGrants): DiscoveryGrants {
+  // Once the server supplies grants, never fill gaps from raw values or defaults.
+  if (
+    'WEB_PROCUREMENT_RFQ_ISSUER_ROLES' in env ||
+    'WEB_PROCUREMENT_SUPPLIER_ROLES' in env ||
+    'WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES' in env
+  ) {
+    return env;
+  }
+  // Compatibility with the web schema that only exposes demand roles.
+  return {
+    WEB_PROCUREMENT_RFQ_ISSUER_ROLES: splitRoles(
+      process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES ?? 'ORGANIZATION_ADMIN',
+    ),
+    WEB_PROCUREMENT_SUPPLIER_ROLES: splitRoles(
+      process.env.WEB_PROCUREMENT_SUPPLIER_ROLES ?? 'SUPPLIER',
+    ),
+    WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: splitRoles(
+      process.env.WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES ?? 'ORGANIZATION_ADMIN',
+    ),
+  };
+}
+
+function discoveryPolicy() {
+  const modules = parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE)?.modules;
+  if (!modules?.includes('procurement')) return null;
+  const env = webServerEnv();
+  const grants = discoveryGrants(env);
+  const issuers = roleList.safeParse(grants.WEB_PROCUREMENT_RFQ_ISSUER_ROLES).data;
+  const suppliers = roleList.safeParse(grants.WEB_PROCUREMENT_SUPPLIER_ROLES).data;
+  const writers = roleList.safeParse(grants.WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES).data;
+  const rfq = modules.includes('rfq') && issuers && suppliers ? { issuers, suppliers } : null;
+  return { env, issuers, writers, rfq };
 }
 
 // Cancellation belongs to procurement even when the RFQ module is disabled.
 export function canCancelAggregation(authority: TokenAuthority | null): boolean {
-  const grants = roleList.safeParse(issuerRoles());
+  if (!authority?.organizationId) return false;
+  const policy = discoveryPolicy();
   return (
-    grants.success &&
-    discoveryCapabilities(authority).aggregations &&
-    hasProcurementRole(authority?.roles ?? null, grants.data)
+    !!policy?.issuers &&
+    canUseDemands(authority.roles, policy.env) &&
+    hasProcurementRole(authority.roles, policy.issuers)
   );
-}
-
-function discoveryPolicy(): { procurement: boolean; rfq: z.infer<typeof rfqGrants> | undefined } {
-  const modules = parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE)?.modules;
-  const procurement = modules?.includes('procurement') === true;
-  if (!procurement || !modules?.includes('rfq')) return { procurement, rfq: undefined };
-  const rfq = rfqGrants.safeParse({
-    issuers: issuerRoles(),
-    suppliers: splitRoles(process.env.WEB_PROCUREMENT_SUPPLIER_ROLES ?? 'SUPPLIER'),
-  });
-  return { procurement: true, rfq: rfq.data };
 }
 
 // Anonymous routes can reject a disabled target before redirecting to login.
 export function provinceDiscoveryEnabled(): { procurement: boolean; rfq: boolean } {
-  const { procurement, rfq } = discoveryPolicy();
-  return { procurement, rfq: rfq !== undefined };
+  const policy = discoveryPolicy();
+  return { procurement: policy !== null, rfq: !!policy?.rfq };
 }
 
 export function discoveryCapabilities(authority: TokenAuthority | null): {
@@ -64,9 +89,10 @@ export function discoveryCapabilities(authority: TokenAuthority | null): {
   supplier: boolean;
   issuer: boolean;
 } {
-  const { procurement, rfq } = discoveryPolicy();
+  const policy = discoveryPolicy();
+  const rfq = policy?.rfq;
   const roles = authority?.organizationId ? authority.roles : null;
-  const aggregations = procurement && canUseDemands(roles, webServerEnv());
+  const aggregations = !!policy && canUseDemands(roles, policy.env);
   const issuer = !!rfq && hasProcurementRole(roles, rfq.issuers);
   return {
     aggregations,
@@ -81,11 +107,9 @@ export function discoveryCapabilities(authority: TokenAuthority | null): {
 export function aggregationSettingAccess(
   authority: TokenAuthority | null,
 ): 'read' | 'write' | null {
-  if (!authority?.organizationId || !discoveryPolicy().procurement) return null;
-  const writers = roleList.safeParse(
-    splitRoles(process.env.WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES ?? 'ORGANIZATION_ADMIN'),
-  );
-  if (!writers.success) return null;
-  if (hasProcurementRole(authority.roles, writers.data)) return 'write';
-  return canUseDemands(authority.roles, webServerEnv()) ? 'read' : null;
+  if (!authority?.organizationId) return null;
+  const policy = discoveryPolicy();
+  if (!policy?.writers) return null;
+  if (hasProcurementRole(authority.roles, policy.writers)) return 'write';
+  return canUseDemands(authority.roles, policy.env) ? 'read' : null;
 }
