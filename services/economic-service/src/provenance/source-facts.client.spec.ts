@@ -86,6 +86,22 @@ describe('SourceFactsClient', () => {
     };
   }
 
+  it('refuses a read from an excluded owner before sending a request', async () => {
+    const send = jest.fn();
+    const facts = new SourceFactsClient({
+      maintenanceBaseUrl: 'http://maintenance.internal:3105',
+      fleetBaseUrl: undefined,
+      contractBaseUrl: undefined,
+      timeoutMs: 1000,
+      tokens,
+      fetch: send,
+    });
+    await expect(facts.usageRecord('ORG-A', 'USG_1')).rejects.toMatchObject({
+      code: 'UPSTREAM_UNAVAILABLE',
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
   const json = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), {
       status,

@@ -54,14 +54,15 @@ describe('loadEconomicEnv', () => {
     expect(env.PORT).toBe(4112);
   });
 
-  it('will not start without the services that own the facts it makes money from', () => {
-    // ADR-061 § 4. With no maintenance-service to ask, no approval can be
-    // confirmed and every obligation would dead-letter. Refused at boot.
-    for (const name of ['MAINTENANCE_SERVICE_URL', 'FLEET_SERVICE_URL', 'CONTRACT_SERVICE_URL']) {
-      expect(() => loadEconomicEnv({ ...base, [name]: undefined })).toThrow(EnvValidationError);
-      expect(() => loadEconomicEnv({ ...base, [name]: 'maintenance-service' })).toThrow(
-        EnvValidationError,
-      );
+  it('ignores excluded owners even when rewards and legacy service URLs are present', () => {
+    for (const name of [
+      'MAINTENANCE_SERVICE_URL',
+      'FLEET_SERVICE_URL',
+      'CONTRACT_SERVICE_URL',
+    ] as const) {
+      for (const url of [undefined, 'invalid', base[name]]) {
+        expect(loadEconomicEnv({ ...base, [name]: url })[name]).toBeUndefined();
+      }
     }
     expect(loadEconomicEnv(base).ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS).toBe(3000);
   });

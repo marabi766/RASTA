@@ -88,45 +88,12 @@ import {
   type EconomicEnv,
 } from './config/env';
 
-/**
- * Topics this service reads, and why they are two subscriptions rather than
- * one.
- *
- * The two consumers do different jobs that fail differently, and docs/07 §
- * 7.10 asks for one consumer group per (service, purpose):
- *
- *   settlement-authority  `rasta.maintenance.v1` — MAINTENANCE_APPROVED, the
- *                         product document's mandatory control before
- *                         settlement. Losing one means a workshop is never
- *                         paid.
- *   statement-settlement  `rasta.contract.v1` — STATEMENT_APPROVED, an approved
- *                         contract statement's obligation (ADR-068 § 6). Its
- *                         own group: the contract topic carries every contract
- *                         and statement event, and its lag must not delay a
- *                         repair's approval, nor the reverse.
- *   reward-trigger        `rasta.fleet.v1` and `rasta.maintenance.v1` — the
- *                         behaviours that earn points. Losing one means a
- *                         missed reward.
- *
- * Sharing a group would put the financial control behind the same lag, the
- * same dead-letter topic and the same offset as the reward stream, so a
- * misconfigured reward rule could delay an approval that authorises money.
- *
- * Both read from the beginning. A financial service that only knows about
- * approvals issued after it was first deployed would silently owe a workshop
- * nothing for every repair approved before that.
- */
+// Distinct groups isolate approval and reward offsets (docs/07 § 7.10).
+// Nest starts each non-null provider on init. Never construct a consumer
+// for a topic whose owner the validated provincial configuration excludes.
 const MAINTENANCE_TOPICS = ['rasta.maintenance.v1'];
 const CONTRACT_TOPICS = ['rasta.contract.v1'];
-const REWARD_TRIGGER_TOPICS = ['rasta.fleet.v1', 'rasta.maintenance.v1'];
-
-// A note on the providers that start themselves — the two consumers,
-// `LedgerBalanceAudit` and `PaymentReconciliationSweeper`. Nest instantiates
-// every provider a module declares, so their `onModuleInit` runs and they
-// subscribe and start their timer without anyone holding a reference.
-// Injecting them into `AppModule` purely to keep them alive would be a lie
-// about the dependency. `OutboxShutdown` injects the sweeper and the two
-// consumers because it stops them.
+const FLEET_TOPICS = ['rasta.fleet.v1'];
 
 /**
  * The service's logger, as `LOGGER` provides it. A function so the suite that
@@ -236,7 +203,7 @@ export function economicLogger(
     },
 
     /**
-     * The owners of the facts the two consumers make money from (ADR-061 § 4).
+     * The owners of the facts the consumers make money from (ADR-061 § 4).
      * Its own `InternalTokenService`, from the same secret the guard verifies
      * with: minting and verifying are separate roles, and neither needs the
      * other's instance.
@@ -244,8 +211,11 @@ export function economicLogger(
     {
       provide: SOURCE_FACTS,
       inject: [ENV],
-      useFactory: (env: EconomicEnv): SourceFacts =>
-        new SourceFactsClient({
+      useFactory: (env: EconomicEnv): SourceFacts | null => {
+        if (!env.MAINTENANCE_SERVICE_URL && !env.CONTRACT_SERVICE_URL && !env.FLEET_SERVICE_URL) {
+          return null;
+        }
+        return new SourceFactsClient({
           maintenanceBaseUrl: env.MAINTENANCE_SERVICE_URL,
           fleetBaseUrl: env.FLEET_SERVICE_URL,
           contractBaseUrl: env.CONTRACT_SERVICE_URL,
@@ -255,7 +225,8 @@ export function economicLogger(
             env.INTERNAL_TOKEN_ISSUER,
             env.INTERNAL_TOKEN_TTL_SECONDS,
           ),
-        }),
+        });
+      },
     },
 
     /**
@@ -286,9 +257,10 @@ export function economicLogger(
         logger: Logger,
         prisma: PrismaService,
         transactions: TransactionService,
-        sources: SourceFacts,
-      ) =>
-        new SettlementAuthorityConsumer(
+        sources: SourceFacts | null,
+      ): SettlementAuthorityConsumer | null => {
+        if (!env.MAINTENANCE_SERVICE_URL || !sources) return null;
+        return new SettlementAuthorityConsumer(
           (handler) =>
             new EventConsumer(
               {
@@ -308,7 +280,8 @@ export function economicLogger(
           prisma,
           transactions,
           sources,
-        ),
+        );
+      },
     },
 
     {
@@ -319,9 +292,10 @@ export function economicLogger(
         logger: Logger,
         prisma: PrismaService,
         transactions: TransactionService,
-        sources: SourceFacts,
-      ) =>
-        new StatementSettlementConsumer(
+        sources: SourceFacts | null,
+      ): StatementSettlementConsumer | null => {
+        if (!env.CONTRACT_SERVICE_URL || !sources) return null;
+        return new StatementSettlementConsumer(
           (handler) =>
             new EventConsumer(
               {
@@ -342,7 +316,8 @@ export function economicLogger(
           transactions,
           sources,
           env.ECONOMIC_STATEMENT_BUSINESS_LINE ?? null,
-        ),
+        );
+      },
     },
 
     {
@@ -353,17 +328,22 @@ export function economicLogger(
         logger: Logger,
         prisma: PrismaService,
         rewards: RewardService,
-        sources: SourceFacts,
+        sources: SourceFacts | null,
       ): RewardTriggerConsumer | null => {
         // Never subscribe or advance this group's offsets while rewards are disabled.
-        if (!moduleSelected(env.RASTA_PROVINCE_PROFILE, 'rewards')) return null;
+        if (!moduleSelected(env.RASTA_PROVINCE_PROFILE, 'rewards') || !sources) return null;
+        const topics = [
+          ...(env.FLEET_SERVICE_URL ? FLEET_TOPICS : []),
+          ...(env.MAINTENANCE_SERVICE_URL ? MAINTENANCE_TOPICS : []),
+        ];
+        if (topics.length === 0) return null;
         return new RewardTriggerConsumer(
           (handler) =>
             new EventConsumer(
               {
                 ...kafkaConnection(env, `${env.KAFKA_CLIENT_ID}-reward-trigger`),
                 groupId: 'economic-service.reward-trigger',
-                topics: REWARD_TRIGGER_TOPICS,
+                topics,
                 deadLetterTopic: ECONOMIC_DLQ_TOPIC,
                 fromBeginning: true,
               },
@@ -451,8 +431,8 @@ export function economicLogger(
         relay: OutboxRelay,
         purge: OutboxPurgeScheduler,
         reconciler: PaymentReconciliationSweeper,
-        settlements: SettlementAuthorityConsumer,
-        statements: StatementSettlementConsumer,
+        settlements: SettlementAuthorityConsumer | null,
+        statements: StatementSettlementConsumer | null,
         rewards: RewardTriggerConsumer | null,
         audit: LedgerBalanceAudit,
         sampler: EconomicGaugeSampler,
@@ -463,14 +443,9 @@ export function economicLogger(
         new OutboxShutdown({
           relay,
           purge,
-          workers: [
-            reconciler,
-            settlements,
-            statements,
-            ...(rewards === null ? [] : [rewards]),
-            audit,
-            sampler,
-          ],
+          workers: [reconciler, settlements, statements, rewards, audit, sampler].filter(
+            (worker) => worker !== null,
+          ),
           // Closed last, once the drain has returned, by the same deadline (D-052 phase 4b).
           publishers: [publisher],
           databases: [prisma],

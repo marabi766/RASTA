@@ -20,6 +20,7 @@ import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from './payment/payment-reconciliation.sweeper';
 import { RewardService } from './reward/reward.service';
 import { ENV, LOGGER, SOURCE_FACTS } from './tokens';
+import { TransactionService } from './transaction/transaction.service';
 import { LedgerBalanceAudit } from './wallet/balance-audit';
 
 /**
@@ -86,52 +87,102 @@ const buildOf = (stop: ConsumerStop) => () =>
 describe('province worker lifecycle', () => {
   afterEach(() => jest.restoreAllMocks());
 
+  // No current provincial profile selects these producers. Inject synthetic
+  // owner settings after validation to exercise partial and full worker sets.
+  const maintenance = { MAINTENANCE_SERVICE_URL: 'http://maintenance.invalid' };
+  const contract = { CONTRACT_SERVICE_URL: 'http://contract.invalid' };
+  const fleet = { FLEET_SERVICE_URL: 'http://fleet.invalid' };
+  const approval = {
+    groupId: 'economic-service.settlement-authority',
+    topics: ['rasta.maintenance.v1'],
+  };
+  const statement = {
+    groupId: 'economic-service.statement-settlement',
+    topics: ['rasta.contract.v1'],
+  };
+  const reward = { groupId: 'economic-service.reward-trigger', topics: ['rasta.fleet.v1'] };
+
   it.each([
-    { profile: PURCHASING_PROVINCE, rewards: false },
-    { profile: TEST_PROVINCE, rewards: true },
-  ])('starts and drains only selected workers (rewards $rewards)', async ({ profile, rewards }) => {
-    const env = loadEconomicEnv({
-      ...ECONOMIC_TEST_SOURCE,
-      NODE_ENV: 'test',
-      KAFKA_ALLOW_PLAINTEXT: 'true',
-      RASTA_PROVINCE_PROFILE: profile,
-    });
-    const providers: NestFactoryProvider[] = Reflect.getMetadata('providers', AppModule);
-    const factories = providers.filter(
-      (p) => p.provide === RewardTriggerConsumer || p.provide === OutboxShutdown,
-    );
-    const peers = [
-      OutboxRelay,
-      OutboxPurgeScheduler,
-      PaymentReconciliationSweeper,
-      SettlementAuthorityConsumer,
-      StatementSettlementConsumer,
-      LedgerBalanceAudit,
-      EconomicGaugeSampler,
-      KafkaEventPublisher,
-      PrismaService,
-    ].map((provide) => ({ provide, useValue: { stop: jest.fn().mockResolvedValue(undefined) } }));
-    const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
-    const stop = jest.spyOn(EventConsumer.prototype, 'stop').mockResolvedValue(undefined);
-    const module = await Test.createTestingModule({
-      providers: [
-        ...factories,
-        ...peers,
-        { provide: ENV, useValue: env },
-        { provide: LOGGER, useValue: {} },
-        { provide: RewardService, useValue: {} },
-        { provide: SOURCE_FACTS, useValue: {} },
-      ],
-    }).compile();
-    try {
-      await module.init();
-      expect(start).toHaveBeenCalledTimes(rewards ? 1 : 0);
-    } finally {
-      await module.close();
-    }
-    expect(stop).toHaveBeenCalledTimes(rewards ? 1 : 0);
-    for (const peer of peers) expect(peer.useValue.stop).toHaveBeenCalledTimes(1);
-  });
+    { profile: PURCHASING_PROVINCE, owners: {}, groups: [] },
+    { profile: TEST_PROVINCE, owners: {}, groups: [] },
+    { profile: PURCHASING_PROVINCE, owners: { ...maintenance, ...fleet }, groups: [approval] },
+    { profile: TEST_PROVINCE, owners: contract, groups: [statement] },
+    { profile: TEST_PROVINCE, owners: fleet, groups: [reward] },
+    {
+      profile: TEST_PROVINCE,
+      owners: maintenance,
+      groups: [approval, { ...reward, topics: approval.topics }],
+    },
+    {
+      profile: TEST_PROVINCE,
+      owners: { ...maintenance, ...contract, ...fleet },
+      groups: [approval, statement, { ...reward, topics: [...reward.topics, ...approval.topics] }],
+    },
+  ])(
+    'starts and drains only selected groups for $profile with $owners',
+    async ({ profile, owners, groups }) => {
+      const env = {
+        ...loadEconomicEnv({
+          ...ECONOMIC_TEST_SOURCE,
+          NODE_ENV: 'test',
+          KAFKA_ALLOW_PLAINTEXT: 'true',
+          RASTA_PROVINCE_PROFILE: profile,
+        }),
+        ...owners,
+      };
+      const providers: NestFactoryProvider[] = Reflect.getMetadata('providers', AppModule);
+      const tokens = new Set<unknown>([
+        SOURCE_FACTS,
+        SettlementAuthorityConsumer,
+        StatementSettlementConsumer,
+        RewardTriggerConsumer,
+        OutboxShutdown,
+      ]);
+      const factories = providers.filter((p) => tokens.has(p.provide));
+      expect(factories).toHaveLength(tokens.size);
+      const peers = [
+        OutboxRelay,
+        OutboxPurgeScheduler,
+        PaymentReconciliationSweeper,
+        LedgerBalanceAudit,
+        EconomicGaugeSampler,
+        KafkaEventPublisher,
+        PrismaService,
+      ].map((provide) => ({ provide, useValue: { stop: jest.fn().mockResolvedValue(undefined) } }));
+      const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
+      const stop = jest.spyOn(EventConsumer.prototype, 'stop').mockResolvedValue(undefined);
+      const module = await Test.createTestingModule({
+        providers: [
+          ...factories,
+          ...peers,
+          { provide: ENV, useValue: env },
+          { provide: LOGGER, useValue: {} },
+          { provide: RewardService, useValue: {} },
+          { provide: TransactionService, useValue: {} },
+        ],
+      }).compile();
+      try {
+        await module.init();
+        expect(start).toHaveBeenCalledTimes(groups.length);
+        for (const group of groups) {
+          expect(start.mock.contexts).toContainEqual(
+            expect.objectContaining({ options: expect.objectContaining(group) }),
+          );
+        }
+        if (!groups.length) expect(module.get(SOURCE_FACTS)).toBeNull();
+      } finally {
+        await module.close();
+      }
+      const deadline = peers[0]?.useValue.stop.mock.calls[0]?.[0] as OutboxStopOptions;
+      expect(deadline.deadlineAt).toEqual(expect.any(Number));
+      for (const peer of peers) expect(peer.useValue.stop.mock.calls).toEqual([[deadline]]);
+      expect(stop).toHaveBeenCalledTimes(groups.length);
+      for (const started of start.mock.contexts) {
+        expect(stop.mock.contexts.filter((worker) => worker === started)).toHaveLength(1);
+      }
+      for (const call of stop.mock.calls) expect(call).toEqual([deadline]);
+    },
+  );
 });
 
 describe('AppModule shutdown wiring (D-052)', () => {

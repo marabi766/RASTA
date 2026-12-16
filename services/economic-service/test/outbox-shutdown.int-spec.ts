@@ -216,10 +216,6 @@ async function boot(options: {
     OIDC_JWKS_URI: 'http://economictest.invalid/realms/rasta/certs',
     OIDC_AUDIENCE: 'rasta-api',
     INTERNAL_TOKEN_SECRET: `itest-${'x'.repeat(40)}`,
-    // Never dialled: SOURCE_FACTS is the stand-in below.
-    MAINTENANCE_SERVICE_URL: 'http://127.0.0.1:9',
-    FLEET_SERVICE_URL: 'http://127.0.0.1:9',
-    CONTRACT_SERVICE_URL: 'http://127.0.0.1:9',
     ECONOMIC_PLATFORM_ORGANIZATION_ID: PLATFORM_ORGANIZATION_ID,
     // The balance audit's own stop is not this suite's (and not this PR's).
     ECONOMIC_BALANCE_AUDIT_ENABLED: 'false',
@@ -231,7 +227,14 @@ async function boot(options: {
     // No scheduled run: the test puts the one batch in flight itself.
     OUTBOX_PURGE_INTERVAL_SECONDS: '86400',
   };
-  const env = loadEconomicEnv(source);
+  // Exercise all three drains with synthetic owners and the SOURCE_FACTS stand-in.
+  // Actual provincial profiles exclude these sources, even with rewards enabled.
+  const env = {
+    ...loadEconomicEnv(source),
+    MAINTENANCE_SERVICE_URL: 'http://127.0.0.1:9',
+    FLEET_SERVICE_URL: 'http://127.0.0.1:9',
+    CONTRACT_SERVICE_URL: 'http://127.0.0.1:9',
+  };
 
   const calls = { publish: 0, purge: 0, maintenance: 0, usage: 0 };
   let claimed = !options.relayRow;

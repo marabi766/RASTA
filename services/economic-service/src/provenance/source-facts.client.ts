@@ -154,11 +154,11 @@ export interface SourceFacts {
 
 export interface SourceFactsClientOptions {
   /** `MAINTENANCE_SERVICE_URL`. */
-  readonly maintenanceBaseUrl: string;
+  readonly maintenanceBaseUrl: string | undefined;
   /** `FLEET_SERVICE_URL`. */
-  readonly fleetBaseUrl: string;
+  readonly fleetBaseUrl: string | undefined;
   /** `CONTRACT_SERVICE_URL`. */
-  readonly contractBaseUrl: string;
+  readonly contractBaseUrl: string | undefined;
   /** `ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS`: the whole exchange, body included. */
   readonly timeoutMs: number;
   readonly tokens: Pick<InternalTokenService, 'issue'>;
@@ -220,7 +220,7 @@ export class SourceFactsClient implements SourceFacts {
 
   private async read<T>(
     service: string,
-    baseUrl: string,
+    baseUrl: string | undefined,
     path: string,
     resourceType: string,
     organizationId: string,
@@ -228,6 +228,7 @@ export class SourceFactsClient implements SourceFacts {
     schema: z.ZodType<T>,
     idOf: (fact: T) => string,
   ): Promise<T | null> {
+    if (baseUrl === undefined) throw RastaError.upstreamUnavailable(service);
     const sender = await new InternalHttpClient(this.options.tokens, this.fetchImpl).authorize({
       from: SERVICE_NAME,
       to: service,

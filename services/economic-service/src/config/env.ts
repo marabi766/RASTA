@@ -10,6 +10,8 @@ import {
   kafkaEnvSchema,
   loadEnv,
   loadProvinceProfile,
+  provinceServices,
+  type ProvinceService,
   type ProvinceModule,
   type ProvinceProfile,
   outboxPurgeEnvSchema,
@@ -235,17 +237,10 @@ export const economicEnvSchema = baseEnvSchema
       z.union([z.undefined(), booleanEnv(false)]),
     ),
 
-    /**
-     * The services that own the facts this service makes money from (ADR-061 § 4).
-     *
-     * Required, with no default. Without them, the settlement consumer cannot
-     * confirm an approval, so it could never record an obligation. That is
-     * better found at boot than as a DLQ full of good events.
-     */
-    MAINTENANCE_SERVICE_URL: serviceUrlSchema,
-    FLEET_SERVICE_URL: serviceUrlSchema,
-    /** The owner of an approved contract statement (ADR-068 § 6 (2)); required for the same reason. */
-    CONTRACT_SERVICE_URL: serviceUrlSchema,
+    // Only selected owners must be reachable for confirmation (ADR-061 § 4).
+    MAINTENANCE_SERVICE_URL: serviceUrlSchema.optional(),
+    FLEET_SERVICE_URL: serviceUrlSchema.optional(),
+    CONTRACT_SERVICE_URL: serviceUrlSchema.optional(),
 
     /**
      * The business line a contract statement's obligation is recorded under
@@ -384,10 +379,18 @@ export function moduleSelected(profile: ProvinceProfile, module: ProvinceModule)
 }
 
 export function loadEconomicEnv(source: NodeJS.ProcessEnv = process.env): EconomicEnv {
+  const profile = loadProvinceProfile(source);
+  const services = provinceServices(profile);
+  // Ignore stale host settings. A selected owner with no URL must fail URL validation at boot.
+  const ownerUrl = (owner: ProvinceService, url: string | undefined): string | undefined =>
+    services.has(owner) ? (url ?? '') : undefined;
   const env = loadEnv(
     economicEnvSchema,
     {
       ...source,
+      MAINTENANCE_SERVICE_URL: ownerUrl('maintenance', source.MAINTENANCE_SERVICE_URL),
+      FLEET_SERVICE_URL: ownerUrl('fleet', source.FLEET_SERVICE_URL),
+      CONTRACT_SERVICE_URL: ownerUrl('contract', source.CONTRACT_SERVICE_URL),
       SERVICE_NAME: source.SERVICE_NAME ?? 'economic-service',
       PORT: source.PORT ?? source.PORT_ECONOMIC ?? '3112',
       DATABASE_URL: source.DATABASE_URL ?? source.DATABASE_URL_ECONOMIC,
@@ -400,7 +403,7 @@ export function loadEconomicEnv(source: NodeJS.ProcessEnv = process.env): Econom
   assertFourEyesOptOut(source, env);
   return {
     ...env,
-    RASTA_PROVINCE_PROFILE: loadProvinceProfile(source),
+    RASTA_PROVINCE_PROFILE: profile,
     ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE: settlementRequiresCommissionRule(source, env),
   };
 }
