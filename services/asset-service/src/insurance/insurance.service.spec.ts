@@ -1,3 +1,4 @@
+import { parseProvinceProfile } from '@rasta/config';
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { InsuranceService } from './insurance.service';
 import type { AssetRepository } from '../asset/asset.repository';
@@ -36,11 +37,17 @@ function context(overrides: Partial<RequestContext> = {}): RequestContext {
 
 interface Harness {
   service: InsuranceService;
-  enqueued: Array<{ eventName: string; payload: Record<string, unknown> }>;
+  enqueued: Array<{ organizationId: string; eventName: string; payload: Record<string, unknown> }>;
   appended: Array<Record<string, unknown>>;
 }
 
-function harness(overrides: Record<string, unknown> = {}): Harness {
+const enabled = parseProvinceProfile({ provinceId: 'example', modules: ['insurance'] });
+const disabled = parseProvinceProfile({
+  provinceId: 'example',
+  modules: ['parts', 'procurement', 'rfq'],
+});
+
+function harness(overrides: Record<string, unknown> = {}, profile = enabled): Harness {
   const enqueued: Harness['enqueued'] = [];
   const appended: Harness['appended'] = [];
 
@@ -63,12 +70,14 @@ function harness(overrides: Record<string, unknown> = {}): Harness {
       technicalInspection: { findMany: jest.fn(async () => []) },
     },
     transaction: jest.fn(async (fn: (t: unknown) => Promise<unknown>) => fn(tx)),
-    enqueueEvent: jest.fn(
-      async (_tx: unknown, input: { eventName: string; payload: Record<string, unknown> }) => {
-        enqueued.push({ eventName: input.eventName, payload: input.payload });
-        return 'EVT_1';
-      },
-    ),
+    enqueueEvent: jest.fn(async (_tx: unknown, input: Harness['enqueued'][number]) => {
+      enqueued.push({
+        organizationId: input.organizationId,
+        eventName: input.eventName,
+        payload: input.payload,
+      });
+      return 'EVT_1';
+    }),
     findById: jest.fn(async () => ({ id: ASSET_ID, organizationId: DEH1 })),
     findPoliciesExpiringWithin: jest.fn(async () => []),
     findInspectionsExpiringWithin: jest.fn(async () => []),
@@ -84,7 +93,7 @@ function harness(overrides: Record<string, unknown> = {}): Harness {
     }),
   } as unknown as AssetService;
 
-  return { service: new InsuranceService(repository, assets, 30), enqueued, appended };
+  return { service: new InsuranceService(repository, assets, 30, profile), enqueued, appended };
 }
 
 const run = <T>(fn: () => Promise<T>): Promise<T> => runWithContext(context(), fn);
@@ -105,6 +114,49 @@ const INSPECTION: CreateInspectionDto = {
 };
 
 describe('InsuranceService', () => {
+  it('refuses disabled policy reads and writes before looking up an asset', async () => {
+    const findById = jest.fn();
+    const h = harness({ findById }, disabled);
+    await expect(run(() => h.service.listPolicies(ASSET_ID))).rejects.toThrow(RastaError);
+    await expect(run(() => h.service.recordPolicy(ASSET_ID, POLICY))).rejects.toThrow(RastaError);
+    expect(findById).not.toHaveBeenCalled();
+    expect(h.enqueued).toEqual([]);
+    expect(h.appended).toEqual([]);
+  });
+
+  it('leaves disabled policy backlog untouched while warning each inspection owner', async () => {
+    const policyQueries = {
+      findPoliciesExpiringWithin: jest.fn(),
+      claimLapsedPolicies: jest.fn(),
+      findLapsedPoliciesWithInvalidAmount: jest.fn(),
+    };
+    const owners = ['ORG_A', 'ORG_B'];
+    const h = harness(
+      {
+        ...policyQueries,
+        findInspectionsExpiringWithin: async () =>
+          owners.map((organizationId, index) => ({
+            id: 'INSP_' + index,
+            assetId: 'AST_' + index,
+            organizationId,
+            validTo: new Date(Date.now() + 10 * day),
+          })),
+      },
+      disabled,
+    );
+
+    await expect(h.service.runExpirySweep()).resolves.toEqual({ warned: 2, expired: 0, held: 0 });
+    for (const query of Object.values(policyQueries)) expect(query).not.toHaveBeenCalled();
+    expect(h.enqueued).toMatchObject(
+      owners.map((organizationId, index) => ({
+        organizationId,
+        eventName: INSURANCE_EVENTS.INSPECTION_EXPIRING,
+        payload: { organizationId, inspectionId: 'INSP_' + index, assetId: 'AST_' + index },
+      })),
+    );
+    expect(h.appended).toEqual([]);
+  });
+
   describe('recording under an idempotency fence (EXP-002 slice 6)', () => {
     /** A fence that notes the order of its calls relative to the writes. */
     function fence(order: string[]) {

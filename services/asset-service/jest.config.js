@@ -18,6 +18,7 @@ module.exports = {
     },
     {
       displayName: 'integration',
+      setupFiles: [require.resolve('./test/province.setup.cjs')],
       setupFilesAfterEnv: [disclosureGuard],
       rootDir: 'test',
       testEnvironment: 'node',

@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { loadProvinceProfile, type ProvinceProfile } from '@rasta/config';
 import { ulid } from 'ulid';
 import { RastaError, getContext, runUnscoped } from '@rasta/nest-common';
 import { AssetRepository, isUniqueViolation } from '../asset/asset.repository';
@@ -41,17 +42,23 @@ const HELD_POLICIES_LOGGED = 20;
 export class InsuranceService {
   private readonly logger = new Logger(InsuranceService.name);
 
+  private readonly insuranceEnabled: boolean;
+
   constructor(
     private readonly repository: AssetRepository,
     private readonly assets: AssetService,
     private readonly expiryWarningDays: number,
-  ) {}
+    profile: ProvinceProfile = loadProvinceProfile(),
+  ) {
+    this.insuranceEnabled = profile.modules.includes('insurance');
+  }
 
   // =========================================================================
   // Policies
   // =========================================================================
 
   async listPolicies(assetId: string): Promise<InsurancePolicyView[]> {
+    if (!this.insuranceEnabled) throw RastaError.notFound('InsurancePolicy');
     await this.assertAssetExists(assetId);
 
     const rows = await this.repository.client.insurancePolicy.findMany({
@@ -75,6 +82,7 @@ export class InsuranceService {
     dto: CreatePolicyDto,
     fence?: ClaimFence<InsurancePolicyView>,
   ): Promise<InsurancePolicyView> {
+    if (!this.insuranceEnabled) throw RastaError.notFound('InsurancePolicy');
     const asset = await this.assertAssetExists(assetId);
 
     const validFrom = new Date(dto.validFrom);
@@ -302,9 +310,11 @@ export class InsuranceService {
     options: { shouldStop?: () => boolean } = {},
   ): Promise<{ warned: number; expired: number; held: number }> {
     const [expiringPolicies, expiringInspections] = await Promise.all([
-      runUnscoped('scheduled platform-wide expiry sweep', () =>
-        this.repository.findPoliciesExpiringWithin(this.expiryWarningDays),
-      ),
+      this.insuranceEnabled
+        ? runUnscoped('scheduled platform-wide expiry sweep', () =>
+            this.repository.findPoliciesExpiringWithin(this.expiryWarningDays),
+          )
+        : [],
       runUnscoped('scheduled platform-wide expiry sweep', () =>
         this.repository.findInspectionsExpiringWithin(this.expiryWarningDays),
       ),
@@ -352,6 +362,9 @@ export class InsuranceService {
         warned += 1;
       }
     });
+
+    // Claiming a lapsed policy mutates it. Leave that backlog untouched.
+    if (!this.insuranceEnabled) return { warned, expired: 0, held: 0 };
 
     // Batches, each its own transaction, so a large backlog does not become
     // one long transaction holding every lapsed row. A batch shorter than the

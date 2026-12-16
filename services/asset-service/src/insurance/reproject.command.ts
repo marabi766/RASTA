@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { runUnscoped } from '@rasta/nest-common';
+import { loadProvinceProfile, type ProvinceProfile } from '@rasta/config';
+import { RastaError, runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { AssetRepository, isUniqueViolation } from '../asset/asset.repository';
 import { INSURANCE_EVENTS, validateInsurancePayload } from '../asset/events';
@@ -221,7 +222,10 @@ export async function reprojectInsurance(
   repository: AssetRepository,
   options: ReprojectOptions,
   now: Date = new Date(),
+  profile: ProvinceProfile = loadProvinceProfile(),
 ): Promise<ReprojectReport> {
+  // The operator command runs outside AppModule and can independently emit policy events.
+  if (!profile.modules.includes('insurance')) throw RastaError.notFound('InsurancePolicy');
   if (
     !Number.isInteger(options.pageSize) ||
     options.pageSize < 1 ||

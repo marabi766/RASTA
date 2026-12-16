@@ -25,7 +25,7 @@ import {
   kafkaConnection,
   StrictQueryParserInstaller,
 } from '@rasta/nest-common';
-import { outboxShutdownBudgetMs } from '@rasta/config';
+import { loadProvinceProfile, outboxShutdownBudgetMs } from '@rasta/config';
 import { createLogger, setLogContextProvider, type Logger } from '@rasta/logging';
 import {
   outboxAckFencedTotal,
@@ -196,7 +196,7 @@ const CONSUMED_TOPICS = [
       provide: InsuranceService,
       inject: [AssetRepository, AssetService, ENV],
       useFactory: (repository: AssetRepository, assets: AssetService, env: AssetEnv) =>
-        new InsuranceService(repository, assets, env.EXPIRY_WARNING_DAYS),
+        new InsuranceService(repository, assets, env.EXPIRY_WARNING_DAYS, loadProvinceProfile()),
     },
 
     {
@@ -461,6 +461,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     this.gaugeTimer = setInterval(() => void sample(), 15_000);
     this.gaugeTimer.unref?.();
 
+    // Technical inspections still need this timer when insurance is disabled.
     this.expirySweep.start();
   }
 
