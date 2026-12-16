@@ -232,15 +232,16 @@ export class RfqQualificationService {
         withdrawnAt: true,
       },
     });
-    const row = rows.find((item) => item.id === id);
-    if (
-      !row ||
-      rows.some((item) => item.rfqId !== rfq.id || item.organizationId !== rfq.organizationId)
-    )
+    if (rows.some((item) => item.rfqId !== rfq.id || item.organizationId !== rfq.organizationId))
       throw RastaError.notFound('Quotation', id);
-    if (row.status !== 'SUBMITTED' || row.withdrawnAt !== null) evaluationUnavailable();
+    // EVALUATING alone cannot authorize disclosing even the existence of a bid.
+    // Authenticate the entire ordered set, including withdrawals, before selecting a target.
     if (rows.length > MAX_INVITEES_LIMIT || !(await confirmsEvaluation(db, this.keys, rfq, rows)))
       throw new RastaError('CONFLICT', 'Evaluation requires verified opening evidence');
+
+    const row = rows.find((item) => item.id === id);
+    if (!row) throw RastaError.notFound('Quotation', id);
+    if (row.status !== 'SUBMITTED' || row.withdrawnAt !== null) evaluationUnavailable();
     return row;
   }
 

@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
-import type { ProcurementEnv } from '../config/env';
+import { MAX_INVITEES_LIMIT, type ProcurementEnv } from '../config/env';
 import type { IdempotencyKey } from '../generated/prisma';
 import {
   idempotentRequest,
@@ -29,6 +29,7 @@ const organizationId = 'ORG_' + '2'.repeat(26);
 const supplier = 'ORG_' + '3'.repeat(26);
 const quotationId = 'QOT_' + '4'.repeat(26);
 const absentId = 'QOT_' + '5'.repeat(26);
+const withdrawnId = 'QOT_' + '6'.repeat(26);
 const actorId = 'USR_ONE';
 const roles = ['ORGANIZATION_ADMIN'];
 const at = new Date('2031-02-01T12:00:00.000Z');
@@ -86,6 +87,13 @@ async function fixture(
     status: 'SUBMITTED' as 'SUBMITTED' | 'WITHDRAWN',
     withdrawnAt: null as Date | null,
   };
+  const withdrawn = {
+    ...bid,
+    id: withdrawnId,
+    supplierOrganizationId: 'ORG_WITHDRAWN',
+    status: 'WITHDRAWN' as const,
+    withdrawnAt: at,
+  };
   const locked = { ...rfq };
   const current = { ...bid };
   const proofs: IdempotencyKey[] = [];
@@ -98,7 +106,7 @@ async function fixture(
   const enqueue = jest.fn();
   const hold = jest.fn();
   const tx = {
-    quotation: { findMany: jest.fn(async () => [inTx ? current : bid]) },
+    quotation: { findMany: jest.fn(async () => [inTx ? current : bid, withdrawn]) },
 
     rfqCriterion: { findMany: jest.fn(async () => criteria) },
     idempotencyKey: {
@@ -250,7 +258,7 @@ async function fixture(
       snapshot: 'snapshot',
       proposed: { ...fact, requestHash: proofs[0]!.requestHash },
       closedAt: at,
-      bids: [bid],
+      bids: [bid, withdrawn],
     },
   );
   const digests = new Map<string, string>();
@@ -334,6 +342,7 @@ async function fixture(
     env,
     rfq,
     bid,
+    withdrawn,
     locked,
     current,
     records,
@@ -433,6 +442,72 @@ describe('EVALUATOR_NOT_RFQ_ISSUER', () => {
   });
 });
 
+function expectConflictAudit(f: Awaited<ReturnType<typeof fixture>>, command: Evaluation): void {
+  expect(f.enqueue).toHaveBeenCalledTimes(1);
+  expect(f.enqueue).toHaveBeenCalledWith(f.tx, {
+    eventName: command.kind === 'QUALIFICATION' ? 'RFQ_QUALIFICATION' : 'RFQ_SCORING',
+    organizationId,
+    aggregateId: id,
+    occurredAt: at,
+    payload: {
+      organizationId,
+      actorId,
+      rfqId: id,
+      rfqVersion: f.rfq.version,
+      outcome: 'DENIED',
+      refusalCode: 'CONFLICT',
+    },
+  });
+}
+
+const unverifiedOpening = {
+  status: 409,
+  code: 'CONFLICT',
+  message: 'Evaluation requires verified opening evidence',
+  details: undefined,
+};
+
+describe.each([approve, score, recusal])('opening evidence for $kind', (command) => {
+  it.each([quotationId, withdrawnId, absentId])(
+    'conceals target %s when confirmation is missing',
+    async (target) => {
+      const f = await fixture();
+      f.proofs.pop();
+      await expect(f.call({ ...command, quotationId: target })).rejects.toMatchObject(
+        unverifiedOpening,
+      );
+      expectConflictAudit(f, command);
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(f.fetchStanding).not.toHaveBeenCalled();
+      expect(f.records).toHaveLength(0);
+    },
+  );
+
+  it.each([false, true])(
+    'denies a changed snapshot before resolving the locked target (replay %s)',
+    async (replay) => {
+      const f = await fixture();
+      if (command.kind !== 'QUALIFICATION') await f.call();
+      if (replay) await f.call(command, {}, 'decision');
+      const saved = new Map(f.saved);
+      f.enqueue.mockClear();
+      f.tx.idempotencyKey.create.mockClear();
+      f.tx.idempotencyKey.updateMany.mockClear();
+      f.repository.lockRfq.mockImplementationOnce(async () => {
+        if (replay) f.tx.quotation.findMany.mockResolvedValueOnce([f.withdrawn]);
+        else f.current.status = 'WITHDRAWN';
+        return f.locked;
+      });
+
+      await expect(f.call(command, {}, 'decision')).rejects.toMatchObject(unverifiedOpening);
+      expectConflictAudit(f, command);
+      expect(f.tx.idempotencyKey.create).not.toHaveBeenCalled();
+      expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      expect(f.saved).toEqual(saved);
+    },
+  );
+});
+
 describe.each(['PUBLISHED', 'CLOSED'])('sealed RFQ in %s', (status) => {
   async function sealed() {
     const f = await fixture();
@@ -450,21 +525,7 @@ describe.each(['PUBLISHED', 'CLOSED'])('sealed RFQ in %s', (status) => {
         message: 'Evaluation requires an opened, standing quotation',
         details: undefined,
       });
-      expect(f.enqueue).toHaveBeenCalledTimes(1);
-      expect(f.enqueue).toHaveBeenCalledWith(f.tx, {
-        eventName: command.kind === 'QUALIFICATION' ? 'RFQ_QUALIFICATION' : 'RFQ_SCORING',
-        organizationId,
-        aggregateId: id,
-        occurredAt: at,
-        payload: {
-          organizationId,
-          actorId,
-          rfqId: id,
-          rfqVersion: f.rfq.version,
-          outcome: 'DENIED',
-          refusalCode: 'CONFLICT',
-        },
-      });
+      expectConflictAudit(f, command);
       expect(f.tx.quotation.findMany).not.toHaveBeenCalled();
       expect(f.execute).not.toHaveBeenCalled();
       expect(f.fetchStanding).not.toHaveBeenCalled();
@@ -492,6 +553,43 @@ describe.each(['PUBLISHED', 'CLOSED'])('sealed RFQ in %s', (status) => {
 });
 
 describe('RFQ qualification (ADR-070 §§5,7)', () => {
+  it('authenticates withdrawn siblings before looking up an unknown target', async () => {
+    const f = await fixture();
+    f.withdrawn.revision++;
+    await expect(f.call({ ...approve, quotationId: absentId })).rejects.toMatchObject(
+      unverifiedOpening,
+    );
+    expectConflictAudit(f, approve);
+    expect(f.execute).not.toHaveBeenCalled();
+  });
+
+  it('rejects an oversized snapshot without searching the returned prefix', async () => {
+    const f = await fixture();
+    f.tx.quotation.findMany.mockResolvedValueOnce(
+      Array.from({ length: MAX_INVITEES_LIMIT + 1 }, () => f.bid),
+    );
+    await expect(f.call({ ...approve, quotationId: absentId })).rejects.toMatchObject(
+      unverifiedOpening,
+    );
+    expectConflictAudit(f, approve);
+    expect(f.tx.idempotencyKey.findMany).not.toHaveBeenCalled();
+    expect(f.execute).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes absent and withdrawn targets only after authenticating the set', async () => {
+    const f = await fixture();
+    await expect(f.call({ ...approve, quotationId: absentId })).rejects.toMatchObject({
+      status: 404,
+    });
+    expect(f.enqueue).not.toHaveBeenCalled();
+    await expect(f.call({ ...approve, quotationId: withdrawnId })).rejects.toMatchObject({
+      status: 409,
+      message: 'Evaluation requires an opened, standing quotation',
+    });
+    expectConflictAudit(f, approve);
+    expect(f.execute).not.toHaveBeenCalled();
+  });
+
   it.each([
     'missing proposal',
     'missing confirmation',
@@ -525,11 +623,11 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
       if (change === 'revision') row.revision++;
       if (change === 'commitment') row.contentCommitment = 'altered';
     }
-    await expect(f.call()).rejects.toMatchObject({ status: 409 });
+    await expect(f.call()).rejects.toMatchObject(unverifiedOpening);
     expect(f.fetchStanding).not.toHaveBeenCalled();
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.records).toHaveLength(0);
-    expect(f.enqueue.mock.calls.map(([, event]) => event.payload.outcome)).toEqual(['DENIED']);
+    expectConflictAudit(f, approve);
   });
   it.each([false, true])(
     'revalidates both proofs after the lock wait (replay %s)',
@@ -567,7 +665,11 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
       f.repository.lockRfq.mock.invocationCallOrder[0]!,
     );
     expect(f.tx.quotation.findMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { organizationId, rfqId: id }, orderBy: { id: 'asc' } }),
+      expect.objectContaining({
+        where: { organizationId, rfqId: id },
+        orderBy: { id: 'asc' },
+        take: MAX_INVITEES_LIMIT + 1,
+      }),
     );
     expect(f.records[0]).toMatchObject({
       organizationId,
