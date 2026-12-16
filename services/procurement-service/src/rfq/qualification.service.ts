@@ -82,14 +82,8 @@ export class RfqQualificationService {
           const live = await this.authorize(rfq, actorId);
           const prior =
             command.kind === 'QUALIFICATION' &&
-            (await previousQualification(
-              this.prisma.client,
-              this.keys,
-              rfq,
-              bid,
-              actorId,
-              command,
-            ));
+            (await previousQualification(this.prisma.client, this.keys, rfq, bid, actorId, command))
+              .receipt;
           const eligibleAsOf =
             command.kind === 'QUALIFICATION' && command.qualified && !prior
               ? await this.eligible(id, bid.supplierOrganizationId)
@@ -130,7 +124,7 @@ export class RfqQualificationService {
             );
             const now = await this.clock.now(tx);
             assertFreshMemberships(live.asOf, now, this.env);
-            if (existing) return fence.complete(tx, existing, quotationId);
+            if (existing.receipt) return fence.complete(tx, existing.receipt, quotationId);
             if (prior) throw RastaError.internal('Missing qualification record');
             if (eligibleAsOf) assertFreshStanding(new Date(eligibleAsOf), now, this.env);
             const decision = await recordQualification(
@@ -140,6 +134,7 @@ export class RfqQualificationService {
               current,
               { actorId, command, eligibleAsOf },
               now,
+              existing.pendingHash,
             );
             if (command.qualified)
               await initializeScoring(tx, this.keys, locked, current, { actorId, at: now });
@@ -162,7 +157,8 @@ export class RfqQualificationService {
               const previous =
                 command.kind !== 'QUALIFICATION'
                   ? await replayScoring(tx, this.keys, locked, row, command)
-                  : await previousQualification(tx, this.keys, locked, row, actorId, command);
+                  : (await previousQualification(tx, this.keys, locked, row, actorId, command))
+                      .receipt;
               assertFreshMemberships(live.asOf, await this.clock.now(tx), this.env);
               if (!previous || targetId !== quotationId || !isDeepStrictEqual(stored, previous))
                 throw RastaError.internal('Invalid qualification replay');

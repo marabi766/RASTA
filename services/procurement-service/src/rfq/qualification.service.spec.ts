@@ -43,7 +43,9 @@ const reject: Qualification = {
   reasonCode: 'NOT_ELIGIBLE',
 };
 
-async function fixture() {
+async function fixture(
+  keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1'),
+) {
   const env = {
     RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
     PROCUREMENT_RFQ_EVALUATOR_ROLES: roles,
@@ -88,6 +90,7 @@ async function fixture() {
   const current = { ...bid };
   const proofs: IdempotencyKey[] = [];
   const records: IdempotencyKey[] = [];
+  const evidence: IdempotencyKey[] = [];
   const heads: IdempotencyKey[] = [];
   let inTx = false;
   const outside = jest.fn();
@@ -100,11 +103,17 @@ async function fixture() {
     rfqCriterion: { findMany: jest.fn(async () => criteria) },
     idempotencyKey: {
       findMany: jest.fn(
-        async ({ where }: { where: { organizationId: string; endpoint: string; key?: string } }) =>
-          [...proofs, ...records].filter(
+        async ({
+          where,
+        }: {
+          where: { organizationId: string; endpoint: string | { in: string[] }; key?: string };
+        }) =>
+          [...proofs, ...records, ...evidence].filter(
             (r) =>
               r.organizationId === where.organizationId &&
-              r.endpoint === where.endpoint &&
+              (typeof where.endpoint === 'string'
+                ? r.endpoint === where.endpoint
+                : where.endpoint.in.includes(r.endpoint)) &&
               (where.key === undefined || r.key === where.key),
           ),
       ),
@@ -134,7 +143,7 @@ async function fixture() {
           data: Pick<IdempotencyKey, 'requestHash' | 'responseBody'>;
         }) => {
           expect(inTx).toBe(true);
-          const head = heads.find(
+          const head = [...heads, ...evidence].find(
             (row) =>
               row.organizationId === where.organizationId &&
               row.endpoint === where.endpoint &&
@@ -190,9 +199,14 @@ async function fixture() {
     outside(inTx);
     return standing;
   });
-  const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
   const openingDb = {
-    idempotencyKey: { create: async ({ data }: { data: IdempotencyKey }) => proofs.push(data) },
+    idempotencyKey: {
+      createMany: async ({ data }: { data: IdempotencyKey[] }) => {
+        evidence.push(...data);
+        return { count: data.length };
+      },
+      create: async ({ data }: { data: IdempotencyKey }) => proofs.push(data),
+    },
   } as unknown as ExtendedPrismaClient;
   const proposal = {
     rfqId: id,
@@ -324,6 +338,7 @@ async function fixture() {
     current,
     records,
     heads,
+    evidence,
     proofs,
     read,
     live,
@@ -579,6 +594,114 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     expect(f.enqueue).toHaveBeenCalledTimes(1);
     expect(f.fetchStanding).toHaveBeenCalledTimes(1);
   });
+  it.each([approve, reject])(
+    'fails closed after losing the $qualified decision',
+    async (command) => {
+      const f = await fixture();
+      const first = await f.call(command);
+      await expect(f.call(command)).resolves.toEqual(first);
+      await expect(f.call(command, {}, 'fresh-key')).resolves.toEqual(first);
+      f.records.shift();
+      const opposite = command.qualified ? reject : approve;
+      await expect(f.call(opposite, {}, 'opposing-key')).rejects.toMatchObject({ status: 500 });
+      await expect(f.call(command)).rejects.toMatchObject({ status: 500 });
+      await expect(f.call(command, {}, 'retry-key')).rejects.toMatchObject({ status: 500 });
+      await expect(f.call(score, {}, 'score-key')).rejects.toMatchObject({ status: 500 });
+      expect(f.records).toHaveLength(0);
+      expect(f.saved.size).toBe(2);
+      expect(f.enqueue).toHaveBeenCalledTimes(1);
+    },
+  );
+  it('serializes opposing commands to one receipt and one decision event', async () => {
+    const f = await fixture();
+    const results = await Promise.allSettled([f.call(), f.call(reject, {}, 'opposing-key')]);
+    const winners = results.filter((r) => r.status === 'fulfilled');
+    expect(winners).toHaveLength(1);
+    expect(results).toContainEqual({
+      status: 'rejected',
+      reason: expect.objectContaining({ status: 409 }),
+    });
+    const winner = winners[0]!.value;
+    expect([...f.saved.values()]).toEqual([winner]);
+    expect(f.records).toHaveLength(1);
+    expect(f.heads).toHaveLength(winner.decision === 'QUALIFIED' ? 1 : 0);
+    expect(f.enqueue.mock.calls.map(([, event]) => event.payload.outcome).sort()).toEqual(
+      ['DENIED', winner.decision].sort(),
+    );
+    expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a lost pending head under lock before any decision or claim completion', async () => {
+    const f = await fixture();
+    f.repository.lockRfq.mockImplementationOnce(async () => {
+      f.evidence.pop();
+      return f.locked;
+    });
+    await expect(f.call()).rejects.toMatchObject({ status: 500 });
+    expect(f.fetchStanding).toHaveBeenCalledTimes(1);
+    expect(f.records).toHaveLength(0);
+    expect(f.saved.size).toBe(0);
+    expect(f.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('requires the authenticated pending hash when committing the decision', async () => {
+    const f = await fixture();
+    const head = f.evidence[0]!;
+    f.tx.idempotencyKey.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(f.call(reject)).rejects.toMatchObject({ status: 500 });
+    expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId,
+          endpoint: head.endpoint,
+          key: quotationId,
+          requestHash: head.requestHash,
+        }),
+      }),
+    );
+    expect(f.records).toHaveLength(0);
+    expect(f.saved.size).toBe(0);
+    expect(f.enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each(['missing', 'both missing', 'foreign tenant', 'stale MAC', 'reset', 'body'])(
+    'rejects %s qualification evidence on new keys, replay and scoring',
+    async (damage) => {
+      const f = await fixture();
+      const head = f.evidence[0]!;
+      const pending = { ...head };
+      await f.call();
+      await f.call(score, {}, 'score-key');
+      if (damage === 'missing' || damage === 'both missing') f.evidence.pop();
+      if (damage === 'both missing') f.records.shift();
+      if (damage === 'foreign tenant') head.organizationId = supplier;
+      if (damage === 'stale MAC') head.requestHash = pending.requestHash;
+      if (damage === 'reset') Object.assign(head, pending);
+      if (damage === 'body')
+        f.records[0]!.responseBody = { actorId, command: reject, eligibleAsOf: null };
+      await expect(f.call()).rejects.toMatchObject({ status: 500 });
+      await expect(f.call(approve, {}, 'new-key')).rejects.toMatchObject({ status: 500 });
+      await expect(f.call(reject, {}, 'opposing-key')).rejects.toMatchObject({ status: 500 });
+      await expect(f.call(score, {}, 'score-key')).rejects.toMatchObject({ status: 500 });
+      await expect(f.call(recusal, {}, 'recusal-key')).rejects.toMatchObject({ status: 500 });
+      expect(f.saved.size).toBe(2);
+      expect(f.enqueue).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('rejects a different authentic receipt for the same bid even with an intact MAC', async () => {
+    const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
+    const f = await fixture(keys);
+    const alternate = await fixture(keys);
+    await f.call(reject);
+    await alternate.call();
+    f.records[0] = alternate.records[0]!;
+    await expect(f.call(approve, {}, 'new-key')).rejects.toMatchObject({ status: 500 });
+    await expect(f.call(reject)).rejects.toMatchObject({ status: 500 });
+    expect(f.saved.size).toBe(1);
+    expect(f.enqueue).toHaveBeenCalledTimes(1);
+  });
+
   it('preserves a competing decision committed during the remote standing check', async () => {
     const f = await fixture();
     f.fetchStanding.mockImplementationOnce(async () => {
@@ -661,12 +784,12 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
 
   function delayQualificationRead(f: Awaited<ReturnType<typeof fixture>>, ageMs: number): Date {
     const finishedAt = new Date(at.getTime() + ageMs);
-    const lookup = f.tx.idempotencyKey.findFirst;
+    const lookup = f.tx.idempotencyKey.findMany;
     const read = lookup.getMockImplementation()!;
-    lookup.mockImplementationOnce(async (args) => {
+    lookup.mockImplementation(async (args) => {
       const evidence = await read(args);
       // Membership is fresh through authorization and the lock, until the evidence read finishes.
-      f.now.mockResolvedValue(finishedAt);
+      if (typeof args.where.endpoint !== 'string') f.now.mockResolvedValue(finishedAt);
       return evidence;
     });
     return finishedAt;
@@ -863,6 +986,7 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
     async (damage) => {
       const f = await fixture();
       await f.call();
+      f.tx.idempotencyKey.updateMany.mockClear();
       expect(f.heads).toMatchObject([
         {
           organizationId,
@@ -886,6 +1010,7 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   it('requires exactly one matching head update before appending or completing a claim', async () => {
     const f = await fixture();
     await f.call();
+    f.tx.idempotencyKey.updateMany.mockClear();
     const initial = { ...f.heads[0]! };
     f.tx.idempotencyKey.updateMany.mockResolvedValueOnce({ count: 0 });
     await expect(f.call(score, {}, 'first')).rejects.toMatchObject({ status: 500 });

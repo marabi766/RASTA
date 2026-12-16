@@ -162,7 +162,7 @@ async function history(
   rfq: Rfq,
   bid: OpenBid,
 ): Promise<{ entries: Entry[]; head: Head; headHash: string; qualification: Qualification }> {
-  const qualification = await readQualification(db, keys, rfq, bid);
+  const { decision: qualification } = await readQualification(db, keys, rfq, bid);
   if (!qualification?.command.qualified)
     throw ruleRefusal('Qualified quotation required', 'qualification', ['QUOTATION_NOT_QUALIFIED']);
   const where = scope(rfq, bid);

@@ -6,6 +6,7 @@ import type { ProcurementEventPayload } from '../events/events';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RfqKeyProvider } from './key-provider';
 import type { OpeningProposal } from './opening.dto';
+import { initializeQualifications } from './qualification-record';
 
 export type Decision = Exclude<
   ProcurementEventPayload<'RFQ_OPENING' | 'QUOTATIONS_OPENED'>,
@@ -279,6 +280,12 @@ export async function writeOpeningProof(
           ),
         },
       };
+      await initializeQualifications(
+        tx,
+        keys,
+        { organizationId, id: payload.rfqId, version: payload.rfqVersion, updatedAt: fact.at },
+        opening.bids.filter((bid) => bid.status === 'SUBMITTED' && bid.withdrawnAt === null),
+      );
     }
   } catch (error) {
     if (error instanceof SealingError && error.code === 'KEY_UNAVAILABLE')

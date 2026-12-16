@@ -165,6 +165,7 @@ function fixture(forge = false) {
   const tx = {
     $queryRawUnsafe: jest.fn(async () => [{ allocated: ++sequence }]),
     idempotencyKey: {
+      createMany: jest.fn(async ({ data }: { data: IdempotencyKey[] }) => ({ count: data.length })),
       create: jest.fn(async ({ data }: { data: IdempotencyKey }) =>
         proofs.push({ ...data, expiresAt: new Date(data.expiresAt) }),
       ),
@@ -623,6 +624,15 @@ describe('RFQ opening', () => {
     },
   );
 
+  it('refuses opening confirmation if qualification evidence is incomplete', async () => {
+    const f = fixture();
+    const proposal = await f.propose();
+    expect(f.tx.idempotencyKey.createMany).not.toHaveBeenCalled();
+    f.tx.idempotencyKey.createMany.mockResolvedValueOnce({ count: 0 });
+    await expect(f.call(second, proposal)).rejects.toMatchObject({ status: 500 });
+    expect(f.proofs).toHaveLength(1);
+  });
+
   it('replays both receipts after a short retention purge without exposing actors or prices', async () => {
     const f = fixture();
     const proposal = await f.propose();
@@ -649,6 +659,24 @@ describe('RFQ opening', () => {
     expect(f.unwrap).toHaveBeenCalledTimes(1);
     expect(f.enqueue).toHaveBeenCalledTimes(2);
     expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(2);
+    expect(f.tx.idempotencyKey.createMany).toHaveBeenCalledTimes(1);
+    const heads = f.tx.idempotencyKey.createMany.mock.calls[0]![0].data;
+    expect(heads).toMatchObject([
+      {
+        organizationId,
+        key: quotationId,
+        endpoint: 'internal:rfq-qualification-head:v1:' + id,
+        responseBody: 'PENDING',
+      },
+    ]);
+    expectNotDisclosed(heads, [
+      price,
+      supplier,
+      first,
+      second,
+      proposal.digest,
+      proposal.subjectHash,
+    ]);
   });
 
   it.each(['missing', 'tenant', 'digest', 'sequence', 'event', 'time', 'retained payload'])(
