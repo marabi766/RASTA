@@ -4,12 +4,18 @@
 // to provisioning and must never be supplied to the runtime services.
 // For offline recovery preflight, pipe a JSON array of database names
 // (e.g. "rasta_identity" for identity) to this command with --check-restore-targets.
+// To also check the province and modules, use --check-restore-manifest with
+// {"profileDigest":"<source selection.json digest>","targets":["rasta_identity", ...]}.
+// Keep the source manifest trusted independently. A digest is not a signature.
 // Supply exactly the selected names, never URLs. No dump or restore is performed.
 import { databaseServiceStems, registeredDatabaseSettings } from './database-services.mjs';
+import { profileDigest } from './province-start.mjs';
 import { matchRestoreTargets } from './restore-targets.mjs';
 
 const CHECK_RESTORE_TARGETS = '--check-restore-targets';
-const MAX_TARGET_BYTES = 64 * 1024;
+const CHECK_RESTORE_MANIFEST = '--check-restore-manifest';
+const MAX_RESTORE_BYTES = 64 * 1024;
+const MANIFEST_FIELDS = ['profileDigest', 'targets'];
 
 /**
  * @typedef {{
@@ -25,6 +31,16 @@ const MAX_TARGET_BYTES = 64 * 1024;
  * @returns {Promise<BundlePlan | {error: string}>}
  */
 export async function provinceBundlePlan(source, readStems = databaseServiceStems) {
+  const selection = await prepareBundle(source, readStems);
+  return 'error' in selection ? selection : selection.plan;
+}
+
+/**
+ * @param {NodeJS.ProcessEnv} source
+ * @param {() => string[]} readStems
+ * @returns {Promise<{plan: BundlePlan, digest: string} | {error: string}>}
+ */
+async function prepareBundle(source, readStems) {
   // Root scripts have no workspace dependency on @rasta/config. Use its built
   // package entry point and keep import failures out of the CLI diagnostics.
   const config = await import('../packages/config/dist/index.js').catch(() => null);
@@ -50,7 +66,7 @@ export async function provinceBundlePlan(source, readStems = databaseServiceStem
   }
 
   const settings = [...registeredDatabaseSettings(stems)].sort();
-  return {
+  const plan = {
     modules: [...profile.modules].sort(),
     services,
     databaseSettings: {
@@ -58,19 +74,42 @@ export async function provinceBundlePlan(source, readStems = databaseServiceStem
       migrator: settings.filter((name) => name.endsWith('_MIGRATOR')),
     },
   };
+  return { plan, digest: profileDigest(profile) };
 }
 
-/** @returns {Promise<unknown>} */
-async function readRestoreTargets() {
-  if (process.stdin.isTTY) return null;
+/** @returns {Promise<string>} */
+async function readRestoreInput() {
+  if (process.stdin.isTTY) return '';
   const chunks = [];
   let bytes = 0;
   for await (const chunk of process.stdin) {
     bytes += chunk.length;
-    if (bytes > MAX_TARGET_BYTES) return null;
+    if (bytes > MAX_RESTORE_BYTES) return '';
     chunks.push(chunk);
   }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+/**
+ * @param {string} raw
+ * @param {string} digest
+ * @returns {unknown}
+ */
+function manifestTargets(raw, digest) {
+  const manifest = JSON.parse(raw);
+  // JSON.parse collapses duplicate keys, including escaped spellings. Neither
+  // valid field names, hex digests nor database names can contain a colon,
+  // so every colon in a valid manifest must separate one required field.
+  if (
+    !manifest ||
+    typeof manifest !== 'object' ||
+    raw.match(/:/g)?.length !== MANIFEST_FIELDS.length ||
+    !MANIFEST_FIELDS.every((field) => Object.hasOwn(manifest, field)) ||
+    manifest.profileDigest !== digest
+  ) {
+    throw new Error('Invalid restore manifest.');
+  }
+  return manifest.targets;
 }
 
 /**
@@ -78,19 +117,33 @@ async function readRestoreTargets() {
  * @returns {Promise<BundlePlan | {restoreTargets: ReturnType<typeof matchRestoreTargets>} | {error: string}>}
  */
 async function run(args) {
-  if (args.length && (args.length !== 1 || args[0] !== CHECK_RESTORE_TARGETS))
+  const [mode] = args;
+  if (
+    args.length > 1 ||
+    (args.length && mode !== CHECK_RESTORE_TARGETS && mode !== CHECK_RESTORE_MANIFEST)
+  )
     return {
-      error: 'Expected RASTA_PROVINCE_PROFILE and no arguments or --check-restore-targets.',
+      error:
+        'Expected RASTA_PROVINCE_PROFILE and no arguments, --check-restore-targets or --check-restore-manifest.',
     };
 
-  const plan = await provinceBundlePlan(process.env);
-  if ('error' in plan || !args.length) return plan;
+  const selection = await prepareBundle(process.env, databaseServiceStems);
+  if ('error' in selection) return selection;
+  if (!mode) return selection.plan;
 
   try {
-    return { restoreTargets: matchRestoreTargets(plan.services, await readRestoreTargets()) };
+    const raw = await readRestoreInput();
+    const targets =
+      mode === CHECK_RESTORE_MANIFEST ? manifestTargets(raw, selection.digest) : JSON.parse(raw);
+    return { restoreTargets: matchRestoreTargets(selection.plan.services, targets) };
   } catch {
     // JSON parser diagnostics may include the supplied credentials.
-    return { error: 'Invalid or mismatched restore targets.' };
+    return {
+      error:
+        mode === CHECK_RESTORE_MANIFEST
+          ? 'Invalid or mismatched restore manifest.'
+          : 'Invalid or mismatched restore targets.',
+    };
   }
 }
 
