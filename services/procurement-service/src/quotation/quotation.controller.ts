@@ -130,7 +130,14 @@ export class QuotationController {
       { id, ...dto },
       200,
       (fence) => this.quotations.put(id, dto, fence),
-      (stored) => this.quotations.assertReplayVisible(stored),
+      {
+        project: (stored) =>
+          this.quotations.replayReceipt(
+            id,
+            { command: 'PUT', expectedRevision: dto.expectedRevision },
+            stored,
+          ),
+      },
       hasher,
     );
     return result;
@@ -161,7 +168,14 @@ export class QuotationController {
       { id, ...dto },
       200,
       (fence) => this.quotations.withdraw(id, dto, fence),
-      (stored) => this.quotations.assertReplayVisible(stored),
+      {
+        project: (stored) =>
+          this.quotations.replayReceipt(
+            id,
+            { command: 'WITHDRAW', expectedRevision: dto.expectedRevision },
+            stored,
+          ),
+      },
       hasher,
     );
     return result;

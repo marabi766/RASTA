@@ -288,6 +288,19 @@ describe('sealed quotations', () => {
       const [stored] = await h.api.prisma.client.$queryRaw<{ request_hash: string }[]>`
         SELECT request_hash FROM idempotency_key WHERE organization_id = ${invitees[0]!} AND key = ${k}`;
       expect(stored!.request_hash).toMatch(/^hmac-v1:run:[0-9a-f]{64}:[0-9a-f]{64}$/);
+
+      expect((await a.put(rfq.id, { expectedRevision: 1, content: content() })).status).toBe(200);
+      const withdrawalKey = key();
+      const withdrawn = await a.withdraw(rfq.id, 2, withdrawalKey);
+      expect(withdrawn.status).toBe(200);
+      const original = await a.put(rfq.id, { content: content('4410000') }, k);
+      expect(original.status).toBe(200);
+      expect(original.body).toEqual(first.body);
+      const replay = await a.withdraw(rfq.id, 2, withdrawalKey);
+      expect(replay.status).toBe(200);
+      expect(replay.body).toEqual(withdrawn.body);
+      expect(await links(rfq.id)).toHaveLength(2);
+      expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toHaveLength(1);
     });
   });
 

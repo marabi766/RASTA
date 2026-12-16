@@ -37,6 +37,10 @@ type QuotationRefusal = ReasonOf<'quotation'>;
 const receiptRfqId = prefixedIdSchema(ID_PREFIX.rfq);
 const receiptQuotationId = prefixedIdSchema(ID_PREFIX.quotation);
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const replayReceiptSchema = quotationReceiptViewSchema.strip();
+type ReplayCommand =
+  | { command: 'PUT'; expectedRevision: number | undefined }
+  | { command: 'WITHDRAW'; expectedRevision: number };
 
 function projectReceipt(
   rfqId: string,
@@ -322,15 +326,62 @@ export class QuotationService {
     return view;
   }
 
-  /**
-   * Whether the caller may still see a stored quotation response before it is replayed: the rule a
-   * fresh command applies now — an invited supplier's person whose organization's quotation it is.
-   */
-  async assertReplayVisible(stored: QuotationReceiptView): Promise<void> {
+  /** Reauthorize on the requested RFQ. A PUT keeps its original SUBMITTED receipt even
+   * after a revision or withdrawal. Withdrawal itself never appends a receipt link. */
+  async replayReceipt(
+    rfqId: string,
+    request: ReplayCommand,
+    stored: unknown,
+  ): Promise<QuotationReceiptView> {
     const supplier = this.access.assertQuotationSupplier();
-    const { rfq } = await this.findInvited(supplier, stored.rfqId);
-    const own = await this.repository.findOwn(this.prisma.client, rfq, supplier.organizationId);
-    if (own?.id !== stored.quotationId) throw RastaError.notFound('Quotation', stored.rfqId);
+    if (!receiptRfqId.safeParse(rfqId).success) throw RastaError.notFound('Rfq');
+    const row = await this.repository.receiptSnapshot(
+      this.prisma.client,
+      supplier.organizationId,
+      rfqId,
+      true,
+    );
+    if (!row?.invited || !row.quotationId) throw RastaError.notFound('Quotation', rfqId);
+
+    const current = projectReceipt(rfqId, row, true);
+    const parsed = replayReceiptSchema.safeParse(stored);
+    const invalid = () => RastaError.internal('Quotation receipt is inconsistent');
+    if (current.outcome !== 'READ' || !parsed.success) throw invalid();
+    const receipt = parsed.data;
+    const withdrawing = request.command === 'WITHDRAW';
+    const revision = withdrawing ? request.expectedRevision : (request.expectedRevision ?? 0) + 1;
+    if (
+      receipt.rfqId !== rfqId ||
+      receipt.quotationId !== current.receipt.quotationId ||
+      receipt.status !== (withdrawing ? 'WITHDRAWN' : 'SUBMITTED') ||
+      receipt.withdrawnAt !== (withdrawing ? current.receipt.withdrawnAt : null) ||
+      receipt.revision !== revision ||
+      revision < 1 ||
+      revision > current.receipt.revision ||
+      (withdrawing &&
+        (current.receipt.status !== 'WITHDRAWN' || revision !== current.receipt.revision)) ||
+      !SHA256_HEX.test(receipt.receipt) ||
+      !SHA256_HEX.test(receipt.contentCommitment)
+    )
+      throw invalid();
+
+    const link =
+      revision === current.receipt.revision
+        ? row
+        : await this.repository.historicalReceipt(this.prisma.client, {
+            organizationId: row.organizationId,
+            rfqId,
+            quotationId: row.quotationId,
+            revision,
+          });
+    if (
+      !link ||
+      receipt.receivedAt !== link.receivedAt?.toISOString() ||
+      receipt.receipt !== link.receipt ||
+      receipt.contentCommitment !== link.contentCommitment
+    )
+      throw invalid();
+    return receipt;
   }
 
   // -- the steps ---------------------------------------------------------------------------------

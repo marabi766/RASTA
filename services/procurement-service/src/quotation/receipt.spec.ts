@@ -1,6 +1,9 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
+import type { PrismaService } from '../prisma/prisma.service';
+import { IdempotencyStore } from '../shared/idempotency';
+import { QuotationController } from './quotation.controller';
 import { QuotationService } from './quotation.service';
 
 const rfqId = 'RFQ_01H00000000000000000000000';
@@ -25,7 +28,7 @@ function setup() {
   const tx = {};
   const receiptSnapshot = jest.fn().mockResolvedValue(snapshot);
   const invitedRecord = jest.fn().mockResolvedValue({ rfq: { id: rfqId } });
-  const findOwn = jest.fn().mockResolvedValue({ id: snapshot.quotationId });
+  const historicalReceipt = jest.fn().mockResolvedValue(null);
   const enqueue = jest.fn();
   const access = new ProcurementAccess({
     PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'],
@@ -33,13 +36,13 @@ function setup() {
   const service = new QuotationService(
     ...([
       { client: {}, transaction: async (work: (t: object) => Promise<unknown>) => work(tx) },
-      { receiptSnapshot, findOwn },
+      { receiptSnapshot, historicalReceipt },
       { invitedRecord },
       access,
       { enqueue },
       { now: () => now },
       {},
-      {},
+      { requestDigest: () => 'digest', matchesRequestDigest: (hash: string) => hash === 'digest' },
       {},
     ] as unknown as ConstructorParameters<typeof QuotationService>),
   );
@@ -60,7 +63,16 @@ function setup() {
     );
   const read = (overrides: Partial<RequestContext> = {}, id = rfqId) =>
     asCaller(overrides, () => service.readOwnReceipt(id));
-  return { tx, read, receiptSnapshot, enqueue, service, asCaller, invitedRecord, findOwn };
+  return {
+    tx,
+    read,
+    receiptSnapshot,
+    enqueue,
+    service,
+    asCaller,
+    invitedRecord,
+    historicalReceipt,
+  };
 }
 
 describe('quotation command and replay authorization', () => {
@@ -71,21 +83,18 @@ describe('quotation command and replay authorization', () => {
   it.each(excluded)(
     'rechecks replay for the same invited user after a change to %o',
     async (context) => {
-      const { read, asCaller, service, invitedRecord, findOwn } = setup();
+      const { read, asCaller, service, receiptSnapshot } = setup();
       const stored = await read();
-      if (!stored) throw new Error('Expected the invited supplier’s receipt');
-      await asCaller({}, () => service.assertReplayVisible(stored));
-      expect(invitedRecord).toHaveBeenCalledWith('ORG_INVITED', rfqId);
-      expect(findOwn).toHaveBeenCalledWith(expect.anything(), { id: rfqId }, 'ORG_INVITED');
-      invitedRecord.mockClear();
-      findOwn.mockClear();
-      await expect(
-        asCaller(context, () => service.assertReplayVisible(stored)),
-      ).rejects.toMatchObject({
+      const replay = () =>
+        service.replayReceipt(rfqId, { command: 'PUT', expectedRevision: 1 }, stored);
+      receiptSnapshot.mockClear();
+      await expect(asCaller({}, replay)).resolves.toStrictEqual(stored);
+      expect(receiptSnapshot).toHaveBeenCalledWith(expect.anything(), 'ORG_INVITED', rfqId, true);
+      receiptSnapshot.mockClear();
+      await expect(asCaller(context, replay)).rejects.toMatchObject({
         code: 'FORBIDDEN',
       });
-      expect(invitedRecord).not.toHaveBeenCalled();
-      expect(findOwn).not.toHaveBeenCalled();
+      expect(receiptSnapshot).not.toHaveBeenCalled();
     },
   );
 
@@ -115,19 +124,201 @@ describe('quotation command and replay authorization', () => {
   );
 });
 
+const expected = {
+  rfqId,
+  quotationId: snapshot.quotationId,
+  revision: 2,
+  status: 'SUBMITTED',
+  receipt: snapshot.receipt,
+  contentCommitment: snapshot.contentCommitment,
+  receivedAt: receivedAt.toISOString(),
+  withdrawnAt: null,
+};
+
+// Drive the actual duplicate-claim path with a matching digest and an untrusted JSON response.
+function replaySetup(responseBody: unknown, responseStatus: number | null = 200) {
+  const fixture = setup();
+  const client = {
+    idempotencyKey: {
+      create: jest.fn().mockRejectedValue(Object.assign(new Error('duplicate'), { code: 'P2002' })),
+      findFirst: jest.fn().mockResolvedValue({
+        requestHash: 'digest',
+        state: 'COMPLETED',
+        responseBody,
+        responseStatus,
+        expiresAt: new Date('2099-01-01T00:00:00Z'),
+      }),
+    },
+    $queryRaw: jest.fn().mockResolvedValue([]),
+    $executeRaw: jest.fn().mockResolvedValue(0),
+  };
+  const prisma = {
+    client,
+    transaction: (work: (tx: typeof client) => Promise<unknown>) => work(client),
+  } as unknown as PrismaService;
+  const store = new IdempotencyStore(
+    prisma,
+    {
+      PROCUREMENT_IDEMPOTENCY_TTL_HOURS: 24,
+      PROCUREMENT_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
+      PROCUREMENT_CLOCK_SKEW_SECONDS: 30,
+    },
+    { now: async () => now },
+  );
+  const controller = new QuotationController(fixture.service, store);
+  const headers = { 'idempotency-key': 'key-abcdefgh' };
+  const content = {
+    unitPriceMinor: '123456789',
+    answers: [{ criterionCode: 'PRICE', answer: 'sealed' }],
+  };
+  const put = (expectedRevision?: number) =>
+    fixture.asCaller({}, () =>
+      controller.put(
+        rfqId,
+        expectedRevision === undefined ? { content } : { content, expectedRevision },
+        headers,
+      ),
+    );
+  const withdraw = (expectedRevision: number) =>
+    fixture.asCaller({}, () => controller.withdraw(rfqId, { expectedRevision }, headers));
+  return { ...fixture, put, withdraw };
+}
+
+describe('confidential quotation command replays', () => {
+  const withdrawn = { ...expected, status: 'WITHDRAWN', withdrawnAt: now.toISOString() };
+  const finalRow = { ...snapshot, status: 'WITHDRAWN', withdrawnAt: now };
+  const invalid = { code: 'INTERNAL_ERROR' };
+  const otherRfq = 'RFQ_01H00000000000000000000001';
+
+  it('only projects the original submission fields after withdrawal', async () => {
+    const { put, receiptSnapshot, enqueue, historicalReceipt } = replaySetup({
+      ...snapshot,
+      ...expected,
+    });
+    receiptSnapshot.mockResolvedValue(finalRow);
+    await expect(put(1)).resolves.toStrictEqual(expected);
+    expect(historicalReceipt).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('replays a withdrawal only for the exact command and final revision', async () => {
+    const { put, withdraw, receiptSnapshot } = replaySetup({ ...withdrawn, private: 'sealed' });
+    receiptSnapshot.mockResolvedValue(finalRow);
+    await expect(withdraw(2)).resolves.toStrictEqual(withdrawn);
+    await expect(withdraw(1)).rejects.toMatchObject(invalid);
+    await expect(put(1)).rejects.toMatchObject(invalid);
+    receiptSnapshot.mockResolvedValue({ ...finalRow, withdrawnAt: receivedAt });
+    await expect(withdraw(2)).rejects.toMatchObject(invalid);
+    receiptSnapshot.mockResolvedValue(snapshot);
+    await expect(withdraw(2)).rejects.toMatchObject(invalid);
+  });
+
+  it('rejects a submitted revision for create, a later revision, or withdrawal', async () => {
+    const { put, withdraw, receiptSnapshot } = replaySetup(expected);
+    receiptSnapshot.mockResolvedValue(finalRow);
+    await expect(put()).rejects.toMatchObject(invalid);
+    await expect(put(2)).rejects.toMatchObject(invalid);
+    await expect(withdraw(2)).rejects.toMatchObject(invalid);
+  });
+
+  it.each([1, 2])(
+    'confirms historical revision %i against its own immutable link',
+    async (revision) => {
+      const link = {
+        receivedAt: new Date('2031-01-09T08:00:00Z'),
+        receipt: 'c'.repeat(64),
+        contentCommitment: 'd'.repeat(64),
+      };
+      const original = {
+        ...expected,
+        ...link,
+        receivedAt: link.receivedAt.toISOString(),
+        revision,
+      };
+      const { put, receiptSnapshot, historicalReceipt } = replaySetup({
+        ...original,
+        private: 'sealed',
+      });
+      receiptSnapshot.mockResolvedValue({ ...finalRow, revision: 3 });
+      historicalReceipt
+        .mockResolvedValueOnce(link)
+        .mockResolvedValueOnce({ ...link, receipt: snapshot.receipt });
+      const replay = () => put(revision === 1 ? undefined : revision - 1);
+      await expect(replay()).resolves.toStrictEqual(original);
+      expect(historicalReceipt).toHaveBeenCalledWith(expect.anything(), {
+        organizationId: snapshot.organizationId,
+        rfqId,
+        quotationId: snapshot.quotationId,
+        revision,
+      });
+      await expect(replay()).rejects.toMatchObject(invalid);
+      await expect(replay()).rejects.toMatchObject(invalid);
+    },
+  );
+
+  it.each([
+    null,
+    [],
+    {},
+    { ...expected, rfqId: otherRfq, revision: -1, private: 'sealed' },
+    { ...expected, rfqId: otherRfq },
+    { ...expected, quotationId: 'QOT_01H00000000000000000000001' },
+    { ...expected, revision: -1 },
+    { ...expected, revision: '2' },
+    { ...expected, status: 'OPEN' },
+    { ...expected, withdrawnAt: now.toISOString() },
+    { ...expected, receivedAt: 'invalid' },
+    { ...expected, receipt: 'private' },
+    { ...expected, receipt: 'c'.repeat(64) },
+    { ...expected, contentCommitment: 'd'.repeat(64) },
+  ])('rejects corrupted receipt %# without following stored identifiers', async (body) => {
+    const { put, receiptSnapshot, historicalReceipt } = replaySetup(body);
+    await expect(put(1)).rejects.toMatchObject({
+      ...invalid,
+      message: 'Quotation receipt is inconsistent',
+    });
+    expect(receiptSnapshot).toHaveBeenCalledWith(expect.anything(), 'ORG_INVITED', rfqId, true);
+    expect(historicalReceipt).not.toHaveBeenCalled();
+  });
+
+  it.each([null, 201, 409])('rejects stored HTTP status %s', async (status) => {
+    await expect(replaySetup(expected, status).put(1)).rejects.toMatchObject(invalid);
+  });
+
+  it('refuses a future receipt even if the request and response revisions agree', async () => {
+    const { put, historicalReceipt } = replaySetup({ ...expected, revision: 3 });
+    await expect(put(2)).rejects.toMatchObject(invalid);
+    expect(historicalReceipt).not.toHaveBeenCalled();
+  });
+
+  it('checks the caller tenant even for a valid receipt owned by another supplier', async () => {
+    const { service, asCaller, receiptSnapshot } = setup();
+    receiptSnapshot.mockResolvedValue({
+      ...snapshot,
+      quotationId: 'QOT_01H00000000000000000000001',
+    });
+    await expect(
+      asCaller({ organizationId: 'ORG_OTHER' }, () =>
+        service.replayReceipt(rfqId, { command: 'PUT', expectedRevision: 1 }, expected),
+      ),
+    ).rejects.toMatchObject(invalid);
+    expect(receiptSnapshot).toHaveBeenCalledWith(expect.anything(), 'ORG_OTHER', rfqId, true);
+  });
+
+  it.each([null, { ...snapshot, invited: false }, { ...snapshot, quotationId: null }])(
+    'withholds history after loss of invitation or ownership %#',
+    async (row) => {
+      const { put, receiptSnapshot, historicalReceipt } = replaySetup({ ...expected, revision: 1 });
+      receiptSnapshot.mockResolvedValue(row);
+      await expect(put()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(historicalReceipt).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe('supplier receipt recovery after closing', () => {
   it('projects only the latest receipt and audits every read without sealed data', async () => {
     const { read, receiptSnapshot, enqueue, tx } = setup();
-    const expected = {
-      rfqId,
-      quotationId: snapshot.quotationId,
-      revision: 2,
-      status: 'SUBMITTED',
-      receipt: snapshot.receipt,
-      contentCommitment: snapshot.contentCommitment,
-      receivedAt: receivedAt.toISOString(),
-      withdrawnAt: null,
-    };
     await expect(read()).resolves.toStrictEqual(expected);
     await expect(read()).resolves.toStrictEqual(expected);
     expect(receiptSnapshot).toHaveBeenCalledWith(tx, 'ORG_INVITED', rfqId, true);

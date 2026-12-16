@@ -211,6 +211,11 @@ export interface ClaimFence<T> {
  */
 export type ReplayGuard<T> = (stored: T) => Promise<void>;
 
+/** For confidential responses, only the authorized projection may leave the store. */
+interface ReplayProjector<T> {
+  project(stored: unknown): Promise<T>;
+}
+
 /**
  * How a request is recognised: the digest stored with its claim, and whether a later request is
  * the same one. The default is the plain SHA-256 of the caller and the canonical body; a command
@@ -224,7 +229,7 @@ export interface RequestHasher {
 
 type Claim =
   | { kind: 'PROCEED'; token: string; claimedAt: Date }
-  | { kind: 'REPLAY'; status: number; body: unknown };
+  | { kind: 'REPLAY'; status: number | null; body: unknown };
 
 export type IdempotencyEnv = Pick<
   ProcurementEnv,
@@ -354,19 +359,26 @@ export class IdempotencyStore {
     body: unknown,
     successStatus: number,
     work: (fence: ClaimFence<T>) => Promise<T>,
-    stillVisible: ReplayGuard<T>,
+    stillVisible: ReplayGuard<T> | ReplayProjector<T>,
     hasher: RequestHasher = this.sha256,
   ): Promise<{ result: T; executed: boolean }> {
     const { key, replayDeadlineMs } = request;
     const claim = await this.claim(endpoint, key, body, hasher, replayDeadlineMs);
     if (claim.kind === 'REPLAY') {
-      const stored = claim.body as T;
-      await stillVisible(stored);
+      let result: T;
+      if (typeof stillVisible === 'function') {
+        result = claim.body as T;
+        await stillVisible(result);
+      } else {
+        if (claim.status !== successStatus)
+          throw RastaError.internal('Invalid stored response status');
+        result = await stillVisible.project(claim.body);
+      }
       // The last word on the deadline, as for a new claim — after every wait this replay made (the
       // duplicate insert, the read of the stored row, the guard), on a fresh database clock
       // (FU-172, PR-844 r1 F1). Nothing was written, so refusing here changes nothing.
       await this.assertWindowOpen(this.prisma.client, endpoint, replayDeadlineMs);
-      return { result: stored, executed: false };
+      return { result, executed: false };
     }
 
     let stored: { value: T } | undefined;
@@ -628,7 +640,7 @@ export class IdempotencyStore {
     idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
     return {
       kind: 'REPLAY',
-      status: existing.responseStatus ?? 200,
+      status: existing.responseStatus,
       body: existing.responseBody,
     };
   }

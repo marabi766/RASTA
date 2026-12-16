@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { runUnscoped } from '@rasta/nest-common';
 import type { SealedEnvelope } from '@rasta/sealing';
-import type { Quotation } from '../generated/prisma';
+import type { Quotation, QuotationReceipt } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 
 /** The RFQ as a quotation needs it, share-locked through the caller's own invitation. */
@@ -249,6 +249,21 @@ export class QuotationRepository {
     },
   ): Promise<void> {
     await runUnscoped(CHAIN, () => tx.quotationReceipt.create({ data: input }));
+  }
+
+  /** Older links are immutable. Use only the buyer and owned quotation from receiptSnapshot. */
+  async historicalReceipt(
+    tx: ExtendedPrismaClient,
+    where: Pick<QuotationReceipt, 'organizationId' | 'rfqId' | 'quotationId' | 'revision'>,
+  ): Promise<Pick<QuotationReceipt, 'receivedAt' | 'contentCommitment' | 'receipt'> | null> {
+    return runUnscoped(
+      'the invited supplier’s own quotation was verified by receiptSnapshot under this buyer and RFQ (ADR-070 § 10)',
+      () =>
+        tx.quotationReceipt.findFirst({
+          where,
+          select: { receivedAt: true, contentCommitment: true, receipt: true },
+        }),
+    );
   }
 
   /** Confirm only a link matching the sealed revision, as in receiptSnapshot. */

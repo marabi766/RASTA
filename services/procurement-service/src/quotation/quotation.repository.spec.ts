@@ -68,6 +68,24 @@ const mismatches = [
   { receivedAt: new Date('2031-01-10T07:30:00.001Z') },
 ];
 
+describe('QuotationRepository.historicalReceipt', () => {
+  it('scopes the metadata lookup to the verified buyer, RFQ, quotation and revision', async () => {
+    const findFirst = jest.fn().mockResolvedValue(null);
+    const tx = { quotationReceipt: { findFirst } } as unknown as ExtendedPrismaClient;
+    const where = {
+      organizationId: revised.organizationId,
+      rfqId: revised.rfqId,
+      quotationId: revised.id,
+      revision: 1,
+    };
+    await new QuotationRepository().historicalReceipt(tx, where);
+    expect(findFirst).toHaveBeenCalledWith({
+      where,
+      select: { receivedAt: true, contentCommitment: true, receipt: true },
+    });
+  });
+});
+
 describe('QuotationRepository.receiptOf', () => {
   it.each(mismatches)('returns null for a link differing only in %o', async (difference) => {
     const quotationReceipt = receiptStore({ ...linkFor(revised), ...difference });
