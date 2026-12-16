@@ -1,0 +1,194 @@
+/** @jest-environment node */
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { rfqProfile } from '@/test/procurement/profiles';
+import { actingAccessToken } from '@/test/session-token';
+import type * as transport from './credential-fetch';
+import {
+  mintQuotation,
+  readQuotation,
+  writeQuotation,
+  type QuotationReceipt,
+} from './rfq-quotation';
+import { fetchRfq, type RfqDetail } from './rfqs';
+import type { WebSession } from './session';
+import { signPayload } from './signed-payload';
+
+jest.mock('./credential-fetch', () => {
+  const actual = jest.requireActual<typeof transport>('./credential-fetch');
+  const credentialFetch: typeof actual.credentialFetch = (input, init) =>
+    actual.credentialFetch(input, init, gateway);
+  return { ...actual, credentialFetch };
+});
+
+const gateway = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>();
+Object.assign(process.env, {
+  API_GATEWAY_URL: 'http://gateway.test:3000',
+  OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+  OIDC_CLIENT_ID: 'rasta-web',
+  WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+  WEB_SESSION_SECRET: 'synthetic-quotation-test-session-key',
+  RASTA_PROVINCE_PROFILE: rfqProfile,
+});
+
+const supplier: WebSession = {
+  subject: 'user',
+  username: 'supplier',
+  organizationId: 'ORG-B',
+  accessToken: actingAccessToken('ORG-B', ['SUPPLIER']),
+  accessTokenExpiresAt: 1900000600,
+  refreshToken: 'refresh',
+  csrfToken: 'csrf',
+  issuedAt: 1900000000,
+};
+const rfq = {
+  id: 'RFQ-1',
+  organizationId: 'ORG-A',
+  aggregationId: 'AGG-1',
+  productId: 'product',
+  version: 1,
+  procurementNature: 'INQUIRY',
+  status: 'PUBLISHED',
+  totalQuantity: 3,
+  issuedAt: '2026-12-16T08:00:00.000500Z',
+  quotationClosingAt: '2026-12-16T08:01:00.000900Z',
+  closedAt: null,
+  cancelledAt: null,
+  criteria: [
+    { code: 'Q', label: 'کیفیت', weightBp: 10000, scoringMethod: 'PASS_FAIL', maxScore: 1 },
+  ],
+};
+const submitted: QuotationReceipt = {
+  quotationId: 'QOT-1',
+  rfqId: rfq.id,
+  status: 'SUBMITTED',
+  revision: 1,
+  receivedAt: '2026-12-16T08:00:10.000500Z',
+  contentCommitment: 'a'.repeat(64),
+  receipt: 'b'.repeat(64),
+  withdrawnAt: null,
+};
+const beforeIssue = '2026-12-16T11:30:00.000499+03:30';
+const atIssue = '2026-12-16T11:30:00.0005+03:30';
+const beforeReceipt = '2026-12-16T11:30:10.000499+03:30';
+const atReceipt = '2026-12-16T11:30:10.0005+03:30';
+const beforeClose = '2026-12-16T11:31:00.000899+03:30';
+const atClose = '2026-12-16T11:31:00.0009+03:30';
+const revised = { ...submitted, revision: 2, receipt: 'c'.repeat(64) };
+const withdrawn: QuotationReceipt = {
+  ...submitted,
+  status: 'WITHDRAWN',
+  withdrawnAt: beforeClose,
+};
+
+let detail: RfqDetail;
+beforeEach(async () => {
+  jest.useFakeTimers({ now: Date.parse('2026-12-16T08:00:59.999Z') });
+  gateway.mockResolvedValueOnce(Response.json(rfq));
+  const result = await fetchRfq(supplier, rfq.id, 'SUPPLIER');
+  if (result.kind !== 'OK') throw new Error('Expected supplier projection');
+  detail = result.data;
+  gateway.mockClear();
+});
+afterEach(() => {
+  gateway.mockReset();
+  jest.useRealTimers();
+});
+
+it.each([
+  { ...submitted, receivedAt: beforeIssue },
+  { ...submitted, receivedAt: atClose },
+  { ...withdrawn, withdrawnAt: beforeReceipt },
+  { ...withdrawn, withdrawnAt: atClose },
+])('withholds invalid receipt and form on read (case %#)', async (receipt) => {
+  gateway.mockResolvedValueOnce(Response.json(receipt));
+  expect(await readQuotation(supplier, detail)).toBeNull();
+});
+
+it.each([
+  { ...submitted, receivedAt: atIssue },
+  { ...submitted, receivedAt: beforeClose },
+  { ...withdrawn, withdrawnAt: atReceipt },
+  withdrawn,
+])('reads precise instants without rounding (case %#)', async (receipt) => {
+  gateway.mockResolvedValueOnce(Response.json(receipt));
+  const snapshot = await readQuotation(supplier, detail);
+  expect(snapshot?.receipt).toEqual(receipt);
+  expect(snapshot?.fields === null).toBe(receipt.status === 'WITHDRAWN');
+});
+
+function formFor(operation: 'NEW' | 'REVISE' | 'WITHDRAW'): FormData {
+  const fields = mintQuotation(supplier, detail, operation === 'NEW' ? null : submitted);
+  if (!fields) throw new Error('Expected quotation fields');
+  const form = new FormData();
+  form.set(CSRF_FIELD, fields.csrfToken);
+  form.set(BASELINE_FIELD, fields.baseline);
+  form.set('operation', operation);
+  if (operation !== 'NEW') form.set('expectedRevision', '1');
+  if (operation === 'WITHDRAW') form.set('confirm', 'yes');
+  else {
+    form.set('unitPriceMinor', '۱۲۳');
+    form.set('answer.Q', 'بله');
+  }
+  return form;
+}
+
+it.each([
+  ['NEW', { ...submitted, receivedAt: beforeIssue }, false],
+  ['NEW', { ...submitted, receivedAt: atClose }, false],
+  ['NEW', { ...submitted, receivedAt: atIssue }, true],
+  ['NEW', { ...submitted, receivedAt: beforeClose }, true],
+  ['REVISE', { ...revised, receivedAt: beforeReceipt }, false],
+  ['REVISE', { ...revised, receivedAt: atReceipt }, true],
+  ['REVISE', { ...revised, receivedAt: beforeClose }, true],
+  ['REVISE', { ...revised, receivedAt: atClose }, false],
+  ['WITHDRAW', { ...withdrawn, receivedAt: beforeReceipt }, false],
+  ['WITHDRAW', { ...withdrawn, receivedAt: atReceipt }, true],
+  ['WITHDRAW', { ...withdrawn, receivedAt: '2026-12-16T08:00:10.000501Z' }, false],
+  ['WITHDRAW', { ...withdrawn, withdrawnAt: beforeReceipt }, false],
+  ['WITHDRAW', { ...withdrawn, withdrawnAt: atReceipt }, true],
+  ['WITHDRAW', { ...withdrawn, withdrawnAt: atClose }, false],
+  ['WITHDRAW', { ...withdrawn, contentCommitment: 'd'.repeat(64) }, false],
+] as const)(
+  'checks %s on first response and same-key replay (case %#)',
+  async (operation, receipt, valid) => {
+    const form = formFor(operation);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      gateway.mockResolvedValueOnce(Response.json(rfq));
+      gateway.mockResolvedValueOnce(Response.json(receipt));
+      const result = await writeQuotation(supplier, form);
+      if (valid) {
+        expect(result).toEqual({
+          kind: 'CONFIRMED',
+          receipt,
+          next: operation === 'WITHDRAW' ? null : expect.any(Object),
+        });
+      } else expect(result).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
+    }
+    const writes = gateway.mock.calls.filter(([, init]) => init?.method !== 'GET');
+    expect(writes).toHaveLength(2);
+    const [first, replay] = writes.map(([, init]) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-organization-id')).toBe(supplier.organizationId);
+      expect(headers.get('idempotency-key')).toBeTruthy();
+      return { key: headers.get('idempotency-key'), body: init?.body };
+    });
+    expect(replay).toEqual(first);
+  },
+);
+
+it.each([
+  { ...submitted, receivedAt: beforeIssue },
+  { ...submitted, receivedAt: atClose },
+  { ...submitted, rfqId: 'RFQ-2' },
+  withdrawn,
+])('refuses invalid history at mint and on signed replay (case %#)', async (previous) => {
+  expect(mintQuotation(supplier, detail, previous)).toBeNull();
+  const form = formFor('REVISE');
+  const [body = ''] = String(form.get(BASELINE_FIELD)).split('.');
+  const payload: Record<string, unknown> = JSON.parse(Buffer.from(body, 'base64url').toString());
+  form.set(BASELINE_FIELD, signPayload(supplier, 'rfq-quotation', { ...payload, previous }, 60));
+  gateway.mockResolvedValueOnce(Response.json(rfq));
+  gateway.mockResolvedValueOnce(Response.json(revised));
+  expect(await writeQuotation(supplier, form)).toEqual({ kind: 'UNAVAILABLE' });
+  expect(gateway).toHaveBeenCalledTimes(1);
+});

@@ -85,7 +85,7 @@ export function mintQuotation(
     org === rfq.organizationId ||
     !canAccessQuotation(session) ||
     !open(rfq, issuedAt) ||
-    previous?.status === 'WITHDRAWN'
+    !validPrevious(previous, rfq)
   )
     return null;
   const ttl = demandReplayWindowSeconds();
@@ -206,6 +206,11 @@ function validSnapshot(receipt: QuotationReceipt, rfq: RfqDetail): boolean {
         compareRfqInstants(withdrawnAt, rfq.quotationClosingAt) < 0;
 }
 
+// A signed form can outlive a change to the receipt validation rules.
+function validPrevious(previous: QuotationReceipt | null, rfq: RfqDetail): boolean {
+  return previous === null || (previous.status === 'SUBMITTED' && validSnapshot(previous, rfq));
+}
+
 function matches(
   receipt: QuotationReceipt,
   rfq: RfqDetail,
@@ -229,7 +234,7 @@ function matches(
     (!previous ||
       (previous.receipt === receipt.receipt &&
         previous.contentCommitment === receipt.contentCommitment &&
-        previous.receivedAt === receipt.receivedAt))
+        compareRfqInstants(previous.receivedAt, receipt.receivedAt) === 0))
   );
 }
 
@@ -254,7 +259,12 @@ export async function writeQuotation(
 
   // Check current roles and invitation again. Procurement still owns the locked clock and CAS.
   const read = await fetchRfq(session, stamp.id, 'SUPPLIER');
-  if (read.kind !== 'OK' || !open(read.data, Date.now()) || terms(read.data) !== stamp.terms)
+  if (
+    read.kind !== 'OK' ||
+    !open(read.data, Date.now()) ||
+    terms(read.data) !== stamp.terms ||
+    !validPrevious(stamp.previous, read.data)
+  )
     return { kind: 'UNAVAILABLE' };
   const request = command(form, read.data, stamp.previous);
   if (!request) return { kind: 'INVALID' };
