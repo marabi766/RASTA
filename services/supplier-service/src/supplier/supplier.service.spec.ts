@@ -8,9 +8,11 @@ import {
   asOperatorOf,
   asOwner,
   asRole,
+  asService,
   FakeEvents,
   FakePrisma,
   FakeRepository,
+  PARTS_ENV,
   OTHER_ORG,
   SUPPLIER_ORG,
   type FakeSupplier,
@@ -38,6 +40,7 @@ function harness(seed: FakeSupplier[] = []) {
       prisma.asPrismaService(),
       repository.asRepository(),
       events.asEventPublisher(),
+      PARTS_ENV,
     ),
   };
 }
@@ -424,20 +427,6 @@ describe('ListQualifiedFor', () => {
 });
 
 describe('the standing reads check their caller in the service too, not only in @AllowService', () => {
-  const asService = <T>(callerService: string, fn: () => Promise<T>, organizationId?: string) =>
-    runWithContext(
-      {
-        requestId: 'req-1',
-        correlationId: 'corr-1',
-        authType: 'SERVICE',
-        callerService,
-        roles: [],
-        startedAt: 0,
-        ...(organizationId ? { organizationId } : {}),
-      } as unknown as RequestContext,
-      fn,
-    );
-
   it('requires a valid signed seller and marketplace identity before the order read', async () => {
     const { service } = harness();
     const read = () => service.orderEligibility();
@@ -464,6 +453,7 @@ describe('the standing reads check their caller in the service too, not only in 
       prisma.asPrismaService(),
       repository,
       new FakeEvents(prisma).asEventPublisher(),
+      PARTS_ENV,
     );
     const read = () =>
       asService('marketplace-service', () => service.orderEligibility(), organizationId);

@@ -373,6 +373,10 @@ export class FakeRepository {
 // Fixtures
 // ---------------------------------------------------------------------------
 
+export const PARTS_ENV = {
+  RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
+};
+
 export const SUPPLIER_ORG = 'ORG-SUPPLIER';
 export const OTHER_ORG = 'ORG-OTHER';
 
@@ -436,4 +440,20 @@ export function asOwner<T>(fn: () => T, roles: string[] = ['SUPPLIER']): T {
 
 export function asRole<T>(organizationId: string, roles: string[], fn: () => T): T {
   return runWithContext(context({ organizationId, userId: 'USR_ACTOR', roles }), fn);
+}
+
+export function asService<T>(
+  callerService: string,
+  fn: () => Promise<T>,
+  organizationId?: string,
+): Promise<T> {
+  return runWithContext(
+    context({
+      authType: 'SERVICE',
+      callerService,
+      organizationIds: [],
+      ...(organizationId ? { organizationId } : {}),
+    }),
+    fn,
+  );
 }

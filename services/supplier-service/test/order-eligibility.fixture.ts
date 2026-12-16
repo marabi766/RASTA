@@ -15,6 +15,7 @@ async function serve(): Promise<void> {
     throw new Error('Expected the marketplace contract test harness');
   }
   Object.assign(process.env, {
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
     DATABASE_URL: 'postgresql://127.0.0.1:1/test',
     OIDC_ISSUER_URL: 'http://apitest.invalid/realms/rasta',
     OIDC_JWKS_URI: 'http://apitest.invalid/realms/rasta/certs',

@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
 import type { CursorPage } from '@rasta/contracts';
 import { PrismaService } from '../prisma/prisma.service';
@@ -28,7 +28,9 @@ import type {
   SupplierDirectoryView,
 } from './dto';
 import { suppliersRegisteredTotal, directoryQueriesTotal } from '../observability/metrics';
-import { SERVICE_NAME } from '../config/env';
+import { SERVICE_NAME, type SupplierEnv } from '../config/env';
+import { assertPartsEnabled, assertSuppliersEnabled } from '../config/province-profile';
+import { ENV } from '../tokens';
 
 /**
  * RegisterSupplier, GetSupplier, SearchSuppliers, ListQualifiedFor.
@@ -45,6 +47,7 @@ export class SupplierService {
     private readonly prisma: PrismaService,
     private readonly repository: SupplierRepository,
     private readonly events: EventPublisher,
+    @Inject(ENV) private readonly env: Pick<SupplierEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   /**
@@ -61,6 +64,7 @@ export class SupplierService {
    */
   async register(dto: RegisterSupplierDto): Promise<SupplierDetailView> {
     assertCanRegisterSupplier();
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
 
     const organizationId = getOrganizationId();
     const context = getContext();
@@ -133,6 +137,7 @@ export class SupplierService {
    * rather than an answer that distinguishes "missing" from "not yours".
    */
   async get(id: string): Promise<SupplierDetailView> {
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const supplier = await this.repository.findSupplier(id);
     if (!supplier) {
       // The same shape a cross-tenant read produces, so the two are
@@ -157,6 +162,7 @@ export class SupplierService {
    */
   async search(query: SearchSuppliersQuery): Promise<CursorPage<SupplierDirectoryView>> {
     assertCanBrowseDirectory();
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
     directoryQueriesTotal.inc({ service: SERVICE_NAME, query: 'search' });
 
     const rows = await this.repository.searchDirectory({
@@ -187,6 +193,7 @@ export class SupplierService {
    */
   async listQualifiedFor(query: ListQualifiedForQuery): Promise<CursorPage<SupplierDirectoryView>> {
     assertCanBrowseDirectory();
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
     directoryQueriesTotal.inc({ service: SERVICE_NAME, query: 'qualified-for' });
 
     const rows = await this.repository.searchDirectory({
@@ -200,6 +207,7 @@ export class SupplierService {
 
   async orderEligibility(): Promise<OrderEligibility> {
     const organizationId = orderEligibilityOrganization();
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return { organizationId, eligible: await this.repository.isEligibleForOrder(organizationId) };
   }
 
@@ -214,6 +222,7 @@ export class SupplierService {
    */
   async standingOf(organizationId: string): Promise<StandingOf> {
     assertCallerMayReadStandingOf();
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
 
     const { asOf, row, goodsSupplyApprovedAt } =
       await this.repository.findStandingOf(organizationId);
@@ -243,6 +252,7 @@ export class SupplierService {
    */
   async standingSnapshot(query: StandingSnapshotQuery): Promise<StandingSnapshotPage> {
     assertCallerIsConstructionService();
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
 
     const snapshotAt = await this.repository.databaseInstant();
     const rows = await this.repository.listStandingSnapshot({
