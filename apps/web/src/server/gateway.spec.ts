@@ -101,6 +101,7 @@ describe('what goes on the wire', () => {
   describe('credential scopes', () => {
     const globalAdmin = { realm_access: { roles: ['SYSTEM_ADMIN'] } };
     const platform = actingAccessToken(null, [], globalAdmin);
+    const pending = '/v1/registration-requests?status=PENDING&limit=5';
     const switched = actingAccessToken('ORG-B', [], {
       org_ids: [ORG, 'ORG-B'],
       org_roles: [ORG + ':UNION_ADMIN', 'ORG-B:OPERATOR'],
@@ -109,6 +110,8 @@ describe('what goes on the wire', () => {
     it.each([
       ['/v1/users/me', null, actingAccessToken(null), personalCredential],
       ['/v1/users/me', ORG, switched, personalCredential],
+      [pending, null, platform, platformCredential],
+      [pending + '&cursor=next_2', ORG, actingAccessToken(ORG, ['OPERATOR'], globalAdmin), platformCredential],
       ['/v1/organizations?limit=100', null, platform, platformCredential],
       [
         '/v1/organizations/ORG-B',
@@ -136,6 +139,16 @@ describe('what goes on the wire', () => {
     );
 
     const deniedReads = [
+      [pending, ORG, actingAccessToken(ORG, ['SYSTEM_ADMIN'])],
+      [pending, null, actingAccessToken(ORG, ['OPERATOR'], globalAdmin)],
+      ['/v1/registration-requests', null, platform],
+      ['/v1/registration-requests?status=APPROVED&limit=5', null, platform],
+      ['/v1/registration-requests?status=PENDING&limit=50', null, platform],
+      [pending + '&status=APPROVED', null, platform],
+      [pending + '&username=test', null, platform],
+      [pending + '&cursor=a&cursor=b', null, platform],
+      [pending + '&cursor=%2F', null, platform],
+      ['/v1/registration-requests/test/approve', null, platform],
       ['/v1/orders', null, platform],
       ['/v1/demand-requests', null, platform],
       ['/v1/rfqs/a/quotations/mine', null, platform],
@@ -151,6 +164,8 @@ describe('what goes on the wire', () => {
     ] as const;
 
     it.each([
+      [pending, ORG, actingAccessToken(ORG, ['OPERATOR'], globalAdmin), tenantCredential],
+      [pending, null, platform, personalCredential],
       ['/v1/organizations', null, platform, personalCredential],
       ['/v1/audit-events', null, platform, personalCredential],
       ['/v1/audit-events', ORG, switched, personalCredential],
@@ -189,6 +204,7 @@ describe('what goes on the wire', () => {
 
     it.each([
       ['/v1/users/me', personalCredential],
+      [pending, platformCredential],
       ['/v1/organizations', platformCredential],
     ] as const)('never sends a write to the read path %s', async (path, issue) => {
       const { impl, calls } = fakeFetch(new Response('{}'));

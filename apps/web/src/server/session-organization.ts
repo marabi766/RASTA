@@ -1,5 +1,6 @@
 import { organizationIdSchema } from '@rasta/contracts';
 
+import { isPendingSearch, REGISTRATION_REQUESTS } from './pending-registration-query';
 import {
   globalRealmRoles,
   tokenActiveOrganization,
@@ -259,9 +260,11 @@ export function credentialAllowsRequest(
   credential: GatewayCredential,
   method: string | undefined,
   pathname: string,
+  search: string,
 ): boolean {
   const scope = minted.get(credential);
   if (scope === 'tenant') {
+    if (pathname === REGISTRATION_REQUESTS) return false;
     return (
       pathname !== AUDIT_EVENTS || (method === 'GET' && workReportScope(credential) === 'tenant')
     );
@@ -278,6 +281,7 @@ export function credentialAllowsRequest(
     return false;
   }
 
+  if (pathname === REGISTRATION_REQUESTS) return isPendingSearch(search);
   if (pathname === AUDIT_EVENTS) return workReportScope(credential) === 'platform';
   if (pathname === ORGANIZATIONS) return true;
   return (

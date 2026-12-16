@@ -375,7 +375,10 @@ describe('nothing outside the boundary reads the stored copy', () => {
         path,
         scoped: true,
       });
-      if (relative(SRC, path) === 'app/platform/organizations/page.tsx') {
+      if (
+        relative(SRC, path) === 'app/platform/organizations/page.tsx' ||
+        relative(SRC, path) === 'app/platform/organizations/pending/page.tsx'
+      ) {
         expect(text).toContain('if (!canReadPlatformOrganizations(session)) notFound()');
         expect(text).toContain('organizationName="مدیریت سامانه"');
         continue;

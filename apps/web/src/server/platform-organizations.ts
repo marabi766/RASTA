@@ -7,11 +7,19 @@ import { contextHref } from '@/lib/page-context';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import type { PageParams } from './page-context';
+import {
+  PENDING_PAGE_SIZE,
+  pendingCursor,
+  pendingSearch,
+  REGISTRATION_REQUESTS,
+} from './pending-registration-query';
 import { globalRealmRoles } from './realm-roles';
 import type { WebSession } from './session';
 import { platformCredential } from './session-organization';
 
 export const PLATFORM_ORGANIZATIONS_PATH = '/platform/organizations';
+
+export const PENDING_MEMBERSHIPS_PATH = PLATFORM_ORGANIZATIONS_PATH + '/pending';
 
 export const ORGANIZATION_TYPE_LABELS = {
   DEHYARI: 'دهیاری',
@@ -154,4 +162,73 @@ export function fetchPlatformOrganization(
     '/v1/organizations/' + encodeURIComponent(organizationId),
     organizationSchema.refine(({ id }) => id === organizationId),
   );
+}
+
+const pendingParams = z.strictObject({ cursor: pendingCursor.optional() });
+// Match the organization directory's displayName contract before pairing it with an applicant.
+const organizationLabel = z.string().trim().min(2).max(200)
+  .regex(/^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Nd}\p{Mark}\s‌()«»'’\-.,/\u060c]+$/u);
+
+// Project the identity response at the boundary. It also contains private account fields.
+const pendingRequest = z.object({
+  id: z.string().regex(/^REG_[0-7][0-9A-HJKMNP-TV-Z]{25}$/),
+  status: z.literal('PENDING'),
+  fullName: z.string().trim().min(1).max(201)
+    .regex(/^(?![\s\S]*\p{Bidi_Control})[\p{Script=Arabic}\p{Script=Latin}\p{Mark}\s‌'’.-]+$/u),
+  requestedOrganizationId: organizationIdSchema,
+});
+const pendingPage = z.object({
+  items: z.array(pendingRequest).max(PENDING_PAGE_SIZE),
+  nextCursor: pendingCursor.nullable(),
+  hasMore: z.boolean(),
+}).refine(({ items, nextCursor, hasMore }) =>
+  hasMore
+    ? items.length === PENDING_PAGE_SIZE && nextCursor !== null
+    : nextCursor === null,
+);
+
+type PendingMembership = { fullName: string; organizationName: string };
+type PendingResult =
+  | { kind: 'FORBIDDEN' | 'UNAVAILABLE' }
+  | {
+      kind: 'OK';
+      items: PendingMembership[];
+      nextCursor: string | null;
+    };
+
+export async function fetchPendingMemberships(
+  session: WebSession,
+  params: PageParams,
+): Promise<PendingResult> {
+  if (!canReadPlatformOrganizations(session)) return { kind: 'FORBIDDEN' };
+  const query = pendingParams.safeParse(params);
+  if (!query.success) return { kind: 'UNAVAILABLE' };
+  const { cursor } = query.data;
+  const page = await read(session, REGISTRATION_REQUESTS + pendingSearch(cursor), pendingPage);
+  if (page.kind !== 'OK') return { kind: page.kind === 'FORBIDDEN' ? 'FORBIDDEN' : 'UNAVAILABLE' };
+
+  const { items, nextCursor } = page.data;
+  if (nextCursor === cursor || new Set(items.map(({ id }) => id)).size !== items.length) {
+    return { kind: 'UNAVAILABLE' };
+  }
+
+  const ids = new Set(items.map((item) => item.requestedOrganizationId));
+  const results = await Promise.all([...ids].map((id) => fetchPlatformOrganization(session, id)));
+  const labels = new Map<OrganizationId, string>();
+  for (const result of results) {
+    if (result.kind !== 'OK') {
+      return { kind: result.kind === 'FORBIDDEN' ? 'FORBIDDEN' : 'UNAVAILABLE' };
+    }
+    const label = organizationLabel.safeParse(result.data.name);
+    if (!label.success) return { kind: 'UNAVAILABLE' };
+    labels.set(result.data.id, label.data);
+  }
+
+  const rows: PendingMembership[] = [];
+  for (const { fullName, requestedOrganizationId } of items) {
+    const organizationName = labels.get(requestedOrganizationId);
+    if (!organizationName) return { kind: 'UNAVAILABLE' };
+    rows.push({ fullName, organizationName });
+  }
+  return { kind: 'OK', items: rows, nextCursor };
 }

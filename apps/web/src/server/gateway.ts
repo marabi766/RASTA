@@ -315,8 +315,8 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     throw new Error('a replay deadline needs an idempotency key and a positive safe integer');
   }
   const correlationId = call.correlationId ?? randomUUID();
-  const pathname = new URL(url).pathname;
-  if (!credentialAllowsRequest(call.credential, method, pathname)) {
+  const { pathname, search } = new URL(url);
+  if (!credentialAllowsRequest(call.credential, method, pathname, search)) {
     throw new GatewayRequestError(403, correlationId, {
       code: 'FORBIDDEN',
       message: 'Credential does not permit this operation',

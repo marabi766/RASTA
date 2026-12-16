@@ -13,6 +13,7 @@ import {
   fetchPlatformOrganizations,
   ORGANIZATION_STATUS_LABELS,
   ORGANIZATION_TYPE_LABELS,
+  PENDING_MEMBERSHIPS_PATH,
   PLATFORM_ORGANIZATIONS_PATH,
   platformOrganizationsHref,
   readPlatformOrganizationFilters,
@@ -228,6 +229,11 @@ export default async function PlatformOrganizationsPage({
     >
       <PageHeader
         title="مدیریت سازمان‌ها"
+        actions={
+          <ButtonLink href={PENDING_MEMBERSHIPS_PATH} tone="secondary">
+            درخواست‌های عضویت در انتظار بررسی
+          </ButtonLink>
+        }
         description="فهرست سازمان‌های ثبت‌شده و جایگاه هر سازمان در سلسله‌مراتب رستا."
         breadcrumb={
           <Link href="/platform" className="w-fit rounded text-sm text-accent-on-surface underline underline-offset-4">

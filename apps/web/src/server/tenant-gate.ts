@@ -22,7 +22,8 @@ export const NO_ORGANIZATION_PATH = '/account/no-organization';
  * session probe and the account pages. Exact paths, or a prefix followed by `/`.
  */
 const PLATFORM_PAGE_READS = new Set([
-  '/organizations', '/platform', '/platform/organizations', '/work-report', '/work-report/export',
+  '/organizations', '/platform', '/platform/organizations', '/platform/organizations/pending',
+  '/work-report', '/work-report/export',
   '/help', '/search',
 ]);
 
