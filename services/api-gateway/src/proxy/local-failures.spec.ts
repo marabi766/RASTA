@@ -15,6 +15,7 @@ import {
 } from '@nestjs/common';
 import { APP_FILTER, NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import { loadProvinceProfile } from '@rasta/config';
 import {
   AllExceptionsFilter,
   EXCEPTION_FILTER_LOGGER,
@@ -122,7 +123,6 @@ let proxy: ProxyService;
 @Module({
   controllers: [GatewayController],
   providers: [
-    { provide: PROVINCE_PROFILE, useValue: testProfile },
     { provide: ProxyService, useFactory: () => proxy },
     // The list is off, as in every build without the identity-topic reader (EXT-005 PR 2).
     { provide: RevocationGate, useValue: RevocationGate.off() },
@@ -261,9 +261,23 @@ function proxyFor(servicePort: number, options: Partial<ProxyOptions> = {}): Pro
   );
 }
 
-async function startGateway(servicePort = service.port): Promise<number> {
+async function startGateway(
+  servicePort = service.port,
+  modules = testProfile.modules,
+): Promise<number> {
   proxy = proxyFor(servicePort);
-  gatewayApp = await listening(GatewayModule);
+  gatewayApp = await listening({
+    module: GatewayModule,
+    providers: [
+      {
+        provide: PROVINCE_PROFILE,
+        useFactory: () =>
+          loadProvinceProfile({
+            RASTA_PROVINCE_PROFILE: JSON.stringify({ ...testProfile, modules }),
+          }),
+      },
+    ],
+  });
   return gatewayApp.port;
 }
 
@@ -303,6 +317,37 @@ async function otherTenantStillServed(port: number): Promise<void> {
   expect(received).toHaveLength(1);
   expect(received[0]!.headers['x-organization-id']).toBe('ORG_B');
 }
+
+describe('provincial module selection over HTTP', () => {
+  it.each([
+    ['procurement', 'GET', '/v1/products'],
+    ['procurement', 'GET', '/v1/offers'],
+    ['procurement', 'GET', '/v1/cart'],
+    ['procurement', 'POST', '/v1/orders'],
+    ['procurement', 'POST', '/v1/returns'],
+    ['parts', 'GET', '/v1/aggregations'],
+    ['parts', 'POST', '/v1/demand-requests'],
+    ['procurement', 'POST', '/v1/aggregations/A1/rfq'],
+    ['procurement', 'GET', '/v1/rfqs/R1/quotations/mine'],
+    ['procurement', 'POST', '/v1/rfqs/R1/quotations/mine/withdraw'],
+    ['procurement', 'GET', '/v1/purchase-orders'],
+  ] as const)('%s alone blocks %s %s before forwarding', async (enabled, method, path) => {
+    const port = await startGateway(service.port, [enabled]);
+    for (const caller of ['A', 'B']) {
+      const headers = { 'idempotency-key': randomBytes(16).toString('hex') };
+      expect(await send(port, { caller, method, path, headers })).toMatchObject({
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    expect(received).toHaveLength(0);
+
+    const allowed = enabled === 'parts' ? '/v1/products' : '/v1/aggregations';
+    expect(await send(port, { caller: 'B', path: allowed })).toMatchObject({ status: 200 });
+    expect(received).toHaveLength(1);
+    expect(received[0]!.headers['x-organization-id']).toBe('ORG_B');
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Family 1: compressed bodies
