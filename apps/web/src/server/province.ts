@@ -48,6 +48,9 @@ export function provinceApiEnabled(pathname: string): boolean {
     }
     case 'wallets':
     case 'transactions':
+    case 'payment-intents':
+    case 'commissions':
+    case 'ledger':
       return serviceEnabled('economic');
     default:
       return true;

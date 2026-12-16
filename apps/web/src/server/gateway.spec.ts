@@ -113,12 +113,19 @@ describe('provincial economic access', () => {
         const { callGateway, callGatewayWrite } = await import('./gateway');
         const { tenantCredential } = await import('./session-organization');
         const credential = tenantCredential({ accessToken: TOKEN, organizationId: ORG });
-        for (const [method, path, allowed, baseUrl = GATEWAY] of [
+        for (const [method, path, allowed, baseUrl = GATEWAY, body] of [
           ['GET', '/v1/wallets/me?currency=IRR', economic],
           ['GET', '/v1/wallets/provider', economic],
           ['POST', '/v1/wallets/W1/top-up', economic],
           ['GET', '/v1/transactions?limit=1', economic],
           ['POST', '/v1/transactions/T1/dispute', economic],
+          ['GET', '/v1/payment-intents?limit=1', economic],
+          ['GET', '/v1/payment-intents/P1/reconciliation', economic],
+          ['POST', '/v1/payment-intents/P1/refund', economic, GATEWAY, { reason: 'test refund' }],
+          ['GET', '/v1/commissions', economic],
+          ['GET', '/v1/commissions/rules', economic],
+          ['GET', '/v1/ledger/accounts', economic],
+          ['GET', 'v1/%4CEDGER/journals/J1', economic, GATEWAY + '/portal/'],
           ['GET', '/v1/settlements', economic],
           ['GET', '/v1/settlements/S1?next=/returns', economic],
           ['GET', '/v1/aggregations/../%57ALLETS//me', economic],
@@ -136,7 +143,7 @@ describe('provincial economic access', () => {
           const request =
             method === 'GET'
               ? callGateway(input)
-              : callGatewayWrite({ ...input, method, idempotencyKey });
+              : callGatewayWrite({ ...input, method, idempotencyKey, body });
           if (!allowed) {
             await expect(request).rejects.toMatchObject({
               status: 403,
@@ -147,7 +154,11 @@ describe('provincial economic access', () => {
           }
           await expect(request).rejects.toMatchObject({ status: 409 });
           expect(fetchImpl).toHaveBeenCalledTimes(1);
-          const headers = new Headers(fetchImpl.mock.calls[0]?.[1]?.headers);
+          const init = fetchImpl.mock.calls[0]?.[1];
+          expect(init?.method).toBe(method);
+          expect(init?.body).toBe(JSON.stringify(body));
+          const headers = new Headers(init?.headers);
+          expect(headers.get('authorization')).toBe('Bearer ' + TOKEN);
           expect(headers.get('x-organization-id')).toBe(ORG);
           expect(headers.get('idempotency-key')).toBe(method === 'GET' ? null : idempotencyKey);
         }
