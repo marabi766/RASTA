@@ -138,11 +138,15 @@ function protectedFields(html: string): FormData {
 }
 
 it('distinguishes a demand reader from a configured issuer and rechecks the grant before posting', async () => {
+  const adminForm = await closeForm();
   process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+  expect(await submitRfqClose(null, adminForm)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
   answer(rfq);
   const reader = await detail();
   expect(reader).toContain('product-marker');
   expect(reader).not.toContain('بستن استعلام');
+  expect(reader).not.toContain(BASELINE_FIELD);
 
   session.mockResolvedValue(member('ORG-A', 'OPERATOR'));
   const form = await closeForm();
@@ -151,9 +155,34 @@ it('distinguishes a demand reader from a configured issuer and rechecks the gran
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it.each(['CLOSED', 'EVALUATING'])(
-  'posts only the signed target and replays one buyer key for %s',
-  async (status) => {
+it('rejects a custom issuer’s invalid CSRF or changed pin even with the grant in both organizations', async () => {
+  process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+  const issuer = {
+    ...buyer,
+    accessToken: actingAccessToken('ORG-A', [], {
+      org_ids: ['ORG-A', 'ORG-B'],
+      org_roles: ['ORG-A:OPERATOR', 'ORG-B:OPERATOR'],
+    }),
+  };
+  session.mockResolvedValue(issuer);
+  const form = await closeForm();
+  form.set(CSRF_FIELD, 'invalid');
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  form.set(CSRF_FIELD, issuer.csrfToken);
+  session.mockResolvedValue({ ...issuer, organizationId: 'ORG-B' });
+  expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each([
+  { status: 'CLOSED', issuer: buyer, grant: undefined },
+  { status: 'EVALUATING', issuer: buyer, grant: undefined },
+  { status: 'CLOSED', issuer: member('ORG-A', 'OPERATOR'), grant: 'OPERATOR' },
+])(
+  'posts only the signed target and replays one buyer key for $status (grant $grant)',
+  async ({ status, issuer, grant }) => {
+    if (grant) process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = grant;
+    session.mockResolvedValue(issuer);
     const form = await closeForm();
     form.set('id', 'RFQ-2');
     form.set('organizationId', 'ORG-B');
@@ -164,7 +193,7 @@ it.each(['CLOSED', 'EVALUATING'])(
     for (let attempt = 0; attempt < 2; attempt++) {
       answer({ ...closed, status });
       await expect(submitRfqClose(null, form)).rejects.toThrow(
-        '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(buyer),
+        '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(issuer),
       );
     }
     expect(gateway).toHaveBeenCalledTimes(2);
@@ -173,8 +202,8 @@ it.each(['CLOSED', 'EVALUATING'])(
       expect(init?.method).toBe('POST');
       expect(init?.body).toBeUndefined();
       const headers = new Headers(init?.headers);
-      expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
-      expect(headers.get('x-organization-id')).toBe(buyer.organizationId);
+      expect(headers.get('authorization')).toBe('Bearer ' + issuer.accessToken);
+      expect(headers.get('x-organization-id')).toBe(issuer.organizationId);
       expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
       deadlines.add(headers.get('idempotency-replay-deadline'));
       const key = headers.get('idempotency-key');
