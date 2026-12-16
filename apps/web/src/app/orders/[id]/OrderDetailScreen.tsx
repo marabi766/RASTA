@@ -22,7 +22,7 @@ import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
 import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
 import type { Order, ReadResult } from '@/server/orders';
 
-import { formatOrderAmount } from '../OrdersScreen';
+import { OrderAmountNotice, formatOrderAmount } from '../OrdersScreen';
 import { OrderCommandForm } from './OrderCommandForm';
 import { OrderReturns, type OrderReturnsProps } from './OrderReturns';
 import { ownValue } from '@/lib/own-key';
@@ -355,6 +355,7 @@ export function OrderDetailScreen({
       </Section>
 
       <Section headingId="order-lines" title="اقلام و مبلغ">
+        <OrderAmountNotice mode={demoMode} />
         <Lines order={order} />
       </Section>
 

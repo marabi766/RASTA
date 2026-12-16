@@ -1,6 +1,7 @@
 import { render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
+import type { DemoMode } from '@/lib/demo-mode';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { EMPTY_ORDER_COMMAND_FORM } from '@/lib/order-fields';
 import {
@@ -79,9 +80,9 @@ const ORDER: Order = {
 
 const ok = (order: Order): ReadResult<Order> => ({ kind: 'OK', data: order });
 
-const detail = (order: Order, isBuyer = false) => (
+const detail = (order: Order, isBuyer = false, demoMode: DemoMode = 'SIMULATED') => (
   <OrderDetailScreen
-    demoMode="SIMULATED"
+    demoMode={demoMode}
     result={ok(order)}
     isBuyer={isBuyer}
     csrfToken={CSRF}
@@ -568,15 +569,21 @@ describe('the list', () => {
     );
   });
 
-  it('flags an order waiting on this viewer, without offering the action here', () => {
+  it.each([
+    ['SIMULATED', ['CONFIRM_RECEIPT'], true],
+    ['REAL', ['CONFIRM_RECEIPT'], false],
+    ['UNKNOWN', ['CANCEL'], false],
+    ['REAL', ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'], true],
+    ['UNKNOWN', ['RAISE_DISPUTE'], true],
+  ] as const)('flags only actionable orders in %s for %s', (demoMode, actions, actionable) => {
     render(
       <OrdersScreen
-        demoMode="REAL"
-        result={page([{ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] }])}
+        demoMode={demoMode}
+        result={page([{ ...ORDER, availableActions: [...actions] }])}
         query={{ context: TEST_CONTEXT, role: 'BUYER' }}
       />,
     );
-    expect(screen.getByText('اقدامی از سوی شما لازم است')).toBeInTheDocument();
+    expect(screen.queryAllByText('اقدامی از سوی شما لازم است')).toHaveLength(actionable ? 1 : 0);
     expect(screen.queryAllByRole('form')).toHaveLength(0);
   });
 
@@ -659,18 +666,11 @@ describe('accessibility', () => {
   });
 });
 
-describe('the order page while the provider is unknown (Q-14)', () => {
+describe('order payment disclosure and pilot commands (Q-14)', () => {
   const renderUnknown = (order: Order, isBuyer = false) =>
-    render(
-      <OrderDetailScreen
-        result={ok(order)}
-        isBuyer={isBuyer}
-        csrfToken={CSRF}
-        mintSubmissionId={mint}
-        demoMode="UNKNOWN"
-      />,
-    );
+    render(detail(order, isBuyer, 'UNKNOWN'));
   const WITHHELD = 'اقدام‌های مالی این سفارش اکنون در دسترس نیست';
+  const UNKNOWN = 'وضعیت درگاه پرداخت معلوم نیست';
 
   it('withholds what releases money but not the dispute that stops it', () => {
     renderUnknown(
@@ -683,7 +683,9 @@ describe('the order page while the provider is unknown (Q-14)', () => {
     );
     expect(screen.queryByRole('link', { name: /تأیید دریافت|لغو سفارش/ })).toBeNull();
     expect(screen.queryByText(/دریافت را تأیید کنید/)).toBeNull();
-    expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
+    const amounts = within(screen.getByRole('region', { name: 'اقلام و مبلغ' }));
+    expect(amounts.getByText(UNKNOWN)).toBeInTheDocument();
+    expect(amounts.getByText('فیلتر روغن')).toBeInTheDocument();
     expect(screen.queryByText('حالت نمایشی')).toBeNull();
     expect(screen.getByText(WITHHELD)).toBeInTheDocument();
     expect(formsOffered()).toEqual(['command-RAISE_DISPUTE']);
@@ -696,19 +698,27 @@ describe('the order page while the provider is unknown (Q-14)', () => {
     ['CONFIRMED', 'FULFILL'],
   ] as const)('offers the supplier of a %s order %s, and withholds nothing', (status, command) => {
     renderUnknown({ ...ORDER, status, availableActions: [command] });
-    expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
+    expect(screen.getByText(UNKNOWN)).toBeInTheDocument();
     expect(screen.queryByText(WITHHELD)).toBeNull();
     expect(formsOffered()).toEqual([`command-${command}`]);
   });
 
   it.each([
-    ['DISPUTED', 'RESOLVE_DISPUTE'],
-    ['AWAITING_RECEIPT_CONFIRMATION', 'CONFIRM_RECEIPT'],
-    ['CONFIRMED', 'CANCEL'],
-  ] as const)('withholds %s → %s, which settles or refunds', (status, command) => {
-    renderUnknown({ ...ORDER, status, availableActions: [command] });
+    ['UNKNOWN', 'DISPUTED', 'RESOLVE_DISPUTE'],
+    ['REAL', 'DISPUTED', 'RESOLVE_DISPUTE'],
+    ['UNKNOWN', 'AWAITING_RECEIPT_CONFIRMATION', 'CONFIRM_RECEIPT'],
+    ['UNKNOWN', 'CONFIRMED', 'CANCEL'],
+  ] as const)('in %s withholds %s → %s, which settles or refunds', (demoMode, status, command) => {
+    const order: Order = {
+      ...ORDER,
+      status,
+      openDisputeId: status === 'DISPUTED' ? 'DSP_01JC0000000000000000000000' : null,
+      availableActions: [command],
+    };
+    render(detail(order, false, demoMode));
     expect(screen.getByText(WITHHELD)).toBeInTheDocument();
     expect(formsOffered()).toEqual([]);
+    expect(minted).toBe(0);
   });
 
   it('only offers financial commands in simulation and keeps dispute reporting available', () => {
@@ -724,6 +734,7 @@ describe('the order page while the provider is unknown (Q-14)', () => {
           demoMode={demoMode}
         />,
       );
+      expect(screen.queryByText(UNKNOWN)).toBeNull();
       if (demoMode === 'SIMULATED') {
         expect(screen.queryByText(WITHHELD)).toBeNull();
         expect(formsOffered()).toEqual([
@@ -747,7 +758,7 @@ describe('the order page while the provider is unknown (Q-14)', () => {
     expect(formsOffered()).toEqual(['command-REVIEW']);
   });
 
-  it('keeps the list free of a payment alert', () => {
+  it('labels order totals even when no financial commands are available', () => {
     render(
       <OrdersScreen
         result={{ kind: 'OK', data: { items: [ORDER], nextCursor: null } }}
@@ -755,7 +766,20 @@ describe('the order page while the provider is unknown (Q-14)', () => {
         demoMode="UNKNOWN"
       />,
     );
-    expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
+    const orders = within(screen.getByRole('region', { name: 'سفارش‌هایی که ثبت کرده‌ایم' }));
+    expect(orders.getByText(UNKNOWN)).toBeInTheDocument();
+    expect(orders.getByText(/مبلغ کل/)).toBeInTheDocument();
+  });
+
+  it('omits the amount notice on an empty list', () => {
+    render(
+      <OrdersScreen
+        result={{ kind: 'OK', data: { items: [], nextCursor: null } }}
+        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+        demoMode="UNKNOWN"
+      />,
+    );
+    expect(screen.queryByText(UNKNOWN)).toBeNull();
   });
 });
 
