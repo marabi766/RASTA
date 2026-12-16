@@ -28,6 +28,10 @@ import {
   type AuthGuardOptions,
   kafkaConnection,
   StrictQueryParserInstaller,
+  WorkerBoundary,
+  WorkerDrain,
+  workerOperation,
+  type OutboxStopOptions,
 } from '@rasta/nest-common';
 import {
   claimedItemBudgetMs,
@@ -127,6 +131,91 @@ class ProvinceGuard implements CanActivate {
   }
 }
 
+/** Stop polling with the sweepers and join outstanding database work before disconnect. */
+@Injectable()
+export class ProcurementUpkeep {
+  private timer?: NodeJS.Timeout;
+  private readonly worker = new WorkerBoundary(() => undefined);
+  private readonly drain = new WorkerDrain(
+    this.worker,
+    { stop: async () => clearInterval(this.timer) },
+    () => undefined,
+  );
+
+  constructor(
+    private readonly store: PrismaOutboxStore,
+    private readonly idempotency: IdempotencyStore,
+    private readonly sweeps: WindowSweepRepository,
+    private readonly rfqs: RfqRepository,
+    private readonly selection: ProcurementSelection,
+  ) {}
+
+  start(): void {
+    if (this.timer || this.worker.abandoned) return;
+    const tick = (): void => {
+      if (!this.worker.abandoned) void this.worker.run(() => this.sample());
+    };
+    tick();
+    this.timer = setInterval(tick, UPKEEP_INTERVAL_MS);
+    this.timer.unref?.();
+  }
+
+  stop(options: OutboxStopOptions = {}): Promise<void> {
+    // Drop results immediately. Still wait for the in-flight query up to the shared deadline.
+    this.worker.abandon();
+    return this.drain.stop(options);
+  }
+
+  private async publish(
+    gauge: { set(labels: { service: string }, value: number): void },
+    read: () => Promise<number>,
+  ): Promise<void> {
+    const value = await workerOperation(read);
+    this.worker.assertActive();
+    gauge.set({ service: SERVICE_NAME }, value);
+  }
+
+  private async sample(): Promise<void> {
+    try {
+      await this.publish(outboxPendingTotal, () => this.store.pendingCount());
+      await this.publish(outboxLeasesActive, () => this.store.activeLeaseCount());
+      await this.publish(outboxPendingAgeSeconds, () => this.store.oldestPendingAgeSeconds());
+    } catch {
+      // A failed sample must not suppress the other backlogs or idempotency upkeep.
+    }
+    try {
+      if (this.selection.procurement) {
+        const backlog = await workerOperation(() => this.sweeps.backlog());
+        this.worker.assertActive();
+        windowSweepDue.set({ service: SERVICE_NAME }, backlog.due);
+        windowSweepOldestDueAgeSeconds.set({ service: SERVICE_NAME }, backlog.oldestDueAgeSeconds);
+        windowDemandsToFollow.set({ service: SERVICE_NAME }, backlog.demandsToFollow);
+        windowSweepMaxAttempts.set({ service: SERVICE_NAME }, backlog.maxAttempts);
+        windowMaxExtensionCount.set({ service: SERVICE_NAME }, backlog.maxExtensionCount);
+      }
+    } catch {
+      // Retry the window gauges on the next tick, independently of RFQ closing.
+    }
+    try {
+      if (this.selection.rfq) {
+        const rfqBacklog = await workerOperation(() => this.rfqs.closeBacklog());
+        this.worker.assertActive();
+        rfqCloseDue.set({ service: SERVICE_NAME }, rfqBacklog.due);
+        rfqCloseOldestDueAgeSeconds.set({ service: SERVICE_NAME }, rfqBacklog.oldestDueAgeSeconds);
+      }
+    } catch {
+      // Retry the RFQ gauges on the next tick.
+    }
+    try {
+      // Expired Idempotency-Key records, removed by age alone: unscoped by necessity, safe
+      // because they are already unusable.
+      await workerOperation(() => this.idempotency.purgeExpired());
+    } catch {
+      // Upkeep must never take the service down either.
+    }
+  }
+}
+
 /**
  * procurement-service wiring (COM-007 PRs 1 to 3 and 6, ADR-070).
  *
@@ -169,6 +258,7 @@ class ProvinceGuard implements CanActivate {
       },
     },
     ProcurementSelection,
+    ProcurementUpkeep,
 
     {
       provide: LOGGER,
@@ -329,7 +419,7 @@ class ProvinceGuard implements CanActivate {
         }),
     },
     {
-      // D-052: the relay, the purge and both sweepers stop together in the destroy phase, by
+      // D-052: the relay, purge, upkeep and both sweepers stop together in the destroy phase, by
       // one deadline inside SHUTDOWN_TIMEOUT_MS — so no sweep writes an outbox row after the relay
       // drained; the publisher closes last, by the same deadline (D-052 phase 4b).
       provide: OutboxShutdown,
@@ -338,6 +428,7 @@ class ProvinceGuard implements CanActivate {
         OutboxPurgeScheduler,
         AggregationWindowSweeper,
         RfqCloseSweeper,
+        ProcurementUpkeep,
         KafkaEventPublisher,
         PrismaService,
         ENV,
@@ -347,6 +438,7 @@ class ProvinceGuard implements CanActivate {
         purge: OutboxPurgeScheduler,
         sweeper: AggregationWindowSweeper,
         rfqSweeper: RfqCloseSweeper,
+        upkeep: ProcurementUpkeep,
         publisher: KafkaEventPublisher,
         prisma: PrismaService,
         env: ProcurementEnv,
@@ -354,7 +446,7 @@ class ProvinceGuard implements CanActivate {
         new OutboxShutdown({
           relay,
           purge,
-          workers: [sweeper, rfqSweeper],
+          workers: [sweeper, rfqSweeper, upkeep],
           publishers: [publisher],
           databases: [prisma],
           budgetMs: outboxShutdownBudgetMs(env),
@@ -387,19 +479,14 @@ class ProvinceGuard implements CanActivate {
   ],
 })
 export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdown {
-  private gaugeTimer?: NodeJS.Timeout;
-
   constructor(
     private readonly prisma: PrismaService,
     private readonly relay: OutboxRelay,
     private readonly purge: OutboxPurgeScheduler,
     private readonly outboxShutdown: OutboxShutdown,
-    private readonly store: PrismaOutboxStore,
-    private readonly idempotency: IdempotencyStore,
+    private readonly upkeep: ProcurementUpkeep,
     private readonly sweeper: AggregationWindowSweeper,
-    private readonly sweeps: WindowSweepRepository,
     private readonly rfqSweeper: RfqCloseSweeper,
-    private readonly rfqs: RfqRepository,
     private readonly selection: ProcurementSelection,
   ) {}
 
@@ -421,61 +508,11 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     this.relay.start();
     this.purge.start();
 
-    const sample = async () => {
-      try {
-        outboxPendingTotal.set({ service: SERVICE_NAME }, await this.store.pendingCount());
-        outboxLeasesActive.set({ service: SERVICE_NAME }, await this.store.activeLeaseCount());
-        outboxPendingAgeSeconds.set(
-          { service: SERVICE_NAME },
-          await this.store.oldestPendingAgeSeconds(),
-        );
-      } catch {
-        // A failed sample must not suppress the other backlogs or idempotency upkeep.
-      }
-      try {
-        if (this.selection.procurement) {
-          const backlog = await this.sweeps.backlog();
-          windowSweepDue.set({ service: SERVICE_NAME }, backlog.due);
-          windowSweepOldestDueAgeSeconds.set(
-            { service: SERVICE_NAME },
-            backlog.oldestDueAgeSeconds,
-          );
-          windowDemandsToFollow.set({ service: SERVICE_NAME }, backlog.demandsToFollow);
-          windowSweepMaxAttempts.set({ service: SERVICE_NAME }, backlog.maxAttempts);
-          windowMaxExtensionCount.set({ service: SERVICE_NAME }, backlog.maxExtensionCount);
-        }
-      } catch {
-        // Retry the window gauges on the next tick, independently of RFQ closing.
-      }
-      try {
-        if (this.selection.rfq) {
-          const rfqBacklog = await this.rfqs.closeBacklog();
-          rfqCloseDue.set({ service: SERVICE_NAME }, rfqBacklog.due);
-          rfqCloseOldestDueAgeSeconds.set(
-            { service: SERVICE_NAME },
-            rfqBacklog.oldestDueAgeSeconds,
-          );
-        }
-      } catch {
-        // Retry the RFQ gauges on the next tick.
-      }
-      try {
-        // Expired Idempotency-Key records, removed by age alone: unscoped by necessity, safe
-        // because they are already unusable.
-        await this.idempotency.purgeExpired();
-      } catch {
-        // Upkeep must never take the service down either.
-      }
-    };
-
-    void sample();
-    this.gaugeTimer = setInterval(() => void sample(), UPKEEP_INTERVAL_MS);
-    this.gaugeTimer.unref?.();
+    this.upkeep.start();
   }
 
   async onApplicationShutdown(): Promise<void> {
-    if (this.gaugeTimer) clearInterval(this.gaugeTimer);
-    // The relay, the purge and the sweepers already stopped in OutboxShutdown's onModuleDestroy,
+    // All workers already stopped in OutboxShutdown's onModuleDestroy,
     // by one deadline; this joins that stop and returns at once.
     await this.outboxShutdown.stop();
   }

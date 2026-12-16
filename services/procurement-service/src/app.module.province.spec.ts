@@ -108,13 +108,14 @@ async function boot(...modules: ProvinceModule[]) {
   const relay = { start: jest.fn(), stop: jest.fn() };
   const pendingCount = jest.fn(async () => 0);
   const purgeExpired = jest.fn();
+  const databaseStop = jest.fn();
   const mod = await Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(LOGGER)
     .useValue({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() })
     .overrideProvider(PrismaService)
     .useValue({
       assertRuntimeRole: jest.fn(),
-      stop: jest.fn(),
+      stop: databaseStop,
       transaction: (work: (tx: object) => Promise<unknown>) => work({}),
     })
     .overrideProvider(KafkaEventPublisher)
@@ -177,6 +178,7 @@ async function boot(...modules: ProvinceModule[]) {
     rfqStart,
     pendingCount,
     purgeExpired,
+    databaseStop,
   };
 }
 
@@ -259,6 +261,48 @@ it.each([
   );
   expect(repository.release).toHaveBeenCalledWith({}, expect.objectContaining({ id: 'R1' }), 'F1');
 });
+
+it.each(['resolved', 'rejected'])(
+  'drains upkeep before disconnect and ignores a late %s window sample',
+  async (outcome) => {
+    jest.useFakeTimers({ now });
+    const active = await boot(...mixed);
+    running = active.app;
+    await jest.advanceTimersByTimeAsync(0);
+    const windowsDue = jest.spyOn(windowSweepDue, 'set');
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    active.backlog.mockImplementationOnce(async () => {
+      await blocked;
+      if (outcome === 'rejected') throw new Error('windows unavailable');
+      return {
+        due: 1,
+        oldestDueAgeSeconds: 1,
+        demandsToFollow: 0,
+        maxAttempts: 0,
+        maxExtensionCount: 0,
+      };
+    });
+    await jest.advanceTimersByTimeAsync(upkeepIntervalMs);
+    expect(active.backlog).toHaveBeenCalledTimes(2);
+    const closing = active.app.close();
+    await jest.advanceTimersByTimeAsync(0);
+    const earlyDisconnects = active.databaseStop.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(active.env.SHUTDOWN_TIMEOUT_MS);
+    await closing;
+    running = undefined;
+    expect(active.databaseStop).toHaveBeenCalledTimes(1);
+    release();
+    await jest.advanceTimersByTimeAsync(upkeepIntervalMs);
+    expect(active.repository.closeBacklog).toHaveBeenCalledTimes(1);
+    expect(active.purgeExpired).toHaveBeenCalledTimes(1);
+    expect(windowsDue).not.toHaveBeenCalled();
+    expect(active.pendingCount).toHaveBeenCalledTimes(2);
+    expect(earlyDisconnects).toBe(0);
+  },
+);
 
 it('recovers overdue windows and RFQs on restart and samples each backlog independently', async () => {
   jest.useFakeTimers({ now });
