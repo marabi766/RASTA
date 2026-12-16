@@ -201,18 +201,46 @@ describe('reading one transaction', () => {
     expect(result).toMatchObject({ kind: 'OK', data: { heldProven } });
   });
 
-  it.each([
-    ['0', MAX_MINOR],
-    ['1', '9223372036854775806'],
-    [MAX_MINOR, '0'],
-  ])(
-    'preserves exact SETTLED amounts at BIGINT max with commission %s',
-    async (commissionAmountMinor, netAmountMinor) => {
-      const amounts = { grossAmountMinor: MAX_MINOR, commissionAmountMinor, netAmountMinor };
-      expect(await read({ ...WIRE, status: 'SETTLED', ...amounts })).toMatchObject({
-        kind: 'OK',
-        data: amounts,
-      });
+  describe.each(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED'])(
+    '%s retains the original settlement',
+    (status) => {
+      const settledAt = '2026-10-01T09:00:00.000Z';
+      const settled = { ...WIRE, status, settledAt };
+
+      it.each([
+        ['0', MAX_MINOR],
+        ['1', '9223372036854775806'],
+        [MAX_MINOR, '0'],
+      ])(
+        'preserves exact amounts at BIGINT max with commission %s',
+        async (commissionAmountMinor, netAmountMinor) => {
+          const amounts = { grossAmountMinor: MAX_MINOR, commissionAmountMinor, netAmountMinor };
+          expect(await read({ ...settled, ...amounts })).toMatchObject({
+            kind: 'OK',
+            data: { status, settledAt, ...amounts },
+          });
+        },
+      );
+
+      it.each([null, '2026-10-01T09:00:00', '2026-02-30T09:00:00Z'])(
+        'rejects invalid settledAt %s even with balanced amounts',
+        async (value) => {
+          expect(await read({ ...settled, settledAt: value })).toEqual({
+            kind: 'MALFORMED',
+            correlationId: expect.any(String),
+          });
+        },
+      );
+
+      it.each(['9223372036854775805', MAX_MINOR, '1e3'])(
+        'rejects inconsistent or malformed net %s with a valid instant',
+        async (netAmountMinor) => {
+          expect(await read({ ...settled, commissionAmountMinor: '1', netAmountMinor })).toEqual({
+            kind: 'MALFORMED',
+            correlationId: expect.any(String),
+          });
+        },
+      );
     },
   );
 
@@ -251,20 +279,6 @@ describe('reading one transaction', () => {
       }),
     ).toMatchObject({ kind: 'MALFORMED' });
   });
-
-  it.each(['9223372036854775805', MAX_MINOR, '1e3'])(
-    'rejects inconsistent or malformed SETTLED net %s',
-    async (netAmountMinor) => {
-      expect(
-        await read({
-          ...WIRE,
-          status: 'SETTLED',
-          commissionAmountMinor: '1',
-          netAmountMinor,
-        }),
-      ).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
-    },
-  );
 
   it('drops what nothing renders — the creator, the legs and the commission', async () => {
     const result = await read(WIRE);

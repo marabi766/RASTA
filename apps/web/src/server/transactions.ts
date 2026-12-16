@@ -121,14 +121,16 @@ const transactionFields = transactionIdentity.extend({
   settlement: z.object({ id: z.string().min(1), settledAt: utcInstant }).nullable(),
 });
 
-// Mirror economic-service's ck_transaction_amounts. Net is final only at settlement.
+// Reversals retain the original settlement instant and amounts (ck_transaction_reversed_settled).
+const SETTLED_STATUSES = new Set(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED']);
+
 const transactionSchema = transactionFields.refine(
-  ({ grossAmountMinor, commissionAmountMinor, netAmountMinor, status }) => {
+  ({ grossAmountMinor, commissionAmountMinor, netAmountMinor, status, settledAt }) => {
     const gross = BigInt(grossAmountMinor);
     const commission = BigInt(commissionAmountMinor);
-    return (
-      commission <= gross && (status !== 'SETTLED' || BigInt(netAmountMinor) === gross - commission)
-    );
+    if (commission > gross) return false;
+    if (!SETTLED_STATUSES.has(status)) return true;
+    return settledAt !== null && BigInt(netAmountMinor) === gross - commission;
   },
   { when: ({ issues }) => issues.length === 0 },
 );
