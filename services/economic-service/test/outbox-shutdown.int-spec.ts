@@ -17,7 +17,7 @@ import {
 } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { AppModule } from '../src/app.module';
-import { ENV, SOURCE_FACTS } from '../src/tokens';
+import { SOURCE_FACTS } from '../src/tokens';
 import { loadEconomicEnv, SERVICE_NAME, type EconomicEnv } from '../src/config/env';
 import { TEST_PROVINCE } from './province';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
@@ -290,9 +290,7 @@ async function boot(options: {
     statement: () => Promise.reject(new Error('no statement is asked in this suite')),
   };
 
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
-    .overrideProvider(ENV)
-    .useValue(env)
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule.forRoot(env)] })
     .overrideProvider(PrismaOutboxStore)
     .useValue(store)
     .overrideProvider(KafkaEventPublisher)

@@ -1,5 +1,6 @@
 import {
   Module,
+  type DynamicModule,
   type MiddlewareConsumer,
   type NestModule,
   type OnApplicationShutdown,
@@ -80,13 +81,7 @@ import { HealthController, MetricsController } from './health/health.controller'
 import { ENV, LOGGER, PAYMENT_PROVIDER, SOURCE_FACTS } from './tokens';
 import { SourceFactsClient, type SourceFacts } from './provenance/source-facts.client';
 import { OrganizationHierarchy } from './organization/organization-hierarchy';
-import {
-  ECONOMIC_DLQ_TOPIC,
-  loadEconomicEnv,
-  moduleSelected,
-  SERVICE_NAME,
-  type EconomicEnv,
-} from './config/env';
+import { ECONOMIC_DLQ_TOPIC, moduleSelected, SERVICE_NAME, type EconomicEnv } from './config/env';
 
 // Distinct groups isolate approval and reward offsets (docs/07 § 7.10).
 // Nest starts each non-null provider on init. Never construct a consumer
@@ -133,8 +128,6 @@ export function economicLogger(
   providers: [
     // Over 1000 query segments is a 400, never a silent truncation (FU-072).
     StrictQueryParserInstaller,
-
-    { provide: ENV, useFactory: () => loadEconomicEnv() },
 
     {
       provide: LOGGER,
@@ -489,6 +482,11 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     private readonly ledger: LedgerService,
     private readonly sampler: EconomicGaugeSampler,
   ) {}
+
+  /** Keep guards and workers on the deployment snapshot checked before Nest starts. */
+  static forRoot(env: EconomicEnv): DynamicModule {
+    return { module: AppModule, providers: [{ provide: ENV, useValue: env }] };
+  }
 
   configure(consumer: MiddlewareConsumer): void {
     // Middleware rather than an interceptor: it must wrap the guards too, so

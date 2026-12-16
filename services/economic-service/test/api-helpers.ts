@@ -157,13 +157,7 @@ const decodeClaims = (token: string): TestClaims => {
   return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as TestClaims;
 };
 
-/**
- * The environment the booted application sees.
- *
- * Set on `process.env` rather than injected, because `AppModule` calls
- * `loadEconomicEnv()` in a factory — which is exactly the code path a
- * deployment uses, and worth exercising rather than bypassing.
- */
+/** Prepare the shared inputs for bootstrap and the test token verifier. */
 function applyEnvironment(): void {
   process.env.RASTA_PROVINCE_PROFILE = TEST_PROVINCE;
   process.env.DATABASE_URL = databaseUrl();
@@ -307,13 +301,8 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHarnes
 
   const publisher = new InMemoryEventPublisher();
 
-  let builder = Test.createTestingModule({ imports: [AppModule] });
-  if (options.environment) {
-    const environment = { ...process.env, ...options.environment };
-    builder = builder
-      .overrideProvider(ENV)
-      .useFactory({ factory: () => loadEconomicEnv(environment) });
-  }
+  const environment = loadEconomicEnv({ ...process.env, ...options.environment });
+  let builder = Test.createTestingModule({ imports: [AppModule.forRoot(environment)] });
   if (options.paymentProvider) {
     builder = builder.overrideProvider(PAYMENT_PROVIDER).useValue(options.paymentProvider);
   }

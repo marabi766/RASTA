@@ -9,9 +9,15 @@ import {
   EventConsumer,
   type OutboxStopOptions,
 } from '@rasta/nest-common';
-import { ECONOMIC_TEST_SOURCE, PURCHASING_PROVINCE, TEST_PROVINCE } from '../test/province';
+import {
+  ECONOMIC_TEST_SOURCE,
+  provinceJson,
+  PURCHASING_PROVINCE,
+  TEST_PROVINCE,
+} from '../test/province';
 import { AppModule } from './app.module';
-import { loadEconomicEnv } from './config/env';
+import { loadEconomicEnv, type EconomicEnv } from './config/env';
+import { LedgerService } from './ledger/ledger.service';
 import { EconomicGaugeSampler } from './observability/gauge-sampler';
 import { RewardTriggerConsumer } from './consumers/reward-trigger.consumer';
 import { SettlementAuthorityConsumer } from './consumers/settlement-authority.consumer';
@@ -103,6 +109,10 @@ describe('province worker lifecycle', () => {
   const reward = { groupId: 'economic-service.reward-trigger', topics: ['rasta.fleet.v1'] };
 
   it.each([
+    { profile: provinceJson('parts'), owners: {}, groups: [] },
+    { profile: provinceJson('procurement'), owners: {}, groups: [] },
+    { profile: provinceJson('procurement', 'rfq'), owners: {}, groups: [] },
+    { profile: provinceJson('rewards'), owners: {}, groups: [] },
     { profile: PURCHASING_PROVINCE, owners: {}, groups: [] },
     { profile: TEST_PROVINCE, owners: {}, groups: [] },
     { profile: PURCHASING_PROVINCE, owners: { ...maintenance, ...fleet }, groups: [approval] },
@@ -148,20 +158,31 @@ describe('province worker lifecycle', () => {
         EconomicGaugeSampler,
         KafkaEventPublisher,
         PrismaService,
-      ].map((provide) => ({ provide, useValue: { stop: jest.fn().mockResolvedValue(undefined) } }));
+      ].map((provide) => ({
+        provide,
+        useValue: {
+          stop: jest.fn().mockResolvedValue(undefined),
+          start: jest.fn(),
+          assertRuntimeRole: jest.fn().mockResolvedValue(undefined),
+        },
+      }));
       const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
       const stop = jest.spyOn(EventConsumer.prototype, 'stop').mockResolvedValue(undefined);
-      const module = await Test.createTestingModule({
-        providers: [
-          ...factories,
-          ...peers,
-          { provide: ENV, useValue: env },
-          { provide: LOGGER, useValue: {} },
-          { provide: RewardService, useValue: {} },
-          { provide: TransactionService, useValue: {} },
-        ],
-      }).compile();
+      const builder = Test.createTestingModule({ imports: [AppModule.forRoot(env)] })
+        .overrideProvider(LOGGER)
+        .useValue({})
+        .overrideProvider(LedgerService)
+        .useValue({ ensurePlatformAccounts: jest.fn().mockResolvedValue(undefined) })
+        .overrideProvider(RewardService)
+        .useValue({})
+        .overrideProvider(TransactionService)
+        .useValue({});
+      for (const peer of peers) builder.overrideProvider(peer.provide).useValue(peer.useValue);
+      const module = await builder.compile();
       try {
+        expect(module.get<EconomicEnv>(ENV).RASTA_PROVINCE_PROFILE).toBe(
+          env.RASTA_PROVINCE_PROFILE,
+        );
         await module.init();
         expect(start).toHaveBeenCalledTimes(groups.length);
         for (const group of groups) {
