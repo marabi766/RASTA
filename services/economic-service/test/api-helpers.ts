@@ -6,6 +6,7 @@ import {
   OutboxRelay,
   installNestLogger,
   type AuthGuardOptions,
+  type TokenVerifier,
 } from '@rasta/nest-common';
 import { mintTestInternalToken } from '@rasta/testing';
 import { InMemoryEventPublisher } from '../src/outbox/kafka.publisher';
@@ -157,34 +158,57 @@ const decodeClaims = (token: string): TestClaims => {
   return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as TestClaims;
 };
 
-/** Prepare the shared inputs for bootstrap and the test token verifier. */
-function applyEnvironment(): void {
-  process.env.RASTA_PROVINCE_PROFILE = TEST_PROVINCE;
-  process.env.DATABASE_URL = databaseUrl();
-  process.env.SERVICE_NAME ??= 'economic-service';
-  process.env.PORT ??= '3112';
-  process.env.OIDC_ISSUER_URL ??= 'http://apitest.invalid/realms/rasta';
-  process.env.OIDC_JWKS_URI ??= 'http://apitest.invalid/realms/rasta/certs';
-  process.env.OIDC_AUDIENCE ??= 'rasta-api';
-  process.env.INTERNAL_TOKEN_SECRET = INTERNAL_SECRET;
-  process.env.KAFKA_BROKERS ??= 'localhost:9092';
+/** The guard only calls verifyUserToken. Keep the fixture bound to its own app. */
+export function apiTokenVerifier(environment: EconomicEnv): Pick<TokenVerifier, 'verifyUserToken'> {
+  return {
+    verifyUserToken: async (token: string) => {
+      const claims = decodeClaims(token);
+      return {
+        sub: claims.sub,
+        rastaUserId: claims.rastaUserId,
+        // As the real verifier: the one configured issuer, unless a suite
+        // models a token from before an issuer change (#188).
+        issuer: claims.iss ?? environment.OIDC_ISSUER_URL,
+        organizationId: claims.organizationId,
+        ...projectedClaims(claims),
+        roles: claims.roles,
+        username: claims.username,
+        expiresAt: Date.now() + 60_000,
+      };
+    },
+  };
+}
+
+/** One validated configuration per API app, including its test verifier. */
+export function apiEnvironment(overrides: NodeJS.ProcessEnv = {}): EconomicEnv {
+  const source = { ...process.env };
+  source.RASTA_PROVINCE_PROFILE = TEST_PROVINCE;
+  source.DATABASE_URL = databaseUrl();
+  source.SERVICE_NAME ??= SERVICE_NAME;
+  source.PORT ??= '3112';
+  source.OIDC_ISSUER_URL ??= 'http://apitest.invalid/realms/rasta';
+  source.OIDC_JWKS_URI ??= 'http://apitest.invalid/realms/rasta/certs';
+  source.OIDC_AUDIENCE ??= 'rasta-api';
+  source.INTERNAL_TOKEN_SECRET = INTERNAL_SECRET;
+  source.KAFKA_BROKERS ??= 'localhost:9092';
   // Nothing built here reaches the broker (the relay and consumers are
   // inert), so the app may be built without this service's broker
   // credential: the explicit opt-out, honoured only under NODE_ENV test
   // (RUN-006). A suite that does reach the broker authenticates.
-  process.env.KAFKA_ALLOW_PLAINTEXT ??= 'true';
+  source.KAFKA_ALLOW_PLAINTEXT ??= 'true';
   // The consumers are replaced below, so nothing dials these (ADR-061 § 4).
-  process.env.MAINTENANCE_SERVICE_URL ??= 'http://127.0.0.1:9';
-  process.env.FLEET_SERVICE_URL ??= 'http://127.0.0.1:9';
-  process.env.CONTRACT_SERVICE_URL ??= 'http://127.0.0.1:9';
+  source.MAINTENANCE_SERVICE_URL ??= 'http://127.0.0.1:9';
+  source.FLEET_SERVICE_URL ??= 'http://127.0.0.1:9';
+  source.CONTRACT_SERVICE_URL ??= 'http://127.0.0.1:9';
   // Nothing listens here: a suite that does not stand organization-service up
   // and still asks it (a union administrator acting for another organization,
   // docs/24 Q-136) gets the fail-closed 503, never a stray answer.
-  process.env.ORGANIZATION_SERVICE_URL ??= 'http://127.0.0.1:9';
-  process.env.ECONOMIC_PLATFORM_ORGANIZATION_ID = PLATFORM_ORGANIZATION_ID;
+  source.ORGANIZATION_SERVICE_URL ??= 'http://127.0.0.1:9';
+  source.ECONOMIC_PLATFORM_ORGANIZATION_ID = PLATFORM_ORGANIZATION_ID;
   // The reconciliation is a timer that reports and never repairs; it has its
   // own suite and only adds noise here.
-  process.env.ECONOMIC_BALANCE_AUDIT_ENABLED = 'false';
+  source.ECONOMIC_BALANCE_AUDIT_ENABLED = 'false';
+  return loadEconomicEnv({ ...source, ...overrides });
 }
 
 /** Stopped as an `OutboxShutdown` worker, like the consumers it stands in for. */
@@ -297,11 +321,9 @@ export interface StartApiOptions {
 }
 
 export async function startApi(options: StartApiOptions = {}): Promise<ApiHarness> {
-  applyEnvironment();
-
+  const environment = apiEnvironment(options.environment);
   const publisher = new InMemoryEventPublisher();
 
-  const environment = loadEconomicEnv({ ...process.env, ...options.environment });
   let builder = Test.createTestingModule({ imports: [AppModule.forRoot(environment)] });
   if (options.paymentProvider) {
     builder = builder.overrideProvider(PAYMENT_PROVIDER).useValue(options.paymentProvider);
@@ -335,27 +357,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHarnes
         // (ADR-020) can be exercised for what it actually is rather than
         // simulated.
         internalTokens: new InternalTokenService(INTERNAL_SECRET, 'rasta-internal', 300),
-        tokenVerifier: {
-          verifyUserToken: async (token: string) => {
-            const claims = decodeClaims(token);
-            return {
-              sub: claims.sub,
-              rastaUserId: claims.rastaUserId,
-              // As the real verifier: the one configured issuer, unless a suite
-              // models a token from before an issuer change (#188).
-              issuer: claims.iss ?? process.env.OIDC_ISSUER_URL,
-              organizationId: claims.organizationId,
-              ...projectedClaims(claims),
-              roles: claims.roles,
-              username: claims.username,
-              expiresAt: Date.now() + 60_000,
-            };
-          },
-          // JUSTIFIED-ANY: the guard depends on the concrete TokenVerifier
-          // class, and this stub implements only the one method it calls. The
-          // real class is exercised by auth.guard.spec.ts and by tests/e2e.
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        } as any,
+        tokenVerifier: apiTokenVerifier(environment) as TokenVerifier,
       }),
     })
     .compile();

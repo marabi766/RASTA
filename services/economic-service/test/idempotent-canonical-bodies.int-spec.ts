@@ -1,6 +1,8 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
+import type { EconomicEnv } from '../src/config/env';
+import { ENV } from '../src/tokens';
 import { MockPaymentProvider } from '../src/payment/mock.provider';
 import type { RefundRequest, RefundResult } from '../src/payment/provider';
 import { PrismaClient } from '../src/generated/prisma';
@@ -553,7 +555,7 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
     return {
       by: {
         userId: claims.rastaUserId,
-        issuer: process.env.OIDC_ISSUER_URL,
+        issuer: harness.app.get<EconomicEnv>(ENV).OIDC_ISSUER_URL,
         subject: claims.sub,
       },
       body,
