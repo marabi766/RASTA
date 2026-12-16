@@ -9,7 +9,7 @@ import { expectNotDisclosed } from '@rasta/testing';
 import { EventPublisher } from '../src/events/publisher';
 import { LOGGER } from '../src/tokens';
 import { QUOTATION_SEALING } from '../src/quotation/sealing';
-import { QuotationRepository } from '../src/quotation/quotation.repository';
+import { QuotationRepository, QuotationWindowClosed } from '../src/quotation/quotation.repository';
 import { QUOTATION_BODY_MAX_BYTES } from '../src/quotation/dto';
 import { JSON_BODY_LIMIT_BYTES } from '../src/shared/body-parser';
 import { actor, internalToken, key } from './api-helpers';
@@ -305,6 +305,37 @@ describe('sealed quotations', () => {
   });
 
   describe('the deadline: half-open, on the database clock, after the lock', () => {
+    it('rejects pre-issuance and regressing writes without changing the receipt chain', async () => {
+      const { buyer, rfq, invitees } = await issued();
+      const supplier = invitees[0]!;
+      const a = supplierAs(supplier);
+      const offset = (ms: number): Date => new Date(AFTER_READY.getTime() + ms);
+      h.clock.set(offset(-1));
+      expect(codeOf(await a.put(rfq.id, { content: content() }))).toBe('QUOTATION_WINDOW_CLOSED');
+      expect(await rows(rfq.id)).toEqual([]);
+      expect(await links(rfq.id)).toEqual([]);
+      expect(await h.events(buyer, 'QUOTATION_SUBMITTED')).toEqual([]);
+
+      h.clock.set(AFTER_READY);
+      expect((await a.put(rfq.id, { content: content() })).status).toBe(200);
+      h.clock.set(offset(2));
+      expect((await a.put(rfq.id, { expectedRevision: 1, content: content() })).status).toBe(200);
+
+      // Exercise the SQL check independently of the service's clock check.
+      const repository = h.api.get(QuotationRepository);
+      await expect(
+        h.api.prisma.transaction(async (tx) => {
+          const locked = await repository.lockInvitedRfq(tx, supplier, rfq.id);
+          expect(locked?.issuedAt).toEqual(AFTER_READY);
+          const own = await repository.lockOwnQuotation(tx, locked!, supplier);
+          return repository.withdraw(tx, own!, { actor: own!.submittedBy, at: offset(1) });
+        }),
+      ).rejects.toBeInstanceOf(QuotationWindowClosed);
+      expect(await rows(rfq.id)).toMatchObject([{ status: 'SUBMITTED', revision: 2 }]);
+      expect(await links(rfq.id)).toHaveLength(2);
+      expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toEqual([]);
+    });
+
     it('takes a quotation one millisecond before quotationClosingAt and refuses it at that instant and after', async () => {
       const { rfq, deadline, invitees } = await issued();
       const a = supplierAs(invitees[0]!);

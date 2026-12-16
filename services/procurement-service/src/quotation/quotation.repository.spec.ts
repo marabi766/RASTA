@@ -112,10 +112,15 @@ describe('QuotationRepository.receiptOf', () => {
       id: revised.rfqId,
       organizationId: revised.organizationId,
       status: 'PUBLISHED',
+      issuedAt: submittedAt,
       quotationClosingAt: new Date('2031-01-10T08:00:00.000Z'),
     };
     const tx = {
-      $queryRaw: jest.fn().mockResolvedValueOnce([rfq]).mockResolvedValueOnce([]),
+      $queryRaw: jest
+        .fn()
+        .mockResolvedValueOnce([rfq])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: rfq.id }]),
       quotation: {
         findFirst: jest.fn().mockResolvedValueOnce(revised).mockResolvedValueOnce(withdrawn),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),

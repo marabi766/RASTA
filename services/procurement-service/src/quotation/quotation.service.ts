@@ -15,7 +15,6 @@ import { QUOTATION_RECEIPT_CHAIN_LIMIT, SERVICE_NAME, type ProcurementEnv } from
 import { rfqCommandsTotal } from '../observability/metrics';
 import type { RfqKeyProvider } from '../rfq/key-provider';
 import { RfqRepository, type RfqRecord } from '../rfq/rfq.repository';
-import { deadlinePassed } from '../rfq/rfq.state-machine';
 import {
   assertFreshStanding,
   inviteeVerdictOf,
@@ -31,6 +30,7 @@ import {
 } from './dto';
 import {
   QuotationRepository,
+  QuotationWindowClosed,
   type LockedRfqForQuotation,
   type ReceiptSnapshot,
 } from './quotation.repository';
@@ -219,9 +219,8 @@ export class QuotationService {
     const eligibleAsOf = await this.assertEligible(rfqId, supplier.organizationId);
     const revising = dto.expectedRevision !== undefined;
 
-    const view = await this.inWindow(rfqId, supplier, fence, async (tx, rfq, at) => {
-      const own = await this.repository.lockOwnQuotation(tx, rfq, supplier.organizationId);
-      assertFreshStanding(eligibleAsOf, await this.clock.now(tx), this.env);
+    const view = await this.inWindow(rfqId, supplier, fence, async (tx, rfq, at, own) => {
+      assertFreshStanding(eligibleAsOf, at, this.env);
       let quotationId: string;
       let revision: number;
       if (dto.expectedRevision === undefined) {
@@ -229,7 +228,7 @@ export class QuotationService {
         quotationId = newId(ID_PREFIX.quotation);
         revision = 1;
       } else {
-        const current = this.assertCurrent(own, rfqId, dto.expectedRevision);
+        const current = this.assertCurrent(own, rfq, dto.expectedRevision, at);
         quotationId = current.id;
         revision = current.revision + 1;
         if (revision > this.env.PROCUREMENT_QUOTATION_MAX_REVISIONS) {
@@ -304,9 +303,8 @@ export class QuotationService {
     const actor = currentActor({ requirePlatformUserId: true }).userId;
     await this.findInvited(supplier, rfqId);
 
-    const view = await this.inWindow(rfqId, supplier, fence, async (tx, rfq, at) => {
-      const own = await this.repository.lockOwnQuotation(tx, rfq, supplier.organizationId);
-      const current = this.assertCurrent(own, rfqId, dto.expectedRevision);
+    const view = await this.inWindow(rfqId, supplier, fence, async (tx, rfq, at, own) => {
+      const current = this.assertCurrent(own, rfq, dto.expectedRevision, at);
       if ((await this.repository.withdraw(tx, current, { actor, at })) !== 1) {
         throw RastaError.optimisticLockFailed('Quotation', current.id);
       }
@@ -400,7 +398,7 @@ export class QuotationService {
 
   /**
    * One transaction: the claim held, the RFQ share-locked through the invitation, the clock read
-   * after the lock and the half-open deadline judged on it, then `work`. A write the database
+   * after both RFQ and quotation locks and the half-open deadline judged on it, then `work`. A write the database
    * refuses on its own clock after that is the same 422; a second quotation that raced past
    * `lockOwnQuotation` is the 409 the first one's existence is.
    */
@@ -412,6 +410,7 @@ export class QuotationService {
       tx: ExtendedPrismaClient,
       rfq: LockedRfqForQuotation,
       at: Date,
+      own: Quotation | null,
     ) => Promise<QuotationReceiptView>,
   ): Promise<QuotationReceiptView> {
     try {
@@ -419,14 +418,16 @@ export class QuotationService {
         await fence.hold(tx);
         const rfq = await this.repository.lockInvitedRfq(tx, supplier.organizationId, rfqId);
         if (!rfq) throw RastaError.notFound('Rfq', rfqId);
+        if (rfq.status !== 'PUBLISHED') throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
+        const own = await this.repository.lockOwnQuotation(tx, rfq, supplier.organizationId);
         const at = await this.clock.now(tx);
-        if (rfq.status !== 'PUBLISHED' || deadlinePassed(rfq.quotationClosingAt, at)) {
+        if (!(rfq.issuedAt <= at && at < rfq.quotationClosingAt)) {
           throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
         }
-        return fence.complete(tx, await work(tx, rfq, at));
+        return fence.complete(tx, await work(tx, rfq, at, own));
       });
     } catch (error) {
-      if (isGuardRefusal(error, 'ck_quotation_window')) {
+      if (error instanceof QuotationWindowClosed || isGuardRefusal(error, 'ck_quotation_window')) {
         throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
       }
       if (isUniqueViolationOf(error, UX_QUOTATION_RFQ_SUPPLIER)) {
@@ -437,11 +438,28 @@ export class QuotationService {
   }
 
   /** The caller's own quotation as `expectedRevision` names it: none 404, moved 409, not SUBMITTED 422. */
-  private assertCurrent(own: Quotation | null, rfqId: string, expectedRevision: number): Quotation {
+  private assertCurrent(
+    own: Quotation | null,
+    rfq: LockedRfqForQuotation,
+    expectedRevision: number,
+    at: Date,
+  ): Quotation {
+    const rfqId = rfq.id;
     if (!own) throw RastaError.notFound('Quotation', rfqId);
     if (own.revision !== expectedRevision)
       throw RastaError.optimisticLockFailed('Quotation', own.id);
     if (own.status !== 'SUBMITTED') throw refused(rfqId, 'QUOTATION_NOT_SUBMITTED');
+    if (
+      !(
+        rfq.issuedAt <= own.submittedAt &&
+        own.submittedAt <= own.receivedAt &&
+        own.receivedAt <= at
+      ) ||
+      own.updatedAt.getTime() !== own.receivedAt.getTime() ||
+      (own.revision === 1 && own.submittedAt.getTime() !== own.receivedAt.getTime())
+    ) {
+      throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
+    }
     return own;
   }
 

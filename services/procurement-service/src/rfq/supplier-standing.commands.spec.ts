@@ -56,6 +56,7 @@ function fixture(command: Command, changes: Partial<StandingOfOrganization> = {}
     id: 'RFQ_1',
     status: 'PUBLISHED',
     totalQuantity: 1,
+    issuedAt: new Date(at),
     quotationClosingAt: new Date(closing),
   };
   const criteria = [

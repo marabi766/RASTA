@@ -4,12 +4,15 @@ import type { SealedEnvelope } from '@rasta/sealing';
 import type { Quotation, QuotationReceipt } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 
+export class QuotationWindowClosed extends Error {}
+
 /** The RFQ as a quotation needs it, share-locked through the caller's own invitation. */
 export interface LockedRfqForQuotation {
   id: string;
   /** The buyer: the tenant every quotation row of this RFQ is stored under. */
   organizationId: string;
   status: string;
+  issuedAt: Date;
   quotationClosingAt: Date;
   totalQuantity: number;
   keyId: string;
@@ -90,7 +93,7 @@ export class QuotationRepository {
   ): Promise<LockedRfqForQuotation | null> {
     const rows = await tx.$queryRaw<LockedRfqForQuotation[]>`
       SELECT r.id, r.organization_id AS "organizationId", r.status,
-             r.quotation_closing_at AS "quotationClosingAt", r.total_quantity AS "totalQuantity",
+             r.issued_at AS "issuedAt", r.quotation_closing_at AS "quotationClosingAt", r.total_quantity AS "totalQuantity",
              r.key_id AS "keyId", r.public_key_pem AS "publicKeyPem"
         FROM rfq r
         JOIN rfq_invitation i ON i.organization_id = r.organization_id AND i.rfq_id = r.id
@@ -125,6 +128,34 @@ export class QuotationRepository {
     );
   }
 
+  /** Recheck the proposed timestamp against persisted facts under the transaction's RFQ lock. */
+  private async guardWrite(
+    tx: ExtendedPrismaClient,
+    organizationId: string,
+    rfqId: string,
+    supplierOrganizationId: string,
+    at: Date,
+    quotationId: string | null,
+  ): Promise<void> {
+    const rows = await tx.$queryRaw<{ id: string }[]>`
+      SELECT r.id FROM rfq r
+        JOIN rfq_invitation i ON i.organization_id = r.organization_id AND i.rfq_id = r.id
+       WHERE r.organization_id = ${organizationId} AND r.id = ${rfqId}
+         AND i.supplier_organization_id = ${supplierOrganizationId}
+         AND r.status = 'PUBLISHED'
+         AND r.issued_at <= ${at} AND ${at} < r.quotation_closing_at
+         AND (${quotationId}::text IS NULL OR EXISTS (
+           SELECT 1 FROM quotation q
+            WHERE q.organization_id = r.organization_id AND q.rfq_id = r.id
+              AND q.supplier_organization_id = i.supplier_organization_id AND q.id = ${quotationId}
+              AND r.issued_at <= q.submitted_at AND q.submitted_at <= q.received_at
+              AND (q.revision > 1 OR q.submitted_at = q.received_at)
+              AND q.received_at = q.updated_at AND q.received_at <= ${at}
+         ))
+         FOR SHARE OF r`;
+    if (!rows.length) throw new QuotationWindowClosed();
+  }
+
   async insert(
     tx: ExtendedPrismaClient,
     input: {
@@ -136,6 +167,14 @@ export class QuotationRepository {
       at: Date;
     },
   ): Promise<void> {
+    await this.guardWrite(
+      tx,
+      input.rfq.organizationId,
+      input.rfq.id,
+      input.supplierOrganizationId,
+      input.at,
+      null,
+    );
     await runUnscoped(OWN_QUOTATION, () =>
       tx.quotation.create({
         data: {
@@ -162,6 +201,14 @@ export class QuotationRepository {
     quotation: Quotation,
     input: { sealed: SealedEnvelope; actor: string; at: Date },
   ): Promise<number> {
+    await this.guardWrite(
+      tx,
+      quotation.organizationId,
+      quotation.rfqId,
+      quotation.supplierOrganizationId,
+      input.at,
+      quotation.id,
+    );
     const { count } = await runUnscoped(OWN_QUOTATION, () =>
       tx.quotation.updateMany({
         where: {
@@ -169,6 +216,8 @@ export class QuotationRepository {
           id: quotation.id,
           supplierOrganizationId: quotation.supplierOrganizationId,
           status: 'SUBMITTED',
+          rfqId: quotation.rfqId,
+          receivedAt: { lte: input.at },
           revision: quotation.revision,
         },
         data: {
@@ -189,6 +238,14 @@ export class QuotationRepository {
     quotation: Quotation,
     input: { actor: string; at: Date },
   ): Promise<number> {
+    await this.guardWrite(
+      tx,
+      quotation.organizationId,
+      quotation.rfqId,
+      quotation.supplierOrganizationId,
+      input.at,
+      quotation.id,
+    );
     const { count } = await runUnscoped(OWN_QUOTATION, () =>
       tx.quotation.updateMany({
         where: {
@@ -196,6 +253,8 @@ export class QuotationRepository {
           id: quotation.id,
           supplierOrganizationId: quotation.supplierOrganizationId,
           status: 'SUBMITTED',
+          rfqId: quotation.rfqId,
+          receivedAt: { lte: input.at },
           revision: quotation.revision,
         },
         data: {
