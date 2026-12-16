@@ -23,6 +23,7 @@ import { ProcurementReadError } from '../../ProcurementReadError';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
 import { formatScaledDecimal } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
+import { mintRfqClose, type RfqCloseFields } from '@/server/rfq-close';
 import { fetchRfq, type RfqDetail } from '@/server/rfqs';
 import { pageContext, pageParams } from '@/server/page-context';
 import { actingScope, actingOrganizationId } from '@/server/session-organization';
@@ -30,6 +31,7 @@ import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { AggregationLink } from '../../ProcurementLinks';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
+import { RfqCloseForm } from './RfqCloseForm';
 
 export const dynamic = 'force-dynamic';
 export default async function RfqPage(props: {
@@ -90,6 +92,7 @@ export default async function RfqPage(props: {
         ) : (
           <RfqDetails
             rfq={result.data}
+            closeFields={mintRfqClose(session, result.data)}
             showWindow={side === 'BUYER' && views.includes('aggregations')}
           />
         )}
@@ -102,8 +105,10 @@ const PERCENT_SCALE = 2;
 
 function RfqDetails({
   rfq,
+  closeFields,
   showWindow,
 }: {
+  closeFields: RfqCloseFields | null;
   rfq: RfqDetail;
   showWindow: boolean;
 }): React.JSX.Element {
@@ -149,6 +154,11 @@ function RfqDetails({
           ) : null}
         </dl>
       </Section>
+      {closeFields && (
+        <Section headingId="rfq-close" title="بستن استعلام">
+          <RfqCloseForm key={closeFields.baseline} {...closeFields} />
+        </Section>
+      )}
       <Section
         headingId="rfq-criteria"
         title="معیارهای اعلام‌شده در استعلام"
