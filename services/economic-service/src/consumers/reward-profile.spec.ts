@@ -149,6 +149,12 @@ describe('provincial reward grants', () => {
     '{',
     profile(),
     profile('procurement', 'rfq'),
+    profile('inventory'),
+    profile('inventory', 'rewards', 'inventory'),
+    profile('inventory', 'rewards', 'rfq'),
+    profile('inventory', 'return-shipments', 'rewards'),
+    profile('parts', 'return-shipments', 'rewards'),
+    profile('parts', 'inventory', 'return-shipments'),
     profile('insurance', 'parts', 'procurement', 'rfq'),
     profile('rfq', 'rewards'),
     profile('parts', 'rewards', 'insurance', 'rfq'),
@@ -187,6 +193,8 @@ describe('provincial reward grants', () => {
   });
 
   it.each([
+    { provinceId: 'ir.yazd', modules: ['inventory', 'rewards'] },
+    { provinceId: 'Zone_42', modules: ['return-shipments', 'rewards', 'inventory', 'parts'] },
     { provinceId: 'test', modules: ['parts', 'rewards'] },
     { provinceId: 'test', modules: ['rewards', 'insurance'] },
     { provinceId: 'آزمایشی', modules: ['rewards'] },
@@ -228,8 +236,8 @@ describe('provincial reward grants', () => {
   it('grants one retained fact once after restart, redelivery and re-emission', async () => {
     const state = storage();
     const selection = {
-      provinceId: 'آزمایشی',
-      modules: ['parts', 'insurance', 'rfq', 'procurement'],
+      provinceId: 'ir.yazd',
+      modules: ['parts', 'insurance', 'rfq', 'procurement', 'inventory', 'return-shipments'],
     };
     const disabled = fixture(JSON.stringify(selection), state);
     expect(disabled.env.RASTA_PROVINCE_PROFILE).toEqual(selection);
@@ -294,7 +302,7 @@ describe('provincial reward grants', () => {
   });
 
   it('refuses another tenant or an unavailable owner without consuming the fact', async () => {
-    const { consumer, grant, sources, client, marked } = fixture(profile('rewards'));
+    const { consumer, grant, sources, client, marked } = fixture(profile('inventory', 'rewards'));
     sources.recorded({ ...usage, organizationId: 'ORG_B' });
     const refusal = { reason: DLQ_REASONS.SOURCE_UNCONFIRMED };
     await expect(consumer.handle({ ...event, tenantId: 'ORG_B' })).rejects.toMatchObject(refusal);

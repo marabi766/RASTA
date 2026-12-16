@@ -136,3 +136,65 @@ node ../../scripts/copy-prisma-client.mjs # 10:08:11
 **Acceptance blockers.** Offline compilation reused the generated client. Full build
 with client generation, database integration, Kafka, E2E, independent review and
 combined-tree CI remain unverified. No live services or Docker were used.
+
+## Mixed inventory profiles
+
+### STATUS SELF-CHECK
+
+Reviewed the delta from `857e99a208aa31f250ca4c4015e3ac937e67bbe5` including
+untracked-file status. Use `git show --stat` on the commit adding this section for
+the six paths. The shared parser validates the entire selection before economic,
+procurement or web checks its own module. Tested all 128 subsets of the seven local
+modules, repeated names and unknown entries. The province ID is preserved verbatim.
+It grants no organization access. Incomplete return selections with a rewards flag
+cannot open the API, read retained receipts or trigger grants. Mixed-profile tests
+cover tenant mismatch, unavailable and unconfirmed sources, role restrictions and
+replay after restart. Three deliveries produced one owner-confirmed grant, one points
+update and one outbox event with zero credit. No changes to audit, CSRF, disclosure,
+ledger or idempotency logic.
+
+### Local evidence
+
+Synthetic fixtures, HTTP guards, simulated broker, owner and Prisma as above.
+2026-12-16 UTC, each command prefixed with `timeout --kill-after=20s 12m`.
+Before the parser change the contract Jest command below exited 1 at 10:17:37–39
+(41 failed, 110 passed, empty modules accepted and inventory returned undefined).
+The economic Jest command restricted to `src/consumers/reward-profile.spec.ts`
+exited 1 at 10:17:44–49 (4 failed, 24 passed, including a failed retained replay).
+Final commands all exited 0 with 879 Jest passes, zero skips and no coverage run.
+
+```bash
+# packages/contracts
+pnpm exec prettier --write src/common/procurement-profile{,.spec}.ts # 10:18:10–11
+pnpm build # 10:18:15–18
+pnpm exec jest --runInBand --runTestsByPath src/common/procurement-profile.spec.ts # 10:18:21–23, 151
+pnpm typecheck # 10:18:29–40
+pnpm exec prettier --check src/common/procurement-profile{,.spec}.ts # 10:20:42–43
+pnpm exec eslint src/common/procurement-profile{,.spec}.ts # 10:20:43–49
+
+# services/economic-service
+pnpm exec jest --runInBand --runTestsByPath src/consumers/reward-profile.spec.ts src/reward/reward.controller.spec.ts src/config/env.spec.ts src/consumers/reward-trigger.{dead-letter,refusal}.spec.ts src/prisma/tenant-scope-coverage.spec.ts src/events/events.spec.ts src/shared/{idempotency,idempotent-routes}.spec.ts src/access/access.spec.ts src/reward/{grant-failure,correctness}.spec.ts src/provenance/confirm.spec.ts # 10:18:30–45, 512
+pnpm typecheck # 10:19:38–10:20:26
+pnpm exec prettier --check src/{consumers/reward-profile,reward/reward.controller}.spec.ts # 10:20:44–46
+pnpm exec eslint src/{consumers/reward-profile,reward/reward.controller}.spec.ts # 10:20:46–54
+pnpm exec tsc -p tsconfig.json # 10:21:02–15
+node ../../scripts/copy-prisma-client.mjs # 10:21:19
+
+# services/procurement-service
+pnpm exec jest --runInBand --runTestsByPath src/app.module.rfq.spec.ts src/config/env.spec.ts src/rfq/rfq-enabled.guard.spec.ts src/demand/aggregation-read.spec.ts # 10:19:39–53, 138
+pnpm typecheck # 10:20:05–31
+
+# apps/web
+pnpm exec jest --runInBand --runTestsByPath src/app/procurement/discovery/routes.spec.tsx # 10:19:58–10:20:04, 78
+pnpm typecheck # 10:20:18–35
+```
+
+### Acceptance blockers
+
+The pinned core schema is absent from this clone. The local shared contract accepts a
+leading Unicode letter or number followed by letters, numbers, dots, underscores or
+hyphens. The parts and inventory requirement for return shipments follows the ownership
+and reservation flow in [RUN-005](../../../docs/06-api-architecture.md). Compare these
+assumptions, including ID limits and module names, against core on the combined tree
+and use its schema directly there. Full workspace checks, Prisma generation, live
+database and Kafka integration, E2E, independent review and CI remain unverified.

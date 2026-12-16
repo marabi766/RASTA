@@ -6,27 +6,38 @@ it('preserves the full deployment selection without assuming module order', () =
   expect(parseProcurementProfile(JSON.stringify(profile))).toEqual(profile);
 });
 
-it('distinguishes a valid empty selection from an invalid profile', () => {
-  const empty = { ...profile, modules: [] };
-  expect(parseProcurementProfile(JSON.stringify(empty))).toEqual(empty);
-});
-
-const modules = ['rfq', 'insurance', 'rewards', 'parts', 'procurement'];
+const modules = [
+  'rfq',
+  'insurance',
+  'rewards',
+  'parts',
+  'procurement',
+  'inventory',
+  'return-shipments',
+];
 const selections = modules.reduce<string[][]>(
   (sets, name) => [...sets, ...sets.map((set) => [...set, name])],
   [[]],
 );
 
 it.each(selections.map((modules) => ({ provinceId: 'آزمایشی-۱', modules })))(
-  'requires procurement exactly when RFQ is selected in $modules',
+  'validates the entire module selection $modules',
   (selection) => {
     const enabled = new Set(selection.modules);
-    const invalid = enabled.has('rfq') && !enabled.has('procurement');
+    const invalid =
+      enabled.size === 0 ||
+      (enabled.has('rfq') && !enabled.has('procurement')) ||
+      (enabled.has('return-shipments') && (!enabled.has('parts') || !enabled.has('inventory')));
     expect(parseProcurementProfile(JSON.stringify(selection))).toEqual(
       invalid ? undefined : selection,
     );
   },
 );
+
+it.each(['ir.yazd', 'Zone_42', '17', 'آزمایشی-۱'])('preserves opaque ID %s', (provinceId) => {
+  const selection = { provinceId, modules: ['inventory', 'rewards'] };
+  expect(parseProcurementProfile(JSON.stringify(selection))).toEqual(selection);
+});
 
 it.each([
   undefined,
@@ -35,10 +46,15 @@ it.each([
   'null',
   JSON.stringify([profile]),
   JSON.stringify({ ...profile, provinceId: 'test/1' }),
+  JSON.stringify({ ...profile, provinceId: '.test' }),
+  JSON.stringify({ ...profile, provinceId: 'test 1' }),
+  JSON.stringify({ ...profile, provinceId: 'test\n' }),
+  JSON.stringify({ ...profile, provinceId: 17 }),
   JSON.stringify({ ...profile, provinceId: 'آزمایشی\u202e' }),
   JSON.stringify({ ...profile, provinceId: ' ' }),
   JSON.stringify({ ...profile, modules: ['parts', 'rewards', 'parts'] }),
   JSON.stringify({ ...profile, modules: ['insurance', 'insurance', 'rewards'] }),
+  JSON.stringify({ ...profile, modules: ['inventory', 'rewards', 'inventory'] }),
   JSON.stringify({ ...profile, organizationId: 'ORG-B' }),
   JSON.stringify({ ...profile, modules: [...profile.modules, 'rewards'] }),
   JSON.stringify({ ...profile, modules: [...profile.modules, 'unknown'] }),

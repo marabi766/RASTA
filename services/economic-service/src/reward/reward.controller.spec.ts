@@ -126,6 +126,8 @@ describe('reward module selection', () => {
     ['missing', undefined],
     ['malformed', '{'],
     ['duplicate opt-in', profile('rewards', 'rewards')],
+    ['missing inventory', profile('parts', 'return-shipments', 'rewards')],
+    ['missing parts', profile('inventory', 'return-shipments', 'rewards')],
   ])('denies the entire API before storage or key access (%s)', async (_, raw) => {
     harness = await start(raw);
     const admin = harness.api('admin').set('Idempotency-Key', key);
@@ -161,7 +163,7 @@ describe('reward module selection', () => {
   });
 
   it('keeps authentication, role, auditor and tenant checks ahead of access when enabled', async () => {
-    harness = await start(profile('procurement', 'rewards'));
+    harness = await start(profile('procurement', 'inventory', 'rewards'));
     const { api, app, storage, replay, run } = harness;
     await request(app.getHttpServer())
       .get(root + '/me')
@@ -193,7 +195,7 @@ describe('reward module selection', () => {
   });
 
   it('scopes enabled standing to the authenticated person in the acting tenant', async () => {
-    harness = await start(profile('rewards'));
+    harness = await start(profile('inventory', 'rewards'));
     const { api, db } = harness;
     for (const [actor, organizationId] of [
       ['driver', 'ORG_A'],
