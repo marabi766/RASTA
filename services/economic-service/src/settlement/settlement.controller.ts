@@ -17,14 +17,12 @@ import {
   Roles,
   getContext,
   getOrganizationId,
-  runUnscoped,
   zodPipe,
 } from '@rasta/nest-common';
 
 import { SettlementService, type SettlementResult } from './settlement.service';
 import { TransactionService, type ReplayTransaction } from '../transaction/transaction.service';
 import { RewardService } from '../reward/reward.service';
-import { PrismaService } from '../prisma/prisma.service';
 import { matchesView } from '../shared/views';
 import { IdempotencyStore } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
@@ -72,7 +70,6 @@ export class SettlementController {
     private readonly settlements: SettlementService,
     private readonly transactions: TransactionService,
     private readonly rewards: RewardService,
-    private readonly prisma: PrismaService,
     private readonly idempotency: IdempotencyStore,
     private readonly hierarchy: OrganizationHierarchy,
   ) {}
@@ -206,10 +203,9 @@ export class SettlementController {
   @ApiOperation({
     summary: 'Settlements this organization paid, or was paid',
     description:
-      'Set `incoming=true` for the payee view. Cursor-paginated: `cursor` is the id of the last ' +
-      'settlement of the previous page of the same view. One that is not a row of that view — ' +
-      'unknown, another organization’s, or from the other view — is refused with 400 ' +
-      'VALIDATION_FAILED, identically in every case.',
+      'Set `incoming=true` for the payee view. Marketplace orders are omitted when Parts is disabled. ' +
+      'Use the last settlement ID from the same view as `cursor`. Hidden, unknown, foreign and ' +
+      'opposite-view cursors all return 400 VALIDATION_FAILED.',
   })
   async list(@Query(zodPipe(listSettlementsQuerySchema)) query: ListSettlementsQuery) {
     assertNotAuditor();
@@ -251,30 +247,12 @@ export class SettlementController {
   @ApiOperation({
     summary: 'One settlement',
     description:
-      'Visible to the organization that paid and to the one that was paid. Anyone else gets ' +
-      '404, never 403.',
+      'Only the payer and payee can read a settlement. Foreign settlements and marketplace ' +
+      'orders hidden by the Parts profile return 404.',
   })
   async get(@Param('id') id: string) {
     assertNotAuditor();
-    const organizationId = getOrganizationId();
-
-    // Read across the guard and then check explicitly, for the same reason as
-    // the list above: a settlement names two organizations and both are
-    // entitled to it, which a single-tenant filter cannot express.
-    const row = await runUnscoped(
-      'a settlement is visible to both the paying and the paid organization',
-      () => this.prisma.client.settlement.findUnique({ where: { id } }),
-    );
-
-    // "Not found" covers both absent and belonging to someone else —
-    // deliberately indistinguishable, so identifiers cannot be walked to map
-    // who trades with whom (docs/09).
-    if (
-      !row ||
-      (row.organizationId !== organizationId && row.payeeOrganizationId !== organizationId)
-    ) {
-      throw RastaError.notFound('Settlement', id);
-    }
+    const row = await this.settlements.get(getOrganizationId(), id);
     return {
       id: row.id,
       transactionId: row.transactionId,

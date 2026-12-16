@@ -1,7 +1,7 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { asActor, cleanup, id, testEnv, wire } from './helpers';
 import { INVALID_CURSOR_MESSAGE } from '../src/shared/cursor';
 
 /**
@@ -77,13 +77,18 @@ describe('scoped list cursors', () => {
   }
 
   /** hold → authorise → settle, through the real API. */
-  async function settle(payer: string, payee: string, grossAmountMinor: string): Promise<Settled> {
+  async function settle(
+    payer: string,
+    payee: string,
+    grossAmountMinor: string,
+    transactionType = 'MARKETPLACE_ORDER',
+  ): Promise<Settled> {
     const created = await request(http)
       .post('/v1/transactions')
       .set('authorization', as(payer))
       .set('idempotency-key', id('cursor-txn'))
       .send({
-        transactionType: 'MARKETPLACE_ORDER',
+        transactionType,
         counterpartyOrganizationId: payee,
         grossAmountMinor,
         currency: 'IRR',
@@ -193,7 +198,9 @@ describe('scoped list cursors', () => {
     // The payee needs a wallet before it can be paid into one.
     await get('/v1/wallets/me', d).expect(200);
 
-    for (const amount of ['1100', '1200', '1300']) paidByA.push(await settle(a, b, amount));
+    paidByA.push(await settle(a, b, '1100'));
+    paidByA.push(await settle(a, b, '1200', 'LOGISTICS'));
+    paidByA.push(await settle(a, b, '1300'));
     paidByB = await settle(b, a, '1400');
     paidByC = await settle(c, d, '1500');
   });
@@ -208,6 +215,52 @@ describe('scoped list cursors', () => {
   // -------------------------------------------------------------------------
 
   describe('GET /v1/settlements', () => {
+    it.each([
+      [a, false],
+      [b, true],
+    ] as const)(
+      'hides order settlements for %s when Parts is disabled (incoming=%s)',
+      async (organizationId, incoming) => {
+        const { settlements } = wire(harness.prisma, testEnv([]));
+        const hidden = paidByA[0]!.settlementId;
+        const visible = paidByA[1]!.settlementId;
+        const options = { incoming, limit: 1 };
+
+        // The API has Parts enabled. Read the same records under the restricted profile.
+        const enabled = await get(`/v1/settlements/${hidden}`, organizationId).expect(200);
+        expect(enabled.body.grossAmountMinor).toBe('1100');
+        await asActor({ organizationId }, async () => {
+          await expect(settlements.get(organizationId, hidden)).rejects.toMatchObject({
+            code: 'NOT_FOUND',
+          });
+          await expect(settlements.get(organizationId, visible)).resolves.toMatchObject({
+            id: visible,
+            grossAmountMinor: 1200n,
+          });
+          await expect(settlements.list(organizationId, options)).resolves.toMatchObject([
+            { id: visible },
+          ]);
+          await expect(
+            settlements.list(organizationId, { ...options, cursor: hidden }),
+          ).rejects.toMatchObject({
+            code: 'VALIDATION_FAILED',
+          });
+          await expect(
+            settlements.list(organizationId, { ...options, cursor: visible }),
+          ).resolves.toEqual([]);
+        });
+      },
+    );
+
+    it('keeps shared finance detail private to its parties with Parts disabled', async () => {
+      const { settlements } = wire(harness.prisma, testEnv([]));
+      await asActor({ organizationId: c }, async () => {
+        await expect(settlements.get(c, paidByA[1]!.settlementId)).rejects.toMatchObject({
+          code: 'NOT_FOUND',
+        });
+      });
+    });
+
     it.each([
       ['what A paid', '/v1/settlements', () => a, 3],
       ['what A was paid', '/v1/settlements?incoming=true', () => a, 1],

@@ -27,6 +27,7 @@ import {
   settlementsCompletedTotal,
 } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
+import { moduleSelected } from '../config/province-profile';
 import { readReturnReversal } from './return-reversal';
 import type { ReturnReversal } from './dto';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
@@ -34,6 +35,7 @@ import { assertOrderProvider, type ProviderMode } from '../transaction/order-pro
 import type { DraftEntry } from '../ledger/journal';
 import type { IdempotentAnswer } from '../shared/idempotency';
 import {
+  ORDER_OBLIGATION_TYPE,
   recordFinancialCommand,
   reconfirmFinancialAuthority,
   settlementBooks,
@@ -809,6 +811,30 @@ export class SettlementService {
     return wallet;
   }
 
+  /** Apply the linked transaction's visibility before reading amounts or resolving cursors. */
+  private transactionScope(): Prisma.SettlementWhereInput {
+    return moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts')
+      ? {}
+      : { transaction: { transactionType: { not: ORDER_OBLIGATION_TYPE } } };
+  }
+
+  async get(organizationId: string, id: string): Promise<SettlementRow> {
+    const row = await runUnscoped(
+      'settlement detail is limited to the caller as payer or payee within the deployment profile',
+      async () =>
+        this.prisma.client.settlement.findFirst({
+          where: {
+            id,
+            OR: [{ organizationId }, { payeeOrganizationId: organizationId }],
+            ...this.transactionScope(),
+          },
+        }),
+    );
+    // Absent, hidden and foreign settlements have the same response (docs/09).
+    if (!row) throw RastaError.notFound('Settlement', id);
+    return row;
+  }
+
   /**
    * One page of the settlements this organization paid, or — `incoming` — was
    * paid, newest first.
@@ -832,9 +858,10 @@ export class SettlementService {
     organizationId: string,
     params: { incoming: boolean; limit: number; cursor?: string },
   ): Promise<SettlementRow[]> {
-    const scope: Prisma.SettlementWhereInput = params.incoming
-      ? { payeeOrganizationId: organizationId }
-      : { organizationId };
+    const scope: Prisma.SettlementWhereInput = {
+      ...(params.incoming ? { payeeOrganizationId: organizationId } : { organizationId }),
+      ...this.transactionScope(),
+    };
 
     const read = async (): Promise<SettlementRow[]> => {
       const boundary = await resolveCursor(params.cursor, (id) =>
