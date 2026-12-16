@@ -42,11 +42,11 @@ export function offerStampField(offerId: string): string {
 }
 
 /**
- * The refusal of an order whose offer was repriced after the page drew it (D-156):
- * definite — nothing was placed — and answered by reading the offers again.
+ * A changed price or lead time causes a definite refusal (D-156).
+ * The buyer must review the updated offer before placing a new order.
  */
 export const OFFER_CHANGED_MESSAGE =
-  'قیمت این پیشنهاد پس از باز شدن صفحه تغییر کرد و سفارشی ثبت نشد؛ پیشنهاد را دوباره ببینید.';
+  'قیمت یا زمان تحویل این پیشنهاد تغییر کرده است. سفارشی ثبت نشد. پیشنهاد را دوباره بررسی کنید.';
 
 /** Copied from marketplace-service `createOrderSchema`; the service enforces them again. */
 export const PLACE_ORDER_LIMITS = {

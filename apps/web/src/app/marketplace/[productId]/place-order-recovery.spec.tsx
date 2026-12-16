@@ -292,41 +292,49 @@ it('blocks even a form submit below the minimum, then sends the Persian minimum 
   });
 });
 
-it('discards a definitively stale stamp and requires a new choice at the refreshed price', async () => {
-  submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
-  const { container, unmount } = loadPage();
-  await fillAndSend(container);
-  expect(container).toHaveTextContent(OFFER_CHANGED_MESSAGE);
-  expect(container).toHaveTextContent('COR_STALE');
-  expect(container.querySelector('form')).toBeNull();
-  expect(screen.getByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toHaveAttribute(
-    'href',
-    '/marketplace/PRD_1',
-  );
-  expect(stored()).toBeNull();
-  unmount();
+it.each([
+  { change: 'price', patch: { unitPriceMinor: '500000' }, total: '1500000', days: '۵' },
+  { change: 'delivery', patch: { leadTimeDays: 60 }, total: '900000', days: '۶۰' },
+])(
+  'discards a stale stamp and requires a new choice after a $change change',
+  async ({ patch, total, days }) => {
+    submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+    const { container, unmount } = loadPage();
+    await fillAndSend(container);
+    expect(container).toHaveTextContent(OFFER_CHANGED_MESSAGE);
+    expect(container).toHaveTextContent('قیمت یا زمان تحویل این پیشنهاد تغییر کرده است');
+    expect(container).toHaveTextContent('COR_STALE');
+    expect(container.querySelector('form')).toBeNull();
+    expect(screen.getByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toHaveAttribute(
+      'href',
+      '/marketplace/PRD_1',
+    );
+    expect(stored()).toBeNull();
+    unmount();
 
-  const refreshed = loadPage({
-    submissionId: KEY,
-    offers: [{ ...OFFER, version: 2, unitPriceMinor: '500000' }],
-    offerStamps: { [OFFER.id]: 'stamp-new' },
-  });
-  const button = screen.getByRole('button', { name: 'ثبت سفارش' });
-  expect(button).toBeDisabled();
-  expect(submit).toHaveBeenCalledTimes(1);
-  fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
-  fireEvent.change(screen.getByRole('textbox'), { target: { value: '۳' } });
-  expect(refreshed.container).toHaveTextContent(`جمع برآوردی: ${formatMoney('1500000')}`);
-  expect(button).toBeEnabled();
-  submit.mockRejectedValueOnce(new Error('lost response'));
-  await act(async () => {
-    fireEvent.click(button);
-  });
-  expect(submit).toHaveBeenCalledTimes(2);
-  const sent = submit.mock.calls[1]![1];
-  expect(sent.get('submission')).toBe(KEY);
-  expect(sent.get('offerStamp:OFR_1')).toBe('stamp-new');
-});
+    const refreshed = loadPage({
+      submissionId: KEY,
+      offers: [{ ...OFFER, version: 2, ...patch }],
+      offerStamps: { [OFFER.id]: 'stamp-new' },
+    });
+    const button = screen.getByRole('button', { name: 'ثبت سفارش' });
+    expect(button).toBeDisabled();
+    expect(submit).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '۳' } });
+    expect(refreshed.container).toHaveTextContent(`زمان تحویل: ${days} روز`);
+    expect(refreshed.container).toHaveTextContent(`جمع برآوردی: ${formatMoney(total)}`);
+    expect(button).toBeEnabled();
+    submit.mockRejectedValueOnce(new Error('lost response'));
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(submit).toHaveBeenCalledTimes(2);
+    const sent = submit.mock.calls[1]![1];
+    expect(sent.get('submission')).toBe(KEY);
+    expect(sent.get('offerStamp:OFR_1')).toBe('stamp-new');
+  },
+);
 
 describe('the record is a precondition of sending, and logout is final (r6)', () => {
   it('storage that refuses the PENDING entry: the action is never called, a fixed text is shown', async () => {

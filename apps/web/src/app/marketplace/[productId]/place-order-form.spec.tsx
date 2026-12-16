@@ -235,9 +235,11 @@ describe('PlaceOrderForm', () => {
     expect(container.querySelector('select[name="offerId"]')).toHaveValue('');
   });
 
-  it('says the order is placed only at the price shown, and that no bank is connected', () => {
+  it('confirms the displayed price and delivery terms and says no bank is connected', () => {
     const { container } = renderForm();
-    expect(container.textContent).toMatch(/فقط با همان قیمتی ثبت می‌شود که در این صفحه می‌بینید/);
+    expect(container).toHaveTextContent(
+      'فقط با قیمت و زمان تحویلی که در این صفحه می‌بینید ثبت می‌شود',
+    );
     expect(container.textContent).not.toMatch(/ممکن است با آنچه در این\s*صفحه خوانده‌اید فرق کند/);
     expect(container.textContent).toMatch(/به بانک واقعی وصل\s*نیست/);
     expect(container.textContent).toMatch(/شبیه‌سازی/);
