@@ -22,7 +22,9 @@ const assetServer = 'postgresql://rasta_asset:' + marker + '@db.invalid';
 const url = assetServer + '/rasta_asset';
 const config = resolve(import.meta.dirname, '../packages/config/dist/index.js');
 const appPathsManifest = 'web/.next/server/app-paths-manifest.json';
-const appPaths = JSON.stringify({ '/orders/page': 'app/orders/page.js' });
+const ordersPage = 'app/orders/page.js';
+const routeCode = 'throw Error("must not load route");';
+const appPaths = JSON.stringify({ '/orders/page': ordersPage });
 
 /** @param {string} name */
 function workspaceVersion(name) {
@@ -137,6 +139,7 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild
       ])
         put(join(dir, file));
       put(join(build, appPathsManifest), appPaths);
+      put(join(build, dirname(appPathsManifest), ordersPage), routeCode);
       put(join(dir, '.next/cache/fixture'), marker);
       put(join(deps, 'next/dist/bin/next'), sentinel);
     } else {
@@ -185,6 +188,9 @@ for (const [modules, services] of [
     const relocatedManifest = join(runtime, appPathsManifest);
     assert.ok(lstatSync(relocatedManifest).isFile());
     assert.equal(readFileSync(relocatedManifest, 'utf8'), appPaths);
+    const relocatedPage = join(dirname(relocatedManifest), ordersPage);
+    assert.ok(lstatSync(relocatedPage).isFile());
+    assert.equal(readFileSync(relocatedPage, 'utf8'), routeCode);
     const next = join(runtime, 'web/node_modules/next/package.json');
     const web = resolve(import.meta.dirname, '../apps/web/package.json');
     assert.equal(
@@ -280,6 +286,7 @@ for (const path of [
   'api-gateway/dist/main.js',
   'api-gateway/dist/proxy/gateway.controller.js',
   'web/.next/static/fixture.js',
+  join(dirname(appPathsManifest), ordersPage),
   'marketplace-service/dist/main.js',
   'procurement-service/dist/generated/prisma/index.js',
   'api-gateway/node_modules/@rasta/contracts/dist/index.js',
@@ -478,12 +485,47 @@ for (const [app, dependency] of [
   }
 }
 
-for (const problem of ['missing', 'directory']) {
-  test(`web rejects a ${problem} app paths manifest even with a matching pin`, (t) => {
+/** @param {unknown} target @returns {string} */
+function withSecondRoute(target) {
+  return JSON.stringify({ '/orders/page': ordersPage, '/procurement/demands/page': target });
+}
+
+/** @type {[string, string | ((manifest: string) => void)][]} */
+const invalidAppPaths = [
+  ['missing', (path) => rmSync(path)],
+  [
+    'directory',
+    (path) => {
+      rmSync(path);
+      mkdirSync(path);
+    },
+  ],
+  [
+    'linked parent outside server',
+    (path) => {
+      symlinkSync('../static', join(dirname(path), 'linked'));
+      put(path, withSecondRoute('linked/fixture.js'));
+    },
+  ],
+  ['malformed JSON', '{'],
+  ['null', 'null'],
+  ['array', JSON.stringify([ordersPage])],
+  ['empty object', '{}'],
+  ['invalid route key', JSON.stringify({ '': ordersPage })],
+  ['non-string target', withSecondRoute([ordersPage])],
+  ['blank target', withSecondRoute(' ')],
+  ['missing target', withSecondRoute('app/procurement/demands/page.js')],
+  ['directory target', withSecondRoute('app/orders')],
+  ['absolute target', withSecondRoute('/' + ordersPage)],
+  ['escaping target', withSecondRoute('../static/fixture.js')],
+];
+
+for (const [problem, change] of invalidAppPaths) {
+  test(`web rejects app paths manifest with matching pin: ${problem}`, (t) => {
     const { pack, output } = fixture(t, ['procurement'], (build) => {
       const path = join(build, appPathsManifest);
-      rmSync(path);
-      if (problem === 'directory') mkdirSync(path);
+      if (typeof change === 'string') put(path, change);
+      else change(path);
     });
     const result = pack();
     assert.equal(result.status, 1);

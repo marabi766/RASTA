@@ -11,7 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 import {
   deploymentApps,
   deploymentDigest,
@@ -39,6 +39,30 @@ function manifest(path) {
 /** @param {unknown} staged @param {unknown} expected */
 function verifyVersion(staged, expected) {
   if (typeof staged !== 'string' || staged.trim() === '' || staged !== expected) throw new Error();
+}
+
+/** @param {string} server @returns {void} */
+function verifyAppPaths(server) {
+  const file = join(server, 'app-paths-manifest.json');
+  if (!lstatSync(file).isFile()) throw new Error();
+  /** @type {unknown} */
+  const paths = JSON.parse(readFileSync(file, 'utf8'));
+  if (!paths || typeof paths !== 'object' || Array.isArray(paths)) throw new Error();
+  const entries = Object.entries(paths);
+  if (!entries.length) throw new Error();
+  for (const [route, target] of entries) {
+    // Next emits relative paths with forward slashes. The copy filter forbids links in .next.
+    if (
+      !route.startsWith('/') ||
+      typeof target !== 'string' ||
+      !target.trim() ||
+      win32.isAbsolute(target) ||
+      target.includes('\\') ||
+      target.split('/').some((part) => !part || part === '.' || part === '..')
+    )
+      throw new Error();
+    if (!lstatSync(join(server, target)).isFile()) throw new Error();
+  }
 }
 
 /** @param {string} stage @param {string} target @param {string} app */
@@ -90,7 +114,10 @@ function copyDeployment(stage, target, app) {
       },
     });
   }
-  if (web && !lstatSync(join(target, '.next/static')).isDirectory()) throw new Error();
+  if (web) {
+    if (!lstatSync(join(target, '.next/static')).isDirectory()) throw new Error();
+    verifyAppPaths(join(target, '.next/server'));
+  }
   // Verify pnpm's relative links after relocation, including dangling links.
   for (const link of links) {
     if (!inside(join(target, 'node_modules'), realpathSync(link))) throw new Error();
@@ -99,7 +126,6 @@ function copyDeployment(stage, target, app) {
     ? [
         '.next/BUILD_ID',
         '.next/required-server-files.json',
-        '.next/server/app-paths-manifest.json',
         '.next/server/server-reference-manifest.json',
         'node_modules/next/dist/bin/next',
       ]
