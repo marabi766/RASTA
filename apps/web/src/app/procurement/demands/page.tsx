@@ -8,8 +8,9 @@ import { DEMAND_SUBMIT_UNRESOLVED, mintDemandSubmission } from '@/server/demand-
 import { fetchDemands, type DemandListQuery } from '@/server/demands';
 import { webServerEnv } from '@/server/env';
 import { discoveryViews } from '@/server/rfq-navigation';
+import { aggregationSettingAccess } from '@/server/rfq-discovery-policy';
 import { pageContext, pageParams } from '@/server/page-context';
-import { actingScope, sessionWriteRoles } from '@/server/session-organization';
+import { actingScope, sessionAuthority, sessionWriteRoles } from '@/server/session-organization';
 import { readReleaseFeedback } from '@/server/release-feedback';
 import { readUnresolved, releaseToken } from '@/server/unresolved-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -78,6 +79,13 @@ export default async function DemandsPage({
         title="نیازهای تدارکات"
         description="نیازهایی که این سازمان ثبت کرده و پنجره تجمیعی که هر کدام به آن پیوسته است."
       />
+      {aggregationSettingAccess(sessionAuthority(session)) ? (
+        <div className="mt-4">
+          <ButtonLink href="/procurement/aggregation-settings" tone="secondary">
+            تنظیمات تجمیع نیازها
+          </ButtonLink>
+        </div>
+      ) : null}
       {views.includes('aggregations') ? (
         <div className="mt-4">
           <ButtonLink href="/procurement/discovery" tone="secondary">

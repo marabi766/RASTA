@@ -1,4 +1,7 @@
 /** @jest-environment node */
+import { fetchAggregationSettings } from '@/server/aggregation-settings';
+import SettingsPage from '../aggregation-settings/page';
+import { submitAggregationSetting } from '../aggregation-settings/setting-actions';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { mintAggregationCancel } from '@/server/aggregation-cancel';
 import type { AggregationRecord } from '@/server/demands';
@@ -1044,5 +1047,264 @@ describe('READY aggregation cancellation', () => {
         expect(headers.get(header)).toBe(initial.get(header));
       }
     }
+  });
+});
+
+describe('organization aggregation settings', () => {
+  const writer = member('ORG-A', 'ORGANIZATION_ADMIN');
+  const current = { ...windowRecord.setting, recordedAt: rfq.issuedAt };
+  const defaults = { ...current, settingVersion: null, recordedAt: null };
+  const changes = { windowHours: 48, minQuantity: 0, shortfallPolicy: 'CLOSE' };
+  const saved = { ...changes, settingVersion: 8, recordedAt: rfq.quotationClosingAt };
+  const page = () => SettingsPage().then(renderToStaticMarkup);
+  const grant = 'WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES';
+  const original = process.env[grant];
+
+  beforeEach(() => {
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    delete process.env[grant];
+    session.mockResolvedValue(writer);
+  });
+  afterEach(() => {
+    if (original === undefined) delete process.env[grant];
+    else process.env[grant] = original;
+  });
+
+  async function edit(setting: typeof current | typeof defaults = current): Promise<FormData> {
+    answer(setting);
+    const result = await fetchAggregationSettings(writer);
+    if (result.kind !== 'OK' || !result.data.baseline) throw new Error('Missing version stamp');
+    const form = new FormData();
+    form.set(CSRF_FIELD, writer.csrfToken);
+    form.set(BASELINE_FIELD, result.data.baseline);
+    form.set('windowHours', '۴۸');
+    form.set('minQuantity', '٠');
+    form.set('shortfallPolicy', changes.shortfallPolicy);
+    return form;
+  }
+
+  it('blocks disabled procurement, invalid grants, unresolved pins and oversight without a read', async () => {
+    delete process.env.RASTA_PROVINCE_PROFILE;
+    await expect(page()).rejects.toThrow('not found');
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    for (const denied of [
+      supplier,
+      platformMember('ORGANIZATION_ADMIN'),
+      member('ORG-A', 'AUDITOR', 'ORGANIZATION_ADMIN'),
+      { ...writer, organizationId: 'ORG-B' },
+    ]) {
+      session.mockResolvedValueOnce(denied);
+      expect(await page()).toContain('برای شما در دسترس نیست');
+    }
+    process.env[grant] = 'SYSTEM_ADMIN,ORGANIZATION_ADMIN';
+    expect(await page()).toContain('برای شما در دسترس نیست');
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('offers the demand link and enforces independent reader and writer overrides without RFQ', async () => {
+    mockDemandRoles = 'PROCUREMENT_USER';
+    process.env[grant] = 'OPERATOR';
+    session.mockResolvedValue(buyer);
+    answer({ items: [], nextCursor: null });
+    expect(
+      renderToStaticMarkup(await DemandsPage({ searchParams: Promise.resolve({}) })),
+    ).toContain('/procurement/aggregation-settings');
+    answer(defaults);
+    const read = await page();
+    expect(read).toContain('پیش‌فرض سامانه');
+    expect(read).toContain('پنجره‌های باز');
+    expect(read).not.toContain('name="windowHours"');
+    session.mockResolvedValue(member('ORG-B', 'OPERATOR'));
+    answer(current);
+    const html = await page();
+    for (const field of ['windowHours', 'minQuantity', 'shortfallPolicy', BASELINE_FIELD])
+      expect(html).toContain('name="' + field + '"');
+    const [url, init] = gateway.mock.calls[2]!;
+    expect(String(url)).toBe('http://gateway.test:3000/v1/aggregation-settings');
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
+    expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-B');
+    session.mockResolvedValue(writer);
+    expect(await page()).toContain('برای شما در دسترس نیست');
+    expect(gateway).toHaveBeenCalledTimes(3);
+  });
+
+  it('withholds the form on denied or inconsistent receipts and never renders payloads', async () => {
+    for (const data of [
+      { ...current, recordedAt: null },
+      { ...defaults, recordedAt: rfq.issuedAt },
+      { ...current, windowHours: 8761 },
+      { ...current, organizationId: 'foreign-marker' },
+    ]) {
+      answer(data);
+      const html = await page();
+      expect(html).toContain('خواندن تنظیمات تجمیع ممکن نشد');
+      expect(html).not.toContain('foreign-marker');
+      expect(html).not.toContain('name="windowHours"');
+    }
+    answer({ message: 'foreign-marker' }, 403);
+    expect(await page()).toContain('برای شما در دسترس نیست');
+  });
+
+  it('rechecks the module, role, organization, signature, deadline and CSRF before sending', async () => {
+    const form = await edit();
+    for (const user of [
+      buyer,
+      member('ORG-B', 'ORGANIZATION_ADMIN'),
+      { ...writer, subject: 'another-user' },
+    ]) {
+      session.mockResolvedValueOnce(user);
+      expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'RELOAD' });
+    }
+    delete process.env.RASTA_PROVINCE_PROFILE;
+    expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'RELOAD' });
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    process.env[grant] = 'OPERATOR';
+    expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'RELOAD' });
+    delete process.env[grant];
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 365 * 86400000);
+    try {
+      expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'RELOAD' });
+    } finally {
+      clock.mockRestore();
+    }
+    for (const name of [CSRF_FIELD, BASELINE_FIELD]) {
+      const originalValue = String(form.get(name));
+      form.append(name, originalValue);
+      expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'RELOAD' });
+      form.set(name, originalValue + 'x');
+      expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'RELOAD' });
+      form.set(name, originalValue);
+    }
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects duplicate, invalid and out-of-range settings before any write', async () => {
+    const form = await edit();
+    for (const [field, value] of [
+      ['windowHours', '0'],
+      ['windowHours', '8761'],
+      ['windowHours', '1.5'],
+      ['minQuantity', ''],
+      ['minQuantity', '-1'],
+      ['minQuantity', '2147483648'],
+      ['minQuantity', '2e1'],
+      ['shortfallPolicy', 'OTHER'],
+    ] as const) {
+      const old = String(form.get(field));
+      form.set(field, value);
+      expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'INVALID' });
+      form.set(field, old);
+    }
+    form.append('windowHours', '48');
+    expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'INVALID' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses the signed null version for defaults, ignores forged scope and accepts inclusive limits', async () => {
+    const form = await edit(defaults);
+    form.set('organizationId', 'ORG-B');
+    form.set('expectedCurrentVersion', '9');
+    const limits = { windowHours: 8760, minQuantity: 2147483647, shortfallPolicy: 'REFER' };
+    for (const [name, value] of Object.entries(limits)) form.set(name, String(value));
+    answer({ ...limits, settingVersion: 1, recordedAt: rfq.issuedAt }, 201);
+    expect(await submitAggregationSetting(null, form)).toEqual({ kind: 'CONFIRMED', version: 1 });
+    const [url, init] = gateway.mock.calls[1]!;
+    expect(String(url)).toBe('http://gateway.test:3000/v1/aggregation-settings');
+    expect(init).toMatchObject({ method: 'POST', redirect: 'manual' });
+    const headers = new Headers(init.headers);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+    expect(headers.get('authorization')).toBe('Bearer ' + writer.accessToken);
+    expect(JSON.parse(init.body)).toEqual({ ...limits, expectedCurrentVersion: null });
+  });
+
+  it('requires a new read on stale version without automatic rebasing or raw error text', async () => {
+    const form = await edit();
+    answer(
+      { code: 'OPTIMISTIC_LOCK_FAILED', message: 'private-marker', correlationId: 'COR-1' },
+      409,
+    );
+    expect(await submitAggregationSetting(null, form)).toEqual({
+      kind: 'RELOAD',
+      message: expect.stringMatching(/^نسخه تنظیمات تغییر کرده است/),
+    });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(gateway.mock.calls[1]![1].body)).toEqual({
+      ...changes,
+      expectedCurrentVersion: 7,
+    });
+  });
+
+  it('keeps the first tracking ID through a pending retry and a later refusal', async () => {
+    const form = await edit();
+    gateway.mockRejectedValueOnce(new Error('lost'));
+    const first = await submitAggregationSetting(null, form);
+    if (first.kind !== 'UNCONFIRMED') throw new Error('Missing unresolved send');
+    expect(first.correlationId).not.toBe('-');
+    gateway.mockResolvedValueOnce(
+      new Response(JSON.stringify({ code: 'CONFLICT', message: 'busy', correlationId: 'COR-2' }), {
+        status: 409,
+        headers: { 'Retry-After': '3', 'Content-Type': 'application/json' },
+      }),
+    );
+    const pending = await submitAggregationSetting(first, form);
+    if (pending.kind !== 'UNCONFIRMED') throw new Error('Missing pending send');
+    expect(pending).toEqual({ ...first, retryAfterSeconds: 3 });
+    answer({ code: 'FORBIDDEN', message: 'private-marker', correlationId: 'COR-3' }, 403);
+    expect(await submitAggregationSetting(pending, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: first.correlationId,
+    });
+  });
+
+  it('retries the same intent and deadline, then reads an open window with its own snapshot', async () => {
+    const form = await edit();
+    gateway.mockRejectedValueOnce(new Error('private-marker'));
+    const previous = await submitAggregationSetting(null, form);
+    if (previous.kind !== 'UNCONFIRMED' || !previous.digest)
+      throw new Error('Missing retry digest');
+    expect(JSON.stringify(previous)).not.toContain('private-marker');
+    form.set('windowHours', '12');
+    expect(await submitAggregationSetting(previous, form)).toMatchObject({ kind: 'UNCONFIRMED' });
+    form.set('windowHours', '48');
+    session.mockResolvedValueOnce(member('ORG-B', 'ORGANIZATION_ADMIN'));
+    expect(await submitAggregationSetting(previous, form)).toMatchObject({ kind: 'UNCONFIRMED' });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    answer(saved, 201);
+    expect(await submitAggregationSetting(previous, form)).toEqual({
+      kind: 'CONFIRMED',
+      version: 8,
+    });
+    const posts = gateway.mock.calls.slice(1).map(([, init]) => init);
+    expect(posts).toHaveLength(2);
+    expect(posts[1].body).toBe(posts[0].body);
+    for (const name of ['idempotency-key', 'idempotency-replay-deadline']) {
+      const first = new Headers(posts[0].headers).get(name);
+      expect(first).toBeTruthy();
+      expect(new Headers(posts[1].headers).get(name)).toBe(first);
+    }
+    session.mockResolvedValue(buyer);
+    answer(windowRecord);
+    const html = await aggregation();
+    for (const expected of [
+      'آستانه</dt><dd>۵',
+      'تمدید پنجره',
+      'طول پنجره (ساعت)</dt><dd>۲۴',
+      'نسخه تنظیمات هنگام آغاز</dt><dd>۷',
+    ])
+      expect(html).toContain(expected);
+    expect(gateway).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([
+    { settingVersion: 9 },
+    { windowHours: 72 },
+    { shortfallPolicy: 'REFER' },
+    { minQuantity: 1 },
+    { recordedAt: null },
+    { organizationId: 'ORG-B' },
+  ])('never confirms a mismatched receipt %j', async (override) => {
+    const form = await edit();
+    answer({ ...saved, ...override }, 201);
+    expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'UNCONFIRMED' });
   });
 });

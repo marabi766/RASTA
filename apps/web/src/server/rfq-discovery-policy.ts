@@ -75,3 +75,17 @@ export function discoveryCapabilities(authority: TokenAuthority | null): {
     issuer,
   };
 }
+
+// Mirror PROCUREMENT_AGGREGATION_SETTING_ROLES independently of the RFQ module.
+// A settings writer may read the effective version even without demand access.
+export function aggregationSettingAccess(
+  authority: TokenAuthority | null,
+): 'read' | 'write' | null {
+  if (!authority?.organizationId || !discoveryPolicy().procurement) return null;
+  const writers = roleList.safeParse(
+    splitRoles(process.env.WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES ?? 'ORGANIZATION_ADMIN'),
+  );
+  if (!writers.success) return null;
+  if (hasProcurementRole(authority.roles, writers.data)) return 'write';
+  return canUseDemands(authority.roles, webServerEnv()) ? 'read' : null;
+}
