@@ -128,9 +128,13 @@ export class QuotationService {
     try {
       this.access.assertQuotationSupplier();
     } catch (error) {
-      if (!(error instanceof RastaError)) throw error;
-      // Conceal the RFQ from excluded callers after auditing. Missing supplier grants stay 403.
-      refusal = error.code === ERROR_CODES.FORBIDDEN ? RastaError.notFound('Rfq', rfqId) : error;
+      if (
+        !(error instanceof RastaError) ||
+        (error.code !== ERROR_CODES.FORBIDDEN && error.code !== ERROR_CODES.INSUFFICIENT_ROLE)
+      ) {
+        throw error;
+      }
+      refusal = error;
     }
 
     const result = await this.prisma.transaction(async (tx) => {
@@ -151,11 +155,12 @@ export class QuotationService {
           accessedAt: at.toISOString(),
         },
       });
-      return projection;
+      return { ...projection, isBuyer: row.organizationId === organizationId };
     });
-    if (!result) throw RastaError.notFound('Rfq', rfqId);
-    if (refusal) throw refusal;
-    if (result.outcome === 'DENIED') throw RastaError.notFound('Rfq', rfqId);
+    // Only the buyer may learn about a missing grant on its own RFQ. A foreign
+    // invitation can justify a denial audit, but must never change the response.
+    if (result?.isBuyer && refusal?.code === ERROR_CODES.INSUFFICIENT_ROLE) throw refusal;
+    if (!result || result.outcome === 'DENIED') throw RastaError.notFound('Rfq', rfqId);
     if (result.outcome === 'EMPTY') return null;
     if (result.outcome !== 'READ') throw RastaError.internal('Quotation receipt is inconsistent');
     return result.receipt;

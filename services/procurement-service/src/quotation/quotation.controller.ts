@@ -78,7 +78,10 @@ export class QuotationController {
     operationId: 'getOwnQuotationReceipt',
     summary: 'Read the invited supplier’s latest receipt, including after closing',
     description:
-      'Returns only receipt metadata, including withdrawal status. Related reads are audited. No quotation is submitted or replayed.',
+      'Returns only receipt metadata, including withdrawal status. After request guards, a caller ' +
+      'without supplier access to another organization’s RFQ receives 404 NOT_FOUND whether ' +
+      'invited or not. Reads and denials are audited only for the buyer or a currently invited ' +
+      'organization. No quotation is submitted or replayed.',
   })
   async readOwnReceipt(
     @Param('id') id: string,

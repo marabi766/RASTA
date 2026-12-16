@@ -180,15 +180,14 @@ describe('supplier receipt recovery after closing', () => {
     expect(enqueue.mock.calls[0][1].payload.outcome).toBe('INCONSISTENT');
   });
   it.each([
-    { roles: ['FLEET_MANAGER'], code: 'INSUFFICIENT_ROLE' },
+    { roles: ['FLEET_MANAGER'] },
     ...['AUDITOR', 'UNION_ADMIN', 'SYSTEM_ADMIN'].map((role) => ({
       roles: ['SUPPLIER', role],
-      code: 'NOT_FOUND',
     })),
-    { roles: ['SUPPLIER'], authType: 'SERVICE' as const, code: 'NOT_FOUND' },
-  ])('refuses revoked or prohibited access %o', async ({ code, ...context }) => {
+    { roles: ['SUPPLIER'], authType: 'SERVICE' as const },
+  ])('conceals the invitation from unauthorized callers %o', async (context) => {
     const { read, receiptSnapshot, enqueue, tx } = setup();
-    await expect(read(context)).rejects.toMatchObject({ code });
+    await expect(read(context)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(receiptSnapshot).toHaveBeenCalledWith(tx, 'ORG_INVITED', rfqId, false);
     expect(enqueue.mock.calls[0][1].payload.outcome).toBe('DENIED');
   });
@@ -199,6 +198,12 @@ describe('supplier receipt recovery after closing', () => {
       code: 'NOT_FOUND',
     });
     expect(enqueue.mock.calls[0][1].payload.outcome).toBe('DENIED');
+    await expect(
+      read({ organizationId: 'ORG_BUYER', roles: ['FLEET_MANAGER'] }),
+    ).rejects.toMatchObject({
+      code: 'INSUFFICIENT_ROLE',
+    });
+    expect(enqueue.mock.calls[1][1].payload.outcome).toBe('DENIED');
   });
   it('leaves no record under a foreign tenant after loss of invitation', async () => {
     const { read, receiptSnapshot, enqueue, tx } = setup();

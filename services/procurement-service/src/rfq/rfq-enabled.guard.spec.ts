@@ -14,9 +14,12 @@ import {
 import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
+import { EventPublisher } from '../events/publisher';
+import { PrismaService } from '../prisma/prisma.service';
 import { QuotationController } from '../quotation/quotation.controller';
-import { QuotationRepository } from '../quotation/quotation.repository';
+import { QuotationRepository, type ReceiptSnapshot } from '../quotation/quotation.repository';
 import { QuotationService } from '../quotation/quotation.service';
+import { DatabaseClock } from '../shared/clock';
 import { IdempotencyStore } from '../shared/idempotency';
 import { ENV } from '../tokens';
 import { AggregationRfqController, RfqController } from './rfq.controller';
@@ -128,6 +131,24 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER']) {
     invitedRecord: jest.fn(async (org: string) => (org === supplier ? { rfq } : null)),
   };
   const findOwn = jest.fn().mockResolvedValue({ id: quotationId });
+  const receiptSnapshot = jest.fn(
+    async (_tx: unknown, org: string, id: string): Promise<ReceiptSnapshot | null> => {
+      if (org !== supplier || id !== rfqId) return null;
+      return {
+        organizationId: buyer,
+        invited: true,
+        quotationId: null,
+        status: null,
+        revision: null,
+        receivedAt: null,
+        withdrawnAt: null,
+        contentCommitment: null,
+        receipt: null,
+      };
+    },
+  );
+  const enqueue = jest.fn();
+  const transaction = async (work: (tx: object) => Promise<unknown>) => work({});
   const module = await Test.createTestingModule({
     controllers: [AggregationRfqController, RfqController, QuotationController],
     providers: [
@@ -145,13 +166,16 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER']) {
       },
       { provide: IdempotencyStore, useValue: { execute } },
       { provide: RfqRepository, useValue: repository },
-      { provide: QuotationRepository, useValue: { findOwn } },
+      { provide: QuotationRepository, useValue: { findOwn, receiptSnapshot } },
+      { provide: PrismaService, useValue: { transaction } },
+      { provide: DatabaseClock, useValue: { now: () => rfq.issuedAt } },
+      { provide: EventPublisher, useValue: { enqueue } },
     ],
   })
     .useMocker(() => ({}))
     .compile();
   const quotations = module.get(QuotationService);
-  const receipt = jest.spyOn(quotations, 'readOwnReceipt').mockResolvedValue(null);
+  const receipt = jest.spyOn(quotations, 'readOwnReceipt');
   const hasher = jest.spyOn(quotations, 'requestHasher');
   const app = module.createNestApplication({ logger: false });
   app.enableVersioning({ type: VersioningType.URI });
@@ -159,7 +183,21 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER']) {
   const context = new RequestContextMiddleware();
   app.use(context.use.bind(context));
   await app.init();
-  return { app, execute, calls: [execute, receipt, hasher, findOwn, ...Object.values(repository)] };
+  return {
+    app,
+    execute,
+    receiptSnapshot,
+    enqueue,
+    calls: [
+      execute,
+      receipt,
+      hasher,
+      findOwn,
+      receiptSnapshot,
+      enqueue,
+      ...Object.values(repository),
+    ],
+  };
 }
 
 function api(app: INestApplication, org: string) {
@@ -168,6 +206,79 @@ function api(app: INestApplication, org: string) {
     .set('Authorization', `Bearer ${org}`)
     .set('Idempotency-Key', 'test-key');
 }
+
+it('conceals foreign invitations on receipt reads and audits only the related denial', async () => {
+  const { app, receiptSnapshot, enqueue } = await start(profile('procurement', 'rfq'), [
+    'FLEET_MANAGER',
+  ]);
+  try {
+    const client = api(app, supplier);
+    const invited = await client.get(mine);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    const uninvited = await api(app, otherSupplier).get(mine);
+    const absent = mine.replace(rfqId, 'RFQ_01H00000000000000000000001');
+    const missing = await client.get(absent);
+    receiptSnapshot.mockResolvedValueOnce(null);
+    const revoked = await client.get(mine);
+    for (const response of [invited, uninvited, revoked, missing]) {
+      expect(response.status).toBe(404);
+      expect(response.body).toStrictEqual({
+        code: 'NOT_FOUND',
+        message: 'Rfq not found',
+        path: response === missing ? absent : mine,
+        correlationId: expect.any(String),
+        timestamp: expect.any(String),
+      });
+    }
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(expect.anything(), {
+      eventName: 'QUOTATION_ACCESSED',
+      aggregateId: rfqId,
+      organizationId: buyer,
+      occurredAt: rfq.issuedAt,
+      payload: {
+        rfqId,
+        organizationId: buyer,
+        action: 'READ_OWN_RECEIPT',
+        outcome: 'DENIED',
+        accessedAt: rfq.issuedAt.toISOString(),
+      },
+    });
+  } finally {
+    await app.close();
+  }
+});
+
+it('returns only receipt metadata to the invited supplier and conceals a revoked invitation', async () => {
+  const { app, receiptSnapshot, enqueue } = await start(profile('procurement', 'rfq'));
+  try {
+    const metadata = {
+      quotationId,
+      status: 'SUBMITTED',
+      revision: 1,
+      receivedAt: rfq.issuedAt,
+      withdrawnAt: null,
+      receipt: 'a'.repeat(64),
+      contentCommitment: 'b'.repeat(64),
+    };
+    receiptSnapshot.mockResolvedValueOnce({ ...metadata, organizationId: buyer, invited: true });
+    const client = api(app, supplier);
+    const response = await client.get(mine).expect(200);
+    expect(response.headers['cache-control']).toBe('private, no-store');
+    expect(response.body).toStrictEqual({
+      ...metadata,
+      rfqId,
+      receivedAt: rfq.issuedAt.toISOString(),
+    });
+    expect(enqueue.mock.calls[0][1].payload.outcome).toBe('READ');
+    receiptSnapshot.mockResolvedValueOnce(null);
+    await client.get(mine).expect(404);
+    await api(app, otherSupplier).get(mine).expect(404);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  } finally {
+    await app.close();
+  }
+});
 
 it.each(['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'])(
   'blocks an invited supplier with %s before claiming or replaying a quotation key',
