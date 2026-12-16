@@ -13,6 +13,7 @@ import { idempotentRequest, type ClaimFence, type IdempotentRequest } from '../s
 import { EnvKekProvider } from './key-provider';
 import { openingProposalSchema, type OpeningResult, type OpeningProposal } from './opening.dto';
 import { RfqOpeningService } from './opening.service';
+import { RfqRepository } from './rfq.repository';
 
 const id = 'RFQ_' + '1'.repeat(26);
 const organizationId = 'ORG_' + '2'.repeat(26);
@@ -204,11 +205,14 @@ function fixture(forge = false) {
         version: rfq.version + 1,
       }),
     );
-  const repository = { findRfq: jest.fn().mockResolvedValue(rfq), lockRfq, moveRfq };
   const prisma = {
     client: tx,
     transaction: async (work: (t: typeof tx) => Promise<unknown>) => work(tx),
   };
+  const repository = Object.assign(
+    new RfqRepository(prisma as unknown as ConstructorParameters<typeof RfqRepository>[0]),
+    { findRfq: jest.fn().mockResolvedValue(rfq), lockRfq, moveRfq },
+  );
   const targets = new Map<string, string>();
   const saved = new Map<string, OpeningResult>();
   const execute = async (
@@ -230,6 +234,7 @@ function fixture(forge = false) {
     saved.set(key, result);
     return { result };
   };
+  const accessKey = jest.fn(execute);
   const service = new RfqOpeningService(
     ...([
       new ProcurementAccess(env),
@@ -240,7 +245,7 @@ function fixture(forge = false) {
       keys,
       { now },
       publisher,
-      { execute },
+      { execute: accessKey },
       env,
     ] as unknown as ConstructorParameters<typeof RfqOpeningService>),
   );
@@ -309,6 +314,7 @@ function fixture(forge = false) {
   };
   return {
     call,
+    accessKey,
     propose,
     withdraw,
     sign,
@@ -390,7 +396,10 @@ describe('RFQ opening', () => {
   it('refuses to sign if the locked clock rolls back before closure', async () => {
     const f = fixture();
     f.read.mockResolvedValue(snapshot(closedAt.toISOString()));
-    f.now.mockResolvedValueOnce(closedAt).mockResolvedValue(new Date(closedAt.getTime() - 1));
+    f.now
+      .mockResolvedValueOnce(closedAt)
+      .mockResolvedValueOnce(closedAt)
+      .mockResolvedValue(new Date(closedAt.getTime() - 1));
     await expectRefusal(f);
     expect(f.sign).not.toHaveBeenCalled();
   });
@@ -413,6 +422,7 @@ describe('RFQ opening', () => {
     const f = fixture();
     const proposal = await f.propose();
     f.now
+      .mockResolvedValueOnce(openingTime)
       .mockResolvedValueOnce(openingTime)
       .mockResolvedValueOnce(openingTime)
       .mockResolvedValueOnce(new Date(atOffset(-1)));
@@ -801,6 +811,132 @@ describe('RFQ opening', () => {
   });
 
   describe.each([
+    ['proposal', first],
+    ['confirmation', second],
+  ] as const)('%s caller', (_step, actor) => {
+    it.each(['token bidder', 'live bidder', 'revoked'])(
+      'denies %s before key access for reused keys and fresh or stale versions',
+      async (reason) => {
+        const f = fixture();
+        const signed = await f.propose();
+        const proposal = actor === second ? signed : undefined;
+        const context =
+          reason === 'token bidder' ? { organizationIds: [organizationId, supplier] } : {};
+        if (reason === 'revoked') f.read.mockResolvedValue(snapshot(undefined, []));
+        if (reason === 'live bidder')
+          f.read.mockResolvedValue(
+            snapshot(undefined, [
+              { organizationId, roles },
+              { organizationId: supplier, roles: [] },
+            ]),
+          );
+        for (const [key, version] of [
+          ['propose-key', 2],
+          ['fresh-key', 1],
+          ['fresh-key', 2],
+        ] as const) {
+          for (const fn of [
+            f.accessKey,
+            f.fetchChain,
+            f.sign,
+            f.lockRfq,
+            f.enqueue,
+            f.tx.quotation.findMany,
+          ])
+            fn.mockClear();
+          await expect(f.call(actor, proposal, context, key, version)).rejects.toMatchObject({
+            status: 403,
+            code: 'FORBIDDEN',
+            ...(reason === 'revoked' ? {} : { details: [{ code: 'CONFLICT_OF_INTEREST' }] }),
+          });
+          expect(f.tx.quotation.findMany.mock.calls).toEqual([
+            [
+              {
+                where: { organizationId, rfqId: id },
+                select: { supplierOrganizationId: true },
+              },
+            ],
+          ]);
+          for (const fn of [f.accessKey, f.fetchChain, f.sign, f.unwrap, f.moveRfq, f.lockRfq])
+            expect(fn).not.toHaveBeenCalled();
+          expect(f.enqueue).toHaveBeenCalledTimes(1);
+          expect(f.enqueue).toHaveBeenCalledWith(
+            f.tx,
+            expect.objectContaining({
+              eventName: 'RFQ_OPENING',
+              payload: {
+                rfqId: id,
+                organizationId,
+                rfqVersion: f.rfq.version,
+                actorId: actor,
+                outcome: 'DENIED',
+                refusalCode: 'FORBIDDEN',
+              },
+            }),
+          );
+        }
+      },
+    );
+  });
+
+  it.each(['token', 'live'])(
+    'denies a first bid arriving during identity verification (%s conflict)',
+    async (source) => {
+      const f = fixture();
+      f.rfq.status = 'PUBLISHED';
+      f.tx.quotation.findMany.mockResolvedValueOnce([]);
+      if (source === 'live')
+        f.read.mockResolvedValue(
+          snapshot(undefined, [
+            { organizationId, roles },
+            { organizationId: supplier, roles: [] },
+          ]),
+        );
+      const context = source === 'token' ? { organizationIds: [organizationId, supplier] } : {};
+      await expect(f.call(first, undefined, context)).rejects.toMatchObject({
+        status: 403,
+        details: [{ code: 'CONFLICT_OF_INTEREST' }],
+      });
+      expect(f.accessKey).not.toHaveBeenCalled();
+      expect(f.enqueue).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('retains the stale version error for an authorized caller', async () => {
+    const f = fixture();
+    await expect(f.call(first, undefined, {}, 'fresh-key', 1)).rejects.toMatchObject({
+      status: 409,
+      code: 'OPTIMISTIC_LOCK_FAILED',
+    });
+    expect(f.accessKey).toHaveBeenCalledTimes(1);
+    expect(f.fetchChain).not.toHaveBeenCalled();
+    expect(f.saved.size).toBe(0);
+  });
+
+  it.each(['fresh-key', 'propose-key'])(
+    'rechecks revocation before version checks after waiting on %s',
+    async (key) => {
+      const f = fixture();
+      const proposal = await f.propose();
+      const replay = key === 'propose-key';
+      if (replay) f.saved.set(key, { ...proposal, version: 3 });
+      f.accessKey.mockClear();
+      f.read.mockResolvedValueOnce(snapshot()).mockResolvedValue(snapshot(undefined, []));
+      await expect(f.call(first, undefined, {}, key, replay ? 2 : 1)).rejects.toMatchObject({
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+      expect(f.accessKey).toHaveBeenCalledTimes(1);
+      expect(f.enqueue).toHaveBeenLastCalledWith(
+        f.tx,
+        expect.objectContaining({
+          payload: expect.objectContaining({ outcome: 'DENIED', refusalCode: 'FORBIDDEN' }),
+        }),
+      );
+    },
+  );
+
+  describe.each([
     ['stale', snapshot('2001-01-01T00:00:00.000Z'), 503, 'UPSTREAM_UNAVAILABLE'],
     ['future', snapshot('2099-01-01T00:00:00.000Z'), 503, 'UPSTREAM_UNAVAILABLE'],
     ['too old by 1ms', snapshot(atOffset(-maxAge - 1)), 503, 'UPSTREAM_UNAVAILABLE'],
@@ -830,11 +966,13 @@ describe('RFQ opening', () => {
         const proposal = actor === second ? await f.propose() : undefined;
         if (replay) await f.call(actor, proposal);
         const saved = new Map(f.saved);
+        f.accessKey.mockClear();
         f.unwrap.mockClear();
         f.moveRfq.mockClear();
         f.enqueue.mockClear();
         f.read.mockImplementation(async (user: string) => (user === who ? rejected : snapshot()));
         await expect(f.call(actor, proposal)).rejects.toMatchObject({ status, code });
+        if (actor === who) expect(f.accessKey).not.toHaveBeenCalled();
         expect(f.unwrap).not.toHaveBeenCalled();
         expect(f.moveRfq).not.toHaveBeenCalled();
         expect(f.saved).toEqual(saved);
@@ -874,6 +1012,7 @@ describe('RFQ opening', () => {
         user === who ? snapshot(atOffset(-maxAge)) : snapshot(),
       );
       f.now
+        .mockResolvedValueOnce(openingTime)
         .mockResolvedValueOnce(openingTime)
         .mockResolvedValueOnce(openingTime)
         .mockResolvedValue(new Date(openingTime.getTime() + 1));
@@ -950,7 +1089,7 @@ describe('RFQ opening', () => {
     await expect(f.call(first, undefined, { organizationId: supplier })).rejects.toMatchObject({
       status: 404,
     });
-    for (const fn of [f.fetchChain, f.read, f.enqueue, f.tx.quotation.findMany])
+    for (const fn of [f.accessKey, f.fetchChain, f.read, f.enqueue, f.tx.quotation.findMany])
       expect(fn).not.toHaveBeenCalled();
   });
   it.each([

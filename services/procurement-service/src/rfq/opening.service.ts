@@ -107,6 +107,14 @@ export class RfqOpeningService {
       this.access.assertRfqBuyerRole(caller, 'read');
       this.requireRole(caller.roles);
       const identity = [actor.userId, hash(id, actor.issuer), hash(id, actor.subject)];
+      // Even a rejected claim can reveal key reuse. Check only bidder IDs here, then
+      // authorize again against the opening rows after any idempotency wait.
+      await this.live(
+        actor.userId,
+        rfq,
+        await this.repository.bidderIds(rfq),
+        context.organizationIds,
+      );
       const { result } = await this.store.execute<OpeningResult>(
         OPEN_ENDPOINT,
         request,
@@ -115,6 +123,10 @@ export class RfqOpeningService {
         (fence) => this.execute(rfq, dto, actor, fence),
         {
           project: async (stored, targetId) => {
+            const current = await this.repository.findRfq(id);
+            if (!current || current.id !== id) throw RastaError.notFound('Rfq', id);
+            assertOwnedBy(current, caller, 'Rfq');
+            const { rows, membershipTimes } = await this.authorize(current, actor);
             const checked = (dto.proposal ? openedSchema : openingProposalSchema).safeParse(stored);
             if (
               !checked.success ||
@@ -122,10 +134,6 @@ export class RfqOpeningService {
             )
               invalidOpeningResult();
             if (checked.data.rfqId !== id) throw RastaError.notFound('Rfq', id);
-            const current = await this.repository.findRfq(id);
-            if (!current || current.id !== id) throw RastaError.notFound('Rfq', id);
-            assertOwnedBy(current, caller, 'Rfq');
-            const { rows, membershipTimes } = await this.authorize(current, actor);
             const proposal = 'proposedBy' in checked.data ? checked.data : dto.proposal;
             // Older completions have no independent salt binding. Always verify the signed
             // proposal and both committed actors, even when the binding matches.
@@ -195,14 +203,22 @@ export class RfqOpeningService {
 
   private async live(
     userId: string,
-    organizationId: string,
+    rfq: Rfq,
     suppliers: Set<string>,
+    tokenOrganizations: readonly string[],
   ): Promise<string> {
+    if (tokenOrganizations.some((id) => suppliers.has(id))) conflict();
     const { memberships, asOf } = await this.memberships.read(userId).catch(() => {
       throw RastaError.upstreamUnavailable('identity-service');
     });
+    // A first bid can arrive while identity responds on a still-published RFQ.
+    if (rfq.status === 'PUBLISHED') {
+      suppliers = await this.repository.bidderIds(rfq);
+      if (tokenOrganizations.some((id) => suppliers.has(id))) conflict();
+    }
     assertFreshMemberships(asOf, await this.clock.now(this.prisma.client), this.env);
     if (memberships.some((m) => suppliers.has(m.organizationId))) conflict();
+    const { organizationId } = rfq;
     const roles = memberships.find((m) => m.organizationId === organizationId)?.roles ?? [];
     this.requireRole(roles);
     this.access.assertRfqBuyerRole({ organizationId, roles }, 'read');
@@ -215,8 +231,7 @@ export class RfqOpeningService {
   ): Promise<{ rows: Quotation[]; membershipTimes: string[] }> {
     const rows = await openingRows(this.prisma.client, rfq);
     const suppliers = new Set(rows.map((row) => row.supplierOrganizationId));
-    if (getContext().organizationIds.some((id) => suppliers.has(id))) conflict();
-    const asOf = await this.live(actor.userId, rfq.organizationId, suppliers);
+    const asOf = await this.live(actor.userId, rfq, suppliers, getContext().organizationIds);
     return { rows, membershipTimes: [asOf] };
   }
 
@@ -236,8 +251,8 @@ export class RfqOpeningService {
   ): Promise<OpeningResult> {
     const { id, organizationId } = rfq;
     const { proposal, expectedVersion } = dto;
-    assertClosed(rfq, expectedVersion);
     const { rows, membershipTimes } = await this.authorize(rfq, actor);
+    assertClosed(rfq, expectedVersion);
     const audit = await this.receipts(rfq);
     const snapshot = await openingSnapshot(this.prisma.client, rfq, rows, audit, this.keys);
     if (proposal) {
@@ -361,8 +376,9 @@ export class RfqOpeningService {
       throw RastaError.forbidden('Opening requires two distinct people');
     return this.live(
       p.proposedBy,
-      rfq.organizationId,
+      rfq,
       new Set(rows.map((row) => row.supplierOrganizationId)),
+      [], // The request token belongs to the confirmer, not the proposer.
     );
   }
 
