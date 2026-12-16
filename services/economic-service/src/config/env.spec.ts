@@ -1,5 +1,6 @@
 import { EnvValidationError, envEnumProbes } from '@rasta/config';
 import { corsOrigins, economicEnvSchema, loadEconomicEnv } from './env';
+import { TEST_PROVINCE } from '../../test/province';
 import { economicOperationBudgets } from './operation-budgets';
 import { withUtcSession } from '@rasta/config';
 
@@ -15,6 +16,7 @@ import { withUtcSession } from '@rasta/config';
  */
 /** Everything the schema demands, with nothing optional decided. */
 const base = {
+  RASTA_PROVINCE_PROFILE: TEST_PROVINCE,
   DATABASE_URL: 'postgresql://u:p@localhost:5432/rasta_economic?schema=public',
   KAFKA_BROKERS: 'localhost:9092',
   OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
@@ -27,6 +29,22 @@ const base = {
 } as NodeJS.ProcessEnv;
 
 describe('loadEconomicEnv', () => {
+  it('exposes a single immutable deployment selection from the supplied source', () => {
+    const { RASTA_PROVINCE_PROFILE: profile } = loadEconomicEnv(base);
+    expect(profile).toEqual(JSON.parse(TEST_PROVINCE));
+    expect(Object.isFrozen(profile)).toBe(true);
+    expect(Object.isFrozen(profile.modules)).toBe(true);
+  });
+
+  it.each([undefined, 'private-sentinel', '{"provinceId":"test","modules":["rfq"]}'])(
+    'rejects a missing, malformed or incomplete deployment profile at startup (case %#)',
+    (profile) => {
+      const load = (): unknown => loadEconomicEnv({ ...base, RASTA_PROVINCE_PROFILE: profile });
+      expect(load).toThrow(EnvValidationError);
+      expect(load).not.toThrow(/private-sentinel/);
+    },
+  );
+
   it('fills in this service’s own identity and port', () => {
     const env = loadEconomicEnv(base);
 

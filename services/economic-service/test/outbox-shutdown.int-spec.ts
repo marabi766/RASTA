@@ -19,6 +19,7 @@ import { ulid } from 'ulid';
 import { AppModule } from '../src/app.module';
 import { ENV, SOURCE_FACTS } from '../src/tokens';
 import { loadEconomicEnv, SERVICE_NAME, type EconomicEnv } from '../src/config/env';
+import { TEST_PROVINCE } from './province';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PrismaOutboxStore } from '../src/outbox/outbox.store';
 import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliation.sweeper';
@@ -205,6 +206,7 @@ async function boot(options: {
 }): Promise<Booted> {
   const source: NodeJS.ProcessEnv = {
     ...process.env,
+    RASTA_PROVINCE_PROFILE: TEST_PROVINCE,
     NODE_ENV: 'test',
     DATABASE_URL: databaseUrl(),
     KAFKA_BROKERS: process.env.KAFKA_BROKERS ?? 'localhost:9092',

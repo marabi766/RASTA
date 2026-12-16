@@ -1,4 +1,5 @@
 import { loadEconomicEnv, type EconomicEnv } from '../config/env';
+import { TEST_PROVINCE } from '../../test/province';
 import { Logger } from '@nestjs/common';
 import { WorkerAbandonedError } from '@rasta/nest-common';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -27,6 +28,7 @@ const NO_CURSOR = { missing: null, stale: null };
 
 describe('PaymentReconciliationSweeper', () => {
   const env: EconomicEnv = loadEconomicEnv({
+    RASTA_PROVINCE_PROFILE: TEST_PROVINCE,
     DATABASE_URL: 'postgresql://u:p@localhost:5432/rasta_economic?schema=public',
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',

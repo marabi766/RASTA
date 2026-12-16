@@ -16,6 +16,7 @@ import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer'
 import { AppModule, economicLogger } from '../src/app.module';
 import { ENV, LOGGER, PAYMENT_PROVIDER } from '../src/tokens';
 import { loadEconomicEnv, type EconomicEnv } from '../src/config/env';
+import { TEST_PROVINCE } from './province';
 import type { PaymentProvider } from '../src/payment/provider';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { databaseUrl, PLATFORM_ORGANIZATION_ID } from './helpers';
@@ -164,6 +165,7 @@ const decodeClaims = (token: string): TestClaims => {
  * deployment uses, and worth exercising rather than bypassing.
  */
 function applyEnvironment(): void {
+  process.env.RASTA_PROVINCE_PROFILE = TEST_PROVINCE;
   process.env.DATABASE_URL = databaseUrl();
   process.env.SERVICE_NAME ??= 'economic-service';
   process.env.PORT ??= '3112';

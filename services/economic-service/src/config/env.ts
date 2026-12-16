@@ -9,6 +9,8 @@ import {
   fixedEnvMessages,
   kafkaEnvSchema,
   loadEnv,
+  loadProvinceProfile,
+  type ProvinceProfile,
   outboxPurgeEnvSchema,
   serviceUrlSchema,
 } from '@rasta/config';
@@ -370,6 +372,7 @@ export const ECONOMIC_ENV_MESSAGES = seal();
 export type EconomicEnvInput = z.infer<typeof economicEnvSchema>;
 
 export type EconomicEnv = Omit<EconomicEnvInput, 'ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE'> & {
+  readonly RASTA_PROVINCE_PROFILE: ProvinceProfile;
   /** Resolved: never unset once loaded (`settlementRequiresCommissionRule`). */
   ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE: boolean;
 };
@@ -391,6 +394,7 @@ export function loadEconomicEnv(source: NodeJS.ProcessEnv = process.env): Econom
   assertFourEyesOptOut(source, env);
   return {
     ...env,
+    RASTA_PROVINCE_PROFILE: loadProvinceProfile(source),
     ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE: settlementRequiresCommissionRule(source, env),
   };
 }

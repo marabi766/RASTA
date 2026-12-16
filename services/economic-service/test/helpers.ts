@@ -15,6 +15,7 @@ import { IdempotentAnswer } from '../src/shared/idempotency';
 import { SettlementService } from '../src/settlement/settlement.service';
 import { PaymentReconciliationRepository } from '../src/payment/payment-reconciliation.repository';
 import { loadEconomicEnv, type EconomicEnv } from '../src/config/env';
+import { TEST_PROVINCE } from './province';
 import type {
   HierarchyQuestion,
   OrganizationHierarchy,
@@ -137,6 +138,7 @@ export function testEnv(): EconomicEnv {
     FLEET_SERVICE_URL: 'http://127.0.0.1:9',
     CONTRACT_SERVICE_URL: 'http://127.0.0.1:9',
     ...process.env,
+    RASTA_PROVINCE_PROFILE: TEST_PROVINCE,
     // asActor uses this existing fixture issuer: inherited host settings must not split identities.
     OIDC_ISSUER_URL: ITEST_ISSUER,
     DATABASE_URL: databaseUrl(),

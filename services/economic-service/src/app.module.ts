@@ -51,6 +51,7 @@ import { WalletController } from './wallet/wallet.controller';
 import { LedgerBalanceAudit } from './wallet/balance-audit';
 import { TransactionRepository } from './transaction/transaction.repository';
 import { TransactionService } from './transaction/transaction.service';
+import { ProvinceGuard } from './province.guard';
 import { TransactionController } from './transaction/transaction.controller';
 import { InternalObligationController } from './transaction/internal-obligation.controller';
 import { StatementObligationService } from './transaction/statement-obligation';
@@ -484,6 +485,7 @@ export function economicLogger(
     // service nothing opts out except the probes.
     { provide: APP_GUARD, useClass: AuthGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
+    { provide: APP_GUARD, useClass: ProvinceGuard },
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
   ],
 })
