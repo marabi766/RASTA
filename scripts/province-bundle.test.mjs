@@ -17,7 +17,8 @@ import { test } from 'node:test';
 const shared = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
 const combined = [...shared, 'economic', 'marketplace', 'procurement', 'supplier'];
 const marker = 'offline-private-canary';
-const url = 'postgresql://rasta_asset:' + marker + '@db.invalid/rasta_asset';
+const assetServer = 'postgresql://rasta_asset:' + marker + '@db.invalid';
+const url = assetServer + '/rasta_asset';
 const config = resolve(import.meta.dirname, '../packages/config/dist/index.js');
 
 /** @param {string[]} modules */
@@ -183,7 +184,9 @@ test('launch guard binds the province and accepts only its own runtime role', (t
   for (const extra of [
     { DATABASE_URL_ASSET: undefined },
     { DATABASE_URL_ASSET: marker },
+    { DATABASE_URL_ASSET: url.replace('postgresql:', 'https:') },
     { DATABASE_URL_ASSET: url.replace('rasta_asset', 'rasta_identity') },
+    { PGDATABASE: 'rasta_identity' },
     { DATABASE_URL: url },
     { DATABASE_URL_INVENTORY: url },
     { OTHER: url.replace('rasta_asset', 'rasta_asset_migrator') },
@@ -196,6 +199,41 @@ test('launch guard binds the province and accepts only its own runtime role', (t
     assert.equal(result.stdout, '');
     assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
   }
+});
+
+test('launch guard requires one explicit restore target for the runtime role', async (t) => {
+  const { pack, start } = fixture(t);
+  assert.equal(pack(['parts', 'procurement', 'rfq']).status, 0);
+  for (const target of [
+    '',
+    '/',
+    '/rasta_identity',
+    '/unlisted',
+    '/rasta_asset/',
+    '/rasta_asset/rasta_identity',
+    '/rasta_asset%2Frasta_identity',
+    '/rasta_identity/../rasta_asset',
+    '/unlisted/%2e%2e/rasta_asset',
+    '/rasta_asset#rasta_identity',
+    '/rasta_asset?dbname=rasta_identity',
+    '/rasta_asset?db=unlisted',
+    '/rasta_asset?database=rasta_asset&data%62ase=unlisted',
+    '/rasta_asset?DBNAME=rasta_asset',
+    '/rasta_asset?service=other',
+    '/rasta_asset?user=rasta_asset',
+  ]) {
+    await t.test(target || 'absent path', () => {
+      const result = start('asset-service', { DATABASE_URL_ASSET: assetServer + target });
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+    });
+  }
+  const matching = start('asset-service', {
+    DATABASE_URL_ASSET: url.replace('postgresql:', 'postgres:') + '?schema=public&sslmode=require',
+  });
+  assert.equal(matching.status, 0, matching.stderr);
+  assert.equal(matching.stdout, 'production');
 });
 
 const assetEnv = { DATABASE_URL_ASSET: url };

@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 
 const WEB_PACKAGE = '@rasta/web';
 const DATABASE_PREFIX = 'DATABASE_URL_';
+const TARGET_PARAMETERS = new Set(['user', 'database', 'dbname', 'db', 'service']);
 
 /**
  * @param {{provinceId: string, modules: readonly string[]}} profile
@@ -50,21 +51,27 @@ function checkRuntime(config, packageName, selection, env) {
   for (const [name, value] of Object.entries(env)) {
     if (name === own) continue;
     if (
-      /^(DATABASE_URL|POSTGRES_PASSWORD|PGUSER|PGSERVICE|PGPASSFILE)/i.test(name) ||
+      /^(DATABASE_URL|POSTGRES_PASSWORD|PGUSER|PGDATABASE|PGSERVICE|PGPASSFILE)/i.test(name) ||
       /^postgres(?:ql)?:/i.test(value?.trimStart() ?? '')
     ) {
       throw new Error('Unexpected database setting.');
     }
   }
   if (own !== null) {
-    const url = new URL(env[own] ?? '');
-    const role = 'rasta_' + own.slice(DATABASE_PREFIX.length).toLowerCase();
+    const value = env[own] ?? '';
+    const url = config.readUrl(value);
+    // matchRestoreTargets uses the same service stem for the database as for the role.
+    const owner = 'rasta_' + own.slice(DATABASE_PREFIX.length).toLowerCase();
+    // Check the literal path too. URL parsing collapses dot segments, including %2e%2e.
+    const rawPath = /^postgres(?:ql)?:\/\/[^/?#]+(\/[^?#]*)/i.exec(value)?.[1];
     if (
-      !['postgres:', 'postgresql:'].includes(url.protocol) ||
-      url.username !== role ||
-      url.searchParams.has('user')
+      url.username !== owner ||
+      rawPath !== '/' + owner ||
+      url.pathname !== rawPath ||
+      value.includes('#') ||
+      [...url.searchParams.keys()].some((key) => TARGET_PARAMETERS.has(key.toLowerCase()))
     ) {
-      throw new Error('Expected the service runtime role.');
+      throw new Error('Expected the service runtime role and database.');
     }
   }
 }
