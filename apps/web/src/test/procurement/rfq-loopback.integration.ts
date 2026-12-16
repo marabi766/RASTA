@@ -1,9 +1,11 @@
 /** @jest-environment node */
 import { fork, type ChildProcess } from 'node:child_process';
-import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
+import { finished } from 'node:stream/promises';
+import { format } from 'node:util';
 import { expectNotDisclosed } from '@rasta/testing';
 import { SignJWT } from 'jose';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -11,12 +13,23 @@ import { credentialFetch } from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
 import { callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
-import type { WebSession } from '@/server/session';
+import { LOGIN_ATTEMPT_COOKIE } from '@/server/login-attempt';
+import type { TokenResponse } from '@/server/oidc';
+import { SESSION_COOKIE, type WebSession } from '@/server/session';
 import { tenantCredential } from '@/server/session-organization';
+import { GET as login } from '@/app/auth/login/route';
+import { GET as callback } from '@/app/auth/callback/route';
+import LoginPage from '@/app/login/page';
 import DiscoveryPage from '@/app/procurement/discovery/page';
 import RfqPage from '@/app/procurement/discovery/[id]/page';
 
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+let mockSessionCookie: string | undefined;
+jest.mock('next/headers', () => ({
+  cookies: async () => ({
+    get: (name: string) =>
+      name === SESSION_COOKIE && mockSessionCookie ? { value: mockSessionCookie } : undefined,
+  }),
+}));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('next/navigation', () => ({
@@ -28,26 +41,65 @@ jest.mock('next/navigation', () => ({
 
 const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const header = { kid: 'fixture', alg: 'RS256' };
-const jwks = createServer((_req, res) => {
+let exchange: { challenge: string; tokens: TokenResponse } | undefined;
+const provider = createServer((req, res) => {
   res.setHeader('content-type', 'application/json');
-  res.end(JSON.stringify({ keys: [{ ...publicKey.export({ format: 'jwk' }), ...header }] }));
+  if (
+    req.method === 'GET' &&
+    ['/certs', '/protocol/openid-connect/certs'].includes(req.url ?? '')
+  ) {
+    res.end(JSON.stringify({ keys: [{ ...publicKey.export({ format: 'jwk' }), ...header }] }));
+    return;
+  }
+  if (req.method !== 'POST' || req.url !== '/protocol/openid-connect/token') {
+    res.writeHead(404).end();
+    return;
+  }
+  let body = '';
+  req.setEncoding('utf8').on('data', (chunk: string) => {
+    body += chunk;
+  });
+  req.on('end', () => {
+    const form = new URLSearchParams(body);
+    const verifier = form.get('code_verifier');
+    const pending = exchange;
+    exchange = undefined;
+    if (
+      !pending ||
+      !verifier ||
+      form.get('code') !== 'fixture' ||
+      createHash('sha256').update(verifier).digest('base64url') !== pending.challenge
+    ) {
+      res.writeHead(400).end();
+      return;
+    }
+    res.end(JSON.stringify(pending.tokens));
+  });
 });
+const origin = 'http://localhost:3200';
+let issuer: string;
 let child: ChildProcess;
 let baseUrl: string;
 let accessToken: string;
 const subject = 'USR-APITEST-12345678';
-const session = jest.mocked(currentSession);
-const sealed =
-  /۹۸۷۶۵۴۳۲۱|sealed-marker|answer-marker|\b987654321\b|unitPriceMinor|ciphertext|quotations/i;
+const secrets =
+  /۹۸۷[,٬]?۶۵۴[,٬]?۳۲۱|sealed-marker|answer-marker|987[,٬]?654[,٬]?321|unitPriceMinor|ciphertext/i;
+const sealed = new RegExp(secrets.source + '|quotations', 'i');
 const buyerOnly = /ORG-PRIVATE|invitedSupplierOrganizationIds|"cancelReason"/;
-beforeAll(async () => {
-  jwks.listen(0, '127.0.0.1');
-  await once(jwks, 'listening');
-  const address = jwks.address();
-  if (!address || typeof address === 'string') throw new Error('JWKS unavailable');
-  const issuer = 'http://127.0.0.1:' + address.port;
-  accessToken = await new SignJWT({
-    org_id: 'ORG-A',
+type Observation = {
+  hop: 'gateway' | 'procurement';
+  buyerRequest: boolean;
+  url: string;
+  status: number;
+  body: string;
+  headers: object;
+};
+const observed: Observation[] = [];
+let logs = '';
+
+function signAccessToken(org: string): Promise<string> {
+  return new SignJWT({
+    org_id: org,
     org_ids: ['ORG-A', 'ORG-B', 'ORG-C', 'ORG-D', 'ORG-E'],
     org_roles: [
       'ORG-A:PROCUREMENT_USER',
@@ -65,11 +117,25 @@ beforeAll(async () => {
     .setIssuedAt()
     .setExpirationTime('5m')
     .sign(privateKey);
+}
+beforeAll(async () => {
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  const address = provider.address();
+  if (!address || typeof address === 'string') throw new Error('Issuer unavailable');
+  issuer = 'http://127.0.0.1:' + address.port;
+  accessToken = await signAccessToken('ORG-A');
   child = fork('test/rfq-loopback.ts', [], {
+    silent: true,
     cwd: resolve(process.cwd(), '../../services/procurement-service'),
     execArgv: ['-r', '@swc-node/register'],
     env: { NODE_ENV: 'test', PATH: process.env.PATH, OIDC_ISSUER_URL: issuer },
   });
+  for (const stream of [child.stdout, child.stderr]) {
+    stream?.setEncoding('utf8').on('data', (chunk: string) => {
+      logs += chunk;
+    });
+  }
   const [url] = await Promise.race([
     once(child, 'message'),
     once(child, 'exit').then(() => {
@@ -79,21 +145,52 @@ beforeAll(async () => {
   if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url))
     throw new Error('Expected loopback gateway');
   baseUrl = url;
+  child.on('message', (message: Observation) => observed.push(message));
   Object.assign(process.env, {
     API_GATEWAY_URL: baseUrl,
     OIDC_ISSUER_URL: issuer,
     OIDC_CLIENT_ID: 'rasta-web',
-    WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+    WEB_PUBLIC_ORIGIN: origin,
     WEB_SESSION_SECRET: randomBytes(32).toString('hex'),
   });
 }, 30000);
 afterAll(async () => {
-  jwks.close();
-  if (child?.connected) {
-    const exit = once(child, 'exit');
-    child.disconnect();
-    expect(await exit).toEqual([0, null]);
+  provider.close();
+  if (!child?.connected) throw new Error('RFQ fixture disconnected prematurely');
+  const exit = once(child, 'exit');
+  const drained = [child.stdout, child.stderr].map((stream) => stream && finished(stream));
+  child.disconnect();
+  expect(await exit).toEqual([0, null]);
+  await Promise.all(drained);
+  for (const hop of ['gateway', 'procurement']) {
+    const statuses = observed.filter((entry) => entry.hop === hop).map((entry) => entry.status);
+    expect(statuses).toEqual(expect.arrayContaining([200, 403, 404, 409, 422]));
+    if (hop === 'gateway') expect(statuses).toContain(401);
   }
+  for (const { body, status, url, headers, buyerRequest } of observed) {
+    expect(typeof body).toBe('string');
+    // Error envelopes include the public /quotations/mine/withdraw route as "path".
+    // Check marker values everywhere and reject the collection key even on that route.
+    expectNotDisclosed(body, status >= 400 ? [secrets, /"quotations"\s*:/i] : [sealed]);
+    if (!buyerRequest) expectNotDisclosed(body, [buyerOnly]);
+    if (status >= 400) expectNotDisclosed(body, [buyerOnly, /product-marker|AGG-1|کیفیت کالا/]);
+    expectNotDisclosed(decodeURIComponent(url), [secrets]);
+    expectNotDisclosed(JSON.stringify(headers), [secrets]);
+  }
+  expectNotDisclosed(logs, [secrets, /"quotations"\s*:/i]);
+  for (const service of ['api-gateway', 'procurement-service'])
+    expect(logs.includes('"service":"' + service + '"')).toBe(true);
+});
+
+beforeEach(() => {
+  for (const method of ['debug', 'info', 'log', 'warn', 'error'] as const) {
+    jest.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+      logs += format(...args) + '\n';
+    });
+  }
+});
+afterEach(() => {
+  jest.restoreAllMocks();
 });
 
 function member(organizationId: string): WebSession {
@@ -108,12 +205,72 @@ function member(organizationId: string): WebSession {
     issuedAt: Math.floor(Date.now() / 1000),
   };
 }
+function render(page: React.ReactNode): string {
+  const html = renderToStaticMarkup(page);
+  expectNotDisclosed(html, [sealed]);
+  return html;
+}
 const detail = (query: Record<string, string> = {}) =>
   RfqPage({ params: Promise.resolve({ id: 'RFQ-1' }), searchParams: Promise.resolve(query) }).then(
-    renderToStaticMarkup,
+    render,
   );
 const list = (view: string, ctx: string) =>
-  DiscoveryPage({ searchParams: Promise.resolve({ view, ctx }) }).then(renderToStaticMarkup);
+  DiscoveryPage({ searchParams: Promise.resolve({ view, ctx }) }).then(render);
+
+async function signIn(org: string): Promise<WebSession> {
+  mockSessionCookie = undefined;
+  const path = '/procurement/discovery/RFQ-1';
+  const redirect: unknown = await detail({ returnTo: '//other.test', note: 'sealed-marker' }).catch(
+    (error: unknown) => error,
+  );
+  if (!(redirect instanceof Error)) throw new Error('Expected login redirect');
+  expectNotDisclosed(redirect.message, [sealed]);
+  expect(redirect.message).toBe('/login?returnTo=' + encodeURIComponent(path));
+  const params = new URL(redirect.message, origin).searchParams;
+  const screen = render(
+    await LoginPage({ searchParams: Promise.resolve(Object.fromEntries(params)) }),
+  );
+  const href = '/auth' + redirect.message;
+  expect(screen).toContain('href="' + href + '"');
+  const start = login(new Request(origin + href));
+  const auth = new URL(start.headers.get('location') ?? '');
+  expectNotDisclosed(decodeURIComponent(auth.href), [sealed]);
+  expect(auth.origin).toBe(issuer);
+  const challenge = auth.searchParams.get('code_challenge');
+  const state = auth.searchParams.get('state');
+  const nonce = auth.searchParams.get('nonce');
+  if (!state || !nonce || !challenge) throw new Error('Incomplete authorization request');
+  exchange = {
+    challenge,
+    tokens: {
+      access_token: await signAccessToken(org),
+      refresh_token: 'fixture-refresh',
+      token_type: 'Bearer',
+      expires_in: 300,
+      id_token: await new SignJWT({ nonce })
+        .setProtectedHeader(header)
+        .setSubject(subject)
+        .setIssuer(issuer)
+        .setAudience('rasta-web')
+        .setIssuedAt()
+        .setExpirationTime('5m')
+        .sign(privateKey),
+    },
+  };
+  const response = await callback(
+    new Request(origin + '/auth/callback?code=fixture&state=' + encodeURIComponent(state), {
+      headers: {
+        cookie: LOGIN_ATTEMPT_COOKIE + '=' + start.cookies.get(LOGIN_ATTEMPT_COOKIE)?.value,
+      },
+    }),
+  );
+  expect(response.headers.get('location')).toBe(origin + path);
+  mockSessionCookie = response.cookies.get(SESSION_COOKIE)?.value;
+  const actor = await currentSession();
+  if (!actor || actor.organizationId !== org)
+    throw new Error('Session did not pin the expected organization');
+  return actor;
+}
 
 async function read(
   organizationId: string,
@@ -140,12 +297,7 @@ it.each([
   ['ORG-A', 'buyer'],
   ['ORG-B', 'supplier'],
 ])('opens the bare ID after login and lists the RFQ as %s', async (org, view) => {
-  session.mockResolvedValueOnce(null);
-  await expect(detail({ returnTo: '//other.test', note: 'private' })).rejects.toThrow(
-    '/login?returnTo=' + encodeURIComponent('/procurement/discovery/RFQ-1'),
-  );
-  const actor = member(org);
-  session.mockResolvedValue(actor);
+  const actor = await signIn(org);
   const html = await detail();
   expect(html).toContain('کیفیت کالا');
   expect(html).toContain('view=' + view);
@@ -166,12 +318,11 @@ it.each([
 });
 
 it('rechecks a saved invitation under the switched organization and conceals existence', async () => {
-  const invited = member('ORG-B');
+  const invited = await signIn('ORG-B');
   const ctx = pageContext(invited);
   const query = { ctx, side: 'SUPPLIER' };
-  session.mockResolvedValueOnce(invited);
   expect(await detail(query)).toContain('product-marker');
-  session.mockResolvedValue(member('ORG-C'));
+  await signIn('ORG-C');
   for (const page of [await detail(query), await detail()]) {
     expect(page).toContain('استعلام یافت نشد');
     expect(page).not.toMatch(/product-marker|AGG-1|کیفیت کالا/);
@@ -186,9 +337,18 @@ it('rechecks a saved invitation under the switched organization and conceals exi
   }
 });
 
+it('drops a saved buyer view when the new session represents an invited supplier', async () => {
+  const ctx = pageContext(await signIn('ORG-A'));
+  await signIn('ORG-B');
+  const page = await detail({ side: 'BUYER', ctx });
+  expect(page).toContain('product-marker');
+  expect(page).toContain('view=supplier');
+  expectNotDisclosed(page, [buyerOnly, /AGG-1/]);
+});
+
 it('does not carry a buyer grant or data into another buyer organization', async () => {
-  const ctx = pageContext(member('ORG-A'));
-  session.mockResolvedValue(member('ORG-E'));
+  const ctx = pageContext(await signIn('ORG-A'));
+  await signIn('ORG-E');
   expect(await detail({ side: 'BUYER', ctx })).toContain('استعلام یافت نشد');
   const body = await read('ORG-E', '?side=BUYER&limit=20', 200);
   expect(JSON.parse(body)).toMatchObject({ items: [], nextCursor: null });

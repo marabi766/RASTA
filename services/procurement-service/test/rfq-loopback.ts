@@ -4,7 +4,8 @@ import { createRequire } from 'node:module';
 import { VersioningType, type Type } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
-import { OutboxPurgeScheduler, OutboxRelay } from '@rasta/nest-common';
+import { installNestLogger, OutboxPurgeScheduler, OutboxRelay } from '@rasta/nest-common';
+import type { RequestHandler } from 'express';
 import { AppModule } from '../src/app.module';
 import { AggregationWindowSweeper } from '../src/demand/aggregation-window.sweeper';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
@@ -150,6 +151,31 @@ function storage(url: string) {
   };
 }
 
+// Observe serialized JSON before either the proxy or the web client can drop fields.
+// Only send synthetic responses over the test's private IPC channel. Never copy request headers.
+function observe(hop: 'gateway' | 'procurement'): RequestHandler {
+  return (req, res, next) => {
+    const url = req.originalUrl;
+    const send = res.send;
+    let serialized: string | undefined;
+    res.send = function (body: unknown) {
+      if (typeof body === 'string') serialized = body;
+      return send.call(res, body);
+    };
+    res.once('finish', () =>
+      process.send?.({
+        hop,
+        buyerRequest: req.get('x-organization-id') === buyer,
+        url,
+        status: res.statusCode,
+        body: serialized,
+        headers: res.getHeaders(),
+      }),
+    );
+    next();
+  };
+}
+
 async function start(): Promise<void> {
   if (
     process.env.NODE_ENV !== 'test' ||
@@ -167,7 +193,7 @@ async function start(): Promise<void> {
   Object.assign(process.env, {
     SERVICE_NAME: 'procurement-service',
     PORT: '3107',
-    LOG_LEVEL: 'error',
+    LOG_LEVEL: 'debug',
     OIDC_JWKS_URI: process.env.OIDC_ISSUER_URL + '/certs',
     OIDC_AUDIENCE: 'rasta-api',
     INTERNAL_TOKEN_SECRET: randomBytes(32).toString('hex'),
@@ -196,6 +222,8 @@ async function start(): Promise<void> {
   const procurement = (await builder.compile()).createNestApplication<NestExpressApplication>({
     logger: false,
   });
+  installNestLogger(procurement);
+  procurement.use(observe('procurement'));
   useProcurementBodyParser(procurement);
   procurement.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
   await procurement.listen(0, '127.0.0.1');
@@ -209,6 +237,8 @@ async function start(): Promise<void> {
     .useValue({ consume: () => ({ allowed: true, limit: 100, remaining: 99, resetAt: 1 }) })
     .compile();
   const proxy = moduleRef.createNestApplication({ logger: false });
+  installNestLogger(proxy);
+  proxy.use(observe('gateway'));
   await proxy.listen(0, '127.0.0.1');
   process.send(await proxy.getUrl());
   process.once('disconnect', async () => {
