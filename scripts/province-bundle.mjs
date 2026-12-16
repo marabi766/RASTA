@@ -12,11 +12,15 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  deploymentApps,
+  deploymentDigest,
+  deploymentEntries,
+  omittedEntry,
+} from './province-build-digest.mjs';
 import { provinceBundlePlan } from './province-bundle-plan.mjs';
 import { profileDigest } from './province-start.mjs';
 
-const WEB_FILES = ['.next', 'public', 'next.config.mjs', 'discovery-pages.cjs', 'upload-limit.cjs'];
-const OMIT_NEXT = new Set(['cache', 'diagnostics', 'trace', 'types', 'standalone']);
 const PRIVATE_FILE = /^(?:\.env.*|\.npmrc|\.netrc|\.pgpass|\.git|.*\.(?:pem|key|p12|pfx))$/i;
 
 /** @param {string} root @param {string} path */
@@ -55,13 +59,13 @@ function copyDeployment(stage, target, app) {
   const dependencies = join(source, 'node_modules');
   /** @type {string[]} */
   const links = [];
-  for (const entry of ['node_modules', ...(web ? WEB_FILES : ['dist'])]) {
+  for (const entry of deploymentEntries(app)) {
     const root = join(source, entry);
     cpSync(root, join(target, entry), {
       recursive: true,
       verbatimSymlinks: true,
       filter(path) {
-        if (entry === '.next' && OMIT_NEXT.has(relative(root, path))) return false;
+        if (omittedEntry(entry, relative(root, path))) return false;
         if (PRIVATE_FILE.test(basename(path))) throw new Error();
         if (basename(dirname(path)) === '@rasta' && basename(path).endsWith('-service')) {
           throw new Error();
@@ -116,6 +120,8 @@ async function assemble(args, env) {
   if (args.length !== 2) return 'Expected a staging directory and a new output directory.';
   const plan = await provinceBundlePlan(env);
   if ('error' in plan) return plan.error;
+  const pin = env.RASTA_PROVINCE_BUILD_SHA256;
+  if (!pin || !/^[a-f0-9]{64}$/.test(pin)) return 'Missing or invalid province build digest.';
   const config = await import('../packages/config/dist/index.js');
   const digest = profileDigest(config.loadProvinceProfile(env));
   const stage = realpathSync(args[0]);
@@ -128,7 +134,7 @@ async function assemble(args, env) {
   let current = 'bundle';
   try {
     mkdirSync(partial);
-    const apps = ['web', 'api-gateway', ...plan.services.map((service) => service + '-service')];
+    const apps = deploymentApps(plan.services);
     for (const app of apps) {
       current = app;
       const target = join(partial, app);
@@ -140,6 +146,9 @@ async function assemble(args, env) {
       copyDeployment(stage, target, app);
       writeFileSync(join(target, 'selection.json'), JSON.stringify({ digest, databaseSetting }));
     }
+    // Measure the actual relocated bytes before exposing any runtime directory.
+    current = 'build digest';
+    if (deploymentDigest(partial, apps) !== pin) throw new Error();
     current = 'bundle';
     writeFileSync(
       join(output, 'provisioning.json'),

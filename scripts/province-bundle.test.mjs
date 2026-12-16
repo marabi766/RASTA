@@ -46,16 +46,17 @@ function run(script, args, env) {
   return result;
 }
 
-/** @param {import('node:test').TestContext} t */
-function fixture(t) {
+/** @param {import('node:test').TestContext} t @param {string[]} buildModules */
+function fixture(t, buildModules = ['parts', 'procurement', 'rfq']) {
   const root = mkdtempSync(join(import.meta.dirname, '.province-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
+  const build = join(root, 'trusted-build');
   const stage = join(root, 'staging');
   const output = join(root, 'bundle');
   const runtime = join(output, 'runtime');
   const apps = ['web', 'api-gateway', ...combined.map((name) => name + '-service')];
   for (const app of apps) {
-    const dir = join(stage, app);
+    const dir = join(build, app);
     const web = app === 'web';
     const manifest = JSON.parse(
       readFileSync(
@@ -103,14 +104,29 @@ function fixture(t) {
       put(join(deps, 'next/dist/bin/next'), sentinel);
     } else {
       put(join(dir, 'dist/main.js'), sentinel);
-      if (app !== 'api-gateway') put(join(dir, 'dist/generated/prisma/index.js'));
+      if (app === 'api-gateway') {
+        put(join(dir, 'dist/proxy/gateway.controller.js'), 'throw Error("must not load");');
+        put(
+          join(deps, '.pnpm/other/package.json'),
+          '{"name":"@rasta/config","main":"dist/index.js"}',
+        );
+        put(join(deps, '.pnpm/other/dist/index.js'), 'throw Error("other build");');
+      } else put(join(dir, 'dist/generated/prisma/index.js'));
     }
   }
+  const measured = run(join(import.meta.dirname, 'province-build-digest.mjs'), [build], {
+    RASTA_PROVINCE_PROFILE: profile(buildModules),
+  });
+  assert.equal(measured.status, 0, measured.stderr);
+  assert.match(measured.stdout, /^[a-f0-9]{64}\n$/);
+  const pin = measured.stdout.trim();
+  renameSync(build, stage);
   put(join(stage, 'construction-service/dist/main.js'), marker);
-  /** @param {string[]} modules */
-  function pack(modules) {
+  /** @param {string[]} modules @param {string | null} digest */
+  function pack(modules = buildModules, digest = pin) {
     return run(join(import.meta.dirname, 'province-bundle.mjs'), [stage, output], {
       RASTA_PROVINCE_PROFILE: profile(modules),
+      RASTA_PROVINCE_BUILD_SHA256: digest ?? undefined,
       DATABASE_URL_ASSET: url,
       DATABASE_URL_ASSET_MIGRATOR: marker,
       POSTGRES_PASSWORD_ASSET_MIGRATOR: marker,
@@ -133,7 +149,7 @@ for (const [modules, services] of [
   [['rfq', 'procurement', 'parts'], combined],
 ]) {
   test(modules.join('+') + ' ships only selected applications and splits settings', (t) => {
-    const { pack, stage, output, runtime } = fixture(t);
+    const { pack, stage, output, runtime } = fixture(t, modules);
     const result = pack(modules);
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(
@@ -171,6 +187,61 @@ for (const [modules, services] of [
     assert.ok(existsSync(join(runtime, 'supplier-service/dist/main.js')));
   });
 }
+
+test('only an independent, well-formed matching build pin authorizes assembly', (t) => {
+  const { pack, stage, output } = fixture(t);
+  const wrongPin = '0'.repeat(64);
+  put(join(stage, 'RASTA_PROVINCE_BUILD_SHA256'), wrongPin);
+  for (const digest of [null, marker, wrongPin]) {
+    const result = pack(undefined, digest);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(
+      result.stderr,
+      digest === wrongPin
+        ? 'Incomplete or unsafe province deployment (build digest).\n'
+        : 'Missing or invalid province build digest.\n',
+    );
+    assert.equal(existsSync(output), false);
+  }
+  // Neither module order nor ignored build cache is part of the shipped tree.
+  put(join(stage, 'web/.next/cache/fixture'), 'different');
+  const result = pack(['rfq', 'procurement', 'parts']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+});
+
+for (const path of [
+  'api-gateway/dist/main.js',
+  'api-gateway/dist/proxy/gateway.controller.js',
+  'web/.next/static/fixture.js',
+  'marketplace-service/dist/main.js',
+  'procurement-service/dist/generated/prisma/index.js',
+  'api-gateway/node_modules/@rasta/contracts/dist/index.js',
+  'web/node_modules/.pnpm/config/dist/index.js',
+  'supplier-service/node_modules/.pnpm/config/dist/extra.js',
+]) {
+  test('same-version mixed build fails without loading ' + path, (t) => {
+    const { pack, stage, output } = fixture(t);
+    put(join(stage, path), 'process.stdout.write("' + marker + '"); process.exit(93);');
+    const result = pack();
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (build digest).\n');
+    assert.equal(existsSync(output), false);
+  });
+}
+
+test('retargeting a workspace link to another internal copy invalidates the pin', (t) => {
+  const { pack, stage, output } = fixture(t);
+  const link = join(stage, 'api-gateway/node_modules/@rasta/config');
+  rmSync(link);
+  symlinkSync('../.pnpm/other', link);
+  const result = pack();
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, 'Incomplete or unsafe province deployment (build digest).\n');
+  assert.equal(existsSync(output), false);
+});
 
 test('launch guard binds the province and accepts only its own runtime role', (t) => {
   const { pack, start } = fixture(t);
@@ -319,7 +390,7 @@ for (const app of ['web', 'api-gateway', 'procurement-service']) {
 }
 
 test('missing module, artifact or production dependency leaves no output', (t) => {
-  const { pack, stage, output } = fixture(t);
+  const { pack, stage, output } = fixture(t, ['procurement']);
   assert.equal(pack(['rfq']).status, 1);
   assert.equal(existsSync(output), false);
   for (const entry of [
@@ -337,7 +408,7 @@ test('missing module, artifact or production dependency leaves no output', (t) =
 });
 
 test('rejects credentials in copied trees and links escaping a deployment', (t) => {
-  const { pack, stage, output } = fixture(t);
+  const { pack, stage, output } = fixture(t, ['parts']);
   const hidden = join(stage, 'asset-service/dist/.env.production');
   put(hidden, marker);
   assert.equal(pack(['parts']).status, 1);
