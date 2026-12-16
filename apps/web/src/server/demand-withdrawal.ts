@@ -27,6 +27,7 @@ const baselineSchema = z.object({
   productId: z.string().min(1),
   quantity: z.number().int().positive(),
   submittedAt: utcInstant,
+  withdrawalCutoff: utcInstant.nullable(),
   expectedVersion: z.number().int().positive(),
   submissionId: z.string(),
   issuedAt: z.number().int(),
@@ -78,6 +79,10 @@ export function mintWithdrawal(
   )
     return null;
 
+  // Other demands may leave before closing. Only this demand's own quantity
+  // is guaranteed to count toward the threshold until it is withdrawn.
+  const { shortfallPolicy, minQuantity } = window.setting;
+  const canExtend = shortfallPolicy === 'EXTEND' && demand.quantity < minQuantity;
   const ttl = demandReplayWindowSeconds();
   const baseline = signPayload(
     session,
@@ -88,6 +93,7 @@ export function mintWithdrawal(
       productId: demand.productId,
       quantity: demand.quantity,
       submittedAt: demand.submittedAt,
+      withdrawalCutoff: canExtend ? null : window.closesAt,
       expectedVersion: demand.version,
       submissionId: mintSubmissionId(session),
       issuedAt: now,
@@ -137,7 +143,7 @@ export async function withdrawDemand(
 
   // Let procurement check the window and version under lock. A preflight read
   // would reject a legitimate replay after the first withdrawal committed.
-  const { id, expectedVersion, submissionId, submittedAt } = baseline;
+  const { id, expectedVersion, submissionId, submittedAt, withdrawalCutoff } = baseline;
   const result = await writeThroughGateway(session, {
     path: `/v1/demand-requests/${id}/withdraw`,
     body: { expectedVersion, reason: reason.data },
@@ -153,7 +159,11 @@ export async function withdrawDemand(
       version: z.literal(expectedVersion + 1),
       withdrawReason: z.literal(reason.data),
       submittedAt: z.literal(submittedAt),
-      withdrawnAt: utcInstant.refine((at) => compareRfqInstants(at, submittedAt) >= 0),
+      withdrawnAt: utcInstant.refine(
+        (at) =>
+          compareRfqInstants(at, submittedAt) >= 0 &&
+          (withdrawalCutoff === null || compareRfqInstants(at, withdrawalCutoff) < 0),
+      ),
     }),
     mapping: {
       paths: {},

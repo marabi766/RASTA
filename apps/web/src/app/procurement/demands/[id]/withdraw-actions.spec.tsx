@@ -415,8 +415,8 @@ describe('withdrawal timestamps on the first response and same-key replay', () =
   const submittedAt = millisecond.replace('Z', '5Z');
   const receipt = { ...withdrawn, submittedAt };
 
-  function signedForm(): FormData {
-    const fields = mintWithdrawal(buyer, { ...demand, submittedAt }, windowRecord);
+  function signedForm(aggregation = windowRecord): FormData {
+    const fields = mintWithdrawal(buyer, { ...demand, submittedAt }, aggregation);
     if (!fields) throw new Error('Expected a signed submission time');
     return form(fields.baseline);
   }
@@ -429,18 +429,56 @@ describe('withdrawal timestamps on the first response and same-key replay', () =
     expect(keys).toEqual([keys[0], keys[0]]);
   }
 
-  it('accepts the original receipt on a same-key replay after closing', async () => {
-    const data = signedForm();
-    gateway.mockImplementation(async () => Response.json(receipt));
-    await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
-    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse(windowRecord.closesAt));
-    try {
-      await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
-      expectSameKeyReplay();
-    } finally {
-      clock.mockRestore();
-    }
+  const fixedWindow = {
+    ...windowRecord,
+    openedAt: windowRecord.openedAt.replace('Z', '5Z'),
+    closesAt: windowRecord.closesAt.replace('Z', '5Z'),
+    setting: { ...windowRecord.setting, shortfallPolicy: 'CLOSE' as const },
+  };
+  const afterClosing = Date.parse(windowRecord.closesAt) + 60_000;
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
+
+  it('accepts a timely receipt on a same-key replay after a fixed cutoff', async () => {
+    const data = signedForm(fixedWindow);
+    const withdrawnAt = fixedWindow.closesAt.replace('5Z', '4Z');
+    gateway.mockImplementation(async () => Response.json({ ...receipt, withdrawnAt }));
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse(withdrawnAt));
+    await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
+    clock.mockReturnValue(afterClosing);
+    await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
+    expectSameKeyReplay();
+  });
+
+  it('allows extension when other demands can leave and create a shortfall', async () => {
+    const data = signedForm({ ...windowRecord, totalQuantity: windowRecord.setting.minQuantity });
+    const withdrawnAt = new Date(afterClosing).toISOString();
+    gateway.mockImplementation(async () => Response.json({ ...receipt, withdrawnAt }));
+    jest.spyOn(Date, 'now').mockReturnValue(afterClosing);
+    await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
+    await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
+    expectSameKeyReplay();
+  });
+
+  it.each([
+    ['CLOSE', 100, fixedWindow.closesAt.replace('Z', '0+00:00')],
+    ['CLOSE', 100, fixedWindow.closesAt.replace('5Z', '6Z')],
+    ['CLOSE', 100, new Date(afterClosing).toISOString()],
+    ['REFER', 100, fixedWindow.closesAt],
+    ['EXTEND', demand.quantity, fixedWindow.closesAt],
+  ] as const)(
+    'rejects a late %s receipt (threshold %i, withdrawal %s)',
+    async (shortfallPolicy, minQuantity, withdrawnAt) => {
+      const data = signedForm({
+        ...fixedWindow,
+        setting: { ...fixedWindow.setting, shortfallPolicy, minQuantity },
+      });
+      jest.spyOn(Date, 'now').mockReturnValue(afterClosing);
+      await expectUnconfirmedReplay(data, { withdrawnAt });
+    },
+  );
 
   it.each([
     ['missing submission', { submittedAt: undefined }],
@@ -451,7 +489,13 @@ describe('withdrawal timestamps on the first response and same-key replay', () =
     ['earlier withdrawal', { withdrawnAt: millisecond }],
     ['earlier instant with an offset', { withdrawnAt: demand.submittedAt.replace('Z', '+01:00') }],
   ] as const)('leaves a receipt with %s unconfirmed', async (_label, change) => {
-    const data = signedForm();
+    await expectUnconfirmedReplay(signedForm(), change);
+  });
+
+  async function expectUnconfirmedReplay(
+    data: FormData,
+    change: { submittedAt?: string | undefined; withdrawnAt?: string | undefined },
+  ): Promise<void> {
     gateway.mockImplementation(async () => Response.json({ ...receipt, ...change }));
     for (let attempt = 0; attempt < 2; attempt++) {
       const state = await submitDemandWithdrawal(null, data);
@@ -464,7 +508,7 @@ describe('withdrawal timestamps on the first response and same-key replay', () =
     }
     expectSameKeyReplay();
     expect(redirect).not.toHaveBeenCalled();
-  });
+  }
 
   it.each([submittedAt, withdrawn.withdrawnAt])(
     'confirms withdrawal at %s',
