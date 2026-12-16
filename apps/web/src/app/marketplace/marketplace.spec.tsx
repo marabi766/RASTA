@@ -3,7 +3,7 @@ import { axe } from 'jest-axe';
 
 import { MarketplaceScreen } from './MarketplaceScreen';
 import { formatMoney } from '@/lib/format';
-import type { ProductPage, ReadResult } from '@/server/marketplace';
+import type { Offer, ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
 import { TEST_CONTEXT } from '@/test/page-context';
 
 /**
@@ -51,35 +51,65 @@ describe('the marketplace search', () => {
     );
   });
 
-  it('leads with the cheapest offer, without a second request', () => {
-    const { getByText } = render(
-      <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,
-    );
-    expect(getByText(formatMoney(OFFER.unitPriceMinor))).toBeInTheDocument();
-  });
+  describe('starting price', () => {
+    // These two prices differ by one rial but round to the same Number.
+    const cheapest = { ...OFFER, unitPriceMinor: '9007199254740995' };
+    const fastest = {
+      ...OFFER,
+      id: 'OFR_2',
+      supplierOrganizationId: 'ORG_2',
+      unitPriceMinor: '9007199254740996',
+      leadTimeDays: 1,
+    };
+    const highest = {
+      ...OFFER,
+      id: 'OFR_3',
+      supplierOrganizationId: 'ORG_3',
+      unitPriceMinor: '10000000000000000',
+      leadTimeDays: 9,
+    };
+    const originalFetch = globalThis.fetch;
 
-  it('shows a dash rather than a price for a product with no offer', () => {
-    const { getByRole } = render(
-      <MarketplaceScreen
-        demoMode="REAL"
-        result={page({ items: [{ ...PRODUCT, offers: [] }] })}
-        query={{ context: TEST_CONTEXT }}
-      />,
-    );
-    const row = getByRole('row', { name: /شیلنگ هیدرولیک صنعتی/ });
-    expect(row).toHaveTextContent('—');
-  });
+    beforeEach(() => {
+      globalThis.fetch = jest.fn();
+    });
+    afterEach(() => {
+      if (originalFetch === undefined) Reflect.deleteProperty(globalThis, 'fetch');
+      else globalThis.fetch = originalFetch;
+    });
 
-  it('does not display a malformed offer amount as a starting price', () => {
-    const product = { ...PRODUCT, offers: [{ ...OFFER, unitPriceMinor: '12.5' }] };
-    const { getByRole } = render(
-      <MarketplaceScreen
-        demoMode="REAL"
-        result={page({ items: [product] })}
-        query={{ context: TEST_CONTEXT }}
-      />,
-    );
-    expect(getByRole('row', { name: /شیلنگ هیدرولیک صنعتی/ })).toHaveTextContent('—');
+    function expectPrice(offers: Offer[], price: string, sort?: ProductSearchQuery['sort']): void {
+      const { getByRole } = render(
+        <MarketplaceScreen
+          demoMode="REAL"
+          result={page({ items: [{ ...PRODUCT, offers }] })}
+          query={{ context: TEST_CONTEXT, sort }}
+        />,
+      );
+      expect(getByRole('cell', { name: price })).toBeInTheDocument();
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    }
+
+    it.each([
+      { sort: 'PRICE_ASC', offers: [cheapest, fastest, highest] },
+      { sort: 'PRICE_DESC', offers: [highest, fastest, cheapest] },
+      { sort: 'LEAD_TIME_ASC', offers: [fastest, cheapest, highest] },
+    ] as const)('shows the exact minimum for $sort', ({ sort, offers }) => {
+      expectPrice([...offers], formatMoney(cheapest.unitPriceMinor), sort);
+    });
+
+    it('distinguishes a zero price from a missing offer', () => {
+      expectPrice([{ ...OFFER, unitPriceMinor: '0' }], formatMoney('0'));
+    });
+
+    it.each([
+      { reason: 'no offers', offers: [] },
+      { reason: 'a fractional price', offers: [OFFER, { ...fastest, unitPriceMinor: '12.5' }] },
+      { reason: 'a duplicate ID', offers: [OFFER, { ...fastest, id: OFFER.id }] },
+      { reason: 'another product', offers: [OFFER, { ...fastest, productId: 'PRD_2' }] },
+    ])('shows a dash for $reason', ({ offers }) => {
+      expectPrice(offers, '—');
+    });
   });
 
   it('translates the kind without translating the data', () => {

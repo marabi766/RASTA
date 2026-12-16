@@ -11,7 +11,7 @@ import { DemoModeNotice } from '@/app/DemoModeNotice';
 import type { DemoMode } from '@/lib/demo-mode';
 import { productKindLabel } from '@/lib/labels';
 import { formatMoney } from '@/lib/format';
-import type { ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
+import type { Product, ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
 import type { InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
 import { validOfferSnapshot } from './offer-snapshot';
@@ -26,10 +26,8 @@ import { validOfferSnapshot } from './offer-snapshot';
  * with — a page of products, an empty catalogue, a filter that matched
  * nothing, a refusal, an outage — is renderable in a test.
  *
- * Each row leads with the cheapest published offer, because
- * `searchProducts` already returns every product's offers sorted the way the
- * `sort` query asked — showing it here costs no second request, and a buyer
- * scanning a list wants the price before they click through to compare.
+ * The search includes each product's published offers in the requested
+ * order. The starting price is the minimum across that same snapshot.
  */
 
 export interface MarketplaceScreenProps {
@@ -95,6 +93,17 @@ function Filters({ query }: { query: InContext<ProductSearchQuery> }) {
   );
 }
 
+function startingPrice({ id, offers }: Product): string {
+  if (!validOfferSnapshot(id, offers)) return '—';
+
+  let minimum: bigint | undefined;
+  for (const offer of offers) {
+    const price = BigInt(offer.unitPriceMinor);
+    if (minimum === undefined || price < minimum) minimum = price;
+  }
+  return minimum === undefined ? '—' : formatMoney(minimum);
+}
+
 function ProductRows({ page }: { page: ProductPage }) {
   return (
     <TableScroll label="فهرست کالا و خدمت">
@@ -132,11 +141,7 @@ function ProductRows({ page }: { page: ProductPage }) {
               </td>
               <td className="p-3 text-content-muted">{product.category}</td>
               <td className="p-3 text-content-muted">{productKindLabel(product.kind)}</td>
-              <td className="p-3">
-                {product.offers[0] && validOfferSnapshot(product.id, product.offers)
-                  ? formatMoney(product.offers[0].unitPriceMinor)
-                  : '—'}
-              </td>
+              <td className="p-3">{startingPrice(product)}</td>
               <td className="p-3 text-content-muted">{product.offers.length}</td>
             </tr>
           ))}
