@@ -1,6 +1,8 @@
 /** @jest-environment node */
 import { renderToStaticMarkup } from 'react-dom/server';
+import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
+import type * as serverEnv from '@/server/env';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
@@ -13,7 +15,7 @@ import RfqPage from './[id]/page';
 let mockCapabilities: unknown;
 let mockDemandRoles: string[] | undefined;
 jest.mock('@/server/env', () => {
-  const env = jest.requireActual<typeof import('@/server/env')>('@/server/env');
+  const env = jest.requireActual<typeof serverEnv>('@/server/env');
   return {
     ...env,
     webServerEnv: () => ({
@@ -22,6 +24,13 @@ jest.mock('@/server/env', () => {
       ...(mockDemandRoles ? { WEB_PROCUREMENT_DEMAND_ROLES: mockDemandRoles } : {}),
     }),
   };
+});
+jest.mock('@/server/credential-fetch', () => {
+  const actual = jest.requireActual<typeof transport>('@/server/credential-fetch');
+  // Keep the redirect policy under test without replacing the process-wide fetch.
+  const credentialFetch: typeof actual.credentialFetch = (input, init) =>
+    actual.credentialFetch(input, init, gateway);
+  return { ...actual, credentialFetch };
 });
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
@@ -81,17 +90,14 @@ const rfq = {
   issuedAt: '2026-12-16T08:00:00.000Z',
   quotations: [{ price: 'sealed-marker' }],
 };
-const original = global.fetch;
 const session = jest.mocked(currentSession);
 const gateway = jest.fn();
 beforeEach(() => {
   mockDemandRoles = undefined;
   mockCapabilities = { procurement: true, rfq: true };
-  global.fetch = gateway;
   session.mockResolvedValue(buyer);
 });
 afterEach(() => {
-  global.fetch = original;
   gateway.mockReset();
 });
 function answer(data: unknown, status = 200): void {
