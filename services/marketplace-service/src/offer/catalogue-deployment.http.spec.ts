@@ -16,6 +16,7 @@ import { IdempotencyStore } from '../shared/idempotency';
 import { ENV } from '../tokens';
 import { OfferController, ProductController } from './catalogue.controller';
 import { CatalogueService } from './catalogue.service';
+import { createOfferSchema, updateOfferSchema } from './dto';
 
 const disabled = JSON.stringify({ provinceId: 'test', modules: ['insurance'] });
 const enabled = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
@@ -232,11 +233,15 @@ describe('catalogue deployment access', () => {
       status = method === 'post' ? 201 : 200,
       role = seller,
     ): request.Test {
-      jest.mocked(store.claim).mockResolvedValue({
+      // Supply a matching binding so these cases still exercise authorization
+      // and the independent checks against the offer and its price history.
+      const schema = method === 'post' ? createOfferSchema : updateOfferSchema;
+      jest.mocked(store.claim).mockImplementation(async () => ({
         kind: 'REPLAY',
         status,
+        resultId: store.hash({ dto: schema.parse(dto), receipt }),
         body: { ...receipt, privateNote: 'SENTINEL' },
-      });
+      }));
       return request(app.getHttpServer())
         [method](method === 'post' ? '/v1/offers' : '/v1/offers/OFR_TEST')
         .set('Authorization', 'Bearer ' + role)

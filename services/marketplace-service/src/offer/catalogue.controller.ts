@@ -197,8 +197,8 @@ export class OfferController {
       dto,
       201,
       (record) => this.catalogue.createOffer(dto, record),
-      projectReplay(sellerOfferReceiptSchema, (stored) =>
-        this.catalogue.assertOfferReplayVisible(stored.id, { dto, receipt: stored }),
+      projectReplay(sellerOfferReceiptSchema, (stored, resultId) =>
+        this.catalogue.assertOfferReplayVisible(stored.id, { dto, receipt: stored, resultId }),
       ),
     );
   }
@@ -237,7 +237,8 @@ export class OfferController {
       (record) => this.catalogue.updateOffer(id, dto, record),
       projectReplay(
         sellerOfferReceiptSchema,
-        (stored) => this.catalogue.assertOfferReplayVisible(id, { dto, receipt: stored }),
+        (stored, resultId) =>
+          this.catalogue.assertOfferReplayVisible(id, { dto, receipt: stored, resultId }),
         id,
       ),
     );

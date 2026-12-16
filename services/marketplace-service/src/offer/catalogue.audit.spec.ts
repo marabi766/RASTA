@@ -4,10 +4,10 @@ import type { EventPublisher } from '../events/publisher';
 import { MARKETPLACE_EVENTS, validateMarketplacePayload } from '../events/events';
 import { priceOrder } from '../order/pricing';
 import type { PrismaService } from '../prisma/prisma.service';
-import { IdempotencyStore } from '../shared/idempotency';
+import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { OfferController } from './catalogue.controller';
 import { CatalogueService, toOfferView } from './catalogue.service';
-import { updateOfferSchema } from './dto';
+import { createOfferSchema, updateOfferSchema } from './dto';
 
 /**
  * Catalogue changes that used to publish nothing are audited (AGENTS.md S-06,
@@ -22,12 +22,12 @@ import { updateOfferSchema } from './dto';
 const SUPPLIER = 'ORG-SUPPLIER';
 const T0 = new Date('2026-09-25T10:00:00.000Z');
 
-function asSupplier<T>(fn: () => Promise<T>): Promise<T> {
+function asSupplier<T>(fn: () => Promise<T>, userId = 'USR_SUP'): Promise<T> {
   const context = {
     correlationId: 'COR_1',
     requestId: 'REQ_1',
     organizationId: SUPPLIER,
-    userId: 'USR_SUP',
+    userId,
     roles: ['SUPPLIER'],
     organizationIds: [],
     authType: 'USER',
@@ -109,6 +109,33 @@ function harness(existingOffer = offerRow()) {
   return { tx, enqueued, service: new CatalogueService(prisma, events) };
 }
 
+function replayHarness(initial = offerRow()) {
+  const h = harness(initial);
+  const idempotencyKey = {
+    create: jest.fn().mockResolvedValueOnce({}).mockRejectedValue({ code: 'P2002' }),
+    findUnique: jest.fn(),
+  };
+  const claimTx = { idempotencyKey, $queryRaw: jest.fn() };
+  const prisma = {
+    client: {
+      idempotencyKey,
+      $transaction: (fn: (tx: typeof claimTx) => Promise<unknown>) => fn(claimTx),
+    },
+  } as unknown as PrismaService;
+  const store = new IdempotencyStore(prisma, {
+    MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
+    MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
+  } as MarketplaceEnv);
+  const enabled = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
+  const env = { RASTA_PROVINCE_PROFILE: enabled };
+  const controller = new OfferController(h.service, store, env);
+  const completed = (index = 0) => ({
+    ...idempotencyKey.create.mock.calls[index][0].data,
+    ...h.tx.idempotencyKey.updateMany.mock.calls[index][0].data,
+  });
+  return { ...h, controller, store, idempotencyKey, completed, env, enabled };
+}
+
 describe('createProduct — audit', () => {
   it('records exactly one PRODUCT_CREATED, in the create transaction, under the supplier', async () => {
     const h = harness();
@@ -154,6 +181,40 @@ describe('createOffer — audit', () => {
     minimumQuantity: 1,
   };
 
+  it('binds identical creates to their own committed IDs even after edits', async () => {
+    const h = replayHarness();
+    h.idempotencyKey.create.mockResolvedValueOnce({});
+    const submit = (key: string) =>
+      asSupplier(() => h.controller.create(createOfferSchema.parse(dto), key));
+    const retry = () => submit('first-draft');
+    const first = await retry();
+    const second = await submit('second-draft');
+    expect(second.id).not.toBe(first.id);
+    h.tx.offer.findUnique.mockResolvedValue(
+      offerRow({ ...second, createdBy: 'USR_SUP', unitPriceMinor: 250000n }),
+    );
+    h.tx.offerPriceHistory.findMany.mockResolvedValue([offerRow()]);
+    h.idempotencyKey.findUnique.mockResolvedValue({ ...h.completed(), responseBody: second });
+    await expect(retry()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    h.idempotencyKey.findUnique.mockResolvedValue(h.completed(1));
+    await expect(retry()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.tx.offer.findUnique).not.toHaveBeenCalled();
+
+    h.tx.offer.findUnique.mockResolvedValue(
+      offerRow({
+        id: first.id,
+        createdBy: 'USR_SUP',
+        version: 2,
+        unitPriceMinor: 900n,
+        updatedAt: new Date(T0.getTime() + 1),
+      }),
+    );
+    h.idempotencyKey.findUnique.mockResolvedValue(h.completed());
+    await expect(retry()).resolves.toEqual(first);
+    expect(h.tx.offer.create).toHaveBeenCalledTimes(2);
+    expect(h.enqueued).toHaveLength(2);
+  });
+
   it('records a draft as exactly one OFFER_DRAFTED', async () => {
     const h = harness();
 
@@ -177,6 +238,77 @@ describe('createOffer — audit', () => {
     expect(h.enqueued.map((event) => event.eventName)).toEqual([
       MARKETPLACE_EVENTS.OFFER_PUBLISHED,
     ]);
+  });
+});
+
+describe('committed seller revision', () => {
+  const initial = offerRow({ unitPriceMinor: 900n, availableQuantity: 4, version: 2 });
+  const withdraw = { status: 'WITHDRAWN' } as const;
+  const stock = { availableQuantity: 5, expectedRevision: T0.toISOString() };
+  const key = 'supplier-edit';
+
+  it.each([
+    {
+      field: 'price and quantity',
+      patch: withdraw,
+      change: { version: 1, unitPriceMinor: '100', availableQuantity: 5678 },
+    },
+    { field: 'historical quote', patch: withdraw, change: { version: 1, unitPriceMinor: '100' } },
+    { field: 'quantity', patch: withdraw, change: { availableQuantity: 5678 } },
+    { field: 'status', patch: stock, change: { status: 'SUSPENDED' } },
+    { field: 'revision', patch: withdraw, change: { revision: T0.toISOString() } },
+  ])('rejects altered $field after another edit', async ({ patch, change }) => {
+    const h = replayHarness(initial);
+    const submit = () => asSupplier(() => h.controller.update(initial.id, patch, key));
+    const first = await submit();
+    h.tx.offer.findUnique.mockResolvedValue(
+      offerRow({
+        ...initial,
+        status: 'WITHDRAWN',
+        updatedAt: new Date(Date.parse(first.revision) + 1),
+      }),
+    );
+    h.tx.offerPriceHistory.findMany.mockResolvedValue([
+      offerRow({ unitPriceMinor: 100n }),
+      initial,
+    ]);
+    const committed = h.completed();
+    h.idempotencyKey.findUnique.mockResolvedValue({
+      ...committed,
+      responseBody: { ...first, ...change },
+    });
+    await expect(submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    h.idempotencyKey.findUnique.mockResolvedValue(committed);
+    await expect(submit()).resolves.toEqual(first);
+    expect(h.tx.offer.update).toHaveBeenCalledTimes(1);
+    expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+    expect(h.enqueued).toHaveLength(1);
+  });
+
+  it('binds a no-op to its original caller and request even if the request hash is replaced', async () => {
+    const h = replayHarness(offerRow({ ...initial, ...withdraw }));
+    const submit = (userId?: string, patch = updateOfferSchema.parse(withdraw)) =>
+      asSupplier(() => h.controller.update(initial.id, patch, key), userId);
+    const first = await submit();
+    h.tx.offerPriceHistory.findMany.mockResolvedValue([initial]);
+    const committed = h.completed();
+    h.idempotencyKey.findUnique.mockResolvedValue({ ...committed, claimToken: 'legacy' });
+    await expect(submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    for (const [user, patch] of [
+      ['USR_OTHER', withdraw],
+      ['USR_SUP', { ...withdraw, expectedVersion: 2 }],
+    ] as const) {
+      const requestHash = await asSupplier(
+        async () => h.store.hash(targeted(initial.id, patch)),
+        user,
+      );
+      h.idempotencyKey.findUnique.mockResolvedValue({ ...committed, requestHash });
+      await expect(submit(user, patch)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    }
+    h.idempotencyKey.findUnique.mockResolvedValue(committed);
+    await expect(submit()).resolves.toEqual(first);
+    expect(h.tx.offer.update).not.toHaveBeenCalled();
+    expect(h.enqueued).toHaveLength(0);
   });
 });
 
@@ -380,33 +512,13 @@ describe('reviewed seller changes', () => {
   ])(
     'replays committed $action after a newer quote only while visible to its owner',
     async ({ initial, patch, price, version }) => {
-      const h = harness(initial);
-      const idempotencyKey = {
-        create: jest.fn().mockResolvedValueOnce({}).mockRejectedValue({ code: 'P2002' }),
-        findUnique: jest.fn(),
-      };
-      const claimTx = { idempotencyKey, $queryRaw: jest.fn() };
-      const prisma = {
-        client: {
-          idempotencyKey,
-          $transaction: (fn: (tx: typeof claimTx) => Promise<unknown>) => fn(claimTx),
-        },
-      } as unknown as PrismaService;
-      const store = new IdempotencyStore(prisma, {
-        MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
-        MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
-      } as MarketplaceEnv);
-      const enabled = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
-      const env = { RASTA_PROVINCE_PROFILE: enabled };
-      const controller = new OfferController(h.service, store, env);
+      const h = replayHarness(initial);
+      const { controller, idempotencyKey, env, enabled } = h;
       const submit = () =>
         asSupplier(() => controller.update(initial.id, patch, 'seller-edit-once'));
       const first = await submit();
       expect(first).toMatchObject({ status: 'PUBLISHED', unitPriceMinor: price, version });
-      idempotencyKey.findUnique.mockResolvedValue({
-        ...idempotencyKey.create.mock.calls[0][0].data,
-        ...h.tx.idempotencyKey.updateMany.mock.calls[0][0].data,
-      });
+      idempotencyKey.findUnique.mockResolvedValue(h.completed());
       h.tx.offerPriceHistory.findMany.mockResolvedValue([
         initial,
         ...h.tx.offerPriceHistory.create.mock.calls.map(([write]) => write.data),

@@ -55,7 +55,7 @@ function claimLost(endpoint: string): RastaError {
 /**
  * Stores the response for replay **inside the work's own transaction** `tx`,
  * as its last statement. The work and its completed key commit together, or
- * neither does. Supply the created row's ID separately when identical
+ * neither does. Supply the created row's ID or a receipt digest when identical
  * requests on the same target can produce different historical receipts.
  */
 export type RecordResponse<T> = (
@@ -78,7 +78,7 @@ type Claim =
   | { kind: 'REPLAY'; status: number; body: unknown; resultId?: string };
 
 // Only IN_PROGRESS needs the random lease fence. At completion we can use
-// the same text column to pin a created ID independently of responseBody.
+// the same text column to pin a result independently of responseBody.
 // The checksum detects copying the binding alongside a receipt to another key.
 const RESULT_PREFIX = 'result:v1:';
 
@@ -101,14 +101,14 @@ export function invalidReplay(): RastaError {
 /** Project only declared response fields and bind a targeted write to its route. */
 export function projectReplay<T extends { id: string }>(
   schema: z.ZodType<T>,
-  authorize: (receipt: T) => Promise<void>,
+  authorize: (receipt: T, resultId?: string) => Promise<void>,
   target?: string,
 ): ReplayGuard<T> {
-  return async (stored) => {
+  return async (stored, resultId) => {
     const parsed = schema.safeParse(stored);
     if (!parsed.success || (target !== undefined && parsed.data.id !== target))
       throw invalidReplay();
-    await authorize(parsed.data);
+    await authorize(parsed.data, resultId);
     return parsed.data;
   };
 }
@@ -208,7 +208,7 @@ export class IdempotencyStore {
    * produced under someone else's authority (#253).
    */
   hash(body: unknown): string {
-    return hashRequestBody({ caller: callerIdentity(), body });
+    return hashCallerRequest(body);
   }
 
   /** When a **completed** response stops being replayed. */
@@ -669,6 +669,10 @@ function sortKeys(value: unknown): unknown {
     return sorted;
   }
   return value;
+}
+
+export function hashCallerRequest(body: unknown): string {
+  return hashRequestBody({ caller: callerIdentity(), body });
 }
 
 /**

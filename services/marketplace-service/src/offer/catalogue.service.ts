@@ -19,7 +19,17 @@ import type {
   UpdateOfferPriceDto,
 } from './dto';
 import { isUniqueViolation } from '../shared/prisma-errors';
-import { invalidReplay, type RecordResponse } from '../shared/idempotency';
+import { hashCallerRequest, invalidReplay, type RecordResponse } from '../shared/idempotency';
+
+// Price history omits stock and status. Pin the entire seller view, including
+// the assigned ID and revision, to the caller and validated request. The store
+// binds this digest to the tenant, endpoint and key in the write transaction.
+function offerReceiptId(
+  dto: CreateOfferDto | UpdateOfferPriceDto,
+  receipt: SellerOfferView,
+): string {
+  return hashCallerRequest({ dto, receipt });
+}
 
 /**
  * Products and the offers made against them.
@@ -296,7 +306,7 @@ export class CatalogueService {
 
       // The last statement: the offer and its completed key commit together.
       const view = toSellerOfferView(created);
-      await record?.(tx, view);
+      await record?.(tx, view, offerReceiptId(dto, view));
       return view;
     });
   }
@@ -384,7 +394,7 @@ export class CatalogueService {
       // re-publication of terms nobody changed.
       if (changedFields.length === 0) {
         const unchanged = toSellerOfferView(existing);
-        await record?.(tx, unchanged);
+        await record?.(tx, unchanged, offerReceiptId(dto, unchanged));
         return unchanged;
       }
 
@@ -496,7 +506,7 @@ export class CatalogueService {
       }
 
       const view = toSellerOfferView(updated);
-      await record?.(tx, view);
+      await record?.(tx, view, offerReceiptId(dto, view));
       return view;
     });
   }
@@ -519,8 +529,16 @@ export class CatalogueService {
    */
   async assertOfferReplayVisible(
     offerId: string,
-    retry?: { dto: CreateOfferDto | UpdateOfferPriceDto; receipt: SellerOfferView },
+    retry?: {
+      dto: CreateOfferDto | UpdateOfferPriceDto;
+      receipt: SellerOfferView;
+      resultId: string | undefined;
+    },
   ): Promise<void> {
+    // Never use an unverified create receipt to select an offer, even for
+    // older completed keys that lack a result binding.
+    if (retry && retry.resultId !== offerReceiptId(retry.dto, retry.receipt)) throw invalidReplay();
+
     // Operators can edit across tenants, but always create in their own organization.
     const verify = retry !== undefined;
     const creating = retry && 'productId' in retry.dto;

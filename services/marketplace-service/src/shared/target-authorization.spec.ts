@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
 import { OfferController } from '../offer/catalogue.controller';
-import { CatalogueService } from '../offer/catalogue.service';
+import { CatalogueService, toOfferView } from '../offer/catalogue.service';
 import { OrderController } from '../order/order.controller';
 import { OrderRepository } from '../order/order.repository';
 import { OrderService } from '../order/order.service';
@@ -19,6 +19,38 @@ const orderId = 'ORD_TEST';
 const offerId = 'OFR_TEST';
 const returnId = 'RET_TEST';
 const parties = { organizationId: buyer, supplierOrganizationId: seller };
+const offerRow = {
+  id: offerId,
+  organizationId: seller,
+  productId: 'PRD_TEST',
+  unitPriceMinor: 100n,
+  currency: 'IRR',
+  availableQuantity: 4,
+  minimumQuantity: 1,
+  leadTimeDays: 2,
+  status: 'PUBLISHED',
+  version: 1,
+  updatedAt: new Date('2026-01-01T00:00:00Z'),
+};
+const edit = {
+  unitPriceMinor: '100',
+  expectedVersion: offerRow.version,
+  expectedRevision: offerRow.updatedAt.toISOString(),
+};
+const offerAccessSelect = {
+  id: true,
+  organizationId: true,
+  createdBy: false,
+  productId: false,
+  minimumQuantity: false,
+  unitPriceMinor: false,
+  currency: false,
+  availableQuantity: false,
+  leadTimeDays: false,
+  status: false,
+  version: false,
+  updatedAt: false,
+};
 const env = {
   RASTA_PROVINCE_PROFILE: JSON.stringify({
     provinceId: 'test',
@@ -34,16 +66,35 @@ type KeyState = 'fresh' | 'conflicting' | 'retained';
 // dependencies are replaced. A retained row matches the caller, target and body exactly.
 function setup(state: KeyState, storedId: string, missing = false) {
   const key = randomUUID();
-  const stored = { id: storedId, reason: 'private response' };
+  const stored =
+    storedId === offerId
+      ? { ...toOfferView(offerRow), revision: edit.expectedRevision }
+      : { id: storedId, reason: 'private response' };
   const idempotencyKey = { create: jest.fn(), findUnique: jest.fn() };
   if (state !== 'fresh') {
     idempotencyKey.create.mockImplementation(
       async ({ data }: { data: { requestHash: string } }) => {
+        let completion = {};
+        if (state === 'retained' && storedId === offerId) {
+          // Use the real completed-key binding under the submitting caller.
+          const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+          await store.complete(
+            { idempotencyKey: { updateMany } } as never,
+            'PATCH /v1/offers/:id',
+            key,
+            'lease',
+            200,
+            stored,
+            store.hash({ dto: edit, receipt: stored }),
+          );
+          completion = updateMany.mock.calls[0][0].data;
+        }
         idempotencyKey.findUnique.mockResolvedValue({
           ...data,
           state: 'COMPLETED',
           requestHash: state === 'retained' ? data.requestHash : 'different',
           responseBody: stored,
+          ...completion,
         });
         throw Object.assign(new Error('duplicate key'), { code: 'P2002' });
       },
@@ -51,9 +102,7 @@ function setup(state: KeyState, storedId: string, missing = false) {
   }
   const tx = { idempotencyKey, $queryRaw: jest.fn() };
   const order = jest.fn().mockResolvedValue(missing ? null : { id: orderId, ...parties });
-  const offer = jest
-    .fn()
-    .mockResolvedValue(missing ? null : { id: offerId, organizationId: seller });
+  const offer = jest.fn().mockResolvedValue(missing ? null : offerRow);
   const request = jest
     .fn()
     .mockResolvedValue(missing ? null : { id: returnId, ...parties, orderId });
@@ -66,6 +115,7 @@ function setup(state: KeyState, storedId: string, missing = false) {
       $transaction: (fn: (client: typeof tx) => Promise<unknown>) => fn(tx),
       order: { findUnique: order },
       offer: { findUnique: offer },
+      offerPriceHistory: { findMany: jest.fn().mockResolvedValue([offerRow]) },
       returnRequest: { findUnique: request },
     },
   } as unknown as PrismaService;
@@ -98,7 +148,7 @@ function setup(state: KeyState, storedId: string, missing = false) {
   const commands = {
     confirm: () => sales.confirm(orderId, key),
     review: () => sales.review(orderId, { rating: 5 }, key),
-    update: () => catalogue.update(offerId, { unitPriceMinor: '100', expectedVersion: 1 }, key),
+    update: () => catalogue.update(offerId, edit, key),
     request: () =>
       filing.request(
         orderId,
@@ -176,7 +226,7 @@ describe.each(cases)('$command target authorization', ({ command, party, storedI
         if (command === 'update') {
           expect(h.offer).toHaveBeenCalledWith({
             where: { id: offerId, organizationId: actor },
-            select: { id: true, organizationId: true },
+            select: offerAccessSelect,
           });
         } else if (command === 'request' || storedId === orderId) {
           expect(h.order).toHaveBeenCalledWith({ where: { id: orderId, OR: scope }, select });
@@ -238,6 +288,6 @@ it('preserves explicit platform authority to edit an offer across tenants', asyn
   });
   expect(h.offer).toHaveBeenCalledWith({
     where: { id: offerId },
-    select: { id: true, organizationId: true },
+    select: offerAccessSelect,
   });
 });
