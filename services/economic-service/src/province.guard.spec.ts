@@ -2,7 +2,6 @@ import 'reflect-metadata';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
-import { loadProvinceProfile } from '@rasta/config';
 import {
   AllExceptionsFilter,
   AuthGuard,
@@ -13,8 +12,14 @@ import {
   type RequestContext,
 } from '@rasta/nest-common';
 import request from 'supertest';
-import { provinceJson, TEST_PROVINCE } from '../test/province';
+import {
+  ECONOMIC_TEST_SOURCE,
+  provinceJson,
+  PURCHASING_PROVINCE,
+  TEST_PROVINCE,
+} from '../test/province';
 import { AppModule } from './app.module';
+import { loadEconomicEnv } from './config/env';
 import { PrismaService } from './prisma/prisma.service';
 import { ProvinceGuard } from './province.guard';
 import { ParticipationService } from './reward/participation.service';
@@ -64,6 +69,7 @@ const key = 'province-test-key';
 describe.each([
   { name: 'parts', json: provinceJson('parts'), parts: true, rewards: false },
   { name: 'rewards', json: provinceJson('rewards'), parts: false, rewards: true },
+  { name: 'purchasing', json: PURCHASING_PROVINCE, parts: true, rewards: false },
   { name: 'mixed', json: TEST_PROVINCE, parts: true, rewards: true },
   { name: 'RFQ', json: provinceJson('procurement', 'rfq'), parts: false, rewards: false },
   { name: 'grouped demands only', json: provinceJson('procurement'), parts: false, rewards: false },
@@ -84,9 +90,7 @@ describe.each([
       providers: [
         {
           provide: ENV,
-          useValue: {
-            RASTA_PROVINCE_PROFILE: loadProvinceProfile({ RASTA_PROVINCE_PROFILE: json }),
-          },
+          useValue: loadEconomicEnv({ ...ECONOMIC_TEST_SOURCE, RASTA_PROVINCE_PROFILE: json }),
         },
         { provide: TransactionService, useValue: { create, assertMayReplay } },
         { provide: RewardService, useValue: { createRule, listRules } },
@@ -137,8 +141,31 @@ describe.each([
       expect(store.claim).toHaveBeenCalledTimes(parts ? 1 : 0);
       expect(create).toHaveBeenCalledTimes(parts && !replay ? 1 : 0);
       expect(assertMayReplay).toHaveBeenCalledTimes(parts && replay ? 1 : 0);
+      if (parts && replay) expect(assertMayReplay).toHaveBeenCalledWith('outside-tenant', 'READ');
     },
   );
+
+  it('replays a stored hold refusal without new work or amount disclosure', async () => {
+    caller = { ...actor, authType: 'SERVICE', callerService: 'marketplace-service', roles: [] };
+    const refusal = 'HOLD_DEADLINE_PASSED';
+    const storedAmount = '987654321';
+    jest.mocked(store.claim).mockResolvedValue({
+      kind: 'REPLAY',
+      status: 422,
+      body: { refusal, grossAmountMinor: storedAmount },
+    });
+    const response = await request(app.getHttpServer())
+      .post('/v1/transactions')
+      .set('Idempotency-Key', key)
+      .send(order)
+      .expect(parts ? 422 : 403);
+    if (parts) expect(response.body.code).toBe(refusal);
+    else expect(response.text).not.toContain(refusal);
+    expect(response.text).not.toContain(storedAmount);
+    expect(store.claim).toHaveBeenCalledTimes(parts ? 1 : 0);
+    expect(create).not.toHaveBeenCalled();
+    expect(assertMayReplay).not.toHaveBeenCalled();
+  });
 
   it('does not let even a system administrator claim an ORDER key', async () => {
     await request(app.getHttpServer())

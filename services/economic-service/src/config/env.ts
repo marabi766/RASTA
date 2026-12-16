@@ -10,6 +10,7 @@ import {
   kafkaEnvSchema,
   loadEnv,
   loadProvinceProfile,
+  type ProvinceModule,
   type ProvinceProfile,
   outboxPurgeEnvSchema,
   serviceUrlSchema,
@@ -376,6 +377,11 @@ export type EconomicEnv = Omit<EconomicEnvInput, 'ECONOMIC_SETTLEMENT_REQUIRE_CO
   /** Resolved: never unset once loaded (`settlementRequiresCommissionRule`). */
   ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE: boolean;
 };
+
+/** HTTP and background work share the selection validated at startup. */
+export function moduleSelected(profile: ProvinceProfile, module: ProvinceModule): boolean {
+  return profile.modules.includes(module);
+}
 
 export function loadEconomicEnv(source: NodeJS.ProcessEnv = process.env): EconomicEnv {
   const env = loadEnv(

@@ -80,7 +80,13 @@ import { HealthController, MetricsController } from './health/health.controller'
 import { ENV, LOGGER, PAYMENT_PROVIDER, SOURCE_FACTS } from './tokens';
 import { SourceFactsClient, type SourceFacts } from './provenance/source-facts.client';
 import { OrganizationHierarchy } from './organization/organization-hierarchy';
-import { ECONOMIC_DLQ_TOPIC, loadEconomicEnv, SERVICE_NAME, type EconomicEnv } from './config/env';
+import {
+  ECONOMIC_DLQ_TOPIC,
+  loadEconomicEnv,
+  moduleSelected,
+  SERVICE_NAME,
+  type EconomicEnv,
+} from './config/env';
 
 /**
  * Topics this service reads, and why they are two subscriptions rather than
@@ -348,8 +354,10 @@ export function economicLogger(
         prisma: PrismaService,
         rewards: RewardService,
         sources: SourceFacts,
-      ) =>
-        new RewardTriggerConsumer(
+      ): RewardTriggerConsumer | null => {
+        // Never subscribe or advance this group's offsets while rewards are disabled.
+        if (!moduleSelected(env.RASTA_PROVINCE_PROFILE, 'rewards')) return null;
+        return new RewardTriggerConsumer(
           (handler) =>
             new EventConsumer(
               {
@@ -369,7 +377,8 @@ export function economicLogger(
           prisma,
           rewards,
           sources,
-        ),
+        );
+      },
     },
 
     {
@@ -444,7 +453,7 @@ export function economicLogger(
         reconciler: PaymentReconciliationSweeper,
         settlements: SettlementAuthorityConsumer,
         statements: StatementSettlementConsumer,
-        rewards: RewardTriggerConsumer,
+        rewards: RewardTriggerConsumer | null,
         audit: LedgerBalanceAudit,
         sampler: EconomicGaugeSampler,
         publisher: KafkaEventPublisher,
@@ -454,7 +463,14 @@ export function economicLogger(
         new OutboxShutdown({
           relay,
           purge,
-          workers: [reconciler, settlements, statements, rewards, audit, sampler],
+          workers: [
+            reconciler,
+            settlements,
+            statements,
+            ...(rewards === null ? [] : [rewards]),
+            audit,
+            sampler,
+          ],
           // Closed last, once the drain has returned, by the same deadline (D-052 phase 4b).
           publishers: [publisher],
           databases: [prisma],

@@ -1,20 +1,25 @@
 import { PrismaService } from './prisma/prisma.service';
 import 'reflect-metadata';
+import type { FactoryProvider as NestFactoryProvider } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
 import {
   OutboxPurgeScheduler,
   OutboxRelay,
   OutboxShutdown,
-  type EventConsumer,
+  EventConsumer,
   type OutboxStopOptions,
 } from '@rasta/nest-common';
+import { ECONOMIC_TEST_SOURCE, PURCHASING_PROVINCE, TEST_PROVINCE } from '../test/province';
 import { AppModule } from './app.module';
+import { loadEconomicEnv } from './config/env';
 import { EconomicGaugeSampler } from './observability/gauge-sampler';
 import { RewardTriggerConsumer } from './consumers/reward-trigger.consumer';
 import { SettlementAuthorityConsumer } from './consumers/settlement-authority.consumer';
 import { StatementSettlementConsumer } from './consumers/statement-settlement.consumer';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from './payment/payment-reconciliation.sweeper';
-import { ENV } from './tokens';
+import { RewardService } from './reward/reward.service';
+import { ENV, LOGGER, SOURCE_FACTS } from './tokens';
 import { LedgerBalanceAudit } from './wallet/balance-audit';
 
 /**
@@ -77,6 +82,57 @@ type ConsumerStop = (options?: OutboxStopOptions) => Promise<void>;
 /** The `build` a consumer takes: a stand-in `EventConsumer` whose `stop` is the one given. */
 const buildOf = (stop: ConsumerStop) => () =>
   ({ start: async () => undefined, stop }) as unknown as EventConsumer;
+
+describe('province worker lifecycle', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it.each([
+    { profile: PURCHASING_PROVINCE, rewards: false },
+    { profile: TEST_PROVINCE, rewards: true },
+  ])('starts and drains only selected workers (rewards $rewards)', async ({ profile, rewards }) => {
+    const env = loadEconomicEnv({
+      ...ECONOMIC_TEST_SOURCE,
+      NODE_ENV: 'test',
+      KAFKA_ALLOW_PLAINTEXT: 'true',
+      RASTA_PROVINCE_PROFILE: profile,
+    });
+    const providers: NestFactoryProvider[] = Reflect.getMetadata('providers', AppModule);
+    const factories = providers.filter(
+      (p) => p.provide === RewardTriggerConsumer || p.provide === OutboxShutdown,
+    );
+    const peers = [
+      OutboxRelay,
+      OutboxPurgeScheduler,
+      PaymentReconciliationSweeper,
+      SettlementAuthorityConsumer,
+      StatementSettlementConsumer,
+      LedgerBalanceAudit,
+      EconomicGaugeSampler,
+      KafkaEventPublisher,
+      PrismaService,
+    ].map((provide) => ({ provide, useValue: { stop: jest.fn().mockResolvedValue(undefined) } }));
+    const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
+    const stop = jest.spyOn(EventConsumer.prototype, 'stop').mockResolvedValue(undefined);
+    const module = await Test.createTestingModule({
+      providers: [
+        ...factories,
+        ...peers,
+        { provide: ENV, useValue: env },
+        { provide: LOGGER, useValue: {} },
+        { provide: RewardService, useValue: {} },
+        { provide: SOURCE_FACTS, useValue: {} },
+      ],
+    }).compile();
+    try {
+      await module.init();
+      expect(start).toHaveBeenCalledTimes(rewards ? 1 : 0);
+    } finally {
+      await module.close();
+    }
+    expect(stop).toHaveBeenCalledTimes(rewards ? 1 : 0);
+    for (const peer of peers) expect(peer.useValue.stop).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('AppModule shutdown wiring (D-052)', () => {
   it('has one OutboxShutdown, holding the relay, the purge and every worker', async () => {
