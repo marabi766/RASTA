@@ -12,7 +12,7 @@ import { currentSession } from '@/server/current-session';
 import type * as serverEnv from '@/server/env';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
-import type * as unresolved from '@/server/unresolved-request';
+import * as unresolved from '@/server/unresolved-request';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import DemandPage from '../demands/[id]/page';
@@ -412,6 +412,15 @@ const renderDemand = (productId: string): Promise<string> => {
   }).then(renderToStaticMarkup);
 };
 
+async function expectDemandDenial(): Promise<void> {
+  await expect(DemandsPage({ searchParams: Promise.resolve({}) })).rejects.toThrow('not found');
+  await expect(
+    DemandPage({ params: Promise.resolve({ id: demand.id }), searchParams: Promise.resolve({}) }),
+  ).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
+  expect(unresolved.readUnresolved).not.toHaveBeenCalled();
+}
+
 it.each([
   ['unrelated', member('ORG-A', 'FLEET_MANAGER')],
   ['oversight', member('ORG-A', 'AUDITOR', 'PROCUREMENT_USER', 'SUPPLIER')],
@@ -422,6 +431,7 @@ it.each([
   ['unpinned', { ...buyer, organizationId: null, accessToken: actingAccessToken(null) }],
 ] as const)('rejects %s access before any discovery read', async (_label, actor) => {
   session.mockResolvedValue(actor);
+  await expectDemandDenial();
   await expect(list()).rejects.toThrow('not found');
   await expect(list({ view: 'buyer' })).rejects.toThrow('not found');
   await expect(detail()).rejects.toThrow('not found');
@@ -510,6 +520,7 @@ it('allows both sides for combined grants and defaults to windows', async () => 
 
 const invalidProfiles = [
   { modules: undefined },
+  { modules: ['parts'] },
   { modules: ['rfq'] },
   { modules: ['procurement', true] },
 ];
@@ -520,29 +531,44 @@ it.each(invalidProfiles)('closes window routes without procurement (%j)', async 
   await expect(list({ view: 'aggregations' })).rejects.toThrow('not found');
   await expect(aggregation()).rejects.toThrow('not found');
   expect(gateway).not.toHaveBeenCalled();
-  expect(await renderDemand(demand.productId)).not.toMatch(/AGG-1|RFQ-1|procurement\/discovery/);
-  expect(gateway).toHaveBeenCalledTimes(1);
-  expect(String(gateway.mock.calls[0]?.[0])).toContain('/v1/demand-requests/DMR-1');
+  await expectDemandDenial();
+});
+
+it('rejects demand routes before login for a malformed profile', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = '{';
+  session.mockResolvedValue(null);
+  await expectDemandDenial();
+  expect(session).not.toHaveBeenCalled();
+});
+
+it('rejects demand routes after revocation at the pin despite issuer and other tenant grants', async () => {
+  mockDemandRoles = 'FLEET_MANAGER';
+  session.mockResolvedValue({
+    ...buyer,
+    accessToken: actingAccessToken('ORG-B', ['FLEET_MANAGER'], {
+      org_ids: ['ORG-A', 'ORG-B'],
+      org_roles: ['ORG-A:ORGANIZATION_ADMIN', 'ORG-B:FLEET_MANAGER'],
+    }),
+  });
+  await expectDemandDenial();
 });
 
 it.each([
-  [true, true, 'FLEET_MANAGER', 'خریدهای تجمیعی و استعلام‌ها'],
-  [true, false, 'FLEET_MANAGER', 'خریدهای تجمیعی'],
-  [false, true, 'FLEET_MANAGER', null],
-  [true, true, 'PROCUREMENT_USER', null],
+  [rfqProfile, 'خریدهای تجمیعی و استعلام‌ها'],
+  [procurementProfile, 'خریدهای تجمیعی'],
 ] as const)(
-  'scopes the demand list link to procurement=%s, rfq=%s and role %s',
-  async (procurement, enabled, role, label) => {
+  'renders the authorized demand form and discovery link for %s',
+  async (profile, label) => {
     mockDemandRoles = 'FLEET_MANAGER';
-    session.mockResolvedValue(member('ORG-A', role));
-    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-      provinceId: 'test',
-      modules: [...(procurement ? ['procurement'] : []), ...(enabled ? ['rfq'] : [])],
-    });
+    session.mockResolvedValue(member('ORG-A', 'FLEET_MANAGER'));
+    process.env.RASTA_PROVINCE_PROFILE = profile;
+    jest.mocked(unresolved.readUnresolved).mockResolvedValueOnce({ kind: 'NONE' });
     answer({ items: [], nextCursor: null });
     const html = renderToStaticMarkup(await DemandsPage({ searchParams: Promise.resolve({}) }));
-    expect(html.includes('href="/procurement/discovery"')).toBe(label !== null);
-    if (label) expect(html).toContain('>' + label + '</a>');
+    expect(html).toContain('href="/procurement/discovery"');
+    expect(html).toContain('>' + label + '</a>');
+    expect(html).toContain('name="productId"');
+    expect(unresolved.readUnresolved).toHaveBeenCalledTimes(1);
     expect(gateway).toHaveBeenCalledTimes(1);
     expect(String(gateway.mock.calls[0]?.[0])).toContain('/v1/demand-requests');
   },

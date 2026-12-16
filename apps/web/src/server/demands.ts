@@ -111,10 +111,13 @@ async function readOwned<S extends z.ZodTypeAny>(
   schema: S,
   owned: (data: z.infer<S>, organizationId: string) => boolean,
   foreign: 'NOT_FOUND' | 'MALFORMED',
+  views = discoveryViews(session),
 ): Promise<ReadResult<z.infer<S>>> {
   const organizationId = actingOrganizationId(session);
   // No organization to be the buyer: nothing of any buyer's is this session's.
   if (organizationId === null) return { kind: 'NOT_FOUND' };
+  // The aggregation grant requires procurement and the current pin's demand role.
+  if (!views.includes('aggregations')) return { kind: 'FORBIDDEN' };
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -185,9 +188,7 @@ export async function fetchAggregation(
   aggregationId: string,
 ): Promise<ReadResult<AggregationRecord>> {
   if (!aggregationIdSchema.safeParse(aggregationId).success) return { kind: 'NOT_FOUND' };
-  if (!actingOrganizationId(session)) return { kind: 'NOT_FOUND' };
   const views = discoveryViews(session);
-  if (!views.includes('aggregations')) return { kind: 'FORBIDDEN' };
   const canReadRfq = views.includes('buyer');
   const result = await readOwned(
     session,
@@ -195,6 +196,7 @@ export async function fetchAggregation(
     aggregationSchema.refine((row) => hasConsistentRfqLink(row, canReadRfq)),
     (data, organizationId) => data.id === aggregationId && data.organizationId === organizationId,
     'NOT_FOUND',
+    views,
   );
   if (result.kind === 'OK' && !canReadRfq) result.data.rfqId = null;
   return result;

@@ -6,7 +6,7 @@ import {
   DEMAND_REFUSAL_MESSAGES,
   KEY_REUSED_MESSAGE,
 } from '@/lib/demand-commands';
-import { rfqProfile } from '@/test/procurement/profiles';
+import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
 import { canUseDemands, provenUnwritten, submitDemand } from './demand-commands';
@@ -18,6 +18,7 @@ import {
   fetchDemands,
 } from './demands';
 import type { WebSession } from './session';
+import { UnresolvedSessionOrganization } from './session-organization';
 
 /**
  * The demand reads and the submission against a fake gateway: what is asked,
@@ -38,6 +39,7 @@ Object.assign(process.env, {
 const realFetch = global.fetch;
 afterEach(() => {
   global.fetch = realFetch;
+  process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
 });
 
 const session = (organizationId = 'ORG-BUYER'): WebSession => ({
@@ -121,6 +123,35 @@ const problem = (status: number, code: string, details?: object[]) => ({
   body: { code, message: 'English sentence nobody shows', details, correlationId: 'corr-1' },
 });
 
+describe('demand read access', () => {
+  const revoked = {
+    ...S,
+    accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER'], {
+      org_ids: ['ORG-BUYER', 'ORG-OTHER'],
+      org_roles: ['ORG-BUYER:SUPPLIER', 'ORG-OTHER:PROCUREMENT_USER'],
+    }),
+  };
+  it.each([
+    ['disabled', JSON.stringify({ provinceId: 'test', modules: ['parts'] }), S],
+    ['malformed', JSON.stringify({ provinceId: 'test', modules: ['procurement', true] }), S],
+    ['revoked at the pin', rfqProfile, revoked],
+  ] as const)('blocks both readers before gateway access when %s', async (_, profile, actor) => {
+    process.env.RASTA_PROVINCE_PROFILE = profile;
+    const { seen } = gateway(ok(demand()));
+    const results = await Promise.all([fetchDemands(actor), fetchDemand(actor, 'DMR_1')]);
+    expect(seen).toHaveLength(0);
+    expect(results).toEqual([{ kind: 'FORBIDDEN' }, { kind: 'FORBIDDEN' }]);
+  });
+
+  it('refuses both readers after losing membership in the pinned organization', async () => {
+    const lost = { ...S, organizationId: 'ORG-OTHER' };
+    const { seen } = gateway(ok(demand()));
+    await expect(fetchDemands(lost)).rejects.toThrow(UnresolvedSessionOrganization);
+    await expect(fetchDemand(lost, 'DMR_1')).rejects.toThrow(UnresolvedSessionOrganization);
+    expect(seen).toHaveLength(0);
+  });
+});
+
 describe('the list', () => {
   it('asks for this organization’s demands, a page at a time, filtered by status', async () => {
     const { seen } = gateway(ok({ items: [demand()], nextCursor: 'C2' }));
@@ -193,7 +224,8 @@ describe('the list', () => {
 });
 
 describe('one demand, and the aggregation it joined (tenant isolation)', () => {
-  it('reads the demand and the aggregation it names', async () => {
+  it('reads the demand and the aggregation it names with procurement alone', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
     const { seen } = gateway(ok(demand()), ok(aggregation()));
     const read = await fetchDemand(S, 'DMR_1');
     expect(read).toEqual({ kind: 'OK', data: demand() });

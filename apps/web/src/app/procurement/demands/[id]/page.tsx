@@ -1,11 +1,11 @@
-import { redirect } from 'next/navigation';
+import { notFound, redirect } from 'next/navigation';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { DEMAND_NOTICES } from '@/lib/demand-commands';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { withContext } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
-import { discoveryViews } from '@/server/rfq-navigation';
+import { discoveryViews, procurementEnabled } from '@/server/rfq-capability';
 import { fetchDemand, fetchDemandAggregation } from '@/server/demands';
 import { mintWithdrawal } from '@/server/demand-withdrawal';
 import { readFlash } from '@/server/flash';
@@ -19,9 +19,8 @@ import { DemandDetailScreen } from './DemandDetailScreen';
 /**
  * The `/procurement/demands/[id]` route — one demand and the window it joined.
  *
- * **No role check on the read**: procurement-service decides, and another
- * organization's demand is `404`, rendered as absent (`server/demands.ts`
- * refuses to render one even if it were answered).
+ * The pinned aggregation grant admits the reader. Ownership of the demand
+ * and its window is checked separately in `server/demands.ts`.
  */
 export const dynamic = 'force-dynamic';
 
@@ -32,19 +31,19 @@ export default async function DemandPage({
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }): Promise<React.JSX.Element> {
+  if (!procurementEnabled()) notFound();
   const { id } = await params;
   const session = await currentSession();
   if (!session) {
     redirect(`/login?returnTo=${encodeURIComponent(`/procurement/demands/${id}`)}`);
   }
+  const views = discoveryViews(session);
+  if (!views.includes('aggregations')) notFound();
   const query = await pageParams(session, searchParams);
 
-  const views = discoveryViews(session);
   const result = await fetchDemand(session, id);
   const aggregation =
-    result.kind === 'OK' && views.includes('aggregations')
-      ? await fetchDemandAggregation(session, result.data)
-      : null;
+    result.kind === 'OK' ? await fetchDemandAggregation(session, result.data) : null;
   const flash = query[FLASH_PARAM];
 
   return (
