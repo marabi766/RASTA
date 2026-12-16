@@ -68,7 +68,7 @@ function discoveryPolicy() {
 
 // Cancellation belongs to procurement even when the RFQ module is disabled.
 export function canCancelAggregation(authority: TokenAuthority | null): boolean {
-  if (!authority?.organizationId) return false;
+  if (!authority?.organizationId || authority.roles.includes('SUPPLIER')) return false;
   const policy = discoveryPolicy();
   return (
     !!policy?.issuers &&
@@ -93,10 +93,12 @@ export function discoveryCapabilities(authority: TokenAuthority | null): {
   const rfq = policy?.rfq;
   const roles = authority?.organizationId ? authority.roles : null;
   const aggregations = !!policy && canUseDemands(roles, policy.env);
-  const issuer = !!rfq && hasProcurementRole(roles, rfq.issuers);
+  // ADR-070 §5 excludes SUPPLIER even alongside a configured buyer grant.
+  const buyerEligible = !!rfq && !roles?.includes('SUPPLIER');
+  const issuer = buyerEligible && hasProcurementRole(roles, rfq.issuers);
   return {
     aggregations,
-    buyer: !!rfq && (aggregations || issuer),
+    buyer: buyerEligible && (aggregations || issuer),
     supplier: !!rfq && hasProcurementRole(roles, rfq.suppliers),
     issuer,
   };

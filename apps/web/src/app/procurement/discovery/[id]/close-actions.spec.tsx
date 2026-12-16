@@ -952,6 +952,8 @@ describe('confidential RFQ issuance from a buyer aggregation', () => {
       expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'RELOAD' });
       expect(gateway).not.toHaveBeenCalled();
     };
+    session.mockResolvedValue(member('ORG-A', 'ORGANIZATION_ADMIN', 'SUPPLIER'));
+    await refused();
     session.mockResolvedValue(member('ORG-B', 'ORGANIZATION_ADMIN'));
     await refused();
     session.mockResolvedValue(buyer);

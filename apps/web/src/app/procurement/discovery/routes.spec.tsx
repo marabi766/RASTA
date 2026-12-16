@@ -508,17 +508,19 @@ it('keeps a configured issuer without a demand grant on the buyer side and hides
   expect(gateway).toHaveBeenCalledTimes(2);
 });
 
-it('allows both sides for combined grants and defaults to windows', async () => {
+it('keeps windows and supplier access but excludes suppliers from RFQ buyer views', async () => {
   const both = member('ORG-B', 'PROCUREMENT_USER', 'SUPPLIER');
   session.mockResolvedValue(both);
   answer({ items: [], nextCursor: null });
   const html = await list();
-  for (const view of ['aggregations', 'buyer', 'supplier']) expect(html).toContain('view=' + view);
+  for (const view of ['aggregations', 'supplier']) expect(html).toContain('view=' + view);
+  expect(html).not.toContain('view=buyer');
   expect(String(gateway.mock.calls[0]?.[0])).toMatch(/aggregations\?limit=20$/);
   answer(rfq);
   expect(await detail()).toContain('view=supplier');
-  answer(rfq);
-  expect(await detail({ side: 'BUYER', ctx: pageContext(both) })).toContain('استعلام یافت نشد');
+  gateway.mockClear();
+  await expect(detail({ side: 'BUYER', ctx: pageContext(both) })).rejects.toThrow('not found');
+  expect(gateway).not.toHaveBeenCalled();
 });
 
 const invalidProfiles = [
@@ -947,6 +949,17 @@ describe('READY aggregation cancellation', () => {
     data.set('reason', '  ' + reason + ' ');
     return data;
   }
+
+  it('withholds issuer forms and signed baselines from a supplier with admin grants', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+    process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'ORGANIZATION_ADMIN';
+    const mixed = member('ORG-A', 'PROCUREMENT_USER', 'ORGANIZATION_ADMIN', 'SUPPLIER');
+    session.mockResolvedValue(mixed);
+    answer(ready);
+    expect(await aggregation()).not.toMatch(/issue-rfq|cancel-aggregation/);
+    expect(mintRfqIssue(mixed, ready)).toBeNull();
+    expect(mintAggregationCancel(mixed, ready)).toBeNull();
+  });
 
   it('offers cancellation independently of RFQ enablement, only before issuance', async () => {
     answer(ready);
