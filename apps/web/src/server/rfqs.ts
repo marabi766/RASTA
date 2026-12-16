@@ -1,10 +1,11 @@
-import { RFQ_STATES, PROCUREMENT_NATURES, plainText } from '@rasta/contracts';
+import { RFQ_STATES, PROCUREMENT_NATURES, organizationIdSchema, plainText } from '@rasta/contracts';
 import { MAX_QUANTITY } from '@/lib/demand-commands';
 import { z } from 'zod';
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
+import { aggregationIdSchema, rfqIdSchema } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
@@ -12,9 +13,9 @@ export type RfqSide = 'BUYER' | 'SUPPLIER';
 // Project only fields shown in discovery. Quotes, free-text cancellation
 // reasons and invitation lists must never reach the screens.
 const summary = z.object({
-  id: z.string().min(1),
-  organizationId: z.string().min(1),
-  aggregationId: z.string().min(1),
+  id: rfqIdSchema,
+  organizationId: organizationIdSchema,
+  aggregationId: aggregationIdSchema,
   productId: z.string(),
   status: z.enum(RFQ_STATES),
   totalQuantity: z.number().int().min(1).max(MAX_QUANTITY),
@@ -130,6 +131,7 @@ export function fetchRfq(
   id: string,
   side?: RfqSide,
 ): Promise<ReadResult<RfqDetail>> {
+  if (!rfqIdSchema.safeParse(id).success) return Promise.resolve({ kind: 'NOT_FOUND' });
   return read(
     session,
     `/v1/rfqs/${encodeURIComponent(id)}`,

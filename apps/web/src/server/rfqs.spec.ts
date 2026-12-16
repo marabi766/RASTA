@@ -1,8 +1,10 @@
 /** @jest-environment node */
 import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
+import { fetchDemandAggregation } from './demands';
 import { fetchRfq, fetchRfqs } from './rfqs';
 import type { WebSession } from './session';
+import { UnresolvedSessionOrganization } from './session-organization';
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
@@ -82,7 +84,7 @@ it('requests buyer RFQs and discards quotation data', async () => {
 it('rejects foreign buyer rows and mismatched detail', async () => {
   reply({ items: [{ ...rfq, organizationId: 'ORG-B' }], nextCursor: null });
   expect((await fetchRfqs(session, 'BUYER')).kind).toBe('MALFORMED');
-  reply({ ...rfq, id: 'other' });
+  reply({ ...rfq, id: 'RFQ-2' });
   expect((await fetchRfq(session, 'RFQ-1', 'BUYER')).kind).toBe('NOT_FOUND');
 });
 it('uses the supplier endpoint and rejects an own-buyer row', async () => {
@@ -93,6 +95,44 @@ it('uses the supplier endpoint and rejects an own-buyer row', async () => {
   reply({ items: [rfq], nextCursor: null });
   expect((await fetchRfqs(supplier, 'SUPPLIER')).kind).toBe('MALFORMED');
 });
+it('keeps only published requirements from an authorized invitation with generated IDs', async () => {
+  const supplier = { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
+  const invitation = {
+    ...rfq,
+    id: 'RFQ_01JABCDEFGHJKMNPQRSTVWXYZ2',
+    organizationId: 'ORG_01JABCDEFGHJKMNPQRSTVWXYZ1',
+    aggregationId: 'AGG_01JABCDEFGHJKMNPQRSTVWXYZ3',
+    criteria: [{ ...rfq.criteria[0], answer: 'private-answer' }],
+    sealedQuotation: { ciphertext: 'private-ciphertext', amountRial: '987654321' },
+    quotationCount: 2,
+  };
+  reply({ items: [invitation], nextCursor: null });
+  const list = await fetchRfqs(supplier, 'SUPPLIER');
+  reply(invitation);
+  const detail = await fetchRfq(supplier, invitation.id, 'SUPPLIER');
+  const published = {
+    id: invitation.id,
+    organizationId: invitation.organizationId,
+    aggregationId: invitation.aggregationId,
+    productId: rfq.productId,
+    status: rfq.status,
+    totalQuantity: rfq.totalQuantity,
+    quotationClosingAt: rfq.quotationClosingAt,
+    issuedAt: rfq.issuedAt,
+    buyerFields: false,
+  };
+  expect(list).toStrictEqual({ kind: 'OK', data: { items: [published], nextCursor: null } });
+  expect(detail).toStrictEqual({
+    kind: 'OK',
+    data: {
+      ...published,
+      procurementNature: rfq.procurementNature,
+      criteria: rfq.criteria,
+      closedAt: null,
+      cancelledAt: null,
+    },
+  });
+});
 it('rejects foreign aggregation pages and missing cursors', async () => {
   reply({ items: [{ ...aggregation, organizationId: 'ORG-B' }], nextCursor: null });
   expect((await fetchAggregations(session)).kind).toBe('MALFORMED');
@@ -102,6 +142,10 @@ it('rejects foreign aggregation pages and missing cursors', async () => {
 it('distinguishes refusals, missing resources and service errors', async () => {
   reply({}, 403);
   expect((await fetchAggregations(session)).kind).toBe('FORBIDDEN');
+  reply({}, 404);
+  expect((await fetchAggregations(session)).kind).toBe('NOT_FOUND');
+  reply({}, 503);
+  expect((await fetchAggregations(session)).kind).toBe('UNAVAILABLE');
   reply({}, 404);
   expect((await fetchRfq(session, 'RFQ-1', 'BUYER')).kind).toBe('NOT_FOUND');
   reply({}, 503);
@@ -128,5 +172,62 @@ it('never sends a discovery request without an acting organization', async () =>
   expect(await fetchRfqs(empty, 'SUPPLIER')).toEqual({ kind: 'NOT_FOUND' });
   expect(await fetchRfq(empty, rfq.id)).toEqual({ kind: 'NOT_FOUND' });
   expect(await fetchAggregations(empty)).toEqual({ kind: 'NOT_FOUND' });
+  expect(await fetchDemandAggregation(empty, rfq)).toEqual({ kind: 'NOT_FOUND' });
   expect(request).not.toHaveBeenCalled();
+});
+
+it('refuses all reads when the refreshed token has lost access to the pinned organization', async () => {
+  const lost = { ...session, accessToken: actingAccessToken('ORG-B', ['SUPPLIER']) };
+  const request = reply(rfq);
+  await expect(fetchRfqs(lost, 'SUPPLIER')).rejects.toThrow(UnresolvedSessionOrganization);
+  await expect(fetchRfq(lost, rfq.id)).rejects.toThrow(UnresolvedSessionOrganization);
+  await expect(fetchAggregations(lost)).rejects.toThrow(UnresolvedSessionOrganization);
+  await expect(fetchDemandAggregation(lost, rfq)).rejects.toThrow(UnresolvedSessionOrganization);
+  expect(request).not.toHaveBeenCalled();
+});
+
+it.each(['.', '..', 'RFQ-1/../RFQ-2', 'AGG-1', 'aggregations'])(
+  'does not forward invalid RFQ target %s to the gateway',
+  async (id) => {
+    const request = reply(rfq);
+    expect(await fetchRfq(session, id)).toEqual({ kind: 'NOT_FOUND' });
+    expect(request).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['.', '..', 'AGG-1%2Fother', 'RFQ-1'])(
+  'does not forward invalid window target %s to the gateway',
+  async (aggregationId) => {
+    const request = reply(aggregation);
+    expect(await fetchDemandAggregation(session, { aggregationId })).toEqual({ kind: 'NOT_FOUND' });
+    expect(request).not.toHaveBeenCalled();
+  },
+);
+
+it('rejects mixed pages without returning a partial list or cursor', async () => {
+  const foreign = { id: 'RFQ-2', organizationId: 'ORG-B' };
+  reply({ items: [rfq, { ...rfq, ...foreign }], nextCursor: 'private' });
+  expect(await fetchRfqs(session, 'BUYER')).toEqual({
+    kind: 'MALFORMED',
+    correlationId: expect.any(String),
+  });
+  reply({
+    items: [aggregation, { ...aggregation, id: 'AGG-2', organizationId: 'ORG-B' }],
+    nextCursor: 'private',
+  });
+  expect(await fetchAggregations(session)).toEqual({
+    kind: 'MALFORMED',
+    correlationId: expect.any(String),
+  });
+});
+
+it('rejects invalid outbound links in otherwise authorized records', async () => {
+  for (const fields of [{ id: 'aggregations' }, { aggregationId: '..' }]) {
+    reply({ items: [{ ...rfq, ...fields }], nextCursor: null });
+    expect((await fetchRfqs(session, 'BUYER')).kind).toBe('MALFORMED');
+  }
+  reply({ ...rfq, aggregationId: 'RFQ-2' });
+  expect((await fetchRfq(session, rfq.id)).kind).toBe('MALFORMED');
+  reply({ items: [{ ...aggregation, id: '..' }], nextCursor: null });
+  expect((await fetchAggregations(session)).kind).toBe('MALFORMED');
 });

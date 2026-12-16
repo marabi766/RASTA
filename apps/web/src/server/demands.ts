@@ -5,6 +5,7 @@ import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
+import { aggregationIdSchema, hasConsistentRfqLink, rfqIdSchema } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
@@ -55,7 +56,7 @@ const demandPageSchema = z.object({
 });
 
 export const aggregationSchema = z.object({
-  id: z.string().min(1),
+  id: aggregationIdSchema,
   organizationId: z.string().min(1),
   productId: z.string(),
   status: z.enum(['OPEN', 'READY', 'RFQ_ISSUED', 'REFERRED', 'LAPSED', 'CANCELLED']),
@@ -73,9 +74,10 @@ export const aggregationSchema = z.object({
   closedAt: utcInstant.nullable(),
   cancelledAt: utcInstant.nullable(),
   cancelReason: z.string().nullable(),
-  rfqId: z.string().min(1).nullable(),
+  rfqId: rfqIdSchema.nullable(),
   version: z.number().int().min(1),
 });
+const aggregationDetail = aggregationSchema.refine(hasConsistentRfqLink);
 export type AggregationRecord = z.infer<typeof aggregationSchema>;
 
 export const DEMANDS_PER_PAGE = 20;
@@ -185,10 +187,12 @@ export function fetchDemandAggregation(
   session: WebSession,
   demand: Pick<DemandRecord, 'aggregationId'>,
 ): Promise<ReadResult<AggregationRecord>> {
+  if (!aggregationIdSchema.safeParse(demand.aggregationId).success)
+    return Promise.resolve({ kind: 'NOT_FOUND' });
   return readOwned(
     session,
     `/v1/aggregations/${encodeURIComponent(demand.aggregationId)}`,
-    aggregationSchema,
+    aggregationDetail,
     (data, organizationId) =>
       data.id === demand.aggregationId && data.organizationId === organizationId,
     'NOT_FOUND',

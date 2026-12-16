@@ -166,8 +166,24 @@ it('never returns a foreign buyer projection as an invitation on a bare link', a
   expect(await detail()).toContain('استعلام یافت نشد');
 });
 
+it.each([
+  [403, 'این فهرست برای نقش شما در دسترس نیست'],
+  [404, 'فهرست در دسترس نیست'],
+])(
+  'discards the invitation page and cursor on %i without a buyer fallback',
+  async (status, message) => {
+    session.mockResolvedValueOnce(supplier);
+    answer({ items: [rfq], nextCursor: 'private-cursor' }, status);
+    const html = await list();
+    expect(html).toContain(message);
+    expect(html).not.toMatch(/product-marker|private-cursor|sealed-marker|AGG-1/);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(String(gateway.mock.calls[0]?.[0])).toContain('side=SUPPLIER');
+  },
+);
+
 it('keeps object and tagged side checks for detail reads', async () => {
-  answer({ ...rfq, id: 'different' });
+  answer({ ...rfq, id: 'RFQ-2' });
   expect(await detail()).toContain('استعلام یافت نشد');
   answer(rfq);
   expect(await detail({ side: 'SUPPLIER', ctx: pageContext(buyer) })).toContain('استعلام یافت نشد');
@@ -195,6 +211,69 @@ const windowRecord = {
 };
 const aggregation = () =>
   AggregationPage({ params: Promise.resolve({ id: windowRecord.id }) }).then(renderToStaticMarkup);
+
+it('withholds the RFQ link for a different window of the same buyer', async () => {
+  answer({
+    ...windowRecord,
+    id: 'AGG-2',
+    status: 'RFQ_ISSUED',
+    rfqId: rfq.id,
+    closedAt: rfq.issuedAt,
+  });
+  const html = await aggregation();
+  expect(html).toContain('پنجره تجمیع یافت نشد');
+  expect(html).not.toMatch(/product-marker|RFQ-1|AGG-2/);
+});
+
+it('preserves a valid window target through login without reading it anonymously', async () => {
+  session.mockResolvedValue(null);
+  const path = '/procurement/discovery/aggregations/AGG-1';
+  await expect(aggregation()).rejects.toThrow('/login?returnTo=' + encodeURIComponent(path));
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('keeps invalid resource targets out of both login return paths', async () => {
+  session.mockResolvedValue(null);
+  const params = Promise.resolve({ id: '..' });
+  const target = new Error('/login?returnTo=' + encodeURIComponent('/procurement/discovery'));
+  await expect(RfqPage({ params, searchParams: Promise.resolve({}) })).rejects.toThrow(target);
+  await expect(AggregationPage({ params })).rejects.toThrow(target);
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each([
+  { status: 'OPEN', rfqId: rfq.id },
+  { status: 'RFQ_ISSUED', rfqId: null },
+  { status: 'RFQ_ISSUED', rfqId: 'AGG-2' },
+])('rejects inconsistent window links in list and detail for %j', async (fields) => {
+  const invalid = { ...windowRecord, ...fields };
+  answer(invalid);
+  const html = await aggregation();
+  expect(html).toContain('پنجره تجمیع خوانده نشد');
+  expect(html).not.toMatch(/product-marker|مشاهده استعلام/);
+  answer({ items: [invalid], nextCursor: null });
+  expect(await list()).toContain('فهرست خوانده نشد');
+});
+
+it.each([
+  { organizationId: ' ' },
+  { organizationId: 'ORG-B ' },
+  { cancelReason: null },
+  { invitedSupplierOrganizationIds: [] },
+])(
+  'withholds a malformed or buyer-only supplier projection %j including the entire mixed page',
+  async (fields) => {
+    session.mockResolvedValue(supplier);
+    const invalid = { ...rfq, ...fields };
+    answer(invalid);
+    const html = await detail();
+    expect(html).not.toMatch(/product-marker|sealed-marker|AGG-1/);
+    answer({ items: [{ ...rfq, id: 'RFQ-2' }, invalid], nextCursor: 'private-cursor' });
+    const page = await list();
+    expect(page).toContain('فهرست خوانده نشد');
+    expect(page).not.toMatch(/product-marker|sealed-marker|AGG-1|private-cursor/);
+  },
+);
 
 it('connects the buyer list, window and RFQ in both directions with fresh scoped reads', async () => {
   const issued = {

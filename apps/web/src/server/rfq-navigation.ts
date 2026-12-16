@@ -4,6 +4,7 @@ import { contextHref } from '@/lib/page-context';
 import { canUseDemands } from './demand-commands';
 import { webServerEnv } from './env';
 import type { PageParams } from './page-context';
+import { rfqIdSchema } from './rfq-links';
 import type { RfqSide } from './rfqs';
 import type { WebSession } from './session';
 import { sessionRoles } from './session-organization';
@@ -38,6 +39,8 @@ export async function discoveryLogin(
   props: { searchParams: Promise<PageParams> },
   id?: string,
 ): Promise<never> {
+  if (id !== undefined && !rfqIdSchema.safeParse(id).success)
+    redirect('/login?returnTo=' + encodeURIComponent('/procurement/discovery'));
   const query = await props.searchParams;
   const path =
     id === undefined

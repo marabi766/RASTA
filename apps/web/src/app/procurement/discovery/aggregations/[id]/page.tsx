@@ -3,6 +3,7 @@ import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchDemandAggregation } from '@/server/demands';
 import { pageContext } from '@/server/page-context';
+import { aggregationIdSchema } from '@/server/rfq-links';
 import { actingScope } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
@@ -19,7 +20,9 @@ export default async function AggregationPage({
   const { id } = await params;
   const session = await currentSession();
   if (!session) {
-    const path = `/procurement/discovery/aggregations/${encodeURIComponent(id)}`;
+    const path = aggregationIdSchema.safeParse(id).success
+      ? `/procurement/discovery/aggregations/${encodeURIComponent(id)}`
+      : '/procurement/discovery';
     redirect(`/login?returnTo=${encodeURIComponent(path)}`);
   }
   // An RFQ read grants no demand access. Always ask the aggregation endpoint.

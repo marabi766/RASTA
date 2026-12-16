@@ -3,16 +3,19 @@ import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { aggregationSchema } from './demands';
+import { hasConsistentRfqLink } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
 // Keep the window snapshot, never the buyer's free-text reason on the list.
-const item = aggregationSchema.omit({
-  cancelReason: true,
-  cancelledAt: true,
-  closedAt: true,
-  version: true,
-});
+const item = aggregationSchema
+  .omit({
+    cancelReason: true,
+    cancelledAt: true,
+    closedAt: true,
+    version: true,
+  })
+  .refine(hasConsistentRfqLink);
 const page = z.object({ items: z.array(item), nextCursor: z.string().min(1).nullable() });
 export type AggregationDiscoveryPage = z.infer<typeof page>;
 
