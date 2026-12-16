@@ -92,7 +92,10 @@ describe('the body', () => {
 
   it('caps the quantity where the portal does', () => {
     expect(PLACE_ORDER_LIMITS.quantity.max).toBe(1_000_000);
-    expect(schema).toContain('.max(1_000_000)');
+    const cap = topLevelConst(dto, 'MAX_ORDER_LINE_QUANTITY');
+    expect(ts.isNumericLiteral(cap)).toBe(true);
+    expect(Number(cap.getText().replaceAll('_', ''))).toBe(PLACE_ORDER_LIMITS.quantity.max);
+    expect(schema).toContain('quantity:z.number().int().positive().max(MAX_ORDER_LINE_QUANTITY)');
   });
 
   it('is what the portal sends: lines only — the note the schema accepts is not persisted, so not sent', () => {
