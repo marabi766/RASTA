@@ -90,6 +90,35 @@ const row = (n: number, overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+describe.each(['private-test-value', '2026-09-20', '2026-09-20T08:00:00'])(
+  'invalid settlement instant %#',
+  (settledAt) => {
+    it('rejects the detail without disclosing the value', async () => {
+      const { impl } = answering(row(1, { settledAt }));
+      const result = await withFetch(impl, () => fetchSettlement(SESSION, 'SET_1'));
+      expect(JSON.stringify(result).includes(settledAt)).toBe(false);
+      expect(result).toStrictEqual(malformed);
+    });
+
+    it.each([
+      { position: 'visible', index: 0 },
+      { position: 'lookahead', index: SETTLEMENTS_PER_PAGE },
+    ])('rejects both views without disclosing the $position value', async ({ index }) => {
+      const items = Array.from({ length: index + 1 }, (_, i) =>
+        row(i, i === index ? { settledAt } : {}),
+      );
+      await withFetch(answering({ items }).impl, async () => {
+        const paid = await fetchSettlements(refreshed, { view: 'PAID' });
+        const received = await fetchSettlements(switched, { view: 'RECEIVED' });
+        for (const result of [paid, received]) {
+          expect(JSON.stringify(result).includes(settledAt)).toBe(false);
+          expect(result).toStrictEqual(malformed);
+        }
+      });
+    });
+  },
+);
+
 describe('settlement amounts', () => {
   it.each(validAmounts)('preserves exact strings in detail and list %#', async (amounts) => {
     const item = row(1, amounts);

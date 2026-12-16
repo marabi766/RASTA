@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { callGateway, GatewayRequestError } from './gateway';
 import { financeAmounts, positiveMinor } from './finance-amounts';
+import { utcInstant } from './instant';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import type { WebSession } from './session';
@@ -43,7 +44,7 @@ const settlementSchema = z.object({
   payeeOrganizationId: z.string(),
   ...financeAmounts,
   currency: z.string(),
-  settledAt: z.string(),
+  settledAt: utcInstant,
 });
 
 export type Settlement = z.infer<typeof settlementSchema>;
