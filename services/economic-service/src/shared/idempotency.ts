@@ -172,8 +172,8 @@ function refusalRecord(
  * claim is committed apart from its work and that work can stall too. Past that second
  * check only an UPDATE and a COMMIT remain, and PostgreSQL ends a transaction idle longer
  * than {@link FENCE_COMMIT_IDLE_MS}. An expired or purged record is claimed anew and judged
- * again, so the answer outlives the record; a stored success is still replayed, as it
- * took effect in time.
+ * again. The durable effect can outlive that record, so every deadline refusal must
+ * be checked against it, even on replay. A stored success still replays.
  */
 @Injectable()
 export class IdempotencyStore {
@@ -195,6 +195,7 @@ export class IdempotencyStore {
    *                                  and should do the work
    *   `{ kind: 'REPLAY' }`         — a stored response, for {@link run} to
    *                                  return once its replay guard has passed
+   *   `{ kind: 'REFUSED' }`        — a deadline refusal verified and recorded here
    *
    * and throws for the conflict cases — another body or another actor under
    * the key, or the key in flight — because they are errors rather than
@@ -320,16 +321,15 @@ export class IdempotencyStore {
               : { state: 'IN_PROGRESS' as const, claimToken }),
           },
         });
-        return refusal;
+        // Own the key first. A concurrent success must win the insert and replay,
+        // or its durable transaction must rule out this refusal before commit.
+        if (refusal && fence) {
+          await fence.verifyRefusal(tx);
+          return fence.refusal;
+        }
+        return undefined;
       });
-      return refused
-        ? {
-            kind: 'REPLAY',
-            status: refused.responseStatus,
-            body: refused.responseBody,
-            receipt: refused.claimToken,
-          }
-        : { kind: 'PROCEED', token: claimToken };
+      return refused ? { kind: 'REFUSED', error: refused } : { kind: 'PROCEED', token: claimToken };
     } catch (error) {
       if (!isUniqueViolation(error)) throw error;
     }
@@ -501,7 +501,7 @@ export class IdempotencyStore {
       bindResponse?: boolean | { recordedActor: (evidence: Evidence) => string };
       /** Project against the same object the guard just authorised, using the recorded status. */
       stored?: (answer: T, status: number | null, evidence: Evidence, verified?: true) => T;
-      notAfter?: { at: Date; refusal: string; verifyLegacyRefusal: () => Promise<void> };
+      notAfter?: Deadline;
     },
   ): Promise<T> {
     const fence = fenceOf(options.notAfter, options.terminalRefusals);
@@ -518,6 +518,10 @@ export class IdempotencyStore {
       fence,
       attributed,
     );
+    if (claim.kind === 'REFUSED') {
+      await options.mayReplay(undefined);
+      throw claim.error;
+    }
     if (claim.kind === 'REPLAY') {
       const refused = claim.status !== null && claim.status >= REFUSAL_STATUS_FLOOR;
       // Before anything of the record leaves: what a fresh request would be
@@ -530,8 +534,9 @@ export class IdempotencyStore {
           if (!nonce || claim.receipt !== refusalRecord(nonce, endpoint, key, error).claimToken) {
             throw RastaError.internal('Inconsistent idempotency refusal receipt');
           }
-        } else {
-          await options.notAfter?.verifyLegacyRefusal();
+        }
+        if (fence && error.refusal === fence.refusal.refusal) {
+          await fence.verifyRefusal(this.prisma.client);
         }
         throw error;
       }
@@ -601,6 +606,21 @@ export class IdempotencyStore {
     try {
       await work(answer);
     } catch (error) {
+      if (fence && error === fence.refusal) {
+        // The stalled work rolled back. Reacquire ownership before checking for
+        // an earlier effect. Losing the claim cannot certify a deadline refusal.
+        try {
+          await this.withinBudget(endpoint, Date.now() + CLAIM_WAIT_MS, async (tx) => {
+            const result = refusalRecord(token, endpoint, key, fence.refusal);
+            await this.complete(tx, endpoint, key, token, result);
+            await fence.verifyRefusal(tx);
+          });
+        } catch (failure) {
+          await this.release(endpoint, key, token);
+          throw failure;
+        }
+        throw error;
+      }
       // Unconditional, and safe to be: an answer stored in a transaction that
       // committed left the row COMPLETED, which the release never removes —
       // whatever failed afterwards, a retry replays it. A transaction that
@@ -700,15 +720,22 @@ export interface TerminalRefusal {
 
 export type TerminalRefusals = Readonly<Record<string, TerminalRefusal>>;
 
+interface Deadline {
+  readonly at: Date;
+  readonly refusal: string;
+  readonly verifyRefusal: (client: ExtendedPrismaClient) => Promise<void>;
+}
+
 /** A deadline for {@link IdempotencyStore.run}, with the refusal that answers past it. */
 interface Fence {
   readonly notAfter: Date;
   readonly refusal: TerminalRefusalError;
+  readonly verifyRefusal: Deadline['verifyRefusal'];
 }
 
 /** An undeclared refusal could never be replayed: a fault, before anything is claimed. */
 function fenceOf(
-  notAfter: { at: Date; refusal: string } | undefined,
+  notAfter: Deadline | undefined,
   refusals: TerminalRefusals = {},
 ): Fence | undefined {
   if (!notAfter) return undefined;
@@ -717,6 +744,7 @@ function fenceOf(
   }
   return {
     notAfter: notAfter.at,
+    verifyRefusal: notAfter.verifyRefusal,
     refusal: new TerminalRefusalError(
       notAfter.refusal,
       refusals[notAfter.refusal] as TerminalRefusal,
@@ -794,6 +822,7 @@ export class IdempotentAnswer<T> {
 /** What {@link IdempotencyStore.claim} reserved, or the stored answer it found. */
 export type Claim =
   | { kind: 'PROCEED'; token: string }
+  | { kind: 'REFUSED'; error: TerminalRefusalError }
   | { kind: 'REPLAY'; status: number | null; body: unknown; receipt?: string };
 
 /**

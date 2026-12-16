@@ -822,9 +822,9 @@ export class TransactionService {
     await this.authorisedReplayTransaction(transactionId, act);
   }
 
-  /** Even a settled or cancelled creation contradicts a legacy "nothing held" answer. */
-  async assertNoCreationForKey(key: string): Promise<void> {
-    if ((await this.repository.findByIdempotencyKey(getOrganizationId(), key)) !== null) {
+  /** Even a settled or cancelled creation contradicts a "nothing held" answer. */
+  async assertNoCreationForKey(key: string, client: ExtendedPrismaClient): Promise<void> {
+    if ((await this.repository.findByIdempotencyKey(getOrganizationId(), key, client)) !== null) {
       throw RastaError.internal('Inconsistent transaction refusal evidence');
     }
   }

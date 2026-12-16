@@ -6,6 +6,7 @@ import type {
   BusinessLine,
   CommissionOutcome,
   Prisma,
+  Transaction,
   TransactionStatus,
   TransactionType,
 } from '../generated/prisma';
@@ -208,8 +209,12 @@ export class TransactionRepository {
     return new Set(rows.map((row) => row.id));
   }
 
-  findByIdempotencyKey(organizationId: string, idempotencyKey: string) {
-    return this.client.transaction.findUnique({
+  findByIdempotencyKey(
+    organizationId: string,
+    idempotencyKey: string,
+    client: ExtendedPrismaClient = this.client,
+  ): Promise<Transaction | null> {
+    return client.transaction.findUnique({
       where: { organizationId_idempotencyKey: { organizationId, idempotencyKey } },
     });
   }

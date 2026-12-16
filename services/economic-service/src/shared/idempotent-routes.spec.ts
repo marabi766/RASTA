@@ -134,6 +134,9 @@ describe('every idempotent route canonicalizes its body (task 129)', () => {
 
 function keyStore(now: Date) {
   const record: Record<string, unknown> = {};
+  function purge(): void {
+    for (const field of Object.keys(record)) delete record[field];
+  }
   const idempotencyKey = {
     create: jest.fn(({ data }: { data: object }) => {
       if (record.state) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
@@ -145,19 +148,31 @@ function keyStore(now: Date) {
       Object.assign(record, data);
       return { count: 1 };
     }),
-    deleteMany: jest.fn(),
+    deleteMany: jest.fn(() => {
+      purge();
+      return { count: 1 };
+    }),
   };
   const tx = {
     idempotencyKey,
     $queryRaw: jest.fn().mockResolvedValue([{ now }]),
   };
-  const transaction = (run: (client: typeof tx) => Promise<unknown>) => run(tx);
+  const transaction = async (run: (client: typeof tx) => Promise<unknown>): Promise<unknown> => {
+    const before = { ...record };
+    try {
+      return await run(tx);
+    } catch (error) {
+      purge();
+      Object.assign(record, before);
+      throw error;
+    }
+  };
   const prisma = { transaction, client: { idempotencyKey, $transaction: transaction } } as never;
   const env = {
     ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
     RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
   } as never;
-  return { record, idempotencyKey, prisma, env };
+  return { record, idempotencyKey, prisma, env, purge, tx };
 }
 
 describe.each(['dispute', 'resolveDispute'] as const)('transaction %s retries', (command) => {
@@ -498,7 +513,7 @@ describe('transaction creation retries', () => {
 
   // Run the real key, creation and hold paths up to the journal boundary.
   function fixture() {
-    const { prisma, env, record, idempotencyKey } = keyStore(now);
+    const { prisma, env, record, idempotencyKey, purge, tx } = keyStore(now);
     const wallet = {
       id: 'WAL_1',
       organizationId: payer,
@@ -536,7 +551,12 @@ describe('transaction creation retries', () => {
         return 1;
       }),
       findByIdForParty: jest.fn(async (id: string) => ({ ...row, id })),
-      findByIdempotencyKey: jest.fn(async (): Promise<typeof row | null> => row),
+      findByIdempotencyKey: jest.fn(
+        async (organizationId: string, idempotencyKey: string): Promise<typeof row | null> =>
+          row.organizationId === organizationId && row.idempotencyKey === idempotencyKey
+            ? row
+            : null,
+      ),
       heldProven: async () => new Set([row.id]),
     };
     const service = new TransactionService(
@@ -553,7 +573,7 @@ describe('transaction creation retries', () => {
     const controller = new TransactionController(service, new IdempotencyStore(prisma, env));
     const issue = (dto = order, actor = caller) =>
       runWithContext(actor, () => controller.create(key, dto));
-    function expectOneEffect(): void {
+    function expectOneEffect(expiredClaims = 0): void {
       for (const effect of [
         repository.create,
         repository.transition,
@@ -564,9 +584,9 @@ describe('transaction creation retries', () => {
         expect(effect).toHaveBeenCalledTimes(1);
       }
       expect(ledger.enqueue).toHaveBeenCalledTimes(2);
-      expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
+      expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(expiredClaims);
     }
-    return { issue, row, record, repository, ledger, wallets, expectOneEffect };
+    return { issue, row, record, repository, ledger, wallets, expectOneEffect, purge, tx };
   }
 
   it('replays the original 201 after settlement with just one hold and balanced journal', async () => {
@@ -692,8 +712,9 @@ describe('transaction creation retries', () => {
   });
 
   it('rejects a foreign payer row even when storage returns the same key', async () => {
-    const { issue, repository, expectOneEffect } = fixture();
+    const { issue, repository, expectOneEffect, row } = fixture();
     await issue();
+    repository.findByIdempotencyKey.mockResolvedValueOnce(row);
     await expect(issue(order, { ...caller, organizationId: 'ORG-OTHER' })).rejects.toMatchObject(
       invalid,
     );
@@ -744,6 +765,47 @@ describe('transaction creation retries', () => {
     expectOneEffect();
   });
 
+  it.each(['expired', 'purged'])(
+    'rejects a late refusal after the successful hold claim was %s',
+    async (lapse) => {
+      const { issue, record, repository, expectOneEffect, purge, tx } = fixture();
+      await expect(issue()).resolves.toMatchObject({ status: 'HELD' });
+      tx.$queryRaw.mockResolvedValue([{ now: new Date('2026-10-01T12:00:00Z') }]);
+      if (lapse === 'expired') record.expiresAt = new Date(0);
+      else purge();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(issue()).rejects.toMatchObject(invalid);
+        expect(record).toEqual({});
+      }
+      expect(repository.findByIdempotencyKey).toHaveBeenCalledTimes(2);
+      expect(repository.findByIdempotencyKey).toHaveBeenCalledWith(payer, key, tx);
+      expectOneEffect(lapse === 'expired' ? 1 : 0);
+    },
+  );
+
+  it('allows a genuine late refusal for another payer using the same key', async () => {
+    const { issue, purge, repository, expectOneEffect } = fixture();
+    await issue();
+    purge();
+    const other = { ...caller, organizationId: 'ORG-OTHER' };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(issue(expired, other)).rejects.toMatchObject(deadlineRefusal);
+    }
+    expect(repository.findByIdempotencyKey.mock.calls.map(([org, k]) => [org, k])).toEqual([
+      [other.organizationId, key],
+      [other.organizationId, key],
+    ]);
+    expectOneEffect();
+  });
+
+  it('rechecks a signed deadline refusal against durable creation evidence', async () => {
+    const { issue, repository, row } = fixture();
+    await expect(issue(expired)).rejects.toMatchObject(deadlineRefusal);
+    repository.findByIdempotencyKey.mockResolvedValueOnce(row);
+    await expect(issue(expired)).rejects.toMatchObject(invalid);
+    expect(repository.create).not.toHaveBeenCalled();
+  });
+
   it.each(['nonce', 'null'])(
     'checks a legacy %s deadline refusal against the payer key',
     async (kind) => {
@@ -755,7 +817,7 @@ describe('transaction creation retries', () => {
         responseBody: { refusal: deadlineRefusal.code },
       });
       await expect(issue()).rejects.toMatchObject(invalid);
-      expect(repository.findByIdempotencyKey).toHaveBeenCalledWith(payer, key);
+      expect(repository.findByIdempotencyKey).toHaveBeenCalledWith(payer, key, expect.anything());
       expectOneEffect();
     },
   );
@@ -766,7 +828,7 @@ describe('transaction creation retries', () => {
     await expect(issue(expired)).rejects.toMatchObject(deadlineRefusal);
     record.claimToken = String(record.claimToken).split(':')[0];
     await expect(issue(expired)).rejects.toMatchObject(deadlineRefusal);
-    expect(repository.findByIdempotencyKey).toHaveBeenCalledWith(payer, key);
+    expect(repository.findByIdempotencyKey).toHaveBeenCalledWith(payer, key, expect.anything());
     expect(repository.create).not.toHaveBeenCalled();
     expect(wallets.createHold).not.toHaveBeenCalled();
     expect(ledger.post).not.toHaveBeenCalled();
@@ -809,7 +871,7 @@ describe('transaction creation retries', () => {
       expect(record.claimToken).toMatch(/^[^:]+:refusal-v1:[a-f0-9]{64}$/);
       expect(repository.create).toHaveBeenCalledTimes(0);
     }
-    expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
+    expect(repository.findByIdempotencyKey).toHaveBeenCalledTimes(2);
     expect(wallets.createHold).not.toHaveBeenCalled();
     expect(ledger.post).not.toHaveBeenCalled();
     expect(ledger.enqueue).not.toHaveBeenCalled();

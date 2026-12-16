@@ -82,7 +82,9 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
     );
   const obligations = (sourceReference: string) =>
     runUnscoped('the suite counts what the request recorded', () =>
-      harness.prisma.client.transaction.count({ where: { sourceReference } }),
+      harness.prisma.client.transaction.count({
+        where: { organizationId: payer, sourceReference },
+      }),
     );
 
   /** Refused, with nothing recorded or held, and the balances as they were. */
@@ -133,7 +135,7 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
     await expectNothingHeld(reference, before);
   });
 
-  it.each([
+  const lapses = [
     [
       'purged',
       (key: string) =>
@@ -158,7 +160,9 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
           ),
         ),
     ],
-  ])('its record %s, whatever the retention: refused again', async (_name, lapse) => {
+  ] as const;
+
+  it.each(lapses)('a genuine refusal with its record %s is refused again', async (_name, lapse) => {
     const key = id('deadline-lapse');
     const reference = id('REF');
     const before = { available: (await wallet()).availableBalanceMinor };
@@ -167,6 +171,26 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
     refusal(await hold(key, PAST, reference));
     await expectNothingHeld(reference, before);
   });
+
+  it.each(lapses)(
+    'a successful hold with its record %s rules out a late refusal',
+    async (_name, lapse) => {
+      const key = id('deadline-held');
+      const reference = id('REF');
+      await hold(key, LATER, reference).expect(201);
+      const held = await wallet();
+      await lapse(key);
+
+      // Even a changed deadline cannot turn a durable creation into a negative receipt.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const response = await hold(key, PAST, reference).expect(500);
+        expect(response.body).toMatchObject({ code: 'INTERNAL_ERROR' });
+        expect(await record(key)).toBeNull();
+      }
+      expect(await obligations(reference)).toBe(1);
+      expect(await wallet()).toEqual(held);
+    },
+  );
 
   it('claimed in time, its work stalled past it: refused in the hold’s transaction, and the hold rolled back', async () => {
     const key = id('deadline-stall');

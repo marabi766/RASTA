@@ -187,9 +187,10 @@ export class TransactionController {
       'commission rule (docs/24 Q-29, on outside development and test), `businessLine` is ' +
       'required — 422 BUSINESS_LINE_REQUIRED, nothing recorded — except for marketplace-service ' +
       'recording its own `ORDER` (docs/24 Q-130). With `holdNotAfter`, past that instant by this ' +
-      "service's clock: 422 HOLD_DEADLINE_PASSED, nothing recorded or held, and the key answers " +
-      'it from then on. An `ORDER` without `holdNotAfter`: 422 HOLD_DEADLINE_REQUIRED, nothing ' +
-      'recorded or held, the key left free; an answer already stored under the key is replayed.',
+      "service's clock, 422 HOLD_DEADLINE_PASSED requires no transaction for this payer and key. " +
+      'A retained success replays. If a transaction survives its receipt, a late request returns ' +
+      '500 INTERNAL_ERROR and requires reconciliation. An `ORDER` without `holdNotAfter` gets ' +
+      '422 HOLD_DEADLINE_REQUIRED with the key left free unless a stored answer replays.',
   })
   async create(
     @Headers('idempotency-key') idempotencyKey: string | undefined,
@@ -214,7 +215,7 @@ export class TransactionController {
       HttpStatus.CREATED,
       (answer) => this.transactions.create({ ...dto, idempotencyKey: key }, answer.map(detailView)),
       {
-        // A success must have a transaction. A legacy deadline refusal must have none.
+        // A success must have a transaction. A deadline refusal must have none.
         mayReplay: async (stored) =>
           stored === undefined ? undefined : this.transactions.creationReplayEvidence(key, dto),
         bindResponse: {
@@ -231,7 +232,7 @@ export class TransactionController {
               notAfter: {
                 at: new Date(dto.holdNotAfter),
                 refusal: 'HOLD_DEADLINE_PASSED',
-                verifyLegacyRefusal: () => this.transactions.assertNoCreationForKey(key),
+                verifyRefusal: (client) => this.transactions.assertNoCreationForKey(key, client),
               },
             }),
       },
