@@ -28,6 +28,7 @@ import {
   assertTopUpCreator,
   captureEvidence,
   failedTopUpView,
+  matchesPaymentProvider,
   topUpRequestHash,
   refundReason,
   replayTopUp,
@@ -384,8 +385,7 @@ export class PaymentService {
       intent.idempotencyKey !== target.idempotencyKey ||
       intent.amountMinor !== target.amountMinor ||
       intent.currency !== target.currency ||
-      intent.provider !== this.provider.name ||
-      intent.simulated !== this.provider.simulated ||
+      !matchesPaymentProvider(intent, this.provider) ||
       (target.recovering && !intent.simulated)
     ) {
       throw RastaError.internal('Inconsistent payment replay');
@@ -466,7 +466,7 @@ export class PaymentService {
 
   async topUpReplay(walletId: string, dto: TopUpDto): Promise<PaymentReplay<TopUpResult>> {
     const wallet = await this.ownWallet(walletId);
-    return replayTopUp(this.prisma.client, wallet, dto);
+    return replayTopUp(this.prisma.client, wallet, dto, this.provider);
   }
 
   async refundReplay(
@@ -476,9 +476,7 @@ export class PaymentService {
   ): Promise<PaymentReplay<RefundResultView> | undefined> {
     const intent = await this.ownIntent(intentId);
     const wallet = await this.ownWallet(intent.walletId);
-    // Terminal refusals are projected separately by the store and have no reversal.
-    if (!hasResponse) return undefined;
-    return replayRefund(this.prisma.client, wallet, intent, reason);
+    return replayRefund(this.prisma.client, wallet, intent, reason, this.provider, hasResponse);
   }
 
   /**
@@ -547,7 +545,7 @@ export class PaymentService {
         const result: TopUpResult =
           row.status === 'CAPTURED'
             ? await this.capturedView(tx, row, target)
-            : await failedTopUpView(tx, await this.lockCaptureWallet(tx, target), row);
+            : await failedTopUpView(tx, await this.lockCaptureWallet(tx, target), row, this.provider);
         await answer?.respond(tx, result);
         return result;
       });

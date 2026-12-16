@@ -12,6 +12,7 @@ import { WALLET_BALANCE_LIMIT } from '../wallet/wallet.repository';
 import type { TopUpDto } from './dto';
 import { MOCK_DIRECTIVE_CODES, UNSUPPORTED } from './mock.provider';
 import type { RefundResultView, TopUpResult } from './payment.service';
+import type { PaymentProvider } from './provider';
 
 // Claims can expire, be purged or predate actor binding. Only the exact
 // verified issuer/subject pair on the durable intent proves who may retry.
@@ -85,14 +86,21 @@ export function verifiedPaymentView<T>(
 }
 
 type PaymentWallet = Pick<Wallet, 'id' | 'organizationId' | 'currency'>;
+type ProviderIdentity = Pick<PaymentProvider, 'name' | 'simulated'>;
 
-function terms(wallet: PaymentWallet, intent: PaymentIntent) {
+// A receipt and its intent can agree on the wrong provider.
+export function matchesPaymentProvider(intent: PaymentIntent, provider: ProviderIdentity): boolean {
+  return intent.provider === provider.name && intent.simulated === provider.simulated;
+}
+
+function terms(wallet: PaymentWallet, intent: PaymentIntent, provider: ProviderIdentity) {
   if (
     intent.organizationId !== wallet.organizationId ||
     intent.walletId !== wallet.id ||
     intent.currency !== wallet.currency ||
     intent.amountMinor <= 0n ||
-    !intent.simulated
+    intent.simulated !== true ||
+    !matchesPaymentProvider(intent, provider)
   ) {
     throw invalid();
   }
@@ -120,8 +128,9 @@ export async function failedTopUpView(
   db: ExtendedPrismaClient,
   wallet: PaymentWallet,
   intent: PaymentIntent,
+  provider: ProviderIdentity,
 ): Promise<TopUpResult> {
-  const payment = terms(wallet, intent);
+  const payment = terms(wallet, intent, provider);
   const { failureReason } = intent;
   if (
     intent.status !== 'FAILED' ||
@@ -198,6 +207,7 @@ export async function replayTopUp(
   db: ExtendedPrismaClient,
   wallet: Wallet,
   dto: TopUpDto,
+  provider: ProviderIdentity,
 ): Promise<PaymentReplay<TopUpResult>> {
   const { idempotencyKey } = dto;
   const intent = await db.paymentIntent.findUnique({
@@ -216,12 +226,12 @@ export async function replayTopUp(
     throw invalid();
   }
   if (intent.status === 'FAILED') {
-    const failure = await failedTopUpView(db, wallet, intent);
+    const failure = await failedTopUpView(db, wallet, intent, provider);
     return () => failure;
   }
   // Refunds (including unresolved attempts) never rewrite a successful capture.
   if (intent.status !== 'CAPTURED' && intent.status !== 'REFUNDED') throw invalid();
-  const payment = terms(wallet, intent);
+  const payment = terms(wallet, intent, provider);
   const { transactionId, journalId } = await captureEvidence(db, wallet, intent);
   return (body, verified) => ({
     ...payment,
@@ -237,8 +247,12 @@ export async function replayRefund(
   wallet: Wallet,
   intent: PaymentIntent,
   reason: string,
-): Promise<PaymentReplay<RefundResultView>> {
-  const payment = terms(wallet, intent);
+  provider: ProviderIdentity,
+  hasResponse: boolean,
+): Promise<PaymentReplay<RefundResultView> | undefined> {
+  const payment = terms(wallet, intent, provider);
+  // Terminal refusals are projected separately by the store and have no reversal.
+  if (!hasResponse) return undefined;
   if (intent.status !== 'REFUNDED' || !intent.refundedAt) throw invalid();
   const { transactionId, journalId, leg } = await captureEvidence(db, wallet, intent);
   const reversal = await db.journal.findFirst({

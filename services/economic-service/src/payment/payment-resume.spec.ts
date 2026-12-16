@@ -203,6 +203,16 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
     expect(f.provider.refund).not.toHaveBeenCalled();
   }
 
+  it.each(['FAILED', 'CAPTURED'] as const)(
+    'rejects a substituted provider on %s before taking locks',
+    async (status) => {
+      const f = retry(claim, status);
+      f.intent.provider = 'other';
+      await rejected(f);
+      expect(f.lockIntent).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(['CAPTURED', 'AUTHORIZED', 'FAILED'] as const)(
     'rejects a substituted 999 on %s with the original hash for 10',
     async (status) => {
@@ -413,6 +423,27 @@ function retainClaim(
   return row;
 }
 
+it.each([{ name: 'other' }, { simulated: false }])(
+  'rejects an active decline if the injected provider changes %j',
+  async (change) => {
+    const f = retry('purged', 'FAILED');
+    const keys = f.tx.idempotencyKey;
+    retainClaim(keys);
+    await expect(f.request()).resolves.toMatchObject({ status: 'FAILED', provider: 'mock' });
+    Object.assign(f.provider, change);
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(keys.updateMany).toHaveBeenCalledTimes(1);
+    expect(keys.deleteMany).not.toHaveBeenCalled();
+    expect(f.tx.transaction.create).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+    expect(f.provider.authorize).not.toHaveBeenCalled();
+    expect(f.provider.capture).not.toHaveBeenCalled();
+    expect(f.provider.refund).not.toHaveBeenCalled();
+  },
+);
+
 it('rechecks a genuine decline on every active replay without replacing the receipt', async () => {
   const f = retry('purged', 'FAILED');
   const keys = f.tx.idempotencyKey;
@@ -522,7 +553,7 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
     expect(f.ledger.reverse).toHaveBeenCalledTimes(outcome === 'REFUNDED' ? 1 : 0);
   };
-  return { request, once, keys, row, wallet: f.wallet };
+  return { request, once, keys, row, wallet: f.wallet, intent: f.intent };
 }
 
 it('replays only the original refund snapshot after later wallet activity', async () => {
@@ -563,7 +594,7 @@ it('replays only the original refund snapshot after later wallet activity', asyn
 });
 
 it('replays only the authenticated decline without placing or releasing a second hold', async () => {
-  const { request, once, keys, row } = refundRetry('FAILED');
+  const { request, once, keys, row, intent } = refundRetry('FAILED');
   const decline = { code: 'BUSINESS_RULE_VIOLATION', refusal: 'REFUND_DECLINED' };
   await expect(request()).rejects.toMatchObject(decline);
   const writes = keys.updateMany.mock.calls.length;
@@ -580,6 +611,8 @@ it('replays only the authenticated decline without placing or releasing a second
   keys.findUnique.mockResolvedValueOnce({ ...row, claimToken: null });
   await expect(request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
   await expect(request()).rejects.toMatchObject(decline);
+  intent.provider = 'other';
+  await expect(request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
   expect(keys.updateMany).toHaveBeenCalledTimes(writes);
   expect(keys.deleteMany).toHaveBeenCalledTimes(releases);
   once();

@@ -6,10 +6,10 @@ import { hashRequestBody, IdempotencyStore } from '../shared/idempotency';
 import { WalletController } from '../wallet/wallet.controller';
 import { WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
+import { MockPaymentProvider } from './mock.provider';
 import type { PaymentReconciliationRepository } from './payment-reconciliation.repository';
 import { PaymentController } from './payment.controller';
 import { PaymentService } from './payment.service';
-import type { PaymentProvider } from './provider';
 
 const organizationId = 'org-caller';
 const issuer = 'https://issuer.example';
@@ -38,7 +38,7 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
     ledger,
     wallets,
     repository,
-    {} as PaymentProvider,
+    new MockPaymentProvider(),
     {} as PaymentReconciliationRepository,
     env,
   );
@@ -206,9 +206,8 @@ function retained(route: (typeof routes)[number]) {
     currency,
     ledgerAccountId: leg.accountId,
   });
-  f.paymentIntent.findUnique.mockResolvedValue(
-    route === 'topUp' ? intent : { ...intent, idempotencyKey: 'original-top-up-key' },
-  );
+  const row = route === 'topUp' ? intent : { ...intent, idempotencyKey: 'original-top-up-key' };
+  f.paymentIntent.findUnique.mockResolvedValue(row);
   f.transaction.findFirst.mockResolvedValue({ id: 'tx' });
   f.journal.findFirst.mockImplementation(({ where }: { where: { journalType: string } }) =>
     Promise.resolve({ id: where.journalType === 'REVERSAL' ? 'reversal' : 'credit' }),
@@ -218,7 +217,7 @@ function retained(route: (typeof routes)[number]) {
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.release).not.toHaveBeenCalled();
   };
-  return { ...f, view, success, store, legacy, rejected };
+  return { ...f, row, view, success, store, legacy, rejected };
 }
 
 it('checks the durable creator even when a retained top-up claim permits replay', async () => {
@@ -229,6 +228,16 @@ it('checks the durable creator even when a retained top-up claim permits replay'
 });
 
 describe.each(routes)('%s retained payment', (route) => {
+  it('rejects a bound receipt matching a substituted intent provider', async () => {
+    const f = retained(route);
+    const provider = 'other';
+    f.paymentIntent.findUnique.mockResolvedValue({ ...f.row, provider });
+    f.store({ ...f.view, provider });
+    await f.rejected();
+    expect(f.transaction.findFirst).not.toHaveBeenCalled();
+    expect(f.journal.findFirst).not.toHaveBeenCalled();
+  });
+
   it('withholds unbound historical balances even if they are consistent', async () => {
     const f = retained(route);
     f.legacy(f.view);
@@ -390,10 +399,11 @@ it('preserves the capture while a refund is unresolved', async () => {
   await expect(f.request()).resolves.toStrictEqual(topUp);
 });
 
-function retainedFailure(failureReason: string | null) {
+function retainedFailure(failureReason: string | null, provider = payment.provider) {
   const f = retained('topUp');
   const failed = {
     ...payment,
+    provider,
     status: 'FAILED',
     transactionId: null,
     journalId: null,
@@ -410,6 +420,16 @@ function retainedFailure(failureReason: string | null) {
   f.transaction.findFirst.mockResolvedValue(null);
   return { ...f, failed };
 }
+
+it.each(['legacy', 'store'] as const)(
+  'rejects a %s decline matching a substituted intent provider',
+  async (kind) => {
+    const f = retainedFailure('DECLINED', 'other');
+    f[kind](f.failed);
+    await f.rejected();
+    expect(f.transaction.findFirst).not.toHaveBeenCalled();
+  },
+);
 
 it.each([null, '', 'UNKNOWN', 'CAPTURED_REFUND_UNKNOWN', 'REFUND_REQUESTED', 'private text'])(
   'refuses a receipt matching an invalid failure reason %#',
