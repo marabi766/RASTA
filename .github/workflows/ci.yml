@@ -1055,6 +1055,9 @@ jobs:
         env:
           KAFKA_SECRETS_DIR: ${{ runner.temp }}/rasta-kafka-secrets
           NODE_ENV: test
+          # CI only. The live services and both Playwright portals use the same synthetic province.
+          RASTA_PROVINCE_PROFILE: &live_province_profile >-
+            {"provinceId":"ci-live-fixture","modules":["parts","procurement","rfq","inventory","return-shipments","rewards","insurance"]}
           KAFKA_BROKERS: localhost:9092
           REDIS_URL: redis://localhost:6379
           OIDC_ISSUER_URL: http://localhost:8080/realms/rasta
@@ -1420,6 +1423,7 @@ jobs:
       - name: Run the browser suite
         run: pnpm --filter @rasta/web exec playwright test
         env:
+          RASTA_PROVINCE_PROFILE: *live_province_profile
           WEB_LIVE_STACK_E2E: 'true'
           # EXP-004: construction-service and inventory-service are up in this
           # job (above), so `/projects` and `/inventory` live-isolation
@@ -4367,6 +4371,7 @@ jobs:
         env:
           KAFKA_SECRETS_DIR: ${{ runner.temp }}/rasta-kafka-secrets
           NODE_ENV: test
+          RASTA_PROVINCE_PROFILE: *live_province_profile
           DATABASE_URL: postgresql://rasta_economic:rasta_economic_dev_password@localhost:5432/rasta_economic?schema=public
           KAFKA_BROKERS: localhost:9092
           REDIS_URL: redis://localhost:6379
@@ -4421,9 +4426,8 @@ jobs:
           # in `clamav.scanner.spec.ts`; and that freshclam updates at all is
           # proven by the `clamav-signatures` job.
           DOCUMENT_SCAN_SIGNATURE_MAX_AGE_HOURS: '8760'
-          # api-gateway validates every service URL at boot, including the
-          # fourteen services that do not exist yet. They are unreachable and
-          # unrouted-to by this suite; the values only have to parse.
+          # The gateway validates URLs selected by the profile at boot.
+          # Only services started below can handle requests in this suite.
           IDENTITY_SERVICE_URL: http://localhost:3101
           ORGANIZATION_SERVICE_URL: http://localhost:3102
           ASSET_SERVICE_URL: http://localhost:3103

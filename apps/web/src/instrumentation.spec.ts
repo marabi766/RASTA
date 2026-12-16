@@ -1,6 +1,10 @@
 /**
  * @jest-environment node
  */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { parse } from 'yaml';
+import { webServers } from '../e2e/web-servers';
 import { register } from './instrumentation';
 
 /**
@@ -43,6 +47,53 @@ afterEach(() => {
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe('register', () => {
+  it('boots the live CI portal with the same province as its services and enables the tested journeys', async () => {
+    type Step = { run?: string; env?: Record<string, string> };
+    const workflow = parse(
+      readFileSync(join(__dirname, '../../../.github/workflows/ci.yml'), 'utf8'),
+    ) as {
+      jobs: Record<'web-browser' | 'e2e', { steps: Step[] }>;
+    };
+    const web = workflow.jobs['web-browser'].steps;
+    const browser = web.find((step) => step.run?.includes('playwright test'))?.env;
+    expect(browser?.WEB_LIVE_STACK_E2E).toBe('true');
+    const profile = browser?.RASTA_PROVINCE_PROFILE;
+    expect(typeof profile).toBe('string');
+    for (const steps of [web, workflow.jobs.e2e.steps]) {
+      const gateway = steps.find((step) => step.run?.includes('cd services/api-gateway'));
+      expect(gateway?.env?.RASTA_PROVINCE_PROFILE).toBe(profile);
+    }
+    const asset = web.find((step) => step.run?.includes('cd services/asset-service'));
+    expect(asset?.env?.RASTA_PROVINCE_PROFILE).toBe(profile);
+
+    environment({
+      WEB_LIVE_STACK_E2E: browser?.WEB_LIVE_STACK_E2E,
+      RASTA_PROVINCE_PROFILE: profile,
+    });
+    const portal = webServers(true)[0]!;
+    expect(portal.env.RASTA_PROVINCE_PROFILE).toBe(profile);
+    environment({ ...COMPLETE, ...portal.env, NODE_ENV: 'production', NEXT_RUNTIME: 'nodejs' });
+    await expect(register()).resolves.toBeUndefined();
+    await tick();
+    expect(exit).not.toHaveBeenCalled();
+
+    const { provincePageEnabled, provinceProfile } = await import('./server/province');
+    expect(provinceProfile().provinceId).toBe('ci-live-fixture');
+    const journeys = [
+      '/orders',
+      '/procurement/demands',
+      '/procurement/discovery?view=aggregations',
+      '/procurement/discovery?view=buyer',
+      '/procurement/discovery?view=supplier',
+      '/procurement/discovery/fixture-rfq',
+      '/inventory',
+      '/inventory/return-shipments',
+      '/rewards',
+      '/assets/fixture/insurance-policies',
+    ];
+    expect(journeys.filter((href) => !provincePageEnabled(href))).toEqual([]);
+  });
+
   it.each([undefined, '{', JSON.stringify({ provinceId: 'sample', modules: ['rfq'] })])(
     'stops for an absent or invalid profile (%#)',
     async (value) => {
