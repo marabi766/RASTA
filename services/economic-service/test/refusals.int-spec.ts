@@ -5,7 +5,7 @@ import { expectNotDisclosed } from '@rasta/testing';
 import { mockReferenceWithDirective } from '../src/payment/mock.provider';
 import { hashRequestBody } from '../src/shared/idempotency';
 import { admin, apiTenant, bearer, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { cleanup, id, ITEST_REWARD_PROFILE } from './helpers';
 
 /**
  * The last of the refusals, and the defaults that stand in when a caller says
@@ -35,7 +35,7 @@ describe('refusals and defaults', () => {
   const asPlatform = () => `Bearer ${admin(org, ['UNION_ADMIN'])}`;
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE } });
     http = harness.app.getHttpServer() as Server;
 
     const wallet = await request(http).get('/v1/wallets/me').set('authorization', asOrg());

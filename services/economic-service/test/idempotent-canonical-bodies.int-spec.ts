@@ -21,7 +21,7 @@ import {
 } from '../src/payment/dto';
 import { createParticipationRuleSchema, createRecognitionRuleSchema } from '../src/reward/dto';
 import { admin, apiTenant, bearer, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id, ITEST_ACTOR, ownerDatabaseUrl } from './helpers';
+import { cleanup, id, ITEST_ACTOR, ITEST_REWARD_PROFILE, ownerDatabaseUrl } from './helpers';
 
 /**
  * Every idempotent command but the reward rule's (`reward-rule-canonical`)
@@ -81,7 +81,10 @@ describe('idempotent commands, canonical before they are hashed (real HTTP)', ()
   let walletId: string;
 
   beforeAll(async () => {
-    harness = await startApi({ paymentProvider: provider });
+    harness = await startApi({
+      paymentProvider: provider,
+      environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE },
+    });
     http = harness.app.getHttpServer() as Server;
     const wallet = await request(http)
       .get('/v1/wallets/me')

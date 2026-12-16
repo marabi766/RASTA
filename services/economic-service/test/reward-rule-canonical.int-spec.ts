@@ -3,7 +3,7 @@ import type { Server } from 'node:http';
 import { ulid } from 'ulid';
 import { runUnscoped, zodPipe } from '@rasta/nest-common';
 import { bearer, apiTenant, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { cleanup, id, ITEST_REWARD_PROFILE } from './helpers';
 import { createRewardRuleSchema } from '../src/reward/dto';
 import { hashRequestBody } from '../src/shared/idempotency';
 
@@ -95,7 +95,7 @@ describe('the reward rule create, canonical before it is hashed (real HTTP)', ()
   });
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE } });
     http = harness.app.getHttpServer() as Server;
   });
 

@@ -2,7 +2,7 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
 import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { cleanup, id, ITEST_REWARD_PROFILE } from './helpers';
 
 /**
  * The decisions that only happen at the edges.
@@ -41,7 +41,7 @@ describe('economic edge cases', () => {
   }
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE } });
     http = harness.app.getHttpServer() as Server;
     await fund(asOrg(), '80000000');
     await request(http).get('/v1/wallets/me').set('authorization', asPayee()).expect(200);

@@ -96,3 +96,43 @@ pnpm exec prettier --check src/app/procurement/discovery/routes.spec.tsx # 09:44
 Core commit `4065b44` is unavailable here. Compare identifier constraints and module rules
 on the integrated tree. PostgreSQL, Kafka offsets, concurrent replay, monetary posting,
 integration and E2E checks remain unverified here.
+
+## Reward API profile enforcement
+
+Base `f2e98f761032dc8284b30a6a7530a91d205c1fbe`. The commit containing this section
+adds `src/reward/reward.controller.spec.ts`, changes its controller and explicitly selects
+rewards in the seven integration fixtures listed below. No new ADR. See
+[API §6.10](../../../docs/06-api-architecture.md) and
+[economic architecture §10.8](../../../docs/10-economic-architecture.md).
+
+### STATUS SELF-CHECK
+
+Reviewed the local delta against the starting HEAD (`origin/main` unavailable).
+All six reads, three creates and the update require the same opt-in as grants, including
+participation and recognition. A retained receipt cannot bypass current access checks.
+The settlement caller still uses the gated grant path. Roles, auditor exclusion, tenant
+filters, credit disclosure, transaction and audit paths are unchanged. Tested missing,
+invalid, duplicate and procurement-only profiles with zero Prisma, legacy replay or
+reservation calls. Enabled probes covered two tenants, a forged organization header,
+mixed auditor roles, driver restrictions and changed replay actor or body.
+
+Local evidence on 2026-12-16 UTC in `services/economic-service`. The HTTP suite uses
+synthetic identities, Nest guards, the real idempotency store and an in-memory Prisma
+double. Each command used `timeout --kill-after=20s 12m`. The initial concurrent probe
+failed with `read ECONNRESET`. Sequential requests reproduced the defect before the fix
+(10:06:04–09, controller suite with `-t 'procurement only'`, exit 1, one failed, six
+filtered out). Personal rewards returned 200 and retained replay returned 201.
+Final commands below exited 0 with no Jest skips. Coverage was not measured.
+
+```bash
+pnpm exec jest --runInBand --runTestsByPath src/reward/reward.controller.spec.ts # 10:07:07–11, 8 passed
+pnpm typecheck # 10:07:15–51
+pnpm exec eslint src/reward/reward.controller{,.spec}.ts test/{api-edge-cases,api-ledger-governance,idempotent-canonical-bodies,refusals,reward-rule-canonical,rule-change-audit,wire-serialisation}.int-spec.ts # 10:07:21–38
+pnpm exec jest --runInBand --runTestsByPath src/consumers/reward-profile.spec.ts src/shared/idempotent-routes.spec.ts src/access/access.spec.ts src/reward/participation.spec.ts src/reward/recognition.spec.ts # 10:07:46–53, 198 passed
+pnpm exec tsc -p tsconfig.json # 10:07:56–10:08:03
+node ../../scripts/copy-prisma-client.mjs # 10:08:11
+```
+
+**Acceptance blockers.** Offline compilation reused the generated client. Full build
+with client generation, database integration, Kafka, E2E, independent review and
+combined-tree CI remain unverified. No live services or Docker were used.

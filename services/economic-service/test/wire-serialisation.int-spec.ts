@@ -3,7 +3,7 @@ import type { Server } from 'node:http';
 import { ulid } from 'ulid';
 import { runUnscoped } from '@rasta/nest-common';
 import { admin, apiTenant, auditor, bearer, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { cleanup, id, ITEST_REWARD_PROFILE } from './helpers';
 import { RewardService } from '../src/reward/reward.service';
 import { LedgerService } from '../src/ledger/ledger.service';
 import { IdempotencyStore } from '../src/shared/idempotency';
@@ -90,7 +90,7 @@ describe('responses serialised without the bigint shim', () => {
     );
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE } });
     http = harness.app.getHttpServer() as Server;
   });
 
