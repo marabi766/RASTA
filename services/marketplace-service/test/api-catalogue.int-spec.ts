@@ -249,9 +249,10 @@ describe('catalogue API', () => {
         .patch(`/v1/offers/${offer.body.id}`)
         .set('idempotency-key', apiKey('catalogue'))
         .set('authorization', `Bearer ${supplier(supplierOrg)}`)
-        .send({ availableQuantity: 99 })
+        .send({ availableQuantity: 99, expectedRevision: offer.body.revision })
         .expect(200);
 
+      expect(updated.body.revision).not.toBe(offer.body.revision);
       expect(updated.body.availableQuantity).toBe(99);
       expect(updated.body.version).toBe(1);
     });

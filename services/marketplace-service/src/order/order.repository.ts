@@ -89,7 +89,8 @@ export class OrderRepository {
         'availability belongs to the supplier whose offer the buyer just bought',
         () => tx.$executeRaw`
           UPDATE "offer"
-          SET available_quantity = available_quantity - ${line.quantity}
+          SET available_quantity = available_quantity - ${line.quantity},
+              updated_at = GREATEST(updated_at + INTERVAL '1 millisecond', clock_timestamp() AT TIME ZONE 'UTC')
           WHERE id = ${line.offerId}
         `,
       );
@@ -107,7 +108,8 @@ export class OrderRepository {
         () =>
           tx.$executeRaw`
           UPDATE "offer"
-          SET available_quantity = available_quantity + ${line.quantity}
+          SET available_quantity = available_quantity + ${line.quantity},
+              updated_at = GREATEST(updated_at + INTERVAL '1 millisecond', clock_timestamp() AT TIME ZONE 'UTC')
           WHERE id = ${line.offerId}
         `,
       );

@@ -14,6 +14,7 @@ import type {
   OwnOffersPage,
   ProductView,
   SearchProductsQuery,
+  SellerOfferView,
   UpdateOfferPriceDto,
 } from './dto';
 import { isUniqueViolation } from '../shared/prisma-errors';
@@ -199,7 +200,10 @@ export class CatalogueService {
   // Offers
   // =========================================================================
 
-  async createOffer(dto: CreateOfferDto, record?: RecordResponse<OfferView>): Promise<OfferView> {
+  async createOffer(
+    dto: CreateOfferDto,
+    record?: RecordResponse<SellerOfferView>,
+  ): Promise<SellerOfferView> {
     assertNotAuditor();
     const organizationId = getOrganizationId();
     const actor = getContext().userId ?? SERVICE_NAME;
@@ -290,7 +294,7 @@ export class CatalogueService {
       }
 
       // The last statement: the offer and its completed key commit together.
-      const view = toOfferView(created);
+      const view = toSellerOfferView(created);
       await record?.(tx, view);
       return view;
     });
@@ -310,8 +314,8 @@ export class CatalogueService {
   async updateOffer(
     offerId: string,
     dto: UpdateOfferPriceDto,
-    record?: RecordResponse<OfferView>,
-  ): Promise<OfferView> {
+    record?: RecordResponse<SellerOfferView>,
+  ): Promise<SellerOfferView> {
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma.transaction(async (tx) => {
@@ -330,6 +334,18 @@ export class CatalogueService {
       if (!existing) throw RastaError.notFound('Offer', offerId);
 
       assertOfferOwner(existing);
+
+      // Compare under the same row lock as reservations and restorations, before
+      // even a no-op. A previously observed quantity can recur after cancellation.
+      if (
+        (dto.availableQuantity !== undefined || dto.expectedRevision !== undefined) &&
+        dto.expectedRevision !== existing.updatedAt.toISOString()
+      ) {
+        const message = 'The offer changed. Review the current offer before editing.';
+        throw new RastaError('CONFLICT', message, {
+          details: [{ path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message }],
+        });
+      }
 
       const nextPrice =
         dto.unitPriceMinor !== undefined ? BigInt(dto.unitPriceMinor) : existing.unitPriceMinor;
@@ -350,7 +366,7 @@ export class CatalogueService {
       // (Codex #115 R1-2) — not even `updatedBy`/`updatedAt`, and not a
       // re-publication of terms nobody changed.
       if (changedFields.length === 0) {
-        const unchanged = toOfferView(existing);
+        const unchanged = toSellerOfferView(existing);
         await record?.(tx, unchanged);
         return unchanged;
       }
@@ -384,6 +400,9 @@ export class CatalogueService {
             ...(changedFields.includes('leadTimeDays') ? { leadTimeDays: dto.leadTimeDays } : {}),
             ...(changedFields.includes('status') ? { status: nextStatus } : {}),
             publishedAt,
+            // Like OrderRepository, advance at least one TIMESTAMP(3) tick
+            // even on same-millisecond writes or clock skew. version tracks price.
+            updatedAt: new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1)),
             updatedBy: actor,
           },
         }),
@@ -458,7 +477,7 @@ export class CatalogueService {
         });
       }
 
-      const view = toOfferView(updated);
+      const view = toSellerOfferView(updated);
       await record?.(tx, view);
       return view;
     });
@@ -504,7 +523,7 @@ export class CatalogueService {
     if (cursor && rows[0]?.id !== cursor) {
       throw new RastaError('VALIDATION_FAILED', 'Invalid offer cursor');
     }
-    const items = rows.slice(start, end).map(toOfferView);
+    const items = rows.slice(start, end).map(toSellerOfferView);
     return { items, nextCursor: rows.length > end ? (items.at(-1)?.id ?? null) : null };
   }
 }
@@ -568,6 +587,10 @@ export function toProductView(row: ProductRow, offers?: OfferRow[]): ProductView
     status: row.status,
     ...(offers ? { offers: offers.map(toOfferView) } : {}),
   };
+}
+
+function toSellerOfferView(row: OfferRow & { updatedAt: Date }): SellerOfferView {
+  return { ...toOfferView(row), revision: row.updatedAt.toISOString() };
 }
 
 export function toOfferView(row: OfferRow): OfferView {

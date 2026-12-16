@@ -23,7 +23,7 @@ import {
   type CreateOfferDto,
   type CreateProductDto,
   type ListOwnOffersQuery,
-  type OfferView,
+  type SellerOfferView,
   type OwnOffersPage,
   type ProductView,
   type SearchProductsQuery,
@@ -164,7 +164,7 @@ export class OfferController {
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
     const key = requireIdempotencyKey(idempotencyKey);
-    return this.idempotency.run<OfferView>(
+    return this.idempotency.run<SellerOfferView>(
       'POST /v1/offers',
       key,
       dto,
@@ -179,6 +179,8 @@ export class OfferController {
   @ApiOperation({
     summary: 'Reprice or restock an offer',
     description:
+      'When setting availableQuantity, send expectedRevision from your latest seller read. ' +
+      'A stale revision returns 409 CONFLICT (OFFER_REVISION_STALE). ' +
       'A price change increments the version and writes a history row. Orders already ' +
       'placed keep the price they agreed to — a supplier cannot reprice work already sold. ' +
       'Requires an `Idempotency-Key`; the offer id is part of the request, so the same key ' +
@@ -190,7 +192,7 @@ export class OfferController {
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
     const key = requireIdempotencyKey(idempotencyKey);
-    return this.idempotency.run<OfferView>(
+    return this.idempotency.run<SellerOfferView>(
       'PATCH /v1/offers/:id',
       key,
       targeted(id, dto),

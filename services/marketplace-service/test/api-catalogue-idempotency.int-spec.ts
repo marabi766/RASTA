@@ -191,16 +191,16 @@ describe('catalogue writes are idempotent (real database)', () => {
   });
 
   describe('PATCH /v1/offers/{id}', () => {
-    async function newOffer(): Promise<string> {
+    async function newOffer(): Promise<{ id: string; revision: string }> {
       const productId = await newProduct();
       const response = await postOffer(offerBody(productId), apiKey('idem-patch-offer')).expect(
         201,
       );
-      return response.body.id as string;
+      return { id: response.body.id as string, revision: response.body.revision as string };
     }
 
     it('refuses a request with no Idempotency-Key with 400, and changes nothing', async () => {
-      const offerId = await newOffer();
+      const { id: offerId } = await newOffer();
       const response = await patchOffer(offerId, { unitPriceMinor: '300000' }).expect(400);
 
       expect(response.body.code).toBe('VALIDATION_FAILED');
@@ -208,7 +208,7 @@ describe('catalogue writes are idempotent (real database)', () => {
     });
 
     it('replays the same key and body: one repricing, one version', async () => {
-      const offerId = await newOffer();
+      const { id: offerId } = await newOffer();
       const key = apiKey('idem-patch-replay');
 
       const first = await patchOffer(offerId, { unitPriceMinor: '300000' }, key).expect(200);
@@ -219,13 +219,51 @@ describe('catalogue writes are idempotent (real database)', () => {
       expect(await count.priceVersions(offerId)).toBe(2);
     });
 
-    it('refuses the same key on another offer with 409 IDEMPOTENCY_KEY_REUSED, rather than replaying', async () => {
-      const mine = await newOffer();
-      const other = await newOffer();
-      const key = apiKey('idem-patch-target');
-      await patchOffer(mine, { availableQuantity: 5 }, key).expect(200);
+    it('replays a stock edit without overwriting a later edit or accepting a changed revision', async () => {
+      const { id, revision } = await newOffer();
+      const key = apiKey('stock-replay');
+      const body = { availableQuantity: 5, expectedRevision: revision };
+      await patchOffer(id, { availableQuantity: 0 }, apiKey('missing-revision')).expect(400);
+      const first = await patchOffer(id, body, key).expect(200);
+      const later = await patchOffer(
+        id,
+        { availableQuantity: 0, expectedRevision: first.body.revision },
+        apiKey('later'),
+      ).expect(200);
+      const replay = await patchOffer(id, body, key).expect(200);
+      expect(replay.body).toEqual(first.body);
+      const reused = await patchOffer(
+        id,
+        { ...body, expectedRevision: later.body.revision },
+        key,
+      ).expect(409);
+      expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      const stale = await patchOffer(id, body, apiKey('stale')).expect(409);
+      expect(stale.body).toMatchObject({
+        code: 'CONFLICT',
+        details: [expect.objectContaining({ code: 'OFFER_REVISION_STALE' })],
+      });
+      expect(stale.headers['retry-after']).toBeUndefined();
+      const current = await patchOffer(
+        id,
+        { availableQuantity: 0, expectedRevision: later.body.revision },
+        apiKey('unchanged'),
+      ).expect(200);
+      expect(current.body).toEqual(later.body);
+      expect(await count.priceVersions(id)).toBe(1);
+    });
 
-      const response = await patchOffer(other, { availableQuantity: 5 }, key).expect(409);
+    it('refuses the same key on another offer with 409 IDEMPOTENCY_KEY_REUSED, rather than replaying', async () => {
+      const { id: mine, revision } = await newOffer();
+      const { id: other } = await newOffer();
+      const key = apiKey('idem-patch-target');
+      await patchOffer(mine, { availableQuantity: 5, expectedRevision: revision }, key).expect(200);
+
+      const response = await patchOffer(
+        other,
+        { availableQuantity: 5, expectedRevision: revision },
+        key,
+      ).expect(409);
 
       expect(response.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
       const untouched = await runUnscoped('the suite reads the other offer', () =>

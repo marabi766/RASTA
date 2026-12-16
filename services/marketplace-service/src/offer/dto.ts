@@ -47,15 +47,26 @@ export const createOfferSchema = z
 
 export type CreateOfferDto = z.infer<typeof createOfferSchema>;
 
+// Offer.updatedAt is stored in UTC with millisecond precision.
+const offerRevision = z.iso.datetime({ precision: 3 });
+
 export const updateOfferSchema = z
   .object({
     unitPriceMinor: amountMinorSchema.optional(),
+    expectedRevision: offerRevision.optional(),
     availableQuantity: z.number().int().min(0).max(10_000_000).optional(),
     leadTimeDays: z.number().int().min(0).max(365).optional(),
     status: z.enum(['DRAFT', 'PUBLISHED', 'SUSPENDED', 'WITHDRAWN']).optional(),
   })
   .strict()
-  .refine((value) => Object.keys(value).length > 0, {
+  .refine(
+    (value) => value.availableQuantity === undefined || value.expectedRevision !== undefined,
+    {
+      path: ['expectedRevision'],
+      message: 'A stock edit requires the revision of the offer you read',
+    },
+  )
+  .refine((value) => Object.keys(value).some((key) => key !== 'expectedRevision'), {
     message: 'At least one field must change',
   });
 
@@ -113,8 +124,11 @@ const offerViewSchema = z.object({
 });
 export type OfferView = z.infer<typeof offerViewSchema>;
 
+export const sellerOfferSchema = offerViewSchema.extend({ revision: offerRevision });
+export type SellerOfferView = z.infer<typeof sellerOfferSchema>;
+
 export const ownOffersPageSchema = z.object({
-  items: z.array(offerViewSchema).max(MAX_OWN_OFFERS),
+  items: z.array(sellerOfferSchema).max(MAX_OWN_OFFERS),
   nextCursor: offerId.nullable(),
 });
 export type OwnOffersPage = z.infer<typeof ownOffersPageSchema>;

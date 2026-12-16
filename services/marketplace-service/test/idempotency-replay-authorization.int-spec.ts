@@ -84,7 +84,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
   }
 
   /** An offer of `ownerOrg` that nobody else may see: a draft. */
-  async function privateDraft(): Promise<{ id: string; price: string }> {
+  async function privateDraft(): Promise<{ id: string; price: string; revision: string }> {
     const price = String(100_000 + Math.trunc(Math.random() * 800_000));
     const response = await request(http)
       .post('/v1/offers')
@@ -101,7 +101,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
       })
       .expect(201);
     expect(response.body.status).toBe('DRAFT');
-    return { id: response.body.id as string, price };
+    return { id: response.body.id as string, price, revision: response.body.revision as string };
   }
 
   const patchOffer = (authorization: string, id: string, body: object, key: string) =>
@@ -135,7 +135,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
     it('operator → supplier in the same organization: the supplier gets 409 IDEMPOTENCY_KEY_REUSED, no foreign data', async () => {
       const draft = await privateDraft();
       const key = apiKey('rpl-f1-supplier');
-      const body = { availableQuantity: 4 };
+      const body = { availableQuantity: 4, expectedRevision: draft.revision };
 
       // Platform scope lets the operator edit another organization's offer.
       const operator = await patchOffer(asOperator(), draft.id, body, key).expect(200);
@@ -170,7 +170,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
     it('the same user replays as before: the stored response, nothing written again', async () => {
       const draft = await privateDraft();
       const key = apiKey('rpl-f1-same');
-      const body = { availableQuantity: 3 };
+      const body = { availableQuantity: 3, expectedRevision: draft.revision };
 
       const first = await patchOffer(asOperator(), draft.id, body, key).expect(200);
       const versions = () =>
@@ -187,7 +187,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
     it('the original caller who lost the role is refused on replay exactly as the live route refuses', async () => {
       const draft = await privateDraft();
       const key = apiKey('rpl-f1-demoted');
-      const body = { availableQuantity: 2 };
+      const body = { availableQuantity: 2, expectedRevision: draft.revision };
 
       await patchOffer(asOperator(), draft.id, body, key).expect(200);
 
@@ -377,7 +377,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
         .patch(`/v1/offers/${offerId}`)
         .set('authorization', `Bearer ${supplier(ownerOrg)}`)
         .set('idempotency-key', apiKey('rpl-f2-restock'))
-        .send({ availableQuantity: 10 })
+        .send({ availableQuantity: 10, expectedRevision: offer.body.revision })
         .expect(200);
       await lapse(key);
 

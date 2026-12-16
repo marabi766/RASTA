@@ -46,6 +46,17 @@ describe('concurrency (real database)', () => {
 
   // -------------------------------------------------------------------------
 
+  const saga = <T>(fn: () => Promise<T>) =>
+    asActor(
+      {
+        organizationId: org.buyer,
+        authType: 'SERVICE',
+        callerService: 'marketplace-service',
+        roles: ['SERVICE'],
+      },
+      fn,
+    );
+
   it('never sells more than the offer has, however many buyers arrive at once', async () => {
     // Ten concurrent orders for three units each, against nine available.
     // Exactly three can succeed; the rest must be refused rather than taking
@@ -78,6 +89,50 @@ describe('concurrency (real database)', () => {
     // The number that makes the claim provable: never negative, and exactly
     // what nine minus three lots of three leaves.
     expect(offer?.availableQuantity).toBe(0);
+  });
+
+  it('invalidates seller snapshots on reservation and restoration even when stock returns to its original value', async () => {
+    const { offerId, revision } = await publishOffer(wiring, org.supplier, {
+      availableQuantity: 3,
+    });
+    const supplier = { organizationId: org.supplier, roles: ['SUPPLIER'], userId: 'USR-ITEST-SUP' };
+    const read = async () => {
+      const page = await asActor(supplier, () => wiring.catalogue.listOwnOffers({ limit: 100 }));
+      return page.items.find((offer) => offer.id === offerId)!;
+    };
+    const edit = (expectedRevision: string) =>
+      asActor(supplier, () =>
+        wiring.catalogue.updateOffer(offerId, { availableQuantity: 4, expectedRevision }),
+      );
+    const place = () =>
+      asBuyer(() =>
+        wiring.orders.place({ lines: [{ offerId, offerVersion: 1, quantity: 2 }] }, key('stock')),
+      );
+    const order = await place();
+    const reserved = await read();
+    expect(reserved).toMatchObject({ availableQuantity: 1, version: 1 });
+    expect(Date.parse(reserved.revision)).toBeGreaterThan(Date.parse(revision));
+    await expect(edit(revision)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(place()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(await read()).toEqual(reserved);
+
+    await asBuyer(() => wiring.orders.cancel(order.id, { reason: 'changed our minds' }));
+    // A request alone does not release stock. Only the completed saga does.
+    expect(await read()).toEqual(reserved);
+    const step = sagaStep();
+    const complete = () =>
+      saga(() => wiring.orders.markCancelled(order.id, 'changed our minds', step));
+    await complete();
+    const restored = await read();
+    await complete();
+    expect(await read()).toEqual(restored);
+    expect(restored).toMatchObject({ availableQuantity: 3, version: 1 });
+    expect(Date.parse(restored.revision)).toBeGreaterThan(Date.parse(reserved.revision));
+    await expect(edit(reserved.revision)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(edit(revision)).rejects.toMatchObject({ code: 'CONFLICT' });
+    const saved = await edit(restored.revision);
+    expect(saved).toMatchObject({ availableQuantity: 4, version: 1 });
+    expect(await read()).toEqual(saved);
   });
 
   it('refuses the overselling write at the database too, not only in code', async () => {
@@ -415,17 +470,6 @@ describe('concurrency (real database)', () => {
     const order = await asBuyer(() =>
       wiring.orders.place({ lines: [{ offerId, offerVersion: 1, quantity: 1 }] }, key('trans')),
     );
-
-    const saga = <T>(fn: () => Promise<T>) =>
-      asActor(
-        {
-          organizationId: org.buyer,
-          authType: 'SERVICE',
-          callerService: 'marketplace-service',
-          roles: ['SERVICE'],
-        },
-        fn,
-      );
 
     const transactionId = `TXN_${ulid()}`;
     // Two attempts of one scheduled activity — Temporal starts the second when

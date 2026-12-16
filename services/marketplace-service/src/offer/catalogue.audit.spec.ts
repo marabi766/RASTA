@@ -3,7 +3,8 @@ import type { EventPublisher } from '../events/publisher';
 import { MARKETPLACE_EVENTS, validateMarketplacePayload } from '../events/events';
 import { priceOrder } from '../order/pricing';
 import type { PrismaService } from '../prisma/prisma.service';
-import { CatalogueService } from './catalogue.service';
+import { CatalogueService, toOfferView } from './catalogue.service';
+import { updateOfferSchema } from './dto';
 
 /**
  * Catalogue changes that used to publish nothing are audited (AGENTS.md S-06,
@@ -73,6 +74,7 @@ function harness(existingOffer = offerRow()) {
       create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
         minimumQuantity: 1,
         version: 1,
+        updatedAt: T0,
         ...data,
         createdAt: T0,
       })),
@@ -80,7 +82,6 @@ function harness(existingOffer = offerRow()) {
       update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
         ...existingOffer,
         ...data,
-        updatedAt: T0,
       })),
     },
     offerPriceHistory: { create: jest.fn() },
@@ -236,7 +237,9 @@ describe('updateOffer — audit', () => {
     // to this caller.
     const h = harness();
 
-    await asSupplier(() => h.service.updateOffer('OFR_1', { availableQuantity: 4 } as never));
+    await asSupplier(() =>
+      h.service.updateOffer('OFR_1', { availableQuantity: 4, expectedRevision: T0.toISOString() }),
+    );
 
     const [locked] = h.tx.$executeRaw.mock.invocationCallOrder;
     const [read] = h.tx.offer.findUnique.mock.invocationCallOrder;
@@ -246,7 +249,9 @@ describe('updateOffer — audit', () => {
   it('leaves a change to a published offer to OFFER_PUBLISHED, as before', async () => {
     const h = harness();
 
-    await asSupplier(() => h.service.updateOffer('OFR_1', { availableQuantity: 4 } as never));
+    await asSupplier(() =>
+      h.service.updateOffer('OFR_1', { availableQuantity: 4, expectedRevision: T0.toISOString() }),
+    );
 
     expect(h.enqueued.map((event) => event.eventName)).toEqual([
       MARKETPLACE_EVENTS.OFFER_PUBLISHED,
@@ -265,13 +270,66 @@ it('compares only published offers for active products across suppliers', async 
 });
 
 describe('supplier catalogue edits', () => {
+  it('requires a precise revision for absolute stock, even zero or a mixed edit', () => {
+    const patch = { availableQuantity: 0, unitPriceMinor: '2' };
+    for (const expectedRevision of [undefined, 'not-a-date', '2026-10-20T12:00:00Z']) {
+      expect(updateOfferSchema.safeParse({ ...patch, expectedRevision }).success).toBe(false);
+    }
+    const expectedRevision = T0.toISOString();
+    expect(updateOfferSchema.safeParse({ ...patch, expectedRevision }).success).toBe(true);
+    expect(updateOfferSchema.safeParse({ expectedRevision }).success).toBe(false);
+    expect(updateOfferSchema.safeParse({ unitPriceMinor: '2' }).success).toBe(true);
+    expect(toOfferView(offerRow())).not.toHaveProperty('revision');
+  });
+
+  it('advances even ahead of the clock and rejects a second editor before history, replay or audit', async () => {
+    const updatedAt = new Date('2099-10-20T12:00:00.000Z');
+    const h = harness(offerRow({ updatedAt }));
+    const expectedRevision = updatedAt.toISOString();
+    const saved = await asSupplier(() =>
+      h.service.updateOffer('OFR_1', { availableQuantity: 4, expectedRevision }),
+    );
+    expect(saved).toMatchObject({
+      availableQuantity: 4,
+      revision: '2099-10-20T12:00:00.001Z',
+      version: 1,
+    });
+    h.tx.offer.findUnique.mockResolvedValue(
+      offerRow({ updatedAt: new Date(saved.revision), availableQuantity: 4 }),
+    );
+    const record = jest.fn();
+    for (const patch of [
+      { availableQuantity: 10 },
+      { availableQuantity: 10, expectedRevision, unitPriceMinor: '1' },
+      { availableQuantity: 4, expectedRevision },
+      { status: 'WITHDRAWN' as const, expectedRevision },
+    ]) {
+      await expect(
+        asSupplier(() => h.service.updateOffer('OFR_1', patch, record)),
+      ).rejects.toMatchObject({
+        code: 'CONFLICT',
+        details: [expect.objectContaining({ code: 'OFFER_REVISION_STALE' })],
+      });
+    }
+    expect(record).not.toHaveBeenCalled();
+    expect(h.tx.offer.update).toHaveBeenCalledTimes(1);
+    expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+    expect(h.enqueued).toHaveLength(1);
+  });
+
   it('refuses a foreign offer before mutating stock, price history or outbox', async () => {
     const h = harness(offerRow({ organizationId: 'ORG_OTHER' }));
-    await expect(
-      asSupplier(() =>
-        h.service.updateOffer('OFR_1', { availableQuantity: 0, unitPriceMinor: '1' }),
-      ),
-    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    for (const expectedRevision of [T0.toISOString(), '2026-01-01T00:00:00.000Z']) {
+      await expect(
+        asSupplier(() =>
+          h.service.updateOffer('OFR_1', {
+            availableQuantity: 0,
+            unitPriceMinor: '1',
+            expectedRevision,
+          }),
+        ),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    }
     expect(h.tx.offer.update).not.toHaveBeenCalled();
     expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
     expect(h.enqueued).toHaveLength(0);

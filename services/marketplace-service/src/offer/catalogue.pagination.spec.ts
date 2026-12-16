@@ -15,6 +15,7 @@ function offer(n: number, organizationId = 'ORG_A') {
     leadTimeDays: 2,
     minimumQuantity: 1,
     version: 1,
+    updatedAt: new Date('2026-10-20T12:00:00.001Z'),
     status: 'DRAFT',
   };
 }

@@ -53,6 +53,39 @@ describe('enrichOpenApiDocument', () => {
     });
   });
 
+  it('documents the revision for seller stock changes and successful writes', () => {
+    const document = emptyDocument();
+    document.paths = {
+      '/v1/offers': { post: { responses: {} } },
+      '/v1/offers/{id}': { patch: { responses: {} } },
+    };
+    const { paths } = enrichOpenApiDocument(document, OPTIONS);
+    const patch = paths['/v1/offers/{id}']?.patch;
+    expect(patch?.requestBody).toMatchObject({
+      content: {
+        'application/json': {
+          schema: {
+            properties: { expectedRevision: { type: 'string' } },
+            minProperties: 1,
+            not: { required: ['expectedRevision'], maxProperties: 1 },
+            anyOf: [
+              { required: ['expectedRevision'] },
+              { not: { required: ['availableQuantity'] } },
+            ],
+          },
+        },
+      },
+    });
+    expect(patch?.responses['409']).toBeDefined();
+    for (const response of [patch?.responses['200'], paths['/v1/offers']?.post?.responses['201']]) {
+      expect(response).toMatchObject({
+        content: {
+          'application/json': { schema: { required: expect.arrayContaining(['revision']) } },
+        },
+      });
+    }
+  });
+
   it('publishes the one error shape every service returns, even for an empty document', () => {
     // Referenced rather than inlined per response, so a client generates a
     // single error type instead of one per endpoint.

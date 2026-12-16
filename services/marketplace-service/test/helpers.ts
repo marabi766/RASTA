@@ -413,7 +413,7 @@ export async function publishOffer(
     leadTimeDays?: number;
     name?: string;
   } = {},
-): Promise<{ productId: string; offerId: string }> {
+): Promise<{ productId: string; offerId: string; revision: string }> {
   return asActor(
     { organizationId: supplierOrganizationId, roles: ['SUPPLIER'], userId: 'USR-ITEST-SUP' },
     async () => {
@@ -435,7 +435,7 @@ export async function publishOffer(
         publish: true,
       });
 
-      return { productId: product.id, offerId: offer.id };
+      return { productId: product.id, offerId: offer.id, revision: offer.revision };
     },
   );
 }

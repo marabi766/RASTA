@@ -26,6 +26,7 @@ import {
   createProductSchema,
   listOwnOffersQuerySchema,
   ownOffersPageSchema,
+  sellerOfferSchema,
   searchProductsQuerySchema,
   updateOfferSchema,
 } from '../offer/dto';
@@ -63,7 +64,13 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
   'POST /v1/orders/{id}/reviews': toJsonSchema(submitReviewSchema),
   'POST /v1/products': toJsonSchema(createProductSchema),
   'POST /v1/offers': toJsonSchema(createOfferSchema),
-  'PATCH /v1/offers/{id}': toJsonSchema(updateOfferSchema),
+  'PATCH /v1/offers/{id}': {
+    ...toJsonSchema(updateOfferSchema),
+    // Zod's cross-field refinements have no automatic JSON Schema equivalent.
+    minProperties: 1,
+    not: { required: ['expectedRevision'], maxProperties: 1 },
+    anyOf: [{ required: ['expectedRevision'] }, { not: { required: ['availableQuantity'] } }],
+  },
   // RUN-005: the order path parameter is `orderId` there, as the controller names it.
   'POST /v1/orders/{orderId}/returns': toJsonSchema(createReturnSchema),
   'POST /v1/returns/{id}/decisions': toJsonSchema(decideReturnSchema),
@@ -73,6 +80,8 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
 
 const SUCCESS_SCHEMAS: Record<string, JsonSchema> = {
   'GET /v1/offers': toJsonSchema(ownOffersPageSchema),
+  'POST /v1/offers': toJsonSchema(sellerOfferSchema),
+  'PATCH /v1/offers/{id}': toJsonSchema(sellerOfferSchema),
 };
 
 /** Query schemas, so filtering and pagination are described, not implied. */

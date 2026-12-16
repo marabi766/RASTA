@@ -186,7 +186,9 @@ describe('idempotency and outbox (real database)', () => {
       // A failed attempt must not wedge the key: an order refused for
       // insufficient availability should be retryable once the supplier
       // restocks, with the same key.
-      const { offerId } = await publishOffer(wiring, org.supplier, { availableQuantity: 1 });
+      const { offerId, revision } = await publishOffer(wiring, org.supplier, {
+        availableQuantity: 1,
+      });
       const idempotencyKey = key('recover');
       const body = { lines: [{ offerId, offerVersion: 1, quantity: 5 }] };
 
@@ -204,7 +206,10 @@ describe('idempotency and outbox (real database)', () => {
       ).rejects.toThrow();
 
       await asActor({ organizationId: org.supplier, roles: ['SUPPLIER'] }, () =>
-        wiring.catalogue.updateOffer(offerId, { availableQuantity: 20 }),
+        wiring.catalogue.updateOffer(offerId, {
+          availableQuantity: 20,
+          expectedRevision: revision,
+        }),
       );
 
       const order = await asBuyer(() =>
