@@ -1,7 +1,7 @@
 import { EnvValidationError } from '@rasta/config';
 import { loadAuditEnv, type AuditEnv } from '../src/config/env';
 import { ENV } from '../src/tokens';
-import { compileApiModule } from './api-helpers';
+import { compileApiModule, startApi } from './api-helpers';
 
 describe('audit API harness startup configuration', () => {
   const original = process.env;
@@ -18,30 +18,38 @@ describe('audit API harness startup configuration', () => {
     process.env = original;
   });
 
-  it.each([
+  describe.each([
     ['absent', undefined],
     ['malformed', 'private-marker{'],
     ['different', JSON.stringify({ provinceId: 'other-test', modules: ['insurance'] })],
-  ] as const)('pins the test selection with a %s inherited profile', async (_label, raw) => {
-    if (raw !== undefined) process.env.RASTA_PROVINCE_PROFILE = raw;
-    const inherited = { ...process.env };
-    const moduleRef = await compileApiModule();
-    try {
-      expect(moduleRef.get<AuditEnv>(ENV).profile).toEqual({
-        provinceId: 'audit-test',
-        modules: ['parts', 'procurement', 'rfq'],
-      });
-      expect(process.env).toStrictEqual(inherited);
-    } finally {
-      await moduleRef.close();
-    }
-  });
+  ] as const)('with a %s inherited profile', (_label, raw) => {
+    beforeEach(() => {
+      if (raw !== undefined) process.env.RASTA_PROVINCE_PROFILE = raw;
+    });
 
-  it('restores the environment when another startup setting fails validation', async () => {
-    process.env.PORT = 'invalid';
-    const inherited = { ...process.env };
-    await expect(compileApiModule()).rejects.toThrow(EnvValidationError);
-    expect(process.env).toStrictEqual(inherited);
+    it('pins the test selection and preserves the environment through teardown', async () => {
+      const inherited = { ...process.env };
+      const moduleRef = await compileApiModule();
+      try {
+        expect(moduleRef.get<AuditEnv>(ENV).profile).toEqual({
+          provinceId: 'audit-test',
+          modules: ['parts', 'procurement', 'rfq'],
+        });
+        expect(process.env).toStrictEqual(inherited);
+      } finally {
+        await moduleRef.close();
+      }
+      expect(process.env).toStrictEqual(inherited);
+    });
+
+    it('restores the environment when startApi rejects an invalid port', async () => {
+      process.env.PORT = 'invalid';
+      const inherited = { ...process.env };
+      const startup = startApi();
+      await expect(startup).rejects.toThrow(EnvValidationError);
+      await expect(startup).rejects.toThrow(/\bPORT\b/);
+      expect(process.env).toStrictEqual(inherited);
+    });
   });
 
   it('keeps the profile mandatory in the production loader', () => {
