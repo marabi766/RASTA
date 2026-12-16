@@ -1,16 +1,20 @@
-import { plainText } from '@rasta/contracts';
+import { ID_PREFIXES, ULID_REGEX, plainText, prefixedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
 import {
   DEMAND_INVALID_MESSAGE,
   DEMAND_REFUSAL_MESSAGES,
   KEY_REUSED_MESSAGE,
+  MAX_QUANTITY,
+  PRODUCT_ID_PATTERN,
   type DemandBody,
   type DemandField,
 } from '@/lib/demand-commands';
 
 import type { WebServerEnv } from './env';
+import { utcInstant } from './instant';
 import type { WebSession } from './session';
+import { actingOrganizationId } from './session-organization';
 import { isProvenRefusal, writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 
 const MIN_REASON_LENGTH = 8;
@@ -88,8 +92,26 @@ export function provenUnwritten(status: number, code: string | undefined): boole
   return isProvenRefusal(status, code);
 }
 
-const answerSchema = z.object({ id: z.string().min(1) });
-export type WrittenDemand = z.infer<typeof answerSchema>;
+// A replay returns the original creation snapshot, even after a later withdrawal.
+// Only a matching snapshot may release the submission key.
+const AGGREGATION_PREFIX = 'AGG_';
+const creationSchema = z.strictObject({
+  id: prefixedIdSchema(ID_PREFIXES.demandRequest),
+  organizationId: z.string(),
+  productId: z.string().regex(PRODUCT_ID_PATTERN),
+  quantity: z.number().int().min(1).max(MAX_QUANTITY),
+  note: z.string().nullable(),
+  aggregationId: z
+    .string()
+    .startsWith(AGGREGATION_PREFIX)
+    .refine((id) => ULID_REGEX.test(id.slice(AGGREGATION_PREFIX.length))),
+  status: z.literal('SUBMITTED'),
+  submittedAt: utcInstant,
+  withdrawnAt: z.null(),
+  withdrawReason: z.null(),
+  version: z.literal(1),
+});
+export type WrittenDemand = Pick<z.infer<typeof creationSchema>, 'id'>;
 
 export const submitDemand = (
   session: WebSession,
@@ -103,7 +125,15 @@ export const submitDemand = (
     body,
     submissionId,
     replayDeadline,
-    schema: answerSchema,
+    schema: creationSchema
+      .refine(
+        (view) =>
+          view.organizationId === actingOrganizationId(session) &&
+          view.productId === body.productId &&
+          view.quantity === body.quantity &&
+          view.note === (body.note ?? null),
+      )
+      .transform(({ id }) => ({ id })),
     mapping: DEMAND_FIELD_MAPPING,
     fetchImpl,
   });

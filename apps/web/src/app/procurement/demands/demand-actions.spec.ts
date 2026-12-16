@@ -279,6 +279,45 @@ describe('what is sent', () => {
     expect(await held()).toEqual({ kind: 'NONE' });
   });
 
+  it('holds the same key through mismatched fresh and replay answers until the creation matches', async () => {
+    const created = {
+      id: 'DMD_01J00000000000000000000001',
+      organizationId: SESSION.organizationId,
+      productId: PRODUCT,
+      quantity: 12,
+      note: 'نیاز فوری',
+      aggregationId: 'AGG_01J00000000000000000000002',
+      status: 'SUBMITTED',
+      submittedAt: '2026-11-01T08:00:00.000Z',
+      withdrawnAt: null,
+      withdrawReason: null,
+      version: 1,
+    };
+    const form = formData({ ...VALID, note: created.note });
+    const key = form.get(SUBMISSION_FIELD);
+    submitDemand
+      .mockImplementationOnce(answeredWith(201, { ...created, organizationId: 'ORG-OTHER' }))
+      .mockImplementationOnce(answeredWith(201, { ...created, note: null }))
+      .mockImplementationOnce(answeredWith(201, created));
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await submit(form)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: expect.any(String),
+      });
+      expect((await heldRequest()).key).toBe(key);
+      expect(redirect).not.toHaveBeenCalled();
+    }
+    await expect(submit(form)).rejects.toThrow(`NEXT_REDIRECT:/procurement/demands/${created.id}`);
+    const deadline = submitDemand.mock.calls[0]![3];
+    expect(submitDemand.mock.calls.map((call) => call.slice(2))).toEqual([
+      [key, deadline],
+      [key, deadline],
+      [key, deadline],
+    ]);
+    expect(await held()).toEqual({ kind: 'NONE' });
+  });
+
   it('sends the stored deadline with every send, the retry included (PR-830 r1 F2)', async () => {
     const issuedAt = Date.now();
     const form = formData(VALID, { replay: issuedAt });

@@ -296,19 +296,58 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
 describe('the submission', () => {
   const BODY = { productId: 'PRD_01J00000000000000000000000', quantity: 12 };
   const DEADLINE = 1_767_225_600_000;
+  const created = demand({
+    id: 'DMD_01J00000000000000000000001',
+    aggregationId: 'AGG_01J00000000000000000000002',
+  });
+  const pinned = {
+    ...S,
+    accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER'], {
+      org_ids: ['ORG-BUYER', 'ORG-OTHER'],
+      org_roles: ['ORG-BUYER:PROCUREMENT_USER', 'ORG-OTHER:PROCUREMENT_USER'],
+    }),
+  };
 
   it('posts the body with the submission id as the Idempotency-Key', async () => {
-    const { impl, seen } = gateway({ status: 201, body: demand() });
-    expect(await submitDemand(S, BODY, 'sub-key-0001', DEADLINE, impl)).toMatchObject({
+    const { impl, seen } = gateway({ status: 201, body: created });
+    expect(await submitDemand(pinned, BODY, 'sub-key-0001', DEADLINE, impl)).toStrictEqual({
       kind: 'CREATED',
-      data: { id: 'DMR_1' },
+      data: { id: created.id },
+      correlationId: expect.any(String),
     });
+    expect(seen[0]!.headers.get('x-organization-id')).toBe('ORG-BUYER');
     expect(seen[0]!.method).toBe('POST');
     expect(new URL(seen[0]!.url).pathname).toBe('/v1/demand-requests');
     expect(seen[0]!.body).toEqual(BODY);
     expect(seen[0]!.headers.get('idempotency-key')).toBe('sub-key-0001');
     // The stored deadline goes with it: procurement-service refuses it on its own clock (FU-156).
     expect(seen[0]!.headers.get('idempotency-replay-deadline')).toBe(String(DEADLINE));
+  });
+
+  it.each([
+    { organizationId: 'ORG-OTHER' },
+    { productId: 'PRD_01J00000000000000000000003' },
+    { quantity: BODY.quantity + 1 },
+    { note: 'یادداشت دیگری' },
+    { note: undefined },
+    { status: 'WITHDRAWN' },
+    { withdrawnAt: created.submittedAt },
+    { withdrawReason: 'انصراف از درخواست' },
+    { version: 2 },
+    { submittedAt: 'invalid' },
+    { id: '   ' },
+    { id: 'DMD_1' },
+    { id: created.aggregationId },
+    { id: `${created.id}/other` },
+    { aggregationId: ' ' },
+    { aggregationId: 'AGG_1' },
+    { aggregationId: created.id },
+  ])('keeps a mismatched creation response private and unconfirmed (%p)', async (change) => {
+    const { impl } = gateway({ status: 201, body: { ...created, ...change } });
+    expect(await submitDemand(pinned, BODY, 'sub-key-0001', DEADLINE, impl)).toStrictEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
   });
 
   it.each(Object.entries(DEMAND_REFUSAL_MESSAGES))(
