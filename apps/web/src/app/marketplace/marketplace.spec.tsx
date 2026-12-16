@@ -23,7 +23,7 @@ const OFFER = {
   leadTimeDays: 5,
   minimumQuantity: 1,
   version: 1,
-  supplierQualification: 'UNAVAILABLE',
+  supplierQualification: 'QUALIFIED',
 };
 
 const PRODUCT = {
@@ -114,6 +114,21 @@ describe('the marketplace search', () => {
         formatMoney(cheapest.unitPriceMinor),
       );
       expect(screen.getByRole('cell', { name: '۱ روز' })).toBeInTheDocument();
+    });
+
+    it.each(['SUSPENDED', 'EXPIRED', 'UNKNOWN', 'UNAVAILABLE'])(
+      'keeps %s in the comparison count without advertising its price or lead time',
+      (supplierQualification) => {
+        const excluded = { ...cheapest, supplierQualification, leadTimeDays: 0 };
+        expectPrice([excluded, fastest, highest], formatMoney(fastest.unitPriceMinor));
+        expect(screen.getByRole('cell', { name: '۱ روز' })).toBeInTheDocument();
+        expect(screen.getByRole('cell', { name: '۳' })).toBeInTheDocument();
+      },
+    );
+
+    it('shows no order terms if no seller was verified', () => {
+      expectPrice([{ ...cheapest, supplierQualification: 'UNAVAILABLE' }], 'ناموجود برای سفارش');
+      expect(screen.queryByText('۵ روز')).not.toBeInTheDocument();
     });
 
     const excessive = {

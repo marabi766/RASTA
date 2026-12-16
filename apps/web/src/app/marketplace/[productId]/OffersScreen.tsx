@@ -40,9 +40,8 @@ import { ContextField } from '@/app/ContextField';
  *
  * The supplier column names the supplier and the qualification column says
  * whether it is qualified, both from the supplier directory (task 305,
- * `lib/offer-supplier-standing.ts`). `marketplace-service`'s own
- * `supplierQualification` is always `'UNAVAILABLE'` — nothing was checked — so
- * it is not shown; a supplier the directory did not answer for is «نامشخص»,
+ * `lib/offer-supplier-standing.ts`). Catalogue ranking does not replace this
+ * independent lookup. A supplier the directory did not answer for is «نامشخص»,
  * never qualified by default (`docs/16 § ۱۶٫۱۱`, ADR-041).
  */
 

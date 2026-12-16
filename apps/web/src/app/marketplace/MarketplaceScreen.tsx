@@ -114,6 +114,7 @@ function OfferSummary({
   for (const offer of offers) {
     if (
       kind !== 'GOOD' ||
+      offer.supplierQualification !== 'QUALIFIED' ||
       !buyerOrganizationId ||
       offer.supplierOrganizationId === buyerOrganizationId ||
       !hasPermittedQuantity(offer)
@@ -217,7 +218,7 @@ export function MarketplaceScreen({
     <>
       <PageHeader
         title="جست‌وجوی کالا و خدمت"
-        description="کاتالوگ کالا و خدمت هر تأمین‌کننده‌ای که پیشنهادی منتشرکرده باشد."
+        description="همهٔ پیشنهادهای منتشرشده را مقایسه کنید. قیمت و زمان تحویل فقط از پیشنهادهای قابل سفارشِ تأمین‌کنندگان دارای صلاحیت محاسبه می‌شوند."
       />
 
       <DemoModeNotice mode={demoMode} />

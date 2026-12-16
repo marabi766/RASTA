@@ -13,11 +13,8 @@ import type { ReadResult } from './assets';
  * compare, never list-your-own-offers or publish — those are `SUPPLIER`
  * actions this portal does not reach from here.
  *
- * `supplierQualification` is always `'UNAVAILABLE'` on the wire
- * (`services/marketplace-service/src/offer/dto.ts`): supplier-service does
- * not exist yet, so nothing has been checked. The schema keeps the value
- * rather than dropping it, precisely so a screen can say that plainly instead
- * of rendering a checkmark nobody earned.
+ * Only QUALIFIED confirms current GOODS_SUPPLY eligibility for a buyer.
+ * Keep other values visible for comparison without advertising their terms.
  */
 
 export const OFFER_SORTS = ['PRICE_ASC', 'PRICE_DESC', 'LEAD_TIME_ASC'] as const;
@@ -46,7 +43,7 @@ const productSchema = z.object({
   category: z.string(),
   kind: z.string(),
   unit: z.string(),
-  // Includes unavailable comparisons. Only offers with a permitted quantity set the starting price.
+  // Includes unavailable comparisons. Only qualified, orderable offers set the starting price.
   offers: z.array(offerSchema).prefault([]),
 });
 
