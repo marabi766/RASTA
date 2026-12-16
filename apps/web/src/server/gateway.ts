@@ -163,8 +163,8 @@ export interface GatewayCall {
   readonly path: string;
   /**
    * The bearer **and** the organization this call acts for, minted from the
-   * session by `tenantCredential` (or, for profile and authorized platform reads,
-   * `personalCredential`) in `session-organization.ts` — never a bare token.
+   * session by `tenantCredential`, `personalCredential` (profile only) or
+   * `platformCredential` (authorized reads) in `session-organization.ts`.
    * Sent as `Authorization` and `X-Organization-Id`, so the guard acts for the
    * organization the session is pinned to and refuses the call if the token
    * no longer grants it; it is never answered for the token's active

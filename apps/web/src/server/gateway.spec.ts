@@ -20,7 +20,7 @@ import {
   neverSent,
   parseRetryAfter,
 } from './gateway';
-import { personalCredential, tenantCredential } from './session-organization';
+import { personalCredential, platformCredential, tenantCredential } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
 /**
@@ -98,7 +98,7 @@ describe('what goes on the wire', () => {
     return { impl, calls };
   }
 
-  describe('personal credentials', () => {
+  describe('credential scopes', () => {
     const globalAdmin = { realm_access: { roles: ['SYSTEM_ADMIN'] } };
     const platform = actingAccessToken(null, [], globalAdmin);
     const switched = actingAccessToken('ORG-B', [], {
@@ -107,20 +107,25 @@ describe('what goes on the wire', () => {
     });
 
     it.each([
-      ['/v1/users/me', null, actingAccessToken(null)],
-      ['/v1/users/me', ORG, switched],
-      ['/v1/organizations?limit=100', null, platform],
-      ['/v1/organizations/ORG-B', ORG, actingAccessToken(ORG, ['OPERATOR'], globalAdmin)],
-      ['/v1/audit-events?limit=10', null, platform],
-      ['/v1/audit-events', ORG, switched],
+      ['/v1/users/me', null, actingAccessToken(null), personalCredential],
+      ['/v1/users/me', ORG, switched, personalCredential],
+      ['/v1/organizations?limit=100', null, platform, platformCredential],
+      [
+        '/v1/organizations/ORG-B',
+        ORG,
+        actingAccessToken(ORG, ['OPERATOR'], globalAdmin),
+        platformCredential,
+      ],
+      ['/v1/audit-events?limit=10', null, platform, platformCredential],
+      ['/v1/audit-events', ORG, switched, tenantCredential],
     ] as const)(
       'sends GET %s with the session pin %s',
-      async (path, organizationId, accessToken) => {
+      async (path, organizationId, accessToken, issue) => {
         const { impl, calls } = fakeFetch(new Response('{}'));
         await callGateway({
           baseUrl: GATEWAY,
           path,
-          credential: personalCredential({ organizationId, accessToken }),
+          credential: issue({ organizationId, accessToken }),
           fetchImpl: impl,
         });
         expect(calls).toHaveLength(1);
@@ -130,7 +135,7 @@ describe('what goes on the wire', () => {
       },
     );
 
-    it.each([
+    const deniedReads = [
       ['/v1/orders', null, platform],
       ['/v1/demand-requests', null, platform],
       ['/v1/rfqs/a/quotations/mine', null, platform],
@@ -143,15 +148,38 @@ describe('what goes on the wire', () => {
       ['/v1/audit-events', ORG, TOKEN],
       ['/v1/audit-events', ORG, actingAccessToken(ORG, ['AUDITOR', 'UNION_ADMIN'], globalAdmin)],
       ['/v1/audit-events', null, actingAccessToken(ORG, ['UNION_ADMIN'], globalAdmin)],
+    ] as const;
+
+    it.each([
+      ['/v1/organizations', null, platform, personalCredential],
+      ['/v1/audit-events', null, platform, personalCredential],
+      ['/v1/audit-events', ORG, switched, personalCredential],
+      ['/v1/users/me', null, platform, platformCredential],
+      ['/v1/audit-events', ORG, switched, platformCredential],
+      ['/v1/audit-events', 'ORG-B', switched, tenantCredential],
+      [
+        '/v1/audit-events',
+        ORG,
+        actingAccessToken(ORG, ['AUDITOR', 'UNION_ADMIN']),
+        tenantCredential,
+      ],
+      [
+        '/v1/audit-events',
+        ORG,
+        actingAccessToken(ORG, ['SYSTEM_ADMIN', 'UNION_ADMIN']),
+        tenantCredential,
+      ],
+      ...deniedReads.map((row) => [...row, personalCredential] as const),
+      ...deniedReads.map((row) => [...row, platformCredential] as const),
     ] as const)(
       'refuses GET %s outside the session authority (%s) before fetch',
-      async (path, organizationId, accessToken) => {
+      async (path, organizationId, accessToken, issue) => {
         const { impl, calls } = fakeFetch(new Response('{}'));
         await expect(
           callGateway({
             baseUrl: GATEWAY,
             path,
-            credential: personalCredential({ organizationId, accessToken }),
+            credential: issue({ organizationId, accessToken }),
             fetchImpl: impl,
           }),
         ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
@@ -159,14 +187,17 @@ describe('what goes on the wire', () => {
       },
     );
 
-    it('never sends a write even to an authorized read path', async () => {
+    it.each([
+      ['/v1/users/me', personalCredential],
+      ['/v1/organizations', platformCredential],
+    ] as const)('never sends a write to the read path %s', async (path, issue) => {
       const { impl, calls } = fakeFetch(new Response('{}'));
       await expect(
         callGatewayWrite({
           baseUrl: GATEWAY,
-          path: '/v1/organizations',
+          path,
           method: 'POST',
-          credential: personalCredential({ organizationId: null, accessToken: platform }),
+          credential: issue({ organizationId: null, accessToken: platform }),
           fetchImpl: impl,
         }),
       ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });

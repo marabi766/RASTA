@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 import { callGateway, GatewayRequestError } from './gateway';
 import { webServerEnv } from './env';
-import { personalCredential } from './session-organization';
+import { platformCredential, tenantCredential, workReportScope } from './session-organization';
 import type { WebSession } from './session';
 
 const outcomes = ['SUCCESS', 'FAILURE', 'REFUSED'] as const;
@@ -40,6 +40,8 @@ export function workReportFilters(query: Query, now = Date.now()) {
 }
 
 export async function fetchWorkReport(session: WebSession, filters: ReturnType<typeof workReportFilters>) {
+  const scope = workReportScope(session);
+  if (!scope) return { kind: 'FORBIDDEN' as const };
   const params = new URLSearchParams({
     from: new Date(filters.end - DAY_MS * Number(filters.days)).toISOString(),
     to: new Date(filters.end).toISOString(),
@@ -49,11 +51,17 @@ export async function fetchWorkReport(session: WebSession, filters: ReturnType<t
   if (filters.actorType) params.set('actorType', filters.actorType);
   if (filters.cursor) params.set('cursor', filters.cursor);
   try {
-    const response = await callGateway<unknown>({
-      baseUrl: webServerEnv().API_GATEWAY_URL,
-      path: '/v1/audit-events?' + params,
-      credential: personalCredential(session),
-    });
+    const response = scope === 'platform'
+      ? await callGateway<unknown>({
+          baseUrl: webServerEnv().API_GATEWAY_URL,
+          path: '/v1/audit-events?' + params,
+          credential: platformCredential(session),
+        })
+      : await callGateway<unknown>({
+          baseUrl: webServerEnv().API_GATEWAY_URL,
+          path: '/v1/audit-events?' + params,
+          credential: tenantCredential(session),
+        });
     const result = eventsSchema.safeParse(response.data);
     return result.success ? { kind: 'OK' as const, data: result.data }
       : { kind: 'UNAVAILABLE' as const, correlationId: response.correlationId };

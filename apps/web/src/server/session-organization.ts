@@ -201,7 +201,7 @@ export interface GatewayCredential {
   readonly organizationId: string | null;
 }
 
-type CredentialScope = 'tenant' | 'personal';
+type CredentialScope = 'tenant' | 'personal' | 'platform';
 const minted = new WeakMap<GatewayCredential, CredentialScope>();
 
 function mint(
@@ -227,17 +227,32 @@ export function tenantCredential(session: SessionTokens): GatewayCredential {
   return mint(session.accessToken, organizationId, 'tenant');
 }
 
-/**
- * For profile and authorized platform reads. Retains the pin when present.
- * The gateway checks the resolved target even when a page already checked roles.
- */
+/** Only for the caller's own profile. */
 export function personalCredential(session: SessionTokens): GatewayCredential {
   const organizationId = sessionOrganization(session);
   if (organizationId === undefined) throw new UnresolvedSessionOrganization();
   return mint(session.accessToken, organizationId, 'personal');
 }
 
+/** Retain the pin. The gateway checks realm authority and the resolved read target. */
+export function platformCredential(session: SessionTokens): GatewayCredential {
+  const organizationId = sessionOrganization(session);
+  if (organizationId === undefined) throw new UnresolvedSessionOrganization();
+  return mint(session.accessToken, organizationId, 'platform');
+}
+
+export function workReportScope(session: SessionTokens): 'platform' | 'tenant' | null {
+  const roles = sessionRoles(session);
+  if (!roles || roles.includes('AUDITOR')) return null;
+  if (globalRealmRoles(session.accessToken).includes('SYSTEM_ADMIN')) return 'platform';
+  // Audit gives SYSTEM_ADMIN precedence over UNION_ADMIN. A tenant role must
+  // never turn a union report into a platform-wide read.
+  if (roles.includes('SYSTEM_ADMIN') || !roles.includes('UNION_ADMIN')) return null;
+  return session.organizationId === null ? null : 'tenant';
+}
+
 const ORGANIZATIONS = '/v1/organizations';
+const AUDIT_EVENTS = '/v1/audit-events';
 
 /** Never let a headerless platform read fall back to a newly active tenant after refresh. */
 export function credentialAllowsRequest(
@@ -246,9 +261,16 @@ export function credentialAllowsRequest(
   pathname: string,
 ): boolean {
   const scope = minted.get(credential);
-  if (scope === 'tenant') return true;
-  if (scope !== 'personal' || method !== 'GET') return false;
-  if (pathname === '/v1/users/me') return true;
+  if (scope === 'tenant') {
+    return (
+      pathname !== AUDIT_EVENTS || (method === 'GET' && workReportScope(credential) === 'tenant')
+    );
+  }
+  if (method !== 'GET') return false;
+  if (scope === 'personal') return pathname === '/v1/users/me';
+  if (scope !== 'platform' || !globalRealmRoles(credential.accessToken).includes('SYSTEM_ADMIN')) {
+    return false;
+  }
   if (
     credential.organizationId === null &&
     pinnedOrganizationFor(credential.accessToken) !== null
@@ -256,14 +278,7 @@ export function credentialAllowsRequest(
     return false;
   }
 
-  const platform = globalRealmRoles(credential.accessToken).includes('SYSTEM_ADMIN');
-  if (pathname === '/v1/audit-events') {
-    const roles = sessionRoles(credential);
-    return (
-      roles !== null && !roles.includes('AUDITOR') && (platform || roles.includes('UNION_ADMIN'))
-    );
-  }
-  if (!platform) return false;
+  if (pathname === AUDIT_EVENTS) return workReportScope(credential) === 'platform';
   if (pathname === ORGANIZATIONS) return true;
   return (
     pathname.startsWith(ORGANIZATIONS + '/') &&

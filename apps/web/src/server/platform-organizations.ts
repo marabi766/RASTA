@@ -9,7 +9,7 @@ import { callGateway, GatewayRequestError } from './gateway';
 import type { PageParams } from './page-context';
 import { globalRealmRoles } from './realm-roles';
 import type { WebSession } from './session';
-import { personalCredential } from './session-organization';
+import { platformCredential } from './session-organization';
 
 export const PLATFORM_ORGANIZATIONS_PATH = '/platform/organizations';
 
@@ -121,7 +121,7 @@ async function read<T>(
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
       path,
-      credential: personalCredential(session),
+      credential: platformCredential(session),
     });
     const parsed = schema.safeParse(response.data);
     return parsed.success

@@ -15,11 +15,13 @@ import {
   organizationLost,
   personalCredential,
   pinnedOrganizationFor,
+  platformCredential,
   sessionAuthority,
   sessionOrganization,
   sessionRoles,
   sessionWriteRoles,
   tenantCredential,
+  workReportScope,
 } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -101,6 +103,7 @@ describe('the one answer every consumer reads', () => {
   });
 
   it.each([
+    ['the pin is malformed', session('ORG_A:X')],
     ['the membership in A was removed', session('ORG_A', { accessToken: activeInB(null) })],
     ['every role in A was removed', session('ORG_A', { accessToken: activeInB([]) })],
     ['the token names none', session('ORG_A', { accessToken: actingAccessToken(null) })],
@@ -117,6 +120,8 @@ describe('the one answer every consumer reads', () => {
     expect(sessionAuthority(value)).toBeNull();
     expect(() => tenantCredential(value)).toThrow(UnresolvedSessionOrganization);
     expect(() => personalCredential(value)).toThrow(UnresolvedSessionOrganization);
+    expect(() => platformCredential(value)).toThrow(UnresolvedSessionOrganization);
+    expect(workReportScope(value)).toBeNull();
   });
 
   it('says the organization was lost only for a pinned one the token no longer grants', () => {
@@ -165,6 +170,13 @@ describe('what a gateway call is sent with', () => {
 
   it('a session pinned to none sends no tenant call at all — never a header-less one', () => {
     expect(() => tenantCredential(session(null))).toThrow(NoActingOrganization);
+  });
+
+  it('derives union report access only from the pinned organization after a switch', () => {
+    const accessToken = activeInB(['OPERATOR'], ['UNION_ADMIN']);
+    expect(workReportScope(session(null, { accessToken }))).toBeNull();
+    expect(workReportScope(session('ORG_A', { accessToken }))).toBeNull();
+    expect(workReportScope(session('ORG_B', { accessToken }))).toBe('tenant');
   });
 
   it('the person’s own record: the pinned organization when there is one, no header otherwise', () => {
@@ -235,7 +247,12 @@ describe('nothing outside the boundary reads the stored copy', () => {
 
   function usesSessionCredential(body: string, beforeCall: string): boolean {
     if (/\baccessToken\b/.test(body) || body.match(/\bcredential\b/g)?.length !== 1) return false;
-    if (/\bcredential: (tenantCredential|personalCredential)\(session\),/.test(body)) return true;
+    if (
+      /\bcredential: (tenantCredential|personalCredential|platformCredential)\(session\),/.test(
+        body,
+      )
+    )
+      return true;
     // A caller can retain the minted credential to check the response tenant.
     // Reject a binding from a previous function or a shadowed session/credential.
     const mint = '\n  const credential = tenantCredential(session);';
@@ -248,7 +265,7 @@ describe('nothing outside the boundary reads the stored copy', () => {
   /**
    * Every gateway call names the session's organization (task 118): the
    * credential is the only way to send a bearer, and every call site mints it
-   * from the session. The gateway also checks the resolved target of personal reads.
+   * from the session. The gateway also checks the resolved target of personal and platform reads.
    */
   function gatewayCalls(): { file: string; body: string; verified: boolean }[] {
     const CALL = /callGateway(?:<[^>]*>)?\(\{([\s\S]*?)\}\)/g;
@@ -270,24 +287,30 @@ describe('nothing outside the boundary reads the stored copy', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('limits personal credentials to the profile and three role-checked read sites', () => {
+  it('limits personal credentials to the profile', () => {
     const personal = gatewayCalls().filter(({ body }) => body.includes('personalCredential('));
     expect(personal.map(({ file, body }) => [file, body.trim().replace(/\s+/g, ' ')])).toEqual([
       [
         'server/identity.ts',
         "baseUrl: env.API_GATEWAY_URL, path: '/v1/users/me', credential: personalCredential(session),",
       ],
+    ]);
+  });
+
+  it('limits platform credentials to the organization directory, administration and report reads', () => {
+    const platform = gatewayCalls().filter(({ body }) => body.includes('platformCredential('));
+    expect(platform.map(({ file, body }) => [file, body.trim().replace(/\s+/g, ' ')])).toEqual([
       [
         'server/organizations.ts',
-        "baseUrl: webServerEnv().API_GATEWAY_URL, path: '/v1/organizations?limit=100', credential: personalCredential(session),",
+        "baseUrl: webServerEnv().API_GATEWAY_URL, path: '/v1/organizations?limit=100', credential: platformCredential(session),",
       ],
       [
         'server/platform-organizations.ts',
-        'baseUrl: webServerEnv().API_GATEWAY_URL, path, credential: personalCredential(session),',
+        'baseUrl: webServerEnv().API_GATEWAY_URL, path, credential: platformCredential(session),',
       ],
       [
         'server/work-report.ts',
-        "baseUrl: webServerEnv().API_GATEWAY_URL, path: '/v1/audit-events?' + params, credential: personalCredential(session),",
+        "baseUrl: webServerEnv().API_GATEWAY_URL, path: '/v1/audit-events?' + params, credential: platformCredential(session),",
       ],
     ]);
   });
