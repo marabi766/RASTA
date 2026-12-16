@@ -3,6 +3,7 @@ import type { FactoryProvider, OnModuleInit } from '@nestjs/common';
 import { MODULE_METADATA } from '@nestjs/common/constants';
 import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
 import { EventConsumer, type HandlerOutcome } from '@rasta/nest-common';
+import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
 import { FakeSourceFacts } from '../../test/source-facts.fake';
 import { AppModule } from '../app.module';
 import { loadEconomicEnv } from '../config/env';
@@ -108,10 +109,10 @@ function storage() {
   return { client, prisma, enqueue, marked };
 }
 
-function fixture(raw?: string, state = storage()) {
+function fixture(raw?: string, state = storage(), Service: typeof RewardService = RewardService) {
   const env = environment(raw);
   const { client, prisma, enqueue, marked } = state;
-  const rewards = new RewardService(
+  const rewards = new Service(
     prisma,
     { enqueue } as unknown as LedgerService,
     {} as WalletService,
@@ -199,16 +200,20 @@ describe('provincial reward grants', () => {
     { provinceId: 'test', modules: ['rewards', 'insurance'] },
     { provinceId: 'آزمایشی', modules: ['rewards'] },
     { provinceId: 'test', modules: ['procurement', 'rfq', 'rewards'] },
-  ])('starts the reward group for the complete selection %j', async (selection) => {
-    const { env, consumer, start } = fixture(JSON.stringify(selection));
+  ])('keeps both excluded topics disconnected for the complete selection %j', async (selection) => {
+    const { env, consumer, build, start, stop, rewards } = fixture(JSON.stringify(selection));
+    expect(rewards.moduleEnabled).toBe(true);
+    expect(rewards.grantsEnabled).toBe(false);
     expect(env.RASTA_PROVINCE_PROFILE).toEqual(selection);
     await consumer.onModuleInit();
-    expect(start).toHaveBeenCalledTimes(1);
+    expect(build).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
     await consumer.stop();
+    expect(stop).not.toHaveBeenCalled();
   });
 
-  it('starts both settlement providers even with a malformed reward profile', async () => {
-    const { env, prisma, rewards, sources } = fixture('{');
+  it.each(['{', profile('rewards')])('starts only the settlement providers (%#)', async (raw) => {
+    const { env, prisma, rewards, sources } = fixture(raw);
     const providers: FactoryProvider<OnModuleInit>[] = Reflect.getMetadata(
       MODULE_METADATA.PROVIDERS,
       AppModule,
@@ -233,7 +238,81 @@ describe('provincial reward grants', () => {
     }
   });
 
-  it('grants one retained fact once after restart, redelivery and re-emission', async () => {
+  it.each([
+    event,
+    {
+      ...event,
+      eventId: 'evt-maintenance',
+      eventName: CONSUMED_EVENTS.MAINTENANCE_COMPLETED,
+      producer: 'maintenance-service',
+      aggregateType: 'MaintenanceRequest',
+      aggregateId: 'REQ_1',
+      payload: { organizationId: usage.organizationId, assetId: usage.assetId, requestId: 'REQ_1' },
+    },
+  ])('leaves retained $eventName untouched across restart and replay', async (retained) => {
+    const state = storage();
+    const { client, prisma, enqueue, marked } = state;
+    const transaction = jest.spyOn(prisma, 'transaction');
+    for (const raw of [
+      profile('rewards'),
+      profile(
+        'parts',
+        'insurance',
+        'rfq',
+        'procurement',
+        'inventory',
+        'return-shipments',
+        'rewards',
+      ),
+    ]) {
+      const { consumer, rewards, sources, grant, build } = fixture(raw, state);
+      expect(rewards.moduleEnabled).toBe(true);
+      await consumer.onModuleInit();
+      expect(build).not.toHaveBeenCalled();
+      for (const delivery of [
+        retained,
+        retained,
+        { ...retained, eventId: 're-emitted' },
+        { ...retained, tenantId: 'ORG_B' },
+      ]) {
+        await expect(consumer.handle(delivery)).resolves.toBe('SKIPPED');
+      }
+      expect(sources.calls).toHaveLength(0);
+      expect(grant).not.toHaveBeenCalled();
+      await consumer.stop();
+
+      const occurredAt = new Date(retained.occurredAt);
+      const organizationId = usage.organizationId;
+      await expect(
+        rewards.applicableRuleIds(organizationId, retained.eventName, occurredAt),
+      ).resolves.toEqual([]);
+      for (const triggerEvent of [retained.eventName, 'SETTLEMENT_COMPLETED']) {
+        await expect(
+          rewards.grantFor({
+            organizationId,
+            triggerEvent,
+            occurredAt,
+            sourceReference: retained.aggregateId,
+            userId: 'USR_OWNER',
+            payload: {},
+            onlyRuleIds: triggerEvent === retained.eventName ? ['RUL_1'] : undefined,
+          }),
+        ).resolves.toEqual([]);
+      }
+    }
+    expect(transaction).not.toHaveBeenCalled();
+    expect(marked.size).toBe(0);
+    expect(client.processedEvent.findUnique).not.toHaveBeenCalled();
+    expect(client.processedEvent.create).not.toHaveBeenCalled();
+    expect(client.rewardSourceEvaluation.findUnique).not.toHaveBeenCalled();
+    expect(client.rewardSourceEvaluation.createMany).not.toHaveBeenCalled();
+    expect(client.rewardRule.findMany).not.toHaveBeenCalled();
+    expect(client.reward.create).not.toHaveBeenCalled();
+    expect(client.rewardBalance.update).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('legacy engine control grants one retained fact once after restart, redelivery and re-emission', async () => {
     const state = storage();
     const selection = {
       provinceId: 'ir.yazd',
@@ -253,6 +332,7 @@ describe('provincial reward grants', () => {
     const { consumer, build, start, stop, grant, sources, client, enqueue, marked } = fixture(
       JSON.stringify({ ...selection, modules: [...selection.modules, 'rewards'] }),
       state,
+      LegacyRewardService,
     );
     sources.recorded(usage, { recordedBy: 'USR_OWNER', recordedAt: event.occurredAt });
     await consumer.onModuleInit();
@@ -301,8 +381,12 @@ describe('provincial reward grants', () => {
     expect(stop).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses another tenant or an unavailable owner without consuming the fact', async () => {
-    const { consumer, grant, sources, client, marked } = fixture(profile('inventory', 'rewards'));
+  it('legacy engine control refuses another tenant or an unavailable owner without consuming the fact', async () => {
+    const { consumer, grant, sources, client, marked } = fixture(
+      profile('inventory', 'rewards'),
+      storage(),
+      LegacyRewardService,
+    );
     sources.recorded({ ...usage, organizationId: 'ORG_B' });
     const refusal = { reason: DLQ_REASONS.SOURCE_UNCONFIRMED };
     await expect(consumer.handle({ ...event, tenantId: 'ORG_B' })).rejects.toMatchObject(refusal);

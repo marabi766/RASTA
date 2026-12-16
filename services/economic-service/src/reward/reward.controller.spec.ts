@@ -12,10 +12,16 @@ import {
   RolesGuard,
 } from '@rasta/nest-common';
 import request from 'supertest';
+import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
 import { PrismaService } from '../prisma/prisma.service';
-import { IdempotencyStore } from '../shared/idempotency';
+import { IdempotentAnswer, IdempotencyStore } from '../shared/idempotency';
 import { ENV } from '../tokens';
-import { legacyCreateRewardRuleSchema } from './dto';
+import {
+  createParticipationRuleSchema,
+  createRecognitionRuleSchema,
+  createRewardRuleSchema,
+  legacyCreateRewardRuleSchema,
+} from './dto';
 import { ParticipationService } from './participation.service';
 import { RecognitionService } from './recognition.service';
 import { RewardController } from './reward.controller';
@@ -27,7 +33,7 @@ const rule = { triggerEvent: 'USAGE_RECORDED', points: 2 };
 const receipt = { id: 'retained-rule' };
 const profile = (...modules: string[]): string => JSON.stringify({ provinceId: 'test', modules });
 
-async function start(raw?: string) {
+async function start(raw?: string, Service: typeof RewardService = RewardService) {
   const tokenVerifier = {
     verifyUserToken: async (sub: string) => {
       const organizationId = sub === 'other' ? 'ORG_B' : 'ORG_A';
@@ -67,7 +73,7 @@ async function start(raw?: string) {
   const module = await Test.createTestingModule({
     controllers: [RewardController],
     providers: [
-      RewardService,
+      { provide: RewardService, useClass: Service },
       ParticipationService,
       RecognitionService,
       IdempotencyStore,
@@ -235,8 +241,66 @@ describe('reward module selection', () => {
     );
   });
 
-  it('allows enabled replay only under the scoped key, original actor and body', async () => {
+  it('refuses rule activation and retained success receipts before storage even for an opted-in admin', async () => {
     harness = await start(profile('rewards'));
+    const { api, app, storage, replay, run } = harness;
+    const admin = api('admin').set('Idempotency-Key', key);
+    const participation = {
+      expectedCurrentVersion: 0,
+      windowDays: 7,
+      contributions: [{ triggerEvent: 'USAGE_RECORDED', weight: 1 }],
+    };
+    const recognition = {
+      expectedCurrentVersion: 0,
+      basis: 'REWARD_POINTS_CUMULATIVE',
+      levels: [{ name: 'یک', threshold: 1 }],
+      badges: [],
+    };
+    const unavailable = 'تا زمان تأیید رویدادهای مجاز';
+    for (const response of [
+      await admin.post(root + '/rules').send(rule),
+      await admin
+        .post(root + '/rules')
+        .send({ ...rule, triggerEvent: 'MAINTENANCE_COMPLETED', creditPerPointMinor: '10' }),
+      await admin.post(root + '/participation-rules').send(participation),
+      await admin.post(root + '/recognition-rules').send(recognition),
+      await admin.patch(root + '/rules/RUL_1').send({ status: 'ACTIVE' }),
+      await admin.patch(root + '/rules/RUL_1').send({ validTo: null }),
+    ]) {
+      expect(response.status).toBe(403);
+      expect(response.body).toMatchObject({ message: expect.stringContaining(unavailable) });
+    }
+
+    const rewards = app.get(RewardService);
+    const store = jest.fn();
+    await expect(
+      rewards.createRule(createRewardRuleSchema.parse(rule), new IdempotentAnswer(store, store)),
+    ).rejects.toThrow(unavailable);
+    await expect(rewards.updateRule('RUL_1', { status: 'ACTIVE' })).rejects.toThrow(unavailable);
+    await expect(
+      app
+        .get(ParticipationService)
+        .createRule(
+          createParticipationRuleSchema.parse(participation),
+          new IdempotentAnswer(store, store),
+        ),
+    ).rejects.toThrow(unavailable);
+    await expect(
+      app
+        .get(RecognitionService)
+        .createRule(
+          createRecognitionRuleSchema.parse(recognition),
+          new IdempotentAnswer(store, store),
+        ),
+    ).rejects.toThrow(unavailable);
+    expect(store).not.toHaveBeenCalled();
+    expect(storage).not.toHaveBeenCalled();
+    expect(replay).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('legacy engine control allows replay only under the scoped key, original actor and body', async () => {
+    harness = await start(profile('rewards'), LegacyRewardService);
     const { api, db, run } = harness;
     const post = (actor: string) =>
       api(actor)

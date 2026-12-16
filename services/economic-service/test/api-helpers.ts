@@ -12,13 +12,15 @@ import { InMemoryEventPublisher } from '../src/outbox/kafka.publisher';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { SettlementAuthorityConsumer } from '../src/consumers/settlement-authority.consumer';
 import { StatementSettlementConsumer } from '../src/consumers/statement-settlement.consumer';
+import { LegacyRewardService } from './legacy-rewards.fixture';
+import { RewardService } from '../src/reward/reward.service';
 import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
 import { AppModule, economicLogger } from '../src/app.module';
 import { ENV, LOGGER, PAYMENT_PROVIDER } from '../src/tokens';
 import { loadEconomicEnv, type EconomicEnv } from '../src/config/env';
 import type { PaymentProvider } from '../src/payment/provider';
 import { PrismaService } from '../src/prisma/prisma.service';
-import { databaseUrl, PLATFORM_ORGANIZATION_ID } from './helpers';
+import { databaseUrl, ITEST_REWARD_PROFILE, PLATFORM_ORGANIZATION_ID } from './helpers';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Writable } from 'node:stream';
 import { ulid } from 'ulid';
@@ -306,6 +308,9 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHarnes
   const publisher = new InMemoryEventPublisher();
 
   let builder = Test.createTestingModule({ imports: [AppModule] });
+  if (options.environment?.RASTA_PROVINCE_PROFILE === ITEST_REWARD_PROFILE) {
+    builder = builder.overrideProvider(RewardService).useClass(LegacyRewardService);
+  }
   if (options.environment) {
     const environment = { ...process.env, ...options.environment };
     builder = builder

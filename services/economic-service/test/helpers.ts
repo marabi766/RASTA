@@ -10,6 +10,7 @@ import { WalletService } from '../src/wallet/wallet.service';
 import { TransactionRepository } from '../src/transaction/transaction.repository';
 import { TransactionService } from '../src/transaction/transaction.service';
 import { CommissionService } from '../src/commission/commission.service';
+import { LegacyRewardService } from './legacy-rewards.fixture';
 import { RewardService } from '../src/reward/reward.service';
 import { IdempotentAnswer } from '../src/shared/idempotency';
 import { SettlementService } from '../src/settlement/settlement.service';
@@ -111,7 +112,11 @@ export function newPrisma(): PrismaService {
 
 /** The one issuer the suites' tokens are verified against (`OIDC_ISSUER_URL` in `testEnv`). */
 export const ITEST_ISSUER = 'http://itest.invalid/realms/rasta';
-export const ITEST_REWARD_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['rewards'] });
+const LEGACY_REWARD_TEST_PROVINCE = 'legacy-itest';
+export const ITEST_REWARD_PROFILE = JSON.stringify({
+  provinceId: LEGACY_REWARD_TEST_PROVINCE,
+  modules: ['rewards'],
+});
 
 /**
  * The environment the services see.
@@ -208,7 +213,11 @@ export function wire(prisma: PrismaService, env: EconomicEnv = testEnv()): Wirin
     commissions,
     hierarchy,
   );
-  const rewards = new RewardService(prisma, ledger, wallets, env);
+  const Rewards =
+    env.RASTA_PROVINCE_PROFILE?.provinceId === LEGACY_REWARD_TEST_PROVINCE
+      ? LegacyRewardService
+      : RewardService;
+  const rewards = new Rewards(prisma, ledger, wallets, env);
   const settlements = new SettlementService(
     prisma,
     ledger,

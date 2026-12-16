@@ -62,7 +62,22 @@ import type { CreateRewardRuleDto, UpdateRewardRuleDto } from './dto';
  */
 @Injectable()
 export class RewardService {
-  readonly grantsEnabled: boolean;
+  readonly moduleEnabled: boolean;
+
+  // The legacy worker subscribes to both fleet and maintenance. Neither is
+  // eligible in this fork. Enabling awards requires approved, scoped sources
+  // and a replay policy for retained events, independent of module selection.
+  get grantsEnabled(): boolean {
+    return false;
+  }
+
+  assertAwardsAvailable(): void {
+    if (!this.grantsEnabled) {
+      throw RastaError.forbidden(
+        'تا زمان تأیید رویدادهای مجاز، اعطای پاداش و تغییر قواعد آن در دسترس نیست.',
+      );
+    }
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -70,7 +85,7 @@ export class RewardService {
     private readonly wallets: WalletService,
     @Inject(ENV) private readonly env: EconomicEnv,
   ) {
-    this.grantsEnabled = env.RASTA_PROVINCE_PROFILE?.modules.includes('rewards') === true;
+    this.moduleEnabled = env.RASTA_PROVINCE_PROFILE?.modules.includes('rewards') === true;
   }
 
   // ==========================================================================
@@ -531,8 +546,9 @@ export class RewardService {
     organizationId: string,
     triggerEvent: string,
     occurredAt: Date,
-    tx: ExtendedPrismaClient = this.prisma.client,
+    tx?: ExtendedPrismaClient,
   ): Promise<string[]> {
+    if (!this.grantsEnabled) return [];
     const rules = await this.candidateRules(organizationId, triggerEvent, occurredAt, tx);
     return applicableRules(rules as RewardRuleView[], organizationId, triggerEvent, occurredAt)
       .map((rule) => rule.id)
@@ -583,6 +599,7 @@ export class RewardService {
    * would pay for the same fact again (economic audit F1).
    */
   async createRule(dto: CreateRewardRuleDto, answer: IdempotentAnswer<RewardRuleRow>) {
+    this.assertAwardsAvailable();
     const actor = getContext().userId ?? SERVICE_NAME;
 
     if (dto.rewardType === 'CASHBACK' && !this.env.ECONOMIC_REWARD_CASHBACK_ENABLED) {
@@ -665,6 +682,7 @@ export class RewardService {
    * ({@link nextValidTo}).
    */
   async updateRule(id: string, dto: UpdateRewardRuleDto) {
+    this.assertAwardsAvailable();
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma.transaction(async (tx) => {

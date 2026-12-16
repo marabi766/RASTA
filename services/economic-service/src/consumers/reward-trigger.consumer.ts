@@ -174,8 +174,8 @@ export class RewardTriggerConsumer implements OnModuleInit, OnApplicationShutdow
     private readonly rewards: RewardService,
     private readonly sources: SourceFacts,
   ) {
-    // Stay out of the group while disabled. On restart the same group resumes
-    // retained records under the usual owner, cutover and replay checks.
+    // Never join the legacy group for module selection alone. Its retained
+    // records also come from excluded domains.
     if (rewards.grantsEnabled) {
       this.consumer = build((envelope) => this.handle(envelope));
     }

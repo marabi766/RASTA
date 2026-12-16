@@ -1,5 +1,52 @@
 # Provincial reward verification
 
+## Provincial awards unavailable pending eligible events
+
+Base `ffd8ca8f25aa8ecfa0538190224477267e01b691`. Selecting rewards permits authorized
+historical reads. Stored rule status remains historical data. No rule writes (including
+deactivation), subscriptions or grants are available. Both current triggers belong to
+excluded sources. Approval of an eligible event must include scoped subscriptions,
+owner confirmation under [ADR-061](../../../docs/adr/ADR-061-event-provenance.md)
+and a [cutover plan](../../../docs/runbooks/reward-evaluation-cutover.md) that excludes
+retained fleet and maintenance records. A profile change alone cannot enable awards.
+
+### STATUS SELF-CHECK
+
+Reviewed changes against the base, including both grant callers, direct rule services,
+all rule routes, retained receipts, startup and shutdown. Tested both legacy event types
+across restart, duplicate delivery, re-emission and mismatched tenant. No group creation,
+owner requests, claims, processed markers, transactions, rule lookup, credits or outbox
+writes occurred. A retained successful receipt cannot bypass the 403. The test-only
+`LegacyRewardService` preserves positive engine and idempotency controls.
+
+### Focused evidence
+
+Synthetic inputs, Nest/Supertest, broker, owner and storage doubles in
+`services/economic-service` on 2026-12-16 UTC. Each command used
+`timeout --kill-after=20s 12m` and exited 0.
+
+```bash
+# 10:50:08, 32.610s
+pnpm typecheck
+# 10:50:13, 9.917s, 42 passed
+pnpm exec jest --runInBand --runTestsByPath src/consumers/reward-profile.spec.ts src/reward/reward.controller.spec.ts
+# 10:52:25, 12.377s, 624 passed
+pnpm exec jest --runInBand --runTestsByPath src/reward/{correctness,grant-failure,participation,recognition,rule-engine}.spec.ts src/consumers/{reward-trigger.dead-letter,reward-trigger.refusal,invalid-payload.dead-letter,zod3-diagnostics.golden}.spec.ts src/config/env.spec.ts src/prisma/tenant-scope-coverage.spec.ts src/events/events.spec.ts src/shared/{idempotency,idempotent-routes}.spec.ts src/access/access.spec.ts src/provenance/{confirm,source-facts.client}.spec.ts
+# 10:52:51, 18.432s, 0 errors, 1 pre-existing unused suppression in test/api-helpers.ts
+pnpm exec eslint $(git diff --name-only --relative -- '*.ts') test/legacy-rewards.fixture.ts
+# 10:52:56, 28.797s, after narrowing the integration fixture
+pnpm exec tsc -p tsconfig.test.json
+# 10:53:24, 7.270s
+pnpm exec tsc -p tsconfig.json
+```
+
+### Remaining evidence
+
+Database and Kafka integration, E2E, full build and repository-wide gates were outside
+the isolated run. No coverage percentage was measured.
+
+## Earlier verification (superseded for provincial award eligibility)
+
 Base `eb3c876f022fdb852744b6412f7c14303beabbe1`. The commit containing this record includes
 the new profile spec and this file. Use `git show --stat <commit>` for the complete change list.
 The [cutover runbook](../../../docs/runbooks/reward-evaluation-cutover.md) defines backlog handling.

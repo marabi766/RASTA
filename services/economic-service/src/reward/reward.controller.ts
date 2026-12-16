@@ -69,7 +69,10 @@ import {
  * level, the distance to it, or a badge not held.
  */
 @ApiTags('rewards')
-@ApiForbiddenResponse({ description: 'Rewards are disabled or the caller lacks access.' })
+@ApiForbiddenResponse({
+  description:
+    'Access denied or rewards disabled. Rule writes are unavailable pending approval of provincial reward events.',
+})
 @Controller({ path: 'rewards', version: '1' })
 export class RewardController {
   constructor(
@@ -82,7 +85,7 @@ export class RewardController {
   // A retained receipt is a read. Check the current profile before touching any key.
   private assertAccess(): void {
     assertNotAuditor();
-    if (this.rewards.grantsEnabled !== true) throw RastaError.forbidden();
+    if (this.rewards.moduleEnabled !== true) throw RastaError.forbidden();
   }
 
   // ---- The caller's own standing -------------------------------------------
@@ -191,6 +194,7 @@ export class RewardController {
     @Body(canonicalBodyPipe(createRecognitionRuleSchema)) dto: CreateRecognitionRuleDto,
   ) {
     this.assertAccess();
+    this.rewards.assertAwardsAvailable();
     const key = requireIdempotencyKey(idempotencyKey);
 
     return this.idempotency.run(
@@ -240,6 +244,7 @@ export class RewardController {
     @Body(canonicalBodyPipe(createParticipationRuleSchema)) dto: CreateParticipationRuleDto,
   ) {
     this.assertAccess();
+    this.rewards.assertAwardsAvailable();
     const key = requireIdempotencyKey(idempotencyKey);
 
     return this.idempotency.run(
@@ -291,6 +296,7 @@ export class RewardController {
     @Body() raw: unknown,
   ) {
     this.assertAccess();
+    this.rewards.assertAwardsAvailable();
     const key = requireIdempotencyKey(idempotencyKey);
 
     const retained = await this.idempotency.replayLegacy(
