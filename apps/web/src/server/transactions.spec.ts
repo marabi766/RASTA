@@ -107,12 +107,11 @@ describe('reading one transaction', () => {
     );
   });
 
-  it('encodes the id into the path rather than interpolating it', async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse(200, WIRE));
-    await fetchTransaction(SESSION, '../wallets/me');
-    expect(fetchMock.mock.calls[0]![0]).toBe(
-      'http://gateway.test:3000/v1/transactions/..%2Fwallets%2Fme',
-    );
+  it('rejects a path disguised as a transaction id before sending the credential', async () => {
+    await expect(fetchTransaction(SESSION, '../wallets/me')).resolves.toEqual({
+      kind: 'FORBIDDEN',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   // #824 r1, F2: dropped here, every HELD read as proven escrow.
