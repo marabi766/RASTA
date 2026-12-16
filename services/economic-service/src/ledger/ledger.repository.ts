@@ -1,9 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { AccountPurpose, Prisma } from '../generated/prisma';
+import { Prisma, type AccountPurpose } from '../generated/prisma';
 import { after, resolveCursor } from '../shared/cursor';
-import { isIssuedSettlementBooks, type SettlementBooks } from '../access/access';
+import {
+  isIssuedSettlementBooks,
+  ORDER_OBLIGATION_TYPE,
+  type SettlementBooks,
+} from '../access/access';
 
 /**
  * Ledger persistence.
@@ -211,6 +215,39 @@ export class LedgerRepository {
       where: { id },
       include: { entries: { orderBy: { id: 'asc' } } },
     });
+  }
+
+  /**
+   * Classify only the current page. Journal references are not foreign keys
+   * and may be unresolved during repair. A counterparty can own a leg, but
+   * the transaction must still belong to the journal's posting organization.
+   * Only journal IDs leave this query, never another tenant's transaction.
+   */
+  async disclosableJournalIds(
+    ids: readonly string[],
+    partsEnabled: boolean,
+  ): Promise<ReadonlySet<string>> {
+    if (!ids.length) return new Set();
+    const organizationId = getOrganizationId();
+    const allowedType = partsEnabled
+      ? Prisma.empty
+      : Prisma.sql`AND t.transaction_type <> ${ORDER_OBLIGATION_TYPE}::"TransactionType"`;
+    const rows = await this.client.$queryRaw<{ id: string }[]>(Prisma.sql`
+      SELECT j.id FROM journal j
+      LEFT JOIN "transaction" t ON t.id = j.transaction_id AND t.organization_id = j.organization_id
+      LEFT JOIN journal original ON original.id = j.reverses_id
+        AND original.organization_id = j.organization_id
+      WHERE j.id IN (${Prisma.join([...new Set(ids)])})
+        AND (j.organization_id = ${organizationId} OR EXISTS (
+          SELECT 1 FROM ledger_entry e WHERE e.journal_id = j.id AND e.organization_id = ${organizationId}
+        ))
+        AND (
+          (t.id IS NOT NULL ${allowedType}
+            AND (j.reverses_id IS NULL OR original.transaction_id = t.id))
+          OR (j.transaction_id IS NULL AND j.journal_type = 'REWARD_GRANT' AND j.reverses_id IS NULL)
+        )
+    `);
+    return new Set(rows.map(({ id }) => id));
   }
 
   /**

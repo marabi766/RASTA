@@ -133,7 +133,10 @@ export interface EntryRow {
   journal: { journalType: string; description: string; transactionId: string | null };
 }
 
-export function toEntryView(row: EntryRow): LedgerEntryView {
+// A hold description repeats its transaction ID. Treat free text and the
+// structured reference as one disclosure, closed by default on both reads.
+export function toEntryView(row: EntryRow, visible?: ReadonlySet<string>): LedgerEntryView {
+  const disclose = visible?.has(row.journalId);
   return {
     id: row.id,
     journalId: row.journalId,
@@ -143,8 +146,8 @@ export function toEntryView(row: EntryRow): LedgerEntryView {
     currency: row.currency,
     postedAt: row.postedAt.toISOString(),
     journalType: row.journal.journalType,
-    description: row.journal.description,
-    transactionId: row.journal.transactionId,
+    description: disclose ? row.journal.description : row.journal.journalType,
+    transactionId: disclose ? row.journal.transactionId : null,
   };
 }
 
@@ -169,17 +172,18 @@ export interface JournalRow {
   }[];
 }
 
-export function toJournalView(row: JournalRow): JournalView {
+export function toJournalView(row: JournalRow, visible?: ReadonlySet<string>): JournalView {
+  const disclose = visible?.has(row.id);
   return {
     id: row.id,
     organizationId: row.organizationId,
-    transactionId: row.transactionId,
+    transactionId: disclose ? row.transactionId : null,
     journalType: row.journalType,
-    description: row.description,
+    description: disclose ? row.description : row.journalType,
     postedAt: row.postedAt.toISOString(),
     postedBy: row.postedBy,
     reversesId: row.reversesId,
-    reversalReason: row.reversalReason,
+    reversalReason: disclose ? row.reversalReason : null,
     correlationId: row.correlationId,
     entries: row.entries.map((entry) => ({
       id: entry.id,

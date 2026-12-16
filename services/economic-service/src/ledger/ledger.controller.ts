@@ -4,19 +4,14 @@ import { Roles, zodPipe } from '@rasta/nest-common';
 import { LedgerService } from './ledger.service';
 import { JournalReversalService } from './journal-reversal.service';
 import { assertNotAuditor, assertPlatformScope } from '../access/access';
-import {
-  toAccountView,
-  toEntryView,
-  toJournalView,
-  type AccountRow,
-  type EntryRow,
-  type JournalRow,
-} from '../shared/views';
+import { toAccountView, type AccountRow } from '../shared/views';
 import {
   listEntriesQuerySchema,
   reverseJournalSchema,
   trialBalanceQuerySchema,
   type ListEntriesQuery,
+  type JournalView,
+  type LedgerEntryView,
   type ReverseJournalDto,
   type TrialBalanceQuery,
 } from './dto';
@@ -80,19 +75,15 @@ export class LedgerController {
     summary: 'One account statement, newest first',
     description:
       'Cursor-paginated. Entries are append-only: nothing in this list can ever change, and a ' +
-      'correction appears as a later reversal rather than as an edit.',
+      'correction appears as a later reversal rather than as an edit. For disabled orders or ' +
+      'unverified links, transactionId is null and description contains the journal type.',
   })
   async entries(
     @Param('id') id: string,
     @Query(zodPipe(listEntriesQuerySchema)) query: ListEntriesQuery,
-  ) {
+  ): Promise<{ items: LedgerEntryView[]; nextCursor: string | null; hasMore: boolean }> {
     assertNotAuditor();
-    const result = await this.ledger.listEntries(id, query.cursor, query.limit);
-    return {
-      items: result.items.map((row) => toEntryView(row as unknown as EntryRow)),
-      nextCursor: result.nextCursor,
-      hasMore: result.hasMore,
-    };
+    return this.ledger.listEntries(id, query.cursor, query.limit);
   }
 
   // ---- Journals ------------------------------------------------------------
@@ -104,12 +95,12 @@ export class LedgerController {
     description:
       'Returns 404 for a journal belonging to another organization. A journal that has been ' +
       'reversed is unchanged — the reversal is a separate journal whose `reversesId` points ' +
-      'back here.',
+      'back here. For disabled orders or unverified links, transactionId and reversalReason ' +
+      'are null and description contains the journal type.',
   })
-  async journal(@Param('id') id: string) {
+  async journal(@Param('id') id: string): Promise<JournalView> {
     assertNotAuditor();
-    const row = await this.ledger.getJournal(id);
-    return toJournalView(row as unknown as JournalRow);
+    return this.ledger.getJournalView(id);
   }
 
   /**
