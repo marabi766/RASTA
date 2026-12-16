@@ -83,7 +83,11 @@ function signedInWith(roles: string[], organization = ORG) {
     accessToken: jwt({
       org_id: organization,
       org_ids: [organization],
-      org_roles: roles.map((role) => `${organization}:${role}`),
+      // Only a realm grant makes a platform administrator (ADR-060).
+      org_roles: roles
+        .filter((role) => role !== 'SYSTEM_ADMIN')
+        .map((role) => `${organization}:${role}`),
+      realm_access: { roles: roles.filter((role) => role === 'SYSTEM_ADMIN') },
     }),
     accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 300,
     refreshToken: 'refresh-token-value',
@@ -342,6 +346,7 @@ describe('/inventory/shipments/[id]', () => {
 
   it.each([
     ['the oversight role', ['ORGANIZATION_ADMIN', 'AUDITOR']],
+    ['the platform administrator', ['ORGANIZATION_ADMIN', 'SYSTEM_ADMIN']],
     ['a role outside the operator set', ['FLEET_MANAGER']],
   ])('draws %s no move and says it only reads', async (_name, roles) => {
     mockSession.current = signedInWith(roles);
