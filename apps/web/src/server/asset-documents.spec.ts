@@ -361,6 +361,15 @@ const registration = {
 const registered = (documentClass = registration.documentClass) =>
   json(201, { ...registration, documentClass });
 
+const reference = {
+  id: 'ADR_01J00000000000000000000001',
+  documentId: registration.id,
+  kind: FORM.kind,
+  title: FORM.title,
+  issuedAt: null,
+  expiresAt: null,
+};
+
 const FILE = new File(['%PDF-1.7'], 'title.pdf', { type: 'application/pdf' });
 
 const upload = (
@@ -456,13 +465,59 @@ describe('registration before attachment', () => {
     expect(g.calls[1]!.headers['x-organization-id']).toBe(otherOrganization);
   });
 
+  it.each([
+    ['id alone', { id: reference.id }],
+    ['another document', { ...reference, documentId: 'DOC_2' }],
+    ['another title', { ...reference, title: 'عنوان دیگر' }],
+  ] as const)(
+    'keeps the original resume token without redirecting on %s, fresh and replayed',
+    async (_, view) => {
+      const transport = gateway([
+        intent(),
+        new Response(null),
+        registered(),
+        json(201, view),
+        json(201, view),
+      ]);
+      jest.spyOn(globalThis, 'fetch').mockImplementation(transport.fetchImpl);
+      const form = submission();
+      const first = await runAttachDocument(ASSET, form);
+      if (first.kind !== 'UNCONFIRMED' || !first.resume)
+        throw new Error('expected a resumable attach');
+      expect(first).toStrictEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: transport.calls[3]!.headers['x-correlation-id'],
+        resume: expect.any(String),
+        submissionId: form.get(SUBMISSION_FIELD),
+        values: FORM,
+      });
+
+      form.delete(FILE_FIELD);
+      form.set(UPLOAD_TOKEN_FIELD, first.resume);
+      const replay = await runAttachDocument(ASSET, form);
+      expect(transport.calls).toHaveLength(5);
+      expect(replay).toStrictEqual({
+        ...first,
+        correlationId: transport.calls[4]!.headers['x-correlation-id'],
+      });
+      for (const attempt of transport.calls.slice(3)) {
+        expect(attempt.headers['idempotency-key']).toBe(first.submissionId);
+        expect(attempt.body).toEqual({
+          documentId: registration.id,
+          kind: FORM.kind,
+          title: FORM.title,
+        });
+      }
+    },
+  );
+
   it('retries a confirmed document under the same key without uploading it again', async () => {
     const transport = gateway([
       intent(),
       new Response(null),
       registered(),
       new TypeError('lost attachment response'),
-      json(201, { id: 'ADR_1', documentId: registration.id }),
+      json(201, reference),
     ]);
     jest.spyOn(globalThis, 'fetch').mockImplementation(transport.fetchImpl);
     const form = submission();
@@ -667,8 +722,61 @@ describe('the chain a file travels', () => {
 });
 
 describe('the reference on the machine', () => {
+  const terms = { kind: FORM.kind, title: FORM.title };
+  const issuedAt = '2026-09-30T20:30:00.000Z';
+  const expiresAt = '2027-09-30T20:30:00.000Z';
+  const dated = { ...terms, issuedAt, expiresAt };
+
+  it.each([
+    ['id alone', terms, { id: reference.id }],
+    ['missing id', terms, { ...reference, id: undefined }],
+    ['blank id', terms, { ...reference, id: ' ' }],
+    ['wrong id prefix', terms, { ...reference, id: 'DOC_01J00000000000000000000001' }],
+    ['malformed reference', terms, { ...reference, id: 'ADR_1' }],
+    ['another document', terms, { ...reference, documentId: 'DOC_2' }],
+    ['another kind', terms, { ...reference, kind: 'OTHER' }],
+    ['another title', terms, { ...reference, title: 'عنوان دیگر' }],
+    ['missing issue date', terms, { ...reference, issuedAt: undefined }],
+    ['missing expiry', terms, { ...reference, expiresAt: undefined }],
+    ['unexpected issue date', terms, { ...reference, issuedAt }],
+    ['unexpected expiry', terms, { ...reference, expiresAt }],
+    ['lost issue date', dated, { ...reference, expiresAt }],
+    ['lost expiry', dated, { ...reference, issuedAt }],
+    ['changed issue date', dated, { ...reference, issuedAt: expiresAt, expiresAt }],
+    ['changed expiry', dated, { ...reference, issuedAt, expiresAt: issuedAt }],
+  ] as const)('treats %s as unknown on both sends', async (_, body, view) => {
+    const g = gateway([json(201, view), json(201, view)]);
+    for (const index of [0, 1]) {
+      const result = await attachAssetDocument(
+        SESSION,
+        ASSET,
+        registration.id,
+        body,
+        SUBMISSION,
+        g.fetchImpl,
+      );
+      expect(result).toStrictEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: g.calls[index]!.headers['x-correlation-id'],
+      });
+    }
+  });
+
+  it('confirms the submitted dates on the reference', async () => {
+    const g = gateway([json(201, { ...reference, ...dated })]);
+    const result = await attachAssetDocument(
+      SESSION,
+      ASSET,
+      registration.id,
+      dated,
+      SUBMISSION,
+      g.fetchImpl,
+    );
+    expect(result).toMatchObject({ kind: 'CREATED', data: { id: reference.id } });
+  });
+
   it('posts to the machine’s path with the document, the form’s body and the submission as the key', async () => {
-    const g = gateway([json(201, { id: 'ADR_1', documentId: 'DOC_1' })]);
+    const g = gateway([json(201, reference)]);
 
     const result = await attachAssetDocument(
       SESSION,
@@ -691,7 +799,7 @@ describe('the reference on the machine', () => {
   });
 
   it('encodes the asset id into the path rather than interpolating it', async () => {
-    const g = gateway([json(201, { id: 'ADR_1' })]);
+    const g = gateway([json(201, { ...reference, kind: 'OTHER', title: 'مدرک' })]);
     await attachAssetDocument(
       SESSION,
       'a/b',

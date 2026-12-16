@@ -612,8 +612,11 @@ export async function uploadDocument(
   }
 }
 
-const attachedSchema = z.object({ id: z.string().min(1) });
-export type AttachedDocument = z.infer<typeof attachedSchema>;
+// asset-service generates ADR_<ULID> for the reference, independently of the file id.
+const referenceId = z.string().regex(/^ADR_[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+export interface AttachedDocument {
+  readonly id: string;
+}
 
 /**
  * Step 4: the reference on the machine. The bound submission id is the
@@ -634,7 +637,19 @@ export function attachAssetDocument(
     path: `/v1/assets/${encodeURIComponent(assetId)}/documents`,
     body: { documentId, ...body },
     submissionId,
-    schema: attachedSchema,
+    // Both the fresh view and the stored replay must confirm this submission.
+    // The form and service serialize instants with toISOString(). An omitted
+    // request date must come back as an explicit null in AttachedDocumentView.
+    schema: z
+      .object({
+        id: referenceId,
+        documentId: z.literal(documentId),
+        kind: z.literal(body.kind),
+        title: z.literal(body.title),
+        issuedAt: z.literal(body.issuedAt ?? null),
+        expiresAt: z.literal(body.expiresAt ?? null),
+      })
+      .transform(({ id }) => ({ id })),
     mapping: ATTACH_MAPPING,
     fetchImpl,
   });
