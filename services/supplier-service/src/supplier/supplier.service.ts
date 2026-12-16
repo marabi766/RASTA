@@ -29,7 +29,11 @@ import type {
 } from './dto';
 import { suppliersRegisteredTotal, directoryQueriesTotal } from '../observability/metrics';
 import { SERVICE_NAME, type SupplierEnv } from '../config/env';
-import { assertPartsEnabled, assertSuppliersEnabled } from '../config/province-profile';
+import {
+  assertPartsEnabled,
+  assertStandingEnabled,
+  assertSuppliersEnabled,
+} from '../config/province-profile';
 import { ENV } from '../tokens';
 
 /**
@@ -222,7 +226,7 @@ export class SupplierService {
    */
   async standingOf(organizationId: string): Promise<StandingOf> {
     assertCallerMayReadStandingOf();
-    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    assertStandingEnabled(this.env.RASTA_PROVINCE_PROFILE, getContext().callerService);
 
     const { asOf, row, goodsSupplyApprovedAt } =
       await this.repository.findStandingOf(organizationId);
@@ -252,31 +256,39 @@ export class SupplierService {
    */
   async standingSnapshot(query: StandingSnapshotQuery): Promise<StandingSnapshotPage> {
     assertCallerIsConstructionService();
-    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    assertStandingEnabled(this.env.RASTA_PROVINCE_PROFILE, getContext().callerService);
 
     const snapshotAt = await this.repository.databaseInstant();
     const rows = await this.repository.listStandingSnapshot({
       ...(query.cursor ? { cursor: query.cursor } : {}),
       limit: query.limit,
     });
-    const hasMore = rows.length > query.limit;
-    const visible = hasMore ? rows.slice(0, query.limit) : rows;
-
-    return {
-      items: visible.map((row) => ({
-        organizationId: row.organizationId,
-        contractingApprovedAt: row.qualifications[0]?.decidedAt?.toISOString() ?? null,
-        suspensions: row.suspensions.map((episode) => ({
-          suspensionId: episode.id,
-          suspendedAt: episode.suspendedAt.toISOString(),
-          reinstatedAt: episode.reinstatedAt?.toISOString() ?? null,
-        })),
-      })),
-      nextCursor: hasMore ? (visible[visible.length - 1]?.id ?? null) : null,
-      hasMore,
-      snapshotAt: snapshotAt.toISOString(),
-    };
+    return toStandingSnapshotPage(rows, query.limit, snapshotAt);
   }
+}
+
+export function toStandingSnapshotPage(
+  rows: Awaited<ReturnType<SupplierRepository['listStandingSnapshot']>>,
+  limit: number,
+  snapshotAt: Date,
+): StandingSnapshotPage {
+  const hasMore = rows.length > limit;
+  const visible = hasMore ? rows.slice(0, limit) : rows;
+
+  return {
+    items: visible.map((row) => ({
+      organizationId: row.organizationId,
+      contractingApprovedAt: row.qualifications[0]?.decidedAt?.toISOString() ?? null,
+      suspensions: row.suspensions.map((episode) => ({
+        suspensionId: episode.id,
+        suspendedAt: episode.suspendedAt.toISOString(),
+        reinstatedAt: episode.reinstatedAt?.toISOString() ?? null,
+      })),
+    })),
+    nextCursor: hasMore ? (visible[visible.length - 1]?.id ?? null) : null,
+    hasMore,
+    snapshotAt: snapshotAt.toISOString(),
+  };
 }
 
 /**

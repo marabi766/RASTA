@@ -136,6 +136,7 @@ export class SupplierController {
   @ApiOperation({
     summary: 'The standing snapshot construction-service bootstraps from',
     description:
+      'Provincial profiles exclude construction and refuse this read with 403. ' +
       'Service-to-service only (ADR-061 § 4, ADR-035): `construction-service` with a token signed ' +
       'for no tenant. A person with any role, any other service, or a token signed for a ' +
       'tenant is refused 403. Per supplier organization that has anything to say, keyset by ' +
@@ -157,9 +158,10 @@ export class SupplierController {
     description:
       'The single-organization variant of the snapshot, service-only: `construction-service` ' +
       '(a bid) or `procurement-service` (an RFQ invitation or a quotation, ADR-070 § 7) with a ' +
-      'token signed for no tenant, 403 for anyone else. Read at ' +
+      'token signed for no tenant. Provincial profiles require procurement and RFQ together ' +
+      'and allow only `procurement-service`. Other callers receive 403. Read at ' +
       'the moment of asking, so it includes a suspension committed here and not yet relayed on ' +
-      '`rasta.supplier.v1`, and one whose event has expired from the log. Always 200: an ' +
+      '`rasta.supplier.v1`, and one whose event has expired from the log. On success (200), an ' +
       'organization with no profile answers with no approval and no episodes. Identifiers and ' +
       'instants only: the latest CONTRACTING and GOODS_SUPPLY approvals, the suspension ' +
       'episodes, and `asOf`, the database instant it was read at. A literal two-segment path, ' +

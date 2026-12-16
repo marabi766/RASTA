@@ -1,5 +1,8 @@
 import request from 'supertest';
 import { runUnscoped } from '@rasta/nest-common';
+import { standingSnapshotPageSchema, type StandingSnapshotPage } from '../src/supplier/dto';
+import { SupplierRepository } from '../src/supplier/supplier.repository';
+import { toStandingSnapshotPage } from '../src/supplier/supplier.service';
 import {
   apiTenant,
   auditorActor,
@@ -13,15 +16,9 @@ import {
 import { cleanup } from './helpers';
 
 /**
- * The standing snapshot construction-service bootstraps from (ADR-061 § 4,
- * CON-002 PR 5), over HTTP through the real application.
- *
- * Three things are proven: **who may ask** (construction-service, with a token
- * signed for no tenant, and nobody else — not a person with any role, not another
- * service, not construction-service acting for a tenant), **what comes back**
- * (identifiers and instants about standing, nothing a person typed), and **that
- * paging is a page** (a cursor walks every supplier once). The consumer side of the
- * same contract is `services/construction-service/test/supplier-snapshot-client.int-spec.ts`.
+ * Provincial HTTP access permits a single RFQ lookup and excludes construction.
+ * Exercise the retained snapshot projection and cursor against the repository
+ * independently of HTTP access (ADR-061 § 4, ADR-070 § 7).
  */
 describe('supplier standing snapshot', () => {
   let api: ApiHarness;
@@ -104,14 +101,19 @@ describe('supplier standing snapshot', () => {
 
   /** Every page, following the cursor. */
   async function everything(limit: number) {
+    const repository = api.app.get(SupplierRepository);
     const items: Record<string, unknown>[] = [];
     let cursor: string | null = null;
     for (let pages = 0; pages < 500; pages += 1) {
-      const response = await snapshot(`limit=${limit}${cursor ? `&cursor=${cursor}` : ''}`);
-      expect(response.status).toBe(200);
-      items.push(...response.body.items);
-      if (!response.body.hasMore) return items;
-      cursor = response.body.nextCursor as string;
+      const snapshotAt = await repository.databaseInstant();
+      const rows = await repository.listStandingSnapshot({ limit, ...(cursor ? { cursor } : {}) });
+      const page: StandingSnapshotPage = standingSnapshotPageSchema.parse(
+        toStandingSnapshotPage(rows, limit, snapshotAt),
+      );
+      expect(page.snapshotAt).toMatch(/Z$/);
+      items.push(...page.items);
+      if (!page.hasMore) return items;
+      cursor = page.nextCursor;
     }
     throw new Error('the snapshot never ended');
   }
@@ -162,17 +164,10 @@ describe('supplier standing snapshot', () => {
   });
 
   describe('who may ask', () => {
-    it('answers construction-service with a platform-wide token', async () => {
+    it('refuses construction even with a platform-wide token', async () => {
       const response = await snapshot();
-      expect(response.status).toBe(200);
-      expect(Object.keys(response.body).sort()).toEqual([
-        'hasMore',
-        'items',
-        'nextCursor',
-        'snapshotAt',
-      ]);
-      expect(Array.isArray(response.body.items)).toBe(true);
-      expect(response.body.snapshotAt).toMatch(/Z$/);
+      expect(response.status).toBe(403);
+      expect(response.body).not.toHaveProperty('items');
     });
 
     it('refuses everybody else: no token, a person with any role, another service, a tenant-signed token, a relay', async () => {
@@ -201,7 +196,7 @@ describe('supplier standing snapshot', () => {
       expect((await http().get(path).set('x-internal-token', relay)).status).toBe(401);
     });
 
-    it('refuses procurement-service: the paged snapshot stays construction-service’s alone', async () => {
+    it('refuses paged reads by procurement-service even with RFQ enabled', async () => {
       for (const token of [
         await internalToken('procurement-service'),
         await internalToken('procurement-service', { organizationId: orgs.goods }),
@@ -217,7 +212,7 @@ describe('supplier standing snapshot', () => {
     });
   });
 
-  describe('what comes back', () => {
+  describe('snapshot projection', () => {
     it('carries each supplier that has anything to say about standing, and only identifiers and instants', async () => {
       const items = await everything(200);
       const byOrg = new Map(items.map((i) => [i.organizationId as string, i]));
@@ -326,11 +321,11 @@ describe('supplier standing snapshot', () => {
     });
   });
 
-  describe('one contractor, now (authoritative)', () => {
+  describe('one supplier, now (authoritative)', () => {
     const one = async (organizationId: string, token?: string) =>
       http()
         .get(`/v1/suppliers/standing-snapshot/${organizationId}`)
-        .set('x-internal-token', token ?? (await internalToken('construction-service')));
+        .set('x-internal-token', token ?? (await internalToken('procurement-service')));
 
     it('answers who is approved and who is suspended, with the episodes', async () => {
       const approved = await one(orgs.approved);
@@ -378,7 +373,7 @@ describe('supplier standing snapshot', () => {
       expect((await one(orgs.approved)).body.suspensions[0].reinstatedAt).toMatch(/Z$/);
     });
 
-    it('has the same access as the snapshot: construction-service with a tenant-less token, nobody else', async () => {
+    it('refuses people, marketplace and construction callers', async () => {
       const path = `/v1/suppliers/standing-snapshot/${orgs.approved}`;
       expect((await http().get(path)).status).toBe(401);
       for (const bearer of [asPlatform(), asSupplier(orgs.approved)]) {
@@ -439,10 +434,11 @@ describe('supplier standing snapshot', () => {
         ]);
       });
 
-      it('gives construction-service the same answer, the additive field included', async () => {
-        const forProcurement = (await asProcurement(orgs.both)).body;
-        const forConstruction = (await one(orgs.both)).body;
-        expect({ ...forConstruction, asOf: 'x' }).toEqual({ ...forProcurement, asOf: 'x' });
+      it('withholds both approvals from an excluded platform-wide construction caller', async () => {
+        const answer = await one(orgs.both, await internalToken('construction-service'));
+        expect(answer.status).toBe(403);
+        expect(answer.body).not.toHaveProperty('contractingApprovedAt');
+        expect(answer.body).not.toHaveProperty('goodsSupplyApprovedAt');
       });
 
       it('refuses procurement-service with a tenant-signed token, as a relay, and everyone else', async () => {

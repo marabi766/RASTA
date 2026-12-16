@@ -22,7 +22,7 @@ const profileSchema = z.strictObject({
 /** Fail closed on an absent, malformed or inconsistent deployment selection. */
 function supplierSelected(
   raw: string | undefined,
-  ...allowed: ('parts' | 'procurement')[]
+  ...allowed: ('parts' | 'procurement' | 'rfq')[]
 ): boolean {
   if (!raw) return false;
   let input: unknown;
@@ -52,5 +52,14 @@ export function assertPartsEnabled(raw: string | undefined): void {
 export function assertSuppliersEnabled(raw: string | undefined): void {
   if (!supplierSelected(raw, 'parts', 'procurement')) {
     throw RastaError.forbidden('Supplier operations are disabled for this deployment');
+  }
+}
+
+const RFQ_CALLER = 'procurement-service';
+
+/** RFQ requires procurement above. Construction has no provincial selection. */
+export function assertStandingEnabled(raw: string | undefined, caller: string | undefined): void {
+  if (caller !== RFQ_CALLER || !supplierSelected(raw, 'rfq')) {
+    throw RastaError.forbidden('Supplier standing is disabled for this caller in this deployment');
   }
 }

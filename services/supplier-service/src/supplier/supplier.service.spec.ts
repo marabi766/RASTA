@@ -1,7 +1,7 @@
 import { isRastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { SupplierRepository } from './supplier.repository';
 import { orderEligibilitySchema } from './dto';
-import { SupplierService } from './supplier.service';
+import { SupplierService, toStandingSnapshotPage } from './supplier.service';
 import {
   aQualification,
   aSupplier,
@@ -477,6 +477,36 @@ describe('the standing reads check their caller in the service too, not only in 
     await expect(read()).resolves.toEqual({ organizationId, eligible: false });
     await expect(read()).resolves.toEqual({ organizationId, eligible: false });
     await expect(read()).rejects.toThrow('offline');
+  });
+
+  it('projects only standing identifiers and instants and uses the last visible supplier as cursor', () => {
+    const now = new Date('2026-01-01T00:00:00Z');
+    const row = {
+      id: 'SUP_1',
+      organizationId: SUPPLIER_ORG,
+      displayName: 'Private',
+      qualifications: [{ decidedAt: now }],
+      suspensions: [{ id: 'SUS_1', suspendedAt: now, reinstatedAt: null, reason: 'Private' }],
+    };
+    const next = { ...row, id: 'SUP_2', organizationId: OTHER_ORG };
+    expect(toStandingSnapshotPage([row, next], 1, now)).toEqual({
+      items: [
+        {
+          organizationId: SUPPLIER_ORG,
+          contractingApprovedAt: now.toISOString(),
+          suspensions: [
+            { suspensionId: 'SUS_1', suspendedAt: now.toISOString(), reinstatedAt: null },
+          ],
+        },
+      ],
+      hasMore: true,
+      nextCursor: row.id,
+      snapshotAt: now.toISOString(),
+    });
+    expect(toStandingSnapshotPage([next], 1, now)).toMatchObject({
+      hasMore: false,
+      nextCursor: null,
+    });
   });
 
   it('refuses procurement-service the paged snapshot, before anything is read', async () => {

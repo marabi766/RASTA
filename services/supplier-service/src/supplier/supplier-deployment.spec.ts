@@ -13,6 +13,7 @@ import {
 
 const profile = (...modules: string[]): string => JSON.stringify({ provinceId: 'نمونه', modules });
 const seller = 'ORG-SELLER';
+const instant = new Date('2026-01-01T00:00:00Z');
 
 function harness(raw?: string) {
   const prisma = new FakePrisma();
@@ -23,9 +24,13 @@ function harness(raw?: string) {
   const repository = Object.assign(new FakeRepository(), {
     isEligibleForOrder: read,
     listForReview: read,
-    findStandingOf: read,
-    databaseInstant: read,
-    listStandingSnapshot: read,
+    findStandingOf: jest.fn().mockResolvedValue({
+      asOf: instant,
+      row: null,
+      goodsSupplyApprovedAt: instant,
+    }),
+    databaseInstant: jest.fn().mockResolvedValue(instant),
+    listStandingSnapshot: jest.fn().mockResolvedValue([]),
   });
   const find = jest.spyOn(repository, 'findSupplier');
   const search = jest.spyOn(repository, 'searchDirectory');
@@ -39,11 +44,21 @@ function harness(raw?: string) {
   return {
     suppliers,
     read,
+    repository,
     qualifications: new QualificationService(...deps),
     suspensions: new SuspensionService(...deps),
     eligibility: () => asService('marketplace-service', () => suppliers.orderEligibility(), seller),
     expectNoEffects(): void {
-      for (const effect of [transaction, enqueue, read, find, search]) {
+      for (const effect of [
+        transaction,
+        enqueue,
+        read,
+        find,
+        search,
+        repository.findStandingOf,
+        repository.databaseInstant,
+        repository.listStandingSnapshot,
+      ]) {
         expect(effect).not.toHaveBeenCalled();
       }
       expect(repository.suppliers).toEqual([]);
@@ -68,6 +83,8 @@ describe('supplier deployment selection', () => {
     profile('parts', 'unknown'),
     profile('procurement', 'procurement'),
     profile('parts', 'rfq'),
+    profile('procurement', 'rfq', 'construction'),
+    profile('procurement', 'rfq', 'rfq'),
     profile('parts', 'return-shipments'),
     profile('procurement', 'inventory', 'return-shipments'),
   ])('refuses every supplier entry point before storage for profile %p', async (raw) => {
@@ -94,10 +111,74 @@ describe('supplier deployment selection', () => {
     expectNoEffects();
   });
 
-  it('uses only the signed seller for a valid combined deployment', async () => {
-    const { suppliers, eligibility, read, expectNoEffects } = harness(
-      profile('parts', 'procurement', 'rfq', 'inventory', 'return-shipments'),
-    );
+  it.each([
+    profile('parts'),
+    profile('procurement'),
+    profile('parts', 'procurement'),
+    profile('parts', 'inventory', 'return-shipments'),
+  ])('refuses procurement standing before storage without RFQ in %s', async (raw) => {
+    const { suppliers, expectNoEffects } = harness(raw);
+    await expect(
+      asService('procurement-service', () => suppliers.standingOf(seller)),
+    ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expectNoEffects();
+  });
+
+  describe.each([
+    profile('parts'),
+    profile('procurement'),
+    profile('parts', 'procurement'),
+    profile('procurement', 'rfq'),
+    profile('parts', 'procurement', 'rfq'),
+  ])('construction excluded in %s', (raw) => {
+    it('refuses single standing before storage', async () => {
+      const { suppliers, expectNoEffects } = harness(raw);
+      await expect(
+        asService('construction-service', () => suppliers.standingOf(seller)),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expectNoEffects();
+    });
+
+    it('refuses snapshots before database time or paging', async () => {
+      const { suppliers, expectNoEffects } = harness(raw);
+      await expect(
+        asService('construction-service', () => suppliers.standingSnapshot({ limit: 5 })),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expectNoEffects();
+    });
+  });
+
+  it.each([profile('procurement', 'rfq'), profile('parts', 'procurement', 'rfq')])(
+    'allows only platform-wide procurement to read one RFQ supplier in %s',
+    async (raw) => {
+      const { suppliers, repository, expectNoEffects } = harness(raw);
+      const one = () => suppliers.standingOf(seller);
+      const denied = { code: 'FORBIDDEN' };
+      await expect(asService('procurement-service', one, OTHER_ORG)).rejects.toMatchObject(denied);
+      await expect(asService('marketplace-service', one, seller)).rejects.toMatchObject(denied);
+      await expect(
+        asService('procurement-service', () => suppliers.standingSnapshot({ limit: 5 })),
+      ).rejects.toMatchObject(denied);
+      expectNoEffects();
+      await expect(asService('procurement-service', one)).resolves.toEqual({
+        organizationId: seller,
+        contractingApprovedAt: null,
+        suspensions: [],
+        goodsSupplyApprovedAt: instant.toISOString(),
+        asOf: instant.toISOString(),
+      });
+      expect(repository.findStandingOf).toHaveBeenCalledTimes(1);
+      expect(repository.findStandingOf).toHaveBeenCalledWith(seller);
+      expect(repository.databaseInstant).not.toHaveBeenCalled();
+      expect(repository.listStandingSnapshot).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    profile('parts'),
+    profile('parts', 'procurement', 'rfq', 'inventory', 'return-shipments'),
+  ])('uses only the signed seller in %s', async (raw) => {
+    const { suppliers, eligibility, read, expectNoEffects } = harness(raw);
     const orderRead = () => suppliers.orderEligibility();
     await expect(asService('marketplace-service', orderRead)).rejects.toMatchObject({
       code: 'FORBIDDEN',
