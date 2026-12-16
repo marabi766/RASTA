@@ -5,12 +5,16 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Inject,
   Param,
   Post,
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles, zodPipe } from '@rasta/nest-common';
+import type { MarketplaceEnv } from '../config/env';
+import { assertPartsEnabled } from '../config/province-profile';
+import { ENV } from '../tokens';
 import {
   IdempotencyStore,
   requireIdempotencyKey,
@@ -78,6 +82,7 @@ export class OrderController {
     private readonly orders: OrderService,
     private readonly saga: OrderSagaClient,
     private readonly idempotency: IdempotencyStore,
+    @Inject(ENV) private readonly env: Pick<MarketplaceEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   @Post()
@@ -104,6 +109,7 @@ export class OrderController {
     @Body(zodPipe(createOrderSchema)) dto: CreateOrderDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
 
     const order = await this.idempotency.run<OrderView>(
@@ -130,6 +136,7 @@ export class OrderController {
       'is the seller; the default lists orders it placed.',
   })
   async list(@Query(zodPipe(listOrdersQuerySchema)) query: ListOrdersQuery) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.orders.list(query);
   }
 
@@ -142,6 +149,7 @@ export class OrderController {
       '403, because refusing by name would confirm the order exists.',
   })
   async get(@Param('id') id: string) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.orders.get(id);
   }
 
@@ -288,6 +296,7 @@ export class OrderController {
     @Body(zodPipe(submitReviewSchema)) dto: SubmitReviewDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     return this.idempotency.run(
       'POST /v1/orders/:id/reviews',
@@ -342,6 +351,7 @@ export class OrderController {
       signal: [name: string, ...args: unknown[]];
     },
   ): Promise<T> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     const { result, executed } = await this.idempotency.execute(
       endpoint,

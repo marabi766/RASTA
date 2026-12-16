@@ -1,6 +1,7 @@
 import { VersioningType } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { DocumentBuilder, SwaggerModule, type OpenAPIObject } from '@nestjs/swagger';
+import { ENV } from '../tokens';
 import { IdempotencyStore } from '../shared/idempotency';
 import { OrderReturnsController, ReturnController } from '../returns/return.controller';
 import { ReturnService } from '../returns/return.service';
@@ -21,6 +22,7 @@ async function servedDocument(): Promise<OpenAPIObject> {
   const moduleRef = await Test.createTestingModule({
     controllers: [OrderReturnsController, ReturnController, InternalReturnController],
     providers: [
+      { provide: ENV, useValue: {} },
       { provide: ReturnService, useValue: {} },
       { provide: ReturnDispatchSourceService, useValue: {} },
       { provide: IdempotencyStore, useValue: {} },
@@ -95,6 +97,7 @@ describe('the served return-request routes', () => {
   it('describes the creation body, requires its key, and answers 201 only', () => {
     const create = operation('/v1/orders/{orderId}/returns', 'post');
 
+    expect(create.responses['403']?.description).toContain('Parts must be enabled');
     expect(create.requestBody?.required).toBe(true);
     const schema = create.requestBody?.content['application/json'].schema;
     expect(Object.keys(schema?.properties ?? {}).sort()).toEqual(['lines', 'reason']);

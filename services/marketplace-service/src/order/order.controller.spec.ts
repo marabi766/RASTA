@@ -16,7 +16,7 @@ import {
 } from '../shared/idempotency';
 import { OrderSupplierStanding } from './order-supplier-standing';
 import { OrderService } from './order.service';
-import type { EconomicClient } from '../economic/economic.client';
+import type { EconomicClient, TransactionView } from '../economic/economic.client';
 import { createActivities } from '../temporal/activities';
 import type { OrderSagaClient } from '../temporal/saga.client';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -160,6 +160,10 @@ function recordingOrders(tx: unknown) {
   return { orders, ran };
 }
 
+function profile(...modules: string[]): string {
+  return JSON.stringify({ provinceId: 'test', modules });
+}
+
 function setup() {
   const table = inMemoryKeyTable();
   const store = new IdempotencyStore(table.prisma, {
@@ -170,7 +174,9 @@ function setup() {
   const signal = jest.fn(async (..._args: unknown[]) => undefined);
   const saga = { signal, start: jest.fn(async () => undefined) } as unknown as OrderSagaClient;
   return {
-    controller: new OrderController(orders as unknown as OrderService, saga, store),
+    controller: new OrderController(orders as unknown as OrderService, saga, store, {
+      RASTA_PROVINCE_PROFILE: profile('parts'),
+    }),
     orders,
     ran,
     signal,
@@ -386,6 +392,7 @@ describe('POST /orders — supplier standing at placement', () => {
   function placement(offerVersion = 1, supplier?: { url: string; key: string }) {
     const table = inMemoryKeyTable();
     const env = {
+      RASTA_PROVINCE_PROFILE: profile('parts', 'procurement', 'rfq'),
       MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
       MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
       SUPPLIER_SERVICE_URL: supplier?.url ?? 'http://supplier.invalid/',
@@ -451,11 +458,8 @@ describe('POST /orders — supplier standing at placement', () => {
       standing,
       { assertSimulated },
     );
-    const controller = new OrderController(
-      orders,
-      saga as unknown as OrderSagaClient,
-      new IdempotencyStore(table.prisma, env),
-    );
+    const store = new IdempotencyStore(table.prisma, env);
+    const controller = new OrderController(orders, saga as unknown as OrderSagaClient, store, env);
     const request = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
     const lines = [...rendered.lines];
     const place = (org = BUYER_ORG, userId?: string) =>
@@ -469,6 +473,9 @@ describe('POST /orders — supplier standing at placement', () => {
     }
     return {
       place,
+      controller,
+      env,
+      store,
       lines,
       offer,
       orders,
@@ -485,6 +492,49 @@ describe('POST /orders — supplier standing at placement', () => {
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['malformed', '{'],
+    ['insurance only', profile('insurance')],
+    ['grouped demands and RFQ only', profile('procurement', 'rfq')],
+    ['duplicate parts', profile('parts', 'parts')],
+    ['unknown module', profile('parts', 'unknown')],
+    ['RFQ without procurement', profile('parts', 'rfq')],
+    ['return shipments without inventory', profile('parts', 'return-shipments')],
+  ])('denies direct placement before key lookup with %s', async (_label, raw) => {
+    const h = placement();
+    h.env.RASTA_PROVINCE_PROFILE = raw;
+    const run = jest.spyOn(h.store, 'run');
+    await expect(h.place()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(run).not.toHaveBeenCalled();
+    expect(h.assertSimulated).not.toHaveBeenCalled();
+    expect(h.request).not.toHaveBeenCalled();
+    h.expectNoEffects();
+  });
+
+  it('checks parts before a committed replay and still enforces the order’s tenant boundary', async () => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    const committed = await h.place();
+    const run = jest.spyOn(h.store, 'run');
+    h.env.RASTA_PROVINCE_PROFILE = profile('insurance');
+    await expect(h.place()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(run).not.toHaveBeenCalled();
+    expect(h.repository.findForParty).not.toHaveBeenCalled();
+    expect(h.saga.start).toHaveBeenCalledTimes(1);
+
+    h.env.RASTA_PROVINCE_PROFILE = profile('parts');
+    const read = () => h.controller.get(committed.id);
+    // Even if the repository returns the buyer’s row, a stranger must learn nothing.
+    await expect(as(VICTIM_ORG, read)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(as(BUYER_ORG, read)).resolves.toMatchObject({ id: committed.id });
+    await expect(h.place()).resolves.toEqual(committed);
+    expect(h.create).toHaveBeenCalledTimes(1);
+    expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
+    expect(h.request).toHaveBeenCalledTimes(1);
+    expect(h.saga.start.mock.calls).toEqual([[committed.id], [committed.id]]);
   });
 
   it('refuses direct placement without effects, allows retry and preserves committed replay', async () => {
@@ -801,7 +851,20 @@ describe('POST /orders — supplier standing at placement', () => {
       confirmSagaCall: async () => undefined,
     });
     const createObligation = jest.fn(async () => ({ id: 'TXN_SIMULATED' }));
-    const readObligation = jest.fn(async () => ({ status: 'HELD', heldProven: true }));
+    const readObligation = jest.fn(async (): Promise<TransactionView> => ({
+      id: 'TXN_SIMULATED',
+      organizationId: BUYER_ORG,
+      counterpartyOrganizationId: seller,
+      transactionType: 'MARKETPLACE_ORDER',
+      sourceType: 'ORDER',
+      sourceReference: orderId,
+      grossAmountMinor: '400',
+      commissionAmountMinor: '0',
+      netAmountMinor: '400',
+      currency: 'IRR',
+      status: 'HELD',
+      heldProven: true,
+    }));
     let attempt = 1;
     const activities = createActivities({
       orders: h.orders,

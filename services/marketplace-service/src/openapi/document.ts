@@ -342,10 +342,15 @@ export function enrichOpenApiDocument(
         content: { 'application/json': { schema: SUCCESS_SCHEMAS[key] ?? {} } },
       };
 
+      const orderRoute = path === '/v1/orders' || path.startsWith('/v1/orders/');
       for (const status of ERRORS[key] ?? []) {
         operation.responses[String(status)] = {
           description:
-            (internal ? INTERNAL_STATUS_TEXT[status] : undefined) ?? STATUS_TEXT[status] ?? 'Error',
+            status === 403 && orderRoute
+              ? 'Parts must be enabled for this deployment, including on replay. The role and organization must also be permitted.'
+              : ((internal ? INTERNAL_STATUS_TEXT[status] : undefined) ??
+                STATUS_TEXT[status] ??
+                'Error'),
           ...(status === 409 && IDEMPOTENT_ROUTES.has(key)
             ? { headers: { 'Retry-After': RETRY_AFTER_HEADER } }
             : {}),

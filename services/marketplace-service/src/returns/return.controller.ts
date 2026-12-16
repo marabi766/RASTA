@@ -5,12 +5,16 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Inject,
   Param,
   Post,
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles, zodPipe } from '@rasta/nest-common';
+import type { MarketplaceEnv } from '../config/env';
+import { assertPartsEnabled } from '../config/province-profile';
+import { ENV } from '../tokens';
 import {
   IdempotencyStore,
   requireIdempotencyKey,
@@ -57,6 +61,7 @@ export class OrderReturnsController {
   constructor(
     private readonly returns: ReturnService,
     private readonly idempotency: IdempotencyStore,
+    @Inject(ENV) private readonly env: Pick<MarketplaceEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   @Post()
@@ -74,6 +79,7 @@ export class OrderReturnsController {
     @Body(zodPipe(createReturnSchema)) dto: CreateReturnDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<ReturnRequestView> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     return this.idempotency.run<ReturnRequestView>(
       'POST /v1/orders/:id/returns',

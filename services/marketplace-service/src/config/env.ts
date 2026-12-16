@@ -148,7 +148,7 @@ export const marketplaceEnvSchema = baseEnvSchema
      */
     MARKETPLACE_RETURN_WINDOW_DAYS: z.coerce.number().int().min(1).max(730).optional(),
 
-    /** Trusted deployment input. The return mirror requires an explicit return-shipments selection. */
+    /** Trusted deployment input. Orders require parts. The return mirror also requires return-shipments. */
     RASTA_PROVINCE_PROFILE: z.string().optional(),
 
     /**
