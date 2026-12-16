@@ -329,7 +329,7 @@ export class RfqService {
     if (own) {
       if (own.id !== id) throw RastaError.notFound('Rfq', id);
       return this.withBuyerAccess('read', own, async (caller, userId) => {
-        await this.verifyRead('read', caller, userId, own);
+        await this.verifyUnlockedAccess('read', caller, userId, own);
         return toRfqView(await this.repository.buyerRecord(own), 'BUYER');
       });
     }
@@ -361,7 +361,7 @@ export class RfqService {
       const rows = await this.repository.listRfqs(filter);
       const shown = rows.slice(0, query.limit);
       shown.forEach((row) => assertOwnedBy(row, acting, 'Rfq'));
-      await this.verifyRead('list', acting, userId, {
+      await this.verifyUnlockedAccess('list', acting, userId, {
         organizationId: acting.organizationId,
         ids: shown.map((row) => row.id),
       });
@@ -397,7 +397,7 @@ export class RfqService {
     if (rfq.id !== aggregation.rfqId || rfq.aggregationId !== aggregationId)
       throw RastaError.internal('RFQ issue is inconsistent');
     return this.withBuyerAccess('issueReplay', rfq, async (caller, userId) => {
-      await this.verifyRead('issueReplay', caller, userId, rfq);
+      await this.verifyUnlockedAccess('issueReplay', caller, userId, rfq);
       return projectRfqReplay(
         toRfqView(await this.repository.buyerRecord(rfq), 'BUYER'),
         { command: 'issue', dto },
@@ -429,9 +429,12 @@ export class RfqService {
     return rfq;
   }
 
-  /** Check ownership and token roles before exposing even a conflicting idempotency key. */
+  /** Conflicting and in-flight keys can bypass both the command and replay callbacks. */
   async assertCommandVisible(id: string, action: 'close' | 'cancel'): Promise<void> {
-    await this.withBuyerAccess(action, await this.commandRfq(id), async () => undefined);
+    const rfq = await this.commandRfq(id);
+    await this.withBuyerAccess(action, rfq, (caller, userId) =>
+      this.verifyUnlockedAccess(action, caller, userId, rfq),
+    );
   }
 
   private assertBuyerRole(caller: RfqCaller, action: BuyerAction): void {
@@ -525,7 +528,7 @@ export class RfqService {
       }
     };
     check(bidders);
-    // Resolve identity after any claim wait and before acquiring database locks (§ 7).
+    // Commands repeat this lookup after any claim wait and before acquiring locks (§ 7).
     const { memberships: live, asOf } = await this.memberships.read(userId).catch(() => {
       throw RastaError.upstreamUnavailable('identity-service');
     });
@@ -537,8 +540,8 @@ export class RfqService {
     return check;
   }
 
-  private async verifyRead(
-    action: 'read' | 'list' | 'issueReplay',
+  private async verifyUnlockedAccess(
+    action: Exclude<BuyerAction, 'issue'>,
     caller: RfqCaller,
     userId: string,
     scope: Rfq | { organizationId: string; ids: string[] },
@@ -549,7 +552,7 @@ export class RfqService {
       userId,
       await this.repository.bidderIds(scope),
     );
-    // Include bidders arriving during the identity call before loading private fields.
+    // Include bidders arriving during the identity call before reading private fields or keys.
     check(await this.repository.bidderIds(scope));
   }
 
