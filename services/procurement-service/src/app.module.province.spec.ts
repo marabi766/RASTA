@@ -3,11 +3,17 @@ import { randomBytes } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import type { ProvinceModule } from '@rasta/config';
-import { AUTH_OPTIONS, OutboxPurgeScheduler, OutboxRelay } from '@rasta/nest-common';
+import {
+  AUTH_OPTIONS,
+  getOrganizationId,
+  OutboxPurgeScheduler,
+  OutboxRelay,
+} from '@rasta/nest-common';
 import request from 'supertest';
 import { AppModule } from './app.module';
 import { SERVICE_NAME, type ProcurementEnv } from './config/env';
 import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
+import { DemandRepository } from './demand/demand.repository';
 import { WindowSweepRepository } from './demand/window-sweep.repository';
 import { EventPublisher } from './events/publisher';
 import { rfqCloseDue, windowSweepDue } from './observability/metrics';
@@ -63,7 +69,35 @@ async function boot(...modules: ProvinceModule[]) {
     countStandingQuotations: jest.fn(async () => 0),
     release: jest.fn(),
   };
-  const windows = { start: jest.fn(), stop: jest.fn() };
+  // A different tenant's window fell behind by two full periods while disabled.
+  const overdue = {
+    id: 'A2',
+    organizationId: 'ORG-B',
+    productId: 'P2',
+    status: 'OPEN',
+    sweepFence: 'F2',
+    closesAt: new Date('2026-11-30T21:30:00Z'),
+    windowHours: 1,
+    shortfallPolicy: 'EXTEND',
+    extensionCount: 0,
+    demandCount: 1,
+    totalQuantity: 1n,
+    minQuantity: 2,
+  };
+  const writeTenants: string[] = [];
+  const extendWindow = jest.fn(async () => {
+    writeTenants.push(getOrganizationId());
+  });
+  const windows = {
+    claimDue: jest
+      .fn()
+      .mockResolvedValueOnce([
+        { id: overdue.id, organizationId: overdue.organizationId, fence: overdue.sweepFence },
+      ])
+      .mockResolvedValue([]),
+    lockForSweep: jest.fn(async () => overdue),
+    release: jest.fn(),
+  };
   const backlog = jest.fn(async () => ({
     due: 0,
     oldestDueAgeSeconds: 0,
@@ -97,10 +131,10 @@ async function boot(...modules: ProvinceModule[]) {
     })
     .overrideProvider(IdempotencyStore)
     .useValue({ purgeExpired })
-    .overrideProvider(AggregationWindowSweeper)
-    .useValue(windows)
+    .overrideProvider(DemandRepository)
+    .useValue({ extendWindow })
     .overrideProvider(WindowSweepRepository)
-    .useValue({ backlog })
+    .useValue({ ...windows, backlog })
     .overrideProvider(RfqRepository)
     .useValue(repository)
     .overrideProvider(DatabaseClock)
@@ -124,6 +158,7 @@ async function boot(...modules: ProvinceModule[]) {
     })
     .compile();
   const app = mod.createNestApplication();
+  const windowStart = jest.spyOn(mod.get(AggregationWindowSweeper), 'start');
   const rfqStart = jest.spyOn(mod.get(RfqCloseSweeper), 'start');
   const env = mod.get<ProcurementEnv>(ENV);
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
@@ -134,6 +169,9 @@ async function boot(...modules: ProvinceModule[]) {
     repository,
     enqueue,
     windows,
+    extendWindow,
+    writeTenants,
+    windowStart,
     backlog,
     relay,
     rfqStart,
@@ -163,17 +201,42 @@ it.each([
   { modules: ['parts', 'procurement', 'rfq'], demands: true, rfqs: true },
 ] as const)('starts only selected workers with $modules', async ({ modules, demands, rfqs }) => {
   jest.useFakeTimers({ now });
-  const { app, env, repository, enqueue, windows, backlog, relay, rfqStart, pendingCount } =
-    await boot(...modules);
+  const active = await boot(...modules);
+  const { app, env, repository, enqueue, windows, backlog, relay, rfqStart, pendingCount } = active;
   running = app;
-  await jest.advanceTimersByTimeAsync(env.PROCUREMENT_RFQ_CLOSE_SWEEP_INTERVAL_MS);
+  await jest.advanceTimersByTimeAsync(
+    Math.max(env.PROCUREMENT_WINDOW_SWEEP_INTERVAL_MS, env.PROCUREMENT_RFQ_CLOSE_SWEEP_INTERVAL_MS),
+  );
   expect(relay.start).toHaveBeenCalledTimes(1);
   expect(pendingCount).toHaveBeenCalledTimes(1);
   expect(rfqStart).toHaveBeenCalledTimes(Number(rfqs));
-  expect(windows.start).toHaveBeenCalledTimes(Number(demands));
+  expect(active.windowStart).toHaveBeenCalledTimes(Number(demands));
   expect(backlog).toHaveBeenCalledTimes(Number(demands));
   expect(repository.closeBacklog).toHaveBeenCalledTimes(Number(rfqs));
-  expect(enqueue).toHaveBeenCalledTimes(Number(rfqs));
+  expect(enqueue).toHaveBeenCalledTimes(Number(demands) + Number(rfqs));
+  if (demands) {
+    expect(windows.lockForSweep).toHaveBeenCalledWith({}, 'ORG-B', 'A2');
+    expect(active.writeTenants).toEqual(['ORG-B']);
+    expect(active.extendWindow).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({ id: 'A2', organizationId: 'ORG-B' }),
+      new Date('2026-12-01T00:30:00Z'),
+      3,
+      now,
+    );
+    expect(windows.release).toHaveBeenCalledWith({}, expect.objectContaining({ id: 'A2' }), 'F2');
+    expect(enqueue).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({
+        eventName: 'AGGREGATION_WINDOW_EXTENDED',
+        organizationId: 'ORG-B',
+        aggregateId: 'A2',
+        payload: expect.objectContaining({ windows: 3, closesAt: '2026-12-01T00:30:00.000Z' }),
+      }),
+    );
+  } else {
+    expect(windows.claimDue).not.toHaveBeenCalled();
+  }
   if (!rfqs) {
     expect(repository.claimDue).not.toHaveBeenCalled();
     return;
@@ -197,12 +260,13 @@ it.each([
   expect(repository.release).toHaveBeenCalledWith({}, expect.objectContaining({ id: 'R1' }), 'F1');
 });
 
-it('recovers overdue RFQs on reactivation and samples each backlog independently', async () => {
+it('recovers overdue windows and RFQs on restart and samples each backlog independently', async () => {
   jest.useFakeTimers({ now });
   const disabled = await boot('inventory');
   running = disabled.app;
   await jest.advanceTimersByTimeAsync(upkeepIntervalMs);
   expect(disabled.repository.claimDue).not.toHaveBeenCalled();
+  expect(disabled.windows.claimDue).not.toHaveBeenCalled();
   expect(disabled.repository.closeBacklog).not.toHaveBeenCalled();
   expect(disabled.backlog).not.toHaveBeenCalled();
   expect(disabled.pendingCount).toHaveBeenCalledTimes(2);
@@ -220,7 +284,7 @@ it('recovers overdue RFQs on reactivation and samples each backlog independently
   backlog.mockRejectedValueOnce(new Error('windows unavailable'));
   repository.closeBacklog.mockResolvedValueOnce({ due: 3, oldestDueAgeSeconds: 10 });
   await jest.advanceTimersByTimeAsync(upkeepIntervalMs);
-  expect(active.enqueue).toHaveBeenCalledTimes(1);
+  expect(active.enqueue).toHaveBeenCalledTimes(2);
   expect(rfqsDue).toHaveBeenLastCalledWith({ service: SERVICE_NAME }, 3);
 
   repository.closeBacklog.mockRejectedValueOnce(new Error('RFQs unavailable'));
@@ -230,9 +294,11 @@ it('recovers overdue RFQs on reactivation and samples each backlog independently
   expect(rfqsDue).toHaveBeenLastCalledWith({ service: SERVICE_NAME }, 0);
   expect(active.purgeExpired).toHaveBeenCalledTimes(4);
   expect(active.rfqStart).toHaveBeenCalledTimes(1);
-  expect(active.windows.start).toHaveBeenCalledTimes(1);
+  expect(active.windowStart).toHaveBeenCalledTimes(1);
   expect(active.relay.start).toHaveBeenCalledTimes(1);
-  expect(active.enqueue).toHaveBeenCalledTimes(1);
+  expect(active.extendWindow).toHaveBeenCalledTimes(1);
+  expect(repository.moveRfq).toHaveBeenCalledTimes(1);
+  expect(active.enqueue).toHaveBeenCalledTimes(2);
   expect(disabled.pendingCount).toHaveBeenCalledTimes(2);
 });
 
@@ -248,6 +314,8 @@ it.each([
   async ({ modules, demandStatus, rfqStatus }) => {
     const { app } = await boot(...modules);
     running = app;
+    // The guard must keep the selection used at boot, even if the environment changes.
+    process.env.RASTA_PROVINCE_PROFILE = '{}';
     const api = request(app.getHttpServer());
     const bearer = 'Bearer synthetic';
     await api.get('/v1/rfqs').expect(401);
