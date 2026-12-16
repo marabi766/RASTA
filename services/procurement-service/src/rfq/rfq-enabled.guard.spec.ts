@@ -117,6 +117,22 @@ function buyerRow(view: RfqView) {
   };
 }
 
+async function criteriaOf(
+  rows: readonly Pick<RfqView, 'id' | 'organizationId' | 'criteria'>[],
+): ReturnType<RfqRepository['criteriaOf']> {
+  return new Map(
+    rows.map(({ id, organizationId, criteria }) => [
+      id,
+      criteria.map((criterion, index) => ({
+        ...criterion,
+        organizationId,
+        rfqId: id,
+        position: index + 1,
+      })),
+    ]),
+  );
+}
+
 function quotationReplay(path: string, body: object, keys: EnvKekProvider) {
   const withdrawn = path.endsWith('/withdraw');
   const revision = !withdrawn && 'expectedRevision' in body ? 2 : 1;
@@ -249,7 +265,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
   const repository = {
     listRfqs: jest.fn().mockResolvedValue([]),
     listInvited: jest.fn().mockResolvedValue([]),
-    criteriaOf: jest.fn().mockResolvedValue(new Map()),
+    criteriaOf: jest.fn(criteriaOf),
     invitationsOf: jest.fn().mockResolvedValue(new Map()),
     // Deliberately return the buyer's row even to a different tenant.
     findRfq: jest.fn().mockResolvedValue(buyerRow(cancelled)),
@@ -1044,7 +1060,16 @@ it('checks one live reader membership per buyer page and only the RFQs shown', a
   try {
     buyerRoles.splice(0, buyerRoles.length, 'PROCUREMENT_USER');
     const current = buyerRow({ ...cancelled, cancelReason: 'private reason' });
-    const second = { ...current, id: 'RFQ_01H00000000000000000000001' };
+    const criteria: RfqView['criteria'] = [
+      { ...issued.criteria[0], weightBp: 6000 },
+      { code: 'DELIVERY', label: 'تحویل', weightBp: 4000, scoringMethod: 'PASS_FAIL', maxScore: 1 },
+    ];
+    const second = {
+      ...current,
+      id: 'RFQ_01H00000000000000000000001',
+      criteria,
+      criteriaDigest: criteriaDigest(criteria),
+    };
     const extra = { ...current, id: 'RFQ_01H00000000000000000000002' };
     repository.listRfqs.mockResolvedValue([current, second, extra]);
     repository.findRfq.mockResolvedValue(current);
@@ -1055,6 +1080,9 @@ it('checks one live reader membership per buyer page and only the RFQs shown', a
     const page = await client.get('/v1/rfqs?side=BUYER&limit=2').expect(200);
     expect(page.body.items).toHaveLength(2);
     expect(page.body.nextCursor).toBe(second.id);
+    expect(repository.criteriaOf).toHaveBeenCalledWith([current, second], false);
+    expect(page.body.items[0].criteria).toStrictEqual(current.criteria);
+    expect(page.body.items[1].criteria).toStrictEqual(second.criteria);
     expect(repository.bidderIds).toHaveBeenLastCalledWith({
       organizationId: buyer,
       ids: [rfqId, second.id],
@@ -1177,9 +1205,12 @@ it('keeps invited supplier views redacted and independent of buyer membership ch
     memberships.mockRejectedValue(new Error('private upstream details'));
     const client = api(app, supplier);
     const page = await client.get('/v1/rfqs?side=SUPPLIER').expect(200);
+    expect(repository.criteriaOf).toHaveBeenCalledWith([current], true);
     const response = await client.get(detail).expect(200);
     for (const view of [page.body.items[0], response.body]) {
       expect(view.id).toBe(rfqId);
+      expect(view.criteria).toStrictEqual(issued.criteria);
+      expect(view.criteriaDigest).toBe(issued.criteriaDigest);
       expect(view).not.toHaveProperty('cancelReason');
       expect(view).not.toHaveProperty('invitedSupplierOrganizationIds');
     }
