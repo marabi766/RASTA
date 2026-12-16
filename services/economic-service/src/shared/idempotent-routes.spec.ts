@@ -172,7 +172,7 @@ function keyStore(now: Date) {
     ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
     RASTA_PROVINCE_PROFILE: JSON.stringify({
       provinceId: 'sample',
-      modules: ['parts', 'procurement'],
+      modules: ['parts', 'procurement', 'rfq'],
     }),
   } as never;
   return { record, idempotencyKey, prisma, env, purge, tx };
@@ -747,7 +747,12 @@ describe('transaction creation retries', () => {
       legs: [{ role: 'PAYER' }],
     });
     const receipt = { ...record };
-    for (const modules of [['rewards'], ['parts']]) {
+    for (const modules of [
+      ['rewards'],
+      ['parts'],
+      ['parts', 'procurement'],
+      ['rewards', 'procurement'],
+    ]) {
       Object.assign(env, {
         RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules }),
       });
@@ -756,7 +761,10 @@ describe('transaction creation retries', () => {
       expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
     }
     Object.assign(env, {
-      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['procurement'] }),
+      RASTA_PROVINCE_PROFILE: JSON.stringify({
+        provinceId: 'sample',
+        modules: ['procurement', 'rfq'],
+      }),
     });
     await expect(issue(dto, { ...admin, subject: 'another' })).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',

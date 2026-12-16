@@ -62,6 +62,7 @@ export function moduleSelected(
 export function visibleTransactionTypes(profile: ProvinceProfileInput): TransactionType[] {
   const types: TransactionType[] = ['WALLET_TOP_UP'];
   if (moduleSelected(profile, 'parts')) types.push('MARKETPLACE_ORDER');
-  if (moduleSelected(profile, 'procurement')) types.push('PROCUREMENT_ORDER');
+  // Procurement alone enables demand aggregation. A valid RFQ selection includes procurement.
+  if (moduleSelected(profile, 'rfq')) types.push('PROCUREMENT_ORDER');
   return types;
 }

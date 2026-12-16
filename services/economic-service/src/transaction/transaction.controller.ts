@@ -173,8 +173,8 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Record an obligation, optionally holding the funds for it',
     description:
-      'Only selected parts and procurement orders are accepted. Marketplace orders require ' +
-      'marketplace-service and an ORDER source with its order reference. ' +
+      'PROCUREMENT_ORDER requires both procurement and rfq. Marketplace orders require ' +
+      'parts, marketplace-service and an ORDER source with its order reference. ' +
       'With `holdFunds=true` the money is moved into escrow in the same transaction, so there ' +
       'is no window in which the obligation exists and the funds are still spendable. ' +
       'Refused with 422 INSUFFICIENT_BALANCE if the wallet cannot cover it — and the whole ' +

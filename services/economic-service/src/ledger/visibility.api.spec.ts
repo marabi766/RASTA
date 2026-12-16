@@ -253,6 +253,32 @@ describe('ledger HTTP visibility', () => {
     });
     expect(read).toHaveBeenCalledTimes(1);
   });
+  it.each(['parts', 'rewards'])(
+    'redacts grouped links with %s and procurement alone',
+    async (name) => {
+      env.RASTA_PROVINCE_PROFILE = profile([name, 'procurement']);
+      const journal = await request(app.getHttpServer())
+        .get(path + '/journals/' + procurement.id)
+        .expect(200);
+      expect(journal.body).toMatchObject({
+        transactionId: null,
+        description: procurement.journalType,
+        entries: procurement.entries.map((e) => ({ ...e, amountMinor: '9007199254740993' })),
+      });
+      const page = await request(app.getHttpServer()).get(statement).expect(200);
+      expect(page.text).not.toMatch(/TX_GROUP|TX_OTHER|group purchase/);
+      for (const j of [procurement, settlement]) {
+        expect(page.body.items).toContainEqual(
+          expect.objectContaining({
+            journalId: j.id,
+            transactionId: null,
+            description: j.journalType,
+            amountMinor: '9007199254740993',
+          }),
+        );
+      }
+    },
+  );
   it('preserves selected procurement details', async () => {
     const response = await request(app.getHttpServer())
       .get(path + '/journals/' + procurement.id)

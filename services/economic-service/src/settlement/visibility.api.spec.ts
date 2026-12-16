@@ -105,12 +105,27 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
     });
   });
 
-  it.each([false, true])(
-    'filters before take and cursor resolution (incoming=%s)',
-    async (incoming) => {
+  it.each(
+    [
+      { modules: ['procurement', 'rfq'], filter: procurementScope },
+      { modules: ['parts', 'procurement'], filter: scopeFor('MARKETPLACE_ORDER') },
+      { modules: ['rewards', 'procurement'], filter: scopeFor() },
+    ].flatMap((selection) => [false, true].map((incoming) => ({ ...selection, incoming }))),
+  )(
+    'filters detail, take and cursors under $modules (incoming=$incoming)',
+    async ({ modules, filter, incoming }) => {
+      env.RASTA_PROVINCE_PROFILE = profile(modules);
       organizationId = incoming ? 'payee' : 'payer';
+      await request(app.getHttpServer()).get(`${path}/${row.id}`).expect(404);
+      expect(settlement.findFirst).toHaveBeenCalledWith({
+        where: {
+          id: row.id,
+          OR: [{ organizationId }, { payeeOrganizationId: organizationId }],
+          ...filter,
+        },
+      });
       const party = incoming ? { payeeOrganizationId: organizationId } : { organizationId };
-      const scope = { ...party, ...procurementScope };
+      const scope = { ...party, ...filter };
       const list = `${path}?incoming=${incoming}&limit=1`;
       await request(app.getHttpServer()).get(list).expect(200, { items: [] });
       expect(settlement.findMany).toHaveBeenCalledWith(

@@ -120,6 +120,45 @@ describe.each([
 );
 
 it.each([
+  { name: 'parts', visible: ['WALLET_TOP_UP', order] },
+  { name: 'rewards', visible: ['WALLET_TOP_UP'] },
+])(
+  'excludes grouped detail, filters and cursors with $name and procurement alone',
+  async ({ name, visible }) => {
+    const { service, proof, findUnique, findFirst, findMany } = fixture({
+      provinceId: 'sample',
+      modules: [name, 'procurement'],
+    });
+    const transactionType = 'PROCUREMENT_ORDER';
+    const grouped = { ...retained, id: 'TX_GROUP', transactionType };
+    findUnique.mockResolvedValue(grouped);
+    const scope = { organizationId: payer, transactionType: { in: visible } };
+    await runWithContext(admin(payer), async () => {
+      await expect(service.get(grouped.id)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(service.list({ cursor: grouped.id, limit: 1 })).rejects.toEqual(invalidCursor());
+      expect(findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { AND: [scope, { id: grouped.id }] },
+        }),
+      );
+      expect(findMany).not.toHaveBeenCalled();
+      await expect(service.list({ transactionType, limit: 1 })).resolves.toEqual({
+        items: [],
+        nextCursor: null,
+        hasMore: false,
+      });
+      expect(findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { AND: [scope, { transactionType }] },
+          take: 2,
+        }),
+      );
+    });
+    expect(proof).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
   [parts, 'PROCUREMENT_ORDER'],
   [rewards, 'PROCUREMENT_ORDER'],
   [parts, 'MAINTENANCE_SERVICE'],

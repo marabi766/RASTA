@@ -11,7 +11,7 @@ import { TransactionController } from './transaction.controller';
 import { TransactionService } from './transaction.service';
 
 const parts = { provinceId: 'sample', modules: ['parts'] };
-const procurement = { provinceId: 'sample', modules: ['procurement'] };
+const rfq = { provinceId: 'sample', modules: ['procurement', 'rfq'] };
 const allOrders = { provinceId: 'sample', modules: ['parts', 'procurement', 'rfq'] };
 const rewards = { provinceId: 'sample', modules: ['rewards'] };
 const disabled = { code: 'FORBIDDEN', message: 'Parts orders are disabled for this deployment' };
@@ -330,7 +330,7 @@ it.each([parts, rewards])('conceals other tenants’ orders under %s', async (pr
 
 it.each<[ProvinceProfileInput, string]>([
   [parts, order],
-  [procurement, 'PROCUREMENT_ORDER'],
+  [rfq, 'PROCUREMENT_ORDER'],
   [JSON.stringify(allOrders), 'PROCUREMENT_ORDER'],
 ])('allows eligible refund access under %s for %s', async (profile, transactionType) => {
   const { service, wallets, settle } = fixture(profile, transactionType);
@@ -380,6 +380,9 @@ function commandFixture(
 it.each<[ProvinceProfileInput, string]>([
   [parts, 'PROCUREMENT_ORDER'],
   [rewards, 'PROCUREMENT_ORDER'],
+  [{ provinceId: 'sample', modules: ['procurement'] }, 'PROCUREMENT_ORDER'],
+  [{ provinceId: 'sample', modules: ['parts', 'procurement'] }, 'PROCUREMENT_ORDER'],
+  [{ provinceId: 'sample', modules: ['rewards', 'procurement'] }, 'PROCUREMENT_ORDER'],
   [undefined, 'PROCUREMENT_ORDER'],
   ['{', 'PROCUREMENT_ORDER'],
   [{ provinceId: 'sample', modules: ['rfq'] }, 'PROCUREMENT_ORDER'],
@@ -1411,7 +1414,7 @@ describe.each(commands)('%s authorization before key access', (command) => {
 
   it.each(['fresh', 'retained'] as const)('rechecks authority after a %s claim', async (state) => {
     const { issue, hierarchy, repository, claim, release, expectNoEffects } = commandFixture(
-      procurement,
+      rfq,
       state,
       'PROCUREMENT_ORDER',
     );

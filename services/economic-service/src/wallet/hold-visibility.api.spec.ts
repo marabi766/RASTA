@@ -146,6 +146,19 @@ describe('wallet hold HTTP visibility', () => {
     },
   );
 
+  it.each(['parts', 'rewards'])(
+    'hides grouped holds with %s and procurement alone',
+    async (name) => {
+      env.RASTA_PROVINCE_PROFILE = profile([name, 'procurement']);
+      const result = await request(app.getHttpServer())
+        .get(path + '/holds?status=ACTIVE')
+        .expect(200);
+      expect(result.text).not.toMatch(/HLD_SHARED|TX_GROUP|9007199254740993/);
+      expect(result.body.items).toHaveLength(name === 'parts' ? 2 : 1);
+      expect(result.text).toContain('HLD_REFUND');
+    },
+  );
+
   it('filters before the limit and keeps the full wallet balances', async () => {
     env.RASTA_PROVINCE_PROFILE = profile(['procurement', 'rfq']);
     db.exec(`

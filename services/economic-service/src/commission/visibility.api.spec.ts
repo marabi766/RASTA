@@ -125,7 +125,7 @@ describe('commission HTTP visibility', () => {
   beforeEach(() => {
     commission.findFirst.mockClear();
     commission.findMany.mockClear();
-    env.RASTA_PROVINCE_PROFILE = profile(['procurement']);
+    env.RASTA_PROVINCE_PROFILE = profile(['procurement', 'rfq']);
     roles = ['ORGANIZATION_ADMIN'];
   });
 
@@ -141,6 +141,18 @@ describe('commission HTTP visibility', () => {
           take: 1,
         }),
       );
+    },
+  );
+
+  it.each(['parts', 'rewards'])(
+    'rejects grouped cursors with %s and procurement alone',
+    async (name) => {
+      env.RASTA_PROVINCE_PROFILE = profile([name, 'procurement']);
+      await request(app.getHttpServer()).get(path).query({ cursor: shared.id }).expect(400);
+      expect(commission.findMany).not.toHaveBeenCalled();
+      const list = await request(app.getHttpServer()).get(path).expect(200);
+      expect(list.text).not.toContain(shared.transactionId);
+      expect(list.body.items).toHaveLength(name === 'parts' ? 2 : 0);
     },
   );
 
