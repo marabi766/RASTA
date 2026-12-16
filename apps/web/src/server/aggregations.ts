@@ -3,7 +3,7 @@ import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { aggregationSchema } from './demands';
-import { hasConsistentRfqLink } from './rfq-links';
+import { discoveryCursorSchema, hasConsistentRfqLink } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
@@ -16,7 +16,7 @@ const item = aggregationSchema
     version: true,
   })
   .refine(hasConsistentRfqLink);
-const page = z.object({ items: z.array(item), nextCursor: z.string().min(1).nullable() });
+const page = z.object({ items: z.array(item), nextCursor: discoveryCursorSchema.nullable() });
 export type AggregationDiscoveryPage = z.infer<typeof page>;
 
 export async function fetchAggregations(
@@ -34,7 +34,11 @@ export async function fetchAggregations(
       credential: tenantCredential(session),
     });
     const parsed = page.safeParse(response.data);
-    if (!parsed.success || parsed.data.items.some((row) => row.organizationId !== organizationId))
+    if (
+      !parsed.success ||
+      parsed.data.nextCursor === cursor ||
+      parsed.data.items.some((row) => row.organizationId !== organizationId)
+    )
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     return { kind: 'OK', data: parsed.data };
   } catch (error) {

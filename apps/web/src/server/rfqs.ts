@@ -5,7 +5,7 @@ import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
-import { aggregationIdSchema, rfqIdSchema } from './rfq-links';
+import { aggregationIdSchema, discoveryCursorSchema, rfqIdSchema } from './rfq-links';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
@@ -72,7 +72,7 @@ const detail = summary
   .transform(project);
 export type RfqDetail = z.infer<typeof detail>;
 
-const page = z.object({ items: z.array(item), nextCursor: z.string().min(1).nullable() });
+const page = z.object({ items: z.array(item), nextCursor: discoveryCursorSchema.nullable() });
 export type RfqDiscoveryPage = z.infer<typeof page>;
 export type RfqDiscovery = z.infer<typeof item>;
 
@@ -122,7 +122,7 @@ export function fetchRfqs(
     session,
     `/v1/rfqs?${query}`,
     page,
-    (data, org) => data.items.every((row) => matches(row, org, side)),
+    (data, org) => data.nextCursor !== cursor && data.items.every((row) => matches(row, org, side)),
     'MALFORMED',
   );
 }

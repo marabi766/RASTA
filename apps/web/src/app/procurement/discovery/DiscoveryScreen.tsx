@@ -73,7 +73,7 @@ export function DiscoveryScreen({
         />
       ) : result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED' ? (
         <ErrorState
-          description="فهرست خوانده نشد. دوباره تلاش کنید."
+          description="فهرست خوانده نشد. صفحه را دوباره بارگذاری کنید."
           correlationId={result.correlationId}
         />
       ) : (
@@ -162,15 +162,15 @@ export function DiscoveryScreen({
               </ButtonLink>
             </div>
           ) : null}
-          {cursor ? (
-            <div className="mt-4">
-              <ButtonLink tone="quiet" href={discoveryHref(context, view)}>
-                از ابتدای فهرست
-              </ButtonLink>
-            </div>
-          ) : null}
         </Section>
       )}
+      {cursor && result.kind !== 'FORBIDDEN' && result.kind !== 'NOT_FOUND' ? (
+        <div>
+          <ButtonLink tone="quiet" href={discoveryHref(context, view)}>
+            از ابتدای فهرست
+          </ButtonLink>
+        </div>
+      ) : null}
     </div>
   );
 }

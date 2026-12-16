@@ -1,5 +1,10 @@
-import { ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
+import { cursorPaginationSchema, ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
+
+// A next link must round-trip through discovery and login without resetting the list.
+export const discoveryCursorSchema = cursorPaginationSchema.shape.cursor
+  .unwrap()
+  .refine((value) => value.trim().length > 0);
 
 // Validate the resource type before building gateway, return or discovery URLs.
 // encodeURIComponent alone preserves "." and ".." as path segments.

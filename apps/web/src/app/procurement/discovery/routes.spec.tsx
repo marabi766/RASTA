@@ -151,6 +151,24 @@ it.each(['__proto__', 'constructor', 'toString', 'UNKNOWN'])(
   },
 );
 
+it.each([
+  ['aggregations', '   '],
+  ['buyer', 'x'.repeat(513)],
+  ['aggregations', 'current'],
+  ['supplier', 'current'],
+])('rejects unusable pagination in %s and offers a scoped restart', async (view, nextCursor) => {
+  const memberSession = view === 'supplier' ? supplier : buyer;
+  const ctx = pageContext(memberSession);
+  session.mockResolvedValueOnce(memberSession);
+  answer({ items: [], nextCursor });
+  const html = await list({ view, ctx, cursor: 'current' });
+  expect(html).toContain('فهرست خوانده نشد');
+  expect(html).toContain('از ابتدای فهرست');
+  expect(html).toContain(`view=${view}&amp;ctx=${ctx}`);
+  expect(html).not.toMatch(/cursor=|صفحه بعد|موردی در این صفحه نیست/);
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
 it('lands a supplier without a demand grant on invitations with no inherited cursor', async () => {
   session.mockResolvedValueOnce(supplier);
   answer({ items: [rfq], nextCursor: null });

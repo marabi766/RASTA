@@ -1,10 +1,9 @@
 import { redirect } from 'next/navigation';
-import { cursorPaginationSchema } from '@rasta/contracts';
 import { contextHref } from '@/lib/page-context';
 import { canUseDemands } from './demand-commands';
 import { webServerEnv } from './env';
 import type { PageParams } from './page-context';
-import { rfqIdSchema } from './rfq-links';
+import { discoveryCursorSchema, rfqIdSchema } from './rfq-links';
 import type { RfqSide } from './rfqs';
 import type { WebSession } from './session';
 import { sessionRoles } from './session-organization';
@@ -27,8 +26,7 @@ export function rfqSide(value: unknown): RfqSide | undefined {
 }
 
 export function discoveryCursor(value: unknown): string | undefined {
-  const parsed = cursorPaginationSchema.shape.cursor.safeParse(value);
-  return parsed.success && parsed.data?.trim() ? parsed.data : undefined;
+  return discoveryCursorSchema.safeParse(value).data;
 }
 
 // Anonymous requests have no session to validate the tag against. Carry only the
