@@ -1,6 +1,6 @@
 import { redirect } from 'next/navigation';
 
-import { Alert, AppShell, PageHeader, TopBar } from '@/ui';
+import { Alert, AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { PENDING_UNCHECKED_MESSAGE, isDemandStatus } from '@/lib/demand-commands';
 import { currentSession } from '@/server/current-session';
 import { canUseDemands } from '@/server/demand-commands';
@@ -8,10 +8,7 @@ import { DEMAND_SUBMIT_UNRESOLVED, mintDemandSubmission } from '@/server/demand-
 import { fetchDemands, type DemandListQuery } from '@/server/demands';
 import { webServerEnv } from '@/server/env';
 import { pageContext, pageParams } from '@/server/page-context';
-import {
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 import { readReleaseFeedback } from '@/server/release-feedback';
 import { readUnresolved, releaseToken } from '@/server/unresolved-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
@@ -68,7 +65,10 @@ export default async function DemandsPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/procurement/demands" />}
     >
@@ -76,6 +76,11 @@ export default async function DemandsPage({
         title="نیازهای تدارکات"
         description="نیازهایی که این سازمان ثبت کرده و پنجره تجمیعی که هر کدام به آن پیوسته است."
       />
+      <div className="mt-4">
+        <ButtonLink href="/procurement/discovery" tone="secondary">
+          خریدهای تجمیعی و استعلام‌ها
+        </ButtonLink>
+      </div>
       <div className="mt-4">
         <DemandsScreen
           result={result}
