@@ -51,7 +51,8 @@ describe('idempotency and outbox (real database)', () => {
     asActor({ organizationId: org.buyer, roles: ['PROCUREMENT_USER'], userId: 'USR-BUYER' }, fn);
 
   /** The route's replay guard (#253): the caller must still see the order it names. */
-  const stillVisible = (stored: OrderView) => wiring.orders.assertReplayVisible(stored.id, 'place');
+  const placementReplay = (key: string) => (stored: unknown) =>
+    wiring.orders.replayPlacement(key, stored);
 
   // -------------------------------------------------------------------------
 
@@ -68,7 +69,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
       const replay = await asBuyer(() =>
@@ -78,7 +79,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
@@ -114,7 +115,7 @@ describe('idempotency and outbox (real database)', () => {
               idempotencyKey,
               record,
             ),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
@@ -131,7 +132,7 @@ describe('idempotency and outbox (real database)', () => {
                 idempotencyKey,
                 record,
               ),
-            stillVisible,
+            placementReplay(idempotencyKey),
           ),
         ),
       ).rejects.toThrow(expect.objectContaining({ code: 'IDEMPOTENCY_KEY_REUSED' }));
@@ -154,7 +155,7 @@ describe('idempotency and outbox (real database)', () => {
               shared,
               record,
             ),
-          stillVisible,
+          placementReplay(shared),
         ),
       );
 
@@ -174,7 +175,7 @@ describe('idempotency and outbox (real database)', () => {
                 shared,
                 record,
               ),
-            stillVisible,
+            placementReplay(shared),
           ),
       );
 
@@ -200,7 +201,7 @@ describe('idempotency and outbox (real database)', () => {
             body,
             201,
             (record) => wiring.orders.place(body, idempotencyKey, record),
-            stillVisible,
+            placementReplay(idempotencyKey),
           ),
         ),
       ).rejects.toThrow();
@@ -219,7 +220,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
       expect(order.totalAmountMinor).toBe('1250000');
@@ -271,7 +272,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
@@ -299,7 +300,7 @@ describe('idempotency and outbox (real database)', () => {
             placed += 1;
             return wiring.orders.place(body, idempotencyKey, record);
           },
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
@@ -333,7 +334,7 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
@@ -343,11 +344,7 @@ describe('idempotency and outbox (real database)', () => {
       expect(replay).toMatchObject({ kind: 'REPLAY', status: 201 });
     });
 
-    it('replays a recorded response that carried no status as a 200', async () => {
-      // A row written before the status column was populated, or by a path
-      // that recorded no status. Replaying `undefined` would hand the client a
-      // response with no status line at all; 200 is the honest default for a
-      // call that is known to have succeeded.
+    it('refuses a response with missing status', async () => {
       const { offerId } = await publishOffer(wiring, org.supplier);
       const idempotencyKey = key('nostatus');
       const body = { lines: [{ offerId, offerVersion: 1, quantity: 1 }] };
@@ -359,21 +356,20 @@ describe('idempotency and outbox (real database)', () => {
           body,
           201,
           (record) => wiring.orders.place(body, idempotencyKey, record),
-          stillVisible,
+          placementReplay(idempotencyKey),
         ),
       );
 
       await runUnscoped('the suite clears the recorded status', () =>
         prisma.client.idempotencyKey.updateMany({
-          where: { key: idempotencyKey },
+          where: { organizationId: org.buyer, key: idempotencyKey },
           data: { responseStatus: null },
         }),
       );
 
-      const replay = await asBuyer(() =>
-        wiring.idempotency.claim('POST /v1/orders', idempotencyKey, body),
-      );
-      expect(replay).toMatchObject({ kind: 'REPLAY', status: 200 });
+      await expect(
+        asBuyer(() => wiring.idempotency.claim('POST /v1/orders', idempotencyKey, body)),
+      ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     });
   });
 

@@ -2,8 +2,8 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { ulid } from 'ulid';
 import { runUnscoped } from '@rasta/nest-common';
-import { IdempotencyStore } from '../src/shared/idempotency';
-import type { OfferView } from '../src/offer/dto';
+import { IdempotencyStore, projectReplay } from '../src/shared/idempotency';
+import { type OfferView, sellerOfferSchema } from '../src/offer/dto';
 import type { MarketplaceEnv } from '../src/config/env';
 import { ENV } from '../src/tokens';
 import {
@@ -260,7 +260,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
         .expect(201);
       const orderId = placed.body.id as string;
 
-      const asParty = (organizationId: string, roles: string[]) => (fn: () => Promise<void>) =>
+      const asParty = (organizationId: string, roles: string[]) => (fn: () => Promise<string>) =>
         asActor({ organizationId, roles, userId: `USR-RPL-${organizationId}` }, fn);
 
       // The buyer may see it and is the buyer: every buyer command's guard passes.
@@ -424,7 +424,9 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
               await work();
               return wiring.catalogue.createOffer(dto, record);
             },
-            (stored) => wiring.catalogue.assertOfferReplayVisible(stored.id),
+            projectReplay(sellerOfferSchema, (stored) =>
+              wiring.catalogue.assertOfferReplayVisible(stored.id),
+            ),
           ),
         );
 

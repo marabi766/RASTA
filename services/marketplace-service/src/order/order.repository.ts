@@ -23,6 +23,13 @@ export const ORDER_VIEW_INCLUDE = {
   },
 } as const satisfies Prisma.OrderInclude;
 
+const REPLAY_INCLUDE = {
+  ...ORDER_VIEW_INCLUDE,
+  review: { select: { id: true, rating: true, submittedBy: true } },
+} as const satisfies Prisma.OrderInclude;
+
+export type ReplayOrderRow = Prisma.OrderGetPayload<{ include: typeof REPLAY_INCLUDE }>;
+
 /**
  * Data access for orders and offers.
  *
@@ -123,6 +130,26 @@ export class OrderRepository {
   /** Read just the parties before key access and again before replay. */
   findOrderParties(id: string): Promise<OrderParties | null> {
     return readOrderParties(this.prisma.client, id);
+  }
+
+  /** Bind the second read to the buyer authorized before the key was claimed. */
+  async findForReplay(id: string, organizationId: string): Promise<ReplayOrderRow | null> {
+    return runUnscoped('the authorized supplier or resolver reads the named buyer order', () =>
+      this.prisma.client.order.findUnique({
+        where: { id, organizationId },
+        include: REPLAY_INCLUDE,
+      }),
+    );
+  }
+
+  /** Resolve the durable buyer/key binding independently of the cached receipt. */
+  findPlacement(
+    idempotencyKey: string,
+  ): Promise<Prisma.OrderGetPayload<{ include: typeof ORDER_VIEW_INCLUDE }> | null> {
+    return this.prisma.client.order.findFirst({
+      where: { organizationId: getOrganizationId(), idempotencyKey },
+      include: ORDER_VIEW_INCLUDE,
+    });
   }
 
   /**

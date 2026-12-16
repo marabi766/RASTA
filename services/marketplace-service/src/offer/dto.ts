@@ -153,6 +153,17 @@ export const ownOffersPageSchema = z.object({
 });
 export type OwnOffersPage = z.infer<typeof ownOffersPageSchema>;
 
+export const productReceiptSchema = z.object({
+  id: z.string().min(1),
+  sku: z.string(),
+  name: z.string(),
+  description: z.string().nullable(),
+  category: z.string(),
+  kind: z.string(),
+  unit: z.string(),
+  status: z.string(),
+});
+
 export interface ProductView {
   id: string;
   sku: string;

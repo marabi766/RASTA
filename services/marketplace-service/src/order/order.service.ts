@@ -37,9 +37,13 @@ import {
   remindersRecordedTotal,
 } from '../observability/metrics';
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
-import type { RecordResponse } from '../shared/idempotency';
+import { z } from 'zod';
+import { projectOrder, type ReceiptStage } from './order-replay';
+import { cancelOrderSchema, raiseDisputeSchema, resolveDisputeSchema } from './dto';
+import { invalidReplay, type RecordResponse } from '../shared/idempotency';
 import {
   OrderRepository,
+  type ReplayOrderRow,
   type HeldOrderRow,
   type LockedOrderRow,
   ORDER_VIEW_INCLUDE,
@@ -70,12 +74,10 @@ const ORDER_KEY_INDEX = 'uq_order_org_idempotency_key';
 /**
  * Who may issue each party command on an order — the object check every
  * command runs after visibility, written once so the command and its replay
- * guard ({@link OrderService.assertReplayVisible}) cannot disagree. `place`
- * has none beyond visibility: the order it names was placed by the caller's
- * own organization.
+ * guard ({@link OrderService.assertReplayVisible}) cannot disagree. Placement always requires the original buyer.
  */
 const COMMAND_AUTHORISATION = {
-  place: () => undefined,
+  place: (order: OrderParties) => assertBuyer(order, 'place an order'),
   confirm: (order: OrderParties) => assertSupplier(order, 'confirm this order'),
   fulfill: (order: OrderParties) => assertSupplier(order, 'record fulfilment for this order'),
   confirmReceipt: (order: OrderParties) => assertBuyer(order, 'confirm receipt'),
@@ -339,12 +341,157 @@ export class OrderService {
    * is checked: a replay answers what was done, not whether it could be done
    * again.
    */
-  async assertReplayVisible(orderId: string, command: OrderCommand): Promise<void> {
+  async assertReplayVisible(orderId: string, command: OrderCommand): Promise<string> {
     const row = await this.repository.findOrderParties(orderId);
     if (!row) throw RastaError.notFound('Order', orderId);
 
     assertOrderVisible(row);
     await COMMAND_AUTHORISATION[command](row, this.hierarchy);
+    return row.organizationId;
+  }
+
+  async replayPlacement(key: string, stored: unknown): Promise<OrderView> {
+    const row = await this.repository.findPlacement(key);
+    if (!row || row.organizationId !== getOrganizationId()) throw RastaError.notFound('Order');
+    COMMAND_AUTHORISATION.place(row);
+    const context = getContext();
+    if (
+      row.idempotencyKey !== key ||
+      row.placedBy !== (context.userId ?? context.callerService ?? SERVICE_NAME)
+    )
+      throw invalidReplay();
+    return projectOrder(stored, toView({ ...row, status: 'PENDING' }), { status: 'PENDING' });
+  }
+
+  private async replayOrder(
+    id: string,
+    command: OrderCommand,
+    buyer: string,
+  ): Promise<ReplayOrderRow> {
+    const row = await this.repository.findForReplay(id, buyer);
+    if (!row || row.id !== id || row.organizationId !== buyer)
+      throw RastaError.notFound('Order', id);
+    assertOrderVisible(row);
+    await COMMAND_AUTHORISATION[command](row, this.hierarchy);
+    return row;
+  }
+
+  async replayReview(
+    id: string,
+    dto: SubmitReviewDto,
+    stored: unknown,
+    buyer: string,
+  ): Promise<{ id: string; rating: number }> {
+    const row = await this.replayOrder(id, 'review', buyer);
+    const review = z
+      .object({ id: z.string().min(1), rating: z.number().int().min(1).max(5) })
+      .safeParse(stored);
+    if (
+      !review.success ||
+      review.data.id !== row.review?.id ||
+      review.data.rating !== dto.rating ||
+      row.review.rating !== dto.rating ||
+      row.review.submittedBy !== (getContext().userId ?? SERVICE_NAME)
+    )
+      throw invalidReplay();
+    return review.data;
+  }
+
+  async replayCommand(
+    id: string,
+    command: Exclude<OrderCommand, 'place' | 'review'>,
+    body: unknown,
+    stored: unknown,
+    buyer: string,
+  ): Promise<OrderView> {
+    const row = await this.replayOrder(id, command, buyer);
+    const stage = await this.receiptStage(row, command, body, stored);
+    return projectOrder(stored, toView({ ...row, status: stage.status }), stage);
+  }
+
+  private async receiptStage(
+    row: OrderRow,
+    command: Exclude<OrderCommand, 'place' | 'review'>,
+    body: unknown,
+    stored: unknown,
+  ): Promise<ReceiptStage> {
+    switch (command) {
+      case 'confirm':
+        return { status: 'CONFIRMED' };
+      case 'fulfill':
+        return { status: 'AWAITING_RECEIPT_CONFIRMATION', beforeReminders: true };
+      case 'confirmReceipt':
+        return { status: 'RECEIPT_CONFIRMED' };
+      case 'cancel': {
+        const dto = cancelOrderSchema.safeParse(body);
+        if (
+          !dto.success ||
+          row.cancellationReason !== dto.data.reason ||
+          (row.status !== 'CANCELLING' && row.status !== 'CANCELLED')
+        )
+          throw invalidReplay();
+        let origin = priorStage(row);
+        // A hold already in flight can be recorded after a PENDING cancellation.
+        if (
+          origin === 'FUNDS_HELD' &&
+          z.object({ economicTransactionId: z.null() }).safeParse(stored).success
+        )
+          origin = 'PENDING';
+        if (!COMMAND_FROM.CANCEL.includes(origin)) throw invalidReplay();
+        return { status: 'CANCELLING', origin, cancellationReason: dto.data.reason };
+      }
+      case 'raiseDispute': {
+        const dto = raiseDisputeSchema.safeParse(body);
+        const receipt = z.object({ openDisputeId: z.string().min(1) }).safeParse(stored);
+        if (!dto.success || !receipt.success) throw invalidReplay();
+        const dispute = await this.prisma.client.orderDispute.findFirst({
+          where: {
+            organizationId: row.organizationId,
+            orderId: row.id,
+            id: receipt.data.openDisputeId,
+            raisedBy: getContext().userId ?? SERVICE_NAME,
+            reason: dto.data.reason,
+          },
+          select: { id: true, raisedFromStatus: true },
+        });
+        if (!dispute?.raisedFromStatus || !DISPUTE_ORIGINS.includes(dispute.raisedFromStatus))
+          throw invalidReplay();
+        return { status: 'DISPUTED', origin: dispute.raisedFromStatus, disputeId: dispute.id };
+      }
+      case 'resolveDispute': {
+        const dto = resolveDisputeSchema.safeParse(body);
+        if (!dto.success) throw invalidReplay();
+        const { disputeId, outcome, resolution, responsibility } = dto.data;
+        const refund = outcome === 'REFUND';
+        const decision = await runUnscoped(
+          'the authorized resolver verifies a decision scoped to the buyer and order',
+          () =>
+            this.prisma.client.orderDispute.findFirst({
+              where: {
+                organizationId: row.organizationId,
+                orderId: row.id,
+                id: disputeId,
+                status: refund ? 'RESOLVED_REFUND' : 'RESOLVED_SETTLE',
+                resolvedBy: getContext().userId ?? SERVICE_NAME,
+                resolution,
+                responsibility,
+              },
+              select: { raisedFromStatus: true },
+            }),
+        );
+        if (!decision) throw invalidReplay();
+        const origin = decision.raisedFromStatus;
+        if (refund && row.cancellationReason !== resolution) throw invalidReplay();
+        if (refund)
+          return {
+            status: 'CANCELLING',
+            origin: origin ?? priorStage(row),
+            cancellationReason: resolution,
+          };
+        if (!origin || !DISPUTE_ORIGINS.includes(origin)) throw invalidReplay();
+        return { status: origin };
+      }
+    }
   }
 
   async list(query: ListOrdersQuery): Promise<{ items: OrderView[]; nextCursor: string | null }> {
@@ -1881,6 +2028,13 @@ type OrderRow = {
   /** The open dispute, at most one ({@link ORDER_VIEW_INCLUDE}); required for the same reason. */
   disputes: { id: string }[];
 };
+
+function priorStage(row: OrderRow): OrderStatus {
+  if (row.receiptConfirmedAt) return 'RECEIPT_CONFIRMED';
+  if (row.fulfilledAt) return 'AWAITING_RECEIPT_CONFIRMATION';
+  if (row.confirmedAt) return 'CONFIRMED';
+  return row.economicTransactionId ? 'FUNDS_HELD' : 'PENDING';
+}
 
 export function toView(row: OrderRow): OrderView {
   return {

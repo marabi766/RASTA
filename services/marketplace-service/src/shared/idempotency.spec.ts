@@ -25,7 +25,11 @@ const sameRequest = (body: unknown): string =>
   new IdempotencyStore(null as unknown as PrismaService, ENV).hash(body);
 
 /** A guard that lets every replay through. */
-const stillVisible = (): Promise<void> => Promise.resolve();
+const stillVisible = async (stored: unknown): Promise<{ id: string }> => {
+  if (!stored || typeof stored !== 'object' || !('id' in stored) || typeof stored.id !== 'string')
+    throw new Error('Invalid receipt');
+  return { id: stored.id };
+};
 
 /**
  * A claim-side statement runs in a short transaction of its own, its lock
@@ -322,6 +326,7 @@ describe('IdempotencyStore.claim — who may proceed', () => {
         findUnique: jest.fn().mockResolvedValue({
           requestHash: writtenByA,
           state,
+          responseStatus: 200,
           responseBody: { id: 'OFFER_OF_ANOTHER_ORG' },
           expiresAt: at(hour),
         }),
@@ -579,14 +584,14 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
     }
   });
 
-  function storeReplaying(responseBody: unknown) {
+  function storeReplaying(responseBody: unknown, responseStatus = 201) {
     const idempotencyKey = {
       create: jest.fn().mockRejectedValue(uniqueViolation),
       findUnique: jest.fn(() =>
         Promise.resolve({
           requestHash: sameRequest({}),
           state: 'COMPLETED',
-          responseStatus: 201,
+          responseStatus,
           responseBody,
           expiresAt: new Date(Date.now() + 60 * 60 * 1000),
         }),
@@ -598,21 +603,21 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
   }
 
   it('a replay runs nothing and stores nothing, once the guard has seen the stored response', async () => {
-    const { store, idempotencyKey } = storeReplaying({ id: 'ORD_STORED' });
+    const { store, idempotencyKey } = storeReplaying({ id: 'ORD_STORED', private: 'SENTINEL' });
     const work = jest.fn();
     const guard = jest.fn(stillVisible);
 
     await expect(
       asTenant(() => store.execute('POST /v1/orders', 'K', {}, 201, work, guard)),
     ).resolves.toEqual({ result: { id: 'ORD_STORED' }, executed: false });
-    expect(guard).toHaveBeenCalledWith({ id: 'ORD_STORED' });
+    expect(guard).toHaveBeenCalledWith({ id: 'ORD_STORED', private: 'SENTINEL' });
     expect(work).not.toHaveBeenCalled();
     expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
     expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
   });
 
   it('a replay the caller may no longer see answers the guard’s refusal, never the stored body (#253)', async () => {
-    const { store } = storeReplaying({ id: 'OFFER_STORED', unitPriceMinor: 'SENTINEL-price' });
+    const { store } = storeReplaying({ id: 'OFFER_STORED', unitPriceMinor: 'SENTINEL-price' }, 200);
     const refusal = RastaError.notFound('Offer', 'OFFER_STORED');
 
     const error = await asTenant(() =>

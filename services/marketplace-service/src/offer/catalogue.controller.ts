@@ -16,9 +16,16 @@ import { Roles, zodPipe } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
 import { assertPartsEnabled } from '../config/province-profile';
 import { ENV } from '../tokens';
-import { IdempotencyStore, requireIdempotencyKey, targeted } from '../shared/idempotency';
+import {
+  IdempotencyStore,
+  projectReplay,
+  requireIdempotencyKey,
+  targeted,
+} from '../shared/idempotency';
 import { CatalogueService } from './catalogue.service';
 import {
+  productReceiptSchema,
+  sellerOfferSchema,
   createOfferSchema,
   createProductSchema,
   listOwnOffersQuerySchema,
@@ -128,7 +135,9 @@ export class ProductController {
       dto,
       201,
       (record) => this.catalogue.createProduct(dto, record),
-      (stored) => this.catalogue.assertProductReplayVisible(stored.id),
+      projectReplay(productReceiptSchema, (stored) =>
+        this.catalogue.assertProductReplayVisible(stored.id),
+      ),
     );
   }
 }
@@ -188,7 +197,9 @@ export class OfferController {
       dto,
       201,
       (record) => this.catalogue.createOffer(dto, record),
-      (stored) => this.catalogue.assertOfferReplayVisible(stored.id),
+      projectReplay(sellerOfferSchema, (stored) =>
+        this.catalogue.assertOfferReplayVisible(stored.id, stored.supplierOrganizationId),
+      ),
     );
   }
 
@@ -224,7 +235,11 @@ export class OfferController {
       targeted(id, dto),
       200,
       (record) => this.catalogue.updateOffer(id, dto, record),
-      authorize,
+      projectReplay(
+        sellerOfferSchema,
+        (stored) => this.catalogue.assertOfferReplayVisible(id, stored.supplierOrganizationId),
+        id,
+      ),
     );
   }
 }

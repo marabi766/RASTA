@@ -9,7 +9,7 @@ import { MARKETPLACE_EVENTS } from '../events/events';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { returnRefusalsTotal, returnTransitionsTotal } from '../observability/metrics';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { RecordResponse } from '../shared/idempotency';
+import { invalidReplay, type RecordResponse } from '../shared/idempotency';
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
 import { ENV } from '../tokens';
 import type { CancelReturnDto, CreateReturnDto, ListReturnsQuery, ReturnRequestView } from './dto';
@@ -591,15 +591,43 @@ export class ReturnService {
    * Whether the caller may still do what a stored response says it did (#253): the request is
    * still visible to it, and — for a decision — it is still the party that command requires.
    */
-  async assertReplayVisible(id: string, command: Exclude<ReturnCommand, 'request'>): Promise<void> {
+  async assertReplayVisible(
+    id: string,
+    command: Exclude<ReturnCommand, 'request'>,
+    receipt?: ReturnRequestView,
+  ): Promise<void> {
     if (command === 'reconcile') this.assertDispatchEnabled();
     const row = await this.visibleParties(id);
     RETURN_AUTHORISATION[command](row);
+    if (receipt) this.checkReceipt(row, command, receipt);
   }
 
   /** A replay of the request itself: the caller must still see the request it created. */
-  async assertRequestReplayVisible(id: string): Promise<void> {
-    await this.visibleParties(id);
+  async assertRequestReplayVisible(id: string, receipt: ReturnRequestView): Promise<void> {
+    const row = await this.visibleParties(id);
+    RETURN_AUTHORISATION.request(row);
+    this.checkReceipt(row, 'request', receipt);
+  }
+
+  private checkReceipt(
+    row: ReturnParties,
+    command: ReturnCommand,
+    receipt: ReturnRequestView,
+  ): void {
+    const status = {
+      request: 'REQUESTED',
+      authorize: 'AUTHORIZED',
+      reject: 'REJECTED',
+      cancel: 'CANCELLED',
+      reconcile: 'AUTHORIZED',
+    }[command];
+    if (
+      receipt.status !== status ||
+      receipt.orderId !== row.orderId ||
+      receipt.buyerOrganizationId !== row.organizationId ||
+      receipt.supplierOrganizationId !== row.supplierOrganizationId
+    )
+      throw invalidReplay();
   }
 
   private async visibleParties(id: string): Promise<ReturnParties> {

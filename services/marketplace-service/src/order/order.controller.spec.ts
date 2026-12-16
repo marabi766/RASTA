@@ -15,7 +15,7 @@ import {
   type RecordResponse,
 } from '../shared/idempotency';
 import { OrderSupplierStanding } from './order-supplier-standing';
-import { OrderService } from './order.service';
+import { OrderService, toView } from './order.service';
 import type { EconomicClient, TransactionView } from '../economic/economic.client';
 import { createActivities } from '../temporal/activities';
 import type { OrderSagaClient } from '../temporal/saga.client';
@@ -155,6 +155,15 @@ function recordingOrders(tx: unknown) {
     cancel: answer('cancel'),
     submitReview: answer('submitReview'),
     // The replay guard (#253): lets every replay through unless a test says not.
+    async replayCommand(
+      id: string,
+      command: string,
+      _body: unknown,
+      stored: unknown,
+    ): Promise<unknown> {
+      await this.assertReplayVisible(id, command);
+      return stored;
+    },
     assertReplayVisible: jest.fn(async (_id: string, _command: string) => undefined),
   };
   return { orders, ran };
@@ -188,14 +197,19 @@ function setup() {
  * Runs `fn` as a caller acting for `organizationId`, as the guard would set it
  * — by default the organization's one user, or `userId` when a test needs two.
  */
-function as<T>(organizationId: string, fn: () => Promise<T>, userId?: string): Promise<T> {
+function as<T>(
+  organizationId: string,
+  fn: () => Promise<T>,
+  userId?: string,
+  roles = ['PROCUREMENT_USER'],
+): Promise<T> {
   const context = {
     requestId: `req-${organizationId}`,
     correlationId: `corr-${organizationId}`,
     organizationId,
     organizationIds: [organizationId],
     authType: 'USER',
-    roles: ['PROCUREMENT_USER'],
+    roles,
     userId: userId ?? `USR-${organizationId}`,
     startedAt: 0,
   } as unknown as RequestContext;
@@ -321,7 +335,8 @@ describe('OrderController — a replay never reaches an order it did not run on'
       const { controller, orders, signal } = setup();
       const refused = Object.assign(new Error('not a party to this order'), { code: 'NOT_FOUND' });
       // Every command refuses, as the party check does for a stranger.
-      for (const fn of Object.values(orders)) fn.mockRejectedValueOnce(refused);
+      for (const fn of Object.values(orders))
+        if (jest.isMockFunction(fn)) fn.mockRejectedValueOnce(refused);
 
       await expect(as(BUYER_ORG, () => call(controller, VICTIM_ORDER))).rejects.toBe(refused);
       expect(signal).not.toHaveBeenCalled();
@@ -416,13 +431,34 @@ describe('POST /orders — supplier standing at placement', () => {
       currency: 'IRR',
       createdAt: new Date(instant),
       disputes: [],
-      lines: [],
+      review: null,
+      idempotencyKey: KEY,
+      placedBy: `USR-${BUYER_ORG}`,
+      economicSettlementId: null,
+      cancellationReason: null,
+      failureReason: null,
+      reminderCount: 0,
+      lines: [
+        {
+          id: 'LINE_1',
+          offerId: 'OFR_1',
+          productId: 'PRD_1',
+          productName: 'واشر',
+          quantity: 2,
+          unitPriceMinor: 200n,
+          lineTotalMinor: 400n,
+          currency: 'IRR',
+          offerVersion: 1,
+        },
+      ],
     };
     const tx = {
       ...table.tx,
       order: { create: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
     };
+    const disputes = { findFirst: jest.fn() };
     const prisma = {
+      client: { orderDispute: disputes },
       transaction: (fn: (client: typeof tx) => Promise<unknown>) => fn(tx),
     } as unknown as PrismaService;
     const offer = {
@@ -444,10 +480,12 @@ describe('POST /orders — supplier standing at placement', () => {
       lockOffers: jest.fn().mockResolvedValue([offer]),
       consumeAvailability: jest.fn(),
       findForParty: jest.fn().mockResolvedValue(row),
+      findForReplay: jest.fn().mockResolvedValue(row),
+      findPlacement: jest.fn().mockResolvedValue(row),
       findOrderParties: jest.fn().mockResolvedValue(row),
     };
     const events = { enqueue: jest.fn() };
-    const saga = { start: jest.fn() };
+    const saga = { start: jest.fn(), signal: jest.fn() };
     const assertSimulated = jest.fn(async (_organizationId: string): Promise<void> => undefined);
     const orders = new OrderService(
       prisma,
@@ -473,6 +511,10 @@ describe('POST /orders — supplier standing at placement', () => {
     }
     return {
       place,
+      row,
+      disputes,
+      tx,
+      receipt: () => [...table.rows.values()].at(-1)!,
       controller,
       env,
       store,
@@ -684,6 +726,263 @@ describe('POST /orders — supplier standing at placement', () => {
     h.expectNoEffects();
   });
 
+  it.each([
+    { responseStatus: 500 },
+    { responseStatus: 200 },
+    { responseStatus: null },
+    { responseBody: null },
+    { responseBody: { id: VICTIM_ORDER, private: 'SENTINEL' } },
+  ])('refuses corrupt placement %p before startup', async (patch) => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    await h.place();
+    Object.assign(h.receipt(), patch);
+    const replay = h.place();
+    await expect(replay).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(await replay.catch((err: unknown) => JSON.stringify(err))).not.toContain('SENTINEL');
+    expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER]]);
+    expect(h.create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { id: VICTIM_ORDER },
+    { buyerOrganizationId: VICTIM_ORG },
+    { supplierOrganizationId: VICTIM_ORG },
+    { status: 'CONFIRMED' },
+    { totalAmountMinor: '401' },
+    { lines: [] },
+    { economicTransactionId: 'TX_FOREIGN' },
+  ])('checks each placement field %p', async (patch) => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    const first = await h.place();
+    h.receipt().responseBody = { ...first, ...patch };
+    await expect(h.place()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER]]);
+  });
+
+  it('projects only the original placement after the order advances', async () => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    const first = await h.place();
+    h.receipt().responseBody = {
+      ...first,
+      private: 'SENTINEL',
+      lines: first.lines.map((line) => ({ ...line, private: 'SENTINEL' })),
+    };
+    Object.assign(h.row, {
+      status: 'COMPLETED',
+      economicTransactionId: 'TX_1',
+      economicSettlementId: 'SET_1',
+      confirmedAt: new Date(),
+      completedAt: new Date(),
+    });
+    await expect(h.place()).resolves.toStrictEqual(first);
+    expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER], [OWN_ORDER]]);
+    expect(h.create).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { organizationId: VICTIM_ORG },
+    { placedBy: 'USR_OTHER' },
+    { idempotencyKey: 'another-key' },
+  ])('checks the original placement binding %p', async (patch) => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    await h.place();
+    Object.assign(h.row, patch);
+    await expect(h.place()).rejects.toMatchObject({
+      code: patch.organizationId ? 'NOT_FOUND' : 'INTERNAL_ERROR',
+    });
+    expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER]]);
+  });
+
+  it('binds confirmation to its seller, target and historical receipt without signalling twice', async () => {
+    const h = placement();
+    Object.assign(h.row, {
+      status: 'CONFIRMED',
+      confirmedAt: new Date(instant),
+      economicTransactionId: 'TX_1',
+    });
+    const work = jest.spyOn(h.orders, 'confirm').mockImplementation(async (_id, record) => {
+      const view = toView(h.row as never);
+      await record?.(h.tx as never, view);
+      return view;
+    });
+    const call = (roles = ['SUPPLIER']) =>
+      as(seller, () => h.controller.confirm(OWN_ORDER, KEY), undefined, roles);
+    const first = await call();
+    Object.assign(h.row, {
+      status: 'AWAITING_RECEIPT_CONFIRMATION',
+      fulfilledAt: new Date(instant),
+    });
+    h.receipt().responseBody = { ...first, private: 'SENTINEL' };
+    await expect(call()).resolves.toStrictEqual(first);
+    await expect(call(['PROCUREMENT_USER'])).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    for (const patch of [
+      { id: VICTIM_ORDER },
+      { buyerOrganizationId: VICTIM_ORG },
+      { status: 'RECEIPT_CONFIRMED' },
+      { confirmedAt: null },
+      { lines: first.lines.map((line) => ({ ...line, unitPriceMinor: '201' })) },
+    ]) {
+      h.receipt().responseBody = { ...first, ...patch };
+      await expect(call()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    }
+    expect(h.repository.findForReplay).toHaveBeenCalledWith(OWN_ORDER, BUYER_ORG);
+    h.repository.findForReplay.mockResolvedValueOnce({ ...h.row, organizationId: VICTIM_ORG });
+    h.receipt().responseBody = { ...first, buyerOrganizationId: VICTIM_ORG };
+    await expect(call()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(h.saga.signal).toHaveBeenCalledTimes(1);
+    expect(work).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns only the review recorded against this order and submitted rating', async () => {
+    const h = placement();
+    Object.assign(h.row, {
+      review: { id: 'REV_1', rating: 5, submittedBy: `USR-${BUYER_ORG}` },
+      status: 'COMPLETED',
+    });
+    const replay = (stored: unknown) =>
+      as(BUYER_ORG, () => h.orders.replayReview(OWN_ORDER, { rating: 5 }, stored, BUYER_ORG));
+    await expect(replay({ id: 'REV_1', rating: 5, private: 'SENTINEL' })).resolves.toStrictEqual({
+      id: 'REV_1',
+      rating: 5,
+    });
+    for (const stored of [{ id: 'REV_OTHER', rating: 5 }, { id: 'REV_1', rating: 4 }, null])
+      await expect(replay(stored)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  });
+
+  it('replays a pending cancellation after a late hold without disclosing its transaction', async () => {
+    const h = placement();
+    const reason = 'Ordered against the wrong asset by mistake.';
+    await as(BUYER_ORG, async () => {
+      const stored = toView({
+        ...h.row,
+        status: 'CANCELLING',
+        cancellationReason: reason,
+      } as never);
+      Object.assign(h.row, {
+        status: 'CANCELLED',
+        cancellationReason: reason,
+        economicTransactionId: 'TX_LATE',
+        cancelledAt: new Date(instant),
+      });
+      const replay = (reason: string) =>
+        h.orders.replayCommand(OWN_ORDER, 'cancel', { reason }, stored, BUYER_ORG);
+      await expect(replay(reason)).resolves.toStrictEqual(stored);
+      await expect(replay('Different cancellation reason')).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+    });
+  });
+
+  it.each(['fulfill', 'confirmReceipt'] as const)(
+    'projects %s before settlement and completion',
+    async (command) => {
+      const h = placement();
+      const fulfillment = command === 'fulfill';
+      Object.assign(h.row, {
+        economicTransactionId: 'TX_1',
+        confirmedAt: new Date(instant),
+        fulfilledAt: new Date(instant),
+        status: fulfillment ? 'AWAITING_RECEIPT_CONFIRMATION' : 'RECEIPT_CONFIRMED',
+        receiptConfirmedAt: fulfillment ? null : new Date(instant),
+      });
+      await as(
+        fulfillment ? seller : BUYER_ORG,
+        async () => {
+          const stored = toView(h.row as never);
+          Object.assign(h.row, {
+            status: 'COMPLETED',
+            receiptConfirmedAt: new Date(instant),
+            completedAt: new Date(instant),
+            economicSettlementId: 'STL_1',
+          });
+          const replay = (body: unknown) =>
+            h.orders.replayCommand(OWN_ORDER, command, {}, body, BUYER_ORG);
+          await expect(replay(stored)).resolves.toStrictEqual(stored);
+          await expect(replay({ ...stored, economicSettlementId: 'STL_1' })).rejects.toMatchObject({
+            code: 'INTERNAL_ERROR',
+          });
+        },
+        undefined,
+        fulfillment ? ['SUPPLIER'] : ['PROCUREMENT_USER'],
+      );
+    },
+  );
+
+  it.each(['SETTLE', 'REFUND'])('requires the recorded %s dispute decision', async (outcome) => {
+    const h = placement();
+    const dto = {
+      outcome,
+      disputeId: 'DSP_01JAAAAAAAAAAAAAAAAAAAAAAA',
+      responsibility: 'SUPPLIER',
+      resolution: 'The supplier agreed to take the parts back.',
+    };
+    Object.assign(h.row, {
+      economicTransactionId: 'TX_1',
+      confirmedAt: new Date(instant),
+      status: outcome === 'SETTLE' ? 'CONFIRMED' : 'CANCELLING',
+      cancellationReason: outcome === 'SETTLE' ? null : dto.resolution,
+    });
+    await as(
+      BUYER_ORG,
+      async () => {
+        const stored = toView(h.row as never);
+        const replay = () =>
+          h.orders.replayCommand(OWN_ORDER, 'resolveDispute', dto, stored, BUYER_ORG);
+        h.disputes.findFirst.mockResolvedValueOnce({ raisedFromStatus: 'CONFIRMED' });
+        await expect(replay()).resolves.toStrictEqual(stored);
+        expect(h.disputes.findFirst).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: expect.objectContaining({
+              organizationId: BUYER_ORG,
+              orderId: OWN_ORDER,
+              id: dto.disputeId,
+              status: 'RESOLVED_' + outcome,
+              resolution: dto.resolution,
+              responsibility: dto.responsibility,
+              resolvedBy: `USR-${BUYER_ORG}`,
+            }),
+          }),
+        );
+        await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      },
+      undefined,
+      ['SYSTEM_ADMIN'],
+    );
+  });
+
+  it('requires the original dispute even after its resolution', async () => {
+    const h = placement();
+    const reason = 'The delivered parts do not match the order.';
+    const id = 'DSP_01JAAAAAAAAAAAAAAAAAAAAAAA';
+    Object.assign(h.row, {
+      status: 'CONFIRMED',
+      confirmedAt: new Date(instant),
+      economicTransactionId: 'TX_1',
+    });
+    await as(BUYER_ORG, async () => {
+      const stored = toView({ ...h.row, status: 'DISPUTED', disputes: [{ id }] } as never);
+      const replay = () =>
+        h.orders.replayCommand(OWN_ORDER, 'raiseDispute', { reason }, stored, BUYER_ORG);
+      h.disputes.findFirst.mockResolvedValueOnce({ id, raisedFromStatus: 'CONFIRMED' });
+      await expect(replay()).resolves.toStrictEqual(stored);
+      expect(h.disputes.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            organizationId: BUYER_ORG,
+            orderId: OWN_ORDER,
+            id,
+            reason,
+          }),
+        }),
+      );
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    });
+  });
+
   it('keeps replay bound to the original user and current order visibility', async () => {
     const h = placement();
     h.request.mockResolvedValueOnce(Response.json(approved));
@@ -691,7 +990,7 @@ describe('POST /orders — supplier standing at placement', () => {
     await expect(h.place(BUYER_ORG, 'USR_OTHER')).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
     });
-    h.repository.findOrderParties.mockResolvedValueOnce(null);
+    h.repository.findPlacement.mockResolvedValueOnce(null);
     await expect(h.place()).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(h.request).toHaveBeenCalledTimes(1);
     expect(h.saga.start).toHaveBeenCalledTimes(1);
@@ -824,7 +1123,7 @@ describe('POST /orders — supplier standing at placement', () => {
     const replay = await h.place();
     expect(replay).toMatchObject({ id: OWN_ORDER, status: 'PENDING', totalAmountMinor: '400' });
     expect(h.create).toHaveBeenCalledTimes(1);
-    expect(h.repository.findOrderParties).toHaveBeenCalledWith(OWN_ORDER);
+    expect(h.repository.findPlacement).toHaveBeenCalledWith(KEY);
     expect(h.request).toHaveBeenCalledTimes(2);
     // A different buyer's identical key is a fresh placement.
     await expect(h.place(VICTIM_ORG)).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });

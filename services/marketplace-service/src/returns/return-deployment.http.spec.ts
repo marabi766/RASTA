@@ -30,11 +30,39 @@ const cancel = { expectedStatus: 'REQUESTED' };
 const decision = { decision: 'AUTHORIZE' };
 const row = {
   id,
+  orderId: 'ORD_TEST',
   organizationId: 'ORG_BUYER',
   supplierOrganizationId: 'ORG_SELLER',
   status: 'REQUESTED',
   requestedAt: new Date('2026-01-01T00:00:00Z'),
   lines: [],
+};
+
+const receipt = {
+  id,
+  orderId: row.orderId,
+  status: 'AUTHORIZED',
+  version: 2,
+  buyerOrganizationId: row.organizationId,
+  supplierOrganizationId: row.supplierOrganizationId,
+  reason: 'stored-private-reason',
+  lines: [],
+  requestedAt: row.requestedAt.toISOString(),
+  requestedBy: 'USR_BUYER',
+  authorizedAt: '2026-01-02T00:00:00.000Z',
+  authorizedBy: 'USR_TEST',
+  rejectedAt: null,
+  rejectedBy: null,
+  cancelledAt: null,
+  cancelledBy: null,
+  cancelledFrom: null,
+  returnShipmentId: null,
+  inTransitAt: null,
+  receivedAt: null,
+  inspectedAt: null,
+  inspectionReportDocumentId: null,
+  resolvedAt: null,
+  dispatchReservedAt: null,
 };
 
 // Use the real guards, service and replay path. A prior response is available if a
@@ -100,7 +128,7 @@ describe('direct return HTTP access', () => {
     jest.spyOn(store, 'claim').mockResolvedValue({
       kind: 'REPLAY',
       status: 200,
-      body: { id, reason: 'stored-private-reason' },
+      body: { ...receipt, privateNote: 'SENTINEL' },
     });
     app = moduleRef.createNestApplication();
     app.enableVersioning({ type: VersioningType.URI });
@@ -199,7 +227,7 @@ describe('direct return HTTP access', () => {
       .set('Authorization', 'Bearer ' + supplier)
       .set('Idempotency-Key', key)
       .send(decision)
-      .expect(200, { id, reason: 'stored-private-reason' });
+      .expect(200, receipt);
     expect(repo.list).toHaveBeenCalledTimes(1);
     expect(repo.findWithLines).toHaveBeenCalledTimes(1);
     expect(repo.findReturnParties).toHaveBeenCalledTimes(2);
@@ -207,6 +235,23 @@ describe('direct return HTTP access', () => {
     expect(transaction).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   });
+
+  it.each([{ buyerOrganizationId: 'OTHER' }, { status: 'REJECTED' }, { orderId: 'OTHER' }])(
+    'withholds a mismatched decision %p',
+    async (change) => {
+      jest
+        .mocked(store.claim)
+        .mockResolvedValueOnce({ kind: 'REPLAY', status: 200, body: { ...receipt, ...change } });
+      const response = await request(app.getHttpServer())
+        .post(item + '/decisions')
+        .set('Authorization', 'Bearer ' + supplier)
+        .set('Idempotency-Key', key)
+        .send(decision)
+        .expect(500);
+      expect(response.text).not.toContain(receipt.reason);
+      expect(transaction).not.toHaveBeenCalled();
+    },
+  );
 
   it('withholds a stored cancellation if the return no longer belongs to the buyer', async () => {
     repo.findReturnParties

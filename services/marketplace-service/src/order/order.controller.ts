@@ -118,7 +118,7 @@ export class OrderController {
       dto,
       201,
       (record) => this.orders.place(dto, key, record),
-      (stored) => this.orders.assertReplayVisible(stored.id, 'place'),
+      (stored) => this.orders.replayPlacement(key, stored),
     );
 
     // After the order is committed. A saga started before the commit could
@@ -298,15 +298,14 @@ export class OrderController {
   ) {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
-    const authorize = (): Promise<void> => this.orders.assertReplayVisible(id, 'review');
-    await authorize();
+    const buyer = await this.orders.assertReplayVisible(id, 'review');
     return this.idempotency.run(
       'POST /v1/orders/:id/reviews',
       key,
       targeted(id, dto),
       201,
       (record) => this.orders.submitReview(id, dto, record),
-      authorize,
+      (stored) => this.orders.replayReview(id, dto, stored, buyer),
     );
   }
 
@@ -342,28 +341,27 @@ export class OrderController {
    * `step.command` requires, by the rules as they are now — otherwise the
    * live command's 404 or 403, never the stored body.
    */
-  private async command<T>(
+  private async command(
     endpoint: string,
     id: string,
     idempotencyKey: string | undefined,
     body: unknown,
     step: {
-      command: OrderCommand;
-      work: (record: RecordResponse<T>) => Promise<T>;
+      command: Exclude<OrderCommand, 'place' | 'review'>;
+      work: (record: RecordResponse<OrderView>) => Promise<OrderView>;
       signal: [name: string, ...args: unknown[]];
     },
-  ): Promise<T> {
+  ): Promise<OrderView> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
-    const authorize = (): Promise<void> => this.orders.assertReplayVisible(id, step.command);
-    await authorize();
+    const buyer = await this.orders.assertReplayVisible(id, step.command);
     const { result, executed } = await this.idempotency.execute(
       endpoint,
       key,
       targeted(id, body),
       200,
       step.work,
-      authorize,
+      (stored) => this.orders.replayCommand(id, step.command, body, stored, buyer),
     );
     if (executed) await this.saga.signal(id, ...step.signal);
     return result;

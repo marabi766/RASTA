@@ -17,11 +17,14 @@ import { assertPartsEnabled } from '../config/province-profile';
 import { ENV } from '../tokens';
 import {
   IdempotencyStore,
+  invalidReplay,
+  projectReplay,
   requireIdempotencyKey,
   targeted,
   type RecordResponse,
 } from '../shared/idempotency';
 import {
+  returnReceiptSchema,
   cancelReturnSchema,
   createReturnSchema,
   decideReturnSchema,
@@ -89,7 +92,10 @@ export class OrderReturnsController {
       targeted(orderId, dto),
       201,
       (record) => this.returns.request(orderId, dto, key, record),
-      (stored) => this.returns.assertRequestReplayVisible(stored.id),
+      projectReplay(returnReceiptSchema, async (stored) => {
+        if (stored.orderId !== orderId) throw invalidReplay();
+        await this.returns.assertRequestReplayVisible(stored.id, stored);
+      }),
     );
   }
 }
@@ -251,7 +257,11 @@ export class ReturnController {
       targeted(id, body),
       200,
       execute,
-      authorize,
+      projectReplay(
+        returnReceiptSchema,
+        (stored) => this.returns.assertReplayVisible(id, command, stored),
+        id,
+      ),
     );
     return result;
   }

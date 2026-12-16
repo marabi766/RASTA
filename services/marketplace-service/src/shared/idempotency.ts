@@ -1,3 +1,4 @@
+import type { z } from 'zod';
 import { createHash, randomUUID } from 'node:crypto';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
@@ -65,7 +66,27 @@ export type RecordResponse<T> = (tx: ExtendedPrismaClient, response: T) => Promi
  * no state-transition check. Throws what the live endpoint would answer (403
  * or 404); the stored body is then never returned (#253).
  */
-export type ReplayGuard<T> = (stored: T) => Promise<void>;
+export type ReplayGuard<T> = (stored: unknown) => Promise<T>;
+
+/** A completed claim remains pinned on corruption. Never log the body or key. */
+export function invalidReplay(): RastaError {
+  return new RastaError('INTERNAL_ERROR', 'Stored response could not be verified');
+}
+
+/** Project only declared response fields and bind a targeted write to its route. */
+export function projectReplay<T extends { id: string }>(
+  schema: z.ZodType<T>,
+  authorize: (receipt: T) => Promise<void>,
+  target?: string,
+): ReplayGuard<T> {
+  return async (stored) => {
+    const parsed = schema.safeParse(stored);
+    if (!parsed.success || (target !== undefined && parsed.data.id !== target))
+      throw invalidReplay();
+    await authorize(parsed.data);
+    return parsed.data;
+  };
+}
 
 /**
  * Idempotent financial writes (docs/06 § 6.8).
@@ -282,10 +303,11 @@ export class IdempotencyStore {
     }
 
     if (existing.state === 'IN_PROGRESS') throw inFlight(endpoint);
+    if (existing.state !== 'COMPLETED' || existing.responseStatus == null) throw invalidReplay();
 
     return {
       kind: 'REPLAY',
-      status: existing.responseStatus ?? 200,
+      status: existing.responseStatus,
       body: existing.responseBody,
     };
   }
@@ -469,12 +491,10 @@ export class IdempotencyStore {
   ): Promise<{ result: T; executed: boolean }> {
     const claim = await this.claim(endpoint, key, body);
     if (claim.kind === 'REPLAY') {
-      const stored = claim.body as T;
-      // The live endpoint's answer when the caller may no longer see it; the
-      // stored body is then never returned.
-      await stillVisible(stored);
+      if (claim.status !== successStatus) throw invalidReplay();
+      const result = await stillVisible(claim.body);
       idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
-      return { result: stored, executed: false };
+      return { result, executed: false };
     }
 
     let recorded = false;

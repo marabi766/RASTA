@@ -18,7 +18,7 @@ import type {
   UpdateOfferPriceDto,
 } from './dto';
 import { isUniqueViolation } from '../shared/prisma-errors';
-import type { RecordResponse } from '../shared/idempotency';
+import { invalidReplay, type RecordResponse } from '../shared/idempotency';
 
 /**
  * Products and the offers made against them.
@@ -516,7 +516,7 @@ export class CatalogueService {
    * as they are now (403 for the role, 404 for a stranger's offer). Nothing is
    * locked or written and no state is checked.
    */
-  async assertOfferReplayVisible(offerId: string): Promise<void> {
+  async assertOfferReplayVisible(offerId: string, supplierOrganizationId?: string): Promise<void> {
     const where = hasPlatformScope()
       ? { id: offerId }
       : { id: offerId, organizationId: getOrganizationId() };
@@ -528,6 +528,8 @@ export class CatalogueService {
     if (!existing) throw RastaError.notFound('Offer', offerId);
 
     assertOfferOwner(existing);
+    if (supplierOrganizationId !== undefined && supplierOrganizationId !== existing.organizationId)
+      throw invalidReplay();
   }
 
   /** A supplier's own offers, in whatever state. */
