@@ -44,7 +44,7 @@ const item = summary.transform(project);
 
 // Frozen at issue by procurement-service (rfq/dto.ts). These are the published
 // requirements, never supplier answers, evaluations or quotation amounts.
-const MAX_CRITERIA = 50;
+export const MAX_CRITERIA = 50;
 const MAX_LABEL_LENGTH = 200;
 const MAX_SCORE = 1_000_000;
 const TOTAL_WEIGHT_BP = 10_000;
@@ -60,19 +60,18 @@ const criterion = z
   })
   .refine((value) => value.scoringMethod !== 'PASS_FAIL' || value.maxScore === 1);
 
-const detail = summary
-  .extend({
-    procurementNature: z.enum(PROCUREMENT_NATURES),
-    closedAt: utcInstant.nullable(),
-    cancelledAt: utcInstant.nullable(),
-    criteria: z
-      .array(criterion)
-      .min(1)
-      .max(MAX_CRITERIA)
-      .refine((rows) => new Set(rows.map((row) => row.code)).size === rows.length)
-      .refine((rows) => rows.reduce((sum, row) => sum + row.weightBp, 0) === TOTAL_WEIGHT_BP),
-  })
-  .transform(project);
+export const rfqDetailSchema = summary.extend({
+  procurementNature: z.enum(PROCUREMENT_NATURES),
+  closedAt: utcInstant.nullable(),
+  cancelledAt: utcInstant.nullable(),
+  criteria: z
+    .array(criterion)
+    .min(1)
+    .max(MAX_CRITERIA)
+    .refine((rows) => new Set(rows.map((row) => row.code)).size === rows.length)
+    .refine((rows) => rows.reduce((sum, row) => sum + row.weightBp, 0) === TOTAL_WEIGHT_BP),
+});
+const detail = rfqDetailSchema.transform(project);
 export type RfqDetail = z.infer<typeof detail>;
 
 const page = z.object({ items: z.array(item), nextCursor: discoveryCursorSchema.nullable() });

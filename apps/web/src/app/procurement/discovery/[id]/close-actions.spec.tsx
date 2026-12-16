@@ -2,12 +2,15 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
+import type { AggregationRecord } from '@/server/demands';
 import type * as serverEnv from '@/server/env';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
+import AggregationPage from '../aggregations/[id]/page';
+import { submitRfqIssue } from '../aggregations/[id]/issue-actions';
 import { submitRfqClose } from './close-actions';
 import { submitQuotation } from './quotation-actions';
 import RfqPage from './page';
@@ -564,5 +567,191 @@ describe('invited supplier quotation', () => {
     } finally {
       for (const log of logs) log.mockRestore();
     }
+  });
+});
+
+describe('confidential RFQ issuance from a buyer aggregation', () => {
+  const ready: AggregationRecord = {
+    id: rfq.aggregationId,
+    organizationId: rfq.organizationId,
+    productId: rfq.productId,
+    status: 'READY',
+    openedAt: rfq.issuedAt,
+    closesAt: rfq.issuedAt,
+    totalQuantity: rfq.totalQuantity,
+    demandCount: 2,
+    extensionCount: 0,
+    setting: { windowHours: 1, minQuantity: 1, shortfallPolicy: 'CLOSE', settingVersion: 1 },
+    closedAt: rfq.issuedAt,
+    cancelledAt: null,
+    cancelReason: null,
+    rfqId: null,
+    version: 7,
+  };
+  const criteria = [
+    { ...rfq.criteria[0], weightBp: 7000 },
+    { code: 'DELIVERY', label: 'تحویل', weightBp: 3000, scoringMethod: 'PASS_FAIL', maxScore: 1 },
+  ];
+  const issued = { ...rfq, criteria, invitedSupplierOrganizationIds: ['ORG-C', 'ORG-B'] };
+
+  async function aggregation(data = ready): Promise<string> {
+    answer(data);
+    return renderToStaticMarkup(
+      await AggregationPage({ params: Promise.resolve({ id: ready.id }) }),
+    );
+  }
+
+  async function issueForm(): Promise<FormData> {
+    const html = await aggregation();
+    expect(html).toContain('صدور استعلام محرمانه');
+    const form = protectedFields(html);
+    form.set('procurementNature', 'INQUIRY');
+    form.set('quotationClosingAt', '2026-12-20T11:30');
+    form.set('invitedSupplierOrganizationIds', 'ORG-B\r\n ORG-C ');
+    criteria.forEach((row, index) => {
+      for (const [key, value] of Object.entries(row)) form.set(key + '.' + index, String(value));
+    });
+    form.set('weightBp.0', '۷۰۰۰');
+    return form;
+  }
+
+  it('only offers the action for a READY aggregation in the enabled buyer scope', async () => {
+    const unavailable: AggregationRecord[] = [
+      { ...ready, status: 'OPEN', closedAt: null },
+      { ...ready, status: 'RFQ_ISSUED', rfqId: rfq.id },
+      { ...ready, organizationId: 'ORG-B' },
+    ];
+    for (const data of unavailable) {
+      expect(await aggregation(data)).not.toContain('صدور استعلام محرمانه');
+    }
+    process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+    expect(await aggregation()).not.toContain('صدور استعلام محرمانه');
+    delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    expect(await aggregation()).not.toContain('صدور استعلام محرمانه');
+  });
+
+  it('rechecks tenant, module, roles, signature and CSRF before any write', async () => {
+    const form = await issueForm();
+    const refused = async (): Promise<void> => {
+      expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'RELOAD' });
+      expect(gateway).not.toHaveBeenCalled();
+    };
+    session.mockResolvedValue(member('ORG-B', 'ORGANIZATION_ADMIN'));
+    await refused();
+    session.mockResolvedValue(buyer);
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    await refused();
+    process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+    process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'OPERATOR';
+    await refused();
+    delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
+    mockDemandRoles = 'OPERATOR';
+    await refused();
+    mockDemandRoles = undefined;
+    form.set(CSRF_FIELD, 'invalid');
+    await refused();
+    form.set(CSRF_FIELD, buyer.csrfToken);
+    form.set(BASELINE_FIELD, String(form.get(BASELINE_FIELD)) + 'x');
+    await refused();
+  });
+
+  it.each([
+    ['expectedVersion', '1'],
+    ['organizationId', 'ORG-B'],
+    ['procurementNature', 'UNKNOWN'],
+    ['weightBp.0', '7001'],
+    ['weightBp.0', '7e3'],
+    ['code.1', 'QUALITY'],
+    ['maxScore.1', '10'],
+    ['quotationClosingAt', '2026-02-31T12:00'],
+    ['invitedSupplierOrganizationIds', 'ORG-A'],
+    ['invitedSupplierOrganizationIds', 'ORG-B\nORG-B'],
+    ['invitedSupplierOrganizationIds', ''],
+  ])('rejects invalid %s (%s) before sending', async (field, value) => {
+    const form = await issueForm();
+    form.set(field, value);
+    expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'INVALID' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [409, 'OPTIMISTIC_LOCK_FAILED', null, 'نسخه خرید تجمیعی'],
+    [422, 'BUSINESS_RULE_VIOLATION', 'INVITEE_NOT_ELIGIBLE', 'واجد شرایط'],
+    [422, 'BUSINESS_RULE_VIOLATION', 'QUOTATION_CLOSING_NOT_IN_FUTURE', 'آینده'],
+  ] as const)('shows safe feedback on %i %s %s', async (status, code, reason, message) => {
+    const form = await issueForm();
+    const details = reason ? [{ path: 'rfqIssue', code: reason, message: privateText }] : undefined;
+    answer({ code, details, message: privateText, correlationId: 'corr-1' }, status);
+    const state = await submitRfqIssue(null, form);
+    expect(state).toEqual({ kind: 'RELOAD', message: expect.stringContaining(message) });
+    expect(JSON.stringify(state)).not.toContain(privateText);
+  });
+
+  it('never sends an expired replay or resolves the original uncertainty on expiry', async () => {
+    jest.useFakeTimers({ now: Date.now() });
+    const form = await issueForm();
+    answer({ message: privateText }, 503);
+    const first = await submitRfqIssue(null, form);
+    if (first.kind !== 'UNCONFIRMED') throw new Error('Expected unresolved issuance');
+    const headers = new Headers(gateway.mock.calls[0]![1]?.headers);
+    jest.setSystemTime(Number(headers.get('idempotency-replay-deadline')));
+    expect(await submitRfqIssue(first, form)).toEqual(first);
+    expect(await submitRfqIssue(null, form)).toMatchObject({ kind: 'RELOAD' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { organizationId: 'ORG-B' },
+    { aggregationId: 'AGG-2' },
+    { criteria: rfq.criteria },
+    { totalQuantity: ready.totalQuantity + 1 },
+    { status: 'CANCELLED' },
+  ])('withholds confirmation and private data for a mismatched receipt %#', async (change) => {
+    const form = await issueForm();
+    answer({ ...issued, ...change }, 201);
+    expect(await submitRfqIssue(null, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('requires a matching receipt and retries the signed version, key, deadline and body', async () => {
+    const form = await issueForm();
+    answer({ ...issued, invitedSupplierOrganizationIds: ['ORG-B'] }, 201);
+    const first = await submitRfqIssue(null, form);
+    if (first.kind !== 'UNCONFIRMED') throw new Error('Expected unresolved issuance');
+    expect(JSON.stringify(first)).not.toContain(privateText);
+    session.mockResolvedValue(member('ORG-B', 'ORGANIZATION_ADMIN'));
+    expect(await submitRfqIssue(first, form)).toMatchObject({ kind: 'UNCONFIRMED' });
+    session.mockResolvedValue(buyer);
+    answer(issued, 201);
+    expect(await submitRfqIssue(first, form)).toEqual({
+      kind: 'CONFIRMED',
+      href: '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(buyer),
+    });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    const keys = new Set<string | null>();
+    const deadlines = new Set<string | null>();
+    for (const [url, init] of gateway.mock.calls) {
+      expect(String(url)).toBe('http://gateway.test:3000/v1/aggregations/AGG-1/rfq');
+      expect(init?.method).toBe('POST');
+      expect(JSON.parse(String(init?.body))).toEqual({
+        expectedVersion: 7,
+        procurementNature: 'INQUIRY',
+        quotationClosingAt: rfq.quotationClosingAt,
+        criteria,
+        invitedSupplierOrganizationIds: ['ORG-B', 'ORG-C'],
+      });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+      expect(headers.get('x-organization-id')).toBe(buyer.organizationId);
+      expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
+      expect(headers.get('idempotency-key')).toBeTruthy();
+      keys.add(headers.get('idempotency-key'));
+      deadlines.add(headers.get('idempotency-replay-deadline'));
+    }
+    expect(keys.size).toBe(1);
+    expect(deadlines.size).toBe(1);
   });
 });
