@@ -131,8 +131,8 @@ export class RfqOpeningService {
               invalidOpeningResult();
             const closed = closedAtProposal(current, proposal, !!dto.proposal);
             const audit = await this.receipts(closed);
-            if (!this.validProposal(closed, proposal, openingSnapshot(closed, rows, audit)))
-              invalidOpeningResult();
+            const snapshot = await openingSnapshot(this.prisma.client, closed, rows, audit);
+            if (!this.validProposal(closed, proposal, snapshot)) invalidOpeningResult();
             if (dto.proposal) {
               membershipTimes.push(await this.requireConfirmer(current, proposal, actor, rows));
             } else if (
@@ -226,7 +226,7 @@ export class RfqOpeningService {
     assertClosed(rfq, expectedVersion);
     const { rows, membershipTimes } = await this.authorize(rfq, actor);
     const audit = await this.receipts(rfq);
-    const snapshot = openingSnapshot(rfq, rows, audit);
+    const snapshot = await openingSnapshot(this.prisma.client, rfq, rows, audit);
     if (proposal) {
       if (!this.validProposal(rfq, proposal, snapshot))
         throw RastaError.forbidden('Invalid opening proposal');
@@ -242,7 +242,7 @@ export class RfqOpeningService {
         await lockOpeningRows(tx, locked);
         await assertLocalReceipts(locked, tx.quotationReceipt, audit);
         const current = await openingRows(tx, locked);
-        if (openingSnapshot(locked, current, audit) !== snapshot) integrityFailure();
+        if ((await openingSnapshot(tx, locked, current, audit)) !== snapshot) integrityFailure();
         // Evidence checks and lock waits can outlive either participant's authorization.
         const now = await this.clock.now(tx);
         for (const asOf of membershipTimes) assertFreshMemberships(asOf, now, this.env);

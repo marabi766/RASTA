@@ -1,16 +1,13 @@
 import { isDeepStrictEqual } from 'node:util';
-import { eventEnvelopeSchema } from '@rasta/contracts';
 import { RastaError } from '@rasta/nest-common';
-import { PROCUREMENT_TOPIC, SERVICE_NAME } from '../config/env';
 import type { ProcurementEventPayload } from '../events/events';
-import { RFQ_AGGREGATE_TYPE } from '../events/routing';
 import type { Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { OpeningProposal } from './opening.dto';
+import { openingFact, openingFactScope, openingFactSelect } from './opening-evidence';
 import { canTransitionRfq, CLOSED_RFQ_STATES } from './rfq.state-machine';
 
 const CLOSED_VERSION = 2;
-const OPENING_EVENT_VERSION = 1;
 
 export function invalidOpeningResult(): never {
   throw RastaError.internal('Invalid stored opening result');
@@ -50,14 +47,10 @@ async function decision(
 ): Promise<{ at: Date; sequence: bigint }> {
   const { organizationId, rfqId, actorId } = expected;
   const eventName = proposalTime ? 'RFQ_OPENING' : 'QUOTATIONS_OPENED';
+  const scope = openingFactScope(organizationId, rfqId, eventName);
   const rows = await db.outboxMessage.findMany({
     where: {
-      organizationId,
-      aggregateType: RFQ_AGGREGATE_TYPE,
-      aggregateId: rfqId,
-      topic: PROCUREMENT_TOPIC,
-      partitionKey: rfqId,
-      eventName,
+      ...scope,
       ...(proposalTime && {
         createdAt: proposalTime,
         payload: { path: ['payload'], equals: expected },
@@ -66,33 +59,19 @@ async function decision(
     // Multiple proposals are legal, but only one opening can commit.
     orderBy: { streamSeq: 'asc' },
     take: proposalTime ? 1 : 2,
-    select: { id: true, eventVersion: true, payload: true, createdAt: true, streamSeq: true },
+    select: openingFactSelect,
   });
   const [row] = rows;
-  if (!row?.streamSeq || rows.length !== 1) invalidOpeningResult();
-  const parsed = eventEnvelopeSchema.safeParse(row.payload);
-  if (!parsed.success) invalidOpeningResult();
-  const event = parsed.data;
+  if (!row || rows.length !== 1) invalidOpeningResult();
+  const fact = openingFact(row, scope);
   if (
-    event.eventId !== row.id ||
-    event.eventName !== eventName ||
-    event.eventVersion !== OPENING_EVENT_VERSION ||
-    event.eventVersion !== row.eventVersion ||
-    event.producer !== SERVICE_NAME ||
-    event.tenantId !== organizationId ||
-    event.aggregateType !== RFQ_AGGREGATE_TYPE ||
-    event.aggregateId !== rfqId ||
-    event.streamKey !== rfqId ||
-    event.streamSeq !== Number(row.streamSeq) ||
-    event.occurredAt !== row.createdAt.toISOString() ||
-    (proposalTime && event.occurredAt !== proposalTime.toISOString()) ||
-    event.actor?.type !== 'USER' ||
-    event.actor.id !== actorId ||
-    event.anonymous ||
-    !isDeepStrictEqual(event.payload, expected)
+    !fact ||
+    (proposalTime && fact.at.getTime() !== proposalTime.getTime()) ||
+    fact.actorId !== actorId ||
+    !isDeepStrictEqual(fact.payload, expected)
   )
     invalidOpeningResult();
-  return { at: row.createdAt, sequence: row.streamSeq };
+  return { at: fact.at, sequence: fact.sequence };
 }
 
 export async function assertOpeningEvidence(

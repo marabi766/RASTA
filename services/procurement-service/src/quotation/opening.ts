@@ -1,11 +1,14 @@
 import { createHash, createPrivateKey } from 'node:crypto';
+import { quotationWithdrawnPayloadSchema } from '@rasta/contracts';
 import { RastaError } from '@rasta/nest-common';
 import { SealingError, type SealedEnvelope } from '@rasta/sealing';
 import { MAX_INVITEES_LIMIT } from '../config/env';
 import type { Quotation, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RfqKeyProvider } from '../rfq/key-provider';
+import { openingFact, openingFactScope, openingFactSelect } from '../rfq/opening-evidence';
 import type { RfqChain } from '../rfq/rfq-evidence.client';
+import { deadlinePassed } from '../rfq/rfq.state-machine';
 import { QUOTATION_SEALING } from './sealing';
 
 export function integrityFailure(): never {
@@ -45,8 +48,56 @@ function envelope(row: Quotation): SealedEnvelope {
   };
 }
 
+/** Withdrawal is terminal and appends no receipt. Match the entire set, including
+ * the empty set, against the facts committed with the supplier's status changes. */
+async function assertWithdrawals(
+  db: ExtendedPrismaClient,
+  rfq: Rfq,
+  rows: Quotation[],
+): Promise<void> {
+  const pending = new Map(
+    rows.filter((row) => row.status === 'WITHDRAWN').map((row) => [row.id, row]),
+  );
+  const scope = openingFactScope(rfq.organizationId, rfq.id, 'QUOTATION_WITHDRAWN');
+  const facts = await db.outboxMessage.findMany({
+    where: scope,
+    take: pending.size + 1,
+    select: openingFactSelect,
+  });
+  if (facts.length !== pending.size) integrityFailure();
+  for (const record of facts) {
+    const event = openingFact(record, scope);
+    if (!event) integrityFailure();
+    const payload = quotationWithdrawnPayloadSchema.safeParse(event.payload);
+    if (!payload.success) integrityFailure();
+    const withdrawal = payload.data;
+    const row = pending.get(withdrawal.quotationId);
+    if (
+      !row?.withdrawnAt ||
+      event.actorId !== withdrawal.withdrawnBy ||
+      event.at.toISOString() !== withdrawal.withdrawnAt ||
+      withdrawal.organizationId !== rfq.organizationId ||
+      withdrawal.rfqId !== rfq.id ||
+      withdrawal.supplierOrganizationId !== row.supplierOrganizationId ||
+      withdrawal.revision !== row.revision ||
+      withdrawal.withdrawnBy !== row.updatedBy ||
+      withdrawal.withdrawnAt !== row.withdrawnAt.toISOString() ||
+      row.withdrawnAt.getTime() !== row.updatedAt.getTime() ||
+      row.withdrawnAt < row.receivedAt ||
+      deadlinePassed(rfq.quotationClosingAt, row.withdrawnAt)
+    )
+      integrityFailure();
+    pending.delete(row.id);
+  }
+}
+
 /** Bind even withdrawn quotations and the wrapped key to the proposal without releasing either. */
-export function openingSnapshot(rfq: Rfq, rows: Quotation[], audit: RfqChain): string {
+export async function openingSnapshot(
+  db: ExtendedPrismaClient,
+  rfq: Rfq,
+  rows: Quotation[],
+  audit: RfqChain,
+): Promise<string> {
   const latest = new Map(audit.links.map((link) => [link.quotationId, link]));
   const entries = rows.map((row) => {
     const link = latest.get(row.id);
@@ -77,6 +128,7 @@ export function openingSnapshot(rfq: Rfq, rows: Quotation[], audit: RfqChain): s
     ];
   });
   if (latest.size) integrityFailure();
+  await assertWithdrawals(db, rfq, rows);
   return createHash('sha256')
     .update(
       JSON.stringify([
