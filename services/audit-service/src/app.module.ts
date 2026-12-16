@@ -468,15 +468,20 @@ export class AppModule implements NestModule, OnModuleInit {
     // was validated, because the expected set is configuration.
     initializeExpectedProducerSeries(this.env.AUDIT_EXPECTED_ACTIVE_PRODUCERS);
 
-    // Both paths, and a failure to start either one fails startup. A service
-    // that came up with one path silently absent would pass every check that
-    // looked only at the other. Each consumer stops itself on shutdown through
-    // its own `onModuleDestroy`, which Nest calls for every provider.
+    // Every selected consumer must start before we serve. Nest calls each
+    // provider's onModuleDestroy even when its subscription was never started.
     await this.projector.start();
     await this.trail.start();
     await this.replay.start();
-    await this.evidence.start();
-    await this.rfqEvidence.start();
+
+    const { profile } = this.env;
+    if (provinceServices(profile).has('construction')) {
+      await this.evidence.start();
+    }
+    // Grouped demands share the procurement topic but do not enable quotation evidence.
+    if (profile.modules.includes('rfq')) {
+      await this.rfqEvidence.start();
+    }
 
     // Sampled from the catalogue, never maintained by inc/dec: an arithmetic
     // gauge drifts on every restart, and a drifting capacity number is worse

@@ -485,23 +485,41 @@ describe('audit-service composition root', () => {
     expect(order).toEqual([]);
   });
 
-  it('starts both consumers on init, the projector first', async () => {
-    const order: string[] = [];
-    const module = new AppModule(
-      startable('projector', order) as unknown as DomainProjectorConsumer,
-      startable('trail', order) as unknown as AuditTrailConsumer,
-      startable('replay', order) as unknown as OpsReplayConsumer,
-      startable('evidence', order) as unknown as TenderEvidenceConsumer,
-      startable('rfqEvidence', order) as unknown as RfqEvidenceConsumer,
-      idleRepository,
-      providerFor(ENV).useFactory?.() as AuditEnv,
-      runtimeRole,
-    );
+  it.each([
+    // Insurance adds no service beyond the shared core.
+    { modules: ['insurance'], rfq: false },
+    { modules: ['parts'], rfq: false },
+    { modules: ['procurement'], rfq: false },
+    { modules: ['procurement', 'rfq'], rfq: true },
+    { modules: ['parts', 'procurement', 'rfq'], rfq: true },
+  ])(
+    'starts only the consumers selected by the validated profile $modules',
+    async ({ modules, rfq }) => {
+      process.env.RASTA_PROVINCE_PROFILE = profile(...modules);
+      const env = providerFor(ENV).useFactory?.() as AuditEnv;
+      // A later change to the raw environment must not change the validated selection.
+      process.env.RASTA_PROVINCE_PROFILE = rfq
+        ? profile('procurement')
+        : profile('procurement', 'rfq');
+      const order: string[] = [];
+      const module = new AppModule(
+        startable('projector', order) as unknown as DomainProjectorConsumer,
+        startable('trail', order) as unknown as AuditTrailConsumer,
+        startable('replay', order) as unknown as OpsReplayConsumer,
+        startable('evidence', order, true) as unknown as TenderEvidenceConsumer,
+        startable('rfqEvidence', order, !rfq) as unknown as RfqEvidenceConsumer,
+        idleRepository,
+        env,
+        runtimeRole,
+      );
 
-    await module.onModuleInit();
+      await module.onModuleInit();
 
-    expect(order).toEqual(['projector', 'trail', 'replay', 'evidence', 'rfqEvidence']);
-  });
+      const core = ['projector', 'trail', 'replay'];
+      expect(order).toEqual(rfq ? [...core, 'rfqEvidence'] : core);
+      expect(samplerStops).toHaveLength(1);
+    },
+  );
 
   it('propagates a required projector topic failure before starting other consumers', async () => {
     process.env.RASTA_PROVINCE_PROFILE = profile('parts');
@@ -592,7 +610,8 @@ describe('audit-service composition root', () => {
 
     await expect(module.onModuleInit()).rejects.toThrow(/does not host this topic-partition/);
 
-    expect(order).toEqual(['projector', 'trail', 'replay', 'evidence', 'rfqEvidence']);
+    expect(order).toEqual(['projector', 'trail', 'replay', 'rfqEvidence']);
+    expect(samplerStops).toHaveLength(0);
   });
 
   it('stops its capacity sampler on shutdown', async () => {
