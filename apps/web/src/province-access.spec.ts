@@ -294,7 +294,48 @@ it.each([
 });
 
 it.each([
+  { modules: ['procurement', 'rfq'], path: '/v1/aggregations/A1%2Frfq' },
+  { modules: ['procurement'], path: '/v1/aggregations/A1%2fB/cancel' },
+  {
+    modules: ['parts', 'inventory', 'return-shipments'],
+    path: '/v1/returns/R1%2Fdispatch-reconciliation',
+  },
+] as const)('preserves $path and its retry key when enabled', async ({ modules, path }) => {
+  restart(...modules);
+  const { writeThroughGateway } = await import('./server/write');
+  const fetchImpl = jest.fn<Promise<Response>, Parameters<typeof fetch>>(async () =>
+    Response.json({ code: 'FORBIDDEN', message: 'Denied' }, { status: 403 }),
+  );
+  const submissionId = mintSubmissionId(session);
+  const send = () =>
+    writeThroughGateway(session, {
+      path,
+      body: {},
+      submissionId,
+      schema: z.object({}),
+      mapping: { paths: {} },
+      fetchImpl,
+    });
+  await expect(send()).resolves.toMatchObject({ kind: 'FORBIDDEN' });
+  await expect(send()).resolves.toMatchObject({ kind: 'FORBIDDEN' });
+  expect(fetchImpl).toHaveBeenCalledTimes(2);
+  for (const [url, init] of fetchImpl.mock.calls) {
+    expect(String(url)).toBe(baseUrl + path);
+    expect(init?.method).toBe('POST');
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+    expect(headers.get('x-organization-id')).toBe(session.organizationId);
+    expect(headers.get('idempotency-key')).toBe(submissionId);
+  }
+});
+
+it.each([
   ['procurement', '/v1/rfqs', '/v1/aggregations/A1/rfq'],
+  ['procurement', '/v1/aggregations/A1%2Frfq', '/v1/aggregations/A1%2Frfq'],
+  ['parts', '/v1/returns/R1%2Fdispatch-reconciliation', '/v1/returns/R1%2Fdispatch-reconciliation'],
+  // Splitting the ID must not hide an operation already visible in the original path.
+  ['procurement', '/v1/aggregations/A1%2fB/rfq', '/v1/aggregations/A1%2fB/rfq'],
+  ['parts', '/v1/assets/A1%2finsurance-claims', '/v1/assets/A1%2finsurance-policies'],
   ['procurement', '/v1/rfqs/R1', '/v1/rfqs/R1/quotations'],
   ['procurement', '/v1/products', '/v1/orders'],
   ['procurement', '/v1/warehouses?limit=1', '/v1/warehouses'],
