@@ -1,5 +1,6 @@
 import { visiblePortalNavigation } from '@/app/PortalSidebar';
 import { AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS } from '@/app/nav';
+import { ownValue } from '@/lib/own-key';
 import { fetchOrganization, fetchOrganizationDirectory } from '@/server/organizations';
 import type { WebSession } from '@/server/session';
 import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
@@ -94,7 +95,7 @@ export async function loadSearchCatalog(
       title: label,
       href,
       group: 'module',
-      aliases: MODULE_ALIASES[destination],
+      aliases: ownValue(MODULE_ALIASES, destination),
     }));
   const visiblePaths = new Set(modules.map(({ href }) => href));
   const operationalReads = readOperationalSearchSources(session, visiblePaths);

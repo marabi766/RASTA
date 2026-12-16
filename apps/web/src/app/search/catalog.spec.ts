@@ -1,5 +1,6 @@
 /** @jest-environment node */
 
+import type { PortalItem } from '@/app/nav';
 import { fetchAssets, type AssetPage } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
 import { fetchProjects } from '@/server/projects';
@@ -8,6 +9,7 @@ import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 
 import { loadSearchCatalog } from './catalog';
+import { searchEntries } from './match';
 
 jest.mock('@/server/organizations', () => ({
   fetchOrganization: jest.fn(),
@@ -24,7 +26,7 @@ const operational = [
   { href: '/projects', label: 'پروژه‌ها' },
   { href: '/inventory', label: 'انبارها' },
 ];
-let mockVisibleLinks = baseline;
+let mockVisibleLinks: PortalItem[] = baseline;
 jest.mock('@/app/PortalSidebar', () => ({ visiblePortalNavigation: () => mockVisibleLinks }));
 jest.mock('@/server/assets', () => ({ fetchAssets: jest.fn() }));
 jest.mock('@/server/projects', () => ({ fetchProjects: jest.fn() }));
@@ -83,6 +85,24 @@ function successfulOrganization(id: string, name: string): Awaited<ReturnType<ty
     },
   };
 }
+
+describe('module aliases in the search catalog', () => {
+  it.each(['__proto__', 'constructor', 'toString', 'unknown-module'])(
+    'keeps %s alias-free while preserving visible marketplace results',
+    async (destination) => {
+      mockVisibleLinks = [
+        { href: '/other', label: 'سایر', destination },
+        { href: '/marketplace', label: 'بازار' },
+      ];
+      const { entries } = await loadSearchCatalog(makeSession('ORG_SEARCH', ['PROCUREMENT_USER']));
+
+      expect(entries.map(({ id }) => id)).toEqual([destination, '/marketplace']);
+      expect(entries[0]?.aliases).toBeUndefined();
+      expect(entries[1]?.aliases).toEqual(['بازارچه', 'کالا', 'خدمات', 'خرید کالا', 'خرید مستقیم قطعات']);
+      expect(searchEntries(entries, 'خرید مستقیم قطعات')).toEqual([entries[1]]);
+    },
+  );
+});
 
 describe('organization permission in the search catalog', () => {
   it('skips the directory when the organization destination is hidden for a platform admin', async () => {
