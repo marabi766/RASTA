@@ -16,6 +16,7 @@ export const REFUSAL_AREAS = {
   rfqIssue: 'RFQ cannot be issued',
   rfqClose: 'RFQ cannot be closed',
   rfqCancellation: 'RFQ cannot be cancelled',
+  qualification: 'Qualification refused',
   quotation: 'Quotation refused',
 } as const;
 export type RefusalArea = keyof typeof REFUSAL_AREAS;
@@ -102,6 +103,7 @@ export const REFUSAL_REASONS = {
     RFQ_NOT_CANCELLABLE: 422,
   },
   /** Submitting, revising and withdrawing a quotation (ADR-070 § 4, plan PR 8). */
+  qualification: { SUPPLIER_NOT_ELIGIBLE: 422 },
   quotation: {
     /**
      * The RFQ is not PUBLISHED, or the database clock read after the RFQ's share lock is at or past

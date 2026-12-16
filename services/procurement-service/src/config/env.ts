@@ -279,6 +279,18 @@ export const procurementEnvSchema = baseEnvSchema
       .prefault('ORGANIZATION_ADMIN')
       .pipe(roleList('PROCUREMENT_AGGREGATION_SETTING_ROLES', { min: 1 })),
 
+    PROCUREMENT_RFQ_EVALUATOR_ROLES: z
+      .string()
+      .prefault('ORGANIZATION_ADMIN')
+      .pipe(roleList('PROCUREMENT_RFQ_EVALUATOR_ROLES', { min: 1 }))
+      .refine((roles) => !roles.some((role) => role === 'SUPPLIER' || role === 'UNION_ADMIN'), {
+        message: fixed('Only buyer roles may evaluate quotations'),
+      }),
+    PROCUREMENT_COI_RULES: z
+      .string()
+      .prefault('SELECTOR_NOT_EVALUATOR')
+      .pipe(commaList())
+      .pipe(z.array(z.enum(['SELECTOR_NOT_EVALUATOR', 'EVALUATOR_NOT_RFQ_ISSUER']))),
     PROCUREMENT_RFQ_OPEN_ROLES: z
       .string()
       .prefault('ORGANIZATION_ADMIN')

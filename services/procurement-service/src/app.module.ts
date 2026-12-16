@@ -61,6 +61,8 @@ import { ENV, LOGGER, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from './tokens';
 import { AggregationRfqController, RfqController } from './rfq/rfq.controller';
 import { RfqRepository } from './rfq/rfq.repository';
 import { RfqClose } from './rfq/rfq-close';
+import { RfqQualificationController } from './rfq/qualification.controller';
+import { RfqQualificationService } from './rfq/qualification.service';
 import { RfqOpeningService } from './rfq/opening.service';
 import { RfqOpeningController } from './rfq/opening.controller';
 import { OpeningMemberships } from './rfq/opening-memberships.client';
@@ -121,6 +123,7 @@ import {
     AggregationController,
     AggregationRfqController,
     RfqController,
+    RfqQualificationController,
     RfqOpeningController,
     QuotationController,
     AggregationSettingController,
@@ -213,6 +216,7 @@ import {
     QuotationRepository,
     rfqEvidenceClientProvider,
     OpeningMemberships,
+    RfqQualificationService,
     RfqOpeningService,
     QuotationService,
     {

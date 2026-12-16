@@ -39,6 +39,8 @@ import { EnvKekProvider, type RequestDigestContext } from './key-provider';
 import { OpeningMemberships } from './opening-memberships.client';
 import { RfqOpeningController } from './opening.controller';
 import { RfqOpeningService } from './opening.service';
+import { RfqQualificationController } from './qualification.controller';
+import { RfqQualificationService } from './qualification.service';
 import { closeProof } from './replay';
 import { RfqClose } from './rfq-close';
 import { AggregationRfqController, CLOSE_RFQ_ENDPOINT, RfqController } from './rfq.controller';
@@ -312,15 +314,18 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
   const transaction = async (work: (tx: object) => Promise<unknown>) => work(tx);
   const keys = new EnvKekProvider(`test:${randomBytes(32).toString('base64')}`, 'test');
   const open = jest.fn();
+  const qualify = jest.fn();
   const module = await Test.createTestingModule({
     controllers: [
       AggregationRfqController,
       RfqController,
       QuotationController,
       RfqOpeningController,
+      RfqQualificationController,
     ],
     providers: [
       { provide: RfqOpeningService, useValue: { open } },
+      { provide: RfqQualificationService, useValue: { qualify } },
       {
         provide: OpeningMemberships,
         useValue: {
@@ -379,9 +384,11 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     receiptSnapshot,
     enqueue,
     open,
+    qualify,
     calls: [
       memberships,
       open,
+      qualify,
       execute,
       findAggregation,
       receipt,
@@ -400,6 +407,41 @@ function api(app: INestApplication, org: string) {
     .set('Authorization', `Bearer ${org}`)
     .set('Idempotency-Key', 'test-key');
 }
+
+it('requires authentication, a key and a strict qualification decision', async () => {
+  const { app, qualify } = await start(profile('procurement', 'rfq'));
+  const path = detail + '/evaluations';
+  const body = { kind: 'QUALIFICATION', quotationId, qualified: true };
+  const result = {
+    rfqId,
+    quotationId,
+    decision: 'QUALIFIED',
+    revision: 1,
+    decidedAt: rfq.issuedAt.toISOString(),
+  };
+  try {
+    await request(app.getHttpServer()).post(path).send(body).expect(401);
+    await request(app.getHttpServer())
+      .post(path)
+      .set('Authorization', 'Bearer ' + buyer)
+      .send(body)
+      .expect(400);
+    await api(app, buyer)
+      .post(path)
+      .send({ ...body, qualified: false })
+      .expect(400);
+    await api(app, buyer)
+      .post(path)
+      .send({ ...body, actorId: 'USR_OTHER' })
+      .expect(400);
+    expect(qualify).not.toHaveBeenCalled();
+    qualify.mockResolvedValueOnce(result);
+    await api(app, buyer).post(path).send(body).expect(201, result);
+    expect(qualify).toHaveBeenCalledWith(rfqId, body, expect.objectContaining({ key: 'test-key' }));
+  } finally {
+    await app.close();
+  }
+});
 
 it('requires authentication, a key and a strict proposal before forwarding an opening command', async () => {
   const { app, open } = await start(profile('procurement', 'rfq'));
@@ -1680,6 +1722,10 @@ it.each([
 ])('blocks every RFQ route without storage or replay for profile %#', async (raw) => {
   const { app, calls } = await start(raw);
   try {
+    await api(app, buyer)
+      .post(detail + '/evaluations')
+      .send({ kind: 'QUALIFICATION', quotationId, qualified: true })
+      .expect(403);
     await api(app, buyer)
       .post(detail + '/open-quotations')
       .send({ expectedVersion: 2 })

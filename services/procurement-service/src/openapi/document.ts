@@ -35,6 +35,13 @@ import {
   quotationReceiptViewSchema,
   withdrawQuotationSchema,
 } from '../quotation/dto';
+import { RfqQualificationController } from '../rfq/qualification.controller';
+import { RfqQualificationService } from '../rfq/qualification.service';
+import {
+  QUALIFY_ENDPOINT,
+  qualificationSchema,
+  qualificationResultSchema,
+} from '../rfq/qualification.dto';
 import { RfqOpeningService } from '../rfq/opening.service';
 import { RfqOpeningController } from '../rfq/opening.controller';
 import {
@@ -95,6 +102,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   'GET /v1/rfqs': { status: '200', schema: cursorPageOf(rfqViewSchema) },
   'GET /v1/rfqs/{id}': { status: '200', schema: rfqViewSchema },
   'POST /v1/rfqs/{id}/close': { status: '200', schema: rfqViewSchema },
+  [QUALIFY_ENDPOINT]: { status: '201', schema: qualificationResultSchema },
   [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
   'POST /v1/rfqs/{id}/cancel': { status: '200', schema: rfqViewSchema },
   'GET /v1/rfqs/{id}/quotations/mine': { status: '200', schema: quotationReceiptViewSchema },
@@ -112,6 +120,7 @@ const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/aggregations/{id}/cancel': cancelAggregationSchema,
   'POST /v1/aggregation-settings': recordAggregationSettingSchema,
   'POST /v1/aggregations/{id}/rfq': issueRfqSchema,
+  [QUALIFY_ENDPOINT]: qualificationSchema,
   [OPEN_ENDPOINT]: openQuotationsSchema,
   'POST /v1/rfqs/{id}/cancel': cancelRfqSchema,
   'PUT /v1/rfqs/{id}/quotations/mine': putQuotationSchema,
@@ -140,6 +149,7 @@ const RFQ_BUYER_CHECKS: ReadonlySet<string> = new Set([
  */
 const UPSTREAM_COMMANDS: ReadonlySet<string> = new Set([
   OPEN_ENDPOINT,
+  QUALIFY_ENDPOINT,
   'POST /v1/aggregations/{id}/rfq',
   // A quotation asks for the supplier's own standing (plan PR 8), and needs a configured KEK.
   'PUT /v1/rfqs/{id}/quotations/mine',
@@ -154,6 +164,7 @@ const REFUSAL_AREA_OF: Record<string, RefusalArea> = {
   'POST /v1/rfqs/{id}/close': 'rfqClose',
   'POST /v1/rfqs/{id}/cancel': 'rfqCancellation',
   'PUT /v1/rfqs/{id}/quotations/mine': 'quotation',
+  [QUALIFY_ENDPOINT]: 'qualification',
   'POST /v1/rfqs/{id}/quotations/mine/withdraw': 'quotation',
 };
 
@@ -268,6 +279,7 @@ export function buildProcurementOpenApiDocument(app: INestApplication): OpenAPIO
     AggregationController,
     AggregationRfqController,
     RfqController,
+    RfqQualificationController,
     RfqOpeningController,
     QuotationController,
     AggregationSettingController,
@@ -276,6 +288,7 @@ export function buildProcurementOpenApiDocument(app: INestApplication): OpenAPIO
     { provide: ProcurementAccess, useValue: {} },
     { provide: ENV, useValue: {} },
     { provide: DemandService, useValue: {} },
+    { provide: RfqQualificationService, useValue: {} },
     { provide: RfqOpeningService, useValue: {} },
     { provide: RfqService, useValue: {} },
     { provide: QuotationService, useValue: {} },

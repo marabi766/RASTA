@@ -318,6 +318,20 @@ procurement در organization-service در PR 11) ولی امتیازی را ع�
 
 ### PR 10 — ارزیابی (`L`)
 
+بخش پیاده‌شدهٔ احراز صلاحیت در `POST /v1/rfqs/{id}/evaluations` با `kind=QUALIFICATION` فقط
+پیشنهاد بازگشایی‌شده و پس‌گرفته‌نشده را در `EVALUATING` می‌پذیرد. نقش ارزیاب خریدار
+(`PROCUREMENT_RFQ_EVALUATOR_ROLES`، پیش‌فرض `ORGANIZATION_ADMIN`) و تعارض با پیشنهاددهندگان
+هم در توکن و هم در عضویت جاری بررسی می‌شود. `EVALUATOR_NOT_RFQ_ISSUER` در
+`PROCUREMENT_COI_RULES` صادرکننده را نیز کنار می‌گذارد. برای احراز مثبت، استعلام جاری
+`GOODS_SUPPLY` پیش از تراکنش انجام می‌شود. زیر قفل استعلام خرید، وضعیت، نسخه و تازگی
+پاسخ‌ها دوباره بررسی می‌شود. رد پیشنهاد به کد دلیل از فهرست بسته نیاز دارد.
+
+تا ایجاد جدول اختصاصی، سرویس برای هر پیشنهاد یک رسید امضاشده در فضای داخلی
+`internal:rfq-qualification:v1` جدول `IdempotencyKey` درج می‌کند و آن را تغییر نمی‌دهد.
+جلوگیری مستقل از ویرایش یا حذف مستقیم در پایگاه داده به تغییر طرح و تریگر نیاز دارد.
+رویداد `RFQ_QUALIFICATION` برای تصمیم، شناسهٔ پیشنهاد و نتیجه و برای منع عملیات،
+کد خطا را همراه شناسه‌های خریدار، کاربر و استعلام و نسخهٔ آن ثبت می‌کند. قیمت و دلیل رد منتشر نمی‌شوند.
+
 - `quotation_qualification`، `quotation_evaluation`، `quotation_evaluation_score`، کناره‌گیری (همه الحاقی، Trigger با `FOR SHARE`)؛ `evaluate` و
   `GET /v1/rfqs/{id}/evaluation` (ماتریس، `ready`، `readinessBlockedBy`)؛ `QUOTATIONS_EVALUATED` بی امتیاز.
 - آزمون: همان مجموعهٔ CON-002 PR 9 (یک شخص یک ارزیاب، هویت نامعلوم، جمع بیش از 2^53، تساوی).

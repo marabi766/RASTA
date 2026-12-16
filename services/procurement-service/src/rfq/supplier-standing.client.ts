@@ -75,7 +75,7 @@ const standingAudit = new Logger('SupplierStandingAudit');
 /** One refusal per authorized command, even when several invitee reads fail together.
  * No outbox entry or supplier history for an unconfirmed standing. */
 export async function withStandingAudit<T>(
-  command: 'issue' | 'submit' | 'revise',
+  command: 'issue' | 'submit' | 'revise' | 'qualify',
   targetId: string,
   check: () => Promise<T>,
 ): Promise<T> {

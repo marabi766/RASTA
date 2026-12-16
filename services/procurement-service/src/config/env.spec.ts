@@ -32,6 +32,16 @@ const load = (overrides: NodeJS.ProcessEnv = {}) => loadProcurementEnv({ ...base
 describe('the provisional defaults (Q-10, Q-119, ADR-070 § 2)', () => {
   const env = load();
 
+  it('limits qualification to buyer admins by default and allows the issuer conflict rule', () => {
+    expect(env.PROCUREMENT_RFQ_EVALUATOR_ROLES).toEqual(['ORGANIZATION_ADMIN']);
+    expect(env.PROCUREMENT_COI_RULES).toEqual(['SELECTOR_NOT_EVALUATOR']);
+    expect(
+      load({
+        PROCUREMENT_COI_RULES: 'SELECTOR_NOT_EVALUATOR, EVALUATOR_NOT_RFQ_ISSUER',
+      }).PROCUREMENT_COI_RULES,
+    ).toEqual(['SELECTOR_NOT_EVALUATOR', 'EVALUATOR_NOT_RFQ_ISSUER']);
+  });
+
   it('lets the buyer’s PROCUREMENT_USER and ORGANIZATION_ADMIN register and read demands', () => {
     expect(env.PROCUREMENT_DEMAND_ROLES).toEqual(['PROCUREMENT_USER', 'ORGANIZATION_ADMIN']);
   });
@@ -176,6 +186,10 @@ describe('overrides', () => {
       { PROCUREMENT_RFQ_ISSUER_ROLES: 'ORGANIZATION_ADMIN,SYSTEM_ADMIN' },
     ],
     ['an empty RFQ issuer role list', { PROCUREMENT_RFQ_ISSUER_ROLES: '' }],
+    ['a supplier evaluator', { PROCUREMENT_RFQ_EVALUATOR_ROLES: 'SUPPLIER' }],
+    ['a union evaluator', { PROCUREMENT_RFQ_EVALUATOR_ROLES: 'UNION_ADMIN' }],
+    ['an empty evaluator list', { PROCUREMENT_RFQ_EVALUATOR_ROLES: '' }],
+    ['an unknown conflict rule', { PROCUREMENT_COI_RULES: 'UNKNOWN' }],
     ['AUDITOR among the setting roles', { PROCUREMENT_AGGREGATION_SETTING_ROLES: 'AUDITOR' }],
     [
       'SYSTEM_ADMIN among the setting roles: the operator does not write a tenant’s configuration',

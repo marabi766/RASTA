@@ -61,6 +61,14 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     withdrawnBy: 'USR_1',
     withdrawnAt: AT,
   },
+  RFQ_QUALIFICATION: {
+    actorId: 'USR_2',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 3,
+    quotationId: 'QOT_1',
+    outcome: 'QUALIFIED',
+  },
   QUOTATIONS_OPENED: {
     actorId: 'USR_2',
     proposedBy: 'USR_1',
@@ -238,6 +246,7 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       'RFQ_BUYER_LIST_DENIED',
       'RFQ_CANCELLATION_DENIED',
       'RFQ_OPENING',
+      'RFQ_QUALIFICATION',
       'QUOTATIONS_OPENED',
     ];
     expect(Object.keys(PROCUREMENT_EVENTS)).toEqual(names);
@@ -263,6 +272,29 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       }
     },
   );
+
+  it('keeps prices, reasons and supplier identifiers out of qualification events', () => {
+    for (const extra of [
+      { price: '123' },
+      { reasonCode: 'OTHER' },
+      { supplierOrganizationId: 'ORG_2' },
+    ]) {
+      expect(() =>
+        validateProcurementPayload('RFQ_QUALIFICATION', {
+          ...PUBLISHED.RFQ_QUALIFICATION,
+          ...extra,
+        }),
+      ).toThrow();
+    }
+    const denial = { ...PUBLISHED.RFQ_OPENING, outcome: 'DENIED', refusalCode: 'FORBIDDEN' };
+    expect(() => validateProcurementPayload('RFQ_QUALIFICATION', denial)).not.toThrow();
+    expect(() =>
+      validateProcurementPayload('RFQ_QUALIFICATION', {
+        ...denial,
+        refusalCode: 'private detail',
+      }),
+    ).toThrow();
+  });
 
   it('requires a closed platform error code for a denied opening', () => {
     const denial = { ...PUBLISHED.RFQ_OPENING, outcome: 'DENIED' };
