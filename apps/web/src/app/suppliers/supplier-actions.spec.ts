@@ -255,6 +255,52 @@ beforeEach(() => {
 
 afterEach(() => useUnresolvedStore(undefined));
 
+describe.each(CASES.filter(({ command }) => command === 'SUSPEND' || command === 'REINSTATE'))(
+  '$command — ambiguous supplier detail',
+  (testCase) => {
+    it('keeps the signed supplier on hold across fresh forms without a success redirect', async () => {
+      const actual = jest.requireActual<typeof import('@/server/supplier-commands')>(
+        '@/server/supplier-commands',
+      );
+      const open = {
+        id: OPEN_EPISODE_ID,
+        suspendedAt: '2026-10-22T08:00:00.000Z',
+        reinstatedAt: null,
+        open: true,
+      };
+      const receipt = {
+        id: testCase.command === 'SUSPEND' ? OTHER_SUPPLIER_ID : SUPPLIER_ID,
+        status: 'ACTIVE',
+        suspensions: [open],
+      };
+      const gateway = jest.fn(async () => Response.json(receipt));
+      if (testCase.command === 'SUSPEND') {
+        suspendSupplier.mockImplementationOnce((session, id, body) =>
+          actual.suspendSupplier(session, id, body, gateway),
+        );
+      } else {
+        reinstateSupplier.mockImplementationOnce((session, id, body) =>
+          actual.reinstateSupplier(session, id, body, gateway),
+        );
+      }
+
+      const submit = () => testCase.submit(SUPPLIER_ID, formData(testCase));
+      expect(await submit()).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
+      expect(await readUnresolved(SESSION, supplierWriteScope(SUPPLIER_ID))).toMatchObject({
+        kind: 'PENDING',
+        request: { inFlight: false },
+      });
+      expect(await readUnresolved(SESSION, supplierWriteScope(OTHER_SUPPLIER_ID))).toEqual({
+        kind: 'NONE',
+      });
+      expect(await submit()).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
+      expect(gateway).toHaveBeenCalledTimes(1);
+      expect(sent()).toHaveLength(1);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+  },
+);
+
 describe.each(CASES)('$command', (testCase) => {
   describe('what is refused before anything is sent', () => {
     it('refuses a post with no session', async () => {

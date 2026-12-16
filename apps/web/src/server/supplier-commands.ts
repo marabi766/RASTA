@@ -23,6 +23,7 @@ import {
 } from '@/lib/supplier-commands';
 import { SUPPLIER_CAPABILITIES, type SupplierCapability } from '@/lib/supplier-fields';
 
+import { utcInstant } from './instant';
 import { tokenMemberships } from './realm-roles';
 import type { WebSession } from './session';
 import { sessionAuthority, type SessionTokens } from './session-organization';
@@ -309,6 +310,52 @@ export const rejectQualification = (
     fetchImpl,
   });
 
+const receiptId = z
+  .string()
+  .min(1)
+  .refine((id) => id === id.trim());
+const receiptEpisode = z
+  .object({
+    id: receiptId,
+    suspendedAt: utcInstant,
+    reinstatedAt: utcInstant.nullable(),
+    open: z.boolean(),
+  })
+  .refine(({ open, suspendedAt, reinstatedAt }) =>
+    reinstatedAt === null ? open : !open && Date.parse(reinstatedAt) >= Date.parse(suspendedAt),
+  );
+
+/**
+ * The service reads the full detail after commit. A later transition can already
+ * be visible, so only the immediate successor of the signed history is proof.
+ * Keep private reasons and the history itself out of the action result.
+ */
+function suspensionAnswer(
+  supplierId: string,
+  expected:
+    | { status: 'SUSPENDED'; latestSuspensionId: string | null }
+    | { status: 'ACTIVE'; suspensionId: string },
+): z.ZodType<WrittenSupplier> {
+  return z
+    .object({
+      id: receiptId.refine((id) => id === supplierId),
+      status: z.literal(expected.status),
+      suspensions: z.array(receiptEpisode).min(1),
+    })
+    .refine(({ suspensions }) => {
+      if (new Set(suspensions.map(({ id }) => id)).size !== suspensions.length) return false;
+      const latest = latestSuspensionIdOf(suspensions);
+      const open = suspensions.filter((episode) => episode.open);
+      if (expected.status === 'ACTIVE') {
+        return open.length === 0 && latest === expected.suspensionId;
+      }
+      if (open.length !== 1 || open[0]?.id !== latest) return false;
+      const prior = suspensions.filter((episode) => !episode.open);
+      return latestSuspensionIdOf(prior) === expected.latestSuspensionId;
+    })
+    .transform(({ id }) => ({ id }));
+}
+
 export const suspendSupplier = (
   session: WebSession,
   supplierId: string,
@@ -319,7 +366,10 @@ export const suspendSupplier = (
     path: `${supplierPath(supplierId)}/suspend`,
     body,
     idempotency: 'NONE',
-    schema: answerSchema,
+    schema: suspensionAnswer(supplierId, {
+      status: 'SUSPENDED',
+      latestSuspensionId: body.latestSuspensionId,
+    }),
     mapping: REASON_FIELD_MAPPING,
     fetchImpl,
   });
@@ -334,7 +384,7 @@ export const reinstateSupplier = (
     path: `${supplierPath(supplierId)}/reinstate`,
     body,
     idempotency: 'NONE',
-    schema: answerSchema,
+    schema: suspensionAnswer(supplierId, { status: 'ACTIVE', suspensionId: body.suspensionId }),
     mapping: REASON_FIELD_MAPPING,
     fetchImpl,
   });
