@@ -9,6 +9,7 @@ import type { WebSession } from '@/server/session';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { submitRfqClose } from './close-actions';
+import { submitQuotation } from './quotation-actions';
 import RfqPage from './page';
 
 let mockDemandRoles: string | undefined;
@@ -119,6 +120,10 @@ async function closeForm(): Promise<FormData> {
   const html = await detail();
   expect(html).toContain('بستن استعلام');
   expect(html).not.toContain(privateText);
+  return protectedFields(html);
+}
+
+function protectedFields(html: string): FormData {
   const form = new FormData();
   for (const field of [CSRF_FIELD, BASELINE_FIELD]) {
     const value = html.match(new RegExp(`name="${field}" value="([^"]+)"`))?.[1];
@@ -252,7 +257,7 @@ it.each([
   });
   expect(html).toContain('product-marker');
   expect(html).not.toContain('بستن استعلام');
-  expect(html).not.toContain(BASELINE_FIELD);
+  if (viewer.organizationId === rfq.organizationId) expect(html).not.toContain(BASELINE_FIELD);
   expect(html).not.toContain(privateText);
 });
 
@@ -295,4 +300,269 @@ it.each([CSRF_FIELD, BASELINE_FIELD])('refuses absent, forged and duplicate %s',
   form.append(field, value);
   expect(await submitRfqClose(null, form)).toMatchObject({ kind: 'RELOAD' });
   expect(gateway).not.toHaveBeenCalled();
+});
+
+describe('invited supplier quotation', () => {
+  const quote = {
+    quotationId: 'QOT-1',
+    rfqId: rfq.id,
+    status: 'SUBMITTED',
+    revision: 1,
+    receivedAt: rfq.issuedAt,
+    contentCommitment: 'a'.repeat(64),
+    receipt: 'b'.repeat(64),
+    withdrawnAt: null,
+  };
+  const path = 'http://gateway.test:3000/v1/rfqs/RFQ-1/quotations/mine';
+  const unit = '3074457345618258602';
+  beforeEach(() => {
+    jest.useFakeTimers({ now: Date.parse(rfq.issuedAt) });
+    session.mockResolvedValue(supplier);
+  });
+
+  async function draft(): Promise<FormData> {
+    answer(rfq);
+    const html = await detail();
+    expect(html).toContain('پیشنهاد محرمانه');
+    expect(html).toContain('answer.QUALITY');
+    expect(html).not.toContain(privateText);
+    const form = protectedFields(html);
+    form.set('operation', 'NEW');
+    form.set('unitPriceMinor', '۳۰۷۴۴۵۷۳۴۵۶۱۸۲۵۸۶۰۲');
+    form.set('answer.QUALITY', privateText + '\r\ne\u0301');
+    form.set('note', '  ' + privateText + '  ');
+    return form;
+  }
+
+  it('creates, replaces and finally withdraws the signed revision with separate keys', async () => {
+    const form = await draft();
+    const keys = new Set<string>();
+    const content = {
+      unitPriceMinor: unit,
+      answers: [{ criterionCode: 'QUALITY', answer: privateText + '\né' }],
+      note: privateText,
+    };
+    const revised = {
+      ...quote,
+      revision: 2,
+      receipt: 'c'.repeat(64),
+      contentCommitment: 'd'.repeat(64),
+    };
+    const withdrawn = { ...revised, status: 'WITHDRAWN', withdrawnAt: rfq.issuedAt };
+    for (const [response, body] of [
+      [quote, { content }],
+      [revised, { content, expectedRevision: 1 }],
+      [withdrawn, { expectedRevision: 2 }],
+    ] as const) {
+      answer(rfq);
+      answer(response);
+      const result = await submitQuotation(null, form);
+      expect(result).toMatchObject({ kind: 'CONFIRMED', receipt: response });
+      if (result.kind !== 'CONFIRMED') throw new Error('receipt missing');
+      expect(JSON.stringify(result)).not.toContain(privateText);
+      const [url, init] = gateway.mock.calls.at(-1)!;
+      const withdrawal = response.status === 'WITHDRAWN';
+      expect(String(url)).toBe(path + (withdrawal ? '/withdraw' : ''));
+      expect(init?.method).toBe(withdrawal ? 'POST' : 'PUT');
+      expect(JSON.parse(String(init?.body))).toEqual(body);
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + supplier.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG-B');
+      const key = headers.get('idempotency-key');
+      expect(key).toBeTruthy();
+      keys.add(String(key));
+      const deadline = Number(headers.get('idempotency-replay-deadline'));
+      expect(deadline).toBeGreaterThan(Date.now());
+      expect(deadline).toBeLessThanOrEqual(Date.parse(rfq.quotationClosingAt));
+      if (withdrawal) {
+        expect(result.next).toBeNull();
+        continue;
+      }
+      if (!result.next) throw new Error('missing next stamp');
+      form.set(BASELINE_FIELD, result.next.baseline);
+      form.set('operation', response.revision === 1 ? 'REVISE' : 'WITHDRAW');
+      form.set('expectedRevision', '۹');
+      answer(rfq);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+      form.set('expectedRevision', String(response.revision));
+      if (response.revision === 2) {
+        for (const name of ['unitPriceMinor', 'answer.QUALITY', 'note']) form.delete(name);
+        answer(rfq);
+        expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+        form.set('confirm', 'yes');
+      }
+    }
+    expect(keys.size).toBe(3);
+  });
+
+  it('requires an invitation at render and again at write, rejects buyer data or changed terms', async () => {
+    answer({ detail: privateText }, 404);
+    const denied = await detail();
+    expect(denied).not.toContain('answer.QUALITY');
+    expect(denied).not.toContain(privateText);
+    const form = await draft();
+    answer({ detail: privateText }, 404);
+    answer({ ...rfq, invitedSupplierOrganizationIds: ['ORG-C'] });
+    answer({ ...rfq, totalQuantity: 2 });
+    answer(closed);
+    for (let i = 0; i < 4; i++)
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway).toHaveBeenCalledTimes(4);
+    for (const [url] of gateway.mock.calls) expect(String(url)).not.toContain('/mine');
+  });
+
+  it('fails closed at the exclusive deadline, including an in-flight read', async () => {
+    jest.setSystemTime(Date.parse(rfq.quotationClosingAt) - 1);
+    const form = await draft();
+    gateway.mockImplementationOnce(async () => {
+      jest.setSystemTime(Date.parse(rfq.quotationClosingAt));
+      return Response.json(rfq);
+    });
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+    answer(rfq);
+    expect(await detail()).not.toContain('answer.QUALITY');
+  });
+
+  it('does not dispatch under changed authority, CSRF, organization or tampered tokens', async () => {
+    const form = await draft();
+    session.mockResolvedValueOnce(null);
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+    for (const viewer of [
+      member('ORG-C', 'SUPPLIER'),
+      buyer,
+      member('ORG-B', 'PROCUREMENT_USER'),
+      { ...supplier, subject: 'different' },
+      { ...supplier, organizationId: null },
+    ]) {
+      session.mockResolvedValueOnce(viewer);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+    }
+    for (const name of [CSRF_FIELD, BASELINE_FIELD]) {
+      const original = String(form.get(name));
+      form.append(name, original);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+      form.set(name, original + 'x');
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
+      form.set(name, original);
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each(['0', '1.2', '1e3', '1,000', '-1', '3074457345618258603', '9223372036854775808'])(
+    'rejects invalid or overflowing amounts (case %#)',
+    async (value) => {
+      const form = await draft();
+      form.set('unitPriceMinor', value);
+      answer(rfq);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+      expect(gateway).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects missing, duplicate, extra, oversized or misleading fields before PUT', async () => {
+    for (const [name, value] of [
+      ['answer.QUALITY', ''],
+      ['note', 'a'.repeat(2001)],
+      ['note', '\u202e' + privateText],
+      ['organizationId', 'ORG-C'],
+      ['expectedRevision', '1'],
+      ['operation', 'REVISE'],
+      ['answer.OTHER', privateText],
+      ['duplicate', ''],
+    ] as const) {
+      const form = await draft();
+      if (name === 'duplicate') form.append('unitPriceMinor', '2');
+      else form.set(name, value);
+      answer(rfq);
+      expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+      expect(gateway).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('counts UTF-8 bytes across answers that individually fit', async () => {
+    const criteria = Array.from({ length: 25 }, (_, i) => ({
+      ...rfq.criteria[0],
+      code: 'ITEM_' + i,
+      weightBp: 400,
+    }));
+    const large = { ...rfq, criteria };
+    answer(large);
+    const form = protectedFields(await detail());
+    form.set('operation', 'NEW');
+    form.set('unitPriceMinor', '1');
+    for (const { code } of criteria) form.set('answer.' + code, 'م'.repeat(2000));
+    answer(large);
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('suppresses private conflict details when another revision won', async () => {
+    const form = await draft();
+    form.set('operation', 'REVISE');
+    form.set('expectedRevision', '1');
+    answer(rfq);
+    answer({ code: 'CONFLICT', message: privateText, correlationId: 'corr-1' }, 409);
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'REJECTED' });
+  });
+
+  it('replays the exact request after uncertainty and never echoes private data into URLs, errors or logs', async () => {
+    const form = await draft();
+    const logs = [
+      jest.spyOn(console, 'error').mockImplementation(() => undefined),
+      jest.spyOn(console, 'warn').mockImplementation(() => undefined),
+      jest.spyOn(console, 'info').mockImplementation(() => undefined),
+      jest.spyOn(console, 'log').mockImplementation(() => undefined),
+    ];
+    try {
+      form.set('operation', 'REVISE');
+      form.set('expectedRevision', '۱');
+      answer(rfq);
+      answer({ detail: privateText }, 503);
+      const first = await submitQuotation(null, form);
+      expect(first.kind).toBe('UNCONFIRMED');
+      if (first.kind !== 'UNCONFIRMED') throw new Error('expected unresolved');
+      session.mockResolvedValueOnce(null);
+      expect(await submitQuotation(first, form)).toEqual(first);
+      session.mockResolvedValueOnce(member('ORG-C', 'SUPPLIER'));
+      expect(await submitQuotation(first, form)).toEqual(first);
+      expect(gateway).toHaveBeenCalledTimes(2);
+      for (const invalid of [
+        { ...quote, revision: 2, content: privateText },
+        quote,
+        { ...quote, rfqId: 'RFQ-2', revision: 2 },
+      ]) {
+        answer(rfq);
+        answer(invalid);
+        expect(await submitQuotation(first, form)).toEqual(first);
+      }
+      answer(rfq);
+      answer({ ...quote, revision: 2 });
+      const result = await submitQuotation(first, form);
+      expect(result.kind).toBe('CONFIRMED');
+      const sends = gateway.mock.calls.filter(([url]) => String(url) === path);
+      expect(sends).toHaveLength(5);
+      expect(
+        new Set(sends.map(([, init]) => new Headers(init?.headers).get('idempotency-key'))).size,
+      ).toBe(1);
+      expect(new Set(sends.map(([, init]) => String(init?.body))).size).toBe(1);
+      const visible = JSON.stringify([
+        first,
+        result,
+        gateway.mock.calls.map(([url]) => String(url)),
+        logs.map((log) => log.mock.calls),
+      ]);
+      expect(visible).not.toContain(privateText);
+      expect(
+        JSON.stringify([
+          first,
+          gateway.mock.calls.map(([url]) => String(url)),
+          logs.map((log) => log.mock.calls),
+        ]),
+      ).not.toContain(unit);
+    } finally {
+      for (const log of logs) log.mockRestore();
+    }
+  });
 });

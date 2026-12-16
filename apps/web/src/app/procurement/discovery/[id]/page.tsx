@@ -32,6 +32,8 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import { AggregationLink } from '../../ProcurementLinks';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
 import { RfqCloseForm } from './RfqCloseForm';
+import { mintQuotation, type QuotationFields } from '@/server/rfq-quotation';
+import { QuotationForm } from './QuotationForm';
 
 export const dynamic = 'force-dynamic';
 export default async function RfqPage(props: {
@@ -92,6 +94,7 @@ export default async function RfqPage(props: {
         ) : (
           <RfqDetails
             rfq={result.data}
+            quotationFields={side === 'SUPPLIER' ? mintQuotation(session, result.data) : null}
             closeFields={mintRfqClose(session, result.data)}
             showWindow={side === 'BUYER' && views.includes('aggregations')}
           />
@@ -106,9 +109,11 @@ const PERCENT_SCALE = 2;
 function RfqDetails({
   rfq,
   closeFields,
+  quotationFields,
   showWindow,
 }: {
   closeFields: RfqCloseFields | null;
+  quotationFields: QuotationFields | null;
   rfq: RfqDetail;
   showWindow: boolean;
 }): React.JSX.Element {
@@ -162,7 +167,7 @@ function RfqDetails({
       <Section
         headingId="rfq-criteria"
         title="معیارهای اعلام‌شده در استعلام"
-        description="این صفحه فقط مشخصات استعلام را نشان می‌دهد. محتوای پیشنهادها محرمانه است."
+        description="محتوای پیشنهادها محرمانه است."
       >
         <ul className="flex flex-col gap-3">
           {rfq.criteria.map((criterion) => (
@@ -183,6 +188,15 @@ function RfqDetails({
           ))}
         </ul>
       </Section>
+      {quotationFields && (
+        <Section headingId="rfq-quotation" title="پیشنهاد محرمانه">
+          <QuotationForm
+            key={quotationFields.baseline}
+            fields={quotationFields}
+            criteria={rfq.criteria}
+          />
+        </Section>
+      )}
     </div>
   );
 }
