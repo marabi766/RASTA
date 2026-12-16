@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
+import { prefixedIdSchema } from '@rasta/contracts';
 import { RastaError, currentActor, getContext } from '@rasta/nest-common';
-import type { DemandAggregation } from '../generated/prisma';
+import type { DemandAggregation, DemandRequest } from '../generated/prisma';
 import { ProcurementAccess, assertOwnedBy, type Acting } from '../access/access';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
@@ -12,10 +14,12 @@ import { SERVICE_NAME, type ProcurementEnv } from '../config/env';
 import { aggregationCancelledTotal, demandCommandsTotal } from '../observability/metrics';
 import { AggregationSettingService } from '../setting/setting.service';
 import { DemandRepository } from './demand.repository';
-import { closingInstant, type WindowOutcome } from './demand.state-machine';
+import { closingInstant, INITIAL_DEMAND_STATE, type WindowOutcome } from './demand.state-machine';
 import { countWindowEnded, WindowEnd } from './window-end';
 import {
   MAX_QUANTITY,
+  aggregationViewSchema,
+  demandViewSchema,
   type AggregationView,
   type CancelAggregationDto,
   type CursorPage,
@@ -29,6 +33,20 @@ import { toAggregationView, toDemandView } from './views';
 
 /** How many times a submission looks for or opens a window that another request keeps replacing. */
 const WINDOW_ATTEMPTS = 3;
+const SUBMISSION_VERSION = 1;
+const submissionResponse = demandViewSchema.extend({
+  id: prefixedIdSchema(ID_PREFIX.demandRequest),
+});
+
+function inconsistentReplay(): RastaError {
+  return RastaError.internal('Demand response is inconsistent');
+}
+
+/** Match the entire retained JSON, including nested fields, and return only the rebuilt view. */
+function verifiedReplay<T>(stored: unknown, expected: T): T {
+  if (!isDeepStrictEqual(stored, expected)) throw inconsistentReplay();
+  return expected;
+}
 
 /**
  * Demands and the windows they join (ADR-070 § 2, COM-007 PR 1).
@@ -319,18 +337,82 @@ export class DemandService {
    * Leave status and version to fresh commands so a retry can see its own completed operation.
    */
   async assertIssuerAggregationVisible(id: string): Promise<void> {
+    await this.issuerAggregation(id);
+  }
+
+  private async issuerAggregation(id: string): Promise<DemandAggregation> {
     const acting = this.access.assertRfqIssuer();
     const aggregation = await this.repository.findAggregation(id);
-    if (!aggregation) throw RastaError.notFound('DemandAggregation', id);
+    if (!aggregation || aggregation.id !== id) throw RastaError.notFound('DemandAggregation', id);
     assertOwnedBy(aggregation, acting, 'DemandAggregation');
+    return aggregation;
+  }
+
+  private async buyerDemand(id: string): Promise<DemandRequest> {
+    const acting = this.access.assertBuyer();
+    const demand = await this.repository.findDemand(id);
+    if (!demand || demand.id !== id) throw RastaError.notFound('DemandRequest', id);
+    assertOwnedBy(demand, acting, 'DemandRequest');
+    return demand;
   }
 
   async getDemand(id: string): Promise<DemandView> {
-    const acting = this.access.assertBuyer();
-    const demand = await this.repository.findDemand(id);
-    if (!demand) throw RastaError.notFound('DemandRequest', id);
-    assertOwnedBy(demand, acting, 'DemandRequest');
-    return toDemandView(demand);
+    return toDemandView(await this.buyerDemand(id));
+  }
+
+  /** Only the locator comes from storage. Immutable terms survive withdrawal, referral and lapse. */
+  async replaySubmission(dto: SubmitDemandDto, stored: unknown): Promise<DemandView> {
+    const parsed = submissionResponse.safeParse(stored);
+    if (!parsed.success) throw inconsistentReplay();
+    const row = await this.buyerDemand(parsed.data.id);
+    if (
+      row.submittedBy !== currentActor({ requirePlatformUserId: true }).userId ||
+      row.productId !== dto.productId ||
+      row.quantity !== dto.quantity ||
+      row.note !== (dto.note ?? null)
+    )
+      throw inconsistentReplay();
+    return verifiedReplay(stored, {
+      ...toDemandView(row),
+      status: INITIAL_DEMAND_STATE,
+      version: SUBMISSION_VERSION,
+      withdrawnAt: null,
+      withdrawReason: null,
+    });
+  }
+
+  async replayWithdrawal(id: string, dto: WithdrawDemandDto, stored: unknown): Promise<DemandView> {
+    const row = await this.buyerDemand(id);
+    if (
+      row.status !== 'WITHDRAWN' ||
+      !row.withdrawnAt ||
+      row.withdrawnBy !== currentActor({ requirePlatformUserId: true }).userId ||
+      row.withdrawReason !== dto.reason ||
+      row.version !== dto.expectedVersion + 1 ||
+      !demandViewSchema.safeParse(stored).success
+    )
+      throw inconsistentReplay();
+    return verifiedReplay(stored, toDemandView(row));
+  }
+
+  async replayCancellation(
+    id: string,
+    dto: CancelAggregationDto,
+    stored: unknown,
+  ): Promise<AggregationView> {
+    const row = await this.issuerAggregation(id);
+    if (
+      row.status !== 'CANCELLED' ||
+      !row.closedAt ||
+      !row.cancelledAt ||
+      row.rfqId !== null ||
+      row.cancelledBy !== currentActor({ requirePlatformUserId: true }).userId ||
+      row.cancelReason !== dto.reason ||
+      row.version !== dto.expectedVersion + 1 ||
+      !aggregationViewSchema.safeParse(stored).success
+    )
+      throw inconsistentReplay();
+    return verifiedReplay(stored, toAggregationView(row, this.env.RASTA_PROVINCE_PROFILE));
   }
 
   async listDemands(query: ListDemandsQuery): Promise<CursorPage<DemandView>> {

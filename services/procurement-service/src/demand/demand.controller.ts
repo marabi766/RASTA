@@ -109,7 +109,7 @@ export class DemandController {
       dto,
       201,
       (fence) => this.demands.submit(dto, fence),
-      (stored) => this.demands.assertDemandVisible(stored.id),
+      { project: (stored) => this.demands.replaySubmission(dto, stored) },
     );
     return result;
   }
@@ -163,7 +163,7 @@ export class DemandController {
       { id, ...dto },
       200,
       (fence) => this.demands.withdraw(id, dto, fence),
-      (stored) => this.demands.assertDemandVisible(stored.id),
+      { project: (stored) => this.demands.replayWithdrawal(id, dto, stored) },
     );
     return result;
   }
@@ -248,7 +248,7 @@ export class AggregationController {
       { id, ...dto },
       200,
       (fence) => this.demands.cancelAggregation(id, dto, fence),
-      (stored) => this.demands.assertIssuerAggregationVisible(stored.id),
+      { project: (stored) => this.demands.replayCancellation(id, dto, stored) },
     );
     return result;
   }

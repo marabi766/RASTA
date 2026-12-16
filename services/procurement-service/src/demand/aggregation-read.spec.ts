@@ -10,6 +10,7 @@ import {
 import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
+import type { DemandAggregation, DemandRequest } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
 import { ENV } from '../tokens';
 import { AggregationSettingController } from '../setting/setting.controller';
@@ -20,6 +21,7 @@ import { AggregationController, DemandController } from './demand.controller';
 import { DemandRepository } from './demand.repository';
 import { DemandService } from './demand.service';
 import { aggregationViewSchema } from './dto';
+import { toAggregationView, toDemandView } from './views';
 
 const buyer: RequestContext = {
   requestId: 'req-1',
@@ -30,6 +32,7 @@ const buyer: RequestContext = {
   organizationId: 'ORG-A',
   organizationIds: ['ORG-A'],
   userId: 'USR_1',
+  platformUserId: true,
 };
 
 // The same stored window predates every profile below. Reads must leave its link intact.
@@ -60,7 +63,11 @@ const path = '/v1/aggregations';
 
 const requests = '/v1/demand-requests';
 const settings = '/v1/aggregation-settings';
-const submit = { productId: 'PRD_01JABCDEFGHJKMNPQRSTVWXYZ3', quantity: 1 };
+const submit = {
+  productId: 'PRD_01JABCDEFGHJKMNPQRSTVWXYZ3',
+  quantity: 1,
+  note: 'buyer private note',
+};
 const reason = { expectedVersion: 1, reason: 'test reason' };
 const setting = {
   windowHours: 24,
@@ -68,18 +75,41 @@ const setting = {
   shortfallPolicy: 'CLOSE',
   expectedCurrentVersion: null,
 };
-const demand = {
+const demand: DemandRequest = {
   ...submit,
-  id: 'DMR_1',
+  id: 'DMD_01JABCDEFGHJKMNPQRSTVWXYZ3',
   organizationId: issued.organizationId,
   aggregationId: issued.id,
   submittedAt: issued.openedAt,
   status: 'SUBMITTED',
   version: 1,
-  note: 'buyer private note',
+  submittedBy: buyer.userId!,
+  submittedCorrelationId: buyer.correlationId,
+  createdAt: issued.openedAt,
+  updatedAt: issued.openedAt,
+  closedAt: null,
+  withdrawnBy: null,
   withdrawnAt: null,
   withdrawReason: null,
 };
+
+const withdrawn: DemandRequest = {
+  ...demand,
+  status: 'WITHDRAWN',
+  withdrawnAt: new Date('2026-01-01T10:00:00Z'),
+  withdrawnBy: buyer.userId!,
+  withdrawReason: reason.reason,
+  version: reason.expectedVersion + 1,
+};
+const cancel = { ...reason, expectedVersion: issued.version - 1 };
+const cancelled = {
+  ...issued,
+  status: 'CANCELLED',
+  rfqId: null,
+  cancelledAt: new Date('2026-01-03T00:00:00Z'),
+  cancelledBy: buyer.userId,
+  cancelReason: cancel.reason,
+} as DemandAggregation;
 
 async function startApp(
   profile: string | undefined,
@@ -116,11 +146,8 @@ async function startApp(
               _dto: unknown,
               _status: number,
               _work: unknown,
-              visible: (stored: typeof demand) => Promise<void>,
-            ) => {
-              await visible(demand);
-              return { result: demand, executed: false };
-            },
+              replay: { project(stored: unknown): Promise<unknown> },
+            ) => ({ result: await replay.project(toDemandView(demand)), executed: false }),
           ),
         },
       },
@@ -323,9 +350,27 @@ const grants = {
   PROCUREMENT_AGGREGATION_SETTING_ROLES: 'OPERATOR',
 };
 
-it.each([
+const commands = [
   {
     url: requests,
+    view: toDemandView(demand),
+    corrupt: [
+      { id: 'bad-id' },
+      { productId: 'PRD_other' },
+      { quantity: 2 },
+      { note: null },
+      { aggregationId: 'AGG_2' },
+      { status: 'LAPSED' },
+      { version: 2 },
+      { submittedAt: issued.closesAt.toISOString() },
+      { withdrawReason: reason.reason },
+    ],
+    mismatches: [
+      { productId: 'PRD_other' },
+      { quantity: 2 },
+      { note: null },
+      { submittedBy: 'USR_2' },
+    ],
     role: grants.PROCUREMENT_DEMAND_ROLES,
     body: submit,
     changed: { ...submit, quantity: 2 },
@@ -338,18 +383,91 @@ it.each([
     body: reason,
     changed: { ...reason, reason: 'changed reason' },
     id: demand.id,
+    view: toDemandView(withdrawn),
+    corrupt: [
+      { id: 'DMD_other' },
+      { withdrawnAt: null },
+      { withdrawReason: 'other reason' },
+      { status: 'SUBMITTED' },
+    ],
+    mismatches: [
+      { withdrawnBy: 'USR_2' },
+      { withdrawReason: 'other reason' },
+      { version: 3 },
+      { withdrawnAt: null },
+      { status: 'SUBMITTED' },
+    ],
     status: 200,
   },
   {
     url: `${path}/${issued.id}/cancel`,
     role: grants.PROCUREMENT_RFQ_ISSUER_ROLES,
-    body: reason,
-    changed: { ...reason, reason: 'changed reason' },
+    body: cancel,
+    changed: { ...cancel, reason: 'changed reason' },
     id: issued.id,
+    view: toAggregationView(cancelled, undefined),
+    corrupt: [
+      { id: 'AGG_2' },
+      { status: 'READY' },
+      { totalQuantity: 13 },
+      { rfqId: issued.rfqId },
+      { cancelReason: 'other reason' },
+      { cancelledAt: null },
+      { version: 5 },
+      {
+        setting: { ...toAggregationView(cancelled, undefined).setting, internal: 'private extra' },
+      },
+    ],
+    mismatches: [
+      { cancelledBy: 'USR_2' },
+      { cancelReason: 'other reason' },
+      { version: 5 },
+      { cancelledAt: null },
+      { closedAt: null },
+      { status: 'READY' },
+      { rfqId: issued.rfqId },
+    ],
     status: 200,
   },
+];
+
+function completedStore(body: object, id: string | undefined, status: number, view: object) {
+  const existing = 'existing-key';
+  const duplicate = Object.assign(new Error('duplicate'), { code: 'P2002' });
+  const retained = {
+    state: 'COMPLETED',
+    expiresAt: new Date('2099-01-01T00:00:00Z'),
+    requestHash: hashRequest({ caller: buyer.userId, body: id ? { id, ...body } : body }),
+    responseBody: view,
+    responseStatus: status,
+  };
+  const idempotencyKey = {
+    create: jest.fn(async ({ data }: { data: { key: string } }) => {
+      if (data.key === existing) throw duplicate;
+    }),
+    findFirst: jest.fn().mockResolvedValue(retained),
+    deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+  };
+  const client = { idempotencyKey, $queryRaw: jest.fn() };
+  const transaction = jest.fn((work: (tx: typeof client) => Promise<unknown>) => work(client));
+  const store = new IdempotencyStore(
+    { client, transaction } as unknown as PrismaService,
+    {
+      PROCUREMENT_IDEMPOTENCY_TTL_HOURS: 24,
+      PROCUREMENT_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
+      PROCUREMENT_CLOCK_SKEW_SECONDS: 30,
+    },
+    { now: async () => new Date() },
+  );
+
+  return { store, existing, transaction, duplicate, idempotencyKey, retained };
+}
+
+it.each([
+  ...commands,
   {
     url: settings,
+    view: { id: demand.id, note: demand.note },
     role: grants.PROCUREMENT_AGGREGATION_SETTING_ROLES,
     body: setting,
     changed: { ...setting, minQuantity: 5 },
@@ -358,33 +476,13 @@ it.each([
   },
 ])(
   'checks current grants and ownership before fresh, conflicting and replayed keys on $url',
-  async ({ url, role, body, changed, id, status }) => {
+  async ({ url, role, body, changed, id, status, view }) => {
     const roles = [role];
-    const existing = 'existing-key';
-    const duplicate = Object.assign(new Error('duplicate'), { code: 'P2002' });
-    const idempotencyKey = {
-      create: jest.fn(async ({ data }: { data: { key: string } }) => {
-        if (data.key === existing) throw duplicate;
-      }),
-      findFirst: jest.fn().mockResolvedValue({
-        state: 'COMPLETED',
-        expiresAt: new Date('2099-01-01T00:00:00Z'),
-        requestHash: hashRequest({ caller: buyer.userId, body: id ? { id, ...body } : body }),
-        responseBody: { id: id ?? demand.id, note: demand.note },
-        responseStatus: status,
-      }),
-      deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
-    };
-    const client = { idempotencyKey, $queryRaw: jest.fn() };
-    const transaction = jest.fn((work: (tx: typeof client) => Promise<unknown>) => work(client));
-    const store = new IdempotencyStore(
-      { client, transaction } as unknown as PrismaService,
-      {
-        PROCUREMENT_IDEMPOTENCY_TTL_HOURS: 24,
-        PROCUREMENT_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
-        PROCUREMENT_CLOCK_SKEW_SECONDS: 30,
-      },
-      { now: async () => new Date() },
+    const { store, existing, transaction, duplicate, idempotencyKey } = completedStore(
+      body,
+      id,
+      status,
+      view,
     );
     const execute = jest.spyOn(store, 'execute');
     const context = { ...buyer, roles, path: url };
@@ -393,8 +491,12 @@ it.each([
       const api = request(app.getHttpServer());
       const send = (key: string, dto: object) =>
         api.post(url).set('Idempotency-Key', key).send(dto);
+      const demands = jest.mocked(app.get(DemandRepository));
+      // A retry of submission must still return its original snapshot after withdrawal.
+      demands.findDemand.mockResolvedValue(withdrawn);
+      demands.findAggregation.mockResolvedValue(cancelled);
       const replay = await send(existing, body).expect(status);
-      expect(replay.body.note).toBe(demand.note);
+      expect(replay.body).toStrictEqual(view);
       const conflict = await send(existing, changed).expect(409);
       expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
 
@@ -413,7 +515,6 @@ it.each([
           expect(response.text).not.toContain(demand.note);
         }
       }
-      const demands = jest.mocked(app.get(DemandRepository));
       for (const repo of [demands, app.get(AggregationSettingRepository)]) {
         for (const operation of Object.values(repo)) expect(operation).not.toHaveBeenCalled();
       }
@@ -461,6 +562,76 @@ it.each([
         expect(denied.text).not.toContain(demand.note);
         expect(execute).toHaveBeenCalledTimes(1);
       }
+    } finally {
+      await app.close();
+    }
+  },
+);
+
+it.each(commands)(
+  'rejects corrupted completed claims without disclosing or executing $url',
+  async ({ url, role, body, id, status, view, corrupt, mismatches }) => {
+    const { store, existing, idempotencyKey, retained, duplicate } = completedStore(
+      body,
+      id,
+      status,
+      view,
+    );
+    const roles = [role];
+    const app = await startApp(enabled, { ...buyer, roles, path: url }, { grants, store });
+    try {
+      const api = request(app.getHttpServer());
+      const send = () => api.post(url).set('Idempotency-Key', existing).send(body);
+      const repo = jest.mocked(app.get(DemandRepository));
+      repo.findDemand.mockResolvedValue(withdrawn);
+      repo.findAggregation.mockResolvedValue(cancelled);
+      const service = app.get(DemandService);
+      const writes = [
+        jest.spyOn(service, 'submit'),
+        jest.spyOn(service, 'withdraw'),
+        jest.spyOn(service, 'cancelAggregation'),
+      ];
+      const reject = async (responseBody: unknown, responseStatus = status): Promise<void> => {
+        idempotencyKey.findFirst.mockResolvedValueOnce({
+          ...retained,
+          responseBody,
+          responseStatus,
+        });
+        const denied = await send().expect(500);
+        expect(denied.body.code).toBe('INTERNAL_ERROR');
+        for (const value of [submit.note, reason.reason, 'private extra', 'ORG-B', issued.rfqId])
+          expect(denied.text).not.toContain(value);
+      };
+      await reject(view, 202);
+      await reject(null);
+      for (const patch of [
+        ...corrupt,
+        { organizationId: 'ORG-B' },
+        { internal: 'private extra' },
+      ]) {
+        await reject({ ...view, ...patch });
+      }
+      // Even a well-formed response matching a real row must prove this caller's command.
+      for (const patch of mismatches) {
+        if (id === issued.id) {
+          const row = { ...cancelled, ...patch };
+          repo.findAggregation.mockResolvedValue(row);
+          await reject(toAggregationView(row, undefined));
+        } else {
+          const row = { ...(id ? withdrawn : demand), ...patch };
+          repo.findDemand.mockResolvedValue(row);
+          await reject(toDemandView(row));
+        }
+      }
+      repo.findDemand.mockResolvedValue(demand);
+      repo.findAggregation.mockResolvedValue(cancelled);
+      idempotencyKey.create.mockImplementationOnce(async () => {
+        roles.length = 0;
+        throw duplicate;
+      });
+      await send().expect(403);
+      for (const write of writes) expect(write).not.toHaveBeenCalled();
+      expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
     } finally {
       await app.close();
     }
