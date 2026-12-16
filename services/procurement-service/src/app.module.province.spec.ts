@@ -14,6 +14,7 @@ import type { ProvinceModule } from '@rasta/config';
 import {
   AUTH_OPTIONS,
   createSystemContext,
+  getContext,
   getOrganizationId,
   OutboxPurgeScheduler,
   OutboxRelay,
@@ -22,7 +23,7 @@ import {
   runWithContext,
 } from '@rasta/nest-common';
 import request from 'supertest';
-import { apiEnvironment, client } from '../test/api-helpers';
+import { actor, apiAuthOptions, apiEnvironment, buyer, client } from '../test/api-helpers';
 import { ProcurementAccess } from './access/access';
 import { AppModule, type RfqOpeningRegistration } from './app.module';
 import { loadProcurementRuntimeEnv, SERVICE_NAME, type ProcurementRuntimeEnv } from './config/env';
@@ -48,6 +49,8 @@ const upkeepIntervalMs = 30_000;
 const identityUrl = 'http://identity.test';
 const buyerId = 'ORG-A';
 const bidderId = 'ORG-B';
+const firstBuyer = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: 'U1' });
+const secondBuyer = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: 'U2' });
 const rfqId = 'R1';
 const buyerList = '/v1/rfqs?side=BUYER';
 const emptyBuyerList = buyerList + '&status=CLOSED';
@@ -293,23 +296,7 @@ async function bootProfile(
     .overrideProvider(EventPublisher)
     .useValue({ enqueue })
     .overrideProvider(AUTH_OPTIONS)
-    .useValue({
-      serviceName: 'procurement-service',
-      tokenVerifier: {
-        verifyUserToken: async (token: string) => {
-          const role = token === 'reader' ? 'PROCUREMENT_USER' : 'ORGANIZATION_ADMIN';
-          return {
-            sub: 'person',
-            rastaUserId: 'U1',
-            organizationId: 'ORG-A',
-            organizationIds: ['ORG-A'],
-            organizationRoles: [`ORG-A:${role}`],
-            roles: [role],
-            expiresAt: Date.now() + 60000,
-          };
-        },
-      },
-    })
+    .useValue(apiAuthOptions(startup))
     .compile();
   const app = mod.createNestApplication();
   const windowStart = jest.spyOn(mod.get(AggregationWindowSweeper), 'start');
@@ -380,7 +367,7 @@ it('boots without the RFQ service or opening dependencies when only procurement 
   const rfqs = app.get(RfqService);
   expect(rfqs).not.toBeInstanceOf(RfqService);
   await expect(async () => rfqs.getRfq(rfqId)).rejects.toMatchObject({ code: 'FORBIDDEN' });
-  const response = await client({ app }, 'synthetic')
+  const response = await client({ app }, firstBuyer)
     .openQuotations('RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA', { expectedVersion: 1 })
     .expect(403);
   expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
@@ -405,7 +392,7 @@ class OpeningProbe {
   check(id: string): void {
     const caller = this.access.assertRfqCaller();
     this.access.assertRfqBuyerRole(caller, 'command');
-    this.memberships.check(caller.organizationId, id);
+    this.memberships.check(caller.organizationId, id, getContext().userId);
     if (!this.keys.configured) throw RastaError.upstreamUnavailable('rfq-key-provider');
   }
 }
@@ -452,23 +439,36 @@ it.each([
     const id = 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA';
     const path = `/v1/rfqs/${id}/open-quotations`;
     await api.post(path).expect(401);
-    await api.post(path).set('Authorization', 'Bearer reader').expect(403);
+    await client({ app }, 'unknown').openQuotations(id, {}).expect(401);
+    await client({ app }, buyer(buyerId)).openQuotations(id, {}).expect(403);
+    const unlinked = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: null });
+    await client({ app }, unlinked).openQuotations(id, {}).expect(403);
+    await client({ app }, firstBuyer, { 'X-Organization-Id': bidderId })
+      .openQuotations(id, {})
+      .expect(403);
     expect(check).not.toHaveBeenCalled();
     expect(configured).not.toHaveBeenCalled();
 
-    const result = await api
-      .post(path)
-      .set('Authorization', 'Bearer synthetic')
-      .set('Idempotency-Key', 'synthetic-opening-command')
-      .send({ expectedVersion: 1 })
-      .expect(enabled ? 503 : 403);
-    expect(result.body).toMatchObject({ code: enabled ? 'UPSTREAM_UNAVAILABLE' : 'FORBIDDEN' });
+    // Each buyer must reach the same boundary under their own platform identity.
+    // The enabled probe has no key and cannot accept an opening command.
+    for (const token of [firstBuyer, secondBuyer]) {
+      const result = await client({ app }, token)
+        .openQuotations(id, { expectedVersion: 1 })
+        .expect(enabled ? 503 : 403);
+      expect(result.body).toMatchObject({ code: enabled ? 'UPSTREAM_UNAVAILABLE' : 'FORBIDDEN' });
+    }
     expect(memberships).toHaveBeenCalledTimes(Number(enabled));
     expect(evidence).toHaveBeenCalledTimes(Number(enabled));
     expect(identity.reads).toBe(0);
-    expect(check).toHaveBeenCalledTimes(Number(enabled));
-    if (enabled) expect(check).toHaveBeenCalledWith(buyerId, id);
-    expect(configured).toHaveBeenCalledTimes(Number(enabled));
+    expect(check.mock.calls).toEqual(
+      enabled
+        ? [
+            [buyerId, id, 'U1'],
+            [buyerId, id, 'U2'],
+          ]
+        : [],
+    );
+    expect(configured).toHaveBeenCalledTimes(enabled ? 2 : 0);
     expect(unwrap).not.toHaveBeenCalled();
     expect(wrap).not.toHaveBeenCalled();
     expect(repository.lockRfq).not.toHaveBeenCalled();
@@ -636,7 +636,7 @@ it.each(deployments)(
     // The guard must keep the selection used at boot, even if the environment changes.
     process.env.RASTA_PROVINCE_PROFILE = '{}';
     const api = request(app.getHttpServer());
-    const bearer = 'Bearer synthetic';
+    const bearer = `Bearer ${firstBuyer}`;
     await api.get('/v1/rfqs').expect(401);
     for (const resource of ['demand-requests', 'aggregations']) {
       await api
@@ -705,7 +705,7 @@ describe.each(deployments.filter(({ rfqs }) => rfqs))('buyer list with $modules'
       const { app, repository } = await boot(...modules);
       running = app;
       const api = request(app.getHttpServer());
-      const list = () => api.get(buyerList).set('Authorization', 'Bearer synthetic');
+      const list = () => api.get(buyerList).set('Authorization', `Bearer ${firstBuyer}`);
       const allowed = await list().expect(200);
       expect(allowed.body).toEqual({ items: [expect.any(Object)], nextCursor: null });
       expect(rfqViewSchema.parse(allowed.body.items[0])).toMatchObject({

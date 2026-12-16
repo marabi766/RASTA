@@ -158,6 +158,42 @@ export function apiEnvironment(overrides: Record<string, string>): ProcurementRu
   return loadProcurementRuntimeEnv(source);
 }
 
+/** Both HTTP harnesses must preserve platform identities, roles and tenant selection. */
+export function apiAuthOptions(startup: ProcurementRuntimeEnv): AuthGuardOptions {
+  return {
+    serviceName: SERVICE_NAME,
+    // Real: an internal token is an HS256 JWT signed with a shared secret and scoped to one
+    // target service, so the Zero Trust path (ADR-020, ADR-035) is exercised for what it is.
+    internalTokens: new InternalTokenService(INTERNAL_SECRET, 'rasta-internal', 300),
+    tokenVerifier: {
+      verifyUserToken: async (token: string) => {
+        const claims = decodeClaims(token);
+        const organizationIds = [
+          ...new Set(
+            [claims.organizationId, ...(claims.organizationIds ?? [])].filter(
+              (id): id is string => typeof id === 'string' && id.length > 0,
+            ),
+          ),
+        ];
+        return {
+          sub: claims.sub,
+          rastaUserId: claims.rastaUserId,
+          issuer: startup.OIDC_ISSUER_URL,
+          organizationId: claims.organizationId,
+          organizationIds,
+          // ADR-060: every role the actor holds in each membership.
+          organizationRoles: organizationIds.flatMap((organizationId) =>
+            claims.roles.map((role) => `${organizationId}:${role}`),
+          ),
+          roles: claims.roles,
+          username: claims.username,
+          expiresAt: Date.now() + 60_000,
+        };
+      },
+    } as unknown as TokenVerifier,
+  };
+}
+
 const inert = { start: () => undefined, stop: async () => undefined };
 
 export async function startApi(
@@ -181,40 +217,7 @@ export async function startApi(
     .overrideProvider(RfqCloseSweeper)
     .useValue(inert)
     .overrideProvider(AUTH_OPTIONS)
-    .useFactory({
-      factory: (): AuthGuardOptions => ({
-        serviceName: SERVICE_NAME,
-        // Real: an internal token is an HS256 JWT signed with a shared secret and scoped to one
-        // target service, so the Zero Trust path (ADR-020, ADR-035) is exercised for what it is.
-        internalTokens: new InternalTokenService(INTERNAL_SECRET, 'rasta-internal', 300),
-        tokenVerifier: {
-          verifyUserToken: async (token: string) => {
-            const claims = decodeClaims(token);
-            const organizationIds = [
-              ...new Set(
-                [claims.organizationId, ...(claims.organizationIds ?? [])].filter(
-                  (id): id is string => typeof id === 'string' && id.length > 0,
-                ),
-              ),
-            ];
-            return {
-              sub: claims.sub,
-              rastaUserId: claims.rastaUserId,
-              issuer: startup.OIDC_ISSUER_URL,
-              organizationId: claims.organizationId,
-              organizationIds,
-              // ADR-060: every role the actor holds in each membership.
-              organizationRoles: organizationIds.flatMap((organizationId) =>
-                claims.roles.map((role) => `${organizationId}:${role}`),
-              ),
-              roles: claims.roles,
-              username: claims.username,
-              expiresAt: Date.now() + 60_000,
-            };
-          },
-        } as unknown as TokenVerifier,
-      }),
-    });
+    .useValue(apiAuthOptions(startup));
   if (options.clock) builder = builder.overrideProvider(DatabaseClock).useValue(options.clock);
 
   const moduleRef = await builder.compile();
