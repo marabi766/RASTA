@@ -1,12 +1,17 @@
-import Image from 'next/image';
+'use client';
+
+import { useEffect } from 'react';
+
+import { startPortalMotion } from './portal-motion';
 
 import styles from './portal-intro.module.css';
 
-export function PortalIntro() {
+export function PortalIntro(): React.JSX.Element {
+  useEffect(startPortalMotion, []);
+
   return (
     <div className={styles.intro} aria-hidden="true" data-rasta-intro-overlay>
       <div className={styles.scene}>
-        <Image src="/brand/rasta.svg" alt="" width={106} height={106} priority />
         <span>رستا</span>
       </div>
     </div>

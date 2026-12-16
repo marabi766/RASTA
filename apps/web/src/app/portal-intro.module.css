@@ -27,13 +27,13 @@
 }
 
 .intro::before {
-  background: url('/brand/matrix-white.svg') 0 0 / 624px 704px repeat;
+  background: url('./brand/matrix-white.svg') 0 0 / 624px 704px repeat;
   opacity: 0.24;
   animation: intro-code 17s linear infinite;
 }
 
 .intro::after {
-  background: url('/brand/operations.svg') center / min(95vw, 760px) auto no-repeat;
+  background: url('./brand/operations.svg') center / min(95vw, 760px) auto no-repeat;
   animation: network-reveal 4.45s ease-out both;
 }
 
@@ -46,12 +46,6 @@
   font-weight: 800;
   text-shadow: 0 2px 32px #063a39;
   animation: brand-reveal 4.5s ease both;
-}
-
-.scene img {
-  border: 1px solid #b7e2d070;
-  border-radius: 29%;
-  box-shadow: 0 18px 45px #04181b70;
 }
 
 @keyframes intro-code {

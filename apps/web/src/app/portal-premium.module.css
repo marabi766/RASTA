@@ -66,7 +66,7 @@
   inset: 0;
   content: '';
   pointer-events: none;
-  background: url('/brand/matrix-white.svg') 0 0 / 624px 704px repeat;
+  background: url('./brand/matrix-white.svg') 0 0 / 624px 704px repeat;
   opacity: 0.17;
 }
 :global(html[data-theme='dark']) .loginPanel::before,
@@ -187,7 +187,7 @@
   justify-self: center;
   inline-size: min(100%, 37rem);
   block-size: clamp(9rem, 34vh, 22rem);
-  background: center / contain no-repeat url('/brand/operations-focus.svg');
+  background: center / contain no-repeat url('./brand/operations-focus.svg');
 }
 .editorialTitle {
   font-size: clamp(1.9rem, 3.65vw, 4.15rem);
@@ -449,7 +449,7 @@
   border: 0;
   border-radius: 0;
   box-shadow: none;
-  background: center / contain no-repeat url('/brand/operations.svg');
+  background: center / contain no-repeat url('./brand/operations.svg');
   transform: none;
   pointer-events: none;
 }
@@ -518,11 +518,11 @@
   animation: portal-code 25s linear infinite;
 }
 .loginPanel::before {
-  background: url('/brand/matrix-green.svg') 0 0 / 624px 704px repeat;
+  background: url('./brand/matrix-green.svg') 0 0 / 624px 704px repeat;
   opacity: 0.16;
 }
 .editorial::before {
-  background: url('/brand/matrix-white.svg') 0 0 / 624px 704px repeat;
+  background: url('./brand/matrix-white.svg') 0 0 / 624px 704px repeat;
   opacity: 0.28;
   animation-duration: 21s;
 }

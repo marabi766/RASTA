@@ -80,12 +80,13 @@ export const isStylesheetFile = (path: string): boolean =>
   ASSET.test(path) && lstatSync(path).isFile();
 
 /**
- * The executable files directly in `apps/web/` outside `src/`. The two the portal
+ * The executable files directly in `apps/web/` outside `src/`. The files the portal
  * process runs are roots; the rest never run in it. A new file here fails until
  * it is put in one list or the other.
  */
 export const WEB_ROOT_FILES: Readonly<Record<string, 'portal' | string>> = {
   'next.config.mjs': 'portal',
+  'discovery-pages.cjs': 'portal',
   'upload-limit.cjs': 'portal',
   'eslint.config.mjs': 'lint tooling',
   'jest.config.cjs': 'test runner config',

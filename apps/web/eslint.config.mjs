@@ -76,7 +76,7 @@ export default tseslint.config(
   {
     // Production source only, as in the services: specs and test helpers
     // build credential sentinels against local fakes.
-    files: [code('src/**/*'), 'next.config.mjs', 'upload-limit.cjs'],
+    files: [code('src/**/*'), 'next.config.mjs', 'upload-limit.cjs', 'discovery-pages.cjs'],
     ignores: ['**/*.spec.{ts,tsx}', 'src/test/**'],
     plugins: { internal },
     rules: {
@@ -86,7 +86,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['next.config.mjs', 'upload-limit.cjs'],
+    files: ['next.config.mjs', 'upload-limit.cjs', 'discovery-pages.cjs'],
     languageOptions: { globals: { process: 'readonly' } },
     rules: { '@typescript-eslint/no-require-imports': 'off' },
   },

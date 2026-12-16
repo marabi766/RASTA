@@ -119,6 +119,13 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
       '@date-fns/tz',
     ].map((specifier) => [`pkg:${specifier}`, NO_NETWORK]),
   ),
+  'pkg:next/image': {
+    'src/ui/layout/RastaMark.tsx':
+      'renders only the embedded Rasta logo, with no remote source or loader',
+  },
+  'node:fs': {
+    'discovery-pages.cjs': 'checks only the two fixed discovery page paths at build time',
+  },
   'node:crypto': NO_NETWORK,
   'node:async_hooks': NO_NETWORK,
   'pkg:ioredis': {
@@ -346,6 +353,8 @@ it('sees the reads it lets through, and each reviewed module reaching what it re
  * the round-1 guard (20de2f10) let through.
  */
 const PROBES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  'an unreviewed image importer': { 'a.ts': "import Image from 'next/image';" },
+  'an unreviewed filesystem importer': { 'a.ts': "import { existsSync } from 'node:fs';" },
   'a write method': {
     'a.ts':
       "import { callGateway } from '@/server/gateway';\ncallGateway({ path, method: 'POST' });",

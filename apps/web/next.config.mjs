@@ -1,6 +1,6 @@
-import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { URL } from 'node:url';
+
+import discovery from './discovery-pages.cjs';
 
 const { uploadMaxBytes } = createRequire(import.meta.url)('./upload-limit.cjs');
 const uploadCeiling = uploadMaxBytes(process.env.WEB_UPLOAD_MAX_BYTES);
@@ -18,11 +18,7 @@ const uploadCeiling = uploadMaxBytes(process.env.WEB_UPLOAD_MAX_BYTES);
 const nextConfig = {
   // Only advertise discovery in a build that contains both ends of its links.
   env: {
-    WEB_HAS_DISCOVERY_PAGES: String(
-      ['page.tsx', '[id]/page.tsx'].every((file) =>
-        existsSync(new URL(`./src/app/procurement/discovery/${file}`, import.meta.url)),
-      ),
-    ),
+    WEB_HAS_DISCOVERY_PAGES: String(discovery.hasDiscoveryPages),
   },
   reactStrictMode: true,
   poweredByHeader: false,

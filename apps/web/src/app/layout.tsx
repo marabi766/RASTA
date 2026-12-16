@@ -1,5 +1,4 @@
 import type { Metadata } from 'next';
-import { headers } from 'next/headers';
 import { Suspense, type ReactNode } from 'react';
 
 import { readThemePreference } from '@/server/theme';
@@ -8,6 +7,7 @@ import { AccountGuard } from './AccountGuard';
 import { PortalIntro } from './PortalIntro';
 import { vazirmatn } from './fonts';
 import './globals.css';
+import './brand/motion.css';
 
 export const metadata: Metadata = {
   title: 'رستا',
@@ -42,34 +42,30 @@ export const metadata: Metadata = {
  * an account change in the same document, are declared by each page
  * (`PageThemeOwner`), not by anything above it (PR 595 review, F1).
  */
-function CopyrightFooter() {
+function CopyrightFooter(): React.JSX.Element {
   const year = new Date().getUTCFullYear();
   const persianYear = new Intl.NumberFormat('fa-IR', { useGrouping: false }).format(year);
 
   return (
     <footer className="rasta-site-footer">
-      <p lang="fa" dir="rtl">© {persianYear} شرکت رستا تدبیر تأمین. تمامی حقوق محفوظ است.</p>
-      <p lang="en" dir="ltr">© {year} Rasta Tadbir Tamin Co. All rights reserved.</p>
+      <p lang="fa" dir="rtl">
+        © {persianYear} شرکت رستا تدبیر تأمین. تمامی حقوق محفوظ است.
+      </p>
+      <p lang="en" dir="ltr">
+        © {year} Rasta Tadbir Tamin Co. All rights reserved.
+      </p>
     </footer>
   );
 }
 
-export default async function RootLayout({ children }: { children: ReactNode }) {
-  const [{ theme }, requestHeaders] = await Promise.all([readThemePreference(), headers()]);
-  const nonce = requestHeaders.get('x-nonce') ?? undefined;
+export default async function RootLayout({
+  children,
+}: {
+  children: ReactNode;
+}): Promise<React.JSX.Element> {
+  const { theme } = await readThemePreference();
   return (
-    <html
-      lang="fa"
-      dir="rtl"
-      data-theme={theme}
-      className={vazirmatn.variable}
-      suppressHydrationWarning
-    >
-      <head>
-        {/* This small external script decides whether to play before the body is painted. */}
-        {/* eslint-disable-next-line @next/next/no-sync-scripts */}
-        <script src="/brand/intro.js" nonce={nonce} />
-      </head>
+    <html lang="fa" dir="rtl" data-theme={theme} className={vazirmatn.variable}>
       <body>
         <PortalIntro />
         {children}

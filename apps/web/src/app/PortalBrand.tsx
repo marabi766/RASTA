@@ -1,4 +1,4 @@
-import Image from 'next/image';
+import { RastaMark } from '@/ui/layout/RastaMark';
 
 import styles from './portal-premium.module.css';
 
@@ -6,7 +6,7 @@ export function PortalBrand(): React.JSX.Element {
   return (
     <span className={styles.brand}>
       <span className={styles.brandMark}>
-        <Image src="/brand/rasta.svg" alt="" width={48} height={48} />
+        <RastaMark size={48} />
       </span>
       <span>رستا</span>
     </span>

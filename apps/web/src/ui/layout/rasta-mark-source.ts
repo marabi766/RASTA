@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" fill="none">
+// Original SVG artwork. Keep it in image context, outside the document DOM.
+const mark = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" fill="none">
   <title>Rasta</title>
   <defs>
     <linearGradient id="case" x1="10" y1="0" x2="77" y2="80" gradientUnits="userSpaceOnUse"><stop stop-color="#1B3F46"/><stop offset="1" stop-color="#0A232E"/></linearGradient>
@@ -18,4 +19,5 @@
     <animate attributeName="r" values="2.8;2.8;9;9" keyTimes="0;.39;.64;1" dur="5s" repeatCount="indefinite"/>
     <animate attributeName="opacity" values="0;0;.55;0;0" keyTimes="0;.39;.44;.64;1" dur="5s" repeatCount="indefinite"/>
   </circle>
-</svg>
+</svg>`;
+export const rastaMarkSource = 'data:image/svg+xml,' + encodeURIComponent(mark);

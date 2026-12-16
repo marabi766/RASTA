@@ -32,7 +32,7 @@
 .network {
   align-self: stretch;
   background:
-    center / contain no-repeat url('/brand/operations-focus.svg'),
+    center / contain no-repeat url('./brand/operations-focus.svg'),
     radial-gradient(circle, color-mix(in oklab, var(--color-primary-300) 22%, transparent) 1px, transparent 1.5px) 0 0 / 18px 18px;
   mask-image: radial-gradient(ellipse 76% 85% at center, black 48%, transparent 87%);
 }
