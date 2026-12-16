@@ -46,7 +46,6 @@ describe('economic provincial bootstrap', () => {
       DATABASE_URL: 'postgresql://rasta_economic@localhost:5432/rasta_economic',
       NODE_ENV: 'test',
       KAFKA_ALLOW_PLAINTEXT: 'true',
-      RASTA_PROVINCE_PROFILE: PURCHASING_PROVINCE,
     });
     jest
       .spyOn(process, 'exit')
@@ -58,6 +57,7 @@ describe('economic provincial bootstrap', () => {
   it.each([
     undefined,
     'malformed',
+    provinceJson(),
     provinceJson('rfq'),
     provinceJson('parts', 'parts'),
     '{"provinceId":"test","modules":["parts"],"mod\\u0075les":["rewards"]}',
@@ -74,37 +74,47 @@ describe('economic provincial bootstrap', () => {
     expect(NestFactory.create).not.toHaveBeenCalled();
   });
 
-  it('passes the one validated purchasing profile to Nest and registers one shutdown path', async () => {
-    const { loadProvinceProfile } = await import('@rasta/config');
-    const { preflightRuntimeRole, installGracefulShutdown } = await import('@rasta/nest-common');
-    const { initTelemetry, shutdownTelemetry } = await import('@rasta/observability');
-    const { AppModule } = await import('../src/app.module');
-    const { NestFactory } = await import('@nestjs/core');
-    const root = jest.spyOn(AppModule, 'forRoot');
+  it.each([
+    provinceJson('parts'),
+    provinceJson('procurement'),
+    provinceJson('procurement', 'rfq'),
+    provinceJson('inventory'),
+    PURCHASING_PROVINCE,
+  ])(
+    'passes the single validated profile %s to Nest and registers one shutdown path',
+    async (raw) => {
+      process.env.RASTA_PROVINCE_PROFILE = raw;
+      const { loadProvinceProfile } = await import('@rasta/config');
+      const { preflightRuntimeRole, installGracefulShutdown } = await import('@rasta/nest-common');
+      const { initTelemetry, shutdownTelemetry } = await import('@rasta/observability');
+      const { AppModule } = await import('../src/app.module');
+      const { NestFactory } = await import('@nestjs/core');
+      const root = jest.spyOn(AppModule, 'forRoot');
 
-    await import('../src/main');
-    // main launches bootstrap without awaiting it. Drain its resolved mock I/O.
-    await new Promise<void>((resolve) => setImmediate(resolve));
+      await import('../src/main');
+      // main launches bootstrap without awaiting it. Drain its resolved mock I/O.
+      await new Promise<void>((resolve) => setImmediate(resolve));
 
-    expect(process.exit).not.toHaveBeenCalled();
-    expect(initTelemetry).toHaveBeenCalledTimes(1);
-    expect(preflightRuntimeRole).toHaveBeenCalledTimes(1);
-    expect(loadProvinceProfile).toHaveBeenCalledTimes(1);
-    expect(root).toHaveBeenCalledTimes(1);
-    const profile = root.mock.calls[0]?.[0].RASTA_PROVINCE_PROFILE;
-    expect(profile).toBe(jest.mocked(loadProvinceProfile).mock.results[0]?.value);
-    expect(profile?.modules).toEqual(['parts', 'procurement', 'rfq']);
-    const create = jest.mocked(NestFactory.create);
-    expect(create).toHaveBeenCalledTimes(1);
-    expect(create.mock.calls[0]?.[0]).toBe(root.mock.results[0]?.value);
-    const result = create.mock.results[0];
-    if (result?.type !== 'return') throw new Error('Nest did not return an application');
-    const app = await result.value;
-    expect(app.listen).toHaveBeenCalledTimes(1);
-    expect(installGracefulShutdown).toHaveBeenCalledTimes(1);
-    expect(installGracefulShutdown).toHaveBeenCalledWith(
-      app,
-      expect.objectContaining({ afterClose: shutdownTelemetry }),
-    );
-  });
+      expect(process.exit).not.toHaveBeenCalled();
+      expect(initTelemetry).toHaveBeenCalledTimes(1);
+      expect(preflightRuntimeRole).toHaveBeenCalledTimes(1);
+      expect(loadProvinceProfile).toHaveBeenCalledTimes(1);
+      expect(root).toHaveBeenCalledTimes(1);
+      const profile = root.mock.calls[0]?.[0].RASTA_PROVINCE_PROFILE;
+      expect(profile).toBe(jest.mocked(loadProvinceProfile).mock.results[0]?.value);
+      expect(profile).toEqual(JSON.parse(raw));
+      const create = jest.mocked(NestFactory.create);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0]?.[0]).toBe(root.mock.results[0]?.value);
+      const result = create.mock.results[0];
+      if (result?.type !== 'return') throw new Error('Nest did not return an application');
+      const app = await result.value;
+      expect(app.listen).toHaveBeenCalledTimes(1);
+      expect(installGracefulShutdown).toHaveBeenCalledTimes(1);
+      expect(installGracefulShutdown).toHaveBeenCalledWith(
+        app,
+        expect.objectContaining({ afterClose: shutdownTelemetry }),
+      );
+    },
+  );
 });

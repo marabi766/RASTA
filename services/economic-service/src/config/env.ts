@@ -367,11 +367,15 @@ export const ECONOMIC_ENV_MESSAGES = seal();
 /** The settings as the schema parses them, before `loadEconomicEnv` resolves the defaults it alone can. */
 export type EconomicEnvInput = z.infer<typeof economicEnvSchema>;
 
-export type EconomicEnv = Omit<EconomicEnvInput, 'ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE'> & {
+/** Resolved fields replace their raw schema inputs, including any optional profile string. */
+type ResolvedEconomicSettings = {
   readonly RASTA_PROVINCE_PROFILE: ProvinceProfile;
   /** Resolved: never unset once loaded (`settlementRequiresCommissionRule`). */
   ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE: boolean;
 };
+
+export type EconomicEnv = Omit<EconomicEnvInput, keyof ResolvedEconomicSettings> &
+  ResolvedEconomicSettings;
 
 /** HTTP and background work share the selection validated at startup. */
 export function moduleSelected(profile: ProvinceProfile, module: ProvinceModule): boolean {

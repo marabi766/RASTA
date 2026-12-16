@@ -13,7 +13,7 @@ import {
   EventConsumer,
   type OutboxStopOptions,
 } from '@rasta/nest-common';
-import { mintTestInternalToken } from '@rasta/testing';
+import { expectNotDisclosed, mintTestInternalToken } from '@rasta/testing';
 import request from 'supertest';
 import {
   ECONOMIC_TEST_SOURCE,
@@ -31,6 +31,7 @@ import { StatementSettlementConsumer } from './consumers/statement-settlement.co
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from './payment/payment-reconciliation.sweeper';
 import { RewardService } from './reward/reward.service';
+import type { TransactionRowLike } from './shared/views';
 import { ENV, LOGGER, SOURCE_FACTS } from './tokens';
 import { TransactionService } from './transaction/transaction.service';
 import { LedgerBalanceAudit } from './wallet/balance-audit';
@@ -96,14 +97,8 @@ type ConsumerStop = (options?: OutboxStopOptions) => Promise<void>;
 const buildOf = (stop: ConsumerStop) => () =>
   ({ start: async () => undefined, stop }) as unknown as EventConsumer;
 
-async function checkOrderAccess(
-  app: INestApplication,
-  env: EconomicEnv,
-  findMany: jest.Mock,
-  parts: boolean,
-): Promise<void> {
-  const payer = 'org-payer';
-  const token = await mintTestInternalToken(
+function marketplaceToken(env: EconomicEnv, organizationId: string): Promise<string> {
+  return mintTestInternalToken(
     {
       secret: env.INTERNAL_TOKEN_SECRET,
       issuer: env.INTERNAL_TOKEN_ISSUER,
@@ -112,8 +107,18 @@ async function checkOrderAccess(
     'marketplace-service',
     env.SERVICE_NAME,
     'SERVICE',
-    payer,
+    organizationId,
   );
+}
+
+async function checkOrderAccess(
+  app: INestApplication,
+  env: EconomicEnv,
+  reads: { findMany: jest.Mock; findUnique: jest.Mock },
+  parts: boolean,
+): Promise<void> {
+  const payer = 'org-payer';
+  const token = await marketplaceToken(env, payer);
   const api = request(app.getHttpServer());
   const path = '/v1/transactions';
   const lookup = {
@@ -133,18 +138,77 @@ async function checkOrderAccess(
     .set('X-Organization-Id', 'org-other')
     .query(lookup)
     .expect(403);
-  expect(findMany).not.toHaveBeenCalled();
-
-  // Reconciliation must still find a payer's existing hold after parts is disabled.
   await api
     .get(path)
     .set('X-Internal-Token', token)
+    .query({ ...lookup, transactionType: [lookup.transactionType, 'PROCUREMENT_ORDER'] })
+    .expect(400);
+  expect(reads.findMany).not.toHaveBeenCalled();
+
+  // An existing obligation remains discoverable for reconciliation after parts is disabled.
+  const occurredAt = new Date('2026-01-01T00:00:00Z');
+  const row: TransactionRowLike = {
+    ...lookup,
+    id: 'existing-order-transaction',
+    organizationId: payer,
+    counterpartyOrganizationId: 'org-supplier',
+    businessLine: null,
+    status: 'CREATED',
+    grossAmountMinor: 9_007_199_254_740_993n,
+    commissionAmountMinor: 0n,
+    netAmountMinor: 9_007_199_254_740_993n,
+    currency: 'IRR',
+    occurredAt,
+    createdAt: occurredAt,
+    createdBy: 'marketplace-service',
+    disputedAt: null,
+    disputedBy: null,
+    disputeReason: null,
+    disputeResolvedAt: null,
+    disputeResolvedBy: null,
+    disputeResolution: null,
+    settledAt: null,
+    failureReason: null,
+  };
+  reads.findMany.mockResolvedValueOnce([row]);
+  const page = await api
+    .get(path)
+    .set('X-Internal-Token', token)
     .query({ ...lookup, limit: 1 })
-    .expect(200, { items: [], nextCursor: null, hasMore: false });
-  expect(findMany).toHaveBeenCalledTimes(1);
-  expect(findMany).toHaveBeenCalledWith(
+    .expect(200);
+  expect(reads.findMany).toHaveBeenCalledTimes(1);
+  expect(reads.findMany).toHaveBeenCalledWith(
     expect.objectContaining({ where: { AND: [{ organizationId: payer }, lookup] }, take: 2 }),
   );
+  expect(page.body).toEqual({
+    items: [
+      {
+        ...row,
+        occurredAt: occurredAt.toISOString(),
+        createdAt: occurredAt.toISOString(),
+        grossAmountMinor: '9007199254740993',
+        commissionAmountMinor: '0',
+        netAmountMinor: '9007199254740993',
+        heldProven: false,
+      },
+    ],
+    nextCursor: null,
+    hasMore: false,
+  });
+
+  // A valid marketplace signature for a third organization confers no party access.
+  reads.findUnique.mockResolvedValueOnce({ ...row, legs: [], commission: null, settlement: null });
+  const denied = await api
+    .get(`${path}/${row.id}`)
+    .set('X-Internal-Token', await marketplaceToken(env, 'org-other'))
+    .expect(404);
+  expect(reads.findUnique).toHaveBeenCalledTimes(1);
+  expectNotDisclosed(denied.body, [
+    row.grossAmountMinor.toString(),
+    payer,
+    'org-supplier',
+    lookup.sourceReference,
+  ]);
 }
 
 describe('province order access and worker lifecycle', () => {
@@ -169,6 +233,7 @@ describe('province order access and worker lifecycle', () => {
     { profile: provinceJson('parts'), owners: {}, groups: [] },
     { profile: provinceJson('procurement'), owners: {}, groups: [] },
     { profile: provinceJson('procurement', 'rfq'), owners: {}, groups: [] },
+    { profile: provinceJson('inventory'), owners: {}, groups: [] },
     { profile: provinceJson('rewards'), owners: {}, groups: [] },
     { profile: PURCHASING_PROVINCE, owners: {}, groups: [] },
     { profile: TEST_PROVINCE, owners: {}, groups: [] },
@@ -207,7 +272,7 @@ describe('province order access and worker lifecycle', () => {
       ]);
       const factories = providers.filter((p) => tokens.has(p.provide));
       expect(factories).toHaveLength(tokens.size);
-      const findMany = jest.fn().mockResolvedValue([]);
+      const reads = { findMany: jest.fn(), findUnique: jest.fn() };
       const peers = [
         OutboxRelay,
         OutboxPurgeScheduler,
@@ -219,7 +284,7 @@ describe('province order access and worker lifecycle', () => {
       ].map((provide) => ({
         provide,
         useValue: {
-          ...(provide === PrismaService ? { client: { transaction: { findMany } } } : {}),
+          ...(provide === PrismaService ? { client: { transaction: reads } } : {}),
           stop: jest.fn().mockResolvedValue(undefined),
           start: jest.fn(),
           assertRuntimeRole: jest.fn().mockResolvedValue(undefined),
@@ -253,7 +318,7 @@ describe('province order access and worker lifecycle', () => {
         }
         if (!groups.length) expect(module.get(SOURCE_FACTS)).toBeNull();
         const parts = [provinceJson('parts'), PURCHASING_PROVINCE, TEST_PROVINCE].includes(profile);
-        await checkOrderAccess(app, env, findMany, parts);
+        await checkOrderAccess(app, env, reads, parts);
       } finally {
         await app.close();
       }
