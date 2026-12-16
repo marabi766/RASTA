@@ -30,7 +30,9 @@ const session: WebSession = {
   csrfToken: 'test-csrf',
   issuedAt: 1_900_000_000,
 };
+const nextRevision = '2026-10-20T12:00:00.001Z';
 const draft: SellerOffer = {
+  revision: '2026-10-20T12:00:00.000Z',
   id: 'OFR_PRIVATE_A',
   productId: 'PRD_A',
   supplierOrganizationId: 'ORG_A',
@@ -186,6 +188,8 @@ it.each([
   { currency: 'USD' },
   { unitPriceMinor: 123 },
   { unitPriceMinor: '1.2' },
+  { revision: undefined },
+  { revision: 'invalid' },
   { availableQuantity: -1 },
   { availableQuantity: 1.5 },
   { status: 'UNKNOWN' },
@@ -349,26 +353,75 @@ describe('seller writes', () => {
       form.set(name, value);
       const calls = jest
         .mocked(fetch)
-        .mockResolvedValueOnce(response({ ...saved, ...offer, ...patch }));
+        .mockResolvedValueOnce(response({ ...saved, ...offer, ...patch, revision: nextRevision }));
       await expect(submitSellerOffer(idle, form)).rejects.toThrow('NEXT_REDIRECT');
       const [url, init] = calls.mock.calls[0]!;
       expect(String(url)).toBe('http://gateway.test/v1/offers/' + offer.id);
       expect(init?.method).toBe('PATCH');
       expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
       expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG_A');
-      expect(JSON.parse(String(init?.body))).toEqual(patch);
+      expect(JSON.parse(String(init?.body))).toEqual({
+        ...patch,
+        expectedRevision: offer.revision,
+      });
     },
   );
 
+  it('replays the original stock revision and key after an uncertain edit', async () => {
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({}, 503))
+      .mockResolvedValueOnce(
+        response({ ...saved, ...draft, availableQuantity: 0, revision: nextRevision }),
+      );
+    const form = formFor(draft);
+    form.set('availableQuantity', '0');
+    const held = await submitSellerOffer(idle, form);
+    expect(held).toMatchObject({ kind: 'UNCONFIRMED' });
+    await expect(submitSellerOffer(held, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(calls).toHaveBeenCalledTimes(2);
+    for (const [, init] of calls.mock.calls) {
+      expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+      expect(JSON.parse(String(init?.body))).toEqual({
+        availableQuantity: 0,
+        expectedRevision: draft.revision,
+      });
+    }
+  });
+
+  it('rejects a posted revision and refuses stale stock without retrying against a newer offer', async () => {
+    const form = formFor(draft);
+    form.set('availableQuantity', '0');
+    form.set('expectedRevision', nextRevision);
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'INVALID' });
+    expect(fetch).not.toHaveBeenCalled();
+    form.delete('expectedRevision');
+    jest.mocked(fetch).mockResolvedValueOnce(
+      response(
+        {
+          code: 'CONFLICT',
+          message: 'Conflict',
+          details: [{ path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message: 'Changed' }],
+        },
+        409,
+      ),
+    );
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('does not confirm a different supplier, target or price on a successful HTTP response', async () => {
     for (const other of [
+      { revision: draft.revision },
       { supplierOrganizationId: 'ORG_B' },
       { id: 'OFR_B' },
       { unitPriceMinor: '1' },
     ]) {
       jest
         .mocked(fetch)
-        .mockResolvedValueOnce(response({ ...saved, unitPriceMinor: '2', ...other }));
+        .mockResolvedValueOnce(
+          response({ ...saved, revision: nextRevision, unitPriceMinor: '2', ...other }),
+        );
       const form = formFor(draft);
       form.set('unitPriceMinor', '2');
       await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'UNCONFIRMED' });

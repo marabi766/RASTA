@@ -19,7 +19,7 @@ function feedback(state: OfferState): string | null {
     case 'FORBIDDEN':
       return 'این پیشنهاد در دسترس نیست یا اجازهٔ تغییر آن را ندارید.';
     case 'STALE':
-      return 'فرم معتبر نیست یا زمان آن گذشته است. صفحه را تازه کنید.';
+      return 'پیشنهاد تغییر کرده یا فرم دیگر معتبر نیست. صفحه را تازه کنید و پیش از ثبت دوباره، موجودی و قیمت را بررسی کنید.';
     case 'REFUSED':
       return state.reason === 'CSRF'
         ? 'صفحه را تازه کنید و دوباره تلاش کنید.'

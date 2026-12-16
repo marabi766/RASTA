@@ -21,6 +21,7 @@ const catalogueId = z
   .regex(/^[A-Za-z0-9_-]+$/);
 
 const sellerOffer = z.object({
+  revision: z.iso.datetime({ precision: 3 }),
   id: catalogueId,
   productId: catalogueId,
   supplierOrganizationId: z.string(),
@@ -174,6 +175,8 @@ export async function saveSellerOffer(
       ...(publish ? { status: 'PUBLISHED' } : {}),
     };
     if (!Object.keys(body).length) return { kind: 'UNCHANGED' };
+    // Only the signed baseline can supply the revision, including on retries.
+    body.expectedRevision = offer.revision;
   } else {
     const parsed = creation.safeParse(input);
     if (!parsed.success) return { kind: 'INVALID' };
@@ -193,7 +196,10 @@ export async function saveSellerOffer(
     method: offer ? 'PATCH' : 'POST',
     submissionId,
     body,
-    mapping: { paths: {} },
+    mapping: {
+      paths: { expectedRevision: 'expectedRevision' },
+      byDetailCode: { OFFER_REVISION_STALE: 'پیشنهاد تغییر کرده است.' },
+    },
     schema: sellerOffer
       .extend({
         leadTimeDays: z.number().int().min(0).max(MAX_LEAD_DAYS),
@@ -204,10 +210,15 @@ export async function saveSellerOffer(
         (saved) =>
           saved.supplierOrganizationId === organizationId &&
           (offer
-            ? saved.id === offer.id && saved.productId === offer.productId
+            ? saved.id === offer.id &&
+              saved.productId === offer.productId &&
+              saved.revision > offer.revision
             : saved.status === 'PUBLISHED') &&
           Object.entries(body).every(
-            ([key, value]) => key === 'publish' || saved[key as keyof typeof saved] === value,
+            ([key, value]) =>
+              key === 'publish' ||
+              key === 'expectedRevision' ||
+              saved[key as keyof typeof saved] === value,
           ),
       ),
   });
@@ -221,7 +232,7 @@ export async function saveSellerOffer(
     case 'FORBIDDEN':
       return { kind: 'FORBIDDEN' };
     case 'INVALID':
-      return { kind: 'INVALID' };
+      return result.fieldErrors.expectedRevision ? { kind: 'STALE' } : { kind: 'INVALID' };
     case 'UNAVAILABLE':
       return { kind: 'UNAVAILABLE' };
   }
