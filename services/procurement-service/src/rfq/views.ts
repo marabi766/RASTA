@@ -1,6 +1,7 @@
+import { RastaError } from '@rasta/nest-common';
 import type { RfqCriterion, RfqInvitation } from '../generated/prisma';
 import type { RfqStateName } from './rfq.state-machine';
-import type { Criterion, RfqView } from './dto';
+import { criteriaDigest, type Criterion, type RfqView } from './dto';
 import type { RfqRecord } from './rfq.repository';
 
 /** Which side reads an RFQ: what the view shows follows from it (ADR-070 § 10). */
@@ -23,6 +24,12 @@ export function toCriterionView(row: RfqCriterion): Criterion {
  */
 export function toRfqView(record: RfqRecord, side: RfqSide): RfqView {
   const { rfq } = record;
+  // The repository reads in issue order. Verify exactly what both sides will see.
+  const criteria = record.criteria.map(toCriterionView);
+  if (criteria.length === 0 || criteriaDigest(criteria) !== rfq.criteriaDigest) {
+    throw RastaError.internal('RFQ criteria are inconsistent');
+  }
+
   const view: RfqView = {
     id: rfq.id,
     organizationId: rfq.organizationId,
@@ -32,7 +39,7 @@ export function toRfqView(record: RfqRecord, side: RfqSide): RfqView {
     status: rfq.status as RfqStateName,
     procurementNature: rfq.procurementNature as RfqView['procurementNature'],
     quotationClosingAt: rfq.quotationClosingAt.toISOString(),
-    criteria: record.criteria.map(toCriterionView),
+    criteria,
     criteriaDigest: rfq.criteriaDigest,
     issuedAt: rfq.issuedAt.toISOString(),
     closedAt: rfq.closedAt?.toISOString() ?? null,
