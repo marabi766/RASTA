@@ -25,6 +25,7 @@
 import { isValidElement, type ReactElement } from 'react';
 
 import { organizationProfile, renderTenantPage } from '@/test/tenant-identity';
+import legacyDecline from '../../../../packages/testing/fixtures/legacy-top-up-decline.json';
 
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -137,7 +138,7 @@ let sent: Sent[] = [];
 let opened: Set<string>;
 /** Credits, by wallet, with the key they were sent under (a replay is not a second credit). */
 let credits: Map<string, Map<string, bigint>>;
-let failedReceipt: { key: string; reason: string } | undefined;
+let failedReceipt: { key: string; body: Record<string, unknown> } | undefined;
 let responseFault: 'FOREIGN_WALLET' | 'MISSING_JOURNAL' | undefined;
 const originalFetch = globalThis.fetch;
 
@@ -218,19 +219,7 @@ beforeEach(() => {
       const key = headers.get('idempotency-key');
       if (!key || init?.body !== JSON.stringify({ amountMinor: TOP_UP_MINOR }))
         return json(400, { code: 'VALIDATION_ERROR', message: 'invalid top-up' });
-      if (key === failedReceipt?.key) {
-        return json(201, {
-          paymentIntentId: 'PAY_00000000000000000000000004',
-          transactionId: null,
-          journalId: null,
-          balances: null,
-          status: 'FAILED',
-          amountMinor: TOP_UP_MINOR,
-          currency: 'IRR',
-          ...MOCK_PROVIDER,
-          failureReason: failedReceipt.reason,
-        });
-      }
+      if (key === failedReceipt?.key) return json(201, failedReceipt.body);
       const entries = credits.get(walletId) ?? new Map<string, bigint>();
       if (!entries.has(key)) entries.set(key, BigInt(TOP_UP_MINOR));
       credits.set(walletId, entries);
@@ -407,6 +396,7 @@ describe('a refresh after the account was switched to B elsewhere', () => {
   });
 
   it.each([
+    legacyDecline.failureReason,
     'PROVIDER_DECLINED',
     'CAPTURE_DECLINED',
     'WALLET_BALANCE_LIMIT',
@@ -417,7 +407,10 @@ describe('a refresh after the account was switched to B elsewhere', () => {
       await refreshWith(signedInForA(), switched);
       type Screen = { submissionId: string; csrfToken: string };
       const first = propsOf(await wallet(), WalletScreen) as Screen;
-      failedReceipt = { key: first.submissionId, reason };
+      failedReceipt = {
+        key: first.submissionId,
+        body: { ...legacyDecline, failureReason: reason },
+      };
       const form = topUpForm(first.csrfToken, first.submissionId);
       const declined = { kind: 'DECLINED', correlationId: expect.any(String) };
       expect(await submit(WALLET_A, form)).toEqual(declined);
@@ -447,35 +440,55 @@ describe('a refresh after the account was switched to B elsewhere', () => {
     },
   );
 
-  it.each(['UNKNOWN', 'CAPTURED_REFUND_UNKNOWN', 'CAPTURED_NOT_CREDITED', 'FUTURE_DECLINE'])(
-    'holds ambiguous %s across reload and blocks retries from either tab',
-    async (reason) => {
-      await refreshWith(signedInForA(), switched);
-      type Screen = { submissionId: string; csrfToken: string };
-      const { submissionId, csrfToken } = propsOf(await wallet(), WalletScreen) as Screen;
-      const other = propsOf(await wallet(), WalletScreen) as Screen;
-      expect(other.submissionId).not.toBe(submissionId);
-      const form = topUpForm(csrfToken, submissionId);
-      failedReceipt = { key: submissionId, reason };
-      const values = { amountMinor: TOP_UP_MINOR };
-      expect(await submit(WALLET_A, form)).toEqual({
-        kind: 'UNCONFIRMED',
-        correlationId: expect.any(String),
-        submissionId,
-        values,
-      });
-
-      failedReceipt = undefined;
-      const held = { kind: 'HELD', submissionId, values };
-      expect(propsOf(await wallet(), WalletScreen)).toMatchObject({ topUpState: held });
-      expect(await submit(WALLET_A, form)).toMatchObject(held);
-      expect(await submit(WALLET_A, topUpForm(other.csrfToken, other.submissionId))).toMatchObject(
-        held,
-      );
-      expect(sent.filter(({ method }) => method === 'POST')).toHaveLength(1);
-      expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
+  it.each([
+    { failureReason: 'UNKNOWN' },
+    { failureReason: 'CAPTURED_REFUND_UNKNOWN' },
+    { failureReason: 'CAPTURED_NOT_CREDITED' },
+    { failureReason: 'REFUND_UNKNOWN' },
+    { failureReason: 'FUTURE_DECLINE' },
+    { transactionId: 'TXN_00000000000000000000000002' },
+    { journalId: 'JRN_00000000000000000000000003' },
+    {
+      balances: {
+        ledgerBalanceMinor: TOP_UP_MINOR,
+        pendingBalanceMinor: '0',
+        availableBalanceMinor: TOP_UP_MINOR,
+      },
     },
-  );
+    {
+      status: 'CAPTURED',
+      transactionId: 'TXN_00000000000000000000000002',
+      journalId: 'JRN_00000000000000000000000003',
+      balances: undefined,
+    },
+    { organizationId: B },
+    { walletId: WALLET_B },
+  ])('holds ambiguous %j across reload and blocks retries from either tab', async (changes) => {
+    await refreshWith(signedInForA(), switched);
+    type Screen = { submissionId: string; csrfToken: string };
+    const { submissionId, csrfToken } = propsOf(await wallet(), WalletScreen) as Screen;
+    const other = propsOf(await wallet(), WalletScreen) as Screen;
+    expect(other.submissionId).not.toBe(submissionId);
+    const form = topUpForm(csrfToken, submissionId);
+    failedReceipt = { key: submissionId, body: { ...legacyDecline, ...changes } };
+    const values = { amountMinor: TOP_UP_MINOR };
+    expect(await submit(WALLET_A, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: expect.any(String),
+      submissionId,
+      values,
+    });
+
+    failedReceipt = undefined;
+    const held = { kind: 'HELD', submissionId, values };
+    expect(propsOf(await wallet(), WalletScreen)).toMatchObject({ topUpState: held });
+    expect(await submit(WALLET_A, form)).toMatchObject(held);
+    expect(await submit(WALLET_A, topUpForm(other.csrfToken, other.submissionId))).toMatchObject(
+      held,
+    );
+    expect(sent.filter(({ method }) => method === 'POST')).toHaveLength(1);
+    expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
+  });
 
   it('holds a credited request with no journal on reload and blocks another dispatch', async () => {
     await refreshWith(signedInForA(), switched);

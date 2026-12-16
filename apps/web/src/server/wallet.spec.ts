@@ -269,6 +269,7 @@ describe('wallet top-up', () => {
   });
 
   it.each([
+    'DECLINED',
     'PROVIDER_DECLINED',
     'INSUFFICIENT_FUNDS',
     'ISSUER_TIMEOUT',

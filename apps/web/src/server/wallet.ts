@@ -286,6 +286,8 @@ const topUpReceipt = z.object({
 // Only a terminal mock failure can release the submission. Timeout and
 // availability codes here are explicit mock replies, never transport errors.
 const terminalMockFailure = z.enum([
+  // Failed legacy mock intents replay their stored reason verbatim.
+  'DECLINED',
   // MockPaymentProvider directives and PaymentService decline fallbacks.
   'PROVIDER_DECLINED',
   'INSUFFICIENT_FUNDS',
