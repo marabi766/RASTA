@@ -14,7 +14,9 @@ checks run in a child process.
 
 Each loopback child receives an explicit synthetic `RASTA_PROVINCE_PROFILE`.
 The web process reads the same JSON without injecting grants into `webServerEnv()`.
-Both fixtures set `capabilities.procurement` to true and vary `capabilities.rfq`.
+Both fixtures use `provinceId: "test"`. Their `modules` arrays are
+`["procurement", "rfq"]` and `["procurement"]`. The child checks that the
+procurement configuration parsed successfully before serving requests.
 Gateway enforcement always runs from the local build.
 The web discovery route tests also exercise an aggregation-only profile.
 Bare discovery then opens the organization's windows for demand readers. Explicit buyer and supplier
@@ -43,13 +45,13 @@ links and cursors, and the Persian demand links with RFQ enabled and disabled.
 Replaced grants, lost membership and excluded roles prevent protected reads.
 The close action rechecks the issuer grant even for an already signed form.
 
-**Integration blocker.** Neither RFQ base `219dc45b2eaa` nor `review/province-ui`
-contains the core province loader. The local `provinceDiscoveryEnabled` and
-`discoveryCapabilities` in `rfq-discovery-policy.ts` accept only the exact synthetic
-profile above. Missing, extended or malformed profiles disable discovery.
-On the combined branch, bind `rfq-capability.ts` to the core exports, preserve
-the separate issuer check for closing, and retire the provisional parser.
-Verify replacement grants with the core loader and repeat both gateway journeys.
+**Integration blocker.** The pinned core loader is absent from this clone.
+The provisional web and procurement validators accept a lowercase province slug
+and a unique list limited to `procurement` and `rfq`. Missing or malformed profiles,
+legacy capability objects, additional fields and other modules hide RFQ links.
+On the combined branch, verify both fixtures against the core loader, use its
+exports in place of the local validators and retain the separate issuer check
+for closing. Rebuild the gateway and repeat both journeys.
 
 ## Running locally
 
@@ -97,7 +99,44 @@ without gateway traffic. Adversarial review found that a downstream role
 refusal can satisfy a status-only check. Independent entry counters include
 aborted requests at each hop and are checked after draining the child. Enabled
 probes exercise both counters. The simulated lock matches organization and RFQ
-ID together. Only refusal paths exercise writes. No production changes.
+ID together. Only refusal paths exercise writes. No gateway changes.
+
+## Module profile test evidence
+
+Code `ad0fdfb25c26bffc7a6415aaff7599510cc8fc38`, tree
+`4e7ebdc97bbf22e2b71845732ece691bf3507860`, from clean
+`e902f313255fadb409caa722b4dc382fc9c6b77d`. The web and procurement changes
+cover 13 files (+122/-81). This record follows separately. UTC on 2026-12-16.
+
+| Check                 | UTC finish | Exit | Result                                                                     |
+| --------------------- | ---------- | ---- | -------------------------------------------------------------------------- |
+| Loopback              | 07:37:43   | 1    | 24 passed, 9 failed. Teardown expected 0 procurement arrivals, received 12 |
+| Web                   | 07:38:10   | 0    | 314/314                                                                    |
+| Web typecheck         | 07:38:18   | 0    | Clean                                                                      |
+| Procurement           | 07:38:26   | 0    | 162/162                                                                    |
+| Procurement typecheck | 07:38:41   | 0    | Clean                                                                      |
+| ESLint                | 07:38:56   | 1    | 4 errors and 4 warnings in two web tests                                   |
+| Updated web tests     | 07:39:46   | 0    | 105/105 subset after transport and type fixes                              |
+| Web typecheck         | 07:39:52   | 0    | Clean                                                                      |
+| ESLint                | 07:40:01   | 0    | Both corrected files                                                       |
+| Procurement compile   | 07:40:09   | 0    | Installed Prisma client                                                    |
+
+The local gateway build passed. Loopback used the command under Running locally.
+The three downstream 403 responses count toward Jest passes but none of the
+12 probes were refused at the gateway. No timeouts or skips. Combined verification,
+real infrastructure, full workspace gates and coverage remain unverified.
+
+```bash
+bounded() { timeout --kill-after=20s 12m "$@"; }
+bounded pnpm --filter @rasta/api-gateway run build
+(cd apps/web && bounded pnpm exec jest --runInBand --runTestsByPath src/server/demands.spec.ts src/server/rfqs.spec.ts 'src/app/procurement/demands/[id]/withdraw-actions.spec.tsx' 'src/app/procurement/discovery/[id]/close-actions.spec.tsx' src/app/procurement/discovery/routes.spec.tsx src/app/procurement/discovery/discovery.spec.tsx src/app/procurement/demands/demands.spec.tsx src/app/procurement/demands/demand-actions.spec.ts)
+(cd services/procurement-service && bounded pnpm exec jest --runInBand --runTestsByPath src/config/env.spec.ts src/demand/aggregation-read.spec.ts src/demand/demand.state-machine.spec.ts src/rfq/early-rejection.spec.ts src/rfq/rfq.state-machine.spec.ts)
+(cd apps/web && bounded pnpm exec jest --runInBand --runTestsByPath 'src/app/procurement/demands/[id]/withdraw-actions.spec.tsx' src/app/procurement/discovery/routes.spec.tsx)
+(cd apps/web && bounded pnpm run typecheck)
+(cd services/procurement-service && bounded pnpm run typecheck && bounded pnpm exec tsc -p tsconfig.json)
+mapfile -t files < <(git diff --name-only e902f31 ad0fdfb)
+bounded pnpm exec eslint "${files[@]}"
+```
 
 ## Two-hop test evidence
 
