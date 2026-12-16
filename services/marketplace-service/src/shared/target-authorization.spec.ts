@@ -1,15 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
+import type { Prisma } from '../generated/prisma';
 import { OfferController } from '../offer/catalogue.controller';
 import { CatalogueService, toOfferView } from '../offer/catalogue.service';
 import { OrderController } from '../order/order.controller';
-import { OrderRepository } from '../order/order.repository';
-import { OrderService } from '../order/order.service';
+import { OrderRepository, type ReplayOrderRow } from '../order/order.repository';
+import { OrderService, toView } from '../order/order.service';
 import type { PrismaService } from '../prisma/prisma.service';
+import type { ReturnCommand } from '../returns/return-access';
 import { OrderReturnsController, ReturnController } from '../returns/return.controller';
-import { ReturnRepository } from '../returns/return.repository';
-import { ReturnService } from '../returns/return.service';
+import { ReturnRepository, type ReturnRequestRow } from '../returns/return.repository';
+import { commandKeyHash, ReturnService } from '../returns/return.service';
+import { versionAfter } from '../returns/state-machine';
+import { toReturnView } from '../returns/views';
 import { IdempotencyStore } from './idempotency';
 
 const buyer = 'ORG_BUYER';
@@ -62,50 +66,234 @@ const env = {
 
 type KeyState = 'fresh' | 'conflicting' | 'retained';
 
+const cases = [
+  { command: 'confirm', party: seller },
+  { command: 'review', party: buyer },
+  { command: 'update', party: seller },
+  { command: 'request', party: buyer },
+  { command: 'authorize', party: seller },
+  { command: 'reject', party: seller },
+  { command: 'cancel', party: buyer },
+  { command: 'reconcile', party: buyer },
+] as const;
+
+type Command = (typeof cases)[number]['command'];
+const userId = 'USR_TEST';
+const review = { id: 'REV_TEST', rating: 5 };
+const line = { orderLineId: 'LINE_TEST', quantity: 1 };
+const creation = { reason: 'Incorrect quantity', lines: [line] };
+const createdAt = new Date('2026-01-02T00:00:00Z');
+const confirmedAt = new Date('2026-01-03T00:00:00Z');
+const completedAt = new Date('2026-01-05T00:00:00Z');
+const confirmed: ReplayOrderRow = {
+  id: orderId,
+  ...parties,
+  placedBy: userId,
+  status: 'CONFIRMED',
+  sagaStartRequestedAt: createdAt,
+  sagaStartAttemptedAt: createdAt,
+  sagaStartDeliveredAt: createdAt,
+  sagaStartNextAttemptAt: createdAt,
+  sagaStartClaimToken: null,
+  sagaStartClaimExpiresAt: null,
+  holdNotAfter: null,
+  holdSendClaims: 1,
+  holdSendsClosedAt: null,
+  totalAmountMinor: offerRow.unitPriceMinor,
+  currency: offerRow.currency,
+  linesSealed: true,
+  economicTransactionId: 'TX_TEST',
+  economicSettlementId: null,
+  idempotencyKey: 'test-placement',
+  correlationId: 'test',
+  reminderCount: 0,
+  lastReminderAt: null,
+  confirmedAt,
+  fulfilledAt: null,
+  receiptConfirmedAt: null,
+  receiptConfirmedBy: null,
+  completedAt: null,
+  cancelledAt: null,
+  promisedDeliveryAt: null,
+  cancellationReason: null,
+  failureReason: null,
+  cancellationCause: null,
+  createdAt,
+  createdBy: userId,
+  updatedAt: confirmedAt,
+  lines: [
+    {
+      id: line.orderLineId,
+      organizationId: buyer,
+      orderId,
+      offerId,
+      productId: offerRow.productId,
+      unitPriceMinor: offerRow.unitPriceMinor,
+      quantity: line.quantity,
+      lineTotalMinor: offerRow.unitPriceMinor,
+      currency: offerRow.currency,
+      offerVersion: offerRow.version,
+      productName: 'Test part',
+      createdAt,
+    },
+  ],
+  disputes: [],
+  review: null,
+};
+// Confirmation retries must not disclose a later settlement or review.
+const completed: ReplayOrderRow = {
+  ...confirmed,
+  status: 'COMPLETED',
+  fulfilledAt: new Date('2026-01-04T00:00:00Z'),
+  receiptConfirmedAt: completedAt,
+  receiptConfirmedBy: userId,
+  completedAt,
+  updatedAt: completedAt,
+  economicSettlementId: 'SETTLEMENT_TEST',
+  review: { ...review, submittedBy: userId },
+};
+
+const requestRoute = 'POST /v1/orders/:id/returns';
+function returnRow(command: ReturnCommand, key: string): ReturnRequestRow {
+  const status = (
+    {
+      request: 'REQUESTED',
+      authorize: 'AUTHORIZED',
+      reject: 'REJECTED',
+      cancel: 'CANCELLED',
+      reconcile: 'AUTHORIZED',
+    } as const
+  )[command];
+  const requestedAt = new Date('2026-01-06T00:00:00Z');
+  const decidedAt = new Date('2026-01-07T00:00:00Z');
+  return {
+    id: returnId,
+    ...parties,
+    orderId,
+    status,
+    version: versionAfter(status, 'REQUESTED'),
+    reason: creation.reason,
+    commandKeyHash: commandKeyHash(
+      requestRoute,
+      orderId,
+      command === 'request' ? key : 'original-request',
+    ),
+    requestedAt,
+    requestedBy: command === 'authorize' || command === 'reject' ? 'USR_BUYER' : userId,
+    requestedCorrelationId: 'test',
+    authorizedAt: status === 'AUTHORIZED' ? decidedAt : null,
+    authorizedBy:
+      status === 'AUTHORIZED' ? (command === 'reconcile' ? 'USR_SUPPLIER' : userId) : null,
+    rejectedAt: status === 'REJECTED' ? decidedAt : null,
+    rejectedBy: status === 'REJECTED' ? userId : null,
+    cancelledAt: status === 'CANCELLED' ? decidedAt : null,
+    cancelledBy: status === 'CANCELLED' ? userId : null,
+    cancelledFrom: status === 'CANCELLED' ? 'REQUESTED' : null,
+    returnShipmentId: null,
+    inTransitAt: null,
+    receivedAt: null,
+    inspectedAt: null,
+    inspectionReportDocumentId: null,
+    resolvedAt: null,
+    dispatchReservationId: null,
+    dispatchReservedAt: null,
+    dispatchReservedBy: null,
+    dispatchReservedCorrelationId: null,
+    updatedAt: status === 'REQUESTED' ? requestedAt : decidedAt,
+    lines: [
+      {
+        id: 'RL_TEST',
+        organizationId: buyer,
+        returnRequestId: returnId,
+        ...line,
+        productId: offerRow.productId,
+        createdAt: requestedAt,
+      },
+    ],
+  };
+}
+
+function context(organizationId: string, role = 'ORGANIZATION_ADMIN'): RequestContext {
+  return {
+    requestId: 'test',
+    correlationId: 'test',
+    userId,
+    authType: 'USER',
+    roles: [role],
+    organizationId,
+    organizationIds: [organizationId],
+    startedAt: 0,
+  } as RequestContext;
+}
+
+function receiptFor(command: Command, key: string) {
+  switch (command) {
+    case 'confirm':
+      return { stored: runWithContext(context(seller), () => toView(confirmed)) };
+    case 'review':
+      return { stored: review };
+    case 'update':
+      return { stored: { ...toOfferView(offerRow), revision: edit.expectedRevision } };
+    default: {
+      const row = returnRow(command, key);
+      return { stored: toReturnView(row), row };
+    }
+  }
+}
+
 // Exercise the real access rules and key fingerprint. Only persistence and downstream
 // dependencies are replaced. A retained row matches the caller, target and body exactly.
-function setup(state: KeyState, storedId: string, missing = false) {
+function setup(
+  state: KeyState,
+  command: Command,
+  visibility: 'visible' | 'missing' | 'revoked' = 'visible',
+) {
   const key = randomUUID();
-  const stored =
-    storedId === offerId
-      ? { ...toOfferView(offerRow), revision: edit.expectedRevision }
-      : { id: storedId, reason: 'private response' };
+  const { stored, row } = receiptFor(command, key);
+  const missing = visibility === 'missing';
   const idempotencyKey = { create: jest.fn(), findUnique: jest.fn() };
   if (state !== 'fresh') {
     idempotencyKey.create.mockImplementation(
-      async ({ data }: { data: { requestHash: string } }) => {
+      async ({ data }: { data: { requestHash: string; endpoint: string; claimToken: string } }) => {
         let completion = {};
-        if (state === 'retained' && storedId === offerId) {
+        if (state === 'retained') {
           // Use the real completed-key binding under the submitting caller.
           const updateMany = jest.fn().mockResolvedValue({ count: 1 });
           await store.complete(
             { idempotencyKey: { updateMany } } as never,
-            'PATCH /v1/offers/:id',
+            data.endpoint,
             key,
-            'lease',
-            200,
+            data.claimToken,
+            command === 'review' || command === 'request' ? 201 : 200,
             stored,
-            store.hash({ dto: edit, receipt: stored }),
+            command === 'update' ? store.hash({ dto: edit, receipt: stored }) : undefined,
           );
           completion = updateMany.mock.calls[0][0].data;
         }
-        idempotencyKey.findUnique.mockResolvedValue({
-          ...data,
-          state: 'COMPLETED',
-          requestHash: state === 'retained' ? data.requestHash : 'different',
-          responseBody: stored,
-          ...completion,
+        idempotencyKey.findUnique.mockImplementation(async () => {
+          if (visibility === 'revoked') target.mockResolvedValue(null);
+          return {
+            ...data,
+            state: 'COMPLETED',
+            requestHash: state === 'retained' ? data.requestHash : 'different',
+            responseBody: stored,
+            ...completion,
+          };
         });
         throw Object.assign(new Error('duplicate key'), { code: 'P2002' });
       },
     );
   }
   const tx = { idempotencyKey, $queryRaw: jest.fn() };
-  const order = jest.fn().mockResolvedValue(missing ? null : { id: orderId, ...parties });
+  const order = jest.fn().mockImplementation(async (args: Prisma.OrderFindUniqueArgs) => {
+    if (missing) return null;
+    return args.include ? completed : { id: orderId, ...parties };
+  });
   const offer = jest.fn().mockResolvedValue(missing ? null : offerRow);
   const request = jest
     .fn()
     .mockResolvedValue(missing ? null : { id: returnId, ...parties, orderId });
+  const recorded = jest.fn().mockResolvedValue(row);
   const transaction = jest.fn();
   const signal = jest.fn();
   const prisma = {
@@ -116,7 +304,10 @@ function setup(state: KeyState, storedId: string, missing = false) {
       order: { findUnique: order },
       offer: { findUnique: offer },
       offerPriceHistory: { findMany: jest.fn().mockResolvedValue([offerRow]) },
-      returnRequest: { findUnique: request },
+      returnRequest: {
+        findUnique: (args: Prisma.ReturnRequestFindUniqueArgs) =>
+          args.include ? recorded(args) : request(args),
+      },
     },
   } as unknown as PrismaService;
   const store = new IdempotencyStore(prisma, env);
@@ -147,55 +338,40 @@ function setup(state: KeyState, storedId: string, missing = false) {
   const decisions = new ReturnController(returns, store, env);
   const commands = {
     confirm: () => sales.confirm(orderId, key),
-    review: () => sales.review(orderId, { rating: 5 }, key),
+    review: () => sales.review(orderId, { rating: review.rating }, key),
     update: () => catalogue.update(offerId, edit, key),
-    request: () =>
-      filing.request(
-        orderId,
-        {
-          reason: 'Incorrect quantity',
-          lines: [{ orderLineId: 'LINE_TEST', quantity: 1 }],
-        },
-        key,
-      ),
+    request: () => filing.request(orderId, creation, key),
     authorize: () => decisions.decide(returnId, { decision: 'AUTHORIZE' }, key),
     reject: () => decisions.decide(returnId, { decision: 'REJECT' }, key),
     cancel: () => decisions.cancel(returnId, { expectedStatus: 'REQUESTED' }, key),
     reconcile: () => decisions.reconcileDispatch(returnId, key),
   };
 
-  function submit(
-    command: keyof typeof commands,
-    organizationId: string,
-    role = 'ORGANIZATION_ADMIN',
-  ): Promise<unknown> {
-    const context = {
-      requestId: 'test',
-      correlationId: 'test',
-      userId: 'USR_TEST',
-      authType: 'USER',
-      roles: [role],
-      organizationId,
-      organizationIds: [organizationId],
-      startedAt: 0,
-    } as RequestContext;
-    return runWithContext(context, commands[command] as () => Promise<unknown>);
+  function submit(organizationId: string, role?: string): Promise<unknown> {
+    return runWithContext(
+      context(organizationId, role),
+      commands[command] as () => Promise<unknown>,
+    );
   }
-  return { submit, stored, keyAccess, idempotencyKey, transaction, signal, order, offer, request };
+  const target = command === 'update' ? offer : !row || command === 'request' ? order : request;
+  return {
+    submit,
+    stored,
+    keyAccess,
+    idempotencyKey,
+    transaction,
+    signal,
+    order,
+    offer,
+    request,
+    recorded,
+    target,
+    row,
+    key,
+  };
 }
 
-const cases = [
-  { command: 'confirm', party: seller, storedId: orderId },
-  { command: 'review', party: buyer, storedId: orderId },
-  { command: 'update', party: seller, storedId: offerId },
-  { command: 'request', party: buyer, storedId: returnId },
-  { command: 'authorize', party: seller, storedId: returnId },
-  { command: 'reject', party: seller, storedId: returnId },
-  { command: 'cancel', party: buyer, storedId: returnId },
-  { command: 'reconcile', party: buyer, storedId: returnId },
-] as const;
-
-describe.each(cases)('$command target authorization', ({ command, party, storedId }) => {
+describe.each(cases)('$command target authorization', ({ command, party }) => {
   const denied = [
     { target: 'foreign', actor: outsider, role: 'ORGANIZATION_ADMIN', code: 'NOT_FOUND' },
     { target: 'missing', actor: party, role: 'ORGANIZATION_ADMIN', code: 'NOT_FOUND' },
@@ -219,8 +395,8 @@ describe.each(cases)('$command target authorization', ({ command, party, storedI
     it.each<KeyState>(['fresh', 'conflicting', 'retained'])(
       'never accesses a %s key',
       async (state) => {
-        const h = setup(state, storedId, target === 'missing');
-        await expect(h.submit(command, actor, role)).rejects.toMatchObject({ code });
+        const h = setup(state, command, target === 'missing' ? 'missing' : 'visible');
+        await expect(h.submit(actor, role)).rejects.toMatchObject({ code });
         const scope = [{ organizationId: actor }, { supplierOrganizationId: actor }];
         const select = { id: true, organizationId: true, supplierOrganizationId: true };
         if (command === 'update') {
@@ -228,7 +404,7 @@ describe.each(cases)('$command target authorization', ({ command, party, storedI
             where: { id: offerId, organizationId: actor },
             select: offerAccessSelect,
           });
-        } else if (command === 'request' || storedId === orderId) {
+        } else if (command === 'request' || command === 'confirm' || command === 'review') {
           expect(h.order).toHaveBeenCalledWith({ where: { id: orderId, OR: scope }, select });
         } else {
           expect(h.request).toHaveBeenCalledWith({
@@ -239,6 +415,7 @@ describe.each(cases)('$command target authorization', ({ command, party, storedI
         for (const effect of [
           ...h.keyAccess,
           ...Object.values(h.idempotencyKey),
+          h.recorded,
           h.transaction,
           h.signal,
         ]) {
@@ -249,8 +426,8 @@ describe.each(cases)('$command target authorization', ({ command, party, storedI
   });
 
   it('preserves conflicts for an authorized caller', async () => {
-    const h = setup('conflicting', storedId);
-    await expect(h.submit(command, party)).rejects.toMatchObject({
+    const h = setup('conflicting', command);
+    await expect(h.submit(party)).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
     });
     expect(h.idempotencyKey.findUnique).toHaveBeenCalledTimes(1);
@@ -259,31 +436,81 @@ describe.each(cases)('$command target authorization', ({ command, party, storedI
   });
 
   it('rechecks access before disclosing a retained response', async () => {
-    const h = setup('retained', storedId);
-    await expect(h.submit(command, party)).resolves.toEqual(h.stored);
+    const h = setup('retained', command);
+    await expect(h.submit(party)).resolves.toEqual(h.stored);
+    expect(h.idempotencyKey.findUnique).toHaveBeenCalledTimes(1);
+    expect(h.target).toHaveBeenCalledTimes(2);
     expect(
       h.order.mock.calls.length + h.offer.mock.calls.length + h.request.mock.calls.length,
     ).toBe(2);
+    if (command === 'confirm' || command === 'review') {
+      expect(h.order).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: { id: orderId, organizationId: buyer },
+        }),
+      );
+    }
+    if (h.row) {
+      const action = command === 'reconcile' ? 'dispatch-reconciliation' : command;
+      const proof = {
+        organizationId: buyer,
+        returnRequestId: returnId,
+        commandKeyHash:
+          command === 'request'
+            ? h.row.commandKeyHash
+            : commandKeyHash(`POST /v1/returns/:id/${action}`, returnId, h.key),
+      };
+      const evidence =
+        command === 'reconcile'
+          ? { releases: { some: { ...proof, releasedBy: userId } } }
+          : {
+              history: {
+                some: { ...proof, actorId: userId, toStatus: h.row.status, version: h.row.version },
+              },
+            };
+      expect(h.recorded).toHaveBeenCalledTimes(1);
+      expect(h.recorded).toHaveBeenCalledWith({
+        where: { id: returnId, ...parties, orderId, ...evidence },
+        include: { lines: { where: { organizationId: buyer }, orderBy: { id: 'asc' } } },
+      });
+    }
+    expect(h.transaction).not.toHaveBeenCalled();
+    expect(h.signal).not.toHaveBeenCalled();
+  });
+
+  it('withholds the receipt when access is revoked after key lookup', async () => {
+    const h = setup('retained', command, 'revoked');
+    await expect(h.submit(party)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(h.idempotencyKey.findUnique).toHaveBeenCalledTimes(1);
+    expect(h.target).toHaveBeenCalledTimes(2);
+    if (command === 'request') {
+      const scopedParent = {
+        where: { id: orderId, OR: [{ organizationId: buyer }, { supplierOrganizationId: buyer }] },
+        select: { id: true, organizationId: true, supplierOrganizationId: true },
+      };
+      expect(h.order).toHaveBeenNthCalledWith(1, scopedParent);
+      expect(h.order).toHaveBeenNthCalledWith(2, scopedParent);
+    }
+    expect(h.recorded).not.toHaveBeenCalled();
     expect(h.transaction).not.toHaveBeenCalled();
     expect(h.signal).not.toHaveBeenCalled();
   });
 });
 
-it('scopes the parent order lookup and withholds a return that is no longer visible', async () => {
-  const h = setup('retained', returnId);
-  h.request.mockResolvedValueOnce(null);
-  await expect(h.submit('request', buyer)).rejects.toMatchObject({ code: 'NOT_FOUND' });
-  expect(h.order).toHaveBeenCalledWith({
-    where: { id: orderId, OR: [{ organizationId: buyer }, { supplierOrganizationId: buyer }] },
-    select: { id: true, organizationId: true, supplierOrganizationId: true },
-  });
+it('withholds the return if its recorded request is missing despite a visible parent', async () => {
+  const h = setup('retained', 'request');
+  h.recorded.mockResolvedValueOnce(null);
+  await expect(h.submit(buyer)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
   expect(h.idempotencyKey.findUnique).toHaveBeenCalledTimes(1);
+  expect(h.order).toHaveBeenCalledTimes(2);
+  expect(h.recorded).toHaveBeenCalledTimes(1);
   expect(h.transaction).not.toHaveBeenCalled();
+  expect(h.signal).not.toHaveBeenCalled();
 });
 
 it('preserves explicit platform authority to edit an offer across tenants', async () => {
-  const h = setup('conflicting', offerId);
-  await expect(h.submit('update', outsider, 'SYSTEM_ADMIN')).rejects.toMatchObject({
+  const h = setup('conflicting', 'update');
+  await expect(h.submit(outsider, 'SYSTEM_ADMIN')).rejects.toMatchObject({
     code: 'IDEMPOTENCY_KEY_REUSED',
   });
   expect(h.offer).toHaveBeenCalledWith({
