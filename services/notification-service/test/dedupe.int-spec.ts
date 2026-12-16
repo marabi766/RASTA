@@ -1,3 +1,6 @@
+import { parseProvinceProfile } from '@rasta/config';
+import { NotificationRepository } from '../src/notification/notification.repository';
+import { rulesForProfile } from '../src/rules/rules';
 import { setTenantEligibilityFixture } from '@rasta/testing';
 import { runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
@@ -42,6 +45,36 @@ describe('semantic deduplication against PostgreSQL', () => {
   afterAll(async () => {
     await cleanup(w.prisma, organizations);
     await w.prisma.stop();
+  });
+
+  it('leaves pending and queued policy reminders unclaimed until insurance is enabled again', async () => {
+    const organizationId = organization();
+    const policy = () =>
+      insuranceExpiring({ organizationId, policyId: 'POL_' + ulid(), daysRemaining: 7 });
+    w.recipients.answers.set(organizationId, [{ userId: newUserId(), role: 'FLEET_MANAGER' }]);
+    await deliver(w, policy());
+    await w.worker.tick();
+    await deliver(w, policy());
+
+    const paused = new NotificationRepository(
+      w.prisma,
+      rulesForProfile(
+        parseProvinceProfile({ provinceId: 'example', modules: ['parts', 'procurement', 'rfq'] }),
+      ),
+    );
+    await paused.claimPending('paused', 100, 60);
+    await paused.claimSendable('paused', 100, 60);
+    const rows = await rowsFor(w.prisma, organizationId);
+    expect(rows.intents).toContainEqual(
+      expect.objectContaining({ status: 'PENDING', claimToken: null }),
+    );
+    expect(rows.emailDeliveries).toEqual([
+      expect.objectContaining({ status: 'QUEUED', claimToken: null }),
+    ]);
+
+    const resumed = expect.objectContaining({ organizationId, claimToken: expect.any(String) });
+    expect(await w.repository.claimPending('resumed', 100, 60)).toContainEqual(resumed);
+    expect(await w.repository.claimSendable('resumed', 100, 60)).toContainEqual(resumed);
   });
 
   it('collapses 120 distinct sweep emissions into at most five intents, and five in-app rows per recipient', async () => {

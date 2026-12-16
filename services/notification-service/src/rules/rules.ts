@@ -1,3 +1,4 @@
+import { loadProvinceProfile, type ProvinceProfile } from '@rasta/config';
 import { z } from 'zod';
 import { bandFor, EXPIRY_BANDS_DAYS } from './dedupe';
 import type { ContextData } from './context-sanitiser';
@@ -246,7 +247,7 @@ export const MAINTENANCE_DUE_RULE: NotificationRule<z.infer<typeof maintenanceDu
   template: maintenanceDueTemplate,
 };
 
-/** Every rule NTF-001 consumes, keyed by event name. */
+/** Complete catalogue for historical lookups. Intake uses the deployment selection. */
 export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   string,
   NotificationRule
@@ -256,12 +257,24 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [MAINTENANCE_DUE_RULE.eventName, MAINTENANCE_DUE_RULE as NotificationRule],
 ]);
 
+export type ActiveRules = ReadonlyMap<string, NotificationRule>;
+
+export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()): ActiveRules {
+  // Inspections share this topic, so filter by event before intake, never by topic.
+  const rules = new Map(RULES_BY_EVENT);
+  if (!profile.modules.includes('insurance')) rules.delete(INSURANCE_EXPIRING_RULE.eventName);
+  return rules;
+}
+
 export const RULES_BY_KEY: ReadonlyMap<string, NotificationRule> = new Map(
   [...RULES_BY_EVENT.values()].map((rule) => [rule.ruleKey, rule]),
 );
 
-export function ruleForEvent(eventName: string): NotificationRule | undefined {
-  return RULES_BY_EVENT.get(eventName);
+export function ruleForEvent(
+  eventName: string,
+  rules: ActiveRules = rulesForProfile(),
+): NotificationRule | undefined {
+  return rules.get(eventName);
 }
 
 export function ruleForKey(ruleKey: string): NotificationRule | undefined {

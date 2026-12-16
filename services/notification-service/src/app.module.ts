@@ -45,7 +45,7 @@ import { ResolutionWorker } from './resolution/resolution.worker';
 import { IdentityHttpRecipientAdapter } from './recipients/identity-http.adapter';
 import { CachedRecipientPort } from './recipients/cached-recipient.port';
 import { RECIPIENT_PORT, type RecipientPort } from './recipients/recipient.port';
-import { SUBSCRIBED_TOPICS } from './rules/rules';
+import { rulesForProfile, SUBSCRIBED_TOPICS, type ActiveRules } from './rules/rules';
 import { withAddressScrubbing, type ScrubbedLogger } from './logging/scrub';
 import { ENV, LOGGER, MAIL_CHANNEL, SCRUBBED_LOGGER } from './tokens';
 import { notificationItemBudgetMs, SMTP_TIMEOUT_PHASES } from './config/operation-budgets';
@@ -61,6 +61,8 @@ import {
   SERVICE_NAME,
   type NotificationEnv,
 } from './config/env';
+
+const ACTIVE_RULES = Symbol('ACTIVE_RULES');
 
 /**
  * notification-service wiring — NTF-001 and NTF-002, the in-app half of ADR-054.
@@ -144,7 +146,13 @@ import {
       useFactory: (env: NotificationEnv): PrismaService => new PrismaService(env.DATABASE_URL),
     },
 
-    NotificationRepository,
+    { provide: ACTIVE_RULES, useFactory: (): ActiveRules => rulesForProfile() },
+    {
+      provide: NotificationRepository,
+      inject: [PrismaService, ACTIVE_RULES],
+      useFactory: (prisma: PrismaService, rules: ActiveRules): NotificationRepository =>
+        new NotificationRepository(prisma, rules),
+    },
     EventPublisher,
     InAppRepository,
     NotificationApiService,
@@ -262,11 +270,12 @@ import {
 
     {
       provide: DispatcherConsumer,
-      inject: [ENV, SCRUBBED_LOGGER, NotificationRepository],
+      inject: [ENV, SCRUBBED_LOGGER, NotificationRepository, ACTIVE_RULES],
       useFactory: (
         env: NotificationEnv,
         logger: ScrubbedLogger,
         repository: NotificationRepository,
+        rules: ActiveRules,
       ): DispatcherConsumer =>
         new DispatcherConsumer(
           (handler) =>
@@ -291,6 +300,7 @@ import {
           repository,
           env.NOTIFICATION_DEDUPE_RETENTION_DAYS,
           logger,
+          rules,
         ),
     },
 

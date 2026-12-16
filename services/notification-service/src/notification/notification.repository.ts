@@ -8,6 +8,7 @@ import {
   INGEST_TRANSACTION_TIMEOUT_MS,
 } from '../config/operation-budgets';
 import { newId, type IntentInput } from '../intake/intake';
+import { INSURANCE_EXPIRING_RULE, rulesForProfile, type ActiveRules } from '../rules/rules';
 import type { RenderedInApp } from '../rules/render';
 import { applyQuietHours } from '../channels/quiet-hours';
 import { DISCARD_REASONS, SUPPRESSION_REASONS } from '../observability/metrics';
@@ -144,7 +145,15 @@ const DISPATCH_TRANSACTION = {
 
 @Injectable()
 export class NotificationRepository {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly insuranceEnabled: boolean;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    rules: ActiveRules = rulesForProfile(),
+  ) {
+    // Filter both queues before LIMIT so paused work cannot starve enabled rules.
+    this.insuranceEnabled = rules.has(INSURANCE_EXPIRING_RULE.eventName);
+  }
 
   // =========================================================================
   // Ingest — the consumer's write
@@ -299,11 +308,14 @@ export class NotificationRepository {
     return runUnscoped(
       'the resolution worker claims due intents across tenants; each is processed in its own tenant context',
       async () => {
-        const claimed = await this.prisma.client.$queryRaw<{ id: string }[]>`
+        const claimed = await this.prisma.client.$queryRaw<
+          { id: string; organizationId: string }[]
+        >`
           WITH "candidates" AS (
-            SELECT "id"
+            SELECT "id", "organization_id"
               FROM "notification_intent"
              WHERE "status" = 'PENDING'
+               AND (${this.insuranceEnabled} OR "rule_key" <> ${INSURANCE_EXPIRING_RULE.ruleKey})
                AND ("next_resolution_at" IS NULL OR "next_resolution_at" <= now())
                AND ("claim_expires_at" IS NULL OR "claim_expires_at" <= now())
              ORDER BY "next_resolution_at" ASC NULLS FIRST, "created_at" ASC
@@ -317,11 +329,12 @@ export class NotificationRepository {
                  "updated_at"       = now()
             FROM "candidates"
            WHERE "i"."id" = "candidates"."id"
-          RETURNING "i"."id"
+             AND "i"."organization_id" = "candidates"."organization_id"
+          RETURNING "i"."id", "i"."organization_id" AS "organizationId"
         `;
         if (claimed.length === 0) return [];
         return this.prisma.client.notificationIntent.findMany({
-          where: { id: { in: claimed.map((row) => row.id) } },
+          where: { OR: claimed },
           orderBy: [{ nextResolutionAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }],
         });
       },
@@ -682,12 +695,20 @@ export class NotificationRepository {
     return runUnscoped(
       'the mail worker claims due deliveries across tenants; each is sent in its own tenant context',
       async () => {
-        const claimed = await this.prisma.client.$queryRaw<{ id: string }[]>`
+        const claimed = await this.prisma.client.$queryRaw<
+          { id: string; organizationId: string }[]
+        >`
           WITH "candidates" AS (
-            SELECT "id"
+            SELECT "id", "organization_id"
               FROM "notification_delivery"
              WHERE "channel" = 'EMAIL'
                AND "status" IN ('QUEUED', 'SENDING')
+               AND (${this.insuranceEnabled} OR EXISTS (
+                 SELECT 1 FROM "notification_intent" AS "i"
+                  WHERE "i"."id" = "notification_delivery"."intent_id"
+                    AND "i"."organization_id" = "notification_delivery"."organization_id"
+                    AND "i"."rule_key" <> ${INSURANCE_EXPIRING_RULE.ruleKey}
+               ))
                AND ("next_attempt_at" IS NULL OR "next_attempt_at" <= now())
                AND ("claim_expires_at" IS NULL OR "claim_expires_at" <= now())
              ORDER BY "next_attempt_at" ASC NULLS FIRST, "created_at" ASC
@@ -702,7 +723,8 @@ export class NotificationRepository {
                  "updated_at"       = now()
             FROM "candidates"
            WHERE "d"."id" = "candidates"."id"
-          RETURNING "d"."id"
+             AND "d"."organization_id" = "candidates"."organization_id"
+          RETURNING "d"."id", "d"."organization_id" AS "organizationId"
         `;
         if (claimed.length === 0) return [];
 
@@ -729,9 +751,11 @@ export class NotificationRepository {
                  "i"."correlation_id"   AS "correlationId"
             FROM "notification_delivery" AS "d"
             JOIN "notification_intent" AS "i" ON "i"."id" = "d"."intent_id"
+             AND "i"."organization_id" = "d"."organization_id"
             LEFT JOIN "recipient_resolution" AS "r"
               ON "r"."intent_id" = "d"."intent_id" AND "r"."user_id" = "d"."user_id"
-           WHERE "d"."id" IN (${Prisma.join(claimed.map((row) => row.id))})
+             AND "r"."organization_id" = "d"."organization_id"
+           WHERE ("d"."id", "d"."organization_id") IN (${Prisma.join(claimed.map((row) => Prisma.sql`(${row.id}, ${row.organizationId})`))})
            ORDER BY "d"."next_attempt_at" ASC NULLS FIRST, "d"."created_at" ASC
         `;
       },

@@ -1,4 +1,6 @@
 import { ulid } from 'ulid';
+import { parseProvinceProfile } from '@rasta/config';
+import { rulesForProfile } from '../rules/rules';
 import type { EventEnvelope } from '@rasta/contracts';
 import { registry } from '@rasta/observability';
 import { DispatcherConsumer } from './dispatcher.consumer';
@@ -37,6 +39,26 @@ function envelope(overrides: Partial<EventEnvelope> = {}): EventEnvelope {
   };
 }
 
+const expiryDelivery = { topic: 'rasta.insurance.v1', partition: 0 };
+
+function expiry(organizationId: string, inspection = false): EventEnvelope {
+  const id = inspection ? 'INSP_1' : 'POL_1';
+  return envelope({
+    eventName: inspection ? 'INSPECTION_EXPIRING' : 'INSURANCE_EXPIRING',
+    producer: 'asset-service',
+    aggregateType: inspection ? 'TechnicalInspection' : 'InsurancePolicy',
+    aggregateId: id,
+    tenantId: organizationId,
+    payload: {
+      assetId: 'AST_1',
+      organizationId,
+      validTo: '2026-09-22T06:00:00.000Z',
+      daysRemaining: 5,
+      ...(inspection ? { inspectionId: id } : { policyId: id, insurerName: 'نمونه' }),
+    },
+  });
+}
+
 function silent(): ScrubbedLogger & { lines: string[] } {
   const lines: string[] = [];
   const push = (message: string) => void lines.push(message);
@@ -69,6 +91,47 @@ describe('DispatcherConsumer.handle', () => {
   const noConsumer = () => {
     throw new Error('the consumer factory is not exercised by these tests');
   };
+
+  it('skips disabled policy backlog and replays while still validating inspection tenancy', async () => {
+    const { repository } = fakeRepository({ kind: 'CREATED' });
+    const rules = rulesForProfile(
+      parseProvinceProfile({
+        provinceId: 'example',
+        modules: ['parts', 'procurement', 'rfq'],
+      }),
+    );
+    const consumer = new DispatcherConsumer(noConsumer, repository, 45, silent(), rules);
+    const policy = expiry('ORG_A');
+    for (const event of [policy, policy, expiry('ORG_B')]) {
+      await expect(consumer.handle(event, expiryDelivery)).resolves.toBe('SKIPPED');
+    }
+    const inspection = expiry('ORG_B', true);
+    await expect(
+      consumer.handle({ ...inspection, tenantId: 'ORG_A' }, expiryDelivery),
+    ).rejects.toThrow(PoisonEventError);
+    expect(repository.ingest).not.toHaveBeenCalled();
+    await expect(consumer.handle(inspection, expiryDelivery)).resolves.toBeUndefined();
+    expect(repository.ingest).toHaveBeenCalledWith(
+      expect.objectContaining({ organizationId: 'ORG_B' }),
+      45,
+    );
+  });
+
+  it('keeps enabled policy deduplication scoped to the organization', async () => {
+    const { repository } = fakeRepository({ kind: 'CREATED' });
+    const ingest = jest.mocked(repository.ingest);
+    ingest
+      .mockResolvedValueOnce({ kind: 'CREATED' })
+      .mockResolvedValueOnce({ kind: 'DEDUPED', seenCount: 2 });
+    const consumer = new DispatcherConsumer(noConsumer, repository, 45, silent());
+    await expect(consumer.handle(expiry('ORG_A'), expiryDelivery)).resolves.toBeUndefined();
+    await expect(consumer.handle(expiry('ORG_A'), expiryDelivery)).resolves.toBe('SKIPPED');
+    await expect(consumer.handle(expiry('ORG_B'), expiryDelivery)).resolves.toBeUndefined();
+    const [first, repeat, other] = ingest.mock.calls.map(([intent]) => intent.dedupeKey);
+    expect(first).toBeDefined();
+    expect(repeat).toEqual(first);
+    expect(other).not.toEqual(first);
+  });
 
   it('skips an event no rule claims without touching the repository', async () => {
     const { repository } = fakeRepository({ kind: 'CREATED' });
