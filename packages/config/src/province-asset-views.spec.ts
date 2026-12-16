@@ -31,19 +31,26 @@ describe('restricted asset refusals', () => {
 
 describe('restricted timeline disclosure', () => {
   const inspection = { id: 'public', category: 'INSPECTION' };
-  const hidden = { id: 'private', category: 'DOCUMENT', detail: { kind: 'OTHER', claimId: null } };
+  const hidden = {
+    id: 'private',
+    category: 'DOCUMENT',
+    detail: { kind: 'OTHER', documentClass: 'OTHER', claimId: null },
+  };
 
-  it('discards a legacy cursor identifying a removed event', () => {
-    for (const visible of [[], [inspection]]) {
-      expect(
-        restrictedAssetTimeline({
-          items: [...visible, hidden],
-          hasMore: true,
-          nextCursor: hidden.id,
-        }),
-      ).toStrictEqual({ items: visible, hasMore: false, nextCursor: null });
-    }
-  });
+  it.each([{ kind: 'OTHER' }, { kind: 'OTHER', documentClass: 'INSURANCE_POLICY' }, hidden.detail])(
+    'discards a private cursor for %j',
+    (detail) => {
+      for (const visible of [[], [inspection]]) {
+        expect(
+          restrictedAssetTimeline({
+            items: [...visible, { ...hidden, detail }],
+            hasMore: true,
+            nextCursor: hidden.id,
+          }),
+        ).toStrictEqual({ items: visible, hasMore: false, nextCursor: null });
+      }
+    },
+  );
 
   it('preserves a visible continuation across repeated projections', () => {
     const page = { items: [inspection], nextCursor: inspection.id, hasMore: true };

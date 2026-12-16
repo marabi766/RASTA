@@ -34,6 +34,36 @@ export function restrictedAssetRefusal(
   }
 }
 
+// Q-98. An asset kind describes the use of a document, its class comes
+// from document-service. Unknown and historical unverified pairs stay private.
+export const ASSET_DOCUMENT_CLASSES = {
+  OWNERSHIP_TITLE: 'OTHER',
+  REGISTRATION_CARD: 'OTHER',
+  INSURANCE_POLICY: 'INSURANCE_POLICY',
+  TECHNICAL_INSPECTION: 'INSPECTION_REPORT',
+  PURCHASE_INVOICE: 'OTHER',
+  MANUAL: 'OTHER',
+  PHOTO: 'DAMAGE_PHOTO',
+  OTHER: 'OTHER',
+} as const;
+
+export function isPublicAssetDocument(value: unknown): boolean {
+  if (
+    !value ||
+    typeof value !== 'object' ||
+    'claimId' in value ||
+    !('kind' in value) ||
+    !('documentClass' in value)
+  )
+    return false;
+  return Object.entries(ASSET_DOCUMENT_CLASSES).some(
+    ([kind, documentClass]) =>
+      documentClass !== 'INSURANCE_POLICY' &&
+      value.kind === kind &&
+      value.documentClass === documentClass,
+  );
+}
+
 // Projection at both HTTP boundaries, before the portal drops event metadata.
 // Claim attachments and removals are DOCUMENT events too.
 const activity = z.array(
@@ -100,10 +130,7 @@ function visibleEvents(entries: Activity): Activity {
     (entry) =>
       entry.category !== 'INSURANCE' &&
       !entry.eventName?.startsWith('INSURANCE_') &&
-      (entry.category !== 'DOCUMENT' ||
-        (entry.detail?.kind !== undefined &&
-          entry.detail.kind !== 'INSURANCE_POLICY' &&
-          !('claimId' in entry.detail))),
+      (entry.category !== 'DOCUMENT' || isPublicAssetDocument(entry.detail)),
   );
 }
 
@@ -130,7 +157,6 @@ export function restrictedAssetDossier(body: unknown): z.infer<typeof dossier> |
   if (data.compliance.blockers)
     data.compliance.blockers = visibleBlockers(data.compliance.blockers);
   if (data.recentActivity) data.recentActivity = visibleEvents(data.recentActivity);
-  if (data.documents)
-    data.documents = data.documents.filter((row) => row.kind !== 'INSURANCE_POLICY');
+  if (data.documents) data.documents = data.documents.filter(isPublicAssetDocument);
   return data;
 }

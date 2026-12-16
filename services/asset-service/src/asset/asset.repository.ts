@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { loadProvinceProfile, provinceServices } from '@rasta/config';
+import { ASSET_DOCUMENT_CLASSES, loadProvinceProfile, provinceServices } from '@rasta/config';
 import {
   allocateStreamSeqSql,
   buildOutboxRow,
@@ -9,7 +9,7 @@ import {
 import { canonicalIdentifier } from './identifier';
 import { resolvePartitionKey } from './routing';
 import { timelineProducers } from './timeline-sources';
-import type { AssetEventName, InsuranceEventName } from './events';
+import { ASSET_EVENTS, type AssetEventName, type InsuranceEventName } from './events';
 import { Prisma, type AssetTimelineEntry } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { SERVICE_NAME } from '../config/env';
@@ -33,13 +33,18 @@ const WITHOUT_INSURANCE: Prisma.AssetTimelineEntryWhereInput = {
   OR: [
     { category: { not: 'DOCUMENT' } },
     {
-      AND: [
-        // A missing or non-string kind cannot establish a public document.
-        { detail: { path: ['kind'], string_starts_with: '' } },
-        { detail: { path: ['kind'], not: 'INSURANCE_POLICY' } },
-        // Only a missing key qualifies. A JSON null still identifies a claim attachment.
-        { detail: { path: ['claimId'], equals: Prisma.DbNull } },
-      ],
+      sourceService: SERVICE_NAME,
+      eventName: ASSET_EVENTS.ASSET_DOCUMENT_ATTACHED,
+      // Only a missing key qualifies. A JSON null still identifies a claim attachment.
+      detail: { path: ['claimId'], equals: Prisma.DbNull },
+      OR: Object.entries(ASSET_DOCUMENT_CLASSES)
+        .filter(([, documentClass]) => documentClass !== 'INSURANCE_POLICY')
+        .map(([kind, documentClass]) => ({
+          AND: [
+            { detail: { path: ['kind'], equals: kind } },
+            { detail: { path: ['documentClass'], equals: documentClass } },
+          ],
+        })),
     },
   ],
 };

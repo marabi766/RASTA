@@ -60,11 +60,23 @@ describe('provincial timeline read scope', () => {
           OR: [
             { category: { not: 'DOCUMENT' } },
             {
-              AND: [
-                { detail: { path: ['kind'], string_starts_with: '' } },
-                { detail: { path: ['kind'], not: 'INSURANCE_POLICY' } },
-                { detail: { path: ['claimId'], equals: Prisma.DbNull } },
-              ],
+              sourceService: 'asset-service',
+              eventName: 'ASSET_DOCUMENT_ATTACHED',
+              detail: { path: ['claimId'], equals: Prisma.DbNull },
+              OR: [
+                ['OWNERSHIP_TITLE', 'OTHER'],
+                ['REGISTRATION_CARD', 'OTHER'],
+                ['TECHNICAL_INSPECTION', 'INSPECTION_REPORT'],
+                ['PURCHASE_INVOICE', 'OTHER'],
+                ['MANUAL', 'OTHER'],
+                ['PHOTO', 'DAMAGE_PHOTO'],
+                ['OTHER', 'OTHER'],
+              ].map(([kind, documentClass]) => ({
+                AND: [
+                  { detail: { path: ['kind'], equals: kind } },
+                  { detail: { path: ['documentClass'], equals: documentClass } },
+                ],
+              })),
             },
           ],
         },

@@ -124,12 +124,26 @@ describe.each([true, false])('direct dossier with insurance=%s', (enabled) => {
       activeInsurance: active ? POLICY : null,
       latestInspection,
     };
-    dossier.mockResolvedValueOnce({ asset, costs, compliance });
+    const legacy = { kind: 'OTHER', documentId: 'DOC_private', title: 'private-title' };
+    const activity = {
+      category: 'DOCUMENT',
+      detail: { kind: legacy.kind },
+      description: legacy.title,
+    };
+    dossier.mockResolvedValueOnce({
+      asset,
+      costs,
+      compliance,
+      documents: [legacy],
+      recentActivity: [activity],
+    });
     await request(app.getHttpServer())
       .get(ASSET + '/dossier')
       .expect(200, {
         asset,
         costs,
+        documents: enabled ? [legacy] : [],
+        recentActivity: enabled ? [activity] : [],
         compliance: enabled
           ? compliance
           : {
@@ -250,7 +264,25 @@ describe('parts-only asset HTTP surface', () => {
     expect(response.text).not.toContain('totalMinor');
   });
 
+  it('protects stored attachments that predate verification without repeating the write', async () => {
+    const legacy = { ...DOCUMENT, kind: 'OTHER' };
+    execute.mockResolvedValueOnce({ result: legacy });
+    const response = await request(app.getHttpServer())
+      .post(ASSET + '/documents')
+      .set('Idempotency-Key', KEY)
+      .send(legacy)
+      .expect(503);
+    expect(response.body.code).toBe('UPSTREAM_UNAVAILABLE');
+    expect(response.text).not.toContain(legacy.documentId);
+    expect(assets.attachDocument).not.toHaveBeenCalled();
+  });
+
   it('still lists and records technical inspections and attaches their documents', async () => {
+    assets.attachDocument.mockResolvedValueOnce({
+      ...DOCUMENT,
+      kind: 'TECHNICAL_INSPECTION',
+      documentClass: 'INSPECTION_REPORT',
+    });
     insurance.listInspections.mockResolvedValue([]);
     await request(app.getHttpServer())
       .get(ASSET + '/inspections')

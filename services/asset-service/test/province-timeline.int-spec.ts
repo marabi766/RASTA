@@ -72,10 +72,10 @@ describe('provincial asset timeline pagination', () => {
     amountMinor: 37n,
   };
   const inspection = event(10, 'INSPECTION', 'INSPECTION_RECORDED');
-  const document = {
-    ...event(10, 'DOCUMENT', 'DOCUMENT_REMOVED', { kind: 'OTHER' }),
-    sourceService: 'document-service',
-  };
+  const document = event(10, 'DOCUMENT', 'ASSET_DOCUMENT_ATTACHED', {
+    kind: 'OTHER',
+    documentClass: 'OTHER',
+  });
   // Force the timestamp tie and a late arrival whose id sorts above both anchors.
   inspection.id = 'B_' + assetId;
   document.id = 'A_' + assetId;
@@ -87,10 +87,19 @@ describe('provincial asset timeline pagination', () => {
     policy,
     event(19, 'COST', 'INSURANCE_CLAIM_PAID'),
     event(18, 'DOCUMENT', 'DOCUMENT_ATTACHED', { kind: 'INSURANCE_POLICY' }),
-    event(17, 'DOCUMENT', 'DOCUMENT_REMOVED', { kind: 'OTHER', claimId: null }),
+    event(17, 'DOCUMENT', 'ASSET_DOCUMENT_ATTACHED', {
+      kind: 'OTHER',
+      documentClass: 'OTHER',
+      claimId: null,
+    }),
     event(16, 'DOCUMENT', 'DOCUMENT_ATTACHED', { kind: 'OTHER', claimId: id('CLM') }),
     event(15, 'DOCUMENT', 'DOCUMENT_ATTACHED'),
     event(14, 'DOCUMENT', 'DOCUMENT_ATTACHED', { kind: 1 }),
+    event(13, 'DOCUMENT', 'ASSET_DOCUMENT_ATTACHED', { kind: 'OTHER' }),
+    event(12, 'DOCUMENT', 'ASSET_DOCUMENT_ATTACHED', {
+      kind: 'OTHER',
+      documentClass: 'INSURANCE_POLICY',
+    }),
   ];
   const visible = [order, inspection, document, ...older];
   const history = [...disabled, ...hidden, ...visible, event(0, 'INSURANCE', 'POLICY_EXPIRED')];

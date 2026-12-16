@@ -13,8 +13,13 @@ const blockers = ['The most recent technical inspection failed'];
 const costs = { maintenanceMinor: '12', partsAndOrdersMinor: '34' };
 const premiumMinor = '9007199254740993';
 const inspection = { category: 'INSPECTION', title: 'معاینه' };
-const document = { kind: 'OTHER', title: 'مدرک' };
-const regular = { category: 'DOCUMENT', detail: { kind: 'OTHER' }, description: 'مدرک' };
+const document = { kind: 'OTHER', documentClass: 'OTHER', title: 'مدرک' };
+const legacy = { kind: 'OTHER', documentId: 'DOC_legacy', title: 'legacy-policy' };
+const regular = {
+  category: 'DOCUMENT',
+  detail: { kind: 'OTHER', documentClass: 'OTHER' },
+  description: 'مدرک',
+};
 const tenants = ['ORG_A', 'ORG_B'];
 
 function dossier(tenant: string) {
@@ -33,10 +38,21 @@ function dossier(tenant: string) {
       },
     },
     costs: { ...costs, totalMinor: '9007199254741039', entryCount: 3 },
-    documents: [document, { kind: 'INSURANCE_POLICY', title: policyNumber }],
+    documents: [
+      document,
+      legacy,
+      { ...legacy, documentClass: 'INSURANCE_POLICY' },
+      { kind: 'INSURANCE_POLICY', title: policyNumber },
+    ],
     recentActivity: [
       inspection,
       regular,
+      { category: 'DOCUMENT', detail: { kind: 'OTHER' }, description: legacy.title },
+      {
+        category: 'DOCUMENT',
+        detail: { kind: 'OTHER', documentClass: 'INSURANCE_POLICY' },
+        description: legacy.title,
+      },
       { category: 'INSURANCE', amountMinor: premiumMinor, detail: { policyNumber } },
       { category: 'DOCUMENT', description: policyNumber, detail: { kind: 'INSURANCE_POLICY' } },
       { category: 'DOCUMENT', detail: { claimId: 'private' } },
@@ -50,9 +66,11 @@ function gateway(enabled: boolean, tenant: string) {
     if (!owner || path.split('/')[3] !== owner + '_asset')
       return { status: 404, headers: {}, body: { code: 'NOT_FOUND' } };
     const data = dossier(owner);
-    const body = path.endsWith('timeline')
-      ? { items: data.recentActivity, hasMore: true, nextCursor: 'next' }
-      : data;
+    const body = path.endsWith('documents')
+      ? document
+      : path.endsWith('timeline')
+        ? { items: data.recentActivity, hasMore: true, nextCursor: 'next' }
+        : data;
     return { status: 200, headers: { etag: '"original"' }, body };
   });
   const controller = new GatewayController(
@@ -84,8 +102,8 @@ function gateway(enabled: boolean, tenant: string) {
         organizationIds: [tenant],
       },
       () => controller.handle(req, res),
-    ).catch((error: Error & { code?: string }) =>
-      res.status(error.code === 'FORBIDDEN' ? 403 : 503).json({ code: error.code }),
+    ).catch((error: Error & { code?: string; status?: number }) =>
+      res.status(error.status ?? 500).json({ code: error.code }),
     );
   });
   return { api: request(edge), forward };
@@ -230,6 +248,25 @@ describe.each(tenants)('asset views for %s', (tenant) => {
       .expect(200);
     expect(forward).toHaveBeenCalledTimes(3);
   });
+  it('blocks legacy replay disclosure after insurance is disabled', async () => {
+    const key = randomUUID();
+    for (const enabled of [true, false]) {
+      const { api, forward } = gateway(enabled, tenant);
+      forward.mockResolvedValueOnce({ status: 201, headers: {}, body: legacy });
+      const result = await api
+        .post(path + 'documents')
+        .set('Idempotency-Key', key)
+        .send(legacy)
+        .expect(enabled ? 201 : 503);
+      if (enabled) expect(result.body).toEqual(legacy);
+      else {
+        expect(result.body.code).toBe('UPSTREAM_UNAVAILABLE');
+        expect(result.text).not.toContain(legacy.documentId);
+        expect(result.text).not.toContain(legacy.title);
+      }
+    }
+  });
+
   it('fails closed on malformed activity', async () => {
     const { api, forward } = gateway(false, tenant);
     forward.mockResolvedValueOnce({

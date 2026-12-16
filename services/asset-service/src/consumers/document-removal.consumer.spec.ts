@@ -115,6 +115,7 @@ const resolved = (status: 'REGISTERED' | 'DELETED'): ResolvedDocument => ({
   id: DOC,
   organizationId: DEH1,
   status,
+  documentClass: 'OTHER',
   ownerResourceType: null,
   ownerResourceId: null,
 });

@@ -138,6 +138,8 @@ export {
   provinceServices,
 } from './province-profile';
 export {
+  ASSET_DOCUMENT_CLASSES,
+  isPublicAssetDocument,
   restrictedAssetDossier,
   restrictedAssetRefusal,
   restrictedAssetTimeline,

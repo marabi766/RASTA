@@ -8,6 +8,7 @@ import {
 import { PATH_METADATA } from '@nestjs/common/constants';
 import { Reflector } from '@nestjs/core';
 import {
+  isPublicAssetDocument,
   loadProvinceProfile,
   provinceApiModule,
   provinceAssetOperation,
@@ -48,6 +49,17 @@ export class ProvinceAssetInterceptor implements NestInterceptor {
       body.kind === 'INSURANCE_POLICY'
     ) {
       throw RastaError.forbidden(DISABLED);
+    }
+
+    // A cached result may predate class verification and bypass the service.
+    if (operation === 'documents' && request.method === 'POST') {
+      return next.handle().pipe(
+        map((result: unknown) => {
+          // A stored write already committed. Do not signal a write refusal.
+          if (!isPublicAssetDocument(result)) throw RastaError.upstreamUnavailable('asset');
+          return result;
+        }),
+      );
     }
 
     const refusal = request.method === 'POST' && restrictedAssetRefusal(operation);

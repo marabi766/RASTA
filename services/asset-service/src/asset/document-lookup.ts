@@ -45,6 +45,7 @@ export interface ResolvedDocument {
   readonly id: string;
   readonly organizationId: string;
   readonly status: 'REGISTERED' | 'DELETED';
+  readonly documentClass: string;
   readonly ownerResourceType: string | null;
   readonly ownerResourceId: string | null;
 }
@@ -75,6 +76,7 @@ const answerSchema = z.object({
   id: z.string(),
   organizationId: z.string(),
   status: z.enum(['REGISTERED', 'DELETED']),
+  documentClass: z.string().min(1),
   ownerResourceType: z.string().nullable(),
   ownerResourceId: z.string().nullable(),
 });

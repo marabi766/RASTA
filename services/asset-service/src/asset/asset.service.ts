@@ -5,8 +5,10 @@ import {
   DOCUMENT_LOOKUP,
   UNCONFIGURED_DOCUMENT_LOOKUP,
   type DocumentLookup,
+  type ResolvedDocument,
 } from './document-lookup';
 import { ulid } from 'ulid';
+import { ASSET_DOCUMENT_CLASSES } from '@rasta/config';
 import { ID_PREFIXES } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { AssetRepository, isUniqueViolation, type CostSummaryRow } from './asset.repository';
@@ -170,9 +172,28 @@ export class AssetService {
     ]);
 
     const documents = await this.repository.client.assetDocumentRef.findMany({
-      where: { assetId: id, deletedAt: null },
+      where: { assetId: id, organizationId: asset.organizationId, deletedAt: null },
       orderBy: { createdAt: 'desc' },
     });
+
+    // The local attachment event commits with the reference. Read its immutable
+    // evidence in one batch, independent of the recent activity page.
+    const evidence = documents.length
+      ? await this.repository.client.assetTimelineEntry.findMany({
+          where: {
+            organizationId: asset.organizationId,
+            assetId: id,
+            category: 'DOCUMENT',
+            sourceService: SERVICE_NAME,
+            eventName: ASSET_EVENTS.ASSET_DOCUMENT_ATTACHED,
+            sourceEventId: { in: documents.map((doc) => doc.id) },
+          },
+          select: { sourceEventId: true, detail: true },
+        })
+      : [];
+    const byReference = new Map(
+      evidence.map(({ sourceEventId, detail }) => [sourceEventId, detail]),
+    );
 
     const currentLocation = await this.repository.client.assetLocation.findFirst({
       where: { assetId: id, isCurrent: true },
@@ -234,6 +255,7 @@ export class AssetService {
         id: doc.id,
         documentId: doc.documentId,
         kind: doc.kind,
+        ...attachmentClass(byReference.get(doc.id), doc.kind),
         title: doc.title,
         issuedAt: doc.issuedAt?.toISOString() ?? null,
         expiresAt: doc.expiresAt?.toISOString() ?? null,
@@ -1199,7 +1221,7 @@ export class AssetService {
     organizationId: string,
     assetId: string,
     documentId: string,
-  ): Promise<void> {
+  ): Promise<ResolvedDocument> {
     const found = await this.documentLookup.find(documentId, organizationId);
     const theirs =
       found !== null &&
@@ -1209,6 +1231,7 @@ export class AssetService {
       (found.ownerResourceType !== 'Asset' || found.ownerResourceId === assetId);
     // `documentId` is the client's text and may name nothing: not logged (S-09).
     if (!theirs) throw RastaError.notFound('Document');
+    return found;
   }
 
   /**
@@ -1233,7 +1256,12 @@ export class AssetService {
     // is written and outside the transaction (a network call holds no lock). A
     // refusal or an outage here releases the idempotency claim, so a corrected
     // retry under the same key runs.
-    await this.assertDocumentIsTheirs(asset.organizationId, id, dto.documentId);
+    const { documentClass } = await this.assertDocumentIsTheirs(
+      asset.organizationId,
+      id,
+      dto.documentId,
+    );
+    if (documentClass !== ASSET_DOCUMENT_CLASSES[dto.kind]) throw RastaError.notFound('Document');
 
     const refId = `ADR_${ulid()}`;
     const actor = getContext().userId ?? 'SYSTEM';
@@ -1281,7 +1309,7 @@ export class AssetService {
         category: 'DOCUMENT',
         title: 'افزودن مدرک',
         description: dto.title,
-        detail: { kind: dto.kind },
+        detail: { kind: dto.kind, documentClass },
         occurredAt: new Date(),
       });
 
@@ -1289,6 +1317,7 @@ export class AssetService {
         id: row.id,
         documentId: row.documentId,
         kind: row.kind,
+        documentClass,
         title: row.title,
         issuedAt: row.issuedAt?.toISOString() ?? null,
         expiresAt: row.expiresAt?.toISOString() ?? null,
@@ -1722,6 +1751,21 @@ interface TimelineRow {
   amountMinor: bigint | null;
   detail: unknown;
   occurredAt: Date;
+}
+
+function attachmentClass(detail: unknown, kind: string): { documentClass?: string } {
+  if (
+    detail &&
+    typeof detail === 'object' &&
+    !('claimId' in detail) &&
+    'kind' in detail &&
+    detail.kind === kind &&
+    'documentClass' in detail &&
+    typeof detail.documentClass === 'string'
+  ) {
+    return { documentClass: detail.documentClass };
+  }
+  return {};
 }
 
 function toTimelineView(entry: TimelineRow): TimelineEntryView {

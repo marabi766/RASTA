@@ -1,5 +1,6 @@
 import { HttpStatus } from '@nestjs/common';
 import {
+  isPublicAssetDocument,
   provinceAssetOperation,
   restrictedAssetDossier,
   restrictedAssetRefusal,
@@ -50,6 +51,15 @@ export function assetProjection(
     body.kind === 'INSURANCE_POLICY'
   ) {
     throw RastaError.forbidden('This operation is disabled for this deployment');
+  }
+  if (operation === 'documents' && request.method === 'POST') {
+    return (response) => {
+      if (response.status < HttpStatus.BAD_REQUEST && !isPublicAssetDocument(response.body)) {
+        // The owner may have committed the write. Keep the outcome unconfirmed.
+        throw RastaError.upstreamUnavailable('asset');
+      }
+      return response;
+    };
   }
   const refusal = request.method === 'POST' && restrictedAssetRefusal(operation);
   if (refusal) {

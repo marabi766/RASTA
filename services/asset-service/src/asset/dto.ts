@@ -420,6 +420,7 @@ export interface AttachedDocumentView {
   id: string;
   documentId: string;
   kind: string;
+  documentClass: string;
   title: string;
   issuedAt: string | null;
   expiresAt: string | null;
@@ -496,6 +497,7 @@ export interface AssetDossierView {
     id: string;
     documentId: string;
     kind: string;
+    documentClass?: string;
     title: string;
     issuedAt: string | null;
     expiresAt: string | null;

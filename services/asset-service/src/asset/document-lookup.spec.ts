@@ -16,6 +16,7 @@ const ANSWER = {
   id: DOC,
   organizationId: ORG,
   status: 'REGISTERED',
+  documentClass: 'INSURANCE_POLICY',
   ownerResourceType: 'Asset',
   ownerResourceId: 'AST_1',
   // Fields the lookup does not read stay out of what it returns.
@@ -69,6 +70,7 @@ describe('DocumentLookupClient', () => {
       id: DOC,
       organizationId: ORG,
       status: 'REGISTERED',
+      documentClass: 'INSURANCE_POLICY',
       ownerResourceType: 'Asset',
       ownerResourceId: 'AST_1',
     });
@@ -108,6 +110,7 @@ describe('DocumentLookupClient', () => {
     ['a 503', () => json(503, { code: 'UPSTREAM_UNAVAILABLE', message: 'x' })],
     ['a 200 that is not JSON', () => new Response('not json', { status: 200 })],
     ['a 200 with the wrong shape', () => json(200, { id: DOC })],
+    ['a 200 without a class', () => json(200, { ...ANSWER, documentClass: undefined })],
     ['a 200 with an unknown status', () => json(200, { ...ANSWER, status: 'ARCHIVED' })],
     ['a 200 about another document', () => json(200, { ...ANSWER, id: 'DOC_OTHER' })],
     ['a 204', () => new Response(null, { status: 204 })],
