@@ -35,6 +35,8 @@ export const AGGREGATE_OF = {
   QUOTATION_REVISED: RFQ_AGGREGATE_TYPE,
   QUOTATION_WITHDRAWN: RFQ_AGGREGATE_TYPE,
   QUOTATION_ACCESSED: RFQ_AGGREGATE_TYPE,
+  RFQ_BUYER_ACCESS_DENIED: RFQ_AGGREGATE_TYPE,
+  RFQ_BUYER_LIST_DENIED: 'Organization',
   RFQ_CANCELLATION_DENIED: RFQ_AGGREGATE_TYPE,
   RFQ_OPENING: RFQ_AGGREGATE_TYPE,
   QUOTATIONS_OPENED: RFQ_AGGREGATE_TYPE,
@@ -49,6 +51,7 @@ const RFQ_KEYED: ReadonlySet<ProcurementEventName> = new Set([
   'QUOTATION_REVISED',
   'QUOTATION_WITHDRAWN',
   'QUOTATION_ACCESSED',
+  'RFQ_BUYER_ACCESS_DENIED',
   'RFQ_CANCELLATION_DENIED',
   'RFQ_OPENING',
   'QUOTATIONS_OPENED',
@@ -76,15 +79,17 @@ export function resolvePartitionKey(
         '(docs/07 § 7.7, ADR-070 § 9)',
     };
   }
-  if (eventName === 'AGGREGATION_SETTING_CHANGED') {
+  if (eventName === 'AGGREGATION_SETTING_CHANGED' || eventName === 'RFQ_BUYER_LIST_DENIED') {
     if (!payload.organizationId) {
       throw new Error(`${eventName} carries no organizationId to partition by`);
     }
     return {
       key: payload.organizationId,
       reason:
-        `${eventName} is keyed by the organization whose settings it versions: its versions are ` +
-        'one stream, in order (docs/07 § 7.7)',
+        eventName === 'RFQ_BUYER_LIST_DENIED'
+          ? 'A denied list is scoped to the buyer organization.'
+          : `${eventName} is keyed by the organization whose settings it versions: its versions are ` +
+            'one stream, in order (docs/07 § 7.7)',
     };
   }
   if (!payload.aggregationId) {

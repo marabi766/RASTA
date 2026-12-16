@@ -281,9 +281,12 @@ export class RfqRepository {
   }
 
   /** ADR-070 § 5 includes withdrawn bids. Only organization ids are needed for this check. */
-  async bidderIds(rfq: Rfq, tx: ExtendedPrismaClient = this.prisma.client): Promise<Set<string>> {
+  async bidderIds(
+    rfq: Rfq | { organizationId: string; ids: string[] },
+    tx: ExtendedPrismaClient = this.prisma.client,
+  ): Promise<Set<string>> {
     const rows = await tx.quotation.findMany({
-      where: { organizationId: rfq.organizationId, rfqId: rfq.id },
+      where: { organizationId: rfq.organizationId, rfqId: 'ids' in rfq ? { in: rfq.ids } : rfq.id },
       select: { supplierOrganizationId: true },
     });
     return new Set(rows.map((row) => row.supplierOrganizationId));

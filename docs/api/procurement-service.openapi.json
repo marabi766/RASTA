@@ -1560,7 +1560,7 @@
     },
     "/v1/aggregations/{id}/rfq": {
       "post": {
-        "description": "A human command — nothing is issued automatically (ADR-070 § 3, ADR-043). procurementNature, quotationClosingAt, the criteria and the invitees are required and have no default. Before anything is written: the aggregation as the caller read it (`expectedVersion` that is not the current version is 409 OPTIMISTIC_LOCK_FAILED; one that is not READY 422 AGGREGATION_NOT_READY; a READY one whose end is still being recorded 409 CONFLICT with Retry-After); each invited organization’s standing, asked of supplier-service now — an approved GOODS_SUPPLY qualification and no open suspension, or 422 INVITEE_NOT_ELIGIBLE; supplier-service unreachable or answering anything but its contract is 503 UPSTREAM_UNAVAILABLE (504 UPSTREAM_TIMEOUT past PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS), and nothing is written; the buyer itself is 422 INVITEE_IS_BUYER, more than PROCUREMENT_RFQ_MAX_INVITEES (default 200) 422 INVITEE_LIMIT_EXCEEDED. The RFQ’s sealing key pair is made then, its private half wrapped by a KEK of PROCUREMENT_RFQ_KEKS (none configured: 503). Then, under the aggregation’s row lock, the same checks again, the deadline against the database clock (not after it: 422 QUOTATION_CLOSING_NOT_IN_FUTURE), and in one transaction the RFQ with its frozen criteria and invitations, the aggregation READY → RFQ_ISSUED and RFQ_ISSUED (identifiers, the quantity, the nature, the deadline, the invitees, the criteria by count and digest — never a label). One RFQ per aggregation. The caller holds a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in the organization the request acts for — any other role is 403 INSUFFICIENT_ROLE before anything is read — and the aggregation is that organization’s: one of any other organization and one that does not exist are both 404 (S-03). AUDITOR, the platform administrator and a service token are refused (403) before anything is read. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
+        "description": "A human command — nothing is issued automatically (ADR-070 § 3, ADR-043). procurementNature, quotationClosingAt, the criteria and the invitees are required and have no default. Before anything is written: the aggregation as the caller read it (`expectedVersion` that is not the current version is 409 OPTIMISTIC_LOCK_FAILED; one that is not READY 422 AGGREGATION_NOT_READY; a READY one whose end is still being recorded 409 CONFLICT with Retry-After); each invited organization’s standing, asked of supplier-service now — an approved GOODS_SUPPLY qualification and no open suspension, or 422 INVITEE_NOT_ELIGIBLE; supplier-service unreachable or answering anything but its contract is 503 UPSTREAM_UNAVAILABLE (504 UPSTREAM_TIMEOUT past PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS), and nothing is written; the buyer itself is 422 INVITEE_IS_BUYER, more than PROCUREMENT_RFQ_MAX_INVITEES (default 200) 422 INVITEE_LIMIT_EXCEEDED. The RFQ’s sealing key pair is made then, its private half wrapped by a KEK of PROCUREMENT_RFQ_KEKS (none configured: 503). Then, under the aggregation’s row lock, the same checks again, the deadline against the database clock (not after it: 422 QUOTATION_CLOSING_NOT_IN_FUTURE), and in one transaction the RFQ with its frozen criteria and invitations, the aggregation READY → RFQ_ISSUED and RFQ_ISSUED (identifiers, the quantity, the nature, the deadline, the invitees, the criteria by count and digest — never a label). One RFQ per aggregation. The caller holds a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in the organization the request acts for — any other role is 403 INSUFFICIENT_ROLE before anything is read — and the aggregation is that organization’s: one of any other organization and one that does not exist are both 404 (S-03). AUDITOR, the platform administrator and a service token are refused (403) before anything is read. Replay checks buyer access again. Buyer access requires a permitted role in both the token and current identity membership. SUPPLIER, SYSTEM_ADMIN, AUDITOR, service tokens and membership in any bidder organization (including withdrawn bids) are excluded (403). Identity verification failure returns 503. RFQ_BUYER_ACCESS_DENIED records denials on an owned RFQ. RFQ_BUYER_LIST_DENIED records denied buyer lists without RFQ data. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
         "operationId": "AggregationRfqController_issue_v1",
         "parameters": [
           {
@@ -1997,7 +1997,7 @@
     },
     "/v1/rfqs": {
       "get": {
-        "description": "side is required. The buyer reads its own RFQs by a role PROCUREMENT_DEMAND_ROLES or PROCUREMENT_RFQ_ISSUER_ROLES names (`docs/09`: PROCUREMENT_USER has rfq:read); another role of the buyer is 403. An invited supplier reads the RFQs that invite its organization, by a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER): the product, the total quantity, the criteria and the deadline — never the other invitees, the cancellation’s text, nor who registered the demands. Anyone else — an organization the RFQ does not invite, a third organization, an id that does not exist — gets the same 404 (S-03). AUDITOR, the platform administrator (SYSTEM_ADMIN) and a service token are refused (403) before anything is read.",
+        "description": "side is required. The buyer reads its own RFQs by a role PROCUREMENT_DEMAND_ROLES or PROCUREMENT_RFQ_ISSUER_ROLES names (`docs/09`: PROCUREMENT_USER has rfq:read); another role of the buyer is 403. An invited supplier reads the RFQs that invite its organization, by a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER): the product, the total quantity, the criteria and the deadline — never the other invitees, the cancellation’s text, nor who registered the demands. Anyone else — an organization the RFQ does not invite, a third organization, an id that does not exist — gets the same 404 (S-03). AUDITOR, the platform administrator (SYSTEM_ADMIN) and a service token are refused (403). Buyer access requires a permitted role in both the token and current identity membership. SUPPLIER, SYSTEM_ADMIN, AUDITOR, service tokens and membership in any bidder organization (including withdrawn bids) are excluded (403). Identity verification failure returns 503. RFQ_BUYER_ACCESS_DENIED records denials on an owned RFQ. RFQ_BUYER_LIST_DENIED records denied buyer lists without RFQ data.",
         "operationId": "RfqController_list_v1",
         "parameters": [
           {
@@ -2226,7 +2226,7 @@
             }
           },
           "403": {
-            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2237,6 +2237,16 @@
           },
           "500": {
             "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2257,7 +2267,7 @@
     },
     "/v1/rfqs/{id}": {
       "get": {
-        "description": "The buyer reads its own RFQs by a role PROCUREMENT_DEMAND_ROLES or PROCUREMENT_RFQ_ISSUER_ROLES names (`docs/09`: PROCUREMENT_USER has rfq:read); another role of the buyer is 403. An invited supplier reads the RFQs that invite its organization, by a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER): the product, the total quantity, the criteria and the deadline — never the other invitees, the cancellation’s text, nor who registered the demands. Anyone else — an organization the RFQ does not invite, a third organization, an id that does not exist — gets the same 404 (S-03). AUDITOR, the platform administrator (SYSTEM_ADMIN) and a service token are refused (403) before anything is read.",
+        "description": "The buyer reads its own RFQs by a role PROCUREMENT_DEMAND_ROLES or PROCUREMENT_RFQ_ISSUER_ROLES names (`docs/09`: PROCUREMENT_USER has rfq:read); another role of the buyer is 403. An invited supplier reads the RFQs that invite its organization, by a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER): the product, the total quantity, the criteria and the deadline — never the other invitees, the cancellation’s text, nor who registered the demands. Anyone else — an organization the RFQ does not invite, a third organization, an id that does not exist — gets the same 404 (S-03). AUDITOR, the platform administrator (SYSTEM_ADMIN) and a service token are refused (403). Buyer access requires a permitted role in both the token and current identity membership. SUPPLIER, SYSTEM_ADMIN, AUDITOR, service tokens and membership in any bidder organization (including withdrawn bids) are excluded (403). Identity verification failure returns 503. RFQ_BUYER_ACCESS_DENIED records denials on an owned RFQ. RFQ_BUYER_LIST_DENIED records denied buyer lists without RFQ data.",
         "operationId": "RfqController_get_v1",
         "parameters": [
           {
@@ -2425,7 +2435,7 @@
             }
           },
           "403": {
-            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2453,6 +2463,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         },
         "summary": "Read one RFQ, as its buyer or as an invited supplier",
@@ -2466,7 +2486,7 @@
     },
     "/v1/rfqs/{id}/close": {
       "post": {
-        "description": "PUBLISHED → CLOSED, only at or after quotationClosingAt by the database clock read under the RFQ’s lock (before it: 422 QUOTATION_DEADLINE_NOT_REACHED). The command the close sweeper runs on its own within PROCUREMENT_RFQ_CLOSE_SWEEP_INTERVAL_MS of the deadline; idempotent — an RFQ already closed answers as it is, with no second RFQ_CLOSED. A cancelled RFQ is 422 RFQ_CANCELLED. Closing discloses nothing and needs no new role. The buyer’s own RFQ only, by a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in its organization: another role of the buyer is 403 INSUFFICIENT_ROLE; an invited supplier, any third organization and an id that does not exist are the same 404 (S-03). AUDITOR, the platform administrator and a service token are refused (403) before anything is read. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
+        "description": "PUBLISHED → CLOSED, only at or after quotationClosingAt by the database clock read under the RFQ’s lock (before it: 422 QUOTATION_DEADLINE_NOT_REACHED). The command the close sweeper runs on its own within PROCUREMENT_RFQ_CLOSE_SWEEP_INTERVAL_MS of the deadline; idempotent — an RFQ already closed answers as it is, with no second RFQ_CLOSED. A cancelled RFQ is 422 RFQ_CANCELLED. Manual close and replay apply the same buyer checks. The buyer’s own RFQ only, by a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ORGANIZATION_ADMIN) in its organization: another role of the buyer is 403 INSUFFICIENT_ROLE; an invited supplier, any third organization and an id that does not exist are the same 404 (S-03). Buyer access requires a permitted role in both the token and current identity membership. SUPPLIER, SYSTEM_ADMIN, AUDITOR, service tokens and membership in any bidder organization (including withdrawn bids) are excluded (403). Identity verification failure returns 503. RFQ_BUYER_ACCESS_DENIED records denials on an owned RFQ. RFQ_BUYER_LIST_DENIED records denied buyer lists without RFQ data. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same request from the same user answers the original response and does nothing again; the same key with another request or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).",
         "operationId": "RfqController_close_v1",
         "parameters": [
           {
@@ -2665,7 +2685,7 @@
             }
           },
           "403": {
-            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2762,6 +2782,16 @@
           },
           "500": {
             "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2981,7 +3011,7 @@
             }
           },
           "403": {
-            "description": "Issuer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3087,7 +3117,7 @@
             }
           },
           "503": {
-            "description": "Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No cancellation or replay.",
+            "description": "Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.",
             "content": {
               "application/json": {
                 "schema": {

@@ -15,7 +15,6 @@ import {
   AFTER_READY,
   barrier,
   startRfqApi,
-  stubIssuerMembership,
   waitForLockWaiter,
   type RfqHarness,
 } from './rfq-helpers';
@@ -32,7 +31,6 @@ describe('issuing an RFQ', () => {
 
   beforeAll(async () => {
     h = await startRfqApi();
-    stubIssuerMembership(h.api);
   });
 
   afterAll(async () => {

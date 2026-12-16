@@ -62,7 +62,7 @@ export interface RfqHarness {
   close(): Promise<void>;
 }
 
-/** Synthetic identity for suites exercising RFQ cancellation without a live provider. */
+/** Synthetic identity for suites exercising buyer RFQ access without a live provider. */
 export function stubIssuerMembership(api: ApiHarness): void {
   api.get(OpeningMemberships).read = async () => {
     const { organizationId, roles } = getContext();
@@ -90,6 +90,7 @@ export async function startRfqApi(env: Record<string, string> = {}): Promise<Rfq
     },
     { clock },
   );
+  stubIssuerMembership(api);
   const organizations: string[] = [];
   const org = () => {
     const id = newOrganizationId();

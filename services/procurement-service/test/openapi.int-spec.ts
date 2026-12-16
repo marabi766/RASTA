@@ -4,6 +4,7 @@ import type { OpenAPIObject } from '@nestjs/swagger';
 import request from 'supertest';
 import { ulid } from 'ulid';
 import { buildProcurementOpenApiDocument, formatDocument } from '../src/openapi/document';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { actor, buyer, client, key, startApi, TestClock, type ApiHarness } from './api-helpers';
 import { cleanup, newOrganizationId, newProductId } from './helpers';
 import { responseSchemaOf, validateBody } from './openapi-body';
@@ -299,6 +300,18 @@ describe('the published OpenAPI contract (real application)', () => {
     documentedAs('GET', RFQ, await other.rfq(rfqId));
     documentedAs('GET', RFQ, await as.rfq(missing.rfq));
 
+    const unavailable = jest
+      .spyOn(api.get(OpeningMemberships), 'read')
+      .mockRejectedValue(new Error('offline'));
+    try {
+      documentedAs('GET', RFQS, await as.rfqs('?side=BUYER'));
+      documentedAs('GET', RFQ, await as.rfq(rfqId));
+      documentedAs('POST', CLOSE, await issuer.closeRfq(rfqId));
+      documentedAs('POST', CANCEL_RFQ, await issuer.cancelRfq(rfqId, 1));
+    } finally {
+      unavailable.mockRestore();
+    }
+
     const closePath = `${RFQS}/${rfqId}/close`;
     documentedAs('POST', CLOSE, await issuer.closeRfq(rfqId));
     documentedAs('POST', CLOSE, await issuer.post(closePath, {}, 'short'));
@@ -433,6 +446,17 @@ describe('the published OpenAPI contract (real application)', () => {
     );
     documentedAs('POST', WITHDRAW_QUOTATION, await withdrawAs(quoting!, { expectedRevision: 1 }));
     clock.set(new Date('2031-01-11T08:00:00.000Z'));
+    // Withdrawal does not restore buyer access to the RFQ or a page containing it.
+    const bidder = client(api, actor(a, ['ORGANIZATION_ADMIN'], { memberships: [quoting!] }));
+    for (const denied of [
+      await bidder.rfq(quotedRfq),
+      await bidder.rfqs('?side=BUYER'),
+      await bidder.closeRfq(quotedRfq),
+    ]) {
+      expect(denied.status).toBe(403);
+      expect(denied.body.details).toMatchObject([{ code: 'CONFLICT_OF_INTEREST' }]);
+      expect(denied.text).not.toContain(quoting!);
+    }
     const recovered = documentedAs('GET', QUOTATION_PATH, await readAs(quoting!));
     expect(recovered.status).toBe(200);
     expect(recovered.body).toEqual(withdrawn.body);

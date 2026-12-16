@@ -70,6 +70,19 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     quotationCount: 1,
     outcome: 'OPENED',
   },
+  RFQ_BUYER_ACCESS_DENIED: {
+    actorId: 'USR_1',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 2,
+    action: 'read',
+    refusalCode: 'FORBIDDEN',
+  },
+  RFQ_BUYER_LIST_DENIED: {
+    actorId: 'USR_1',
+    organizationId: 'ORG_BUYER',
+    refusalCode: 'UPSTREAM_UNAVAILABLE',
+  },
   RFQ_CANCELLATION_DENIED: {
     actorId: 'USR_1',
     rfqId: RFQ,
@@ -188,7 +201,7 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
 
 /** What each event is keyed by: the aggregation, a setting's organization, an RFQ's id. */
 const KEY_OF = (name: ProcurementEventName): string =>
-  name === 'AGGREGATION_SETTING_CHANGED'
+  name === 'AGGREGATION_SETTING_CHANGED' || name === 'RFQ_BUYER_LIST_DENIED'
     ? 'ORG_BUYER'
     : name.startsWith('RFQ_') || name.startsWith('QUOTATION_') || name === 'QUOTATIONS_OPENED'
       ? RFQ
@@ -212,6 +225,8 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       'QUOTATION_REVISED',
       'QUOTATION_WITHDRAWN',
       'QUOTATION_ACCESSED',
+      'RFQ_BUYER_ACCESS_DENIED',
+      'RFQ_BUYER_LIST_DENIED',
       'RFQ_CANCELLATION_DENIED',
       'RFQ_OPENING',
       'QUOTATIONS_OPENED',

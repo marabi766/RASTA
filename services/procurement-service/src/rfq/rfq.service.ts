@@ -38,7 +38,8 @@ import { toRfqView } from './views';
 
 /** How many invitees' standings are asked of supplier-service at once. */
 export const STANDING_CONCURRENCY = 10;
-const CANCELLATION_EXCLUDED_ROLES = ['SYSTEM_ADMIN', 'AUDITOR', 'SUPPLIER'];
+type BuyerAction = 'list' | 'read' | 'close' | 'cancel' | 'issueReplay';
+const BUYER_EXCLUDED_ROLES = ['SYSTEM_ADMIN', 'AUDITOR', 'SUPPLIER'];
 
 /**
  * RFQs: issued from a READY aggregation, closed at their deadline, cancelled (ADR-070 § 3, plan
@@ -212,14 +213,8 @@ export class RfqService {
    * answers as it is, with no second event. A cancelled one is final (422).
    */
   async close(id: string, fence: ClaimFence<RfqView>): Promise<RfqView> {
-    const caller = this.access.assertRfqCaller();
-    const actor = currentActor({ requirePlatformUserId: true });
-
     const done = { closed: false };
-    const view = await this.prisma.transaction(async (tx) => {
-      await fence.hold(tx);
-      const rfq = await this.lockOwnRfq(tx, caller, id);
-
+    const view = await this.withCommandLock('close', id, fence, async (tx, rfq, userId) => {
       let current = rfq;
       if (rfq.status === 'PUBLISHED') {
         // After the lock: the deadline is judged on the clock read once nothing else moves the RFQ.
@@ -232,7 +227,7 @@ export class RfqService {
             { rfqId: id },
           );
         }
-        current = await this.closing.close(tx, rfq, now, actor.userId);
+        current = await this.closing.close(tx, rfq, now, userId);
         done.closed = true;
       } else if (!CLOSED_RFQ_STATES.includes(rfq.status as RfqStateName)) {
         throw ruleRefusal('A cancelled RFQ is never closed', 'rfqClose', ['RFQ_CANCELLED'], {
@@ -256,7 +251,7 @@ export class RfqService {
    * then the transition (422).
    */
   async cancel(id: string, dto: CancelRfqDto, fence: ClaimFence<RfqView>): Promise<RfqView> {
-    const view = await this.withCancellationLock(id, fence, async (tx, rfq, userId) => {
+    const view = await this.withCommandLock('cancel', id, fence, async (tx, rfq, userId) => {
       if (!this.env.PROCUREMENT_RFQ_CANCELLATION_CODES.includes(dto.reasonCode)) {
         throw ruleRefusal(
           'This reason code is not one an RFQ may be cancelled for',
@@ -312,13 +307,16 @@ export class RfqService {
    * does not invite the caller, one that does not exist — is the same 404.
    */
   async getRfq(id: string): Promise<RfqView> {
-    const caller = this.access.assertRfqCaller();
+    this.requireOrganization();
     const own = await this.repository.findRfq(id);
     if (own) {
-      assertOwnedBy(own, caller, 'Rfq');
-      this.access.assertRfqBuyerRole(caller, 'read');
-      return toRfqView(await this.repository.buyerRecord(own), 'BUYER');
+      if (own.id !== id) throw RastaError.notFound('Rfq', id);
+      return this.withBuyerAccess('read', own, async (caller, userId) => {
+        await this.verifyRead('read', caller, userId, own);
+        return toRfqView(await this.repository.buyerRecord(own), 'BUYER');
+      });
     }
+    const caller = this.access.assertRfqCaller();
     if (this.access.mayReadAsSupplier(caller)) {
       const invited = await this.repository.invitedRecord(caller.organizationId, id);
       if (invited) return toRfqView(invited, 'SUPPLIER');
@@ -341,24 +339,30 @@ export class RfqService {
         toRfqView({ rfq, criteria: criteria.get(rfq.id) ?? [] }, 'SUPPLIER'),
       );
     }
-    const acting = this.access.assertRfqBuyerReader();
-    const rows = await this.repository.listRfqs(filter);
-    const shown = rows.slice(0, query.limit);
-    shown.forEach((row) => assertOwnedBy(row, acting, 'Rfq'));
-    const [criteria, invitations] = await Promise.all([
-      this.repository.criteriaOf(shown, false),
-      this.repository.invitationsOf(shown),
-    ]);
-    return page(rows, query.limit, (rfq) =>
-      toRfqView(
-        {
-          rfq,
-          criteria: criteria.get(rfq.id) ?? [],
-          invitations: invitations.get(rfq.id) ?? [],
-        },
-        'BUYER',
-      ),
-    );
+    return this.withBuyerAccess('list', undefined, async (acting, userId) => {
+      this.access.assertProcurementEnabled();
+      const rows = await this.repository.listRfqs(filter);
+      const shown = rows.slice(0, query.limit);
+      shown.forEach((row) => assertOwnedBy(row, acting, 'Rfq'));
+      await this.verifyRead('list', acting, userId, {
+        organizationId: acting.organizationId,
+        ids: shown.map((row) => row.id),
+      });
+      const [criteria, invitations] = await Promise.all([
+        this.repository.criteriaOf(shown, false),
+        this.repository.invitationsOf(shown),
+      ]);
+      return page(rows, query.limit, (rfq) =>
+        toRfqView(
+          {
+            rfq,
+            criteria: criteria.get(rfq.id) ?? [],
+            invitations: invitations.get(rfq.id) ?? [],
+          },
+          'BUYER',
+        ),
+      );
+    });
   }
 
   /** Resolve the target from the buyer's aggregation after the claim wait, never from stored JSON. */
@@ -379,111 +383,167 @@ export class RfqService {
     assertOwnedBy(rfq, acting, 'Rfq');
     if (rfq.id !== aggregation.rfqId || rfq.aggregationId !== aggregationId)
       throw RastaError.internal('RFQ issue is inconsistent');
-    return projectRfqReplay(
-      toRfqView(await this.repository.buyerRecord(rfq), 'BUYER'),
-      { command: 'issue', dto },
-      stored,
-    );
+    return this.withBuyerAccess('issueReplay', rfq, async (caller, userId) => {
+      await this.verifyRead('issueReplay', caller, userId, rfq);
+      return projectRfqReplay(
+        toRfqView(await this.repository.buyerRecord(rfq), 'BUYER'),
+        { command: 'issue', dto },
+        stored,
+      );
+    });
   }
 
   async replayCommand(rfqId: string, command: BuyerCommand, stored: unknown): Promise<RfqView> {
-    if (command.command === 'cancel') {
-      return this.withCancellationLock(rfqId, undefined, async (tx, rfq) =>
-        projectRfqReplay(
-          toRfqView(await this.repository.buyerRecord(rfq, tx), 'BUYER'),
-          command,
-          stored,
-        ),
-      );
-    }
-    const rfq = await this.commandRfq(rfqId);
-    return projectRfqReplay(
-      toRfqView(await this.repository.buyerRecord(rfq), 'BUYER'),
-      command,
-      stored,
+    return this.withCommandLock(command.command, rfqId, undefined, async (tx, rfq) =>
+      projectRfqReplay(
+        toRfqView(await this.repository.buyerRecord(rfq, tx), 'BUYER'),
+        command,
+        stored,
+      ),
     );
   }
 
-  /** Check ownership and token roles before exposing even a conflicting idempotency key. */
-  async assertCancellationVisible(id: string): Promise<void> {
-    await this.withCancellationCaller(id, async () => undefined);
+  private requireOrganization(): string {
+    const { organizationId } = getContext();
+    if (!organizationId) throw RastaError.forbidden('RFQ access requires an organization');
+    return organizationId;
   }
 
-  private assertCancellationRole(caller: RfqCaller): void {
-    if (caller.roles.some((role) => CANCELLATION_EXCLUDED_ROLES.includes(role))) {
-      throw RastaError.forbidden('Role excluded from RFQ cancellation');
+  private async commandRfq(id: string): Promise<Rfq> {
+    this.requireOrganization();
+    const rfq = await this.repository.findRfq(id);
+    if (!rfq || rfq.id !== id) throw RastaError.notFound('Rfq', id);
+    return rfq;
+  }
+
+  /** Check ownership and token roles before exposing even a conflicting idempotency key. */
+  async assertCommandVisible(id: string, action: 'close' | 'cancel'): Promise<void> {
+    await this.withBuyerAccess(action, await this.commandRfq(id), async () => undefined);
+  }
+
+  private assertBuyerRole(caller: RfqCaller, action: BuyerAction): void {
+    if (caller.roles.some((role) => BUYER_EXCLUDED_ROLES.includes(role))) {
+      throw RastaError.forbidden('Role excluded from buyer RFQ access');
     }
-    this.access.assertRfqBuyerRole(caller, 'command');
+    this.access.assertRfqBuyerRole(
+      caller,
+      action === 'read' || action === 'list' ? 'read' : 'command',
+    );
   }
 
   /** Ownership precedes role checks. A denial must survive a rolled-back command (ADR-070 § 5). */
-  private async withCancellationCaller<T>(
-    id: string,
-    work: (rfq: Rfq, caller: RfqCaller, userId: string) => Promise<T>,
+  private async withBuyerAccess<T>(
+    action: BuyerAction,
+    rfq: Rfq | undefined,
+    work: (caller: RfqCaller, userId: string) => Promise<T>,
   ): Promise<T> {
     const context = getContext();
-    const { organizationId } = context;
-    if (!organizationId) throw RastaError.forbidden('RFQ cancellation requires an organization');
-    const rfq = await this.repository.findRfq(id);
-    if (!rfq || rfq.id !== id) throw RastaError.notFound('Rfq', id);
-    assertOwnedBy(rfq, { organizationId }, 'Rfq');
+    const organizationId = this.requireOrganization();
+    if (rfq) assertOwnedBy(rfq, { organizationId }, 'Rfq');
     try {
       const caller = this.access.assertRfqCaller();
-      this.assertCancellationRole(caller);
+      this.assertBuyerRole(caller, action);
       const actor = currentActor({ requirePlatformUserId: true });
-      return await work(rfq, caller, actor.userId);
+      return await work(caller, actor.userId);
     } catch (error) {
       if (error instanceof RastaError && [403, 503].includes(error.status)) {
-        await this.prisma.transaction(async (tx) =>
-          this.publisher.enqueue(tx, {
-            eventName: 'RFQ_CANCELLATION_DENIED',
-            aggregateId: id,
-            organizationId,
-            occurredAt: await this.clock.now(tx),
-            payload: {
-              rfqId: id,
+        const payload = {
+          organizationId,
+          actorId: context.userId ?? context.callerService,
+          refusalCode: error.code,
+        };
+        await this.prisma.transaction(async (tx) => {
+          const occurredAt = await this.clock.now(tx);
+          if (!rfq) {
+            return this.publisher.enqueue(tx, {
+              eventName: 'RFQ_BUYER_LIST_DENIED',
+              aggregateId: organizationId,
               organizationId,
+              occurredAt,
+              payload,
+            });
+          }
+          return this.publisher.enqueue(tx, {
+            eventName: action === 'cancel' ? 'RFQ_CANCELLATION_DENIED' : 'RFQ_BUYER_ACCESS_DENIED',
+            aggregateId: rfq.id,
+            organizationId,
+            occurredAt,
+            payload: {
+              ...payload,
+              rfqId: rfq.id,
               rfqVersion: rfq.version,
-              actorId: context.userId ?? context.callerService,
-              refusalCode: error.code,
+              ...(action === 'cancel' ? {} : { action }),
             },
-          }),
-        );
+          });
+        });
       }
       throw error;
     }
   }
 
-  private async withCancellationLock<T>(
+  /** Check both membership snapshots against every bidder, including withdrawn quotations. */
+  private async verifyMemberships(
+    action: BuyerAction,
+    caller: RfqCaller,
+    userId: string,
+    bidders: Set<string>,
+  ): Promise<(scope: Set<string>) => void> {
+    const organizations = new Set(getContext().organizationIds);
+    const check = (scope: Set<string>): void => {
+      if ([...organizations].some((org) => scope.has(org))) {
+        throw new RastaError(ERROR_CODES.FORBIDDEN, 'Buyer RFQ access is not permitted', {
+          details: [
+            {
+              path: action === 'cancel' ? 'rfqCancellation' : 'rfq',
+              code: 'CONFLICT_OF_INTEREST',
+              message: 'Conflict of interest',
+            },
+          ],
+        });
+      }
+    };
+    check(bidders);
+    // Resolve identity after any claim wait and before acquiring database locks (§ 7).
+    const live = await this.memberships.read(userId).catch(() => {
+      throw RastaError.upstreamUnavailable('identity-service');
+    });
+    for (const membership of live) organizations.add(membership.organizationId);
+    check(bidders);
+    const roles = live.find((m) => m.organizationId === caller.organizationId)?.roles ?? [];
+    this.assertBuyerRole({ organizationId: caller.organizationId, roles }, action);
+    return check;
+  }
+
+  private async verifyRead(
+    action: 'read' | 'list' | 'issueReplay',
+    caller: RfqCaller,
+    userId: string,
+    scope: Rfq | { organizationId: string; ids: string[] },
+  ): Promise<void> {
+    const check = await this.verifyMemberships(
+      action,
+      caller,
+      userId,
+      await this.repository.bidderIds(scope),
+    );
+    // Include bidders arriving during the identity call before loading private fields.
+    check(await this.repository.bidderIds(scope));
+  }
+
+  private async withCommandLock<T>(
+    action: 'close' | 'cancel',
     id: string,
     fence: ClaimFence<RfqView> | undefined,
     work: (tx: ExtendedPrismaClient, rfq: Rfq, userId: string) => Promise<T>,
   ): Promise<T> {
-    return this.withCancellationCaller(id, async (rfq, caller, userId) => {
-      const bidders = await this.repository.bidderIds(rfq);
-      const organizations = new Set(getContext().organizationIds);
-      const check = (scope: Set<string>): void => {
-        if ([...organizations].some((org) => scope.has(org))) {
-          throw new RastaError(ERROR_CODES.FORBIDDEN, 'RFQ cancellation is not permitted', {
-            details: [
-              {
-                path: 'rfqCancellation',
-                code: 'CONFLICT_OF_INTEREST',
-                message: 'Conflict of interest',
-              },
-            ],
-          });
-        }
-      };
-      check(bidders);
-      // Resolve identity after any claim wait and before acquiring database locks (§ 7).
-      const live = await this.memberships.read(userId).catch(() => {
-        throw RastaError.upstreamUnavailable('identity-service');
-      });
-      for (const membership of live) organizations.add(membership.organizationId);
-      check(bidders);
-      const roles = live.find((m) => m.organizationId === caller.organizationId)?.roles ?? [];
-      this.assertCancellationRole({ organizationId: caller.organizationId, roles });
+    const rfq = await this.commandRfq(id);
+    return this.withBuyerAccess(action, rfq, async (caller, userId) => {
+      const check = await this.verifyMemberships(
+        action,
+        caller,
+        userId,
+        await this.repository.bidderIds(rfq),
+      );
       return this.prisma.transaction(async (tx) => {
         await fence?.hold(tx);
         const locked = await this.lockOwnRfq(tx, caller, id);
@@ -492,19 +552,6 @@ export class RfqService {
         return work(tx, locked, userId);
       });
     });
-  }
-
-  async assertCommandVisible(rfqId: string): Promise<void> {
-    await this.commandRfq(rfqId);
-  }
-
-  private async commandRfq(rfqId: string): Promise<Rfq> {
-    const caller = this.access.assertRfqCaller();
-    const rfq = await this.repository.findRfq(rfqId);
-    if (!rfq || rfq.id !== rfqId) throw RastaError.notFound('Rfq', rfqId);
-    assertOwnedBy(rfq, caller, 'Rfq');
-    this.access.assertRfqBuyerRole(caller, 'command');
-    return rfq;
   }
 
   /**

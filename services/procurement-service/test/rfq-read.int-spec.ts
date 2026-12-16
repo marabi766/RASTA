@@ -80,8 +80,8 @@ describe('reading RFQs, as the buyer and as an invited supplier', () => {
     expect((await asAdmin.rfqs('?side=SUPPLIER')).status).toBe(403);
   });
 
-  it('a person of the buyer without a read role is 403 on its RFQ — a SUPPLIER of the buyer too — and on its list', async () => {
-    for (const roles of [['FLEET_MANAGER'], ['SUPPLIER']]) {
+  it('refuses buyer detail and list without a read role or with SUPPLIER even alongside an admin role', async () => {
+    for (const roles of [['FLEET_MANAGER'], ['SUPPLIER'], ['SUPPLIER', 'ORGANIZATION_ADMIN']]) {
       const as = client(h.api, actor(buyerOrg, roles));
       expect((await as.rfq(rfq.id)).status).toBe(403);
       expect((await as.rfqs('?side=BUYER')).status).toBe(403);
@@ -100,18 +100,18 @@ describe('reading RFQs, as the buyer and as an invited supplier', () => {
       404,
     ],
   ])(
-    '%s: excluded on every RFQ route, cancellation checks ownership first',
-    async (_label, token, cancelStatus = 403) => {
+    '%s: excluded on every RFQ route, buyer commands check ownership first',
+    async (_label, token, commandStatus = 403) => {
       const as = client(h.api, token());
       for (const response of [
         await as.rfq(rfq.id),
         await as.rfqs('?side=BUYER'),
         await as.rfqs('?side=SUPPLIER'),
-        await as.closeRfq(rfq.id),
       ]) {
         expect(response.status).toBe(403);
       }
-      expect((await as.cancelRfq(rfq.id, 1)).status).toBe(cancelStatus);
+      expect((await as.closeRfq(rfq.id)).status).toBe(commandStatus);
+      expect((await as.cancelRfq(rfq.id, 1)).status).toBe(commandStatus);
     },
   );
 

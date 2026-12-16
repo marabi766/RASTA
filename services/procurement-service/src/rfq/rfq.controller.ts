@@ -49,11 +49,18 @@ const COMMAND_NOTE =
   'still being processed waits for its answer and past a few seconds is 409 CONFLICT with ' +
   'Retry-After. The caller must be a signed-in person with a platform user id (403 otherwise).';
 
+const BUYER_CHECKS =
+  'Buyer access requires a permitted role in both the token and current identity membership. ' +
+  'SUPPLIER, SYSTEM_ADMIN, AUDITOR, service tokens and membership in any bidder organization ' +
+  '(including withdrawn bids) are excluded (403). Identity verification failure returns 503. ' +
+  'RFQ_BUYER_ACCESS_DENIED records denials on an owned RFQ. RFQ_BUYER_LIST_DENIED records ' +
+  'denied buyer lists without RFQ data.';
+
 const BUYER_COMMAND_NOTE =
   'The buyer’s own RFQ only, by a role PROCUREMENT_RFQ_ISSUER_ROLES names (default ' +
   'ORGANIZATION_ADMIN) in its organization: another role of the buyer is 403 INSUFFICIENT_ROLE; an ' +
   'invited supplier, any third organization and an id that does not exist are the same 404 (S-03). ' +
-  'AUDITOR, the platform administrator and a service token are refused (403) before anything is read.';
+  BUYER_CHECKS;
 
 const READ_NOTE =
   'The buyer reads its own RFQs by a role PROCUREMENT_DEMAND_ROLES or PROCUREMENT_RFQ_ISSUER_ROLES ' +
@@ -63,7 +70,8 @@ const READ_NOTE =
   'the other invitees, the cancellation’s text, nor who registered the demands. Anyone else — an ' +
   'organization the RFQ does not invite, a third organization, an id that does not exist — gets the ' +
   'same 404 (S-03). AUDITOR, the platform administrator (SYSTEM_ADMIN) and a service token are ' +
-  'refused (403) before anything is read.';
+  'refused (403). ' +
+  BUYER_CHECKS;
 
 /**
  * Issuing an RFQ from a READY aggregation (ADR-070 § 3, plan PR 6). HTTP ↔ DTO only (A-10); who
@@ -108,7 +116,7 @@ export class AggregationRfqController {
       'the organization the request acts for — any other role is 403 INSUFFICIENT_ROLE before ' +
       'anything is read — and the aggregation is that organization’s: one of any other ' +
       'organization and one that does not exist are both 404 (S-03). AUDITOR, the platform ' +
-      `administrator and a service token are refused (403) before anything is read. ${COMMAND_NOTE}`,
+      `administrator and a service token are refused (403) before anything is read. Replay checks buyer access again. ${BUYER_CHECKS} ${COMMAND_NOTE}`,
   })
   async issue(
     @Param('id') id: string,
@@ -172,13 +180,13 @@ export class RfqController {
       'RFQ’s lock (before it: 422 QUOTATION_DEADLINE_NOT_REACHED). The command the close sweeper ' +
       'runs on its own within PROCUREMENT_RFQ_CLOSE_SWEEP_INTERVAL_MS of the deadline; idempotent — ' +
       'an RFQ already closed answers as it is, with no second RFQ_CLOSED. A cancelled RFQ is 422 ' +
-      'RFQ_CANCELLED. Closing discloses nothing and needs no new role. ' +
+      'RFQ_CANCELLED. Manual close and replay apply the same buyer checks. ' +
       `${BUYER_COMMAND_NOTE} ${COMMAND_NOTE}`,
   })
   async close(@Param('id') id: string, @Headers() headers: IdempotencyHeaders): Promise<RfqView> {
     const key = idempotentRequest(headers);
     // Conflicts skip both callbacks. Check the target now and the stored RFQ again on replay.
-    await this.rfqs.assertCommandVisible(id);
+    await this.rfqs.assertCommandVisible(id, 'close');
     const { result } = await this.idempotency.execute<RfqView>(
       CLOSE_RFQ_ENDPOINT,
       key,
@@ -213,7 +221,7 @@ export class RfqController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<RfqView> {
     const key = idempotentRequest(headers);
-    await this.rfqs.assertCancellationVisible(id);
+    await this.rfqs.assertCommandVisible(id, 'cancel');
     const { result } = await this.idempotency.execute<RfqView>(
       CANCEL_RFQ_ENDPOINT,
       key,

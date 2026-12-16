@@ -12,7 +12,6 @@ import {
   T0,
   barrier,
   startRfqApi,
-  stubIssuerMembership,
   waitForLockWaiter,
   type RfqHarness,
 } from './rfq-helpers';
@@ -32,7 +31,6 @@ describe('closing and cancelling an RFQ', () => {
   beforeAll(async () => {
     // A closed list of two: the planned CancelRfq's "closed list from configuration".
     h = await startRfqApi({ PROCUREMENT_RFQ_CANCELLATION_CODES: 'BUYER_REQUEST,BUDGET_WITHDRAWN' });
-    stubIssuerMembership(h.api);
   });
 
   afterAll(async () => {
@@ -439,7 +437,7 @@ describe('closing and cancelling an RFQ', () => {
     const k = key();
     expect((await dual.cancelRfq(rfq.id, 1)).status).toBe(403);
     expect((await admin.cancelRfq(rfq.id, 1, 'private reason', k)).status).toBe(200);
-    jest.spyOn(h.api.get(OpeningMemberships), 'read').mockResolvedValue([]);
+    jest.spyOn(h.api.get(OpeningMemberships), 'read').mockResolvedValueOnce([]);
     const denied = await admin.cancelRfq(rfq.id, 1, 'private reason', k);
     expect(denied.status).toBe(403);
     expect(denied.text).not.toContain('private reason');

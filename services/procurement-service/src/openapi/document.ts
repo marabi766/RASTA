@@ -127,6 +127,13 @@ const IDEMPOTENT_COMMANDS: ReadonlySet<string> = new Set([
   'POST /v1/rfqs/{id}/close',
 ]);
 
+const RFQ_BUYER_CHECKS: ReadonlySet<string> = new Set([
+  'GET /v1/rfqs',
+  'GET /v1/rfqs/{id}',
+  'POST /v1/rfqs/{id}/close',
+  'POST /v1/rfqs/{id}/cancel',
+]);
+
 /**
  * The commands that ask another service before they write, fail closed (ADR-070 § 7): issuing an
  * RFQ asks supplier-service for each invitee's standing (and needs a configured KEK).
@@ -366,11 +373,11 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         if (status === '400' && !query && !body && !idempotent) continue;
         // 409 and 422 are a command's: a read has no state to move and no rule to refuse.
         if ((status === '409' || status === '422') && !idempotent) continue;
-        const cancellation = key === 'POST /v1/rfqs/{id}/cancel';
-        if (cancellation && status === '503') {
+        const buyerCheck = RFQ_BUYER_CHECKS.has(key);
+        if (buyerCheck && status === '503') {
           operation.responses[status] = {
             description:
-              'Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No cancellation or replay.',
+              'Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.',
             content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
           };
           continue;
@@ -382,8 +389,8 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         if (status === '422' && !REFUSAL_AREA_OF[key] && key !== OPEN_ENDPOINT) continue;
         operation.responses[status] ??= {
           description:
-            cancellation && status === '403'
-              ? 'Issuer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).'
+            buyerCheck && status === '403'
+              ? 'Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).'
               : description,
           ...(status === '409' && idempotent
             ? { headers: { 'Retry-After': RETRY_AFTER_HEADER } }
