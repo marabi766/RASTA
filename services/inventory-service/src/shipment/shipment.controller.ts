@@ -138,7 +138,7 @@ export class ShipmentController {
       { id, ...dto },
       200,
       (fence) => this.shipments.dispatch(id, dto, { fence, keyHash }),
-      (stored) => this.shipments.assertVisible(stored.id),
+      (stored) => this.shipments.assertMoveReplay('DISPATCHED', id, dto, keyHash, stored),
     );
     return result;
   }
@@ -173,7 +173,7 @@ export class ShipmentController {
       { id, ...dto },
       200,
       (fence) => this.shipments.deliver(id, dto, { fence, keyHash }),
-      (stored) => this.shipments.assertVisible(stored.id),
+      (stored) => this.shipments.assertMoveReplay('DELIVERED', id, dto, keyHash, stored),
     );
     return result;
   }

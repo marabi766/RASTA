@@ -33,8 +33,13 @@ import { WarehouseController } from '../warehouse/warehouse.controller';
 import type { WarehouseRepository, WarehouseRow } from '../warehouse/warehouse.repository';
 import { WarehouseService } from '../warehouse/warehouse.service';
 import { CommandRunner } from './command-runner';
-import { ShipmentController } from '../shipment/shipment.controller';
-import type { ShipmentRepository, Visibility } from '../shipment/shipment.repository';
+import {
+  DELIVER_SHIPMENT_ENDPOINT,
+  DISPATCH_SHIPMENT_ENDPOINT,
+  ShipmentController,
+} from '../shipment/shipment.controller';
+import type { ShipmentRepository, ShipmentRow, Visibility } from '../shipment/shipment.repository';
+import { toShipmentView } from '../shipment/views';
 import { ShipmentService } from '../shipment/shipment.service';
 import { IdempotencyStore, hashRequest } from './idempotency';
 
@@ -114,11 +119,13 @@ function keyProbe(
   const item = jest.fn();
   const items = jest.fn();
   const movement = jest.fn();
+  const tracking = jest.fn();
   const history = jest.fn();
   const prisma = {
     transaction,
     client: {
       idempotencyKey: { findFirst: read },
+      trackingEvent: { findFirst: tracking },
       stockReservation: { findFirst: findReservation, findMany: batch },
       stockItem: { findFirst: item, findMany: items },
       stockMovement: { findMany: movements, findFirst: movement, aggregate: history },
@@ -147,6 +154,7 @@ function keyProbe(
     items,
     movement,
     history,
+    tracking,
     movements,
   };
 }
@@ -209,6 +217,46 @@ function reservationProbe({ prisma, access, store }: ReturnType<typeof keyProbe>
   return { controller, runLocked, stock };
 }
 
+const deliveredAt = new Date('2026-03-01T11:00:00Z');
+
+function shipmentFixture(
+  id: string,
+  organizationId: string,
+  consignee: string,
+  delivered: boolean,
+) {
+  const shipmentRow: ShipmentRow = {
+    id,
+    organizationId,
+    consigneeOrganizationId: consignee,
+    originWarehouseId: 'WHS_1',
+    orderReference: null,
+    legCount: 1,
+    createdBy: 'other-operator',
+    createdAt,
+    dispatchedAt: endedAt,
+    deliveredAt: delivered ? deliveredAt : null,
+    status: delivered ? 'DELIVERED' : 'DISPATCHED',
+    version: delivered ? 3 : 2,
+    updatedAt: delivered ? deliveredAt : endedAt,
+  };
+  const legs = [{ id: 'leg', sequence: 1, carrierName: 'حمل نمونه', carrierReference: null }];
+  const event = {
+    organizationId,
+    shipmentId: id,
+    commandKeyHash: commandKeyHash(
+      delivered ? DELIVER_SHIPMENT_ENDPOINT : DISPATCH_SHIPMENT_ENDPOINT,
+      headers['idempotency-key'],
+    ),
+    type: shipmentRow.status,
+    shipmentVersion: shipmentRow.version,
+    recordedBy: USER,
+    occurredAt: shipmentRow.updatedAt,
+    recordedAt: shipmentRow.updatedAt,
+  };
+  return { shipmentRow, legs, event };
+}
+
 function probe(command: Command, target: Target, key: (typeof keys)[number], roles = [OPERATOR]) {
   const shipment = command === 'dispatch' || command === 'deliver';
   const id = shipment ? 'SHP_1' : 'RSV_1';
@@ -245,34 +293,49 @@ function probe(command: Command, target: Target, key: (typeof keys)[number], rol
   );
   const harness = keyProbe(key, roles, { id }, id, findReservation);
   const { context, access, store, create, read, stored, expectNoKeyAccess, movements } = harness;
-  const expected = shipment ? { id } : toReservationView(row);
+  const { shipmentRow, legs, event } = shipmentFixture(
+    id,
+    organizationId,
+    consignee,
+    command === 'deliver',
+  );
+  harness.tracking.mockResolvedValue(event);
+  const expected = shipment ? toShipmentView(shipmentRow, legs) : toReservationView(row);
   const retained = { ...stored, responseBody: expected };
   read.mockResolvedValue(retained);
   movements.mockResolvedValue([movement]);
   const findVisible = jest.fn(async (reader: Visibility, requested: string) =>
     target !== 'missing' &&
-    requested === id &&
+    (requested === id || requested === 'SHP_2') &&
     ((reader.asOrigin && reader.organizationId === organizationId) ||
       (reader.asConsignee && reader.organizationId === consignee))
-      ? { id, organizationId, consigneeOrganizationId: consignee }
+      ? { ...shipmentRow, id: requested }
       : null,
   );
   // Only the read paths are reachable on denial, conflict or replay.
   const unused = {} as never;
+  const legsOf = jest.fn().mockResolvedValue(new Map([[id, legs]]));
+  const findOrigin = jest
+    .fn()
+    .mockResolvedValue({ id: shipmentRow.originWarehouseId, organizationId });
+  const enqueue = jest.fn();
+  const runner = new CommandRunner(harness.prisma, unused, env);
+  const run = jest.spyOn(runner, 'run');
   const shipments = new ShipmentController(
     new ShipmentService(
-      { findVisible } as unknown as ShipmentRepository,
-      unused,
+      { findVisible, legsOf } as unknown as ShipmentRepository,
+      { find: findOrigin } as unknown as WarehouseRepository,
       access,
-      unused,
-      unused,
+      { enqueue } as never,
+      runner,
+      harness.prisma,
     ),
     store,
   );
   const { controller: reservations, runLocked } = reservationProbe(harness);
   const invoke = (dto: { expectedVersion?: number } = {}): Promise<unknown> =>
     runWithContext(context, (): Promise<unknown> =>
-      shipment ? shipments[command](id, {}, headers) : reservations[command](id, dto, headers),
+      shipment ? shipments[command](id, dto, headers) : reservations[command](id, dto, headers),
     );
   return {
     id,
@@ -283,6 +346,14 @@ function probe(command: Command, target: Target, key: (typeof keys)[number], rol
     movements,
     runLocked,
     stored: retained,
+    shipmentRow,
+    legs,
+    event,
+    tracking: harness.tracking,
+    findVisible,
+    findOrigin,
+    run,
+    enqueue,
     lookup: shipment ? findVisible : findReservation,
     create,
     read,
@@ -366,6 +437,7 @@ describe('shipment creation authority before idempotency', () => {
         p.access,
         unused,
         new CommandRunner(p.prisma, unused, env),
+        p.prisma,
       ),
       p.store,
     );
@@ -570,6 +642,124 @@ describe.each(returnCommands)('return shipment %s authority before idempotency',
 });
 
 const invalidReplay = { status: 500, code: 'INTERNAL_ERROR' };
+
+describe.each(['dispatch', 'deliver'] as const)('%s shipment movement evidence', (command) => {
+  it('never follows a retained id to another visible shipment', async () => {
+    const p = probe(command, 'owned', 'retained');
+    p.read.mockResolvedValue({ ...p.stored, responseBody: { ...p.expected, id: 'SHP_2' } });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.findVisible.mock.calls.map(([, id]) => id)).toEqual([p.id, p.id]);
+    expect(p.run).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { organizationId: OTHER },
+    { originWarehouseId: 'WHS_2' },
+    { consigneeOrganizationId: OTHER },
+    { orderReference: 'other' },
+    { status: 'CREATED' },
+    { version: 1 },
+    { dispatchedAt: null },
+    { updatedAt: createdAt.toISOString() },
+    { recordedBy: USER },
+    { legs: [{ sequence: 1, carrierName: 'حمل نمونه', carrierReference: null, id: 'leg' }] },
+  ])('rejects altered or private receipt fields %j', async (changes) => {
+    const p = probe(command, 'owned', 'retained');
+    p.read.mockResolvedValue({ ...p.stored, responseBody: { ...p.expected, ...changes } });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+
+  it('rejects a malformed receipt with a platform error', async () => {
+    const p = probe(command, 'owned', 'retained');
+    p.read.mockResolvedValue({ ...p.stored, responseBody: null });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+
+  it.each([
+    null,
+    { organizationId: OTHER },
+    { shipmentId: 'SHP_2' },
+    { commandKeyHash: 'unrelated' },
+    { recordedBy: 'other-operator' },
+    { type: 'CREATED' },
+    { shipmentVersion: 1 },
+    { occurredAt: createdAt },
+    { recordedAt: createdAt },
+  ])('requires the original tracking event %j', async (changes) => {
+    const p = probe(command, 'owned', 'retained');
+    p.tracking.mockResolvedValue(changes && { ...p.event, ...changes });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('checks the requested predecessor version against the recorded move', async () => {
+    const p = probe(command, 'owned', 'retained');
+    const retry = (expectedVersion: number): Promise<unknown> => {
+      const requestHash = hashRequest({ caller: USER, body: { id: p.id, expectedVersion } });
+      p.read.mockResolvedValueOnce({ ...p.stored, requestHash });
+      return p.invoke({ expectedVersion });
+    };
+    await expect(retry(p.event.shipmentVersion - 1)).resolves.toStrictEqual(p.expected);
+    await expect(retry(p.event.shipmentVersion)).rejects.toMatchObject(invalidReplay);
+  });
+
+  it('withholds the receipt when the operator loses the role during key lookup', async () => {
+    const roles = [OPERATOR];
+    const p = probe(command, 'owned', 'retained', roles);
+    p.read.mockImplementationOnce(async () => {
+      roles.pop();
+      return p.stored;
+    });
+    await expect(p.invoke()).rejects.toMatchObject({ status: 403, code: 'INSUFFICIENT_ROLE' });
+    expect(p.tracking).not.toHaveBeenCalled();
+  });
+
+  it('denies a former origin that can still read as consignee', async () => {
+    const p = probe(command, 'owned', 'retained');
+    p.read.mockImplementationOnce(async () => {
+      p.shipmentRow.organizationId = OTHER;
+      p.shipmentRow.consigneeOrganizationId = ORG;
+      return p.stored;
+    });
+    await expect(p.invoke()).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(p.tracking).not.toHaveBeenCalled();
+  });
+
+  it('withholds the receipt if the warehouse no longer belongs to the origin', async () => {
+    const p = probe(command, 'owned', 'retained');
+    p.findOrigin.mockResolvedValue({ id: p.shipmentRow.originWarehouseId, organizationId: OTHER });
+    await expect(p.invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+    expect(p.tracking).not.toHaveBeenCalled();
+  });
+
+  it('rejects inconsistent shipment history and missing legs', async () => {
+    const p = probe(command, 'owned', 'retained');
+    p.shipmentRow.version = 1;
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    p.shipmentRow.version = p.event.shipmentVersion;
+    p.legs.pop();
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+  });
+});
+
+it('replays the original dispatch twice after delivery without another command or event', async () => {
+  const p = probe('dispatch', 'owned', 'retained');
+  Object.assign(p.shipmentRow, {
+    status: 'DELIVERED',
+    version: 3,
+    deliveredAt,
+    updatedAt: deliveredAt,
+  });
+  await expect(p.invoke()).resolves.toStrictEqual(p.expected);
+  await expect(p.invoke()).resolves.toStrictEqual(p.expected);
+  expect(p.tracking).toHaveBeenCalledWith(
+    expect.objectContaining({
+      where: { organizationId: ORG, shipmentId: p.id, commandKeyHash: p.event.commandKeyHash },
+    }),
+  );
+  expect(p.run).not.toHaveBeenCalled();
+  expect(p.enqueue).not.toHaveBeenCalled();
+});
 
 describe('warehouse creation', () => {
   const location = { latitude: 0, longitude: 51.25 };

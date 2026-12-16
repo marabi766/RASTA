@@ -1,19 +1,21 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
 import { InventoryAccess } from '../access/access';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
-import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { Command } from '../shared/command';
 import { CommandRunner } from '../shared/command-runner';
 import { pageOf, type CursorPage } from '../shared/dto';
 import { refusal } from '../shared/refusal';
 import { WarehouseRepository, type WarehouseRow } from '../warehouse/warehouse.repository';
-import type {
-  CreateShipmentDto,
-  ListShipmentsQuery,
-  MoveShipmentDto,
-  ShipmentView,
-  TrackingView,
+import {
+  shipmentViewSchema,
+  type CreateShipmentDto,
+  type ListShipmentsQuery,
+  type MoveShipmentDto,
+  type ShipmentView,
+  type TrackingView,
 } from './dto';
 import { ShipmentRepository, type ShipmentRow } from './shipment.repository';
 import { SHIPMENT_VERSION_OF, canMove } from './shipment.state-machine';
@@ -46,6 +48,7 @@ export class ShipmentService {
     private readonly access: InventoryAccess,
     private readonly publisher: EventPublisher,
     private readonly runner: CommandRunner,
+    private readonly prisma: PrismaService,
   ) {}
 
   // -- create -------------------------------------------------------------------------------
@@ -136,8 +139,71 @@ export class ShipmentService {
   /** Check origin authority before key access. State and version belong to the locked move. */
   async assertCanMove(id: string): Promise<void> {
     const { organizationId } = this.access.assertOperator();
+    await this.owned(organizationId, id);
+  }
+
+  private async owned(organizationId: string, id: string): Promise<ShipmentRow> {
     const row = await this.visible(id);
+    if (row.id !== id) throw RastaError.notFound('Shipment', id);
     if (row.organizationId !== organizationId) throw consigneeCannotMove();
+    return row;
+  }
+
+  /** Reauthorize the requested shipment, then prove the receipt against its immutable move. */
+  async assertMoveReplay(
+    to: 'DISPATCHED' | 'DELIVERED',
+    id: string,
+    dto: MoveShipmentDto,
+    keyHash: string,
+    stored: unknown,
+  ): Promise<void> {
+    const { organizationId, userId } = this.access.assertOperator();
+    const row = await this.owned(organizationId, id);
+    await this.requireOrigin(organizationId, row.originWarehouseId);
+    const version = SHIPMENT_VERSION_OF[to];
+    requireEvidence(dto.expectedVersion === undefined || dto.expectedVersion === version - 1);
+    requireEvidence(shipmentViewSchema.safeParse(stored).success);
+    const event = await this.prisma.client.trackingEvent.findFirst({
+      where: { organizationId, shipmentId: id, commandKeyHash: keyHash },
+    });
+    const at = to === 'DISPATCHED' ? row.dispatchedAt : row.deliveredAt;
+    requireEvidence(
+      event &&
+        event.organizationId === organizationId &&
+        event.shipmentId === id &&
+        event.commandKeyHash === keyHash &&
+        event.recordedBy === userId &&
+        event.type === to &&
+        event.shipmentVersion === version &&
+        at &&
+        event.occurredAt.getTime() === at.getTime() &&
+        event.recordedAt.getTime() === at.getTime(),
+    );
+
+    // Delivery can follow the retained dispatch. The route and dispatch time never change.
+    requireEvidence(
+      (row.status === to || canMove(to, row.status)) &&
+        row.version === SHIPMENT_VERSION_OF[row.status] &&
+        row.dispatchedAt &&
+        row.dispatchedAt >= row.createdAt &&
+        (row.status === 'DELIVERED'
+          ? row.deliveredAt && row.deliveredAt >= row.dispatchedAt
+          : row.deliveredAt === null) &&
+        row.updatedAt.getTime() === (row.deliveredAt ?? row.dispatchedAt).getTime(),
+    );
+    const legs = (await this.shipments.legsOf([row])).get(id);
+    requireEvidence(
+      legs &&
+        legs.length > 0 &&
+        legs.length === row.legCount &&
+        legs.every((leg, index) => leg.sequence === index + 1),
+    );
+    const receipt = toShipmentView(
+      { ...row, status: to, version, updatedAt: at, deliveredAt: to === 'DELIVERED' ? at : null },
+      legs,
+    );
+    // The store returns the original JSON only if it matches the complete public projection.
+    requireEvidence(isDeepStrictEqual(stored, receipt));
   }
 
   /** CREATED → DISPATCHED: the shipment left its origin warehouse. */
@@ -297,6 +363,10 @@ export class ShipmentService {
     if (!row) throw RastaError.notFound('Shipment', id);
     return row;
   }
+}
+
+function requireEvidence(valid: unknown): asserts valid {
+  if (!valid) throw RastaError.internal('Stored shipment response could not be verified');
 }
 
 function consigneeCannotMove(): RastaError {
