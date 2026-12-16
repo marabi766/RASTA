@@ -1,10 +1,12 @@
 import {
   ID_PREFIXES,
   MAX_AMOUNT_MINOR,
+  MIN_SIGNED_AMOUNT_MINOR,
   amountMinorSchema,
   organizationIdSchema,
   prefixedIdSchema,
   seedIdSchema,
+  signedAmountMinorSchema,
 } from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
@@ -33,7 +35,6 @@ import type { ReadResult } from './assets';
  */
 
 const walletIdSchema = seedIdSchema(ID_PREFIXES.wallet);
-const minorUnits = z.string().regex(/^-?\d+$/);
 const positiveMinorUnits = z.string().regex(/^[1-9]\d*$/);
 
 // Bound the input before converting it to bigint, including on malformed reads.
@@ -42,6 +43,11 @@ const boundedMinor = z
   .max(MAX_AMOUNT_MINOR.toString().length)
   .regex(/^(0|[1-9]\d*)$/)
   .pipe(amountMinorSchema);
+const boundedSignedMinor = z
+  .string()
+  .max(MIN_SIGNED_AMOUNT_MINOR.toString().length)
+  .pipe(signedAmountMinorSchema);
+
 const balancesSchema = z
   .object({
     ledgerBalanceMinor: boundedMinor,
@@ -100,13 +106,13 @@ const transactionSchema = transactionIdentity.extend({
   heldProven: z.boolean().optional(),
   /**
    * What the transaction is for, fixed at creation (economic-service
-   * `grossAmountMinor`; `views.ts` `toTransactionView`). A string of whole minor
-   * units (the same shape the transaction detail accepts), never a number. It is **not** the net amount and **not** a statement
+   * `grossAmountMinor`; `views.ts` `toTransactionView`). A non-negative BIGINT
+   * in minor units, encoded as a string. It is **not** the net amount and **not** a statement
    * that a hold is active: the net is zero until settlement, and whether funds
    * are held is the wallet's holds list. Absent: `null`, shown as a dash.
    */
-  grossAmountMinor: minorUnits.nullable().prefault(null),
-  netAmountMinor: minorUnits,
+  grossAmountMinor: boundedMinor.nullable().prefault(null),
+  netAmountMinor: boundedSignedMinor,
   currency: z.literal(IRR.code),
   occurredAt: renderableDate,
   sourceType: z.string().nullable().prefault(null),

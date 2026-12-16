@@ -476,6 +476,39 @@ describe('transaction history', () => {
     },
   );
 
+  it.each([
+    ['0', '-9223372036854775808'],
+    ['9223372036854775807', '9223372036854775807'],
+  ])('preserves boundary amounts as strings (gross %s, net %s)', async (gross, net) => {
+    const amounts = { grossAmountMinor: gross, netAmountMinor: net };
+    const { impl } = answering({
+      items: [{ ...outgoing, ...amounts }],
+      nextCursor: null,
+      hasMore: false,
+    });
+    const result = await withFetch(impl, () => fetchTransactions(reader));
+    expect(result).toMatchObject({ kind: 'OK', data: { items: [amounts] } });
+  });
+
+  it.each([
+    ['negative gross', { grossAmountMinor: '-1' }],
+    ['gross overflow', { grossAmountMinor: '9223372036854775808' }],
+    ['net overflow', { netAmountMinor: '9223372036854775808' }],
+    ['net underflow', { netAmountMinor: '-9223372036854775809' }],
+    ['oversized gross', { grossAmountMinor: '9'.repeat(10_000) }],
+    ['oversized net', { netAmountMinor: `-${'9'.repeat(10_000)}` }],
+  ] as const)('rejects the whole paginated result for %s', async (_reason, amounts) => {
+    const { impl } = answering({
+      items: [outgoing, { ...incoming, ...amounts }],
+      nextCursor: incoming.id,
+      hasMore: true,
+    });
+    const result = await withFetch(impl, () =>
+      fetchTransactions(reader, { includeIncoming: true }),
+    );
+    expect(result).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+
   it('drops the audit actor and counterparty, keeps what the row shows', async () => {
     const { impl } = answering({
       items: [
