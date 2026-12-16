@@ -4,6 +4,7 @@ import {
   Get,
   Headers,
   HttpCode,
+  HttpStatus,
   Logger,
   Param,
   Post,
@@ -21,9 +22,10 @@ import {
 } from '@rasta/nest-common';
 
 import { SettlementService, type SettlementResult } from './settlement.service';
-import { TransactionService } from '../transaction/transaction.service';
+import { TransactionService, type ReplayTransaction } from '../transaction/transaction.service';
 import { RewardService } from '../reward/reward.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { matchesView } from '../shared/views';
 import { IdempotencyStore } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
@@ -107,14 +109,16 @@ export class SettlementController {
 
     // Even a conflict reveals key use. Check access before claiming the key.
     // Fresh settlements recheck payer authority and availability under the row lock.
-    const mayReplay = () => this.authorizeSettlement(dto.transactionId);
-    await mayReplay();
+    await this.authorizeSettlement(dto.transactionId);
 
-    return this.idempotency.run<ReturnType<typeof toSettlementView>>(
+    return this.idempotency.run<
+      ReturnType<typeof toSettlementView>,
+      SettlementResult & { settledBy: string }
+    >(
       'POST /v1/settlements',
       key,
       dto,
-      201,
+      HttpStatus.CREATED,
       async (answer) => {
         // The response is stored with the settlement, in its transaction: a
         // failure after that commit replays it, never frees the key.
@@ -129,7 +133,21 @@ export class SettlementController {
         // a settlement back.
         await this.grantSettlementRewards(result.payeeOrganizationId, result.transactionId);
       },
-      { mayReplay },
+      {
+        bindResponse: { recordedActor: (evidence) => evidence.settledBy },
+        mayReplay: async () =>
+          this.settlements.replayEvidence(
+            dto.transactionId,
+            await this.authorizeSettlement(dto.transactionId),
+          ),
+        stored: (body, status, evidence) => {
+          const expected = toSettlementView(evidence);
+          if (status !== HttpStatus.CREATED || !matchesView(body, expected)) {
+            throw RastaError.internal('Inconsistent settlement response');
+          }
+          return expected;
+        },
+      },
     );
   }
 
@@ -139,10 +157,11 @@ export class SettlementController {
    * union administrator for an organization within its union's subtree
    * (`canActFinanciallyFor`, docs/24 Q-136). Asked of a replay too, the same way.
    */
-  private async authorizeSettlement(transactionId: string): Promise<void> {
+  private async authorizeSettlement(transactionId: string): Promise<ReplayTransaction> {
     const transaction = await this.transactions.get(transactionId);
     await canActFinanciallyFor('SETTLE', transaction.organizationId, this.hierarchy);
     this.settlements.assertSettlementEnabled(transaction.transactionType);
+    return transaction;
   }
 
   /**

@@ -1015,7 +1015,10 @@ export class TransactionService {
    * would hide it from the payee, who is legitimately a party to it. The
    * explicit check refuses everyone else with a 404 (docs/09).
    */
-  async get(id: string, client?: ExtendedPrismaClient): Promise<TransactionDetail> {
+  async get(
+    id: string,
+    client?: ExtendedPrismaClient,
+  ): Promise<ReplayTransaction & { heldProven: boolean }> {
     const transaction = await this.repository.findByIdForParty(id, client);
     // Not logged: a settlement passes the client's body text here, and one that
     // names nothing is just that text (S-09). A path id is in the logged path.
@@ -1024,7 +1027,7 @@ export class TransactionService {
     assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
     const proven =
       transaction.status === 'HELD' ? await this.repository.heldProven([id], client) : null;
-    return { ...transaction, heldProven: proven?.has(id) === true } as unknown as TransactionDetail;
+    return { ...transaction, heldProven: proven?.has(id) === true };
   }
 
   /** Asked only of what reads as HELD: a page is at most 100, and no other status claims escrow. */
@@ -1083,7 +1086,7 @@ export const STATEMENT_WITHDRAWAL_REFUSED =
 
 /** What a caller asks to do to a transaction — see `TransactionService.authorizeAct`. */
 export type TransactionAct = 'READ' | TransactionCommand;
-type ReplayTransaction = NonNullable<
+export type ReplayTransaction = NonNullable<
   Awaited<ReturnType<TransactionRepository['findByIdForParty']>>
 >;
 

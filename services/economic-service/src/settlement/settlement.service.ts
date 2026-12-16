@@ -1,7 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { BUSINESS_LINES, ERROR_CODES, type BusinessLine } from '@rasta/contracts';
-import { RastaError, runUnscoped } from '@rasta/nest-common';
+import { RastaError, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { withFinancialSpan } from '@rasta/observability';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { LedgerService } from '../ledger/ledger.service';
@@ -11,6 +11,7 @@ import {
   TransactionRepository,
   type LockedTransaction,
 } from '../transaction/transaction.repository';
+import type { ReplayTransaction } from '../transaction/transaction.service';
 import { CommissionService } from '../commission/commission.service';
 import type { CommissionDecision, CommissionOutcome } from '../commission/rule-engine';
 import { assertSufficient, balancesFrom } from '../wallet/balances';
@@ -121,6 +122,156 @@ export class SettlementService {
 
   assertSettlementEnabled(transactionType: string): void {
     assertOrderProvider(transactionType, this.provider, this.env.RASTA_PROVINCE_PROFILE);
+  }
+
+  /** Reconstruct the original result, even after reversals. Never reprice a retry. */
+  async replayEvidence(
+    transactionId: string,
+    transaction: ReplayTransaction,
+  ): Promise<SettlementResult & { settledBy: string }> {
+    const { settlement, commission, organizationId, counterpartyOrganizationId, settledAt } =
+      transaction;
+    const invalid = () => RastaError.internal('Inconsistent settlement evidence');
+    if (
+      transaction.id !== transactionId ||
+      !['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED'].includes(transaction.status) ||
+      !counterpartyOrganizationId ||
+      !settledAt ||
+      !settlement?.id ||
+      !settlement.journalId ||
+      !settlement.settledBy ||
+      settlement.transactionId !== transactionId ||
+      settlement.organizationId !== organizationId ||
+      settlement.payerOrganizationId !== organizationId ||
+      settlement.payeeOrganizationId !== counterpartyOrganizationId ||
+      settlement.actingOrganizationId !== getOrganizationId() ||
+      settlement.settledAt?.getTime() !== settledAt.getTime() ||
+      settlement.currency !== transaction.currency ||
+      settlement.grossAmountMinor !== transaction.grossAmountMinor ||
+      settlement.netAmountMinor !== transaction.netAmountMinor ||
+      settlement.commissionAmountMinor !== transaction.commissionAmountMinor ||
+      settlement.grossAmountMinor <= 0n ||
+      settlement.netAmountMinor < 0n ||
+      settlement.commissionAmountMinor < 0n ||
+      settlement.grossAmountMinor !== settlement.netAmountMinor + settlement.commissionAmountMinor
+    )
+      throw invalid();
+
+    if (
+      !commission ||
+      commission.organizationId !== counterpartyOrganizationId ||
+      commission.transactionId !== transactionId ||
+      commission.journalId !== settlement.journalId ||
+      commission.appliedAt?.getTime() !== settledAt.getTime() ||
+      commission.currency !== transaction.currency ||
+      commission.businessLine !== transaction.businessLine ||
+      commission.grossAmountMinor !== settlement.grossAmountMinor ||
+      commission.amountMinor !== settlement.commissionAmountMinor ||
+      (commission.ruleId === null
+        ? commission.outcome !== 'NO_ACTIVE_RULE' || commission.amountMinor !== 0n
+        : !commission.ruleId || commission.outcome !== 'RULE_APPLIED')
+    )
+      throw invalid();
+
+    await this.verifySettlementJournal(settlement);
+    return {
+      settlementId: settlement.id,
+      transactionId,
+      transactionType: transaction.transactionType,
+      journalId: settlement.journalId,
+      grossAmountMinor: settlement.grossAmountMinor,
+      netAmountMinor: settlement.netAmountMinor,
+      commissionAmountMinor: settlement.commissionAmountMinor,
+      currency: settlement.currency,
+      commissionMatched: commission.outcome === 'RULE_APPLIED',
+      commissionOutcome: commission.outcome,
+      businessLine: transaction.businessLine,
+      payeeOrganizationId: counterpartyOrganizationId,
+      settledAt,
+      settledBy: settlement.settledBy,
+    };
+  }
+
+  private async verifySettlementJournal(settlement: SettlementRow): Promise<void> {
+    const { organizationId, transactionId, payeeOrganizationId, settledAt } = settlement;
+    // The caller can be a delegate. Read only the authorised payer's original journal,
+    // including the payee and platform legs that a single tenant cannot see alone.
+    const journal = await runUnscoped(
+      'verify the authorised settlement across its counterparties',
+      () =>
+        this.prisma.client.journal.findFirst({
+          where: {
+            id: settlement.journalId,
+            organizationId,
+            transactionId,
+            journalType: 'SETTLEMENT',
+          },
+          select: {
+            id: true,
+            organizationId: true,
+            transactionId: true,
+            journalType: true,
+            reversesId: true,
+            postedBy: true,
+            postedAt: true,
+            entries: {
+              select: {
+                organizationId: true,
+                direction: true,
+                amountMinor: true,
+                currency: true,
+                account: { select: { purpose: true, organizationId: true, currency: true } },
+              },
+            },
+          },
+        }),
+    );
+    if (
+      !journal ||
+      journal.id !== settlement.journalId ||
+      journal.organizationId !== organizationId ||
+      journal.transactionId !== transactionId ||
+      journal.journalType !== 'SETTLEMENT' ||
+      journal.reversesId !== null ||
+      journal.postedBy !== settlement.settledBy ||
+      journal.postedAt?.getTime() !== settledAt.getTime()
+    )
+      throw RastaError.internal('Inconsistent settlement journal');
+
+    const { grossAmountMinor, netAmountMinor, commissionAmountMinor, currency } = settlement;
+    const hasLeg = (
+      direction: 'DEBIT' | 'CREDIT',
+      purpose: 'ESCROW' | 'WALLET' | 'COMMISSION_REVENUE',
+      owner: string,
+      amount: bigint,
+    ): boolean =>
+      journal.entries.some(
+        (entry) =>
+          entry.direction === direction &&
+          entry.account?.purpose === purpose &&
+          entry.account.organizationId === owner &&
+          entry.account.currency === currency &&
+          entry.organizationId === owner &&
+          entry.amountMinor === amount &&
+          entry.currency === currency,
+      );
+    const expectedCount = 1 + Number(netAmountMinor > 0n) + Number(commissionAmountMinor > 0n);
+    if (
+      journal.entries?.length !== expectedCount ||
+      !(
+        hasLeg('DEBIT', 'WALLET', organizationId, grossAmountMinor) ||
+        hasLeg('DEBIT', 'ESCROW', this.ledger.ownerOf('ESCROW', organizationId), grossAmountMinor)
+      ) ||
+      (netAmountMinor > 0n && !hasLeg('CREDIT', 'WALLET', payeeOrganizationId, netAmountMinor)) ||
+      (commissionAmountMinor > 0n &&
+        !hasLeg(
+          'CREDIT',
+          'COMMISSION_REVENUE',
+          this.ledger.ownerOf('COMMISSION_REVENUE', organizationId),
+          commissionAmountMinor,
+        ))
+    )
+      throw RastaError.internal('Inconsistent settlement journal');
   }
 
   returnReversal(

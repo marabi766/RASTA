@@ -55,13 +55,17 @@ function fixture(profile: string | undefined, transactionType = order, store?: I
     currency: 'IRR',
     counterpartyOrganizationId: payee,
   };
+  const journal = { findFirst: jest.fn() };
+  const commissions = { chargeFor: jest.fn(), record: jest.fn() };
   const tx = {
+    settlement: { create: jest.fn() },
     $executeRaw: jest.fn(),
     $queryRaw: jest.fn(),
     transaction: { updateMany: jest.fn() },
     idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
   };
   const prisma = {
+    client: { journal },
     transaction: (run: (client: typeof tx) => Promise<unknown>) => run(tx),
   } as never;
   const repository = {
@@ -75,6 +79,7 @@ function fixture(profile: string | undefined, transactionType = order, store?: I
   const wallet = { id: 'WAL_1', organizationId: payer };
   const walletRepository = {
     findByOrganizationUnscoped: jest.fn().mockResolvedValue(wallet),
+    recomputeFromLedger: jest.fn(),
     lock: jest.fn().mockResolvedValue([wallet]),
     findActiveHold: jest.fn().mockResolvedValue({ id: 'HOLD_1' }),
   };
@@ -85,7 +90,12 @@ function fixture(profile: string | undefined, transactionType = order, store?: I
     resolveCounterpartyWallet: jest.fn(),
     markHoldReleased: jest.fn(),
   };
-  const ledger = { post: jest.fn(), enqueue: jest.fn(), resolveAccount: jest.fn() };
+  const ledger = {
+    ownerOf: () => 'ORG-PLATFORM',
+    post: jest.fn(),
+    enqueue: jest.fn(),
+    resolveAccount: jest.fn(),
+  };
   const unused = {} as never;
   const hierarchy = { withinVersion: jest.fn().mockResolvedValue(null) };
   const service = new TransactionService(
@@ -105,7 +115,7 @@ function fixture(profile: string | undefined, transactionType = order, store?: I
     wallets as never,
     walletRepository as never,
     repository as never,
-    unused,
+    commissions as never,
     hierarchy as never,
     env,
     provider,
@@ -134,7 +144,11 @@ function fixture(profile: string | undefined, transactionType = order, store?: I
     for (const effect of [
       ...Object.values(walletRepository),
       ...Object.values(wallets),
-      ...Object.values(ledger),
+      ledger.post,
+      ledger.enqueue,
+      ledger.resolveAccount,
+      ...Object.values(commissions),
+      tx.settlement.create,
       repository.create,
       repository.transition,
       tx.transaction.updateMany,
@@ -149,6 +163,10 @@ function fixture(profile: string | undefined, transactionType = order, store?: I
     row,
     tx,
     ledger,
+    journal,
+    commissions,
+    walletRepository,
+    wallet,
     wallets,
     repository,
     settle,
@@ -284,7 +302,11 @@ it.each([
   });
   expect(wallets.refundHold).toHaveBeenCalledTimes(1);
   await runWithContext(admin(payer), async () => {
-    await expect(settle()).resolves.toBeUndefined();
+    // An eligible payer reaches replay verification, but HELD cannot prove a settlement.
+    await expect(settle()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Inconsistent settlement evidence',
+    });
   });
 });
 
@@ -377,24 +399,297 @@ describe('settlement authorization before key access', () => {
     expect(claim).toHaveBeenCalledTimes(1);
     expectNoEffects();
   });
+});
 
-  it('replays the original response for the authorized payer without settling again', async () => {
-    const { settle, row, claim, repository, release, grantFor, expectNoEffects } = commandFixture(
-      parts,
-      'retained',
-    );
-    row.status = 'SETTLED';
-    const body = { transactionId: id, settlementId: 'SET_SAMPLE', netAmountMinor: '1000' };
-    claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body });
-    await runWithContext(saga, async () => {
-      await expect(settle()).resolves.toEqual(body);
+describe('settlement receipt', () => {
+  function receipt() {
+    const setup = commandFixture(parts, 'retained');
+    const settledAt = new Date('2030-01-02T03:04:05.000Z');
+    const settledBy = 'economic-service';
+    const money = {
+      grossAmountMinor: 1000n,
+      commissionAmountMinor: 100n,
+      netAmountMinor: 900n,
+      currency: 'IRR',
+    };
+    const settlement = {
+      id: 'SET_1',
+      transactionId: id,
+      organizationId: payer,
+      payerOrganizationId: payer,
+      payeeOrganizationId: payee,
+      actingOrganizationId: payer,
+      settledBy,
+      settledAt,
+      journalId: 'JRN_1',
+      ...money,
+    };
+    const commission = {
+      organizationId: payee,
+      transactionId: id,
+      journalId: settlement.journalId,
+      ruleId: 'RULE_1',
+      amountMinor: 100n,
+      grossAmountMinor: 1000n,
+      currency: 'IRR',
+      appliedAt: settledAt,
+      businessLine: 'PARTS',
+      outcome: 'RULE_APPLIED',
+    };
+    const transaction = Object.assign(setup.row, {
+      status: 'SETTLED',
+      settledAt,
+      settlement,
+      commission,
+      businessLine: 'PARTS',
+      ...money,
     });
-    expect(claim).toHaveBeenCalledTimes(1);
-    expect(repository.findByIdForParty).toHaveBeenCalledTimes(2);
-    expect(repository.lockForUpdate).not.toHaveBeenCalled();
-    expect(release).not.toHaveBeenCalled();
-    expect(grantFor).not.toHaveBeenCalled();
-    expectNoEffects();
+    const journal = {
+      id: settlement.journalId,
+      organizationId: payer,
+      transactionId: id,
+      journalType: 'SETTLEMENT',
+      postedBy: settledBy,
+      postedAt: settledAt,
+      reversesId: null,
+      entries: [
+        {
+          direction: 'DEBIT',
+          organizationId: 'ORG-PLATFORM',
+          amountMinor: 1000n,
+          currency: 'IRR',
+          account: { purpose: 'ESCROW', organizationId: 'ORG-PLATFORM', currency: 'IRR' },
+        },
+        {
+          direction: 'CREDIT',
+          organizationId: payee,
+          amountMinor: 900n,
+          currency: 'IRR',
+          account: { purpose: 'WALLET', organizationId: payee, currency: 'IRR' },
+        },
+        {
+          direction: 'CREDIT',
+          organizationId: 'ORG-PLATFORM',
+          amountMinor: 100n,
+          currency: 'IRR',
+          account: {
+            purpose: 'COMMISSION_REVENUE',
+            organizationId: 'ORG-PLATFORM',
+            currency: 'IRR',
+          },
+        },
+      ],
+    };
+    setup.journal.findFirst.mockResolvedValue(journal);
+    const body = {
+      transactionId: id,
+      settlementId: settlement.id,
+      journalId: journal.id,
+      grossAmountMinor: '1000',
+      commissionAmountMinor: '100',
+      netAmountMinor: '900',
+      currency: 'IRR',
+      commissionRuleMatched: true,
+      commissionOutcome: 'RULE_APPLIED',
+      businessLine: 'PARTS',
+      settledAt: settledAt.toISOString(),
+    };
+    const replay = (value: unknown = body, status = 201, token?: string) => {
+      setup.claim.mockResolvedValue({ kind: 'REPLAY', status, body: value, receipt: token });
+      return runWithContext(saga, setup.settle);
+    };
+    return { setup, transaction, settlement, commission, journal, body, replay };
+  }
+
+  it.each([true, false])(
+    'distinguishes a zero rate from no matching rule (matched=%s)',
+    async (matched) => {
+      const { setup, transaction, settlement, commission, journal, replay, body } = receipt();
+      const amounts = { commissionAmountMinor: 0n, netAmountMinor: 1000n };
+      Object.assign(transaction, amounts, { businessLine: null });
+      Object.assign(settlement, amounts);
+      const outcome = matched ? 'RULE_APPLIED' : 'NO_ACTIVE_RULE';
+      Object.assign(commission, {
+        amountMinor: 0n,
+        businessLine: null,
+        outcome,
+        ruleId: matched ? 'RULE_1' : null,
+      });
+      journal.entries.pop();
+      journal.entries[1]!.amountMinor = 1000n;
+      const expected = {
+        ...body,
+        businessLine: null,
+        commissionRuleMatched: matched,
+        commissionOutcome: outcome,
+        commissionAmountMinor: '0',
+        netAmountMinor: '1000',
+      };
+      await expect(replay(expected)).resolves.toStrictEqual(expected);
+      setup.expectNoEffects();
+    },
+  );
+
+  it('rejects another transaction and inflated proceeds on a legacy key', async () => {
+    const { setup, body, replay } = receipt();
+    await expect(
+      replay({ ...body, transactionId: 'TX_2', netAmountMinor: '999999', privateField: 'hidden' }),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    setup.expectNoEffects();
+  });
+
+  it('projects only the original public fields for a legacy key after reversal', async () => {
+    const { setup, transaction, body, replay } = receipt();
+    transaction.status = 'REVERSED';
+    await expect(replay({ ...body, privateField: 'hidden' })).resolves.toStrictEqual(body);
+    expect(setup.repository.findByIdForParty).toHaveBeenCalledTimes(2);
+    expect(setup.repository.lockForUpdate).not.toHaveBeenCalled();
+    expect(setup.grantFor).not.toHaveBeenCalled();
+    expect(setup.release).not.toHaveBeenCalled();
+    setup.expectNoEffects();
+  });
+
+  it.each([
+    { settlementId: 'SET_2' },
+    { journalId: 'JRN_2' },
+    { transactionId: 'TX_2' },
+    { grossAmountMinor: '1001' },
+    { commissionAmountMinor: '0' },
+    { netAmountMinor: '999999' },
+    { netAmountMinor: 900 },
+    { currency: 'USD' },
+    { commissionOutcome: 'NO_ACTIVE_RULE' },
+    { commissionRuleMatched: false },
+    { businessLine: null },
+    { settledAt: '2031-01-02T03:04:05.000Z' },
+  ])('refuses legacy field substitution %j', async (patch) => {
+    const { setup, body, replay } = receipt();
+    await expect(replay({ ...body, ...patch })).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    setup.expectNoEffects();
+  });
+
+  it('rejects an incomplete legacy answer or wrong status', async () => {
+    const { setup, body, replay } = receipt();
+    await expect(replay({ transactionId: id })).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    await expect(replay(body, 200)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    setup.expectNoEffects();
+  });
+
+  it.each([
+    ['transaction', { status: 'HELD' }],
+    ['transaction', { settlement: null }],
+    ['transaction', { commission: null }],
+    ['transaction', { netAmountMinor: 901n }],
+    ['settlement', { organizationId: 'ORG-OTHER' }],
+    ['settlement', { actingOrganizationId: 'ORG-OTHER' }],
+    ['settlement', { transactionId: 'TX_2' }],
+    ['settlement', { payeeOrganizationId: 'ORG-OTHER' }],
+    ['commission', { journalId: 'JRN_2' }],
+    ['commission', { ruleId: null }],
+    ['commission', { amountMinor: 101n }],
+    ['journal', { transactionId: 'TX_2' }],
+    ['journal', { organizationId: 'ORG-OTHER' }],
+    ['journal', { journalType: 'REVERSAL' }],
+    ['journal', { postedBy: 'USR_2' }],
+    ['journal', { entries: [] }],
+  ] as const)('rejects inconsistent %s evidence %#', async (part, patch) => {
+    const evidence = receipt();
+    Object.assign(evidence[part], patch);
+    await expect(evidence.replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    evidence.setup.expectNoEffects();
+  });
+
+  it('replays a delegated settlement only under renewed authority for the payer', async () => {
+    const { setup, settlement, journal, body } = receipt();
+    setup.hierarchy.withinVersion.mockResolvedValue({ hierarchyVersion: 1 });
+    setup.claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body });
+    settlement.actingOrganizationId = union.organizationId;
+    settlement.settledBy = journal.postedBy = union.userId;
+    await expect(runWithContext(union, setup.settle)).resolves.toStrictEqual(body);
+    expect(setup.hierarchy.withinVersion).toHaveBeenCalledTimes(2);
+    expect(setup.journal.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({ where: expect.objectContaining({ organizationId: payer }) }),
+    );
+    setup.expectNoEffects();
+  });
+
+  it('requires the original actor for legacy keys and verifies the payer journal and proceeds', async () => {
+    const { setup, journal, replay, settlement } = receipt();
+    setup.journal.findFirst.mockResolvedValueOnce(null);
+    await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(setup.journal.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          id: journal.id,
+          organizationId: payer,
+          transactionId: id,
+        }),
+      }),
+    );
+    journal.entries[1]!.organizationId = 'ORG-OTHER';
+    await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    journal.entries[1]!.organizationId = payee;
+    settlement.settledBy = journal.postedBy = 'USR_2';
+    await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    setup.expectNoEffects();
+  });
+
+  it('binds a fresh response and retries without another journal or reward', async () => {
+    const { setup, transaction, journal, settlement, commission, replay } = receipt();
+    const { wallets, walletRepository, ledger, commissions, claim, tx } = setup;
+    const recipient = { id: 'WAL_2', organizationId: payee };
+    wallets.resolveCounterpartyWallet.mockResolvedValue(recipient);
+    walletRepository.lock.mockResolvedValue([setup.wallet, recipient]);
+    walletRepository.findActiveHold.mockResolvedValue({ amountMinor: 1000n });
+    commissions.chargeFor.mockResolvedValue({
+      matched: true,
+      outcome: 'RULE_APPLIED',
+      amountMinor: 100n,
+      ruleId: commission.ruleId,
+    });
+    ledger.resolveAccount.mockImplementation((_tx, purpose, org) => ({
+      id: purpose,
+      organizationId: purpose === 'WALLET' ? org : 'ORG-PLATFORM',
+    }));
+    ledger.post.mockResolvedValue({ id: journal.id });
+    setup.repository.transition.mockResolvedValue(1);
+    claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'claim-token' });
+    Object.assign(transaction, {
+      status: 'PENDING_SETTLEMENT',
+      settlementAuthorised: true,
+      settlementBarred: false,
+      settlement: null,
+      commission: null,
+      settledAt: null,
+    });
+    const first = await runWithContext(saga, setup.settle);
+    const { responseBody, claimToken } = tx.idempotencyKey.updateMany.mock.calls[0]![0].data;
+    expect(claimToken).toMatch(/^claim-token:/);
+    Object.assign(settlement, tx.settlement.create.mock.calls[0]![0].data);
+    journal.postedAt = commission.appliedAt = settlement.settledAt;
+    Object.assign(transaction, {
+      status: 'PARTIALLY_REVERSED',
+      settlement,
+      commission,
+      settledAt: settlement.settledAt,
+    });
+    await expect(replay(responseBody, 201, claimToken)).resolves.toStrictEqual(first);
+    await expect(
+      replay({ ...responseBody, privateField: 'hidden' }, 201, claimToken),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    journal.entries[1]!.account.organizationId = 'ORG-OTHER';
+    await expect(replay(responseBody, 201, claimToken)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    journal.entries[1]!.account.organizationId = payee;
+    journal.entries[0]!.amountMinor = 999n;
+    await expect(replay(responseBody, 201, claimToken)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(ledger.post).toHaveBeenCalledTimes(1);
+    expect(setup.grantFor).toHaveBeenCalledTimes(1);
+    expect(tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(setup.release).not.toHaveBeenCalled();
   });
 });
 
