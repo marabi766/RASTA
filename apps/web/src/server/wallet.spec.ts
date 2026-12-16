@@ -233,60 +233,180 @@ describe('wallet top-up', () => {
 });
 
 describe('transaction history', () => {
+  const payer = 'ORG-TEST-A';
+  const other = 'ORG-TEST-B';
+  const reader = {
+    ...SESSION,
+    organizationId: payer,
+    accessToken: actingAccessToken(other, [], {
+      org_ids: [payer, other],
+      org_roles: [`${payer}:ORGANIZATION_ADMIN`, `${other}:OPERATOR`],
+    }),
+  };
+  const outgoing = {
+    id: 'TXN-TEST-1',
+    organizationId: payer,
+    counterpartyOrganizationId: null,
+    transactionType: 'MARKETPLACE_ORDER',
+    status: 'HELD',
+    netAmountMinor: '0',
+    currency: 'IRR',
+    occurredAt: '2026-02-01T00:00:00.000Z',
+  };
+  const incoming = {
+    ...outgoing,
+    id: 'TXN-TEST-2',
+    organizationId: other,
+    counterpartyOrganizationId: payer,
+  };
+  const foreign = { ...incoming, id: 'TXN-TEST-3', counterpartyOrganizationId: 'ORG-TEST-C' };
+  const platformAdmin = {
+    ...reader,
+    accessToken: actingAccessToken(payer, ['OPERATOR'], {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  };
+
+  it.each([
+    ['no pin even for a platform admin', { ...platformAdmin, organizationId: null }],
+    ['revoked pin', { ...reader, accessToken: actingAccessToken(other, ['UNION_ADMIN']) }],
+    ['administrator only elsewhere', { ...reader, organizationId: other }],
+    [
+      'auditor veto',
+      {
+        ...reader,
+        accessToken: actingAccessToken(payer, ['AUDITOR', 'ORGANIZATION_ADMIN'], {
+          realm_access: { roles: ['SYSTEM_ADMIN'] },
+        }),
+      },
+    ],
+  ] as const)('makes no request with %s', async (_reason, session) => {
+    const { impl, urls } = answering({ items: [], nextCursor: null, hasMore: false });
+    const result = await withFetch(impl, () =>
+      fetchTransactions(session, { includeIncoming: true }),
+    );
+    expect(result).toEqual({ kind: 'FORBIDDEN' });
+    expect(urls).toEqual([]);
+  });
+
+  it.each([
+    ['SYSTEM_ADMIN', platformAdmin],
+    ['UNION_ADMIN', { ...reader, accessToken: actingAccessToken(payer, ['UNION_ADMIN']) }],
+  ] as const)('keeps %s reads bound to the pinned party', async (_role, session) => {
+    const ownPage = answering({ items: [outgoing], nextCursor: null, hasMore: false });
+    const own = await withFetch(ownPage.impl, () => fetchTransactions(session));
+    expect(own.kind).toBe('OK');
+    const otherPage = answering({ items: [foreign], nextCursor: foreign.id, hasMore: true });
+    const denied = await withFetch(otherPage.impl, () =>
+      fetchTransactions(session, { includeIncoming: true }),
+    );
+    expect(denied).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+
   it('asks the gateway, with only the filters the caller set', async () => {
     const { impl, urls } = answering({ items: [], nextCursor: null, hasMore: false });
-    await withFetch(impl, () => fetchTransactions(SESSION, { status: 'SETTLED' }));
+    await withFetch(impl, () => fetchTransactions(reader, { status: 'SETTLED' }));
     const url = new URL(urls[0]!);
     expect(url.pathname).toBe('/v1/transactions');
     expect(url.searchParams.get('status')).toBe('SETTLED');
     expect(url.searchParams.get('limit')).toBe('20');
+    expect(url.searchParams.has('includeIncoming')).toBe(false);
   });
+
+  it('accepts both sides only on explicit opt-in with the pinned tenant credential', async () => {
+    const { impl, urls } = answering({
+      items: [outgoing, incoming],
+      nextCursor: incoming.id,
+      hasMore: true,
+    });
+    const request = jest.fn(impl);
+    const result = await withFetch(request, () =>
+      fetchTransactions(reader, { includeIncoming: true }),
+    );
+    expect(new URL(urls[0]!).searchParams.get('includeIncoming')).toBe('true');
+    const headers = new Headers(request.mock.calls[0]?.[1]?.headers);
+    expect(headers.get('X-Organization-Id')).toBe(payer);
+    expect(headers.get('Authorization')).toBe(`Bearer ${reader.accessToken}`);
+    expect(result).toMatchObject({
+      kind: 'OK',
+      data: {
+        items: [{ id: outgoing.id }, { id: incoming.id }],
+        nextCursor: incoming.id,
+        hasMore: true,
+      },
+    });
+  });
+
+  it.each([
+    ['incoming by default', incoming, {}],
+    ['incoming disabled', incoming, { includeIncoming: false }],
+    ['foreign even with incoming enabled', foreign, { includeIncoming: true }],
+    ['missing payer', { ...incoming, organizationId: undefined }, { includeIncoming: true }],
+    ['missing counterparty', { ...outgoing, counterpartyOrganizationId: undefined }, {}],
+    ['invalid identifier', { ...outgoing, id: '../foreign' }, {}],
+    ['wrong currency', { ...outgoing, currency: 'USD' }, {}],
+    ['fractional net', { ...outgoing, netAmountMinor: '1.2' }, {}],
+  ] as const)('rejects the entire mixed page for %s', async (_reason, row, query) => {
+    const { impl } = answering({ items: [outgoing, row], nextCursor: null, hasMore: false });
+    const result = await withFetch(impl, () => fetchTransactions(reader, query));
+    expect(result).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+
+  it.each([
+    ['foreign', [outgoing], foreign.id, true],
+    ['non-final', [outgoing, incoming], outgoing.id, true],
+    ['empty page', [], outgoing.id, true],
+    ['last page', [outgoing], outgoing.id, false],
+    ['missing', [outgoing], null, true],
+  ] as const)(
+    'rejects an inconsistent cursor (%s)',
+    async (_reason, items, nextCursor, hasMore) => {
+      const { impl } = answering({ items, nextCursor, hasMore });
+      const result = await withFetch(impl, () =>
+        fetchTransactions(reader, { includeIncoming: true }),
+      );
+      expect(result).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+    },
+  );
 
   it('drops the audit actor and counterparty, keeps what the row shows', async () => {
     const { impl } = answering({
       items: [
         {
-          id: 'TXN_1',
-          transactionType: 'MARKETPLACE_ORDER',
+          ...outgoing,
           status: 'SETTLED',
           grossAmountMinor: '1000000',
           commissionAmountMinor: '100000',
           netAmountMinor: '900000',
-          currency: 'IRR',
-          occurredAt: '2026-02-01T00:00:00.000Z',
           sourceType: null,
           sourceReference: null,
           disputeReason: null,
           settledAt: '2026-02-02T00:00:00.000Z',
           failureReason: null,
           createdBy: 'USR_2',
-          counterpartyOrganizationId: 'ORG_9',
+          counterpartyOrganizationId: other,
         },
       ],
       nextCursor: null,
       hasMore: false,
     });
-    const result = await withFetch(impl, () => fetchTransactions(SESSION));
+    const result = await withFetch(impl, () => fetchTransactions(reader));
     expect(result.kind).toBe('OK');
     if (result.kind !== 'OK') return;
     expect(JSON.stringify(result.data)).not.toContain('createdBy');
+    expect(JSON.stringify(result.data)).not.toContain('organizationId');
     expect(JSON.stringify(result.data)).not.toContain('counterpartyOrganizationId');
     expect(JSON.stringify(result.data)).not.toContain('commissionAmountMinor');
   });
 
   describe('the gross amount', () => {
     const row = (gross: unknown) => ({
-      id: 'TXN_1',
-      transactionType: 'MARKETPLACE_ORDER',
-      status: 'HELD',
+      ...outgoing,
       ...(gross === undefined ? {} : { grossAmountMinor: gross }),
-      netAmountMinor: '0',
-      currency: 'IRR',
-      occurredAt: '2026-02-01T00:00:00.000Z',
     });
     const read = async (gross: unknown) => {
       const { impl } = answering({ items: [row(gross)], nextCursor: null, hasMore: false });
-      return withFetch(impl, () => fetchTransactions(SESSION));
+      return withFetch(impl, () => fetchTransactions(reader));
     };
 
     // #824 r1, F2: dropped here, every HELD read as proven escrow.
@@ -296,7 +416,7 @@ describe('transaction history', () => {
         nextCursor: null,
         hasMore: false,
       });
-      const result = await withFetch(impl, () => fetchTransactions(SESSION));
+      const result = await withFetch(impl, () => fetchTransactions(reader));
       expect(result).toMatchObject({ kind: 'OK', data: { items: [{ heldProven }] } });
     });
 
