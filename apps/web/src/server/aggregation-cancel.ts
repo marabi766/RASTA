@@ -19,8 +19,14 @@ const PURPOSE = 'aggregation-cancel';
 const RELOAD = 'صفحه را تازه کنید و وضعیت خرید تجمیعی را بررسی کنید.';
 const target = z.object({
   id: aggregationSchema.shape.id,
-  productId: z.string().min(1),
+  productId: readyAggregationSchema.shape.productId,
+  openedAt: aggregationSchema.shape.openedAt,
+  closesAt: aggregationSchema.shape.closesAt,
   closedAt: utcInstant,
+  totalQuantity: aggregationSchema.shape.totalQuantity,
+  demandCount: aggregationSchema.shape.demandCount,
+  extensionCount: aggregationSchema.shape.extensionCount,
+  setting: aggregationSchema.shape.setting,
   version: z.number().int().positive().lt(Number.MAX_SAFE_INTEGER),
 });
 const baselineSchema = target.extend({
@@ -108,7 +114,7 @@ export async function cancelAggregation(
 
   // Procurement fences this key against {id, ...body} even if a browser omits
   // the retry digest. A fresh read here could hide an already committed receipt.
-  const { id, version, submissionId, closedAt, productId } = stamp;
+  const { id, version, submissionId, setting } = stamp;
   const body = { expectedVersion: version, reason: reason.data };
   const digest = requestDigest(session, PURPOSE, { organizationId, submissionId, id, ...body });
   if (previousDigest !== undefined && previousDigest !== digest) return reload;
@@ -120,11 +126,23 @@ export async function cancelAggregation(
     schema: aggregationSchema.safeExtend({
       id: z.literal(id),
       organizationId: z.literal(organizationId),
-      productId: z.literal(productId),
+      productId: z.literal(stamp.productId),
+      // Cancellation preserves the READY window, including its original settings.
+      openedAt: z.literal(stamp.openedAt),
+      closesAt: z.literal(stamp.closesAt),
+      closedAt: z.literal(stamp.closedAt),
+      totalQuantity: z.literal(stamp.totalQuantity),
+      demandCount: z.literal(stamp.demandCount),
+      extensionCount: z.literal(stamp.extensionCount),
+      setting: z.object({
+        windowHours: z.literal(setting.windowHours),
+        minQuantity: z.literal(setting.minQuantity),
+        shortfallPolicy: z.literal(setting.shortfallPolicy),
+        settingVersion: z.literal(setting.settingVersion),
+      }),
       version: z.literal(version + 1),
       status: z.literal('CANCELLED'),
       cancelReason: z.literal(body.reason),
-      closedAt: z.literal(closedAt),
       cancelledAt: utcInstant,
       rfqId: z.null(),
     }),

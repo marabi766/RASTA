@@ -6,7 +6,7 @@ import { submitAggregationSetting } from '../aggregation-settings/setting-action
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { mintAggregationCancel } from '@/server/aggregation-cancel';
 import { mintRfqIssue } from '@/server/rfq-issue';
-import type { AggregationRecord } from '@/server/demands';
+import { aggregationSchema, type AggregationRecord } from '@/server/demands';
 import { submitAggregationCancel } from './aggregations/[id]/cancel-actions';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type * as transport from '@/server/credential-fetch';
@@ -938,8 +938,8 @@ describe('READY aggregation cancellation', () => {
     process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'PROCUREMENT_USER';
   });
 
-  function form(now?: number): FormData {
-    const fields = mintAggregationCancel(buyer, ready, now);
+  function form(row = ready, now?: number): FormData {
+    const fields = mintAggregationCancel(buyer, row, now);
     if (!fields) throw new Error('Missing cancellation baseline');
     const data = new FormData();
     data.set(BASELINE_FIELD, fields.baseline);
@@ -1053,7 +1053,7 @@ describe('READY aggregation cancellation', () => {
   });
 
   it('refuses expired or altered baselines, invalid CSRF and ambiguous or unsafe inputs', async () => {
-    expect(await submitAggregationCancel(null, form(0))).toMatchObject({ kind: 'RELOAD' });
+    expect(await submitAggregationCancel(null, form(ready, 0))).toMatchObject({ kind: 'RELOAD' });
     for (const key of [CSRF_FIELD, BASELINE_FIELD, 'reason']) {
       const post = form();
       post.append(key, 'extra');
@@ -1104,6 +1104,54 @@ describe('READY aggregation cancellation', () => {
   ])('does not confirm inconsistent receipt %#', async (response) => {
     answer(response);
     expect(await submitAggregationCancel(null, form())).toMatchObject({ kind: 'UNCONFIRMED' });
+  });
+
+  const original = { ...snapshot(48, 7), totalQuantity: 10 };
+  const cancelled = {
+    ...original,
+    status: 'CANCELLED',
+    version: original.version + 1,
+    cancelledAt: receipt.cancelledAt,
+    cancelReason: reason,
+  };
+  it.each([
+    { totalQuantity: 999, demandCount: 100 },
+    { totalQuantity: 11 },
+    { demandCount: 3 },
+    { setting: { ...original.setting, minQuantity: 6 } },
+    { setting: { ...original.setting, shortfallPolicy: 'CLOSE' } },
+    { setting: { ...original.setting, settingVersion: 8 } },
+    { setting: { ...original.setting, settingVersion: null } },
+    { extensionCount: 1, setting: { ...original.setting, windowHours: 24 } },
+    { openedAt: '2026-12-13T08:00:00.000Z', closesAt: '2026-12-15T08:00:00.000Z' },
+    { closedAt: '2026-12-16T08:01:00.000Z' },
+  ])('keeps the original key on fresh and replayed window substitution %#', async (patch) => {
+    const substituted = aggregationSchema.parse({ ...cancelled, ...patch });
+    const post = form(original);
+    answer(substituted);
+    const first = await submitAggregationCancel(null, post);
+    if (first.kind !== 'UNCONFIRMED') throw new Error(`Unexpected result: ${first.kind}`);
+    expect(first.digest).toBeTruthy();
+    expect(JSON.stringify(first)).not.toContain(reason);
+    answer(substituted);
+    const retry = await submitAggregationCancel(first, post);
+    expect(retry).toEqual(first);
+    answer(cancelled);
+    expect(await submitAggregationCancel(first, post)).toEqual({ kind: 'CONFIRMED' });
+    expect(gateway).toHaveBeenCalledTimes(3);
+    const keys = gateway.mock.calls.map(([, init]) =>
+      new Headers(init.headers).get('idempotency-key'),
+    );
+    expect(keys[0]).toBeTruthy();
+    expect(new Set(keys).size).toBe(1);
+  });
+
+  it('confirms a matching fresh cancellation with default settings', async () => {
+    const defaults = snapshot(48, null);
+    answer({ ...cancelled, totalQuantity: defaults.totalQuantity, setting: defaults.setting });
+    expect(await submitAggregationCancel(null, form(defaults))).toEqual({
+      kind: 'CONFIRMED',
+    });
   });
 
   it('rejects malformed retry metadata without echoing private text or sending a write', async () => {
