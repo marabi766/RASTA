@@ -1,4 +1,5 @@
 import {
+  Inject,
   Injectable,
   Module,
   type CanActivate,
@@ -31,6 +32,7 @@ import {
 import {
   claimedItemBudgetMs,
   loadProvinceProfile,
+  type ProvinceProfile,
   PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS,
   outboxShutdownBudgetMs,
 } from '@rasta/config';
@@ -84,12 +86,25 @@ import {
   windowSweepOldestDueAgeSeconds,
 } from './observability/metrics';
 
-/** One deployment selection for both HTTP and timers. Auth and object checks still apply. */
+const UPKEEP_INTERVAL_MS = 30_000;
+
+type RuntimeEnv = ProcurementEnv & { readonly profile: ProvinceProfile };
+
+/** Project the validated startup environment once, before HTTP or workers can run. */
+@Injectable()
+class ProcurementSelection {
+  readonly procurement: boolean;
+  readonly rfq: boolean;
+
+  constructor(@Inject(ENV) { profile }: RuntimeEnv) {
+    this.procurement = profile.modules.includes('procurement');
+    this.rfq = profile.modules.includes('rfq');
+  }
+}
+
 @Injectable()
 class ProvinceGuard implements CanActivate {
-  private readonly modules = loadProvinceProfile().modules;
-  readonly procurement = this.modules.includes('procurement');
-  readonly rfq = this.modules.includes('rfq');
+  constructor(private readonly selection: ProcurementSelection) {}
 
   canActivate(context: ExecutionContext): boolean {
     // Issuance shares the aggregations prefix. Use the matched controller, never a URL prefix.
@@ -100,12 +115,12 @@ class ProvinceGuard implements CanActivate {
       case DemandController:
       case AggregationController:
       case AggregationSettingController:
-        if (this.procurement) return true;
+        if (this.selection.procurement) return true;
         break;
       case AggregationRfqController:
       case RfqController:
       case QuotationController:
-        if (this.rfq) return true;
+        if (this.selection.rfq) return true;
         break;
     }
     throw RastaError.forbidden('Module disabled for this deployment');
@@ -146,7 +161,14 @@ class ProvinceGuard implements CanActivate {
     // Over 1000 query segments is a 400, never a silent truncation (FU-072).
     StrictQueryParserInstaller,
 
-    { provide: ENV, useFactory: () => loadProcurementEnv() },
+    {
+      provide: ENV,
+      useFactory: (): RuntimeEnv => {
+        const profile = loadProvinceProfile();
+        return { ...loadProcurementEnv(), profile };
+      },
+    },
+    ProcurementSelection,
 
     {
       provide: LOGGER,
@@ -360,8 +382,7 @@ class ProvinceGuard implements CanActivate {
     // opts out with @Public (AGENTS.md A-12, S-02).
     { provide: APP_GUARD, useClass: AuthGuard },
     { provide: APP_GUARD, useClass: RolesGuard },
-    ProvinceGuard,
-    { provide: APP_GUARD, useExisting: ProvinceGuard },
+    { provide: APP_GUARD, useClass: ProvinceGuard },
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
   ],
 })
@@ -379,7 +400,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     private readonly sweeps: WindowSweepRepository,
     private readonly rfqSweeper: RfqCloseSweeper,
     private readonly rfqs: RfqRepository,
-    private readonly province: ProvinceGuard,
+    private readonly selection: ProcurementSelection,
   ) {}
 
   configure(consumer: MiddlewareConsumer): void {
@@ -394,8 +415,9 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     // service's database guards.
     await this.prisma.assertRuntimeRole();
 
-    if (this.province.procurement) this.sweeper.start();
-    if (this.province.rfq) this.rfqSweeper.start();
+    if (this.selection.procurement) this.sweeper.start();
+    if (this.selection.rfq) this.rfqSweeper.start();
+    // Module changes must never strand events committed under an earlier profile.
     this.relay.start();
     this.purge.start();
 
@@ -407,7 +429,11 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
           { service: SERVICE_NAME },
           await this.store.oldestPendingAgeSeconds(),
         );
-        if (this.province.procurement) {
+      } catch {
+        // A failed sample must not suppress the other backlogs or idempotency upkeep.
+      }
+      try {
+        if (this.selection.procurement) {
           const backlog = await this.sweeps.backlog();
           windowSweepDue.set({ service: SERVICE_NAME }, backlog.due);
           windowSweepOldestDueAgeSeconds.set(
@@ -418,7 +444,11 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
           windowSweepMaxAttempts.set({ service: SERVICE_NAME }, backlog.maxAttempts);
           windowMaxExtensionCount.set({ service: SERVICE_NAME }, backlog.maxExtensionCount);
         }
-        if (this.province.rfq) {
+      } catch {
+        // Retry the window gauges on the next tick, independently of RFQ closing.
+      }
+      try {
+        if (this.selection.rfq) {
           const rfqBacklog = await this.rfqs.closeBacklog();
           rfqCloseDue.set({ service: SERVICE_NAME }, rfqBacklog.due);
           rfqCloseOldestDueAgeSeconds.set(
@@ -427,8 +457,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
           );
         }
       } catch {
-        // Upkeep must never take the service down. The relay's own logging covers a
-        // persistent database problem.
+        // Retry the RFQ gauges on the next tick.
       }
       try {
         // Expired Idempotency-Key records, removed by age alone: unscoped by necessity, safe
@@ -440,7 +469,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     };
 
     void sample();
-    this.gaugeTimer = setInterval(() => void sample(), 30_000);
+    this.gaugeTimer = setInterval(() => void sample(), UPKEEP_INTERVAL_MS);
     this.gaugeTimer.unref?.();
   }
 

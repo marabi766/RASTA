@@ -6,26 +6,27 @@ import type { ProvinceModule } from '@rasta/config';
 import { AUTH_OPTIONS, OutboxPurgeScheduler, OutboxRelay } from '@rasta/nest-common';
 import request from 'supertest';
 import { AppModule } from './app.module';
-import { loadProcurementEnv } from './config/env';
+import { SERVICE_NAME, type ProcurementEnv } from './config/env';
 import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
 import { WindowSweepRepository } from './demand/window-sweep.repository';
 import { EventPublisher } from './events/publisher';
+import { rfqCloseDue, windowSweepDue } from './observability/metrics';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { PrismaService } from './prisma/prisma.service';
+import { RfqCloseSweeper } from './rfq/rfq-close.sweeper';
 import { RfqRepository } from './rfq/rfq.repository';
 import { DatabaseClock } from './shared/clock';
 import { IdempotencyStore } from './shared/idempotency';
 import { ENV, LOGGER } from './tokens';
 
 const now = new Date('2026-12-01T00:00:00Z');
+const upkeepIntervalMs = 30_000;
+const mixed = ['inventory', 'procurement', 'rfq'] as const;
 
 async function boot(...modules: ProvinceModule[]) {
   jest.replaceProperty(process, 'env', {
-    ...process.env,
     RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'آزمایش', modules }),
-  });
-  const env = loadProcurementEnv({
     NODE_ENV: 'test',
     KAFKA_BROKERS: 'localhost:9092',
     KAFKA_ALLOW_PLAINTEXT: 'true',
@@ -71,9 +72,9 @@ async function boot(...modules: ProvinceModule[]) {
     maxExtensionCount: 0,
   }));
   const relay = { start: jest.fn(), stop: jest.fn() };
+  const pendingCount = jest.fn(async () => 0);
+  const purgeExpired = jest.fn();
   const mod = await Test.createTestingModule({ imports: [AppModule] })
-    .overrideProvider(ENV)
-    .useValue(env)
     .overrideProvider(LOGGER)
     .useValue({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() })
     .overrideProvider(PrismaService)
@@ -90,12 +91,12 @@ async function boot(...modules: ProvinceModule[]) {
     .useValue({ start: jest.fn(), stop: jest.fn() })
     .overrideProvider(PrismaOutboxStore)
     .useValue({
-      pendingCount: () => 0,
+      pendingCount,
       activeLeaseCount: () => 0,
       oldestPendingAgeSeconds: () => 0,
     })
     .overrideProvider(IdempotencyStore)
-    .useValue({ purgeExpired: jest.fn() })
+    .useValue({ purgeExpired })
     .overrideProvider(AggregationWindowSweeper)
     .useValue(windows)
     .overrideProvider(WindowSweepRepository)
@@ -123,9 +124,22 @@ async function boot(...modules: ProvinceModule[]) {
     })
     .compile();
   const app = mod.createNestApplication();
+  const rfqStart = jest.spyOn(mod.get(RfqCloseSweeper), 'start');
+  const env = mod.get<ProcurementEnv>(ENV);
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
   await app.init();
-  return { app, env, repository, enqueue, windows, backlog, relay };
+  return {
+    app,
+    env,
+    repository,
+    enqueue,
+    windows,
+    backlog,
+    relay,
+    rfqStart,
+    pendingCount,
+    purgeExpired,
+  };
 }
 
 let running: INestApplication | undefined;
@@ -142,14 +156,20 @@ it('rejects an incomplete RFQ profile during startup', async () => {
 
 it.each([
   { modules: ['parts'], demands: false, rfqs: false },
+  { modules: ['inventory'], demands: false, rfqs: false },
+  { modules: ['procurement'], demands: true, rfqs: false },
+  { modules: mixed, demands: true, rfqs: true },
   { modules: ['parts', 'procurement'], demands: true, rfqs: false },
   { modules: ['parts', 'procurement', 'rfq'], demands: true, rfqs: true },
 ] as const)('starts only selected workers with $modules', async ({ modules, demands, rfqs }) => {
   jest.useFakeTimers({ now });
-  const { app, env, repository, enqueue, windows, backlog, relay } = await boot(...modules);
+  const { app, env, repository, enqueue, windows, backlog, relay, rfqStart, pendingCount } =
+    await boot(...modules);
   running = app;
   await jest.advanceTimersByTimeAsync(env.PROCUREMENT_RFQ_CLOSE_SWEEP_INTERVAL_MS);
   expect(relay.start).toHaveBeenCalledTimes(1);
+  expect(pendingCount).toHaveBeenCalledTimes(1);
+  expect(rfqStart).toHaveBeenCalledTimes(Number(rfqs));
   expect(windows.start).toHaveBeenCalledTimes(Number(demands));
   expect(backlog).toHaveBeenCalledTimes(Number(demands));
   expect(repository.closeBacklog).toHaveBeenCalledTimes(Number(rfqs));
@@ -177,8 +197,50 @@ it.each([
   expect(repository.release).toHaveBeenCalledWith({}, expect.objectContaining({ id: 'R1' }), 'F1');
 });
 
+it('recovers overdue RFQs on reactivation and samples each backlog independently', async () => {
+  jest.useFakeTimers({ now });
+  const disabled = await boot('inventory');
+  running = disabled.app;
+  await jest.advanceTimersByTimeAsync(upkeepIntervalMs);
+  expect(disabled.repository.claimDue).not.toHaveBeenCalled();
+  expect(disabled.repository.closeBacklog).not.toHaveBeenCalled();
+  expect(disabled.backlog).not.toHaveBeenCalled();
+  expect(disabled.pendingCount).toHaveBeenCalledTimes(2);
+  await disabled.app.close();
+  running = undefined;
+
+  const active = await boot(...mixed);
+  running = active.app;
+  const windowsDue = jest.spyOn(windowSweepDue, 'set');
+  const rfqsDue = jest.spyOn(rfqCloseDue, 'set');
+  const { repository, backlog, pendingCount } = active;
+  // Deployment changes only apply on restart. A failed read must not disable later ticks.
+  process.env.RASTA_PROVINCE_PROFILE = '{}';
+  pendingCount.mockRejectedValueOnce(new Error('outbox unavailable'));
+  backlog.mockRejectedValueOnce(new Error('windows unavailable'));
+  repository.closeBacklog.mockResolvedValueOnce({ due: 3, oldestDueAgeSeconds: 10 });
+  await jest.advanceTimersByTimeAsync(upkeepIntervalMs);
+  expect(active.enqueue).toHaveBeenCalledTimes(1);
+  expect(rfqsDue).toHaveBeenLastCalledWith({ service: SERVICE_NAME }, 3);
+
+  repository.closeBacklog.mockRejectedValueOnce(new Error('RFQs unavailable'));
+  await jest.advanceTimersByTimeAsync(upkeepIntervalMs);
+  expect(windowsDue).toHaveBeenLastCalledWith({ service: SERVICE_NAME }, 0);
+  await jest.advanceTimersByTimeAsync(upkeepIntervalMs);
+  expect(rfqsDue).toHaveBeenLastCalledWith({ service: SERVICE_NAME }, 0);
+  expect(active.purgeExpired).toHaveBeenCalledTimes(4);
+  expect(active.rfqStart).toHaveBeenCalledTimes(1);
+  expect(active.windows.start).toHaveBeenCalledTimes(1);
+  expect(active.relay.start).toHaveBeenCalledTimes(1);
+  expect(active.enqueue).toHaveBeenCalledTimes(1);
+  expect(disabled.pendingCount).toHaveBeenCalledTimes(2);
+});
+
 it.each([
   { modules: ['parts'], demandStatus: 403, rfqStatus: 403 },
+  { modules: ['inventory'], demandStatus: 403, rfqStatus: 403 },
+  { modules: ['procurement'], demandStatus: 400, rfqStatus: 403 },
+  { modules: mixed, demandStatus: 400, rfqStatus: 400 },
   { modules: ['parts', 'procurement'], demandStatus: 400, rfqStatus: 403 },
   { modules: ['parts', 'procurement', 'rfq'], demandStatus: 400, rfqStatus: 400 },
 ] as const)(
