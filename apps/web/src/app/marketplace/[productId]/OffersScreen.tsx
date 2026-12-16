@@ -4,6 +4,7 @@ import {
   Button,
   EmptyState,
   ErrorState,
+  IsolatedText,
   NoAccessState,
   PageHeader,
   Section,
@@ -170,7 +171,9 @@ function OfferRows({
             return (
               <tr key={offer.id} className="border-b border-border">
                 <td className="p-3">
-                  <div>{standing.name ?? OFFER_SUPPLIER_NAME_UNKNOWN}</div>
+                  <IsolatedText className="wrap-anywhere">
+                    {standing.name ?? OFFER_SUPPLIER_NAME_UNKNOWN}
+                  </IsolatedText>
                   <div className="text-xs text-content-muted">
                     <OrganizationReference id={offer.supplierOrganizationId} />
                   </div>
@@ -291,11 +294,16 @@ export function OffersScreen({
   return (
     <>
       <PageHeader
-        title={title}
+        className="wrap-anywhere"
+        title={<IsolatedText>{title}</IsolatedText>}
         description={
-          product.kind === 'OK'
-            ? `${productKindLabel(product.data.kind)} — ${product.data.category} — واحد: ${product.data.unit}`
-            : undefined
+          product.kind === 'OK' ? (
+            <>
+              {productKindLabel(product.data.kind)} —{' '}
+              <IsolatedText>{product.data.category}</IsolatedText> — واحد:{' '}
+              <IsolatedText>{product.data.unit}</IsolatedText>
+            </>
+          ) : undefined
         }
       />
 

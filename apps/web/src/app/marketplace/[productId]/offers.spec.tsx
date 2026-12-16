@@ -56,6 +56,17 @@ function render_(
 }
 
 describe('the product header', () => {
+  it('keeps the product code and unit readable next to Persian text', () => {
+    const { getByRole, getByText } = render_({
+      kind: 'OK',
+      data: { ...PRODUCT, name: 'قطعه \u202eAB-12', unit: '\u202eBOX-10' },
+    });
+    expect(getByRole('heading', { level: 1 })).toHaveTextContent('قطعه AB-12');
+    for (const text of ['قطعه AB-12', 'PARTS', 'BOX-10']) {
+      expect(getByText(text, { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+    }
+  });
+
   it('shows the product’s own name and unit', () => {
     const { getByText } = render_();
     expect(getByText('شیلنگ هیدرولیک صنعتی')).toBeInTheDocument();

@@ -4,10 +4,10 @@ import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import Link from 'next/link';
 import { useCallback, useState } from 'react';
 
-import { Alert, Button, EmptyState, Field, controlClassName } from '@/ui';
+import { Alert, Button, EmptyState, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { formatMoney, toPersianDigits } from '@/lib/format';
+import { formatMoney, toPersianDigits, withoutBidiControls } from '@/lib/format';
 import {
   canonicalQuantity,
   EMPTY_PLACE_ORDER_FORM,
@@ -275,12 +275,16 @@ function OrderForm({
   );
 }
 
+function maximumQuantity(offer: Offer): number {
+  return Math.min(offer.availableQuantity, PLACE_ORDER_LIMITS.quantity.max);
+}
+
 function hasPermittedQuantity(offer: Offer): boolean {
   return (
     Number.isSafeInteger(offer.minimumQuantity) &&
     Number.isSafeInteger(offer.availableQuantity) &&
     offer.minimumQuantity >= 1 &&
-    offer.minimumQuantity <= Math.min(offer.availableQuantity, PLACE_ORDER_LIMITS.quantity.max)
+    offer.minimumQuantity <= maximumQuantity(offer)
   );
 }
 
@@ -324,15 +328,24 @@ function OrderEntry({
   // gives us no verified replacement limits (and can also mean a used key).
   const needsRefresh = mismatched || (state.kind === 'INVALID' && state.message !== null);
   const stamp = offer ? ownText(offerStamps, offer.id) : undefined;
-  const ready =
-    !needsRefresh &&
+  const inRange =
     !unavailable &&
-    priceValid &&
-    !!stamp &&
-    stamp.length <= PLACE_ORDER_LIMITS.offerStamp.max &&
     count !== null &&
     Number(count) >= offer.minimumQuantity &&
-    Number(count) <= offer.availableQuantity;
+    Number(count) <= maximumQuantity(offer);
+  const rangeHint =
+    !needsRefresh && !unavailable
+      ? `عدد صحیح از ${toPersianDigits(String(offer.minimumQuantity))} تا ${toPersianDigits(String(maximumQuantity(offer)))} وارد کنید.`
+      : undefined;
+  const quantityError =
+    offerId === values.offerId && quantity === values.quantity ? errors.quantity : undefined;
+  const rangeError = !quantityError && quantity !== '' && !inRange ? rangeHint : undefined;
+  const ready =
+    !needsRefresh &&
+    inRange &&
+    priceValid &&
+    !!stamp &&
+    stamp.length <= PLACE_ORDER_LIMITS.offerStamp.max;
   const total = ready ? BigInt(offer.unitPriceMinor) * BigInt(count) : null;
   const valid = total !== null && total > 0n && total <= MAX_AMOUNT_MINOR;
 
@@ -360,7 +373,7 @@ function OrderEntry({
         }
       }}
       aria-labelledby="place-order-heading"
-      className="flex flex-col gap-4"
+      className="flex min-w-0 flex-col gap-4"
     >
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
@@ -401,7 +414,12 @@ function OrderEntry({
         </div>
       ) : null}
 
-      <Field label="پیشنهاد" required error={errors.offerId}>
+      <Field
+        label="پیشنهاد"
+        required
+        error={offerId === values.offerId ? errors.offerId : undefined}
+        className="min-w-0"
+      >
         {(control) => (
           <select
             key={values.offerId}
@@ -410,7 +428,7 @@ function OrderEntry({
             disabled={pending || needsRefresh}
             defaultValue={values.offerId}
             onChange={(event) => setOfferId(event.target.value)}
-            className={controlClassName}
+            className={`min-w-0 ${controlClassName}`}
           >
             <option value="" disabled>
               انتخاب کنید
@@ -427,9 +445,13 @@ function OrderEntry({
               const minimum = toPersianDigits(String(item.minimumQuantity));
               const available = toPersianDigits(String(item.availableQuantity));
               const details = reason ?? `${price} — کمینه ${minimum} — موجودی ${available}`;
+              const name = ownText(supplierNames ?? {}, item.supplierOrganizationId);
+              const supplier = name
+                ? `${name} — ${item.supplierOrganizationId}`
+                : item.supplierOrganizationId;
               return (
                 <option key={item.id} value={item.id} disabled={reason !== null}>
-                  {`${item.supplierOrganizationId} — ${details}`}
+                  {`${withoutBidiControls(supplier)} — ${details}`}
                 </option>
               );
             })}
@@ -437,7 +459,12 @@ function OrderEntry({
         )}
       </Field>
 
-      <Field label="تعداد" required error={errors.quantity}>
+      <Field
+        label="تعداد"
+        required
+        hint={rangeError ? undefined : rangeHint}
+        error={quantityError ?? rangeError}
+      >
         {(control) => (
           <input
             {...control}
@@ -455,23 +482,27 @@ function OrderEntry({
       <section
         aria-labelledby="order-summary-heading"
         aria-live="polite"
-        className="rounded-md border border-border p-4 text-sm"
+        className="min-w-0 wrap-anywhere rounded-md border border-border p-4 text-sm"
       >
         <h4 id="order-summary-heading" className="font-medium">
           خلاصهٔ سفارش
         </h4>
         {product ? (
           <p>
-            کالا: {product.name} — کد کالا: {product.sku} — واحد: {product.unit}
+            کالا: <IsolatedText>{product.name}</IsolatedText> — کد کالا:{' '}
+            <Identifier>{product.sku}</Identifier> — واحد:{' '}
+            <IsolatedText>{product.unit}</IsolatedText>
           </p>
         ) : null}
         {offer && !needsRefresh && !unavailable ? (
           <>
             <p>
               تأمین‌کننده:{' '}
-              {ownText(supplierNames ?? {}, offer.supplierOrganizationId) ??
-                'نام تأمین‌کننده در دسترس نیست'}{' '}
-              — شناسه: {offer.supplierOrganizationId}
+              <IsolatedText>
+                {ownText(supplierNames ?? {}, offer.supplierOrganizationId) ??
+                  'نام تأمین‌کننده در دسترس نیست'}
+              </IsolatedText>{' '}
+              — شناسه: <Identifier>{offer.supplierOrganizationId}</Identifier>
             </p>
             <p>
               قیمت واحد پیشنهاد:{' '}
@@ -488,7 +519,8 @@ function OrderEntry({
         ) : valid ? (
           <>
             <p>
-              تعداد: {toPersianDigits(count ?? '')} {product?.unit}
+              تعداد: {toPersianDigits(count ?? '')}{' '}
+              {product && <IsolatedText>{product.unit}</IsolatedText>}
             </p>
             <p>جمع برآوردی: {formatMoney(total)}</p>
             <p>موجودی و شرایط هنگام ثبت دوباره توسط سامانه بررسی می‌شود.</p>
@@ -505,7 +537,7 @@ function OrderEntry({
                 ? 'برای دیدن برآورد، پیشنهاد و تعداد را انتخاب کنید.'
                 : !priceValid || !stamp
                   ? 'قیمت یا اطلاعات پیشنهاد معتبر نیست؛ صفحه را تازه کنید.'
-                  : 'تعداد صحیح و در محدودهٔ کمینه و موجودی وارد کنید.'}
+                  : 'برای دیدن برآورد، تعداد مجاز را وارد کنید.'}
           </p>
         )}
       </section>

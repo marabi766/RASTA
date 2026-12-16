@@ -51,6 +51,7 @@ function renderForm(
   state: PlaceOrderFormState = { kind: 'IDLE' },
   isPending = false,
   firstOffer: Offer = OFFER,
+  supplierName = 'فروشنده یک',
 ) {
   currentState = state;
   pending = isPending;
@@ -66,7 +67,7 @@ function renderForm(
         },
       ]}
       product={{ name: 'فیلتر', sku: 'SKU-1', unit: 'عدد' }}
-      supplierNames={{ 'ORG-DEH-0002': 'فروشنده یک', 'ORG-DEH-0003': 'فروشنده دو' }}
+      supplierNames={{ 'ORG-DEH-0002': supplierName, 'ORG-DEH-0003': 'فروشنده دو' }}
       offerStamps={Object.fromEntries(
         [OFFER, { ...OFFER, id: 'OFR_2', supplierOrganizationId: 'ORG-DEH-0003' }].map((o) => [
           o.id,
@@ -93,7 +94,8 @@ describe('PlaceOrderForm', () => {
     fireEvent.change(select, { target: { value: 'OFR_1' } });
     fireEvent.change(quantity, { target: { value: '۳' } });
     expect(summary.getByText(/فروشنده یک/)).toBeInTheDocument();
-    expect(summary.getByText(/فیلتر.*SKU-1.*عدد/)).toBeInTheDocument();
+    expect(summary.getByText('SKU-1', { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+    expect(getByRole('region')).toHaveTextContent(/فیلتر.*SKU-1.*عدد/);
     expect(summary.getByText(`جمع برآوردی: ${formatMoney('900000')}`)).toBeInTheDocument();
     expect(getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
     fireEvent.change(select, { target: { value: 'OFR_2' } });
@@ -102,6 +104,31 @@ describe('PlaceOrderForm', () => {
       summary.getByText(`جمع برآوردی: ${formatMoney('27021597764222979')}`),
     ).toBeInTheDocument();
     expect(container.querySelector('[name*="price" i]')).toBeNull();
+  });
+
+  it('starts native keyboard choices with the shown supplier and isolates mixed-script labels', () => {
+    const { getByRole } = renderForm(undefined, false, OFFER, 'قطعات \u202eAB-12');
+    const option = getByRole('option', { name: /^قطعات AB-12 .*ORG-DEH-0002/ });
+    expect(option).toHaveValue(OFFER.id);
+    fireEvent.change(getByRole('combobox'), { target: { value: OFFER.id } });
+    const summary = within(getByRole('region', { name: 'خلاصهٔ سفارش' }));
+    for (const label of ['قطعات AB-12', 'ORG-DEH-0002', 'فیلتر', 'عدد']) {
+      expect(summary.getByText(label, { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+    }
+  });
+
+  it('describes the order cap even when reported stock is higher and accepts corrected digits', () => {
+    const { getByRole } = renderForm(undefined, false, { ...OFFER, availableQuantity: 2_000_000 });
+    fireEvent.change(getByRole('combobox'), { target: { value: OFFER.id } });
+    const quantity = getByRole('textbox');
+    fireEvent.change(quantity, { target: { value: '۱۰۰۰۰۰۱' } });
+    expect(quantity).toHaveAttribute('aria-invalid', 'true');
+    expect(quantity).toHaveAccessibleDescription(/۲ تا ۱۰۰۰۰۰۰/);
+    expect(getByRole('button')).toBeDisabled();
+    fireEvent.change(quantity, { target: { value: '٠٠٣' } });
+    expect(quantity).not.toHaveAttribute('aria-invalid');
+    expect(getByRole('button')).toBeEnabled();
+    expect(getByRole('region')).toHaveTextContent('تعداد: ۳ عدد');
   });
 
   it.each(['0', '1', '16', '1.5', '1000001', ''])(
@@ -228,7 +255,27 @@ describe('PlaceOrderForm', () => {
       message: null,
     });
     expect(getByText('تعداد باید دست‌کم ۱ باشد')).toBeInTheDocument();
-    expect(container.querySelector('[name="quantity"]')).toHaveAttribute('aria-invalid', 'true');
+    const quantity = within(container).getByRole('textbox');
+    expect(quantity).toHaveAttribute('aria-invalid', 'true');
+    fireEvent.change(quantity, { target: { value: '۲' } });
+    expect(quantity).not.toHaveAttribute('aria-invalid');
+    expect(container).not.toHaveTextContent('تعداد باید دست‌کم ۱ باشد');
+  });
+
+  it('clears the rejected choice and checks the replacement offer’s limits', () => {
+    const { getByRole } = renderForm({
+      kind: 'INVALID',
+      submissionId: SUBMISSION,
+      values: { offerId: 'OFR_1', quantity: '1', offerStamp: 'stamp-OFR_1' },
+      fieldErrors: { offerId: 'پیشنهاد را انتخاب کنید' },
+      message: null,
+    });
+    const select = getByRole('combobox');
+    expect(select).toHaveAccessibleDescription('پیشنهاد را انتخاب کنید');
+    fireEvent.change(select, { target: { value: 'OFR_2' } });
+    expect(select).not.toHaveAttribute('aria-invalid');
+    expect(getByRole('textbox')).toHaveAccessibleDescription(/۲ تا ۱۵/);
+    expect(getByRole('button')).toBeDisabled();
   });
 
   it('keeps the person’s choice after a refusal — the select-reset pattern', () => {
