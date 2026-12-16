@@ -14,9 +14,10 @@ function sweeper(
   due: { organizationId: string; stockItemId: string }[],
   expireBatch: jest.Mock,
   intervalMs = 10_000,
+  enabled = true,
 ) {
   const reservations = { dueItems: jest.fn(async () => due) } as unknown as ReservationRepository;
-  const expiry = { expireBatch } as unknown as ReservationExpiry;
+  const expiry = { enabled, expireBatch } as unknown as ReservationExpiry;
   return {
     sweeper: new ReservationSweeper(reservations, expiry, { intervalMs, batchSize: 5 }),
     reservations,
@@ -27,6 +28,15 @@ describe('ReservationSweeper', () => {
   afterEach(() => {
     jest.useRealTimers();
     jest.restoreAllMocks();
+  });
+
+  it('never schedules or scans when inventory is disabled', async () => {
+    jest.useFakeTimers();
+    const { sweeper: worker, reservations } = sweeper([], jest.fn(), 1000, false);
+    worker.start();
+    expect(jest.getTimerCount()).toBe(0);
+    await worker.runOnce();
+    expect(reservations.dueItems).not.toHaveBeenCalled();
   });
 
   it('counts what it expired, what another transaction held, and what failed — and carries on', async () => {
