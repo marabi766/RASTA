@@ -100,6 +100,7 @@ function copyDeployment(stage, target, app) {
     ? [
         '.next/BUILD_ID',
         '.next/required-server-files.json',
+        '.next/server/app-paths-manifest.json',
         '.next/server/server-reference-manifest.json',
         'node_modules/next/dist/bin/next',
       ]

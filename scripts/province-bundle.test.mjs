@@ -21,6 +21,8 @@ const marker = 'offline-private-canary';
 const assetServer = 'postgresql://rasta_asset:' + marker + '@db.invalid';
 const url = assetServer + '/rasta_asset';
 const config = resolve(import.meta.dirname, '../packages/config/dist/index.js');
+const appPathsManifest = 'web/.next/server/app-paths-manifest.json';
+const appPaths = JSON.stringify({ '/orders/page': 'app/orders/page.js' });
 
 /** @param {string} name */
 function workspaceVersion(name) {
@@ -124,6 +126,7 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild
         'upload-limit.cjs',
       ])
         put(join(dir, file));
+      put(join(build, appPathsManifest), appPaths);
       put(join(dir, '.next/cache/fixture'), marker);
       put(join(deps, 'next/dist/bin/next'), sentinel);
     } else {
@@ -174,6 +177,9 @@ for (const [modules, services] of [
     const { pack, stage, output, runtime } = fixture(t, modules);
     const result = pack(modules);
     assert.equal(result.status, 0, result.stderr);
+    const relocatedManifest = join(runtime, appPathsManifest);
+    assert.ok(lstatSync(relocatedManifest).isFile());
+    assert.equal(readFileSync(relocatedManifest, 'utf8'), appPaths);
     const next = join(runtime, 'web/node_modules/next/package.json');
     const web = resolve(import.meta.dirname, '../apps/web/package.json');
     assert.equal(
@@ -445,6 +451,21 @@ for (const [app, dependency] of [
       assert.equal(existsSync(output), false);
     });
   }
+}
+
+for (const problem of ['missing', 'directory']) {
+  test(`web rejects a ${problem} app paths manifest even with a matching pin`, (t) => {
+    const { pack, output } = fixture(t, ['procurement'], (build) => {
+      const path = join(build, appPathsManifest);
+      rmSync(path);
+      if (problem === 'directory') mkdirSync(path);
+    });
+    const result = pack();
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+    assert.equal(existsSync(output), false);
+  });
 }
 
 test('missing module, artifact or production dependency leaves no output', (t) => {
