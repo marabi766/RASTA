@@ -62,7 +62,10 @@ import {
 } from '../keycloak/platform-attributes';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { markRefusal } from '../security-events/refusal-sites';
+import { DIRECTORY_PAGE_SIZE, directoryParams, directoryPerson } from './dto';
 import type {
+  DirectoryQuery,
+  OrganizationDirectoryView,
   ApproveRegistrationDto,
   CreateMembershipDto,
   CreateUserDto,
@@ -266,6 +269,71 @@ export class IdentityService {
     if (!user) throw RastaError.notFound('User', id);
 
     return toUserView(user);
+  }
+
+  async organizationDirectory(
+    organizationId: string,
+    query: DirectoryQuery,
+  ): Promise<OrganizationDirectoryView> {
+    const actor = getContext();
+    if (
+      actor.authType !== 'USER' ||
+      !actor.userId ||
+      !actor.roles.includes('SYSTEM_ADMIN') ||
+      !this.provisioningScope.crossOrgRoles.includes('SYSTEM_ADMIN') ||
+      !directoryParams.safeParse({ id: organizationId }).success
+    ) {
+      throw RastaError.forbidden('Platform directory access required');
+    }
+
+    const db = this.repository.client;
+    const now = await this.repository.databaseNow(db);
+    const user = { select: { firstName: true, lastName: true } } as const;
+    const take = DIRECTORY_PAGE_SIZE + 1;
+    const [active, applicants] = await runUnscoped(
+      'SYSTEM_ADMIN reads one explicit organization independently of the active tenant',
+      () =>
+        Promise.all([
+          db.membership.findMany({
+            where: {
+              organizationId,
+              ...liveMembershipWhere(now),
+              ...(query.membersAfter ? { id: { gt: query.membersAfter } } : {}),
+              user: { is: { deletedAt: null, status: 'ACTIVE' } },
+            },
+            select: { id: true, roles: true, user },
+            orderBy: { id: 'asc' },
+            take,
+          }),
+          db.registrationRequest.findMany({
+            where: {
+              requestedOrganizationId: organizationId,
+              status: 'PENDING',
+              ...(query.pendingAfter ? { id: { gt: query.pendingAfter } } : {}),
+              user: { is: { deletedAt: null, status: 'PENDING' } },
+            },
+            select: { id: true, requestedRoles: true, user },
+            orderBy: { id: 'asc' },
+            take,
+          }),
+        ]),
+    );
+
+    const person = (account: { firstName: string; lastName: string }, roles: string[]) => {
+      const row = directoryPerson.safeParse({ ...account, roles });
+      if (!row.success)
+        throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Invalid directory record');
+      return row.data;
+    };
+    const members = active.slice(0, DIRECTORY_PAGE_SIZE);
+    const pending = applicants.slice(0, DIRECTORY_PAGE_SIZE);
+    return {
+      organizationId,
+      members: members.map((row) => person(row.user, row.roles)),
+      pending: pending.map((row) => person(row.user, row.requestedRoles)),
+      membersAfter: active.length > members.length ? (members.at(-1)?.id ?? null) : null,
+      pendingAfter: applicants.length > pending.length ? (pending.at(-1)?.id ?? null) : null,
+    };
   }
 
   async listUsers(query: ListUsersQuery) {
