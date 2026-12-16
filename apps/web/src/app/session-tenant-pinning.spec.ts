@@ -91,6 +91,7 @@ const SECRET = 'a-secret-that-is-long-enough-to-be-a-key';
 const A = 'ORG-DEH-0001';
 const B = 'ORG-DEH-0002';
 const ADMIN = 'ORGANIZATION_ADMIN';
+const MOCK_PROVIDER = { provider: 'mock', simulated: true } as const;
 const now = () => Math.floor(Date.now() / 1000);
 
 /** A token active in `active`, granting `grants` (organization → roles). */
@@ -190,7 +191,7 @@ beforeEach(() => {
       return json(200, { items: [], nextCursor: null, hasMore: false });
     }
     if (method === 'GET' && url.pathname === '/v1/wallets/provider') {
-      return json(200, { provider: 'MOCK', simulated: true });
+      return json(200, MOCK_PROVIDER);
     }
     const topUp = /^\/v1\/wallets\/([^/]+)\/top-up$/.exec(url.pathname);
     if (method === 'POST' && topUp) {
@@ -201,13 +202,13 @@ beforeEach(() => {
       keys.add(headers.get('idempotency-key') ?? '');
       credits.set(topUp[1]!, keys);
       return json(201, {
-        paymentIntentId: 'PIN_1',
-        transactionId: 'TXN_1',
+        paymentIntentId: 'PAY_00000000000000000000000001',
+        transactionId: 'TXN_00000000000000000000000002',
+        journalId: 'JRN_00000000000000000000000003',
         status: 'CAPTURED',
         amountMinor: '50000',
         currency: 'IRR',
-        provider: 'MOCK',
-        simulated: true,
+        ...MOCK_PROVIDER,
         failureReason: null,
       });
     }
