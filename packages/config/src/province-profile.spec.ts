@@ -38,12 +38,24 @@ describe('parseProvinceProfile', () => {
       parts: [],
       procurement: [],
       rfq: ['procurement'],
+      inventory: [],
+      'return-shipments': ['parts', 'inventory'],
+      rewards: [],
+      insurance: [],
     });
     expect(Object.isFrozen(PROVINCE_MODULE_REGISTRY)).toBe(true);
     expect(Object.isFrozen(PROVINCE_MODULE_REGISTRY.rfq)).toBe(true);
+    expect(Object.isFrozen(PROVINCE_MODULE_REGISTRY['return-shipments'])).toBe(true);
     const input = { provinceId, modules: ['rfq', 'procurement'] };
     expect(parseProvinceProfile(input)).toStrictEqual(input);
   });
+
+  it.each([['inventory'], ['insurance'], ['rewards'], ['return-shipments', 'inventory', 'parts']])(
+    'accepts explicit selection of %s without enabling other modules',
+    (...modules) => {
+      expect(parseProvinceProfile({ provinceId, modules }).modules).toEqual(modules);
+    },
+  );
 
   it('refuses an incomplete selection without modifying it or borrowing a previous selection', () => {
     parseProvinceProfile({ provinceId, modules: ['procurement', 'rfq'] });
@@ -84,6 +96,8 @@ describe('parseProvinceProfile', () => {
     { modules: ['parts '] },
     { modules: ['parts', 'procurement', 'parts'] },
     { modules: ['rfq'] },
+    { modules: ['parts', 'return-shipments'] },
+    { modules: ['inventory', 'return-shipments'] },
   ])('rejects invalid selections as a whole (%#)', ({ modules }) => {
     expect(() => parseProvinceProfile({ provinceId, modules })).toThrow(EnvValidationError);
   });
@@ -129,6 +143,15 @@ describe('deployment selection', () => {
     ['/v1//aggregations/a/%72FQ/', 'rfq'],
     ['/v1/rfqs/a/quotations/mine', 'rfq'],
     ['/v1/purchase-orders', 'rfq'],
+    ['/v1/warehouses/W1', 'inventory'],
+    ['/v1/stock/reservations', 'inventory'],
+    ['/v1/shipments/S1/tracking', 'inventory'],
+    ['/v1/return-shipments', 'return-shipments'],
+    ['/v1/rewards', 'rewards'],
+    ['/v1/insurance-policies/P1', 'insurance'],
+    ['/v1/assets/A1//%69nsurance-Policies/', 'insurance'],
+    ['/v1/assets/A1/inspections', undefined],
+    ['/v1/assets/insurance-policies', undefined],
     ['/v1/repair-orders', undefined],
     ['/v1/suppliers', undefined],
   ])('classifies %s', (path, expected) => {

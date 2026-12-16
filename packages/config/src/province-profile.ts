@@ -3,7 +3,15 @@ import { z } from 'zod';
 import { EnvValidationError } from './env';
 import { envIssues } from './env-issues';
 
-const moduleSchema = z.enum(['parts', 'procurement', 'rfq']);
+const moduleSchema = z.enum([
+  'parts',
+  'procurement',
+  'rfq',
+  'inventory',
+  'return-shipments',
+  'rewards',
+  'insurance',
+]);
 export type ProvinceModule = z.infer<typeof moduleSchema>;
 
 /**
@@ -16,6 +24,11 @@ export const PROVINCE_MODULE_REGISTRY: Readonly<Record<ProvinceModule, readonly 
     parts: Object.freeze([]),
     procurement: Object.freeze([]),
     rfq: Object.freeze(['procurement'] as const),
+    inventory: Object.freeze([]),
+    // Inventory transports an existing parts return (ADR-048).
+    'return-shipments': Object.freeze(['parts', 'inventory'] as const),
+    rewards: Object.freeze([]),
+    insurance: Object.freeze([]),
   });
 
 const profileSchema = z.strictObject({
@@ -105,6 +118,18 @@ export function provinceApiModule(pathname: string): ProvinceModule | undefined 
     case 'rfqs':
     case 'purchase-orders':
       return 'rfq';
+    case 'warehouses':
+    case 'stock':
+    case 'shipments':
+      return 'inventory';
+    case 'return-shipments':
+      return 'return-shipments';
+    case 'rewards':
+      return 'rewards';
+    case 'insurance-policies':
+      return 'insurance';
+    case 'assets':
+      return operation === 'insurance-policies' ? 'insurance' : undefined;
     default:
       return undefined;
   }

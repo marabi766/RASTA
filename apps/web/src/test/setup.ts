@@ -8,7 +8,7 @@ import { installTurboInputsGuard } from './turbo-inputs-guard';
 
 process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
   provinceId: 'test',
-  modules: ['parts', 'procurement', 'rfq'],
+  modules: ['parts', 'procurement', 'rfq', 'inventory', 'return-shipments', 'rewards', 'insurance'],
 });
 
 /**

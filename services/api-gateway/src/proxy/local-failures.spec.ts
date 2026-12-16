@@ -319,6 +319,37 @@ async function otherTenantStillServed(port: number): Promise<void> {
 }
 
 describe('provincial module selection over HTTP', () => {
+  it('sends no optional traffic for either tenant with all three purchase journeys enabled', async () => {
+    const port = await startGateway(service.port, ['parts', 'procurement', 'rfq']);
+    const blocked = [
+      ['GET', '/v1/warehouses'],
+      ['POST', '/v1/stock/reservations'],
+      ['GET', '/v1/shipments/S1/tracking'],
+      ['POST', '/v1/return-shipments'],
+      ['GET', '/v1/rewards/me'],
+      ['GET', '/v1/insurance-policies'],
+      ['POST', '/v1/assets/A1/insurance-policies'],
+    ] as const;
+    for (const caller of ['A', 'B']) {
+      for (const [method, path] of blocked) {
+        const headers = { 'idempotency-key': randomBytes(16).toString('hex') };
+        expect(await send(port, { caller, method, path, headers })).toMatchObject({
+          status: 403,
+          code: 'FORBIDDEN',
+        });
+      }
+    }
+    expect(received).toHaveLength(0);
+    for (const path of ['/v1/orders', '/v1/aggregations', '/v1/rfqs']) {
+      expect(await send(port, { caller: 'B', path })).toMatchObject({ status: 200 });
+    }
+    expect(received.map(({ headers }) => headers['x-organization-id'])).toEqual([
+      'ORG_B',
+      'ORG_B',
+      'ORG_B',
+    ]);
+  });
+
   it.each([
     ['procurement', 'GET', '/v1/products'],
     ['procurement', 'GET', '/v1/offers'],

@@ -12,6 +12,10 @@ const mockReadProjects = jest.fn(async () => ({
   kind: 'OK',
   data: { items: [{ id: 'P1', title: 'پروژه نخست' }], hasMore: false },
 }));
+const mockReadWarehouses = jest.fn(async () => ({
+  kind: 'OK',
+  data: { items: [{ id: 'W1', name: 'انبار نخست' }], hasMore: false },
+}));
 jest.mock('@/server/current-session', () => ({ currentSession: async () => mockSession }));
 jest.mock('@/server/identity', () => ({
   ...jest.requireActual('@/server/identity'),
@@ -26,7 +30,7 @@ jest.mock('@/server/organizations', () => ({
 }));
 jest.mock('@/server/assets', () => ({ fetchAssets: async () => ({ kind: 'FORBIDDEN' }) }));
 jest.mock('@/server/projects', () => ({ fetchProjects: mockReadProjects }));
-jest.mock('@/server/inventory', () => ({ fetchWarehouses: async () => ({ kind: 'FORBIDDEN' }) }));
+jest.mock('@/server/inventory', () => ({ fetchWarehouses: mockReadWarehouses }));
 
 beforeEach(() => {
   jest.resetModules();
@@ -108,6 +112,28 @@ it.each([
     modules.includes('procurement') ? 2 : 0,
   );
 });
+
+it.each([
+  { modules: ['procurement'], reader: 'PROCUREMENT_USER', visible: false },
+  { modules: ['procurement', 'inventory'], reader: 'DRIVER', visible: false },
+  { modules: ['procurement', 'inventory'], reader: 'PROCUREMENT_USER', visible: true },
+])(
+  'gates warehouse reads with $modules and reader $reader',
+  async ({ modules, reader, visible }) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
+    process.env.WEB_INVENTORY_READER_ROLES = reader;
+    const actor = session(['PROCUREMENT_USER']);
+    const { entries, home } = await portal(actor, grouped);
+    expect(home.querySelector('nav a[href="/inventory"]') !== null).toBe(visible);
+    expect(home.querySelector('ul[aria-label="خلاصهٔ سازمان"] a[href="/inventory"]') !== null).toBe(
+      visible,
+    );
+    expect(entries.some(({ href }) => href === '/inventory')).toBe(visible);
+    expect(entries.some(({ title }) => title === 'انبار نخست')).toBe(visible);
+    expect(mockReadWarehouses).toHaveBeenCalledTimes(visible ? 2 : 0);
+    if (visible) expect(mockReadWarehouses).toHaveBeenCalledWith(actor);
+  },
+);
 
 it('keeps the existing journeys usable in a build without discovery pages', async () => {
   process.env.WEB_HAS_DISCOVERY_PAGES = 'false';

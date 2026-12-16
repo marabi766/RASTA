@@ -59,6 +59,21 @@ export function provincePageEnabled(href: string): boolean {
     case 'rfqs':
     case 'purchase-orders':
       return moduleEnabled('rfq');
+    case 'inventory':
+      return moduleEnabled(section === 'return-shipments' ? 'return-shipments' : 'inventory');
+    case 'warehouses':
+    case 'stock':
+    case 'shipments':
+      return moduleEnabled('inventory');
+    case 'return-shipments':
+      return moduleEnabled('return-shipments');
+    case 'rewards':
+      return moduleEnabled('rewards');
+    case 'insurance':
+    case 'insurance-policies':
+      return moduleEnabled('insurance');
+    case 'assets':
+      return detail !== 'insurance-policies' || moduleEnabled('insurance');
     default:
       return true;
   }

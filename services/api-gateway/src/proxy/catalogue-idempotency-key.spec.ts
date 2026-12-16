@@ -149,6 +149,18 @@ describe('province profile at the last gateway check before forwarding', () => {
     ['procurement', 'POST', '/v1//aggregations/A1/RFQ/'],
     ['procurement', 'GET', '/v1/orders/O1'],
     ['procurement', 'POST', '/v1/orders'],
+    ['procurement', 'GET', '/v1/warehouses'],
+    ['procurement', 'GET', '/v1/stock/movements'],
+    ['procurement', 'POST', '/v1/stock/receipts'],
+    ['procurement', 'GET', '/v1/shipments/S1/tracking'],
+    ['procurement', 'POST', '/v1/shipments'],
+    ['parts', 'GET', '/v1/return-shipments'],
+    ['inventory', 'POST', '/v1/return-shipments/R1/receive'],
+    ['procurement', 'GET', '/v1/rewards/me'],
+    ['procurement', 'POST', '/v1/rewards/rules'],
+    ['procurement', 'GET', '/v1/insurance-policies'],
+    ['procurement', 'GET', '/v1/assets/A1/insurance-policies'],
+    ['procurement', 'POST', '/v1/assets/A1/insurance-policies'],
     ['parts', 'GET', '/v1/aggregations'],
     ['parts', 'POST', '/v1/demand-requests'],
     ['parts', 'POST', '/v1/aggregations/A1/rfq'],
@@ -161,6 +173,31 @@ describe('province profile at the last gateway check before forwarding', () => {
       expect(forward).not.toHaveBeenCalled();
     },
   );
+
+  it('keeps return transport opt-in even when both dependencies are selected', async () => {
+    const { call, forward } = harness(['parts', 'inventory']);
+    await expect(call('GET', '/v1/return-shipments')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(forward).not.toHaveBeenCalled();
+    await call('GET', '/v1/returns');
+    await call('POST', '/v1/shipments');
+    expect(forward).toHaveBeenCalledTimes(2);
+  });
+
+  it('forwards selected services and keeps asset inspections independent of insurance', async () => {
+    const inventory = harness(['parts', 'inventory', 'return-shipments']);
+    await inventory.call('GET', '/v1/warehouses');
+    await inventory.call('POST', '/v1/stock/receipts');
+    await inventory.call('POST', '/v1/return-shipments');
+    expect(inventory.forward).toHaveBeenCalledTimes(3);
+    const rewards = harness(['rewards']);
+    await rewards.call('GET', '/v1/rewards/me');
+    await rewards.call('GET', '/v1/assets/A1/inspections');
+    expect(rewards.forward).toHaveBeenCalledTimes(2);
+    const insurance = harness(['insurance']);
+    await insurance.call('GET', '/v1/insurance-policies');
+    await insurance.call('POST', '/v1/assets/A1/insurance-policies');
+    expect(insurance.forward).toHaveBeenCalledTimes(2);
+  });
 
   it('lets each selection through independently of the others', async () => {
     const parts = harness(['parts']);
