@@ -24,11 +24,12 @@ const receipt = {
 };
 
 describe('procurement quotation event contracts', () => {
-  it('names three events, each with its schema', () => {
+  it('names the events, each with its schema', () => {
     expect(Object.keys(PROCUREMENT_QUOTATION_EVENTS)).toEqual([
       'QUOTATION_SUBMITTED',
       'QUOTATION_REVISED',
       'QUOTATION_WITHDRAWN',
+      'QUOTATION_ACCESSED',
     ]);
     expect(Object.keys(PROCUREMENT_QUOTATION_EVENT_SCHEMAS)).toEqual(
       Object.keys(PROCUREMENT_QUOTATION_EVENTS),

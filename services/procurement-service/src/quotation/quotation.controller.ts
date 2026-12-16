@@ -1,5 +1,18 @@
-import { Body, Controller, Headers, HttpCode, Param, Post, Put } from '@nestjs/common';
-import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  Body,
+  Controller,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Put,
+  Res,
+} from '@nestjs/common';
+import type { Response } from 'express';
+import { ApiNoContentResponse, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
 import { JSON_BODY_LIMIT_BYTES } from '../shared/body-parser';
 import {
@@ -52,6 +65,25 @@ export class QuotationController {
     private readonly quotations: QuotationService,
     private readonly idempotency: IdempotencyStore,
   ) {}
+
+  @RequirePlatformUserId()
+  @Get(':id/quotations/mine')
+  @Header('Cache-Control', 'private, no-store')
+  @ApiNoContentResponse({ description: 'Invited supplier with no quotation.' })
+  @ApiOperation({
+    operationId: 'getOwnQuotationReceipt',
+    summary: 'Read the invited supplier’s latest receipt, including after closing',
+    description:
+      'Returns only receipt metadata, including withdrawal status. Related reads are audited. No quotation is submitted or replayed.',
+  })
+  async readOwnReceipt(
+    @Param('id') id: string,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<QuotationReceiptView | void> {
+    const receipt = await this.quotations.readOwnReceipt(id);
+    if (receipt) return receipt;
+    response.status(HttpStatus.NO_CONTENT);
+  }
 
   @RequirePlatformUserId()
   @Put(':id/quotations/mine')

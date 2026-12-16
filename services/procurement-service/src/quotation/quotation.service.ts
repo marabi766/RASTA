@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { prefixedIdSchema } from '@rasta/contracts';
 import { RastaError, currentActor, getContext } from '@rasta/nest-common';
 import { SealingError, canonicalize, type SealedEnvelope } from '@rasta/sealing';
 import type { Quotation } from '../generated/prisma';
@@ -18,15 +19,56 @@ import { deadlinePassed } from '../rfq/rfq.state-machine';
 import { inviteeVerdictOf, type SupplierStandingSource } from '../rfq/supplier-standing.client';
 import {
   MAX_AMOUNT_MINOR,
+  quotationReceiptViewSchema,
   type PutQuotationDto,
   type QuotationContent,
   type QuotationReceiptView,
   type WithdrawQuotationDto,
 } from './dto';
-import { QuotationRepository, type LockedRfqForQuotation } from './quotation.repository';
+import {
+  QuotationRepository,
+  type LockedRfqForQuotation,
+  type ReceiptSnapshot,
+} from './quotation.repository';
 import { QUOTATION_SEALING } from './sealing';
 
 type QuotationRefusal = ReasonOf<'quotation'>;
+
+const receiptRfqId = prefixedIdSchema(ID_PREFIX.rfq);
+const receiptQuotationId = prefixedIdSchema(ID_PREFIX.quotation);
+const FORBIDDEN_READ_ROLES = new Set(['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR']);
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+function projectReceipt(
+  rfqId: string,
+  row: ReceiptSnapshot,
+  allowed: boolean,
+):
+  | { outcome: 'READ'; receipt: QuotationReceiptView }
+  | { outcome: 'EMPTY' | 'DENIED' | 'INCONSISTENT' } {
+  if (!allowed || !row.invited) return { outcome: 'DENIED' };
+  if (row.quotationId === null) return { outcome: 'EMPTY' };
+  const parsed = quotationReceiptViewSchema.safeParse({
+    rfqId,
+    quotationId: row.quotationId,
+    status: row.status,
+    revision: row.revision,
+    receivedAt: row.receivedAt?.toISOString(),
+    withdrawnAt: row.withdrawnAt?.toISOString() ?? null,
+    contentCommitment: row.contentCommitment,
+    receipt: row.receipt,
+  });
+  if (
+    !parsed.success ||
+    !receiptQuotationId.safeParse(parsed.data.quotationId).success ||
+    parsed.data.revision < 1 ||
+    !SHA256_HEX.test(parsed.data.receipt) ||
+    !SHA256_HEX.test(parsed.data.contentCommitment) ||
+    (parsed.data.status === 'WITHDRAWN') !== (row.withdrawnAt !== null)
+  )
+    return { outcome: 'INCONSISTENT' };
+  return { outcome: 'READ', receipt: parsed.data };
+}
 
 /**
  * Sealed quotations on an issued RFQ: the invited supplier submits one, revises it, withdraws it —
@@ -76,6 +118,50 @@ export class QuotationService {
     @Inject(RFQ_KEY_PROVIDER) private readonly keys: RfqKeyProvider,
     @Inject(ENV) private readonly env: ProcurementEnv,
   ) {}
+
+  /** No deadline or standing recheck for a receipt. Re-authorize the person and invitation
+   * on every read. Commit the access event before returning data or raising a refusal. */
+  async readOwnReceipt(rfqId: string): Promise<QuotationReceiptView | null> {
+    const { organizationId, roles, authType } = getContext();
+    if (!organizationId) throw RastaError.forbidden('An organization is required');
+    if (!receiptRfqId.safeParse(rfqId).success) throw RastaError.notFound('Rfq');
+    let refusal: RastaError | undefined;
+    try {
+      if (authType === 'SERVICE' || roles.some((role) => FORBIDDEN_READ_ROLES.has(role)))
+        throw RastaError.notFound('Rfq', rfqId);
+      this.access.assertQuotationSupplier();
+    } catch (error) {
+      if (!(error instanceof RastaError)) throw error;
+      refusal = error;
+    }
+
+    const result = await this.prisma.transaction(async (tx) => {
+      const row = await this.repository.receiptSnapshot(tx, organizationId, rfqId, !refusal);
+      if (!row) return null;
+      const projection = projectReceipt(rfqId, row, !refusal);
+      const at = await this.clock.now(tx);
+      await this.publisher.enqueue(tx, {
+        eventName: 'QUOTATION_ACCESSED',
+        aggregateId: rfqId,
+        organizationId: row.organizationId,
+        occurredAt: at,
+        payload: {
+          rfqId,
+          organizationId: row.organizationId,
+          action: 'READ_OWN_RECEIPT',
+          outcome: projection.outcome,
+          accessedAt: at.toISOString(),
+        },
+      });
+      return projection;
+    });
+    if (!result) throw RastaError.notFound('Rfq', rfqId);
+    if (refusal) throw refusal;
+    if (result.outcome === 'DENIED') throw RastaError.notFound('Rfq', rfqId);
+    if (result.outcome === 'EMPTY') return null;
+    if (result.outcome !== 'READ') throw RastaError.internal('Quotation receipt is inconsistent');
+    return result.receipt;
+  }
 
   /**
    * The idempotency store's recogniser for this caller's quotation requests — keyed, salted and

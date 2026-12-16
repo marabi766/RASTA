@@ -16,6 +16,19 @@ export interface LockedRfqForQuotation {
   publicKeyPem: string;
 }
 
+/** One snapshot of the caller's relationship and, only when allowed, its latest receipt. */
+export interface ReceiptSnapshot {
+  organizationId: string;
+  invited: boolean;
+  quotationId: string | null;
+  status: string | null;
+  revision: number | null;
+  receivedAt: Date | null;
+  contentCommitment: string | null;
+  receipt: string | null;
+  withdrawnAt: Date | null;
+}
+
 export interface ReceiptSlot {
   seq: number;
   previousReceipt: string | null;
@@ -40,6 +53,32 @@ export interface ReceiptSlot {
  */
 @Injectable()
 export class QuotationRepository {
+  /** A related caller can be audited under the buyer. Never select sealed columns, even
+   * after closing. Match the receipt to this revision in the same statement as the invitation. */
+  async receiptSnapshot(
+    tx: ExtendedPrismaClient,
+    organizationId: string,
+    rfqId: string,
+    allowed: boolean,
+  ): Promise<ReceiptSnapshot | null> {
+    const rows = await tx.$queryRaw<ReceiptSnapshot[]>`
+      SELECT r.organization_id AS "organizationId", i.rfq_id IS NOT NULL AS invited,
+             q.id AS "quotationId", q.status, q.revision, q.received_at AS "receivedAt",
+             q.content_commitment AS "contentCommitment", q.withdrawn_at AS "withdrawnAt",
+             link.receipt
+        FROM rfq r
+        LEFT JOIN rfq_invitation i ON i.organization_id = r.organization_id AND i.rfq_id = r.id
+             AND i.supplier_organization_id = ${organizationId} AND i.supplier_organization_id <> r.organization_id
+        LEFT JOIN quotation q ON ${allowed} AND q.organization_id = r.organization_id
+             AND q.rfq_id = r.id AND q.supplier_organization_id = i.supplier_organization_id
+        LEFT JOIN quotation_receipt link ON link.organization_id = q.organization_id
+             AND link.rfq_id = q.rfq_id AND link.quotation_id = q.id AND link.revision = q.revision
+             AND link.ciphertext_sha256 = q.ciphertext_sha256
+             AND link.content_commitment = q.content_commitment AND link.received_at = q.received_at
+       WHERE r.id = ${rfqId} AND (r.organization_id = ${organizationId} OR i.rfq_id IS NOT NULL)`;
+    return rows[0] ?? null;
+  }
+
   /**
    * The RFQ `FOR SHARE`, found through the caller organization's invitation — or null: no
    * invitation, no RFQ (404, ADR-070 § 10).

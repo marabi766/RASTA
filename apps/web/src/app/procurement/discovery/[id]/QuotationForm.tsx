@@ -20,6 +20,7 @@ function Receipt({ value }: { value: QuotationReceipt }): React.JSX.Element {
         <Fact label="شناسه پیشنهاد">
           <Identifier>{value.quotationId}</Identifier>
         </Fact>
+        <Fact label="وضعیت">{value.status === 'WITHDRAWN' ? 'انصراف ثبت شده' : 'ثبت شده'}</Fact>
         <Fact label="نسخه">{formatCount(value.revision)}</Fact>
         <Fact label="زمان دریافت">
           <ProcurementTime value={value.receivedAt} />
@@ -46,16 +47,18 @@ type Criteria = readonly { code: string; label: string }[];
 
 export function QuotationForm({
   fields,
+  initialReceipt = null,
   criteria,
 }: {
-  fields: QuotationFields;
+  fields: QuotationFields | null;
+  initialReceipt?: QuotationReceipt | null;
   criteria: Criteria;
 }): React.JSX.Element {
   const [ready, setReady] = useState(false);
   useEffect(() => setReady(true), []);
   const [current, setCurrent] = useState<QuotationFields | null>(fields);
-  const [receipt, setReceipt] = useState<QuotationReceipt | null>(null);
-  const [operation, setOperation] = useState<Operation>('NEW');
+  const [receipt, setReceipt] = useState<QuotationReceipt | null>(initialReceipt);
+  const [operation, setOperation] = useState<Operation>(initialReceipt ? 'REVISE' : 'NEW');
   const [failure, setFailure] = useState<Exclude<QuotationResult, { kind: 'CONFIRMED' }> | null>(
     null,
   );
@@ -229,8 +232,12 @@ export function QuotationForm({
           )}
           {retry && (
             <Alert tone="warning">
-              نتیجه ارسال مشخص نیست. فقط همین درخواست را پیش از پایان مهلت دوباره بررسی کنید. با
-              خروج از صفحه امکان تکرار همین درخواست از بین می‌رود.
+              نتیجه ارسال مشخص نیست. فقط پیش از پایان مهلت می‌توانید همان درخواست را تکرار کنید. با
+              تازه‌سازی صفحه، پیش‌نویس پاک می‌شود و آخرین رسید ثبت‌شده را می‌بینید. این رسید ممکن
+              است مربوط به نسخه قبلی باشد.
+              <Button type="button" onClick={() => window.location.reload()}>
+                بررسی آخرین رسید بدون ارسال دوباره
+              </Button>
             </Alert>
           )}
           <div>

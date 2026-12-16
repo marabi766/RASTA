@@ -596,6 +596,7 @@ Envelope باید سازمان Payload (تأمین‌کننده) باشد و ت�
 > | `QUOTATION_SUBMITTED` | `rfqId`, `quotationId`, `organizationId` (خریدار)، `supplierOrganizationId`, `revision` (۱)، `receivedAt`, `contentCommitment`, `ciphertextSha256`, `previousReceipt`, `receipt`, `submittedBy` |
 > | `QUOTATION_REVISED`   | همان، با `revision` ≥ ۲                                                                                                                                                                         |
 > | `QUOTATION_WITHDRAWN` | `rfqId`, `quotationId`, `organizationId`, `supplierOrganizationId`, `revision`, `withdrawnBy`, `withdrawnAt` — زنجیره را نمی‌افزاید و رسید ندارد                                                |
+> | `QUOTATION_ACCESSED` | `rfqId`، `organizationId` (خریدار)، `action=READ_OWN_RECEIPT`، `outcome=READ/EMPTY/DENIED/INCONSISTENT`، `accessedAt` — ثبت دسترسی در Outbox همان تراکنش، بدون رسید یا محتوا. جدول مستقل `quotation_access_log` در این نسخه موجود نیست. |
 
 ## Supplier — `rasta.supplier.v1`
 

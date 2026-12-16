@@ -7,6 +7,7 @@ import {
   requirePermittedTarget,
 } from '@/server/rfq-navigation';
 import {
+  Alert,
   AppShell,
   ButtonLink,
   EmptyState,
@@ -32,7 +33,7 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import { AggregationLink } from '../../ProcurementLinks';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
 import { RfqCloseForm } from './RfqCloseForm';
-import { mintQuotation, type QuotationFields } from '@/server/rfq-quotation';
+import { readQuotation, type QuotationSnapshot } from '@/server/rfq-quotation';
 import { QuotationForm } from './QuotationForm';
 
 export const dynamic = 'force-dynamic';
@@ -94,7 +95,7 @@ export default async function RfqPage(props: {
         ) : (
           <RfqDetails
             rfq={result.data}
-            quotationFields={side === 'SUPPLIER' ? mintQuotation(session, result.data) : null}
+            quotation={side === 'SUPPLIER' ? await readQuotation(session, result.data) : undefined}
             closeFields={mintRfqClose(session, result.data)}
             showWindow={side === 'BUYER' && views.includes('aggregations')}
           />
@@ -109,11 +110,11 @@ const PERCENT_SCALE = 2;
 function RfqDetails({
   rfq,
   closeFields,
-  quotationFields,
+  quotation,
   showWindow,
 }: {
   closeFields: RfqCloseFields | null;
-  quotationFields: QuotationFields | null;
+  quotation: QuotationSnapshot | null | undefined;
   rfq: RfqDetail;
   showWindow: boolean;
 }): React.JSX.Element {
@@ -188,13 +189,22 @@ function RfqDetails({
           ))}
         </ul>
       </Section>
-      {quotationFields && (
+      {quotation !== undefined && (
         <Section headingId="rfq-quotation" title="پیشنهاد محرمانه">
-          <QuotationForm
-            key={quotationFields.baseline}
-            fields={quotationFields}
-            criteria={rfq.criteria}
-          />
+          {quotation === null ? (
+            <Alert tone="warning">
+              وضعیت پیشنهاد خوانده نشد. دسترسی را بررسی و صفحه را تازه کنید.
+            </Alert>
+          ) : quotation.fields || quotation.receipt ? (
+            <QuotationForm
+              key={quotation.fields?.baseline ?? quotation.receipt?.receipt}
+              fields={quotation.fields}
+              initialReceipt={quotation.receipt}
+              criteria={rfq.criteria}
+            />
+          ) : (
+            <p>تا این لحظه پیشنهادی از سازمان شما ثبت نشده است.</p>
+          )}
         </Section>
       )}
     </div>

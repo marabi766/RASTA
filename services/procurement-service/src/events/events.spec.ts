@@ -61,6 +61,13 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     withdrawnBy: 'USR_1',
     withdrawnAt: AT,
   },
+  QUOTATION_ACCESSED: {
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    action: 'READ_OWN_RECEIPT',
+    outcome: 'READ',
+    accessedAt: AT,
+  },
   DEMAND_AGGREGATED: {
     ...window,
     demandCount: 2,
@@ -165,7 +172,7 @@ const KEY_OF = (name: ProcurementEventName): string =>
       : 'AGG_1';
 
 describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6 and 8)', () => {
-  it('are the demand’s two, the four of a window’s end, the cancellation, the setting, the RFQ’s three and the quotation’s three, each with a schema and an aggregate', () => {
+  it('are the demand’s two, the four of a window’s end, the cancellation, the setting, the RFQ’s three and the quotation’s four, each with a schema and an aggregate', () => {
     const names = [
       'DEMAND_SUBMITTED',
       'DEMAND_WITHDRAWN',
@@ -181,6 +188,7 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6 and 8)', () => {
       'QUOTATION_SUBMITTED',
       'QUOTATION_REVISED',
       'QUOTATION_WITHDRAWN',
+      'QUOTATION_ACCESSED',
     ];
     expect(Object.keys(PROCUREMENT_EVENTS)).toEqual(names);
     expect(Object.keys(PROCUREMENT_EVENT_SCHEMAS)).toEqual(names);

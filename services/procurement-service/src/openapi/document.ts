@@ -86,6 +86,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   'GET /v1/rfqs/{id}': { status: '200', schema: rfqViewSchema },
   'POST /v1/rfqs/{id}/close': { status: '200', schema: rfqViewSchema },
   'POST /v1/rfqs/{id}/cancel': { status: '200', schema: rfqViewSchema },
+  'GET /v1/rfqs/{id}/quotations/mine': { status: '200', schema: quotationReceiptViewSchema },
   'PUT /v1/rfqs/{id}/quotations/mine': { status: '200', schema: quotationReceiptViewSchema },
   'POST /v1/rfqs/{id}/quotations/mine/withdraw': {
     status: '200',

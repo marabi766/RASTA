@@ -88,9 +88,6 @@ describe('the committed OpenAPI document', () => {
     const planned = JSON.parse(
       readFileSync(join(docs, 'procurement-service.planned.openapi.json'), 'utf8'),
     ) as { paths: Record<string, Record<string, { 'x-step'?: string }>> };
-    // Plan PR 8 is built in two parts (D-117): its commands here; the reads of its own receipt
-    // (GET …/quotations/mine) and the buyer's count come with the access log in PR 8B.
-    const laterPart = new Set(['GET /v1/rfqs/{id}/quotations/mine']);
     const built = Object.entries(planned.paths)
       .flatMap(([path, item]) =>
         Object.entries(item)
@@ -99,7 +96,6 @@ describe('the committed OpenAPI document', () => {
           )
           .map(([method]) => `${method.toUpperCase()} ${path}`),
       )
-      .filter((key) => !laterPart.has(key))
       .sort();
 
     const published = operations();

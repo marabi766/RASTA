@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import { expectNotDisclosed } from '@rasta/testing';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
@@ -358,8 +359,79 @@ describe('invited supplier quotation', () => {
     session.mockResolvedValue(supplier);
   });
 
+  function emptyReceipt(): void {
+    gateway.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  }
+
+  it('recovers the recorded receipt after a lost reply across closing without replay', async () => {
+    jest.setSystemTime(Date.parse(rfq.quotationClosingAt) - 1);
+    const form = await draft();
+    answer(rfq);
+    gateway.mockRejectedValueOnce(new Error(privateText));
+    const lost = await submitQuotation(null, form);
+    if (lost.kind !== 'UNCONFIRMED') throw new Error('Expected a lost reply');
+    jest.setSystemTime(Date.parse(rfq.quotationClosingAt));
+    expect(await submitQuotation(lost, form)).toEqual(lost);
+    for (const state of [rfq, closed]) {
+      answer(state);
+      answer(quote);
+      const html = await detail();
+      expect(html).toContain(quote.receipt);
+      expect(html).toContain('ثبت شده');
+      expect(html).not.toContain('answer.QUALITY');
+      expect(html).not.toContain(privateText);
+      expectNotDisclosed(html, [unit, '۳۰۷۴۴۵۷۳۴۵۶۱۸۲۵۸۶۰۲']);
+      const [url, init] = gateway.mock.calls.at(-1)!;
+      expect(String(url)).toBe(path);
+      expect(init?.method).toBe('GET');
+      expect(init?.body).toBeUndefined();
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-organization-id')).toBe('ORG-B');
+      expect(headers.get('authorization')).toBe('Bearer ' + supplier.accessToken);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+    expect(gateway.mock.calls.filter(([, init]) => init?.method !== 'GET')).toHaveLength(1);
+  });
+
+  it('binds a recovered revision and renders withdrawal read-only', async () => {
+    answer(rfq);
+    answer({ ...quote, revision: 3 });
+    const html = await detail();
+    expect(html).toContain(quote.receipt);
+    const form = protectedFields(html);
+    form.set('operation', 'WITHDRAW');
+    form.set('expectedRevision', '2');
+    answer(rfq);
+    expect(await submitQuotation(null, form)).toEqual({ kind: 'INVALID' });
+    answer(rfq);
+    answer({ ...quote, status: 'WITHDRAWN', withdrawnAt: rfq.issuedAt });
+    const withdrawn = await detail();
+    expect(withdrawn).toContain('انصراف قطعی ثبت شد');
+    expect(withdrawn).not.toContain('answer.QUALITY');
+    expect(gateway.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+  });
+
+  it('fails closed on revoked access, mismatched or content-bearing responses', async () => {
+    for (const [data, status] of [
+      [{ detail: privateText }, 403],
+      [{}, 404],
+      [{ ...quote, rfqId: 'RFQ-2' }, 200],
+      [{ ...quote, note: privateText }, 200],
+      [{ ...quote, withdrawnAt: rfq.issuedAt }, 200],
+    ] as const) {
+      answer(rfq);
+      answer(data, status);
+      const html = await detail();
+      expect(html).toContain('وضعیت پیشنهاد خوانده نشد');
+      expect(html).not.toContain(privateText);
+      expect(html).not.toContain(quote.receipt);
+      expect(html).not.toContain('answer.QUALITY');
+    }
+  });
+
   async function draft(): Promise<FormData> {
     answer(rfq);
+    emptyReceipt();
     const html = await detail();
     expect(html).toContain('پیشنهاد محرمانه');
     expect(html).toContain('answer.QUALITY');
@@ -460,6 +532,7 @@ describe('invited supplier quotation', () => {
     expect(await submitQuotation(null, form)).toEqual({ kind: 'UNAVAILABLE' });
     expect(gateway).toHaveBeenCalledTimes(1);
     answer(rfq);
+    emptyReceipt();
     expect(await detail()).not.toContain('answer.QUALITY');
   });
 
@@ -527,6 +600,7 @@ describe('invited supplier quotation', () => {
     }));
     const large = { ...rfq, criteria };
     answer(large);
+    emptyReceipt();
     const form = protectedFields(await detail());
     form.set('operation', 'NEW');
     form.set('unitPriceMinor', '1');

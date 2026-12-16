@@ -28,6 +28,7 @@ export const PROCUREMENT_QUOTATION_EVENTS = {
   QUOTATION_SUBMITTED: 'QUOTATION_SUBMITTED',
   QUOTATION_REVISED: 'QUOTATION_REVISED',
   QUOTATION_WITHDRAWN: 'QUOTATION_WITHDRAWN',
+  QUOTATION_ACCESSED: 'QUOTATION_ACCESSED',
 } as const;
 
 export type ProcurementQuotationEventName = keyof typeof PROCUREMENT_QUOTATION_EVENTS;
@@ -109,6 +110,14 @@ export const PROCUREMENT_QUOTATION_EVENT_SCHEMAS = {
   QUOTATION_SUBMITTED: quotationSubmittedPayloadSchema,
   QUOTATION_REVISED: quotationRevisedPayloadSchema,
   QUOTATION_WITHDRAWN: quotationWithdrawnPayloadSchema,
+  // Actor and correlation live on the envelope. Never copy a receipt or sealed data here.
+  QUOTATION_ACCESSED: z.strictObject({
+    rfqId,
+    organizationId: id,
+    action: z.literal('READ_OWN_RECEIPT'),
+    outcome: z.enum(['READ', 'EMPTY', 'DENIED', 'INCONSISTENT']),
+    accessedAt: instant,
+  }),
 } as const satisfies Record<ProcurementQuotationEventName, z.ZodTypeAny>;
 
 export type QuotationSubmittedPayload = z.infer<typeof quotationSubmittedPayloadSchema>;

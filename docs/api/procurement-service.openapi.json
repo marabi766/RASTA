@@ -3120,6 +3120,125 @@
       }
     },
     "/v1/rfqs/{id}/quotations/mine": {
+      "get": {
+        "description": "Returns only receipt metadata, including withdrawal status. Related reads are audited. No quotation is submitted or replayed.",
+        "operationId": "getOwnQuotationReceipt",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "quotationId": {
+                      "type": "string"
+                    },
+                    "rfqId": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": ["SUBMITTED", "WITHDRAWN"]
+                    },
+                    "revision": {
+                      "type": "integer"
+                    },
+                    "receivedAt": {
+                      "type": "string",
+                      "description": "When the database clock received this revision (UTC, ISO 8601 with Z)."
+                    },
+                    "contentCommitment": {
+                      "type": "string",
+                      "description": "The salted commitment to the sealed content (hex SHA-256, ADR-066 § 3)."
+                    },
+                    "receipt": {
+                      "type": "string",
+                      "description": "The RFQ’s receipt chain head this revision made (hex SHA-256, ADR-066 § 3)."
+                    },
+                    "withdrawnAt": {
+                      "type": "string",
+                      "nullable": true,
+                      "description": "When it was withdrawn (UTC, ISO 8601 with Z), or null."
+                    }
+                  },
+                  "required": [
+                    "quotationId",
+                    "rfqId",
+                    "status",
+                    "revision",
+                    "receivedAt",
+                    "contentCommitment",
+                    "receipt",
+                    "withdrawnAt"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "Invited supplier with no quotation."
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Authenticated, but not permitted: a role PROCUREMENT_DEMAND_ROLES (on an aggregation’s cancel and RFQ, and an RFQ’s close and cancel, PROCUREMENT_RFQ_ISSUER_ROLES; on the RFQs a supplier is invited to, PROCUREMENT_SUPPLIER_ROLES) does not grant in the organization the request acts for (INSUFFICIENT_ROLE), the oversight role (AUDITOR), the platform administrator (SYSTEM_ADMIN, whatever organization it selected — it never acts for a buyer), a service-to-service token, a caller acting for no organization, or — on a command — a user token without the platform user id. Refused before anything is read, so it discloses nothing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found — also returned for a demand, aggregation or RFQ of any other organization, and for an RFQ that does not invite the caller’s organization (on an RFQ’s close and cancel, an invited supplier too), so its existence is never disclosed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Read the invited supplier’s latest receipt, including after closing",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      },
       "put": {
         "description": "Without expectedRevision, the first quotation (one per organization and RFQ: 409 ALREADY_EXISTS when it has one, a withdrawn one included); with it, the next revision of the caller’s own (none: 404; moved: 409 OPTIMISTIC_LOCK_FAILED; withdrawn: 422 QUOTATION_NOT_SUBMITTED; past PROCUREMENT_QUOTATION_MAX_REVISIONS: 422 QUOTATION_REVISION_LIMIT). A body above 87381 bytes of compact JSON, counted after its text is made canonical, is 400 VALIDATION_FAILED; a request above 262144 bytes as sent is not read: 413 PAYLOAD_TOO_LARGE, whatever it holds. The content is judged against the RFQ before anything is sealed or written: one answer per criterion (422 UNKNOWN_CRITERION / CRITERION_UNANSWERED), and unitPriceMinor × the RFQ’s totalQuantity at most 2^63 − 1 (422 QUOTATION_AMOUNT_OUT_OF_RANGE). The supplier’s standing is then asked of supplier-service — an approved GOODS_SUPPLY qualification and no open suspension, or 422 SUPPLIER_NOT_ELIGIBLE; unreachable 503 UPSTREAM_UNAVAILABLE, slower than PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS 504 — and the instant of its answer kept with the receipt. The content is sealed under the RFQ’s key (ADR-066 § 2), the RFQ’s receipt chain extended (ADR-066 § 3), and QUOTATION_SUBMITTED / QUOTATION_REVISED published with the receipt, its predecessor and the digests. An invited supplier’s person only: a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER) in the organization the RFQ invites — another role is 403 before anything is read; AUDITOR, the platform administrator (even beside SUPPLIER) and a service token are 403. An RFQ that does not invite the caller’s organization, of any other organization, or that does not exist is the same 404, and nothing is written (S-03). Before the deadline only: the RFQ is share-locked, then the database clock read — at or after quotationClosingAt, or an RFQ no longer PUBLISHED, is 422 QUOTATION_WINDOW_CLOSED, also when the database refuses the write on its own clock. Requires an `Idempotency-Key` (docs/06 § 6.8; 400 without one): the same key with the same request from the same user answers the original receipt; with another request or user 409 IDEMPOTENCY_KEY_REUSED. The request is recognised by a keyed, salted digest bound to the organization and the user, never a plain hash of the price. The answer is the receipt and the state, never the content (ADR-066 § 4); no price, answer or note reaches an event or a log.",
         "operationId": "QuotationController_put_v1",

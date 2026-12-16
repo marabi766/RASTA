@@ -12,7 +12,9 @@ import { discoveryViews } from './rfq-capability';
 import { rfqIdSchema } from './rfq-links';
 import { fetchRfq, type RfqDetail } from './rfqs';
 import type { WebSession } from './session';
-import { actingOrganizationId } from './session-organization';
+import { webServerEnv } from './env';
+import { callGateway, GatewayRequestError } from './gateway';
+import { actingOrganizationId, tenantCredential } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
 import { isBoundSubmissionId, mintSubmissionId } from './submission';
 import { writeThroughGateway } from './write';
@@ -161,6 +163,46 @@ function command(form: FormData, rfq: RfqDetail, previous: QuotationReceipt | nu
     : null;
 }
 
+export interface QuotationSnapshot {
+  receipt: QuotationReceipt | null;
+  fields: QuotationFields | null;
+}
+
+export async function readQuotation(
+  session: WebSession,
+  rfq: RfqDetail,
+): Promise<QuotationSnapshot | null> {
+  const org = actingOrganizationId(session);
+  if (!org || org === rfq.organizationId || !discoveryViews(session).includes('supplier'))
+    return null;
+  try {
+    const { data } = await callGateway<unknown>({
+      baseUrl: webServerEnv().API_GATEWAY_URL,
+      path: '/v1/rfqs/' + encodeURIComponent(rfq.id) + '/quotations/mine',
+      credential: tenantCredential(session),
+    });
+    if (data === undefined) return { receipt: null, fields: mintQuotation(session, rfq) };
+    const parsed = receiptSchema.safeParse(data);
+    if (!parsed.success || !validSnapshot(parsed.data, rfq)) return null;
+    return { receipt: parsed.data, fields: mintQuotation(session, rfq, parsed.data) };
+  } catch (error) {
+    if (error instanceof GatewayRequestError) return null;
+    throw error;
+  }
+}
+
+function validSnapshot(receipt: QuotationReceipt, rfq: RfqDetail): boolean {
+  const received = Date.parse(receipt.receivedAt);
+  const closing = Date.parse(rfq.quotationClosingAt);
+  if (receipt.rfqId !== rfq.id || received < Date.parse(rfq.issuedAt) || received >= closing)
+    return false;
+  return receipt.status === 'SUBMITTED'
+    ? receipt.withdrawnAt === null
+    : receipt.withdrawnAt !== null &&
+        Date.parse(receipt.withdrawnAt) >= received &&
+        Date.parse(receipt.withdrawnAt) < closing;
+}
+
 function matches(
   receipt: QuotationReceipt,
   rfq: RfqDetail,
@@ -169,18 +211,11 @@ function matches(
   expectedRevision = 0,
 ): boolean {
   const received = Date.parse(receipt.receivedAt);
-  const closing = Date.parse(rfq.quotationClosingAt);
-  if (
-    receipt.rfqId !== rfq.id ||
-    received < Date.parse(rfq.issuedAt) ||
-    received >= closing ||
-    (previous && previous.quotationId !== receipt.quotationId)
-  )
+  if (!validSnapshot(receipt, rfq) || (previous && previous.quotationId !== receipt.quotationId))
     return false;
   if (!withdraw)
     return (
       receipt.status === 'SUBMITTED' &&
-      receipt.withdrawnAt === null &&
       receipt.revision === expectedRevision + 1 &&
       (!previous ||
         (received >= Date.parse(previous.receivedAt) && previous.receipt !== receipt.receipt))
@@ -188,9 +223,6 @@ function matches(
   return (
     receipt.status === 'WITHDRAWN' &&
     receipt.revision === expectedRevision &&
-    receipt.withdrawnAt !== null &&
-    Date.parse(receipt.withdrawnAt) >= received &&
-    Date.parse(receipt.withdrawnAt) < closing &&
     (!previous ||
       (previous.receipt === receipt.receipt &&
         previous.contentCommitment === receipt.contentCommitment &&

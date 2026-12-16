@@ -323,7 +323,7 @@ describe('the published OpenAPI contract (real application)', () => {
     documentedAs('POST', CANCEL_RFQ, await issuer.cancelRfq(rfqId, 3));
 
     // A quotation (plan PR 8), on an RFQ whose deadline the database clock has not reached.
-    const PUT_QUOTATION = '/v1/rfqs/{id}/quotations/mine';
+    const QUOTATION_PATH = '/v1/rfqs/{id}/quotations/mine';
     const WITHDRAW_QUOTATION = '/v1/rfqs/{id}/quotations/mine/withdraw';
     const quotedProduct = newProductId();
     clock.set(new Date('2031-01-01T08:00:00.000Z'));
@@ -351,6 +351,17 @@ describe('the published OpenAPI contract (real application)', () => {
     supplier.set(down!, 'DOWN');
     supplier.set(slow!, 'SLOW');
     const quotationPath = `${RFQS}/${quotedRfq}/quotations/mine`;
+    const readAs = (organizationId: string, roles = ['SUPPLIER']) =>
+      anonymous()
+        .get(quotationPath)
+        .set('authorization', 'Bearer ' + actor(organizationId, roles));
+    documentedAs('GET', QUOTATION_PATH, await anonymous().get(quotationPath));
+    documentedAs('GET', QUOTATION_PATH, await readAs(quoting!, ['FLEET_MANAGER']));
+    documentedAs('GET', QUOTATION_PATH, await readAs(supplier.organization()));
+    const empty = await readAs(quoting!);
+    expect(empty.status).toBe(204);
+    expect(empty.text).toBe('');
+    provoked.add('GET ' + QUOTATION_PATH + ' 204');
     const putAs = (organizationId: string | null, body: object, rfq = quotedRfq, k = key()) => {
       const sent = anonymous().put(`${RFQS}/${rfq}/quotations/mine`).set('idempotency-key', k);
       return (
@@ -362,23 +373,26 @@ describe('the published OpenAPI contract (real application)', () => {
     const quotation = (unitPriceMinor = '1000') => ({
       content: { unitPriceMinor, answers: [{ criterionCode: 'Q', answer: 'good' }] },
     });
-    documentedAs('PUT', PUT_QUOTATION, await putAs(quoting!, { content: {} }));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(null, quotation()));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, { content: {} }));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(null, quotation()));
     documentedAs(
       'PUT',
-      PUT_QUOTATION,
+      QUOTATION_PATH,
       await anonymous()
         .put(quotationPath)
         .set('authorization', `Bearer ${buyer(a)}`)
         .set('idempotency-key', key())
         .send(quotation()),
     );
-    documentedAs('PUT', PUT_QUOTATION, await putAs(quoting!, quotation(), missing.rfq));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(quoting!, quotation('9223372036854775807')));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(down!, quotation()));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(slow!, quotation()));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(quoting!, quotation()));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(quoting!, quotation()));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, quotation(), missing.rfq));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, quotation('9223372036854775807')));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(down!, quotation()));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(slow!, quotation()));
+    const submitted = documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, quotation()));
+    expect((await readAs(quoting!)).body).toEqual(submitted.body);
+    expect((await readAs(quoting!, ['FLEET_MANAGER'])).status).toBe(403);
+    expect((await readAs(supplier.organization())).status).toBe(404);
+    documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, quotation()));
 
     const withdrawAs = (organizationId: string | null, body: object, rfq = quotedRfq) => {
       const sent = anonymous()
@@ -407,8 +421,18 @@ describe('the published OpenAPI contract (real application)', () => {
       await withdrawAs(quoting!, { expectedRevision: 1 }, missing.rfq),
     );
     documentedAs('POST', WITHDRAW_QUOTATION, await withdrawAs(quoting!, { expectedRevision: 5 }));
+    const withdrawn = documentedAs(
+      'POST',
+      WITHDRAW_QUOTATION,
+      await withdrawAs(quoting!, { expectedRevision: 1 }),
+    );
     documentedAs('POST', WITHDRAW_QUOTATION, await withdrawAs(quoting!, { expectedRevision: 1 }));
-    documentedAs('POST', WITHDRAW_QUOTATION, await withdrawAs(quoting!, { expectedRevision: 1 }));
+    clock.set(new Date('2031-01-11T08:00:00.000Z'));
+    const recovered = documentedAs('GET', QUOTATION_PATH, await readAs(quoting!));
+    expect(recovered.status).toBe(200);
+    expect(recovered.body).toEqual(withdrawn.body);
+    expect(recovered.headers['cache-control']).toContain('no-store');
+    expect((await readAs(down!)).status).toBe(204);
     clock.set(null);
 
     expect(problems).toEqual([]);

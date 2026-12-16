@@ -48,6 +48,9 @@ it('holds the original request in memory after transport loss, then clears the d
   fireEvent.submit(form);
   const retry = await screen.findByRole('button', { name: 'تکرار همان درخواست' });
   expect(submit).toHaveBeenCalledTimes(1);
+  expect(
+    screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' }).getAttribute('type'),
+  ).toBe('button');
   expect(document.body.innerHTML).not.toContain('sealed-sentinel');
   expect(screen.queryByLabelText(/قیمت واحد/)).toBeNull();
   fireEvent.click(retry);
