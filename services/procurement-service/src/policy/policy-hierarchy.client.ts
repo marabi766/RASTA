@@ -51,6 +51,7 @@ export class PolicyHierarchy {
       const base = this.env.ORGANIZATION_SERVICE_URL.replace(/\/+$/, '');
       const path = '/v1/organizations/' + encodeURIComponent(organizationIdSchema.parse(target));
       const { correlationId } = getContext();
+      if (!isServiceCorrelationId(correlationId)) throw RastaError.upstreamUnavailable(DIRECTORY);
       return await exchangeWithDeadline(
         this.env.PROCUREMENT_ORGANIZATION_REQUEST_TIMEOUT_MS,
         (signal) =>
@@ -62,15 +63,14 @@ export class PolicyHierarchy {
         async (response) => {
           if (response.redirected || (response.status !== 200 && response.status !== 404))
             throw RastaError.upstreamUnavailable(DIRECTORY);
+          // A 200 names the buyer but not the signed scope. Only a 404 body carries a correlation ID.
+          const echoedId = response.headers.get(CORRELATION_ID_HEADER);
+          if ((response.status === 200 || echoedId !== null) && echoedId !== correlationId)
+            throw RastaError.upstreamUnavailable(DIRECTORY);
           const body = await readBoundedJson(response, MAX_RESPONSE_BYTES);
           if (response.status === 404) {
             const absence = outside.parse(body);
-            const echoedId = response.headers.get(CORRELATION_ID_HEADER);
-            if (
-              absence.path !== path ||
-              absence.correlationId !== correlationId ||
-              (echoedId !== null && echoedId !== correlationId)
-            )
+            if (absence.path !== path || absence.correlationId !== correlationId)
               throw RastaError.upstreamUnavailable(DIRECTORY);
             return null;
           }

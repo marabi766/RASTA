@@ -18,6 +18,8 @@ The internal command boundary has no HTTP handler, scheduled worker or order iss
   author organization or an authorized governed organization, each equal to the selected
   organization. Only the platform queue spans organizations, limited to pending policies.
 - The hierarchy client signs the union scope or the buyer itself for a platform author.
+  A 200 must echo the forwarded correlation ID in `x-correlation-id`. The same buyer ID
+  and hierarchy version can appear in answers to requests signed for different scopes.
   A confirmed outside answer blocks use and lets reconciliation suspend a pending or active
   union policy. The provider's `Organization not found` 404 body must match the requested
   path and forwarded correlation ID. A returned correlation header must also agree.
@@ -54,7 +56,7 @@ together. These events grant no authority to issue or pay.
 
 1. Organization-service must authorize procurement for `GET /v1/organizations/{id}`.
    Its provider tests must cover signed self and descendant lookups, foreign scope,
-   and denial. Require the exact ID and hierarchy version on success.
+   and denial. Require the exact buyer ID, hierarchy version and correlation header on success.
 2. The Prisma models still need a separately authorized reversible migration. Enforce
    immutable steps and author evidence, monotonic versions, active marker consistency,
    append-only audit and its tenant/workflow/policy foreign key in PostgreSQL. Verify

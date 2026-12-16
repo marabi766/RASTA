@@ -1,4 +1,5 @@
-import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import { randomBytes } from 'node:crypto';
+import { createSystemContext, InternalTokenService, runWithContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import { SERVICE_NAME, type ProcurementEnv } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
@@ -11,6 +12,7 @@ import {
   type IdempotentRequest,
   type ClaimFence,
 } from '../shared/idempotency';
+import { PolicyHierarchy } from './policy-hierarchy.client';
 import { PolicyCommands } from './policy.commands';
 import { PolicyRepository } from './policy.repository';
 import { PurchaseOrderPolicies } from './policy.service';
@@ -207,6 +209,64 @@ function fixture() {
 }
 
 describe('policy command transactions', () => {
+  it('rejects a buyer self-confirmation replayed for a union approval without committing', async () => {
+    const { state, pending, approve, withinVersion } = fixture();
+    await approve(await pending());
+    const id = await pending();
+    const before = structuredClone(state);
+    const tokens = new InternalTokenService(randomBytes(24).toString('hex'), 'rasta-internal', 300);
+    const transport = jest.fn<Promise<Response>, Parameters<typeof fetch>>();
+    const hierarchy = new PolicyHierarchy(
+      {
+        ...env,
+        ORGANIZATION_SERVICE_URL: 'https://organization.test',
+        PROCUREMENT_ORGANIZATION_REQUEST_TIMEOUT_MS: 5000,
+      },
+      tokens,
+      transport,
+    );
+    withinVersion.mockImplementation(hierarchy.withinVersion.bind(hierarchy));
+    const body = { id: buyer, hierarchyVersion: 7 };
+    const self = Response.json(body, { headers: { 'x-correlation-id': 'corr-self' } });
+    transport.mockResolvedValueOnce(self.clone()).mockResolvedValueOnce(self);
+    await expect(
+      runWithContext(
+        createSystemContext({
+          callerService: SERVICE_NAME,
+          organizationId: buyer,
+          correlationId: 'corr-self',
+        }),
+        () => hierarchy.withinVersion(buyer, buyer),
+      ),
+    ).resolves.toBe(7);
+    await expect(approve(id, 'retry-approval')).rejects.toMatchObject({
+      status: 503,
+      code: 'UPSTREAM_UNAVAILABLE',
+    });
+    expect(structuredClone(state)).toEqual(before);
+    const requests = await Promise.all(
+      transport.mock.calls.map(async ([url, init]) => {
+        const headers = new Headers(init?.headers);
+        const claims = await tokens.verify(
+          String(headers.get('x-internal-token')),
+          'organization-service',
+        );
+        return [url, claims.organizationId, headers.get('x-correlation-id')];
+      }),
+    );
+    const path = 'https://organization.test/v1/organizations/' + buyer;
+    expect(requests).toEqual([
+      [path, buyer, 'corr-self'],
+      [path, author.organizationId, 'corr'],
+    ]);
+
+    transport.mockResolvedValueOnce(
+      Response.json(body, { headers: { 'x-correlation-id': 'corr' } }),
+    );
+    await expect(approve(id, 'retry-approval')).resolves.toEqual({ id, version: 3 });
+    expect(state.rows.map((row) => row.status)).toEqual(['RETIRED', 'ACTIVE']);
+  });
+
   it.each([false, true])(
     'rejects a stale competing approval with existing active = %s',
     async (existing) => {

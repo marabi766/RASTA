@@ -25,6 +25,9 @@ describe('purchase order policy hierarchy', () => {
     path: '/v1/organizations/' + id,
   };
   const unavailable = { status: 503, code: 'UPSTREAM_UNAVAILABLE' };
+  function confirmed(body: unknown, correlationId = 'corr'): Response {
+    return Response.json(body, { headers: { 'x-correlation-id': correlationId } });
+  }
   function check(target = id, correlationId = 'corr'): Promise<number | null> {
     return runWithContext(
       { correlationId, organizationId: 'ORG-UNRELATED' } as RequestContext,
@@ -35,7 +38,7 @@ describe('purchase order policy hierarchy', () => {
     transport.mockReset();
   });
   it('signs the author scope independently of the caller', async () => {
-    transport.mockResolvedValue(Response.json({ id, hierarchyVersion: 7 }));
+    transport.mockResolvedValue(confirmed({ id, hierarchyVersion: 7 }));
     await expect(check()).resolves.toBe(7);
     const [url, init] = transport.mock.calls[0]!;
     expect(url).toBe('https://organization.test/v1/organizations/ORG-BUYER');
@@ -53,6 +56,14 @@ describe('purchase order policy hierarchy', () => {
       purpose: 'SERVICE',
       organizationId: scope,
     });
+  });
+  it('requires a provider correlation header on success', async () => {
+    transport.mockResolvedValue(Response.json({ id, hierarchyVersion: 7 }));
+    await expect(check()).rejects.toMatchObject(unavailable);
+  });
+  it.each(['', 'corr, corr'])('refuses invalid matching IDs on success %#', async (value) => {
+    transport.mockResolvedValue(confirmed({ id, hierarchyVersion: 7 }, value));
+    await expect(check(id, value)).rejects.toMatchObject(unavailable);
   });
   it('accepts a provider 404 only for the request it answers', async () => {
     const correlationId = 'corr-first';
@@ -96,11 +107,11 @@ describe('purchase order policy hierarchy', () => {
     await expect(check()).rejects.toMatchObject(unavailable);
   });
   it.each([
-    Response.json({ id }),
-    Response.json({ id: 'ORG-OTHER', hierarchyVersion: 7 }),
-    Response.json({ id, hierarchyVersion: 0 }),
-    Response.json({ id, hierarchyVersion: 1.5 }),
-    Response.json({ id, hierarchyVersion: 7, extra: 'x'.repeat(2048) }),
+    confirmed({ id }),
+    confirmed({ id: 'ORG-OTHER', hierarchyVersion: 7 }),
+    confirmed({ id, hierarchyVersion: 0 }),
+    confirmed({ id, hierarchyVersion: 1.5 }),
+    confirmed({ id, hierarchyVersion: 7, extra: 'x'.repeat(2048) }),
     Response.json(missing, { status: 403 }),
     Response.json(missing, { status: 503 }),
     Response.json({ ...envelope, message: 'Route not found' }, { status: 404 }),
