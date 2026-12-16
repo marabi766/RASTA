@@ -100,7 +100,9 @@ export function PlaceOrderForm(props: PlaceOrderFormProps) {
   };
   return (
     <UnresolvedForm source={orderQuarantine} account={binding} scope={productId} restore={restore}>
-      {(restored) => <OrderForm {...props} initial={restored ?? IDLE_PLACE_ORDER_FORM} />}
+      {(restored) => (
+        <OrderForm key={props.submissionId} {...props} initial={restored ?? IDLE_PLACE_ORDER_FORM} />
+      )}
     </UnresolvedForm>
   );
 }
@@ -209,6 +211,12 @@ function OrderForm({
     [productId, binding, sessionMaxAgeSeconds],
   );
   const [state, action, pending] = useSlotActionState(send, initial);
+  // Each definite refusal rotates the entry's submission id. Keep missing offers
+  // above that keyed entry, only for this page's snapshot of the offers.
+  const [missing, setMissing] = useState<ReadonlySet<string>>(() => new Set());
+  if (state.kind === 'NOT_FOUND' && !missing.has(state.values.offerId)) {
+    setMissing(new Set(missing).add(state.values.offerId));
+  }
 
   if (state.kind === 'UNCONFIRMED') {
     return (
@@ -241,6 +249,7 @@ function OrderForm({
       state={state}
       values={values}
       errors={errors}
+      missing={missing}
       offers={offers}
       offerStamps={offerStamps}
       product={product}
@@ -257,6 +266,7 @@ function OrderEntry({
   state,
   values,
   errors,
+  missing,
   offers,
   offerStamps,
   product,
@@ -269,6 +279,7 @@ function OrderEntry({
   state: PlaceOrderFormState;
   values: PlaceOrderFormValues;
   errors: Partial<Record<'offerId' | 'quantity' | 'offerStamp', string>>;
+  missing: ReadonlySet<string>;
   offers: readonly Offer[];
   offerStamps: Readonly<Record<string, string>>;
   product?: PlaceOrderFormProps['product'];
@@ -282,7 +293,7 @@ function OrderEntry({
   const count = canonicalQuantity(quantity);
   const priceValid =
     offer !== undefined && offer.currency === 'IRR' && /^[0-9]+$/.test(offer.unitPriceMinor);
-  const unavailable = !offer || (state.kind === 'NOT_FOUND' && state.values.offerId === offerId);
+  const unavailable = !offer || missing.has(offerId);
   const stamp = offer ? ownText(offerStamps, offer.id) : undefined;
   const ready =
     !unavailable &&
@@ -336,7 +347,7 @@ function OrderEntry({
               انتخاب کنید
             </option>
             {offers.map((offer) => (
-              <option key={offer.id} value={offer.id}>
+              <option key={offer.id} value={offer.id} disabled={missing.has(offer.id)}>
                 {`${offer.supplierOrganizationId} — ${offer.currency === 'IRR' && /^[0-9]+$/.test(offer.unitPriceMinor) ? formatMoney(offer.unitPriceMinor) : 'قیمت نامعتبر'} — کمینه ${toPersianDigits(String(offer.minimumQuantity))} — موجودی ${toPersianDigits(String(offer.availableQuantity))}`}
               </option>
             ))}

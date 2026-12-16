@@ -185,6 +185,43 @@ beforeEach(() => {
   markAccountOpen();
 });
 
+it('keeps both missing offers disabled until a fresh page reads the offers', async () => {
+  const second = { ...OFFER, id: 'OFR_2' };
+  const props = {
+    offers: [OFFER, second],
+    offerStamps: { OFR_1: 'stamp-OFR_1', OFR_2: 'stamp-OFR_2' },
+  };
+  const { container, unmount } = loadPage(props);
+  for (const [offerId, submissionId] of [
+    [OFFER.id, KEY],
+    [second.id, 'sub_NEXTNEXTNEXTNEXTNEXTNEXTNEXTNEXTNEXTNEXT'],
+  ] as const) {
+    submit.mockResolvedValueOnce({
+      kind: 'NOT_FOUND',
+      submissionId,
+      values: { offerId, quantity: '3', offerStamp: `stamp-${offerId}` },
+    });
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: offerId } });
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '۳' } });
+    const button = screen.getByRole('button', { name: 'ثبت سفارش' });
+    expect(button).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(stored()).toBeNull();
+  }
+  expect(submit).toHaveBeenCalledTimes(2);
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
+  expect(screen.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+  expect(screen.queryByText(/جمع برآوردی:/)).toBeNull();
+  expect(container.querySelectorAll('option[value]:not([value=""]):disabled')).toHaveLength(2);
+  unmount();
+  loadPage(props);
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '3' } });
+  expect(screen.getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
+});
+
 describe('the record is a precondition of sending, and logout is final (r6)', () => {
   it('storage that refuses the PENDING entry: the action is never called, a fixed text is shown', async () => {
     const setItem = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
