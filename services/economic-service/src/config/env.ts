@@ -194,7 +194,7 @@ export const economicEnvSchema = baseEnvSchema
      */
     ECONOMIC_REWARD_CASHBACK_ENABLED: booleanEnv(false),
 
-    // Required for parts orders only. Other financial operations remain available.
+    // Selects provincial domains for financial commands and linked history.
     RASTA_PROVINCE_PROFILE: z.string().optional(),
 
     /**

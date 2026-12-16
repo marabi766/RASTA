@@ -1,4 +1,4 @@
-import { RastaError } from '@rasta/nest-common';
+import type { TransactionType } from '../generated/prisma';
 import { z } from 'zod';
 
 // Local boundary for the deployment profile until @rasta/config ships the provincial registry.
@@ -58,8 +58,10 @@ export function moduleSelected(
   );
 }
 
-export function assertPartsEnabled(profile: ProvinceProfileInput): void {
-  if (!moduleSelected(profile, 'parts')) {
-    throw RastaError.forbidden('Parts orders are disabled for this deployment');
-  }
+/** Core payment history survives module changes. No legacy or unknown domain is implicit. */
+export function visibleTransactionTypes(profile: ProvinceProfileInput): TransactionType[] {
+  const types: TransactionType[] = ['WALLET_TOP_UP'];
+  if (moduleSelected(profile, 'parts')) types.push('MARKETPLACE_ORDER');
+  if (moduleSelected(profile, 'procurement')) types.push('PROCUREMENT_ORDER');
+  return types;
 }

@@ -68,7 +68,9 @@ describe.each([
       ...(includeIncoming
         ? { OR: [{ organizationId }, { counterpartyOrganizationId: organizationId }] }
         : { organizationId }),
-      transactionType: { not: order },
+      transactionType: {
+        in: profile === rfq ? ['WALLET_TOP_UP', 'PROCUREMENT_ORDER'] : ['WALLET_TOP_UP'],
+      },
     };
 
     it('checks party access and selection before escrow proof', async () => {
@@ -118,6 +120,23 @@ describe.each([
 );
 
 it.each([
+  [parts, 'PROCUREMENT_ORDER'],
+  [rewards, 'PROCUREMENT_ORDER'],
+  [parts, 'MAINTENANCE_SERVICE'],
+  [parts, 'LOGISTICS'],
+  [parts, 'CONSTRUCTION_STATEMENT'],
+  [parts, 'FUTURE_TYPE'],
+] as const)('conceals excluded history under %s for %s', async (profile, transactionType) => {
+  const { service, proof, findUnique } = fixture(profile);
+  findUnique.mockResolvedValue({ ...retained, transactionType });
+  await runWithContext(admin(payee), async () => {
+    await expect(service.get(retained.id)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+  expect(proof).not.toHaveBeenCalled();
+});
+
+it.each([
+  { profile: rewards, transactionType: 'WALLET_TOP_UP' },
   { profile: parts, transactionType: order },
   { profile: rfq, transactionType: 'PROCUREMENT_ORDER' },
 ])(
@@ -136,10 +155,12 @@ it.each([
         hasMore: true,
       });
     });
-    const scope =
-      profile === parts
-        ? { organizationId: payer }
-        : { organizationId: payer, transactionType: { not: order } };
+    const scope = {
+      organizationId: payer,
+      transactionType: {
+        in: profile === rewards ? ['WALLET_TOP_UP'] : ['WALLET_TOP_UP', transactionType],
+      },
+    };
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { AND: [scope, {}] }, take: 2 }),
     );

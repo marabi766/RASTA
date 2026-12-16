@@ -383,11 +383,6 @@ export class SettlementService {
     const transaction = await this.transactions.lockForUpdate(tx, transactionId);
     if (!transaction) throw RastaError.notFound('Transaction', transactionId);
 
-    // The state machine is the gate. `PENDING_SETTLEMENT` is only reachable
-    // once the authorising fact arrived, and `DISPUTED` has no edge to
-    // `SETTLED` at all (docs/10 § 10.5, § 10.12).
-    const target = nextStatus(transactionId, transaction.status, 'SETTLE');
-
     // Whose books the journal goes on, when that is not the organization the
     // request acts for: a system administrator acting for another one, or a
     // union administrator for an organization of its union's subtree
@@ -400,6 +395,11 @@ export class SettlementService {
     );
 
     this.assertSettlementEnabled(transaction.transactionType);
+
+    // The state machine is the gate. `PENDING_SETTLEMENT` is only reachable
+    // once the authorising fact arrived, and `DISPUTED` has no edge to
+    // `SETTLED` at all (docs/10 § 10.5, § 10.12).
+    const target = nextStatus(transactionId, transaction.status, 'SETTLE');
 
     // Hoisted to a local so the narrowing survives the awaits below. A
     // top-up has no counterparty and never reaches settlement; anything else

@@ -12,6 +12,7 @@ import {
 } from './transaction.repository';
 import { nextStatus } from './state-machine';
 import {
+  ORDER_OBLIGATION_TYPE,
   assertMayDisputeDirectly,
   assertMayRefund,
   assertTransactionVisible,
@@ -31,7 +32,7 @@ import { ECONOMIC_EVENTS } from '../events/events';
 import { financialTransactionDuration, transactionsCreatedTotal } from '../observability/metrics';
 import { canonicalText } from '../shared/canonical';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { moduleSelected } from '../config/province-profile';
+import { visibleTransactionTypes } from '../config/province-profile';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import {
   assertOrderProvider,
@@ -43,6 +44,9 @@ import { databaseNow } from '../shared/database-clock';
 import type { BusinessLine, Prisma, TransactionStatus, TransactionType } from '../generated/prisma';
 import {
   BUSINESS_LINE_REQUIRED_MESSAGE,
+  mayRecordSource,
+  ORDER_SOURCE_TYPE,
+  RECORDED_SOURCE_REFUSAL,
   mayRecordWithoutLine,
   refuseUnfencedOrderHold,
 } from './recorded-sources';
@@ -84,6 +88,20 @@ export class TransactionService {
     return this.provider.simulated === true;
   }
 
+  // Recheck the same rules before consulting a retained key and before writing.
+  assertCanCreate(dto: CreateTransactionDto): void {
+    this.assertCreationEnabled(dto.transactionType);
+    if (
+      !mayRecordSource(getContext(), dto.sourceType, dto.transactionType) ||
+      (dto.transactionType === ORDER_OBLIGATION_TYPE &&
+        (dto.sourceType !== ORDER_SOURCE_TYPE || !dto.sourceReference))
+    ) {
+      throw RastaError.validation([
+        { path: 'sourceType', code: 'custom', message: RECORDED_SOURCE_REFUSAL },
+      ]);
+    }
+  }
+
   assertCreationEnabled(transactionType: string): void {
     assertOrderProvider(transactionType, this.provider, this.env.RASTA_PROVINCE_PROFILE);
   }
@@ -109,6 +127,7 @@ export class TransactionService {
     answer?: IdempotentAnswer<TransactionDetail>,
   ): Promise<TransactionDetail> {
     const organizationId = getOrganizationId();
+    this.assertCanCreate(dto);
     const actor = getContext().userId ?? SERVICE_NAME;
     const grossAmountMinor = parseMinor(dto.grossAmountMinor, 'grossAmountMinor');
 
@@ -130,8 +149,6 @@ export class TransactionService {
     ) {
       throw new RastaError(ERROR_CODES.BUSINESS_LINE_REQUIRED, BUSINESS_LINE_REQUIRED_MESSAGE);
     }
-
-    this.assertCreationEnabled(dto.transactionType);
 
     // Resolved *before* the transaction opens, and that placement is the fix
     // for a real defect the concurrency suite caught: `getOrOpen` opens its own
@@ -832,6 +849,7 @@ export class TransactionService {
   /** Resolve the payer's creation independently of any ID in the cached answer. */
   async creationReplayEvidence(key: string, dto: CreateTransactionDto): Promise<TransactionRow> {
     const organizationId = getOrganizationId();
+    this.assertCanCreate(dto);
     const row = await this.repository.findByIdempotencyKey(organizationId, key);
     if (
       !row ||
@@ -851,7 +869,6 @@ export class TransactionService {
       throw RastaError.internal('Inconsistent transaction creation evidence');
     }
     assertTransactionVisible(row);
-    this.assertCreationEnabled(row.transactionType);
 
     // Reconstruct the original snapshot. Settlement can change the amounts on
     // the legs, and a later dispute or refund must never appear in a 201.
@@ -1031,7 +1048,9 @@ export class TransactionService {
     // names nothing is just that text (S-09). A path id is in the logged path.
     if (!transaction) throw RastaError.notFound('Transaction');
     assertTransactionVisible(transaction);
-    assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
+    if (transaction.transactionType !== 'WALLET_TOP_UP') {
+      assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
+    }
     const proven =
       transaction.status === 'HELD' ? await this.repository.heldProven([id], client) : null;
     return { ...transaction, heldProven: proven?.has(id) === true };
@@ -1043,8 +1062,8 @@ export class TransactionService {
     nextCursor: string | null;
     hasMore: boolean;
   }> {
-    const partsEnabled = moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts');
-    const page = await this.repository.list(getOrganizationId(), filter, partsEnabled);
+    const types = visibleTransactionTypes(this.env.RASTA_PROVINCE_PROFILE);
+    const page = await this.repository.list(getOrganizationId(), filter, types);
     const heldIds = page.items.filter((row) => row.status === 'HELD').map((row) => row.id);
     const proven = heldIds.length ? await this.repository.heldProven(heldIds) : new Set<string>();
     return {

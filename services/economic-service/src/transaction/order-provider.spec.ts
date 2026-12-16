@@ -11,6 +11,8 @@ import { TransactionController } from './transaction.controller';
 import { TransactionService } from './transaction.service';
 
 const parts = { provinceId: 'sample', modules: ['parts'] };
+const procurement = { provinceId: 'sample', modules: ['procurement'] };
+const allOrders = { provinceId: 'sample', modules: ['parts', 'procurement', 'rfq'] };
 const rewards = { provinceId: 'sample', modules: ['rewards'] };
 const disabled = { code: 'FORBIDDEN', message: 'Parts orders are disabled for this deployment' };
 const order = 'MARKETPLACE_ORDER';
@@ -246,27 +248,34 @@ it.each([
   },
 );
 
-it('blocks disabled order obligations before looking up an event duplicate', async () => {
-  const { service, tx, repository, expectNoEffects } = fixture(rewards);
-  await runWithContext(saga, async () => {
-    await expect(
-      service.recordAuthorisedObligation(tx as never, {
-        organizationId: payer,
-        counterpartyOrganizationId: payee,
-        transactionType: order,
-        businessLine: null,
-        grossAmountMinor: 1000n,
-        currency: 'IRR',
-        occurredAt: new Date('2026-01-01T00:00:00Z'),
-        sourceType: 'ORDER',
-        sourceReference: 'ORD_1',
-        causationId: 'EVT_1',
-      }),
-    ).rejects.toMatchObject(disabled);
-  });
-  expect(repository.findBySource).not.toHaveBeenCalled();
-  expectNoEffects();
-});
+it.each([
+  [order, 'ORDER'],
+  ['MAINTENANCE_SERVICE', 'MAINTENANCE'],
+  ['CONSTRUCTION_STATEMENT', 'STATEMENT'],
+] as const)(
+  'blocks disabled %s obligations before looking up an event duplicate',
+  async (transactionType, sourceType) => {
+    const { service, tx, repository, expectNoEffects } = fixture(rewards);
+    await runWithContext(saga, async () => {
+      await expect(
+        service.recordAuthorisedObligation(tx as never, {
+          organizationId: payer,
+          counterpartyOrganizationId: payee,
+          transactionType,
+          businessLine: null,
+          grossAmountMinor: 1000n,
+          currency: 'IRR',
+          occurredAt: new Date('2026-01-01T00:00:00Z'),
+          sourceType,
+          sourceReference: 'ORD_1',
+          causationId: 'EVT_1',
+        }),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    });
+    expect(repository.findBySource).not.toHaveBeenCalled();
+    expectNoEffects();
+  },
+);
 
 it('refuses disabled creation before claiming a key or replaying a terminal refusal', async () => {
   const { service, expectNoEffects } = fixture(rewards);
@@ -321,8 +330,8 @@ it.each([parts, rewards])('conceals other tenants’ orders under %s', async (pr
 
 it.each<[ProvinceProfileInput, string]>([
   [parts, order],
-  [rewards, 'PROCUREMENT_ORDER'],
-  [undefined, 'MAINTENANCE_SERVICE'],
+  [procurement, 'PROCUREMENT_ORDER'],
+  [JSON.stringify(allOrders), 'PROCUREMENT_ORDER'],
 ])('allows eligible refund access under %s for %s', async (profile, transactionType) => {
   const { service, wallets, settle } = fixture(profile, transactionType);
   const stop = new Error('test stops at the wallet boundary');
@@ -365,8 +374,66 @@ function commandFixture(
       return controller.resolveDispute(id, key, { resolution: 'resolved' });
     return controller[command](id, key, { reason: 'requested' });
   };
-  return { ...setup, issue, run, claim, release };
+  return { ...setup, controller, issue, run, claim, release };
 }
+
+it.each<[ProvinceProfileInput, string]>([
+  [parts, 'PROCUREMENT_ORDER'],
+  [rewards, 'PROCUREMENT_ORDER'],
+  [undefined, 'PROCUREMENT_ORDER'],
+  ['{', 'PROCUREMENT_ORDER'],
+  [{ provinceId: 'sample', modules: ['rfq'] }, 'PROCUREMENT_ORDER'],
+  [allOrders, 'MAINTENANCE_SERVICE'],
+  [allOrders, 'LOGISTICS'],
+  [allOrders, 'CONSTRUCTION_STATEMENT'],
+])('denies %s without consulting retained keys or moving money for %s', async (profile, type) => {
+  const { controller, service, issue, settle, settlements, run, claim, grantFor, expectNoEffects } =
+    commandFixture(profile, 'retained', type);
+  const input = createTransactionSchema.parse({
+    transactionType: type,
+    counterpartyOrganizationId: payee,
+    grossAmountMinor: '1000',
+    holdFunds: true,
+  });
+  const denied = { code: 'FORBIDDEN' };
+  await runWithContext(admin(payer), async () => {
+    await expect(controller.create(key, input)).rejects.toMatchObject(denied);
+    await expect(service.create(input)).rejects.toMatchObject(denied);
+    await expect(service.assertMayReplay(id, 'READ')).rejects.toMatchObject(denied);
+    for (const command of commands) await expect(issue(command)).rejects.toMatchObject(denied);
+    await expect(settle()).rejects.toMatchObject(denied);
+    await expect(settlements.settle(id, 'USR_1')).rejects.toMatchObject(denied);
+  });
+  await runWithContext(admin(payee), async () => {
+    await expect(service.refund(id, 'refund')).rejects.toMatchObject(denied);
+  });
+  await runWithContext(admin('ORG-OTHER'), async () => {
+    await expect(service.assertMayReplay(id, 'READ')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+  expect(run).not.toHaveBeenCalled();
+  expect(claim).not.toHaveBeenCalled();
+  expect(grantFor).not.toHaveBeenCalled();
+  expectNoEffects();
+});
+
+it.each([
+  { caller: admin(payer), sourceType: undefined, sourceReference: undefined },
+  { caller: admin(payer), sourceType: 'CUSTOM', sourceReference: 'ORD_1' },
+  { caller: admin(payer), sourceType: 'ORDER', sourceReference: 'ORD_1' },
+  { caller: saga, sourceType: 'ORDER', sourceReference: undefined },
+])('requires the marketplace owner and order reference before replay %#', async (input) => {
+  const { controller, service, run, claim, expectNoEffects } = commandFixture(parts, 'retained');
+  const { caller, ...source } = input;
+  const request = createTransactionSchema.parse({ ...dto, ...source });
+  await runWithContext(caller, async () => {
+    const invalid = { code: 'VALIDATION_FAILED' };
+    await expect(controller.create(key, request)).rejects.toMatchObject(invalid);
+    await expect(service.create(request)).rejects.toMatchObject(invalid);
+  });
+  expect(run).not.toHaveBeenCalled();
+  expect(claim).not.toHaveBeenCalled();
+  expectNoEffects();
+});
 
 describe('settlement authorization before key access', () => {
   describe.each(['fresh', 'conflicting', 'retained'] as const)('%s key', (state) => {
@@ -1344,9 +1411,9 @@ describe.each(commands)('%s authorization before key access', (command) => {
 
   it.each(['fresh', 'retained'] as const)('rechecks authority after a %s claim', async (state) => {
     const { issue, hierarchy, repository, claim, release, expectNoEffects } = commandFixture(
-      parts,
+      procurement,
       state,
-      'MAINTENANCE_SERVICE',
+      'PROCUREMENT_ORDER',
     );
     hierarchy.withinVersion.mockResolvedValueOnce({ hierarchyVersion: 1 });
     await runWithContext(union, async () => {

@@ -11,12 +11,8 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { AllowService, RastaError, Roles, getContext, zodPipe } from '@rasta/nest-common';
-import {
-  mayRecordSource,
-  RECORDED_SOURCE_REFUSAL,
-  refusesUnfencedOrderHold,
-} from './recorded-sources';
+import { AllowService, RastaError, Roles, zodPipe } from '@rasta/nest-common';
+import { refusesUnfencedOrderHold } from './recorded-sources';
 import { TransactionService, type TransactionDetail } from './transaction.service';
 import { IdempotencyStore, targeted, type TerminalRefusals } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
@@ -177,6 +173,8 @@ export class TransactionController {
   @ApiOperation({
     summary: 'Record an obligation, optionally holding the funds for it',
     description:
+      'Only selected parts and procurement orders are accepted. Marketplace orders require ' +
+      'marketplace-service and an ORDER source with its order reference. ' +
       'With `holdFunds=true` the money is moved into escrow in the same transaction, so there ' +
       'is no window in which the obligation exists and the funds are still spendable. ' +
       'Refused with 422 INSUFFICIENT_BALANCE if the wallet cannot cover it — and the whole ' +
@@ -197,16 +195,9 @@ export class TransactionController {
     @Body(canonicalBodyPipe(createTransactionSchema)) dto: CreateTransactionDto,
   ): Promise<TransactionDetailView> {
     assertNotAuditor();
-    // With the schema's rule, and like it before any replay: a source type
-    // its owner records (`ORDER`) is that owner's alone (recorded-sources.ts).
-    if (!mayRecordSource(getContext(), dto.sourceType, dto.transactionType)) {
-      throw RastaError.validation([
-        { path: 'sourceType', code: 'custom', message: RECORDED_SOURCE_REFUSAL },
-      ]);
-    }
+    // Even a terminal refusal can replay without a transaction row.
+    this.transactions.assertCanCreate(dto);
     const key = requireIdempotencyKey(idempotencyKey);
-    // A terminal refusal can replay without a transaction row.
-    this.transactions.assertCreationEnabled(dto.transactionType);
 
     return this.idempotency.run(
       'POST /v1/transactions',

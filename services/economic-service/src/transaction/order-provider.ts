@@ -1,12 +1,21 @@
 import { RastaError } from '@rasta/nest-common';
 import { ORDER_OBLIGATION_TYPE } from '../access/access';
-import { assertPartsEnabled, type ProvinceProfileInput } from '../config/province-profile';
+import { visibleTransactionTypes, type ProvinceProfileInput } from '../config/province-profile';
 import type { PaymentProvider } from '../payment/provider';
 
 export type ProviderMode = Pick<PaymentProvider, 'simulated'>;
 
 export function assertOrderSelection(transactionType: string, profile: ProvinceProfileInput): void {
-  if (transactionType === ORDER_OBLIGATION_TYPE) assertPartsEnabled(profile);
+  if (
+    transactionType === 'WALLET_TOP_UP' ||
+    !visibleTransactionTypes(profile).some((type) => type === transactionType)
+  ) {
+    throw RastaError.forbidden(
+      transactionType === ORDER_OBLIGATION_TYPE
+        ? 'Parts orders are disabled for this deployment'
+        : 'This transaction type is disabled for this deployment',
+    );
+  }
 }
 
 // The marketplace preflight may have seen a different provider or instance.
@@ -16,7 +25,7 @@ export function assertOrderProvider(
   profile: ProvinceProfileInput,
 ): void {
   assertOrderSelection(transactionType, profile);
-  if (transactionType === ORDER_OBLIGATION_TYPE && provider.simulated !== true) {
+  if (provider.simulated !== true) {
     throw RastaError.upstreamUnavailable('simulated-payment-provider');
   }
 }

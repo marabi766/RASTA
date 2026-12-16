@@ -1,6 +1,5 @@
 import { Injectable } from '@nestjs/common';
 import { runUnscoped } from '@rasta/nest-common';
-import { ORDER_OBLIGATION_TYPE } from '../access/access';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type {
   BusinessLine,
@@ -291,7 +290,7 @@ export class TransactionRepository {
   async list(
     organizationId: string,
     filter: TransactionFilter,
-    partsEnabled: boolean,
+    transactionTypes: TransactionType[],
   ): Promise<{ items: TransactionRow[]; nextCursor: string | null; hasMore: boolean }> {
     const window: Prisma.TransactionWhereInput = {
       ...(filter.status ? { status: filter.status } : {}),
@@ -318,7 +317,7 @@ export class TransactionRepository {
       ...(filter.includeIncoming
         ? { OR: [{ organizationId }, { counterpartyOrganizationId: organizationId }] }
         : { organizationId }),
-      ...(partsEnabled ? {} : { transactionType: { not: ORDER_OBLIGATION_TYPE } }),
+      transactionType: { in: transactionTypes },
     };
 
     const read = async () => {

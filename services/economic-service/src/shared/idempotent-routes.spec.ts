@@ -170,7 +170,10 @@ function keyStore(now: Date) {
   const prisma = { transaction, client: { idempotencyKey, $transaction: transaction } } as never;
   const env = {
     ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
-    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
+    RASTA_PROVINCE_PROFILE: JSON.stringify({
+      provinceId: 'sample',
+      modules: ['parts', 'procurement'],
+    }),
   } as never;
   return { record, idempotencyKey, prisma, env, purge, tx };
 }
@@ -210,7 +213,7 @@ describe.each(['dispute', 'resolveDispute'] as const)('transaction %s retries', 
       id,
       organizationId: payer,
       counterpartyOrganizationId: payee,
-      transactionType: principal === caller ? 'MARKETPLACE_ORDER' : 'MAINTENANCE_SERVICE',
+      transactionType: principal === caller ? 'MARKETPLACE_ORDER' : 'PROCUREMENT_ORDER',
       businessLine: null,
       status: resolving ? 'DISPUTED' : 'HELD',
       fundsHeld: true,
@@ -586,7 +589,7 @@ describe('transaction creation retries', () => {
       expect(ledger.enqueue).toHaveBeenCalledTimes(2);
       expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(expiredClaims);
     }
-    return { issue, row, record, repository, ledger, wallets, expectOneEffect, purge, tx };
+    return { issue, row, record, repository, ledger, wallets, expectOneEffect, purge, tx, env };
   }
 
   it('replays the original 201 after settlement with just one hold and balanced journal', async () => {
@@ -722,8 +725,8 @@ describe('transaction creation retries', () => {
     expectOneEffect();
   });
 
-  it('replays a payer-only creation without a hold for the same principal', async () => {
-    const { issue, wallets, ledger, repository } = fixture();
+  it('rechecks selection before replaying a retained procurement receipt', async () => {
+    const { issue, wallets, ledger, repository, env, record } = fixture();
     const admin = {
       ...caller,
       authType: 'USER' as const,
@@ -734,7 +737,7 @@ describe('transaction creation retries', () => {
       roles: ['SYSTEM_ADMIN'],
     };
     const dto = createTransactionSchema.parse({
-      transactionType: 'MAINTENANCE_SERVICE',
+      transactionType: 'PROCUREMENT_ORDER',
       grossAmountMinor: '100',
     });
     const original = await issue(dto, admin);
@@ -742,6 +745,18 @@ describe('transaction creation retries', () => {
       status: 'CREATED',
       heldProven: false,
       legs: [{ role: 'PAYER' }],
+    });
+    const receipt = { ...record };
+    for (const modules of [['rewards'], ['parts']]) {
+      Object.assign(env, {
+        RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules }),
+      });
+      await expect(issue(dto, admin)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(record).toStrictEqual(receipt);
+      expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
+    }
+    Object.assign(env, {
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['procurement'] }),
     });
     await expect(issue(dto, { ...admin, subject: 'another' })).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
