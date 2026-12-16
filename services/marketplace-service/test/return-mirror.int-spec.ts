@@ -147,7 +147,10 @@ describe('return mirror (RUN-005 PR 3)', () => {
 
   function mirrorWith(rules: { partialDispatchAllowed: boolean }) {
     return new ReturnMirrorConsumer(
-      null,
+      // These database cases drive an enabled handler directly, without subscribing to Kafka.
+      () => {
+        throw new Error('Unexpected broker subscription in a direct delivery test');
+      },
       prisma,
       new ReturnRepository(prisma),
       wiring.events,

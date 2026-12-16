@@ -7,7 +7,8 @@ import {
   type OutboxStopOptions,
 } from '@rasta/nest-common';
 import type { Logger } from '@rasta/logging';
-import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
+import { brokerConnectionIsAuthenticated, SERVICE_NAME, type MarketplaceEnv } from '../config/env';
+import { returnShipmentsSelected } from '../config/return-shipments';
 import { MARKETPLACE_EVENTS } from '../events/events';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { returnMirrorEventsTotal, returnTransitionsTotal } from '../observability/metrics';
@@ -28,21 +29,30 @@ export const RETURN_MIRROR_CONSUMED_TOPICS = ['rasta.inventory.v1'] as const;
 export const MARKETPLACE_DEAD_LETTER_TOPIC = 'rasta.marketplace.v1.dlq';
 
 /** Built by the module; `null` while the consumer is disabled. Same shape as supplier-service's. */
-export type EventConsumerFactory = (handler: EventHandler) => EventConsumer;
+type Subscription = Pick<EventConsumer, 'start' | 'stop'>;
+export type EventConsumerFactory = (handler: EventHandler) => Subscription;
 
 /** Logged at startup while the consumer is off — which is the default. */
 export const RETURN_MIRROR_DISABLED =
-  'Return mirror not started: MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED is false (the default). ' +
+  'Return mirror not started: requires MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED and a valid ' +
+  'RASTA_PROVINCE_PROFILE selecting return-shipments. ' +
   'It moves a buyer’s return request on an inventory-service event in the supplier’s name; ' +
   'enabling it is a deployment decision, allowed only over this service’s own SASL credential and ' +
   'TLS to a broker that enforces per-topic ACLs (ADR-061 § 3, RUN-006).';
 
-/** The broker-facing half, or `null` — no subscription at all — unless the flag is on. */
+/** Snapshot permission before joining the group. Disabled deployments leave offsets untouched. */
 export function returnMirrorConsumerFactory(
-  env: Pick<MarketplaceEnv, 'MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED'>,
+  env: Pick<
+    MarketplaceEnv,
+    'MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED' | 'RASTA_PROVINCE_PROFILE'
+  > &
+    Parameters<typeof brokerConnectionIsAuthenticated>[0],
   build: EventConsumerFactory,
 ): EventConsumerFactory | null {
-  return env.MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED ? build : null;
+  if (!env.MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED || !brokerConnectionIsAuthenticated(env)) {
+    return null;
+  }
+  return returnShipmentsSelected(env.RASTA_PROVINCE_PROFILE) ? build : null;
 }
 
 /** Thrown for a step that arrived before the one it follows: retried, never applied early. */
@@ -96,7 +106,7 @@ const SHIPMENT_INDEX = 'ux_return_request_shipment';
  * hashed, so even a lost marker cannot record a step twice.
  */
 export class ReturnMirrorConsumer {
-  private consumer?: EventConsumer;
+  private consumer?: Subscription;
 
   constructor(
     private readonly consumerFactory: EventConsumerFactory | null,
@@ -127,6 +137,8 @@ export class ReturnMirrorConsumer {
 
   /** One event. Public so a test can drive it without a broker. */
   async handle(envelope: EventEnvelope): Promise<HandlerOutcome> {
+    // Even a direct delivery must not enter a transaction while this deployment is disabled.
+    if (!this.consumerFactory) return 'SKIPPED';
     let step: MirrorStep | null;
     try {
       step = mirrorStepOf(envelope);

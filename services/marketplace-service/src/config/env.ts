@@ -148,6 +148,9 @@ export const marketplaceEnvSchema = baseEnvSchema
      */
     MARKETPLACE_RETURN_WINDOW_DAYS: z.coerce.number().int().min(1).max(730).optional(),
 
+    /** Trusted deployment input. The return mirror requires an explicit return-shipments selection. */
+    RASTA_PROVINCE_PROFILE: z.string().optional(),
+
     /**
      * The return mirror (RUN-005 PR 3): consumes inventory-service's `RETURN_SHIPMENT_*` events
      * and moves the buyer's request through IN_TRANSIT … RESOLVED. **Off by default, and it fails
@@ -263,6 +266,7 @@ export function brokerConnectionIsAuthenticated(
     !env.KAFKA_ALLOW_PLAINTEXT &&
     env.KAFKA_SSL &&
     kafkaSaslConfigured(env) &&
+    env.SERVICE_NAME === SERVICE_NAME &&
     env.KAFKA_SASL_USERNAME === env.SERVICE_NAME
   );
 }
