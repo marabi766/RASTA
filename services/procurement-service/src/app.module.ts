@@ -101,8 +101,8 @@ function denyDisabledRfq(): never {
   throw RastaError.forbidden(MODULE_DISABLED);
 }
 
-// Keep the controllers resolvable for authenticated denials without building RfqService
-// or its live membership client. A new public operation must also fail closed here.
+// Keep the controllers resolvable for authenticated denials without constructing RFQ
+// or quotation services. A new public operation must also fail closed here.
 const disabledRfqService = Object.freeze({
   issue: denyDisabledRfq,
   assertIssueVisible: denyDisabledRfq,
@@ -112,6 +112,13 @@ const disabledRfqService = Object.freeze({
   cancel: denyDisabledRfq,
   assertCommandVisible: denyDisabledRfq,
 } satisfies Pick<RfqService, keyof RfqService>);
+
+const disabledQuotationService = Object.freeze({
+  requestHasher: denyDisabledRfq,
+  put: denyDisabledRfq,
+  withdraw: denyDisabledRfq,
+  assertReplayVisible: denyDisabledRfq,
+} satisfies Pick<QuotationService, keyof QuotationService>);
 
 /** The opening controller and its membership dependency must be installed together. */
 export interface RfqOpeningRegistration {
@@ -351,13 +358,10 @@ export class ProcurementUpkeep {
         }),
     },
 
-    // ADR-070 § 3, plan PR 6: RFQs, their invitees' standing (supplier-service, fail closed) and
-    // their sealing keys (wrapped by PROCUREMENT_RFQ_KEKS; none configured, no RFQ is issued).
+    // The close worker stays available for lifecycle management across profiles.
     RfqRepository,
     RfqClose,
     RfqCloseService,
-    SupplierStandingClient,
-    { provide: SUPPLIER_STANDING, useExisting: SupplierStandingClient },
     {
       provide: RFQ_KEY_PROVIDER,
       inject: [ENV, ProcurementSelection],
@@ -366,9 +370,6 @@ export class ProcurementUpkeep {
           ? new EnvKekProvider(env.PROCUREMENT_RFQ_KEKS, env.PROCUREMENT_RFQ_KEK_CURRENT)
           : new EnvKekProvider(undefined, undefined),
     },
-    // ADR-070 § 4, plan PR 8: an invited supplier's sealed quotation and the RFQ's receipt chain.
-    QuotationRepository,
-    QuotationService,
     {
       provide: RfqCloseSweeper,
       inject: [RfqRepository, RfqCloseService, ENV],
@@ -523,14 +524,27 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
   static forRoot(env: ProcurementRuntimeEnv, opening?: RfqOpeningRegistration): DynamicModule {
     // Keep routes mounted for authenticated 403s. The same explicit list scopes ProvinceGuard.
     const selection = new ProcurementSelection(env, opening);
+    // Both issuing an RFQ and sealing a quotation require live supplier standing (ADR-070).
+    const rfqProviders: Provider[] = selection.rfq
+      ? [
+          SupplierStandingClient,
+          { provide: SUPPLIER_STANDING, useExisting: SupplierStandingClient },
+          RfqService,
+          QuotationRepository,
+          QuotationService,
+          ...(opening ? [opening.memberships, ...opening.providers] : []),
+        ]
+      : [
+          { provide: RfqService, useValue: disabledRfqService },
+          { provide: QuotationService, useValue: disabledQuotationService },
+        ];
     return {
       module: AppModule,
       controllers: [...selection.rfqControllers],
       providers: [
         { provide: ENV, useValue: env },
         { provide: ProcurementSelection, useValue: selection },
-        selection.rfq ? RfqService : { provide: RfqService, useValue: disabledRfqService },
-        ...(selection.rfq && opening ? [opening.memberships, ...opening.providers] : []),
+        ...rfqProviders,
       ],
     };
   }

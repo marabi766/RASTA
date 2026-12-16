@@ -35,14 +35,17 @@ import { rfqCloseDue, windowSweepDue } from './observability/metrics';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { PrismaService } from './prisma/prisma.service';
+import { QuotationRepository } from './quotation/quotation.repository';
+import { QuotationService } from './quotation/quotation.service';
 import { criteriaDigest, rfqViewSchema, TOTAL_WEIGHT_BP, type Criterion } from './rfq/dto';
 import { EnvKekProvider } from './rfq/key-provider';
 import { RfqCloseSweeper } from './rfq/rfq-close.sweeper';
 import { RfqRepository, type RfqPageFilter } from './rfq/rfq.repository';
 import { RfqService } from './rfq/rfq.service';
+import { SupplierStandingClient } from './rfq/supplier-standing.client';
 import { DatabaseClock } from './shared/clock';
 import { IdempotencyStore } from './shared/idempotency';
-import { ENV, LOGGER, RFQ_KEY_PROVIDER } from './tokens';
+import { ENV, LOGGER, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from './tokens';
 
 const now = new Date('2026-12-01T00:00:00Z');
 const upkeepIntervalMs = 30_000;
@@ -367,6 +370,9 @@ it('boots without the RFQ service or opening dependencies when only procurement 
   const rfqs = app.get(RfqService);
   expect(rfqs).not.toBeInstanceOf(RfqService);
   await expect(async () => rfqs.getRfq(rfqId)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  expect(() => app.get(QuotationService).requestHasher()).toThrow(
+    expect.objectContaining({ code: 'FORBIDDEN' }),
+  );
   const response = await client({ app }, firstBuyer)
     .openQuotations('RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA', { expectedVersion: 1 })
     .expect(403);
@@ -633,6 +639,16 @@ it.each(deployments)(
     const rfqStatus = rfqs ? 400 : 403;
     running = app;
     expect(app.get(RfqService) instanceof RfqService).toBe(rfqs);
+    expect(app.get(QuotationService) instanceof QuotationService).toBe(rfqs);
+    if (rfqs) {
+      expect(app.get(SUPPLIER_STANDING)).toBe(app.get(SupplierStandingClient));
+      expect(app.get(QuotationRepository)).toBeInstanceOf(QuotationRepository);
+    } else {
+      for (const token of [SupplierStandingClient, SUPPLIER_STANDING, QuotationRepository]) {
+        expect(() => app.get(token)).toThrow(/could not find/i);
+      }
+      await client({ app }, firstBuyer).rfq(rfqId).expect(403);
+    }
     // The guard must keep the selection used at boot, even if the environment changes.
     process.env.RASTA_PROVINCE_PROFILE = '{}';
     const api = request(app.getHttpServer());
@@ -645,6 +661,10 @@ it.each(deployments)(
         .expect(demandStatus);
     }
     await api.get('/v1/rfqs?limit=bad').set('Authorization', bearer).expect(rfqStatus);
+    await api
+      .put(`/v1/rfqs/${rfqId}/quotations/mine`)
+      .set('Authorization', `Bearer ${actor(bidderId, ['SUPPLIER'])}`)
+      .expect(rfqStatus);
     for (const [path, status] of [
       ['/v1/aggregation-settings', demandStatus],
       ['/v1/aggregations/A1/rfq', rfqStatus],
