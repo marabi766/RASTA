@@ -2,7 +2,8 @@
  * @jest-environment node
  */
 import type { WebSession } from './session';
-import { drawnOfferVersion, stampOffer } from './offer-stamp';
+import { signPayload } from './signed-payload';
+import { drawnOffer, offerTermsDigest, stampOffer } from './offer-stamp';
 import { actingAccessToken } from '@/test/session-token';
 
 /**
@@ -28,43 +29,88 @@ const session = (overrides: Partial<WebSession> = {}): WebSession =>
     ...overrides,
   }) as WebSession;
 
-const OFFER = { id: 'OFR_SEED_AGGREGATE_D2', version: 3 };
+const OFFER = {
+  id: 'OFR_SEED_AGGREGATE_D2',
+  version: 3,
+  productId: 'PRD_TEST',
+  supplierOrganizationId: 'ORG-TEST-SUPPLIER',
+  unitPriceMinor: '100',
+  currency: 'IRR',
+};
 
 describe('an offer stamp', () => {
   it('gives back the version the page drew, for the offer it was drawn for', () => {
-    expect(drawnOfferVersion(session(), stampOffer(session(), OFFER), OFFER.id)).toBe(3);
-  });
-
-  it('is not another offer’s stamp: a stamp moved to another offer sends nothing', () => {
-    expect(drawnOfferVersion(session(), stampOffer(session(), OFFER), 'OFR_OTHER')).toBeNull();
+    expect(drawnOffer(session(), stampOffer(session(), OFFER), OFFER.id)).toEqual({
+      offerId: OFFER.id,
+      version: OFFER.version,
+      termsDigest: offerTermsDigest(OFFER),
+    });
   });
 
   it.each([
+    { productId: 'PRD_OTHER' },
+    { supplierOrganizationId: 'ORG-OTHER' },
+    { unitPriceMinor: '900' },
+    { currency: 'USD' },
+  ])('binds the displayed terms independently of the offer version (%p)', (change) => {
+    const token = stampOffer(session(), { ...OFFER, ...change });
+    const drawn = drawnOffer(session(), token, OFFER.id);
+    expect(drawn).not.toBeNull();
+    expect(drawn?.termsDigest).not.toBe(offerTermsDigest(OFFER));
+  });
+
+  it('refuses a correctly signed legacy stamp without terms', () => {
+    const token = signPayload(
+      session(),
+      'place-order-offer-version',
+      {
+        offerId: OFFER.id,
+        version: OFFER.version,
+      },
+      3600,
+    );
+    expect(drawnOffer(session(), token, OFFER.id)).toBeNull();
+  });
+
+  it('is not another offer’s stamp: a stamp moved to another offer sends nothing', () => {
+    expect(drawnOffer(session(), stampOffer(session(), OFFER), 'OFR_OTHER')).toBeNull();
+  });
+
+  it.each([
+    [
+      'another organization',
+      { organizationId: 'ORG-OTHER', accessToken: actingAccessToken('ORG-OTHER') },
+    ],
     ['another person', { subject: 'user-2' }],
     ['another login of the same person', { csrfToken: 'another-login' }],
   ])('is refused for %s', (_label, other) => {
-    expect(drawnOfferVersion(session(other), stampOffer(session(), OFFER), OFFER.id)).toBeNull();
+    expect(drawnOffer(session(other), stampOffer(session(), OFFER), OFFER.id)).toBeNull();
   });
 
   it('is refused once the login it was drawn for could have ended', () => {
     const drawnAt = Date.now();
     const token = stampOffer(session(), OFFER, drawnAt);
-    expect(drawnOfferVersion(session(), token, OFFER.id, drawnAt + 3_599_000)).toBe(3);
-    expect(drawnOfferVersion(session(), token, OFFER.id, drawnAt + 3_601_000)).toBeNull();
+    expect(drawnOffer(session(), token, OFFER.id, drawnAt + 3_599_000)?.version).toBe(
+      OFFER.version,
+    );
+    expect(drawnOffer(session(), token, OFFER.id, drawnAt + 3_601_000)).toBeNull();
   });
 
-  it('cannot be edited into another version', () => {
-    const token = stampOffer(session(), OFFER);
-    const [body, mac] = token.split('.') as [string, string];
-    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as object;
-    const forged = Buffer.from(JSON.stringify({ ...payload, version: 2 })).toString('base64url');
-    expect(drawnOfferVersion(session(), `${forged}.${mac}`, OFFER.id)).toBeNull();
-  });
+  it.each([{ version: 2 }, { termsDigest: offerTermsDigest({ ...OFFER, unitPriceMinor: '900' }) }])(
+    'rejects a tampered payload (%p)',
+    (change) => {
+      const token = stampOffer(session(), OFFER);
+      const [body, mac] = token.split('.') as [string, string];
+      const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as object;
+      const forged = Buffer.from(JSON.stringify({ ...payload, ...change })).toString('base64url');
+      expect(drawnOffer(session(), `${forged}.${mac}`, OFFER.id)).toBeNull();
+    },
+  );
 
   it.each([undefined, null, '', 'not-a-stamp', 3, { version: 3 }])(
     'reads %p as no stamp at all',
     (token) => {
-      expect(drawnOfferVersion(session(), token, OFFER.id)).toBeNull();
+      expect(drawnOffer(session(), token, OFFER.id)).toBeNull();
     },
   );
 });

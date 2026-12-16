@@ -3,7 +3,7 @@
  */
 import { CSRF_FIELD } from '@/server/csrf';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
-import { stampOffer } from '@/server/offer-stamp';
+import { offerTermsDigest, stampOffer } from '@/server/offer-stamp';
 import { offerStampField } from '@/lib/place-order-fields';
 import type { WebSession } from '@/server/session';
 
@@ -64,10 +64,16 @@ const SESSION = {
 
 /** The version the page drew for the offer: what the body names, whatever the form says. */
 const DRAWN = 4;
+const TERMS = {
+  productId: 'PRD_TEST',
+  supplierOrganizationId: 'ORG-TEST-SUPPLIER',
+  unitPriceMinor: '100',
+  currency: 'IRR',
+};
 const GOOD = {
   offerId: 'OFR_SEED_AGGREGATE_D2',
   quantity: '3',
-  offerStamp: stampOffer(SESSION, { id: 'OFR_SEED_AGGREGATE_D2', version: DRAWN }),
+  offerStamp: stampOffer(SESSION, { ...TERMS, id: 'OFR_SEED_AGGREGATE_D2', version: DRAWN }),
 };
 
 function formData(
@@ -221,6 +227,7 @@ describe('placing an order — what the service answers', () => {
       SESSION,
       { lines: [{ offerId: 'OFR_SEED_AGGREGATE_D2', offerVersion: DRAWN, quantity: 3 }] },
       submission,
+      { offerId: GOOD.offerId, version: DRAWN, termsDigest: offerTermsDigest(TERMS) },
     );
     expect(landing(redirect.mock.calls[0]![0] as string, SESSION, 'ORD_1', ['PLACED'])).toEqual({
       path: '/orders/ORD_1',
@@ -359,6 +366,7 @@ describe('placing an order — what the service answers', () => {
           offerStamp:
             change === 'version' || change === 'offer'
               ? stampOffer(SESSION, {
+                  ...TERMS,
                   id: offerId,
                   version: change === 'version' ? DRAWN + 1 : DRAWN,
                 })
@@ -520,12 +528,13 @@ describe('the offer version is the one the page drew (D-156)', () => {
   it('sends the stamp’s version, whatever version or bare stamp the form also posts', async () => {
     const form = formData(GOOD);
     form.set('offerVersion', '1');
-    form.set('offerStamp', stampOffer(SESSION, { id: GOOD.offerId, version: 1 }));
+    form.set('offerStamp', stampOffer(SESSION, { ...TERMS, id: GOOD.offerId, version: 1 }));
     await expect(submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form)).rejects.toThrow(/NEXT_REDIRECT/);
     expect(placeOrder).toHaveBeenCalledWith(
       SESSION,
       { lines: [{ offerId: GOOD.offerId, offerVersion: DRAWN, quantity: 3 }] },
       expect.any(String),
+      { offerId: GOOD.offerId, version: DRAWN, termsDigest: offerTermsDigest(TERMS) },
     );
   });
 
@@ -534,7 +543,10 @@ describe('the offer version is the one the page drew (D-156)', () => {
     ['an empty stamp', () => ({ ...GOOD, offerStamp: '' })],
     [
       'the stamp of another offer the page drew',
-      () => ({ ...GOOD, offerStamp: stampOffer(SESSION, { id: 'OFR_OTHER', version: DRAWN }) }),
+      () => ({
+        ...GOOD,
+        offerStamp: stampOffer(SESSION, { ...TERMS, id: 'OFR_OTHER', version: DRAWN }),
+      }),
     ],
     [
       'a stamp drawn for another login',
@@ -542,7 +554,7 @@ describe('the offer version is the one the page drew (D-156)', () => {
         ...GOOD,
         offerStamp: stampOffer(
           { ...SESSION, csrfToken: 'another-login' },
-          { id: GOOD.offerId, version: DRAWN },
+          { ...TERMS, id: GOOD.offerId, version: DRAWN },
         ),
       }),
     ],
@@ -578,6 +590,7 @@ describe('the offer version is the one the page drew (D-156)', () => {
       SESSION,
       { lines: [{ offerId: GOOD.offerId, offerVersion: DRAWN, quantity: 3 }] },
       submission,
+      { offerId: GOOD.offerId, version: DRAWN, termsDigest: offerTermsDigest(TERMS) },
     );
   });
 

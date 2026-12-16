@@ -20,6 +20,7 @@ import {
   type PlaceOrderFormValues,
 } from '@/lib/place-order-fields';
 
+import { offerTermsDigest, type DrawnOffer } from './offer-stamp';
 import type { WebSession } from './session';
 import { actingOrganizationId } from './session-organization';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -195,11 +196,17 @@ const positiveMinor = z
   .regex(/^[1-9]\d*$/)
   .pipe(amountMinorSchema);
 
+// Never normalize a substituted identifier into a match with the signed terms.
+const exactId = z
+  .string()
+  .min(1)
+  .refine((id) => id === id.trim());
+
 const placedLineSchema = z.object({
   id: z.string().trim().min(1),
   offerId: z.string().min(1),
   offerVersion: z.number().int().positive(),
-  productId: z.string().trim().min(1),
+  productId: exactId,
   productName: z.string().trim().min(1),
   quantity: z.number().int().positive().max(LIMITS.quantity.max),
   unitPriceMinor: positiveMinor,
@@ -212,7 +219,7 @@ const placementReceiptSchema = z.object({
   id: prefixedIdSchema(ID_PREFIXES.order),
   status: z.literal('PENDING'),
   buyerOrganizationId: z.string().min(1),
-  supplierOrganizationId: z.string().trim().min(1),
+  supplierOrganizationId: exactId,
   currency: currencySchema,
   totalAmountMinor: positiveMinor,
   lines: z.tuple([placedLineSchema]),
@@ -232,6 +239,7 @@ export async function placeOrder(
   session: WebSession,
   request: PlaceOrderRequest,
   submissionId: string,
+  drawn: DrawnOffer,
   fetchImpl?: typeof fetch,
 ): Promise<PlaceOrderResult> {
   const buyerOrganizationId = actingOrganizationId(session);
@@ -255,6 +263,14 @@ export async function placeOrder(
       !submitted ||
       line.offerId !== submitted.offerId ||
       line.offerVersion !== submitted.offerVersion ||
+      line.offerId !== drawn.offerId ||
+      line.offerVersion !== drawn.version ||
+      offerTermsDigest({
+        productId: line.productId,
+        supplierOrganizationId: order.supplierOrganizationId,
+        unitPriceMinor: line.unitPriceMinor,
+        currency: line.currency,
+      }) !== drawn.termsDigest ||
       line.quantity !== submitted.quantity ||
       line.currency !== order.currency ||
       BigInt(line.unitPriceMinor) * BigInt(line.quantity) !== BigInt(line.lineTotalMinor) ||

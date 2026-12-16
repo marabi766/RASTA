@@ -5,7 +5,7 @@ import { redirect } from 'next/navigation';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
 import { fetchDemoMode } from '@/server/demo-mode';
-import { drawnOfferVersion } from '@/server/offer-stamp';
+import { drawnOffer } from '@/server/offer-stamp';
 import {
   placeOrder,
   parsePlaceOrderForm,
@@ -102,9 +102,9 @@ async function attempt(
   }
 
   // The price the person agrees to is the version this page drew (D-156).
-  const offerVersion = drawnOfferVersion(session, values.offerStamp, parsed.line.offerId);
-  if (offerVersion === null) return { kind: 'REFUSED', reason: 'SUBMISSION' };
-  const request = placeOrderRequest(parsed.line, offerVersion);
+  const drawn = drawnOffer(session, values.offerStamp, parsed.line.offerId);
+  if (drawn === null) return { kind: 'REFUSED', reason: 'SUBMISSION' };
+  const request = placeOrderRequest(parsed.line, drawn.version);
 
   // The general money gate also permits real providers. Pilot orders hold
   // funds, so require explicit simulation on every attempt, including retries.
@@ -121,7 +121,7 @@ async function attempt(
   }
   if (mode !== 'SIMULATED') return { kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' };
 
-  const result = await placeOrder(session, request, submissionId);
+  const result = await placeOrder(session, request, submissionId, drawn);
 
   switch (result.kind) {
     case 'CREATED':

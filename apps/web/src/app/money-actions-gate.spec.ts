@@ -123,6 +123,14 @@ const failures = (malformed: unknown): [string, Answer][] => [
 const REQUEST_ID = 'MNT_01J00000000000000000000000';
 const REPAIR_ORDER = 'RPO_01J00000000000000000000000';
 const ORDER_ID = 'ORD_1';
+const ORDER_OFFER = {
+  id: 'OFR_SEED_AGGREGATE_D2',
+  version: 1,
+  productId: 'PRD_TEST',
+  supplierOrganizationId: 'ORG-TEST-SUPPLIER',
+  unitPriceMinor: '100',
+  currency: 'IRR',
+};
 const PLACE_ORDER_PATH = '/v1/orders';
 const WALLET_ID = 'WLT_1';
 
@@ -231,13 +239,10 @@ const GATED: readonly GatedAction[] = [
     malformed: { provider: 'mock' },
     draw: () =>
       drawnForm({
-        offerId: 'OFR_SEED_AGGREGATE_D2',
+        offerId: ORDER_OFFER.id,
         quantity: '3',
         // The page draws a stamp per offer (D-156); without it nothing would be sent anyway.
-        'offerStamp:OFR_SEED_AGGREGATE_D2': stampOffer(SESSION, {
-          id: 'OFR_SEED_AGGREGATE_D2',
-          version: 1,
-        }),
+        [`offerStamp:${ORDER_OFFER.id}`]: stampOffer(SESSION, ORDER_OFFER),
       }),
     submit: (form) => submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form),
     write: PLACE_ORDER_PATH,
@@ -319,11 +324,79 @@ describe.each(GATED)('$name', (action) => {
   });
 });
 
+function orderReceipt(offer: typeof ORDER_OFFER): Answer {
+  const { id, version, productId, supplierOrganizationId, unitPriceMinor, currency } = offer;
+  const quantity = 3;
+  const totalAmountMinor = String(BigInt(unitPriceMinor) * BigInt(quantity));
+  return {
+    status: 201,
+    body: {
+      id: 'ORD_00000000000000000000000001',
+      status: 'PENDING',
+      buyerOrganizationId: SESSION.organizationId,
+      supplierOrganizationId,
+      currency,
+      totalAmountMinor,
+      lines: [
+        {
+          id: 'OLN_TEST',
+          offerId: id,
+          offerVersion: version,
+          productId,
+          productName: 'قطعهٔ آزمایشی',
+          quantity,
+          currency,
+          unitPriceMinor,
+          lineTotalMinor: totalAmountMinor,
+        },
+      ],
+    },
+  };
+}
+
 describe('a retry of an unconfirmed order is the same hold, and is gated too', () => {
+  it.each([
+    { supplierOrganizationId: 'ORG-OTHER' },
+    { productId: 'PRD_OTHER' },
+    { unitPriceMinor: '900' },
+    { currency: 'USD' },
+  ])('keeps the original key on fresh and replayed receipts substituting %p', async (changes) => {
+    const gateway = jest.fn(globalThis.fetch);
+    globalThis.fetch = gateway;
+    const offerId = ORDER_OFFER.id;
+    const offerStamp = stampOffer(SESSION, ORDER_OFFER);
+    const form = drawnForm({ offerId, quantity: '3', [`offerStamp:${offerId}`]: offerStamp });
+    for (const [field, value] of Object.entries(changes)) form.set(field, value);
+    answers[DISCLOSURE] = disclosed;
+    answers[PLACE_ORDER_PATH] = orderReceipt({ ...ORDER_OFFER, ...changes });
+
+    const first = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form);
+    expect(first).toMatchObject({
+      kind: 'UNCONFIRMED',
+      submissionId: form.get(SUBMISSION_FIELD),
+      values: { offerId, quantity: '3', offerStamp },
+    });
+    const retry = await submitPlaceOrder(first, form);
+    expect(retry).toEqual({ ...first, retryUnknown: true });
+
+    answers[PLACE_ORDER_PATH] = orderReceipt(ORDER_OFFER);
+    await expect(submitPlaceOrder(retry, form)).rejects.toThrow(
+      /NEXT_REDIRECT:\/orders\/ORD_00000000000000000000000001/,
+    );
+    const posts = gateway.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(3);
+    for (const [, init] of posts) {
+      expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get(SUBMISSION_FIELD));
+      expect(JSON.parse(String(init?.body))).toEqual({
+        lines: [{ offerId, offerVersion: ORDER_OFFER.version, quantity: 3 }],
+      });
+    }
+  });
+
   it('is not sent while the provider is unknown, and the original stays unknown', async () => {
     answers[DISCLOSURE] = disclosed;
-    const offerId = 'OFR_SEED_AGGREGATE_D2';
-    const offerStamp = stampOffer(SESSION, { id: offerId, version: 1 });
+    const offerId = ORDER_OFFER.id;
+    const offerStamp = stampOffer(SESSION, ORDER_OFFER);
     const form = drawnForm({ offerId, quantity: '3', [`offerStamp:${offerId}`]: offerStamp });
     const submissionId = String(form.get(SUBMISSION_FIELD));
     const previous = {

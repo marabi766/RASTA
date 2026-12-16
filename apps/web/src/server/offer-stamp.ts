@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 
 import { webServerEnv } from './env';
@@ -6,54 +7,56 @@ import { signPayload, verifyPayload } from './signed-payload';
 import type { WebSession } from './session';
 
 /**
- * The offer version the page drew, signed by this server (D-156).
- *
- * marketplace-service places an order only at the offer version the buyer read
- * (`offerVersion`, required; any other is `409 OPTIMISTIC_LOCK_FAILED` /
- * `OFFER_VERSION_CHANGED`). The version a line names is therefore the price the
- * buyer agrees to, and it must be the one this page **showed** — so the action
- * takes it from this stamp, never from a form field, as a bid's
- * `expectedRevision` comes from its replay stamp (`bid-replay.ts`). A posted
- * offer the page did not draw has no stamp and is not sent.
- *
- * One stamp per drawn offer: the person picks the offer after the page is
- * drawn, and a stamp is small whatever the number of offers. Bound to this
- * login (`signed-payload.ts`); readable, not secret — it says only which
- * version of a published offer this page listed. It lives as long as the
- * login may: past that the stamp is refused and nothing is sent, and a stale
- * version within it is refused by the service, so an old stamp can never price
- * an order at anything but the price it was drawn with.
+ * The page signs the version used to place the order (D-156) and a digest
+ * of the terms the receipt must match. The login-bound stamp can be kept
+ * for retries without copying seller and price fields into browser storage.
+ * Only marketplace-service prices the order, using the offer and version.
  */
 
 const PURPOSE = 'place-order-offer-version';
+
+type OfferTerms = Pick<
+  Offer,
+  'productId' | 'supplierOrganizationId' | 'unitPriceMinor' | 'currency'
+>;
+
+export function offerTermsDigest(terms: OfferTerms): string {
+  const { productId, supplierOrganizationId, unitPriceMinor, currency } = terms;
+  return createHash('sha256')
+    .update(JSON.stringify([productId, supplierOrganizationId, unitPriceMinor, currency]))
+    .digest('base64url');
+}
 
 const stampSchema = z.object({
   offerId: z.string().min(1).max(64),
   // `offer.version` is an INT column (marketplace-service `createOrderSchema`).
   version: z.number().int().min(1).max(2_147_483_647),
+  termsDigest: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
 });
+
+export type DrawnOffer = z.infer<typeof stampSchema>;
 
 export function stampOffer(
   session: WebSession,
-  offer: Pick<Offer, 'id' | 'version'>,
+  offer: Pick<Offer, 'id' | 'version'> & OfferTerms,
   now: number = Date.now(),
 ): string {
   return signPayload(
     session,
     PURPOSE,
-    { offerId: offer.id, version: offer.version },
+    { offerId: offer.id, version: offer.version, termsDigest: offerTermsDigest(offer) },
     webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
     now,
   );
 }
 
-/** The version the page drew for `offerId`, or null: no stamp, another login's, expired, or another offer's. */
-export function drawnOfferVersion(
+/** A version-only stamp cannot verify a receipt and must be redrawn. */
+export function drawnOffer(
   session: WebSession,
   token: unknown,
   offerId: string,
   now: number = Date.now(),
-): number | null {
+): DrawnOffer | null {
   const stamp = verifyPayload(session, PURPOSE, token, stampSchema, now);
-  return stamp !== null && stamp.offerId === offerId ? stamp.version : null;
+  return stamp !== null && stamp.offerId === offerId ? stamp : null;
 }

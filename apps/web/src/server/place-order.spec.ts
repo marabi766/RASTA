@@ -10,6 +10,7 @@ import {
   placeOrderRequest,
 } from './place-order';
 import { EMPTY_PLACE_ORDER_FORM, OFFER_CHANGED_MESSAGE } from '@/lib/place-order-fields';
+import { offerTermsDigest } from './offer-stamp';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -172,7 +173,15 @@ const RECEIPT = {
 };
 
 function send(fetchImpl: jest.Mock, session: WebSession = SESSION): ReturnType<typeof placeOrder> {
-  return placeOrder(session, REQUEST, SUBMISSION, fetchImpl as unknown as typeof fetch);
+  const drawn = {
+    offerId: LINE.offerId,
+    version: LINE.offerVersion,
+    termsDigest: offerTermsDigest({
+      ...LINE,
+      supplierOrganizationId: RECEIPT.supplierOrganizationId,
+    }),
+  };
+  return placeOrder(session, REQUEST, SUBMISSION, drawn, fetchImpl as unknown as typeof fetch);
 }
 
 function problem(status: number, code: string, message: string, details?: unknown[]) {
@@ -242,6 +251,10 @@ describe('placement receipts', () => {
     ['failed order', { ...RECEIPT, status: 'FAILED' }],
     ['missing buyer', { ...RECEIPT, buyerOrganizationId: undefined }],
     ['self order', { ...RECEIPT, supplierOrganizationId: SESSION.organizationId }],
+    [
+      'padded supplier',
+      { ...RECEIPT, supplierOrganizationId: RECEIPT.supplierOrganizationId + ' ' },
+    ],
     ['no lines', { ...RECEIPT, lines: [] }],
     ['extra line', { ...RECEIPT, lines: [LINE, LINE], totalAmountMinor: '18014398509481986' }],
     [
@@ -261,6 +274,7 @@ describe('placement receipts', () => {
 
   it.each([
     ['another offer', { offerId: 'OFR_OTHER' }],
+    ['a padded product', { productId: ' ' + LINE.productId }],
     ['another version', { offerVersion: 3 }],
     ['no version', { offerVersion: undefined }],
     ['another quantity', { quantity: 1, lineTotalMinor: LINE.unitPriceMinor }],
