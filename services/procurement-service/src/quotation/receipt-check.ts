@@ -17,12 +17,12 @@ interface ReceiptCheckDependencies {
 /**
  * ADR-070 § 4. Run outside the write transaction on the buyer's authorized RFQ row.
  * The opening command still owns its role and four-eyes checks and must recheck the
- * locked RFQ before changing state. No quotation or evidence leaves this check.
+ * locked RFQ before changing state. Return verified evidence for the locked comparison.
  */
 export async function checkReceipts(
   rfq: Readonly<Pick<Rfq, 'id' | 'organizationId' | 'status'>>,
   { access, evidence, quotationReceipt }: ReceiptCheckDependencies,
-): Promise<void> {
+): Promise<RfqChain> {
   currentActor();
   access.assertProcurementEnabled();
   const caller = access.assertRfqCaller();
@@ -43,6 +43,16 @@ export async function checkReceipts(
   } catch {
     throw RastaError.upstreamUnavailable(AUDIT_SERVICE);
   }
+  await assertLocalReceipts(scope, quotationReceipt, audit);
+  return audit;
+}
+
+export async function assertLocalReceipts(
+  scope: Pick<Rfq, 'id' | 'organizationId'>,
+  quotationReceipt: ReceiptCheckDependencies['quotationReceipt'],
+  audit: RfqChain,
+): Promise<void> {
+  const { organizationId, id } = scope;
   const local = await quotationReceipt.findMany({
     where: { organizationId, rfqId: id },
     orderBy: { seq: 'asc' },

@@ -256,6 +256,20 @@ describe('DATABASE_STATEMENT_TIMEOUT_MS against the operation budgets (#268 r4)'
     expect(env.DATABASE_URL).not.toContain('statement_timeout');
   });
 
+  it('budgets for opening when RFQs are enabled', () => {
+    const env = load();
+    expect(
+      procurementOperationBudgets({
+        ...env,
+        RASTA_PROVINCE_PROFILE: {
+          modules: ['procurement', 'rfq'],
+        } as unknown as typeof env.RASTA_PROVINCE_PROFILE,
+      }),
+    ).toContainEqual(
+      expect.objectContaining({ name: 'PROCUREMENT_RFQ_OPEN_TIMEOUT_MS', budgetMs: 30000 }),
+    );
+  });
+
   it('declares every budget, at the defaults', () => {
     expect(procurementOperationBudgets(load()).map((b) => [b.name, b.budgetMs])).toEqual([
       ['PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS', 5000],

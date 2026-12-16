@@ -61,6 +61,22 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     withdrawnBy: 'USR_1',
     withdrawnAt: AT,
   },
+  QUOTATIONS_OPENED: {
+    actorId: 'USR_2',
+    proposedBy: 'USR_1',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 3,
+    quotationCount: 1,
+    outcome: 'OPENED',
+  },
+  RFQ_OPENING: {
+    actorId: 'USR_1',
+    rfqId: RFQ,
+    organizationId: 'ORG_BUYER',
+    rfqVersion: 2,
+    outcome: 'PROPOSED',
+  },
   QUOTATION_ACCESSED: {
     rfqId: RFQ,
     organizationId: 'ORG_BUYER',
@@ -167,12 +183,12 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
 const KEY_OF = (name: ProcurementEventName): string =>
   name === 'AGGREGATION_SETTING_CHANGED'
     ? 'ORG_BUYER'
-    : name.startsWith('RFQ_') || name.startsWith('QUOTATION_')
+    : name.startsWith('RFQ_') || name.startsWith('QUOTATION_') || name === 'QUOTATIONS_OPENED'
       ? RFQ
       : 'AGG_1';
 
-describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6 and 8)', () => {
-  it('are the demand’s two, the four of a window’s end, the cancellation, the setting, the RFQ’s three and the quotation’s four, each with a schema and an aggregate', () => {
+describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => {
+  it('have a schema and an aggregate for each demand, aggregation, RFQ and quotation event', () => {
     const names = [
       'DEMAND_SUBMITTED',
       'DEMAND_WITHDRAWN',
@@ -189,6 +205,8 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6 and 8)', () => {
       'QUOTATION_REVISED',
       'QUOTATION_WITHDRAWN',
       'QUOTATION_ACCESSED',
+      'RFQ_OPENING',
+      'QUOTATIONS_OPENED',
     ];
     expect(Object.keys(PROCUREMENT_EVENTS)).toEqual(names);
     expect(Object.keys(PROCUREMENT_EVENT_SCHEMAS)).toEqual(names);
@@ -213,6 +231,13 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6 and 8)', () => {
       }
     },
   );
+
+  it('requires a closed platform error code for a denied opening', () => {
+    const denial = { ...PUBLISHED.RFQ_OPENING, outcome: 'DENIED' };
+    for (const payload of [denial, { ...denial, refusalCode: 'private detail' }]) {
+      expect(() => validateProcurementPayload('RFQ_OPENING', payload)).toThrow();
+    }
+  });
 
   it('refuses an instant with an offset: UTC only', () => {
     expect(() =>

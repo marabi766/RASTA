@@ -35,6 +35,8 @@ export const AGGREGATE_OF = {
   QUOTATION_REVISED: RFQ_AGGREGATE_TYPE,
   QUOTATION_WITHDRAWN: RFQ_AGGREGATE_TYPE,
   QUOTATION_ACCESSED: RFQ_AGGREGATE_TYPE,
+  RFQ_OPENING: RFQ_AGGREGATE_TYPE,
+  QUOTATIONS_OPENED: RFQ_AGGREGATE_TYPE,
 } as const satisfies Record<ProcurementEventName, string>;
 
 /** The events keyed by the RFQ they concern (ADR-070 § 9: an RFQ and its quotations are one stream). */
@@ -46,6 +48,8 @@ const RFQ_KEYED: ReadonlySet<ProcurementEventName> = new Set([
   'QUOTATION_REVISED',
   'QUOTATION_WITHDRAWN',
   'QUOTATION_ACCESSED',
+  'RFQ_OPENING',
+  'QUOTATIONS_OPENED',
 ]);
 
 export interface PartitionDecision {

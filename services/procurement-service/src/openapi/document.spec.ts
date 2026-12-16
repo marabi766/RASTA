@@ -84,15 +84,19 @@ describe('the committed OpenAPI document', () => {
     expect(readFileSync(committedPath, 'utf8')).toBe(generated);
   });
 
-  it('publishes exactly the operations the planned contract gives ADR-070 plan PRs 1 to 3, 6 and 8, each closed', () => {
+  it('publishes exactly the operations the planned contract gives ADR-070 plan PRs 1 to 3, 6, 8 and the opening command, each closed', () => {
     const planned = JSON.parse(
       readFileSync(join(docs, 'procurement-service.planned.openapi.json'), 'utf8'),
     ) as { paths: Record<string, Record<string, { 'x-step'?: string }>> };
     const built = Object.entries(planned.paths)
       .flatMap(([path, item]) =>
         Object.entries(item)
-          .filter(([, operation]) =>
-            ['PR 1', 'PR 2', 'PR 3', 'PR 6', 'PR 8'].includes(operation['x-step'] ?? ''),
+          .filter(
+            ([method, operation]) =>
+              (path === '/v1/rfqs/{id}/open-quotations' &&
+                method === 'post' &&
+                operation['x-step'] === 'PR 9') ||
+              ['PR 1', 'PR 2', 'PR 3', 'PR 6', 'PR 8'].includes(operation['x-step'] ?? ''),
           )
           .map(([method]) => `${method.toUpperCase()} ${path}`),
       )

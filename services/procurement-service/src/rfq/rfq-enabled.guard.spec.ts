@@ -34,6 +34,8 @@ import {
 import { ENV, RFQ_KEY_PROVIDER } from '../tokens';
 import { criteriaDigest, type IssueRfqDto, type RfqView } from './dto';
 import { EnvKekProvider, type RequestDigestContext } from './key-provider';
+import { RfqOpeningController } from './opening.controller';
+import { RfqOpeningService } from './opening.service';
 import { RfqClose } from './rfq-close';
 import { AggregationRfqController, RfqController } from './rfq.controller';
 import { RfqRepository } from './rfq.repository';
@@ -258,9 +260,16 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
   const tx = {};
   const transaction = async (work: (tx: object) => Promise<unknown>) => work(tx);
   const keys = new EnvKekProvider(`test:${randomBytes(32).toString('base64')}`, 'test');
+  const open = jest.fn();
   const module = await Test.createTestingModule({
-    controllers: [AggregationRfqController, RfqController, QuotationController],
+    controllers: [
+      AggregationRfqController,
+      RfqController,
+      QuotationController,
+      RfqOpeningController,
+    ],
     providers: [
+      { provide: RfqOpeningService, useValue: { open } },
       RfqService,
       DemandService,
       { provide: DemandRepository, useValue: { findAggregation } },
@@ -308,7 +317,9 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     execute,
     receiptSnapshot,
     enqueue,
+    open,
     calls: [
+      open,
       execute,
       findAggregation,
       receipt,
@@ -328,6 +339,49 @@ function api(app: INestApplication, org: string) {
     .set('Idempotency-Key', 'test-key');
 }
 
+it('requires authentication, a key and a strict proposal before forwarding an opening command', async () => {
+  const { app, open } = await start(profile('procurement', 'rfq'));
+  const path = detail + '/open-quotations';
+  const body = { expectedVersion: 2 };
+  const proposal = {
+    rfqId,
+    version: 2,
+    proposedBy: 'USR_FIRST',
+    proposedAt: rfq.issuedAt.toISOString(),
+    salt: 'a0133580-ddf9-45af-bdc3-69b8261fcd61',
+    issuerHash: 'a'.repeat(64),
+    subjectHash: 'b'.repeat(64),
+    digest: ['hmac-v1', 'test', 'c'.repeat(64), 'd'.repeat(64)].join(':'),
+  };
+  const result = { rfqId, status: 'EVALUATING', version: 3 };
+  try {
+    await request(app.getHttpServer()).post(path).send(body).expect(401);
+    await request(app.getHttpServer())
+      .post(path)
+      .set('Authorization', 'Bearer ' + buyer)
+      .send(body)
+      .expect(400);
+    await api(app, buyer)
+      .post(path)
+      .send({ ...body, proposal: { ...proposal, digest: proposal.digest + '!' } })
+      .expect(400);
+    expect(open).not.toHaveBeenCalled();
+    open.mockResolvedValueOnce(proposal).mockResolvedValueOnce(result);
+    await api(app, buyer).post(path).send(body).expect(202, proposal);
+    await api(app, buyer)
+      .post(path)
+      .set('Idempotency-Key', 'confirm-key')
+      .send({ ...body, proposal })
+      .expect(200, result);
+    expect(open).toHaveBeenLastCalledWith(
+      rfqId,
+      { ...body, proposal },
+      expect.objectContaining({ key: 'confirm-key' }),
+    );
+  } finally {
+    await app.close();
+  }
+});
 function keyStore(
   app: INestApplication,
   stored: object,
@@ -863,6 +917,10 @@ it.each([
 ])('blocks every RFQ route without storage or replay for profile %#', async (raw) => {
   const { app, calls } = await start(raw);
   try {
+    await api(app, buyer)
+      .post(detail + '/open-quotations')
+      .send({ expectedVersion: 2 })
+      .expect(403);
     await request(app.getHttpServer()).get(detail).expect(401);
     await request(app.getHttpServer())
       .post(issue)

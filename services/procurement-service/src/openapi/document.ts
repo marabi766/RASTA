@@ -35,6 +35,14 @@ import {
   quotationReceiptViewSchema,
   withdrawQuotationSchema,
 } from '../quotation/dto';
+import { RfqOpeningService } from '../rfq/opening.service';
+import { RfqOpeningController } from '../rfq/opening.controller';
+import {
+  OPEN_ENDPOINT,
+  openedSchema,
+  openQuotationsSchema,
+  openingProposalSchema,
+} from '../rfq/opening.dto';
 import { RfqService } from '../rfq/rfq.service';
 import { cancelRfqSchema, issueRfqSchema, listRfqsQuerySchema, rfqViewSchema } from '../rfq/dto';
 import { IdempotencyStore } from '../shared/idempotency';
@@ -87,6 +95,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   'GET /v1/rfqs': { status: '200', schema: cursorPageOf(rfqViewSchema) },
   'GET /v1/rfqs/{id}': { status: '200', schema: rfqViewSchema },
   'POST /v1/rfqs/{id}/close': { status: '200', schema: rfqViewSchema },
+  [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
   'POST /v1/rfqs/{id}/cancel': { status: '200', schema: rfqViewSchema },
   'GET /v1/rfqs/{id}/quotations/mine': { status: '200', schema: quotationReceiptViewSchema },
   'PUT /v1/rfqs/{id}/quotations/mine': { status: '200', schema: quotationReceiptViewSchema },
@@ -103,6 +112,7 @@ const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/aggregations/{id}/cancel': cancelAggregationSchema,
   'POST /v1/aggregation-settings': recordAggregationSettingSchema,
   'POST /v1/aggregations/{id}/rfq': issueRfqSchema,
+  [OPEN_ENDPOINT]: openQuotationsSchema,
   'POST /v1/rfqs/{id}/cancel': cancelRfqSchema,
   'PUT /v1/rfqs/{id}/quotations/mine': putQuotationSchema,
   'POST /v1/rfqs/{id}/quotations/mine/withdraw': withdrawQuotationSchema,
@@ -122,6 +132,7 @@ const IDEMPOTENT_COMMANDS: ReadonlySet<string> = new Set([
  * RFQ asks supplier-service for each invitee's standing (and needs a configured KEK).
  */
 const UPSTREAM_COMMANDS: ReadonlySet<string> = new Set([
+  OPEN_ENDPOINT,
   'POST /v1/aggregations/{id}/rfq',
   // A quotation asks for the supplier's own standing (plan PR 8), and needs a configured KEK.
   'PUT /v1/rfqs/{id}/quotations/mine',
@@ -223,8 +234,8 @@ const DESCRIPTION =
   'Each aggregation keeps the settings it opened with. Aggregation never spans organizations (Q-119); ' +
   'only the buyer’s own organization reads or changes its demands, anyone else gets 404. Every ' +
   'change is an event on rasta.procurement.v1 — identifiers, quantities and instants, never a ' +
-  'note, a reason, a label or an amount — and so an audit record. Sealed quotations, evaluation ' +
-  'and purchase orders follow (ADR-070 plan PRs 7 to 14); nothing here moves money.';
+  'note, a reason, a label or an amount — and so an audit record. Two distinct authorized buyers can open a closed RFQ ' +
+  'after verification of its sealed quotations and audit evidence. Opening returns no offer details and moves no money.';
 
 /** Builds the finished document for a booted application. */
 export function buildProcurementOpenApiDocument(app: INestApplication): OpenAPIObject {
@@ -250,6 +261,7 @@ export function buildProcurementOpenApiDocument(app: INestApplication): OpenAPIO
     AggregationController,
     AggregationRfqController,
     RfqController,
+    RfqOpeningController,
     QuotationController,
     AggregationSettingController,
   ],
@@ -257,6 +269,7 @@ export function buildProcurementOpenApiDocument(app: INestApplication): OpenAPIO
     { provide: ProcurementAccess, useValue: {} },
     { provide: ENV, useValue: {} },
     { provide: DemandService, useValue: {} },
+    { provide: RfqOpeningService, useValue: {} },
     { provide: RfqService, useValue: {} },
     { provide: QuotationService, useValue: {} },
     { provide: AggregationSettingService, useValue: {} },
@@ -340,6 +353,11 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         };
       }
 
+      if (key === OPEN_ENDPOINT)
+        operation.responses['202'] = {
+          description: 'Signed proposal for a distinct confirmer',
+          content: { 'application/json': { schema: toJsonSchema(openingProposalSchema) } },
+        };
       for (const [status, description] of Object.entries(ERROR_DESCRIPTIONS)) {
         // A route with no `{id}` names no existing row, so it cannot answer 404.
         if (status === '404' && !path.includes('{id}')) continue;
@@ -352,7 +370,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         if ((status === '503' || status === '504') && !UPSTREAM_COMMANDS.has(key)) continue;
         // 422 is a business rule's: a command with no closed refusal reason has none to answer
         // (recording a setting: its bounds are 400, a stale version 409).
-        if (status === '422' && !REFUSAL_AREA_OF[key]) continue;
+        if (status === '422' && !REFUSAL_AREA_OF[key] && key !== OPEN_ENDPOINT) continue;
         operation.responses[status] ??= {
           description,
           ...(status === '409' && idempotent

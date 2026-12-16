@@ -64,7 +64,7 @@ function setup(count = 2) {
   const findMany = jest
     .fn()
     .mockImplementation(({ take }: { take: number }) => Promise.resolve(local.slice(0, take)));
-  const check = (overrides: Partial<RequestContext> = {}): Promise<void> =>
+  const check = (overrides: Partial<RequestContext> = {}): Promise<RfqChain> =>
     runWithContext(
       {
         requestId: 'req',
@@ -96,10 +96,10 @@ describe('checkReceipts', () => {
     expect(open).not.toHaveBeenCalled();
   });
 
-  it('checks both revisions with the same authorized pair and returns no evidence', async () => {
+  it('checks both revisions with the same authorized pair and returns the verified chain for the locked recheck', async () => {
     const { rfq, audit, local, fetchChain, findMany, check } = setup();
     const before = structuredClone({ rfq, audit, local });
-    await expect(check()).resolves.toBeUndefined();
+    await expect(check()).resolves.toBe(audit);
     expect(fetchChain).toHaveBeenCalledTimes(1);
     expect(fetchChain).toHaveBeenCalledWith(organizationId, id);
     expect(findMany).toHaveBeenCalledTimes(1);
@@ -192,8 +192,8 @@ describe('checkReceipts', () => {
   });
 
   it('accepts the exact limit but detects one extra local row beyond the matching prefix', async () => {
-    const { local, check } = setup(QUOTATION_RECEIPT_CHAIN_LIMIT);
-    await expect(check()).resolves.toBeUndefined();
+    const { local, audit, check } = setup(QUOTATION_RECEIPT_CHAIN_LIMIT);
+    await expect(check()).resolves.toBe(audit);
     local.push({ ...local[0]!, seq: local.length + 1 });
     await expect(check()).rejects.toMatchObject(mismatch);
   });

@@ -19,7 +19,7 @@ export const AUDIT_SERVICE = 'audit-service';
 export const MAX_CHAIN_BYTES = 8 * 1024 * 1024;
 
 const evidenceEnvSchema = z.object({
-  AUDIT_SERVICE_URL: serviceUrlSchema,
+  AUDIT_SERVICE_URL: serviceUrlSchema.optional(),
   PROCUREMENT_AUDIT_REQUEST_TIMEOUT_MS: boundedWholeNumberEnv(100, 60_000, 5000),
 });
 
@@ -101,6 +101,7 @@ export class RfqEvidenceClient implements RfqEvidenceSource {
         purpose: 'SERVICE',
         organizationId,
       });
+      if (!this.env.AUDIT_SERVICE_URL) throw RastaError.upstreamUnavailable(AUDIT_SERVICE);
       const base = this.env.AUDIT_SERVICE_URL.replace(/\/+$/, '');
       const url = `${base}/v1/internal/rfq-evidence/${encodeURIComponent(rfqId)}/chain`;
       return await exchangeWithDeadline(

@@ -61,6 +61,10 @@ import { ENV, LOGGER, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from './tokens';
 import { AggregationRfqController, RfqController } from './rfq/rfq.controller';
 import { RfqRepository } from './rfq/rfq.repository';
 import { RfqClose } from './rfq/rfq-close';
+import { RfqOpeningService } from './rfq/opening.service';
+import { RfqOpeningController } from './rfq/opening.controller';
+import { OpeningMemberships } from './rfq/opening-memberships.client';
+import { rfqEvidenceClientProvider } from './rfq/rfq-evidence.client';
 import { RfqService } from './rfq/rfq.service';
 import { RfqCloseService } from './rfq/rfq-close.service';
 import { RfqCloseSweeper } from './rfq/rfq-close.sweeper';
@@ -117,6 +121,7 @@ import {
     AggregationController,
     AggregationRfqController,
     RfqController,
+    RfqOpeningController,
     QuotationController,
     AggregationSettingController,
     HealthController,
@@ -206,6 +211,9 @@ import {
     },
     // ADR-070 § 4, plan PR 8: an invited supplier's sealed quotation and the RFQ's receipt chain.
     QuotationRepository,
+    rfqEvidenceClientProvider,
+    OpeningMemberships,
+    RfqOpeningService,
     QuotationService,
     {
       provide: RfqCloseSweeper,

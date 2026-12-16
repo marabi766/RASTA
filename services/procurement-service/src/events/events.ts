@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
+  ERROR_CODES,
   isoDateTime,
   PROCUREMENT_QUOTATION_EVENT_SCHEMAS,
   PROCUREMENT_QUOTATION_EVENTS,
@@ -51,6 +52,8 @@ export const PROCUREMENT_EVENTS = {
   AGGREGATION_SETTING_CHANGED: 'AGGREGATION_SETTING_CHANGED',
   ...PROCUREMENT_RFQ_EVENTS,
   ...PROCUREMENT_QUOTATION_EVENTS,
+  RFQ_OPENING: 'RFQ_OPENING',
+  QUOTATIONS_OPENED: 'QUOTATIONS_OPENED',
 } as const;
 
 export type ProcurementEventName = keyof typeof PROCUREMENT_EVENTS;
@@ -209,6 +212,13 @@ export const aggregationSettingChangedPayload = z
     message: 'previousVersion is the version before settingVersion, null before the first',
   });
 
+const openingFields = {
+  actorId: id,
+  rfqId: id,
+  organizationId: id,
+  rfqVersion: z.number().int().positive(),
+};
+
 export const PROCUREMENT_EVENT_SCHEMAS = {
   DEMAND_SUBMITTED: demandSubmittedPayload,
   DEMAND_WITHDRAWN: demandWithdrawnPayload,
@@ -220,6 +230,20 @@ export const PROCUREMENT_EVENT_SCHEMAS = {
   AGGREGATION_SETTING_CHANGED: aggregationSettingChangedPayload,
   ...PROCUREMENT_RFQ_EVENT_SCHEMAS,
   ...PROCUREMENT_QUOTATION_EVENT_SCHEMAS,
+  RFQ_OPENING: z.discriminatedUnion('outcome', [
+    z.strictObject({ ...openingFields, outcome: z.literal('PROPOSED') }),
+    z.strictObject({
+      ...openingFields,
+      outcome: z.literal('DENIED'),
+      refusalCode: z.enum(ERROR_CODES),
+    }),
+  ]),
+  QUOTATIONS_OPENED: z.strictObject({
+    ...openingFields,
+    outcome: z.literal('OPENED'),
+    proposedBy: id,
+    quotationCount: z.number().int().nonnegative(),
+  }),
 } as const satisfies Record<ProcurementEventName, z.ZodTypeAny>;
 
 export type ProcurementEventPayload<N extends ProcurementEventName> = z.infer<

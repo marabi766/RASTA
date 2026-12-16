@@ -276,7 +276,14 @@ export const procurementEnvSchema = baseEnvSchema
       .prefault('ORGANIZATION_ADMIN')
       .pipe(roleList('PROCUREMENT_AGGREGATION_SETTING_ROLES', { min: 1 })),
 
-    /** ADR-070 § 3: who cancels a READY aggregation (and, from PR 6, issues its RFQ). */
+    PROCUREMENT_RFQ_OPEN_ROLES: z
+      .string()
+      .prefault('ORGANIZATION_ADMIN')
+      .pipe(roleList('PROCUREMENT_RFQ_OPEN_ROLES', { min: 1 })),
+    PROCUREMENT_RFQ_OPEN_TIMEOUT_MS: boundedWholeNumberEnv(5000, 120000, 30000),
+    IDENTITY_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3101'),
+    PROCUREMENT_IDENTITY_REQUEST_TIMEOUT_MS: boundedWholeNumberEnv(100, 60000, 5000),
+    /** ADR-070 § 3: who cancels a READY aggregation and issues its RFQ. */
     PROCUREMENT_RFQ_ISSUER_ROLES: z
       .string()
       .prefault('ORGANIZATION_ADMIN')
