@@ -102,7 +102,15 @@ function terms(wallet: Wallet, intent: PaymentIntent) {
 }
 
 // Follow only owned records. No identifier from the stored body selects a row.
-async function capture(db: ExtendedPrismaClient, wallet: Wallet, intent: PaymentIntent) {
+export async function captureEvidence(
+  db: ExtendedPrismaClient,
+  wallet: Pick<Wallet, 'ledgerAccountId'>,
+  intent: PaymentIntent,
+): Promise<{
+  transactionId: string;
+  journalId: string;
+  leg: Pick<PaymentIntent, 'organizationId' | 'amountMinor' | 'currency'> & { accountId: string };
+}> {
   const { organizationId, transactionId, amountMinor, currency } = intent;
   if (!transactionId) throw invalid();
   const transaction = await db.transaction.findFirst({
@@ -120,7 +128,7 @@ async function capture(db: ExtendedPrismaClient, wallet: Wallet, intent: Payment
     },
     select: { id: true },
   });
-  if (!transaction) throw invalid();
+  if (transaction?.id !== transactionId) throw invalid();
   const leg = { organizationId, accountId: wallet.ledgerAccountId, amountMinor, currency };
   const journal = await db.journal.findFirst({
     where: {
@@ -170,7 +178,7 @@ export async function replayTopUp(
   }
   // Refunds (including unresolved attempts) never rewrite a successful capture.
   if (intent.status !== 'CAPTURED' && intent.status !== 'REFUNDED') throw invalid();
-  const { transactionId, journalId } = await capture(db, wallet, intent);
+  const { transactionId, journalId } = await captureEvidence(db, wallet, intent);
   return (body, verified) => ({
     ...payment,
     status: 'CAPTURED',
@@ -188,7 +196,7 @@ export async function replayRefund(
 ): Promise<PaymentReplay<RefundResultView>> {
   const payment = terms(wallet, intent);
   if (intent.status !== 'REFUNDED' || !intent.refundedAt) throw invalid();
-  const { transactionId, journalId, leg } = await capture(db, wallet, intent);
+  const { transactionId, journalId, leg } = await captureEvidence(db, wallet, intent);
   const reversal = await db.journal.findFirst({
     where: {
       organizationId: intent.organizationId,

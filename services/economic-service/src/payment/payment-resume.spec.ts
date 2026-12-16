@@ -85,11 +85,14 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     },
     transaction: {
       create: jest.fn(),
-      findFirst: jest.fn(async () => ({ id: intent.transactionId })),
+      findFirst: jest
+        .fn()
+        .mockImplementation(async () =>
+          intent.transactionId ? { id: intent.transactionId } : null,
+        ),
     },
     journal: {
       findFirst: jest.fn().mockResolvedValue({ id: 'sample-journal' }),
-      findFirstOrThrow: jest.fn().mockResolvedValue({ id: 'sample-journal' }),
     },
   };
   const transaction = (work: (client: typeof tx) => Promise<unknown>): Promise<unknown> => work(tx);
@@ -147,7 +150,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
       }),
     });
     expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
-    expect(tx.journal.findFirstOrThrow).not.toHaveBeenCalled();
+    expect(tx.journal.findFirst).not.toHaveBeenCalled();
     expect(lock).not.toHaveBeenCalled();
     expect(tx.paymentIntent.update).not.toHaveBeenCalled();
     expect(tx.transaction.create).not.toHaveBeenCalled();
@@ -160,6 +163,8 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
   return {
     request,
     refused,
+    lockIntent: jest.spyOn(payments, 'lockIntent'),
+    lock,
     intent,
     tx,
     credit,
@@ -174,6 +179,98 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
 }
 
 describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
+  async function rejected(f: ReturnType<typeof retry>, amount = '2500'): Promise<void> {
+    await expect(f.request(creator, amount)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(f.tx.idempotencyKey.deleteMany).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        organizationId,
+        key,
+        state: 'IN_PROGRESS',
+        claimToken: expect.any(String),
+      }),
+    });
+    expect(f.tx.transaction.create).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+    expect(f.provider.authorize).not.toHaveBeenCalled();
+    expect(f.provider.capture).not.toHaveBeenCalled();
+    expect(f.provider.refund).not.toHaveBeenCalled();
+  }
+
+  it.each(['CAPTURED', 'AUTHORIZED', 'FAILED'] as const)(
+    'rejects a substituted 999 on %s with the original hash for 10',
+    async (status) => {
+      const f = retry(claim, status);
+      f.intent.requestHash = topUpRequestHash(walletId, 10n, 'IRR');
+      f.intent.amountMinor = 999n;
+      await rejected(f, '10');
+      expect(f.lockIntent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { walletId: 'other-wallet' },
+    { organizationId: 'other-org' },
+    { currency: 'USD' },
+    { simulated: false },
+    { provider: 'other' },
+    { idempotencyKey: 'other-key' },
+  ])('refuses substituted intent terms %j before taking locks', async (fields) => {
+    const f = retry(claim, 'AUTHORIZED');
+    Object.assign(f.intent, fields);
+    await rejected(f);
+    expect(f.lockIntent).not.toHaveBeenCalled();
+  });
+
+  it.each(['CAPTURED', 'AUTHORIZED', 'FAILED'] as const)(
+    'checks %s again under lock',
+    async (status) => {
+      const f = retry(claim, status);
+      f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValue({ ...f.intent, amountMinor: 999n });
+      await rejected(f);
+      expect(f.lockIntent).toHaveBeenCalledWith(f.tx, f.intent.id, organizationId);
+      expect(f.tx.paymentIntent.findUniqueOrThrow).toHaveBeenCalledWith({
+        where: { id: f.intent.id, organizationId },
+      });
+      expect(f.lock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses a capture whose recovery marker changed under lock', async () => {
+    const f = retry(claim, 'AUTHORIZED');
+    f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValue({ ...f.intent, failureReason: null });
+    await rejected(f);
+  });
+
+  it.each([
+    { id: 'other-wallet' },
+    { organizationId: 'other-org' },
+    { ledgerAccountId: 'other-account' },
+    { currency: 'USD' },
+  ])('checks locked wallet ownership and terms %j', async (fields) => {
+    const f = retry(claim, 'AUTHORIZED');
+    f.lock.mockResolvedValue([{ ...f.wallet, ...fields }]);
+    await rejected(f);
+    expect(f.lock).toHaveBeenCalledWith(f.tx, [walletId], organizationId);
+  });
+
+  it.each(['transaction', 'journal'] as const)('requires matching %s evidence', async (source) => {
+    const f = retry(claim, 'CAPTURED');
+    f.tx[source].findFirst.mockResolvedValue(null);
+    await rejected(f);
+  });
+
+  it('does not save a recovery reply if the credit journal cannot be proved', async () => {
+    const f = retry(claim, 'AUTHORIZED');
+    f.tx.journal.findFirst.mockResolvedValue(null);
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.credit).toHaveBeenCalledTimes(1);
+    expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  });
+
   it.each(states)(
     'hides %s from a different subject even with the same platform id',
     async (status) => {
@@ -189,6 +286,7 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
         status,
         paymentIntentId: f.intent.id,
       });
+      expect(f.lock).toHaveBeenCalledWith(f.tx, [walletId], organizationId);
       expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
       expect(f.credit).not.toHaveBeenCalled();
     },
@@ -199,6 +297,39 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
     await f.refused({ ...creator, issuer: 'https://other.example' });
     const result = await f.request();
     expect(result).toMatchObject({ status: 'CAPTURED', journalId: 'sample-journal' });
+    expect(f.tx.transaction.findFirst).toHaveBeenCalledWith({
+      where: {
+        organizationId,
+        id: f.intent.transactionId,
+        transactionType: 'WALLET_TOP_UP',
+        status: 'SETTLED',
+        sourceType: 'PAYMENT_INTENT',
+        sourceReference: f.intent.id,
+        grossAmountMinor: 2500n,
+        netAmountMinor: 2500n,
+        commissionAmountMinor: 0n,
+        currency: 'IRR',
+      },
+      select: { id: true },
+    });
+    expect(f.tx.journal.findFirst).toHaveBeenCalledWith({
+      where: {
+        organizationId,
+        transactionId: f.intent.transactionId,
+        journalType: 'WALLET_TOP_UP',
+        reversesId: null,
+        entries: {
+          some: {
+            organizationId,
+            accountId: f.wallet.ledgerAccountId,
+            direction: 'CREDIT',
+            amountMinor: 2500n,
+            currency: 'IRR',
+          },
+        },
+      },
+      select: { id: true },
+    });
     await expect(f.request()).resolves.toStrictEqual(result);
     expect(f.credit).toHaveBeenCalledTimes(1);
     expect(f.tx.transaction.create).toHaveBeenCalledTimes(1);

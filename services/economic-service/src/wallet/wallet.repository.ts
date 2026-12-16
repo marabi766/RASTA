@@ -50,15 +50,25 @@ export class WalletRepository {
    * sufficient, and both succeed — which is the overspend the mandatory
    * concurrency test in docs/10 § 10.12 exists to catch.
    *
-   * Runs unscoped because a settlement legitimately locks two organizations'
-   * wallets, and the ids were resolved under tenant checks before this point.
+   * Single-tenant payments bind the organization directly in the raw SQL.
+   * Settlements can lock two organizations' wallets after checking both ids.
    */
-  async lock(tx: ExtendedPrismaClient, walletIds: readonly string[]): Promise<LockedWallet[]> {
+  async lock(
+    tx: ExtendedPrismaClient,
+    walletIds: readonly string[],
+    organizationId?: string,
+  ): Promise<LockedWallet[]> {
     if (walletIds.length === 0) return [];
     const ordered = [...new Set(walletIds)].sort();
 
+    const scope =
+      organizationId === undefined
+        ? Prisma.empty
+        : Prisma.sql`AND organization_id = ${organizationId}`;
     return runUnscoped(
-      'a settlement locks the payer and payee wallets, which belong to two organizations',
+      organizationId === undefined
+        ? 'a settlement locks the payer and payee wallets, which belong to two organizations'
+        : 'the wallet lock explicitly filters by the requesting organization',
       () =>
         tx.$queryRaw<LockedWallet[]>`
           SELECT id,
@@ -70,7 +80,7 @@ export class WalletRepository {
                  pending_balance_minor   AS "pendingBalanceMinor",
                  available_balance_minor AS "availableBalanceMinor"
           FROM wallet
-          WHERE id = ANY(${ordered})
+          WHERE id = ANY(${ordered}) ${scope}
           ORDER BY id
           FOR UPDATE
         `,

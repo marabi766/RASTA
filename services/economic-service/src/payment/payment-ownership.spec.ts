@@ -91,6 +91,13 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
   };
 }
 
+it('conceals a substituted wallet in the same organization before claiming a key', async () => {
+  const { request, read, claim } = fixture('topUp', 'fresh');
+  read.mockResolvedValue({ id: 'other-wallet', organizationId });
+  await expect(request()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  expect(claim).not.toHaveBeenCalled();
+});
+
 describe.each(routes)('%s ownership before idempotency', (route) => {
   describe.each(keyStates)('%s key', (state) => {
     it.each([
@@ -98,7 +105,7 @@ describe.each(routes)('%s ownership before idempotency', (route) => {
       { target: 'missing', row: null },
     ])('conceals a $target target without accessing the store', async ({ row }) => {
       const { request, read, id, run, claim, release } = fixture(route, state);
-      read.mockResolvedValue(row);
+      read.mockResolvedValue(row && { ...row, id });
 
       await expect(request()).rejects.toMatchObject({ code: 'NOT_FOUND' });
       expect(read).toHaveBeenCalledWith({ where: { id } });
@@ -109,15 +116,15 @@ describe.each(routes)('%s ownership before idempotency', (route) => {
   });
 
   it('still reports a conflicting key for an owned target', async () => {
-    const { request, read, claim } = fixture(route, 'conflicting');
-    read.mockResolvedValue({ organizationId });
+    const { request, read, id, claim } = fixture(route, 'conflicting');
+    read.mockResolvedValue({ id, organizationId });
     await expect(request()).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
     expect(claim).toHaveBeenCalledTimes(1);
   });
 
   it.each(['fresh', 'retained'] as const)('rechecks ownership after a %s claim', async (state) => {
-    const { request, read, claim, release } = fixture(route, state);
-    read.mockResolvedValueOnce({ organizationId }).mockResolvedValue(foreign);
+    const { request, read, id, claim, release } = fixture(route, state);
+    read.mockResolvedValueOnce({ id, organizationId }).mockResolvedValue({ ...foreign, id });
 
     await expect(request()).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(claim).toHaveBeenCalledTimes(1);
