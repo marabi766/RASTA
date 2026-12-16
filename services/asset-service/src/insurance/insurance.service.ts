@@ -1,7 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { loadProvinceProfile, type ProvinceProfile } from '@rasta/config';
 import { ulid } from 'ulid';
-import { RastaError, getContext, runUnscoped } from '@rasta/nest-common';
+import { z } from 'zod';
+import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { AssetRepository, isUniqueViolation } from '../asset/asset.repository';
 import { AssetService } from '../asset/asset.service';
 import type { ClaimFence } from '../asset/idempotency';
@@ -57,9 +58,85 @@ export class InsuranceService {
   // Policies
   // =========================================================================
 
+  // Check before consulting the key and again after waiting for another writer.
+  // Fresh writes still take the ownership lock inside the fenced transaction.
+  async checkRecordAccess(assetId: string): Promise<{ organizationId: string }> {
+    const organizationId = getOrganizationId();
+    const asset = await this.repository.findById(assetId);
+    if (
+      !asset ||
+      asset.id !== assetId ||
+      asset.organizationId !== organizationId ||
+      asset.deletedAt != null
+    ) {
+      throw RastaError.notFound('Asset', assetId);
+    }
+    return { organizationId };
+  }
+
+  async replayPolicy(
+    assetId: string,
+    dto: CreatePolicyDto,
+    stored: unknown,
+  ): Promise<InsurancePolicyView> {
+    if (!this.insuranceEnabled) throw RastaError.notFound('InsurancePolicy');
+    const { organizationId } = await this.checkRecordAccess(assetId);
+    const premium = dto.premiumMinor === undefined ? null : BigInt(dto.premiumMinor);
+    const insured = dto.insuredValueMinor === undefined ? null : BigInt(dto.insuredValueMinor);
+    // Preserve the original status and countdown even if a sweep has since
+    // expired the policy. Check the immutable terms against the committed row.
+    const parsed = z
+      .object({
+        id: z.string().min(1),
+        policyNumber: z.literal(dto.policyNumber),
+        insurerName: z.literal(dto.insurerName),
+        coverage: z.literal(dto.coverage),
+        premiumMinor: z.literal(premium?.toString() ?? null),
+        insuredValueMinor: z.literal(insured?.toString() ?? null),
+        validFrom: z.literal(new Date(dto.validFrom).toISOString()),
+        validTo: z.literal(new Date(dto.validTo).toISOString()),
+        status: z.literal('ACTIVE'),
+        daysUntilExpiry: z.number().int(),
+      })
+      .safeParse(stored);
+    if (!parsed.success) throw RastaError.upstreamUnavailable('asset');
+
+    const view = parsed.data;
+    const createdBy = getContext().userId ?? 'SYSTEM';
+    const row = await this.repository.client.insurancePolicy.findFirst({
+      where: {
+        organizationId,
+        assetId,
+        id: view.id,
+        createdBy,
+        deletedAt: null,
+        asset: { organizationId, deletedAt: null },
+      },
+    });
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.assetId !== assetId ||
+      row.createdBy !== createdBy ||
+      row.deletedAt !== null ||
+      row.id !== view.id ||
+      row.documentId !== (dto.documentId ?? null) ||
+      row.policyNumber !== view.policyNumber ||
+      row.insurerName !== view.insurerName ||
+      row.coverage !== view.coverage ||
+      row.premiumMinor !== premium ||
+      row.insuredValueMinor !== insured ||
+      !matchesTimestamp(row.validFrom, view.validFrom) ||
+      !matchesTimestamp(row.validTo, view.validTo)
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+    return view;
+  }
+
   async listPolicies(assetId: string): Promise<InsurancePolicyView[]> {
     if (!this.insuranceEnabled) throw RastaError.notFound('InsurancePolicy');
-    await this.assertAssetExists(assetId);
+    await this.checkRecordAccess(assetId);
 
     const rows = await this.repository.client.insurancePolicy.findMany({
       where: { assetId, deletedAt: null },
@@ -83,7 +160,7 @@ export class InsuranceService {
     fence?: ClaimFence<InsurancePolicyView>,
   ): Promise<InsurancePolicyView> {
     if (!this.insuranceEnabled) throw RastaError.notFound('InsurancePolicy');
-    const asset = await this.assertAssetExists(assetId);
+    const asset = await this.checkRecordAccess(assetId);
 
     const validFrom = new Date(dto.validFrom);
     const validTo = new Date(dto.validTo);
@@ -176,8 +253,58 @@ export class InsuranceService {
   // Inspections
   // =========================================================================
 
+  async replayInspection(
+    assetId: string,
+    dto: CreateInspectionDto,
+    stored: unknown,
+  ): Promise<InspectionView> {
+    const { organizationId } = await this.checkRecordAccess(assetId);
+    const parsed = z
+      .object({
+        id: z.string().min(1),
+        certificateNo: z.literal(dto.certificateNo),
+        centerName: z.literal(dto.centerName ?? null),
+        inspectedAt: z.literal(new Date(dto.inspectedAt).toISOString()),
+        validTo: z.literal(new Date(dto.validTo).toISOString()),
+        result: z.literal(dto.result),
+        notes: z.literal(dto.notes ?? null),
+        daysUntilExpiry: z.number().int(),
+      })
+      .safeParse(stored);
+    if (!parsed.success) throw RastaError.upstreamUnavailable('asset');
+
+    const view = parsed.data;
+    const createdBy = getContext().userId ?? 'SYSTEM';
+    const row = await this.repository.client.technicalInspection.findFirst({
+      where: {
+        organizationId,
+        assetId,
+        id: view.id,
+        createdBy,
+        asset: { organizationId, deletedAt: null },
+      },
+    });
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.assetId !== assetId ||
+      row.createdBy !== createdBy ||
+      row.id !== view.id ||
+      row.documentId !== (dto.documentId ?? null) ||
+      row.certificateNo !== view.certificateNo ||
+      row.centerName !== view.centerName ||
+      !matchesTimestamp(row.inspectedAt, view.inspectedAt) ||
+      !matchesTimestamp(row.validTo, view.validTo) ||
+      row.result !== view.result ||
+      row.notes !== view.notes
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+    return view;
+  }
+
   async listInspections(assetId: string): Promise<InspectionView[]> {
-    await this.assertAssetExists(assetId);
+    await this.checkRecordAccess(assetId);
 
     const rows = await this.repository.client.technicalInspection.findMany({
       where: { assetId },
@@ -197,7 +324,7 @@ export class InsuranceService {
     dto: CreateInspectionDto,
     fence?: ClaimFence<InspectionView>,
   ): Promise<InspectionView> {
-    const asset = await this.assertAssetExists(assetId);
+    const asset = await this.checkRecordAccess(assetId);
 
     const inspectionId = `INP_${ulid()}`;
     const actor = getContext().userId ?? 'SYSTEM';
@@ -440,12 +567,6 @@ export class InsuranceService {
     if (!locked) throw RastaError.notFound('Asset', assetId);
     return locked;
   }
-
-  private async assertAssetExists(assetId: string) {
-    const asset = await this.repository.findById(assetId);
-    if (!asset) throw RastaError.notFound('Asset', assetId);
-    return asset;
-  }
 }
 
 interface PolicyRow {
@@ -497,6 +618,10 @@ function toInspectionView(inspection: InspectionRow): InspectionView {
     notes: inspection.notes,
     daysUntilExpiry: daysUntil(inspection.validTo),
   };
+}
+
+function matchesTimestamp(value: Date, iso: string): boolean {
+  return value instanceof Date && value.getTime() === Date.parse(iso);
 }
 
 function daysUntil(date: Date): number {

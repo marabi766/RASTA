@@ -84,8 +84,8 @@ const IDEMPOTENT_RECORD_DESCRIPTION =
   'with a different body, for another asset or from another user answers 409 ' +
   'IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being ' +
   'processed waits for its answer, and past a few seconds answers 409 CONFLICT with ' +
-  'Retry-After. Returns 404 for an asset in another organization — never 403 — and a ' +
-  'replay answers the same 404 once the asset has been transferred to another organization.';
+  'Retry-After. Missing or transferred assets return 404 before key lookup and on replay. ' +
+  'A stored response that cannot be verified against the original record returns 503.';
 
 const IDEMPOTENT_ATTACH_DESCRIPTION =
   'Requires an `Idempotency-Key` (#169): without one, or with one outside 8 to 255 ' +
@@ -354,6 +354,7 @@ export class AssetController {
     @ValidatedBody(createPolicySchema) dto: CreatePolicyDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<InsurancePolicyView> {
+    await this.insurance.checkRecordAccess(id);
     const key = requiredIdempotencyKey(idempotencyKey);
     const { result } = await this.idempotency.execute<InsurancePolicyView>(
       RECORD_POLICY_ENDPOINT,
@@ -363,11 +364,7 @@ export class AssetController {
       { assetId: id, ...dto },
       201,
       (fence) => this.insurance.recordPolicy(id, dto, fence),
-      // The asset may have been transferred to another organization since.
-      async (stored) => {
-        await this.assets.assertVisible(id);
-        return stored;
-      },
+      (stored) => this.insurance.replayPolicy(id, dto, stored),
     );
     return result;
   }
@@ -384,6 +381,7 @@ export class AssetController {
     @ValidatedBody(createInspectionSchema) dto: CreateInspectionDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ): Promise<InspectionView> {
+    await this.insurance.checkRecordAccess(id);
     const key = requiredIdempotencyKey(idempotencyKey);
     const { result } = await this.idempotency.execute<InspectionView>(
       RECORD_INSPECTION_ENDPOINT,
@@ -391,11 +389,7 @@ export class AssetController {
       { assetId: id, ...dto },
       201,
       (fence) => this.insurance.recordInspection(id, dto, fence),
-      // The asset may have been transferred to another organization since.
-      async (stored) => {
-        await this.assets.assertVisible(id);
-        return stored;
-      },
+      (stored) => this.insurance.replayInspection(id, dto, stored),
     );
     return result;
   }

@@ -166,6 +166,7 @@ describe('parts-only asset HTTP surface', () => {
     timeline: jest.fn(),
   };
   const insurance = {
+    checkRecordAccess: jest.fn(),
     listPolicies: blocked,
     recordPolicy: blocked,
     listInspections: jest.fn(),
@@ -328,7 +329,7 @@ describe('insurance-enabled asset HTTP surface', () => {
             args,
             query: async ({ where }) =>
               (where as { organizationId: string }).organizationId === 'org-a'
-                ? { id: 'AST_1' }
+                ? { id: 'AST_1', organizationId: 'org-a' }
                 : null,
           }),
       },
@@ -379,24 +380,211 @@ describe('insurance-enabled asset HTTP surface', () => {
         .expect(404);
     },
   );
+});
 
-  it('keeps role and ownership checks on policy replay', async () => {
-    const [path, body] = TARGETS[0];
-    execute.mockImplementation(
-      async (_endpoint, _key, _body, _status, _work, stillVisible: () => Promise<void>) => {
-        await stillVisible();
-        return { result: { id: 'stored' } };
-      },
-    );
-    const replay = () =>
-      request(app.getHttpServer())
-        .post(ASSET + '/' + path)
-        .set('Idempotency-Key', KEY)
-        .send(body);
-    await replay().set('test-role', 'DRIVER').expect(403);
-    expect(execute).not.toHaveBeenCalled();
-    await replay().expect(201, { id: 'stored' });
-    await replay().set('test-org', 'org-b').expect(404);
+const policyTerms = { ...POLICY, premiumMinor: '9007199254740993', insuredValueMinor: '0' };
+const inspectionTerms = {
+  certificateNo: 'CERT-1',
+  centerName: 'مرکز نمونه',
+  inspectedAt: POLICY.validFrom,
+  validTo: POLICY.validTo,
+  result: 'PASSED',
+  notes: 'شرح نمونه',
+};
+describe.each([
+  {
+    path: 'insurance-policies',
+    terms: policyTerms,
+    snapshot: { id: CLAIM.policyId, ...policyTerms, status: 'ACTIVE' },
+    columns: {
+      premiumMinor: BigInt(policyTerms.premiumMinor),
+      insuredValueMinor: 0n,
+      validFrom: new Date(POLICY.validFrom),
+      deletedAt: null,
+      status: 'EXPIRED',
+    },
+    mismatches: [
+      { premiumMinor: '9007199254740992' },
+      { insuredValueMinor: null },
+      { status: 'EXPIRED' },
+    ],
+    corruptRows: [
+      { premiumMinor: 9007199254740992n },
+      { deletedAt: new Date() },
+      { insurerName: 'دیگر' },
+    ],
+  },
+  {
+    path: 'inspections',
+    terms: inspectionTerms,
+    snapshot: { id: 'INP_1', ...inspectionTerms },
+    columns: { inspectedAt: new Date(inspectionTerms.inspectedAt) },
+    mismatches: [{ notes: 'private' }, { result: 'FAILED' }, { centerName: null }],
+    corruptRows: [{ certificateNo: 'other' }, { notes: null }, { result: 'FAILED' }],
+  },
+])('$path record replay', ({ path, terms, snapshot, columns, mismatches, corruptRows }) => {
+  let app: INestApplication;
+  const asset = { id: 'AST_1', organizationId: 'org-a' };
+  const dto = { ...terms, documentId: DOCUMENT.documentId };
+  const view = { ...snapshot, daysUntilExpiry: 7 };
+  const scope = {
+    assetId: asset.id,
+    organizationId: asset.organizationId,
+    createdBy: 'user-sample',
+  };
+  const row = {
+    ...snapshot,
+    ...columns,
+    ...scope,
+    documentId: dto.documentId,
+    validTo: new Date(dto.validTo),
+  };
+  const findById = jest.fn();
+  const findFirst = jest.fn();
+  const create = jest.fn(({ data }: { data: object }) => {
+    findFirst.mockResolvedValueOnce({ ...data, deletedAt: null });
+    return data;
+  });
+  const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+  const tx = {
+    insurancePolicy: { create },
+    technicalInspection: { create },
+    $queryRaw: jest.fn().mockResolvedValue([{ held: 1 }]),
+    idempotencyKey: { updateMany },
+  };
+  const transaction = jest.fn((work: (client: typeof tx) => Promise<unknown>) => work(tx));
+  const repository = {
+    findById,
+    transaction,
+    lockAsset: jest.fn().mockResolvedValue({ ownershipGeneration: 1 }),
+    enqueueEvent: jest.fn(),
+    client: { insurancePolicy: { findFirst }, technicalInspection: { findFirst } },
+  } as unknown as AssetRepository;
+  const assets = new AssetService(repository);
+  jest.spyOn(assets, 'appendTimeline').mockResolvedValue(undefined);
+  const insurance = new InsuranceService(repository, assets, 30, {
+    provinceId: 'example',
+    modules: ['insurance'],
+  });
+  const store = new IdempotencyStore({} as never, {
+    ASSET_IDEMPOTENCY_TTL_HOURS: 24,
+    ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
+  });
+  const claim = jest.spyOn(store, 'claim');
+  const retry = (body: object = dto) =>
+    request(app.getHttpServer())
+      .post(ASSET + '/' + path)
+      .set('Idempotency-Key', KEY)
+      .send(body);
+
+  beforeAll(async () => {
+    app = await start(['insurance'], assets, insurance, {}, store.execute.bind(store));
+  });
+  beforeEach(() => {
+    transaction.mockClear();
+    updateMany.mockClear();
+    findById.mockReset().mockResolvedValue(asset);
+    findFirst.mockReset().mockResolvedValue(row);
+    claim.mockReset().mockResolvedValue({ kind: 'REPLAY', status: 201, body: view });
+  });
+  afterAll(async () => app.close());
+
+  it('rejects unauthorized roles and invisible assets before consulting the key', async () => {
+    await retry().set('test-role', 'DRIVER').expect(403);
+    expect(findById).not.toHaveBeenCalled();
+    findById.mockResolvedValueOnce(null);
+    await retry().expect(404);
+    await retry().set('test-org', 'org-b').expect(404);
+    findById.mockResolvedValueOnce({ ...asset, deletedAt: new Date() });
+    await retry().expect(404);
+    findById.mockResolvedValueOnce({ ...asset, id: 'AST_2' });
+    await retry().expect(404);
+    expect(claim).not.toHaveBeenCalled();
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it('checks ownership again after waiting for a completion', async () => {
+    findById.mockResolvedValueOnce(asset).mockResolvedValueOnce(null);
+    await retry().expect(404);
+    expect(claim).toHaveBeenCalledTimes(1);
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it('rejects corrupt completions without disclosing stored values', async () => {
+    for (const patch of [
+      ...mismatches,
+      { validTo: POLICY.validFrom },
+      { daysUntilExpiry: 'private' },
+      { id: '' },
+    ]) {
+      claim.mockResolvedValueOnce({ kind: 'REPLAY', status: 201, body: { ...view, ...patch } });
+      const response = await retry().expect(503);
+      expect(response.text).not.toContain('private');
+    }
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('rejects a matching record and snapshot for different submitted terms', async () => {
+    await retry({ ...dto, validTo: '2027-01-01T00:00:00Z' }).expect(503);
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('requires the matching live record even if the lookup returns a foreign row', async () => {
+    findFirst.mockResolvedValueOnce(null);
+    await retry().expect(503);
+    for (const patch of [
+      ...corruptRows,
+      { id: 'other' },
+      { organizationId: 'org-b' },
+      { assetId: 'AST_2' },
+      { createdBy: 'other' },
+      { documentId: null },
+      { validTo: new Date(POLICY.validFrom) },
+      { validTo: null },
+    ]) {
+      findFirst.mockResolvedValueOnce({ ...row, ...patch });
+      await retry().expect(503);
+    }
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('projects only the original public snapshot from a scoped lookup', async () => {
+    claim.mockResolvedValueOnce({
+      kind: 'REPLAY',
+      status: 201,
+      body: { ...view, ...scope, private: 'hidden' },
+    });
+    await retry().expect(201, view);
+    expect(findFirst).toHaveBeenCalledWith({
+      where: expect.objectContaining({
+        ...scope,
+        id: view.id,
+        asset: { organizationId: asset.organizationId, deletedAt: null },
+      }),
+    });
+    expect(transaction).not.toHaveBeenCalled();
+  });
+
+  it('replays the actual fenced 201 without a second write', async () => {
+    const body = {
+      ...terms,
+      validTo: '2099-01-01T00:00:00Z',
+      premiumMinor: undefined,
+      insuredValueMinor: undefined,
+      centerName: undefined,
+      notes: undefined,
+    };
+    claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-token' });
+    const first = await retry(body).expect(201);
+    const [{ data }] = updateMany.mock.calls[0];
+    claim.mockResolvedValueOnce({
+      kind: 'REPLAY',
+      status: data.responseStatus,
+      body: data.responseBody,
+    });
+    await retry(body).expect(201, first.body);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    expect(findFirst).toHaveBeenCalledTimes(1);
   });
 });
 

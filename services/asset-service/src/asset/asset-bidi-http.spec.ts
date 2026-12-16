@@ -26,11 +26,16 @@ describe('an asset write carrying a bidi control (HTTP)', () => {
   const assets = {
     create: jest.fn(),
     update: jest.fn(),
+    checkAttachmentAccess: jest.fn(),
     attachDocument: jest.fn(),
     changeStatus: jest.fn(),
     decommission: jest.fn(),
   };
-  const insurance = { recordPolicy: jest.fn(), recordInspection: jest.fn() };
+  const insurance = {
+    checkRecordAccess: jest.fn(),
+    recordPolicy: jest.fn(),
+    recordInspection: jest.fn(),
+  };
   const idempotency = { execute: jest.fn() };
   let app: INestApplication;
 
