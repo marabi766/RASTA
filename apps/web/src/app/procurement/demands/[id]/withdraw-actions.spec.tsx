@@ -21,7 +21,10 @@ jest.mock('@/server/credential-fetch', () => {
     actual.credentialFetch(input, init, gateway);
   return { ...actual, credentialFetch };
 });
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: async () => 'NO_SESSION',
+}));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('next/navigation', () => ({
@@ -221,10 +224,84 @@ it('refuses a stamp outside the idempotency window before posting', async () => 
   expect(gateway).not.toHaveBeenCalled();
 });
 
+it('refuses a first submission without a session', async () => {
+  jest.mocked(currentSession).mockResolvedValue(null);
+  expect(await submitDemandWithdrawal(null, form())).toEqual({
+    kind: 'REFUSED',
+    reason: 'NO_SESSION',
+  });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('preserves the tracking id from an older form after session loss', async () => {
+  jest.mocked(currentSession).mockResolvedValue(null);
+  const previous = { kind: 'UNKNOWN_OUTCOME', correlationId: 'COR-ORIGINAL' } as const;
+  expect(await submitDemandWithdrawal(previous, form())).toEqual({
+    kind: 'UNCONFIRMED',
+    correlationId: previous.correlationId,
+  });
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each(['lost reply', 'in progress'])(
+  'holds the first withdrawal through session loss and queued submissions (%s)',
+  async (outcome) => {
+    const data = form();
+    gateway.mockImplementationOnce(async () => {
+      if (outcome === 'lost reply') throw new Error(reason);
+      return Response.json(
+        { code: 'CONFLICT', message: reason, correlationId: 'corr-1' },
+        { status: 409, headers: { 'Retry-After': '3' } },
+      );
+    });
+    const first = await submitDemandWithdrawal(null, data);
+    const headers = new Headers(gateway.mock.calls[0]?.[1]?.headers);
+    expect(headers.get('x-correlation-id')).toBeTruthy();
+    expect(headers.get('idempotency-key')).toBeTruthy();
+    expect(first).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: headers.get('x-correlation-id'),
+      submissionId: headers.get('idempotency-key'),
+    });
+
+    jest.mocked(currentSession).mockResolvedValue(null);
+    const held = await submitDemandWithdrawal(first, data);
+    expect(held).toEqual(first);
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+    gateway.mockResolvedValue(Response.json(withdrawn));
+    expect(await submitDemandWithdrawal(held, data)).toEqual(first);
+    expect(await submitDemandWithdrawal(held, form())).toEqual(first);
+    data.set('reason', 'تغییر دلیل درخواست');
+    expect(await submitDemandWithdrawal(held, data)).toEqual(first);
+    data.delete(CSRF_FIELD);
+    expect(await submitDemandWithdrawal(held, data)).toEqual(first);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(redirect).not.toHaveBeenCalled();
+
+    gateway.mockResolvedValueOnce(Response.json(withdrawn));
+    gateway.mockResolvedValueOnce(Response.json(windowRecord));
+    const refreshed = await detail();
+    expect(refreshed).toContain(reason);
+    expect(refreshed).not.toContain('name="reason"');
+  },
+);
+
+it.each(['UNKNOWN_OUTCOME', 'IN_PROGRESS', 'UNCONFIRMED'] as const)(
+  'keeps a queued %s locked without reflecting untrusted state',
+  async (kind) => {
+    const previous = { kind, correlationId: reason, submissionId: reason, values: { reason } };
+    expect(await submitDemandWithdrawal(previous, form())).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: '-',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
+
 it('leaves a gateway timeout unconfirmed without disclosing the upstream body', async () => {
   gateway.mockResolvedValue(Response.json({ message: reason }, { status: 504 }));
   const state = await submitDemandWithdrawal(null, form());
-  expect(state).toMatchObject({ kind: 'UNKNOWN_OUTCOME' });
+  expect(state).toMatchObject({ kind: 'UNCONFIRMED' });
   expect(JSON.stringify(state)).not.toContain(reason);
   expect(redirect).not.toHaveBeenCalled();
 });
@@ -295,6 +372,6 @@ it.each([
   { withdrawReason: 'other' },
 ])('never confirms a mismatched success response (%#)', async (change) => {
   gateway.mockResolvedValue(Response.json({ ...withdrawn, ...change }));
-  expect(await submitDemandWithdrawal(null, form())).toMatchObject({ kind: 'UNKNOWN_OUTCOME' });
+  expect(await submitDemandWithdrawal(null, form())).toMatchObject({ kind: 'UNCONFIRMED' });
   expect(redirect).not.toHaveBeenCalled();
 });

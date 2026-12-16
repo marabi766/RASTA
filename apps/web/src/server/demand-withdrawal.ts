@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { canonicalLines } from '@/lib/demand-commands';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import type { SessionRefusal } from '@/lib/session-refusal';
+import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 
 import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
@@ -45,7 +46,7 @@ export type WithdrawalState =
   | { kind: 'REFUSED'; reason: SessionRefusal }
   | { kind: 'INVALID_REASON'; message: string }
   | { kind: 'RELOAD'; message: string }
-  | { kind: 'UNKNOWN_OUTCOME'; correlationId: string };
+  | UnconfirmedWriteState;
 
 export function mintWithdrawal(
   session: WebSession,
@@ -162,9 +163,8 @@ export async function withdrawDemand(
     case 'CREATED':
       return { kind: 'WITHDRAWN', id };
     case 'UNKNOWN_OUTCOME':
-      return { kind: 'UNKNOWN_OUTCOME', correlationId: result.correlationId };
     case 'IN_PROGRESS':
-      return { kind: 'RELOAD', message: `درخواست در حال بررسی است. ${RELOAD}` };
+      return { kind: 'UNCONFIRMED', correlationId: result.correlationId, submissionId };
     case 'INVALID':
       return { kind: 'RELOAD', message: result.message ?? RELOAD };
     case 'NOT_FOUND':

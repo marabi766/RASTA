@@ -43,7 +43,7 @@ export function WithdrawalForm({ csrfToken, baseline }: WithdrawalFields): React
         <Alert tone="danger">{SESSION_REFUSAL_MESSAGES[state.reason]}</Alert>
       )}
       {state?.kind === 'RELOAD' && <Alert tone="warning">{state.message}</Alert>}
-      {state?.kind === 'UNKNOWN_OUTCOME' && (
+      {state?.kind === 'UNCONFIRMED' && (
         <UnconfirmedWriteAlert correlationId={state.correlationId} />
       )}
       <div>
