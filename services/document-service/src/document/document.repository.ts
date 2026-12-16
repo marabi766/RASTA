@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { RastaError, runUnscoped } from '@rasta/nest-common';
+import type { DocumentClass } from '../content/policy';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { ListDocumentsQuery } from './dto';
 
@@ -162,13 +163,19 @@ export class DocumentRepository {
    * One row more than asked for, so the caller can tell whether another page
    * exists without a second count query.
    */
-  async list(organizationId: string, query: ListDocumentsQuery) {
+  async list(
+    organizationId: string,
+    query: ListDocumentsQuery,
+    visibleClasses: readonly DocumentClass[],
+  ) {
     return this.prisma.client.document.findMany({
       where: {
         organizationId,
         ...(query.includeDeleted ? {} : { status: 'REGISTERED' }),
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        ...(query.documentClass ? { documentClass: query.documentClass as any } : {}),
+        // Intersect before taking the lookahead row, including for deleted records.
+        documentClass: {
+          in: visibleClasses.filter((kind) => !query.documentClass || kind === query.documentClass),
+        },
         ...(query.ownerResourceType ? { ownerResourceType: query.ownerResourceType } : {}),
         ...(query.ownerResourceId ? { ownerResourceId: query.ownerResourceId } : {}),
         ...(query.cursor ? { id: { lt: query.cursor } } : {}),

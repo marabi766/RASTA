@@ -1,9 +1,11 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
+import { loadProvinceProfile, type ProvinceProfile } from '@rasta/config';
 import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
+import type { Document } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { DOCUMENT_EVENTS } from '../events/events';
-import { ENV, OBJECT_STORAGE } from '../tokens';
+import { ENV, OBJECT_STORAGE, PROVINCE_PROFILE } from '../tokens';
 import { SERVICE_NAME, type DocumentEnv } from '../config/env';
 import { ObjectChangedError, type ObjectStorage } from '../storage/storage.port';
 import {
@@ -14,6 +16,7 @@ import {
 } from '../storage/object-key';
 import { MAGIC_PREFIX_BYTES, declarationMatches, detectMime } from '../content/magic-number';
 import {
+  DOCUMENT_CLASSES,
   assertDeclarationAllowed,
   assertObjectAllowed,
   sanitizeFilename,
@@ -67,6 +70,7 @@ import { canDownload, type DownloadDecision } from './download-policy';
 @Injectable()
 export class DocumentService {
   private readonly logger = new Logger(DocumentService.name);
+  private readonly visibleClasses: readonly DocumentClass[];
 
   constructor(
     private readonly prisma: PrismaService,
@@ -74,10 +78,16 @@ export class DocumentService {
     private readonly events: EventPublisher,
     @Inject(ENV) private readonly env: DocumentEnv,
     @Inject(OBJECT_STORAGE) private readonly storage: ObjectStorage,
+    @Inject(PROVINCE_PROFILE) profile: ProvinceProfile = loadProvinceProfile(),
     // No scanner here any more. Scanning left the request path with ADR-049,
     // and the view now derives "was this inspected" from the row rather than
     // from whichever implementation happens to be bound today.
-  ) {}
+  ) {
+    const insurance = profile.modules.includes('insurance');
+    this.visibleClasses = DOCUMENT_CLASSES.filter(
+      (kind) => insurance || kind !== 'INSURANCE_POLICY',
+    );
+  }
 
   // =========================================================================
   // 1. Upload intent
@@ -101,7 +111,10 @@ export class DocumentService {
 
     const organizationId = getOrganizationId();
     const actor = getContext().userId ?? SERVICE_NAME;
-    const documentClass = dto.documentClass as DocumentClass;
+    const { documentClass } = dto;
+    if (!this.visibleClasses.includes(documentClass)) {
+      throw RastaError.forbidden('This document class is disabled');
+    }
 
     // The client's claims, checked before a credential is issued.
     assertDeclarationAllowed(
@@ -209,6 +222,9 @@ export class DocumentService {
 
     // Object-level authorization before anything is read from storage.
     assertIntentRedeemable(intent);
+    // A profile change also applies to outstanding intents and successful retries.
+    if (!this.visibleClasses.includes(intent.documentClass))
+      throw RastaError.notFound('UploadIntent');
 
     // A replay of a successful finalize returns what the first one produced,
     // rather than a conflict. The client cannot tell whether its first request
@@ -220,6 +236,12 @@ export class DocumentService {
       }
       const existing = await this.repository.findById(intent.consumedDocumentId);
       if (!existing) throw RastaError.internal('The document this intent produced is missing');
+      if (
+        existing.organizationId !== intent.organizationId ||
+        existing.documentClass !== intent.documentClass
+      ) {
+        throw RastaError.notFound('UploadIntent');
+      }
       return toView(existing);
     }
 
@@ -418,12 +440,22 @@ export class DocumentService {
   // 3. Reads
   // =========================================================================
 
-  async get(documentId: string): Promise<DocumentView> {
+  private async visibleDocument(
+    documentId: string,
+    authorize: typeof assertDocumentReadable,
+  ): Promise<Document> {
     const document = await this.repository.findById(documentId);
     if (!document) throw RastaError.notFound('Document', documentId);
 
-    assertDocumentReadable(document);
-    return toView(document);
+    authorize(document);
+    if (!this.visibleClasses.includes(document.documentClass)) {
+      throw RastaError.notFound('Document', documentId);
+    }
+    return document;
+  }
+
+  async get(documentId: string): Promise<DocumentView> {
+    return toView(await this.visibleDocument(documentId, assertDocumentReadable));
   }
 
   async list(
@@ -431,7 +463,7 @@ export class DocumentService {
   ): Promise<{ items: DocumentView[]; nextCursor: string | null }> {
     assertCanHandleDocuments();
 
-    const rows = await this.repository.list(getOrganizationId(), query);
+    const rows = await this.repository.list(getOrganizationId(), query, this.visibleClasses);
     const items = rows.slice(0, query.limit).map((row) => toView(row));
     const nextCursor = rows.length > query.limit ? (rows[query.limit - 1]?.id ?? null) : null;
 
@@ -457,10 +489,7 @@ export class DocumentService {
     filename: string;
     contentType: string;
   }> {
-    const document = await this.repository.findById(documentId);
-    if (!document) throw RastaError.notFound('Document', documentId);
-
-    assertDocumentReadable(document);
+    const document = await this.visibleDocument(documentId, assertDocumentReadable);
 
     // No policy argument, and no configuration reaches this call. Only a
     // `CLEAN` verdict authorizes a download (ADR-014, ADR-049) — a verdict a
@@ -514,10 +543,7 @@ export class DocumentService {
    * already holds.
    */
   async remove(documentId: string, dto: DeleteDocumentDto): Promise<DocumentView> {
-    const document = await this.repository.findById(documentId);
-    if (!document) throw RastaError.notFound('Document', documentId);
-
-    assertDocumentWritable(document);
+    const document = await this.visibleDocument(documentId, assertDocumentWritable);
 
     if (document.status === 'DELETED') {
       return toView(document);

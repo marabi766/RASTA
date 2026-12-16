@@ -13,6 +13,7 @@
  */
 
 export const ENV = Symbol('DOCUMENT_ENV');
+export const PROVINCE_PROFILE = Symbol('DOCUMENT_PROVINCE_PROFILE');
 export const LOGGER = Symbol('DOCUMENT_LOGGER');
 export const OBJECT_STORAGE = Symbol('DOCUMENT_OBJECT_STORAGE');
 export const MALWARE_SCANNER = Symbol('DOCUMENT_MALWARE_SCANNER');
