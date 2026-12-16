@@ -389,26 +389,58 @@ describe('seller writes', () => {
     }
   });
 
-  it('rejects a posted revision and refuses stale stock without retrying against a newer offer', async () => {
-    const form = formFor(draft);
-    form.set('availableQuantity', '0');
-    form.set('expectedRevision', nextRevision);
-    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'INVALID' });
-    expect(fetch).not.toHaveBeenCalled();
-    form.delete('expectedRevision');
-    jest.mocked(fetch).mockResolvedValueOnce(
-      response(
-        {
-          code: 'CONFLICT',
-          message: 'Conflict',
-          details: [{ path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message: 'Changed' }],
-        },
-        409,
-      ),
-    );
-    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
-    expect(fetch).toHaveBeenCalledTimes(1);
-  });
+  it.each([{ unitPriceMinor: '900' }, { availableQuantity: 0 }, { status: 'WITHDRAWN' }])(
+    'keeps publication unconfirmed on mismatched terms %j and retries the signed request',
+    async (change) => {
+      const confirmation = { ...saved, revision: nextRevision };
+      const calls = jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(response({ ...confirmation, ...change }))
+        .mockResolvedValueOnce(response(confirmation));
+      const form = formFor(draft);
+      form.set('publish', 'yes');
+      const held = await submitSellerOffer(idle, form);
+      expect(held).toMatchObject({ kind: 'UNCONFIRMED' });
+      await expect(submitSellerOffer(held, form)).rejects.toThrow('NEXT_REDIRECT');
+      expect(calls).toHaveBeenCalledTimes(2);
+      for (const [, init] of calls.mock.calls) {
+        expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+        expect(JSON.parse(String(init?.body))).toEqual({
+          status: 'PUBLISHED',
+          expectedRevision: draft.revision,
+        });
+      }
+    },
+  );
+
+  it.each([
+    ['availableQuantity', '0'],
+    ['publish', 'yes'],
+  ])(
+    'rejects a posted revision and refuses stale %s without retrying against a newer offer',
+    async (field, value) => {
+      const form = formFor(draft);
+      form.set(field, value);
+      form.set('expectedRevision', nextRevision);
+      await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'INVALID' });
+      expect(fetch).not.toHaveBeenCalled();
+      form.delete('expectedRevision');
+      jest.mocked(fetch).mockResolvedValueOnce(
+        response(
+          {
+            code: 'CONFLICT',
+            message: 'Conflict',
+            details: [
+              { path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message: 'Changed' },
+            ],
+          },
+          409,
+        ),
+      );
+      await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('does not confirm a different supplier, target or price on a successful HTTP response', async () => {
     for (const other of [
@@ -420,7 +452,7 @@ describe('seller writes', () => {
       jest
         .mocked(fetch)
         .mockResolvedValueOnce(
-          response({ ...saved, revision: nextRevision, unitPriceMinor: '2', ...other }),
+          response({ ...saved, ...draft, revision: nextRevision, unitPriceMinor: '2', ...other }),
         );
       const form = formFor(draft);
       form.set('unitPriceMinor', '2');

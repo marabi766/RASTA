@@ -191,6 +191,16 @@ export async function saveSellerOffer(
 
   const values = JSON.stringify(body);
   if (retryValues !== undefined && retryValues !== values) return { kind: 'STALE' };
+  // A sparse PATCH still needs confirmation of the terms the seller reviewed.
+  const expected = offer
+    ? {
+        unitPriceMinor: offer.unitPriceMinor,
+        currency: offer.currency,
+        availableQuantity: offer.availableQuantity,
+        status: offer.status,
+        ...body,
+      }
+    : body;
   const result = await writeThroughGateway(session, {
     path: offer ? `/v1/offers/${offer.id}` : '/v1/offers',
     method: offer ? 'PATCH' : 'POST',
@@ -214,7 +224,7 @@ export async function saveSellerOffer(
               saved.productId === offer.productId &&
               saved.revision > offer.revision
             : saved.status === 'PUBLISHED') &&
-          Object.entries(body).every(
+          Object.entries(expected).every(
             ([key, value]) =>
               key === 'publish' ||
               key === 'expectedRevision' ||
