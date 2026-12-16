@@ -38,7 +38,13 @@ const priceEdit = {
 describe('catalogue deployment access', () => {
   const env = { RASTA_PROVINCE_PROFILE: disabled };
   const findMany = jest.fn().mockResolvedValue([]);
-  const readClient = jest.fn(() => ({ offer: { findMany } }));
+  const findUnique = jest.fn();
+  const prices = jest.fn();
+  const readClient = jest.fn(() => ({
+    offer: { findMany, findUnique },
+    offerPriceHistory: { findMany: prices },
+  }));
+  let store: IdempotencyStore;
   const transaction = jest.fn();
   const enqueue = jest.fn();
   let app: INestApplication;
@@ -86,6 +92,7 @@ describe('catalogue deployment access', () => {
         },
       ],
     }).compile();
+    store = moduleRef.get(IdempotencyStore);
     app = moduleRef.createNestApplication();
     app.enableVersioning({ type: VersioningType.URI });
     const context = new RequestContextMiddleware();
@@ -166,5 +173,222 @@ describe('catalogue deployment access', () => {
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { organizationId: 'ORG_TEST' } }),
     );
+  });
+
+  describe('completed seller offer keys', () => {
+    const created = {
+      ...offer,
+      id: 'OFR_TEST',
+      supplierOrganizationId: 'ORG_TEST',
+      currency: 'IRR',
+      minimumQuantity: 1,
+      supplierQualification: 'UNAVAILABLE',
+      status: 'DRAFT',
+      version: 1,
+      revision: priceEdit.expectedRevision,
+    };
+    const edited = {
+      ...created,
+      unitPriceMinor: priceEdit.unitPriceMinor,
+      version: 2,
+      revision: '2026-10-20T12:00:00.001Z',
+    };
+    const later = {
+      ...created,
+      organizationId: 'ORG_TEST',
+      createdBy: 'USR_TEST',
+      unitPriceMinor: 200n,
+      leadTimeDays: 4,
+      availableQuantity: 0,
+      status: 'WITHDRAWN',
+      version: 3,
+      updatedAt: new Date('2026-10-20T12:00:00.003Z'),
+    };
+    const first = {
+      version: 1,
+      unitPriceMinor: BigInt(offer.unitPriceMinor),
+      currency: 'IRR',
+      changedBy: 'USR_TEST',
+    };
+    const second = { ...first, version: 2, unitPriceMinor: 110n };
+
+    beforeEach(() => {
+      env.RASTA_PROVINCE_PROFILE = enabled;
+      findUnique.mockResolvedValue(later);
+      prices.mockResolvedValue([first, second]);
+      jest.spyOn(store, 'claim');
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+      expect(transaction).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
+    function retry(
+      method: 'post' | 'patch',
+      dto: object,
+      receipt: object,
+      status = method === 'post' ? 201 : 200,
+      role = seller,
+    ): request.Test {
+      jest.mocked(store.claim).mockResolvedValue({
+        kind: 'REPLAY',
+        status,
+        body: { ...receipt, privateNote: 'SENTINEL' },
+      });
+      return request(app.getHttpServer())
+        [method](method === 'post' ? '/v1/offers' : '/v1/offers/OFR_TEST')
+        .set('Authorization', 'Bearer ' + role)
+        .set('Idempotency-Key', 'test-catalogue-retry')
+        .send(dto);
+    }
+
+    async function rejected(call: request.Test): Promise<void> {
+      const response = await call.expect(500);
+      expect(response.body).toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(response.text).not.toContain('SENTINEL');
+      expect(response.text).not.toContain('ORG_FOREIGN');
+    }
+
+    it('projects the original creation and repricing after further edits without rounding money', async () => {
+      await retry('post', { ...offer, unitPriceMinor: '0' + offer.unitPriceMinor }, created).expect(
+        201,
+        created,
+      );
+      await retry('patch', priceEdit, edited).expect(200, edited);
+      expect(prices).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: { organizationId: 'ORG_TEST', offerId: created.id, version: { in: [1, 2] } },
+        }),
+      );
+    });
+
+    it('requires the original success status for each command', async () => {
+      await rejected(retry('post', offer, created, 200));
+      await rejected(retry('patch', priceEdit, edited, 201));
+    });
+
+    it.each([
+      { supplierOrganizationId: 'ORG_FOREIGN' },
+      { productId: 'PRD_OTHER' },
+      { currency: 'USD' },
+      { unitPriceMinor: '9007199254740992' },
+      { availableQuantity: 0 },
+      { leadTimeDays: 2 },
+      { minimumQuantity: undefined },
+      { status: 'PUBLISHED' },
+      { version: 2 },
+      { revision: '2026-10-20T12:00:00.004Z' },
+    ])('withholds inconsistent creation %p', async (change) => {
+      await rejected(retry('post', offer, { ...created, ...change }));
+    });
+
+    it.each([
+      { id: 'OFR_OTHER', supplierOrganizationId: 'ORG_FOREIGN', unitPriceMinor: '0', version: 99 },
+      { id: 'OFR_OTHER' },
+      { supplierOrganizationId: 'ORG_FOREIGN' },
+      { productId: 'PRD_OTHER' },
+      { unitPriceMinor: '0' },
+      { minimumQuantity: 2 },
+      { availableQuantity: -1 },
+      { status: 'UNKNOWN' },
+      { version: 1 },
+      { version: 3 },
+      { version: 99 },
+      { revision: '2026-10-20T11:59:59.999Z' },
+      { revision: created.revision },
+      { revision: '2026-10-20T12:00:00.004Z' },
+    ])('withholds inconsistent price edit %p', async (change) => {
+      await rejected(retry('patch', priceEdit, { ...edited, ...change }));
+    });
+
+    it('binds requested stock, delivery and status even when the price is correct', async () => {
+      for (const change of [{ availableQuantity: 1 }, { leadTimeDays: 3 }, { status: 'PUBLISHED' }])
+        await rejected(retry('patch', { ...priceEdit, ...change }, edited));
+    });
+
+    it('requires an attributable historical price and a reason for a new quote version', async () => {
+      for (const history of [
+        [first],
+        [second],
+        [first, { ...second, changedBy: 'USR_OTHER' }],
+        [first, { ...second, unitPriceMinor: 0n }],
+      ]) {
+        prices.mockResolvedValueOnce(history);
+        await rejected(retry('patch', priceEdit, edited));
+      }
+      prices.mockResolvedValue([first, { ...first, version: 2 }]);
+      const unchanged = { ...edited, unitPriceMinor: offer.unitPriceMinor };
+      await rejected(
+        retry('patch', { ...priceEdit, unitPriceMinor: offer.unitPriceMinor }, unchanged),
+      );
+      const delivery = { ...unchanged, leadTimeDays: 3 };
+      await retry(
+        'patch',
+        { ...priceEdit, unitPriceMinor: undefined, leadTimeDays: 3 },
+        delivery,
+      ).expect(200, delivery);
+    });
+
+    it('distinguishes no-op, stock and publication revisions from a new quote', async () => {
+      const same = { ...priceEdit, unitPriceMinor: offer.unitPriceMinor };
+      const advanced = { ...created, revision: edited.revision };
+      await retry('patch', same, created).expect(200, created);
+      await rejected(retry('patch', same, advanced));
+      const stock = { ...advanced, availableQuantity: 5 };
+      await retry('patch', { ...same, availableQuantity: 5 }, stock).expect(200, stock);
+      const publish = { expectedRevision: created.revision, status: 'PUBLISHED' };
+      const published = { ...advanced, status: 'PUBLISHED' };
+      await retry('patch', publish, published).expect(200, published);
+      await rejected(retry('patch', publish, { ...published, revision: created.revision }));
+    });
+
+    it('requires an exact public snapshot at the current revision', async () => {
+      findUnique.mockResolvedValue({
+        ...later,
+        ...edited,
+        unitPriceMinor: 110n,
+        updatedAt: new Date(edited.revision),
+      });
+      await retry('patch', priceEdit, edited).expect(200, edited);
+      await rejected(retry('patch', priceEdit, { ...edited, availableQuantity: 0 }));
+    });
+
+    it('rejects a different creator or a missing original price on POST', async () => {
+      findUnique.mockResolvedValueOnce({ ...later, createdBy: 'USR_OTHER' });
+      await rejected(retry('post', offer, created));
+      prices.mockResolvedValueOnce([]);
+      await rejected(retry('post', offer, created));
+    });
+
+    it('rechecks access after claim and never reads a foreign seller’s price history on denial', async () => {
+      findUnique.mockResolvedValueOnce(later).mockResolvedValueOnce(null);
+      await retry('patch', priceEdit, edited).expect(404);
+      expect(findUnique).toHaveBeenLastCalledWith(
+        expect.objectContaining({ where: { id: created.id, organizationId: 'ORG_TEST' } }),
+      );
+      expect(prices).not.toHaveBeenCalled();
+    });
+
+    it('allows an operator to correct a foreign offer but keeps creation in the caller organization', async () => {
+      findUnique.mockResolvedValue({ ...later, organizationId: 'ORG_FOREIGN' });
+      const correction = { ...edited, supplierOrganizationId: 'ORG_FOREIGN' };
+      await retry('patch', priceEdit, correction, 200, 'SYSTEM_ADMIN').expect(200, correction);
+      expect(prices).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ organizationId: 'ORG_FOREIGN' }),
+        }),
+      );
+      await rejected(
+        retry(
+          'post',
+          offer,
+          { ...created, supplierOrganizationId: 'ORG_FOREIGN' },
+          201,
+          'SYSTEM_ADMIN',
+        ),
+      );
+    });
   });
 });

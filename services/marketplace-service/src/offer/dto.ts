@@ -147,6 +147,16 @@ export type OfferView = z.infer<typeof offerViewSchema>;
 export const sellerOfferSchema = offerViewSchema.extend({ revision: offerRevision });
 export type SellerOfferView = z.infer<typeof sellerOfferSchema>;
 
+// Completed keys contain the canonical write result. Never apply request defaults
+// to missing receipt fields or return undeclared columns from the stored JSON.
+export const sellerOfferReceiptSchema = sellerOfferSchema.extend({
+  availableQuantity: createOfferSchema.shape.availableQuantity,
+  leadTimeDays: createOfferSchema.shape.leadTimeDays,
+  minimumQuantity: createOfferSchema.shape.minimumQuantity.unwrap(),
+  status: updateOfferSchema.shape.status.unwrap(),
+  version: z.number().int().positive(),
+});
+
 export const ownOffersPageSchema = z.object({
   items: z.array(sellerOfferSchema).max(MAX_OWN_OFFERS),
   nextCursor: offerId.nullable(),

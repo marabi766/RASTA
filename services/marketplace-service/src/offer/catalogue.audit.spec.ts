@@ -88,7 +88,7 @@ function harness(existingOffer = offerRow()) {
         ...data,
       })),
     },
-    offerPriceHistory: { create: jest.fn() },
+    offerPriceHistory: { create: jest.fn(), findMany: jest.fn() },
   };
   const prisma = {
     client: tx,
@@ -407,10 +407,14 @@ describe('reviewed seller changes', () => {
         ...idempotencyKey.create.mock.calls[0][0].data,
         ...h.tx.idempotencyKey.updateMany.mock.calls[0][0].data,
       });
+      h.tx.offerPriceHistory.findMany.mockResolvedValue([
+        initial,
+        ...h.tx.offerPriceHistory.create.mock.calls.map(([write]) => write.data),
+      ]);
       h.tx.offer.findUnique.mockResolvedValue(
         offerRow({
           status: 'WITHDRAWN',
-          updatedAt: later,
+          updatedAt: new Date(Date.parse(first.revision) + 1),
           version: version + 1,
           unitPriceMinor: 900n,
         }),

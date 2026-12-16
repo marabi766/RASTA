@@ -25,7 +25,7 @@ import {
 import { CatalogueService } from './catalogue.service';
 import {
   productReceiptSchema,
-  sellerOfferSchema,
+  sellerOfferReceiptSchema,
   createOfferSchema,
   createProductSchema,
   listOwnOffersQuerySchema,
@@ -188,7 +188,7 @@ export class OfferController {
   async create(
     @Body(zodPipe(createOfferSchema)) dto: CreateOfferDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+  ): Promise<SellerOfferView> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     return this.idempotency.run<SellerOfferView>(
@@ -197,8 +197,8 @@ export class OfferController {
       dto,
       201,
       (record) => this.catalogue.createOffer(dto, record),
-      projectReplay(sellerOfferSchema, (stored) =>
-        this.catalogue.assertOfferReplayVisible(stored.id, stored.supplierOrganizationId),
+      projectReplay(sellerOfferReceiptSchema, (stored) =>
+        this.catalogue.assertOfferReplayVisible(stored.id, { dto, receipt: stored }),
       ),
     );
   }
@@ -224,7 +224,7 @@ export class OfferController {
     @Param('id') id: string,
     @Body(zodPipe(updateOfferSchema)) dto: UpdateOfferPriceDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+  ): Promise<SellerOfferView> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     const authorize = (): Promise<void> => this.catalogue.assertOfferReplayVisible(id);
@@ -236,8 +236,8 @@ export class OfferController {
       200,
       (record) => this.catalogue.updateOffer(id, dto, record),
       projectReplay(
-        sellerOfferSchema,
-        (stored) => this.catalogue.assertOfferReplayVisible(id, stored.supplierOrganizationId),
+        sellerOfferReceiptSchema,
+        (stored) => this.catalogue.assertOfferReplayVisible(id, { dto, receipt: stored }),
         id,
       ),
     );

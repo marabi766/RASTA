@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Injectable } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService } from '../prisma/prisma.service';
@@ -513,23 +514,95 @@ export class CatalogueService {
    * The replay guard of `POST /v1/offers` and `PATCH /v1/offers/{id}` (#253):
    * the object check `updateOffer` runs before it writes — the offer exists
    * (404) and `assertOfferOwner` passes by the caller's roles and organization
-   * as they are now (403 for the role, 404 for a stranger's offer). Nothing is
-   * locked or written and no state is checked.
+   * as they are now (403 for the role, 404 for a stranger's offer). A replay
+   * verifies the original outcome without repeating a transition or write.
    */
-  async assertOfferReplayVisible(offerId: string, supplierOrganizationId?: string): Promise<void> {
-    const where = hasPlatformScope()
-      ? { id: offerId }
-      : { id: offerId, organizationId: getOrganizationId() };
+  async assertOfferReplayVisible(
+    offerId: string,
+    retry?: { dto: CreateOfferDto | UpdateOfferPriceDto; receipt: SellerOfferView },
+  ): Promise<void> {
+    // Operators can edit across tenants, but always create in their own organization.
+    const verify = retry !== undefined;
+    const creating = retry && 'productId' in retry.dto;
+    const where =
+      !creating && hasPlatformScope()
+        ? { id: offerId }
+        : { id: offerId, organizationId: getOrganizationId() };
     const existing = await runUnscoped(
       'platform operators may also manage offers across tenants',
       () =>
-        this.prisma.client.offer.findUnique({ where, select: { id: true, organizationId: true } }),
+        this.prisma.client.offer.findUnique({
+          where,
+          select: {
+            id: true,
+            organizationId: true,
+            createdBy: verify,
+            productId: verify,
+            minimumQuantity: verify,
+            unitPriceMinor: verify,
+            currency: verify,
+            availableQuantity: verify,
+            leadTimeDays: verify,
+            status: verify,
+            version: verify,
+            updatedAt: verify,
+          },
+        }),
     );
     if (!existing) throw RastaError.notFound('Offer', offerId);
 
     assertOfferOwner(existing);
-    if (supplierOrganizationId !== undefined && supplierOrganizationId !== existing.organizationId)
+    if (!retry) return;
+    const { dto, receipt } = retry;
+    const actor = getContext().userId ?? SERVICE_NAME;
+    const current = toSellerOfferView(existing);
+    if (
+      receipt.id !== current.id ||
+      receipt.supplierOrganizationId !== current.supplierOrganizationId ||
+      receipt.productId !== current.productId ||
+      receipt.currency !== current.currency ||
+      receipt.minimumQuantity !== current.minimumQuantity ||
+      receipt.version > current.version ||
+      receipt.revision > current.revision ||
+      (receipt.revision === current.revision && !isDeepStrictEqual(receipt, current)) ||
+      (receipt.version === current.version &&
+        (receipt.unitPriceMinor !== current.unitPriceMinor ||
+          receipt.leadTimeDays !== current.leadTimeDays)) ||
+      (creating &&
+        (existing.createdBy !== actor || existing.organizationId !== getOrganizationId()))
+    )
       throw invalidReplay();
+    assertRequestedTerms(dto, receipt);
+
+    // A later quote can have a different price. Verify the original amount
+    // against its immutable seller-scoped snapshot (ADR-052), never a float.
+    const previous = 'expectedVersion' in dto ? dto.expectedVersion : undefined;
+    const bumped = previous !== undefined && receipt.version !== previous;
+    const history = await runUnscoped('price history of the authorized offer and supplier', () =>
+      this.prisma.client.offerPriceHistory.findMany({
+        where: {
+          organizationId: existing.organizationId,
+          offerId,
+          version: { in: bumped ? [previous, receipt.version] : [receipt.version] },
+        },
+        select: { version: true, unitPriceMinor: true, currency: true, changedBy: true },
+      }),
+    );
+    const quote = history.find((row) => row.version === receipt.version);
+    if (
+      !quote ||
+      quote.unitPriceMinor.toString() !== receipt.unitPriceMinor ||
+      quote.currency !== receipt.currency ||
+      (bumped && quote.changedBy !== actor)
+    )
+      throw invalidReplay();
+    if (bumped) {
+      const before = history.find((row) => row.version === previous);
+      if (!before || before.currency !== receipt.currency) throw invalidReplay();
+      const priceChanged = before.unitPriceMinor !== quote.unitPriceMinor;
+      if (priceChanged ? dto.unitPriceMinor === undefined : dto.leadTimeDays === undefined)
+        throw invalidReplay();
+    }
   }
 
   /** A supplier's own offers, in whatever state. */
@@ -585,6 +658,46 @@ type ProductRow = {
   unit: string;
   status: string;
 };
+
+function assertRequestedTerms(
+  dto: CreateOfferDto | UpdateOfferPriceDto,
+  receipt: SellerOfferView,
+): void {
+  if (
+    (dto.unitPriceMinor !== undefined &&
+      BigInt(dto.unitPriceMinor).toString() !== receipt.unitPriceMinor) ||
+    (dto.availableQuantity !== undefined && dto.availableQuantity !== receipt.availableQuantity) ||
+    (dto.leadTimeDays !== undefined && dto.leadTimeDays !== receipt.leadTimeDays)
+  )
+    throw invalidReplay();
+  if ('productId' in dto) {
+    if (
+      receipt.version !== 1 ||
+      receipt.productId !== dto.productId ||
+      receipt.currency !== dto.currency ||
+      receipt.minimumQuantity !== dto.minimumQuantity ||
+      receipt.status !== (dto.publish ? 'PUBLISHED' : 'DRAFT')
+    )
+      throw invalidReplay();
+    return;
+  }
+
+  if (dto.status !== undefined && receipt.status !== dto.status) throw invalidReplay();
+  const editsTerms = dto.unitPriceMinor !== undefined || dto.leadTimeDays !== undefined;
+  const expected = dto.expectedVersion;
+  const bumped = expected !== undefined && receipt.version !== expected;
+  if (bumped && (!editsTerms || receipt.version !== expected + 1)) throw invalidReplay();
+  if (dto.expectedRevision === undefined) return;
+  // Publication and a new quote always advance the revision. Resubmitting
+  // unchanged terms alone is a no-op, while stock/status may change independently.
+  const advanced = receipt.revision > dto.expectedRevision;
+  if (
+    receipt.revision < dto.expectedRevision ||
+    (!advanced && (bumped || dto.status === 'PUBLISHED')) ||
+    (advanced && !bumped && dto.availableQuantity === undefined && dto.status === undefined)
+  )
+    throw invalidReplay();
+}
 
 type OfferRow = {
   id: string;
