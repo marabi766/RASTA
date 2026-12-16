@@ -16,8 +16,16 @@ const retained = {
   organizationId: payer,
   counterpartyOrganizationId: payee,
   transactionType: order,
+  businessLine: null,
   status: 'HELD',
 };
+
+function history(lines: string[], types: string[]) {
+  return {
+    transactionType: { in: types },
+    OR: [{ businessLine: null }, { businessLine: { in: lines } }],
+  };
+}
 
 function admin(organizationId: string): RequestContext {
   return {
@@ -68,9 +76,10 @@ describe.each([
       ...(includeIncoming
         ? { OR: [{ organizationId }, { counterpartyOrganizationId: organizationId }] }
         : { organizationId }),
-      transactionType: {
-        in: profile === rfq ? ['WALLET_TOP_UP', 'PROCUREMENT_ORDER'] : ['WALLET_TOP_UP'],
-      },
+      AND:
+        profile === rfq
+          ? history(['PROCUREMENT'], ['WALLET_TOP_UP', 'PROCUREMENT_ORDER'])
+          : history([], ['WALLET_TOP_UP']),
     };
 
     it('checks party access and selection before escrow proof', async () => {
@@ -132,7 +141,10 @@ it.each([
     const transactionType = 'PROCUREMENT_ORDER';
     const grouped = { ...retained, id: 'TX_GROUP', transactionType };
     findUnique.mockResolvedValue(grouped);
-    const scope = { organizationId: payer, transactionType: { in: visible } };
+    const scope = {
+      organizationId: payer,
+      AND: history(name === 'parts' ? ['PARTS'] : [], visible),
+    };
     await runWithContext(admin(payer), async () => {
       await expect(service.get(grouped.id)).rejects.toMatchObject({ code: 'FORBIDDEN' });
       await expect(service.list({ cursor: grouped.id, limit: 1 })).rejects.toEqual(invalidCursor());
@@ -157,6 +169,60 @@ it.each([
     expect(proof).not.toHaveBeenCalled();
   },
 );
+
+it.each([
+  {
+    profile: rfq,
+    transactionType: 'PROCUREMENT_ORDER',
+    businessLine: 'PARTS',
+    enabled: 'PROCUREMENT',
+  },
+  { profile: parts, transactionType: order, businessLine: 'PROCUREMENT', enabled: 'PARTS' },
+] as const)(
+  'rejects disabled $businessLine on visible $transactionType',
+  async ({ profile, transactionType, businessLine, enabled }) => {
+    const { service, proof, findUnique, findFirst, findMany } = fixture(profile);
+    const scope = {
+      OR: [{ organizationId: payee }, { counterpartyOrganizationId: payee }],
+      AND: history([enabled], ['WALLET_TOP_UP', transactionType]),
+    };
+    findUnique.mockResolvedValue({ ...retained, transactionType, businessLine });
+    await runWithContext(admin(other), async () => {
+      await expect(service.get(retained.id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    });
+    await runWithContext(admin(payee), async () => {
+      await expect(service.get(retained.id)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      for (const window of [{}, { transactionType }]) {
+        const filter = { ...window, includeIncoming: true, limit: 1 };
+        await expect(service.list(filter)).resolves.toMatchObject({ items: [], hasMore: false });
+        expect(findMany).toHaveBeenLastCalledWith(
+          expect.objectContaining({ where: { AND: [scope, window] }, take: 2 }),
+        );
+        await expect(service.list({ ...filter, cursor: retained.id })).rejects.toEqual(
+          invalidCursor(),
+        );
+        expect(findFirst).toHaveBeenLastCalledWith(
+          expect.objectContaining({ where: { AND: [scope, { id: retained.id }] } }),
+        );
+      }
+      findUnique.mockResolvedValue({ ...retained, transactionType, commission: { businessLine } });
+      await expect(service.get(retained.id)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    });
+    expect(proof).not.toHaveBeenCalled();
+  },
+);
+
+it('allows a crossed line when both modules are enabled', async () => {
+  const { service, findUnique } = fixture({
+    provinceId: 'sample',
+    modules: ['parts', 'procurement', 'rfq'],
+  });
+  const row = { ...retained, transactionType: 'PROCUREMENT_ORDER', businessLine: 'PARTS' };
+  findUnique.mockResolvedValue(row);
+  await runWithContext(admin(payee), async () => {
+    await expect(service.get(row.id)).resolves.toMatchObject({ ...row, heldProven: true });
+  });
+});
 
 it.each([
   [parts, 'PROCUREMENT_ORDER'],
@@ -196,9 +262,13 @@ it.each([
     });
     const scope = {
       organizationId: payer,
-      transactionType: {
-        in: profile === rewards ? ['WALLET_TOP_UP'] : ['WALLET_TOP_UP', transactionType],
-      },
+      AND:
+        profile === rewards
+          ? history([], ['WALLET_TOP_UP'])
+          : history(
+              [profile === parts ? 'PARTS' : 'PROCUREMENT'],
+              ['WALLET_TOP_UP', transactionType],
+            ),
     };
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { AND: [scope, {}] }, take: 2 }),

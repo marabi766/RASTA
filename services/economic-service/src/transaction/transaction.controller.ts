@@ -103,8 +103,8 @@ export class TransactionController {
     description:
       'By default the transactions this organization owes. Set `includeIncoming=true` for the ' +
       'payee view — what it is owed. Filter by status, type, source type, source reference and an ' +
-      '`occurredAt` window. When parts is disabled, marketplace orders are excluded from ' +
-      'both results and valid cursors.',
+      '`occurredAt` window. Results and cursors require an enabled transaction type and, ' +
+      'when present, an enabled business line.',
   })
   async list(@Query(zodPipe(listTransactionsQuerySchema)) query: ListTransactionsQuery) {
     assertNotAuditor();
@@ -148,8 +148,8 @@ export class TransactionController {
     summary: 'One transaction, with its legs, commission and settlement',
     description:
       'Visible to the payer, payee and authorized platform administrators. Unrelated tenants ' +
-      'get 404. When parts is disabled, otherwise authorized readers get 403 for marketplace ' +
-      'orders. The dispute fields describe the latest dispute: ' +
+      'get 404. Authorized readers get 403 for a disabled transaction type or business ' +
+      'line. The dispute fields describe the latest dispute: ' +
       'who raised it and why, and who resolved it, when and how. `resolvedDisputeId` names ' +
       'the dispute that resolution decided: equal to `disputeId`, it is the latest dispute’s; ' +
       'different, an earlier one’s. Null on a transaction resolved before it was kept and not ' +

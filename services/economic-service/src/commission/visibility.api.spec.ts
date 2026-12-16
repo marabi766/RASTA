@@ -31,10 +31,21 @@ const shared: CommissionRow = {
 const order = { ...shared, id: 'CMS_B', transactionId: 'TX_ORDER', grossAmountMinor: 125000n };
 const parts = { ...order, id: 'CMS_C', transactionId: 'TX_PARTS', businessLine: 'PARTS' };
 const foreign = { ...shared, id: 'CMS_D', organizationId: 'foreign', transactionId: 'TX_FOREIGN' };
-const scopeFor = (...types: string[]) => ({
-  transaction: { transactionType: { in: ['WALLET_TOP_UP', ...types] } },
-});
-const procurementScope = scopeFor('PROCUREMENT_ORDER');
+const crossed = { ...parts, id: 'CMS_F', transactionId: 'TX_PARTS_RFQ' };
+const reverse = {
+  ...order,
+  id: 'CMS_G',
+  transactionId: 'TX_RFQ_PARTS',
+  businessLine: 'PROCUREMENT',
+};
+const scopeFor = (lines: string[] = [], ...types: string[]) => {
+  const line = { OR: [{ businessLine: null }, { businessLine: { in: lines } }] };
+  return {
+    AND: line,
+    transaction: { transactionType: { in: ['WALLET_TOP_UP', ...types] }, ...line },
+  };
+};
+const procurementScope = scopeFor(['PROCUREMENT'], 'PROCUREMENT_ORDER');
 
 function rule(
   id: string,
@@ -83,7 +94,10 @@ interface RuleWhere {
   AND?: RuleWhere;
 }
 
-function matchesRule(row: CommissionRuleRow, where: RuleWhere): boolean {
+function matchesScope(
+  row: Pick<CommissionRuleRow, 'organizationId' | 'businessLine' | 'transactionType'>,
+  where: RuleWhere,
+): boolean {
   for (const field of ['organizationId', 'businessLine', 'transactionType'] as const) {
     const condition = where[field];
     const value = row[field];
@@ -92,8 +106,8 @@ function matchesRule(row: CommissionRuleRow, where: RuleWhere): boolean {
       if (value === null || !condition.in.includes(value)) return false;
     } else if (condition !== value) return false;
   }
-  if (where.AND && !matchesRule(row, where.AND)) return false;
-  return !where.OR || where.OR.some((branch) => matchesRule(row, branch));
+  if (where.AND && !matchesScope(row, where.AND)) return false;
+  return !where.OR || where.OR.some((branch) => matchesScope(row, branch));
 }
 
 // All fixtures share appliedAt and are already in descending id order.
@@ -101,7 +115,8 @@ interface Query {
   where: {
     id?: string;
     organizationId?: string;
-    transaction?: { transactionType: { in: string[] } };
+    transaction?: RuleWhere;
+    AND?: RuleWhere;
     businessLine?: string;
     outcome?: string;
     OR?: [unknown, { id: { lt: string } }];
@@ -111,6 +126,10 @@ interface Query {
 
 function visible({ where, take }: Query): CommissionRow[] {
   const fixtures = [
+    [{ ...shared, id: 'CMS_I', transactionId: 'TX_LINK_ONLY' }, 'PROCUREMENT_ORDER', 'PARTS'],
+    [{ ...parts, id: 'CMS_H', transactionId: 'TX_COPY_ONLY' }, 'PROCUREMENT_ORDER', null],
+    [reverse, 'MARKETPLACE_ORDER'],
+    [crossed, 'PROCUREMENT_ORDER'],
     [{ ...shared, id: 'CMS_E', transactionId: 'TX_LEGACY' }, 'LOGISTICS'],
     [foreign, 'PROCUREMENT_ORDER'],
     [parts, 'MARKETPLACE_ORDER'],
@@ -119,12 +138,14 @@ function visible({ where, take }: Query): CommissionRow[] {
   ] as const;
   return fixtures
     .filter(
-      ([row, type]) =>
+      ([row, transactionType, businessLine = row.businessLine]) =>
         (!where.id || where.id === row.id) &&
         (!where.organizationId || where.organizationId === row.organizationId) &&
         (!where.businessLine || where.businessLine === row.businessLine) &&
         (!where.outcome || where.outcome === row.outcome) &&
-        (!where.transaction || where.transaction.transactionType.in.includes(type)) &&
+        (!where.AND || matchesScope({ ...row, transactionType }, where.AND)) &&
+        (!where.transaction ||
+          matchesScope({ ...row, transactionType, businessLine }, where.transaction)) &&
         (!where.OR || row.id < where.OR[1].id.lt),
     )
     .map(([row]) => row)
@@ -147,7 +168,7 @@ describe('commission HTTP visibility', () => {
     findUniqueOrThrow: jest.fn(),
     update: jest.fn(),
     findMany: jest.fn(async ({ where }: { where: RuleWhere }) =>
-      rules.filter((row) => matchesRule(row, where)),
+      rules.filter((row) => matchesScope(row, where)),
     ),
   };
   const tx = { commissionRule, $queryRaw: jest.fn() };
@@ -465,7 +486,7 @@ describe('commission HTTP visibility', () => {
     ]);
   });
 
-  it.each([order.id, parts.id, foreign.id, 'CMS_UNKNOWN'])(
+  it.each([order.id, parts.id, crossed.id, 'CMS_H', 'CMS_I', foreign.id, 'CMS_UNKNOWN'])(
     'refuses cursor %s identically without reading the page',
     async (cursor) => {
       const response = await request(app.getHttpServer()).get(path).query({ cursor }).expect(400);
@@ -478,16 +499,34 @@ describe('commission HTTP visibility', () => {
     },
   );
 
-  it('keeps filters and the order exclusion on cursor and subsequent page', async () => {
+  it('excludes a disabled procurement line even on an enabled marketplace order', async () => {
+    env.RASTA_PROVINCE_PROFILE = profile(['parts']);
+    const filter = { businessLine: reverse.businessLine };
+    await request(app.getHttpServer()).get(path).query(filter).expect(200, { items: [] });
+    await request(app.getHttpServer()).get(path).query({ cursor: reverse.id }).expect(400);
+  });
+
+  it('allows crossed history when both dimensions are enabled', async () => {
+    env.RASTA_PROVINCE_PROFILE = profile(['parts', 'procurement', 'rfq']);
+    const response = await request(app.getHttpServer())
+      .get(path)
+      .query({ businessLine: 'PARTS', cursor: crossed.id })
+      .expect(200);
+    expect(response.body.items).toEqual([
+      expect.objectContaining({ transactionId: parts.transactionId }),
+    ]);
+  });
+
+  it('keeps filters and the line exclusion on cursor and subsequent page', async () => {
     const filters = { businessLine: 'PARTS', outcome: 'NO_ACTIVE_RULE' };
     const scope = { organizationId: shared.organizationId, ...filters, ...procurementScope };
     await request(app.getHttpServer()).get(path).query(filters).expect(200, { items: [] });
     await request(app.getHttpServer())
       .get(path)
-      .query({ ...filters, cursor: parts.id })
+      .query({ ...filters, cursor: crossed.id })
       .expect(400);
     expect(commission.findFirst).toHaveBeenCalledWith({
-      where: { ...scope, id: parts.id },
+      where: { ...scope, id: crossed.id },
       select: { id: true, appliedAt: true },
     });
     await request(app.getHttpServer())

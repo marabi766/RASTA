@@ -55,6 +55,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     id,
     organizationId: payer,
     transactionType,
+    businessLine: null as string | null,
     status: 'HELD',
     fundsHeld: true,
     currency: 'IRR',
@@ -667,6 +668,15 @@ describe('settlement receipt', () => {
     };
     return { setup, transaction, settlement, commission, journal, release, body, replay };
   }
+
+  it('withholds a retained receipt when its business line is disabled', async () => {
+    const { setup, transaction, commission, body, replay } = receipt();
+    const disabled = { businessLine: 'PROCUREMENT' };
+    Object.assign(transaction, disabled);
+    Object.assign(commission, disabled);
+    await expect(replay({ ...body, ...disabled })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    setup.expectNoEffects();
+  });
 
   describe.each(['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED'])('debit proof in %s', (status) => {
     it('rejects a wallet debit when the journal released escrow', async () => {

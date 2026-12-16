@@ -1,4 +1,4 @@
-import type { TransactionType } from '../generated/prisma';
+import type { BusinessLine, TransactionType } from '../generated/prisma';
 import { z } from 'zod';
 
 // Local boundary for the deployment profile until @rasta/config ships the provincial registry.
@@ -65,4 +65,19 @@ export function visibleTransactionTypes(profile: ProvinceProfileInput): Transact
   // Procurement alone enables demand aggregation. A valid RFQ selection includes procurement.
   if (moduleSelected(profile, 'rfq')) types.push('PROCUREMENT_ORDER');
   return types;
+}
+
+export interface HistoryDimensions {
+  types: TransactionType[];
+  lines: BusinessLine[];
+}
+
+/** A selected type never grants access to a separately disabled line (ADR-045). */
+export function visibleHistoryDimensions(profile: ProvinceProfileInput): HistoryDimensions {
+  const types = visibleTransactionTypes(profile);
+  const lines: BusinessLine[] = [];
+  if (types.includes('MARKETPLACE_ORDER')) lines.push('PARTS');
+  if (types.includes('PROCUREMENT_ORDER')) lines.push('PROCUREMENT');
+  if (moduleSelected(profile, 'insurance')) lines.push('INSURANCE');
+  return { lines, types };
 }

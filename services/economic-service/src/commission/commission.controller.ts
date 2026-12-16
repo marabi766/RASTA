@@ -53,8 +53,8 @@ export class CommissionController {
     summary: 'Commission charged to this organization',
     description:
       'One row per visible settled transaction, including those charged nothing. ' +
-      'When Parts is disabled, marketplace orders are excluded from both results and cursors, ' +
-      'even when the business line is null. `outcome` ' +
+      'Results and cursors require an enabled transaction type and enabled non-null ' +
+      'business lines on both commission and transaction. Legacy null lines are allowed. `outcome` ' +
       '`NO_ACTIVE_RULE` (and a null `ruleId`) means no active rule matched — evidence that the ' +
       'step ran, which its absence could not provide, and never the same thing as a rule ' +
       'configured at zero (ADR-045 § 2). Filter by `businessLine` and `outcome` to report ' +

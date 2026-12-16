@@ -32,7 +32,7 @@ import { ECONOMIC_EVENTS } from '../events/events';
 import { financialTransactionDuration, transactionsCreatedTotal } from '../observability/metrics';
 import { canonicalText } from '../shared/canonical';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { visibleTransactionTypes } from '../config/province-profile';
+import { visibleHistoryDimensions } from '../config/province-profile';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import {
   assertOrderProvider,
@@ -1058,6 +1058,11 @@ export class TransactionService {
     if (transaction.transactionType !== 'WALLET_TOP_UP') {
       assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
     }
+    const { lines } = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
+    const recordedLines = [transaction.businessLine, transaction.commission?.businessLine ?? null];
+    if (recordedLines.some((line) => line !== null && !lines.includes(line))) {
+      throw RastaError.forbidden('Transaction business line is disabled');
+    }
     const proven =
       transaction.status === 'HELD' ? await this.repository.heldProven([id], client) : null;
     return { ...transaction, heldProven: proven?.has(id) === true };
@@ -1069,8 +1074,8 @@ export class TransactionService {
     nextCursor: string | null;
     hasMore: boolean;
   }> {
-    const types = visibleTransactionTypes(this.env.RASTA_PROVINCE_PROFILE);
-    const page = await this.repository.list(getOrganizationId(), filter, types);
+    const dimensions = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
+    const page = await this.repository.list(getOrganizationId(), filter, dimensions);
     const heldIds = page.items.filter((row) => row.status === 'HELD').map((row) => row.id);
     const proven = heldIds.length ? await this.repository.heldProven(heldIds) : new Set<string>();
     return {

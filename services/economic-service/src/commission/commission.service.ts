@@ -21,7 +21,8 @@ import { after, resolveCursor } from '../shared/cursor';
 import { databaseNow } from '../shared/database-clock';
 import { commissionApplicationsTotal } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { moduleSelected, visibleTransactionTypes } from '../config/province-profile';
+import { visibleHistoryDimensions } from '../config/province-profile';
+import { historyLineScope, transactionHistoryScope } from '../shared/history';
 import { ENV } from '../tokens';
 import type { BusinessLine, Prisma, TransactionType } from '../generated/prisma';
 import type { CreateCommissionRuleDto, UpdateCommissionRuleDto } from './dto';
@@ -522,16 +523,8 @@ export class CommissionService {
   }
 
   private enabledRuleScopes(): { lines: BusinessLine[]; types: TransactionType[] } {
-    const profile = this.env.RASTA_PROVINCE_PROFILE;
-    const types: TransactionType[] = visibleTransactionTypes(profile).filter(
-      (type) => type !== 'WALLET_TOP_UP',
-    );
-    const lines: BusinessLine[] = [];
-    if (types.includes('MARKETPLACE_ORDER')) lines.push('PARTS');
-    // Demand aggregation alone does not enable commissionable procurement orders.
-    if (types.includes('PROCUREMENT_ORDER')) lines.push('PROCUREMENT');
-    if (moduleSelected(profile, 'insurance')) lines.push('INSURANCE');
-    return { lines, types };
+    const { lines, types } = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
+    return { lines, types: types.filter((type) => type !== 'WALLET_TOP_UP') };
   }
 
   /** ADR-045: every specified dimension must be enabled, including on legacy rules. */
@@ -620,12 +613,12 @@ export class CommissionService {
     cursor?: string,
     filter: { businessLine?: BusinessLine; outcome?: CommissionOutcome } = {},
   ) {
+    const dimensions = visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE);
     const scope: Prisma.CommissionWhereInput = {
       organizationId: getOrganizationId(),
-      // Legacy orders can have a null line. Only the linked transaction identifies them.
-      transaction: {
-        transactionType: { in: visibleTransactionTypes(this.env.RASTA_PROVINCE_PROFILE) },
-      },
+      // Check the recorded line as well as the linked transaction, even with an explicit filter.
+      AND: historyLineScope(dimensions.lines),
+      transaction: transactionHistoryScope(dimensions),
       ...(filter.businessLine ? { businessLine: filter.businessLine } : {}),
       ...(filter.outcome ? { outcome: filter.outcome } : {}),
     };

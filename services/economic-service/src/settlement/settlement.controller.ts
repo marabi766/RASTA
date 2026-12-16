@@ -203,7 +203,8 @@ export class SettlementController {
   @ApiOperation({
     summary: 'Settlements this organization paid, or was paid',
     description:
-      'Set `incoming=true` for the payee view. Marketplace orders are omitted when Parts is disabled. ' +
+      'Set `incoming=true` for the payee view. Results and cursors require an enabled ' +
+      'transaction type and, when present, an enabled business line. ' +
       'Use the last settlement ID from the same view as `cursor`. Hidden, unknown, foreign and ' +
       'opposite-view cursors all return 400 VALIDATION_FAILED.',
   })
@@ -247,8 +248,8 @@ export class SettlementController {
   @ApiOperation({
     summary: 'One settlement',
     description:
-      'Only the payer and payee can read a settlement. Foreign settlements and marketplace ' +
-      'orders hidden by the Parts profile return 404.',
+      'Only the payer and payee can read a settlement. Foreign settlements and those ' +
+      'with a disabled transaction type or business line return 404.',
   })
   async get(@Param('id') id: string) {
     assertNotAuditor();

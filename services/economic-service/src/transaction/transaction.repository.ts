@@ -9,6 +9,8 @@ import type {
   TransactionStatus,
   TransactionType,
 } from '../generated/prisma';
+import type { HistoryDimensions } from '../config/province-profile';
+import { transactionHistoryScope } from '../shared/history';
 import { after, resolveCursor } from '../shared/cursor';
 import { STATEMENT_SOURCE_TYPE } from './dto';
 
@@ -290,7 +292,7 @@ export class TransactionRepository {
   async list(
     organizationId: string,
     filter: TransactionFilter,
-    transactionTypes: TransactionType[],
+    dimensions: HistoryDimensions,
   ): Promise<{ items: TransactionRow[]; nextCursor: string | null; hasMore: boolean }> {
     const window: Prisma.TransactionWhereInput = {
       ...(filter.status ? { status: filter.status } : {}),
@@ -317,7 +319,7 @@ export class TransactionRepository {
       ...(filter.includeIncoming
         ? { OR: [{ organizationId }, { counterpartyOrganizationId: organizationId }] }
         : { organizationId }),
-      transactionType: { in: transactionTypes },
+      AND: transactionHistoryScope(dimensions),
     };
 
     const read = async () => {

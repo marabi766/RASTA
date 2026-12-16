@@ -27,7 +27,8 @@ import {
   settlementsCompletedTotal,
 } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { visibleTransactionTypes } from '../config/province-profile';
+import { visibleHistoryDimensions } from '../config/province-profile';
+import { transactionHistoryScope } from '../shared/history';
 import { readReturnReversal } from './return-reversal';
 import type { ReturnReversal } from './dto';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
@@ -834,9 +835,9 @@ export class SettlementService {
   /** Apply the linked transaction's visibility before reading amounts or resolving cursors. */
   private transactionScope(): Prisma.SettlementWhereInput {
     return {
-      transaction: {
-        transactionType: { in: visibleTransactionTypes(this.env.RASTA_PROVINCE_PROFILE) },
-      },
+      transaction: transactionHistoryScope(
+        visibleHistoryDimensions(this.env.RASTA_PROVINCE_PROFILE),
+      ),
     };
   }
 
