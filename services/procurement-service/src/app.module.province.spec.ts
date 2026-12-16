@@ -1,7 +1,9 @@
 import 'reflect-metadata';
 import { randomBytes } from 'node:crypto';
 import {
+  Body,
   Controller,
+  Get,
   Inject,
   Injectable,
   Param,
@@ -24,15 +26,10 @@ import {
   runWithContext,
 } from '@rasta/nest-common';
 import request from 'supertest';
-import { actor, apiAuthOptions, apiEnvironment, buyer, client } from '../test/api-helpers';
+import { actor, apiAuthOptions, apiEnvironment, buyer, client, key } from '../test/api-helpers';
 import { ProcurementAccess } from './access/access';
 import { AppModule } from './app.module';
-import {
-  loadProcurementRuntimeEnv,
-  SERVICE_NAME,
-  type ProcurementEnv,
-  type ProcurementRuntimeEnv,
-} from './config/env';
+import { loadProcurementRuntimeEnv, SERVICE_NAME, type ProcurementRuntimeEnv } from './config/env';
 import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
 import { DemandRepository } from './demand/demand.repository';
 import { WindowSweepRepository } from './demand/window-sweep.repository';
@@ -416,6 +413,7 @@ const memberships = jest.fn();
 const evidence = jest.fn();
 const evaluation = jest.fn();
 const qualify = jest.fn();
+const readQuotations = jest.fn();
 const evidenceToken = Symbol('test-rfq-evidence');
 
 class OpeningMembershipsProbe {
@@ -425,10 +423,7 @@ class OpeningMembershipsProbe {
   }
 }
 class EvidenceProbe {
-  constructor(
-    readonly env: ProcurementEnv,
-    readonly tokens: InternalTokenService,
-  ) {
+  constructor(readonly tokens: InternalTokenService) {
     evidence();
   }
 
@@ -455,12 +450,12 @@ class EvaluationProbe {
 }
 
 @Controller({ path: 'rfqs', version: '1' })
-class QualificationControllerProbe {
+class EvaluationControllerProbe {
   constructor(private readonly evaluation: EvaluationProbe) {}
 
   @RequirePlatformUserId()
-  @Post(':id/quotations/:quotationId/qualification')
-  check(@Param('id') id: string, @Param('quotationId') quotationId: string): never {
+  @Post(':id/evaluations')
+  check(@Param('id') id: string, @Body('quotationId') quotationId: string): never {
     return this.evaluation.check(id, quotationId);
   }
 }
@@ -472,6 +467,13 @@ class OpeningProbe {
     private readonly memberships: OpeningMembershipsProbe,
     @Inject(RFQ_KEY_PROVIDER) private readonly keys: EnvKekProvider,
   ) {}
+
+  read(id: string, operation: 'quotations' | 'comparison'): never {
+    const caller = this.access.assertRfqCaller();
+    this.access.assertRfqBuyerRole(caller, 'read');
+    readQuotations(caller.organizationId, id, operation, getContext().userId);
+    throw RastaError.upstreamUnavailable('rfq-quotations');
+  }
 
   check(id: string): void {
     const caller = this.access.assertRfqCaller();
@@ -486,6 +488,18 @@ class OpeningControllerProbe {
   constructor(private readonly opening: OpeningProbe) {}
 
   @RequirePlatformUserId()
+  @Get(':id/quotations')
+  quotations(@Param('id') id: string): never {
+    return this.opening.read(id, 'quotations');
+  }
+
+  @RequirePlatformUserId()
+  @Get(':id/comparison')
+  comparison(@Param('id') id: string): never {
+    return this.opening.read(id, 'comparison');
+  }
+
+  @RequirePlatformUserId()
   @Post(':id/open-quotations')
   check(@Param('id') id: string): void {
     this.opening.check(id);
@@ -494,14 +508,14 @@ class OpeningControllerProbe {
 
 const probeRegistration: provincialRfq.RfqRegistration = {
   openingController: OpeningControllerProbe,
-  qualificationController: QualificationControllerProbe,
+  evaluationController: EvaluationControllerProbe,
   buyerService: RfqService,
   memberships: OpeningMembershipsProbe,
   evidenceToken,
   evidence: {
     provide: evidenceToken,
-    inject: [ENV, InternalTokenService],
-    useFactory: (env, tokens): EvidenceProbe => new EvidenceProbe(env, tokens),
+    inject: [InternalTokenService],
+    useFactory: (tokens): EvidenceProbe => new EvidenceProbe(tokens),
   },
   opening: OpeningProbe,
   evaluation: EvaluationProbe,
@@ -535,9 +549,9 @@ it('rejects a duplicated dependency in place of evaluation', async () => {
 it.each([
   { reason: 'duplicate controller', controller: OpeningControllerProbe },
   { reason: 'service in place of a controller', controller: EvidenceProbe },
-])('rejects a qualification binding with a $reason', async ({ controller }) => {
+])('rejects an evaluation binding with a $reason', async ({ controller }) => {
   await expect(
-    bootProfile(mixed, { ...probeRegistration, qualificationController: controller }),
+    bootProfile(mixed, { ...probeRegistration, evaluationController: controller }),
   ).rejects.toThrow(missingRegistration);
 });
 
@@ -551,13 +565,10 @@ it.each([
   ['missing factory', { ...probeRegistration.evidence, useFactory: undefined }],
   ['ambiguous strategy', { ...probeRegistration.evidence, useValue: {} }],
   ['missing dependencies', { ...probeRegistration.evidence, inject: undefined }],
-  ['incomplete dependencies', { ...probeRegistration.evidence, inject: [ENV] }],
-  ['reversed dependencies', { ...probeRegistration.evidence, inject: [InternalTokenService, ENV] }],
-  ['wrong dependency', { ...probeRegistration.evidence, inject: [ENV, LOGGER] }],
-  [
-    'extra dependency',
-    { ...probeRegistration.evidence, inject: [ENV, InternalTokenService, LOGGER] },
-  ],
+  ['empty dependencies', { ...probeRegistration.evidence, inject: [] }],
+  ['obsolete dependencies', { ...probeRegistration.evidence, inject: [ENV, InternalTokenService] }],
+  ['wrong dependency', { ...probeRegistration.evidence, inject: [LOGGER] }],
+  ['extra dependency', { ...probeRegistration.evidence, inject: [InternalTokenService, ENV] }],
 ] as const)('rejects evidence with %s before provider construction', async (_, provider) => {
   const invalid = { ...probeRegistration };
   Reflect.set(invalid, 'evidence', provider);
@@ -566,6 +577,7 @@ it.each([
 });
 
 it.each([
+  { binding: 'environment', token: ENV },
   { binding: 'key provider', token: RFQ_KEY_PROVIDER },
   { binding: 'opening service', token: OpeningProbe },
   { binding: 'internal tokens', token: InternalTokenService },
@@ -580,12 +592,13 @@ it.each([
 });
 
 it.each([
+  { modules: mixed, enabled: true, register: true },
   { modules: ['parts', 'procurement', 'rfq'], enabled: true, register: true },
   { modules: ['parts', 'procurement'], enabled: false, register: true },
   { modules: ['parts', 'procurement'], enabled: false, register: false },
   { modules: ['parts'], enabled: false, register: false },
 ] as const)(
-  'gates opening and qualification with $modules and registration=$register',
+  'gates quotation reads, opening and evaluation with $modules and registration=$register',
   async ({ modules, enabled, register }) => {
     const resolveRegistration = jest.spyOn(provincialRfq, 'reviewedRfqRegistration');
     const identity = liveMemberships();
@@ -602,44 +615,68 @@ it.each([
     expect(resolveRegistration).toHaveBeenCalledTimes(Number(enabled));
     const api = request(app.getHttpServer());
     const id = 'RFQ_01JAAAAAAAAAAAAAAAAAAAAAAA';
-    const path = `/v1/rfqs/${id}/open-quotations`;
-    const quotationId = 'Q1';
-    const qualification = `/v1/rfqs/${id}/quotations/${quotationId}/qualification`;
-    const postQualification = (token: string): request.Test =>
-      api.post(qualification).set('Authorization', `Bearer ${token}`);
-    await api.post(path).expect(401);
-    await api.post(qualification).expect(401);
-    await postQualification('unknown').expect(401);
-    await postQualification(buyer(buyerId)).expect(403);
-    await client({ app }, 'unknown').openQuotations(id, {}).expect(401);
-    await client({ app }, buyer(buyerId)).openQuotations(id, {}).expect(403);
+    const quotationId = 'QUO_PRIVATE_SYNTHETIC_1';
+    const body = { quotationId, kind: 'QUALIFICATION', qualified: true };
+    const opening = { expectedVersion: 1 };
+    for (const action of ['open-quotations', 'evaluations']) {
+      await api.post(`/v1/rfqs/${id}/${action}`).expect(401);
+    }
+    for (const action of ['quotations', 'comparison']) {
+      await api.get(`/v1/rfqs/${id}/${action}`).expect(401);
+    }
     const unlinked = actor(buyerId, ['ORGANIZATION_ADMIN'], { rastaUserId: null });
-    await postQualification(unlinked).expect(403);
-    await postQualification(firstBuyer).set('X-Organization-Id', bidderId).expect(403);
-    await client({ app }, unlinked).openQuotations(id, {}).expect(403);
-    await client({ app }, firstBuyer, { 'X-Organization-Id': bidderId })
-      .openQuotations(id, {})
-      .expect(403);
+    for (const [caller, status] of [
+      [client({ app }, 'unknown'), 401],
+      [client({ app }, unlinked), 403],
+      [client({ app }, actor(bidderId, ['SUPPLIER'])), 403],
+      [client({ app }, firstBuyer, { 'X-Organization-Id': bidderId }), 403],
+    ] as const) {
+      await caller.openQuotations(id, opening).expect(status);
+      await caller.recordEvaluation(id, body).expect(status);
+      await caller.quotations(id).expect(status);
+      await caller.comparison(id).expect(status);
+    }
+    const reader = client({ app }, buyer(buyerId));
+    await reader.openQuotations(id, opening).expect(403);
+    await reader.recordEvaluation(id, body).expect(403);
     expect(check).not.toHaveBeenCalled();
     expect(qualify).not.toHaveBeenCalled();
+    expect(readQuotations).not.toHaveBeenCalled();
     expect(configured).not.toHaveBeenCalled();
 
-    // Each buyer must reach the same boundary under their own platform identity.
-    // The enabled probe has no key and cannot accept an opening command.
+    // Routing probes stop at the dependency boundary without returning any buyer data.
     for (const token of [firstBuyer, secondBuyer]) {
-      const result = await client({ app }, token)
-        .openQuotations(id, { expectedVersion: 1 })
-        .expect(enabled ? 503 : 403);
-      expect(result.body).toMatchObject({ code: enabled ? 'UPSTREAM_UNAVAILABLE' : 'FORBIDDEN' });
-      const decision = await postQualification(token).expect(enabled ? 503 : 403);
-      expect(decision.body).toMatchObject({ code: enabled ? 'UPSTREAM_UNAVAILABLE' : 'FORBIDDEN' });
+      const caller = client({ app }, token);
+      const evaluationKey = key();
+      for (const operation of [
+        () => caller.openQuotations(id, opening),
+        () => caller.recordEvaluation(id, body, evaluationKey),
+        () => caller.quotations(id),
+        () => caller.comparison(id),
+      ]) {
+        const result = await operation().expect(enabled ? 503 : 403);
+        expect(result.body).toMatchObject({ code: enabled ? 'UPSTREAM_UNAVAILABLE' : 'FORBIDDEN' });
+        expect(result.text).not.toContain(bidderId);
+        expect(result.text).not.toContain(quotationId);
+        expect(result.body).not.toHaveProperty('items');
+      }
+      if (!enabled) await caller.recordEvaluation(id, body, evaluationKey).expect(403);
     }
+    expect(readQuotations.mock.calls).toEqual(
+      enabled
+        ? [
+            [buyerId, id, 'quotations', 'U1'],
+            [buyerId, id, 'comparison', 'U1'],
+            [buyerId, id, 'quotations', 'U2'],
+            [buyerId, id, 'comparison', 'U2'],
+          ]
+        : [],
+    );
     expect(memberships).toHaveBeenCalledTimes(Number(enabled));
     expect(evidence).toHaveBeenCalledTimes(Number(enabled));
     expect(evaluation).toHaveBeenCalledTimes(Number(enabled));
     if (enabled) {
       const client = app.get<EvidenceProbe>(evidenceToken);
-      expect(client.env).toBe(app.get(ENV));
       expect(client.tokens).toBe(app.get(InternalTokenService));
     } else {
       expect(() => app.get(evidenceToken)).toThrow();

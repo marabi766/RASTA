@@ -1,5 +1,6 @@
 import {
   Controller,
+  Get,
   Injectable,
   Module,
   Post,
@@ -126,25 +127,31 @@ const disabledQuotationService = Object.freeze({
 // ProvinceGuard rejects these routes before dispatch. Fail closed even if invoked directly.
 @ApiExcludeController()
 @Controller({ path: 'rfqs', version: '1' })
-class DisabledRfqCommandsController {
+class DisabledRfqController {
   @RequirePlatformUserId()
-  @Post([':id/open-quotations', ':id/quotations/:quotationId/qualification'])
-  deny(): never {
+  @Get([':id/quotations', ':id/comparison'])
+  denyRead(): never {
+    return denyDisabledRfq();
+  }
+
+  @RequirePlatformUserId()
+  @Post([':id/open-quotations', ':id/evaluations'])
+  denyCommand(): never {
     return denyDisabledRfq();
   }
 }
 
-const evidenceDependencies = [ENV, InternalTokenService] as const;
+const evidenceDependencies = [InternalTokenService] as const;
 
 // Check the runtime bindings too. An incomplete import must fail before Nest builds providers.
 function completeRegistration(
   registration: RfqRegistration,
   controllers: readonly Type[],
 ): boolean {
-  const commands = [registration.openingController, registration.qualificationController];
+  const reviewedControllers = [registration.openingController, registration.evaluationController];
   const bindings = [
     ...controllers,
-    ...commands,
+    ...reviewedControllers,
     registration.buyerService,
     registration.memberships,
     registration.opening,
@@ -153,7 +160,9 @@ function completeRegistration(
   if (
     !bindings.every((binding) => typeof binding === 'function') ||
     new Set(bindings).size !== bindings.length ||
-    !commands.every((controller) => Reflect.getMetadata(CONTROLLER_WATERMARK, controller) === true)
+    !reviewedControllers.every(
+      (controller) => Reflect.getMetadata(CONTROLLER_WATERMARK, controller) === true,
+    )
   ) {
     return false;
   }
@@ -161,6 +170,7 @@ function completeRegistration(
   const { evidence, evidenceToken } = registration;
   const reservedTokens = new Set<unknown>([
     ...bindings,
+    ENV,
     ...evidenceDependencies,
     AUTH_OPTIONS,
     EXCEPTION_FILTER_LOGGER,
@@ -204,9 +214,9 @@ class ProcurementSelection {
         throw new Error('Enabled RFQ requires the complete reviewed RFQ registration');
       }
       this.registration = registration;
-      controllers.push(registration.openingController, registration.qualificationController);
+      controllers.push(registration.openingController, registration.evaluationController);
     } else {
-      controllers.push(DisabledRfqCommandsController);
+      controllers.push(DisabledRfqController);
     }
     this.rfqControllers = new Set(controllers);
   }

@@ -306,6 +306,10 @@ export function client(
     closeRfq: (id: string, k?: string) => post(`/v1/rfqs/${id}/close`, {}, k),
     openQuotations: (id: string, body: object, k?: string) =>
       post(`/v1/rfqs/${id}/open-quotations`, body, k),
+    quotations: (id: string) => get(`/v1/rfqs/${id}/quotations`),
+    comparison: (id: string) => get(`/v1/rfqs/${id}/comparison`),
+    recordEvaluation: (id: string, body: object, k?: string) =>
+      post(`/v1/rfqs/${id}/evaluations`, body, k),
     cancelRfq: (
       id: string,
       expectedVersion: number,
