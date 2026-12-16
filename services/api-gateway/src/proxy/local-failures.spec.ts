@@ -477,6 +477,42 @@ describe('aggregation settings through the provincial gateway', () => {
     }
   });
 
+  it('relays only the selected organization’s grants and blocks writes outside membership', async () => {
+    const port = await startGateway(service.port, ['procurement'], {
+      sub: 'subject-requester',
+      rastaUserId: 'USR_REQUESTER',
+      organizationId: 'ORG_A',
+      organizationIds: ['ORG_A', 'ORG_B'],
+      organizationRoles: ['ORG_A:ORGANIZATION_ADMIN', 'ORG_B:PROCUREMENT_USER'],
+      roles: [],
+      expiresAt: Date.now() + 60_000,
+    });
+    const api = request(`http://127.0.0.1:${port}`);
+    const headers = { 'x-test-caller': 'ANON', authorization: 'Bearer test-user' };
+    await api
+      .post(path)
+      .set(headers)
+      .set('x-organization-id', 'ORG_C')
+      .set('idempotency-key', randomBytes(16).toString('hex'))
+      .send(update)
+      .expect(403)
+      .expect(({ body }) => expect(body.code).toBe('TENANT_MISMATCH'));
+    expect(received).toHaveLength(0);
+
+    await api
+      .get(path)
+      .set(headers)
+      .set('x-organization-id', 'ORG_B')
+      .set('x-user-roles', 'ORGANIZATION_ADMIN')
+      .expect(200);
+    expect(received).toHaveLength(1);
+    expect(received[0]!.headers).toMatchObject({
+      'x-organization-id': 'ORG_B',
+      'x-user-id': 'USR_REQUESTER',
+      'x-user-roles': 'PROCUREMENT_USER',
+    });
+  });
+
   it('forwards the same actor, tenant, key and version on replay and returns the original receipt', async () => {
     const port = await startGateway(service.port, ['procurement']);
     const api = request(`http://127.0.0.1:${port}`);
