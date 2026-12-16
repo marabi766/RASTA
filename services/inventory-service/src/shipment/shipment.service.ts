@@ -7,7 +7,7 @@ import type { Command } from '../shared/command';
 import { CommandRunner } from '../shared/command-runner';
 import { pageOf, type CursorPage } from '../shared/dto';
 import { refusal } from '../shared/refusal';
-import { WarehouseRepository } from '../warehouse/warehouse.repository';
+import { WarehouseRepository, type WarehouseRow } from '../warehouse/warehouse.repository';
 import type {
   CreateShipmentDto,
   ListShipmentsQuery,
@@ -50,20 +50,32 @@ export class ShipmentService {
 
   // -- create -------------------------------------------------------------------------------
 
+  /** Authorize the origin before a key can reveal a conflict or a stored shipment. */
+  async assertOrigin(id: string): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    await this.requireOrigin(organizationId, id);
+  }
+
+  private async requireOrigin(
+    organizationId: string,
+    id: string,
+    tx?: ExtendedPrismaClient,
+  ): Promise<WarehouseRow> {
+    const warehouse = await this.warehouses.find(organizationId, id, tx);
+    if (!warehouse || warehouse.organizationId !== organizationId || warehouse.id !== id) {
+      throw RastaError.notFound('Warehouse', id);
+    }
+    return warehouse;
+  }
+
   /** Creates a CREATED shipment out of one of the owner's warehouses, with its legs. */
   async create(dto: CreateShipmentDto, command: Command<ShipmentView>): Promise<ShipmentView> {
     const acting = this.access.assertOperator();
     const correlationId = getContext().correlationId;
 
     return this.runner.run('create_shipment', command.fence, null, async (tx, at) => {
-      // Another organization's warehouse, or none: 404 — a shipment leaves its owner's
-      // warehouse and no other (ADR-056 § 2; the composite foreign key says the same).
-      const warehouse = await this.warehouses.find(
-        acting.organizationId,
-        dto.originWarehouseId,
-        tx,
-      );
-      if (!warehouse) throw RastaError.notFound('Warehouse', dto.originWarehouseId);
+      // Recheck inside the transaction after any wait for the claim (ADR-056 § 2).
+      const warehouse = await this.requireOrigin(acting.organizationId, dto.originWarehouseId, tx);
 
       const shipment = await this.shipments.insert(tx, {
         id: newId(ID_PREFIX.shipment),

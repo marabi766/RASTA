@@ -336,6 +336,94 @@ describe.each(commands)('%s authority before idempotency', (command) => {
   });
 });
 
+describe('shipment creation authority before idempotency', () => {
+  const originWarehouseId = 'WHS_00000000000000000000000001';
+  const origin = { id: originWarehouseId, organizationId: ORG };
+  const dto = {
+    originWarehouseId,
+    consigneeOrganizationId: OTHER,
+    legs: [{ carrierName: 'Sample carrier' }],
+  };
+  const id = 'SHP_00000000000000000000000001';
+
+  function shipmentProbe(key: (typeof keys)[number], roles = [OPERATOR]) {
+    const p = keyProbe(key, roles, dto, id);
+    const release = jest.spyOn(p.store, 'release').mockResolvedValue(undefined);
+    p.tx.$queryRaw.mockResolvedValue([{ held: 1 }]);
+    p.tx.$queryRawUnsafe.mockResolvedValue([{ now: new Date('2026-03-02T00:00:00Z') }]);
+    const find = jest.fn().mockResolvedValue(origin);
+    const findVisible = jest.fn().mockResolvedValue({ id, organizationId: ORG });
+    const insert = jest.fn();
+    const unused = {} as never;
+    const controller = new ShipmentController(
+      new ShipmentService(
+        { findVisible, insert } as unknown as ShipmentRepository,
+        { find } as unknown as WarehouseRepository,
+        p.access,
+        unused,
+        new CommandRunner(p.prisma, unused, env),
+      ),
+      p.store,
+    );
+    const invoke = () => runWithContext(p.context, () => controller.create(dto, headers));
+    return { ...p, invoke, find, findVisible, insert, release };
+  }
+
+  describe.each([
+    { target: 'missing', row: null },
+    { target: 'foreign', row: { ...origin, organizationId: OTHER } },
+    { target: 'mismatched', row: { ...origin, id: 'WHS_00000000000000000000000002' } },
+  ])('$target origin', ({ row }) => {
+    it.each(keys)('returns 404 without accessing a %s key', async (key) => {
+      const p = shipmentProbe(key);
+      p.find.mockResolvedValue(row);
+      await expect(p.invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+      p.expectNoKeyAccess();
+      expect(p.find).toHaveBeenCalledWith(ORG, originWarehouseId, undefined);
+      expect(p.findVisible).not.toHaveBeenCalled();
+      expect(p.insert).not.toHaveBeenCalled();
+    });
+  });
+
+  it('refuses a non-operator before the origin lookup', async () => {
+    const p = shipmentProbe('conflicting', []);
+    await expect(p.invoke()).rejects.toMatchObject({ status: 403, code: 'INSUFFICIENT_ROLE' });
+    expect(p.find).not.toHaveBeenCalled();
+    p.expectNoKeyAccess();
+  });
+
+  it('preserves conflicts for an owned origin', async () => {
+    const p = shipmentProbe('conflicting');
+    await expect(p.invoke()).rejects.toMatchObject({ status: 409, code: 'IDEMPOTENCY_KEY_REUSED' });
+    expect(p.find.mock.invocationCallOrder[0]).toBeLessThan(p.create.mock.invocationCallOrder[0]!);
+  });
+
+  it('replays a visible shipment for an owned origin without inserting again', async () => {
+    const p = shipmentProbe('retained');
+    await expect(p.invoke()).resolves.toEqual({ id });
+    expect(p.find.mock.invocationCallOrder[0]).toBeLessThan(p.read.mock.invocationCallOrder[0]!);
+    expect(p.insert).not.toHaveBeenCalled();
+  });
+
+  it('still checks shipment visibility before returning a retained result', async () => {
+    const p = shipmentProbe('retained');
+    p.findVisible.mockResolvedValue(null);
+    await expect(p.invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+    expect(p.findVisible).toHaveBeenCalledWith(expect.objectContaining({ organizationId: ORG }), id);
+    expect(p.insert).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the origin inside the transaction and releases the claim on ownership loss', async () => {
+    const p = shipmentProbe('fresh');
+    p.find.mockResolvedValueOnce(origin).mockResolvedValue(null);
+    await expect(p.invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+    expect(p.find).toHaveBeenNthCalledWith(2, ORG, originWarehouseId, p.tx);
+    expect(p.insert).not.toHaveBeenCalled();
+    expect(p.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(p.release).toHaveBeenCalledTimes(1);
+  });
+});
+
 const returnCommands = ['create', 'receive', 'inspect', 'resolve'] as const;
 type ReturnCommand = (typeof returnCommands)[number];
 type ReturnTarget = 'missing' | 'foreign' | 'sender' | 'owned';

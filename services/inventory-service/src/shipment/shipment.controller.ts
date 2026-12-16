@@ -97,6 +97,7 @@ export class ShipmentController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ShipmentView> {
     const request = idempotentRequest(headers);
+    await this.shipments.assertOrigin(dto.originWarehouseId);
     const keyHash = commandKeyHash(CREATE_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ShipmentView>(
       CREATE_SHIPMENT_ENDPOINT,
