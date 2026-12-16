@@ -58,13 +58,14 @@ const rfq = {
   issuedAt: '2026-12-01T08:00:00.000Z',
   closedAt: null,
   cancelledAt: null,
-  version: 7,
+  version: 1,
+  quotationClosingAt: '2026-12-02T08:00:00.000Z',
 } as const;
 const reasonCode = 'BUYER_REQUEST';
 const privateText = 'sealed-quotation-marker';
 const receipt = {
   ...rfq,
-  version: 8,
+  version: 2,
   status: 'CANCELLED',
   cancelReasonCode: reasonCode,
   cancelledAt: '2026-12-03T08:00:00.000Z',
@@ -139,8 +140,12 @@ it.each([{ expectedVersion: 8 }, { reasonCode: 'OTHER' }])(
 it('never signs a final, malformed or foreign target or an invalid or reserved reason', () => {
   for (const patch of [
     { status: 'CANCELLED' },
-    { status: 'AWARDED' },
-    { status: 'CLOSED' },
+    { status: 'AWARDED', version: 5, closedAt: rfq.quotationClosingAt },
+    { status: 'CLOSED', version: 2 },
+    { status: 'CLOSED', closedAt: rfq.quotationClosingAt },
+    { status: 'CLOSED', version: 2, closedAt: '2026-12-02T07:59:59.9999Z' },
+    { version: 999 },
+    { quotationClosingAt: rfq.issuedAt },
     { status: 'CLOSED', closedAt: '2026-11-30T08:00:00.000Z' },
     {
       status: 'CLOSED',
@@ -204,15 +209,17 @@ it.each(['lost reply', 'in progress', 'gateway timeout'])(
 );
 
 it.each([
-  { status: 'PUBLISHED', issuedAt: '2026-12-02T08:00:00.0009Z', closedAt: null },
-  { status: 'CLOSED', issuedAt: rfq.issuedAt, closedAt: '2026-12-02T08:00:00.0009Z' },
+  { status: 'PUBLISHED', version: 1, issuedAt: '2026-12-02T08:00:00.0009Z', closedAt: null },
+  { status: 'CLOSED', version: 2, issuedAt: rfq.issuedAt, closedAt: '2026-12-02T08:00:00.0009Z' },
 ] as const)('checks the precise cancellation lower bound for $status', async (state) => {
-  const form = cancelForm({ ...rfq, ...state });
+  const quotationClosingAt = state.closedAt ?? '2026-12-02T08:00:00.001Z';
+  const form = cancelForm({ ...rfq, ...state, quotationClosingAt });
   const response = {
     ...receipt,
     issuedAt: state.issuedAt,
     closedAt: state.closedAt,
-    quotationClosingAt: state.closedAt ?? '2026-12-02T08:00:00.001Z',
+    quotationClosingAt,
+    version: state.version + 1,
   };
   gateway.mockResolvedValueOnce(
     Response.json({ ...response, cancelledAt: '2026-12-02T08:00:00.0001Z' }),
@@ -227,32 +234,35 @@ it.each([
   expect(await cancelRfq(buyer, form)).toEqual({ kind: 'CANCELLED', id: rfq.id });
 });
 
-it.each(['CLOSED', 'EVALUATING', 'EVALUATED'] as const)(
-  'confirms cancellation after %s',
-  async (status) => {
-    const closedAt = '2026-12-02T08:00:00.000Z';
-    const target = { ...rfq, status, closedAt, version: 12 };
-    const code = 'CUSTOM_REASON';
-    process.env.PROCUREMENT_RFQ_CANCELLATION_CODES = code;
-    gateway.mockResolvedValueOnce(
-      Response.json({ ...receipt, closedAt, version: 13, cancelReasonCode: code }),
-    );
-    expect(await cancelRfq(buyer, cancelForm(target, code))).toEqual({
-      kind: 'CANCELLED',
-      id: rfq.id,
-    });
-    expect(gateway.mock.calls[0]?.[1]?.body).toBe(
-      JSON.stringify({ expectedVersion: target.version, reasonCode: code }),
-    );
-  },
-);
+it.each([
+  ['CLOSED', 2],
+  ['EVALUATING', 3],
+  ['EVALUATED', 4],
+] as const)('confirms cancellation after %s', async (status, version) => {
+  const closedAt = '2026-12-02T08:00:00.000Z';
+  const target = { ...rfq, status, closedAt, version };
+  const code = 'CUSTOM_REASON';
+  process.env.PROCUREMENT_RFQ_CANCELLATION_CODES = code;
+  gateway.mockResolvedValueOnce(
+    Response.json({ ...receipt, closedAt, version: version + 1, cancelReasonCode: code }),
+  );
+  expect(await cancelRfq(buyer, cancelForm(target, code))).toEqual({
+    kind: 'CANCELLED',
+    id: rfq.id,
+  });
+  expect(gateway.mock.calls[0]?.[1]?.body).toBe(
+    JSON.stringify({ expectedVersion: target.version, reasonCode: code }),
+  );
+});
 
 it.each([
   { id: 'RFQ-2' },
   { organizationId: 'ORG-B' },
   { status: 'CLOSED' },
-  { version: 7 },
-  { version: 9 },
+  { version: 1 },
+  { version: 3 },
+  { quotationClosingAt: undefined },
+  { quotationClosingAt: receipt.cancelledAt },
   { cancelReasonCode: 'OTHER' },
   { issuedAt: receipt.cancelledAt },
   { quotationClosingAt: rfq.issuedAt },
@@ -270,9 +280,14 @@ it.each([
 
 it('withholds cancellation if the receipt reports a close before its deadline', async () => {
   const closedAt = '2026-12-02T08:00:00.0001Z';
-  const form = cancelForm({ ...rfq, status: 'CLOSED', closedAt });
+  const form = cancelForm({ ...rfq, status: 'CLOSED', version: 2, closedAt });
   gateway.mockResolvedValueOnce(
-    Response.json({ ...receipt, closedAt, quotationClosingAt: '2026-12-02T08:00:00.0009Z' }),
+    Response.json({
+      ...receipt,
+      version: 3,
+      closedAt,
+      quotationClosingAt: '2026-12-02T08:00:00.0009Z',
+    }),
   );
   expect(await cancelRfq(buyer, form)).toEqual({
     kind: 'UNCONFIRMED',

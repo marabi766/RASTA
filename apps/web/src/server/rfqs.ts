@@ -26,11 +26,40 @@ const summaryFields = z.object({
   invitedSupplierOrganizationIds: z.unknown().optional(),
   cancelReason: z.unknown().optional(),
 });
-const summary = summaryFields.refine(({ issuedAt, quotationClosingAt }) =>
-  validRfqWindow(issuedAt, quotationClosingAt),
-);
+const lifecycle = summaryFields
+  .pick({ status: true, issuedAt: true, quotationClosingAt: true })
+  .extend({
+    version: z.number().int().positive(),
+    closedAt: utcInstant.nullable(),
+    cancelledAt: utcInstant.nullable(),
+  });
 
-function project<T extends z.infer<typeof summary>>({
+// ADR-070 §3. Only transitions advance the RFQ version, once per edge.
+const versions = { PUBLISHED: 1, CLOSED: 2, EVALUATING: 3, EVALUATED: 4, AWARDED: 5 } as const;
+
+function validLifecycle(row: z.infer<typeof lifecycle>): boolean {
+  const { status, version, issuedAt, quotationClosingAt, closedAt, cancelledAt } = row;
+  if (!validRfqWindow(issuedAt, quotationClosingAt)) return false;
+  if (closedAt !== null && compareRfqInstants(closedAt, quotationClosingAt) < 0) return false;
+
+  if (status === 'CANCELLED') {
+    if (cancelledAt === null || compareRfqInstants(cancelledAt, closedAt ?? issuedAt) < 0)
+      return false;
+    // The deadline alone does not close an RFQ. Cancellation preserves any recorded close.
+    return closedAt === null
+      ? version === versions.PUBLISHED + 1
+      : version >= versions.CLOSED + 1 && version <= versions.EVALUATED + 1;
+  }
+  return (
+    version === versions[status] &&
+    cancelledAt === null &&
+    (status === 'PUBLISHED') === (closedAt === null)
+  );
+}
+
+export const rfqLifecycleSchema = lifecycle.refine(validLifecycle);
+
+function project<T extends z.infer<typeof summaryFields>>({
   invitedSupplierOrganizationIds,
   cancelReason,
   aggregationId,
@@ -44,7 +73,24 @@ function project<T extends z.infer<typeof summary>>({
   };
 }
 
-const item = summary.transform(project);
+// Check the full lifecycle before projecting the smaller discovery row.
+const item = summaryFields
+  .extend(lifecycle.shape)
+  .refine(validLifecycle)
+  .transform((row) => {
+    const summary = project(row);
+    return {
+      id: summary.id,
+      organizationId: summary.organizationId,
+      aggregationId: summary.aggregationId,
+      productId: summary.productId,
+      status: summary.status,
+      totalQuantity: summary.totalQuantity,
+      quotationClosingAt: summary.quotationClosingAt,
+      issuedAt: summary.issuedAt,
+      buyerFields: summary.buyerFields,
+    };
+  });
 
 // Frozen at issue by procurement-service (rfq/dto.ts). These are the published
 // requirements, never supplier answers, evaluations or quotation amounts.
@@ -64,38 +110,22 @@ const criterion = z
   })
   .refine((value) => value.scoringMethod !== 'PASS_FAIL' || value.maxScore === 1);
 
-export const rfqDetailSchema = summary.safeExtend({
-  version: z.number().int().positive(),
-  procurementNature: z.enum(PROCUREMENT_NATURES),
-  closedAt: utcInstant.nullable(),
-  cancelledAt: utcInstant.nullable(),
-  criteria: z
-    .array(criterion)
-    .min(1)
-    .max(MAX_CRITERIA)
-    .refine((rows) => new Set(rows.map((row) => row.code)).size === rows.length)
-    .refine((rows) => rows.reduce((sum, row) => sum + row.weightBp, 0) === TOTAL_WEIGHT_BP),
-});
+export const rfqDetailSchema = summaryFields
+  .extend({
+    version: lifecycle.shape.version,
+    procurementNature: z.enum(PROCUREMENT_NATURES),
+    closedAt: lifecycle.shape.closedAt,
+    cancelledAt: lifecycle.shape.cancelledAt,
+    criteria: z
+      .array(criterion)
+      .min(1)
+      .max(MAX_CRITERIA)
+      .refine((rows) => new Set(rows.map((row) => row.code)).size === rows.length)
+      .refine((rows) => rows.reduce((sum, row) => sum + row.weightBp, 0) === TOTAL_WEIGHT_BP),
+  })
+  .refine(validLifecycle);
 
-function validLifecycle(row: z.infer<typeof rfqDetailSchema>): boolean {
-  const { status, issuedAt, quotationClosingAt, closedAt, cancelledAt } = row;
-  if (closedAt !== null && compareRfqInstants(closedAt, quotationClosingAt) < 0) return false;
-
-  // ADR-070 §3 permits cancellation both before and after the close transition.
-  switch (status) {
-    case 'PUBLISHED':
-      return closedAt === null && cancelledAt === null;
-    case 'CANCELLED':
-      return cancelledAt !== null && compareRfqInstants(cancelledAt, closedAt ?? issuedAt) >= 0;
-    case 'CLOSED':
-    case 'EVALUATING':
-    case 'EVALUATED':
-    case 'AWARDED':
-      return closedAt !== null && cancelledAt === null;
-  }
-}
-
-const detail = rfqDetailSchema.refine(validLifecycle).transform(project);
+const detail = rfqDetailSchema.transform(project);
 export type RfqDetail = z.infer<typeof detail>;
 
 const page = z.object({ items: z.array(item), nextCursor: discoveryCursorSchema.nullable() });

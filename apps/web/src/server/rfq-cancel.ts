@@ -11,10 +11,9 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
 import { utcInstant } from './instant';
-import { compareRfqInstants, validRfqWindow } from './rfq-instant';
 import { canIssueRfq } from './rfq-capability';
 import { rfqIdSchema } from './rfq-links';
-import type { RfqDetail } from './rfqs';
+import { rfqLifecycleSchema, type RfqDetail } from './rfqs';
 import type { WebSession } from './session';
 import { actingOrganizationId } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
@@ -33,6 +32,7 @@ const command = z.object({
     .refine((code) => !RESERVED_RFQ_CANCELLATION_CODES.some((reserved) => reserved === code)),
   closedAt: utcInstant.nullable(),
   rfqIssuedAt: utcInstant,
+  quotationClosingAt: utcInstant,
 });
 const baselineSchema = command.extend({
   submissionId: z.string(),
@@ -42,7 +42,14 @@ const baselineSchema = command.extend({
 
 type CancelTarget = Pick<
   RfqDetail,
-  'id' | 'organizationId' | 'status' | 'issuedAt' | 'closedAt' | 'cancelledAt' | 'version'
+  | 'id'
+  | 'organizationId'
+  | 'status'
+  | 'issuedAt'
+  | 'quotationClosingAt'
+  | 'closedAt'
+  | 'cancelledAt'
+  | 'version'
 >;
 
 export interface RfqCancelFields {
@@ -99,8 +106,7 @@ export function mintRfqCancel(
     !organizationId ||
     organizationId !== rfq.organizationId ||
     !cancellable.safeParse(rfq.status).success ||
-    rfq.cancelledAt !== null ||
-    (rfq.status === 'PUBLISHED') !== (rfq.closedAt === null)
+    !rfqLifecycleSchema.safeParse(rfq).success
   )
     return null;
 
@@ -110,10 +116,9 @@ export function mintRfqCancel(
     reasonCode,
     closedAt: rfq.closedAt,
     rfqIssuedAt: rfq.issuedAt,
+    quotationClosingAt: rfq.quotationClosingAt,
   });
   if (!input.success) return null;
-  const { closedAt, rfqIssuedAt } = input.data;
-  if (closedAt !== null && compareRfqInstants(closedAt, rfqIssuedAt) < 0) return null;
 
   const ttl = demandReplayWindowSeconds();
   const baseline = signPayload(
@@ -165,22 +170,15 @@ export async function cancelRfq(
     body: { expectedVersion, reasonCode },
     submissionId: stamp.submissionId,
     replayDeadline,
-    schema: z.object({
+    schema: rfqLifecycleSchema.safeExtend({
       id: z.literal(id),
       organizationId: z.literal(organizationId),
       version: z.literal(expectedVersion + 1),
       status: z.literal('CANCELLED'),
       cancelReasonCode: z.literal(reasonCode),
       issuedAt: z.literal(rfqIssuedAt),
-      quotationClosingAt: utcInstant
-        .refine(
-          (deadline) =>
-            validRfqWindow(rfqIssuedAt, deadline) &&
-            (closedAt === null || compareRfqInstants(closedAt, deadline) >= 0),
-        )
-        .optional(),
+      quotationClosingAt: z.literal(stamp.quotationClosingAt),
       closedAt: z.literal(closedAt),
-      cancelledAt: utcInstant.refine((at) => compareRfqInstants(at, closedAt ?? rfqIssuedAt) >= 0),
     }),
     mapping: {
       paths: {},

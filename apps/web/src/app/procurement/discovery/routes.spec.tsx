@@ -87,7 +87,7 @@ function platformMember(...tenantRoles: string[]): WebSession {
   };
 }
 const rfq = {
-  version: 7,
+  version: 1,
   id: 'RFQ-1',
   organizationId: 'ORG-A',
   aggregationId: 'AGG-1',
@@ -882,6 +882,7 @@ it('shows recorded closure and cancellation separately without disclosing buyer 
   answer({
     ...rfq,
     status: 'CANCELLED',
+    version: 3,
     closedAt: rfq.quotationClosingAt,
     cancelledAt: '2026-12-21T08:00:00.000Z',
     cancelReason: 'private-marker',

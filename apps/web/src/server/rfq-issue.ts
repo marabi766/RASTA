@@ -6,8 +6,10 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
 import { readyAggregationSchema, type AggregationRecord } from './demands';
+import { utcInstant } from './instant';
 import { pageHref } from './page-context';
 import { canIssueRfq, discoveryViews } from './rfq-capability';
+import { compareRfqInstants, validRfqWindow } from './rfq-instant';
 import { aggregationIdSchema } from './rfq-links';
 import { MAX_CRITERIA, rfqDetailSchema } from './rfqs';
 import type { WebSession } from './session';
@@ -24,6 +26,7 @@ const RELOAD = 'صفحه را تازه کنید و وضعیت خرید تجمی�
 const baselineSchema = z.object({
   id: aggregationIdSchema,
   version: z.number().int().positive(),
+  aggregationClosedAt: utcInstant,
   productId: z.string().min(1),
   totalQuantity: z.number().int().positive(),
   submissionId: z.string(),
@@ -66,6 +69,7 @@ export function mintRfqIssue(
     {
       id: row.id,
       version: row.version,
+      aggregationClosedAt: row.closedAt,
       productId: row.productId,
       totalQuantity: row.totalQuantity,
       submissionId: mintSubmissionId(session),
@@ -156,6 +160,8 @@ export async function issueRfq(session: WebSession, form: FormData): Promise<Iss
 
   const input = readInput(form, organizationId);
   if (!input.data) return { kind: 'INVALID', message: input.error };
+  if (!validRfqWindow(stamp.aggregationClosedAt, input.data.quotationClosingAt))
+    return { kind: 'INVALID', message: 'مهلت دریافت پیشنهادها باید پس از بسته شدن تجمیع باشد.' };
   const body = { expectedVersion: stamp.version, ...input.data };
   const invited = new Set(body.invitedSupplierOrganizationIds);
   // A replay can arrive after issuance or the quotation deadline. The service
@@ -172,14 +178,13 @@ export async function issueRfq(session: WebSession, form: FormData): Promise<Iss
         productId: z.literal(stamp.productId),
         totalQuantity: z.literal(stamp.totalQuantity),
         status: z.literal('PUBLISHED'),
-        closedAt: z.null(),
-        cancelledAt: z.null(),
         procurementNature: z.literal(body.procurementNature),
         quotationClosingAt: z.literal(body.quotationClosingAt),
         invitedSupplierOrganizationIds: invitations,
       })
       .refine(
         (row) =>
+          compareRfqInstants(row.issuedAt, stamp.aggregationClosedAt) >= 0 &&
           row.criteria.length === body.criteria.length &&
           row.criteria.every((criterion, index) => {
             const expected = body.criteria[index];

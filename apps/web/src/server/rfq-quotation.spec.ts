@@ -116,6 +116,10 @@ it.each([
   expect(snapshot?.fields === null).toBe(receipt.status === 'WITHDRAWN');
 });
 
+it('does not authorize a quotation on an impossible published version', () => {
+  expect(mintQuotation(supplier, { ...detail, version: 999 })).toBeNull();
+});
+
 function formFor(operation: 'NEW' | 'REVISE' | 'WITHDRAW'): FormData {
   const fields = mintQuotation(supplier, detail, operation === 'NEW' ? null : submitted);
   if (!fields) throw new Error('Expected quotation fields');

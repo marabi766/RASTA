@@ -6,10 +6,9 @@ import type { SessionRefusal } from '@/lib/session-refusal';
 import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
 import { utcInstant } from './instant';
-import { compareRfqInstants, validRfqWindow } from './rfq-instant';
 import { canIssueRfq } from './rfq-capability';
 import { rfqIdSchema } from './rfq-links';
-import type { RfqDetail } from './rfqs';
+import { rfqLifecycleSchema, type RfqDetail } from './rfqs';
 import type { WebSession } from './session';
 import { actingOrganizationId } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
@@ -20,6 +19,7 @@ const PURPOSE = 'rfq-close';
 const RELOAD = 'صفحه را تازه کنید و وضعیت استعلام را بررسی کنید.';
 const baselineSchema = z.object({
   id: rfqIdSchema,
+  rfqIssuedAt: utcInstant,
   quotationClosingAt: utcInstant,
   submissionId: z.string(),
   issuedAt: z.number().int(),
@@ -46,13 +46,13 @@ export function mintRfqClose(
   rfq: RfqDetail,
   now = Date.now(),
 ): RfqCloseFields | null {
+  const organizationId = issuerOrganization(session);
   if (
-    issuerOrganization(session) !== rfq.organizationId ||
+    !organizationId ||
+    organizationId !== rfq.organizationId ||
     rfq.status !== 'PUBLISHED' ||
-    rfq.closedAt !== null ||
-    rfq.cancelledAt !== null ||
     !rfqIdSchema.safeParse(rfq.id).success ||
-    !utcInstant.safeParse(rfq.quotationClosingAt).success
+    !rfqLifecycleSchema.safeParse(rfq).success
   )
     return null;
 
@@ -62,6 +62,7 @@ export function mintRfqClose(
     PURPOSE,
     {
       id: rfq.id,
+      rfqIssuedAt: rfq.issuedAt,
       quotationClosingAt: rfq.quotationClosingAt,
       submissionId: mintSubmissionId(session),
       issuedAt: now,
@@ -105,14 +106,12 @@ export async function closeRfq(
     body: undefined,
     submissionId,
     replayDeadline,
-    schema: z.object({
+    schema: rfqLifecycleSchema.safeExtend({
       id: z.literal(id),
       organizationId: z.literal(organizationId),
       status: z.enum(['CLOSED', 'EVALUATING', 'EVALUATED', 'AWARDED']),
       quotationClosingAt: z.literal(quotationClosingAt),
-      issuedAt: utcInstant.refine((value) => validRfqWindow(value, quotationClosingAt)).optional(),
-      closedAt: utcInstant.refine((value) => compareRfqInstants(value, quotationClosingAt) >= 0),
-      cancelledAt: z.null(),
+      issuedAt: z.literal(baseline.rfqIssuedAt),
     }),
     mapping: {
       paths: {},

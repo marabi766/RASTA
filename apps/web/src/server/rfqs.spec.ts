@@ -44,7 +44,7 @@ const session: WebSession = {
   issuedAt: 1900000000,
 };
 const rfq = {
-  version: 7,
+  version: 1,
   id: 'RFQ-1',
   organizationId: 'ORG-A',
   aggregationId: 'AGG-1',
@@ -583,6 +583,7 @@ describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ lifecycle', (side) => {
 
   function readDetail(fields: {
     status: string;
+    version?: number;
     issuedAt?: string;
     closedAt?: string | null;
     cancelledAt?: string | null;
@@ -596,36 +597,65 @@ describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ lifecycle', (side) => {
     { status: 'PUBLISHED', issuedAt: late },
     { status: 'PUBLISHED', closedAt: deadline },
     { status: 'PUBLISHED', cancelledAt: early },
-    { status: 'CANCELLED', cancelledAt: null },
-    { status: 'CANCELLED', closedAt: deadline, cancelledAt: null },
-    { status: 'CANCELLED', cancelledAt: '2026-12-16T07:59:59.999Z' },
-    { status: 'CANCELLED', closedAt: early, cancelledAt: late },
-    { status: 'CANCELLED', closedAt: late, cancelledAt: deadline },
-    { status: 'CANCELLED', closedAt: '2026-12-20T08:00:00.0001Z', cancelledAt: deadline },
+    { status: 'CANCELLED', version: 2, cancelledAt: null },
+    { status: 'CANCELLED', version: 3, closedAt: deadline, cancelledAt: null },
+    { status: 'CANCELLED', version: 2, cancelledAt: '2026-12-16T07:59:59.999Z' },
+    { status: 'CANCELLED', version: 3, closedAt: early, cancelledAt: late },
+    { status: 'CANCELLED', version: 3, closedAt: late, cancelledAt: deadline },
+    {
+      status: 'CANCELLED',
+      version: 3,
+      closedAt: '2026-12-20T08:00:00.0001Z',
+      cancelledAt: deadline,
+    },
   ])('rejects inconsistent timestamps %j', async (fields) => {
     expect(await readDetail(fields)).toMatchObject({ kind: 'MALFORMED' });
   });
 
-  it.each(['CLOSED', 'EVALUATING', 'EVALUATED', 'AWARDED'])(
+  it.each([
+    { status: 'PUBLISHED', version: 999 },
+    { status: 'CLOSED', version: 1, closedAt: deadline },
+    { status: 'EVALUATING', version: 2, closedAt: deadline },
+    { status: 'EVALUATED', version: 3, closedAt: deadline },
+    { status: 'AWARDED', version: 4, closedAt: deadline },
+    { status: 'CANCELLED', version: 3, cancelledAt: late },
+    { status: 'CANCELLED', version: 2, closedAt: deadline, cancelledAt: late },
+    { status: 'CANCELLED', version: 6, closedAt: deadline, cancelledAt: late },
+  ])('rejects unreachable $status v$version in detail and mixed pages', async (fields) => {
+    expect((await readDetail(fields)).kind).toBe('MALFORMED');
+    const row = { ...rfq, organizationId };
+    reply({ items: [row, { ...row, id: 'RFQ-2', ...fields }], nextCursor: 'private' });
+    expect(await fetchRfqs(reader, side)).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    ['CLOSED', 2],
+    ['EVALUATING', 3],
+    ['EVALUATED', 4],
+    ['AWARDED', 5],
+  ] as const)(
     'requires closure at or after the deadline and no cancellation for %s',
-    async (status) => {
+    async (status, version) => {
       for (const closedAt of [null, early]) {
-        expect((await readDetail({ status, closedAt })).kind).toBe('MALFORMED');
+        expect((await readDetail({ status, version, closedAt })).kind).toBe('MALFORMED');
       }
-      expect((await readDetail({ status, closedAt: deadline, cancelledAt: late })).kind).toBe(
-        'MALFORMED',
-      );
-      expect((await readDetail({ status, closedAt: deadline })).kind).toBe('OK');
+      expect(
+        (await readDetail({ status, version, closedAt: deadline, cancelledAt: late })).kind,
+      ).toBe('MALFORMED');
+      expect((await readDetail({ status, version, closedAt: deadline })).kind).toBe('OK');
     },
   );
 
   it.each([
-    { closedAt: null, cancelledAt: rfq.issuedAt },
-    { closedAt: null, cancelledAt: early },
-    { closedAt: null, cancelledAt: late },
-    { closedAt: deadline, cancelledAt: late },
-    { closedAt: '2026-12-20T11:30:00+03:30', cancelledAt: deadline },
-    { closedAt: late, cancelledAt: late },
+    { version: 2, closedAt: null, cancelledAt: rfq.issuedAt },
+    { version: 2, closedAt: null, cancelledAt: early },
+    { version: 2, closedAt: null, cancelledAt: late },
+    { version: 3, closedAt: deadline, cancelledAt: late },
+    { version: 4, closedAt: '2026-12-20T11:30:00+03:30', cancelledAt: deadline },
+    { version: 5, closedAt: late, cancelledAt: late },
   ])('accepts cancellation %j', async (timestamps) => {
     const fields = { status: 'CANCELLED', ...timestamps };
     const result = await readDetail(fields);

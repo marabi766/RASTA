@@ -11,7 +11,7 @@ import { utcInstant } from './instant';
 import { canAccessQuotation } from './rfq-capability';
 import { compareRfqInstants } from './rfq-instant';
 import { rfqIdSchema } from './rfq-links';
-import { fetchRfq, type RfqDetail } from './rfqs';
+import { fetchRfq, rfqLifecycleSchema, type RfqDetail } from './rfqs';
 import type { WebSession } from './session';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
@@ -65,8 +65,7 @@ function terms(rfq: RfqDetail): string {
 function open(rfq: RfqDetail, now: number): boolean {
   return (
     rfq.status === 'PUBLISHED' &&
-    rfq.closedAt === null &&
-    rfq.cancelledAt === null &&
+    rfqLifecycleSchema.safeParse(rfq).success &&
     compareRfqInstants(rfq.issuedAt, new Date(now).toISOString()) <= 0 &&
     now < Date.parse(rfq.quotationClosingAt)
   );

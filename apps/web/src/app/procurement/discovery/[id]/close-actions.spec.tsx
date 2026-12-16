@@ -7,6 +7,7 @@ import type { AggregationRecord } from '@/server/demands';
 import type * as serverEnv from '@/server/env';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { pageContext } from '@/server/page-context';
+import { mintRfqClose } from '@/server/rfq-close';
 import { mintQuotation, readQuotation } from '@/server/rfq-quotation';
 import { fetchRfq } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
@@ -74,7 +75,7 @@ function member(organizationId: string, ...roles: string[]): WebSession {
 const buyer = member('ORG-A', 'ORGANIZATION_ADMIN');
 const supplier = member('ORG-B', 'SUPPLIER');
 const rfq = {
-  version: 7,
+  version: 1,
   id: 'RFQ-1',
   organizationId: 'ORG-A',
   aggregationId: 'AGG-1',
@@ -122,7 +123,7 @@ const detail = (query: Query = {}): Promise<string> =>
     searchParams: Promise.resolve(query),
   }).then(renderToStaticMarkup);
 
-const closed = { ...rfq, status: 'CLOSED', closedAt: rfq.quotationClosingAt };
+const closed = { ...rfq, version: 2, status: 'CLOSED', closedAt: rfq.quotationClosingAt };
 const privateText = 'sealed-marker';
 
 async function closeForm(target = rfq): Promise<FormData> {
@@ -181,13 +182,29 @@ it('rejects a custom issuer’s invalid CSRF or changed pin even with the grant 
   expect(gateway).not.toHaveBeenCalled();
 });
 
+it('will not sign a close on impossible published snapshots', async () => {
+  answer(rfq);
+  const read = await fetchRfq(buyer, rfq.id, 'BUYER');
+  if (read.kind !== 'OK') throw new Error('Expected buyer detail');
+  expect(mintRfqClose(buyer, read.data)).not.toBeNull();
+  for (const patch of [
+    { version: 999 },
+    { issuedAt: rfq.quotationClosingAt },
+    { issuedAt: 'invalid' },
+  ]) {
+    expect(mintRfqClose(buyer, { ...read.data, ...patch })).toBeNull();
+  }
+});
+
 it.each([
-  { status: 'CLOSED', issuer: buyer, grant: undefined },
-  { status: 'EVALUATING', issuer: buyer, grant: undefined },
-  { status: 'CLOSED', issuer: member('ORG-A', 'OPERATOR'), grant: 'OPERATOR' },
+  { status: 'CLOSED', version: 2, issuer: buyer, grant: undefined },
+  { status: 'EVALUATED', version: 4, issuer: buyer, grant: undefined },
+  { status: 'AWARDED', version: 5, issuer: buyer, grant: undefined },
+  { status: 'EVALUATING', version: 3, issuer: buyer, grant: undefined },
+  { status: 'CLOSED', version: 2, issuer: member('ORG-A', 'OPERATOR'), grant: 'OPERATOR' },
 ])(
   'posts only the signed target and replays one buyer key for $status (grant $grant)',
-  async ({ status, issuer, grant }) => {
+  async ({ status, version, issuer, grant }) => {
     if (grant) process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = grant;
     session.mockResolvedValue(issuer);
     const form = await closeForm();
@@ -198,7 +215,7 @@ it.each([
     const keys = new Set<string | null>();
     const deadlines = new Set<string | null>();
     for (let attempt = 0; attempt < 2; attempt++) {
-      answer({ ...closed, status });
+      answer({ ...closed, status, version });
       await expect(submitRfqClose(null, form)).rejects.toThrow(
         '/procurement/discovery/RFQ-1?side=BUYER&ctx=' + pageContext(issuer),
       );
@@ -335,6 +352,13 @@ it('withholds an early close and accepts the exact signed deadline across offset
 
 it.each([
   { status: 'PUBLISHED' },
+  { version: undefined },
+  { version: 1 },
+  { version: 999 },
+  { status: 'EVALUATING' },
+  { status: 'CANCELLED', version: 3, cancelledAt: closed.closedAt },
+  { issuedAt: undefined },
+  { issuedAt: '2026-12-16T08:00:00.0001Z' },
   { id: 'RFQ-2' },
   { organizationId: 'ORG-B' },
   { closedAt: null },
@@ -956,6 +980,7 @@ describe('confidential RFQ issuance from a buyer aggregation', () => {
     ['code.1', 'QUALITY'],
     ['maxScore.1', '10'],
     ['quotationClosingAt', '2026-02-31T12:00'],
+    ['quotationClosingAt', '2026-12-16T11:30'],
     ['invitedSupplierOrganizationIds', 'ORG-A'],
     ['invitedSupplierOrganizationIds', 'ORG-B\nORG-B'],
     ['invitedSupplierOrganizationIds', ''],
@@ -995,6 +1020,10 @@ describe('confidential RFQ issuance from a buyer aggregation', () => {
   it.each([
     { organizationId: 'ORG-B' },
     { aggregationId: 'AGG-2' },
+    { version: 999 },
+    { version: undefined },
+    { issuedAt: undefined },
+    { issuedAt: '2026-12-16T07:59:59.9999Z' },
     { issuedAt: '2026-12-20T11:30:00+03:30' },
     { criteria: rfq.criteria },
     { totalQuantity: ready.totalQuantity + 1 },
@@ -1076,15 +1105,17 @@ describe('buyer cancellation from RFQ detail', () => {
     return { form, other };
   }
 
-  it.each([rfq, closed, { ...closed, status: 'EVALUATING' }, { ...closed, status: 'EVALUATED' }])(
-    'offers the default reason for $status',
-    async (row) => {
-      answer(row);
-      expect(await detail()).toContain('درخواست خریدار');
-    },
-  );
+  it.each([
+    rfq,
+    closed,
+    { ...closed, status: 'EVALUATING', version: 3 },
+    { ...closed, status: 'EVALUATED', version: 4 },
+  ])('offers the default reason for $status', async (row) => {
+    answer(row);
+    expect(await detail()).toContain('درخواست خریدار');
+  });
 
-  it.each([cancelled, { ...closed, status: 'AWARDED' }])(
+  it.each([cancelled, { ...closed, status: 'AWARDED', version: 5 }])(
     'hides cancellation for $status',
     async (row) => {
       answer(row);
