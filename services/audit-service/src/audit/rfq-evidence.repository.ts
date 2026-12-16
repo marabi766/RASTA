@@ -330,22 +330,32 @@ export class RfqEvidenceRepository {
     };
   }
 
-  /** An RFQ's chain in order, bounded; `null` head means "nothing announced yet". */
-  async chainOf(organizationId: string, rfqId: string): Promise<ChainLink[]> {
-    const rows = await this.prisma.client.rfqReceiptLink.findMany({
-      where: { organizationId, rfqId },
-      orderBy: { seq: 'asc' },
-      take: MAX_CHAIN_LINKS + 1,
-    });
-    return rows.map((row) => ({
-      seq: row.seq,
-      quotationId: row.quotationId,
-      revision: row.revision,
-      receivedAt: row.receivedAt,
-      ciphertextSha256: row.ciphertextSha256,
-      contentCommitment: row.contentCommitment,
-      previousReceipt: row.previousReceipt,
-      receipt: row.receipt,
-    }));
+  /** A held successor makes even an empty prefix incomplete (null). Only [] means no receipts. */
+  async chainOf(organizationId: string, rfqId: string): Promise<ChainLink[] | null> {
+    const where = { organizationId, rfqId };
+    // See both tables at the same instant even when a delivery holds or drains a receipt.
+    return this.prisma.client.$transaction(
+      async (tx) => {
+        const pending = await tx.rfqReceiptPending.findFirst({ where, select: { rfqId: true } });
+        if (pending !== null) return null;
+
+        return tx.rfqReceiptLink.findMany({
+          where,
+          orderBy: { seq: 'asc' },
+          take: MAX_CHAIN_LINKS + 1,
+          select: {
+            seq: true,
+            quotationId: true,
+            revision: true,
+            receivedAt: true,
+            ciphertextSha256: true,
+            contentCommitment: true,
+            previousReceipt: true,
+            receipt: true,
+          },
+        });
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
   }
 }

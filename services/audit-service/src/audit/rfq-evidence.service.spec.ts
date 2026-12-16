@@ -5,7 +5,8 @@ import {
   RfqEvidenceService,
   assertRfqEvidenceCaller,
 } from './rfq-evidence.service';
-import { MAX_CHAIN_LINKS, type RfqEvidenceRepository } from './rfq-evidence.repository';
+import type { PrismaService } from '../prisma/prisma.service';
+import { MAX_CHAIN_LINKS, RfqEvidenceRepository } from './rfq-evidence.repository';
 import { genesisReceipt } from './rfq-evidence';
 
 /**
@@ -72,6 +73,59 @@ describe('RfqEvidenceService.chainOf', () => {
     previousReceipt: 'c'.repeat(64),
     receipt: String(seq).padStart(64, '0'),
   });
+
+  it.each([0, 1])(
+    'withholds a prefix of length %i until the pending receipt drains',
+    async (size) => {
+      const where = { organizationId: 'ORG_BUYER', rfqId: 'RFQ_1' };
+      const links = [link(1), link(2), link(3)];
+      const matches = (scope: typeof where): boolean =>
+        scope.organizationId === where.organizationId && scope.rfqId === where.rfqId;
+      let held = true;
+      const findFirst = jest.fn(({ where: scope }: { where: typeof where }) =>
+        held && matches(scope) ? { rfqId: where.rfqId } : null,
+      );
+      const findMany = jest.fn(({ where: scope }: { where: typeof where }) =>
+        matches(scope) ? links.slice(0, held ? size : links.length) : [],
+      );
+      const tx = { rfqReceiptPending: { findFirst }, rfqReceiptLink: { findMany } };
+      const $transaction = jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx));
+      const repository = new RfqEvidenceRepository({
+        client: { $transaction },
+      } as unknown as PrismaService);
+      const service = new RfqEvidenceService(repository, {
+        profile: parseProvinceProfile({
+          provinceId: 'test-province',
+          modules: ['procurement', 'rfq'],
+        }),
+      });
+      const read = (scope = where) =>
+        runWithContext(context({ organizationId: scope.organizationId }), () =>
+          service.chainOf(scope.rfqId),
+        );
+
+      await expect(read()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
+      expect(findFirst).toHaveBeenCalledWith(expect.objectContaining({ where }));
+      expect(findMany).not.toHaveBeenCalled();
+
+      for (const other of [
+        { ...where, organizationId: 'ORG_OTHER' },
+        { ...where, rfqId: 'RFQ_2' },
+      ]) {
+        expect(await read(other)).toMatchObject({ head: genesisReceipt(other.rfqId), links: [] });
+        expect(findFirst).toHaveBeenLastCalledWith(expect.objectContaining({ where: other }));
+        expect(findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: other }));
+      }
+
+      held = false;
+      expect((await read()).head).toBe(link(3).receipt);
+      expect(findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where }));
+      expect($transaction).toHaveBeenCalledTimes(4);
+      expect($transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
+    },
+  );
 
   it('refuses procurement alone before reading any RFQ evidence', async () => {
     const { service, chainOf } = setup(['procurement']);

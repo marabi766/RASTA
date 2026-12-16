@@ -110,21 +110,29 @@ describe('the RFQ-evidence projection', () => {
   };
 
   const heldFor = async (rfqId: string): Promise<number> => {
-    const [{ count }] = await migrator.client.$queryRawUnsafe<{ count: bigint }[]>(
-      `SELECT count(*) AS count FROM rfq_receipt_pending WHERE rfq_id = $1`,
-      rfqId,
-    );
-    return Number(count);
+    return prisma.client.rfqReceiptPending.count({ where: { organizationId: BUYER, rfqId } });
   };
 
   /** The chain as procurement-service reads it: a token signed for the buyer. */
-  const chainOf = async (rfqId: string, organizationId: string = BUYER) => {
-    const response = await request(api.app.getHttpServer())
+  const requestChain = async (rfqId: string, organizationId: string) =>
+    request(api.app.getHttpServer())
       .get(`/v1/internal/rfq-evidence/${rfqId}/chain`)
       .set(
         'x-internal-token',
         await internalToken('procurement-service', 'SERVICE', organizationId),
       );
+
+  const expectGap = async (rfqId: string, ...receipts: string[]): Promise<void> => {
+    const response = await requestChain(rfqId, BUYER);
+    expect(response.status).toBe(503);
+    expect(response.body.code).toBe('UPSTREAM_UNAVAILABLE');
+    expect(response.body).not.toHaveProperty('head');
+    expect(response.body).not.toHaveProperty('links');
+    for (const digest of receipts) expect(response.text).not.toContain(digest);
+  };
+
+  const chainOf = async (rfqId: string, organizationId: string = BUYER) => {
+    const response = await requestChain(rfqId, organizationId);
     expect(response.status).toBe(200);
     return response.body as {
       genesis: string;
@@ -199,18 +207,17 @@ describe('the RFQ-evidence projection', () => {
       expect((await chainOf(rfqId)).links).toHaveLength(1);
     });
 
-    it('holds a link whose predecessor has not arrived — it is not dead-lettered, not in the chain, not lost', async () => {
+    it('withholds the head while a successor is held, even after redelivery', async () => {
       const rfqId = id('RFQ');
       const stray = receipt('QUOTATION_SUBMITTED', rfqId, hash());
 
       await expect(consumer.handle(stray.event, DELIVERY)).resolves.toBeUndefined();
 
-      const chain = await chainOf(rfqId);
-      expect(chain.links).toEqual([]);
-      expect(chain.head).toBe(chain.genesis);
+      await expectGap(rfqId, stray.receipt);
       expect(await heldFor(rfqId)).toBe(1);
       // A redelivery of the held event is a duplicate, not a second held row.
       await consumer.handle(stray.event, DELIVERY);
+      await expectGap(rfqId, stray.receipt);
       expect(await heldFor(rfqId)).toBe(1);
     });
 
@@ -221,7 +228,7 @@ describe('the RFQ-evidence projection', () => {
 
       // The real out-of-order delivery: the later receipt reaches the consumer first.
       await consumer.handle(second.event, DELIVERY);
-      expect((await chainOf(rfqId)).links).toEqual([]);
+      await expectGap(rfqId, second.receipt);
       await consumer.handle(first.event, DELIVERY);
 
       const chain = await chainOf(rfqId);
@@ -244,7 +251,7 @@ describe('the RFQ-evidence projection', () => {
       for (const link of [links[3]!, links[1]!, links[4]!, links[2]!]) {
         await consumer.handle(link.event, DELIVERY);
       }
-      expect((await chainOf(rfqId)).links).toEqual([]);
+      await expectGap(rfqId, ...links.slice(1).map((l) => l.receipt));
       expect(await heldFor(rfqId)).toBe(4);
 
       await consumer.handle(links[0]!.event, DELIVERY);
@@ -580,18 +587,27 @@ describe('the RFQ-evidence projection', () => {
       const rfqId = id('RFQ');
       const first = receipt('QUOTATION_SUBMITTED', rfqId, genesisReceipt(rfqId));
       const second = receipt('QUOTATION_SUBMITTED', rfqId, first.receipt);
-      const stray = receipt('QUOTATION_SUBMITTED', rfqId, hash());
+      const third = receipt('QUOTATION_SUBMITTED', rfqId, second.receipt);
 
       // The same in-order event, and the same held one, each delivered three times at once.
       const fresh = await Promise.allSettled(
         [1, 2, 3].map(() => consumer.handle(first.event, DELIVERY)),
       );
       const held = await Promise.allSettled(
-        [1, 2, 3].map(() => consumer.handle(stray.event, DELIVERY)),
+        [1, 2, 3].map(() => consumer.handle(third.event, DELIVERY)),
       );
       expect([...fresh, ...held].filter((r) => r.status === 'rejected')).toEqual([]);
-      expect((await chainOf(rfqId)).links.map((l) => l.receipt)).toEqual([first.receipt]);
+      await expectGap(rfqId, first.receipt, third.receipt);
       expect(await heldFor(rfqId)).toBe(1);
+      await consumer.handle(second.event, DELIVERY);
+      const recovered = await chainOf(rfqId);
+      expect(recovered.head).toBe(third.receipt);
+      expect(recovered.links.map((l) => l.receipt)).toEqual([
+        first.receipt,
+        second.receipt,
+        third.receipt,
+      ]);
+      expect(await heldFor(rfqId)).toBe(0);
 
       // A successor and its predecessor, each duplicated, launched in either order.
       const orders = [
@@ -858,15 +874,21 @@ describe('the RFQ-evidence projection', () => {
       }
     });
 
-    it('answers the same for a chain held in the work queue only: nothing announced yet is nothing', async () => {
+    it('limits a pending-only gap to the signed buyer and the affected RFQ', async () => {
       const rfqId = id('RFQ');
       const stray = receipt('QUOTATION_SUBMITTED', rfqId, hash());
       await consumer.handle(stray.event, DELIVERY);
 
-      const answer = await chainOf(rfqId, BUYER);
-      expect(answer.links).toEqual([]);
-      expect(JSON.stringify(answer)).not.toContain(stray.receipt);
-      expect(JSON.stringify(await chainOf(rfqId, SUPPLIER))).not.toContain(stray.receipt);
+      await expectGap(rfqId, stray.receipt);
+      for (const [rfq, caller] of [
+        [rfqId, SUPPLIER],
+        [id('RFQ'), BUYER],
+      ] as const) {
+        const answer = await chainOf(rfq, caller);
+        expect(answer.links).toEqual([]);
+        expect(answer.head).toBe(genesisReceipt(rfq));
+        expect(JSON.stringify(answer)).not.toContain(stray.receipt);
+      }
     });
   });
 });

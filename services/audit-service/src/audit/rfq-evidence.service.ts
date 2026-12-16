@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import { RastaError, getContext } from '@rasta/nest-common';
-import type { AuditEnv } from '../config/env';
+import { SERVICE_NAME, type AuditEnv } from '../config/env';
 import { ENV } from '../tokens';
 import { MAX_CHAIN_LINKS, RfqEvidenceRepository, type ChainLink } from './rfq-evidence.repository';
 import { genesisReceipt } from './rfq-evidence';
@@ -79,6 +79,7 @@ export class RfqEvidenceService {
     }
 
     const links = await this.repository.chainOf(organizationId, rfqId);
+    if (links === null) throw RastaError.upstreamUnavailable(SERVICE_NAME);
     if (links.length > MAX_CHAIN_LINKS) {
       // Refused rather than cut: a truncated chain would be a wrong head.
       throw RastaError.internal('The RFQ chain is longer than this service will return');
