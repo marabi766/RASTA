@@ -165,12 +165,66 @@ it('keeps the existing journeys usable in a build without discovery pages', asyn
   await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), [...purchase, grouped[0]]);
 });
 
-it('uses configured issuer and invitation grants independently of demand and parts roles', async () => {
-  process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'FLEET_MANAGER';
-  process.env.WEB_PROCUREMENT_SUPPLIER_ROLES = 'WORKSHOP';
-  await portal(session(['FLEET_MANAGER']), [buyer]);
-  await portal(session(['WORKSHOP']), [supplier]);
-  await portal(session(['SUPPLIER']), purchase);
+describe('discovery with configured procurement roles', () => {
+  beforeEach(() => {
+    process.env.WEB_PROCUREMENT_DEMAND_ROLES = 'OPERATOR';
+    process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'FLEET_MANAGER';
+    process.env.WEB_PROCUREMENT_SUPPLIER_ROLES = 'WORKSHOP';
+  });
+
+  it.each([
+    { modules: ['procurement'], demands: true, rfq: false },
+    { modules: ['procurement', 'rfq'], demands: true, rfq: true },
+    { modules: ['parts', 'procurement', 'rfq'], demands: true, rfq: true },
+    { modules: ['parts'], demands: false, rfq: false },
+  ])('uses the validated selection for $modules across views', async ({ modules, demands, rfq }) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
+    const { provinceProfile, provincePageEnabled } = await import('@/server/province');
+    expect(provinceProfile().modules).toEqual(modules);
+    // A second parser would see the opposite RFQ selection in this server bundle.
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample',
+      modules: rfq ? ['parts'] : ['procurement', 'rfq'],
+    });
+    const { discoveryCapabilities } = await import('@/server/discovery-capabilities');
+    const { sessionAuthority } = await import('@/server/session-organization');
+    const grants = (actor: WebSession) => discoveryCapabilities(sessionAuthority(actor));
+    const denied = {
+      canReadDemands: false,
+      canReadBuyerRfqs: false,
+      canReadSupplierInvitations: false,
+    };
+    expect(grants(session(['OPERATOR']))).toMatchObject({
+      ...denied,
+      canReadDemands: demands,
+      canReadBuyerRfqs: rfq,
+    });
+    expect(grants(session(['FLEET_MANAGER']))).toMatchObject({ ...denied, canReadBuyerRfqs: rfq });
+    expect(grants(session(['WORKSHOP']))).toMatchObject({
+      ...denied,
+      canReadSupplierInvitations: rfq,
+    });
+    expect(grants(session(['PROCUREMENT_USER', 'SUPPLIER']))).toMatchObject(denied);
+    const actor = session(['OPERATOR', 'FLEET_MANAGER', 'WORKSHOP']);
+    expect(grants({ ...actor, organizationId: 'ORG-B' })).toMatchObject(denied);
+    expect(provincePageEnabled('/procurement/discovery/aggregations/A1')).toBe(demands);
+    expect(provincePageEnabled('/procurement/discovery/R1?view=aggregations')).toBe(rfq);
+    await portal(session(['FLEET_MANAGER']), rfq ? [buyer] : []);
+    await portal(session(['WORKSHOP']), rfq ? [supplier] : []);
+    await portal(session(['SUPPLIER']), modules.includes('parts') ? purchase : []);
+  });
+
+  it.each([
+    ['malformed JSON', '{'],
+    ['missing dependency', JSON.stringify({ provinceId: 'sample', modules: ['rfq'] })],
+  ])('rejects %s before granting discovery', async (_reason, raw) => {
+    process.env.RASTA_PROVINCE_PROFILE = raw;
+    const { EnvValidationError } = await import('@rasta/config');
+    const { discoveryCapabilities } = await import('@/server/discovery-capabilities');
+    const { sessionAuthority } = await import('@/server/session-organization');
+    const authority = sessionAuthority(session(['OPERATOR', 'FLEET_MANAGER', 'WORKSHOP']));
+    expect(() => discoveryCapabilities(authority)).toThrow(EnvValidationError);
+  });
 });
 
 it('excludes oversight and platform roles from confidential discovery even with tenant grants', async () => {
