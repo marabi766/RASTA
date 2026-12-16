@@ -251,6 +251,7 @@ it.each([
   ['parts', '/v1/assets/A1/insurance-policies', '/v1/assets/A1/insurance-policies'],
   ['parts', '/v1/assets/A1/insurance-claims', '/v1/assets/A1/insurance-claims'],
   ['parts', '/v1/aggregations', '/v1/demand-requests'],
+  ['parts', '/v1/aggregation-settings', '/v1/aggregation-settings'],
   ['parts', '/v1/demand-requests/D1', '/v1/demand-requests/D1/withdraw'],
   ['parts', '/v1/aggregations/A1', '/v1/aggregations/A1/cancel'],
 ] as const)(
@@ -286,6 +287,7 @@ it.each([false, true])(
     jest.replaceProperty(process, 'env', {
       ...process.env,
       WEB_PROCUREMENT_DEMAND_ROLES: 'FLEET_MANAGER',
+      WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: 'WORKSHOP',
       WEB_PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP',
     });
     if (rfq) restart('parts', 'procurement', 'rfq');
@@ -305,11 +307,15 @@ it.each([false, true])(
     const supplier = { ...buyer, organizationId: 'ORG-A' };
     expect(discoveryCapabilities(sessionAuthority(supplier))).toEqual({
       canReadDemands: false,
+      canReadAggregationSettings: true,
+      canWriteAggregationSettings: true,
       canReadBuyerRfqs: false,
       canReadSupplierInvitations: rfq,
     });
     expect(discoveryCapabilities(sessionAuthority(buyer))).toEqual({
       canReadDemands: true,
+      canReadAggregationSettings: true,
+      canWriteAggregationSettings: false,
       canReadBuyerRfqs: rfq,
       canReadSupplierInvitations: false,
     });
@@ -319,7 +325,7 @@ it.each([false, true])(
       Response.json({ code: 'FORBIDDEN', message: 'Denied' }, { status: 403 }),
     );
     const demand = '/v1/demand-requests/D1';
-    const reads = [demand, '/v1/aggregations/A1'];
+    const reads = [demand, '/v1/aggregations/A1', '/v1/aggregation-settings'];
     if (rfq) reads.push('/v1/rfqs/R1');
     for (const path of reads) {
       await expect(

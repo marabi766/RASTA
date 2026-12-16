@@ -171,22 +171,38 @@ describe('who is shown the Inventory link', () => {
 });
 
 describe('procurement discovery grants', () => {
-  it('mirrors the default issuer and supplier roles', () => {
+  it('mirrors the default setting writer, issuer and supplier roles', () => {
     const env = loadWebServerEnv(REQUIRED);
+    expect(env.WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES).toEqual(['ORGANIZATION_ADMIN']);
     expect(env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES).toEqual(['ORGANIZATION_ADMIN']);
     expect(env.WEB_PROCUREMENT_SUPPLIER_ROLES).toEqual(['SUPPLIER']);
   });
 
-  it.each(['WEB_PROCUREMENT_RFQ_ISSUER_ROLES', 'WEB_PROCUREMENT_SUPPLIER_ROLES'])(
-    'rejects platform and oversight grants in %s',
-    (key) => {
-      for (const role of ['SYSTEM_ADMIN', 'AUDITOR']) {
-        expect(() => loadWebServerEnv({ ...REQUIRED, [key]: `SUPPLIER,${role}` })).toThrow(
-          new RegExp(key),
-        );
-      }
-    },
-  );
+  it('trims configured setting writers and skips empty entries', () => {
+    const env = loadWebServerEnv({
+      ...REQUIRED,
+      WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: ' OPERATOR, , FLEET_MANAGER ',
+    });
+    expect(env.WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES).toEqual(['OPERATOR', 'FLEET_MANAGER']);
+  });
+
+  it.each(['', ' , , ', 'OPERATOR,UNKNOWN'])('rejects invalid setting writers %j', (value) => {
+    expect(() =>
+      loadWebServerEnv({ ...REQUIRED, WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: value }),
+    ).toThrow(/WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES/);
+  });
+
+  it.each([
+    'WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES',
+    'WEB_PROCUREMENT_RFQ_ISSUER_ROLES',
+    'WEB_PROCUREMENT_SUPPLIER_ROLES',
+  ])('rejects platform and oversight grants in %s', (key) => {
+    for (const role of ['SYSTEM_ADMIN', 'AUDITOR']) {
+      expect(() => loadWebServerEnv({ ...REQUIRED, [key]: `SUPPLIER,${role}` })).toThrow(
+        new RegExp(key),
+      );
+    }
+  });
 });
 
 describe('who is shown the Contracts link', () => {

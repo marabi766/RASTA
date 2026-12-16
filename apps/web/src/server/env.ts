@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { parsableUrl, legacyParse } from '@rasta/contracts';
 
+import { isTenantRole } from './realm-roles';
 import {
   MAX_BOOTABLE_CONSTRUCTION_RETENTION_HOURS,
   MAX_REPLAY_MARGIN_SECONDS,
@@ -501,6 +502,14 @@ const schema = z.object({
     'PROCUREMENT_USER,ORGANIZATION_ADMIN',
     [PLATFORM_ROLE],
   ),
+  // Mirror PROCUREMENT_AGGREGATION_SETTING_ROLES. Demand roles also have read access.
+  WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: roleList(
+    'WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES',
+    'ORGANIZATION_ADMIN',
+    [PLATFORM_ROLE],
+  ).refine((roles) => roles.length > 0 && roles.every(isTenantRole), {
+    message: 'Expected a non-empty list of known tenant roles',
+  }),
   // Mirror the procurement service's buyer and invited-supplier list grants.
   WEB_PROCUREMENT_RFQ_ISSUER_ROLES: roleList(
     'WEB_PROCUREMENT_RFQ_ISSUER_ROLES',

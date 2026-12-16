@@ -236,6 +236,13 @@
 ماژول‌های فعال و نقش‌های سازمان جاری بررسی کنید. پس از تغییر سازمان، این
 مقادیر را دوباره محاسبه کنید.
 
+با فعال بودن `procurement`، حتی بدون `rfq`، نقش‌های `WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES`
+(پیش‌فرض `ORGANIZATION_ADMIN`) می‌توانند تنظیمات تجمیع را بخوانند و تغییر دهند.
+این فهرست باید دست‌کم یک نقش معتبر داشته باشد و با `PROCUREMENT_AGGREGATION_SETTING_ROLES`
+سرویس تدارکات یکسان باشد. نقش‌های تقاضا نیز مجوز خواندن دارند.
+برای نمایش و ویرایش از `canReadAggregationSettings` و `canWriteAggregationSettings`
+در خروجی همان تابع استفاده کنید. وجود `AUDITOR` یا `SYSTEM_ADMIN` هر دو مجوز را می‌بندد.
+
 در صورت فعال بودن `rfq`، نقش‌های `WEB_PROCUREMENT_DEMAND_ROLES` و
 `WEB_PROCUREMENT_RFQ_ISSUER_ROLES` (پیش‌فرض دومی `ORGANIZATION_ADMIN`)
 پیوند استعلام‌های خریدار را می‌بینند. پیوند دعوت‌نامه مستقل از دسترسی به تقاضا

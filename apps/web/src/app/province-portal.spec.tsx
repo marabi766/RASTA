@@ -218,6 +218,61 @@ function switchingSessions(): readonly [WebSession, WebSession] {
   return [a, { ...a, organizationId: 'ORG-B' }];
 }
 
+it('allows the default setting writer without demand or RFQ access and denies oversight', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+    provinceId: 'sample',
+    modules: ['procurement'],
+  });
+  process.env.WEB_PROCUREMENT_DEMAND_ROLES = 'PROCUREMENT_USER';
+  const { discoveryCapabilities } = await import('@/server/discovery-capabilities');
+  const { sessionAuthority } = await import('@/server/session-organization');
+  const grants = (actor: WebSession) => discoveryCapabilities(sessionAuthority(actor));
+  expect(grants(session(['ORGANIZATION_ADMIN']))).toEqual({
+    canReadDemands: false,
+    canReadAggregationSettings: true,
+    canWriteAggregationSettings: true,
+    canReadBuyerRfqs: false,
+    canReadSupplierInvitations: false,
+  });
+  for (const actor of [
+    session(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'AUDITOR']),
+    session(['ORGANIZATION_ADMIN'], ['SYSTEM_ADMIN']),
+  ]) {
+    expect(grants(actor)).toMatchObject({
+      canReadAggregationSettings: false,
+      canWriteAggregationSettings: false,
+    });
+  }
+});
+
+it.each([
+  { modules: ['parts'], enabled: false },
+  { modules: ['procurement', 'rfq'], enabled: true },
+])(
+  'keeps custom settings grants independent of RFQ roles with $modules',
+  async ({ modules, enabled }) => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
+    process.env.WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES = 'OPERATOR';
+    process.env.WEB_PROCUREMENT_DEMAND_ROLES = 'PROCUREMENT_USER';
+    const { discoveryCapabilities } = await import('@/server/discovery-capabilities');
+    const { sessionAuthority } = await import('@/server/session-organization');
+    const grants = (role: string) => discoveryCapabilities(sessionAuthority(session([role])));
+    expect(grants('OPERATOR')).toEqual({
+      canReadDemands: false,
+      canReadAggregationSettings: enabled,
+      canWriteAggregationSettings: enabled,
+      canReadBuyerRfqs: false,
+      canReadSupplierInvitations: false,
+    });
+    for (const role of ['ORGANIZATION_ADMIN', 'SUPPLIER']) {
+      expect(grants(role)).toMatchObject({
+        canReadAggregationSettings: false,
+        canWriteAggregationSettings: false,
+      });
+    }
+  },
+);
+
 it.each([false, true])(
   'scopes discovery to the active organization with RFQ enabled=%s',
   async (rfq) => {
@@ -231,6 +286,8 @@ it.each([false, true])(
     const [a, b] = switchingSessions();
     expect(grants(a)).toEqual({
       canReadDemands: false,
+      canReadAggregationSettings: false,
+      canWriteAggregationSettings: false,
       canReadBuyerRfqs: false,
       canReadSupplierInvitations: rfq,
     });
@@ -238,6 +295,8 @@ it.each([false, true])(
     expect(searchEntries(invited, 'دعوت تأمین‌کننده')).toHaveLength(rfq ? 1 : 0);
     expect(grants(b)).toEqual({
       canReadDemands: true,
+      canReadAggregationSettings: true,
+      canWriteAggregationSettings: false,
       canReadBuyerRfqs: rfq,
       canReadSupplierInvitations: false,
     });
@@ -245,6 +304,8 @@ it.each([false, true])(
     expect(searchEntries(buying, 'دعوت تأمین‌کننده')).toHaveLength(0);
     expect(grants({ ...b, organizationId: 'ORG-C' })).toEqual({
       canReadDemands: false,
+      canReadAggregationSettings: false,
+      canWriteAggregationSettings: false,
       canReadBuyerRfqs: false,
       canReadSupplierInvitations: false,
     });

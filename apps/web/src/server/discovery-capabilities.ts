@@ -5,6 +5,8 @@ import type { TokenAuthority } from './realm-roles';
 
 interface DiscoveryCapabilities {
   readonly canReadDemands: boolean;
+  readonly canReadAggregationSettings: boolean;
+  readonly canWriteAggregationSettings: boolean;
   readonly canReadBuyerRfqs: boolean;
   readonly canReadSupplierInvitations: boolean;
 }
@@ -18,14 +20,22 @@ export function discoveryCapabilities(authority: TokenAuthority | null): Discove
   if (!authority?.organizationId || roles.includes('AUDITOR') || roles.includes('SYSTEM_ADMIN')) {
     return {
       canReadDemands: false,
+      canReadAggregationSettings: false,
+      canWriteAggregationSettings: false,
       canReadBuyerRfqs: false,
       canReadSupplierInvitations: false,
     };
   }
   const env = webServerEnv();
-  const canReadDemands = provinceDiscoveryEnabled('aggregations') && canUseDemands(roles, env);
+  const procurementEnabled = provinceDiscoveryEnabled('aggregations');
+  const canReadDemands = procurementEnabled && canUseDemands(roles, env);
+  const canWriteAggregationSettings =
+    procurementEnabled &&
+    roles.some((role) => env.WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES.includes(role));
   return {
     canReadDemands,
+    canReadAggregationSettings: canReadDemands || canWriteAggregationSettings,
+    canWriteAggregationSettings,
     canReadBuyerRfqs:
       provinceDiscoveryEnabled('buyer') &&
       (canReadDemands || roles.some((role) => env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES.includes(role))),

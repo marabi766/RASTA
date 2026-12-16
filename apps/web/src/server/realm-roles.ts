@@ -51,6 +51,10 @@ const TENANT_ROLES: ReadonlySet<string> = new Set([
   'AUDITOR',
 ]);
 
+export function isTenantRole(role: string): boolean {
+  return TENANT_ROLES.has(role);
+}
+
 /** Mirrors the guard's organization id alphabet: no `:`, nothing blank. */
 const ORGANIZATION_ID = /^[A-Za-z0-9_-]+$/;
 
@@ -125,7 +129,7 @@ export function tokenAuthority(
     if (parts.length !== 2 || !organization || !role || !ORGANIZATION_ID.test(organization)) {
       continue;
     }
-    if (!TENANT_ROLES.has(role) || organization !== organizationId) continue;
+    if (!isTenantRole(role) || organization !== organizationId) continue;
     if (!granted.includes(role)) granted.push(role);
   }
   // The guard refuses a request whose organization the token grants nothing in.
