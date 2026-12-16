@@ -28,7 +28,11 @@ const offer = {
   availableQuantity: 2,
   leadTimeDays: 1,
 };
-const priceEdit = { unitPriceMinor: '110', expectedVersion: 1 };
+const priceEdit = {
+  unitPriceMinor: '110',
+  expectedVersion: 1,
+  expectedRevision: '2026-10-20T12:00:00.000Z',
+};
 
 // Direct service requests with the real guards, DTOs, catalogue and idempotency store.
 describe('catalogue deployment access', () => {
@@ -123,6 +127,20 @@ describe('catalogue deployment access', () => {
     });
     expectNoEffects();
   });
+
+  it.each([{ unitPriceMinor: '1' }, { leadTimeDays: 0 }])(
+    'rejects %j without a revision before claiming the key',
+    async (patch) => {
+      env.RASTA_PROVINCE_PROFILE = enabled;
+      await request(app.getHttpServer())
+        .patch('/v1/offers/OFR_TEST')
+        .set('Authorization', 'Bearer ' + seller)
+        .set('Idempotency-Key', 'test-missing-revision')
+        .send({ ...patch, expectedVersion: 1 })
+        .expect(400);
+      expectNoEffects();
+    },
+  );
 
   it('keeps seller reads authenticated, role restricted and tenant scoped with parts enabled', async () => {
     env.RASTA_PROVINCE_PROFILE = enabled;

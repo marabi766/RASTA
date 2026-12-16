@@ -79,7 +79,7 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
       },
       {
         anyOf: [
-          { required: ['expectedVersion'] },
+          { required: ['expectedVersion', 'expectedRevision'] },
           { not: { anyOf: [{ required: ['unitPriceMinor'] }, { required: ['leadTimeDays'] }] } },
         ],
       },

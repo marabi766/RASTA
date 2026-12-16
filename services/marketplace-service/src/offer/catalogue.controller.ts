@@ -197,7 +197,8 @@ export class OfferController {
   @ApiOperation({
     summary: 'Edit an offer or publish a reviewed draft',
     description:
-      'When setting availableQuantity or requesting PUBLISHED, send expectedRevision from ' +
+      'When setting unitPriceMinor, leadTimeDays or availableQuantity, or requesting ' +
+      'PUBLISHED, send expectedRevision from ' +
       'your latest seller read. Only a DRAFT can transition to PUBLISHED. Omit status to ' +
       'edit a published offer. A stale revision or invalid publication transition returns ' +
       '409 CONFLICT (OFFER_REVISION_STALE). ' +

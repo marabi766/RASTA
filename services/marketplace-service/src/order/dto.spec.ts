@@ -327,12 +327,19 @@ describe('an offer update must change something', () => {
   });
 
   it.each([{ unitPriceMinor: '9000' }, { leadTimeDays: 0 }])(
-    'requires a positive quote version for %j',
+    'requires both a positive quote version and the reviewed revision for %j',
     (patch) => {
+      const reviewed = {
+        ...patch,
+        expectedVersion: 1,
+        expectedRevision: '2026-10-20T12:00:00.000Z',
+      };
       for (const expectedVersion of [undefined, 0, -1, 1.5, '1', null]) {
-        expect(updateOfferSchema.safeParse({ ...patch, expectedVersion }).success).toBe(false);
+        expect(updateOfferSchema.safeParse({ ...reviewed, expectedVersion }).success).toBe(false);
       }
-      const reviewed = { ...patch, expectedVersion: 1 };
+      for (const expectedRevision of [undefined, 'not-a-date', null]) {
+        expect(updateOfferSchema.safeParse({ ...reviewed, expectedRevision }).success).toBe(false);
+      }
       expect(updateOfferSchema.parse(reviewed)).toEqual(reviewed);
     },
   );
@@ -351,7 +358,12 @@ describe('an offer update must change something', () => {
     // The version is incremented by the service on a repricing; letting a
     // client set it would break the link an OrderLine records.
     expect(
-      updateOfferSchema.safeParse({ unitPriceMinor: '1', expectedVersion: 1, version: 9 }).success,
+      updateOfferSchema.safeParse({
+        unitPriceMinor: '1',
+        expectedVersion: 1,
+        expectedRevision: '2026-10-20T12:00:00.000Z',
+        version: 9,
+      }).success,
     ).toBe(false);
   });
 });

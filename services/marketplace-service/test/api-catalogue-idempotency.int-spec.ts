@@ -200,10 +200,11 @@ describe('catalogue writes are idempotent (real database)', () => {
     }
 
     it('refuses a request with no Idempotency-Key with 400, and changes nothing', async () => {
-      const { id: offerId } = await newOffer();
+      const { id: offerId, revision } = await newOffer();
       const response = await patchOffer(offerId, {
         unitPriceMinor: '300000',
         expectedVersion: 1,
+        expectedRevision: revision,
       }).expect(400);
 
       expect(response.body.code).toBe('VALIDATION_FAILED');
@@ -211,19 +212,19 @@ describe('catalogue writes are idempotent (real database)', () => {
     });
 
     it('replays a committed price edit but rejects a fresh stale edit after the price returns', async () => {
-      const { id } = await newOffer();
+      const { id, revision } = await newOffer();
       const key = apiKey('idem-patch-replay');
-      const body = { unitPriceMinor: '300000', expectedVersion: 1 };
+      const body = { unitPriceMinor: '300000', expectedVersion: 1, expectedRevision: revision };
       await patchOffer(
         id,
-        { unitPriceMinor: body.unitPriceMinor },
+        { unitPriceMinor: body.unitPriceMinor, expectedRevision: revision },
         apiKey('missing-version'),
       ).expect(400);
       const first = await patchOffer(id, body, key).expect(200);
       expect(first.body.version).toBe(2);
       const restored = await patchOffer(
         id,
-        { unitPriceMinor: '250000', expectedVersion: 2 },
+        { unitPriceMinor: '250000', expectedVersion: 2, expectedRevision: first.body.revision },
         apiKey('restore'),
       ).expect(200);
       expect(restored.body.version).toBe(3);
@@ -235,6 +236,12 @@ describe('catalogue writes are idempotent (real database)', () => {
       expect(replay.body).toEqual(first.body);
       const reused = await patchOffer(id, { ...body, expectedVersion: 3 }, key).expect(409);
       expect(reused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      const changedRevision = await patchOffer(
+        id,
+        { ...body, expectedRevision: restored.body.revision },
+        key,
+      ).expect(409);
+      expect(changedRevision.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
       expect(await count.priceVersions(id)).toBe(3);
       expect(await count.eventsFor(id)).toBe(3);
     });
@@ -248,11 +255,13 @@ describe('catalogue writes are idempotent (real database)', () => {
       const id = created.body.id as string;
       const publish = { status: 'PUBLISHED' };
       await patchOffer(id, publish, apiKey('missing-revision')).expect(400);
-      const changed = await patchOffer(
-        id,
-        { unitPriceMinor: '900', expectedVersion: 1 },
-        apiKey('reprice'),
-      ).expect(200);
+      const repriceKey = apiKey('reprice');
+      const reprice = {
+        unitPriceMinor: '900',
+        expectedVersion: 1,
+        expectedRevision: created.body.revision,
+      };
+      const changed = await patchOffer(id, reprice, repriceKey).expect(200);
       const stale = await patchOffer(
         id,
         { ...publish, expectedRevision: created.body.revision },
@@ -266,7 +275,27 @@ describe('catalogue writes are idempotent (real database)', () => {
       const body = { ...publish, expectedRevision: changed.body.revision };
       const key = apiKey('publish');
       const first = await patchOffer(id, body, key).expect(200);
-      expect(first.body).toMatchObject({ status: 'PUBLISHED', unitPriceMinor: '900' });
+      expect(first.body).toMatchObject({
+        status: 'PUBLISHED',
+        unitPriceMinor: '900',
+        version: changed.body.version,
+      });
+      const draftEdit = await patchOffer(
+        id,
+        {
+          unitPriceMinor: '1',
+          expectedVersion: changed.body.version,
+          expectedRevision: changed.body.revision,
+        },
+        apiKey('draft-edit'),
+      ).expect(409);
+      expect(draftEdit.body.details).toEqual([
+        expect.objectContaining({ code: 'OFFER_REVISION_STALE' }),
+      ]);
+      const replayEdit = await patchOffer(id, reprice, repriceKey).expect(200);
+      expect(replayEdit.body).toEqual(changed.body);
+      expect(await count.eventsFor(id)).toBe(3);
+      expect(await count.priceVersions(id)).toBe(2);
       const withdrawn = await patchOffer(id, { status: 'WITHDRAWN' }, apiKey('withdraw')).expect(
         200,
       );

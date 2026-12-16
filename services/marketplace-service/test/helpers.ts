@@ -397,6 +397,21 @@ export function outboxFor(prisma: PrismaService, organizationId: string) {
   );
 }
 
+/** Read both preconditions together after an order has changed stock. */
+export async function sellerSnapshot(
+  prisma: PrismaService,
+  organizationId: string,
+  offerId: string,
+): Promise<{ expectedVersion: number; expectedRevision: string }> {
+  return asActor({ organizationId, roles: ['SUPPLIER'] }, async () => {
+    const row = await prisma.client.offer.findUniqueOrThrow({
+      where: { id: offerId, organizationId },
+      select: { version: true, updatedAt: true },
+    });
+    return { expectedVersion: row.version, expectedRevision: row.updatedAt.toISOString() };
+  });
+}
+
 /**
  * A product and a published offer, ready to order.
  *

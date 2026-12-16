@@ -200,11 +200,15 @@ describe('tenant isolation (real database)', () => {
 
   describe('offers belong to the supplier that published them', () => {
     it('refuses another supplier the right to reprice one, with 404', async () => {
-      const { offerId } = await publishOffer(wiring, org.supplier);
+      const { offerId, revision } = await publishOffer(wiring, org.supplier);
 
       await expect(
         asActor({ organizationId: org.other, roles: ['SUPPLIER'] }, () =>
-          wiring.catalogue.updateOffer(offerId, { expectedVersion: 1, unitPriceMinor: '1' }),
+          wiring.catalogue.updateOffer(offerId, {
+            expectedVersion: 1,
+            expectedRevision: revision,
+            unitPriceMinor: '1',
+          }),
         ),
       ).rejects.toThrow(expect.objectContaining({ code: 'NOT_FOUND' }));
 

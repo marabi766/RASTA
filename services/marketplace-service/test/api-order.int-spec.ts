@@ -16,7 +16,7 @@ import {
   supplier,
   type ApiHarness,
 } from './api-helpers';
-import { cleanup, testEnv } from './helpers';
+import { cleanup, sellerSnapshot, testEnv } from './helpers';
 import { OTHER_SUPPLIER } from './order-upstreams';
 import { expectNotDisclosed, recordCalls } from '@rasta/testing';
 import { ORDER_NOTE_NOT_STORED, RECEIPT_NOTE_NOT_STORED } from '../src/order/dto';
@@ -626,7 +626,10 @@ describe('order API', () => {
           .patch(`/v1/offers/${offerId}`)
           .set('idempotency-key', apiKey('reprice'))
           .set('authorization', `Bearer ${supplier(supplierOrg)}`)
-          .send({ expectedVersion: 1, unitPriceMinor: price })
+          .send({
+            ...(await sellerSnapshot(harness.prisma, supplierOrg, offerId)),
+            unitPriceMinor: price,
+          })
           .expect(200);
         return response.body.version as number;
       }
@@ -718,7 +721,10 @@ describe('order API', () => {
           .patch(`/v1/offers/${offerId}`)
           .set('idempotency-key', apiKey('delivery'))
           .set('authorization', `Bearer ${supplier(supplierOrg)}`)
-          .send({ expectedVersion: 1, leadTimeDays: 60 })
+          .send({
+            ...(await sellerSnapshot(harness.prisma, supplierOrg, offerId)),
+            leadTimeDays: 60,
+          })
           .expect(200);
         const key = apiKey('api-fresh-delivery');
         const before = await effects(key, [offerId]);

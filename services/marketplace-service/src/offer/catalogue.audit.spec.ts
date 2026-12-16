@@ -209,6 +209,7 @@ describe('updateOffer — audit', () => {
         unitPriceMinor: '300000',
         leadTimeDays: 3,
         expectedVersion: 1,
+        expectedRevision: T0.toISOString(),
       }),
     );
 
@@ -229,6 +230,7 @@ describe('updateOffer — audit', () => {
       await asSupplier(() =>
         h.service.updateOffer('OFR_1', {
           expectedVersion: 1,
+          expectedRevision: T0.toISOString(),
           leadTimeDays: 3,
           unitPriceMinor: '250000',
         }),
@@ -294,6 +296,39 @@ describe('reviewed seller changes', () => {
     expect(h.enqueued).toEqual([]);
   });
 
+  it.each([{ unitPriceMinor: '1' }, { leadTimeDays: 0 }, { unitPriceMinor: '100' }])(
+    'rejects draft terms %j after publication under the lock even at the same version',
+    async (patch) => {
+      const row = { ...draft };
+      const h = harness(row);
+      const record = jest.fn();
+      h.tx.$executeRaw.mockImplementationOnce(async () => {
+        Object.assign(row, { status: 'PUBLISHED', publishedAt: later, updatedAt: later });
+        return 1;
+      });
+      for (const expectedRevision of [publish.expectedRevision, undefined]) {
+        await expect(
+          asSupplier(() =>
+            h.service.updateOffer(
+              draft.id,
+              { ...patch, expectedVersion: draft.version, expectedRevision },
+              record,
+            ),
+          ),
+        ).rejects.toMatchObject({
+          code: 'CONFLICT',
+          details: [
+            expect.objectContaining({ path: 'expectedRevision', code: 'OFFER_REVISION_STALE' }),
+          ],
+        });
+      }
+      expect(h.tx.offer.update).not.toHaveBeenCalled();
+      expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+      expect(h.enqueued).toEqual([]);
+      expect(record).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ['concurrent repricing', { unitPriceMinor: 900n, updatedAt: later }],
     ['concurrent stock change', { availableQuantity: 0, updatedAt: later }],
@@ -328,6 +363,13 @@ describe('reviewed seller changes', () => {
 
   it.each([
     { action: 'publication', initial: draft, patch: publish, price: '100', version: 1 },
+    {
+      action: 'delivery edit',
+      initial: offerRow({ unitPriceMinor: 100n, leadTimeDays: 1 }),
+      patch: { leadTimeDays: 0, expectedVersion: 1, expectedRevision: T0.toISOString() },
+      price: '100',
+      version: 2,
+    },
     {
       action: 'repricing',
       initial: offerRow({ unitPriceMinor: 100n }),
@@ -509,7 +551,11 @@ describe('supplier catalogue edits', () => {
     const line = { offerId: initial.id, offerVersion: initial.version, quantity: 2 };
     const h = harness(initial);
     const changed = await asSupplier(() =>
-      h.service.updateOffer(initial.id, { leadTimeDays: 60, expectedVersion: 1 }),
+      h.service.updateOffer(initial.id, {
+        leadTimeDays: 60,
+        expectedVersion: 1,
+        expectedRevision: T0.toISOString(),
+      }),
     );
     const locked = new Map([
       [
@@ -558,6 +604,7 @@ describe('supplier catalogue edits', () => {
         unitPriceMinor: '300000',
         leadTimeDays: 0,
         expectedVersion: 1,
+        expectedRevision: T0.toISOString(),
       }),
     );
     expect(changed).toMatchObject({ version: 2, unitPriceMinor: '300000', leadTimeDays: 0 });
@@ -576,7 +623,11 @@ describe('supplier catalogue edits', () => {
     const placed = priceOrder([line], catalogue);
     const h = harness(initial);
     const changed = await asSupplier(() =>
-      h.service.updateOffer(initial.id, { unitPriceMinor: '9007199254740993', expectedVersion: 1 }),
+      h.service.updateOffer(initial.id, {
+        unitPriceMinor: '9007199254740993',
+        expectedVersion: 1,
+        expectedRevision: T0.toISOString(),
+      }),
     );
     expect(h.tx.offerPriceHistory.create).toHaveBeenCalledWith({
       data: expect.objectContaining({

@@ -223,7 +223,11 @@ describe('catalogue API', () => {
         .patch(`/v1/offers/${offer.body.id}`)
         .set('idempotency-key', apiKey('catalogue'))
         .set('authorization', `Bearer ${supplier(supplierOrg)}`)
-        .send({ expectedVersion: 1, unitPriceMinor: '175000' })
+        .send({
+          expectedVersion: 1,
+          expectedRevision: offer.body.revision,
+          unitPriceMinor: '175000',
+        })
         .expect(200);
 
       expect(updated.body.unitPriceMinor).toBe('175000');
@@ -297,7 +301,7 @@ describe('catalogue API', () => {
         .patch(`/v1/offers/${offer.body.id}`)
         .set('idempotency-key', apiKey('catalogue'))
         .set('authorization', `Bearer ${supplier(otherSupplierOrg)}`)
-        .send({ expectedVersion: 1, unitPriceMinor: '1' });
+        .send({ expectedVersion: 1, expectedRevision: offer.body.revision, unitPriceMinor: '1' });
 
       expect(response.status).toBe(404);
 
@@ -312,7 +316,11 @@ describe('catalogue API', () => {
         .patch('/v1/offers/OFR_NOT_REAL')
         .set('idempotency-key', apiKey('catalogue'))
         .set('authorization', `Bearer ${supplier(supplierOrg)}`)
-        .send({ expectedVersion: 1, unitPriceMinor: '1000' })
+        .send({
+          expectedVersion: 1,
+          expectedRevision: '2026-10-20T12:00:00.000Z',
+          unitPriceMinor: '1000',
+        })
         .expect(404);
     });
 
@@ -327,7 +335,7 @@ describe('catalogue API', () => {
         .patch(`/v1/offers/${offer.body.id}`)
         .set('idempotency-key', apiKey('catalogue'))
         .set('authorization', `Bearer ${platformAdmin()}`)
-        .send({ expectedVersion: 1, unitPriceMinor: '1000' })
+        .send({ expectedVersion: 1, expectedRevision: offer.body.revision, unitPriceMinor: '1000' })
         .expect(200);
 
       // The correction must not move the offer, or the history it writes, into
