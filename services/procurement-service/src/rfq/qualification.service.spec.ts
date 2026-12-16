@@ -569,6 +569,64 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     await expect(f.call()).rejects.toMatchObject({ status: 403 });
     expect(f.records).toHaveLength(1);
   });
+
+  function delayQualificationRead(f: Awaited<ReturnType<typeof fixture>>, ageMs: number): Date {
+    const finishedAt = new Date(at.getTime() + ageMs);
+    const lookup = f.tx.idempotencyKey.findFirst;
+    const read = lookup.getMockImplementation()!;
+    lookup.mockImplementationOnce(async (args) => {
+      const evidence = await read(args);
+      // Membership is fresh through authorization and the lock, until the evidence read finishes.
+      f.now.mockResolvedValue(finishedAt);
+      return evidence;
+    });
+    return finishedAt;
+  }
+
+  it.each([30_001, 60_001])(
+    'audits and refuses replay when membership ages to %i ms during qualification lookup',
+    async (ageMs) => {
+      const f = await fixture();
+      const receipt = await f.call();
+      const finishedAt = delayQualificationRead(f, ageMs);
+      await expect(f.call()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
+      expect(f.enqueue).toHaveBeenLastCalledWith(f.tx, {
+        eventName: 'RFQ_QUALIFICATION',
+        organizationId,
+        aggregateId: id,
+        occurredAt: finishedAt,
+        payload: {
+          rfqId: id,
+          organizationId,
+          actorId,
+          rfqVersion: f.rfq.version,
+          outcome: 'DENIED',
+          refusalCode: 'UPSTREAM_UNAVAILABLE',
+        },
+      });
+
+      f.read.mockResolvedValue({ ...f.live, asOf: finishedAt.toISOString() });
+      await expect(f.call()).resolves.toEqual(receipt);
+      expect(f.records).toHaveLength(1);
+      expect(f.saved.size).toBe(1);
+      expect(f.fetchStanding).toHaveBeenCalledTimes(1);
+      expect(f.enqueue).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([29_999, 30_000])(
+    'returns the original receipt once membership reaches %i ms during qualification lookup',
+    async (ageMs) => {
+      const f = await fixture();
+      const receipt = await f.call();
+      delayQualificationRead(f, ageMs);
+      await expect(f.call()).resolves.toEqual(receipt);
+      expect(f.records).toHaveLength(1);
+      expect(f.enqueue).toHaveBeenCalledTimes(1);
+      expect(f.fetchStanding).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each(['suspended', 'contracting only'])(
     'refuses %s suppliers without writing a decision',
     async (which) => {
