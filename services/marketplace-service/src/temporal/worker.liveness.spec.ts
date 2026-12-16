@@ -16,6 +16,7 @@ jest.mock('@temporalio/worker', () => ({
  * including not knowing, is 0.
  */
 const env = {
+  RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['parts'] }),
   MARKETPLACE_TEMPORAL_ENABLED: true,
   TEMPORAL_ADDRESS: 'localhost:7233',
   TEMPORAL_NAMESPACE: 'default',
@@ -266,6 +267,25 @@ describe('OrderSagaWorker liveness (FU-104)', () => {
     await worker.onApplicationBootstrap();
     expect(await up()).toBe(0);
     await expect(worker.probeLiveness()).resolves.toBe(false);
+  });
+
+  it.each([
+    undefined,
+    '{',
+    JSON.stringify({ provinceId: 'test', modules: ['insurance'] }),
+    JSON.stringify({ provinceId: 'test', modules: ['parts', 'rfq'] }),
+  ])('never connects or runs a worker without valid parts selection (%#)', async (raw) => {
+    const worker = new OrderSagaWorker(
+      { ...env, RASTA_PROVINCE_PROFILE: raw } as never,
+      {} as never,
+      {} as never,
+    );
+    await worker.onApplicationBootstrap();
+    expect(NativeConnection.connect).not.toHaveBeenCalled();
+    expect(Worker.create).not.toHaveBeenCalled();
+    await expect(worker.probeLiveness()).resolves.toBe(false);
+    expect(await up()).toBe(0);
+    await worker.stop();
   });
 
   it('is 0 when Temporal is disabled', async () => {

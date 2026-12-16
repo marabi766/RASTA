@@ -7,7 +7,9 @@ import { asActor, cleanup, key, newPrisma, publishOffer, tenants, wire } from '.
 describe('durable saga start delivery (PostgreSQL)', () => {
   const prisma = newPrisma();
   const replica = newPrisma();
-  const wiring = wire(prisma);
+  const wiring = wire(prisma, {
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['parts'] }),
+  });
   const org = tenants();
   const store = new SagaStartStore(prisma);
   const otherStore = new SagaStartStore(replica);
@@ -50,10 +52,27 @@ describe('durable saga start delivery (PostgreSQL)', () => {
     await Promise.all([prisma.stop(), replica.stop()]);
   });
 
-  it('commits intent with placement; a crash before fast start is recovered once', async () => {
+  it('retains placement intent while parts is disabled and recovers once on reactivation', async () => {
     const order = await place();
     expect((await stored(order.id)).sagaStartRequestedAt).not.toBeNull();
-    expect((await stored(order.id)).sagaStartDeliveredAt).toBeNull();
+    const disabled = new OrderSagaClient(
+      {
+        ...wiring.env,
+        MARKETPLACE_TEMPORAL_ENABLED: true,
+        RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['insurance'] }),
+      },
+      store,
+      { provesHeldFunds: async () => true },
+    );
+    const send = jest.spyOn(disabled, 'deliver').mockResolvedValue(false);
+    await disabled.tick();
+    await disabled.stop();
+    expect(send).not.toHaveBeenCalled();
+    expect(await stored(order.id)).toMatchObject({
+      sagaStartAttemptedAt: null,
+      sagaStartClaimToken: null,
+      sagaStartDeliveredAt: null,
+    });
     await starter.tick();
     await starter.tick();
     expect(workflows.has(order.id)).toBe(true);

@@ -19,6 +19,7 @@ import {
 } from '../observability/metrics';
 import { STATE_READ_TIMEOUT_MS, STATE_SAMPLE_INTERVAL_MS, StateSample } from './saga-state-sample';
 import { SERVICE_NAME } from '../config/env';
+import { moduleSelected } from '../config/province-profile';
 import { ENV } from '../tokens';
 import type { MarketplaceEnv } from '../config/env';
 import { foreignFailure } from './foreign-failure';
@@ -48,7 +49,7 @@ export class OrderSagaClient implements OnModuleDestroy {
   private readonly active = new Set<Promise<void>>();
 
   /**
-   * State gauges (#770 r2 F3, #792 r1 F3), read by every replica whether or not
+   * State gauges (#770 r2 F3, #792 r1 F3), read by every parts replica whether or not
    * it runs a worker, on a timer of their own: a claim, a delivery or the other
    * read that hangs does not stop this one. A read that fails, times out or
    * stops answering withdraws its series rather than keeping the last value:
@@ -86,8 +87,16 @@ export class OrderSagaClient implements OnModuleDestroy {
     @Inject(EconomicClient) private readonly economic: Pick<EconomicClient, 'provesHeldFunds'>,
   ) {}
 
+  private partsSelected(): boolean {
+    return moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts');
+  }
+
+  private canDispatch(): boolean {
+    return !this.stopped && this.env.MARKETPLACE_TEMPORAL_ENABLED && this.partsSelected();
+  }
+
   startPolling(): void {
-    if (this.timer || this.stopped) return;
+    if (this.timer || this.stopped || !this.partsSelected()) return;
     void this.tick();
     this.timer = setInterval(() => void this.tick(), START_POLL_INTERVAL_MS);
     this.timer.unref();
@@ -98,7 +107,7 @@ export class OrderSagaClient implements OnModuleDestroy {
 
   /** Fast path after commit; a failure never changes the placement response. */
   async start(orderId: string): Promise<void> {
-    if (!this.env.MARKETPLACE_TEMPORAL_ENABLED) return;
+    if (!this.canDispatch()) return;
     await this.track(async () => {
       if (!(await this.economicReady())) return;
       const claims = await this.store.claim({ id: orderId, organizationId: getOrganizationId() });
@@ -108,13 +117,11 @@ export class OrderSagaClient implements OnModuleDestroy {
 
   /** One indexed keyset batch. Deferred failures move behind other due rows. */
   tick(): Promise<void> {
-    if (this.stopped) return Promise.resolve();
+    if (!this.canDispatch()) return Promise.resolve();
     if (this.ticking) return this.ticking;
     this.ticking = this.track(async () => {
-      const claims =
-        this.env.MARKETPLACE_TEMPORAL_ENABLED && (await this.economicReady())
-          ? await this.store.claim()
-          : [];
+      if (!(await this.economicReady())) return;
+      const claims = await this.store.claim();
       await Promise.all(claims.map((claim) => this.track(() => this.dispatch(claim))));
     }).finally(() => {
       this.ticking = undefined;
@@ -124,6 +131,7 @@ export class OrderSagaClient implements OnModuleDestroy {
 
   /** One read of each, independently; answers once each is decided. */
   async sampleState(): Promise<void> {
+    if (this.stopped || !this.partsSelected()) return;
     await Promise.all(this.samples.map((sample) => sample.take()));
   }
 
@@ -162,13 +170,13 @@ export class OrderSagaClient implements OnModuleDestroy {
       sagaStartDeliveries.inc({ service: SERVICE_NAME, outcome: 'economic_not_ready' });
       this.logger.error('economic-service does not prove held funds; no order saga starts');
     }
-    return ready && !this.stopped;
+    return ready && this.canDispatch();
   }
 
   private async dispatch(claim: StartClaim): Promise<void> {
-    if (this.stopped) return;
+    if (!this.canDispatch()) return;
     const accepted = await this.deliver(claim.id, claim.age_ms);
-    if (!this.stopped) await this.store.finish(claim, accepted);
+    if (this.canDispatch()) await this.store.finish(claim, accepted);
   }
 
   async stop(options?: OutboxStopOptions): Promise<void> {
@@ -224,16 +232,18 @@ export class OrderSagaClient implements OnModuleDestroy {
    * the namespace for its actual retention; never restart from absence then.
    */
   async deliver(orderId: string, possibleStartAgeMs = 0): Promise<boolean> {
-    if (!this.env.MARKETPLACE_TEMPORAL_ENABLED || this.stopped) return false;
+    if (!this.canDispatch()) return false;
 
     try {
       const client = await this.getClient();
+      if (!this.canDispatch()) return false;
       return await client.connection.withAbortSignal(this.abort.signal, () =>
         client.connection.withDeadline(Date.now() + START_RPC_TIMEOUT_MS, async () => {
           {
             const namespace = await client.workflowService.describeNamespace({
               namespace: this.env.TEMPORAL_NAMESPACE,
             });
+            if (!this.canDispatch()) return false;
             const retention =
               Number(namespace.config?.workflowExecutionRetentionTtl?.seconds ?? 0) * 1000;
             // Age comes from the DB clock; the margin covers expiry during this bounded call.
@@ -286,10 +296,11 @@ export class OrderSagaClient implements OnModuleDestroy {
 
   /** Tells a running saga what a party just did. */
   async signal(orderId: string, signalName: string, ...args: unknown[]): Promise<void> {
-    if (!this.env.MARKETPLACE_TEMPORAL_ENABLED) return;
+    if (!this.canDispatch()) return;
 
     try {
       const client = await this.getClient();
+      if (!this.canDispatch()) return;
       const handle = client.workflow.getHandle(OrderSagaClient.workflowIdFor(orderId));
       await handle.signal(signalName, ...args);
     } catch (error) {
