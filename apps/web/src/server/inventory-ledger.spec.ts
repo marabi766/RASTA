@@ -380,6 +380,27 @@ describe('the shipments', () => {
     },
   );
 
+  it.each([
+    { session: SESSION, detail: { ...SHIPMENT, version: 0 } },
+    { session: recipient, detail: { ...INCOMING, createdAt: 'invalid' } },
+  ])(
+    'withholds tracking for malformed page detail even when both endpoints match %#',
+    async ({ session, detail }) => {
+      const tracking = answering({
+        ...TRACKING,
+        consigneeOrganizationId: detail.consigneeOrganizationId,
+      });
+      const fallback = answering(SHIPMENT);
+      expect(matchesShipmentRequest(session, SHIPMENT_ID, detail)).toBe(false);
+      expect(
+        await withFetch(trackingWithDetail(tracking.impl, fallback.impl), () =>
+          fetchShipmentTracking(session, SHIPMENT_ID, detail),
+        ),
+      ).toStrictEqual(WITHHELD);
+      expect(fallback.urls).toHaveLength(0);
+    },
+  );
+
   it('pins the supplied origin detail before tracking starts', async () => {
     const detail = { ...SHIPMENT };
     const { impl, urls } = answering({ ...TRACKING, organizationId: SHIPMENT.organizationId });

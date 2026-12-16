@@ -215,9 +215,6 @@ export type ShipmentTracking = z.infer<typeof trackingSchema>;
 
 // ADR-056 TrackingView names both endpoints but normally omits the owner.
 // Bind every tracking response to the shipment, including consignee reads.
-const trackingDetail = shipmentIdentity.extend({
-  originWarehouseId: shipmentSchema.shape.originWarehouseId,
-});
 const trackingIdentity = shipmentSchema
   .pick({
     originWarehouseId: true,
@@ -405,13 +402,13 @@ export function fetchShipment(
 export function fetchShipmentTracking(
   session: WebSession,
   shipmentId: string,
-  shipment?: Readonly<z.infer<typeof trackingDetail>>,
+  shipment?: Readonly<z.input<typeof shipmentSchema>>,
 ): Promise<ReadResult<ShipmentTracking>> {
   const visibility = shipmentVisibility(sessionRoles(session));
   const path = `/v1/shipments/${encodeURIComponent(shipmentId)}`;
-  // Snapshot the page's detail before the request. Standalone reads must
-  // resolve the same identity using the credential pinned by read().
-  const supplied = shipment === undefined ? undefined : trackingDetail.safeParse(shipment);
+  // Both paths require the same validated detail. Snapshot it before I/O
+  // and never replace a malformed page result with a different response.
+  const supplied = shipment === undefined ? undefined : shipmentSchema.safeParse(shipment);
   return read(session, `${path}/tracking`, trackingSchema, async (body, tenant, credential) => {
     const item = trackingIdentity.safeParse(body);
     if (!item.success || item.data.shipmentId !== shipmentId) return false;

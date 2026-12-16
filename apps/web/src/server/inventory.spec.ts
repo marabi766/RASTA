@@ -377,20 +377,21 @@ describe('inventory response binding', () => {
         data: { items: [INCOMING] },
       },
     );
+    const detail = await withFetch(answering(INCOMING).impl, () =>
+      fetchShipment(admin, INCOMING.id),
+    );
+    expect(detail).toMatchObject({ kind: 'OK', data: INCOMING });
+    if (detail.kind !== 'OK') throw new Error('Expected incoming shipment');
+    const tracking = answering(TRACKING);
     expect(
-      await withFetch(answering(INCOMING).impl, () => fetchShipment(admin, INCOMING.id)),
-    ).toMatchObject({
-      kind: 'OK',
-      data: INCOMING,
-    });
-    expect(
-      await withFetch(answering(TRACKING).impl, () =>
-        fetchShipmentTracking(admin, INCOMING.id, INCOMING),
-      ),
+      await withFetch(tracking.impl, () => fetchShipmentTracking(admin, INCOMING.id, detail.data)),
     ).toStrictEqual({
       kind: 'OK',
       data: { shipmentId: INCOMING.id, status: INCOMING.status, events: [] },
     });
+    expect(tracking.urls).toEqual([
+      `http://gateway.test:3000/v1/shipments/${INCOMING.id}/tracking`,
+    ]);
   });
 
   it('withholds incoming shipments and tracking from an OPERATOR by default', async () => {
@@ -500,6 +501,9 @@ describe('inventory response binding', () => {
     );
     await expect(
       withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id)),
+    ).rejects.toThrow(UnresolvedSessionOrganization);
+    await expect(
+      withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id, INCOMING)),
     ).rejects.toThrow(UnresolvedSessionOrganization);
     expect(urls).toEqual([]);
   });
