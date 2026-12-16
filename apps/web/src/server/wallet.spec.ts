@@ -8,6 +8,7 @@ import {
   fetchWallet,
   parseTopUpForm,
   topUpFormValues,
+  topUpWallet,
   TOP_UP_FIELD_MAPPING,
 } from './wallet';
 import { EMPTY_TOP_UP_FORM } from '@/lib/wallet-fields';
@@ -68,7 +69,7 @@ function answering(body: unknown, status = 200) {
 }
 
 const WALLET = {
-  id: 'WLT_1',
+  id: 'WLT_00000000000000000000000001',
   organizationId: 'ORG_1',
   currency: 'IRR',
   status: 'ACTIVE',
@@ -95,6 +96,12 @@ describe('the wallet', () => {
     if (result.kind !== 'OK') return;
     expect(result.data.availableBalanceMinor).toBe('800000');
     expect(typeof result.data.availableBalanceMinor).toBe('string');
+  });
+
+  it.each(['organizationId', 'currency'])('rejects a wallet missing %s', async (field) => {
+    const { impl } = answering({ ...WALLET, [field]: undefined });
+    const result = await withFetch(impl, () => fetchWallet(SESSION));
+    expect(result.kind).toBe('MALFORMED');
   });
 
   it('separates a refusal from an outage', async () => {
@@ -125,13 +132,46 @@ describe('escrow holds', () => {
 
   it('sends the status filter only when the caller set one', async () => {
     const { impl, urls } = answering({ items: [] });
-    await withFetch(impl, () => fetchHolds(SESSION, 'WLT_1'));
+    await withFetch(impl, () => fetchHolds(SESSION, WALLET.id));
     expect(new URL(urls[0]!).searchParams.has('status')).toBe(false);
 
     const { impl: impl2, urls: urls2 } = answering({ items: [] });
-    await withFetch(impl2, () => fetchHolds(SESSION, 'WLT_1', 'ACTIVE'));
+    await withFetch(impl2, () => fetchHolds(SESSION, WALLET.id, 'ACTIVE'));
     expect(new URL(urls2[0]!).searchParams.get('status')).toBe('ACTIVE');
   });
+});
+
+describe('wallet top-up', () => {
+  const request = { amountMinor: '50000' };
+  const submissionId = 'sub_00000000000000000000000001';
+  const receipt = {
+    paymentIntentId: 'PAY_00000000000000000000000001',
+    transactionId: 'TXN_00000000000000000000000002',
+    journalId: 'JRN_00000000000000000000000003',
+    status: 'CAPTURED',
+    ...request,
+    currency: WALLET.currency,
+    provider: 'mock',
+    simulated: true,
+    failureReason: null,
+  };
+
+  it('refuses traversal before sending a write, even if fetch would return a receipt', async () => {
+    const { impl, urls } = answering(receipt, 201);
+    const result = await topUpWallet(SESSION, 'WLT/../secret', request, submissionId, impl);
+    expect(result.kind).toBe('FORBIDDEN');
+    expect(urls).toHaveLength(0);
+  });
+
+  it.each(['paymentIntentId', 'transactionId', 'currency', 'simulated'])(
+    'keeps the outcome unknown for a 201 receipt missing %s',
+    async (field) => {
+      const { impl, urls } = answering({ ...receipt, [field]: undefined }, 201);
+      const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
+      expect(urls).toEqual([`${ENV.API_GATEWAY_URL}/v1/wallets/${WALLET.id}/top-up`]);
+      expect(result.kind).toBe('UNKNOWN_OUTCOME');
+    },
+  );
 });
 
 describe('transaction history', () => {

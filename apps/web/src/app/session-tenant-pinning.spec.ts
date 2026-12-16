@@ -90,6 +90,9 @@ type WalletPageFn = (props: {
 const SECRET = 'a-secret-that-is-long-enough-to-be-a-key';
 const A = 'ORG-DEH-0001';
 const B = 'ORG-DEH-0002';
+const WALLET_A = 'WLT_00000000000000000000000001';
+const WALLET_B = 'WLT_00000000000000000000000002';
+const TOP_UP_MINOR = '50000';
 const ADMIN = 'ORGANIZATION_ADMIN';
 const MOCK_PROVIDER = { provider: 'mock', simulated: true } as const;
 const now = () => Math.floor(Date.now() / 1000);
@@ -128,7 +131,7 @@ let sent: Sent[] = [];
 /** Wallets opened, by organization (`GET /v1/wallets/me` opens one, economic wallet.controller). */
 let opened: Set<string>;
 /** Credits, by wallet, with the key they were sent under (a replay is not a second credit). */
-let credits: Map<string, Set<string>>;
+let credits: Map<string, Map<string, bigint>>;
 const originalFetch = globalThis.fetch;
 
 function actedFor(accessToken: string, header: string | null): string | null {
@@ -168,18 +171,23 @@ beforeEach(() => {
       actedFor: organization,
       key: headers.get('idempotency-key'),
     });
-    if (organization === null) return json(403, { code: 'TENANT_MISMATCH', message: 'refused' });
-    const walletOf = (org: string) => `WAL_${org}`;
+    if (organization !== A && organization !== B)
+      return json(403, { code: 'TENANT_MISMATCH', message: 'refused' });
+    const walletId = organization === A ? WALLET_A : WALLET_B;
     if (method === 'GET' && url.pathname === '/v1/wallets/me') {
+      if (url.searchParams.get('currency') !== 'IRR')
+        return json(400, { code: 'VALIDATION_ERROR', message: 'currency' });
       opened.add(organization);
+      let balance = 0n;
+      for (const amount of credits.get(walletId)?.values() ?? []) balance += amount;
       return json(200, {
-        id: walletOf(organization),
+        id: walletId,
         organizationId: organization,
         currency: 'IRR',
         status: 'ACTIVE',
-        ledgerBalanceMinor: '0',
+        ledgerBalanceMinor: balance.toString(),
         pendingBalanceMinor: '0',
-        availableBalanceMinor: '0',
+        availableBalanceMinor: balance.toString(),
         createdAt: '2026-11-01T00:00:00.000Z',
         updatedAt: '2026-11-01T00:00:00.000Z',
       });
@@ -196,17 +204,19 @@ beforeEach(() => {
     const topUp = /^\/v1\/wallets\/([^/]+)\/top-up$/.exec(url.pathname);
     if (method === 'POST' && topUp) {
       // economic-service's ownWallet: a wallet of another organization is a 404.
-      if (topUp[1] !== walletOf(organization))
-        return json(404, { code: 'NOT_FOUND', message: 'x' });
-      const keys = credits.get(topUp[1]!) ?? new Set<string>();
-      keys.add(headers.get('idempotency-key') ?? '');
-      credits.set(topUp[1]!, keys);
+      if (topUp[1] !== walletId) return json(404, { code: 'NOT_FOUND', message: 'x' });
+      const key = headers.get('idempotency-key');
+      if (!key || init?.body !== JSON.stringify({ amountMinor: TOP_UP_MINOR }))
+        return json(400, { code: 'VALIDATION_ERROR', message: 'invalid top-up' });
+      const entries = credits.get(walletId) ?? new Map<string, bigint>();
+      if (!entries.has(key)) entries.set(key, BigInt(TOP_UP_MINOR));
+      credits.set(walletId, entries);
       return json(201, {
         paymentIntentId: 'PAY_00000000000000000000000001',
         transactionId: 'TXN_00000000000000000000000002',
         journalId: 'JRN_00000000000000000000000003',
         status: 'CAPTURED',
-        amountMinor: '50000',
+        amountMinor: TOP_UP_MINOR,
         currency: 'IRR',
         ...MOCK_PROVIDER,
         failureReason: null,
@@ -306,7 +316,7 @@ function topUpForm(csrf: string, submissionId: string): FormData {
   const form = new FormData();
   form.set('csrf', csrf);
   form.set('submission', submissionId);
-  form.set('amountMinor', '50000');
+  form.set('amountMinor', TOP_UP_MINOR);
   return form;
 }
 
@@ -346,7 +356,10 @@ describe('a refresh after the account was switched to B elsewhere', () => {
     const screen = propsOf(tree, WalletScreen) as {
       wallet: { kind: string; data?: { id: string } };
     };
-    expect(screen.wallet).toMatchObject({ kind: 'OK', data: { id: `WAL_${A}` } });
+    expect(screen.wallet).toMatchObject({
+      kind: 'OK',
+      data: { id: WALLET_A, organizationId: A, currency: 'IRR', availableBalanceMinor: '0' },
+    });
 
     expect(sent.length).toBeGreaterThanOrEqual(4);
     expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
@@ -360,24 +373,34 @@ describe('a refresh after the account was switched to B elsewhere', () => {
     const screen = propsOf(tree, WalletScreen) as { submissionId: string; csrfToken: string };
     const form = topUpForm(screen.csrfToken, screen.submissionId);
 
-    expect(await submit(`WAL_${A}`, form)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
+    expect(await submit(WALLET_A, form)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
     // The same submission again — a retry of the same form: the same key, for A.
-    expect(await submit(`WAL_${A}`, form)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
+    expect(await submit(WALLET_A, form)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
 
+    expect(propsOf(await wallet(), WalletScreen).wallet).toMatchObject({
+      kind: 'OK',
+      data: {
+        id: WALLET_A,
+        organizationId: A,
+        currency: 'IRR',
+        ledgerBalanceMinor: TOP_UP_MINOR,
+        availableBalanceMinor: TOP_UP_MINOR,
+      },
+    });
     const writes = sent.filter(({ method }) => method === 'POST');
     expect(writes).toHaveLength(2);
     for (const write of writes) {
       expect(write).toMatchObject({
-        path: `/v1/wallets/WAL_${A}/top-up`,
+        path: `/v1/wallets/${WALLET_A}/top-up`,
         header: A,
         actedFor: A,
         key: screen.submissionId,
       });
     }
     expect(sent.every(({ actedFor }) => actedFor === A)).toBe(true);
-    expect([...credits.keys()]).toEqual([`WAL_${A}`]);
-    expect(credits.get(`WAL_${A}`)).toEqual(new Set([screen.submissionId]));
-    expect(credits.has(`WAL_${B}`)).toBe(false);
+    expect([...credits.keys()]).toEqual([WALLET_A]);
+    expect(credits.get(WALLET_A)).toEqual(new Map([[screen.submissionId, BigInt(TOP_UP_MINOR)]]));
+    expect(credits.has(WALLET_B)).toBe(false);
     expect(opened.has(B)).toBe(false);
   });
 
@@ -457,7 +480,7 @@ describe('a refresh whose token no longer grants A', () => {
       expect(claimsOf(session.accessToken).org_id).toBe(B);
 
       await expect(wallet()).rejects.toThrow('NEXT_REDIRECT:/login?returnTo=/wallet');
-      expect(await submit(`WAL_${A}`, topUpForm(screen.csrfToken, screen.submissionId))).toEqual({
+      expect(await submit(WALLET_A, topUpForm(screen.csrfToken, screen.submissionId))).toEqual({
         kind: 'REFUSED',
         reason: 'NO_SESSION',
       });
@@ -515,7 +538,7 @@ describe('a form drawn for A, after the session acts for another organization (a
       { ...inA, organizationId: B, accessToken: token(B, { [A]: [ADMIN], [B]: [ADMIN] }) },
       SECRET,
     );
-    expect(await submit(`WAL_${A}`, topUpForm(screen.csrfToken, screen.submissionId))).toEqual({
+    expect(await submit(WALLET_A, topUpForm(screen.csrfToken, screen.submissionId))).toEqual({
       kind: 'REFUSED',
       reason: 'SUBMISSION',
     });
@@ -533,7 +556,14 @@ describe('a form drawn for A, after the session acts for another organization (a
       { ...inA, organizationId: B, accessToken: token(B, { [B]: [ADMIN] }) },
       SECRET,
     );
-    await wallet(query);
+    const tree = await wallet(query);
+    expect((await renderTenantPage(tree)).labels).toEqual(['سازمان دوم']);
+    expect(tree.key).toBe(`organization:${B}`);
+    expect(propsOf(tree, WalletScreen).wallet).toMatchObject({
+      kind: 'OK',
+      data: { id: WALLET_B, organizationId: B, currency: 'IRR', availableBalanceMinor: '0' },
+    });
+    expect(sent.every(({ header, actedFor }) => header === B && actedFor === B)).toBe(true);
     const read = sent.find(({ path }) => path === '/v1/transactions');
     expect(read?.search ?? '').not.toContain('CURSOR_OF_A');
     expect(read?.header).toBe(B);
@@ -558,7 +588,7 @@ describe('a session that acts for no organization (addendum B)', () => {
     // What `tenant-gate.ts` hands the action: no session, marked.
     jar.cookie = undefined;
     jar.state = 'no-organization';
-    expect(await submit(`WAL_${B}`, topUpForm('csrf-of-this-login', 'sub_x'))).toEqual({
+    expect(await submit(WALLET_B, topUpForm('csrf-of-this-login', 'sub_x'))).toEqual({
       kind: 'REFUSED',
       reason: 'NO_ORGANIZATION',
     });
