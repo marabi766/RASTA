@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { FactoryProvider, OnModuleInit } from '@nestjs/common';
 import { MODULE_METADATA } from '@nestjs/common/constants';
 import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
+import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
 import { EventConsumer, type HandlerOutcome } from '@rasta/nest-common';
 import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
 import { FakeSourceFacts } from '../../test/source-facts.fake';
@@ -145,6 +146,7 @@ function fixture(raw?: string, state = storage(), Service: typeof RewardService 
 
 describe('provincial reward grants', () => {
   it.each([
+    ...profiles.duplicateKeys,
     undefined,
     '',
     '{',

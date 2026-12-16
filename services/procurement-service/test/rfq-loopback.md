@@ -56,7 +56,10 @@ The close action rechecks the issuer grant even for an already signed form.
 The portal, procurement service and rewards share the profile schema in
 `packages/contracts/src/common/procurement-profile.ts`. It preserves opaque
 IDs such as `region:01` and `ناحیه:۰۱` verbatim. Empty IDs, whitespace, controls,
-format characters and unpaired surrogates invalidate the profile. The selection
+format characters and unpaired surrogates invalidate the profile. Each of the
+two required keys must occur exactly once, including equivalent JSON escapes.
+Duplicate keys disable discovery, RFQ routes, window and RFQ workers, and rewards
+regardless of their order. The selection
 must contain at least one known module and no duplicates or unknown modules.
 `rfq` requires `procurement`. `return-shipments` requires both `parts` and
 `inventory`. Missing dependencies invalidate the entire selection.
@@ -66,9 +69,10 @@ links and automatic closure. Historical windows retain their stored links
 for re-enablement. Closing still requires a separate issuer check.
 
 **Integration blocker.** The pinned core loader is absent from this clone.
-Check both sets of fixtures in
+Check all fixtures in
 `packages/contracts/src/common/__tests__/procurement-profiles.json` against
-that loader on the combined branch. Rebuild the gateway and repeat both journeys.
+that loader on the combined branch. Pass each `duplicateKeys` string verbatim
+so the loader sees the original keys. Rebuild the gateway and repeat both journeys.
 
 ## Running locally
 

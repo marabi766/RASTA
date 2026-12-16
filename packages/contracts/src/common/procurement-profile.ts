@@ -29,11 +29,33 @@ const selection = z.strictObject({
     }),
 });
 
+// This flat schema requires every field and permits no nested objects. Each
+// member contributes one unquoted colon, even when its name uses JSON escapes.
+// Count before JSON.parse loses overwritten members. Zod checks the field names.
+const requiredFields = Object.keys(selection.shape).length;
+
+function hasExpectedMemberCount(raw: string): boolean {
+  let members = 0;
+  let inString = false;
+  for (let i = 0; i < raw.length; i++) {
+    const char = raw[i];
+    if (inString && char === '\\') {
+      i++; // Skip an escaped quote or backslash. JSON.parse validates the escape.
+    } else if (char === '"') {
+      inString = !inString;
+    } else if (!inString && char === ':') {
+      members++;
+      if (members > requiredFields) return false;
+    }
+  }
+  return members === requiredFields;
+}
+
 /** Server environment only. Invalid selections disable RFQ and reward processing together. */
 export function parseProcurementProfile(
   raw: string | undefined,
 ): z.infer<typeof selection> | undefined {
-  if (!raw) return undefined;
+  if (!raw || !hasExpectedMemberCount(raw)) return undefined;
   let value: unknown;
   try {
     value = JSON.parse(raw);

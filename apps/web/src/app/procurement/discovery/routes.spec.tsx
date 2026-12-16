@@ -1,4 +1,5 @@
 /** @jest-environment node */
+import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
 import { fetchAggregationSettings } from '@/server/aggregation-settings';
 import SettingsPage from '../aggregation-settings/page';
 import { submitAggregationSetting } from '../aggregation-settings/setting-actions';
@@ -535,6 +536,18 @@ it.each(invalidProfiles)('closes window routes without procurement (%j)', async 
   expect(gateway).not.toHaveBeenCalled();
   await expectDemandDenial();
 });
+
+it.each(profiles.duplicateKeys)(
+  'closes discovery routes for duplicate key case %#',
+  async (raw) => {
+    process.env.RASTA_PROVINCE_PROFILE = raw;
+    session.mockResolvedValue(buyer);
+    await expect(list()).rejects.toThrow('not found');
+    await expect(detail()).rejects.toThrow('not found');
+    await expect(aggregation()).rejects.toThrow('not found');
+    await expectDemandDenial();
+  },
+);
 
 it('rejects demand routes before login for a malformed profile', async () => {
   process.env.RASTA_PROVINCE_PROFILE = '{';

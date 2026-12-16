@@ -906,6 +906,7 @@ it.each(['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'])(
 );
 
 it.each([
+  ...profiles.duplicateKeys,
   ...profiles.rejected.map((selection) => JSON.stringify(selection)),
   undefined,
   '{',
@@ -930,6 +931,7 @@ it.each([
     for (const [method, path, org, , body] of routes) {
       const response = await api(app, org)[method](path).send(body).expect(403);
       expect(response.body.code).toBe('FORBIDDEN');
+      expect(response.text).not.toContain('profile-probe');
       expect(response.text).not.toMatch(/(?<![\w-])82912345(?!\w)|sealed answer|QOT_/);
     }
     for (const call of calls) expect(call).not.toHaveBeenCalled();

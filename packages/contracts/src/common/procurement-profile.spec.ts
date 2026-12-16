@@ -44,6 +44,16 @@ it.each(profiles.accepted)('preserves the opaque profile at index %#', (selectio
   expect(parseProcurementProfile(JSON.stringify(selection))).toEqual(selection);
 });
 
+it('allows escaped unique keys and key-like punctuation inside an opaque ID', () => {
+  const provinceId = 'zone:"modules":\\';
+  const raw = `{ "m\\u006fdules" : ["parts"], "province\\u0049d" : ${JSON.stringify(provinceId)} }`;
+  expect(parseProcurementProfile(raw)).toEqual({ provinceId, modules: ['parts'] });
+});
+
+it.each(profiles.duplicateKeys)('rejects duplicate profile keys at index %#', (raw) => {
+  expect(parseProcurementProfile(raw) === undefined).toBe(true);
+});
+
 it.each([
   ...profiles.rejected.map((selection) => JSON.stringify(selection)),
   undefined,

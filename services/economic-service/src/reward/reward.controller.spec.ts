@@ -3,6 +3,7 @@ import { VersioningType } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
+import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
 import {
   AllExceptionsFilter,
   AUTH_OPTIONS,
@@ -128,6 +129,10 @@ describe('reward module selection', () => {
   });
 
   it.each([
+    ...profiles.duplicateKeys.map<[string, string]>((raw, index) => [
+      `duplicate key ${index}`,
+      raw,
+    ]),
     ['procurement only', profile('procurement')],
     ['missing', undefined],
     ['malformed', '{'],
@@ -163,6 +168,7 @@ describe('reward module selection', () => {
         .send(rule),
     ];
     expect(responses.map((response) => response.status)).toEqual(responses.map(() => 403));
+    for (const response of responses) expect(response.text).not.toContain('profile-probe');
     expect(harness.storage).not.toHaveBeenCalled();
     expect(harness.replay).not.toHaveBeenCalled();
     expect(harness.run).not.toHaveBeenCalled();

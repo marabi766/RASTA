@@ -4,6 +4,7 @@ import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
 import { fetchAggregation, fetchDemandAggregation } from './demands';
+import type * as serverEnv from './env';
 import { loadWebServerEnv, webServerEnv } from './env';
 import { globalRealmRoles } from './realm-roles';
 import { canAccessQuotation, canIssueRfq, discoveryViews } from './rfq-capability';
@@ -17,7 +18,7 @@ import type { WebSession } from './session';
 import { sessionRoles, UnresolvedSessionOrganization } from './session-organization';
 
 jest.mock('./env', () => {
-  const env = jest.requireActual<typeof import('./env')>('./env');
+  const env = jest.requireActual<typeof serverEnv>('./env');
   return { ...env, webServerEnv: jest.fn(env.webServerEnv) };
 });
 
@@ -113,7 +114,7 @@ describe('server grant snapshot', () => {
   }
 
   afterEach(() => {
-    const env = jest.requireActual<typeof import('./env')>('./env');
+    const env = jest.requireActual<typeof serverEnv>('./env');
     jest.mocked(webServerEnv).mockImplementation(env.webServerEnv);
   });
 
@@ -426,6 +427,7 @@ it.each(profiles.accepted)('enables RFQ discovery for opaque profile %#', (selec
   expect(provinceDiscoveryEnabled()).toEqual({ procurement: true, rfq: true });
 });
 it.each([
+  ...profiles.duplicateKeys,
   ...profiles.rejected.map((selection) => JSON.stringify(selection)),
   '{',
   '{}',

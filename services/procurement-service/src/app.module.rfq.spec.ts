@@ -1,6 +1,7 @@
 import 'reflect-metadata';
 import { randomBytes } from 'node:crypto';
 import { Test } from '@nestjs/testing';
+import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
 import { OutboxPurgeScheduler, OutboxRelay } from '@rasta/nest-common';
 import { AppModule } from './app.module';
 import { loadProcurementEnv } from './config/env';
@@ -184,6 +185,7 @@ describe('AppModule RFQ deadline processing', () => {
   });
 
   it.each([
+    ...profiles.duplicateKeys,
     undefined,
     '{',
     profile('rfq'),
@@ -192,7 +194,7 @@ describe('AppModule RFQ deadline processing', () => {
     profile(),
     profile('procurement', 'rfq', 'rewards', 'extra'),
     profile('procurement', 'rfq', 'rfq'),
-  ])('leaves windows and published RFQs untouched for profile %s', async (raw) => {
+  ])('leaves windows and published RFQs untouched for profile %#', async (raw) => {
     const rfq = publishedRfq();
     const window = overdueWindow();
     const { start, windowStart } = await runProfile(raw, rfq, window);
