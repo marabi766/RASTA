@@ -1,12 +1,14 @@
 import {
   Inject,
   Module,
+  type FactoryProvider,
   type MiddlewareConsumer,
   type NestModule,
   type OnModuleInit,
+  type Type,
 } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
-import { provinceServices } from '@rasta/config';
+import { provinceServices, type ProvinceProfile } from '@rasta/config';
 import { AUDIT_TRAIL_TOPIC, OPS_REPLAY_TOPIC } from '@rasta/contracts';
 import {
   AllExceptionsFilter,
@@ -69,6 +71,30 @@ function consumerLogger(logger: Logger): ConstructorParameters<typeof EventConsu
     log: (message: string) => logger.info(message),
     warn: (message: string) => logger.warn(message),
     error: (message: string) => logger.error(message),
+  };
+}
+
+function usesTenderEvidence(profile: ProvinceProfile): boolean {
+  return provinceServices(profile).has('construction');
+}
+
+function usesRfqEvidence(profile: ProvinceProfile): boolean {
+  // Grouped demands share the procurement topic but do not enable quotation evidence.
+  return profile.modules.includes('rfq');
+}
+
+// Nest initializes providers before AppModule. Excluded monitors must never
+// register a Prisma stop hook or start a sampler, even for the first tick.
+function monitorProvider<R, M extends OnModuleInit>(
+  Monitor: new (repository: R, env: AuditEnv, prisma: PrismaService) => M,
+  repository: Type<R>,
+  enabled: (profile: ProvinceProfile) => boolean,
+): FactoryProvider<M | null> {
+  return {
+    provide: Monitor,
+    inject: [repository, ENV, PrismaService],
+    useFactory: (repo: R, env: AuditEnv, prisma: PrismaService): M | null =>
+      enabled(env.profile) ? new Monitor(repo, env, prisma) : null,
   };
 }
 
@@ -207,12 +233,14 @@ function projectorTopics(env: AuditEnv): AuditDomainTopic[] {
     // (CON-002 PR 6, ADR-066): written by its own consumer, read by construction-service alone.
     TenderEvidenceRepository,
     TenderEvidenceService,
-    TenderGapMonitor,
+    monitorProvider(TenderGapMonitor, TenderEvidenceRepository, usesTenderEvidence),
     RfqEvidenceRepository,
     RfqEvidenceService,
-    RfqGapMonitor,
+    monitorProvider(RfqGapMonitor, RfqEvidenceRepository, usesRfqEvidence),
     // D-046: payment-reconciliation audit rows that have no evidence row.
-    ReconciliationEvidenceMonitor,
+    monitorProvider(ReconciliationEvidenceMonitor, AuditRepository, (profile) =>
+      provinceServices(profile).has('economic'),
+    ),
 
     // Registered as classes, not as factory providers, because the controller
     // reaches them as `@Query(AuditEventQueryPipe)`. Nest resolves a
@@ -475,11 +503,10 @@ export class AppModule implements NestModule, OnModuleInit {
     await this.replay.start();
 
     const { profile } = this.env;
-    if (provinceServices(profile).has('construction')) {
+    if (usesTenderEvidence(profile)) {
       await this.evidence.start();
     }
-    // Grouped demands share the procurement topic but do not enable quotation evidence.
-    if (profile.modules.includes('rfq')) {
+    if (usesRfqEvidence(profile)) {
       await this.rfqEvidence.start();
     }
 

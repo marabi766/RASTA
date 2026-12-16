@@ -1,5 +1,6 @@
 import 'reflect-metadata';
 import { APP_GUARD } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
 import { EnvValidationError } from '@rasta/config';
 import { AUDIT_TRAIL_TOPIC, OPS_REPLAY_TOPIC } from '@rasta/contracts';
 import {
@@ -19,6 +20,8 @@ import { RfqEvidenceConsumer } from './consumers/rfq-evidence.consumer';
 import { TenderEvidenceConsumer } from './consumers/tender-evidence.consumer';
 import { OPS_REPLAY_CONSUMER } from './audit/ops-replay.mapper';
 import { AuditRepository } from './audit/audit.repository';
+import { RfqEvidenceRepository } from './audit/rfq-evidence.repository';
+import { TenderEvidenceRepository } from './audit/tender-evidence.repository';
 import { AuditController } from './audit/audit.controller';
 import { AuditInternalController } from './audit/audit-internal.controller';
 import { RfqEvidenceController } from './audit/rfq-evidence.controller';
@@ -518,6 +521,78 @@ describe('audit-service composition root', () => {
       const core = ['projector', 'trail', 'replay'];
       expect(order).toEqual(rfq ? [...core, 'rfqEvidence'] : core);
       expect(samplerStops).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    { modules: ['procurement'], rfq: false, economic: false },
+    { modules: ['inventory'], rfq: false, economic: false },
+    { modules: ['parts'], rfq: false, economic: true },
+    { modules: ['rewards'], rfq: false, economic: true },
+    { modules: ['procurement', 'rfq'], rfq: true, economic: true },
+    { modules: ['parts', 'procurement', 'rfq'], rfq: true, economic: true },
+  ])(
+    'runs only selected audit samplers for $modules until close',
+    async ({ modules, rfq, economic }) => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+      try {
+        process.env.RASTA_PROVINCE_PROFILE = profile(...modules);
+        const empty = { held: 0, overdueCount: 0, oldestAgeSeconds: 0, newlyOverdue: [] };
+        const tenders = jest.fn().mockResolvedValue(empty);
+        const quotations = jest.fn().mockResolvedValue(empty);
+        const reconciliation = jest.fn().mockResolvedValue(0);
+        const capacity = jest.fn().mockResolvedValue([]);
+        const builder = Test.createTestingModule({ imports: [AppModule] })
+          .overrideProvider(PrismaService)
+          .useValue({ ...runtimeRole, onModuleDestroy: stopSamplers })
+          .overrideProvider(AuditRepository)
+          .useValue({
+            partitionRowCounts: capacity,
+            countMissingReconciliationEvidence: reconciliation,
+          })
+          .overrideProvider(RfqEvidenceRepository)
+          .useValue({ pendingSummary: quotations })
+          .overrideProvider(TenderEvidenceRepository)
+          .useValue({ pendingSummary: tenders });
+        for (const consumer of [
+          DomainProjectorConsumer,
+          AuditTrailConsumer,
+          OpsReplayConsumer,
+          TenderEvidenceConsumer,
+          RfqEvidenceConsumer,
+        ]) {
+          builder.overrideProvider(consumer).useValue({ start: jest.fn() });
+        }
+        const app = await builder.compile();
+        const intervalMs = 60_000;
+        const expectSamples = (rounds: number): void => {
+          expect(capacity).toHaveBeenCalledTimes(rounds);
+          expect(tenders).not.toHaveBeenCalled();
+          expect(quotations).toHaveBeenCalledTimes(rfq ? rounds : 0);
+          expect(reconciliation).toHaveBeenCalledTimes(economic ? rounds : 0);
+        };
+        try {
+          // The compiled profile stays pinned even if the environment changes before init.
+          process.env.RASTA_PROVINCE_PROFILE = rfq
+            ? profile('procurement')
+            : profile('procurement', 'rfq');
+          await app.init();
+          expectSamples(1);
+          expect(samplerStops).toHaveLength(1 + Number(rfq) + Number(economic));
+          await jest.advanceTimersByTimeAsync(intervalMs);
+          expectSamples(2);
+          await jest.advanceTimersByTimeAsync(intervalMs);
+          expectSamples(3);
+        } finally {
+          await app.close();
+        }
+        expect(samplerStops).toHaveLength(0);
+        await jest.advanceTimersByTimeAsync(intervalMs);
+        expectSamples(3);
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
     },
   );
 
