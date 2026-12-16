@@ -1,3 +1,4 @@
+import { RastaError } from '@rasta/nest-common';
 import { formatMinor } from './money';
 import type { JournalView, LedgerAccountView, LedgerEntryView } from '../ledger/dto';
 import type { WalletHoldView, WalletView } from '../wallet/dto';
@@ -314,6 +315,85 @@ export function storedTransactionDetailView(
   answer: TransactionDetailView | Omit<TransactionDetailView, 'resolvedDisputeId'>,
 ): TransactionDetailView {
   return 'resolvedDisputeId' in answer ? answer : { ...answer, resolvedDisputeId: null };
+}
+
+/** Match only the public fields. The returned view always comes from trusted evidence. */
+function matchesView(value: unknown, expected: unknown): boolean {
+  if (expected === null || typeof expected !== 'object') return value === expected;
+  if (Array.isArray(expected)) {
+    return (
+      Array.isArray(value) &&
+      value.length === expected.length &&
+      expected.every((item, index) => matchesView(value[index], item))
+    );
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.entries(expected).every(([field, item]) =>
+    matchesView((value as Record<string, unknown>)[field], item),
+  );
+}
+
+/**
+ * Replay the confirmation at PENDING_SETTLEMENT, even if a later command
+ * settled or disputed it. Never substitute the live breakdown or dispute.
+ */
+export function storedSettlementAuthorisationView(
+  body: unknown,
+  row: Parameters<typeof toTransactionDetailView>[0],
+): TransactionDetailView {
+  const invalid = () => RastaError.internal('Inconsistent settlement authorisation response');
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !row.settlementAuthorisedAt) {
+    throw invalid();
+  }
+  const stored = body as Record<string, unknown>;
+  const priorDispute = stored.disputeId !== null;
+  if (
+    priorDispute &&
+    (!row.disputeId ||
+      row.disputeId !== row.resolvedDisputeId ||
+      !row.disputeResolvedAt ||
+      row.disputeResolvedAt > row.settlementAuthorisedAt)
+  )
+    throw invalid();
+
+  // Both legs carried the gross at confirmation. Relation order is unspecified.
+  const legs = [{ role: 'PAYER', organizationId: row.organizationId }];
+  if (row.counterpartyOrganizationId) {
+    legs.push({ role: 'PAYEE', organizationId: row.counterpartyOrganizationId });
+    if (Array.isArray(stored.legs) && stored.legs[0]?.role === 'PAYEE') legs.reverse();
+  }
+  const expected = toTransactionDetailView({
+    ...row,
+    status: 'PENDING_SETTLEMENT',
+    heldProven: false,
+    commissionAmountMinor: 0n,
+    netAmountMinor: 0n,
+    commission: null,
+    settlement: null,
+    settledAt: null,
+    failureReason: null,
+    legs: legs.map((leg) => ({
+      ...leg,
+      amountMinor: row.grossAmountMinor,
+      currency: row.currency,
+    })),
+    ...(!priorDispute && {
+      disputeId: null,
+      resolvedDisputeId: null,
+      disputedAt: null,
+      disputedBy: null,
+      disputeReason: null,
+      disputeResolvedAt: null,
+      disputeResolvedBy: null,
+      disputeResolution: null,
+    }),
+  });
+  // Older responses did not attribute a resolution by identity (D-060).
+  if (!('resolvedDisputeId' in stored)) {
+    expected.resolvedDisputeId = null;
+    if (!matchesView({ ...stored, resolvedDisputeId: null }, expected)) throw invalid();
+  } else if (!matchesView(stored, expected)) throw invalid();
+  return expected;
 }
 
 // ---------------------------------------------------------------------------

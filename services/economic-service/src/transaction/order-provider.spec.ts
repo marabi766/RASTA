@@ -2,6 +2,7 @@ import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-com
 import { SettlementController } from '../settlement/settlement.controller';
 import { SettlementService } from '../settlement/settlement.service';
 import { IdempotencyStore } from '../shared/idempotency';
+import { toTransactionDetailView } from '../shared/views';
 import { createTransactionSchema } from './dto';
 import { TransactionController } from './transaction.controller';
 import { TransactionService } from './transaction.service';
@@ -380,6 +381,210 @@ describe('settlement authorization before key access', () => {
     expect(release).not.toHaveBeenCalled();
     expect(grantFor).not.toHaveBeenCalled();
     expectNoEffects();
+  });
+});
+
+describe('settlement authorisation replay', () => {
+  const authorisedAt = new Date('2026-10-10T00:00:00Z');
+  const later = new Date('2026-10-11T00:00:00Z');
+  const foreign = 'ORG-FOREIGN';
+  const gross = 9_007_199_254_740_993n;
+  const authority = {
+    authorisedAt: authorisedAt.toISOString(),
+    service: saga.callerService,
+    idempotencyKey: key,
+  };
+
+  function confirmation(human = false) {
+    const setup = commandFixture(parts, 'retained');
+    const row = Object.assign(setup.row, {
+      status: 'PENDING_SETTLEMENT',
+      grossAmountMinor: gross,
+      commissionAmountMinor: 0n,
+      netAmountMinor: 0n,
+      businessLine: null,
+      occurredAt: authorisedAt,
+      createdAt: authorisedAt,
+      createdBy: 'economic-service',
+      sourceType: 'ORDER',
+      sourceReference: 'ORD_1',
+      disputedAt: null,
+      disputedBy: null,
+      disputeReason: null,
+      disputeId: null,
+      disputeResolvedAt: null,
+      disputeResolvedBy: null,
+      disputeResolution: null,
+      resolvedDisputeId: null,
+      settledAt: null,
+      failureReason: null,
+      settlementAuthorisedAt: authorisedAt,
+      settlementAuthorisedBy: human ? 'USR_1' : 'economic-service',
+      settlementAuthorisedService: human ? null : 'marketplace-service',
+      settlementAuthorisationKey: human ? null : key,
+      commission: null,
+      settlement: null,
+      legs: [
+        { role: 'PAYER', organizationId: payer, amountMinor: gross, currency: 'IRR' },
+        { role: 'PAYEE', organizationId: payee, amountMinor: gross, currency: 'IRR' },
+      ],
+    });
+    const body = toTransactionDetailView(row);
+    const replay = (stored: unknown, status: number | null = 200) => {
+      setup.claim.mockResolvedValue({ kind: 'REPLAY', status, body: stored });
+      const caller = human ? { ...admin(payer), userId: 'refreshed-subject' } : saga;
+      return runWithContext(caller, () => setup.issue('authorise'));
+    };
+    function expectReadOnly(): void {
+      expect(setup.repository.findByIdForParty.mock.calls).toEqual([[id], [id]]);
+      expect(setup.repository.lockForUpdate).not.toHaveBeenCalled();
+      expect(setup.release).not.toHaveBeenCalled();
+      setup.expectNoEffects();
+    }
+    return { row, body, replay, expectReadOnly, repository: setup.repository };
+  }
+
+  it.each([201, 204, null, 409])(
+    'rejects a recorded HTTP %s even with the right body',
+    async (status) => {
+      const { body, replay, expectReadOnly } = confirmation();
+      await expect(replay(body, status)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expectReadOnly();
+    },
+  );
+
+  it.each([200, 201])('keeps a foreign dispute private at HTTP %i', async (status) => {
+    const { body, replay, expectReadOnly } = confirmation();
+    const corrupt = {
+      ...body,
+      id: 'TX_B',
+      status: 'DISPUTED',
+      organizationId: foreign,
+      disputeReason: 'private reason',
+      audit: 'private history',
+    };
+    const result = replay(corrupt, status);
+    await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    await expect(result).rejects.not.toThrow(/private|ORG-FOREIGN|TX_B/);
+    expectReadOnly();
+  });
+
+  it.each([
+    { id: 'TX_B' },
+    { organizationId: foreign },
+    { counterpartyOrganizationId: foreign },
+    { status: 'DISPUTED' },
+    { disputeReason: 'private' },
+    { grossAmountMinor: '9007199254740992' },
+    { currency: 'USD' },
+    { sourceReference: 'ORD_B' },
+    { netAmountMinor: '1' },
+    { settlement: { journalId: 'other' } },
+    { settlementAuthorisation: null },
+    { settlementAuthorisation: { ...authority, authorisedAt: later.toISOString() } },
+    { settlementAuthorisation: { ...authority, service: 'contract-service' } },
+    { settlementAuthorisation: { ...authority, idempotencyKey: 'other-key' } },
+  ])('refuses inconsistent public field %#', async (patch) => {
+    const { body, replay, expectReadOnly } = confirmation();
+    await expect(replay({ ...body, ...patch })).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it.each([
+    { settlementAuthorisedAt: null },
+    { settlementAuthorisedBy: null },
+    { settlementAuthorisedService: 'contract-service' },
+    { settlementAuthorisationKey: 'other-key' },
+  ])('requires permanent evidence for this caller and key %#', async (patch) => {
+    const { row, body, replay, expectReadOnly } = confirmation();
+    Object.assign(row, patch);
+    await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it('refuses a foreign leg even if both top-level parties match', async () => {
+    const { body, replay, expectReadOnly } = confirmation();
+    body.legs[1]!.organizationId = foreign;
+    await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it('rechecks visibility before inspecting a corrupt record', async () => {
+    const { row, repository, replay, expectReadOnly } = confirmation();
+    repository.findByIdForParty.mockResolvedValueOnce(row).mockResolvedValueOnce(null);
+    await expect(replay(null, 201)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expectReadOnly();
+  });
+
+  it.each([null, 'invalid', []])('refuses a malformed HTTP 200 body %#', async (stored) => {
+    const { replay, expectReadOnly } = confirmation();
+    await expect(replay(stored)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it('refuses a human confirmation carrying a client key', async () => {
+    const { body, replay, expectReadOnly } = confirmation(true);
+    const settlementAuthorisation = { ...body.settlementAuthorisation, idempotencyKey: key };
+    await expect(replay({ ...body, settlementAuthorisation })).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expectReadOnly();
+  });
+
+  it.each([false, true])('verifies a prior resolution with altered reason=%s', async (altered) => {
+    const { row, replay, expectReadOnly } = confirmation();
+    Object.assign(row, {
+      disputeId: 'DSP_1',
+      resolvedDisputeId: 'DSP_1',
+      disputedAt: new Date('2026-10-08T00:00:00Z'),
+      disputedBy: 'USR_1',
+      disputeReason: 'original',
+      disputeResolvedAt: new Date('2026-10-09T00:00:00Z'),
+      disputeResolvedBy: 'USR_2',
+      disputeResolution: 'resolved',
+    });
+    const body = toTransactionDetailView(row);
+    const result = replay(altered ? { ...body, disputeReason: 'foreign' } : body);
+    if (altered) await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    else await expect(result).resolves.toStrictEqual(body);
+    expectReadOnly();
+  });
+
+  it('projects only the original public fields after a new dispute', async () => {
+    const { row, body, replay, expectReadOnly } = confirmation();
+    Object.assign(row, {
+      status: 'DISPUTED',
+      disputeId: 'DSP_2',
+      disputeReason: 'private',
+      disputedAt: later,
+    });
+    const stored = {
+      ...body,
+      internal: 'private',
+      settlementAuthorisation: { ...authority, internal: 'private' },
+      legs: body.legs.map((leg) => ({ ...leg, internal: 'private' })).reverse(),
+    };
+    await expect(replay(stored)).resolves.toStrictEqual({
+      ...body,
+      legs: [...body.legs].reverse(),
+    });
+    expectReadOnly();
+  });
+
+  it('preserves a human confirmation across token refresh and later settlement', async () => {
+    const { row, body, replay, expectReadOnly } = confirmation(true);
+    Object.assign(row, {
+      status: 'SETTLED',
+      settledAt: later,
+      netAmountMinor: gross - 1n,
+      commissionAmountMinor: 1n,
+      settlement: { id: 'STL_1', journalId: 'JRN_1', settledAt: later },
+    });
+    const { resolvedDisputeId, ...legacy } = body;
+    expect(resolvedDisputeId).toBeNull();
+    expect(body.settlementAuthorisation?.idempotencyKey).toBeNull();
+    await expect(replay(legacy)).resolves.toStrictEqual(body);
+    expectReadOnly();
   });
 });
 

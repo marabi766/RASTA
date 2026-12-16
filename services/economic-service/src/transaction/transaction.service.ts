@@ -818,6 +818,35 @@ export class TransactionService {
    * shows the transaction, so it goes only to whom the transaction would.
    */
   async assertMayReplay(transactionId: string, act: TransactionAct): Promise<void> {
+    await this.authorisedReplayTransaction(transactionId, act);
+  }
+
+  /** Permanent evidence of the original confirmation, even after settlement or dispute (D-053). */
+  async settlementReplayEvidence(transactionId: string, key: string): Promise<ReplayTransaction> {
+    const transaction = await this.authorisedReplayTransaction(
+      transactionId,
+      'AUTHORISE_SETTLEMENT',
+    );
+    const context = getContext();
+    const service = context.authType === 'SERVICE' ? context.callerService : null;
+    if (
+      transaction.id !== transactionId ||
+      !transaction.settlementAuthorisedAt ||
+      // The store binds issuer + subject. The displayed user id can change on token refresh.
+      !transaction.settlementAuthorisedBy ||
+      (context.authType === 'SERVICE' && !service) ||
+      transaction.settlementAuthorisedService !== service ||
+      transaction.settlementAuthorisationKey !== (service ? key : null)
+    ) {
+      throw RastaError.internal('Settlement authorisation evidence is inconsistent');
+    }
+    return transaction;
+  }
+
+  private async authorisedReplayTransaction(
+    transactionId: string,
+    act: TransactionAct,
+  ): Promise<ReplayTransaction> {
     const transaction = await this.repository.findByIdForParty(transactionId);
     if (!transaction) throw RastaError.notFound('Transaction', transactionId);
     if (act === 'READ') {
@@ -826,6 +855,7 @@ export class TransactionService {
     } else {
       await this.authorizeAct(transaction, act);
     }
+    return transaction;
   }
 
   /**
@@ -976,6 +1006,9 @@ export const STATEMENT_WITHDRAWAL_REFUSED =
 
 /** What a caller asks to do to a transaction — see `TransactionService.authorizeAct`. */
 export type TransactionAct = 'READ' | TransactionCommand;
+type ReplayTransaction = NonNullable<
+  Awaited<ReturnType<TransactionRepository['findByIdForParty']>>
+>;
 
 /** The facts `authorizeAct` reads off a transaction. */
 type ActedTransaction = RefundableTransaction & {

@@ -323,7 +323,7 @@ export class IdempotencyStore {
     idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
     return {
       kind: 'REPLAY',
-      status: existing.responseStatus ?? 200,
+      status: existing.responseStatus,
       body: existing.responseBody,
     };
   }
@@ -426,29 +426,32 @@ export class IdempotencyStore {
    * `refusal` must be declared in `terminalRefusals`, and past `at` the work neither starts
    * nor commits.
    */
-  async run<T>(
+  async run<T, Evidence = void>(
     endpoint: string,
     key: string,
     body: unknown,
     successStatus: number,
     work: (answer: IdempotentAnswer<T>) => Promise<unknown>,
     options: {
-      mayReplay: ReplayGuard<T>;
+      mayReplay: ReplayGuard<T, Evidence>;
       fingerprintVersion?: string;
       terminalRefusals?: TerminalRefusals;
-      stored?: (answer: T) => T;
+      /** Project against the same object the guard just authorised, using the recorded status. */
+      stored?: (answer: T, status: number | null, evidence: Evidence) => T;
       notAfter?: { at: Date; refusal: string };
     },
   ): Promise<T> {
     const fence = fenceOf(options.notAfter, options.terminalRefusals);
     const claim = await this.claim(endpoint, key, body, options.fingerprintVersion, fence);
     if (claim.kind === 'REPLAY') {
-      const refused = claim.status >= REFUSAL_STATUS_FLOOR;
+      const refused = claim.status !== null && claim.status >= REFUSAL_STATUS_FLOOR;
       // Before anything of the record leaves: what a fresh request would be
       // refused, the replay is refused too.
-      await options.mayReplay(refused ? undefined : (claim.body as T));
+      const evidence = await options.mayReplay(refused ? undefined : (claim.body as T));
       if (refused) throw replayedRefusal(claim.body, options.terminalRefusals);
-      return options.stored ? options.stored(claim.body as T) : (claim.body as T);
+      return options.stored
+        ? options.stored(claim.body as T, claim.status, evidence)
+        : (claim.body as T);
     }
     const { token } = claim;
 
@@ -670,7 +673,7 @@ export class IdempotentAnswer<T> {
 
 /** What {@link IdempotencyStore.claim} reserved, or the stored answer it found. */
 export type Claim =
-  { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number; body: unknown };
+  { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number | null; body: unknown };
 
 /**
  * The endpoint's own object checks, run again before a stored answer is
@@ -684,7 +687,7 @@ export type Claim =
  * recorded refusal. A route with no target in its path (creating a
  * transaction) has only the response to name its object.
  */
-export type ReplayGuard<T> = (stored: T | undefined) => Promise<void>;
+export type ReplayGuard<T, Evidence = void> = (stored: T | undefined) => Promise<Evidence>;
 
 /**
  * Who sent this request, as the record binds it: for a person the verified

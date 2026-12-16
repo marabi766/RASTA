@@ -674,7 +674,7 @@ describe('IdempotencyStore.run — when the claim is released', () => {
 describe('IdempotencyStore.run — a replay passes the endpoint’s object checks first', () => {
   const uniqueViolation = Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
 
-  function storedStore(row: { responseStatus: number; responseBody: unknown }) {
+  function storedStore(row: { responseStatus: number | null; responseBody: unknown }) {
     const idempotencyKey = {
       create: jest.fn().mockRejectedValue(uniqueViolation),
       findUnique: jest.fn().mockResolvedValue({
@@ -752,7 +752,21 @@ describe('IdempotencyStore.run — a replay passes the endpoint’s object check
     ).resolves.toEqual({ id: 'TXN_STORED', added: null });
     // The guard saw the answer as stored.
     expect(mayReplay).toHaveBeenCalledWith({ id: 'TXN_STORED' });
-    expect(stored).toHaveBeenCalledWith({ id: 'TXN_STORED' });
+    expect(stored).toHaveBeenCalledWith({ id: 'TXN_STORED' }, 200, undefined);
+  });
+
+  it('passes the actual missing status and authorised object to the replay projection', async () => {
+    const body = { id: 'TXN_STORED' };
+    const { store } = storedStore({ responseStatus: null, responseBody: body });
+    const evidence = { organizationId: 'ORG-UNIT' };
+    const stored = jest.fn().mockReturnValue(body);
+    await asTenant(() =>
+      store.run('POST /x', 'K', {}, 200, work, {
+        mayReplay: async () => evidence,
+        stored,
+      }),
+    );
+    expect(stored).toHaveBeenCalledWith(body, null, evidence);
   });
 
   it('never passes a recorded refusal through `stored`', async () => {

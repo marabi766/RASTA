@@ -5,6 +5,7 @@ import {
   Header,
   Headers,
   HttpCode,
+  HttpStatus,
   Param,
   Post,
   Query,
@@ -26,6 +27,7 @@ import { canonicalBodyPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
 import { assertNotAuditor } from '../access/access';
 import {
+  storedSettlementAuthorisationView,
   storedTransactionDetailView,
   toTransactionDetailView,
   toTransactionView,
@@ -44,6 +46,7 @@ import {
   type ListTransactionsQuery,
   type RefundTransactionDto,
   type ResolveDisputeDto,
+  type TransactionDetailView,
 } from './dto';
 
 /**
@@ -243,7 +246,7 @@ export class TransactionController {
   }
 
   @Post(':id/authorise-settlement')
-  @HttpCode(200)
+  @HttpCode(HttpStatus.OK)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @AllowService('marketplace-service', 'contract-service')
   @ApiOperation({
@@ -256,18 +259,26 @@ export class TransactionController {
   async authorise(
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
-  ) {
+  ): Promise<TransactionDetailView> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
-    const guards = await this.preauthorize(id, 'AUTHORISE_SETTLEMENT');
+    await this.transactions.assertMayReplay(id, 'AUTHORISE_SETTLEMENT');
 
     return this.idempotency.run(
       'POST /v1/transactions/:id/authorise-settlement',
       key,
       targeted(id),
-      200,
+      HttpStatus.OK,
       (answer) => this.transactions.authoriseSettlement(id, answer.map(detailView), key),
-      guards,
+      {
+        mayReplay: () => this.transactions.settlementReplayEvidence(id, key),
+        stored: (body, status, transaction) => {
+          if (status !== HttpStatus.OK) {
+            throw RastaError.internal('Unexpected settlement authorisation response status');
+          }
+          return storedSettlementAuthorisationView(body, transaction);
+        },
+      },
     );
   }
 
