@@ -15,6 +15,7 @@ const transitions = {
   SUSPENDED: [],
 } as const;
 type Status = keyof typeof transitions;
+export const policyStatuses = Object.keys(transitions) as Status[];
 
 export interface PolicyView {
   readonly id: string;

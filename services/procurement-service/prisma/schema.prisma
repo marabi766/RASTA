@@ -390,3 +390,51 @@ model OutboxStreamSequence {
   @@id([topic, partitionKey])
   @@map("outbox_stream_sequence")
 }
+
+/// Only lifecycle fields change. Steps are one ordered, validated JSON array of
+/// authority pairs, labels and exact rial strings, written once with the draft.
+model PurchaseOrderPolicy {
+  organizationId       String    @map("organization_id")
+  workflowKey          String    @map("workflow_key")
+  id                   String
+  policyVersion        Int       @map("policy_version")
+  authorOrganizationId String    @map("author_organization_id")
+  authorRole           String    @map("author_role")
+  author               Json
+  steps                Json
+  createdAt            DateTime  @map("created_at") @db.Timestamptz(3)
+  status               String
+  version              Int
+  hierarchyVersion     BigInt    @map("hierarchy_version")
+  submittedBy          Json?     @map("submitted_by")
+  submittedAt          DateTime? @map("submitted_at") @db.Timestamptz(3)
+  decidedBy            Json?     @map("decided_by")
+  decidedAt            DateTime? @map("decided_at") @db.Timestamptz(3)
+  rejectionReason      String?   @map("rejection_reason")
+  // TRUE for ACTIVE only. PostgreSQL permits multiple NULLs for historical rows.
+  active               Boolean?
+
+  @@id([organizationId, workflowKey, id])
+  @@unique([organizationId, workflowKey, policyVersion], map: "ux_po_policy_sequence")
+  @@unique([organizationId, workflowKey, active], map: "ux_po_policy_active")
+  @@index([organizationId, workflowKey, hierarchyVersion], map: "ix_po_policy_hierarchy")
+  @@map("approval_policy")
+}
+
+/// Append-only command evidence. A replacement records both changes.
+model PurchaseOrderPolicyAudit {
+  organizationId      String   @map("organization_id")
+  workflowKey         String   @map("workflow_key")
+  policyId            String   @map("policy_id")
+  version             Int
+  status              String
+  hierarchyVersion    BigInt   @map("hierarchy_version")
+  action              String
+  actorId             String   @map("actor_id")
+  actorOrganizationId String   @map("actor_organization_id")
+  correlationId       String   @map("correlation_id")
+  occurredAt          DateTime @map("occurred_at") @db.Timestamptz(3)
+
+  @@id([organizationId, workflowKey, policyId, version])
+  @@map("approval_policy_audit")
+}

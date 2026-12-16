@@ -4,7 +4,7 @@
 and [PR 11–12](../../../../docs/adr/ADR-070-implementation-plan.md) separate policy activation
 from approval of a particular purchase. The eight policy routes remain in the
 [planned API](../../../../docs/api/procurement-service.planned.openapi.json).
-No HTTP handler, worker or order issuer commits the decisions in this directory.
+The internal command boundary has no HTTP handler, scheduled worker or order issuer.
 
 ## Decisions available to procurement
 
@@ -27,16 +27,39 @@ No HTTP handler, worker or order issuer commits the decisions in this directory.
   round. Keep the policy sequence separate from the optimistic row version. Amount bounds
   are positive rial strings. Repeated authority pairs remain separate steps.
 
+## Internal writes and events
+
+`PolicyCommands.execute` accepts a validated idempotency request and a draft, submission,
+approval, rejection or retirement. The claim is scoped to the acting organization and
+binds the actor and command. Replay checks current access and the original audit record.
+Only the policy ID and resulting row version are returned. The separate `reconcile`
+entry point requires a local system context for the buyer.
+
+Remote checks precede the transaction. After locking the claim, the repository locks
+the buyer and workflow with a PostgreSQL transaction advisory lock, including when
+there is no active row. Under READ COMMITTED it compares the candidate and, for an
+approval, the previous active row or its absence. New confirmations cannot regress
+below the buyer's highest recorded hierarchy version, even after retirement. A newer
+confirmation increments the row version. An identical confirmation writes nothing.
+The draft stores ordered steps once as JSON with string rial bounds. Lifecycle updates
+never rewrite these steps. The nullable active marker has a unique buyer/workflow index.
+
+Every changed row appends audit evidence and enqueues `PURCHASE_ORDER_POLICY_CHANGED`
+on `rasta.procurement.v1`, keyed by buyer. Its payload contains only `organizationId`,
+`policyId`, `policyVersion`, `version`, `hierarchyVersion` and `status`. Replacement
+records retirement before activation. Both changes and the command receipt commit
+together. These events grant no authority to issue or pay.
+
 ## Blockers to enabling PR 11
 
 1. Organization-service must authorize procurement for `GET /v1/organizations/{id}`.
    Its provider tests must cover signed self and descendant lookups, foreign scope,
    and denial. Require the exact ID and hierarchy version on success.
-2. Procurement needs durable policy and step storage, immutable evidence and a single
-   active policy per buyer and workflow. Perform remote checks before the transaction.
-   Lock that slot, compare the preflight records including the previous active row,
-   fence changes by tenant, workflow, ID, state and version, and retire and activate
-   atomically. Persist audit, idempotency outcome and outbox with the command.
+2. The Prisma models still need a separately authorized reversible migration. Enforce
+   immutable steps and author evidence, monotonic versions, active marker consistency,
+   append-only audit and its tenant/workflow/policy foreign key in PostgreSQL. Verify
+   migration round trips, concurrent approvals, tenant isolation and rollback on a real
+   test database. The command unit tests use an in-memory transaction double.
 3. Connect an idempotent organization move consumer and a reconciliation sweep (D-041).
    Use the event only to schedule checks. Re-read the hierarchy and guard against
    concurrent changes before recording suspension. Retry unavailable lookups.

@@ -2,6 +2,8 @@ import { amountMinorSchema, organizationIdSchema } from '@rasta/contracts';
 import { PLATFORM_ROLES, RastaError } from '@rasta/nest-common';
 import { z } from 'zod';
 
+export const policyId = z.string().regex(/^POP_[0-9A-HJKMNP-TV-Z]{26}$/);
+
 const MAX_STEPS = 20;
 const MAX_VERSION = 2_147_483_647;
 const amount = amountMinorSchema.regex(/^[1-9][0-9]*$/);

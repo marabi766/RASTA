@@ -67,36 +67,43 @@ export class PurchaseOrderPolicies {
     allocation: { id: string; policyVersion: number },
     now: Date,
   ): Promise<PolicyRecord> {
+    return (await this.prepareDraft(input))(allocation, now);
+  }
+
+  async prepareDraft(
+    input: unknown,
+  ): Promise<(allocation: { id: string; policyVersion: number }, now: Date) => PolicyRecord> {
     const author = this.person();
     const { role: authorRole, organizationId: authorOrganizationId } = this.writer();
     const { organizationId, steps } = validate(policyDraft, input);
-    const { id, policyVersion } = allocation;
-    const createdAt = now.toISOString();
     const hierarchyVersion = await this.confirm(authorRole, authorOrganizationId, organizationId);
-    const view: PolicyView = Object.freeze({
-      id,
-      organizationId,
-      authorOrganizationId,
-      workflowKey: WORKFLOW,
-      status: 'DRAFT',
-      version: 1,
-      createdAt,
-      submittedAt: null,
-      decidedAt: null,
-      rejectionReason: null,
-      steps: Object.freeze(
-        steps.map((step, index) => Object.freeze({ ...step, stepOrder: index + 1 })),
-      ),
-    });
-    return Object.freeze({
-      view,
-      policyVersion,
-      authorRole,
-      author,
-      submittedBy: null,
-      decidedBy: null,
-      hierarchyVersion,
-    });
+    return ({ id, policyVersion }, now) => {
+      const createdAt = now.toISOString();
+      const view: PolicyView = Object.freeze({
+        id,
+        organizationId,
+        authorOrganizationId,
+        workflowKey: WORKFLOW,
+        status: 'DRAFT',
+        version: 1,
+        createdAt,
+        submittedAt: null,
+        decidedAt: null,
+        rejectionReason: null,
+        steps: Object.freeze(
+          steps.map((step, index) => Object.freeze({ ...step, stepOrder: index + 1 })),
+        ),
+      });
+      return Object.freeze({
+        view,
+        policyVersion,
+        authorRole,
+        author,
+        submittedBy: null,
+        decidedBy: null,
+        hierarchyVersion,
+      });
+    };
   }
 
   /** Apply these predicates in the query, before pagination or counting. */
@@ -158,12 +165,15 @@ export class PurchaseOrderPolicies {
   }
 
   async submit(policy: PolicyRecord, input: unknown, now: Date): Promise<PolicyRecord> {
+    return (await this.prepareSubmit(policy, input))(now);
+  }
+
+  async prepareSubmit(policy: PolicyRecord, input: unknown): Promise<(now: Date) => PolicyRecord> {
     const view = this.read(policy);
     const writer = this.writer();
     if (writer.organizationId !== view.authorOrganizationId) throw RastaError.forbidden();
     const submittedBy = this.person();
     const { expectedVersion } = validate(policyCommand, input);
-    const submittedAt = now.toISOString();
     assertTransition(policy, 'PENDING_PLATFORM_APPROVAL', expectedVersion);
     // A platform submitter cannot expand a union author's reach, or vice versa.
     const role = writer.role === UNION ? UNION : policy.authorRole;
@@ -173,13 +183,14 @@ export class PurchaseOrderPolicies {
       view.organizationId,
       policy.hierarchyVersion,
     );
-    return transition(
-      policy,
-      'PENDING_PLATFORM_APPROVAL',
-      expectedVersion,
-      { submittedAt },
-      { submittedBy, hierarchyVersion },
-    );
+    return (now) =>
+      transition(
+        policy,
+        'PENDING_PLATFORM_APPROVAL',
+        expectedVersion,
+        { submittedAt: now.toISOString() },
+        { submittedBy, hierarchyVersion },
+      );
   }
 
   /** Recheck the current active row (or absence) in the same locked tenant/workflow slot. */
@@ -189,9 +200,16 @@ export class PurchaseOrderPolicies {
     current: PolicyRecord | null,
     now: Date,
   ): Promise<Readonly<{ activated: PolicyRecord; retired: PolicyRecord | null }>> {
+    return (await this.prepareApproval(policy, input, current))(now);
+  }
+
+  async prepareApproval(
+    policy: PolicyRecord,
+    input: unknown,
+    current: PolicyRecord | null,
+  ): Promise<(now: Date) => Readonly<{ activated: PolicyRecord; retired: PolicyRecord | null }>> {
     const decidedBy = this.platform();
     const { expectedVersion } = validate(policyCommand, input);
-    const decidedAt = now.toISOString();
     assertTransition(policy, 'ACTIVE', expectedVersion);
     fourEyes(policy, decidedBy);
     const { organizationId, authorOrganizationId } = policy.view;
@@ -207,14 +225,18 @@ export class PurchaseOrderPolicies {
       organizationId,
       policy.hierarchyVersion,
     );
-    const activated = transition(
-      policy,
-      'ACTIVE',
-      expectedVersion,
-      { decidedAt },
-      { decidedBy, hierarchyVersion },
-    );
-    return Object.freeze({ activated, retired });
+    if (current && hierarchyVersion < current.hierarchyVersion)
+      throw RastaError.upstreamUnavailable('organization-service');
+    return (now) => {
+      const activated = transition(
+        policy,
+        'ACTIVE',
+        expectedVersion,
+        { decidedAt: now.toISOString() },
+        { decidedBy, hierarchyVersion },
+      );
+      return Object.freeze({ activated, retired });
+    };
   }
 
   reject(policy: PolicyRecord, input: unknown, now: Date): PolicyRecord {
@@ -292,6 +314,16 @@ export class PurchaseOrderPolicies {
       hierarchyVersion,
       steps: Object.freeze(policy.view.steps.map((step) => Object.freeze({ ...step }))),
     });
+  }
+
+  /** Also checked before replay. The claim belongs to the selected acting organization. */
+  commandActor(platformOnly: boolean): {
+    actor: ActorIdentity;
+    organizationId: string;
+    role: PolicyRecord['authorRole'];
+  } {
+    const actor = platformOnly ? this.platform() : this.person();
+    return { actor, ...this.writer() };
   }
 
   private person(): ActorIdentity {

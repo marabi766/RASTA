@@ -161,6 +161,14 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
     cancelledBy: 'USR_1',
     cancelledAt: AT,
   },
+  PURCHASE_ORDER_POLICY_CHANGED: {
+    organizationId: 'ORG-BUYER',
+    policyId: 'POP_01JABCDEFGHJKMNPQRSTVWXYZ1',
+    policyVersion: 1,
+    version: 3,
+    hierarchyVersion: 7,
+    status: 'ACTIVE',
+  },
   AGGREGATION_SETTING_CHANGED: {
     organizationId: 'ORG_BUYER',
     settingVersion: 2,
@@ -223,13 +231,15 @@ const PUBLISHED: Record<ProcurementEventName, Record<string, unknown>> = {
 
 /** What each event is keyed by: the aggregation, a setting's organization, an RFQ's id. */
 const KEY_OF = (name: ProcurementEventName): string =>
-  name === 'AGGREGATION_SETTING_CHANGED' || name === 'RFQ_BUYER_LIST_DENIED'
-    ? 'ORG_BUYER'
-    : (name.startsWith('RFQ_') && name !== 'RFQ_ISSUE_DENIED') ||
-        name.startsWith('QUOTATION_') ||
-        name === 'QUOTATIONS_OPENED'
-      ? RFQ
-      : 'AGG_1';
+  name === 'PURCHASE_ORDER_POLICY_CHANGED'
+    ? 'ORG-BUYER'
+    : name === 'AGGREGATION_SETTING_CHANGED' || name === 'RFQ_BUYER_LIST_DENIED'
+      ? 'ORG_BUYER'
+      : (name.startsWith('RFQ_') && name !== 'RFQ_ISSUE_DENIED') ||
+          name.startsWith('QUOTATION_') ||
+          name === 'QUOTATIONS_OPENED'
+        ? RFQ
+        : 'AGG_1';
 
 describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => {
   it('have a schema and an aggregate for each demand, aggregation, RFQ and quotation event', () => {
@@ -242,6 +252,7 @@ describe('the procurement events (ADR-070 § 9, PRs 1 to 3, 6, 8 and 9)', () => 
       'AGGREGATION_LAPSED',
       'AGGREGATION_CANCELLED',
       'AGGREGATION_SETTING_CHANGED',
+      'PURCHASE_ORDER_POLICY_CHANGED',
       'RFQ_ISSUED',
       'RFQ_CLOSED',
       'RFQ_CANCELLED',

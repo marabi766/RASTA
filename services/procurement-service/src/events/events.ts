@@ -3,6 +3,7 @@ import { z } from 'zod';
 import {
   ERROR_CODES,
   isoDateTime,
+  organizationIdSchema,
   PROCUREMENT_QUOTATION_EVENT_SCHEMAS,
   PROCUREMENT_QUOTATION_EVENTS,
   PROCUREMENT_RFQ_EVENT_SCHEMAS,
@@ -10,6 +11,8 @@ import {
   describeLegacyRefusal,
   legacyParse,
 } from '@rasta/contracts';
+import { policyId } from '../policy/dto';
+import { policyStatuses } from '../policy/policy.state-machine';
 
 /**
  * Events published by procurement-service, on `rasta.procurement.v1` (ADR-070 § 9).
@@ -50,6 +53,7 @@ export const PROCUREMENT_EVENTS = {
   AGGREGATION_LAPSED: 'AGGREGATION_LAPSED',
   AGGREGATION_CANCELLED: 'AGGREGATION_CANCELLED',
   AGGREGATION_SETTING_CHANGED: 'AGGREGATION_SETTING_CHANGED',
+  PURCHASE_ORDER_POLICY_CHANGED: 'PURCHASE_ORDER_POLICY_CHANGED',
   ...PROCUREMENT_RFQ_EVENTS,
   ...PROCUREMENT_QUOTATION_EVENTS,
   RFQ_ISSUE_DENIED: 'RFQ_ISSUE_DENIED',
@@ -234,6 +238,14 @@ export const PROCUREMENT_EVENT_SCHEMAS = {
   AGGREGATION_LAPSED: aggregationLapsedPayload,
   AGGREGATION_CANCELLED: aggregationCancelledPayload,
   AGGREGATION_SETTING_CHANGED: aggregationSettingChangedPayload,
+  PURCHASE_ORDER_POLICY_CHANGED: z.strictObject({
+    organizationId: organizationIdSchema,
+    policyId,
+    policyVersion: z.int().positive(),
+    version: z.int().positive(),
+    hierarchyVersion: z.int().positive(),
+    status: z.enum(policyStatuses),
+  }),
   ...PROCUREMENT_RFQ_EVENT_SCHEMAS,
   ...PROCUREMENT_QUOTATION_EVENT_SCHEMAS,
   RFQ_ISSUE_DENIED: z.strictObject({

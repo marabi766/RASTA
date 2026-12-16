@@ -45,6 +45,8 @@ import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { EventPublisher } from './events/publisher';
 import { ProcurementAccess } from './access/access';
 import { PolicyHierarchy } from './policy/policy-hierarchy.client';
+import { PolicyRepository } from './policy/policy.repository';
+import { PolicyCommands } from './policy/policy.commands';
 import { PurchaseOrderPolicies } from './policy/policy.service';
 import { DemandRepository } from './demand/demand.repository';
 import { DemandService } from './demand/demand.service';
@@ -174,6 +176,8 @@ import {
     ProcurementAccess,
     PolicyHierarchy,
     PurchaseOrderPolicies,
+    PolicyRepository,
+    PolicyCommands,
     DemandRepository,
     AggregationSettingRepository,
     AggregationSettingService,
