@@ -10,7 +10,6 @@ import {
   AllExceptionsFilter,
   AuthGuard,
   AUTH_OPTIONS,
-  EventConsumer,
   EXCEPTION_FILTER_LOGGER,
   InternalTokenService,
   OutboxPurgeScheduler,
@@ -72,54 +71,10 @@ import { PaymentReconciliationSweeper } from './payment/payment-reconciliation.s
 import { SettlementService } from './settlement/settlement.service';
 import { SettlementController } from './settlement/settlement.controller';
 import { IdempotencyStore } from './shared/idempotency';
-import { SettlementAuthorityConsumer } from './consumers/settlement-authority.consumer';
-import { StatementSettlementConsumer } from './consumers/statement-settlement.consumer';
-import { RewardTriggerConsumer } from './consumers/reward-trigger.consumer';
 import { HealthController, MetricsController } from './health/health.controller';
-import { ENV, LOGGER, PAYMENT_PROVIDER, SOURCE_FACTS } from './tokens';
-import { SourceFactsClient, type SourceFacts } from './provenance/source-facts.client';
+import { ENV, LOGGER, PAYMENT_PROVIDER } from './tokens';
 import { OrganizationHierarchy } from './organization/organization-hierarchy';
-import { ECONOMIC_DLQ_TOPIC, loadEconomicEnv, SERVICE_NAME, type EconomicEnv } from './config/env';
-
-/**
- * Topics this service reads, and why they are two subscriptions rather than
- * one.
- *
- * The two consumers do different jobs that fail differently, and docs/07 §
- * 7.10 asks for one consumer group per (service, purpose):
- *
- *   settlement-authority  `rasta.maintenance.v1` — MAINTENANCE_APPROVED, the
- *                         product document's mandatory control before
- *                         settlement. Losing one means a workshop is never
- *                         paid.
- *   statement-settlement  `rasta.contract.v1` — STATEMENT_APPROVED, an approved
- *                         contract statement's obligation (ADR-068 § 6). Its
- *                         own group: the contract topic carries every contract
- *                         and statement event, and its lag must not delay a
- *                         repair's approval, nor the reverse.
- *   reward-trigger        `rasta.fleet.v1` and `rasta.maintenance.v1` — the
- *                         behaviours that earn points. Losing one means a
- *                         missed reward.
- *
- * Sharing a group would put the financial control behind the same lag, the
- * same dead-letter topic and the same offset as the reward stream, so a
- * misconfigured reward rule could delay an approval that authorises money.
- *
- * Both read from the beginning. A financial service that only knows about
- * approvals issued after it was first deployed would silently owe a workshop
- * nothing for every repair approved before that.
- */
-const MAINTENANCE_TOPICS = ['rasta.maintenance.v1'];
-const CONTRACT_TOPICS = ['rasta.contract.v1'];
-const REWARD_TRIGGER_TOPICS = ['rasta.fleet.v1', 'rasta.maintenance.v1'];
-
-// A note on the providers that start themselves — the two consumers,
-// `LedgerBalanceAudit` and `PaymentReconciliationSweeper`. Nest instantiates
-// every provider a module declares, so their `onModuleInit` runs and they
-// subscribe and start their timer without anyone holding a reference.
-// Injecting them into `AppModule` purely to keep them alive would be a lie
-// about the dependency. `OutboxShutdown` injects the sweeper and the two
-// consumers because it stops them.
+import { loadEconomicEnv, SERVICE_NAME, type EconomicEnv } from './config/env';
 
 /**
  * The service's logger, as `LOGGER` provides it. A function so the suite that
@@ -229,32 +184,8 @@ export function economicLogger(
     },
 
     /**
-     * The owners of the facts the two consumers make money from (ADR-061 § 4).
-     * Its own `InternalTokenService`, from the same secret the guard verifies
-     * with: minting and verifying are separate roles, and neither needs the
-     * other's instance.
-     */
-    {
-      provide: SOURCE_FACTS,
-      inject: [ENV],
-      useFactory: (env: EconomicEnv): SourceFacts =>
-        new SourceFactsClient({
-          maintenanceBaseUrl: env.MAINTENANCE_SERVICE_URL,
-          fleetBaseUrl: env.FLEET_SERVICE_URL,
-          contractBaseUrl: env.CONTRACT_SERVICE_URL,
-          timeoutMs: env.ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS,
-          tokens: new InternalTokenService(
-            env.INTERNAL_TOKEN_SECRET,
-            env.INTERNAL_TOKEN_ISSUER,
-            env.INTERNAL_TOKEN_TTL_SECONDS,
-          ),
-        }),
-    },
-
-    /**
      * The owner of the organization hierarchy (A-13), asked whether a union
      * administrator acts for an organization within its union (docs/24 Q-136).
-     * Its own `InternalTokenService`, as `SOURCE_FACTS` above.
      */
     {
       provide: OrganizationHierarchy,
@@ -271,106 +202,10 @@ export function economicLogger(
         }),
     },
 
-    {
-      provide: SettlementAuthorityConsumer,
-      inject: [ENV, LOGGER, PrismaService, TransactionService, SOURCE_FACTS],
-      useFactory: (
-        env: EconomicEnv,
-        logger: Logger,
-        prisma: PrismaService,
-        transactions: TransactionService,
-        sources: SourceFacts,
-      ) =>
-        new SettlementAuthorityConsumer(
-          (handler) =>
-            new EventConsumer(
-              {
-                ...kafkaConnection(env, `${env.KAFKA_CLIENT_ID}-settlement-authority`),
-                groupId: 'economic-service.settlement-authority',
-                topics: MAINTENANCE_TOPICS,
-                deadLetterTopic: ECONOMIC_DLQ_TOPIC,
-                fromBeginning: true,
-              },
-              handler,
-              {
-                log: (m) => logger.info(m),
-                warn: (m) => logger.warn(m),
-                error: (m, trace) => logger.error({ err: trace }, m),
-              },
-            ),
-          prisma,
-          transactions,
-          sources,
-        ),
-    },
-
-    {
-      provide: StatementSettlementConsumer,
-      inject: [ENV, LOGGER, PrismaService, TransactionService, SOURCE_FACTS],
-      useFactory: (
-        env: EconomicEnv,
-        logger: Logger,
-        prisma: PrismaService,
-        transactions: TransactionService,
-        sources: SourceFacts,
-      ) =>
-        new StatementSettlementConsumer(
-          (handler) =>
-            new EventConsumer(
-              {
-                ...kafkaConnection(env, `${env.KAFKA_CLIENT_ID}-statement-settlement`),
-                groupId: 'economic-service.statement-settlement',
-                topics: CONTRACT_TOPICS,
-                deadLetterTopic: ECONOMIC_DLQ_TOPIC,
-                fromBeginning: true,
-              },
-              handler,
-              {
-                log: (m) => logger.info(m),
-                warn: (m) => logger.warn(m),
-                error: (m, trace) => logger.error({ err: trace }, m),
-              },
-            ),
-          prisma,
-          transactions,
-          sources,
-          env.ECONOMIC_STATEMENT_BUSINESS_LINE ?? null,
-        ),
-    },
-
-    {
-      provide: RewardTriggerConsumer,
-      inject: [ENV, LOGGER, PrismaService, RewardService, SOURCE_FACTS],
-      useFactory: (
-        env: EconomicEnv,
-        logger: Logger,
-        prisma: PrismaService,
-        rewards: RewardService,
-        sources: SourceFacts,
-      ) =>
-        new RewardTriggerConsumer(
-          (handler) =>
-            new EventConsumer(
-              {
-                ...kafkaConnection(env, `${env.KAFKA_CLIENT_ID}-reward-trigger`),
-                groupId: 'economic-service.reward-trigger',
-                topics: REWARD_TRIGGER_TOPICS,
-                deadLetterTopic: ECONOMIC_DLQ_TOPIC,
-                fromBeginning: true,
-              },
-              handler,
-              {
-                log: (m) => logger.info(m),
-                warn: (m) => logger.warn(m),
-                error: (m, trace) => logger.error({ err: trace }, m),
-              },
-            ),
-          prisma,
-          rewards,
-          sources,
-        ),
-    },
-
+    // Provincial deployments have no maintenance, contract or fleet source.
+    // Nest starts every registered consumer, so omit the settlement and reward
+    // subscriptions and their source client even when legacy URLs are present.
+    // The economic outbox still publishes order and simulated payment events.
     {
       provide: OutboxRelay,
       inject: [PrismaOutboxStore, KafkaEventPublisher, ENV, LOGGER],
@@ -415,22 +250,13 @@ export function economicLogger(
     },
     EconomicGaugeSampler,
     {
-      // D-052: relay, purge, reconciliation, consumers, balance audit and gauge
-      // sampler stop together in the destroy phase, by one
-      // deadline inside SHUTDOWN_TIMEOUT_MS. The reconciler too (as #247 r3):
-      // stopped later, it kept writing outbox rows while the relay drained. The
-      // consumers too (Codex r1 on #277): stopped later, in their own
-      // onApplicationShutdown and with no bound, their wait came on top of the
-      // relay's; those hooks now only join this stop. The balance audit too
-      // (#279, phase 3): it reads the ledger page by page in transactions.
+      // D-052: stop all workers by one deadline before closing the publisher
+      // and database. Reconciliation can still write rows during the drain.
       provide: OutboxShutdown,
       inject: [
         OutboxRelay,
         OutboxPurgeScheduler,
         PaymentReconciliationSweeper,
-        SettlementAuthorityConsumer,
-        StatementSettlementConsumer,
-        RewardTriggerConsumer,
         LedgerBalanceAudit,
         EconomicGaugeSampler,
         KafkaEventPublisher,
@@ -441,9 +267,6 @@ export function economicLogger(
         relay: OutboxRelay,
         purge: OutboxPurgeScheduler,
         reconciler: PaymentReconciliationSweeper,
-        settlements: SettlementAuthorityConsumer,
-        statements: StatementSettlementConsumer,
-        rewards: RewardTriggerConsumer,
         audit: LedgerBalanceAudit,
         sampler: EconomicGaugeSampler,
         publisher: KafkaEventPublisher,
@@ -453,7 +276,7 @@ export function economicLogger(
         new OutboxShutdown({
           relay,
           purge,
-          workers: [reconciler, settlements, statements, rewards, audit, sampler],
+          workers: [reconciler, audit, sampler],
           // Closed last, once the drain has returned, by the same deadline (D-052 phase 4b).
           publishers: [publisher],
           databases: [prisma],

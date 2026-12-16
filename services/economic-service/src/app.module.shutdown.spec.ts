@@ -17,18 +17,8 @@ import { PaymentReconciliationSweeper } from './payment/payment-reconciliation.s
 import { ENV } from './tokens';
 import { LedgerBalanceAudit } from './wallet/balance-audit';
 
-/**
- * Codex r1 on #277 (Medium): both Kafka consumers stopped in their own
- * `onApplicationShutdown` with no bound, after the relay, the purge and the
- * payment sweep had drained, so their waits came on top of the relay's. They
- * are now `OutboxShutdown` workers, stopped beside the rest by the one
- * deadline, and their own hook only joins that stop — as is the balance audit
- * (#279, D-052 phase 3). This reads the wiring without a database or a broker:
- * AppModule's own factory, called with stand-ins for what it injects. The
- * consumer's own behaviour under a deadline is nest-common's
- * `event-consumer.stop.spec.ts`; the whole close is
- * `test/outbox-shutdown.int-spec.ts`.
- */
+// Check production shutdown wiring separately from the standalone consumer
+// lifecycle tests below. The provincial service has no inbound Kafka workers.
 interface FactoryProvider {
   provide: unknown;
   inject?: unknown[];
@@ -90,9 +80,6 @@ describe('AppModule shutdown wiring (D-052)', () => {
       OutboxRelay,
       OutboxPurgeScheduler,
       PaymentReconciliationSweeper,
-      SettlementAuthorityConsumer,
-      StatementSettlementConsumer,
-      RewardTriggerConsumer,
       LedgerBalanceAudit,
       EconomicGaugeSampler,
       // Closed last, after the drain, by the same deadline (D-052 phase 4b):
@@ -119,22 +106,13 @@ describe('AppModule shutdown wiring (D-052)', () => {
   });
 });
 
-describe('AppModule shutdown wiring (Codex r1 on #277)', () => {
-  it('stops every consumer with the relay, the purge and the payment sweep, by one deadline', async () => {
+describe('Worker deadlines (D-052)', () => {
+  it('gives provincial workers the shutdown budget with the exit reserve', async () => {
     const before = Date.now();
     const { inject, stops } = await stopThroughFactory();
 
-    expect(inject).toEqual(
-      expect.arrayContaining([
-        SettlementAuthorityConsumer,
-        StatementSettlementConsumer,
-        RewardTriggerConsumer,
-      ]),
-    );
     expect(stops.size).toBe(inject.length - 1);
-    expect(stops.get(SettlementAuthorityConsumer)).toHaveLength(1);
-    expect(stops.get(StatementSettlementConsumer)).toHaveLength(1);
-    expect(stops.get(RewardTriggerConsumer)).toHaveLength(1);
+    expect(stops.get(PaymentReconciliationSweeper)).toHaveLength(1);
     const deadlines = new Set([...stops.values()].map((calls) => calls[0]?.deadlineAt));
     expect(deadlines.size).toBe(1);
     const [deadlineAt] = [...deadlines];

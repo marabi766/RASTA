@@ -236,18 +236,6 @@ export const economicEnvSchema = baseEnvSchema
     ),
 
     /**
-     * The services that own the facts this service makes money from (ADR-061 § 4).
-     *
-     * Required, with no default. Without them, the settlement consumer cannot
-     * confirm an approval, so it could never record an obligation. That is
-     * better found at boot than as a DLQ full of good events.
-     */
-    MAINTENANCE_SERVICE_URL: serviceUrlSchema,
-    FLEET_SERVICE_URL: serviceUrlSchema,
-    /** The owner of an approved contract statement (ADR-068 § 6 (2)); required for the same reason. */
-    CONTRACT_SERVICE_URL: serviceUrlSchema,
-
-    /**
      * The business line a contract statement's obligation is recorded under
      * (ADR-045 § 1), or none.
      *
@@ -264,9 +252,6 @@ export const economicEnvSchema = baseEnvSchema
       (value) => (value === '' ? undefined : value),
       businessLineSchema.optional(),
     ),
-
-    /** One source read, body included. A timeout is retried, never acted on. */
-    ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).prefault(3000),
 
     /**
      * Where a union administrator's subtree is confirmed (docs/24 Q-136):
