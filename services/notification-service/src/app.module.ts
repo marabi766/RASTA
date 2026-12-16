@@ -154,7 +154,15 @@ const ACTIVE_RULES = Symbol('ACTIVE_RULES');
         new NotificationRepository(prisma, rules),
     },
     EventPublisher,
-    InAppRepository,
+    {
+      provide: InAppRepository,
+      inject: [PrismaService, EventPublisher, ACTIVE_RULES],
+      useFactory: (
+        prisma: PrismaService,
+        events: EventPublisher,
+        rules: ActiveRules,
+      ): InAppRepository => new InAppRepository(prisma, events, rules),
+    },
     NotificationApiService,
     PreferencesRepository,
     PreferencesService,

@@ -1,6 +1,10 @@
 import request from 'supertest';
+import { parseProvinceProfile } from '@rasta/config';
 import { runUnscoped } from '@rasta/nest-common';
-import { cleanup, newOrganizationId, newUserId } from './helpers';
+import { InAppRepository } from '../src/api/in-app.repository';
+import { EventPublisher } from '../src/events/publisher';
+import { rulesForProfile } from '../src/rules/rules';
+import { asUser, cleanup, newOrganizationId, newUserId } from './helpers';
 import { seedNotification, startApi, userToken, type ApiHarness } from './api-helpers';
 
 /**
@@ -74,6 +78,51 @@ describe('in-app transitions reach the audit trail', () => {
       payload: (row.payload as { payload: Record<string, unknown> }).payload,
     }));
   }
+
+  it('preserves a paused policy notice without emitting transitions until insurance returns', async () => {
+    const org = organization();
+    const me = newUserId();
+    const actor = { organizationId: org, userId: me };
+    const { id } = await seedNotification(api.prisma, actor);
+    const partsOnly = new InAppRepository(
+      api.prisma,
+      api.app.get(EventPublisher),
+      rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['parts'] })),
+    );
+    const now = new Date();
+    await asUser(org, me, async () => {
+      expect(await partsOnly.listPage({ actor, now, limit: 1 })).toEqual({
+        rows: [],
+        hasMore: false,
+      });
+      expect(await partsOnly.unreadCount(actor, 1, now)).toBe(0);
+      expect(await partsOnly.findOwned(actor, id, now)).toBeNull();
+      expect(await partsOnly.markRead(actor, id, now)).toBeNull();
+      expect(await partsOnly.dismiss(actor, id, now)).toBeNull();
+      expect(await partsOnly.markAllRead(actor, now)).toBe(0);
+    });
+    expect(await eventsFor(org)).toEqual([]);
+
+    // The HTTP harness uses the insurance-enabled profile against the same rows.
+    const path = `/v1/notifications/${id}`;
+    const get = (userId: string, organizationId: string) =>
+      request(api.server)
+        .get(path)
+        .set('authorization', `Bearer ${userToken(userId, organizationId)}`);
+    await get(newUserId(), org).expect(404);
+    await get(me, organization()).expect(404);
+    const restored = await get(me, org).expect(200);
+    expect(restored.body).toMatchObject({
+      id,
+      ruleKey: 'insurance.expiring',
+      state: 'UNREAD',
+      readAt: null,
+      dismissedAt: null,
+    });
+    await post(`${path}/read`, userToken(me, org)).expect(200);
+    await post(`${path}/read`, userToken(me, org)).expect(200);
+    expect(await eventsFor(org)).toHaveLength(1);
+  });
 
   it('publishes NOTIFICATION_READ when a read actually moves the row', async () => {
     const org = organization();

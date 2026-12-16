@@ -4,6 +4,7 @@ import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.servi
 import type { NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
+import { rulesForProfile, type ActiveRules } from '../rules/rules';
 import type { InAppState } from './notification.dto';
 import type { NotificationCursor } from './notification.cursor';
 
@@ -69,16 +70,24 @@ export interface ListPageInput {
 
 @Injectable()
 export class InAppRepository {
+  private readonly activeRuleKeys: string[];
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly events: EventPublisher,
-  ) {}
+    rules: ActiveRules = rulesForProfile(),
+  ) {
+    // The deployment map is keyed by event name. Retained rows store rule keys.
+    this.activeRuleKeys = Array.from(rules.values(), (rule) => rule.ruleKey);
+  }
 
   private owned(actor: NotificationActor, now: Date): Prisma.InAppNotificationWhereInput {
     return {
       userId: actor.userId,
       organizationId: actor.organizationId,
       expiresAt: { gt: now },
+      // Exclude paused notices before page limits, unread caps and all transitions.
+      ruleKey: { in: this.activeRuleKeys },
     };
   }
 
