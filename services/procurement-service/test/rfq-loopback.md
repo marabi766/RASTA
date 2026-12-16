@@ -30,12 +30,21 @@ old tab and cursor. The service still checks object access and invitations.
 The web tier uses the configured demand roles and the service defaults for issuer
 and supplier roles. Check those defaults before using custom service grants.
 
-**Integration blocker.** The isolated base lacks the core `discoveryCapabilities`
-export and province loader. The RFQ-local policy accepts only the exact synthetic
-profile above. Missing, extended or malformed profiles disable discovery. Replace
-the provisional policy import in `server/rfq-capability.ts` with the core export,
-verify both fixtures against that loader, rebuild the combined gateway and repeat
-both journeys before enabling a provincial deployment.
+The web route suite passes `WEB_PROCUREMENT_DEMAND_ROLES` through the server
+environment parser. A synthetic token grants a configured demand role in A and
+the supplier role in B. The suite checks the organization header on both lists
+and both details, including a saved buyer link reopened in B. It also checks
+that a replaced default grant, a lost membership and excluded roles cause no
+gateway read.
+
+**Integration blocker.** At `6b18d1d`, `server/rfq-capability.ts` already calls
+`discoveryCapabilities(sessionAuthority(session))`. The implementation comes
+from `rfq-discovery-policy.ts`, which accepts only the exact synthetic profile
+above. Missing, extended or malformed profiles disable discovery. Neither local
+ref supplies the core province loader. On the combined branch, use the core
+`provinceDiscoveryEnabled` and `discoveryCapabilities` exports, retire the local
+policy and check replacement issuer and supplier grants through the core loader.
+Rebuild the combined gateway and repeat both journeys before acceptance.
 
 ## Running locally
 

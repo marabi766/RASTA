@@ -15,15 +15,13 @@ import RfqPage from './[id]/page';
 function setProfile(capabilities: unknown): void {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ capabilities });
 }
-let mockDemandRoles: string[] | undefined;
+let mockDemandRoles: string | undefined;
 jest.mock('@/server/env', () => {
   const env = jest.requireActual<typeof serverEnv>('@/server/env');
   return {
     ...env,
-    webServerEnv: () => ({
-      ...env.webServerEnv(),
-      ...(mockDemandRoles ? { WEB_PROCUREMENT_DEMAND_ROLES: mockDemandRoles } : {}),
-    }),
+    webServerEnv: () =>
+      env.loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_DEMAND_ROLES: mockDemandRoles }),
   };
 });
 jest.mock('@/server/credential-fetch', () => {
@@ -166,28 +164,47 @@ it('rechecks the invitation grant after login even when the organization is unch
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it('recomputes tabs and linked identifiers on a pin switch within one token', async () => {
-  const accessToken = actingAccessToken('ORG-A', ['PROCUREMENT_USER'], {
+it('rechecks configured grants, links and detail reads on a pin switch within one token', async () => {
+  mockDemandRoles = ' OPERATOR, FLEET_MANAGER ';
+  const accessToken = actingAccessToken('ORG-A', ['FLEET_MANAGER'], {
     org_ids: ['ORG-A', 'ORG-B'],
-    org_roles: ['ORG-A:PROCUREMENT_USER', 'ORG-B:SUPPLIER'],
+    org_roles: ['ORG-A:FLEET_MANAGER', 'ORG-B:SUPPLIER'],
   });
   const a = { ...buyer, accessToken };
   const b = { ...supplier, accessToken };
-  session.mockResolvedValueOnce(a).mockResolvedValue(b);
+  session.mockResolvedValue(a);
   const query = { ctx: pageContext(a), view: 'buyer', cursor: 'old' };
   answer({ items: [rfq], nextCursor: null });
   const own = await list(query);
-  expect(own).toContain('AGG-1');
+  expect(own).toContain('/procurement/discovery/aggregations/AGG-1');
+  expect(own).toContain('/procurement/discovery/RFQ-1?side=BUYER&amp;ctx=' + pageContext(a));
+  expect(own).toContain('view=aggregations');
   expect(own).not.toContain('view=supplier');
+  const savedLink = { ctx: pageContext(a), side: 'BUYER' };
+  answer(rfq);
+  expect(await detail(savedLink)).toContain('/procurement/discovery/aggregations/AGG-1');
+
+  session.mockResolvedValue(b);
   answer({ items: [rfq], nextCursor: null });
   const invitation = await list(query);
   expect(invitation).toContain('product-marker');
+  expect(invitation).toContain(
+    '/procurement/discovery/RFQ-1?side=SUPPLIER&amp;ctx=' + pageContext(b),
+  );
   expect(invitation).not.toMatch(/AGG-1|view=buyer|view=aggregations|cursor=old/);
-  const url = String(gateway.mock.calls[1]?.[0]);
+  const url = String(gateway.mock.calls[2]?.[0]);
   expect(url).toContain('side=SUPPLIER');
   expect(url).not.toContain('cursor=');
+  answer(rfq);
+  const switched = await detail(savedLink);
+  expect(switched).toContain('view=supplier');
+  expect(switched).toContain('product-marker');
+  expect(switched).not.toMatch(/AGG-1|view=buyer|sealed-marker/);
+  await expect(detail({ ...savedLink, ctx: pageContext(b) })).rejects.toThrow('not found');
   await expect(aggregation()).rejects.toThrow('not found');
-  expect(gateway).toHaveBeenCalledTimes(2);
+  expect(
+    gateway.mock.calls.map(([, init]) => new Headers(init.headers).get('X-Organization-Id')),
+  ).toEqual(['ORG-A', 'ORG-A', 'ORG-B', 'ORG-B']);
 });
 
 it('uses the service-authorized side for a bare invitation and rechecks after switching to the buyer', async () => {
@@ -338,6 +355,16 @@ it.each([
   ['unrelated', member('ORG-A', 'FLEET_MANAGER')],
   ['oversight', member('ORG-A', 'AUDITOR', 'PROCUREMENT_USER', 'SUPPLIER')],
   ['platform', member('ORG-A', 'SYSTEM_ADMIN', 'ORGANIZATION_ADMIN', 'SUPPLIER')],
+  [
+    'global platform role',
+    {
+      ...buyer,
+      accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER', 'SUPPLIER'], {
+        realm_access: { roles: ['SYSTEM_ADMIN'] },
+      }),
+    },
+  ],
+  ['lost membership', { ...buyer, organizationId: 'ORG-B' }],
   ['unresolved', { ...buyer, accessToken: 'invalid' }],
   ['unpinned', { ...buyer, organizationId: null, accessToken: actingAccessToken(null) }],
 ] as const)('rejects %s access before any discovery read', async (_label, actor) => {
@@ -380,8 +407,19 @@ it('rejects ambiguous targets without falling through to a default read', async 
   expect(gateway).not.toHaveBeenCalled();
 });
 
+it('replaces the default demand grant and excludes oversight from configured grants', async () => {
+  mockDemandRoles = 'FLEET_MANAGER';
+  for (const actor of [buyer, member('ORG-A', 'FLEET_MANAGER', 'AUDITOR')]) {
+    session.mockResolvedValue(actor);
+    await expect(list()).rejects.toThrow('not found');
+    await expect(detail()).rejects.toThrow('not found');
+    await expect(aggregation()).rejects.toThrow('not found');
+  }
+  expect(gateway).not.toHaveBeenCalled();
+});
+
 it('keeps an issuer without a demand grant on the buyer side and hides source windows', async () => {
-  mockDemandRoles = ['PURCHASE_TEAM'];
+  mockDemandRoles = 'FLEET_MANAGER';
   session.mockResolvedValue(member('ORG-A', 'ORGANIZATION_ADMIN'));
   answer({ items: [rfq], nextCursor: null });
   const html = await list();
