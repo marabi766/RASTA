@@ -39,7 +39,7 @@ describe('return request: conditional cancellation and reconciliation of a dispa
 
   beforeAll(async () => {
     process.env.MARKETPLACE_RETURN_WINDOW_DAYS = '30';
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
     asInventory = await internalToken('inventory-service', { organizationId: supplierOrg });
   });

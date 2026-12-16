@@ -24,7 +24,7 @@ describe('an Idempotency-Key in flight: 409 with Retry-After (real HTTP)', () =>
   const supplierOrg = apiTenant('INFLIGHT-SUP');
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     // Listening before the first request, so two requests in flight at once
     // share one server rather than each asking supertest to start it.
     await harness.app.listen(0, '127.0.0.1');

@@ -5,6 +5,7 @@ import type { Server } from 'node:http';
 import { inspect } from 'node:util';
 import { EXCEPTION_FILTER_LOGGER, runUnscoped } from '@rasta/nest-common';
 import {
+  actor,
   apiKey,
   apiTenant,
   auditor,
@@ -41,13 +42,19 @@ describe('order API', () => {
   const strangerOrg = apiTenant('ORD-OTH');
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
   });
 
+  afterEach(() => harness?.upstreams.reset());
+
   afterAll(async () => {
-    await cleanup(harness.prisma, [buyerOrg, supplierOrg, strangerOrg]);
-    await harness.close();
+    if (!harness) return;
+    try {
+      await cleanup(harness.prisma, [buyerOrg, supplierOrg, strangerOrg]);
+    } finally {
+      await harness.close();
+    }
   });
 
   /** A published offer from the supplier, ready to be ordered. */
@@ -99,6 +106,44 @@ describe('order API', () => {
   // -------------------------------------------------------------------------
 
   describe('POST /v1/orders', () => {
+    /** Rows and stock affected by a placement, scoped to the two parties. */
+    async function effects(key: string, offerIds: string[]) {
+      return runUnscoped(
+        'the suite checks buyer records and seller stock after placement',
+        async () => ({
+          orders: await harness.prisma.client.order.count({
+            where: { organizationId: buyerOrg, idempotencyKey: key },
+          }),
+          lines: await harness.prisma.client.orderLine.findMany({
+            where: { organizationId: buyerOrg, offerId: { in: offerIds } },
+            select: {
+              orderId: true,
+              offerId: true,
+              offerVersion: true,
+              quantity: true,
+              unitPriceMinor: true,
+              lineTotalMinor: true,
+              currency: true,
+            },
+          }),
+          claims: await harness.prisma.client.idempotencyKey.findMany({
+            where: { organizationId: buyerOrg, endpoint: 'POST /v1/orders', key },
+            select: { state: true, responseStatus: true },
+          }),
+          available: (
+            await harness.prisma.client.offer.findMany({
+              where: { organizationId: supplierOrg, id: { in: offerIds } },
+              select: { id: true, availableQuantity: true },
+              orderBy: { id: 'asc' },
+            })
+          ).map((offer) => [offer.id, offer.availableQuantity]),
+          outbox: await harness.prisma.client.outboxMessage.count({
+            where: { organizationId: buyerOrg, eventName: 'ORDER_CREATED' },
+          }),
+        }),
+      );
+    }
+
     it('places an order priced from the server-side offer', async () => {
       const offerId = await publishOffer({ price: '250000' });
 
@@ -111,6 +156,8 @@ describe('order API', () => {
 
       expect(response.body.status).toBe('PENDING');
       expect(response.body.totalAmountMinor).toBe('500000');
+      expect(harness.upstreams.capabilityChecks).toEqual([buyerOrg]);
+      expect(harness.upstreams.eligibilityChecks).toEqual([supplierOrg]);
       expect(response.body.buyerOrganizationId).toBe(buyerOrg);
       expect(response.body.supplierOrganizationId).toBe(supplierOrg);
       // ADR-041: the check did not run, so this is not `false`.
@@ -119,15 +166,20 @@ describe('order API', () => {
 
     it('refuses a body naming its own price with 400', async () => {
       const offerId = await publishOffer();
+      const key = apiKey('api-price');
+      const before = await effects(key, [offerId]);
 
       const response = await request(http)
         .post('/v1/orders')
         .set('authorization', `Bearer ${buyer(buyerOrg)}`)
-        .set('idempotency-key', apiKey('api-price'))
+        .set('idempotency-key', key)
         .send({ lines: [{ offerId, offerVersion: 1, quantity: 1, unitPriceMinor: '1' }] })
         .expect(400);
 
       expect(response.body.code).toBe('VALIDATION_FAILED');
+      expect(await effects(key, [offerId])).toEqual(before);
+      expect(harness.upstreams.capabilityChecks).toEqual([]);
+      expect(harness.upstreams.eligibilityChecks).toEqual([]);
     });
 
     it('refuses a non-empty note with 400 and places nothing, rather than dropping it (Q-110)', async () => {
@@ -152,7 +204,9 @@ describe('order API', () => {
       ]);
       expect(JSON.stringify(response.body)).not.toContain('noon');
       const placed = await runUnscoped('the suite counts orders under the refused key', () =>
-        harness.prisma.client.order.count({ where: { idempotencyKey: key } }),
+        harness.prisma.client.order.count({
+          where: { organizationId: buyerOrg, idempotencyKey: key },
+        }),
       );
       expect(placed).toBe(0);
 
@@ -262,28 +316,6 @@ describe('order API', () => {
           text: () => inspect(record.calls(), { depth: null, maxStringLength: null }),
           restore: () => record.restore(),
         };
-      }
-
-      /** What a refused placement must have left exactly as it was. */
-      async function effects(key: string, offerIds: string[]) {
-        return runUnscoped(
-          'the suite reads what a refused placement could have written',
-          async () => ({
-            orders: await harness.prisma.client.order.count({
-              where: { organizationId: buyerOrg, idempotencyKey: key },
-            }),
-            available: (
-              await harness.prisma.client.offer.findMany({
-                where: { id: { in: offerIds } },
-                select: { id: true, availableQuantity: true },
-                orderBy: { id: 'asc' },
-              })
-            ).map((offer) => [offer.id, offer.availableQuantity]),
-            outbox: await harness.prisma.client.outboxMessage.count({
-              where: { organizationId: buyerOrg, eventName: 'ORDER_CREATED' },
-            }),
-          }),
-        );
       }
 
       /**
@@ -418,32 +450,87 @@ describe('order API', () => {
       });
     });
 
-    it('replays the original response for the same key and body', async () => {
-      const offerId = await publishOffer({ quantity: 10 });
+    it.each([
+      ['simulated', 'suspended', 422, 'BUSINESS_RULE_VIOLATION'],
+      ['simulated', 'unavailable', 503, 'UPSTREAM_UNAVAILABLE'],
+      ['not-simulated', 'eligible', 503, 'UPSTREAM_UNAVAILABLE'],
+      ['unavailable', 'eligible', 503, 'UPSTREAM_UNAVAILABLE'],
+    ] as const)(
+      'leaves no effects for economic=%s, supplier=%s',
+      async (economic, supplierMode, status, code) => {
+        const offerId = await publishOffer({ quantity: 10 });
+        const key = apiKey('api-denied');
+        const before = await effects(key, [offerId]);
+        const { upstreams } = harness;
+        upstreams.economic = economic;
+        upstreams.supplier = supplierMode;
+        const start = jest.spyOn(harness.app.get(OrderSagaClient), 'start');
+        try {
+          const response = await request(http)
+            .post('/v1/orders')
+            .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+            .set('idempotency-key', key)
+            .send({ lines: [{ offerId, offerVersion: 1, quantity: 2 }] })
+            .expect(status);
+          expect(response.body.code).toBe(code);
+          if (supplierMode === 'suspended') {
+            expect(response.body.details).toEqual([
+              expect.objectContaining({ path: 'lines', code: 'SUPPLIER_NOT_ELIGIBLE' }),
+            ]);
+          }
+          expect(upstreams.capabilityChecks).toEqual([buyerOrg]);
+          expect(upstreams.eligibilityChecks).toEqual(
+            economic === 'simulated' ? [supplierOrg] : [],
+          );
+          expect(await effects(key, [offerId])).toEqual(before);
+          expect(start).not.toHaveBeenCalled();
+        } finally {
+          start.mockRestore();
+        }
+      },
+    );
+
+    it('commits one priced reservation and replays only for the original buyer after standing changes', async () => {
+      const offerId = await publishOffer({ price: '250000', quantity: 10 });
       const key = apiKey('api-replay');
-      const body = { lines: [{ offerId, offerVersion: 1, quantity: 2 }] };
+      const post = (token: string) =>
+        request(http)
+          .post('/v1/orders')
+          .set('authorization', `Bearer ${token}`)
+          .set('idempotency-key', key)
+          .send({ lines: [{ offerId, offerVersion: 1, quantity: 2 }] });
+      const before = await effects(key, [offerId]);
+      const first = await post(buyer(buyerOrg)).expect(201);
+      const committed = await effects(key, [offerId]);
+      expect(committed).toEqual({
+        orders: 1,
+        lines: [
+          {
+            orderId: first.body.id,
+            offerId,
+            offerVersion: 1,
+            quantity: 2,
+            unitPriceMinor: 250000n,
+            lineTotalMinor: 500000n,
+            currency: 'IRR',
+          },
+        ],
+        claims: [{ state: 'COMPLETED', responseStatus: 201 }],
+        available: [[offerId, 8]],
+        outbox: before.outbox + 1,
+      });
 
-      const first = await request(http)
-        .post('/v1/orders')
-        .set('authorization', `Bearer ${buyer(buyerOrg)}`)
-        .set('idempotency-key', key)
-        .send(body)
-        .expect(201);
-
-      const replay = await request(http)
-        .post('/v1/orders')
-        .set('authorization', `Bearer ${buyer(buyerOrg)}`)
-        .set('idempotency-key', key)
-        .send(body)
-        .expect(201);
-
-      expect(replay.body.id).toBe(first.body.id);
-
-      // And the availability moved once, not twice.
-      const offer = await runUnscoped('the suite verifies the replay took nothing', () =>
-        harness.prisma.client.offer.findUnique({ where: { id: offerId } }),
+      harness.upstreams.economic = 'unavailable';
+      harness.upstreams.supplier = 'suspended';
+      const other = await post(actor(buyerOrg, ['PROCUREMENT_USER'], 'USR-OTHER-BUYER')).expect(
+        409,
       );
-      expect(offer?.availableQuantity).toBe(8);
+      expect(other.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      const replay = await post(buyer(buyerOrg)).expect(201);
+      expect(replay.body).toEqual(first.body);
+      expect(harness.upstreams.capabilityChecks).toEqual([buyerOrg]);
+      expect(harness.upstreams.eligibilityChecks).toEqual([supplierOrg]);
+      expect(await effects(key, [offerId])).toEqual(committed);
     });
 
     describe('only at the offer version the buyer read (D-156)', () => {
@@ -460,7 +547,9 @@ describe('order API', () => {
       const available = async (offerId: string) =>
         (
           await runUnscoped('the suite reads what the refusal left', () =>
-            harness.prisma.client.offer.findUniqueOrThrow({ where: { id: offerId } }),
+            harness.prisma.client.offer.findUniqueOrThrow({
+              where: { id: offerId, organizationId: supplierOrg },
+            }),
           )
         ).availableQuantity;
 
@@ -485,8 +574,8 @@ describe('order API', () => {
       it('refuses a stale version with 409 OFFER_VERSION_CHANGED, saying neither price nor version', async () => {
         const offerId = await publishOffer({ price: '250000', quantity: 5 });
         expect(await reprice(offerId, '987654')).toBe(2);
-        const before = await ordersOf();
         const key = apiKey('api-stale');
+        const before = await effects(key, [offerId]);
 
         const response = await request(http)
           .post('/v1/orders')
@@ -514,8 +603,8 @@ describe('order API', () => {
           'timestamp',
         ]);
         expect(response.body.path).toBe('/v1/orders');
-        expect(await ordersOf()).toBe(before);
-        expect(await available(offerId)).toBe(5);
+        expect(await effects(key, [offerId])).toEqual(before);
+        expect(harness.upstreams.eligibilityChecks).toEqual([]);
 
         // A refusal keeps no answer under its key (the claim is released): the
         // same key at the version read again places the order, at that price.

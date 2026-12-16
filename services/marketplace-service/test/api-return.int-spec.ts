@@ -33,7 +33,7 @@ describe('return request API', () => {
     // The window is a business fact nobody has decided (Q-132): the service refuses without one,
     // so the suite opts in the way a deployment would.
     process.env.MARKETPLACE_RETURN_WINDOW_DAYS = '30';
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
   });
 

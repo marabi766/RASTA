@@ -49,7 +49,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
   const buyerOrg = apiTenant('RPL-BUY');
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(ownerOrg);
     http = harness.app.getHttpServer() as Server;
     store = harness.app.get(IdempotencyStore);
     wiring = wire(harness.prisma);

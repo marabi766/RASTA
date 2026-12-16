@@ -138,7 +138,7 @@ describe('a REFUND decision is bounded by the refund it causes (FU-134, HTTP)', 
   };
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
   });
 

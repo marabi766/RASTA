@@ -33,7 +33,7 @@ describe('the idempotent response is stored in the domain transaction (real data
   const supplierOrg = apiTenant('TXN-SUP');
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
     store = harness.app.get(IdempotencyStore);
   });

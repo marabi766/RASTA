@@ -217,7 +217,7 @@ describe('a union administrator decides a dispute only within its union (docs/24
     previousUrl = process.env.ORGANIZATION_SERVICE_URL;
     process.env.ORGANIZATION_SERVICE_URL = `http://127.0.0.1:${(organizationService.address() as AddressInfo).port}`;
 
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
   });
 

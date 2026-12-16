@@ -46,7 +46,7 @@ describe('order API — idempotent replay across orders and tenants', () => {
   const supplierOrg = apiTenant('RPL-SUP');
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     http = harness.app.getHttpServer() as Server;
   });
 
@@ -71,8 +71,12 @@ describe('order API — idempotent replay across orders and tenants', () => {
   });
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [attackerOrg, victimOrg, supplierOrg]);
-    await harness.close();
+    if (!harness) return;
+    try {
+      await cleanup(harness.prisma, [attackerOrg, victimOrg, supplierOrg]);
+    } finally {
+      await harness.close();
+    }
   });
 
   async function publishOffer(): Promise<string> {
