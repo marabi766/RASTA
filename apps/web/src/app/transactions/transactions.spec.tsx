@@ -631,13 +631,15 @@ describe('a marketplace order’s transaction (Q-138)', () => {
 
 describe('what the read can hand back', () => {
   it('another party’s, or a missing, transaction: one wording for both', async () => {
-    const { container } = renderScreen({ kind: 'NOT_FOUND' });
+    const { container } = renderScreen({ kind: 'NOT_FOUND' }, ['DISPUTE', 'RESOLVE_DISPUTE']);
+    expect(container.querySelector('form')).toBeNull();
     expect(container.textContent).toContain('تراکنشی یافت نشد');
     await expectAccessible(container);
   });
 
   it('a refusal reads as no access, not as an error', async () => {
-    const { container } = renderScreen({ kind: 'FORBIDDEN' });
+    const { container } = renderScreen({ kind: 'FORBIDDEN' }, ['DISPUTE', 'RESOLVE_DISPUTE']);
+    expect(container.querySelector('form')).toBeNull();
     expect(container.textContent).toContain('این تراکنش در اختیار شما نیست');
     await expectAccessible(container);
   });
@@ -654,7 +656,13 @@ describe('what the read can hand back', () => {
   });
 
   it('a malformed answer is never rendered as data', async () => {
-    const { container } = renderScreen({ kind: 'MALFORMED', correlationId: 'C-BAD' });
+    const { container } = renderScreen(
+      { kind: 'MALFORMED', correlationId: 'C-BAD' },
+      ['DISPUTE', 'RESOLVE_DISPUTE'],
+      'DISPUTE',
+    );
+    expect(container.querySelector('form')).toBeNull();
+    expect(container.textContent).not.toContain('اعتراض شما ثبت شد');
     expect(container.textContent).toContain('این تراکنش خوانده نشد');
     expect(container.textContent).not.toContain('HELD');
     await expectAccessible(container);

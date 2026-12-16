@@ -21,6 +21,7 @@ import {
 
 import { callGateway, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
+import { transactionIdentity, transactionReader } from './transaction-access';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
@@ -70,11 +71,7 @@ export type { ReadResult };
 const minorUnits = z.string().regex(/^-?\d+$/, 'amount must be whole minor units');
 
 const transactionSchema = z.object({
-  id: z.string().min(1),
-  /** The payer. */
-  organizationId: z.string(),
-  /** The payee; `null` for an obligation with no counterparty. */
-  counterpartyOrganizationId: z.string().nullable(),
+  ...transactionIdentity,
   transactionType: z.string(),
   status: z.string(),
   /** Whether HELD is proven (`presentTransactionStatus`). Absent from an older service: not proven. */
@@ -130,6 +127,9 @@ export async function fetchTransaction(
   session: WebSession,
   transactionId: string,
 ): Promise<ReadResult<Transaction>> {
+  const reader = transactionReader(session);
+  if (!reader) return { kind: 'FORBIDDEN' };
+
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -138,7 +138,17 @@ export async function fetchTransaction(
     });
 
     const parsed = transactionSchema.safeParse(response.data);
-    if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
+    if (!parsed.success || parsed.data.id !== transactionId) {
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
+    // Mirror assertTransactionVisible even when the gateway answered 200.
+    if (
+      !reader.platform &&
+      parsed.data.organizationId !== reader.organizationId &&
+      parsed.data.counterpartyOrganizationId !== reader.organizationId
+    ) {
+      return { kind: 'NOT_FOUND' };
+    }
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
     if (error instanceof GatewayRequestError) {
@@ -164,7 +174,7 @@ export interface DisputeViewer {
    * could not be read.
    */
   readonly roles: readonly string[] | null;
-  /** The organization the request resolves to — the token's `org_id`, the one the service compares. */
+  /** The session's pinned organization, sent with the gateway request. */
   readonly organizationId: string | null;
 }
 
@@ -186,8 +196,7 @@ export interface DisputeViewer {
  * gets one, so a disputed transaction without it is a view this portal cannot
  * bind a decision to.
  *
- * Roles that could not be read offer nothing: a form that leads to a refusal is
- * the worse mistake, and the page still shows the transaction.
+ * Offer no commands when the viewer's roles cannot be established.
  */
 export function disputeCommandsFor(
   transaction: Pick<

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
 import { actingOrganizationId, tenantCredential } from './session-organization';
+import { transactionIdentity, transactionReader } from './transaction-access';
 import { webServerEnv } from './env';
 import { renderableDate } from './instant';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -59,7 +60,7 @@ const holdsPageSchema = z.object({
 export type HoldsPage = z.infer<typeof holdsPageSchema>;
 
 const transactionSchema = z.object({
-  id: z.string(),
+  ...transactionIdentity,
   transactionType: z.string(),
   status: z.string(),
   /** Whether HELD is proven (`presentTransactionStatus`). Absent from an older service: not proven. */
@@ -86,15 +87,24 @@ const transactionSchema = z.object({
   failureReason: z.string().nullable().prefault(null),
 });
 
-export type WalletTransaction = z.infer<typeof transactionSchema>;
+// List scope is tenant-bound even for platform readers. Reject the whole page
+// (including its cursor) before projecting away the parties for the screen.
+const transactionPageSchema = (organizationId: string, includeIncoming: boolean) =>
+  z.object({
+    items: z.array(
+      transactionSchema.transform((transaction, ctx) => {
+        const { organizationId: payer, counterpartyOrganizationId: payee, ...row } = transaction;
+        if (payer === organizationId || (includeIncoming && payee === organizationId)) return row;
+        ctx.addIssue({ code: 'custom', message: 'Transaction outside requested scope' });
+        return z.NEVER;
+      }),
+    ),
+    nextCursor: z.string().nullable().prefault(null),
+    hasMore: z.boolean().prefault(false),
+  });
 
-const transactionPageSchema = z.object({
-  items: z.array(transactionSchema),
-  nextCursor: z.string().nullable().prefault(null),
-  hasMore: z.boolean().prefault(false),
-});
-
-export type TransactionPage = z.infer<typeof transactionPageSchema>;
+export type TransactionPage = z.infer<ReturnType<typeof transactionPageSchema>>;
+export type WalletTransaction = TransactionPage['items'][number];
 
 const providerSchema = z.object({
   provider: z.string(),
@@ -170,6 +180,7 @@ export function fetchHolds(
 }
 
 export interface TransactionListQuery {
+  readonly includeIncoming?: boolean;
   readonly status?: string;
   readonly transactionType?: string;
   readonly cursor?: string;
@@ -178,16 +189,25 @@ export interface TransactionListQuery {
 /** How many rows one page shows. The service caps it far higher; this is a screen. */
 export const TRANSACTIONS_PER_PAGE = 20;
 
-export function fetchTransactions(
+export async function fetchTransactions(
   session: WebSession,
   query: TransactionListQuery = {},
 ): Promise<ReadResult<TransactionPage>> {
+  const reader = transactionReader(session);
+  if (!reader) return { kind: 'FORBIDDEN' };
+
+  const includeIncoming = query.includeIncoming === true;
   const params = new URLSearchParams({ limit: String(TRANSACTIONS_PER_PAGE) });
+  if (includeIncoming) params.set('includeIncoming', 'true');
   if (query.status) params.set('status', query.status);
   if (query.transactionType) params.set('transactionType', query.transactionType);
   if (query.cursor) params.set('cursor', query.cursor);
 
-  return read(session, `/v1/transactions?${params.toString()}`, transactionPageSchema);
+  return read(
+    session,
+    `/v1/transactions?${params.toString()}`,
+    transactionPageSchema(reader.organizationId, includeIncoming),
+  );
 }
 
 export function fetchPaymentProvider(

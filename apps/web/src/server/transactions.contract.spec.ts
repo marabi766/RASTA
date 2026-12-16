@@ -104,8 +104,8 @@ describe('the routes', () => {
 });
 
 describe('the roles the portal mirrors', () => {
-  it('read: exactly the route’s @Roles', () => {
-    expect(rolesOf(controller, 'get').sort()).toEqual([...TRANSACTION_READ_ROLES].sort());
+  it.each(['get', 'list'])('%s: exactly the route’s @Roles', (handler) => {
+    expect(rolesOf(controller, handler).sort()).toEqual([...TRANSACTION_READ_ROLES].sort());
   });
 
   it.each(DISPUTE_COMMAND_TABLE)('$command: exactly the route’s @Roles', ({ command }) => {

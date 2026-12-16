@@ -21,7 +21,7 @@ jest.mock('./current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('./top-up-request', () => ({ restoreTopUp: jest.fn() }));
 
 /** A token that grants the session's pinned organization a role (task 118). */
-const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1');
+const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1', ['ORGANIZATION_ADMIN']);
 
 /**
  * Reading the wallet, and parsing the top-up form. Mirrors
@@ -251,6 +251,84 @@ describe('wallet page response isolation', () => {
 });
 
 describe('transaction history', () => {
+  const outgoing = {
+    id: 'TXN_1',
+    organizationId: 'ORG_1',
+    counterpartyOrganizationId: 'ORG_2',
+    transactionType: 'MARKETPLACE_ORDER',
+    status: 'DISPUTED',
+    netAmountMinor: '0',
+    currency: 'IRR',
+    occurredAt: '2026-02-01T00:00:00.000Z',
+  };
+  const foreign = {
+    ...outgoing,
+    id: 'TXN_2',
+    organizationId: 'ORG_3',
+    disputeReason: 'private reason',
+  };
+  const incoming = { ...foreign, counterpartyOrganizationId: 'ORG_1' };
+  const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+
+  it.each([false, true])(
+    'rejects an entire mixed page including its cursor (incoming %s)',
+    async (includeIncoming) => {
+      const { impl } = answering({
+        items: [outgoing, foreign],
+        nextCursor: 'private',
+        hasMore: true,
+      });
+      expect(await withFetch(impl, () => fetchTransactions(SESSION, { includeIncoming }))).toEqual(
+        malformed,
+      );
+    },
+  );
+
+  it('requires explicit incoming scope even for platform readers', async () => {
+    const session = { ...SESSION, accessToken: actingAccessToken('ORG_1', ['UNION_ADMIN']) };
+    const { impl, urls } = answering({ items: [outgoing, incoming] });
+    expect(await withFetch(impl, () => fetchTransactions(session))).toEqual(malformed);
+    expect(new URL(urls[0]!).searchParams.has('includeIncoming')).toBe(false);
+    const result = await withFetch(impl, () =>
+      fetchTransactions(session, { includeIncoming: true }),
+    );
+    expect(new URL(urls[1]!).searchParams.get('includeIncoming')).toBe('true');
+    expect(result).toMatchObject({
+      kind: 'OK',
+      data: { items: [{ id: 'TXN_1' }, { id: 'TXN_2' }] },
+    });
+  });
+
+  it('rejects an outgoing page from the previous pin even when the new tenant is payee', async () => {
+    const accessToken = actingAccessToken('ORG_1', [], {
+      org_ids: ['ORG_1', 'ORG_2'],
+      org_roles: ['ORG_1:ORGANIZATION_ADMIN', 'ORG_2:ORGANIZATION_ADMIN'],
+    });
+    const session = { ...SESSION, accessToken, organizationId: 'ORG_2' };
+    const { impl } = answering({ items: [outgoing] });
+    expect(await withFetch(impl, () => fetchTransactions(session))).toEqual(malformed);
+    expect(
+      (await withFetch(impl, () => fetchTransactions(session, { includeIncoming: true }))).kind,
+    ).toBe('OK');
+  });
+
+  it('rejects missing payer evidence', async () => {
+    const { impl } = answering({ items: [{ ...incoming, organizationId: undefined }] });
+    expect(
+      await withFetch(impl, () => fetchTransactions(SESSION, { includeIncoming: true })),
+    ).toEqual(malformed);
+  });
+
+  it('vetoes an auditor even with a platform grant', async () => {
+    const session = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG_1', ['AUDITOR', 'SYSTEM_ADMIN']),
+    };
+    const { impl, urls } = answering({ items: [outgoing] });
+    expect(await withFetch(impl, () => fetchTransactions(session))).toEqual({ kind: 'FORBIDDEN' });
+    expect(urls).toHaveLength(0);
+  });
+
   it('asks the gateway, with only the filters the caller set', async () => {
     const { impl, urls } = answering({ items: [], nextCursor: null, hasMore: false });
     await withFetch(impl, () => fetchTransactions(SESSION, { status: 'SETTLED' }));
@@ -265,6 +343,7 @@ describe('transaction history', () => {
       items: [
         {
           id: 'TXN_1',
+          organizationId: 'ORG_1',
           transactionType: 'MARKETPLACE_ORDER',
           status: 'SETTLED',
           grossAmountMinor: '1000000',
@@ -289,12 +368,15 @@ describe('transaction history', () => {
     if (result.kind !== 'OK') return;
     expect(JSON.stringify(result.data)).not.toContain('createdBy');
     expect(JSON.stringify(result.data)).not.toContain('counterpartyOrganizationId');
+    expect(JSON.stringify(result.data)).not.toContain('organizationId');
     expect(JSON.stringify(result.data)).not.toContain('commissionAmountMinor');
   });
 
   describe('the gross amount', () => {
     const row = (gross: unknown) => ({
       id: 'TXN_1',
+      organizationId: 'ORG_1',
+      counterpartyOrganizationId: null,
       transactionType: 'MARKETPLACE_ORDER',
       status: 'HELD',
       ...(gross === undefined ? {} : { grossAmountMinor: gross }),

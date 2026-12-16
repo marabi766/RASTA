@@ -20,7 +20,7 @@ import { pinnedTokens } from '@/test/session-token';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
-const ACCESS_TOKEN_VALUE = actingAccessToken('ORG-DEH-0001');
+const ACCESS_TOKEN_VALUE = actingAccessToken('ORG-DEH-0001', ['ORGANIZATION_ADMIN']);
 
 /**
  * One transaction and its dispute commands: the reader refuses an answer that
@@ -92,10 +92,69 @@ beforeEach(() => {
   global.fetch = fetchMock as unknown as typeof fetch;
 });
 
-async function read(body: unknown, status = 200) {
+async function read(body: unknown, status = 200, session = SESSION) {
   fetchMock.mockResolvedValueOnce(jsonResponse(status, body));
-  return fetchTransaction(SESSION, TXN);
+  return fetchTransaction(session, TXN);
 }
+
+describe('transaction detail scope', () => {
+  const viewer = (organizationId: string, ...roles: string[]) => ({
+    ...SESSION,
+    organizationId,
+    accessToken: actingAccessToken(organizationId, roles),
+  });
+
+  it('hides both parties’ dispute after switching away from a platform membership', async () => {
+    const accessToken = actingAccessToken(WIRE.organizationId, [], {
+      org_ids: [WIRE.organizationId, 'ORG_3'],
+      org_roles: [`${WIRE.organizationId}:UNION_ADMIN`, 'ORG_3:ORGANIZATION_ADMIN'],
+    });
+    const session = { ...SESSION, accessToken, organizationId: 'ORG_3' };
+    const body = { ...WIRE, disputeReason: 'private reason', disputeResolution: 'private outcome' };
+    expect(await read(body, 200, session)).toEqual({ kind: 'NOT_FOUND' });
+  });
+
+  it.each(['SYSTEM_ADMIN', 'UNION_ADMIN'])(
+    'allows %s across parties only for the requested ID',
+    async (role) => {
+      const session = viewer('ORG_3', role);
+      expect((await read(WIRE, 200, session)).kind).toBe('OK');
+      expect(await read({ ...WIRE, id: 'TXN_OTHER' }, 200, session)).toEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    },
+  );
+
+  it('rejects a different transaction even for the same payer', async () => {
+    expect(await read({ ...WIRE, id: 'TXN_OTHER' })).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('allows the payee to read the requested transaction', async () => {
+    const session = viewer(WIRE.counterpartyOrganizationId, 'ORGANIZATION_ADMIN');
+    expect(await read(WIRE, 200, session)).toMatchObject({ kind: 'OK', data: { id: TXN } });
+  });
+
+  it.each([
+    { roles: ['OPERATOR'] },
+    { roles: ['AUDITOR', 'SYSTEM_ADMIN'] },
+    { roles: ['AUDITOR', 'ORGANIZATION_ADMIN'] },
+  ])('refuses a reader with roles $roles before fetching', async ({ roles }) => {
+    expect(await read(WIRE, 200, viewer(WIRE.organizationId, ...roles))).toEqual({
+      kind: 'FORBIDDEN',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the session pin has no grant in the token', async () => {
+    const session = { ...SESSION, organizationId: 'ORG_3' };
+    expect(await read(WIRE, 200, session)).toEqual({ kind: 'FORBIDDEN' });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
 
 describe('reading one transaction', () => {
   it('asks the gateway for exactly this transaction, with the session token', async () => {
