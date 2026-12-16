@@ -572,13 +572,27 @@ describe('the reference on the machine', () => {
     const g = gateway([json(201, { id: 'ADR_1' })]);
     await attachAssetDocument(
       SESSION,
+      'a/b',
+      'DOC_1',
+      { kind: 'OTHER', title: 'مدرک' },
+      SUBMISSION,
+      g.fetchImpl,
+    );
+    expect(new URL(g.calls[0]!.url).pathname).toBe('/v1/assets/a%2Fb/documents');
+  });
+
+  it('refuses an asset id that exposes a dot segment when decoded before sending credentials', async () => {
+    const g = gateway([]);
+    const result = await attachAssetDocument(
+      SESSION,
       'a/../b',
       'DOC_1',
       { kind: 'OTHER', title: 'مدرک' },
       SUBMISSION,
       g.fetchImpl,
     );
-    expect(new URL(g.calls[0]!.url).pathname).toBe('/v1/assets/a%2F..%2Fb/documents');
+    expect(result.kind).toBe('FORBIDDEN');
+    expect(g.calls).toHaveLength(0);
   });
 
   it('places the service’s field errors on the form’s fields', async () => {
