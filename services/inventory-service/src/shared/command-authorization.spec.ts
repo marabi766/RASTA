@@ -28,7 +28,11 @@ import type {
   ReturnShipmentVisibility,
 } from '../return-shipment/return-shipment.repository';
 import { ReturnShipmentService } from '../return-shipment/return-shipment.service';
-import type { WarehouseRepository } from '../warehouse/warehouse.repository';
+import type { CreateWarehouseDto, WarehouseView } from '../warehouse/dto';
+import { WarehouseController } from '../warehouse/warehouse.controller';
+import type { WarehouseRepository, WarehouseRow } from '../warehouse/warehouse.repository';
+import { WarehouseService } from '../warehouse/warehouse.service';
+import { CommandRunner } from './command-runner';
 import { ShipmentController } from '../shipment/shipment.controller';
 import type { ShipmentRepository, Visibility } from '../shipment/shipment.repository';
 import { ShipmentService } from '../shipment/shipment.service';
@@ -99,7 +103,11 @@ function keyProbe(
           responseBody: { id },
         };
   const read = jest.fn().mockResolvedValue(stored);
-  const tx = { $queryRaw: jest.fn(), idempotencyKey: { create } };
+  const tx = {
+    $queryRaw: jest.fn(),
+    $queryRawUnsafe: jest.fn(),
+    idempotencyKey: { create, updateMany: jest.fn() },
+  };
   const transaction = jest.fn((work: (client: typeof tx) => Promise<unknown>) => work(tx));
   const batch = jest.fn();
   const movements = jest.fn();
@@ -125,6 +133,7 @@ function keyProbe(
   }
   return {
     context,
+    tx,
     access,
     prisma,
     store,
@@ -466,6 +475,158 @@ describe.each(returnCommands)('return shipment %s authority before idempotency',
 });
 
 const invalidReplay = { status: 500, code: 'INTERNAL_ERROR' };
+
+describe('warehouse creation', () => {
+  const location = { latitude: 0, longitude: 51.25 };
+  const dto = { name: 'انبار نمونه', organizationId: ORG, location };
+  const otherId = 'WHS_01ARZ3NDEKTSV4RRFFQ69G5FAV';
+
+  function warehouseProbe(input: CreateWarehouseDto, key: (typeof keys)[number]) {
+    const p = keyProbe(key, [OPERATOR], input, otherId);
+    const insert = jest.fn(async (_tx: unknown, { id }: { id: string }): Promise<WarehouseRow> => ({
+      id,
+      name: input.name,
+      organizationId: ORG,
+      latitude: input.location?.latitude ?? null,
+      longitude: input.location?.longitude ?? null,
+      status: 'ACTIVE',
+      createdBy: USER,
+      createdAt,
+      updatedAt: createdAt,
+      version: 1,
+    }));
+    const find = jest.fn();
+    const enqueue = jest.fn();
+    const service = new WarehouseService(
+      { insert, find } as unknown as WarehouseRepository,
+      p.access,
+      { enqueue } as never,
+      new CommandRunner(p.prisma, {} as never, env),
+    );
+    const controller = new WarehouseController(service, p.store);
+    const invoke = (context = p.context, requestHeaders = headers): Promise<WarehouseView> =>
+      runWithContext(context, () => controller.create(input, requestHeaders));
+    return { ...p, service, invoke, insert, enqueue, find };
+  }
+
+  // Capture what the real command transaction writes, then simulate a duplicate key.
+  async function complete(input: CreateWarehouseDto = dto) {
+    const p = warehouseProbe(input, 'retained');
+    p.create.mockResolvedValueOnce(undefined);
+    p.tx.$queryRaw.mockResolvedValue([{ held: 1 }]);
+    p.tx.$queryRawUnsafe.mockResolvedValue([{ now: createdAt }]);
+    const update = p.tx.idempotencyKey.updateMany.mockResolvedValue({ count: 1 });
+    const view = await p.invoke();
+    const row = (await p.insert.mock.results[0]!.value) as WarehouseRow;
+    p.find.mockResolvedValue(row);
+    const { data } = update.mock.calls[0]![0] as {
+      data: { responseBody: WarehouseView; responseStatus: number; claimToken: string };
+    };
+    expect(data.responseStatus).toBe(201);
+    expect(data.responseBody).toStrictEqual(view);
+    const retained = { ...p.stored, ...data };
+    p.read.mockResolvedValue(retained);
+    return { ...p, view, row, retained };
+  }
+
+  it.each(keys)('rejects another owner before touching a %s key', async (key) => {
+    const p = warehouseProbe({ ...dto, organizationId: OTHER }, key);
+    await expect(p.invoke()).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    p.expectNoKeyAccess();
+  });
+
+  it.each([dto, { name: dto.name }])(
+    'replays the exact original for %j once authorized',
+    async (input) => {
+      const p = await complete(input);
+      await expect(p.invoke()).resolves.toStrictEqual(p.view);
+      expect(p.view).not.toHaveProperty('createdBy');
+      expect(p.find).toHaveBeenCalledWith(ORG, p.view.id);
+      expect(p.insert).toHaveBeenCalledTimes(1);
+      expect(p.enqueue).toHaveBeenCalledTimes(1);
+      expect(p.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('refuses a revoked operator before looking up the retained key', async () => {
+    const p = await complete();
+    await expect(p.invoke({ ...p.context, roles: [] })).rejects.toMatchObject({
+      status: 403,
+      code: 'INSUFFICIENT_ROLE',
+    });
+    expect(p.create).toHaveBeenCalledTimes(1);
+    expect(p.read).not.toHaveBeenCalled();
+    expect(p.find).not.toHaveBeenCalled();
+  });
+
+  it.each([500, 200, null])('refuses retained status %s', async (responseStatus) => {
+    const p = await complete();
+    p.read.mockResolvedValue({ ...p.retained, responseStatus });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.find).not.toHaveBeenCalled();
+  });
+
+  it('rejects another visible warehouse even with identical creation details', async () => {
+    const p = await complete();
+    p.find.mockResolvedValue({ ...p.row, id: otherId });
+    p.read.mockResolvedValue({ ...p.retained, responseBody: { ...p.view, id: otherId } });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.find).not.toHaveBeenCalled();
+  });
+
+  it('rejects a completed response copied to another key or missing its binding', async () => {
+    const p = await complete();
+    await expect(
+      p.invoke(p.context, { 'idempotency-key': 'another-test-key' }),
+    ).rejects.toMatchObject(invalidReplay);
+    p.read.mockResolvedValue({ ...p.retained, claimToken: 'legacy-token' });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.find).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { privateField: 'private' },
+    { organizationId: OTHER },
+    { id: 'invalid' },
+    { name: 'other' },
+    { location: { ...location, extra: true } },
+    { location: null },
+    { status: 'CLOSED' },
+    { version: '1' },
+    { createdAt: endedAt.toISOString() },
+    { updatedAt: endedAt.toISOString() },
+  ])('refuses malformed or mismatched JSON %j independently of the binding', async (change) => {
+    const p = await complete();
+    const responseBody = { ...p.view, ...change };
+    p.read.mockResolvedValue({ ...p.retained, responseBody });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    await expect(
+      runWithContext(p.context, () => p.service.verifyReplay(dto, responseBody)),
+    ).rejects.toMatchObject(invalidReplay);
+    expect(p.find).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null,
+    { id: otherId },
+    { organizationId: OTHER },
+    { createdBy: 'USR_2' },
+    { name: 'other' },
+    { latitude: null },
+    { longitude: 0 },
+    { status: 'CLOSED' },
+    { version: 2 },
+    { createdAt: endedAt },
+    { updatedAt: endedAt },
+  ])('requires the original creation row despite a valid binding (%j)', async (change) => {
+    const p = await complete();
+    p.find.mockResolvedValue(change && { ...p.row, ...change });
+    await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
+    expect(p.find).toHaveBeenCalledWith(ORG, p.view.id);
+    expect(p.insert).toHaveBeenCalledTimes(1);
+    expect(p.enqueue).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe.each(['issue', 'release'] as const)('%s retained evidence', (command) => {
   it('only replays a transition from the requested version', async () => {

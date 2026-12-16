@@ -1,15 +1,22 @@
 import { Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
-import { InventoryAccess } from '../access/access';
+import { InventoryAccess, type Acting } from '../access/access';
 import { SERVICE_NAME } from '../config/env';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { inventoryCommandsTotal } from '../observability/metrics';
 import { CommandRunner } from '../shared/command-runner';
-import { pageOf, type CursorPage } from '../shared/dto';
+import { pageOf, warehouseIdSchema, type CursorPage } from '../shared/dto';
 import type { ClaimFence } from '../shared/idempotency';
-import type { CreateWarehouseDto, ListWarehousesQuery, WarehouseView } from './dto';
+import {
+  warehouseViewSchema,
+  type CreateWarehouseDto,
+  type ListWarehousesQuery,
+  type WarehouseView,
+} from './dto';
 import { toWarehouseView } from './views';
 import { WarehouseRepository } from './warehouse.repository';
+
+const INITIAL_VERSION = 1;
 
 /**
  * Warehouses (ADR-056 § 5): created by an operator of the organization that will own and operate
@@ -26,11 +33,11 @@ export class WarehouseService {
   ) {}
 
   /**
-   * Creates an ACTIVE warehouse owned by the organization the request acts for. A body that names
+   * Check before any key access and again at execution or replay. A body that names
    * another organization is refused `403` (ADR-056 § 5, negative test 5): the resource does not
    * exist yet, so there is nothing to hide behind a `404` — the caller simply may not act for it.
    */
-  async create(dto: CreateWarehouseDto, fence: ClaimFence<WarehouseView>): Promise<WarehouseView> {
+  assertCanCreate(dto: CreateWarehouseDto): Acting {
     const acting = this.access.assertOperator();
     if (dto.organizationId !== undefined && dto.organizationId !== acting.organizationId) {
       inventoryCommandsTotal.inc({
@@ -43,6 +50,11 @@ export class WarehouseService {
       );
     }
 
+    return acting;
+  }
+
+  async create(dto: CreateWarehouseDto, fence: ClaimFence<WarehouseView>): Promise<WarehouseView> {
+    const acting = this.assertCanCreate(dto);
     // The warehouse, its event and the stored answer in one transaction — the stock commands'
     // own (`CommandRunner`), so a pool with no connection left after the claim was taken is the
     // same retryable 409, never a 500. It writes no balance: no balance CHECK to translate.
@@ -88,8 +100,38 @@ export class WarehouseService {
     return pageOf(rows, query.limit, toWarehouseView);
   }
 
-  /** Whether the caller may still see this warehouse (the replay of a create). */
-  async assertVisible(id: string): Promise<void> {
-    await this.get(id);
+  /** Until warehouses gain a lifecycle (Q-108), the initial row is the creation record. */
+  async verifyReplay(dto: CreateWarehouseDto, stored: unknown): Promise<void> {
+    const { organizationId, userId } = this.assertCanCreate(dto);
+    const invalid = (): RastaError => RastaError.internal('Invalid stored warehouse creation');
+    const parsed = warehouseViewSchema.safeParse(stored);
+    if (!parsed.success) throw invalid();
+    const view = parsed.data;
+    if (
+      !warehouseIdSchema.safeParse(view.id).success ||
+      view.organizationId !== organizationId ||
+      view.name !== dto.name ||
+      view.location?.latitude !== dto.location?.latitude ||
+      view.location?.longitude !== dto.location?.longitude ||
+      view.version !== INITIAL_VERSION ||
+      view.updatedAt !== view.createdAt
+    )
+      throw invalid();
+
+    const row = await this.warehouses.find(organizationId, view.id);
+    if (
+      !row ||
+      row.id !== view.id ||
+      row.organizationId !== organizationId ||
+      row.createdBy !== userId ||
+      row.name !== view.name ||
+      row.latitude !== (view.location?.latitude ?? null) ||
+      row.longitude !== (view.location?.longitude ?? null) ||
+      row.status !== view.status ||
+      row.version !== view.version ||
+      row.createdAt.toISOString() !== view.createdAt ||
+      row.updatedAt.toISOString() !== view.updatedAt
+    )
+      throw invalid();
   }
 }

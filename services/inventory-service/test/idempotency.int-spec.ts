@@ -4,6 +4,7 @@ import { PrismaClient as Owner } from '../src/generated/prisma';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { databaseClock } from '../src/shared/clock';
 import { IdempotencyStore, hashRequest, idempotentRequest } from '../src/shared/idempotency';
+import { CREATE_WAREHOUSE_ENDPOINT } from '../src/warehouse/warehouse.controller';
 import { WarehouseService } from '../src/warehouse/warehouse.service';
 import { actor, client, key, orgAdmin, seedStock, startApi, type ApiHarness } from './api-helpers';
 import {
@@ -49,6 +50,35 @@ describe('idempotent stock commands', () => {
     await cleanup(organizations);
     await raw.$disconnect();
     await api.close();
+  });
+
+  it('replays a warehouse through JSONB and PostGIS and refuses a substituted response', async () => {
+    const organizationId = org();
+    const owner = client(api, orgAdmin(organizationId));
+    const k = key();
+    const body = { name: 'انبار نمونه', location: { latitude: 35.6892, longitude: 51.389 } };
+    const first = await owner.createWarehouse(body, k);
+    expect(first.status).toBe(201);
+    const retry = await owner.createWarehouse(body, k);
+    expect(retry.status).toBe(201);
+    expect(retry.body).toStrictEqual(first.body);
+    expect(retry.body).not.toHaveProperty('createdBy');
+
+    const second = await owner.createWarehouse(body, key());
+    expect(second.status).toBe(201);
+    expect(second.body.id).not.toBe(first.body.id);
+    const changed = await raw.idempotencyKey.updateMany({
+      where: { organizationId, endpoint: CREATE_WAREHOUSE_ENDPOINT, key: k },
+      data: { responseBody: second.body },
+    });
+    expect(changed.count).toBe(1);
+    const rejected = await owner.createWarehouse(body, k);
+    expect(rejected.status).toBe(500);
+    expect(JSON.stringify(rejected.body)).not.toContain(body.name);
+    expect(await raw.warehouse.count({ where: { organizationId } })).toBe(2);
+    expect(
+      await raw.outboxMessage.count({ where: { organizationId, eventName: 'WAREHOUSE_CREATED' } }),
+    ).toBe(2);
   });
 
   it('replays the same request’s answer and moves nothing again', async () => {

@@ -72,13 +72,15 @@ export class WarehouseController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<WarehouseView> {
     const request = idempotentRequest(headers);
+    this.warehouses.assertCanCreate(dto);
     const { result } = await this.idempotency.execute<WarehouseView>(
       CREATE_WAREHOUSE_ENDPOINT,
       request,
       dto,
       201,
       (fence) => this.warehouses.create(dto, fence),
-      (stored) => this.warehouses.assertVisible(stored.id),
+      (stored) => this.warehouses.verifyReplay(dto, stored),
+      { bindResponse: true },
     );
     return result;
   }
