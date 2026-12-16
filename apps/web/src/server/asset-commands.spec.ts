@@ -533,6 +533,13 @@ describe('writing', () => {
     manufactureYear: undefined,
   };
   const UPDATE = { assetTag: null, name: 'لودر' };
+  const EDITED = {
+    id: 'AST_1',
+    organizationId: 'ORG_1',
+    version: 5,
+    ...UPDATE,
+    serialNumber: 'SN-PRIVATE',
+  };
 
   it('registers with a POST, the submission id in the Idempotency-Key header, and keeps only the id', async () => {
     const { impl, calls } = recording(201, { id: 'AST_1', serialNumber: 'SN-SECRET', extra: 1 });
@@ -550,16 +557,102 @@ describe('writing', () => {
   });
 
   it('edits with a PATCH to the percent-encoded id', async () => {
-    const { impl, calls } = recording(200, { id: 'AST_1' });
+    const { impl, calls } = recording(200, { ...EDITED, id: 'AST/1 x' });
 
     const result = await updateAsset(SESSION, 'AST/1 x', UPDATE, 4, 'sub_abc', impl);
 
-    expect(result).toMatchObject({ kind: 'CREATED', data: { id: 'AST_1' } });
+    expect(result).toEqual({
+      kind: 'CREATED',
+      data: { id: 'AST/1 x' },
+      correlationId: expect.any(String),
+    });
     expect(calls[0].url).toBe('http://gateway.test:3000/v1/assets/AST%2F1%20x');
     expect(calls[0].method).toBe('PATCH');
     expect(calls[0].headers['idempotency-key']).toBe('sub_abc');
+    expect(calls[0].headers['x-organization-id']).toBe('ORG_1');
+    expect(calls[0].headers['authorization']).toBe(`Bearer ${SESSION.accessToken}`);
     // Only what changed, and the version it was changed from.
     expect(calls[0].body).toEqual({ ...UPDATE, expectedVersion: 4 });
+  });
+
+  it('confirms a no-op at the original version using the stored spelling of each field', async () => {
+    const parsed = parseUpdateAssetForm(
+      {
+        name: '  ماشين   يك ',
+        assetTag: 'Ａ-كـيى   ۱۲٣',
+        manufacturer: ' شركت ',
+        model: ' X-ي  ۲ ',
+        manufactureYear: '۱۴۰۲',
+      },
+      ['name', 'assetTag', 'manufacturer', 'model', 'manufactureYear'],
+    );
+    if (!parsed.ok) throw new Error('Expected a valid edit');
+    const { impl, calls } = recording(200, {
+      ...EDITED,
+      version: 4,
+      name: 'ماشین یک',
+      assetTag: 'A-کیی 123',
+      manufacturer: 'شرکت',
+      model: 'X-ي  ۲',
+      manufactureYear: 1402,
+    });
+    const result = await updateAsset(SESSION, 'AST_1', parsed.request, 4, 'sub_abc', impl);
+    expect(result).toEqual({
+      kind: 'CREATED',
+      data: { id: 'AST_1' },
+      correlationId: expect.any(String),
+    });
+    expect(calls[0].body).toMatchObject({ assetTag: 'Ａ-كـيى   ۱۲٣' });
+  });
+
+  it.each([
+    ['missing asset id', { id: undefined }],
+    ['wrong asset', { id: 'AST_2' }],
+    ['other tenant', { organizationId: 'ORG_2' }],
+    ['missing tenant', { organizationId: undefined }],
+    ['missing version', { version: undefined }],
+    ['stale version', { version: 3 }],
+    ['version jump', { version: 6 }],
+    ['fractional version', { version: 4.5 }],
+    ['string version', { version: '5' }],
+    ['missing name', { name: undefined }],
+    ['wrong name on a claimed no-op', { version: 4, name: 'جرثقیل' }],
+    ['missing clear', { assetTag: undefined }],
+    ['ignored clear', { assetTag: 'A-1' }],
+  ] as const)('leaves a PATCH with %s unconfirmed', async (_reason, override) => {
+    const { impl } = recording(200, { ...EDITED, ...override });
+    expect(await updateAsset(SESSION, 'AST_1', UPDATE, 4, 'sub_abc', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    ['id alone', UPDATE, 4, { id: 'AST_1' }],
+    ['empty edit', {}, 4, EDITED],
+    ['invalid baseline', UPDATE, 0, { ...EDITED, version: 1 }],
+  ] as const)('cannot confirm a PATCH with %s', async (_reason, request, version, reply) => {
+    const { impl } = recording(200, reply);
+    expect(await updateAsset(SESSION, 'AST_1', request, version, 'sub_abc', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    ['assetTag', { assetTag: 'A-۱' }, { assetTag: 'a-1' }],
+    ['manufacturer', { manufacturer: 'شرکت' }, { manufacturer: 'دیگر' }],
+    ['model', { model: 'X-ي' }, { model: 'X-ی' }],
+    ['manufactureYear', { manufactureYear: 1402 }, { manufactureYear: '1402' }],
+    ['manufacturer clear', { manufacturer: null }, { manufacturer: '' }],
+    ['model clear', { model: null }, { model: 'X' }],
+    ['manufactureYear clear', { manufactureYear: null }, { manufactureYear: 1402 }],
+  ] as const)('requires the submitted %s to match exactly', async (_field, request, reply) => {
+    const { impl } = recording(200, { ...EDITED, ...reply });
+    expect(await updateAsset(SESSION, 'AST_1', request, 4, 'sub_abc', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
   });
 
   it('puts a 400 detail on the field, including one inside `location`', async () => {

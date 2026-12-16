@@ -11,7 +11,12 @@ import {
   type UpdateAssetField,
   type UpdateAssetFormValues,
 } from '@/lib/asset-form-fields';
-import { normalizePersianText, toLatinDigits, toPersianDigits } from '@/lib/format';
+import {
+  normalizePersianLetters,
+  normalizePersianText,
+  toLatinDigits,
+  toPersianDigits,
+} from '@/lib/format';
 
 import { BIDI_CONTROL } from './drivers';
 import { signPayload, verifyPayload } from './signed-payload';
@@ -397,6 +402,56 @@ export const UPDATE_ASSET_FIELD_MAPPING: FieldMapping<UpdateAssetField> = {
   },
 };
 
+// Mirror asset-service's canonicalIdentifier only when checking the stored tag.
+// Case, punctuation and ZWNJ remain significant. The request keeps its original spelling.
+function storedAssetTag(tag: string): string {
+  return toLatinDigits(normalizePersianLetters(tag.normalize('NFKC')))
+    .replace(/ـ/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function updateConfirmation(
+  assetId: string,
+  organizationId: string | null,
+  request: UpdateAssetRequest,
+  expectedVersion: number,
+): z.ZodType<WrittenAsset> {
+  // The form already normalized display text, trimmed the model and parsed the year.
+  // Require each submitted value, including explicit nulls, without checking untouched fields.
+  const fields: Partial<Record<UpdateAssetField, z.ZodType>> = {};
+  for (const field of UPDATE_ASSET_FIELDS) {
+    const value = request[field];
+    if (value === undefined) continue;
+    fields[field] = z.literal(
+      field === 'assetTag' && typeof value === 'string' ? storedAssetTag(value) : value,
+    );
+  }
+  if (
+    !Object.keys(fields).length ||
+    !Number.isSafeInteger(expectedVersion) ||
+    expectedVersion < 1
+  ) {
+    return z.never();
+  }
+
+  return z
+    .object({
+      ...fields,
+      id: z.string().min(1),
+      organizationId: z.string().min(1),
+      version: z.number().int().min(1),
+    })
+    .refine(
+      (asset) =>
+        asset.id === assetId &&
+        asset.organizationId === organizationId &&
+        // A no-op keeps the version. An actual edit increments it exactly once.
+        (asset.version === expectedVersion || asset.version === expectedVersion + 1),
+    )
+    .transform(({ id }) => ({ id }));
+}
+
 export function updateAsset(
   session: WebSession,
   assetId: string,
@@ -415,7 +470,7 @@ export function updateAsset(
     // restore what somebody else changed.
     body: { ...request, expectedVersion },
     submissionId,
-    schema: responseSchema,
+    schema: updateConfirmation(assetId, session.organizationId, request, expectedVersion),
     mapping: UPDATE_ASSET_FIELD_MAPPING,
     fetchImpl,
   });
