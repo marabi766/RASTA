@@ -27,6 +27,7 @@ import {
   type ObligationFunds,
   type ObligationTerms,
   type TransactionDetailView,
+  type TransactionView,
 } from '../economic/economic.client';
 import { SERVICE_NAME } from '../config/env';
 import {
@@ -321,6 +322,21 @@ function obligationTermsOf(order: Awaited<ReturnType<OrderService['describe']>>)
     totalAmountMinor: BigInt(order.totalAmountMinor),
     currency: order.currency,
   };
+}
+
+function holdDifferences(
+  order: Awaited<ReturnType<OrderService['describe']>>,
+  transaction: TransactionView,
+): string[] {
+  const differ = termsDiffer(obligationTermsOf(order), transaction);
+  if (
+    typeof transaction.id !== 'string' ||
+    !transaction.id.trim() ||
+    (order.economicTransactionId != null && transaction.id !== order.economicTransactionId)
+  ) {
+    differ.push('transactionId');
+  }
+  return differ;
 }
 
 /** Untrusted financial evidence leaves the call open for another owner read. */
@@ -709,6 +725,39 @@ export function createActivities(deps: ActivityDependencies) {
     );
   }
 
+  async function verifyHold(orderId: string, transactionId: string): Promise<HeldResult> {
+    if (typeof transactionId !== 'string' || !transactionId.trim()) {
+      throw invalidEvidence('createObligation');
+    }
+    return asSystemFor(orderId, async (order) => {
+      const now = await deps.economic.readObligation({
+        orderId: order.id,
+        transactionId,
+        buyerOrganizationId: order.buyerOrganizationId,
+        correlationId: order.correlationId,
+      });
+      if (
+        now &&
+        (now.id !== transactionId ||
+          holdDifferences(order, now).length > 0 ||
+          !KNOWN_OBLIGATION_STATES.has(now.status))
+      ) {
+        throw invalidEvidence('createObligation');
+      }
+      if (now && heldProofMissing(now)) throw heldProofUnavailable(order.id, now.id);
+      const funds = now ? fundsOf(now) : 'UNPROVEN';
+      if (funds === 'HELD') return { transactionId };
+      logger.error(
+        `Order ${order.id}: its obligation ${transactionId} is ${now?.status ?? 'not found as its own'} ` +
+          `at economic-service (funds ${funds}); the hold is not adopted`,
+      );
+      throw ApplicationFailure.nonRetryable(
+        `economic-service does not hold order ${order.id}'s obligation now (funds ${funds})`,
+        'OBLIGATION_NOT_HELD',
+      );
+    });
+  }
+
   return {
     /**
      * Creates the obligation and holds the funds, in one call (ADR-040) —
@@ -722,8 +771,8 @@ export function createActivities(deps: ActivityDependencies) {
      * answer: adopting that id recorded FUNDS_HELD and published
      * ORDER_FUNDS_HELD for money back with the buyer (review of #334
      * round 3, F2). So whatever the step answers is checked against the
-     * obligation as economic-service has it now, outside the step's record,
-     * on every attempt. Not HELD: a non-retryable `OBLIGATION_NOT_HELD`, and
+     * obligation as economic-service has it now, before recording a new answer
+     * and on every replay. Not HELD: a non-retryable `OBLIGATION_NOT_HELD`, and
      * the workflow's recovery (`findObligation`) names the status and stops.
      * HELD from a release too old to say whether it is proven: retryable, and
      * that recovery waits for one that can (`heldProofUnavailable`).
@@ -736,7 +785,7 @@ export function createActivities(deps: ActivityDependencies) {
      */
     async createObligation(orderId: string, holdNotAfter?: string): Promise<HeldResult> {
       // The hold's intent, keyed by the order (#836 r1 R2): a create that times out may
-      // commit after the saga stopped looking, so only its own answer, a refusal proving
+      // commit after the saga stopped looking, so only a verified hold, a refusal proving
       // it held nothing, or a lookup that finds the obligation (`findObligation`) ends it.
       // An empty lookup, the order's terminal status or the record's age never does: a
       // create delayed before its claim can still commit, and economic-service's
@@ -748,12 +797,13 @@ export function createActivities(deps: ActivityDependencies) {
       // never goes, and nothing could close it again. A count with no record after it (the
       // opening failed, or was superseded) is a send that never left: it only keeps a
       // later refusal from being proof.
-      const sending: { opening?: Opening } = {};
+      let opening: Opening | undefined;
       const held = await economicStep(orderId, 'createObligation', async (order) => {
-        if (order.economicTransactionId) {
+        if (order.economicTransactionId != null) {
           // A retry after the call succeeded but the recording did not. The
           // obligation exists; do not create a second one.
-          return { transactionId: order.economicTransactionId };
+          opening = await openCall(orderId, 'createObligation', orderId);
+          return verifyHold(orderId, order.economicTransactionId);
         }
         // An attempt that outlived its worker's timeout, running on past the end of the
         // saga's wait: nobody would read its answer. Not proof: the saga learns nothing.
@@ -789,7 +839,7 @@ export function createActivities(deps: ActivityDependencies) {
         }
         const deadline = claim.holdNotAfter;
         const sent = await openCall(orderId, 'createObligation', orderId);
-        sending.opening = sent;
+        opening = sent;
 
         const sentAt = Date.now();
         const transaction = await deps.economic
@@ -857,35 +907,14 @@ export function createActivities(deps: ActivityDependencies) {
             }
             throw proven ? provenIfListed(refusal) : refusal;
           });
-        return { transactionId: transaction.id };
+        return verifyHold(orderId, transaction.id);
       });
-      // Answered. An answer without a send of this attempt (the id already on the order,
-      // the step's own record) still answers the record an earlier attempt opened.
-      await confirmCall(
-        orderId,
-        'createObligation',
-        orderId,
-        sending.opening ?? (await openCall(orderId, 'createObligation', orderId)),
-      );
-      await asSystemFor(orderId, async (order) => {
-        const now = await deps.economic.readObligation({
-          orderId: order.id,
-          transactionId: held.transactionId,
-          buyerOrganizationId: order.buyerOrganizationId,
-          correlationId: order.correlationId,
-        });
-        if (now && heldProofMissing(now)) throw heldProofUnavailable(order.id, now.id);
-        const funds = now ? fundsOf(now) : 'UNPROVEN';
-        if (funds === 'HELD') return;
-        logger.error(
-          `Order ${order.id}: its obligation ${held.transactionId} is ${now?.status ?? 'not found as its own'} ` +
-            `at economic-service (funds ${funds}); the hold is not adopted`,
-        );
-        throw ApplicationFailure.nonRetryable(
-          `economic-service does not hold order ${order.id}'s obligation now (funds ${funds})`,
-          'OBLIGATION_NOT_HELD',
-        );
-      });
+      // A recorded step bypassed the callback. Its id is a hint, never proof of a live hold.
+      if (!opening) {
+        opening = await openCall(orderId, 'createObligation', orderId);
+        await verifyHold(orderId, held.transactionId);
+      }
+      await confirmCall(orderId, 'createObligation', orderId, opening);
       return held;
     },
 
@@ -926,8 +955,7 @@ export function createActivities(deps: ActivityDependencies) {
             correlationId: order.correlationId,
           });
           if (found.length === 0) return null;
-          const terms = obligationTermsOf(order);
-          const own = found.find((transaction) => termsDiffer(terms, transaction).length === 0);
+          const own = found.find((transaction) => holdDifferences(order, transaction).length === 0);
           if (own) {
             // The order's own obligation exists, whatever its status: no create
             // for this order is in doubt any more (#836 r1 R2). A row on other
@@ -949,7 +977,7 @@ export function createActivities(deps: ActivityDependencies) {
             return { notHeld: true, transactionId: own.id, status: own.status, funds };
           }
           const differ = [
-            ...new Set(found.flatMap((transaction) => termsDiffer(terms, transaction))),
+            ...new Set(found.flatMap((transaction) => holdDifferences(order, transaction))),
           ];
           logger.error(
             `Order ${order.id}: economic-service holds ${found.length} obligation(s) naming it on ` +
