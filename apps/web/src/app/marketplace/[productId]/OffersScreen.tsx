@@ -119,6 +119,10 @@ function SortControl({
   );
 }
 
+function confirmedForOrder(offer: Offer, standing: OfferSupplierState): boolean {
+  return offer.supplierQualification === 'QUALIFIED' && standing === 'QUALIFIED';
+}
+
 function OfferRows({
   offers,
   productKind,
@@ -206,6 +210,9 @@ function OfferRows({
                     status={STANDING_BADGE[state]}
                     label={offerSupplierStateLabel(state)}
                   />
+                  {productKind === 'GOOD' && !confirmedForOrder(offer, state) && (
+                    <div className="text-xs text-content-muted">فقط برای مقایسه</div>
+                  )}
                 </td>
               </tr>
             );
@@ -233,13 +240,12 @@ function OrderSection({
 }) {
   // A plain link back to this page: a full navigation, so a new submission id is minted.
   const newOrderHref = `/marketplace/${encodeURIComponent(productId)}`;
-  // Keep the full comparison visible, but only sign offers with confirmed standing.
-  const orderable = offers.items.filter(
-    ({ supplierOrganizationId }) =>
-      supplierOrganizationId !== ordering.organizationId &&
-      offerSupplierStanding(supplierOrganizationId, suppliers.get(supplierOrganizationId)).state ===
-        'QUALIFIED',
-  );
+  // Both the catalogue and the independent directory must confirm a new order.
+  const orderable = offers.items.filter((offer) => {
+    const id = offer.supplierOrganizationId;
+    if (id === ordering.organizationId) return false;
+    return confirmedForOrder(offer, offerSupplierStanding(id, suppliers.get(id)).state);
+  });
 
   return (
     <Section headingId="place-order" title="سفارش از یکی از پیشنهادها">

@@ -27,7 +27,7 @@ const OFFER = (id: string, supplier: string): Offer => ({
   leadTimeDays: 5,
   minimumQuantity: 1,
   version: 1,
-  supplierQualification: 'UNAVAILABLE',
+  supplierQualification: 'QUALIFIED',
 });
 
 const PRODUCT: Product = {
@@ -197,11 +197,35 @@ describe('the order section', () => {
     status: 'SUSPENDED',
   };
 
-  it('only signs and presents confirmed external suppliers for new orders', () => {
+  it.each(['UNAVAILABLE', 'UNKNOWN'])(
+    'keeps an %s offer comparison-only even with a qualified directory entry',
+    (supplierQualification) => {
+      const stampOffer = jest.fn(ORDERING.stampOffer);
+      const { getByRole, queryByRole } = screen(page({ ...first, supplierQualification }), {
+        ...ORDERING,
+        stampOffer,
+      });
+      expect(getByRole('table')).toHaveTextContent('بازرگانی البرز');
+      expect(stampOffer).not.toHaveBeenCalled();
+      expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+      expect(getByRole('table')).toHaveTextContent('فقط برای مقایسه');
+    },
+  );
+
+  it('only signs and presents external offers confirmed by both sources for new orders', () => {
     const stampOffer = jest.fn(ORDERING.stampOffer);
     const valid = OFFER('OFR_5', 'ORG_5');
+    const unavailable = { ...OFFER('OFR_6', 'ORG_6'), supplierQualification: 'UNAVAILABLE' };
     const { getByRole, getByText } = screen(
-      page(first, OFFER('OFR_2', 'ORG_2'), OFFER('OFR_3', 'ORG_3'), OFFER('OFR_4', 'ORG_4'), valid),
+      page(
+        first,
+        OFFER('OFR_2', 'ORG_2'),
+        OFFER('OFR_3', 'ORG_3'),
+        OFFER('OFR_4', 'ORG_4'),
+        valid,
+        unavailable,
+        OFFER('OFR_OWN', ORDERING.organizationId),
+      ),
       { ...ORDERING, stampOffer },
       undefined,
       undefined,
@@ -210,6 +234,8 @@ describe('the order section', () => {
         ['ORG_2', { ...qualified('ORG_2'), qualifiedFor: [] }],
         ['ORG_3', qualified('ORG_5')],
         ['ORG_5', qualified('ORG_5')],
+        ['ORG_6', qualified('ORG_6')],
+        [ORDERING.organizationId, qualified(ORDERING.organizationId)],
       ]),
     );
     expect(getByText('معلق')).toBeInTheDocument();
