@@ -1489,3 +1489,84 @@ describe('organization aggregation settings', () => {
     expect(await submitAggregationSetting(null, form)).toMatchObject({ kind: 'UNCONFIRMED' });
   });
 });
+
+describe('buyer quotation review', () => {
+  const receivedAt = '2026-12-17T08:00:00.000Z';
+  const openedRfq = { ...rfq, closedAt: rfq.quotationClosingAt, version: 3, status: 'EVALUATING' };
+  const bid = {
+    receivedAt,
+    quotationId: 'QOT-1',
+    supplierOrganizationId: 'ORG-B',
+    status: 'SUBMITTED',
+    content: {
+      unitPriceMinor: '9007199254740993',
+      answers: [{ criterionCode: 'QUALITY', answer: '<private-answer>' }],
+      note: 'private-note',
+    },
+  };
+  const review = { rfqId: rfq.id, count: 1, opened: true, items: [bid] };
+  const query = (): Query => ({ ctx: pageContext(buyer), side: 'BUYER', review: '1' });
+  it('requires explicit review in the acting organization and reads only receipt times before opening', async () => {
+    answer(rfq);
+    expect(await detail()).toContain('review=1');
+    expect(gateway).toHaveBeenCalledTimes(1);
+    answer(rfq);
+    answer({ ...review, opened: false, items: [{ receivedAt }] });
+    const html = await detail(query());
+    expect(html).toContain('زمان دریافت پیشنهاد');
+    expect(html).not.toMatch(/ORG-B|QOT-1|private-answer|sealed-marker|قیمت واحد/);
+    const [url, init] = gateway.mock.calls[2]!;
+    expect(String(url)).toBe('http://gateway.test:3000/v1/rfqs/RFQ-1/quotations');
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
+    expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-A');
+  });
+  it('renders authorized content with isolated text and exact whole rials', async () => {
+    answer(openedRfq);
+    answer(review);
+    const html = await detail(query());
+    expect(html).toContain('ORG-B');
+    expect(html).toContain('&lt;private-answer&gt;');
+    expect(html).toContain('private-note');
+    expect(html).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳');
+  });
+  it.each([
+    [rfq, review],
+    [rfq, { ...review, opened: false }],
+    [openedRfq, { ...review, rfqId: 'RFQ-2' }],
+    [openedRfq, { ...review, count: 2 }],
+    [openedRfq, { ...review, items: [{ ...bid, status: 'WITHDRAWN' }] }],
+    [
+      openedRfq,
+      {
+        ...review,
+        items: [{ ...bid, content: { ...bid.content, unitPriceMinor: '9223372036854775807' } }],
+      },
+    ],
+    [
+      openedRfq,
+      {
+        ...review,
+        items: [
+          {
+            ...bid,
+            content: {
+              ...bid.content,
+              answers: [{ criterionCode: 'OTHER', answer: 'private-answer' }],
+            },
+          },
+        ],
+      },
+    ],
+  ])('fails closed on an inconsistent response %#', async (row, data) => {
+    answer(row);
+    answer(data);
+    const html = await detail(query());
+    expect(html).toContain('بررسی پیشنهادها ممکن نشد');
+    expect(html).not.toMatch(/private-answer|private-note|ORG-B|QOT-1/);
+  });
+  it('does not request quotations with a different context tag', async () => {
+    answer(openedRfq);
+    await detail({ ...query(), ctx: pageContext(supplier) });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+});

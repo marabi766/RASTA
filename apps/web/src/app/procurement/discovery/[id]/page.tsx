@@ -22,12 +22,12 @@ import {
 import { Fact, formatCount, ProcurementTime } from '../../ProcurementFacts';
 import { ProcurementReadError } from '../../ProcurementReadError';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
-import { formatScaledDecimal } from '@/lib/format';
+import { formatScaledDecimal, formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { mintRfqCancelOptions, type RfqCancelOptions } from '@/server/rfq-cancel';
 import { mintRfqClose, type RfqCloseFields } from '@/server/rfq-close';
-import { fetchRfq, type RfqDetail } from '@/server/rfqs';
-import { pageContext, pageParams } from '@/server/page-context';
+import { canRequestReview, fetchBuyerQuotations, fetchRfq, type RfqDetail } from '@/server/rfqs';
+import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import { actingScope, actingOrganizationId } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
@@ -95,17 +95,45 @@ export default async function RfqPage(props: {
             correlationId={result.correlationId}
           />
         ) : (
-          <RfqDetails
-            rfq={result.data}
-            quotation={
-              side === 'SUPPLIER' && canAccessQuotation(session)
-                ? await readQuotation(session, result.data)
-                : undefined
-            }
-            cancelOptions={side === 'BUYER' ? mintRfqCancelOptions(session, result.data) : null}
-            closeFields={mintRfqClose(session, result.data)}
-            showWindow={side === 'BUYER' && views.includes('aggregations')}
-          />
+          <>
+            {' '}
+            <RfqDetails
+              rfq={result.data}
+              quotation={
+                side === 'SUPPLIER' && canAccessQuotation(session)
+                  ? await readQuotation(session, result.data)
+                  : undefined
+              }
+              cancelOptions={side === 'BUYER' ? mintRfqCancelOptions(session, result.data) : null}
+              closeFields={mintRfqClose(session, result.data)}
+              showWindow={side === 'BUYER' && views.includes('aggregations')}
+            />
+            {side === 'BUYER' && canRequestReview(session, result.data) && (
+              <Section
+                headingId="rfq-review"
+                title="بررسی پیشنهادهای دریافتی"
+                description="هر بار مشاهده ثبت می‌شود. تا پیش از گشایش فقط تعداد و زمان دریافت پیشنهادهای فعال نمایش داده می‌شود."
+              >
+                {query.review === '1' ? (
+                  <BuyerQuotations
+                    rfq={result.data}
+                    result={await fetchBuyerQuotations(session, result.data)}
+                  />
+                ) : (
+                  <ButtonLink
+                    href={
+                      pageHref(session, `/procurement/discovery/${encodeURIComponent(id)}`, {
+                        side: 'BUYER',
+                        review: '1',
+                      }) + '#rfq-review'
+                    }
+                  >
+                    مشاهده پیشنهادها
+                  </ButtonLink>
+                )}
+              </Section>
+            )}
+          </>
         )}
       </div>
     </AppShell>
@@ -222,5 +250,76 @@ function RfqDetails({
         </Section>
       )}
     </div>
+  );
+}
+
+function BuyerQuotations({
+  rfq,
+  result,
+}: {
+  rfq: RfqDetail;
+  result: Awaited<ReturnType<typeof fetchBuyerQuotations>>;
+}): React.JSX.Element {
+  if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
+    return (
+      <ProcurementReadError
+        description="بررسی پیشنهادها ممکن نشد. صفحه را تازه کنید."
+        correlationId={result.correlationId}
+      />
+    );
+  if (result.kind !== 'OK')
+    return <Alert tone="warning">دسترسی به پیشنهادهای این استعلام امکان‌پذیر نیست.</Alert>;
+  const { data } = result;
+  if (!data.count) return <p>پیشنهاد فعالی ثبت نشده است.</p>;
+  return (
+    <>
+      <p>تعداد پیشنهادهای فعال: {formatCount(data.count)}</p>
+      <ol className="flex flex-col gap-3">
+        {data.opened
+          ? data.items.map((item) => (
+              <li
+                key={item.quotationId}
+                className="rounded-lg border border-border p-3 wrap-anywhere"
+              >
+                <dl className="grid gap-3 sm:grid-cols-2">
+                  <Fact label="شناسه تأمین‌کننده">
+                    <Identifier>{item.supplierOrganizationId}</Identifier>
+                  </Fact>
+                  <Fact label="شناسه پیشنهاد">
+                    <Identifier>{item.quotationId}</Identifier>
+                  </Fact>
+                  <Fact label="زمان دریافت">
+                    <ProcurementTime value={item.receivedAt} />
+                  </Fact>
+                  <Fact label="قیمت واحد">
+                    <bdi>{formatMoney(item.content.unitPriceMinor)}</bdi>
+                  </Fact>
+                </dl>
+                {item.content.answers.map((answer) => (
+                  <p key={answer.criterionCode} className="mt-2 whitespace-pre-wrap">
+                    <strong>
+                      <IsolatedText>
+                        {rfq.criteria.find((c) => c.code === answer.criterionCode)?.label ??
+                          answer.criterionCode}
+                      </IsolatedText>
+                    </strong>{' '}
+                    — <IsolatedText>{answer.answer}</IsolatedText>
+                  </p>
+                ))}
+                {item.content.note && (
+                  <p className="mt-2 whitespace-pre-wrap">
+                    یادداشت تأمین‌کننده — <IsolatedText>{item.content.note}</IsolatedText>
+                  </p>
+                )}
+              </li>
+            ))
+          : data.items.map(({ receivedAt }, index) => (
+              <li key={index}>
+                زمان دریافت پیشنهاد {formatCount(index + 1)} —{' '}
+                <ProcurementTime value={receivedAt} />
+              </li>
+            ))}
+      </ol>
+    </>
   );
 }

@@ -1,4 +1,11 @@
-import { RFQ_STATES, PROCUREMENT_NATURES, organizationIdSchema, plainText } from '@rasta/contracts';
+import {
+  ID_PREFIXES,
+  seedIdSchema,
+  RFQ_STATES,
+  PROCUREMENT_NATURES,
+  organizationIdSchema,
+  plainText,
+} from '@rasta/contracts';
 import { MAX_QUANTITY } from '@/lib/demand-commands';
 import { z } from 'zod';
 import type { ReadResult } from './assets';
@@ -9,7 +16,7 @@ import { utcInstant } from './instant';
 import { compareRfqInstants, validRfqWindow } from './rfq-instant';
 import { aggregationIdSchema, discoveryCursorSchema, rfqIdSchema } from './rfq-links';
 import type { WebSession } from './session';
-import { actingOrganizationId, tenantCredential } from './session-organization';
+import { actingOrganizationId, sessionAuthority, tenantCredential } from './session-organization';
 
 export type RfqSide = 'BUYER' | 'SUPPLIER';
 // Project only fields shown in discovery. Quotes, free-text cancellation
@@ -204,5 +211,79 @@ export function fetchRfq(
     side,
     (row, authorizeAndRedact) => row.id === id && authorizeAndRedact(row),
     'NOT_FOUND',
+  );
+}
+
+// ADR-070 §4. Reject unexpected fields, especially on the sealed projection.
+const MAX_TOTAL_MINOR = 9_223_372_036_854_775_807n;
+const MAX_RESPONSE_LENGTH = 2000;
+const responseText = plainText()
+  .min(1)
+  .refine((text) => Array.from(text).length <= MAX_RESPONSE_LENGTH);
+const receiptTime = z.strictObject({ receivedAt: utcInstant });
+const reviewed = receiptTime.extend({
+  quotationId: seedIdSchema(ID_PREFIXES.quotation),
+  supplierOrganizationId: organizationIdSchema,
+  status: z.literal('SUBMITTED'),
+  content: z.strictObject({
+    unitPriceMinor: z.string().regex(/^[1-9][0-9]{0,18}$/),
+    answers: z
+      .array(z.strictObject({ criterionCode: criterion.shape.code, answer: responseText }))
+      .min(1)
+      .max(MAX_CRITERIA),
+    note: responseText.optional(),
+  }),
+});
+const quotationList = z.strictObject({ rfqId: rfqIdSchema, count: z.number().int().nonnegative() });
+const reviewSchema = z.discriminatedUnion('opened', [
+  quotationList.extend({ opened: z.literal(false), items: z.array(receiptTime) }),
+  quotationList.extend({ opened: z.literal(true), items: z.array(reviewed) }),
+]);
+export type BuyerReview = z.infer<typeof reviewSchema>;
+
+// The service checks configured roles and fresh memberships on every request.
+export function canRequestReview(session: WebSession, rfq: RfqDetail): boolean {
+  const authority = sessionAuthority(session);
+  return (
+    authority !== null &&
+    actingOrganizationId(session) === rfq.organizationId &&
+    discoveryViews(session).includes('buyer') &&
+    !authority.roles.some((role) =>
+      ['AUDITOR', 'UNION_ADMIN', 'SYSTEM_ADMIN', 'SUPPLIER'].includes(role),
+    )
+  );
+}
+
+export async function fetchBuyerQuotations(
+  session: WebSession,
+  rfq: RfqDetail,
+): Promise<ReadResult<BuyerReview>> {
+  if (!canRequestReview(session, rfq) || !rfqIdSchema.safeParse(rfq.id).success)
+    return { kind: 'FORBIDDEN' };
+  return read(
+    session,
+    `/v1/rfqs/${encodeURIComponent(rfq.id)}/quotations`,
+    reviewSchema,
+    'BUYER',
+    (data) => {
+      const opened = ['EVALUATING', 'EVALUATED', 'AWARDED'].includes(rfq.status);
+      if (data.rfqId !== rfq.id || data.opened !== opened || data.count !== data.items.length)
+        return false;
+      if (!data.opened) return true;
+      return (
+        new Set(data.items.map((item) => item.quotationId)).size === data.count &&
+        new Set(data.items.map((item) => item.supplierOrganizationId)).size === data.count &&
+        data.items.every(({ content, supplierOrganizationId }) => {
+          const codes = new Set(content.answers.map((answer) => answer.criterionCode));
+          return (
+            supplierOrganizationId !== rfq.organizationId &&
+            BigInt(content.unitPriceMinor) * BigInt(rfq.totalQuantity) <= MAX_TOTAL_MINOR &&
+            content.answers.length === rfq.criteria.length &&
+            rfq.criteria.every((c) => codes.has(c.code))
+          );
+        })
+      );
+    },
+    'MALFORMED',
   );
 }
