@@ -45,16 +45,22 @@ links and cursors, and the Persian demand links with RFQ enabled and disabled.
 Replaced grants, lost membership and excluded roles prevent protected reads.
 The close action rechecks the issuer grant even for an already signed form.
 
+The portal, procurement service and rewards share the profile schema in
+`packages/contracts/src/common/procurement-profile.ts`. It preserves opaque
+IDs such as `region:01` and `ناحیه:۰۱` verbatim. Empty IDs, whitespace, controls,
+format characters and unpaired surrogates invalidate the profile. The selection
+must contain at least one known module and no duplicates or unknown modules.
+`rfq` requires `procurement`. `return-shipments` requires both `parts` and
+`inventory`. Missing dependencies invalidate the entire selection.
+
+Only a valid selection containing both `procurement` and `rfq` enables RFQ
+links and automatic closure. Historical windows retain their stored links
+for re-enablement. Closing still requires a separate issuer check.
+
 **Integration blocker.** The pinned core loader is absent from this clone.
-The portal and procurement service share the procurement profile schema in
-`packages/contracts/src/common/procurement-profile.ts`. It accepts a lowercase
-province slug and a unique selection of `procurement`, `rfq` and `rewards`.
-Only the first two together enable RFQ links and automatic closure. A missing
-or malformed profile, legacy capability object, additional field or unknown
-module withholds links and pauses closure. Historical windows retain their
-stored links for re-enablement. Verify the fixtures, including mixed profiles,
-against the core loader on the combined branch and retain the separate issuer
-check for closing. Rebuild the gateway and repeat both journeys.
+Check both sets of fixtures in
+`packages/contracts/src/common/__tests__/procurement-profiles.json` against
+that loader on the combined branch. Rebuild the gateway and repeat both journeys.
 
 ## Running locally
 

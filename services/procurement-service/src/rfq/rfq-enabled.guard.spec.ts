@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
+import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
 import {
   AllExceptionsFilter,
   AUTH_OPTIONS,
@@ -583,6 +584,7 @@ it.each(['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'])(
 );
 
 it.each([
+  ...profiles.rejected.map((selection) => JSON.stringify(selection)),
   undefined,
   '{',
   profile('procurement'),
@@ -590,7 +592,7 @@ it.each([
   profile('rfq'),
   profile('procurement', 'rfq', 'unknown'),
   profile('rfq', 'procurement', 'rfq'),
-])('blocks every RFQ route without storage or replay for profile %s', async (raw) => {
+])('blocks every RFQ route without storage or replay for profile %#', async (raw) => {
   const { app, calls } = await start(raw);
   try {
     await request(app.getHttpServer()).get(detail).expect(401);
@@ -610,8 +612,12 @@ it.each([
   }
 });
 
-it.each([profile('procurement', 'rfq'), profile('rfq', 'rewards', 'procurement')])(
-  'allows authorized reads and replays while keeping tenant and role checks for %s',
+it.each([
+  ...profiles.accepted.map((selection) => JSON.stringify(selection)),
+  profile('procurement', 'rfq'),
+  profile('rfq', 'rewards', 'procurement'),
+])(
+  'allows authorized reads and replays while keeping tenant and role checks for profile %#',
   async (raw) => {
     const { app, execute } = await start(raw);
     try {

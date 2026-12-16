@@ -1,10 +1,12 @@
 /** @jest-environment node */
+import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
 import { fetchAggregation, fetchDemandAggregation } from './demands';
 import { globalRealmRoles } from './realm-roles';
 import { canIssueRfq } from './rfq-capability';
+import { provinceDiscoveryEnabled } from './rfq-discovery-policy';
 import { fetchRfq, fetchRfqs } from './rfqs';
 import type { WebSession } from './session';
 import { sessionRoles, UnresolvedSessionOrganization } from './session-organization';
@@ -256,7 +258,12 @@ it('rejects links on unissued windows even when RFQ is disabled', async () => {
   reply(invalid);
   expect((await fetchDemandAggregation(session, rfq)).kind).toBe('MALFORMED');
 });
+it.each(profiles.accepted)('enables RFQ discovery for opaque profile %#', (selection) => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify(selection);
+  expect(provinceDiscoveryEnabled()).toEqual({ procurement: true, rfq: true });
+});
 it.each([
+  ...profiles.rejected.map((selection) => JSON.stringify(selection)),
   '{',
   '{}',
   '{"capabilities":{"procurement":true,"rfq":true}}',
@@ -267,8 +274,9 @@ it.each([
   '{"provinceId":"test","modules":["procurement","rfq","extra"]}',
   '{"provinceId":"test","modules":["procurement","rfq"],"rfq":true}',
   '{"capabilities":{"procurement":true,"rfq":true,"buyer":false}}',
-])('fails closed for an invalid profile %s', async (raw) => {
+])('fails closed for invalid profile %#', async (raw) => {
   process.env.RASTA_PROVINCE_PROFILE = raw;
+  expect(provinceDiscoveryEnabled()).toEqual({ procurement: false, rfq: false });
   const gateway = reply(rfq);
   expect((await fetchAggregations(session)).kind).toBe('FORBIDDEN');
   expect((await fetchRfq(session, rfq.id)).kind).toBe('FORBIDDEN');

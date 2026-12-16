@@ -13,7 +13,9 @@ const provinceModule = z.enum([
 // Validate the full selection before any consumer tests its own opt-in.
 // Filtering unknown or duplicate modules could enable an invalid deployment.
 const selection = z.strictObject({
-  provinceId: z.string().regex(/^[\p{L}\p{N}][\p{L}\p{N}._-]*$/u),
+  // Opaque deployment key. Preserve punctuation and Unicode verbatim, but
+  // reject whitespace, controls, format characters and unpaired surrogates.
+  provinceId: z.string().regex(/^[^\s\p{Cc}\p{Cf}\p{Cs}]+$/u),
   modules: z
     .array(provinceModule)
     .min(1)

@@ -1,3 +1,4 @@
+import profiles from './__tests__/procurement-profiles.json';
 import { parseProcurementProfile } from './procurement-profile';
 
 const profile = { provinceId: 'test-1', modules: ['rewards', 'rfq', 'procurement'] };
@@ -39,18 +40,19 @@ it.each(['ir.yazd', 'Zone_42', '17', 'آزمایشی-۱'])('preserves opaque ID 
   expect(parseProcurementProfile(JSON.stringify(selection))).toEqual(selection);
 });
 
+it.each(profiles.accepted)('preserves the opaque profile at index %#', (selection) => {
+  expect(parseProcurementProfile(JSON.stringify(selection))).toEqual(selection);
+});
+
 it.each([
+  ...profiles.rejected.map((selection) => JSON.stringify(selection)),
   undefined,
   '',
   '{',
   'null',
   JSON.stringify([profile]),
-  JSON.stringify({ ...profile, provinceId: 'test/1' }),
-  JSON.stringify({ ...profile, provinceId: '.test' }),
   JSON.stringify({ ...profile, provinceId: 'test 1' }),
-  JSON.stringify({ ...profile, provinceId: 'test\n' }),
   JSON.stringify({ ...profile, provinceId: 17 }),
-  JSON.stringify({ ...profile, provinceId: 'آزمایشی\u202e' }),
   JSON.stringify({ ...profile, provinceId: ' ' }),
   JSON.stringify({ ...profile, modules: ['parts', 'rewards', 'parts'] }),
   JSON.stringify({ ...profile, modules: ['insurance', 'insurance', 'rewards'] }),

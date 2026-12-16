@@ -161,7 +161,7 @@ describe('provincial reward grants', () => {
     profile('parts', 'rewards', 'insurance', 'rfq'),
     profile('rewards', 'unknown'),
     profile('rewards', 'rewards'),
-    '{"provinceId":"-","modules":["rewards"]}',
+    JSON.stringify({ provinceId: 'region:\u200b01', modules: ['rewards'] }),
     '{"provinceId":"test","modules":"rewards"}',
     '{"provinceId":"test","modules":["rewards"],"extra":true}',
   ])('stays dormant without an explicit valid opt-in (%#)', async (raw) => {
@@ -194,6 +194,8 @@ describe('provincial reward grants', () => {
   });
 
   it.each([
+    { provinceId: '-', modules: ['rewards'] },
+    { provinceId: 'region:01', modules: ['procurement', 'rfq', 'rewards'] },
     { provinceId: 'ir.yazd', modules: ['inventory', 'rewards'] },
     { provinceId: 'Zone_42', modules: ['return-shipments', 'rewards', 'inventory', 'parts'] },
     { provinceId: 'test', modules: ['parts', 'rewards'] },
