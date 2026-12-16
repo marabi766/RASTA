@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAX_QUANTITY } from '@/lib/demand-commands';
 
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
@@ -53,26 +54,26 @@ const demandPageSchema = z.object({
   nextCursor: z.string().min(1).nullable(),
 });
 
-const aggregationSchema = z.object({
+export const aggregationSchema = z.object({
   id: z.string().min(1),
   organizationId: z.string().min(1),
   productId: z.string(),
-  status: z.string(),
+  status: z.enum(['OPEN', 'READY', 'RFQ_ISSUED', 'REFERRED', 'LAPSED', 'CANCELLED']),
   openedAt: utcInstant,
   closesAt: utcInstant,
-  totalQuantity: z.number().int().min(0),
+  totalQuantity: z.number().int().min(0).max(MAX_QUANTITY),
   demandCount: z.number().int().min(0),
   extensionCount: z.number().int().min(0),
   setting: z.object({
-    windowHours: z.number().int(),
-    minQuantity: z.number().int(),
-    shortfallPolicy: z.string(),
+    windowHours: z.number().int().min(1),
+    minQuantity: z.number().int().min(0).max(MAX_QUANTITY),
+    shortfallPolicy: z.enum(['EXTEND', 'REFER', 'CLOSE']),
     settingVersion: z.number().int().nullable(),
   }),
   closedAt: utcInstant.nullable(),
   cancelledAt: utcInstant.nullable(),
   cancelReason: z.string().nullable(),
-  rfqId: z.string().nullable(),
+  rfqId: z.string().min(1).nullable(),
   version: z.number().int().min(1),
 });
 export type AggregationRecord = z.infer<typeof aggregationSchema>;

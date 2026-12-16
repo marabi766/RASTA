@@ -38,6 +38,9 @@ const aggregation = {
   status: 'OPEN',
   totalQuantity: 3,
   demandCount: 1,
+  extensionCount: 0,
+  setting: { windowHours: 24, minQuantity: 3, shortfallPolicy: 'EXTEND', settingVersion: null },
+  openedAt: '2026-12-19T08:00:00.000Z',
   closesAt: '2026-12-20T08:00:00.000Z',
   rfqId: null,
 };
@@ -46,14 +49,12 @@ afterEach(() => {
   global.fetch = original;
 });
 function reply(body: unknown, status = 200): jest.Mock {
-  const mock = jest
-    .fn()
-    .mockResolvedValue(
-      new Response(JSON.stringify(body), {
-        status,
-        headers: { 'content-type': 'application/json' },
-      }),
-    );
+  const mock = jest.fn().mockResolvedValue(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    }),
+  );
   global.fetch = mock;
   return mock;
 }

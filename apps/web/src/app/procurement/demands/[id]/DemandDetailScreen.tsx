@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { AggregationSection, Fact } from '../../AggregationSection';
 
 import {
   Alert,
@@ -12,7 +12,7 @@ import {
 } from '@/ui';
 import { DEMAND_NOTICE_TEXT, type DemandNotice } from '@/lib/demand-commands';
 import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
-import { aggregationStatusLabel, demandStatusLabel, shortfallPolicyLabel } from '@/lib/labels';
+import { demandStatusLabel } from '@/lib/labels';
 import type { AggregationRecord, DemandRecord, ReadResult } from '@/server/demands';
 
 /**
@@ -25,6 +25,7 @@ import type { AggregationRecord, DemandRecord, ReadResult } from '@/server/deman
  */
 
 export interface DemandDetailScreenProps {
+  readonly context: string;
   readonly result: ReadResult<DemandRecord>;
   /** The aggregation `result` names; null when the demand itself was not read. */
   readonly aggregation: ReadResult<AggregationRecord> | null;
@@ -32,18 +33,14 @@ export interface DemandDetailScreenProps {
   readonly notice?: DemandNotice;
 }
 
-function Fact({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="flex flex-col gap-1">
-      <dt className="text-sm text-content-muted">{label}</dt>
-      <dd>{children}</dd>
-    </div>
-  );
-}
-
 const count = (value: number): string => toPersianDigits(String(value));
 
-export function DemandDetailScreen({ result, aggregation, notice }: DemandDetailScreenProps) {
+export function DemandDetailScreen({
+  result,
+  aggregation,
+  notice,
+  context,
+}: DemandDetailScreenProps): React.JSX.Element {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="نیازهای این سازمان برای نقش شما در دسترس نیست." />;
   }
@@ -95,74 +92,7 @@ export function DemandDetailScreen({ result, aggregation, notice }: DemandDetail
           )}
         </dl>
       </Section>
-      <AggregationSection result={aggregation} />
+      <AggregationSection result={aggregation} context={context} embedded />
     </div>
-  );
-}
-
-function AggregationSection({ result }: { result: ReadResult<AggregationRecord> | null }) {
-  if (result === null) return null;
-  if (result.kind !== 'OK') {
-    return (
-      <Section headingId="aggregation" title="پنجره تجمیع">
-        {result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED' ? (
-          <ErrorState
-            description="پنجره تجمیع این نیاز خوانده نشد. کمی بعد دوباره تلاش کنید."
-            correlationId={result.correlationId}
-          />
-        ) : (
-          <EmptyState
-            title="پنجره تجمیع نمایش داده نمی‌شود"
-            description="پنجره تجمیع این نیاز برای نقش شما در این سازمان خواندنی نیست."
-          />
-        )}
-      </Section>
-    );
-  }
-
-  const window = result.data;
-  return (
-    <Section
-      headingId="aggregation"
-      title="پنجره تجمیع"
-      description="نیازهای هم‌کالای سازمان در این پنجره جمع می‌شوند؛ پایان پنجره کار سامانه است، نه این صفحه."
-    >
-      <dl className="grid gap-4 sm:grid-cols-2">
-        <Fact label="وضعیت">
-          <StatusBadge status={window.status} label={aggregationStatusLabel(window.status)} />
-        </Fact>
-        <Fact label="شناسه">
-          <Identifier>{window.id}</Identifier>
-        </Fact>
-        <Fact label="باز شده در">{formatJalaliDateTime(window.openedAt)}</Fact>
-        <Fact label="پایان پنجره (نیاز از این لحظه به بعد نمی‌پیوندد)">
-          {formatJalaliDateTime(window.closesAt)}
-        </Fact>
-        <Fact label="جمع مقدار نیازهای زنده">{count(window.totalQuantity)}</Fact>
-        <Fact label="شمار نیازهای زنده">{count(window.demandCount)}</Fact>
-        <Fact label="آستانه">{count(window.setting.minQuantity)}</Fact>
-        <Fact label="اگر به آستانه نرسد">
-          {shortfallPolicyLabel(window.setting.shortfallPolicy)}
-        </Fact>
-        <Fact label="طول پنجره (ساعت)">{count(window.setting.windowHours)}</Fact>
-        <Fact label="شمار تمدیدها">{count(window.extensionCount)}</Fact>
-        {window.closedAt === null ? null : (
-          <Fact label="پایان یافته در">{formatJalaliDateTime(window.closedAt)}</Fact>
-        )}
-        {window.cancelledAt === null ? null : (
-          <Fact label="لغو شده در">{formatJalaliDateTime(window.cancelledAt)}</Fact>
-        )}
-        {window.cancelReason === null ? null : (
-          <Fact label="دلیل لغو">
-            <IsolatedText>{window.cancelReason}</IsolatedText>
-          </Fact>
-        )}
-        {window.rfqId === null ? null : (
-          <Fact label="استعلام">
-            <Identifier>{window.rfqId}</Identifier>
-          </Fact>
-        )}
-      </dl>
-    </Section>
   );
 }

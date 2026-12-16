@@ -4,6 +4,8 @@ import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
+import AggregationPage from './aggregations/[id]/page';
+import Loading from './loading';
 import DiscoveryPage from './page';
 import RfqPage from './[id]/page';
 
@@ -160,4 +162,131 @@ it('keeps object and tagged side checks for detail reads', async () => {
   session.mockResolvedValueOnce(supplier);
   answer(rfq);
   expect(await detail({ side: 'BUYER', ctx: pageContext(supplier) })).toContain('استعلام یافت نشد');
+});
+
+const windowRecord = {
+  id: rfq.aggregationId,
+  organizationId: buyer.organizationId,
+  productId: rfq.productId,
+  openedAt: '2026-12-14T08:00:00.000Z',
+  closesAt: rfq.issuedAt,
+  totalQuantity: 3,
+  demandCount: 2,
+  extensionCount: 1,
+  setting: { windowHours: 24, minQuantity: 5, shortfallPolicy: 'EXTEND', settingVersion: 7 },
+  closedAt: null,
+  cancelledAt: null,
+  cancelReason: null,
+  rfqId: null,
+  status: 'OPEN',
+  version: 4,
+};
+const aggregation = () =>
+  AggregationPage({ params: Promise.resolve({ id: windowRecord.id }) }).then(renderToStaticMarkup);
+
+it('connects the buyer list, window and RFQ in both directions with fresh scoped reads', async () => {
+  const issued = {
+    ...windowRecord,
+    totalQuantity: 5,
+    status: 'RFQ_ISSUED',
+    closedAt: rfq.issuedAt,
+    rfqId: rfq.id,
+  };
+  const source = '/procurement/discovery/aggregations/AGG-1';
+  const ctx = pageContext(buyer);
+  answer({ items: [issued], nextCursor: 'next' });
+  const windows = await list();
+  expect(windows).toContain(source);
+  expect(windows).toContain('view=aggregations&amp;cursor=next&amp;ctx=' + ctx);
+  answer(issued);
+  const html = await aggregation();
+  expect(String(gateway.mock.calls[1]?.[0])).toMatch(/\/v1\/aggregations\/AGG-1$/);
+  expect(html).toContain('/procurement/discovery/RFQ-1?side=BUYER&amp;ctx=' + ctx);
+  expect(html).toContain('استعلام صادرشده');
+  answer(rfq);
+  expect(await detail()).toContain(source);
+  answer({ items: [rfq], nextCursor: null });
+  expect(await list({ view: 'buyer', ctx })).toContain(source);
+  expect(gateway).toHaveBeenCalledTimes(4);
+});
+
+it('shows the saved window, extensions and remaining quantity without promoting an open window', async () => {
+  answer(windowRecord);
+  const html = await aggregation();
+  for (const value of [
+    'product-marker',
+    'پنجره باز',
+    'تمدید پنجره',
+    '۱۴۰۵/۰۹/۲۳',
+    '۱۴۰۵/۰۹/۲۵',
+    'آستانه</dt><dd>۵',
+    'شمار تمدیدها</dt><dd>۱',
+    'نسخه تنظیمات هنگام آغاز</dt><dd>۷',
+    'باقی‌مانده تا آستانه</dt><dd>۲',
+  ]) {
+    expect(html).toContain(value);
+  }
+  answer({ ...windowRecord, totalQuantity: 5 });
+  const reached = await aggregation();
+  expect(reached).toContain('باقی‌مانده تا آستانه</dt><dd>۰');
+  expect(reached).not.toContain('آماده استعلام');
+  expect(reached).not.toContain('مشاهده استعلام');
+});
+
+it.each([
+  ['READY', 'EXTEND', 'آماده استعلام'],
+  ['LAPSED', 'CLOSE', 'منقضی‌شده'],
+  ['REFERRED', 'REFER', 'ارجاع‌شده'],
+  ['CANCELLED', 'EXTEND', 'لغوشده'],
+])(
+  'renders %s from the service without inventing an RFQ',
+  async (status, shortfallPolicy, label) => {
+    answer({
+      ...windowRecord,
+      status,
+      closedAt: windowRecord.closesAt,
+      totalQuantity: shortfallPolicy === 'EXTEND' ? 5 : 3,
+      setting: { ...windowRecord.setting, shortfallPolicy, settingVersion: null },
+      cancelledAt: status === 'CANCELLED' ? rfq.quotationClosingAt : null,
+    });
+    const html = await aggregation();
+    expect(html).toContain(label);
+    expect(html).toContain('پیش‌فرض سامانه');
+    expect(html).not.toContain('مشاهده استعلام');
+    expect(html).not.toContain('مقدار باقی‌مانده');
+  },
+);
+
+it('does not imply readiness for an empty window with zero threshold', async () => {
+  answer({
+    ...windowRecord,
+    status: 'LAPSED',
+    demandCount: 0,
+    totalQuantity: 0,
+    closedAt: windowRecord.closesAt,
+    setting: { ...windowRecord.setting, minQuantity: 0 },
+  });
+  const html = await aggregation();
+  expect(html).toContain('منقضی‌شده');
+  expect(html).not.toContain('آماده استعلام');
+});
+
+it.each([
+  [403, 'برای نقش شما مجاز نیست'],
+  [404, 'پنجره تجمیع یافت نشد'],
+  [503, 'پنجره تجمیع خوانده نشد'],
+])('does not reuse RFQ access when aggregation answers %i', async (code, message) => {
+  session.mockResolvedValueOnce(supplier);
+  answer(windowRecord, code);
+  const html = await aggregation();
+  expect(html).toContain(message);
+  expect(html).not.toContain('product-marker');
+});
+
+it('hides foreign records and distinguishes malformed settings from absence', async () => {
+  answer({ ...windowRecord, organizationId: 'ORG-B' });
+  expect(await aggregation()).toContain('پنجره تجمیع یافت نشد');
+  answer({ ...windowRecord, setting: { ...windowRecord.setting, minQuantity: -1 } });
+  expect(await aggregation()).toContain('پنجره تجمیع خوانده نشد');
+  expect(renderToStaticMarkup(<Loading />)).toContain('aria-busy="true"');
 });

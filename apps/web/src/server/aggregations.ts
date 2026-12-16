@@ -2,20 +2,16 @@ import { z } from 'zod';
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
-import { utcInstant } from './instant';
+import { aggregationSchema } from './demands';
 import type { WebSession } from './session';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 
-// Only fields displayed by discovery; private reasons and settings are discarded.
-const item = z.object({
-  id: z.string().min(1),
-  organizationId: z.string().min(1),
-  productId: z.string(),
-  status: z.string(),
-  totalQuantity: z.number().int().min(0),
-  demandCount: z.number().int().min(0),
-  closesAt: utcInstant,
-  rfqId: z.string().nullable(),
+// Keep the window snapshot, never the buyer's free-text reason on the list.
+const item = aggregationSchema.omit({
+  cancelReason: true,
+  cancelledAt: true,
+  closedAt: true,
+  version: true,
 });
 const page = z.object({ items: z.array(item), nextCursor: z.string().min(1).nullable() });
 export type AggregationDiscoveryPage = z.infer<typeof page>;

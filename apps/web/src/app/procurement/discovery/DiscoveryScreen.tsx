@@ -1,6 +1,7 @@
 import { ownText } from '@/lib/own-key';
 import type { DiscoveryView as View } from '@/server/rfq-navigation';
 import Link from 'next/link';
+import { AggregationLink, rfqHref } from '../ProcurementLinks';
 import {
   ButtonLink,
   EmptyState,
@@ -103,7 +104,7 @@ export function DiscoveryScreen({
                   {'demandCount' in row ? (
                     <>
                       <p>
-                        تجمیع <Identifier>{row.id}</Identifier>
+                        <AggregationLink id={row.id} />
                       </p>
                       <StatusBadge status={row.status} label={aggregationStatusLabel(row.status)} />
                       <p>
@@ -111,16 +112,14 @@ export function DiscoveryScreen({
                         {toPersianDigits(String(row.totalQuantity))} · تعداد نیاز{' '}
                         {toPersianDigits(String(row.demandCount))}
                       </p>
+                      <p>
+                        آستانه: {toPersianDigits(String(row.setting.minQuantity))} · شمار تمدیدها:{' '}
+                        {toPersianDigits(String(row.extensionCount))}
+                      </p>
+                      <p>آغاز پنجره: {formatJalaliDateTime(row.openedAt)}</p>
                       <p>پایان پنجره: {formatJalaliDateTime(row.closesAt)}</p>
                       {row.rfqId ? (
-                        <Link
-                          className="underline"
-                          href={contextHref(
-                            context,
-                            `/procurement/discovery/${encodeURIComponent(row.rfqId)}`,
-                            { side: 'BUYER' },
-                          )}
-                        >
+                        <Link className="underline" href={rfqHref(context, row.rfqId, 'BUYER')}>
                           مشاهده استعلام
                         </Link>
                       ) : null}
@@ -129,11 +128,7 @@ export function DiscoveryScreen({
                     <>
                       <Link
                         className="font-medium underline"
-                        href={contextHref(
-                          context,
-                          `/procurement/discovery/${encodeURIComponent(row.id)}`,
-                          { side: view === 'supplier' ? 'SUPPLIER' : 'BUYER' },
-                        )}
+                        href={rfqHref(context, row.id, view === 'supplier' ? 'SUPPLIER' : 'BUYER')}
                       >
                         استعلام <Identifier>{row.id}</Identifier>
                       </Link>
@@ -143,6 +138,7 @@ export function DiscoveryScreen({
                         {toPersianDigits(String(row.totalQuantity))}
                       </p>
                       <p>مهلت پیشنهاد: {formatJalaliDateTime(row.quotationClosingAt)}</p>
+                      {view === 'buyer' ? <AggregationLink id={row.aggregationId} /> : null}
                     </>
                   )}
                 </li>

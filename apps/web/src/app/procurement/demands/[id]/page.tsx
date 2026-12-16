@@ -46,7 +46,10 @@ export default async function DemandPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/procurement/demands" />}
     >
@@ -61,6 +64,7 @@ export default async function DemandPage({
       </div>
       <div className="mt-4">
         <DemandDetailScreen
+          context={pageContext(session)}
           result={result}
           aggregation={aggregation}
           notice={readFlash(

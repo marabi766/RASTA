@@ -18,6 +18,7 @@ import { pageContext, pageParams } from '@/server/page-context';
 import { actingScope, actingOrganizationId } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { AggregationLink } from '../../ProcurementLinks';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
 
 export const dynamic = 'force-dynamic';
@@ -81,6 +82,7 @@ export default async function RfqPage(props: {
             <p>مقدار {toPersianDigits(String(result.data.totalQuantity))}</p>
             <p>مهلت پیشنهاد: {formatJalaliDateTime(result.data.quotationClosingAt)}</p>
             <p>زمان انتشار: {formatJalaliDateTime(result.data.issuedAt)}</p>
+            {side === 'BUYER' ? <AggregationLink id={result.data.aggregationId} /> : null}
           </Section>
         )}
       </div>
