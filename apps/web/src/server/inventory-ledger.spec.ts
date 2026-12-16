@@ -106,7 +106,23 @@ describe('the ledger', () => {
     });
     expect(JSON.stringify(result)).not.toContain('USR_SECRET_PERSON');
     expect(JSON.stringify(result)).not.toContain('createdBy');
+    expect(JSON.stringify(result)).not.toContain('warehouseId');
   });
+
+  it.each(['WHS_OTHER', undefined])(
+    'discards the entire ledger page and cursor when a movement names warehouse %s',
+    async (warehouseId) => {
+      const { impl } = answering({
+        items: [MOVEMENT, { ...MOVEMENT, id: 'MOV_2', warehouseId }],
+        nextCursor: 'private',
+        hasMore: true,
+      });
+      expect(await withFetch(impl, () => fetchMovements(SESSION, WAREHOUSE_ID, 'prev'))).toEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    },
+  );
 
   it('knows the service’s own movement (an expiry)', async () => {
     const { impl } = answering({
@@ -119,6 +135,7 @@ describe('the ledger', () => {
   });
 
   it.each([
+    ['a conflicting owner', { ...MOVEMENT, organizationId: 'ORG_OTHER' }],
     ['a quantity past the stored range', { ...MOVEMENT, onHandAfter: 2_147_483_648 }],
     ['a fractional delta', { ...MOVEMENT, onHandDelta: 1.5 }],
     ['a malformed timestamp', { ...MOVEMENT, createdAt: 'yesterday' }],

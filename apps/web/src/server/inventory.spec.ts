@@ -63,7 +63,7 @@ const WAREHOUSE_ID = 'WHS_01HZZZZZZZZZZZZZZZZZZZZZZZ';
 
 const WAREHOUSE = {
   id: WAREHOUSE_ID,
-  organizationId: 'ORG_SECRET',
+  organizationId: SESSION.organizationId,
   name: 'انبار مرکزی',
   location: { latitude: 35.7, longitude: 51.4 },
   status: 'ACTIVE',
@@ -74,7 +74,7 @@ const WAREHOUSE = {
 
 const STOCK_ITEM = {
   id: 'SKI_01HZZZZZZZZZZZZZZZZZZZZZZZ',
-  organizationId: 'ORG_SECRET',
+  organizationId: SESSION.organizationId,
   warehouseId: WAREHOUSE_ID,
   productId: 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ',
   onHandQuantity: 120,
@@ -89,6 +89,77 @@ const page = (items: unknown[], nextCursor: string | null = null) => ({
   items,
   nextCursor,
   hasMore: nextCursor !== null,
+});
+
+const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+
+describe('inventory ownership', () => {
+  it('uses the pinned organization after a switch even when the token still names the previous one', async () => {
+    const switched = {
+      ...SESSION,
+      organizationId: 'ORG_NEXT',
+      accessToken: actingAccessToken('ORG_OWNER', [], {
+        org_ids: ['ORG_OWNER', 'ORG_NEXT'],
+        org_roles: ['ORG_OWNER:OPERATOR', 'ORG_NEXT:OPERATOR'],
+      }),
+    };
+    const list = answering(page([WAREHOUSE]));
+    const detail = answering(WAREHOUSE);
+    const stock = answering(page([STOCK_ITEM]));
+    expect(await withFetch(list.impl, () => fetchWarehouses(switched))).toEqual(malformed);
+    expect(await withFetch(detail.impl, () => fetchWarehouse(switched, WAREHOUSE_ID))).toEqual(
+      malformed,
+    );
+    expect(await withFetch(stock.impl, () => fetchStock(switched, WAREHOUSE_ID))).toEqual(
+      malformed,
+    );
+
+    const warehouse = { ...WAREHOUSE, organizationId: switched.organizationId };
+    const item = { ...STOCK_ITEM, organizationId: switched.organizationId };
+    const ownDetail = answering(warehouse);
+    expect(await withFetch(ownDetail.impl, () => fetchWarehouse(switched, WAREHOUSE_ID))).toEqual({
+      kind: 'OK',
+      data: { id: WAREHOUSE_ID, name: warehouse.name, createdAt: warehouse.createdAt },
+    });
+    const ownList = answering(page([warehouse]));
+    const ownStock = answering(page([item]));
+    expect((await withFetch(ownList.impl, () => fetchWarehouses(switched))).kind).toBe('OK');
+    expect((await withFetch(ownStock.impl, () => fetchStock(switched, WAREHOUSE_ID))).kind).toBe(
+      'OK',
+    );
+  });
+
+  it.each(['ORG_OTHER', undefined])(
+    'discards mixed pages and detail for owner %s',
+    async (organizationId) => {
+      const list = answering(
+        page([WAREHOUSE, { ...WAREHOUSE, id: 'WHS_OTHER', organizationId }], 'private'),
+      );
+      const detail = answering({ ...WAREHOUSE, organizationId });
+      const stock = answering(
+        page([STOCK_ITEM, { ...STOCK_ITEM, id: 'SKI_OTHER', organizationId }], 'private'),
+      );
+      expect(await withFetch(list.impl, () => fetchWarehouses(SESSION, 'prev'))).toEqual(malformed);
+      expect(await withFetch(detail.impl, () => fetchWarehouse(SESSION, WAREHOUSE_ID))).toEqual(
+        malformed,
+      );
+      expect(await withFetch(stock.impl, () => fetchStock(SESSION, WAREHOUSE_ID, 'prev'))).toEqual(
+        malformed,
+      );
+    },
+  );
+
+  it('rejects another warehouse of the same organization in detail or on a stock page', async () => {
+    const warehouseId = 'WHS_OTHER';
+    const detail = answering({ ...WAREHOUSE, id: warehouseId });
+    const stock = answering(
+      page([STOCK_ITEM, { ...STOCK_ITEM, id: 'SKI_OTHER', warehouseId }], 'private'),
+    );
+    expect(await withFetch(detail.impl, () => fetchWarehouse(SESSION, WAREHOUSE_ID))).toEqual(
+      malformed,
+    );
+    expect(await withFetch(stock.impl, () => fetchStock(SESSION, WAREHOUSE_ID))).toEqual(malformed);
+  });
 });
 
 describe('reading warehouses', () => {
@@ -109,7 +180,7 @@ describe('reading warehouses', () => {
     const result = await withFetch(impl, () => fetchWarehouses(SESSION));
 
     const serialized = JSON.stringify(result);
-    expect(serialized).not.toContain('ORG_SECRET');
+    expect(serialized).not.toContain('ORG_OWNER');
     expect(serialized).not.toContain('latitude');
     expect(serialized).not.toContain('version');
     expect(result.kind === 'OK' && result.data.items[0]?.name).toBe('انبار مرکزی');
@@ -168,7 +239,8 @@ describe('reading stock', () => {
     const result = await withFetch(impl, () => fetchStock(SESSION, WAREHOUSE_ID));
 
     const serialized = JSON.stringify(result);
-    expect(serialized).not.toContain('ORG_SECRET');
+    expect(result.kind).toBe('OK');
+    expect(serialized).not.toContain('ORG_OWNER');
     expect(serialized).not.toContain('"version"');
     expect(serialized).not.toContain('createdAt');
   });

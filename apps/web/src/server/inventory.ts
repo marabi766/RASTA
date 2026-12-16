@@ -4,7 +4,7 @@ import { SYSTEM_MOVEMENT_ACTOR } from '@/lib/inventory-commands';
 import { MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { sessionAuthority, tenantCredential } from './session-organization';
+import { actingOrganizationId, sessionAuthority, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
@@ -35,55 +35,101 @@ export type { ReadResult };
 
 const quantity = z.number().int().min(0).max(MAX_STOCK_QUANTITY);
 
-/** What the warehouse list renders. Timestamps are valid UTC instants (`instant.ts`). */
-const warehouseSchema = z.object({
-  id: z.string().min(1),
-  name: z.string(),
-  createdAt: utcInstant,
-});
+// Check each row before dropping its scope fields. One mismatch invalidates
+// the whole response, including any cursor issued for a different scope.
+function ownerSchema(session: WebSession): z.ZodString {
+  const organizationId = actingOrganizationId(session);
+  return z
+    .string()
+    .min(1)
+    .refine((id) => id === organizationId);
+}
 
-export type WarehouseSummary = z.infer<typeof warehouseSchema>;
+function warehouseIdSchema(requestedId: string): z.ZodString {
+  return z
+    .string()
+    .min(1)
+    .refine((id) => id === requestedId);
+}
 
-const stockItemSchema = z.object({
-  id: z.string().min(1),
-  warehouseId: z.string().min(1),
-  productId: z.string().min(1),
-  onHandQuantity: quantity,
-  reservedQuantity: quantity,
-  availableQuantity: quantity,
-  updatedAt: utcInstant,
-});
+const warehouseSchema = (session: WebSession, id: z.ZodString) =>
+  z
+    .object({
+      id,
+      organizationId: ownerSchema(session),
+      name: z.string(),
+      createdAt: utcInstant,
+    })
+    .transform(({ id, name, createdAt }) => ({ id, name, createdAt }));
 
-export type StockItemSummary = z.infer<typeof stockItemSchema>;
+export type WarehouseSummary = z.infer<ReturnType<typeof warehouseSchema>>;
+
+const stockItemSchema = (session: WebSession, warehouseId: string) =>
+  z
+    .object({
+      id: z.string().min(1),
+      organizationId: ownerSchema(session),
+      warehouseId: warehouseIdSchema(warehouseId),
+      productId: z.string().min(1),
+      onHandQuantity: quantity,
+      reservedQuantity: quantity,
+      availableQuantity: quantity,
+      updatedAt: utcInstant,
+    })
+    .transform((item) => ({
+      id: item.id,
+      warehouseId: item.warehouseId,
+      productId: item.productId,
+      onHandQuantity: item.onHandQuantity,
+      reservedQuantity: item.reservedQuantity,
+      availableQuantity: item.availableQuantity,
+      updatedAt: item.updatedAt,
+    }));
+
+export type StockItemSummary = z.infer<ReturnType<typeof stockItemSchema>>;
 
 const signedQuantity = z.number().int().min(-MAX_STOCK_QUANTITY).max(MAX_STOCK_QUANTITY);
 
 /**
  * One line of the append-only ledger. `createdBy` is a platform user id (or the
  * service's own name for an expiry): it is reduced to whether the service wrote
- * it, and the id never travels into the page.
+ * it, and the id never travels into the page. The movement API omits the
+ * owner, so the page also requires a validated detail for this warehouse.
  */
-const movementSchema = z
-  .object({
-    id: z.string().min(1),
-    stockItemId: z.string().min(1),
-    type: z.string().min(1),
-    onHandDelta: signedQuantity,
-    reservedDelta: signedQuantity,
-    onHandAfter: quantity,
-    reservedAfter: quantity,
-    itemVersion: z.number().int().min(1),
-    reservationId: z.string().min(1).nullable().prefault(null),
-    sourceReference: z.string().min(1).nullable().prefault(null),
-    createdAt: utcInstant,
-    createdBy: z.string().min(1),
-  })
-  .transform(({ createdBy, ...movement }) => ({
-    ...movement,
-    bySystem: createdBy === SYSTEM_MOVEMENT_ACTOR,
-  }));
+const movementSchema = (session: WebSession, warehouseId: string) =>
+  z
+    .object({
+      id: z.string().min(1),
+      warehouseId: warehouseIdSchema(warehouseId),
+      organizationId: ownerSchema(session).optional(),
+      stockItemId: z.string().min(1),
+      type: z.string().min(1),
+      onHandDelta: signedQuantity,
+      reservedDelta: signedQuantity,
+      onHandAfter: quantity,
+      reservedAfter: quantity,
+      itemVersion: z.number().int().min(1),
+      reservationId: z.string().min(1).nullable().prefault(null),
+      sourceReference: z.string().min(1).nullable().prefault(null),
+      createdAt: utcInstant,
+      createdBy: z.string().min(1),
+    })
+    .transform((movement) => ({
+      id: movement.id,
+      stockItemId: movement.stockItemId,
+      type: movement.type,
+      onHandDelta: movement.onHandDelta,
+      reservedDelta: movement.reservedDelta,
+      onHandAfter: movement.onHandAfter,
+      reservedAfter: movement.reservedAfter,
+      itemVersion: movement.itemVersion,
+      reservationId: movement.reservationId,
+      sourceReference: movement.sourceReference,
+      createdAt: movement.createdAt,
+      bySystem: movement.createdBy === SYSTEM_MOVEMENT_ACTOR,
+    }));
 
-export type MovementSummary = z.infer<typeof movementSchema>;
+export type MovementSummary = z.infer<ReturnType<typeof movementSchema>>;
 
 const nullableInstant = utcInstant.nullable().prefault(null);
 
@@ -137,14 +183,17 @@ function pageSchema<S extends z.ZodTypeAny>(item: S) {
   });
 }
 
-const warehousePageSchema = pageSchema(warehouseSchema);
-const stockPageSchema = pageSchema(stockItemSchema);
-const movementPageSchema = pageSchema(movementSchema);
+const warehousePageSchema = (session: WebSession) =>
+  pageSchema(warehouseSchema(session, z.string().min(1)));
+const stockPageSchema = (session: WebSession, warehouseId: string) =>
+  pageSchema(stockItemSchema(session, warehouseId));
+const movementPageSchema = (session: WebSession, warehouseId: string) =>
+  pageSchema(movementSchema(session, warehouseId));
 const shipmentPageSchema = pageSchema(shipmentSchema);
 
-export type WarehousePage = z.infer<typeof warehousePageSchema>;
-export type StockPage = z.infer<typeof stockPageSchema>;
-export type MovementPage = z.infer<typeof movementPageSchema>;
+export type WarehousePage = z.infer<ReturnType<typeof warehousePageSchema>>;
+export type StockPage = z.infer<ReturnType<typeof stockPageSchema>>;
+export type MovementPage = z.infer<ReturnType<typeof movementPageSchema>>;
 export type ShipmentPage = z.infer<typeof shipmentPageSchema>;
 
 export const WAREHOUSES_PER_PAGE = 20;
@@ -185,14 +234,18 @@ export function fetchWarehouses(
 ): Promise<ReadResult<WarehousePage>> {
   const search = new URLSearchParams({ limit: String(WAREHOUSES_PER_PAGE) });
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/warehouses?${search.toString()}`, warehousePageSchema);
+  return read(session, `/v1/warehouses?${search.toString()}`, warehousePageSchema(session));
 }
 
 export function fetchWarehouse(
   session: WebSession,
   warehouseId: string,
 ): Promise<ReadResult<WarehouseSummary>> {
-  return read(session, `/v1/warehouses/${encodeURIComponent(warehouseId)}`, warehouseSchema);
+  return read(
+    session,
+    `/v1/warehouses/${encodeURIComponent(warehouseId)}`,
+    warehouseSchema(session, warehouseIdSchema(warehouseId)),
+  );
 }
 
 /** The stock items of one warehouse, newest first. */
@@ -203,7 +256,7 @@ export function fetchStock(
 ): Promise<ReadResult<StockPage>> {
   const search = new URLSearchParams({ limit: String(STOCK_PER_PAGE), warehouseId });
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/stock?${search.toString()}`, stockPageSchema);
+  return read(session, `/v1/stock?${search.toString()}`, stockPageSchema(session, warehouseId));
 }
 
 /** The ledger of one warehouse, newest first (`GET /v1/stock/movements`). */
@@ -214,7 +267,11 @@ export function fetchMovements(
 ): Promise<ReadResult<MovementPage>> {
   const search = new URLSearchParams({ limit: String(MOVEMENTS_PER_PAGE), warehouseId });
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/stock/movements?${search.toString()}`, movementPageSchema);
+  return read(
+    session,
+    `/v1/stock/movements?${search.toString()}`,
+    movementPageSchema(session, warehouseId),
+  );
 }
 
 type ShipmentSide = 'origin' | 'consignee';
