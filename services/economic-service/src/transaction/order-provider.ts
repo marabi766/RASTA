@@ -1,11 +1,11 @@
 import { RastaError } from '@rasta/nest-common';
 import { ORDER_OBLIGATION_TYPE } from '../access/access';
-import { assertPartsEnabled } from '../config/province-profile';
+import { assertPartsEnabled, type ProvinceProfileInput } from '../config/province-profile';
 import type { PaymentProvider } from '../payment/provider';
 
 export type ProviderMode = Pick<PaymentProvider, 'simulated'>;
 
-export function assertOrderSelection(transactionType: string, profile: string | undefined): void {
+export function assertOrderSelection(transactionType: string, profile: ProvinceProfileInput): void {
   if (transactionType === ORDER_OBLIGATION_TYPE) assertPartsEnabled(profile);
 }
 
@@ -13,7 +13,7 @@ export function assertOrderSelection(transactionType: string, profile: string | 
 export function assertOrderProvider(
   transactionType: string,
   provider: ProviderMode,
-  profile: string | undefined,
+  profile: ProvinceProfileInput,
 ): void {
   assertOrderSelection(transactionType, profile);
   if (transactionType === ORDER_OBLIGATION_TYPE && provider.simulated !== true) {

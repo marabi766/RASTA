@@ -19,13 +19,12 @@ const profileSchema = z.strictObject({
   ),
 });
 
-/** Fail closed on an absent, malformed or inconsistent deployment selection. */
-export function moduleSelected(
-  raw: string | undefined,
-  name: z.infer<typeof profileSchema>['modules'][number],
-): boolean {
-  if (!raw) return false;
-  let input: unknown;
+// Core supplies a validated profile. Standalone economic deployments still
+// supply JSON, where duplicate keys must be detected before decoding.
+export type ProvinceProfileInput =
+  { readonly provinceId: string; readonly modules: readonly string[] } | string | undefined;
+
+function decodeProfile(raw: string): unknown {
   try {
     // The profile is flat. Scan whole strings so escaped quotes and colons in
     // values cannot become keys. Object parsing would discard earlier duplicates.
@@ -33,14 +32,21 @@ export function moduleSelected(
     for (const [token] of raw.matchAll(/"(?:[^"\\]|\\.)*"(?:\s*:)?/gu)) {
       if (!token.endsWith(':')) continue;
       const key: string = JSON.parse(token.slice(0, -1));
-      if (keys.has(key)) return false;
+      if (keys.has(key)) return undefined;
       keys.add(key);
     }
-    input = JSON.parse(raw);
+    return JSON.parse(raw);
   } catch {
-    return false;
+    return undefined;
   }
-  const profile = profileSchema.safeParse(input);
+}
+
+/** Fail closed on an absent, malformed or inconsistent deployment selection. */
+export function moduleSelected(
+  input: ProvinceProfileInput,
+  name: z.infer<typeof profileSchema>['modules'][number],
+): boolean {
+  const profile = profileSchema.safeParse(typeof input === 'string' ? decodeProfile(input) : input);
   if (!profile.success) return false;
   const { modules } = profile.data;
   const selected = new Set(modules);
@@ -52,8 +58,8 @@ export function moduleSelected(
   );
 }
 
-export function assertPartsEnabled(raw: string | undefined): void {
-  if (!moduleSelected(raw, 'parts')) {
+export function assertPartsEnabled(profile: ProvinceProfileInput): void {
+  if (!moduleSelected(profile, 'parts')) {
     throw RastaError.forbidden('Parts orders are disabled for this deployment');
   }
 }

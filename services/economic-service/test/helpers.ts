@@ -119,7 +119,7 @@ export const ITEST_ISSUER = 'http://itest.invalid/realms/rasta';
  * platform accounts a developer's local stack is using — and so `cleanup` can
  * delete what it created.
  */
-export function testEnv(): EconomicEnv {
+export function testEnv(modules: readonly string[] = ['parts']): EconomicEnv {
   return loadEconomicEnv({
     // Placeholder endpoints allow a suite to run without a Keycloak realm.
     // These are placeholders rather
@@ -137,7 +137,7 @@ export function testEnv(): EconomicEnv {
     FLEET_SERVICE_URL: 'http://127.0.0.1:9',
     CONTRACT_SERVICE_URL: 'http://127.0.0.1:9',
     ...process.env,
-    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules }),
     // asActor uses this existing fixture issuer: inherited host settings must not split identities.
     OIDC_ISSUER_URL: ITEST_ISSUER,
     DATABASE_URL: databaseUrl(),

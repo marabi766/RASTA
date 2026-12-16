@@ -1,4 +1,5 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
+import type { ProvinceProfileInput } from '../config/province-profile';
 import { invalidCursor } from '../shared/cursor';
 import { TransactionRepository } from './transaction.repository';
 import { TransactionService } from './transaction.service';
@@ -7,9 +8,9 @@ const payer = 'ORG-BUYER';
 const payee = 'ORG-SELLER';
 const other = 'ORG-OTHER';
 const order = 'MARKETPLACE_ORDER';
-const parts = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
-const rewards = JSON.stringify({ provinceId: 'sample', modules: ['rewards'] });
-const rfq = JSON.stringify({ provinceId: 'sample', modules: ['procurement', 'rfq'] });
+const parts = { provinceId: 'sample', modules: ['parts'] };
+const rewards = { provinceId: 'sample', modules: ['rewards'] };
+const rfq = { provinceId: 'sample', modules: ['procurement', 'rfq'] };
 const retained = {
   id: 'TX_ORDER',
   organizationId: payer,
@@ -31,7 +32,7 @@ function admin(organizationId: string): RequestContext {
   };
 }
 
-function fixture(profile: string | undefined) {
+function fixture(profile: ProvinceProfileInput) {
   const findUnique = jest.fn().mockResolvedValue(retained);
   const findFirst = jest.fn().mockResolvedValue(null);
   const findMany = jest.fn().mockResolvedValue([]);

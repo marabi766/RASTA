@@ -1,4 +1,5 @@
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
+import type { ProvinceProfileInput } from '../config/province-profile';
 import { SettlementController } from '../settlement/settlement.controller';
 import { SettlementService } from '../settlement/settlement.service';
 import { IdempotencyStore } from '../shared/idempotency';
@@ -7,8 +8,8 @@ import { createTransactionSchema } from './dto';
 import { TransactionController } from './transaction.controller';
 import { TransactionService } from './transaction.service';
 
-const parts = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
-const rewards = JSON.stringify({ provinceId: 'sample', modules: ['rewards'] });
+const parts = { provinceId: 'sample', modules: ['parts'] };
+const rewards = { provinceId: 'sample', modules: ['rewards'] };
 const disabled = { code: 'FORBIDDEN', message: 'Parts orders are disabled for this deployment' };
 const order = 'MARKETPLACE_ORDER';
 const payer = 'ORG-BUYER';
@@ -40,7 +41,7 @@ const dto = createTransactionSchema.parse({
   holdNotAfter: '2031-01-01T00:00:00.000Z',
 });
 
-function fixture(profile: string | undefined, transactionType = order, store?: IdempotencyStore) {
+function fixture(profile: ProvinceProfileInput, transactionType = order, store?: IdempotencyStore) {
   const provider = { simulated: true };
   const env = {
     RASTA_PROVINCE_PROFILE: profile,
@@ -176,6 +177,28 @@ function fixture(profile: string | undefined, transactionType = order, store?: I
 }
 
 it.each([
+  { source: 'validated object', profile: parts },
+  { source: 'JSON', profile: JSON.stringify(parts) },
+])('admits simulated order creation and settlement with a $source profile', async ({ profile }) => {
+  const { service, settlements, row, wallets, walletRepository, tx, repository, ledger } =
+    fixture(profile);
+  const stop = new Error('test stops at the wallet boundary');
+  wallets.getOrOpen.mockRejectedValue(stop);
+  walletRepository.findByOrganizationUnscoped.mockRejectedValue(stop);
+
+  await runWithContext(saga, async () => {
+    await expect(service.create(dto)).rejects.toBe(stop);
+    row.status = 'PENDING_SETTLEMENT';
+    await expect(settlements.settle(id, 'marketplace-service')).rejects.toBe(stop);
+  });
+  expect(wallets.getOrOpen).toHaveBeenCalledWith('IRR');
+  expect(walletRepository.findByOrganizationUnscoped).toHaveBeenCalledWith(tx, payer, 'IRR');
+  expect(repository.create).not.toHaveBeenCalled();
+  expect(tx.settlement.create).not.toHaveBeenCalled();
+  expect(ledger.post).not.toHaveBeenCalled();
+});
+
+it.each([
   { profile: parts, simulated: false, denied: { code: 'UPSTREAM_UNAVAILABLE' } },
   { profile: rewards, simulated: true, denied: disabled },
 ])(
@@ -254,6 +277,10 @@ it('refuses disabled creation before claiming a key or replaying a terminal refu
 
 it.each([
   rewards,
+  { ...parts, modules: ['parts', 'parts'] },
+  { ...parts, modules: ['parts', 'rfq'] },
+  { ...parts, modules: ['parts', 'unknown'] },
+  { ...parts, unexpected: true },
   undefined,
   '{',
   '{"provinceId":"a","modules":["procurement"],"mod\\u0075les" : ["parts"]}',
@@ -288,7 +315,7 @@ it.each([parts, rewards])('conceals other tenants’ orders under %s', async (pr
   expectNoEffects();
 });
 
-it.each([
+it.each<[ProvinceProfileInput, string]>([
   [parts, order],
   [rewards, 'PROCUREMENT_ORDER'],
   [undefined, 'MAINTENANCE_SERVICE'],
@@ -314,7 +341,7 @@ const commands = ['authorise', 'dispute', 'resolveDispute', 'refund', 'cancel'] 
 const union = { ...admin('ORG-UNION'), roles: ['UNION_ADMIN'] };
 
 function commandFixture(
-  profile: string,
+  profile: ProvinceProfileInput,
   keyState: 'fresh' | 'conflicting' | 'retained',
   type = order,
 ) {

@@ -1,5 +1,6 @@
 import { RastaError } from '@rasta/nest-common';
 import { ORDER_OBLIGATION_TYPE } from '../access/access';
+import type { ProvinceProfileInput } from '../config/province-profile';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
 import { assertOrderProvider, type ProviderMode } from '../transaction/order-provider';
@@ -15,7 +16,7 @@ import { returnReversalSchema, type ReturnReversal } from './dto';
 export async function readReturnReversal(
   db: ExtendedPrismaClient,
   provider: ProviderMode,
-  profile: string | undefined,
+  profile: ProvinceProfileInput,
   organizationId: string,
   settlementId: string,
   returnRequestId: string,

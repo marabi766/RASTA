@@ -127,13 +127,7 @@ describe('tenant isolation (real database)', () => {
   describe('transactions', () => {
     it('excludes retained parts orders from detail, cursors and both sides of a procurement page', async () => {
       const sourceType = `VISIBILITY_${ulid()}`;
-      const restricted = wire(prisma, {
-        ...testEnv(),
-        RASTA_PROVINCE_PROFILE: JSON.stringify({
-          provinceId: 'sample',
-          modules: ['procurement', 'rfq'],
-        }),
-      }).transactions;
+      const restricted = wire(prisma, testEnv(['procurement', 'rfq'])).transactions;
       const create = (
         transactionType: 'MARKETPLACE_ORDER' | 'PROCUREMENT_ORDER',
         occurredAt: string,

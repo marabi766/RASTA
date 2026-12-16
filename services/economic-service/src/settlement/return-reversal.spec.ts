@@ -1,3 +1,4 @@
+import type { ProvinceProfileInput } from '../config/province-profile';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { readReturnReversal } from './return-reversal';
 
@@ -44,7 +45,7 @@ function fixture() {
   const read = (
     tenant = 'payer',
     simulated = true,
-    profile = JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
+    profile: ProvinceProfileInput = { provinceId: 'sample', modules: ['parts'] },
   ) =>
     readReturnReversal(
       db as unknown as ExtendedPrismaClient,
@@ -171,7 +172,7 @@ describe('simulated post-settlement return evidence', () => {
 
   it('withholds reversal evidence before access when parts are off', async () => {
     const { db, read } = fixture();
-    const profile = JSON.stringify({ provinceId: 'sample', modules: ['rewards'] });
+    const profile = { provinceId: 'sample', modules: ['rewards'] };
     await expect(read('payer', true, profile)).rejects.toMatchObject({ code: 'FORBIDDEN' });
     expect(db.$transaction).not.toHaveBeenCalled();
   });
