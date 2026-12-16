@@ -634,11 +634,13 @@ export class OrderService {
         // resolves a dispute, and there is nothing to resolve on an order that
         // has none.
         from: COMMAND_FROM.RESOLVE_DISPUTE,
-        // Under the order's row lock: nothing else the decision writes is
-        // locked after this, so organization-service's answer is the last
-        // thing read before the decision is written.
         authorise: async (order) => {
+          // Check authority before contacting economic-service as the buyer.
+          await COMMAND_AUTHORISATION.resolveDispute(order, this.hierarchy);
           await this.economic.assertSimulated(order.organizationId);
+          // The order lock cannot prevent a hierarchy change during the probe.
+          // Decide and audit against the latest answer (only a subtree check
+          // calls organization-service).
           authority = await COMMAND_AUTHORISATION.resolveDispute(order, this.hierarchy);
           // After the authority check, so nobody unauthorised learns anything:
           // an order that holds no dispute holds not the one this decision

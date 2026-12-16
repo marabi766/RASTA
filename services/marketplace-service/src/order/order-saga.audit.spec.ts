@@ -1,11 +1,12 @@
-import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
 import type { EconomicClient } from '../economic/economic.client';
 import { createActivities } from '../temporal/activities';
 import { FINAL_ANSWER_CONTRACT } from '../temporal/economic-refusal';
 import type { EventPublisher } from '../events/publisher';
 import { MARKETPLACE_EVENTS, validateMarketplacePayload } from '../events/events';
 import type { PrismaService } from '../prisma/prisma.service';
-import type { MarketplaceEnv } from '../config/env';
+import { ECONOMIC_SERVICE, type MarketplaceEnv } from '../config/env';
+import type { HierarchyQuestion } from '../organization/organization-hierarchy';
 import type { OrderStatus } from '../generated/prisma';
 import type { LockedOrderRow, OrderRepository, SagaStep } from './order.repository';
 import { OrderService, SAGA_CLOCK_SKEW_MS } from './order.service';
@@ -60,6 +61,7 @@ function harness(
   }> = [];
   const tx = {
     order: { update: jest.fn(async () => undefined) },
+    orderDispute: { update: jest.fn(async () => undefined) },
     orderLine: { findMany: jest.fn(async () => []) },
   };
   const prisma = {
@@ -86,15 +88,15 @@ function harness(
   } as unknown as EventPublisher;
 
   const assertSimulated = jest.fn(async (_organizationId: string): Promise<void> => undefined);
+  const withinVersion = jest.fn<ReturnType<HierarchyQuestion['withinVersion']>, [string, string]>(
+    () => Promise.reject(new Error('unexpected hierarchy question')),
+  );
   const service = new OrderService(
     prisma,
     repository,
     events,
     {} as MarketplaceEnv,
-    {
-      // The saga steps under test ask no hierarchy question.
-      withinVersion: () => Promise.reject(new Error('not asked by the saga')),
-    },
+    { withinVersion },
     { assertEligible: () => Promise.reject(new Error('unexpected standing read')) },
     { assertSimulated },
   );
@@ -108,7 +110,7 @@ function harness(
       fn,
     );
 
-  return { tx, enqueued, service, asSaga, repository, assertSimulated };
+  return { tx, enqueued, service, asSaga, repository, assertSimulated, withinVersion };
 }
 
 const parties = {
@@ -483,6 +485,86 @@ describe('a retried saga step answers what its first attempt answered (D-053)', 
     await expect(h.asSaga(() => h.service.markSettling('ORD_1', sagaStep()))).rejects.toThrow(
       /holds no order status/,
     );
+  });
+});
+
+describe.each(['SETTLE', 'REFUND'] as const)('union dispute decision %s', (outcome) => {
+  const union = 'ORG-UNION';
+
+  function decision() {
+    const h = harness(order({ status: 'DISPUTED' }));
+    const record = jest.fn(async () => undefined);
+    const resolve = () =>
+      runWithContext(
+        {
+          requestId: 'req',
+          correlationId: 'COR_1',
+          organizationId: union,
+          organizationIds: [union],
+          authType: 'USER',
+          roles: ['UNION_ADMIN'],
+          userId: 'USR-1',
+          startedAt: 0,
+        },
+        () =>
+          h.service.resolveDispute(
+            'ORD_1',
+            {
+              disputeId: 'DSP_01JAAAAAAAAAAAAAAAAAAAAAAA',
+              outcome,
+              resolution: 'Parts inspected',
+              responsibility: 'SUPPLIER',
+            },
+            record,
+          ),
+      );
+    const expectUntouched = () => {
+      expect(h.tx.orderDispute.update).not.toHaveBeenCalled();
+      expect(h.tx.order.update).not.toHaveBeenCalled();
+      expect(h.repository.recordHistory).not.toHaveBeenCalled();
+      expect(h.enqueued).toHaveLength(0);
+      expect(record).not.toHaveBeenCalled();
+    };
+    return { ...h, resolve, expectUntouched };
+  }
+
+  it('refuses an unrelated union before probing the unavailable provider', async () => {
+    const h = decision();
+    h.withinVersion.mockResolvedValue(null);
+    h.assertSimulated.mockRejectedValue(RastaError.upstreamUnavailable(ECONOMIC_SERVICE));
+
+    await expect(h.resolve()).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(h.withinVersion.mock.calls).toEqual([[union, BUYER]]);
+    expect(h.assertSimulated).not.toHaveBeenCalled();
+    h.expectUntouched();
+  });
+
+  it('propagates provider unavailability for an authorised union', async () => {
+    const h = decision();
+    h.withinVersion.mockResolvedValue({ hierarchyVersion: 1 });
+    const refusal = RastaError.upstreamUnavailable(ECONOMIC_SERVICE);
+    h.assertSimulated.mockRejectedValue(refusal);
+
+    await expect(h.resolve()).rejects.toBe(refusal);
+    expect(h.withinVersion.mock.calls).toEqual([[union, BUYER]]);
+    expect(h.assertSimulated.mock.calls).toEqual([[BUYER]]);
+    h.expectUntouched();
+  });
+
+  it('refuses the decision if the buyer leaves the union during the probe', async () => {
+    const h = decision();
+    h.withinVersion.mockResolvedValue({ hierarchyVersion: 1 });
+    h.assertSimulated.mockImplementation(async () => {
+      h.withinVersion.mockResolvedValue(null);
+    });
+
+    await expect(h.resolve()).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(h.withinVersion.mock.calls).toEqual([
+      [union, BUYER],
+      [union, BUYER],
+    ]);
+    expect(h.assertSimulated.mock.calls).toEqual([[BUYER]]);
+    h.expectUntouched();
   });
 });
 
