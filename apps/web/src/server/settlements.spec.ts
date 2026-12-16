@@ -1,7 +1,13 @@
 /**
  * @jest-environment node
  */
-import { fetchSettlement, fetchSettlements, SETTLEMENTS_PER_PAGE } from './settlements';
+import {
+  fetchReturnReversal,
+  fetchSettlement,
+  fetchSettlements,
+  SETTLEMENTS_PER_PAGE,
+} from './settlements';
+import { invalidAmounts, MAX_MINOR, OVERFLOW_MINOR, validAmounts } from '@/test/finance-amounts';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -69,22 +75,45 @@ function withFetch<T>(handler: typeof fetch, run: () => Promise<T>): Promise<T> 
   });
 }
 
-/** Past 2^53: a `number` could not hold it, and would not say so. */
-const HUGE = '90071992547409931234';
-
 const row = (n: number, overrides: Record<string, unknown> = {}) => ({
   id: `SET_${n}`,
   transactionId: 'TX_1',
   journalId: 'JRN_1',
   payerOrganizationId: 'ORG_A',
   payeeOrganizationId: 'ORG_B',
-  grossAmountMinor: HUGE,
+  grossAmountMinor: MAX_MINOR,
   commissionAmountMinor: '100',
-  netAmountMinor: '90071992547409931134',
+  netAmountMinor: '9223372036854775707',
   currency: 'IRR',
   settledAt: '2026-09-20T08:00:00.000Z',
   settledBy: 'USR_9',
   ...overrides,
+});
+
+describe('settlement amounts', () => {
+  it.each(validAmounts)('preserves exact strings in detail and list %#', async (amounts) => {
+    const item = row(1, amounts);
+    const detail = await withFetch(answering(item).impl, () => fetchSettlement(SESSION, item.id));
+    const page = await withFetch(answering({ items: [item] }).impl, () =>
+      fetchSettlements(SESSION, { view: 'PAID' }),
+    );
+    expect(detail).toMatchObject({ kind: 'OK', data: amounts });
+    expect(page).toMatchObject({ kind: 'OK', data: { items: [amounts], nextCursor: null } });
+  });
+
+  it.each(invalidAmounts)('rejects the entire detail for invalid money %#', async (amounts) => {
+    const { impl } = answering(row(1, amounts));
+    expect(await withFetch(impl, () => fetchSettlement(SESSION, 'SET_1'))).toStrictEqual(malformed);
+  });
+
+  it.each(invalidAmounts)('rejects either page for invalid lookahead money %#', async (amounts) => {
+    const items = Array.from({ length: SETTLEMENTS_PER_PAGE }, (_, i) => row(i));
+    items.push(row(SETTLEMENTS_PER_PAGE, amounts));
+    await withFetch(answering({ items }).impl, async () => {
+      expect(await fetchSettlements(refreshed, { view: 'PAID' })).toStrictEqual(malformed);
+      expect(await fetchSettlements(switched, { view: 'RECEIVED' })).toStrictEqual(malformed);
+    });
+  });
 });
 
 describe('fetchSettlements', () => {
@@ -124,15 +153,6 @@ describe('fetchSettlements', () => {
     const received = answering({ items: [] });
     await withFetch(received.impl, () => fetchSettlements(SESSION, { view: 'RECEIVED' }));
     expect(new URL(received.urls[0]!).searchParams.get('incoming')).toBe('true');
-  });
-
-  it('keeps amounts as the strings they arrived as', async () => {
-    const { impl } = answering({ items: [row(1)] });
-    const result = await withFetch(impl, () => fetchSettlements(SESSION, { view: 'PAID' }));
-
-    if (result.kind !== 'OK') throw new Error('expected OK');
-    expect(result.data.items[0]?.grossAmountMinor).toBe(HUGE);
-    expect(result.data.nextCursor).toBeNull();
   });
 
   it('does not carry the user who settled', async () => {
@@ -178,6 +198,40 @@ describe('fetchSettlements', () => {
     const { impl } = answering({ code: 'X', message: 'x' }, status);
     const result = await withFetch(impl, () => fetchSettlements(SESSION, { view: 'PAID' }));
     expect(result.kind).toBe(kind);
+  });
+});
+
+describe('fetchReturnReversal', () => {
+  const settlementId = 'STL_' + 'A'.repeat(26);
+  const returnRequestId = 'RET_' + 'B'.repeat(26);
+  const reversal = {
+    settlementId,
+    returnRequestId,
+    transactionId: 'TX_1',
+    orderId: 'ORD_1',
+    payerOrganizationId: 'ORG_A',
+    payeeOrganizationId: 'ORG_B',
+    currency: 'IRR',
+    simulated: true,
+    grossAmountMinor: MAX_MINOR,
+    outcome: { status: 'APPLIED', grossMinor: MAX_MINOR },
+  };
+
+  it('accepts the largest storable reversal', async () => {
+    const result = await withFetch(answering(reversal).impl, () =>
+      fetchReturnReversal(SESSION, settlementId, returnRequestId),
+    );
+    expect(result).toStrictEqual({ kind: 'OK', data: reversal });
+  });
+
+  it.each([
+    { grossAmountMinor: OVERFLOW_MINOR },
+    { outcome: { status: 'APPLIED', grossMinor: OVERFLOW_MINOR } },
+  ])('rejects overflowing reversal amounts %#', async (invalid) => {
+    const result = await withFetch(answering({ ...reversal, ...invalid }).impl, () =>
+      fetchReturnReversal(SESSION, settlementId, returnRequestId),
+    );
+    expect(result).toStrictEqual(malformed);
   });
 });
 

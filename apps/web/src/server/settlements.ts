@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { callGateway, GatewayRequestError } from './gateway';
+import { financeAmounts, positiveMinor } from './finance-amounts';
 import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import type { WebSession } from './session';
@@ -18,8 +19,8 @@ export type { ReadResult };
  *
  * ## Money
  *
- * Amounts stay strings end to end (ADR-022), exactly as `orders.ts`: checked
- * to be whole minor units and never turned into a `number`.
+ * Amounts stay decimal strings end to end (ADR-022). Only net may be signed.
+ * BIGINT bounds apply to every row, including the extra row used for paging.
  *
  * ## Paging
  *
@@ -29,8 +30,6 @@ export type { ReadResult };
  * shown is the cursor. Guessing from a full page instead would offer a "next
  * page" that is empty whenever the total is a multiple of the page size.
  */
-
-const minorUnits = z.string().regex(/^-?\d+$/, 'amount must be whole minor units');
 
 /**
  * `settledBy` (a user id) is on the detail response and not declared, so Zod
@@ -42,9 +41,7 @@ const settlementSchema = z.object({
   journalId: z.string(),
   payerOrganizationId: z.string(),
   payeeOrganizationId: z.string(),
-  grossAmountMinor: minorUnits,
-  commissionAmountMinor: minorUnits,
-  netAmountMinor: minorUnits,
+  ...financeAmounts,
   currency: z.string(),
   settledAt: z.string(),
 });
@@ -144,14 +141,12 @@ const reversalSchema = z
     returnRequestId: returnIdSchema,
     payerOrganizationId: z.string().min(1),
     payeeOrganizationId: z.string().min(1),
-    grossAmountMinor: z.string().regex(/^[1-9]\d*$/),
+    grossAmountMinor: positiveMinor,
     currency: z.literal('IRR'),
     simulated: z.literal(true),
     outcome: z.union([
       z.object({ status: z.enum(['UNLINKED', 'PENDING', 'REJECTED']) }).strict(),
-      z
-        .object({ status: z.literal('APPLIED'), grossMinor: z.string().regex(/^[1-9]\d*$/) })
-        .strict(),
+      z.object({ status: z.literal('APPLIED'), grossMinor: positiveMinor }).strict(),
     ]),
   })
   .strict();

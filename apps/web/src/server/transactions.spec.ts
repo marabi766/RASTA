@@ -2,6 +2,7 @@
  * @jest-environment node
  */
 import { EMPTY_DISPUTE_FORM } from '@/lib/transaction-dispute-fields';
+import { invalidAmounts, MAX_MINOR, validAmounts } from '@/test/finance-amounts';
 
 import {
   DISPUTE_COMMAND_TABLE,
@@ -12,7 +13,6 @@ import {
   fetchTransaction,
   issueDisputeCommand,
   parseDisputeCommand,
-  type Transaction,
 } from './transactions';
 import { tokenAuthority } from './realm-roles';
 import { disputePartyTag } from './dispute-replay';
@@ -65,9 +65,9 @@ const WIRE = {
   counterpartyOrganizationId: 'ORG-DEH-0002',
   transactionType: 'MAINTENANCE_SERVICE',
   status: 'HELD',
-  grossAmountMinor: '90071992547409931234',
+  grossAmountMinor: MAX_MINOR,
   commissionAmountMinor: '0',
-  netAmountMinor: '90071992547409931234',
+  netAmountMinor: MAX_MINOR,
   currency: 'IRR',
   occurredAt: '2026-10-01T08:00:00.000Z',
   sourceType: 'E2E',
@@ -181,13 +181,19 @@ describe('reading one transaction', () => {
     expect(result).toMatchObject({ kind: 'OK', data: { heldProven } });
   });
 
-  it('keeps money a decimal string, digit for digit, past 2^53', async () => {
-    const result = await read(WIRE);
-    expect(result.kind).toBe('OK');
-    const data = (result as { data: Transaction }).data;
-    expect(data.grossAmountMinor).toBe('90071992547409931234');
-    expect(typeof data.netAmountMinor).toBe('string');
+  it.each(validAmounts)('keeps boundary amounts digit for digit %#', async (amounts) => {
+    expect(await read({ ...WIRE, ...amounts })).toMatchObject({ kind: 'OK', data: amounts });
   });
+
+  it.each(invalidAmounts)(
+    'rejects the entire transaction for invalid money %#',
+    async (amounts) => {
+      expect(await read({ ...WIRE, ...amounts })).toStrictEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    },
+  );
 
   it('drops what nothing renders — the creator, the legs and the commission', async () => {
     const result = await read(WIRE);

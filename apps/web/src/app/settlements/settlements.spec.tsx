@@ -25,9 +25,9 @@ const SETTLEMENT: Settlement = {
   journalId: 'JRN_1',
   payerOrganizationId: 'ORG_A',
   payeeOrganizationId: 'ORG_B',
-  grossAmountMinor: '90071992547409931234',
+  grossAmountMinor: '9007199254740993123',
   commissionAmountMinor: '100',
-  netAmountMinor: '90071992547409931134',
+  netAmountMinor: '9007199254740993023',
   currency: 'IRR',
   settledAt: '2026-09-20T08:00:00.000Z',
 };
@@ -66,7 +66,7 @@ describe('the list', () => {
         query={{ context: TEST_CONTEXT, view: 'PAID' }}
       />,
     );
-    expect(container.textContent).toContain('۹۰٬۰۷۱٬۹۹۲٬۵۴۷٬۴۰۹٬۹۳۱٬۱۳۴');
+    expect(container.textContent).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳٬۰۲۳');
   });
 
   it('says it is simulated and never claims a bank', () => {
@@ -152,7 +152,7 @@ describe('the detail', () => {
     );
     expect(screen.getByText('ORG_A')).toBeInTheDocument();
     expect(screen.getByText('ORG_B')).toBeInTheDocument();
-    expect(container.textContent).toContain('۹۰٬۰۷۱٬۹۹۲٬۵۴۷٬۴۰۹٬۹۳۱٬۲۳۴');
+    expect(container.textContent).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳٬۱۲۳');
     expect(screen.getByText(SETTLEMENT_SIMULATION_NOTICE)).toBeInTheDocument();
   });
 

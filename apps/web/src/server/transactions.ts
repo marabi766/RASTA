@@ -20,6 +20,7 @@ import {
 } from '@/lib/transaction-dispute-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
+import { financeAmounts } from './finance-amounts';
 import { sessionAuthority, tenantCredential } from './session-organization';
 import { disputePartyTag } from './dispute-replay';
 import { transactionIdentity, transactionReader } from './transaction-access';
@@ -49,8 +50,8 @@ export type { ReadResult };
  *
  * ## Money
  *
- * Amounts stay decimal strings end to end (ADR-022): checked to be whole minor
- * units, never turned into a `number`, only formatted.
+ * Amounts stay decimal strings end to end (ADR-022). Only net may be signed.
+ * Each amount must fit a BIGINT before the screen can display it.
  *
  * ## Writing
  *
@@ -68,18 +69,13 @@ export type { ReadResult };
  * states and ids).
  */
 
-/** Whole minor units as a string — never parsed into a `number` here. */
-const minorUnits = z.string().regex(/^-?\d+$/, 'amount must be whole minor units');
-
 const transactionSchema = z.object({
   ...transactionIdentity,
   transactionType: z.string(),
   status: z.string(),
   /** Whether HELD is proven (`presentTransactionStatus`). Absent from an older service: not proven. */
   heldProven: z.boolean().optional(),
-  grossAmountMinor: minorUnits,
-  commissionAmountMinor: minorUnits,
-  netAmountMinor: minorUnits,
+  ...financeAmounts,
   currency: z.string(),
   occurredAt: utcInstant,
   sourceType: z.string().nullable(),

@@ -72,9 +72,9 @@ const HELD: Transaction = {
   counterpartyOrganizationId: 'ORG-DEH-0002',
   transactionType: 'MAINTENANCE_SERVICE',
   status: 'HELD',
-  grossAmountMinor: '90071992547409931234',
+  grossAmountMinor: '9007199254740993123',
   commissionAmountMinor: '0',
-  netAmountMinor: '90071992547409931234',
+  netAmountMinor: '9007199254740993123',
   currency: 'IRR',
   occurredAt: '2026-10-01T08:00:00.000Z',
   sourceType: 'E2E',
@@ -145,7 +145,7 @@ describe('the transaction', () => {
   it('shows its money digit for digit in Persian, and its dates in the Jalali calendar', async () => {
     const { container } = renderScreen(ok(HELD), ['DISPUTE']);
     const text = container.textContent ?? '';
-    expect(text).toContain('۹۰٬۰۷۱٬۹۹۲٬۵۴۷٬۴۰۹٬۹۳۱٬۲۳۴');
+    expect(text).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳٬۱۲۳');
     expect(text).not.toMatch(/9007199254740993/);
     expect(text).toContain('۱۴۰۵');
     expect(text).toContain('ORG-DEH-0001');
