@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles, zodPipe } from '@rasta/nest-common';
-import { verifiedPaymentView } from './payment-replay';
+import { type PaymentReplay, verifiedPaymentView } from './payment-replay';
 import { PaymentService, REFUND_REFUSALS, type RefundResultView } from './payment.service';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
@@ -95,7 +95,8 @@ export class PaymentController {
       'reversal waits — for a wallet that is not ACTIVE to be active again — with the amount ' +
       'held; `GET /v1/payment-intents/{id}` shows `REFUNDED_NOT_REVERSED` (docs/06 § 6.8). ' +
       'Every later attempt answers the same until the reversal is recorded; the provider is ' +
-      'never asked twice.',
+      'never asked twice. A replay without a verifiable receipt for the historical balance ' +
+      'returns 500 INTERNAL_ERROR.',
   })
   async refund(
     @Param('id') id: string,
@@ -107,7 +108,10 @@ export class PaymentController {
     // A key conflict can disclose prior use before the replay guard runs.
     await this.payments.ownIntent(id);
 
-    return this.idempotency.run<ReturnType<typeof toRefundView>, RefundResultView | undefined>(
+    return this.idempotency.run<
+      ReturnType<typeof toRefundView>,
+      PaymentReplay<RefundResultView> | undefined
+    >(
       'POST /v1/payment-intents/:id/refund',
       key,
       targeted(id, dto),
@@ -115,9 +119,15 @@ export class PaymentController {
       (answer) => this.payments.refund(id, dto.reason, answer.map(toRefundView)),
       {
         terminalRefusals: REFUND_REFUSALS,
-        mayReplay: (stored) => this.payments.refundReplay(id, dto.reason, stored),
-        stored: (stored, status, result) =>
-          verifiedPaymentView(stored, status, HttpStatus.OK, result && toRefundView(result)),
+        bindResponse: true,
+        mayReplay: (stored) => this.payments.refundReplay(id, dto.reason, stored !== undefined),
+        stored: (stored, status, project, verified) =>
+          verifiedPaymentView(
+            stored,
+            status,
+            HttpStatus.OK,
+            project && toRefundView(project(stored, verified)),
+          ),
       },
     );
   }

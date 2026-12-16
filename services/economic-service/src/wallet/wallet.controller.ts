@@ -12,7 +12,7 @@ import {
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AllowService, RastaError, Roles, getOrganizationId, zodPipe } from '@rasta/nest-common';
 import { WalletService } from './wallet.service';
-import { verifiedPaymentView } from '../payment/payment-replay';
+import { type PaymentReplay, verifiedPaymentView } from '../payment/payment-replay';
 import { PaymentService, type TopUpResult } from '../payment/payment.service';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
@@ -168,7 +168,8 @@ export class WalletController {
       'first response and does not charge again. The wallet is credited only on capture, ' +
       'never on authorisation, so a failed capture leaves no balance to claw back. ' +
       'A replayed response is the **historical** one: a top-up captured and since refunded, ' +
-      'or whose refund is unfinished, still replays `CAPTURED`. The current state is ' +
+      'or whose refund is unfinished, still replays `CAPTURED`. A historical balance without ' +
+      'a verifiable receipt returns 500 INTERNAL_ERROR. The current state is ' +
       '`GET /v1/payment-intents/{id}` — its `status` and `failureReason` (docs/06 § 6.8).',
   })
   async topUp(
@@ -185,16 +186,22 @@ export class WalletController {
     await this.payments.ownWallet(id);
     const command = { ...body, idempotencyKey: key };
 
-    return this.idempotency.run<ReturnType<typeof toTopUpView>, TopUpResult>(
+    return this.idempotency.run<ReturnType<typeof toTopUpView>, PaymentReplay<TopUpResult>>(
       'POST /v1/wallets/:id/top-up',
       key,
       targeted(id, body),
       HttpStatus.CREATED,
       (answer) => this.payments.topUp(id, command, answer.map(toTopUpView)),
       {
-        mayReplay: (stored) => this.payments.topUpReplay(id, command, stored),
-        stored: (stored, status, result) =>
-          verifiedPaymentView(stored, status, HttpStatus.CREATED, toTopUpView(result)),
+        bindResponse: true,
+        mayReplay: () => this.payments.topUpReplay(id, command),
+        stored: (stored, status, project, verified) =>
+          verifiedPaymentView(
+            stored,
+            status,
+            HttpStatus.CREATED,
+            toTopUpView(project(stored, verified)),
+          ),
       },
     );
   }

@@ -79,8 +79,14 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
         Object.assign(intent, data),
       ),
     },
-    transaction: { create: jest.fn() },
-    journal: { findFirstOrThrow: jest.fn().mockResolvedValue({ id: 'sample-journal' }) },
+    transaction: {
+      create: jest.fn(),
+      findFirst: jest.fn(async () => ({ id: intent.transactionId })),
+    },
+    journal: {
+      findFirst: jest.fn().mockResolvedValue({ id: 'sample-journal' }),
+      findFirstOrThrow: jest.fn().mockResolvedValue({ id: 'sample-journal' }),
+    },
   };
   const transaction = (work: (client: typeof tx) => Promise<unknown>): Promise<unknown> => work(tx);
   const prisma = {
@@ -142,7 +148,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     expect(provider.capture).not.toHaveBeenCalled();
     expect(provider.refund).not.toHaveBeenCalled();
   };
-  return { request, refused, intent, tx, credit, ledger, provider };
+  return { request, refused, intent, tx, credit, ledger, provider, wallet };
 }
 
 describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
@@ -206,3 +212,51 @@ it.each([{ issuer: '' }, { subject: '' }, { userId: '' }, { authType: 'SERVICE' 
     await f.refused({ ...creator, ...fields });
   },
 );
+
+it('binds a captured top-up to its original balances across later wallet activity', async () => {
+  const f = retry('purged', 'AUTHORIZED');
+  const keys = f.tx.idempotencyKey;
+  // Retain exactly what the real store inserts and completes in the credit transaction.
+  const row: Record<string, unknown> = {};
+  keys.create.mockImplementationOnce(({ data }: { data: object }) => Object.assign(row, data));
+  keys.updateMany.mockImplementationOnce(({ data }: { data: object }) => {
+    Object.assign(row, data);
+    return { count: 1 };
+  });
+  const first = await f.request();
+  expect(first).toMatchObject({ status: 'CAPTURED', balances: { ledgerBalanceMinor: '2500' } });
+  keys.create.mockRejectedValue({ code: 'P2002' });
+  keys.findUnique.mockResolvedValue(row);
+  Object.assign(f.wallet, { ledgerBalanceMinor: 999999n, availableBalanceMinor: 999999n });
+  await expect(f.request()).resolves.toStrictEqual(first);
+
+  await expect(f.request({ ...creator, subject: 'different-subject' })).rejects.toMatchObject({
+    code: 'IDEMPOTENCY_KEY_REUSED',
+  });
+  // Removing the binding must not open a legacy fallback.
+  keys.findUnique.mockResolvedValueOnce({ ...row, claimToken: null });
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+
+  // Both replacements balance, and one even agrees with the current wallet.
+  for (const value of ['10', '999999']) {
+    keys.findUnique.mockResolvedValueOnce({
+      ...row,
+      responseBody: {
+        ...first,
+        balances: {
+          ledgerBalanceMinor: value,
+          pendingBalanceMinor: '0',
+          availableBalanceMinor: value,
+        },
+      },
+    });
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  }
+  await expect(f.request()).resolves.toStrictEqual(first);
+  expect(f.credit).toHaveBeenCalledTimes(1);
+  expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
+  expect(keys.updateMany).toHaveBeenCalledTimes(1);
+  expect(keys.deleteMany).not.toHaveBeenCalled();
+  expect(f.provider.authorize).not.toHaveBeenCalled();
+  expect(f.provider.capture).not.toHaveBeenCalled();
+});

@@ -30,6 +30,7 @@ import {
   refundReason,
   replayTopUp,
   replayRefund,
+  type PaymentReplay,
 } from './payment-replay';
 import type { TopUpDto } from './dto';
 import {
@@ -403,21 +404,21 @@ export class PaymentService {
     return row?.status;
   }
 
-  async topUpReplay(walletId: string, dto: TopUpDto, body: unknown): Promise<TopUpResult> {
+  async topUpReplay(walletId: string, dto: TopUpDto): Promise<PaymentReplay<TopUpResult>> {
     const wallet = await this.ownWallet(walletId);
-    return replayTopUp(this.prisma.client, wallet, dto, body);
+    return replayTopUp(this.prisma.client, wallet, dto);
   }
 
   async refundReplay(
     intentId: string,
     reason: string,
-    body: unknown,
-  ): Promise<RefundResultView | undefined> {
+    hasResponse: boolean,
+  ): Promise<PaymentReplay<RefundResultView> | undefined> {
     const intent = await this.ownIntent(intentId);
     const wallet = await this.ownWallet(intent.walletId);
     // Terminal refusals are projected separately by the store and have no reversal.
-    if (body === undefined) return undefined;
-    return replayRefund(this.prisma.client, wallet, intent, reason, body);
+    if (!hasResponse) return undefined;
+    return replayRefund(this.prisma.client, wallet, intent, reason);
   }
 
   /**

@@ -175,8 +175,22 @@ const leg = { organizationId, accountId: 'account', amountMinor: 2500n, currency
 function retained(route: (typeof routes)[number]) {
   const f = fixture(route, 'retained');
   const view = route === 'topUp' ? topUp : refund;
-  const store = (body: unknown, status = route === 'topUp' ? 201 : 200): void => {
+  const endpoint =
+    route === 'topUp' ? 'POST /v1/wallets/:id/top-up' : 'POST /v1/payment-intents/:id/refund';
+  const success = route === 'topUp' ? 201 : 200;
+  const legacy = (body: unknown, status = success): void => {
     f.claim.mockResolvedValue({ kind: 'REPLAY', status, body });
+  };
+  // Bind even malformed fixtures so projection and ownership checks are exercised.
+  const store = (body: unknown, status = success, original = body): void => {
+    const nonce = 'sample-claim';
+    const digest = hashRequestBody([nonce, organizationId, endpoint, key, status, original]);
+    f.claim.mockResolvedValue({
+      kind: 'REPLAY',
+      status,
+      body,
+      receipt: `${nonce}:receipt-v1:${digest}`,
+    });
   };
   store(view);
   f.wallet.findUnique.mockResolvedValue({
@@ -197,7 +211,7 @@ function retained(route: (typeof routes)[number]) {
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.release).not.toHaveBeenCalled();
   };
-  return { ...f, view, store, rejected };
+  return { ...f, view, success, store, legacy, rejected };
 }
 
 it('checks the durable creator even when a retained top-up claim permits replay', async () => {
@@ -208,6 +222,39 @@ it('checks the durable creator even when a retained top-up claim permits replay'
 });
 
 describe.each(routes)('%s retained payment', (route) => {
+  it('withholds unbound historical balances even if they are consistent', async () => {
+    const f = retained(route);
+    f.legacy(f.view);
+    await f.rejected();
+    f.legacy({
+      ...f.view,
+      balances: {
+        ledgerBalanceMinor: '999999',
+        pendingBalanceMinor: '0',
+        availableBalanceMinor: '999999',
+      },
+    });
+    await f.rejected();
+  });
+
+  it('rejects a shifted hold under the original receipt with an unchanged ledger', async () => {
+    const f = retained(route);
+    const { ledgerBalanceMinor } = f.view.balances;
+    f.store(
+      {
+        ...f.view,
+        balances: {
+          ledgerBalanceMinor,
+          pendingBalanceMinor: '0',
+          availableBalanceMinor: ledgerBalanceMinor,
+        },
+      },
+      f.success,
+      f.view,
+    );
+    await f.rejected();
+  });
+
   it('replays only public historical fields twice without repeating the mutation', async () => {
     const f = retained(route);
     f.store({
@@ -353,9 +400,9 @@ it('replays only the recorded failure without inventing a capture', async () => 
     amountMinor: 2500n,
     refundedAt: null,
   });
-  f.store({ ...failed, providerReference: 'private' });
+  f.legacy({ ...failed, providerReference: 'private' });
   await expect(f.request()).resolves.toStrictEqual(failed);
-  f.store({ ...failed, failureReason: 'substitute' });
+  f.legacy({ ...failed, failureReason: 'substitute' });
   await f.rejected();
   f.store(topUp);
   await f.rejected();
@@ -388,7 +435,7 @@ it('rejects a refund success before reversal but preserves the declared refusal'
   const f = retained('refund');
   f.paymentIntent.findUnique.mockResolvedValue({ ...intent, status: 'CAPTURED', refundedAt: null });
   await f.rejected();
-  f.store({ refusal: 'REFUND_DECLINED' }, 422);
+  f.legacy({ refusal: 'REFUND_DECLINED' }, 422);
   await f.rejected('BUSINESS_RULE_VIOLATION');
   expect(f.transaction.findFirst).not.toHaveBeenCalled();
 });

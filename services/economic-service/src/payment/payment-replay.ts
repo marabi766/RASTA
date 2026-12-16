@@ -50,8 +50,10 @@ function invalid(): RastaError {
   return RastaError.internal('Inconsistent payment replay');
 }
 
-// Only the historical balance snapshot comes from the response. A later hold,
-// spend or refund may have changed every figure on the wallet.
+// The store authorizes the owned records before checking the response receipt.
+// Defer reading the snapshot until the store supplies its verification result.
+export type PaymentReplay<T> = (body: unknown, verified?: true) => T;
+
 const minor = amountMinorSchema.transform((value) => BigInt(value));
 const snapshot = z.object({
   balances: z.object({
@@ -61,7 +63,10 @@ const snapshot = z.object({
   }),
 });
 
-function balances(body: unknown): Balances {
+function balances(body: unknown, verified?: true): Balances {
+  // Neither the journal leg nor the current wallet proves all three historical
+  // figures. Never infer them for an unbound legacy response.
+  if (!verified) throw invalid();
   const result = snapshot.safeParse(body);
   if (!result.success || !isConsistent(result.data.balances)) throw invalid();
   return result.data.balances;
@@ -135,8 +140,7 @@ export async function replayTopUp(
   db: ExtendedPrismaClient,
   wallet: Wallet,
   dto: TopUpDto,
-  body: unknown,
-): Promise<TopUpResult> {
+): Promise<PaymentReplay<TopUpResult>> {
   const { idempotencyKey } = dto;
   const intent = await db.paymentIntent.findUnique({
     where: {
@@ -155,19 +159,25 @@ export async function replayTopUp(
   }
   const payment = terms(wallet, intent);
   if (intent.status === 'FAILED' && intent.transactionId === null) {
-    return {
+    return () => ({
       ...payment,
       status: 'FAILED',
       transactionId: null,
       journalId: null,
       balances: null,
       failureReason: intent.failureReason ?? 'UNKNOWN',
-    };
+    });
   }
   // Refunds (including unresolved attempts) never rewrite a successful capture.
   if (intent.status !== 'CAPTURED' && intent.status !== 'REFUNDED') throw invalid();
   const { transactionId, journalId } = await capture(db, wallet, intent);
-  return { ...payment, status: 'CAPTURED', transactionId, journalId, balances: balances(body) };
+  return (body, verified) => ({
+    ...payment,
+    status: 'CAPTURED',
+    transactionId,
+    journalId,
+    balances: balances(body, verified),
+  });
 }
 
 export async function replayRefund(
@@ -175,8 +185,7 @@ export async function replayRefund(
   wallet: Wallet,
   intent: PaymentIntent,
   reason: string,
-  body: unknown,
-): Promise<RefundResultView> {
+): Promise<PaymentReplay<RefundResultView>> {
   const payment = terms(wallet, intent);
   if (intent.status !== 'REFUNDED' || !intent.refundedAt) throw invalid();
   const { transactionId, journalId, leg } = await capture(db, wallet, intent);
@@ -192,10 +201,11 @@ export async function replayRefund(
     select: { id: true },
   });
   if (!reversal) throw invalid();
-  return {
+  const { refundedAt } = intent;
+  return (body, verified) => ({
     ...payment,
     reversalJournalId: reversal.id,
-    refundedAt: intent.refundedAt,
-    balances: balances(body),
-  };
+    refundedAt,
+    balances: balances(body, verified),
+  });
 }
