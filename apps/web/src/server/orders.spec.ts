@@ -87,7 +87,18 @@ function withFetch<T>(handler: typeof fetch, run: () => Promise<T>): Promise<T> 
 }
 
 /** Past 2^53: a `number` could not hold it, and would not say so. */
-const HUGE = '90071992547409931234';
+const HUGE = '18014398509482085';
+
+const LINE = {
+  offerId: 'OFR_1',
+  productId: 'PRD_1',
+  productName: 'فیلتر روغن',
+  quantity: 2,
+  unitPriceMinor: '50',
+  lineTotalMinor: '100',
+  currency: 'IRR',
+  offerVersion: 3,
+};
 
 const ORDER = {
   id: 'ORD_1',
@@ -97,15 +108,15 @@ const ORDER = {
   totalAmountMinor: HUGE,
   currency: 'IRR',
   lines: [
+    LINE,
     {
-      offerId: 'OFR_1',
-      productId: 'PRD_1',
-      productName: 'فیلتر روغن',
-      quantity: 2,
-      unitPriceMinor: '45000000',
-      lineTotalMinor: '90000000',
-      currency: 'IRR',
-      offerVersion: 3,
+      ...LINE,
+      offerId: 'OFR_2',
+      productId: 'PRD_2',
+      productName: 'فیلتر هوا',
+      quantity: 5,
+      unitPriceMinor: '3602879701896397',
+      lineTotalMinor: '18014398509481985',
     },
   ],
   confirmedAt: '2026-09-20T08:00:00.000Z',
@@ -138,10 +149,76 @@ describe('reading an order', () => {
     expect(typeof (result.kind === 'OK' && result.data.totalAmountMinor)).toBe('string');
   });
 
-  it('refuses an amount that is not whole minor units, rather than rendering it', async () => {
-    const { impl } = answering({ ...ORDER, totalAmountMinor: '12.5' });
-    const result = await withFetch(impl, () => fetchOrder(SESSION, 'ORD_1'));
-    expect(result.kind).toBe('MALFORMED');
+  const single = (line: Partial<typeof LINE>, total = LINE.lineTotalMinor) => ({
+    lines: [{ ...LINE, ...line }],
+    totalAmountMinor: total,
+  });
+  const overflow = '9223372036854775808';
+
+  it('accepts the maximum quantity and signed 64-bit total without rounding', async () => {
+    const totalAmountMinor = '9223372036854775807';
+    const remainder = '9223372036853775807';
+    const { impl } = answering({
+      ...ORDER,
+      lines: [
+        { ...LINE, quantity: 1_000_000, unitPriceMinor: '1', lineTotalMinor: '1000000' },
+        { ...ORDER.lines[1], quantity: 1, unitPriceMinor: remainder, lineTotalMinor: remainder },
+      ],
+      totalAmountMinor,
+    });
+    expect(await withFetch(impl, () => fetchOrder(SESSION, ORDER.id))).toMatchObject({
+      kind: 'OK',
+      data: { totalAmountMinor },
+    });
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['missing lines', { lines: undefined }],
+    ['empty lines', { lines: [] }],
+    ['too many lines', { lines: Array.from({ length: 51 }, () => LINE), totalAmountMinor: '5100' }],
+    ['negative quantity', single({ quantity: -2, unitPriceMinor: '-50' })],
+    ['zero quantity', single({ quantity: 0, lineTotalMinor: '0' }, '0')],
+    ['fractional quantity', single({ quantity: 2.5, unitPriceMinor: '40' })],
+    [
+      'excess quantity',
+      single({ quantity: 1_000_001, unitPriceMinor: '1', lineTotalMinor: '1000001' }, '1000001'),
+    ],
+    ['zero price', single({ unitPriceMinor: '0', lineTotalMinor: '0' }, '0')],
+    ['negative amounts', single({ unitPriceMinor: '-50', lineTotalMinor: '-100' }, '-100')],
+    ['fractional amount', { totalAmountMinor: '12.5' }],
+    ['fractional price', single({ unitPriceMinor: '50.0' })],
+    ['invalid line total', single({ lineTotalMinor: 'invalid' })],
+    ['oversized decimal string', single({ unitPriceMinor: '9'.repeat(1000) })],
+    ['non-decimal price', single({ unitPriceMinor: '0x32' })],
+    ['numeric line total', { lines: [{ ...LINE, lineTotalMinor: 100 }], totalAmountMinor: '100' }],
+    [
+      'oversized amount',
+      single({ quantity: 1, unitPriceMinor: overflow, lineTotalMinor: overflow }, overflow),
+    ],
+    ['unsupported currency', { ...single({ currency: 'XAU' }), currency: 'XAU' }],
+    ['mixed currencies', { lines: [LINE, { ...ORDER.lines[1], currency: 'USD' }] }],
+    ['wrong line with matching sum', single({ lineTotalMinor: '999' }, '999')],
+    ['wrong order total', single({}, '999')],
+    [
+      'one rial lost in multiplication',
+      {
+        lines: [LINE, { ...ORDER.lines[1], lineTotalMinor: '18014398509481984' }],
+        totalAmountMinor: '18014398509482084',
+      },
+    ],
+    ['one rial lost in summation', { totalAmountMinor: '18014398509482084' }],
+  ])('rejects %s on detail, return and the whole list page', async (_, patch) => {
+    const invalid = { ...ORDER, ...patch };
+    const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+    const { impl } = answering(invalid);
+    await withFetch(impl, async () => {
+      expect(await fetchOrder(SESSION, ORDER.id)).toStrictEqual(malformed);
+      expect(await fetchReturnOrder(SESSION, ORDER.id)).toStrictEqual(malformed);
+    });
+    const page = answering({ items: [{ ...ORDER, id: 'ORD_2' }, invalid], nextCursor: 'next' });
+    expect(await withFetch(page.impl, () => fetchOrders(SESSION, { role: 'BUYER' }))).toStrictEqual(
+      malformed,
+    );
   });
 
   it('refuses a createdAt the date formatter would throw on, rather than rendering it', async () => {
@@ -342,7 +419,12 @@ describe('binding order reads to the selected organization', () => {
       expect(detail.data).not.toHaveProperty('economicSettlementId');
       expect(await fetchReturnOrder(supplier, ORDER.id)).toMatchObject({
         kind: 'OK',
-        data: { economicTransactionId: 'TX_1', economicSettlementId: 'STL_1' },
+        data: {
+          economicTransactionId: 'TX_1',
+          economicSettlementId: 'STL_1',
+          totalAmountMinor: HUGE,
+          lines: [{ lineTotalMinor: '100' }, { lineTotalMinor: '18014398509481985' }],
+        },
       });
     });
   });
@@ -682,6 +764,12 @@ describe('issuing a command', () => {
     ['buyer accepting as supplier', SESSION, confirm, confirmed],
     ['non-operator decision', SESSION, settle, received],
     ['numeric money', SESSION, receipt, { ...received, totalAmountMinor: 123 }],
+    [
+      'inconsistent total',
+      SESSION,
+      receipt,
+      { ...received, totalAmountMinor: '18014398509482084' },
+    ],
     ['wrong status', SESSION, receipt, fulfilled],
     ['no receipt', SESSION, receipt, { ...received, receiptConfirmedAt: null }],
     ['bad instant', SESSION, receipt, { ...received, receiptConfirmedAt: '2026-02-31' }],

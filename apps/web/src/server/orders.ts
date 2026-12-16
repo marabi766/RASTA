@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { isWithin, legacyParse } from '@rasta/contracts';
+import {
+  amountMinorSchema,
+  currencySchema,
+  isWithin,
+  legacyParse,
+  MAX_AMOUNT_MINOR,
+} from '@rasta/contracts';
 
 import { firstIssuePerField } from '@/lib/form-issues';
 import { normalizePersianText, toLatinDigits, toPersianDigits } from '@/lib/format';
@@ -15,6 +21,7 @@ import {
   type OrderCommandFormValues,
   type OrderListRole,
 } from '@/lib/order-fields';
+import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
 import { OVERSIGHT_ROLE, SUPER_ROLE } from './roles-guard';
@@ -40,19 +47,22 @@ export type { ReadResult };
  *
  * ## Money
  *
- * Amounts stay strings end to end (ADR-022). The schema below checks they are
- * whole numbers of minor units and nothing converts them to `number` — a
- * rial total past 2^53 would lose digits silently, and a total a buyer is
- * about to release against must not be approximately right. `formatMoney`
- * takes the string as it arrived.
+ * Amounts travel as strings (ADR-022). Reconcile the snapshot with bigint
+ * before showing any action. `formatMoney` takes the string as it arrived.
  */
 
 // ---------------------------------------------------------------------------
 // Reading
 // ---------------------------------------------------------------------------
 
-/** Whole minor units as a string — never parsed into a `number` here. */
-const minorUnits = z.string().regex(/^-?\d+$/, 'amount must be whole minor units');
+// Match marketplace's createOrderSchema and canonical OrderView amounts.
+const MAX_ORDER_LINES = 50;
+// Abort before the order refinement can pass malformed strings to BigInt.
+const minorUnits = z
+  .string()
+  .max(MAX_AMOUNT_MINOR.toString().length, { abort: true })
+  .regex(/^[1-9]\d*$/, { abort: true })
+  .pipe(amountMinorSchema);
 
 const orderLineSchema = z.object({
   /**
@@ -63,20 +73,20 @@ const orderLineSchema = z.object({
   offerId: z.string(),
   productId: z.string(),
   productName: z.string(),
-  quantity: z.number().int(),
+  quantity: z.number().int().positive().max(PLACE_ORDER_LIMITS.quantity.max),
   unitPriceMinor: minorUnits,
   lineTotalMinor: minorUnits,
-  currency: z.string(),
+  currency: currencySchema,
 });
 
-const orderSchema = z.object({
+const orderFields = z.object({
   id: z.string(),
   status: z.string(),
   buyerOrganizationId: z.string(),
   supplierOrganizationId: z.string(),
   totalAmountMinor: minorUnits,
-  currency: z.string(),
-  lines: z.array(orderLineSchema).prefault([]),
+  currency: currencySchema,
+  lines: z.array(orderLineSchema).min(1).max(MAX_ORDER_LINES),
   confirmedAt: z.string().nullable().prefault(null),
   fulfilledAt: z.string().nullable().prefault(null),
   receiptConfirmedAt: z.string().nullable().prefault(null),
@@ -104,6 +114,17 @@ const orderSchema = z.object({
     .transform((actions) => actions.filter(isOrderCommand)),
 });
 
+const orderSchema = orderFields.refine(({ lines, currency, totalAmountMinor }) => {
+  let total = 0n;
+  for (const line of lines) {
+    if (line.currency !== currency) return false;
+    const subtotal = BigInt(line.unitPriceMinor) * BigInt(line.quantity);
+    if (subtotal !== BigInt(line.lineTotalMinor)) return false;
+    total += subtotal;
+  }
+  return total === BigInt(totalAmountMinor);
+});
+
 /**
  * `placedBy`, `economicTransactionId`, `economicSettlementId`, reminder counts
  * and `supplierQualification` are not declared, so Zod drops them: the screens
@@ -112,7 +133,7 @@ const orderSchema = z.object({
 export type Order = z.infer<typeof orderSchema>;
 
 // These references are needed only to verify a return. Keep them out of Order.
-const returnOrderSchema = orderSchema.extend({
+const returnOrderSchema = orderSchema.safeExtend({
   economicTransactionId: z.string().nullish(),
   economicSettlementId: z.string().nullish(),
 });
@@ -508,7 +529,7 @@ export const ORDER_COMMAND_FIELD_MAPPING: FieldMapping<OrderCommandField> = {
 
 // A replay returns the original snapshot. Read-side defaults (especially a
 // missing openDisputeId) cannot stand in for evidence of a successful write.
-const commandOrderSchema = orderSchema.extend({
+const commandOrderSchema = orderSchema.safeExtend({
   id: z.string().regex(/^\S+$/),
   buyerOrganizationId: z.string().regex(/^\S+$/),
   supplierOrganizationId: z.string().regex(/^\S+$/),

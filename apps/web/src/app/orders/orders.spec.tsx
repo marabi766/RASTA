@@ -525,13 +525,21 @@ describe('the stepper and the amounts', () => {
     expect(screen.getAllByText(/۹۰٬۰۰۰٬۰۰۰ ریال/).length).toBeGreaterThan(0);
   });
 
-  it('does not label an unknown currency as rials', () => {
-    renderDetail({
-      ...ORDER,
-      currency: 'XAU',
-      lines: ORDER.lines.map((l) => ({ ...l, currency: 'XAU' })),
-    });
-    expect(screen.queryByText(/ریال/)).toBeNull();
+  it('withholds amounts, actions and placement confirmation for a malformed order', () => {
+    render(
+      <OrderDetailScreen
+        demoMode="REAL"
+        result={{ kind: 'MALFORMED', correlationId: 'corr-1' }}
+        isBuyer
+        placed
+        csrfToken={CSRF}
+        mintSubmissionId={mint}
+      />,
+    );
+    expect(screen.getByText(/این سفارش خوانده نشد/)).toBeInTheDocument();
+    expect(screen.queryByText(/ریال|سفارش ثبت شد/)).toBeNull();
+    expect(formsOffered()).toEqual([]);
+    expect(minted).toBe(0);
   });
 });
 
