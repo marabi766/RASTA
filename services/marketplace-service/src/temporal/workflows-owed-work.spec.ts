@@ -799,13 +799,26 @@ describe('work the saga owes (#796 r1)', () => {
         refund: async () => {
           throw new RastaError('INVALID_STATE_TRANSITION', 'refused for its state');
         },
-        readObligation: async () => ({ status: owner.status }),
+        readObligation: async () => ({
+          id: TXN,
+          organizationId: 'ORG',
+          counterpartyOrganizationId: 'SELLER',
+          currency: 'IRR',
+          grossAmountMinor: '1000',
+          transactionType: 'MARKETPLACE_ORDER',
+          sourceType: 'ORDER',
+          sourceReference: INPUT.orderId,
+          status: owner.status,
+        }),
       };
       const real = createActivities({
         orders: {
           describe: async () => ({
             id: INPUT.orderId,
             buyerOrganizationId: 'ORG',
+            supplierOrganizationId: 'SELLER',
+            currency: 'IRR',
+            totalAmountMinor: '1000',
             correlationId: 'COR',
           }),
           onceForSaga: (_o: unknown, _s: unknown, _a: unknown, call: () => unknown) => call(),

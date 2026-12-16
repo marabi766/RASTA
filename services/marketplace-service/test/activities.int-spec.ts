@@ -95,11 +95,14 @@ describe('order saga activities (real database)', () => {
       // economic-service with the D-150 rule, which the row's proof needs (FU-233).
       requiresOrderHoldDeadline: async () => true,
       authoriseSettlement: method('authoriseSettlement', undefined),
-      settle: method('settle', {
+      settle: method('settle', (input: Record<string, unknown>) => ({
+        transactionId: input.transactionId,
+        grossAmountMinor: '500000',
+        currency: 'IRR',
         settlementId: `STL_${ulid().slice(-8)}`,
         commissionAmountMinor: '12500',
         netAmountMinor: '487500',
-      }),
+      })),
       refund: method('refund', undefined),
       cancel: method('cancel', undefined),
       dispute: method('dispute', { disputeId: 'TXD_STUB' }),

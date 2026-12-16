@@ -71,7 +71,7 @@ describe('a retried saga activity answers what its first attempt answered (D-053
     asActor({ organizationId: org.other, roles: ['SYSTEM_ADMIN'], userId: 'USR-RPL-OPS' }, fn);
 
   /** An economic-service stub that counts what it was asked, per method. */
-  function stubEconomic(settle: () => Promise<unknown> = async () => SETTLED) {
+  function stubEconomic(settle: () => Promise<typeof SETTLED> = async () => SETTLED) {
     const calls: string[] = [];
     const method = (name: string, answer: () => Promise<unknown>) => async (): Promise<unknown> => {
       // Asserted so a call can never leave without the buyer's tenant.
@@ -84,7 +84,13 @@ describe('a retried saga activity answers what its first attempt answered (D-053
       // economic-service with the D-150 rule, which the row's proof needs (FU-233).
       requiresOrderHoldDeadline: async () => true,
       authoriseSettlement: method('authoriseSettlement', async () => undefined),
-      settle: method('settle', settle),
+      settle: ({ transactionId }: { transactionId: string }) =>
+        method('settle', async () => ({
+          ...(await settle()),
+          transactionId,
+          grossAmountMinor: '500000',
+          currency: 'IRR',
+        }))(),
       refund: method('refund', async () => undefined),
       cancel: method('cancel', async () => undefined),
       dispute: method('dispute', async () => ({ disputeId: 'TXD_STUB' })),
@@ -98,6 +104,10 @@ describe('a retried saga activity answers what its first attempt answered (D-053
         return {
           id: input.transactionId,
           organizationId: org.buyer,
+          counterpartyOrganizationId: org.supplier,
+          grossAmountMinor: '500000',
+          currency: 'IRR',
+          sourceType: 'ORDER',
           transactionType: 'MARKETPLACE_ORDER',
           status: 'HELD',
           heldProven: true,
@@ -258,7 +268,12 @@ describe('a retried saga activity answers what its first attempt answered (D-053
             settledAt: new Date().toISOString(),
           };
         });
-        return SETTLED;
+        return {
+          ...SETTLED,
+          transactionId: obligation.id,
+          grossAmountMinor: '500000',
+          currency: 'IRR',
+        };
       },
       refund: async () => move('refund', ['HELD', 'PENDING_SETTLEMENT', 'DISPUTED'], 'REFUNDED'),
       readObligation: async (input: { orderId: string; transactionId: string }) => {
@@ -280,6 +295,7 @@ describe('a retried saga activity answers what its first attempt answered (D-053
           netAmountMinor: obligation.netAmountMinor,
           currency: 'IRR',
           sourceReference: obligation.orderId,
+          sourceType: 'ORDER',
           disputedAt: obligation.disputedAt,
           disputeReason: obligation.disputeReason,
           ...(obligation.disputeResolution === undefined
@@ -753,9 +769,9 @@ describe('a retried saga activity answers what its first attempt answered (D-053
       econ.obligation.status = 'SETTLED';
 
       // The saga names a transaction economic-service does not hold for this
-      // order: the read answers nothing, and the refusal stands.
+      // order. The unverified read leaves the call open.
       await expect(saga.run(6, 1, (a) => a.settle(orderId, `TXN_${ulid()}`))).rejects.toMatchObject(
-        { type: 'INVALID_STATE_TRANSITION' },
+        { type: 'RECONCILIATION_READ_FAILED' },
       );
       expect(await recordsOf(orderId)).not.toContainEqual({ activity: 'settle' });
     });

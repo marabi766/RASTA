@@ -1,6 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { ApplicationFailure, Context, CancelledFailure } from '@temporalio/activity';
-import { ERROR_STATUS, type ErrorCode } from '@rasta/contracts';
+import { amountMinorSchema, ERROR_STATUS, type ErrorCode } from '@rasta/contracts';
 import {
   createSystemContext,
   isRastaError,
@@ -284,6 +284,14 @@ const PAST_ANY_CALL = [
   'FAILED',
 ];
 
+const KNOWN_OBLIGATION_STATES = new Set([
+  'CREATED',
+  'HELD',
+  'PENDING_SETTLEMENT',
+  'DISPUTED',
+  ...PAST_ANY_CALL,
+]);
+
 /**
  * `transaction` as an {@link ObligationFinal} step answer when past any call, else null.
  * Null too for a caller that did not declare the answer (`FINAL_ANSWER_CONTRACT`): an
@@ -313,6 +321,32 @@ function obligationTermsOf(order: Awaited<ReturnType<OrderService['describe']>>)
     totalAmountMinor: BigInt(order.totalAmountMinor),
     currency: order.currency,
   };
+}
+
+/** Untrusted financial evidence leaves the call open for another owner read. */
+function invalidEvidence(activity: SagaActivity): ApplicationFailure {
+  return ApplicationFailure.retryable(
+    `Saga step ${activity} received incomplete or inconsistent economic evidence`,
+    'RECONCILIATION_READ_FAILED',
+  );
+}
+
+function settlementResult(
+  settlementId: string | undefined,
+  commissionAmountMinor: string,
+  netAmountMinor: string,
+  grossAmountMinor: string,
+): SettledResult {
+  if (
+    typeof settlementId !== 'string' ||
+    !settlementId.trim() ||
+    !amountMinorSchema.safeParse(commissionAmountMinor).success ||
+    !amountMinorSchema.safeParse(netAmountMinor).success ||
+    BigInt(commissionAmountMinor) + BigInt(netAmountMinor) !== BigInt(grossAmountMinor)
+  ) {
+    throw invalidEvidence('settle');
+  }
+  return { settlementId, commissionAmountMinor, netAmountMinor };
 }
 
 export function createActivities(deps: ActivityDependencies) {
@@ -552,11 +586,11 @@ export function createActivities(deps: ActivityDependencies) {
     const inDoubt = confirmed !== undefined && (confirmed.inDoubt || retry);
     const unanswered = (refusal: unknown): unknown =>
       confirmed && !inDoubt ? provenIfListed(refusal) : refusal;
-    const askObligation = (
+    const askObligation = async (
       order: Awaited<ReturnType<OrderService['describe']>>,
       transactionId: string,
-    ) =>
-      deps.economic
+    ): Promise<TransactionDetailView | null> => {
+      const transaction = await deps.economic
         .readObligation({
           orderId: order.id,
           transactionId,
@@ -566,6 +600,20 @@ export function createActivities(deps: ActivityDependencies) {
         .catch((failure: unknown) => {
           throw reconciliationReadFailed(activity, failure);
         });
+
+      // A foreign or incomplete read proves neither the effect nor that a resend is safe.
+      // Check both the pre-send read and the read following a state refusal.
+      if (
+        (activity === 'settle' || activity === 'compensate') &&
+        (!transaction ||
+          transaction.id !== transactionId ||
+          !KNOWN_OBLIGATION_STATES.has(transaction.status) ||
+          termsDiffer(obligationTermsOf(order), transaction).length > 0)
+      ) {
+        throw invalidEvidence(activity);
+      }
+      return transaction;
+    };
 
     const fence = confirmed?.fence;
     const passes = fence
@@ -1096,11 +1144,19 @@ export function createActivities(deps: ActivityDependencies) {
             buyerOrganizationId: order.buyerOrganizationId,
             correlationId: order.correlationId,
           });
-          return {
-            settlementId: settlement.settlementId,
-            commissionAmountMinor: settlement.commissionAmountMinor,
-            netAmountMinor: settlement.netAmountMinor,
-          };
+          if (
+            settlement?.transactionId !== transactionId ||
+            settlement.grossAmountMinor !== order.totalAmountMinor ||
+            settlement.currency !== order.currency
+          ) {
+            throw invalidEvidence('settle');
+          }
+          return settlementResult(
+            settlement.settlementId,
+            settlement.commissionAmountMinor,
+            settlement.netAmountMinor,
+            settlement.grossAmountMinor,
+          );
         },
         {
           transactionId,
@@ -1109,13 +1165,14 @@ export function createActivities(deps: ActivityDependencies) {
           // and the settlement writes its commission and net onto it: the same
           // three values its answer carried.
           answer: (transaction) => {
-            if (transaction.status === 'SETTLED' && transaction.settlement) {
+            if (transaction.status === 'SETTLED') {
               return {
-                result: {
-                  settlementId: transaction.settlement.id,
-                  commissionAmountMinor: transaction.commissionAmountMinor,
-                  netAmountMinor: transaction.netAmountMinor,
-                },
+                result: settlementResult(
+                  transaction.settlement?.id,
+                  transaction.commissionAmountMinor,
+                  transaction.netAmountMinor,
+                  transaction.grossAmountMinor,
+                ),
               };
             }
             // Not this command's effect, but the reason no attempt of it can

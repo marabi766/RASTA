@@ -61,6 +61,33 @@ describe('saga unresolved financial state (PostgreSQL)', () => {
     await prisma.stop();
   });
 
+  const readHeld = async ({
+    orderId,
+    transactionId,
+  }: {
+    orderId: string;
+    transactionId: string;
+  }) => ({
+    id: transactionId,
+    organizationId: org.buyer,
+    counterpartyOrganizationId: org.supplier,
+    transactionType: 'MARKETPLACE_ORDER',
+    sourceReference: orderId,
+    sourceType: 'ORDER',
+    grossAmountMinor: '250000',
+    currency: 'IRR',
+    status: 'HELD',
+    heldProven: true,
+  });
+  const receipt = (transactionId: string) => ({
+    transactionId,
+    settlementId: `STL_${ulid()}`,
+    grossAmountMinor: '250000',
+    currency: 'IRR',
+    commissionAmountMinor: '0',
+    netAmountMinor: '250000',
+  });
+
   async function place(): Promise<string> {
     const { offerId } = await publishOffer(wiring, org.supplier);
     const order = await asBuyer(() =>
@@ -508,13 +535,13 @@ describe('saga unresolved financial state (PostgreSQL)', () => {
         ...economic,
         // An authorisation outside a worker is in doubt (FU-103) and reads the
         // obligation: still HELD, so the lost call stays unanswered.
-        readObligation: async () => ({ status: 'HELD', heldProven: true }),
+        readObligation: readHeld,
         authoriseSettlement: async () => {
           if (!answers.authorise) throw lost();
         },
-        settle: async () => {
+        settle: async ({ transactionId }: { transactionId: string }) => {
           if (!answers.settle) throw lost();
-          return { settlementId: `STL_${ulid()}`, commissionAmountMinor: '0', netAmountMinor: '0' };
+          return receipt(transactionId);
         },
         refund: async () => undefined,
       } as unknown as EconomicClient,
@@ -707,14 +734,9 @@ describe('saga unresolved financial state (PostgreSQL)', () => {
       economic: {
         ...economic,
         createObligation: () => answer({ id: `TXN_${ulid()}` }),
-        readObligation: async () => ({ status: 'HELD', heldProven: true }),
+        readObligation: readHeld,
         authoriseSettlement: () => answer(undefined),
-        settle: () =>
-          answer({
-            settlementId: `STL_${ulid()}`,
-            commissionAmountMinor: '0',
-            netAmountMinor: '0',
-          }),
+        settle: ({ transactionId }: { transactionId: string }) => answer(receipt(transactionId)),
         refund: () => answer(undefined),
         resolveDispute: () => answer(undefined),
       } as unknown as EconomicClient,
@@ -952,7 +974,7 @@ describe('saga unresolved financial state (PostgreSQL)', () => {
       economic: {
         ...economic,
         createObligation: () => creating(),
-        readObligation: async () => ({ status: 'HELD', heldProven: true }),
+        readObligation: readHeld,
         findObligations: async ({ orderId }: { orderId: string }) => found(orderId),
       } as unknown as EconomicClient,
       currentStep: () => retrying ?? sagaStep(),

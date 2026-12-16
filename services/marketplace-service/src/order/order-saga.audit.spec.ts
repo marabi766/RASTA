@@ -705,6 +705,17 @@ describe('economic step recovery across a provider change', () => {
     correlationId: 'COR_1',
   };
 
+  const terms = {
+    id: transactionId,
+    organizationId: BUYER,
+    counterpartyOrganizationId: parties.supplierOrganizationId,
+    transactionType: 'MARKETPLACE_ORDER',
+    sourceType: 'ORDER',
+    sourceReference: subject.id,
+    grossAmountMinor: '9007199254741116',
+    currency: parties.currency,
+  };
+
   function worker(
     step: SagaStep,
     attempt: number,
@@ -715,6 +726,7 @@ describe('economic step recovery across a provider change', () => {
     const h = harness(row);
     jest.spyOn(h.service, 'describe').mockResolvedValue({
       ...parties,
+      totalAmountMinor: terms.grossAmountMinor,
       id: row.id,
       status: row.status,
       receiptConfirmed: true,
@@ -766,7 +778,7 @@ describe('economic step recovery across a provider change', () => {
           committed = true;
           throw new Error('reply lost');
         });
-        const readObligation = jest.fn(async () => (committed ? evidence : null));
+        const readObligation = jest.fn(async () => (committed ? { ...terms, ...evidence } : null));
         const economic = {
           settle: send,
           refund: send,
@@ -821,12 +833,94 @@ describe('economic step recovery across a provider change', () => {
       expect(retry.repository.recordSagaStep).not.toHaveBeenCalled();
     });
 
+    const valid = { ...terms, ...evidence };
     it.each([
       ['foreign obligation', null],
-      ['still held', { status: 'HELD' }],
-    ] as const)('keeps new sends gated with %s', async (_case, result) => {
+      ['missing status', { status: undefined }],
+      ['unknown status', { status: 'UNKNOWN' }],
+      ['transaction', { id: 'TXN_OTHER' }],
+      ['buyer', { organizationId: 'OTHER' }],
+      ['seller', { counterpartyOrganizationId: 'OTHER' }],
+      ['missing seller', { counterpartyOrganizationId: undefined }],
+      ['amount', { grossAmountMinor: '9007199254741117' }],
+      ['missing amount', { grossAmountMinor: undefined }],
+      ['currency', { currency: 'OTHER' }],
+      ['missing currency', { currency: undefined }],
+      ['type', { transactionType: 'OTHER' }],
+      ['source', { sourceType: 'OTHER' }],
+      ['missing source', { sourceType: undefined }],
+      ['order', { sourceReference: 'ORD_OTHER' }],
+      ['foreign held', { status: 'HELD', counterpartyOrganizationId: 'OTHER' }],
+      ...(activity === 'settle'
+        ? [
+            ['missing settlement', { settlement: null }],
+            ['blank settlement id', { settlement: { id: ' ' } }],
+            ['missing commission', { commissionAmountMinor: undefined }],
+            [
+              'negative commission',
+              { commissionAmountMinor: '-1', netAmountMinor: '9007199254741117' },
+            ],
+            ['missing net', { netAmountMinor: undefined }],
+            ['numeric commission', { commissionAmountMinor: 123 }],
+            ['fractional net', { netAmountMinor: '9007199254740993.0' }],
+            ['unbalanced split', { netAmountMinor: '9007199254740994' }],
+          ]
+        : [['foreign final', { status: 'SETTLED', currency: 'OTHER' }]]),
+    ] as [string, Record<string, unknown> | null][])(
+      'leaves a lost reply open on %s and recovers without resending',
+      async (_case, override) => {
+        const step = sagaStep();
+        const send = jest.fn().mockRejectedValue(new Error('reply lost'));
+        const readObligation = jest
+          .fn()
+          .mockResolvedValueOnce(override && { ...valid, ...override })
+          .mockResolvedValue(valid);
+        const economic = {
+          settle: send,
+          refund: send,
+          readObligation,
+        } as unknown as EconomicClient;
+        await expect(run(worker(step, 1, economic))).rejects.toThrow('reply lost');
+        const retry = worker(step, 2, economic);
+        await expect(run(retry)).rejects.toMatchObject({
+          type: 'RECONCILIATION_READ_FAILED',
+          nonRetryable: false,
+        });
+        expect(retry.assertSimulated).not.toHaveBeenCalled();
+        expect(retry.repository.recordSagaStep).not.toHaveBeenCalled();
+        expect(retry.confirm).not.toHaveBeenCalled();
+        expect(retry.confirmRelated).not.toHaveBeenCalled();
+
+        const replay = worker(step, 3, economic);
+        await expect(run(replay)).resolves.toEqual(expected);
+        expect(replay.confirm).toHaveBeenCalledTimes(1);
+        expect(readObligation).toHaveBeenCalledTimes(2);
+        expect(send).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('checks the terms again after a state refusal', async () => {
+      const send = jest
+        .fn()
+        .mockRejectedValue(
+          RastaError.invalidStateTransition('Transaction', 'HELD', evidence.status),
+        );
+      const readObligation = jest.fn().mockResolvedValue({ ...valid, sourceType: 'OTHER' });
+      const first = worker(sagaStep(), 1, {
+        settle: send,
+        refund: send,
+        readObligation,
+      } as unknown as EconomicClient);
+      await expect(run(first)).rejects.toMatchObject({ type: 'RECONCILIATION_READ_FAILED' });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(first.repository.recordSagaStep).not.toHaveBeenCalled();
+      expect(first.confirm).not.toHaveBeenCalled();
+      expect(first.confirmRelated).not.toHaveBeenCalled();
+    });
+
+    it('keeps new sends gated when still held', async () => {
       const send = jest.fn();
-      const readObligation = jest.fn(async () => result);
+      const readObligation = jest.fn(async () => ({ ...terms, status: 'HELD' }));
       const retry = worker(sagaStep(), 2, {
         settle: send,
         refund: send,
@@ -859,11 +953,44 @@ describe('economic step recovery across a provider change', () => {
     });
   });
 
+  const receipt = {
+    transactionId,
+    grossAmountMinor: terms.grossAmountMinor,
+    currency: terms.currency,
+    settlementId: 'SET_1',
+    ...amounts,
+  };
+  it.each([
+    { transactionId: 'OTHER' },
+    { grossAmountMinor: '1' },
+    { currency: 'OTHER' },
+    { settlementId: '' },
+    { netAmountMinor: '9007199254740992' },
+  ])('does not record a malformed settlement reply (%j)', async (override) => {
+    const settle = jest.fn().mockResolvedValue({ ...receipt, ...override });
+    const first = worker(sagaStep(), 1, { settle } as unknown as EconomicClient);
+    await expect(first.activities.settle(subject.id, transactionId)).rejects.toMatchObject({
+      type: 'RECONCILIATION_READ_FAILED',
+    });
+    expect(first.repository.recordSagaStep).not.toHaveBeenCalled();
+    expect(first.confirm).not.toHaveBeenCalled();
+  });
+
+  it('records only the settlement result on a valid first reply', async () => {
+    const settle = jest.fn().mockResolvedValue(receipt);
+    const first = worker(sagaStep(), 1, { settle } as unknown as EconomicClient);
+    await expect(first.activities.settle(subject.id, transactionId)).resolves.toEqual({
+      settlementId: 'SET_1',
+      ...amounts,
+    });
+    expect(first.confirm).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['REFUNDED', 'SETTLED'])(
     'a legacy refund in doubt on attempt one only accepts its own effect (%s)',
     async (status) => {
       const refund = jest.fn();
-      const readObligation = jest.fn(async () => ({ status }));
+      const readObligation = jest.fn(async () => ({ ...terms, status }));
       const retry = worker(sagaStep(), 1, { refund, readObligation } as unknown as EconomicClient);
       retry.assertSimulated.mockRejectedValue(new Error('simulation unavailable'));
       const result = retry.activities.compensate(subject.id, transactionId, 'cancelled', true);

@@ -219,6 +219,8 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
     correlationId: 'COR',
     receiptConfirmed: true,
     totalAmountMinor: '1000',
+    supplierOrganizationId: 'SELLER',
+    currency: 'IRR',
   };
   afterEach(() => {
     order.receiptConfirmed = true;
@@ -263,7 +265,19 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
         resolveDispute: failing,
         readObligation: async () => {
           reads += 1;
-          return read();
+          const state = read();
+          if (!state || typeof state !== 'object') return state;
+          return {
+            id: 'TXN',
+            organizationId: order.buyerOrganizationId,
+            counterpartyOrganizationId: order.supplierOrganizationId,
+            transactionType: 'MARKETPLACE_ORDER',
+            grossAmountMinor: order.totalAmountMinor,
+            currency: order.currency,
+            sourceType: 'ORDER',
+            sourceReference: order.id,
+            ...state,
+          };
         },
       } as unknown as EconomicClient,
       currentStep: () => ({ key: 'K', scheduledAt: new Date(0) }),
