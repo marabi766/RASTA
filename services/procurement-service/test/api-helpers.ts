@@ -16,6 +16,11 @@ import { randomBytes } from 'node:crypto';
 import request from 'supertest';
 import { ulid } from 'ulid';
 import { AppModule } from '../src/app.module';
+import {
+  loadProcurementRuntimeEnv,
+  SERVICE_NAME,
+  type ProcurementRuntimeEnv,
+} from '../src/config/env';
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import { InMemoryEventPublisher, KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { useProcurementBodyParser } from '../src/shared/body-parser';
@@ -128,8 +133,6 @@ const decodeClaims = (token: string): TestClaims => {
 /** The shared secret for service-to-service tokens, minted per run (AGENTS.md S-01). */
 const INTERNAL_SECRET = randomBytes(24).toString('hex');
 
-const SERVICE_NAME = 'procurement-service';
-
 export function internalToken(callerService: string, organizationId?: string): Promise<string> {
   return mintTestInternalToken(
     { secret: INTERNAL_SECRET, issuer: 'rasta-internal', ttlSeconds: 300 },
@@ -140,27 +143,19 @@ export function internalToken(callerService: string, organizationId?: string): P
   );
 }
 
-function applyEnvironment(overrides: Record<string, string>): () => void {
-  const wanted = { ...overrides };
-  const before = new Map(Object.keys(wanted).map((name) => [name, process.env[name]]));
-  Object.assign(process.env, wanted);
-  process.env.DATABASE_URL = databaseUrl();
-  process.env.SERVICE_NAME ??= SERVICE_NAME;
-  process.env.PORT ??= '3107';
-  process.env.OIDC_ISSUER_URL ??= 'http://apitest.invalid/realms/rasta';
-  process.env.OIDC_JWKS_URI ??= 'http://apitest.invalid/realms/rasta/certs';
-  process.env.OIDC_AUDIENCE ??= 'rasta-api';
-  process.env.INTERNAL_TOKEN_SECRET = INTERNAL_SECRET;
-  process.env.KAFKA_BROKERS ??= 'localhost:9092';
-  // Nothing built here reaches the broker, so the app may be built without this service's
-  // credential: the explicit opt-out, honoured only under NODE_ENV test (RUN-006).
-  process.env.KAFKA_ALLOW_PLAINTEXT ??= 'true';
-  return () => {
-    for (const [name, value] of before) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
-  };
+export function apiEnvironment(overrides: Record<string, string>): ProcurementRuntimeEnv {
+  const source: NodeJS.ProcessEnv = { ...process.env, ...overrides };
+  source.DATABASE_URL = databaseUrl(source);
+  source.SERVICE_NAME ??= SERVICE_NAME;
+  source.PORT ??= '3107';
+  source.OIDC_ISSUER_URL ??= 'http://apitest.invalid/realms/rasta';
+  source.OIDC_JWKS_URI ??= 'http://apitest.invalid/realms/rasta/certs';
+  source.OIDC_AUDIENCE ??= 'rasta-api';
+  source.INTERNAL_TOKEN_SECRET = INTERNAL_SECRET;
+  source.KAFKA_BROKERS ??= 'localhost:9092';
+  // Nothing built here reaches the broker. The opt-out is valid only under NODE_ENV test.
+  source.KAFKA_ALLOW_PLAINTEXT ??= 'true';
+  return loadProcurementRuntimeEnv(source);
 }
 
 const inert = { start: () => undefined, stop: async () => undefined };
@@ -169,10 +164,10 @@ export async function startApi(
   env: Record<string, string> = {},
   options: { clock?: TestClock } = {},
 ): Promise<ApiHarness> {
-  const restoreEnvironment = applyEnvironment(env);
+  const startup = apiEnvironment(env);
   const publisher = new InMemoryEventPublisher();
 
-  let builder = Test.createTestingModule({ imports: [AppModule] })
+  let builder = Test.createTestingModule({ imports: [AppModule.forRoot(startup)] })
     .overrideProvider(KafkaEventPublisher)
     .useValue(publisher)
     .overrideProvider(OutboxRelay)
@@ -205,7 +200,7 @@ export async function startApi(
             return {
               sub: claims.sub,
               rastaUserId: claims.rastaUserId,
-              issuer: process.env.OIDC_ISSUER_URL,
+              issuer: startup.OIDC_ISSUER_URL,
               organizationId: claims.organizationId,
               organizationIds,
               // ADR-060: every role the actor holds in each membership.
@@ -222,26 +217,17 @@ export async function startApi(
     });
   if (options.clock) builder = builder.overrideProvider(DatabaseClock).useValue(options.clock);
 
-  let app: INestApplication;
-  let moduleRef: Awaited<ReturnType<typeof builder.compile>>;
-  try {
-    moduleRef = await builder.compile();
-    const created = moduleRef.createNestApplication<NestExpressApplication>();
-    app = created;
-    // Same as main.ts: the suites must meet the transport limit production has.
-    useProcurementBodyParser(created);
-    // Same as main.ts: without it every `@Controller({ version: '1' })` route is mounted at a
-    // path no client uses, and the whole suite would 404.
-    app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
-    // Listening once, on an ephemeral port: handed a server that is not listening, supertest
-    // binds it anew for every request, and a request parked on a lock would hold the next one's
-    // close.
-    await app.listen(0, '127.0.0.1');
-  } catch (error) {
-    // A configuration refused at startup must not leak into the next suite's environment.
-    restoreEnvironment();
-    throw error;
-  }
+  const moduleRef = await builder.compile();
+  const app = moduleRef.createNestApplication<NestExpressApplication>();
+  // Same as main.ts: the suites must meet the transport limit production has.
+  useProcurementBodyParser(app);
+  // Same as main.ts: without it every `@Controller({ version: '1' })` route is mounted at a
+  // path no client uses, and the whole suite would 404.
+  app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+  // Listening once, on an ephemeral port: handed a server that is not listening, supertest
+  // binds it anew for every request, and a request parked on a lock would hold the next one's
+  // close.
+  await app.listen(0, '127.0.0.1');
 
   return {
     app,
@@ -272,10 +258,7 @@ export async function startApi(
         ...overrides,
       }),
     get: (token) => moduleRef.get(token),
-    close: async () => {
-      await app.close();
-      restoreEnvironment();
-    },
+    close: () => app.close(),
   };
 }
 

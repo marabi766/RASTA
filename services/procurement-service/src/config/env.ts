@@ -16,6 +16,8 @@ import {
   fixedEnvMessages,
   kafkaEnvSchema,
   loadEnv,
+  loadProvinceProfile,
+  type ProvinceProfile,
   outboxPurgeEnvSchema,
   serviceUrlSchema,
   wholeNumberEnv,
@@ -556,6 +558,16 @@ export function loadProcurementEnv(source: NodeJS.ProcessEnv = process.env): Pro
     },
     { operationBudgets: procurementOperationBudgets, fixedMessages: PROCUREMENT_ENV_MESSAGES },
   );
+}
+
+export type ProcurementRuntimeEnv = ProcurementEnv & { readonly profile: ProvinceProfile };
+
+/** Validate the selection before database preflight and reuse it for the lifetime of the app. */
+export function loadProcurementRuntimeEnv(
+  source: NodeJS.ProcessEnv = process.env,
+): ProcurementRuntimeEnv {
+  const profile = loadProvinceProfile(source);
+  return { ...loadProcurementEnv(source), profile };
 }
 
 export function corsOrigins(env: ProcurementEnv): string[] {

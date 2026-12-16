@@ -3,6 +3,7 @@ import {
   Injectable,
   Module,
   type CanActivate,
+  type DynamicModule,
   type ExecutionContext,
   type MiddlewareConsumer,
   type NestModule,
@@ -35,8 +36,6 @@ import {
 } from '@rasta/nest-common';
 import {
   claimedItemBudgetMs,
-  loadProvinceProfile,
-  type ProvinceProfile,
   PRISMA_DEFAULT_TRANSACTION_TIMEOUT_MS,
   outboxShutdownBudgetMs,
 } from '@rasta/config';
@@ -79,7 +78,7 @@ import { QuotationRepository } from './quotation/quotation.repository';
 import { QuotationService } from './quotation/quotation.service';
 import { SupplierStandingClient } from './rfq/supplier-standing.client';
 import { EnvKekProvider } from './rfq/key-provider';
-import { loadProcurementEnv, SERVICE_NAME, type ProcurementEnv } from './config/env';
+import { SERVICE_NAME, type ProcurementEnv, type ProcurementRuntimeEnv } from './config/env';
 import {
   rfqCloseDue,
   rfqCloseOldestDueAgeSeconds,
@@ -92,15 +91,13 @@ import {
 
 const UPKEEP_INTERVAL_MS = 30_000;
 
-type RuntimeEnv = ProcurementEnv & { readonly profile: ProvinceProfile };
-
 /** Project the validated startup environment once, before HTTP or workers can run. */
 @Injectable()
 class ProcurementSelection {
   readonly procurement: boolean;
   readonly rfq: boolean;
 
-  constructor(@Inject(ENV) { profile }: RuntimeEnv) {
+  constructor(@Inject(ENV) { profile }: ProcurementRuntimeEnv) {
     this.procurement = profile.modules.includes('procurement');
     this.rfq = profile.modules.includes('rfq');
   }
@@ -250,13 +247,6 @@ export class ProcurementUpkeep {
     // Over 1000 query segments is a 400, never a silent truncation (FU-072).
     StrictQueryParserInstaller,
 
-    {
-      provide: ENV,
-      useFactory: (): RuntimeEnv => {
-        const profile = loadProvinceProfile();
-        return { ...loadProcurementEnv(), profile };
-      },
-    },
     ProcurementSelection,
     ProcurementUpkeep,
 
@@ -489,6 +479,10 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     private readonly rfqSweeper: RfqCloseSweeper,
     private readonly selection: ProcurementSelection,
   ) {}
+
+  static forRoot(env: ProcurementRuntimeEnv): DynamicModule {
+    return { module: AppModule, providers: [{ provide: ENV, useValue: env }] };
+  }
 
   configure(consumer: MiddlewareConsumer): void {
     // Middleware rather than an interceptor: it must wrap the guards too, so the auth guard

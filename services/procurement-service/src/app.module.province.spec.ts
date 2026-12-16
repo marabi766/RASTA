@@ -10,8 +10,9 @@ import {
   OutboxRelay,
 } from '@rasta/nest-common';
 import request from 'supertest';
+import { apiEnvironment } from '../test/api-helpers';
 import { AppModule } from './app.module';
-import { SERVICE_NAME, type ProcurementEnv } from './config/env';
+import { loadProcurementRuntimeEnv, SERVICE_NAME, type ProcurementRuntimeEnv } from './config/env';
 import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
 import { DemandRepository } from './demand/demand.repository';
 import { WindowSweepRepository } from './demand/window-sweep.repository';
@@ -31,7 +32,7 @@ const upkeepIntervalMs = 30_000;
 const mixed = ['inventory', 'procurement', 'rfq'] as const;
 
 async function boot(...modules: ProvinceModule[]) {
-  jest.replaceProperty(process, 'env', {
+  const startup = loadProcurementRuntimeEnv({
     RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'آزمایش', modules }),
     NODE_ENV: 'test',
     KAFKA_BROKERS: 'localhost:9092',
@@ -42,6 +43,8 @@ async function boot(...modules: ProvinceModule[]) {
     INTERNAL_TOKEN_SECRET: randomBytes(32).toString('hex'),
     DATABASE_URL: 'postgresql://u:p@localhost:5433/rasta_procurement?schema=public',
   });
+  // A second read between preflight and Nest startup would fail or change the selection.
+  jest.replaceProperty(process, 'env', {});
   const rfq = {
     id: 'R1',
     organizationId: 'ORG-A',
@@ -109,7 +112,7 @@ async function boot(...modules: ProvinceModule[]) {
   const pendingCount = jest.fn(async () => 0);
   const purgeExpired = jest.fn();
   const databaseStop = jest.fn();
-  const mod = await Test.createTestingModule({ imports: [AppModule] })
+  const mod = await Test.createTestingModule({ imports: [AppModule.forRoot(startup)] })
     .overrideProvider(LOGGER)
     .useValue({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() })
     .overrideProvider(PrismaService)
@@ -161,7 +164,8 @@ async function boot(...modules: ProvinceModule[]) {
   const app = mod.createNestApplication();
   const windowStart = jest.spyOn(mod.get(AggregationWindowSweeper), 'start');
   const rfqStart = jest.spyOn(mod.get(RfqCloseSweeper), 'start');
-  const env = mod.get<ProcurementEnv>(ENV);
+  const env = mod.get<ProcurementRuntimeEnv>(ENV);
+  expect(env).toBe(startup);
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
   await app.init();
   return {
@@ -188,6 +192,28 @@ afterEach(async () => {
   running = undefined;
   jest.useRealTimers();
   jest.restoreAllMocks();
+});
+
+it('keeps API fixture overrides local even when profile validation fails', () => {
+  const profile = JSON.stringify({ provinceId: 'آزمایش', modules: ['parts'] });
+  const database = 'postgresql://u:p@localhost:5433/rasta_procurement?schema=public';
+  jest.replaceProperty(process, 'env', {
+    NODE_ENV: 'test',
+    DATABASE_URL_PROCUREMENT: database,
+    RASTA_PROVINCE_PROFILE: profile,
+  });
+  const selected = JSON.stringify({ provinceId: 'آزمایش', modules: ['procurement', 'rfq'] });
+  expect(apiEnvironment({ RASTA_PROVINCE_PROFILE: selected }).profile.modules).toEqual([
+    'procurement',
+    'rfq',
+  ]);
+  expect(() => apiEnvironment({ RASTA_PROVINCE_PROFILE: '{}' })).toThrow();
+  expect(apiEnvironment({}).profile.modules).toEqual(['parts']);
+  expect(process.env).toEqual({
+    NODE_ENV: 'test',
+    DATABASE_URL_PROCUREMENT: database,
+    RASTA_PROVINCE_PROFILE: profile,
+  });
 });
 
 it('rejects an incomplete RFQ profile during startup', async () => {

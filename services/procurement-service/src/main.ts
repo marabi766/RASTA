@@ -6,7 +6,7 @@
 // missing entirely — a silent gap that is confusing to diagnose later.
 // -----------------------------------------------------------------------------
 import { initTelemetry, shutdownTelemetry } from '@rasta/observability';
-import { loadProcurementEnv, corsOrigins, SERVICE_NAME } from './config/env';
+import { loadProcurementRuntimeEnv, corsOrigins, SERVICE_NAME } from './config/env';
 import { assertNoMigratorCredentials } from '@rasta/config';
 
 // D-045: a service never holds its database owner's credential. Refuse to start,
@@ -14,7 +14,7 @@ import { assertNoMigratorCredentials } from '@rasta/config';
 // (@rasta/config owner-credentials.ts).
 assertNoMigratorCredentials(process.env);
 
-const env = loadProcurementEnv();
+const env = loadProcurementRuntimeEnv();
 
 initTelemetry({
   serviceName: SERVICE_NAME,
@@ -58,7 +58,7 @@ async function bootstrap(): Promise<void> {
     { service: SERVICE_NAME, runtimeVariable: 'DATABASE_URL_PROCUREMENT' },
   );
 
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule.forRoot(env), {
     // Nest's own logger is replaced by pino at the module level; this keeps
     // bootstrap noise out of the structured stream.
     logger: bootstrapLogger(env, SERVICE_NAME),
