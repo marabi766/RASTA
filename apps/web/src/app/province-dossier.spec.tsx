@@ -4,6 +4,7 @@ import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 
 let mockSession: WebSession;
+let mockActivePolicy: boolean;
 const mockGateway = jest.fn(async ({ path, credential }: GatewayCall) => {
   const tenant = mockSession.organizationId;
   expect(credential.organizationId).toBe(tenant);
@@ -26,14 +27,19 @@ const mockGateway = jest.fn(async ({ path, credential }: GatewayCall) => {
         asset: { id: 'A1', name: 'لودر ' + tenant, type: 'LOADER', status: 'ACTIVE' },
         compliance: {
           operable: false,
-          blockers: ['The most recent technical inspection failed'],
-          activeInsurance: {
-            policyNumber,
-            insurerName: 'بیمه نمونه',
-            validTo,
-            daysUntilExpiry: 42,
-            premiumMinor,
-          },
+          blockers: [
+            ...(mockActivePolicy ? [] : ['No insurance policy is currently in force']),
+            'The most recent technical inspection failed',
+          ],
+          activeInsurance: mockActivePolicy
+            ? {
+                policyNumber,
+                insurerName: 'بیمه نمونه',
+                validTo,
+                daysUntilExpiry: 42,
+                premiumMinor,
+              }
+            : null,
         },
         costs: {
           maintenanceMinor: '12',
@@ -58,16 +64,26 @@ jest.mock('@/server/demo-mode', () => ({ fetchDemoMode: async () => false }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 
-afterEach(() => jest.restoreAllMocks());
+const originalEnv = process.env;
+afterEach(() => {
+  process.env = originalEnv;
+  jest.restoreAllMocks();
+});
 
 describe.each(['ORG-A', 'ORG-B'])('asset portal for %s', (tenant) => {
-  it.each([true, false])(
-    'renders only permitted data and controls with insurance=%s',
-    async (enabled) => {
+  it.each([
+    [true, true],
+    [true, false],
+    [false, true],
+    [false, false],
+  ])(
+    'renders only permitted data and controls with insurance=%s and active policy=%s',
+    async (enabled, active) => {
+      mockActivePolicy = active;
       jest.resetModules();
       jest.clearAllMocks();
-      jest.replaceProperty(process, 'env', {
-        ...process.env,
+      process.env = {
+        ...originalEnv,
         API_GATEWAY_URL: 'http://gateway.test:3000',
         OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
         OIDC_CLIENT_ID: 'rasta-web',
@@ -77,7 +93,7 @@ describe.each(['ORG-A', 'ORG-B'])('asset portal for %s', (tenant) => {
           provinceId: 'sample',
           modules: enabled ? ['parts', 'insurance'] : ['parts'],
         }),
-      });
+      };
       mockSession = {
         subject: 'U1',
         username: 'test',
@@ -113,6 +129,10 @@ describe.each(['ORG-A', 'ORG-B'])('asset portal for %s', (tenant) => {
       expect(html).toContain('لودر ' + tenant);
       expect(html).toContain('قابل اعزام نیست');
       expect(html).toContain('آخرین معاینهٔ فنی');
+      expect(html).not.toContain('No insurance policy is currently in force');
+      expect(html.includes('بیمه‌نامهٔ معتبری ندارد')).toBe(enabled && !active);
+      expect(html.includes('اعزام این دستگاه محدود شده است')).toBe(!enabled && !active);
+      expect(html.includes('بیمه نمونه')).toBe(enabled && active);
       expect(html).toContain('قطعات و سفارش‌ها');
       expect(html).toContain('id="inspections"');
       for (const text of [

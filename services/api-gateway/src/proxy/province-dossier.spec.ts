@@ -93,6 +93,37 @@ function gateway(enabled: boolean, tenant: string) {
 
 describe.each(tenants)('asset views for %s', (tenant) => {
   const path = '/v1/assets/' + tenant + '_asset/';
+  it.each([true, false])(
+    'protects missing-policy reasons alongside inspection failures with insurance=%s',
+    async (enabled) => {
+      const { api, forward } = gateway(enabled, tenant);
+      const { asset } = dossier(tenant);
+      const latestInspection = { result: 'FAILED' };
+      const compliance = {
+        operable: false,
+        blockers: ['No insurance policy is currently in force', ...blockers],
+        activeInsurance: null,
+        latestInspection,
+      };
+      forward.mockResolvedValueOnce({
+        status: 200,
+        headers: {},
+        body: { asset, costs, compliance },
+      });
+      await api.get(path + 'dossier').expect(200, {
+        asset,
+        costs,
+        compliance: enabled
+          ? compliance
+          : {
+              operable: false,
+              blockers: ['اعزام این دستگاه محدود شده است', ...blockers],
+              latestInspection,
+            },
+      });
+    },
+  );
+
   it('refuses policy-sensitive list filters before dispatch on every page without insurance', async () => {
     const { api, forward } = gateway(false, tenant);
     for (const url of [

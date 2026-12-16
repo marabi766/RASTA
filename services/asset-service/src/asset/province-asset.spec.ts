@@ -106,6 +106,41 @@ async function start(
   }
 }
 
+describe.each([true, false])('direct dossier with insurance=%s', (enabled) => {
+  let app: INestApplication;
+  const dossier = jest.fn();
+  beforeAll(async () => {
+    app = await start(enabled ? ['insurance'] : ['parts'], { dossier }, {}, {}, jest.fn());
+  });
+  afterAll(async () => app.close());
+
+  it.each([true, false])('preserves dispatch eligibility with active policy=%s', async (active) => {
+    const asset = { id: 'AST_1', status: 'ACTIVE' };
+    const costs = { maintenanceMinor: '12', partsAndOrdersMinor: '34' };
+    const latestInspection = { result: 'PASSED' };
+    const compliance = {
+      operable: active,
+      blockers: active ? [] : ['No insurance policy is currently in force'],
+      activeInsurance: active ? POLICY : null,
+      latestInspection,
+    };
+    dossier.mockResolvedValueOnce({ asset, costs, compliance });
+    await request(app.getHttpServer())
+      .get(ASSET + '/dossier')
+      .expect(200, {
+        asset,
+        costs,
+        compliance: enabled
+          ? compliance
+          : {
+              operable: active,
+              blockers: active ? [] : ['اعزام این دستگاه محدود شده است'],
+              latestInspection,
+            },
+      });
+  });
+});
+
 describe('parts-only asset HTTP surface', () => {
   let app: INestApplication;
   const blocked = jest.fn();
