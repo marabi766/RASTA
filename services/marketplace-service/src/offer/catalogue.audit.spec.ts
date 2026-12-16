@@ -5,9 +5,9 @@ import { MARKETPLACE_EVENTS, validateMarketplacePayload } from '../events/events
 import { priceOrder } from '../order/pricing';
 import type { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
-import { OfferController } from './catalogue.controller';
+import { OfferController, ProductController } from './catalogue.controller';
 import { CatalogueService, toOfferView } from './catalogue.service';
-import { createOfferSchema, updateOfferSchema } from './dto';
+import { createOfferSchema, createProductSchema, updateOfferSchema } from './dto';
 
 /**
  * Catalogue changes that used to publish nothing are audited (AGENTS.md S-06,
@@ -137,6 +137,56 @@ function replayHarness(initial = offerRow()) {
 }
 
 describe('createProduct — audit', () => {
+  it('pins the created product and terms to one key and replays without a second event', async () => {
+    const h = replayHarness();
+    const controller = new ProductController(h.service, h.store, h.env);
+    const dto = createProductSchema.parse({
+      sku: 'TEST-1',
+      name: 'فیلتر',
+      category: 'قطعه',
+      unit: 'عدد',
+    });
+    const key = 'test-product-create';
+    const submit = (body = dto, requestKey = key) =>
+      asSupplier(() => controller.create(body, requestKey));
+    const first = await submit();
+    const committed = h.completed();
+    const row = { ...first, organizationId: SUPPLIER, createdBy: 'USR_SUP' };
+    h.tx.product.findUnique.mockResolvedValue(row);
+    h.idempotencyKey.findUnique.mockResolvedValue(committed);
+    await expect(submit(dto, 'test-other-key')).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    const changed = { ...dto, sku: 'TEST-2' };
+    await expect(submit(changed)).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    const requestHash = await asSupplier(async () => h.store.hash(changed));
+    for (const corruption of [
+      { requestHash },
+      { claimToken: 'legacy' },
+      { responseBody: { ...first, id: 'PRD_OTHER' } },
+      { responseBody: { ...first, sku: changed.sku } },
+      { responseBody: { ...first, id: 'PRD_FOREIGN', sku: changed.sku } },
+    ]) {
+      h.idempotencyKey.findUnique.mockResolvedValue({ ...committed, ...corruption });
+      await expect(submit('requestHash' in corruption ? changed : dto)).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+    }
+    expect(h.tx.product.findUnique).not.toHaveBeenCalled();
+
+    h.idempotencyKey.findUnique.mockResolvedValue(committed);
+    await expect(submit()).resolves.toEqual(first);
+    expect(h.tx.product.findUnique).toHaveBeenCalledWith({
+      where: { id: first.id, organizationId: SUPPLIER },
+    });
+    expect(h.tx.product.create).toHaveBeenCalledTimes(1);
+    expect(h.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(h.enqueued).toHaveLength(1);
+    expect(h.enqueued[0]).toMatchObject({
+      eventName: MARKETPLACE_EVENTS.PRODUCT_CREATED,
+      aggregateId: first.id,
+      organizationId: SUPPLIER,
+    });
+  });
+
   it('records exactly one PRODUCT_CREATED, in the create transaction, under the supplier', async () => {
     const h = harness();
 

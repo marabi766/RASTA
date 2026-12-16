@@ -135,8 +135,8 @@ export class ProductController {
       dto,
       201,
       (record) => this.catalogue.createProduct(dto, record),
-      projectReplay(productReceiptSchema, (stored) =>
-        this.catalogue.assertProductReplayVisible(stored.id),
+      projectReplay(productReceiptSchema, (receipt, resultId) =>
+        this.catalogue.assertProductReplayVisible(dto, receipt, resultId),
       ),
     );
   }

@@ -16,7 +16,7 @@ import { IdempotencyStore } from '../shared/idempotency';
 import { ENV } from '../tokens';
 import { OfferController, ProductController } from './catalogue.controller';
 import { CatalogueService } from './catalogue.service';
-import { createOfferSchema, updateOfferSchema } from './dto';
+import { createOfferSchema, createProductSchema, updateOfferSchema } from './dto';
 
 const disabled = JSON.stringify({ provinceId: 'test', modules: ['insurance'] });
 const enabled = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
@@ -41,7 +41,9 @@ describe('catalogue deployment access', () => {
   const findMany = jest.fn().mockResolvedValue([]);
   const findUnique = jest.fn();
   const prices = jest.fn();
+  const findProduct = jest.fn();
   const readClient = jest.fn(() => ({
+    product: { findUnique: findProduct },
     offer: { findMany, findUnique },
     offerPriceHistory: { findMany: prices },
   }));
@@ -173,6 +175,81 @@ describe('catalogue deployment access', () => {
       .expect(200, { items: [], nextCursor: null });
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { organizationId: 'ORG_TEST' } }),
+    );
+  });
+
+  describe('completed product keys', () => {
+    const dto = createProductSchema.parse({ ...product, description: 'فیلتر روغن' });
+    const created = { ...dto, id: 'PRD_TEST', status: 'ACTIVE' };
+    const row = { ...created, organizationId: 'ORG_TEST', createdBy: 'USR_TEST' };
+
+    beforeEach(() => {
+      env.RASTA_PROVINCE_PROFILE = enabled;
+      jest.spyOn(store, 'claim');
+      findProduct.mockResolvedValue(row);
+    });
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+      expect(transaction).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
+    function retry(receipt: object = created, role = seller): request.Test {
+      // A matching digest must still pass independent checks of the request and live row.
+      jest.mocked(store.claim).mockImplementation(async () => ({
+        kind: 'REPLAY',
+        status: 201,
+        resultId: store.hash({ dto, receipt }),
+        body: { ...receipt, privateNote: 'SENTINEL' },
+      }));
+      return request(app.getHttpServer())
+        .post('/v1/products')
+        .set('Authorization', 'Bearer ' + role)
+        .set('Idempotency-Key', 'test-product-retry')
+        .send(dto);
+    }
+
+    it('requires current permission and projects only the original catalogue fields', async () => {
+      await retry(created, buyer).expect(403);
+      expect(store.claim).not.toHaveBeenCalled();
+      await retry().expect(201, created);
+    });
+
+    it.each([
+      { sku: 'OTHER' },
+      { name: 'قطعه دیگر' },
+      { description: null },
+      { category: 'OTHER' },
+      { kind: 'SERVICE' },
+      { unit: 'بسته' },
+    ])('refuses changed terms %j even if the row agrees with the receipt', async (change) => {
+      findProduct.mockResolvedValue({ ...row, ...change });
+      await retry({ ...created, ...change }).expect(500);
+    });
+
+    it.each([
+      { organizationId: 'ORG_FOREIGN' },
+      { createdBy: 'USR_OTHER' },
+      { sku: 'OTHER' },
+      { id: 'PRD_OTHER' },
+    ])('rejects a conflicting live product %j even for an operator', async (change) => {
+      findProduct.mockResolvedValue({ ...row, ...change });
+      const response = await retry(created, 'SYSTEM_ADMIN').expect(500);
+      expect(response.body).toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(response.text).not.toContain('ORG_FOREIGN');
+      expect(response.text).not.toContain('SENTINEL');
+      expect(findProduct).toHaveBeenCalledWith({
+        where: { id: created.id, organizationId: row.organizationId },
+      });
+    });
+
+    it.each([null, { ...row, status: 'ARCHIVED' }])(
+      'returns 404 when the product is gone or archived',
+      async (current) => {
+        findProduct.mockResolvedValue(current);
+        await retry().expect(404);
+      },
     );
   });
 

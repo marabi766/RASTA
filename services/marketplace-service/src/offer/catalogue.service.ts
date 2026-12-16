@@ -98,7 +98,7 @@ export class CatalogueService {
         });
 
         const view = toProductView(created);
-        await record?.(tx, view);
+        await record?.(tx, view, hashCallerRequest({ dto, receipt: view }));
         return view;
       });
     } catch (error) {
@@ -188,7 +188,7 @@ export class CatalogueService {
       'a compare page needs the product it names, regardless of which organization catalogued it',
       () => this.prisma.client.product.findUnique({ where: { id: productId } }),
     );
-    if (!row || row.status !== 'ACTIVE') throw RastaError.notFound('Product', productId);
+    assertActiveProduct(row, productId);
 
     return toProductView(row);
   }
@@ -511,13 +511,35 @@ export class CatalogueService {
     });
   }
 
-  /**
-   * The replay guard of `POST /v1/products` (#253): the product a stored
-   * response names must still be readable by the caller, by `getProduct`'s
-   * rule as it is now — otherwise its 404, never the stored body.
-   */
-  async assertProductReplayVisible(productId: string): Promise<void> {
-    await this.getProduct(productId);
+  async assertProductReplayVisible(
+    dto: CreateProductDto,
+    receipt: ProductView,
+    resultId: string | undefined,
+  ): Promise<void> {
+    assertNotAuditor();
+    // Reject unbound or substituted receipts before using their ID in a query.
+    if (resultId !== hashCallerRequest({ dto, receipt })) throw invalidReplay();
+    const expected = {
+      ...dto,
+      id: receipt.id,
+      description: dto.description ?? null,
+      status: 'ACTIVE',
+    };
+    if (!isDeepStrictEqual(receipt, expected)) throw invalidReplay();
+
+    // Catalogue reads are public across tenants. Creation always belongs to
+    // the original actor in the active organization, including for operators.
+    const organizationId = getOrganizationId();
+    const row = await this.prisma.client.product.findUnique({
+      where: { id: receipt.id, organizationId },
+    });
+    assertActiveProduct(row, receipt.id);
+    if (
+      row.organizationId !== organizationId ||
+      row.createdBy !== (getContext().userId ?? SERVICE_NAME) ||
+      !isDeepStrictEqual(toProductView(row), receipt)
+    )
+      throw invalidReplay();
   }
 
   /**
@@ -676,6 +698,10 @@ type ProductRow = {
   unit: string;
   status: string;
 };
+
+function assertActiveProduct(row: ProductRow | null, id: string): asserts row is ProductRow {
+  if (!row || row.status !== 'ACTIVE') throw RastaError.notFound('Product', id);
+}
 
 function assertRequestedTerms(
   dto: CreateOfferDto | UpdateOfferPriceDto,
