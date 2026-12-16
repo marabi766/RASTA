@@ -170,8 +170,8 @@ async function read<S extends z.ZodTypeAny>(
   schema: S,
   project?: (body: unknown, organizationId: string | null) => unknown,
 ): Promise<ReadResult<z.infer<S>>> {
+  const credential = tenantCredential(session);
   try {
-    const credential = tenantCredential(session);
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
       path,
