@@ -1,6 +1,17 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles, zodPipe } from '@rasta/nest-common';
+import { verifiedPaymentView } from './payment-replay';
 import { PaymentService, REFUND_REFUSALS, type RefundResultView } from './payment.service';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
@@ -68,7 +79,7 @@ export class PaymentController {
   }
 
   @Post(':id/refund')
-  @HttpCode(200)
+  @HttpCode(HttpStatus.OK)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN')
   @ApiOperation({
     summary: 'Refund a captured top-up',
@@ -90,24 +101,23 @@ export class PaymentController {
     @Param('id') id: string,
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body(canonicalBodyPipe(refundPaymentSchema)) dto: RefundPaymentDto,
-  ) {
+  ): Promise<ReturnType<typeof toRefundView>> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
     // A key conflict can disclose prior use before the replay guard runs.
-    const authorize = async (): Promise<void> => {
-      await this.payments.ownIntent(id);
-    };
-    await authorize();
+    await this.payments.ownIntent(id);
 
-    return this.idempotency.run(
+    return this.idempotency.run<ReturnType<typeof toRefundView>, RefundResultView | undefined>(
       'POST /v1/payment-intents/:id/refund',
       key,
       targeted(id, dto),
-      200,
+      HttpStatus.OK,
       (answer) => this.payments.refund(id, dto.reason, answer.map(toRefundView)),
       {
         terminalRefusals: REFUND_REFUSALS,
-        mayReplay: authorize,
+        mayReplay: (stored) => this.payments.refundReplay(id, dto.reason, stored),
+        stored: (stored, status, result) =>
+          verifiedPaymentView(stored, status, HttpStatus.OK, result && toRefundView(result)),
       },
     );
   }

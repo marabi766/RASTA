@@ -1,0 +1,183 @@
+import { z } from 'zod';
+import { amountMinorSchema } from '@rasta/contracts';
+import { RastaError } from '@rasta/nest-common';
+import type { PaymentIntent, Wallet } from '../generated/prisma';
+import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { hashRequestBody } from '../shared/idempotency';
+import { formatMinor, parseMinor } from '../shared/money';
+import { matchesView } from '../shared/views';
+import { ECONOMIC_RECORDED_SOURCE_TYPES } from '../transaction/recorded-sources';
+import { isConsistent, type Balances } from '../wallet/balances';
+import type { TopUpDto } from './dto';
+import type { RefundResultView, TopUpResult } from './payment.service';
+
+export function topUpRequestHash(
+  walletId: string,
+  amountMinor: bigint,
+  currency: string,
+  instrument?: string,
+): string {
+  return hashRequestBody({
+    walletId,
+    amountMinor: formatMinor(amountMinor),
+    currency,
+    instrument: instrument ?? null,
+  });
+}
+
+export function refundReason(intentId: string, reason: string): string {
+  return `Refund of payment ${intentId}: ${reason}`;
+}
+
+function invalid(): RastaError {
+  return RastaError.internal('Inconsistent payment replay');
+}
+
+// Only the historical balance snapshot comes from the response. A later hold,
+// spend or refund may have changed every figure on the wallet.
+const minor = amountMinorSchema.transform((value) => BigInt(value));
+const snapshot = z.object({
+  balances: z.object({
+    ledgerBalanceMinor: minor,
+    pendingBalanceMinor: minor,
+    availableBalanceMinor: minor,
+  }),
+});
+
+function balances(body: unknown): Balances {
+  const result = snapshot.safeParse(body);
+  if (!result.success || !isConsistent(result.data.balances)) throw invalid();
+  return result.data.balances;
+}
+
+export function verifiedPaymentView<T>(
+  body: unknown,
+  status: number | null,
+  expectedStatus: number,
+  view: T | undefined,
+): T {
+  if (status !== expectedStatus || !view || !matchesView(body, view)) throw invalid();
+  return view;
+}
+
+function terms(wallet: Wallet, intent: PaymentIntent) {
+  if (
+    intent.organizationId !== wallet.organizationId ||
+    intent.walletId !== wallet.id ||
+    intent.currency !== wallet.currency ||
+    intent.amountMinor <= 0n ||
+    !intent.simulated
+  ) {
+    throw invalid();
+  }
+  return {
+    paymentIntentId: intent.id,
+    amountMinor: intent.amountMinor,
+    currency: intent.currency,
+    provider: intent.provider,
+    simulated: intent.simulated,
+  };
+}
+
+// Follow only owned records. No identifier from the stored body selects a row.
+async function capture(db: ExtendedPrismaClient, wallet: Wallet, intent: PaymentIntent) {
+  const { organizationId, transactionId, amountMinor, currency } = intent;
+  if (!transactionId) throw invalid();
+  const transaction = await db.transaction.findFirst({
+    where: {
+      organizationId,
+      id: transactionId,
+      transactionType: 'WALLET_TOP_UP',
+      status: 'SETTLED',
+      sourceType: ECONOMIC_RECORDED_SOURCE_TYPES.PAYMENT_INTENT,
+      sourceReference: intent.id,
+      grossAmountMinor: amountMinor,
+      netAmountMinor: amountMinor,
+      commissionAmountMinor: 0n,
+      currency,
+    },
+    select: { id: true },
+  });
+  if (!transaction) throw invalid();
+  const leg = { organizationId, accountId: wallet.ledgerAccountId, amountMinor, currency };
+  const journal = await db.journal.findFirst({
+    where: {
+      organizationId,
+      transactionId,
+      journalType: 'WALLET_TOP_UP',
+      reversesId: null,
+      entries: { some: { ...leg, direction: 'CREDIT' } },
+    },
+    select: { id: true },
+  });
+  if (!journal) throw invalid();
+  return { transactionId, journalId: journal.id, leg };
+}
+
+export async function replayTopUp(
+  db: ExtendedPrismaClient,
+  wallet: Wallet,
+  dto: TopUpDto,
+  body: unknown,
+): Promise<TopUpResult> {
+  const { idempotencyKey } = dto;
+  const intent = await db.paymentIntent.findUnique({
+    where: {
+      organizationId_idempotencyKey: { organizationId: wallet.organizationId, idempotencyKey },
+    },
+  });
+  const amount = parseMinor(dto.amountMinor, 'amountMinor');
+  if (
+    !intent ||
+    intent.idempotencyKey !== idempotencyKey ||
+    intent.amountMinor !== amount ||
+    intent.requestHash !== topUpRequestHash(wallet.id, amount, wallet.currency, dto.instrument)
+  ) {
+    throw invalid();
+  }
+  const payment = terms(wallet, intent);
+  if (intent.status === 'FAILED' && intent.transactionId === null) {
+    return {
+      ...payment,
+      status: 'FAILED',
+      transactionId: null,
+      journalId: null,
+      balances: null,
+      failureReason: intent.failureReason ?? 'UNKNOWN',
+    };
+  }
+  // Refunds (including unresolved attempts) never rewrite a successful capture.
+  if (intent.status !== 'CAPTURED' && intent.status !== 'REFUNDED') throw invalid();
+  const { transactionId, journalId } = await capture(db, wallet, intent);
+  return { ...payment, status: 'CAPTURED', transactionId, journalId, balances: balances(body) };
+}
+
+export async function replayRefund(
+  db: ExtendedPrismaClient,
+  wallet: Wallet,
+  intent: PaymentIntent,
+  reason: string,
+  body: unknown,
+): Promise<RefundResultView> {
+  const payment = terms(wallet, intent);
+  if (intent.status !== 'REFUNDED' || !intent.refundedAt) throw invalid();
+  const { transactionId, journalId, leg } = await capture(db, wallet, intent);
+  const reversal = await db.journal.findFirst({
+    where: {
+      organizationId: intent.organizationId,
+      transactionId,
+      journalType: 'REVERSAL',
+      reversesId: journalId,
+      reversalReason: refundReason(intent.id, reason),
+      entries: { some: { ...leg, direction: 'DEBIT' } },
+    },
+    select: { id: true },
+  });
+  if (!reversal) throw invalid();
+  return {
+    ...payment,
+    reversalJournalId: reversal.id,
+    refundedAt: intent.refundedAt,
+    balances: balances(body),
+  };
+}

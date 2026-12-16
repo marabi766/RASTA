@@ -318,7 +318,7 @@ export function storedTransactionDetailView(
 }
 
 /** Match only the public fields. The returned view always comes from trusted evidence. */
-function matchesView(value: unknown, expected: unknown): boolean {
+export function matchesView(value: unknown, expected: unknown): boolean {
   if (expected === null || typeof expected !== 'object') return value === expected;
   if (Array.isArray(expected)) {
     return (

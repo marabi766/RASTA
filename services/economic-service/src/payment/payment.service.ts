@@ -24,9 +24,9 @@ import {
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentProvider, RefundResult } from './provider';
+import { topUpRequestHash, refundReason, replayTopUp, replayRefund } from './payment-replay';
 import type { TopUpDto } from './dto';
 import {
-  hashRequestBody,
   TerminalRefusalError,
   type IdempotentAnswer,
   type TerminalRefusals,
@@ -125,12 +125,7 @@ export class PaymentService {
     // The request this intent is for, kept on the row (Codex round 3 on #121,
     // H2): by the time a retry reaches `resume`, the API's idempotency record
     // of the first attempt is gone, so this is what proves it is the same one.
-    const requestHash = hashRequestBody({
-      walletId,
-      amountMinor: formatMinor(amountMinor),
-      currency: wallet.currency,
-      instrument: dto.instrument ?? null,
-    });
+    const requestHash = topUpRequestHash(walletId, amountMinor, wallet.currency, dto.instrument);
 
     // A retry with the same key resumes the intent the first attempt left
     // (Codex round 2 on #121, F2). Inserting another collided with the unique
@@ -400,6 +395,23 @@ export class PaymentService {
         `,
     );
     return row?.status;
+  }
+
+  async topUpReplay(walletId: string, dto: TopUpDto, body: unknown): Promise<TopUpResult> {
+    const wallet = await this.ownWallet(walletId);
+    return replayTopUp(this.prisma.client, wallet, dto, body);
+  }
+
+  async refundReplay(
+    intentId: string,
+    reason: string,
+    body: unknown,
+  ): Promise<RefundResultView | undefined> {
+    const intent = await this.ownIntent(intentId);
+    const wallet = await this.ownWallet(intent.walletId);
+    // Terminal refusals are projected separately by the store and have no reversal.
+    if (body === undefined) return undefined;
+    return replayRefund(this.prisma.client, wallet, intent, reason, body);
   }
 
   /**
@@ -1161,7 +1173,7 @@ export class PaymentService {
     const reversal = await this.ledger.reverse(
       tx,
       topUpJournal.id,
-      `Refund of payment ${row.id}: ${reason}`,
+      refundReason(row.id, reason),
       actor,
     );
 

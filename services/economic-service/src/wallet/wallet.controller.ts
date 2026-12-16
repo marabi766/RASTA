@@ -1,7 +1,18 @@
-import { Body, Controller, Get, Headers, HttpCode, Param, Post, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Headers,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AllowService, RastaError, Roles, getOrganizationId, zodPipe } from '@rasta/nest-common';
 import { WalletService } from './wallet.service';
+import { verifiedPaymentView } from '../payment/payment-replay';
 import { PaymentService, type TopUpResult } from '../payment/payment.service';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
@@ -146,7 +157,7 @@ export class WalletController {
   // ---- Writes --------------------------------------------------------------
 
   @Post(':id/top-up')
-  @HttpCode(201)
+  @HttpCode(HttpStatus.CREATED)
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @ApiOperation({
     summary: 'Add funds through the payment provider — simulated in this MVP',
@@ -166,23 +177,24 @@ export class WalletController {
       canonicalBodyPipe(topUpSchema.omit({ idempotencyKey: true }).partial({ instrument: true })),
     )
     body: Omit<TopUpDto, 'idempotencyKey'>,
-  ) {
+  ): Promise<ReturnType<typeof toTopUpView>> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
     // A key conflict can disclose prior use before the replay guard runs.
-    const authorize = async (): Promise<void> => {
-      await this.payments.ownWallet(id);
-    };
-    await authorize();
+    await this.payments.ownWallet(id);
+    const command = { ...body, idempotencyKey: key };
 
-    return this.idempotency.run(
+    return this.idempotency.run<ReturnType<typeof toTopUpView>, TopUpResult>(
       'POST /v1/wallets/:id/top-up',
       key,
       targeted(id, body),
-      201,
-      (answer) =>
-        this.payments.topUp(id, { ...body, idempotencyKey: key }, answer.map(toTopUpView)),
-      { mayReplay: authorize },
+      HttpStatus.CREATED,
+      (answer) => this.payments.topUp(id, command, answer.map(toTopUpView)),
+      {
+        mayReplay: (stored) => this.payments.topUpReplay(id, command, stored),
+        stored: (stored, status, result) =>
+          verifiedPaymentView(stored, status, HttpStatus.CREATED, toTopUpView(result)),
+      },
     );
   }
 }

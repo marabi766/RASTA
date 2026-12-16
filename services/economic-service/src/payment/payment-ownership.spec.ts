@@ -2,7 +2,7 @@ import { RastaError, createSystemContext, runWithContext } from '@rasta/nest-com
 import type { EconomicEnv } from '../config/env';
 import type { LedgerService } from '../ledger/ledger.service';
 import type { PrismaService } from '../prisma/prisma.service';
-import { IdempotencyStore } from '../shared/idempotency';
+import { hashRequestBody, IdempotencyStore } from '../shared/idempotency';
 import { WalletController } from '../wallet/wallet.controller';
 import { WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
@@ -22,7 +22,11 @@ const keyStates = ['fresh', 'conflicting', 'retained'] as const;
 function fixture(route: (typeof routes)[number], state: (typeof keyStates)[number]) {
   const wallet = { findUnique: jest.fn() };
   const paymentIntent = { findUnique: jest.fn() };
-  const prisma = { client: { wallet, paymentIntent } } as unknown as PrismaService;
+  const transaction = { findFirst: jest.fn() };
+  const journal = { findFirst: jest.fn() };
+  const prisma = {
+    client: { wallet, paymentIntent, transaction, journal },
+  } as unknown as PrismaService;
   const ledger = {} as LedgerService;
   const env = {} as EconomicEnv;
   const repository = new WalletRepository(prisma);
@@ -67,7 +71,20 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
       }
       return new PaymentController(payments, store).refund(id, key, { reason: 'sample refund' });
     });
-  return { request, read, id, run, claim, release };
+  const execute = jest.spyOn(payments, route);
+  return {
+    request,
+    read,
+    id,
+    run,
+    claim,
+    release,
+    wallet,
+    paymentIntent,
+    transaction,
+    journal,
+    execute,
+  };
 }
 
 describe.each(routes)('%s ownership before idempotency', (route) => {
@@ -103,4 +120,262 @@ describe.each(routes)('%s ownership before idempotency', (route) => {
     expect(read).toHaveBeenCalledTimes(2);
     expect(release).toHaveBeenCalledTimes(state === 'fresh' ? 1 : 0);
   });
+});
+
+const walletId = 'wallet-sample';
+const currency = 'IRR';
+const payment = {
+  paymentIntentId: 'intent-sample',
+  amountMinor: '2500',
+  currency,
+  simulated: true,
+  provider: 'mock',
+};
+const balances = {
+  ledgerBalanceMinor: '3100',
+  pendingBalanceMinor: '100',
+  availableBalanceMinor: '3000',
+};
+const refundedAt = '2026-01-02T03:04:05.000Z';
+const topUp = {
+  ...payment,
+  status: 'CAPTURED',
+  transactionId: 'tx',
+  journalId: 'credit',
+  balances,
+};
+const refund = {
+  ...payment,
+  reversalJournalId: 'reversal',
+  refundedAt,
+  balances: { ...balances, ledgerBalanceMinor: '600', availableBalanceMinor: '500' },
+};
+const intent = {
+  id: payment.paymentIntentId,
+  organizationId,
+  walletId,
+  currency,
+  simulated: true,
+  amountMinor: 2500n,
+  provider: payment.provider,
+  idempotencyKey: key,
+  transactionId: topUp.transactionId,
+  status: 'REFUNDED',
+  refundedAt: new Date(refundedAt),
+  requestHash: hashRequestBody({ walletId, amountMinor: '2500', currency, instrument: null }),
+};
+const leg = { organizationId, accountId: 'account', amountMinor: 2500n, currency };
+
+function retained(route: (typeof routes)[number]) {
+  const f = fixture(route, 'retained');
+  const view = route === 'topUp' ? topUp : refund;
+  const store = (body: unknown, status = route === 'topUp' ? 201 : 200): void => {
+    f.claim.mockResolvedValue({ kind: 'REPLAY', status, body });
+  };
+  store(view);
+  f.wallet.findUnique.mockResolvedValue({
+    id: walletId,
+    organizationId,
+    currency,
+    ledgerAccountId: leg.accountId,
+  });
+  f.paymentIntent.findUnique.mockResolvedValue(
+    route === 'topUp' ? intent : { ...intent, idempotencyKey: 'original-top-up-key' },
+  );
+  f.transaction.findFirst.mockResolvedValue({ id: 'tx' });
+  f.journal.findFirst.mockImplementation(({ where }: { where: { journalType: string } }) =>
+    Promise.resolve({ id: where.journalType === 'REVERSAL' ? 'reversal' : 'credit' }),
+  );
+  const rejected = async (code = 'INTERNAL_ERROR'): Promise<void> => {
+    await expect(f.request()).rejects.toMatchObject({ code });
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+  };
+  return { ...f, view, store, rejected };
+}
+
+describe.each(routes)('%s retained payment', (route) => {
+  it('replays only public historical fields twice without repeating the mutation', async () => {
+    const f = retained(route);
+    f.store({
+      ...f.view,
+      providerReference: 'private',
+      failureReason: 'private',
+      balances: { ...f.view.balances, accountId: 'private' },
+    });
+    await expect(f.request()).resolves.toStrictEqual(f.view);
+    await expect(f.request()).resolves.toStrictEqual(f.view);
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.transaction.findFirst).toHaveBeenCalledWith({
+      where: {
+        organizationId,
+        id: 'tx',
+        transactionType: 'WALLET_TOP_UP',
+        status: 'SETTLED',
+        sourceType: 'PAYMENT_INTENT',
+        sourceReference: intent.id,
+        grossAmountMinor: 2500n,
+        netAmountMinor: 2500n,
+        commissionAmountMinor: 0n,
+        currency,
+      },
+      select: { id: true },
+    });
+    expect(f.journal.findFirst).toHaveBeenCalledWith({
+      where: {
+        organizationId,
+        transactionId: 'tx',
+        journalType: 'WALLET_TOP_UP',
+        reversesId: null,
+        entries: { some: { ...leg, direction: 'CREDIT' } },
+      },
+      select: { id: true },
+    });
+    if (route === 'topUp') {
+      expect(f.paymentIntent.findUnique).toHaveBeenCalledWith({
+        where: { organizationId_idempotencyKey: { organizationId, idempotencyKey: key } },
+      });
+    } else {
+      expect(f.journal.findFirst).toHaveBeenCalledWith({
+        where: {
+          organizationId,
+          transactionId: 'tx',
+          journalType: 'REVERSAL',
+          reversesId: 'credit',
+          reversalReason: 'Refund of payment intent-sample: sample refund',
+          entries: { some: { ...leg, direction: 'DEBIT' } },
+        },
+        select: { id: true },
+      });
+    }
+  });
+
+  it.each([
+    { paymentIntentId: 'unrelated' },
+    { amountMinor: '2501' },
+    { amountMinor: 2500 },
+    { currency: 'USD' },
+    { provider: 'other' },
+    { simulated: false },
+    { balances: null },
+    { balances: { ...balances, availableBalanceMinor: '3100' } },
+    { balances: { ...balances, pendingBalanceMinor: 'invalid' } },
+    {
+      balances: {
+        ...balances,
+        ledgerBalanceMinor: '9223372036854775808',
+        availableBalanceMinor: '9223372036854775708',
+      },
+    },
+  ])('rejects a substituted response %#', async (patch) => {
+    const f = retained(route);
+    f.store({ ...f.view, ...patch });
+    await f.rejected();
+  });
+
+  it('rejects a swapped HTTP status', async () => {
+    const f = retained(route);
+    f.store(f.view, route === 'topUp' ? 200 : 201);
+    await f.rejected();
+  });
+
+  it.each(['transaction', 'journal'] as const)('requires the matching %s', async (name) => {
+    const f = retained(route);
+    f[name].findFirst.mockResolvedValue(null);
+    await f.rejected();
+  });
+});
+
+it.each([{ transactionId: 'other' }, { journalId: 'other' }, { status: 'REFUNDED' }])(
+  'rejects substituted capture evidence %#',
+  async (patch) => {
+    const f = retained('topUp');
+    f.store({ ...topUp, ...patch });
+    await f.rejected();
+  },
+);
+
+it.each([
+  foreign,
+  { walletId: 'other' },
+  { idempotencyKey: 'other' },
+  { requestHash: null },
+  { requestHash: 'other-instrument' },
+  { amountMinor: 2501n },
+  { currency: 'USD' },
+  { simulated: false },
+  { status: 'AUTHORIZED' },
+])('requires the owned top-up command %#', async (patch) => {
+  const f = retained('topUp');
+  f.paymentIntent.findUnique.mockResolvedValue({ ...intent, ...patch });
+  await f.rejected();
+});
+
+it('preserves the capture while a refund is unresolved', async () => {
+  const f = retained('topUp');
+  f.paymentIntent.findUnique.mockResolvedValue({
+    ...intent,
+    status: 'CAPTURED',
+    refundedAt: null,
+    failureReason: 'REFUND_UNKNOWN',
+  });
+  await expect(f.request()).resolves.toStrictEqual(topUp);
+});
+
+it('replays only the recorded failure without inventing a capture', async () => {
+  const f = retained('topUp');
+  const failed = {
+    ...payment,
+    status: 'FAILED',
+    transactionId: null,
+    journalId: null,
+    balances: null,
+    failureReason: 'DECLINED',
+  };
+  f.paymentIntent.findUnique.mockResolvedValue({
+    ...intent,
+    ...failed,
+    id: intent.id,
+    amountMinor: 2500n,
+    refundedAt: null,
+  });
+  f.store({ ...failed, providerReference: 'private' });
+  await expect(f.request()).resolves.toStrictEqual(failed);
+  f.store({ ...failed, failureReason: 'substitute' });
+  await f.rejected();
+  f.store(topUp);
+  await f.rejected();
+  expect(f.transaction.findFirst).not.toHaveBeenCalled();
+});
+
+it.each([{ reversalJournalId: 'other' }, { refundedAt: '2026-01-01T00:00:00.000Z' }])(
+  'rejects substituted reversal evidence %#',
+  async (patch) => {
+    const f = retained('refund');
+    f.store({ ...refund, ...patch });
+    await f.rejected();
+  },
+);
+
+it('requires a reversal matching the command and original credit', async () => {
+  const f = retained('refund');
+  f.journal.findFirst.mockResolvedValueOnce({ id: 'credit' }).mockResolvedValueOnce(null);
+  await f.rejected();
+});
+
+it('conceals a refund whose wallet is no longer owned', async () => {
+  const f = retained('refund');
+  f.wallet.findUnique.mockResolvedValue(foreign);
+  await f.rejected('NOT_FOUND');
+  expect(f.transaction.findFirst).not.toHaveBeenCalled();
+});
+
+it('rejects a refund success before reversal but preserves the declared refusal', async () => {
+  const f = retained('refund');
+  f.paymentIntent.findUnique.mockResolvedValue({ ...intent, status: 'CAPTURED', refundedAt: null });
+  await f.rejected();
+  f.store({ refusal: 'REFUND_DECLINED' }, 422);
+  await f.rejected('BUSINESS_RULE_VIOLATION');
+  expect(f.transaction.findFirst).not.toHaveBeenCalled();
 });
