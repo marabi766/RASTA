@@ -109,6 +109,20 @@ const orderSchema = z.object({
  * do not render them, and a React tree is serialized into the page.
  */
 export type Order = z.infer<typeof orderSchema>;
+
+// These references are needed only to verify a return. Keep them out of Order.
+const returnOrderSchema = orderSchema.extend({
+  economicTransactionId: z.string().nullish(),
+  economicSettlementId: z.string().nullish(),
+});
+export type ReturnOrder = z.infer<typeof returnOrderSchema>;
+
+export function fetchReturnOrder(
+  session: WebSession,
+  orderId: string,
+): Promise<ReadResult<ReturnOrder>> {
+  return read(session, `/v1/orders/${encodeURIComponent(orderId)}`, returnOrderSchema);
+}
 export type OrderLine = z.infer<typeof orderLineSchema>;
 
 const orderPageSchema = z.object({

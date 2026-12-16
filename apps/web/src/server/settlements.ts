@@ -118,3 +118,46 @@ export function fetchSettlement(
 ): Promise<ReadResult<Settlement>> {
   return read(session, `/v1/settlements/${encodeURIComponent(settlementId)}`, settlementSchema);
 }
+
+// Keep this contract narrow. A proposal must never reach the page as a credit.
+const settlementIdSchema = z.string().regex(/^STL_[0-9A-HJKMNP-TV-Z]{26}$/);
+const returnIdSchema = z.string().regex(/^RET_[0-9A-HJKMNP-TV-Z]{26}$/);
+const reversalSchema = z
+  .object({
+    settlementId: settlementIdSchema,
+    transactionId: z.string().min(1),
+    orderId: z.string().min(1),
+    returnRequestId: returnIdSchema,
+    payerOrganizationId: z.string().min(1),
+    payeeOrganizationId: z.string().min(1),
+    grossAmountMinor: z.string().regex(/^[1-9]\d*$/),
+    currency: z.literal('IRR'),
+    simulated: z.literal(true),
+    outcome: z.union([
+      z.object({ status: z.enum(['UNLINKED', 'PENDING', 'REJECTED']) }).strict(),
+      z
+        .object({ status: z.literal('APPLIED'), grossMinor: z.string().regex(/^[1-9]\d*$/) })
+        .strict(),
+    ]),
+  })
+  .strict();
+
+export type ReturnReversal = z.infer<typeof reversalSchema>;
+
+export async function fetchReturnReversal(
+  session: WebSession,
+  settlementId: string,
+  returnRequestId: string,
+): Promise<ReadResult<ReturnReversal> | null> {
+  if (
+    !settlementIdSchema.safeParse(settlementId).success ||
+    !returnIdSchema.safeParse(returnRequestId).success
+  ) {
+    return null;
+  }
+  return read(
+    session,
+    `/v1/settlements/${settlementId}/returns/${returnRequestId}`,
+    reversalSchema,
+  );
+}

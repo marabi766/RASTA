@@ -130,6 +130,28 @@ function renderDetail(overrides: Partial<Parameters<typeof ReturnDetailScreen>[0
 }
 
 describe('one request', () => {
+  it('labels the recorded wallet credit as simulated', () => {
+    const { container } = renderDetail({
+      result: { kind: 'OK', data: { ...AUTHORIZED, status: 'RESOLVED' } },
+      refund: { status: 'APPLIED', grossMinor: '8900000' },
+    });
+    expect(container.textContent).toContain('هیچ انتقال بانکی واقعی');
+    expect(container.textContent).toContain('۸٬۹۰۰٬۰۰۰');
+  });
+  it.each([
+    ['UNLINKED', 'تصمیم جداگانه'],
+    ['PENDING', 'در انتظار تصمیم'],
+    ['REJECTED', 'رد شده'],
+    ['UNVERIFIED', 'قابل تأیید نیست'],
+  ] as const)('reports %s without claiming money moved', (status, message) => {
+    const { container } = renderDetail({
+      result: { kind: 'OK', data: { ...AUTHORIZED, status: 'RESOLVED' } },
+      refund: { status },
+    });
+    expect(container.textContent).toContain(message);
+    expect(container.textContent).not.toContain('به کیف پول خریدار برگشت');
+  });
+
   it('the supplier, offered both decisions', async () => {
     const { container } = renderDetail({
       offered: [
