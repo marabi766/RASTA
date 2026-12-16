@@ -37,9 +37,8 @@ export function globalRealmRoles(accessToken: string): string[] {
   }
 }
 
-/** Mirrors `PLATFORM_ROLES` in `packages/nest-common` (`auth/tenant-roles.ts`): a pair naming any other role is refused. */
-const KNOWN_ROLES: ReadonlySet<string> = new Set([
-  'SYSTEM_ADMIN',
+/** Mirrors TENANT_ROLES in nest-common. Only realm_access can grant global roles. */
+const TENANT_ROLES: ReadonlySet<string> = new Set([
   'UNION_ADMIN',
   'ORGANIZATION_ADMIN',
   'FLEET_MANAGER',
@@ -120,19 +119,17 @@ export function tokenAuthority(
 
   const pairs = Array.isArray(claims['org_roles']) ? (claims['org_roles'] as unknown[]) : [];
   const granted: string[] = [];
-  let member = false;
   for (const value of pairs) {
     const parts = typeof value === 'string' ? value.split(':') : [];
     const [organization, role] = parts;
     if (parts.length !== 2 || !organization || !role || !ORGANIZATION_ID.test(organization)) {
       continue;
     }
-    if (!KNOWN_ROLES.has(role) || organization !== organizationId) continue;
-    member = true;
+    if (!TENANT_ROLES.has(role) || organization !== organizationId) continue;
     if (!granted.includes(role)) granted.push(role);
   }
   // The guard refuses a request whose organization the token grants nothing in.
-  if (!member) return null;
+  if (granted.length === 0) return null;
 
   return {
     organizationId,

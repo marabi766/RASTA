@@ -47,7 +47,9 @@ export type PlatformRole = (typeof PLATFORM_ROLES)[number];
  */
 export const GLOBAL_ROLES: readonly PlatformRole[] = ['SYSTEM_ADMIN'];
 
-const KNOWN_ROLES: ReadonlySet<string> = new Set(PLATFORM_ROLES);
+const TENANT_ROLES: ReadonlySet<string> = new Set(
+  PLATFORM_ROLES.filter((role) => !GLOBAL_ROLES.includes(role)),
+);
 
 /** An organization id as identity-service writes it: no `:`, nothing blank. */
 const ORGANIZATION_ID = /^[A-Za-z0-9_-]+$/;
@@ -63,8 +65,8 @@ export interface ParsedOrganizationRoles {
  * Reads the `org_roles` claim strictly.
  *
  * A value is kept only if it is exactly `ORG_ID:ROLE`: one `:`, an
- * organization id in the platform's alphabet, and a role from
- * {@link PLATFORM_ROLES}. Anything else is dropped and counted. A lenient
+ * organization id in the platform's alphabet, and a tenant role. A global
+ * role cannot establish membership. Refused pairs are counted. A lenient
  * reader that took `A:B:ADMIN` as organization `A:B`, or trimmed a padded
  * role, would be deciding authority from a value nobody wrote.
  */
@@ -80,7 +82,7 @@ export function parseOrganizationRoles(values: readonly unknown[]): ParsedOrgani
       !organizationId ||
       !role ||
       !ORGANIZATION_ID.test(organizationId) ||
-      !KNOWN_ROLES.has(role)
+      !TENANT_ROLES.has(role)
     ) {
       dropped += 1;
       continue;
@@ -110,5 +112,5 @@ export function rolesForRequest(
     ? (organizationRoles.byOrganization.get(resolvedOrganizationId) ?? [])
     : [];
   const global = realmRoles.filter((role) => GLOBAL_ROLES.includes(role as PlatformRole));
-  return [...new Set([...granted, ...global])];
+  return [...new Set([...granted.filter((role) => TENANT_ROLES.has(role)), ...global])];
 }

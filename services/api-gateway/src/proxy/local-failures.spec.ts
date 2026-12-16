@@ -15,17 +15,20 @@ import {
   type MiddlewareConsumer,
   type NestModule,
 } from '@nestjs/common';
-import { APP_FILTER, NestFactory } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, NestFactory, Reflector } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { loadProvinceProfile } from '@rasta/config';
 import {
   AllExceptionsFilter,
+  AuthGuard,
   EXCEPTION_FILTER_LOGGER,
   InternalTokenService,
   Public,
   RastaError,
   runWithContext,
   type RequestContext,
+  type TokenVerifier,
+  type UserClaims,
 } from '@rasta/nest-common';
 import { SERVICE_NAMES, type ServiceUrls } from '../config/routes';
 import { GATEWAY_ENV, PROVINCE_PROFILE } from '../tokens';
@@ -283,11 +286,23 @@ function proxyFor(servicePort: number, options: Partial<ProxyOptions> = {}): Pro
 async function startGateway(
   servicePort = service.port,
   modules = testProfile.modules,
+  claims?: UserClaims,
 ): Promise<number> {
   proxy = proxyFor(servicePort);
   gatewayApp = await listening({
     module: GatewayModule,
     providers: [
+      ...(claims
+        ? [
+            {
+              provide: APP_GUARD,
+              useValue: new AuthGuard(new Reflector(), {
+                serviceName: 'api-gateway',
+                tokenVerifier: { verifyUserToken: async () => claims } as unknown as TokenVerifier,
+              }),
+            },
+          ]
+        : []),
       {
         provide: PROVINCE_PROFILE,
         useFactory: () =>
@@ -336,6 +351,31 @@ async function otherTenantStillServed(port: number): Promise<void> {
   expect(received).toHaveLength(1);
   expect(received[0]!.headers['x-organization-id']).toBe('ORG_B');
 }
+
+describe('audit route with the user authentication guard', () => {
+  it.each([
+    { local: ['SYSTEM_ADMIN'], realm: [], status: 403, code: 'TENANT_MISMATCH' },
+    { local: ['SYSTEM_ADMIN', 'DRIVER'], realm: [], status: 403, code: 'FORBIDDEN' },
+    { local: ['DRIVER'], realm: ['SYSTEM_ADMIN'], status: 200, code: undefined },
+  ])('checks the source of the global grant %#', async ({ local, realm, status, code }) => {
+    const port = await startGateway(service.port, testProfile.modules, {
+      sub: 'subject-reviewer',
+      rastaUserId: 'USR_REVIEWER',
+      organizationId: 'ORG_A',
+      organizationIds: ['ORG_A'],
+      organizationRoles: local.map((role) => `ORG_A:${role}`),
+      roles: realm,
+      expiresAt: Date.now() + 60_000,
+    });
+    const answer = await send(port, {
+      caller: 'ANON',
+      path: '/v1/audit-events',
+      headers: { authorization: 'Bearer test-user' },
+    });
+    expect(answer).toMatchObject({ status, code });
+    expect(received).toHaveLength(status === 200 ? 1 : 0);
+  });
+});
 
 describe('provincial module selection over HTTP', () => {
   it('sends no optional traffic for either tenant with all three purchase journeys enabled', async () => {

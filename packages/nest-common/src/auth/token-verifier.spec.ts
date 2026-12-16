@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { inspect } from 'node:util';
 import { SignJWT, exportJWK, generateKeyPair, type KeyLike } from 'jose';
 import { TokenVerifier } from './token-verifier';
+import { parseOrganizationRoles, rolesForRequest } from './tenant-roles';
 import { InternalTokenService } from '../http/internal-http-client';
 import { mintTestInternalToken, type TestInternalTokenKey } from '@rasta/testing';
 import { RastaError } from '../errors/rasta-error';
@@ -44,8 +45,15 @@ afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
-function userToken(options: { exp?: boolean; iat?: number | false } = {}): Promise<string> {
-  const jwt = new SignJWT({ realm_access: { roles: ['DRIVER'] }, org_id: 'ORG_A' })
+function userToken(
+  options: { exp?: boolean; iat?: number | false; realmRoles?: string[] } = {},
+): Promise<string> {
+  const jwt = new SignJWT({
+    realm_access: { roles: options.realmRoles ?? ['DRIVER'] },
+    org_id: 'ORG_A',
+    org_ids: ['ORG_A'],
+    org_roles: ['ORG_A:SYSTEM_ADMIN', 'ORG_A:DRIVER'],
+  })
     .setProtectedHeader({ alg: 'RS256', kid: 'test-key' })
     .setSubject('kc-user-1')
     .setIssuer(ISSUER)
@@ -58,6 +66,18 @@ function userToken(options: { exp?: boolean; iat?: number | false } = {}): Promi
 const verifier = () => new TokenVerifier({ jwksUri, issuer: ISSUER, audience: AUDIENCE });
 
 describe('user tokens', () => {
+  it.each([
+    { realmRoles: ['UNION_ADMIN'], expected: ['DRIVER'] },
+    { realmRoles: ['SYSTEM_ADMIN'], expected: ['DRIVER', 'SYSTEM_ADMIN'] },
+  ])(
+    'takes global authority only from the verified realm grant %#',
+    async ({ realmRoles, expected }) => {
+      const claims = await verifier().verifyUserToken(await userToken({ realmRoles }));
+      const memberships = parseOrganizationRoles(claims.organizationRoles);
+      expect(rolesForRequest(claims.organizationId, memberships, claims.roles)).toEqual(expected);
+    },
+  );
+
   it('accepts a token with an expiry, and reports it in milliseconds', async () => {
     const claims = await verifier().verifyUserToken(await userToken());
     expect(claims.sub).toBe('kc-user-1');

@@ -162,6 +162,17 @@ describe('AuthGuard — roles bound to the organization (ADR-060 § 4)', () => {
     expect(operator.roles).toEqual(['SYSTEM_ADMIN']);
   });
 
+  it.each([{ roles: [] }, { roles: ['SYSTEM_ADMIN'] }])(
+    'a global pair cannot establish membership %#',
+    async ({ roles }) => {
+      const token = claims({
+        roles,
+        organizationRoles: [`${ORG_A}:SYSTEM_ADMIN`, `${ORG_B}:DRIVER`],
+      });
+      expect(codeOf((await request(token, ORG_A)).error)).toBe('TENANT_MISMATCH');
+    },
+  );
+
   it('drops a malformed pair, reads the rest, and reports how many were dropped', async () => {
     const seen: MalformedOrganizationRoles[] = [];
     const token = claims({
@@ -169,6 +180,7 @@ describe('AuthGuard — roles bound to the organization (ADR-060 § 4)', () => {
         `${ORG_A}:ORGANIZATION_ADMIN`,
         `${ORG_A}:ORGANIZATION_ADMIN:EXTRA`,
         `${ORG_A}:NOT_A_ROLE`,
+        `${ORG_A}:SYSTEM_ADMIN`,
         `:DRIVER`,
         `${ORG_A}: DRIVER`,
         `${ORG_A}`,
@@ -176,7 +188,7 @@ describe('AuthGuard — roles bound to the organization (ADR-060 § 4)', () => {
     });
     const outcome = await request(token, ORG_A, {}, (malformed) => seen.push(malformed));
     expect(outcome.roles).toEqual(['ORGANIZATION_ADMIN']);
-    expect(seen).toEqual([{ userId: 'USR_01JBQ8Z4K7M2N5P8R1T3V6X9Y2', dropped: 5 }]);
+    expect(seen).toEqual([{ userId: 'USR_01JBQ8Z4K7M2N5P8R1T3V6X9Y2', dropped: 6 }]);
   });
 
   it('gives UNION_ADMIN in the realm but not in org_roles for that organization no role there', async () => {
@@ -263,6 +275,11 @@ describe('parseOrganizationRoles / rolesForRequest', () => {
     expect(parsed.dropped).toBe(0);
   });
 
+  it('refuses a global role even in a preassembled membership map', () => {
+    const byOrganization = new Map([[ORG_A, ['DRIVER', 'SYSTEM_ADMIN']]]);
+    expect(rolesForRequest(ORG_A, { byOrganization, dropped: 0 }, [])).toEqual(['DRIVER']);
+  });
+
   it('counts a non-string value as dropped', () => {
     expect(parseOrganizationRoles([42, null, `${ORG_A}:DRIVER`]).dropped).toBe(2);
   });
@@ -298,7 +315,12 @@ describe('AuthGuard — the token facts the revocation list compares', () => {
   it('carries `iat`, `exp` and the tenant roles of the resolved organization only', async () => {
     const issuedAt = Date.now() - 10_000;
     const state = await stateFor(
-      claims({ issuedAt, roles: ['SYSTEM_ADMIN'], expiresAt: issuedAt + 900_000 }),
+      claims({
+        issuedAt,
+        roles: ['SYSTEM_ADMIN'],
+        organizationRoles: [`${ORG_B}:DRIVER`, `${ORG_B}:SYSTEM_ADMIN`],
+        expiresAt: issuedAt + 900_000,
+      }),
       ORG_B,
     );
     expect(state?.roles.sort()).toEqual(['DRIVER', 'SYSTEM_ADMIN']);
