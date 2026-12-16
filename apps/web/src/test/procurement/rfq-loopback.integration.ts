@@ -121,8 +121,9 @@ type Observation = {
 type GatewayFixture = {
   child: ChildProcess;
   url: string;
+  profileJson: string;
   responses: Observation[];
-  arrivals: number;
+  arrivals: Record<Observation['hop'], number>;
 };
 let logs = '';
 
@@ -156,24 +157,26 @@ beforeAll(async () => {
   accessToken = await signAccessToken('ORG-A');
   gateway = await startGateway(enabled);
   baseUrl = gateway.url;
-  mockWebEnv = webEnvironment(enabled, baseUrl);
+  useWebProfile(gateway);
   expect(rfqEnabled()).toBe(true);
 }, 30000);
 
-function webEnvironment(profile: Profile, url: string): serverEnv.WebServerEnv {
-  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify(profile);
-  return serverEnv.loadWebServerEnv({
+function useWebProfile({ profileJson, url }: GatewayFixture): void {
+  mockSessionCookie = undefined;
+  process.env.RASTA_PROVINCE_PROFILE = profileJson;
+  mockWebEnv = serverEnv.loadWebServerEnv({
     NODE_ENV: 'test',
     API_GATEWAY_URL: url,
     OIDC_ISSUER_URL: issuer,
     OIDC_CLIENT_ID: 'rasta-web',
     WEB_PUBLIC_ORIGIN: origin,
     WEB_SESSION_SECRET: randomBytes(32).toString('hex'),
-    RASTA_PROVINCE_PROFILE: JSON.stringify(profile),
+    RASTA_PROVINCE_PROFILE: profileJson,
   });
 }
 
 async function startGateway(profile: Profile): Promise<GatewayFixture> {
+  const profileJson = JSON.stringify(profile);
   const child = fork('test/rfq-loopback.ts', [], {
     silent: true,
     cwd: resolve(process.cwd(), '../../services/procurement-service'),
@@ -182,7 +185,7 @@ async function startGateway(profile: Profile): Promise<GatewayFixture> {
       NODE_ENV: 'test',
       PATH: process.env.PATH,
       OIDC_ISSUER_URL: issuer,
-      RASTA_PROVINCE_PROFILE: JSON.stringify(profile),
+      RASTA_PROVINCE_PROFILE: profileJson,
     },
   });
   for (const stream of [child.stdout, child.stderr]) {
@@ -198,10 +201,16 @@ async function startGateway(profile: Profile): Promise<GatewayFixture> {
   ]);
   if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+$/.test(url))
     throw new Error('Expected loopback gateway');
-  const fixture: GatewayFixture = { child, url, responses: [], arrivals: 0 };
-  child.on('message', (message: Observation | 'procurement-request' | 'drained') => {
+  const fixture: GatewayFixture = {
+    child,
+    url,
+    profileJson,
+    responses: [],
+    arrivals: { gateway: 0, procurement: 0 },
+  };
+  child.on('message', (message: Observation | Observation['hop'] | 'drained') => {
     if (message === 'drained') child.disconnect();
-    else if (message === 'procurement-request') fixture.arrivals++;
+    else if (typeof message === 'string') fixture.arrivals[message]++;
     else fixture.responses.push(message);
   });
   return fixture;
@@ -222,9 +231,9 @@ afterAll(async () => {
   await stopGateway(gateway);
   const observed = gateway.responses;
   checkPrivacy(observed);
-  expect(gateway.arrivals).toBe(observed.filter((entry) => entry.hop === 'procurement').length);
-  for (const hop of ['gateway', 'procurement']) {
+  for (const hop of ['gateway', 'procurement'] as const) {
     const responses = observed.filter((entry) => entry.hop === hop);
+    expect(gateway.arrivals[hop]).toBe(responses.length);
     const statuses = responses.map((entry) => entry.status);
     expect(statuses).toEqual(expect.arrayContaining([200, 403, 404, 409, 422]));
     const submissions = responses.filter(({ url }) => url.endsWith('/quotations/mine'));
@@ -286,12 +295,13 @@ const detail = (query: Record<string, string> = {}) =>
 const list = (view: string, ctx: string) =>
   DiscoveryPage({ searchParams: Promise.resolve({ view, ctx }) }).then(render);
 
-async function signIn(org: string): Promise<WebSession> {
+async function signIn(org: string, target: 'detail' | 'discovery' = 'detail'): Promise<WebSession> {
   mockSessionCookie = undefined;
-  const path = '/procurement/discovery/RFQ-1';
-  const redirect: unknown = await detail({ returnTo: '//other.test', note: 'sealed-marker' }).catch(
-    (error: unknown) => error,
-  );
+  const path = target === 'detail' ? '/procurement/discovery/RFQ-1' : '/procurement/discovery';
+  const query = { returnTo: '//other.test', note: 'sealed-marker' };
+  const page =
+    target === 'detail' ? detail(query) : DiscoveryPage({ searchParams: Promise.resolve(query) });
+  const redirect: unknown = await page.catch((error: unknown) => error);
   if (!(redirect instanceof Error)) throw new Error('Expected login redirect');
   expectNotDisclosed(redirect.message, [sealed]);
   expect(redirect.message).toBe('/login?returnTo=' + encodeURIComponent(path));
@@ -517,6 +527,54 @@ it.each([
   await expectRefusal(submit('ORG-B'), expected);
 });
 
+// Issuance is an RFQ operation even though it lives under aggregations.
+const buyerCommands = [
+  {
+    path: '/v1/aggregations/AGG-2/rfq',
+    body: {
+      expectedVersion: 1,
+      procurementNature: 'INQUIRY',
+      quotationClosingAt: '2026-12-21T08:00:00Z',
+      criteria: [
+        {
+          code: 'QUALITY',
+          label: 'کیفیت کالا',
+          weightBp: 10_000,
+          scoringMethod: 'MANUAL_SCORE',
+          maxScore: 10,
+        },
+      ],
+      invitedSupplierOrganizationIds: ['ORG-B'],
+    },
+  },
+  { path: '/v1/rfqs/RFQ-1/close', body: {} },
+  { path: '/v1/rfqs/RFQ-1/cancel', body: { expectedVersion: 2, reasonCode: 'BUYER_REQUEST' } },
+];
+
+function buyerRequest(
+  url: string,
+  { path, body }: (typeof buyerCommands)[number],
+): Promise<unknown> {
+  return callGatewayWrite({
+    baseUrl: url,
+    credential: tenantCredential(member('ORG-A')),
+    method: 'POST',
+    path,
+    body,
+    idempotencyKey: randomUUID(),
+  });
+}
+
+it.each(buyerCommands)(
+  'refuses POST $path for a buyer without the issuer role',
+  async (command) => {
+    await expectRefusal(buyerRequest(baseUrl, command), {
+      status: 403,
+      problem: { code: 'INSUFFICIENT_ROLE' },
+    });
+  },
+);
+
 describe('procurement enabled with RFQ disabled', () => {
   let restricted: GatewayFixture;
   const reads = [
@@ -529,37 +587,37 @@ describe('procurement enabled with RFQ disabled', () => {
     ['ORG-C', '/RFQ-1'],
   ];
   const writes = ['PUT', 'POST'] as const;
-
   beforeAll(async () => {
     restricted = await startGateway(disabled);
+    useWebProfile(restricted);
+    expect(procurementEnabled()).toBe(true);
+    expect(rfqEnabled()).toBe(false);
   }, 30000);
 
   afterAll(async () => {
     if (!restricted) return;
+    useWebProfile(gateway);
     await stopGateway(restricted);
     checkPrivacy(restricted.responses);
     // Only the explicit HTTP probes below may reach the gateway.
-    expect(restricted.responses.filter(({ hop }) => hop === 'gateway').length).toBe(
-      reads.length + writes.length,
-    );
-    expect(restricted.arrivals).toBe(0);
+    const probes = reads.length + writes.length + buyerCommands.length;
+    expect(restricted.responses.filter(({ hop }) => hop === 'gateway').length).toBe(probes);
+    // A downstream role denial can also return 403. Count both hops independently.
+    expect(restricted.arrivals).toEqual({ gateway: probes, procurement: 0 });
   });
 
-  it('hides both RFQ tabs and direct details before requesting data', async () => {
-    const original = mockWebEnv;
-    mockWebEnv = webEnvironment(disabled, restricted.url);
-    try {
-      expect(procurementEnabled()).toBe(true);
-      expect(rfqEnabled()).toBe(false);
+  it.each(['anonymous', 'ORG-A', 'ORG-B', 'ORG-C'])(
+    'hides both RFQ tabs and direct details before requesting data as %s',
+    async (org) => {
+      mockSessionCookie = undefined;
+      const ctx = org === 'anonymous' ? '' : pageContext(await signIn(org, 'discovery'));
       for (const view of ['buyer', 'supplier']) {
-        await expect(list(view, '')).rejects.toThrow('NEXT_NOT_FOUND');
+        await expect(list(view, ctx)).rejects.toThrow('NEXT_NOT_FOUND');
       }
       await expect(detail()).rejects.toThrow('NEXT_NOT_FOUND');
-    } finally {
-      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify(enabled);
-      mockWebEnv = original;
-    }
-  });
+      if (ctx) await expect(detail({ ctx, side: 'SUPPLIER' })).rejects.toThrow('NEXT_NOT_FOUND');
+    },
+  );
 
   it.each(reads)('denies %s reading %s at the gateway', async (org, path) => {
     await read(org, path, 403, accessToken, restricted.url);
@@ -569,5 +627,9 @@ describe('procurement enabled with RFQ disabled', () => {
     await expectRefusal(quotationRequest(restricted.url, 'ORG-B', method, 'RFQ-1', randomUUID()), {
       status: 403,
     });
+  });
+
+  it.each(buyerCommands)('denies buyer POST $path', async (command) => {
+    await expectRefusal(buyerRequest(restricted.url, command), { status: 403 });
   });
 });

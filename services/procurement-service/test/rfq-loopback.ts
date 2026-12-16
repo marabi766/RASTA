@@ -111,6 +111,11 @@ function storage(url: string) {
     $queryRaw(parts: TemplateStringsArray, ...values: unknown[]): Row[] {
       const sql = parts.join('?');
       if (sql.includes('set_config') || sql.includes('SELECT 1 FROM quotation')) return [];
+      // Buyer commands lock only their own row before checking the issuer role.
+      if (sql.trim() === 'SELECT 1 FROM rfq WHERE organization_id = ? AND id = ? FOR UPDATE')
+        return rfqs
+          .filter((row) => row.organizationId === values[0] && row.id === values[1])
+          .map(() => ({ locked: 1 }));
       if (sql.includes('AS held')) {
         const [organizationId, endpoint, key, claimToken] = values;
         return claims.filter((row) => matches(row, { organizationId, endpoint, key, claimToken }));
@@ -158,7 +163,7 @@ function storage(url: string) {
 function observe(hop: 'gateway' | 'procurement'): RequestHandler {
   return (req, res, next) => {
     // Count arrivals independently of response completion, including aborted requests.
-    if (hop === 'procurement') process.send?.('procurement-request');
+    process.send?.(hop);
     const url = req.originalUrl;
     const send = res.send;
     let serialized: string | undefined;
