@@ -54,6 +54,7 @@ jest.mock('next/navigation', () => ({
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const { TopBar } = require('@/ui') as typeof import('@/ui');
+const { PortalTenantName } = require('./PortalTenantName') as typeof import('./PortalTenantName');
 const { WalletScreen } = require('./wallet/WalletScreen') as typeof import('./wallet/WalletScreen');
 const WalletPage = (require('./wallet/page') as { default: WalletPageFn }).default;
 const HomePage = (require('./page') as { default: () => Promise<ReactElement> }).default;
@@ -188,7 +189,7 @@ beforeEach(() => {
       return json(200, { items: [], nextCursor: null, hasMore: false });
     }
     if (method === 'GET' && url.pathname === '/v1/wallets/provider') {
-      return json(200, { provider: 'MOCK', simulated: true });
+      return json(200, { provider: 'mock', simulated: true });
     }
     const topUp = /^\/v1\/wallets\/([^/]+)\/top-up$/.exec(url.pathname);
     if (method === 'POST' && topUp) {
@@ -199,12 +200,13 @@ beforeEach(() => {
       keys.add(headers.get('idempotency-key') ?? '');
       credits.set(topUp[1]!, keys);
       return json(201, {
-        paymentIntentId: 'PIN_1',
-        transactionId: 'TXN_1',
+        paymentIntentId: 'PAY_00000000000000000000000001',
+        transactionId: 'TXN_00000000000000000000000002',
+        journalId: 'JRN_00000000000000000000000003',
         status: 'CAPTURED',
         amountMinor: '50000',
         currency: 'IRR',
-        provider: 'MOCK',
+        provider: 'mock',
         simulated: true,
         failureReason: null,
       });
@@ -324,7 +326,10 @@ describe('a refresh after the account was switched to B elsewhere', () => {
   it('the wallet page is A’s: labelled A, keyed A, and every read names A and is answered for A', async () => {
     await refreshWith(signedInForA(), switched);
     const tree = await wallet();
-    expect(propsOf(tree, TopBar).organizationName).toBe(A);
+    expect(propsOf(tree, TopBar).organizationName).toMatchObject({
+      type: PortalTenantName,
+      props: { session: { organizationId: A } },
+    });
     expect(tree.key).toBe(`organization:${A}`);
     const screen = propsOf(tree, WalletScreen) as {
       wallet: { kind: string; data?: { id: string } };

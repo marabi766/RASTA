@@ -1,4 +1,9 @@
-import { amountMinorSchema, MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import {
+  amountMinorSchema,
+  ID_PREFIXES,
+  MAX_AMOUNT_MINOR,
+  prefixedIdSchema,
+} from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
 import { actingOrganizationId, tenantCredential } from './session-organization';
@@ -33,22 +38,25 @@ const balanceMinor = z
   .regex(/^(0|[1-9]\d*)$/, { abort: true })
   .pipe(amountMinorSchema);
 
-const walletSchema = z
+const balancesSchema = z
   .object({
-    id: z.string(),
-    organizationId: z.string(),
-    currency: z.string(),
-    status: z.string(),
     ledgerBalanceMinor: balanceMinor,
     pendingBalanceMinor: balanceMinor,
     availableBalanceMinor: balanceMinor,
-    createdAt: z.string(),
-    updatedAt: z.string(),
   })
   .refine(
     ({ availableBalanceMinor, ledgerBalanceMinor, pendingBalanceMinor }) =>
       BigInt(availableBalanceMinor) === BigInt(ledgerBalanceMinor) - BigInt(pendingBalanceMinor),
   );
+
+const walletSchema = balancesSchema.safeExtend({
+  id: z.string(),
+  organizationId: z.string(),
+  currency: z.string(),
+  status: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
 
 export type Wallet = z.infer<typeof walletSchema>;
 
@@ -234,16 +242,31 @@ export function fetchPaymentProvider(
 // Top-up — the one write in this module
 // ---------------------------------------------------------------------------
 
-const topUpResultSchema = z.object({
-  paymentIntentId: z.string(),
-  transactionId: z.string(),
-  status: z.string(),
-  amountMinor: z.string(),
-  currency: z.string(),
-  provider: z.string(),
-  simulated: z.boolean(),
-  failureReason: z.string().nullable().prefault(null),
+// economic-service returns 201 for both terminal outcomes, including replays.
+const topUpReceipt = z.object({
+  paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
+  amountMinor: balanceMinor.refine((amount) => amount !== '0'),
+  currency: z.literal(IRR.code),
+  provider: z.literal('mock'),
+  simulated: z.literal(true),
 });
+
+const topUpResultSchema = z.discriminatedUnion('status', [
+  topUpReceipt.extend({
+    status: z.literal('CAPTURED'),
+    transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+    journalId: prefixedIdSchema(ID_PREFIXES.journal),
+    balances: balancesSchema.optional(),
+    failureReason: z.null().optional(),
+  }),
+  topUpReceipt.extend({
+    status: z.literal('FAILED'),
+    transactionId: z.null(),
+    journalId: z.null(),
+    balances: z.null().optional(),
+    failureReason: z.string().trim().min(1).nullish(),
+  }),
+]);
 
 export type TopUpResult = z.infer<typeof topUpResultSchema>;
 
@@ -305,11 +328,12 @@ export function topUpWallet(
   submissionId: string,
   fetchImpl?: typeof fetch,
 ): Promise<WriteResult<TopUpResult, TopUpFormField>> {
+  const { amountMinor } = request;
   return writeThroughGateway(session, {
     path: `/v1/wallets/${encodeURIComponent(walletId)}/top-up`,
     body: request,
     submissionId,
-    schema: topUpResultSchema,
+    schema: topUpResultSchema.refine((receipt) => receipt.amountMinor === amountMinor),
     mapping: TOP_UP_FIELD_MAPPING,
     fetchImpl,
   });

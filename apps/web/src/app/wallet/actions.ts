@@ -6,7 +6,7 @@ import { MONEY_EFFECTS, demoModeOf } from '@/lib/demo-mode';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
 import type { WebSession } from '@/server/session';
-import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
+import { isBoundSubmissionId, mintSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { mayDispatch } from '@/server/money-gate';
 import {
   fetchPaymentProvider,
@@ -99,29 +99,34 @@ async function attemptTopUp(walletId: string, form: FormData): Promise<TopUpForm
     await settleUnresolved(reserved.attempt, 'UNRESOLVED');
     throw error;
   }
+  const unconfirmed = {
+    kind: 'UNCONFIRMED',
+    correlationId: result.correlationId,
+    submissionId,
+    values: { amountMinor: parsed.request.amountMinor },
+  } as const;
+  if (result.kind === 'CREATED') {
+    if (result.data.status === 'CAPTURED') {
+      await settleUnresolved(reserved.attempt, 'CONFIRMED');
+      // The fresh balance on the wallet page is the confirmation.
+      redirect('/wallet');
+    }
+    // The provider recorded this decline. Reusing the key would replay it.
+    if (!(await settleUnresolved(reserved.attempt, 'REFUSED'))) return unconfirmed;
+    return {
+      kind: 'DECLINED',
+      submissionId: mintSubmissionId(session),
+      correlationId: result.correlationId,
+    };
+  }
   const ambiguous =
     result.kind === 'UNKNOWN_OUTCOME' ||
     result.kind === 'IN_PROGRESS' ||
     (result.kind === 'UNAVAILABLE' &&
       !result.neverSent &&
       !isProvenRefusal(result.status, result.code));
-  await settleUnresolved(
-    reserved.attempt,
-    result.kind === 'CREATED' ? 'CONFIRMED' : ambiguous ? 'UNRESOLVED' : 'REFUSED',
-  );
-  if (ambiguous)
-    return {
-      kind: 'UNCONFIRMED',
-      correlationId: result.correlationId,
-      submissionId,
-      values: { amountMinor: parsed.request.amountMinor },
-    };
-
-  if (result.kind === 'CREATED') {
-    // Nothing on the page reads a confirmation flag, so none is carried (PR 405 review 2, F2):
-    // the balance it reads again is the confirmation.
-    redirect('/wallet');
-  }
+  await settleUnresolved(reserved.attempt, ambiguous ? 'UNRESOLVED' : 'REFUSED');
+  if (ambiguous) return unconfirmed;
 
   switch (result.kind) {
     case 'INVALID':
@@ -143,7 +148,7 @@ async function attemptTopUp(walletId: string, form: FormData): Promise<TopUpForm
       // Sent, maybe committed, not confirmed: never "nothing was saved". In
       // progress is the same unknown: another request with this submission id
       // is still in flight (only the report form offers a timed retry).
-      return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
+      return unconfirmed;
   }
 }
 

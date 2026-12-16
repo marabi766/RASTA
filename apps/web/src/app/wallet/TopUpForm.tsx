@@ -43,7 +43,10 @@ export function TopUpForm({
   const values =
     state.kind === 'INVALID' || held ? (state.values ?? EMPTY_TOP_UP_FORM) : EMPTY_TOP_UP_FORM;
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
-  const currentSubmissionId = state.kind === 'INVALID' || held ? state.submissionId : submissionId;
+  const currentSubmissionId =
+    state.kind === 'INVALID' || state.kind === 'DECLINED' || held
+      ? state.submissionId
+      : submissionId;
 
   const form = (
     <form action={action} className="flex flex-col gap-4">
@@ -101,6 +104,14 @@ function FormBanner({ state }: { state: TopUpFormState }) {
 
   if (state.kind === 'INVALID' && state.message) {
     return <Alert tone="warning">{state.message}</Alert>;
+  }
+
+  if (state.kind === 'DECLINED') {
+    return (
+      <Alert tone="warning">
+        پرداخت نمایشی ناموفق بود و موجودی افزایش نیافت. کد پیگیری {state.correlationId}
+      </Alert>
+    );
   }
 
   if (state.kind === 'REFUSED' && state.reason === 'PROVIDER_UNKNOWN') {
