@@ -98,6 +98,39 @@ describe('the marketplace search', () => {
       expectPrice([...offers], formatMoney(cheapest.unitPriceMinor), sort);
     });
 
+    it.each([
+      { sort: 'PRICE_ASC', offers: [cheapest, highest], expected: ['PRD_1', 'PRD_2'] },
+      { sort: 'PRICE_DESC', offers: [highest, cheapest], expected: ['PRD_2', 'PRD_1'] },
+      { sort: 'LEAD_TIME_ASC', offers: [cheapest, highest], expected: ['PRD_2', 'PRD_1'] },
+    ] as const)(
+      'keeps the catalogue rank and opens comparison with $sort',
+      ({ sort, offers, expected }) => {
+        const mixed = { ...PRODUCT, offers: [...offers] };
+        const other = {
+          ...PRODUCT,
+          id: 'PRD_2',
+          name: 'واشر گیربکس',
+          offers: [{ ...fastest, productId: 'PRD_2' }],
+        };
+        const items = sort === 'PRICE_ASC' ? [mixed, other] : [other, mixed];
+        const { getAllByRole, getByRole } = render(
+          <MarketplaceScreen
+            demoMode="REAL"
+            result={page({ items })}
+            query={{ context: TEST_CONTEXT, sort, q: 'قطعه', category: 'PARTS' }}
+          />,
+        );
+        expect(getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
+          expected.map((id) => `/marketplace/${id}?sort=${sort}&ctx=${TEST_CONTEXT}`),
+        );
+        expect(getByRole('columnheader', { name: 'شروع قیمت' })).toBeInTheDocument();
+        expect(getByRole('link', { name: mixed.name }).closest('tr')).toHaveTextContent(
+          formatMoney(cheapest.unitPriceMinor),
+        );
+        expect(globalThis.fetch).not.toHaveBeenCalled();
+      },
+    );
+
     it('distinguishes a zero price from a missing offer', () => {
       expectPrice([{ ...OFFER, unitPriceMinor: '0' }], formatMoney('0'));
     });

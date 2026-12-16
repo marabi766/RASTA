@@ -46,8 +46,7 @@ const productSchema = z.object({
   category: z.string(),
   kind: z.string(),
   unit: z.string(),
-  // Sorted by the same `sort` the search query carried, so the first entry is
-  // "the price this row leads with" without a second request.
+  // Offers follow the selected sort. The starting price is always their minimum.
   offers: z.array(offerSchema).prefault([]),
 });
 

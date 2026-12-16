@@ -12,7 +12,7 @@ import type { DemoMode } from '@/lib/demo-mode';
 import { productKindLabel } from '@/lib/labels';
 import { formatMoney } from '@/lib/format';
 import type { Product, ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
-import type { InContext } from '@/lib/page-context';
+import { contextHref, type InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
 import { validOfferSnapshot } from './offer-snapshot';
 
@@ -104,7 +104,15 @@ function startingPrice({ id, offers }: Product): string {
   return minimum === undefined ? '—' : formatMoney(minimum);
 }
 
-function ProductRows({ page }: { page: ProductPage }) {
+function comparisonHref(
+  productId: string,
+  { context, sort }: InContext<ProductSearchQuery>,
+): string {
+  const path = `/marketplace/${encodeURIComponent(productId)}`;
+  return sort ? contextHref(context, path, { sort }) : path;
+}
+
+function ProductRows({ page, query }: { page: ProductPage; query: InContext<ProductSearchQuery> }) {
   return (
     <TableScroll label="فهرست کالا و خدمت">
       <table className="w-full border-collapse text-sm">
@@ -133,7 +141,7 @@ function ProductRows({ page }: { page: ProductPage }) {
             <tr key={product.id} className="border-b border-border">
               <td className="p-3">
                 <a
-                  href={`/marketplace/${encodeURIComponent(product.id)}`}
+                  href={comparisonHref(product.id, query)}
                   className="text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
                 >
                   {product.name}
@@ -205,7 +213,7 @@ export function MarketplaceScreen({ result, query, demoMode }: MarketplaceScreen
         ) : null}
 
         {result.kind === 'OK' && result.data.items.length > 0 ? (
-          <ProductRows page={result.data} />
+          <ProductRows page={result.data} query={query} />
         ) : null}
       </Section>
     </>
