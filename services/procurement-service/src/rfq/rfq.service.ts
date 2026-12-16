@@ -36,6 +36,7 @@ import {
 import {
   assertFreshStanding,
   inviteeVerdictOf,
+  withStandingAudit,
   type SupplierStandingSource,
 } from './supplier-standing.client';
 import { toRfqView } from './views';
@@ -146,7 +147,9 @@ export class RfqService {
     }
 
     // Outside any transaction, fail closed (ADR-070 § 7).
-    const standingTimes = await this.assertInviteesEligible(invitees);
+    const standingTimes = await withStandingAudit('issue', aggregationId, () =>
+      this.assertInviteesEligible(invitees),
+    );
 
     const rfqId = newId(ID_PREFIX.rfq);
     const keyId = newId(ID_PREFIX.rfqKey);

@@ -30,7 +30,18 @@ const standing = (overrides: Partial<StandingOfOrganization> = {}): StandingOfOr
 const later = '2026-10-22T08:00:00.001Z';
 const earlier = '2026-10-22T07:59:59.999Z';
 const episode = { suspensionId: 'SUS_1', suspendedAt: AT, reinstatedAt: AT };
+const first = { ...episode, suspendedAt: '2026-10-22T07:59:59.997Z', reinstatedAt: earlier };
+const overlapping = { ...episode, suspensionId: 'SUS_2', suspendedAt: '2026-10-22T07:59:59.998Z' };
+const active = { ...overlapping, reinstatedAt: null };
 const malformed: [string, StandingOfOrganization][] = [
+  ['overlapping closed episodes', standing({ suspensions: [first, overlapping] })],
+  ['overlapping closed episodes newest first', standing({ suspensions: [overlapping, first] })],
+  ['overlapping open and closed episodes', standing({ suspensions: [active, first] })],
+  ['two open episodes', standing({ suspensions: [active, { ...episode, reinstatedAt: null }] })],
+  [
+    'a repeated ID across disjoint episodes',
+    standing({ suspensions: [episode, { ...overlapping, suspendedAt: earlier }, first] }),
+  ],
   ['future goods approval', standing({ goodsSupplyApprovedAt: later })],
   ['future contracting approval', standing({ contractingApprovedAt: later })],
   [
@@ -62,16 +73,23 @@ describe('inviteeVerdictOf', () => {
   });
 
   it('an open suspension wins; then no GOODS_SUPPLY approval; otherwise eligible', () => {
-    const open = { suspensionId: 'SUS_1', suspendedAt: AT, reinstatedAt: null };
-    const closed = { ...open, reinstatedAt: AT };
+    const open = { ...episode, suspensionId: 'SUS_2', reinstatedAt: null };
     expect(verdict(standing())).toBe('ELIGIBLE');
-    expect(verdict(standing({ suspensions: [closed] }))).toBe('ELIGIBLE');
-    expect(verdict(standing({ suspensions: [closed, open] }))).toBe('SUSPENDED');
+    expect(verdict(standing({ suspensions: [episode] }))).toBe('ELIGIBLE');
+    expect(verdict(standing({ suspensions: [open, episode] }))).toBe('SUSPENDED');
     expect(verdict(standing({ goodsSupplyApprovedAt: null }))).toBe('NOT_QUALIFIED');
     // A contracting approval is construction's: it qualifies nobody to supply goods.
     expect(verdict(standing({ goodsSupplyApprovedAt: null, contractingApprovedAt: AT }))).toBe(
       'NOT_QUALIFIED',
     );
+  });
+
+  it('accepts touching intervals in either order without rearranging the snapshot', () => {
+    const second = { ...overlapping, suspendedAt: earlier };
+    const snapshot = standing({ suspensions: [second, first] });
+    expect(verdict(snapshot)).toBe('ELIGIBLE');
+    expect(snapshot.suspensions).toEqual([second, first]);
+    expect(verdict(standing({ suspensions: [first, second] }))).toBe('ELIGIBLE');
   });
 });
 

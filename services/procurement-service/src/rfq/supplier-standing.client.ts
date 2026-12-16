@@ -46,18 +46,57 @@ export type StandingOfOrganization = z.infer<typeof standingShape>;
 function coherentTimeline(standing: StandingOfOrganization): boolean {
   const snapshot = Date.parse(standing.asOf);
   const approvals = [standing.contractingApprovedAt, standing.goodsSupplyApprovedAt];
-  return (
-    approvals.every((at) => at === null || Date.parse(at) <= snapshot) &&
-    standing.suspensions.every(({ suspendedAt, reinstatedAt }) => {
-      const start = Date.parse(suspendedAt);
-      if (reinstatedAt === null) return start <= snapshot;
-      const end = Date.parse(reinstatedAt);
-      return start <= end && end <= snapshot;
-    })
-  );
+  if (!approvals.every((at) => at === null || Date.parse(at) <= snapshot)) return false;
+
+  // Reinstatement may coincide with the next suspension. At a shared start, a
+  // same-instant reinstatement must precede any longer (or still open) episode.
+  const episodes = standing.suspensions
+    .map(({ suspensionId, suspendedAt, reinstatedAt }) => ({
+      suspensionId,
+      start: Date.parse(suspendedAt),
+      end: reinstatedAt === null ? Infinity : Date.parse(reinstatedAt),
+    }))
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const seen = new Set<string>();
+  let previousEnd = -Infinity;
+  for (const { suspensionId, start, end } of episodes) {
+    if (seen.has(suspensionId) || start < previousEnd) return false;
+    if (!(start <= snapshot && start <= end && (end === Infinity || end <= snapshot))) return false;
+    seen.add(suspensionId);
+    previousEnd = end;
+  }
+  return true;
 }
 
 export const standingOfOrganizationSchema = standingShape.refine(coherentTimeline);
+
+const standingAudit = new Logger('SupplierStandingAudit');
+
+/** One refusal per authorized command, even when several invitee reads fail together.
+ * No outbox entry or supplier history for an unconfirmed standing. */
+export async function withStandingAudit<T>(
+  command: 'issue' | 'submit' | 'revise',
+  targetId: string,
+  check: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await check();
+  } catch (error) {
+    if (error instanceof RastaError && error.internalContext?.service === SUPPLIER_SERVICE) {
+      const { organizationId, userId, correlationId } = getContext();
+      standingAudit.warn({
+        action: 'SUPPLIER_STANDING_UNCONFIRMED',
+        command,
+        targetId,
+        organizationId,
+        actorId: userId,
+        correlationId,
+        refusalCode: error.code,
+      });
+    }
+    throw error;
+  }
+}
 
 type StandingLimits = Pick<
   ProcurementEnv,

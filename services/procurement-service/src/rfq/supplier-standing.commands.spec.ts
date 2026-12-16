@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
@@ -18,6 +19,12 @@ const eligible: StandingOfOrganization = {
   suspensions: [],
 };
 const open = { suspensionId: 'SUS_1', suspendedAt: at, reinstatedAt: null };
+const first = {
+  ...open,
+  suspendedAt: '2026-10-22T07:00:00Z',
+  reinstatedAt: '2026-10-22T07:30:00Z',
+};
+const second = { suspensionId: 'SUS_2', suspendedAt: '2026-10-22T07:15:00Z', reinstatedAt: at };
 const env = {
   RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
   PROCUREMENT_RFQ_ISSUER_ROLES: ['ORGANIZATION_ADMIN'],
@@ -170,6 +177,7 @@ function fixture(
   const assertNoWrites = (): void => {
     expect(fetchStanding).toHaveBeenCalledWith(supplier);
     for (const write of [
+      demands.issueRfq,
       rfqs.insertRfq,
       quotations.insert,
       quotations.reseal,
@@ -209,6 +217,40 @@ it('audits issue membership expired at lock while supplier standing remains fres
 });
 
 describe.each<Command>(['issue', 'submit', 'revise'])('%s standing gate', (command) => {
+  it.each<[string, StandingOfOrganization['suspensions']]>([
+    ['overlapping closed suspensions', [second, first]],
+    [
+      'a reused suspension ID',
+      [first, { ...open, suspendedAt: '2026-10-22T07:45:00Z', reinstatedAt: at }],
+    ],
+    ['an open suspension overlapping a closed one', [first, { ...second, reinstatedAt: null }]],
+  ])('audits %s without disclosing standing or writing a receipt', async (_, suspensions) => {
+    const audit = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const f = fixture(command, { suspensions }, { lockWaitMs: 0 });
+      await expect(f.run()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
+      expect(audit.mock.calls).toEqual([
+        [
+          {
+            action: 'SUPPLIER_STANDING_UNCONFIRMED',
+            command,
+            targetId: command === 'issue' ? 'AGG_1' : 'RFQ_1',
+            organizationId: command === 'issue' ? buyer : supplier,
+            actorId: 'USR_1',
+            correlationId: 'corr',
+            refusalCode: 'UPSTREAM_UNAVAILABLE',
+          },
+        ],
+      ]);
+      expect(f.transaction).not.toHaveBeenCalled();
+      expect(f.fence.hold).not.toHaveBeenCalled();
+      expect(f.keys.wrap).not.toHaveBeenCalled();
+      f.assertNoWrites();
+    } finally {
+      audit.mockRestore();
+    }
+  });
+
   it.each<[string, Partial<StandingOfOrganization>, number]>([
     ['future approval', { goodsSupplyApprovedAt: later }, 503],
     ['future reinstatement', { suspensions: [{ ...open, reinstatedAt: later }] }, 503],

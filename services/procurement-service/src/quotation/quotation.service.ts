@@ -18,6 +18,7 @@ import { RfqRepository, type RfqRecord } from '../rfq/rfq.repository';
 import {
   assertFreshStanding,
   inviteeVerdictOf,
+  withStandingAudit,
   type SupplierStandingSource,
 } from '../rfq/supplier-standing.client';
 import {
@@ -216,8 +217,10 @@ export class QuotationService {
     const seen = await this.findInvited(supplier, rfqId);
     if (seen.rfq.status !== 'PUBLISHED') throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
     assertSealable(seen, dto.content);
-    const eligibleAsOf = await this.assertEligible(rfqId, supplier.organizationId);
     const revising = dto.expectedRevision !== undefined;
+    const eligibleAsOf = await withStandingAudit(revising ? 'revise' : 'submit', rfqId, () =>
+      this.assertEligible(rfqId, supplier.organizationId),
+    );
 
     const view = await this.inWindow(rfqId, supplier, fence, async (tx, rfq, at, own) => {
       assertFreshStanding(eligibleAsOf, at, this.env);
