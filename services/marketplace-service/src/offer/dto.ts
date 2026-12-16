@@ -60,10 +60,12 @@ export const updateOfferSchema = z
   })
   .strict()
   .refine(
-    (value) => value.availableQuantity === undefined || value.expectedRevision !== undefined,
+    (value) =>
+      value.expectedRevision !== undefined ||
+      (value.availableQuantity === undefined && value.status !== 'PUBLISHED'),
     {
       path: ['expectedRevision'],
-      message: 'A stock edit requires the revision of the offer you read',
+      message: 'Stock edits and publication require the revision of the offer you read',
     },
   )
   .refine((value) => Object.keys(value).some((key) => key !== 'expectedRevision'), {

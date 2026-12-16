@@ -53,7 +53,7 @@ describe('enrichOpenApiDocument', () => {
     });
   });
 
-  it('documents the revision for seller stock changes and successful writes', () => {
+  it('documents the revision for stock edits, publication and successful writes', () => {
     const document = emptyDocument();
     document.paths = {
       '/v1/offers': { post: { responses: {} } },
@@ -70,7 +70,14 @@ describe('enrichOpenApiDocument', () => {
             not: { required: ['expectedRevision'], maxProperties: 1 },
             anyOf: [
               { required: ['expectedRevision'] },
-              { not: { required: ['availableQuantity'] } },
+              {
+                not: {
+                  anyOf: [
+                    { required: ['availableQuantity'] },
+                    { required: ['status'], properties: { status: { enum: ['PUBLISHED'] } } },
+                  ],
+                },
+              },
             ],
           },
         },

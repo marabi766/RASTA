@@ -1,8 +1,11 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
+import type { MarketplaceEnv } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
 import { MARKETPLACE_EVENTS, validateMarketplacePayload } from '../events/events';
 import { priceOrder } from '../order/pricing';
 import type { PrismaService } from '../prisma/prisma.service';
+import { IdempotencyStore } from '../shared/idempotency';
+import { OfferController } from './catalogue.controller';
 import { CatalogueService, toOfferView } from './catalogue.service';
 import { updateOfferSchema } from './dto';
 
@@ -61,6 +64,7 @@ function harness(existingOffer = offerRow()) {
   }> = [];
   const tx = {
     $executeRaw: jest.fn(async () => 1),
+    idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
     product: {
       create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
         ...data,
@@ -222,8 +226,7 @@ describe('updateOffer — audit', () => {
         h.service.updateOffer('OFR_1', {
           leadTimeDays: 3,
           unitPriceMinor: '250000',
-          status,
-        } as never),
+        }),
       );
 
       expect(h.tx.offer.update).not.toHaveBeenCalled();
@@ -267,6 +270,95 @@ it('compares only published offers for active products across suppliers', async 
       where: { productId: 'PRD_1', status: 'PUBLISHED', product: { status: 'ACTIVE' } },
     }),
   );
+});
+
+describe('publication of a reviewed draft', () => {
+  const draft = offerRow({ status: 'DRAFT', publishedAt: null, unitPriceMinor: 100n });
+  const publish = { status: 'PUBLISHED', expectedRevision: T0.toISOString() } as const;
+  const later = new Date(T0.getTime() + 1);
+
+  it('requires the seller revision at both the HTTP and service boundaries', async () => {
+    const body = { status: 'PUBLISHED' } as const;
+    expect(updateOfferSchema.safeParse(body).success).toBe(false);
+    expect(updateOfferSchema.parse(publish)).toEqual(publish);
+    const h = harness(draft);
+    await expect(asSupplier(() => h.service.updateOffer(draft.id, body))).rejects.toMatchObject({
+      code: 'CONFLICT',
+    });
+    expect(h.tx.offer.update).not.toHaveBeenCalled();
+    expect(h.enqueued).toEqual([]);
+  });
+
+  it.each([
+    ['concurrent repricing', { unitPriceMinor: 900n, updatedAt: later }],
+    ['concurrent stock change', { availableQuantity: 0, updatedAt: later }],
+    ['concurrent delivery change', { leadTimeDays: 60, updatedAt: later }],
+    [
+      'concurrent withdrawal and repricing',
+      { status: 'WITHDRAWN', unitPriceMinor: 900n, updatedAt: later },
+    ],
+    ['withdrawal with matching revision', { status: 'WITHDRAWN' }],
+    ['suspension with matching revision', { status: 'SUSPENDED' }],
+    ['prior publication with matching revision', { status: 'PUBLISHED' }],
+  ] as const)('rejects %s under the lock without recording a success', async (_, change) => {
+    const h = harness(draft);
+    const record = jest.fn();
+    h.tx.$executeRaw.mockImplementationOnce(async () => {
+      h.tx.offer.findUnique.mockResolvedValue(offerRow({ ...draft, ...change }));
+      return 1;
+    });
+    await expect(
+      asSupplier(() => h.service.updateOffer(draft.id, publish, record)),
+    ).rejects.toMatchObject({
+      code: 'CONFLICT',
+      details: [
+        expect.objectContaining({ path: 'expectedRevision', code: 'OFFER_REVISION_STALE' }),
+      ],
+    });
+    expect(h.tx.offer.update).not.toHaveBeenCalled();
+    expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+    expect(h.enqueued).toEqual([]);
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('replays a committed publication after withdrawal only while the owner can still see it', async () => {
+    const h = harness(draft);
+    const idempotencyKey = {
+      create: jest.fn().mockResolvedValueOnce({}).mockRejectedValue({ code: 'P2002' }),
+      findUnique: jest.fn(),
+    };
+    const claimTx = { idempotencyKey, $queryRaw: jest.fn() };
+    const prisma = {
+      client: {
+        idempotencyKey,
+        $transaction: (fn: (tx: typeof claimTx) => Promise<unknown>) => fn(claimTx),
+      },
+    } as unknown as PrismaService;
+    const store = new IdempotencyStore(prisma, {
+      MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
+      MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
+    } as MarketplaceEnv);
+    const controller = new OfferController(h.service, store);
+    const submit = () =>
+      asSupplier(() => controller.update(draft.id, publish, 'publish-draft-once'));
+    const first = await submit();
+    expect(first).toMatchObject({ status: 'PUBLISHED', unitPriceMinor: '100' });
+    idempotencyKey.findUnique.mockResolvedValue({
+      ...idempotencyKey.create.mock.calls[0][0].data,
+      ...h.tx.idempotencyKey.updateMany.mock.calls[0][0].data,
+    });
+    h.tx.offer.findUnique.mockResolvedValue(offerRow({ status: 'WITHDRAWN', updatedAt: later }));
+    await expect(submit()).resolves.toEqual(first);
+    h.tx.offer.findUnique.mockResolvedValue(offerRow({ organizationId: 'ORG_OTHER' }));
+    await expect(submit()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(h.tx.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(h.tx.offer.update).toHaveBeenCalledTimes(1);
+    expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+    expect(h.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(h.enqueued.map((event) => event.eventName)).toEqual([
+      MARKETPLACE_EVENTS.OFFER_PUBLISHED,
+    ]);
+  });
 });
 
 describe('supplier catalogue edits', () => {
@@ -326,6 +418,7 @@ describe('supplier catalogue edits', () => {
             availableQuantity: 0,
             unitPriceMinor: '1',
             leadTimeDays: 60,
+            status: 'PUBLISHED',
             expectedRevision,
           }),
         ),

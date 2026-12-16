@@ -332,9 +332,14 @@ export class CatalogueService {
 
       // Compare under the same row lock as reservations and restorations, before
       // even a no-op. A previously observed quantity can recur after cancellation.
+      // Explicit publication is a draft transition. The revision covers all
+      // reviewed terms, including price and stock omitted from a sparse PATCH.
+      const publishing = dto.status === 'PUBLISHED';
+      const checkRevision =
+        publishing || dto.availableQuantity !== undefined || dto.expectedRevision !== undefined;
       if (
-        (dto.availableQuantity !== undefined || dto.expectedRevision !== undefined) &&
-        dto.expectedRevision !== existing.updatedAt.toISOString()
+        (publishing && existing.status !== 'DRAFT') ||
+        (checkRevision && dto.expectedRevision !== existing.updatedAt.toISOString())
       ) {
         const message = 'The offer changed. Review the current offer before editing.';
         throw new RastaError('CONFLICT', message, {

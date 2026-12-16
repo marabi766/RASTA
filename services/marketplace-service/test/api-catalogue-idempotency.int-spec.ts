@@ -219,6 +219,48 @@ describe('catalogue writes are idempotent (real database)', () => {
       expect(await count.priceVersions(offerId)).toBe(2);
     });
 
+    it('requires a fresh draft and replays its committed publication without undoing withdrawal', async () => {
+      const productId = await newProduct();
+      const created = await postOffer(
+        offerBody(productId, { publish: false, unitPriceMinor: '100' }),
+        apiKey('draft'),
+      ).expect(201);
+      const id = created.body.id as string;
+      const publish = { status: 'PUBLISHED' };
+      await patchOffer(id, publish, apiKey('missing-revision')).expect(400);
+      const changed = await patchOffer(id, { unitPriceMinor: '900' }, apiKey('reprice')).expect(
+        200,
+      );
+      const stale = await patchOffer(
+        id,
+        { ...publish, expectedRevision: created.body.revision },
+        apiKey('old-draft'),
+      ).expect(409);
+      expect(stale.body.details).toEqual([
+        expect.objectContaining({ code: 'OFFER_REVISION_STALE' }),
+      ]);
+      expect(await count.eventsFor(id)).toBe(2);
+
+      const body = { ...publish, expectedRevision: changed.body.revision };
+      const key = apiKey('publish');
+      const first = await patchOffer(id, body, key).expect(200);
+      expect(first.body).toMatchObject({ status: 'PUBLISHED', unitPriceMinor: '900' });
+      const withdrawn = await patchOffer(id, { status: 'WITHDRAWN' }, apiKey('withdraw')).expect(
+        200,
+      );
+      const replay = await patchOffer(id, body, key).expect(200);
+      expect(replay.body).toEqual(first.body);
+      await patchOffer(
+        id,
+        { ...publish, expectedRevision: withdrawn.body.revision },
+        apiKey('republish'),
+      ).expect(409);
+      const current = await patchOffer(id, { status: 'WITHDRAWN' }, apiKey('noop')).expect(200);
+      expect(current.body).toEqual(withdrawn.body);
+      expect(await count.eventsFor(id)).toBe(4);
+      expect(await count.priceVersions(id)).toBe(2);
+    });
+
     it('replays a stock edit without overwriting a later edit or accepting a changed revision', async () => {
       const { id, revision } = await newOffer();
       const key = apiKey('stock-replay');

@@ -69,7 +69,17 @@ const REQUEST_BODIES: Record<string, JsonSchema> = {
     // Zod's cross-field refinements have no automatic JSON Schema equivalent.
     minProperties: 1,
     not: { required: ['expectedRevision'], maxProperties: 1 },
-    anyOf: [{ required: ['expectedRevision'] }, { not: { required: ['availableQuantity'] } }],
+    anyOf: [
+      { required: ['expectedRevision'] },
+      {
+        not: {
+          anyOf: [
+            { required: ['availableQuantity'] },
+            { required: ['status'], properties: { status: { enum: ['PUBLISHED'] } } },
+          ],
+        },
+      },
+    ],
   },
   // RUN-005: the order path parameter is `orderId` there, as the controller names it.
   'POST /v1/orders/{orderId}/returns': toJsonSchema(createReturnSchema),

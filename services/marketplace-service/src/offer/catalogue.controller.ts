@@ -177,10 +177,12 @@ export class OfferController {
   @Patch(':id')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'SUPPLIER', 'ORGANIZATION_ADMIN')
   @ApiOperation({
-    summary: 'Reprice or restock an offer',
+    summary: 'Edit an offer or publish a reviewed draft',
     description:
-      'When setting availableQuantity, send expectedRevision from your latest seller read. ' +
-      'A stale revision returns 409 CONFLICT (OFFER_REVISION_STALE). ' +
+      'When setting availableQuantity or requesting PUBLISHED, send expectedRevision from ' +
+      'your latest seller read. Only a DRAFT can transition to PUBLISHED. Omit status to ' +
+      'edit a published offer. A stale revision or invalid publication transition returns ' +
+      '409 CONFLICT (OFFER_REVISION_STALE). ' +
       'A price change increments the version and writes a history row. Orders already ' +
       'placed keep the price they agreed to — a supplier cannot reprice work already sold. ' +
       'Requires an `Idempotency-Key`; the offer id is part of the request, so the same key ' +
