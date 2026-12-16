@@ -14,6 +14,7 @@ import {
   ORDER_ID,
   REQUESTED,
   RETURN_ID,
+  STRANGER,
   SUPPLIER,
 } from '@/test/return-fixtures';
 
@@ -231,6 +232,17 @@ describe('a decision', () => {
 describe('a withdrawal, re-read before it is sent', () => {
   const CANCEL: ReturnTarget = { command: 'CANCEL', returnId: RETURN_ID };
   const REQUEST_URL = `http://gateway.test:3000/v1/returns/${RETURN_ID}`;
+
+  it.each([
+    { mismatch: 'id', request: { ...REQUESTED, id: 'RET_OTHER' } },
+    { mismatch: 'tenant', request: { ...REQUESTED, supplierOrganizationId: STRANGER } },
+  ])('stops before withdrawal when the $mismatch differs', async ({ request }) => {
+    current = () => json(200, request);
+    expect(await decide(form({}, CANCEL))).toEqual({ kind: 'REFUSED', reason: 'CANCEL_UNCHECKED' });
+    expect(reads).toEqual([REQUEST_URL]);
+    expect(sent).toHaveLength(0);
+    expect(redirect).not.toHaveBeenCalled();
+  });
 
   it('a REQUESTED one is read, then withdrawn, then confirmed', async () => {
     answer = () => json(200, { ...REQUESTED, status: 'CANCELLED' });

@@ -14,7 +14,12 @@ import type { ReturnableLine, ReturnRequestBody } from '@/lib/return-request';
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential, sessionAuthority, type SessionTokens } from './session-organization';
+import {
+  actingOrganizationId,
+  tenantCredential,
+  sessionAuthority,
+  type SessionTokens,
+} from './session-organization';
 import { renderableDate } from './instant';
 import type { Order } from './orders';
 import { rolesGuardAdmits } from './roles-guard';
@@ -164,14 +169,25 @@ export function fetchReturns(
   session: WebSession,
   query: ReturnListQuery,
 ): Promise<ReadResult<ReturnPage>> {
+  const organizationId = actingOrganizationId(session);
+  const { side, orderId } = query;
   const search = new URLSearchParams({
-    role: query.side,
+    role: side,
     limit: String(query.limit ?? RETURNS_PER_PAGE),
   });
   if (query.status) search.set('status', query.status);
-  if (query.orderId) search.set('orderId', query.orderId);
+  if (orderId !== undefined) search.set('orderId', orderId);
   if (query.cursor) search.set('cursor', query.cursor);
-  return read(session, `/v1/returns?${search.toString()}`, returnPageSchema);
+  // Dropping a mismatched row would leave a misleading count of returnable units.
+  const schema = returnPageSchema.refine(({ items }) =>
+    items.every(
+      (request) =>
+        (orderId === undefined || request.orderId === orderId) &&
+        ((side === 'BUYER' && request.buyerOrganizationId === organizationId) ||
+          (side === 'SUPPLIER' && request.supplierOrganizationId === organizationId)),
+    ),
+  );
+  return read(session, `/v1/returns?${search.toString()}`, schema);
 }
 
 /**
@@ -231,7 +247,14 @@ export function fetchReturn(
   session: WebSession,
   returnId: string,
 ): Promise<ReadResult<ReturnRequest>> {
-  return read(session, `/v1/returns/${encodeURIComponent(returnId)}`, returnRequestSchema);
+  const organizationId = actingOrganizationId(session);
+  const schema = returnRequestSchema.refine(
+    (request) =>
+      request.id === returnId &&
+      (request.buyerOrganizationId === organizationId ||
+        request.supplierOrganizationId === organizationId),
+  );
+  return read(session, `/v1/returns/${encodeURIComponent(returnId)}`, schema);
 }
 
 // -- the goods coming back (inventory-service, read only) -------------------

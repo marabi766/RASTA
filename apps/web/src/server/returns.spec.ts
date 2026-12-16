@@ -191,6 +191,17 @@ describe('what each line still allows', () => {
 describe('through the gateway', () => {
   let calls: { url: string; init: RequestInit }[];
   let answer: () => Response;
+  // The token still defaults to the buyer after the session switches organizations.
+  const buyer = {
+    ...SESSION,
+    accessToken: actingAccessToken(BUYER, [], {
+      org_ids: [BUYER, SUPPLIER, STRANGER],
+      org_roles: [BUYER, SUPPLIER, STRANGER].map((id) => `${id}:ORGANIZATION_ADMIN`),
+    }),
+  };
+  const supplier = { ...buyer, organizationId: SUPPLIER };
+  const switched = { ...buyer, organizationId: STRANGER };
+  const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
 
   const json = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), {
@@ -212,16 +223,47 @@ describe('through the gateway', () => {
 
   afterEach(() => jest.restoreAllMocks());
 
-  it('lists one side, by status and order, and keeps no person', async () => {
+  it('lists the pinned supplier’s side by status and keeps no person', async () => {
     answer = () =>
       json(200, {
         items: [{ ...REQUESTED, requestedBy: 'USR-1', authorizedBy: null }],
         nextCursor: null,
       });
-    const result = await fetchReturns(SESSION, { side: 'SUPPLIER', status: 'REQUESTED' });
+    const result = await fetchReturns(supplier, { side: 'SUPPLIER', status: 'REQUESTED' });
     expect(new URL(calls[0]!.url).search).toBe('?role=SUPPLIER&limit=20&status=REQUESTED');
     expect(result.kind === 'OK' && result.data.items[0]).toEqual(REQUESTED);
     expect(JSON.stringify(result)).not.toContain('USR-1');
+  });
+
+  it('only releases the requested detail and reason to the two parties', async () => {
+    answer = () => json(200, REQUESTED);
+    for (const session of [buyer, supplier]) {
+      expect(await fetchReturn(session, RETURN_ID)).toStrictEqual({ kind: 'OK', data: REQUESTED });
+      expect(await fetchReturn(session, 'RET_OTHER')).toStrictEqual(malformed);
+    }
+    expect(await fetchReturn(switched, RETURN_ID)).toStrictEqual(malformed);
+  });
+
+  it.each([
+    { side: 'BUYER', session: buyer },
+    { side: 'SUPPLIER', session: supplier },
+  ] as const)(
+    'rejects a mixed $side page including its cursor after one wrong-side row',
+    async ({ side, session }) => {
+      const reversed = {
+        ...REQUESTED,
+        id: 'RET_OTHER',
+        buyerOrganizationId: SUPPLIER,
+        supplierOrganizationId: BUYER,
+      };
+      answer = () => json(200, { items: [REQUESTED, reversed], nextCursor: 'private-cursor' });
+      expect(await fetchReturns(session, { side })).toStrictEqual(malformed);
+    },
+  );
+
+  it('rejects the previous buyer’s page after a tenant switch', async () => {
+    answer = () => json(200, { items: [REQUESTED], nextCursor: 'private-cursor' });
+    expect(await fetchReturns(switched, { side: 'BUYER' })).toStrictEqual(malformed);
   });
 
   it('a request of a third organization is the same absence as one that does not exist', async () => {
@@ -530,6 +572,22 @@ describe('reading every page', () => {
     ...REQUESTED,
     id: `RET_${String(index).padStart(26, '0')}`,
     lines: [{ orderLineId: LINE_A, productId: 'PRD_A', quantity: 1 }],
+  });
+
+  it.each([
+    { mismatch: 'order', row: { ...oneUnit(2), orderId: 'ORD_OTHER' } },
+    { mismatch: 'buyer', row: { ...oneUnit(2), buyerOrganizationId: STRANGER } },
+  ])('discards all pages on a later $mismatch mismatch before counting units', async ({ row }) => {
+    pages = {
+      first: { items: [oneUnit(1)], nextCursor: 'NEXT' },
+      NEXT: { items: [row], nextCursor: 'private-cursor' },
+    };
+    const result = await fetchReturnsOfOrder(SESSION, ORDER_ID, 'BUYER');
+    expect(result).toStrictEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+    expect(urls.map((url) => url.searchParams.get('cursor'))).toEqual([null, 'NEXT']);
+    expect(urls.map((url) => url.searchParams.get('orderId'))).toEqual([ORDER_ID, ORDER_ID]);
+    const lines = returnableLines(COMPLETED_ORDER, result.kind === 'OK' ? result.data : null);
+    expect(lines.map((line) => line.available)).toEqual([null, null]);
   });
 
   it('200 sold, 101 open one-unit requests over two pages: 99 left, not 100', async () => {
