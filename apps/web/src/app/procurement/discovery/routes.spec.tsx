@@ -116,6 +116,32 @@ afterEach(() => {
 function answer(data: unknown, status = 200): void {
   gateway.mockResolvedValueOnce(Response.json(data, { status }));
 }
+
+function answerNoQuotation(): void {
+  gateway.mockResolvedValueOnce(new Response(null, { status: 204 }));
+}
+
+function expectSupplierDetailReads(offset: number): void {
+  const reads = gateway.mock.calls.slice(offset);
+  expect(reads.map(([url]) => String(url))).toEqual([
+    'http://gateway.test:3000/v1/rfqs/RFQ-1',
+    'http://gateway.test:3000/v1/rfqs/RFQ-1/quotations/mine',
+  ]);
+  for (const [, init] of reads) {
+    expect(init).toMatchObject({
+      method: 'GET',
+      cache: 'no-store',
+      redirect: 'manual',
+      body: undefined,
+    });
+    const headers = new Headers(init.headers);
+    expect(headers.get('x-organization-id')).toBe('ORG-B');
+    expect(headers.has('authorization')).toBe(true);
+    expect(headers.has('idempotency-key')).toBe(false);
+    expect(headers.has('idempotency-replay-deadline')).toBe(false);
+  }
+}
+
 type Query = Record<string, string | string[] | undefined>;
 const detail = (query: Query = {}) =>
   RfqPage({
@@ -136,7 +162,9 @@ it('retains only the tagged invitation target through login and reads as the sig
   expect(gateway).not.toHaveBeenCalled();
   session.mockResolvedValue(supplier);
   answer(rfq);
+  answerNoQuotation();
   const html = await detail(query);
+  expectSupplierDetailReads(0);
   expect(html).toContain('product-marker');
   expect(html).toContain('view=supplier');
   expect(html).not.toContain('sealed-marker');
@@ -179,6 +207,10 @@ it('rechecks the invitation grant after login even when the organization is unch
 });
 
 it('rechecks configured grants, links and detail reads on a pin switch within one token', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+    provinceId: 'آزمایشی',
+    modules: ['parts', 'insurance', 'rfq', 'rewards', 'procurement'],
+  });
   mockDemandRoles = ' OPERATOR, FLEET_MANAGER ';
   process.env.WEB_PROCUREMENT_SUPPLIER_ROLES = ' CONTRACTOR, WORKSHOP ';
   const accessToken = actingAccessToken('ORG-A', ['FLEET_MANAGER'], {
@@ -211,6 +243,7 @@ it('rechecks configured grants, links and detail reads on a pin switch within on
   expect(url).toContain('side=SUPPLIER');
   expect(url).not.toContain('cursor=');
   answer(rfq);
+  answerNoQuotation();
   const switched = await detail(savedLink);
   expect(switched).toContain('view=supplier');
   expect(switched).toContain('product-marker');
@@ -219,16 +252,22 @@ it('rechecks configured grants, links and detail reads on a pin switch within on
   await expect(aggregation()).rejects.toThrow('not found');
   expect(
     gateway.mock.calls.map(([, init]) => new Headers(init.headers).get('X-Organization-Id')),
-  ).toEqual(['ORG-A', 'ORG-A', 'ORG-B', 'ORG-B']);
+  ).toEqual(['ORG-A', 'ORG-A', 'ORG-B', 'ORG-B', 'ORG-B']);
+  expectSupplierDetailReads(3);
 });
 
 it('uses the service-authorized side for a bare invitation and rechecks after switching to the buyer', async () => {
   session.mockResolvedValueOnce(supplier);
   answer(rfq);
+  answerNoQuotation();
   expect(await detail()).toContain('view=supplier');
+  expectSupplierDetailReads(0);
   answer(rfq);
   expect(await detail({ side: 'SUPPLIER', ctx: pageContext(supplier) })).toContain('view=buyer');
-  expect(gateway).toHaveBeenCalledTimes(2);
+  expect(gateway).toHaveBeenCalledTimes(3);
+  const [url, init] = gateway.mock.calls[2];
+  expect(String(url)).toMatch(/\/v1\/rfqs\/RFQ-1$/);
+  expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-A');
 });
 
 it('shows no detail for a supplier the service has not invited', async () => {
@@ -781,6 +820,7 @@ it('shows published criteria and the precise exclusive deadline to the invitee w
       { code: 'SPEC', label: 'انطباق', weightBp: 2475, scoringMethod: 'PASS_FAIL', maxScore: 1 },
     ],
   });
+  answerNoQuotation();
   const html = await detail();
   for (const text of [
     'منتشرشده',
@@ -796,20 +836,7 @@ it('shows published criteria and the precise exclusive deadline to the invitee w
     expect(html).toContain(text);
   }
   expect(html).not.toMatch(/sealed-marker|answer-marker|AGG-1|زمان بسته شدن|زمان لغو/);
-  expect(gateway).toHaveBeenCalledTimes(1);
-  const [url, init] = gateway.mock.calls[0];
-  expect(String(url)).toMatch(/\/v1\/rfqs\/RFQ-1$/);
-  expect(init).toMatchObject({
-    method: 'GET',
-    cache: 'no-store',
-    redirect: 'manual',
-    body: undefined,
-  });
-  const headers = new Headers(init.headers);
-  expect(headers.get('x-organization-id')).toBe('ORG-B');
-  expect(headers.has('authorization')).toBe(true);
-  expect(headers.has('idempotency-key')).toBe(false);
-  expect(headers.has('idempotency-replay-deadline')).toBe(false);
+  expectSupplierDetailReads(0);
 });
 
 it('shows recorded closure and cancellation separately without disclosing buyer prose or invitees', async () => {

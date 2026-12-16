@@ -79,6 +79,18 @@ passed 121 and failed 3 (09:41:47–09:41:53, exit 1). The routes suite alone re
 3 failures with 75 passes (09:42:18–09:42:22, exit 1). Supplier detail also reads
 `/quotations/mine`, missing from the expected request sequence.
 
+The route fixtures now supply a 204 for an absent quotation. On a mixed Persian profile,
+the tests check the supplier's authenticated, uncached detail and receipt GETs with the
+new tenant pin. Switching back to a buyer permits only the detail GET. No runtime web
+code changed. Follow-up checks in `apps/web` on the same UTC date and timeout exited 0.
+
+```bash
+pnpm exec jest --runInBand --runTestsByPath src/app/procurement/discovery/routes.spec.tsx # 09:43:55–09:43:59, 78 passed
+pnpm typecheck # 09:44:05–09:44:11
+pnpm exec eslint src/app/procurement/discovery/routes.spec.tsx # 09:44:11–09:44:21
+pnpm exec prettier --check src/app/procurement/discovery/routes.spec.tsx # 09:44:21–09:44:23
+```
+
 ## Pending integration
 
 Core commit `4065b44` is unavailable here. Compare identifier constraints and module rules
