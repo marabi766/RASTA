@@ -36,6 +36,8 @@ export function provinceApiEnabled(pathname: string): boolean {
   const [version, resource] = path.split('/').filter(Boolean);
   if (version !== 'v1') return true;
   switch (resource) {
+    case 'suppliers':
+      return serviceEnabled('supplier');
     case 'settlements': {
       // Check escaped separators too. The module classifier decodes each segment itself.
       const separated = pathname.replace(/%2f/gi, '/');

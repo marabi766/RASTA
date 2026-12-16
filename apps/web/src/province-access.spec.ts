@@ -239,6 +239,61 @@ it('allows direct discovery views and details through middleware when RFQ is ena
 });
 
 it.each([
+  { modules: ['insurance'], enabled: false },
+  { modules: ['inventory'], enabled: false },
+  { modules: ['rewards'], enabled: false },
+  { modules: ['parts'], enabled: true },
+  { modules: ['procurement'], enabled: true },
+  { modules: ['procurement', 'rfq'], enabled: true },
+] as const)('gates supplier transport for $modules', async ({ modules, enabled }) => {
+  restart(...modules);
+  const { tenantCredential } = await import('./server/session-organization');
+  const { callGateway } = await import('./server/gateway');
+  const { registerSupplier, submitQualification } = await import('./server/supplier-commands');
+  // An enabled service may still refuse the user. Only a local refusal skips transport.
+  const fetchImpl = jest.fn<Promise<Response>, Parameters<typeof fetch>>(async () =>
+    Response.json({ code: 'FORBIDDEN', message: 'Denied' }, { status: 403 }),
+  );
+  const reads = [
+    [baseUrl, '/v1/suppliers?limit=1'],
+    [baseUrl, '/v1/%53UPPLIERS/S1'],
+    [baseUrl + '/portal/', 'v1%2Fsuppliers%2FS1'],
+  ] as const;
+  for (const [url, path] of reads) {
+    await expect(
+      callGateway({ baseUrl: url, path, credential: tenantCredential(session), fetchImpl }),
+    ).rejects.toMatchObject({ status: 403, problem: { code: 'FORBIDDEN' } });
+  }
+  await expect(
+    registerSupplier(session, { displayName: 'آزمایش', capabilities: ['GOODS_SUPPLY'] }, fetchImpl),
+  ).resolves.toMatchObject({ kind: 'FORBIDDEN' });
+  await expect(
+    submitQualification(
+      session,
+      'S1',
+      { capability: 'GOODS_SUPPLY', evidence: [{ documentId: 'DOC_1' }] },
+      fetchImpl,
+    ),
+  ).resolves.toMatchObject({ kind: 'FORBIDDEN' });
+  if (!enabled) {
+    expect(fetchImpl).not.toHaveBeenCalled();
+    return;
+  }
+  expect(
+    fetchImpl.mock.calls.map(([url, init]) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+      return [init?.method, String(url)];
+    }),
+  ).toEqual([
+    ...reads.map(([url, path]) => ['GET', url + path]),
+    ['POST', baseUrl + '/v1/suppliers'],
+    ['POST', baseUrl + '/v1/suppliers/S1/qualifications'],
+  ]);
+});
+
+it.each([
   ['procurement', '/v1/rfqs', '/v1/aggregations/A1/rfq'],
   ['procurement', '/v1/rfqs/R1', '/v1/rfqs/R1/quotations'],
   ['procurement', '/v1/products', '/v1/orders'],
