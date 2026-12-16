@@ -65,7 +65,11 @@ function fixture(t) {
     );
     put(
       join(dir, 'package.json'),
-      JSON.stringify({ name: manifest.name, scripts: { start: marker } }),
+      JSON.stringify({
+        name: manifest.name,
+        version: manifest.version,
+        scripts: { start: marker },
+      }),
     );
     put(join(dir, '.env.migrator'), marker);
     put(join(dir, 'prisma/migrations/fixture.sql'), marker);
@@ -129,7 +133,7 @@ for (const [modules, services] of [
   [['rfq', 'procurement', 'parts'], combined],
 ]) {
   test(modules.join('+') + ' ships only selected applications and splits settings', (t) => {
-    const { pack, output, runtime } = fixture(t);
+    const { pack, stage, output, runtime } = fixture(t);
     const result = pack(modules);
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(
@@ -154,6 +158,9 @@ for (const [modules, services] of [
       if (relative(output, path) !== 'provisioning.json') assert.doesNotMatch(data, /_MIGRATOR/);
     }
     for (const app of readdirSync(runtime)) {
+      const staged = JSON.parse(readFileSync(join(stage, app, 'package.json'), 'utf8'));
+      const bundled = JSON.parse(readFileSync(join(runtime, app, 'package.json'), 'utf8'));
+      assert.equal(bundled.version, staged.version);
       const selection = JSON.parse(readFileSync(join(runtime, app, 'selection.json'), 'utf8'));
       assert.equal(
         selection.databaseSetting,
@@ -280,6 +287,24 @@ test('a matching database setting cannot enable a service outside the profile', 
   assert.equal(result.stdout, '');
   assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
 });
+
+for (const app of ['web', 'api-gateway', 'procurement-service']) {
+  for (const problem of ['missing', 'mismatched']) {
+    test(`${app} with a ${problem} version leaves no output`, (t) => {
+      const { pack, stage, output } = fixture(t);
+      const path = join(stage, app, 'package.json');
+      const staged = JSON.parse(readFileSync(path, 'utf8'));
+      if (problem === 'missing') delete staged.version;
+      else staged.version = '0.0.0-' + marker;
+      put(path, JSON.stringify(staged));
+
+      const result = pack(['parts', 'procurement', 'rfq']);
+      assert.equal(result.status, 1);
+      assert.equal(result.stderr, `Incomplete or unsafe province deployment (${app}).\n`);
+      assert.equal(existsSync(output), false);
+    });
+  }
+}
 
 test('missing module, artifact or production dependency leaves no output', (t) => {
   const { pack, stage, output } = fixture(t);

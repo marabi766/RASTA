@@ -37,7 +37,14 @@ function copyDeployment(stage, target, app) {
   const source = join(stage, app);
   const web = app === 'web';
   const expected = manifest(resolve(import.meta.dirname, '..', web ? 'apps' : 'services', app));
-  if (!lstatSync(source).isDirectory() || manifest(source).name !== expected.name)
+  if (!lstatSync(source).isDirectory()) throw new Error();
+  const staged = manifest(source);
+  if (
+    staged.name !== expected.name ||
+    typeof staged.version !== 'string' ||
+    staged.version.trim() === '' ||
+    staged.version !== expected.version
+  )
     throw new Error();
   mkdirSync(target);
   // Don't inherit deployment scripts, local paths or registry metadata.
