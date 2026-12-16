@@ -254,8 +254,8 @@ const schema = z.object({
    *
    * These **mirror** inventory-service's `INVENTORY_OPERATOR_ROLES` and
    * `INVENTORY_READER_ROLES` (both default `ORGANIZATION_ADMIN`, Q-103) and
-   * must be changed together with them. They decide only whether a link is
-   * drawn; the service still decides who may read. The service refuses
+   * must be changed together with them. They gate warehouse reads and origin
+   * shipment visibility in the portal. The service independently refuses
    * `AUDITOR` and `SYSTEM_ADMIN` whatever the configuration says and refuses to
    * start naming either, so the portal does the same.
    */

@@ -38,6 +38,9 @@ const SESSION: WebSession = {
 };
 
 const ENV = {
+  WEB_INVENTORY_ROLES: 'OPERATOR',
+  WEB_INVENTORY_READER_ROLES: 'ORGANIZATION_ADMIN',
+  INVENTORY_CONSIGNEE_READER_ROLES: 'ORGANIZATION_ADMIN,PROCUREMENT_USER',
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -346,6 +349,45 @@ describe('inventory response binding', () => {
     ...SESSION,
     accessToken: actingAccessToken(SESSION.organizationId, ['ORGANIZATION_ADMIN']),
   };
+
+  it('allows a configured warehouse reader without the operator role', async () => {
+    const { impl } = answering(page([WAREHOUSE]));
+    expect(await withFetch(impl, () => fetchWarehouses(admin))).toMatchObject({
+      kind: 'OK',
+      data: { items: [{ id: WAREHOUSE_ID }] },
+    });
+  });
+
+  it.each([
+    ['consignee only', actingAccessToken('ORG_OWNER', ['PROCUREMENT_USER'])],
+    ['auditor', actingAccessToken('ORG_OWNER', ['AUDITOR', 'OPERATOR'])],
+    [
+      'platform admin',
+      actingAccessToken('ORG_OWNER', ['OPERATOR'], {
+        realm_access: { roles: ['SYSTEM_ADMIN'] },
+      }),
+    ],
+    [
+      'operator elsewhere',
+      actingAccessToken('ORG_OTHER', ['OPERATOR'], {
+        org_ids: ['ORG_OWNER', 'ORG_OTHER'],
+        org_roles: ['ORG_OWNER:SUPPLIER', 'ORG_OTHER:OPERATOR'],
+      }),
+    ],
+  ])('blocks warehouse reads before dispatch for %s', async (_role, accessToken) => {
+    const session = { ...SESSION, accessToken };
+    const { impl, urls } = answering(page([]));
+    const results = await withFetch(impl, () =>
+      Promise.all([
+        fetchWarehouses(session),
+        fetchWarehouse(session, WAREHOUSE_ID),
+        fetchStock(session, WAREHOUSE_ID),
+        fetchMovements(session, WAREHOUSE_ID),
+      ]),
+    );
+    expect(urls).toEqual([]);
+    for (const result of results) expect(result).toStrictEqual({ kind: 'FORBIDDEN' });
+  });
 
   it.each([
     { reason: 'foreign tenant', change: { organizationId: OTHER_WAREHOUSE.organizationId } },

@@ -244,6 +244,7 @@ export const MOVEMENTS_PER_PAGE = 20;
 export const SHIPMENTS_PER_PAGE = 20;
 
 async function read<S extends z.ZodTypeAny>(
+  scope: 'warehouse' | 'shipment',
   session: WebSession,
   path: string,
   schema: S,
@@ -256,13 +257,21 @@ async function read<S extends z.ZodTypeAny>(
   const credential = tenantCredential(session);
   try {
     // Keep tracking and its optional detail check on the same tenant and bearer.
-    const baseUrl = webServerEnv().API_GATEWAY_URL;
+    const settings = webServerEnv();
+    const baseUrl = settings.API_GATEWAY_URL;
     const get = (requestPath: string): Promise<GatewayResponse<unknown>> =>
       callGateway<unknown>({
         baseUrl,
         path: requestPath,
         credential,
       });
+    // A consignee may see an inbound shipment without access to the warehouse.
+    if (
+      scope === 'warehouse' &&
+      !inventoryReadAccess(sessionRoles(credential) ?? [], settings).origin
+    ) {
+      return { kind: 'FORBIDDEN' };
+    }
     const response = await get(path);
 
     if (!(await matchesRequest(response.data, credential.organizationId, get))) {
@@ -290,6 +299,7 @@ export function fetchWarehouses(
   const search = new URLSearchParams({ limit: String(WAREHOUSES_PER_PAGE) });
   if (cursor) search.set('cursor', cursor);
   return read(
+    'warehouse',
     session,
     `/v1/warehouses?${search.toString()}`,
     warehousePageSchema,
@@ -305,6 +315,7 @@ export function fetchWarehouse(
   warehouseId: string,
 ): Promise<ReadResult<WarehouseSummary>> {
   return read(
+    'warehouse',
     session,
     `/v1/warehouses/${encodeURIComponent(warehouseId)}`,
     warehouseSchema,
@@ -323,7 +334,8 @@ export function fetchStock(
 ): Promise<ReadResult<StockPage>> {
   const search = new URLSearchParams({ limit: String(STOCK_PER_PAGE), warehouseId });
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/stock?${search.toString()}`, stockPageSchema, (body, tenant) => {
+  const path = `/v1/stock?${search.toString()}`;
+  return read('warehouse', session, path, stockPageSchema, (body, tenant) => {
     const page = stockPageIdentity.safeParse(body);
     return (
       page.success &&
@@ -343,6 +355,7 @@ export function fetchMovements(
   const search = new URLSearchParams({ limit: String(MOVEMENTS_PER_PAGE), warehouseId });
   if (cursor) search.set('cursor', cursor);
   return read(
+    'warehouse',
     session,
     `/v1/stock/movements?${search.toString()}`,
     movementPageSchema,
@@ -372,7 +385,8 @@ export function fetchShipments(
   const search = new URLSearchParams({ limit: String(SHIPMENTS_PER_PAGE) });
   if (side) search.set('side', side);
   if (cursor) search.set('cursor', cursor);
-  return read(session, `/v1/shipments?${search.toString()}`, shipmentPageSchema, (body, tenant) => {
+  const path = `/v1/shipments?${search.toString()}`;
+  return read('shipment', session, path, shipmentPageSchema, (body, tenant) => {
     const page = shipmentPageIdentity.safeParse(body);
     return (
       (visibility.origin || visibility.consignee) &&
@@ -388,6 +402,7 @@ export function fetchShipment(
 ): Promise<ReadResult<ShipmentSummary>> {
   const visibility = shipmentVisibility(sessionRoles(session));
   return read(
+    'shipment',
     session,
     `/v1/shipments/${encodeURIComponent(shipmentId)}`,
     shipmentSchema,
@@ -408,7 +423,8 @@ export function fetchShipmentTracking(
   // Both paths require the same validated detail. Snapshot it before I/O
   // and never replace a malformed page result with a different response.
   const supplied = shipment === undefined ? undefined : shipmentSchema.safeParse(shipment);
-  return read(session, `${path}/tracking`, trackingSchema, async (body, tenant, get) => {
+  const tracking = `${path}/tracking`;
+  return read('shipment', session, tracking, trackingSchema, async (body, tenant, get) => {
     const item = trackingIdentity.safeParse(body);
     if (!item.success || item.data.shipmentId !== shipmentId) return false;
     const { organizationId, consigneeOrganizationId, originWarehouseId } = item.data;
