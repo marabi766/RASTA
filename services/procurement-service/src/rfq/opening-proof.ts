@@ -1,5 +1,7 @@
+import { z } from 'zod';
 import { RastaError } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
+import type { Rfq } from '../generated/prisma';
 import type { ProcurementEventPayload } from '../events/events';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RfqKeyProvider } from './key-provider';
@@ -43,24 +45,96 @@ function binding(payload: Decision, proposal: OpeningProposal, fact: DecisionFac
   });
 }
 
+const sequenceSchema = z.string().regex(/^[1-9]\d{0,18}$/);
+const reviewProof = z.strictObject({ sequence: sequenceSchema, reviewDigest: z.string() });
+
+// A separate domain binds the committed confirmation to the entire closed snapshot.
+// Reviewers need neither participant's identity nor a retained HTTP response.
+function reviewBinding(
+  rfqId: string,
+  snapshot: string,
+  requestHash: string,
+  fact: DecisionFact,
+): string {
+  return canonicalize({
+    purpose: 'rfq-review:v1',
+    rfqId,
+    snapshot,
+    requestHash,
+    eventId: fact.eventId,
+    at: fact.at.toISOString(),
+    sequence: fact.sequence.toString(),
+  });
+}
+
+export async function confirmsReview(
+  db: ExtendedPrismaClient,
+  keys: RfqKeyProvider,
+  { id, organizationId, closedAt, updatedAt }: Rfq,
+  snapshot: string,
+): Promise<boolean> {
+  const endpoint = `internal:rfq-opening:v1:${id}`;
+  const rows = await db.idempotencyKey.findMany({
+    where: { organizationId, endpoint, key: 'OPENED' },
+    take: 2,
+  });
+  const [proof] = rows;
+  const body = reviewProof.safeParse(proof?.responseBody);
+  if (
+    !proof ||
+    rows.length !== 1 ||
+    !body.success ||
+    proof.organizationId !== organizationId ||
+    proof.endpoint !== endpoint ||
+    proof.key !== 'OPENED' ||
+    proof.state !== COMPLETED ||
+    proof.responseStatus !== ACKNOWLEDGED ||
+    proof.expiresAt.getTime() !== PERMANENT.getTime() ||
+    !closedAt ||
+    proof.createdAt < closedAt ||
+    proof.createdAt > updatedAt
+  )
+    return false;
+  return keys.matchesRequestDigest(
+    body.data.reviewDigest,
+    { organizationId, userId: id },
+    reviewBinding(id, snapshot, proof.requestHash, {
+      at: proof.createdAt,
+      eventId: proof.claimToken,
+      sequence: BigInt(body.data.sequence),
+    }),
+  );
+}
+
 export async function writeOpeningProof(
   tx: ExtendedPrismaClient,
   keys: RfqKeyProvider,
   payload: Decision,
   proposal: OpeningProposal,
   fact: DecisionFact,
+  snapshot?: string,
 ): Promise<void> {
   const { organizationId, actorId: userId } = payload;
   let requestHash: string;
+  const sequence = fact.sequence.toString();
+  let responseBody: string | z.infer<typeof reviewProof> = sequence;
   try {
     requestHash = keys.requestDigest({ organizationId, userId }, binding(payload, proposal, fact));
+    if (payload.outcome === 'OPENED') {
+      if (!snapshot) throw RastaError.internal('Missing opening snapshot');
+      responseBody = {
+        sequence,
+        reviewDigest: keys.requestDigest(
+          { organizationId, userId: payload.rfqId },
+          reviewBinding(payload.rfqId, snapshot, requestHash, fact),
+        ),
+      };
+    }
   } catch (error) {
     if (error instanceof SealingError && error.code === 'KEY_UNAVAILABLE')
       throw RastaError.upstreamUnavailable('rfq-key-provider');
     throw error;
   }
-  // The event ID is the unique token for this completion. Keep only its
-  // sequence in the body, never another copy of the actor or proposal.
   await tx.idempotencyKey.create({
     data: {
       ...scope(payload, proposal),
@@ -68,7 +142,7 @@ export async function writeOpeningProof(
       requestHash,
       state: COMPLETED,
       responseStatus: ACKNOWLEDGED,
-      responseBody: fact.sequence.toString(),
+      responseBody,
       createdAt: fact.at,
       expiresAt: PERMANENT,
     },
@@ -84,6 +158,11 @@ export async function readOpeningProof(
   const where = scope(payload, proposal);
   const rows = await db.idempotencyKey.findMany({ where, take: 2 });
   const [proof] = rows;
+  const sequence =
+    sequenceSchema.safeParse(proof?.responseBody).data ??
+    (payload.outcome === 'OPENED'
+      ? reviewProof.safeParse(proof?.responseBody).data?.sequence
+      : undefined);
   if (
     !proof ||
     rows.length !== 1 ||
@@ -93,14 +172,13 @@ export async function readOpeningProof(
     proof.state !== COMPLETED ||
     proof.responseStatus !== ACKNOWLEDGED ||
     proof.expiresAt.getTime() !== PERMANENT.getTime() ||
-    typeof proof.responseBody !== 'string' ||
-    !/^[1-9]\d{0,18}$/.test(proof.responseBody)
+    !sequence
   )
     return undefined;
   const fact = {
     eventId: proof.claimToken,
     at: proof.createdAt,
-    sequence: BigInt(proof.responseBody),
+    sequence: BigInt(sequence),
   };
   const { organizationId, actorId: userId } = payload;
   return keys.matchesRequestDigest(

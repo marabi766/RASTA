@@ -3401,6 +3401,238 @@
         }
       }
     },
+    "/v1/rfqs/{id}/quotations": {
+      "get": {
+        "operationId": "RfqOpeningController_review_v1",
+        "parameters": [
+          {
+            "name": "id",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string"
+                        },
+                        "count": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "opened": {
+                          "const": false
+                        },
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "receivedAt": {
+                                "type": "string"
+                              }
+                            },
+                            "required": ["receivedAt"],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": ["rfqId", "count", "opened", "items"],
+                      "additionalProperties": false
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "rfqId": {
+                          "type": "string"
+                        },
+                        "count": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "opened": {
+                          "const": true
+                        },
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "receivedAt": {
+                                "type": "string"
+                              },
+                              "quotationId": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "supplierOrganizationId": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "status": {
+                                "const": "SUBMITTED"
+                              },
+                              "content": {
+                                "type": "object",
+                                "properties": {
+                                  "unitPriceMinor": {
+                                    "type": "string",
+                                    "pattern": "^[1-9][0-9]{0,18}$",
+                                    "description": "The price of one unit in rials (minor units) as a decimal string, never a float; > 0. Times the RFQ’s totalQuantity it must not exceed 2^63 − 1 (422 QUOTATION_AMOUNT_OUT_OF_RANGE, before anything is sealed or written). Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                  },
+                                  "answers": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "properties": {
+                                        "criterionCode": {
+                                          "type": "string",
+                                          "minLength": 1,
+                                          "maxLength": 50
+                                        },
+                                        "answer": {
+                                          "type": "string",
+                                          "pattern": "^[^\\p{Bidi_Control}]*$",
+                                          "description": "Trimmed, line endings as LF, Unicode NFC, 1 to 2000 characters, without bidirectional control characters. Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                        }
+                                      },
+                                      "required": ["criterionCode", "answer"],
+                                      "additionalProperties": false
+                                    },
+                                    "minItems": 1,
+                                    "maxItems": 50,
+                                    "description": "One answer per criterion of the RFQ, by code (Q-120): a code the RFQ does not have is 422 UNKNOWN_CRITERION, a criterion left unanswered 422 CRITERION_UNANSWERED. Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                  },
+                                  "note": {
+                                    "type": "string",
+                                    "pattern": "^[^\\p{Bidi_Control}]*$",
+                                    "description": "Trimmed, line endings as LF, Unicode NFC, 1 to 2000 characters, without bidirectional control characters. Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                  }
+                                },
+                                "required": ["unitPriceMinor", "answers"],
+                                "additionalProperties": false
+                              }
+                            },
+                            "required": [
+                              "receivedAt",
+                              "quotationId",
+                              "supplierOrganizationId",
+                              "status",
+                              "content"
+                            ],
+                            "additionalProperties": false
+                          }
+                        }
+                      },
+                      "required": ["rfqId", "count", "opened", "items"],
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid RFQ identifier.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No credentials, or a token that is expired, unverifiable or issued for another audience.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found — also returned for a demand, aggregation or RFQ of any other organization, and for an RFQ that does not invite the caller’s organization (on an RFQ’s close and cancel, an invited supplier too), so its existence is never disclosed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "RFQ changed during review. Reload before retrying.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Opening evidence or quotation integrity check failed. No quotations returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected server error.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A required verification service or key is unavailable. No quotations returned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Review standing quotations as a current, non-conflicted buyer. Only receipt times and count are visible until two-person opening.",
+        "tags": ["rfqs"],
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/rfqs/{id}/open-quotations": {
       "post": {
         "description": "Send expectedVersion for a proposal (202). A second authorized person submits the same version and the complete proposal under a new key. Both require current buyer roles and no supplier conflict. No quotation content is returned.",

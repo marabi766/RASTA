@@ -33,6 +33,7 @@ import { QuotationService } from '../quotation/quotation.service';
 import {
   putQuotationSchema,
   quotationReceiptViewSchema,
+  quotationListSchema,
   withdrawQuotationSchema,
 } from '../quotation/dto';
 import { RfqQualificationController } from '../rfq/qualification.controller';
@@ -88,6 +89,14 @@ const cursorPageOf = (item: z.ZodTypeAny) =>
     .strict();
 
 /** Success responses, each with the status the handler actually answers. */
+const REVIEW_ENDPOINT = 'GET /v1/rfqs/{id}/quotations';
+const REVIEW_ERRORS: Record<string, string> = {
+  400: 'Invalid RFQ identifier.',
+  409: 'RFQ changed during review. Reload before retrying.',
+  422: 'Opening evidence or quotation integrity check failed. No quotations returned.',
+  503: 'A required verification service or key is unavailable. No quotations returned.',
+};
+
 export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodTypeAny }> = {
   'POST /v1/demand-requests': { status: '201', schema: demandViewSchema },
   'GET /v1/demand-requests': { status: '200', schema: cursorPageOf(demandViewSchema) },
@@ -105,6 +114,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   [QUALIFY_ENDPOINT]: { status: '201', schema: qualificationResultSchema },
   [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
   'POST /v1/rfqs/{id}/cancel': { status: '200', schema: rfqViewSchema },
+  [REVIEW_ENDPOINT]: { status: '200', schema: quotationListSchema },
   'GET /v1/rfqs/{id}/quotations/mine': { status: '200', schema: quotationReceiptViewSchema },
   'PUT /v1/rfqs/{id}/quotations/mine': { status: '200', schema: quotationReceiptViewSchema },
   'POST /v1/rfqs/{id}/quotations/mine/withdraw': {
@@ -137,6 +147,7 @@ const IDEMPOTENT_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 const RFQ_BUYER_CHECKS: ReadonlySet<string> = new Set([
+  REVIEW_ENDPOINT,
   'GET /v1/rfqs',
   'GET /v1/rfqs/{id}',
   'POST /v1/rfqs/{id}/close',
@@ -381,6 +392,13 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
       for (const [status, description] of Object.entries(ERROR_DESCRIPTIONS)) {
         // A route with no `{id}` names no existing row, so it cannot answer 404.
         if (status === '404' && !path.includes('{id}')) continue;
+        if (key === REVIEW_ENDPOINT && REVIEW_ERRORS[status]) {
+          operation.responses[status] = {
+            description: REVIEW_ERRORS[status],
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
+          };
+          continue;
+        }
         // Only a route with a query, a body or an Idempotency-Key can answer 400 (the id is an
         // opaque string).
         if (status === '400' && !query && !body && !idempotent) continue;

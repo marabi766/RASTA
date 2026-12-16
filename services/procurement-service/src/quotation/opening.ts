@@ -1,3 +1,4 @@
+import { reviewedQuotationSchema, type ReviewedQuotation } from './dto';
 import { createHash, createPrivateKey } from 'node:crypto';
 import { quotationWithdrawnPayloadSchema } from '@rasta/contracts';
 import { RastaError } from '@rasta/nest-common';
@@ -204,6 +205,7 @@ export function verifyEnvelopes(
   rfq: Rfq,
   rows: Quotation[],
   audit: RfqChain,
+  review?: ReviewedQuotation[],
 ): void {
   try {
     const receipts = QUOTATION_SEALING.trustedReceiptsOf({
@@ -224,7 +226,7 @@ export function verifyEnvelopes(
       const privateKey = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
       for (const row of rows) {
         if (row.status === 'WITHDRAWN') continue;
-        QUOTATION_SEALING.open({
+        const content = QUOTATION_SEALING.open({
           privateKey,
           binding: {
             scopeId: rfq.id,
@@ -236,6 +238,15 @@ export function verifyEnvelopes(
           sealed: quotationEnvelope(row),
           receipts,
         });
+        review?.push(
+          reviewedQuotationSchema.parse({
+            quotationId: row.id,
+            supplierOrganizationId: row.supplierOrganizationId,
+            status: row.status,
+            receivedAt: row.receivedAt.toISOString(),
+            content,
+          }),
+        );
       }
     } finally {
       der.fill(0);

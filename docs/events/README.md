@@ -591,12 +591,12 @@ Envelope باید سازمان Payload (تأمین‌کننده) باشد و ت�
 > میدان‌ها دقیقاً همان Schema مصرف‌کنندهٔ PR 7 است و آزمونی در `rfq-evidence.spec.ts` Fixture مصرف‌کننده را با Schema تولیدکننده می‌سنجد.
 > `QUOTATION_RECEIPT_GENESIS_LABEL` همان `rasta.quotation.receipt.genesis.v1` است. هیچ‌کدام قیمت، پاسخ، یادداشت یا رمزنوشته ندارد.
 >
-> | رویداد                | Payload                                                                                                                                                                                         |
-> | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-> | `QUOTATION_SUBMITTED` | `rfqId`, `quotationId`, `organizationId` (خریدار)، `supplierOrganizationId`, `revision` (۱)، `receivedAt`, `contentCommitment`, `ciphertextSha256`, `previousReceipt`, `receipt`, `submittedBy` |
-> | `QUOTATION_REVISED`   | همان، با `revision` ≥ ۲                                                                                                                                                                         |
-> | `QUOTATION_WITHDRAWN` | `rfqId`, `quotationId`, `organizationId`, `supplierOrganizationId`, `revision`, `withdrawnBy`, `withdrawnAt` — زنجیره را نمی‌افزاید و رسید ندارد                                                |
-> | `QUOTATION_ACCESSED` | `rfqId`، `organizationId` (خریدار)، `action=READ_OWN_RECEIPT`، `outcome=READ/EMPTY/DENIED/INCONSISTENT`، `accessedAt` — ثبت دسترسی در Outbox همان تراکنش، بدون رسید یا محتوا. جدول مستقل `quotation_access_log` در این نسخه موجود نیست. |
+> | رویداد                | Payload                                                                                                                                                                                                                                                       |
+> | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+> | `QUOTATION_SUBMITTED` | `rfqId`, `quotationId`, `organizationId` (خریدار)، `supplierOrganizationId`, `revision` (۱)، `receivedAt`, `contentCommitment`, `ciphertextSha256`, `previousReceipt`, `receipt`, `submittedBy`                                                               |
+> | `QUOTATION_REVISED`   | همان، با `revision` ≥ ۲                                                                                                                                                                                                                                       |
+> | `QUOTATION_WITHDRAWN` | `rfqId`, `quotationId`, `organizationId`, `supplierOrganizationId`, `revision`, `withdrawnBy`, `withdrawnAt` — زنجیره را نمی‌افزاید و رسید ندارد                                                                                                              |
+> | `QUOTATION_ACCESSED`  | `rfqId`، `organizationId` (خریدار)، `action=READ_OWN_RECEIPT/READ_BUYER_QUOTATIONS`، `outcome=READ/EMPTY/DENIED/INCONSISTENT`، `accessedAt` — ثبت دسترسی در Outbox همان تراکنش، بدون رسید یا محتوا. جدول مستقل `quotation_access_log` در این نسخه موجود نیست. |
 
 ## Supplier — `rasta.supplier.v1`
 

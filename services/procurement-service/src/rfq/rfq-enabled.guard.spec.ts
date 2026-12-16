@@ -313,6 +313,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
   const tx = { idempotencyKey: { create: jest.fn() } };
   const transaction = async (work: (tx: object) => Promise<unknown>) => work(tx);
   const keys = new EnvKekProvider(`test:${randomBytes(32).toString('base64')}`, 'test');
+  const review = jest.fn();
   const open = jest.fn();
   const qualify = jest.fn();
   const module = await Test.createTestingModule({
@@ -324,7 +325,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
       RfqQualificationController,
     ],
     providers: [
-      { provide: RfqOpeningService, useValue: { open } },
+      { provide: RfqOpeningService, useValue: { open, review } },
       { provide: RfqQualificationService, useValue: { qualify } },
       {
         provide: OpeningMemberships,
@@ -384,10 +385,12 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     receiptSnapshot,
     enqueue,
     open,
+    review,
     qualify,
     calls: [
       memberships,
       open,
+      review,
       qualify,
       execute,
       findAggregation,
@@ -1798,3 +1801,17 @@ it.each([
     }
   },
 );
+
+it('authenticates buyer quotation review and prohibits caching', async () => {
+  const { app, review } = await start(profile('procurement', 'rfq'));
+  try {
+    const path = detail + '/quotations';
+    const body = { rfqId, opened: false, count: 0, items: [] };
+    review.mockResolvedValueOnce(body);
+    await request(app.getHttpServer()).get(path).expect(401);
+    await api(app, buyer).get(path).expect('Cache-Control', 'private, no-store').expect(200, body);
+    expect(review).toHaveBeenCalledTimes(1);
+  } finally {
+    await app.close();
+  }
+});

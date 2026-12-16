@@ -1,3 +1,9 @@
+import { MAX_INVITEES_LIMIT } from '../config/env';
+import { QuotationRepository } from '../quotation/quotation.repository';
+import { recordQuotationAccess } from '../quotation/quotation-access-log';
+import type { QuotationList, ReviewedQuotation } from '../quotation/dto';
+import { confirmsReview } from './opening-proof';
+import type { RfqChain } from './rfq-evidence.client';
 import { ERROR_CODES, type ErrorCode } from '@rasta/contracts';
 import { createHash, randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
@@ -20,6 +26,7 @@ import { IdempotencyStore, type IdempotentRequest, type ClaimFence } from '../sh
 import { ENV, RFQ_KEY_PROVIDER } from '../tokens';
 import type { RfqKeyProvider } from './key-provider';
 import {
+  CLOSED_VERSION,
   assertOpeningEvidence,
   closedAtProposal,
   invalidOpeningResult,
@@ -37,7 +44,7 @@ import {
 } from './opening.dto';
 import { RfqEvidenceClient, type RfqEvidenceSource } from './rfq-evidence.client';
 import { RfqRepository } from './rfq.repository';
-import { rfqTransition, type RfqStateName } from './rfq.state-machine';
+import { CLOSED_RFQ_STATES, rfqTransition, type RfqStateName } from './rfq.state-machine';
 
 function conflict(): never {
   throw new RastaError(ERROR_CODES.FORBIDDEN, 'Opening is not permitted', {
@@ -45,6 +52,7 @@ function conflict(): never {
   });
 }
 const EXCLUDED = ['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR', 'SUPPLIER'];
+type ReviewGrant = { asOf: string; organizations: Set<string>; audit: RfqChain | null };
 type Actor = ReturnType<typeof currentActor>;
 type ProposalFields = Omit<OpeningProposal, 'digest'>;
 
@@ -89,7 +97,151 @@ export class RfqOpeningService {
     private readonly publisher: EventPublisher,
     private readonly store: IdempotencyStore,
     @Inject(ENV) private readonly env: ProcurementEnv,
+    private readonly quotations: QuotationRepository,
   ) {}
+
+  private atClose(rfq: Rfq): Rfq {
+    if (
+      !rfq.closedAt ||
+      rfq.cancelledAt ||
+      rfq.version !== CLOSED_VERSION + CLOSED_RFQ_STATES.indexOf(rfq.status as RfqStateName)
+    )
+      integrityFailure();
+    return { ...rfq, status: 'CLOSED', version: CLOSED_VERSION, updatedAt: rfq.closedAt };
+  }
+
+  async review(id: string): Promise<QuotationList> {
+    this.access.assertProcurementEnabled();
+    const context = getContext();
+    const { organizationId } = context;
+    if (!organizationId) throw RastaError.notFound('Rfq', id);
+    const rfq = await this.repository.findRfq(id);
+    if (!rfq || rfq.id !== id || rfq.organizationId !== organizationId) {
+      await this.prisma.transaction(async (tx) => {
+        const relation = await this.quotations.receiptSnapshot(tx, organizationId, id, false);
+        if (relation?.invited)
+          await this.logReview(tx, relation.organizationId, id, RastaError.notFound('Rfq', id));
+      });
+      throw RastaError.notFound('Rfq', id);
+    }
+
+    // Keep remote calls outside the RFQ lock. Recheck all bidders under it, including withdrawals.
+    const grant = await this.prepareReview(rfq).catch((error: unknown) => {
+      if (error instanceof RastaError) return error;
+      throw error;
+    });
+    const result = await this.prisma.transaction(
+      async (tx) => {
+        let review: QuotationList | RastaError;
+        try {
+          if (grant instanceof RastaError) throw grant;
+          const locked = await this.repository.lockRfq(tx, organizationId, id);
+          if (!locked || locked.id !== id || locked.organizationId !== organizationId)
+            throw RastaError.notFound('Rfq', id);
+          if (locked.version !== rfq.version || locked.status !== rfq.status)
+            throw RastaError.optimisticLockFailed('Rfq', id);
+          review = await this.projectReview(tx, locked, grant);
+          assertFreshMemberships(grant.asOf, await this.clock.now(tx), this.env);
+        } catch (error) {
+          if (!(error instanceof RastaError)) throw error;
+          review = error;
+        }
+        await this.logReview(tx, organizationId, id, review);
+        return review;
+      },
+      { timeoutMs: this.env.PROCUREMENT_RFQ_OPEN_TIMEOUT_MS },
+    );
+    if (result instanceof RastaError) throw result;
+    return result;
+  }
+
+  private async logReview(
+    tx: ExtendedPrismaClient,
+    organizationId: string,
+    rfqId: string,
+    result: QuotationList | RastaError,
+  ): Promise<void> {
+    await recordQuotationAccess(tx, this.publisher, this.keys, {
+      action: 'READ_BUYER_QUOTATIONS',
+      organizationId,
+      rfqId,
+      at: await this.clock.now(tx),
+      outcome:
+        result instanceof RastaError
+          ? result.status === 422
+            ? 'INCONSISTENT'
+            : 'DENIED'
+          : result.count
+            ? 'READ'
+            : 'EMPTY',
+      missingRole: result instanceof RastaError && result.code === ERROR_CODES.INSUFFICIENT_ROLE,
+    });
+  }
+
+  private async prepareReview(rfq: Rfq): Promise<ReviewGrant> {
+    const context = getContext();
+    if (
+      context.authType === 'SERVICE' ||
+      context.roles.some((role) => ['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'].includes(role))
+    )
+      throw RastaError.notFound('Rfq', rfq.id);
+    const actor = currentActor({ requirePlatformUserId: true });
+    const caller = this.access.assertRfqCaller();
+    this.access.assertRfqBuyerRole(caller, 'read');
+    this.requireRole(caller.roles);
+    const grant = await this.liveGrant(
+      actor.userId,
+      rfq,
+      await this.repository.bidderIds(rfq),
+      context.organizationIds,
+    );
+    const opened = ['EVALUATING', 'EVALUATED', 'AWARDED'].includes(rfq.status);
+    return { ...grant, audit: opened ? await this.receipts(this.atClose(rfq)) : null };
+  }
+
+  private async projectReview(
+    tx: ExtendedPrismaClient,
+    rfq: Rfq,
+    grant: ReviewGrant,
+  ): Promise<QuotationList> {
+    const { id: rfqId, organizationId } = rfq;
+    const { audit, organizations } = grant;
+    if (!audit) {
+      const rows = await tx.quotation.findMany({
+        where: { organizationId, rfqId },
+        orderBy: { receivedAt: 'asc' },
+        take: MAX_INVITEES_LIMIT + 1,
+        select: {
+          organizationId: true,
+          rfqId: true,
+          supplierOrganizationId: true,
+          receivedAt: true,
+          status: true,
+        },
+      });
+      if (
+        rows.length > MAX_INVITEES_LIMIT ||
+        rows.some((row) => row.organizationId !== organizationId || row.rfqId !== rfqId)
+      )
+        integrityFailure();
+      if (rows.some((row) => organizations.has(row.supplierOrganizationId))) conflict();
+      const items = rows
+        .filter((row) => row.status === 'SUBMITTED')
+        .map((row) => ({ receivedAt: row.receivedAt.toISOString() }));
+      return { rfqId, opened: false, count: items.length, items };
+    }
+    await lockOpeningRows(tx, rfq);
+    const rows = await openingRows(tx, rfq);
+    if (rows.some((row) => organizations.has(row.supplierOrganizationId))) conflict();
+    const closed = this.atClose(rfq);
+    await assertLocalReceipts(closed, tx.quotationReceipt, audit);
+    const snapshot = await openingSnapshot(tx, closed, rows, audit, this.keys);
+    if (!(await confirmsReview(tx, this.keys, rfq, snapshot))) integrityFailure();
+    assertFreshMemberships(grant.asOf, await this.clock.now(tx), this.env);
+    const items: ReviewedQuotation[] = [];
+    verifyEnvelopes(this.keys, rfq, rows, audit, items);
+    return { rfqId, opened: true, count: items.length, items };
+  }
 
   async open(id: string, dto: OpenQuotations, request: IdempotentRequest): Promise<OpeningResult> {
     this.access.assertProcurementEnabled();
@@ -201,12 +353,16 @@ export class RfqOpeningService {
       throw RastaError.forbidden('RFQ opening role required');
   }
 
-  private async live(
+  private async live(...args: Parameters<RfqOpeningService['liveGrant']>): Promise<string> {
+    return (await this.liveGrant(...args)).asOf;
+  }
+
+  private async liveGrant(
     userId: string,
     rfq: Rfq,
     suppliers: Set<string>,
     tokenOrganizations: readonly string[],
-  ): Promise<string> {
+  ): Promise<{ asOf: string; organizations: Set<string> }> {
     if (tokenOrganizations.some((id) => suppliers.has(id))) conflict();
     const { memberships, asOf } = await this.memberships.read(userId).catch(() => {
       throw RastaError.upstreamUnavailable('identity-service');
@@ -222,7 +378,10 @@ export class RfqOpeningService {
     const roles = memberships.find((m) => m.organizationId === organizationId)?.roles ?? [];
     this.requireRole(roles);
     this.access.assertRfqBuyerRole({ organizationId, roles }, 'read');
-    return asOf;
+    return {
+      asOf,
+      organizations: new Set([...tokenOrganizations, ...memberships.map((m) => m.organizationId)]),
+    };
   }
 
   private async authorize(
@@ -311,7 +470,7 @@ export class RfqOpeningService {
             outcome: 'OPENED',
           },
         });
-        await recordOpeningDecision(tx, this.keys, moved, proposal, confirmation);
+        await recordOpeningDecision(tx, this.keys, moved, proposal, confirmation, snapshot);
         return fence.complete(
           tx,
           { rfqId: id, status: 'EVALUATING', version: moved.version },

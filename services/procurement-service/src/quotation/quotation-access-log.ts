@@ -12,9 +12,10 @@ import type { RfqKeyProvider } from '../rfq/key-provider';
 const PERMANENT = new Date('9999-12-31T23:59:59.999Z');
 const COMPLETED = 'COMPLETED';
 const ACKNOWLEDGED = 200;
-const ACTION = 'READ_OWN_RECEIPT';
+type Action = 'READ_OWN_RECEIPT' | 'READ_BUYER_QUOTATIONS';
 
 type AccessAttempt = {
+  action?: Action;
   organizationId: string;
   rfqId: string;
   at: Date;
@@ -43,7 +44,8 @@ export async function recordQuotationAccess(
   if (!caller.organizationId || !accessorId || caller.authType === 'ANONYMOUS')
     throw RastaError.forbidden('An authenticated quotation accessor is required');
 
-  const payload = { rfqId, organizationId, action: ACTION, outcome, accessedAt: at.toISOString() };
+  const action: Action = attempt.action ?? 'READ_OWN_RECEIPT';
+  const payload = { rfqId, organizationId, action, outcome, accessedAt: at.toISOString() };
   const responseBody = {
     ...payload,
     accessorType: caller.authType,

@@ -14,7 +14,7 @@ import type { OpeningProposal } from './opening.dto';
 import { openingFact, openingFactScope, openingFactSelect } from './opening-evidence';
 import { canTransitionRfq, CLOSED_RFQ_STATES } from './rfq.state-machine';
 
-const CLOSED_VERSION = 2;
+export const CLOSED_VERSION = 2;
 
 export function invalidOpeningResult(): never {
   throw RastaError.internal('Invalid stored opening result');
@@ -118,12 +118,13 @@ export async function recordOpeningDecision(
   current: Rfq,
   proposal: OpeningProposal,
   confirmation?: Confirmation,
+  snapshot?: string,
 ): Promise<void> {
   const payload = decisionPayload(current, proposal, confirmation);
   const fact = await relayDecision(tx, payload, proposal);
   if (!fact || (confirmation && fact.at.getTime() !== current.updatedAt.getTime()))
     invalidOpeningResult();
-  await writeOpeningProof(tx, keys, payload, proposal, fact);
+  await writeOpeningProof(tx, keys, payload, proposal, fact, snapshot);
 }
 
 async function decision(

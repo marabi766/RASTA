@@ -1,4 +1,16 @@
-import { Body, Controller, Headers, HttpCode, Param, Post, Res, UseGuards } from '@nestjs/common';
+import type { QuotationList } from '../quotation/dto';
+import {
+  Body,
+  Controller,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  Param,
+  Post,
+  Res,
+  UseGuards,
+} from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
 import { idempotentRequest, type IdempotencyHeaders } from '../shared/idempotency';
@@ -16,6 +28,18 @@ import { RfqEnabledGuard } from './rfq-enabled.guard';
 @Controller({ path: 'rfqs', version: '1' })
 export class RfqOpeningController {
   constructor(private readonly opening: RfqOpeningService) {}
+
+  @RequirePlatformUserId()
+  @Get(':id/quotations')
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary:
+      'Review standing quotations as a current, non-conflicted buyer. Only receipt times and count are visible until two-person opening.',
+  })
+  review(@Param('id', zodPipe(openingId)) id: string): Promise<QuotationList> {
+    return this.opening.review(id);
+  }
+
   @RequirePlatformUserId()
   @Post(':id/open-quotations')
   @HttpCode(200)

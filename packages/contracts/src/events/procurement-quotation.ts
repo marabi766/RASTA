@@ -114,7 +114,7 @@ export const PROCUREMENT_QUOTATION_EVENT_SCHEMAS = {
   QUOTATION_ACCESSED: z.strictObject({
     rfqId,
     organizationId: id,
-    action: z.literal('READ_OWN_RECEIPT'),
+    action: z.enum(['READ_OWN_RECEIPT', 'READ_BUYER_QUOTATIONS']),
     outcome: z.enum(['READ', 'EMPTY', 'DENIED', 'INCONSISTENT']),
     accessedAt: instant,
   }),

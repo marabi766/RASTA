@@ -111,7 +111,10 @@ function fixture(forge = false) {
   const sealed = QUOTATION_SEALING.seal({
     publicKeyPem: pair.publicKeyPem,
     binding: { scopeId: id, entryId: quotationId, revision: 1, keyId, submitterId: supplier },
-    content: { unitPriceMinor: price },
+    content: {
+      unitPriceMinor: price,
+      answers: issued.map(({ code }) => ({ criterionCode: code, answer: 'پاسخ' })),
+    },
   });
   const row = {
     ...sealed,
@@ -250,6 +253,7 @@ function fixture(forge = false) {
     return { result };
   };
   const accessKey = jest.fn(execute);
+  const receiptSnapshot = jest.fn().mockResolvedValue(null);
   const service = new RfqOpeningService(
     ...([
       new ProcurementAccess(env),
@@ -262,6 +266,7 @@ function fixture(forge = false) {
       publisher,
       { execute: accessKey },
       env,
+      { receiptSnapshot },
     ] as unknown as ConstructorParameters<typeof RfqOpeningService>),
   );
   const call = (
@@ -327,7 +332,28 @@ function fixture(forge = false) {
     sign.mockClear();
     return events[0]!;
   };
+  const review = (overrides: Partial<RequestContext> = {}) =>
+    runWithContext(
+      {
+        requestId: 'review',
+        correlationId: 'corr',
+        startedAt: 0,
+        authType: 'USER',
+        userId: first,
+        issuer: 'issuer',
+        subject: 'sub-' + first,
+        platformUserId: true,
+        roles,
+        organizationId,
+        organizationIds: [organizationId],
+        ...overrides,
+      } as RequestContext,
+      () => service.review(id),
+    );
   return {
+    review,
+    receiptSnapshot,
+    repository,
     call,
     accessKey,
     propose,
@@ -1498,4 +1524,134 @@ describe('RFQ opening', () => {
     expect(f.unwrap).not.toHaveBeenCalled();
     expect(f.moveRfq).not.toHaveBeenCalled();
   });
+});
+
+describe('buyer quotation review', () => {
+  async function opened() {
+    const f = fixture();
+    await f.call(second, await f.propose());
+    f.unwrap.mockClear();
+    return f;
+  }
+  it.each(['PUBLISHED', 'CLOSED', 'CANCELLED'])(
+    'projects receipt times only in %s',
+    async (status) => {
+      const f = fixture();
+      f.rfq.status = status;
+      expect(await f.review()).toStrictEqual({
+        rfqId: id,
+        opened: false,
+        count: 1,
+        items: [{ receivedAt: receivedAt.toISOString() }],
+      });
+      expect(f.tx.quotation.findMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: { organizationId, rfqId: id },
+          select: {
+            organizationId: true,
+            rfqId: true,
+            supplierOrganizationId: true,
+            receivedAt: true,
+            status: true,
+          },
+        }),
+      );
+      expect(f.unwrap).not.toHaveBeenCalled();
+      expect(f.fetchChain).not.toHaveBeenCalled();
+      expectNotDisclosed([f.proofs, f.events], [price, supplier, quotationId, 'پاسخ']);
+    },
+  );
+  it('discloses verified contents only after confirmation and keeps audit records minimal', async () => {
+    const f = await opened();
+    expect(await f.review()).toStrictEqual({
+      rfqId: id,
+      opened: true,
+      count: 1,
+      items: [
+        {
+          quotationId,
+          supplierOrganizationId: supplier,
+          status: 'SUBMITTED',
+          receivedAt: receivedAt.toISOString(),
+          content: {
+            unitPriceMinor: price,
+            answers: issued.map(({ code }) => ({ criterionCode: code, answer: 'پاسخ' })),
+          },
+        },
+      ],
+    });
+    expect(f.events.at(-1)?.payload.payload).toMatchObject({
+      action: 'READ_BUYER_QUOTATIONS',
+      outcome: 'READ',
+    });
+    expectNotDisclosed([f.proofs, f.events], [price, supplier, quotationId, 'پاسخ']);
+  });
+  it('omits withdrawals but keeps them in the conflict check', async () => {
+    const f = fixture();
+    await f.withdraw();
+    await f.call(second, await f.propose());
+    expect(await f.review()).toStrictEqual({ rfqId: id, opened: true, count: 0, items: [] });
+    await expect(f.review({ organizationIds: [organizationId, supplier] })).rejects.toMatchObject({
+      status: 403,
+    });
+  });
+  it('hides other tenants and only records denials of related callers', async () => {
+    const f = fixture();
+    f.repository.findRfq.mockResolvedValue(null);
+    await expect(f.review()).rejects.toMatchObject({ status: 404 });
+    expect(f.events).toHaveLength(0);
+    f.receiptSnapshot.mockResolvedValue({ invited: true, organizationId });
+    await expect(
+      f.review({ organizationId: supplier, organizationIds: [supplier] }),
+    ).rejects.toMatchObject({ status: 404 });
+    expect(f.events.at(-1)?.payload.payload).toMatchObject({ outcome: 'DENIED', organizationId });
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.unwrap).not.toHaveBeenCalled();
+  });
+  it('denies revoked membership, missing role, excluded role and live or token conflict', async () => {
+    const f = await opened();
+    f.read
+      .mockResolvedValueOnce(snapshot(undefined, []))
+      .mockResolvedValueOnce(snapshot(undefined, [{ organizationId, roles: [] }]))
+      .mockResolvedValueOnce(
+        snapshot(undefined, [
+          { organizationId, roles },
+          { organizationId: supplier, roles: [] },
+        ]),
+      );
+    for (const overrides of [
+      {},
+      {},
+      {},
+      { roles: [] },
+      { roles: [...roles, 'AUDITOR'] },
+      { organizationIds: [organizationId, supplier] },
+    ]) {
+      await expect(f.review(overrides)).rejects.toBeDefined();
+      expect(f.events.at(-1)?.payload.payload).toMatchObject({ outcome: 'DENIED' });
+    }
+    expect(f.unwrap).not.toHaveBeenCalled();
+  });
+  it('checks membership freshness again under lock', async () => {
+    const f = await opened();
+    f.now.mockResolvedValueOnce(openingTime).mockResolvedValue(new Date(atOffset(maxAge + 1)));
+    await expect(f.review()).rejects.toMatchObject({ status: 503 });
+    expect(f.unwrap).not.toHaveBeenCalled();
+  });
+  it.each(['ciphertext', 'confirmation', 'receipt'])('blocks altered %s', async (target) => {
+    const f = await opened();
+    if (target === 'ciphertext') f.row.ciphertext[0] = f.row.ciphertext[0]! ^ 1;
+    if (target === 'confirmation') f.proofs[1]!.responseBody = '2';
+    if (target === 'receipt') f.local[0]!.receipt = 'corrupt';
+    await expect(f.review()).rejects.toMatchObject({ status: 422 });
+    expect(f.events.at(-1)?.payload.payload).toMatchObject({ outcome: 'INCONSISTENT' });
+  });
+  it.each(['idempotencyKey', 'outboxMessage'] as const)(
+    'does not release results on failed %s write',
+    async (store) => {
+      const f = await opened();
+      f.tx[store].create.mockRejectedValueOnce(new Error('audit failed'));
+      await expect(f.review()).rejects.toThrow('audit failed');
+    },
+  );
 });
