@@ -30,6 +30,14 @@ import { ENV, LOGGER } from './tokens';
 const now = new Date('2026-12-01T00:00:00Z');
 const upkeepIntervalMs = 30_000;
 const mixed = ['inventory', 'procurement', 'rfq'] as const;
+const deployments = [
+  { modules: ['parts'], demands: false, rfqs: false },
+  { modules: ['inventory'], demands: false, rfqs: false },
+  { modules: ['procurement'], demands: true, rfqs: false },
+  { modules: mixed, demands: true, rfqs: true },
+  { modules: ['parts', 'procurement'], demands: true, rfqs: false },
+  { modules: ['parts', 'procurement', 'rfq'], demands: true, rfqs: true },
+] as const;
 
 async function boot(...modules: ProvinceModule[]) {
   const startup = loadProcurementRuntimeEnv({
@@ -55,7 +63,17 @@ async function boot(...modules: ProvinceModule[]) {
     quotationClosingAt: new Date(now.getTime() - 1),
   };
   const enqueue = jest.fn();
+  const readTenants: string[] = [];
+  const emptyPage = async (): Promise<never[]> => {
+    readTenants.push(getOrganizationId());
+    return [];
+  };
+  const listDemands = jest.fn(emptyPage);
+  const listAggregations = jest.fn(emptyPage);
   const repository = {
+    listRfqs: jest.fn(emptyPage),
+    criteriaOf: jest.fn(async () => new Map()),
+    invitationsOf: jest.fn(async () => new Map()),
     claimDue: jest
       .fn()
       .mockResolvedValueOnce([
@@ -136,7 +154,7 @@ async function boot(...modules: ProvinceModule[]) {
     .overrideProvider(IdempotencyStore)
     .useValue({ purgeExpired })
     .overrideProvider(DemandRepository)
-    .useValue({ extendWindow })
+    .useValue({ extendWindow, listDemands, listAggregations })
     .overrideProvider(WindowSweepRepository)
     .useValue({ ...windows, backlog })
     .overrideProvider(RfqRepository)
@@ -175,6 +193,9 @@ async function boot(...modules: ProvinceModule[]) {
     enqueue,
     windows,
     extendWindow,
+    listDemands,
+    listAggregations,
+    readTenants,
     writeTenants,
     windowStart,
     backlog,
@@ -220,14 +241,7 @@ it('rejects an incomplete RFQ profile during startup', async () => {
   await expect(boot('parts', 'rfq')).rejects.toThrow('rfq requires procurement');
 });
 
-it.each([
-  { modules: ['parts'], demands: false, rfqs: false },
-  { modules: ['inventory'], demands: false, rfqs: false },
-  { modules: ['procurement'], demands: true, rfqs: false },
-  { modules: mixed, demands: true, rfqs: true },
-  { modules: ['parts', 'procurement'], demands: true, rfqs: false },
-  { modules: ['parts', 'procurement', 'rfq'], demands: true, rfqs: true },
-] as const)('starts only selected workers with $modules', async ({ modules, demands, rfqs }) => {
+it.each(deployments)('starts workers for $modules', async ({ modules, demands, rfqs }) => {
   jest.useFakeTimers({ now });
   const active = await boot(...modules);
   const { app, env, repository, enqueue, windows, backlog, relay, rfqStart, pendingCount } = active;
@@ -372,17 +386,13 @@ it('recovers overdue windows and RFQs on restart and samples each backlog indepe
   expect(disabled.pendingCount).toHaveBeenCalledTimes(2);
 });
 
-it.each([
-  { modules: ['parts'], demandStatus: 403, rfqStatus: 403 },
-  { modules: ['inventory'], demandStatus: 403, rfqStatus: 403 },
-  { modules: ['procurement'], demandStatus: 400, rfqStatus: 403 },
-  { modules: mixed, demandStatus: 400, rfqStatus: 400 },
-  { modules: ['parts', 'procurement'], demandStatus: 400, rfqStatus: 403 },
-  { modules: ['parts', 'procurement', 'rfq'], demandStatus: 400, rfqStatus: 400 },
-] as const)(
-  'authenticates before selection and validates enabled routes with $modules',
-  async ({ modules, demandStatus, rfqStatus }) => {
-    const { app } = await boot(...modules);
+it.each(deployments)(
+  'uses the same selection for routes, tenant queries and workers with $modules',
+  async ({ modules, demands, rfqs }) => {
+    const active = await boot(...modules);
+    const { app, listDemands, listAggregations, repository, readTenants } = active;
+    const demandStatus = demands ? 400 : 403;
+    const rfqStatus = rfqs ? 400 : 403;
     running = app;
     // The guard must keep the selection used at boot, even if the environment changes.
     process.env.RASTA_PROVINCE_PROFILE = '{}';
@@ -404,5 +414,27 @@ it.each([
       const response = await api.post(path).set('Authorization', bearer).expect(status);
       if (status === 403) expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
     }
+    expect(active.windowStart).toHaveBeenCalledTimes(Number(demands));
+    expect(active.rfqStart).toHaveBeenCalledTimes(Number(rfqs));
+    expect(readTenants).toEqual([]);
+    for (const [path, enabled, read] of [
+      ['/v1/demand-requests', demands, listDemands],
+      ['/v1/aggregations', demands, listAggregations],
+      ['/v1/rfqs?side=BUYER', rfqs, repository.listRfqs],
+    ] as const) {
+      const response = await api
+        .get(path)
+        .query({ limit: 3 })
+        .set('Authorization', bearer)
+        .expect(enabled ? 200 : 403);
+      expect(read).toHaveBeenCalledTimes(Number(enabled));
+      expect(readTenants.splice(0)).toEqual(enabled ? ['ORG-A'] : []);
+      if (enabled) {
+        expect(read).toHaveBeenCalledWith({ limit: 3 });
+        expect(response.body).toEqual({ items: [], nextCursor: null });
+      }
+    }
+    expect(repository.criteriaOf).toHaveBeenCalledTimes(Number(rfqs));
+    expect(repository.invitationsOf).toHaveBeenCalledTimes(Number(rfqs));
   },
 );
