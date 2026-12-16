@@ -731,6 +731,16 @@ describe('whether economic-service proves held funds (#824 r1, F3)', () => {
     await expect(client.provesHeldFunds()).resolves.toBe(false);
   });
 
+  it('requires a fresh, explicit simulation signal on every order command', async () => {
+    const client = new EconomicClient(ENV, recordingTokens().service as never);
+    for (const simulated of [true, false, 'true', undefined, true]) {
+      globalThis.fetch = async () => Response.json({ heldProven: true, simulated });
+      const answer = client.assertSimulated('ORG-BUYER');
+      if (simulated === true) await expect(answer).resolves.toBeUndefined();
+      else await expect(answer).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    }
+  });
+
   // FU-233: the D-150 rule the saga's order row depends on, asked the same way.
   // Undefined: no answer was had. Never yes either.
   it.each<[string, { status: number; body: unknown }, boolean | undefined]>([

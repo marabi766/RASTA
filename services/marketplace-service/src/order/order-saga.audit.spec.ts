@@ -82,6 +82,7 @@ function harness(
     ),
   } as unknown as EventPublisher;
 
+  const assertSimulated = jest.fn(async (_organizationId: string): Promise<void> => undefined);
   const service = new OrderService(
     prisma,
     repository,
@@ -92,6 +93,7 @@ function harness(
       withinVersion: () => Promise.reject(new Error('not asked by the saga')),
     },
     { assertEligible: () => Promise.reject(new Error('unexpected standing read')) },
+    { assertSimulated },
   );
   const asSaga = <T>(fn: () => Promise<T>) =>
     runWithContext(
@@ -103,7 +105,7 @@ function harness(
       fn,
     );
 
-  return { tx, enqueued, service, asSaga, repository };
+  return { tx, enqueued, service, asSaga, repository, assertSimulated };
 }
 
 const parties = {
@@ -481,9 +483,72 @@ describe('a retried saga step answers what its first attempt answered (D-053)', 
   });
 });
 
+describe('financial order commands after a provider change', () => {
+  it.each(['CONFIRM_RECEIPT', 'CANCEL', 'RESOLVE_DISPUTE'] as const)(
+    'blocks %s before mutation',
+    async (command) => {
+      const status = {
+        CONFIRM_RECEIPT: 'AWAITING_RECEIPT_CONFIRMATION',
+        CANCEL: 'FUNDS_HELD',
+        RESOLVE_DISPUTE: 'DISPUTED',
+      } as const;
+      const h = harness(order({ status: status[command] }));
+      const refusal = new Error('simulation unavailable');
+      h.assertSimulated.mockRejectedValue(refusal);
+      const attempt = runWithContext(
+        {
+          requestId: 'req',
+          correlationId: 'COR_1',
+          organizationId: BUYER,
+          organizationIds: [BUYER],
+          authType: 'USER',
+          roles: ['SYSTEM_ADMIN'],
+          userId: 'USR-1',
+          startedAt: 0,
+        },
+        async () => {
+          if (command === 'CONFIRM_RECEIPT') return h.service.confirmReceipt('ORD_1', {});
+          if (command === 'CANCEL')
+            return h.service.cancel('ORD_1', { reason: 'No longer needed' });
+          return h.service.resolveDispute('ORD_1', {
+            disputeId: 'DSP_01JAAAAAAAAAAAAAAAAAAAAAAA',
+            outcome: 'REFUND',
+            resolution: 'Parts returned',
+            responsibility: 'SUPPLIER',
+          });
+        },
+      );
+      await expect(attempt).rejects.toBe(refusal);
+      expect(h.assertSimulated).toHaveBeenCalledWith(BUYER);
+      expect(h.tx.order.update).not.toHaveBeenCalled();
+      expect(h.repository.recordHistory).not.toHaveBeenCalled();
+      expect(h.enqueued).toHaveLength(0);
+    },
+  );
+});
+
 describe('an economic-service step runs once per scheduled activity (D-053)', () => {
   const buyerOrder = { id: 'ORD_1', organizationId: BUYER };
   const settled = { settlementId: 'STL_1', commissionAmountMinor: '0', netAmountMinor: '500000' };
+
+  it.each([
+    'createObligation',
+    'authoriseSettlement',
+    'settle',
+    'compensate',
+    'resolveObligationDispute',
+  ] as const)('does not send or record %s without simulation', async (activity) => {
+    const h = harness(order());
+    const refusal = new Error('simulation unavailable');
+    h.assertSimulated.mockRejectedValue(refusal);
+    const call = jest.fn(async () => settled);
+    await expect(h.service.onceForSaga(buyerOrder, sagaStep(), activity, call)).rejects.toBe(
+      refusal,
+    );
+    expect(h.assertSimulated).toHaveBeenCalledWith(BUYER);
+    expect(call).not.toHaveBeenCalled();
+    expect(h.repository.recordSagaStep).not.toHaveBeenCalled();
+  });
 
   it('calls once and records the answer under the step', async () => {
     const h = harness(order());
@@ -504,6 +569,7 @@ describe('an economic-service step runs once per scheduled activity (D-053)', ()
 
   it('answers a retry from the record, without calling economic-service', async () => {
     const h = harness(order(), { result: settled });
+    h.assertSimulated.mockRejectedValue(new Error('simulation unavailable'));
     const call = jest.fn(async () => ({ ...settled, settlementId: 'STL_SECOND' }));
 
     await expect(h.service.onceForSaga(buyerOrder, sagaStep(), 'settle', call)).resolves.toEqual(

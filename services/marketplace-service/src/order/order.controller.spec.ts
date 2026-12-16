@@ -430,6 +430,7 @@ describe('POST /orders — supplier standing at placement', () => {
     };
     const events = { enqueue: jest.fn() };
     const saga = { start: jest.fn() };
+    const assertSimulated = jest.fn(async (_organizationId: string): Promise<void> => undefined);
     const orders = new OrderService(
       prisma,
       repository as never,
@@ -437,6 +438,7 @@ describe('POST /orders — supplier standing at placement', () => {
       env,
       { withinVersion: () => Promise.reject(new Error('unexpected hierarchy question')) },
       standing,
+      { assertSimulated },
     );
     const controller = new OrderController(
       orders,
@@ -453,11 +455,30 @@ describe('POST /orders — supplier standing at placement', () => {
       expect(saga.start).not.toHaveBeenCalled();
       expect(table.rows.size).toBe(0);
     }
-    return { place, request, repository, events, saga, expectNoEffects };
+    return { place, request, repository, events, saga, expectNoEffects, assertSimulated };
   }
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  it('refuses direct placement without effects, allows retry and preserves committed replay', async () => {
+    const h = placement();
+    const refusal = new Error('simulation unavailable');
+    h.assertSimulated.mockRejectedValueOnce(refusal);
+    await expect(h.place()).rejects.toBe(refusal);
+    expect(h.assertSimulated).toHaveBeenCalledWith(BUYER_ORG);
+    h.expectNoEffects();
+    expect(h.request).not.toHaveBeenCalled();
+
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    const committed = await h.place();
+    h.assertSimulated.mockRejectedValue(refusal);
+    await expect(h.place()).resolves.toEqual(committed);
+    expect(h.assertSimulated).toHaveBeenCalledTimes(2);
+    expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
+    // Re-drive the same REJECT_DUPLICATE workflow in case its first start was lost.
+    expect(h.saga.start.mock.calls).toEqual([[committed.id], [committed.id]]);
   });
 
   it('refuses a suspension after rendering even when the offer version still matches', async () => {

@@ -24,6 +24,7 @@ import {
   OrganizationHierarchy,
   type HierarchyQuestion,
 } from '../organization/organization-hierarchy';
+import { EconomicClient } from '../economic/economic.client';
 import { OrderSupplierStanding } from './order-supplier-standing';
 import { ENV } from '../tokens';
 import { ECONOMIC_SERVICE, SERVICE_NAME, type MarketplaceEnv } from '../config/env';
@@ -140,6 +141,7 @@ export class OrderService {
     @Inject(OrganizationHierarchy) private readonly hierarchy: HierarchyQuestion,
     @Inject(OrderSupplierStanding)
     private readonly standing: Pick<OrderSupplierStanding, 'assertEligible'>,
+    @Inject(EconomicClient) private readonly economic: Pick<EconomicClient, 'assertSimulated'>,
   ) {}
 
   // =========================================================================
@@ -171,6 +173,7 @@ export class OrderService {
   ): Promise<OrderView> {
     const context = getContext();
     const buyerOrganizationId = getOrganizationId();
+    await this.economic.assertSimulated(buyerOrganizationId);
     const actor = context.userId ?? context.callerService ?? SERVICE_NAME;
 
     let order: OrderView;
@@ -483,7 +486,10 @@ export class OrderService {
       // platform operator; a buyer travelling it would be resolving their own
       // dispute in their own favour.
       from: COMMAND_FROM.CONFIRM_RECEIPT,
-      authorise: COMMAND_AUTHORISATION.confirmReceipt,
+      authorise: async (order) => {
+        COMMAND_AUTHORISATION.confirmReceipt(order);
+        await this.economic.assertSimulated(order.organizationId);
+      },
       apply: async (tx, order) => {
         await tx.order.update({
           where: { id: order.id },
@@ -632,6 +638,7 @@ export class OrderService {
         // locked after this, so organization-service's answer is the last
         // thing read before the decision is written.
         authorise: async (order) => {
+          await this.economic.assertSimulated(order.organizationId);
           authority = await COMMAND_AUTHORISATION.resolveDispute(order, this.hierarchy);
           // After the authority check, so nobody unauthorised learns anything:
           // an order that holds no dispute holds not the one this decision
@@ -715,7 +722,10 @@ export class OrderService {
       // would go unpaid. Leaving a dispute is the operator's decision, whichever
       // exit it takes.
       from: COMMAND_FROM.CANCEL,
-      authorise: COMMAND_AUTHORISATION.cancel,
+      authorise: async (order) => {
+        COMMAND_AUTHORISATION.cancel(order);
+        await this.economic.assertSimulated(order.organizationId);
+      },
       apply: async (tx, order) => {
         await tx.order.update({
           where: { id: order.id },
@@ -1230,6 +1240,10 @@ export class OrderService {
     // Written below by this same activity from a value of type T, under a key
     // no other activity can hold (findSagaStep refuses a mismatch).
     if (recorded) return (recorded.result ?? undefined) as T;
+
+    // A dispute freezes funds. All other economic activities require a fresh
+    // check, including retries after a worker restart or a provider change.
+    if (activity !== 'disputeObligation') await this.economic.assertSimulated(order.organizationId);
 
     const result = await call();
     try {
