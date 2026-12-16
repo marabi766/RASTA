@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { OrderStatus } from '../generated/prisma';
-import { invalidReplay } from '../shared/idempotency';
+import { hashCallerRequest, invalidReplay, type RecordResponse } from '../shared/idempotency';
 import type { OrderView } from './dto';
 import { ORDER_ACTIONS } from './order-actions';
 
@@ -14,9 +14,25 @@ const envelope = z.looseObject({
 export interface ReceiptStage {
   status: OrderStatus;
   origin?: OrderStatus;
-  beforeReminders?: boolean;
+  reminderBinding?: string;
   disputeId?: string;
   cancellationReason?: string;
+}
+
+export function reminderBinding({
+  id,
+  status,
+  reminderCount,
+  lastReminderAt,
+}: Pick<OrderView, 'id' | 'status' | 'reminderCount' | 'lastReminderAt'>): string {
+  return hashCallerRequest({ id, status, reminderCount, lastReminderAt });
+}
+
+/** Snapshot the locked order in the same transaction that completes the claim. */
+export function bindReminders(
+  record: RecordResponse<OrderView> | undefined,
+): RecordResponse<OrderView> | undefined {
+  return record && ((tx, view) => record(tx, view, reminderBinding(view)));
 }
 
 function matches(expected: object, stored: Record<string, unknown>): boolean {
@@ -45,10 +61,18 @@ export function projectOrder(stored: unknown, current: OrderView, stage: Receipt
   )
     throw invalidReplay();
 
-  // A subsequent reminder may have advanced the counter since a dispute.
+  // Later reminders can advance both fields. Bounds alone cannot prove an earlier timestamp.
   const { reminderCount, lastReminderAt } = data;
+  if (stage.reminderBinding !== undefined) {
+    const binding = reminderBinding({
+      id: current.id,
+      status: stage.status,
+      reminderCount,
+      lastReminderAt,
+    });
+    if (binding !== stage.reminderBinding) throw invalidReplay();
+  } else if (!fulfilled && reminderCount !== 0) throw invalidReplay();
   if (
-    ((!fulfilled || stage.beforeReminders) && reminderCount !== 0) ||
     reminderCount > current.reminderCount ||
     (reminderCount === 0) !== (lastReminderAt === null) ||
     (lastReminderAt !== null &&

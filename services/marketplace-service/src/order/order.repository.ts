@@ -142,6 +142,24 @@ export class OrderRepository {
     );
   }
 
+  /** Only needed for supplier receipts written before reminder snapshots were bound. */
+  countRemindersBefore(
+    orderId: string,
+    organizationId: string,
+    command: 'confirm' | 'fulfill',
+  ): Promise<number> {
+    return runUnscoped('the authorized supplier checks the named buyer order history', () =>
+      this.prisma.client.orderStatusHistory.count({
+        where: {
+          organizationId,
+          orderId,
+          kind: 'REMINDER',
+          fromStatus: command === 'confirm' ? 'FUNDS_HELD' : { in: ['FUNDS_HELD', 'CONFIRMED'] },
+        },
+      }),
+    );
+  }
+
   /** Resolve the durable buyer/key binding independently of the cached receipt. */
   findPlacement(
     idempotencyKey: string,

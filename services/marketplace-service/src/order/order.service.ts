@@ -38,7 +38,7 @@ import {
 } from '../observability/metrics';
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
 import { z } from 'zod';
-import { projectOrder, type ReceiptStage } from './order-replay';
+import { bindReminders, projectOrder, reminderBinding, type ReceiptStage } from './order-replay';
 import { cancelOrderSchema, raiseDisputeSchema, resolveDisputeSchema } from './dto';
 import { invalidReplay, type RecordResponse } from '../shared/idempotency';
 import {
@@ -419,9 +419,27 @@ export class OrderService {
   ): Promise<ReceiptStage> {
     switch (command) {
       case 'confirm':
-        return { status: 'CONFIRMED' };
-      case 'fulfill':
-        return { status: 'AWAITING_RECEIPT_CONFIRMATION', beforeReminders: true };
+      case 'fulfill': {
+        const status = command === 'confirm' ? 'CONFIRMED' : 'AWAITING_RECEIPT_CONFIRMATION';
+        if (resultId !== undefined) return { status, reminderBinding: resultId };
+
+        // Legacy claims have no snapshot. History records the phase but its DB time
+        // is not the application's lastReminderAt. Never guess an overwritten time.
+        const before =
+          row.reminderCount === 0
+            ? 0
+            : await this.repository.countRemindersBefore(row.id, row.organizationId, command);
+        if (before !== 0 && before !== row.reminderCount) throw invalidReplay();
+        return {
+          status,
+          reminderBinding: reminderBinding({
+            id: row.id,
+            status,
+            reminderCount: before,
+            lastReminderAt: before === 0 ? null : (row.lastReminderAt?.toISOString() ?? null),
+          }),
+        };
+      }
       case 'confirmReceipt':
         return { status: 'RECEIPT_CONFIRMED' };
       case 'cancel': {
@@ -516,7 +534,7 @@ export class OrderService {
   /** The supplier accepts the order. */
   async confirm(orderId: string, record?: RecordResponse<OrderView>): Promise<OrderView> {
     return this.transition(orderId, 'CONFIRMED', {
-      record,
+      record: bindReminders(record),
       from: COMMAND_FROM.CONFIRM,
       authorise: COMMAND_AUTHORISATION.confirm,
       apply: async (tx, order) => {
@@ -563,7 +581,7 @@ export class OrderService {
     );
 
     return this.transition(orderId, 'AWAITING_RECEIPT_CONFIRMATION', {
-      record,
+      record: bindReminders(record),
       from: COMMAND_FROM.FULFILL,
       authorise: COMMAND_AUTHORISATION.fulfill,
       apply: async (tx, order) => {

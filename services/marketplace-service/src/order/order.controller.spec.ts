@@ -8,6 +8,7 @@ import {
   type RequestContext,
 } from '@rasta/nest-common';
 import { OrderController } from './order.controller';
+import { OrderRepository } from './order.repository';
 import {
   IdempotencyStore,
   hashRequestBody,
@@ -418,6 +419,7 @@ describe('POST /orders — supplier standing at placement', () => {
       RASTA_PROVINCE_PROFILE: profile('parts', 'procurement', 'rfq'),
       MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
       MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
+      MARKETPLACE_RECEIPT_WINDOW_DAYS: 7,
       SUPPLIER_SERVICE_URL: supplier?.url ?? 'http://supplier.invalid/',
       MARKETPLACE_SUPPLIER_REQUEST_TIMEOUT_MS: supplier ? 2000 : 100,
     } as MarketplaceEnv;
@@ -464,6 +466,7 @@ describe('POST /orders — supplier standing at placement', () => {
     const tx = {
       ...table.tx,
       order: { create: jest.fn(), update: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
+      fulfillment: { create: jest.fn() },
       orderDispute: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
     };
     const disputes = { findFirst: jest.fn() };
@@ -493,6 +496,7 @@ describe('POST /orders — supplier standing at placement', () => {
       consumeAvailability: jest.fn(),
       findForParty: jest.fn().mockResolvedValue(row),
       findForReplay: jest.fn().mockResolvedValue(row),
+      countRemindersBefore: jest.fn(),
       findPlacement: jest.fn().mockResolvedValue(row),
       findOrderParties: jest.fn().mockResolvedValue(row),
     };
@@ -808,6 +812,106 @@ describe('POST /orders — supplier standing at placement', () => {
     });
     expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER]]);
   });
+
+  it.each(['confirm', 'fulfill'] as const)(
+    'replays %s with exactly its committed reminders and no duplicate effects',
+    async (command) => {
+      const h = placement();
+      const fulfillment = command === 'fulfill';
+      Object.assign(h.row, {
+        status: fulfillment ? 'CONFIRMED' : 'FUNDS_HELD',
+        confirmedAt: fulfillment ? new Date(instant) : null,
+        economicTransactionId: 'TX_1',
+        reminderCount: 1,
+        lastReminderAt: new Date(instant),
+      });
+      h.tx.order.update.mockImplementation(({ data }: { data: { status: string } }) =>
+        Object.assign(h.row, data),
+      );
+      const send = () =>
+        as(
+          seller,
+          () =>
+            fulfillment
+              ? h.controller.fulfill(OWN_ORDER, { trackingReference: 'WAYBILL-1' }, KEY)
+              : h.controller.confirm(OWN_ORDER, KEY),
+          undefined,
+          ['SUPPLIER'],
+        );
+      const first = await send();
+      expect(first).toMatchObject({ reminderCount: 1, lastReminderAt: instant });
+      await expect(send()).resolves.toStrictEqual(first);
+      const later = new Date(
+        Date.parse(first.fulfilledAt ?? first.confirmedAt!) + 86_400_000,
+      ).toISOString();
+      Object.assign(h.row, { reminderCount: 3, lastReminderAt: new Date(later) });
+      await expect(send()).resolves.toStrictEqual(first);
+      for (const patch of [
+        { lastReminderAt: '2026-01-01T00:00:00.001Z' },
+        { reminderCount: 0, lastReminderAt: null },
+        { reminderCount: 2 },
+        { reminderCount: 3, lastReminderAt: later },
+      ]) {
+        h.receipt().responseBody = { ...first, ...patch };
+        await expect(send()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      }
+      h.receipt().responseBody = first;
+      await expect(send()).resolves.toStrictEqual(first);
+      expect(h.repository.countRemindersBefore).not.toHaveBeenCalled();
+      expect(h.repository.lockOrder).toHaveBeenCalledTimes(1);
+      expect(h.tx.order.update).toHaveBeenCalledTimes(1);
+      expect(h.tx.fulfillment.create).toHaveBeenCalledTimes(fulfillment ? 1 : 0);
+      expect(h.repository.recordHistory).toHaveBeenCalledTimes(1);
+      expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+      expect(h.saga.signal).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['confirm', 'fulfill'] as const)(
+    'verifies legacy %s reminders only from the authorized order and its earlier phases',
+    async (command) => {
+      const h = placement();
+      const count = jest.fn().mockResolvedValue(1);
+      const repository = new OrderRepository({
+        client: { orderStatusHistory: { count } },
+      } as unknown as PrismaService);
+      h.repository.countRemindersBefore.mockImplementation(
+        repository.countRemindersBefore.bind(repository),
+      );
+      const fulfillment = command === 'fulfill';
+      Object.assign(h.row, {
+        status: fulfillment ? 'AWAITING_RECEIPT_CONFIRMATION' : 'CONFIRMED',
+        confirmedAt: new Date(instant),
+        fulfilledAt: fulfillment ? new Date(instant) : null,
+        economicTransactionId: 'TX_1',
+        reminderCount: 1,
+        lastReminderAt: new Date(instant),
+      });
+      const replay = (body: unknown, buyer = BUYER_ORG) =>
+        as(seller, () => h.orders.replayCommand(OWN_ORDER, command, {}, body, buyer), undefined, [
+          'SUPPLIER',
+        ]);
+      const stored = await as(seller, async () => toView(h.row as never), undefined, ['SUPPLIER']);
+      await expect(replay(stored, VICTIM_ORG)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(count).not.toHaveBeenCalled();
+      await expect(replay(stored)).resolves.toStrictEqual(stored);
+      expect(count).toHaveBeenCalledWith({
+        where: {
+          organizationId: BUYER_ORG,
+          orderId: OWN_ORDER,
+          kind: 'REMINDER',
+          fromStatus: fulfillment ? { in: ['FUNDS_HELD', 'CONFIRMED'] } : 'FUNDS_HELD',
+        },
+      });
+      const empty = { ...stored, reminderCount: 0, lastReminderAt: null };
+      await expect(replay(empty)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      Object.assign(h.row, { reminderCount: 2, lastReminderAt: new Date('2026-01-03T00:00:00Z') });
+      await expect(replay(stored)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      count.mockResolvedValue(0);
+      await expect(replay(empty)).resolves.toStrictEqual(empty);
+      await expect(replay(stored)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    },
+  );
 
   it('binds confirmation to its seller, target and historical receipt without signalling twice', async () => {
     const h = placement();
