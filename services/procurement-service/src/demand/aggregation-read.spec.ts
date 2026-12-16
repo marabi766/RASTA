@@ -10,11 +10,12 @@ import {
 import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
+import type { PrismaService } from '../prisma/prisma.service';
 import { ENV } from '../tokens';
 import { AggregationSettingController } from '../setting/setting.controller';
 import { AggregationSettingRepository } from '../setting/setting.repository';
 import { AggregationSettingService } from '../setting/setting.service';
-import { IdempotencyStore } from '../shared/idempotency';
+import { hashRequest, IdempotencyStore } from '../shared/idempotency';
 import { AggregationController, DemandController } from './demand.controller';
 import { DemandRepository } from './demand.repository';
 import { DemandService } from './demand.service';
@@ -60,6 +61,13 @@ const path = '/v1/aggregations';
 const requests = '/v1/demand-requests';
 const settings = '/v1/aggregation-settings';
 const submit = { productId: 'PRD_01JABCDEFGHJKMNPQRSTVWXYZ3', quantity: 1 };
+const reason = { expectedVersion: 1, reason: 'test reason' };
+const setting = {
+  windowHours: 24,
+  minQuantity: 10,
+  shortfallPolicy: 'CLOSE',
+  expectedCurrentVersion: null,
+};
 const demand = {
   ...submit,
   id: 'DMR_1',
@@ -76,8 +84,10 @@ const demand = {
 async function startApp(
   profile: string | undefined,
   context: RequestContext,
+  options: { grants?: Record<string, string>; store?: IdempotencyStore } = {},
 ): Promise<INestApplication> {
   const env = loadProcurementEnv({
+    ...options.grants,
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
     OIDC_JWKS_URI: 'http://localhost:8080/realms/rasta/protocol/openid-connect/certs',
@@ -98,7 +108,7 @@ async function startApp(
       },
       {
         provide: IdempotencyStore,
-        useValue: {
+        useValue: options.store ?? {
           execute: jest.fn(
             async (
               _endpoint: string,
@@ -246,7 +256,6 @@ it.each([
     const app = await startApp(profile, { ...buyer, roles: ['ORGANIZATION_ADMIN'] });
     try {
       const api = request(app.getHttpServer());
-      const reason = { expectedVersion: 1, reason: 'test reason' };
       const calls = [
         () => api.get(requests),
         () => api.get(`${requests}/${demand.id}`),
@@ -256,13 +265,7 @@ it.each([
         () => api.post(requests).send(submit),
         () => api.post(`${requests}/${demand.id}/withdraw`).send(reason),
         () => api.post(`${path}/${issued.id}/cancel`).send(reason),
-        () =>
-          api.post(settings).send({
-            windowHours: 24,
-            minQuantity: 10,
-            shortfallPolicy: 'CLOSE',
-            expectedCurrentVersion: null,
-          }),
+        () => api.post(settings).send(setting),
       ];
       for (const call of calls) {
         const response = await call()
@@ -308,6 +311,115 @@ it.each([
       if (status === 201) expect(response.body.note).toBe(demand.note);
       else expect(response.text).not.toContain(demand.note);
       await api.get(requests).expect(status === 201 ? 200 : 404);
+    } finally {
+      await app.close();
+    }
+  },
+);
+
+const grants = {
+  PROCUREMENT_DEMAND_ROLES: 'FLEET_MANAGER',
+  PROCUREMENT_RFQ_ISSUER_ROLES: 'PROCUREMENT_USER',
+  PROCUREMENT_AGGREGATION_SETTING_ROLES: 'OPERATOR',
+};
+
+it.each([
+  {
+    url: requests,
+    role: grants.PROCUREMENT_DEMAND_ROLES,
+    body: submit,
+    changed: { ...submit, quantity: 2 },
+    id: undefined,
+    status: 201,
+  },
+  {
+    url: `${requests}/${demand.id}/withdraw`,
+    role: grants.PROCUREMENT_DEMAND_ROLES,
+    body: reason,
+    changed: { ...reason, reason: 'changed reason' },
+    id: demand.id,
+    status: 200,
+  },
+  {
+    url: `${path}/${issued.id}/cancel`,
+    role: grants.PROCUREMENT_RFQ_ISSUER_ROLES,
+    body: reason,
+    changed: { ...reason, reason: 'changed reason' },
+    id: issued.id,
+    status: 200,
+  },
+  {
+    url: settings,
+    role: grants.PROCUREMENT_AGGREGATION_SETTING_ROLES,
+    body: setting,
+    changed: { ...setting, minQuantity: 5 },
+    id: undefined,
+    status: 201,
+  },
+])(
+  'denies fresh, conflicting and replayed keys before storage after grant loss on $url',
+  async ({ url, role, body, changed, id, status }) => {
+    const roles = [role];
+    const existing = 'existing-key';
+    const idempotencyKey = {
+      create: jest.fn(async ({ data }: { data: { key: string } }) => {
+        if (data.key === existing) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+      }),
+      findFirst: jest.fn().mockResolvedValue({
+        state: 'COMPLETED',
+        expiresAt: new Date('2099-01-01T00:00:00Z'),
+        requestHash: hashRequest({ caller: buyer.userId, body: id ? { id, ...body } : body }),
+        responseBody: { id: id ?? demand.id, note: demand.note },
+        responseStatus: status,
+      }),
+      deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
+    };
+    const client = { idempotencyKey, $queryRaw: jest.fn() };
+    const transaction = jest.fn((work: (tx: typeof client) => Promise<unknown>) => work(client));
+    const store = new IdempotencyStore(
+      { client, transaction } as unknown as PrismaService,
+      {
+        PROCUREMENT_IDEMPOTENCY_TTL_HOURS: 24,
+        PROCUREMENT_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
+        PROCUREMENT_CLOCK_SKEW_SECONDS: 30,
+      },
+      { now: async () => new Date() },
+    );
+    const execute = jest.spyOn(store, 'execute');
+    const app = await startApp(enabled, { ...buyer, roles }, { grants, store });
+    try {
+      const api = request(app.getHttpServer());
+      const send = (key: string, dto: object) =>
+        api.post(url).set('Idempotency-Key', key).send(dto);
+      const replay = await send(existing, body).expect(status);
+      expect(replay.body.note).toBe(demand.note);
+      const conflict = await send(existing, changed).expect(409);
+      expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+
+      jest.clearAllMocks();
+      const otherGrants = Object.values(grants).filter((r) => r !== role);
+      for (const remaining of [['SUPPLIER'], ['ORGANIZATION_ADMIN'], otherGrants]) {
+        roles.splice(0, roles.length, ...remaining);
+        const responses = [
+          await send('fresh-key', body),
+          await send(existing, changed),
+          await send(existing, body),
+        ];
+        expect(responses.map((response) => response.status)).toEqual([403, 403, 403]);
+        for (const response of responses) {
+          expect(response.body.code).toBe('INSUFFICIENT_ROLE');
+          expect(response.text).not.toContain(demand.note);
+        }
+      }
+      expect(execute).not.toHaveBeenCalled();
+      expect(transaction).not.toHaveBeenCalled();
+      for (const repo of [
+        idempotencyKey,
+        app.get(DemandRepository),
+        app.get(AggregationSettingRepository),
+      ]) {
+        for (const operation of Object.values(repo)) expect(operation).not.toHaveBeenCalled();
+      }
     } finally {
       await app.close();
     }

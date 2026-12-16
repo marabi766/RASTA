@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { RequirePlatformUserId, zodPipe } from '@rasta/nest-common';
+import { ProcurementAccess } from '../access/access';
 import { ProcurementEnabledGuard } from '../access/procurement-enabled.guard';
 import {
   IdempotencyStore,
@@ -65,6 +66,7 @@ export class DemandController {
   constructor(
     private readonly demands: DemandService,
     private readonly idempotency: IdempotencyStore,
+    private readonly access: ProcurementAccess,
   ) {}
 
   @RequirePlatformUserId()
@@ -98,6 +100,8 @@ export class DemandController {
     @Body(zodPipe(submitDemandSchema)) dto: SubmitDemandDto,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<DemandView> {
+    // A conflicting key can return 409 before either the work or replay check runs.
+    this.access.assertBuyer();
     const key = idempotentRequest(headers);
     const { result } = await this.idempotency.execute<DemandView>(
       SUBMIT_DEMAND_ENDPOINT,
@@ -150,6 +154,7 @@ export class DemandController {
     @Body(zodPipe(withdrawDemandSchema)) dto: WithdrawDemandDto,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<DemandView> {
+    this.access.assertBuyer();
     const key = idempotentRequest(headers);
     const { result } = await this.idempotency.execute<DemandView>(
       WITHDRAW_DEMAND_ENDPOINT,
@@ -174,6 +179,7 @@ export class AggregationController {
   constructor(
     private readonly demands: DemandService,
     private readonly idempotency: IdempotencyStore,
+    private readonly access: ProcurementAccess,
   ) {}
 
   @Get()
@@ -232,6 +238,7 @@ export class AggregationController {
     @Body(zodPipe(cancelAggregationSchema)) dto: CancelAggregationDto,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<AggregationView> {
+    this.access.assertRfqIssuer();
     const key = idempotentRequest(headers);
     const { result } = await this.idempotency.execute<AggregationView>(
       CANCEL_AGGREGATION_ENDPOINT,

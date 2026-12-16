@@ -75,6 +75,7 @@ export class AggregationSettingController {
     @Body(zodPipe(recordAggregationSettingSchema)) dto: RecordAggregationSettingDto,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<AggregationSettingView> {
+    this.settings.assertMayRecord();
     const key = idempotentRequest(headers);
     const { result } = await this.idempotency.execute<AggregationSettingView>(
       RECORD_SETTING_ENDPOINT,
