@@ -13,6 +13,12 @@ import {
 import { EMPTY_TOP_UP_FORM } from '@/lib/wallet-fields';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
+import WalletPage from '@/app/wallet/page';
+import { currentSession } from './current-session';
+import { restoreTopUp } from './top-up-request';
+
+jest.mock('./current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('./top-up-request', () => ({ restoreTopUp: jest.fn() }));
 
 /** A token that grants the session's pinned organization a role (task 118). */
 const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1');
@@ -79,7 +85,32 @@ const WALLET = {
   updatedAt: '2026-01-01T00:00:00.000Z',
 };
 
+const HOLD = {
+  id: 'HLD_1',
+  walletId: WALLET.id,
+  amountMinor: '200000',
+  currency: WALLET.currency,
+  status: 'ACTIVE',
+  reference: 'ORD_1',
+  referenceType: 'ORDER',
+  placedAt: '2026-02-01T00:00:00.000Z',
+};
+
 describe('the wallet', () => {
+  it('checks the requested currency even when it is not the default', async () => {
+    const usd = { ...WALLET, currency: 'USD' };
+    const { impl, urls } = answering(usd);
+    expect(await withFetch(impl, () => fetchWallet(SESSION, 'USD'))).toEqual({
+      kind: 'OK',
+      data: usd,
+    });
+    expect(new URL(urls[0]!).searchParams.get('currency')).toBe('USD');
+    expect(await withFetch(answering(WALLET).impl, () => fetchWallet(SESSION, 'USD'))).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
   it('opens the caller’s own wallet, in the default currency', async () => {
     const { impl, urls } = answering(WALLET);
     const result = await withFetch(impl, () => fetchWallet(SESSION));
@@ -109,6 +140,21 @@ describe('the wallet', () => {
 });
 
 describe('escrow holds', () => {
+  it('accepts a matching hold in the selected wallet currency only', async () => {
+    const usd = { ...HOLD, currency: 'USD' };
+    const { impl } = answering({ items: [usd] });
+    expect(
+      await withFetch(impl, () => fetchHolds(SESSION, WALLET.id, 'ACTIVE', 'USD')),
+    ).toMatchObject({
+      kind: 'OK',
+      data: { items: [usd] },
+    });
+    expect(await withFetch(impl, () => fetchHolds(SESSION, WALLET.id))).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
   it('reads via the wallet-scoped endpoint, encoding the id', async () => {
     const { impl, urls } = answering({ items: [] });
     await withFetch(impl, () => fetchHolds(SESSION, 'WLT/../secret'));
@@ -124,6 +170,84 @@ describe('escrow holds', () => {
     await withFetch(impl2, () => fetchHolds(SESSION, 'WLT_1', 'ACTIVE'));
     expect(new URL(urls2[0]!).searchParams.get('status')).toBe('ACTIVE');
   });
+});
+
+describe('wallet page response isolation', () => {
+  const refreshed = {
+    ...SESSION,
+    accessToken: actingAccessToken('ORG_2', ['OPERATOR'], {
+      org_ids: ['ORG_1', 'ORG_2'],
+      org_roles: ['ORG_1:OPERATOR', 'ORG_2:OPERATOR'],
+    }),
+  };
+  const walletPath = '/v1/wallets/me?currency=IRR';
+  const holdsPath = `/v1/wallets/${WALLET.id}/holds`;
+
+  it('accepts each organization’s wallet under its own pin with the same refreshed token', async () => {
+    for (const wallet of [WALLET, { ...WALLET, id: 'WLT_2', organizationId: 'ORG_2' }]) {
+      const { organizationId } = wallet;
+      const { impl } = answering(wallet);
+      expect(await withFetch(impl, () => fetchWallet({ ...refreshed, organizationId }))).toEqual({
+        kind: 'OK',
+        data: wallet,
+      });
+    }
+  });
+
+  it.each([
+    [
+      'foreign USD wallet on an IRR request',
+      SESSION,
+      { ...WALLET, organizationId: 'ORG_2', currency: 'USD' },
+    ],
+    [
+      'token default differs from the session pin',
+      refreshed,
+      { ...WALLET, organizationId: 'ORG_2' },
+    ],
+    ['previous wallet after a switch', { ...refreshed, organizationId: 'ORG_2' }, WALLET],
+    ['wrong currency', SESSION, { ...WALLET, currency: 'USD' }],
+    ['wrong wallet in mixed holds', SESSION, WALLET, { walletId: 'WLT_2' }],
+    ['wrong currency in mixed holds', SESSION, WALLET, { currency: 'USD' }],
+  ] as const)(
+    'stops all further reads and top-up restoration on %s',
+    async (...[, session, wallet, mismatch]) => {
+      jest.mocked(currentSession).mockResolvedValue(session);
+      jest.mocked(restoreTopUp).mockClear();
+      const paths: string[] = [];
+      const organizations: (string | null)[] = [];
+      let correlationId: string | null = null;
+      const gateway: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        paths.push(url.pathname + url.search);
+        const headers = new Headers(init?.headers);
+        organizations.push(headers.get('x-organization-id'));
+        correlationId = headers.get('x-correlation-id');
+        return Response.json(
+          paths.length === 1
+            ? wallet
+            : {
+                items: [HOLD, { ...HOLD, id: 'HLD_2', ...mismatch }, { ...HOLD, id: 'HLD_3' }],
+              },
+        );
+      };
+
+      const page = await withFetch(gateway, () =>
+        WalletPage({ searchParams: Promise.resolve({}) }),
+      );
+      expect(paths).toEqual(mismatch ? [walletPath, holdsPath] : [walletPath]);
+      expect(organizations).toEqual(paths.map(() => session.organizationId));
+      expect(restoreTopUp).not.toHaveBeenCalled();
+      expect(correlationId).toBeTruthy();
+      // The error shell must not schedule an organization lookup during rendering.
+      expect(page.props.topBar.props.organizationName).toBe('سازمان فعال');
+      expect(page.props.children.props).toEqual({
+        title: expect.any(String),
+        code: 'CONTRACT_MISMATCH',
+        correlationId,
+      });
+    },
+  );
 });
 
 describe('transaction history', () => {

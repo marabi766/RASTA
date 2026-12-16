@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { renderableDate } from './instant';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -137,14 +137,25 @@ async function read<S extends z.ZodTypeAny>(
   }
 }
 
-export function fetchWallet(session: WebSession, currency = 'IRR'): Promise<ReadResult<Wallet>> {
-  return read(session, `/v1/wallets/me?currency=${encodeURIComponent(currency)}`, walletSchema);
+export async function fetchWallet(
+  session: WebSession,
+  currency = IRR.code,
+): Promise<ReadResult<Wallet>> {
+  const organizationId = actingOrganizationId(session);
+  return read(
+    session,
+    `/v1/wallets/me?currency=${encodeURIComponent(currency)}`,
+    walletSchema.refine(
+      (wallet) => wallet.organizationId === organizationId && wallet.currency === currency,
+    ),
+  );
 }
 
 export function fetchHolds(
   session: WebSession,
   walletId: string,
   status?: string,
+  currency = IRR.code,
 ): Promise<ReadResult<HoldsPage>> {
   const params = new URLSearchParams();
   if (status) params.set('status', status);
@@ -152,7 +163,9 @@ export function fetchHolds(
   return read(
     session,
     `/v1/wallets/${encodeURIComponent(walletId)}/holds${query ? `?${query}` : ''}`,
-    holdsPageSchema,
+    holdsPageSchema.refine(({ items }) =>
+      items.every((hold) => hold.walletId === walletId && hold.currency === currency),
+    ),
   );
 }
 
