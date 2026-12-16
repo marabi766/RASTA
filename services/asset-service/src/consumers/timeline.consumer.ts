@@ -4,7 +4,6 @@ import {
   DLQ_REASONS,
   type EventEnvelope,
   legacyParse,
-  type DeclaredTopic,
   isAllowedProducer,
   ownerTopicOf,
 } from '@rasta/contracts';
@@ -28,6 +27,7 @@ import { AssetService } from '../asset/asset.service';
 import { SERVICE_NAME } from '../config/env';
 import { timelineEventsSkippedTotal } from '../observability/metrics';
 import { CONSUMED_EVENT_CATEGORY, timelineSourceSchema } from '../asset/events';
+import { SOURCE_TOPICS, timelineTopics, type TimelineSource } from '../asset/timeline-sources';
 import type { AssetStatus } from '../asset/lifecycle';
 import { REFRESH_TRANSACTION_TIMEOUT_MS } from '../config/operation-budgets';
 
@@ -43,15 +43,6 @@ import { REFRESH_TRANSACTION_TIMEOUT_MS } from '../config/operation-budgets';
  *
  * The subscription and the handler use the same snapshot of selected owners.
  */
-const SOURCE_TOPICS = {
-  fleet: 'rasta.fleet.v1',
-  maintenance: 'rasta.maintenance.v1',
-  marketplace: 'rasta.marketplace.v1',
-  construction: 'rasta.construction.v1',
-} as const satisfies Partial<Record<ProvinceService, DeclaredTopic>>;
-
-type TimelineSource = keyof typeof SOURCE_TOPICS;
-
 interface Projection {
   source: TimelineSource;
   /** Which section of the dossier the entry belongs to. */
@@ -156,9 +147,7 @@ export class TimelineConsumer implements OnModuleInit, OnApplicationShutdown {
     private readonly workState: AssetWorkStateSource = UNCONFIGURED_WORK_STATE_SOURCE,
     services: ReadonlySet<ProvinceService> = provinceServices(loadProvinceProfile()),
   ) {
-    this.topics = (Object.keys(SOURCE_TOPICS) as TimelineSource[])
-      .filter((source) => services.has(source))
-      .map((source) => SOURCE_TOPICS[source]);
+    this.topics = timelineTopics(services);
   }
 
   async onModuleInit(): Promise<void> {

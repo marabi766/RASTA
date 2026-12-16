@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { loadProvinceProfile } from '@rasta/config';
+import { loadProvinceProfile, provinceServices } from '@rasta/config';
 import {
   allocateStreamSeqSql,
   buildOutboxRow,
@@ -8,6 +8,7 @@ import {
 } from '@rasta/nest-common';
 import { canonicalIdentifier } from './identifier';
 import { resolvePartitionKey } from './routing';
+import { timelineProducers } from './timeline-sources';
 import type { AssetEventName, InsuranceEventName } from './events';
 import { Prisma, type AssetTimelineEntry } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
@@ -56,7 +57,8 @@ const WITHOUT_INSURANCE: Prisma.AssetTimelineEntryWhereInput = {
  */
 @Injectable()
 export class AssetRepository {
-  private readonly insuranceEnabled = loadProvinceProfile().modules.includes('insurance');
+  private readonly profile = loadProvinceProfile();
+  private readonly visibleProducers = timelineProducers(provinceServices(this.profile));
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -451,6 +453,7 @@ export class AssetRepository {
   ): Promise<{ items: AssetTimelineEntry[]; nextCursor: string | null; hasMore: boolean }> {
     const where: Prisma.AssetTimelineEntryWhereInput = {
       assetId,
+      sourceService: { in: this.visibleProducers },
       ...(query.category ? { category: query.category } : {}),
       ...(query.from || query.to
         ? {
@@ -460,7 +463,7 @@ export class AssetRepository {
             },
           }
         : {}),
-      ...(this.insuranceEnabled ? {} : { AND: [WITHOUT_INSURANCE] }),
+      ...(this.profile.modules.includes('insurance') ? {} : { AND: [WITHOUT_INSURANCE] }),
     };
     if (query.cursor) {
       // Resolve the anchor under the same tenant, asset and visibility filters.

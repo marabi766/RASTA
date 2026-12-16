@@ -1,3 +1,4 @@
+import { restrictedAssetDossier } from '@rasta/config';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
 import type { Prisma, TimelineCategory } from '../src/generated/prisma';
@@ -13,8 +14,9 @@ describe('provincial asset timeline pagination', () => {
   let restricted: AssetRepository;
   let assets: AssetService;
 
-  function repository(insurance: boolean): AssetRepository {
-    const modules = ['parts', 'procurement', 'rfq'];
+  function repository(insurance: boolean, parts = true): AssetRepository {
+    const modules = ['procurement', 'rfq'];
+    if (parts) modules.push('parts');
     if (insurance) modules.push('insurance');
     const profile = jest.replaceProperty(
       process.env,
@@ -49,13 +51,36 @@ describe('provincial asset timeline pagination', () => {
   }
 
   const policy = { ...event(20, 'INSURANCE', 'POLICY_CREATED'), amountMinor: 9007199254740993n };
+  const repair = {
+    ...event(23, 'MAINTENANCE', 'MAINTENANCE_COMPLETED'),
+    sourceService: 'maintenance-service',
+    amountMinor: 9007199254740995n,
+  };
+  const disabled = [
+    {
+      ...event(24, 'USAGE', 'ASSET_ASSIGNED', { driverId: 'sample-driver' }),
+      sourceService: 'fleet-service',
+    },
+    repair,
+    { ...event(22, 'PROJECT', 'PROJECT_ASSET_ASSIGNED'), sourceService: 'construction-service' },
+    { ...event(21, 'LIFECYCLE', 'ASSET_UPDATED'), sourceService: 'unknown-service' },
+    { ...event(-1, 'USAGE', 'ASSET_RETURNED'), sourceService: 'fleet-service' },
+  ];
+  const order = {
+    ...event(11, 'COST', 'ORDER_COMPLETED'),
+    sourceService: 'marketplace-service',
+    amountMinor: 37n,
+  };
   const inspection = event(10, 'INSPECTION', 'INSPECTION_RECORDED');
-  const document = event(10, 'DOCUMENT', 'DOCUMENT_ATTACHED', { kind: 'OTHER' });
+  const document = {
+    ...event(10, 'DOCUMENT', 'DOCUMENT_REMOVED', { kind: 'OTHER' }),
+    sourceService: 'document-service',
+  };
   // Force the timestamp tie and a late arrival whose id sorts above both anchors.
   inspection.id = 'B_' + assetId;
   document.id = 'A_' + assetId;
   const older = Array.from({ length: 9 }, (_, i) => ({
-    ...event(9 - i, 'USAGE', 'USAGE_RECORDED'),
+    ...event(9 - i, 'LIFECYCLE', 'ASSET_UPDATED'),
     id: 'Z_' + i + assetId,
   }));
   const hidden = [
@@ -67,7 +92,8 @@ describe('provincial asset timeline pagination', () => {
     event(15, 'DOCUMENT', 'DOCUMENT_ATTACHED'),
     event(14, 'DOCUMENT', 'DOCUMENT_ATTACHED', { kind: 1 }),
   ];
-  const visible = [inspection, document, ...older];
+  const visible = [order, inspection, document, ...older];
+  const history = [...disabled, ...hidden, ...visible, event(0, 'INSURANCE', 'POLICY_EXPIRED')];
 
   beforeAll(async () => {
     prisma = newPrisma();
@@ -85,9 +111,7 @@ describe('provincial asset timeline pagination', () => {
           updatedBy: 'test',
         },
       });
-      await prisma.client.assetTimelineEntry.createMany({
-        data: [...hidden, ...visible, event(0, 'INSURANCE', 'POLICY_EXPIRED')],
-      });
+      await prisma.client.assetTimelineEntry.createMany({ data: history });
     });
   });
 
@@ -122,10 +146,43 @@ describe('provincial asset timeline pagination', () => {
     expect(dossier.recentActivity.map((item) => item.id)).toEqual(
       visible.slice(0, 10).map((row) => row.id),
     );
+    expect(restrictedAssetDossier(dossier)?.costs).toStrictEqual({
+      maintenanceMinor: repair.amountMinor.toString(),
+      partsAndOrdersMinor: order.amountMinor.toString(),
+    });
+  });
+
+  it.each([false, true])(
+    'rejects disabled producer cursors with insurance=%s',
+    async (insurance) => {
+      const service = new AssetService(repository(insurance));
+      for (const row of disabled) {
+        expect(
+          await asActor(owner, () => service.timeline(assetId, { cursor: row.id, limit: 1 })),
+        ).toStrictEqual(empty);
+      }
+    },
+  );
+
+  it('hides old orders without parts while preserving the full insured cost summary', async () => {
+    const service = new AssetService(repository(true, false));
+    expect(
+      await asActor(owner, () => service.timeline(assetId, { cursor: order.id, limit: 1 })),
+    ).toStrictEqual(empty);
+    const dossier = await asActor(owner, () => service.dossier(assetId));
+    expect(dossier.recentActivity.map((item) => item.id)).toEqual(
+      [...hidden, inspection, document, ...older].slice(0, 10).map((row) => row.id),
+    );
+    expect(dossier.costs).toStrictEqual({
+      maintenanceMinor: repair.amountMinor.toString(),
+      partsAndOrdersMinor: order.amountMinor.toString(),
+      totalMinor: (policy.amountMinor + repair.amountMinor + order.amountMinor).toString(),
+      entryCount: history.length,
+    });
   });
 
   it('ends a hidden-only range and refuses hidden or cross-tenant anchors', async () => {
-    const from = '2026-01-11T00:00:00.000Z';
+    const from = '2026-01-12T00:00:00.000Z';
     expect(await asActor(owner, () => assets.timeline(assetId, { from, limit: 1 }))).toStrictEqual(
       empty,
     );

@@ -12,6 +12,7 @@ const scope = createTenantGuardExtension({
 const actor = { organizationId: 'org-a' };
 const assetId = 'AST_sample';
 const occurredAt = new Date('2026-01-02T00:00:00Z');
+const sharedProducers = ['asset-service', 'document-service'];
 
 function fixture(modules: string[] = ['parts', 'procurement', 'rfq']) {
   const findFirst = jest.fn().mockResolvedValue(null);
@@ -49,6 +50,7 @@ describe('provincial timeline read scope', () => {
     const filters = {
       ...actor,
       assetId,
+      sourceService: { in: [...sharedProducers, 'marketplace-service'] },
       category: 'DOCUMENT',
       occurredAt: { gte: new Date(from), lte: new Date(to) },
       AND: [
@@ -95,12 +97,50 @@ describe('provincial timeline read scope', () => {
     expect(findMany).not.toHaveBeenCalled();
   });
 
-  it('removes only the visibility restriction when insurance is reactivated', async () => {
-    const { repo, findMany } = fixture(['insurance']);
-    await asActor(actor, () => repo.listTimeline(assetId, { limit: 10 }));
+  it('fills the first ten slots from local history without exposing a disabled tail', async () => {
+    const { repo, findMany } = fixture(['insurance', 'procurement', 'rfq']);
+    const local = Array.from({ length: 10 }, (_, index) => ({
+      id: `local-${index}`,
+      sourceService: 'asset-service',
+    }));
+    const history = [
+      { id: 'assignment', sourceService: 'fleet-service', detail: { driverId: 'sample-driver' } },
+      { id: 'repair', sourceService: 'maintenance-service' },
+      ...local,
+      { id: 'order', sourceService: 'marketplace-service' },
+    ];
+    findMany.mockImplementation(
+      ({ where, take }: { where: { sourceService?: { in: string[] } }; take: number }) =>
+        history
+          .filter(
+            (row) => !where.sourceService || where.sourceService.in.includes(row.sourceService),
+          )
+          .slice(0, take),
+    );
+    const page = await asActor(actor, () => repo.listTimeline(assetId, { limit: 10 }));
+    expect(page).toStrictEqual({ items: local, nextCursor: null, hasMore: false });
+  });
+
+  it.each([
+    { modules: ['insurance'], producers: sharedProducers },
+    { modules: ['insurance', 'parts'], producers: [...sharedProducers, 'marketplace-service'] },
+    { modules: ['insurance', 'procurement', 'rfq'], producers: sharedProducers },
+  ])('still scopes both reads by producer with $modules', async ({ modules, producers }) => {
+    const { repo, findFirst, findMany } = fixture(modules);
+    const cursor = 'sample-policy';
+    findFirst.mockResolvedValue({ occurredAt });
+    await asActor(actor, () => repo.listTimeline(assetId, { cursor, limit: 10 }));
+    const where = { assetId, ...actor, sourceService: { in: producers } };
+    expect(findFirst).toHaveBeenCalledWith({
+      where: { ...where, id: cursor },
+      select: { occurredAt: true },
+    });
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { assetId, ...actor },
+        where: {
+          ...where,
+          OR: [{ occurredAt: { lt: occurredAt } }, { occurredAt, id: { lt: cursor } }],
+        },
         take: 11,
       }),
     );
