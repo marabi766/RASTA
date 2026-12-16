@@ -84,6 +84,7 @@ const rows = [
   { ...hold, id: 'missing', transactionId: 'TX_UNKNOWN' },
   { ...hold, id: 'wrong-owner', transactionId: 'TX_OTHER' },
   { ...hold, id: 'unlinked', transactionId: null },
+  { ...hold, id: 'legacy', transactionId: 'TX_LEGACY', description: 'legacy shipping' },
   { ...reversal, id: 'inconsistent', transactionId: 'TX_GROUP' },
   { ...reward, id: 'reversing-grant', reversesId: reward.id },
 ];
@@ -196,7 +197,7 @@ describe('ledger HTTP visibility', () => {
      CREATE TABLE ledger_entry(journal_id TEXT,organization_id TEXT);
      CREATE TABLE "transaction"(id TEXT PRIMARY KEY,organization_id TEXT,transaction_type TEXT);
      INSERT INTO "transaction" VALUES ('TX_PRIVATE','payer','MARKETPLACE_ORDER'),
-      ('TX_GROUP','payer','PROCUREMENT_ORDER'),('TX_OTHER','seller','LOGISTICS');
+      ('TX_GROUP','payer','PROCUREMENT_ORDER'),('TX_OTHER','seller','PROCUREMENT_ORDER'),('TX_LEGACY','payer','LOGISTICS');
      INSERT INTO ledger_entry VALUES ('incoming','payer');
    `);
     const insert = db.prepare('INSERT INTO journal VALUES(?,?,?,?,?)');
@@ -252,7 +253,7 @@ describe('ledger HTTP visibility', () => {
     });
     expect(read).toHaveBeenCalledTimes(1);
   });
-  it('preserves ordinary non-order details', async () => {
+  it('preserves selected procurement details', async () => {
     const response = await request(app.getHttpServer())
       .get(path + '/journals/' + procurement.id)
       .expect(200);
@@ -311,7 +312,9 @@ describe('ledger HTTP visibility', () => {
     env.RASTA_PROVINCE_PROFILE = profile(['rewards']);
     db.prepare('UPDATE journal SET organization_id = ? WHERE id = ?').run('seller', reward.id);
     const page = await request(app.getHttpServer()).get(statement).expect(200);
-    expect(page.text).not.toContain('TX_PRIVATE');
+    expect(page.text).not.toMatch(
+      /TX_PRIVATE|TX_GROUP|TX_OTHER|TX_LEGACY|legacy shipping|group purchase/,
+    );
     expect(page.text).not.toContain('RWD_SAMPLE');
     expect(page.text).not.toContain('SAMPLE_TRIGGER');
   });
@@ -343,6 +346,7 @@ describe('ledger HTTP visibility', () => {
       description: reversal.description,
     });
     const page = await request(app.getHttpServer()).get(statement).expect(200);
+    expect(page.text).not.toMatch(/TX_GROUP|TX_OTHER|TX_LEGACY|legacy shipping|group purchase/);
     expect(page.body.items[0]).toMatchObject({
       transactionId: hold.transactionId,
       description: hold.description,

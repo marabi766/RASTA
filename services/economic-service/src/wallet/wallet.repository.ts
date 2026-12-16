@@ -1,10 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma } from '../generated/prisma';
+import { Prisma, type TransactionType } from '../generated/prisma';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { RastaError, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { balancesFrom, type Balances } from './balances';
-import { ORDER_OBLIGATION_TYPE } from '../access/access';
 import type { HoldRow } from '../shared/views';
 import type { ListHoldsQuery } from './dto';
 
@@ -361,18 +360,15 @@ export class WalletRepository {
     organizationId: string,
     walletId: string,
     status: ListHoldsQuery['status'],
-    partsEnabled: boolean,
+    transactionTypes: TransactionType[],
   ): Promise<HoldRow[]> {
-    // The reference is polymorphic. Without Parts, require affirmative proof
-    // of a non-order transaction in this tenant before applying the page limit.
-    const visibility = partsEnabled
-      ? Prisma.empty
-      : Prisma.sql`AND (
+    // Prove the transaction belongs to this tenant and a selected domain before limiting.
+    const visibility = Prisma.sql`AND (
           h.reference_type = 'PAYMENT_REFUND' OR (
             h.reference_type = 'TRANSACTION' AND EXISTS (
               SELECT 1 FROM "transaction" t
               WHERE t.organization_id = h.organization_id AND t.id = h.reference
-                AND t.transaction_type <> ${ORDER_OBLIGATION_TYPE}::"TransactionType"
+                AND t.transaction_type IN (${Prisma.join(transactionTypes.map((type) => Prisma.sql`${type}::"TransactionType"`))})
             )
           )
         )`;

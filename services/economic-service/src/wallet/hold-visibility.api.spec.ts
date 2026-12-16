@@ -106,8 +106,8 @@ describe('wallet hold HTTP visibility', () => {
       CREATE TABLE "transaction" (id TEXT, organization_id TEXT, transaction_type TEXT);
       INSERT INTO "transaction" VALUES
         ('TX_ORDER', 'payer', 'MARKETPLACE_ORDER'),
-        ('TX_SHIPPING', 'payer', 'LOGISTICS'),
-        ('TX_FOREIGN', 'foreign', 'LOGISTICS');
+        ('TX_GROUP', 'payer', 'PROCUREMENT_ORDER'), ('TX_LEGACY','payer','LOGISTICS'),
+        ('TX_FOREIGN', 'foreign', 'PROCUREMENT_ORDER');
       CREATE TABLE wallet_hold (
         id TEXT, organization_id TEXT DEFAULT 'payer', wallet_id TEXT DEFAULT 'WAL_A',
         reference TEXT, reference_type TEXT DEFAULT 'TRANSACTION', status TEXT DEFAULT 'ACTIVE',
@@ -116,7 +116,7 @@ describe('wallet hold HTTP visibility', () => {
         resolved_at TEXT, resolution_note TEXT
       );
       INSERT INTO wallet_hold(id, reference, amount_minor) VALUES
-        ('HLD_SHARED', 'TX_SHIPPING', 9007199254740993);
+        ('HLD_SHARED', 'TX_GROUP', 9007199254740993), ('HLD_LEGACY','TX_LEGACY', 5);
       INSERT INTO wallet_hold(id, reference, reference_type, organization_id, wallet_id) VALUES
         ('HLD_REFUND', 'PAY_1', 'PAYMENT_REFUND', 'payer', 'WAL_A'),
         ('HLD_OTHER', 'PAY_2', 'PAYMENT_REFUND', 'payer', 'WAL_B'),
@@ -140,11 +140,6 @@ describe('wallet hold HTTP visibility', () => {
       `);
       const result = await request(app.getHttpServer()).get(`${path}/holds`).expect(200);
       expect(result.body.items).toEqual([
-        expect.objectContaining({
-          id: 'HLD_SHARED',
-          reference: 'TX_SHIPPING',
-          amountMinor: '9007199254740993',
-        }),
         expect.objectContaining({ id: 'HLD_REFUND', reference: 'PAY_1' }),
       ]);
       expect(result.text).not.toMatch(/TX_ORDER|USR_PRIVATE|private note|private refund/);
@@ -152,6 +147,7 @@ describe('wallet hold HTTP visibility', () => {
   );
 
   it('filters before the limit and keeps the full wallet balances', async () => {
+    env.RASTA_PROVINCE_PROFILE = profile(['procurement', 'rfq']);
     db.exec(`
       WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<100)
       INSERT INTO wallet_hold(id, reference, placed_at, amount_minor)
@@ -161,6 +157,13 @@ describe('wallet hold HTTP visibility', () => {
       .get(`${path}/holds?status=ACTIVE`)
       .expect(200);
     expect(result.body.items).toHaveLength(2);
+    expect(result.body.items).toContainEqual(
+      expect.objectContaining({
+        id: 'HLD_SHARED',
+        reference: 'TX_GROUP',
+        amountMinor: '9007199254740993',
+      }),
+    );
     const balance = await request(app.getHttpServer()).get(path).expect(200);
     expect(balance.body).toMatchObject({
       ledgerBalanceMinor: '9007199254741993',
@@ -181,6 +184,11 @@ describe('wallet hold HTTP visibility', () => {
 
   it('preserves order details and status selection when Parts is enabled', async () => {
     env.RASTA_PROVINCE_PROFILE = profile(['parts']);
+    const active = await request(app.getHttpServer())
+      .get(path + '/holds?status=ACTIVE')
+      .expect(200);
+    expect(active.text).not.toMatch(/TX_GROUP|TX_LEGACY/);
+    expect(active.text).toContain('TX_ORDER');
     const result = await request(app.getHttpServer())
       .get(`${path}/holds?status=RELEASED`)
       .expect(200);

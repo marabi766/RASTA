@@ -19,7 +19,7 @@ import { ECONOMIC_EVENTS } from '../events/events';
 import { formatMinor } from '../shared/money';
 import { holdsActiveTotal, holdsRefusedTotal } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { moduleSelected } from '../config/province-profile';
+import { visibleTransactionTypes } from '../config/province-profile';
 import type { HoldRow } from '../shared/views';
 import { ENV } from '../tokens';
 import type { ListHoldsQuery } from './dto';
@@ -650,7 +650,7 @@ export class WalletService {
       getOrganizationId(),
       walletId,
       status,
-      moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts'),
+      visibleTransactionTypes(this.env.RASTA_PROVINCE_PROFILE),
     );
   }
 

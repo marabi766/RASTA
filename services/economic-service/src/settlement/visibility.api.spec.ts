@@ -25,7 +25,10 @@ const row: SettlementRow = {
   netAmountMinor: 9007199254740992n,
   currency: 'IRR',
 };
-const excludeOrders = { transaction: { transactionType: { not: 'MARKETPLACE_ORDER' } } };
+const scopeFor = (...types: string[]) => ({
+  transaction: { transactionType: { in: ['WALLET_TOP_UP', ...types] } },
+});
+const procurementScope = scopeFor('PROCUREMENT_ORDER');
 const profile = (modules: string[]): string => JSON.stringify({ provinceId: 'sample', modules });
 
 describe('settlement HTTP visibility and Prisma predicates', () => {
@@ -97,7 +100,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
       where: {
         id: row.id,
         OR: [{ organizationId: org }, { payeeOrganizationId: org }],
-        ...excludeOrders,
+        ...procurementScope,
       },
     });
   });
@@ -107,7 +110,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
     async (incoming) => {
       organizationId = incoming ? 'payee' : 'payer';
       const party = incoming ? { payeeOrganizationId: organizationId } : { organizationId };
-      const scope = { ...party, ...excludeOrders };
+      const scope = { ...party, ...procurementScope };
       const list = `${path}?incoming=${incoming}&limit=1`;
       await request(app.getHttpServer()).get(list).expect(200, { items: [] });
       expect(settlement.findMany).toHaveBeenCalledWith(
@@ -135,9 +138,10 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
   );
 
   it.each([
-    ['enabled', profile(['parts']), {}],
-    ['disabled', profile([]), excludeOrders],
-    ['invalid', profile(['parts', 'parts']), excludeOrders],
+    ['enabled', profile(['parts']), scopeFor('MARKETPLACE_ORDER')],
+    ['rewards', profile(['rewards']), scopeFor()],
+    ['disabled', profile([]), scopeFor()],
+    ['invalid', profile(['parts', 'parts']), scopeFor()],
   ] as const)('preserves visible amounts when Parts is %s', async (_label, selection, filter) => {
     env.RASTA_PROVINCE_PROFILE = selection;
     settlement.findFirst.mockResolvedValue(row);

@@ -29,14 +29,17 @@ const shared: CommissionRow = {
 const order = { ...shared, id: 'CMS_B', transactionId: 'TX_ORDER', grossAmountMinor: 125000n };
 const parts = { ...order, id: 'CMS_C', transactionId: 'TX_PARTS', businessLine: 'PARTS' };
 const foreign = { ...shared, id: 'CMS_D', organizationId: 'foreign', transactionId: 'TX_FOREIGN' };
-const excludeOrders = { transaction: { transactionType: { not: 'MARKETPLACE_ORDER' } } };
+const scopeFor = (...types: string[]) => ({
+  transaction: { transactionType: { in: ['WALLET_TOP_UP', ...types] } },
+});
+const procurementScope = scopeFor('PROCUREMENT_ORDER');
 
 // All fixtures share appliedAt and are already in descending id order.
 interface Query {
   where: {
     id?: string;
     organizationId?: string;
-    transaction?: { transactionType: { not: string } };
+    transaction?: { transactionType: { in: string[] } };
     businessLine?: string;
     outcome?: string;
     OR?: [unknown, { id: { lt: string } }];
@@ -46,10 +49,11 @@ interface Query {
 
 function visible({ where, take }: Query): CommissionRow[] {
   const fixtures = [
-    [foreign, 'LOGISTICS'],
+    [{ ...shared, id: 'CMS_E', transactionId: 'TX_LEGACY' }, 'LOGISTICS'],
+    [foreign, 'PROCUREMENT_ORDER'],
     [parts, 'MARKETPLACE_ORDER'],
     [order, 'MARKETPLACE_ORDER'],
-    [shared, 'LOGISTICS'],
+    [shared, 'PROCUREMENT_ORDER'],
   ] as const;
   return fixtures
     .filter(
@@ -58,7 +62,7 @@ function visible({ where, take }: Query): CommissionRow[] {
         (!where.organizationId || where.organizationId === row.organizationId) &&
         (!where.businessLine || where.businessLine === row.businessLine) &&
         (!where.outcome || where.outcome === row.outcome) &&
-        where.transaction?.transactionType.not !== type &&
+        (!where.transaction || where.transaction.transactionType.in.includes(type)) &&
         (!where.OR || row.id < where.OR[1].id.lt),
     )
     .map(([row]) => row)
@@ -121,29 +125,34 @@ describe('commission HTTP visibility', () => {
   beforeEach(() => {
     commission.findFirst.mockClear();
     commission.findMany.mockClear();
-    env.RASTA_PROVINCE_PROFILE = profile(['rewards']);
+    env.RASTA_PROVINCE_PROFILE = profile(['procurement']);
     roles = ['ORGANIZATION_ADMIN'];
   });
 
   it.each([profile(['rewards']), profile(['parts', 'parts']), undefined])(
-    'excludes orders before limiting the page and retains shared charges under %s',
+    'excludes all order and legacy charges under %s',
     async (selection) => {
       env.RASTA_PROVINCE_PROFILE = selection;
       const response = await request(app.getHttpServer()).get(path).query({ limit: 1 }).expect(200);
-      expect(response.body.items).toEqual([
-        expect.objectContaining({
-          transactionId: shared.transactionId,
-          grossAmountMinor: '9007199254740993',
-        }),
-      ]);
+      expect(response.body.items).toEqual([]);
       expect(commission.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { organizationId: shared.organizationId, ...excludeOrders },
+          where: { organizationId: shared.organizationId, ...scopeFor() },
           take: 1,
         }),
       );
     },
   );
+
+  it('filters before limiting and preserves exact procurement amounts', async () => {
+    const response = await request(app.getHttpServer()).get(path).query({ limit: 1 }).expect(200);
+    expect(response.body.items).toEqual([
+      expect.objectContaining({
+        transactionId: shared.transactionId,
+        grossAmountMinor: '9007199254740993',
+      }),
+    ]);
+  });
 
   it.each([order.id, parts.id, foreign.id, 'CMS_UNKNOWN'])(
     'refuses cursor %s identically without reading the page',
@@ -160,7 +169,7 @@ describe('commission HTTP visibility', () => {
 
   it('keeps filters and the order exclusion on cursor and subsequent page', async () => {
     const filters = { businessLine: 'PARTS', outcome: 'NO_ACTIVE_RULE' };
-    const scope = { organizationId: shared.organizationId, ...filters, ...excludeOrders };
+    const scope = { organizationId: shared.organizationId, ...filters, ...procurementScope };
     await request(app.getHttpServer()).get(path).query(filters).expect(200, { items: [] });
     await request(app.getHttpServer())
       .get(path)
@@ -178,7 +187,7 @@ describe('commission HTTP visibility', () => {
       expect.objectContaining({
         where: {
           organizationId: shared.organizationId,
-          ...excludeOrders,
+          ...procurementScope,
           outcome: shared.outcome,
           OR: expect.any(Array),
         },
@@ -194,7 +203,6 @@ describe('commission HTTP visibility', () => {
       .expect(200);
     expect(page.body.items).toEqual([
       expect.objectContaining({ transactionId: order.transactionId, grossAmountMinor: '125000' }),
-      expect.objectContaining({ transactionId: shared.transactionId }),
     ]);
     await request(app.getHttpServer()).get(path).query({ cursor: foreign.id }).expect(400);
   });

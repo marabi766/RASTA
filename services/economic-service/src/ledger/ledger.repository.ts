@@ -1,13 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import { Prisma, type AccountPurpose } from '../generated/prisma';
+import { Prisma, type AccountPurpose, type TransactionType } from '../generated/prisma';
 import { after, resolveCursor } from '../shared/cursor';
-import {
-  isIssuedSettlementBooks,
-  ORDER_OBLIGATION_TYPE,
-  type SettlementBooks,
-} from '../access/access';
+import { isIssuedSettlementBooks, type SettlementBooks } from '../access/access';
 
 /**
  * Ledger persistence.
@@ -225,13 +221,11 @@ export class LedgerRepository {
    */
   async disclosableJournalIds(
     ids: readonly string[],
-    selection: { partsEnabled: boolean; rewardsEnabled: boolean },
+    selection: { transactionTypes: TransactionType[]; rewardsEnabled: boolean },
   ): Promise<ReadonlySet<string>> {
     if (!ids.length) return new Set();
     const organizationId = getOrganizationId();
-    const allowedType = selection.partsEnabled
-      ? Prisma.empty
-      : Prisma.sql`AND t.transaction_type <> ${ORDER_OBLIGATION_TYPE}::"TransactionType"`;
+    const allowedType = Prisma.sql`AND t.transaction_type IN (${Prisma.join(selection.transactionTypes.map((type) => Prisma.sql`${type}::"TransactionType"`))})`;
     // Reward credits have no transaction. A stray link must never authorize their free text.
     const allowedReward = selection.rewardsEnabled
       ? Prisma.sql`OR (j.journal_type = 'REWARD_GRANT' AND j.transaction_id IS NULL AND j.reverses_id IS NULL)`

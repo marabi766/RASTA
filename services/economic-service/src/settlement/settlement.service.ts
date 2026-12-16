@@ -27,7 +27,7 @@ import {
   settlementsCompletedTotal,
 } from '../observability/metrics';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { moduleSelected } from '../config/province-profile';
+import { visibleTransactionTypes } from '../config/province-profile';
 import { readReturnReversal } from './return-reversal';
 import type { ReturnReversal } from './dto';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
@@ -35,7 +35,6 @@ import { assertOrderProvider, type ProviderMode } from '../transaction/order-pro
 import type { DraftEntry } from '../ledger/journal';
 import type { IdempotentAnswer } from '../shared/idempotency';
 import {
-  ORDER_OBLIGATION_TYPE,
   recordFinancialCommand,
   reconfirmFinancialAuthority,
   settlementBooks,
@@ -834,9 +833,11 @@ export class SettlementService {
 
   /** Apply the linked transaction's visibility before reading amounts or resolving cursors. */
   private transactionScope(): Prisma.SettlementWhereInput {
-    return moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts')
-      ? {}
-      : { transaction: { transactionType: { not: ORDER_OBLIGATION_TYPE } } };
+    return {
+      transaction: {
+        transactionType: { in: visibleTransactionTypes(this.env.RASTA_PROVINCE_PROFILE) },
+      },
+    };
   }
 
   async get(organizationId: string, id: string): Promise<SettlementRow> {

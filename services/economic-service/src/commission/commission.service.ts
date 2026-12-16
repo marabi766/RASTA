@@ -20,9 +20,8 @@ import { nextValidTo } from '../shared/rule-validity';
 import { after, resolveCursor } from '../shared/cursor';
 import { databaseNow } from '../shared/database-clock';
 import { commissionApplicationsTotal } from '../observability/metrics';
-import { ORDER_OBLIGATION_TYPE } from '../access/access';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { moduleSelected } from '../config/province-profile';
+import { visibleTransactionTypes } from '../config/province-profile';
 import { ENV } from '../tokens';
 import type { BusinessLine, Prisma, TransactionType } from '../generated/prisma';
 import type { CreateCommissionRuleDto, UpdateCommissionRuleDto } from './dto';
@@ -579,9 +578,9 @@ export class CommissionService {
     const scope: Prisma.CommissionWhereInput = {
       organizationId: getOrganizationId(),
       // Legacy orders can have a null line. Only the linked transaction identifies them.
-      ...(moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts')
-        ? {}
-        : { transaction: { transactionType: { not: ORDER_OBLIGATION_TYPE } } }),
+      transaction: {
+        transactionType: { in: visibleTransactionTypes(this.env.RASTA_PROVINCE_PROFILE) },
+      },
       ...(filter.businessLine ? { businessLine: filter.businessLine } : {}),
       ...(filter.outcome ? { outcome: filter.outcome } : {}),
     };
