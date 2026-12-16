@@ -330,32 +330,25 @@ export class QuotationRepository {
   /** Older links are immutable. Use only the buyer and owned quotation from receiptSnapshot. */
   async historicalReceipt(
     tx: ExtendedPrismaClient,
-    where: Pick<QuotationReceipt, 'organizationId' | 'rfqId' | 'quotationId' | 'revision'>,
+    where: ReceiptKey,
   ): Promise<Pick<QuotationReceipt, keyof ReceiptEvidence> | null> {
     return runUnscoped(
       'the invited supplier’s own quotation was verified by receiptSnapshot under this buyer and RFQ (ADR-070 § 10)',
-      () =>
-        tx.quotationReceipt.findFirst({
-          where,
-          select: receiptEvidence,
-        }),
+      () => linkedReceipt(tx, where),
     );
   }
 
   /** Confirm only a link matching the sealed revision, as in receiptSnapshot. */
   async receiptOf(tx: ExtendedPrismaClient, quotation: Quotation): Promise<string | null> {
     const link = await runUnscoped(OWN_QUOTATION, () =>
-      tx.quotationReceipt.findFirst({
-        where: {
-          organizationId: quotation.organizationId,
-          rfqId: quotation.rfqId,
-          quotationId: quotation.id,
-          revision: quotation.revision,
-          ciphertextSha256: quotation.ciphertextSha256,
-          contentCommitment: quotation.contentCommitment,
-          receivedAt: quotation.receivedAt,
-        },
-        select: receiptEvidence,
+      linkedReceipt(tx, {
+        organizationId: quotation.organizationId,
+        rfqId: quotation.rfqId,
+        quotationId: quotation.id,
+        revision: quotation.revision,
+        ciphertextSha256: quotation.ciphertextSha256,
+        contentCommitment: quotation.contentCommitment,
+        receivedAt: quotation.receivedAt,
       }),
     );
     return link && matchesReceipt(quotation.rfqId, quotation.id, quotation.revision, link)
@@ -372,6 +365,31 @@ const receiptEvidence = {
   contentCommitment: true,
   receipt: true,
 } as const;
+
+type ReceiptKey = Pick<QuotationReceipt, 'organizationId' | 'rfqId' | 'quotationId' | 'revision'>;
+
+/** The digest binds the previous receipt but omits seq. As in receiptSnapshot, check adjacency
+ * across all suppliers of this buyer's RFQ. Only the existence of the preceding link is needed. */
+async function linkedReceipt(
+  tx: ExtendedPrismaClient,
+  where: ReceiptKey &
+    Partial<Pick<QuotationReceipt, 'ciphertextSha256' | 'contentCommitment' | 'receivedAt'>>,
+): Promise<Pick<QuotationReceipt, keyof ReceiptEvidence> | null> {
+  const link = await tx.quotationReceipt.findFirst({ where, select: receiptEvidence });
+  if (!link || link.seq === 1) return link;
+  if (!Number.isSafeInteger(link.seq) || link.seq < 1 || !link.previousReceipt) return null;
+
+  const predecessor = await tx.quotationReceipt.findFirst({
+    where: {
+      organizationId: where.organizationId,
+      rfqId: where.rfqId,
+      seq: link.seq - 1,
+      receipt: link.previousReceipt,
+    },
+    select: { seq: true },
+  });
+  return predecessor ? link : null;
+}
 
 const OWN_QUOTATION =
   'an invited supplier acts on its own quotation, stored under the buyer named by its own invitation; the buyer and the supplier the token names are both in the predicate (ADR-070 § 10)';

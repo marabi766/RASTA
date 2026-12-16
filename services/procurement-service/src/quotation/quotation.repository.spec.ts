@@ -35,24 +35,33 @@ const revised: Quotation = {
 };
 const withdrawn = { ...revised, status: 'WITHDRAWN', withdrawnAt, updatedAt: withdrawnAt };
 
-function linkFor(quotation: Quotation) {
+const first = { ...revised, revision: 1, submittedAt: receivedAt };
+function linkFor(quotation: Quotation, predecessor?: { seq: number; receipt: string }) {
   return {
     organizationId: quotation.organizationId,
     rfqId: quotation.rfqId,
     quotationId: quotation.id,
     revision: quotation.revision,
     receivedAt: new Date(quotation.receivedAt),
-    ...receiptLink(quotation.rfqId, quotation.id, quotation.revision, quotation.receivedAt),
+    ...receiptLink(
+      quotation.rfqId,
+      quotation.id,
+      quotation.revision,
+      quotation.receivedAt,
+      predecessor,
+    ),
   };
 }
 
 // Apply only the equalities actually sent to Prisma. An omitted predicate lets a bad link through.
-function receiptStore(link: ReturnType<typeof linkFor>) {
+function receiptStore(...links: ReturnType<typeof linkFor>[]) {
   const findFirst = jest.fn(({ where }: { where: Record<string, unknown> }) => {
-    const matches = Object.entries(where).every(([field, value]) =>
-      isDeepStrictEqual(link[field as keyof typeof link], value),
+    const match = links.find((link) =>
+      Object.entries(where).every(([field, value]) =>
+        isDeepStrictEqual(link[field as keyof typeof link], value),
+      ),
     );
-    return Promise.resolve(matches ? link : null);
+    return Promise.resolve(match ?? null);
   });
   return { findFirst };
 }
@@ -66,6 +75,7 @@ const evidence = {
   receipt: true,
 };
 const mismatches = [
+  { seq: 37 },
   { receipt: '0'.repeat(64) },
   { organizationId: 'ORG_OTHER' },
   { quotationId: 'QOT_OTHER' },
@@ -75,6 +85,52 @@ const mismatches = [
   { contentCommitment: 'e'.repeat(64) },
   { receivedAt: new Date('2031-01-10T07:30:00.001Z') },
 ];
+
+describe('immediate predecessor of a quotation receipt', () => {
+  const repository = new QuotationRepository();
+  const other = linkFor({
+    ...first,
+    id: 'QOT_OTHER',
+    supplierOrganizationId: 'ORG_OTHER_SUPPLIER',
+  });
+  const link = linkFor(first, other);
+  const where = {
+    organizationId: first.organizationId,
+    rfqId: first.rfqId,
+    quotationId: first.id,
+    revision: first.revision,
+  };
+
+  it.each([
+    ['relocated genesis', [{ ...linkFor(first), seq: 37 }]],
+    ['gap', [other, { ...link, seq: 3 }]],
+    ['wrong digest', [{ ...other, receipt: '0'.repeat(64) }, link]],
+    ['another buyer', [{ ...other, organizationId: 'ORG_OTHER' }, link]],
+    ['another RFQ', [{ ...other, rfqId: 'RFQ_OTHER' }, link]],
+  ] as const)('rejects %s on both confirmation and historical lookup', async (_, links) => {
+    const tx = { quotationReceipt: receiptStore(...links) } as unknown as ExtendedPrismaClient;
+    await expect(repository.receiptOf(tx, first)).resolves.toBeNull();
+    await expect(repository.historicalReceipt(tx, where)).resolves.toBeNull();
+  });
+
+  it('accepts a first revision following another supplier without reading their content', async () => {
+    const quotationReceipt = receiptStore(other, link);
+    const tx = { quotationReceipt } as unknown as ExtendedPrismaClient;
+    await expect(repository.receiptOf(tx, first)).resolves.toBe(link.receipt);
+    await expect(repository.historicalReceipt(tx, where)).resolves.toMatchObject({
+      receipt: link.receipt,
+    });
+    expect(quotationReceipt.findFirst).toHaveBeenCalledWith({
+      where: {
+        organizationId: first.organizationId,
+        rfqId: first.rfqId,
+        seq: 1,
+        receipt: other.receipt,
+      },
+      select: { seq: true },
+    });
+  });
+});
 
 describe('QuotationRepository.receiptSnapshot', () => {
   it('selects both RFQ bounds with the invited supplier’s receipt', async () => {
@@ -136,7 +192,7 @@ describe('QuotationRepository.historicalReceipt', () => {
 
 describe('QuotationRepository.receiptOf', () => {
   it.each(mismatches)('returns null for a link differing only in %o', async (difference) => {
-    const quotationReceipt = receiptStore({ ...linkFor(revised), ...difference });
+    const quotationReceipt = receiptStore(linkFor(first), { ...linkFor(revised), ...difference });
     const tx = { quotationReceipt } as unknown as ExtendedPrismaClient;
     await expect(new QuotationRepository().receiptOf(tx, revised)).resolves.toBeNull();
   });
@@ -147,7 +203,8 @@ describe('QuotationRepository.receiptOf', () => {
     ['withdrawal', withdrawn],
   ] as const)('returns only the matching receipt after %s', async (_, quotation) => {
     const link = linkFor(quotation);
-    const quotationReceipt = receiptStore(link);
+    const quotationReceipt =
+      quotation.revision === 1 ? receiptStore(link) : receiptStore(linkFor(first), link);
     const tx = { quotationReceipt } as unknown as ExtendedPrismaClient;
     await expect(new QuotationRepository().receiptOf(tx, quotation)).resolves.toBe(link.receipt);
     expect(quotationReceipt.findFirst).toHaveBeenCalledWith(
@@ -173,15 +230,16 @@ describe('QuotationRepository.receiptOf', () => {
         findFirst: jest.fn().mockResolvedValueOnce(revised).mockResolvedValueOnce(withdrawn),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
-      quotationReceipt: receiptStore({ ...linkFor(revised), ...difference }),
+      quotationReceipt: receiptStore(linkFor(first), { ...linkFor(revised), ...difference }),
     };
+    const enqueue = jest.fn();
     const service = new QuotationService(
       ...([
         { transaction: (work: (t: object) => Promise<unknown>) => work(tx) },
         new QuotationRepository(),
         { invitedRecord: async () => ({ rfq }) },
         new ProcurementAccess({ PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'] } as ProcurementEnv),
-        { enqueue: jest.fn() },
+        { enqueue },
         { now: () => withdrawnAt },
         {},
         {},
@@ -206,6 +264,8 @@ describe('QuotationRepository.receiptOf', () => {
     await expect(command).rejects.toThrow(
       `quotation ${revised.id} has no receipt for its revision`,
     );
+    expect(tx.quotation.updateMany).toHaveBeenCalledTimes(1);
+    expect(enqueue).not.toHaveBeenCalled();
     expect(fence.complete).not.toHaveBeenCalled();
   });
 });

@@ -220,7 +220,9 @@ describe('sealed quotations', () => {
       const other = (await b.put(rfq.id, { content: content('990000') })).body;
 
       expect((await a.put(rfq.id, { expectedRevision: 2, content: content() })).status).toBe(409);
-      const second = await a.put(rfq.id, { expectedRevision: 1, content: content('1200000') });
+      const revisionKey = key();
+      const revision = { expectedRevision: 1, content: content('1200000') };
+      const second = await a.put(rfq.id, revision, revisionKey);
       expect(second.status).toBe(200);
       expect(second.body).toMatchObject({ quotationId: first.quotationId, revision: 2 });
       expect(second.body.contentCommitment).not.toBe(first.contentCommitment);
@@ -251,6 +253,8 @@ describe('sealed quotations', () => {
       expect(withdrawn.status).toBe(200);
       expect(withdrawn.body).toMatchObject({ status: 'WITHDRAWN', revision: 3 });
       expect(withdrawn.body.withdrawnAt).toEqual(expect.any(String));
+      // The historical revision still follows supplier B's receipt after withdrawal.
+      await a.put(rfq.id, revision, revisionKey).expect(200, second.body);
       const [gone] = await h.events(buyer, 'QUOTATION_WITHDRAWN');
       expect(quotationWithdrawnPayloadSchema.parse(gone)).toMatchObject({
         quotationId: first.quotationId,
@@ -275,6 +279,21 @@ describe('sealed quotations', () => {
       expect(outcomes.map((response) => response.status).sort()).toEqual([200, 409]);
       expect(await rows(rfq.id)).toHaveLength(1);
       expect(await links(rfq.id)).toHaveLength(1);
+    });
+
+    it('rolls back withdrawal and releases its key when the repository cannot confirm the receipt', async () => {
+      const { buyer, rfq, invitees } = await issued();
+      const a = supplierAs(invitees[0]!);
+      const first = await a.put(rfq.id, { content: content() }).expect(200);
+      const withdrawalKey = key();
+      jest.spyOn(h.api.get(QuotationRepository), 'receiptOf').mockResolvedValueOnce(null);
+
+      await a.withdraw(rfq.id, 1, withdrawalKey).expect(500);
+      await a.read(rfq.id).expect(200, first.body);
+      expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toHaveLength(0);
+
+      await a.withdraw(rfq.id, 1, withdrawalKey).expect(200);
+      expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toHaveLength(1);
     });
 
     it('replays a repeated request with its key, recognised by a keyed digest — never a plain hash of the price', async () => {

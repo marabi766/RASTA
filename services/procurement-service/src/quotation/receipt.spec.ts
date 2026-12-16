@@ -8,6 +8,7 @@ import type { ProcurementEnv } from '../config/env';
 import type { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { QuotationController } from './quotation.controller';
+import { QuotationRepository } from './quotation.repository';
 import { QuotationService } from './quotation.service';
 
 const keys = new EnvKekProvider('test:' + randomBytes(32).toString('base64'), 'test');
@@ -42,13 +43,17 @@ function setup() {
   const receiptSnapshot = jest.fn().mockResolvedValue(snapshot);
   const invitedRecord = jest.fn().mockResolvedValue({ rfq: { id: rfqId } });
   const historicalReceipt = jest.fn().mockResolvedValue(null);
+  const quotationReceipt = { findFirst: jest.fn() };
   const enqueue = jest.fn();
   const access = new ProcurementAccess({
     PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'],
   } as ProcurementEnv);
   const service = new QuotationService(
     ...([
-      { client: {}, transaction: async (work: (t: object) => Promise<unknown>) => work(tx) },
+      {
+        client: { quotationReceipt },
+        transaction: async (work: (t: object) => Promise<unknown>) => work(tx),
+      },
       { receiptSnapshot, historicalReceipt },
       { invitedRecord },
       access,
@@ -85,6 +90,7 @@ function setup() {
     asCaller,
     invitedRecord,
     historicalReceipt,
+    quotationReceipt,
   };
 }
 
@@ -365,6 +371,21 @@ describe('confidential quotation command replays after closing', () => {
     await expect(put()).rejects.toMatchObject(invalid);
     await expect(put(2)).rejects.toMatchObject(invalid);
     await expect(withdraw(2)).rejects.toMatchObject(invalid);
+  });
+
+  it('rejects a relocated genesis on historical PUT retry even when the cached digest matches', async () => {
+    const link = { ...receiptLink(rfqId, quotationId, 1, receivedAt), receivedAt };
+    const original = { ...expected, revision: 1, receipt: link.receipt };
+    const { put, historicalReceipt, quotationReceipt, enqueue } = replaySetup(original);
+    const repository = new QuotationRepository();
+    historicalReceipt.mockImplementation(repository.historicalReceipt.bind(repository));
+    quotationReceipt.findFirst
+      .mockResolvedValueOnce(link)
+      .mockResolvedValueOnce({ ...link, seq: 37 })
+      .mockResolvedValue(null);
+    await expect(put()).resolves.toStrictEqual(original);
+    await expect(put()).rejects.toMatchObject(invalid);
+    expect(enqueue).not.toHaveBeenCalled();
   });
 
   it('rejects a corrupt historical digest even if the cached receipt agrees', async () => {
