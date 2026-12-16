@@ -108,6 +108,7 @@ function copyDeployment(stage, target, app) {
     const dir = join('node_modules', dep);
     const installed = manifest(join(target, dir));
     if (installed.name !== dep) throw new Error();
+    if (web && dep === 'next') verifyVersion(installed.version, expected.dependencies.next);
     if (dep.startsWith(WORKSPACE_SCOPE)) {
       // Resolve workspace:* from the repository, using only the app's declared dependency name.
       const workspace = manifest(

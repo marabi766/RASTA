@@ -94,7 +94,8 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild
     for (const name of Object.keys(manifest.dependencies)) {
       if (name === '@rasta/config') continue;
       const workspace = name.startsWith('@rasta/');
-      const version = workspace ? workspaceVersion(name) : undefined;
+      let version = workspace ? workspaceVersion(name) : undefined;
+      if (web && name === 'next') version = manifest.dependencies.next;
       put(join(deps, name, 'package.json'), JSON.stringify({ name, version }));
       if (workspace) put(join(deps, name, 'dist/index.js'));
     }
@@ -173,6 +174,12 @@ for (const [modules, services] of [
     const { pack, stage, output, runtime } = fixture(t, modules);
     const result = pack(modules);
     assert.equal(result.status, 0, result.stderr);
+    const next = join(runtime, 'web/node_modules/next/package.json');
+    const web = resolve(import.meta.dirname, '../apps/web/package.json');
+    assert.equal(
+      JSON.parse(readFileSync(next, 'utf8')).version,
+      JSON.parse(readFileSync(web, 'utf8')).dependencies.next,
+    );
     assert.deepEqual(
       readdirSync(runtime).sort(),
       ['web', 'api-gateway', ...services.map((name) => name + '-service')].sort(),
@@ -417,6 +424,7 @@ for (const app of ['web', 'api-gateway', 'procurement-service']) {
 }
 
 for (const [app, dependency] of [
+  ['web', 'next'],
   ['web', '@rasta/config'],
   ['api-gateway', '@rasta/contracts'],
   ['procurement-service', '@rasta/sealing'],
