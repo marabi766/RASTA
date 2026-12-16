@@ -3,7 +3,13 @@ import { rfqChainSchema, type RfqChain } from '../rfq/rfq-evidence.client';
 import { QUOTATION_SEALING } from './sealing';
 import { verifyReceipts } from './verify-receipts';
 
-const rfq = { id: `RFQ_${'1'.repeat(26)}`, organizationId: `ORG_${'2'.repeat(26)}` };
+const issuedAt = new Date('2026-03-19T10:00:00.123Z');
+const rfq = {
+  issuedAt,
+  quotationClosingAt: new Date(issuedAt.getTime() + 10),
+  id: `RFQ_${'1'.repeat(26)}`,
+  organizationId: `ORG_${'2'.repeat(26)}`,
+};
 const otherRfq = `RFQ_${'3'.repeat(26)}`;
 const first = `QOT_${'4'.repeat(26)}`;
 const second = `QOT_${'5'.repeat(26)}`;
@@ -12,16 +18,16 @@ const differentDigest = 'f'.repeat(64);
 
 /** Recompute even deliberately invalid histories so a digest check alone cannot reject them. */
 function evidence(
-  history: [string, number][] = [
+  history: [string, number, number?][] = [
     [first, 1],
     [second, 1],
     [first, 2],
   ],
 ): RfqChain {
   let head = genesis;
-  const links = history.map(([quotationId, revision], index) => {
+  const links = history.map(([quotationId, revision, offset = 0], index) => {
     const previousReceipt = head;
-    const receivedAt = new Date('2026-03-19T10:00:00.123Z');
+    const receivedAt = new Date(issuedAt.getTime() + offset);
     const facts = {
       revision,
       ciphertextSha256: 'a'.repeat(64),
@@ -72,6 +78,26 @@ describe('verifyReceipts', () => {
     expect(verifyReceipts(rfq, [], { ...empty, head: differentDigest })).toBe(false);
     expect(verifyReceipts(rfq, [], { ...empty, genesis: differentDigest })).toBe(false);
     expect(verifyReceipts(rfq, [], { ...empty, rfqId: otherRfq })).toBe(false);
+  });
+
+  it.each([-1, 10])('rejects a rehashed receipt outside the window at offset %i ms', (offset) => {
+    const audit = evidence([
+      [first, 1, offset],
+      [first, 2, 1],
+    ]);
+    expect(verifyReceipts(rfq, localRows(audit), audit)).toBe(false);
+  });
+
+  it('requires nondecreasing revision times per quotation even with interleaved suppliers', () => {
+    for (const offset of [1, 2]) {
+      const audit = evidence([
+        [first, 1],
+        [first, 2, 2],
+        [second, 1],
+        [first, 3, offset],
+      ]);
+      expect(verifyReceipts(rfq, localRows(audit), audit)).toBe(offset === 2);
+    }
   });
 
   it('rejects a consistent replacement history even if its links also replace the audit links', () => {

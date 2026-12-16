@@ -76,6 +76,7 @@ function fixture(forge = false) {
     organizationId,
     status: 'CLOSED',
     closedAt,
+    issuedAt: receivedAt,
     quotationClosingAt: closedAt,
     updatedAt: closedAt,
     cancelledAt: null as Date | null,
@@ -95,6 +96,7 @@ function fixture(forge = false) {
     ...sealed,
     sealVersion: sealed.version,
     receivedAt,
+    submittedAt: receivedAt,
     updatedAt: receivedAt,
     updatedBy: 'USR_SUBMITTER',
     withdrawnAt: null as Date | null,
@@ -331,6 +333,19 @@ async function expectRefusal(
 }
 
 describe('RFQ opening', () => {
+  it.each(['issuedAt', 'quotationClosingAt', 'closedAt', 'submittedAt', 'updatedAt'] as const)(
+    'refuses impossible %s before signing or unwrapping',
+    async (field) => {
+      const f = fixture();
+      if (field === 'closedAt') f.rfq.closedAt = new Date(closedAt.getTime() - 1);
+      else if (field === 'quotationClosingAt') f.rfq.quotationClosingAt = receivedAt;
+      else if (field === 'issuedAt') f.rfq.issuedAt = new Date(receivedAt.getTime() + 1);
+      else f.row[field] = new Date(receivedAt.getTime() + 1);
+      await expectRefusal(f);
+      expect(f.sign).not.toHaveBeenCalled();
+    },
+  );
+
   it('refuses to sign without a recorded closure', async () => {
     const f = fixture();
     Object.assign(f.rfq, { closedAt: null });

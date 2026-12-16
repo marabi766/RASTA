@@ -4,7 +4,7 @@ import { QUOTATION_RECEIPT_CHAIN_LIMIT } from '../config/env';
 import type { Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { AUDIT_SERVICE, type RfqChain, type RfqEvidenceSource } from '../rfq/rfq-evidence.client';
-import { verifyReceipts } from './verify-receipts';
+import { verifyReceipts, type ReceiptScope } from './verify-receipts';
 
 const UNION_ADMIN_ROLE = 'UNION_ADMIN';
 
@@ -20,14 +20,19 @@ interface ReceiptCheckDependencies {
  * locked RFQ before changing state. Return verified evidence for the locked comparison.
  */
 export async function checkReceipts(
-  rfq: Readonly<Pick<Rfq, 'id' | 'organizationId' | 'status'>>,
+  rfq: Readonly<ReceiptScope & Pick<Rfq, 'status'>>,
   { access, evidence, quotationReceipt }: ReceiptCheckDependencies,
 ): Promise<RfqChain> {
   currentActor();
   access.assertProcurementEnabled();
   const caller = access.assertRfqCaller();
   const { id, organizationId, status } = rfq;
-  const scope = { id, organizationId };
+  const scope = {
+    id,
+    organizationId,
+    issuedAt: rfq.issuedAt,
+    quotationClosingAt: rfq.quotationClosingAt,
+  };
   assertOwnedBy(scope, caller, 'Rfq');
   // ADR-066 § 4 excludes this role even when combined with a buyer grant.
   if (caller.roles.includes(UNION_ADMIN_ROLE)) throw RastaError.notFound('Rfq', id);
@@ -48,7 +53,7 @@ export async function checkReceipts(
 }
 
 export async function assertLocalReceipts(
-  scope: Pick<Rfq, 'id' | 'organizationId'>,
+  scope: ReceiptScope,
   quotationReceipt: ReceiptCheckDependencies['quotationReceipt'],
   audit: RfqChain,
 ): Promise<void> {

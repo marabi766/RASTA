@@ -52,7 +52,13 @@ function chain(count: number, rfqId = id): RfqChain {
 }
 
 function setup(count = 2) {
-  const rfq = { id, organizationId, status: 'CLOSED' };
+  const rfq = {
+    id,
+    organizationId,
+    status: 'CLOSED',
+    issuedAt: new Date('2031-01-10T07:00:00Z'),
+    quotationClosingAt: new Date('2031-01-10T08:00:00Z'),
+  };
   const audit = chain(count);
   const local = audit.links.map((link) => ({
     ...link,
@@ -211,6 +217,12 @@ describe('checkReceipts', () => {
       message: expect.not.stringContaining('private transport detail'),
     });
     expect(findMany).not.toHaveBeenCalled();
-    expect(rfq).toEqual({ id, organizationId, status: 'CLOSED' });
+    expect(rfq).toEqual({
+      id,
+      organizationId,
+      status: 'CLOSED',
+      issuedAt: new Date('2031-01-10T07:00:00Z'),
+      quotationClosingAt: new Date('2031-01-10T08:00:00Z'),
+    });
   });
 });

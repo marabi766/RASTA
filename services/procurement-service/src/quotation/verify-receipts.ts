@@ -3,6 +3,8 @@ import type { QuotationReceipt, Rfq } from '../generated/prisma';
 import type { RfqChain } from '../rfq/rfq-evidence.client';
 import { QUOTATION_SEALING } from './sealing';
 
+export type ReceiptScope = Pick<Rfq, 'id' | 'organizationId' | 'issuedAt' | 'quotationClosingAt'>;
+
 type LocalReceipt = Readonly<Omit<QuotationReceipt, 'eligibleAsOf'>>;
 
 /**
@@ -11,11 +13,12 @@ type LocalReceipt = Readonly<Omit<QuotationReceipt, 'eligibleAsOf'>>;
  * RfqEvidenceSource.fetchChain(rfq.organizationId, rfq.id) for this same RFQ.
  */
 export function verifyReceipts(
-  rfq: Pick<Rfq, 'id' | 'organizationId'>,
+  rfq: ReceiptScope,
   local: readonly LocalReceipt[],
   audit: RfqChain,
 ): boolean {
   if (
+    !(rfq.issuedAt < rfq.quotationClosingAt) ||
     audit.rfqId !== rfq.id ||
     audit.genesis !== QUOTATION_SEALING.genesisReceipt(rfq.id) ||
     local.length !== audit.links.length ||
@@ -26,22 +29,24 @@ export function verifyReceipts(
 
   // Sequence and the stored predecessor are not inputs to the receipt digest. Revisions
   // advance per quotation, even when other suppliers append receipts in between.
-  const revisions = new Map<string, number>();
+  const revisions = new Map<string, LocalReceipt>();
   let previous = audit.genesis;
   const links = [];
   for (const [index, row] of local.entries()) {
+    if (!row) return false;
     const link = audit.links[index];
+    const prior = revisions.get(row.quotationId);
     if (
-      !row ||
       !link ||
       row.organizationId !== rfq.organizationId ||
       row.rfqId !== rfq.id ||
       row.seq !== index + 1 ||
       row.seq !== link.seq ||
       row.quotationId !== link.quotationId ||
-      row.revision !== (revisions.get(row.quotationId) ?? 0) + 1 ||
+      row.revision !== (prior?.revision ?? 0) + 1 ||
       row.revision !== link.revision ||
-      !Number.isFinite(row.receivedAt.getTime()) ||
+      !(rfq.issuedAt <= row.receivedAt && row.receivedAt < rfq.quotationClosingAt) ||
+      (prior && row.receivedAt < prior.receivedAt) ||
       row.receivedAt.toISOString() !== link.receivedAt ||
       row.ciphertextSha256 !== link.ciphertextSha256 ||
       row.contentCommitment !== link.contentCommitment ||
@@ -51,7 +56,7 @@ export function verifyReceipts(
     ) {
       return false;
     }
-    revisions.set(row.quotationId, row.revision);
+    revisions.set(row.quotationId, row);
     previous = row.receipt;
     links.push({
       entryId: row.quotationId,

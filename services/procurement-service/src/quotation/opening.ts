@@ -98,11 +98,19 @@ export async function openingSnapshot(
   rows: Quotation[],
   audit: RfqChain,
 ): Promise<string> {
-  const latest = new Map(audit.links.map((link) => [link.quotationId, link]));
+  if (!rfq.closedAt || !(rfq.quotationClosingAt <= rfq.closedAt)) integrityFailure();
+  const first = new Map<string, string>();
+  const latest = new Map<string, RfqChain['links'][number]>();
+  for (const link of audit.links) {
+    if (link.revision === 1) first.set(link.quotationId, link.receivedAt);
+    latest.set(link.quotationId, link);
+  }
   const entries = rows.map((row) => {
     const link = latest.get(row.id);
     if (
       !link ||
+      first.get(row.id) !== row.submittedAt.toISOString() ||
+      (row.status === 'SUBMITTED' && row.updatedAt.getTime() !== row.receivedAt.getTime()) ||
       link.revision !== row.revision ||
       link.receivedAt !== row.receivedAt.toISOString() ||
       row.keyId !== rfq.keyId ||
