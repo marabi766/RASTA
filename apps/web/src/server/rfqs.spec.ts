@@ -3,9 +3,11 @@ import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
 import { fetchAggregation, fetchDemandAggregation } from './demands';
+import { globalRealmRoles } from './realm-roles';
+import { canIssueRfq } from './rfq-capability';
 import { fetchRfq, fetchRfqs } from './rfqs';
 import type { WebSession } from './session';
-import { UnresolvedSessionOrganization } from './session-organization';
+import { sessionRoles, UnresolvedSessionOrganization } from './session-organization';
 beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
@@ -131,14 +133,47 @@ it.each([
   expect((await fetchAggregation(both, aggregation.id)).kind).toBe('OK');
   expect(gateway).toHaveBeenCalledTimes(1);
 });
-it.each(['AUDITOR', 'SYSTEM_ADMIN'])('excludes %s despite other grants', async (role) => {
-  const excluded = {
-    ...session,
-    accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER', role]),
-  };
+it.each([
+  ['tenant auditor', actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER', 'AUDITOR'])],
+  [
+    'realm administrator',
+    actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER'], {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  ],
+] as const)('excludes %s despite other grants', async (_label, accessToken) => {
+  const excluded = { ...session, accessToken };
   const gateway = reply(rfq);
   expect((await fetchAggregations(excluded)).kind).toBe('FORBIDDEN');
   expect((await fetchRfq(excluded, rfq.id)).kind).toBe('FORBIDDEN');
+  for (const side of ['BUYER', 'SUPPLIER'] as const) {
+    expect((await fetchRfqs(excluded, side)).kind).toBe('FORBIDDEN');
+    expect((await fetchRfq(excluded, rfq.id, side)).kind).toBe('FORBIDDEN');
+  }
+  expect(gateway).not.toHaveBeenCalled();
+});
+it('does not elevate a pinned demand reader through a tenant SYSTEM_ADMIN or foreign grants', async () => {
+  const reader = {
+    ...session,
+    accessToken: actingAccessToken('ORG-B', [], {
+      org_ids: ['ORG-A', 'ORG-B'],
+      org_roles: [
+        'ORG-A:SYSTEM_ADMIN',
+        'ORG-A:PROCUREMENT_USER',
+        'ORG-B:ORGANIZATION_ADMIN',
+        'ORG-B:SUPPLIER',
+      ],
+    }),
+  };
+  const gateway = reply(rfq);
+  expect(globalRealmRoles(reader.accessToken)).toEqual([]);
+  const roles = sessionRoles(reader);
+  expect(roles).toContain('PROCUREMENT_USER');
+  expect(roles).not.toContain('ORGANIZATION_ADMIN');
+  expect(roles).not.toContain('SUPPLIER');
+  expect(canIssueRfq(reader)).toBe(false);
+  expect((await fetchRfqs(reader, 'SUPPLIER')).kind).toBe('FORBIDDEN');
+  expect((await fetchRfq(reader, rfq.id, 'SUPPLIER')).kind).toBe('FORBIDDEN');
   expect(gateway).not.toHaveBeenCalled();
 });
 it('rejects a bare response belonging to the other side', async () => {

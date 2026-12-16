@@ -298,7 +298,13 @@ it.each([
   member('ORG-A', 'SUPPLIER'),
   member('ORG-A', 'PROCUREMENT_USER'),
   member('ORG-A', 'ORGANIZATION_ADMIN', 'AUDITOR'),
-  member('ORG-A', 'ORGANIZATION_ADMIN', 'SYSTEM_ADMIN'),
+  {
+    ...buyer,
+    accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  },
+  member('ORG-A', 'PROCUREMENT_USER', 'SYSTEM_ADMIN'),
   member('ORG-B', 'ORGANIZATION_ADMIN'),
   { ...buyer, subject: 'another-person' },
 ])('rejects a stale buyer form after an authority change (case %#)', async (viewer) => {

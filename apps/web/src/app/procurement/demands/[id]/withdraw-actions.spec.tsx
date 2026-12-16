@@ -256,7 +256,12 @@ it.each([
   },
   { accessToken: actingAccessToken('ORG-BUYER', ['SUPPLIER']) },
   { accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER', 'AUDITOR']) },
-  { accessToken: actingAccessToken('ORG-BUYER', ['SYSTEM_ADMIN', 'PROCUREMENT_USER']) },
+  {
+    accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER'], {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  },
+  { accessToken: actingAccessToken('ORG-BUYER', ['SYSTEM_ADMIN', 'SUPPLIER']) },
   { accessToken: actingAccessToken('ORG-OTHER', ['PROCUREMENT_USER']) },
   { subject: 'other-user' },
 ])('rejects a changed principal, tenant or permission before any mutation (%#)', async (change) => {

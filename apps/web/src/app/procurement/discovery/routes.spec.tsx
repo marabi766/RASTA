@@ -70,6 +70,14 @@ function member(organizationId: string, ...roles: string[]): WebSession {
 }
 const buyer = member('ORG-A', 'PROCUREMENT_USER');
 const supplier = member('ORG-B', 'SUPPLIER');
+function platformMember(...tenantRoles: string[]): WebSession {
+  return {
+    ...buyer,
+    accessToken: actingAccessToken('ORG-A', tenantRoles, {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  };
+}
 const rfq = {
   id: 'RFQ-1',
   organizationId: 'ORG-A',
@@ -361,16 +369,8 @@ const renderDemand = (productId: string): Promise<string> => {
 it.each([
   ['unrelated', member('ORG-A', 'FLEET_MANAGER')],
   ['oversight', member('ORG-A', 'AUDITOR', 'PROCUREMENT_USER', 'SUPPLIER')],
-  ['platform', member('ORG-A', 'SYSTEM_ADMIN', 'ORGANIZATION_ADMIN', 'SUPPLIER')],
-  [
-    'global platform role',
-    {
-      ...buyer,
-      accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER', 'SUPPLIER'], {
-        realm_access: { roles: ['SYSTEM_ADMIN'] },
-      }),
-    },
-  ],
+  ['platform with issuer grants', platformMember('ORGANIZATION_ADMIN', 'SUPPLIER')],
+  ['platform with reader grants', platformMember('PROCUREMENT_USER', 'SUPPLIER')],
   ['lost membership', { ...buyer, organizationId: 'ORG-B' }],
   ['unresolved', { ...buyer, accessToken: 'invalid' }],
   ['unpinned', { ...buyer, organizationId: null, accessToken: actingAccessToken(null) }],
@@ -386,8 +386,10 @@ it.each([
 it.each([
   [buyer, 'supplier', 'SUPPLIER'],
   [supplier, 'buyer', 'BUYER'],
+  [member('ORG-A', 'PROCUREMENT_USER', 'SYSTEM_ADMIN'), 'supplier', 'SUPPLIER'],
+  [member('ORG-B', 'SUPPLIER', 'SYSTEM_ADMIN'), 'buyer', 'BUYER'],
 ] as const)(
-  'rejects the opposite side for $organizationId before list or detail reads',
+  'rejects the opposite side before list or detail reads (case %#)',
   async (actor, view, side) => {
     session.mockResolvedValue(actor);
     for (const tag of [{}, { ctx: pageContext(actor) }]) {
@@ -423,7 +425,7 @@ it('replaces all default grants and excludes oversight and platform roles before
     supplier,
     member('ORG-A', 'ORGANIZATION_ADMIN'),
     member('ORG-A', 'FLEET_MANAGER', 'OPERATOR', 'WORKSHOP', 'AUDITOR'),
-    member('ORG-A', 'FLEET_MANAGER', 'OPERATOR', 'WORKSHOP', 'SYSTEM_ADMIN'),
+    platformMember('FLEET_MANAGER', 'OPERATOR', 'WORKSHOP'),
   ]) {
     session.mockResolvedValue(actor);
     await expect(list()).rejects.toThrow('not found');
