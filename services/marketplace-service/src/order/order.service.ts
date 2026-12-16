@@ -191,6 +191,8 @@ export class OrderService {
               id: row.id,
               organizationId: row.organization_id,
               productId: row.product_id,
+              productStatus: row.product_status,
+              productName: row.product_name,
               unitPriceMinor: row.unit_price_minor,
               currency: row.currency,
               availableQuantity: row.available_quantity,
@@ -222,19 +224,6 @@ export class OrderService {
         // never disagree about when "now" was.
         const createdAt = new Date();
         const promisedDeliveryAt = new Date(createdAt.getTime() + priced.maxLeadTimeDays * DAY_MS);
-
-        // Product names are copied onto the line so a completed order still
-        // reads correctly after the product is renamed. Read across the tenant
-        // boundary because the products belong to the supplier.
-        const productNames = await runUnscoped(
-          'a line snapshots the supplier product name it was bought under',
-          () =>
-            tx.product.findMany({
-              where: { id: { in: priced.lines.map((line) => line.productId) } },
-              select: { id: true, name: true },
-            }),
-        );
-        const nameOf = new Map(productNames.map((row) => [row.id, row.name]));
 
         await runWithNestedTenantWrite(
           {
@@ -270,7 +259,7 @@ export class OrderService {
                     lineTotalMinor: line.lineTotalMinor,
                     currency: line.currency,
                     offerVersion: line.offerVersion,
-                    productName: nameOf.get(line.productId) ?? line.productId,
+                    productName: line.productName,
                   })),
                 },
               },

@@ -493,6 +493,50 @@ describe('order API', () => {
       },
     );
 
+    it('hides an archived product after display, refuses fresh orders and preserves replay', async () => {
+      const offerId = await publishOffer({ quantity: 10 });
+      const authorization = `Bearer ${buyer(buyerOrg)}`;
+      const post = (key: string) =>
+        request(http)
+          .post('/v1/orders')
+          .set('authorization', authorization)
+          .set('idempotency-key', key)
+          .send({ lines: [{ offerId, offerVersion: 1, quantity: 2 }] });
+      const originalKey = apiKey('before-archive');
+      const first = await post(originalKey).expect(201);
+      const productId = first.body.lines[0].productId as string;
+      const compare = () =>
+        request(http).get(`/v1/products/${productId}/offers`).set('authorization', authorization);
+      const displayed = await compare().expect(200);
+      expect(displayed.body.items).toEqual([expect.objectContaining({ id: offerId, version: 1 })]);
+
+      const archivedName = 'قطعه بایگانی شده';
+      await runUnscoped('the fixture archives the supplier product after display', () =>
+        harness.prisma.client.product.update({
+          where: { id: productId, organizationId: supplierOrg },
+          data: { status: 'ARCHIVED', name: archivedName },
+        }),
+      );
+      await compare().expect(200, { items: [] });
+
+      const freshKey = apiKey('after-archive');
+      const before = await effects(freshKey, [offerId]);
+      const start = jest.spyOn(harness.app.get(OrderSagaClient), 'start');
+      try {
+        const refused = await post(freshKey).expect(404);
+        expect(refused.body.code).toBe('NOT_FOUND');
+        expectNotDisclosed(refused.body, [supplierOrg, archivedName, '250000', '500000']);
+        expect(start).not.toHaveBeenCalled();
+        expect(await effects(freshKey, [offerId])).toEqual(before);
+      } finally {
+        start.mockRestore();
+      }
+
+      const replay = await post(originalKey).expect(201);
+      expect(replay.body).toEqual(first.body);
+      expect(await effects(freshKey, [offerId])).toEqual(before);
+    });
+
     it('commits one priced reservation and replays only for the original buyer after standing changes', async () => {
       const offerId = await publishOffer({ price: '250000', quantity: 10 });
       const key = apiKey('api-replay');

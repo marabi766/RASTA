@@ -20,11 +20,13 @@ import { RastaError } from '@rasta/nest-common';
  * charged is the row's, and the row is the one the buyer saw.
  */
 
-/** The subset of an `Offer` row a price depends on. */
+/** The offer and product fields locked together for placement. */
 export interface PriceableOffer {
   readonly id: string;
   readonly organizationId: string;
   readonly productId: string;
+  readonly productStatus: string;
+  readonly productName: string;
   readonly unitPriceMinor: bigint;
   readonly currency: string;
   readonly availableQuantity: number;
@@ -45,6 +47,7 @@ export interface RequestedLine {
 export interface PricedLine {
   readonly offerId: string;
   readonly productId: string;
+  readonly productName: string;
   readonly quantity: number;
   readonly unitPriceMinor: bigint;
   readonly lineTotalMinor: bigint;
@@ -103,13 +106,7 @@ export function priceOrder(
     seen.add(line.offerId);
 
     const offer = offers.get(line.offerId);
-    if (!offer) {
-      // 404 rather than 422: an offer that is not published is, to this
-      // buyer, an offer that does not exist.
-      throw RastaError.notFound('Offer');
-    }
-
-    if (offer.status !== 'PUBLISHED') {
+    if (!offer || offer.status !== 'PUBLISHED' || offer.productStatus !== 'ACTIVE') {
       throw RastaError.notFound('Offer');
     }
 
@@ -169,6 +166,7 @@ export function priceOrder(
     lines.push({
       offerId: offer.id,
       productId: offer.productId,
+      productName: offer.productName,
       quantity: line.quantity,
       unitPriceMinor: offer.unitPriceMinor,
       lineTotalMinor: lineTotal,

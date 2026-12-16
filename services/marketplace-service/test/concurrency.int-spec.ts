@@ -12,7 +12,7 @@ import {
   wire,
   type Wiring,
 } from './helpers';
-import type { PrismaService } from '../src/prisma/prisma.service';
+import type { ExtendedPrismaClient, PrismaService } from '../src/prisma/prisma.service';
 
 /**
  * What happens when two requests arrive at once.
@@ -167,8 +167,12 @@ describe('concurrency (real database)', () => {
   /** What an order could have written: the offer's availability, its lines, the buyer's events. */
   async function footprint(offerId: string) {
     return runUnscoped('the suite reads what a refused order must not have written', async () => {
-      const offer = await prisma.client.offer.findUniqueOrThrow({ where: { id: offerId } });
-      const lines = await prisma.client.orderLine.count({ where: { offerId } });
+      const offer = await prisma.client.offer.findUniqueOrThrow({
+        where: { id: offerId, organizationId: org.supplier },
+      });
+      const lines = await prisma.client.orderLine.count({
+        where: { offerId, organizationId: org.buyer },
+      });
       const events = await prisma.client.outboxMessage.count({
         where: { organizationId: org.buyer },
       });
@@ -177,17 +181,16 @@ describe('concurrency (real database)', () => {
   }
 
   /**
-   * Resolves once another backend of this database is waiting on a row lock —
-   * the barrier that makes the interleaving below real rather than hoped for.
+   * Wait for a backend blocked specifically by this transaction. Unrelated
+   * tests waiting on their own locks cannot satisfy the barrier.
    */
-  function lockWaiter(): Promise<true> {
+  function lockWaiter(tx: ExtendedPrismaClient): Promise<true> {
     return waitFor(
-      'a transaction waiting on the offer row lock',
+      'a transaction waiting on this row lock',
       async () => {
-        const [row] = await prisma.client.$queryRaw<{ waiting: bigint }[]>`
-          SELECT count(*) AS waiting FROM pg_stat_activity
-           WHERE datname = current_database() AND wait_event_type = 'Lock'
-             AND query LIKE '%FOR UPDATE%'`;
+        const [row] = await tx.$queryRaw<{ waiting: bigint }[]>`
+          SELECT count(*) AS waiting FROM pg_locks
+           WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))`;
         return (row?.waiting ?? 0n) > 0n ? (true as const) : null;
       },
       10_000,
@@ -243,6 +246,56 @@ describe('concurrency (real database)', () => {
     expect(order.totalAmountMinor).toBe('350000');
   });
 
+  it('refuses placement waiting behind an archive without reserving stock or publishing', async () => {
+    const { productId, offerId } = await publishOffer(wiring, org.supplier);
+    const before = await footprint(offerId);
+    let placing: Promise<unknown> | undefined;
+    await asSupplier(() =>
+      prisma.transaction(async (tx) => {
+        await tx.product.update({
+          where: { id: productId, organizationId: org.supplier },
+          data: { status: 'ARCHIVED' },
+        });
+        placing = asBuyer(() =>
+          wiring.orders.place(
+            { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
+            key('behind-archive'),
+          ),
+        ).catch((error: unknown) => error);
+        await lockWaiter(tx);
+      }),
+    );
+    expect(await placing).toMatchObject({ code: 'NOT_FOUND' });
+    expect(await footprint(offerId)).toEqual(before);
+  });
+
+  it('holds the product through placement and keeps its snapshot after a waiting archive', async () => {
+    const name = 'واشر';
+    const { productId, offerId } = await publishOffer(wiring, org.supplier, { name });
+    let archiving: Promise<unknown> | undefined;
+    const order = await asBuyer(() =>
+      wiring.orders.place(
+        { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
+        key('ahead-of-archive'),
+        async (tx) => {
+          archiving = asSupplier(() =>
+            prisma.transaction((client) =>
+              client.product.update({
+                where: { id: productId, organizationId: org.supplier },
+                data: { status: 'ARCHIVED', name: 'واشر بایگانی شده' },
+              }),
+            ),
+          );
+          await lockWaiter(tx);
+        },
+      ),
+    );
+    expect(await archiving).toMatchObject({ status: 'ARCHIVED' });
+    const after = await asBuyer(() => wiring.orders.get(order.id));
+    expect(after.lines[0]).toMatchObject({ productName: name, unitPriceMinor: '250000' });
+    expect(after.totalAmountMinor).toBe('250000');
+  });
+
   it('refuses an order that waited on a reprice holding the offer lock (reprice first)', async () => {
     const { offerId } = await publishOffer(wiring, org.supplier, { unitPriceMinor: '100000' });
     const before = await footprint(offerId);
@@ -251,14 +304,14 @@ describe('concurrency (real database)', () => {
     // The reprice's last statement runs under its offer lock: the order starts
     // there, blocks on the same row, and is let through only by the commit.
     await asSupplier(() =>
-      wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '120000' }, async () => {
+      wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '120000' }, async (tx) => {
         placing = asBuyer(() =>
           wiring.orders.place(
             { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
             key('behind-reprice'),
           ),
         ).catch((error: unknown) => error);
-        await lockWaiter();
+        await lockWaiter(tx);
       }),
     );
 
@@ -274,13 +327,13 @@ describe('concurrency (real database)', () => {
       wiring.orders.place(
         { lines: [{ offerId, offerVersion: 1, quantity: 1 }] },
         key('ahead-of-reprice'),
-        async () => {
+        async (tx) => {
           // The order's last statement, under its offer lock: the reprice
           // blocks on `updateOffer`'s own FOR UPDATE of the same row.
           repricing = asSupplier(() =>
             wiring.catalogue.updateOffer(offerId, { unitPriceMinor: '130000' }),
           );
-          await lockWaiter();
+          await lockWaiter(tx);
         },
       ),
     );

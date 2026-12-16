@@ -48,25 +48,32 @@ export class OrderRepository {
    * Raw SQL because Prisma has no expression for `FOR UPDATE`, and the whole
    * correctness of concurrent ordering rests on it: without the lock, two
    * requests both read `availableQuantity: 1` and both succeed.
+   * FOR SHARE keeps product status and the name snapshot stable until commit
+   * while allowing orders for different offers of the same product to proceed.
    *
    * Crosses the tenant guard deliberately: a buyer prices offers belonging to
    * a *supplier*, so scoping this read to the caller would return nothing and
    * make the marketplace unable to sell anything.
    */
-  async lockOffers(tx: ExtendedPrismaClient, offerIds: readonly string[]) {
+  async lockOffers(
+    tx: ExtendedPrismaClient,
+    offerIds: readonly string[],
+  ): Promise<LockedOfferRow[]> {
     const ordered = [...new Set(offerIds)].sort();
     if (ordered.length === 0) return [];
 
     return runUnscoped(
       'a buyer prices offers owned by suppliers; the object-level check is in pricing and access',
       () => tx.$queryRaw<LockedOfferRow[]>`
-        SELECT id, organization_id, product_id, unit_price_minor, currency,
-               available_quantity, minimum_quantity, version, status::text AS status,
-               lead_time_days
-        FROM "offer"
-        WHERE id = ANY(${ordered}::text[])
-        ORDER BY id
-        FOR UPDATE
+        SELECT o.id, o.organization_id, o.product_id, o.unit_price_minor, o.currency,
+               o.available_quantity, o.minimum_quantity, o.version, o.status::text AS status,
+               o.lead_time_days, p.status::text AS product_status, p.name AS product_name
+        FROM "offer" o
+        JOIN "product" p ON p.id = o.product_id
+        WHERE o.id = ANY(${ordered}::text[])
+        ORDER BY o.id
+        FOR UPDATE OF o
+        FOR SHARE OF p
       `,
     );
   }
@@ -620,6 +627,8 @@ export interface LockedOfferRow {
   id: string;
   organization_id: string;
   product_id: string;
+  product_status: string;
+  product_name: string;
   unit_price_minor: bigint;
   currency: string;
   available_quantity: number;

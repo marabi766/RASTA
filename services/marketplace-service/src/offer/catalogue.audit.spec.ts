@@ -69,6 +69,7 @@ function harness(existingOffer = offerRow()) {
       findUnique: jest.fn(async () => ({ id: 'PRD_1', status: 'ACTIVE' })),
     },
     offer: {
+      findMany: jest.fn(async () => []),
       create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
         minimumQuantity: 1,
         version: 1,
@@ -253,6 +254,16 @@ describe('updateOffer — audit', () => {
   });
 });
 
+it('compares only published offers for active products across suppliers', async () => {
+  const h = harness();
+  await asSupplier(() => h.service.offersFor('PRD_1', 'PRICE_ASC'));
+  expect(h.tx.offer.findMany).toHaveBeenCalledWith(
+    expect.objectContaining({
+      where: { productId: 'PRD_1', status: 'PUBLISHED', product: { status: 'ACTIVE' } },
+    }),
+  );
+});
+
 describe('supplier catalogue edits', () => {
   it('refuses a foreign offer before mutating stock, price history or outbox', async () => {
     const h = harness(offerRow({ organizationId: 'ORG_OTHER' }));
@@ -267,7 +278,7 @@ describe('supplier catalogue edits', () => {
   });
 
   it('retains the agreed order price and requires the new version on subsequent purchases', async () => {
-    const initial = offerRow();
+    const initial = { ...offerRow(), productStatus: 'ACTIVE', productName: 'واشر' };
     const catalogue = new Map([[initial.id, initial]]);
     const line = { offerId: initial.id, offerVersion: initial.version, quantity: 2 };
     const placed = priceOrder([line], catalogue);

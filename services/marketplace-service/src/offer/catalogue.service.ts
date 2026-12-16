@@ -187,7 +187,7 @@ export class CatalogueService {
 
     const rows = await runUnscoped('a buyer compares offers across suppliers', () =>
       this.prisma.client.offer.findMany({
-        where: { productId, status: 'PUBLISHED' },
+        where: { productId, status: 'PUBLISHED', product: { status: 'ACTIVE' } },
         orderBy: orderingFor(sort),
       }),
     );

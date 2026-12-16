@@ -414,7 +414,6 @@ describe('POST /orders — supplier standing at placement', () => {
     };
     const tx = {
       ...table.tx,
-      product: { findMany: jest.fn().mockResolvedValue([]) },
       order: { create: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
     };
     const prisma = {
@@ -424,6 +423,8 @@ describe('POST /orders — supplier standing at placement', () => {
       id: 'OFR_1',
       organization_id: seller,
       product_id: 'PRD_1',
+      product_status: 'ACTIVE',
+      product_name: 'واشر',
       unit_price_minor: 200n,
       currency: 'IRR',
       available_quantity: 3,
@@ -521,6 +522,31 @@ describe('POST /orders — supplier standing at placement', () => {
       organizationId: seller,
     });
     h.expectNoEffects();
+  });
+
+  it('refuses a product archived after display before supplier checks or any reservation', async () => {
+    const h = placement();
+    h.offer.product_status = 'ARCHIVED';
+    await expect(h.place()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(h.request).not.toHaveBeenCalled();
+    h.expectNoEffects();
+  });
+
+  it('replays a committed order after archival without pricing or reserving again', async () => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    const committed = await h.place();
+    expect(h.create.mock.calls[0]?.[0].data.lines.create).toEqual([
+      expect.objectContaining({ productName: 'واشر', lineTotalMinor: 400n }),
+    ]);
+    h.offer.product_status = 'ARCHIVED';
+    h.offer.product_name = 'واشر بایگانی شده';
+    await expect(h.place()).resolves.toEqual(committed);
+    expect(h.repository.lockOffers).toHaveBeenCalledTimes(1);
+    expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
+    expect(h.create).toHaveBeenCalledTimes(1);
+    expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+    expect(h.saga.start.mock.calls).toEqual([[committed.id], [committed.id]]);
   });
 
   it('refuses a stale price before asking for eligibility or reserving stock', async () => {
