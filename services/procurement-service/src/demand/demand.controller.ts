@@ -156,6 +156,7 @@ export class DemandController {
   ): Promise<DemandView> {
     this.access.assertBuyer();
     const key = idempotentRequest(headers);
+    await this.demands.assertDemandVisible(id);
     const { result } = await this.idempotency.execute<DemandView>(
       WITHDRAW_DEMAND_ENDPOINT,
       key,
@@ -240,13 +241,14 @@ export class AggregationController {
   ): Promise<AggregationView> {
     this.access.assertRfqIssuer();
     const key = idempotentRequest(headers);
+    await this.demands.assertIssuerAggregationVisible(id);
     const { result } = await this.idempotency.execute<AggregationView>(
       CANCEL_AGGREGATION_ENDPOINT,
       key,
       { id, ...dto },
       200,
       (fence) => this.demands.cancelAggregation(id, dto, fence),
-      (stored) => this.demands.assertCancellationVisible(stored.id),
+      (stored) => this.demands.assertIssuerAggregationVisible(stored.id),
     );
     return result;
   }

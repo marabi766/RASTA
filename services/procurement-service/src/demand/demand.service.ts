@@ -315,11 +315,10 @@ export class DemandService {
   }
 
   /**
-   * Whether the caller may still cancel this aggregation's way: the rule a fresh cancellation
-   * applies (the issuer's roles, the caller's own organization), checked before a stored answer is
-   * replayed.
+   * Cancellation and RFQ issuance require the issuer's role and ownership before key lookup.
+   * Leave status and version to fresh commands so a retry can see its own completed operation.
    */
-  async assertCancellationVisible(id: string): Promise<void> {
+  async assertIssuerAggregationVisible(id: string): Promise<void> {
     const acting = this.access.assertRfqIssuer();
     const aggregation = await this.repository.findAggregation(id);
     if (!aggregation) throw RastaError.notFound('DemandAggregation', id);

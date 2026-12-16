@@ -357,13 +357,14 @@ it.each([
     status: 201,
   },
 ])(
-  'denies fresh, conflicting and replayed keys before storage after grant loss on $url',
+  'checks current grants and ownership before fresh, conflicting and replayed keys on $url',
   async ({ url, role, body, changed, id, status }) => {
     const roles = [role];
     const existing = 'existing-key';
+    const duplicate = Object.assign(new Error('duplicate'), { code: 'P2002' });
     const idempotencyKey = {
       create: jest.fn(async ({ data }: { data: { key: string } }) => {
-        if (data.key === existing) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+        if (data.key === existing) throw duplicate;
       }),
       findFirst: jest.fn().mockResolvedValue({
         state: 'COMPLETED',
@@ -386,7 +387,8 @@ it.each([
       { now: async () => new Date() },
     );
     const execute = jest.spyOn(store, 'execute');
-    const app = await startApp(enabled, { ...buyer, roles }, { grants, store });
+    const context = { ...buyer, roles, path: url };
+    const app = await startApp(enabled, context, { grants, store });
     try {
       const api = request(app.getHttpServer());
       const send = (key: string, dto: object) =>
@@ -411,14 +413,53 @@ it.each([
           expect(response.text).not.toContain(demand.note);
         }
       }
+      const demands = jest.mocked(app.get(DemandRepository));
+      for (const repo of [demands, app.get(AggregationSettingRepository)]) {
+        for (const operation of Object.values(repo)) expect(operation).not.toHaveBeenCalled();
+      }
+      const find = id === demand.id ? demands.findDemand : demands.findAggregation;
+      if (id) {
+        roles.splice(0, roles.length, role);
+        const resource = id === demand.id ? 'DemandRequest' : 'DemandAggregation';
+        for (const [key, dto] of [
+          [existing, changed],
+          ['fresh-key', body],
+          [existing, body],
+        ] as const) {
+          Object.assign(context, { organizationId: 'ORG-B', organizationIds: ['ORG-B'] });
+          const foreign = await send(key, dto).expect(404);
+          Object.assign(context, {
+            organizationId: buyer.organizationId,
+            organizationIds: buyer.organizationIds,
+          });
+          find.mockResolvedValueOnce(null);
+          const missing = await send(key, dto).expect(404);
+          for (const response of [foreign, missing]) {
+            expect(response.body).toStrictEqual({
+              code: 'NOT_FOUND',
+              message: `${resource} not found`,
+              path: url,
+              correlationId: expect.any(String),
+              timestamp: expect.any(String),
+            });
+          }
+        }
+        expect(find).toHaveBeenCalledWith(id);
+      }
       expect(execute).not.toHaveBeenCalled();
       expect(transaction).not.toHaveBeenCalled();
-      for (const repo of [
-        idempotencyKey,
-        app.get(DemandRepository),
-        app.get(AggregationSettingRepository),
-      ]) {
-        for (const operation of Object.values(repo)) expect(operation).not.toHaveBeenCalled();
+      for (const operation of Object.values(idempotencyKey))
+        expect(operation).not.toHaveBeenCalled();
+
+      if (id) {
+        // Visibility can change between the initial read and replay of a completed claim.
+        idempotencyKey.create.mockImplementationOnce(async () => {
+          find.mockResolvedValueOnce(null);
+          throw duplicate;
+        });
+        const denied = await send(existing, body).expect(404);
+        expect(denied.text).not.toContain(demand.note);
+        expect(execute).toHaveBeenCalledTimes(1);
       }
     } finally {
       await app.close();
