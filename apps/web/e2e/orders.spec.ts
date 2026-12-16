@@ -106,11 +106,16 @@ test.describe('placing an order through the live stack', () => {
   }
 
   /** What the service says to an order for these offers, reduced to what must not differ. */
-  async function answerTo(request: APIRequestContext, token: string, offerId: string) {
+  async function answerTo(
+    request: APIRequestContext,
+    token: string,
+    offerId: string,
+    quantity = MINIMUM,
+  ) {
     const offerVersion = await versionOf(request, token, offerId);
     const response = await request.post(gatewayUrl('/v1/orders'), {
       headers: headers(token, `e2e-${randomUUID()}`),
-      data: { lines: [{ offerId, offerVersion, quantity: MINIMUM }] },
+      data: { lines: [{ offerId, offerVersion, quantity }] },
     });
     const body = (await response.json()) as { code?: string; message?: string };
     return { status: response.status(), code: body.code, message: body.message };
@@ -118,7 +123,7 @@ test.describe('placing an order through the live stack', () => {
 
   let placedId = '';
 
-  test('the buyer sees the form without its own offer, is refused below the minimum, and then places the order', async ({
+  test('the form excludes the buyer’s own offer and sends only the order at the minimum', async ({
     browser,
     request,
   }) => {
@@ -146,23 +151,34 @@ test.describe('placing an order through the live stack', () => {
     await expect(form).toContainText('به بانک واقعی وصل نیست');
     await expect(form).not.toContainText(/پرداخت امن|درگاه/);
 
-    // Below the supplier's minimum: refused by the service, kept on the form.
+    // Count the portal POST through the successful redirect as a positive control.
+    let submissions = 0;
+    page.on('request', (sent) => {
+      if (sent.method() === 'POST' && new URL(sent.url()).pathname === `/marketplace/${PRODUCT}`) {
+        submissions++;
+      }
+    });
+    const quantity = form.locator('input[name="quantity"]');
+    const submit = form.getByRole('button', { name: 'ثبت سفارش' });
     await form.locator('select[name="offerId"]').selectOption(OTHER_OFFER);
-    await form.locator('input[name="quantity"]').fill('1');
-    await form.getByRole('button', { name: 'ثبت سفارش' }).click();
-
-    // The portal's own sentence for the service's one business-rule code; the
-    // service's English (which names the offer and the live minimum) is not shown.
-    await expect(page.getByText(/سفارش با شرایط کنونی این پیشنهاد جور نیست/)).toBeVisible();
+    await quantity.fill('1');
+    await expect(submit).toBeDisabled();
+    await expect(form).toContainText('عدد صحیح از ۱۰ تا');
+    await expect(form.getByText(/جمع برآوردی:/)).toHaveCount(0);
+    await quantity.press('Enter');
     await expect(page.getByText(/minimum quantity/i)).toHaveCount(0);
     await expect(page).toHaveURL(new RegExp(`/marketplace/${PRODUCT}$`));
     await expect(form.locator('select[name="offerId"]')).toHaveValue(OTHER_OFFER);
     // And nothing was placed.
     expect(await orderIds(request, session.accessToken, 'BUYER')).toEqual(before);
+    expect(submissions).toBe(0);
 
     // At the minimum, in Persian digits as a person on a Persian keyboard types it.
-    await form.locator('input[name="quantity"]').fill('۱۰');
-    await form.getByRole('button', { name: 'ثبت سفارش' }).click();
+    await quantity.fill('۱۰');
+    await expect(submit).toBeEnabled();
+    const total = formatMoney((UNIT_PRICE * BigInt(MINIMUM)).toString());
+    await expect(form).toContainText(`جمع برآوردی: ${total}`);
+    await submit.click();
 
     // The order's page, with the flash its own write earned, bound to this organization (PR 405 r2 F2).
     await expect(page).toHaveURL(
@@ -170,6 +186,9 @@ test.describe('placing an order through the live stack', () => {
     );
     placedId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop() ?? '');
     expect(placedId).not.toBe('');
+    expect(submissions).toBe(1);
+    const after = await orderIds(request, session.accessToken, 'BUYER');
+    expect(after.filter((id) => !before.includes(id))).toEqual([placedId]);
 
     await expect(page.getByText(/سفارش ثبت شد/)).toBeVisible();
     const main = page.locator('main');
@@ -177,7 +196,7 @@ test.describe('placing an order through the live stack', () => {
     await expect(main).toContainText(ORDER_STATUS_LABELS.PENDING!);
     // Priced by the service, not by the page: the total the portal shows is the
     // one the service holds, read back below.
-    await expect(main).toContainText(formatMoney((UNIT_PRICE * BigInt(MINIMUM)).toString()));
+    await expect(main).toContainText(total);
     await expect(main).not.toContainText(/پرداخت شد|پذیرفته شد/);
 
     const read = await request.get(gatewayUrl(`/v1/orders/${placedId}`), {
@@ -198,6 +217,23 @@ test.describe('placing an order through the live stack', () => {
     await context.close();
   });
 
+  test('the API independently refuses a quantity below the supplier minimum', async ({
+    request,
+    browser,
+  }) => {
+    const context = await browser.newContext();
+    const buyer = await installLiveSession(context, 'orgAdmin');
+    const before = await orderIds(request, buyer.accessToken, 'BUYER');
+    const answer = await answerTo(request, buyer.accessToken, OTHER_OFFER, 1);
+    expect(answer).toMatchObject({
+      status: 422,
+      code: 'BUSINESS_RULE_VIOLATION',
+      message: expect.stringMatching(/minimum quantity/i),
+    });
+    expect(await orderIds(request, buyer.accessToken, 'BUYER')).toEqual(before);
+    await context.close();
+  });
+
   test('the service replays an order placed twice under one key, which is what a repeated submit relies on', async ({
     request,
     browser,
@@ -205,6 +241,7 @@ test.describe('placing an order through the live stack', () => {
     const context = await browser.newContext();
     const session = await installLiveSession(context, 'orgAdmin');
     const key = `e2e-${randomUUID()}`;
+    const before = await orderIds(request, session.accessToken, 'BUYER');
     const offerVersion = await versionOf(request, session.accessToken, OTHER_OFFER);
     const send = () =>
       request.post(gatewayUrl('/v1/orders'), {
@@ -221,7 +258,7 @@ test.describe('placing an order through the live stack', () => {
 
     // One order for the key, not two: the buyer's list holds it once.
     const ids = await orderIds(request, session.accessToken, 'BUYER');
-    expect(ids.filter((id) => id === firstId)).toHaveLength(1);
+    expect(ids.filter((id) => !before.includes(id))).toEqual([firstId]);
     await context.close();
   });
 

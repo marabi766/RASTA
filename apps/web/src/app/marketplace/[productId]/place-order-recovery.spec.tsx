@@ -5,6 +5,7 @@ import { refuseBeforeBody } from '@/server/request-gate';
 import { sealSession, type WebSession } from '@/server/session';
 import type { Offer } from '@/server/marketplace';
 
+import { formatMoney } from '@/lib/format';
 import {
   markAccountOpen,
   purgeAllUnresolvedOrders,
@@ -265,9 +266,35 @@ it.each([
   expect(stored()).toBeNull();
 });
 
-it('removes the entry and its stale stamp after a definite version refusal', async () => {
+it('blocks even a form submit below the minimum, then sends the Persian minimum once', async () => {
+  const { container } = loadPage({ offers: [{ ...OFFER, minimumQuantity: 10 }] });
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
+  const quantity = screen.getByRole('textbox');
+  const button = screen.getByRole('button', { name: 'ثبت سفارش' });
+  fireEvent.change(quantity, { target: { value: '1' } });
+  expect(button).toBeDisabled();
+  // Exercise the form's submit guard independently of the disabled button.
+  await retry(container);
+  expect(submit).not.toHaveBeenCalled();
+  expect(stored()).toBeNull();
+
+  fireEvent.change(quantity, { target: { value: '۱۰' } });
+  expect(button).toBeEnabled();
+  expect(container).toHaveTextContent(`جمع برآوردی: ${formatMoney('3000000')}`);
+  submit.mockRejectedValueOnce(new Error('lost response'));
+  await act(async () => {
+    fireEvent.click(button);
+  });
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(stored()).toMatchObject({
+    submissionId: PAGE_KEY,
+    values: { ...UNCONFIRMED.values, quantity: '10' },
+  });
+});
+
+it('discards a definitively stale stamp and requires a new choice at the refreshed price', async () => {
   submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
-  const { container } = loadPage();
+  const { container, unmount } = loadPage();
   await fillAndSend(container);
   expect(container).toHaveTextContent(OFFER_CHANGED_MESSAGE);
   expect(container).toHaveTextContent('COR_STALE');
@@ -277,6 +304,28 @@ it('removes the entry and its stale stamp after a definite version refusal', asy
     '/marketplace/PRD_1',
   );
   expect(stored()).toBeNull();
+  unmount();
+
+  const refreshed = loadPage({
+    submissionId: KEY,
+    offers: [{ ...OFFER, version: 2, unitPriceMinor: '500000' }],
+    offerStamps: { [OFFER.id]: 'stamp-new' },
+  });
+  const button = screen.getByRole('button', { name: 'ثبت سفارش' });
+  expect(button).toBeDisabled();
+  expect(submit).toHaveBeenCalledTimes(1);
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '۳' } });
+  expect(refreshed.container).toHaveTextContent(`جمع برآوردی: ${formatMoney('1500000')}`);
+  expect(button).toBeEnabled();
+  submit.mockRejectedValueOnce(new Error('lost response'));
+  await act(async () => {
+    fireEvent.click(button);
+  });
+  expect(submit).toHaveBeenCalledTimes(2);
+  const sent = submit.mock.calls[1]![1];
+  expect(sent.get('submission')).toBe(KEY);
+  expect(sent.get('offerStamp:OFR_1')).toBe('stamp-new');
 });
 
 describe('the record is a precondition of sending, and logout is final (r6)', () => {
@@ -398,8 +447,11 @@ describe('an unresolved order survives a navigation (F1)', () => {
     expect(screen.getByText(/ممکن است سفارش ثبت شده باشد/)).toBeInTheDocument();
     submit.mockResolvedValueOnce({ ...UNCONFIRMED, submissionId: PAGE_KEY, retryRefused: true });
     await retry(first.container);
+    expect(submit).toHaveBeenCalledTimes(2);
     const form = submit.mock.calls[1]![1];
     expect(form.get('submission')).toBe(PAGE_KEY);
+    expect(form.get('offerId')).toBe(OFFER.id);
+    expect(form.get('quantity')).toBe('3');
     expect(form.get('offerStamp:OFR_1')).toBe('stamp-OFR_1');
     expect(stored()).toMatchObject({ submissionId: PAGE_KEY, values: UNCONFIRMED.values });
   });
