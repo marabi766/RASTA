@@ -1,9 +1,12 @@
 /**
  * @jest-environment node
  */
+import { runAttachDocument } from '@/app/assets/[id]/document-runner';
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import {
   EMPTY_ATTACH_DOCUMENT_FORM,
   FILE_FIELD,
+  UPLOAD_TOKEN_FIELD,
   type DocumentKind,
 } from '@/lib/asset-document-fields';
 import { withForgedMac } from '@/test/forged-token';
@@ -32,8 +35,11 @@ import {
   uploadDocument,
 } from './asset-documents';
 import { GENERIC_REFUSAL_MESSAGE } from './write';
+import { mintSubmissionId, SUBMISSION_FIELD } from './submission';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
+
+jest.mock('@/server/current-session', () => ({ currentSession: async () => SESSION }));
 
 /**
  * The attach-document command: who is offered the form, what a person may type
@@ -81,7 +87,7 @@ const SIGNED_URL =
 
 const FORM = {
   ...EMPTY_ATTACH_DOCUMENT_FORM,
-  kind: 'OWNERSHIP_TITLE',
+  kind: 'OWNERSHIP_TITLE' as const,
   title: 'سند مالکیت لودر',
 };
 
@@ -344,7 +350,16 @@ const intent = () =>
     expiresAt: '2026-10-05T10:00:00.000Z',
     maxBytes: 8,
   });
-const registered = () => json(201, { id: 'DOC_1', scanState: 'PENDING' });
+const registration = {
+  id: 'DOC_1',
+  organizationId: SESSION.organizationId,
+  documentClass: 'OTHER',
+  ownerResourceType: 'Asset',
+  ownerResourceId: ASSET,
+  scanState: 'PENDING',
+};
+const registered = (documentClass = registration.documentClass) =>
+  json(201, { ...registration, documentClass });
 
 const FILE = new File(['%PDF-1.7'], 'title.pdf', { type: 'application/pdf' });
 
@@ -362,6 +377,112 @@ const upload = (
     fetchImpl: g.fetchImpl,
     storageFetchImpl: s.fetchImpl,
   });
+
+describe('registration before attachment', () => {
+  const otherOrganization = 'ORG_2';
+  const otherAsset = 'AST_01J00000000000000000000099';
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  function submission(): FormData {
+    const form = new FormData();
+    for (const [field, value] of Object.entries(FORM)) form.set(field, value);
+    form.set(CSRF_FIELD, SESSION.csrfToken);
+    form.set(SUBMISSION_FIELD, mintSubmissionId(SESSION));
+    form.set(BASELINE_FIELD, sealAssetDocumentBaseline(SESSION, { assetId: ASSET }));
+    form.set(FILE_FIELD, FILE);
+    return form;
+  }
+
+  it.each([
+    ['id alone', { id: registration.id }],
+    ['missing id', { ...registration, id: undefined }],
+    ['empty id', { ...registration, id: '' }],
+    ['id too long for a resume token', { ...registration, id: 'x'.repeat(201) }],
+    ['missing organization', { ...registration, organizationId: undefined }],
+    ['another organization', { ...registration, organizationId: otherOrganization }],
+    ['missing class', { ...registration, documentClass: undefined }],
+    ['another class', { ...registration, documentClass: 'DAMAGE_PHOTO' }],
+    ['missing owner type', { ...registration, ownerResourceType: undefined }],
+    ['another owner type', { ...registration, ownerResourceType: 'Contract' }],
+    ['missing owner id', { ...registration, ownerResourceId: undefined }],
+    ['another asset', { ...registration, ownerResourceId: otherAsset }],
+    ['no owner', { ...registration, ownerResourceType: null, ownerResourceId: null }],
+  ] as const)('leaves %s unconfirmed without attachment or resume credentials', async (_, view) => {
+    const transport = gateway([intent(), new Response(null), json(201, view)]);
+    jest.spyOn(globalThis, 'fetch').mockImplementation(transport.fetchImpl);
+    const form = submission();
+    const outcome = await runAttachDocument(ASSET, form);
+
+    expect(transport.calls.map((call) => call.url)).toEqual([
+      'http://gateway.test:3000/v1/documents/upload-url',
+      SIGNED_URL,
+      'http://gateway.test:3000/v1/documents',
+    ]);
+    expect(outcome).toStrictEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: transport.calls[2]!.headers['x-correlation-id'],
+      resume: null,
+      submissionId: form.get(SUBMISSION_FIELD),
+      values: FORM,
+    });
+  });
+
+  it('accepts a different organization and asset only in their own request', async () => {
+    const session = {
+      ...SESSION,
+      organizationId: otherOrganization,
+      accessToken: actingAccessToken(otherOrganization),
+    };
+    const g = gateway([
+      intent(),
+      json(201, {
+        ...registration,
+        organizationId: otherOrganization,
+        ownerResourceId: otherAsset,
+      }),
+    ]);
+    const outcome = await uploadDocument(session, {
+      assetId: otherAsset,
+      kind: FORM.kind,
+      file: FILE,
+      submissionId: SUBMISSION,
+      fetchImpl: g.fetchImpl,
+      storageFetchImpl: storage(new Response(null)).fetchImpl,
+    });
+    expect(outcome).toMatchObject({ kind: 'REGISTERED', documentId: registration.id });
+    expect(g.calls[1]!.headers['x-organization-id']).toBe(otherOrganization);
+  });
+
+  it('retries a confirmed document under the same key without uploading it again', async () => {
+    const transport = gateway([
+      intent(),
+      new Response(null),
+      registered(),
+      new TypeError('lost attachment response'),
+      json(201, { id: 'ADR_1', documentId: registration.id }),
+    ]);
+    jest.spyOn(globalThis, 'fetch').mockImplementation(transport.fetchImpl);
+    const form = submission();
+    const first = await runAttachDocument(ASSET, form);
+    if (first.kind !== 'UNCONFIRMED' || !first.resume)
+      throw new Error('expected a resumable attach');
+    form.delete(FILE_FIELD);
+    form.set(UPLOAD_TOKEN_FIELD, first.resume);
+    await expect(runAttachDocument(ASSET, form)).rejects.toThrow('NEXT_REDIRECT');
+
+    const attempts = transport.calls.slice(3);
+    expect(attempts).toHaveLength(2);
+    for (const attempt of attempts) {
+      expect(attempt.url).toBe(`http://gateway.test:3000/v1/assets/${ASSET}/documents`);
+      expect(attempt.headers['idempotency-key']).toBe(form.get(SUBMISSION_FIELD));
+      expect(attempt.body).toMatchObject({ documentId: registration.id });
+    }
+    expect(attempts[1]!.body).toEqual(attempts[0]!.body);
+  });
+});
 
 describe('the chain a file travels', () => {
   it('asks document-service, puts the bytes in storage, registers the document — in that order', async () => {
@@ -414,8 +535,9 @@ describe('the chain a file travels', () => {
     ['PHOTO', 'DAMAGE_PHOTO'],
     ['MANUAL', 'OTHER'],
   ] as const)('files a %s under the class %s', async (kind, documentClass) => {
-    const g = gateway([intent(), registered()]);
-    await upload(g, storage(new Response(null, { status: 200 })), FILE, kind);
+    const g = gateway([intent(), registered(documentClass)]);
+    const outcome = await upload(g, storage(new Response(null, { status: 200 })), FILE, kind);
+    expect(outcome.kind).toBe('REGISTERED');
     expect((g.calls[0]!.body as { documentClass: string }).documentClass).toBe(documentClass);
   });
 

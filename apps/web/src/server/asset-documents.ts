@@ -21,6 +21,7 @@ import { signPayload, verifyPayload } from './signed-payload';
 import { putToSignedUrl } from './signed-url-upload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import type { WebSession } from './session';
+import { actingOrganizationId } from './session-organization';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
 
@@ -440,7 +441,7 @@ const uploadIntentSchema = z.object({
   uploadUrl: z.string().min(1),
 });
 
-const registeredSchema = z.object({ id: z.string().min(1) });
+const ASSET_OWNER_TYPE = 'Asset';
 
 /**
  * How long the portal waits for storage to take the bytes. Named, like the
@@ -571,16 +572,26 @@ export async function uploadDocument(
     return { kind: 'FAILED', status: 503, correlationId: intent.correlationId };
   }
 
-  // 3. Register it. The owner reference is recorded and never resolved.
+  // 3. A replay can return an earlier registration for the intent. Check the
+  // stored owner and class before the caller can attach or sign a resume token.
   const registered = await writeThroughGateway(session, {
     path: '/v1/documents',
     body: {
       uploadIntentId: intent.data.uploadIntentId,
-      ownerResourceType: 'Asset',
+      ownerResourceType: ASSET_OWNER_TYPE,
       ownerResourceId: call.assetId,
     },
     submissionId: call.submissionId,
-    schema: registeredSchema,
+    schema: z.object({
+      id: uploadedSchema.shape.documentId,
+      organizationId: z
+        .string()
+        .min(1)
+        .refine((id) => id === actingOrganizationId(session)),
+      documentClass: z.literal(documentClass),
+      ownerResourceType: z.literal(ASSET_OWNER_TYPE),
+      ownerResourceId: z.literal(call.assetId),
+    }),
     mapping: DOCUMENT_SERVICE_MAPPING,
     fetchImpl: call.fetchImpl,
   });
