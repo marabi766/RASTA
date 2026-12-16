@@ -33,7 +33,7 @@ export const PROVINCE_MODULE_REGISTRY: Readonly<Record<ProvinceModule, readonly 
 
 const profileSchema = z.strictObject({
   // An opaque deployment identifier. Never normalize two distinct IDs into one.
-  provinceId: z.string().regex(/^[^\s\p{Cc}\p{Cf}]+$/u),
+  provinceId: z.string().regex(/^[^\s\p{Cc}\p{Cf}\p{Cs}]+$/u),
   modules: z.array(moduleSchema).min(1),
 });
 

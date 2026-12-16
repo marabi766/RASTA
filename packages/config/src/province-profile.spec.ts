@@ -115,6 +115,27 @@ describe('parseProvinceProfile', () => {
 });
 
 describe('deployment selection', () => {
+  const purchasingModules = ['parts', 'procurement', 'rfq'];
+
+  it.each([
+    ['high', 'sample\uD800'],
+    ['low', 'sample\uDC00'],
+    ['embedded', 'sample\uDFFF-id'],
+  ])('rejects a lone %s surrogate in the deployment ID without disclosing it', (_, id) => {
+    const raw = JSON.stringify({ provinceId: id, modules: purchasingModules });
+    const load = () => loadProvinceProfile({ RASTA_PROVINCE_PROFILE: raw });
+    expect(load).toThrow(EnvValidationError);
+    expect(load).not.toThrow(/sample/);
+  });
+
+  it('preserves a supplementary character encoded as a JSON surrogate pair', () => {
+    const profile = loadProvinceProfile({
+      RASTA_PROVINCE_PROFILE:
+        '{"provinceId":"آزمایش-\\uD83D\\uDE9A","modules":["parts","procurement","rfq"]}',
+    });
+    expect(profile).toStrictEqual({ provinceId: 'آزمایش-🚚', modules: purchasingModules });
+  });
+
   it.each([undefined, '', 'private-input', '{"provinceId":"private-input","modules":["rfq"]}'])(
     'rejects missing, malformed or inconsistent profiles without disclosing input (#%#)',
     (raw) => {
