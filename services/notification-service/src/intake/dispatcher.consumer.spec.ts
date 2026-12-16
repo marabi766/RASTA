@@ -59,6 +59,10 @@ function expiry(organizationId: string, inspection = false): EventEnvelope {
   });
 }
 
+function inspection(overrides: Partial<EventEnvelope> = {}): EventEnvelope {
+  return { ...expiry('ORG_A', true), ...overrides };
+}
+
 function silent(): ScrubbedLogger & { lines: string[] } {
   const lines: string[] = [];
   const push = (message: string) => void lines.push(message);
@@ -91,6 +95,43 @@ describe('DispatcherConsumer.handle', () => {
   const noConsumer = () => {
     throw new Error('the consumer factory is not exercised by these tests');
   };
+
+  it.each([['parts'], ['insurance']])(
+    'skips maintenance backlog and retries across tenants with %s enabled',
+    async (module) => {
+      const { repository } = fakeRepository({ kind: 'CREATED' });
+      const rules = rulesForProfile(
+        parseProvinceProfile({ provinceId: 'example', modules: [module] }),
+      );
+      const logger = silent();
+      const consumer = new DispatcherConsumer(noConsumer, repository, 45, logger, rules);
+      for (const tenantId of ['ORG_A', 'ORG_B']) {
+        const event = envelope({
+          tenantId,
+          payload: { ...(envelope().payload as object), organizationId: tenantId },
+        });
+        for (const source of [
+          delivery,
+          delivery,
+          { ...delivery, topic: delivery.topic + '.retry' },
+          expiryDelivery,
+        ]) {
+          await expect(consumer.handle(event, source)).resolves.toBe('SKIPPED');
+        }
+      }
+      expect(repository.ingest).not.toHaveBeenCalled();
+      expect(logger.lines).toEqual([]);
+
+      for (const tenantId of ['ORG_A', 'ORG_B']) {
+        await expect(
+          consumer.handle(expiry(tenantId, true), expiryDelivery),
+        ).resolves.toBeUndefined();
+      }
+      const intents = jest.mocked(repository.ingest).mock.calls.map(([intent]) => intent);
+      expect(intents.map((intent) => intent.organizationId)).toEqual(['ORG_A', 'ORG_B']);
+      expect(intents[0]!.dedupeKey).not.toEqual(intents[1]!.dedupeKey);
+    },
+  );
 
   it('skips disabled policy backlog and replays while still validating inspection tenancy', async () => {
     const { repository } = fakeRepository({ kind: 'CREATED' });
@@ -148,18 +189,18 @@ describe('DispatcherConsumer.handle', () => {
     const logger = silent();
     const consumer = new DispatcherConsumer(noConsumer, repository, 45, logger);
     const before = await counter('rasta_notification_intents_total', {
-      event_name: 'MAINTENANCE_DUE',
-      rule_key: 'maintenance.due',
+      event_name: 'INSPECTION_EXPIRING',
+      rule_key: 'inspection.expiring',
     });
 
-    await expect(consumer.handle(envelope(), delivery)).resolves.toBeUndefined();
+    await expect(consumer.handle(inspection(), expiryDelivery)).resolves.toBeUndefined();
 
     expect(calls).toHaveLength(1);
     expect((calls[0] as { days: number }).days).toBe(45);
     expect(
       await counter('rasta_notification_intents_total', {
-        event_name: 'MAINTENANCE_DUE',
-        rule_key: 'maintenance.due',
+        event_name: 'INSPECTION_EXPIRING',
+        rule_key: 'inspection.expiring',
       }),
     ).toBe(before + 1);
     expect(logger.lines.some((line) => line.includes('pending resolution'))).toBe(true);
@@ -169,13 +210,13 @@ describe('DispatcherConsumer.handle', () => {
     const { repository } = fakeRepository({ kind: 'DEDUPED', seenCount: 7 });
     const consumer = new DispatcherConsumer(noConsumer, repository, 45, silent());
     const before = await counter('rasta_notification_deduped_total', {
-      rule_key: 'maintenance.due',
+      rule_key: 'inspection.expiring',
     });
 
-    await expect(consumer.handle(envelope(), delivery)).resolves.toBe('SKIPPED');
-    expect(await counter('rasta_notification_deduped_total', { rule_key: 'maintenance.due' })).toBe(
-      before + 1,
-    );
+    await expect(consumer.handle(inspection(), expiryDelivery)).resolves.toBe('SKIPPED');
+    expect(
+      await counter('rasta_notification_deduped_total', { rule_key: 'inspection.expiring' }),
+    ).toBe(before + 1);
   });
 
   it('reports a stale event as skipped and counts the discard', async () => {
@@ -185,7 +226,7 @@ describe('DispatcherConsumer.handle', () => {
       reason: 'STALE_STREAM_SEQ',
     });
 
-    await expect(consumer.handle(envelope(), delivery)).resolves.toBe('SKIPPED');
+    await expect(consumer.handle(inspection(), expiryDelivery)).resolves.toBe('SKIPPED');
     expect(
       await counter('rasta_notification_intents_discarded_total', { reason: 'STALE_STREAM_SEQ' }),
     ).toBe(before + 1);
@@ -194,7 +235,7 @@ describe('DispatcherConsumer.handle', () => {
   it('reports an already-processed event as skipped', async () => {
     const { repository } = fakeRepository({ kind: 'DUPLICATE_EVENT' });
     const consumer = new DispatcherConsumer(noConsumer, repository, 45, silent());
-    await expect(consumer.handle(envelope(), delivery)).resolves.toBe('SKIPPED');
+    await expect(consumer.handle(inspection(), expiryDelivery)).resolves.toBe('SKIPPED');
   });
 
   it('throws a poison event so the shared consumer dead-letters it, and counts it', async () => {
@@ -206,14 +247,17 @@ describe('DispatcherConsumer.handle', () => {
     });
 
     await expect(
-      consumer.handle(envelope({ payload: { scheduleId: 'SCH_1', state: 7 } }), delivery),
+      consumer.handle(
+        inspection({ payload: { inspectionId: 'INSP_1', daysRemaining: 'invalid' } }),
+        expiryDelivery,
+      ),
     ).rejects.toBeInstanceOf(PoisonEventError);
 
     expect(repository.ingest).not.toHaveBeenCalled();
     expect(
       await counter('rasta_notification_poison_events_total', { reason: 'PAYLOAD_INVALID' }),
     ).toBe(before + 1);
-    expect(logger.lines.join('\n')).toContain('Refusing MAINTENANCE_DUE');
+    expect(logger.lines.join('\n')).toContain('Refusing INSPECTION_EXPIRING');
   });
 
   it('counts refused context keys without logging them', async () => {
@@ -221,7 +265,7 @@ describe('DispatcherConsumer.handle', () => {
     const logger = silent();
     const consumer = new DispatcherConsumer(noConsumer, repository, 45, logger);
     const before = await counter('rasta_notification_context_keys_dropped_total', {
-      rule_key: 'maintenance.due',
+      rule_key: 'inspection.expiring',
     });
 
     // A value that cannot occur in anything else the log line carries: the
@@ -231,14 +275,16 @@ describe('DispatcherConsumer.handle', () => {
     expect(bidValue).toMatch(/[ILOU]/);
 
     await consumer.handle(
-      envelope({ payload: { ...(envelope().payload as object), bidAmount: bidValue, extra: 'x' } }),
-      delivery,
+      inspection({
+        payload: { ...(inspection().payload as object), bidAmount: bidValue, extra: 'x' },
+      }),
+      expiryDelivery,
     );
 
     // organizationId, bidAmount and extra are all refused: three keys.
     expect(
       await counter('rasta_notification_context_keys_dropped_total', {
-        rule_key: 'maintenance.due',
+        rule_key: 'inspection.expiring',
       }),
     ).toBe(before + 3);
     expect(logger.lines.join('\n')).not.toContain(bidValue);
@@ -253,7 +299,7 @@ describe('DispatcherConsumer.handle', () => {
     } as unknown as NotificationRepository;
     const consumer = new DispatcherConsumer(noConsumer, repository, 45, silent());
 
-    await expect(consumer.handle(envelope(), delivery)).rejects.toThrow('connection reset');
+    await expect(consumer.handle(inspection(), expiryDelivery)).rejects.toThrow('connection reset');
   });
 
   it('reports not running until a consumer has started', () => {

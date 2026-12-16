@@ -27,18 +27,19 @@ describe('in-app deployment scope', () => {
   const scope = {
     ...actor,
     expiresAt: { gt: now },
-    ruleKey: { in: ['inspection.expiring', 'maintenance.due'] },
+    ruleKey: { in: ['inspection.expiring'] },
   };
 
-  it('keeps inspections and maintenance on the page even behind newer hidden notices', async () => {
+  it('keeps only owned inspections on the page even behind newer hidden notices', async () => {
     const { repository, findMany } = harness(parts);
     // Newest first, all unexpired and unread. Apply the requested scope before take.
     const rows = [
       { ...actor, ruleKey: 'insurance.expiring' },
       { ...actor, userId: 'USR_B', ruleKey: 'inspection.expiring' },
-      { ...actor, organizationId: 'ORG_B', ruleKey: 'maintenance.due' },
-      { ...actor, ruleKey: 'inspection.expiring' },
+      { ...actor, organizationId: 'ORG_B', ruleKey: 'inspection.expiring' },
       { ...actor, ruleKey: 'maintenance.due' },
+      { ...actor, id: 'NTN_2', ruleKey: 'inspection.expiring' },
+      { ...actor, id: 'NTN_1', ruleKey: 'inspection.expiring' },
     ];
     findMany.mockImplementation(async ({ where, take }: { where: typeof scope; take: number }) =>
       rows
@@ -51,7 +52,7 @@ describe('in-app deployment scope', () => {
         .slice(0, take),
     );
     expect(await repository.listPage({ actor, now, limit: 2 })).toEqual({
-      rows: rows.slice(3),
+      rows: rows.slice(4),
       hasMore: false,
     });
     expect(await repository.unreadCount(actor, 3, now)).toBe(2);
@@ -111,7 +112,7 @@ describe('in-app deployment scope', () => {
     expect(enabled.findFirst).toHaveBeenCalledWith({
       where: {
         ...scope,
-        ruleKey: { in: expect.arrayContaining(['insurance.expiring', ...scope.ruleKey.in]) },
+        ruleKey: { in: ['insurance.expiring', ...scope.ruleKey.in] },
         id: 'NTN_RETAINED',
       },
     });

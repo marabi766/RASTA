@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { parseProvinceProfile } from '@rasta/config';
 import { z } from 'zod';
 import {
   INSPECTION_EXPIRING_RULE,
@@ -9,7 +10,8 @@ import {
   RULES_BY_KEY,
   ruleForEvent,
   ruleForKey,
-  SUBSCRIBED_TOPICS,
+  rulesForProfile,
+  subscribedTopics,
   TEMPLATE_CATALOGUE_VERSION,
   type NotificationRule,
 } from './rules';
@@ -51,9 +53,15 @@ describe('rule catalogue — NTF-001 cut', () => {
     expect(ruleForKey('nope')).toBeUndefined();
   });
 
-  it('subscribes to exactly the two topics those events travel on', () => {
-    expect([...SUBSCRIBED_TOPICS].sort()).toEqual(['rasta.insurance.v1', 'rasta.maintenance.v1']);
-    for (const rule of RULES) expect(SUBSCRIBED_TOPICS).toContain(rule.topic);
+  it.each([
+    { modules: ['parts'], events: ['INSPECTION_EXPIRING'] },
+    { modules: ['parts', 'procurement', 'rfq'], events: ['INSPECTION_EXPIRING'] },
+    { modules: ['insurance'], events: ['INSURANCE_EXPIRING', 'INSPECTION_EXPIRING'] },
+  ])('subscribes only to active topics for $modules', ({ modules, events }) => {
+    const rules = rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }));
+    expect([...rules.keys()]).toEqual(events);
+    expect(subscribedTopics(rules)).toEqual(['rasta.insurance.v1']);
+    expect(ruleForKey('maintenance.due')).toBe(MAINTENANCE_DUE_RULE);
   });
 
   it.each(RULES.map((rule) => [rule.ruleKey, rule] as const))(

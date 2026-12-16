@@ -45,7 +45,7 @@ import { ResolutionWorker } from './resolution/resolution.worker';
 import { IdentityHttpRecipientAdapter } from './recipients/identity-http.adapter';
 import { CachedRecipientPort } from './recipients/cached-recipient.port';
 import { RECIPIENT_PORT, type RecipientPort } from './recipients/recipient.port';
-import { rulesForProfile, SUBSCRIBED_TOPICS, type ActiveRules } from './rules/rules';
+import { rulesForProfile, subscribedTopics, type ActiveRules } from './rules/rules';
 import { withAddressScrubbing, type ScrubbedLogger } from './logging/scrub';
 import { ENV, LOGGER, MAIL_CHANNEL, SCRUBBED_LOGGER } from './tokens';
 import { notificationItemBudgetMs, SMTP_TIMEOUT_PHASES } from './config/operation-budgets';
@@ -291,7 +291,7 @@ const ACTIVE_RULES = Symbol('ACTIVE_RULES');
               {
                 ...kafkaConnection(env, env.KAFKA_CLIENT_ID),
                 groupId: env.KAFKA_CONSUMER_GROUP ?? DISPATCHER_CONSUMER_GROUP,
-                topics: [...SUBSCRIBED_TOPICS],
+                topics: subscribedTopics(rules),
                 // A first deployment must not replay seven days of warnings
                 // into people's inboxes. Nothing durable is lost: an active
                 // expiry condition is re-published by the next sweep (ADR § 8).

@@ -35,12 +35,6 @@ export const SOURCE_TOPICS = {
   maintenance: 'rasta.maintenance.v1',
 } as const;
 
-/** Every topic the dispatcher group subscribes to. */
-export const SUBSCRIBED_TOPICS: readonly string[] = [
-  SOURCE_TOPICS.insurance,
-  SOURCE_TOPICS.maintenance,
-];
-
 export type Severity = 'INFO' | 'WARNING' | 'CRITICAL';
 export type Classification = 'ROUTINE' | 'MANDATORY';
 
@@ -260,10 +254,18 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
 
 export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()): ActiveRules {
-  // Inspections share this topic, so filter by event before intake, never by topic.
-  const rules = new Map(RULES_BY_EVENT);
-  if (!profile.modules.includes('insurance')) rules.delete(INSURANCE_EXPIRING_RULE.eventName);
-  return rules;
+  // Inspection notices share the insurance topic, independently of policy coverage.
+  return new Map(
+    [...RULES_BY_EVENT].filter(
+      ([event]) =>
+        event === INSPECTION_EXPIRING_RULE.eventName ||
+        (event === INSURANCE_EXPIRING_RULE.eventName && profile.modules.includes('insurance')),
+    ),
+  );
+}
+
+export function subscribedTopics(rules: ActiveRules): string[] {
+  return [...new Set(Array.from(rules.values(), (rule) => rule.topic))];
 }
 
 export const RULES_BY_KEY: ReadonlyMap<string, NotificationRule> = new Map(

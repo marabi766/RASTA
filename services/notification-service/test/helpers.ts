@@ -9,6 +9,7 @@ import type { EventEnvelope } from '@rasta/contracts';
 import { ulid } from 'ulid';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { NotificationRepository } from '../src/notification/notification.repository';
+import { rulesForProfile, type ActiveRules } from '../src/rules/rules';
 import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import {
   ResolutionWorker,
@@ -168,6 +169,33 @@ export function insuranceExpiring(input: {
   };
 }
 
+export function inspectionExpiring(organizationId: string): EventEnvelope {
+  const inspectionId = `INSP_${ulid()}`;
+  const daysRemaining = 5;
+  const occurredAt = new Date();
+  const validTo = new Date(occurredAt);
+  validTo.setUTCDate(validTo.getUTCDate() + daysRemaining);
+  return {
+    eventId: ulid(),
+    eventName: 'INSPECTION_EXPIRING',
+    eventVersion: 1,
+    occurredAt: occurredAt.toISOString(),
+    producer: 'asset-service',
+    producerVersion: '0.1.0',
+    aggregateType: 'TechnicalInspection',
+    aggregateId: inspectionId,
+    tenantId: organizationId,
+    correlationId: `COR_${ulid()}`,
+    payload: {
+      assetId: `AST_${ulid()}`,
+      organizationId,
+      inspectionId,
+      validTo: validTo.toISOString(),
+      daysRemaining,
+    },
+  };
+}
+
 export function maintenanceDue(input: {
   organizationId: string;
   scheduleId: string;
@@ -272,9 +300,10 @@ export const workerOptions: ResolutionWorkerOptions = {
 export function wire(
   logger: ScrubbedLogger = silentLogger,
   options: Partial<ResolutionWorkerOptions> = {},
+  rules: ActiveRules = rulesForProfile(),
+  prisma = newPrisma(),
 ): Wiring {
-  const prisma = newPrisma();
-  const repository = new NotificationRepository(prisma);
+  const repository = new NotificationRepository(prisma, rules);
   const recipients = new FakeRecipientPort();
   const consumer = new DispatcherConsumer(
     () => {
@@ -283,6 +312,7 @@ export function wire(
     repository,
     DEDUPE_RETENTION_DAYS,
     logger,
+    rules,
   );
   const worker = new ResolutionWorker(
     repository,

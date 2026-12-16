@@ -8,7 +8,7 @@ import {
   INGEST_TRANSACTION_TIMEOUT_MS,
 } from '../config/operation-budgets';
 import { newId, type IntentInput } from '../intake/intake';
-import { INSURANCE_EXPIRING_RULE, rulesForProfile, type ActiveRules } from '../rules/rules';
+import { rulesForProfile, type ActiveRules } from '../rules/rules';
 import type { RenderedInApp } from '../rules/render';
 import { applyQuietHours } from '../channels/quiet-hours';
 import { DISCARD_REASONS, SUPPRESSION_REASONS } from '../observability/metrics';
@@ -145,14 +145,14 @@ const DISPATCH_TRANSACTION = {
 
 @Injectable()
 export class NotificationRepository {
-  private readonly insuranceEnabled: boolean;
+  private readonly activeRuleKeys: string[];
 
   constructor(
     private readonly prisma: PrismaService,
     rules: ActiveRules = rulesForProfile(),
   ) {
     // Filter both queues before LIMIT so paused work cannot starve enabled rules.
-    this.insuranceEnabled = rules.has(INSURANCE_EXPIRING_RULE.eventName);
+    this.activeRuleKeys = Array.from(rules.values(), (rule) => rule.ruleKey);
   }
 
   // =========================================================================
@@ -315,7 +315,7 @@ export class NotificationRepository {
             SELECT "id", "organization_id"
               FROM "notification_intent"
              WHERE "status" = 'PENDING'
-               AND (${this.insuranceEnabled} OR "rule_key" <> ${INSURANCE_EXPIRING_RULE.ruleKey})
+               AND "rule_key" = ANY(${this.activeRuleKeys}::text[])
                AND ("next_resolution_at" IS NULL OR "next_resolution_at" <= now())
                AND ("claim_expires_at" IS NULL OR "claim_expires_at" <= now())
              ORDER BY "next_resolution_at" ASC NULLS FIRST, "created_at" ASC
@@ -703,12 +703,12 @@ export class NotificationRepository {
               FROM "notification_delivery"
              WHERE "channel" = 'EMAIL'
                AND "status" IN ('QUEUED', 'SENDING')
-               AND (${this.insuranceEnabled} OR EXISTS (
+               AND EXISTS (
                  SELECT 1 FROM "notification_intent" AS "i"
                   WHERE "i"."id" = "notification_delivery"."intent_id"
                     AND "i"."organization_id" = "notification_delivery"."organization_id"
-                    AND "i"."rule_key" <> ${INSURANCE_EXPIRING_RULE.ruleKey}
-               ))
+                    AND "i"."rule_key" = ANY(${this.activeRuleKeys}::text[])
+               )
                AND ("next_attempt_at" IS NULL OR "next_attempt_at" <= now())
                AND ("claim_expires_at" IS NULL OR "claim_expires_at" <= now())
              ORDER BY "next_attempt_at" ASC NULLS FIRST, "created_at" ASC

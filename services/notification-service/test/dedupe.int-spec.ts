@@ -1,11 +1,13 @@
 import { parseProvinceProfile } from '@rasta/config';
 import { NotificationRepository } from '../src/notification/notification.repository';
-import { rulesForProfile } from '../src/rules/rules';
+import { RULES_BY_EVENT, rulesForProfile } from '../src/rules/rules';
 import { setTenantEligibilityFixture } from '@rasta/testing';
 import { runUnscoped } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import {
+  asWorker,
   cleanup,
+  inspectionExpiring,
   deliver,
   insuranceExpiring,
   maintenanceDue,
@@ -29,6 +31,7 @@ import {
  */
 describe('semantic deduplication against PostgreSQL', () => {
   let w: Wiring;
+  let historical: Wiring;
   const organizations: string[] = [];
 
   function organization(): string {
@@ -39,12 +42,90 @@ describe('semantic deduplication against PostgreSQL', () => {
 
   beforeAll(async () => {
     w = wire();
+    // Only the historical fixture can create maintenance rows from before the provincial cutover.
+    historical = wire(undefined, {}, RULES_BY_EVENT, w.prisma);
     await w.prisma.onModuleInit();
   });
 
   afterAll(async () => {
     await cleanup(w.prisma, organizations);
     await w.prisma.stop();
+  });
+
+  it('leaves maintenance pending, queued and expired in flight while dispatching inspections', async () => {
+    const tenants = [organization(), organization()];
+    const scheduleId = `SCH_${ulid()}`;
+    const current = wire(
+      undefined,
+      {},
+      rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules: ['parts'] })),
+      w.prisma,
+    );
+    for (const organizationId of tenants) {
+      const recipients = [{ userId: newUserId(), role: 'FLEET_MANAGER' }];
+      historical.recipients.answers.set(organizationId, recipients);
+      current.recipients.answers.set(organizationId, recipients);
+      await deliver(historical, maintenanceDue({ organizationId, scheduleId }), MAINTENANCE_TOPIC);
+    }
+    await historical.worker.tick();
+    const expired = tenants[1]!;
+    await asWorker(expired, async () => {
+      const result = await w.prisma.client.notificationDelivery.updateMany({
+        where: { organizationId: expired, channel: 'EMAIL', status: 'QUEUED' },
+        data: {
+          status: 'SENDING',
+          claimToken: 'expired',
+          claimOwner: 'old',
+          claimExpiresAt: new Date(0),
+        },
+      });
+      expect(result.count).toBe(1);
+    });
+    for (const organizationId of tenants) {
+      const pending = maintenanceDue({ organizationId, scheduleId, state: 'OVERDUE' });
+      await deliver(historical, pending, MAINTENANCE_TOPIC);
+      await expect(deliver(current, pending, MAINTENANCE_TOPIC)).resolves.toBe('SKIPPED');
+      await expect(deliver(current, pending, `${MAINTENANCE_TOPIC}.retry`)).resolves.toBe(
+        'SKIPPED',
+      );
+      const inspection = inspectionExpiring(organizationId);
+      await expect(deliver(current, inspection)).resolves.toBeUndefined();
+      await expect(deliver(current, inspection)).resolves.toBe('SKIPPED');
+    }
+
+    await current.worker.tick();
+    const mail = await current.repository.claimSendable('current', tenants.length, 60);
+    expect(await current.repository.claimSendable('retry', tenants.length, 60)).toEqual([]);
+    for (const organizationId of tenants) {
+      const rows = await rowsFor(w.prisma, organizationId);
+      expect(rows.intents).toHaveLength(3);
+      expect(rows.intents).toContainEqual(
+        expect.objectContaining({
+          ruleKey: 'maintenance.due',
+          status: 'PENDING',
+          claimToken: null,
+        }),
+      );
+      expect(rows.inApp).toHaveLength(2);
+      const maintenance = rows.inApp.find((row) => row.ruleKey === 'maintenance.due');
+      const inspection = rows.inApp.find((row) => row.ruleKey === 'inspection.expiring');
+      expect(rows.emailDeliveries).toHaveLength(2);
+      expect(
+        rows.emailDeliveries.find((row) => row.intentId === maintenance?.intentId),
+      ).toMatchObject({
+        status: organizationId === expired ? 'SENDING' : 'QUEUED',
+        claimToken: organizationId === expired ? 'expired' : null,
+        attemptCount: 0,
+      });
+      expect(rows.attempts).toHaveLength(0);
+      expect(mail.filter((row) => row.organizationId === organizationId)).toEqual([
+        expect.objectContaining({
+          ruleKey: 'inspection.expiring',
+          intentId: inspection?.intentId,
+          userId: inspection?.userId,
+        }),
+      ]);
+    }
   });
 
   it('leaves pending and queued policy reminders unclaimed until insurance is enabled again', async () => {
@@ -241,21 +322,21 @@ describe('semantic deduplication against PostgreSQL', () => {
 
     await expect(
       deliver(
-        w,
+        historical,
         maintenanceDue({ organizationId, scheduleId, state: 'DUE_SOON' }),
         MAINTENANCE_TOPIC,
       ),
     ).resolves.toBeUndefined();
     await expect(
       deliver(
-        w,
+        historical,
         maintenanceDue({ organizationId, scheduleId, state: 'DUE_SOON' }),
         MAINTENANCE_TOPIC,
       ),
     ).resolves.toBe('SKIPPED');
     await expect(
       deliver(
-        w,
+        historical,
         maintenanceDue({ organizationId, scheduleId, state: 'OVERDUE' }),
         MAINTENANCE_TOPIC,
       ),
@@ -307,14 +388,14 @@ describe('semantic deduplication against PostgreSQL', () => {
     // DUE_SOON had failed and is replayed afterwards on the retry twin.
     await expect(
       deliver(
-        w,
+        historical,
         maintenanceDue({ organizationId, scheduleId, state: 'OVERDUE', streamSeq: 11 }),
         MAINTENANCE_TOPIC,
       ),
     ).resolves.toBeUndefined();
     await expect(
       deliver(
-        w,
+        historical,
         maintenanceDue({ organizationId, scheduleId, state: 'DUE_SOON', streamSeq: 10 }),
         `${MAINTENANCE_TOPIC}.retry`,
       ),
