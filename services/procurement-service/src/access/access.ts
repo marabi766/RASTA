@@ -44,6 +44,7 @@ import { procurementEnabled, type ProcurementEnv } from '../config/env';
 
 const PLATFORM_ROLE = 'SYSTEM_ADMIN';
 const OVERSIGHT_ROLE = 'AUDITOR';
+const UNION_ADMIN_ROLE = 'UNION_ADMIN';
 
 /** Who is acting: the organization the signed token names, and nothing else. */
 export interface Acting {
@@ -129,13 +130,14 @@ export class ProcurementAccess {
   }
 
   /**
-   * The caller of an invited supplier's quotation commands (plan PR 8): the same person the
-   * supplier side reads with — `PROCUREMENT_SUPPLIER_ROLES` in its own organization, never the
-   * oversight role, a service or the platform operator, even beside a supplier role (ADR-066 § 4's
-   * forbidden list) — judged before anything is read. Whether the RFQ invites that organization is
-   * judged next, by the read itself: no invitation is 404.
+   * ADR-066 § 4 excludes union administrators from quotation commands, replays and receipts
+   * even when they hold a supplier role. The RFQ supplier check also excludes the platform
+   * operator, oversight role and services. The invitation is checked separately by organization.
    */
   assertQuotationSupplier(): Acting {
+    if (getContext().roles.includes(UNION_ADMIN_ROLE)) {
+      throw RastaError.forbidden('Union administrators cannot access supplier quotations');
+    }
     return this.assertRfqSupplierReader();
   }
 

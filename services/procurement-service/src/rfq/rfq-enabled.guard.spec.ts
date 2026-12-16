@@ -65,6 +65,7 @@ const routes: ['get' | 'post' | 'put', string, string, number, object?][] = [
   ['get', mine, supplier, 204],
   ['post', issue, buyer, 201, issueBody],
   ['put', mine, supplier, 200, quote],
+  ['put', mine, supplier, 200, { ...quote, expectedRevision: 1 }],
   ['post', `${mine}/withdraw`, supplier, 200, { expectedRevision: 1 }],
   ['post', `${detail}/close`, buyer, 200],
   ['post', `${detail}/cancel`, buyer, 200, { expectedVersion: 1, reasonCode: 'BUYER_REQUEST' }],
@@ -74,7 +75,7 @@ function profile(...modules: string[]): string {
   return JSON.stringify({ provinceId: 'test', modules });
 }
 
-async function start(raw?: string) {
+async function start(raw?: string, supplierRoles = ['SUPPLIER']) {
   const env = loadProcurementEnv({
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
@@ -86,16 +87,16 @@ async function start(raw?: string) {
   });
   const tokenVerifier = {
     verifyUserToken: async (organizationId: string) => {
-      const role = [supplier, otherSupplier].includes(organizationId)
-        ? 'SUPPLIER'
-        : 'ORGANIZATION_ADMIN';
+      const roles = [supplier, otherSupplier].includes(organizationId)
+        ? supplierRoles
+        : ['ORGANIZATION_ADMIN'];
       return {
         sub: 'person',
         rastaUserId: 'USR_TEST',
         organizationId,
         organizationIds: [organizationId],
-        organizationRoles: [`${organizationId}:${role}`],
-        roles: [role],
+        organizationRoles: roles.map((role) => `${organizationId}:${role}`),
+        roles,
         username: 'test',
         expiresAt: Date.now() + 60_000,
       };
@@ -168,6 +169,28 @@ function api(app: INestApplication, org: string) {
     .set('Idempotency-Key', 'test-key');
 }
 
+it.each(['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'])(
+  'blocks an invited supplier with %s before claiming or replaying a quotation key',
+  async (role) => {
+    const { app, execute } = await start(profile('procurement', 'rfq'), ['SUPPLIER', role]);
+    try {
+      const client = api(app, supplier);
+      const responses = [
+        await client.put(mine).send(quote),
+        await client.put(mine).send({ ...quote, expectedRevision: 1 }),
+        await client.post(`${mine}/withdraw`).send({ expectedRevision: 1 }),
+      ];
+      expect(execute).not.toHaveBeenCalled();
+      for (const response of responses) {
+        expect(response.status).toBe(403);
+        expect(response.text).not.toMatch(/(?<![\w-])82912345(?!\w)|sealed answer|QOT_/);
+      }
+    } finally {
+      await app.close();
+    }
+  },
+);
+
 it.each([
   undefined,
   '{',
@@ -205,7 +228,7 @@ it.each([profile('procurement', 'rfq'), profile('rfq', 'rewards', 'procurement')
         const response = await api(app, org)[method](path).send(body).expect(status);
         expect(response.text).not.toMatch(/(?<![\w-])82912345(?!\w)|sealed answer/);
       }
-      expect(execute).toHaveBeenCalledTimes(5);
+      expect(execute).toHaveBeenCalledTimes(6);
       await request(app.getHttpServer())
         .post(issue)
         .set('Authorization', `Bearer ${buyer}`)

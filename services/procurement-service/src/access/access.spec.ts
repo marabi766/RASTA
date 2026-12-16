@@ -196,6 +196,22 @@ describe('ProcurementAccess on an RFQ (ADR-070 § 3, § 10; plan PR 6)', () => {
     expect(supplierSide(configured, ['WORKSHOP'])).toEqual({ value: true });
   });
 
+  it('applies quotation exclusions even alongside a configured supplier role', () => {
+    const configured = new ProcurementAccess(env({ PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP' }));
+    const mixed = { roles: ['UNION_ADMIN', 'WORKSHOP'] };
+    const allowed = { value: { organizationId: ORG } };
+    expect(attempt({ roles: ['SUPPLIER'] }, () => access.assertQuotationSupplier())).toEqual(
+      allowed,
+    );
+    expect(attempt({ roles: ['WORKSHOP'] }, () => configured.assertQuotationSupplier())).toEqual(
+      allowed,
+    );
+    expect(attempt(mixed, () => configured.assertRfqSupplierReader())).toEqual(allowed);
+    expect(attempt(mixed, () => configured.assertQuotationSupplier())).toEqual({
+      code: 'FORBIDDEN',
+    });
+  });
+
   it('lists the buyer’s RFQs by the read roles, judged first', () => {
     expect(attempt({ roles: ['PROCUREMENT_USER'] }, () => access.assertRfqBuyerReader())).toEqual({
       value: { organizationId: ORG },

@@ -24,15 +24,17 @@ const snapshot = {
 function setup() {
   const tx = {};
   const receiptSnapshot = jest.fn().mockResolvedValue(snapshot);
+  const invitedRecord = jest.fn().mockResolvedValue({ rfq: { id: rfqId } });
+  const findOwn = jest.fn().mockResolvedValue({ id: snapshot.quotationId });
   const enqueue = jest.fn();
   const access = new ProcurementAccess({
     PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'],
   } as ProcurementEnv);
   const service = new QuotationService(
     ...([
-      { transaction: async (work: (t: object) => Promise<unknown>) => work(tx) },
-      { receiptSnapshot },
-      {},
+      { client: {}, transaction: async (work: (t: object) => Promise<unknown>) => work(tx) },
+      { receiptSnapshot, findOwn },
+      { invitedRecord },
       access,
       { enqueue },
       { now: () => now },
@@ -41,7 +43,7 @@ function setup() {
       {},
     ] as unknown as ConstructorParameters<typeof QuotationService>),
   );
-  const read = (overrides: Partial<RequestContext> = {}, id = rfqId) =>
+  const asCaller = <T>(overrides: Partial<RequestContext>, work: () => T) =>
     runWithContext(
       {
         requestId: 'req',
@@ -51,12 +53,67 @@ function setup() {
         startedAt: 0,
         organizationId: 'ORG_INVITED',
         userId: 'USR_1',
+        platformUserId: true,
         ...overrides,
       } as RequestContext,
-      () => service.readOwnReceipt(id),
+      work,
     );
-  return { tx, read, receiptSnapshot, enqueue };
+  const read = (overrides: Partial<RequestContext> = {}, id = rfqId) =>
+    asCaller(overrides, () => service.readOwnReceipt(id));
+  return { tx, read, receiptSnapshot, enqueue, service, asCaller, invitedRecord, findOwn };
 }
+
+describe('quotation command and replay authorization', () => {
+  const excluded = [
+    ...['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR'].map((role) => ({ roles: ['SUPPLIER', role] })),
+    { roles: ['SUPPLIER'], authType: 'SERVICE' as const },
+  ];
+  it.each(excluded)(
+    'rechecks replay for the same invited user after a change to %o',
+    async (context) => {
+      const { read, asCaller, service, invitedRecord, findOwn } = setup();
+      const stored = await read();
+      if (!stored) throw new Error('Expected the invited supplier’s receipt');
+      await asCaller({}, () => service.assertReplayVisible(stored));
+      expect(invitedRecord).toHaveBeenCalledWith('ORG_INVITED', rfqId);
+      expect(findOwn).toHaveBeenCalledWith(expect.anything(), { id: rfqId }, 'ORG_INVITED');
+      invitedRecord.mockClear();
+      findOwn.mockClear();
+      await expect(
+        asCaller(context, () => service.assertReplayVisible(stored)),
+      ).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      expect(invitedRecord).not.toHaveBeenCalled();
+      expect(findOwn).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(excluded)(
+    'rejects all commands before looking up an invitation for %o',
+    async (context) => {
+      const { asCaller, service, invitedRecord } = setup();
+      await asCaller(context, async () => {
+        const forbidden = { code: 'FORBIDDEN' };
+        const content = {
+          unitPriceMinor: '123456789',
+          answers: [{ criterionCode: 'PRICE', answer: 'sealed' }],
+        };
+        const fence = { hold: jest.fn(), complete: jest.fn() };
+        await expect(service.put(rfqId, { content }, fence)).rejects.toMatchObject(forbidden);
+        await expect(
+          service.put(rfqId, { content, expectedRevision: 2 }, fence),
+        ).rejects.toMatchObject(forbidden);
+        await expect(service.withdraw(rfqId, { expectedRevision: 2 }, fence)).rejects.toMatchObject(
+          forbidden,
+        );
+        expect(fence.hold).not.toHaveBeenCalled();
+        expect(fence.complete).not.toHaveBeenCalled();
+        expect(invitedRecord).not.toHaveBeenCalled();
+      });
+    },
+  );
+});
 
 describe('supplier receipt recovery after closing', () => {
   it('projects only the latest receipt and audits every read without sealed data', async () => {

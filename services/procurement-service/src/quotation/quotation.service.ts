@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { prefixedIdSchema } from '@rasta/contracts';
+import { ERROR_CODES, prefixedIdSchema } from '@rasta/contracts';
 import { RastaError, currentActor, getContext } from '@rasta/nest-common';
 import { SealingError, canonicalize, type SealedEnvelope } from '@rasta/sealing';
 import type { Quotation } from '../generated/prisma';
@@ -36,7 +36,6 @@ type QuotationRefusal = ReasonOf<'quotation'>;
 
 const receiptRfqId = prefixedIdSchema(ID_PREFIX.rfq);
 const receiptQuotationId = prefixedIdSchema(ID_PREFIX.quotation);
-const FORBIDDEN_READ_ROLES = new Set(['UNION_ADMIN', 'SYSTEM_ADMIN', 'AUDITOR']);
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
 function projectReceipt(
@@ -122,17 +121,16 @@ export class QuotationService {
   /** No deadline or standing recheck for a receipt. Re-authorize the person and invitation
    * on every read. Commit the access event before returning data or raising a refusal. */
   async readOwnReceipt(rfqId: string): Promise<QuotationReceiptView | null> {
-    const { organizationId, roles, authType } = getContext();
+    const { organizationId } = getContext();
     if (!organizationId) throw RastaError.forbidden('An organization is required');
     if (!receiptRfqId.safeParse(rfqId).success) throw RastaError.notFound('Rfq');
     let refusal: RastaError | undefined;
     try {
-      if (authType === 'SERVICE' || roles.some((role) => FORBIDDEN_READ_ROLES.has(role)))
-        throw RastaError.notFound('Rfq', rfqId);
       this.access.assertQuotationSupplier();
     } catch (error) {
       if (!(error instanceof RastaError)) throw error;
-      refusal = error;
+      // Conceal the RFQ from excluded callers after auditing. Missing supplier grants stay 403.
+      refusal = error.code === ERROR_CODES.FORBIDDEN ? RastaError.notFound('Rfq', rfqId) : error;
     }
 
     const result = await this.prisma.transaction(async (tx) => {
@@ -166,7 +164,7 @@ export class QuotationService {
   /**
    * The idempotency store's recogniser for this caller's quotation requests — keyed, salted and
    * bound to the organization and the user (`RfqKeyProvider.requestDigest`): the request is the
-   * price. The role is judged first, so a key is claimed only for an invited supplier's person.
+   * price. Check roles before the store can claim a key or look up a replay.
    */
   requestHasher(): RequestHasher {
     const acting = this.access.assertQuotationSupplier();

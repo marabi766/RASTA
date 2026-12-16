@@ -44,14 +44,15 @@ const IDEMPOTENCY_HEADER = {
 
 const SUPPLIER_NOTE =
   'An invited supplier’s person only: a role PROCUREMENT_SUPPLIER_ROLES names (default SUPPLIER) ' +
-  'in the organization the RFQ invites — another role is 403 before anything is read; AUDITOR, the ' +
-  'platform administrator (even beside SUPPLIER) and a service token are 403. An RFQ that does not ' +
+  'in the organization the RFQ invites. A missing supplier role, a service token, or any of ' +
+  'AUDITOR, SYSTEM_ADMIN or UNION_ADMIN (even alongside SUPPLIER) returns 403 before a key is ' +
+  'claimed or a receipt replayed. An RFQ that does not ' +
   'invite the caller’s organization, of any other organization, or that does not exist is the same ' +
   '404, and nothing is written (S-03). Before the deadline only: the RFQ is share-locked, then the ' +
   'database clock read — at or after quotationClosingAt, or an RFQ no longer PUBLISHED, is 422 ' +
   'QUOTATION_WINDOW_CLOSED, also when the database refuses the write on its own clock. Requires an ' +
   '`Idempotency-Key` (docs/06 § 6.8; 400 without one): the same key with the same request from the ' +
-  'same user answers the original receipt; with another request or user 409 ' +
+  'same user returns the original receipt if still authorized. Another request or user gets 409 ' +
   'IDEMPOTENCY_KEY_REUSED. The request is recognised by a keyed, salted digest bound to the ' +
   'organization and the user, never a plain hash of the price. The answer is the receipt and the ' +
   'state, never the content (ADR-066 § 4); no price, answer or note reaches an event or a log.';
