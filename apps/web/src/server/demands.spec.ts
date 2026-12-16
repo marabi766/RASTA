@@ -217,16 +217,31 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
     expect(await fetchDemand(S, 'DMR_1')).toEqual({ kind: 'NOT_FOUND' });
   });
 
-  it('an aggregation of another organization, or another id than the demand names, is absent', async () => {
-    gateway(ok(aggregation({ organizationId: 'ORG-OTHER' })));
-    expect(await fetchDemandAggregation(S, demand())).toEqual({ kind: 'NOT_FOUND' });
-    gateway(ok(aggregation({ id: 'AGG_2' })));
-    expect(await fetchDemandAggregation(S, demand())).toEqual({ kind: 'NOT_FOUND' });
+  it.each([
+    { organizationId: 'ORG-OTHER' },
+    { id: 'AGG_2' },
+    { productId: 'PRD_01J00000000000000000000001' },
+  ])('returns no quantities, settings or RFQ for a mismatched aggregation %j', async (fields) => {
+    const issued = aggregation({
+      status: 'RFQ_ISSUED',
+      closedAt: '2026-11-02T08:00:00.000Z',
+      totalQuantity: 125,
+      rfqId: 'RFQ-1',
+      ...fields,
+    });
+    gateway(ok(issued));
+    expect(await fetchDemandAggregation(S, demand())).toStrictEqual({ kind: 'NOT_FOUND' });
   });
 
   it('the same demand read by a session of another organization is absent', async () => {
     gateway(ok(demand()));
     expect(await fetchDemand(session('ORG-OTHER'), 'DMR_1')).toEqual({ kind: 'NOT_FOUND' });
+  });
+
+  it('does not attach a local window to a demand from a different organization', async () => {
+    gateway(ok(aggregation()));
+    const foreign = demand({ organizationId: 'ORG-OTHER' });
+    expect(await fetchDemandAggregation(S, foreign)).toStrictEqual({ kind: 'NOT_FOUND' });
   });
 
   it('a required nullable field left out is malformed, never defaulted', async () => {

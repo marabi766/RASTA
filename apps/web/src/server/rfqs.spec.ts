@@ -1,7 +1,7 @@
 /** @jest-environment node */
 import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
-import { fetchDemandAggregation } from './demands';
+import { fetchAggregation, fetchDemandAggregation } from './demands';
 import { fetchRfq, fetchRfqs } from './rfqs';
 import type { WebSession } from './session';
 import { UnresolvedSessionOrganization } from './session-organization';
@@ -199,7 +199,10 @@ it.each(['.', '..', 'AGG-1%2Fother', 'RFQ-1'])(
   'does not forward invalid window target %s to the gateway',
   async (aggregationId) => {
     const request = reply(aggregation);
-    expect(await fetchDemandAggregation(session, { aggregationId })).toEqual({ kind: 'NOT_FOUND' });
+    expect(await fetchAggregation(session, aggregationId)).toEqual({ kind: 'NOT_FOUND' });
+    expect(await fetchDemandAggregation(session, { ...rfq, aggregationId })).toEqual({
+      kind: 'NOT_FOUND',
+    });
     expect(request).not.toHaveBeenCalled();
   },
 );

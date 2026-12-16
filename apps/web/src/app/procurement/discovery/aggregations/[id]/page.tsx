@@ -1,7 +1,7 @@
 import { redirect } from 'next/navigation';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
-import { fetchDemandAggregation } from '@/server/demands';
+import { fetchAggregation } from '@/server/demands';
 import { pageContext } from '@/server/page-context';
 import { aggregationIdSchema } from '@/server/rfq-links';
 import { actingScope } from '@/server/session-organization';
@@ -26,7 +26,7 @@ export default async function AggregationPage({
     redirect(`/login?returnTo=${encodeURIComponent(path)}`);
   }
   // An RFQ read grants no demand access. Always ask the aggregation endpoint.
-  const result = await fetchDemandAggregation(session, { aggregationId: id });
+  const result = await fetchAggregation(session, id);
   const context = pageContext(session);
   return (
     <AppShell

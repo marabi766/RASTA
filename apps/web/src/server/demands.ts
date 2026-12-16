@@ -179,22 +179,34 @@ export function fetchDemand(
   );
 }
 
-/**
- * The aggregation `demand` joined: the one it names, of this organization, or it
- * is answered as absent.
- */
-export function fetchDemandAggregation(
+/** Standalone discovery identifies a window by its id in the acting organization. */
+export function fetchAggregation(
   session: WebSession,
-  demand: Pick<DemandRecord, 'aggregationId'>,
+  aggregationId: string,
 ): Promise<ReadResult<AggregationRecord>> {
-  if (!aggregationIdSchema.safeParse(demand.aggregationId).success)
+  if (!aggregationIdSchema.safeParse(aggregationId).success)
     return Promise.resolve({ kind: 'NOT_FOUND' });
   return readOwned(
     session,
-    `/v1/aggregations/${encodeURIComponent(demand.aggregationId)}`,
+    `/v1/aggregations/${encodeURIComponent(aggregationId)}`,
     aggregationDetail,
-    (data, organizationId) =>
-      data.id === demand.aggregationId && data.organizationId === organizationId,
+    (data, organizationId) => data.id === aggregationId && data.organizationId === organizationId,
     'NOT_FOUND',
   );
+}
+
+/** Only expose the window and its RFQ link for the product this demand joined. */
+export async function fetchDemandAggregation(
+  session: WebSession,
+  demand: Pick<DemandRecord, 'aggregationId' | 'organizationId' | 'productId'>,
+): Promise<ReadResult<AggregationRecord>> {
+  const result = await fetchAggregation(session, demand.aggregationId);
+  if (result.kind !== 'OK') return result;
+  if (
+    result.data.organizationId !== demand.organizationId ||
+    result.data.productId !== demand.productId
+  ) {
+    return { kind: 'NOT_FOUND' };
+  }
+  return result;
 }

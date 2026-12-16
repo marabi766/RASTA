@@ -4,6 +4,7 @@ import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
+import DemandPage from '../demands/[id]/page';
 import AggregationPage from './aggregations/[id]/page';
 import Loading from './loading';
 import DiscoveryPage from './page';
@@ -232,6 +233,47 @@ const windowRecord = {
 };
 const aggregation = () =>
   AggregationPage({ params: Promise.resolve({ id: windowRecord.id }) }).then(renderToStaticMarkup);
+
+it('shows quantities, settings and the RFQ link only for the demand’s own product', async () => {
+  const demand = {
+    id: 'DMR-1',
+    organizationId: buyer.organizationId,
+    aggregationId: windowRecord.id,
+    productId: 'demand-product',
+    quantity: 2,
+    status: 'SUBMITTED',
+    submittedAt: windowRecord.openedAt,
+    withdrawnAt: null,
+    withdrawReason: null,
+    note: null,
+    version: 1,
+  };
+  const renderDemand = (productId: string): Promise<string> => {
+    answer(demand);
+    answer({
+      ...windowRecord,
+      productId,
+      totalQuantity: 125,
+      status: 'RFQ_ISSUED',
+      closedAt: rfq.issuedAt,
+      rfqId: rfq.id,
+    });
+    return DemandPage({
+      params: Promise.resolve({ id: demand.id }),
+      searchParams: Promise.resolve({}),
+    }).then(renderToStaticMarkup);
+  };
+
+  const mismatch = await renderDemand(windowRecord.productId);
+  expect(mismatch).toContain(demand.productId);
+  expect(mismatch).toContain('پنجره تجمیع یافت نشد');
+  expect(mismatch).not.toMatch(/product-marker|۱۲۵|آستانه|نسخه تنظیمات|مشاهده استعلام|RFQ-1/);
+
+  const match = await renderDemand(demand.productId);
+  expect(match).toContain('جمع مقدار نیازهای زنده</dt><dd>۱۲۵');
+  expect(match).toContain('نسخه تنظیمات هنگام آغاز</dt><dd>۷');
+  expect(match).toContain('/procurement/discovery/RFQ-1');
+});
 
 it('withholds the RFQ link for a different window of the same buyer', async () => {
   answer({
