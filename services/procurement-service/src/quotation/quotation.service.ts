@@ -48,6 +48,16 @@ type ReplayCommand =
   | { command: 'PUT'; expectedRevision: number | undefined }
   | { command: 'WITHDRAW'; expectedRevision: number };
 
+function inReceiptWindow(row: ReceiptSnapshot, at: Date | null): at is Date {
+  return (
+    row.issuedAt instanceof Date &&
+    row.quotationClosingAt instanceof Date &&
+    at instanceof Date &&
+    row.issuedAt <= at &&
+    at < row.quotationClosingAt
+  );
+}
+
 function projectReceipt(
   rfqId: string,
   row: ReceiptSnapshot,
@@ -57,12 +67,18 @@ function projectReceipt(
   | { outcome: 'EMPTY' | 'DENIED' | 'INCONSISTENT' } {
   if (!allowed || !row.invited) return { outcome: 'DENIED' };
   if (row.quotationId === null) return { outcome: 'EMPTY' };
+  if (
+    !inReceiptWindow(row, row.receivedAt) ||
+    (row.withdrawnAt !== null &&
+      (!inReceiptWindow(row, row.withdrawnAt) || row.withdrawnAt < row.receivedAt))
+  )
+    return { outcome: 'INCONSISTENT' };
   const parsed = quotationReceiptViewSchema.safeParse({
     rfqId,
     quotationId: row.quotationId,
     status: row.status,
     revision: row.revision,
-    receivedAt: row.receivedAt?.toISOString(),
+    receivedAt: row.receivedAt.toISOString(),
     withdrawnAt: row.withdrawnAt?.toISOString() ?? null,
     contentCommitment: row.contentCommitment,
     receipt: row.receipt,
@@ -128,7 +144,7 @@ export class QuotationService {
     @Inject(ENV) private readonly env: ProcurementEnv,
   ) {}
 
-  /** No deadline or standing recheck for a receipt. Re-authorize the person and invitation
+  /** Only the recorded actions must fall within the RFQ window. Re-authorize the person and invitation
    * on every read. Commit the access event before returning data or raising a refusal. */
   async readOwnReceipt(rfqId: string): Promise<QuotationReceiptView | null> {
     const { organizationId } = getContext();
@@ -378,7 +394,10 @@ export class QuotationService {
           });
     if (
       !link ||
-      receipt.receivedAt !== link.receivedAt?.toISOString() ||
+      !inReceiptWindow(row, link.receivedAt) ||
+      !row.receivedAt ||
+      link.receivedAt > row.receivedAt ||
+      receipt.receivedAt !== link.receivedAt.toISOString() ||
       receipt.receipt !== link.receipt ||
       receipt.contentCommitment !== link.contentCommitment
     )

@@ -46,12 +46,11 @@ const supplier = 'ORG_01H00000000000000000000000';
 const otherSupplier = 'ORG_01H00000000000000000000001';
 const rfqId = 'RFQ_01H00000000000000000000000';
 const quotationId = 'QOT_01H00000000000000000000000';
-const rfq = {
-  id: rfqId,
-  organizationId: buyer,
-  issuedAt: new Date(),
-  quotationClosingAt: new Date(),
+const receiptWindow = {
+  issuedAt: new Date('2029-12-31T00:00:00.000Z'),
+  quotationClosingAt: new Date('2030-01-01T00:00:00.000Z'),
 };
+const rfq = { id: rfqId, organizationId: buyer, ...receiptWindow };
 const detail = `/v1/rfqs/${rfqId}`;
 const mine = `${detail}/quotations/mine`;
 const aggregationId = 'AGG_01H00000000000000000000000';
@@ -117,6 +116,7 @@ function buyerRow(view: RfqView) {
 function quotationReplay(path: string, body: object) {
   const withdrawn = path.endsWith('/withdraw');
   const snapshot = {
+    ...receiptWindow,
     organizationId: buyer,
     invited: true,
     quotationId,
@@ -249,6 +249,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     async (_tx: unknown, org: string, id: string): Promise<ReceiptSnapshot | null> => {
       if (org !== supplier || id !== rfqId) return null;
       return {
+        ...receiptWindow,
         organizationId: buyer,
         invited: true,
         quotationId: null,
@@ -488,7 +489,12 @@ it('returns only receipt metadata to the invited supplier and conceals a revoked
       receipt: 'a'.repeat(64),
       contentCommitment: 'b'.repeat(64),
     };
-    receiptSnapshot.mockResolvedValueOnce({ ...metadata, organizationId: buyer, invited: true });
+    receiptSnapshot.mockResolvedValueOnce({
+      ...receiptWindow,
+      ...metadata,
+      organizationId: buyer,
+      invited: true,
+    });
     const client = api(app, supplier);
     const response = await client.get(mine).expect(200);
     expect(response.headers['cache-control']).toBe('private, no-store');

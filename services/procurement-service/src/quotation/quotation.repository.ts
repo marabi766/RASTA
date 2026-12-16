@@ -23,6 +23,8 @@ export interface LockedRfqForQuotation {
 export interface ReceiptSnapshot {
   organizationId: string;
   invited: boolean;
+  issuedAt: Date;
+  quotationClosingAt: Date;
   quotationId: string | null;
   status: string | null;
   revision: number | null;
@@ -66,6 +68,7 @@ export class QuotationRepository {
   ): Promise<ReceiptSnapshot | null> {
     const rows = await tx.$queryRaw<ReceiptSnapshot[]>`
       SELECT r.organization_id AS "organizationId", i.rfq_id IS NOT NULL AS invited,
+             r.issued_at AS "issuedAt", r.quotation_closing_at AS "quotationClosingAt",
              q.id AS "quotationId", q.status, q.revision, q.received_at AS "receivedAt",
              q.content_commitment AS "contentCommitment", q.withdrawn_at AS "withdrawnAt",
              link.receipt

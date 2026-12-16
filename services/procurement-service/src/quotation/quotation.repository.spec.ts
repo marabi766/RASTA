@@ -68,6 +68,31 @@ const mismatches = [
   { receivedAt: new Date('2031-01-10T07:30:00.001Z') },
 ];
 
+describe('QuotationRepository.receiptSnapshot', () => {
+  it('selects both RFQ bounds with the invited supplier’s receipt', async () => {
+    const query = jest.fn().mockResolvedValue([]);
+    const tx = { $queryRaw: query } as unknown as ExtendedPrismaClient;
+    await new QuotationRepository().receiptSnapshot(
+      tx,
+      revised.supplierOrganizationId,
+      revised.rfqId,
+      true,
+    );
+    const [parts, ...params] = query.mock.calls[0];
+    const sql = (parts as TemplateStringsArray).join('?');
+    expect(sql).toContain('r.issued_at AS "issuedAt"');
+    expect(sql).toContain('r.quotation_closing_at AS "quotationClosingAt"');
+    expect(sql).toContain('i.supplier_organization_id = ?');
+    expect(sql).toContain('q.supplier_organization_id = i.supplier_organization_id');
+    expect(params).toEqual([
+      revised.supplierOrganizationId,
+      true,
+      revised.rfqId,
+      revised.supplierOrganizationId,
+    ]);
+  });
+});
+
 describe('QuotationRepository.historicalReceipt', () => {
   it('scopes the metadata lookup to the verified buyer, RFQ, quotation and revision', async () => {
     const findFirst = jest.fn().mockResolvedValue(null);

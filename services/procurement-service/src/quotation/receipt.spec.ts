@@ -7,11 +7,16 @@ import { QuotationController } from './quotation.controller';
 import { QuotationService } from './quotation.service';
 
 const rfqId = 'RFQ_01H00000000000000000000000';
+const issuedAt = new Date('2031-01-09T08:00:00.000Z');
 const receivedAt = new Date('2031-01-10T07:59:59.999Z');
+const withdrawnAt = new Date('2031-01-10T08:00:00.000Z');
+const quotationClosingAt = new Date('2031-01-10T08:00:00.001Z');
 const now = new Date('2031-01-11T08:00:00.000Z');
 const snapshot = {
   organizationId: 'ORG_BUYER',
   invited: true,
+  issuedAt,
+  quotationClosingAt,
   quotationId: 'QOT_01H00000000000000000000000',
   status: 'SUBMITTED',
   revision: 2,
@@ -184,11 +189,48 @@ function replaySetup(responseBody: unknown, responseStatus: number | null = 200)
   return { ...fixture, put, withdraw };
 }
 
-describe('confidential quotation command replays', () => {
-  const withdrawn = { ...expected, status: 'WITHDRAWN', withdrawnAt: now.toISOString() };
-  const finalRow = { ...snapshot, status: 'WITHDRAWN', withdrawnAt: now };
+const invalidTimes = [
+  { receivedAt: new Date(issuedAt.getTime() - 1), withdrawnAt: null },
+  { receivedAt: quotationClosingAt, withdrawnAt: null },
+  { receivedAt, withdrawnAt: new Date(receivedAt.getTime() - 1) },
+  { receivedAt, withdrawnAt: quotationClosingAt },
+];
+
+describe('confidential quotation command replays after closing', () => {
+  const withdrawn = { ...expected, status: 'WITHDRAWN', withdrawnAt: withdrawnAt.toISOString() };
+  const finalRow = { ...snapshot, status: 'WITHDRAWN', withdrawnAt };
   const invalid = { code: 'INTERNAL_ERROR' };
   const otherRfq = 'RFQ_01H00000000000000000000001';
+
+  it.each(invalidTimes)('rejects matching stored and current times %o', async (times) => {
+    const status = times.withdrawnAt ? 'WITHDRAWN' : 'SUBMITTED';
+    const { put, withdraw, receiptSnapshot, enqueue } = replaySetup({
+      ...expected,
+      status,
+      receivedAt: times.receivedAt.toISOString(),
+      withdrawnAt: times.withdrawnAt?.toISOString() ?? null,
+    });
+    receiptSnapshot.mockResolvedValue({ ...snapshot, status, ...times });
+    await expect(times.withdrawnAt ? withdraw(2) : put(1)).rejects.toMatchObject(invalid);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each([new Date(issuedAt.getTime() - 1), new Date(receivedAt.getTime() + 1)])(
+    'rejects a matching historical link outside issuance through latest receipt at %s',
+    async (time) => {
+      const { put, historicalReceipt } = replaySetup({
+        ...expected,
+        revision: 1,
+        receivedAt: time.toISOString(),
+      });
+      historicalReceipt.mockResolvedValue({
+        receivedAt: time,
+        receipt: expected.receipt,
+        contentCommitment: expected.contentCommitment,
+      });
+      await expect(put()).rejects.toMatchObject(invalid);
+    },
+  );
 
   it('only projects the original submission fields after withdrawal', async () => {
     const { put, receiptSnapshot, enqueue, historicalReceipt } = replaySetup({
@@ -225,7 +267,7 @@ describe('confidential quotation command replays', () => {
     'confirms historical revision %i against its own immutable link',
     async (revision) => {
       const link = {
-        receivedAt: new Date('2031-01-09T08:00:00Z'),
+        receivedAt: revision === 1 ? issuedAt : receivedAt,
         receipt: 'c'.repeat(64),
         contentCommitment: 'd'.repeat(64),
       };
@@ -343,13 +385,40 @@ describe('supplier receipt recovery after closing', () => {
     expect(receiptSnapshot).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   });
-  it('retains the revision on withdrawal', async () => {
+  it('retains the revision when withdrawal and receipt share a millisecond', async () => {
     const { read, receiptSnapshot } = setup();
-    receiptSnapshot.mockResolvedValue({ ...snapshot, status: 'WITHDRAWN', withdrawnAt: now });
+    receiptSnapshot.mockResolvedValue({
+      ...snapshot,
+      status: 'WITHDRAWN',
+      withdrawnAt: receivedAt,
+    });
     await expect(read()).resolves.toMatchObject({
       status: 'WITHDRAWN',
       revision: 2,
-      withdrawnAt: now.toISOString(),
+      withdrawnAt: receivedAt.toISOString(),
+    });
+  });
+  it.each(invalidTimes)('audits inconsistent receipt times %o before refusing', async (times) => {
+    const { read, receiptSnapshot, enqueue, tx } = setup();
+    const status = times.withdrawnAt ? 'WITHDRAWN' : 'SUBMITTED';
+    receiptSnapshot.mockResolvedValue({ ...snapshot, status, ...times });
+    await expect(read()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Quotation receipt is inconsistent',
+    });
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledWith(tx, {
+      eventName: 'QUOTATION_ACCESSED',
+      aggregateId: rfqId,
+      organizationId: snapshot.organizationId,
+      occurredAt: now,
+      payload: {
+        rfqId,
+        organizationId: snapshot.organizationId,
+        action: 'READ_OWN_RECEIPT',
+        outcome: 'INCONSISTENT',
+        accessedAt: now.toISOString(),
+      },
     });
   });
   it('only treats a missing quotation for an invited supplier as empty', async () => {
@@ -364,6 +433,10 @@ describe('supplier receipt recovery after closing', () => {
     { revision: 0 },
     { status: 'WITHDRAWN' },
     { contentCommitment: 'private' },
+    { issuedAt: null },
+    { quotationClosingAt: null },
+    { receivedAt: new Date(NaN) },
+    { status: 'WITHDRAWN', withdrawnAt: new Date(NaN) },
   ])('fails closed for inconsistent metadata %o', async (patch) => {
     const { read, receiptSnapshot, enqueue } = setup();
     receiptSnapshot.mockResolvedValue({ ...snapshot, ...patch });
