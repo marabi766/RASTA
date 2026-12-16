@@ -725,8 +725,28 @@ describe('transaction creation retries', () => {
     expectOneEffect();
   });
 
-  it('rechecks selection before replaying a retained procurement receipt', async () => {
-    const { issue, wallets, ledger, repository, env, record } = fixture();
+  it('rechecks Parts selection before replaying a retained direct order receipt', async () => {
+    const { issue, record, env, repository, expectOneEffect } = fixture();
+    const original = await issue();
+    const receipt = { ...record };
+    Object.assign(env, {
+      RASTA_PROVINCE_PROFILE: JSON.stringify({
+        provinceId: 'sample',
+        modules: ['procurement', 'rfq'],
+      }),
+    });
+    await expect(issue()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(record).toStrictEqual(receipt);
+    expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
+    Object.assign(env, {
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
+    });
+    await expect(issue()).resolves.toStrictEqual(original);
+    expectOneEffect();
+  });
+
+  it('refuses grouped origination before accessing a retained key even with RFQ', async () => {
+    const { issue, wallets, ledger, repository, env, record, tx } = fixture();
     const admin = {
       ...caller,
       authType: 'USER' as const,
@@ -740,18 +760,15 @@ describe('transaction creation retries', () => {
       transactionType: 'PROCUREMENT_ORDER',
       grossAmountMinor: '100',
     });
-    const original = await issue(dto, admin);
-    expect(original).toMatchObject({
-      status: 'CREATED',
-      heldProven: false,
-      legs: [{ role: 'PAYER' }],
-    });
-    const receipt = { ...record };
+    const receipt = { state: 'COMPLETED', responseStatus: 201, responseBody: { id: 'TX_OLD' } };
+    Object.assign(record, receipt);
     for (const modules of [
       ['rewards'],
       ['parts'],
       ['parts', 'procurement'],
       ['rewards', 'procurement'],
+      ['procurement', 'rfq'],
+      ['parts', 'procurement', 'rfq'],
     ]) {
       Object.assign(env, {
         RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules }),
@@ -760,19 +777,9 @@ describe('transaction creation retries', () => {
       expect(record).toStrictEqual(receipt);
       expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
     }
-    Object.assign(env, {
-      RASTA_PROVINCE_PROFILE: JSON.stringify({
-        provinceId: 'sample',
-        modules: ['procurement', 'rfq'],
-      }),
-    });
-    await expect(issue(dto, { ...admin, subject: 'another' })).rejects.toMatchObject({
-      code: 'IDEMPOTENCY_KEY_REUSED',
-    });
-    await expect(issue(dto, { ...admin, userId: 'USR_REFRESHED' })).resolves.toStrictEqual(
-      original,
-    );
-    expect(repository.create).toHaveBeenCalledTimes(1);
+    expect(tx.idempotencyKey.create).not.toHaveBeenCalled();
+    expect(tx.idempotencyKey.findUnique).not.toHaveBeenCalled();
+    expect(repository.create).not.toHaveBeenCalled();
     expect(wallets.createHold).not.toHaveBeenCalled();
     expect(ledger.post).not.toHaveBeenCalled();
   });
