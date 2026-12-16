@@ -74,7 +74,7 @@ describe('notification preferences API (real application)', () => {
       .send({
         preferences: [
           { scope: 'GLOBAL', channel: 'IN_APP', enabled: false },
-          { scope: 'RULE', scopeKey: 'maintenance.due', channel: 'IN_APP', enabled: false },
+          { scope: 'RULE', scopeKey: 'inspection.expiring', channel: 'IN_APP', enabled: false },
         ],
       })
       .expect(200);
@@ -172,12 +172,12 @@ describe('notification preferences API (real application)', () => {
     it('falls to the channel default and says which layer decided', async () => {
       const token = userToken(newUserId(), organization());
       const response = await get(
-        '/v1/preferences/effective?ruleKey=insurance.expiring&channel=IN_APP',
+        '/v1/preferences/effective?ruleKey=inspection.expiring&channel=IN_APP',
         token,
       ).expect(200);
 
       expect(response.body).toEqual({
-        ruleKey: 'insurance.expiring',
+        ruleKey: 'inspection.expiring',
         channel: 'IN_APP',
         enabled: true,
         decidedBy: 'CHANNEL_DEFAULT',
@@ -199,16 +199,33 @@ describe('notification preferences API (real application)', () => {
         .expect(200);
 
       const response = await get(
-        '/v1/preferences/effective?ruleKey=insurance.expiring',
+        '/v1/preferences/effective?ruleKey=inspection.expiring',
         token,
       ).expect(200);
       expect(response.body).toMatchObject({ enabled: true, decidedBy: 'CATEGORY' });
 
-      // The same person, a rule in the other category, decided one rung lower.
-      const other = await get('/v1/preferences/effective?ruleKey=maintenance.due', token).expect(
-        200,
-      );
+      await put('/v1/preferences', token)
+        .send({ preferences: [{ scope: 'GLOBAL', channel: 'IN_APP', enabled: false }] })
+        .expect(200);
+      const other = await get(
+        '/v1/preferences/effective?ruleKey=inspection.expiring',
+        token,
+      ).expect(200);
       expect(other.body).toMatchObject({ enabled: false, decidedBy: 'GLOBAL' });
+    });
+
+    it('hides a paused rule on reads and writes', async () => {
+      const token = userToken(newUserId(), organization());
+      await get('/v1/preferences/effective?ruleKey=maintenance.due', token).expect(404);
+      for (const enabled of [true, false]) {
+        await put('/v1/preferences', token)
+          .send({
+            preferences: [
+              { scope: 'RULE', scopeKey: 'maintenance.due', channel: 'IN_APP', enabled },
+            ],
+          })
+          .expect(404);
+      }
     });
 
     it('is a 404 for a rule that does not exist', async () => {

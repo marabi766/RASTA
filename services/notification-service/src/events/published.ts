@@ -149,9 +149,9 @@ export const notificationFailedPayload = z.object({
  *
  * The same evidential reason the inbox events exist for: "they had turned
  * email off for this rule before the reminder was sent" is a fact a dispute
- * about whether somebody was told turns on. Carries the **whole new set** —
- * `PUT` means "this is what I have now", so the set is the fact, and each
- * event reads on its own without replaying the ones before it. Bounded by the
+ * about whether somebody was told turns on. Carries the complete editable set
+ * after replacement. Paused RULE rows remain stored and are excluded from
+ * both the replacement and its audit payload. Bounded by the
  * API's own limit of 200 rows. Settings only: scope, rule or category key,
  * channel, on or off — no address, no content.
  *

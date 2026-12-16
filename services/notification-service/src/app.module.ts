@@ -165,7 +165,12 @@ const ACTIVE_RULES = Symbol('ACTIVE_RULES');
     },
     NotificationApiService,
     PreferencesRepository,
-    PreferencesService,
+    {
+      provide: PreferencesService,
+      inject: [PreferencesRepository, ACTIVE_RULES],
+      useFactory: (repository: PreferencesRepository, rules: ActiveRules): PreferencesService =>
+        new PreferencesService(repository, rules),
+    },
 
     /**
      * The mail channel behind its port (ADR-054 § 6, `docs/24` Q-37).

@@ -1,3 +1,5 @@
+import { parseProvinceProfile } from '@rasta/config';
+import { rulesForProfile } from '../src/rules/rules';
 import { runUnscoped } from '@rasta/nest-common';
 import { EventPublisher } from '../src/events/publisher';
 import { NOTIFICATION_EVENTS } from '../src/events/published';
@@ -27,12 +29,19 @@ describe('preference changes are audited (L7-14)', () => {
     return id;
   }
 
+  function forModules(modules: string[]): PreferencesService {
+    return new PreferencesService(
+      new PreferencesRepository(prisma, events),
+      rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules })),
+    );
+  }
+
   beforeAll(async () => {
     prisma = newPrisma();
     await prisma.onModuleInit();
     await prisma.client.$queryRawUnsafe('SELECT 1');
     events = new EventPublisher({ SERVICE_VERSION: '0.1.0' } as NotificationEnv);
-    service = new PreferencesService(new PreferencesRepository(prisma, events));
+    service = forModules(['parts', 'insurance']);
   });
 
   afterAll(async () => {
@@ -84,6 +93,50 @@ describe('preference changes are audited (L7-14)', () => {
       organizationId: org,
       userId: me,
     });
+  });
+
+  it('keeps paused settings through parts-only edits and isolates users and tenants', async () => {
+    const org = organization();
+    const otherOrg = organization();
+    const me = newUserId();
+    const colleague = newUserId();
+    const parts = forModules(['parts']);
+    const paused = {
+      scope: 'RULE',
+      scopeKey: 'insurance.expiring',
+      channel: 'IN_APP',
+      enabled: false,
+    } as const;
+    const active = { ...paused, scopeKey: 'inspection.expiring' };
+    const owners = [
+      [org, me],
+      [org, colleague],
+      [otherOrg, me],
+    ] as const;
+    for (const [tenant, user] of owners) {
+      await asUser(tenant, user, () => service.replaceOwn([active, paused]));
+    }
+    await asUser(org, me, async () => {
+      expect(await parts.listOwn()).toEqual({ preferences: [active] });
+      await parts.replaceOwn([active]);
+      expect(await parts.replaceOwn([])).toEqual({ preferences: [] });
+      await parts.replaceOwn([]);
+      expect(await service.listOwn()).toEqual({ preferences: [paused] });
+      expect(
+        await service.effective({ ruleKey: paused.scopeKey, channel: paused.channel }),
+      ).toMatchObject({
+        enabled: false,
+        decidedBy: 'RULE',
+      });
+    });
+    for (const [tenant, user] of owners.slice(1)) {
+      const result = await asUser(tenant, user, () => service.listOwn());
+      expect(result.preferences).toHaveLength(2);
+      expect(result.preferences).toEqual(expect.arrayContaining([active, paused]));
+    }
+    const event = NOTIFICATION_EVENTS.NOTIFICATION_PREFERENCES_REPLACED;
+    expect(await eventsFor(org, event)).toHaveLength(3);
+    expect(await eventsFor(otherOrg, event)).toHaveLength(1);
   });
 
   it('commits one NOTIFICATION_QUIET_HOURS_CHANGED for set and one for clear', async () => {

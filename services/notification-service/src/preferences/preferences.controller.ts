@@ -47,7 +47,7 @@ export class PreferencesController {
   @ApiOperation({
     summary: 'List the caller’s own notification preferences',
     description:
-      'Only the rows this person has stored for the active organization. ' +
+      'Lists GLOBAL, CATEGORY and active RULE settings for the caller’s organization. ' +
       'Preferences are per tenant: the same human in another organization has ' +
       'a separate set, so silencing one does not silence the others. An empty ' +
       'list means every channel falls to its configured default.',
@@ -60,12 +60,9 @@ export class PreferencesController {
   @ApiOperation({
     summary: 'Replace the caller’s own notification preferences',
     description:
-      'A whole replacement rather than a patch: a settings screen sends what it ' +
-      'shows, and a row left out is removed. Turning off a channel that a ' +
-      'mandatory rule delivers on is refused with 422 rather than stored and ' +
-      'ignored — a control that shows "off" while the notification still arrives ' +
-      'claims an effect it does not have. Nothing is written unless every entry ' +
-      'is allowed.',
+      'Replaces GLOBAL, CATEGORY and active RULE settings. Omitted settings in this set are removed. ' +
+      'Paused settings are preserved. Unknown or paused rule keys return 404 for either value of enabled. ' +
+      'Disabling a mandatory channel returns 422. Any refusal leaves the entire set unchanged.',
   })
   replaceOwn(@Body(zodPipe(replacePreferencesSchema)) body: ReplacePreferencesDto) {
     return this.preferences.replaceOwn(body.preferences);
@@ -106,12 +103,8 @@ export class PreferencesController {
   @ApiOperation({
     summary: 'Resolve one rule and channel, with the layer that decided',
     description:
-      'Returns whether this rule would be delivered on this channel for the ' +
-      'caller, which rung of the precedence ladder decided — MANDATORY_POLICY, ' +
-      'RULE, CATEGORY, GLOBAL or CHANNEL_DEFAULT — and whether the caller may ' +
-      'change it. The winning layer is part of the answer on purpose: a ' +
-      'preference system nobody can inspect is a preference system nobody ' +
-      'believes.',
+      'Resolves an active rule for the caller and reports which layer decided and whether the caller can override it. ' +
+      'Unknown or paused rule keys return 404.',
   })
   effective(
     @Query(zodPipe(effectiveQuerySchema)) query: EffectiveQuery,

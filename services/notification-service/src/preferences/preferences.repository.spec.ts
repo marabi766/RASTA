@@ -1,3 +1,7 @@
+import { parseProvinceProfile } from '@rasta/config';
+import { runWithContext } from '@rasta/nest-common';
+import { rulesForProfile } from '../rules/rules';
+import { PreferencesService } from './preferences.service';
 import type { NotificationActor } from '../access/access';
 import type { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS, validateNotificationPayload } from '../events/published';
@@ -19,13 +23,34 @@ const ACTOR: NotificationActor = {
   userId: 'USR_1',
   organizationId: 'ORG_A',
 } as NotificationActor;
+const ACTIVE_KEYS = ['inspection.expiring'];
 const NOW = new Date('2026-09-25T20:00:00.000Z');
 
 interface Stored {
+  userId?: string;
+  organizationId?: string;
   scope: string;
   scopeKey: string | null;
   channel: string;
   enabled: boolean;
+}
+
+interface Selection {
+  where: {
+    organizationId: string;
+    userId: string;
+    OR: [{ scope: { in: string[] } }, { scope: string; scopeKey: { in: string[] } }];
+  };
+}
+
+function selected(row: Stored, { where }: Selection): boolean {
+  const [broad, specific] = where.OR;
+  return (
+    (row.organizationId ?? ACTOR.organizationId) === where.organizationId &&
+    (row.userId ?? ACTOR.userId) === where.userId &&
+    (broad.scope.in.includes(row.scope) ||
+      (row.scope === specific.scope && specific.scopeKey.in.includes(row.scopeKey ?? '')))
+  );
 }
 
 function harness(initial: { preferences?: Stored[]; quietHours?: QuietHoursRow | null } = {}) {
@@ -35,19 +60,16 @@ function harness(initial: { preferences?: Stored[]; quietHours?: QuietHoursRow |
   const tx = {
     $executeRaw: jest.fn(async () => 1),
     notificationPreference: {
-      findMany: jest.fn(async () => preferences.map((row) => ({ ...row }))),
-      deleteMany: jest.fn(async () => {
-        const count = preferences.length;
-        preferences = [];
-        return { count };
+      findMany: jest.fn(async (query: Selection) =>
+        preferences.filter((row) => selected(row, query)),
+      ),
+      deleteMany: jest.fn(async (query: Selection) => {
+        const before = preferences.length;
+        preferences = preferences.filter((row) => !selected(row, query));
+        return { count: before - preferences.length };
       }),
       createMany: jest.fn(async ({ data }: { data: Stored[] }) => {
-        preferences = data.map(({ scope, scopeKey, channel, enabled }) => ({
-          scope,
-          scopeKey,
-          channel,
-          enabled,
-        }));
+        preferences.push(...data);
         return { count: data.length };
       }),
     },
@@ -70,6 +92,7 @@ function harness(initial: { preferences?: Stored[]; quietHours?: QuietHoursRow |
   };
 
   const prisma = {
+    client: tx,
     transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
   } as unknown as PrismaService;
 
@@ -101,7 +124,7 @@ function harness(initial: { preferences?: Stored[]; quietHours?: QuietHoursRow |
 const input = (overrides: Partial<PreferenceInput>): PreferenceInput =>
   ({
     scope: 'RULE',
-    scopeKey: 'INSURANCE_EXPIRING_30D',
+    scopeKey: 'inspection.expiring',
     channel: 'EMAIL',
     enabled: false,
     ...overrides,
@@ -117,6 +140,7 @@ describe('replaceOwn — audit', () => {
         input({ channel: 'IN_APP', enabled: true }),
         input({ scope: 'GLOBAL', scopeKey: 'ignored' }),
       ],
+      ACTIVE_KEYS,
       NOW,
     );
 
@@ -131,7 +155,7 @@ describe('replaceOwn — audit', () => {
           // dropped exactly as it is stored.
           preferences: [
             { scope: 'GLOBAL', scopeKey: null, channel: 'EMAIL', enabled: false },
-            { scope: 'RULE', scopeKey: 'INSURANCE_EXPIRING_30D', channel: 'IN_APP', enabled: true },
+            { scope: 'RULE', scopeKey: 'inspection.expiring', channel: 'IN_APP', enabled: true },
           ],
           organizationId: 'ORG_A',
           userId: 'USR_1',
@@ -146,7 +170,7 @@ describe('replaceOwn — audit', () => {
       preferences: [{ scope: 'GLOBAL', scopeKey: null, channel: 'EMAIL', enabled: false }],
     });
 
-    await h.repository.replaceOwn(ACTOR, [], NOW);
+    await h.repository.replaceOwn(ACTOR, [], ACTIVE_KEYS, NOW);
 
     expect(h.enqueued).toHaveLength(1);
     expect(h.enqueued[0].payload).toMatchObject({ preferences: [] });
@@ -155,7 +179,7 @@ describe('replaceOwn — audit', () => {
 
   it('records nothing when the set in force is submitted again, in any order', async () => {
     const current = [
-      { scope: 'RULE', scopeKey: 'INSURANCE_EXPIRING_30D', channel: 'EMAIL', enabled: false },
+      { scope: 'RULE', scopeKey: 'inspection.expiring', channel: 'EMAIL', enabled: false },
       { scope: 'GLOBAL', scopeKey: null, channel: 'IN_APP', enabled: false },
     ];
     const h = harness({ preferences: current });
@@ -164,8 +188,9 @@ describe('replaceOwn — audit', () => {
       ACTOR,
       [
         input({ scope: 'GLOBAL', scopeKey: null, channel: 'IN_APP' }),
-        input({ scope: 'RULE', scopeKey: 'INSURANCE_EXPIRING_30D', channel: 'EMAIL' }),
+        input({ scope: 'RULE', scopeKey: 'inspection.expiring', channel: 'EMAIL' }),
       ],
+      ACTIVE_KEYS,
       NOW,
     );
 
@@ -181,16 +206,90 @@ describe('replaceOwn — audit', () => {
       preferences: [{ scope: 'GLOBAL', scopeKey: null, channel: 'EMAIL', enabled: false }],
     });
 
-    await h.repository.replaceOwn(ACTOR, [input({ scope: 'GLOBAL', enabled: true })], NOW);
+    await h.repository.replaceOwn(
+      ACTOR,
+      [input({ scope: 'GLOBAL', enabled: true })],
+      ACTIVE_KEYS,
+      NOW,
+    );
 
     expect(h.enqueued).toHaveLength(1);
   });
 });
 
+it('edits only active rows for this user and tenant, retaining paused choices through clear and reactivation', async () => {
+  const inspection = {
+    scope: 'RULE',
+    scopeKey: 'inspection.expiring',
+    channel: 'EMAIL',
+    enabled: false,
+  } as const;
+  const insurance = { ...inspection, scopeKey: 'insurance.expiring' };
+  const untouched = [
+    insurance,
+    { ...inspection, scopeKey: 'maintenance.due' },
+    { ...inspection, userId: 'USR_2' },
+    { ...inspection, organizationId: 'ORG_B' },
+  ];
+  const h = harness({ preferences: [inspection, ...untouched] });
+  const forModules = (modules: string[]): PreferencesService =>
+    new PreferencesService(
+      h.repository,
+      rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules })),
+    );
+  const parts = forModules(['parts']);
+  const edited = [
+    { ...inspection, enabled: true },
+    { scope: 'GLOBAL', scopeKey: null, channel: 'EMAIL', enabled: true },
+    { scope: 'CATEGORY', scopeKey: 'EXPIRY', channel: 'EMAIL', enabled: false },
+  ] as const;
+  await runWithContext(
+    {
+      correlationId: 'COR',
+      requestId: 'REQ',
+      roles: [],
+      organizationIds: ['ORG_A'],
+      authType: 'USER',
+      startedAt: 0,
+      ...ACTOR,
+    },
+    async () => {
+      expect(await parts.listOwn()).toEqual({ preferences: [inspection] });
+      expect(await parts.replaceOwn(edited)).toEqual({ preferences: edited });
+      await parts.replaceOwn([...edited].reverse());
+      expect(
+        await parts.effective({ ruleKey: inspection.scopeKey, channel: 'EMAIL' }),
+      ).toMatchObject({
+        enabled: true,
+        decidedBy: 'RULE',
+      });
+      expect(await parts.replaceOwn([])).toEqual({ preferences: [] });
+      await parts.replaceOwn([]);
+      expect(h.stored().preferences).toEqual(untouched);
+      expect(h.tx.notificationPreference.deleteMany).toHaveBeenCalledTimes(2);
+      expect(h.enqueued).toHaveLength(2);
+      expect(h.enqueued[0].payload).toMatchObject({
+        preferences: expect.arrayContaining(edited.slice()),
+      });
+      expect(h.enqueued[0].payload).toHaveProperty('preferences.length', edited.length);
+      expect(h.enqueued[1].payload).toMatchObject({ preferences: [] });
+
+      const resumed = forModules(['parts', 'insurance']);
+      expect(await resumed.listOwn()).toEqual({ preferences: [insurance] });
+      expect(
+        await resumed.effective({ ruleKey: insurance.scopeKey, channel: 'EMAIL' }),
+      ).toMatchObject({
+        enabled: false,
+        decidedBy: 'RULE',
+      });
+    },
+  );
+});
+
 describe('serialisation (Codex #114 R1-4)', () => {
   it('takes the per-person lock before reading, in both operations', async () => {
     for (const run of [
-      (h: ReturnType<typeof harness>) => h.repository.replaceOwn(ACTOR, [], NOW),
+      (h: ReturnType<typeof harness>) => h.repository.replaceOwn(ACTOR, [], ACTIVE_KEYS, NOW),
       (h: ReturnType<typeof harness>) => h.repository.replaceQuietHours(ACTOR, null, NOW),
     ]) {
       const h = harness();

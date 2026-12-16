@@ -1,5 +1,6 @@
+import { parseProvinceProfile } from '@rasta/config';
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
-import { INSURANCE_EXPIRING_RULE, type NotificationRule } from '../rules/rules';
+import { INSURANCE_EXPIRING_RULE, rulesForProfile, type NotificationRule } from '../rules/rules';
 import { PreferencesService } from './preferences.service';
 import type { PreferencesRepository } from './preferences.repository';
 
@@ -38,20 +39,6 @@ const MANDATORY_RULE: NotificationRule = {
   mandatoryChannels: ['IN_APP'],
 };
 
-jest.mock('../rules/rules', () => {
-  const actual = jest.requireActual('../rules/rules');
-  const extra = new Map<string, unknown>();
-  return {
-    ...actual,
-    __extraRules: extra,
-    ruleForKey: (ruleKey: string) => extra.get(ruleKey) ?? actual.ruleForKey(ruleKey),
-  };
-});
-
-const { __extraRules: extraRules } = jest.requireMock('../rules/rules') as {
-  __extraRules: Map<string, NotificationRule>;
-};
-
 function context(overrides: Partial<RequestContext> = {}): RequestContext {
   return {
     correlationId: 'COR',
@@ -71,13 +58,11 @@ describe('PreferencesService — the refusal that answers Q-38', () => {
   let service: PreferencesService;
 
   beforeEach(() => {
-    extraRules.set(MANDATORY_RULE.ruleKey, MANDATORY_RULE);
     repository = { listOwn: jest.fn().mockResolvedValue([]), replaceOwn: jest.fn() };
-    service = new PreferencesService(repository as unknown as PreferencesRepository);
-  });
-
-  afterEach(() => {
-    extraRules.clear();
+    service = new PreferencesService(
+      repository as unknown as PreferencesRepository,
+      new Map([[MANDATORY_RULE.eventName, MANDATORY_RULE]]),
+    );
   });
 
   const replace = async (preferences: Parameters<PreferencesService['replaceOwn']>[0]) =>
@@ -180,4 +165,36 @@ describe('PreferencesService — the refusal that answers Q-38', () => {
       expect(JSON.stringify([error.message, error.internalContext])).not.toContain('secret123');
     });
   });
+});
+
+describe('parts-only preferences', () => {
+  const rules = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+  );
+  const repository = { listOwn: jest.fn().mockResolvedValue([]), replaceOwn: jest.fn() };
+  const service = new PreferencesService(repository as unknown as PreferencesRepository, rules);
+
+  it.each(['insurance.expiring', 'maintenance.due', 'unknown.rule'])(
+    'rejects effective reads and both changes to %s before touching storage',
+    async (ruleKey) => {
+      await runWithContext(context(), async () => {
+        await expect(service.effective({ ruleKey, channel: 'EMAIL' })).rejects.toMatchObject({
+          code: 'NOT_FOUND',
+        });
+        for (const enabled of [true, false]) {
+          await expect(
+            service.replaceOwn([
+              { scope: 'GLOBAL', channel: 'EMAIL', enabled: false },
+              { scope: 'RULE', scopeKey: ruleKey, channel: 'EMAIL', enabled },
+            ]),
+          ).rejects.toMatchObject({
+            code: 'NOT_FOUND',
+            internalContext: { resourceType: 'NotificationRule' },
+          });
+        }
+      });
+      expect(repository.listOwn).not.toHaveBeenCalled();
+      expect(repository.replaceOwn).not.toHaveBeenCalled();
+    },
+  );
 });

@@ -1,11 +1,28 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import type { Prisma } from '../generated/prisma';
 import type { NotificationActor } from '../access/access';
 import { EventPublisher } from '../events/publisher';
 import { NOTIFICATION_EVENTS } from '../events/published';
 import { newId } from '../intake/intake';
 import type { PreferenceInput } from './preferences.dto';
 import type { PreferenceRow } from './precedence';
+
+// Use the same selection for GET, replay comparison and DELETE. Rows for
+// paused rules stay in place until their module is active again.
+function editablePreferences(
+  actor: NotificationActor,
+  activeRuleKeys: readonly string[],
+): Prisma.NotificationPreferenceWhereInput {
+  return {
+    organizationId: actor.organizationId,
+    userId: actor.userId,
+    OR: [
+      { scope: { in: ['GLOBAL', 'CATEGORY'] } },
+      { scope: 'RULE', scopeKey: { in: [...activeRuleKeys] } },
+    ],
+  };
+}
 
 /** The stored shape of a quiet window: minutes from local midnight, and a zone. */
 export interface QuietHoursRow {
@@ -40,9 +57,12 @@ export class PreferencesRepository {
     private readonly events: EventPublisher,
   ) {}
 
-  async listOwn(actor: NotificationActor): Promise<PreferenceRow[]> {
+  async listOwn(
+    actor: NotificationActor,
+    activeRuleKeys: readonly string[],
+  ): Promise<PreferenceRow[]> {
     const rows = await this.prisma.client.notificationPreference.findMany({
-      where: { userId: actor.userId, organizationId: actor.organizationId },
+      where: editablePreferences(actor, activeRuleKeys),
       orderBy: [{ scope: 'asc' }, { scopeKey: 'asc' }, { channel: 'asc' }],
       select: { scope: true, scopeKey: true, channel: true, enabled: true },
     });
@@ -144,7 +164,7 @@ export class PreferencesRepository {
   }
 
   /**
-   * Replaces the caller's whole preference set for this tenant, atomically.
+   * Replaces the caller's editable preference set for this tenant, atomically.
    *
    * Delete-then-insert rather than an upsert loop, because `PUT` means "this is
    * what I have now" and a row the caller left out has to disappear. Inside one
@@ -156,8 +176,10 @@ export class PreferencesRepository {
   async replaceOwn(
     actor: NotificationActor,
     preferences: readonly PreferenceInput[],
+    activeRuleKeys: readonly string[],
     now: Date = new Date(),
   ): Promise<void> {
+    const where = editablePreferences(actor, activeRuleKeys);
     const next = normalise(
       preferences.map((preference) => ({
         scope: preference.scope,
@@ -172,7 +194,7 @@ export class PreferencesRepository {
 
       const before = normalise(
         await tx.notificationPreference.findMany({
-          where: { userId: actor.userId, organizationId: actor.organizationId },
+          where,
           select: { scope: true, scopeKey: true, channel: true, enabled: true },
         }),
       );
@@ -180,7 +202,7 @@ export class PreferencesRepository {
       if (JSON.stringify(before) === JSON.stringify(next)) return;
 
       await tx.notificationPreference.deleteMany({
-        where: { userId: actor.userId, organizationId: actor.organizationId },
+        where,
       });
 
       if (preferences.length > 0) {
