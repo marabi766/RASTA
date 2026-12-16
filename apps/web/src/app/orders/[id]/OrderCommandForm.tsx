@@ -3,7 +3,6 @@
 import { useActionState, useEffect, useRef } from 'react';
 
 import { Alert, Button, Field, controlClassName } from '@/ui';
-import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
@@ -377,7 +376,11 @@ function CommandBanner({ state }: { state: OrderCommandFormState }) {
   }
 
   if (state.kind === 'REFUSED' && state.reason === 'PROVIDER_UNKNOWN') {
-    return <ProviderUnknownRefusal />;
+    return (
+      <Alert tone="warning" title="درخواست ارسال نشد">
+        حالت نمایشی تأیید نشد. این فرم فرستاده نشد و چیزی تغییر نکرد.
+      </Alert>
+    );
   }
 
   if (state.kind === 'REFUSED') {

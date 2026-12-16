@@ -301,6 +301,11 @@ describe.each(GATED)('$name', (action) => {
 
     const state = await submitted(() => action.submit(form));
 
+    if (!simulated && action.write.startsWith(PLACE_ORDER_PATH + '/')) {
+      expect(asked).toEqual([{ method: 'GET', path: action.read }]);
+      expect(state).toEqual({ kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' });
+      return;
+    }
     if (action.write === PLACE_ORDER_PATH && !simulated) {
       expect(asked).toEqual([{ method: 'GET', path: action.read }]);
       expect(state).toMatchObject({ kind: 'INVALID' });

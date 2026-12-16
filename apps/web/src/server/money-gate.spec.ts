@@ -33,10 +33,10 @@ describe('mayDispatch', () => {
     'SETTLEMENT_OR_REFUND',
     'REWARD_CREDIT',
     'DEPOSIT',
-  ])('%s: asks with the session, sends for an answer, refuses for UNKNOWN', async (effect) => {
+  ])('%s: checks the current provider against the effect', async (effect) => {
     for (const [mode, sent] of [
       ['SIMULATED', true],
-      ['REAL', true],
+      ['REAL', effect === 'REWARD_CREDIT' || effect === 'DEPOSIT'],
       ['UNKNOWN', false],
     ] as const) {
       const read = reading(mode);

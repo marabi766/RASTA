@@ -81,7 +81,7 @@ const ok = (order: Order): ReadResult<Order> => ({ kind: 'OK', data: order });
 
 const detail = (order: Order, isBuyer = false) => (
   <OrderDetailScreen
-    demoMode="REAL"
+    demoMode="SIMULATED"
     result={ok(order)}
     isBuyer={isBuyer}
     csrfToken={CSRF}
@@ -375,7 +375,7 @@ describe('the command forms', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
-  it('says the provider could not be read and nothing was sent when the action withheld a money command (PR 361 r4)', () => {
+  it('says simulation was unconfirmed and nothing was sent when the action withheld a money command (PR 361 r4)', () => {
     currentState = { kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' };
     renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] });
     expect(screen.getByText('درخواست ارسال نشد')).toBeInTheDocument();
@@ -711,18 +711,32 @@ describe('the order page while the provider is unknown (Q-14)', () => {
     expect(formsOffered()).toEqual([]);
   });
 
-  it('offers the same commands once the provider is known', () => {
+  it('only offers financial commands in simulation and keeps dispute reporting available', () => {
     for (const demoMode of ['SIMULATED', 'REAL'] as const) {
       const { unmount } = render(
         <OrderDetailScreen
-          result={ok({ ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'CANCEL'] })}
+          result={ok({
+            ...ORDER,
+            availableActions: ['CONFIRM_RECEIPT', 'CANCEL', 'RAISE_DISPUTE'],
+          })}
           csrfToken={CSRF}
           mintSubmissionId={mint}
           demoMode={demoMode}
         />,
       );
-      expect(screen.queryByText(WITHHELD)).toBeNull();
-      expect(formsOffered()).toEqual(['command-CONFIRM_RECEIPT', 'command-CANCEL']);
+      if (demoMode === 'SIMULATED') {
+        expect(screen.queryByText(WITHHELD)).toBeNull();
+        expect(formsOffered()).toEqual([
+          'command-CONFIRM_RECEIPT',
+          'command-CANCEL',
+          'command-RAISE_DISPUTE',
+        ]);
+      } else {
+        expect(
+          screen.getByText(/اقدام‌های مالی سفارش فقط در حالت نمایشی مجاز است/),
+        ).toBeInTheDocument();
+        expect(formsOffered()).toEqual(['command-RAISE_DISPUTE']);
+      }
       unmount();
     }
   });

@@ -205,7 +205,7 @@ function WhatNext({
     return <p className="text-sm text-content-muted">در این مرحله اقدامی از سوی شما لازم نیست.</p>;
   }
 
-  // While the provider is unknown, what moves money is withheld and nothing else (Q-14):
+  // Only simulation permits order holds, settlement and refunds.
   // a supplier still accepts and records delivery, a buyer still disputes.
   const offered = order.availableActions.filter((command) =>
     mayOffer(demoMode, MONEY_EFFECTS.order[command]),
@@ -224,7 +224,13 @@ function WhatNext({
         </nav>
       ) : null}
       {offered.length < order.availableActions.length ? (
-        <MoneyActionWithheld title="اقدام‌های مالی این سفارش اکنون در دسترس نیست" />
+        demoMode === 'REAL' ? (
+          <Alert tone="warning" title="اقدام‌های مالی این سفارش اکنون در دسترس نیست">
+            اقدام‌های مالی سفارش فقط در حالت نمایشی مجاز است.
+          </Alert>
+        ) : (
+          <MoneyActionWithheld title="اقدام‌های مالی این سفارش اکنون در دسترس نیست" />
+        )
       ) : null}
       {offered.map((command) => (
         <OrderCommandForm
