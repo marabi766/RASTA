@@ -9,7 +9,7 @@ import { UnresolvedSessionOrganization } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
-const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_A');
+const ACCESS_TOKEN_VALUE = actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN']);
 
 /**
  * Reading settlements. The cases that would be silent if wrong: an amount
@@ -21,7 +21,7 @@ const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_A');
 const SESSION: WebSession = {
   subject: 'USR_1',
   username: 'admin',
-  organizationId: 'ORG_A',
+  organizationId: 'ORG-A',
   accessToken: ACCESS_TOKEN_VALUE,
   accessTokenExpiresAt: 2_000_000_000,
   refreshToken: 'refresh-token-value',
@@ -63,12 +63,14 @@ const MAX = MAX_AMOUNT_MINOR.toString();
 const OVERFLOW = (MAX_AMOUNT_MINOR + 1n).toString();
 const MAX_LESS_ONE = (MAX_AMOUNT_MINOR - 1n).toString();
 
+const settlementId = (n: number): string => `STL_${String(n).padStart(26, '0')}`;
+
 const row = (n: number, overrides: Record<string, unknown> = {}) => ({
-  id: `SET_${n}`,
-  transactionId: 'TX_1',
-  journalId: 'JRN_1',
-  payerOrganizationId: 'ORG_A',
-  payeeOrganizationId: 'ORG_B',
+  id: settlementId(n),
+  transactionId: 'TXN-1',
+  journalId: 'JRN-1',
+  payerOrganizationId: 'ORG-A',
+  payeeOrganizationId: 'ORG-B',
   grossAmountMinor: MAX,
   commissionAmountMinor: '1',
   netAmountMinor: MAX_LESS_ONE,
@@ -79,11 +81,29 @@ const row = (n: number, overrides: Record<string, unknown> = {}) => ({
 });
 
 describe('settlement reads', () => {
-  it('refuses an organization outside the token before either gateway call', async () => {
-    const session = { ...SESSION, organizationId: 'ORG_B' };
+  it.each([
+    ['operator', actingAccessToken('ORG-A', ['OPERATOR'])],
+    [
+      'auditor',
+      actingAccessToken('ORG-A', ['AUDITOR', 'ORGANIZATION_ADMIN'], {
+        realm_access: { roles: ['SYSTEM_ADMIN'] },
+      }),
+    ],
+  ])('refuses an %s before either gateway call', async (_, accessToken) => {
+    const session = { ...SESSION, accessToken };
     const { impl, urls } = answering({});
     await withFetch(impl, async () => {
-      await expect(fetchSettlement(session, 'SET_1')).rejects.toThrow(
+      expect(await fetchSettlement(session, settlementId(1))).toEqual({ kind: 'FORBIDDEN' });
+      expect(await fetchSettlements(session, { view: 'PAID' })).toEqual({ kind: 'FORBIDDEN' });
+    });
+    expect(urls).toEqual([]);
+  });
+
+  it('refuses an organization outside the token before either gateway call', async () => {
+    const session = { ...SESSION, organizationId: 'ORG-B' };
+    const { impl, urls } = answering({});
+    await withFetch(impl, async () => {
+      await expect(fetchSettlement(session, settlementId(1))).rejects.toThrow(
         UnresolvedSessionOrganization,
       );
       await expect(fetchSettlements(session, { view: 'PAID' })).rejects.toThrow(
@@ -91,6 +111,30 @@ describe('settlement reads', () => {
       );
     });
     expect(urls).toEqual([]);
+  });
+
+  it.each([
+    ['identical parties', { payeeOrganizationId: 'ORG-A' }],
+    ['invalid counterparty', { payeeOrganizationId: ' ' }],
+    ['invalid transaction', { transactionId: 'TXN_?' }],
+    ['invalid journal', { journalId: '../private' }],
+    ['wrong currency', { currency: 'USD' }],
+    ['local timestamp', { settledAt: '2026-09-20T08:00:00' }],
+    ['invalid UTC date', { settledAt: '2026-02-30T08:00:00Z' }],
+    ['non-UTC timestamp', { settledAt: '2026-09-20T08:00:00+03:30' }],
+    ['unexpected reversal', { reversal: { grossAmountMinor: '1' } }],
+    ['reversal status', { status: 'REVERSED' }],
+  ] as const)('rejects %s on both reads without exposing data', async (_, fields) => {
+    const item = row(1, fields);
+    const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+    expect(await withFetch(answering(item).impl, () => fetchSettlement(SESSION, item.id))).toEqual(
+      malformed,
+    );
+    expect(
+      await withFetch(answering({ items: [item] }).impl, () =>
+        fetchSettlements(SESSION, { view: 'PAID' }),
+      ),
+    ).toEqual(malformed);
   });
 
   it.each([
@@ -119,6 +163,7 @@ describe('settlement reads', () => {
     ['negative gross', '-1', '0', '1'],
     ['negative commission', '1', '-1', '2'],
     ['negative net', '1', '2', '-1'],
+    ['unbounded digits', '9'.repeat(10_000), '0', '1'],
     ['gross overflow', OVERFLOW, '1', MAX],
     ['commission overflow', MAX, OVERFLOW, '0'],
     ['net overflow', MAX, '0', OVERFLOW],
@@ -156,9 +201,36 @@ describe('fetchSettlements', () => {
     expect(new URL(received.urls[0]!).searchParams.get('incoming')).toBe('true');
   });
 
+  describe.each(['PAID', 'RECEIVED'] as const)('%s', (view) => {
+    const incoming = { payerOrganizationId: 'ORG-B', payeeOrganizationId: 'ORG-A' };
+    const matching = view === 'PAID' ? {} : incoming;
+    const opposite = view === 'PAID' ? incoming : {};
+
+    it('allows the matching party', async () => {
+      const { impl } = answering({ items: [row(1, { ...matching, settledBy: undefined })] });
+      const result = await withFetch(impl, () => fetchSettlements(SESSION, { view }));
+      expect(result).toMatchObject({ kind: 'OK', data: { items: [{ id: settlementId(1) }] } });
+    });
+
+    it.each([
+      ['foreign', { payerOrganizationId: 'ORG-C' }],
+      ['opposite side', opposite],
+    ] as const)('rejects a %s row even in the lookahead', async (_, invalid) => {
+      for (const index of [0, SETTLEMENTS_PER_PAGE]) {
+        const items = Array.from({ length: index + 1 }, (_, i) =>
+          row(i, i === index ? invalid : matching),
+        );
+        const { impl } = answering({ items });
+        const result = await withFetch(impl, () => fetchSettlements(SESSION, { view }));
+        expect(result).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+      }
+    });
+  });
+
   it('does not carry the user who settled', async () => {
     const { impl } = answering({ items: [row(1)] });
     const result = await withFetch(impl, () => fetchSettlements(SESSION, { view: 'PAID' }));
+    expect(result.kind).toBe('OK');
     expect(JSON.stringify(result)).not.toContain('USR_9');
   });
 
@@ -166,15 +238,15 @@ describe('fetchSettlements', () => {
     const rows = Array.from({ length: SETTLEMENTS_PER_PAGE + 1 }, (_, i) => row(i));
     const { impl, urls } = answering({ items: rows });
     const result = await withFetch(impl, () =>
-      fetchSettlements(SESSION, { view: 'PAID', cursor: 'SET_PREV' }),
+      fetchSettlements(SESSION, { view: 'PAID', cursor: settlementId(99) }),
     );
 
     const params = new URL(urls[0]!).searchParams;
     expect(params.get('limit')).toBe(String(SETTLEMENTS_PER_PAGE + 1));
-    expect(params.get('cursor')).toBe('SET_PREV');
+    expect(params.get('cursor')).toBe(settlementId(99));
     if (result.kind !== 'OK') throw new Error('expected OK');
     expect(result.data.items).toHaveLength(SETTLEMENTS_PER_PAGE);
-    expect(result.data.nextCursor).toBe(`SET_${SETTLEMENTS_PER_PAGE - 1}`);
+    expect(result.data.nextCursor).toBe(settlementId(SETTLEMENTS_PER_PAGE - 1));
   });
 
   it('offers no next page when exactly a page came back', async () => {
@@ -193,6 +265,17 @@ describe('fetchSettlements', () => {
     expect(result).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
   });
 
+  it('refuses an invalid settlement ID before it can become a cursor', async () => {
+    const items = Array.from({ length: SETTLEMENTS_PER_PAGE + 1 }, (_, i) =>
+      row(i, i === SETTLEMENTS_PER_PAGE - 1 ? { id: '../private' } : {}),
+    );
+    const { impl } = answering({ items });
+    expect(await withFetch(impl, () => fetchSettlements(SESSION, { view: 'PAID' }))).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
   it.each([
     [403, 'FORBIDDEN'],
     [404, 'NOT_FOUND'],
@@ -205,20 +288,54 @@ describe('fetchSettlements', () => {
 });
 
 describe('fetchSettlement', () => {
-  it('reads one by id, escaping it', async () => {
+  it('reads the requested detail for either party', async () => {
+    for (const organizationId of ['ORG-A', 'ORG-B']) {
+      const session = {
+        ...SESSION,
+        organizationId,
+        accessToken: actingAccessToken(organizationId, ['UNION_ADMIN']),
+      };
+      const { impl, urls } = answering(row(1));
+      const result = await withFetch(impl, () => fetchSettlement(session, settlementId(1)));
+      expect(urls[0]).toContain('/v1/settlements/' + settlementId(1));
+      expect(result).toMatchObject({ kind: 'OK', data: { id: settlementId(1) } });
+    }
+  });
+
+  it.each([
+    ['wrong ID', row(2)],
+    ['foreign party', row(1, { payerOrganizationId: 'ORG-C' })],
+    ['foreign party and wrong ID', row(2, { payerOrganizationId: 'ORG-C' })],
+  ])('rejects %s even for an administrator with another membership', async (_, item) => {
+    const session = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG-A', ['UNION_ADMIN'], {
+        realm_access: { roles: ['SYSTEM_ADMIN'] },
+        org_ids: ['ORG-A', 'ORG-C'],
+        org_roles: ['ORG-A:UNION_ADMIN', 'ORG-C:ORGANIZATION_ADMIN'],
+      }),
+    };
+    const { impl, urls } = answering(item);
+    const result = await withFetch(impl, () => fetchSettlement(session, settlementId(1)));
+    expect(urls).toHaveLength(1);
+    expect(result).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+
+  it.each(['..', 'a/b', ' ', 'STL_invalid'])('refuses invalid path ID %s locally', async (id) => {
     const { impl, urls } = answering(row(1));
-    const result = await withFetch(impl, () => fetchSettlement(SESSION, 'a/b'));
-    expect(urls[0]).toContain('/v1/settlements/a%2Fb');
-    expect(result.kind).toBe('OK');
+    expect(await withFetch(impl, () => fetchSettlement(SESSION, id))).toEqual({
+      kind: 'NOT_FOUND',
+    });
+    expect(urls).toEqual([]);
   });
 
   it("answers a non-party's settlement exactly as a missing one", async () => {
     const body = { code: 'NOT_FOUND', message: 'Settlement was not found' };
     const theirs = await withFetch(answering(body, 404).impl, () =>
-      fetchSettlement(SESSION, 'SET_9'),
+      fetchSettlement(SESSION, settlementId(9)),
     );
     const missing = await withFetch(answering(body, 404).impl, () =>
-      fetchSettlement(SESSION, 'SET_X'),
+      fetchSettlement(SESSION, settlementId(10)),
     );
     expect(theirs).toEqual(missing);
     expect(theirs).toEqual({ kind: 'NOT_FOUND' });

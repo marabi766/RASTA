@@ -1,12 +1,22 @@
-import { MAX_AMOUNT_MINOR, amountMinorSchema } from '@rasta/contracts';
+import {
+  ID_PREFIXES,
+  MAX_AMOUNT_MINOR,
+  ULID_REGEX,
+  amountMinorSchema,
+  currencySchema,
+  organizationIdSchema,
+  seedIdSchema,
+} from '@rasta/contracts';
 import { z } from 'zod';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { utcInstant } from './instant';
+import { rolesGuardAdmits } from './roles-guard';
+import { sessionRoles, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
-import type { SettlementView } from '@/lib/settlement-fields';
+import { SETTLEMENT_READ_ROLES, type SettlementView } from '@/lib/settlement-fields';
 
 export type { ReadResult };
 
@@ -38,32 +48,49 @@ const minorUnits = z
   .regex(/^(0|[1-9]\d*)$/)
   .pipe(amountMinorSchema);
 
-/**
- * `settledBy` (a user id) is on the detail response and not declared, so Zod
- * drops it: nothing renders it, and a React tree is serialized into the page.
- */
-const settlementFields = z.object({
-  id: z.string(),
-  transactionId: z.string(),
-  journalId: z.string(),
-  payerOrganizationId: z.string(),
-  payeeOrganizationId: z.string(),
+// economic-service issues STL_<ULID>. There is no shared settlement prefix yet.
+const SETTLEMENT_PREFIX = 'STL_';
+const settlementIdSchema = z
+  .string()
+  .startsWith(SETTLEMENT_PREFIX)
+  .refine((id) => ULID_REGEX.test(id.slice(SETTLEMENT_PREFIX.length)));
+
+// Only the original posting belongs here. Reject unrecognized fields rather
+// than silently dropping a reversal and presenting the original split alone.
+const settlementFields = z.strictObject({
+  id: settlementIdSchema,
+  transactionId: seedIdSchema(ID_PREFIXES.transaction),
+  journalId: seedIdSchema(ID_PREFIXES.journal),
+  payerOrganizationId: organizationIdSchema,
+  payeeOrganizationId: organizationIdSchema,
   grossAmountMinor: minorUnits.refine((value) => value !== '0'),
   commissionAmountMinor: minorUnits,
   netAmountMinor: minorUnits,
-  currency: z.string(),
-  settledAt: z.string(),
+  currency: currencySchema,
+  settledAt: utcInstant.refine((value) => value.endsWith('Z')),
+  settledBy: z.string().optional(),
 });
 
-const settlementSchema = settlementFields.refine(
-  ({ grossAmountMinor, commissionAmountMinor, netAmountMinor }) =>
-    BigInt(grossAmountMinor) - BigInt(commissionAmountMinor) === BigInt(netAmountMinor),
-  { when: ({ issues }) => issues.length === 0 },
-);
+const settlementSchema = settlementFields
+  .refine(
+    ({
+      payerOrganizationId,
+      payeeOrganizationId,
+      grossAmountMinor,
+      commissionAmountMinor,
+      netAmountMinor,
+    }) =>
+      payerOrganizationId !== payeeOrganizationId &&
+      BigInt(grossAmountMinor) - BigInt(commissionAmountMinor) === BigInt(netAmountMinor),
+    { when: ({ issues }) => issues.length === 0 },
+  )
+  // Detail includes the acting user. Keep that identity out of the React tree.
+  .transform(({ settledBy, ...visible }) => {
+    void settledBy;
+    return visible;
+  });
 
 export type Settlement = z.infer<typeof settlementSchema>;
-
-const settlementItemsSchema = z.object({ items: z.array(settlementSchema) });
 
 export interface SettlementPage {
   readonly items: readonly Settlement[];
@@ -83,10 +110,14 @@ async function read<S extends z.ZodTypeAny>(
   schema: S,
 ): Promise<ReadResult<z.infer<S>>> {
   try {
+    const credential = tenantCredential(session);
+    if (!rolesGuardAdmits(sessionRoles(session) ?? [], SETTLEMENT_READ_ROLES)) {
+      return { kind: 'FORBIDDEN' };
+    }
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
       path,
-      credential: tenantCredential(session),
+      credential,
     });
 
     const parsed = schema.safeParse(response.data);
@@ -108,10 +139,14 @@ export async function fetchSettlements(
   session: WebSession,
   query: SettlementListQuery,
 ): Promise<ReadResult<SettlementPage>> {
-  const search = new URLSearchParams({
-    limit: String(SETTLEMENTS_PER_PAGE + 1),
-    incoming: query.view === 'RECEIVED' ? 'true' : 'false',
+  const incoming = query.view === 'RECEIVED';
+  const party = incoming ? 'payeeOrganizationId' : 'payerOrganizationId';
+  const organizationId = session.organizationId;
+  const limit = SETTLEMENTS_PER_PAGE + 1;
+  const settlementItemsSchema = z.object({
+    items: z.array(settlementSchema.refine((item) => item[party] === organizationId)).max(limit),
   });
+  const search = new URLSearchParams({ limit: String(limit), incoming: String(incoming) });
   if (query.cursor) search.set('cursor', query.cursor);
 
   const result = await read(session, `/v1/settlements?${search.toString()}`, settlementItemsSchema);
@@ -124,9 +159,16 @@ export async function fetchSettlements(
   return { kind: 'OK', data: { items, nextCursor: hasMore && last ? last.id : null } };
 }
 
-export function fetchSettlement(
+export async function fetchSettlement(
   session: WebSession,
   settlementId: string,
 ): Promise<ReadResult<Settlement>> {
-  return read(session, `/v1/settlements/${encodeURIComponent(settlementId)}`, settlementSchema);
+  if (!settlementIdSchema.safeParse(settlementId).success) return { kind: 'NOT_FOUND' };
+  const organizationId = session.organizationId;
+  const detail = settlementSchema.refine(
+    (item) =>
+      item.id === settlementId &&
+      (item.payerOrganizationId === organizationId || item.payeeOrganizationId === organizationId),
+  );
+  return read(session, `/v1/settlements/${encodeURIComponent(settlementId)}`, detail);
 }
