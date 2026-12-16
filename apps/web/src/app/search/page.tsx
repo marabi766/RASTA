@@ -1,9 +1,8 @@
 import { redirect } from 'next/navigation';
 
 import { PortalSidebar } from '@/app/PortalSidebar';
-import { PortalTenantName } from '@/app/PortalTenantName';
 import { currentSession } from '@/server/current-session';
-import { actingScope } from '@/server/session-organization';
+import { actingOrganizationId, actingOrganizationLabel, actingScope } from '@/server/session-organization';
 import { AppShell, PageHeader, TopBar } from '@/ui';
 
 import { loadSearchCatalog } from './catalog';
@@ -16,12 +15,15 @@ export default async function SearchPage(): Promise<React.JSX.Element> {
   if (!session) redirect('/login?returnTo=/search');
 
   const { entries, organizationsAvailable, recordCoverage } = await loadSearchCatalog(session);
+  const organizationName = actingOrganizationId(session)
+    ? entries.find(({ group }) => group === 'organization')?.title ?? 'سازمان فعال'
+    : actingOrganizationLabel(session);
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
         <TopBar
-          organizationName={<PortalTenantName session={session} />}
+          organizationName={organizationName}
           logoutCsrfToken={session.csrfToken}
         />
       }

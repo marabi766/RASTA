@@ -96,12 +96,12 @@ export async function loadSearchCatalog(
       group: 'module',
       aliases: MODULE_ALIASES[destination],
     }));
-  const operationalReads = readOperationalSearchSources(
-    session,
-    new Set(modules.map(({ href }) => href)),
-  );
+  const visiblePaths = new Set(modules.map(({ href }) => href));
+  const operationalReads = readOperationalSearchSources(session, visiblePaths);
   const [organizations, ...records] = await Promise.all([
-    readWithinSearchDeadline(readOrganizations(session)),
+    visiblePaths.has('/organizations')
+      ? readWithinSearchDeadline(readOrganizations(session))
+      : { entries: [], available: true },
     ...operationalReads,
   ]);
   return {

@@ -85,6 +85,15 @@ function successfulOrganization(id: string, name: string): Awaited<ReturnType<ty
 }
 
 describe('organization permission in the search catalog', () => {
+  it('skips the directory when the organization destination is hidden for a platform admin', async () => {
+    mockVisibleLinks = baseline.filter(({ href }) => href !== '/organizations');
+    const result = await loadSearchCatalog(makeSession(null, ['SYSTEM_ADMIN', 'AUDITOR']));
+    expect(readOrganization).not.toHaveBeenCalled();
+    expect(readDirectory).not.toHaveBeenCalled();
+    expect(result.organizationsAvailable).toBe(true);
+    expect(result.entries.map(({ href }) => href)).toEqual(['/']);
+  });
+
   it('keeps an unscoped account without the platform role out of both APIs', async () => {
     const result = await loadSearchCatalog(makeSession(null, ['DRIVER']));
     expect(readOrganization).not.toHaveBeenCalled();

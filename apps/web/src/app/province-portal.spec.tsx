@@ -4,6 +4,14 @@ import { actingAccessToken } from '@/test/session-token';
 import { searchEntries, type SearchEntry } from './search/match';
 
 let mockSession: WebSession;
+const mockReadOrganization = jest.fn(async (_session: WebSession, id: string) => ({
+  kind: 'OK',
+  data: { id, name: id === 'ORG-A' ? 'سازمان نخست' : 'سازمان دوم' },
+}));
+const mockReadProjects = jest.fn(async () => ({
+  kind: 'OK',
+  data: { items: [{ id: 'P1', title: 'پروژه نخست' }], hasMore: false },
+}));
 jest.mock('@/server/current-session', () => ({ currentSession: async () => mockSession }));
 jest.mock('@/server/identity', () => ({
   ...jest.requireActual('@/server/identity'),
@@ -13,15 +21,16 @@ jest.mock('@/server/identity', () => ({
   }),
 }));
 jest.mock('@/server/organizations', () => ({
-  fetchOrganization: async () => ({ kind: 'NOT_FOUND' }),
+  fetchOrganization: mockReadOrganization,
   fetchOrganizationDirectory: async () => ({ kind: 'FORBIDDEN' }),
 }));
 jest.mock('@/server/assets', () => ({ fetchAssets: async () => ({ kind: 'FORBIDDEN' }) }));
-jest.mock('@/server/projects', () => ({ fetchProjects: async () => ({ kind: 'FORBIDDEN' }) }));
+jest.mock('@/server/projects', () => ({ fetchProjects: mockReadProjects }));
 jest.mock('@/server/inventory', () => ({ fetchWarehouses: async () => ({ kind: 'FORBIDDEN' }) }));
 
 beforeEach(() => {
   jest.resetModules();
+  jest.clearAllMocks();
   jest.replaceProperty(process, 'env', {
     ...process.env,
     API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -54,7 +63,10 @@ const supplier = '/procurement/discovery?view=supplier';
 const journey = (href: string): boolean =>
   purchase.includes(href) || href.startsWith('/procurement/');
 
-async function portal(actor: WebSession, expected: readonly string[]): Promise<SearchEntry[]> {
+async function portal(
+  actor: WebSession,
+  expected: readonly string[],
+): Promise<{ entries: SearchEntry[]; home: HTMLElement }> {
   mockSession = actor;
   const { renderToStaticMarkup } = await import('react-dom/server');
   const { default: HomePage } = await import('./page');
@@ -76,7 +88,7 @@ async function portal(actor: WebSession, expected: readonly string[]): Promise<S
     if (href.includes('?')) expect(href).toMatch(/&ctx=[A-Za-z0-9_-]+$/);
     expect(href).not.toContain(actor.organizationId);
   }
-  return entries;
+  return { entries, home };
 }
 
 it.each([
@@ -87,7 +99,7 @@ it.each([
   { modules: ['parts', 'procurement', 'rfq'], links: [...purchase, ...grouped, buyer, supplier] },
 ])('agrees across sidebar, home and search with $modules', async ({ modules, links }) => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
-  const entries = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
+  const { entries } = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
   expect(searchEntries(entries, 'RFQ')).toHaveLength(modules.includes('rfq') ? 2 : 0);
   expect(searchEntries(entries, 'خرید مستقیم قطعات')).toHaveLength(
     modules.includes('parts') ? 1 : 0,
@@ -116,6 +128,27 @@ it('excludes oversight and platform roles from confidential discovery even with 
   await portal(session(roles, ['SYSTEM_ADMIN']), purchase);
 });
 
+it('skips hidden organization reads on the dashboard and in search including its header', async () => {
+  const { entries, home } = await portal(session(['AUDITOR', 'ORGANIZATION_ADMIN']), []);
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { default: SearchPage } = await import('./search/page');
+  const search = renderToStaticMarkup(await SearchPage());
+  expect(mockReadOrganization).not.toHaveBeenCalled();
+  expect(mockReadProjects).not.toHaveBeenCalled();
+  expect(entries.some(({ href }) => href.startsWith('/organizations'))).toBe(false);
+  expect(home.textContent).not.toContain('سازمان نخست');
+  expect(search).not.toContain('سازمان نخست');
+});
+
+it('uses the pinned organization from search for the header without a second read', async () => {
+  mockSession = session(['SUPPLIER']);
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { default: SearchPage } = await import('./search/page');
+  expect(renderToStaticMarkup(await SearchPage())).toContain('سازمان نخست');
+  expect(mockReadOrganization).toHaveBeenCalledTimes(1);
+  expect(mockReadOrganization).toHaveBeenCalledWith(mockSession, 'ORG-A');
+});
+
 function traverse(direction: 'back' | 'forward'): Promise<void> {
   return new Promise((resolve) => {
     window.addEventListener('popstate', () => resolve(), { once: true });
@@ -123,7 +156,8 @@ function traverse(direction: 'back' | 'forward'): Promise<void> {
   });
 }
 
-it('rebuilds links on a switch and discards stale tabs and cursors on history traversal', async () => {
+it('drops stale links, counts, records, tabs and cursors when switching organizations', async () => {
+  process.env.WEB_PROJECT_READER_ROLES = 'SUPPLIER';
   const a = {
     ...session(['SUPPLIER']),
     accessToken: actingAccessToken('ORG-A', ['SUPPLIER'], {
@@ -132,8 +166,21 @@ it('rebuilds links on a switch and discards stale tabs and cursors on history tr
     }),
   };
   const b = { ...a, organizationId: 'ORG-B' };
-  const invited = await portal(a, [...purchase, supplier]);
-  const buying = await portal(b, [...purchase, ...grouped, buyer]);
+  const { entries: invited, home: first } = await portal(a, [...purchase, supplier]);
+  const projectCount = '[aria-label="خلاصهٔ سازمان"] a[href="/projects"] bdi';
+  expect(first.querySelector(projectCount)?.textContent).toBe('۱');
+  expect(first.textContent).toContain('سازمان نخست');
+  expect(searchEntries(invited, 'پروژه نخست')).toHaveLength(1);
+  expect(searchEntries(invited, 'سازمان نخست')).toHaveLength(1);
+  expect(mockReadProjects).toHaveBeenCalledTimes(2);
+  mockReadProjects.mockClear();
+  const { entries: buying, home: second } = await portal(b, [...purchase, ...grouped, buyer]);
+  expect(mockReadProjects).not.toHaveBeenCalled();
+  expect(second.querySelector('a[href="/projects"]')).toBeNull();
+  expect(second.textContent).not.toContain('سازمان نخست');
+  expect(second.textContent).toContain('سازمان دوم');
+  expect(searchEntries(buying, 'نخست')).toHaveLength(0);
+  expect(searchEntries(buying, 'سازمان دوم')).toHaveLength(1);
   const { pageParams } = await import('@/server/page-context');
   const params = (actor: WebSession) =>
     pageParams(actor, Object.fromEntries(new URLSearchParams(location.search)));

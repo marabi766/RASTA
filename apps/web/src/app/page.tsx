@@ -92,9 +92,10 @@ export default async function HomePage() {
   const membership =
     result.kind === 'USER' ? membershipIn(result.user, actingOrganization) : undefined;
   const membershipName = membership?.organizationName ?? null;
-  const organization = !membershipName && actingOrganization
-    ? await fetchOrganization(session, actingOrganization)
-    : null;
+  const organization =
+    !membershipName && actingOrganization && visiblePaths.has('/organizations')
+      ? await fetchOrganization(session, actingOrganization)
+      : null;
   const organizationName = membershipName ??
     (organization?.kind === 'OK' && organization.data.id === actingOrganization ? organization.data.name : null);
   // The roles drawn are the ones every request is decided on: the token's for
