@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import type { DemoMode } from '@/lib/demo-mode';
 import { axe } from 'jest-axe';
 
@@ -196,7 +196,11 @@ describe('which forms are drawn', () => {
     await formNamed('امضای الحاقیه — الحاقیهٔ ۱ — از سوی کارفرما');
     expect(screen.getByText('دلیل: تغییر دامنهٔ کار')).toBeVisible();
     const plan = await formNamed('برنامه‌ریزی Milestone');
-    expect(within(plan).getByLabelText(/روز برنامه‌ریزی‌شده/)).toHaveAttribute('type', 'date');
+    const day = within(plan).getByLabelText(/روز برنامه‌ریزی‌شده/);
+    expect(day).toHaveAttribute('type', 'text');
+    fireEvent.change(day, { target: { value: '۱۴۰۵/۰۶/۲۷' } });
+    expect(day).toBeValid();
+    expect(new FormData(plan as HTMLFormElement).getAll('plannedDate')).toEqual(['2026-09-18']);
     // A row's change form is folded until asked for, and starts from the milestone as it is.
     expect(screen.getByText(`ویرایش «${MILESTONE.title}»`).closest('details')).not.toHaveAttribute(
       'open',
