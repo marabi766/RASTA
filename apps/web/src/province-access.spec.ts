@@ -58,6 +58,7 @@ it.each([
   ['parts', '/orders', '/rewards'],
   ['parts', '/orders', '/insurance-policies'],
   ['parts', '/orders', '/assets/A1/insurance-policies'],
+  ['parts', '/orders', '/assets/A1/insurance-claims'],
   ['procurement', '/procurement/demands', '/procurement/rfqs'],
   ['procurement', '/procurement/demands', '/procurement/aggregations/A1/rfq'],
   ['procurement', '/procurement/discovery', '/procurement/discovery/R1'],
@@ -180,6 +181,7 @@ it.each([
   ['procurement', '/v1/rewards/me', '/v1/rewards/rules'],
   ['procurement', '/v1/insurance-policies', '/v1/assets/A1/insurance-policies'],
   ['parts', '/v1/assets/A1/insurance-policies', '/v1/assets/A1/insurance-policies'],
+  ['parts', '/v1/assets/A1/insurance-claims', '/v1/assets/A1/insurance-claims'],
   ['parts', '/v1/aggregations', '/v1/demand-requests'],
 ] as const)(
   'denies server reads and keyed writes under %s (%s, %s)',

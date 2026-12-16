@@ -35,6 +35,11 @@ import { actingAccessToken } from '@/test/session-token';
  * document under the same key instead of uploading again.
  */
 
+const mockEnabled = jest.fn(() => true);
+jest.mock('@/server/province', () => ({
+  ...jest.requireActual('@/server/province'),
+  moduleEnabled: () => mockEnabled(),
+}));
 const currentSession = jest.fn();
 const uploadDocument = jest.fn();
 const attachAssetDocument = jest.fn();
@@ -159,6 +164,15 @@ const nothingSent = () => {
 };
 
 describe('what is refused before anything is uploaded or sent', () => {
+  it('refuses a disabled policy attachment before uploading the file', async () => {
+    mockEnabled.mockReturnValueOnce(false);
+    expect(await submit(formData({ ...VALID, kind: 'INSURANCE_POLICY' }))).toEqual({
+      kind: 'REFUSED',
+      reason: 'UPLOAD',
+    });
+    nothingSent();
+  });
+
   it('refuses a post with no session', async () => {
     currentSession.mockResolvedValue(null);
     expect(await submit(formData())).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });

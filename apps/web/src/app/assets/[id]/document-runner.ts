@@ -1,3 +1,4 @@
+import { moduleEnabled } from '@/server/province';
 import { redirect } from 'next/navigation';
 
 import { BASELINE_FIELD, FLASH_PARAM } from '@/lib/form-fields';
@@ -126,6 +127,9 @@ export async function runAttachDocument(
 
   const values = attachDocumentFormValues(form);
   const parsed = parseAttachDocumentForm(values);
+  if (parsed.ok && parsed.body.kind === 'INSURANCE_POLICY' && !moduleEnabled('insurance')) {
+    return { kind: 'REFUSED', reason: 'UPLOAD' };
+  }
   const file = uploaded ? null : chosenFile(form, FILE_FIELD);
 
   if (!parsed.ok || (file !== null && !file.ok)) {

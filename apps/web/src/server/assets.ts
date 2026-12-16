@@ -1,3 +1,5 @@
+import { restrictedAssetDossier, restrictedAssetTimeline } from '@rasta/config';
+import { moduleEnabled } from './province';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
@@ -124,7 +126,15 @@ const dossierSchema = z.object({
   transferCount: z.number().int().prefault(0),
 });
 
-export type AssetDossier = z.infer<typeof dossierSchema>;
+const limitedDossierSchema = dossierSchema.extend({
+  compliance: complianceSchema.extend({ activeInsurance: z.undefined().optional() }),
+  costs: dossierSchema.shape.costs.extend({
+    totalMinor: z.undefined().optional(),
+    entryCount: z.undefined().optional(),
+  }),
+});
+
+export type AssetDossier = z.infer<typeof dossierSchema> | z.infer<typeof limitedDossierSchema>;
 
 /**
  * Every way a read can end, as something a screen can render.
@@ -148,6 +158,7 @@ async function read<S extends z.ZodTypeAny>(
   // a `.prefault()`, so the parsed value is narrower than what Zod accepts, and
   // a `ZodType<T>` parameter would make the two disagree at every call site.
   schema: S,
+  project?: (body: unknown) => unknown,
 ): Promise<ReadResult<z.infer<S>>> {
   try {
     const response = await callGateway<unknown>({
@@ -156,7 +167,8 @@ async function read<S extends z.ZodTypeAny>(
       credential: tenantCredential(session),
     });
 
-    const parsed = schema.safeParse(response.data);
+    // Filter before parsing display fields so event metadata is still available.
+    const parsed = schema.safeParse(project ? project(response.data) : response.data);
     if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
@@ -207,7 +219,10 @@ export function fetchDossier(
 ): Promise<ReadResult<AssetDossier>> {
   // The id goes in a path segment, so it is encoded rather than interpolated:
   // an id containing a slash would otherwise address a different endpoint.
-  return read(session, `/v1/assets/${encodeURIComponent(assetId)}/dossier`, dossierSchema);
+  const path = `/v1/assets/${encodeURIComponent(assetId)}/dossier`;
+  return moduleEnabled('insurance')
+    ? read(session, path, dossierSchema)
+    : read(session, path, limitedDossierSchema, restrictedAssetDossier);
 }
 
 const timelinePageSchema = z.object({
@@ -242,5 +257,6 @@ export function fetchAssetTimeline(
     session,
     `/v1/assets/${encodeURIComponent(assetId)}/timeline?${params.toString()}`,
     timelinePageSchema,
+    moduleEnabled('insurance') ? undefined : restrictedAssetTimeline,
   );
 }

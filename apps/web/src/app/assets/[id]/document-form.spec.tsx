@@ -78,14 +78,25 @@ describe('the attach-document form', () => {
     expect(container.querySelector('input[name="file"]')).toHaveAttribute('type', 'file');
   });
 
+  it('keeps ordinary document choices available without insurance', () => {
+    const { container } = render(<AttachDocumentForm {...IDENTITY} insuranceEnabled={false} />);
+    const select = container.querySelector<HTMLSelectElement>('select[name="kind"]')!;
+    expect([...select.options].map((option) => option.value)).toEqual([
+      '',
+      ...DOCUMENT_KINDS.filter((kind) => kind !== 'INSURANCE_POLICY'),
+    ]);
+  });
+
   it('requires the kind, the title and the file, and leaves the two dates optional', () => {
     const { container } = render(<AttachDocumentForm {...IDENTITY} />);
     for (const name of ['kind', 'title', 'file']) {
       expect(container.querySelector(`[name="${name}"]`)).toBeRequired();
     }
     for (const name of ['issuedAt', 'expiresAt']) {
-      expect(container.querySelector(`[name="${name}"]`)).not.toBeRequired();
-      expect(container.querySelector(`[name="${name}"]`)).toHaveAttribute('type', 'date');
+      const visible = container.querySelector(`[data-jalali-for="${name}"]`);
+      expect(visible).toHaveAttribute('type', 'text');
+      expect(visible).not.toBeRequired();
+      expect(container.querySelector(`[name="${name}"]`)).toHaveAttribute('type', 'hidden');
     }
   });
 

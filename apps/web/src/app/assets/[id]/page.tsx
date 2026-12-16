@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import { AppShell, TopBar } from '@/ui';
+import { moduleEnabled } from '@/server/province';
 import { currentSession } from '@/server/current-session';
 import { fetchDossier, type AssetSummary } from '@/server/assets';
 import { fetchDemoMode } from '@/server/demo-mode';
@@ -49,10 +50,7 @@ import { AttachDocumentForm } from './AssetDocumentForm';
 import { AssetAvailability } from './AssetAvailability';
 import { DeclareAvailabilityForm, RevokeAvailabilityForm } from './AvailabilityForms';
 import { ownValue } from '@/lib/own-key';
-import {
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -135,9 +133,10 @@ export default async function AssetDossierPage({
   // judged against this instant, here and not in the browser.
   const now = new Date();
 
+  const insuranceEnabled = moduleEnabled('insurance');
   const [result, policies, inspections, availability, windows, demoMode] = await Promise.all([
     fetchDossier(session, id),
-    fetchInsurancePolicies(session, id),
+    insuranceEnabled ? fetchInsurancePolicies(session, id) : null,
     fetchInspections(session, id),
     fetchAvailability(session, id),
     fetchAvailabilityWindows(session, id),
@@ -208,7 +207,10 @@ export default async function AssetDossierPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/assets" />}
     >
@@ -229,7 +231,7 @@ export default async function AssetDossierPage({
             'statusChanged',
             'decommissioned',
             'lifecycleConflict',
-            ...RECORD_NOTICES,
+            ...RECORD_NOTICES.filter((notice) => insuranceEnabled || notice !== 'policyRecorded'),
             ...DOCUMENT_NOTICES,
             ...AVAILABILITY_NOTICES,
           ],
@@ -240,7 +242,7 @@ export default async function AssetDossierPage({
             inspections={inspections}
             now={now}
             policyForm={
-              recordForms ? (
+              insuranceEnabled && recordForms ? (
                 <RecordPolicyForm
                   assetId={id}
                   csrfToken={session.csrfToken}
@@ -268,6 +270,7 @@ export default async function AssetDossierPage({
             attachForm={
               documentForm ? (
                 <AttachDocumentForm
+                  insuranceEnabled={insuranceEnabled}
                   assetId={id}
                   csrfToken={session.csrfToken}
                   submissionId={mintSubmissionId(session)}

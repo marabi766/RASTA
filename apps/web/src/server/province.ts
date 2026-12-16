@@ -73,7 +73,10 @@ export function provincePageEnabled(href: string): boolean {
     case 'insurance-policies':
       return moduleEnabled('insurance');
     case 'assets':
-      return detail !== 'insurance-policies' || moduleEnabled('insurance');
+      return (
+        (detail !== 'insurance-policies' && detail !== 'insurance-claims') ||
+        moduleEnabled('insurance')
+      );
     default:
       return true;
   }

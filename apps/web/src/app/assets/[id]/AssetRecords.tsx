@@ -38,7 +38,7 @@ import { ownValue } from '@/lib/own-key';
  */
 
 export interface AssetRecordsProps {
-  readonly policies: ReadResult<InsurancePolicySummary[]>;
+  readonly policies: ReadResult<InsurancePolicySummary[]> | null;
   readonly inspections: ReadResult<InspectionSummary[]>;
   /** The server's clock when the page was drawn. */
   readonly now: Date;
@@ -235,18 +235,20 @@ export function AssetRecords({
 }: AssetRecordsProps) {
   return (
     <>
-      <Section
-        headingId="policies"
-        title="بیمه‌نامه‌ها"
-        description="اعتبار هر بیمه‌نامه بر پایهٔ ساعت سرور هنگام نمایش صفحه سنجیده می‌شود."
-      >
-        {policies.kind === 'OK' ? (
-          <PolicyList policies={policies.data} now={now} />
-        ) : (
-          <Failure result={policies} what="بیمه‌نامه‌های" />
-        )}
-        {policyForm}
-      </Section>
+      {policies ? (
+        <Section
+          headingId="policies"
+          title="بیمه‌نامه‌ها"
+          description="اعتبار هر بیمه‌نامه بر پایهٔ ساعت سرور هنگام نمایش صفحه سنجیده می‌شود."
+        >
+          {policies.kind === 'OK' ? (
+            <PolicyList policies={policies.data} now={now} />
+          ) : (
+            <Failure result={policies} what="بیمه‌نامه‌های" />
+          )}
+          {policyForm}
+        </Section>
+      ) : null}
 
       <Section
         headingId="inspections"

@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
 import { AppShell, TopBar } from '@/ui';
+import { moduleEnabled } from '@/server/province';
 import { currentSession } from '@/server/current-session';
 import { fetchAssetTimeline, type AssetTimelineQuery } from '@/server/assets';
 import { fetchDemoMode } from '@/server/demo-mode';
@@ -44,9 +45,11 @@ export default async function AssetTimelinePage({
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/assets/${id}/timeline`)}`);
 
   const search = await pageParams(session, searchParams);
+  const insuranceEnabled = moduleEnabled('insurance');
+  const category = oneOf(TIMELINE_CATEGORIES, one(search.category));
   const query: AssetTimelineQuery = {
     // A strict enum on asset-service's side; see `/assets/page.tsx`.
-    category: oneOf(TIMELINE_CATEGORIES, one(search.category)),
+    category: !insuranceEnabled && category === 'INSURANCE' ? undefined : category,
     cursor: one(search.cursor),
   };
 
@@ -59,11 +62,15 @@ export default async function AssetTimelinePage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/assets" />}
     >
       <TimelineScreen
+        insuranceEnabled={insuranceEnabled}
         result={result}
         assetId={id}
         query={{ ...query, context: pageContext(session) }}
