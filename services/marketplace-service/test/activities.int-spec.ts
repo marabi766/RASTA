@@ -414,6 +414,7 @@ describe('order saga activities (real database)', () => {
         // doubt, the obligation is asked before anything is sent (FU-178).
         'readObligation',
         'authoriseSettlement',
+        'readObligation',
         'settle',
       ]);
       // Every economic call acted for the buyer, none for whoever happened to

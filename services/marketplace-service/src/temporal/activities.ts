@@ -517,10 +517,11 @@ export function createActivities(deps: ActivityDependencies) {
    * Fenced, nothing is sent, and `fence`'s answer is recorded like any other. The
    * lock is released before anything else runs: the record, or a reconciliation.
    *
-   * In doubt, the obligation is asked before the provider check. An earlier attempt's effect is
-   * answered from there and never by sending again. Only when it shows no effect
-   * yet, and `fence` still passes, does the same key go out again. A fenced
-   * attempt in doubt has therefore asked economic-service before the saga moves on.
+   * Authorisation, settlement and compensation can recover an earlier
+   * answer before the provider check, even when the provider has changed.
+   * For settlement and compensation an open episode can outlive a scheduled
+   * command. Its next command may already be in doubt on attempt one.
+   * A missing answer still requires the provider check before any send.
    */
   async function economicStep<T>(
     orderId: string,
@@ -528,6 +529,8 @@ export function createActivities(deps: ActivityDependencies) {
     call: (order: Awaited<ReturnType<OrderService['describe']>>) => Promise<T>,
     applied?: {
       transactionId: string;
+      /** An earlier settlement or refund may be unanswered, even for a legacy caller. */
+      priorUnanswered?: boolean;
       /** This command's effect on the obligation, as its answer; null when not there. */
       answer: (transaction: TransactionDetailView) => { result: T } | null;
       confirmed?: {
@@ -545,7 +548,8 @@ export function createActivities(deps: ActivityDependencies) {
   ): Promise<T> {
     const step = currentStep();
     const confirmed = applied?.confirmed;
-    const inDoubt = confirmed !== undefined && (confirmed.inDoubt || currentAttempt() !== 1);
+    const retry = currentAttempt() !== 1;
+    const inDoubt = confirmed !== undefined && (confirmed.inDoubt || retry);
     const unanswered = (refusal: unknown): unknown =>
       confirmed && !inDoubt ? provenIfListed(refusal) : refusal;
     const askObligation = (
@@ -573,13 +577,15 @@ export function createActivities(deps: ActivityDependencies) {
           }
         }
       : undefined;
+    // Recovery is independent of the workflow's refusal-proof contract.
+    const recover = applied?.priorUnanswered !== undefined && (applied.priorUnanswered || retry);
     const reconcile =
-      applied && passes && inDoubt
+      applied && (recover || (passes && inDoubt))
         ? async (): Promise<{ result: T } | null> => {
             const order = await deps.orders.describe(orderId);
             // Its refusal comes first: an obligation is not asked for an order
             // that may not ask. What it lets through is decided again below.
-            passes(order);
+            passes?.(order);
             const transaction = await askObligation(order, applied.transactionId);
             const answer = transaction ? applied.answer(transaction) : null;
             if (answer) {
@@ -1098,6 +1104,7 @@ export function createActivities(deps: ActivityDependencies) {
         },
         {
           transactionId,
+          priorUnanswered: !opening.started,
           // A transaction settles once (`settlement.transaction_id` is unique),
           // and the settlement writes its commission and net onto it: the same
           // three values its answer carried.
@@ -1179,6 +1186,7 @@ export function createActivities(deps: ActivityDependencies) {
         },
         {
           transactionId,
+          priorUnanswered: inDoubt || !opening.started,
           // Terminal, and only a refund reaches it: the held money is back
           // with the buyer, which is all compensation is for.
           answer: (transaction) =>

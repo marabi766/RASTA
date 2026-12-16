@@ -716,14 +716,13 @@ describe('a retried saga activity answers what its first attempt answered (D-053
       });
       expect(econ.obligation.status).toBe('SETTLED');
 
-      // Refused SETTLED -> SETTLED, then read back: the one settlement this
-      // transaction has, with its commission and net.
+      // Recover the settlement with its commission and net before another send.
       const retried = await saga.run(6, 2, (a) => a.settle(orderId, transactionId));
       expect(retried).toEqual(SETTLED);
       await expect(saga.run(6, 3, (a) => a.settle(orderId, transactionId))).resolves.toEqual(
         SETTLED,
       );
-      expect(econ.calls.filter((c) => c === 'settle')).toHaveLength(2);
+      expect(econ.calls.filter((c) => c === 'settle')).toHaveLength(1);
       // The hold's funding check, and the settlement's read back.
       expect(econ.calls.filter((c) => c === 'readObligation')).toHaveLength(2);
 

@@ -606,13 +606,13 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
     ['compensate', (a: Activities) => a.compensate('ORD', 'TXN', 'why')],
     ['disputeObligation', (a: Activities) => a.disputeObligation('ORD', 'TXN', 'DSP', 'why')],
   ] as const)(
-    '%s undeclared is not behind the wait: no mark, and only a state refusal asks',
-    async (_name, call) => {
+    '%s undeclared keeps the refusal unmarked after any preflight',
+    async (name, call) => {
       const { activities, reads } = over(refused, obligation('HELD'), () => 2);
       const caught = await failure(call(activities));
       expect(caught.type).toBe('FORBIDDEN');
       expect(caught.details ?? []).toEqual([]);
-      expect(reads()).toBe(0);
+      expect(reads()).toBe(name === 'compensate' ? 1 : 0);
     },
   );
 
@@ -631,7 +631,7 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
       { status: 'DISPUTED', disputeReason: 'why', disputeId: 'E' },
       ['SETTLED', 'REFUNDED', 'CANCELLED', 'FAILED'],
     ],
-  ] as const)('%s behind the wait (FU-117)', (_name, call, effect, finals) => {
+  ] as const)('%s behind the wait (FU-117)', (name, call, effect, finals) => {
     it('its first attempt is proof, unread', async () => {
       const first = over(refused, obligation('HELD'), () => 1);
       const caught = await failure(call(first.activities));
@@ -648,7 +648,8 @@ describe('what a failure says of where it came from (#770 r1 F2)', () => {
       const caught = await failure(call(later.activities, inDoubt));
       expect(caught.type).toBe('FORBIDDEN');
       expect(caught.details ?? []).toEqual([]);
-      expect(later.reads()).toBe(1);
+      // A refund also checks before sending. The refusal requires a fresh read.
+      expect(later.reads()).toBe(name === 'compensate' ? 2 : 1);
     });
 
     it('in doubt, its effect is the answer', async () => {
