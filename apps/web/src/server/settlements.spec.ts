@@ -26,6 +26,19 @@ const SESSION: WebSession = {
   issuedAt: 1_900_000_000,
 };
 
+// A refreshed token can have B active while this session is still pinned to A.
+const refreshed: WebSession = {
+  ...SESSION,
+  accessToken: actingAccessToken('ORG_B', [], {
+    org_ids: ['ORG_A', 'ORG_B'],
+    org_roles: ['ORG_A:ORGANIZATION_ADMIN', 'ORG_B:ORGANIZATION_ADMIN'],
+  }),
+};
+const switched: WebSession = { ...refreshed, organizationId: 'ORG_B' };
+const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+const foreign = { payerOrganizationId: 'ORG_C', payeeOrganizationId: 'ORG_D' };
+const reversed = { payerOrganizationId: 'ORG_B', payeeOrganizationId: 'ORG_A' };
+
 beforeEach(() => {
   Object.assign(process.env, {
     API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -75,6 +88,34 @@ const row = (n: number, overrides: Record<string, unknown> = {}) => ({
 });
 
 describe('fetchSettlements', () => {
+  it.each([
+    { view: 'PAID', session: refreshed, invalid: foreign },
+    { view: 'RECEIVED', session: switched, invalid: foreign },
+    { view: 'PAID', session: refreshed, invalid: reversed },
+    { view: 'RECEIVED', session: switched, invalid: reversed },
+  ] as const)(
+    'rejects the entire $view page when the extra row has payer $invalid.payerOrganizationId',
+    async ({ view, session, invalid }) => {
+      const items = Array.from({ length: SETTLEMENTS_PER_PAGE }, (_, i) => row(i));
+      items.push(row(SETTLEMENTS_PER_PAGE, invalid));
+      const { impl } = answering({ items });
+      const result = await withFetch(impl, () =>
+        fetchSettlements(session, { view, cursor: 'SET_PREV' }),
+      );
+      expect(result).toStrictEqual(malformed);
+    },
+  );
+
+  it('checks both directions against the session pin after an organization switch', async () => {
+    const { impl } = answering({ items: [row(1)] });
+    await withFetch(impl, async () => {
+      expect((await fetchSettlements(refreshed, { view: 'PAID' })).kind).toBe('OK');
+      expect(await fetchSettlements(refreshed, { view: 'RECEIVED' })).toStrictEqual(malformed);
+      expect(await fetchSettlements(switched, { view: 'PAID' })).toStrictEqual(malformed);
+      expect((await fetchSettlements(switched, { view: 'RECEIVED' })).kind).toBe('OK');
+    });
+  });
+
   it('asks for the payer view with incoming=false and the payee view with incoming=true', async () => {
     const paid = answering({ items: [] });
     await withFetch(paid.impl, () => fetchSettlements(SESSION, { view: 'PAID' }));
@@ -142,10 +183,28 @@ describe('fetchSettlements', () => {
 
 describe('fetchSettlement', () => {
   it('reads one by id, escaping it', async () => {
-    const { impl, urls } = answering(row(1));
+    const { impl, urls } = answering(row(1, { id: 'a/b' }));
     const result = await withFetch(impl, () => fetchSettlement(SESSION, 'a/b'));
     expect(urls[0]).toContain('/v1/settlements/a%2Fb');
     expect(result.kind).toBe('OK');
+  });
+
+  it('refuses another settlement even with the same parties', async () => {
+    const { impl } = answering(row(2));
+    expect(await withFetch(impl, () => fetchSettlement(SESSION, 'SET_1'))).toStrictEqual(malformed);
+  });
+
+  it('refuses an unrelated settlement even with the requested id', async () => {
+    const { impl } = answering(row(1, foreign));
+    expect(await withFetch(impl, () => fetchSettlement(SESSION, 'SET_1'))).toStrictEqual(malformed);
+  });
+
+  it('accepts the payee only when its organization is pinned', async () => {
+    const { impl } = answering(row(1, { payerOrganizationId: 'ORG_C' }));
+    await withFetch(impl, async () => {
+      expect(await fetchSettlement(refreshed, 'SET_1')).toStrictEqual(malformed);
+      expect((await fetchSettlement(switched, 'SET_1')).kind).toBe('OK');
+    });
   });
 
   it("answers a non-party's settlement exactly as a missing one", async () => {

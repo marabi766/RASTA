@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
@@ -96,13 +96,21 @@ export async function fetchSettlements(
   session: WebSession,
   query: SettlementListQuery,
 ): Promise<ReadResult<SettlementPage>> {
+  const organizationId = actingOrganizationId(session);
+  const incoming = query.view === 'RECEIVED';
   const search = new URLSearchParams({
     limit: String(SETTLEMENTS_PER_PAGE + 1),
-    incoming: query.view === 'RECEIVED' ? 'true' : 'false',
+    incoming: String(incoming),
   });
   if (query.cursor) search.set('cursor', query.cursor);
 
-  const result = await read(session, `/v1/settlements?${search.toString()}`, settlementItemsSchema);
+  // Even the extra row influences what the page discloses through nextCursor.
+  const pageSchema = settlementItemsSchema.refine(({ items }) =>
+    items.every(
+      (row) => (incoming ? row.payeeOrganizationId : row.payerOrganizationId) === organizationId,
+    ),
+  );
+  const result = await read(session, `/v1/settlements?${search.toString()}`, pageSchema);
   if (result.kind !== 'OK') return result;
 
   const rows = result.data.items;
@@ -116,7 +124,13 @@ export function fetchSettlement(
   session: WebSession,
   settlementId: string,
 ): Promise<ReadResult<Settlement>> {
-  return read(session, `/v1/settlements/${encodeURIComponent(settlementId)}`, settlementSchema);
+  const organizationId = actingOrganizationId(session);
+  const detailSchema = settlementSchema.refine(
+    (row) =>
+      row.id === settlementId &&
+      (row.payerOrganizationId === organizationId || row.payeeOrganizationId === organizationId),
+  );
+  return read(session, `/v1/settlements/${encodeURIComponent(settlementId)}`, detailSchema);
 }
 
 // Keep this contract narrow. A proposal must never reach the page as a credit.
