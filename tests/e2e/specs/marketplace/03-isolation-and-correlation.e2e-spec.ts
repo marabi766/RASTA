@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { test, expect, errorCode, idempotencyKey, type Actor } from '../../src/api';
+import { test, expect, errorCode, idempotencyKey } from '../../src/api';
 import { ORG } from '../../src/env';
 import { EconomicEventTap } from '../../src/events';
 import { e2eConfig } from '../../src/env';
+import { publishedOffer, qualifySeller } from './seller';
+
+test.beforeAll(async ({ tenantB, systemAdmin }) => {
+  await qualifySeller(tenantB, systemAdmin);
+});
 
 /**
  * Tenant isolation, forged headers, and the correlation chain.
@@ -13,44 +18,15 @@ import { e2eConfig } from '../../src/env';
  * one function.
  */
 
-/** A just-created offer is at version 1 (`createOffer`); an order names the version it read (D-156). */
-const FRESH_OFFER_VERSION = 1;
-
-async function publishedOffer(tenantB: Actor): Promise<string> {
-  const product = await tenantB.post('/v1/products', {
-    idempotencyKey: idempotencyKey('e2e-catalogue'),
-    body: {
-      sku: `E2E-ISO-${Date.now()}-${Math.trunc(Math.random() * 1e6)}`,
-      name: 'تسمه پروانه',
-      category: 'PARTS',
-      kind: 'GOOD',
-      unit: 'عدد',
-    },
-  });
-  const offer = await tenantB.post('/v1/offers', {
-    idempotencyKey: idempotencyKey('e2e-catalogue'),
-    body: {
-      productId: (product.body as { id: string }).id,
-      unitPriceMinor: '200000',
-      currency: 'IRR',
-      availableQuantity: 10,
-      leadTimeDays: 1,
-      minimumQuantity: 1,
-      publish: true,
-    },
-  });
-  return (offer.body as { id: string }).id;
-}
-
 test.describe.serial('marketplace isolation', () => {
   let orderId: string;
 
   test('an order is visible to both its parties', async ({ tenantA, tenantB }) => {
-    const offerId = await publishedOffer(tenantB);
+    const { offerId, offerVersion } = await publishedOffer(tenantB, '200000');
 
     const placed = await tenantA.post('/v1/orders', {
       idempotencyKey: idempotencyKey('e2e-iso'),
-      body: { lines: [{ offerId, offerVersion: FRESH_OFFER_VERSION, quantity: 1 }] },
+      body: { lines: [{ offerId, offerVersion, quantity: 1 }] },
     });
     expect(placed.status).toBe(201);
     orderId = (placed.body as { id: string }).id;
@@ -105,7 +81,7 @@ test.describe.serial('marketplace isolation', () => {
   });
 
   test('a supplier cannot reprice another supplier’s offer', async ({ tenantA, tenantB }) => {
-    const offerId = await publishedOffer(tenantB);
+    const { offerId } = await publishedOffer(tenantB, '200000');
 
     const response = await tenantA.patch(`/v1/offers/${offerId}`, {
       idempotencyKey: idempotencyKey('e2e-catalogue'),
@@ -135,12 +111,12 @@ test.describe.serial('correlation across HTTP, the outbox and Kafka', () => {
     tenantB,
   }) => {
     const correlationId = randomUUID();
-    const offerId = await publishedOffer(tenantB);
+    const { offerId, offerVersion } = await publishedOffer(tenantB, '200000');
 
     const placed = await tenantA.post('/v1/orders', {
       correlationId,
       idempotencyKey: idempotencyKey('e2e-corr'),
-      body: { lines: [{ offerId, offerVersion: FRESH_OFFER_VERSION, quantity: 1 }] },
+      body: { lines: [{ offerId, offerVersion, quantity: 1 }] },
     });
     expect(placed.status).toBe(201);
     expect(placed.headers['x-correlation-id']).toBe(correlationId);

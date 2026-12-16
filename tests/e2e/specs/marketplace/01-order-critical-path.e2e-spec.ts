@@ -1,4 +1,9 @@
 import { test, expect, errorCode, idempotencyKey, minor, type Actor } from '../../src/api';
+import { qualifySeller } from './seller';
+
+test.beforeAll(async ({ tenantB, systemAdmin }) => {
+  await qualifySeller(tenantB, systemAdmin);
+});
 
 /**
  * The marketplace critical path, end to end (`docs/17` § Marketplace).
@@ -87,8 +92,7 @@ test.describe.serial('the marketplace critical path', () => {
     offerId = (offer.body as { id: string }).id;
     offerVersion = (offer.body as { version: number }).version;
 
-    // ADR-041: the qualification check did not run, and the API says so rather
-    // than reporting `false`, which would claim the supplier had failed one.
+    // The catalogue projection alone says nothing about eligibility at placement (ADR-041).
     expect((offer.body as { supplierQualification: string }).supplierQualification).toBe(
       'UNAVAILABLE',
     );
@@ -104,9 +108,7 @@ test.describe.serial('the marketplace critical path', () => {
   });
 
   test('rejects a sort the platform cannot honestly perform', async ({ tenantA }) => {
-    // `RATING` needs supplier-service, which does not exist. Accepting it and
-    // ordering by price instead would tell the client its ordering was applied
-    // (ADR-042 § 2).
+    // A goods qualification supplies no rating to sort by (ADR-042 § 2).
     const response = await tenantA.get('/v1/products?sort=RATING');
     expect(response.status).toBe(400);
     expect(errorCode(response.body)).toBe('VALIDATION_FAILED');
