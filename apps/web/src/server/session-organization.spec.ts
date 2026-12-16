@@ -3,6 +3,7 @@
  */
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
+import ts from 'typescript';
 
 import type { WebSession } from './session';
 import {
@@ -365,32 +366,214 @@ describe('nothing outside the boundary reads the stored copy', () => {
     expect(label).toContain('result.data.id === id');
   });
 
+  type Tag = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
+
+  function unwrap(value: ts.Expression): ts.Expression {
+    return ts.isParenthesizedExpression(value) ? unwrap(value.expression) : value;
+  }
+
+  function prop(tag: Tag, name: string): ts.Expression | undefined {
+    const attributes = tag.attributes.properties;
+    if (attributes.some(ts.isJsxSpreadAttribute)) return undefined;
+    const matches = attributes.filter((p) => ts.isJsxAttribute(p) && p.name.getText() === name);
+    const attribute = matches[0];
+    if (matches.length !== 1 || !attribute || !ts.isJsxAttribute(attribute)) return undefined;
+    const init = attribute.initializer;
+    const value = init && ts.isJsxExpression(init) ? init.expression : init;
+    return value && unwrap(value);
+  }
+
+  // Only an earlier const in this block can attest to a binding. Never
+  // borrow a binding from another function or across a shadowing boundary.
+  function localConst(tag: Tag, name: string): ts.Expression | undefined {
+    const block = ts.findAncestor(tag, (node) => ts.isBlock(node) || ts.isFunctionLike(node));
+    if (!block || !ts.isBlock(block)) return undefined;
+    for (const statement of block.statements) {
+      if (statement.end > tag.pos) break;
+      if (!ts.isVariableStatement(statement)) continue;
+      const list = statement.declarationList;
+      if (!(list.flags & ts.NodeFlags.Const)) continue;
+      const binding = list.declarations.find((d) => d.name.getText() === name);
+      if (binding?.initializer) return unwrap(binding.initializer);
+    }
+    return undefined;
+  }
+
+  function pinnedName(value: ts.Expression): boolean {
+    if (ts.isJsxSelfClosingElement(value)) {
+      return (
+        value.tagName.getText() === 'PortalTenantName' &&
+        prop(value, 'session')?.getText() === 'session'
+      );
+    }
+    return /^actingOrganization(Label|Id)\(session\)$/.test(value.getText());
+  }
+
+  function tenantLabel(tag: Tag, label: ts.Expression, path: string): boolean {
+    if (pinnedName(label)) return true;
+    if (path === 'app/wallet/page.tsx') {
+      const value = ts.isIdentifier(label) ? localConst(tag, label.text) : label;
+      if (!value || !ts.isConditionalExpression(value)) return false;
+      // A conditional must never let a different tenant supply the other arm.
+      const branches = [unwrap(value.whenTrue), unwrap(value.whenFalse)];
+      return (
+        branches.some(pinnedName) &&
+        branches.every(
+          (branch) =>
+            pinnedName(branch) ||
+            branch.kind === ts.SyntaxKind.NullKeyword ||
+            branch.getText() === 'undefined' ||
+            (ts.isStringLiteral(branch) &&
+              ['سازمان فعال', 'بدون سازمان فعال'].includes(branch.text)),
+        )
+      );
+    }
+    // Three pages already have the organization's name from a session-bound read.
+    const text = label.getText().replace(/\s+/g, ' ');
+    const pinned = (name: string): boolean =>
+      localConst(tag, name)?.getText() === 'actingOrganizationId(session)';
+    switch (path) {
+      case 'app/page.tsx':
+        return (
+          pinned('actingOrganization') &&
+          text ===
+            "organizationName ?? (actingOrganization ? 'سازمان فعال' : actingOrganizationLabel(session))"
+        );
+      case 'app/organizations/page.tsx':
+        return (
+          pinned('organizationId') &&
+          text ===
+            "organization?.kind === 'OK' && organization.data.id === organizationId ? organization.data.name : organizationId ? 'سازمان فعال' : 'بدون سازمان فعال'"
+        );
+      case 'app/search/page.tsx':
+        return (
+          text === 'organizationName' &&
+          localConst(tag, text)?.getText().replace(/\s+/g, ' ') ===
+            "actingOrganizationId(session) ? entries.find(({ group }) => group === 'organization')?.title ?? 'سازمان فعال' : actingOrganizationLabel(session)"
+        );
+      default:
+        return false;
+    }
+  }
+
+  const platformPages = new Set([
+    'app/platform/organizations/page.tsx',
+    'app/platform/organizations/[id]/members/page.tsx',
+    'app/platform/organizations/pending/page.tsx',
+  ]);
+
+  function shells(text: string, path: string): { scoped: boolean; labelled: boolean }[] {
+    const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+    const results: { scoped: boolean; labelled: boolean }[] = [];
+    function visit(node: ts.Node): void {
+      if (
+        (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
+        node.tagName.getText() === 'AppShell'
+      ) {
+        const key = prop(node, 'key');
+        const scope = key && ts.isIdentifier(key) ? localConst(node, key.text) : key;
+        const bar = prop(node, 'topBar');
+        const label =
+          bar && ts.isJsxSelfClosingElement(bar) && bar.tagName.getText() === 'TopBar'
+            ? prop(bar, 'organizationName')
+            : undefined;
+        results.push({
+          scoped: scope?.getText() === 'actingScope(session)',
+          labelled:
+            !!label &&
+            (platformPages.has(path)
+              ? ts.isStringLiteral(label) && label.text === 'مدیریت سامانه'
+              : tenantLabel(node, label, path)),
+        });
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    return results;
+  }
+
+  const tenant = '<PortalTenantName session={session} />';
+  const walletPath = 'app/wallet/page.tsx';
+  const settingsPath = 'app/procurement/aggregation-settings/page.tsx';
+  const shell = (key: string, label: string = tenant): string =>
+    `<AppShell ${key} topBar={<TopBar organizationName={${label}} />} />`;
+
+  it('accepts a pinned conditional wallet label and a settings key minted in the same block', () => {
+    const wallet = shell(
+      'key={actingScope(session)}',
+      `visible ? (${tenant}) : 'بدون سازمان فعال'`,
+    );
+    const settings = `function Page() {
+      const scope = actingScope(session);
+      return ${shell('key={scope}')};
+    }`;
+    expect(shells(wallet, walletPath)).toEqual([{ scoped: true, labelled: true }]);
+    expect(shells(settings, settingsPath)).toEqual([{ scoped: true, labelled: true }]);
+  });
+
+  it.each([
+    ['', 'const scope = actingScope(session);'],
+    ['key={actingScope(other)}', ''],
+    ['key={scope}', 'const scope = actingScope(other);'],
+    ['key={scope}', 'let scope = actingScope(session);'],
+    ['key={scope}', 'function other() { const scope = actingScope(session); }'],
+  ])('rejects an unverified key %s after %s', (key, before) => {
+    const page = `function Page() { ${before} return ${shell(key)}; }`;
+    expect(shells(page, settingsPath)).toEqual([{ scoped: false, labelled: true }]);
+  });
+
+  it('rejects a spread that can replace both the key and the top bar', () => {
+    const spread = `<AppShell key={actingScope(session)} topBar={<TopBar organizationName={${tenant}} />} {...props} />`;
+    expect(shells(spread, settingsPath)).toEqual([{ scoped: false, labelled: false }]);
+  });
+
+  it('checks both branches when the wallet label is bound locally', () => {
+    const page = (fallback: string): string => `function Page() {
+      const label = hidden ? ${fallback} : ${tenant};
+      return ${shell('key={actingScope(session)}', 'label')};
+    }`;
+    expect(shells(page('null'), walletPath)).toEqual([{ scoped: true, labelled: true }]);
+    expect(shells(page('other.name'), walletPath)).toEqual([{ scoped: true, labelled: false }]);
+  });
+
+  it('does not trust an outer scope shadowed by a callback parameter', () => {
+    const page = `function Page() {
+      const scope = actingScope(session);
+      return (scope) => ${shell('key={scope}')};
+    }`;
+    expect(shells(page, settingsPath)).toEqual([{ scoped: false, labelled: true }]);
+  });
+
+  it.each([
+    'other.name',
+    'actingOrganizationLabel(other)',
+    '<PortalTenantName session={other} />',
+    `visible ? ${tenant} : other.name`,
+    `visible ? <PortalTenantName session={other} /> : ${tenant}`,
+    `visible ? ${tenant} : 'ORG_B'`,
+  ])('rejects a foreign label %s even with another pinned shell and helper call', (label) => {
+    const key = 'key={actingScope(session)}';
+    const page = `actingOrganizationId(session); <>${shell(key)}${shell(key, label)}</>`;
+    expect(shells(page, walletPath)).toEqual([
+      { scoped: true, labelled: true },
+      { scoped: true, labelled: false },
+    ]);
+  });
+
   it('scopes every shell and labels tenant pages through the session helpers', () => {
     const pages = sources(join(SRC, 'app')).filter((path) => path.endsWith('page.tsx'));
-    const shells = pages.filter((path) => readFileSync(path, 'utf8').includes('<AppShell'));
-    expect(shells.length).toBeGreaterThanOrEqual(39);
-    for (const path of shells) {
-      const text = readFileSync(path, 'utf8');
-      expect({ path, scoped: /<AppShell\s+key=\{actingScope\(session\)\}/.test(text) }).toEqual({
-        path,
-        scoped: true,
-      });
-      if (
-        relative(SRC, path) === 'app/platform/organizations/page.tsx' ||
-        relative(SRC, path) === 'app/platform/organizations/[id]/members/page.tsx' ||
-        relative(SRC, path) === 'app/platform/organizations/pending/page.tsx'
-      ) {
+    const shellPages = pages.filter((path) => readFileSync(path, 'utf8').includes('<AppShell'));
+    expect(shellPages.length).toBeGreaterThanOrEqual(39);
+    for (const file of shellPages) {
+      const path = relative(SRC, file);
+      const text = readFileSync(file, 'utf8');
+      if (platformPages.has(path))
         expect(text).toContain('if (!canReadPlatformOrganizations(session)) notFound()');
-        expect(text).toContain('organizationName="مدیریت سامانه"');
-        continue;
+      const checks = shells(text, path);
+      expect(checks.length).toBeGreaterThan(0);
+      for (const check of checks) {
+        expect({ path, ...check }).toEqual({ path, scoped: true, labelled: true });
       }
-      const labelled =
-        /actingOrganization(Label|Id)\(session\)/.test(text) ||
-        /organizationName=\{<PortalTenantName session=\{session\} \/>\}/.test(text);
-      expect({ path, labelled }).toEqual({
-        path,
-        labelled: true,
-      });
     }
   });
 });
