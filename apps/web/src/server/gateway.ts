@@ -160,20 +160,24 @@ function resolveGatewayTarget(
 ): { url: string; pathname: string; apiPath: string; search: string } {
   const base = new URL(baseUrl);
   const mount = base.pathname.replace(/\/+$/, '');
-  // Readers and writes use /v1/... relative to the gateway. Resolve only that
-  // namespace as a child of the mount, never rebase a URL or a sibling path.
+  // Both spellings name an application route. A mount can itself be /v1,
+  // so only a complete mount followed by the API prefix is already mounted.
   const applicationPath = path.startsWith(API_PREFIX.slice(1)) ? '/' + path : path;
-  const underMount =
-    mount !== '' && applicationPath.startsWith(API_PREFIX) && !path.startsWith(mount + '/');
-  if (underMount) base.pathname = mount + '/';
-  const resolved = new URL(underMount ? '.' + applicationPath : path, base);
+  const rebase =
+    applicationPath.startsWith(API_PREFIX) && !applicationPath.startsWith(mount + API_PREFIX);
+  if (rebase) base.pathname = mount + '/';
+  const resolved = new URL(rebase ? '.' + applicationPath : applicationPath, base);
   const { pathname, search } = resolved;
   if (resolved.origin !== base.origin || (pathname !== mount && !pathname.startsWith(mount + '/'))) {
     throw new GatewayOriginError(resolved.origin);
   }
 
   const apiPath = pathname.slice(mount.length) || '/';
-  if (underMount && !apiPath.startsWith(API_PREFIX)) throw new GatewayOriginError(resolved.origin);
+  // URL normalization must never let a version-shaped mount consume the API
+  // prefix needed by credential and deployment checks.
+  if ((rebase || pathname.startsWith(API_PREFIX)) && !apiPath.startsWith(API_PREFIX)) {
+    throw new GatewayOriginError(resolved.origin);
+  }
   return { url: resolved.href, pathname, apiPath, search };
 }
 
