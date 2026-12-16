@@ -4,7 +4,7 @@
 
 /**
  * `/inventory` and `/inventory/shipments/[id]` as the server components they
- * are, with the reads stubbed: which forms each page draws for which token
+ * are, stubbing reads or the gateway transport: which forms each page draws for which token
  * (a copy of the service's checks — UX only), what each form's stamp binds, and
  * which reads are asked at all. What is offered is read off the element tree
  * the page returns (`opening-only-page.spec.ts`'s technique).
@@ -18,6 +18,9 @@ Object.assign(process.env, {
   OIDC_CLIENT_ID: 'rasta-web',
   WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
   WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
+  WEB_INVENTORY_ROLES: 'ORGANIZATION_ADMIN',
+  WEB_INVENTORY_READER_ROLES: 'ORGANIZATION_ADMIN',
+  INVENTORY_CONSIGNEE_READER_ROLES: 'ORGANIZATION_ADMIN',
 });
 
 const ORG = 'ORG-DEH-0001';
@@ -296,6 +299,23 @@ describe('/inventory', () => {
 });
 
 describe('/inventory/shipments/[id]', () => {
+  const path = `/v1/shipments/${SHIPMENT_ID}`;
+  const tracking = {
+    shipmentId: SHIPMENT_ID,
+    originWarehouseId: WAREHOUSE_ID,
+    consigneeOrganizationId: SHIPMENT.consigneeOrganizationId,
+    status: SHIPMENT.status,
+    events: [],
+  };
+
+  function useGatewayReads(): void {
+    const actual = jest.requireActual<typeof inventoryReads>('@/server/inventory');
+    jest.spyOn(inventoryReads, 'fetchShipment').mockImplementation(actual.fetchShipment);
+    jest
+      .spyOn(inventoryReads, 'fetchShipmentTracking')
+      .mockImplementation(actual.fetchShipmentTracking);
+  }
+
   afterEach(() => {
     jest.restoreAllMocks();
   });
@@ -308,32 +328,83 @@ describe('/inventory/shipments/[id]', () => {
   });
 
   it.each([
+    { selected: ORG, role: 'ORGANIZATION_ADMIN', version: 1, expected: 'dispatch' },
+    { selected: ORG, role: 'ORGANIZATION_ADMIN', version: 0, expected: 'denied' },
+    { selected: ORG, role: 'OPERATOR', version: 1, expected: 'denied' },
+    {
+      selected: SHIPMENT.consigneeOrganizationId,
+      role: 'ORGANIZATION_ADMIN',
+      version: 1,
+      expected: 'read',
+    },
+    {
+      selected: SHIPMENT.consigneeOrganizationId,
+      role: 'OPERATOR',
+      version: 1,
+      expected: 'denied',
+    },
+  ])(
+    'uses the selected $selected grant ($role, version $version) for detail, tracking and moves',
+    async ({ selected, role, version, expected }) => {
+      useGatewayReads();
+      // Both tenants are parties. The default tenant's admin grant must never confer access.
+      const other = selected === ORG ? SHIPMENT.consigneeOrganizationId : ORG;
+      const accessToken = jwt({
+        org_id: other,
+        org_ids: [other, selected],
+        org_roles: [`${other}:ORGANIZATION_ADMIN`, `${selected}:${role}`],
+      });
+      mockSession.current = { ...signedInWith([role], selected), accessToken };
+      const requests = jest
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(async (url) =>
+          Response.json(
+            new URL(String(url)).pathname === path ? { ...SHIPMENT, version } : tracking,
+          ),
+        );
+
+      const props = await shipment();
+      const paths = requests.mock.calls.map(([url, init]) => {
+        const headers = new Headers(init?.headers);
+        expect(headers.get('x-organization-id')).toBe(selected);
+        expect(headers.get('authorization') === `Bearer ${accessToken}`).toBe(true);
+        return new URL(String(url)).pathname;
+      });
+      expect(props.offered.map((form) => form.command)).toEqual(
+        expected === 'dispatch' ? ['DISPATCH_SHIPMENT'] : [],
+      );
+      if (expected === 'denied') {
+        expect(paths).toEqual([path]);
+        expect(props.shipment).toStrictEqual({
+          kind: 'MALFORMED',
+          correlationId: expect.any(String),
+        });
+        expect(props.tracking).toStrictEqual(props.shipment);
+        return;
+      }
+      expect(paths).toEqual([path, `${path}/tracking`]);
+      expect(props.shipment).toStrictEqual(ok(SHIPMENT));
+      expect(props.tracking).toStrictEqual(
+        ok({ shipmentId: SHIPMENT_ID, status: SHIPMENT.status, events: [] }),
+      );
+      expect(props.consigneeOnly).toBe(expected === 'read');
+    },
+  );
+
+  it.each([
     { change: {}, expected: 'OK' },
     { change: { originWarehouseId: 'WHS_OTHER' }, expected: 'MALFORMED' },
     { change: { consigneeOrganizationId: 'ORG_OTHER' }, expected: 'MALFORMED' },
     { change: { organizationId: 'ORG_OTHER' }, expected: 'MALFORMED' },
   ])('binds tracking to the single displayed detail for $change', async ({ change, expected }) => {
-    const actual = jest.requireActual<typeof inventoryReads>('@/server/inventory');
-    jest.spyOn(inventoryReads, 'fetchShipment').mockImplementation(actual.fetchShipment);
-    jest
-      .spyOn(inventoryReads, 'fetchShipmentTracking')
-      .mockImplementation(actual.fetchShipmentTracking);
-    const path = `/v1/shipments/${SHIPMENT_ID}`;
+    useGatewayReads();
     const paths: string[] = [];
-    const tracking = {
-      shipmentId: SHIPMENT_ID,
-      originWarehouseId: WAREHOUSE_ID,
-      consigneeOrganizationId: SHIPMENT.consigneeOrganizationId,
-      status: SHIPMENT.status,
-      events: [],
-      ...change,
-    };
     jest.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
       const request = new URL(String(url)).pathname;
       // A second detail lookup would corroborate a different tracking response.
       const detail = paths.length === 0 ? SHIPMENT : { ...SHIPMENT, ...change };
       paths.push(request);
-      return Response.json(request === path ? detail : tracking);
+      return Response.json(request === path ? detail : { ...tracking, ...change });
     });
 
     const props = await shipment();
@@ -403,18 +474,17 @@ describe('/inventory/shipments/[id]', () => {
     expect(mockFetched).not.toContain('fetchShipmentTracking');
   });
 
-  it.each([
-    { id: 'SHP_OTHER' },
-    { organizationId: 'ORG_OTHER' },
-    { version: 0 },
-  ])('withholds invalid detail, tracking and commands for %j', async (change) => {
-    mockAnswers.fetchShipment = ok({ ...SHIPMENT, ...change });
-    const props = await shipment();
-    expect(props.shipment).toEqual({ kind: 'NOT_FOUND' });
-    expect(props.tracking).toEqual(props.shipment);
-    expect(props.offered).toEqual([]);
-    expect(mockFetched).toEqual(['fetchShipment']);
-  });
+  it.each([{ id: 'SHP_OTHER' }, { organizationId: 'ORG_OTHER' }, { version: 0 }])(
+    'withholds invalid detail, tracking and commands for %j',
+    async (change) => {
+      mockAnswers.fetchShipment = ok({ ...SHIPMENT, ...change });
+      const props = await shipment();
+      expect(props.shipment).toEqual({ kind: 'NOT_FOUND' });
+      expect(props.tracking).toEqual(props.shipment);
+      expect(props.offered).toEqual([]);
+      expect(mockFetched).toEqual(['fetchShipment']);
+    },
+  );
 
   it.each([
     { kind: 'NOT_FOUND' },
