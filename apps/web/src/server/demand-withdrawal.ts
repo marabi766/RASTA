@@ -44,12 +44,20 @@ export type WithdrawalState =
   | { kind: 'RELOAD'; message: string }
   | UnconfirmedWriteState;
 
+function inAggregationWindow(instant: string, window: AggregationRecord): boolean {
+  return (
+    compareRfqInstants(instant, window.openedAt) >= 0 &&
+    compareRfqInstants(instant, window.closesAt) < 0
+  );
+}
+
 export function mintWithdrawal(
   session: WebSession,
   demand: DemandRecord,
   window: AggregationRecord,
   now = Date.now(),
 ): WithdrawalFields | null {
+  const issuedAt = new Date(now);
   if (
     !discoveryViews(session).includes('aggregations') ||
     actingOrganizationId(session) !== demand.organizationId ||
@@ -64,7 +72,9 @@ export function mintWithdrawal(
     window.status !== 'OPEN' ||
     window.closedAt !== null ||
     window.cancelledAt !== null ||
-    !(Date.parse(window.openedAt) <= now && now < Date.parse(window.closesAt))
+    !inAggregationWindow(demand.submittedAt, window) ||
+    !Number.isFinite(issuedAt.getTime()) ||
+    !inAggregationWindow(issuedAt.toISOString(), window)
   )
     return null;
 

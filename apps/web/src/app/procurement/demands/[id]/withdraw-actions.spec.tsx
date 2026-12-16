@@ -306,6 +306,38 @@ it('leaves a gateway timeout unconfirmed without disclosing the upstream body', 
   expect(redirect).not.toHaveBeenCalled();
 });
 
+describe('withdrawal form eligibility within the aggregation window', () => {
+  const aggregation = {
+    ...windowRecord,
+    openedAt: '2026-01-01T10:00:00.123456Z',
+    closesAt: '2026-01-02T10:00:00.123456Z',
+  };
+  const beforeClosing = Date.parse('2026-01-02T10:00:00.123Z');
+
+  it.each([
+    ['just before opening', '2026-01-01T13:30:00.123455+03:30'],
+    ['at closing', '2026-01-02T08:00:00.1234560-02:00'],
+    ['just after closing', '2026-01-02T10:00:00.123457Z'],
+  ])('refuses a demand submitted %s', (_label, submittedAt) => {
+    const during = Date.parse('2026-01-01T12:00:00Z');
+    expect(mintWithdrawal(buyer, { ...demand, submittedAt }, aggregation, during)).toBeNull();
+  });
+
+  it.each([
+    ['at opening', '2026-01-01T13:30:00.1234560+03:30'],
+    ['just before closing', '2026-01-02T08:00:00.123000-02:00'],
+  ])('signs a demand submitted %s', (_label, submittedAt) => {
+    const fields = mintWithdrawal(buyer, { ...demand, submittedAt }, aggregation, beforeClosing);
+    expect(fields?.baseline).toBeTruthy();
+  });
+
+  it('refuses to sign before the precise opening instant', () => {
+    const submitted = { ...demand, submittedAt: aggregation.openedAt };
+    const beforeOpening = Date.parse('2026-01-01T10:00:00.123Z');
+    expect(mintWithdrawal(buyer, submitted, aggregation, beforeOpening)).toBeNull();
+  });
+});
+
 it('does not offer a form for a foreign, unrelated, final or elapsed window or demand', () => {
   for (const other of [
     { organizationId: 'ORG-OTHER' },
@@ -396,6 +428,19 @@ describe('withdrawal timestamps on the first response and same-key replay', () =
     expect(keys[0]).toBeTruthy();
     expect(keys).toEqual([keys[0], keys[0]]);
   }
+
+  it('accepts the original receipt on a same-key replay after closing', async () => {
+    const data = signedForm();
+    gateway.mockImplementation(async () => Response.json(receipt));
+    await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse(windowRecord.closesAt));
+    try {
+      await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
+      expectSameKeyReplay();
+    } finally {
+      clock.mockRestore();
+    }
+  });
 
   it.each([
     ['missing submission', { submittedAt: undefined }],
