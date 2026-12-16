@@ -127,11 +127,13 @@ export class RfqService {
       assertIssuable(aggregation, dto.expectedVersion);
       // A READY aggregation has no quotations. Invitees are not bidders (ADR-070 § 5).
       const { asOf } = await this.verifyMemberships('issue', caller, userId, new Set());
-      return this.issueAuthorized(aggregationId, dto, fence, {
-        organizationId: caller.organizationId,
-        userId,
-        asOf,
-      });
+      return withStandingAudit('issue', aggregationId, () =>
+        this.issueAuthorized(aggregationId, dto, fence, {
+          organizationId: caller.organizationId,
+          userId,
+          asOf,
+        }),
+      );
     });
   }
 
@@ -159,9 +161,7 @@ export class RfqService {
     }
 
     // Outside any transaction, fail closed (ADR-070 § 7).
-    const standingTimes = await withStandingAudit('issue', aggregationId, () =>
-      this.assertInviteesEligible(invitees),
-    );
+    const standingTimes = await this.assertInviteesEligible(invitees);
 
     const rfqId = newId(ID_PREFIX.rfq);
     const keyId = newId(ID_PREFIX.rfqKey);

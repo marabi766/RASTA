@@ -235,11 +235,25 @@ export class QuotationService {
     if (seen.rfq.status !== 'PUBLISHED') throw refused(rfqId, 'QUOTATION_WINDOW_CLOSED');
     assertSealable(seen, dto.content);
     const revising = dto.expectedRevision !== undefined;
-    const eligibleAsOf = await withStandingAudit(revising ? 'revise' : 'submit', rfqId, () =>
-      this.assertEligible(rfqId, supplier.organizationId),
+    const view = await withStandingAudit(revising ? 'revise' : 'submit', rfqId, () =>
+      this.putAuthorized(rfqId, dto, fence, supplier, actor),
     );
+    rfqCommandsTotal.inc({
+      service: SERVICE_NAME,
+      command: revising ? 'quotation-revise' : 'quotation-submit',
+    });
+    return view;
+  }
 
-    const view = await this.inWindow(rfqId, supplier, fence, async (tx, rfq, at, own) => {
+  private async putAuthorized(
+    rfqId: string,
+    dto: PutQuotationDto,
+    fence: ClaimFence<QuotationReceiptView>,
+    supplier: Acting,
+    actor: string,
+  ): Promise<QuotationReceiptView> {
+    const eligibleAsOf = await this.assertEligible(rfqId, supplier.organizationId);
+    return this.inWindow(rfqId, supplier, fence, async (tx, rfq, at, own) => {
       assertFreshStanding(eligibleAsOf, at, this.env);
       let quotationId: string;
       let revision: number;
@@ -302,11 +316,6 @@ export class QuotationService {
       });
       return this.ownView(tx, rfq, supplier.organizationId);
     });
-    rfqCommandsTotal.inc({
-      service: SERVICE_NAME,
-      command: revising ? 'quotation-revise' : 'quotation-submit',
-    });
-    return view;
   }
 
   /**

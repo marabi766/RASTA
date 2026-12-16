@@ -41,7 +41,12 @@ type Command = 'issue' | 'submit' | 'revise';
 function fixture(
   command: Command,
   changes: Partial<StandingOfOrganization> = {},
-  { membershipAgeMs = 0, lockWaitMs = 1001 } = {},
+  {
+    membershipAgeMs = 0,
+    lockWaitMs = env.PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS + 1,
+    issueDeadline = closing,
+    ownRevision = command === 'revise' ? 1 : null,
+  } = {},
 ) {
   const issuing = command === 'issue';
   const organizationId = issuing ? buyer : supplier;
@@ -103,10 +108,11 @@ function fixture(
     lockInvitedRfq: async () => rfq,
     lockOwnQuotation: async () => {
       wait();
-      return command === 'revise' ? { revision: 1 } : null;
+      return ownRevision === null ? null : { id: 'QOT_1', revision: ownRevision };
     },
     insert: jest.fn(),
     reseal: jest.fn(),
+    insertReceipt: jest.fn(),
   };
   const issue = new RfqService(
     ...([
@@ -158,7 +164,7 @@ function fixture(
             {
               expectedVersion: 1,
               procurementNature: 'INQUIRY',
-              quotationClosingAt: closing,
+              quotationClosingAt: issueDeadline,
               criteria,
               invitedSupplierOrganizationIds: ['ORG_OTHER', supplier],
             },
@@ -181,6 +187,7 @@ function fixture(
       rfqs.insertRfq,
       quotations.insert,
       quotations.reseal,
+      quotations.insertReceipt,
       publisher.enqueue,
       fence.complete,
     ]) {
@@ -217,6 +224,30 @@ it('audits issue membership expired at lock while supplier standing remains fres
 });
 
 describe.each<Command>(['issue', 'submit', 'revise'])('%s standing gate', (command) => {
+  let audit: jest.SpyInstance;
+  beforeEach(() => {
+    audit = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    audit.mockRestore();
+  });
+
+  function assertStandingWarning(): void {
+    expect(audit.mock.calls).toStrictEqual([
+      [
+        {
+          action: 'SUPPLIER_STANDING_UNCONFIRMED',
+          command,
+          targetId: command === 'issue' ? 'AGG_1' : 'RFQ_1',
+          organizationId: command === 'issue' ? buyer : supplier,
+          actorId: 'USR_1',
+          correlationId: 'corr',
+          refusalCode: 'UPSTREAM_UNAVAILABLE',
+        },
+      ],
+    ]);
+  }
+
   it.each<[string, StandingOfOrganization['suspensions']]>([
     ['overlapping closed suspensions', [second, first]],
     [
@@ -225,30 +256,13 @@ describe.each<Command>(['issue', 'submit', 'revise'])('%s standing gate', (comma
     ],
     ['an open suspension overlapping a closed one', [first, { ...second, reinstatedAt: null }]],
   ])('audits %s without disclosing standing or writing a receipt', async (_, suspensions) => {
-    const audit = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
-    try {
-      const f = fixture(command, { suspensions }, { lockWaitMs: 0 });
-      await expect(f.run()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
-      expect(audit.mock.calls).toEqual([
-        [
-          {
-            action: 'SUPPLIER_STANDING_UNCONFIRMED',
-            command,
-            targetId: command === 'issue' ? 'AGG_1' : 'RFQ_1',
-            organizationId: command === 'issue' ? buyer : supplier,
-            actorId: 'USR_1',
-            correlationId: 'corr',
-            refusalCode: 'UPSTREAM_UNAVAILABLE',
-          },
-        ],
-      ]);
-      expect(f.transaction).not.toHaveBeenCalled();
-      expect(f.fence.hold).not.toHaveBeenCalled();
-      expect(f.keys.wrap).not.toHaveBeenCalled();
-      f.assertNoWrites();
-    } finally {
-      audit.mockRestore();
-    }
+    const f = fixture(command, { suspensions }, { lockWaitMs: 0 });
+    await expect(f.run()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
+    assertStandingWarning();
+    expect(f.transaction).not.toHaveBeenCalled();
+    expect(f.fence.hold).not.toHaveBeenCalled();
+    expect(f.keys.wrap).not.toHaveBeenCalled();
+    f.assertNoWrites();
   });
 
   it.each<[string, Partial<StandingOfOrganization>, number]>([
@@ -273,6 +287,8 @@ describe.each<Command>(['issue', 'submit', 'revise'])('%s standing gate', (comma
       status,
       code: status === 503 ? 'UPSTREAM_UNAVAILABLE' : 'BUSINESS_RULE_VIOLATION',
     });
+    if (status === 503) assertStandingWarning();
+    else expect(audit).not.toHaveBeenCalled();
     expect(f.transaction).not.toHaveBeenCalled();
     expect(f.keys.wrap).not.toHaveBeenCalled();
     f.assertNoWrites();
@@ -281,7 +297,32 @@ describe.each<Command>(['issue', 'submit', 'revise'])('%s standing gate', (comma
   it('refuses standing that expired while waiting for the last lock', async () => {
     const f = fixture(command);
     await expect(f.run()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
-    expect(f.wait).toHaveBeenCalled();
+    expect(f.wait).toHaveBeenCalledTimes(1);
+    expect(f.fence.hold).toHaveBeenCalledTimes(1);
+    f.assertNoWrites();
+    assertStandingWarning();
+  });
+
+  it('passes the inclusive standing limit without warning at the last lock', async () => {
+    // Reach the next guard without fabricating a successful write or receipt.
+    const lockWaitMs = env.PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS;
+    const f = fixture(
+      command,
+      {},
+      {
+        lockWaitMs,
+        issueDeadline: new Date(Date.parse(at) + lockWaitMs).toISOString(),
+        ownRevision: 2,
+      },
+    );
+    const nextRefusal = {
+      issue: { status: 422, details: [{ code: 'QUOTATION_CLOSING_NOT_IN_FUTURE' }] },
+      submit: { status: 409, code: 'ALREADY_EXISTS' },
+      revise: { status: 409, code: 'OPTIMISTIC_LOCK_FAILED' },
+    };
+    await expect(f.run()).rejects.toMatchObject(nextRefusal[command]);
+    expect(f.wait).toHaveBeenCalledTimes(1);
+    expect(audit).not.toHaveBeenCalled();
     f.assertNoWrites();
   });
 });
