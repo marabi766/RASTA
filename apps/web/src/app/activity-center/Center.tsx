@@ -21,9 +21,11 @@ import { Agenda, type AgendaItem } from './Agenda';
 
 export async function Center({
   calendar,
+  unreadOnly = false,
   failed = false,
 }: {
   calendar: boolean;
+  unreadOnly?: boolean;
   failed?: boolean;
 }): Promise<React.JSX.Element> {
   const session = await currentSession();
@@ -31,7 +33,7 @@ export async function Center({
   const personal = actingOrganizationId(session) !== null;
   if (!personal && !canReadPlatformOrganizations(session)) redirect(NO_ORGANIZATION_PATH);
 
-  const inbox = personal ? await personalInbox(session) : null;
+  const inbox = personal ? await personalInbox(session, unreadOnly) : null;
   const registrations = personal ? null : await registrationAgenda(session);
   const items: AgendaItem[] = personal
     ? (inbox?.items ?? []).map((message) => ({
@@ -102,11 +104,39 @@ export async function Center({
           تغییر وضعیت تأیید نشد. پیش از تلاش دوباره، وضعیت اعلان و سازمان جاری را بررسی کنید.
         </Alert>
       )}
+      {personal && !calendar && (
+        <nav aria-label="فیلتر اعلان‌ها" className="flex flex-wrap gap-2">
+          <ButtonLink
+            href="/activity-center"
+            tone={unreadOnly ? 'secondary' : 'primary'}
+            aria-current={unreadOnly ? undefined : 'page'}
+          >
+            همهٔ اعلان‌ها
+          </ButtonLink>
+          <ButtonLink
+            href="/activity-center?state=UNREAD"
+            tone={unreadOnly ? 'primary' : 'secondary'}
+            aria-current={unreadOnly ? 'page' : undefined}
+          >
+            فقط خوانده‌نشده‌ها
+          </ButtonLink>
+        </nav>
+      )}
       {inbox?.hasMore && (
-        <Alert tone="warning">فقط ۱۰۰ اعلان اخیر در این نما و فیلترهای آن نمایش داده می‌شود.</Alert>
+        <Alert tone="warning">
+          {unreadOnly
+            ? 'فقط ۱۰۰ اعلان خوانده‌نشدهٔ اخیر نمایش داده می‌شود.'
+            : 'فقط ۱۰۰ اعلان اخیر در این نما نمایش داده می‌شود.'}
+        </Alert>
       )}
       {inbox || registrations ? (
-        <Agenda items={items} personal={personal} calendar={calendar} today={currentJalaliDate()} />
+        <Agenda
+          key={unreadOnly ? 'unread' : 'all'}
+          items={items}
+          personal={personal}
+          calendar={calendar}
+          today={currentJalaliDate()}
+        />
       ) : (
         <Alert tone="warning">دریافت اطلاعات کامل نشد. کمی بعد دوباره تلاش کنید.</Alert>
       )}

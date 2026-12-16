@@ -31,15 +31,22 @@ const inbox = z
   )
   .transform(({ items, hasMore }) => ({ items, hasMore }));
 
-export async function personalInbox(session: WebSession): Promise<z.infer<typeof inbox> | null> {
+export async function personalInbox(
+  session: WebSession,
+  unreadOnly = false,
+): Promise<z.infer<typeof inbox> | null> {
   if (!actingOrganizationId(session)) return null;
   try {
+    const query = new URLSearchParams({ limit: String(INBOX_LIMIT) });
+    if (unreadOnly) query.set('state', 'UNREAD');
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
-      path: '/v1/notifications?limit=' + INBOX_LIMIT,
+      path: '/v1/notifications?' + query.toString(),
       credential: tenantCredential(session),
     });
-    return inbox.parse(response.data);
+    const result = inbox.parse(response.data);
+    if (unreadOnly && result.items.some((item) => item.state !== 'UNREAD')) return null;
+    return result;
   } catch {
     return null;
   }

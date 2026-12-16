@@ -5,8 +5,14 @@ export const metadata = { title: 'مرکز اعلان‌ها | رستا' };
 export default async function ActivityPage({
   searchParams,
 }: {
-  searchParams: Promise<{ error?: string }>;
+  searchParams: Promise<{ error?: string | string[]; state?: string | string[] }>;
 }): Promise<React.JSX.Element> {
-  const { error } = await searchParams;
-  return <Center calendar={false} failed={error === 'state' || error === 'read'} />;
+  const { error, state } = await searchParams;
+  return (
+    <Center
+      calendar={false}
+      unreadOnly={state === 'UNREAD'}
+      failed={error === 'state' || error === 'read'}
+    />
+  );
 }

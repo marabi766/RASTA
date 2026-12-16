@@ -46,9 +46,9 @@ export function Agenda({
   today: JalaliDay;
 }): React.JSX.Element {
   const [[year, month, day], setDate] = useState<JalaliDay>([today[0], today[1], 0]);
-  const [unread, setUnread] = useState(false);
+  const [calendarUnread, setCalendarUnread] = useState(false);
   const [limit, setLimit] = useState(PAGE_SIZE);
-  const filtered = unread ? items.filter((item) => item.unread) : items;
+  const filtered = calendar && calendarUnread ? items.filter((item) => item.unread) : items;
   const counts = new Map<string, number>();
   for (const { date, count = 1 } of filtered) counts.set(date, (counts.get(date) ?? 0) + count);
   const previous: JalaliDay = month === 1 ? [year - 1, 12, 0] : [year, month - 1, 0];
@@ -149,13 +149,13 @@ export function Agenda({
           <span aria-live="polite">
             {fa(visible.reduce((sum, item) => sum + (item.count ?? 1), 0))} مورد
           </span>
-          {personal && (
+          {personal && calendar && (
             <Button
               type="button"
-              tone={unread ? 'primary' : 'secondary'}
-              aria-pressed={unread}
+              tone={calendarUnread ? 'primary' : 'secondary'}
+              aria-pressed={calendarUnread}
               onClick={() => {
-                setUnread(!unread);
+                setCalendarUnread(!calendarUnread);
                 setLimit(PAGE_SIZE);
               }}
             >
