@@ -178,6 +178,7 @@ export const ROUTES: readonly RouteRule[] = [
   { prefix: 'returns', service: 'marketplace', requiresIdempotencyKey: true },
   { prefix: 'demand-requests', service: 'procurement' },
   { prefix: 'aggregations', service: 'procurement' },
+  { prefix: 'aggregation-settings', service: 'procurement', requiresIdempotencyKey: true },
   { prefix: 'rfqs', service: 'procurement' },
   { prefix: 'purchase-orders', service: 'procurement', requiresIdempotencyKey: true },
   { prefix: 'suppliers', service: 'supplier' },

@@ -1,4 +1,5 @@
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
+import request from 'supertest';
 import { randomBytes } from 'node:crypto';
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -9,6 +10,7 @@ import {
   Controller,
   Module,
   Req,
+  Res,
   type INestApplication,
   type MiddlewareConsumer,
   type NestModule,
@@ -21,6 +23,7 @@ import {
   EXCEPTION_FILTER_LOGGER,
   InternalTokenService,
   Public,
+  RastaError,
   runWithContext,
   type RequestContext,
 } from '@rasta/nest-common';
@@ -60,19 +63,25 @@ const quietLogger = { error: jest.fn(), warn: jest.fn(), debug: jest.fn(), info:
 
 interface Received {
   method: string;
+  path: string;
   headers: IncomingHttpHeaders;
   body: unknown;
 }
 
 const received: Received[] = [];
-let behaviour: 'ok' | 'crash' | 'cut' = 'ok';
+let behaviour: 'ok' | 'crash' | 'cut' | ((req: Request, res: Response) => unknown) = 'ok';
 
 @Controller()
 class ServiceController {
   @All('v1/*path')
   @Public('A stand-in for the routed service')
-  handle(@Req() req: Request, @Body() body: unknown) {
-    received.push({ method: req.method, headers: req.headers, body });
+  handle(
+    @Req() req: Request,
+    @Body() body: unknown,
+    @Res({ passthrough: true }) res: Response,
+  ): unknown {
+    received.push({ method: req.method, path: req.path, headers: req.headers, body });
+    if (typeof behaviour === 'function') return behaviour(req, res);
     if (behaviour === 'crash') throw new Error('the service crashed');
     if (behaviour === 'cut') req.socket.destroy();
     return { ok: true };
@@ -110,6 +119,15 @@ function caller(user: string, organizationId: string, roles: string[]): RequestC
 const CALLERS: Record<string, RequestContext> = {
   A: caller('USR_A', 'ORG_A', ['ORGANIZATION_ADMIN']),
   B: caller('USR_B', 'ORG_B', ['ORGANIZATION_ADMIN']),
+  REQUESTER: caller('USR_REQUESTER', 'ORG_A', ['PROCUREMENT_USER']),
+  ANON: {
+    correlationId: 'req-anon',
+    requestId: 'req-anon',
+    authType: 'ANONYMOUS',
+    roles: [],
+    organizationIds: [],
+    startedAt: 0,
+  },
   /** A context no header can carry: Fetch's own header check refuses it. */
   UNSENDABLE: caller('USR_C', 'ORG_C', ['ROLE\nINJECTED']),
 };
@@ -238,6 +256,11 @@ const INFLATES_PAST_LIMIT = gzipSync(`{"a":"${'x'.repeat(1024 * 1024)}"}`);
 let service: { app: INestApplication; port: number };
 let gatewayApp: { app: INestApplication; port: number } | undefined;
 let clock = 0;
+const internalTokens = new InternalTokenService(
+  randomBytes(32).toString('hex'),
+  'rasta-internal',
+  300,
+);
 
 function proxyFor(servicePort: number, options: Partial<ProxyOptions> = {}): ProxyService {
   const urls = Object.fromEntries(
@@ -246,19 +269,15 @@ function proxyFor(servicePort: number, options: Partial<ProxyOptions> = {}): Pro
       `http://127.0.0.1:${servicePort}`,
     ]),
   ) as unknown as ServiceUrls;
-  return new ProxyService(
-    urls,
-    new InternalTokenService(randomBytes(32).toString('hex'), 'rasta-internal', 300),
-    {
-      timeoutMs: 2000,
-      failureThreshold: THRESHOLD,
-      // What counts at all, not who may open: circuit-organizations.spec.ts.
-      organizationsToOpen: 1,
-      resetAfterMs: COOLDOWN_MS,
-      now: () => clock,
-      ...options,
-    },
-  );
+  return new ProxyService(urls, internalTokens, {
+    timeoutMs: 2000,
+    failureThreshold: THRESHOLD,
+    // What counts at all, not who may open: circuit-organizations.spec.ts.
+    organizationsToOpen: 1,
+    resetAfterMs: COOLDOWN_MS,
+    now: () => clock,
+    ...options,
+  });
 }
 
 async function startGateway(
@@ -357,6 +376,8 @@ describe('provincial module selection over HTTP', () => {
     ['procurement', 'POST', '/v1/orders'],
     ['procurement', 'POST', '/v1/returns'],
     ['parts', 'GET', '/v1/aggregations'],
+    ['parts', 'GET', '/v1/aggregation-settings'],
+    ['parts', 'POST', '/v1/aggregation-settings'],
     ['parts', 'POST', '/v1/demand-requests'],
     ['procurement', 'POST', '/v1/aggregations/A1/rfq'],
     ['procurement', 'GET', '/v1/rfqs/R1/quotations/mine'],
@@ -377,6 +398,113 @@ describe('provincial module selection over HTTP', () => {
     expect(await send(port, { caller: 'B', path: allowed })).toMatchObject({ status: 200 });
     expect(received).toHaveLength(1);
     expect(received[0]!.headers['x-organization-id']).toBe('ORG_B');
+  });
+});
+
+describe('aggregation settings through the provincial gateway', () => {
+  const path = '/v1/aggregation-settings';
+  const settings = { windowHours: 48, minQuantity: 25, shortfallPolicy: 'REFER' };
+  const update = { ...settings, expectedCurrentVersion: 1 };
+  const recorded = { ...settings, settingVersion: 2, recordedAt: '2026-01-02T00:00:00.000Z' };
+  const defaults = { ...settings, windowHours: 10, settingVersion: null, recordedAt: null };
+
+  it('relays keyless reads to procurement under each authenticated organization', async () => {
+    const port = await startGateway(service.port, ['procurement']);
+    const api = request(`http://127.0.0.1:${port}`);
+    behaviour = (req) => (req.headers['x-organization-id'] === 'ORG_A' ? recorded : defaults);
+
+    await api
+      .get(path)
+      .set('x-test-caller', 'A')
+      .set('x-organization-id', 'ORG_B')
+      .expect(200, recorded);
+    await api
+      .get(path)
+      .set('x-test-caller', 'B')
+      .set('x-organization-id', 'ORG_A')
+      .expect(200, defaults);
+    expect(received).toHaveLength(2);
+    for (const [index, organization] of ['ORG_A', 'ORG_B'].entries()) {
+      const call = received[index]!;
+      expect(call).toMatchObject({
+        method: 'GET',
+        path,
+        headers: { 'x-organization-id': organization },
+      });
+      await expect(
+        internalTokens.verify(String(call.headers['x-internal-token']), 'procurement-service'),
+      ).resolves.toMatchObject({ callerService: 'api-gateway', purpose: 'RELAY' });
+    }
+  });
+
+  it('forwards the same actor, tenant, key and version on replay and returns the original receipt', async () => {
+    const port = await startGateway(service.port, ['procurement']);
+    const api = request(`http://127.0.0.1:${port}`);
+    const key = randomBytes(16).toString('hex');
+    const authorization = `Bearer ${randomBytes(16).toString('hex')}`;
+    const headers = {
+      'x-test-caller': 'A',
+      'x-organization-id': 'ORG_B',
+      'x-user-id': 'USR_B',
+      'x-user-roles': 'SYSTEM_ADMIN',
+      'idempotency-key': key,
+      authorization,
+    };
+    // Procurement owns deduplication and must be able to reauthorize each attempt.
+    behaviour = (_req, res) => {
+      res.status(201);
+      return recorded;
+    };
+    await api.post(path).set(headers).send(update).expect(201, recorded);
+    await api.post(path).set(headers).send(update).expect(201, recorded);
+    expect(received).toHaveLength(2);
+    for (const call of received) {
+      expect(call).toMatchObject({
+        method: 'POST',
+        path,
+        headers: {
+          authorization,
+          'x-organization-id': 'ORG_A',
+          'x-user-id': 'USR_A',
+          'x-user-roles': 'ORGANIZATION_ADMIN',
+          'idempotency-key': key,
+        },
+      });
+      expect(call.body).toEqual(update);
+    }
+  });
+
+  it.each([
+    ['A', 409, 'OPTIMISTIC_LOCK_FAILED'],
+    ['A', 409, 'IDEMPOTENCY_KEY_REUSED'],
+    ['REQUESTER', 403, 'INSUFFICIENT_ROLE'],
+  ] as const)('preserves procurement refusal for %s (%i %s)', async (caller, status, code) => {
+    const port = await startGateway(service.port, ['procurement']);
+    behaviour = () => {
+      throw new RastaError(code, 'Request refused');
+    };
+    const headers = { ...JSON_TYPE, 'idempotency-key': randomBytes(16).toString('hex') };
+    expect(
+      await send(port, { path, caller, method: 'POST', headers, body: JSON.stringify(update) }),
+    ).toMatchObject({ status, code });
+    expect(received).toHaveLength(1);
+  });
+
+  it('rejects anonymous access and missing or blank write keys before forwarding', async () => {
+    const port = await startGateway(service.port, ['procurement']);
+    for (const method of ['GET', 'POST']) {
+      expect(await send(port, { path, method, caller: 'ANON' })).toMatchObject({
+        status: 401,
+        code: 'UNAUTHENTICATED',
+      });
+    }
+    for (const headers of [undefined, { 'idempotency-key': '   ' }]) {
+      expect(await send(port, { path, method: 'POST', headers })).toMatchObject({
+        status: 400,
+        code: 'VALIDATION_FAILED',
+      });
+    }
+    expect(received).toHaveLength(0);
   });
 });
 
