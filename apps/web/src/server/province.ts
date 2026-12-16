@@ -12,7 +12,7 @@ export function moduleEnabled(required: ProvinceModule | undefined): boolean {
   return required === undefined || provinceProfile().modules.includes(required);
 }
 
-/** Deployment gate only. A detail is always an RFQ, including links without a view. */
+/** Deployment gate only. 'detail' denotes the confidential RFQ route. */
 export function provinceDiscoveryEnabled(
   view: 'aggregations' | 'buyer' | 'supplier' | 'detail',
 ): boolean {
@@ -30,7 +30,7 @@ export function provincePageEnabled(href: string): boolean {
   } catch {
     return false;
   }
-  const [root, section, detail, operation] = path.split('/').filter(Boolean);
+  const [root, section, detail, operation, child] = path.split('/').filter(Boolean);
   switch (root) {
     case 'marketplace':
     case 'orders':
@@ -38,7 +38,14 @@ export function provincePageEnabled(href: string): boolean {
       return moduleEnabled('parts');
     case 'procurement':
       if (section === 'discovery') {
-        if (detail) return provinceDiscoveryEnabled('detail');
+        // An encoded slash in a single RFQ id must never create a window route.
+        const isAggregationWindow =
+          detail === 'aggregations' &&
+          operation !== undefined &&
+          operation !== 'rfq' &&
+          !child &&
+          !/%2f/i.test(pathname);
+        if (detail && !isAggregationWindow) return provinceDiscoveryEnabled('detail');
         const views = new URLSearchParams(queryAt < 0 ? '' : href.slice(queryAt)).getAll('view');
         for (const value of views) {
           const view = value.trim().toLowerCase();

@@ -55,11 +55,17 @@ it.each([
   ['procurement', '/procurement/demands', '/procurement/aggregations/A1/rfq'],
   ['procurement', '/procurement/discovery', '/procurement/discovery/R1'],
   ['procurement', '/procurement/discovery', '/procurement/discovery/R1?view=aggregations'],
+  ['procurement', '/procurement/discovery', '/procurement/discovery/aggregations'],
+  ['procurement', '/procurement/discovery', '/procurement/discovery/aggregations%2FA1'],
+  ['procurement', '/procurement/discovery', '/procurement/discovery/aggregations/rfq'],
+  ['procurement', '/procurement/discovery', '/procurement/discovery/aggregations/A1/rfq'],
+  ['procurement', '/procurement/discovery', '/procurement/discovery/aggregations/A1?view=buyer'],
   ['procurement', '/procurement/discovery', '/procurement/%64iscovery/R1/'],
   ['procurement', '/procurement/discovery', '/procurement/discovery?view=buyer'],
   ['procurement', '/procurement/discovery', '/procurement/discovery?view=supplier'],
   ['procurement', '/procurement/discovery', '/procurement/discovery?view=all&view=%62uyer'],
   ['parts', '/orders', '/procurement/discovery'],
+  ['parts', '/orders', '/procurement/discovery/aggregations/A1'],
 ] as const)(
   'shows only enabled links and blocks direct requests with %s (%s, %s)',
   async (enabled, visible, hidden) => {
@@ -94,6 +100,19 @@ it.each([
     }
   },
 );
+
+it.each([
+  ['/procurement/demands/D1', '/procurement/discovery/aggregations/A1'],
+  ['/procurement/discovery', '/procurement/discovery/aggregations/A1.rsc?ctx=sample'],
+])('allows a linked aggregation window from %s with procurement alone', async (source, target) => {
+  restart('procurement');
+  const { middleware } = await import('./middleware');
+  const cookie = SESSION_COOKIE + '=' + sealSession(session, secret);
+  const page = new NextRequest(origin + source, { headers: { cookie } });
+  const linkedWindow = new NextRequest(origin + target, { headers: { cookie, referer: page.url } });
+  expect((await middleware(page)).headers.get('x-middleware-next')).toBe('1');
+  expect((await middleware(linkedWindow)).headers.get('x-middleware-next')).toBe('1');
+});
 
 it('allows direct discovery views and details through middleware when RFQ is enabled', async () => {
   restart('procurement', 'rfq');
