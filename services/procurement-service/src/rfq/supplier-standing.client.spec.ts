@@ -27,18 +27,51 @@ const standing = (overrides: Partial<StandingOfOrganization> = {}): StandingOfOr
   ...overrides,
 });
 
+const later = '2026-10-22T08:00:00.001Z';
+const earlier = '2026-10-22T07:59:59.999Z';
+const episode = { suspensionId: 'SUS_1', suspendedAt: AT, reinstatedAt: AT };
+const malformed: [string, StandingOfOrganization][] = [
+  ['future goods approval', standing({ goodsSupplyApprovedAt: later })],
+  ['future contracting approval', standing({ contractingApprovedAt: later })],
+  [
+    'future suspension',
+    standing({ suspensions: [{ ...episode, suspendedAt: later, reinstatedAt: null }] }),
+  ],
+  ['future reinstatement', standing({ suspensions: [{ ...episode, reinstatedAt: later }] })],
+  [
+    'reinstatement before suspension',
+    standing({ suspensions: [{ ...episode, reinstatedAt: earlier }] }),
+  ],
+];
+
 describe('inviteeVerdictOf', () => {
+  const limits = {
+    PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS: 500,
+    PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS: 1000,
+  };
+  const verdict = (record: StandingOfOrganization, age = 0) =>
+    inviteeVerdictOf(record, new Date(Date.parse(AT) + age), limits);
+
+  it.each(malformed)('refuses %s even with clock tolerance', (_, record) => {
+    expect(() => verdict(record)).toThrow(RastaError);
+  });
+
+  it('accepts both inclusive freshness boundaries and rejects one millisecond beyond', () => {
+    for (const age of [-500, 1000]) expect(verdict(standing(), age)).toBe('ELIGIBLE');
+    for (const age of [-501, 1001]) expect(() => verdict(standing(), age)).toThrow(RastaError);
+  });
+
   it('an open suspension wins; then no GOODS_SUPPLY approval; otherwise eligible', () => {
     const open = { suspensionId: 'SUS_1', suspendedAt: AT, reinstatedAt: null };
     const closed = { ...open, reinstatedAt: AT };
-    expect(inviteeVerdictOf(standing())).toBe('ELIGIBLE');
-    expect(inviteeVerdictOf(standing({ suspensions: [closed] }))).toBe('ELIGIBLE');
-    expect(inviteeVerdictOf(standing({ suspensions: [closed, open] }))).toBe('SUSPENDED');
-    expect(inviteeVerdictOf(standing({ goodsSupplyApprovedAt: null }))).toBe('NOT_QUALIFIED');
+    expect(verdict(standing())).toBe('ELIGIBLE');
+    expect(verdict(standing({ suspensions: [closed] }))).toBe('ELIGIBLE');
+    expect(verdict(standing({ suspensions: [closed, open] }))).toBe('SUSPENDED');
+    expect(verdict(standing({ goodsSupplyApprovedAt: null }))).toBe('NOT_QUALIFIED');
     // A contracting approval is construction's: it qualifies nobody to supply goods.
-    expect(
-      inviteeVerdictOf(standing({ goodsSupplyApprovedAt: null, contractingApprovedAt: AT })),
-    ).toBe('NOT_QUALIFIED');
+    expect(verdict(standing({ goodsSupplyApprovedAt: null, contractingApprovedAt: AT }))).toBe(
+      'NOT_QUALIFIED',
+    );
   });
 });
 
@@ -107,7 +140,9 @@ describe('SupplierStandingClient', () => {
     expect((claims as { organizationId?: string }).organizationId).toBeUndefined();
   });
 
-  it.each([
+  it.each<[string, typeof answer]>([
+    ...malformed.map<[string, typeof answer]>(([label, record]) => [label, json(record)]),
+    ['submillisecond event', json(standing({ goodsSupplyApprovedAt: AT.replace('Z', '1Z') }))],
     ['a status that is not 200', json(standing(), 404)],
     [
       'a body that is not JSON',

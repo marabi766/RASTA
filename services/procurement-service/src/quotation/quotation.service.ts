@@ -16,7 +16,11 @@ import { rfqCommandsTotal } from '../observability/metrics';
 import type { RfqKeyProvider } from '../rfq/key-provider';
 import { RfqRepository, type RfqRecord } from '../rfq/rfq.repository';
 import { deadlinePassed } from '../rfq/rfq.state-machine';
-import { inviteeVerdictOf, type SupplierStandingSource } from '../rfq/supplier-standing.client';
+import {
+  assertFreshStanding,
+  inviteeVerdictOf,
+  type SupplierStandingSource,
+} from '../rfq/supplier-standing.client';
 import {
   MAX_AMOUNT_MINOR,
   quotationReceiptViewSchema,
@@ -217,6 +221,7 @@ export class QuotationService {
 
     const view = await this.inWindow(rfqId, supplier, fence, async (tx, rfq, at) => {
       const own = await this.repository.lockOwnQuotation(tx, rfq, supplier.organizationId);
+      assertFreshStanding(eligibleAsOf, await this.clock.now(tx), this.env);
       let quotationId: string;
       let revision: number;
       if (dto.expectedRevision === undefined) {
@@ -446,7 +451,10 @@ export class QuotationService {
    */
   private async assertEligible(rfqId: string, supplierOrganizationId: string): Promise<Date> {
     const standing = await this.standing.fetchStanding(supplierOrganizationId);
-    if (inviteeVerdictOf(standing) !== 'ELIGIBLE') throw refused(rfqId, 'SUPPLIER_NOT_ELIGIBLE');
+    const now = await this.clock.now(this.prisma.client);
+    if (inviteeVerdictOf(standing, now, this.env) !== 'ELIGIBLE') {
+      throw refused(rfqId, 'SUPPLIER_NOT_ELIGIBLE');
+    }
     return new Date(standing.asOf);
   }
 

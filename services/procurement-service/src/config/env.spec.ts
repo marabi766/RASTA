@@ -81,6 +81,8 @@ describe('the provisional defaults (Q-10, Q-119, ADR-070 § 2)', () => {
     expect(named.sort()).toEqual([
       'PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS',
       'PROCUREMENT_SUPPLIER_ROLES',
+      'PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS',
+      'PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS',
       'SUPPLIER_SERVICE_URL',
     ]);
   });
@@ -424,6 +426,8 @@ describe('enum settings are refused without the value written (#385 r2 F2)', () 
 describe('strict whole-number timing budgets', () => {
   it.each([
     ['PROCUREMENT_AGGREGATION_WINDOW_HOURS', 1, 8760, 168],
+    ['PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS', 1, 60_000, 30_000],
+    ['PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS', 0, 5000, 5000],
     ['PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS', 1, 60_000, 30_000],
     ['PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS', 0, 5000, 5000],
     ['PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS', 100, 60_000, 5000],

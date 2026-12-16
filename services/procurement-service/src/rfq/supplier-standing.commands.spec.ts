@@ -1,0 +1,210 @@
+import { runWithContext, type RequestContext } from '@rasta/nest-common';
+import { ProcurementAccess } from '../access/access';
+import type { ProcurementEnv } from '../config/env';
+import { QuotationService } from '../quotation/quotation.service';
+import { RfqService } from './rfq.service';
+import type { StandingOfOrganization } from './supplier-standing.client';
+
+const at = '2026-10-22T08:00:00.000Z';
+const later = '2026-10-22T08:00:00.001Z';
+const closing = '2026-10-23T08:00:00.000Z';
+const supplier = 'ORG_SUPPLIER';
+const buyer = 'ORG_BUYER';
+const eligible: StandingOfOrganization = {
+  organizationId: supplier,
+  asOf: at,
+  goodsSupplyApprovedAt: at,
+  contractingApprovedAt: null,
+  suspensions: [],
+};
+const open = { suspensionId: 'SUS_1', suspendedAt: at, reinstatedAt: null };
+const env = {
+  RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
+  PROCUREMENT_RFQ_ISSUER_ROLES: ['ORGANIZATION_ADMIN'],
+  PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'],
+  PROCUREMENT_RFQ_MAX_INVITEES: 2,
+  PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: 1000,
+  PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: 0,
+  PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS: 1000,
+  PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS: 0,
+} as ProcurementEnv;
+
+type Command = 'issue' | 'submit' | 'revise';
+
+function fixture(command: Command, changes: Partial<StandingOfOrganization> = {}) {
+  const issuing = command === 'issue';
+  const organizationId = issuing ? buyer : supplier;
+  const roles = issuing ? ['ORGANIZATION_ADMIN'] : ['SUPPLIER'];
+  const access = new ProcurementAccess(env);
+  const fetchStanding = jest.fn(async (id: string) =>
+    id === supplier ? { ...eligible, ...changes } : { ...eligible, organizationId: id },
+  );
+  const standing = { fetchStanding };
+  const transaction = jest.fn(async (work: (tx: object) => Promise<unknown>) => work({}));
+  const prisma = { client: {}, transaction };
+  const fence = { hold: jest.fn(), complete: jest.fn() };
+  const publisher = { enqueue: jest.fn() };
+  const keys = { wrap: jest.fn() };
+  const window = {
+    id: 'AGG_1',
+    organizationId: buyer,
+    version: 1,
+    status: 'READY',
+    demandIdsSha256: 'digest',
+  };
+  const rfq = {
+    id: 'RFQ_1',
+    status: 'PUBLISHED',
+    totalQuantity: 1,
+    quotationClosingAt: new Date(closing),
+  };
+  const criteria = [
+    {
+      code: 'PRICE',
+      label: 'Price',
+      weightBp: 10000,
+      scoringMethod: 'MANUAL_SCORE' as const,
+      maxScore: 100,
+    },
+  ];
+  const rfqs = { invitedRecord: jest.fn(async () => ({ rfq, criteria })), insertRfq: jest.fn() };
+  const memberships = {
+    read: async () => ({ asOf: at, memberships: [{ organizationId: buyer, roles }] }),
+  };
+  let now = new Date(at);
+  const clock = { now: async () => now };
+  const wait = jest.fn(() => {
+    now = new Date(Date.parse(at) + 1001);
+  });
+  const demands = {
+    findAggregation: async () => window,
+    lockWindow: async () => {
+      wait();
+      return window;
+    },
+  };
+  const quotations = {
+    lockInvitedRfq: async () => rfq,
+    lockOwnQuotation: async () => {
+      wait();
+      return command === 'revise' ? { revision: 1 } : null;
+    },
+    insert: jest.fn(),
+    reseal: jest.fn(),
+  };
+  const issue = new RfqService(
+    ...([
+      prisma,
+      rfqs,
+      demands,
+      access,
+      publisher,
+      clock,
+      {},
+      standing,
+      keys,
+      env,
+      memberships,
+    ] as unknown as ConstructorParameters<typeof RfqService>),
+  );
+  const quote = new QuotationService(
+    ...([
+      prisma,
+      quotations,
+      rfqs,
+      access,
+      publisher,
+      clock,
+      standing,
+      keys,
+      env,
+    ] as unknown as ConstructorParameters<typeof QuotationService>),
+  );
+  const run = (): Promise<unknown> =>
+    runWithContext(
+      {
+        requestId: 'req',
+        correlationId: 'corr',
+        startedAt: 0,
+        authType: 'USER',
+        userId: 'USR_1',
+        issuer: 'issuer',
+        subject: 'sub',
+        platformUserId: true,
+        roles,
+        organizationId,
+        organizationIds: [organizationId],
+      } as RequestContext,
+      async () => {
+        if (issuing)
+          return issue.issue(
+            window.id,
+            {
+              expectedVersion: 1,
+              procurementNature: 'INQUIRY',
+              quotationClosingAt: closing,
+              criteria,
+              invitedSupplierOrganizationIds: ['ORG_OTHER', supplier],
+            },
+            fence,
+          );
+        return quote.put(
+          rfq.id,
+          {
+            ...(command === 'revise' ? { expectedRevision: 1 } : {}),
+            content: { unitPriceMinor: '1', answers: [{ criterionCode: 'PRICE', answer: 'yes' }] },
+          },
+          fence,
+        );
+      },
+    );
+  const assertNoWrites = (): void => {
+    expect(fetchStanding).toHaveBeenCalledWith(supplier);
+    for (const write of [
+      rfqs.insertRfq,
+      quotations.insert,
+      quotations.reseal,
+      publisher.enqueue,
+      fence.complete,
+    ]) {
+      expect(write).not.toHaveBeenCalled();
+    }
+  };
+  return { run, transaction, keys, wait, assertNoWrites };
+}
+
+describe.each<Command>(['issue', 'submit', 'revise'])('%s standing gate', (command) => {
+  it.each<[string, Partial<StandingOfOrganization>, number]>([
+    ['future approval', { goodsSupplyApprovedAt: later }, 503],
+    ['future reinstatement', { suspensions: [{ ...open, reinstatedAt: later }] }, 503],
+    [
+      'reversed suspension',
+      { suspensions: [{ ...open, reinstatedAt: '2026-10-21T08:00:00Z' }] },
+      503,
+    ],
+    ['future snapshot', { asOf: later }, 503],
+    [
+      'stale snapshot',
+      { asOf: '2026-10-22T07:59:58Z', goodsSupplyApprovedAt: '2026-10-21T08:00:00Z' },
+      503,
+    ],
+    ['active suspension', { suspensions: [open] }, 422],
+    ['no goods approval', { goodsSupplyApprovedAt: null }, 422],
+  ])('refuses %s before the write transaction', async (_, changes, status) => {
+    const f = fixture(command, changes);
+    await expect(f.run()).rejects.toMatchObject({
+      status,
+      code: status === 503 ? 'UPSTREAM_UNAVAILABLE' : 'BUSINESS_RULE_VIOLATION',
+    });
+    expect(f.transaction).not.toHaveBeenCalled();
+    expect(f.keys.wrap).not.toHaveBeenCalled();
+    f.assertNoWrites();
+  });
+
+  it('refuses standing that expired while waiting for the last lock', async () => {
+    const f = fixture(command);
+    await expect(f.run()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
+    expect(f.wait).toHaveBeenCalled();
+    f.assertNoWrites();
+  });
+});

@@ -12,7 +12,8 @@ export const SUPPLIER_SERVICE = 'supplier-service';
 /** One organization's standing is a few short records; anything over this is not the contract. */
 export const MAX_STANDING_BYTES = 256 * 1024;
 
-const instant = z.string().check(isoDateTime());
+// Date.parse would silently discard finer precision and could reverse a chronology decision.
+const instant = z.string().max('YYYY-MM-DDTHH:mm:ss.sssZ'.length).check(isoDateTime());
 
 /**
  * What supplier-service answers for one organization (plan PR 5,
@@ -22,7 +23,7 @@ const instant = z.string().check(isoDateTime());
  * `goodsSupplyApprovedAt` is required: an older supplier-service that does not answer it cannot
  * say whether an organization may supply goods, and is treated as unavailable.
  */
-export const standingOfOrganizationSchema = z
+const standingShape = z
   .object({
     organizationId: z.string().min(1).max(64),
     contractingApprovedAt: instant.nullable(),
@@ -40,7 +41,39 @@ export const standingOfOrganizationSchema = z
   })
   .strict();
 
-export type StandingOfOrganization = z.infer<typeof standingOfOrganizationSchema>;
+export type StandingOfOrganization = z.infer<typeof standingShape>;
+
+function coherentTimeline(standing: StandingOfOrganization): boolean {
+  const snapshot = Date.parse(standing.asOf);
+  const approvals = [standing.contractingApprovedAt, standing.goodsSupplyApprovedAt];
+  return (
+    approvals.every((at) => at === null || Date.parse(at) <= snapshot) &&
+    standing.suspensions.every(({ suspendedAt, reinstatedAt }) => {
+      const start = Date.parse(suspendedAt);
+      if (reinstatedAt === null) return start <= snapshot;
+      const end = Date.parse(reinstatedAt);
+      return start <= end && end <= snapshot;
+    })
+  );
+}
+
+export const standingOfOrganizationSchema = standingShape.refine(coherentTimeline);
+
+type StandingLimits = Pick<
+  ProcurementEnv,
+  'PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS' | 'PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS'
+>;
+
+/** Inclusive bounds against the procurement database clock, checked again after lock waits. */
+export function assertFreshStanding(asOf: Date, now: Date, limits: StandingLimits): void {
+  const age = now.getTime() - asOf.getTime();
+  if (!(
+    age >= -limits.PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS &&
+    age <= limits.PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS
+  )) {
+    throw RastaError.upstreamUnavailable(SUPPLIER_SERVICE);
+  }
+}
 
 /** Whether an organization may be invited right now, from supplier-service's own record. */
 export type InviteeVerdict = 'ELIGIBLE' | 'NOT_QUALIFIED' | 'SUSPENDED';
@@ -51,8 +84,12 @@ export type InviteeVerdict = 'ELIGIBLE' | 'NOT_QUALIFIED' | 'SUSPENDED';
  * knows nothing of answers with no approval: NOT_QUALIFIED.
  */
 export function inviteeVerdictOf(
-  standing: Pick<StandingOfOrganization, 'goodsSupplyApprovedAt' | 'suspensions'>,
+  standing: StandingOfOrganization,
+  now: Date,
+  limits: StandingLimits,
 ): InviteeVerdict {
+  if (!coherentTimeline(standing)) throw RastaError.upstreamUnavailable(SUPPLIER_SERVICE);
+  assertFreshStanding(new Date(standing.asOf), now, limits);
   if (standing.suspensions.some((episode) => episode.reinstatedAt === null)) return 'SUSPENDED';
   return standing.goodsSupplyApprovedAt === null ? 'NOT_QUALIFIED' : 'ELIGIBLE';
 }

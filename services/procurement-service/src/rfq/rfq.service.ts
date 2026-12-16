@@ -33,7 +33,11 @@ import {
   rfqTransition,
   type RfqStateName,
 } from './rfq.state-machine';
-import { inviteeVerdictOf, type SupplierStandingSource } from './supplier-standing.client';
+import {
+  assertFreshStanding,
+  inviteeVerdictOf,
+  type SupplierStandingSource,
+} from './supplier-standing.client';
 import { toRfqView } from './views';
 
 /** How many invitees' standings are asked of supplier-service at once. */
@@ -129,7 +133,7 @@ export class RfqService {
     }
 
     // Outside any transaction, fail closed (ADR-070 § 7).
-    await this.assertInviteesEligible(invitees);
+    const standingTimes = await this.assertInviteesEligible(invitees);
 
     const rfqId = newId(ID_PREFIX.rfq);
     const keyId = newId(ID_PREFIX.rfqKey);
@@ -148,6 +152,7 @@ export class RfqService {
 
         // After the lock: a long wait for it cannot let a deadline in the past through.
         const now = await this.clock.now(tx);
+        for (const asOf of standingTimes) assertFreshStanding(asOf, now, this.env);
         if (quotationClosingAt.getTime() <= now.getTime()) {
           throw ruleRefusal(
             'The quotation deadline must be after the moment of the issue',
@@ -590,16 +595,17 @@ export class RfqService {
    * qualification and no open suspension. One that is not eligible refuses the whole issue (422);
    * one that cannot be asked refuses it as unavailable (503/504) — nobody is invited unconfirmed.
    */
-  private async assertInviteesEligible(invitees: readonly string[]): Promise<void> {
+  private async assertInviteesEligible(invitees: readonly string[]): Promise<Date[]> {
+    const standingTimes: Date[] = [];
     let refused = 0;
     for (let start = 0; start < invitees.length; start += STANDING_CONCURRENCY) {
       const batch = invitees.slice(start, start + STANDING_CONCURRENCY);
-      const verdicts = await Promise.all(
-        batch.map(async (organizationId) =>
-          inviteeVerdictOf(await this.standing.fetchStanding(organizationId)),
-        ),
-      );
-      refused += verdicts.filter((verdict) => verdict !== 'ELIGIBLE').length;
+      const standings = await Promise.all(batch.map((id) => this.standing.fetchStanding(id)));
+      const now = await this.clock.now(this.prisma.client);
+      for (const standing of standings) {
+        if (inviteeVerdictOf(standing, now, this.env) !== 'ELIGIBLE') refused++;
+        standingTimes.push(new Date(standing.asOf));
+      }
     }
     if (refused > 0) {
       throw ruleRefusal(
@@ -609,6 +615,7 @@ export class RfqService {
         { refusedInvitees: refused },
       );
     }
+    return standingTimes;
   }
 
   /**

@@ -73,10 +73,13 @@ export function stubIssuerMembership(api: ApiHarness): void {
 }
 
 export async function startRfqApi(env: Record<string, string> = {}): Promise<RfqHarness> {
-  const supplier = await startSupplierStub({ slowMs: 1500 });
   const clock = new TestClock();
+  const supplier = await startSupplierStub({
+    slowMs: 1500,
+    now: (): Promise<Date> => clock.now(api.prisma.client),
+  });
   const kek = kekEnvironment();
-  const api = await startApi(
+  const api: ApiHarness = await startApi(
     {
       RASTA_PROVINCE_PROFILE: JSON.stringify({
         provinceId: 'test',

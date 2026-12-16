@@ -390,6 +390,10 @@ export const procurementEnvSchema = baseEnvSchema
      */
     SUPPLIER_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3108'),
     PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS: boundedWholeNumberEnv(100, 60_000, 5000),
+    // ADR-070 § 7. As for membership reads, tolerate 30s of age and 5s of clock skew by
+    // default. Only asOf crosses clocks. Events on the supplier's clock may never exceed asOf.
+    PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS: boundedWholeNumberEnv(1, 60_000, 30_000),
+    PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS: boundedWholeNumberEnv(0, 5000, 5000),
 
     /**
      * The sweeper that closes RFQs at their deadline (ADR-070 § 3, plan PR 6; the shape of the

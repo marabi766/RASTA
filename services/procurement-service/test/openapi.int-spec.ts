@@ -40,7 +40,10 @@ describe('the published OpenAPI contract (real application)', () => {
   let supplier: SupplierStub;
 
   beforeAll(async () => {
-    supplier = await startSupplierStub({ slowMs: 1500 });
+    supplier = await startSupplierStub({
+      slowMs: 1500,
+      now: (): Promise<Date> => clock.now(api.prisma.client),
+    });
     api = await startApi(
       {
         RASTA_PROVINCE_PROFILE: JSON.stringify({
