@@ -7,7 +7,16 @@ import { formatMoney, groupDigits, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { pageHref, pageParams } from '@/server/page-context';
-import { listSellerOffers, type SellerOffer } from '@/server/seller-offers';
+import { FLASH_PARAM } from '@/lib/form-fields';
+import { readFlash } from '@/server/flash';
+import type { WebSession } from '@/server/session';
+import { OfferForm } from './OfferForm';
+import {
+  listSellerOffers,
+  mintSellerForm,
+  OFFER_SAVED,
+  type SellerOffer,
+} from '@/server/seller-offers';
 import { actingScope } from '@/server/session-organization';
 import {
   Alert,
@@ -33,20 +42,38 @@ const STATUS_LABELS: Record<SellerOffer['status'], string> = {
   WITHDRAWN: 'پس‌گرفته‌شده',
 };
 
-function OffersTable({ offers }: { offers: readonly SellerOffer[] }): ReactElement {
+function sellerForm(session: WebSession, offer: SellerOffer | null = null): ReactElement {
+  const form = mintSellerForm(session, offer);
+  return (
+    <OfferForm key={form.submissionId} csrfToken={session.csrfToken} offer={offer} {...form} />
+  );
+}
+
+function OffersTable({
+  session,
+  offers,
+}: {
+  session: WebSession;
+  offers: readonly SellerOffer[];
+}): ReactElement {
   return (
     <TableScroll label="پیشنهادهای فروش سازمان">
       <table className="w-full border-collapse text-sm">
         <caption className="sr-only">وضعیت، قیمت و موجودی پیشنهادهای فروش سازمان</caption>
         <thead>
           <tr className="border-b border-border text-content-muted">
-            {['شناسه پیشنهاد', 'شناسه کالا یا خدمت', 'وضعیت', 'قیمت واحد', 'موجودی اعلام‌شده'].map(
-              (title) => (
-                <th key={title} scope="col" className="p-3 text-start font-medium">
-                  {title}
-                </th>
-              ),
-            )}
+            {[
+              'شناسه پیشنهاد',
+              'شناسه کالا یا خدمت',
+              'وضعیت',
+              'قیمت واحد',
+              'موجودی اعلام‌شده',
+              'ویرایش',
+            ].map((title) => (
+              <th key={title} scope="col" className="p-3 text-start font-medium">
+                {title}
+              </th>
+            ))}
           </tr>
         </thead>
         <tbody>
@@ -65,6 +92,16 @@ function OffersTable({ offers }: { offers: readonly SellerOffer[] }): ReactEleme
               <td className="p-3">
                 {toPersianDigits(groupDigits(String(offer.availableQuantity)))}
               </td>
+              <td className="p-3 align-top">
+                {(offer.status === 'DRAFT' || offer.status === 'PUBLISHED') && (
+                  <details>
+                    <summary className="cursor-pointer text-accent-on-surface">
+                      ویرایش پیشنهاد
+                    </summary>
+                    <div className="min-w-60">{sellerForm(session, offer)}</div>
+                  </details>
+                )}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -81,12 +118,12 @@ export default async function SellerOffersPage({
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/marketplace/offers');
 
-  const { cursor } = await pageParams(session, searchParams);
+  const params = await pageParams(session, searchParams);
+  const { cursor } = params;
   const result = await listSellerOffers(session, cursor);
   const nextCursor = result.kind === 'OK' ? result.data.nextCursor : null;
   const showFirst = cursor !== undefined && result.kind !== 'FORBIDDEN';
-  const mode =
-    result.kind === 'OK' && result.data.items.length > 0 ? await fetchDemoMode(session) : null;
+  const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
 
   return (
     <AppShell
@@ -108,6 +145,20 @@ export default async function SellerOffersPage({
         <Alert tone="warning" title="وضعیت پرداخت مشخص نیست">
           مشخص نیست پرداخت‌ها شبیه‌سازی‌شده‌اند یا واقعی.
         </Alert>
+      )}
+      {readFlash(session, params[FLASH_PARAM], 'offers', [OFFER_SAVED]) && (
+        <Alert tone="success" title="درخواست شما ثبت شد">
+          وضعیت فعلی پیشنهاد را در فهرست بررسی کنید.
+        </Alert>
+      )}
+      {result.kind === 'OK' && (
+        <Section headingId="seller-offer-create" title="انتشار پیشنهاد جدید">
+          <p className="text-sm text-content-muted">
+            موجودی اعلام‌شده، توان تأمین شماست و موجودی انبار را تغییر نمی‌دهد. قیمت سفارش‌های
+            ثبت‌شده با ویرایش پیشنهاد تغییر نمی‌کند.
+          </p>
+          {sellerForm(session)}
+        </Section>
       )}
       <Section headingId="seller-offers" title="فهرست پیشنهادها">
         {result.kind === 'FORBIDDEN' && <NoAccessState />}
@@ -139,7 +190,7 @@ export default async function SellerOffersPage({
                 پیشنهادها به ترتیب نزولی شناسه نمایش داده می‌شوند. موجودی را فروشنده اعلام کرده است
                 و ممکن است با موجودی انبار متفاوت باشد.
               </p>
-              <OffersTable offers={result.data.items} />
+              <OffersTable session={session} offers={result.data.items} />
             </>
           ))}
         {(showFirst || nextCursor) && (

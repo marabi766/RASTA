@@ -2,7 +2,8 @@
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { currentSession } from '@/server/current-session';
-import { listSellerOffers } from '@/server/seller-offers';
+import { submitSellerOffer } from './actions';
+import { listSellerOffers, mintSellerForm, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { boundQuery } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
@@ -29,7 +30,7 @@ const session: WebSession = {
   csrfToken: 'test-csrf',
   issuedAt: 1_900_000_000,
 };
-const draft = {
+const draft: SellerOffer = {
   id: 'OFR_PRIVATE_A',
   productId: 'PRD_A',
   supplierOrganizationId: 'ORG_A',
@@ -38,7 +39,12 @@ const draft = {
   availableQuantity: 1234,
   status: 'DRAFT',
 };
-const published = { ...draft, id: 'OFR_PUBLIC', status: 'PUBLISHED', availableQuantity: 0 };
+const published: SellerOffer = {
+  ...draft,
+  id: 'OFR_PUBLIC',
+  status: 'PUBLISHED',
+  availableQuantity: 0,
+};
 
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -103,6 +109,8 @@ it('reads offers and disclosure afresh for each pin, including when the token is
   for (const value of [
     'OFR_PRIVATE_A',
     'OFR_PUBLIC',
+    'ثبت و انتشار پیشنهاد',
+    'انتشار پیش‌نویس برای خریداران',
     'پیش‌نویس',
     'منتشرشده',
     '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳',
@@ -143,6 +151,9 @@ it.each([
     }),
   },
 ])('refuses absent or insufficient authority before any request (case %#)', async (tokens) => {
+  jest.mocked(currentSession).mockResolvedValue({ ...session, ...tokens });
+  await expect(submitSellerOffer(idle, formFor())).resolves.toEqual({ kind: 'FORBIDDEN' });
+  await expect(submitSellerOffer(idle, formFor(draft))).resolves.toEqual({ kind: 'FORBIDDEN' });
   expect(await listSellerOffers({ ...session, ...tokens })).toEqual({ kind: 'FORBIDDEN' });
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -158,13 +169,15 @@ it.each([
     .mockResolvedValueOnce(
       response(status === 200 ? { nextCursor: null, items: [] } : { message: 'PRIVATE' }, status),
     );
+  if (status === 200) jest.mocked(fetch).mockResolvedValueOnce(response({ simulated: true }));
   const { html } = await renderPage();
+  expect(html.includes('ثبت و انتشار پیشنهاد')).toBe(status === 200);
   expect(html).toContain(message);
   expect(html.match(/دسترسی ندارید|هنوز پیشنهادی ثبت نشده است|دریافت پیشنهادها ممکن نشد/g)).toEqual(
     [message],
   );
   expect(html).not.toMatch(/PRIVATE|<table/);
-  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledTimes(status === 200 ? 2 : 1);
 });
 
 it.each([
@@ -196,7 +209,8 @@ it('follows the rendered link past 100 and resets it when the active organizatio
     .mockResolvedValueOnce(response({ simulated: true }))
     .mockResolvedValueOnce(response({ items: [{ ...draft, id: 'OFR_100' }], nextCursor: null }))
     .mockResolvedValueOnce(response({ simulated: true }))
-    .mockResolvedValueOnce(response({ items: [], nextCursor: null }));
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
   const first = await renderPage();
   const href = first.html.match(/href="(\/marketplace\/offers\?[^"]+)"/)?.[1];
   if (!href) throw new Error('Missing continuation link');
@@ -248,4 +262,159 @@ it.each([
   expect(html).toContain('CONTRACT_MISMATCH');
   expect(html).not.toMatch(/OFR_|<table|صفحهٔ بعد/);
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+const idle = { kind: 'IDLE' } as const;
+const saved = { ...draft, leadTimeDays: 3, minimumQuantity: 1, version: 1, status: 'PUBLISHED' };
+
+function formFor(offer: SellerOffer | null = null): FormData {
+  const { stamp, submissionId } = mintSellerForm(session, offer);
+  const form = new FormData();
+  form.set('csrf', session.csrfToken);
+  form.set('submission', submissionId);
+  form.set('baseline', stamp);
+  form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
+  form.set('availableQuantity', '۱۲۳۴');
+  if (!offer) {
+    form.set('productId', draft.productId);
+    form.set('minimumQuantity', '۱');
+    form.set('leadTimeDays', '۳');
+  }
+  return form;
+}
+
+describe('seller writes', () => {
+  beforeEach(() => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+  });
+
+  it('binds duplicate publish submissions to one key and fresh forms to a new key', async () => {
+    const calls = jest.mocked(fetch).mockImplementation(async () => response(saved, 201));
+    const form = formFor();
+    for (const submission of [form, form, formFor()]) {
+      await expect(submitSellerOffer(idle, submission)).rejects.toThrow('NEXT_REDIRECT');
+    }
+    const keys = calls.mock.calls.map(([, init]) =>
+      new Headers(init?.headers).get('idempotency-key'),
+    );
+    expect(keys.slice(0, 2)).toEqual([form.get('submission'), form.get('submission')]);
+    expect(keys[2]).toBeTruthy();
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it('replays the exact publication under the same key and pin after an uncertain send', async () => {
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({}, 503))
+      .mockResolvedValueOnce(response(saved, 201));
+    const form = formFor();
+    const held = await submitSellerOffer(idle, form);
+    expect(held).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+    form.set('availableQuantity', '0');
+    const blocked = await submitSellerOffer(held, form);
+    expect(blocked).toEqual(held);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    form.set('availableQuantity', '1234');
+    await expect(submitSellerOffer(blocked, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(calls).toHaveBeenCalledTimes(2);
+    for (const [url, init] of calls.mock.calls) {
+      expect(String(url)).toBe('http://gateway.test/v1/offers');
+      expect(init).toMatchObject({ method: 'POST', redirect: 'manual', cache: 'no-store' });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+      expect(headers.get('x-organization-id')).toBe('ORG_A');
+      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+      expect(JSON.parse(String(init?.body))).toEqual({
+        productId: 'PRD_A',
+        unitPriceMinor: draft.unitPriceMinor,
+        currency: 'IRR',
+        publish: true,
+        availableQuantity: 1234,
+        minimumQuantity: 1,
+        leadTimeDays: 3,
+      });
+    }
+  });
+
+  it.each([
+    ['availableQuantity', '۰', { availableQuantity: 0 }],
+    ['unitPriceMinor', '٠٩٠٠٧١٩٩٢٥٤٧٤٠٩٩٥', { unitPriceMinor: '9007199254740995' }],
+    ['publish', 'yes', { status: 'PUBLISHED' }],
+  ] as const)(
+    'sends only the requested %s change to the signed offer',
+    async (name, value, patch) => {
+      const offer =
+        name === 'publish' ? draft : { ...published, availableQuantity: draft.availableQuantity };
+      const form = formFor(offer);
+      form.set(name, value);
+      const calls = jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(response({ ...saved, ...offer, ...patch }));
+      await expect(submitSellerOffer(idle, form)).rejects.toThrow('NEXT_REDIRECT');
+      const [url, init] = calls.mock.calls[0]!;
+      expect(String(url)).toBe('http://gateway.test/v1/offers/' + offer.id);
+      expect(init?.method).toBe('PATCH');
+      expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+      expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG_A');
+      expect(JSON.parse(String(init?.body))).toEqual(patch);
+    },
+  );
+
+  it('does not confirm a different supplier, target or price on a successful HTTP response', async () => {
+    for (const other of [
+      { supplierOrganizationId: 'ORG_B' },
+      { id: 'OFR_B' },
+      { unitPriceMinor: '1' },
+    ]) {
+      jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(response({ ...saved, unitPriceMinor: '2', ...other }));
+      const form = formFor(draft);
+      form.set('unitPriceMinor', '2');
+      await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'UNCONFIRMED' });
+    }
+  });
+
+  it('refuses foreign, substituted, switched and expired edits locally', async () => {
+    expect(() => mintSellerForm(session, { ...draft, supplierOrganizationId: 'ORG_B' })).toThrow();
+    const form = formFor(draft);
+    form.set('publish', 'yes');
+    const mixed = formFor(published);
+    mixed.set('baseline', String(form.get('baseline')));
+    await expect(submitSellerOffer(idle, mixed)).resolves.toMatchObject({ kind: 'STALE' });
+    jest.mocked(currentSession).mockResolvedValueOnce({ ...session, organizationId: 'ORG_B' });
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+    jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 3600000);
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('refuses CSRF, unchanged and duplicate inputs before dispatch', async () => {
+    const form = formFor(draft);
+    await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'UNCHANGED' });
+    form.append('unitPriceMinor', '9');
+    await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+    form.set('csrf', 'wrong');
+    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({
+      kind: 'REFUSED',
+      reason: 'CSRF',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['unitPriceMinor', '1.2'],
+    ['unitPriceMinor', '9223372036854775808'],
+    ['availableQuantity', '10000001'],
+    ['availableQuantity', '-1'],
+    ['minimumQuantity', '0'],
+    ['leadTimeDays', '366'],
+    ['productId', '../x'],
+    ['supplierOrganizationId', 'ORG_B'],
+  ])('rejects invalid %s (%s)', async (name, value) => {
+    const form = formFor();
+    form.set(name, value);
+    await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
 });

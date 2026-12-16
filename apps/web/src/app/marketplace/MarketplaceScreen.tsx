@@ -1,6 +1,7 @@
 import {
   Button,
   EmptyState,
+  Identifier,
   ErrorState,
   NoAccessState,
   PageHeader,
@@ -146,6 +147,9 @@ function ProductRows({ page, query }: { page: ProductPage; query: InContext<Prod
                 >
                   {product.name}
                 </a>
+                <div className="text-content-muted">
+                  <Identifier>{product.id}</Identifier>
+                </div>
               </td>
               <td className="p-3 text-content-muted">{product.category}</td>
               <td className="p-3 text-content-muted">{productKindLabel(product.kind)}</td>

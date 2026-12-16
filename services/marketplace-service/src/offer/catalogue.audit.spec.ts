@@ -1,6 +1,7 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { EventPublisher } from '../events/publisher';
 import { MARKETPLACE_EVENTS, validateMarketplacePayload } from '../events/events';
+import { priceOrder } from '../order/pricing';
 import type { PrismaService } from '../prisma/prisma.service';
 import { CatalogueService } from './catalogue.service';
 
@@ -249,5 +250,50 @@ describe('updateOffer — audit', () => {
     expect(h.enqueued.map((event) => event.eventName)).toEqual([
       MARKETPLACE_EVENTS.OFFER_PUBLISHED,
     ]);
+  });
+});
+
+describe('supplier catalogue edits', () => {
+  it('refuses a foreign offer before mutating stock, price history or outbox', async () => {
+    const h = harness(offerRow({ organizationId: 'ORG_OTHER' }));
+    await expect(
+      asSupplier(() =>
+        h.service.updateOffer('OFR_1', { availableQuantity: 0, unitPriceMinor: '1' }),
+      ),
+    ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(h.tx.offer.update).not.toHaveBeenCalled();
+    expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+    expect(h.enqueued).toHaveLength(0);
+  });
+
+  it('retains the agreed order price and requires the new version on subsequent purchases', async () => {
+    const initial = offerRow();
+    const catalogue = new Map([[initial.id, initial]]);
+    const line = { offerId: initial.id, offerVersion: initial.version, quantity: 2 };
+    const placed = priceOrder([line], catalogue);
+    const h = harness(initial);
+    const changed = await asSupplier(() =>
+      h.service.updateOffer(initial.id, { unitPriceMinor: '9007199254740993' }),
+    );
+    expect(h.tx.offerPriceHistory.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        organizationId: SUPPLIER,
+        offerId: initial.id,
+        version: 2,
+        unitPriceMinor: 9007199254740993n,
+      }),
+    });
+    initial.unitPriceMinor = BigInt(changed.unitPriceMinor);
+    initial.version = changed.version;
+    expect(placed.lines[0]).toMatchObject({
+      unitPriceMinor: 250000n,
+      offerVersion: 1,
+      lineTotalMinor: 500000n,
+    });
+    expect(placed.totalAmountMinor).toBe(500000n);
+    expect(() => priceOrder([line], catalogue)).toThrow();
+    expect(priceOrder([{ ...line, offerVersion: 2 }], catalogue).totalAmountMinor).toBe(
+      18014398509481986n,
+    );
   });
 });
