@@ -255,7 +255,13 @@ export class PurchaseOrderPolicies {
       organizationId,
       policy.hierarchyVersion,
     );
-    return confirmed === null ? transition(policy, 'SUSPENDED', version) : policy;
+    if (confirmed === null) return transition(policy, 'SUSPENDED', version);
+    if (confirmed === policy.hierarchyVersion) return policy;
+    return Object.freeze({
+      ...policy,
+      hierarchyVersion: confirmed,
+      view: Object.freeze({ ...policy.view, version: version + 1 }),
+    });
   }
 
   /** Snapshot for the buyer's approval round. No order is issued or approved here. */

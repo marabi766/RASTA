@@ -375,6 +375,20 @@ describe('purchase order policy decisions', () => {
         expect.objectContaining({ status: 403 }),
       );
   });
+  it('advances the evidence floor once without changing the policy text or sequence', async () => {
+    for (const record of [await pending(), await active()]) {
+      withinVersion.mockResolvedValueOnce(9);
+      const advanced = await policies.reconcile(record);
+      expect(advanced).toEqual({
+        ...record,
+        hierarchyVersion: 9,
+        view: { ...record.view, version: record.view.version + 1 },
+      });
+      withinVersion.mockResolvedValueOnce(9);
+      expect(await policies.reconcile(advanced)).toBe(advanced);
+      await expect(policies.reconcile(advanced)).rejects.toMatchObject({ status: 503 });
+    }
+  });
   it('does not trust an older directory version', async () => {
     const record = await active();
     withinVersion.mockResolvedValue(6);
