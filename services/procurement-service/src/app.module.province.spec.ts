@@ -371,10 +371,12 @@ it('keeps API fixture overrides local even when profile validation fails', () =>
     RASTA_PROVINCE_PROFILE: profile,
   });
   const selected = JSON.stringify({ provinceId: 'آزمایش', modules: ['procurement', 'rfq'] });
-  expect(apiEnvironment({ RASTA_PROVINCE_PROFILE: selected }).profile.modules).toEqual([
-    'procurement',
-    'rfq',
-  ]);
+  const enabled = apiEnvironment({ RASTA_PROVINCE_PROFILE: selected });
+  const disabled = apiEnvironment({});
+  expect(Reflect.set(enabled, 'profile', disabled.profile)).toBe(false);
+  expect(Reflect.set(disabled, 'profile', enabled.profile)).toBe(false);
+  expect(enabled.profile.modules).toEqual(['procurement', 'rfq']);
+  expect(disabled.profile.modules).toEqual(['parts']);
   expect(() => apiEnvironment({ RASTA_PROVINCE_PROFILE: '{}' })).toThrow();
   expect(apiEnvironment({}).profile.modules).toEqual(['parts']);
   expect(process.env).toEqual({

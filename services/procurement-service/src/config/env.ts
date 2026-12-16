@@ -567,7 +567,8 @@ export function loadProcurementRuntimeEnv(
   source: NodeJS.ProcessEnv = process.env,
 ): ProcurementRuntimeEnv {
   const profile = loadProvinceProfile(source);
-  return { ...loadProcurementEnv(source), profile };
+  // Keep the validated profile bound to the same ENV token after registration.
+  return Object.freeze({ ...loadProcurementEnv(source), profile });
 }
 
 export function corsOrigins(env: ProcurementEnv): string[] {
