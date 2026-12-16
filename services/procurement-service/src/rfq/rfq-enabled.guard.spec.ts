@@ -46,6 +46,7 @@ import { RfqRepository } from './rfq.repository';
 import { RfqService } from './rfq.service';
 
 const buyer = 'ORG_BUYER';
+const testUserId = 'USR_TEST';
 const supplier = 'ORG_01H00000000000000000000000';
 const otherSupplier = 'ORG_01H00000000000000000000001';
 const rfqId = 'RFQ_01H00000000000000000000000';
@@ -110,6 +111,8 @@ const cancelled: RfqView = {
 function buyerRow(view: RfqView) {
   return {
     ...view,
+    issuedBy: testUserId,
+    cancelledBy: view.status === 'CANCELLED' ? testUserId : null,
     issuedAt: new Date(view.issuedAt),
     quotationClosingAt: new Date(view.quotationClosingAt),
     closedAt: view.closedAt ? new Date(view.closedAt) : null,
@@ -216,7 +219,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
       const roles = [supplier, otherSupplier].includes(organizationId) ? supplierRoles : buyerRoles;
       return {
         sub: 'person',
-        rastaUserId: 'USR_TEST',
+        rastaUserId: testUserId,
         organizationId,
         organizationIds: organizationId === buyer ? tokenOrganizations : [organizationId],
         organizationRoles: roles.map((role) => `${organizationId}:${role}`),
@@ -1211,6 +1214,8 @@ it('keeps invited supplier views redacted and independent of buyer membership ch
       expect(view.id).toBe(rfqId);
       expect(view.criteria).toStrictEqual(issued.criteria);
       expect(view.criteriaDigest).toBe(issued.criteriaDigest);
+      expect(view).not.toHaveProperty('issuedBy');
+      expect(view).not.toHaveProperty('cancelledBy');
       expect(view).not.toHaveProperty('cancelReason');
       expect(view).not.toHaveProperty('invitedSupplierOrganizationIds');
     }
@@ -1489,6 +1494,7 @@ it.each([
     try {
       const initial = {
         ...rfq,
+        issuedBy: testUserId,
         aggregationId,
         productId: 'PRD_TEST',
         totalQuantity: 1,
@@ -1508,12 +1514,13 @@ it.each([
         return initial;
       });
       repository.moveRfq.mockImplementation(
-        (...[_tx, current, next, changes]: Parameters<RfqRepository['moveRfq']>) => ({
-          ...current,
-          ...changes,
-          status: next,
-          version: current.version + 1,
-        }),
+        (...[_tx, current, next, changes]: Parameters<RfqRepository['moveRfq']>) => {
+          // Replay reads the persisted actor, which the HTTP receipt omits.
+          const persisted = { ...current, ...changes, status: next, version: current.version + 1 };
+          repository.findRfq.mockResolvedValue(persisted);
+          repository.lockRfq.mockResolvedValue(persisted);
+          return persisted;
+        },
       );
       repository.buyerRecord.mockImplementation((current: typeof initial) => ({
         rfq: current,
@@ -1545,8 +1552,6 @@ it.each([
       const send = () => api(app, buyer).post(`${detail}/${command}`).send(body);
       const first = await send().expect(200);
       expect(first.body).toMatchObject({ id: rfqId, status, version: initial.version + 1 });
-      repository.findRfq.mockResolvedValue(buyerRow(first.body));
-      repository.lockRfq.mockResolvedValue(buyerRow(first.body));
       await send().expect(200, first.body);
       expect(repository.lockRfq).toHaveBeenCalledWith(tx, buyer, rfqId);
       expect(repository.lockRfq).toHaveBeenCalledTimes(2);
