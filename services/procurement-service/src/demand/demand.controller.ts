@@ -109,7 +109,7 @@ export class DemandController {
       dto,
       201,
       (fence) => this.demands.submit(dto, fence),
-      { project: (stored) => this.demands.replaySubmission(dto, stored) },
+      { project: (stored, targetId) => this.demands.replaySubmission(dto, stored, targetId) },
     );
     return result;
   }

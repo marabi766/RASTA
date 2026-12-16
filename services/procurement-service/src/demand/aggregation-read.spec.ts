@@ -11,13 +11,19 @@ import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
 import type { AggregationSetting, DemandAggregation, DemandRequest } from '../generated/prisma';
-import type { PrismaService } from '../prisma/prisma.service';
+import { EventPublisher } from '../events/publisher';
+import { PrismaService } from '../prisma/prisma.service';
+import { DatabaseClock } from '../shared/clock';
 import { ENV } from '../tokens';
 import { AggregationSettingController } from '../setting/setting.controller';
 import { AggregationSettingRepository } from '../setting/setting.repository';
 import { AggregationSettingService } from '../setting/setting.service';
-import { hashRequest, IdempotencyStore } from '../shared/idempotency';
-import { AggregationController, DemandController } from './demand.controller';
+import { completedTargetToken, hashRequest, IdempotencyStore } from '../shared/idempotency';
+import {
+  AggregationController,
+  DemandController,
+  SUBMIT_DEMAND_ENDPOINT,
+} from './demand.controller';
 import { DemandRepository } from './demand.repository';
 import { DemandService } from './demand.service';
 import { aggregationViewSchema } from './dto';
@@ -148,6 +154,9 @@ async function startApp(
     providers: [
       DemandService,
       ProcurementAccess,
+      { provide: PrismaService, useValue: {} },
+      { provide: DatabaseClock, useValue: {} },
+      { provide: EventPublisher, useValue: {} },
       AggregationSettingService,
       {
         provide: AggregationSettingRepository,
@@ -167,8 +176,11 @@ async function startApp(
               _dto: unknown,
               _status: number,
               _work: unknown,
-              replay: { project(stored: unknown): Promise<unknown> },
-            ) => ({ result: await replay.project(toDemandView(demand)), executed: false }),
+              replay: { project(stored: unknown, targetId: string): Promise<unknown> },
+            ) => ({
+              result: await replay.project(toDemandView(demand), demand.id),
+              executed: false,
+            }),
           ),
         },
       },
@@ -490,15 +502,22 @@ function completedStore(body: object, id: string | undefined, status: number, vi
   const duplicate = Object.assign(new Error('duplicate'), { code: 'P2002' });
   const retained = {
     state: 'COMPLETED',
+    claimToken:
+      body === submit
+        ? completedTargetToken(demand.organizationId, SUBMIT_DEMAND_ENDPOINT, existing, demand.id)
+        : 'unbound',
     expiresAt: new Date('2099-01-01T00:00:00Z'),
     requestHash: hashRequest({ caller: buyer.userId, body: id ? { id, ...body } : body }),
     responseBody: view,
     responseStatus: status,
   };
   const idempotencyKey = {
-    create: jest.fn(async ({ data }: { data: { key: string } }) => {
+    create: jest.fn(async ({ data }: { data: { key: string; claimToken: string } }) => {
       if (data.key === existing) throw duplicate;
     }),
+    updateMany: jest.fn(async (_args: { data: Omit<typeof retained, 'requestHash'> }) => ({
+      count: 1,
+    })),
     findFirst: jest.fn().mockResolvedValue(retained),
     deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
   };
@@ -514,8 +533,106 @@ function completedStore(body: object, id: string | undefined, status: number, vi
     { now: async () => new Date() },
   );
 
-  return { store, existing, transaction, duplicate, idempotencyKey, retained };
+  return { store, existing, transaction, duplicate, idempotencyKey, retained, client };
 }
+
+it('binds identical submissions in successive windows to their own claims across withdrawal', async () => {
+  const { store, client, transaction, idempotencyKey, retained, duplicate } = completedStore(
+    submit,
+    undefined,
+    201,
+    toDemandView(demand),
+  );
+  const app = await startApp(procurementOnly, buyer, { store });
+  try {
+    const api = request(app.getHttpServer());
+    const send = (key: string) => api.post(requests).set('Idempotency-Key', key).send(submit);
+    const repo = jest.mocked(app.get(DemandRepository));
+    const enqueue = jest.fn();
+    const join = jest.fn();
+    const open = {
+      ...issued,
+      productId: submit.productId,
+      status: 'OPEN',
+      closedAt: null,
+      rfqId: null,
+    };
+    const next = {
+      ...open,
+      id: 'AGG_2',
+      openedAt: issued.closesAt,
+      closesAt: cancelled.cancelledAt,
+    };
+    const insertDemand = jest.fn(
+      async (_tx: unknown, data: Parameters<DemandRepository['insertDemand']>[1]) => {
+        return { ...demand, ...data };
+      },
+    );
+    Object.assign(repo, {
+      lockOpenWindow: jest.fn().mockResolvedValueOnce(open).mockResolvedValueOnce(next),
+      insertDemand,
+      join,
+    });
+    Object.assign(app.get(PrismaService), { transaction });
+    Object.assign(app.get(EventPublisher), { enqueue });
+    Object.assign(app.get(DatabaseClock), {
+      now: jest.fn().mockResolvedValueOnce(open.openedAt).mockResolvedValueOnce(next.openedAt),
+    });
+    client.$queryRaw.mockResolvedValue([{ held: 1 }]);
+
+    const submitOnce = async (key: string) => {
+      const response = await send(key).expect(201);
+      const lease = idempotencyKey.create.mock.lastCall![0].data.claimToken;
+      const scope = { organizationId: buyer.organizationId, endpoint: SUBMIT_DEMAND_ENDPOINT, key };
+      expect(idempotencyKey.updateMany).toHaveBeenLastCalledWith({
+        where: { ...scope, claimToken: lease, state: 'IN_PROGRESS' },
+        data: expect.objectContaining({
+          state: 'COMPLETED',
+          claimToken: expect.any(String),
+          responseBody: response.body,
+        }),
+      });
+      const claim = { ...retained, ...idempotencyKey.updateMany.mock.lastCall![0].data };
+      const row = { ...demand, ...insertDemand.mock.lastCall![1] };
+      return { key, lease, claim, row };
+    };
+    const first = await submitOnce('first-window');
+    const second = await submitOnce('second-window');
+    expect(first.row.aggregationId).toBe(open.id);
+    expect(second.row.aggregationId).toBe(next.id);
+    expect(first.row.id).not.toBe(second.row.id);
+    repo.findDemand.mockImplementation(async (id) => {
+      if (id === first.row.id) return { ...withdrawn, id };
+      return id === second.row.id ? second.row : null;
+    });
+    idempotencyKey.create.mockRejectedValue(duplicate);
+    const foreign = completedTargetToken('ORG-B', SUBMIT_DEMAND_ENDPOINT, first.key, first.row.id);
+    for (const [key, claim] of [
+      [first.key, { ...first.claim, responseBody: second.claim.responseBody }],
+      [second.key, { ...second.claim, responseBody: first.claim.responseBody }],
+      [first.key, second.claim],
+      [first.key, { ...first.claim, claimToken: first.lease }],
+      [first.key, { ...first.claim, claimToken: foreign }],
+    ] as const) {
+      idempotencyKey.findFirst.mockResolvedValueOnce(claim);
+      const denied = await send(key).expect(500);
+      expect(denied.body.code).toBe('INTERNAL_ERROR');
+      for (const value of [submit.note, first.row.id, second.row.id])
+        expect(denied.text).not.toContain(value);
+    }
+    expect(repo.findDemand).not.toHaveBeenCalled();
+    for (const { key, claim, row } of [first, second]) {
+      idempotencyKey.findFirst.mockResolvedValueOnce(claim);
+      const replay = await send(key).expect(201);
+      expect(replay.body).toStrictEqual(toDemandView(row));
+    }
+    for (const effect of [insertDemand, join, enqueue, idempotencyKey.updateMany])
+      expect(effect).toHaveBeenCalledTimes(2);
+    expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
+  } finally {
+    await app.close();
+  }
+});
 
 it.each([
   ...commands,

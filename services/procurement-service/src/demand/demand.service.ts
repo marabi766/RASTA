@@ -166,7 +166,7 @@ export class DemandService {
       });
 
       done.opened = opened;
-      return fence.complete(tx, toDemandView(demand));
+      return fence.complete(tx, toDemandView(demand), demand.id);
     });
 
     // Counted once committed: a rolled-back command changed nothing.
@@ -360,11 +360,15 @@ export class DemandService {
     return toDemandView(await this.buyerDemand(id));
   }
 
-  /** Only the locator comes from storage. Immutable terms survive withdrawal, referral and lapse. */
-  async replaySubmission(dto: SubmitDemandDto, stored: unknown): Promise<DemandView> {
+  /** Identical submissions can join different windows. Only the claim identifies this one. */
+  async replaySubmission(
+    dto: SubmitDemandDto,
+    stored: unknown,
+    targetId: string | undefined,
+  ): Promise<DemandView> {
     const parsed = submissionResponse.safeParse(stored);
-    if (!parsed.success) throw inconsistentReplay();
-    const row = await this.buyerDemand(parsed.data.id);
+    if (!parsed.success || !targetId || parsed.data.id !== targetId) throw inconsistentReplay();
+    const row = await this.buyerDemand(targetId);
     if (
       row.submittedBy !== currentActor({ requirePlatformUserId: true }).userId ||
       row.productId !== dto.productId ||
