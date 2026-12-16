@@ -226,10 +226,13 @@ export class DocumentService {
     if (!this.visibleClasses.includes(intent.documentClass))
       throw RastaError.notFound('UploadIntent');
 
-    // A replay of a successful finalize returns what the first one produced,
-    // rather than a conflict. The client cannot tell whether its first request
-    // was lost in the response or never arrived, and the honest answer to both
-    // is the same document (AGENTS.md A-09).
+    // Omission means an unowned document, including on retries.
+    const owner = {
+      ownerResourceType: dto.ownerResourceType ?? null,
+      ownerResourceId: dto.ownerResourceId ?? null,
+    };
+
+    // Only replay the document linked back to this intent for the same owner.
     if (intent.state === 'CONSUMED') {
       if (!intent.consumedDocumentId) {
         throw RastaError.internal('A consumed upload intent names no document');
@@ -238,7 +241,10 @@ export class DocumentService {
       if (!existing) throw RastaError.internal('The document this intent produced is missing');
       if (
         existing.organizationId !== intent.organizationId ||
-        existing.documentClass !== intent.documentClass
+        existing.documentClass !== intent.documentClass ||
+        existing.uploadIntentId !== intent.id ||
+        existing.ownerResourceType !== owner.ownerResourceType ||
+        existing.ownerResourceId !== owner.ownerResourceId
       ) {
         throw RastaError.notFound('UploadIntent');
       }
@@ -373,8 +379,7 @@ export class DocumentService {
         filename: intent.declaredFilename,
         checksum: metadata.etag,
         scanQueuedAt: queuedAt,
-        ownerResourceType: dto.ownerResourceType ?? null,
-        ownerResourceId: dto.ownerResourceId ?? null,
+        ...owner,
         uploadIntentId: intent.id,
         createdBy: actor,
       });
@@ -397,8 +402,7 @@ export class DocumentService {
           // verdict are separate facts now, and the second arrives as
           // `DOCUMENT_SCANNED`.
           scanState: 'PENDING',
-          ownerResourceType: dto.ownerResourceType ?? null,
-          ownerResourceId: dto.ownerResourceId ?? null,
+          ...owner,
           uploadedBy: actor,
           uploadedAt: document.createdAt.toISOString(),
         },

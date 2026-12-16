@@ -10,8 +10,13 @@ import { DocumentService } from './document.service';
 
 const parts = parseProvinceProfile({ provinceId: 'example', modules: ['parts'] });
 const insurance = parseProvinceProfile({ provinceId: 'example', modules: ['insurance'] });
+const uploadIntentId = 'UPI_1';
+const asset = { ownerResourceType: 'ASSET', ownerResourceId: 'ASSET_A' };
 const policy = {
   id: 'DOC_2',
+  uploadIntentId,
+  ownerResourceType: null,
+  ownerResourceId: null,
   organizationId: 'org-a',
   documentClass: 'INSURANCE_POLICY',
   filename: 'policy.pdf',
@@ -29,7 +34,7 @@ const contract = {
   filename: 'contract.pdf',
 } as const;
 const intent = {
-  id: 'UPI_1',
+  id: uploadIntentId,
   organizationId: policy.organizationId,
   documentClass: policy.documentClass,
   state: 'ISSUED',
@@ -175,7 +180,20 @@ describe('provincial document selection', () => {
       }),
   );
 
-  it('cannot replay a visible intent against a hidden or foreign result', () =>
+  const owned = { ...contract, ...asset };
+  it.each([
+    { mismatch: 'hidden class', row: { ...policy, id: contract.id }, request: {} },
+    { mismatch: 'foreign tenant', row: { ...contract, organizationId: 'org-b' }, request: {} },
+    { mismatch: 'different intent', row: { ...owned, uploadIntentId: 'UPI_2' }, request: asset },
+    { mismatch: 'changed owner ID', row: owned, request: { ...asset, ownerResourceId: 'ASSET_B' } },
+    {
+      mismatch: 'changed owner type',
+      row: owned,
+      request: { ...asset, ownerResourceType: 'ORDER' },
+    },
+    { mismatch: 'omitted owner', row: owned, request: {} },
+    { mismatch: 'added owner', row: contract, request: asset },
+  ])('conceals the consumed document on replay with $mismatch', ({ row, request }) =>
     asUser(async () => {
       const { service, uploadIntent, document, expectNoEffects } = setup();
       uploadIntent.findUnique.mockResolvedValue({
@@ -184,17 +202,13 @@ describe('provincial document selection', () => {
         state: 'CONSUMED',
         consumedDocumentId: contract.id,
       });
-      for (const row of [
-        { ...policy, id: contract.id },
-        { ...contract, organizationId: 'org-b' },
-      ]) {
-        document.findUnique.mockResolvedValue(row);
-        await expect(service.finalize({ uploadIntentId: intent.id })).rejects.toMatchObject({
-          status: 404,
-        });
-      }
+      document.findUnique.mockResolvedValue(row);
+      await expect(service.finalize({ uploadIntentId, ...request })).rejects.toMatchObject({
+        status: 404,
+      });
       expectNoEffects();
-    }));
+    }),
+  );
 
   it('still enforces tenant ownership with insurance enabled', () =>
     asUser(async () => {
@@ -226,13 +240,14 @@ describe('provincial document selection', () => {
     }, 'AUDITOR'));
 
   it.each([
-    { row: contract, profile: parts },
-    { row: policy, profile: insurance },
+    { row: owned, profile: parts, request: asset },
+    { row: policy, profile: insurance, request: {} },
   ])(
     'keeps $row.documentClass readable, signable and replayable when available',
-    ({ row, profile }) =>
+    ({ row, profile, request }) =>
       asUser(async () => {
-        const { service, document, uploadIntent, storage, enqueue } = setup(profile);
+        const { service, document, uploadIntent, storage, enqueue, expectNoEffects } =
+          setup(profile);
         document.findUnique.mockResolvedValue(row);
         uploadIntent.findUnique.mockResolvedValue({
           ...intent,
@@ -241,10 +256,12 @@ describe('provincial document selection', () => {
           consumedDocumentId: row.id,
         });
         await expect(service.get(row.id)).resolves.toMatchObject({ filename: row.filename });
-        await expect(service.finalize({ uploadIntentId: intent.id })).resolves.toMatchObject({
+        await expect(service.finalize({ uploadIntentId, ...request })).resolves.toMatchObject({
           id: row.id,
+          ownerResourceType: row.ownerResourceType,
+          ownerResourceId: row.ownerResourceId,
         });
-        expect(enqueue).not.toHaveBeenCalled();
+        expectNoEffects();
         await expect(service.createDownloadUrl(row.id)).resolves.toMatchObject({
           downloadUrl: 'signed-get',
         });
