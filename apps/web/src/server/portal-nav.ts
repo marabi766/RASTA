@@ -226,10 +226,16 @@ export function portalNavForSession(
     canReadSuppliers: canReadSuppliers(roles),
     canReadReturns: canReadReturns(read),
     canReadDemands,
-    ...(discovery ? { discoveryContext: contextTagFor(env.WEB_SESSION_SECRET, organization) } : {}),
-    canReadBuyerRfqs:
-      canReadDemands || roles.some((role) => env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES.includes(role)),
-    canReadSupplierInvitations:
-      roles.some((role) => env.WEB_PROCUREMENT_SUPPLIER_ROLES.includes(role)),
+    ...(discovery
+      ? {
+          discoveryContext: contextTagFor(env.WEB_SESSION_SECRET, organization),
+          canReadBuyerRfqs:
+            canReadDemands ||
+            roles.some((role) => env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES.includes(role)),
+          canReadSupplierInvitations: roles.some((role) =>
+            env.WEB_PROCUREMENT_SUPPLIER_ROLES.includes(role),
+          ),
+        }
+      : {}),
   }).filter((item) => provincePageEnabled(item.href));
 }
