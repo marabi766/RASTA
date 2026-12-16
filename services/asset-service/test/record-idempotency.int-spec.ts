@@ -16,6 +16,7 @@ import {
   AssetController,
   ATTACH_DOCUMENT_ENDPOINT,
   RECORD_INSPECTION_ENDPOINT,
+  RECORD_POLICY_ENDPOINT,
 } from '../src/asset/asset.controller';
 import { IdempotencyStore } from '../src/asset/idempotency';
 import { InsuranceService } from '../src/insurance/insurance.service';
@@ -560,6 +561,38 @@ describe('recording an insurance policy, an inspection or a document reference u
       expect(JSON.stringify(operator.body)).not.toContain(first.body.id);
       expect(await rows(route, assetId)).toEqual([first.body.id]);
     });
+  });
+
+  it('rejects a changed policy countdown or legacy receipt without duplicating effects', async () => {
+    const route = ROUTES[0]!;
+    const assetId = await machine();
+    const body = route.body({ validTo: new Date(Date.now() + 30 * day).toISOString() });
+    const k = key();
+    const submit = () => post(route.path(assetId), body, k);
+    const first = await submit().expect(201);
+    const before = await footprint(route);
+    for (const data of [
+      { responseBody: { ...first.body, daysUntilExpiry: 999999 } },
+      { responseBody: first.body, claimToken: 'legacy-claim-token' },
+    ]) {
+      const changed = await asActor(manager, () =>
+        prisma.client.idempotencyKey.updateMany({
+          where: {
+            organizationId: org.a,
+            endpoint: RECORD_POLICY_ENDPOINT,
+            key: k,
+            state: 'COMPLETED',
+          },
+          data,
+        }),
+      );
+      expect(changed.count).toBe(1);
+      const rejected = await submit().expect(503);
+      expect(rejected.body.code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(rejected.text).not.toContain(first.body.id);
+      expect(rejected.text).not.toContain(first.body.premiumMinor);
+    }
+    expect(await footprint(route)).toEqual(before);
   });
 
   it('rejects a substituted inspection ID or countdown without recording or publishing again', async () => {

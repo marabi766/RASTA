@@ -19,6 +19,7 @@ import {
   CREATED_STATUS,
   IdempotencyStore,
   RECORD_INSPECTION_ENDPOINT,
+  RECORD_POLICY_ENDPOINT,
   requiredIdempotencyKey,
 } from './idempotency';
 import { InsuranceService } from '../insurance/insurance.service';
@@ -67,8 +68,12 @@ import {
 } from './dto';
 
 /** Route templates for Idempotency-Key storage. Record requests also hash the asset id. */
-export { ATTACH_DOCUMENT_ENDPOINT, CREATE_ASSET_ENDPOINT, RECORD_INSPECTION_ENDPOINT };
-export const RECORD_POLICY_ENDPOINT = 'POST /v1/assets/{id}/insurance-policies';
+export {
+  ATTACH_DOCUMENT_ENDPOINT,
+  CREATE_ASSET_ENDPOINT,
+  RECORD_INSPECTION_ENDPOINT,
+  RECORD_POLICY_ENDPOINT,
+};
 
 const IDEMPOTENCY_KEY_HEADER = {
   name: 'Idempotency-Key',
@@ -88,7 +93,7 @@ const IDEMPOTENT_RECORD_DESCRIPTION =
   'IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being ' +
   'processed waits for its answer, and past a few seconds answers 409 CONFLICT with ' +
   'Retry-After. Missing or transferred assets return 404 before key lookup and on replay. ' +
-  'A stored response that cannot be verified against the original record returns 503.';
+  'A missing or invalid response binding or an unverifiable record returns 503.';
 
 const IDEMPOTENT_ATTACH_DESCRIPTION =
   'Requires an `Idempotency-Key` (#169): without one, or with one outside 8 to 255 ' +
@@ -361,9 +366,9 @@ export class AssetController {
       // The asset is part of the request: the same key and body on another
       // asset must be refused, not answered with the first asset's policy.
       { assetId: id, ...dto },
-      201,
+      CREATED_STATUS,
       (fence) => this.insurance.recordPolicy(id, dto, fence),
-      (stored) => this.insurance.replayPolicy(id, dto, stored),
+      (stored, binding) => this.insurance.replayPolicy(id, dto, stored, key, binding),
     );
     return result;
   }

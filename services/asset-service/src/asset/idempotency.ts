@@ -11,12 +11,14 @@ export { IN_FLIGHT_WAIT_MS };
 
 export const CREATE_ASSET_ENDPOINT = 'POST /v1/assets';
 export const ATTACH_DOCUMENT_ENDPOINT = 'POST /v1/assets/{id}/documents';
+export const RECORD_POLICY_ENDPOINT = 'POST /v1/assets/{id}/insurance-policies';
 export const RECORD_INSPECTION_ENDPOINT = 'POST /v1/assets/{id}/inspections';
 export const CREATED_STATUS = 201;
 
 const RESPONSE_BINDINGS = {
   [CREATE_ASSET_ENDPOINT]: 'registration-v1',
   [ATTACH_DOCUMENT_ENDPOINT]: 'attachment-v1',
+  [RECORD_POLICY_ENDPOINT]: 'policy-v1',
   [RECORD_INSPECTION_ENDPOINT]: 'inspection-v1',
 } as const;
 type BoundEndpoint = keyof typeof RESPONSE_BINDINGS;

@@ -13,7 +13,11 @@ import { Prisma } from '../generated/prisma';
 import { ClaimService } from '../insurance/claim.service';
 import { InsuranceService } from '../insurance/insurance.service';
 import { TENANT_SCOPED_MODELS } from '../prisma/prisma.service';
-import { AssetController, RECORD_INSPECTION_ENDPOINT } from './asset.controller';
+import {
+  AssetController,
+  RECORD_INSPECTION_ENDPOINT,
+  RECORD_POLICY_ENDPOINT,
+} from './asset.controller';
 import { AssetRepository } from './asset.repository';
 import { AssetService } from './asset.service';
 import { hashRequest, IdempotencyStore } from './idempotency';
@@ -394,6 +398,9 @@ const inspectionTerms = {
 describe.each([
   {
     path: 'insurance-policies',
+    endpoint: RECORD_POLICY_ENDPOINT,
+    version: 'policy-v1',
+    otherId: 'INS_01J0000000000000000000000B',
     terms: policyTerms,
     snapshot: { id: CLAIM.policyId, ...policyTerms, status: 'ACTIVE' },
     columns: {
@@ -416,13 +423,18 @@ describe.each([
   },
   {
     path: 'inspections',
+    endpoint: RECORD_INSPECTION_ENDPOINT,
+    version: 'inspection-v1',
+    otherId: 'INP_01J0000000000000000000000B',
     terms: inspectionTerms,
     snapshot: { id: 'INP_1', ...inspectionTerms },
     columns: { inspectedAt: new Date(inspectionTerms.inspectedAt) },
     mismatches: [{ notes: 'private' }, { result: 'FAILED' }, { centerName: null }],
     corruptRows: [{ certificateNo: 'other' }, { notes: null }, { result: 'FAILED' }],
   },
-])('$path record replay', ({ path, terms, snapshot, columns, mismatches, corruptRows }) => {
+])('$path record replay', (fixture) => {
+  const { path, endpoint, version, otherId, terms, snapshot, columns, mismatches, corruptRows } =
+    fixture;
   let app: INestApplication;
   const asset = { id: 'AST_1', organizationId: 'org-a' };
   const dto = { ...terms, documentId: DOCUMENT.documentId };
@@ -432,18 +444,15 @@ describe.each([
     organizationId: asset.organizationId,
     createdBy: 'user-sample',
   };
-  const binding =
-    path === 'inspections'
-      ? `inspection-v1:${hashRequest({
-          organizationId: scope.organizationId,
-          caller: scope.createdBy,
-          endpoint: RECORD_INSPECTION_ENDPOINT,
-          key: KEY,
-          request: { assetId: asset.id, ...dto },
-          status: 201,
-          view,
-        })}`
-      : undefined;
+  const binding = `${version}:${hashRequest({
+    organizationId: scope.organizationId,
+    caller: scope.createdBy,
+    endpoint,
+    key: KEY,
+    request: { assetId: asset.id, ...dto },
+    status: 201,
+    view,
+  })}`;
   const completion = { kind: 'REPLAY', status: 201, body: view, binding } as const;
   const row = {
     ...snapshot,
@@ -479,10 +488,20 @@ describe.each([
     provinceId: 'example',
     modules: ['insurance'],
   });
-  const store = new IdempotencyStore({} as never, {
+  const readCompletion = jest.fn();
+  const claimDb = {
+    client: { idempotencyKey: { findFirst: readCompletion } },
+    transaction: (work: (client: object) => Promise<unknown>) =>
+      work({
+        $queryRaw: jest.fn(),
+        idempotencyKey: { create: jest.fn().mockRejectedValue({ code: 'P2002' }) },
+      }),
+  };
+  const store = new IdempotencyStore(claimDb as never, {
     ASSET_IDEMPOTENCY_TTL_HOURS: 24,
     ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
   });
+  const readClaim = store.claim.bind(store);
   const claim = jest.spyOn(store, 'claim');
   const retry = (body: object = dto) =>
     request(app.getHttpServer())
@@ -577,34 +596,55 @@ describe.each([
     expect(transaction).not.toHaveBeenCalled();
   });
 
-  if (path === 'inspections') {
-    it('replays the original countdown even when the certificate expires during the retry window', async () => {
-      const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2025-12-31T23:30:00Z'));
+  describe('committed response binding', () => {
+    it('replays the original countdown across expiry without duplicating effects', async () => {
+      const halfHour = 30 * 60 * 1000;
+      const expiry = Date.now() + halfHour;
+      const body = { ...dto, validTo: new Date(expiry).toISOString() };
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(expiry - halfHour);
       try {
         claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-token' });
-        const first = await retry().expect(201);
+        const first = await retry(body).expect(201);
         expect(first.body.daysUntilExpiry).toBe(1);
         const [{ where, data }] = updateMany.mock.calls[0];
         expect(where).toMatchObject({
           organizationId: scope.organizationId,
-          endpoint: RECORD_INSPECTION_ENDPOINT,
+          endpoint,
           key: KEY,
           state: 'IN_PROGRESS',
           claimToken: 'test-token',
         });
         expect(data).toMatchObject({
           state: 'COMPLETED',
-          claimToken: expect.stringMatching(/^inspection-v1:[0-9a-f]{64}$/),
+          claimToken: expect.stringMatching(new RegExp(`^${version}:[0-9a-f]{64}$`)),
           responseStatus: 201,
           responseBody: first.body,
         });
-        clock.mockReturnValue(Date.parse('2026-01-01T00:30:00Z'));
-        claim.mockResolvedValueOnce({
-          ...completion,
-          body: data.responseBody,
-          binding: data.claimToken,
+        clock.mockReturnValue(expiry + halfHour);
+        const completed = {
+          ...data,
+          requestHash: hashRequest({
+            caller: scope.createdBy,
+            body: { assetId: asset.id, ...body },
+          }),
+        };
+        readCompletion.mockResolvedValueOnce(completed);
+        claim.mockImplementationOnce(readClaim);
+        await retry(body).expect(201, first.body);
+        expect(readCompletion).toHaveBeenCalledWith({
+          where: { organizationId: scope.organizationId, endpoint, key: KEY },
         });
-        await retry().expect(201, first.body);
+        // Even a countdown that matches the retry clock was never issued.
+        readCompletion.mockResolvedValueOnce({
+          ...completed,
+          responseBody: { ...first.body, daysUntilExpiry: 0 },
+        });
+        claim.mockImplementationOnce(readClaim);
+        await retry(body).expect(503);
+        expect(findFirst).toHaveBeenCalledTimes(1);
+        expect(create).toHaveBeenCalledTimes(1);
+        expect(repository.enqueueEvent).toHaveBeenCalledTimes(1);
+        expect(assets.appendTimeline).toHaveBeenCalledTimes(1);
         expect(transaction).toHaveBeenCalledTimes(1);
         expect(updateMany).toHaveBeenCalledTimes(1);
       } finally {
@@ -613,13 +653,13 @@ describe.each([
     });
 
     it('rejects a complete snapshot and binding copied from a different key', async () => {
-      await retry().set('Idempotency-Key', 'another-inspection-key').expect(503);
+      await retry().set('Idempotency-Key', 'another-record-key').expect(503);
       expect(findFirst).not.toHaveBeenCalled();
       expect(transaction).not.toHaveBeenCalled();
     });
 
-    it('rejects another real inspection with identical owner, creator, document and terms', async () => {
-      const id = 'INP_01J0000000000000000000000B';
+    it('rejects a substituted record ID even when all other fields match', async () => {
+      const id = otherId;
       findFirst.mockResolvedValue({ ...row, id });
       claim.mockResolvedValue({ ...completion, body: { ...view, id } });
       const rejected = await retry().expect(503);
@@ -633,14 +673,18 @@ describe.each([
       for (const daysUntilExpiry of [view.daysUntilExpiry + 1, 999999]) {
         claim.mockResolvedValueOnce({ ...completion, body: { ...view, daysUntilExpiry } });
         const rejected = await retry().expect(503);
+        expect(rejected.body.code).toBe('UPSTREAM_UNAVAILABLE');
         expect(rejected.text).not.toContain(view.id);
+        expect(rejected.text).not.toContain(policyTerms.premiumMinor);
       }
+      claim.mockResolvedValueOnce({ ...completion, binding: undefined });
+      await retry().expect(503);
       claim.mockResolvedValueOnce({ ...completion, binding: 'legacy-claim-token' });
       await retry().expect(503);
       expect(findFirst).not.toHaveBeenCalled();
       expect(transaction).not.toHaveBeenCalled();
     });
-  }
+  });
 
   it('replays the actual fenced 201 without a second write', async () => {
     const body = {
