@@ -20,7 +20,8 @@ import {
 } from '@/lib/transaction-dispute-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { sessionAuthority, tenantCredential } from './session-organization';
+import { disputePartyTag } from './dispute-replay';
 import { transactionIdentity, transactionReader } from './transaction-access';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
@@ -178,6 +179,20 @@ export interface DisputeViewer {
   readonly organizationId: string | null;
 }
 
+function canActForPayer(
+  viewer: DisputeViewer | null,
+  payer: string,
+  command: DisputeCommand,
+): boolean {
+  if (!viewer?.organizationId || !viewer.roles) return false;
+  const { roles } = viewer;
+  return (
+    !roles.includes(NEVER_ROLE) &&
+    DISPUTE_COMMAND_ROLES[command].some((role) => roles.includes(role)) &&
+    (viewer.organizationId === payer || PLATFORM_ROLES.some((role) => roles.includes(role)))
+  );
+}
+
 /**
  * The commands worth drawing a form for. **UX, not access control**: hiding a
  * form refuses nobody, and economic-service decides on every request. It
@@ -205,17 +220,12 @@ export function disputeCommandsFor(
   >,
   viewer: DisputeViewer,
 ): readonly DisputeCommand[] {
-  const { roles } = viewer;
-  if (roles === null || roles.includes(NEVER_ROLE)) return [];
   if (disputedThroughOrder(transaction) !== null) return [];
-  const platform = PLATFORM_ROLES.some((role) => roles.includes(role));
-  const commitsPayer = platform || viewer.organizationId === transaction.organizationId;
 
   return DISPUTE_COMMANDS.filter(
     (command) =>
       DISPUTE_FROM_STATES[command].includes(transaction.status) &&
-      DISPUTE_COMMAND_ROLES[command].some((role) => roles.includes(role)) &&
-      commitsPayer &&
+      canActForPayer(viewer, transaction.organizationId, command) &&
       // A resolution must name the dispute it decides; with none to name, none is offered.
       (command !== 'RESOLVE_DISPUTE' || transaction.disputeId !== null),
   );
@@ -322,7 +332,7 @@ export function boundDisputeRequest(
   disputeId: string | null,
 ): DisputeCommandRequest | null {
   if (request.command !== 'RESOLVE_DISPUTE') return request;
-  if (disputeId === null) return null;
+  if (!disputeId?.trim()) return null;
   return { ...request, body: { ...request.body, disputeId } };
 }
 
@@ -345,14 +355,37 @@ export const DISPUTE_FIELD_MAPPING: FieldMapping<DisputeField> = {
   fallback: 'این درخواست پذیرفته نشد. صفحه را تازه کنید و وضعیت تراکنش را ببینید.',
 };
 
-/**
- * What a confirmed answer must look like: this transaction, in a state the
- * command leads to. A replay answers with the stored result, which is that same
- * state, so a 2xx that shows anything else cannot be told from "maybe" and is
- * unconfirmed (`writeThroughGateway`).
- */
-const answerSchema = (transactionId: string, command: DisputeCommand) =>
-  z.object({ id: z.literal(transactionId), status: z.enum(DISPUTE_TARGET_STATES[command]) });
+type DisputeWrite = DisputeCommandRequest & { readonly partyTag?: string | undefined };
+
+/** Fresh and stored answers must prove the same parties and the same decision. */
+const answerSchema = (
+  session: WebSession,
+  transactionId: string,
+  request: DisputeWrite,
+  submissionId: string,
+) =>
+  z
+    .object({
+      ...transactionIdentity,
+      id: z.literal(transactionId),
+      status: z.enum(DISPUTE_TARGET_STATES[request.command]),
+      disputeId: z.string().regex(/\S/),
+      resolvedDisputeId: z.string().regex(/\S/).nullable(),
+    })
+    .refine((answer) => {
+      if (
+        !canActForPayer(sessionAuthority(session), answer.organizationId, request.command) ||
+        request.partyTag !== disputePartyTag(submissionId, answer)
+      )
+        return false;
+      // A reopened dispute may still name the previous resolution (D-060).
+      if (request.command === 'DISPUTE') return answer.disputeId !== answer.resolvedDisputeId;
+      return (
+        answer.disputeId === request.body.disputeId &&
+        answer.resolvedDisputeId === request.body.disputeId
+      );
+    })
+    .transform(({ id, status }) => ({ id, status }));
 
 export type DisputeCommandResult = Exclude<
   WriteResult<{ id: string; status: string }, DisputeField>,
@@ -362,7 +395,7 @@ export type DisputeCommandResult = Exclude<
 export async function issueDisputeCommand(
   session: WebSession,
   transactionId: string,
-  request: DisputeCommandRequest,
+  request: DisputeWrite,
   submissionId: string,
   fetchImpl?: typeof fetch,
 ): Promise<DisputeCommandResult> {
@@ -370,7 +403,7 @@ export async function issueDisputeCommand(
     path: `/v1/transactions/${encodeURIComponent(transactionId)}/${COMMAND_PATHS[request.command]}`,
     body: request.body,
     submissionId,
-    schema: answerSchema(transactionId, request.command),
+    schema: answerSchema(session, transactionId, request, submissionId),
     mapping: DISPUTE_FIELD_MAPPING,
     fetchImpl,
   });

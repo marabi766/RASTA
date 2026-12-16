@@ -229,7 +229,14 @@ describe('the dispute state, as the record says it', () => {
       />,
     );
     expect(mint).toHaveBeenCalledTimes(1);
-    expect(mint).toHaveBeenCalledWith({ transactionId: 'TXN_1', disputeId: 'TXD_A' });
+    expect(mint).toHaveBeenCalledWith({
+      transactionId: 'TXN_1',
+      disputeId: 'TXD_A',
+      parties: {
+        organizationId: DISPUTED.organizationId,
+        counterpartyOrganizationId: DISPUTED.counterpartyOrganizationId,
+      },
+    });
   });
 
   it('binds an opening dispute to no dispute at all', () => {
@@ -244,7 +251,14 @@ describe('the dispute state, as the record says it', () => {
         sessionMaxAgeSeconds={SESSION_MAX_AGE}
       />,
     );
-    expect(mint).toHaveBeenCalledWith({ transactionId: 'TXN_1', disputeId: null });
+    expect(mint).toHaveBeenCalledWith({
+      transactionId: 'TXN_1',
+      disputeId: null,
+      parties: {
+        organizationId: DISPUTED.organizationId,
+        counterpartyOrganizationId: DISPUTED.counterpartyOrganizationId,
+      },
+    });
   });
 
   it('resolved: the reason, when it was decided and the decision, each under its own name (#322, D-060)', async () => {

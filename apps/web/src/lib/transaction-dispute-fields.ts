@@ -166,16 +166,26 @@ export function disputedThroughOrder(transaction: {
  */
 export interface DisputeTarget {
   readonly transactionId: string;
+  readonly parties: DisputeParties;
   /** The dispute a resolution decides; null for opening one, which decides none. */
   readonly disputeId: string | null;
 }
 
+export interface DisputeParties {
+  readonly organizationId: string;
+  readonly counterpartyOrganizationId: string | null;
+}
+
 export function disputeTargetOf(
-  transaction: { readonly id: string; readonly disputeId: string | null },
+  transaction: DisputeParties & { readonly id: string; readonly disputeId: string | null },
   command: DisputeCommand,
 ): DisputeTarget {
   return {
     transactionId: transaction.id,
+    parties: {
+      organizationId: transaction.organizationId,
+      counterpartyOrganizationId: transaction.counterpartyOrganizationId,
+    },
     disputeId: command === 'RESOLVE_DISPUTE' ? transaction.disputeId : null,
   };
 }

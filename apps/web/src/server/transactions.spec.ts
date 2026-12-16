@@ -15,6 +15,7 @@ import {
   type Transaction,
 } from './transactions';
 import { tokenAuthority } from './realm-roles';
+import { disputePartyTag } from './dispute-replay';
 import type { WebSession } from './session';
 import { pinnedTokens } from '@/test/session-token';
 import { actingAccessToken } from '@/test/session-token';
@@ -447,14 +448,30 @@ describe('parsing a command', () => {
 });
 
 describe('issuing a command', () => {
+  const platform = {
+    ...SESSION,
+    ...pinnedTokens(actingAccessToken('ORG_PLATFORM', ['UNION_ADMIN'])),
+  };
   const DISPUTE = { command: 'DISPUTE' as const, body: { reason: 'ده نویسهٔ کامل اینجا' } };
   const RESOLVE = {
     command: 'RESOLVE_DISPUTE' as const,
-    body: { resolution: 'تحویل تأیید شد و اعتراض برطرف شد' },
+    body: { resolution: 'تحویل تأیید شد و اعتراض برطرف شد', disputeId: 'TXD_A' },
   };
 
-  const send = (fetchImpl: jest.Mock, request: typeof DISPUTE | typeof RESOLVE = DISPUTE) =>
-    issueDisputeCommand(SESSION, TXN, request, SUBMISSION, fetchImpl as unknown as typeof fetch);
+  const opened = { ...WIRE, status: 'DISPUTED', disputeId: 'TXD_A' };
+  const resolved = { ...opened, status: 'PENDING_SETTLEMENT', resolvedDisputeId: 'TXD_A' };
+  const send = (
+    fetchImpl: jest.Mock,
+    request: typeof DISPUTE | typeof RESOLVE = DISPUTE,
+    session = request.command === 'DISPUTE' ? SESSION : platform,
+  ) =>
+    issueDisputeCommand(
+      session,
+      TXN,
+      { ...request, partyTag: disputePartyTag(SUBMISSION, WIRE) },
+      SUBMISSION,
+      fetchImpl as unknown as typeof fetch,
+    );
 
   it('has a path for every command', () => {
     expect(DISPUTE_COMMAND_TABLE).toEqual([
@@ -471,9 +488,12 @@ describe('issuing a command', () => {
   ])(
     'posts %j to its path with the submission id as the Idempotency-Key',
     async (request, path, target) => {
-      const fetchImpl = jest.fn(async () => jsonResponse(200, { ...WIRE, status: target }));
-      const result = await send(fetchImpl, request);
-      expect(result).toMatchObject({ kind: 'CREATED', data: { id: TXN, status: target } });
+      const answer = request.command === 'DISPUTE' ? opened : resolved;
+      const fetchImpl = jest.fn(async () => jsonResponse(200, { ...answer, status: target }));
+      for (const result of [await send(fetchImpl, request), await send(fetchImpl, request)]) {
+        expect(result.kind).toBe('CREATED');
+        if (result.kind === 'CREATED') expect(result.data).toEqual({ id: TXN, status: target });
+      }
       const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
       expect(url).toBe(`http://gateway.test:3000/v1/transactions/${TXN}/${path}`);
       expect(init.method).toBe('POST');
@@ -485,32 +505,70 @@ describe('issuing a command', () => {
   it.each(['DISPUTED', 'SETTLED', 'REFUNDED'])(
     'reads a resolution answered %s as unconfirmed: no resolution leaves it there',
     async (status) => {
-      const fetchImpl = jest.fn(async () => jsonResponse(200, { ...WIRE, status }));
+      const fetchImpl = jest.fn(async () => jsonResponse(200, { ...resolved, status }));
       expect(await send(fetchImpl, RESOLVE)).toMatchObject({ kind: 'UNKNOWN_OUTCOME' });
     },
   );
 
-  it('sends the same key again on a retry, so the service replays rather than acting twice', async () => {
-    const fetchImpl = jest.fn(async () => jsonResponse(200, { ...WIRE, status: 'DISPUTED' }));
-    await send(fetchImpl);
-    await send(fetchImpl);
-    const keys = fetchImpl.mock.calls.map(
-      (args) =>
-        (((args as unknown[])[1] as RequestInit).headers as Record<string, string>)[
-          'idempotency-key'
-        ],
+  it('allows the previous resolution to remain on a newly opened dispute', async () => {
+    const fetchImpl = jest.fn(async () =>
+      jsonResponse(200, { ...opened, resolvedDisputeId: 'TXD_PRIOR' }),
     );
-    expect(keys).toEqual([SUBMISSION, SUBMISSION]);
+    expect(await send(fetchImpl)).toMatchObject({ kind: 'CREATED' });
+  });
+
+  it('cannot confirm a legacy submission without signed parties', async () => {
+    const result = await issueDisputeCommand(SESSION, TXN, DISPUTE, SUBMISSION, async () =>
+      jsonResponse(200, opened),
+    );
+    expect(result).toMatchObject({ kind: 'UNKNOWN_OUTCOME' });
   });
 
   it.each([
-    ['another transaction', { ...WIRE, id: 'TXN_OTHER', status: 'DISPUTED' }],
-    ['the wrong state', { ...WIRE, status: 'HELD' }],
-    ['not a transaction', { nope: true }],
-  ])('reads a 2xx showing %s as unconfirmed, never as done', async (_name, body) => {
-    expect(await send(jest.fn(async () => jsonResponse(200, body)))).toMatchObject({
-      kind: 'UNKNOWN_OUTCOME',
-    });
+    ['another transaction', DISPUTE, { ...opened, id: 'TXN_OTHER' }],
+    ['the wrong state', DISPUTE, { ...opened, status: 'HELD' }],
+    ['not a transaction', DISPUTE, { nope: true }],
+    ['no dispute', DISPUTE, { ...opened, disputeId: null }],
+    ['empty dispute', DISPUTE, { ...opened, disputeId: '' }],
+    ['blank dispute', DISPUTE, { ...opened, disputeId: '   ' }],
+    ['already decided', DISPUTE, { ...opened, resolvedDisputeId: 'TXD_A' }],
+    ['missing decision field', DISPUTE, { ...opened, resolvedDisputeId: undefined }],
+    ['other payer', DISPUTE, { ...opened, organizationId: 'ORG_OTHER' }],
+    ['other payee', DISPUTE, { ...opened, counterpartyOrganizationId: 'ORG_OTHER' }],
+    ['absent payee', DISPUTE, { ...opened, counterpartyOrganizationId: null }],
+    ['missing payee field', DISPUTE, { ...opened, counterpartyOrganizationId: undefined }],
+    ['platform, other payer', RESOLVE, { ...resolved, organizationId: 'ORG_OTHER' }],
+    ['platform, other payee', RESOLVE, { ...resolved, counterpartyOrganizationId: 'ORG_OTHER' }],
+    ['other dispute', RESOLVE, { ...resolved, disputeId: 'TXD_B' }],
+    ['other decision', RESOLVE, { ...resolved, resolvedDisputeId: 'TXD_B' }],
+    ['unattributed decision', RESOLVE, { ...resolved, resolvedDisputeId: null }],
+    [
+      'matching ids for another dispute',
+      RESOLVE,
+      { ...resolved, disputeId: 'TXD_B', resolvedDisputeId: 'TXD_B' },
+    ],
+  ] as const)('leaves fresh and replayed 200s unconfirmed for %s', async (_name, request, body) => {
+    const fetchImpl = jest.fn<Promise<Response>, [unknown, RequestInit]>(async () =>
+      jsonResponse(200, body),
+    );
+    for (const result of [await send(fetchImpl, request), await send(fetchImpl, request)]) {
+      expect(result).toMatchObject({ kind: 'UNKNOWN_OUTCOME' });
+    }
+    expect(
+      fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers).get('idempotency-key')),
+    ).toEqual([SUBMISSION, SUBMISSION]);
+  });
+
+  it.each([
+    ['payee', DISPUTE, WIRE.counterpartyOrganizationId, ['ORGANIZATION_ADMIN']],
+    ['payer resolving', RESOLVE, WIRE.organizationId, ['ORGANIZATION_ADMIN']],
+    ['auditor', RESOLVE, WIRE.organizationId, ['SYSTEM_ADMIN', 'AUDITOR']],
+  ] as const)('cannot confirm a matching answer for a %s', async (_name, request, org, roles) => {
+    const session = { ...SESSION, ...pinnedTokens(actingAccessToken(org, [...roles])) };
+    const fetchImpl = jest.fn(async () =>
+      jsonResponse(200, request.command === 'DISPUTE' ? opened : resolved),
+    );
+    expect(await send(fetchImpl, request, session)).toMatchObject({ kind: 'UNKNOWN_OUTCOME' });
   });
 
   it('says a state that moved meanwhile in fixed Persian, never the service’s sentence', async () => {
