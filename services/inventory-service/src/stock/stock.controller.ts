@@ -100,6 +100,7 @@ export class StockController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<StockChangeView> {
     const request = idempotentRequest(headers);
+    await this.stock.assertCanReceive(dto.warehouseId);
     const keyHash = commandKeyHash(RECEIVE_STOCK_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<StockChangeView>(
       RECEIVE_STOCK_ENDPOINT,
@@ -138,6 +139,7 @@ export class StockController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<StockChangeView> {
     const request = idempotentRequest(headers);
+    await this.stock.assertCanAdjust(dto.stockItemId);
     const keyHash = commandKeyHash(ADJUST_STOCK_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<StockChangeView>(
       ADJUST_STOCK_ENDPOINT,

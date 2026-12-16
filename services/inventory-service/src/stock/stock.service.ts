@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
-import { InventoryAccess } from '../access/access';
+import { InventoryAccess, type Acting } from '../access/access';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { ExpiryBacklog, ReservationExpiry } from '../reservation/expiry';
 import type { Command } from '../shared/command';
@@ -44,13 +44,32 @@ export class StockService {
 
   // -- commands -----------------------------------------------------------------------------
 
+  /** Check the warehouse before key access and again on execution, including first receipts. */
+  async assertCanReceive(warehouseId: string): Promise<Acting> {
+    const acting = this.access.assertOperator();
+    const warehouse = await this.warehouses.find(acting.organizationId, warehouseId);
+    if (
+      !warehouse ||
+      warehouse.organizationId !== acting.organizationId ||
+      warehouse.id !== warehouseId
+    ) {
+      throw RastaError.notFound('Warehouse', warehouseId);
+    }
+    return acting;
+  }
+
+  /** Check ownership before key access. Execution still locks the tenant's item independently. */
+  async assertCanAdjust(stockItemId: string): Promise<void> {
+    const { organizationId } = this.access.assertOperator();
+    const item = await this.stock.findItem(organizationId, stockItemId);
+    if (!item || item.organizationId !== organizationId || item.id !== stockItemId) {
+      throw RastaError.notFound('StockItem', stockItemId);
+    }
+  }
+
   /** Stock arrived: on hand grows. The stock item is created on its product's first receipt. */
   async receive(dto: ReceiveStockDto, command: Command<StockChangeView>): Promise<StockChangeView> {
-    const acting = this.access.assertOperator();
-    // Another owner's warehouse — or none — is 404 before anything is claimed or written.
-    if (!(await this.warehouses.find(acting.organizationId, dto.warehouseId))) {
-      throw RastaError.notFound('Warehouse', dto.warehouseId);
-    }
+    const acting = await this.assertCanReceive(dto.warehouseId);
     const correlationId = getContext().correlationId;
 
     return this.runner.runLocked(

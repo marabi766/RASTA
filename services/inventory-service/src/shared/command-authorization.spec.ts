@@ -830,7 +830,7 @@ describe('retained reserve batch', () => {
   });
 });
 
-describe.each(['receive', 'adjust'] as const)('stock %s replay', (command) => {
+describe.each(['receive', 'adjust'] as const)('stock %s authorization and replay', (command) => {
   const receipt = command === 'receive';
   const endpoint = receipt ? RECEIVE_STOCK_ENDPOINT : ADJUST_STOCK_ENDPOINT;
   const commandHash = commandKeyHash(endpoint, headers['idempotency-key']);
@@ -869,18 +869,27 @@ describe.each(['receive', 'adjust'] as const)('stock %s replay', (command) => {
     stockItem: toStockItemView(item),
     movement: toStockMovementView(movement),
   };
-  function retry(roles = [OPERATOR]) {
-    const p = keyProbe('retained', roles, receipt ? receive : adjust, stockItemId);
-    const runLocked = jest.fn();
+  function stockProbe(key: (typeof keys)[number] = 'retained', roles = [OPERATOR]) {
+    const p = keyProbe(key, roles, receipt ? receive : adjust, stockItemId);
+    const find = jest.fn().mockResolvedValue({ id: warehouseId, organizationId: ORG });
     const unused = {} as never;
+    const runner = new CommandRunner(p.prisma, unused, env);
+    const runLocked = jest.spyOn(runner, 'runLocked');
+    const stock = new StockRepository(p.prisma);
+    const lock = jest.spyOn(stock, 'lock').mockResolvedValue(null);
     const controller = new StockController(
-      new StockService(new StockRepository(p.prisma), unused, unused, p.access, unused, {
-        runLocked,
-      } as never),
+      new StockService(
+        stock,
+        { find } as unknown as WarehouseRepository,
+        unused,
+        p.access,
+        unused,
+        runner,
+      ),
       p.store,
     );
     const retained = { ...p.stored, responseBody };
-    p.read.mockResolvedValue(retained);
+    if (key === 'retained') p.read.mockResolvedValue(retained);
     p.item.mockResolvedValue({
       ...item,
       version: 7,
@@ -895,11 +904,59 @@ describe.each(['receive', 'adjust'] as const)('stock %s replay', (command) => {
       runWithContext(p.context, () =>
         receipt ? controller.receive(receive, headers) : controller.adjust(adjust, headers),
       );
-    return { ...p, retained, invoke, runLocked };
+    return { ...p, retained, invoke, runLocked, lock, find, lookup: receipt ? find : p.item };
   }
 
+  describe.each(['missing', 'foreign'] as const)('%s target', (target) => {
+    it.each(keys)('returns 404 before accessing a %s key', async (key) => {
+      const p = stockProbe(key);
+      p.lookup.mockResolvedValue(
+        target === 'missing'
+          ? null
+          : { id: receipt ? warehouseId : stockItemId, organizationId: OTHER },
+      );
+      await expect(p.invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+      if (receipt) {
+        expect(p.find).toHaveBeenCalledWith(ORG, warehouseId);
+        expect(p.item).not.toHaveBeenCalled();
+      } else {
+        expect(p.item).toHaveBeenCalledWith({ where: { organizationId: ORG, id: stockItemId } });
+      }
+      p.expectNoKeyAccess();
+      expect(p.runLocked).not.toHaveBeenCalled();
+      expect(p.movement).not.toHaveBeenCalled();
+    });
+  });
+
+  it('rejects a target lost after the fresh claim', async () => {
+    const p = stockProbe('fresh');
+    const release = jest.spyOn(p.store, 'release').mockResolvedValue(undefined);
+    p.find.mockResolvedValueOnce({ id: warehouseId, organizationId: ORG }).mockResolvedValue(null);
+    p.tx.$queryRaw.mockResolvedValue([{ held: 1 }]);
+    await expect(p.invoke()).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+    expect(p.create).toHaveBeenCalledTimes(1);
+    if (receipt) {
+      expect(p.find).toHaveBeenCalledTimes(2);
+      expect(p.runLocked).not.toHaveBeenCalled();
+    } else {
+      expect(p.lock).toHaveBeenCalledWith(p.tx, ORG, stockItemId);
+    }
+    expect(p.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves conflicts after verifying ownership', async () => {
+    const p = stockProbe('conflicting');
+    await expect(p.invoke()).rejects.toMatchObject({ status: 409, code: 'IDEMPOTENCY_KEY_REUSED' });
+    expect(p.lookup.mock.invocationCallOrder[0]).toBeLessThan(
+      p.create.mock.invocationCallOrder[0]!,
+    );
+    expect(p.read).toHaveBeenCalledTimes(1);
+    expect(p.runLocked).not.toHaveBeenCalled();
+  });
+
   it('returns the original snapshot after later changes using only tenant and command evidence', async () => {
-    const p = retry();
+    const p = stockProbe();
     await expect(p.invoke()).resolves.toStrictEqual(responseBody);
     expect(p.item).toHaveBeenCalledWith({
       where: {
@@ -922,7 +979,7 @@ describe.each(['receive', 'adjust'] as const)('stock %s replay', (command) => {
   });
 
   it('checks the latest version without scanning earlier movements', async () => {
-    const p = retry();
+    const p = stockProbe();
     p.item.mockResolvedValue(item);
     await expect(p.invoke()).resolves.toStrictEqual(responseBody);
     expect(p.history).not.toHaveBeenCalled();
@@ -930,13 +987,13 @@ describe.each(['receive', 'adjust'] as const)('stock %s replay', (command) => {
   });
 
   it('rejects a balance inconsistent with the same item version', async () => {
-    const p = retry();
+    const p = stockProbe();
     p.item.mockResolvedValue({ ...item, onHandQuantity: 9, availableQuantity: 7 });
     await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
   });
 
   it('preserves the historical timestamp clamp across a clock rollback', async () => {
-    const p = retry();
+    const p = stockProbe();
     p.movement.mockResolvedValue({ ...movement, createdAt });
     const original = {
       ...responseBody,
@@ -947,17 +1004,19 @@ describe.each(['receive', 'adjust'] as const)('stock %s replay', (command) => {
   });
 
   it('denies a former operator before looking up the key or stock', async () => {
-    const p = retry([]);
-    await expect(p.invoke()).rejects.toMatchObject({ status: 403 });
-    expect(p.read).not.toHaveBeenCalled();
+    const p = stockProbe('retained', []);
+    await expect(p.invoke()).rejects.toMatchObject({ status: 403, code: 'INSUFFICIENT_ROLE' });
+    p.expectNoKeyAccess();
+    expect(p.find).not.toHaveBeenCalled();
     expect(p.item).not.toHaveBeenCalled();
   });
 
-  it.each([503, 200])('refuses status %i before stock lookup', async (responseStatus) => {
-    const p = retry();
+  it.each([503, 200])('refuses status %i before replay verification', async (responseStatus) => {
+    const p = stockProbe();
     p.read.mockResolvedValue({ ...p.retained, responseStatus });
     await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
-    expect(p.item).not.toHaveBeenCalled();
+    expect(p.item).toHaveBeenCalledTimes(receipt ? 0 : 1);
+    expect(p.movement).not.toHaveBeenCalled();
     expect(p.runLocked).not.toHaveBeenCalled();
   });
 
@@ -978,7 +1037,7 @@ describe.each(['receive', 'adjust'] as const)('stock %s replay', (command) => {
       { movement: { ...responseBody.movement, commandKeyHash: commandHash } },
     ],
   ] as const)('rejects a stored %s', async (_label, change) => {
-    const p = retry();
+    const p = stockProbe();
     p.read.mockResolvedValue({ ...p.retained, responseBody: { ...responseBody, ...change } });
     await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
     expect(p.runLocked).not.toHaveBeenCalled();
@@ -996,7 +1055,7 @@ describe.each(['receive', 'adjust'] as const)('stock %s replay', (command) => {
     { reservationId: 'reservation' },
     { type: 'ISSUE' as const },
   ])('rejects mismatched evidence %j even if its projection was stored', async (change) => {
-    const p = retry();
+    const p = stockProbe();
     const swapped = { ...movement, ...change };
     p.movement.mockResolvedValue(swapped);
     p.read.mockResolvedValue({
@@ -1011,18 +1070,20 @@ describe.each(['receive', 'adjust'] as const)('stock %s replay', (command) => {
   });
 
   it('refuses missing command evidence', async () => {
-    const p = retry();
+    const p = stockProbe();
     p.movement.mockResolvedValue(null);
     await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
   });
 
   it('refuses a substituted item even if the stored snapshot agrees', async () => {
-    const p = retry();
+    const p = stockProbe();
     const swapped = { ...item, ...(receipt ? { productId: 'other' } : { organizationId: OTHER }) };
-    p.item.mockResolvedValue(swapped);
-    p.read.mockResolvedValue({
-      ...p.retained,
-      responseBody: { ...responseBody, stockItem: toStockItemView(swapped) },
+    p.read.mockImplementationOnce(async () => {
+      p.item.mockResolvedValue(swapped);
+      return {
+        ...p.retained,
+        responseBody: { ...responseBody, stockItem: toStockItemView(swapped) },
+      };
     });
     await expect(p.invoke()).rejects.toMatchObject(invalidReplay);
   });
