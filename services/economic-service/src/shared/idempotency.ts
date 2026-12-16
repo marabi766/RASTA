@@ -48,6 +48,33 @@ function receiptToken(
   return `${nonce}:receipt-v1:${digest}`;
 }
 
+// Only an old reservation (a bare randomUUID or null) may lack a digest.
+const LEGACY_NONCE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** A refusal has no success body or recorded transaction actor to authenticate it. */
+function refusalRecord(
+  nonce: string,
+  endpoint: string,
+  key: string,
+  error: TerminalRefusalError,
+): { responseStatus: number; responseBody: { refusal: string }; claimToken: string } {
+  const responseBody = { refusal: error.refusal };
+  const digest = hashRequestBody([
+    nonce,
+    getOrganizationId(),
+    endpoint,
+    key,
+    requestActor(),
+    error.status,
+    responseBody,
+  ]);
+  return {
+    responseStatus: error.status,
+    responseBody,
+    claimToken: `${nonce}:refusal-v1:${digest}`,
+  };
+}
+
 /**
  * Idempotent financial writes (docs/06 § 6.8).
  *
@@ -275,7 +302,10 @@ export class IdempotencyStore {
       // Waits behind an uncommitted removal of the same key — within the budget only.
       const refused = await this.withinBudget(endpoint, deadline, async (tx) => {
         // Read here, so the verdict and the row that records it are one commit.
-        const past = fence !== undefined && (await databaseNow(tx)) > fence.notAfter;
+        const refusal =
+          fence !== undefined && (await databaseNow(tx)) > fence.notAfter
+            ? refusalRecord(claimToken, endpoint, key, fence.refusal)
+            : undefined;
         await tx.idempotencyKey.create({
           data: {
             key,
@@ -284,21 +314,21 @@ export class IdempotencyStore {
             requestHash,
             canonicalHash,
             actorHash,
-            claimToken,
             expiresAt,
-            ...(past
-              ? {
-                  state: 'COMPLETED' as const,
-                  responseStatus: fence.refusal.status,
-                  responseBody: { refusal: fence.refusal.refusal },
-                }
-              : { state: 'IN_PROGRESS' as const }),
+            ...(refusal
+              ? { state: 'COMPLETED' as const, ...refusal }
+              : { state: 'IN_PROGRESS' as const, claimToken }),
           },
         });
-        return past;
+        return refusal;
       });
-      return refused && fence
-        ? { kind: 'REPLAY', status: fence.refusal.status, body: { refusal: fence.refusal.refusal } }
+      return refused
+        ? {
+            kind: 'REPLAY',
+            status: refused.responseStatus,
+            body: refused.responseBody,
+            receipt: refused.claimToken,
+          }
         : { kind: 'PROCEED', token: claimToken };
     } catch (error) {
       if (!isUniqueViolation(error)) throw error;
@@ -353,7 +383,10 @@ export class IdempotencyStore {
       kind: 'REPLAY',
       status: existing.responseStatus,
       body: existing.responseBody,
-      ...(existing.claimToken?.includes(':') && { receipt: existing.claimToken }),
+      ...(existing.claimToken != null &&
+        !LEGACY_NONCE.test(existing.claimToken) && {
+          receipt: existing.claimToken,
+        }),
     };
   }
 
@@ -403,22 +436,12 @@ export class IdempotencyStore {
     endpoint: string,
     key: string,
     token: string,
-    status: number,
-    body: unknown,
-    bindResponse = false,
-    attribution?: string,
+    result: { responseStatus: number; responseBody: object; claimToken?: string },
   ): Promise<void> {
     const organizationId = getOrganizationId();
     const { count } = await tx.idempotencyKey.updateMany({
       where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
-      data: {
-        state: 'COMPLETED',
-        responseStatus: status,
-        responseBody: body as object,
-        ...(bindResponse && {
-          claimToken: receiptToken(token, organizationId, endpoint, key, status, body, attribution),
-        }),
-      },
+      data: { state: 'COMPLETED', ...result },
     });
     if (count !== 1) throw claimLost(endpoint);
   }
@@ -478,7 +501,7 @@ export class IdempotencyStore {
       bindResponse?: boolean | { recordedActor: (evidence: Evidence) => string };
       /** Project against the same object the guard just authorised, using the recorded status. */
       stored?: (answer: T, status: number | null, evidence: Evidence, verified?: true) => T;
-      notAfter?: { at: Date; refusal: string };
+      notAfter?: { at: Date; refusal: string; verifyLegacyRefusal: () => Promise<void> };
     },
   ): Promise<T> {
     const fence = fenceOf(options.notAfter, options.terminalRefusals);
@@ -500,7 +523,18 @@ export class IdempotencyStore {
       // Before anything of the record leaves: what a fresh request would be
       // refused, the replay is refused too.
       const evidence = await options.mayReplay(refused ? undefined : (claim.body as T));
-      if (refused) throw replayedRefusal(claim.body, options.terminalRefusals);
+      if (refused) {
+        const error = replayedRefusal(claim.body, claim.status, options.terminalRefusals);
+        if (claim.receipt !== undefined) {
+          const [nonce] = claim.receipt.split(':');
+          if (!nonce || claim.receipt !== refusalRecord(nonce, endpoint, key, error).claimToken) {
+            throw RastaError.internal('Inconsistent idempotency refusal receipt');
+          }
+        } else {
+          await options.notAfter?.verifyLegacyRefusal();
+        }
+        throw error;
+      }
       const recordedActor = attributed ? binding.recordedActor(evidence) : undefined;
       if (claim.receipt !== undefined) {
         const [nonce] = claim.receipt.split(':');
@@ -537,16 +571,21 @@ export class IdempotencyStore {
     const answer = new IdempotentAnswer<T>(
       async (tx, response) => {
         await refuseWhenPast(tx, fence);
-        await this.complete(
-          tx,
-          endpoint,
-          key,
-          token,
-          successStatus,
-          response,
-          Boolean(binding),
-          actor,
-        );
+        await this.complete(tx, endpoint, key, token, {
+          responseStatus: successStatus,
+          responseBody: response as object,
+          ...(binding && {
+            claimToken: receiptToken(
+              token,
+              getOrganizationId(),
+              endpoint,
+              key,
+              successStatus,
+              response,
+              actor,
+            ),
+          }),
+        });
         answered = { response };
       },
       async (tx, refusal) => {
@@ -555,9 +594,7 @@ export class IdempotencyStore {
         // for it.
         if (!declaredBy(options.terminalRefusals, refusal)) return;
         await refuseWhenPast(tx, fence);
-        await this.complete(tx, endpoint, key, token, refusal.status, {
-          refusal: refusal.refusal,
-        });
+        await this.complete(tx, endpoint, key, token, refusalRecord(token, endpoint, key, refusal));
       },
     );
 
@@ -609,11 +646,7 @@ export class IdempotencyStore {
     try {
       const { count } = await this.prisma.client.idempotencyKey.updateMany({
         where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
-        data: {
-          state: 'COMPLETED',
-          responseStatus: error.status,
-          responseBody: { refusal: error.refusal },
-        },
+        data: { state: 'COMPLETED', ...refusalRecord(token, endpoint, key, error) },
       });
       return count === 1;
     } catch {
@@ -819,18 +852,25 @@ function declaredBy(refusals: TerminalRefusals | undefined, error: TerminalRefus
  * longer declares is a fault, answered as a server error — never as a success
  * and never as a refusal nobody can name.
  */
-function replayedRefusal(stored: unknown, refusals: TerminalRefusals = {}): RastaError {
+function replayedRefusal(
+  stored: unknown,
+  status: number | null,
+  refusals: TerminalRefusals = {},
+): TerminalRefusalError {
   const name =
-    typeof stored === 'object' && stored !== null
+    typeof stored === 'object' &&
+    stored !== null &&
+    Object.keys(stored).length === 1 &&
+    Object.hasOwn(stored, 'refusal')
       ? (stored as { refusal?: unknown }).refusal
       : undefined;
   if (typeof name === 'string' && isDeclared(refusals, name)) {
     const definition = refusals[name] as TerminalRefusal;
-    if (ERROR_STATUS[definition.code] >= REFUSAL_STATUS_FLOOR) {
+    if (ERROR_STATUS[definition.code] === status) {
       return new TerminalRefusalError(name, definition);
     }
   }
-  return RastaError.internal('A recorded refusal is not declared by its endpoint');
+  throw RastaError.internal('Inconsistent recorded refusal');
 }
 
 /**

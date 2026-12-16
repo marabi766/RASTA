@@ -646,6 +646,37 @@ describe('IdempotencyStore.run — when the claim is released', () => {
     expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
   });
 
+  it('binds a refusal in the transaction that returned a declined refund hold', async () => {
+    const update = jest.fn().mockResolvedValueOnce({ count: 1 }).mockResolvedValue({ count: 0 });
+    const { store, idempotencyKey, tx } = claimedStore(update);
+    const refusals = { DECLINED: { code: 'BUSINESS_RULE_VIOLATION', message: 'Final' } } as const;
+    const refusal = new TerminalRefusalError('DECLINED', refusals.DECLINED);
+    await expect(
+      asTenant(() =>
+        store.run(
+          'POST /x',
+          'K',
+          {},
+          200,
+          async (answer) => {
+            await answer.refuse(tx, refusal);
+            throw refusal;
+          },
+          { ...openly, terminalRefusals: refusals },
+        ),
+      ),
+    ).rejects.toBe(refusal);
+    expect(update).toHaveBeenNthCalledWith(1, {
+      where: ownClaim(idempotencyKey),
+      data: {
+        state: 'COMPLETED',
+        responseStatus: 422,
+        responseBody: { refusal: 'DECLINED' },
+        claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
+      },
+    });
+  });
+
   it('records a declared refusal only on its own claim', async () => {
     const { store, idempotencyKey } = claimedStore(jest.fn().mockResolvedValue({ count: 1 }));
     const refusals = { DECLINED: { code: 'BUSINESS_RULE_VIOLATION', message: 'Final' } } as const;
@@ -660,7 +691,12 @@ describe('IdempotencyStore.run — when the claim is released', () => {
     ).rejects.toThrow('Final');
     expect(idempotencyKey.updateMany).toHaveBeenCalledWith({
       where: ownClaim(idempotencyKey),
-      data: { state: 'COMPLETED', responseStatus: 422, responseBody: { refusal: 'DECLINED' } },
+      data: {
+        state: 'COMPLETED',
+        responseStatus: 422,
+        responseBody: { refusal: 'DECLINED' },
+        claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
+      },
     });
     expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
   });
@@ -819,7 +855,7 @@ describe('IdempotencyStore.run with a deadline', () => {
   const options = (at = DEADLINE, refusal = 'PAST_IT') => ({
     ...openly,
     terminalRefusals: REFUSALS,
-    notAfter: { at, refusal },
+    notAfter: { at, refusal, verifyLegacyRefusal: jest.fn() },
   });
   const asTenant = <T>(fn: () => Promise<T>) =>
     runWithContext(
@@ -876,6 +912,7 @@ describe('IdempotencyStore.run with a deadline', () => {
       state: 'COMPLETED',
       responseStatus: 422,
       responseBody: { refusal: 'PAST_IT' },
+      claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
     });
   });
 
@@ -918,7 +955,12 @@ describe('IdempotencyStore.run with a deadline', () => {
     expect(idempotencyKey.updateMany.mock.calls).toEqual([
       [
         expect.objectContaining({
-          data: { state: 'COMPLETED', responseStatus: 422, responseBody: { refusal: 'PAST_IT' } },
+          data: {
+            state: 'COMPLETED',
+            responseStatus: 422,
+            responseBody: { refusal: 'PAST_IT' },
+            claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
+          },
         }),
       ],
     ]);

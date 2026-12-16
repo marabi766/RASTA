@@ -733,11 +733,80 @@ describe('transaction creation retries', () => {
     expect(ledger.post).not.toHaveBeenCalled();
   });
 
+  const expired = { ...order, holdNotAfter: '2026-10-01T09:00:00Z' };
+  const deadlineRefusal = { code: 'HOLD_DEADLINE_PASSED' };
+
+  it('rejects a deadline refusal substituted for HELD with the success receipt intact', async () => {
+    const { issue, record, expectOneEffect } = fixture();
+    await expect(issue()).resolves.toMatchObject({ status: 'HELD' });
+    Object.assign(record, { responseStatus: 422, responseBody: { refusal: deadlineRefusal.code } });
+    await expect(issue()).rejects.toMatchObject(invalid);
+    expectOneEffect();
+  });
+
+  it.each(['nonce', 'null'])(
+    'checks a legacy %s deadline refusal against the payer key',
+    async (kind) => {
+      const { issue, record, repository, expectOneEffect } = fixture();
+      await issue();
+      Object.assign(record, {
+        claimToken: kind === 'nonce' ? String(record.claimToken).split(':')[0] : null,
+        responseStatus: 422,
+        responseBody: { refusal: deadlineRefusal.code },
+      });
+      await expect(issue()).rejects.toMatchObject(invalid);
+      expect(repository.findByIdempotencyKey).toHaveBeenCalledWith(payer, key);
+      expectOneEffect();
+    },
+  );
+
+  it('replays a legacy deadline refusal only after confirming no transaction exists', async () => {
+    const { issue, record, repository, wallets, ledger } = fixture();
+    repository.findByIdempotencyKey.mockResolvedValue(null);
+    await expect(issue(expired)).rejects.toMatchObject(deadlineRefusal);
+    record.claimToken = String(record.claimToken).split(':')[0];
+    await expect(issue(expired)).rejects.toMatchObject(deadlineRefusal);
+    expect(repository.findByIdempotencyKey).toHaveBeenCalledWith(payer, key);
+    expect(repository.create).not.toHaveBeenCalled();
+    expect(wallets.createHold).not.toHaveBeenCalled();
+    expect(ledger.post).not.toHaveBeenCalled();
+    expect(ledger.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('rejects a deadline refusal copied from another payer', async () => {
+    const { issue, repository } = fixture();
+    await expect(issue(expired)).rejects.toMatchObject(deadlineRefusal);
+    await expect(issue(expired, { ...caller, organizationId: 'ORG-OTHER' })).rejects.toMatchObject(
+      invalid,
+    );
+    expect(repository.create).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { responseStatus: 409 },
+    { responseBody: { refusal: deadlineRefusal.code, unexpected: true } },
+    { claimToken: 'invalid' },
+  ])('fails closed on inconsistent legacy refusal metadata %j', async (edit) => {
+    const { issue, record, repository } = fixture();
+    repository.findByIdempotencyKey.mockResolvedValue(null);
+    await expect(issue(expired)).rejects.toMatchObject(deadlineRefusal);
+    Object.assign(record, { claimToken: null }, edit);
+    await expect(issue(expired)).rejects.toMatchObject(invalid);
+  });
+
+  it('rejects a damaged deadline refusal receipt even without a transaction', async () => {
+    const { issue, record, repository } = fixture();
+    repository.findByIdempotencyKey.mockResolvedValue(null);
+    await expect(issue(expired)).rejects.toMatchObject(deadlineRefusal);
+    record.claimToken = String(record.claimToken) + ':damaged';
+    await expect(issue(expired)).rejects.toMatchObject(invalid);
+  });
+
   it('retains the deadline refusal without requiring a transaction or touching funds', async () => {
-    const { issue, repository, wallets, ledger } = fixture();
-    const expired = { ...order, holdNotAfter: '2026-10-01T09:00:00Z' };
+    const { issue, record, repository, wallets, ledger } = fixture();
     for (let attempt = 0; attempt < 2; attempt++) {
-      await expect(issue(expired)).rejects.toMatchObject({ code: 'HOLD_DEADLINE_PASSED' });
+      await expect(issue(expired)).rejects.toMatchObject(deadlineRefusal);
+      expect(record.claimToken).toMatch(/^[^:]+:refusal-v1:[a-f0-9]{64}$/);
       expect(repository.create).toHaveBeenCalledTimes(0);
     }
     expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();

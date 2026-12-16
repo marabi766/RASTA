@@ -38,7 +38,6 @@ describe('the documented transaction responses, against the routes', () => {
   const retries = new Map<string, Retry>();
   const createRoute = 'POST /v1/transactions';
   const commands = Object.keys(TRANSACTION_RESPONSES).filter((route) => route.startsWith('POST '));
-  const receiptBound = commands.filter((route) => route !== createRoute);
 
   beforeAll(async () => {
     harness = await startApi();
@@ -216,9 +215,7 @@ describe('the documented transaction responses, against the routes', () => {
     expect(row.responseStatus).toBe(fresh.status);
     expect(row.actorHash).toBeTruthy();
     expect(row.responseBody).toHaveProperty('resolvedDisputeId');
-    expect(row.claimToken).toMatch(
-      route === createRoute ? /^[^:]+$/ : /^[^:]+:receipt-v1:[a-f0-9]{64}$/,
-    );
+    expect(row.claimToken).toMatch(/^[^:]+:receipt-v1:[a-f0-9]{64}$/);
     const { resolvedDisputeId: _dropped, ...legacy } = fresh.body as Record<string, unknown>;
     const write = async (responseBody: object, claimToken: string | null): Promise<void> => {
       const result = await asActor({ organizationId }, () =>
@@ -256,7 +253,7 @@ describe('the documented transaction responses, against the routes', () => {
     },
   );
 
-  it.each(receiptBound)('%s rejects the same edit under an intact receipt', async (route) => {
+  it.each(commands)('%s rejects the same edit under an intact receipt', async (route) => {
     const fresh = answered.get(route)!;
     const intact = await retries.get(route)!.send();
     expect(intact.status).toBe(fresh.status);

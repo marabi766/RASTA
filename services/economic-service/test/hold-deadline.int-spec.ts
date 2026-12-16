@@ -108,6 +108,7 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
       state: 'COMPLETED',
       responseStatus: 422,
       responseBody: { refusal: 'HOLD_DEADLINE_PASSED' },
+      claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
     });
   });
 
@@ -195,6 +196,7 @@ describe('a hold past the deadline its caller fixed (HTTP, real database)', () =
       state: 'COMPLETED',
       responseStatus: 422,
       responseBody: { refusal: 'HOLD_DEADLINE_PASSED' },
+      claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
     });
     // Recorded, so that the next attempt under the key says the same.
     refusal(await hold(key, deadline, reference));

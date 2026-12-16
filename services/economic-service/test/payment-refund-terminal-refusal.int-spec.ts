@@ -115,6 +115,7 @@ describe('a declined refund replayed over HTTP (real database)', () => {
       state: 'COMPLETED',
       responseStatus: 422,
       responseBody: { refusal: 'REFUND_DECLINED' },
+      claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
     });
 
     // The same request, the same key: the recorded refusal, and nothing run.

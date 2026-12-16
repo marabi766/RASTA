@@ -214,7 +214,7 @@ export class TransactionController {
       HttpStatus.CREATED,
       (answer) => this.transactions.create({ ...dto, idempotencyKey: key }, answer.map(detailView)),
       {
-        // A terminal refusal has no row. Only a success needs creation evidence.
+        // A success must have a transaction. A legacy deadline refusal must have none.
         mayReplay: async (stored) =>
           stored === undefined ? undefined : this.transactions.creationReplayEvidence(key, dto),
         bindResponse: {
@@ -224,10 +224,16 @@ export class TransactionController {
           },
         },
         stored: storedCreationView,
-        terminalRefusals: CREATE_REFUSALS,
         ...(dto.holdNotAfter === undefined
           ? {}
-          : { notAfter: { at: new Date(dto.holdNotAfter), refusal: 'HOLD_DEADLINE_PASSED' } }),
+          : {
+              terminalRefusals: CREATE_REFUSALS,
+              notAfter: {
+                at: new Date(dto.holdNotAfter),
+                refusal: 'HOLD_DEADLINE_PASSED',
+                verifyLegacyRefusal: () => this.transactions.assertNoCreationForKey(key),
+              },
+            }),
       },
     );
   }

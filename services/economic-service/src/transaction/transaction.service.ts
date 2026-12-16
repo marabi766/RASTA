@@ -822,6 +822,13 @@ export class TransactionService {
     await this.authorisedReplayTransaction(transactionId, act);
   }
 
+  /** Even a settled or cancelled creation contradicts a legacy "nothing held" answer. */
+  async assertNoCreationForKey(key: string): Promise<void> {
+    if ((await this.repository.findByIdempotencyKey(getOrganizationId(), key)) !== null) {
+      throw RastaError.internal('Inconsistent transaction refusal evidence');
+    }
+  }
+
   /** Resolve the payer's creation independently of any ID in the cached answer. */
   async creationReplayEvidence(key: string, dto: CreateTransactionDto): Promise<TransactionRow> {
     const organizationId = getOrganizationId();
