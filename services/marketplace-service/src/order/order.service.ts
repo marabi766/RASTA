@@ -331,7 +331,7 @@ export class OrderService {
   }
 
   /**
-   * The replay guard of every idempotent order route (#253): before a stored
+   * Check targeted orders before key access and guard every replay (#253). Before a stored
    * response is returned, the caller must still pass the checks the command
    * itself runs before its transition — visibility (404 to a stranger, as
    * `get()` answers) and the command's party check (403) — by the rules and
@@ -340,7 +340,7 @@ export class OrderService {
    * again.
    */
   async assertReplayVisible(orderId: string, command: OrderCommand): Promise<void> {
-    const row = await this.repository.findForParty(orderId);
+    const row = await this.repository.findOrderParties(orderId);
     if (!row) throw RastaError.notFound('Order', orderId);
 
     assertOrderVisible(row);

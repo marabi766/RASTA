@@ -2,6 +2,9 @@ import { Injectable } from '@nestjs/common';
 import { getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { Prisma } from '../generated/prisma';
+import type { OrderParties } from '../access/access';
+import { PARTY_SELECT, partyWhere, readOrderParties } from '../access/party-lookup';
+import type { ReturnParties } from './return-access';
 import type { ReturnStatus } from './state-machine';
 
 /**
@@ -71,6 +74,23 @@ interface RawLockedReturn {
 @Injectable()
 export class ReturnRepository {
   constructor(private readonly prisma: PrismaService) {}
+
+  /** Read just the parties before key access and again before replay. */
+  findOrderParties(id: string): Promise<OrderParties | null> {
+    return readOrderParties(this.prisma.client, id);
+  }
+
+  async findReturnParties(id: string): Promise<ReturnParties | null> {
+    const where = partyWhere(id);
+    return runUnscoped(
+      'a return is visible to either named organization and platform operators',
+      () =>
+        this.prisma.client.returnRequest.findUnique({
+          where,
+          select: { ...PARTY_SELECT, orderId: true },
+        }),
+    );
+  }
 
   /**
    * Locks the order a request is made against, so two requests for one order serialise — and an

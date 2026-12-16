@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
 import { ERROR_CODES } from '@rasta/contracts';
 import { RastaError, getContext } from '@rasta/nest-common';
-import { assertOrderVisible } from '../access/access';
+import { assertOrderVisible, type OrderParties } from '../access/access';
 import { assertReturnShipmentsEnabled } from '../config/return-shipments';
 import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import { MARKETPLACE_EVENTS } from '../events/events';
@@ -13,7 +13,12 @@ import type { RecordResponse } from '../shared/idempotency';
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
 import { ENV } from '../tokens';
 import type { CancelReturnDto, CreateReturnDto, ListReturnsQuery, ReturnRequestView } from './dto';
-import { RETURN_AUTHORISATION, assertReturnVisible, type ReturnCommand } from './return-access';
+import {
+  RETURN_AUTHORISATION,
+  assertReturnVisible,
+  type ReturnCommand,
+  type ReturnParties,
+} from './return-access';
 import { RETURN_GOODS_OWNER, type ReturnGoodsOwner } from './return-goods';
 import { ReturnRepository, type ReturnRequestRow } from './return.repository';
 import {
@@ -71,6 +76,20 @@ export class ReturnService {
     @Inject(RETURN_GOODS_OWNER) private readonly goods: ReturnGoodsOwner,
   ) {}
 
+  /** Check the parent order before key access, even if a stored return exists. */
+  async assertRequestAllowed(orderId: string): Promise<void> {
+    this.assertRequestBuyer(await this.repository.findOrderParties(orderId), orderId);
+  }
+
+  private assertRequestBuyer(
+    order: OrderParties | null,
+    orderId: string,
+  ): asserts order is OrderParties {
+    if (!order) throw RastaError.notFound('Order', orderId);
+    assertOrderVisible(order);
+    RETURN_AUTHORISATION.request(order);
+  }
+
   // -- the buyer asks ---------------------------------------------------------------------------
 
   /**
@@ -121,11 +140,7 @@ export class ReturnService {
     const context = getContext();
     return this.prisma.transaction(async (tx) => {
       const order = await this.repository.lockOrder(tx, orderId);
-      if (!order) throw RastaError.notFound('Order', orderId);
-      // Visible, then the buyer: an organization that is neither party learns nothing (404), the
-      // supplier — who can see the order — is told it may not ask (403).
-      assertOrderVisible(order);
-      RETURN_AUTHORISATION.request(order);
+      this.assertRequestBuyer(order, orderId);
 
       const at = new Date();
       this.assertReturnable(order, at);
@@ -578,13 +593,20 @@ export class ReturnService {
    */
   async assertReplayVisible(id: string, command: Exclude<ReturnCommand, 'request'>): Promise<void> {
     if (command === 'reconcile') this.assertDispatchEnabled();
-    const row = await this.visible(id);
+    const row = await this.visibleParties(id);
     RETURN_AUTHORISATION[command](row);
   }
 
   /** A replay of the request itself: the caller must still see the request it created. */
   async assertRequestReplayVisible(id: string): Promise<void> {
-    await this.visible(id);
+    await this.visibleParties(id);
+  }
+
+  private async visibleParties(id: string): Promise<ReturnParties> {
+    const row = await this.repository.findReturnParties(id);
+    if (!row) throw RastaError.notFound('ReturnRequest', id);
+    assertReturnVisible(row);
+    return row;
   }
 
   private async visible(id: string): Promise<ReturnRequestRow> {

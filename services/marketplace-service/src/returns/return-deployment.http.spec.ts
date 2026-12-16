@@ -44,6 +44,7 @@ describe('direct return HTTP access', () => {
   const repo = {
     list: jest.fn().mockResolvedValue([row]),
     findWithLines: jest.fn().mockResolvedValue(row),
+    findReturnParties: jest.fn().mockResolvedValue(row),
     lockRequest: jest.fn(),
     advance: jest.fn(),
     insertHistory: jest.fn(),
@@ -200,14 +201,17 @@ describe('direct return HTTP access', () => {
       .send(decision)
       .expect(200, { id, reason: 'stored-private-reason' });
     expect(repo.list).toHaveBeenCalledTimes(1);
-    expect(repo.findWithLines).toHaveBeenCalledTimes(2);
+    expect(repo.findWithLines).toHaveBeenCalledTimes(1);
+    expect(repo.findReturnParties).toHaveBeenCalledTimes(2);
     expect(store.claim).toHaveBeenCalledTimes(1);
     expect(transaction).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   });
 
   it('withholds a stored cancellation if the return no longer belongs to the buyer', async () => {
-    repo.findWithLines.mockResolvedValueOnce({ ...row, organizationId: 'ORG_OTHER' });
+    repo.findReturnParties
+      .mockResolvedValueOnce(row)
+      .mockResolvedValueOnce({ ...row, organizationId: 'ORG_OTHER' });
     const response = await request(app.getHttpServer())
       .post(item + '/cancellation')
       .set('Authorization', 'Bearer ' + buyer)

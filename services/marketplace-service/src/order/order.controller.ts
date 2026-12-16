@@ -298,13 +298,15 @@ export class OrderController {
   ) {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
+    const authorize = (): Promise<void> => this.orders.assertReplayVisible(id, 'review');
+    await authorize();
     return this.idempotency.run(
       'POST /v1/orders/:id/reviews',
       key,
       targeted(id, dto),
       201,
       (record) => this.orders.submitReview(id, dto, record),
-      () => this.orders.assertReplayVisible(id, 'review'),
+      authorize,
     );
   }
 
@@ -321,9 +323,9 @@ export class OrderController {
    * `receiptConfirmed` to Y's saga, any tenant's. With `cancel` the saga's
    * compensation then refunded Y's money while Y's order row never moved.
    *
-   * **The order id is part of the request identity** ({@link targeted}). Key K
-   * reused on another order is the documented `409 IDEMPOTENCY_KEY_REUSED`,
-   * not a replay.
+   * **The order id is part of the request identity** ({@link targeted}). Only after
+   * the caller passes the party check can reusing a key on a different order
+   * return `409 IDEMPOTENCY_KEY_REUSED`. Recheck on replay and under the write lock.
    *
    * **The saga is signalled only when the command ran in this request.** A
    * replay ran nothing, so it has nothing to tell the saga: the original
@@ -353,13 +355,15 @@ export class OrderController {
   ): Promise<T> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
+    const authorize = (): Promise<void> => this.orders.assertReplayVisible(id, step.command);
+    await authorize();
     const { result, executed } = await this.idempotency.execute(
       endpoint,
       key,
       targeted(id, body),
       200,
       step.work,
-      () => this.orders.assertReplayVisible(id, step.command),
+      authorize,
     );
     if (executed) await this.saga.signal(id, ...step.signal);
     return result;

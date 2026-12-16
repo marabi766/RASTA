@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import type { OrderParties } from '../access/access';
+import { readOrderParties } from '../access/party-lookup';
 import { newId, ID_PREFIX } from '../events/publisher';
 import type { OrderStatus, Prisma } from '../generated/prisma';
 
@@ -116,6 +118,11 @@ export class OrderRepository {
       );
       if (released !== 1) throw RastaError.notFound('Offer', line.offerId);
     }
+  }
+
+  /** Read just the parties before key access and again before replay. */
+  findOrderParties(id: string): Promise<OrderParties | null> {
+    return readOrderParties(this.prisma.client, id);
   }
 
   /**

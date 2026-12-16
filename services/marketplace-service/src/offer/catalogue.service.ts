@@ -3,7 +3,7 @@ import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/n
 import { PrismaService } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { MARKETPLACE_EVENTS } from '../events/events';
-import { assertNotAuditor, assertOfferOwner } from '../access/access';
+import { assertNotAuditor, assertOfferOwner, hasPlatformScope } from '../access/access';
 import { SERVICE_NAME } from '../config/env';
 import { productSearchesTotal } from '../observability/metrics';
 import type {
@@ -517,8 +517,13 @@ export class CatalogueService {
    * locked or written and no state is checked.
    */
   async assertOfferReplayVisible(offerId: string): Promise<void> {
-    const existing = await runUnscoped('an offer is located before its owner is checked', () =>
-      this.prisma.client.offer.findUnique({ where: { id: offerId } }),
+    const where = hasPlatformScope()
+      ? { id: offerId }
+      : { id: offerId, organizationId: getOrganizationId() };
+    const existing = await runUnscoped(
+      'platform operators may also manage offers across tenants',
+      () =>
+        this.prisma.client.offer.findUnique({ where, select: { id: true, organizationId: true } }),
     );
     if (!existing) throw RastaError.notFound('Offer', offerId);
 

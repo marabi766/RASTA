@@ -27,8 +27,8 @@ import { cleanup } from './helpers';
  * The saga then adopted Y's buyer and ran the economic refund: Y's money moved
  * while Y's order row said nothing had happened.
  *
- * Each case below asserts all three effects the attack had: the response (the
- * documented `409 IDEMPOTENCY_KEY_REUSED`, not X's order), the saga (no
+ * Each case below asserts all three effects the attack had: the response
+ * (the same 404 as a missing order), the saga (no
  * signal for Y) and the money (no economic-service call at all). The saga
  * client is the real one with Temporal disabled, so the spy sees exactly the
  * calls the controller makes; the economic client is spied on the booted
@@ -190,7 +190,7 @@ describe('order API — idempotent replay across orders and tenants', () => {
   ] as const;
 
   describe.each(CASES)('$name', ({ status, path, body, signal: signalName, after }) => {
-    it('refuses a key replayed onto another tenant’s order: 409, no signal, no money', async () => {
+    it('refuses a key replayed onto another tenant’s order: 404, no signal, no money', async () => {
       const own = await orderOf(attackerOrg, status);
       const victim = await orderOf(victimOrg, status);
       const key = apiKey(`rpl-${path.replace('/', '-')}`);
@@ -208,9 +208,9 @@ describe('order API — idempotent replay across orders and tenants', () => {
         .set('authorization', `Bearer ${buyer(attackerOrg)}`)
         .set('idempotency-key', key)
         .send(body)
-        .expect(409);
+        .expect(404);
 
-      expect(attack.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      expect(attack.body.code).toBe('NOT_FOUND');
       // Not the attacker's stored order either: nothing was replayed.
       expect(attack.body.id).toBeUndefined();
       expect(signalledOrders()).not.toContain(victim);

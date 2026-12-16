@@ -207,7 +207,7 @@ export class OfferController {
       'Changing price or delivery increments the version and writes a history row. Orders already ' +
       'placed keep the price they agreed to — a supplier cannot reprice work already sold. ' +
       'Requires an `Idempotency-Key`; the offer id is part of the request, so the same key ' +
-      'on another offer is refused with 409 IDEMPOTENCY_KEY_REUSED.',
+      'on another offer you may edit is refused with 409 IDEMPOTENCY_KEY_REUSED.',
   })
   async update(
     @Param('id') id: string,
@@ -216,13 +216,15 @@ export class OfferController {
   ) {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
+    const authorize = (): Promise<void> => this.catalogue.assertOfferReplayVisible(id);
+    await authorize();
     return this.idempotency.run<SellerOfferView>(
       'PATCH /v1/offers/:id',
       key,
       targeted(id, dto),
       200,
       (record) => this.catalogue.updateOffer(id, dto, record),
-      () => this.catalogue.assertOfferReplayVisible(id),
+      authorize,
     );
   }
 }

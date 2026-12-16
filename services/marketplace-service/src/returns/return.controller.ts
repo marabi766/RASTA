@@ -81,10 +81,11 @@ export class OrderReturnsController {
   ): Promise<ReturnRequestView> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
+    await this.returns.assertRequestAllowed(orderId);
     return this.idempotency.run<ReturnRequestView>(
       'POST /v1/orders/:id/returns',
       key,
-      // The order is part of the request's identity: one key reused on another order is a 409.
+      // The order is part of the request's identity: reuse on another eligible order is a 409.
       targeted(orderId, dto),
       201,
       (record) => this.returns.request(orderId, dto, key, record),
@@ -231,8 +232,8 @@ export class ReturnController {
   /**
    * One command on one existing request: run it at most once. The request id and the body (the
    * decision, the expected status) are part of the request identity ({@link targeted}), so one key
-   * reused on another request — or with another body — is `409 IDEMPOTENCY_KEY_REUSED`, not a
-   * replay of the first one's response.
+   * reused on another request or with another body returns `409 IDEMPOTENCY_KEY_REUSED` only
+   * after the caller is authorized for the target.
    */
   private async run(
     endpoint: string,
@@ -242,13 +243,15 @@ export class ReturnController {
     key: string,
     execute: (record: RecordResponse<ReturnRequestView>) => Promise<ReturnRequestView>,
   ): Promise<ReturnRequestView> {
+    const authorize = (): Promise<void> => this.returns.assertReplayVisible(id, command);
+    await authorize();
     const { result } = await this.idempotency.execute<ReturnRequestView>(
       endpoint,
       key,
       targeted(id, body),
       200,
       execute,
-      () => this.returns.assertReplayVisible(id, command),
+      authorize,
     );
     return result;
   }

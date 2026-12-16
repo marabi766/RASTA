@@ -26,7 +26,7 @@ import { asActor, cleanup, wire, type Wiring } from './helpers';
  * edits organization B's **draft** offer with key K — platform scope allows it
  * — and a supplier in A who sends the same offer id, body and K received B's
  * private draft from the cache without any owner check. Now the caller is part
- * of the request (another user's identical request is `409
+ * of the request (another authorized user's identical request is `409
  * IDEMPOTENCY_KEY_REUSED`), and before a stored response is returned the
  * route's current read/owner check runs again: an original caller who has
  * since lost the role gets the live endpoint's answer, not the stored body.
@@ -132,7 +132,7 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
   }
 
   describe('F1 — a stored response is never handed to a caller who may not see it', () => {
-    it('operator → supplier in the same organization: the supplier gets 409 IDEMPOTENCY_KEY_REUSED, no foreign data', async () => {
+    it('operator → supplier in the same organization: the supplier gets 404 before key lookup', async () => {
       const draft = await privateDraft();
       const key = apiKey('rpl-f1-supplier');
       const body = { availableQuantity: 4, expectedRevision: draft.revision };
@@ -152,8 +152,8 @@ describe('idempotent replays: caller-bound, re-authorized; claims lapse (real da
         draft.id,
         body,
         key,
-      ).expect(409);
-      expect(replayAttempt.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      ).expect(404);
+      expect(replayAttempt.body.code).toBe('NOT_FOUND');
       expectNothingOf(replayAttempt, draft);
 
       // What that supplier is told live, with a key of its own: the offer is

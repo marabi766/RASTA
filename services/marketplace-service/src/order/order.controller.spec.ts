@@ -263,8 +263,7 @@ describe('OrderController — a replay never reaches an order it did not run on'
       await as(BUYER_ORG, () => call(controller, OWN_ORDER));
       signal.mockClear();
 
-      // The attack: same caller, same key, same body — a different order,
-      // here another tenant's.
+      // Both orders pass the party check in this fixture.
       await expect(as(BUYER_ORG, () => call(controller, VICTIM_ORDER))).rejects.toMatchObject({
         code: 'IDEMPOTENCY_KEY_REUSED',
       });
@@ -310,7 +309,7 @@ describe('OrderController — a replay never reaches an order it did not run on'
       const refusal = Object.assign(new Error('Only the buying organization may do this'), {
         code: 'FORBIDDEN',
       });
-      orders.assertReplayVisible.mockRejectedValueOnce(refusal);
+      orders.assertReplayVisible.mockResolvedValueOnce(undefined).mockRejectedValueOnce(refusal);
 
       await expect(as(BUYER_ORG, () => call(controller, OWN_ORDER))).rejects.toBe(refusal);
       expect(orders.assertReplayVisible).toHaveBeenCalledWith(OWN_ORDER, expect.any(String));
@@ -445,6 +444,7 @@ describe('POST /orders — supplier standing at placement', () => {
       lockOffers: jest.fn().mockResolvedValue([offer]),
       consumeAvailability: jest.fn(),
       findForParty: jest.fn().mockResolvedValue(row),
+      findOrderParties: jest.fn().mockResolvedValue(row),
     };
     const events = { enqueue: jest.fn() };
     const saga = { start: jest.fn() };
@@ -523,6 +523,7 @@ describe('POST /orders — supplier standing at placement', () => {
     await expect(h.place()).rejects.toMatchObject({ code: 'FORBIDDEN' });
     expect(run).not.toHaveBeenCalled();
     expect(h.repository.findForParty).not.toHaveBeenCalled();
+    expect(h.repository.findOrderParties).not.toHaveBeenCalled();
     expect(h.saga.start).toHaveBeenCalledTimes(1);
 
     h.env.RASTA_PROVINCE_PROFILE = profile('parts');
@@ -690,7 +691,7 @@ describe('POST /orders — supplier standing at placement', () => {
     await expect(h.place(BUYER_ORG, 'USR_OTHER')).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
     });
-    h.repository.findForParty.mockResolvedValueOnce(null);
+    h.repository.findOrderParties.mockResolvedValueOnce(null);
     await expect(h.place()).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(h.request).toHaveBeenCalledTimes(1);
     expect(h.saga.start).toHaveBeenCalledTimes(1);
@@ -823,7 +824,7 @@ describe('POST /orders — supplier standing at placement', () => {
     const replay = await h.place();
     expect(replay).toMatchObject({ id: OWN_ORDER, status: 'PENDING', totalAmountMinor: '400' });
     expect(h.create).toHaveBeenCalledTimes(1);
-    expect(h.repository.findForParty).toHaveBeenCalledWith(OWN_ORDER);
+    expect(h.repository.findOrderParties).toHaveBeenCalledWith(OWN_ORDER);
     expect(h.request).toHaveBeenCalledTimes(2);
     // A different buyer's identical key is a fresh placement.
     await expect(h.place(VICTIM_ORG)).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });

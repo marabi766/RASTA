@@ -61,6 +61,7 @@ function fixture(profile: string | undefined, status = 'AUTHORIZED', reserved = 
   const prisma = { transaction } as unknown as PrismaService;
   const repo = {
     findWithLines: jest.fn().mockResolvedValue(row),
+    findReturnParties: jest.fn().mockResolvedValue(row),
     lockRequest: jest.fn().mockResolvedValue(row),
     reserveDispatch: jest.fn().mockResolvedValue(true),
     releaseDispatch: jest.fn().mockResolvedValue(true),
