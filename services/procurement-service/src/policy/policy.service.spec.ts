@@ -250,9 +250,9 @@ describe('purchase order policy decisions', () => {
       transport,
     );
     const reconciler = new PurchaseOrderPolicies(new ProcurementAccess(env), hierarchy, env);
+    const bare = { code: 'NOT_FOUND', message: 'Organization not found' };
     const missing = {
-      code: 'NOT_FOUND',
-      message: 'Organization not found',
+      ...bare,
       correlationId: 'corr',
       timestamp: now.toISOString(),
       path: '/v1/organizations/' + buyer,
@@ -261,14 +261,21 @@ describe('purchase order policy decisions', () => {
       const { status, version } = record.view;
       const reconcile = (): Promise<PolicyRecord> =>
         asActor({}, () => reconciler.reconcile(record));
-      transport.mockResolvedValueOnce(
-        Response.json({ ...missing, id: buyer, hierarchyVersion: 7 }, { status: 404 }),
-      );
-      await expect(reconcile()).rejects.toMatchObject({
-        status: 503,
-        code: 'UPSTREAM_UNAVAILABLE',
-      });
-      expect(record.view).toMatchObject({ status, version });
+      for (const body of [
+        { ...missing, id: buyer, hierarchyVersion: 7 },
+        bare,
+        { ...missing, path: undefined },
+        { ...missing, correlationId: undefined },
+        { ...missing, path: '/v1/organizations/' + other },
+        { ...missing, correlationId: 'corr-other' },
+      ]) {
+        transport.mockResolvedValueOnce(Response.json(body, { status: 404 }));
+        await expect(reconcile()).rejects.toMatchObject({
+          status: 503,
+          code: 'UPSTREAM_UNAVAILABLE',
+        });
+        expect(record.view).toMatchObject({ status, version });
+      }
 
       transport.mockResolvedValueOnce(Response.json(missing, { status: 404 }));
       await expect(reconcile()).resolves.toMatchObject({

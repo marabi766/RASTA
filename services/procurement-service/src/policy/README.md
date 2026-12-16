@@ -19,7 +19,10 @@ No HTTP handler, worker or order issuer commits the decisions in this directory.
   organization. Only the platform queue spans organizations, limited to pending policies.
 - The hierarchy client signs the union scope or the buyer itself for a platform author.
   A confirmed outside answer blocks use and lets reconciliation suspend a pending or active
-  union policy. An outage, denied service token or invalid response leaves state untouched.
+  union policy. The provider's `Organization not found` 404 body must match the requested
+  path and forwarded correlation ID. A returned correlation header must also agree.
+  Missing or conflicting evidence, outages and denied service tokens result in
+  `UPSTREAM_UNAVAILABLE` and leave the policy and its version untouched.
 - The buyer's issuer can obtain an immutable copy of the active steps for a new approval
   round. Keep the policy sequence separate from the optimistic row version. Amount bounds
   are positive rial strings. Repeated authority pairs remain separate steps.

@@ -25,9 +25,9 @@ describe('purchase order policy hierarchy', () => {
     path: '/v1/organizations/' + id,
   };
   const unavailable = { status: 503, code: 'UPSTREAM_UNAVAILABLE' };
-  function check(target = id): Promise<number | null> {
+  function check(target = id, correlationId = 'corr'): Promise<number | null> {
     return runWithContext(
-      { correlationId: 'corr', organizationId: 'ORG-UNRELATED' } as RequestContext,
+      { correlationId, organizationId: 'ORG-UNRELATED' } as RequestContext,
       () => client.withinVersion(scope, target),
     );
   }
@@ -54,11 +54,31 @@ describe('purchase order policy hierarchy', () => {
       organizationId: scope,
     });
   });
-  it.each([missing, envelope])('accepts confirmed organization absence %#', async (body) => {
-    transport.mockResolvedValue(Response.json(body, { status: 404 }));
-    await expect(check()).resolves.toBeNull();
+  it('accepts a provider 404 only for the request it answers', async () => {
+    const correlationId = 'corr-first';
+    const absence = Response.json(
+      { ...envelope, correlationId },
+      { status: 404, headers: { 'x-correlation-id': correlationId } },
+    );
+    transport.mockResolvedValueOnce(absence.clone()).mockResolvedValueOnce(absence);
+    await expect(check(id, correlationId)).resolves.toBeNull();
+    await expect(check(id, 'corr-next')).rejects.toMatchObject(unavailable);
+  });
+  it('requires a valid correlation ID even when both sides send an empty value', async () => {
+    transport.mockResolvedValue(Response.json({ ...envelope, correlationId: '' }, { status: 404 }));
+    await expect(check(id, '')).rejects.toMatchObject(unavailable);
+  });
+  it('refuses a conflicting provider correlation header', async () => {
+    transport.mockResolvedValue(
+      Response.json(envelope, { status: 404, headers: { 'x-correlation-id': 'corr-other' } }),
+    );
+    await expect(check()).rejects.toMatchObject(unavailable);
   });
   it.each([
+    { path: undefined, correlationId: undefined },
+    { path: undefined },
+    { correlationId: undefined },
+    { correlationId: 'corr-other' },
     { id },
     { id: 'ORG-OTHER' },
     { organizationId: id },
@@ -66,8 +86,13 @@ describe('purchase order policy hierarchy', () => {
     { data: { id, hierarchyVersion: 7 } },
     { details: [{ path: 'organization', message: 'conflict', id }] },
     { path: '/v1/organizations/ORG-OTHER' },
-  ])('refuses contradictory evidence in an organization 404 %#', async (evidence) => {
-    transport.mockResolvedValue(Response.json({ ...envelope, ...evidence }, { status: 404 }));
+  ])('refuses incomplete or contradictory evidence in an organization 404 %#', async (evidence) => {
+    transport.mockResolvedValue(
+      Response.json(
+        { ...envelope, ...evidence },
+        { status: 404, headers: { 'x-correlation-id': envelope.correlationId } },
+      ),
+    );
     await expect(check()).rejects.toMatchObject(unavailable);
   });
   it.each([
@@ -78,7 +103,7 @@ describe('purchase order policy hierarchy', () => {
     Response.json({ id, hierarchyVersion: 7, extra: 'x'.repeat(2048) }),
     Response.json(missing, { status: 403 }),
     Response.json(missing, { status: 503 }),
-    Response.json({ ...missing, message: 'Route not found' }, { status: 404 }),
+    Response.json({ ...envelope, message: 'Route not found' }, { status: 404 }),
     new Response('bad response', { status: 404 }),
     new Response(null, { status: 302 }),
   ])('refuses unavailable or malformed answers %#', async (response) => {

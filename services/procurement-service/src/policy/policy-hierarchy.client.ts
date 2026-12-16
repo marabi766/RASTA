@@ -1,10 +1,12 @@
 import { Inject, Injectable, Optional } from '@nestjs/common';
 import { apiErrorSchema, errorDetailSchema, organizationIdSchema } from '@rasta/contracts';
 import {
+  CORRELATION_ID_HEADER,
   exchangeWithDeadline,
   getContext,
   InternalHttpClient,
   InternalTokenService,
+  isServiceCorrelationId,
   RastaError,
   readBoundedJson,
 } from '@rasta/nest-common';
@@ -22,10 +24,10 @@ const confirmation = z.strictObject({
 const outside = z.strictObject({
   code: z.literal('NOT_FOUND'),
   message: z.literal('Organization not found'),
-  correlationId: apiErrorSchema.shape.correlationId.optional(),
+  correlationId: apiErrorSchema.shape.correlationId.refine(isServiceCorrelationId),
   traceId: apiErrorSchema.shape.traceId,
   timestamp: apiErrorSchema.shape.timestamp.optional(),
-  path: apiErrorSchema.shape.path,
+  path: apiErrorSchema.shape.path.unwrap(),
   details: z.array(z.strictObject(errorDetailSchema.shape)).optional(),
 });
 
@@ -48,12 +50,13 @@ export class PolicyHierarchy {
       });
       const base = this.env.ORGANIZATION_SERVICE_URL.replace(/\/+$/, '');
       const path = '/v1/organizations/' + encodeURIComponent(organizationIdSchema.parse(target));
+      const { correlationId } = getContext();
       return await exchangeWithDeadline(
         this.env.PROCUREMENT_ORGANIZATION_REQUEST_TIMEOUT_MS,
         (signal) =>
           sender.send(base + path, {
             method: 'GET',
-            headers: { accept: 'application/json', 'x-correlation-id': getContext().correlationId },
+            headers: { accept: 'application/json', [CORRELATION_ID_HEADER]: correlationId },
             signal,
           }),
         async (response) => {
@@ -62,7 +65,12 @@ export class PolicyHierarchy {
           const body = await readBoundedJson(response, MAX_RESPONSE_BYTES);
           if (response.status === 404) {
             const absence = outside.parse(body);
-            if (absence.path !== undefined && absence.path !== path)
+            const echoedId = response.headers.get(CORRELATION_ID_HEADER);
+            if (
+              absence.path !== path ||
+              absence.correlationId !== correlationId ||
+              (echoedId !== null && echoedId !== correlationId)
+            )
               throw RastaError.upstreamUnavailable(DIRECTORY);
             return null;
           }
