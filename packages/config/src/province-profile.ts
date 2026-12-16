@@ -167,8 +167,9 @@ function apiModule(resource?: string, operation?: string): ProvinceModule | unde
     case 'offers':
     case 'cart':
     case 'orders':
-    case 'returns':
       return 'parts';
+    case 'returns':
+      return operation === 'dispatch-reconciliation' ? 'return-shipments' : 'parts';
     case 'settlements':
       return operation === 'returns' ? 'parts' : undefined;
     case 'aggregations':

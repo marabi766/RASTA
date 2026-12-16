@@ -458,6 +458,7 @@ describe('provincial module selection over HTTP', () => {
     ['procurement', 'GET', '/v1/cart'],
     ['procurement', 'POST', '/v1/orders'],
     ['procurement', 'POST', '/v1/returns'],
+    ['procurement', 'POST', '/v1/returns/R1/cancellation'],
     ['parts', 'GET', '/v1/aggregations'],
     ['parts', 'GET', '/v1/aggregation-settings'],
     ['parts', 'POST', '/v1/aggregation-settings'],
@@ -481,6 +482,83 @@ describe('provincial module selection over HTTP', () => {
     expect(await send(port, { caller: 'B', path: allowed })).toMatchObject({ status: 200 });
     expect(received).toHaveLength(1);
     expect(received[0]!.headers['x-organization-id']).toBe('ORG_B');
+  });
+});
+
+describe('return dispatch reconciliation through the provincial gateway', () => {
+  const path = '/v1/returns/R1/dispatch-reconciliation';
+
+  it.each([{ modules: ['parts'] }, { modules: ['parts', 'inventory'] }] as const)(
+    'blocks keyed retries and path variants before dispatch with $modules',
+    async ({ modules }) => {
+      const port = await startGateway(service.port, modules);
+      for (const caller of ['A', 'B']) {
+        const headers = { 'idempotency-key': randomBytes(16).toString('hex') };
+        for (const target of [
+          path,
+          path,
+          '/v1/returns/R1/DISPATCH-RECONCILIATION/?module=parts',
+          '/v1/returns/R1//%64ispatch%2Dreconciliation/',
+        ]) {
+          expect(await send(port, { caller, method: 'POST', path: target, headers })).toMatchObject(
+            {
+              status: 403,
+              code: 'FORBIDDEN',
+            },
+          );
+        }
+      }
+      expect(received).toHaveLength(0);
+      expect(proxy.circuitStates()).toEqual({});
+
+      expect(await send(port, { path: '/v1/returns/R1' })).toMatchObject({ status: 200 });
+      expect(received.map((call) => call.path)).toEqual(['/v1/returns/R1']);
+    },
+  );
+
+  it('relays the authenticated tenant and original key to marketplace on every enabled attempt', async () => {
+    const port = await startGateway(service.port, ['parts', 'inventory', 'return-shipments']);
+    const key = randomBytes(16).toString('hex');
+    const headers = {
+      'idempotency-key': key,
+      'x-organization-id': 'ORG_A',
+      'x-user-id': 'USR_A',
+      'x-user-roles': 'SYSTEM_ADMIN',
+    };
+    const attempt = { method: 'POST', path, caller: 'B', headers };
+    expect(await send(port, { ...attempt, caller: 'ANON' })).toMatchObject({ status: 401 });
+    expect(await send(port, { ...attempt, headers: {} })).toMatchObject({
+      status: 400,
+      code: 'VALIDATION_FAILED',
+    });
+    expect(received).toHaveLength(0);
+
+    // Marketplace owns idempotency and the reconciliation outcome.
+    behaviour = () => {
+      throw new RastaError('IDEMPOTENCY_KEY_REUSED', 'Request refused');
+    };
+    for (let i = 0; i < 2; i++) {
+      expect(await send(port, attempt)).toMatchObject({
+        status: 409,
+        code: 'IDEMPOTENCY_KEY_REUSED',
+      });
+    }
+    expect(received).toHaveLength(2);
+    for (const call of received) {
+      expect(call).toMatchObject({
+        method: 'POST',
+        path,
+        headers: {
+          'x-organization-id': 'ORG_B',
+          'x-user-id': 'USR_B',
+          'x-user-roles': 'ORGANIZATION_ADMIN',
+          'idempotency-key': key,
+        },
+      });
+      await expect(
+        internalTokens.verify(String(call.headers['x-internal-token']), 'marketplace-service'),
+      ).resolves.toMatchObject({ callerService: 'api-gateway', purpose: 'RELAY' });
+    }
   });
 });
 
