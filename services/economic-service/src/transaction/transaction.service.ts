@@ -57,6 +57,8 @@ import {
   type ResolveDisputeDto,
 } from './dto';
 
+const GROUPED_ORDER_TYPE = 'PROCUREMENT_ORDER' satisfies TransactionType;
+
 /**
  * Transactions — the obligations everything else in this service acts on.
  *
@@ -103,6 +105,15 @@ export class TransactionService {
   }
 
   assertCreationEnabled(transactionType: string): void {
+    // Neither a caller name nor a PO reference proves the owner's immutable approved terms.
+    // Keep creation and its replays closed until those terms can be verified (ADR-061 § 4).
+    if (transactionType === GROUPED_ORDER_TYPE) {
+      throw RastaError.forbidden('Grouped purchase order origination is disabled');
+    }
+    this.assertProviderEnabled(transactionType);
+  }
+
+  private assertProviderEnabled(transactionType: string): void {
     assertOrderProvider(transactionType, this.provider, this.env.RASTA_PROVINCE_PROFILE);
   }
 
@@ -819,11 +830,7 @@ export class TransactionService {
     if (command === 'DISPUTE') {
       assertOrderSelection(transaction.transactionType, this.env.RASTA_PROVINCE_PROFILE);
     } else {
-      assertOrderProvider(
-        transaction.transactionType,
-        this.provider,
-        this.env.RASTA_PROVINCE_PROFILE,
-      );
+      this.assertProviderEnabled(transaction.transactionType);
     }
     return authority;
   }
@@ -952,7 +959,7 @@ export class TransactionService {
     if (!transaction) throw RastaError.notFound('Transaction', transactionId);
     if (act === 'READ') {
       assertTransactionVisible(transaction);
-      this.assertCreationEnabled(transaction.transactionType);
+      this.assertProviderEnabled(transaction.transactionType);
     } else {
       await this.authorizeAct(transaction, act);
     }

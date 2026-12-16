@@ -62,7 +62,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
   };
   const journal = { findFirst: jest.fn() };
   const walletHold = { findMany: jest.fn() };
-  const commissions = { chargeFor: jest.fn(), record: jest.fn() };
+  const commissions = { pricingOf: jest.fn(), chargeFor: jest.fn(), record: jest.fn() };
   const tx = {
     settlement: { create: jest.fn() },
     $executeRaw: jest.fn(),
@@ -70,14 +70,16 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     transaction: { updateMany: jest.fn() },
     idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
   };
+  const beginTransaction = jest.fn((run: (client: typeof tx) => Promise<unknown>) => run(tx));
   const prisma = {
     client: { journal, walletHold },
-    transaction: (run: (client: typeof tx) => Promise<unknown>) => run(tx),
+    transaction: beginTransaction,
   } as never;
   const repository = {
     lockForUpdate: jest.fn(async () => row),
     findByIdForParty: jest.fn(async (): Promise<typeof row | null> => row),
     findBySource: jest.fn().mockResolvedValue(row),
+    findByIdempotencyKey: jest.fn(),
     heldProven: async () => new Set([id]),
     create: jest.fn(),
     transition: jest.fn(),
@@ -103,7 +105,6 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     enqueue: jest.fn(),
     resolveAccount: jest.fn(),
   };
-  const unused = {} as never;
   const hierarchy = { withinVersion: jest.fn().mockResolvedValue(null) };
   const service = new TransactionService(
     prisma,
@@ -112,7 +113,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     walletRepository as never,
     env,
     ledger as never,
-    unused,
+    commissions as never,
     hierarchy as never,
     provider,
   );
@@ -163,6 +164,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
   }
   return {
     service,
+    beginTransaction,
     hierarchy,
     settlements,
     provider,
@@ -249,13 +251,14 @@ it.each([
 );
 
 it.each([
-  [order, 'ORDER'],
-  ['MAINTENANCE_SERVICE', 'MAINTENANCE'],
-  ['CONSTRUCTION_STATEMENT', 'STATEMENT'],
+  [order, 'ORDER', rewards],
+  ['MAINTENANCE_SERVICE', 'MAINTENANCE', rewards],
+  ['CONSTRUCTION_STATEMENT', 'STATEMENT', rewards],
+  ['PROCUREMENT_ORDER', 'PURCHASE_ORDER', rfq],
 ] as const)(
   'blocks disabled %s obligations before looking up an event duplicate',
-  async (transactionType, sourceType) => {
-    const { service, tx, repository, expectNoEffects } = fixture(rewards);
+  async (transactionType, sourceType, profile) => {
+    const { service, tx, repository, expectNoEffects } = fixture(profile);
     await runWithContext(saga, async () => {
       await expect(
         service.recordAuthorisedObligation(tx as never, {
@@ -337,6 +340,7 @@ it.each<[ProvinceProfileInput, string]>([
   const stop = new Error('test stops at the wallet boundary');
   wallets.refundHold.mockRejectedValue(stop);
   await runWithContext(admin(payee), async () => {
+    await expect(service.assertMayReplay(id, 'READ')).resolves.toBeUndefined();
     await expect(service.assertMayReplay(id, 'REFUND')).resolves.toBeUndefined();
     await expect(service.refund(id, 'refund')).rejects.toBe(stop);
   });
@@ -417,6 +421,61 @@ it.each<[ProvinceProfileInput, string]>([
   expect(claim).not.toHaveBeenCalled();
   expect(grantFor).not.toHaveBeenCalled();
   expectNoEffects();
+});
+
+describe('grouped origination', () => {
+  const procurement = createSystemContext({
+    organizationId: payer,
+    correlationId: 'COR_3',
+    callerService: 'procurement-service',
+  });
+  const contract = createSystemContext({
+    organizationId: payer,
+    correlationId: 'COR_4',
+    callerService: 'contract-service',
+  });
+  const po = { sourceType: 'PURCHASE_ORDER', sourceReference: 'PO_SAMPLE' };
+  it.each([
+    { name: 'administrator without a PO', caller: admin(payer), terms: {} },
+    { name: 'contract service without a PO', caller: contract, terms: {} },
+    { name: 'another tenant claiming the PO', caller: admin('ORG-OTHER'), terms: po },
+    {
+      name: 'marketplace source',
+      caller: saga,
+      terms: { sourceType: 'ORDER', sourceReference: 'ORD_1' },
+    },
+    { name: 'unverified PO', caller: procurement, terms: po },
+    { name: 'substituted amount', caller: procurement, terms: { ...po, grossAmountMinor: '1' } },
+    {
+      name: 'substituted payee',
+      caller: procurement,
+      terms: { ...po, counterpartyOrganizationId: 'ORG-OTHER' },
+    },
+    { name: 'obligation without a hold', caller: procurement, terms: { ...po, holdFunds: false } },
+  ])('refuses $name before replay or financial effects', async ({ caller, terms }) => {
+    const type = 'PROCUREMENT_ORDER';
+    const { controller, service, repository, beginTransaction, run, claim, expectNoEffects } =
+      commandFixture(rfq, 'retained', type);
+    const input = createTransactionSchema.parse({
+      transactionType: type,
+      businessLine: 'PROCUREMENT',
+      counterpartyOrganizationId: payee,
+      grossAmountMinor: '1000',
+      holdFunds: true,
+      ...terms,
+    });
+    const denied = { code: 'FORBIDDEN', message: 'Grouped purchase order origination is disabled' };
+    await runWithContext(caller, async () => {
+      await expect(service.create(input)).rejects.toMatchObject(denied);
+      await expect(controller.create(key, input)).rejects.toMatchObject(denied);
+      await expect(service.creationReplayEvidence(key, input)).rejects.toMatchObject(denied);
+    });
+    expect(run).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(repository.findByIdempotencyKey).not.toHaveBeenCalled();
+    expect(beginTransaction).not.toHaveBeenCalled();
+    expectNoEffects();
+  });
 });
 
 it.each([
