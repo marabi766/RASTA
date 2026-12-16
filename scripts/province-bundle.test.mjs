@@ -1,0 +1,227 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { test } from 'node:test';
+
+const shared = ['asset', 'audit', 'document', 'identity', 'notification', 'organization'];
+const combined = [...shared, 'economic', 'marketplace', 'procurement', 'supplier'];
+const marker = 'offline-private-canary';
+const url = 'postgresql://rasta_asset:' + marker + '@db.invalid/rasta_asset';
+const config = resolve(import.meta.dirname, '../packages/config/dist/index.js');
+
+/** @param {string[]} modules */
+function profile(modules) {
+  return JSON.stringify({ provinceId: 'آزمایش', modules });
+}
+
+/** @param {string} path @param {string} data */
+function put(path, data = '') {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, data);
+}
+
+/** @param {string} script @param {string[]} args @param {NodeJS.ProcessEnv} env */
+function run(script, args, env) {
+  const result = spawnSync(process.execPath, [script, ...args], {
+    cwd: dirname(script),
+    env,
+    timeout: 15_000,
+    encoding: 'utf8',
+  });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  assert.doesNotMatch(result.stdout + result.stderr, /offline-private-canary|آزمایش/);
+  return result;
+}
+
+/** @param {import('node:test').TestContext} t */
+function fixture(t) {
+  const root = mkdtempSync(join(import.meta.dirname, '.province-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stage = join(root, 'staging');
+  const output = join(root, 'bundle');
+  const runtime = join(output, 'runtime');
+  const apps = ['web', 'api-gateway', ...combined.map((name) => name + '-service')];
+  for (const app of apps) {
+    const dir = join(stage, app);
+    const web = app === 'web';
+    const manifest = JSON.parse(
+      readFileSync(
+        resolve(import.meta.dirname, '..', web ? 'apps' : 'services', app, 'package.json'),
+        'utf8',
+      ),
+    );
+    put(
+      join(dir, 'package.json'),
+      JSON.stringify({ name: manifest.name, scripts: { start: marker } }),
+    );
+    put(join(dir, '.env.migrator'), marker);
+    put(join(dir, 'prisma/migrations/fixture.sql'), marker);
+    const deps = join(dir, 'node_modules');
+    for (const name of Object.keys(manifest.dependencies)) {
+      if (name === '@rasta/config') continue;
+      put(join(deps, name, 'package.json'), JSON.stringify({ name }));
+      if (name.startsWith('@rasta/')) put(join(deps, name, 'dist/index.js'));
+    }
+    // A portable pnpm link and a synthetic entry point. Only the guard loads real config.
+    put(
+      join(deps, '.pnpm/config/dist/index.js'),
+      'module.exports = require(process.env.FIXTURE_CONFIG);',
+    );
+    put(join(deps, '.pnpm/config/package.json'), '{"name":"@rasta/config","main":"dist/index.js"}');
+    symlinkSync('../.pnpm/config', join(deps, '@rasta/config'));
+    const sentinel = 'process.stdout.write(process.env.NODE_ENV)';
+    if (web) {
+      for (const file of [
+        '.next/BUILD_ID',
+        '.next/required-server-files.json',
+        '.next/server/server-reference-manifest.json',
+        '.next/static/fixture.js',
+        'public/fixture.svg',
+        'next.config.mjs',
+        'discovery-pages.cjs',
+        'upload-limit.cjs',
+      ])
+        put(join(dir, file));
+      put(join(dir, '.next/cache/fixture'), marker);
+      put(join(deps, 'next/dist/bin/next'), sentinel);
+    } else {
+      put(join(dir, 'dist/main.js'), sentinel);
+      if (app !== 'api-gateway') put(join(dir, 'dist/generated/prisma/index.js'));
+    }
+  }
+  put(join(stage, 'construction-service/dist/main.js'), marker);
+  /** @param {string[]} modules */
+  function pack(modules) {
+    return run(join(import.meta.dirname, 'province-bundle.mjs'), [stage, output], {
+      RASTA_PROVINCE_PROFILE: profile(modules),
+      DATABASE_URL_ASSET: url,
+      DATABASE_URL_ASSET_MIGRATOR: marker,
+      POSTGRES_PASSWORD_ASSET_MIGRATOR: marker,
+    });
+  }
+  return { stage, output, runtime, pack };
+}
+
+for (const [modules, services] of [
+  [['procurement'], [...shared, 'procurement', 'supplier']],
+  [['parts'], [...shared, 'economic', 'marketplace', 'supplier']],
+  [['rfq', 'procurement', 'parts'], combined],
+]) {
+  test(modules.join('+') + ' ships only selected applications and splits settings', (t) => {
+    const { pack, output, runtime } = fixture(t);
+    const result = pack(modules);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(
+      readdirSync(runtime).sort(),
+      ['web', 'api-gateway', ...services.map((name) => name + '-service')].sort(),
+    );
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(output, 'provisioning.json'), 'utf8')),
+      services
+        .flatMap((name) =>
+          ['DATABASE_URL_', 'POSTGRES_PASSWORD_'].map(
+            (prefix) => prefix + name.toUpperCase() + '_MIGRATOR',
+          ),
+        )
+        .sort(),
+    );
+    for (const file of readdirSync(output, { recursive: true, withFileTypes: true })) {
+      if (!file.isFile()) continue;
+      const path = join(file.parentPath, file.name);
+      const data = readFileSync(path, 'utf8');
+      assert.doesNotMatch(data, /offline-private-canary|آزمایش/);
+      if (relative(output, path) !== 'provisioning.json') assert.doesNotMatch(data, /_MIGRATOR/);
+    }
+    for (const app of readdirSync(runtime)) {
+      const selection = JSON.parse(readFileSync(join(runtime, app, 'selection.json'), 'utf8'));
+      assert.equal(
+        selection.databaseSetting,
+        app.endsWith('-service') ? 'DATABASE_URL_' + app.split('-')[0].toUpperCase() : null,
+      );
+    }
+    assert.equal(pack(['insurance']).status, 1);
+    assert.ok(existsSync(join(runtime, 'supplier-service/dist/main.js')));
+  });
+}
+
+test('launch guard binds the province and accepts only its own runtime role', (t) => {
+  const { pack, runtime } = fixture(t);
+  assert.equal(pack(['parts', 'procurement', 'rfq']).status, 0);
+  /** @param {string} app @param {NodeJS.ProcessEnv} env */
+  function start(app, env) {
+    return run(join(runtime, app, 'start.mjs'), [], {
+      FIXTURE_CONFIG: config,
+      RASTA_PROVINCE_PROFILE: profile(['rfq', 'parts', 'procurement']),
+      ...env,
+    });
+  }
+  for (const app of ['api-gateway', 'web', 'asset-service']) {
+    const result = start(app, app === 'asset-service' ? { DATABASE_URL_ASSET: url } : {});
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'production');
+  }
+  assert.equal(start('web', { DATABASE_URL_ASSET: url }).status, 1);
+  for (const extra of [
+    { DATABASE_URL_ASSET: undefined },
+    { DATABASE_URL_ASSET: marker },
+    { DATABASE_URL_ASSET: url.replace('rasta_asset', 'rasta_identity') },
+    { DATABASE_URL: url },
+    { DATABASE_URL_INVENTORY: url },
+    { OTHER: url.replace('rasta_asset', 'rasta_asset_migrator') },
+    { POSTGRES_PASSWORD_ASSET_MIGRATOR: marker },
+    { RASTA_PROVINCE_PROFILE: profile(['parts']) },
+    { RASTA_PROVINCE_PROFILE: profile(['parts', 'procurement', 'rfq']).replace('آزمایش', marker) },
+  ]) {
+    const result = start('asset-service', { DATABASE_URL_ASSET: url, ...extra });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+  }
+});
+
+test('missing module, artifact or production dependency leaves no output', (t) => {
+  const { pack, stage, output } = fixture(t);
+  assert.equal(pack(['rfq']).status, 1);
+  assert.equal(existsSync(output), false);
+  for (const entry of [
+    'supplier-service',
+    'asset-service/dist/generated/prisma/index.js',
+    'web/.next/required-server-files.json',
+    'api-gateway/node_modules/@rasta/contracts/dist/index.js',
+    'api-gateway/node_modules/helmet/package.json',
+  ]) {
+    renameSync(join(stage, entry), join(stage, 'removed'));
+    assert.equal(pack(['procurement']).status, 1);
+    assert.equal(existsSync(output), false);
+    renameSync(join(stage, 'removed'), join(stage, entry));
+  }
+});
+
+test('rejects credentials in copied trees and links escaping a deployment', (t) => {
+  const { pack, stage, output } = fixture(t);
+  const hidden = join(stage, 'asset-service/dist/.env.production');
+  put(hidden, marker);
+  assert.equal(pack(['parts']).status, 1);
+  assert.equal(existsSync(output), false);
+  rmSync(hidden);
+  const nested = join(stage, 'asset-service/node_modules/@rasta/construction-service');
+  put(join(nested, 'dist/main.js'), marker);
+  assert.equal(pack(['parts']).status, 1);
+  assert.equal(existsSync(output), false);
+  rmSync(nested, { recursive: true });
+  symlinkSync('../../construction-service', join(stage, 'asset-service/node_modules/other'));
+  assert.equal(pack(['parts']).status, 1);
+  assert.equal(existsSync(output), false);
+});
