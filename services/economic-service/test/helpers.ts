@@ -190,7 +190,7 @@ export function wire(prisma: PrismaService, env: EconomicEnv = testEnv()): Wirin
   const ledgerRepository = new LedgerRepository(prisma);
   const ledger = new LedgerService(ledgerRepository, prisma, env, silentLogger);
   const walletRepository = new WalletRepository(prisma);
-  const wallets = new WalletService(walletRepository, ledger, prisma);
+  const wallets = new WalletService(walletRepository, ledger, prisma, env);
   const transactionRepository = new TransactionRepository(prisma);
   // No suite built here asks the hierarchy: a union administrator acting for
   // another organization is `union-admin-financial-authority.int-spec.ts`'s,

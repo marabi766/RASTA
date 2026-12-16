@@ -17,7 +17,7 @@ import { PaymentService, type TopUpResult } from '../payment/payment.service';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
 import { assertNotAuditor, assertWalletVisible } from '../access/access';
-import { toHoldView, toWalletView, type HoldRow, type WalletRow } from '../shared/views';
+import { toHoldView, toWalletView, type WalletRow } from '../shared/views';
 import {
   listHoldsQuerySchema,
   walletQuerySchema,
@@ -141,8 +141,9 @@ export class WalletController {
   @ApiOperation({
     summary: 'Escrow holds on this wallet',
     description:
-      'Filter by `status`. An ACTIVE hold is money committed to an obligation and not yet ' +
-      'settled; the sum of them is the wallet pending balance.',
+      'Returns up to 100 recent visible holds, optionally filtered by `status`. ' +
+      'When Parts is disabled, marketplace order holds are omitted. The pending balance ' +
+      'still includes all ACTIVE holds, including those omitted from this list.',
   })
   async holds(
     @Param('id') id: string,
@@ -151,7 +152,7 @@ export class WalletController {
     const wallet = await this.wallets.getById(id);
     assertWalletVisible(wallet);
     const rows = await this.wallets.listHolds(id, query.status);
-    return { items: rows.map((row) => toHoldView(row as HoldRow)) };
+    return { items: rows.map(toHoldView) };
   }
 
   // ---- Writes --------------------------------------------------------------
