@@ -19,6 +19,7 @@ import {
   type DisputeFormValues,
 } from '@/lib/transaction-dispute-fields';
 
+import { financialReader, transactionIdentity } from './financial-read';
 import { callGateway, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
@@ -73,12 +74,7 @@ const minorUnits = z
   .regex(/^(0|[1-9]\d*)$/)
   .pipe(amountMinorSchema);
 
-const transactionFields = z.object({
-  id: z.string().min(1),
-  /** The payer. */
-  organizationId: z.string(),
-  /** The payee; `null` for an obligation with no counterparty. */
-  counterpartyOrganizationId: z.string().nullable(),
+const transactionFields = transactionIdentity.extend({
   transactionType: z.string(),
   status: z.string(),
   /** Whether HELD is proven (`presentTransactionStatus`). Absent from an older service: not proven. */
@@ -146,6 +142,10 @@ export async function fetchTransaction(
   session: WebSession,
   transactionId: string,
 ): Promise<ReadResult<Transaction>> {
+  const reader = financialReader(session);
+  if (!reader || !transactionIdentity.shape.id.safeParse(transactionId).success) {
+    return { kind: 'FORBIDDEN' };
+  }
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -154,7 +154,15 @@ export async function fetchTransaction(
     });
 
     const parsed = transactionSchema.safeParse(response.data);
-    if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
+    if (
+      !parsed.success ||
+      parsed.data.id !== transactionId ||
+      (!reader.canReadAnyTransactionDetail &&
+        parsed.data.organizationId !== reader.organizationId &&
+        parsed.data.counterpartyOrganizationId !== reader.organizationId)
+    ) {
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
     if (error instanceof GatewayRequestError) {

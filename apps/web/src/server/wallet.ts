@@ -3,15 +3,14 @@ import {
   MAX_AMOUNT_MINOR,
   MIN_SIGNED_AMOUNT_MINOR,
   amountMinorSchema,
-  organizationIdSchema,
   prefixedIdSchema,
   seedIdSchema,
   signedAmountMinorSchema,
 } from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
-import { rolesGuardAdmits } from './roles-guard';
-import { actingOrganizationId, sessionAuthority, tenantCredential } from './session-organization';
+import { financialReader, transactionIdentity } from './financial-read';
+import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { renderableDate } from './instant';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -92,13 +91,6 @@ const holdsPageSchema = z.object({
 
 export type HoldsPage = z.infer<typeof holdsPageSchema>;
 
-const transactionIdSchema = seedIdSchema(ID_PREFIXES.transaction);
-const transactionIdentity = z.object({
-  id: transactionIdSchema,
-  organizationId: organizationIdSchema,
-  counterpartyOrganizationId: organizationIdSchema.nullable(),
-});
-
 const transactionSchema = transactionIdentity.extend({
   transactionType: z.string(),
   status: z.string(),
@@ -122,18 +114,6 @@ const transactionSchema = transactionIdentity.extend({
   failureReason: z.string().nullable().prefault(null),
 });
 
-// GET /v1/transactions uses the pinned organization's roles, including the auditor veto.
-function transactionReader(session: WebSession): string | null {
-  const authority = sessionAuthority(session);
-  if (
-    !authority ||
-    !rolesGuardAdmits(authority.roles, ['SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN'])
-  ) {
-    return null;
-  }
-  return authority.organizationId;
-}
-
 const transactionPageSchema = (organizationId: string, includeIncoming: boolean) => {
   // Both party ids are evidence for this check only. Keep them out of the rendered model.
   const visibleRow = transactionSchema.transform(
@@ -147,7 +127,7 @@ const transactionPageSchema = (organizationId: string, includeIncoming: boolean)
   return z
     .object({
       items: z.array(visibleRow),
-      nextCursor: transactionIdSchema.nullable(),
+      nextCursor: transactionIdentity.shape.id.nullable(),
       hasMore: z.boolean(),
     })
     .refine(({ items, nextCursor, hasMore }) =>
@@ -177,8 +157,11 @@ export type { ReadResult };
 async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
-  schema: S,
+  schemaFor: (organizationId: string) => S,
 ): Promise<ReadResult<z.infer<S>>> {
+  const reader = financialReader(session);
+  if (!reader) return { kind: 'FORBIDDEN' };
+  const schema = schemaFor(reader.organizationId);
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -203,13 +186,13 @@ export async function fetchWallet(
   session: WebSession,
   currency = IRR.code,
 ): Promise<ReadResult<Wallet>> {
-  const organizationId = actingOrganizationId(session);
   return read(
     session,
     `/v1/wallets/me?currency=${encodeURIComponent(currency)}`,
-    walletSchema.refine(
-      (wallet) => wallet.organizationId === organizationId && wallet.currency === currency,
-    ),
+    (organizationId) =>
+      walletSchema.refine(
+        (wallet) => wallet.organizationId === organizationId && wallet.currency === currency,
+      ),
   );
 }
 
@@ -224,7 +207,7 @@ export function fetchHolds(
   return read(
     session,
     `/v1/wallets/${encodeURIComponent(walletId)}/holds${query ? `?${query}` : ''}`,
-    holdsPageSchema.refine(({ items }) => items.every((hold) => hold.walletId === walletId)),
+    () => holdsPageSchema.refine(({ items }) => items.every((hold) => hold.walletId === walletId)),
   );
 }
 
@@ -242,8 +225,6 @@ export async function fetchTransactions(
   session: WebSession,
   query: TransactionListQuery = {},
 ): Promise<ReadResult<TransactionPage>> {
-  const organizationId = transactionReader(session);
-  if (!organizationId) return { kind: 'FORBIDDEN' };
   const includeIncoming = query.includeIncoming === true;
   const params = new URLSearchParams({ limit: String(TRANSACTIONS_PER_PAGE) });
   if (includeIncoming) params.set('includeIncoming', 'true');
@@ -251,9 +232,7 @@ export async function fetchTransactions(
   if (query.transactionType) params.set('transactionType', query.transactionType);
   if (query.cursor) params.set('cursor', query.cursor);
 
-  return read(
-    session,
-    `/v1/transactions?${params.toString()}`,
+  return read(session, `/v1/transactions?${params.toString()}`, (organizationId) =>
     transactionPageSchema(organizationId, includeIncoming),
   );
 }
@@ -261,7 +240,7 @@ export async function fetchTransactions(
 export function fetchPaymentProvider(
   session: WebSession,
 ): Promise<ReadResult<PaymentProviderDisclosure>> {
-  return read(session, '/v1/wallets/provider', providerSchema);
+  return read(session, '/v1/wallets/provider', () => providerSchema);
 }
 
 // ---------------------------------------------------------------------------

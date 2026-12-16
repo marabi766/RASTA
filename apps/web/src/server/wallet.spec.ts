@@ -16,7 +16,7 @@ import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
-const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1');
+const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_1', ['ORGANIZATION_ADMIN']);
 
 /**
  * Reading the wallet, and parsing the top-up form. Mirrors
@@ -420,10 +420,13 @@ describe('transaction history', () => {
     ],
   ] as const)('makes no request with %s', async (_reason, session) => {
     const { impl, urls } = answering({ items: [], nextCursor: null, hasMore: false });
-    const result = await withFetch(impl, () =>
-      fetchTransactions(session, { includeIncoming: true }),
-    );
-    expect(result).toEqual({ kind: 'FORBIDDEN' });
+    await withFetch(impl, async () => {
+      const denied = { kind: 'FORBIDDEN' };
+      expect(await fetchTransactions(session, { includeIncoming: true })).toEqual(denied);
+      expect(await fetchWallet(session)).toEqual(denied);
+      expect(await fetchHolds(session, WALLET.id)).toEqual(denied);
+      expect(await fetchPaymentProvider(session)).toEqual(denied);
+    });
     expect(urls).toEqual([]);
   });
 

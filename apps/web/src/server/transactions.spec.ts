@@ -19,7 +19,7 @@ import { pinnedTokens } from '@/test/session-token';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
-const ACCESS_TOKEN_VALUE = actingAccessToken('ORG-DEH-0001');
+const ACCESS_TOKEN_VALUE = actingAccessToken('ORG-DEH-0001', ['ORGANIZATION_ADMIN']);
 
 /**
  * One transaction and its dispute commands: the reader refuses an answer that
@@ -38,7 +38,7 @@ Object.assign(process.env, {
 
 const SESSION = { accessToken: ACCESS_TOKEN_VALUE, organizationId: 'ORG-DEH-0001' } as WebSession;
 const SUBMISSION = 'sub_AAAAAAAAAAAAAAAAAAAA';
-const TXN = 'TXN_01JABCDEFGHJKMNPQRSTVWXYZ';
+const TXN = 'TXN_00000000000000000000000001';
 
 function jsonResponse(status: number, body: unknown, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {
@@ -94,12 +94,91 @@ beforeEach(() => {
   global.fetch = fetchMock as unknown as typeof fetch;
 });
 
-async function read(body: unknown, status = 200) {
+async function read(body: unknown, status = 200, session = SESSION) {
   fetchMock.mockResolvedValueOnce(jsonResponse(status, body));
-  return fetchTransaction(SESSION, TXN);
+  return fetchTransaction(session, TXN);
 }
 
 describe('reading one transaction', () => {
+  const other = 'ORG-TEST-C';
+  const union = {
+    ...SESSION,
+    organizationId: other,
+    accessToken: actingAccessToken(other, ['UNION_ADMIN']),
+  };
+  const platform = {
+    ...union,
+    accessToken: actingAccessToken(other, ['OPERATOR'], {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  };
+  const switchedToken = actingAccessToken(WIRE.organizationId, [], {
+    org_ids: [WIRE.organizationId, other],
+    org_roles: [`${WIRE.organizationId}:UNION_ADMIN`, `${other}:ORGANIZATION_ADMIN`],
+  });
+
+  it.each([
+    ['no pin', { ...platform, organizationId: null }],
+    ['revoked pin', { ...SESSION, accessToken: union.accessToken }],
+    ['operator', { ...SESSION, accessToken: actingAccessToken(WIRE.organizationId) }],
+    [
+      'auditor veto',
+      {
+        ...SESSION,
+        accessToken: actingAccessToken(WIRE.organizationId, ['AUDITOR', 'ORGANIZATION_ADMIN'], {
+          realm_access: { roles: ['SYSTEM_ADMIN'] },
+        }),
+      },
+    ],
+  ] as const)('does not send credentials for %s', async (_reason, session) => {
+    await expect(fetchTransaction(session, TXN)).resolves.toEqual({ kind: 'FORBIDDEN' });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([WIRE.counterpartyOrganizationId, null])(
+    'rejects a foreign payer with payee %s even if the active organization is privileged',
+    async (counterpartyOrganizationId) => {
+      const session = { ...SESSION, organizationId: other, accessToken: switchedToken };
+      expect(await read({ ...WIRE, counterpartyOrganizationId }, 200, session)).toEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+      expect(fetchMock.mock.calls[0]?.[1].headers['x-organization-id']).toBe(other);
+    },
+  );
+
+  it('lets the pinned payee see a provisional net without treating it as settlement', async () => {
+    const payee = WIRE.counterpartyOrganizationId;
+    const session = {
+      ...SESSION,
+      organizationId: payee,
+      accessToken: actingAccessToken(payee, ['ORGANIZATION_ADMIN']),
+    };
+    expect(await read({ ...WIRE, netAmountMinor: '0' }, 200, session)).toMatchObject({
+      kind: 'OK',
+      data: { id: TXN, netAmountMinor: '0', status: 'HELD', settlement: null },
+    });
+  });
+
+  it.each([
+    ['payer', SESSION],
+    ['union', union],
+    ['platform', platform],
+  ] as const)('checks the requested object and amount even for %s', async (_role, session) => {
+    expect(await read(WIRE, 200, session)).toMatchObject({ kind: 'OK', data: { id: TXN } });
+    for (const change of [
+      { id: 'TXN-OTHER' },
+      { organizationId: '' },
+      { counterpartyOrganizationId: 'invalid' },
+      { netAmountMinor: OVERFLOW },
+    ]) {
+      expect(await read({ ...WIRE, ...change }, 200, session)).toEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    }
+  });
+
   it('asks the gateway for exactly this transaction, with the session token', async () => {
     await read(WIRE);
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
