@@ -1,15 +1,36 @@
+import { HttpStatus } from '@nestjs/common';
 import {
   provinceAssetOperation,
   restrictedAssetDossier,
+  restrictedAssetRefusal,
   restrictedAssetTimeline,
   type ProvinceProfile,
 } from '@rasta/config';
+import { apiErrorSchema, ERROR_CODES } from '@rasta/contracts';
 import { RastaError } from '@rasta/nest-common';
 import type { Request } from 'express';
 import type { ProxyResponse } from './proxy.service';
 
 type AssetProjection = (response: ProxyResponse) => ProxyResponse;
 const ASSET_LIST = /^\/v1\/+assets\/*$/i;
+const refusalEnvelope = apiErrorSchema.pick({
+  message: true,
+  correlationId: true,
+  timestamp: true,
+  traceId: true,
+  path: true,
+});
+
+function restrictedHeaders(response: ProxyResponse): Record<string, string> {
+  const headers: Record<string, string> = {
+    ...response.headers,
+    'cache-control': 'private, no-store',
+  };
+  delete headers['etag'];
+  delete headers['last-modified'];
+  delete headers['content-length'];
+  return headers;
+}
 
 /** Shared asset routes stay available even when insurance is disabled. */
 export function assetProjection(
@@ -29,6 +50,21 @@ export function assetProjection(
     body.kind === 'INSURANCE_POLICY'
   ) {
     throw RastaError.forbidden('This operation is disabled for this deployment');
+  }
+  const refusal = request.method === 'POST' && restrictedAssetRefusal(operation);
+  if (refusal) {
+    return (response) => {
+      if (response.status !== HttpStatus.UNPROCESSABLE_ENTITY) return response;
+      // Rebuild from safe metadata only, including when the owner sends a
+      // legacy rule code or puts the missing items in details.
+      const envelope = refusalEnvelope.safeParse(response.body);
+      const { message, ...metadata } = envelope.success ? envelope.data : { message: '' };
+      return {
+        status: response.status,
+        headers: restrictedHeaders(response),
+        body: { ...metadata, code: ERROR_CODES.BUSINESS_RULE_VIOLATION, message: refusal(message) },
+      };
+    };
   }
   if (request.method !== 'GET' && request.method !== 'HEAD') return undefined;
   // The owner matches inspections OR active policies. Even membership and
@@ -50,13 +86,7 @@ export function assetProjection(
   delete request.headers['if-modified-since'];
   return (response) => {
     if (response.status >= 400) return response;
-    const headers: Record<string, string> = {
-      ...response.headers,
-      'cache-control': 'private, no-store',
-    };
-    delete headers['etag'];
-    delete headers['last-modified'];
-    delete headers['content-length'];
+    const headers = restrictedHeaders(response);
     if (request.method === 'HEAD') return { ...response, headers, body: undefined };
     const projected = project(response.body);
     if (!projected) throw RastaError.upstreamUnavailable('asset');

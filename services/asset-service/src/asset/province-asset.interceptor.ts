@@ -1,4 +1,5 @@
 import {
+  HttpStatus,
   Injectable,
   type CallHandler,
   type ExecutionContext,
@@ -11,11 +12,12 @@ import {
   provinceApiModule,
   provinceAssetOperation,
   restrictedAssetDossier,
+  restrictedAssetRefusal,
   restrictedAssetTimeline,
 } from '@rasta/config';
-import { RastaError } from '@rasta/nest-common';
+import { isRastaError, RastaError } from '@rasta/nest-common';
 import type { Request, Response } from 'express';
-import { map, type Observable } from 'rxjs';
+import { catchError, map, type Observable } from 'rxjs';
 
 const DISABLED = 'This operation is disabled for this deployment';
 
@@ -48,6 +50,16 @@ export class ProvinceAssetInterceptor implements NestInterceptor {
       throw RastaError.forbidden(DISABLED);
     }
 
+    const refusal = request.method === 'POST' && restrictedAssetRefusal(operation);
+    if (refusal) {
+      return next.handle().pipe(
+        catchError((error: unknown) => {
+          if (!isRastaError(error) || error.status !== HttpStatus.UNPROCESSABLE_ENTITY) throw error;
+          // Keep the diagnostic context server-side. Never relay field-level reasons.
+          throw RastaError.businessRule(refusal(error.message), error.internalContext);
+        }),
+      );
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') return next.handle();
     // List membership itself can disclose a policy expiry.
     if (route === '/' && request.query.expiringWithinDays !== undefined) {

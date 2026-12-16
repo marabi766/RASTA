@@ -137,5 +137,9 @@ export {
   provinceAssetOperation,
   provinceServices,
 } from './province-profile';
-export { restrictedAssetDossier, restrictedAssetTimeline } from './province-asset-views';
+export {
+  restrictedAssetDossier,
+  restrictedAssetRefusal,
+  restrictedAssetTimeline,
+} from './province-asset-views';
 export type { ProvinceModule, ProvinceProfile, ProvinceService } from './province-profile';

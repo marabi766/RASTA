@@ -1,4 +1,33 @@
-import { restrictedAssetDossier, restrictedAssetTimeline } from './province-asset-views';
+import {
+  restrictedAssetDossier,
+  restrictedAssetRefusal,
+  restrictedAssetTimeline,
+} from './province-asset-views';
+
+describe('restricted asset refusals', () => {
+  it.each(['activate', 'status', 'transfer'])(
+    'fails closed across both boundaries for %s',
+    (op) => {
+      const project = restrictedAssetRefusal(op)!;
+      const publicMessage = project('New private reason');
+      expect(publicMessage).toMatch(/[آ-ی]/);
+      expect(project(publicMessage)).toBe(publicMessage);
+    },
+  );
+
+  it('keeps actionable ownership guidance through a second projection', () => {
+    const project = restrictedAssetRefusal('activate')!;
+    const missing = project(
+      'The asset cannot be activated without an ownership title or registration card.',
+    );
+    expect(missing).toContain('سند مالکیت');
+    expect(project(missing)).toBe(missing);
+  });
+
+  it('leaves other operations alone', () => {
+    expect(restrictedAssetRefusal('documents')).toBeUndefined();
+  });
+});
 
 describe('restricted timeline disclosure', () => {
   const inspection = { id: 'public', category: 'INSPECTION' };

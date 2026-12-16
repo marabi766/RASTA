@@ -240,3 +240,106 @@ describe.each(tenants)('asset views for %s', (tenant) => {
     await api.get(path + 'dossier').expect(503, { code: 'UPSTREAM_UNAVAILABLE' });
   });
 });
+
+describe.each([false, true])('proxied lifecycle refusals with insurance=%s', (enabled) => {
+  const path = '/v1/assets/ORG_A_asset/';
+  const metadata = {
+    correlationId: 'COR_TEST',
+    timestamp: '2026-01-02T00:00:00.000Z',
+    traceId: '0123456789abcdef0123456789abcdef',
+  };
+  const ownership = 'برای فعال‌سازی دستگاه، سند مالکیت یا کارت شناسایی دستگاه را ثبت کنید.';
+  const refusal = 'در حال حاضر انتقال مالکیت دستگاه امکان‌پذیر نیست.';
+  const sameOwner = 'The asset already belongs to that organization';
+
+  describe.each(['activate', 'status'])('POST %s', (operation) => {
+    it.each([
+      ['an insurance policy currently in force', 'شرایط فعال‌سازی دستگاه کامل نیست.'],
+      ['an ownership title or registration card', ownership],
+      [
+        'an insurance policy currently in force and an ownership title or registration card',
+        ownership,
+      ],
+    ])('projects the missing items for %s', async (missing, message) => {
+      const { api, forward } = gateway(enabled, 'ORG_A');
+      const body = {
+        ...metadata,
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: 'The asset cannot be activated without ' + missing + '.',
+        details: [{ path: 'missing', code: 'INCOMPLETE_DOSSIER', message: missing }],
+      };
+      forward.mockResolvedValueOnce({ status: 422, headers: { etag: '"original"' }, body });
+      const dto =
+        operation === 'activate'
+          ? { expectedVersion: 1 }
+          : { expectedVersion: 1, status: 'ACTIVE', reason: 'بازگشت به خدمت' };
+      const key = randomUUID();
+      const response = await api
+        .post(path + operation)
+        .set('Idempotency-Key', key)
+        .send(dto)
+        .expect(422);
+      expect(response.body).toEqual(enabled ? body : { ...metadata, code: body.code, message });
+      expect(forward).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body: dto,
+          headers: expect.objectContaining({ 'idempotency-key': key }),
+        }),
+      );
+      if (!enabled) {
+        expect(response.headers.etag).not.toBe('"original"');
+        expect(response.headers['cache-control']).toContain('no-store');
+      }
+    });
+  });
+
+  it.each([
+    ['OPEN_INSURANCE_CLAIM', 'The asset has an insurance claim that is still open.', refusal],
+    ['STORED_INSURANCE_AMOUNT_INVALID', 'An insurance record holds an invalid amount.', refusal],
+    ['BUSINESS_RULE_VIOLATION', sameOwner, sameOwner],
+  ])('projects the transfer refusal %s', async (code, message, projected) => {
+    const { api, forward } = gateway(enabled, 'ORG_A');
+    const body = {
+      ...metadata,
+      code,
+      message,
+      details: [{ path: 'transfer', code, message }],
+    };
+    forward.mockResolvedValueOnce({ status: 422, headers: {}, body });
+    const response = await api
+      .post(path + 'transfer')
+      .set('Idempotency-Key', randomUUID())
+      .send({ toOrganizationId: 'ORG-TEST-0002', reason: 'درخواست انتقال مالکیت' })
+      .expect(422);
+    expect(response.body).toEqual(
+      enabled
+        ? body
+        : {
+            ...metadata,
+            code: 'BUSINESS_RULE_VIOLATION',
+            message: projected,
+          },
+    );
+  });
+
+  it('preserves tenant concealment and non-insurance conflict reasons', async () => {
+    const { api, forward } = gateway(enabled, 'ORG_B');
+    await api
+      .post(path + 'activate')
+      .set('Idempotency-Key', randomUUID())
+      .send({ expectedVersion: 1 })
+      .expect(404, { code: 'NOT_FOUND' });
+    const conflict = {
+      ...metadata,
+      code: 'INVALID_STATE_TRANSITION',
+      message: 'Open assignment',
+      details: [{ path: 'status', code: 'OPEN_ASSIGNMENT', message: 'Open assignment' }],
+    };
+    forward.mockResolvedValueOnce({ status: 409, headers: {}, body: conflict });
+    await api
+      .post('/v1/assets/ORG_B_asset/status')
+      .set('Idempotency-Key', randomUUID())
+      .send({ expectedVersion: 1, status: 'OUT_OF_SERVICE', reason: 'خروج از خدمت' })
+      .expect(409, conflict);
+  });
+});

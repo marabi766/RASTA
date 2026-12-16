@@ -365,3 +365,114 @@ describe('insurance-enabled asset HTTP surface', () => {
     await replay().set('test-org', 'org-b').expect(404);
   });
 });
+
+describe.each([false, true])('direct lifecycle refusals with insurance=%s', (enabled) => {
+  let app: INestApplication;
+  const asset = { id: 'AST_1', organizationId: 'org-a', version: 1 };
+  const transfer = { toOrganizationId: 'ORG-TEST-0002', reason: 'درخواست انتقال مالکیت' };
+  const findById = jest.fn();
+  const findActivePolicy = jest.fn();
+  const findFirst = jest.fn();
+  const create = jest.fn();
+  const transaction = jest.fn(async (work: (tx: object) => Promise<unknown>) =>
+    work({ assetTransfer: { create } }),
+  );
+  const hasOpenClaims = jest.fn(async () => true);
+  const release = jest.fn(async () => undefined);
+  beforeAll(async () => {
+    const repository = {
+      findById,
+      ownershipGeneration: async () => 0,
+      findActivePolicy,
+      client: { assetDocumentRef: { findFirst } },
+      findOrganizationRef: async () => ({ status: 'ACTIVE' }),
+      transaction,
+      compareAndSetStatus: async () => 1,
+      databaseClock: async () => new Date(POLICY.validFrom),
+      hasOpenClaims,
+    };
+    const service = new AssetService(repository as unknown as AssetRepository, undefined, {
+      now: () => 0,
+      fenceTtlSeconds: 600,
+      ask: async () => ({ clear: true }),
+      release,
+    });
+    app = await start(enabled ? ['insurance'] : ['parts'], service, {}, {}, jest.fn());
+  });
+  afterAll(async () => app.close());
+
+  describe.each(['activate', 'status'])('POST %s', (operation) => {
+    const dto =
+      operation === 'activate'
+        ? { expectedVersion: 1 }
+        : { expectedVersion: 1, status: 'ACTIVE', reason: 'بازگشت به خدمت' };
+
+    it.each([
+      { policy: false, document: true },
+      { policy: false, document: false },
+      { policy: true, document: false },
+    ])('still refuses policy=$policy, ownership=$document', async ({ policy, document }) => {
+      findById.mockResolvedValue({
+        ...asset,
+        status: operation === 'activate' ? 'REGISTERED' : 'IDLE',
+      });
+      findActivePolicy.mockResolvedValue(policy ? POLICY : null);
+      findFirst.mockResolvedValue(document ? { kind: 'OWNERSHIP_TITLE' } : null);
+      const response = await request(app.getHttpServer())
+        .post(ASSET + '/' + operation)
+        .send(dto)
+        .expect(422);
+      const missing = [];
+      if (!policy) missing.push('an insurance policy currently in force');
+      if (!document) missing.push('an ownership title or registration card');
+      const restricted = document
+        ? 'شرایط فعال‌سازی دستگاه کامل نیست.'
+        : 'برای فعال‌سازی دستگاه، سند مالکیت یا کارت شناسایی دستگاه را ثبت کنید.';
+      expect(response.body).toEqual({
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: enabled
+          ? 'The asset cannot be activated without ' + missing.join(' and ') + '.'
+          : restricted,
+        correlationId: 'corr-sample',
+        timestamp: expect.any(String),
+      });
+      expect(findActivePolicy).toHaveBeenCalledTimes(1);
+      expect(transaction).not.toHaveBeenCalled();
+    });
+
+    it('preserves optimistic locking before checking the policy', async () => {
+      findById.mockResolvedValue({ ...asset, version: 2 });
+      const response = await request(app.getHttpServer())
+        .post(ASSET + '/' + operation)
+        .send(dto)
+        .expect(409);
+      expect(response.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
+      expect(findActivePolicy).not.toHaveBeenCalled();
+    });
+  });
+
+  it('keeps the role gate and refuses a transfer with an open claim under the lock', async () => {
+    findById.mockResolvedValue({ ...asset, status: 'ACTIVE' });
+    await request(app.getHttpServer())
+      .post(ASSET + '/transfer')
+      .send(transfer)
+      .expect(403);
+    expect(findById).not.toHaveBeenCalled();
+    const response = await request(app.getHttpServer())
+      .post(ASSET + '/transfer')
+      .set('test-role', 'ORGANIZATION_ADMIN')
+      .send(transfer)
+      .expect(422);
+    expect(response.body).toEqual({
+      code: 'BUSINESS_RULE_VIOLATION',
+      message: enabled
+        ? 'The asset has an insurance claim that is still open. Decide or settle it before transferring the asset.'
+        : 'در حال حاضر انتقال مالکیت دستگاه امکان‌پذیر نیست.',
+      correlationId: 'corr-sample',
+      timestamp: expect.any(String),
+    });
+    expect(hasOpenClaims).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+});

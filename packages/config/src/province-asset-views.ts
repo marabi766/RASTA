@@ -1,5 +1,39 @@
 import { z } from 'zod';
 
+const OWNERSHIP_REQUIRED = 'برای فعال‌سازی دستگاه، سند مالکیت یا کارت شناسایی دستگاه را ثبت کنید.';
+const OWNERSHIP_REFUSALS = new Set([
+  OWNERSHIP_REQUIRED,
+  'The asset cannot be activated without an ownership title or registration card.',
+  'The asset cannot be activated without an insurance policy currently in force and an ownership title or registration card.',
+]);
+const PUBLIC_TRANSFER_REFUSALS = new Set([
+  'The asset already belongs to that organization',
+  'The receiving organization is not active and cannot take ownership',
+  'The asset is ASSIGNED. End the assignment or repair before transferring it.',
+  'The asset is IN_MAINTENANCE. End the assignment or repair before transferring it.',
+  'The asset still has open work with its current owner. End the assignment or repair before transferring it.',
+]);
+
+// Only for lifecycle POST refusals (422). An older owner may send raw reasons,
+// a newer one already projected them. Both must yield the same public message.
+export function restrictedAssetRefusal(
+  operation: string | undefined,
+): ((message: string) => string) | undefined {
+  switch (operation) {
+    case 'activate':
+    case 'status':
+      return (message) =>
+        OWNERSHIP_REFUSALS.has(message) ? OWNERSHIP_REQUIRED : 'شرایط فعال‌سازی دستگاه کامل نیست.';
+    case 'transfer':
+      return (message) =>
+        PUBLIC_TRANSFER_REFUSALS.has(message)
+          ? message
+          : 'در حال حاضر انتقال مالکیت دستگاه امکان‌پذیر نیست.';
+    default:
+      return undefined;
+  }
+}
+
 // Projection at both HTTP boundaries, before the portal drops event metadata.
 // Claim attachments and removals are DOCUMENT events too.
 const activity = z.array(
