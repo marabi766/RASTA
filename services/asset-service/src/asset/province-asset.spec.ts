@@ -13,7 +13,7 @@ import { Prisma } from '../generated/prisma';
 import { ClaimService } from '../insurance/claim.service';
 import { InsuranceService } from '../insurance/insurance.service';
 import { TENANT_SCOPED_MODELS } from '../prisma/prisma.service';
-import { AssetController } from './asset.controller';
+import { AssetController, RECORD_INSPECTION_ENDPOINT } from './asset.controller';
 import { AssetRepository } from './asset.repository';
 import { AssetService } from './asset.service';
 import { hashRequest, IdempotencyStore } from './idempotency';
@@ -432,6 +432,19 @@ describe.each([
     organizationId: asset.organizationId,
     createdBy: 'user-sample',
   };
+  const binding =
+    path === 'inspections'
+      ? `inspection-v1:${hashRequest({
+          organizationId: scope.organizationId,
+          caller: scope.createdBy,
+          endpoint: RECORD_INSPECTION_ENDPOINT,
+          key: KEY,
+          request: { assetId: asset.id, ...dto },
+          status: 201,
+          view,
+        })}`
+      : undefined;
+  const completion = { kind: 'REPLAY', status: 201, body: view, binding } as const;
   const row = {
     ...snapshot,
     ...columns,
@@ -485,7 +498,7 @@ describe.each([
     updateMany.mockClear();
     findById.mockReset().mockResolvedValue(asset);
     findFirst.mockReset().mockResolvedValue(row);
-    claim.mockReset().mockResolvedValue({ kind: 'REPLAY', status: 201, body: view });
+    claim.mockReset().mockResolvedValue(completion);
   });
   afterAll(async () => app.close());
 
@@ -517,7 +530,7 @@ describe.each([
       { daysUntilExpiry: 'private' },
       { id: '' },
     ]) {
-      claim.mockResolvedValueOnce({ kind: 'REPLAY', status: 201, body: { ...view, ...patch } });
+      claim.mockResolvedValueOnce({ ...completion, body: { ...view, ...patch } });
       const response = await retry().expect(503);
       expect(response.text).not.toContain('private');
     }
@@ -550,8 +563,7 @@ describe.each([
 
   it('projects only the original public snapshot from a scoped lookup', async () => {
     claim.mockResolvedValueOnce({
-      kind: 'REPLAY',
-      status: 201,
+      ...completion,
       body: { ...view, ...scope, private: 'hidden' },
     });
     await retry().expect(201, view);
@@ -564,6 +576,71 @@ describe.each([
     });
     expect(transaction).not.toHaveBeenCalled();
   });
+
+  if (path === 'inspections') {
+    it('replays the original countdown even when the certificate expires during the retry window', async () => {
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2025-12-31T23:30:00Z'));
+      try {
+        claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-token' });
+        const first = await retry().expect(201);
+        expect(first.body.daysUntilExpiry).toBe(1);
+        const [{ where, data }] = updateMany.mock.calls[0];
+        expect(where).toMatchObject({
+          organizationId: scope.organizationId,
+          endpoint: RECORD_INSPECTION_ENDPOINT,
+          key: KEY,
+          state: 'IN_PROGRESS',
+          claimToken: 'test-token',
+        });
+        expect(data).toMatchObject({
+          state: 'COMPLETED',
+          claimToken: expect.stringMatching(/^inspection-v1:[0-9a-f]{64}$/),
+          responseStatus: 201,
+          responseBody: first.body,
+        });
+        clock.mockReturnValue(Date.parse('2026-01-01T00:30:00Z'));
+        claim.mockResolvedValueOnce({
+          ...completion,
+          body: data.responseBody,
+          binding: data.claimToken,
+        });
+        await retry().expect(201, first.body);
+        expect(transaction).toHaveBeenCalledTimes(1);
+        expect(updateMany).toHaveBeenCalledTimes(1);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('rejects a complete snapshot and binding copied from a different key', async () => {
+      await retry().set('Idempotency-Key', 'another-inspection-key').expect(503);
+      expect(findFirst).not.toHaveBeenCalled();
+      expect(transaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects another real inspection with identical owner, creator, document and terms', async () => {
+      const id = 'INP_01J0000000000000000000000B';
+      findFirst.mockResolvedValue({ ...row, id });
+      claim.mockResolvedValue({ ...completion, body: { ...view, id } });
+      const rejected = await retry().expect(503);
+      expect(rejected.body.code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(rejected.text).not.toContain(id);
+      expect(findFirst).not.toHaveBeenCalled();
+      expect(transaction).not.toHaveBeenCalled();
+    });
+
+    it('rejects changed historical countdowns and unbound legacy completions', async () => {
+      for (const daysUntilExpiry of [view.daysUntilExpiry + 1, 999999]) {
+        claim.mockResolvedValueOnce({ ...completion, body: { ...view, daysUntilExpiry } });
+        const rejected = await retry().expect(503);
+        expect(rejected.text).not.toContain(view.id);
+      }
+      claim.mockResolvedValueOnce({ ...completion, binding: 'legacy-claim-token' });
+      await retry().expect(503);
+      expect(findFirst).not.toHaveBeenCalled();
+      expect(transaction).not.toHaveBeenCalled();
+    });
+  }
 
   it('replays the actual fenced 201 without a second write', async () => {
     const body = {
@@ -581,6 +658,7 @@ describe.each([
       kind: 'REPLAY',
       status: data.responseStatus,
       body: data.responseBody,
+      binding: data.claimToken,
     });
     await retry(body).expect(201, first.body);
     expect(transaction).toHaveBeenCalledTimes(1);

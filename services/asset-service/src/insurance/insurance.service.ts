@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { AssetRepository, isUniqueViolation } from '../asset/asset.repository';
 import { AssetService } from '../asset/asset.service';
-import type { ClaimFence } from '../asset/idempotency';
+import { RECORD_INSPECTION_ENDPOINT, responseBinding, type ClaimFence } from '../asset/idempotency';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import { INSURANCE_EVENTS, validateInsurancePayload } from '../asset/events';
 import { INSURANCE_TOPIC, SERVICE_NAME } from '../config/env';
@@ -257,6 +257,8 @@ export class InsuranceService {
     assetId: string,
     dto: CreateInspectionDto,
     stored: unknown,
+    key: string,
+    binding?: string,
   ): Promise<InspectionView> {
     const { organizationId } = await this.checkRecordAccess(assetId);
     const parsed = z
@@ -271,7 +273,13 @@ export class InsuranceService {
         daysUntilExpiry: z.number().int(),
       })
       .safeParse(stored);
-    if (!parsed.success) throw RastaError.upstreamUnavailable('asset');
+    // Verify the issued ID and the original countdown before taking a lookup ID from storage.
+    if (
+      !parsed.success ||
+      binding !== responseBinding(RECORD_INSPECTION_ENDPOINT, key, { assetId, ...dto }, parsed.data)
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
 
     const view = parsed.data;
     const createdBy = getContext().userId ?? 'SYSTEM';

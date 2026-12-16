@@ -12,7 +12,11 @@ import { ulid } from 'ulid';
 import { AllExceptionsFilter, RolesGuard, runWithContext } from '@rasta/nest-common';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
-import { AssetController, ATTACH_DOCUMENT_ENDPOINT } from '../src/asset/asset.controller';
+import {
+  AssetController,
+  ATTACH_DOCUMENT_ENDPOINT,
+  RECORD_INSPECTION_ENDPOINT,
+} from '../src/asset/asset.controller';
 import { IdempotencyStore } from '../src/asset/idempotency';
 import { InsuranceService } from '../src/insurance/insurance.service';
 import { ClaimService } from '../src/insurance/claim.service';
@@ -556,6 +560,42 @@ describe('recording an insurance policy, an inspection or a document reference u
       expect(JSON.stringify(operator.body)).not.toContain(first.body.id);
       expect(await rows(route, assetId)).toEqual([first.body.id]);
     });
+  });
+
+  it('rejects a substituted inspection ID or countdown without recording or publishing again', async () => {
+    const route = ROUTES[1]!;
+    const assetId = await machine();
+    const body = route.body();
+    const first = key();
+    const second = key();
+    const submit = (k: string) => post(route.path(assetId), body, k);
+    const a = await submit(first).expect(201);
+    const b = await submit(second).expect(201);
+    expect(a.body.id).not.toBe(b.body.id);
+    const before = await footprint(route);
+    for (const responseBody of [
+      { ...a.body, id: b.body.id },
+      { ...a.body, daysUntilExpiry: 999999 },
+    ]) {
+      const changed = await asActor(manager, () =>
+        prisma.client.idempotencyKey.updateMany({
+          where: {
+            organizationId: org.a,
+            endpoint: RECORD_INSPECTION_ENDPOINT,
+            key: first,
+            state: 'COMPLETED',
+          },
+          data: { responseBody },
+        }),
+      );
+      expect(changed.count).toBe(1);
+      const rejected = await submit(first).expect(503);
+      expect(rejected.body.code).toBe('UPSTREAM_UNAVAILABLE');
+      expect(rejected.text).not.toContain(a.body.id);
+      expect(rejected.text).not.toContain(b.body.id);
+    }
+    await submit(second).expect(201, b.body);
+    expect(await footprint(route)).toEqual(before);
   });
 
   it('a failed inspection announces its failure once, however often the form is replayed', async () => {

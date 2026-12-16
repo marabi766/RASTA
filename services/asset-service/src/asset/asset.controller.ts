@@ -18,6 +18,7 @@ import {
   CREATE_ASSET_ENDPOINT,
   CREATED_STATUS,
   IdempotencyStore,
+  RECORD_INSPECTION_ENDPOINT,
   requiredIdempotencyKey,
 } from './idempotency';
 import { InsuranceService } from '../insurance/insurance.service';
@@ -65,11 +66,9 @@ import {
   type UpdateAssetDto,
 } from './dto';
 
-/** The route template an Idempotency-Key is stored under (#169). */
-export { ATTACH_DOCUMENT_ENDPOINT, CREATE_ASSET_ENDPOINT };
-/** Likewise for the two records an asset takes (EXP-002 slice 6); the asset id is part of what is hashed. */
+/** Route templates for Idempotency-Key storage. Record requests also hash the asset id. */
+export { ATTACH_DOCUMENT_ENDPOINT, CREATE_ASSET_ENDPOINT, RECORD_INSPECTION_ENDPOINT };
 export const RECORD_POLICY_ENDPOINT = 'POST /v1/assets/{id}/insurance-policies';
-export const RECORD_INSPECTION_ENDPOINT = 'POST /v1/assets/{id}/inspections';
 
 const IDEMPOTENCY_KEY_HEADER = {
   name: 'Idempotency-Key',
@@ -387,9 +386,9 @@ export class AssetController {
       RECORD_INSPECTION_ENDPOINT,
       key,
       { assetId: id, ...dto },
-      201,
+      CREATED_STATUS,
       (fence) => this.insurance.recordInspection(id, dto, fence),
-      (stored) => this.insurance.replayInspection(id, dto, stored),
+      (stored, binding) => this.insurance.replayInspection(id, dto, stored, key, binding),
     );
     return result;
   }

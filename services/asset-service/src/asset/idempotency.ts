@@ -11,12 +11,18 @@ export { IN_FLIGHT_WAIT_MS };
 
 export const CREATE_ASSET_ENDPOINT = 'POST /v1/assets';
 export const ATTACH_DOCUMENT_ENDPOINT = 'POST /v1/assets/{id}/documents';
+export const RECORD_INSPECTION_ENDPOINT = 'POST /v1/assets/{id}/inspections';
 export const CREATED_STATUS = 201;
 
-type BoundEndpoint = typeof CREATE_ASSET_ENDPOINT | typeof ATTACH_DOCUMENT_ENDPOINT;
+const RESPONSE_BINDINGS = {
+  [CREATE_ASSET_ENDPOINT]: 'registration-v1',
+  [ATTACH_DOCUMENT_ENDPOINT]: 'attachment-v1',
+  [RECORD_INSPECTION_ENDPOINT]: 'inspection-v1',
+} as const;
+type BoundEndpoint = keyof typeof RESPONSE_BINDINGS;
 
 function bindsResponse(endpoint: string): endpoint is BoundEndpoint {
-  return endpoint === CREATE_ASSET_ENDPOINT || endpoint === ATTACH_DOCUMENT_ENDPOINT;
+  return Object.hasOwn(RESPONSE_BINDINGS, endpoint);
 }
 
 /** Separate from responseBody so replacing the JSON cannot redirect the replay. */
@@ -35,8 +41,7 @@ export function responseBinding(
     status: CREATED_STATUS,
     view,
   });
-  const prefix = endpoint === CREATE_ASSET_ENDPOINT ? 'registration-v1' : 'attachment-v1';
-  return `${prefix}:${digest}`;
+  return `${RESPONSE_BINDINGS[endpoint]}:${digest}`;
 }
 
 /** `Retry-After` on the in-flight 409, as docs/06 § 6.8 states it. */
