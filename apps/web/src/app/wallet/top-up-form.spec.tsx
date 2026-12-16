@@ -37,6 +37,16 @@ function renderForm(state: TopUpFormState = { kind: 'IDLE' }, isPending = false)
 }
 
 describe('TopUpForm', () => {
+  it('explains a terminal decline without offering the spent submission key again', () => {
+    const { container, getByText, queryByRole } = renderForm({
+      kind: 'DECLINED',
+      correlationId: 'COR_3',
+    });
+    expect(getByText(/افزایش موجودی نمایشی رد شد/)).toHaveTextContent('COR_3');
+    expect(queryByRole('button')).toBeNull();
+    expect(container.querySelector('form')).toBeNull();
+  });
+
   it('has no card field, bank name or trust-badge wording — a simulation says so, not a payment box', () => {
     const { container } = renderForm();
     expect(container.querySelector('[name="cardNumber"]')).toBeNull();

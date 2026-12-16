@@ -81,6 +81,21 @@ const WALLET = {
 };
 
 describe('the wallet', () => {
+  it.each([
+    ['0', '0', '0'],
+    ['100', '100', '0'],
+    ['9223372036854775807', '1', '9223372036854775806'],
+  ])('reconciles %s = %s + %s exactly', async (ledger, pending, available) => {
+    const data = {
+      ...WALLET,
+      ledgerBalanceMinor: ledger,
+      pendingBalanceMinor: pending,
+      availableBalanceMinor: available,
+    };
+    const { impl } = answering(data);
+    expect(await withFetch(impl, () => fetchWallet(SESSION))).toEqual({ kind: 'OK', data });
+  });
+
   it('opens the caller’s own wallet, in the default currency', async () => {
     const { impl, urls } = answering(WALLET);
     const result = await withFetch(impl, () => fetchWallet(SESSION));
@@ -103,6 +118,21 @@ describe('the wallet', () => {
     { currency: 'USD' },
     { id: 'WLT/../secret' },
     { availableBalanceMinor: '1.50' },
+    { ledgerBalanceMinor: '100', pendingBalanceMinor: '30', availableBalanceMinor: '999' },
+    { ledgerBalanceMinor: '100', pendingBalanceMinor: '101', availableBalanceMinor: '-1' },
+    { ledgerBalanceMinor: '100', pendingBalanceMinor: '-1', availableBalanceMinor: '101' },
+    { ledgerBalanceMinor: '01000000' },
+    { pendingBalanceMinor: '1'.repeat(20) },
+    {
+      ledgerBalanceMinor: '9223372036854775808',
+      pendingBalanceMinor: '1',
+      availableBalanceMinor: '9223372036854775807',
+    },
+    {
+      ledgerBalanceMinor: '9223372036854775807',
+      pendingBalanceMinor: '1',
+      availableBalanceMinor: '9223372036854775807',
+    },
   ])('rejects a mismatched or malformed wallet %j', async (changes) => {
     const { impl } = answering({ ...WALLET, ...changes });
     expect(await withFetch(impl, () => fetchWallet(SESSION))).toMatchObject({ kind: 'MALFORMED' });
@@ -193,6 +223,80 @@ describe('wallet top-up', () => {
     simulated: true,
     failureReason: null,
   };
+  const decline = {
+    ...receipt,
+    status: 'FAILED',
+    transactionId: null,
+    journalId: null,
+    balances: null,
+    failureReason: 'CAPTURE_DECLINED',
+  };
+  const balances = {
+    ledgerBalanceMinor: '50100',
+    pendingBalanceMinor: '30',
+    availableBalanceMinor: '50070',
+  };
+
+  it('accepts a reconciled capture bound to this wallet and submission', async () => {
+    const { impl } = answering(
+      {
+        ...receipt,
+        balances,
+        organizationId: WALLET.organizationId,
+        walletId: WALLET.id,
+        submissionId,
+        idempotencyKey: submissionId,
+      },
+      201,
+    );
+    expect(await topUpWallet(SESSION, WALLET.id, request, submissionId, impl)).toMatchObject({
+      kind: 'CREATED',
+      data: { status: 'CAPTURED', balances },
+    });
+  });
+
+  it('returns only the terminal decline and tracking code for a verified failure', async () => {
+    const { impl } = answering(decline, 201);
+    expect(await topUpWallet(SESSION, WALLET.id, request, submissionId, impl)).toEqual({
+      kind: 'DECLINED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    { failureReason: undefined },
+    { failureReason: null },
+    { failureReason: 'sensitive text' },
+    { failureReason: 'A'.repeat(65) },
+    { transactionId: receipt.transactionId },
+    { journalId: receipt.journalId },
+    { transactionId: undefined },
+    { journalId: undefined },
+    { balances },
+    { balances: undefined },
+    { paymentIntentId: receipt.transactionId },
+    { amountMinor: '50001' },
+    { currency: 'USD' },
+    { simulated: false },
+    { provider: 'unrecognized' },
+  ])('keeps an unverifiable failure unresolved %j', async (changes) => {
+    const { impl } = answering({ ...decline, ...changes }, 201);
+    const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
+    expect(result.kind).toBe('UNKNOWN_OUTCOME');
+  });
+
+  it.each([
+    { organizationId: 'ORG_2' },
+    { walletId: 'WLT_00000000000000000000000002' },
+    { submissionId: 'sub_other' },
+    { idempotencyKey: 'sub_other' },
+  ])('rejects a conflicting binding on either terminal response %j', async (changes) => {
+    for (const outcome of [receipt, decline]) {
+      const { impl } = answering({ ...outcome, ...changes }, 201);
+      const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
+      expect(result.kind).toBe('UNKNOWN_OUTCOME');
+    }
+  });
 
   it('refuses traversal before sending a write, even if fetch would return a receipt', async () => {
     const { impl, urls } = answering(receipt, 201);
@@ -215,6 +319,9 @@ describe('wallet top-up', () => {
     { journalId: receipt.transactionId },
     { status: 'FAILED' },
     { failureReason: 'DECLINED' },
+    { balances: null },
+    { balances: { ...balances, availableBalanceMinor: '999' } },
+    { balances: { ...balances, availableBalanceMinor: '1.50' } },
   ])('leaves a contradictory receipt unconfirmed %j', async (changes) => {
     const { impl } = answering({ ...receipt, ...changes }, 201);
     const result = await topUpWallet(SESSION, WALLET.id, request, submissionId, impl);
@@ -487,6 +594,14 @@ describe('topping up', () => {
   it('requires an amount', () => {
     const parsed = parseTopUpForm({ amountMinor: '' });
     expect(parsed).toMatchObject({ ok: false, fieldErrors: { amountMinor: 'مبلغ را وارد کنید' } });
+  });
+
+  it('only submits amounts within the storage bound', () => {
+    expect(parseTopUpForm({ amountMinor: '9223372036854775807' })).toMatchObject({ ok: true });
+    expect(parseTopUpForm({ amountMinor: '9223372036854775808' })).toMatchObject({
+      ok: false,
+      fieldErrors: { amountMinor: 'مبلغ از حد مجاز بیشتر است' },
+    });
   });
 
   it('parses Persian digits and grouping into plain minor units', () => {

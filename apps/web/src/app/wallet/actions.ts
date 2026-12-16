@@ -124,6 +124,8 @@ async function attemptTopUp(walletId: string, form: FormData): Promise<TopUpForm
   }
 
   switch (result.kind) {
+    case 'DECLINED':
+      return result;
     case 'INVALID':
       return {
         kind: 'INVALID',

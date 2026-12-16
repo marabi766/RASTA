@@ -1,5 +1,7 @@
 import {
   ID_PREFIXES,
+  MAX_AMOUNT_MINOR,
+  amountMinorSchema,
   organizationIdSchema,
   prefixedIdSchema,
   seedIdSchema,
@@ -34,14 +36,29 @@ const walletIdSchema = seedIdSchema(ID_PREFIXES.wallet);
 const minorUnits = z.string().regex(/^-?\d+$/);
 const positiveMinorUnits = z.string().regex(/^[1-9]\d*$/);
 
-const walletSchema = z.object({
+// Bound the input before converting it to bigint, including on malformed reads.
+const boundedMinor = z
+  .string()
+  .max(MAX_AMOUNT_MINOR.toString().length)
+  .regex(/^(0|[1-9]\d*)$/)
+  .pipe(amountMinorSchema);
+const balancesSchema = z
+  .object({
+    ledgerBalanceMinor: boundedMinor,
+    pendingBalanceMinor: boundedMinor,
+    availableBalanceMinor: boundedMinor,
+  })
+  .refine(
+    ({ ledgerBalanceMinor, pendingBalanceMinor, availableBalanceMinor }) =>
+      BigInt(ledgerBalanceMinor) === BigInt(pendingBalanceMinor) + BigInt(availableBalanceMinor),
+    { when: ({ issues }) => issues.length === 0 },
+  );
+
+const walletSchema = balancesSchema.safeExtend({
   id: walletIdSchema,
   organizationId: z.string(),
   currency: z.string(),
   status: z.string(),
-  ledgerBalanceMinor: minorUnits,
-  pendingBalanceMinor: minorUnits,
-  availableBalanceMinor: minorUnits,
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -176,7 +193,10 @@ async function read<S extends z.ZodTypeAny>(
   }
 }
 
-export function fetchWallet(session: WebSession, currency = IRR.code): Promise<ReadResult<Wallet>> {
+export async function fetchWallet(
+  session: WebSession,
+  currency = IRR.code,
+): Promise<ReadResult<Wallet>> {
   const organizationId = actingOrganizationId(session);
   return read(
     session,
@@ -246,19 +266,40 @@ export function fetchPaymentProvider(
 
 // Only a capture from the enabled MVP provider confirms this write. A contradictory
 // 2xx must stay unresolved, even if the credit has already been posted.
-const topUpResultSchema = z.object({
+const topUpReceipt = z.object({
   paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
-  transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
-  journalId: prefixedIdSchema(ID_PREFIXES.journal),
-  status: z.literal('CAPTURED'),
-  amountMinor: positiveMinorUnits,
+  amountMinor: boundedMinor.pipe(positiveMinorUnits),
   currency: z.literal(IRR.code),
   provider: z.literal('mock'),
   simulated: z.literal(true),
-  failureReason: z.null().prefault(null),
+  // The service binds these through the authenticated route and key. Check any echoes too.
+  organizationId: z.string().optional(),
+  walletId: z.string().optional(),
+  submissionId: z.string().optional(),
+  idempotencyKey: z.string().optional(),
 });
 
+const topUpResultSchema = z.discriminatedUnion('status', [
+  topUpReceipt.extend({
+    status: z.literal('CAPTURED'),
+    transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+    journalId: prefixedIdSchema(ID_PREFIXES.journal),
+    failureReason: z.null().prefault(null),
+    balances: balancesSchema.optional(),
+  }),
+  topUpReceipt.extend({
+    status: z.literal('FAILED'),
+    transactionId: z.null(),
+    journalId: z.null(),
+    failureReason: z.string().regex(/^[A-Z][A-Z_]{0,63}$/),
+    balances: z.null(),
+  }),
+]);
+
 export type TopUpResult = z.infer<typeof topUpResultSchema>;
+type TopUpOutcome =
+  | WriteResult<Extract<TopUpResult, { status: 'CAPTURED' }>, TopUpFormField>
+  | { readonly kind: 'DECLINED'; readonly correlationId: string };
 
 export interface TopUpRequest {
   readonly amountMinor: string;
@@ -302,6 +343,9 @@ export function parseTopUpForm(values: TopUpFormValues): ParsedTopUpForm {
     if (minor <= 0n) {
       return { ok: false, fieldErrors: { amountMinor: 'مبلغ باید بیشتر از صفر باشد' } };
     }
+    if (minor > MAX_AMOUNT_MINOR) {
+      return { ok: false, fieldErrors: { amountMinor: 'مبلغ از حد مجاز بیشتر است' } };
+    }
     return { ok: true, request: { amountMinor: minor.toString() } };
   } catch (cause) {
     if (cause instanceof MoneyInputError) {
@@ -311,20 +355,33 @@ export function parseTopUpForm(values: TopUpFormValues): ParsedTopUpForm {
   }
 }
 
-export function topUpWallet(
+export async function topUpWallet(
   session: WebSession,
   walletId: string,
   request: TopUpRequest,
   submissionId: string,
   fetchImpl?: typeof fetch,
-): Promise<WriteResult<TopUpResult, TopUpFormField>> {
+): Promise<TopUpOutcome> {
   const { amountMinor } = request;
-  return writeThroughGateway(session, {
+  const organizationId = actingOrganizationId(session);
+  const result = await writeThroughGateway(session, {
     path: `/v1/wallets/${encodeURIComponent(walletId)}/top-up`,
     body: request,
     submissionId,
-    schema: topUpResultSchema.refine((receipt) => receipt.amountMinor === amountMinor),
+    schema: topUpResultSchema.refine(
+      (receipt) =>
+        receipt.amountMinor === amountMinor &&
+        (receipt.organizationId === undefined || receipt.organizationId === organizationId) &&
+        (receipt.walletId === undefined || receipt.walletId === walletId) &&
+        (receipt.submissionId === undefined || receipt.submissionId === submissionId) &&
+        (receipt.idempotencyKey === undefined || receipt.idempotencyKey === submissionId),
+    ),
     mapping: TOP_UP_FIELD_MAPPING,
     fetchImpl,
   });
+  if (result.kind !== 'CREATED') return result;
+  if (result.data.status === 'FAILED') {
+    return { kind: 'DECLINED', correlationId: result.correlationId };
+  }
+  return { ...result, data: result.data };
 }

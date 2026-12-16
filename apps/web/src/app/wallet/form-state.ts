@@ -36,6 +36,7 @@ export type TopUpFormState =
       readonly reason: SessionRefusal | 'CSRF' | 'SUBMISSION' | ProviderRefusal;
     }
   | { readonly kind: 'FORBIDDEN'; readonly correlationId: string }
+  | { readonly kind: 'DECLINED'; readonly correlationId: string }
   | { readonly kind: 'FAILED'; readonly status: number; readonly correlationId: string }
   | (UnconfirmedWriteState & { readonly values?: TopUpFormValues });
 
