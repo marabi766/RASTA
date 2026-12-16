@@ -95,9 +95,10 @@ function userToken(name: string, roles: string[]): string {
     organizationId: ORG_A,
     organizationIds: [ORG_A],
     roles,
-    // As the realm issues it (ADR-060): the role in the organization it was
-    // granted in. SYSTEM_ADMIN is also a realm role, and stays global.
-    organizationRoles: roles.map((role) => `${ORG_A}:${role}`),
+    // Tenant admission requires an organization role even for realm admins.
+    organizationRoles: roles
+      .filter((role) => role !== 'SYSTEM_ADMIN')
+      .map((role) => `${ORG_A}:${role}`),
     expiresAt: Date.now() + 60_000,
   });
   return token;
@@ -106,7 +107,7 @@ function userToken(name: string, roles: string[]): string {
 /** The attacker: an ordinary organization administrator, nothing more. */
 const orgAdmin = () => `Bearer ${userToken('admin', ['ORGANIZATION_ADMIN'])}`;
 const unionAdmin = () => `Bearer ${userToken('union', ['UNION_ADMIN'])}`;
-const systemAdmin = () => `Bearer ${userToken('system', ['SYSTEM_ADMIN'])}`;
+const systemAdmin = () => `Bearer ${userToken('system', ['SYSTEM_ADMIN', 'OPERATOR'])}`;
 const operator = () => `Bearer ${userToken('operator', ['OPERATOR'])}`;
 
 /**
@@ -258,8 +259,6 @@ let registrationStatus: string = 'PENDING';
 /** Whether `REGISTRATION` exists at all — `false` simulates an unknown id. */
 let registrationExists = true;
 
-/** The caller's roles as the database holds them now; null: as the token says. */
-let liveRoles: string[] | null = null;
 /** Provisioning intents by key (F6). */
 const intents: Record<string, Record<string, unknown>> = {};
 let keySeq = 0;
@@ -294,10 +293,9 @@ const repository = {
   findMembershipByIdIncludingRevoked: async (id: string) =>
     membershipRow(id, memberships.get(id) ?? ['DRIVER']),
   listMembershipsForUser: async () => [],
-  // The caller's live roles (task 117, F1): what the token says, unless a
-  // test has the database disagree (`liveRoles`).
-  findLiveRoles: async () =>
-    liveRoles ?? getContext().roles.filter((role) => role !== 'SYSTEM_ADMIN'),
+  // Unless overridden, the token's tenant roles are still current.
+  findLiveRoles: async (): Promise<string[] | null> =>
+    getContext().roles.filter((role) => role !== 'SYSTEM_ADMIN'),
   findLiveMembership: async () => (lookups.membership ? membershipRow('MBR_x', ['DRIVER']) : null),
   lockUsersInOrder: async (_tx: unknown, targets: string[]) =>
     new Map(targets.map((target) => [target, { activeOrganizationId: ORG_A }])),
@@ -404,7 +402,6 @@ describe('privilege escalation through role assignment (docs/09 threat I2)', () 
     keycloakCreates.length = 0;
     lookups.user = true;
     lookups.membership = false;
-    liveRoles = null;
   });
 
   const server = () => app.getHttpServer();
@@ -416,6 +413,66 @@ describe('privilege escalation through role assignment (docs/09 threat I2)', () 
     lastName: 'وارد',
     organizationId: ORG_A,
     roles,
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  describe('live membership authority after token admission (ADR-060)', () => {
+    // The token still admits this grant. Only the locked read can refuse it.
+    it.each([
+      { held: ['SYSTEM_ADMIN'], grant: 'DRIVER' },
+      { held: ['SYSTEM_ADMIN', 'DRIVER'], grant: 'DRIVER' },
+      { held: ['SYSTEM_ADMIN', 'ORGANIZATION_ADMIN'], grant: 'UNION_ADMIN' },
+      { held: null, grant: 'DRIVER' },
+      { held: ['UNION_ADMIN', 'AUDITOR'], grant: 'DRIVER' },
+    ])(
+      'refuses a stale UNION_ADMIN granting $grant with live roles $held',
+      async ({ held, grant }) => {
+        const lock = jest.spyOn(repository, 'lockUsersInOrder');
+        const read = jest.spyOn(repository, 'findLiveRoles').mockResolvedValue(held);
+        const enqueue = jest.spyOn(repository, 'enqueueEvent');
+
+        const response = await request(server())
+          .post(`/v1/memberships/${OWN_MEMBERSHIP}/roles`)
+          .set('authorization', unionAdmin())
+          .send({ roles: [grant], reason: 'assigning duties' });
+
+        expect(read).toHaveBeenCalledWith(tx, 'USR_union', ORG_A, expect.any(Date));
+        const [readOrder = 0] = read.mock.invocationCallOrder;
+        expect(lock.mock.invocationCallOrder[0]).toBeLessThan(readOrder);
+        expect(response.status).toBe(403);
+        expect(response.body.code).toBe('INSUFFICIENT_ROLE');
+        expect(writes).toHaveLength(0);
+        expect(enqueue).not.toHaveBeenCalled();
+      },
+    );
+
+    it('retains the legitimate tenant grant alongside a persisted SYSTEM_ADMIN', async () => {
+      jest
+        .spyOn(repository, 'findLiveRoles')
+        .mockResolvedValue(['SYSTEM_ADMIN', 'ORGANIZATION_ADMIN']);
+      const response = await request(server())
+        .post(`/v1/memberships/${OWN_MEMBERSHIP}/roles`)
+        .set('authorization', unionAdmin())
+        .send({ roles: ['DRIVER'], reason: 'assigning duties' });
+
+      expect(response.status).toBe(200);
+      expect(writes).toEqual([{ model: 'membership', roles: ['DRIVER'] }]);
+    });
+
+    it('refuses even a realm SYSTEM_ADMIN when AUDITOR is live', async () => {
+      jest.spyOn(repository, 'findLiveRoles').mockResolvedValue(['AUDITOR']);
+      const response = await request(server())
+        .post(`/v1/memberships/${OWN_MEMBERSHIP}/roles`)
+        .set('authorization', systemAdmin())
+        .send({ roles: ['UNION_ADMIN'], reason: 'assigning duties' });
+
+      expect(response.status).toBe(403);
+      expect(response.body.code).toBe('INSUFFICIENT_ROLE');
+      expect(writes).toHaveLength(0);
+    });
   });
 
   // -------------------------------------------------------------------------
@@ -650,13 +707,15 @@ describe('privilege escalation through role assignment (docs/09 threat I2)', () 
       expect(response.status).toBe(200);
     });
 
-    it('lets a SYSTEM_ADMIN grant UNION_ADMIN', async () => {
+    it('lets a realm SYSTEM_ADMIN grant UNION_ADMIN without a live membership', async () => {
+      jest.spyOn(repository, 'findLiveRoles').mockResolvedValueOnce(null);
       const response = await request(server())
         .post(`/v1/memberships/${OWN_MEMBERSHIP}/roles`)
         .set('authorization', systemAdmin())
         .send({ roles: ['UNION_ADMIN'], reason: 'appointing the union administrator' });
 
       expect(response.status).toBe(200);
+      expect(writes).toEqual([{ model: 'membership', roles: ['UNION_ADMIN'] }]);
     });
 
     it('lets an ORGANIZATION_ADMIN create a user and add a membership with grantable roles', async () => {

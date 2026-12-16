@@ -181,6 +181,23 @@ describe('identity administration decides on the caller’s live authority (task
     },
   );
 
+  it.each([{ held: ['SYSTEM_ADMIN'] }, { held: ['SYSTEM_ADMIN', 'OPERATOR'] }])(
+    'refuses a stale administrator whose membership now contains $held',
+    async ({ held }) => {
+      const org = tenants();
+      const a = await admin(org.a);
+      const c = await member(org.a);
+      const before = adminToken(a);
+      await setMembership(a.membershipId, { roles: held });
+
+      const response = await api.roles(before, c.membershipId, ['OPERATOR', 'DRIVER']);
+
+      expect([response.status, response.body.code]).toEqual([403, 'INSUFFICIENT_ROLE']);
+      expect(await rolesOf(c.membershipId)).toEqual(['OPERATOR']);
+      expect(await roleEvents(c.membershipId)).toEqual([]);
+    },
+  );
+
   it('partly demoted — UNION_ADMIN taken away, ORGANIZATION_ADMIN kept: may no longer grant what only the role taken away could', async () => {
     const org = tenants();
     const a = await seedPerson(harness.prisma, 'LA-UA', {
@@ -350,7 +367,7 @@ describe('identity administration decides on the caller’s live authority (task
         roles: ['OPERATOR'],
       });
       const c = await member(org.a);
-      const before = bearerOf(operator, ['SYSTEM_ADMIN']);
+      const before = bearerOf(operator, ['SYSTEM_ADMIN', 'OPERATOR']);
       await setMembership(operator.membershipId, { roles: ['AUDITOR'] });
 
       const response = await api.roles(before, c.membershipId, ['OPERATOR', 'FLEET_MANAGER']);
@@ -365,10 +382,12 @@ describe('identity administration decides on the caller’s live authority (task
     const c = await member(org.a);
     const operator = { userId: id('USR-LA-SYS'), organizationId: org.a };
 
-    const response = await api.roles(bearerOf(operator, ['SYSTEM_ADMIN']), c.membershipId, [
-      'OPERATOR',
-      'FLEET_MANAGER',
-    ]);
+    // The tenant claim admits the request even though the membership has lapsed.
+    const response = await api.roles(
+      bearerOf(operator, ['SYSTEM_ADMIN', 'OPERATOR']),
+      c.membershipId,
+      ['OPERATOR', 'FLEET_MANAGER'],
+    );
 
     expect(response.status).toBe(200);
     expect(await rolesOf(c.membershipId)).toEqual(['OPERATOR', 'FLEET_MANAGER']);
