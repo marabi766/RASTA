@@ -145,6 +145,7 @@ const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 beforeEach(() => {
+  process.env.WEB_HAS_DISCOVERY_PAGES = 'true';
   sent = [];
   opened = new Set();
   credits = new Map();
@@ -291,6 +292,12 @@ const propsOf = (tree: ReactElement, type: unknown): Record<string, unknown> => 
   return found[0]!.props as Record<string, unknown>;
 };
 
+/** The sidebar and home shortcuts may both link to the same destination. */
+function purchasingLinks(html: string): Set<string> {
+  const links = html.matchAll(/<a\b[^>]*\bhref="(\/(?:marketplace|orders|procurement\/)[^"]*)"/g);
+  return new Set(Array.from(links, (match) => match[1]!.replaceAll('&amp;', '&')));
+}
+
 const wallet = (query: Record<string, string> = {}) =>
   WalletPage({ searchParams: Promise.resolve(query) });
 
@@ -379,6 +386,7 @@ describe('a refresh after the account was switched to B elsewhere', () => {
     expect(labels).toEqual(['سازمان نخست']);
     expect(html).toContain('مدیر ناوگان');
     expect(html).not.toContain('مدیر سازمان');
+    expect(purchasingLinks(html)).toEqual(new Set());
     expect(sent.map(({ path }) => path).sort()).toEqual([
       '/v1/assets',
       `/v1/organizations/${A}`,
@@ -390,6 +398,39 @@ describe('a refresh after the account was switched to B elsewhere', () => {
       ),
     ).toBe(true);
   });
+
+  it.each([
+    { roleA: 'PROCUREMENT_USER', roleB: 'SUPPLIER', view: 'buyer' },
+    { roleA: 'SUPPLIER', roleB: 'PROCUREMENT_USER', view: 'supplier' },
+    { roleA: 'PROCUREMENT_USER', roleB: 'SUPPLIER', view: null },
+    { roleA: 'SUPPLIER', roleB: 'PROCUREMENT_USER', view: null },
+  ])(
+    'pins $roleA purchasing links to A after renewal with RFQ view $view',
+    async ({ roleA, roleB, view }) => {
+      // Next enables discovery only in builds containing both RFQ pages.
+      process.env.WEB_HAS_DISCOVERY_PAGES = String(view !== null);
+      const before = signedInForA();
+      const renewal = await refreshWith(before, token(B, { [A]: [roleA], [B]: [roleB] }));
+      expect(renewal.kind).toBe('RENEWED');
+      const { html, labels } = await renderTenantPage(await HomePage());
+      expect(labels).toEqual(['سازمان نخست']);
+      expect(purchasingLinks(html)).toEqual(
+        new Set([
+          '/marketplace',
+          '/orders',
+          ...(roleA === 'PROCUREMENT_USER' ? ['/procurement/demands'] : []),
+          ...(view === 'buyer' ? ['/procurement/discovery'] : []),
+          ...(view
+            ? [`/procurement/discovery?view=${view}&${CONTEXT_PARAM}=${pageContext(before)}`]
+            : []),
+        ]),
+      );
+      expect(sent).toContainEqual(expect.objectContaining({ path: '/v1/users/me' }));
+      for (const request of sent) {
+        expect(request).toMatchObject({ method: 'GET', header: A, actedFor: A });
+      }
+    },
+  );
 });
 
 describe('a refresh whose token no longer grants A', () => {
@@ -528,8 +569,9 @@ describe('a session that acts for no organization (addendum B)', () => {
     const { renderToStaticMarkup } = jest.requireActual(
       'react-dom/server',
     ) as typeof import('react-dom/server');
-    const { labels } = await renderTenantPage(await HomePage());
+    const { html, labels } = await renderTenantPage(await HomePage());
     expect(labels).toEqual(['بدون سازمان فعال']);
+    expect(purchasingLinks(html)).toEqual(new Set());
     expect(sent).toEqual([expect.objectContaining({ path: '/v1/users/me', header: null })]);
     expect(renderToStaticMarkup(await NoOrganizationPage())).toContain(NO_ORGANIZATION_TITLE);
   });
