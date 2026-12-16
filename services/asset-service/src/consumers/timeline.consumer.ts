@@ -1,5 +1,13 @@
 import { Injectable, Logger, type OnApplicationShutdown, type OnModuleInit } from '@nestjs/common';
-import { DLQ_REASONS, type EventEnvelope, legacyParse } from '@rasta/contracts';
+import { loadProvinceProfile, provinceServices, type ProvinceService } from '@rasta/config';
+import {
+  DLQ_REASONS,
+  type EventEnvelope,
+  legacyParse,
+  type DeclaredTopic,
+  isAllowedProducer,
+  ownerTopicOf,
+} from '@rasta/contracts';
 import {
   UnprocessableEventError,
   invalidPayloadError,
@@ -33,12 +41,19 @@ import { REFRESH_TRANSACTION_TIMEOUT_MS } from '../config/operation-budgets';
  * dossier exists. They publish what happened in their own domain; the
  * projection into an asset's history happens here.
  *
- * The design consequence worth stating: adding a new source of history is a
- * row in `PROJECTIONS` and nothing else. No producer changes, no new endpoint,
- * no coordination release.
+ * The subscription and the handler use the same snapshot of selected owners.
  */
+const SOURCE_TOPICS = {
+  fleet: 'rasta.fleet.v1',
+  maintenance: 'rasta.maintenance.v1',
+  marketplace: 'rasta.marketplace.v1',
+  construction: 'rasta.construction.v1',
+} as const satisfies Partial<Record<ProvinceService, DeclaredTopic>>;
+
+type TimelineSource = keyof typeof SOURCE_TOPICS;
 
 interface Projection {
+  source: TimelineSource;
   /** Which section of the dossier the entry belongs to. */
   category: (typeof CONSUMED_EVENT_CATEGORY)[keyof typeof CONSUMED_EVENT_CATEGORY];
   /** Shown in the timeline. Persian — this text reaches the user unchanged. */
@@ -58,29 +73,41 @@ interface Projection {
 
 const PROJECTIONS: Record<string, Projection> = {
   // ---- fleet-service ------------------------------------------------------
-  ASSET_ASSIGNED: { category: 'USAGE', title: 'تخصیص به راننده', status: 'ASSIGNED' },
-  ASSIGNMENT_ENDED: { category: 'USAGE', title: 'پایان تخصیص', status: 'ACTIVE' },
-  USAGE_RECORDED: { category: 'USAGE', title: 'ثبت کارکرد' },
+  ASSET_ASSIGNED: {
+    source: 'fleet',
+    category: 'USAGE',
+    title: 'تخصیص به راننده',
+    status: 'ASSIGNED',
+  },
+  ASSIGNMENT_ENDED: { source: 'fleet', category: 'USAGE', title: 'پایان تخصیص', status: 'ACTIVE' },
+  USAGE_RECORDED: { source: 'fleet', category: 'USAGE', title: 'ثبت کارکرد' },
 
   // ---- maintenance-service ------------------------------------------------
-  MAINTENANCE_CREATED: { category: 'MAINTENANCE', title: 'ثبت درخواست نگهداری' },
+  MAINTENANCE_CREATED: {
+    source: 'maintenance',
+    category: 'MAINTENANCE',
+    title: 'ثبت درخواست نگهداری',
+  },
   MAINTENANCE_STARTED: {
+    source: 'maintenance',
     category: 'MAINTENANCE',
     title: 'شروع تعمیر',
     status: 'IN_MAINTENANCE',
   },
   MAINTENANCE_COMPLETED: {
+    source: 'maintenance',
     category: 'MAINTENANCE',
     title: 'پایان تعمیر',
     status: 'ACTIVE',
     amountField: 'totalCostMinor',
   },
   REPAIR_COMPLETED: {
+    source: 'maintenance',
     category: 'MAINTENANCE',
     title: 'تکمیل تعمیر',
     amountField: 'totalCostMinor',
   },
-  BREAKDOWN_REPORTED: { category: 'MAINTENANCE', title: 'گزارش خرابی' },
+  BREAKDOWN_REPORTED: { source: 'maintenance', category: 'MAINTENANCE', title: 'گزارش خرابی' },
 
   // ---- marketplace-service ------------------------------------------------
   // Nothing. `ORDER_COMPLETED` used to be listed (category COST, amount
@@ -93,9 +120,9 @@ const PROJECTIONS: Record<string, Projection> = {
   // ---- construction-service -----------------------------------------------
   // Planned events with no producer yet (docs/04, docs/events/README.md); when
   // their contract is written it must name the asset, or the row goes.
-  PROJECT_ASSET_ASSIGNED: { category: 'PROJECT', title: 'تخصیص به پروژه' },
-  MISSION_STARTED: { category: 'PROJECT', title: 'شروع مأموریت' },
-  MISSION_COMPLETED: { category: 'PROJECT', title: 'پایان مأموریت' },
+  PROJECT_ASSET_ASSIGNED: { source: 'construction', category: 'PROJECT', title: 'تخصیص به پروژه' },
+  MISSION_STARTED: { source: 'construction', category: 'PROJECT', title: 'شروع مأموریت' },
+  MISSION_COMPLETED: { source: 'construction', category: 'PROJECT', title: 'پایان مأموریت' },
 };
 
 const CONSUMER_NAME = 'asset-service.timeline';
@@ -118,23 +145,34 @@ export type EventConsumerFactory = (handler: EventHandler) => EventConsumer;
 export class TimelineConsumer implements OnModuleInit, OnApplicationShutdown {
   private readonly logger = new Logger(TimelineConsumer.name);
   private consumer?: EventConsumer;
+  private readonly topics: readonly string[];
 
   constructor(
-    private readonly consumerFactory: EventConsumerFactory | null,
+    private readonly consumerFactory:
+      ((handler: EventHandler, topics: string[]) => EventConsumer) | null,
     private readonly repository: AssetRepository,
     private readonly assets: AssetService,
     /** Read on a `.retry` delivery only; without one a replay is refused (fail closed). */
     private readonly workState: AssetWorkStateSource = UNCONFIGURED_WORK_STATE_SOURCE,
-  ) {}
+    services: ReadonlySet<ProvinceService> = provinceServices(loadProvinceProfile()),
+  ) {
+    this.topics = (Object.keys(SOURCE_TOPICS) as TimelineSource[])
+      .filter((source) => services.has(source))
+      .map((source) => SOURCE_TOPICS[source]);
+  }
 
   async onModuleInit(): Promise<void> {
+    if (!this.topics.length) return;
     // Null in tests and in any run without a broker. The service stays useful
     // without Kafka; the dossier simply stops growing from external sources.
     if (!this.consumerFactory) {
       this.logger.warn('Timeline consumer disabled — no Kafka broker configured');
       return;
     }
-    this.consumer = this.consumerFactory((envelope, delivery) => this.handle(envelope, delivery));
+    this.consumer = this.consumerFactory(
+      (envelope, delivery) => this.handle(envelope, delivery),
+      [...this.topics],
+    );
     await this.consumer.start();
   }
 
@@ -162,10 +200,20 @@ export class TimelineConsumer implements OnModuleInit, OnApplicationShutdown {
    * broker in the loop.
    */
   async handle(envelope: EventEnvelope, delivery?: EventDelivery): Promise<void | 'SKIPPED'> {
+    if (!Object.hasOwn(PROJECTIONS, envelope.eventName)) return 'SKIPPED';
     const projection = PROJECTIONS[envelope.eventName];
     // Topics carry more than this service cares about. Ignoring the rest is
     // normal operation, not an error.
     if (!projection) return 'SKIPPED';
+
+    // Stale subscriptions and retries must never reach tenant reads or deduplication.
+    const topic = SOURCE_TOPICS[projection.source];
+    if (
+      !this.topics.includes(topic) ||
+      !isAllowedProducer(topic, envelope.producer) ||
+      (delivery && ownerTopicOf(delivery.topic) !== topic)
+    )
+      return 'SKIPPED';
 
     const parsed = legacyParse(timelineSourceSchema, envelope.payload);
     if (!parsed.success) {

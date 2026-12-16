@@ -38,6 +38,7 @@ import { clearingOwners } from './transfer-clearance.fake';
  * contender started first wins.
  */
 describe('asset integrity', () => {
+  const timelineSources = new Set(['fleet', 'maintenance'] as const);
   const org = tenants();
   const day = 86_400_000;
 
@@ -138,7 +139,9 @@ describe('asset integrity', () => {
       eventName,
       eventVersion: 1,
       occurredAt: new Date().toISOString(),
-      producer: 'maintenance-service',
+      producer: ['ASSET_ASSIGNED', 'ASSIGNMENT_ENDED'].includes(eventName)
+        ? 'fleet-service'
+        : 'maintenance-service',
       producerVersion: '0.1.0',
       aggregateType: 'MaintenanceRequest',
       aggregateId: id('MNT'),
@@ -159,7 +162,7 @@ describe('asset integrity', () => {
       decisionRoles: ['ORGANIZATION_ADMIN'],
       approvalCeilingMinor: null,
     });
-    consumer = new TimelineConsumer(null, repository, assets);
+    consumer = new TimelineConsumer(null, repository, assets, undefined, timelineSources);
 
     for (const organizationId of [org.a, org.b]) {
       await repository.upsertOrganizationRef({
@@ -875,7 +878,7 @@ describe('asset integrity', () => {
       read: jest.fn(async () => state),
     });
     const replayer = (state: { activeAssignment: boolean; inMaintenance: boolean }) =>
-      new TimelineConsumer(null, repository, assets, source(state));
+      new TimelineConsumer(null, repository, assets, source(state), timelineSources);
     const entries = async (assetId: string) =>
       (
         await prisma.client.$queryRawUnsafe<{ event_name: string }[]>(
@@ -959,7 +962,7 @@ describe('asset integrity', () => {
 
       await expect(
         asActor(manager(org.a), () =>
-          new TimelineConsumer(null, repository, assets, unreachable).handle(
+          new TimelineConsumer(null, repository, assets, unreachable, timelineSources).handle(
             event,
             retry('rasta.maintenance.v1'),
           ),
@@ -968,7 +971,7 @@ describe('asset integrity', () => {
       // A consumer built without its peers refuses the replay too.
       await expect(
         asActor(manager(org.a), () =>
-          new TimelineConsumer(null, repository, assets).handle(
+          new TimelineConsumer(null, repository, assets, undefined, timelineSources).handle(
             event,
             retry('rasta.maintenance.v1'),
           ),
@@ -1001,7 +1004,7 @@ describe('asset integrity', () => {
       };
 
       const replay = asActor(manager(org.a), () =>
-        new TimelineConsumer(null, repository, assets, held).handle(
+        new TimelineConsumer(null, repository, assets, held, timelineSources).handle(
           envelope('ASSET_ASSIGNED', assetId, org.a),
           retry('rasta.fleet.v1'),
         ),
@@ -1038,6 +1041,7 @@ describe('asset integrity', () => {
           tinyRepository,
           new AssetService(tinyRepository, undefined, clearingOwners()),
           source({ activeAssignment: false, inMaintenance: true }),
+          timelineSources,
         );
         const assetId = await machine(org.a);
         await setStatus(assetId, 'ACTIVE');
@@ -1095,7 +1099,7 @@ describe('asset integrity', () => {
       const reads = source({ activeAssignment: false, inMaintenance: false });
 
       await asActor(manager(org.a), () =>
-        new TimelineConsumer(null, repository, assets, reads).handle(
+        new TimelineConsumer(null, repository, assets, reads, timelineSources).handle(
           envelope('MAINTENANCE_STARTED', assetId, org.a),
           Object.freeze({ topic: 'rasta.maintenance.v1', partition: 0 }),
         ),
