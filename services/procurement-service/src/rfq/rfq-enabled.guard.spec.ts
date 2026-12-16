@@ -959,6 +959,11 @@ describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list
       ['identity outage', 503],
       ['stale membership', 503],
       ['future membership', 503],
+      ['expired during scope recheck', 503],
+      ...(locked ? [['expired at lock', 503] as const] : []),
+      ...(read || list || mode.endsWith('replay')
+        ? [['expired before disclosure', 503] as const]
+        : []),
       ...(list ? [] : [['foreign dual role', 404] as const]),
     ] as const)('rejects %s without disclosing the buyer response', async (scenario, status) => {
       const { app, repository, execute, tokenOrganizations, buyerRoles, memberships, enqueue, tx } =
@@ -996,6 +1001,23 @@ describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list
           tokenOrganizations.push(supplier);
         if (scenario === 'identity outage')
           memberships.mockRejectedValue(new Error('private upstream details'));
+        if (scenario.startsWith('expired ')) {
+          let age = 29_900;
+          jest
+            .spyOn(app.get(DatabaseClock), 'now')
+            .mockImplementation(async () => new Date(rfq.issuedAt.getTime() + age));
+          let wait = list ? repository.invitationsOf : repository.buyerRecord;
+          if (scenario === 'expired at lock') wait = repository.lockRfq;
+          if (scenario === 'expired during scope recheck') {
+            wait = repository.bidderIds;
+            wait.mockResolvedValueOnce(new Set([supplier]));
+          }
+          const readResult = wait.getMockImplementation()!;
+          wait.mockImplementationOnce((...args: unknown[]) => {
+            age += 101;
+            return readResult(...args);
+          });
+        }
         if (scenario === 'stale membership' || scenario === 'future membership') {
           const offset = scenario === 'stale membership' ? -30_001 : 5001;
           jest.spyOn(app.get(OpeningMemberships), 'read').mockResolvedValueOnce({
@@ -1039,9 +1061,16 @@ describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list
         expect(response.text).not.toContain(supplier);
         expect(response.text).not.toContain('private');
         expect(repository.moveRfq).not.toHaveBeenCalled();
-        expect(repository.buyerRecord).not.toHaveBeenCalled();
+        if (scenario.startsWith('expired ')) {
+          expect(response.text).not.toContain(issued.criteriaDigest);
+          expect(response.body).not.toHaveProperty('data');
+        }
+        if (locked && scenario === 'expired during scope recheck')
+          expect(execute).not.toHaveBeenCalled();
+        const disclosing = scenario === 'expired before disclosure';
+        expect(repository.buyerRecord).toHaveBeenCalledTimes(disclosing && !list ? 1 : 0);
         expect(complete).not.toHaveBeenCalled();
-        expect(repository.invitationsOf).not.toHaveBeenCalled();
+        expect(repository.invitationsOf).toHaveBeenCalledTimes(disclosing && list ? 1 : 0);
         if (scenario.endsWith('dual role')) expect(execute).not.toHaveBeenCalled();
         if (locked && scenario === 'revoked issuer') {
           expect(execute).toHaveBeenCalledTimes(1);
@@ -1049,7 +1078,12 @@ describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list
         }
         if (scenario.endsWith('dual role') || scenario === 'token bidder')
           expect(memberships).not.toHaveBeenCalled();
-        if (locked && scenario === 'new bidder during verification') {
+        if (
+          locked &&
+          (scenario === 'new bidder during verification' ||
+            scenario === 'expired at lock' ||
+            disclosing)
+        ) {
           expect(repository.bidderIds).toHaveBeenLastCalledWith(current, tx);
           expect(repository.lockRfq.mock.invocationCallOrder[0]).toBeLessThan(
             repository.bidderIds.mock.invocationCallOrder.at(-1)!,
@@ -1109,7 +1143,7 @@ it.each([
     status: 'CANCELLED',
   },
 ])(
-  'replays an authorized $command with one transition and one outbox event',
+  'accepts $command at exactly 30,000 ms and replays with one transition and one outbox event',
   async ({ command, body, status }) => {
     const { app, repository, tx, execute, enqueue } = await start(profile('procurement', 'rfq'));
     try {
@@ -1125,7 +1159,14 @@ it.each([
         version: command === 'cancel' ? 3 : 1,
       };
       repository.findRfq.mockResolvedValue(initial);
-      repository.lockRfq.mockResolvedValue(initial);
+      let age = 29_900;
+      jest
+        .spyOn(app.get(DatabaseClock), 'now')
+        .mockImplementation(async () => new Date(rfq.issuedAt.getTime() + age));
+      repository.lockRfq.mockImplementationOnce(async () => {
+        age += 100;
+        return initial;
+      });
       repository.moveRfq.mockImplementation(
         (...[_tx, current, next, changes]: Parameters<RfqRepository['moveRfq']>) => ({
           ...current,

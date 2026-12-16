@@ -23,7 +23,7 @@ const env = {
   PROCUREMENT_RFQ_ISSUER_ROLES: ['ORGANIZATION_ADMIN'],
   PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'],
   PROCUREMENT_RFQ_MAX_INVITEES: 2,
-  PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: 1000,
+  PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: 30_000,
   PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: 0,
   PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS: 1000,
   PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS: 0,
@@ -31,7 +31,11 @@ const env = {
 
 type Command = 'issue' | 'submit' | 'revise';
 
-function fixture(command: Command, changes: Partial<StandingOfOrganization> = {}) {
+function fixture(
+  command: Command,
+  changes: Partial<StandingOfOrganization> = {},
+  { membershipAgeMs = 0, lockWaitMs = 1001 } = {},
+) {
   const issuing = command === 'issue';
   const organizationId = issuing ? buyer : supplier;
   const roles = issuing ? ['ORGANIZATION_ADMIN'] : ['SUPPLIER'];
@@ -70,14 +74,18 @@ function fixture(command: Command, changes: Partial<StandingOfOrganization> = {}
   ];
   const rfqs = { invitedRecord: jest.fn(async () => ({ rfq, criteria })), insertRfq: jest.fn() };
   const memberships = {
-    read: async () => ({ asOf: at, memberships: [{ organizationId: buyer, roles }] }),
+    read: async () => ({
+      asOf: new Date(Date.parse(at) - membershipAgeMs).toISOString(),
+      memberships: [{ organizationId: buyer, roles }],
+    }),
   };
   let now = new Date(at);
   const clock = { now: async () => now };
   const wait = jest.fn(() => {
-    now = new Date(Date.parse(at) + 1001);
+    now = new Date(Date.parse(at) + lockWaitMs);
   });
   const demands = {
+    issueRfq: jest.fn(),
     findAggregation: async () => window,
     lockWindow: async () => {
       wait();
@@ -171,8 +179,34 @@ function fixture(command: Command, changes: Partial<StandingOfOrganization> = {}
       expect(write).not.toHaveBeenCalled();
     }
   };
-  return { run, transaction, keys, wait, assertNoWrites };
+  return { run, transaction, keys, wait, assertNoWrites, rfqs, demands, publisher, fence };
 }
+
+it('audits issue membership expired at lock while supplier standing remains fresh', async () => {
+  const f = fixture('issue', {}, { membershipAgeMs: 29_900, lockWaitMs: 101 });
+  f.keys.wrap.mockReturnValue({});
+  await expect(f.run()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
+  expect(f.wait).toHaveBeenCalledTimes(1);
+  expect(f.rfqs.insertRfq).not.toHaveBeenCalled();
+  expect(f.demands.issueRfq).not.toHaveBeenCalled();
+  expect(f.fence.complete).not.toHaveBeenCalled();
+  expect(f.transaction).toHaveBeenCalledTimes(2);
+  expect(f.publisher.enqueue).toHaveBeenCalledTimes(1);
+  expect(f.publisher.enqueue).toHaveBeenCalledWith(
+    expect.anything(),
+    expect.objectContaining({
+      eventName: 'RFQ_ISSUE_DENIED',
+      aggregateId: 'AGG_1',
+      organizationId: buyer,
+      payload: {
+        organizationId: buyer,
+        actorId: 'USR_1',
+        aggregationId: 'AGG_1',
+        refusalCode: 'UPSTREAM_UNAVAILABLE',
+      },
+    }),
+  );
+});
 
 describe.each<Command>(['issue', 'submit', 'revise'])('%s standing gate', (command) => {
   it.each<[string, Partial<StandingOfOrganization>, number]>([

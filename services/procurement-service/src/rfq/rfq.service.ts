@@ -42,6 +42,7 @@ import { toRfqView } from './views';
 
 /** How many invitees' standings are asked of supplier-service at once. */
 export const STANDING_CONCURRENCY = 10;
+const IDENTITY_SERVICE = 'identity-service';
 type BuyerAction = 'list' | 'read' | 'close' | 'cancel' | 'issueReplay' | 'issue';
 
 /**
@@ -109,12 +110,24 @@ export class RfqService {
     fence: ClaimFence<RfqView>,
   ): Promise<RfqView> {
     const aggregation = await this.ownedAggregation(aggregationId);
-    const acting = await this.withBuyerAccess('issue', { aggregation }, async (caller, userId) => {
+    return this.withBuyerAccess('issue', { aggregation }, async (caller, userId) => {
       assertIssuable(aggregation, dto.expectedVersion);
       // A READY aggregation has no quotations. Invitees are not bidders (ADR-070 § 5).
-      await this.verifyMemberships('issue', caller, userId, new Set());
-      return { organizationId: caller.organizationId, userId };
+      const { asOf } = await this.verifyMemberships('issue', caller, userId, new Set());
+      return this.issueAuthorized(aggregationId, dto, fence, {
+        organizationId: caller.organizationId,
+        userId,
+        asOf,
+      });
     });
+  }
+
+  private async issueAuthorized(
+    aggregationId: string,
+    dto: IssueRfqDto,
+    fence: ClaimFence<RfqView>,
+    acting: { organizationId: string; userId: string; asOf: string },
+  ): Promise<RfqView> {
     const correlationId = getContext().correlationId;
     const invitees = dto.invitedSupplierOrganizationIds;
 
@@ -148,10 +161,11 @@ export class RfqService {
 
         const window = await this.demands.lockWindow(tx, acting.organizationId, aggregationId);
         if (!window) throw RastaError.notFound('DemandAggregation', aggregationId);
-        assertIssuable(window, dto.expectedVersion);
 
-        // After the lock: a long wait for it cannot let a deadline in the past through.
+        // Judge membership, standing and the deadline at the same instant after all waits.
         const now = await this.clock.now(tx);
+        assertFreshMemberships(acting.asOf, now, this.env);
+        assertIssuable(window, dto.expectedVersion);
         for (const asOf of standingTimes) assertFreshStanding(asOf, now, this.env);
         if (quotationClosingAt.getTime() <= now.getTime()) {
           throw ruleRefusal(
@@ -212,7 +226,7 @@ export class RfqService {
 
         const rfq = await this.repository.findRfq(rfqId, tx);
         if (!rfq) throw new Error(`rfq ${rfqId} vanished inside its own transaction`);
-        return fence.complete(tx, toRfqView(await this.repository.buyerRecord(rfq, tx), 'BUYER'));
+        return fence.complete(tx, await this.buyerView(rfq, acting.asOf, tx));
       });
     } catch (error) {
       if (isLostIssueRace(error)) {
@@ -231,11 +245,10 @@ export class RfqService {
    */
   async close(id: string, fence: ClaimFence<RfqView>): Promise<RfqView> {
     const done = { closed: false };
-    const view = await this.withCommandLock('close', id, fence, async (tx, rfq, userId) => {
+    const view = await this.withCommandLock('close', id, fence, async (tx, rfq, actor) => {
+      const { userId, now, asOf } = actor;
       let current = rfq;
       if (rfq.status === 'PUBLISHED') {
-        // After the lock: the deadline is judged on the clock read once nothing else moves the RFQ.
-        const now = await this.clock.now(tx);
         if (!deadlinePassed(rfq.quotationClosingAt, now)) {
           throw ruleRefusal(
             'An RFQ is closed only at or after its quotation deadline',
@@ -251,7 +264,7 @@ export class RfqService {
           rfqId: id,
         });
       }
-      return fence.complete(tx, toRfqView(await this.repository.buyerRecord(current, tx), 'BUYER'));
+      return fence.complete(tx, await this.buyerView(current, asOf, tx));
     });
     if (done.closed) rfqCommandsTotal.inc({ service: SERVICE_NAME, command: 'close' });
     return view;
@@ -268,7 +281,8 @@ export class RfqService {
    * then the transition (422).
    */
   async cancel(id: string, dto: CancelRfqDto, fence: ClaimFence<RfqView>): Promise<RfqView> {
-    const view = await this.withCommandLock('cancel', id, fence, async (tx, rfq, userId) => {
+    const view = await this.withCommandLock('cancel', id, fence, async (tx, rfq, actor) => {
+      const { userId, now, asOf } = actor;
       if (!this.env.PROCUREMENT_RFQ_CANCELLATION_CODES.includes(dto.reasonCode)) {
         throw ruleRefusal(
           'This reason code is not one an RFQ may be cancelled for',
@@ -284,7 +298,6 @@ export class RfqService {
         ]);
       }
 
-      const now = await this.clock.now(tx);
       const cancelled = await this.repository.moveRfq(tx, rfq, 'CANCELLED', {
         cancelledAt: now,
         cancelledBy: userId,
@@ -309,10 +322,7 @@ export class RfqService {
           cancelledAt: now.toISOString(),
         },
       });
-      return fence.complete(
-        tx,
-        toRfqView(await this.repository.buyerRecord(cancelled, tx), 'BUYER'),
-      );
+      return fence.complete(tx, await this.buyerView(cancelled, asOf, tx));
     });
     rfqCommandsTotal.inc({ service: SERVICE_NAME, command: 'cancel' });
     return view;
@@ -329,8 +339,8 @@ export class RfqService {
     if (own) {
       if (own.id !== id) throw RastaError.notFound('Rfq', id);
       return this.withBuyerAccess('read', own, async (caller, userId) => {
-        await this.verifyUnlockedAccess('read', caller, userId, own);
-        return toRfqView(await this.repository.buyerRecord(own), 'BUYER');
+        const asOf = await this.verifyUnlockedAccess('read', caller, userId, own);
+        return this.buyerView(own, asOf);
       });
     }
     const caller = this.access.assertRfqCaller();
@@ -361,7 +371,7 @@ export class RfqService {
       const rows = await this.repository.listRfqs(filter);
       const shown = rows.slice(0, query.limit);
       shown.forEach((row) => assertOwnedBy(row, acting, 'Rfq'));
-      await this.verifyUnlockedAccess('list', acting, userId, {
+      const asOf = await this.verifyUnlockedAccess('list', acting, userId, {
         organizationId: acting.organizationId,
         ids: shown.map((row) => row.id),
       });
@@ -369,6 +379,7 @@ export class RfqService {
         this.repository.criteriaOf(shown, false),
         this.repository.invitationsOf(shown),
       ]);
+      assertFreshMemberships(asOf, await this.clock.now(this.prisma.client), this.env);
       return page(rows, query.limit, (rfq) =>
         toRfqView(
           {
@@ -397,22 +408,14 @@ export class RfqService {
     if (rfq.id !== aggregation.rfqId || rfq.aggregationId !== aggregationId)
       throw RastaError.internal('RFQ issue is inconsistent');
     return this.withBuyerAccess('issueReplay', rfq, async (caller, userId) => {
-      await this.verifyUnlockedAccess('issueReplay', caller, userId, rfq);
-      return projectRfqReplay(
-        toRfqView(await this.repository.buyerRecord(rfq), 'BUYER'),
-        { command: 'issue', dto },
-        stored,
-      );
+      const asOf = await this.verifyUnlockedAccess('issueReplay', caller, userId, rfq);
+      return projectRfqReplay(await this.buyerView(rfq, asOf), { command: 'issue', dto }, stored);
     });
   }
 
   async replayCommand(rfqId: string, command: BuyerCommand, stored: unknown): Promise<RfqView> {
-    return this.withCommandLock(command.command, rfqId, undefined, async (tx, rfq) =>
-      projectRfqReplay(
-        toRfqView(await this.repository.buyerRecord(rfq, tx), 'BUYER'),
-        command,
-        stored,
-      ),
+    return this.withCommandLock(command.command, rfqId, undefined, async (tx, rfq, { asOf }) =>
+      projectRfqReplay(await this.buyerView(rfq, asOf, tx), command, stored),
     );
   }
 
@@ -460,7 +463,13 @@ export class RfqService {
       const actor = currentActor({ requirePlatformUserId: true });
       return await work(caller, actor.userId);
     } catch (error) {
-      if (error instanceof RastaError && [403, 503].includes(error.status)) {
+      // Issue also consults supplier standing and the key provider. Their outages are not access denials.
+      if (
+        error instanceof RastaError &&
+        (error.status === 403 ||
+          (error.status === 503 &&
+            (action !== 'issue' || error.internalContext?.service === IDENTITY_SERVICE)))
+      ) {
         const payload = {
           organizationId,
           actorId: context.userId ?? context.callerService,
@@ -512,7 +521,7 @@ export class RfqService {
     caller: RfqCaller,
     userId: string,
     bidders: Set<string>,
-  ): Promise<(scope: Set<string>) => void> {
+  ): Promise<{ asOf: string; check: (scope: Set<string>) => void }> {
     const organizations = new Set(getContext().organizationIds);
     const check = (scope: Set<string>): void => {
       if ([...organizations].some((org) => scope.has(org))) {
@@ -530,14 +539,14 @@ export class RfqService {
     check(bidders);
     // Commands repeat this lookup after any claim wait and before acquiring locks (§ 7).
     const { memberships: live, asOf } = await this.memberships.read(userId).catch(() => {
-      throw RastaError.upstreamUnavailable('identity-service');
+      throw RastaError.upstreamUnavailable(IDENTITY_SERVICE);
     });
     assertFreshMemberships(asOf, await this.clock.now(this.prisma.client), this.env);
     for (const membership of live) organizations.add(membership.organizationId);
     check(bidders);
     const roles = live.find((m) => m.organizationId === caller.organizationId)?.roles ?? [];
     this.assertBuyerRole({ organizationId: caller.organizationId, roles }, action);
-    return check;
+    return { asOf, check };
   }
 
   private async verifyUnlockedAccess(
@@ -545,8 +554,8 @@ export class RfqService {
     caller: RfqCaller,
     userId: string,
     scope: Rfq | { organizationId: string; ids: string[] },
-  ): Promise<void> {
-    const check = await this.verifyMemberships(
+  ): Promise<string> {
+    const { asOf, check } = await this.verifyMemberships(
       action,
       caller,
       userId,
@@ -554,17 +563,34 @@ export class RfqService {
     );
     // Include bidders arriving during the identity call before reading private fields or keys.
     check(await this.repository.bidderIds(scope));
+    assertFreshMemberships(asOf, await this.clock.now(this.prisma.client), this.env);
+    return asOf;
+  }
+
+  /** A private read may itself wait. Check again before projection or receipt completion. */
+  private async buyerView(
+    rfq: Rfq,
+    asOf: string,
+    tx: ExtendedPrismaClient = this.prisma.client,
+  ): Promise<RfqView> {
+    const record = await this.repository.buyerRecord(rfq, tx);
+    assertFreshMemberships(asOf, await this.clock.now(tx), this.env);
+    return toRfqView(record, 'BUYER');
   }
 
   private async withCommandLock<T>(
     action: 'close' | 'cancel',
     id: string,
     fence: ClaimFence<RfqView> | undefined,
-    work: (tx: ExtendedPrismaClient, rfq: Rfq, userId: string) => Promise<T>,
+    work: (
+      tx: ExtendedPrismaClient,
+      rfq: Rfq,
+      actor: { userId: string; now: Date; asOf: string },
+    ) => Promise<T>,
   ): Promise<T> {
     const rfq = await this.commandRfq(id);
     return this.withBuyerAccess(action, rfq, async (caller, userId) => {
-      const check = await this.verifyMemberships(
+      const { asOf, check } = await this.verifyMemberships(
         action,
         caller,
         userId,
@@ -575,7 +601,9 @@ export class RfqService {
         const locked = await this.lockOwnRfq(tx, caller, id);
         // Quotation writers take FOR SHARE on this RFQ. A new bidder may have arrived.
         check(await this.repository.bidderIds(locked, tx));
-        return work(tx, locked, userId);
+        const now = await this.clock.now(tx);
+        assertFreshMemberships(asOf, now, this.env);
+        return work(tx, locked, { userId, now, asOf });
       });
     });
   }
