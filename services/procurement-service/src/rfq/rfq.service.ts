@@ -102,7 +102,19 @@ export class RfqService {
   /** Authorize before a key conflict can disclose an earlier request. */
   async assertIssueVisible(id: string): Promise<void> {
     const aggregation = await this.ownedAggregation(id);
-    await this.withBuyerAccess('issue', { aggregation }, async () => undefined);
+    await this.withBuyerAccess('issue', { aggregation }, async (caller, userId) => {
+      const rfq = await this.linkedRfq(aggregation);
+      if (rfq) {
+        await this.verifyUnlockedAccess('issue', caller, userId, rfq);
+        return;
+      }
+
+      const { asOf, check } = await this.verifyMemberships('issue', caller, userId, new Set());
+      // Another request may have issued the RFQ during the identity lookup.
+      const issued = await this.linkedRfq(await this.ownedAggregation(id));
+      if (issued) check(await this.repository.bidderIds(issued));
+      assertFreshMemberships(asOf, await this.clock.now(this.prisma.client), this.env);
+    });
   }
 
   async issue(
@@ -396,20 +408,25 @@ export class RfqService {
     });
   }
 
-  /** Resolve the target from the buyer's aggregation after the claim wait, never from stored JSON. */
-  async replayIssue(aggregationId: string, dto: IssueRfqDto, stored: unknown): Promise<RfqView> {
-    const aggregation = await this.ownedAggregation(aggregationId);
-    if (
-      !aggregation.rfqId ||
-      aggregation.status !== 'RFQ_ISSUED' ||
-      aggregation.version !== dto.expectedVersion + 1
-    )
+  private async linkedRfq(aggregation: DemandAggregation): Promise<Rfq | null> {
+    if (!aggregation.rfqId && aggregation.status !== 'RFQ_ISSUED') return null;
+    if (!aggregation.rfqId || aggregation.status !== 'RFQ_ISSUED')
       throw RastaError.internal('RFQ issue is inconsistent');
     const rfq = await this.repository.findRfq(aggregation.rfqId);
     if (!rfq) throw RastaError.notFound('Rfq', aggregation.rfqId);
     assertOwnedBy(rfq, aggregation, 'Rfq');
-    if (rfq.id !== aggregation.rfqId || rfq.aggregationId !== aggregationId)
+    if (rfq.id !== aggregation.rfqId || rfq.aggregationId !== aggregation.id)
       throw RastaError.internal('RFQ issue is inconsistent');
+    return rfq;
+  }
+
+  /** Resolve the target from the buyer's aggregation after the claim wait, never from stored JSON. */
+  async replayIssue(aggregationId: string, dto: IssueRfqDto, stored: unknown): Promise<RfqView> {
+    const aggregation = await this.ownedAggregation(aggregationId);
+    if (aggregation.version !== dto.expectedVersion + 1)
+      throw RastaError.internal('RFQ issue is inconsistent');
+    const rfq = await this.linkedRfq(aggregation);
+    if (!rfq) throw RastaError.internal('RFQ issue is inconsistent');
     return this.withBuyerAccess('issueReplay', rfq, async (caller, userId) => {
       const asOf = await this.verifyUnlockedAccess('issueReplay', caller, userId, rfq);
       return projectRfqReplay(await this.buyerView(rfq, asOf), { command: 'issue', dto }, stored);
@@ -553,7 +570,7 @@ export class RfqService {
   }
 
   private async verifyUnlockedAccess(
-    action: Exclude<BuyerAction, 'issue'>,
+    action: BuyerAction,
     caller: RfqCaller,
     userId: string,
     scope: Rfq | { organizationId: string; ids: string[] },

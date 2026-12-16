@@ -566,6 +566,14 @@ it('checks the configured issuer before fresh, conflicting and replayed keys aft
   }
 });
 
+const readyAggregation = {
+  id: aggregationId,
+  organizationId: buyer,
+  status: 'READY',
+  rfqId: null,
+  version: issueBody.expectedVersion,
+};
+
 const buyerCommands = [
   { path: issue, id: aggregationId, body: issueBody, status: 201, stored: issued },
   { path: `${detail}/close`, id: rfqId, body: {}, status: 200, stored: closed },
@@ -740,96 +748,130 @@ it.each(buyerCommands)(
         }
       }
       expect(findTarget).toHaveBeenCalledWith(id);
+      if (path === issue) {
+        findRfq.mockResolvedValueOnce({ ...buyerRow(cancelled), organizationId: supplier });
+        await send(conflict).expect(404);
+      }
       expect(execute).not.toHaveBeenCalled();
       expect(transaction).not.toHaveBeenCalled();
       for (const operation of Object.values(idempotencyKey))
         expect(operation).not.toHaveBeenCalled();
 
       // The RFQ can disappear from view while a duplicate waits for the original claim.
-      if (path !== issue) findRfq.mockResolvedValueOnce(rfq);
+      findRfq.mockResolvedValueOnce(buyerRow(cancelled));
       findRfq.mockResolvedValueOnce(null);
       await send(retained).expect(404);
+      expect(execute).toHaveBeenCalledTimes(1);
     } finally {
       await app.close();
     }
   },
 );
 
-describe.each(buyerCommands.filter(({ id }) => id === rfqId))(
-  'before key access on $path',
-  ({ path, id, body, status, stored }) => {
-    it.each([
-      ['token bidder', 403, 'FORBIDDEN'],
-      ['live bidder', 403, 'FORBIDDEN'],
-      ['bidder arriving during identity lookup', 403, 'FORBIDDEN'],
-      ['revoked issuer', 403, 'INSUFFICIENT_ROLE'],
-      ['identity outage', 503, 'UPSTREAM_UNAVAILABLE'],
-    ] as const)('audits %s once for every key state', async (scenario, http, code) => {
-      const { app, repository, execute, tokenOrganizations, buyerRoles, memberships, enqueue, tx } =
-        await start(profile('procurement', 'rfq'));
-      try {
-        const { fresh, conflict, inFlight, retained, transaction, store } = keyStore(
-          app,
-          stored,
-          status,
-          ({ userId }) => hashRequest({ caller: userId, body: { id, ...body } }),
-        );
-        execute.mockImplementation((...args) => store.execute(...args));
-        if (scenario === 'token bidder') tokenOrganizations.push(supplier);
-        else if (scenario === 'revoked issuer') memberships.mockResolvedValue([]);
-        else if (scenario === 'identity outage')
-          memberships.mockRejectedValue(new Error('private upstream details'));
-        else
-          memberships.mockResolvedValue([
-            { organizationId: buyer, roles: buyerRoles },
-            { organizationId: supplier, roles: [] },
-          ]);
+describe.each(buyerCommands)('before key access on $path', ({ path, id, body, status, stored }) => {
+  it.each([
+    ['token bidder', 403, 'FORBIDDEN'],
+    ['live bidder', 403, 'FORBIDDEN'],
+    ['bidder arriving during identity lookup', 403, 'FORBIDDEN'],
+    ['revoked issuer', 403, 'INSUFFICIENT_ROLE'],
+    ['identity outage', 503, 'UPSTREAM_UNAVAILABLE'],
+    ...(path === issue
+      ? ([
+          ['revoked issuer before issue', 403, 'INSUFFICIENT_ROLE'],
+          ['bidder on concurrently issued RFQ', 403, 'FORBIDDEN'],
+        ] as const)
+      : []),
+  ] as const)('audits %s once for every key state', async (scenario, http, code) => {
+    const {
+      app,
+      repository,
+      execute,
+      tokenOrganizations,
+      buyerRoles,
+      memberships,
+      enqueue,
+      tx,
+      findAggregation,
+    } = await start(profile('procurement', 'rfq'));
+    try {
+      const { fresh, conflict, inFlight, retained, idempotencyKey, transaction, store } = keyStore(
+        app,
+        stored,
+        status,
+        ({ userId }) => hashRequest({ caller: userId, body: { id, ...body } }),
+      );
+      execute.mockImplementation((...args) => store.execute(...args));
+      if (scenario === 'token bidder') tokenOrganizations.push(supplier);
+      else if (scenario.startsWith('revoked issuer')) memberships.mockResolvedValue([]);
+      else if (scenario === 'identity outage')
+        memberships.mockRejectedValue(new Error('private upstream details'));
+      else
+        memberships.mockResolvedValue([
+          { organizationId: buyer, roles: buyerRoles },
+          { organizationId: supplier, roles: [] },
+        ]);
 
-        for (const key of [conflict, fresh, inFlight, retained]) {
-          if (scenario === 'bidder arriving during identity lookup')
-            repository.bidderIds.mockResolvedValueOnce(new Set());
-          const denied = await api(app, buyer)
-            .post(path)
-            .set('Idempotency-Key', key)
-            .send(body)
-            .expect(http);
-          expect(denied.body.code).toBe(code);
-          if (scenario.includes('bidder'))
-            expect(denied.body.details).toMatchObject([{ code: 'CONFLICT_OF_INTEREST' }]);
-          expect(denied.headers['retry-after']).toBeUndefined();
-          expect(denied.text).not.toContain(supplier);
-          expect(denied.text).not.toContain('private');
-          expect(enqueue).toHaveBeenCalledTimes(1);
-          const cancel = path.endsWith('/cancel');
-          expect(enqueue).toHaveBeenCalledWith(
-            tx,
-            expect.objectContaining({
-              eventName: cancel ? 'RFQ_CANCELLATION_DENIED' : 'RFQ_BUYER_ACCESS_DENIED',
-              aggregateId: id,
+      for (const key of [conflict, fresh, inFlight, retained]) {
+        if (
+          scenario === 'revoked issuer before issue' ||
+          scenario === 'bidder on concurrently issued RFQ'
+        )
+          findAggregation.mockResolvedValueOnce(readyAggregation);
+        if (scenario === 'bidder arriving during identity lookup')
+          repository.bidderIds.mockResolvedValueOnce(new Set());
+        const denied = await api(app, buyer)
+          .post(path)
+          .set('Idempotency-Key', key)
+          .send(body)
+          .expect(http);
+        expect(denied.body.code).toBe(code);
+        if (scenario.includes('bidder'))
+          expect(denied.body.details).toMatchObject([{ code: 'CONFLICT_OF_INTEREST' }]);
+        expect(denied.headers['retry-after']).toBeUndefined();
+        expect(denied.text).not.toContain(supplier);
+        expect(denied.text).not.toContain('private');
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        const cancel = path.endsWith('/cancel');
+        const target =
+          path === issue
+            ? { eventName: 'RFQ_ISSUE_DENIED', fields: { aggregationId } }
+            : {
+                eventName: cancel ? 'RFQ_CANCELLATION_DENIED' : 'RFQ_BUYER_ACCESS_DENIED',
+                fields: {
+                  rfqId: id,
+                  rfqVersion: cancelled.version,
+                  ...(cancel ? {} : { action: 'close' }),
+                },
+              };
+        expect(enqueue).toHaveBeenCalledWith(
+          tx,
+          expect.objectContaining({
+            eventName: target.eventName,
+            aggregateId: id,
+            organizationId: buyer,
+            payload: {
+              ...target.fields,
               organizationId: buyer,
-              payload: {
-                rfqId: id,
-                rfqVersion: cancelled.version,
-                organizationId: buyer,
-                actorId: 'USR_TEST',
-                refusalCode: code,
-                ...(cancel ? {} : { action: 'close' }),
-              },
-            }),
-          );
-          enqueue.mockClear();
-        }
-        expect(execute).not.toHaveBeenCalled();
-        expect(transaction).not.toHaveBeenCalled();
-        expect(repository.lockRfq).not.toHaveBeenCalled();
-        expect(repository.moveRfq).not.toHaveBeenCalled();
-        expect(repository.buyerRecord).not.toHaveBeenCalled();
-      } finally {
-        await app.close();
+              actorId: 'USR_TEST',
+              refusalCode: code,
+            },
+          }),
+        );
+        enqueue.mockClear();
       }
-    });
-  },
-);
+      expect(memberships).toHaveBeenCalledTimes(scenario === 'token bidder' ? 0 : 4);
+      expect(execute).not.toHaveBeenCalled();
+      expect(transaction).not.toHaveBeenCalled();
+      for (const operation of Object.values(idempotencyKey))
+        expect(operation).not.toHaveBeenCalled();
+      expect(repository.lockRfq).not.toHaveBeenCalled();
+      expect(repository.moveRfq).not.toHaveBeenCalled();
+      expect(repository.buyerRecord).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+});
 
 it('checks one live reader membership per buyer page and only the RFQs shown', async () => {
   const { app, repository, buyerRoles, memberships } = await start(profile('procurement', 'rfq'));
@@ -898,16 +940,11 @@ it.each([
   ['revoked membership', 403, 'INSUFFICIENT_ROLE'],
   ['identity outage', 503, 'UPSTREAM_UNAVAILABLE'],
 ] as const)('checks %s on fresh issue after claiming the key', async (scenario, status, code) => {
-  const { app, findAggregation, execute, memberships, enqueue, tx, repository } = await start(
-    profile('procurement', 'rfq'),
-  );
+  const { app, findAggregation, execute, memberships, enqueue, tx, repository, buyerRoles } =
+    await start(profile('procurement', 'rfq'));
   try {
-    findAggregation.mockResolvedValue({
-      id: aggregationId,
-      organizationId: buyer,
-      status: 'READY',
-      version: issueBody.expectedVersion,
-    });
+    findAggregation.mockResolvedValue(readyAggregation);
+    memberships.mockResolvedValueOnce([{ organizationId: buyer, roles: buyerRoles }]);
     const hold = jest.fn();
     const complete = jest.fn();
     execute.mockImplementationOnce(async (_endpoint, _key, _body, _status, work) => ({
@@ -923,6 +960,8 @@ it.each([
           : [],
       );
     const response = await api(app, buyer).post(issue).send(issueBody).expect(status);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(memberships).toHaveBeenCalledTimes(2);
     expect(response.body.code).toBe(code);
     expect(response.text).not.toContain('private');
     expect(response.text).not.toContain(supplier);
@@ -986,6 +1025,14 @@ describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list
         repository.findRfq.mockResolvedValue(current);
         repository.lockRfq.mockResolvedValue(current);
         const complete = jest.fn();
+        if (replayIssue) {
+          // Access changes while waiting for the receipt, after a valid issue preflight.
+          jest.spyOn(app.get(OpeningMemberships), 'read').mockResolvedValueOnce({
+            asOf: rfq.issuedAt.toISOString(),
+            memberships: [{ organizationId: buyer, roles: buyerRoles }],
+          });
+          repository.bidderIds.mockResolvedValueOnce(new Set()).mockResolvedValueOnce(new Set());
+        }
         if (mode === 'cancel' || mode === 'close') {
           execute.mockImplementation(async (_endpoint, _key, _body, _status, work) => ({
             result: await work({ hold: jest.fn(), complete }),
@@ -1078,6 +1125,7 @@ describe.each(['cancel', 'cancel replay', 'close', 'close replay', 'read', 'list
         expect(complete).not.toHaveBeenCalled();
         expect(repository.invitationsOf).toHaveBeenCalledTimes(disclosing && list ? 1 : 0);
         if (scenario.endsWith('dual role')) expect(execute).not.toHaveBeenCalled();
+        else if (replayIssue) expect(execute).toHaveBeenCalledTimes(1);
         if (locked && scenario === 'revoked issuer') {
           expect(execute).toHaveBeenCalledTimes(1);
           expect(memberships).toHaveBeenCalledTimes(2);
