@@ -122,9 +122,11 @@ function SortControl({
 
 function OfferRows({
   offers,
+  productKind,
   suppliers,
 }: {
   offers: OffersPage;
+  productKind: Product['kind'];
   suppliers: ReadonlyMap<string, SupplierSummary>;
 }) {
   if (offers.items.length === 0) {
@@ -168,6 +170,9 @@ function OfferRows({
               offer.supplierOrganizationId,
               suppliers.get(offer.supplierOrganizationId),
             );
+            // Suspension is supplier-wide. GOODS_SUPPLY says nothing about service eligibility.
+            const state =
+              productKind === 'GOOD' || standing.state === 'SUSPENDED' ? standing.state : 'UNKNOWN';
             return (
               <tr key={offer.id} className="border-b border-border">
                 <td className="p-3">
@@ -190,8 +195,8 @@ function OfferRows({
                 </td>
                 <td className="p-3">
                   <StatusBadge
-                    status={STANDING_BADGE[standing.state]}
-                    label={offerSupplierStateLabel(standing.state)}
+                    status={STANDING_BADGE[state]}
+                    label={offerSupplierStateLabel(state)}
                   />
                 </td>
               </tr>
@@ -237,6 +242,11 @@ function OrderSection({
         />
       ) : demoMode !== 'SIMULATED' ? (
         <MoneyActionWithheld title="ثبت سفارش اکنون در دسترس نیست" />
+      ) : product.kind !== 'GOOD' ? (
+        <EmptyState
+          title="سفارش قطعات فقط برای کالاهاست"
+          description="می‌توانید این پیشنهادها را مقایسه کنید. برای ثبت سفارش، یک کالا انتخاب کنید."
+        />
       ) : (
         <PlaceOrderForm
           offers={orderable}
@@ -346,7 +356,9 @@ export function OffersScreen({
           {offers.kind === 'NOT_FOUND' ? (
             <EmptyState title="پیشنهادی یافت نشد" description="این مسیر در بازار پاسخی نداشت." />
           ) : null}
-          {offers.kind === 'OK' ? <OfferRows offers={offers.data} suppliers={suppliers} /> : null}
+          {offers.kind === 'OK' ? (
+            <OfferRows offers={offers.data} productKind={product.data.kind} suppliers={suppliers} />
+          ) : null}
         </Section>
       ) : null}
 

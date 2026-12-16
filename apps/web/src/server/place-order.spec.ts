@@ -273,6 +273,21 @@ describe('what the service can answer', () => {
     expect(JSON.stringify(result)).not.toContain('English');
   });
 
+  it('explains a refused service line without exposing upstream details', async () => {
+    const result = await send(
+      jest.fn(async () =>
+        problem(422, 'BUSINESS_RULE_VIOLATION', 'private', [
+          { path: 'lines', code: 'ORDER_REQUIRES_GOODS', message: 'private' },
+        ]),
+      ),
+    );
+    expect(result).toMatchObject({
+      kind: 'INVALID',
+      message: 'سفارش قطعات فقط برای کالاهاست. برای ثبت سفارش، یک کالا انتخاب کنید.',
+    });
+    expect(JSON.stringify(result)).not.toContain('private');
+  });
+
   it('explains changed eligibility without disclosing a supplier decision', async () => {
     const result = await send(
       jest.fn(async () =>

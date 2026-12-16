@@ -91,6 +91,39 @@ function screen(
 const page = (...items: Offer[]): ReadResult<OffersPage> => ({ kind: 'OK', data: { items } });
 
 describe('pilot order placement (Q-14)', () => {
+  it.each(['SERVICE', 'UNKNOWN'])('keeps %s readable without applying goods approval', (kind) => {
+    const ordering = {
+      ...ORDERING,
+      mintSubmissionId: jest.fn(ORDERING.mintSubmissionId),
+      stampOffer: jest.fn(ORDERING.stampOffer),
+    };
+    const { getByText, getByRole, queryByRole, queryByText } = screen(
+      page(OFFER('OFR_1', 'ORG-DEH-0002')),
+      ordering,
+      { kind: 'OK', data: { ...PRODUCT, kind, name: 'تعمیر پمپ' } },
+    );
+    expect(getByRole('table')).toBeInTheDocument();
+    expect(getByText('بازرگانی البرز')).toBeInTheDocument();
+    expect(queryByText('واجد صلاحیت')).toBeNull();
+    expect(getByText('وضعیت نامشخص')).toBeInTheDocument();
+    expect(getByText('سفارش قطعات فقط برای کالاهاست')).toBeInTheDocument();
+    expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(ordering.mintSubmissionId).not.toHaveBeenCalled();
+    expect(ordering.stampOffer).not.toHaveBeenCalled();
+  });
+
+  it('still shows a suspended supplier on a service offer', () => {
+    const supplier = { ...qualified('ORG-DEH-0002'), status: 'SUSPENDED' as const };
+    const { getByText } = screen(
+      page(OFFER('OFR_1', supplier.organizationId)),
+      ORDERING,
+      { kind: 'OK', data: { ...PRODUCT, kind: 'SERVICE' } },
+      'SIMULATED',
+      new Map([[supplier.organizationId, supplier]]),
+    );
+    expect(getByText('معلق')).toBeInTheDocument();
+  });
+
   it.each(['REAL', 'UNKNOWN'] as const)(
     'keeps offers readable without minting order credentials for %s',
     (mode) => {
