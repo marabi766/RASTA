@@ -110,6 +110,7 @@ describe('the served return-request routes', () => {
 
   it('describes the decision body, requires its key, and answers 200 only', () => {
     const decide = operation('/v1/returns/{id}/decisions', 'post');
+    expect(decide.responses['403']?.description).toContain('Parts must be enabled');
 
     const schema = decide.requestBody?.content['application/json'].schema;
     expect(schema?.properties).toHaveProperty('decision');
@@ -122,6 +123,7 @@ describe('the served return-request routes', () => {
 
   it('describes a cancellation as conditional — the expected status required in its body — requires its key, and answers 200 (Codex r1 on #339)', () => {
     const cancel = operation('/v1/returns/{id}/cancellation', 'post');
+    expect(cancel.responses['403']?.description).toContain('Parts must be enabled');
 
     expect(cancel.requestBody?.required).toBe(true);
     const schema = cancel.requestBody?.content['application/json'].schema as {
@@ -159,6 +161,7 @@ describe('the served return-request routes', () => {
 
   it('publishes the list filters and pagination as query parameters, and no key on a read', () => {
     const list = operation('/v1/returns', 'get');
+    expect(list.responses['403']?.description).toContain('Parts must be enabled');
 
     const query = (list.parameters ?? []).filter((p) => p.in === 'query').map((p) => p.name);
     expect(query.sort()).toEqual(['cursor', 'limit', 'orderId', 'role', 'status']);
@@ -167,6 +170,7 @@ describe('the served return-request routes', () => {
     expect(errorsOf(list)).toEqual(['400', '401', '403', '500']);
 
     const read = operation('/v1/returns/{id}', 'get');
+    expect(read.responses['403']?.description).toContain('Parts must be enabled');
     expect(keyOf(read)).toBeUndefined();
     expect(successOf(read)).toEqual(['200']);
     expect(errorsOf(read)).toEqual(['401', '403', '404', '500']);

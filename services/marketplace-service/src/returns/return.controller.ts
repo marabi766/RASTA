@@ -99,6 +99,7 @@ export class ReturnController {
   constructor(
     private readonly returns: ReturnService,
     private readonly idempotency: IdempotencyStore,
+    @Inject(ENV) private readonly env: Pick<MarketplaceEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   @Get()
@@ -109,7 +110,10 @@ export class ReturnController {
       'Scoped to the caller organization. `role=SUPPLIER` lists requests where the caller is the ' +
       'seller; the default lists requests it made.',
   })
-  async list(@Query(zodPipe(listReturnsQuerySchema)) query: ListReturnsQuery) {
+  async list(
+    @Query(zodPipe(listReturnsQuerySchema)) query: ListReturnsQuery,
+  ): Promise<{ items: ReturnRequestView[]; nextCursor: string | null }> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.returns.list(query);
   }
 
@@ -121,7 +125,8 @@ export class ReturnController {
       'Either party may read it. An organization that is neither gets 404 rather than 403, ' +
       'because refusing by name would confirm the request exists.',
   })
-  async get(@Param('id') id: string) {
+  async get(@Param('id') id: string): Promise<ReturnRequestView> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.returns.get(id);
   }
 
@@ -139,7 +144,8 @@ export class ReturnController {
     @Param('id') id: string,
     @Body(zodPipe(decideReturnSchema)) dto: DecideReturnDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+  ): Promise<ReturnRequestView> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const command = dto.decision === 'AUTHORIZE' ? 'authorize' : 'reject';
     return this.command('POST /v1/returns/:id/decisions', command, id, dto, idempotencyKey);
   }
@@ -159,7 +165,8 @@ export class ReturnController {
       'inventory-service has reserved the dispatch (`dispatchReservedAt` set) the return is no ' +
       'longer cancelled, even while it still reads AUTHORIZED: 422 BUSINESS_RULE_VIOLATION with ' +
       '`details[].code` RETURN_DISPATCH_RESERVED (Q-133 (5)); see `dispatch-reconciliation`. ' +
-      'An AUTHORIZED return is cancelled only after inventory-service confirms it holds no ' +
+      'Cancelling an AUTHORIZED return requires the return-shipments module. ' +
+      'It is cancelled only after inventory-service confirms it holds no ' +
       'shipment for it: one it holds is 422 with `details[].code` RETURN_DISPATCHED, and an ' +
       'inventory that cannot be asked is 503/504 with nothing written (Q-133 (9)).',
   })
@@ -167,7 +174,8 @@ export class ReturnController {
     @Param('id') id: string,
     @Body(zodPipe(cancelReturnSchema)) dto: CancelReturnDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+  ): Promise<ReturnRequestView> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     return this.run('POST /v1/returns/:id/cancellation', 'cancel', id, dto, key, (record) =>
       this.returns.cancel(id, dto, key, record),
@@ -180,6 +188,7 @@ export class ReturnController {
   @ApiOperation({
     summary: 'Reconcile a return’s dispatch reservation with inventory',
     description:
+      'The return-shipments module must be enabled, including on replay. ' +
       'Either party asks inventory-service, the owner of the goods, about a dispatch reservation ' +
       'that stands (`dispatchReservedAt` set) on an AUTHORIZED return — one whose dispatch may ' +
       'have failed after it was reserved (Q-133 (9)(a)). Inventory either names a shipment it ' +

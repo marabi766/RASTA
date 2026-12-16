@@ -95,7 +95,9 @@ describe('return dispatch deployment selection', () => {
         true,
       );
       const execute = jest.fn();
-      const controller = new ReturnController(returns, { execute } as unknown as IdempotencyStore);
+      const controller = new ReturnController(returns, { execute } as unknown as IdempotencyStore, {
+        RASTA_PROVINCE_PROFILE: profile,
+      });
       await as(inventory, async () => {
         await expect(source.read(id)).rejects.toMatchObject({ code: 'FORBIDDEN' });
         await expect(source.reserve(id)).rejects.toMatchObject({ code: 'FORBIDDEN' });
