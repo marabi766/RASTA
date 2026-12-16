@@ -1,6 +1,10 @@
 import { PrismaService } from './prisma/prisma.service';
 import 'reflect-metadata';
-import type { FactoryProvider as NestFactoryProvider } from '@nestjs/common';
+import {
+  VersioningType,
+  type FactoryProvider as NestFactoryProvider,
+  type INestApplication,
+} from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import {
   OutboxPurgeScheduler,
@@ -9,6 +13,8 @@ import {
   EventConsumer,
   type OutboxStopOptions,
 } from '@rasta/nest-common';
+import { mintTestInternalToken } from '@rasta/testing';
+import request from 'supertest';
 import {
   ECONOMIC_TEST_SOURCE,
   provinceJson,
@@ -90,7 +96,58 @@ type ConsumerStop = (options?: OutboxStopOptions) => Promise<void>;
 const buildOf = (stop: ConsumerStop) => () =>
   ({ start: async () => undefined, stop }) as unknown as EventConsumer;
 
-describe('province worker lifecycle', () => {
+async function checkOrderAccess(
+  app: INestApplication,
+  env: EconomicEnv,
+  findMany: jest.Mock,
+  parts: boolean,
+): Promise<void> {
+  const payer = 'org-payer';
+  const token = await mintTestInternalToken(
+    {
+      secret: env.INTERNAL_TOKEN_SECRET,
+      issuer: env.INTERNAL_TOKEN_ISSUER,
+      ttlSeconds: env.INTERNAL_TOKEN_TTL_SECONDS,
+    },
+    'marketplace-service',
+    env.SERVICE_NAME,
+    'SERVICE',
+    payer,
+  );
+  const api = request(app.getHttpServer());
+  const path = '/v1/transactions';
+  const lookup = {
+    transactionType: 'MARKETPLACE_ORDER',
+    sourceType: 'ORDER',
+    sourceReference: 'test-order',
+  };
+  // Only an enabled deployment should reach validation of this incomplete command.
+  await api
+    .post(path)
+    .set('X-Internal-Token', token)
+    .send(lookup)
+    .expect(parts ? 400 : 403);
+  await api
+    .get(path)
+    .set('X-Internal-Token', token)
+    .set('X-Organization-Id', 'org-other')
+    .query(lookup)
+    .expect(403);
+  expect(findMany).not.toHaveBeenCalled();
+
+  // Reconciliation must still find a payer's existing hold after parts is disabled.
+  await api
+    .get(path)
+    .set('X-Internal-Token', token)
+    .query({ ...lookup, limit: 1 })
+    .expect(200, { items: [], nextCursor: null, hasMore: false });
+  expect(findMany).toHaveBeenCalledTimes(1);
+  expect(findMany).toHaveBeenCalledWith(
+    expect.objectContaining({ where: { AND: [{ organizationId: payer }, lookup] }, take: 2 }),
+  );
+}
+
+describe('province order access and worker lifecycle', () => {
   afterEach(() => jest.restoreAllMocks());
 
   // No current provincial profile selects these producers. Inject synthetic
@@ -129,7 +186,7 @@ describe('province worker lifecycle', () => {
       groups: [approval, statement, { ...reward, topics: [...reward.topics, ...approval.topics] }],
     },
   ])(
-    'starts and drains only selected groups for $profile with $owners',
+    'checks order access and drains selected groups for $profile with $owners',
     async ({ profile, owners, groups }) => {
       const env = {
         ...loadEconomicEnv({
@@ -150,6 +207,7 @@ describe('province worker lifecycle', () => {
       ]);
       const factories = providers.filter((p) => tokens.has(p.provide));
       expect(factories).toHaveLength(tokens.size);
+      const findMany = jest.fn().mockResolvedValue([]);
       const peers = [
         OutboxRelay,
         OutboxPurgeScheduler,
@@ -161,6 +219,7 @@ describe('province worker lifecycle', () => {
       ].map((provide) => ({
         provide,
         useValue: {
+          ...(provide === PrismaService ? { client: { transaction: { findMany } } } : {}),
           stop: jest.fn().mockResolvedValue(undefined),
           start: jest.fn(),
           assertRuntimeRole: jest.fn().mockResolvedValue(undefined),
@@ -174,14 +233,16 @@ describe('province worker lifecycle', () => {
         .mockResolvedValue(undefined);
       const builder = Test.createTestingModule({ imports: [AppModule.forRoot(env)] })
         .overrideProvider(LOGGER)
-        .useValue({});
+        .useValue({ info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() });
       for (const peer of peers) builder.overrideProvider(peer.provide).useValue(peer.useValue);
       const module = await builder.compile();
+      const app = module.createNestApplication();
+      app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
       try {
         expect(module.get<EconomicEnv>(ENV)).toBe(env);
         expect(module.get(TransactionService)).toBeInstanceOf(TransactionService);
         expect(module.get(RewardService)).toBeInstanceOf(RewardService);
-        await module.init();
+        await app.init();
         expect(ensureAccounts).toHaveBeenCalledTimes(1);
         expect(ensureAccounts.mock.contexts[0]).toBe(module.get(LedgerService));
         expect(start).toHaveBeenCalledTimes(groups.length);
@@ -191,8 +252,10 @@ describe('province worker lifecycle', () => {
           );
         }
         if (!groups.length) expect(module.get(SOURCE_FACTS)).toBeNull();
+        const parts = [provinceJson('parts'), PURCHASING_PROVINCE, TEST_PROVINCE].includes(profile);
+        await checkOrderAccess(app, env, findMany, parts);
       } finally {
-        await module.close();
+        await app.close();
       }
       const deadline = peers[0]?.useValue.stop.mock.calls[0]?.[0] as OutboxStopOptions;
       expect(deadline.deadlineAt).toEqual(expect.any(Number));
