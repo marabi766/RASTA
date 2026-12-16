@@ -8,7 +8,6 @@ import {
   type MiddlewareConsumer,
   type NestModule,
 } from '@nestjs/common';
-import { loadProvinceProfile } from '@rasta/config';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
@@ -134,7 +133,11 @@ export class GatewayMetricsController {
     StrictQueryParserInstaller,
 
     { provide: GATEWAY_ENV, useFactory: () => loadGatewayEnv() },
-    { provide: PROVINCE_PROFILE, useFactory: () => loadProvinceProfile() },
+    {
+      provide: PROVINCE_PROFILE,
+      inject: [GATEWAY_ENV],
+      useFactory: (env: GatewayEnv): GatewayEnv['profile'] => env.profile,
+    },
 
     {
       provide: GATEWAY_LOGGER,
@@ -175,7 +178,7 @@ export class GatewayMetricsController {
       provide: ProxyService,
       inject: [GATEWAY_ENV, InternalTokenService],
       useFactory: (env: GatewayEnv, tokens: InternalTokenService) =>
-        new ProxyService(env, tokens, proxyOptionsOf(env)),
+        new ProxyService(env.upstreams, tokens, proxyOptionsOf(env)),
     },
 
     {

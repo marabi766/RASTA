@@ -9,7 +9,7 @@ import {
   runWithContext,
   type RequestContext,
 } from '@rasta/nest-common';
-import { testProfile } from '../../test/province';
+import { testGatewaySource, testProfile } from '../../test/province';
 import { GatewayController } from '../proxy/gateway.controller';
 import { ProxyService, READINESS_PATH, type ProxyOptions } from '../proxy/proxy.service';
 import type { RateLimiter, RateLimitRule } from '../proxy/rate-limiter';
@@ -348,34 +348,7 @@ describe('L1-03: anonymous rate limits key on the client, not the ingress', () =
 });
 
 describe('GATEWAY_TRUSTED_PROXIES', () => {
-  const base: NodeJS.ProcessEnv = {
-    ...Object.fromEntries(
-      [
-        'IDENTITY',
-        'ORGANIZATION',
-        'ASSET',
-        'FLEET',
-        'MAINTENANCE',
-        'MARKETPLACE',
-        'PROCUREMENT',
-        'SUPPLIER',
-        'INVENTORY',
-        'CONSTRUCTION',
-        'CONTRACT',
-        'ECONOMIC',
-        'NOTIFICATION',
-        'DOCUMENT',
-        'AUDIT',
-        'ANALYTICS',
-      ].map((name) => [`${name}_SERVICE_URL`, `http://${name.toLowerCase()}:3000`]),
-    ),
-    REDIS_URL: 'redis://localhost:6379',
-    OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
-    OIDC_JWKS_URI: 'http://localhost:8080/realms/rasta/protocol/openid-connect/certs',
-    OIDC_AUDIENCE: 'rasta-api',
-    INTERNAL_TOKEN_SECRET: 'not-a-secret-placeholder-for-env-parsing-only',
-    NODE_ENV: 'test',
-  };
+  const base = testGatewaySource();
   const load = (value?: string) =>
     loadGatewayEnv({ ...base, ...(value === undefined ? {} : { GATEWAY_TRUSTED_PROXIES: value }) })
       .GATEWAY_TRUSTED_PROXIES;

@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { serviceUrlSchema } from '@rasta/config';
+import {
+  loadEnv,
+  serviceUrlSchema,
+  type ProvinceModule,
+  type ProvinceProfile,
+} from '@rasta/config';
 
 /**
  * The routing table.
@@ -299,28 +304,47 @@ export function resolveRoute(path: string): RouteRule | undefined {
   return ROUTES.find((route) => route.prefix === segment);
 }
 
-export const serviceUrlEnvSchema = z.object({
-  IDENTITY_SERVICE_URL: serviceUrlSchema,
-  ORGANIZATION_SERVICE_URL: serviceUrlSchema,
-  ASSET_SERVICE_URL: serviceUrlSchema,
-  FLEET_SERVICE_URL: serviceUrlSchema,
-  MAINTENANCE_SERVICE_URL: serviceUrlSchema,
-  MARKETPLACE_SERVICE_URL: serviceUrlSchema,
-  PROCUREMENT_SERVICE_URL: serviceUrlSchema,
-  SUPPLIER_SERVICE_URL: serviceUrlSchema,
-  INVENTORY_SERVICE_URL: serviceUrlSchema,
-  CONSTRUCTION_SERVICE_URL: serviceUrlSchema,
-  CONTRACT_SERVICE_URL: serviceUrlSchema,
-  ECONOMIC_SERVICE_URL: serviceUrlSchema,
-  NOTIFICATION_SERVICE_URL: serviceUrlSchema,
-  DOCUMENT_SERVICE_URL: serviceUrlSchema,
-  AUDIT_SERVICE_URL: serviceUrlSchema,
-  ANALYTICS_SERVICE_URL: serviceUrlSchema,
-});
+// The provincial distribution only exposes shared services and the dependencies
+// of explicitly selected modules. A URL in the host environment grants no access.
+const SHARED_SERVICES: readonly ServiceName[] = [
+  'identity',
+  'organization',
+  'asset',
+  'notification',
+  'document',
+  'audit',
+];
 
-export type ServiceUrls = z.infer<typeof serviceUrlEnvSchema>;
+const MODULE_SERVICES: Record<ProvinceModule, readonly ServiceName[]> = {
+  parts: ['marketplace', 'supplier', 'economic'],
+  procurement: ['procurement', 'supplier'],
+  rfq: ['procurement', 'economic'],
+  inventory: ['inventory'],
+  'return-shipments': ['inventory'],
+  rewards: ['economic'],
+  insurance: ['asset'],
+};
 
-export function serviceUrl(urls: ServiceUrls, service: ServiceName): string {
-  const key = `${service.toUpperCase()}_SERVICE_URL` as keyof ServiceUrls;
-  return urls[key];
+type ServiceUrlKey = `${Uppercase<ServiceName>}_SERVICE_URL`;
+export type ServiceUrls = Readonly<Partial<Record<ServiceUrlKey, string>>>;
+
+function serviceUrlKey(service: ServiceName): ServiceUrlKey {
+  return `${service.toUpperCase()}_SERVICE_URL` as ServiceUrlKey;
+}
+
+export function loadServiceUrls(profile: ProvinceProfile, source: NodeJS.ProcessEnv): ServiceUrls {
+  // Profile validation already requires the parent modules (e.g. procurement
+  // for RFQ). Only these keys enter the parsed object, even on a shared host.
+  const shape: Record<string, typeof serviceUrlSchema> = {};
+  for (const service of [
+    ...SHARED_SERVICES,
+    ...profile.modules.flatMap((m) => MODULE_SERVICES[m]),
+  ]) {
+    shape[serviceUrlKey(service)] = serviceUrlSchema;
+  }
+  return Object.freeze(loadEnv(z.object(shape), source));
+}
+
+export function serviceUrl(urls: ServiceUrls, service: ServiceName): string | undefined {
+  return urls[serviceUrlKey(service)];
 }

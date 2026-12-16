@@ -1,3 +1,4 @@
+import { testGatewaySource } from '../../test/province';
 import { inspect } from 'node:util';
 import { loadGatewayEnv } from '../config/env';
 import { Logger } from '@nestjs/common';
@@ -42,36 +43,7 @@ jest.mock('ioredis', () => ({
   },
 }));
 
-const SERVICE_URLS: NodeJS.ProcessEnv = Object.fromEntries(
-  [
-    'IDENTITY',
-    'ORGANIZATION',
-    'ASSET',
-    'FLEET',
-    'MAINTENANCE',
-    'MARKETPLACE',
-    'PROCUREMENT',
-    'SUPPLIER',
-    'INVENTORY',
-    'CONSTRUCTION',
-    'CONTRACT',
-    'ECONOMIC',
-    'NOTIFICATION',
-    'DOCUMENT',
-    'AUDIT',
-    'ANALYTICS',
-  ].map((name) => [`${name}_SERVICE_URL`, `http://${name.toLowerCase()}:3000`]),
-);
-
-const BASE: NodeJS.ProcessEnv = {
-  ...SERVICE_URLS,
-  REDIS_URL: 'redis://localhost:6379',
-  OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
-  OIDC_JWKS_URI: 'http://localhost:8080/realms/rasta/protocol/openid-connect/certs',
-  OIDC_AUDIENCE: 'rasta-api',
-  INTERNAL_TOKEN_SECRET: 'a_secret_that_is_at_least_thirty_two_chars',
-  NODE_ENV: 'test',
-};
+const BASE = testGatewaySource();
 
 const RULE = { limit: 100, windowSeconds: 60 };
 

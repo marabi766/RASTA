@@ -17,7 +17,7 @@ import {
 } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD, NestFactory, Reflector } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
-import { loadProvinceProfile } from '@rasta/config';
+import { loadGatewayEnv } from '../config/env';
 import {
   AllExceptionsFilter,
   AuthGuard,
@@ -30,17 +30,11 @@ import {
   type TokenVerifier,
   type UserClaims,
 } from '@rasta/nest-common';
-import { SERVICE_NAMES, type ServiceUrls } from '../config/routes';
 import { GATEWAY_ENV, PROVINCE_PROFILE } from '../tokens';
 import { RevocationGate } from '../revocation/revocation-gate';
-import { testProfile } from '../../test/province';
+import { testGatewaySource, testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
-import {
-  FORWARDABLE_METHODS,
-  MAX_FORWARDED_BODY_NESTING,
-  ProxyService,
-  type ProxyOptions,
-} from './proxy.service';
+import { FORWARDABLE_METHODS, MAX_FORWARDED_BODY_NESTING, ProxyService } from './proxy.service';
 import { RateLimiter } from './rate-limiter';
 
 /**
@@ -265,30 +259,23 @@ const internalTokens = new InternalTokenService(
   300,
 );
 
-function proxyFor(servicePort: number, options: Partial<ProxyOptions> = {}): ProxyService {
-  const urls = Object.fromEntries(
-    SERVICE_NAMES.map((name) => [
-      `${name.toUpperCase()}_SERVICE_URL`,
-      `http://127.0.0.1:${servicePort}`,
-    ]),
-  ) as unknown as ServiceUrls;
-  return new ProxyService(urls, internalTokens, {
+async function startGateway(
+  servicePort = service.port,
+  modules = testProfile.modules,
+  claims?: UserClaims,
+): Promise<number> {
+  const env = loadGatewayEnv({
+    ...testGatewaySource(`http://127.0.0.1:${servicePort}`),
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ ...testProfile, modules }),
+  });
+  proxy = new ProxyService(env.upstreams, internalTokens, {
     timeoutMs: 2000,
     failureThreshold: THRESHOLD,
     // What counts at all, not who may open: circuit-organizations.spec.ts.
     organizationsToOpen: 1,
     resetAfterMs: COOLDOWN_MS,
     now: () => clock,
-    ...options,
   });
-}
-
-async function startGateway(
-  servicePort = service.port,
-  modules = testProfile.modules,
-  claims?: UserClaims,
-): Promise<number> {
-  proxy = proxyFor(servicePort);
   gatewayApp = await listening({
     module: GatewayModule,
     providers: [
@@ -303,13 +290,7 @@ async function startGateway(
             },
           ]
         : []),
-      {
-        provide: PROVINCE_PROFILE,
-        useFactory: () =>
-          loadProvinceProfile({
-            RASTA_PROVINCE_PROFILE: JSON.stringify({ ...testProfile, modules }),
-          }),
-      },
+      { provide: PROVINCE_PROFILE, useValue: env.profile },
     ],
   });
   return gatewayApp.port;
@@ -378,6 +359,32 @@ describe('audit route with the user authentication guard', () => {
 });
 
 describe('provincial module selection over HTTP', () => {
+  it('refuses excluded services before transport or circuit admission even with all URLs set', async () => {
+    const port = await startGateway(service.port, ['parts']);
+    const blocked = [
+      '/v1/drivers',
+      '/v1/maintenance-requests',
+      '/v1/tenders',
+      '/v1/contracts',
+      '/v1/kpis',
+      '/v1/aggregations',
+      '/v1/rfqs',
+      '/v1/warehouses',
+    ];
+    for (const caller of ['A', 'B']) {
+      for (const path of blocked) {
+        expect(await send(port, { caller, path })).toMatchObject({
+          status: 403,
+          code: 'FORBIDDEN',
+        });
+      }
+    }
+    expect(received).toHaveLength(0);
+    expect(proxy.circuitStates()).toEqual({});
+    expect(await send(port, { caller: 'B', path: '/v1/orders' })).toMatchObject({ status: 200 });
+    expect(received.map(({ headers }) => headers['x-organization-id'])).toEqual(['ORG_B']);
+  });
+
   it('sends no optional traffic for either tenant with all three purchase journeys enabled', async () => {
     const port = await startGateway(service.port, ['parts', 'procurement', 'rfq']);
     const blocked = [
