@@ -537,6 +537,10 @@ export class IdempotencyStore {
         }
         if (fence && error.refusal === fence.refusal.refusal) {
           await fence.verifyRefusal(this.prisma.client);
+        } else if (binding && claim.receipt === undefined) {
+          // A legacy deadline can be proved independently above. Ownership
+          // alone cannot establish that the provider declined this command.
+          throw RastaError.internal('Missing idempotency refusal receipt');
         }
         throw error;
       }

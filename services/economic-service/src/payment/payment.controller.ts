@@ -96,7 +96,7 @@ export class PaymentController {
       'held; `GET /v1/payment-intents/{id}` shows `REFUNDED_NOT_REVERSED` (docs/06 § 6.8). ' +
       'Every later attempt answers the same until the reversal is recorded; the provider is ' +
       'never asked twice. A replay without a verifiable receipt for the historical balance ' +
-      'returns 500 INTERNAL_ERROR.',
+      'or provider decline returns 500 INTERNAL_ERROR.',
   })
   async refund(
     @Param('id') id: string,

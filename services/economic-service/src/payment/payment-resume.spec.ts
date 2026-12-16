@@ -8,6 +8,7 @@ import { WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
 import type { PaymentReconciliationRepository } from './payment-reconciliation.repository';
 import { topUpRequestHash } from './payment-replay';
+import { PaymentController } from './payment.controller';
 import { CAPTURED_NOT_CREDITED, PaymentService } from './payment.service';
 import type { PaymentProvider } from './provider';
 
@@ -73,8 +74,11 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     idempotencyKey,
     $queryRaw: jest.fn(async () => [{ status: intent.status }]),
     wallet: { findUnique: jest.fn().mockResolvedValue(wallet) },
+    walletHold: { findUnique: jest.fn(), findFirst: jest.fn() },
+    paymentRefundDecline: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
     paymentIntent: {
       findUnique: jest.fn(async () => ({ ...intent })),
+      findUniqueOrThrow: jest.fn(async () => ({ ...intent })),
       update: jest.fn(async ({ data }: { data: Partial<typeof intent> }) =>
         Object.assign(intent, data),
       ),
@@ -95,7 +99,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
   } as unknown as PrismaService;
   const env = { ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24 } as EconomicEnv;
   const repository = new WalletRepository(prisma);
-  const ledger = { enqueue: jest.fn() };
+  const ledger = { enqueue: jest.fn(), reverse: jest.fn() };
   const wallets = new WalletService(repository, ledger as unknown as LedgerService, prisma);
   const credit = jest
     .spyOn(wallets, 'credit')
@@ -114,10 +118,15 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     wallets,
     repository,
     provider as unknown as PaymentProvider,
-    {} as PaymentReconciliationRepository,
+    {
+      open: jest.fn(),
+      recordOutcome: jest.fn(),
+      close: jest.fn(),
+    } as unknown as PaymentReconciliationRepository,
     env,
   );
-  const controller = new WalletController(wallets, payments, new IdempotencyStore(prisma, env));
+  const store = new IdempotencyStore(prisma, env);
+  const controller = new WalletController(wallets, payments, store);
   const request = (actor = creator, amountMinor = '2500') =>
     runWithContext(actor, async () => controller.topUp(walletId, key, { amountMinor }));
   const refused = async (actor = creator, amountMinor = '2500'): Promise<void> => {
@@ -148,7 +157,20 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     expect(provider.capture).not.toHaveBeenCalled();
     expect(provider.refund).not.toHaveBeenCalled();
   };
-  return { request, refused, intent, tx, credit, ledger, provider, wallet };
+  return {
+    request,
+    refused,
+    intent,
+    tx,
+    credit,
+    ledger,
+    provider,
+    wallet,
+    wallets,
+    repository,
+    payments,
+    store,
+  };
 }
 
 describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
@@ -213,20 +235,28 @@ it.each([{ issuer: '' }, { subject: '' }, { userId: '' }, { authType: 'SERVICE' 
   },
 );
 
-it('binds a captured top-up to its original balances across later wallet activity', async () => {
-  const f = retry('purged', 'AUTHORIZED');
-  const keys = f.tx.idempotencyKey;
-  // Retain exactly what the real store inserts and completes in the credit transaction.
+// Retain the real store's insert and the first completion inside the effect transaction.
+function retainClaim(
+  keys: ReturnType<typeof retry>['tx']['idempotencyKey'],
+): Record<string, unknown> {
   const row: Record<string, unknown> = {};
   keys.create.mockImplementationOnce(({ data }: { data: object }) => Object.assign(row, data));
+  keys.create.mockRejectedValue({ code: 'P2002' });
   keys.updateMany.mockImplementationOnce(({ data }: { data: object }) => {
     Object.assign(row, data);
     return { count: 1 };
   });
+  keys.updateMany.mockResolvedValue({ count: 0 });
+  keys.findUnique.mockResolvedValue(row);
+  return row;
+}
+
+it('binds a captured top-up to its original balances across later wallet activity', async () => {
+  const f = retry('purged', 'AUTHORIZED');
+  const keys = f.tx.idempotencyKey;
+  const row = retainClaim(keys);
   const first = await f.request();
   expect(first).toMatchObject({ status: 'CAPTURED', balances: { ledgerBalanceMinor: '2500' } });
-  keys.create.mockRejectedValue({ code: 'P2002' });
-  keys.findUnique.mockResolvedValue(row);
   Object.assign(f.wallet, { ledgerBalanceMinor: 999999n, availableBalanceMinor: 999999n });
   await expect(f.request()).resolves.toStrictEqual(first);
 
@@ -259,4 +289,108 @@ it('binds a captured top-up to its original balances across later wallet activit
   expect(keys.deleteMany).not.toHaveBeenCalled();
   expect(f.provider.authorize).not.toHaveBeenCalled();
   expect(f.provider.capture).not.toHaveBeenCalled();
+});
+
+function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
+  const f = retry('purged', 'CAPTURED');
+  const controller = new PaymentController(f.payments, f.store);
+  const keys = f.tx.idempotencyKey;
+  const row = retainClaim(keys);
+  const before = { ...balances, ledgerBalanceMinor: 2510n, availableBalanceMinor: 2510n };
+  const after = { ...balances, ledgerBalanceMinor: 10n, availableBalanceMinor: 10n };
+  Object.assign(f.wallet, before);
+  const hold = { id: 'sample-hold', currency: f.wallet.currency };
+  f.tx.walletHold.findUnique.mockResolvedValue(hold);
+  f.tx.walletHold.findFirst.mockResolvedValue(hold);
+  jest.spyOn(f.repository, 'isHoldFunded').mockResolvedValue(true);
+  jest.spyOn(f.repository, 'recomputeFromLedger').mockResolvedValue(after);
+  const place = jest.spyOn(f.wallets, 'placeHold').mockResolvedValue({
+    holdId: hold.id,
+    journalId: 'hold-journal',
+    balances: after,
+    replayed: false,
+  });
+  const release = jest.spyOn(f.wallets, 'refundHold').mockResolvedValue({
+    journalId: 'release-journal',
+    amountMinor: f.intent.amountMinor,
+    balances: before,
+  });
+  f.provider.refund.mockResolvedValue({ outcome, providerReference: 'sample-reference' });
+  const reversal = { id: 'sample-reversal' };
+  f.ledger.reverse.mockResolvedValue(reversal);
+  f.tx.journal.findFirst.mockImplementation(({ where }: { where: { journalType: string } }) =>
+    where.journalType === 'REVERSAL' ? reversal : { id: 'sample-journal' },
+  );
+  const request = (actor = creator, reason = 'sample refund') =>
+    runWithContext({ ...actor, roles: ['SYSTEM_ADMIN'] }, () =>
+      controller.refund(f.intent.id, 'sample-refund-key', { reason }),
+    );
+  const once = (): void => {
+    expect(place).toHaveBeenCalledTimes(1);
+    expect(f.provider.refund).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
+    expect(f.ledger.reverse).toHaveBeenCalledTimes(outcome === 'REFUNDED' ? 1 : 0);
+  };
+  return { request, once, keys, row, wallet: f.wallet };
+}
+
+it('replays only the original refund snapshot after later wallet activity', async () => {
+  const { request, once, keys, row, wallet } = refundRetry('REFUNDED');
+  const first = await request();
+  expect(first.balances).toEqual({
+    ledgerBalanceMinor: '10',
+    availableBalanceMinor: '10',
+    pendingBalanceMinor: '0',
+  });
+  Object.assign(wallet, { ledgerBalanceMinor: 999999n, availableBalanceMinor: 999999n });
+  await expect(request()).resolves.toStrictEqual(first);
+  await expect(request({ ...creator, subject: 'different-subject' })).rejects.toMatchObject({
+    code: 'IDEMPOTENCY_KEY_REUSED',
+  });
+  await expect(request(creator, 'changed reason')).rejects.toMatchObject({
+    code: 'IDEMPOTENCY_KEY_REUSED',
+  });
+
+  const substituted = {
+    ...first,
+    balances: { ...first.balances, ledgerBalanceMinor: '999999', availableBalanceMinor: '999999' },
+  };
+  const decline = { responseStatus: 422, responseBody: { refusal: 'REFUND_DECLINED' } };
+  for (const patch of [
+    { responseBody: substituted },
+    { responseBody: substituted, claimToken: null },
+    decline,
+    { ...decline, claimToken: String(row.claimToken).split(':')[0] },
+  ]) {
+    keys.findUnique.mockResolvedValueOnce({ ...row, ...patch });
+    await expect(request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  }
+  await expect(request()).resolves.toStrictEqual(first);
+  expect(keys.updateMany).toHaveBeenCalledTimes(1);
+  expect(keys.deleteMany).not.toHaveBeenCalled();
+  once();
+});
+
+it('replays only the authenticated decline without placing or releasing a second hold', async () => {
+  const { request, once, keys, row } = refundRetry('FAILED');
+  const decline = { code: 'BUSINESS_RULE_VIOLATION', refusal: 'REFUND_DECLINED' };
+  await expect(request()).rejects.toMatchObject(decline);
+  const writes = keys.updateMany.mock.calls.length;
+  const releases = keys.deleteMany.mock.calls.length;
+  await expect(request()).rejects.toMatchObject(decline);
+  await expect(request({ ...creator, subject: 'different-subject' })).rejects.toMatchObject({
+    code: 'IDEMPOTENCY_KEY_REUSED',
+  });
+  keys.findUnique.mockResolvedValueOnce({
+    ...row,
+    responseBody: { refusal: 'REFUND_DECLINED_EARLIER' },
+  });
+  await expect(request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  keys.findUnique.mockResolvedValueOnce({ ...row, claimToken: null });
+  await expect(request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  await expect(request()).rejects.toMatchObject(decline);
+  expect(keys.updateMany).toHaveBeenCalledTimes(writes);
+  expect(keys.deleteMany).toHaveBeenCalledTimes(releases);
+  once();
 });

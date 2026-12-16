@@ -431,11 +431,24 @@ it('conceals a refund whose wallet is no longer owned', async () => {
   expect(f.transaction.findFirst).not.toHaveBeenCalled();
 });
 
-it('rejects a refund success before reversal but preserves the declared refusal', async () => {
+it('rejects a refund success before reversal', async () => {
   const f = retained('refund');
   f.paymentIntent.findUnique.mockResolvedValue({ ...intent, status: 'CAPTURED', refundedAt: null });
   await f.rejected();
-  f.legacy({ refusal: 'REFUND_DECLINED' }, 422);
-  await f.rejected('BUSINESS_RULE_VIOLATION');
   expect(f.transaction.findFirst).not.toHaveBeenCalled();
 });
+
+it.each(['REFUND_DECLINED', 'REFUND_DECLINED_EARLIER'])(
+  'rejects an unverified %s even when the intent is still captured',
+  async (refusal) => {
+    const f = retained('refund');
+    f.legacy({ refusal }, 422);
+    await f.rejected();
+    f.paymentIntent.findUnique.mockResolvedValue({
+      ...intent,
+      status: 'CAPTURED',
+      refundedAt: null,
+    });
+    await f.rejected();
+  },
+);
