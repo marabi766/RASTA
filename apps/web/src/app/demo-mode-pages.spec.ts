@@ -361,8 +361,29 @@ describe('/marketplace/[productId] pilot order placement', () => {
     const bearer = signedIn('ORG-DEH-0001', ['ORGANIZATION_ADMIN']);
     answers['/v1/products/PRD_1'] = { status: 200, body: PRODUCT };
     answers['/v1/products/PRD_1/offers'] = { status: 200, body: { items: [OFFER] } };
+    answers['/v1/suppliers'] = {
+      status: 200,
+      body: {
+        items: [
+          {
+            id: 'SUP_1',
+            organizationId: OFFER.supplierOrganizationId,
+            displayName: 'تأمین‌کنندهٔ نمونه',
+            status: 'ACTIVE',
+            capabilities: ['GOODS_SUPPLY'],
+            qualifiedFor: ['GOODS_SUPPLY'],
+            registeredAt: '2026-08-01T08:00:00.000Z',
+          },
+        ],
+        nextCursor: null,
+        hasMore: false,
+      },
+    };
     answers[DISCLOSURE] = disclosure;
     const tree = await run('./marketplace/[productId]/page', { productId: 'PRD_1' });
+    expect(asked.filter(({ path }) => path === '/v1/suppliers')).toEqual([
+      { path: '/v1/suppliers', authorization: bearer },
+    ]);
     expect(asked.filter(({ path }) => path === DISCLOSURE)).toEqual([
       { path: DISCLOSURE, authorization: bearer },
     ]);
