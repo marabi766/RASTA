@@ -46,6 +46,7 @@ function fixture(command: Command, offset: number) {
   };
   const tx = {
     $queryRaw: jest.fn().mockResolvedValue([{ id: rfq.id }]),
+    idempotencyKey: { create: jest.fn() },
     quotation: { create: jest.fn(), updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
   };
   const prisma = {
@@ -86,7 +87,7 @@ function fixture(command: Command, offset: number) {
       publisher,
       { now: async () => now },
       standing,
-      {},
+      { requestDigest: jest.fn().mockReturnValue('digest') },
       env,
     ] as unknown as ConstructorParameters<typeof QuotationService>),
   );
@@ -130,6 +131,7 @@ function fixture(command: Command, offset: number) {
       tx.quotation.updateMany,
       repository.nextReceiptSlot,
       repository.insertReceipt,
+      tx.idempotencyKey.create,
       publisher.enqueue,
       fence.complete,
     ]) {
@@ -163,6 +165,18 @@ describe.each(['submit', 'revise', 'withdraw'] as const)('quotation %s', (comman
     await f.expectRefusal();
     expect(f.tx.$queryRaw).toHaveBeenCalledTimes(1);
   });
+});
+
+it('aborts withdrawal before completing the client claim when proof insertion fails', async () => {
+  const f = fixture('withdraw', 3);
+  const conflict = new Error('proof already exists');
+  f.tx.idempotencyKey.create.mockRejectedValueOnce(conflict);
+  await expect(f.run()).rejects.toBe(conflict);
+  expect(f.publisher.enqueue).toHaveBeenCalledWith(
+    f.tx,
+    expect.objectContaining({ eventName: 'QUOTATION_WITHDRAWN' }),
+  );
+  expect(f.fence.complete).not.toHaveBeenCalled();
 });
 
 describe.each(['revise', 'withdraw'] as const)('chronology on %s', (command) => {

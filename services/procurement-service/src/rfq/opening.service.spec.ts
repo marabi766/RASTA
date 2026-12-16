@@ -5,6 +5,8 @@ import { generateSealingKeyPair } from '@rasta/sealing';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import { EventPublisher } from '../events/publisher';
+import type { IdempotencyKey } from '../generated/prisma';
+import { recordWithdrawal, withdrawalScope } from '../quotation/withdrawal-evidence';
 import { QUOTATION_SEALING } from '../quotation/sealing';
 import { idempotentRequest, type ClaimFence, type IdempotentRequest } from '../shared/idempotency';
 import { EnvKekProvider } from './key-provider';
@@ -43,6 +45,7 @@ interface Fact {
   organizationId: string;
   aggregateId: string;
   createdAt: Date;
+  publishedAt?: Date;
   eventName: string;
   eventVersion: number;
   payload: {
@@ -133,10 +136,25 @@ function fixture(forge = false) {
   const read = jest.fn().mockResolvedValue(snapshot());
   const now = jest.fn().mockResolvedValue(openingTime);
   const events: Fact[] = [];
+  const proofs: IdempotencyKey[] = [];
+  let sequence = 0;
   const publisher = new EventPublisher(env);
   const enqueue = jest.spyOn(publisher, 'enqueue');
   const tx = {
-    $queryRawUnsafe: jest.fn(async () => [{ allocated: events.length + 1 }]),
+    $queryRawUnsafe: jest.fn(async () => [{ allocated: ++sequence }]),
+    idempotencyKey: {
+      create: jest.fn(async ({ data }: { data: IdempotencyKey }) =>
+        proofs.push({ ...data, expiresAt: new Date(data.expiresAt) }),
+      ),
+      findMany: jest.fn(
+        async ({ where, take }: { where: ReturnType<typeof withdrawalScope>; take: number }) =>
+          proofs
+            .filter(
+              (p) => p.organizationId === where.organizationId && p.endpoint === where.endpoint,
+            )
+            .slice(0, take),
+      ),
+    },
     outboxMessage: {
       create: jest.fn(async ({ data }: { data: Fact }) => events.push(data)),
       findMany: jest.fn(async ({ where, take }: { where: FactFilter; take: number }) =>
@@ -256,22 +274,17 @@ function fixture(forge = false) {
         roles,
       } as RequestContext,
       () =>
-        publisher.enqueue(tx as unknown as Parameters<EventPublisher['enqueue']>[0], {
-          eventName: 'QUOTATION_WITHDRAWN',
-          aggregateId: id,
+        recordWithdrawal(tx as unknown as Parameters<typeof recordWithdrawal>[0], publisher, keys, {
+          rfqId: id,
+          quotationId,
           organizationId,
-          occurredAt: at,
-          payload: {
-            rfqId: id,
-            quotationId,
-            organizationId,
-            supplierOrganizationId: supplier,
-            revision: row.revision,
-            withdrawnBy: withdrawer,
-            withdrawnAt: at.toISOString(),
-          },
+          supplierOrganizationId: supplier,
+          revision: row.revision,
+          withdrawnBy: withdrawer,
+          withdrawnAt: at.toISOString(),
         }),
     );
+    sign.mockClear();
     return events[0]!;
   };
   return {
@@ -294,6 +307,7 @@ function fixture(forge = false) {
     audit,
     saved,
     events,
+    proofs,
     targets,
   };
 }
@@ -813,6 +827,7 @@ describe('RFQ opening', () => {
     const f = fixture();
     await f.withdraw();
     f.events.length = 0;
+    f.proofs.length = 0;
     await expect(f.propose()).rejects.toMatchObject({ status: 422 });
     expect(f.lockRfq).not.toHaveBeenCalled();
     expect(f.sign).not.toHaveBeenCalled();
@@ -849,7 +864,7 @@ describe('RFQ opening', () => {
   ])('refuses a conflicting withdrawal %s', async (conflict) => {
     const f = fixture();
     const fact = await f.withdraw();
-    if (conflict === 'other organization') fact.organizationId = supplier;
+    if (conflict === 'other organization') f.proofs[0]!.organizationId = supplier;
     if (conflict === 'tenant') fact.payload.tenantId = supplier;
     if (conflict === 'actor') fact.payload.actor.id = second;
     if (conflict === 'createdAt') fact.createdAt = receivedAt;
@@ -874,13 +889,72 @@ describe('RFQ opening', () => {
     const proposal = confirm ? await f.propose() : undefined;
     f.sign.mockClear();
     f.lockRfq.mockImplementation(() => {
-      f.events.shift();
+      f.proofs.shift();
       return f.rfq;
     });
     await expect(f.call(confirm ? second : first, proposal)).rejects.toMatchObject({ status: 422 });
     if (!confirm) expect(f.sign).not.toHaveBeenCalled();
     expect(f.unwrap).not.toHaveBeenCalled();
     expect(f.moveRfq).not.toHaveBeenCalled();
+  });
+  it('opens after publication and aged relay cleanup, then checks the proof on both replays', async () => {
+    const f = fixture();
+    const fact = await f.withdraw();
+    fact.publishedAt = new Date(withdrawnAt.getTime() + 1000);
+    const delayed = new Date('2031-02-11T12:00:00.000Z');
+    const retentionMs = 168 * 60 * 60 * 1000;
+    expect(fact.publishedAt.getTime()).toBeLessThan(delayed.getTime() - retentionMs);
+    expect(f.events.shift()).toBe(fact);
+    f.now.mockResolvedValue(delayed);
+    f.read.mockResolvedValue(snapshot(delayed.toISOString()));
+    const [proof] = f.proofs;
+    expect(proof!.expiresAt.getTime()).toBeGreaterThan(delayed.getTime());
+    for (const secret of [price, supplier, withdrawer])
+      expect(JSON.stringify(proof)).not.toContain(JSON.stringify(secret));
+    const proposal = await f.propose();
+    const opened = await f.call(second, proposal);
+    expect(f.events.at(-1)?.payload.payload.quotationCount).toBe(0);
+    expect(await f.propose()).toEqual(proposal);
+    expect(await f.call(second, proposal)).toEqual(opened);
+    expect(f.tx.idempotencyKey.findMany).toHaveBeenCalledWith({
+      where: withdrawalScope(organizationId, id),
+      take: 2,
+    });
+    proof!.requestHash += 'x';
+    await expect(f.propose()).rejects.toMatchObject({ status: 422 });
+    await expect(f.call(second, proposal)).rejects.toMatchObject({ status: 422 });
+    expect(f.moveRfq).toHaveBeenCalledTimes(1);
+    expect(f.unwrap).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    'missing',
+    'duplicate',
+    'other RFQ',
+    'token',
+    'expiry',
+    'actor',
+    'timestamp',
+    'restored',
+  ])('refuses a conflicting permanent withdrawal record (%s)', async (change) => {
+    const f = fixture();
+    await f.withdraw();
+    const proof = f.proofs[0]!;
+    if (change !== 'missing') f.events.shift();
+    if (change === 'missing') f.proofs.shift();
+    if (change === 'duplicate') f.proofs.push(proof);
+    if (change === 'other RFQ') proof.endpoint += '2';
+    if (change === 'token') proof.claimToken += 'x';
+    if (change === 'expiry') proof.expiresAt = later;
+    if (change === 'actor') f.row.updatedBy = first;
+    if (change === 'timestamp') {
+      proof.createdAt = receivedAt;
+      Object.assign(f.row, { withdrawnAt: receivedAt, updatedAt: receivedAt });
+    }
+    if (change === 'restored')
+      Object.assign(f.row, { status: 'SUBMITTED', withdrawnAt: null, updatedAt: receivedAt });
+    await expect(f.propose()).rejects.toMatchObject({ status: 422 });
+    expect(f.sign).not.toHaveBeenCalled();
+    expect(f.unwrap).not.toHaveBeenCalled();
   });
   it('excludes a genuine withdrawal and verifies it again on both replays', async () => {
     const f = fixture();
@@ -903,6 +977,7 @@ describe('RFQ opening', () => {
     fact.payload.actor.id = first;
     await expect(f.propose()).rejects.toMatchObject({ status: 422 });
     f.events.shift();
+    f.proofs.shift();
     await expect(f.call(second, proposal)).rejects.toMatchObject({ status: 422 });
     expect(f.moveRfq).toHaveBeenCalledTimes(1);
     expect(f.unwrap).toHaveBeenCalledTimes(1);

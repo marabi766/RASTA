@@ -35,6 +35,7 @@ import {
   type LockedRfqForQuotation,
   type ReceiptSnapshot,
 } from './quotation.repository';
+import { recordWithdrawal } from './withdrawal-evidence';
 import { QUOTATION_SEALING } from './sealing';
 
 type QuotationRefusal = ReasonOf<'quotation'>;
@@ -311,22 +312,17 @@ export class QuotationService {
       if ((await this.repository.withdraw(tx, current, { actor, at })) !== 1) {
         throw RastaError.optimisticLockFailed('Quotation', current.id);
       }
-      await this.publisher.enqueue(tx, {
-        eventName: 'QUOTATION_WITHDRAWN',
-        aggregateId: rfq.id,
+      const receipt = await this.ownView(tx, rfq, supplier.organizationId);
+      await recordWithdrawal(tx, this.publisher, this.keys, {
+        rfqId: rfq.id,
+        quotationId: current.id,
         organizationId: rfq.organizationId,
-        occurredAt: at,
-        payload: {
-          rfqId: rfq.id,
-          quotationId: current.id,
-          organizationId: rfq.organizationId,
-          supplierOrganizationId: supplier.organizationId,
-          revision: current.revision,
-          withdrawnBy: actor,
-          withdrawnAt: at.toISOString(),
-        },
+        supplierOrganizationId: supplier.organizationId,
+        revision: current.revision,
+        withdrawnBy: actor,
+        withdrawnAt: at.toISOString(),
       });
-      return this.ownView(tx, rfq, supplier.organizationId);
+      return receipt;
     });
     rfqCommandsTotal.inc({ service: SERVICE_NAME, command: 'quotation-withdraw' });
     return view;

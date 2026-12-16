@@ -9,6 +9,7 @@ import type { RfqKeyProvider } from '../rfq/key-provider';
 import { openingFact, openingFactScope, openingFactSelect } from '../rfq/opening-evidence';
 import type { RfqChain } from '../rfq/rfq-evidence.client';
 import { deadlinePassed } from '../rfq/rfq.state-machine';
+import { confirmsWithdrawal, withdrawalScope } from './withdrawal-evidence';
 import { QUOTATION_SEALING } from './sealing';
 
 export function integrityFailure(): never {
@@ -33,6 +34,8 @@ export async function openingRows(tx: ExtendedPrismaClient, rfq: Rfq): Promise<Q
 export async function lockOpeningRows(tx: ExtendedPrismaClient, rfq: Rfq): Promise<void> {
   await tx.$queryRaw`SELECT id FROM quotation WHERE organization_id=${rfq.organizationId} AND rfq_id=${rfq.id} ORDER BY id FOR UPDATE`;
   await tx.$queryRaw`SELECT seq FROM quotation_receipt WHERE organization_id=${rfq.organizationId} AND rfq_id=${rfq.id} ORDER BY seq FOR SHARE`;
+  const { endpoint } = withdrawalScope(rfq.organizationId, rfq.id);
+  await tx.$queryRaw`SELECT key FROM idempotency_key WHERE organization_id=${rfq.organizationId} AND endpoint=${endpoint} ORDER BY key FOR SHARE`;
 }
 
 function envelope(row: Quotation): SealedEnvelope {
@@ -54,17 +57,47 @@ async function assertWithdrawals(
   db: ExtendedPrismaClient,
   rfq: Rfq,
   rows: Quotation[],
+  keys: RfqKeyProvider,
 ): Promise<void> {
   const pending = new Map(
     rows.filter((row) => row.status === 'WITHDRAWN').map((row) => [row.id, row]),
   );
+  const proofs = await db.idempotencyKey.findMany({
+    where: withdrawalScope(rfq.organizationId, rfq.id),
+    take: pending.size + 1,
+  });
+  if (proofs.length !== pending.size) integrityFailure();
+  const verified = new Set<string>();
+  for (const proof of proofs) {
+    const row = pending.get(proof.key);
+    if (
+      !row?.withdrawnAt ||
+      verified.has(row.id) ||
+      row.withdrawnAt.getTime() !== row.updatedAt.getTime() ||
+      row.withdrawnAt < row.receivedAt ||
+      deadlinePassed(rfq.quotationClosingAt, row.withdrawnAt) ||
+      !confirmsWithdrawal(keys, proof, {
+        organizationId: rfq.organizationId,
+        rfqId: rfq.id,
+        quotationId: row.id,
+        supplierOrganizationId: row.supplierOrganizationId,
+        revision: row.revision,
+        withdrawnBy: row.updatedBy,
+        withdrawnAt: row.withdrawnAt.toISOString(),
+      })
+    )
+      integrityFailure();
+    verified.add(row.id);
+  }
+
+  // A published subset may already have been purged. Every retained copy
+  // must still agree, and no second fact may claim the same withdrawal.
   const scope = openingFactScope(rfq.organizationId, rfq.id, 'QUOTATION_WITHDRAWN');
   const facts = await db.outboxMessage.findMany({
     where: scope,
     take: pending.size + 1,
     select: openingFactSelect,
   });
-  if (facts.length !== pending.size) integrityFailure();
   for (const record of facts) {
     const event = openingFact(record, scope);
     if (!event) integrityFailure();
@@ -81,10 +114,7 @@ async function assertWithdrawals(
       withdrawal.supplierOrganizationId !== row.supplierOrganizationId ||
       withdrawal.revision !== row.revision ||
       withdrawal.withdrawnBy !== row.updatedBy ||
-      withdrawal.withdrawnAt !== row.withdrawnAt.toISOString() ||
-      row.withdrawnAt.getTime() !== row.updatedAt.getTime() ||
-      row.withdrawnAt < row.receivedAt ||
-      deadlinePassed(rfq.quotationClosingAt, row.withdrawnAt)
+      withdrawal.withdrawnAt !== row.withdrawnAt.toISOString()
     )
       integrityFailure();
     pending.delete(row.id);
@@ -97,6 +127,7 @@ export async function openingSnapshot(
   rfq: Rfq,
   rows: Quotation[],
   audit: RfqChain,
+  keys: RfqKeyProvider,
 ): Promise<string> {
   if (!rfq.closedAt || !(rfq.quotationClosingAt <= rfq.closedAt)) integrityFailure();
   const first = new Map<string, string>();
@@ -136,7 +167,7 @@ export async function openingSnapshot(
     ];
   });
   if (latest.size) integrityFailure();
-  await assertWithdrawals(db, rfq, rows);
+  await assertWithdrawals(db, rfq, rows, keys);
   return createHash('sha256')
     .update(
       JSON.stringify([

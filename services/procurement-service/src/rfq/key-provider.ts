@@ -202,7 +202,11 @@ export class EnvKekProvider implements RfqKeyProvider {
     if (salt.length !== SALT_BYTES || salt.toString('hex') !== saltHex) return false;
     const expected = requestMac(kek, salt, context, data);
     const actual = Buffer.from(macHex, 'hex');
-    return actual.length === expected.length && timingSafeEqual(actual, expected);
+    return (
+      actual.length === expected.length &&
+      actual.toString('hex') === macHex &&
+      timingSafeEqual(actual, expected)
+    );
   }
 }
 

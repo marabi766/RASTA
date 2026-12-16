@@ -7,7 +7,11 @@ import {
 } from '@rasta/contracts';
 import { expectNotDisclosed } from '@rasta/testing';
 import { EventPublisher } from '../src/events/publisher';
-import { LOGGER } from '../src/tokens';
+import { LOGGER, RFQ_KEY_PROVIDER } from '../src/tokens';
+import { PrismaOutboxStore } from '../src/outbox/outbox.store';
+import type { IdempotencyKey } from '../src/generated/prisma';
+import type { RfqKeyProvider } from '../src/rfq/key-provider';
+import { confirmsWithdrawal, withdrawalScope } from '../src/quotation/withdrawal-evidence';
 import { QUOTATION_SEALING } from '../src/quotation/sealing';
 import { QuotationRepository, QuotationWindowClosed } from '../src/quotation/quotation.repository';
 import { QUOTATION_BODY_MAX_BYTES } from '../src/quotation/dto';
@@ -302,6 +306,59 @@ describe('sealed quotations', () => {
       expect(await links(rfq.id)).toHaveLength(2);
       expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toHaveLength(1);
     });
+  });
+
+  it('retains one authenticated withdrawal through published outbox purge and supplier replay', async () => {
+    const { buyer, rfq, invitees } = await issued();
+    const supplier = supplierAs(invitees[0]!);
+    expect((await supplier.put(rfq.id, { content: content() })).status).toBe(200);
+    const k = key();
+    const withdrawn = await supplier.withdraw(rfq.id, 1, k);
+    expect(withdrawn.status).toBe(200);
+    const [event] = await h.events(buyer, 'QUOTATION_WITHDRAWN');
+    const payload = quotationWithdrawnPayloadSchema.parse(event);
+    const { endpoint } = withdrawalScope(buyer, rfq.id);
+    const db = h.api.prisma.client;
+    const proofs = () => db.$queryRaw<IdempotencyKey[]>`
+      SELECT key, organization_id AS "organizationId", endpoint, request_hash AS "requestHash",
+             claim_token AS "claimToken", state, response_body AS "responseBody",
+             response_status AS "responseStatus", created_at AS "createdAt", expires_at AS "expiresAt"
+        FROM idempotency_key WHERE organization_id = ${buyer} AND endpoint = ${endpoint}`;
+    const before = await proofs();
+    expect(before).toHaveLength(1);
+    // The relay is inert. Lease just this tenant's copy, then exercise the store's
+    // fenced acknowledgement and retention sweep without claiming other tests' rows.
+    const store = new PrismaOutboxStore(h.api.prisma);
+    const token = key();
+    const leased = await db.$queryRaw<{ id: string }[]>`
+      UPDATE outbox_message SET claim_token = ${token}, claim_owner = 'quotation-test',
+             claim_expires_at = now() + interval '1 minute', claim_count = claim_count + 1
+       WHERE organization_id = ${buyer} AND aggregate_id = ${rfq.id}
+         AND event_name = 'QUOTATION_WITHDRAWN' AND published_at IS NULL AND claim_token IS NULL
+       RETURNING id`;
+    expect(leased).toHaveLength(1);
+    expect(await store.markPublished([leased[0]!.id], token)).toBe(1);
+    expect(
+      await db.$executeRaw`
+      UPDATE outbox_message SET created_at = now() - interval '9 days',
+             published_at = published_at - interval '8 days'
+       WHERE organization_id = ${buyer} AND id = ${leased[0]!.id} AND published_at IS NOT NULL`,
+    ).toBe(1);
+    await store.purgePublished({
+      retentionSeconds: 168 * 60 * 60,
+      limit: 10000,
+      statementTimeoutMs: 5000,
+      maxWaitMs: 2000,
+    });
+    expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toEqual([]);
+    const replay = await supplier.withdraw(rfq.id, 1, k);
+    expect(replay.status).toBe(200);
+    expect(replay.body).toEqual(withdrawn.body);
+    expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toEqual([]);
+    const after = await proofs();
+    expect(after).toEqual(before);
+    const keys = h.api.app.get<RfqKeyProvider>(RFQ_KEY_PROVIDER);
+    expect(confirmsWithdrawal(keys, after[0]!, payload)).toBe(true);
   });
 
   describe('the deadline: half-open, on the database clock, after the lock', () => {
