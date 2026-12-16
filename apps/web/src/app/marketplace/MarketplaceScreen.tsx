@@ -14,6 +14,7 @@ import { formatMoney } from '@/lib/format';
 import type { ProductPage, ProductSearchQuery, ReadResult } from '@/server/marketplace';
 import type { InContext } from '@/lib/page-context';
 import { ContextField } from '@/app/ContextField';
+import { validOfferSnapshot } from './offer-snapshot';
 
 /**
  * `/marketplace` — جست‌وجوی کالا و خدمت (docs/16 § ۱۶٫۶, role
@@ -132,7 +133,9 @@ function ProductRows({ page }: { page: ProductPage }) {
               <td className="p-3 text-content-muted">{product.category}</td>
               <td className="p-3 text-content-muted">{productKindLabel(product.kind)}</td>
               <td className="p-3">
-                {product.offers.length > 0 ? formatMoney(product.offers[0]!.unitPriceMinor) : '—'}
+                {product.offers[0] && validOfferSnapshot(product.id, product.offers)
+                  ? formatMoney(product.offers[0].unitPriceMinor)
+                  : '—'}
               </td>
               <td className="p-3 text-content-muted">{product.offers.length}</td>
             </tr>

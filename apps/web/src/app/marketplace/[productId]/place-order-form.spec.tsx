@@ -155,6 +155,18 @@ describe('PlaceOrderForm', () => {
     expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
   });
 
+  it.each([
+    { availableQuantity: 0 },
+    { availableQuantity: 1 },
+    { minimumQuantity: 1_000_001, availableQuantity: 2_000_000 },
+  ])('disables an offer with no permitted quantity %j', (limits) => {
+    const { getAllByRole } = renderForm({ kind: 'IDLE' }, false, { ...OFFER, ...limits });
+    const [, unavailable, other] = getAllByRole('option');
+    expect(unavailable).toBeDisabled();
+    expect(unavailable).toHaveTextContent('تعداد مجاز برای سفارش ندارد');
+    expect(other).toBeEnabled();
+  });
+
   it('does not offer the refused missing offer again but allows another', () => {
     const { getByRole, getByText } = renderForm({
       kind: 'NOT_FOUND',

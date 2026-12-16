@@ -35,6 +35,7 @@ import { setAsideOnOpen } from '@/lib/set-aside-link';
 import { ownText } from '@/lib/own-key';
 
 import { submitPlaceOrder } from './place-order-actions';
+import { validOfferPrice } from '../offer-snapshot';
 import {
   IDLE_PLACE_ORDER_FORM,
   withRetryNote,
@@ -274,6 +275,15 @@ function OrderForm({
   );
 }
 
+function hasPermittedQuantity(offer: Offer): boolean {
+  return (
+    Number.isSafeInteger(offer.minimumQuantity) &&
+    Number.isSafeInteger(offer.availableQuantity) &&
+    offer.minimumQuantity >= 1 &&
+    offer.minimumQuantity <= Math.min(offer.availableQuantity, PLACE_ORDER_LIMITS.quantity.max)
+  );
+}
+
 function OrderEntry({
   action,
   pending,
@@ -308,9 +318,8 @@ function OrderEntry({
   const [mismatched, setMismatched] = useState(false);
   const offer = offers.find((item) => item.id === offerId);
   const count = canonicalQuantity(quantity);
-  const priceValid =
-    offer !== undefined && offer.currency === 'IRR' && /^[0-9]+$/.test(offer.unitPriceMinor);
-  const unavailable = !offer || missing.has(offerId);
+  const priceValid = offer !== undefined && validOfferPrice(offer);
+  const unavailable = !offer || missing.has(offerId) || !hasPermittedQuantity(offer);
   // Stock can change without a new price version. A refusal without a field
   // gives us no verified replacement limits (and can also mean a used key).
   const needsRefresh = mismatched || (state.kind === 'INVALID' && state.message !== null);
@@ -322,8 +331,6 @@ function OrderEntry({
     !!stamp &&
     stamp.length <= PLACE_ORDER_LIMITS.offerStamp.max &&
     count !== null &&
-    Number.isSafeInteger(offer.minimumQuantity) &&
-    Number.isSafeInteger(offer.availableQuantity) &&
     Number(count) >= offer.minimumQuantity &&
     Number(count) <= offer.availableQuantity;
   const total = ready ? BigInt(offer.unitPriceMinor) * BigInt(count) : null;
@@ -408,11 +415,24 @@ function OrderEntry({
             <option value="" disabled>
               انتخاب کنید
             </option>
-            {offers.map((offer) => (
-              <option key={offer.id} value={offer.id} disabled={missing.has(offer.id)}>
-                {`${offer.supplierOrganizationId} — ${offer.currency === 'IRR' && /^[0-9]+$/.test(offer.unitPriceMinor) ? formatMoney(offer.unitPriceMinor) : 'قیمت نامعتبر'} — کمینه ${toPersianDigits(String(offer.minimumQuantity))} — موجودی ${toPersianDigits(String(offer.availableQuantity))}`}
-              </option>
-            ))}
+            {offers.map((item) => {
+              const reason = missing.has(item.id)
+                ? 'دیگر در دسترس نیست'
+                : !hasPermittedQuantity(item)
+                  ? 'تعداد مجاز برای سفارش ندارد'
+                  : null;
+              const price = validOfferPrice(item)
+                ? formatMoney(item.unitPriceMinor)
+                : 'قیمت نامعتبر';
+              const minimum = toPersianDigits(String(item.minimumQuantity));
+              const available = toPersianDigits(String(item.availableQuantity));
+              const details = reason ?? `${price} — کمینه ${minimum} — موجودی ${available}`;
+              return (
+                <option key={item.id} value={item.id} disabled={reason !== null}>
+                  {`${item.supplierOrganizationId} — ${details}`}
+                </option>
+              );
+            })}
           </select>
         )}
       </Field>

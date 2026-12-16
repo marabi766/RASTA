@@ -70,6 +70,18 @@ describe('the marketplace search', () => {
     expect(row).toHaveTextContent('—');
   });
 
+  it('does not display a malformed offer amount as a starting price', () => {
+    const product = { ...PRODUCT, offers: [{ ...OFFER, unitPriceMinor: '12.5' }] };
+    const { getByRole } = render(
+      <MarketplaceScreen
+        demoMode="REAL"
+        result={page({ items: [product] })}
+        query={{ context: TEST_CONTEXT }}
+      />,
+    );
+    expect(getByRole('row', { name: /شیلنگ هیدرولیک صنعتی/ })).toHaveTextContent('—');
+  });
+
   it('translates the kind without translating the data', () => {
     const { getByRole } = render(
       <MarketplaceScreen demoMode="REAL" result={page()} query={{ context: TEST_CONTEXT }} />,

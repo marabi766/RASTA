@@ -1,5 +1,6 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
 import {
+  Alert,
   Button,
   EmptyState,
   ErrorState,
@@ -23,6 +24,7 @@ import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplac
 import type { SupplierSummary } from '@/server/suppliers';
 
 import { PlaceOrderForm } from './PlaceOrderForm';
+import { validOfferSnapshot } from '../offer-snapshot';
 import type { Binding } from '@/lib/unresolved-tenancy';
 import { ContextField } from '@/app/ContextField';
 
@@ -266,6 +268,19 @@ export function OffersScreen({
   ordering,
   demoMode,
 }: OffersScreenProps) {
+  if (
+    product.kind === 'OK' &&
+    (product.data.id !== productId ||
+      (offers.kind === 'OK' && !validOfferSnapshot(productId, offers.data.items)))
+  ) {
+    return (
+      <>
+        <PageHeader title="مقایسهٔ پیشنهادها" />
+        <DemoModeNotice mode={demoMode} />
+        <Alert tone="warning">اطلاعات پیشنهادها معتبر نیست. صفحه را تازه کنید.</Alert>
+      </>
+    );
+  }
   const title =
     product.kind === 'OK'
       ? product.data.name

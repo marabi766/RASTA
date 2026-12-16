@@ -96,6 +96,32 @@ describe('the order section while the provider is unknown (Q-14)', () => {
 });
 
 describe('the order section', () => {
+  const first = OFFER('OFR_1', 'ORG_OTHER');
+  it.each([
+    ['a duplicate with a later price', [first, { ...first, version: 2, unitPriceMinor: '400000' }]],
+    ['another product', [{ ...first, productId: 'PRD_OTHER' }]],
+    ['an ambiguous id', [first, { ...first, id: ` ${first.id}` }]],
+    ['an invalid minimum', [{ ...first, minimumQuantity: 0 }]],
+    ['a version outside the stamp range', [{ ...first, version: 2_147_483_648 }]],
+    ['an unsupported currency', [{ ...first, currency: 'USD' }]],
+    ['a malformed amount', [{ ...first, unitPriceMinor: '12.5' }]],
+  ] as const)('does not stamp or present %s as orderable', (_case, items) => {
+    const stampOffer = jest.fn(ORDERING.stampOffer);
+    const { queryByRole, getByText } = screen(page(...items), { ...ORDERING, stampOffer });
+    expect(stampOffer).not.toHaveBeenCalled();
+    expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(getByText(/اطلاعات پیشنهادها معتبر نیست/)).toBeInTheDocument();
+  });
+
+  it('does not present a different product under the requested product id', () => {
+    const { queryByRole, getByText } = screen(page(first), ORDERING, {
+      kind: 'OK',
+      data: { ...PRODUCT, id: 'PRD_OTHER' },
+    });
+    expect(queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+    expect(getByText(/اطلاعات پیشنهادها معتبر نیست/)).toBeInTheDocument();
+  });
+
   it('keeps recovery available when the last external offer disappears', () => {
     const submissionId = 'sub_PREVIOUS_ORDER';
     const values = { offerId: 'OFR_1', quantity: '3', offerStamp: 'stamp-original' };
