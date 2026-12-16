@@ -16,7 +16,7 @@ import { readOperationalSearchSources } from '@/app/search/records';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
-const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_OWNER');
+const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_OWNER', ['OPERATOR']);
 
 /**
  * Reading warehouses and stock. The cases that would be silent if wrong: a
@@ -341,6 +341,11 @@ const TRACKING = {
 
 describe('inventory response binding', () => {
   const withheld = { kind: 'MALFORMED', correlationId: expect.any(String) };
+  // Q-113: exercise response binding with a reader allowed on both sides by default.
+  const admin: WebSession = {
+    ...SESSION,
+    accessToken: actingAccessToken(SESSION.organizationId, ['ORGANIZATION_ADMIN']),
+  };
 
   it.each([
     { reason: 'foreign tenant', change: { organizationId: OTHER_WAREHOUSE.organizationId } },
@@ -366,29 +371,42 @@ describe('inventory response binding', () => {
 
   it('allows the recipient to read incoming shipments and tracking without extra fields', async () => {
     const { impl } = answering(page([INCOMING]));
+    expect(await withFetch(impl, () => fetchShipments(admin, { side: 'consignee' }))).toMatchObject(
+      {
+        kind: 'OK',
+        data: { items: [INCOMING] },
+      },
+    );
     expect(
-      await withFetch(impl, () => fetchShipments(SESSION, { side: 'consignee' })),
-    ).toMatchObject({
-      kind: 'OK',
-      data: { items: [INCOMING] },
-    });
-    expect(
-      await withFetch(answering(INCOMING).impl, () => fetchShipment(SESSION, INCOMING.id)),
+      await withFetch(answering(INCOMING).impl, () => fetchShipment(admin, INCOMING.id)),
     ).toMatchObject({
       kind: 'OK',
       data: INCOMING,
     });
     expect(
-      await withFetch(answering(TRACKING).impl, () => fetchShipmentTracking(SESSION, INCOMING.id)),
+      await withFetch(answering(TRACKING).impl, () => fetchShipmentTracking(admin, INCOMING.id)),
     ).toStrictEqual({
       kind: 'OK',
       data: { shipmentId: INCOMING.id, status: INCOMING.status, events: [] },
     });
   });
 
+  it('withholds incoming shipments and tracking from an OPERATOR by default', async () => {
+    const { impl } = answering(page([INCOMING], 'CUR_PRIVATE'));
+    expect(
+      await withFetch(impl, () => fetchShipments(SESSION, { side: 'consignee' })),
+    ).toStrictEqual(withheld);
+    expect(
+      await withFetch(answering(INCOMING).impl, () => fetchShipment(SESSION, INCOMING.id)),
+    ).toStrictEqual(withheld);
+    expect(
+      await withFetch(answering(TRACKING).impl, () => fetchShipmentTracking(SESSION, INCOMING.id)),
+    ).toStrictEqual(withheld);
+  });
+
   it('withholds all rows and the cursor when a third party shipment slips in', async () => {
     const { impl } = answering(page([INCOMING, { ...UNRELATED, id: 'SHP_2' }], 'CUR_PRIVATE'));
-    expect(await withFetch(impl, () => fetchShipments(SESSION))).toStrictEqual(withheld);
+    expect(await withFetch(impl, () => fetchShipments(admin))).toStrictEqual(withheld);
   });
 
   it.each(['origin', 'consignee'] as const)(
@@ -403,7 +421,7 @@ describe('inventory response binding', () => {
       const { impl } = answering(page([side === 'origin' ? INCOMING : outgoing]));
       const query = { side };
       const result = await withFetch(impl, () => {
-        const pending = fetchShipments(SESSION, query);
+        const pending = fetchShipments(admin, query);
         query.side = side === 'origin' ? 'consignee' : 'origin';
         return pending;
       });
@@ -415,7 +433,7 @@ describe('inventory response binding', () => {
     'rejects unauthorized or substituted shipment %#',
     async (body) => {
       expect(
-        await withFetch(answering(body).impl, () => fetchShipment(SESSION, INCOMING.id)),
+        await withFetch(answering(body).impl, () => fetchShipment(admin, INCOMING.id)),
       ).toStrictEqual(withheld);
     },
   );
@@ -430,7 +448,7 @@ describe('inventory response binding', () => {
     },
   ])('rejects unbound tracking for %j', async (change) => {
     const { impl } = answering({ ...TRACKING, ...change });
-    expect(await withFetch(impl, () => fetchShipmentTracking(SESSION, INCOMING.id))).toStrictEqual(
+    expect(await withFetch(impl, () => fetchShipmentTracking(admin, INCOMING.id))).toStrictEqual(
       withheld,
     );
   });
@@ -457,11 +475,11 @@ describe('inventory response binding', () => {
       read: (session: WebSession) => fetchShipment(session, INCOMING.id),
     },
   ])('rejects the new tenant’s $name if the session switches in flight', async ({ body, read }) => {
-    const session = { ...SESSION };
+    const session = { ...admin };
     const result = await withFetch<unknown>(answering(body).impl, () => {
       const pending = read(session);
       session.organizationId = OTHER_WAREHOUSE.organizationId;
-      session.accessToken = actingAccessToken(session.organizationId);
+      session.accessToken = actingAccessToken(session.organizationId, ['ORGANIZATION_ADMIN']);
       return pending;
     });
     expect(result).toStrictEqual(withheld);
