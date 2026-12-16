@@ -320,6 +320,7 @@ it('does not offer a form for a foreign, unrelated, final or elapsed window or d
     { organizationId: 'ORG-OTHER' },
     { id: '..' },
     { status: 'REFERRED' },
+    { submittedAt: 'invalid' },
     withdrawn,
   ]) {
     expect(mintWithdrawal(buyer, { ...demand, ...other }, windowRecord)).toBeNull();
@@ -374,4 +375,62 @@ it.each([
   gateway.mockResolvedValue(Response.json({ ...withdrawn, ...change }));
   expect(await submitDemandWithdrawal(null, form())).toMatchObject({ kind: 'UNCONFIRMED' });
   expect(redirect).not.toHaveBeenCalled();
+});
+
+describe('withdrawal timestamps on the first response and same-key replay', () => {
+  // Keep the submission between milliseconds to catch rounding in either direction.
+  const millisecond = new Date(now - 1).toISOString();
+  const submittedAt = millisecond.replace('Z', '5Z');
+  const receipt = { ...withdrawn, submittedAt };
+
+  function signedForm(): FormData {
+    const fields = mintWithdrawal(buyer, { ...demand, submittedAt }, windowRecord);
+    if (!fields) throw new Error('Expected a signed submission time');
+    return form(fields.baseline);
+  }
+
+  function expectSameKeyReplay(): void {
+    const keys = gateway.mock.calls.map(([, init]) =>
+      new Headers(init?.headers).get('idempotency-key'),
+    );
+    expect(keys[0]).toBeTruthy();
+    expect(keys).toEqual([keys[0], keys[0]]);
+  }
+
+  it.each([
+    ['missing submission', { submittedAt: undefined }],
+    ['changed submission', { submittedAt: millisecond }],
+    ['reformatted submission', { submittedAt: submittedAt.replace('Z', '0Z') }],
+    ['missing withdrawal', { withdrawnAt: undefined }],
+    ['malformed withdrawal', { withdrawnAt: 'invalid' }],
+    ['earlier withdrawal', { withdrawnAt: millisecond }],
+    ['earlier instant with an offset', { withdrawnAt: demand.submittedAt.replace('Z', '+01:00') }],
+  ] as const)('leaves a receipt with %s unconfirmed', async (_label, change) => {
+    const data = signedForm();
+    gateway.mockImplementation(async () => Response.json({ ...receipt, ...change }));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const state = await submitDemandWithdrawal(null, data);
+      const headers = new Headers(gateway.mock.calls[attempt]?.[1]?.headers);
+      expect(state).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: headers.get('x-correlation-id'),
+        submissionId: headers.get('idempotency-key'),
+      });
+    }
+    expectSameKeyReplay();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it.each([submittedAt, withdrawn.withdrawnAt])(
+    'confirms withdrawal at %s',
+    async (withdrawnAt) => {
+      const data = signedForm();
+      gateway.mockImplementation(async () => Response.json({ ...receipt, withdrawnAt }));
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(submitDemandWithdrawal(null, data)).rejects.toThrow('redirect');
+      }
+      expectSameKeyReplay();
+      expect(redirect).toHaveBeenCalledTimes(2);
+    },
+  );
 });

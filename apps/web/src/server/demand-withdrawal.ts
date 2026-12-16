@@ -12,6 +12,7 @@ import { demandReplayWindowSeconds } from './demand-replay';
 import type { AggregationRecord, DemandRecord } from './demands';
 import { utcInstant } from './instant';
 import { discoveryViews } from './rfq-capability';
+import { compareRfqInstants } from './rfq-instant';
 import type { WebSession } from './session';
 import { actingOrganizationId } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
@@ -25,6 +26,7 @@ const baselineSchema = z.object({
   aggregationId: z.string().min(1),
   productId: z.string().min(1),
   quantity: z.number().int().positive(),
+  submittedAt: utcInstant,
   expectedVersion: z.number().int().positive(),
   submissionId: z.string(),
   issuedAt: z.number().int(),
@@ -56,6 +58,7 @@ export function mintWithdrawal(
     window.productId !== demand.productId ||
     !demandId.safeParse(demand.id).success ||
     demand.status !== 'SUBMITTED' ||
+    !utcInstant.safeParse(demand.submittedAt).success ||
     demand.withdrawnAt !== null ||
     demand.withdrawReason !== null ||
     window.status !== 'OPEN' ||
@@ -74,6 +77,7 @@ export function mintWithdrawal(
       aggregationId: demand.aggregationId,
       productId: demand.productId,
       quantity: demand.quantity,
+      submittedAt: demand.submittedAt,
       expectedVersion: demand.version,
       submissionId: mintSubmissionId(session),
       issuedAt: now,
@@ -123,7 +127,7 @@ export async function withdrawDemand(
 
   // Let procurement check the window and version under lock. A preflight read
   // would reject a legitimate replay after the first withdrawal committed.
-  const { id, expectedVersion, submissionId } = baseline;
+  const { id, expectedVersion, submissionId, submittedAt } = baseline;
   const result = await writeThroughGateway(session, {
     path: `/v1/demand-requests/${id}/withdraw`,
     body: { expectedVersion, reason: reason.data },
@@ -138,7 +142,8 @@ export async function withdrawDemand(
       status: z.literal('WITHDRAWN'),
       version: z.literal(expectedVersion + 1),
       withdrawReason: z.literal(reason.data),
-      withdrawnAt: utcInstant,
+      submittedAt: z.literal(submittedAt),
+      withdrawnAt: utcInstant.refine((at) => compareRfqInstants(at, submittedAt) >= 0),
     }),
     mapping: {
       paths: {},
