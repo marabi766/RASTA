@@ -390,7 +390,7 @@ it('preserves the capture while a refund is unresolved', async () => {
   await expect(f.request()).resolves.toStrictEqual(topUp);
 });
 
-it('replays only the recorded failure without inventing a capture', async () => {
+function retainedFailure(failureReason: string | null) {
   const f = retained('topUp');
   const failed = {
     ...payment,
@@ -398,7 +398,7 @@ it('replays only the recorded failure without inventing a capture', async () => 
     transactionId: null,
     journalId: null,
     balances: null,
-    failureReason: 'DECLINED',
+    failureReason,
   };
   f.paymentIntent.findUnique.mockResolvedValue({
     ...intent,
@@ -407,13 +407,43 @@ it('replays only the recorded failure without inventing a capture', async () => 
     amountMinor: 2500n,
     refundedAt: null,
   });
+  f.transaction.findFirst.mockResolvedValue(null);
+  return { ...f, failed };
+}
+
+it.each([null, '', 'UNKNOWN', 'CAPTURED_REFUND_UNKNOWN', 'REFUND_REQUESTED', 'private text'])(
+  'refuses a receipt matching an invalid failure reason %#',
+  async (reason) => {
+    const f = retainedFailure(reason);
+    f.store({ ...f.failed, failureReason: reason ?? 'UNKNOWN' });
+    await f.rejected();
+  },
+);
+
+it.each(['PROVIDER_DECLINED', 'CAPTURE_DECLINED', 'WALLET_BALANCE_LIMIT', 'CAPTURE_NOT_CREDITED'])(
+  'replays the terminal failure %s without disclosing balances',
+  async (reason) => {
+    const f = retainedFailure(reason);
+    f.store(f.failed);
+    await expect(f.request()).resolves.toStrictEqual(f.failed);
+  },
+);
+
+it('replays only the recorded failure without inventing a capture', async () => {
+  const f = retainedFailure('DECLINED');
+  const { failed } = f;
   f.legacy({ ...failed, providerReference: 'private' });
   await expect(f.request()).resolves.toStrictEqual(failed);
+  expect(f.transaction.findFirst).toHaveBeenCalledWith({
+    where: { organizationId, sourceType: 'PAYMENT_INTENT', sourceReference: intent.id },
+    select: { id: true },
+  });
+  f.transaction.findFirst.mockResolvedValueOnce({ id: 'conflicting-transaction' });
+  await f.rejected();
   f.legacy({ ...failed, failureReason: 'substitute' });
   await f.rejected();
   f.store(topUp);
   await f.rejected();
-  expect(f.transaction.findFirst).not.toHaveBeenCalled();
 });
 
 it.each([{ reversalJournalId: 'other' }, { refundedAt: '2026-01-01T00:00:00.000Z' }])(

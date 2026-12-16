@@ -8,7 +8,9 @@ import { formatMinor, parseMinor } from '../shared/money';
 import { matchesView } from '../shared/views';
 import { ECONOMIC_RECORDED_SOURCE_TYPES } from '../transaction/recorded-sources';
 import { isConsistent, type Balances } from '../wallet/balances';
+import { WALLET_BALANCE_LIMIT } from '../wallet/wallet.repository';
 import type { TopUpDto } from './dto';
+import { MOCK_DIRECTIVE_CODES, UNSUPPORTED } from './mock.provider';
 import type { RefundResultView, TopUpResult } from './payment.service';
 
 // Claims can expire, be purged or predate actor binding. Only the exact
@@ -82,7 +84,9 @@ export function verifiedPaymentView<T>(
   return view;
 }
 
-function terms(wallet: Wallet, intent: PaymentIntent) {
+type PaymentWallet = Pick<Wallet, 'id' | 'organizationId' | 'currency'>;
+
+function terms(wallet: PaymentWallet, intent: PaymentIntent) {
   if (
     intent.organizationId !== wallet.organizationId ||
     intent.walletId !== wallet.id ||
@@ -98,6 +102,52 @@ function terms(wallet: Wallet, intent: PaymentIntent) {
     currency: intent.currency,
     provider: intent.provider,
     simulated: intent.simulated,
+  };
+}
+
+// Only terminal declines (including legacy DECLINED) and compensated captures
+// may be disclosed. Recovery and refund markers also live in failureReason.
+const TERMINAL_FAILURE_REASONS: ReadonlySet<string> = new Set([
+  ...MOCK_DIRECTIVE_CODES,
+  UNSUPPORTED,
+  'DECLINED',
+  'CAPTURE_DECLINED',
+  'CAPTURE_NOT_CREDITED',
+  WALLET_BALANCE_LIMIT,
+]);
+
+export async function failedTopUpView(
+  db: ExtendedPrismaClient,
+  wallet: PaymentWallet,
+  intent: PaymentIntent,
+): Promise<TopUpResult> {
+  const payment = terms(wallet, intent);
+  const { failureReason } = intent;
+  if (
+    intent.status !== 'FAILED' ||
+    intent.transactionId !== null ||
+    failureReason === null ||
+    !TERMINAL_FAILURE_REASONS.has(failureReason)
+  ) {
+    throw invalid();
+  }
+  // Even a malformed transaction naming this intent contradicts a decline.
+  const transaction = await db.transaction.findFirst({
+    where: {
+      organizationId: intent.organizationId,
+      sourceType: ECONOMIC_RECORDED_SOURCE_TYPES.PAYMENT_INTENT,
+      sourceReference: intent.id,
+    },
+    select: { id: true },
+  });
+  if (transaction !== null) throw invalid();
+  return {
+    ...payment,
+    status: 'FAILED',
+    transactionId: null,
+    journalId: null,
+    balances: null,
+    failureReason,
   };
 }
 
@@ -165,19 +215,13 @@ export async function replayTopUp(
   ) {
     throw invalid();
   }
-  const payment = terms(wallet, intent);
-  if (intent.status === 'FAILED' && intent.transactionId === null) {
-    return () => ({
-      ...payment,
-      status: 'FAILED',
-      transactionId: null,
-      journalId: null,
-      balances: null,
-      failureReason: intent.failureReason ?? 'UNKNOWN',
-    });
+  if (intent.status === 'FAILED') {
+    const failure = await failedTopUpView(db, wallet, intent);
+    return () => failure;
   }
   // Refunds (including unresolved attempts) never rewrite a successful capture.
   if (intent.status !== 'CAPTURED' && intent.status !== 'REFUNDED') throw invalid();
+  const payment = terms(wallet, intent);
   const { transactionId, journalId } = await captureEvidence(db, wallet, intent);
   return (body, verified) => ({
     ...payment,

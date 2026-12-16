@@ -31,6 +31,10 @@ const balances = {
   availableBalanceMinor: 2500n,
 };
 const states = ['FAILED', 'CAPTURED', 'AUTHORIZED', 'CREATED', 'REFUNDED'] as const;
+const reasons: Partial<Record<(typeof states)[number], string>> = {
+  FAILED: 'INSUFFICIENT_FUNDS',
+  AUTHORIZED: CAPTURED_NOT_CREDITED,
+};
 
 // Only the intent survives between requests. A purged claim accepts the insert
 // immediately. An expired one collides first, then the real store reclaims it.
@@ -50,7 +54,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     requestHash: topUpRequestHash(walletId, 2500n, 'IRR'),
     status,
     transactionId: status === 'CAPTURED' ? 'sample-transaction' : null,
-    failureReason: status === 'AUTHORIZED' ? CAPTURED_NOT_CREDITED : null,
+    failureReason: reasons[status] ?? null,
   };
   const idempotencyKey = {
     create: jest.fn(),
@@ -262,6 +266,33 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
     await rejected(f);
   });
 
+  it('refuses a decline with a dangling transaction id', async () => {
+    const f = retry(claim, 'FAILED');
+    f.intent.transactionId = 'dangling-transaction';
+    f.tx.transaction.findFirst.mockResolvedValue(null);
+    await rejected(f);
+  });
+
+  it('refuses to save a decline when a transaction names the locked intent', async () => {
+    const f = retry(claim, 'FAILED');
+    f.tx.transaction.findFirst.mockResolvedValue({ id: 'conflicting-transaction' });
+    await rejected(f);
+    expect(f.tx.transaction.findFirst).toHaveBeenCalledWith({
+      where: { organizationId, sourceType: 'PAYMENT_INTENT', sourceReference: f.intent.id },
+      select: { id: true },
+    });
+    expect(f.tx.journal.findFirst).not.toHaveBeenCalled();
+  });
+
+  it.each([null, '', 'UNKNOWN', CAPTURED_NOT_CREDITED, 'REFUND_UNKNOWN', 'private text'])(
+    'refuses a nonterminal or invalid reason under lock %#',
+    async (failureReason) => {
+      const f = retry(claim, 'FAILED');
+      f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValue({ ...f.intent, failureReason });
+      await rejected(f);
+    },
+  );
+
   it('does not save a recovery reply if the credit journal cannot be proved', async () => {
     const f = retry(claim, 'AUTHORIZED');
     f.tx.journal.findFirst.mockResolvedValue(null);
@@ -381,6 +412,34 @@ function retainClaim(
   keys.findUnique.mockResolvedValue(row);
   return row;
 }
+
+it('rechecks a genuine decline on every active replay without replacing the receipt', async () => {
+  const f = retry('purged', 'FAILED');
+  const keys = f.tx.idempotencyKey;
+  retainClaim(keys);
+  const first = await f.request();
+  expect(first).toStrictEqual({
+    paymentIntentId: f.intent.id,
+    amountMinor: '2500',
+    currency: 'IRR',
+    provider: 'mock',
+    simulated: true,
+    status: 'FAILED',
+    transactionId: null,
+    journalId: null,
+    balances: null,
+    failureReason: 'INSUFFICIENT_FUNDS',
+  });
+  await expect(f.request()).resolves.toStrictEqual(first);
+  f.tx.transaction.findFirst.mockResolvedValue({ id: 'conflicting-transaction' });
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(keys.updateMany).toHaveBeenCalledTimes(1);
+  expect(keys.deleteMany).not.toHaveBeenCalled();
+  expect(f.credit).not.toHaveBeenCalled();
+  expect(f.provider.authorize).not.toHaveBeenCalled();
+  expect(f.provider.capture).not.toHaveBeenCalled();
+  expect(f.provider.refund).not.toHaveBeenCalled();
+});
 
 it('binds a captured top-up to its original balances across later wallet activity', async () => {
   const f = retry('purged', 'AUTHORIZED');

@@ -27,6 +27,7 @@ import type { PaymentProvider, RefundResult } from './provider';
 import {
   assertTopUpCreator,
   captureEvidence,
+  failedTopUpView,
   topUpRequestHash,
   refundReason,
   replayTopUp,
@@ -540,28 +541,13 @@ export class PaymentService {
     if (intent.status === 'CAPTURED' || intent.status === 'FAILED') {
       return this.prisma.transaction(async (tx) => {
         const row = await this.lockCaptureIntent(tx, target, intent.status);
-        if (
-          row.transactionId !== intent.transactionId ||
-          (row.status === 'FAILED' && row.transactionId !== null)
-        ) {
+        if (row.transactionId !== intent.transactionId) {
           throw RastaError.internal('Inconsistent payment replay');
         }
-        if (row.status === 'FAILED') await this.lockCaptureWallet(tx, target);
         const result: TopUpResult =
           row.status === 'CAPTURED'
             ? await this.capturedView(tx, row, target)
-            : {
-                paymentIntentId: row.id,
-                transactionId: null,
-                journalId: null,
-                status: 'FAILED',
-                amountMinor: row.amountMinor,
-                currency: row.currency,
-                balances: null,
-                provider: row.provider,
-                simulated: row.simulated,
-                failureReason: row.failureReason ?? 'UNKNOWN',
-              };
+            : await failedTopUpView(tx, await this.lockCaptureWallet(tx, target), row);
         await answer?.respond(tx, result);
         return result;
       });
