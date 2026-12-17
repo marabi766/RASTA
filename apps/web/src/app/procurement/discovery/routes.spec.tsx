@@ -1942,13 +1942,13 @@ describe('provisional buyer evaluation', () => {
       bid('QOT-2', 'ORG-C', '9007199254740993'),
     ];
     const review = { rfqId: rfq.id, count: items.length, opened: true, items };
-    const privateData = /ORG-[BCDE]|private-|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|۹٬۰۰۷|9007199254740993/;
+    const privateData = /ORG-[BCDE]|private-|ریال|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|۹٬۰۰۷|9007199254740993/;
     const reviewContent = /rfq-bid-review|مقدار درخواستی|ثبت دلیل|پنهان کردن جزئیات/;
 
     function revealLinks(html: string): Query[] {
       return [...html.matchAll(/href="([^"]*ranked=[^"]*)"/g)].map((match) => {
         const href = match[1]!.replaceAll('&amp;', '&');
-        expect(href).not.toMatch(/QOT-|ORG-|9007199254740993/);
+        expect(href).not.toMatch(/QOT-|ORG-|3002399751580331|9007199254740993|27021597764222979/);
         return Object.fromEntries(new URL(href, 'http://web.test').searchParams);
       });
     }
@@ -1970,6 +1970,8 @@ describe('provisional buyer evaluation', () => {
       )?.[1];
       expect(panel).toContain('بررسی پیشنهاد نهایی');
       expect(panel).not.toMatch(/<form|<input|<button|<a\b/);
+      expect(html.replace(panel!, '')).not.toContain('ریال');
+      expect(panel!.match(/ریال/g)).toHaveLength(2);
       expect(html).not.toMatch(/\/award|\/purchase-order|نهایی کردن ارزیابی/);
       return panel!;
     }
@@ -2006,9 +2008,33 @@ describe('provisional buyer evaluation', () => {
       const panel = reviewPanel(html);
       expect(panel).toContain('ORG-B');
       expect(panel).toContain('مقدار درخواستی</dt><dd>۱٬۰۰۰</dd>');
+      expect(panel).toContain('۱٬۱۱۱٬۰۰۰ ریال');
       expect(panel).toContain('رتبه نهایی</dt><dd>۱</dd>');
       expect(panel).toContain('ثبت دلیل الزامی نیست');
       expect(html).not.toMatch(/ثبت دلیل الزامی است|ORG-[CDE]|private-|۹٬۰۰۷/);
+    });
+
+    it('shows the exact full demand total only for the selected tied bid in shuffled results', async () => {
+      const selection = await selectSecond();
+      answer(frozen);
+      answer(matrix);
+      answer({
+        ...review,
+        items: items.map((item) =>
+          item.quotationId === second.quotationId
+            ? bid(second.quotationId, 'ORG-C', '3002399751580331')
+            : item,
+        ),
+      });
+      const html = await detail(selection);
+      const panel = reviewPanel(html);
+      expect(panel).toContain('مقدار درخواستی</dt><dd>۳</dd>');
+      expect(panel).toContain('قیمت واحد</dt><dd><bdi>۳٬۰۰۲٬۳۹۹٬۷۵۱٬۵۸۰٬۳۳۱ ریال</bdi>');
+      expect(panel).toContain(
+        'مبلغ کل برای مقدار درخواستی</dt><dd><bdi>۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال</bdi>',
+      );
+      expect(html).not.toMatch(/۳٬۳۳۳|۹٬۹۹۹|۱۳٬۳۳۲|3002399751580331|9007199254740993/);
+      expect(gateway).toHaveBeenCalledTimes(5);
     });
 
     it('matches the second tied row by ID across shuffled bids and ignores unranked bids', async () => {
@@ -2026,6 +2052,7 @@ describe('provisional buyer evaluation', () => {
       expect(row).toContain('QOT-2');
       expect(row).toContain('ORG-C');
       expect(row).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+      expect(row).toContain('۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال');
       expect(html.match(/۱ \(مشترک\)/g)).toHaveLength(2);
       expect(html).not.toMatch(
         /private-|ORG-[BDE]|QOT-4|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|\/award|\/purchase-orders/,
@@ -2062,6 +2089,7 @@ describe('provisional buyer evaluation', () => {
       const html = await detail(lower);
       const panel = reviewPanel(html);
       expect(panel).toContain('ORG-D');
+      expect(panel).toContain('۹٬۹۹۹ ریال');
       expect(panel).toContain('رتبه نهایی</dt><dd>۳</dd>');
       expect(panel).toContain('رتبه پایین‌تر از اول، ثبت دلیل الزامی است');
       expect(html).not.toMatch(/ORG-[BCE]|private-|۹٬۰۰۷|ثبت دلیل الزامی نیست/);
