@@ -2,7 +2,10 @@ import { createHmac } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
-import { insurancePolicyReceiptMessage } from '@rasta/contracts';
+import {
+  scopedPolicyReceiptSchema,
+  type InsurancePolicyReceiptFields,
+} from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import {
   AllExceptionsFilter,
   RastaError,
@@ -24,6 +27,7 @@ import {
 } from './asset.controller';
 import { AssetRepository } from './asset.repository';
 import { AssetService } from './asset.service';
+import type { DocumentLookup } from './document-lookup';
 import { hashRequest, IdempotencyStore } from './idempotency';
 
 const ASSET = '/v1/assets/AST_1';
@@ -376,6 +380,7 @@ describe('insurance-enabled asset HTTP surface', () => {
 });
 
 const policyTerms = { ...POLICY, premiumMinor: '9007199254740993', insuredValueMinor: '0' };
+const policyRecordedAt = '2025-12-25T00:00:00.000Z'; // Seven days before POLICY.validTo.
 const inspectionTerms = {
   certificateNo: 'CERT-1',
   centerName: 'مرکز نمونه',
@@ -396,6 +401,7 @@ describe.each([
       premiumMinor: BigInt(policyTerms.premiumMinor),
       insuredValueMinor: 0n,
       validFrom: new Date(POLICY.validFrom),
+      createdAt: new Date(policyRecordedAt),
       deletedAt: null,
       status: 'EXPIRED',
     },
@@ -403,11 +409,13 @@ describe.each([
       { premiumMinor: '9007199254740992' },
       { insuredValueMinor: null },
       { status: 'EXPIRED' },
+      { recordedAt: '2025-12-25T00:00:00.001Z' },
     ],
     corruptRows: [
       { premiumMinor: 9007199254740992n },
       { deletedAt: new Date() },
       { insurerName: 'دیگر' },
+      { createdAt: new Date(Date.parse(policyRecordedAt) + 1) },
     ],
   },
   {
@@ -427,7 +435,12 @@ describe.each([
   let app: INestApplication;
   const asset = { id: 'AST_1', organizationId: 'org-a', deletedAt: null };
   const dto = { ...terms, documentId: DOCUMENT.documentId };
-  const view = { ...snapshot, daysUntilExpiry: 7 };
+  const isPolicy = endpoint === RECORD_POLICY_ENDPOINT;
+  const view = {
+    ...snapshot,
+    daysUntilExpiry: 7,
+    ...(isPolicy ? { recordedAt: policyRecordedAt } : {}),
+  };
   const scope = {
     assetId: asset.id,
     organizationId: asset.organizationId,
@@ -453,8 +466,9 @@ describe.each([
   const findById = jest.fn();
   const findFirst = jest.fn();
   const create = jest.fn(({ data }: { data: object }) => {
-    findFirst.mockResolvedValueOnce({ ...data, deletedAt: null });
-    return data;
+    const inserted = { ...data, deletedAt: null };
+    findFirst.mockResolvedValue(inserted);
+    return inserted;
   });
   const updateMany = jest.fn().mockResolvedValue({ count: 1 });
   const tx = {
@@ -471,7 +485,16 @@ describe.each([
     enqueueEvent: jest.fn(),
     client: { insurancePolicy: { findFirst }, technicalInspection: { findFirst } },
   } as unknown as AssetRepository;
-  const assets = new AssetService(repository);
+  const findDocument: jest.MockedFunction<DocumentLookup['find']> = jest.fn();
+  findDocument.mockResolvedValue({
+    id: dto.documentId,
+    organizationId: asset.organizationId,
+    status: 'REGISTERED',
+    ownerResourceType: 'Asset',
+    ownerResourceId: asset.id,
+    documentClass: DOCUMENT.kind,
+  });
+  const assets = new AssetService(repository, undefined, undefined, { find: findDocument });
   jest.spyOn(assets, 'appendTimeline').mockResolvedValue(undefined);
   const insurance = new InsuranceService(repository, assets, 30, {
     provinceId: 'example',
@@ -494,12 +517,33 @@ describe.each([
   const readClaim = store.claim.bind(store);
   const claim = jest.spyOn(store, 'claim');
   const bearer = 'synthetic-current';
+  function signedReceipt(receipt: InsurancePolicyReceiptFields, token: string): object {
+    // Independent v2 wire order from docs/runbooks/insurance-policy-receipts.md.
+    const message = JSON.stringify([
+      'rasta:insurance-policy-receipt:v2',
+      asset.organizationId,
+      asset.id,
+      KEY.trim(),
+      receipt.id,
+      receipt.status,
+      receipt.policyNumber,
+      receipt.insurerName,
+      receipt.coverage,
+      receipt.validFrom,
+      receipt.validTo,
+      receipt.premiumMinor,
+      receipt.insuredValueMinor,
+      receipt.daysUntilExpiry,
+    ]);
+    const receiptProof = createHmac('sha256', token).update(message).digest('base64url');
+    return { ...receipt, receiptProof };
+  }
+
   function expectedReceipt(record: typeof view, token = bearer): object {
     if (!('policyNumber' in record)) return record;
-    const receiptProof = createHmac('sha256', token)
-      .update(insurancePolicyReceiptMessage(asset.organizationId, asset.id, KEY, record))
-      .digest('base64url');
-    return { ...record, receiptProof };
+    const { recordedAt, ...receipt } = record;
+    expect(recordedAt).toBe(policyRecordedAt);
+    return signedReceipt(receipt, token);
   }
 
   const retry = (body: object = dto) =>
@@ -513,11 +557,19 @@ describe.each([
     app = await start(['insurance'], assets, insurance, {}, store.execute.bind(store));
   });
   beforeEach(() => {
+    // Both new Date() (policy) and Date.now() (inspection) must see the same instant.
+    jest.useFakeTimers({
+      now: Date.parse(policyRecordedAt),
+      doNotFake: ['nextTick', 'setImmediate'],
+    });
     transaction.mockClear();
     updateMany.mockClear();
     findById.mockReset().mockResolvedValue(asset);
     findFirst.mockReset().mockResolvedValue(row);
     claim.mockReset().mockResolvedValue(completion);
+  });
+  afterEach(() => {
+    jest.useRealTimers();
   });
   afterAll(async () => app.close());
 
@@ -525,16 +577,28 @@ describe.each([
     it('issues the portal contract on creation and verified replay with a rotated bearer', async () => {
       const { body, receipt, original, rotated } = policyWire;
       const snapshot = { ...body, ...receipt };
-      const send = (credential: typeof original) =>
-        retry(body)
+      const send = async (credential: typeof original): Promise<void> => {
+        const verify = scopedPolicyReceiptSchema(
+          policyWire.scope.organizationId,
+          policyWire.scope.assetId,
+          policyWire.scope.idempotencyKey,
+          credential.bearer,
+        );
+        // The portal still accepts the shared v1 vectors while new replies must use v2.
+        expect(
+          verify.safeParse({ ...snapshot, receiptProof: credential.receiptProof }).success,
+        ).toBe(true);
+        const issued = await retry(body)
           .set('Authorization', 'Bearer ' + credential.bearer)
-          .expect(201, { ...snapshot, receiptProof: credential.receiptProof });
+          .expect(201, signedReceipt(snapshot, credential.bearer));
+        expect(verify.safeParse(issued.body).success).toBe(true);
+      };
       // Pin only the generated ID and countdown. Both requests go through the
       // real claim, completion binding, policy service and HTTP serializer.
       const ids = jest.requireActual<typeof Ulid>('ulid');
       const nextId = jest.spyOn(ids, 'ulid').mockReturnValueOnce(receipt.id.slice('INS_'.length));
       const expiry = Date.parse(body.validTo);
-      const clock = jest.spyOn(Date, 'now').mockReturnValue(expiry - 1);
+      jest.setSystemTime(expiry - 1);
       try {
         claim.mockImplementation(readClaim);
         insertClaim.mockResolvedValueOnce({});
@@ -546,17 +610,20 @@ describe.each([
           key: policyWire.scope.idempotencyKey,
           endpoint,
         });
-        expect(completed.responseBody).toStrictEqual(snapshot);
+        expect(completed.responseBody).toStrictEqual({
+          ...snapshot,
+          recordedAt: new Date(expiry - 1).toISOString(),
+        });
         readCompletion.mockResolvedValueOnce({ ...pending, ...completed });
-        clock.mockReturnValue(expiry + 1);
+        jest.setSystemTime(expiry + 1);
         await send(rotated);
-        expect(findFirst).toHaveBeenCalledTimes(1);
+        expect(findFirst).toHaveBeenCalledTimes(2);
+        expect(findDocument).not.toHaveBeenCalled();
         expect(create).toHaveBeenCalledTimes(1);
         expect(updateMany).toHaveBeenCalledTimes(1);
         expect(repository.enqueueEvent).toHaveBeenCalledTimes(1);
         expect(assets.appendTimeline).toHaveBeenCalledTimes(1);
       } finally {
-        clock.mockRestore();
         nextId.mockRestore();
       }
     });
@@ -593,13 +660,14 @@ describe.each([
   it('rejects corrupt completions without disclosing stored values', async () => {
     for (const patch of [
       ...mismatches,
+      ...(isPolicy ? [{ ...scope, private: 'hidden' }] : []),
       { validTo: POLICY.validFrom },
       { daysUntilExpiry: 'private' },
       { id: '' },
     ]) {
       claim.mockResolvedValueOnce({ ...completion, body: { ...view, ...patch } });
       const response = await retry().expect(503);
-      expect(response.text).not.toContain('private');
+      expect(response.text).not.toMatch(/private|hidden|recordedAt|receiptProof/);
     }
     expect(transaction).not.toHaveBeenCalled();
   });
@@ -610,9 +678,9 @@ describe.each([
   });
 
   it('requires the matching live record even if the lookup returns a foreign row', async () => {
-    findFirst.mockResolvedValueOnce(null);
-    await retry().expect(503);
+    // Policy rows are checked at signing (500), inspections in the replay guard (503).
     for (const patch of [
+      null,
       ...corruptRows,
       { id: 'other' },
       { organizationId: 'org-b' },
@@ -622,17 +690,21 @@ describe.each([
       { validTo: new Date(POLICY.validFrom) },
       { validTo: null },
     ]) {
-      findFirst.mockResolvedValueOnce({ ...row, ...patch });
-      await retry().expect(503);
+      findFirst.mockResolvedValueOnce(patch === null ? null : { ...row, ...patch });
+      const rejected = await retry().expect(isPolicy ? 500 : 503);
+      expect(rejected.body.code).toBe(isPolicy ? 'INTERNAL_ERROR' : 'UPSTREAM_UNAVAILABLE');
+      expect(rejected.text).not.toMatch(/receiptProof|recordedAt|900719925474099/);
     }
     expect(transaction).not.toHaveBeenCalled();
   });
 
   it('projects only the original public snapshot from a scoped lookup', async () => {
-    claim.mockResolvedValueOnce({
-      ...completion,
-      body: { ...view, ...scope, private: 'hidden' },
-    });
+    if (!isPolicy) {
+      claim.mockResolvedValueOnce({
+        ...completion,
+        body: { ...view, ...scope, private: 'hidden' },
+      });
+    }
     await retry().expect(201, expectedReceipt(view));
     expect(findFirst).toHaveBeenCalledWith({
       where: expect.objectContaining({
@@ -649,60 +721,59 @@ describe.each([
       const halfHour = 30 * 60 * 1000;
       const expiry = Date.now() + halfHour;
       const body = { ...dto, validTo: new Date(expiry).toISOString() };
-      const clock = jest.spyOn(Date, 'now').mockReturnValue(expiry - halfHour);
-      try {
-        claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-token' });
-        const first = await retry(body).expect(201);
-        expect(first.body.daysUntilExpiry).toBe(1);
-        const [{ where, data }] = updateMany.mock.calls[0];
-        expect(data.responseBody).not.toHaveProperty('receiptProof');
-        expect(first.body).toEqual(expectedReceipt(data.responseBody));
-        expect(where).toMatchObject({
-          organizationId: scope.organizationId,
-          endpoint,
-          key: KEY,
-          state: 'IN_PROGRESS',
-          claimToken: 'test-token',
-        });
-        expect(data).toMatchObject({
-          state: 'COMPLETED',
-          claimToken: expect.stringMatching(new RegExp(`^${version}:[0-9a-f]{64}$`)),
-          responseStatus: 201,
-          responseBody: expect.objectContaining({ id: first.body.id, daysUntilExpiry: 1 }),
-        });
-        clock.mockReturnValue(expiry + halfHour);
-        const completed = {
-          ...data,
-          requestHash: hashRequest({
-            caller: scope.createdBy,
-            body: { assetId: asset.id, ...body },
-          }),
-        };
-        readCompletion.mockResolvedValueOnce(completed);
-        claim.mockImplementationOnce(readClaim);
-        const refreshed = 'synthetic-refreshed';
-        await retry(body)
-          .set('Authorization', 'Bearer ' + refreshed)
-          .expect(201, expectedReceipt(data.responseBody, refreshed));
-        expect(readCompletion).toHaveBeenCalledWith({
-          where: { organizationId: scope.organizationId, endpoint, key: KEY },
-        });
-        // Even a countdown that matches the retry clock was never issued.
-        readCompletion.mockResolvedValueOnce({
-          ...completed,
-          responseBody: { ...data.responseBody, daysUntilExpiry: 0 },
-        });
-        claim.mockImplementationOnce(readClaim);
-        await retry(body).expect(503);
-        expect(findFirst).toHaveBeenCalledTimes(1);
-        expect(create).toHaveBeenCalledTimes(1);
-        expect(repository.enqueueEvent).toHaveBeenCalledTimes(1);
-        expect(assets.appendTimeline).toHaveBeenCalledTimes(1);
-        expect(transaction).toHaveBeenCalledTimes(1);
-        expect(updateMany).toHaveBeenCalledTimes(1);
-      } finally {
-        clock.mockRestore();
+      claim.mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-token' });
+      const first = await retry(body).expect(201);
+      expect(first.body.daysUntilExpiry).toBe(1);
+      const [{ where, data }] = updateMany.mock.calls[0];
+      expect(data.responseBody).not.toHaveProperty('receiptProof');
+      expect(first.body).toEqual(expectedReceipt(data.responseBody));
+      expect(where).toMatchObject({
+        organizationId: scope.organizationId,
+        endpoint,
+        key: KEY,
+        state: 'IN_PROGRESS',
+        claimToken: 'test-token',
+      });
+      expect(data).toMatchObject({
+        state: 'COMPLETED',
+        claimToken: expect.stringMatching(new RegExp(`^${version}:[0-9a-f]{64}$`)),
+        responseStatus: 201,
+        responseBody: expect.objectContaining({ id: first.body.id, daysUntilExpiry: 1 }),
+      });
+      jest.setSystemTime(expiry + halfHour);
+      const completed = {
+        ...data,
+        requestHash: hashRequest({
+          caller: scope.createdBy,
+          body: { assetId: asset.id, ...body },
+        }),
+      };
+      readCompletion.mockResolvedValueOnce(completed);
+      claim.mockImplementationOnce(readClaim);
+      const refreshed = 'synthetic-refreshed';
+      await retry(body)
+        .set('Authorization', 'Bearer ' + refreshed)
+        .expect(201, expectedReceipt(data.responseBody, refreshed));
+      expect(readCompletion).toHaveBeenCalledWith({
+        where: { organizationId: scope.organizationId, endpoint, key: KEY },
+      });
+      // Even a countdown that matches the retry clock was never issued.
+      readCompletion.mockResolvedValueOnce({
+        ...completed,
+        responseBody: { ...data.responseBody, daysUntilExpiry: 0 },
+      });
+      claim.mockImplementationOnce(readClaim);
+      await retry(body).expect(503);
+      if (isPolicy) {
+        expect(findDocument).toHaveBeenCalledTimes(1);
+        expect(findDocument).toHaveBeenCalledWith(dto.documentId, scope.organizationId);
       }
+      expect(findFirst).toHaveBeenCalledTimes(isPolicy ? 2 : 1);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(repository.enqueueEvent).toHaveBeenCalledTimes(1);
+      expect(assets.appendTimeline).toHaveBeenCalledTimes(1);
+      expect(transaction).toHaveBeenCalledTimes(1);
+      expect(updateMany).toHaveBeenCalledTimes(1);
     });
 
     it('rejects a complete snapshot and binding copied from a different key', async () => {
@@ -759,7 +830,7 @@ describe.each([
     });
     await retry(body).expect(201, first.body);
     expect(transaction).toHaveBeenCalledTimes(1);
-    expect(findFirst).toHaveBeenCalledTimes(1);
+    expect(findFirst).toHaveBeenCalledTimes(isPolicy ? 2 : 1);
   });
 });
 
