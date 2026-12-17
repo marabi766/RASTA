@@ -177,7 +177,7 @@ async function gatewayFixture(t, env) {
   return { requests, headers: { authorization: 'Bearer ' + token } };
 }
 
-async function probe(app, port, gateway) {
+async function probe(app, port, gateway, webOrigin) {
   const get = (path, headers) => {
     const url = 'http://' + host + ':' + port + path;
     const signal = AbortSignal.timeout(5000);
@@ -225,12 +225,20 @@ async function probe(app, port, gateway) {
     return;
   }
   assert.equal(app, 'web');
-  for (const path of ['/orders', '/procurement/demands', '/procurement/discovery']) {
+  // The preload binds an ephemeral internal port distinct from WEB_PUBLIC_ORIGIN.
+  const login = new URL('/login', webOrigin);
+  for (const path of [
+    '/orders',
+    '/procurement/demands',
+    '/procurement/discovery',
+    '/procurement/discovery?view=buyer&cursor=next&ctx=abcdefghijklmnop',
+  ]) {
     const response = await get(path);
     assert.equal(response.status, 307, path);
-    const location = new URL(response.headers.get('location'), response.url);
-    assert.equal(location.pathname, '/login');
-    assert.equal(location.searchParams.get('returnTo'), path);
+    const location = new URL(response.headers.get('location'), webOrigin);
+    assert.deepEqual([...location.searchParams], [['returnTo', path]], path);
+    location.search = '';
+    assert.equal(location.href, login.href, path);
     await response.body?.cancel();
   }
   for (const path of ['/inventory', '/rewards']) {
@@ -305,7 +313,7 @@ async function boot(t, app, port, db) {
           !app.endsWith('-service'),
           'Service accepted traffic without database verification',
         );
-        await probe(app, event.port, gateway);
+        await probe(app, event.port, gateway, env.WEB_PUBLIC_ORIGIN);
         listening = true;
         child.kill('SIGTERM');
       }

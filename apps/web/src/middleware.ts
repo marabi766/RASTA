@@ -1,7 +1,10 @@
 import { NextResponse, type NextRequest } from 'next/server';
+import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { webServerEnv } from '@/server/env';
 import { provincePageEnabled } from '@/server/province';
 import { refuseBeforeBody } from '@/server/request-gate';
+import { provinceDiscoveryEnabled } from '@/server/rfq-discovery-policy';
+import { discoveryCursor, discoveryView } from '@/server/rfq-navigation';
 import { renewSession, type SessionRenewal } from '@/server/session-refresh';
 import { SESSION_COOKIE, openSession, sessionCookieOptions } from '@/server/session';
 import { sessionOrganization } from '@/server/session-organization';
@@ -87,18 +90,7 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
   const response =
     gate === 'REDIRECT'
       ? NextResponse.redirect(noOrganizationUrl())
-      : provincePageEnabled(request.nextUrl.pathname + request.nextUrl.search)
-        ? NextResponse.next({ request: { headers: requestHeaders } })
-        : new NextResponse(
-            '<!doctype html><html lang="fa" dir="rtl"><title>صفحه پیدا نشد</title><p>صفحه پیدا نشد.</p></html>',
-            {
-              status: 404,
-              headers: {
-                'Content-Type': 'text/html; charset=utf-8',
-                'Cache-Control': 'private, no-store',
-              },
-            },
-          );
+      : pageResponse(request, requestHeaders);
   applyRenewal(response, renewal);
   response.headers.set('Content-Security-Policy', csp);
   response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -111,6 +103,66 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
   }
 
   return response;
+}
+
+const DISCOVERY_PATH = '/procurement/discovery';
+const CONTEXT_TAG = /^[A-Za-z0-9_-]{16}$/u;
+
+function pageResponse(request: NextRequest, headers: Headers): NextResponse {
+  const { pathname, search, searchParams } = request.nextUrl;
+  if (!provincePageEnabled(pathname + search)) return pageNotFound();
+
+  // The discovery loading boundary can commit a 200 before the page redirects.
+  // Decide only anonymous list navigations here, after renewal and both gates.
+  if (
+    pathname === DISCOVERY_PATH &&
+    (request.method === 'GET' || request.method === 'HEAD') &&
+    !request.cookies.get(SESSION_COOKIE)?.value
+  ) {
+    const policy = provinceDiscoveryEnabled();
+    const view = singleParam(searchParams, 'view');
+    if (
+      !policy.procurement ||
+      (!policy.rfq && searchParams.has('view') && view !== 'aggregations')
+    ) {
+      return pageNotFound();
+    }
+
+    // Match discoveryLogin's allowlist. Only pageParams can verify the tag
+    // against the organization selected after login.
+    const tag = singleParam(searchParams, CONTEXT_PARAM);
+    const target =
+      tag && CONTEXT_TAG.test(tag)
+        ? contextHref(tag, DISCOVERY_PATH, {
+            view: discoveryView(view),
+            cursor: discoveryCursor(singleParam(searchParams, 'cursor')),
+          })
+        : DISCOVERY_PATH;
+    const login = new URL('/login', webServerEnv().WEB_PUBLIC_ORIGIN);
+    login.searchParams.set('returnTo', target);
+    const response = NextResponse.redirect(login);
+    response.headers.set('Cache-Control', 'private, no-store');
+    return response;
+  }
+  return NextResponse.next({ request: { headers } });
+}
+
+function singleParam(query: URLSearchParams, name: string): string | undefined {
+  const values = query.getAll(name);
+  return values.length === 1 ? values[0] : undefined;
+}
+
+function pageNotFound(): NextResponse {
+  return new NextResponse(
+    '<!doctype html><html lang="fa" dir="rtl"><title>صفحه پیدا نشد</title><p>صفحه پیدا نشد.</p></html>',
+    {
+      status: 404,
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+      },
+    },
+  );
 }
 
 /**
