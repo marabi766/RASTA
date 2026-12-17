@@ -15,7 +15,6 @@ const SECRET_URL = 'http://document-service.internal:3114';
 const ANSWER = {
   id: DOC,
   organizationId: ORG,
-  documentClass: 'INSURANCE_POLICY',
   status: 'REGISTERED',
   documentClass: 'INSURANCE_POLICY',
   ownerResourceType: 'Asset',
@@ -70,7 +69,6 @@ describe('DocumentLookupClient', () => {
     expect(found).toEqual({
       id: DOC,
       organizationId: ORG,
-      documentClass: 'INSURANCE_POLICY',
       status: 'REGISTERED',
       documentClass: 'INSURANCE_POLICY',
       ownerResourceType: 'Asset',
@@ -87,7 +85,7 @@ describe('DocumentLookupClient', () => {
     expect(Object.keys(calls[0]!.headers)).not.toContain('x-organization-id');
   });
 
-  it.each(['OTHER', undefined])(
+  it.each(['OTHER', 'CONTRACT'])(
     'preserves the document class %s without a default',
     async (documentClass) => {
       const { lookup } = client(() => json(200, { ...ANSWER, documentClass }));
@@ -123,8 +121,10 @@ describe('DocumentLookupClient', () => {
     ['a 200 that is not JSON', () => new Response('not json', { status: 200 })],
     ['a 200 with the wrong shape', () => json(200, { id: DOC })],
     ['a 200 without a class', () => json(200, { ...ANSWER, documentClass: undefined })],
-    ['a 200 with an unknown status', () => json(200, { ...ANSWER, status: 'ARCHIVED' })],
+    ['an empty class', () => json(200, { ...ANSWER, documentClass: '' })],
+    ['a null class', () => json(200, { ...ANSWER, documentClass: null })],
     ['a non-string class', () => json(200, { ...ANSWER, documentClass: ['INSURANCE_POLICY'] })],
+    ['a 200 with an unknown status', () => json(200, { ...ANSWER, status: 'ARCHIVED' })],
     ['a 200 about another document', () => json(200, { ...ANSWER, id: 'DOC_OTHER' })],
     ['a 204', () => new Response(null, { status: 204 })],
   ])('is unavailable, never a pass, for %s', async (_what, respond) => {
