@@ -90,8 +90,14 @@ export class ReservationService {
         }
         const wanted = ascending(dto.lines.map((line) => line.stockItemId));
         const locked = await this.stock.lockInOrder(tx, acting.organizationId, wanted);
-        if (locked.length !== wanted.length) {
-          const missing = wanted.find((id) => !locked.some((item) => item.id === id));
+        // Every distinct request needs its own tenant-owned lock before expiry can touch stock.
+        const owned = new Set(
+          locked
+            .filter((item) => item.organizationId === acting.organizationId)
+            .map((item) => item.id),
+        );
+        const missing = wanted.find((id) => !owned.has(id));
+        if (missing !== undefined || locked.length !== wanted.length) {
           throw RastaError.notFound('StockItem', missing);
         }
         if (new Set(locked.map((item) => item.warehouseId)).size > 1) {
