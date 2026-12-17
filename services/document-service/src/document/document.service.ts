@@ -13,6 +13,7 @@ import {
   buildSealedObjectKey,
   isWellFormedKey,
   keyBelongsTo,
+  matchesSealedObjectKey,
 } from '../storage/object-key';
 import { MAGIC_PREFIX_BYTES, declarationMatches, detectMime } from '../content/magic-number';
 import {
@@ -508,9 +509,10 @@ export class DocumentService {
       throw refusalError(decision);
     }
 
+    const objectKey = requireSealedKey(document);
     const downloadUrl = await this.timeStorage('createDownloadUrl', () =>
       this.storage.createDownloadUrl({
-        objectKey: document.objectKey,
+        objectKey,
         expiresInSeconds: this.env.DOCUMENT_SIGNED_URL_TTL_SECONDS,
         downloadFilename: document.filename,
         contentType: document.contentType,
@@ -553,6 +555,7 @@ export class DocumentService {
       return toView(document);
     }
 
+    const objectKey = requireSealedKey(document);
     const actor = getContext().userId ?? SERVICE_NAME;
     const deletedAt = new Date();
 
@@ -585,9 +588,7 @@ export class DocumentService {
     // says deleted and the document is already undownloadable; an orphaned
     // object is a cleanup problem, whereas a removed object with a live row
     // would be a document that exists and cannot be fetched.
-    await this.timeStorage('remove', () => this.storage.remove(document.objectKey)).catch(
-      () => undefined,
-    );
+    await this.timeStorage('remove', () => this.storage.remove(objectKey)).catch(() => undefined);
 
     documentsDeletedTotal.inc({
       service: SERVICE_NAME,
@@ -613,6 +614,14 @@ export class DocumentService {
       );
     }
   }
+}
+
+function requireSealedKey(document: Document): string {
+  const { objectKey, organizationId, documentClass } = document;
+  if (!matchesSealedObjectKey(objectKey, organizationId, documentClass)) {
+    throw RastaError.notFound('Document', document.id);
+  }
+  return objectKey;
 }
 
 // ---------------------------------------------------------------------------
