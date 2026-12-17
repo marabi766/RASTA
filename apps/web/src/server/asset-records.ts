@@ -161,7 +161,7 @@ const policySchema = z.object({
   insuredValueMinor: z.string().nullable().prefault(null),
   validFrom: renderableDate,
   validTo: renderableDate,
-  status: z.string(),
+  status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),
   daysUntilExpiry: z.number().int(),
 });
 

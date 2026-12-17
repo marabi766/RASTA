@@ -31,12 +31,9 @@ import { ownValue } from '@/lib/own-key';
  *
  * ## "In force" is the server's judgement
  *
- * Each record's window — not begun, open, closed — is decided here from `now`,
- * the clock of the server that drew the page, and written into the markup. This
- * component has no hooks and is never a client component, so the visitor's
- * clock cannot move a policy from expired to current (or the other way) on
- * their screen. The service's own `daysUntilExpiry` is shown beside it, so the
- * two agree by construction.
+ * The service's terminal policy status takes precedence over recorded dates.
+ * Only ACTIVE policies and inspections use the page server's `now` to decide
+ * their window. Only current records show the service's `daysUntilExpiry`.
  */
 
 export interface AssetRecordsProps {
@@ -126,12 +123,12 @@ function PolicyList({ policies, now }: { policies: readonly InsurancePolicySumma
   return (
     <ul className="flex flex-col gap-4" data-testid="policy-list">
       {policies.map((policy) => {
-        // A cancelled policy is not in force whatever its dates say.
-        const window = validityWindowOf(policy.validFrom, policy.validTo, now);
+        const window =
+          policy.status === 'ACTIVE'
+            ? validityWindowOf(policy.validFrom, policy.validTo, now)
+            : policy.status;
         const badge =
-          policy.status === 'CANCELLED'
-            ? { status: 'CANCELLED', label: 'لغوشده' }
-            : WINDOW_BADGE[window];
+          window === 'CANCELLED' ? { status: 'CANCELLED', label: 'لغوشده' } : WINDOW_BADGE[window];
         return (
           <li
             key={policy.id}
@@ -146,7 +143,7 @@ function PolicyList({ policies, now }: { policies: readonly InsurancePolicySumma
             </div>
             <dl className="grid gap-3 sm:grid-cols-2">
               <Pair term="پوشش">{policyCoverageLabel(policy.coverage)}</Pair>
-              <Pair term="اعتبار">
+              <Pair term="دورهٔ بیمه‌نامه">
                 {formatJalaliDateLong(policy.validFrom)} تا {formatJalaliDateLong(policy.validTo)}
                 {window === 'CURRENT' ? (
                   <span className="block text-content-muted">
@@ -276,7 +273,7 @@ export function AssetRecords({
       <Section
         headingId="policies"
         title="بیمه‌نامه‌ها"
-        description="اعتبار هر بیمه‌نامه بر پایهٔ ساعت سرور هنگام نمایش صفحه سنجیده می‌شود."
+        description="اعتبار هر بیمه‌نامه بر پایهٔ وضعیت ثبت‌شده و ساعت سرور هنگام نمایش صفحه سنجیده می‌شود."
       >
         {policies.kind === 'OK' ? (
           <PolicyList policies={policies.data} now={now} />

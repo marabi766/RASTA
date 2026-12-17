@@ -60,13 +60,16 @@ describe('the policies', () => {
 
   it.each([
     ['current', '2027-01-10T08:00:00.000Z', 'CURRENT', 'معتبر'],
+    ['at start', policy().validFrom, 'CURRENT', 'معتبر'],
+    ['at end', policy().validTo, 'EXPIRED', 'منقضی'],
     ['expired', '2028-01-10T08:00:00.000Z', 'EXPIRED', 'منقضی'],
     ['future', '2026-06-01T08:00:00.000Z', 'FUTURE', 'هنوز آغاز نشده'],
-  ])('judges a %s policy against the clock it was handed', (_name, now, window, label) => {
+  ])('judges an ACTIVE policy (%s) against the supplied clock', (_name, now, window, label) => {
     render(<AssetRecords policies={ok([policy()])} inspections={ok([])} now={new Date(now)} />);
     const item = screen.getByTestId('policy-list').querySelector('li')!;
     expect(item).toHaveAttribute('data-window', window);
     expect(within(item).getByText(label)).toBeInTheDocument();
+    expect(/روز مانده/.test(item.textContent ?? '')).toBe(window === 'CURRENT');
   });
 
   it('does not use the machine’s clock: a clock far in the future changes nothing', () => {
@@ -82,15 +85,15 @@ describe('the policies', () => {
     }
   });
 
-  it('says a cancelled policy is cancelled, whatever its dates say', () => {
-    render(
-      <AssetRecords
-        policies={ok([policy({ status: 'CANCELLED' })])}
-        inspections={ok([])}
-        now={NOW}
-      />,
-    );
-    expect(within(screen.getByTestId('policy-list')).getByText('لغوشده')).toBeInTheDocument();
+  it.each([
+    ['CANCELLED', 'لغوشده'],
+    ['EXPIRED', 'منقضی'],
+  ] as const)('honours %s even when the policy dates are current', (status, label) => {
+    render(<AssetRecords policies={ok([policy({ status })])} inspections={ok([])} now={NOW} />);
+    const item = within(screen.getByTestId('policy-list')).getByRole('listitem');
+    expect(item).toHaveAttribute('data-window', status);
+    expect(within(item).getByText(label)).toBeInTheDocument();
+    expect(item).not.toHaveTextContent(/معتبر|روز مانده|امروز منقضی می‌شود|روز از انقضا گذشته/);
   });
 
   it('leaves out an amount the policy does not have', () => {

@@ -751,6 +751,24 @@ describe('reading', () => {
     expect(JSON.stringify(result.data)).not.toMatch(/DOC_SECRET|organizationId|assetId/);
   });
 
+  it.each(['ACTIVE', 'EXPIRED', 'CANCELLED'])('preserves the policy status %s', async (status) => {
+    const { impl } = answering([{ ...POLICY, status }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'OK',
+      data: [{ status }],
+    });
+  });
+
+  it.each(['SUSPENDED', 'active', 'ACTIVE ', null, undefined])(
+    'rejects the whole policy list for an unrecognised status %p',
+    async (status) => {
+      const { impl } = answering([POLICY, { ...POLICY, id: 'INS_2', status }]);
+      const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
+      expect(result.kind).toBe('MALFORMED');
+      expect(result).not.toHaveProperty('data');
+    },
+  );
+
   it('reads the inspections of this asset', async () => {
     const { impl, urls } = answering([INSPECTION]);
     const result = await withFetch(impl, () => fetchInspections(SESSION, ASSET));
