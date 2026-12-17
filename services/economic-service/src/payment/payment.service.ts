@@ -642,9 +642,15 @@ export class PaymentService {
   }
 
   private async requestRefund(request: RefundRequest): Promise<ConfirmedRefund> {
-    const expectedReference = request.providerReference;
+    // Snapshot the attempt before handing the mutable request to the adapter.
+    const { paymentIntentId, providerReference, idempotencyKey } = request;
     const reply = simulatedRefund.safeParse(await this.provider.refund(request));
-    if (!reply.success || reply.data.providerReference !== expectedReference) {
+    if (
+      !reply.success ||
+      reply.data.paymentIntentId !== paymentIntentId ||
+      reply.data.providerReference !== providerReference ||
+      reply.data.idempotencyKey !== idempotencyKey
+    ) {
       throw RastaError.internal('Inconsistent refund response');
     }
     return reply.data;

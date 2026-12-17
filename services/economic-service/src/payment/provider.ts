@@ -69,19 +69,15 @@ export interface CaptureResult {
   simulated: boolean;
 }
 
-export interface RefundRequest {
-  paymentIntentId: string;
-  providerReference: string;
+export interface RefundRequest extends RefundStatusQuery {
   amountMinor: bigint;
   currency: string;
-  idempotencyKey: string;
   reason: string;
 }
 
-export interface RefundResult {
+/** Both outcomes must echo all three identifiers of the original attempt (ADR-064). */
+export interface RefundResult extends RefundStatusQuery {
   outcome: 'REFUNDED' | 'FAILED';
-  /** Both outcomes must echo the requested payment reference exactly (ADR-064). */
-  providerReference: string;
   failureCode?: string;
   simulated: boolean;
 }

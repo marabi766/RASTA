@@ -90,10 +90,7 @@ export class MockPaymentProvider implements PaymentProvider {
   private readonly states = new Map<string, ProviderPaymentStatus>();
 
   /** Refund answers already given, by reference and idempotency key. */
-  private readonly refunds = new Map<
-    string,
-    { attempt: RefundStatusQuery; result: RefundResult }
-  >();
+  private readonly refunds = new Map<string, RefundResult>();
 
   /**
    * It cannot vouch for an absence (Codex on #164, HIGH 2). Its memory is one
@@ -172,38 +169,22 @@ export class MockPaymentProvider implements PaymentProvider {
 
     const dedupeKey = refundKey(request);
     const replayed = this.refunds.get(dedupeKey);
-    if (replayed) return replayed.result;
+    if (replayed) return { ...replayed };
 
     if (directive(request.providerReference, 'hang-refund')) {
       // Never answers, never refunds: what the provider call timeout is for.
       return new Promise<RefundResult>(() => undefined);
     }
 
-    const failure = directive(request.providerReference, 'fail-refund');
-    let result: RefundResult;
-    if (failure) {
-      result = {
-        outcome: 'FAILED',
-        providerReference: request.providerReference,
-        failureCode: failure,
-        simulated: true,
-      };
-    } else if (this.states.get(request.providerReference) === 'REFUNDED') {
-      result = {
-        outcome: 'FAILED',
-        providerReference: request.providerReference,
-        failureCode: ALREADY_REFUNDED,
-        simulated: true,
-      };
-    } else {
-      this.states.set(request.providerReference, 'REFUNDED');
-      result = {
-        outcome: 'REFUNDED',
-        providerReference: request.providerReference,
-        simulated: true,
-      };
-    }
-    this.refunds.set(dedupeKey, { attempt: refundAttempt(request), result });
+    const attempt = refundAttempt(request);
+    const failureCode =
+      directive(attempt.providerReference, 'fail-refund') ??
+      (this.states.get(attempt.providerReference) === 'REFUNDED' ? ALREADY_REFUNDED : undefined);
+    const result: RefundResult = failureCode
+      ? { ...attempt, outcome: 'FAILED', failureCode, simulated: true }
+      : { ...attempt, outcome: 'REFUNDED', simulated: true };
+    if (result.outcome === 'REFUNDED') this.states.set(attempt.providerReference, 'REFUNDED');
+    this.refunds.set(dedupeKey, { ...result });
     if (directive(request.providerReference, 'lose-refund')) {
       throw new Error('simulated lost provider response');
     }
@@ -219,11 +200,11 @@ export class MockPaymentProvider implements PaymentProvider {
    */
   async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     await this.delay();
-    const known = this.refunds.get(refundKey(query));
-    if (!known || known.attempt.paymentIntentId !== query.paymentIntentId) {
+    const result = this.refunds.get(refundKey(query));
+    if (!result || result.paymentIntentId !== query.paymentIntentId) {
       return { ...refundAttempt(query), refund: 'UNKNOWN', authoritative: false, simulated: true };
     }
-    const { attempt, result } = known;
+    const attempt = refundAttempt(result);
     if (result.outcome === 'REFUNDED') {
       return { ...attempt, refund: 'REFUNDED', authoritative: true, simulated: true };
     }

@@ -7,7 +7,9 @@ import type { RefundStatusResult } from './provider';
 const declineCode = z.enum([...MOCK_DIRECTIVE_CODES, 'REFUND_DECLINED']).optional();
 const evidence = {
   simulated: z.literal(true),
+  paymentIntentId: z.string().min(1),
   providerReference: z.string().regex(/^\S+$/),
+  idempotencyKey: z.string().min(1),
 };
 
 export const simulatedRefund = z
@@ -31,8 +33,6 @@ export function consistentRefundStatus({
 export const simulatedRefundStatus = z
   .strictObject({
     ...evidence,
-    paymentIntentId: z.string().min(1),
-    idempotencyKey: z.string().min(1),
     refund: z.enum(['REFUNDED', 'DECLINED', 'NOT_FOUND', 'UNKNOWN']),
     authoritative: z.boolean(),
     failureCode: z.string().optional(),

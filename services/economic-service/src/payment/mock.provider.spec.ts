@@ -205,7 +205,13 @@ describe('refund', () => {
       const first = { ...refundRequest, providerReference };
       const second = { ...first, idempotencyKey: 'another-key:refund' };
       const refunded = await mock.refund(first);
-      expect(refunded).toEqual({ outcome: 'REFUNDED', providerReference, simulated: true });
+      expect(refunded).toEqual({
+        outcome: 'REFUNDED',
+        paymentIntentId: first.paymentIntentId,
+        providerReference,
+        idempotencyKey: first.idempotencyKey,
+        simulated: true,
+      });
 
       if (operation === 'authorize') {
         expect(await mock.authorize(authorizeRequest)).toEqual(authorization);
@@ -216,6 +222,8 @@ describe('refund', () => {
       expect(await mock.refund(first)).toEqual(refunded);
       const declined = await mock.refund(second);
       expect(declined).toEqual({
+        paymentIntentId: second.paymentIntentId,
+        idempotencyKey: second.idempotencyKey,
         outcome: 'FAILED',
         failureCode: ALREADY_REFUNDED,
         providerReference,
@@ -284,8 +292,13 @@ describe('refund', () => {
       paymentIntentId: 'PAY_2',
       providerReference: 'mock_PAY_2_fail-refund:NOT_PERMITTED',
     };
-    expect((await fresh.refund(request)).outcome).toBe('FAILED');
-    expect(await fresh.refund(request)).toMatchObject({
+    const declined = await fresh.refund(request);
+    expect(await fresh.refund(request)).toEqual(declined);
+    expect(declined).toEqual({
+      paymentIntentId: request.paymentIntentId,
+      providerReference: request.providerReference,
+      idempotencyKey: request.idempotencyKey,
+      simulated: true,
       outcome: 'FAILED',
       failureCode: 'NOT_PERMITTED',
     });

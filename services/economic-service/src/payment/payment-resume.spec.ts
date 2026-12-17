@@ -24,7 +24,7 @@ import {
   PaymentService,
   REFUND_UNKNOWN,
 } from './payment.service';
-import type { PaymentProvider } from './provider';
+import type { PaymentProvider, RefundRequest } from './provider';
 
 const unresolvedTopUp = {
   code: 'BUSINESS_RULE_VIOLATION',
@@ -685,6 +685,12 @@ it('binds a captured top-up to its original balances across later wallet activit
 
 const simulated = { simulated: true, providerReference: 'mock_sample-intent' };
 
+const operatorAttempt = {
+  ...simulated,
+  paymentIntentId: 'sample-intent',
+  idempotencyKey: key + ':refund',
+};
+
 function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   const f = retry('purged', 'CAPTURED');
   Object.assign(f.intent, simulated);
@@ -710,7 +716,7 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     amountMinor: f.intent.amountMinor,
     balances: before,
   });
-  f.provider.refund.mockResolvedValue({ ...simulated, outcome });
+  f.provider.refund.mockResolvedValue({ ...operatorAttempt, outcome });
   f.ledger.reverse.mockResolvedValue({ id: f.reversal.id });
   const request = (actor = creator, reason = 'sample refund') =>
     runWithContext({ ...actor, roles: ['SYSTEM_ADMIN'] }, () =>
@@ -950,12 +956,41 @@ it.each([
   },
 );
 
+it('rejects a cached success when the mock actually refused this refund attempt', async () => {
+  const f = refundRetry('REFUNDED');
+  const mock = new MockPaymentProvider();
+  f.provider.refund.mockImplementation(async (request: RefundRequest) => {
+    const first = { ...request, idempotencyKey: `${key}:uncredited` };
+    const success = await mock.refund(first);
+    expect(success.outcome).toBe('REFUNDED');
+    await expect(mock.refund(request)).resolves.toMatchObject({
+      outcome: 'FAILED',
+      failureCode: ALREADY_REFUNDED,
+    });
+    return success;
+  });
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.intent.failureReason).toBe(REFUND_UNKNOWN);
+  expectUnresolved(f, 'REFUND');
+  expect(f.release).not.toHaveBeenCalled();
+});
+
+function refundReply(reply: unknown) {
+  const bindReference = topUpReply(reply);
+  return async ({ paymentIntentId, idempotencyKey }: RefundRequest): Promise<unknown> => {
+    const bound = await bindReference({ paymentIntentId });
+    return bound && typeof bound === 'object'
+      ? { paymentIntentId, idempotencyKey, ...bound }
+      : bound;
+  };
+}
+
 function uncreditedCapture(reply: unknown) {
   const f = freshTopUp();
   f.tx.transaction.create.mockRejectedValueOnce(
     RastaError.internal('sample capture write failure'),
   );
-  f.provider.refund.mockImplementation(topUpReply(reply));
+  f.provider.refund.mockImplementation(refundReply(reply));
   return f;
 }
 
@@ -976,6 +1011,7 @@ function expectUnresolved(
   expect(f.provider.refund).toHaveBeenCalledWith(
     expect.objectContaining({
       paymentIntentId: f.intent.id,
+      idempotencyKey: key + (kind === 'REFUND' ? ':refund' : ':uncredited'),
       providerReference: kind === 'REFUND' ? simulated.providerReference : `mock_${f.intent.id}`,
     }),
   );
@@ -984,6 +1020,24 @@ function expectUnresolved(
 }
 
 describe.each([
+  ...(['REFUNDED', 'FAILED'] as const).flatMap((outcome) => [
+    {
+      label: 'crossed attempt key for ' + outcome,
+      reply: { ...simulated, outcome, idempotencyKey: 'other-attempt' },
+    },
+    {
+      label: 'crossed intent for ' + outcome,
+      reply: { ...simulated, outcome, paymentIntentId: 'other-intent' },
+    },
+    {
+      label: 'missing attempt key for ' + outcome,
+      reply: { ...simulated, outcome, idempotencyKey: undefined },
+    },
+    {
+      label: 'missing intent for ' + outcome,
+      reply: { ...simulated, outcome, paymentIntentId: undefined },
+    },
+  ]),
   { label: 'unknown outcome', reply: { ...simulated, outcome: 'UNKNOWN' } },
   { label: 'missing outcome', reply: simulated },
   { label: 'missing reply', reply: undefined },
@@ -1022,7 +1076,7 @@ describe.each([
   it('preserves the operator hold through a same-key retry', async () => {
     const f = refundRetry('REFUNDED');
     const record = jest.spyOn(f.payments, 'recordRefund');
-    f.provider.refund.mockResolvedValue(reply);
+    f.provider.refund.mockImplementation(refundReply(reply));
     await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(f.keys.deleteMany).toHaveBeenCalledTimes(1);
     f.keys.create.mockResolvedValueOnce(undefined); // Reclaim the failed request.
@@ -1117,7 +1171,7 @@ it('keeps a balance race unresolved until a declined refund permits one successf
     .mockRejectedValueOnce(walletBalanceLimit(walletId))
     .mockRejectedValueOnce(walletBalanceLimit(walletId));
   f.provider.refund.mockImplementation(
-    topUpReply({ ...simulated, outcome: 'FAILED', failureCode: 'NOT_PERMITTED' }),
+    refundReply({ ...simulated, outcome: 'FAILED', failureCode: 'NOT_PERMITTED' }),
   );
   await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
   await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
@@ -1145,7 +1199,10 @@ it('keeps a balance race unresolved until a declined refund permits one successf
 
 it('closes a returned capture without credit on explicit simulated success', async () => {
   const f = uncreditedCapture({ ...simulated, outcome: 'REFUNDED' });
-  await expect(f.request()).resolves.toMatchObject({ status: 'FAILED' });
+  const receipt = await f.request();
+  expect(receipt).toMatchObject({ status: 'FAILED' });
+  await expect(f.request()).resolves.toEqual(receipt);
+  expect(f.provider.refund).toHaveBeenCalledTimes(1);
   expect(f.intent.status).toBe('FAILED');
   expect(f.reconciliation.recordOutcome).not.toHaveBeenCalled();
   expect(f.credit).not.toHaveBeenCalled();
@@ -1496,7 +1553,7 @@ describe('refund identity', () => {
     const f = refundRetry('REFUNDED');
     f.provider.refund.mockImplementation(async () => {
       f.intent.providerReference = 'mock_other';
-      return { ...simulated, outcome: 'REFUNDED' };
+      return { ...operatorAttempt, outcome: 'REFUNDED' };
     });
     await expect(f.request()).rejects.toBeInstanceOf(RastaError);
     expect(f.place).toHaveBeenCalledTimes(1);
@@ -1558,7 +1615,7 @@ describe('refund identity', () => {
       const f = refundRetry(outcome);
       f.provider.refund.mockImplementation(async () => {
         f.intent.provider = 'foreign';
-        return { outcome, simulated: true, providerReference: 'mock_sample-intent' };
+        return { ...operatorAttempt, outcome };
       });
       await expect(f.request()).rejects.toBeInstanceOf(RastaError);
       expect(f.place).toHaveBeenCalledTimes(1);
@@ -1627,7 +1684,7 @@ describe('refund identity', () => {
     const f = refundRetry('REFUNDED');
     f.provider.refund.mockImplementation(async () => {
       f.wallet.currency = 'USD';
-      return { outcome: 'REFUNDED', simulated: true, providerReference: 'mock_sample-intent' };
+      return { ...operatorAttempt, outcome: 'REFUNDED' };
     });
     await expect(f.request()).rejects.toBeInstanceOf(RastaError);
     expect(f.provider.refund).toHaveBeenCalledTimes(1);
