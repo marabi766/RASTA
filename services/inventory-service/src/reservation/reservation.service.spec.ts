@@ -5,7 +5,7 @@ import { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
 import { CommandRunner } from '../shared/command-runner';
 import { StockRepository, type StockItemRow } from '../stock/stock.repository';
-import { reserveStockSchema, type ReservationBatchView } from './dto';
+import { reserveStockSchema, type ReservationBatchView, type ReservationView } from './dto';
 import { ReservationExpiry } from './expiry';
 import { ReservationRepository } from './reservation.repository';
 import { ReservationService } from './reservation.service';
@@ -75,13 +75,19 @@ function setup(rows: StockItemRow[]) {
     backlog: false,
     backlogQuantity: 0,
   }));
-  const move = jest.spyOn(stock, 'move').mockImplementation(async (_, item, delta) => ({
-    ...first,
-    ...item,
-    reservedQuantity: delta.reserved,
-    availableQuantity: first.onHandQuantity - delta.reserved,
-    version: 2,
-  }));
+  const move = jest.spyOn(stock, 'move').mockImplementation(async (_, item, delta) => {
+    const row = rows.find((candidate) => candidate.id === item.id);
+    if (!row) throw new Error('Missing stock fixture');
+    const onHandQuantity = row.onHandQuantity + delta.onHand;
+    const reservedQuantity = row.reservedQuantity + delta.reserved;
+    return {
+      ...row,
+      onHandQuantity,
+      reservedQuantity,
+      availableQuantity: onHandQuantity - reservedQuantity,
+      version: row.version + 1,
+    };
+  });
   const insert = jest.spyOn(reservations, 'insert').mockImplementation(async (_, input) => ({
     ...input,
     status: 'ACTIVE' as const,
@@ -110,7 +116,21 @@ function setup(rows: StockItemRow[]) {
   };
   const reserve = (): Promise<ReservationBatchView> =>
     runWithContext(context, () => service.reserve(request, { fence, keyHash: 'test-hash' }));
-  return { reserve, lock, tx, candidates, expire, move, insert, movement, enqueue, fence };
+  return {
+    service,
+    reservations,
+    stock,
+    reserve,
+    lock,
+    tx,
+    candidates,
+    expire,
+    move,
+    insert,
+    movement,
+    enqueue,
+    fence,
+  };
 }
 
 describe('ReservationService.reserve under stock locks', () => {
@@ -146,6 +166,160 @@ describe('ReservationService.reserve under stock locks', () => {
       { stockItemId: first.id, quantity: 2, organizationId: acting.organizationId },
     ]);
     expect(p.enqueue).toHaveBeenCalledTimes(2);
+    expect(p.fence.complete).toHaveBeenCalledWith(p.tx, result);
+  });
+});
+
+const active = {
+  id: 'SRV_00000000000000000000000001',
+  organizationId: acting.organizationId,
+  holderOrganizationId: acting.organizationId,
+  stockItemId: first.id,
+  warehouseId: first.warehouseId,
+  quantity: 3,
+  orderReference: null,
+  status: 'ACTIVE' as const,
+  expiresAt: null,
+  commandKeyHash: 'reserve-hash',
+  createdAt: now,
+  createdBy: acting.userId,
+  createdCorrelationId: context.correlationId,
+  endedAt: null,
+  endedBy: null,
+  updatedAt: now,
+  version: 1,
+};
+const held = {
+  ...first,
+  reservedQuantity: active.quantity,
+  availableQuantity: first.onHandQuantity - active.quantity,
+};
+const otherWarehouse = 'WHS_00000000000000000000000002';
+const notFound = { status: 404, code: 'NOT_FOUND', message: 'StockReservation not found' };
+
+function setupEnd(kind: 'release' | 'issue') {
+  const p = setup([held, second]);
+  const find = jest.spyOn(p.reservations, 'find').mockResolvedValue(active);
+  const stockLock = jest.spyOn(p.stock, 'lock').mockResolvedValue(held);
+  const reservationLock = jest.spyOn(p.reservations, 'lock').mockResolvedValue(active);
+  const end = jest
+    .spyOn(p.reservations, 'end')
+    .mockImplementation(async (_, row, status, actor, at) => ({
+      ...active,
+      ...row,
+      status,
+      endedAt: at,
+      endedBy: actor,
+      updatedAt: at,
+      version: row.version + 1,
+    }));
+  const fence = {
+    hold: jest.fn(),
+    complete: jest.fn(async (_tx: unknown, result: ReservationView) => result),
+  };
+  const invoke = (): Promise<ReservationView> =>
+    runWithContext(context, () =>
+      p.service[kind](
+        active.id,
+        { expectedVersion: active.version },
+        { fence, keyHash: 'end-hash' },
+      ),
+    );
+  const expectRefused = async (): Promise<void> => {
+    await expect(invoke()).rejects.toMatchObject(notFound);
+    expect(p.candidates).not.toHaveBeenCalled();
+    expect(p.expire).not.toHaveBeenCalled();
+    expect(end).not.toHaveBeenCalled();
+    expect(p.insert).not.toHaveBeenCalled();
+    expect(p.move).not.toHaveBeenCalled();
+    expect(p.movement).not.toHaveBeenCalled();
+    expect(p.enqueue).not.toHaveBeenCalled();
+    expect(fence.complete).not.toHaveBeenCalled();
+  };
+  return { ...p, find, stockLock, reservationLock, end, fence, invoke, expectRefused };
+}
+
+const wrongIdentity = [
+  { id: 'SRV_00000000000000000000000002' },
+  { organizationId: 'ORG-B' },
+  { holderOrganizationId: 'ORG-B' },
+];
+
+describe.each(['release', 'issue'] as const)('ReservationService.%s', (kind) => {
+  it.each(wrongIdentity)(
+    'rejects a substituted lookup before key access or locks (%j)',
+    async (patch) => {
+      const p = setupEnd(kind);
+      p.find.mockResolvedValue({ ...active, ...patch });
+      await expect(p.service.assertCanEnd(active.id)).rejects.toMatchObject(notFound);
+      await p.expectRefused();
+      expect(p.find).toHaveBeenCalledWith(acting.organizationId, active.id);
+      expect(p.fence.hold).not.toHaveBeenCalled();
+      expect(p.stockLock).not.toHaveBeenCalled();
+      expect(p.reservationLock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([{ id: second.id }, { organizationId: 'ORG-B' }, { warehouseId: otherWarehouse }])(
+    'rejects a mismatched stock lock before locking the reservation (%j)',
+    async (patch) => {
+      const p = setupEnd(kind);
+      p.stockLock.mockResolvedValue({ ...held, ...patch });
+      await p.expectRefused();
+      expect(p.reservationLock).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([...wrongIdentity, { stockItemId: second.id }, { warehouseId: otherWarehouse }])(
+    'rejects a substituted reservation lock before expiry (%j)',
+    async (patch) => {
+      const p = setupEnd(kind);
+      p.reservationLock.mockResolvedValue({ ...active, ...patch });
+      await p.expectRefused();
+    },
+  );
+
+  it('ends the requested reservation and records the matching balance and event once', async () => {
+    const p = setupEnd(kind);
+    const result = await p.invoke();
+    const issue = kind === 'issue';
+    const status = issue ? 'CONSUMED' : 'RELEASED';
+    const onHandDelta = issue ? -active.quantity : 0;
+    expect(p.stockLock).toHaveBeenCalledWith(p.tx, acting.organizationId, held.id);
+    expect(p.reservationLock).toHaveBeenCalledWith(p.tx, acting.organizationId, active.id);
+    expect(p.candidates).toHaveBeenCalledWith(p.tx, held);
+    expect(p.expire).toHaveBeenCalledWith(p.tx, held, now, context.correlationId, 'command', []);
+    expect(p.end).toHaveBeenCalledWith(p.tx, active, status, acting.userId, now);
+    expect(result).toMatchObject({ id: active.id, status, version: 2 });
+    expect(p.movement).toHaveBeenCalledTimes(1);
+    expect(p.movement).toHaveBeenCalledWith(
+      p.tx,
+      expect.objectContaining({
+        reservationId: active.id,
+        commandKeyHash: 'end-hash',
+        type: issue ? 'ISSUE' : 'RELEASE',
+        onHandDelta,
+        reservedDelta: -active.quantity,
+        actor: acting.userId,
+        correlationId: context.correlationId,
+      }),
+    );
+    expect(p.enqueue).toHaveBeenCalledTimes(1);
+    expect(p.enqueue).toHaveBeenCalledWith(
+      p.tx,
+      expect.objectContaining({
+        eventName: issue ? 'STOCK_ISSUED' : 'STOCK_RELEASED',
+        aggregateId: held.id,
+        organizationId: acting.organizationId,
+        payload: expect.objectContaining({
+          reservationId: active.id,
+          stockItemId: held.id,
+          warehouseId: held.warehouseId,
+          onHandAfter: held.onHandQuantity + onHandDelta,
+          reservedAfter: 0,
+        }),
+      }),
+    );
     expect(p.fence.complete).toHaveBeenCalledWith(p.tx, result);
   });
 });
