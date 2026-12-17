@@ -38,6 +38,7 @@ import { toAggregationView, toDemandView } from './views';
 
 /** How many times a submission looks for or opens a window that another request keeps replacing. */
 const WINDOW_ATTEMPTS = 3;
+const INITIAL_WINDOW_VERSION = 1;
 const SUBMISSION_VERSION = 1;
 const submissionResponse = demandViewSchema.extend({
   id: prefixedIdSchema(ID_PREFIX.demandRequest),
@@ -645,17 +646,52 @@ export class DemandService {
     // The organization's setting in force, read in this transaction, or the environment defaults
     // (plan PR 3): the window keeps it whatever is recorded later.
     const snapshot = await this.settings.snapshotFor(tx, acting.organizationId);
+    // Nothing else can have joined or swept our uncommitted insert. Keep the expected row
+    // independent of the mutable dates and snapshot passed to the repository.
+    const closesAt = closingInstant(openedAt, snapshot.windowHours);
+    const expected: DemandAggregation = {
+      id,
+      organizationId: acting.organizationId,
+      productId,
+      status: INITIAL_AGGREGATION_STATE,
+      ...snapshot,
+      openedAt,
+      closesAt,
+      version: INITIAL_WINDOW_VERSION,
+      createdAt: openedAt,
+      updatedAt: openedAt,
+      totalQuantity: 0n,
+      demandCount: 0,
+      extensionCount: 0,
+      closedAt: null,
+      rfqId: null,
+      cancelledAt: null,
+      cancelledBy: null,
+      cancelReason: null,
+      demandsToFollow: 0,
+      demandIdsSha256: null,
+      endDigestState: null,
+      endDigestCursor: null,
+      endDigestCounted: 0,
+      sweepLeaseUntil: null,
+      sweepFence: null,
+      sweepAttempts: 0,
+      sweepNextAttemptAt: null,
+    };
     const inserted = await this.repository.openWindow(tx, {
       id,
       organizationId: acting.organizationId,
       productId,
-      openedAt,
-      closesAt: closingInstant(openedAt, snapshot.windowHours),
-      snapshot,
+      openedAt: new Date(openedAt),
+      closesAt: new Date(closesAt),
+      snapshot: { ...snapshot },
     });
     if (!inserted) return null;
     const window = await this.repository.lockWindow(tx, acting.organizationId, id);
     if (!window) throw RastaError.internal('Missing demand aggregation window');
-    return submissionWindow(window, acting, productId, id);
+    if (!isDeepStrictEqual(window, expected)) {
+      throw RastaError.internal('Inconsistent demand aggregation window');
+    }
+    return submissionWindow(expected, acting, productId, id);
   }
 }

@@ -569,7 +569,9 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
   'submission under lock: %s',
   (path) => {
     const key = 'test-submission-key';
-    const nextClosesAt = new Date('2026-01-03T00:00:00Z');
+    const nextClosesAt = new Date(
+      path === 'rollover' ? '2026-01-02T12:00:00Z' : '2026-01-03T00:00:00Z',
+    );
     const opens = path === 'open' || path === 'rollover';
     const ends = path === 'extend' || path === 'rollover';
     const open = {
@@ -581,14 +583,35 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
       totalQuantity: path === 'extend' ? 2n : issued.totalQuantity,
     };
 
+    // The first window uses configured defaults. A replacement takes the latest setting,
+    // even when it differs from both the defaults and the preceding window.
+    const defaults = { windowHours: 24, minQuantity: 100, shortfallPolicy: 'CLOSE' };
+    const current = { ...recordedSetting, windowHours: 12, version: 7 };
+    const selected =
+      path === 'open'
+        ? { ...defaults, settingVersion: null }
+        : {
+            windowHours: current.windowHours,
+            minQuantity: current.minQuantity,
+            shortfallPolicy: current.shortfallPolicy,
+            settingVersion: current.version,
+          };
+    const opening = ends ? open.closesAt : open.openedAt;
+    const deadline = ends ? nextClosesAt : open.closesAt;
+
     async function setup(mismatch?: Partial<DemandAggregation> | null) {
       const state = completedStore(submit, undefined, 201, toDemandView(demand));
-      const app = await startApp(procurementOnly, buyer, { store: state.store });
-      jest.mocked(app.get(AggregationSettingRepository).current).mockResolvedValue({
-        ...recordedSetting,
-        windowHours: open.windowHours,
-        shortfallPolicy: open.shortfallPolicy,
+      const app = await startApp(procurementOnly, buyer, {
+        store: state.store,
+        grants: {
+          PROCUREMENT_AGGREGATION_WINDOW_HOURS: String(defaults.windowHours),
+          PROCUREMENT_AGGREGATION_MIN_QUANTITY: String(defaults.minQuantity),
+          PROCUREMENT_AGGREGATION_SHORTFALL_POLICY: defaults.shortfallPolicy,
+        },
       });
+      jest
+        .mocked(app.get(AggregationSettingRepository).current)
+        .mockResolvedValue(path === 'open' ? null : current);
       // A bad initial lock must be rejected even before processing a due window.
       const now = ends || (path === 'join' && mismatch) ? open.closesAt : open.openedAt;
       const repo = Object.assign(jest.mocked(app.get(DemandRepository)), {
@@ -601,16 +624,30 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
         lockWindow: jest.fn(async (_tx: unknown, organizationId: string, id: string) =>
           mismatch === null
             ? null
-            : {
+            : ({
                 ...open,
+                ...selected,
                 organizationId,
                 id,
-                openedAt: now,
-                closesAt: ends ? nextClosesAt : open.closesAt,
+                openedAt: new Date(opening),
+                closesAt: new Date(deadline),
                 demandCount: 0,
                 totalQuantity: 0n,
+                version: 1,
+                createdAt: new Date(opening),
+                updatedAt: new Date(opening),
+                cancelledBy: null,
+                demandsToFollow: 0,
+                demandIdsSha256: null,
+                endDigestState: null,
+                endDigestCursor: null,
+                endDigestCounted: 0,
+                sweepLeaseUntil: null,
+                sweepFence: null,
+                sweepAttempts: 0,
+                sweepNextAttemptAt: null,
                 ...mismatch,
-              },
+              } satisfies DemandAggregation),
         ),
         aggregationAfter: jest.fn().mockResolvedValue({
           ...open,
@@ -664,7 +701,36 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
             ] as const,
           ]
         : []),
-      ...(opens ? [['missing inserted window', null] as const] : []),
+      ...(opens
+        ? ([
+            ['missing inserted window', null],
+            [
+              'substituted terms',
+              {
+                windowHours: 1,
+                minQuantity: 1,
+                closesAt: new Date(opening.getTime() + 3_600_000),
+              },
+            ],
+            ['wrong duration', { windowHours: 1 }],
+            ['wrong threshold', { minQuantity: 1 }],
+            ['wrong shortfall policy', { shortfallPolicy: 'EXTEND' }],
+            ['wrong setting version', { settingVersion: 2 }],
+            ['earlier opening', { openedAt: new Date(opening.getTime() - 1) }],
+            ['later deadline', { closesAt: new Date(deadline.getTime() + 1) }],
+            ['advanced version', { version: 2 }],
+            ['existing quantity', { totalQuantity: 1n }],
+            ['existing demand', { demandCount: 1 }],
+            ['prior extension', { extensionCount: 1 }],
+            ['pending follow-up', { demandsToFollow: 1 }],
+            ['partial digest', { endDigestCounted: 1 }],
+            ['prior sweep', { sweepAttempts: 1 }],
+            ['linked RFQ', { rfqId: issued.rfqId }],
+            ...(path === 'rollover'
+              ? [['lost setting version', { settingVersion: null }] as const]
+              : []),
+          ] as const)
+        : []),
     ] as const)('rejects %s without completing the claim', async (_label, mismatch) => {
       const { app, repo, end, enqueue, send, idempotencyKey, transaction } = await setup(mismatch);
       try {
@@ -771,6 +837,39 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
       }
     });
 
+    if (opens) {
+      it('rejects a deadline mutated during insertion and accepts a clean same-key retry', async () => {
+        const override: Partial<DemandAggregation> = {};
+        const { app, repo, enqueue, send, idempotencyKey, transaction } = await setup(override);
+        try {
+          repo.openWindow.mockImplementationOnce(
+            async (_tx: unknown, row: Parameters<DemandRepository['openWindow']>[1]) => {
+              row.closesAt.setTime(row.closesAt.getTime() - 1);
+              override.closesAt = row.closesAt;
+              return true;
+            },
+          );
+          await send().expect(500);
+          await expect(transaction.mock.results.at(-1)!.value).rejects.toMatchObject({
+            code: 'INTERNAL_ERROR',
+          });
+          expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+          const effects = [repo.insertDemand, repo.join, enqueue, idempotencyKey.updateMany];
+          for (const effect of effects) expect(effect).not.toHaveBeenCalled();
+
+          delete override.closesAt;
+          await send().expect(201);
+          for (const effect of effects) expect(effect).toHaveBeenCalledTimes(1);
+          expect(enqueue.mock.calls[0]![1].payload).toMatchObject({
+            aggregationId: repo.openWindow.mock.calls[1]![1].id,
+            closesAt: deadline.toISOString(),
+          });
+        } finally {
+          await app.close();
+        }
+      });
+    }
+
     if (path === 'open') {
       it('aborts when the database clock regresses after creation', async () => {
         const { app, repo, end, enqueue, send, now, idempotencyKey } = await setup();
@@ -807,8 +906,17 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
         expect(end).toHaveBeenCalledTimes(ends ? 1 : 0);
         expect(repo.openWindow).toHaveBeenCalledTimes(opens ? 1 : 0);
         const aggregationId = opens ? repo.openWindow.mock.calls[0]![1].id : open.id;
-        if (opens)
+        if (opens) {
+          expect(repo.openWindow).toHaveBeenCalledWith(client, {
+            id: aggregationId,
+            organizationId: buyer.organizationId,
+            productId: submit.productId,
+            openedAt: opening,
+            closesAt: deadline,
+            snapshot: selected,
+          });
           expect(repo.lockWindow).toHaveBeenCalledWith(client, buyer.organizationId, aggregationId);
+        }
         if (path === 'extend') expect(repo.aggregationAfter).toHaveBeenCalledWith(client, open);
         const scope = {
           organizationId: buyer.organizationId,
@@ -834,7 +942,7 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
             payload: expect.objectContaining({
               ...scope,
               aggregationOpened: opens,
-              closesAt: (ends ? nextClosesAt : open.closesAt).toISOString(),
+              closesAt: deadline.toISOString(),
             }),
           }),
         );
