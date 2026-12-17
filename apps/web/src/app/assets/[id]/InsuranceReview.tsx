@@ -221,10 +221,9 @@ function OfferReview({
   const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
   const simulated =
     state.kind === 'SIMULATED' &&
-    !renewal &&
     choices.includes(state.sample) &&
     (!chooseOffer || state.sample === selected);
-  const confirmation = !renewal && (reviewed || state.kind === 'RETRY') && state.confirmation;
+  const confirmation = (reviewed || state.kind === 'RETRY') && state.confirmation;
   const groupId = useId();
   return (
     <div dir="rtl" className="flex flex-col gap-3">
@@ -301,6 +300,7 @@ function OfferReview({
             {simulated && (
               <Alert tone="info">
                 هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.
+                {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
               </Alert>
             )}
             <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
@@ -323,7 +323,9 @@ function OfferReview({
             <Button type="submit">
               {state.kind === 'RETRY'
                 ? 'تلاش دوباره برای همان شبیه‌سازی'
-                : 'تأیید شبیه‌سازی پیشنهاد'}
+                : renewal
+                  ? 'تأیید شبیه‌سازی تمدید'
+                  : 'تأیید شبیه‌سازی پیشنهاد'}
             </Button>
           </form>
         )}

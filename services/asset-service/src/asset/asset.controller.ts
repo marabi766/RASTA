@@ -207,7 +207,7 @@ export class AssetController {
   @ApiOperation({
     summary: 'Compare sample third-party premiums and deductibles in IRR (fixtures only)',
     description:
-      'For new sales, includeOverlap=true adds coverageOverlap=true when active coverage of the same type and ownership generation overlaps the sample. This warning leaves offers available. With renewalPolicyId instead, requires an active third-party policy in the expiry warning period. The 365-day sample starts at the first UTC midnight at or after expiry. Ineligible or overlapping renewals return 422. No issuance, renewal or payment.',
+      'For new sales, includeOverlap=true adds coverageOverlap=true when active coverage of the same type and ownership generation overlaps the sample. This warning leaves offers available. With renewalPolicyId instead, requires an active third-party policy in the expiry warning period. The 365-day sample starts at the first UTC midnight at or after expiry. With bindOwnership=true a renewal quote includes an opaque ownershipBinding for fixture confirmation. Ineligible or overlapping renewals return 422. No issuance, renewal or payment.',
   })
   @ApiOkResponse({ schema: toJsonSchema(insuranceQuoteResponseSchema) as SchemaObject })
   insuranceQuotes(
@@ -219,6 +219,7 @@ export class AssetController {
       query.renewalPolicyId,
       undefined,
       query.includeOverlap === 'true',
+      query.bindOwnership === 'true',
     );
   }
 
@@ -230,7 +231,7 @@ export class AssetController {
   @ApiOperation({
     summary: 'Simulate a reviewed offer or check renewal status using fixtures only',
     description:
-      'Submit the exact window and available offer from insurance-quotes. For a new sale optionally include receipt BOUND_V1 to bind a SIMULATED receiptProof to the caller, organization, asset, key, reference and reviewed terms. For renewal include renewalPolicyId, ownershipGeneration and operation RENEWAL_SIMULATION. To check a timeout repeat the reviewed renewal with operation RENEWAL_STATUS. Status never dispatches. Use the same Idempotency-Key for retries and status. Stale selections return 422. A different caller or selection on that key returns 409. SIMULATED is a fixture receipt only. UNVERIFIED means no confirmed reply. Neither result issues a policy, creates coverage or collects payment.',
+      'Submit the exact window and available offer from insurance-quotes. For a new sale optionally include receipt BOUND_V1 to bind a SIMULATED receiptProof to the caller, organization, asset, key, reference and reviewed terms. For renewal include renewalPolicyId, operation RENEWAL_SIMULATION and the reviewed ownershipBinding with receipt BOUND_V1. Renewal proofs additionally bind the policy and ownershipBinding. Legacy generation-based commands omit receipt. To check a timeout repeat the reviewed renewal with operation RENEWAL_STATUS. Status never dispatches. Use the same Idempotency-Key for retries and status. Stale selections return 422. A different caller or selection on that key returns 409. SIMULATED is a fixture receipt only. UNVERIFIED means no confirmed reply. Neither result issues a policy, creates coverage or collects payment.',
   })
   @ApiOkResponse({
     schema: simulationResponseSchema.toJSONSchema({ target: 'openapi-3.0' }) as SchemaObject,

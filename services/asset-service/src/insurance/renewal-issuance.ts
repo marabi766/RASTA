@@ -8,7 +8,7 @@ import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import type { InsuranceService } from './insurance.service';
 import { NewSaleAttemptStore, simulationSchema, type Simulation } from './new-sale-attempt-store';
-import { insuranceQuoteQuerySchema } from './insurance-quotes';
+import { insuranceQuoteQuerySchema, ownershipBindingSchema } from './insurance-quotes';
 import {
   FixtureIssuanceAdapter,
   FixtureNewSaleProvider,
@@ -23,15 +23,20 @@ const renewalSchema = fixtureCommandSchema.extend({
   ownershipGeneration: z.int32().nonnegative(),
 });
 
+const boundRenewalSchema = renewalSchema.omit({ ownershipGeneration: true }).extend({
+  ownershipBinding: ownershipBindingSchema,
+});
+const renewalCommand = z.union([renewalSchema, boundRenewalSchema]);
+
 // ADR-046: isolated fixture only. No issuance, policy write, event or payment.
 export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter {
   protected async prepare(input: unknown): Promise<PreparedSimulation> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
-    const { data } = renewalSchema.safeParse(input);
+    const { data } = renewalCommand.safeParse(input);
     if (!data) throw RastaError.validation([], 'Invalid renewal selection');
     const { idempotencyKey, ...review } = data;
-    const { assetId, renewalPolicyId, ownershipGeneration, selection } = review;
+    const { assetId, renewalPolicyId, selection } = review;
     const key = requiredIdempotencyKey(idempotencyKey);
     const scope = hashRequest({ organizationId, key });
     const requestHash = hashRequest({ scope, userId, ...review });
@@ -42,7 +47,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter {
       const current = await this.insurance.compareQuotes(
         assetId,
         renewalPolicyId,
-        ownershipGeneration,
+        'ownershipBinding' in review ? review.ownershipBinding : review.ownershipGeneration,
       );
       this.assertFresh(current, selection);
     };
@@ -77,6 +82,10 @@ const renewalBody = renewalSchema.omit({ assetId: true, idempotencyKey: true }).
 export const simulationRequestSchema = z.union([
   insuranceSimulationBodySchema.extend({ selection, receipt: z.literal('BOUND_V1').optional() }),
   renewalBody,
+  renewalBody.omit({ ownershipGeneration: true }).extend({
+    ownershipBinding: ownershipBindingSchema,
+    receipt: z.literal('BOUND_V1'),
+  }),
 ]);
 export type SimulationRequest = z.infer<typeof simulationRequestSchema>;
 export const simulationResponseSchema = z.union([
@@ -132,38 +141,54 @@ export class InsuranceSimulations {
     body: SimulationRequest,
     token?: string,
   ): Promise<SimulationResponse> {
-    if (!('operation' in body)) {
-      if (!body.receipt)
-        return this.insurance.simulateNewSale(assetId, idempotencyKey, body.selection);
-      if (!token) throw RastaError.unauthenticated('Missing bearer token');
-      const result = await this.insurance.simulateNewSale(assetId, idempotencyKey, body.selection);
-      if (result.status !== 'SIMULATED') return result;
+    const bound = 'receipt' in body && body.receipt === 'BOUND_V1';
+    if (bound && !token) throw RastaError.unauthenticated('Missing bearer token');
+    const result =
+      'operation' in body
+        ? await this.runRenewal(assetId, idempotencyKey, body)
+        : await this.insurance.simulateNewSale(assetId, idempotencyKey, body.selection);
+    if (!bound || !token || result.status !== 'SIMULATED') return result;
 
-      // Bind only a confirmed outcome. The credential and proof stay out of the
-      // provider command, durable attempt and audit, including on replay.
-      const { sample, window, offer } = body.selection;
-      const receiptProof = createHmac('sha256', token)
-        .update(
-          JSON.stringify([
-            'rasta:insurance-simulation:v1',
-            getOrganizationId(),
-            assetId,
-            idempotencyKey,
-            result.reference,
-            sample,
-            window.coverage,
-            window.validFrom,
-            window.validTo,
-            offer.currency,
-            offer.premiumMinor,
-            offer.deductibleMinor,
-          ]),
-        )
-        .digest('base64url');
-      return { ...result, receiptProof };
-    }
-    const { operation, ...review } = body;
-    const command = { assetId, idempotencyKey, ...review };
+    // Bind only a confirmed outcome. The credential and proof stay out of the
+    // provider command, durable attempt and audit, including on replay.
+    const { sample, window, offer } = body.selection;
+    const receiptProof = createHmac('sha256', token)
+      .update(
+        JSON.stringify([
+          'rasta:insurance-simulation:v1',
+          getOrganizationId(),
+          assetId,
+          idempotencyKey,
+          result.reference,
+          sample,
+          window.coverage,
+          window.validFrom,
+          window.validTo,
+          offer.currency,
+          offer.premiumMinor,
+          offer.deductibleMinor,
+          ...('ownershipBinding' in body ? [body.renewalPolicyId, body.ownershipBinding] : []),
+        ]),
+      )
+      .digest('base64url');
+    return { ...result, receiptProof };
+  }
+
+  private async runRenewal(
+    assetId: string,
+    idempotencyKey: string,
+    body: Extract<SimulationRequest, { operation: string }>,
+  ): Promise<Simulation> {
+    const { operation, selection, renewalPolicyId } = body;
+    const command = {
+      assetId,
+      idempotencyKey,
+      selection,
+      renewalPolicyId,
+      ...('ownershipBinding' in body
+        ? { ownershipBinding: body.ownershipBinding }
+        : { ownershipGeneration: body.ownershipGeneration }),
+    };
     const { userId, organizationId, requestId, correlationId } = getContext();
     let result: Simulation | undefined;
     try {

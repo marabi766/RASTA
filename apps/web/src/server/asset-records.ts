@@ -272,8 +272,14 @@ export function canPreviewRenewal(policy: InsurancePolicySummary, now: Date): bo
   );
 }
 
-const quoteResponseSchema = insuranceComparisonSchema.extend({
+const publicQuoteSchema = insuranceComparisonSchema.extend({
   coverageOverlap: z.literal(true).optional(),
+});
+const quoteResponseSchema = publicQuoteSchema.extend({
+  ownershipBinding: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/)
+    .optional(),
 });
 type InsuranceQuoteResponse = z.infer<typeof quoteResponseSchema>;
 
@@ -325,7 +331,8 @@ export function insuranceComparisonSchemaFor(
   clock: () => Date,
   renewal?: InsurancePolicySummary,
 ): typeof quoteResponseSchema {
-  return quoteResponseSchema.refine(({ window, coverageOverlap }) => {
+  return quoteResponseSchema.refine(({ window, coverageOverlap, ownershipBinding }) => {
+    if (!renewal && ownershipBinding) return false;
     const now = clock();
     if (renewal && (coverageOverlap || !canPreviewRenewal(renewal, now))) return false;
     const expected = renewal
@@ -352,7 +359,7 @@ async function readInsuranceQuotes(
   if (!insuranceEnabled()) return undefined;
   if (renewal && !canPreviewRenewal(renewal, new Date())) return { kind: 'NOT_FOUND' };
   const query = renewal
-    ? `?renewalPolicyId=${encodeURIComponent(renewal.id)}`
+    ? `?renewalPolicyId=${encodeURIComponent(renewal.id)}&bindOwnership=true`
     : '?includeOverlap=true';
   return readFromGateway(
     session,
@@ -380,7 +387,7 @@ const reviewSelection = z.object({
 type Sample = z.infer<typeof reviewSelection>['sample'];
 const simulationSelection = reviewSelection
   .pick({ assetId: true, sample: true, terms: true })
-  .extend({ submissionId: z.uuidv4() });
+  .extend({ submissionId: z.uuidv4(), renewalPolicyId: policyId.nullable().prefault(null) });
 const simulationReceipt = z.union([
   z.strictObject({
     status: z.literal('SIMULATED'),
@@ -411,7 +418,7 @@ export interface InsuranceReviewForm {
   };
 }
 
-export type InsuranceQuoteRead = ReadResult<InsuranceQuoteResponse> & {
+export type InsuranceQuoteRead = ReadResult<z.infer<typeof publicQuoteSchema>> & {
   readonly review?: InsuranceReviewForm;
 };
 
@@ -465,7 +472,7 @@ function termsDigest(
         data.window,
         original ? { ...offer, ...original } : offer,
         // Keep the two empty date slots for existing new-policy selections.
-        ...(renewal ? [currentTerms(renewal)] : [null, null]),
+        ...(renewal ? [currentTerms(renewal), data.ownershipBinding] : [null, null]),
         ...(data.coverageOverlap ? [data.coverageOverlap] : []),
       ]),
     )
@@ -478,12 +485,18 @@ export async function fetchInsuranceQuotes(
   renewal?: InsurancePolicySummary,
 ): Promise<InsuranceQuoteRead | undefined> {
   const result = await readInsuranceQuotes(session, assetId, renewal);
+  if (result?.kind !== 'OK') return result;
+  // The binding stays on the server. Only its digest belongs in a signed form.
+  const { source, window, offers, coverageOverlap } = result.data;
+  const comparison = {
+    ...result,
+    data: { source, window, offers, ...(coverageOverlap && { coverageOverlap }) },
+  };
   if (
-    result?.kind !== 'OK' ||
     !assetIdSchema.safeParse(assetId).success ||
     !canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
   )
-    return result;
+    return comparison;
 
   const renewalPolicyId = renewal?.id ?? null;
   const tokens: InsuranceReviewForm['tokens'] = {};
@@ -504,10 +517,9 @@ export async function fetchInsuranceQuotes(
       webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
     );
   }
-  if (!Object.keys(tokens).length) return result;
-  const { window, offers } = result.data;
+  if (!Object.keys(tokens).length) return comparison;
   return {
-    ...result,
+    ...comparison,
     review: {
       assetId,
       renewalPolicyId,
@@ -540,6 +552,23 @@ export type InsuranceSimulationResult =
 export type InsuranceReviewResult =
   ReviewFailure | ({ kind: 'REVIEWED'; confirmation?: string } & ReviewedTerms);
 
+async function freshReviewContext(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+): Promise<{ kind: 'OK'; renewal?: InsurancePolicySummary } | { kind: 'UNAVAILABLE' } | undefined> {
+  // Never downgrade a missing or ambiguous renewal to a new-policy quote.
+  let renewal: InsurancePolicySummary | undefined;
+  if (renewalPolicyId !== null) {
+    const policies = await fetchInsurancePolicies(session, assetId);
+    if (policies?.kind === 'FORBIDDEN' || policies?.kind === 'NOT_FOUND') return undefined;
+    const policy = uniquePolicy(policies, renewalPolicyId);
+    if (!policy || !canPreviewRenewal(policy, new Date())) return { kind: 'UNAVAILABLE' };
+    renewal = policy;
+  }
+  return { kind: 'OK', renewal };
+}
+
 export async function reviewInsuranceQuote(
   session: WebSession,
   assetId: string,
@@ -556,15 +585,9 @@ export async function reviewInsuranceQuote(
     // Unverified form arguments must never become a recovery URL.
     return undefined;
   }
-  // Never downgrade a missing or ambiguous renewal to a new-policy quote.
-  let renewal: InsurancePolicySummary | undefined;
-  if (selection.renewalPolicyId !== null) {
-    const policies = await fetchInsurancePolicies(session, selection.assetId);
-    if (policies?.kind === 'FORBIDDEN' || policies?.kind === 'NOT_FOUND') return undefined;
-    const policy = uniquePolicy(policies, selection.renewalPolicyId);
-    if (!policy || !canPreviewRenewal(policy, new Date())) return { kind: 'UNAVAILABLE' };
-    renewal = policy;
-  }
+  const fresh = await freshReviewContext(session, assetId, renewalPolicyId);
+  if (!fresh || fresh.kind !== 'OK') return fresh;
+  const { renewal } = fresh;
   // The scoped quote GET checks current ownership and overlaps again after the list read.
   const result = await readInsuranceQuotes(session, selection.assetId, renewal);
   if (result?.kind === 'FORBIDDEN' || result?.kind === 'NOT_FOUND') return undefined;
@@ -581,13 +604,13 @@ export async function reviewInsuranceQuote(
     return { kind: 'CHANGED' };
   }
   const reviewed = { kind: 'REVIEWED' as const, sample, window: result.data.window, offer };
-  if (renewal) return reviewed;
+  if (renewal && !result.data.ownershipBinding) return reviewed;
   return {
     ...reviewed,
     confirmation: signPayload(
       session,
       SIMULATION_PURPOSE,
-      { assetId, sample, terms: selection.terms, submissionId: randomUUID() },
+      { assetId, renewalPolicyId, sample, terms: selection.terms, submissionId: randomUUID() },
       webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
     ),
   };
@@ -596,28 +619,51 @@ export async function reviewInsuranceQuote(
 export async function confirmInsuranceSimulation(
   session: WebSession,
   assetId: string,
+  renewalPolicyId: string | null,
   token: unknown,
 ): Promise<InsuranceSimulationResult | undefined> {
   if (typeof token !== 'string' || !canRecordAssetCompliance(sessionWriteRoles(session) ?? []))
     return undefined;
   const selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
   const organizationId = actingOrganizationId(session);
-  if (!selection || selection.assetId !== assetId || organizationId === null) return undefined;
+  if (
+    !selection ||
+    selection.assetId !== assetId ||
+    selection.renewalPolicyId !== renewalPolicyId ||
+    organizationId === null
+  )
+    return undefined;
 
   // Rebuild the command from a scoped read. The signed digest also covers overlap.
-  const quotes = await readInsuranceQuotes(session, assetId);
+  const fresh = await freshReviewContext(session, assetId, renewalPolicyId);
+  if (!fresh || fresh.kind !== 'OK') return fresh;
+  const { renewal } = fresh;
+  const quotes = await readInsuranceQuotes(session, assetId, renewal);
   if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
   const retry = { kind: 'RETRY' as const, confirmation: token };
   if (quotes.kind !== 'OK') return retry;
   const { sample, terms, submissionId } = selection;
   const offer = quotes.data.offers[sample];
-  if (offer.status !== 'AVAILABLE' || termsDigest(quotes.data, sample) !== terms)
+  const { ownershipBinding } = quotes.data;
+  if (
+    offer.status !== 'AVAILABLE' ||
+    (renewal && !ownershipBinding) ||
+    termsDigest(quotes.data, sample, renewal) !== terms
+  )
     return { kind: 'CHANGED' };
 
   const reviewed = { sample, window: quotes.data.window, offer };
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
-    body: { selection: { kind: 'REVIEWED', ...reviewed }, receipt: 'BOUND_V1' },
+    body: {
+      selection: { kind: 'REVIEWED', ...reviewed },
+      receipt: 'BOUND_V1',
+      ...(renewal && {
+        operation: 'RENEWAL_SIMULATION',
+        renewalPolicyId: renewal.id,
+        ownershipBinding,
+      }),
+    },
     submissionId,
     schema: simulationReceipt,
     mapping: { paths: {} },
@@ -643,6 +689,7 @@ export async function confirmInsuranceSimulation(
             offer.currency,
             offer.premiumMinor,
             offer.deductibleMinor,
+            ...(renewal ? [renewal.id, ownershipBinding] : []),
           ]),
         )
         .digest('base64url');

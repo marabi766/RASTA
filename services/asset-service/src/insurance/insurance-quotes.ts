@@ -19,13 +19,17 @@ export const INSURANCE_QUOTE_ROLES = [
 export const insuranceQuoteQuerySchema = z
   .strictObject({
     renewalPolicyId: seedIdSchema(ID_PREFIXES.insurancePolicy).optional(),
+    bindOwnership: z.literal('true').optional(),
     includeOverlap: z.literal('true').optional(),
   })
-  .refine(({ renewalPolicyId, includeOverlap }) => !renewalPolicyId || !includeOverlap);
+  .refine(({ renewalPolicyId, includeOverlap, bindOwnership }) =>
+    renewalPolicyId ? !includeOverlap : !bindOwnership,
+  );
 export type InsuranceQuoteQuery = z.infer<typeof insuranceQuoteQuerySchema>;
 
-// Keep the fixture and issuance contracts unchanged. Only the comparison read can add a warning.
+export const ownershipBindingSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 export const insuranceQuoteResponseSchema = insuranceComparisonSchema.extend({
+  ownershipBinding: ownershipBindingSchema.optional(),
   coverageOverlap: z.literal(true).optional(),
 });
 export type InsuranceQuoteResponse = z.infer<typeof insuranceQuoteResponseSchema>;

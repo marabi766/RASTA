@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { z } from 'zod';
@@ -265,17 +266,26 @@ export class InsuranceService {
   async compareQuotes(
     assetId: string,
     renewalPolicyId?: string,
-    reviewedGeneration?: number,
+    reviewedOwnership?: number | string,
     includeOverlap = false,
+    bindOwnership = false,
   ): Promise<InsuranceQuoteResponse> {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
+    const needsBinding = bindOwnership || typeof reviewedOwnership === 'string';
     const asset = await this.repository.client.asset.findFirst({
       where: { id: assetId, organizationId, deletedAt: null },
       select: {
         organizationId: true,
         status: true,
         ownershipGeneration: true,
+        ...(needsBinding && {
+          transfers: {
+            where: { organizationId, assetId },
+            select: { id: true },
+            orderBy: { id: 'asc' as const },
+          },
+        }),
         policies:
           renewalPolicyId === undefined && !includeOverlap
             ? false
@@ -311,7 +321,7 @@ export class InsuranceService {
 
     // A policy may follow the vehicle (Q-66). A reviewed renewal must still
     // belong to the same ownership episode as the quote, even after a return.
-    if (reviewedGeneration !== undefined && reviewedGeneration !== asset.ownershipGeneration) {
+    if (typeof reviewedOwnership === 'number' && reviewedOwnership !== asset.ownershipGeneration) {
       throw RastaError.notFound('Asset', assetId);
     }
     const policies = asset.policies.filter(
@@ -337,7 +347,37 @@ export class InsuranceService {
           : 'Policy is not eligible for a renewal comparison.',
       );
     }
-    return quotes.compareWindow(decision.window);
+    const comparison = quotes.compareWindow(decision.window);
+    if (!needsBinding) return comparison;
+
+    // Transfer history moves with the asset (ADR-012). Each change appends one
+    // unique ID, even on a return at the same timestamp. Refuse a torn read.
+    // Hash the IDs instead of the easily enumerable generation counter.
+    if (asset.transfers?.length !== asset.ownershipGeneration) {
+      throw RastaError.notFound('Asset', assetId);
+    }
+    const ownershipBinding = createHash('sha256')
+      .update(
+        JSON.stringify([
+          'rasta:insurance-ownership:v1',
+          organizationId,
+          getContext().userId,
+          assetId,
+          renewalPolicyId,
+          asset.transfers.map(({ id }) => id),
+        ]),
+      )
+      .digest('base64url');
+    if (typeof reviewedOwnership === 'string') {
+      const provided = Buffer.from(reviewedOwnership);
+      if (
+        provided.length !== ownershipBinding.length ||
+        !timingSafeEqual(provided, Buffer.from(ownershipBinding))
+      ) {
+        throw RastaError.notFound('Asset', assetId);
+      }
+    }
+    return bindOwnership ? { ...comparison, ownershipBinding } : comparison;
   }
 
   private renewalDecision(
