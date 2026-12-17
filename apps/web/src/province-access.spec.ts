@@ -46,6 +46,67 @@ function restart(...modules: ProvinceModule[]): void {
 
 afterEach(() => jest.restoreAllMocks());
 
+describe('anonymous discovery', () => {
+  const path = '/procurement/discovery';
+  const tag = 'abcdefghijklmnop';
+  it.each([
+    ['GET', '', ''],
+    ['HEAD', '?view=buyer&cursor=next&returnTo=//other.test', ''],
+    [
+      'GET',
+      `?ctx=${tag}&cursor=next&view=supplier&extra=omit`,
+      `?view=supplier&cursor=next&ctx=${tag}`,
+    ],
+    ['GET', `?ctx=${tag}&ctx=${tag}&view=buyer`, ''],
+    ['GET', '?ctx=invalid&view=buyer', ''],
+    ['GET', `?ctx=${tag}&view=buyer&view=supplier&cursor=a&cursor=b`, ''],
+  ])('redirects %s %s before streaming', async (method, query, retained) => {
+    restart('procurement', 'rfq');
+    const { middleware } = await import('./middleware');
+    const response = await middleware(
+      new NextRequest('https://proxy.test' + path + query, { method }),
+    );
+    expect(response.status).toBe(307);
+    expect(response.headers.get('location')).toBe(
+      origin + '/login?returnTo=' + encodeURIComponent(path + retained),
+    );
+    expect(response.headers.get('cache-control')).toContain('no-store');
+    expect(response.headers.get('content-security-policy')).toBeTruthy();
+    expect(response.headers.has('x-middleware-next')).toBe(false);
+  });
+
+  it.each([
+    ['parts', ''],
+    ['procurement', '?view=buyer'],
+    ['procurement', '?view=aggregations&view=supplier'],
+    ['procurement', '?view=aggregations&view=aggregations'],
+    ['procurement', '?view=unknown'],
+  ] as const)('hides disabled views before login for %s %s', async (enabled, query) => {
+    restart(enabled);
+    const { middleware } = await import('./middleware');
+    const response = await middleware(new NextRequest(origin + path + query));
+    expect(response.status).toBe(404);
+    expect(response.headers.has('location')).toBe(false);
+    expect(response.headers.get('cache-control')).toContain('no-store');
+    expect(await response.text()).toContain('dir="rtl"');
+  });
+
+  it('clears an ended session when redirecting to login for aggregation only', async () => {
+    restart('procurement');
+    const { middleware } = await import('./middleware');
+    const response = await middleware(
+      new NextRequest(origin + path + '?view=aggregations', {
+        headers: { cookie: SESSION_COOKIE + '=invalid' },
+      }),
+    );
+    expect(response.status).toBe(307);
+    expect(response.headers.get('location')).toBe(
+      origin + '/login?returnTo=' + encodeURIComponent(path),
+    );
+    expect(response.cookies.get(SESSION_COOKIE)?.value).toBe('');
+  });
+});
+
 it.each([
   {
     modules: ['parts', 'procurement'],
@@ -540,8 +601,10 @@ it('preserves an unresolved demand across a restart that disables retries and re
   if (prior.kind !== 'PENDING') throw new Error('expected a held demand');
   const token = enabled.releaseToken(session, scope, prior.request);
   const disabled = await boot('parts');
-  await expect(disabled.submitDemandRequest(IDLE_DEMAND_FORM, form)).resolves.toMatchObject({
-    kind: 'NOT_CHECKED',
+  // Revoking the aggregation grant refuses the retry before reserving storage.
+  await expect(disabled.submitDemandRequest(IDLE_DEMAND_FORM, form)).resolves.toEqual({
+    kind: 'REFUSED',
+    reason: 'SUBMISSION',
   });
   expect(await disabled.readUnresolved(session, scope)).toEqual({ kind: 'UNAVAILABLE' });
   expect(await disabled.releaseUnresolved(session, scope, token)).toBe('UNAVAILABLE');
