@@ -1418,6 +1418,13 @@ describe('supplier invitation scope', () => {
   const [invitation] = invitationRows(first);
   const [other] = invitationRows(second);
   const list = '/v1/rfqs?side=SUPPLIER';
+  const closedFirst = buyerRow(closed);
+  const closedSecond = {
+    ...second,
+    status: closedFirst.status,
+    closedAt: closedFirst.closedAt,
+    version: closedFirst.version,
+  };
 
   // Exercise the real cross-tenant queries and projection. The synthetic database can
   // return unrelated rows even for a correct predicate.
@@ -1494,6 +1501,55 @@ describe('supplier invitation scope', () => {
       expect(response.body.code).toBe('INTERNAL_ERROR');
       expect(response.body).not.toHaveProperty('items');
       expect(db.rfqCriterion.findMany).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    { position: 'visible', rows: [first, closedSecond] },
+    { position: 'lookahead', rows: [closedFirst, second] },
+  ])(
+    'rejects the page when the $position RFQ closes after the invitation query',
+    async ({ rows }) => {
+      const { app, db, client } = await setup();
+      try {
+        db.rfq.findMany.mockResolvedValueOnce(rows);
+        db.rfqCriterion.findMany.mockResolvedValueOnce(criterionRows(second));
+        const response = await client
+          .get(list)
+          .query({ status: 'PUBLISHED', limit: 1 })
+          .expect(500);
+        expect(response.body.code).toBe('INTERNAL_ERROR');
+        expect(response.body).not.toHaveProperty('items');
+        expect(response.body).not.toHaveProperty('nextCursor');
+        expect(db.rfqCriterion.findMany).not.toHaveBeenCalled();
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it.each([
+    { scope: 'filtered', filter: { status: 'CLOSED' }, lookahead: closedFirst },
+    { scope: 'unfiltered', filter: {}, lookahead: first },
+  ])('keeps a valid $scope supplier page redacted', async ({ filter, lookahead }) => {
+    const { app, db, client } = await setup();
+    try {
+      db.rfq.findMany.mockResolvedValueOnce([lookahead, closedSecond]);
+      db.rfqCriterion.findMany.mockResolvedValueOnce(criterionRows(closedSecond));
+      const page = await client
+        .get(list)
+        .query({ ...filter, limit: 1 })
+        .expect(200);
+      const pairs = [second, first].map(({ organizationId, id }) => ({ organizationId, id }));
+      expect(db.rfq.findMany).toHaveBeenCalledWith({ where: { ...filter, OR: pairs } });
+      expect(page.body.nextCursor).toBe(second.id);
+      expect(page.body.items).toMatchObject([
+        { id: second.id, status: 'CLOSED', criteria: secondCriteria },
+      ]);
+      expect(page.body.items[0]).not.toHaveProperty('invitedSupplierOrganizationIds');
+      expect(page.body.items[0]).not.toHaveProperty('cancelReason');
     } finally {
       await app.close();
     }

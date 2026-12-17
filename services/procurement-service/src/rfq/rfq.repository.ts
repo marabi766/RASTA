@@ -288,6 +288,7 @@ export class RfqRepository {
         }
         const rows = await this.prisma.client.rfq.findMany({
           where: {
+            ...(filter.status !== undefined ? { status: filter.status } : {}),
             OR: invitations.map(({ organizationId, rfqId }) => ({ organizationId, id: rfqId })),
           },
         });
@@ -296,7 +297,13 @@ export class RfqRepository {
         if (rows.length !== invitations.length || byId.size !== rows.length) throw inconsistent();
         return invitations.map((invitation) => {
           const rfq = byId.get(invitation.rfqId);
-          if (!rfq || !matchesInvitation(rfq, invitation)) throw inconsistent();
+          if (
+            !rfq ||
+            !matchesInvitation(rfq, invitation) ||
+            (filter.status !== undefined && rfq.status !== filter.status)
+          ) {
+            throw inconsistent();
+          }
           return rfq;
         });
       },
