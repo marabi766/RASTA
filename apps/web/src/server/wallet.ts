@@ -28,9 +28,8 @@ import type { ReadResult } from './assets';
  * through the payment provider (`docs/06 § 6.10`); there is no endpoint that
  * conjures a balance, and this module does not pretend otherwise.
  *
- * **This MVP moves no real money** (`CLAUDE.md`, ADR-024). `provider()` below
- * reads the disclosure `economic-service` itself publishes — the UI shows
- * that sentence rather than writing its own, so the two can never disagree.
+ * **This MVP moves no real money** (ADR-024). The page and the submit action
+ * both require the simulated provider disclosed by economic-service.
  */
 
 const walletIdSchema = seedIdSchema(ID_PREFIXES.wallet);
@@ -138,14 +137,10 @@ const transactionPageSchema = (organizationId: string, includeIncoming: boolean)
 export type TransactionPage = z.infer<ReturnType<typeof transactionPageSchema>>;
 export type WalletTransaction = TransactionPage['items'][number];
 
+// Strip the service's English notice. The screen renders its own Persian disclosure.
 const providerSchema = z.object({
-  provider: z.string(),
-  simulated: z.boolean(),
-  // The service also sends an English `notice`. It is deliberately not kept:
-  // what the person reads is `providerNotice(simulated)` (lib/wallet-fields.ts),
-  // worded here from the boolean, so a reworded or missing sentence cannot put
-  // English on the page. `simulated` stays required — a read without it is
-  // MALFORMED and the top-up is withheld (fail closed).
+  provider: z.literal('mock'),
+  simulated: z.literal(true),
 });
 
 export type PaymentProviderDisclosure = z.infer<typeof providerSchema>;
@@ -249,12 +244,10 @@ export function fetchPaymentProvider(
 
 // Only a capture from the enabled MVP provider confirms this write. A contradictory
 // 2xx must stay unresolved, even if the credit has already been posted.
-const topUpReceipt = z.object({
+const topUpReceipt = providerSchema.extend({
   paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
   amountMinor: boundedPositiveMinor,
   currency: z.literal(IRR.code),
-  provider: z.literal('mock'),
-  simulated: z.literal(true),
   // The service binds these through the authenticated route and key. Check any echoes too.
   organizationId: z.string().optional(),
   walletId: z.string().optional(),

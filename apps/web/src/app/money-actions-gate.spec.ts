@@ -15,7 +15,7 @@
  * by path, so "nothing was sent" is the gateway never being asked for the
  * write — not a stub left uncalled.
  *
- * And the other side, so the gate is not simply shut: a provider that answers
+ * And the other side, so the gate is not simply shut: an accepted disclosure
  * gets the write sent, and a command that moves no money is sent without the
  * provider being asked at all.
  */
@@ -26,6 +26,7 @@ import { sealRepairOrderBaseline } from '@/server/repair-order-commands';
 import type { WebSession } from '@/server/session';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import { stampOffer } from '@/server/offer-stamp';
+import { restoreTopUp } from '@/server/top-up-request';
 import { actingAccessToken } from '@/test/session-token';
 import { useUnresolvedStore } from '@/server/unresolved-request';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
@@ -38,7 +39,7 @@ Object.assign(process.env, {
   WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
 });
 
-const SESSION = {
+const OPERATOR = {
   subject: 'user-1',
   username: 'u',
   organizationId: 'ORG-DEH-0001',
@@ -48,9 +49,14 @@ const SESSION = {
   csrfToken: 'csrf-token-for-this-session',
   issuedAt: 1_900_000_000,
 } satisfies WebSession;
+const WALLET_ADMIN = {
+  ...OPERATOR,
+  accessToken: actingAccessToken(OPERATOR.organizationId, ['ORGANIZATION_ADMIN']),
+};
+let session: WebSession = OPERATOR;
 
 jest.mock('@/server/current-session', () => ({
-  currentSession: async () => SESSION,
+  currentSession: async () => session,
   missingSessionReason: async () => 'NO_SESSION',
 }));
 jest.mock('next/navigation', () => ({
@@ -90,6 +96,7 @@ let asked: { method: string; path: string }[] = [];
 const originalFetch = globalThis.fetch;
 
 beforeEach(() => {
+  session = OPERATOR;
   useUnresolvedStore(memoryUnresolvedStore());
   answers = {};
   asked = [];
@@ -129,8 +136,8 @@ const WALLET_ID = 'WLT_1';
 function drawnForm(fields: Record<string, string>): FormData {
   const form = new FormData();
   for (const [key, value] of Object.entries(fields)) form.set(key, value);
-  form.set(CSRF_FIELD, SESSION.csrfToken);
-  form.set(SUBMISSION_FIELD, mintSubmissionId(SESSION));
+  form.set(CSRF_FIELD, session.csrfToken);
+  form.set(SUBMISSION_FIELD, mintSubmissionId(session));
   return form;
 }
 
@@ -148,6 +155,19 @@ interface GatedAction {
 }
 
 const disclosed = { status: 200, body: { simulated: true } } as const;
+const simulatedWallet = {
+  status: 200,
+  body: { provider: 'mock', simulated: true, notice: 'Simulated payment provider.' },
+} as const;
+const invalidWalletDisclosures: [string, Answer][] = [
+  ['missing body', { status: 200 }],
+  ['empty disclosure', { status: 200, body: {} }],
+  ['empty provider', { status: 200, body: { provider: '', simulated: true } }],
+  ['foreign provider', { status: 200, body: { provider: 'other', simulated: true } }],
+  ['missing flag', { status: 200, body: { provider: 'mock' } }],
+  ['non-boolean flag', { status: 200, body: { provider: 'mock', simulated: 'true' } }],
+  ['non-simulated mock', { status: 200, body: { ...simulatedWallet.body, simulated: false } }],
+];
 
 const resolveDispute = (outcome: 'SETTLE' | 'REFUND'): GatedAction => ({
   name: `order RESOLVE_DISPUTE (${outcome})`,
@@ -193,7 +213,7 @@ const GATED: readonly GatedAction[] = [
       drawnForm({
         requestId: REQUEST_ID,
         workPerformed: 'شیلنگ تعویض شد',
-        [BASELINE_FIELD]: sealRepairOrderBaseline(SESSION, {
+        [BASELINE_FIELD]: sealRepairOrderBaseline(session, {
           requestId: REQUEST_ID,
           repairOrderId: REPAIR_ORDER,
           command: 'complete',
@@ -233,7 +253,7 @@ const GATED: readonly GatedAction[] = [
         offerId: 'OFR_SEED_AGGREGATE_D2',
         quantity: '3',
         // The page draws a stamp per offer (D-156); without it nothing would be sent anyway.
-        'offerStamp:OFR_SEED_AGGREGATE_D2': stampOffer(SESSION, {
+        'offerStamp:OFR_SEED_AGGREGATE_D2': stampOffer(session, {
           id: 'OFR_SEED_AGGREGATE_D2',
           version: 1,
         }),
@@ -244,10 +264,7 @@ const GATED: readonly GatedAction[] = [
   {
     name: 'wallet top-up (deposits), by the wallet’s own provider read',
     read: PROVIDER,
-    known: {
-      status: 200,
-      body: { provider: 'mock', simulated: true, notice: 'Simulated payment provider.' },
-    },
+    known: simulatedWallet,
     // The members' disclosure shape: enough for the label, not for the top-up.
     malformed: { simulated: true },
     draw: () => drawnForm({ amountMinor: '1000000' }),
@@ -270,7 +287,13 @@ async function submitted(submit: () => Promise<unknown>): Promise<unknown> {
 }
 
 describe.each(GATED)('$name', (action) => {
-  it.each(failures(action.malformed))(
+  beforeEach(() => {
+    if (action.read === PROVIDER) session = WALLET_ADMIN;
+  });
+
+  const rejected = failures(action.malformed);
+  if (action.read === PROVIDER) rejected.push(...invalidWalletDisclosures);
+  it.each(rejected)(
     'a form drawn while the provider was known is refused, and nothing is sent, once the read is %s',
     async (_, failure) => {
       answers[action.read] = action.known;
@@ -286,15 +309,18 @@ describe.each(GATED)('$name', (action) => {
       expect(reads(action.read)).toBe(1);
       expect(asked).toEqual([{ method: 'GET', path: action.read }]);
       expect(writes(action.write)).toEqual([]);
+      if (action.read === PROVIDER) {
+        expect((await restoreTopUp(session, WALLET_ID)).kind).toBe('IDLE');
+      }
     },
   );
 
-  it.each([
-    ['simulated', true],
-    ['real', false],
-  ])('the same form is sent while the provider is %s', async (_, simulated) => {
-    const known = action.known as { status: number; body: Record<string, unknown> };
-    answers[action.read] = { status: 200, body: { ...known.body, simulated } };
+  const accepted: [string, Answer][] = [['simulated', action.known]];
+  if (action.read === DISCLOSURE) {
+    accepted.push(['real', { status: 200, body: { simulated: false } }]);
+  }
+  it.each(accepted)('the same form is sent while the provider is %s', async (_, answer) => {
+    answers[action.read] = answer;
     const form = action.draw();
 
     await submitted(() => action.submit(form));
@@ -305,6 +331,39 @@ describe.each(GATED)('$name', (action) => {
       asked.findIndex((call) => call.path === action.write),
     );
   });
+});
+
+it('refuses an operator before reading the wallet provider or dispatching a top-up', async () => {
+  answers[PROVIDER] = simulatedWallet;
+  const form = drawnForm({ amountMinor: '1000000' });
+  await expect(submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).resolves.toEqual({
+    kind: 'REFUSED',
+    reason: 'PROVIDER_UNKNOWN',
+  });
+  expect(asked).toEqual([]);
+});
+
+it('keeps an unresolved top-up under its original key when the provider changes', async () => {
+  session = WALLET_ADMIN;
+  const write = `/v1/wallets/${WALLET_ID}/top-up`;
+  answers[PROVIDER] = simulatedWallet;
+  answers[write] = 'TIMEOUT';
+  const form = drawnForm({ amountMinor: '1000000' });
+  const original = {
+    submissionId: form.get(SUBMISSION_FIELD),
+    values: { amountMinor: '1000000' },
+  };
+  await expect(submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).resolves.toMatchObject({
+    kind: 'UNCONFIRMED',
+    ...original,
+  });
+
+  answers[PROVIDER] = { status: 200, body: { provider: 'mock', simulated: false } };
+  const fresh = drawnForm({ amountMinor: '2000000' });
+  const held = { kind: 'HELD', ...original, releaseToken: expect.any(String) };
+  await expect(submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, fresh)).resolves.toMatchObject(held);
+  await expect(restoreTopUp(session, WALLET_ID)).resolves.toMatchObject(held);
+  expect(writes(write)).toEqual([{ method: 'POST', path: write }]);
 });
 
 describe('a retry of an unconfirmed order is the same hold, and is gated too', () => {
@@ -363,7 +422,7 @@ describe('what moves no money is not held up by a provider outage', () => {
     const form = drawnForm({
       requestId: REQUEST_ID,
       workSummary: 'تعویض شیلنگ',
-      [BASELINE_FIELD]: sealRepairOrderBaseline(SESSION, {
+      [BASELINE_FIELD]: sealRepairOrderBaseline(session, {
         requestId: REQUEST_ID,
         repairOrderId: REPAIR_ORDER,
         command: 'start',

@@ -644,8 +644,15 @@ describe('the payment provider disclosure', () => {
     expect(JSON.stringify(result)).not.toContain('Simulated payment provider');
   });
 
-  it('fails closed: a disclosure without the flag is malformed, so the top-up is withheld', async () => {
-    const { impl } = answering({ provider: 'mock', notice: 'Simulated payment provider.' });
+  it.each([
+    {},
+    { simulated: true },
+    { provider: '', simulated: true },
+    { provider: 'other', simulated: true },
+    { provider: 'mock', notice: 'Simulated payment provider.' },
+    { provider: 'mock', simulated: false },
+  ])('withholds the top-up for a malformed disclosure %j', async (disclosure) => {
+    const { impl } = answering(disclosure);
     const result = await withFetch(impl, () => fetchPaymentProvider(SESSION));
     expect(result.kind).toBe('MALFORMED');
   });

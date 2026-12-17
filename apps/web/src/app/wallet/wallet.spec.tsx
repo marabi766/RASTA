@@ -153,12 +153,13 @@ describe('the top-up section', () => {
     expect(container.textContent).toContain(providerNotice(true));
   });
 
-  it('says the live provider in Persian too', () => {
+  it('withholds the form and both payment notices for a rejected disclosure', () => {
     const { container } = render_({
-      provider: { kind: 'OK', data: { ...PROVIDER, simulated: false } },
+      provider: { kind: 'MALFORMED', correlationId: 'COR_2' },
     });
-    expect(container.textContent).toContain(providerNotice(false));
-    expect(container.textContent).not.toMatch(/Live payment provider/);
+    expect(container.textContent).not.toContain(providerNotice(false));
+    expect(container.textContent).not.toContain(providerNotice(true));
+    expect(container.querySelector('[name="amountMinor"]')).toBeNull();
   });
 
   it('withholds the form rather than showing an amount field with no disclosure above it', () => {
@@ -185,18 +186,6 @@ describe('the whole screen: «حالت نمایشی» (Q-14)', () => {
     const { getAllByText, queryByText } = render_();
     expect(getAllByText('حالت نمایشی')).toHaveLength(1);
     expect(queryByText('اطلاعات پرداخت موقتاً در دسترس نیست.')).toBeNull();
-  });
-
-  it('is absent once the provider is real', () => {
-    const { queryByText, container } = render_({
-      provider: {
-        kind: 'OK',
-        data: { ...PROVIDER, simulated: false },
-      },
-    });
-    expect(queryByText('حالت نمایشی')).toBeNull();
-    expect(queryByText('اطلاعات پرداخت موقتاً در دسترس نیست.')).toBeNull();
-    expect(container.querySelector('[name="amountMinor"]')).toBeInTheDocument();
   });
 
   it.each([
