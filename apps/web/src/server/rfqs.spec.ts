@@ -221,9 +221,11 @@ it('refuses unauthorized list, detail and linked reads before the gateway', asyn
   expect(gateway).not.toHaveBeenCalled();
 });
 it('refuses a replaced supplier grant before either read, including a bare detail URL', async () => {
-  jest.mocked(webServerEnv).mockReturnValue(
-    loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP' }),
-  );
+  jest
+    .mocked(webServerEnv)
+    .mockReturnValue(
+      loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP' }),
+    );
   const supplier = { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
   const gateway = reply(rfq);
   expect((await fetchRfqs(supplier, 'SUPPLIER')).kind).toBe('FORBIDDEN');

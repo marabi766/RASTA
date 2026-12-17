@@ -112,9 +112,11 @@ it.each([
 
 it('rechecks the issuer after a deployment replaces the grant', async () => {
   const form = cancelForm();
-  jest.mocked(webServerEnv).mockReturnValue(
-    loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_RFQ_ISSUER_ROLES: 'OPERATOR' }),
-  );
+  jest
+    .mocked(webServerEnv)
+    .mockReturnValue(
+      loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_RFQ_ISSUER_ROLES: 'OPERATOR' }),
+    );
   expect(mintRfqCancel(buyer, rfq, reasonCode)).toBeNull();
   expect(await cancelRfq(buyer, form)).toMatchObject({ kind: 'RELOAD' });
   expect(gateway).not.toHaveBeenCalled();
