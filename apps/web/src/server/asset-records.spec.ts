@@ -1,7 +1,8 @@
 /**
  * @jest-environment node
  */
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
+import { insurancePolicyReceiptMessage, insurancePolicyReceiptProof } from '@rasta/contracts';
 import {
   END_NOT_AFTER_START_MESSAGE,
   POLICY_ALREADY_RECORDED_MESSAGE,
@@ -435,8 +436,53 @@ describe('sending', () => {
     });
   });
 
+  it('only confirms a replay re-signed for the refreshed credential and pinned tenant', async () => {
+    const refreshed = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG_1', ['FLEET_MANAGER'], {
+        org_ids: ['ORG_1', 'ORG_2'],
+        org_roles: ['ORG_1:FLEET_MANAGER', 'ORG_2:FLEET_MANAGER'],
+        jti: 'refreshed',
+      }),
+    };
+    const scope = { organizationId: 'ORG_1', assetId: ASSET, idempotencyKey: 'sub_a' };
+    const issue = (accessToken: string, organizationId: string) => ({
+      ...CREATED,
+      receiptProof: insurancePolicyReceiptProof(
+        createHmac,
+        accessToken,
+        { ...scope, organizationId },
+        CREATED,
+      ),
+    });
+    const send = (session: WebSession, reply: object) =>
+      recordInsurancePolicy(session, ASSET, POLICY_BODY, 'sub_a', recording(201, reply).impl);
+    const original = issue(SESSION.accessToken, 'ORG_1');
+    expect(await send(SESSION, original)).toMatchObject({
+      kind: 'CREATED',
+      data: { id: CREATED.id },
+    });
+    expect((await send(refreshed, original)).kind).toBe('UNKNOWN_OUTCOME');
+    expect((await send(refreshed, issue(refreshed.accessToken, 'ORG_2'))).kind).toBe(
+      'UNKNOWN_OUTCOME',
+    );
+    expect(await send(refreshed, issue(refreshed.accessToken, 'ORG_1'))).toMatchObject({
+      kind: 'CREATED',
+      data: { id: CREATED.id },
+    });
+  });
+
+  const message = insurancePolicyReceiptMessage('ORG_1', ASSET, 'sub_a', CREATED);
   it.each([
     ['missing proof', CREATED],
+    [
+      'unkeyed hex digest',
+      { ...CREATED, receiptProof: createHash('sha256').update(message).digest('hex') },
+    ],
+    [
+      'unkeyed base64url digest',
+      { ...CREATED, receiptProof: createHash('sha256').update(message).digest('base64url') },
+    ],
     ['short proof', { ...CREATED, receiptProof: 'x' }],
     ['non-ASCII proof', { ...CREATED, receiptProof: 'ش'.repeat(43) }],
     ['another organization', signedPolicy({}, { organization: 'ORG_2' })],
@@ -469,6 +515,20 @@ describe('sending', () => {
     expect((await send({ premiumMinor: null })).kind).toBe('UNKNOWN_OUTCOME');
     expect((await send({ premiumMinor: 0 })).kind).toBe('UNKNOWN_OUTCOME');
     expect((await send({ insuredValueMinor: '9007199254740992' })).kind).toBe('UNKNOWN_OUTCOME');
+  });
+
+  it('rejects a matching premium substituted after signing', async () => {
+    const premiumMinor = '9007199254740993';
+    const reply = { ...signedPolicy({ premiumMinor: '9007199254740992' }), premiumMinor };
+    const { impl } = recording(201, reply);
+    const result = await recordInsurancePolicy(
+      SESSION,
+      ASSET,
+      { ...POLICY_BODY, premiumMinor },
+      'sub_a',
+      impl,
+    );
+    expect(result.kind).toBe('UNKNOWN_OUTCOME');
   });
 
   it.each([

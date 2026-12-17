@@ -1,6 +1,10 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { insurancePolicyReceiptMessage, legacyParse } from '@rasta/contracts';
+import {
+  insurancePolicyReceiptProof,
+  insurancePolicyReceiptProofSchema,
+  legacyParse,
+} from '@rasta/contracts';
 
 import {
   POLICY_COVERAGES,
@@ -565,13 +569,16 @@ function policyConfirmation(
       validFrom: z.literal(body.validFrom),
       validTo: z.literal(body.validTo),
       status: z.literal('ACTIVE'),
-      receiptProof: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+      receiptProof: insurancePolicyReceiptProofSchema,
     })
     .refine((receipt) => {
       if (organizationId === null) return false;
-      const expected = createHmac('sha256', session.accessToken)
-        .update(insurancePolicyReceiptMessage(organizationId, assetId, submissionId, receipt))
-        .digest('base64url');
+      const expected = insurancePolicyReceiptProof(
+        createHmac,
+        session.accessToken,
+        { organizationId, assetId, idempotencyKey: submissionId },
+        receipt,
+      );
       const actual = Buffer.from(receipt.receiptProof);
       return actual.length === expected.length && timingSafeEqual(actual, Buffer.from(expected));
     })

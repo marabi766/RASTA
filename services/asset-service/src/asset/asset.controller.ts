@@ -10,7 +10,7 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { insurancePolicyReceiptMessage } from '@rasta/contracts';
+import { insurancePolicyReceiptProof } from '@rasta/contracts';
 import { getOrganizationId, RastaError, Roles } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetService } from './asset.service';
@@ -354,7 +354,8 @@ export class AssetController {
     summary: 'Record an insurance policy',
     description:
       IDEMPOTENT_RECORD_DESCRIPTION +
-      ' Each 201 includes a receiptProof bound to the current bearer, organization, asset, ' +
+      ' Each 201 includes a receiptProof (HMAC-SHA256, 43 base64url characters) ' +
+      'bound to the current bearer, organization, asset, ' +
       'Idempotency-Key and original policy response. A verified replay gets a fresh proof.',
   })
   @ApiHeader(IDEMPOTENCY_KEY_HEADER)
@@ -380,9 +381,12 @@ export class AssetController {
       (stored, binding) => this.insurance.replayPolicy(id, dto, stored, key, binding),
     );
     // Keep the credential-dependent proof out of the stored completion.
-    const receiptProof = createHmac('sha256', token)
-      .update(insurancePolicyReceiptMessage(organizationId, id, key, result))
-      .digest('base64url');
+    const receiptProof = insurancePolicyReceiptProof(
+      createHmac,
+      token,
+      { organizationId, assetId: id, idempotencyKey: key },
+      result,
+    );
     return { ...result, receiptProof };
   }
 
