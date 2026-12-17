@@ -212,7 +212,7 @@ export class AssetController {
   @ApiOperation({
     summary: 'Insurance policies on this asset',
     description:
-      'Returns 403 unless insurance is enabled in the province profile. For authorized comparison users, current-owner rows on non-decommissioned assets include verification (source FIXTURE, result MATCH/MISMATCH/UNAVAILABLE, live UNCONFIRMED). Only policy number, insurer and coverage are compared. Recorded status is independent.',
+      'Returns 403 unless insurance is enabled in the province profile. For authorized comparison users, current-owner rows on non-decommissioned assets include verification (source FIXTURE, result MATCH/MISMATCH/UNAVAILABLE, live UNCONFIRMED). Only policy number, insurer and coverage are compared. Recorded status is independent. renewalEligible gates the preview. Within comparison scope, renewalOpensAt is the UTC start of the warning period clipped to the policy start for unexpired active third-party coverage. Blocked previews include renewalUnavailableReason (NOT_STARTED, TOO_EARLY, EXPIRED, INACTIVE, UNSUPPORTED_COVERAGE or OVERLAP).',
   })
   policies(@Param('id') id: string): ReturnType<InsuranceService['listPolicies']> {
     return this.insurance.listPolicies(id);
