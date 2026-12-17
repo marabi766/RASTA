@@ -1,6 +1,7 @@
 import { notFound } from 'next/navigation';
 import {
   discoveryLogin,
+  discoveryStatus,
   discoveryView,
   discoveryCursor,
   discoveryViews,
@@ -33,13 +34,14 @@ export default async function DiscoveryPage(props: {
   const params = await pageParams(session, searchParams);
   await requirePermittedTarget(props, params, views, 'view');
   const view = discoveryView(params.view) ?? first;
+  const status = discoveryStatus(view, params.status);
   const windows = views.includes('aggregations');
   const allowRfq = views.includes('buyer') || views.includes('supplier');
   const cursor = discoveryCursor(params.cursor);
   const result =
     view === 'aggregations'
       ? await fetchAggregations(session, cursor)
-      : await fetchRfqs(session, view === 'buyer' ? 'BUYER' : 'SUPPLIER', cursor);
+      : await fetchRfqs(session, view === 'buyer' ? 'BUYER' : 'SUPPLIER', cursor, status);
   return (
     <AppShell
       key={actingScope(session)}
@@ -80,6 +82,7 @@ export default async function DiscoveryPage(props: {
           view={view}
           context={pageContext(session)}
           cursor={cursor}
+          status={status}
           result={result}
         />
       </div>

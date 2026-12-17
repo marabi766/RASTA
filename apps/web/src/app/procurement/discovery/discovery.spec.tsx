@@ -20,8 +20,71 @@ it.each([
   expect(screen.getByRole('link', { current: 'page' }).textContent).toBe(name);
   expect(screen.getByRole('heading', { name })).toBeTruthy();
   expect(screen.getByText(message)).toBeTruthy();
+  if (view === 'aggregations') expect(screen.queryByRole('combobox')).toBeNull();
   expect(screen.queryByRole('link', { name: 'صفحه بعد' })).toBeNull();
 });
+
+it.each([
+  ['buyer', 'EVALUATED', 'PUBLISHED'],
+  ['supplier', 'PUBLISHED', 'EVALUATED'],
+] as const)(
+  'keeps the %s status across pages and resets the cursor on edits',
+  (view, status, changed) => {
+    const context = 'tenant-tag';
+    const queue = `/procurement/discovery?view=${view}&status=${status}`;
+    const page = (cursor?: string): React.JSX.Element => (
+      <DiscoveryScreen
+        views={['aggregations', 'buyer', 'supplier']}
+        view={view}
+        context={context}
+        status={status}
+        cursor={cursor}
+        result={{
+          kind: 'OK',
+          data: {
+            items: [
+              {
+                id: cursor ? 'RFQ-10' : 'RFQ-11',
+                organizationId: view === 'buyer' ? 'ORG-A' : 'ORG-B',
+                aggregationId: null,
+                buyerFields: false,
+                productId: 'P1',
+                status,
+                totalQuantity: 3,
+                issuedAt: '2026-12-16T08:00:00.000Z',
+                quotationClosingAt: '2026-12-20T08:00:00.000Z',
+              },
+            ],
+            nextCursor: cursor ? null : 'RFQ-11',
+          },
+        }}
+      />
+    );
+    const select = (): HTMLSelectElement => screen.getByRole('combobox', { name: 'وضعیت استعلام' });
+    const { rerender } = render(page());
+    expect(select().value).toBe(status);
+    expect(screen.getByRole('link', { name: 'صفحه بعد' }).getAttribute('href')).toBe(
+      `${queue}&cursor=RFQ-11&ctx=${context}`,
+    );
+    fireEvent.change(select(), { target: { value: changed } });
+    rerender(page('RFQ-11'));
+    expect(select().value).toBe(status);
+    expect(screen.queryByRole('link', { name: 'صفحه بعد' })).toBeNull();
+    expect(screen.getByRole('link', { name: 'از ابتدای فهرست' }).getAttribute('href')).toBe(
+      `${queue}&ctx=${context}`,
+    );
+    expect(screen.getByRole('link', { name: 'خریدهای تجمیعی' }).getAttribute('href')).toBe(
+      '/procurement/discovery?view=aggregations&ctx=tenant-tag',
+    );
+    const form = screen.getByRole<HTMLFormElement>('form', { name: 'پالایش استعلام‌ها' });
+    expect(form.method).toBe('get');
+    expect(form.getAttribute('action')).toBe('/procurement/discovery');
+    for (const value of [changed, '']) {
+      fireEvent.change(select(), { target: { value } });
+      expect(Object.fromEntries(new FormData(form))).toEqual({ ctx: context, view, status: value });
+    }
+  },
+);
 
 it('keeps the supplier path focusable and isolates long codes and precise Tehran deadlines', () => {
   const product = 'P'.repeat(120);

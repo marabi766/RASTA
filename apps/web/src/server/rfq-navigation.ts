@@ -1,4 +1,6 @@
+import { RFQ_STATES } from '@rasta/contracts';
 import { notFound, redirect } from 'next/navigation';
+import { z } from 'zod';
 import { contextHref } from '@/lib/page-context';
 import type { PageParams } from './page-context';
 import { discoveryCursorSchema, rfqIdSchema } from './rfq-links';
@@ -42,6 +44,17 @@ export function discoveryCursor(value: unknown): string | undefined {
   return discoveryCursorSchema.safeParse(value).data;
 }
 
+const statusSchema = z.enum(RFQ_STATES);
+export function discoveryStatus(
+  view: DiscoveryView | undefined,
+  value: unknown,
+): (typeof RFQ_STATES)[number] | undefined {
+  if (view === 'aggregations' || value === undefined || value === '') return undefined;
+  const parsed = statusSchema.safeParse(value);
+  if (!parsed.success) notFound();
+  return parsed.data;
+}
+
 // Anonymous requests have no session to validate the tag against. Carry only the
 // existing tag and navigation fields. After login pageParams verifies the tag
 // against the new pin before any query field can influence a read.
@@ -53,6 +66,7 @@ export async function discoveryLogin(
   if (id !== undefined && !rfqIdSchema.safeParse(id).success)
     redirect('/login?returnTo=' + encodeURIComponent('/procurement/discovery'));
   const query = await props.searchParams;
+  const view = discoveryView(query.view);
   const path =
     id === undefined
       ? '/procurement/discovery'
@@ -63,7 +77,11 @@ export async function discoveryLogin(
           query.ctx,
           path,
           id === undefined
-            ? { view: discoveryView(query.view), cursor: discoveryCursor(query.cursor) }
+            ? {
+                view,
+                status: discoveryStatus(view, query.status),
+                cursor: discoveryCursor(query.cursor),
+              }
             : { side: rfqSide(query.side) },
         )
       : path;

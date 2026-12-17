@@ -1,5 +1,9 @@
 /** @jest-environment node */
 import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
+import { renderToStaticMarkup } from 'react-dom/server';
+import DiscoveryPage from '@/app/procurement/discovery/page';
+import { currentSession } from './current-session';
+import { pageContext, type PageParams } from './page-context';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import { fetchAggregations } from './aggregations';
@@ -24,6 +28,18 @@ import {
 import type { WebSession } from './session';
 import { sessionRoles, UnresolvedSessionOrganization } from './session-organization';
 
+jest.mock('./current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+jest.mock('next/navigation', () => ({
+  notFound: () => {
+    throw new Error('not found');
+  },
+  redirect: (url: string) => {
+    throw new Error(url);
+  },
+  useRouter: () => ({ refresh: jest.fn() }),
+}));
 jest.mock('./env', () => {
   const env = jest.requireActual<typeof serverEnv>('./env');
   return { ...env, webServerEnv: jest.fn() };
@@ -669,6 +685,72 @@ it('fails closed on inconsistent criteria or missing lifecycle timestamps', asyn
   }
 });
 
+async function discovery(reader: WebSession | null, query: PageParams): Promise<string> {
+  jest.mocked(currentSession).mockResolvedValueOnce(reader);
+  return renderToStaticMarkup(await DiscoveryPage({ searchParams: Promise.resolve(query) }));
+}
+
+function expectQueueRead(
+  request: jest.Mock,
+  organizationId: string,
+  query: Record<string, string>,
+): void {
+  expect(request).toHaveBeenCalledTimes(1);
+  const [url, init] = request.mock.calls[0] as [string, RequestInit];
+  const target = new URL(url);
+  expect(target.pathname).toBe('/v1/rfqs');
+  expect(Object.fromEntries(target.searchParams)).toEqual({ limit: '20', ...query });
+  expect(init).toMatchObject({ method: 'GET', cache: 'no-store', redirect: 'manual' });
+  const headers = new Headers(init.headers);
+  expect(headers.get('x-organization-id')).toBe(organizationId);
+  expect(headers.has('authorization')).toBe(true);
+}
+
+it('drops the previous organization’s view, status and cursor before reading the new queue', async () => {
+  const switched = {
+    ...session,
+    organizationId: 'ORG-B',
+    accessToken: actingAccessToken('ORG-B', ['SUPPLIER']),
+  };
+  const request = reply({ items: [], nextCursor: null });
+  const html = await discovery(switched, {
+    ctx: pageContext(session),
+    view: 'buyer',
+    status: 'EVALUATED',
+    cursor: 'RFQ-11',
+  });
+  expectQueueRead(request, 'ORG-B', { side: 'SUPPLIER' });
+  expect(html).toContain(pageContext(switched));
+  expect(html).not.toContain(pageContext(session));
+  expect(html).not.toContain('RFQ-11');
+  expect(html).toContain('دعوت‌نامه‌ای برای سازمان فعال یافت نشد');
+});
+
+it.each([{ status: 'UNKNOWN' }, { status: ['PUBLISHED', 'EVALUATED'] }])(
+  'rejects malformed or repeated status before a gateway read %#',
+  async ({ status }) => {
+    const request = reply({});
+    await expect(
+      discovery(session, { ctx: pageContext(session), view: 'buyer', status }),
+    ).rejects.toThrow('not found');
+    expect(request).not.toHaveBeenCalled();
+  },
+);
+
+it('keeps only tagged queue navigation on the page login redirect', async () => {
+  const ctx = pageContext(session);
+  const path = `/procurement/discovery?view=supplier&status=PUBLISHED&cursor=RFQ-11&ctx=${ctx}`;
+  await expect(
+    discovery(null, {
+      ctx,
+      view: 'supplier',
+      status: 'PUBLISHED',
+      cursor: 'RFQ-11',
+      price: 'private',
+    }),
+  ).rejects.toThrow(new Error(`/login?returnTo=${encodeURIComponent(path)}`));
+});
+
 describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ reads', (side) => {
   const reader =
     side === 'BUYER'
@@ -682,6 +764,48 @@ describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ reads', (side) => {
   describe('discovery pagination', () => {
     const full = Array.from({ length: 20 }, (_, index) => `RFQ-${30 - index}`);
     const short = full.slice(0, -1);
+    const evaluated = { ...rfq, version: 4, closedAt: deadline, status: 'EVALUATED' };
+    const filtered = side === 'BUYER' ? evaluated : rfq;
+    const status = side === 'BUYER' ? 'EVALUATED' : 'PUBLISHED';
+
+    it(`renders two ${status} pages without exposing sealed quotations`, async () => {
+      for (const { ids, cursor, nextCursor } of [
+        { ids: full, cursor: undefined, nextCursor: 'RFQ-11' },
+        { ids: ['RFQ-10'], cursor: 'RFQ-11', nextCursor: null },
+      ]) {
+        const items = ids.map((id) => ({ ...filtered, organizationId, id }));
+        const request = reply({ items, nextCursor });
+        const html = await discovery(reader, {
+          ctx: pageContext(reader),
+          view: side.toLowerCase(),
+          status,
+          cursor,
+        });
+        expectQueueRead(request, 'ORG-A', { side, status, ...(cursor ? { cursor } : {}) });
+        for (const id of ids) expect(html).toContain(`/procurement/discovery/${id}?`);
+        expect(html).not.toContain('secret');
+        if (side === 'SUPPLIER') expect(html).not.toContain(rfq.aggregationId);
+      }
+    });
+
+    it('projects only permitted fields before a filtered page reaches the screen', async () => {
+      reply({ items: [{ ...filtered, organizationId }], nextCursor: null });
+      const result = await fetchRfqs(reader, side, undefined, status);
+      expect(result.kind).toBe('OK');
+      expect(JSON.stringify(result)).not.toMatch(/quotations|secret|criteria/);
+      if (side === 'SUPPLIER') expect(JSON.stringify(result)).not.toContain(rfq.aggregationId);
+    });
+
+    it('withholds the page and cursor if a valid last row has another status', async () => {
+      const items = short.map((id) => ({ ...filtered, organizationId, id }));
+      const other = side === 'BUYER' ? rfq : evaluated;
+      const last = { ...other, organizationId, id: 'RFQ-11' };
+      reply({ items: [...items, last], nextCursor: last.id });
+      expect(await fetchRfqs(reader, side, undefined, status)).toStrictEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    });
 
     it('withholds the entire first page and continuation for an unauthorized last row', async () => {
       const unauthorized =
