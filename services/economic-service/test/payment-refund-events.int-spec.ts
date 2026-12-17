@@ -503,7 +503,9 @@ describe('the refund outcome events (real database)', () => {
       jest.spyOn(provider, 'getRefundStatus').mockImplementation(async (query) =>
         query.paymentIntentId === made.intentId
           ? {
-              ...query,
+              paymentIntentId: query.paymentIntentId,
+              providerReference: query.providerReference,
+              idempotencyKey: query.idempotencyKey,
               refund: 'DECLINED',
               authoritative: true,
               failureCode: 'NOT_PERMITTED',

@@ -90,7 +90,14 @@ class SilentlyRefusingProvider implements PaymentProvider {
   }
 
   async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
-    return { ...query, refund: 'UNKNOWN', authoritative: false, simulated: true };
+    return {
+      paymentIntentId: query.paymentIntentId,
+      providerReference: query.providerReference,
+      idempotencyKey: query.idempotencyKey,
+      refund: 'UNKNOWN',
+      authoritative: false,
+      simulated: true,
+    };
   }
 }
 
@@ -127,7 +134,14 @@ class LiveProvider implements PaymentProvider {
     return 'UNKNOWN';
   }
   async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
-    return { ...query, refund: 'UNKNOWN', authoritative: false, simulated: false };
+    return {
+      paymentIntentId: query.paymentIntentId,
+      providerReference: query.providerReference,
+      idempotencyKey: query.idempotencyKey,
+      refund: 'UNKNOWN',
+      authoritative: false,
+      simulated: false,
+    };
   }
 }
 

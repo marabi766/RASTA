@@ -243,7 +243,13 @@ export class PaymentReconciler {
     const idempotencyKey = attemptKeyOf(intent, task.kind);
     try {
       const said = await workerOperation(() =>
-        this.provider.getRefundStatus({ paymentIntentId, providerReference, idempotencyKey }),
+        this.provider.getRefundStatus({
+          paymentIntentId,
+          providerReference,
+          idempotencyKey,
+          amountMinor: intent.amountMinor,
+          currency: intent.currency,
+        }),
       );
       assertWorkerActive();
       const reply = simulatedRefundStatus.safeParse(said);

@@ -496,7 +496,9 @@ describe('the payment reconciler (real database)', () => {
       jest
         .spyOn(provider, 'getRefundStatus')
         .mockImplementationOnce(async (query): Promise<RefundStatusResult> => ({
-          ...query,
+          paymentIntentId: query.paymentIntentId,
+          providerReference: query.providerReference,
+          idempotencyKey: query.idempotencyKey,
           refund: 'NOT_FOUND',
           authoritative: true,
           simulated: true,
@@ -516,7 +518,9 @@ describe('the payment reconciler (real database)', () => {
       jest
         .spyOn(provider, 'getRefundStatus')
         .mockImplementationOnce(async (query): Promise<RefundStatusResult> => ({
-          ...query,
+          paymentIntentId: query.paymentIntentId,
+          providerReference: query.providerReference,
+          idempotencyKey: query.idempotencyKey,
           refund: 'DECLINED',
           authoritative: true,
           failureCode: 'NOT_PERMITTED',

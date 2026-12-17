@@ -234,8 +234,8 @@ export class MockPaymentProvider implements PaymentProvider {
   ): Promise<RefundStatusResult> {
     await this.delay();
     const payment = this.states.get(query.providerReference);
-    // Reconciliation sends only identifiers. If the caller supplies terms
-    // too, never attest to a different amount or currency.
+    // Reconciliation supplies both terms. Identifier-only queries can still
+    // inspect an attempt, but cannot override either recorded term.
     const result =
       payment &&
       'refunds' in payment &&

@@ -1249,12 +1249,13 @@ function recovery(kind: ClaimedTask['kind'] = 'REFUND') {
     recordOutcome: jest.fn(),
     retryLater: jest.fn().mockResolvedValue(1),
   };
-  const query = {
+  const attempt = {
     paymentIntentId: f.intent.id,
     providerReference: simulated.providerReference,
     idempotencyKey: kind === 'REFUND' ? `${key}:refund` : `${key}:uncredited`,
   };
-  const confirmed = { ...query, refund: 'REFUNDED', authoritative: true, simulated: true };
+  const query = { ...attempt, amountMinor: f.intent.amountMinor, currency: f.intent.currency };
+  const confirmed = { ...attempt, refund: 'REFUNDED', authoritative: true, simulated: true };
   const getRefundStatus = jest.fn().mockResolvedValue(confirmed);
   const reconciler = new PaymentReconciler(
     f.prisma,
@@ -1293,15 +1294,34 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (ki
   );
 
   const otherKey = kind === 'REFUND' ? `${key}:uncredited` : `${key}:refund`;
+  it.each([{ amountMinor: 1n }, { currency: 'USD' }])(
+    'cannot settle from a cached refund with different capture terms %#',
+    async (change) => {
+      const f = recovery(kind);
+      const mock = new MockPaymentProvider();
+      const request = { ...f.query, ...change, reason: 'sample refund' };
+      await mock.capture({ ...request, idempotencyKey: key });
+      await expect(mock.refund(request)).resolves.toMatchObject({ outcome: 'REFUNDED' });
+      f.getRefundStatus.mockImplementation(mock.getRefundStatus.bind(mock));
+      await expect(f.run()).resolves.toBe('retried');
+      expect(f.tasks.retryLater).toHaveBeenCalledWith(
+        f.task,
+        'PROVIDER_OUTCOME_UNKNOWN',
+        expect.any(Number),
+        true,
+      );
+      expect(f.tasks.recordOutcome).not.toHaveBeenCalled();
+      expect(f.ownership.finish).not.toHaveBeenCalled();
+      expect(f.release).not.toHaveBeenCalled();
+      expect(f.ledger.reverse).not.toHaveBeenCalled();
+      expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+    },
+  );
+
   it('keeps a second attempt on an already refunded reference unresolved', async () => {
     const f = recovery(kind);
     const mock = new MockPaymentProvider();
-    const request = {
-      ...f.query,
-      amountMinor: f.intent.amountMinor,
-      currency: f.intent.currency,
-      reason: 'sample refund',
-    };
+    const request = { ...f.query, reason: 'sample refund' };
     await mock.capture({ ...request, idempotencyKey: key });
     const first = { ...request, idempotencyKey: otherKey };
     await expect(mock.refund(first)).resolves.toMatchObject({ outcome: 'REFUNDED' });
@@ -1366,7 +1386,7 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (ki
     const f = recovery(kind);
     f.getRefundStatus.mockImplementation(async (query: typeof f.query) => {
       query.idempotencyKey = otherKey;
-      return { ...f.confirmed, ...query };
+      return { ...f.confirmed, idempotencyKey: query.idempotencyKey };
     });
     await f.escalated('PROVIDER_MISMATCH');
   });

@@ -98,6 +98,9 @@ export interface RefundStatusQuery {
   idempotencyKey: string;
 }
 
+/** Reconciliation must check the full capture. Only the identifiers belong in the reply. */
+export type RefundStatusLookup = RefundStatusQuery & Pick<RefundRequest, 'amountMinor' | 'currency'>;
+
 /**
  * The provider's own record of one refund attempt. All three identifiers
  * must match the query exactly before a status can settle that attempt.
@@ -144,5 +147,5 @@ export interface PaymentProvider {
   capture(request: CaptureRequest): Promise<CaptureResult>;
   refund(request: RefundRequest): Promise<RefundResult>;
   getStatus(providerReference: string): Promise<ProviderPaymentStatus>;
-  getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult>;
+  getRefundStatus(query: RefundStatusLookup): Promise<RefundStatusResult>;
 }
