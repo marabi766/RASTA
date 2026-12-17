@@ -6,6 +6,7 @@ import { EnvKekProvider } from '../rfq/key-provider';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
+import type { IdempotencyKey } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { QuotationController } from './quotation.controller';
@@ -40,7 +41,13 @@ const snapshot = {
 };
 
 function setup() {
-  const tx = { idempotencyKey: { create: jest.fn() } };
+  const tx = {
+    idempotencyKey: {
+      create: jest.fn(
+        async ({ data }: { data: IdempotencyKey }): Promise<IdempotencyKey | null> => data,
+      ),
+    },
+  };
   const receiptSnapshot = jest.fn().mockResolvedValue(snapshot);
   const invitedRecord = jest
     .fn()
@@ -708,9 +715,9 @@ describe('supplier receipt recovery after closing', () => {
       code: 'INSUFFICIENT_ROLE',
     });
     expect(enqueue.mock.calls[1][1].payload.outcome).toBe('DENIED');
-    expect(tx.idempotencyKey.create.mock.calls[1][0].data.responseBody.refusalCode).toBe(
-      'INSUFFICIENT_ROLE',
-    );
+    expect(tx.idempotencyKey.create.mock.calls[1][0].data.responseBody).toMatchObject({
+      refusalCode: 'INSUFFICIENT_ROLE',
+    });
   });
   it('leaves no record under a foreign tenant after loss of invitation', async () => {
     const { read, receiptSnapshot, enqueue, tx } = setup();
@@ -728,6 +735,40 @@ describe('supplier receipt recovery after closing', () => {
     await expect(read({ roles: [role] })).rejects.toThrow('log unavailable');
     expect(enqueue).not.toHaveBeenCalled();
   });
+  it.each<[string, Partial<IdempotencyKey> | null]>([
+    ['missing result', null],
+    ['owner', { organizationId: 'ORG_INVITED' }],
+    ['endpoint', { endpoint: 'internal:quotation_access_log:v1:other' }],
+    ['key', { key: 'other-key' }],
+    ['claim', { claimToken: 'other-claim' }],
+    ['digest', { requestHash: 'other-digest' }],
+    ['state', { state: 'IN_PROGRESS' }],
+    ['status', { responseStatus: null }],
+    ['body', { responseBody: null }],
+  ])('withholds the receipt and event on an invalid access insert (%s)', async (_field, change) => {
+    const { read, enqueue, tx } = setup();
+    tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) =>
+      change === null ? null : Object.assign(data, change),
+    );
+    await expect(read()).rejects.toMatchObject({
+      status: 500,
+      code: 'INTERNAL_ERROR',
+      message: 'Persisted quotation access record is inconsistent',
+    });
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+  it.each(['createdAt', 'expiresAt'] as const)(
+    'rejects in-place changes to the access record %s before enqueue',
+    async (field) => {
+      const { read, enqueue, tx } = setup();
+      tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) => {
+        data[field].setTime(data[field].getTime() - 1);
+        return data;
+      });
+      await expect(read()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(enqueue).not.toHaveBeenCalled();
+    },
+  );
   it('withholds the receipt when the audit cannot commit', async () => {
     const { read, enqueue, tx } = setup();
     enqueue.mockRejectedValue(new Error('outbox unavailable'));

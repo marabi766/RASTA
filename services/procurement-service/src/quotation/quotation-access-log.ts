@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { ERROR_CODES } from '@rasta/contracts';
 import { getContext, RastaError, runUnscoped } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
 import type { EventPublisher } from '../events/publisher';
+import type { IdempotencyKey } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RfqKeyProvider } from '../rfq/key-provider';
 
@@ -72,21 +74,30 @@ export async function recordQuotationAccess(
     throw error;
   }
 
-  await runUnscoped(
+  const expected = {
+    ...scope,
+    requestHash,
+    state: COMPLETED,
+    responseStatus: ACKNOWLEDGED,
+    responseBody,
+    createdAt: at,
+    expiresAt: PERMANENT,
+  } satisfies IdempotencyKey;
+  // Keep the signed evidence independent of the mutable JSON and dates sent to Prisma.
+  const inserted = await runUnscoped(
     'Record a verified buyer or invited supplier access under the RFQ owner from receiptSnapshot',
     () =>
       tx.idempotencyKey.create({
         data: {
-          ...scope,
-          requestHash,
-          state: COMPLETED,
-          responseStatus: ACKNOWLEDGED,
-          responseBody,
-          createdAt: at,
-          expiresAt: PERMANENT,
+          ...expected,
+          responseBody: { ...responseBody },
+          createdAt: new Date(at),
+          expiresAt: new Date(PERMANENT),
         },
       }),
   );
+  if (!isDeepStrictEqual(inserted, expected))
+    throw RastaError.internal('Persisted quotation access record is inconsistent');
   await publisher.enqueue(tx, {
     eventName: 'QUOTATION_ACCESSED',
     aggregateId: rfqId,
