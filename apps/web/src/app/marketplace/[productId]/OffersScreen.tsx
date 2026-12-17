@@ -120,7 +120,11 @@ function SortControl({
 }
 
 function confirmedForOrder(offer: Offer, standing: OfferSupplierState): boolean {
-  return offer.supplierQualification === 'QUALIFIED' && standing === 'QUALIFIED';
+  return (
+    offer.supplierQualification === 'QUALIFIED' &&
+    standing === 'QUALIFIED' &&
+    hasPermittedQuantity(offer)
+  );
 }
 
 function OfferRows({

@@ -246,8 +246,18 @@ describe('the marketplace search', () => {
       expect(send).not.toHaveBeenCalled();
     });
 
-    it('distinguishes a zero price from a missing offer', () => {
-      expectPrice([{ ...OFFER, unitPriceMinor: '0' }], formatMoney('0'));
+    it.each(['0', '0000'])('advertises neither price nor delivery for %s', (unitPriceMinor) => {
+      expectPrice([{ ...OFFER, unitPriceMinor }], 'ناموجود برای سفارش');
+      expect(screen.queryByText(/ریال|روز/)).not.toBeInTheDocument();
+    });
+
+    it('keeps zero prices in the count while advertising only the payable alternative', () => {
+      expectPrice(
+        [{ ...OFFER, unitPriceMinor: '0000', leadTimeDays: 0 }, fastest],
+        formatMoney(fastest.unitPriceMinor),
+      );
+      expect(screen.getByRole('cell', { name: '۱ روز' })).toBeInTheDocument();
+      expect(screen.getByRole('cell', { name: '۲' })).toBeInTheDocument();
     });
 
     it.each([

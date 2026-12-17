@@ -6,19 +6,30 @@ import type { Offer } from '@/server/marketplace';
 const MAX_OFFER_VERSION = 2_147_483_647;
 const MAX_OFFER_ID_LENGTH = 64;
 
+// Zero is valid money for comparison, but cannot fund a single-line order.
+function comparisonPrice({ unitPriceMinor: amountMinor, currency }: Offer): bigint | null {
+  return moneySchema.safeParse({ amountMinor, currency }).success ? BigInt(amountMinor) : null;
+}
+
+export function validOfferPrice(offer: Offer): boolean {
+  const price = comparisonPrice(offer);
+  return price !== null && price > 0n;
+}
+
 export function maximumQuantity(offer: Offer): number {
-  if (!validOfferPrice(offer)) return 0;
+  const price = comparisonPrice(offer);
+  if (price === null || price === 0n) return 0;
   const cap = PLACE_ORDER_LIMITS.quantity.max;
-  const price = BigInt(offer.unitPriceMinor);
-  // Only convert a bounded unit count to number. A zero total is rejected on submit.
-  const byAmount = price > 0n ? MAX_AMOUNT_MINOR / price : BigInt(cap);
+  // Only convert a bounded unit count to number.
+  const byAmount = MAX_AMOUNT_MINOR / price;
   return Math.min(offer.availableQuantity, byAmount < BigInt(cap) ? Number(byAmount) : cap);
 }
 
 export function minimumAmountIssue(offer: Offer): string | null {
-  return Number.isSafeInteger(offer.minimumQuantity) &&
-    validOfferPrice(offer) &&
-    BigInt(offer.unitPriceMinor) * BigInt(offer.minimumQuantity) > MAX_AMOUNT_MINOR
+  const price = comparisonPrice(offer);
+  if (price === null || !Number.isSafeInteger(offer.minimumQuantity)) return null;
+  if (price === 0n) return 'مبلغ سفارش باید بیشتر از صفر باشد';
+  return price * BigInt(offer.minimumQuantity) > MAX_AMOUNT_MINOR
     ? 'مبلغ حداقل سفارش از سقف مجاز بیشتر است'
     : null;
 }
@@ -30,11 +41,6 @@ export function hasPermittedQuantity(offer: Offer): boolean {
     offer.minimumQuantity >= 1 &&
     offer.minimumQuantity <= maximumQuantity(offer)
   );
-}
-
-export function validOfferPrice(offer: Offer): boolean {
-  const { unitPriceMinor: amountMinor, currency } = offer;
-  return moneySchema.safeParse({ amountMinor, currency }).success;
 }
 
 /** A duplicate id could pair the first row's price with the last row's signed version. */
@@ -52,7 +58,7 @@ export function validOfferSnapshot(productId: string, offers: readonly Offer[]):
       offer.version > MAX_OFFER_VERSION ||
       offer.minimumQuantity < 1 ||
       offer.availableQuantity < 0 ||
-      !validOfferPrice(offer)
+      comparisonPrice(offer) === null
     ) {
       return false;
     }
