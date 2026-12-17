@@ -14,7 +14,12 @@ import type {
 } from './payment-reconciliation.repository';
 import { topUpRequestHash } from './payment-replay';
 import { PaymentController } from './payment.controller';
-import { CAPTURED_NOT_CREDITED, PaymentService } from './payment.service';
+import {
+  CAPTURED_NOT_CREDITED,
+  CAPTURED_REFUND_UNKNOWN,
+  PaymentService,
+  REFUND_UNKNOWN,
+} from './payment.service';
 import type { PaymentProvider } from './provider';
 
 const organizationId = 'sample-org';
@@ -86,7 +91,11 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     walletHold: { findUnique: jest.fn(), findFirst: jest.fn() },
     paymentRefundDecline: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
     paymentIntent: {
-      findUnique: jest.fn(async () => ({ ...intent })),
+      aggregate: jest.fn().mockResolvedValue({ _sum: { amountMinor: null } }),
+      create: jest.fn(async ({ data }: { data: Partial<typeof intent> }) =>
+        Object.assign(intent, data),
+      ),
+      findUnique: jest.fn(async (): Promise<typeof intent | null> => ({ ...intent })),
       findUniqueOrThrow: jest.fn(async () => ({ ...intent })),
       update: jest.fn(async ({ data }: { data: Partial<typeof intent> }) =>
         Object.assign(intent, data),
@@ -110,7 +119,10 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     client: { ...tx, $transaction: transaction },
     transaction,
   } as unknown as PrismaService;
-  const env = { ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24 } as EconomicEnv;
+  const env = {
+    ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
+    OIDC_ISSUER_URL: creator.issuer,
+  } as EconomicEnv;
   const repository = new WalletRepository(prisma);
   const ledger = { enqueue: jest.fn(), reverse: jest.fn(), ownerOf: jest.fn() };
   const wallets = new WalletService(repository, ledger as unknown as LedgerService, prisma);
@@ -125,17 +137,14 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     capture: jest.fn(),
     refund: jest.fn(),
   };
+  const reconciliation = { open: jest.fn(), recordOutcome: jest.fn(), close: jest.fn() };
   const payments = new PaymentService(
     prisma,
     ledger as unknown as LedgerService,
     wallets,
     repository,
     provider as unknown as PaymentProvider,
-    {
-      open: jest.fn(),
-      recordOutcome: jest.fn(),
-      close: jest.fn(),
-    } as unknown as PaymentReconciliationRepository,
+    reconciliation as unknown as PaymentReconciliationRepository,
     env,
   );
   const store = new IdempotencyStore(prisma, env);
@@ -175,6 +184,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     env,
     request,
     refused,
+    reconciliation,
     lockIntent: jest.spyOn(payments, 'lockIntent'),
     lock,
     intent,
@@ -603,6 +613,129 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   return { ...f, request, once, keys, row, place, release, journal, debit, walletCredit: credit };
 }
 
+const simulated = { simulated: true, providerReference: 'sample-reference' };
+
+function uncreditedCapture(reply: unknown) {
+  const f = retry('purged', 'CREATED');
+  f.tx.paymentIntent.findUnique.mockResolvedValueOnce(null);
+  f.provider.authorize.mockResolvedValue({ ...simulated, outcome: 'AUTHORIZED' });
+  f.provider.capture.mockResolvedValue({ ...simulated, outcome: 'CAPTURED' });
+  const cause = RastaError.internal('sample capture write failure');
+  f.tx.transaction.create.mockRejectedValueOnce(cause);
+  f.provider.refund.mockResolvedValue(reply);
+  return { ...f, cause };
+}
+
+function expectUnresolved(
+  f: Pick<ReturnType<typeof retry>, 'intent' | 'reconciliation' | 'tx' | 'provider' | 'ledger'>,
+  kind: 'REFUND' | 'UNCREDITED_REFUND',
+): void {
+  expect(f.reconciliation.recordOutcome).not.toHaveBeenCalled();
+  expect(f.reconciliation.close).not.toHaveBeenCalled();
+  expect(f.reconciliation.open).toHaveBeenLastCalledWith(expect.anything(), {
+    organizationId,
+    paymentIntentId: f.intent.id,
+    kind,
+    outcome: 'PROVIDER_OUTCOME_UNKNOWN',
+    due: 'GRACE',
+  });
+  expect(f.provider.refund).toHaveBeenCalledTimes(1);
+  expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+  expect(f.ledger.reverse).not.toHaveBeenCalled();
+}
+
+describe.each([
+  { label: 'unknown outcome', reply: { ...simulated, outcome: 'UNKNOWN' } },
+  { label: 'missing outcome', reply: simulated },
+  { label: 'missing reply', reply: undefined },
+  { label: 'null reply', reply: null },
+  { label: 'missing simulation flag', reply: { outcome: 'FAILED', providerReference: 'sample' } },
+  {
+    label: 'string simulation flag',
+    reply: { ...simulated, outcome: 'FAILED', simulated: 'true' },
+  },
+  { label: 'nonsimulated success', reply: { ...simulated, outcome: 'REFUNDED', simulated: false } },
+  { label: 'nonsimulated decline', reply: { ...simulated, outcome: 'FAILED', simulated: false } },
+  { label: 'missing reference', reply: { simulated: true, outcome: 'REFUNDED' } },
+  { label: 'blank reference', reply: { ...simulated, outcome: 'FAILED', providerReference: ' ' } },
+  { label: 'malformed failure code', reply: { ...simulated, outcome: 'FAILED', failureCode: [] } },
+])('invalid refund reply: $label', ({ reply }) => {
+  it('preserves the operator hold through a same-key retry', async () => {
+    const f = refundRetry('REFUNDED');
+    const record = jest.spyOn(f.payments, 'recordRefund');
+    f.provider.refund.mockResolvedValue(reply);
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.keys.deleteMany).toHaveBeenCalledTimes(1);
+    f.keys.create.mockResolvedValueOnce(undefined); // Reclaim the failed request.
+    await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(f.intent).toMatchObject({ status: 'CAPTURED', failureReason: REFUND_UNKNOWN });
+    expectUnresolved(f, 'REFUND');
+    expect(f.place).toHaveBeenCalledTimes(1);
+    expect(f.release).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+    expect(f.tx.paymentRefundDecline.createMany).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        organizationId,
+        eventName: 'PAYMENT_REFUND_UNRECONCILED',
+        payload: expect.objectContaining({ reason: 'PROVIDER_OUTCOME_UNKNOWN' }),
+      }),
+    );
+  });
+
+  it('blocks a same-key credit after an unanswered compensation', async () => {
+    const f = uncreditedCapture(reply);
+    await expect(f.request()).rejects.toBe(f.cause);
+    await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(f.intent).toMatchObject({
+      status: 'AUTHORIZED',
+      failureReason: CAPTURED_REFUND_UNKNOWN,
+    });
+    expectUnresolved(f, 'UNCREDITED_REFUND');
+    expect(f.provider.authorize).toHaveBeenCalledTimes(1);
+    expect(f.provider.capture).toHaveBeenCalledTimes(1);
+    expect(f.tx.transaction.create).toHaveBeenCalledTimes(1);
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        organizationId,
+        eventName: 'PAYMENT_CAPTURE_UNRECONCILED',
+        payload: expect.objectContaining({ providerRefund: 'UNKNOWN' }),
+      }),
+    );
+  });
+});
+
+it('allows a retry to credit only after an explicit simulated compensation decline', async () => {
+  const f = uncreditedCapture({ ...simulated, outcome: 'FAILED' });
+  await expect(f.request()).rejects.toBe(f.cause);
+  expect(f.reconciliation.recordOutcome).toHaveBeenCalledWith(
+    f.tx,
+    expect.objectContaining({
+      organizationId,
+      paymentIntentId: f.intent.id,
+      kind: 'UNCREDITED_REFUND',
+      attemptKey: key + ':uncredited',
+      outcome: 'DECLINED',
+      providerReference: simulated.providerReference,
+    }),
+  );
+  expect(f.intent.failureReason).toBe(CAPTURED_NOT_CREDITED);
+  await expect(f.request()).resolves.toMatchObject({ status: 'CAPTURED' });
+  expect(f.credit).toHaveBeenCalledTimes(1);
+  expect(f.provider.refund).toHaveBeenCalledTimes(1);
+});
+
+it('closes a returned capture without credit on explicit simulated success', async () => {
+  const f = uncreditedCapture({ ...simulated, outcome: 'REFUNDED' });
+  await expect(f.request()).resolves.toMatchObject({ status: 'FAILED' });
+  expect(f.intent.status).toBe('FAILED');
+  expect(f.reconciliation.recordOutcome).not.toHaveBeenCalled();
+  expect(f.credit).not.toHaveBeenCalled();
+});
+
 function recovery() {
   const f = refundRetry('REFUNDED');
   f.intent.failureReason = 'REFUND_UNKNOWN';
@@ -824,7 +957,7 @@ describe('refund identity', () => {
       const f = refundRetry(outcome);
       f.provider.refund.mockImplementation(async () => {
         f.intent.provider = 'foreign';
-        return { outcome, simulated: true };
+        return { outcome, simulated: true, providerReference: 'sample-reference' };
       });
       await expect(f.request()).rejects.toBeInstanceOf(RastaError);
       expect(f.place).toHaveBeenCalledTimes(1);
@@ -883,14 +1016,7 @@ describe('refund identity', () => {
     expect(f.getRefundStatus).not.toHaveBeenCalled();
   });
 
-  it('keeps the hold when a provider returns a nonsimulated result', async () => {
-    const f = refundRetry('REFUNDED');
-    f.provider.refund.mockResolvedValue({ outcome: 'REFUNDED', simulated: false });
-    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
-    expect(f.intent.failureReason).toBe('REFUND_UNKNOWN');
-    expect(f.release).not.toHaveBeenCalled();
-    expect(f.ledger.reverse).not.toHaveBeenCalled();
-
+  it('keeps the hold when the refund status is nonsimulated', async () => {
     const r = recovery();
     r.getRefundStatus.mockResolvedValue({ ...r.confirmed, simulated: false });
     await r.escalated('PROVIDER_MISMATCH');
@@ -900,7 +1026,7 @@ describe('refund identity', () => {
     const f = refundRetry('REFUNDED');
     f.provider.refund.mockImplementation(async () => {
       f.wallet.currency = 'USD';
-      return { outcome: 'REFUNDED', simulated: true };
+      return { outcome: 'REFUNDED', simulated: true, providerReference: 'sample-reference' };
     });
     await expect(f.request()).rejects.toBeInstanceOf(RastaError);
     expect(f.provider.refund).toHaveBeenCalledTimes(1);

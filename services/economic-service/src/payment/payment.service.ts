@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
+import { z } from 'zod';
 import { ERROR_CODES, ID_PREFIXES, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
@@ -24,7 +25,7 @@ import {
 } from '../observability/metrics';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import type { PaymentProvider, RefundResult } from './provider';
+import type { PaymentProvider, RefundRequest } from './provider';
 import {
   assertTopUpCreator,
   captureEvidence,
@@ -49,6 +50,18 @@ import {
 import { PaymentReconciliationRepository } from './payment-reconciliation.repository';
 import { ECONOMIC_RECORDED_SOURCE_TYPES } from '../transaction/recorded-sources';
 import type { PaymentIntent } from '../generated/prisma';
+
+// Only an explicit simulated FAILED is evidence of a decline (ADR-064).
+// Use the same validated outcome for the evidence and the wallet decision.
+const simulatedRefund = z.object({
+  simulated: z.literal(true),
+  outcome: z
+    .enum(['REFUNDED', 'FAILED'])
+    .transform((value) => (value === 'FAILED' ? ('DECLINED' as const) : value)),
+  providerReference: z.string().regex(/\S/),
+  failureCode: z.string().optional(),
+});
+type ConfirmedRefund = z.infer<typeof simulatedRefund>;
 
 /**
  * Payments — the boundary between this platform and money it does not hold
@@ -582,6 +595,12 @@ export class PaymentService {
     throw recorded.cause;
   }
 
+  private async requestRefund(request: RefundRequest): Promise<ConfirmedRefund> {
+    const reply = simulatedRefund.safeParse(await this.provider.refund(request));
+    if (!reply.success) throw RastaError.internal('Inconsistent refund response');
+    return reply.data;
+  }
+
   /**
    * The provider captured the money and the ledger could not record it.
    *
@@ -607,7 +626,7 @@ export class PaymentService {
    *   - it declined the refund: the capture is certainly still held, so
    *     `CAPTURED_NOT_CREDITED`, and a same-key retry credits it once the
    *     wallet has room ({@link resume});
-   *   - the call failed without an answer (a timeout, a lost response): the
+   *   - the call timed out, or the reply was lost or malformed: the
    *     provider may have refunded, so `CAPTURED_REFUND_UNKNOWN`, and nothing
    *     credits it. Crediting a capture the payer already has back would give
    *     the money twice. An `UNCREDITED_REFUND` reconciliation task is opened
@@ -631,23 +650,15 @@ export class PaymentService {
     // Three outcomes, not two (ADR-064, U6): a call that failed without an
     // answer is not a refusal. It was treated as one, and a same-key retry
     // then credited a capture the provider may already have returned.
-    let refundReference: string | null = null;
-    const refund: 'REFUNDED' | 'DECLINED' | 'UNKNOWN' = await this.provider
-      .refund({
-        paymentIntentId: intentId,
-        providerReference,
-        amountMinor,
-        currency,
-        idempotencyKey: `${idempotencyKey}:uncredited`,
-        reason: 'the capture could not be credited to the wallet',
-      })
-      .then(
-        (result) => {
-          refundReference = result.providerReference;
-          return result.outcome === 'REFUNDED' ? 'REFUNDED' : 'DECLINED';
-        },
-        () => 'UNKNOWN',
-      );
+    const result = await this.requestRefund({
+      paymentIntentId: intentId,
+      providerReference,
+      amountMinor,
+      currency,
+      idempotencyKey: `${idempotencyKey}:uncredited`,
+      reason: 'the capture could not be credited to the wallet',
+    }).catch(() => null);
+    const refund = result?.outcome ?? 'UNKNOWN';
 
     if (refund !== 'REFUNDED') {
       const marker = refund === 'DECLINED' ? CAPTURED_NOT_CREDITED : CAPTURED_REFUND_UNKNOWN;
@@ -656,14 +667,14 @@ export class PaymentService {
       await this.prisma.transaction(async (tx) => {
         // The decline that makes it creditable, kept with it (#1017 r3): the
         // database moves no intent to CAPTURED_NOT_CREDITED without it.
-        if (marker === CAPTURED_NOT_CREDITED) {
+        if (result?.outcome === 'DECLINED') {
           await this.reconciliation.recordOutcome(tx, {
             organizationId,
             paymentIntentId: intentId,
             kind: 'UNCREDITED_REFUND',
             attemptKey: `${idempotencyKey}:uncredited`,
             outcome: 'DECLINED',
-            providerReference: refundReference,
+            providerReference: result.providerReference,
           });
         }
         await tx.paymentIntent.update({
@@ -1075,9 +1086,9 @@ export class PaymentService {
 
     // 2. Ask the provider.
     if (requested.next === 'ASK') {
-      let providerResult: RefundResult;
+      let providerResult: ConfirmedRefund;
       try {
-        providerResult = await this.provider.refund({
+        providerResult = await this.requestRefund({
           paymentIntentId: intentId,
           providerReference: requested.row.providerReference ?? intentId,
           amountMinor: requested.row.amountMinor,
@@ -1085,9 +1096,6 @@ export class PaymentService {
           idempotencyKey: refundAttemptKey(requested.row),
           reason,
         });
-        if (providerResult.simulated !== true) {
-          throw RastaError.internal('Inconsistent refund response');
-        }
       } catch (error) {
         await this.markRefundUnresolved(requested.row, REFUND_UNKNOWN, 'PROVIDER_OUTCOME_UNKNOWN');
         throw error;
@@ -1101,11 +1109,11 @@ export class PaymentService {
         paymentIntentId: intentId,
         kind: 'REFUND',
         attemptKey: refundAttemptKey(requested.row),
-        outcome: providerResult.outcome === 'REFUNDED' ? 'REFUNDED' : 'DECLINED',
+        outcome: providerResult.outcome,
         providerReference: providerResult.providerReference,
       });
 
-      if (providerResult.outcome === 'FAILED') {
+      if (providerResult.outcome === 'DECLINED') {
         const context = {
           intentId,
           code: failureCodeFrom(providerResult.failureCode, 'REFUND_DECLINED'),
