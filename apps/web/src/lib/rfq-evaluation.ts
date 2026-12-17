@@ -13,10 +13,11 @@ export const RECUSAL_REASONS = {
 
 type Criterion = { scoringMethod: 'MANUAL_SCORE' | 'PASS_FAIL'; maxScore: number };
 const SCORE_DECIMALS = 2;
+export const RFQ_SCORE_SCALE = 10 ** SCORE_DECIMALS;
 
 export function parseRfqScore(input: string, criterion: Criterion): number | null {
   const score = parseScaledDecimalInput(input, SCORE_DECIMALS);
-  const maximum = criterion.maxScore * 10 ** SCORE_DECIMALS;
+  const maximum = criterion.maxScore * RFQ_SCORE_SCALE;
   if (score === null || score > maximum) return null;
   if (criterion.scoringMethod === 'PASS_FAIL' && score !== 0 && score !== maximum) return null;
   return score;

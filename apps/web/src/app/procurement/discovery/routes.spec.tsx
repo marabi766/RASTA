@@ -1496,7 +1496,7 @@ describe('organization aggregation settings', () => {
 describe('provisional buyer evaluation', () => {
   const evaluator = member('ORG-A', 'ORGANIZATION_ADMIN');
   const opened = { ...rfq, closedAt: rfq.quotationClosingAt, version: 3, status: 'EVALUATING' };
-  const first = { quotationId: 'QOT-1', totalScaled: '9007199254740993', rank: 1, tied: true };
+  const first = { quotationId: 'QOT-1', totalScaled: '9290000', rank: 1, tied: true };
   const second = { ...first, quotationId: 'QOT-2' };
   const third = { quotationId: 'QOT-3', totalScaled: '0', rank: 3, tied: false };
   const matrix = {
@@ -1533,10 +1533,64 @@ describe('provisional buyer evaluation', () => {
     expect(headers.get('authorization')).toBe(`Bearer ${evaluator.accessToken}`);
     expect(headers.has('idempotency-key')).toBe(false);
     expect(html).toContain('ارزیابی برای بررسی نهایی آماده است');
-    expect(html.match(/۹۰۰۷۱۹۹۲۵۴٫۷۴۰۹۹۳/g)).toHaveLength(2);
+    expect(html.match(/۹٫۲۹/g)).toHaveLength(2);
     expect(html.match(/۱ \(مشترک\)/g)).toHaveLength(2);
     expect(html).toMatch(/QOT-1.*QOT-2.*QOT-3.*>۰<.*رتبه موقت.*>۳</);
     expect(html).not.toMatch(/sealed-marker|قیمت واحد|\/award|\/purchase-orders/);
+  });
+
+  it.each([
+    {
+      criteria: [{ ...rfq.criteria[0]!, maxScore: 1_000_000 }],
+      limit: '1000000000000',
+      excess: '1000000000001',
+      display: '۱۰۰۰۰۰۰',
+    },
+    {
+      criteria: [
+        { ...rfq.criteria[0]!, weightBp: 8000 },
+        { code: 'SPEC', label: 'انطباق', weightBp: 2000, scoringMethod: 'PASS_FAIL', maxScore: 1 },
+      ],
+      limit: '8200000',
+      excess: '8200001',
+      display: '۸٫۲',
+    },
+  ])(
+    'accepts the frozen maximum $limit and rejects one unit above it',
+    async ({ criteria, limit, excess, display }) => {
+      const renderScore = async (totalScaled: string): Promise<string> => {
+        answer({ ...opened, criteria });
+        answer({ ...matrix, rows: [{ ...first, tied: false, totalScaled }] });
+        return detail(query());
+      };
+      const accepted = await renderScore(limit);
+      expect(accepted).toContain('ارزیابی برای بررسی نهایی آماده است');
+      expect(accepted).toContain(`>${display}<`);
+      const rejected = await renderScore(excess);
+      expect(rejected).toContain('مشاهده ارزیابی ممکن نشد');
+      expect(rejected).not.toMatch(/QOT-|برای بررسی نهایی آماده است/);
+    },
+  );
+
+  it('rejects oversized totals before bigint conversion', async () => {
+    const totalScaled = '9'.repeat(4096);
+    answer(opened);
+    answer({
+      ...matrix,
+      rows: [
+        { ...first, tied: false, totalScaled },
+        { ...third, rank: 2 },
+      ],
+    });
+    const convert = jest.spyOn(globalThis, 'BigInt');
+    try {
+      const html = await detail(query());
+      expect(convert).not.toHaveBeenCalledWith(totalScaled);
+      expect(html).toContain('مشاهده ارزیابی ممکن نشد');
+      expect(html).not.toMatch(/QOT-|برای بررسی نهایی آماده است/);
+    } finally {
+      convert.mockRestore();
+    }
   });
 
   it.each([
@@ -1562,7 +1616,7 @@ describe('provisional buyer evaluation', () => {
     { rows: [first, first] },
     { rows: [first, { ...second, tied: false }] },
     { rows: [first, second, { ...third, rank: 2 }] },
-    { rows: [first, second, { ...third, totalScaled: '9007199254740994' }] },
+    { rows: [first, second, { ...third, totalScaled: '9300000' }] },
     { rows: [first, second, { ...third, totalScaled: '0.1' }] },
     { rows: [first, second, { ...third, unitPriceMinor: 'private-price' }] },
   ])('rejects the entire inconsistent or overexposed matrix %#', async (change) => {
@@ -1720,14 +1774,17 @@ describe('buyer quotation review', () => {
       );
     });
 
-    it('withholds every form if the matrix ranks a quotation outside the review', async () => {
+    it.each([
+      { quotationId: 'QOT-2', totalScaled: '100' },
+      { quotationId: bid.quotationId, totalScaled: '10000001' },
+    ])('withholds every form for an unknown quotation or excessive total %#', async (row) => {
       answer(openedRfq);
       answer(review);
       answer({
         ...matrix,
         ready: true,
         readinessBlockedBy: null,
-        rows: [{ quotationId: 'QOT-2', rank: 1, tied: false, totalScaled: '100' }],
+        rows: [{ ...row, rank: 1, tied: false }],
       });
       expect(await detail(assess())).not.toContain('ثبت تصمیم ارزیابی');
     });

@@ -7,6 +7,7 @@ import {
   plainText,
 } from '@rasta/contracts';
 import { MAX_QUANTITY } from '@/lib/demand-commands';
+import { RFQ_SCORE_SCALE } from '@/lib/rfq-evaluation';
 import { z } from 'zod';
 import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
@@ -293,6 +294,7 @@ export async function fetchBuyerQuotations(
 
 // ADR-070. The matrix is a separate audited read. It never needs the
 // quotation contents, supplier identities or individual evaluator decisions.
+const MAX_TOTAL_DIGITS = String(TOTAL_WEIGHT_BP * MAX_SCORE * RFQ_SCORE_SCALE).length;
 const evaluationSchema = z.strictObject({
   rfqId: rfqIdSchema,
   ready: z.boolean(),
@@ -302,7 +304,9 @@ const evaluationSchema = z.strictObject({
   rows: z.array(
     z.strictObject({
       quotationId: seedIdSchema(ID_PREFIXES.quotation),
-      totalScaled: z.string().regex(/^(0|[1-9][0-9]*)$/),
+      totalScaled: z
+        .string()
+        .refine((value) => value.length <= MAX_TOTAL_DIGITS && /^(0|[1-9][0-9]*)$/.test(value)),
       rank: z.number().int().positive(),
       tied: z.boolean(),
     }),
@@ -310,14 +314,25 @@ const evaluationSchema = z.strictObject({
 });
 export type BuyerEvaluation = z.infer<typeof evaluationSchema>;
 
-function consistentEvaluation({ ready, readinessBlockedBy, rows }: BuyerEvaluation): boolean {
+function consistentEvaluation(
+  { ready, readinessBlockedBy, rows }: BuyerEvaluation,
+  criteria: RfqDetail['criteria'],
+): boolean {
   if (ready !== (readinessBlockedBy === null) || (ready && !rows.length)) return false;
   if (readinessBlockedBy === 'NO_QUALIFIED_QUOTATIONS' && rows.length) return false;
   if (new Set(rows.map((row) => row.quotationId)).size !== rows.length) return false;
+  // The first row is bounded by the frozen criteria, each later row by its predecessor.
+  let ceiling = criteria.reduce(
+    (sum, { weightBp, maxScore }) =>
+      sum + BigInt(weightBp) * BigInt(maxScore) * BigInt(RFQ_SCORE_SCALE),
+    0n,
+  );
   // Validate the service's competition ranks (1, 1, 3) without sorting or breaking ties.
   return rows.every(({ totalScaled, rank, tied }, index) => {
+    const total = BigInt(totalScaled);
+    if (total > ceiling) return false;
+    ceiling = total;
     const previous = rows[index - 1];
-    if (previous && BigInt(previous.totalScaled) < BigInt(totalScaled)) return false;
     const sameAsPrevious = previous?.totalScaled === totalScaled;
     return (
       rank === (sameAsPrevious ? previous.rank : index + 1) &&
@@ -344,7 +359,7 @@ export async function fetchBuyerEvaluation(
     `/v1/rfqs/${encodeURIComponent(rfq.id)}/evaluation`,
     evaluationSchema,
     'BUYER',
-    (data) => data.rfqId === rfq.id && consistentEvaluation(data),
+    (data) => data.rfqId === rfq.id && consistentEvaluation(data, rfq.criteria),
     'MALFORMED',
   );
 }
