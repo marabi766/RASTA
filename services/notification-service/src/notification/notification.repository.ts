@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { runUnscoped } from '@rasta/nest-common';
+import { RastaError, runUnscoped } from '@rasta/nest-common';
 import { Prisma, type NotificationIntent } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import {
@@ -125,6 +125,18 @@ const IN_APP_MAX_ATTEMPTS = 1;
 export const EMAIL_MAX_ATTEMPTS = 6;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** A partial insert must roll back the fenced DISPATCHED update as well. */
+async function insertDispatchBatch<Row>(
+  rows: Row[],
+  insert: (data: Row[]) => Promise<Prisma.BatchPayload>,
+): Promise<void> {
+  if (rows.length === 0) return;
+  const { count } = await insert(rows);
+  if (count !== rows.length) {
+    throw RastaError.internal('Unexpected notification dispatch insertion count');
+  }
+}
 
 /**
  * Bounds on the two transactions, stated rather than inherited.
@@ -650,14 +662,10 @@ export class NotificationRepository {
         }
       }
 
-      if (resolutions.length > 0) {
-        await tx.recipientResolution.createMany({ data: resolutions });
-        await tx.notificationDelivery.createMany({ data: deliveries });
-        await tx.deliveryAttempt.createMany({ data: attempts });
-      }
-      if (inApp.length > 0) {
-        await tx.inAppNotification.createMany({ data: inApp });
-      }
+      await insertDispatchBatch(resolutions, (data) => tx.recipientResolution.createMany({ data }));
+      await insertDispatchBatch(deliveries, (data) => tx.notificationDelivery.createMany({ data }));
+      await insertDispatchBatch(attempts, (data) => tx.deliveryAttempt.createMany({ data }));
+      await insertDispatchBatch(inApp, (data) => tx.inAppNotification.createMany({ data }));
 
       return {
         deliveries: deliveries.length,
