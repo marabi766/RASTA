@@ -56,7 +56,7 @@ function unverifiedRelease(): RastaError {
 }
 
 /** Even on supplier reads, the buyer owns every line of the filing. */
-function hasBoundLines(row: ReturnRequestRow): boolean {
+export function hasBoundLines(row: ReturnRequestRow): boolean {
   return (
     Array.isArray(row.lines) &&
     row.lines.length > 0 &&

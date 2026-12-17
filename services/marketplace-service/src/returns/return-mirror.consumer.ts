@@ -1,5 +1,7 @@
-import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
+import { isDeepStrictEqual } from 'node:util';
+import { DLQ_REASONS, ERROR_CODES, type EventEnvelope } from '@rasta/contracts';
 import {
+  RastaError,
   UnprocessableEventError,
   type EventConsumer,
   type EventHandler,
@@ -14,10 +16,23 @@ import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { returnMirrorEventsTotal, returnTransitionsTotal } from '../observability/metrics';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
-import { decideMirror, mirrorStepOf, type MirrorRules, type MirrorStep } from './return-mirror';
+import {
+  assertMirrorSource,
+  decideMirror,
+  mirrorStepOf,
+  type MirrorRules,
+  type MirrorStep,
+} from './return-mirror';
 import { ReturnRepository, type LockedReturnRow, type ReturnRequestRow } from './return.repository';
-import { commandKeyHash, facts } from './return.service';
-import { versionAfter } from './state-machine';
+import { commandKeyHash, facts, hasBoundLines } from './return.service';
+import { canMoveReturn, PHYSICAL_RETURN_STATUSES, versionAfter } from './state-machine';
+
+function unverifiedMirror(): RastaError {
+  return new RastaError(
+    ERROR_CODES.INTERNAL_ERROR,
+    'Return mirror transition could not be verified',
+  );
+}
 
 /** The consumer group, and this consumer's key in `processed_event`. */
 export const RETURN_MIRROR_CONSUMER = 'marketplace-service.return-mirror';
@@ -175,22 +190,35 @@ export class ReturnMirrorConsumer {
   ): Promise<'applied' | 'duplicate' | 'stale'> {
     const payload = step.payload;
     // The row lock serialises every delivery about this request, the same event twice included.
-    const locked = await this.repository.lockRequest(tx, payload.returnRequestId);
-    const row = locked ? await this.repository.findWithLines(locked.id, tx) : null;
-    const decision = decideMirror(
-      envelope,
-      step,
-      locked && row ? { ...locked, lines: row.lines } : null,
-      this.rules,
+    const locked = await this.repository.lockRequest(
+      tx,
+      payload.returnRequestId,
+      payload.buyerOrganizationId,
     );
+    assertMirrorSource(envelope, step, locked);
+    const before = await this.repository.findWithLines(locked.id, tx, locked.organizationId);
+    const physical = PHYSICAL_RETURN_STATUSES.some((status) => status === locked.status);
+    if (
+      !before ||
+      !isDeepStrictEqual(before, { ...before, ...locked }) ||
+      !hasBoundLines(before) ||
+      new Set(before.lines.map((line) => line.orderLineId)).size !== before.lines.length ||
+      (physical && !locked.returnShipmentId) ||
+      (locked.status === 'AUTHORIZED' && locked.returnShipmentId !== null) ||
+      ((physical || locked.status === 'AUTHORIZED') &&
+        locked.version !== versionAfter(locked.status, locked.status))
+    ) {
+      throw unverifiedMirror();
+    }
+    const decision = decideMirror(envelope, step, { ...locked, lines: before.lines }, this.rules);
     const marked = await this.isMarked(tx, envelope.eventId);
 
     if (decision === 'STALE') return marked ? 'duplicate' : 'stale';
     if (decision === 'AHEAD') {
       throw new ReturnStepAheadError(
         `${envelope.eventName} ${envelope.eventId} is step ${step.seq} of return shipment ` +
-          `${payload.returnShipmentId}, but return request ${locked!.id} is at version ` +
-          `${locked!.version}: its earlier step has not been applied; replay it after that one`,
+          `${payload.returnShipmentId}, but return request ${locked.id} is at version ` +
+          `${locked.version}: its earlier step has not been applied; replay it after that one`,
       );
     }
     if (marked) {
@@ -200,7 +228,7 @@ export class ReturnMirrorConsumer {
       );
     }
 
-    await this.move(tx, envelope, step, locked!);
+    await this.move(tx, envelope, step, locked, before);
     await tx.processedEvent.create({
       data: { eventId: envelope.eventId, consumerName: RETURN_MIRROR_CONSUMER },
     });
@@ -220,17 +248,23 @@ export class ReturnMirrorConsumer {
     envelope: EventEnvelope,
     step: MirrorStep,
     locked: LockedReturnRow,
+    before: ReturnRequestRow,
   ): Promise<void> {
     // The mirror's own clock orders the history (never before the step it follows); the step's
     // instant is inventory's fact and is stored as reported.
     const at = new Date(Math.max(Date.now(), locked.updatedAt.getTime()));
     const version = versionAfter(step.to, locked.status);
-    const moved = await this.repository.advance(tx, locked, {
+    if (!canMoveReturn(locked.status, step.to) || version !== locked.version + 1) {
+      throw unverifiedMirror();
+    }
+    const change = {
       status: step.to,
       version,
       updatedAt: at,
       ...stepColumns(step),
-    });
+    };
+    const expected = { ...before, ...change, lines: before.lines.map((line) => ({ ...line })) };
+    const moved = await this.repository.advance(tx, locked, { ...change });
     if (!moved) throw new Error(`Return request ${locked.id} changed under its own lock`);
 
     await this.repository.insertHistory(tx, {
@@ -250,8 +284,14 @@ export class ReturnMirrorConsumer {
       occurredAt: at,
     });
 
-    const row = await this.repository.findWithLines(locked.id, tx);
-    if (!row) throw new Error(`Return request ${locked.id} vanished inside its own transaction`);
+    const row = await this.repository.findWithLines(locked.id, tx, locked.organizationId);
+    if (
+      !row ||
+      row.returnShipmentId !== step.payload.returnShipmentId ||
+      !isDeepStrictEqual(row, expected)
+    ) {
+      throw unverifiedMirror();
+    }
     await this.publish(tx, envelope, step, row);
     returnTransitionsTotal.inc({ service: SERVICE_NAME, to: step.to });
   }

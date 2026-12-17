@@ -169,6 +169,16 @@ describe('mirrorStepOf — what an inventory event is to the mirror', () => {
     }
   });
 
+  it.each([{ aggregateType: 'Order' }, { aggregateId: REQUEST }, { streamKey: REQUEST }])(
+    'refuses a shipment envelope crossed with %j',
+    (overrides) => {
+      const error = refusal(() =>
+        mirrorStepOf(envelope('RETURN_SHIPMENT_DISPATCHED', {}, overrides)),
+      );
+      expect(error.reason).toBe(DLQ_REASONS.SOURCE_UNCONFIRMED);
+    },
+  );
+
   it('refuses a stream position that is not the payload’s', () => {
     expect(mirrorStepOf(envelope('RETURN_SHIPMENT_RECEIVED', {}, { streamSeq: 2 }))?.seq).toBe(2);
     const error = refusal(() =>
@@ -207,15 +217,16 @@ describe('decideMirror — whether a step may move the request it names', () => 
     expect(decideMirror(x, resolved, done, STRICT)).toBe('STALE');
   });
 
-  it('refuses a request it does not know', () => {
+  it('does not distinguish a missing request from another buyer’s', () => {
     const [source, first] = step('RETURN_SHIPMENT_DISPATCHED');
     const error = refusal(() => decideMirror(source, first, null, STRICT));
-    expect(error.reason).toBe(DLQ_REASONS.BUSINESS_RULE_VIOLATION);
+    expect(error.reason).toBe(DLQ_REASONS.SOURCE_UNCONFIRMED);
   });
 
   it('refuses, before telling anything apart, a request of other organizations or order', () => {
     const [source, first] = step('RETURN_SHIPMENT_DISPATCHED');
     for (const other of [
+      request({ id: 'RET_OTHER' }),
       request({ supplierOrganizationId: 'ORG-OTHER-SUPPLIER' }),
       request({ organizationId: 'ORG-OTHER-BUYER' }),
       request({ orderId: `ORD_${'1'.repeat(26)}` }),
@@ -451,7 +462,7 @@ describe('ReturnMirrorConsumer without a database', () => {
     ).rejects.toMatchObject({ reason: DLQ_REASONS.SOURCE_UNCONFIRMED });
   });
 
-  async function replayBacklog(provinceId: string): Promise<void> {
+  function fixture() {
     const marked = new Set<string>();
     const processedEvent = {
       findUnique: ({ where }: { where: { eventId_consumerName: { eventId: string } } }) => {
@@ -462,12 +473,23 @@ describe('ReturnMirrorConsumer without a database', () => {
     };
     const tx = { processedEvent };
     const prisma = {
-      transaction: jest.fn((work: (client: typeof tx) => Promise<unknown>) => work(tx)),
+      transaction: jest.fn(async (work: (client: typeof tx) => Promise<unknown>) => {
+        const before = row;
+        try {
+          return await work(tx);
+        } catch (error) {
+          row = before;
+          throw error;
+        }
+      }),
     };
-    let row = { ...request(), updatedAt: new Date(0) };
+    let row = { ...request(), lines: [ownLine], updatedAt: new Date(0) };
     const repository = {
-      lockRequest: () => row,
-      findWithLines: () => row,
+      lockRequest: jest.fn(() => {
+        const { lines: _lines, ...locked } = row;
+        return locked;
+      }),
+      findWithLines: jest.fn(() => row),
       advance: jest.fn((_tx: unknown, _locked: unknown, update: Partial<typeof row>) => {
         row = { ...row, ...update };
         return true;
@@ -487,6 +509,111 @@ describe('ReturnMirrorConsumer without a database', () => {
         silent(),
       );
 
+    return {
+      mirror,
+      repository,
+      prisma,
+      tx,
+      processedEvent,
+      marked,
+      events,
+      subscription,
+      build,
+      get row() {
+        return row;
+      },
+    };
+  }
+
+  const ownLine = {
+    ...request().lines[0]!,
+    id: 'RLN_1',
+    organizationId: BUYER,
+    returnRequestId: REQUEST,
+  };
+  const foreignLine = { ...ownLine, organizationId: 'ORG-OTHER', returnRequestId: 'RET_OTHER' };
+  const crossed = {
+    id: foreignLine.returnRequestId,
+    organizationId: foreignLine.organizationId,
+    lines: [foreignLine],
+  };
+
+  it.each<[string, number, Record<string, unknown>]>([
+    ['initial request', 1, crossed],
+    ['initial empty lines', 1, { lines: [] }],
+    ['initial duplicate line', 1, { lines: [ownLine, ownLine] }],
+    ['initial line buyer', 1, { lines: [{ ...ownLine, organizationId: 'ORG-OTHER' }] }],
+    ['initial line request', 1, { lines: [{ ...ownLine, returnRequestId: 'RET_OTHER' }] }],
+    ['initial version', 1, { version: 3 }],
+    ['persisted request', 2, crossed],
+    ['shipment', 2, { returnShipmentId: 'RSP_OTHER' }],
+    ['version', 2, { version: 4 }],
+    ['status', 2, { status: 'AUTHORIZED' }],
+    ['dispatch instant', 2, { inTransitAt: new Date(0) }],
+    ['line quantity', 2, { lines: [{ ...ownLine, quantity: 1 }] }],
+    ['line ownership', 2, { lines: [foreignLine] }],
+    ['reservation', 2, { dispatchReservationId: 'OTHER' }],
+  ])('rejects a substituted %s and accepts genuine redelivery once', async (_name, read, patch) => {
+    const f = fixture();
+    const consumer = f.mirror(profile(...required));
+    const source = envelope('RETURN_SHIPMENT_DISPATCHED');
+    const before = f.row;
+    if (read === 2) f.repository.findWithLines.mockImplementationOnce(() => f.row);
+    f.repository.findWithLines.mockImplementationOnce(() => ({ ...f.row, ...patch }));
+    await expect(consumer.handle(source)).rejects.toThrow(
+      'Return mirror transition could not be verified',
+    );
+    expect(f.repository.advance).toHaveBeenCalledTimes(read - 1);
+    expect(f.row).toEqual(before);
+    expect(f.processedEvent.create).not.toHaveBeenCalled();
+    expect(f.events.enqueue).not.toHaveBeenCalled();
+    await expect(consumer.handle(source)).resolves.toBeUndefined();
+    await expect(consumer.handle(source)).resolves.toBe('SKIPPED');
+    expect(f.repository.lockRequest).toHaveBeenCalledWith(f.tx, REQUEST, BUYER);
+    expect(f.repository.findWithLines).toHaveBeenCalledWith(REQUEST, f.tx, BUYER);
+    expect(f.processedEvent.create).toHaveBeenCalledTimes(1);
+    expect(f.events.enqueue).toHaveBeenCalledTimes(1);
+    expect(f.events.enqueue).toHaveBeenCalledWith(
+      f.tx,
+      expect.objectContaining({
+        organizationId: BUYER,
+        aggregateId: REQUEST,
+        eventName: 'RETURN_IN_TRANSIT',
+        payload: expect.objectContaining({
+          returnRequestId: REQUEST,
+          returnShipmentId: SHIPMENT,
+          returnVersion: 3,
+        }),
+      }),
+    );
+  });
+
+  it.each<[number, Record<string, unknown>]>([
+    [1, { receivedAt: new Date(0) }],
+    [2, { inspectionReportDocumentId: 'DOC_OTHER' }],
+    [3, { resolvedAt: new Date(0) }],
+  ])('verifies the persisted fields after %i prior steps', async (index, patch) => {
+    const f = fixture();
+    const consumer = f.mirror(profile(...required));
+    for (const prior of backlog.slice(0, index)) await consumer.handle(prior);
+    const source = backlog[index]!;
+    f.repository.findWithLines
+      .mockImplementationOnce(() => f.row)
+      .mockImplementationOnce(() => ({ ...f.row, ...patch }));
+    await expect(consumer.handle(source)).rejects.toThrow(
+      'Return mirror transition could not be verified',
+    );
+    expect(f.marked.has(source.eventId)).toBe(false);
+    expect(f.events.enqueue).toHaveBeenCalledTimes(index);
+    await expect(consumer.handle(source)).resolves.toBeUndefined();
+    await expect(consumer.handle(source)).resolves.toBe('SKIPPED');
+    expect(f.events.enqueue).toHaveBeenCalledTimes(index + 1);
+  });
+
+  async function replayBacklog(provinceId: string): Promise<void> {
+    const f = fixture();
+    const { mirror, repository, prisma, tx, processedEvent, marked, events, subscription, build } =
+      f;
     const disabled = mirror(selection(provinceId, 'parts', 'inventory'));
     await disabled.start();
     for (const event of backlog) await disabled.handle(event);
@@ -536,7 +663,7 @@ describe('ReturnMirrorConsumer without a database', () => {
         'SKIPPED',
       );
     }
-    expect(row).toMatchObject({ status: 'RESOLVED', version: 6, organizationId: BUYER });
+    expect(f.row).toMatchObject({ status: 'RESOLVED', version: 6, organizationId: BUYER });
     expect(repository.advance).toHaveBeenCalledTimes(backlog.length);
     expect(repository.insertHistory).toHaveBeenCalledTimes(backlog.length);
     expect(events.enqueue).toHaveBeenCalledTimes(backlog.length);
