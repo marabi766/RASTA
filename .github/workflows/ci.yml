@@ -4058,6 +4058,7 @@ jobs:
             quay.io/keycloak/keycloak:26.0@sha256:09a381c715ab0b111835b70f2905955274843a219c6f27efb348e4d9f4086858 \
             /opt/keycloak/data/import/dev-realm-gate.sh start-dev --import-realm
 
+      - *temporal_test_server_cache
       - run: pnpm install --frozen-lockfile
 
       - name: Provision databases, roles and extensions
@@ -4596,6 +4597,7 @@ jobs:
             --project=economic-api --project=marketplace-api --project=procurement-api \
             --project=document-api --project=audit-api --project=identity-audit-api --project=harness
         env:
+          TEMPORAL_TEST_SERVER_DIR: ${{ runner.temp }}/temporal-test-server
           KAFKA_SECRETS_DIR: ${{ runner.temp }}/rasta-kafka-secrets
           # The suite refuses to start without both, and refuses any endpoint
           # off loopback (tests/e2e/src/target-guard.ts).
