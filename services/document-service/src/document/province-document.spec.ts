@@ -436,42 +436,136 @@ describe('provincial document selection', () => {
       expectNoEffects();
     }, 'SYSTEM_ADMIN'));
 
-  it.each([
-    ['ORGANIZATION_ADMIN', contract.organizationId],
-    ['SYSTEM_ADMIN', 'org-b'],
-  ])('uses the authorized row key and deletes only once for %s', (role, organizationId) =>
+  it('refuses a different document returned for the requested ID before deletion', () =>
     asUser(async () => {
-      const { service, document, storage, enqueue } = setup();
-      const objectKey = buildSealedObjectKey(organizationId, contract.documentClass);
-      const row = { ...contract, organizationId, objectKey };
-      const deleted = { ...row, status: 'DELETED', deletionReason: deletion.reason };
-      document.findUnique.mockResolvedValue(row);
-      document.findUniqueOrThrow.mockResolvedValue(deleted);
+      const { service, document, expectNoEffects } = setup();
+      document.findUnique.mockResolvedValue(contract);
+      await expect(service.remove('DOC_OTHER', deletion)).rejects.toMatchObject({ status: 404 });
+      expectNoEffects();
+    }));
 
-      await service.createDownloadUrl(row.id);
-      expect(storage.createDownloadUrl).toHaveBeenCalledWith(
-        expect.objectContaining({ objectKey }),
-      );
-      const result = await service.remove(row.id, deletion);
-      expect(result).toMatchObject({ status: 'DELETED', deletionReason: deletion.reason });
-      expect(result).not.toHaveProperty('objectKey');
-      document.findUnique.mockResolvedValue(deleted);
-      await expect(service.remove(row.id, deletion)).resolves.toEqual(result);
-      expect(document.updateMany).toHaveBeenCalledTimes(1);
-      expect(enqueue).toHaveBeenCalledTimes(1);
-      expect(enqueue).toHaveBeenCalledWith(
-        expect.objectContaining({ document }),
-        expect.objectContaining({
-          eventName: DOCUMENT_EVENTS.DOCUMENT_DELETED,
-          aggregateId: row.id,
-          organizationId,
-          payload: expect.objectContaining({ deletedBy: 'user-a', reason: deletion.reason }),
-        }),
-      );
-      expect(storage.remove).toHaveBeenCalledTimes(1);
-      expect(storage.remove).toHaveBeenCalledWith(objectKey);
-    }, role),
+  it.each([0, 2, -1, 0.5, '1', undefined])(
+    'does not reload, publish or remove a blob for deletion count %p',
+    (count) =>
+      asUser(async () => {
+        const { service, document, storage, enqueue } = setup();
+        document.findUnique.mockResolvedValue(contract);
+        document.updateMany.mockResolvedValue({ count });
+        await expect(service.remove(contract.id, deletion)).rejects.toMatchObject({
+          code: 'OPTIMISTIC_LOCK_FAILED',
+        });
+        expect(document.findUniqueOrThrow).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(storage.remove).not.toHaveBeenCalled();
+      }),
   );
+
+  describe('deletion tombstone', () => {
+    const deletedAt = new Date('2026-01-02T03:04:05.678Z');
+    const tombstone = {
+      status: 'DELETED',
+      deletedBy: 'user-a',
+      deletedAt,
+      deletionReason: deletion.reason,
+      version: contract.version + 1,
+    };
+    beforeEach(() => {
+      jest.useFakeTimers({ now: deletedAt });
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it.each([
+      { mismatch: 'unchanged row', patch: contract },
+      { mismatch: 'another tenant', patch: { organizationId: 'org-b' } },
+      { mismatch: 'another document', patch: { id: 'DOC_OTHER' } },
+      { mismatch: 'another class', patch: { documentClass: policy.documentClass } },
+      {
+        mismatch: 'another valid sealed key',
+        patch: { objectKey: buildSealedObjectKey(contract.organizationId, contract.documentClass) },
+      },
+      { mismatch: 'live status', patch: { status: 'REGISTERED' } },
+      { mismatch: 'another actor', patch: { deletedBy: 'user-b' } },
+      { mismatch: 'another reason', patch: { deletionReason: 'other reason' } },
+      { mismatch: 'missing timestamp', patch: { deletedAt: null } },
+      { mismatch: 'non-Date timestamp', patch: { deletedAt: deletedAt.toISOString() } },
+      { mismatch: 'wrong timestamp', patch: { deletedAt: new Date(deletedAt.getTime() + 1) } },
+      { mismatch: 'stale version', patch: { version: contract.version } },
+      { mismatch: 'skipped version', patch: { version: contract.version + 2 } },
+    ])('does not publish or remove a blob after reloading $mismatch', ({ patch }) =>
+      asUser(async () => {
+        const { service, document, storage, enqueue } = setup();
+        document.findUnique.mockResolvedValue(contract);
+        document.findUniqueOrThrow.mockResolvedValue({ ...contract, ...tombstone, ...patch });
+        await expect(service.remove(contract.id, deletion)).rejects.toMatchObject({
+          code: 'OPTIMISTIC_LOCK_FAILED',
+        });
+        expect(document.findUniqueOrThrow).toHaveBeenCalledTimes(1);
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(storage.remove).not.toHaveBeenCalled();
+      }),
+    );
+
+    it.each([
+      ['ORGANIZATION_ADMIN', contract.organizationId],
+      ['SYSTEM_ADMIN', 'org-b'],
+    ])('uses the authorized row key and deletes only once for %s', (role, organizationId) =>
+      asUser(async () => {
+        const { service, document, storage, enqueue } = setup();
+        const objectKey = buildSealedObjectKey(organizationId, contract.documentClass);
+        const identity = {
+          id: contract.id,
+          organizationId,
+          objectKey,
+          documentClass: contract.documentClass,
+        };
+        const row = { ...contract, ...identity };
+        const deleted = { ...row, ...tombstone };
+        document.findUnique.mockResolvedValue(row);
+        document.findUniqueOrThrow.mockResolvedValue(deleted);
+
+        await service.createDownloadUrl(row.id);
+        expect(storage.createDownloadUrl).toHaveBeenCalledWith(
+          expect.objectContaining({ objectKey }),
+        );
+        const result = await service.remove(row.id, deletion);
+        expect(result).toMatchObject({
+          status: 'DELETED',
+          deletedAt: deletedAt.toISOString(),
+          deletionReason: deletion.reason,
+        });
+        expect(result).not.toHaveProperty('objectKey');
+        document.findUnique.mockResolvedValue(deleted);
+        await expect(service.remove(row.id, deletion)).resolves.toEqual(result);
+        expect(document.updateMany).toHaveBeenCalledTimes(1);
+        expect(document.updateMany).toHaveBeenCalledWith({
+          where: { ...identity, status: 'REGISTERED', version: row.version },
+          data: { ...tombstone, version: { increment: 1 } },
+        });
+        expect(document.findUniqueOrThrow).toHaveBeenCalledWith({ where: identity });
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(enqueue).toHaveBeenCalledWith(
+          expect.objectContaining({ document }),
+          expect.objectContaining({
+            eventName: DOCUMENT_EVENTS.DOCUMENT_DELETED,
+            aggregateId: row.id,
+            organizationId,
+            payload: {
+              documentId: row.id,
+              organizationId,
+              documentClass: row.documentClass,
+              deletedBy: 'user-a',
+              deletedAt: deletedAt.toISOString(),
+              reason: deletion.reason,
+            },
+          }),
+        );
+        expect(storage.remove).toHaveBeenCalledTimes(1);
+        expect(storage.remove).toHaveBeenCalledWith(objectKey);
+      }, role),
+    );
+  });
 
   it.each([
     { row: owned, profile: parts, request: asset },
