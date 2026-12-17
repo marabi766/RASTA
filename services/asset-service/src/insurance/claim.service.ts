@@ -5,7 +5,6 @@ import { ID_PREFIXES } from '@rasta/contracts';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { Prisma } from '../generated/prisma';
 import {
   INSURANCE_EVENTS,
   validateInsurancePayload,
@@ -559,11 +558,12 @@ export class ClaimService {
     assetId: string,
     claimId: string,
     to: ClaimStatus,
-    data: Prisma.InsuranceClaimUpdateManyMutationInput,
+    data: ClaimTransitionData,
   ): Promise<ClaimRow> {
     const current = await this.findClaim(assetId, claimId, tx);
 
     assertClaimTransition(current.status, to);
+    const expected = { ...current, ...data, status: to };
 
     let result;
     try {
@@ -572,6 +572,9 @@ export class ClaimService {
           id: claimId,
           assetId,
           organizationId: current.organizationId,
+          policyId: current.policyId,
+          claimedAmountMinor: current.claimedAmountMinor,
+          approvedAmountMinor: current.approvedAmountMinor,
           status: current.status,
         },
         data: { ...data, status: to },
@@ -595,7 +598,9 @@ export class ClaimService {
       );
     }
 
-    return this.findClaim(assetId, claimId, tx);
+    const persisted = await this.findClaim(assetId, claimId, tx);
+    assertPersistedTransition(persisted, expected);
+    return persisted;
   }
 
   private enqueue(
@@ -740,8 +745,53 @@ interface ClaimRow {
   settledAt: Date | null;
   settlementReference: string | null;
   createdBy: string;
+  updatedBy: string;
   createdAt: Date;
   updatedAt: Date;
+}
+
+type ClaimTransitionData = Pick<ClaimRow, 'updatedBy'> &
+  Partial<
+    Pick<
+      ClaimRow,
+      | 'decidedAt'
+      | 'decidedBy'
+      | 'decisionNotes'
+      | 'approvedAmountMinor'
+      | 'settledAt'
+      | 'settlementReference'
+    >
+  >;
+
+function sameInstant(actual: Date | null, expected: Date | null): boolean {
+  if (expected === null) return actual === null;
+  return actual instanceof Date && actual.getTime() === expected.getTime();
+}
+
+// findClaim already checks tenant, asset and claim. Only updatedAt is assigned
+// by Prisma. Verify the rest before the transaction can publish either projection.
+function assertPersistedTransition(row: ClaimRow, expected: ClaimRow): void {
+  if (
+    row.policyId !== expected.policyId ||
+    row.status !== expected.status ||
+    row.claimNumber !== expected.claimNumber ||
+    row.description !== expected.description ||
+    !sameInstant(row.incidentAt, expected.incidentAt) ||
+    row.claimedAmountMinor !== expected.claimedAmountMinor ||
+    row.approvedAmountMinor !== expected.approvedAmountMinor ||
+    !sameInstant(row.decidedAt, expected.decidedAt) ||
+    row.decidedBy !== expected.decidedBy ||
+    row.decisionNotes !== expected.decisionNotes ||
+    !sameInstant(row.settledAt, expected.settledAt) ||
+    row.settlementReference !== expected.settlementReference ||
+    row.createdBy !== expected.createdBy ||
+    !sameInstant(row.createdAt, expected.createdAt) ||
+    row.updatedBy !== expected.updatedBy ||
+    !(row.updatedAt instanceof Date) ||
+    !Number.isFinite(row.updatedAt.getTime())
+  ) {
+    throw RastaError.internal('Insurance claim transition could not be verified');
+  }
 }
 
 function toClaimView(claim: ClaimRow): InsuranceClaimView {

@@ -117,6 +117,8 @@ function harness(
     authority?: ClaimAuthority;
     /** Simulates a concurrent request that moved the claim first. */
     loseRace?: boolean;
+    /** Substitute only the first post-update read, leaving the write untouched. */
+    substitutedRead?: Partial<ClaimRow>;
     lockedGeneration?: number | null;
     transferRule?: TransferInsurancePolicy;
     /** document-service does not vouch for the document (docs/24 Q-128). */
@@ -151,9 +153,14 @@ function harness(
       : { status: 'ACTIVE', ownershipGeneration: options.lockedGeneration ?? 0 },
   );
 
+  let substitute: Partial<ClaimRow> | undefined;
   const insuranceClaim = {
     // Return the supplied rows even when the query would exclude them.
-    findFirst: jest.fn(async () => stored),
+    findFirst: jest.fn(async () => {
+      const read = stored && substitute ? { ...stored, ...substitute } : stored;
+      substitute = undefined;
+      return read;
+    }),
     findMany: jest.fn(async () => options.claims ?? (stored ? [stored] : [])),
     create: jest.fn(async (args: { data: Record<string, unknown> }) => {
       const now = new Date();
@@ -171,6 +178,7 @@ function harness(
           return { count: 0 };
         }
         stored = { ...stored, ...(args.data as Partial<ClaimRow>), updatedAt: new Date() };
+        if (updates.length === 1) substitute = options.substitutedRead;
         return { count: 1 };
       },
     ),
@@ -202,7 +210,16 @@ function harness(
   const tx = { ...client, insurancePolicy: { findFirst: lockedPolicyRead } };
   const repository = {
     client,
-    transaction: jest.fn(async (fn: (t: unknown) => Promise<unknown>) => fn(tx)),
+    transaction: jest.fn(async (fn: (t: unknown) => Promise<unknown>) => {
+      const before = stored;
+      try {
+        return await fn(tx);
+      } catch (error) {
+        // Roll back the row, retaining all attempted event and timeline calls.
+        stored = before;
+        throw error;
+      }
+    }),
     enqueueEvent: jest.fn(
       async (
         _tx: unknown,
@@ -509,6 +526,141 @@ describe('ClaimService', () => {
     });
   });
 
+  describe('transition verification before publication', () => {
+    const refusal = {
+      code: 'INTERNAL_ERROR',
+      message: 'Insurance claim transition could not be verified',
+    };
+    const otherPolicy = { policyId: 'INS_OTHER' };
+    const settledAt = '2025-01-02T00:00:00.001Z';
+    const settlement = { settledAt, settlementReference: 'REF-1' };
+    const approval = {
+      status: 'APPROVED',
+      decidedAt: new Date('2025-01-01T00:00:00.000Z'),
+      decidedBy: 'USR_DECIDER',
+      decisionNotes: 'تأیید',
+      approvedAmountMinor: 100n,
+    };
+
+    it.each([otherPolicy, { status: 'SUBMITTED' }, { approvedAmountMinor: 0n }])(
+      'rejects a substituted review %#',
+      async (substitutedRead) => {
+        const h = harness({ substitutedRead });
+        await expect(
+          run(() => h.service.startReview(ASSET_ID, CLAIM_ID, {})),
+        ).rejects.toMatchObject(refusal);
+        expect(h.row()?.status).toBe('SUBMITTED');
+        expect(h.enqueued).toEqual([]);
+        expect(h.appended).toEqual([]);
+      },
+    );
+
+    it.each([
+      otherPolicy,
+      { status: 'REJECTED' },
+      { approvedAmountMinor: 9007199254740992n },
+      { approvedAmountMinor: null },
+      { decidedAt: null },
+      { decidedBy: 'USR_OTHER' },
+      { decisionNotes: null },
+      { settlementReference: 'REF-OTHER' },
+    ])(
+      'rolls back a substituted decision and accepts a clean retry %#',
+      async (substitutedRead) => {
+        const claim = claimRow({ status: 'UNDER_REVIEW' });
+        const h = harness({ claim, substitutedRead });
+        const amount = '9007199254740993';
+        const decide = () =>
+          run(() =>
+            h.service.decide(ASSET_ID, CLAIM_ID, {
+              decision: 'APPROVED',
+              approvedAmountMinor: amount,
+              notes: 'تأیید',
+            }),
+          );
+        await expect(decide()).rejects.toMatchObject(refusal);
+        expect(h.row()).toEqual(claim);
+        expect(h.enqueued).toEqual([]);
+        expect(h.appended).toEqual([]);
+        await expect(decide()).resolves.toMatchObject({
+          status: 'APPROVED',
+          approvedAmountMinor: amount,
+        });
+        expect(h.enqueued.map((e) => e.payload.approvedAmountMinor)).toEqual([amount]);
+        expect(h.appended.map((line) => line.amountMinor)).toEqual([BigInt(amount)]);
+      },
+    );
+
+    it.each([
+      { ...otherPolicy, approvedAmountMinor: 900n },
+      otherPolicy,
+      { status: 'APPROVED' },
+      { approvedAmountMinor: 900n },
+      { approvedAmountMinor: null },
+      { claimedAmountMinor: 900n },
+      { decidedAt: new Date(settledAt) },
+      { decidedBy: 'USR_OTHER' },
+      { decisionNotes: null },
+      { settledAt: new Date('2025-01-02T00:00:00.000Z') },
+      { settledAt: null },
+      { settlementReference: 'REF-OTHER' },
+      { settlementReference: null },
+      { updatedBy: 'USR_OTHER' },
+      { updatedAt: new Date(NaN) },
+    ])(
+      'rolls back a substituted settlement and accepts a clean retry %#',
+      async (substitutedRead) => {
+        const claim = claimRow(approval);
+        const h = harness({ claim, substitutedRead });
+        const settle = () => run(() => h.service.recordSettlement(ASSET_ID, CLAIM_ID, settlement));
+        await expect(settle()).rejects.toMatchObject(refusal);
+        expect(h.row()).toEqual(claim);
+        expect(h.enqueued).toEqual([]);
+        expect(h.appended).toEqual([]);
+
+        const receipt = { ...settlement, policyId: POLICY_ID, approvedAmountMinor: '100' };
+        await expect(settle()).resolves.toMatchObject({ ...receipt, status: 'SETTLED' });
+        await expect(settle()).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
+        expect(h.enqueued).toMatchObject([{ payload: receipt }]);
+        expect(h.appended).toMatchObject([
+          {
+            amountMinor: 100n,
+            occurredAt: new Date(settledAt),
+            detail: { settlementReference: 'REF-1' },
+          },
+        ]);
+      },
+    );
+
+    it('refuses to turn an absent approval amount into zero', async () => {
+      const claim = claimRow({ ...approval, approvedAmountMinor: null });
+      const h = harness({ claim, substitutedRead: { approvedAmountMinor: 0n } });
+      const settle = () => run(() => h.service.recordSettlement(ASSET_ID, CLAIM_ID, {}));
+      await expect(settle()).rejects.toMatchObject(refusal);
+      expect(h.row()).toEqual(claim);
+      expect(h.enqueued).toEqual([]);
+      expect(h.appended).toEqual([]);
+      await expect(settle()).resolves.toMatchObject({ approvedAmountMinor: null });
+      expect(h.enqueued).toMatchObject([{ payload: { approvedAmountMinor: null } }]);
+      expect(h.appended).toMatchObject([{ amountMinor: null }]);
+    });
+
+    it.each([{ organizationId: 'ORG_OTHER' }, { assetId: 'AST_OTHER' }, { id: 'CLM_OTHER' }])(
+      'keeps a substituted settlement outside the requested scope invisible %#',
+      async (substitutedRead) => {
+        const h = harness({ claim: claimRow(approval), substitutedRead });
+        await expect(
+          run(() => h.service.recordSettlement(ASSET_ID, CLAIM_ID, settlement)),
+        ).rejects.toMatchObject({
+          code: 'NOT_FOUND',
+        });
+        expect(h.row()?.status).toBe('APPROVED');
+        expect(h.enqueued).toEqual([]);
+        expect(h.appended).toEqual([]);
+      },
+    );
+  });
+
   describe('settlement', () => {
     it('records that an approved claim was settled, with the reference, and moves no money', async () => {
       const h = harness({
@@ -527,6 +679,15 @@ describe('ClaimService', () => {
       expect(claim.status).toBe('SETTLED');
       expect(claim.settlementReference).toBe('INSURER-PAY-1');
       expect(claim.settledAt).not.toBeNull();
+      expect(h.updates[0]?.where).toMatchObject({
+        organizationId: DEH1,
+        assetId: ASSET_ID,
+        id: CLAIM_ID,
+        policyId: POLICY_ID,
+        status: 'APPROVED',
+        claimedAmountMinor: 120_000_000n,
+        approvedAmountMinor: 100_000_000n,
+      });
       expect(h.enqueued[0]).toMatchObject({
         eventName: INSURANCE_EVENTS.INSURANCE_CLAIM_SETTLEMENT_RECORDED,
         payload: expect.objectContaining({
