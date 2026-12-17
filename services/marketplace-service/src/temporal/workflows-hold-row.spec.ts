@@ -26,7 +26,7 @@ import {
   type SagaStatus,
 } from './workflows';
 import type { OrderService } from '../order/order.service';
-import type { EconomicClient } from '../economic/economic.client';
+import type { EconomicClient, TransactionDetailView } from '../economic/economic.client';
 
 /**
  * Review of #812 round 2, F1 and F2 (PM decision D-144). A run cannot know what an earlier
@@ -66,6 +66,26 @@ interface Row {
   closed: boolean;
 }
 type Sent = { holdNotAfter?: string };
+
+function heldObligation(id: string): TransactionDetailView {
+  return {
+    id,
+    organizationId: 'ORG_B',
+    counterpartyOrganizationId: 'ORG_S',
+    transactionType: 'MARKETPLACE_ORDER',
+    sourceType: 'ORDER',
+    sourceReference: INPUT.orderId,
+    grossAmountMinor: '1000',
+    commissionAmountMinor: '0',
+    netAmountMinor: '1000',
+    currency: 'IRR',
+    status: 'HELD',
+    heldProven: true,
+    disputedAt: null,
+    disputeReason: null,
+    settlement: null,
+  };
+}
 
 /** The hold's call record (#836, FU-145), as `openSagaCall`/`confirmSagaCall` keep it. */
 interface CallRecord {
@@ -165,6 +185,7 @@ describe('createObligation: what the row says of earlier sends (D-144)', () => {
     advertises: () => Promise<boolean> = async () => true,
   ) {
     const sent: Sent[] = [];
+    const readObligation = jest.fn(async () => heldObligation('TXN'));
     const activities = createActivities({
       orders: ordersOver(row, () => 0, record) as unknown as OrderService,
       economic: {
@@ -172,13 +193,13 @@ describe('createObligation: what the row says of earlier sends (D-144)', () => {
           sent.push(input);
           return send(input);
         },
-        readObligation: async () => ({ status: 'HELD', heldProven: true }),
+        readObligation,
         requiresOrderHoldDeadline: advertises,
       } as unknown as EconomicClient,
       currentStep: () => ({ key: 'K', scheduledAt: new Date(0) }),
       currentAttempt: () => attempt,
     });
-    return { activities, sent };
+    return { activities, sent, readObligation };
   }
   const failure = (attempt: Promise<unknown>): Promise<ApplicationFailure> =>
     attempt.then(
@@ -465,11 +486,38 @@ describe('createObligation: what the row says of earlier sends (D-144)', () => {
     it('answered: the record the send opened is confirmed', async () => {
       const row = freshRow();
       const record = freshRecord();
-      const { activities } = activity(row, () => ({ id: 'TXN' }), 1, record);
+      const { activities, readObligation } = activity(row, () => heldObligation('TXN'), 1, record);
       await expect(activities.createObligation(INPUT.orderId, PROPOSED)).resolves.toEqual({
         transactionId: 'TXN',
       });
+      expect(readObligation).toHaveBeenCalledWith({
+        orderId: INPUT.orderId,
+        transactionId: 'TXN',
+        buyerOrganizationId: 'ORG_B',
+        correlationId: 'COR',
+      });
       expect(record).toMatchObject({ open: false, generation: 1, openedAtClaims: [1] });
+    });
+
+    it.each([
+      ['another transaction', { id: 'TXN_OTHER' }],
+      ['another supplier', { counterpartyOrganizationId: 'ORG_OTHER' }],
+      ['another amount', { grossAmountMinor: '999', netAmountMinor: '999' }],
+    ] as const)('answered but the owner reports %s: the record stays open', async (_name, other) => {
+      const record = freshRecord();
+      const { activities, readObligation, sent } = activity(
+        freshRow(),
+        () => heldObligation('TXN'),
+        1,
+        record,
+      );
+      readObligation.mockResolvedValueOnce({ ...heldObligation('TXN'), ...other });
+      await expect(activities.createObligation(INPUT.orderId, PROPOSED)).rejects.toMatchObject({
+        type: 'RECONCILIATION_READ_FAILED',
+        nonRetryable: false,
+      });
+      expect(sent).toHaveLength(1);
+      expect(record).toMatchObject({ open: true, generation: 1, openedAtClaims: [1] });
     });
 
     it('answered without a send (the id already on the order): an earlier open record is confirmed', async () => {
@@ -755,7 +803,8 @@ describe('a run that finds the row an earlier run left (#812 r2 F1)', () => {
           sent.push(input);
           return holds(input);
         },
-        readObligation: async () => ({ status: 'HELD', heldProven: true }),
+        readObligation: async ({ transactionId }: { transactionId: string }) =>
+          heldObligation(transactionId),
         requiresOrderHoldDeadline: advertises,
       } as unknown as EconomicClient,
     });
