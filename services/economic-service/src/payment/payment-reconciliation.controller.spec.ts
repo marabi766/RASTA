@@ -73,11 +73,13 @@ function fixture(
       operatorOwnershipOf: jest.fn(),
     } as unknown as PaymentReconciliationRepository,
     {
-      lock: jest.fn().mockResolvedValue([{ id: 'wallet', organizationId, status: 'ACTIVE' }]),
+      lock: jest
+        .fn()
+        .mockResolvedValue([{ id: 'wallet', organizationId, status: 'ACTIVE', currency: 'IRR' }]),
       findActiveHold: jest.fn().mockResolvedValue({}),
     } as unknown as WalletRepository,
     { enqueue } as unknown as LedgerService,
-    {} as PaymentProvider,
+    { name: 'mock', simulated: true } as PaymentProvider,
     env,
   );
   const store = new IdempotencyStore(prisma, env);
@@ -207,6 +209,33 @@ describe.each(routes)('%s reconciliation target authorization', (route) => {
   });
 });
 
+const capturedIntent = {
+  ...intent,
+  status: 'CAPTURED',
+  failureReason: 'REFUND_UNKNOWN',
+  amountMinor: 100n,
+  walletId: 'wallet',
+  currency: 'IRR',
+  provider: 'mock',
+  simulated: true,
+  createdBy: 'creator',
+  createdByIssuer: 'https://issuer.test',
+  createdBySubject: 'creator',
+};
+
+it.each([{ provider: 'foreign' }, { simulated: false }, { currency: 'USD' }])(
+  'blocks an operator proposal for mismatched terms %j',
+  async (change) => {
+    const f = fixture('propose', 'fresh');
+    f.lockIntent.mockResolvedValue('CAPTURED');
+    f.client.paymentIntent.findFirstOrThrow.mockResolvedValue({ ...capturedIntent, ...change });
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.apply).not.toHaveBeenCalled();
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.release).toHaveBeenCalledTimes(1);
+  },
+);
+
 // Exercise the actual operator, transaction answer and receipt digest. Only
 // persistence, claim acquisition and effect dependencies are test doubles.
 async function committed(route: (typeof routes)[number], fourEyes = true) {
@@ -230,17 +259,7 @@ async function committed(route: (typeof routes)[number], fourEyes = true) {
     doneAt: null,
   };
   test.lockIntent.mockResolvedValue('CAPTURED');
-  client.paymentIntent.findFirstOrThrow.mockResolvedValue({
-    ...intent,
-    status: 'CAPTURED',
-    failureReason: 'REFUND_UNKNOWN',
-    amountMinor: 100n,
-    walletId: 'wallet',
-    currency: 'IRR',
-    createdBy: 'creator',
-    createdByIssuer: 'https://issuer.test',
-    createdBySubject: 'creator',
-  });
+  client.paymentIntent.findFirstOrThrow.mockResolvedValue(capturedIntent);
   test.lockOpenTask.mockResolvedValue({ ...task, status: 'ESCALATED', leased: false });
   client.paymentReconciliationTask.findFirstOrThrow.mockResolvedValue(task);
 

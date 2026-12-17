@@ -93,14 +93,43 @@ export function matchesPaymentProvider(intent: PaymentIntent, provider: Provider
   return intent.provider === provider.name && intent.simulated === provider.simulated;
 }
 
+export function matchesSimulatedProvider(
+  intent: PaymentIntent,
+  provider: ProviderIdentity,
+): boolean {
+  return intent.simulated === true && matchesPaymentProvider(intent, provider);
+}
+
+export function matchesPaymentWallet(intent: PaymentIntent, wallet: PaymentWallet): boolean {
+  return (
+    intent.organizationId === wallet.organizationId &&
+    intent.walletId === wallet.id &&
+    intent.currency === wallet.currency
+  );
+}
+
+// Status and markers may advance while a provider call is in flight. Its
+// answer can only be used for the same attempt and the same financial terms.
+export function sameRefundTarget(row: PaymentIntent, expected: PaymentIntent): boolean {
+  return (
+    row.id === expected.id &&
+    row.organizationId === expected.organizationId &&
+    row.walletId === expected.walletId &&
+    row.currency === expected.currency &&
+    row.amountMinor === expected.amountMinor &&
+    row.transactionId === expected.transactionId &&
+    row.idempotencyKey === expected.idempotencyKey &&
+    row.providerReference === expected.providerReference &&
+    row.provider === expected.provider &&
+    row.simulated === expected.simulated
+  );
+}
+
 function terms(wallet: PaymentWallet, intent: PaymentIntent, provider: ProviderIdentity) {
   if (
-    intent.organizationId !== wallet.organizationId ||
-    intent.walletId !== wallet.id ||
-    intent.currency !== wallet.currency ||
+    !matchesPaymentWallet(intent, wallet) ||
     intent.amountMinor <= 0n ||
-    intent.simulated !== true ||
-    !matchesPaymentProvider(intent, provider)
+    !matchesSimulatedProvider(intent, provider)
   ) {
     throw invalid();
   }

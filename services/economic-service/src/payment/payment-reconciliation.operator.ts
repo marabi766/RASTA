@@ -26,7 +26,11 @@ import type {
 } from '../generated/prisma';
 import type { PaymentProvider } from './provider';
 import { PaymentService, REFUND_HOLD_REFERENCE_TYPE } from './payment.service';
-import { verifiedPaymentView } from './payment-replay';
+import {
+  matchesPaymentWallet,
+  matchesSimulatedProvider,
+  verifiedPaymentView,
+} from './payment-replay';
 import { LeaseLost, PaymentReconciler } from './payment-reconciler';
 import {
   PaymentReconciliationRepository,
@@ -470,8 +474,13 @@ export class PaymentReconciliationOperator {
       const intent = await this.lockIntent(tx, paymentIntentId, organizationId);
       // With four eyes, an approval proves the creator apart later; applied at once, now.
       assertNotCreator(intent, actor, { mustProve: !fourEyes });
-      const [wallet] = await this.walletRepository.lock(tx, [intent.walletId]);
-      if (!wallet) throw RastaError.internal('Wallet vanished while locking it');
+      if (!matchesSimulatedProvider(intent, this.provider) || intent.amountMinor <= 0n) {
+        throw RastaError.internal('Inconsistent refund target');
+      }
+      const [wallet] = await this.walletRepository.lock(tx, [intent.walletId], organizationId);
+      if (!wallet || !matchesPaymentWallet(intent, wallet)) {
+        throw RastaError.internal('Inconsistent refund wallet');
+      }
       const task = await this.tasks.lockOpenTask(tx, organizationId, paymentIntentId);
       if (!task) throw noOpenTask('PROPOSED');
       if (!needsProviderAnswer(task.kind, intent.failureReason)) {
@@ -551,7 +560,7 @@ export class PaymentReconciliationOperator {
       return this.answered(
         tx,
         answer,
-        await this.approveLocked(tx, task, proposed, actor, input.reason),
+        await this.approveLocked(tx, intent, task, proposed, actor, input.reason),
       );
     });
     this.logAction(
@@ -579,7 +588,11 @@ export class PaymentReconciliationOperator {
       const task = await tx.paymentReconciliationTask.findFirstOrThrow({
         where: { id: proposed.taskId, organizationId },
       });
-      return this.answered(tx, answer, await this.approveLocked(tx, task, proposed, actor, reason));
+      return this.answered(
+        tx,
+        answer,
+        await this.approveLocked(tx, intent, task, proposed, actor, reason),
+      );
     });
     this.logAction('APPROVED', paymentIntentId, resolution.id, actor.userId);
     this.countEffect(verdict);
@@ -640,6 +653,7 @@ export class PaymentReconciliationOperator {
    */
   private async approveLocked(
     tx: ExtendedPrismaClient,
+    intent: PaymentIntent,
     task: Pick<
       PaymentReconciliationTask | OpenTaskRow,
       'id' | 'organizationId' | 'paymentIntentId' | 'kind' | 'attempts'
@@ -672,6 +686,7 @@ export class PaymentReconciliationOperator {
             fourEyes: proposed.fourEyes,
           },
         },
+        intent,
       );
     } catch (error) {
       if (error instanceof LeaseLost) throw sweeperHolds('APPROVED');

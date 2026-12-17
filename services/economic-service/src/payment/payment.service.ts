@@ -29,6 +29,9 @@ import {
   captureEvidence,
   failedTopUpView,
   matchesPaymentProvider,
+  matchesPaymentWallet,
+  matchesSimulatedProvider,
+  sameRefundTarget,
   topUpRequestHash,
   refundReason,
   replayTopUp,
@@ -545,7 +548,12 @@ export class PaymentService {
         const result: TopUpResult =
           row.status === 'CAPTURED'
             ? await this.capturedView(tx, row, target)
-            : await failedTopUpView(tx, await this.lockCaptureWallet(tx, target), row, this.provider);
+            : await failedTopUpView(
+                tx,
+                await this.lockCaptureWallet(tx, target),
+                row,
+                this.provider,
+              );
         await answer?.respond(tx, result);
         return result;
       });
@@ -980,9 +988,13 @@ export class PaymentService {
       throw RastaError.invalidStateTransition('PaymentIntent', intent.status, 'REFUNDED');
     }
 
+    if (!matchesSimulatedProvider(intent, this.provider) || intent.amountMinor <= 0n) {
+      throw RastaError.internal('Inconsistent refund target');
+    }
+
     // 1. Request: hold the money and mark the intent, together.
     const requested = await this.prisma.transaction(async (tx) => {
-      const { intent: row, wallet } = await this.lockForRefund(tx, intentId, organizationId);
+      const { intent: row, wallet } = await this.lockForRefund(tx, intent);
       // Declined by the provider, and the held amount not yet returned: this
       // call returns it and does nothing else — the decline is known, so the
       // provider is never asked again (round 2 on #143, finding 1).
@@ -1070,6 +1082,9 @@ export class PaymentService {
           idempotencyKey: refundAttemptKey(requested.row),
           reason,
         });
+        if (providerResult.simulated !== true) {
+          throw RastaError.internal('Inconsistent refund response');
+        }
       } catch (error) {
         await this.markRefundUnresolved(requested.row, REFUND_UNKNOWN, 'PROVIDER_OUTCOME_UNKNOWN');
         throw error;
@@ -1131,7 +1146,7 @@ export class PaymentService {
     // 3. Record: return the hold and reverse the top-up, together.
     try {
       const result = await this.prisma.transaction(async (tx) => {
-        const { intent: row, wallet } = await this.lockForRefund(tx, intentId, organizationId);
+        const { intent: row, wallet } = await this.lockForRefund(tx, requested.row);
         if (row.failureReason !== REFUND_REQUESTED && row.failureReason !== REFUNDED_NOT_REVERSED) {
           throw RastaError.internal(`Payment intent ${intentId} lost its refund marker`);
         }
@@ -1275,17 +1290,28 @@ export class PaymentService {
    */
   private async lockForRefund(
     tx: ExtendedPrismaClient,
-    intentId: string,
-    organizationId: string,
+    expected: PaymentIntent,
   ): Promise<{ intent: PaymentIntent; wallet: LockedWallet }> {
+    const { id: intentId, organizationId } = expected;
     const status = await this.lockIntent(tx, intentId, organizationId);
     if (status === undefined) throw RastaError.notFound('PaymentIntent', intentId);
     if (status !== 'CAPTURED') {
       throw RastaError.invalidStateTransition('PaymentIntent', status, 'REFUNDED');
     }
-    const intent = await tx.paymentIntent.findUniqueOrThrow({ where: { id: intentId } });
-    const [wallet] = await this.walletRepository.lock(tx, [intent.walletId]);
-    if (!wallet) throw RastaError.internal('Wallet vanished while locking it');
+    const intent = await tx.paymentIntent.findUniqueOrThrow({
+      where: { id: intentId, organizationId },
+    });
+    if (
+      intent.status !== status ||
+      !matchesSimulatedProvider(intent, this.provider) ||
+      !sameRefundTarget(intent, expected)
+    ) {
+      throw RastaError.internal('Inconsistent refund target');
+    }
+    const [wallet] = await this.walletRepository.lock(tx, [intent.walletId], organizationId);
+    if (!wallet || !matchesPaymentWallet(intent, wallet)) {
+      throw RastaError.internal('Inconsistent refund wallet');
+    }
     return { intent, wallet };
   }
 
@@ -1318,11 +1344,7 @@ export class PaymentService {
     refuse?: (tx: ExtendedPrismaClient) => Promise<void>,
   ): Promise<void> {
     await this.prisma.transaction(async (tx) => {
-      const { intent: row, wallet } = await this.lockForRefund(
-        tx,
-        intent.id,
-        intent.organizationId,
-      );
+      const { intent: row, wallet } = await this.lockForRefund(tx, intent);
       if (row.failureReason === REFUND_REQUESTED) {
         await this.returnDeclinedHold(tx, row, wallet, actor);
         await this.closeDeclined(tx, row, actor);
@@ -1464,8 +1486,10 @@ export class PaymentService {
       const marked = await this.prisma.transaction(async (tx) => {
         const status = await this.lockIntent(tx, intent.id, intent.organizationId);
         if (status !== 'CAPTURED') return false;
-        const row = await tx.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } });
-        if (row.failureReason !== REFUND_REQUESTED) return false;
+        const row = await tx.paymentIntent.findUniqueOrThrow({
+          where: { id: intent.id, organizationId: intent.organizationId },
+        });
+        if (row.failureReason !== REFUND_REQUESTED || !sameRefundTarget(row, intent)) return false;
 
         await tx.paymentIntent.update({
           where: { id: intent.id },
@@ -1528,8 +1552,11 @@ export class PaymentService {
    * #287, finding 1).
    */
   async ownIntent(intentId: string) {
-    const intent = await this.prisma.client.paymentIntent.findUnique({ where: { id: intentId } });
-    if (!intent || intent.organizationId !== getOrganizationId()) {
+    const organizationId = getOrganizationId();
+    const intent = await this.prisma.client.paymentIntent.findUnique({
+      where: { id: intentId, organizationId },
+    });
+    if (!intent || intent.id !== intentId || intent.organizationId !== organizationId) {
       throw RastaError.notFound('PaymentIntent', intentId);
     }
     return intent;

@@ -91,12 +91,15 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
   };
 }
 
-it('conceals a substituted wallet in the same organization before claiming a key', async () => {
-  const { request, read, claim } = fixture('topUp', 'fresh');
-  read.mockResolvedValue({ id: 'other-wallet', organizationId });
-  await expect(request()).rejects.toMatchObject({ code: 'NOT_FOUND' });
-  expect(claim).not.toHaveBeenCalled();
-});
+it.each(routes)(
+  'conceals a substituted %s target in the same organization before claiming a key',
+  async (route) => {
+    const { request, read, claim } = fixture(route, 'fresh');
+    read.mockResolvedValue({ id: 'other-target', organizationId });
+    await expect(request()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(claim).not.toHaveBeenCalled();
+  },
+);
 
 describe.each(routes)('%s ownership before idempotency', (route) => {
   describe.each(keyStates)('%s key', (state) => {
@@ -108,7 +111,9 @@ describe.each(routes)('%s ownership before idempotency', (route) => {
       read.mockResolvedValue(row && { ...row, id });
 
       await expect(request()).rejects.toMatchObject({ code: 'NOT_FOUND' });
-      expect(read).toHaveBeenCalledWith({ where: { id } });
+      expect(read).toHaveBeenCalledWith({
+        where: route === 'refund' ? { id, organizationId } : { id },
+      });
       expect(run).not.toHaveBeenCalled();
       expect(claim).not.toHaveBeenCalled();
       expect(release).not.toHaveBeenCalled();

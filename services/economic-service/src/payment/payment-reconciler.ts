@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
-import { RastaError, assertWorkerActive, workerOperation } from '@rasta/nest-common';
+import { assertWorkerActive, getOrganizationId, workerOperation } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { LedgerService } from '../ledger/ledger.service';
 import { WalletRepository } from '../wallet/wallet.repository';
@@ -13,6 +13,7 @@ import {
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentIntent } from '../generated/prisma';
+import { matchesPaymentWallet, matchesSimulatedProvider, sameRefundTarget } from './payment-replay';
 import type { PaymentProvider } from './provider';
 import {
   CAPTURED_NOT_CREDITED,
@@ -132,23 +133,47 @@ export class PaymentReconciler {
   }
 
   private async attempt(task: ClaimedTask): Promise<ReconcileResult> {
+    if (task.organizationId !== getOrganizationId()) return 'lost_lease';
     const intent = await this.prisma.client.paymentIntent.findUnique({
-      where: { id: task.paymentIntentId },
+      where: { id: task.paymentIntentId, organizationId: task.organizationId },
     });
-    if (!intent || intent.organizationId !== task.organizationId) {
-      // The composite foreign key makes this unreachable; never guess past it.
-      return this.giveUp(task, 'INTENT_NOT_FOUND', null, intent);
+    assertWorkerActive();
+    if (
+      !intent ||
+      intent.id !== task.paymentIntentId ||
+      intent.organizationId !== task.organizationId
+    ) {
+      // Never use another tenant's row as the source of an escalation event.
+      return this.giveUp(task, 'INTENT_NOT_FOUND', null, null);
+    }
+    if (!matchesSimulatedProvider(intent, this.provider)) {
+      return this.giveUp(task, 'PROVIDER_MISMATCH', intent.failureReason, intent);
+    }
+    if (intent.amountMinor <= 0n) {
+      return this.giveUp(task, 'INTENT_MISMATCH', intent.failureReason, intent);
     }
 
-    const answer = needsProviderAnswer(task.kind, intent.failureReason)
-      ? await this.ask(task, intent)
-      : null;
+    let answer: ProviderRefundAnswer = null;
+    if (needsProviderAnswer(task.kind, intent.failureReason)) {
+      const wallet = await this.prisma.client.wallet.findUnique({
+        where: { id: intent.walletId, organizationId: task.organizationId },
+        select: { id: true, organizationId: true, currency: true },
+      });
+      assertWorkerActive();
+      if (!wallet || !matchesPaymentWallet(intent, wallet)) {
+        return this.giveUp(task, 'WALLET_MISMATCH', intent.failureReason, intent);
+      }
+      answer = await this.ask(task, intent);
+      if (answer !== null && answer !== 'UNREACHABLE' && answer.simulated !== true) {
+        return this.giveUp(task, 'PROVIDER_MISMATCH', intent.failureReason, intent);
+      }
+    }
 
     const ownership = this.tasks.ownershipOf(task);
     let verdict: Verdict;
     try {
       verdict = await workerOperation(() =>
-        this.prisma.transaction((tx) => this.apply(tx, task, ownership, answer, SWEEPER)),
+        this.prisma.transaction((tx) => this.apply(tx, task, ownership, answer, SWEEPER, intent)),
       );
     } catch (error) {
       assertWorkerActive();
@@ -265,12 +290,30 @@ export class PaymentReconciler {
     ownership: Pick<TaskOwnership, 'verify' | 'finish'>,
     answer: ProviderRefundAnswer,
     resolver: Resolver,
+    expected: PaymentIntent,
   ): Promise<Verdict> {
+    if (task.organizationId !== getOrganizationId()) throw new LeaseLost();
     const status = await this.payments.lockIntent(tx, task.paymentIntentId, task.organizationId);
-    if (status === undefined) throw RastaError.notFound('PaymentIntent', task.paymentIntentId);
-    const row = await tx.paymentIntent.findUniqueOrThrow({ where: { id: task.paymentIntentId } });
-    const [wallet] = await this.walletRepository.lock(tx, [row.walletId]);
-    if (!wallet) throw RastaError.internal('Wallet vanished while locking it');
+    if (status === undefined) return { action: 'ESCALATE', outcome: 'INTENT_MISMATCH' };
+    const row = await tx.paymentIntent.findUniqueOrThrow({
+      where: { id: task.paymentIntentId, organizationId: task.organizationId },
+    });
+    if (!matchesSimulatedProvider(row, this.provider)) {
+      return { action: 'ESCALATE', outcome: 'PROVIDER_MISMATCH' };
+    }
+    if (
+      row.id !== task.paymentIntentId ||
+      row.organizationId !== task.organizationId ||
+      row.status !== status ||
+      row.amountMinor <= 0n ||
+      !sameRefundTarget(row, expected)
+    ) {
+      return { action: 'ESCALATE', outcome: 'INTENT_MISMATCH' };
+    }
+    const [wallet] = await this.walletRepository.lock(tx, [row.walletId], task.organizationId);
+    if (!wallet || !matchesPaymentWallet(row, wallet)) {
+      return { action: 'ESCALATE', outcome: 'WALLET_MISMATCH' };
+    }
     if (!(await ownership.verify(tx))) throw new LeaseLost();
 
     const hold = await this.walletRepository.findActiveHold(tx, {
@@ -456,8 +499,8 @@ export class PaymentReconciler {
             attempts: task.attempts + (countAttempt ? 1 : 0),
             amountMinor: formatMinor(intent.amountMinor),
             currency: intent.currency,
-            provider: this.provider.name,
-            simulated: this.provider.simulated,
+            provider: intent.provider,
+            simulated: intent.simulated,
             escalatedAt: new Date().toISOString(),
           },
         });

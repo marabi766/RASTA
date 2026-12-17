@@ -1,12 +1,17 @@
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
 import type { EconomicEnv } from '../config/env';
+import { paymentReconciliationEscalatedPayload } from '../events/events';
 import type { LedgerService } from '../ledger/ledger.service';
 import type { PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { WalletController } from '../wallet/wallet.controller';
 import { WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
-import type { PaymentReconciliationRepository } from './payment-reconciliation.repository';
+import { PaymentReconciler } from './payment-reconciler';
+import type {
+  ClaimedTask,
+  PaymentReconciliationRepository,
+} from './payment-reconciliation.repository';
 import { topUpRequestHash } from './payment-replay';
 import { PaymentController } from './payment.controller';
 import { CAPTURED_NOT_CREDITED, PaymentService } from './payment.service';
@@ -165,6 +170,8 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     expect(provider.refund).not.toHaveBeenCalled();
   };
   return {
+    prisma,
+    env,
     request,
     refused,
     lockIntent: jest.spyOn(payments, 'lockIntent'),
@@ -536,7 +543,11 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     amountMinor: f.intent.amountMinor,
     balances: before,
   });
-  f.provider.refund.mockResolvedValue({ outcome, providerReference: 'sample-reference' });
+  f.provider.refund.mockResolvedValue({
+    outcome,
+    simulated: true,
+    providerReference: 'sample-reference',
+  });
   const reversal = { id: 'sample-reversal' };
   f.ledger.reverse.mockResolvedValue(reversal);
   f.tx.journal.findFirst.mockImplementation(({ where }: { where: { journalType: string } }) =>
@@ -553,8 +564,201 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
     expect(f.ledger.reverse).toHaveBeenCalledTimes(outcome === 'REFUNDED' ? 1 : 0);
   };
-  return { request, once, keys, row, wallet: f.wallet, intent: f.intent };
+  return { ...f, request, once, keys, row, place, release };
 }
+
+function recovery() {
+  const f = refundRetry('REFUNDED');
+  f.intent.failureReason = 'REFUND_UNKNOWN';
+  const task: ClaimedTask = {
+    id: 'sample-task',
+    organizationId,
+    paymentIntentId: f.intent.id,
+    kind: 'REFUND',
+    attempts: 0,
+    createdAt: new Date(),
+    correlationId: 'sample-recovery',
+    leaseToken: 'sample-lease',
+  };
+  const ownership = {
+    verify: jest.fn().mockResolvedValue(true),
+    finish: jest.fn().mockResolvedValue(1),
+    escalate: jest.fn().mockResolvedValue(1),
+  };
+  const tasks = { ownershipOf: () => ownership, recordOutcome: jest.fn() };
+  const confirmed = { refund: 'REFUNDED', authoritative: true, simulated: true };
+  const getRefundStatus = jest.fn().mockResolvedValue(confirmed);
+  const reconciler = new PaymentReconciler(
+    f.prisma,
+    f.payments,
+    tasks as unknown as PaymentReconciliationRepository,
+    Object.assign(f.provider, { getRefundStatus }) as unknown as PaymentProvider,
+    f.ledger as unknown as LedgerService,
+    f.repository,
+    f.env,
+  );
+  const run = () => runWithContext(creator, () => reconciler.reconcile(task));
+  const escalated = async (outcome: string): Promise<void> => {
+    await expect(run()).resolves.toBe('escalated');
+    expect(ownership.escalate).toHaveBeenCalledWith(f.tx, outcome, false);
+    expect(ownership.finish).not.toHaveBeenCalled();
+    expect(tasks.recordOutcome).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+  };
+  return { ...f, run, escalated, getRefundStatus, confirmed, task, ownership };
+}
+
+describe('refund identity', () => {
+  it.each([{ provider: 'foreign' }, { simulated: false }])(
+    'rejects persisted provider terms %j before refund or status',
+    async (change) => {
+      const f = recovery();
+      Object.assign(f.intent, change);
+      f.provider.simulated = f.intent.simulated;
+      f.intent.failureReason = null;
+      await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(f.place).not.toHaveBeenCalled();
+      expect(f.provider.refund).not.toHaveBeenCalled();
+      f.intent.failureReason = 'REFUND_UNKNOWN';
+      await f.escalated('PROVIDER_MISMATCH');
+      expect(f.getRefundStatus).not.toHaveBeenCalled();
+      expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
+      const event = paymentReconciliationEscalatedPayload.parse(
+        f.ledger.enqueue.mock.calls[0]?.[1].payload,
+      );
+      expect(event).toMatchObject({
+        organizationId,
+        provider: f.intent.provider,
+        simulated: f.intent.simulated,
+        lastOutcome: 'PROVIDER_MISMATCH',
+      });
+    },
+  );
+
+  it.each([{ id: 'other-wallet' }, { organizationId: 'other-org' }, { currency: 'USD' }])(
+    'refuses wallet %j before either provider call and under lock',
+    async (change) => {
+      const f = recovery();
+      Object.assign(f.wallet, change);
+      f.intent.failureReason = null;
+      await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(f.lock).toHaveBeenCalledWith(f.tx, [walletId], organizationId);
+      expect(f.place).not.toHaveBeenCalled();
+      expect(f.provider.refund).not.toHaveBeenCalled();
+      f.intent.failureReason = 'REFUND_UNKNOWN';
+      await f.escalated('WALLET_MISMATCH');
+      expect(f.getRefundStatus).not.toHaveBeenCalled();
+
+      const swapped = recovery();
+      swapped.lock.mockResolvedValueOnce([{ ...swapped.wallet, ...change }]);
+      await swapped.escalated('WALLET_MISMATCH');
+      expect(swapped.getRefundStatus).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['FAILED', 'REFUNDED'] as const)(
+    'keeps the hold if provider identity changed during refund (%s)',
+    async (outcome) => {
+      const f = refundRetry(outcome);
+      f.provider.refund.mockImplementation(async () => {
+        f.intent.provider = 'foreign';
+        return { outcome, simulated: true };
+      });
+      await expect(f.request()).rejects.toBeInstanceOf(RastaError);
+      expect(f.place).toHaveBeenCalledTimes(1);
+      expect(f.release).not.toHaveBeenCalled();
+      expect(f.ledger.reverse).not.toHaveBeenCalled();
+      expect(f.intent.failureReason).toBe('REFUND_REQUESTED');
+    },
+  );
+
+  it.each([
+    { change: { provider: 'foreign' }, outcome: 'PROVIDER_MISMATCH' },
+    { change: { simulated: false }, outcome: 'PROVIDER_MISMATCH' },
+    { change: { providerReference: 'other-reference' }, outcome: 'INTENT_MISMATCH' },
+    { change: { amountMinor: 1n }, outcome: 'INTENT_MISMATCH' },
+  ])(
+    'escalates $outcome when the status answer belongs to a different target',
+    async ({ change, outcome }) => {
+      const f = recovery();
+      f.getRefundStatus.mockImplementation(async () => {
+        Object.assign(f.intent, change);
+        return f.confirmed;
+      });
+      await f.escalated(outcome);
+      expect(f.getRefundStatus).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('escalates when the payment disappears from the tenant before the lock', async () => {
+    const f = recovery();
+    f.lockIntent.mockResolvedValueOnce(undefined);
+    await f.escalated('INTENT_MISMATCH');
+    expect(f.getRefundStatus).toHaveBeenCalledTimes(1);
+    expect(f.lock).not.toHaveBeenCalled();
+  });
+
+  it('never asks a live adapter to resolve a simulated refund', async () => {
+    const f = recovery();
+    f.provider.simulated = false;
+    await f.escalated('PROVIDER_MISMATCH');
+    expect(f.getRefundStatus).not.toHaveBeenCalled();
+  });
+
+  it('does not disclose a foreign intent through an escalation event', async () => {
+    const f = recovery();
+    f.intent.organizationId = 'other-org';
+    await f.escalated('INTENT_NOT_FOUND');
+    expect(f.getRefundStatus).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('checks a known refund before reversal even without a status call', async () => {
+    const f = recovery();
+    f.intent.failureReason = 'REFUNDED_NOT_REVERSED';
+    f.intent.simulated = false;
+    await f.escalated('PROVIDER_MISMATCH');
+    expect(f.getRefundStatus).not.toHaveBeenCalled();
+  });
+
+  it('keeps the hold when a provider returns a nonsimulated result', async () => {
+    const f = refundRetry('REFUNDED');
+    f.provider.refund.mockResolvedValue({ outcome: 'REFUNDED', simulated: false });
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.intent.failureReason).toBe('REFUND_UNKNOWN');
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+
+    const r = recovery();
+    r.getRefundStatus.mockResolvedValue({ ...r.confirmed, simulated: false });
+    await r.escalated('PROVIDER_MISMATCH');
+  });
+
+  it('keeps the hold if the locked wallet changes after the refund call', async () => {
+    const f = refundRetry('REFUNDED');
+    f.provider.refund.mockImplementation(async () => {
+      f.wallet.currency = 'USD';
+      return { outcome: 'REFUNDED', simulated: true };
+    });
+    await expect(f.request()).rejects.toBeInstanceOf(RastaError);
+    expect(f.provider.refund).toHaveBeenCalledTimes(1);
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+  });
+
+  it('recovers the mock refund under the tenant wallet lock', async () => {
+    const f = recovery();
+    await expect(f.run()).resolves.toBe('resolved_refunded');
+    expect(f.getRefundStatus).toHaveBeenCalledTimes(1);
+    expect(f.lock).toHaveBeenCalledWith(f.tx, [walletId], organizationId);
+    expect(f.release).toHaveBeenCalledTimes(1);
+    expect(f.ledger.reverse).toHaveBeenCalledTimes(1);
+    expect(f.ownership.finish).toHaveBeenCalledTimes(1);
+    expect(f.ownership.escalate).not.toHaveBeenCalled();
+  });
+});
 
 it('replays only the original refund snapshot after later wallet activity', async () => {
   const { request, once, keys, row, wallet } = refundRetry('REFUNDED');

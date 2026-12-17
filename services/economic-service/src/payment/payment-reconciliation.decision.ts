@@ -46,7 +46,10 @@ export type Verdict =
       action: 'RETRY';
       outcome: 'PROVIDER_OUTCOME_UNKNOWN' | 'PROVIDER_NOT_FOUND_UNCERTAIN' | 'PROVIDER_UNREACHABLE';
     }
-  | { action: 'ESCALATE'; outcome: 'HOLD_WITHOUT_MARKER' };
+  | {
+      action: 'ESCALATE';
+      outcome: 'HOLD_WITHOUT_MARKER' | 'PROVIDER_MISMATCH' | 'WALLET_MISMATCH' | 'INTENT_MISMATCH';
+    };
 
 const UNKNOWN_REFUND = new Set(['REFUND_REQUESTED', 'REFUND_UNKNOWN']);
 const REFUND_MARKERS = new Set([
