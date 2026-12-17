@@ -2,6 +2,7 @@ import { getContext } from '@rasta/nest-common';
 import { SERVICE_NAME, type InventoryEnv } from '../config/env';
 import { EventPublisher } from '../events/publisher';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
+import { expiryKeyHash } from '../shared/command';
 import { StockRepository, type StockItemRow } from '../stock/stock.repository';
 import { EXPIRY_ACTOR, ReservationExpiry } from './expiry';
 import { ReservationRepository, type ReservationRow } from './reservation.repository';
@@ -34,12 +35,23 @@ const first: ReservationRow = {
   createdBy: 'user-test',
   endedBy: null,
   endedAt: null,
-  updatedAt: at,
+  updatedAt: new Date('2026-03-01T09:00:00Z'),
   version: 1,
 };
 const second = { ...first, id: 'reservation-b' };
 const third = { ...first, id: 'reservation-c' };
 const batchSize = 2;
+
+function expired(row: ReservationRow): ReservationRow {
+  return {
+    ...row,
+    status: 'EXPIRED',
+    endedBy: SERVICE_NAME,
+    endedAt: new Date(at),
+    updatedAt: new Date(at),
+    version: row.version + 1,
+  };
+}
 
 function setup() {
   const clock = jest.fn().mockResolvedValue([{ now: at }]);
@@ -58,15 +70,7 @@ function setup() {
   const expiry = new ReservationExpiry(prisma, reservations, stock, publisher, env);
   const lock = jest.spyOn(stock, 'lock').mockResolvedValue(item);
   const candidates = jest.spyOn(reservations, 'lockExpirable').mockResolvedValue([first]);
-  const end = jest
-    .spyOn(reservations, 'end')
-    .mockImplementation(async (_, row, status, actor, time) => ({
-      ...first,
-      ...row,
-      status,
-      endedBy: actor,
-      endedAt: time,
-    }));
+  const end = jest.spyOn(reservations, 'end').mockResolvedValue(expired(first));
   let balance = item;
   const move = jest.spyOn(stock, 'move').mockImplementation(async (_, identity, delta) => {
     balance = {
@@ -97,7 +101,10 @@ function setup() {
     });
   });
   const dueQuantity = jest.spyOn(reservations, 'dueQuantity').mockResolvedValue(third.quantity);
-  const run = () => expiry.expireBatch(item.organizationId, item.id, correlationId, 'sweeper');
+  const run = (path: 'command' | 'sweeper' = 'sweeper') =>
+    path === 'command'
+      ? expiry.expireDue(tx, item, at, correlationId, path, [first])
+      : expiry.expireBatch(item.organizationId, item.id, correlationId, path);
   const expectNoEffects = (): void => {
     for (const effect of [end, move, movement, enqueue, dueQuantity]) {
       expect(effect).not.toHaveBeenCalled();
@@ -174,6 +181,106 @@ describe('ReservationExpiry', () => {
     p.expectNoEffects();
   });
 
+  describe.each(['command', 'sweeper'] as const)('%s expiry', (path) => {
+    it.each<Partial<ReservationRow>>([
+      { quantity: first.quantity - 1 },
+      { quantity: first.quantity + 1 },
+      { id: second.id },
+      { organizationId: 'ORG-B' },
+      { holderOrganizationId: 'ORG-B' },
+      { stockItemId: 'stock-b' },
+      { warehouseId: 'warehouse-b' },
+      { orderReference: 'order-test-other' },
+      { createdBy: 'user-test-other' },
+      { createdAt: at },
+      { expiresAt: null },
+      { expiresAt: first.createdAt },
+      { status: 'ACTIVE' },
+      { status: 'RELEASED' },
+      { status: 'CONSUMED' },
+      { version: first.version },
+      { version: first.version + 2 },
+      { endedBy: null },
+      { endedBy: first.createdBy },
+      { endedAt: null },
+      { endedAt: new Date(at.getTime() - 1) },
+      { updatedAt: first.updatedAt },
+    ])('refuses an altered end result before release (%j)', async (patch) => {
+      const p = setup();
+      p.end.mockResolvedValueOnce({ ...expired(first), ...patch });
+      await expect(p.run(path)).rejects.toMatchObject({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        message: 'Reservation transition could not be verified',
+      });
+      expect(p.end).toHaveBeenCalledTimes(1);
+      for (const effect of [p.move, p.movement, p.enqueue, p.dueQuantity]) {
+        expect(effect).not.toHaveBeenCalled();
+      }
+    });
+
+    it('releases the locked quantity once even if a retry misses the transition', async () => {
+      const p = setup();
+      p.end.mockResolvedValueOnce(expired(first)).mockResolvedValueOnce(null);
+      await expect(p.run(path)).resolves.toMatchObject({
+        expired: 1,
+        item: { reservedQuantity: item.reservedQuantity - first.quantity },
+      });
+      await expect(p.run(path)).resolves.toMatchObject({ expired: 0 });
+      expect(p.end).toHaveBeenCalledTimes(2);
+      for (const effect of [p.move, p.movement, p.enqueue]) {
+        expect(effect).toHaveBeenCalledTimes(1);
+      }
+      expect(p.move).toHaveBeenCalledWith(
+        p.tx,
+        item,
+        { onHand: 0, reserved: -first.quantity },
+        SERVICE_NAME,
+        at,
+      );
+      expect(p.movement).toHaveBeenCalledWith(
+        p.tx,
+        expect.objectContaining({
+          type: 'RELEASE',
+          reservationId: first.id,
+          reservedDelta: -first.quantity,
+          commandKeyHash: expiryKeyHash(first.id),
+          actor: SERVICE_NAME,
+          correlationId,
+          at,
+        }),
+      );
+      expect(p.enqueue).toHaveBeenCalledWith(
+        p.tx,
+        expect.objectContaining({
+          eventName: 'STOCK_RELEASED',
+          aggregateId: item.id,
+          organizationId: item.organizationId,
+          occurredAt: at,
+          payload: expect.objectContaining({
+            reservationId: first.id,
+            holderOrganizationId: first.holderOrganizationId,
+            quantity: first.quantity,
+            releasedAt: at.toISOString(),
+            releasedBy: null,
+            reason: 'EXPIRED',
+          }),
+        }),
+      );
+    });
+  });
+
+  it('rejects a substituted second end result before releasing any stock', async () => {
+    const p = setup();
+    p.candidates.mockResolvedValue([first, second]);
+    p.end.mockResolvedValueOnce(expired(first)).mockResolvedValueOnce(expired(first));
+    await expect(p.run()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(p.end).toHaveBeenCalledTimes(2);
+    expect(p.move).not.toHaveBeenCalled();
+    expect(p.movement).not.toHaveBeenCalled();
+    expect(p.enqueue).not.toHaveBeenCalled();
+  });
+
   it('does not release stock again after a missed transition or expire a future row', async () => {
     const p = setup();
     p.candidates.mockResolvedValue([
@@ -188,7 +295,13 @@ describe('ReservationExpiry', () => {
       backlogQuantity: 0,
     });
     expect(p.end).toHaveBeenCalledTimes(1);
-    expect(p.end).toHaveBeenCalledWith(p.tx, first, 'EXPIRED', EXPIRY_ACTOR, at);
+    expect(p.end).toHaveBeenCalledWith(
+      p.tx,
+      { id: first.id, organizationId: first.organizationId, version: first.version },
+      'EXPIRED',
+      EXPIRY_ACTOR,
+      at,
+    );
     expect(p.move).not.toHaveBeenCalled();
     expect(p.movement).not.toHaveBeenCalled();
     expect(p.enqueue).not.toHaveBeenCalled();
@@ -198,6 +311,7 @@ describe('ReservationExpiry', () => {
   it('expires only the bounded due batch at the post-lock instant and reports the backlog', async () => {
     const p = setup();
     p.candidates.mockResolvedValue([first, second, third]);
+    p.end.mockResolvedValueOnce(expired(first)).mockResolvedValueOnce(expired(second));
     await expect(p.run()).resolves.toMatchObject({
       item: { ...item, reservedQuantity: 2, availableQuantity: 8, version: 3 },
       expired: 2,
@@ -214,7 +328,13 @@ describe('ReservationExpiry', () => {
       expect(effect).toHaveBeenCalledTimes(batchSize);
     }
     for (const row of [first, second]) {
-      expect(p.end).toHaveBeenCalledWith(p.tx, row, 'EXPIRED', EXPIRY_ACTOR, at);
+      expect(p.end).toHaveBeenCalledWith(
+        p.tx,
+        { id: row.id, organizationId: row.organizationId, version: row.version },
+        'EXPIRED',
+        EXPIRY_ACTOR,
+        at,
+      );
       expect(p.movement).toHaveBeenCalledWith(
         p.tx,
         expect.objectContaining({
