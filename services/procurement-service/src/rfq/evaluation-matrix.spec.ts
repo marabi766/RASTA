@@ -74,7 +74,10 @@ function evidenceStore(): { writer: ExtendedPrismaClient; reader: ExtendedPrisma
         rows.push(...data);
         return { count: data.length };
       },
-      create: async ({ data }: { data: IdempotencyKey }) => rows.push(data),
+      create: async ({ data }: { data: IdempotencyKey }) => {
+        rows.push(data);
+        return { ...data };
+      },
       updateMany: async ({
         where,
         data,

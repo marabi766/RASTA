@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { isoDateTime } from '@rasta/contracts';
 import { RastaError } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
@@ -237,22 +238,33 @@ export async function recordQualification(
       throw RastaError.upstreamUnavailable('rfq-key-provider');
     throw error;
   }
+  const expected = {
+    ...scope(rfq, bid),
+    claimToken: randomUUID(),
+    requestHash,
+    state: 'COMPLETED',
+    responseStatus: 201,
+    responseBody: body,
+    createdAt: at,
+    expiresAt: permanent,
+  } satisfies IdempotencyKey;
+  // Keep the signed command and both timestamps independent of the Prisma input.
+  const copy = recorded.safeParse(body);
+  if (!copy.success) throw RastaError.internal('Invalid qualification record');
   const { count } = await tx.idempotencyKey.updateMany({
     where: { ...headScope(rfq, bid), state: 'COMPLETED', requestHash: pendingHash },
     data: { requestHash: headHash, responseBody: decided },
   });
   if (count !== 1) throw RastaError.internal('Qualification evidence changed');
-  await tx.idempotencyKey.create({
+  const inserted = await tx.idempotencyKey.create({
     data: {
-      ...scope(rfq, bid),
-      claimToken: randomUUID(),
-      requestHash,
-      state: 'COMPLETED',
-      responseStatus: 201,
-      responseBody: body,
-      createdAt: at,
-      expiresAt: permanent,
+      ...expected,
+      responseBody: copy.data,
+      createdAt: new Date(at),
+      expiresAt: new Date(permanent),
     },
   });
+  if (!isDeepStrictEqual(inserted, expected))
+    throw RastaError.internal('Persisted RFQ qualification receipt is inconsistent');
   return result(rfq, bid, body.command, at);
 }

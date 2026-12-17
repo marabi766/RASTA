@@ -231,8 +231,17 @@ async function fixture(
       });
       await prior;
       inTx = true;
+      // Roll back the qualification head update and inserts as one transaction.
+      const before = evidence.map((row) => ({ ...row }));
+      const recordCount = records.length;
+      const headCount = heads.length;
       try {
         return await work(tx);
+      } catch (error) {
+        evidence.splice(0, evidence.length, ...before);
+        records.splice(recordCount);
+        heads.splice(headCount);
+        throw error;
       } finally {
         inTx = false;
         release();
@@ -954,6 +963,89 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     expect(f.saved.size).toBe(0);
     expect(f.enqueue).not.toHaveBeenCalled();
   });
+
+  it.each([
+    'missing result',
+    'missing tenant',
+    'missing actor',
+    'missing decision',
+    'missing digest',
+    'missing standing time',
+    'missing decision time',
+    'missing expiry',
+    'tenant',
+    'endpoint',
+    'quotation',
+    'claim',
+    'digest',
+    'state',
+    'status',
+    'actor',
+    'decision',
+    'reason',
+    'standing time',
+    'decision time',
+    'expiry',
+  ])(
+    'rolls back a damaged qualification receipt before scoring or publication: %s',
+    async (field) => {
+      const f = await fixture();
+      const pending = { ...f.evidence[0]! };
+      const command = field === 'reason' ? reject : approve;
+      f.tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) => {
+        f.records.push(data);
+        if (field === 'missing result') return null;
+        // Mutate the write input itself to catch shared command and Date references.
+        const body = data.responseBody as {
+          actorId: string;
+          command: Qualification;
+          eligibleAsOf: string | null;
+        };
+        if (field === 'missing tenant') Reflect.deleteProperty(data, 'organizationId');
+        if (field === 'missing actor') Reflect.deleteProperty(body, 'actorId');
+        if (field === 'missing decision') Reflect.deleteProperty(body.command, 'qualified');
+        if (field === 'missing digest') Reflect.deleteProperty(data, 'requestHash');
+        if (field === 'missing standing time') Reflect.deleteProperty(body, 'eligibleAsOf');
+        if (field === 'missing decision time') Reflect.deleteProperty(data, 'createdAt');
+        if (field === 'missing expiry') Reflect.deleteProperty(data, 'expiresAt');
+        if (field === 'tenant') data.organizationId = supplier;
+        if (field === 'endpoint') data.endpoint = EVALUATE_ENDPOINT;
+        if (field === 'quotation') data.key = absentId;
+        if (field === 'claim') data.claimToken = randomUUID();
+        if (field === 'digest') data.requestHash += '1';
+        if (field === 'state') data.state = 'IN_PROGRESS';
+        if (field === 'status') data.responseStatus = 200;
+        if (field === 'actor') body.actorId = 'USR_TWO';
+        if (field === 'decision') body.command.qualified = false;
+        if (field === 'reason' && !body.command.qualified) body.command.reasonCode = 'OTHER';
+        if (field === 'standing time') body.eligibleAsOf = null;
+        if (field === 'decision time') data.createdAt.setTime(at.getTime() + 1);
+        if (field === 'expiry') data.expiresAt.setTime(at.getTime());
+        return data;
+      });
+
+      await expect(f.call(command)).rejects.toMatchObject({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        message: 'Persisted RFQ qualification receipt is inconsistent',
+      });
+      expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
+      expect(f.evidence).toEqual([pending]);
+      expect(f.records).toHaveLength(0);
+      expect(f.heads).toHaveLength(0);
+      expect(f.enqueue).not.toHaveBeenCalled();
+      expect(f.complete).not.toHaveBeenCalled();
+      expect(f.saved.size).toBe(0);
+
+      const receipt = await f.call(command);
+      await expect(f.call(command)).resolves.toEqual(receipt);
+      expect(f.records).toHaveLength(1);
+      expect(f.heads).toHaveLength(command.qualified ? 1 : 0);
+      expect(f.enqueue).toHaveBeenCalledTimes(1);
+      expect(f.complete).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each(['missing', 'both missing', 'foreign tenant', 'stale MAC', 'reset', 'body'])(
     'rejects %s qualification evidence on new keys, replay and scoring',
