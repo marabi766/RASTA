@@ -309,7 +309,7 @@ export class NotificationRepository {
       'the resolution worker claims due intents across tenants; each is processed in its own tenant context',
       async () => {
         const claimed = await this.prisma.client.$queryRaw<
-          { id: string; organizationId: string }[]
+          { id: string; organizationId: string; claimToken: string }[]
         >`
           WITH "candidates" AS (
             SELECT "id", "organization_id"
@@ -330,11 +330,14 @@ export class NotificationRepository {
             FROM "candidates"
            WHERE "i"."id" = "candidates"."id"
              AND "i"."organization_id" = "candidates"."organization_id"
-          RETURNING "i"."id", "i"."organization_id" AS "organizationId"
+          RETURNING "i"."id", "i"."organization_id" AS "organizationId",
+                    "i"."claim_token" AS "claimToken"
         `;
         if (claimed.length === 0) return [];
+        // A successor may have reclaimed or completed an intent since the UPDATE.
+        // Match each issued token with its own intent and tenant on reload.
         return this.prisma.client.notificationIntent.findMany({
-          where: { OR: claimed },
+          where: { status: 'PENDING', OR: claimed },
           orderBy: [{ nextResolutionAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }],
         });
       },

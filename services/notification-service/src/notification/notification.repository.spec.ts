@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { parseProvinceProfile } from '@rasta/config';
 import { Prisma } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
+import { ResolutionWorker } from '../resolution/resolution.worker';
 import { rulesForProfile } from '../rules/rules';
 import { NotificationRepository } from './notification.repository';
 
@@ -33,6 +34,80 @@ describe('provincial notification claims', () => {
     expect(candidates[1]).toContain(
       '"i"."organization_id" = "notification_delivery"."organization_id"',
     );
+  });
+
+  it('resolves only the still-owned pending intent after takeover and completion in a batch', async () => {
+    const claimed = [
+      { id: 'a', organizationId: 'org-a', claimToken: 'first' },
+      { id: 'b', organizationId: 'org-b', claimToken: 'second' },
+      { id: 'c', organizationId: 'org-a', claimToken: 'third' },
+      { id: 'd', organizationId: 'org-b', claimToken: 'fourth' },
+      { id: 'e', organizationId: 'org-b', claimToken: 'fifth' },
+    ];
+    // State at reload. Reuse another lease's token to catch independent IN filters.
+    const current = [
+      { id: 'a', organizationId: 'org-a', claimToken: 'third', status: 'PENDING' },
+      { id: 'b', organizationId: 'org-a', claimToken: 'second', status: 'PENDING' },
+      { id: 'c', organizationId: 'org-a', claimToken: 'third', status: 'DISPATCHED' },
+      { id: 'd', organizationId: 'org-b', claimToken: 'fourth', status: 'PENDING' },
+      { id: 'e', organizationId: 'org-b', claimToken: 'replacement', status: 'PENDING' },
+      { id: 'other', organizationId: 'org-a', claimToken: 'first', status: 'PENDING' },
+    ].map((row) => ({ ...row, correlationId: row.id, ruleKey: 'inspection.expiring' }));
+
+    const query = (strings: TemplateStringsArray) => {
+      const returning = strings.join('?').split('RETURNING')[1] ?? '';
+      expect(returning).toContain('"i"."id"');
+      expect(returning).toContain('"i"."organization_id" AS "organizationId"');
+      return /"i"\."claim_token"\s+AS\s+"claimToken"/.test(returning)
+        ? claimed
+        : claimed.map(({ id, organizationId }) => ({ id, organizationId }));
+    };
+    type Filter = { status?: string; OR: Partial<(typeof claimed)[number]>[] };
+    const findMany = ({ where }: { where: Filter }) =>
+      current.filter(
+        (row) =>
+          (where.status === undefined || row.status === where.status) &&
+          where.OR.some((lease) =>
+            Object.entries(lease).every(([key, value]) => row[key as keyof typeof row] === value),
+          ),
+      );
+    const prisma = {
+      client: { $queryRaw: query, notificationIntent: { findMany } },
+    } as unknown as PrismaService;
+    const profile = parseProvinceProfile({ provinceId: 'example', modules: ['parts'] });
+    const repository = new NotificationRepository(prisma, rulesForProfile(profile));
+    const resolve = jest.fn().mockResolvedValue({ recipients: [], truncated: false });
+    const suppress = jest.spyOn(repository, 'suppress').mockResolvedValue(true);
+    const options = {
+      owner: 'resolution',
+      batchSize: claimed.length,
+      leaseSeconds: 60,
+      processingBudgetMs: 1_000,
+      pollIntervalMs: 60_000,
+      backoffMaxSeconds: 600,
+      maxRecipients: 10,
+      inAppTtlDays: 60,
+    };
+    const worker = new ResolutionWorker(repository, { resolve }, options, {
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      debug: jest.fn(),
+    });
+
+    const batch = await repository.claimPending(
+      options.owner,
+      options.batchSize,
+      options.leaseSeconds,
+    );
+    for (const intent of batch) await worker.processIntent(intent);
+
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith(
+      expect.objectContaining({ organizationId: 'org-b', correlationId: 'd' }),
+    );
+    expect(suppress).toHaveBeenCalledTimes(1);
+    expect(suppress).toHaveBeenCalledWith(expect.objectContaining(claimed[3]!), expect.any(String));
   });
 
   it.each([
