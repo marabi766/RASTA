@@ -95,8 +95,19 @@ function overlapsActiveCoverage(window: InsuranceWindow): (row: ComparisonPolicy
     start < row.validTo;
 }
 
+const DAY_MS = 86_400_000;
+
 type RenewalDecision =
-  { eligible: true; window: InsuranceWindow } | { eligible: false; message: string };
+  | { eligible: true; opensAt: string; window: InsuranceWindow }
+  | { eligible: false; reason: 'INACTIVE' | 'EXPIRED' | 'UNSUPPORTED_COVERAGE'; opensAt?: never }
+  | { eligible: false; reason: 'NOT_STARTED' | 'TOO_EARLY' | 'OVERLAP'; opensAt: string };
+
+type ListedPolicy = InsurancePolicyView & {
+  verification?: PolicyVerification;
+  renewalEligible: boolean;
+  renewalOpensAt?: string;
+  renewalUnavailableReason?: Extract<RenewalDecision, { eligible: false }>['reason'];
+};
 
 interface WarningCandidate {
   kind: 'policy' | 'inspection';
@@ -279,7 +290,13 @@ export class InsuranceService {
     const decision =
       policy && this.renewalDecision(asset.ownershipGeneration, policy, policies, now);
     if (!decision) throw RastaError.notFound('Asset', assetId);
-    if (!decision.eligible) throw RastaError.businessRule(decision.message);
+    if (!decision.eligible) {
+      throw RastaError.businessRule(
+        decision.reason === 'OVERLAP'
+          ? 'An existing policy overlaps the renewal window.'
+          : 'Policy is not eligible for a renewal comparison.',
+      );
+    }
     return quotes.compareWindow(decision.window);
   }
 
@@ -290,14 +307,26 @@ export class InsuranceService {
     now: Date,
   ): RenewalDecision | undefined {
     if (!this.assets.policyCountsForCurrentOwner(generation, policy)) return undefined;
-    // Use the configured warning period for renewal previews. Policy intervals are [from, to).
-    if (
-      policy.status !== 'ACTIVE' ||
-      policy.coverage !== 'THIRD_PARTY' ||
-      !(policy.validFrom <= now && now < policy.validTo) ||
-      daysUntil(policy.validTo, now.getTime()) > this.expiryWarningDays
-    ) {
-      return { eligible: false, message: 'Policy is not eligible for a renewal comparison.' };
+    if (policy.status === 'EXPIRED' || now >= policy.validTo) {
+      return { eligible: false, reason: 'EXPIRED' };
+    }
+    if (policy.status !== 'ACTIVE') return { eligible: false, reason: 'INACTIVE' };
+    if (policy.coverage !== 'THIRD_PARTY') {
+      return { eligible: false, reason: 'UNSUPPORTED_COVERAGE' };
+    }
+
+    // Intersect the configured warning period with the policy's [from, to) interval.
+    const opening = Math.max(
+      policy.validFrom.getTime(),
+      policy.validTo.getTime() - this.expiryWarningDays * DAY_MS,
+    );
+    const opensAt = new Date(opening).toISOString();
+    if (now.getTime() < opening) {
+      return {
+        eligible: false,
+        reason: now < policy.validFrom ? 'NOT_STARTED' : 'TOO_EARLY',
+        opensAt,
+      };
     }
 
     const window = fixtureWindow(policy.validTo);
@@ -310,16 +339,12 @@ export class InsuranceService {
           this.assets.policyCountsForCurrentOwner(generation, row),
       )
     ) {
-      return { eligible: false, message: 'An existing policy overlaps the renewal window.' };
+      return { eligible: false, reason: 'OVERLAP', opensAt };
     }
-    return { eligible: true, window };
+    return { eligible: true, window, opensAt };
   }
 
-  async listPolicies(
-    assetId: string,
-  ): Promise<
-    Array<InsurancePolicyView & { renewalEligible: boolean; verification?: PolicyVerification }>
-  > {
+  async listPolicies(assetId: string): Promise<ListedPolicy[]> {
     this.assertInsuranceEnabled();
     const { organizationId, ownershipGeneration, status } = await this.ownedAsset(assetId);
 
@@ -342,15 +367,21 @@ export class InsuranceService {
     }
     const now = new Date();
     const canCompare = status !== 'DECOMMISSIONED' && this.canCompare();
-    return rows.map((row) => ({
-      ...toPolicyView(row, now.getTime()),
-      // History is broader than comparison access. Never consult fixtures for a prior owner.
-      ...(canCompare && row.ownershipGeneration === ownershipGeneration
-        ? { verification: verifyPolicy(this.verification, row) }
-        : {}),
-      renewalEligible:
-        canCompare && this.renewalDecision(ownershipGeneration, row, rows, now)?.eligible === true,
-    }));
+    return rows.map((row) => {
+      const decision = canCompare
+        ? this.renewalDecision(ownershipGeneration, row, rows, now)
+        : undefined;
+      return {
+        ...toPolicyView(row, now.getTime()),
+        // History is broader than comparison access. Never consult fixtures for a prior owner.
+        ...(canCompare && row.ownershipGeneration === ownershipGeneration
+          ? { verification: verifyPolicy(this.verification, row) }
+          : {}),
+        renewalEligible: decision?.eligible === true,
+        ...(decision?.opensAt ? { renewalOpensAt: decision.opensAt } : {}),
+        ...(decision && !decision.eligible ? { renewalUnavailableReason: decision.reason } : {}),
+      };
+    });
   }
 
   private verifiedPolicy(dto: CreatePolicyDto, stored: unknown): RecordedPolicy {
@@ -1028,5 +1059,5 @@ function matchesTimestamp(value: Date, iso: string): boolean {
 }
 
 function daysUntil(date: Date, at = Date.now()): number {
-  return Math.ceil((date.getTime() - at) / 86_400_000);
+  return Math.ceil((date.getTime() - at) / DAY_MS);
 }

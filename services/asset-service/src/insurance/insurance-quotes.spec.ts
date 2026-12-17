@@ -485,22 +485,42 @@ describe('GET insurance-quotes', () => {
       });
     });
 
-    async function expectEligibility(renewalEligible: boolean): Promise<void> {
+    async function expectEligibility(
+      renewalEligible: boolean,
+      reason?: string,
+      opensAt?: string,
+    ): Promise<void> {
       const response = await request(app.getHttpServer())
         .get(`/v1/assets/${assetId}/insurance-policies`)
         .expect(200);
       expect(response.body[0]).toMatchObject({ id: policy.id, renewalEligible });
-      expect(response.text).not.toMatch(/organizationId|ownershipGeneration|offers/);
+      expect(response.body[0].renewalUnavailableReason).toBe(reason);
+      if (opensAt || (!renewalEligible && !reason)) {
+        expect(response.body[0].renewalOpensAt).toBe(opensAt);
+      }
+      expect(response.text).not.toMatch(/organizationId|ownershipGeneration|offers|window/);
       expect(compare).not.toHaveBeenCalled();
     }
 
     it('uses the configured warning period down to the millisecond', async () => {
       insurance = service(enabled, 1);
-      await expectEligibility(false);
+      const opening = '2028-02-29T00:00:00.000Z';
+      await expectEligibility(false, 'TOO_EARLY', opening);
       await request(app.getHttpServer()).get(renewal).expect(422);
-      jest.setSystemTime(new Date('2028-02-29T00:00:00Z'));
-      await expectEligibility(true);
+      jest.setSystemTime(new Date(opening));
+      await expectEligibility(true, undefined, opening);
       await request(app.getHttpServer()).get(renewal).expect(200);
+    });
+
+    it('clips the opening to the policy start and closes at the exact expiry', async () => {
+      const start = new Date(now.getTime() + 1);
+      withPolicies({ ...policy, validFrom: start });
+      await expectEligibility(false, 'NOT_STARTED', start.toISOString());
+      jest.setSystemTime(start);
+      await expectEligibility(true, undefined, start.toISOString());
+      jest.setSystemTime(policy.validTo);
+      await expectEligibility(false, 'EXPIRED');
+      await request(app.getHttpServer()).get(renewal).expect(422);
     });
 
     it('keeps history visible and follows the configured transfer rule', async () => {
@@ -575,19 +595,22 @@ describe('GET insurance-quotes', () => {
     });
 
     it.each([
-      { status: 'CANCELLED' },
-      { status: 'EXPIRED' },
-      { coverage: 'COMPREHENSIVE' },
-      { validFrom: new Date(now.getTime() + 1) },
-      { validTo: now },
-      { validTo: new Date(now.getTime() - 1) },
-      { validTo: new Date('2028-03-30T00:00:00Z') },
-    ])('rejects invalid or out-of-period policies before comparing %#', async (override) => {
-      withPolicies({ ...policy, ...override });
-      await expectEligibility(false);
-      await request(app.getHttpServer()).get(renewal).expect(422);
-      expect(compare).not.toHaveBeenCalled();
-    });
+      [{ status: 'CANCELLED' }, 'INACTIVE'],
+      [{ status: 'EXPIRED' }, 'EXPIRED'],
+      [{ coverage: 'COMPREHENSIVE' }, 'UNSUPPORTED_COVERAGE'],
+      [{ validFrom: new Date(now.getTime() + 1) }, 'NOT_STARTED'],
+      [{ validTo: now }, 'EXPIRED'],
+      [{ validTo: new Date(now.getTime() - 1) }, 'EXPIRED'],
+      [{ validTo: new Date('2028-03-30T00:00:00Z') }, 'TOO_EARLY'],
+    ] as const)(
+      'rejects invalid or out-of-period policies before comparing %#',
+      async (override, reason) => {
+        withPolicies({ ...policy, ...override });
+        await expectEligibility(false, reason);
+        await request(app.getHttpServer()).get(renewal).expect(422);
+        expect(compare).not.toHaveBeenCalled();
+      },
+    );
 
     it.each([
       ['2028-02-29T00:00:00.000Z', '2028-02-29T00:00:00.000Z'],
@@ -610,7 +633,7 @@ describe('GET insurance-quotes', () => {
       'refuses duplicate coverage beginning at %s',
       async (validFrom) => {
         withPolicies(policy, { ...next, validFrom });
-        await expectEligibility(false);
+        await expectEligibility(false, 'OVERLAP', '2028-01-31T00:00:00.000Z');
         await request(app.getHttpServer()).get(renewal).expect(422);
         expect(compare).not.toHaveBeenCalled();
       },

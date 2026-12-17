@@ -1323,6 +1323,8 @@ describe('reading', () => {
     it.each([
       { renewalEligible: false },
       { renewalEligible: undefined },
+      { renewalUnavailableReason: 'OVERLAP' as const },
+      { renewalOpensAt: '2027-01-11T00:00:00Z' },
       { id: 'POL-PRIVATE' },
       { coverage: 'COMPREHENSIVE' },
       { status: 'CANCELLED' as const },
@@ -1506,8 +1508,29 @@ describe('reading', () => {
     });
   });
 
-  it('rejects a non-boolean renewal decision', async () => {
-    const { impl } = answering([{ ...POLICY, renewalEligible: 'false' }]);
+  it('keeps the service opening and the closed reason code for a blocked renewal', async () => {
+    const decision = {
+      renewalEligible: false,
+      renewalOpensAt: '2027-09-23T20:30:00.000Z',
+      renewalUnavailableReason: 'TOO_EARLY',
+    };
+    const { impl } = answering([{ ...POLICY, ...decision }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'OK',
+      data: [decision],
+    });
+  });
+
+  it.each([
+    { renewalEligible: 'false' },
+    { renewalEligible: false, renewalUnavailableReason: 'private-test-marker' },
+    { renewalEligible: true, renewalUnavailableReason: 'EXPIRED' },
+    { renewalEligible: false, renewalUnavailableReason: 'TOO_EARLY' },
+    { renewalEligible: true, renewalOpensAt: '2027-09-23T20:30:00' },
+    { renewalEligible: true, renewalOpensAt: POLICY.validTo },
+    { renewalEligible: true, renewalOpensAt: '2026-09-29T20:30:00Z' },
+  ])('rejects a malformed renewal decision #%#', async (decision) => {
+    const { impl } = answering([{ ...POLICY, ...decision }]);
     expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
       kind: 'MALFORMED',
     });

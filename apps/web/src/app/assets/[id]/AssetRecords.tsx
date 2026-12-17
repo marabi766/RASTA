@@ -135,15 +135,29 @@ const FIXTURE_RESULT: Record<
   UNAVAILABLE: 'اطلاعات نمونه در دسترس نیست.',
 };
 
+const RENEWAL_REASON: Record<
+  NonNullable<InsurancePolicySummary['renewalUnavailableReason']>,
+  string
+> = {
+  NOT_STARTED: 'دورهٔ بیمه‌نامه هنوز آغاز نشده است.',
+  TOO_EARLY: 'بازهٔ بررسی تمدید هنوز آغاز نشده است.',
+  EXPIRED: 'اعتبار بیمه‌نامه به پایان رسیده است.',
+  INACTIVE: 'این بیمه‌نامه فعال نیست.',
+  UNSUPPORTED_COVERAGE: 'مقایسهٔ تمدید فقط برای بیمهٔ شخص ثالث در دسترس است.',
+  OVERLAP: 'دورهٔ پیشنهادی تمدید با بیمه‌نامهٔ فعال دیگری هم‌پوشانی دارد.',
+};
+
 function PolicyList({
   policies,
   now,
   quoteLinks,
+  showRenewalDetails,
   rejectedRenewalId,
 }: {
   policies: readonly InsurancePolicySummary[];
   now: Date;
   quoteLinks: AssetRecordsProps['quoteLinks'];
+  showRenewalDetails: boolean;
   rejectedRenewalId: string | undefined;
 }) {
   if (policies.length === 0) {
@@ -163,6 +177,10 @@ function PolicyList({
             : policy.status;
         const badge =
           window === 'CANCELLED' ? { status: 'CANCELLED', label: 'لغوشده' } : WINDOW_BADGE[window];
+        const reason =
+          window === 'EXPIRED' && policy.renewalOpensAt
+            ? 'EXPIRED'
+            : policy.renewalUnavailableReason;
         return (
           <li
             key={policy.id}
@@ -190,6 +208,19 @@ function PolicyList({
               {policy.verification ? (
                 <Pair term="مقایسهٔ شبیه‌سازی‌شده">
                   {FIXTURE_RESULT[policy.verification.result]}
+                </Pair>
+              ) : null}
+              {showRenewalDetails && reason ? (
+                <Pair term="علت در دسترس نبودن مقایسهٔ آزمایشی تمدید">
+                  {RENEWAL_REASON[reason]}
+                </Pair>
+              ) : null}
+              {showRenewalDetails && policy.renewalOpensAt && window !== 'EXPIRED' ? (
+                <Pair term="آغاز بازهٔ بررسی تمدید">
+                  <time dateTime={policy.renewalOpensAt}>
+                    <Identifier>{formatJalaliDateTime(policy.renewalOpensAt)}</Identifier>
+                  </time>{' '}
+                  به وقت تهران
                 </Pair>
               ) : null}
               {policy.premiumMinor !== null ? (
@@ -340,6 +371,7 @@ export function AssetRecords({
               policies={policies.data}
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
+              showRenewalDetails={!!quoteLinks && quotes?.kind !== 'FORBIDDEN'}
               rejectedRenewalId={rejectedRenewalId}
             />
           ) : (
