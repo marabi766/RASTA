@@ -22,6 +22,7 @@ const activity = {
   USAGE_RECORDED: 'ثبت کارکرد',
   MAINTENANCE_COMPLETED: 'تکمیل تعمیر و نگهداری',
 };
+const invalidHistoryLink = 'پیوند سابقه امتیازها معتبر نیست';
 
 function points(value: number): string {
   return toPersianDigits(groupDigits(String(value)));
@@ -201,9 +202,11 @@ export default async function RewardsPage({
   if (!sessionOrganization(session)) notFound();
   const params = await pageParams(session, searchParams);
   const expanded = params.limit === String(EXPANDED_GRANT_LIMIT);
-  const expandedHref = pageHref(session, '/rewards', { limit: String(EXPANDED_GRANT_LIMIT) });
+  const historyHref = (cursor?: string): string =>
+    pageHref(session, '/rewards', { limit: String(EXPANDED_GRANT_LIMIT), cursor }) +
+    '#recent-grants';
   const [result, participation, recognition] = await Promise.all([
-    fetchMyRewards(session, expanded),
+    fetchMyRewards(session, expanded, params.cursor),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
   ]);
@@ -254,14 +257,14 @@ export default async function RewardsPage({
             </Section>
             <Section
               headingId="recent-grants"
-              title="امتیازهای اخیر"
+              title={params.cursor ? 'امتیازهای پیشین' : 'امتیازهای اخیر'}
               actions={
                 expanded ? (
                   <ButtonLink href="/rewards#recent-grants" tone="quiet">
                     نمایش فقط {points(RECENT_GRANT_LIMIT)} مورد اخیر
                   </ButtonLink>
-                ) : result.data.rewards.length === RECENT_GRANT_LIMIT ? (
-                  <ButtonLink href={`${expandedHref}#recent-grants`} tone="quiet">
+                ) : result.data.nextCursor ? (
+                  <ButtonLink href={historyHref()} tone="quiet">
                     نمایش تا {points(EXPANDED_GRANT_LIMIT)} مورد اخیر
                   </ButtonLink>
                 ) : null
@@ -287,12 +290,39 @@ export default async function RewardsPage({
                   ))}
                 </ol>
               )}
+              {expanded && result.data.nextCursor && (
+                <ButtonLink href={historyHref(result.data.nextCursor)} tone="quiet">
+                  نمایش امتیازهای قدیمی‌تر
+                </ButtonLink>
+              )}
             </Section>
           </>
+        ) : result.kind === 'INVALID_CURSOR' ? (
+          <div className="space-y-3">
+            {result.correlationId ? (
+              <ErrorState
+                title={invalidHistoryLink}
+                correlationId={result.correlationId}
+                description="امتیازهای اخیر را دوباره باز کنید."
+              />
+            ) : (
+              <p role="alert">{invalidHistoryLink}</p>
+            )}
+            <ButtonLink href="/rewards#recent-grants" tone="quiet">
+              بازگشت به امتیازهای اخیر
+            </ButtonLink>
+          </div>
         ) : (
           <div className="space-y-3">
             <ErrorState title="دریافت امتیازها ممکن نشد" correlationId={result.correlationId} />
-            <ButtonLink href={expanded ? expandedHref : '/rewards'} tone="quiet">
+            <ButtonLink
+              href={
+                expanded
+                  ? historyHref(typeof params.cursor === 'string' ? params.cursor : undefined)
+                  : '/rewards'
+              }
+              tone="quiet"
+            >
               تلاش دوباره
             </ButtonLink>
           </div>

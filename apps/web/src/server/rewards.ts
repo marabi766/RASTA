@@ -1,4 +1,5 @@
 import { EnvValidationError } from '@rasta/config';
+import { ID_PREFIXES, prefixedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { readFromGateway, type ReadResult } from './assets';
 import { utcInstant } from './instant';
@@ -28,6 +29,7 @@ export function rewardsEnabled(): boolean {
 // Match the economic service's per-rule limit and cumulative integer ceiling.
 const maxGrantPoints = 1_000_000;
 const maxTotalPoints = 2_147_483_647;
+const grantCursor = prefixedIdSchema(ID_PREFIXES.reward);
 const triggerEvent = z.enum(['USAGE_RECORDED', 'MAINTENANCE_COMPLETED']);
 const grant = z.object({
   points: z.number().int().positive().max(maxGrantPoints),
@@ -38,6 +40,7 @@ const grant = z.object({
 interface MyRewards {
   readonly balance: number | null;
   readonly rewards: z.infer<typeof grant>[];
+  readonly nextCursor?: string;
 }
 
 // GET /me defaults to the latest 25 grants. Never derive the total from this window.
@@ -70,9 +73,16 @@ function rewardOwner(session: WebSession): {
 export async function fetchMyRewards(
   session: WebSession,
   expanded = false,
-): Promise<ReadResult<MyRewards>> {
+  cursor?: string | string[],
+): Promise<ReadResult<MyRewards> | { kind: 'INVALID_CURSOR'; correlationId?: string }> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
+  if (
+    cursor !== undefined &&
+    (!expanded || typeof cursor !== 'string' || !grantCursor.safeParse(cursor).success)
+  ) {
+    return { kind: 'INVALID_CURSOR' };
+  }
   const limit = expanded ? EXPANDED_GRANT_LIMIT : RECENT_GRANT_LIMIT;
   const schema = z
     .object({
@@ -80,22 +90,39 @@ export async function fetchMyRewards(
         .object({ ...owner, totalPoints: z.number().int().nonnegative().max(maxTotalPoints) })
         .nullable(),
       rewards: z.array(grant.extend({ ...owner, id: z.string().regex(/^\S+$/u) })).max(limit),
+      nextCursor: grantCursor.optional(),
     })
-    .refine(({ balance, rewards }) => {
+    .refine(({ balance, rewards, nextCursor }) => {
+      if (
+        nextCursor !== undefined &&
+        (rewards.length !== limit || rewards.at(-1)?.id !== nextCursor)
+      )
+        return false;
       if (!balance) return rewards.length === 0;
       const ids = new Set(rewards.map(({ id }) => id));
       const recentPoints = rewards.reduce((sum, { points }) => sum + points, 0);
-      return ids.size === rewards.length && recentPoints <= balance.totalPoints;
+      return (
+        ids.size === rewards.length &&
+        (!cursor || !ids.has(cursor)) &&
+        recentPoints <= balance.totalPoints
+      );
     });
 
   const path = expanded ? `/v1/rewards/me?limit=${limit}` : '/v1/rewards/me';
-  const result = await readFromGateway(session, path, schema);
+  const result = await readFromGateway(
+    session,
+    cursor ? `${path}&cursor=${encodeURIComponent(cursor)}` : path,
+    schema,
+  );
+  if (cursor && result.kind === 'UNAVAILABLE' && result.status === 400)
+    return { kind: 'INVALID_CURSOR', correlationId: result.correlationId };
   if (result.kind !== 'OK') return result;
-  const { balance, rewards } = result.data;
+  const { balance, rewards, nextCursor } = result.data;
   return {
     kind: 'OK',
     data: {
       balance: balance?.totalPoints ?? null,
+      ...(nextCursor ? { nextCursor } : {}),
       rewards: rewards.map(({ points, grantedAt, triggerEvent }) => ({
         points,
         grantedAt,
