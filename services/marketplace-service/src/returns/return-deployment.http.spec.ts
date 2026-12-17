@@ -107,6 +107,7 @@ function readRow(overrides: Partial<typeof row> = {}) {
 const current = {
   ...receipt,
   ...row,
+  lines: readRow().lines,
   status: 'IN_TRANSIT',
   version: 3,
   authorizedAt: new Date(receipt.authorizedAt),
@@ -697,6 +698,129 @@ describe('direct return HTTP access', () => {
     cancelledBy: 'USR_TEST',
     cancelledAt: receipt.authorizedAt,
   };
+  const recordedWithdrawal = {
+    ...withdrawn,
+    ...row,
+    status: withdrawn.status,
+    lines: readRow().lines,
+    cancelledAt: new Date(withdrawn.cancelledAt),
+  };
+  const rejected = {
+    ...requested,
+    status: 'REJECTED',
+    version: 2,
+    rejectedAt: receipt.authorizedAt,
+    rejectedBy: 'USR_TEST',
+  };
+  const recordedRejection = {
+    ...rejected,
+    ...row,
+    status: rejected.status,
+    lines: readRow().lines,
+    rejectedAt: new Date(rejected.rejectedAt),
+  };
+
+  describe.each([
+    {
+      command: 'request',
+      path: createPath,
+      role: buyer,
+      body: creation,
+      view: requested,
+      recorded: current,
+    },
+    {
+      command: 'authorize',
+      path: item + '/decisions',
+      role: supplier,
+      body: decision,
+      view: receipt,
+      recorded: current,
+    },
+    {
+      command: 'reject',
+      path: item + '/decisions',
+      role: supplier,
+      body: { decision: 'REJECT' },
+      view: rejected,
+      recorded: recordedRejection,
+    },
+    {
+      command: 'cancel',
+      path: item + '/cancellation',
+      role: buyer,
+      body: cancel,
+      view: withdrawn,
+      recorded: recordedWithdrawal,
+    },
+    {
+      command: 'reconcile',
+      path: item + '/dispatch-reconciliation',
+      role: buyer,
+      body: undefined,
+      view: receipt,
+      recorded: current,
+    },
+  ])('$command retry', ({ command, path, role, body, view, recorded }) => {
+    it.each([{ organizationId: row.supplierOrganizationId }, { returnRequestId: 'RET_PRIVATE' }])(
+      'refuses a crossed second line before projecting the filing (%p)',
+      async (change) => {
+        if (command === 'reconcile') {
+          env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+            provinceId: 'test',
+            modules: ['parts', 'inventory', 'return-shipments'],
+          });
+          retained(view);
+        } else {
+          replay(view, command === 'request' ? 201 : 200);
+        }
+        const projected = jest.fn(() => recorded.reason);
+        findUnique.mockResolvedValueOnce({
+          ...recorded,
+          get reason() {
+            return projected();
+          },
+          lines: recorded.lines.map((line, index) => (index === 1 ? { ...line, ...change } : line)),
+        });
+        const response = await retry(path, role).send(body).expect(500);
+        expect(findUnique).toHaveBeenCalledTimes(1);
+        expect(projected).not.toHaveBeenCalled();
+        expect(response.text).not.toMatch(
+          /stored-private-reason|RET_PRIVATE|receiptProof|returnProof/,
+        );
+        expect(transaction).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(goods.withdraw).not.toHaveBeenCalled();
+        expect(goods.shipmentOf).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it.each([
+    { id: 'RET_PRIVATE' },
+    { orderId: 'ORD_PRIVATE' },
+    { organizationId: 'ORG_PRIVATE' },
+    { supplierOrganizationId: 'ORG_PRIVATE' },
+  ])(
+    'checks the recorded filing against the expected parties before projection (%p)',
+    async (change) => {
+      const projected = jest.fn(() => current.reason);
+      findUnique.mockResolvedValueOnce({
+        ...current,
+        ...change,
+        lines: readRow(change).lines,
+        get reason() {
+          return projected();
+        },
+      });
+      replay(requested, 201);
+      const response = await retry(createPath, buyer).send(creation).expect(500);
+      expect(findUnique).toHaveBeenCalledTimes(1);
+      expect(projected).not.toHaveBeenCalled();
+      expect(response.text).not.toMatch(/stored-private-reason|PRIVATE|receiptProof|returnProof/);
+      expect(transaction).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     {
@@ -744,12 +868,7 @@ describe('direct return HTTP access', () => {
         );
         expect(snapshot).not.toHaveProperty('returnProof');
         if (command === 'CANCEL') {
-          findUnique.mockResolvedValueOnce({
-            ...row,
-            ...withdrawn,
-            requestedAt: row.requestedAt,
-            cancelledAt: new Date(withdrawn.cancelledAt),
-          });
+          findUnique.mockResolvedValueOnce(recordedWithdrawal);
         }
         replay(snapshot);
         await retry(item + route, role)
@@ -763,19 +882,7 @@ describe('direct return HTTP access', () => {
   );
 
   it('replays rejection with the original decision stamps', async () => {
-    const rejected = {
-      ...requested,
-      status: 'REJECTED',
-      version: 2,
-      rejectedAt: receipt.authorizedAt,
-      rejectedBy: 'USR_TEST',
-    };
-    findUnique.mockResolvedValueOnce({
-      ...row,
-      ...rejected,
-      requestedAt: row.requestedAt,
-      rejectedAt: new Date(rejected.rejectedAt),
-    });
+    findUnique.mockResolvedValueOnce(recordedRejection);
     replay(rejected);
     await retry(item + '/decisions', supplier)
       .send({ decision: 'REJECT' })
@@ -804,6 +911,7 @@ describe('direct return HTTP access', () => {
     findUnique.mockResolvedValueOnce({
       ...row,
       ...cancelled,
+      lines: readRow().lines,
       requestedAt: row.requestedAt,
       authorizedAt: current.authorizedAt,
       cancelledAt: new Date(cancelled.cancelledAt),
