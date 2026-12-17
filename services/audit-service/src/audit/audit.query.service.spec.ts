@@ -1,7 +1,8 @@
 import { isRastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { Logger } from '@rasta/logging';
 import { AuditQueryService } from './audit.query.service';
-import type { AuditReadScope, AuditRepository, AuditSearchFilters } from './audit.repository';
+import { AuditRepository, type AuditReadScope, type AuditSearchFilters } from './audit.repository';
+import type { PrismaService } from '../prisma/prisma.service';
 import { decodeAuditCursor, encodeAuditCursor } from './audit.cursor';
 import type { AuditEventQuery, AuditEventDetailQuery } from './audit.query.dto';
 import type { AuditEventRow } from './audit.view';
@@ -172,6 +173,111 @@ async function codeOf(fn: () => Promise<unknown>): Promise<string> {
   }
   return 'NO_ERROR';
 }
+
+describe('repository results at the audit read boundary', () => {
+  // Exercise the real scope resolution, repository, cursor and error paths.
+  // Only Prisma is simulated, deliberately returning rows its WHERE should exclude.
+  const findMany = jest.fn();
+  const findFirst = jest.fn();
+  const client = { auditEvent: { findMany, findFirst } };
+  const repository = new AuditRepository({ client } as unknown as PrismaService);
+  const service = new AuditQueryService(repository, silentLogger);
+  const own = auditRow({ organizationId: UNION });
+  const other = auditRow({ id: '01JAUDIT0000000000000002', organizationId: SIBLING });
+  const platform = auditRow({ id: '01JAUDIT0000000000000003', organizationId: null });
+  const admin = { roles: ['SYSTEM_ADMIN'] };
+  const missing = { code: 'NOT_FOUND', status: 404, message: 'AuditEvent not found' };
+
+  beforeEach(() => {
+    findMany.mockReset().mockResolvedValue([]); // No corrections.
+    findFirst.mockReset().mockResolvedValue(null);
+  });
+
+  describe.each([
+    {
+      reader: 'organization',
+      claims: { roles: ['UNION_ADMIN'], organizationId: UNION },
+      target: undefined,
+    },
+    { reader: 'narrowed platform', claims: admin, target: UNION },
+  ])('$reader', ({ claims, target }) => {
+    it.each([
+      ['foreign item', [other, own]],
+      ['platform item', [platform, own]],
+      ['foreign lookahead', [own, other]],
+      ['platform lookahead', [own, platform]],
+    ] as const)('rejects the entire page before cursor creation for a %s', async (_, rows) => {
+      findMany.mockResolvedValueOnce(rows);
+      await expect(
+        as(claims, () => service.search(query({ organizationId: target, limit: 1 }))),
+      ).rejects.toMatchObject({ code: 'INTERNAL_ERROR', status: 500, clientSafe: false });
+      expect(findMany).toHaveBeenCalledTimes(1);
+      expect(findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ organizationId: UNION }),
+          take: 2,
+        }),
+      );
+    });
+
+    it.each([
+      ['absent', null],
+      ['foreign', { ...own, organizationId: SIBLING }],
+      ['platform', { ...own, organizationId: null }],
+      ['wrong id', { ...own, id: other.id }],
+    ] as const)('returns the same 404 for a detail that is %s', async (_, row) => {
+      findFirst.mockResolvedValueOnce(row);
+      await expect(
+        as(claims, () => service.findOne(own.id, detailQuery({ organizationId: target }))),
+      ).rejects.toMatchObject(missing);
+      expect(findMany).not.toHaveBeenCalled();
+      expect(findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ id: own.id, organizationId: UNION }),
+        }),
+      );
+    });
+
+    it('keeps matching items, the cursor and the requested detail', async () => {
+      const newest = { ...own, id: other.id };
+      findMany.mockResolvedValueOnce([newest, own]);
+      const page = await as(claims, () =>
+        service.search(query({ organizationId: target, limit: 1 })),
+      );
+      expect(page.items.map((item) => item.id)).toEqual([newest.id]);
+      expect(page.hasMore).toBe(true);
+      expect(page.nextCursor).toBe(
+        encodeAuditCursor({ occurredAt: newest.occurredAt, id: newest.id }),
+      );
+      findFirst.mockResolvedValueOnce(own);
+      await expect(
+        as(claims, () => service.findOne(own.id, detailQuery({ organizationId: target }))),
+      ).resolves.toMatchObject({ id: own.id, organizationId: UNION });
+    });
+  });
+
+  it('allows unrestricted platform reads across organizations and of platform events', async () => {
+    findMany.mockResolvedValueOnce([platform, other, own]);
+    const page = await as(admin, () => service.search(query()));
+    expect(page.items.map((item) => item.organizationId)).toEqual([null, SIBLING, UNION]);
+    expect(page.nextCursor).toBeNull();
+    for (const { id, organizationId } of [platform, other]) {
+      findFirst.mockResolvedValueOnce(auditRow({ id, organizationId }));
+      await expect(as(admin, () => service.findOne(id, detailQuery()))).resolves.toMatchObject({
+        id,
+        organizationId,
+      });
+    }
+  });
+
+  it('still requires the exact detail id for an unrestricted platform read', async () => {
+    findFirst.mockResolvedValueOnce(platform);
+    await expect(as(admin, () => service.findOne(own.id, detailQuery()))).rejects.toMatchObject(
+      missing,
+    );
+    expect(findMany).not.toHaveBeenCalled();
+  });
+});
 
 describe('SYSTEM_ADMIN scope', () => {
   it('queries every tenant when it names no organization', async () => {

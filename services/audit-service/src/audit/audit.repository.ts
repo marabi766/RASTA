@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { runUnscoped } from '@rasta/nest-common';
+import { RastaError, runUnscoped } from '@rasta/nest-common';
 import { Prisma } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { INGEST_TRANSACTION_TIMEOUT_MS } from '../config/operation-budgets';
@@ -255,6 +255,11 @@ export interface AuditChainMarker {
 export type AuditReadScope =
   | { readonly kind: 'PLATFORM'; readonly organizationId?: string }
   | { readonly kind: 'ORGANIZATION'; readonly organizationId: string };
+
+function isInReadScope(scope: AuditReadScope, organizationId: string | null): boolean {
+  if (scope.kind === 'PLATFORM' && scope.organizationId === undefined) return true;
+  return typeof scope.organizationId === 'string' && organizationId === scope.organizationId;
+}
 
 /** The filters a search may narrow an already-scoped range with. */
 export interface AuditSearchFilters {
@@ -795,6 +800,12 @@ export class AuditRepository {
       select: AUDIT_EVENT_SELECT,
     });
 
+    // Even the lookahead discloses existence through hasMore and nextCursor.
+    // Reject the whole result before deriving either from an invalid page.
+    if (rows.some((row) => !isInReadScope(scope, row.organizationId))) {
+      throw RastaError.internal('Audit search returned evidence outside the authorized scope');
+    }
+
     const hasMore = rows.length > filters.limit;
     return { rows: (hasMore ? rows.slice(0, filters.limit) : rows) as AuditEventRow[], hasMore };
   }
@@ -837,7 +848,8 @@ export class AuditRepository {
       select: AUDIT_EVENT_SELECT,
     });
 
-    return (row as AuditEventRow | null) ?? null;
+    if (!row || row.id !== id || !isInReadScope(scope, row.organizationId)) return null;
+    return row as AuditEventRow;
   }
 
   /**
