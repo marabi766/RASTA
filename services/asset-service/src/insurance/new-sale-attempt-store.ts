@@ -4,7 +4,8 @@ import { getOrganizationId, RastaError } from '@rasta/nest-common';
 import { hashRequest } from '../asset/idempotency';
 import type { PrismaService } from '../prisma/prisma.service';
 
-const endpoint = 'insurance:new-sale:fixture:v1';
+const renewalEndpoint = 'insurance:renewal:fixture:v1';
+const newSaleEndpoint = 'insurance:new-sale:fixture:v1';
 // The generic asset sweeper deletes expired rows across endpoints. No lease
 // takeover or TTL recycling is safe after a provider may have seen a request.
 const retainUntil = new Date('9999-12-31T23:59:59.999Z');
@@ -21,17 +22,18 @@ const outcomeSchema = z.discriminatedUnion('status', [
 
 type Outcome = Readonly<z.infer<typeof outcomeSchema>>;
 export type Simulation = Exclude<Outcome, { status: 'TIMED_OUT' }>;
-export type AttemptKey = Readonly<{ key: string; requestHash: string }>;
+export type AttemptKey = Readonly<{ key: string; requestHash: string; renewal?: true }>;
 type Attempt = { token: string; outcome: Outcome | null };
 
-function scope(key: string) {
+function scope({ key, renewal }: AttemptKey) {
+  const endpoint = renewal ? renewalEndpoint : newSaleEndpoint;
   return { organizationId: getOrganizationId(), endpoint, key };
 }
 
 // As for asset registration, bind the stored response separately from the
 // JSON column. A substituted reference must never be shown on replay.
 function seal(request: AttemptKey, outcome: Outcome): string {
-  return hashRequest({ ...scope(request.key), ...request, responseStatus, outcome });
+  return hashRequest({ ...scope(request), ...request, responseStatus, outcome });
 }
 
 export class NewSaleAttemptStore {
@@ -39,7 +41,7 @@ export class NewSaleAttemptStore {
 
   async read(request: AttemptKey): Promise<Attempt | null> {
     const row = await this.prisma.client.idempotencyKey.findFirst({
-      where: scope(request.key),
+      where: scope(request),
     });
     if (!row) return null;
     if (row.requestHash !== request.requestHash) throw RastaError.idempotencyKeyReused();
@@ -70,7 +72,7 @@ export class NewSaleAttemptStore {
     const token = randomUUID();
     const { count } = await this.prisma.client.idempotencyKey.createMany({
       data: {
-        ...scope(request.key),
+        ...scope(request),
         requestHash: request.requestHash,
         claimToken: token,
         state: 'IN_PROGRESS',
@@ -86,7 +88,7 @@ export class NewSaleAttemptStore {
     const resolvingTimeout = token === seal(request, { status: 'TIMED_OUT' });
     const { count } = await this.prisma.client.idempotencyKey.updateMany({
       where: {
-        ...scope(request.key),
+        ...scope(request),
         requestHash: request.requestHash,
         claimToken: token,
         state: resolvingTimeout ? 'COMPLETED' : 'IN_PROGRESS',

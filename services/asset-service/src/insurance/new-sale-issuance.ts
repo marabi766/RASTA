@@ -13,7 +13,7 @@ import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import type { AttemptKey, NewSaleAttemptStore, Simulation } from './new-sale-attempt-store';
 import type { InsuranceService } from './insurance.service';
 
-const newSaleSchema = z.strictObject({
+export const fixtureCommandSchema = z.strictObject({
   assetId: assetIdSchema,
   idempotencyKey: z.string(),
   selection: z.strictObject({
@@ -61,13 +61,17 @@ const initialPollMs = 50;
 const maxPollMs = 500;
 
 // Isolated fixture only. No HTTP/module registration, policy or payment.
-export class NewSaleIssuanceAdapter {
+export type PreparedSimulation = { request: AttemptKey } & (
+  { beforeClaim: () => void } | { beforeDispatch: () => Promise<void> }
+);
+
+export abstract class FixtureIssuanceAdapter {
   // Coalesce overlapping calls here only. The database owns every decision
   // to dispatch, including on another replica or after a restart.
   private readonly inFlight = new Map<string, Promise<Simulation>>();
 
   constructor(
-    private readonly insurance: Pick<InsuranceService, 'compareQuotes'>,
+    protected readonly insurance: Pick<InsuranceService, 'compareQuotes'>,
     private readonly provider: NewSaleProvider,
     private readonly timeoutMs: number,
     private readonly attempts: NewSaleAttemptStore,
@@ -85,26 +89,14 @@ export class NewSaleIssuanceAdapter {
     return this.run(input, 'lookup');
   }
 
-  private async run(input: unknown, operation: Operation): Promise<Simulation> {
-    const { organizationId, userId, authType } = getContext();
-    if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
-    const { data } = newSaleSchema.safeParse(input);
-    if (!data) throw RastaError.validation([], 'Invalid new-sale selection');
-    const { assetId, selection } = data;
-    const key = requiredIdempotencyKey(data.idempotencyKey);
+  protected abstract prepare(input: unknown): Promise<PreparedSimulation>;
 
-    // Recheck the module, role and current asset ownership even on replay.
-    // Omitting renewalPolicyId always obtains the new-sale window.
-    const comparison = await this.insurance.compareQuotes(assetId);
-    const scope = hashRequest({ organizationId, key });
-    const binding = hashRequest({ scope, userId, assetId, selection });
-    const flight = operation + binding;
+  private async run(input: unknown, operation: Operation): Promise<Simulation> {
+    const prepared = await this.prepare(input);
+    const flight = operation + prepared.request.requestHash;
     const pending = this.inFlight.get(flight);
     if (pending) return pending;
-    const request = { key: scope, requestHash: binding };
-    const result = this.resolveAttempt(request, operation, () =>
-      this.assertFresh(comparison, selection),
-    );
+    const result = this.resolveAttempt(prepared, operation);
     const safe = result
       .catch((error: unknown) => {
         if (error instanceof RastaError) throw error;
@@ -115,9 +107,9 @@ export class NewSaleIssuanceAdapter {
     return safe;
   }
 
-  private assertFresh(
+  protected assertFresh(
     comparison: unknown,
-    selection: z.infer<typeof newSaleSchema>['selection'],
+    selection: z.infer<typeof fixtureCommandSchema>['selection'],
   ): void {
     const fresh = insuranceComparisonSchema.safeParse(comparison);
     const offer = fresh.data?.offers[selection.sample];
@@ -131,16 +123,25 @@ export class NewSaleIssuanceAdapter {
   }
 
   private async resolveAttempt(
-    request: AttemptKey,
+    prepared: PreparedSimulation,
     operation: Operation,
-    assertFresh: () => void,
   ): Promise<Simulation> {
+    const { request } = prepared;
     let prior = await this.attempts.read(request);
     if (!prior) {
       if (operation === 'lookup') return unverified;
-      assertFresh();
+      if ('beforeClaim' in prepared) prepared.beforeClaim();
       const token = await this.attempts.claim(request);
       if (token) {
+        if ('beforeDispatch' in prepared) {
+          try {
+            await prepared.beforeDispatch();
+          } catch (error) {
+            // Close a claim invalidated while waiting for the durable insert.
+            await this.attempts.finish(request, token, unverified);
+            throw error;
+          }
+        }
         const reply = await this.request(request.requestHash, 'simulate');
         const outcome = reply === timeout ? ({ status: 'TIMED_OUT' } as const) : reply;
         if (await this.attempts.finish(request, token, outcome)) {
@@ -165,6 +166,7 @@ export class NewSaleIssuanceAdapter {
     if (operation !== 'lookup') return unverified;
 
     // Only explicit status checks may recover timeouts or a crashed writer.
+    if ('beforeDispatch' in prepared) await prepared.beforeDispatch();
     const reply = await this.request(request.requestHash, 'lookup');
     if (reply === timeout || reply.status !== 'SIMULATED') return unverified;
     if (await this.attempts.finish(request, prior.token, reply)) return reply;
@@ -192,5 +194,26 @@ export class NewSaleIssuanceAdapter {
     } finally {
       clearTimeout(timer);
     }
+  }
+}
+
+export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter {
+  protected async prepare(input: unknown): Promise<PreparedSimulation> {
+    const { organizationId, userId, authType } = getContext();
+    if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
+    const { data } = fixtureCommandSchema.safeParse(input);
+    if (!data) throw RastaError.validation([], 'Invalid new-sale selection');
+    const { assetId, selection } = data;
+    const key = requiredIdempotencyKey(data.idempotencyKey);
+
+    // Recheck the module, role and current asset ownership even on replay.
+    // Omitting renewalPolicyId always obtains the new-sale window.
+    const comparison = await this.insurance.compareQuotes(assetId);
+    const scope = hashRequest({ organizationId, key });
+    const binding = hashRequest({ scope, userId, assetId, selection });
+    return {
+      request: { key: scope, requestHash: binding },
+      beforeClaim: () => this.assertFresh(comparison, selection),
+    };
   }
 }

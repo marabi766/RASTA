@@ -2,9 +2,7 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import { assetEnvSchema } from '../config/env';
-import type { IdempotencyKey } from '../generated/prisma';
-import type { PrismaService } from '../prisma/prisma.service';
-import { NewSaleAttemptStore } from './new-sale-attempt-store';
+import { attemptStore } from '../../test/insurance-attempt-store';
 import { FixtureInsuranceComparison } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from './new-sale-issuance';
@@ -25,35 +23,6 @@ const { window, offers } = quotes.compare(now);
 const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
 const command = { assetId: 'AST-A', idempotencyKey: 'sample-key', selection };
 const timeoutMs = 100;
-
-function attemptStore(): NewSaleAttemptStore {
-  type Row = Partial<IdempotencyKey>;
-  const rows = new Map<string, Row>();
-  const index = (row: Row): string => JSON.stringify([row.organizationId, row.endpoint, row.key]);
-  const idempotencyKey = {
-    async findFirst({ where }: { where: Row }) {
-      return rows.get(index(where)) ?? null;
-    },
-    async createMany({ data }: { data: Row }) {
-      if (rows.has(index(data))) return { count: 0 };
-      rows.set(index(data), { responseBody: null, responseStatus: null, ...data });
-      return { count: 1 };
-    },
-    async updateMany({ where, data }: { where: Row; data: Row }) {
-      const row = rows.get(index(where));
-      if (
-        !row ||
-        row.state !== where.state ||
-        row.claimToken !== where.claimToken ||
-        row.requestHash !== where.requestHash
-      )
-        return { count: 0 };
-      rows.set(index(where), { ...row, ...data });
-      return { count: 1 };
-    },
-  };
-  return new NewSaleAttemptStore({ client: { idempotencyKey } } as unknown as PrismaService);
-}
 
 function setup() {
   const findFirst = jest.fn().mockResolvedValue({ organizationId: 'ORG-A', status: 'ACTIVE' });

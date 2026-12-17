@@ -1,0 +1,255 @@
+import { runWithContext, type RequestContext } from '@rasta/nest-common';
+import { attemptStore } from '../../test/insurance-attempt-store';
+import type { AssetRepository } from '../asset/asset.repository';
+import type { AssetService } from '../asset/asset.service';
+import { assetEnvSchema } from '../config/env';
+import { FixtureInsuranceComparison, fixtureWindow } from './insurance-quotes';
+import { createInsuranceService } from './insurance.service';
+import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from './new-sale-issuance';
+import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
+import { RenewalIssuanceAdapter } from './renewal-issuance';
+
+const actor: RequestContext = {
+  requestId: 'req-test',
+  correlationId: 'corr-test',
+  startedAt: 0,
+  authType: 'USER',
+  roles: ['FLEET_MANAGER'],
+  userId: 'USR-TEST',
+  organizationId: 'ORG-A',
+  organizationIds: ['ORG-A', 'ORG-B'],
+};
+const now = new Date('2028-02-28T23:59:59.999Z');
+const expiry = new Date('2028-03-01T00:00:00Z');
+const timeoutMs = 100;
+const quotes = new FixtureInsuranceComparison();
+const { window, offers } = quotes.compareWindow(fixtureWindow(expiry));
+const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
+const command = {
+  assetId: 'AST-A',
+  renewalPolicyId: 'INS-A',
+  ownershipGeneration: 2,
+  idempotencyKey: 'sample-key',
+  selection,
+};
+
+function setup() {
+  const policy = {
+    id: command.renewalPolicyId,
+    assetId: command.assetId,
+    organizationId: 'ORG-A',
+    ownershipGeneration: command.ownershipGeneration,
+    status: 'ACTIVE',
+    coverage: 'THIRD_PARTY',
+    validFrom: new Date('2027-03-01T00:00:00Z'),
+    validTo: expiry,
+    deletedAt: null,
+  };
+  const asset = {
+    organizationId: policy.organizationId,
+    ownershipGeneration: command.ownershipGeneration,
+    status: 'ACTIVE',
+    policies: [policy],
+  };
+  const findFirst = jest.fn().mockResolvedValue(asset);
+  const insurance = createInsuranceService(
+    { client: { asset: { findFirst } } } as unknown as AssetRepository,
+    {
+      policyCountsForCurrentOwner: (generation: number, row: typeof policy) =>
+        countsForCurrentOwner(row, generation, DEFAULT_TRANSFER_INSURANCE_POLICY),
+    } as unknown as AssetService,
+    {
+      EXPIRY_WARNING_DAYS: 30,
+      RASTA_PROVINCE_PROFILE: assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(
+        '{"provinceId":"sample","modules":["insurance"]}',
+      ),
+    },
+  );
+  const record = jest.spyOn(insurance, 'recordPolicy');
+  const provider = new FixtureNewSaleProvider();
+  const simulate = jest.spyOn(provider, 'simulate');
+  const lookup = jest.spyOn(provider, 'lookup');
+  const store = attemptStore();
+  const adapter = new RenewalIssuanceAdapter(insurance, provider, timeoutMs, store);
+  const issue = (input: unknown = command, context: Partial<RequestContext> = {}) =>
+    runWithContext({ ...actor, ...context }, () => adapter.issue(input));
+  const status = () => runWithContext(actor, () => adapter.status(command));
+  return { issue, status, asset, policy, insurance, provider, simulate, lookup, record, store };
+}
+
+describe('fixture renewal issuance', () => {
+  beforeEach(() => {
+    jest.useFakeTimers({ now });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+
+  it('coalesces and durably replays one opaque simulation without writing coverage', async () => {
+    const { issue, status, simulate, record, lookup, store, insurance } = setup();
+    const [first, second] = await Promise.all([issue(), issue()]);
+    expect(first).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
+    expect(second).toEqual(first);
+    const restarted = new RenewalIssuanceAdapter(
+      insurance,
+      new FixtureNewSaleProvider(),
+      timeoutMs,
+      store,
+    );
+    await expect(runWithContext(actor, () => restarted.issue(command))).resolves.toEqual(first);
+    await expect(status()).resolves.toEqual(first);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledWith(expect.stringMatching(/^[a-f0-9]{64}$/));
+    expect(lookup).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('separates the renewal key from the new-sale key', async () => {
+    const { issue, insurance, provider, store } = setup();
+    const sale = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
+    const first = await runWithContext(actor, () =>
+      sale.issue({
+        assetId: command.assetId,
+        idempotencyKey: command.idempotencyKey,
+        selection: { ...selection, window: quotes.compare(now).window },
+      }),
+    );
+    expect(first.status).toBe('SIMULATED');
+    const renewal = await issue();
+    expect(renewal.status).toBe('SIMULATED');
+    expect(renewal).not.toEqual(first);
+  });
+
+  it('rejects a different actor, selected sample, policy or ownership generation under one key', async () => {
+    const { issue, simulate, policy, asset } = setup();
+    await issue();
+    const conflict = { code: 'IDEMPOTENCY_KEY_REUSED' };
+    await expect(issue(command, { userId: 'USR-OTHER' })).rejects.toMatchObject(conflict);
+    await expect(
+      issue({ ...command, selection: { ...selection, sample: 'sampleB', offer: offers.sampleB } }),
+    ).rejects.toMatchObject(conflict);
+    policy.id = 'INS-B';
+    await expect(issue({ ...command, renewalPolicyId: policy.id })).rejects.toMatchObject(conflict);
+    policy.id = command.renewalPolicyId;
+    asset.ownershipGeneration++;
+    await expect(
+      issue({ ...command, ownershipGeneration: asset.ownershipGeneration }),
+    ).rejects.toMatchObject(conflict);
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks user, role, organization and policy scope before returning a stored result', async () => {
+    const { issue, policy, simulate } = setup();
+    await issue();
+    await expect(issue(command, { authType: 'SERVICE' })).rejects.toMatchObject({ status: 403 });
+    await expect(issue(command, { roles: ['DRIVER'] })).rejects.toMatchObject({ status: 403 });
+    await expect(issue(command, { organizationId: 'ORG-B' })).rejects.toMatchObject({
+      status: 404,
+    });
+    policy.organizationId = 'ORG-B';
+    await expect(issue()).rejects.toMatchObject({ status: 404 });
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks transfer during the claim even when the policy follows the vehicle', async () => {
+    const { issue, store, asset, simulate } = setup();
+    const claim = store.claim.bind(store);
+    jest.spyOn(store, 'claim').mockImplementationOnce(async (request) => {
+      const token = await claim(request);
+      asset.ownershipGeneration++;
+      return token;
+    });
+    await expect(issue()).rejects.toMatchObject({ status: 404 });
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it('blocks a withdrawn offer between review and dispatch', async () => {
+    const { issue, insurance, simulate } = setup();
+    jest
+      .spyOn(insurance, 'compareQuotes')
+      .mockResolvedValueOnce(quotes.compareWindow(window))
+      .mockResolvedValueOnce({
+        source: 'FIXTURE',
+        window,
+        offers: { ...offers, sampleA: { status: 'UNAVAILABLE' } },
+      });
+    await expect(issue()).rejects.toMatchObject({ status: 422 });
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it('keeps a timeout unverified and blocks provider lookup after expiry', async () => {
+    const { issue, status, simulate, lookup, record } = setup();
+    simulate.mockImplementationOnce(() => new Promise(() => {}));
+    const first = issue();
+    await jest.advanceTimersByTimeAsync(timeoutMs);
+    await expect(first).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    jest.setSystemTime(expiry);
+    await expect(status()).rejects.toMatchObject({ status: 422 });
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it('withholds both replay and lookup after a transfer back to the original tenant', async () => {
+    const { issue, status, asset, simulate, lookup } = setup();
+    await issue();
+    asset.ownershipGeneration += 2;
+    await expect(issue()).rejects.toMatchObject({ status: 404 });
+    await expect(status()).rejects.toMatchObject({ status: 404 });
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('rejects an overlapping policy in the exact renewal interval', async () => {
+    const { issue, asset, policy, simulate } = setup();
+    asset.policies.push({
+      ...policy,
+      id: 'INS-B',
+      validFrom: expiry,
+      validTo: new Date(window.validTo),
+    });
+    await expect(issue()).rejects.toMatchObject({ status: 422 });
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it('ends eligibility at the existing policy’s exclusive upper bound', async () => {
+    const { issue, simulate } = setup();
+    jest.setSystemTime(expiry);
+    await expect(issue()).rejects.toMatchObject({ status: 422 });
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a moved renewal window even if the price is unchanged', async () => {
+    const { issue, simulate, policy } = setup();
+    policy.validTo = new Date('2028-03-01T00:00:00.001Z');
+    await expect(issue()).rejects.toMatchObject({ status: 422 });
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it.each([{ premiumMinor: '1' }, { deductibleMinor: '0' }])(
+    'refuses changed monetary terms %#',
+    async (change) => {
+      const { issue, simulate } = setup();
+      await expect(
+        issue({
+          ...command,
+          selection: { ...selection, offer: { ...selection.offer, ...change } },
+        }),
+      ).rejects.toMatchObject({ status: 422 });
+      expect(simulate).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { renewalPolicyId: undefined },
+    { ownershipGeneration: undefined },
+    { ownershipGeneration: -1 },
+    { organizationId: 'ORG-B' },
+  ])('requires a strict, owner-bound renewal command %#', async (change) => {
+    const { issue, simulate } = setup();
+    await expect(issue({ ...command, ...change })).rejects.toMatchObject({ status: 400 });
+    expect(simulate).not.toHaveBeenCalled();
+  });
+});
