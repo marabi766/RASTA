@@ -108,6 +108,7 @@ const SESSION = {
 const PRODUCT = 'PRD_01J00000000000000000000000';
 const VALID = { productId: PRODUCT, quantity: '۱۲', note: '' };
 const DEMAND_ID = 'DMD_01J00000000000000000000001';
+const partsOnlyProfile = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
 const CREATED = { kind: 'CREATED', data: { id: DEMAND_ID }, correlationId: 'c' };
 const LOST = { kind: 'UNKNOWN_OUTCOME', correlationId: 'lost' };
 
@@ -164,14 +165,35 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
+it('cannot enable a disabled deployment by changing the live discovery profile', async () => {
+  const form = formData();
+  await jest.isolateModulesAsync(async () => {
+    process.env.RASTA_PROVINCE_PROFILE = partsOnlyProfile;
+    const deployment = await import('@/server/province');
+    expect(deployment.provinceProfile().modules).not.toContain('procurement');
+    const pending = await import('@/server/unresolved-request');
+    const store = memoryUnresolvedStore();
+    const reserve = jest.spyOn(store, 'reserve');
+    pending.useUnresolvedStore(store);
+    const actions = await import('./demand-actions');
+
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    expect(await actions.submitDemandRequest(IDLE_DEMAND_FORM, form)).toMatchObject({
+      kind: 'NOT_CHECKED',
+    });
+    expect(await pending.readUnresolved(SESSION, DEMAND_SUBMIT_UNRESOLVED)).toEqual({
+      kind: 'UNAVAILABLE',
+    });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(submitDemand).not.toHaveBeenCalled();
+  });
+});
+
 describe.each([
   {
     change: 'procurement is disabled',
     revoke: () => {
-      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-        provinceId: 'test',
-        modules: ['parts'],
-      });
+      process.env.RASTA_PROVINCE_PROFILE = partsOnlyProfile;
     },
   },
   {

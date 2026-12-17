@@ -355,6 +355,17 @@ describe('one demand, and the aggregation it joined (tenant isolation)', () => {
     expect(seen).toHaveLength(0);
   });
 
+  it.each(['.', '..', DEMAND_ID, 'AGG_../other', 'AGG_1%2F..%2Fother'])(
+    'rejects an invalid linked aggregation id %s before gateway access',
+    async (aggregationId) => {
+      const { seen } = gateway(ok(aggregation({ id: aggregationId })));
+      expect(await fetchDemandAggregation(S, demand({ aggregationId }))).toStrictEqual({
+        kind: 'NOT_FOUND',
+      });
+      expect(seen).toHaveLength(0);
+    },
+  );
+
   it('a required nullable field left out is malformed, never defaulted', async () => {
     const rest: Record<string, unknown> = demand();
     delete rest.withdrawnAt;
