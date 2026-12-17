@@ -14,13 +14,13 @@ function feedback(state: OfferState): string | null {
     case 'IDLE':
       return null;
     case 'UNCHANGED':
-      return 'قیمت یا موجودی را تغییر دهید یا انتشار پیش‌نویس را انتخاب کنید.';
+      return 'قیمت، موجودی یا زمان تأمین را تغییر دهید یا انتشار پیش‌نویس را انتخاب کنید.';
     case 'INVALID':
-      return 'کالا یا خدمت و مقادیر را بررسی کنید. قیمت و تعداد باید عدد صحیح و بدون جداکننده باشند.';
+      return 'کالا یا خدمت و مقادیر را بررسی کنید. قیمت، تعداد و زمان تأمین باید عدد صحیح و بدون جداکننده باشند.';
     case 'FORBIDDEN':
       return 'این پیشنهاد در دسترس نیست یا اجازهٔ تغییر آن را ندارید.';
     case 'STALE':
-      return 'پیشنهاد تغییر کرده یا فرم دیگر معتبر نیست. صفحه را تازه کنید و پیش از ثبت دوباره، موجودی و قیمت را بررسی کنید.';
+      return 'پیشنهاد تغییر کرده یا فرم دیگر معتبر نیست. صفحه را تازه کنید و پیش از ثبت دوباره، موجودی، قیمت و زمان تأمین را بررسی کنید.';
     case 'REFUSED':
       return state.reason === 'CSRF'
         ? 'صفحه را تازه کنید و دوباره تلاش کنید.'
@@ -54,7 +54,7 @@ export function OfferForm({
     unitPriceMinor: toPersianDigits(offer?.unitPriceMinor ?? ''),
     availableQuantity: toPersianDigits(offer ? String(offer.availableQuantity) : ''),
     minimumQuantity: '۱',
-    leadTimeDays: '',
+    leadTimeDays: toPersianDigits(offer ? String(offer.leadTimeDays) : ''),
   });
   const publishId = useId();
   const [publish, setPublish] = useState(false);
@@ -131,14 +131,12 @@ export function OfferForm({
           'برای اعلام موجودی جدید، عددی از صفر تا ۱۰٬۰۰۰٬۰۰۰ وارد کنید.',
         )}
         {!offer && field('minimumQuantity', 'حداقل تعداد سفارش', 'از ۱ تا ۱۰٬۰۰۰٬۰۰۰')}
-        {!offer && field('leadTimeDays', 'زمان تأمین (روز)', 'از صفر تا ۳۶۵')}
+        {field('leadTimeDays', 'زمان تأمین (روز)', 'از صفر تا ۳۶۵')}
       </div>
       {offer && (
         <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-sm">
           <dt>حداقل تعداد سفارش</dt>
           <dd>{toPersianDigits(groupDigits(String(offer.minimumQuantity)))}</dd>
-          <dt>زمان تأمین (روز)</dt>
-          <dd>{toPersianDigits(String(offer.leadTimeDays))}</dd>
         </dl>
       )}
       {offer?.status === 'DRAFT' && (

@@ -122,7 +122,7 @@ it('reads offers and disclosure afresh for each pin, including when the token is
     'ریال',
     '۱٬۲۳۴',
     'حداقل تعداد سفارش</dt><dd>۳</dd>',
-    'زمان تأمین (روز)</dt><dd>۲</dd>',
+    'زمان تأمین (روز)',
     '>۰<',
     'حالت نمایشی',
   ]) {
@@ -320,10 +320,10 @@ function formFor(offer: SellerOffer | null = null): FormData {
   form.set('baseline', stamp);
   form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
   form.set('availableQuantity', '۱۲۳۴');
+  form.set('leadTimeDays', offer ? String(offer.leadTimeDays) : '۳');
   if (!offer) {
     form.set('productId', draft.productId);
     form.set('minimumQuantity', '۱');
-    form.set('leadTimeDays', '۳');
   }
   return form;
 }
@@ -483,36 +483,43 @@ describe('seller writes', () => {
     },
   );
 
-  it('uses the signed price version and refuses stale repricing without a blind retry', async () => {
-    const offer = {
-      ...published,
-      unitPriceMinor: '100',
-      availableQuantity: draft.availableQuantity,
-    };
-    const form = formFor(offer);
-    form.set('unitPriceMinor', '110');
-    form.set('expectedVersion', '2');
-    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'INVALID' });
-    expect(fetch).not.toHaveBeenCalled();
-    form.delete('expectedVersion');
-    const calls = jest.mocked(fetch).mockResolvedValueOnce(
-      response(
-        {
-          code: 'CONFLICT',
-          message: 'Conflict',
-          details: [{ path: 'expectedVersion', code: 'OFFER_VERSION_STALE', message: 'Changed' }],
-        },
-        409,
-      ),
-    );
-    await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
-    expect(calls).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(String(calls.mock.calls[0]![1]?.body))).toEqual({
-      unitPriceMinor: '110',
-      expectedRevision: offer.revision,
-      expectedVersion: 1,
-    });
-  });
+  it.each([
+    ['unitPriceMinor', '110', { unitPriceMinor: '110' }],
+    ['leadTimeDays', '۷', { leadTimeDays: 7 }],
+  ] as const)(
+    'uses the signed version and refuses stale %s without a blind retry',
+    async (name, value, patch) => {
+      const offer = {
+        ...published,
+        unitPriceMinor: '100',
+        availableQuantity: draft.availableQuantity,
+      };
+      const form = formFor(offer);
+      form.set('unitPriceMinor', offer.unitPriceMinor);
+      form.set(name, value);
+      form.set('expectedVersion', '2');
+      await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'INVALID' });
+      expect(fetch).not.toHaveBeenCalled();
+      form.delete('expectedVersion');
+      const calls = jest.mocked(fetch).mockResolvedValueOnce(
+        response(
+          {
+            code: 'CONFLICT',
+            message: 'Conflict',
+            details: [{ path: 'expectedVersion', code: 'OFFER_VERSION_STALE', message: 'Changed' }],
+          },
+          409,
+        ),
+      );
+      await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+      expect(calls).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(calls.mock.calls[0]![1]?.body))).toEqual({
+        ...patch,
+        expectedRevision: offer.revision,
+        expectedVersion: 1,
+      });
+    },
+  );
 
   it.each([
     [10_000_001, '۱۰۰۰۰۰۰۱'],
@@ -556,12 +563,13 @@ describe('seller writes', () => {
     },
   );
 
-  it('replays the original stock revision and key after an uncertain edit', async () => {
+  it('replays the original stock revision and key from a form predating delivery edits', async () => {
     const calls = jest
       .mocked(fetch)
       .mockResolvedValueOnce(response({}, 503))
       .mockResolvedValueOnce(response({ ...draft, availableQuantity: 0, revision: nextRevision }));
     const form = formFor(draft);
+    form.delete('leadTimeDays');
     form.set('availableQuantity', '0');
     const held = await submitSellerOffer(idle, form);
     expect(held).toMatchObject({ kind: 'UNCONFIRMED' });
@@ -633,19 +641,76 @@ describe('seller writes', () => {
     }
   });
 
-  it.each(['minimumQuantity', 'leadTimeDays'])(
-    'refuses a posted %s on publication',
-    async (field) => {
-      const form = formFor(draft);
-      form.set('publish', 'yes');
-      form.set(field, '4');
-      await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
-      expect(fetch).not.toHaveBeenCalled();
+  it.each([{ leadTimeDays: 7 }, { version: draft.version }, { supplierOrganizationId: 'ORG_B' }])(
+    'keeps draft delivery unconfirmed on mismatch %j and replays the same edit',
+    async (mismatch) => {
+      const offer = { ...draft, leadTimeDays: 7 };
+      const updated = {
+        ...offer,
+        leadTimeDays: 2,
+        version: offer.version + 1,
+        revision: nextRevision,
+      };
+      const calls = jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(response({ ...updated, ...mismatch }))
+        .mockResolvedValueOnce(response(updated));
+      const form = formFor(offer);
+      form.set('leadTimeDays', '۲');
+      const held = await submitSellerOffer(idle, form);
+      expect(held).toMatchObject({ kind: 'UNCONFIRMED' });
+      form.set('leadTimeDays', '۳');
+      await expect(submitSellerOffer(held, form)).resolves.toEqual(held);
+      expect(calls).toHaveBeenCalledTimes(1);
+      form.set('leadTimeDays', '۲');
+      await expect(submitSellerOffer(held, form)).rejects.toThrow('NEXT_REDIRECT');
+      expect(calls).toHaveBeenCalledTimes(2);
+      for (const [, init] of calls.mock.calls) {
+        expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+        expect(JSON.parse(String(init?.body))).toEqual({
+          leadTimeDays: 2,
+          expectedRevision: offer.revision,
+          expectedVersion: offer.version,
+        });
+      }
     },
   );
 
+  it('increments the version once when publishing with a new price and same-day delivery', async () => {
+    const form = formFor(draft);
+    form.set('publish', 'yes');
+    form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۵');
+    form.set('leadTimeDays', '۰');
+    const terms = { unitPriceMinor: '9007199254740995', leadTimeDays: 0 };
+    const calls = jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ ...publishedDraft, ...terms, version: draft.version + 1 }));
+    await expect(submitSellerOffer(idle, form)).rejects.toThrow('NEXT_REDIRECT');
+    expect(JSON.parse(String(calls.mock.calls[0]![1]?.body))).toEqual({
+      ...terms,
+      status: 'PUBLISHED',
+      expectedRevision: draft.revision,
+      expectedVersion: draft.version,
+    });
+  });
+
+  it.each([
+    ['minimumQuantity', '4'],
+    ['leadTimeDays', '۳۶۶'],
+    ['leadTimeDays', '-1'],
+    ['leadTimeDays', '1.5'],
+    ['leadTimeDays', ''],
+  ])('refuses invalid %s=%s on publication', async (field, value) => {
+    const form = formFor(draft);
+    form.set('publish', 'yes');
+    form.set(field, value);
+    await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['availableQuantity', '0'],
+    ['leadTimeDays', '۰'],
     ['publish', 'yes'],
   ])(
     'rejects a posted revision and refuses stale %s without retrying against a newer offer',
@@ -714,6 +779,9 @@ describe('seller writes', () => {
   it('refuses CSRF, unchanged and duplicate inputs before dispatch', async () => {
     const form = formFor(draft);
     await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'UNCHANGED' });
+    form.append('leadTimeDays', '۳');
+    await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+    form.set('leadTimeDays', '۲');
     form.append('unitPriceMinor', '9');
     await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
     form.set('csrf', 'wrong');

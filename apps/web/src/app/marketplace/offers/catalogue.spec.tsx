@@ -10,6 +10,7 @@ import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 import { OffersScreen } from '../[productId]/OffersScreen';
 import { submitSellerOffer } from './actions';
+import { OfferForm } from './OfferForm';
 import SellerOffersPage from './page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
@@ -34,6 +35,12 @@ const seller: WebSession = {
   refreshToken: 'test-refresh',
   csrfToken: 'test-csrf',
   issuedAt: 1_900_000_000,
+};
+const buyer: WebSession = {
+  ...seller,
+  subject: 'BUYER',
+  organizationId: 'ORG_C',
+  accessToken: actingAccessToken('ORG_C', ['PROCUREMENT_USER']),
 };
 const first = {
   id: 'PRD_A',
@@ -67,7 +74,7 @@ const saved: SellerOffer = {
   supplierOrganizationId: 'ORG_A',
 };
 
-function prepareSearch(items: readonly typeof first[]): void {
+function prepareSearch(items: readonly (typeof first)[]): void {
   jest.clearAllMocks();
   jest.mocked(currentSession).mockResolvedValue(seller);
   jest
@@ -157,6 +164,72 @@ it('locks the selected product and reuses the same key after a mismatched reply'
   }
 });
 
+async function compareAsBuyer(offer: SellerOffer): Promise<ReturnType<typeof render>> {
+  jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce(response({ items: [{ ...offer, supplierQualification: 'QUALIFIED' }] }));
+  const offers = await fetchOffers(buyer, second.id);
+  expect(callGateway).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      path: '/v1/products/PRD_B/offers',
+      credential: expect.objectContaining({ organizationId: buyer.organizationId }),
+    }),
+  );
+  return render(
+    <OffersScreen
+      context={TEST_CONTEXT}
+      product={{ kind: 'OK', data: second }}
+      productId={second.id}
+      offers={offers}
+      demoMode="SIMULATED"
+    />,
+  );
+}
+
+it('shortens delivery from seven days to two on the next buyer comparison', async () => {
+  jest.clearAllMocks();
+  jest.mocked(currentSession).mockResolvedValue(seller);
+  const original = { ...saved, leadTimeDays: 7, version: 4 };
+  const before = await compareAsBuyer(original);
+  expect(screen.getByText('۷ روز')).toBeInTheDocument();
+  before.unmount();
+
+  const signed = mintSellerForm(seller, original);
+  const editor = render(<OfferForm csrfToken={seller.csrfToken} offer={original} {...signed} />);
+  const days = screen.getByRole<HTMLInputElement>('textbox', { name: /زمان تأمین/ });
+  expect(days).toHaveValue('۷');
+  fireEvent.change(days, { target: { value: '۲' } });
+  const fields = new FormData(days.form!);
+  const updated = {
+    ...original,
+    leadTimeDays: 2,
+    version: 5,
+    revision: '2026-10-20T12:00:00.001Z',
+  };
+  jest.mocked(callGatewayWrite).mockResolvedValueOnce(response(updated));
+  await expect(submitSellerOffer({ kind: 'IDLE' }, fields)).rejects.toThrow('NEXT_REDIRECT');
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+  const [patch] = jest.mocked(callGatewayWrite).mock.calls[0]!;
+  expect(patch).toMatchObject({
+    method: 'PATCH',
+    path: '/v1/offers/OFR_1',
+    credential: { organizationId: seller.organizationId },
+    idempotencyKey: signed.submissionId,
+  });
+  expect(patch.body).toStrictEqual({
+    leadTimeDays: 2,
+    expectedVersion: original.version,
+    expectedRevision: original.revision,
+  });
+  editor.unmount();
+
+  await compareAsBuyer(updated);
+  expect(callGateway).toHaveBeenCalledTimes(2);
+  expect(screen.getByText('۲ روز')).toBeInTheDocument();
+  expect(screen.queryByText('۷ روز')).not.toBeInTheDocument();
+  expect(screen.getByText(formatMoney(price))).toBeInTheDocument();
+});
+
 it('publishes the selected second part, shows its exact price to the buyer and refuses another seller’s edit', async () => {
   const { view, fields } = await selectSecondPart();
   jest.mocked(callGatewayWrite).mockResolvedValueOnce(response(saved));
@@ -171,28 +244,7 @@ it('publishes the selected second part, shows its exact price to the buyer and r
   );
   view.unmount();
 
-  const buyer = {
-    ...seller,
-    subject: 'BUYER',
-    organizationId: 'ORG_C',
-    accessToken: actingAccessToken('ORG_C', ['PROCUREMENT_USER']),
-  };
-  jest
-    .mocked(callGateway)
-    .mockResolvedValueOnce(response({ items: [{ ...saved, supplierQualification: 'QUALIFIED' }] }));
-  const offers = await fetchOffers(buyer, second.id);
-  expect(callGateway).toHaveBeenLastCalledWith(
-    expect.objectContaining({ path: '/v1/products/PRD_B/offers' }),
-  );
-  render(
-    <OffersScreen
-      context={TEST_CONTEXT}
-      product={{ kind: 'OK', data: second }}
-      productId={second.id}
-      offers={offers}
-      demoMode="SIMULATED"
-    />,
-  );
+  await compareAsBuyer(saved);
   expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(second.name);
   expect(screen.getByText(formatMoney(price))).toBeInTheDocument();
 
@@ -207,8 +259,9 @@ it('publishes the selected second part, shows its exact price to the buyer and r
   forged.set('csrf', other.csrfToken);
   forged.set('submission', edit.submissionId);
   forged.set('baseline', edit.stamp);
-  forged.set('unitPriceMinor', '1');
+  forged.set('unitPriceMinor', price);
   forged.set('availableQuantity', '4');
+  forged.set('leadTimeDays', '۷');
   jest.mocked(currentSession).mockResolvedValue(other);
   await expect(submitSellerOffer({ kind: 'IDLE' }, forged)).resolves.toEqual({ kind: 'STALE' });
   expect(callGatewayWrite).toHaveBeenCalledTimes(1);
