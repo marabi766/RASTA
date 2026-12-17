@@ -6,6 +6,7 @@ import { procurementEnabled } from '@/server/rfq-capability';
 import { discoveryViews } from '@/server/rfq-navigation';
 import { notFound, redirect } from 'next/navigation';
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { fetchAggregation } from '@/server/demands';
 import { pageContext } from '@/server/page-context';
@@ -14,6 +15,7 @@ import { actingScope } from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { AggregationSection } from '../../../AggregationSection';
+import { aggregationProduct } from '../../../demands/aggregation-product';
 import { discoveryHref } from '../../DiscoveryScreen';
 
 export const dynamic = 'force-dynamic';
@@ -64,6 +66,17 @@ export default async function AggregationPage({
         result={result}
         context={context}
       />
+      {result.kind === 'OK' && aggregationProduct(result.data) && (
+        <div className="mt-4">
+          <ButtonLink
+            href={contextHref(context, '/procurement/demands#demand-create', {
+              fromAggregation: result.data.id,
+            })}
+          >
+            ثبت نیاز برای همین کالا
+          </ButtonLink>
+        </div>
+      )}
       {(issue || cancel) && (
         <AggregationActions
           key={cancel?.baseline ?? issue?.baseline}

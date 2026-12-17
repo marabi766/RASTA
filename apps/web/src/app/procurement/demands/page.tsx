@@ -19,13 +19,13 @@ import { toPersianDigits } from '@/lib/format';
 import type { InContext } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { DEMAND_SUBMIT_UNRESOLVED, mintDemandSubmission } from '@/server/demand-replay';
-import { fetchDemands, type DemandListQuery } from '@/server/demands';
+import { fetchAggregation, fetchDemands, type DemandListQuery } from '@/server/demands';
 import { catalogueQuery, MAX_CATALOGUE_QUERY, searchCatalogueChoices } from '@/server/marketplace';
 import { moduleEnabled } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { discoveryViews, procurementEnabled } from '@/server/rfq-capability';
 import { aggregationSettingAccess } from '@/server/rfq-discovery-policy';
-import { pageContext, pageParams } from '@/server/page-context';
+import { pageContext, pageParams, type PageParams } from '@/server/page-context';
 import { actingScope, sessionAuthority } from '@/server/session-organization';
 import { readReleaseFeedback } from '@/server/release-feedback';
 import { readUnresolved, releaseToken } from '@/server/unresolved-request';
@@ -37,6 +37,7 @@ import { ReleaseFeedback } from '@/app/ReleaseFeedback';
 import { DemandForm } from './DemandForm';
 import { DemandsScreen, demandsHref } from './DemandsScreen';
 import { UnresolvedDemandNotice } from './UnresolvedDemandNotice';
+import { aggregationProduct } from './aggregation-product';
 
 /**
  * The `/procurement/demands` route — نیازهای تدارکات (EXP-004, COM-007): this
@@ -58,8 +59,34 @@ function one(value: string | string[] | undefined): string | undefined {
 async function newDemand(
   session: WebSession,
   list: InContext<DemandListQuery>,
-  raw: string | string[] | undefined,
+  { q: raw, fromAggregation }: PageParams,
 ): Promise<React.JSX.Element> {
+  // Resolve the product from an owned window, never from URL product or quantity fields.
+  if (fromAggregation !== undefined) {
+    const sourceId = typeof fromAggregation === 'string' ? fromAggregation : undefined;
+    const source = sourceId ? await fetchAggregation(session, sourceId) : null;
+    const productId = source?.kind === 'OK' ? aggregationProduct(source.data) : null;
+    return (
+      <>
+        {productId ? (
+          <DemandForm
+            key={sourceId}
+            csrfToken={session.csrfToken}
+            submission={mintDemandSubmission(session)}
+            aggregationProductId={productId}
+          />
+        ) : (
+          <Alert tone="warning">باز بودن پنجرهٔ تجمیع برای این کالا تأیید نشد.</Alert>
+        )}
+        <div>
+          <ButtonLink href={demandsHref(list)} tone="secondary">
+            انتخاب کالای دیگر
+          </ButtonLink>
+        </div>
+      </>
+    );
+  }
+
   if (!moduleEnabled('parts')) {
     return <DemandForm csrfToken={session.csrfToken} submission={mintDemandSubmission(session)} />;
   }
@@ -222,7 +249,7 @@ export default async function DemandsPage({
                   ) : null}
                 </>
               ) : (
-                await newDemand(session, { ...query, context }, params.q)
+                await newDemand(session, { ...query, context }, params)
               )}
             </div>
           }
