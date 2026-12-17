@@ -1049,11 +1049,14 @@ describe('reading', () => {
         jest.mocked(currentSession).mockResolvedValue(manager);
       });
 
-      async function selection(forRenewal = false): Promise<FormData> {
+      async function selection(
+        forRenewal = false,
+        sample: keyof typeof both.offers = 'sampleB',
+      ): Promise<FormData> {
         const page = await withFetch(answering(forRenewal ? renewing : both).impl, () =>
           fetchInsuranceQuotes(manager, ASSET, forRenewal ? renewal : undefined),
         );
-        const token = page?.review?.tokens.sampleB;
+        const token = page?.review?.tokens[sample];
         if (!token) throw new Error('Missing selection');
         const form = new FormData();
         form.set(CSRF_FIELD, manager.csrfToken);
@@ -1061,8 +1064,10 @@ describe('reading', () => {
         return form;
       }
 
-      async function confirmationForm(): Promise<FormData> {
-        const baseline = await selection();
+      async function confirmationForm(
+        sample: keyof typeof both.offers = 'sampleB',
+      ): Promise<FormData> {
+        const baseline = await selection(false, sample);
         const reviewed = await withFetch(answering(both).impl, () => submit(baseline));
         if (reviewed.kind !== 'REVIEWED' || !reviewed.confirmation)
           throw new Error('Missing new-sale confirmation');
@@ -1453,57 +1458,127 @@ describe('reading', () => {
           reference: 'SIM-00000000-0000-4000-8000-000000000001',
         };
 
-        it('posts only scoped reviewed terms and reuses the key after uncertain replies', async () => {
-          const form = await confirmationForm();
-          form.set('sample', 'sampleA');
-          form.set('premiumMinor', '1');
-          const retry = { kind: 'RETRY', confirmation: form.get(SUBMISSION_FIELD) };
-          const calls: { url: string; init: RequestInit }[] = [];
-          const replies = [
-            answering({}, 504),
-            answering({ ...receipt, policyNumber: 'private' }),
-            answering(receipt),
-          ];
-          await withFetch(
-            async (url, init) => {
-              calls.push({ url: String(url), init: init ?? {} });
-              if (init?.method === 'GET') return answering(both).impl(url, init);
-              return replies.shift()!.impl(url, init);
-            },
-            async () => {
-              expect(await submit(form)).toEqual(retry);
-              expect(await submit(form)).toEqual(retry);
-              expect(await submit(form)).toEqual({ kind: 'SIMULATED' });
-            },
-          );
-          const pair = [
-            `GET ${endpoint}/insurance-quotes?includeOverlap=true`,
-            `POST ${endpoint}/insurance-simulations`,
-          ];
-          expect(calls.map(({ url, init }) => `${init.method} ${url}`)).toEqual([
-            ...pair,
-            ...pair,
-            ...pair,
-          ]);
-          const keys: (string | null)[] = [];
-          for (const { init } of calls) {
-            const headers = new Headers(init.headers);
-            expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
-            expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
-            if (init.method === 'GET') continue;
-            keys.push(headers.get('Idempotency-Key'));
-            expect(JSON.parse(String(init.body))).toEqual({
-              selection: {
-                kind: 'REVIEWED',
-                sample: 'sampleB',
-                window: both.window,
-                offer: selected,
+        function boundReceipt(
+          headers: Headers,
+          sample: keyof typeof both.offers,
+          changes: Record<string, string> = {},
+        ): typeof receipt & { receiptProof: string } {
+          const fields = {
+            purpose: 'rasta:insurance-simulation:v1',
+            organization: manager.organizationId,
+            asset: ASSET,
+            key: headers.get('Idempotency-Key'),
+            reference: receipt.reference,
+            sample,
+            coverage: both.window.coverage,
+            validFrom: both.window.validFrom,
+            validTo: both.window.validTo,
+            currency: both.offers[sample].currency,
+            premiumMinor: both.offers[sample].premiumMinor,
+            deductibleMinor: both.offers[sample].deductibleMinor,
+            ...changes,
+          };
+          const receiptProof = createHmac('sha256', manager.accessToken)
+            .update(JSON.stringify(Object.values(fields)))
+            .digest('base64url');
+          return { ...receipt, receiptProof };
+        }
+
+        it.each(['sampleA', 'sampleB'] as const)(
+          'posts only scoped %s terms and returns the same receipt on replay',
+          async (sample) => {
+            const form = await confirmationForm(sample);
+            form.set('sample', sample === 'sampleA' ? 'sampleB' : 'sampleA');
+            form.set('premiumMinor', '1');
+            const retry = { kind: 'RETRY', confirmation: form.get(SUBMISSION_FIELD) };
+            const confirmed = {
+              kind: 'SIMULATED',
+              sample,
+              window: both.window,
+              offer: both.offers[sample],
+            };
+            const calls: { url: string; init: RequestInit }[] = [];
+            let attempt = 0;
+            await withFetch(
+              async (url, init) => {
+                calls.push({ url: String(url), init: init ?? {} });
+                if (init?.method === 'GET') return answering(both).impl(url, init);
+                const reply = boundReceipt(new Headers(init?.headers), sample);
+                attempt++;
+                if (attempt === 1) return answering({}, 504).impl(url, init);
+                if (attempt === 2)
+                  return answering({ ...reply, policyNumber: 'private' }).impl(url, init);
+                return answering(reply).impl(url, init);
               },
-            });
-          }
-          expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
-          expect(keys).toEqual([keys[0], keys[0], keys[0]]);
-        });
+              async () => {
+                expect(await submit(form)).toEqual(retry);
+                expect(await submit(form)).toEqual(retry);
+                expect(await submit(form)).toEqual(confirmed);
+                expect(await submit(form)).toEqual(confirmed);
+              },
+            );
+            const pair = [
+              `GET ${endpoint}/insurance-quotes?includeOverlap=true`,
+              `POST ${endpoint}/insurance-simulations`,
+            ];
+            expect(calls.map(({ url, init }) => `${init.method} ${url}`)).toEqual([
+              ...pair,
+              ...pair,
+              ...pair,
+              ...pair,
+            ]);
+            const keys: (string | null)[] = [];
+            for (const { init } of calls) {
+              const headers = new Headers(init.headers);
+              expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+              expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+              if (init.method === 'GET') continue;
+              keys.push(headers.get('Idempotency-Key'));
+              expect(JSON.parse(String(init.body))).toEqual({
+                receipt: 'BOUND_V1',
+                selection: {
+                  kind: 'REVIEWED',
+                  sample,
+                  window: both.window,
+                  offer: both.offers[sample],
+                },
+              });
+            }
+            expect(keys[0]).toMatch(/^[a-f0-9-]{36}$/);
+            expect(keys).toEqual([keys[0], keys[0], keys[0], keys[0]]);
+          },
+        );
+
+        it.each([
+          ['missing proof', null],
+          ['another sample', { sample: 'sampleA' }],
+          ['another organization', { organization: 'ORG_2' }],
+          ['another asset', { asset: 'AST_01J00000000000000000000001' }],
+          ['another submission', { key: '00000000-0000-4000-8000-000000000002' }],
+          ['another reference', { reference: 'SIM-00000000-0000-4000-8000-000000000002' }],
+          ['different coverage', { coverage: 'OTHER' }],
+          ['different start', { validFrom: '2027-01-12T00:00:00Z' }],
+          ['different end', { validTo: '2028-01-12T00:00:00Z' }],
+          ['different currency', { currency: 'USD' }],
+          ['one rial off premium', { premiumMinor: fresh.premiumMinor }],
+          ['one rial off deductible', { deductibleMinor: fresh.deductibleMinor }],
+        ] as const)(
+          'withholds receipt for %s and preserves only the retry token',
+          async (_, changes) => {
+            const form = await confirmationForm();
+            const outcome = await withFetch(
+              (url, init) => {
+                if (init?.method === 'GET') return answering(both).impl(url, init);
+                const reply = changes
+                  ? boundReceipt(new Headers(init?.headers), 'sampleB', changes)
+                  : receipt;
+                return answering(reply).impl(url, init);
+              },
+              () => submit(form),
+            );
+            expect(outcome).toEqual({ kind: 'RETRY', confirmation: form.get(SUBMISSION_FIELD) });
+          },
+        );
 
         it('rejects invalid CSRF, mixed forms, wrong purpose, asset, renewal, role and tenant before I/O', async () => {
           const form = await confirmationForm();
