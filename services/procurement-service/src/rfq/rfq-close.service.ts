@@ -24,7 +24,7 @@ export type RfqCloseResult =
 export interface RfqCloseTarget {
   organizationId: string;
   rfqId: string;
-  /** The sweeper's fencing token: verified first, so a worker whose lease lapsed does nothing. */
+  /** The sweeper's fencing token, shared by all RFQs claimed in the batch. */
   fence: string;
 }
 
@@ -32,7 +32,7 @@ export interface RfqCloseTarget {
  * The close of one RFQ at its deadline — one short transaction, in the RFQ's own tenant (ADR-070
  * § 3; the order of the window sweep, plan PR 2): lock the RFQ `FOR UPDATE` (the lock a person's
  * close and a cancellation take, so they queue behind one another and each order has one outcome);
- * **verify the fence** before anything is read or written; read the clock after the lock; close it
+ * verify the locked RFQ and its tenant, then the fence; read the clock after the lock; close it
  * (`RfqClose`, the command a person makes too) when it is PUBLISHED and its deadline has passed;
  * release the claim.
  *
@@ -82,8 +82,8 @@ export class RfqCloseService {
   private async closeIn(tx: ExtendedPrismaClient, target: RfqCloseTarget): Promise<RfqCloseResult> {
     const { organizationId, rfqId: id, fence } = target;
     const rfq = await this.repository.lockRfq(tx, organizationId, id);
-    if (!rfq) return 'NOT_FOUND';
-    // First: nothing below may run for a worker that no longer owns the claim.
+    // A batch fence alone cannot identify the claimed RFQ or its tenant.
+    if (!rfq || rfq.id !== id || rfq.organizationId !== organizationId) return 'NOT_FOUND';
     if (rfq.sweepFence !== fence) return 'NOT_OWNER';
 
     let result: RfqCloseResult = 'NOOP';
