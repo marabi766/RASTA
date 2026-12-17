@@ -178,7 +178,7 @@ describe('pilot order placement (Q-14)', () => {
 describe('the order section', () => {
   const first = OFFER('OFR_1', 'ORG_OTHER');
 
-  it('selects by row, submits the faster offer’s signed version once and stops on repricing', async () => {
+  function signedBuyer() {
     const env = jest.replaceProperty(process, 'env', {
       ...process.env,
       API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -197,6 +197,86 @@ describe('the order section', () => {
       accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
       issuedAt: Math.floor(Date.now() / 1000),
     };
+    return { env, session };
+  }
+
+  it('compares five units before selection and keeps the second signed offer without sending', () => {
+    const { env, session } = signedBuyer();
+    try {
+      const second = {
+        ...OFFER('OFR_2', 'ORG_2'),
+        unitPriceMinor: '9007199254740993',
+        minimumQuantity: 5,
+        availableQuantity: 5,
+        version: 7,
+      };
+      const short = { ...OFFER('OFR_3', 'ORG_3'), availableQuantity: 4 };
+      const bulk = { ...OFFER('OFR_4', 'ORG_4'), minimumQuantity: 6 };
+      const { getByRole } = screen(page(first, second, short, bulk), {
+        ...ORDERING,
+        stampOffer: (item) => signOffer(session, item),
+      });
+      const checkout = getByRole('form', { name: 'ثبت سفارش' });
+      const select = within(checkout).getByRole('combobox');
+      const before = new FormData(checkout as HTMLFormElement);
+      fireEvent.change(getByRole('textbox', { name: /تعداد برای مقایسه/ }), {
+        target: { value: '۵' },
+      });
+      expect(select).toHaveValue('');
+      const rows = within(getByRole('table')).getAllByRole('row').slice(1);
+      expect(rows[0]).toHaveTextContent(`جمع برآوردی: ${formatMoney(1500000n)}`);
+      const exact = formatMoney(45035996273704965n);
+      expect(rows[1]).toHaveTextContent(`جمع برآوردی: ${exact}`);
+      expect(rows[2]).toHaveTextContent('موجودی کافی نیست');
+      expect(rows[3]).toHaveTextContent('تعداد کمتر از حداقل سفارش است');
+      for (const row of rows.slice(2)) {
+        expect(row).not.toHaveTextContent('جمع برآوردی');
+        expect(within(row).getByRole('button')).toBeDisabled();
+      }
+
+      fireEvent.click(within(rows[1]!).getByRole('button'));
+      expect(select).toHaveValue(second.id);
+      expect(within(checkout).getByRole('textbox')).toHaveValue('۵');
+      expect(within(checkout).getByRole('region', { name: 'خلاصهٔ سفارش' })).toHaveTextContent(
+        exact,
+      );
+      const data = new FormData(checkout as HTMLFormElement);
+      expect(data.getAll('quantity')).toEqual(['۵']);
+      expect(data.getAll('offerId')).toEqual([second.id]);
+      const stamp = data.get(offerStampField(second.id));
+      expect(stamp).toBe(before.get(offerStampField(second.id)));
+      expect(drawnOffer(session, stamp, second.id)).toMatchObject({ version: second.version });
+      expect(drawnOffer(session, stamp, first.id)).toBeNull();
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
+    } finally {
+      env.restore();
+    }
+  });
+
+  it('clears invalid estimates and reflects checkout edits at the rial limit', () => {
+    const capped = { ...first, unitPriceMinor: String(MAX_AMOUNT_MINOR) };
+    const { getByRole } = screen(page(capped));
+    const comparison = getByRole('textbox', { name: /تعداد برای مقایسه/ });
+    const form = within(getByRole('form', { name: 'ثبت سفارش' }));
+    const table = getByRole('table');
+    const choose = within(table).getByRole('button');
+    fireEvent.change(comparison, { target: { value: '1' } });
+    expect(table).toHaveTextContent(`جمع برآوردی: ${formatMoney(MAX_AMOUNT_MINOR)}`);
+    fireEvent.click(choose);
+    fireEvent.change(form.getByRole('textbox'), { target: { value: '2' } });
+    expect(comparison).toHaveValue('2');
+    expect(table).toHaveTextContent('مبلغ سفارش از سقف مجاز بیشتر است');
+    expect(choose).toBeDisabled();
+    expect(form.getByRole('button')).toBeDisabled();
+    fireEvent.change(comparison, { target: { value: '۱٫۵' } });
+    expect(comparison).toHaveAttribute('aria-invalid', 'true');
+    expect(table).not.toHaveTextContent('جمع برآوردی');
+    expect(choose).toBeDisabled();
+    expect(form.getByRole('button')).toBeDisabled();
+  });
+
+  it('selects by row, submits the faster offer’s signed version once and stops on repricing', async () => {
+    const { env, session } = signedBuyer();
     const submit = jest.mocked(submitPlaceOrder);
     try {
       const fast = { ...first, id: 'OFR_2', leadTimeDays: 2, version: 7 };
@@ -260,7 +340,9 @@ describe('the order section', () => {
       const other = { ...first, id: 'OFR_2', leadTimeDays: 2 };
       const { getByRole, findByText, queryByRole } = screen(page(first, other));
       fireEvent.click(getByRole('button', { name: /انتخاب پیشنهاد.*۵ روزه/ }));
-      fireEvent.change(getByRole('textbox'), { target: { value: '3' } });
+      fireEvent.change(within(getByRole('form', { name: 'ثبت سفارش' })).getByRole('textbox'), {
+        target: { value: '3' },
+      });
       fireEvent.click(getByRole('button', { name: 'ثبت سفارش' }));
       expect(await findByText(/این پیشنهاد در دسترس نیست؛/)).toBeVisible();
       expect(queryByRole('button', { name: /انتخاب پیشنهاد.*۵ روزه/ })).toBeNull();
@@ -351,6 +433,10 @@ describe('the order section', () => {
     expect(getByText('معلق')).toBeInTheDocument();
     const choose = within(getByRole('table')).getByRole('button', { name: /انتخاب پیشنهاد/ });
     expect(choose.closest('tr')).toHaveTextContent('۲ روز');
+    fireEvent.change(getByRole('textbox', { name: /تعداد برای مقایسه/ }), {
+      target: { value: '۵' },
+    });
+    expect(within(getByRole('table')).getAllByText(/جمع برآوردی/)).toHaveLength(1);
     expect(stampOffer.mock.calls).toEqual([[valid]]);
     const form = getByRole('form', { name: 'ثبت سفارش' });
     expect([...form.querySelectorAll('option')].map((option) => option.value)).toEqual([
@@ -421,6 +507,7 @@ describe('the order section', () => {
       );
       const { getByRole, queryByRole } = screen(page(first));
       expect(getByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' })).toBeEnabled();
+      expect(queryByRole('textbox', { name: /تعداد برای مقایسه/ })).toBeNull();
       expect(queryByRole('button', { name: /انتخاب پیشنهاد/ })).toBeNull();
     } finally {
       window.sessionStorage.clear();

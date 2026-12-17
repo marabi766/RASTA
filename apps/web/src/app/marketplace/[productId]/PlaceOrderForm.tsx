@@ -59,10 +59,27 @@ import { UnresolvedForm } from '@/app/UnresolvedQuarantine';
 
 // Only a mounted, editable checkout can offer row shortcuts. A retry or a
 // stale snapshot must never let a comparison row replace the original choice.
+interface Choice {
+  version: number;
+  issue: string | null;
+  total: bigint | null;
+}
+
 interface Checkout {
-  versions: ReadonlyMap<string, number>;
+  choices: ReadonlyMap<string, Choice>;
+  quantity: string;
+  setQuantity: (quantity: string) => void;
   selected: string;
   choose: (offerId: string) => void;
+}
+
+// Only called for a canonical count and an offer with a payable minimum.
+function quantityIssue(offer: Offer, count: string): string | null {
+  const units = Number(count);
+  if (units < offer.minimumQuantity) return 'تعداد کمتر از حداقل سفارش است';
+  if (units > offer.availableQuantity) return 'موجودی کافی نیست';
+  if (units > maximumQuantity(offer)) return 'مبلغ سفارش از سقف مجاز بیشتر است';
+  return null;
 }
 
 const ActiveCheckout = createContext<Checkout | null>(null);
@@ -77,6 +94,52 @@ export function OfferSelection({ children }: { children: ReactNode }): React.JSX
   );
 }
 
+// An unnamed editor outside both forms. Only checkout sends the shared quantity.
+export function ComparisonQuantity(): React.JSX.Element | null {
+  const checkout = useContext(ActiveCheckout);
+  if (!checkout?.choices.size) return null;
+  const invalid = checkout.quantity !== '' && canonicalQuantity(checkout.quantity) === null;
+  return (
+    <Field
+      className="my-4 max-w-sm"
+      label="تعداد برای مقایسه"
+      hint="جمع برآوردی هر پیشنهاد را ببینید. همین تعداد برای سفارش استفاده می‌شود."
+      error={
+        invalid
+          ? `عدد صحیح از ۱ تا ${toPersianDigits(String(PLACE_ORDER_LIMITS.quantity.max))} وارد کنید.`
+          : undefined
+      }
+    >
+      {(control) => (
+        <input
+          {...control}
+          inputMode="numeric"
+          autoComplete="off"
+          value={checkout.quantity}
+          onChange={(event) => checkout.setQuantity(event.target.value)}
+          className={controlClassName}
+        />
+      )}
+    </Field>
+  );
+}
+
+export function OfferEstimate({
+  offerId,
+  version,
+}: {
+  offerId: string;
+  version: number;
+}): React.JSX.Element | null {
+  const choice = useContext(ActiveCheckout)?.choices.get(offerId);
+  if (choice?.version !== version || (choice.issue === null && choice.total === null)) return null;
+  return (
+    <div className="mt-1 font-medium">
+      {choice.total === null ? choice.issue : `جمع برآوردی: ${formatMoney(choice.total)}`}
+    </div>
+  );
+}
+
 export function ChooseOffer({
   offerId,
   version,
@@ -87,12 +150,14 @@ export function ChooseOffer({
   leadTimeDays: number;
 }): React.JSX.Element | null {
   const checkout = useContext(ActiveCheckout);
-  if (!checkout || checkout.versions.get(offerId) !== version) return null;
+  const choice = checkout?.choices.get(offerId);
+  if (!checkout || choice?.version !== version) return null;
   const selected = checkout.selected === offerId;
   return (
     <div className="mt-2">
       <Button
         type="button"
+        disabled={checkout.quantity !== '' && choice.total === null}
         tone={selected ? 'primary' : 'secondary'}
         aria-pressed={selected}
         onClick={() => checkout.choose(offerId)}
@@ -375,11 +440,7 @@ function OrderEntry({
   // gives us no verified replacement limits (and can also mean a used key).
   const needsRefresh = mismatched || (state.kind === 'INVALID' && state.message !== null);
   const stamp = offer ? ownText(offerStamps, offer.id) : undefined;
-  const inRange =
-    !unavailable &&
-    count !== null &&
-    Number(count) >= offer.minimumQuantity &&
-    Number(count) <= maximumQuantity(offer);
+  const inRange = !unavailable && count !== null && quantityIssue(offer, count) === null;
   const rangeHint =
     !needsRefresh && !unavailable
       ? `عدد صحیح از ${toPersianDigits(String(offer.minimumQuantity))} تا ${toPersianDigits(String(maximumQuantity(offer)))} وارد کنید.`
@@ -400,7 +461,7 @@ function OrderEntry({
   const selectRef = useRef<HTMLSelectElement>(null);
   useLayoutEffect(() => {
     if (!register || pending || needsRefresh) return;
-    const versions = new Map<string, number>();
+    const choices = new Map<string, Choice>();
     for (const item of offers) {
       const signed = ownText(offerStamps, item.id);
       if (
@@ -409,20 +470,25 @@ function OrderEntry({
         !missing.has(item.id) &&
         hasPermittedQuantity(item)
       ) {
-        versions.set(item.id, item.version);
+        const issue = count === null ? null : quantityIssue(item, count);
+        const total = count !== null && !issue ? BigInt(item.unitPriceMinor) * BigInt(count) : null;
+        choices.set(item.id, { version: item.version, issue, total });
       }
     }
     register({
-      versions,
+      choices,
+      quantity,
+      setQuantity,
       selected: offerId,
       choose(id) {
-        if (!versions.has(id)) return;
+        const choice = choices.get(id);
+        if (!choice || (quantity !== '' && choice.total === null)) return;
         setOfferId(id);
         selectRef.current?.focus();
       },
     });
     return () => register(null);
-  }, [register, pending, needsRefresh, offers, offerStamps, missing, offerId]);
+  }, [register, pending, needsRefresh, offers, offerStamps, missing, offerId, quantity, count]);
 
   return (
     <form
