@@ -115,6 +115,29 @@ const term = z.object({
   weight: z.number().int().positive().max(maxWeight),
   maxPerWindow: z.number().int().positive().max(maxPerWindow).nullable(),
 });
+
+// Platform configuration has no owner. Keep only scoring terms and version metadata.
+const platformOnly = { organizationId: z.never().optional(), userId: z.never().optional() };
+const participationVersion = z.object({
+  ...platformOnly,
+  version: z.int32().positive(),
+  createdAt: utcInstant,
+  windowDays: z.int().positive().max(maxWindowDays),
+  contributions: z
+    .array(term.extend(platformOnly))
+    .min(1)
+    .max(triggerEvent.options.length)
+    .refine((items) => new Set(items.map((item) => item.triggerEvent)).size === items.length),
+});
+
+// The API identifies the version in force by position. Never guess from a reordered list.
+export const participationRulesSchema = z.object({
+  ...platformOnly,
+  items: z
+    .array(participationVersion)
+    .refine((items) => items.every((rule, i) => i === 0 || rule.version < items[i - 1]!.version)),
+});
+
 const count = z.int().nonnegative();
 // The service returns count(*)::int per event. Their sum fits a safe integer.
 const line = term.extend({ facts: z.int32().nonnegative(), counted: count, contribution: count });
