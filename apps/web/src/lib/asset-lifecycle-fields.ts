@@ -55,16 +55,19 @@ export const USER_TRANSITIONS: Readonly<Record<string, readonly string[]>> = {
  * event ends it.
  */
 export const OPEN_WORK_NOTES: Readonly<
-  Record<string, { readonly title: string; readonly text: string; readonly href: string }>
+  Record<string, Readonly<{ title: string; text: string; guidance: string; href: string }>>
 > = {
   ASSIGNED: {
     title: 'این دارایی تخصیص باز دارد',
-    text: 'تا وقتی به راننده سپرده شده، وضعیت یا اسقاط آن از اینجا ممکن نیست. نخست تخصیص را در بخش راننده و تخصیص پایان دهید؛ با پایان آن، دارایی به «فعال» برمی‌گردد.',
+    text: 'تا وقتی به راننده سپرده شده، تغییر وضعیت یا اسقاط آن از اینجا ممکن نیست.',
+    guidance:
+      'نخست تخصیص را در بخش راننده و تخصیص پایان دهید. با پایان آن، دارایی به «فعال» برمی‌گردد.',
     href: '/drivers',
   },
   IN_MAINTENANCE: {
     title: 'این دارایی در تعمیر است',
-    text: 'تا وقتی ارجاع تعمیر باز است، وضعیت یا اسقاط آن از اینجا ممکن نیست. نخست تعمیر را تکمیل کنید یا ارجاع را پس بگیرید؛ با آن، دارایی به «فعال» برمی‌گردد.',
+    text: 'تا وقتی ارجاع تعمیر باز است، تغییر وضعیت یا اسقاط آن از اینجا ممکن نیست.',
+    guidance: 'نخست تعمیر را تکمیل کنید یا ارجاع را پس بگیرید. سپس دارایی به «فعال» برمی‌گردد.',
     href: '/maintenance',
   },
 };

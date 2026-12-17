@@ -1,5 +1,6 @@
 import { redirect } from 'next/navigation';
-import { AppShell, Button, TopBar } from '@/ui';
+import { AppShell, TopBar } from '@/ui';
+import { moduleEnabled } from '@/server/province';
 import { currentSession } from '@/server/current-session';
 import { fetchDossier, type AssetSummary } from '@/server/assets';
 import { fetchDemoMode } from '@/server/demo-mode';
@@ -7,6 +8,8 @@ import {
   canRecordAssetCompliance,
   fetchInspections,
   fetchInsurancePolicies,
+  fetchInsuranceQuotes,
+  insuranceComparisonTarget,
   sealAssetRecordBaseline,
 } from '@/server/asset-records';
 import { RECORD_NOTICES } from '@/lib/asset-record-fields';
@@ -38,6 +41,7 @@ import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
 import { mintSubmissionId } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { DossierScreen } from './DossierScreen';
 import { UpdateAssetForm } from './UpdateAssetForm';
 import { LifecycleControls, type LifecycleToken } from './LifecycleControls';
@@ -48,12 +52,8 @@ import { AttachDocumentForm } from './AssetDocumentForm';
 import { AssetAvailability } from './AssetAvailability';
 import { DeclareAvailabilityForm, RevokeAvailabilityForm } from './AvailabilityForms';
 import { ownValue } from '@/lib/own-key';
-import {
-  actingOrganizationLabel,
-  actingScope,
-  sessionWriteRoles,
-} from '@/server/session-organization';
-import { pageContext, pageParams } from '@/server/page-context';
+import { actingScope, sessionWriteRoles } from '@/server/session-organization';
+import { pageContext, pageParamsWithContext } from '@/server/page-context';
 
 /**
  * The `/assets/[id]` route.
@@ -125,7 +125,8 @@ export default async function AssetDossierPage({
 
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/assets/${id}`)}`);
-  const query = await pageParams(session, searchParams);
+  const page = await pageParamsWithContext(session, searchParams);
+  const query = page.params;
   // What the forms are offered on: the token's roles in the pinned organization (`sessionWriteRoles`),
   // the set the service decides on — not `/v1/users/me`, which runs ahead of the
   // token until it is refreshed.
@@ -135,9 +136,10 @@ export default async function AssetDossierPage({
   // judged against this instant, here and not in the browser.
   const now = new Date();
 
+  const insuranceEnabled = moduleEnabled('insurance');
   const [result, policies, inspections, availability, windows, demoMode] = await Promise.all([
     fetchDossier(session, id),
-    fetchInsurancePolicies(session, id),
+    insuranceEnabled ? fetchInsurancePolicies(session, id) : null,
     fetchInspections(session, id),
     fetchAvailability(session, id),
     fetchAvailabilityWindows(session, id),
@@ -184,6 +186,14 @@ export default async function AssetDossierPage({
     result.kind === 'OK' &&
     result.data.asset.status !== 'DECOMMISSIONED';
 
+  const target = recordForms && policies ? insuranceComparisonTarget(page, policies) : undefined;
+  const quoteLinks = target
+    ? { context: pageContext(session), assetId: id, requireSelection: target.requireSelection }
+    : undefined;
+  const renewal = target?.renewal;
+  const quotes =
+    quoteLinks && renewal !== null ? await fetchInsuranceQuotes(session, id, renewal) : undefined;
+
   // The attach form: a role asset-service admits for the POST, on a machine that
   // is still a live record. UX as everywhere — the service decides again.
   const documentForm =
@@ -208,14 +218,10 @@ export default async function AssetDossierPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/assets" />}
     >
@@ -236,7 +242,7 @@ export default async function AssetDossierPage({
             'statusChanged',
             'decommissioned',
             'lifecycleConflict',
-            ...RECORD_NOTICES,
+            ...RECORD_NOTICES.filter((notice) => insuranceEnabled || notice !== 'policyRecorded'),
             ...DOCUMENT_NOTICES,
             ...AVAILABILITY_NOTICES,
           ],
@@ -244,10 +250,13 @@ export default async function AssetDossierPage({
         records={
           <AssetRecords
             policies={policies}
+            quotes={quotes}
+            quoteLinks={quoteLinks}
+            renewal={renewal}
             inspections={inspections}
             now={now}
             policyForm={
-              recordForms ? (
+              insuranceEnabled && recordForms && policies ? (
                 <RecordPolicyForm
                   assetId={id}
                   csrfToken={session.csrfToken}
@@ -275,6 +284,7 @@ export default async function AssetDossierPage({
             attachForm={
               documentForm ? (
                 <AttachDocumentForm
+                  insuranceEnabled={insuranceEnabled}
                   assetId={id}
                   csrfToken={session.csrfToken}
                   submissionId={mintSubmissionId(session)}

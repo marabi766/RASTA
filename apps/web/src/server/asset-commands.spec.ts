@@ -20,6 +20,7 @@ import {
 import { EMPTY_REGISTER_ASSET_FORM, EMPTY_UPDATE_ASSET_FORM } from '@/lib/asset-form-fields';
 import { GENERIC_REFUSAL_MESSAGE } from './write';
 import type { WebSession } from './session';
+import { NoActingOrganization, UnresolvedSessionOrganization } from './session-organization';
 import { actingAccessToken } from '@/test/session-token';
 
 /**
@@ -532,34 +533,304 @@ describe('writing', () => {
     serialNumber: undefined,
     manufactureYear: undefined,
   };
+  const REGISTERED = {
+    id: 'AST-SAMPLE',
+    organizationId: 'ORG_1',
+    status: 'REGISTERED',
+    version: 1,
+    name: 'لودر',
+    type: 'LOADER',
+    assetTag: null,
+    manufacturer: null,
+    model: null,
+    serialNumber: null,
+    manufactureYear: null,
+  };
   const UPDATE = { assetTag: null, name: 'لودر' };
+  const EDITED = {
+    id: 'AST_1',
+    organizationId: 'ORG_1',
+    version: 5,
+    ...UPDATE,
+    serialNumber: 'SN-PRIVATE',
+  };
+
+  describe.each([
+    {
+      method: 'POST',
+      status: 201,
+      reply: REGISTERED,
+      send: (session: WebSession, impl: typeof fetch) =>
+        registerAsset(session, REGISTER, 'sub_sample_register', impl),
+    },
+    {
+      method: 'PATCH',
+      status: 200,
+      reply: EDITED,
+      send: (session: WebSession, impl: typeof fetch) =>
+        updateAsset(session, EDITED.id, UPDATE, 4, 'sub_sample_edit', impl),
+    },
+  ])('$method organization binding', ({ status, reply, send }) => {
+    const memberships = ['ORG_1', 'ORG_2'];
+    const switched = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG_2', [], {
+        org_ids: memberships,
+        org_roles: ['ORG_1:FLEET_MANAGER', 'ORG_2:FLEET_MANAGER'],
+      }),
+    };
+
+    it.each([
+      ['membership', actingAccessToken('ORG_2', ['FLEET_MANAGER'])],
+      ['last role', actingAccessToken('ORG_2', ['FLEET_MANAGER'], { org_ids: memberships })],
+    ])('sends nothing when the pin loses its %s', async (_reason, accessToken) => {
+      const { calls, impl } = recording(status, reply);
+      await expect(send({ ...SESSION, accessToken }, impl)).rejects.toThrow(
+        UnresolvedSessionOrganization,
+      );
+      expect(calls).toHaveLength(0);
+    });
+
+    it('never borrows the active organization for an unpinned session', async () => {
+      const { calls, impl } = recording(status, reply);
+      await expect(send({ ...switched, organizationId: null }, impl)).rejects.toThrow(
+        NoActingOrganization,
+      );
+      expect(calls).toHaveLength(0);
+    });
+
+    it('confirms only the pinned organization after an account switch elsewhere', async () => {
+      const pinned = recording(status, reply);
+      const foreign = recording(status, { ...reply, organizationId: 'ORG_2' });
+      expect(await send(switched, pinned.impl)).toEqual({
+        kind: 'CREATED',
+        data: { id: reply.id },
+        correlationId: expect.any(String),
+      });
+      expect(await send(switched, foreign.impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+      for (const { calls } of [pinned, foreign]) {
+        expect(calls).toHaveLength(1);
+        expect(calls[0].headers['x-organization-id']).toBe('ORG_1');
+      }
+    });
+  });
 
   it('registers with a POST, the submission id in the Idempotency-Key header, and keeps only the id', async () => {
-    const { impl, calls } = recording(201, { id: 'AST_1', serialNumber: 'SN-SECRET', extra: 1 });
+    const { impl, calls } = recording(201, { ...REGISTERED, extra: 1 });
 
     const result = await registerAsset(SESSION, REGISTER, 'sub_abc', impl);
 
-    expect(result).toMatchObject({ kind: 'CREATED', data: { id: 'AST_1' } });
-    expect(result.kind === 'CREATED' && result.data).toEqual({ id: 'AST_1' });
+    expect(result).toEqual({
+      kind: 'CREATED',
+      data: { id: REGISTERED.id },
+      correlationId: expect.any(String),
+    });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('http://gateway.test:3000/v1/assets');
     expect(calls[0].method).toBe('POST');
     expect(calls[0].headers['idempotency-key']).toBe('sub_abc');
+    expect(calls[0].headers['x-organization-id']).toBe(SESSION.organizationId);
     expect(calls[0].headers['authorization']).toBe(`Bearer ${SESSION.accessToken}`);
     expect(calls[0].body).toEqual(REGISTER);
   });
 
+  describe('registration confirmations', () => {
+    const key = 'sub_sample_registration';
+    const parsed = parseRegisterAssetForm({
+      ...EMPTY_REGISTER_ASSET_FORM,
+      name: '  ماشين   يك ',
+      type: 'LOADER',
+      assetTag: 'Ａ-كـيى   ۱۲٣',
+      manufacturer: ' شركت ',
+      model: ' X-ي  ۲ ',
+      serialNumber: 'ＳＮ-ـ۱۲٣',
+      manufactureYear: '۱۴۰۲',
+      siteName: 'انبار مرکزی',
+    });
+    if (!parsed.ok) throw new Error('Expected a valid registration');
+    const { request } = parsed;
+    const stored = {
+      ...REGISTERED,
+      id: 'AST_01ARZ3NDEKTSV4RRFFQ69G5FAV',
+      name: 'ماشین یک',
+      assetTag: 'A-کیی 123',
+      manufacturer: 'شرکت',
+      model: 'X-ي  ۲',
+      serialNumber: 'SN-123',
+      manufactureYear: 1402,
+    };
+    const unknownOutcome = { kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) };
+
+    it('rejects an id alone and a replay for a previous tenant', async () => {
+      const session = {
+        ...SESSION,
+        organizationId: 'ORG_2',
+        accessToken: actingAccessToken('ORG_2'),
+      };
+      const first = recording(201, { id: stored.id });
+      const replay = recording(201, stored);
+      expect(await registerAsset(session, request, key, first.impl)).toEqual(unknownOutcome);
+      expect(await registerAsset(session, request, key, replay.impl)).toEqual(unknownOutcome);
+      expect(replay.calls[0].headers['x-organization-id']).toBe(session.organizationId);
+    });
+
+    it('confirms the stored spelling on retry without changing the key or disclosing the record', async () => {
+      const lost = recording(504, { code: 'UPSTREAM_TIMEOUT' });
+      const replay = recording(201, { ...stored, specifications: { note: 'private' } });
+      expect(await registerAsset(SESSION, request, key, lost.impl)).toEqual(unknownOutcome);
+      expect(await registerAsset(SESSION, request, key, replay.impl)).toEqual({
+        kind: 'CREATED',
+        data: { id: stored.id },
+        correlationId: expect.any(String),
+      });
+      for (const attempt of [lost, replay]) {
+        expect(attempt.calls).toHaveLength(1);
+        expect(attempt.calls[0].headers['idempotency-key']).toBe(key);
+        expect(attempt.calls[0].body).toEqual(request);
+        expect(attempt.calls[0].body).toMatchObject({
+          assetTag: 'Ａ-كـيى   ۱۲٣',
+          serialNumber: 'ＳＮ-ـ۱۲٣',
+          location: { siteName: 'انبار مرکزی' },
+        });
+      }
+    });
+
+    it.each([
+      ['missing id', { id: undefined }],
+      ['invalid id', { id: '../other' }],
+      ['foreign organization', { organizationId: 'ORG_2' }],
+      ['missing organization', { organizationId: undefined }],
+      ['missing status', { status: undefined }],
+      ['active machine', { status: 'ACTIVE' }],
+      ['missing version', { version: undefined }],
+      ['later version', { version: 2 }],
+      ['string version', { version: '1' }],
+      ['different name', { name: 'لودر' }],
+      ['different type', { type: 'OTHER' }],
+      ['uncanonicalized tag', { assetTag: request.assetTag }],
+      ['different manufacturer', { manufacturer: null }],
+      ['rewritten model', { model: 'X-ی ۲' }],
+      ['uncanonicalized serial number', { serialNumber: request.serialNumber }],
+      ['different serial number', { serialNumber: 'sn-123' }],
+      ['string year', { manufactureYear: '1402' }],
+    ])('rejects the initial POST and retry with %s', async (_reason, override) => {
+      const { impl, calls } = recording(201, { ...stored, ...override });
+      expect(await registerAsset(SESSION, request, key, impl)).toEqual(unknownOutcome);
+      expect(await registerAsset(SESSION, request, key, impl)).toEqual(unknownOutcome);
+      expect(calls.map((call) => call.headers['idempotency-key'])).toEqual([key, key]);
+    });
+
+    it.each(['assetTag', 'manufacturer', 'model', 'serialNumber', 'manufactureYear'] as const)(
+      'requires an explicit null for omitted %s',
+      async (field) => {
+        for (const value of [undefined, stored[field]]) {
+          const { impl } = recording(200, { ...REGISTERED, [field]: value });
+          expect(await registerAsset(SESSION, REGISTER, key, impl)).toEqual(unknownOutcome);
+        }
+      },
+    );
+  });
+
   it('edits with a PATCH to the percent-encoded id', async () => {
-    const { impl, calls } = recording(200, { id: 'AST_1' });
+    const { impl, calls } = recording(200, { ...EDITED, id: 'AST/1 x' });
 
     const result = await updateAsset(SESSION, 'AST/1 x', UPDATE, 4, 'sub_abc', impl);
 
-    expect(result).toMatchObject({ kind: 'CREATED', data: { id: 'AST_1' } });
+    expect(result).toEqual({
+      kind: 'CREATED',
+      data: { id: 'AST/1 x' },
+      correlationId: expect.any(String),
+    });
     expect(calls[0].url).toBe('http://gateway.test:3000/v1/assets/AST%2F1%20x');
     expect(calls[0].method).toBe('PATCH');
     expect(calls[0].headers['idempotency-key']).toBe('sub_abc');
+    expect(calls[0].headers['x-organization-id']).toBe('ORG_1');
+    expect(calls[0].headers['authorization']).toBe(`Bearer ${SESSION.accessToken}`);
     // Only what changed, and the version it was changed from.
     expect(calls[0].body).toEqual({ ...UPDATE, expectedVersion: 4 });
+  });
+
+  it('confirms a no-op at the original version using the stored spelling of each field', async () => {
+    const parsed = parseUpdateAssetForm(
+      {
+        name: '  ماشين   يك ',
+        assetTag: 'Ａ-كـيى   ۱۲٣',
+        manufacturer: ' شركت ',
+        model: ' X-ي  ۲ ',
+        manufactureYear: '۱۴۰۲',
+      },
+      ['name', 'assetTag', 'manufacturer', 'model', 'manufactureYear'],
+    );
+    if (!parsed.ok) throw new Error('Expected a valid edit');
+    const { impl, calls } = recording(200, {
+      ...EDITED,
+      version: 4,
+      name: 'ماشین یک',
+      assetTag: 'A-کیی 123',
+      manufacturer: 'شرکت',
+      model: 'X-ي  ۲',
+      manufactureYear: 1402,
+    });
+    const result = await updateAsset(SESSION, 'AST_1', parsed.request, 4, 'sub_abc', impl);
+    expect(result).toEqual({
+      kind: 'CREATED',
+      data: { id: 'AST_1' },
+      correlationId: expect.any(String),
+    });
+    expect(calls[0].body).toMatchObject({ assetTag: 'Ａ-كـيى   ۱۲٣' });
+  });
+
+  it.each([
+    ['missing asset id', { id: undefined }],
+    ['wrong asset', { id: 'AST_2' }],
+    ['other tenant', { organizationId: 'ORG_2' }],
+    ['missing tenant', { organizationId: undefined }],
+    ['missing version', { version: undefined }],
+    ['stale version', { version: 3 }],
+    ['version jump', { version: 6 }],
+    ['fractional version', { version: 4.5 }],
+    ['string version', { version: '5' }],
+    ['missing name', { name: undefined }],
+    ['wrong name on a claimed no-op', { version: 4, name: 'جرثقیل' }],
+    ['missing clear', { assetTag: undefined }],
+    ['ignored clear', { assetTag: 'A-1' }],
+  ] as const)('leaves a PATCH with %s unconfirmed', async (_reason, override) => {
+    const { impl } = recording(200, { ...EDITED, ...override });
+    expect(await updateAsset(SESSION, 'AST_1', UPDATE, 4, 'sub_abc', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    ['id alone', UPDATE, 4, { id: 'AST_1' }],
+    ['empty edit', {}, 4, EDITED],
+    ['invalid baseline', UPDATE, 0, { ...EDITED, version: 1 }],
+  ] as const)('cannot confirm a PATCH with %s', async (_reason, request, version, reply) => {
+    const { impl } = recording(200, reply);
+    expect(await updateAsset(SESSION, 'AST_1', request, version, 'sub_abc', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    ['assetTag', { assetTag: 'A-۱' }, { assetTag: 'a-1' }],
+    ['manufacturer', { manufacturer: 'شرکت' }, { manufacturer: 'دیگر' }],
+    ['model', { model: 'X-ي' }, { model: 'X-ی' }],
+    ['manufactureYear', { manufactureYear: 1402 }, { manufactureYear: '1402' }],
+    ['manufacturer clear', { manufacturer: null }, { manufacturer: '' }],
+    ['model clear', { model: null }, { model: 'X' }],
+    ['manufactureYear clear', { manufactureYear: null }, { manufactureYear: 1402 }],
+  ] as const)('requires the submitted %s to match exactly', async (_field, request, reply) => {
+    const { impl } = recording(200, { ...EDITED, ...reply });
+    expect(await updateAsset(SESSION, 'AST_1', request, 4, 'sub_abc', impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
   });
 
   it('puts a 400 detail on the field, including one inside `location`', async () => {

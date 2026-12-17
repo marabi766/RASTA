@@ -4,7 +4,7 @@
 
 /**
  * `/inventory` and `/inventory/shipments/[id]` as the server components they
- * are, with the reads stubbed: which forms each page draws for which token
+ * are, stubbing reads or the gateway transport: which forms each page draws for which token
  * (a copy of the service's checks — UX only), what each form's stamp binds, and
  * which reads are asked at all. What is offered is read off the element tree
  * the page returns (`opening-only-page.spec.ts`'s technique).
@@ -18,6 +18,9 @@ Object.assign(process.env, {
   OIDC_CLIENT_ID: 'rasta-web',
   WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
   WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
+  WEB_INVENTORY_ROLES: 'ORGANIZATION_ADMIN',
+  WEB_INVENTORY_READER_ROLES: 'ORGANIZATION_ADMIN',
+  INVENTORY_CONSIGNEE_READER_ROLES: 'ORGANIZATION_ADMIN',
 });
 
 const ORG = 'ORG-DEH-0001';
@@ -61,6 +64,7 @@ const ShipmentPage = (require('./shipments/[id]/page') as { default: Page }).def
 const { InventoryScreen } = require('./InventoryScreen') as typeof import('./InventoryScreen');
 const { ShipmentScreen } =
   require('./shipments/[id]/ShipmentScreen') as typeof import('./shipments/[id]/ShipmentScreen');
+const inventoryReads = require('@/server/inventory') as typeof import('@/server/inventory');
 const { verifyInventoryStamp } =
   require('@/server/inventory-replay') as typeof import('@/server/inventory-replay');
 const { mintFlash } = require('@/server/flash') as typeof import('@/server/flash');
@@ -83,7 +87,11 @@ function signedInWith(roles: string[], organization = ORG) {
     accessToken: jwt({
       org_id: organization,
       org_ids: [organization],
-      org_roles: roles.map((role) => `${organization}:${role}`),
+      // Only a realm grant makes a platform administrator (ADR-060).
+      org_roles: roles
+        .filter((role) => role !== 'SYSTEM_ADMIN')
+        .map((role) => `${organization}:${role}`),
+      realm_access: { roles: roles.filter((role) => role === 'SYSTEM_ADMIN') },
     }),
     accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 300,
     refreshToken: 'refresh-token-value',
@@ -218,6 +226,23 @@ describe('/inventory', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
+  it('withholds the stock, ledger and selection stamps when warehouse validation fails', async () => {
+    const warehouse = { kind: 'MALFORMED', correlationId: 'c' };
+    mockAnswers.fetchWarehouse = warehouse;
+    const { screen, write } = await inventory();
+    expect(screen.selection).toEqual({ warehouse, stock: null, movements: null });
+    expect(write.selectionForms).toEqual([]);
+  });
+
+  it('does not stamp an adjustment for a rejected stock page', async () => {
+    mockAnswers.fetchStock = { kind: 'MALFORMED', correlationId: 'c' };
+    const { write } = await inventory();
+    expect(write.selectionForms.map((form) => form.command)).toEqual([
+      'RECEIVE_STOCK',
+      'CREATE_SHIPMENT',
+    ]);
+  });
+
   it('keeps the adjustment back while the warehouse holds nothing', async () => {
     mockAnswers.fetchStock = pageOf([]);
     const { write } = await inventory();
@@ -291,11 +316,122 @@ describe('/inventory', () => {
 });
 
 describe('/inventory/shipments/[id]', () => {
+  const path = `/v1/shipments/${SHIPMENT_ID}`;
+  const tracking = {
+    shipmentId: SHIPMENT_ID,
+    originWarehouseId: WAREHOUSE_ID,
+    consigneeOrganizationId: SHIPMENT.consigneeOrganizationId,
+    status: SHIPMENT.status,
+    events: [],
+  };
+
+  function useGatewayReads(): void {
+    const actual = jest.requireActual<typeof inventoryReads>('@/server/inventory');
+    jest.spyOn(inventoryReads, 'fetchShipment').mockImplementation(actual.fetchShipment);
+    jest
+      .spyOn(inventoryReads, 'fetchShipmentTracking')
+      .mockImplementation(actual.fetchShipmentTracking);
+  }
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it('sends the person to sign in when there is no session', async () => {
     mockSession.current = null;
     await expect(shipment()).rejects.toThrow(
       `NEXT_REDIRECT:/login?returnTo=${encodeURIComponent(`/inventory/shipments/${SHIPMENT_ID}`)}`,
     );
+  });
+
+  it.each([
+    { selected: ORG, role: 'ORGANIZATION_ADMIN', version: 1, expected: 'dispatch' },
+    { selected: ORG, role: 'ORGANIZATION_ADMIN', version: 0, expected: 'denied' },
+    { selected: ORG, role: 'OPERATOR', version: 1, expected: 'denied' },
+    {
+      selected: SHIPMENT.consigneeOrganizationId,
+      role: 'ORGANIZATION_ADMIN',
+      version: 1,
+      expected: 'read',
+    },
+    {
+      selected: SHIPMENT.consigneeOrganizationId,
+      role: 'OPERATOR',
+      version: 1,
+      expected: 'denied',
+    },
+  ])(
+    'uses the selected $selected grant ($role, version $version) for detail, tracking and moves',
+    async ({ selected, role, version, expected }) => {
+      useGatewayReads();
+      // Both tenants are parties. The default tenant's admin grant must never confer access.
+      const other = selected === ORG ? SHIPMENT.consigneeOrganizationId : ORG;
+      const accessToken = jwt({
+        org_id: other,
+        org_ids: [other, selected],
+        org_roles: [`${other}:ORGANIZATION_ADMIN`, `${selected}:${role}`],
+      });
+      mockSession.current = { ...signedInWith([role], selected), accessToken };
+      const requests = jest
+        .spyOn(globalThis, 'fetch')
+        .mockImplementation(async (url) =>
+          Response.json(
+            new URL(String(url)).pathname === path ? { ...SHIPMENT, version } : tracking,
+          ),
+        );
+
+      const props = await shipment();
+      const paths = requests.mock.calls.map(([url, init]) => {
+        const headers = new Headers(init?.headers);
+        expect(headers.get('x-organization-id')).toBe(selected);
+        expect(headers.get('authorization') === `Bearer ${accessToken}`).toBe(true);
+        return new URL(String(url)).pathname;
+      });
+      expect(props.offered.map((form) => form.command)).toEqual(
+        expected === 'dispatch' ? ['DISPATCH_SHIPMENT'] : [],
+      );
+      if (expected === 'denied') {
+        expect(paths).toEqual([path]);
+        expect(props.shipment).toStrictEqual({
+          kind: 'MALFORMED',
+          correlationId: expect.any(String),
+        });
+        expect(props.tracking).toStrictEqual(props.shipment);
+        return;
+      }
+      expect(paths).toEqual([path, `${path}/tracking`]);
+      expect(props.shipment).toStrictEqual(ok(SHIPMENT));
+      expect(props.tracking).toStrictEqual(
+        ok({ shipmentId: SHIPMENT_ID, status: SHIPMENT.status, events: [] }),
+      );
+      expect(props.consigneeOnly).toBe(expected === 'read');
+    },
+  );
+
+  it.each([
+    { change: {}, expected: 'OK' },
+    { change: { originWarehouseId: 'WHS_OTHER' }, expected: 'MALFORMED' },
+    { change: { consigneeOrganizationId: 'ORG_OTHER' }, expected: 'MALFORMED' },
+    { change: { organizationId: 'ORG_OTHER' }, expected: 'MALFORMED' },
+  ])('binds tracking to the single displayed detail for $change', async ({ change, expected }) => {
+    useGatewayReads();
+    const paths: string[] = [];
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const request = new URL(String(url)).pathname;
+      // A second detail lookup would corroborate a different tracking response.
+      const detail = paths.length === 0 ? SHIPMENT : { ...SHIPMENT, ...change };
+      paths.push(request);
+      return Response.json(request === path ? detail : { ...tracking, ...change });
+    });
+
+    const props = await shipment();
+    expect(props.shipment).toStrictEqual(ok(SHIPMENT));
+    expect(props.tracking).toStrictEqual(
+      expected === 'OK'
+        ? ok({ shipmentId: SHIPMENT_ID, status: SHIPMENT.status, events: [] })
+        : { kind: 'MALFORMED', correlationId: expect.any(String) },
+    );
+    expect(paths).toEqual([path, `${path}/tracking`]);
   });
 
   it('offers the dispatch of a created shipment, its stamp bound to the version the page read', async () => {
@@ -335,13 +471,17 @@ describe('/inventory/shipments/[id]', () => {
   it('draws the consignee no move, and says which side it is on', async () => {
     mockSession.current = signedInWith(['ORGANIZATION_ADMIN'], 'ORG-DEH-0002');
     const props = await shipment();
+    expect(mockFetched).toEqual(['fetchShipment', 'fetchShipmentTracking']);
+    expect(mockArgs.fetchShipmentTracking).toEqual([mockSession.current, SHIPMENT_ID, SHIPMENT]);
     expect(props.offered).toEqual([]);
     expect(props.consigneeOnly).toBe(true);
+    expect(mockArgs.fetchShipmentTracking).toEqual([mockSession.current, SHIPMENT_ID, SHIPMENT]);
     expect(props.canOperate).toBe(true);
   });
 
   it.each([
     ['the oversight role', ['ORGANIZATION_ADMIN', 'AUDITOR']],
+    ['the platform administrator', ['ORGANIZATION_ADMIN', 'SYSTEM_ADMIN']],
     ['a role outside the operator set', ['FLEET_MANAGER']],
   ])('draws %s no move and says it only reads', async (_name, roles) => {
     mockSession.current = signedInWith(roles);
@@ -349,14 +489,50 @@ describe('/inventory/shipments/[id]', () => {
     expect(props.offered).toEqual([]);
     expect(props.canOperate).toBe(false);
     expect(props.consigneeOnly).toBe(false);
+    expect(props.shipment.kind).not.toBe('OK');
+    expect(mockFetched).not.toContain('fetchShipmentTracking');
   });
 
-  it('offers nothing while the shipment is not shown (404, degraded), and still passes the tracking on', async () => {
-    mockAnswers.fetchShipment = { kind: 'NOT_FOUND' };
-    expect((await shipment()).offered).toEqual([]);
-    mockAnswers.fetchShipment = { kind: 'UNAVAILABLE', status: 503, correlationId: 'c' };
-    expect((await shipment()).offered).toEqual([]);
+  it.each([{ id: 'SHP_OTHER' }, { organizationId: 'ORG_OTHER' }, { version: 0 }])(
+    'withholds invalid detail, tracking and commands for %j',
+    async (change) => {
+      mockAnswers.fetchShipment = ok({ ...SHIPMENT, ...change });
+      const props = await shipment();
+      expect(props.shipment).toEqual({ kind: 'NOT_FOUND' });
+      expect(props.tracking).toEqual(props.shipment);
+      expect(props.offered).toEqual([]);
+      expect(mockFetched).toEqual(['fetchShipment']);
+    },
+  );
+
+  it.each([
+    { kind: 'NOT_FOUND' },
+    { kind: 'FORBIDDEN' },
+    { kind: 'UNAVAILABLE', status: 503, correlationId: 'c' },
+    { kind: 'MALFORMED', correlationId: 'c' },
+  ])('preserves $kind without requesting tracking or offering a move', async (result) => {
+    mockAnswers.fetchShipment = result;
+    const props = await shipment();
+    expect(props.shipment).toEqual(result);
+    expect(props.tracking).toEqual(result);
+    expect(props.offered).toEqual([]);
+    expect(mockFetched).toEqual(['fetchShipment']);
   });
+
+  it.each([
+    ['another id', { ...SHIPMENT, id: 'SHP_OTHER' }],
+    ['another tenant', { ...SHIPMENT, organizationId: 'ORG_OTHER' }],
+  ])(
+    'withholds detail, tracking and stamps for %s even on a successful read',
+    async (_label, row) => {
+      mockAnswers.fetchShipment = ok(row);
+      const props = await shipment();
+      expect(mockFetched).toEqual(['fetchShipment']);
+      expect(props.shipment).toEqual({ kind: 'NOT_FOUND' });
+      expect(props.tracking).toEqual({ kind: 'NOT_FOUND' });
+      expect(props.offered).toEqual([]);
+    },
+  );
 
   it('shows a confirmation only when this session earned it for this shipment', async () => {
     const session = mockSession.current as Parameters<typeof mintFlash>[0];

@@ -480,9 +480,9 @@ describe('the statement page: «حالت نمایشی» (Q-14)', () => {
 
   // An approval records the obligation; a separate settlement pays it, so it moves no money
   // and a disclosure outage must not stop it (Codex PR-361 r2, the same rule as orders).
-  it('says the provider is unknown, and still offers the approval and the rejection', async () => {
+  it('retains the approval and the rejection', async () => {
     statementPage({ kind: 'OK', data: SUBMITTED }, ['APPROVE', 'REJECT'], { demoMode: 'UNKNOWN' });
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
     expect(screen.queryByText('حالت نمایشی')).toBeNull();
     expect(screen.queryByText(/اکنون در دسترس نیست/)).toBeNull();
     expect(

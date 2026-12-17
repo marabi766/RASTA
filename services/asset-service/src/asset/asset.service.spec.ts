@@ -1,3 +1,4 @@
+import { restrictedAssetDossier } from '@rasta/config';
 import type { DocumentLookup, ResolvedDocument } from './document-lookup';
 import {
   RastaError,
@@ -163,6 +164,7 @@ function fakeDocuments(): FakeDocuments {
       id: documentId,
       organizationId,
       status: 'REGISTERED',
+      documentClass: 'OTHER',
       ownerResourceType: null,
       ownerResourceId: null,
     }),
@@ -208,6 +210,7 @@ function harness(
 
   const repository = {
     client: {
+      assetTimelineEntry: { findMany: jest.fn(async () => timeline) },
       assetDocumentRef: { findMany: jest.fn(async () => []), findFirst: jest.fn(async () => null) },
       assetLocation: { findFirst: jest.fn(async () => null) },
     },
@@ -2121,6 +2124,85 @@ describe('AssetService', () => {
         expect(h.timeline).toHaveLength(0);
       };
 
+      it.each([
+        ['OTHER', 'INSURANCE_POLICY'],
+        ['OWNERSHIP_TITLE', 'INSURANCE_POLICY'],
+        ['INSURANCE_POLICY', 'OTHER'],
+        ['TECHNICAL_INSPECTION', 'OTHER'],
+        ['PHOTO', 'UNKNOWN'],
+      ] as const)(
+        'rejects %s backed by %s before the fence or any writes',
+        async (kind, documentClass) => {
+          const h = harness();
+          const order: string[] = [];
+          const claim = fence(order);
+          h.documents.answer = async (id, organizationId) => ({
+            id,
+            organizationId,
+            status: 'REGISTERED',
+            documentClass,
+            ownerResourceType: null,
+            ownerResourceId: null,
+          });
+          await expect(
+            run(() => h.service.attachDocument(ASSET_ID, { ...ATTACH, kind }, claim)),
+          ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+          expect(order).toEqual([]);
+          nothingWritten(h);
+        },
+      );
+
+      it('binds class evidence to the exact tenant and reference across an insurance switch', async () => {
+        const h = harness();
+        h.tx.assetDocumentRef.create.mockImplementation(async ({ data }: { data: object }) => data);
+        const verified = await run(() =>
+          h.service.attachDocument(ASSET_ID, { ...ATTACH, kind: 'OTHER' }),
+        );
+        h.documents.answer = async (id, organizationId) => ({
+          id,
+          organizationId,
+          status: 'REGISTERED',
+          documentClass: 'INSURANCE_POLICY',
+          ownerResourceType: null,
+          ownerResourceId: null,
+        });
+        const policy = await run(() =>
+          h.service.attachDocument(ASSET_ID, {
+            ...ATTACH,
+            documentId: 'DOC_private',
+            title: 'private-title',
+            kind: 'INSURANCE_POLICY',
+          }),
+        );
+        const legacy = { ...policy, id: 'ADR_private', kind: 'OTHER' };
+        h.timeline.push({ ...h.timeline[1], sourceEventId: legacy.id, detail: { kind: 'OTHER' } });
+        (h.repository.client.assetDocumentRef.findMany as jest.Mock).mockResolvedValue(
+          [verified, policy, legacy].map(({ id, documentId, kind, title }) => ({
+            id,
+            documentId,
+            kind,
+            title,
+          })),
+        );
+        (h.repository.listTimeline as jest.Mock).mockResolvedValue({ items: h.timeline });
+        const enabled = await run(() => h.service.dossier(ASSET_ID));
+        expect(h.repository.client.assetTimelineEntry.findMany).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: expect.objectContaining({
+              organizationId: DEH1,
+              assetId: ASSET_ID,
+              sourceEventId: { in: [verified.id, policy.id, legacy.id] },
+            }),
+          }),
+        );
+        expect(enabled.documents).toHaveLength(3);
+        expect(enabled.recentActivity).toHaveLength(3);
+        const restricted = restrictedAssetDossier(enabled);
+        expect(restricted?.documents).toEqual([verified]);
+        expect(restricted?.recentActivity).toEqual([enabled.recentActivity[0]]);
+        expect(JSON.stringify(restricted)).not.toContain('private');
+      });
+
       it('asks document-service as the machine’s organization, and not inside the transaction', async () => {
         const h = harness();
         h.tx.assetDocumentRef.create.mockImplementation(async (args: { data: object }) => ({
@@ -2135,6 +2217,7 @@ describe('AssetService', () => {
             id: documentId,
             organizationId,
             status: 'REGISTERED',
+            documentClass: 'OTHER',
             ownerResourceType: null,
             ownerResourceId: null,
           };
@@ -2160,6 +2243,7 @@ describe('AssetService', () => {
             id,
             organizationId: org,
             status: 'DELETED',
+            documentClass: 'OTHER',
             ownerResourceType: null,
             ownerResourceId: null,
           }),
@@ -2170,6 +2254,7 @@ describe('AssetService', () => {
             id,
             organizationId: 'ORG-OTHER',
             status: 'REGISTERED',
+            documentClass: 'OTHER',
             ownerResourceType: null,
             ownerResourceId: null,
           }),
@@ -2180,6 +2265,7 @@ describe('AssetService', () => {
             id,
             organizationId: org,
             status: 'REGISTERED',
+            documentClass: 'OTHER',
             ownerResourceType: 'Asset',
             ownerResourceId: 'AST_SOMEONE_ELSES',
           }),
@@ -2190,6 +2276,7 @@ describe('AssetService', () => {
             id: 'DOC_OTHER',
             organizationId: org,
             status: 'REGISTERED',
+            documentClass: 'OTHER',
             ownerResourceType: null,
             ownerResourceId: null,
           }),
@@ -2217,6 +2304,7 @@ describe('AssetService', () => {
             id,
             organizationId: org,
             status: 'DELETED',
+            documentClass: 'OTHER',
             ownerResourceType: null,
             ownerResourceId: null,
           }),
@@ -2224,6 +2312,7 @@ describe('AssetService', () => {
             id,
             organizationId: org,
             status: 'REGISTERED',
+            documentClass: 'OTHER',
             ownerResourceType: 'Asset',
             ownerResourceId: 'AST_OTHER',
           }),
@@ -2301,6 +2390,7 @@ describe('AssetService', () => {
           id,
           organizationId: org,
           status: 'REGISTERED',
+          documentClass: 'OTHER',
           ownerResourceType: 'Asset',
           ownerResourceId: ASSET_ID,
         });

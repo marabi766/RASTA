@@ -28,6 +28,16 @@ export interface QuietWindow {
 }
 
 export const MINUTES_PER_DAY = 1440;
+const MS_PER_MINUTE = 60_000;
+
+function localClock(timezone: string): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: timezone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
 
 /**
  * What time it is, in minutes from midnight, where the recipient is.
@@ -37,13 +47,11 @@ export const MINUTES_PER_DAY = 1440;
  * into a silently wrong answer.
  */
 export function localMinuteOfDay(instant: Date, timezone: string): number {
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: timezone,
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).formatToParts(instant);
+  return readMinute(instant, localClock(timezone));
+}
 
+function readMinute(instant: Date, clock: Intl.DateTimeFormat): number {
+  const parts = clock.formatToParts(instant);
   const value = (type: Intl.DateTimeFormatPartTypes): number =>
     Number(parts.find((part) => part.type === type)?.value ?? '0');
 
@@ -63,29 +71,36 @@ export function isQuietAt(instant: Date, window: QuietWindow): boolean {
   return isInsideWindow(localMinuteOfDay(instant, window.timezone), window);
 }
 
-/**
- * The next instant at which the window ends.
- *
- * Minute arithmetic on the local wall clock: how many minutes from now until
- * the clock reads `endMinute`, then that many minutes from now. A zone that
- * shifts its clock between now and then makes the answer off by the shift —
- * which is why **this is an optimisation and not the guarantee**. The worker
- * re-evaluates the window immediately before it sends, so a delivery that
- * comes due an hour early because Europe moved its clocks is deferred again
- * rather than delivered into somebody's night.
- *
- * Seconds are dropped so a deferral lands on a whole minute; a delivery that
- * woke 40 seconds early would otherwise be re-deferred a full day by the
- * check above.
- */
-export function nextWindowEnd(now: Date, window: QuietWindow): Date {
-  const current = localMinuteOfDay(now, window.timezone);
-  const delta = (window.endMinute - current + MINUTES_PER_DAY) % MINUTES_PER_DAY;
-  const minutes = delta === 0 ? MINUTES_PER_DAY : delta;
+function minutesUntil(current: number, end: number): number {
+  return end > current ? end - current : MINUTES_PER_DAY - current + end;
+}
 
-  const at = new Date(now.getTime() + minutes * 60_000);
-  at.setUTCSeconds(0, 0);
-  return at;
+/** First whole minute out of quiet hours. The worker still rechecks before sending. */
+export function nextWindowEnd(now: Date, window: QuietWindow): Date {
+  const clock = localClock(window.timezone);
+  const current = readMinute(now, clock);
+  const base = Math.floor(now.getTime() / MS_PER_MINUTE) * MS_PER_MINUTE;
+  const at = (elapsed: number): Date => new Date(base + elapsed * MS_PER_MINUTE);
+  const wait = minutesUntil(current, window.endMinute);
+  const candidate = at(wait);
+  if (readMinute(candidate, clock) === window.endMinute) return candidate;
+
+  // An offset change intervened. Find the first minute that diverges from
+  // the old clock. Quiet membership itself can flip twice in a repeated hour.
+  let before = 0;
+  let changed = wait;
+  while (changed - before > 1) {
+    const mid = Math.floor((before + changed) / 2);
+    if (readMinute(at(mid), clock) === (current + mid) % MINUTES_PER_DAY) before = mid;
+    else changed = mid;
+  }
+
+  // A gap can skip the end entirely. If we're still quiet, count the
+  // remaining wall minutes from the new clock, including any repeated hour.
+  const transition = at(changed);
+  const local = readMinute(transition, clock);
+  if (!isInsideWindow(local, window)) return transition;
+  return at(changed + minutesUntil(local, window.endMinute));
 }
 
 export interface QuietDecision {

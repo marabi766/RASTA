@@ -1,0 +1,794 @@
+import { createSystemContext, getContext, runWithContext } from '@rasta/nest-common';
+import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { decidePurchasePoints, type PurchasePointsReader } from './purchase-points';
+import { reservePurchasePoints } from './purchase-reservation';
+import { PurchaseReservationRepository } from './purchase-reservation.repository';
+import { previewPurchasePoints, previewPurchasePointsBreakdown } from './purchase-preview';
+import { purchaseSettlementReader } from './purchase-settlement';
+import type { RewardRuleView } from './rule-engine';
+
+const profile = { provinceId: 'test', modules: ['parts', 'rewards'] };
+const buyer = 'ORG-TEST-BUYER';
+const supplier = 'ORG-TEST-SUPPLIER';
+const placedBy = 'USR-TEST-BUYER';
+const orderId = 'ORD_00000000000000000000000001';
+const settlementId = 'STL_00000000000000000000000002';
+const transactionId = 'TXN_00000000000000000000000003';
+const completedAt = '2026-03-01T00:00:00.000Z';
+const at = new Date(completedAt);
+const before = new Date(at.getTime() - 1);
+const after = new Date(at.getTime() + 1);
+const payload = {
+  orderId,
+  settlementId,
+  buyerOrganizationId: buyer,
+  supplierOrganizationId: supplier,
+  totalAmountMinor: '9007199254740993',
+  commissionAmountMinor: '1',
+  netAmountMinor: '9007199254740992',
+  currency: 'IRR',
+  completedAt,
+};
+const event = {
+  eventId: 'test-event',
+  eventName: 'ORDER_COMPLETED',
+  eventVersion: 1,
+  producer: 'marketplace-service',
+  aggregateType: 'Order',
+  aggregateId: orderId,
+  tenantId: buyer,
+  correlationId: 'test-correlation',
+  occurredAt: after.toISOString(),
+  actor: { type: 'USER', id: 'USR-TEST-OTHER' },
+  payload,
+};
+const order = {
+  id: orderId,
+  buyerOrganizationId: buyer,
+  supplierOrganizationId: supplier,
+  placedBy,
+  economicSettlementId: settlementId,
+  economicTransactionId: transactionId,
+  totalAmountMinor: payload.totalAmountMinor,
+  currency: 'IRR',
+  status: 'COMPLETED',
+  confirmedAt: before.toISOString(),
+  receiptConfirmedAt: before.toISOString(),
+  completedAt,
+  cancelledAt: null,
+  openDisputeId: null,
+  returnClear: true,
+};
+const amounts = {
+  organizationId: buyer,
+  currency: 'IRR',
+  grossAmountMinor: 9007199254740993n,
+  commissionAmountMinor: 1n,
+  netAmountMinor: 9007199254740992n,
+};
+const transaction = {
+  ...amounts,
+  id: transactionId,
+  counterpartyOrganizationId: supplier,
+  sourceType: 'ORDER',
+  sourceReference: orderId,
+  transactionType: 'MARKETPLACE_ORDER',
+  businessLine: 'PARTS',
+  status: 'SETTLED',
+};
+const settlement = {
+  ...amounts,
+  id: settlementId,
+  transactionId,
+  payerOrganizationId: buyer,
+  payeeOrganizationId: supplier,
+  transaction,
+  reversalClear: true,
+};
+const rule: RewardRuleView = {
+  id: 'test-rule',
+  organizationId: buyer,
+  triggerEvent: 'ORDER_COMPLETED',
+  rewardType: 'POINTS',
+  points: 15,
+  creditPerPointMinor: null,
+  periodType: 'MONTH',
+  periodCap: 20,
+  condition: { field: 'totalCostMinor', op: 'gt', value: '9007199254740992' },
+  validFrom: at,
+  validTo: after,
+  status: 'INACTIVE',
+  statusHistory: [
+    { id: 2n, effectiveAt: after, status: 'INACTIVE' },
+    { id: 1n, effectiveAt: at, status: 'ACTIVE' },
+  ],
+};
+function fixture() {
+  const state = {
+    cutoverAt: at,
+    evaluated: false,
+    rules: [rule],
+    pointsInPeriod: jest.fn().mockReturnValue(13),
+  };
+  const reader: jest.Mocked<PurchasePointsReader> = {
+    order: jest.fn().mockResolvedValue(order),
+    settlement: jest.fn().mockResolvedValue(settlement),
+    snapshot: jest.fn().mockResolvedValue(state),
+  };
+  return { reader, state };
+}
+
+const unconfirmed = { eligible: false, reason: 'SOURCE_UNCONFIRMED' };
+const unavailable = { eligible: false, reason: 'UPSTREAM_UNAVAILABLE' };
+const noRule = { eligible: false, reason: 'NO_ELIGIBLE_RULE' };
+
+describe('purchase settlement reader and composed preview', () => {
+  const context = {
+    organizationId: buyer,
+    organizationIds: [buyer],
+    userId: placedBy,
+    roles: [],
+    authType: 'USER' as const,
+    correlationId: event.correlationId,
+    requestId: 'test-request',
+    startedAt: at.getTime(),
+  };
+  const row = {
+    ...amounts,
+    id: settlementId,
+    transactionId,
+    payerOrganizationId: buyer,
+    payeeOrganizationId: supplier,
+    sourceType: transaction.sourceType,
+    sourceReference: orderId,
+    transactionType: transaction.transactionType,
+    businessLine: transaction.businessLine,
+    status: transaction.status,
+  };
+
+  const principal = createSystemContext({
+    organizationId: buyer,
+    callerService: 'economic-service',
+    correlationId: event.correlationId,
+  });
+
+  describe('internal purchase reservation', () => {
+    it.each([
+      undefined,
+      context,
+      { ...principal, organizationId: supplier },
+      { ...principal, callerService: 'marketplace-service' },
+      { ...principal, roles: [] },
+    ])(
+      'denies an unauthorized caller before owner or database access (case %#)',
+      async (caller) => {
+        const marketplace = { order: jest.fn() };
+        const db = { transaction: jest.fn() };
+        const run = (): ReturnType<typeof reservePurchasePoints> =>
+          reservePurchasePoints(event, { marketplace, db, profile }, after);
+        await expect(caller ? runWithContext(caller, run) : run()).resolves.toStrictEqual(
+          unconfirmed,
+        );
+        expect(db.transaction).not.toHaveBeenCalled();
+        expect(marketplace.order).not.toHaveBeenCalled();
+      },
+    );
+
+    // Exercise decisions and failure handling only. Lock contention requires PostgreSQL.
+    function reservationFixture(reservations = 0n, used = 0n, inserted = 1) {
+      const marketplace = { order: jest.fn().mockResolvedValue(order) };
+      const tx = {
+        $queryRaw: jest
+          .fn()
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([{ id: transactionId }])
+          .mockResolvedValueOnce([row])
+          .mockResolvedValueOnce([{ user_id: placedBy }])
+          .mockResolvedValueOnce([
+            {
+              ...rule,
+              historyId: 1n,
+              effectiveAt: at,
+              cutoverAt: at,
+              evaluated: false,
+              used,
+              reservations,
+            },
+          ]),
+        $executeRaw: jest
+          .fn()
+          .mockResolvedValueOnce(1)
+          .mockResolvedValueOnce(inserted)
+          .mockResolvedValue(1),
+      };
+      const db = {
+        transaction<T>(work: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
+          return work(tx as unknown as ExtendedPrismaClient);
+        },
+      };
+      return {
+        marketplace,
+        tx,
+        reserve: () =>
+          runWithContext(principal, () =>
+            reservePurchasePoints(event, { marketplace, db, profile }, after),
+          ),
+      };
+    }
+
+    it.each([
+      [0n, 0n, 15],
+      [1n, 0n, 5],
+      [1n, 4n, 1],
+      [1n, 5n, 0],
+      [2n, 0n, 0],
+      [2n ** 60n, 0n, 0],
+    ] as const)(
+      'counts %s prior reservations plus %s points on fixed rules',
+      async (count, used, points) => {
+        const { reserve, tx } = reservationFixture(count, used);
+        await expect(reserve()).resolves.toMatchObject(
+          points
+            ? {
+                eligible: true,
+                userId: placedBy,
+                candidates: [{ ruleId: rule.id, points }],
+              }
+            : noRule,
+        );
+        expect(tx.$executeRaw).toHaveBeenCalledTimes(points ? 3 : 2);
+        if (points) {
+          expect(tx.$executeRaw.mock.calls[2].slice(1)).toEqual([
+            buyer,
+            event.eventName,
+            orderId,
+            [rule.id],
+            [points],
+            ['2026-03'],
+          ]);
+        }
+        expect(tx.$executeRaw.mock.calls[1].slice(1)).toEqual([
+          buyer,
+          event.eventName,
+          orderId,
+          event.eventId,
+          points ? 'EVALUATED' : 'NO_RULE',
+          points ? [rule.id] : [],
+          placedBy,
+          at,
+        ]);
+      },
+    );
+
+    it('never reports a lost source insert as reserved', async () => {
+      const { reserve, tx } = reservationFixture(0n, 0n, 0);
+      await expect(reserve()).resolves.toEqual({ eligible: false, reason: 'ALREADY_EVALUATED' });
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+    });
+
+    it('fails closed on a short detail write or a private database error', async () => {
+      const short = reservationFixture();
+      short.tx.$executeRaw.mockResolvedValueOnce(0);
+      await expect(short.reserve()).resolves.toEqual(unavailable);
+      const failed = reservationFixture();
+      failed.tx.$executeRaw.mockRejectedValueOnce(new Error(payload.totalAmountMinor));
+      await expect(failed.reserve()).resolves.toEqual(unavailable);
+    });
+
+    it('refuses a root client that could commit the evaluation alone', () => {
+      const root = { $transaction: jest.fn() } as unknown as ExtendedPrismaClient;
+      expect(() => new PurchaseReservationRepository(root)).toThrow('TRANSACTION_REQUIRED');
+    });
+
+    it('keeps each rule paired with its points and period while the evaluation insert waits', async () => {
+      const tx = { $executeRaw: jest.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(2) };
+      const repo = new PurchaseReservationRepository(tx as unknown as ExtendedPrismaClient);
+      const details = [
+        { ruleId: 'monthly', points: 5, periodKey: '2026-03' },
+        { ruleId: 'daily', points: 2, periodKey: '2026-03-01' },
+      ];
+      const pending = runWithContext(principal, () =>
+        repo.insert(
+          [
+            { organizationId: buyer, triggerEvent: 'ORDER_COMPLETED', sourceReference: orderId },
+            placedBy,
+            at,
+          ],
+          event.eventId,
+          details,
+        ),
+      );
+      details.reverse();
+      await expect(pending).resolves.toBe(true);
+      expect(tx.$executeRaw.mock.calls[1].slice(1)).toEqual([
+        buyer,
+        event.eventName,
+        orderId,
+        ['monthly', 'daily'],
+        [5, 2],
+        ['2026-03', '2026-03-01'],
+      ]);
+    });
+
+    it('binds reads and writes to the internal caller tenant before SQL', async () => {
+      const tx = { $queryRaw: jest.fn(), $executeRaw: jest.fn() };
+      const repo = new PurchaseReservationRepository(tx as unknown as ExtendedPrismaClient);
+      const source = {
+        organizationId: buyer,
+        triggerEvent: 'ORDER_COMPLETED',
+        sourceReference: orderId,
+      } as const;
+      for (const caller of [
+        context,
+        { ...principal, organizationId: supplier },
+        { ...principal, roles: [] },
+      ]) {
+        await expect(runWithContext(caller, () => repo.read(source))).rejects.toThrow(
+          'SOURCE_UNCONFIRMED',
+        );
+        await expect(
+          runWithContext(caller, () => repo.insert([source, placedBy, at], event.eventId, [])),
+        ).rejects.toThrow('SOURCE_UNCONFIRMED');
+      }
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+      const details = [{ ruleId: rule.id, points: 5, periodKey: '2026-03' }];
+      tx.$queryRaw.mockResolvedValue(details);
+      await expect(runWithContext(principal, () => repo.read(source))).resolves.toEqual(details);
+      expect(tx.$queryRaw.mock.calls[0].slice(1)).toEqual([buyer, event.eventName, orderId]);
+    });
+
+    it('rejects a return or owner failure before any SQL and redacts errors', async () => {
+      const { reserve, marketplace, tx } = reservationFixture();
+      marketplace.order
+        .mockResolvedValueOnce({ ...order, returnClear: false })
+        .mockRejectedValueOnce(new Error(payload.totalAmountMinor));
+      await expect(reserve()).resolves.toEqual(unconfirmed);
+      await expect(reserve()).resolves.toEqual(unavailable);
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+    });
+  });
+
+  function previewFixture(callerService = 'economic-service') {
+    const marketplace = {
+      order: jest.fn(async (tenant: string, id: string) => {
+        const caller = getContext();
+        return caller.authType === 'SERVICE' &&
+          caller.callerService === 'economic-service' &&
+          caller.organizationId === tenant &&
+          tenant === buyer &&
+          id === orderId
+          ? order
+          : null;
+      }),
+    };
+    const db = {
+      $queryRaw: jest.fn(),
+      $executeRaw: jest.fn(),
+      reward: { create: jest.fn() },
+      rewardSourceEvaluation: { create: jest.fn() },
+    };
+    const snapshot = {
+      ...rule,
+      historyId: 1n,
+      effectiveAt: at,
+      cutoverAt: at,
+      evaluated: false,
+      used: 0n,
+      reservations: 0n,
+    };
+    function expectReadsOnly(count: number): void {
+      expect(db.$queryRaw).toHaveBeenCalledTimes(count);
+      for (const [parts] of db.$queryRaw.mock.calls) {
+        expect(parts.join(' ')).not.toMatch(/\b(INSERT|UPDATE|DELETE|MERGE|CALL|TRUNCATE)\b/i);
+      }
+      expect(db.$executeRaw).not.toHaveBeenCalled();
+      expect(db.reward.create).not.toHaveBeenCalled();
+      expect(db.rewardSourceEvaluation.create).not.toHaveBeenCalled();
+    }
+    return {
+      marketplace,
+      query: db.$queryRaw,
+      snapshot,
+      expectReadsOnly,
+      breakdown: () => previewPurchasePointsBreakdown(event, { db, marketplace, profile }, after),
+      preview: (organizationId = buyer, claim = event) =>
+        runWithContext(
+          createSystemContext({
+            organizationId,
+            callerService,
+            correlationId: event.correlationId,
+          }),
+          () => previewPurchasePoints(claim, { db, marketplace, profile }, after),
+        ),
+    };
+  }
+
+  describe('internal purchase points breakdown', () => {
+    const unmet = { field: 'totalCostMinor', op: 'lte', value: payload.netAmountMinor };
+
+    it('sums only eligible points and explains a mixed snapshot without disclosing money', async () => {
+      const { breakdown, marketplace, query, snapshot, expectReadsOnly } = previewFixture();
+      query.mockResolvedValueOnce([row]).mockResolvedValueOnce([
+        { ...snapshot, id: 'full', organizationId: null },
+        { ...snapshot, id: 'partial', reservations: 1n, used: 2n },
+        { ...snapshot, id: 'exhausted', used: 20n },
+        { ...snapshot, id: 'unmet', condition: unmet, used: 20n },
+        { ...snapshot, id: 'foreign', organizationId: supplier },
+        { ...snapshot, id: 'monetised', creditPerPointMinor: 1n },
+        { ...snapshot, id: 'invalid', condition: { field: 'unknown', op: 'absent' } },
+      ]);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual({
+        eligible: true,
+        eligiblePoints: 18,
+        awards: [
+          { ruleId: 'full', points: 15, partial: false },
+          { ruleId: 'partial', points: 3, partial: true },
+        ],
+        exclusions: [
+          { ruleId: 'exhausted', reason: 'cap_reached' },
+          { ruleId: 'unmet', reason: 'condition_unmet' },
+        ],
+      });
+      expect(marketplace.order).toHaveBeenCalledTimes(1);
+      expectReadsOnly(2);
+    });
+
+    it.each([
+      [{ used: 20n }, 'cap_reached'],
+      [{ condition: unmet }, 'condition_unmet'],
+    ] as const)('explains a verified zero-point result (case %#)', async (patch, reason) => {
+      const { breakdown, query, snapshot, expectReadsOnly } = previewFixture();
+      query.mockResolvedValueOnce([row]).mockResolvedValueOnce([{ ...snapshot, ...patch }]);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual({
+        ...noRule,
+        eligiblePoints: 0,
+        awards: [],
+        exclusions: [{ ruleId: rule.id, reason }],
+      });
+      expectReadsOnly(2);
+    });
+
+    it.each([
+      undefined,
+      context,
+      { ...principal, organizationId: supplier },
+      { ...principal, callerService: 'marketplace-service' },
+      { ...principal, roles: [] },
+    ])('denies access before any reads (case %#)', async (caller) => {
+      const { breakdown, marketplace, expectReadsOnly } = previewFixture();
+      await expect(caller ? runWithContext(caller, breakdown) : breakdown()).resolves.toStrictEqual(
+        unconfirmed,
+      );
+      expect(marketplace.order).not.toHaveBeenCalled();
+      expectReadsOnly(0);
+    });
+
+    it('withholds rule details on owner denial, outage and settlement mismatch', async () => {
+      const { breakdown, marketplace, query, expectReadsOnly } = previewFixture();
+      marketplace.order
+        .mockResolvedValueOnce({ ...order, returnClear: false })
+        .mockRejectedValueOnce(new Error('private owner response'));
+      query.mockResolvedValueOnce([{ ...row, grossAmountMinor: amounts.grossAmountMinor - 1n }]);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual(unconfirmed);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual(unavailable);
+      expectReadsOnly(0);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual(unconfirmed);
+      expectReadsOnly(1);
+    });
+
+    it('never returns partial evidence from an inconsistent snapshot or a replay', async () => {
+      const { breakdown, query, snapshot, expectReadsOnly } = previewFixture();
+      query
+        .mockResolvedValueOnce([row])
+        .mockResolvedValueOnce([snapshot, { ...snapshot, condition: unmet }])
+        .mockResolvedValueOnce([row])
+        .mockResolvedValueOnce([{ ...snapshot, evaluated: true }]);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual(unavailable);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual({
+        eligible: false,
+        reason: 'ALREADY_EVALUATED',
+      });
+      expectReadsOnly(4);
+    });
+  });
+
+  it.each([
+    [0n, 15],
+    [13n, 7],
+    [20n, 0],
+  ] as const)('previews with %s points already used and no writes', async (used, points) => {
+    const { preview, marketplace, query, snapshot, expectReadsOnly } = previewFixture();
+    query.mockResolvedValueOnce([row]).mockResolvedValueOnce([{ ...snapshot, used }]);
+    await expect(preview()).resolves.toStrictEqual(
+      points
+        ? {
+            eligible: true,
+            source: {
+              organizationId: buyer,
+              triggerEvent: event.eventName,
+              sourceReference: orderId,
+            },
+            userId: placedBy,
+            candidates: [{ ruleId: rule.id, points, periodKey: '2026-03' }],
+          }
+        : noRule,
+    );
+    expect(marketplace.order).toHaveBeenCalledWith(buyer, orderId);
+    expect(query.mock.calls[0]).toEqual(expect.arrayContaining([buyer, orderId]));
+    expect(query.mock.calls[1]).toEqual(expect.arrayContaining([buyer, orderId, placedBy, at]));
+    expectReadsOnly(2);
+  });
+
+  it.each([
+    [1n, 0n, 3],
+    [0n, 7n, 3],
+    [1n, 2n, 1],
+    [1n, 3n, 0],
+    [2n ** 60n, 0n, 0],
+  ] as const)(
+    'previews a cap of 10 with %s reservations and %s granted',
+    async (reservations, used, points) => {
+      const { preview, query, snapshot, expectReadsOnly } = previewFixture();
+      query
+        .mockResolvedValueOnce([row])
+        .mockResolvedValueOnce([{ ...snapshot, points: 7, periodCap: 10, reservations, used }]);
+      await expect(preview()).resolves.toMatchObject(
+        points
+          ? { eligible: true, candidates: [{ ruleId: rule.id, points, periodKey: '2026-03' }] }
+          : noRule,
+      );
+      expectReadsOnly(2);
+    },
+  );
+
+  it('refuses another tenant before contacting either owner', async () => {
+    const { preview, marketplace, expectReadsOnly } = previewFixture();
+    await expect(preview(supplier)).resolves.toStrictEqual(unconfirmed);
+    expect(marketplace.order).not.toHaveBeenCalled();
+    expectReadsOnly(0);
+  });
+
+  it('stops when the owner denies a different service in the same tenant', async () => {
+    const { preview, marketplace, expectReadsOnly } = previewFixture('other-service');
+    await expect(preview()).resolves.toStrictEqual(unconfirmed);
+    expect(marketplace.order).toHaveBeenCalledWith(buyer, orderId);
+    expectReadsOnly(0);
+  });
+
+  it('stops at the owner on a return or an unavailable response', async () => {
+    const { preview, marketplace, expectReadsOnly } = previewFixture();
+    marketplace.order
+      .mockResolvedValueOnce({ ...order, returnClear: false })
+      .mockRejectedValueOnce(new Error('private owner response'));
+    await expect(preview()).resolves.toStrictEqual(unconfirmed);
+    await expect(preview()).resolves.toStrictEqual(unavailable);
+    expectReadsOnly(0);
+  });
+
+  it('requests quarantine exclusion and stops before caps on a filtered settlement', async () => {
+    const { preview, query, expectReadsOnly } = previewFixture();
+    query.mockResolvedValueOnce([]);
+    await expect(preview()).resolves.toStrictEqual(unconfirmed);
+    expect(query.mock.calls[0]?.[0].join(' ')).toMatch(
+      /NOT EXISTS\s*\(\s*SELECT 1 FROM settlement_creation_quarantine q\s+WHERE q.transaction_id = t.id\s*\)/i,
+    );
+    expectReadsOnly(1);
+  });
+
+  it('checks the order again under a new event ID and refuses a prior evaluation', async () => {
+    const { preview, query, snapshot, marketplace, expectReadsOnly } = previewFixture();
+    query.mockResolvedValueOnce([row]).mockResolvedValueOnce([snapshot]);
+    await expect(preview()).resolves.toMatchObject({ eligible: true });
+    query
+      .mockResolvedValueOnce([row])
+      .mockResolvedValueOnce([{ cutoverAt: at, evaluated: true, id: null }]);
+    await expect(preview(buyer, { ...event, eventId: 'redelivery' })).resolves.toStrictEqual({
+      eligible: false,
+      reason: 'ALREADY_EVALUATED',
+    });
+    expect(marketplace.order).toHaveBeenCalledTimes(2);
+    expectReadsOnly(4);
+  });
+
+  it('refuses another buyer before querying', async () => {
+    const $queryRaw = jest.fn();
+    const read = purchaseSettlementReader({ $queryRaw });
+    await expect(runWithContext(context, () => read(supplier, orderId))).resolves.toBeNull();
+    expect($queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('requires a single matching row and preserves both exact money views', async () => {
+    const $queryRaw = jest
+      .fn()
+      .mockResolvedValueOnce([row])
+      .mockResolvedValueOnce([row, row])
+      .mockResolvedValueOnce([]);
+    const read = purchaseSettlementReader({ $queryRaw });
+    await runWithContext(context, async () => {
+      await expect(read(buyer, orderId)).resolves.toStrictEqual(settlement);
+      await expect(read(buyer, orderId)).resolves.toBeNull();
+      await expect(read(buyer, orderId)).resolves.toBeNull();
+    });
+  });
+
+  it('keeps database errors retryable without exposing them or reading caps', async () => {
+    const { reader } = fixture();
+    const settlement = purchaseSettlementReader({
+      $queryRaw: jest.fn().mockRejectedValue(new Error('private')),
+    });
+    await expect(
+      runWithContext(context, () =>
+        decidePurchasePoints(event, profile, { ...reader, settlement }, after),
+      ),
+    ).resolves.toStrictEqual(unavailable);
+    expect(reader.snapshot).not.toHaveBeenCalled();
+  });
+});
+
+describe('purchase points preview', () => {
+  it('uses the owner subject, historical rules and exact capped points without disclosing money', async () => {
+    const { reader, state } = fixture();
+    const source = {
+      organizationId: buyer,
+      triggerEvent: 'ORDER_COMPLETED',
+      sourceReference: orderId,
+    };
+    state.rules.push({
+      ...rule,
+      id: 'global',
+      organizationId: null,
+      periodType: null,
+      periodCap: null,
+    });
+    await expect(decidePurchasePoints(event, profile, reader, after)).resolves.toStrictEqual({
+      eligible: true,
+      source,
+      userId: placedBy,
+      candidates: [
+        { ruleId: rule.id, points: 7, periodKey: '2026-03' },
+        { ruleId: 'global', points: 15, periodKey: 'ALL' },
+      ],
+    });
+    expect(reader.order).toHaveBeenCalledWith(buyer, orderId);
+    expect(reader.settlement).toHaveBeenCalledWith(buyer, orderId);
+    expect(reader.snapshot).toHaveBeenCalledWith(source, placedBy, at);
+    expect(state.pointsInPeriod).toHaveBeenCalledWith(rule.id, '2026-03');
+  });
+
+  it.each(['parts', 'rewards'])('requires both modules with %s alone', async (module) => {
+    const { reader } = fixture();
+    await expect(
+      decidePurchasePoints(event, { ...profile, modules: [module] }, reader, at),
+    ).resolves.toEqual({ eligible: false, reason: 'DISABLED' });
+    expect(reader.order).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { eventName: 'ORDER_CONFIRMED' },
+    { producer: 'other-service' },
+    { eventVersion: 2 },
+    { aggregateId: 'other' },
+    { tenantId: supplier },
+    { payload: { ...payload, userId: placedBy } },
+    { payload: { ...payload, commissionAmountMinor: '01' } },
+    { payload: { ...payload, netAmountMinor: '9007199254740993' } },
+  ])('ignores malformed or unrelated claims %# before owner reads', async (patch) => {
+    const { reader } = fixture();
+    await expect(
+      decidePurchasePoints({ ...event, ...patch }, profile, reader, at),
+    ).resolves.toEqual(unconfirmed);
+    expect(reader.order).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { id: 'another' },
+    { buyerOrganizationId: supplier },
+    { supplierOrganizationId: buyer },
+    { status: 'CANCELLED' },
+    { cancelledAt: completedAt },
+    { openDisputeId: 'disputed' },
+    { returnClear: false },
+    { returnClear: undefined },
+    { placedBy: null },
+    { confirmedAt: null },
+    { receiptConfirmedAt: after.toISOString() },
+    { completedAt: before.toISOString() },
+    { totalAmountMinor: '9007199254740992' },
+    { economicSettlementId: 'another' },
+  ])('refuses inconsistent or superseded owner facts %#', async (patch) => {
+    const { reader } = fixture();
+    reader.order.mockResolvedValue({ ...order, ...patch });
+    await expect(decidePurchasePoints(event, profile, reader, at)).resolves.toEqual(unconfirmed);
+    expect(reader.settlement).not.toHaveBeenCalled();
+    expect(reader.snapshot).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { organizationId: supplier },
+    { payerOrganizationId: supplier },
+    { payeeOrganizationId: buyer },
+    { transactionId: 'other' },
+    { grossAmountMinor: 9007199254740992n },
+    { reversalClear: false },
+    { reversalClear: undefined },
+    { transaction: { ...transaction, sourceReference: 'other' } },
+    { transaction: { ...transaction, transactionType: 'PROCUREMENT_ORDER' } },
+    { transaction: { ...transaction, businessLine: null } },
+    { transaction: { ...transaction, organizationId: supplier } },
+    ...['REFUNDED', 'REVERSED', 'PARTIALLY_REVERSED', 'DISPUTED', 'CANCELLED'].map((status) => ({
+      transaction: { ...transaction, status },
+    })),
+  ])('requires the matching settled parts obligation and reversal clearance %#', async (patch) => {
+    const { reader } = fixture();
+    reader.settlement.mockResolvedValue({ ...settlement, ...patch });
+    await expect(decidePurchasePoints(event, profile, reader, at)).resolves.toEqual(unconfirmed);
+    expect(reader.snapshot).not.toHaveBeenCalled();
+  });
+
+  it.each(['order', 'settlement', 'snapshot'] as const)(
+    'fails closed on absent or unavailable %s',
+    async (key) => {
+      const { reader } = fixture();
+      reader[key]
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce(new Error('private upstream details'));
+      await expect(decidePurchasePoints(event, profile, reader, at)).resolves.toEqual(
+        key === 'snapshot' ? unavailable : unconfirmed,
+      );
+      await expect(decidePurchasePoints(event, profile, reader, at)).resolves.toEqual(unavailable);
+    },
+  );
+
+  it.each([
+    { organizationId: supplier },
+    { triggerEvent: 'USAGE_RECORDED' },
+    { statusHistory: [] },
+    { validFrom: after },
+    { validTo: at },
+    { rewardType: 'CASHBACK' },
+    { creditPerPointMinor: 1n },
+    { condition: { all: [] } },
+    { condition: { field: 'constructor', op: 'present' } },
+    { condition: { any: [{ field: 'returnStatus', op: 'absent' }] } },
+    { condition: { field: 'totalCostMinor', op: 'lte', value: '9007199254740992' } },
+    { periodCap: 13 },
+    { periodType: null },
+    { points: -1 },
+  ])('excludes inapplicable or unsafe rules %#', async (patch) => {
+    const { reader, state } = fixture();
+    state.rules = [{ ...rule, ...patch }];
+    await expect(decidePurchasePoints(event, profile, reader, at)).resolves.toEqual(noRule);
+  });
+
+  it('cannot move the purchase across cutover or into the future via envelope time', async () => {
+    const { reader, state } = fixture();
+    const outside = { eligible: false, reason: 'OUTSIDE_WINDOW' };
+    await expect(decidePurchasePoints(event, profile, reader, before)).resolves.toEqual(outside);
+    state.cutoverAt = after;
+    await expect(decidePurchasePoints(event, profile, reader, after)).resolves.toEqual(outside);
+  });
+
+  it('keeps a no-rule evaluation final after configuration changes and re-emission', async () => {
+    const { reader, state } = fixture();
+    state.rules = [];
+    await expect(decidePurchasePoints(event, profile, reader, at)).resolves.toEqual(noRule);
+    state.evaluated = true;
+    state.rules.push(rule);
+    await expect(
+      decidePurchasePoints({ ...event, eventId: 'replay' }, profile, reader, after),
+    ).resolves.toEqual({ eligible: false, reason: 'ALREADY_EVALUATED' });
+    expect(reader.snapshot.mock.calls[0]).toEqual(reader.snapshot.mock.calls[1]);
+    expect(state.pointsInPeriod).not.toHaveBeenCalled();
+  });
+
+  it('withholds duplicate entitlements and refuses unknown cap usage', async () => {
+    const { reader, state } = fixture();
+    state.rules.push(rule);
+    await expect(decidePurchasePoints(event, profile, reader, at)).resolves.toEqual(unavailable);
+    state.rules = [rule];
+    state.pointsInPeriod.mockReturnValue(undefined);
+    await expect(decidePurchasePoints(event, profile, reader, at)).resolves.toEqual(unavailable);
+  });
+});

@@ -213,10 +213,10 @@ describe('a dispute’s origin and the receipt evidence, in the database (D-083)
     const dispute = await disputeOf(orderId);
     // The operator's decision commits right after the saga read the order row
     // and before it reads the dispute.
-    const original = wiring.repository.findForParty.bind(wiring.repository);
+    const original = wiring.repository.findForSaga.bind(wiring.repository);
     let decideBetween = true;
     const spy = jest
-      .spyOn(wiring.repository, 'findForParty')
+      .spyOn(wiring.repository, 'findForSaga')
       .mockImplementation(async (...args: Parameters<typeof original>) => {
         const row = await original(...args);
         if (decideBetween) {

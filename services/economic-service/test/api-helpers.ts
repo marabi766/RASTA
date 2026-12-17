@@ -6,19 +6,19 @@ import {
   OutboxRelay,
   installNestLogger,
   type AuthGuardOptions,
+  type TokenVerifier,
 } from '@rasta/nest-common';
 import { mintTestInternalToken } from '@rasta/testing';
-import { InMemoryEventPublisher } from '../src/outbox/kafka.publisher';
-import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
-import { SettlementAuthorityConsumer } from '../src/consumers/settlement-authority.consumer';
-import { StatementSettlementConsumer } from '../src/consumers/statement-settlement.consumer';
-import { RewardTriggerConsumer } from '../src/consumers/reward-trigger.consumer';
+import { InMemoryEventPublisher, KafkaEventPublisher } from '../src/outbox/kafka.publisher';
+import { LegacyRewardService } from './legacy-rewards.fixture';
+import { RewardService } from '../src/reward/reward.service';
 import { AppModule, economicLogger } from '../src/app.module';
 import { ENV, LOGGER, PAYMENT_PROVIDER } from '../src/tokens';
 import { loadEconomicEnv, type EconomicEnv } from '../src/config/env';
+import { TEST_PROVINCE } from './province';
 import type { PaymentProvider } from '../src/payment/provider';
 import { PrismaService } from '../src/prisma/prisma.service';
-import { databaseUrl, PLATFORM_ORGANIZATION_ID } from './helpers';
+import { databaseUrl, ITEST_REWARD_PROFILE, PLATFORM_ORGANIZATION_ID } from './helpers';
 import { createHash, randomBytes } from 'node:crypto';
 import type { Writable } from 'node:stream';
 import { ulid } from 'ulid';
@@ -49,19 +49,9 @@ import { ulid } from 'ulid';
  * and the one `outbox.int-spec.ts` proves end to end. What is skipped is the
  * relay's network hop, which no controller assertion depends on.
  *
- * **The two consumers, and the outbox relay.** Replaced with inert objects.
- * The consumers would otherwise subscribe to two topics and replay them from
- * the beginning; their behaviour is covered by `event-flow.int-spec.ts`
- * against a real broker and by `consumers.int-spec.ts` branch by branch.
- *
- * The relay matters more, and stopping it here is a correctness fix rather
- * than a speed one. It polls **every** pending row in the database, not this
- * suite's — so while one of these applications is alive it drains outbox rows
- * that other suites in the same run wrote and are about to assert are still
- * pending. Sequentially that is a narrow window; under `--coverage`, which
- * slows every suite down, it is wide enough that `outbox.int-spec.ts` failed.
- * The relay's own behaviour is that suite's subject, and it is exercised for
- * real there.
+ * **The outbox relay.** The real relay polls every pending row, including
+ * rows that other suites expect to stay pending. An inert relay here avoids
+ * a race with `outbox.int-spec.ts`, which exercises the real relay.
  *
  * **The token verifier.** Replaced with one that reads a base64 claims blob.
  * This is the one place in the platform's tests where a signature is not
@@ -118,6 +108,11 @@ export function admin(
   roles = ['ORGANIZATION_ADMIN'],
   person = 'admin',
 ): string {
+  // A system administrator acting in this tenant also needs a real tenant
+  // role (ADR-060). DRIVER grants no financial administration authority.
+  // Keep raw bearer claims untouched for tests of missing membership.
+  const actorRoles =
+    roles.length === 1 && roles[0] === 'SYSTEM_ADMIN' ? [...roles, 'DRIVER'] : roles;
   const identity = createHash('sha256')
     .update(JSON.stringify([organizationId, [...roles].sort(), person]))
     .digest('hex')
@@ -128,7 +123,7 @@ export function admin(
     rastaUserId: `USR-APITEST-${identity}`,
     organizationId,
     organizationIds: [organizationId],
-    roles,
+    roles: actorRoles,
     username: `api-test-${organizationId}`,
   });
 }
@@ -156,46 +151,54 @@ const decodeClaims = (token: string): TestClaims => {
   return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as TestClaims;
 };
 
-/**
- * The environment the booted application sees.
- *
- * Set on `process.env` rather than injected, because `AppModule` calls
- * `loadEconomicEnv()` in a factory — which is exactly the code path a
- * deployment uses, and worth exercising rather than bypassing.
- */
-function applyEnvironment(): void {
-  process.env.DATABASE_URL = databaseUrl();
-  process.env.SERVICE_NAME ??= 'economic-service';
-  process.env.PORT ??= '3112';
-  process.env.OIDC_ISSUER_URL ??= 'http://apitest.invalid/realms/rasta';
-  process.env.OIDC_JWKS_URI ??= 'http://apitest.invalid/realms/rasta/certs';
-  process.env.OIDC_AUDIENCE ??= 'rasta-api';
-  process.env.INTERNAL_TOKEN_SECRET = INTERNAL_SECRET;
-  process.env.KAFKA_BROKERS ??= 'localhost:9092';
-  // Nothing built here reaches the broker (the relay and consumers are
-  // inert), so the app may be built without this service's broker
+/** The guard only calls verifyUserToken. Keep the fixture bound to its own app. */
+export function apiTokenVerifier(environment: EconomicEnv): Pick<TokenVerifier, 'verifyUserToken'> {
+  return {
+    verifyUserToken: async (token: string) => {
+      const claims = decodeClaims(token);
+      return {
+        sub: claims.sub,
+        rastaUserId: claims.rastaUserId,
+        // As the real verifier: the one configured issuer, unless a suite
+        // models a token from before an issuer change (#188).
+        issuer: claims.iss ?? environment.OIDC_ISSUER_URL,
+        organizationId: claims.organizationId,
+        ...projectedClaims(claims),
+        roles: claims.roles,
+        username: claims.username,
+        expiresAt: Date.now() + 60_000,
+      };
+    },
+  };
+}
+
+/** One validated configuration per API app, including its test verifier. */
+export function apiEnvironment(overrides: NodeJS.ProcessEnv = {}): EconomicEnv {
+  const source = { ...process.env };
+  source.RASTA_PROVINCE_PROFILE = TEST_PROVINCE;
+  source.DATABASE_URL = databaseUrl();
+  source.SERVICE_NAME ??= SERVICE_NAME;
+  source.PORT ??= '3112';
+  source.OIDC_ISSUER_URL ??= 'http://apitest.invalid/realms/rasta';
+  source.OIDC_JWKS_URI ??= 'http://apitest.invalid/realms/rasta/certs';
+  source.OIDC_AUDIENCE ??= 'rasta-api';
+  source.INTERNAL_TOKEN_SECRET = INTERNAL_SECRET;
+  source.KAFKA_BROKERS ??= 'localhost:9092';
+  // The relay is inert and the provincial consumer factories return null,
+  // so the app may be built without this service's broker
   // credential: the explicit opt-out, honoured only under NODE_ENV test
   // (RUN-006). A suite that does reach the broker authenticates.
-  process.env.KAFKA_ALLOW_PLAINTEXT ??= 'true';
-  // The consumers are replaced below, so nothing dials these (ADR-061 § 4).
-  process.env.MAINTENANCE_SERVICE_URL ??= 'http://127.0.0.1:9';
-  process.env.FLEET_SERVICE_URL ??= 'http://127.0.0.1:9';
-  process.env.CONTRACT_SERVICE_URL ??= 'http://127.0.0.1:9';
+  source.KAFKA_ALLOW_PLAINTEXT ??= 'true';
   // Nothing listens here: a suite that does not stand organization-service up
   // and still asks it (a union administrator acting for another organization,
   // docs/24 Q-136) gets the fail-closed 503, never a stray answer.
-  process.env.ORGANIZATION_SERVICE_URL ??= 'http://127.0.0.1:9';
-  process.env.ECONOMIC_PLATFORM_ORGANIZATION_ID = PLATFORM_ORGANIZATION_ID;
+  source.ORGANIZATION_SERVICE_URL ??= 'http://127.0.0.1:9';
+  source.ECONOMIC_PLATFORM_ORGANIZATION_ID = PLATFORM_ORGANIZATION_ID;
   // The reconciliation is a timer that reports and never repairs; it has its
   // own suite and only adds noise here.
-  process.env.ECONOMIC_BALANCE_AUDIT_ENABLED = 'false';
+  source.ECONOMIC_BALANCE_AUDIT_ENABLED = 'false';
+  return loadEconomicEnv({ ...source, ...overrides });
 }
-
-/** Stopped as an `OutboxShutdown` worker, like the consumers it stands in for. */
-const inertConsumer = {
-  onModuleInit: async () => undefined,
-  stop: async () => undefined,
-};
 
 /** A relay that never polls. See the note on the overrides above. */
 const inertRelay = { start: () => undefined, stop: async () => undefined };
@@ -301,16 +304,12 @@ export interface StartApiOptions {
 }
 
 export async function startApi(options: StartApiOptions = {}): Promise<ApiHarness> {
-  applyEnvironment();
-
+  const environment = apiEnvironment(options.environment);
   const publisher = new InMemoryEventPublisher();
 
-  let builder = Test.createTestingModule({ imports: [AppModule] });
-  if (options.environment) {
-    const environment = { ...process.env, ...options.environment };
-    builder = builder
-      .overrideProvider(ENV)
-      .useFactory({ factory: () => loadEconomicEnv(environment) });
+  let builder = Test.createTestingModule({ imports: [AppModule.forRoot(environment)] });
+  if (options.environment?.RASTA_PROVINCE_PROFILE === ITEST_REWARD_PROFILE) {
+    builder = builder.overrideProvider(RewardService).useClass(LegacyRewardService);
   }
   if (options.paymentProvider) {
     builder = builder.overrideProvider(PAYMENT_PROVIDER).useValue(options.paymentProvider);
@@ -326,12 +325,6 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHarnes
   const moduleRef = await builder
     .overrideProvider(KafkaEventPublisher)
     .useValue(publisher)
-    .overrideProvider(SettlementAuthorityConsumer)
-    .useValue(inertConsumer)
-    .overrideProvider(StatementSettlementConsumer)
-    .useValue(inertConsumer)
-    .overrideProvider(RewardTriggerConsumer)
-    .useValue(inertConsumer)
     .overrideProvider(OutboxRelay)
     .useValue(inertRelay)
     .overrideProvider(AUTH_OPTIONS)
@@ -344,27 +337,7 @@ export async function startApi(options: StartApiOptions = {}): Promise<ApiHarnes
         // (ADR-020) can be exercised for what it actually is rather than
         // simulated.
         internalTokens: new InternalTokenService(INTERNAL_SECRET, 'rasta-internal', 300),
-        tokenVerifier: {
-          verifyUserToken: async (token: string) => {
-            const claims = decodeClaims(token);
-            return {
-              sub: claims.sub,
-              rastaUserId: claims.rastaUserId,
-              // As the real verifier: the one configured issuer, unless a suite
-              // models a token from before an issuer change (#188).
-              issuer: claims.iss ?? process.env.OIDC_ISSUER_URL,
-              organizationId: claims.organizationId,
-              ...projectedClaims(claims),
-              roles: claims.roles,
-              username: claims.username,
-              expiresAt: Date.now() + 60_000,
-            };
-          },
-          // JUSTIFIED-ANY: the guard depends on the concrete TokenVerifier
-          // class, and this stub implements only the one method it calls. The
-          // real class is exercised by auth.guard.spec.ts and by tests/e2e.
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        } as any,
+        tokenVerifier: apiTokenVerifier(environment) as TokenVerifier,
       }),
     })
     .compile();
@@ -394,9 +367,7 @@ export function apiTenant(label: string): string {
 /**
  * What the realm issues for a test actor since ADR-060: the active
  * organization among the memberships (the projector never writes one outside
- * them), and every role the actor holds, in each membership, as
- * `organization_roles` — the claim the guard reads roles from. As for the
- * seeded `system.admin`, `SYSTEM_ADMIN` is both a pair and a realm role.
+ * them), and tenant roles as `org_roles`. SYSTEM_ADMIN is realm-only.
  */
 function projectedClaims(claims: {
   organizationId?: string;
@@ -410,8 +381,9 @@ function projectedClaims(claims: {
       ),
     ),
   ];
+  const tenantRoles = claims.roles.filter((role) => role !== 'SYSTEM_ADMIN');
   const organizationRoles = organizationIds.flatMap((organizationId) =>
-    claims.roles.map((role) => `${organizationId}:${role}`),
+    tenantRoles.map((role) => `${organizationId}:${role}`),
   );
   return { organizationIds, organizationRoles };
 }

@@ -1,4 +1,6 @@
 import 'reflect-metadata';
+import { loadProvinceProfile } from '@rasta/config';
+import { ECONOMIC_TEST_SOURCE } from '../../test/province';
 import { OutboxShutdown, WorkerAbandonedError } from '@rasta/nest-common';
 import { outboxPendingTotal } from '@rasta/observability';
 import { AppModule } from '../app.module';
@@ -16,7 +18,9 @@ function setup() {
     oldestPendingAgeSeconds: jest.fn(async () => 4),
   };
   const repository = { countActiveHolds: jest.fn(async () => 5) };
-  const wallets = new WalletService(repository as never, {} as never, {} as never);
+  const wallets = new WalletService(repository as never, {} as never, {} as never, {
+    RASTA_PROVINCE_PROFILE: loadProvinceProfile(ECONOMIC_TEST_SOURCE),
+  });
   const transactions = { countByStatus: jest.fn(async () => 6) };
   const idempotency = { purgeExpired: jest.fn(async () => 0) };
   const sampler = new EconomicGaugeSampler(

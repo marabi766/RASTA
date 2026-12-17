@@ -1,0 +1,608 @@
+import { Label } from '@radix-ui/react-label';
+import { notFound, redirect } from 'next/navigation';
+import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { formatJalaliDateTime, groupDigits, toPersianDigits } from '@/lib/format';
+import { CONTEXT_PARAM } from '@/lib/page-context';
+import { currentSession } from '@/server/current-session';
+import { pageContext, pageHref, pageParams } from '@/server/page-context';
+import {
+  EXPANDED_GRANT_LIMIT,
+  PURCHASE_HISTORY,
+  type PurchaseGroup,
+  RECENT_GRANT_LIMIT,
+  fetchMyParticipation,
+  fetchMyRecognition,
+  fetchMyRewards,
+  rewardsEnabled,
+} from '@/server/rewards';
+import { canReadRewardRules } from '@/server/rewards-rules';
+import { actingScope, sessionOrganization } from '@/server/session-organization';
+import { mintSubmissionId } from '@/server/submission';
+import {
+  AppShell,
+  Button,
+  ButtonLink,
+  controlClassName,
+  JalaliDateInput,
+  EmptyState,
+  ErrorState,
+  PageHeader,
+  Section,
+  TopBar,
+} from '@/ui';
+import { findPurchasePoints } from './actions';
+
+export const dynamic = 'force-dynamic';
+
+const lookupMessages = new Map([
+  ['invalid', 'شناسهٔ کامل سفارش را با حروف بزرگ لاتین و ارقام انگلیسی وارد کنید.'],
+  ['missing', 'برای این شناسه در سابقهٔ خریدهای شما امتیازی پیدا نشد.'],
+  ['stale', 'فرم جست‌وجو معتبر نیست. دوباره تلاش کنید.'],
+  ['unavailable', 'جست‌وجوی امتیاز خرید انجام نشد. کمی بعد دوباره تلاش کنید.'],
+]);
+
+const activity = {
+  USAGE_RECORDED: 'ثبت کارکرد',
+  MAINTENANCE_COMPLETED: 'تکمیل تعمیر و نگهداری',
+};
+const grantLabel = { ...activity, ORDER_COMPLETED: 'امتیاز خرید' };
+const invalidHistoryLink = 'پیوند سابقه امتیازها معتبر نیست';
+
+function points(value: number): string {
+  return toPersianDigits(groupDigits(String(value)));
+}
+
+function PurchaseHistory({
+  groups,
+  detail,
+  detailHref,
+}: {
+  groups: PurchaseGroup[];
+  detail: boolean;
+  detailHref: (token: string) => string;
+}): React.JSX.Element {
+  return (
+    <>
+      <p className="mb-3 text-sm text-content-muted">
+        {detail
+          ? 'این جمع شامل همهٔ پاداش‌های این خرید است. موجودی فعلی شما جداگانه نمایش داده می‌شود.'
+          : 'هر خرید یک‌بار نمایش داده می‌شود. جمع هر خرید شامل همهٔ پاداش‌های آن در بازهٔ انتخابی است.'}
+      </p>
+      <ol className="space-y-3">
+        {groups.map(({ subtotal, grants, detailToken }, index) => (
+          <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
+            <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
+              <span>{detail ? 'جمع ناخالص امتیازهای این خرید' : 'جمع امتیازهای این خرید'}</span>
+              <strong className="tabular-nums">{points(subtotal)} امتیاز</strong>
+            </h3>
+            <ul className="mt-3 divide-y divide-border border-t border-border">
+              {grants.map(({ points: value, grantedAt }, component) => (
+                <li
+                  key={component}
+                  className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
+                >
+                  <time className="text-content-muted" dateTime={grantedAt}>
+                    {formatJalaliDateTime(grantedAt)}
+                  </time>
+                  <span className="tabular-nums">{points(value)} امتیاز</span>
+                </li>
+              ))}
+            </ul>
+            {detailToken && (
+              <ButtonLink href={detailHref(detailToken)} tone="quiet">
+                همهٔ پاداش‌های این خرید
+              </ButtonLink>
+            )}
+          </li>
+        ))}
+      </ol>
+    </>
+  );
+}
+
+function ParticipationDetails({
+  result,
+}: {
+  result: Awaited<ReturnType<typeof fetchMyParticipation>>;
+}): React.JSX.Element {
+  if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
+    return <p>شاخص مشارکت در دسترس نیست.</p>;
+  if (result.kind !== 'OK')
+    return (
+      <div className="space-y-3">
+        <ErrorState title="دریافت شاخص مشارکت ممکن نشد" correlationId={result.correlationId} />
+        <ButtonLink href="/rewards" tone="quiet">
+          تلاش دوباره
+        </ButtonLink>
+      </div>
+    );
+  if (result.data.status === 'NO_RULE')
+    return <EmptyState title="هنوز قاعده‌ای برای محاسبهٔ شاخص مشارکت تعریف نشده است" />;
+
+  const { score, window, breakdown, recentFacts } = result.data;
+  const totalFacts = breakdown.reduce((sum, row) => sum + row.facts, 0);
+  return (
+    <>
+      <dl className="flex flex-wrap items-center gap-x-8 gap-y-3">
+        <div>
+          <dt className="text-sm text-content-muted">مجموع مشارکت در این بازه</dt>
+          <dd className="text-2xl font-bold tabular-nums">{points(score)}</dd>
+        </div>
+        <div>
+          <dt className="text-sm text-content-muted">بازهٔ محاسبه به وقت تهران</dt>
+          <dd>
+            از{' '}
+            <time dir="ltr" dateTime={window.from}>
+              {formatJalaliDateTime(window.from)}
+            </time>
+            {' تا '}
+            <time dir="ltr" dateTime={window.to}>
+              {formatJalaliDateTime(window.to)}
+            </time>
+          </dd>
+        </div>
+      </dl>
+      <ul className="divide-y divide-border">
+        {breakdown.map(({ triggerEvent, facts, counted, weight, contribution, maxPerWindow }) => (
+          <li key={triggerEvent} className="flex flex-wrap items-center justify-between gap-3 py-3">
+            <div>
+              <p className="font-medium">{activity[triggerEvent]}</p>
+              <p className="text-sm text-content-muted">
+                {points(counted)} مورد از {points(facts)} مورد تأییدشده محاسبه شد
+                {maxPerWindow !== null && ` (سقف بازه ${points(maxPerWindow)} مورد)`}
+              </p>
+            </div>
+            <p className="tabular-nums">
+              وزن {points(weight)}، سهم از شاخص <strong>{points(contribution)}</strong>
+            </p>
+          </li>
+        ))}
+      </ul>
+      <h3 id="recent-activities" className="mt-5 font-semibold">
+        فعالیت‌های اخیر من
+      </h3>
+      {recentFacts.length === 0 ? (
+        <EmptyState title="فعالیت اخیری برای نمایش وجود ندارد" />
+      ) : (
+        <>
+          {recentFacts.length < totalFacts && (
+            <p className="text-sm text-content-muted">
+              نمایش {points(recentFacts.length)} فعالیت اخیر از {points(totalFacts)} فعالیت این بازه
+            </p>
+          )}
+          <ol aria-labelledby="recent-activities" className="divide-y divide-border">
+            {recentFacts.map(({ triggerEvent, occurredAt, counted, effect }, index) => (
+              <li key={index} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div>
+                  <p className="font-medium">{activity[triggerEvent]}</p>
+                  <time className="text-sm text-content-muted" dir="ltr" dateTime={occurredAt}>
+                    {formatJalaliDateTime(occurredAt)}
+                  </time>
+                </div>
+                <div className="text-end">
+                  <p className="tabular-nums">
+                    اثر بر شاخص <strong>{points(effect)}</strong>
+                  </p>
+                  <p className="text-sm text-content-muted">
+                    {counted ? 'محاسبه شد' : 'محاسبه نشد (سقف بازه)'}
+                  </p>
+                </div>
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
+    </>
+  );
+}
+
+function RecognitionDetails({
+  result,
+}: {
+  result: Awaited<ReturnType<typeof fetchMyRecognition>>;
+}): React.JSX.Element {
+  if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
+    return <p>سطح و نشان‌ها در دسترس نیستند.</p>;
+  if (result.kind !== 'OK')
+    return (
+      <div className="space-y-3">
+        <ErrorState title="دریافت سطح و نشان‌ها ممکن نشد" correlationId={result.correlationId} />
+        <ButtonLink href="/rewards" tone="quiet">
+          تلاش دوباره
+        </ButtonLink>
+      </div>
+    );
+  if (result.data.status === 'NO_RULE')
+    return <EmptyState title="برای سطح و نشان‌ها قاعده‌ای تعریف نشده است" />;
+  if (result.data.status === 'NO_BASIS')
+    return (
+      <EmptyState title="برای تعیین سطح و نشان‌ها به شاخص مشارکت نیاز است و قاعدهٔ آن هنوز تعریف نشده است" />
+    );
+
+  const { asOf, basis, version, level, badges } = result.data;
+  return (
+    <div className="space-y-3">
+      <p>
+        مبنای ارزیابی،{' '}
+        {basis.kind === 'PARTICIPATION_SCORE' ? 'شاخص مشارکت' : 'مجموع امتیازهای پاداش'} با مقدار{' '}
+        <strong className="tabular-nums">{points(basis.value)}</strong>
+      </p>
+      {level && (
+        <p className="break-words">
+          سطح فعلی شما{' '}
+          <strong>
+            <bdi>{level.name}</bdi>
+          </strong>{' '}
+          (حد نصاب {points(level.threshold)})
+        </p>
+      )}
+      {badges.length > 0 && (
+        <ul className="divide-y divide-border" aria-label="نشان‌های من">
+          {badges.map(({ name, threshold }, index) => (
+            <li key={index} className="flex flex-wrap justify-between gap-2 py-2">
+              <strong className="break-words min-w-0">
+                <bdi>{name}</bdi>
+              </strong>
+              <span className="text-content-muted">حد نصاب {points(threshold)}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {!level && !badges.length && <p>در این ارزیابی سطح یا نشانی ندارید.</p>}
+      <p className="text-sm text-content-muted">
+        نسخهٔ قاعدهٔ سطح و نشان‌ها {points(version)}
+        {basis.participationRuleVersion !== null &&
+          `، نسخهٔ قاعدهٔ مشارکت ${points(basis.participationRuleVersion)}`}
+        {' · '}
+        <time dir="ltr" dateTime={asOf}>
+          {formatJalaliDateTime(asOf)}
+        </time>{' '}
+        به وقت تهران
+      </p>
+    </div>
+  );
+}
+
+export default async function RewardsPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}): Promise<React.JSX.Element> {
+  if (!rewardsEnabled()) notFound();
+  const session = await currentSession();
+  if (!session) redirect('/login?returnTo=/rewards');
+  if (!sessionOrganization(session)) notFound();
+  const params = await pageParams(session, searchParams);
+  const purchases = params.history === PURCHASE_HISTORY;
+  const pageLimit =
+    typeof params.limit === 'string' &&
+    (params.limit === String(EXPANDED_GRANT_LIMIT) ||
+      (purchases &&
+        /^[1-9]\d*$/.test(params.limit) &&
+        Number(params.limit) <= EXPANDED_GRANT_LIMIT))
+      ? Number(params.limit)
+      : undefined;
+  const expanded = pageLimit !== undefined;
+  const detail = params.detail !== undefined;
+  const lookupMessage = typeof params.lookup === 'string' && lookupMessages.get(params.lookup);
+  // Empty native date controls represent open ends. Keep repeated parameters
+  // intact for validation before using any date in a link or form.
+  const range = {
+    grantedFrom: params.grantedFrom || undefined,
+    grantedThrough: params.grantedThrough || undefined,
+  };
+  const grantedFrom = typeof range.grantedFrom === 'string' ? range.grantedFrom : undefined;
+  const grantedThrough =
+    typeof range.grantedThrough === 'string' ? range.grantedThrough : undefined;
+  const clearDatesHref = pageHref(session, '/rewards#recent-grants', { history: PURCHASE_HISTORY });
+  const returnCursor = typeof params.cursor === 'string' ? params.cursor : undefined;
+  const historyHref = (expand: boolean, cursor?: string, token?: string): string =>
+    pageHref(session, '/rewards#recent-grants', {
+      history: purchases ? PURCHASE_HISTORY : undefined,
+      limit: expand ? String(pageLimit ?? EXPANDED_GRANT_LIMIT) : undefined,
+      grantedFrom,
+      grantedThrough,
+      cursor,
+      detail: token,
+    });
+  const toggleHistoryHref = pageHref(session, '/rewards#recent-grants', {
+    history: purchases ? undefined : PURCHASE_HISTORY,
+  });
+  const [result, participation, recognition] = await Promise.all([
+    fetchMyRewards(session, pageLimit, params.cursor, params.history, params.detail, range),
+    fetchMyParticipation(session),
+    fetchMyRecognition(session),
+  ]);
+  if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
+
+  return (
+    <AppShell
+      key={actingScope(session)}
+      topBar={
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
+      }
+      sidebar={<PortalSidebar session={session} currentHref="/rewards" />}
+    >
+      <div dir="rtl" className="space-y-6">
+        <PageHeader
+          title="امتیازهای من"
+          actions={
+            canReadRewardRules(session) && (
+              <ButtonLink href="/rewards/rules" tone="quiet">
+                قواعد پاداش
+              </ButtonLink>
+            )
+          }
+          description="اینجا امتیازهای خود را در سازمان فعال می‌بینید. این امتیازها موجودی کیف پول نیستند."
+        />
+        {result.kind === 'OK' ? (
+          <>
+            {result.data.balance !== null && (
+              <dl className="rounded-lg border border-border bg-surface-base p-5">
+                <dt className="text-sm text-content-muted">موجودی فعلی امتیازهای من</dt>
+                <dd className="mt-2 text-3xl font-bold tabular-nums">
+                  {points(result.data.balance)}
+                </dd>
+              </dl>
+            )}
+            <Section
+              headingId="participation"
+              title="شاخص مشارکت من"
+              description="این شاخص جدا از امتیازهای پاداش است و قابل خرج یا تبدیل به اعتبار نیست."
+            >
+              <ParticipationDetails result={participation} />
+            </Section>
+            <Section headingId="recognition" title="سطح و نشان‌های من">
+              <RecognitionDetails result={recognition} />
+            </Section>
+            <Section
+              headingId="recent-grants"
+              title={
+                detail
+                  ? 'جزئیات امتیازهای خرید'
+                  : purchases
+                    ? 'امتیاز خریدهای تکمیل‌شده'
+                    : params.cursor
+                      ? 'امتیازهای پیشین'
+                      : 'امتیازهای اخیر'
+              }
+              actions={
+                <div className="flex flex-wrap gap-2">
+                  {detail ? (
+                    <ButtonLink href={historyHref(expanded, returnCursor)} tone="quiet">
+                      بازگشت به سابقهٔ خریدها
+                    </ButtonLink>
+                  ) : (
+                    <>
+                      <ButtonLink href={toggleHistoryHref} tone="quiet">
+                        {purchases ? 'نمایش همهٔ امتیازها' : 'فقط خریدهای تکمیل‌شده'}
+                      </ButtonLink>
+                      {expanded ? (
+                        <ButtonLink href={historyHref(false)} tone="quiet">
+                          {purchases ? (
+                            'بازگشت به خریدهای اخیر'
+                          ) : (
+                            <>نمایش فقط {points(RECENT_GRANT_LIMIT)} مورد اخیر</>
+                          )}
+                        </ButtonLink>
+                      ) : result.data.nextCursor ? (
+                        <ButtonLink href={historyHref(true)} tone="quiet">
+                          نمایش تا {points(EXPANDED_GRANT_LIMIT)} مورد اخیر
+                        </ButtonLink>
+                      ) : null}
+                    </>
+                  )}
+                </div>
+              }
+            >
+              {purchases && !detail && (
+                <form method="get" action="/rewards#recent-grants" className="mb-4 space-y-3">
+                  <input type="hidden" name={CONTEXT_PARAM} value={pageContext(session)} />
+                  <input type="hidden" name="history" value={PURCHASE_HISTORY} />
+                  {expanded && <input type="hidden" name="limit" value={pageLimit} />}
+                  <fieldset className="space-y-2">
+                    <legend className="font-medium">تاریخ دریافت امتیاز خرید</legend>
+                    <p className="text-sm text-content-muted">
+                      روز آغاز و پایان به وقت تهران در بازه حساب می‌شوند. می‌توانید یکی از تاریخ‌ها
+                      را خالی بگذارید.
+                    </p>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <Label htmlFor="grantedFrom">از تاریخ</Label>
+                        <JalaliDateInput
+                          type="date"
+                          id="grantedFrom"
+                          name="grantedFrom"
+                          defaultValue={grantedFrom}
+                          className={controlClassName}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="grantedThrough">تا تاریخ</Label>
+                        <JalaliDateInput
+                          type="date"
+                          id="grantedThrough"
+                          name="grantedThrough"
+                          defaultValue={grantedThrough}
+                          className={controlClassName}
+                        />
+                      </div>
+                    </div>
+                  </fieldset>
+                  <div className="flex flex-wrap gap-2">
+                    <Button type="submit">اعمال بازه</Button>
+                    {(grantedFrom || grantedThrough) && (
+                      <ButtonLink tone="quiet" href={clearDatesHref}>
+                        پاک کردن بازه
+                      </ButtonLink>
+                    )}
+                  </div>
+                </form>
+              )}
+              {purchases && !detail && (
+                <form action={findPurchasePoints} className="mb-4 space-y-2">
+                  <input type="hidden" name={CSRF_FIELD} value={session.csrfToken} />
+                  <input type="hidden" name={SUBMISSION_FIELD} value={mintSubmissionId(session)} />
+                  <Label id="order-label" htmlFor="orderId">
+                    شناسهٔ سفارش
+                  </Label>
+                  <p id="order-hint" className="text-sm text-content-muted">
+                    شناسهٔ کامل سفارش را وارد کنید. جست‌وجو همهٔ صفحه‌ها و تاریخ‌های خرید را در بر
+                    می‌گیرد.
+                  </p>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      id="orderId"
+                      name="orderId"
+                      dir="ltr"
+                      required
+                      autoComplete="off"
+                      spellCheck={false}
+                      aria-labelledby="order-label"
+                      aria-describedby="order-hint"
+                      className={controlClassName}
+                    />
+                    <Button type="submit">جست‌وجوی امتیاز خرید</Button>
+                  </div>
+                  {lookupMessage && <p role="alert">{lookupMessage}</p>}
+                </form>
+              )}
+              {detail && (grantedFrom || grantedThrough) && (
+                <p className="mb-2 text-sm text-content-muted">
+                  جزئیات این خرید شامل پاداش‌های خارج از بازهٔ انتخابی هم می‌شود.
+                </p>
+              )}
+              {result.data.purchaseSummary && (
+                <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
+                  <dl className="grid gap-4 sm:grid-cols-2">
+                    <div>
+                      <dt className="text-sm text-content-muted">کل امتیازهای کسب‌شده از خرید</dt>
+                      <dd className="mt-1 text-xl font-bold tabular-nums">
+                        {points(result.data.purchaseSummary.grossPoints)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-sm text-content-muted">تعداد سفارش‌های امتیازدار</dt>
+                      <dd className="mt-1 text-xl font-bold tabular-nums">
+                        {points(result.data.purchaseSummary.orderCount)}
+                      </dd>
+                    </div>
+                  </dl>
+                  <p className="mt-3 text-sm text-content-muted">
+                    {grantedFrom || grantedThrough
+                      ? 'این آمار پاداش‌های دریافتی در بازهٔ انتخابی را در همهٔ صفحه‌ها در بر می‌گیرد.'
+                      : 'این آمار همهٔ خریدهای تکمیل‌شده را در بر می‌گیرد.'}{' '}
+                    هر سفارش با چند پاداش هم فقط یک بار شمرده می‌شود.
+                  </p>
+                  {result.data.purchaseSummary.byRule.length > 0 && (
+                    <>
+                      <h3 className="mt-4 font-semibold">امتیاز و تعداد پاداش به تفکیک قاعده</h3>
+                      <p className="mt-1 text-sm text-content-muted">
+                        شمارهٔ هر قاعده رتبهٔ آن بر اساس مجموع امتیاز در این فهرست است.
+                      </p>
+                      <dl className="mt-2 divide-y divide-border">
+                        {result.data.purchaseSummary.byRule.map(
+                          ({ grossPoints, grantCount }, index) => (
+                            <div
+                              key={index}
+                              className="flex flex-wrap items-center justify-between gap-2 py-2"
+                            >
+                              <dt className="font-medium">{`قاعدهٔ ${points(index + 1)}`}</dt>
+                              <dd className="flex flex-wrap gap-x-4 tabular-nums">
+                                <strong>{`${points(grossPoints)} امتیاز`}</strong>
+                                <span className="text-content-muted">{`${points(grantCount)} پاداش`}</span>
+                              </dd>
+                            </div>
+                          ),
+                        )}
+                      </dl>
+                    </>
+                  )}
+                </div>
+              )}
+              {result.data.rewards.length === 0 ? (
+                <EmptyState title="در این فهرست امتیازی برای نمایش وجود ندارد" />
+              ) : result.data.purchaseGroups ? (
+                <PurchaseHistory
+                  groups={result.data.purchaseGroups}
+                  detail={detail}
+                  detailHref={(token) => historyHref(expanded, returnCursor, token)}
+                />
+              ) : (
+                <ol className="divide-y divide-border">
+                  {result.data.rewards.map(({ points: value, grantedAt, triggerEvent }, index) => (
+                    <li
+                      key={index}
+                      className="flex flex-wrap items-center justify-between gap-3 py-3"
+                    >
+                      <div>
+                        <p className="font-medium">{grantLabel[triggerEvent]}</p>
+                        <time className="text-sm text-content-muted" dateTime={grantedAt}>
+                          {formatJalaliDateTime(grantedAt)}
+                        </time>
+                      </div>
+                      <strong className="tabular-nums">{points(value)} امتیاز</strong>
+                    </li>
+                  ))}
+                </ol>
+              )}
+              {expanded && result.data.nextCursor && (
+                <ButtonLink href={historyHref(true, result.data.nextCursor)} tone="quiet">
+                  نمایش امتیازهای قدیمی‌تر
+                </ButtonLink>
+              )}
+            </Section>
+          </>
+        ) : result.kind === 'INVALID_RANGE' ? (
+          <div className="space-y-3">
+            <p role="alert">
+              بازهٔ تاریخ دریافت امتیاز خرید معتبر نیست. تاریخ پایان باید برابر یا پس از تاریخ آغاز
+              باشد.
+            </p>
+            <ButtonLink href={clearDatesHref} tone="quiet">
+              بازگشت به سابقهٔ خریدها
+            </ButtonLink>
+          </div>
+        ) : result.kind === 'INVALID_HISTORY' ? (
+          <div className="space-y-3">
+            {result.correlationId ? (
+              <ErrorState
+                title={invalidHistoryLink}
+                correlationId={result.correlationId}
+                description="امتیازهای اخیر را دوباره باز کنید."
+              />
+            ) : (
+              <p role="alert">{invalidHistoryLink}</p>
+            )}
+            <ButtonLink href={historyHref(false)} tone="quiet">
+              بازگشت به امتیازهای اخیر
+            </ButtonLink>
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <ErrorState title="دریافت امتیازها ممکن نشد" correlationId={result.correlationId} />
+            <ButtonLink
+              href={
+                expanded || purchases
+                  ? historyHref(
+                      expanded,
+                      returnCursor,
+                      typeof params.detail === 'string' ? params.detail : undefined,
+                    )
+                  : '/rewards'
+              }
+              tone="quiet"
+            >
+              تلاش دوباره
+            </ButtonLink>
+          </div>
+        )}
+      </div>
+    </AppShell>
+  );
+}

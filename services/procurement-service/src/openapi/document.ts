@@ -11,14 +11,23 @@ import {
   RETRY_AFTER_MIN_SECONDS,
   toJsonSchema,
 } from '@rasta/nest-common';
+import { ProcurementAccess } from '../access/access';
 import { AggregationController, DemandController } from '../demand/demand.controller';
 import { DemandService } from '../demand/demand.service';
+import { ENV } from '../tokens';
 import { AggregationSettingController } from '../setting/setting.controller';
 import { AggregationSettingService } from '../setting/setting.service';
-import { aggregationSettingViewSchema, recordAggregationSettingSchema } from '../setting/dto';
+import {
+  authenticatedSettingReceiptSchema,
+  aggregationSettingViewSchema,
+  recordAggregationSettingSchema,
+} from '../setting/dto';
 import {
   aggregationViewSchema,
   cancelAggregationSchema,
+  authenticatedCancellationReceiptSchema,
+  authenticatedDemandReceiptSchema,
+  authenticatedWithdrawalReceiptSchema,
   demandViewSchema,
   listAggregationsQuerySchema,
   listDemandsQuerySchema,
@@ -30,9 +39,28 @@ import { QuotationController } from '../quotation/quotation.controller';
 import { QuotationService } from '../quotation/quotation.service';
 import {
   putQuotationSchema,
-  quotationReceiptViewSchema,
+  authenticatedQuotationReceiptSchema,
+  quotationListSchema,
   withdrawQuotationSchema,
 } from '../quotation/dto';
+import { RfqQualificationController } from '../rfq/qualification.controller';
+import { RfqQualificationService } from '../rfq/qualification.service';
+import {
+  EVALUATE_ENDPOINT,
+  QUALIFY_ENDPOINT,
+  evaluationMatrixSchema,
+  evaluateSchema,
+  evaluationSchema,
+  evaluationResultSchema,
+} from '../rfq/qualification.dto';
+import { RfqOpeningService } from '../rfq/opening.service';
+import { RfqOpeningController } from '../rfq/opening.controller';
+import {
+  OPEN_ENDPOINT,
+  openedSchema,
+  openQuotationsSchema,
+  openingProposalSchema,
+} from '../rfq/opening.dto';
 import { RfqService } from '../rfq/rfq.service';
 import { cancelRfqSchema, issueRfqSchema, listRfqsQuerySchema, rfqViewSchema } from '../rfq/dto';
 import { IdempotencyStore } from '../shared/idempotency';
@@ -71,25 +99,58 @@ const cursorPageOf = (item: z.ZodTypeAny) =>
     .strict();
 
 /** Success responses, each with the status the handler actually answers. */
+const MATRIX_ENDPOINT = 'GET /v1/rfqs/{id}/evaluation';
+const MATRIX_ERRORS: Record<string, string> = {
+  400: 'Invalid RFQ identifier.',
+  409: 'RFQ changed, lacks verified opening evidence or is outside evaluation.',
+  500: 'Integrity or audit failure. No matrix returned.',
+  503: 'Membership verification or key unavailable. No matrix returned.',
+};
+const REVIEW_ENDPOINT = 'GET /v1/rfqs/{id}/quotations';
+const REVIEW_ERRORS: Record<string, string> = {
+  400: 'Invalid RFQ identifier.',
+  409: 'RFQ changed during review. Reload before retrying.',
+  422: 'Opening evidence or quotation integrity check failed. No quotations returned.',
+  503: 'A required verification service or key is unavailable. No quotations returned.',
+};
+
 export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodTypeAny }> = {
-  'POST /v1/demand-requests': { status: '201', schema: demandViewSchema },
+  'POST /v1/demand-requests': { status: '201', schema: authenticatedDemandReceiptSchema },
   'GET /v1/demand-requests': { status: '200', schema: cursorPageOf(demandViewSchema) },
   'GET /v1/demand-requests/{id}': { status: '200', schema: demandViewSchema },
-  'POST /v1/demand-requests/{id}/withdraw': { status: '200', schema: demandViewSchema },
+  'POST /v1/demand-requests/{id}/withdraw': {
+    status: '200',
+    schema: authenticatedWithdrawalReceiptSchema,
+  },
   'GET /v1/aggregations': { status: '200', schema: cursorPageOf(aggregationViewSchema) },
   'GET /v1/aggregations/{id}': { status: '200', schema: aggregationViewSchema },
-  'POST /v1/aggregations/{id}/cancel': { status: '200', schema: aggregationViewSchema },
+  'POST /v1/aggregations/{id}/cancel': {
+    status: '200',
+    schema: authenticatedCancellationReceiptSchema,
+  },
   'GET /v1/aggregation-settings': { status: '200', schema: aggregationSettingViewSchema },
-  'POST /v1/aggregation-settings': { status: '201', schema: aggregationSettingViewSchema },
+  'POST /v1/aggregation-settings': { status: '201', schema: authenticatedSettingReceiptSchema },
   'POST /v1/aggregations/{id}/rfq': { status: '201', schema: rfqViewSchema },
   'GET /v1/rfqs': { status: '200', schema: cursorPageOf(rfqViewSchema) },
   'GET /v1/rfqs/{id}': { status: '200', schema: rfqViewSchema },
   'POST /v1/rfqs/{id}/close': { status: '200', schema: rfqViewSchema },
+  [MATRIX_ENDPOINT]: { status: '200', schema: evaluationMatrixSchema },
+  [EVALUATE_ENDPOINT]: { status: '200', schema: rfqViewSchema },
+  [QUALIFY_ENDPOINT]: { status: '201', schema: evaluationResultSchema },
+  [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
   'POST /v1/rfqs/{id}/cancel': { status: '200', schema: rfqViewSchema },
-  'PUT /v1/rfqs/{id}/quotations/mine': { status: '200', schema: quotationReceiptViewSchema },
+  [REVIEW_ENDPOINT]: { status: '200', schema: quotationListSchema },
+  'GET /v1/rfqs/{id}/quotations/mine': {
+    status: '200',
+    schema: authenticatedQuotationReceiptSchema,
+  },
+  'PUT /v1/rfqs/{id}/quotations/mine': {
+    status: '200',
+    schema: authenticatedQuotationReceiptSchema,
+  },
   'POST /v1/rfqs/{id}/quotations/mine/withdraw': {
     status: '200',
-    schema: quotationReceiptViewSchema,
+    schema: authenticatedQuotationReceiptSchema,
   },
 };
 
@@ -100,6 +161,9 @@ const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/aggregations/{id}/cancel': cancelAggregationSchema,
   'POST /v1/aggregation-settings': recordAggregationSettingSchema,
   'POST /v1/aggregations/{id}/rfq': issueRfqSchema,
+  [EVALUATE_ENDPOINT]: evaluateSchema,
+  [QUALIFY_ENDPOINT]: evaluationSchema,
+  [OPEN_ENDPOINT]: openQuotationsSchema,
   'POST /v1/rfqs/{id}/cancel': cancelRfqSchema,
   'PUT /v1/rfqs/{id}/quotations/mine': putQuotationSchema,
   'POST /v1/rfqs/{id}/quotations/mine/withdraw': withdrawQuotationSchema,
@@ -114,11 +178,23 @@ const IDEMPOTENT_COMMANDS: ReadonlySet<string> = new Set([
   'POST /v1/rfqs/{id}/close',
 ]);
 
+const RFQ_BUYER_CHECKS: ReadonlySet<string> = new Set([
+  REVIEW_ENDPOINT,
+  MATRIX_ENDPOINT,
+  'GET /v1/rfqs',
+  'GET /v1/rfqs/{id}',
+  'POST /v1/rfqs/{id}/close',
+  'POST /v1/rfqs/{id}/cancel',
+]);
+
 /**
  * The commands that ask another service before they write, fail closed (ADR-070 § 7): issuing an
  * RFQ asks supplier-service for each invitee's standing (and needs a configured KEK).
  */
 const UPSTREAM_COMMANDS: ReadonlySet<string> = new Set([
+  OPEN_ENDPOINT,
+  EVALUATE_ENDPOINT,
+  QUALIFY_ENDPOINT,
   'POST /v1/aggregations/{id}/rfq',
   // A quotation asks for the supplier's own standing (plan PR 8), and needs a configured KEK.
   'PUT /v1/rfqs/{id}/quotations/mine',
@@ -133,6 +209,8 @@ const REFUSAL_AREA_OF: Record<string, RefusalArea> = {
   'POST /v1/rfqs/{id}/close': 'rfqClose',
   'POST /v1/rfqs/{id}/cancel': 'rfqCancellation',
   'PUT /v1/rfqs/{id}/quotations/mine': 'quotation',
+  [EVALUATE_ENDPOINT]: 'evaluation',
+  [QUALIFY_ENDPOINT]: 'qualification',
   'POST /v1/rfqs/{id}/quotations/mine/withdraw': 'quotation',
 };
 
@@ -210,15 +288,18 @@ const DESCRIPTION =
   'and reaches its threshold (a quantity, never an amount), otherwise its snapshot’s shortfall ' +
   'policy: EXTEND, REFER (a fact only) or CLOSE — before joining the window that follows. A ' +
   'window no demand arrives after is ended on time by the window sweeper, with the same ' +
-  'transition. A READY aggregation may be cancelled with a reason by a role of the RFQ issuer, or an RFQ issued from it: by a person of the buyer, with its procurement ' +
+  'transition. Demand, aggregation and settings routes require a valid deployment profile selecting procurement. ' +
+  'RFQ and quotation routes additionally require rfq. ' +
+  'Otherwise authenticated requests receive 403 FORBIDDEN before any read, command or idempotent replay. ' +
+  'A READY aggregation may be cancelled with a reason by a role of the RFQ issuer, or an RFQ issued from it: by a person of the buyer, with its procurement ' +
   'nature, deadline, frozen criteria and explicit invitations, each invitee’s standing asked of ' +
   'supplier-service at that moment (fail closed). An invited supplier reads the RFQ; it is closed ' +
   'at its deadline by the RFQ close sweeper, or after it by the buyer, and may be cancelled. ' +
   'Each aggregation keeps the settings it opened with. Aggregation never spans organizations (Q-119); ' +
   'only the buyer’s own organization reads or changes its demands, anyone else gets 404. Every ' +
   'change is an event on rasta.procurement.v1 — identifiers, quantities and instants, never a ' +
-  'note, a reason, a label or an amount — and so an audit record. Sealed quotations, evaluation ' +
-  'and purchase orders follow (ADR-070 plan PRs 7 to 14); nothing here moves money.';
+  'note, a reason, a label or an amount — and so an audit record. Two distinct authorized buyers can open a closed RFQ ' +
+  'after verification of its sealed quotations and audit evidence. Opening returns no offer details and moves no money.';
 
 /** Builds the finished document for a booted application. */
 export function buildProcurementOpenApiDocument(app: INestApplication): OpenAPIObject {
@@ -244,11 +325,17 @@ export function buildProcurementOpenApiDocument(app: INestApplication): OpenAPIO
     AggregationController,
     AggregationRfqController,
     RfqController,
+    RfqQualificationController,
+    RfqOpeningController,
     QuotationController,
     AggregationSettingController,
   ],
   providers: [
+    { provide: ProcurementAccess, useValue: {} },
+    { provide: ENV, useValue: {} },
     { provide: DemandService, useValue: {} },
+    { provide: RfqQualificationService, useValue: {} },
+    { provide: RfqOpeningService, useValue: {} },
     { provide: RfqService, useValue: {} },
     { provide: QuotationService, useValue: {} },
     { provide: AggregationSettingService, useValue: {} },
@@ -332,21 +419,51 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         };
       }
 
+      if (key === OPEN_ENDPOINT)
+        operation.responses['202'] = {
+          description: 'Signed proposal for a distinct confirmer',
+          content: { 'application/json': { schema: toJsonSchema(openingProposalSchema) } },
+        };
       for (const [status, description] of Object.entries(ERROR_DESCRIPTIONS)) {
         // A route with no `{id}` names no existing row, so it cannot answer 404.
         if (status === '404' && !path.includes('{id}')) continue;
+        const readError =
+          key === MATRIX_ENDPOINT
+            ? MATRIX_ERRORS[status]
+            : key === REVIEW_ENDPOINT
+              ? REVIEW_ERRORS[status]
+              : undefined;
+        if (readError) {
+          operation.responses[status] = {
+            description: readError,
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
+          };
+          continue;
+        }
         // Only a route with a query, a body or an Idempotency-Key can answer 400 (the id is an
         // opaque string).
         if (status === '400' && !query && !body && !idempotent) continue;
         // 409 and 422 are a command's: a read has no state to move and no rule to refuse.
         if ((status === '409' || status === '422') && !idempotent) continue;
+        const buyerCheck = RFQ_BUYER_CHECKS.has(key);
+        if (buyerCheck && status === '503') {
+          operation.responses[status] = {
+            description:
+              'Identity membership verification unavailable (UPSTREAM_UNAVAILABLE). No buyer response or state transition.',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/ApiError' } } },
+          };
+          continue;
+        }
         // 503 and 504 are a command's that asks another service first.
         if ((status === '503' || status === '504') && !UPSTREAM_COMMANDS.has(key)) continue;
         // 422 is a business rule's: a command with no closed refusal reason has none to answer
         // (recording a setting: its bounds are 400, a stale version 409).
-        if (status === '422' && !REFUSAL_AREA_OF[key]) continue;
+        if (status === '422' && !REFUSAL_AREA_OF[key] && key !== OPEN_ENDPOINT) continue;
         operation.responses[status] ??= {
-          description,
+          description:
+            buyerCheck && status === '403'
+              ? 'Buyer access denied, including excluded roles or bidder membership (CONFLICT_OF_INTEREST).'
+              : description,
           ...(status === '409' && idempotent
             ? { headers: { 'Retry-After': RETRY_AFTER_HEADER } }
             : {}),

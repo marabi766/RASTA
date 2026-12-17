@@ -1,12 +1,21 @@
 'use client';
 
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import Link from 'next/link';
-import { useCallback } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 
-import { Alert, Button, Field, controlClassName } from '@/ui';
+import { Alert, Button, EmptyState, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { formatMoney, toPersianDigits } from '@/lib/format';
+import { formatMoney, toPersianDigits, withoutBidiControls } from '@/lib/format';
 import {
   canonicalQuantity,
   EMPTY_PLACE_ORDER_FORM,
@@ -35,12 +44,138 @@ import { ownText } from '@/lib/own-key';
 
 import { submitPlaceOrder } from './place-order-actions';
 import {
+  maximumQuantity,
+  hasPermittedQuantity,
+  minimumAmountIssue,
+  validOfferPrice,
+} from '../offer-snapshot';
+import {
   IDLE_PLACE_ORDER_FORM,
   withRetryNote,
   type PlaceOrderFormState,
   type UnconfirmedPlaceOrder,
 } from './place-order-form-state';
 import { UnresolvedForm } from '@/app/UnresolvedQuarantine';
+
+// Only a mounted, editable checkout can offer row shortcuts. A retry or a
+// stale snapshot must never let a comparison row replace the original choice.
+interface Choice {
+  version: number;
+  issue: string | null;
+  total: bigint | null;
+}
+
+interface Checkout {
+  choices: ReadonlyMap<string, Choice>;
+  quantity: string;
+  count: string | null;
+  setQuantity: (quantity: string) => void;
+  selected: string;
+  choose: (offerId: string) => void;
+}
+
+// Only called for a canonical count and an offer with a payable minimum.
+function quantityIssue(offer: Offer, count: string): string | null {
+  const units = Number(count);
+  if (units < offer.minimumQuantity) return 'تعداد کمتر از حداقل سفارش است';
+  if (units > offer.availableQuantity) return 'موجودی کافی نیست';
+  if (units > maximumQuantity(offer)) return 'مبلغ سفارش از سقف مجاز بیشتر است';
+  return null;
+}
+
+const ActiveCheckout = createContext<Checkout | null>(null);
+const RegisterCheckout = createContext<((checkout: Checkout | null) => void) | null>(null);
+
+export function OfferSelection({ children }: { children: ReactNode }): React.JSX.Element {
+  const [checkout, register] = useState<Checkout | null>(null);
+  return (
+    <RegisterCheckout.Provider value={register}>
+      <ActiveCheckout.Provider value={checkout}>{children}</ActiveCheckout.Provider>
+    </RegisterCheckout.Provider>
+  );
+}
+
+// Only the canonical count from an editable checkout may travel in the sort URL.
+export function SortQuantity(): React.JSX.Element | null {
+  const checkout = useContext(ActiveCheckout);
+  if (!checkout?.choices.size || checkout.count === null) return null;
+  return <input type="hidden" name="quantity" value={checkout.count} />;
+}
+
+// An unnamed editor outside both forms. Keep the buyer's original digits here.
+export function ComparisonQuantity(): React.JSX.Element | null {
+  const checkout = useContext(ActiveCheckout);
+  if (!checkout?.choices.size) return null;
+  const invalid = checkout.quantity !== '' && checkout.count === null;
+  return (
+    <Field
+      className="my-4 max-w-sm"
+      label="تعداد برای مقایسه"
+      hint="جمع برآوردی هر پیشنهاد را ببینید. همین تعداد برای سفارش استفاده می‌شود."
+      error={
+        invalid
+          ? `عدد صحیح از ۱ تا ${toPersianDigits(String(PLACE_ORDER_LIMITS.quantity.max))} وارد کنید.`
+          : undefined
+      }
+    >
+      {(control) => (
+        <input
+          {...control}
+          inputMode="numeric"
+          autoComplete="off"
+          value={checkout.quantity}
+          onChange={(event) => checkout.setQuantity(event.target.value)}
+          className={controlClassName}
+        />
+      )}
+    </Field>
+  );
+}
+
+export function OfferEstimate({
+  offerId,
+  version,
+}: {
+  offerId: string;
+  version: number;
+}): React.JSX.Element | null {
+  const choice = useContext(ActiveCheckout)?.choices.get(offerId);
+  if (choice?.version !== version || (choice.issue === null && choice.total === null)) return null;
+  return (
+    <div className="mt-1 font-medium">
+      {choice.total === null ? choice.issue : `جمع برآوردی: ${formatMoney(choice.total)}`}
+    </div>
+  );
+}
+
+export function ChooseOffer({
+  offerId,
+  version,
+  leadTimeDays,
+}: {
+  offerId: string;
+  version: number;
+  leadTimeDays: number;
+}): React.JSX.Element | null {
+  const checkout = useContext(ActiveCheckout);
+  const choice = checkout?.choices.get(offerId);
+  if (!checkout || choice?.version !== version) return null;
+  const selected = checkout.selected === offerId;
+  return (
+    <div className="mt-2">
+      <Button
+        type="button"
+        disabled={checkout.quantity !== '' && choice.total === null}
+        tone={selected ? 'primary' : 'secondary'}
+        aria-pressed={selected}
+        onClick={() => checkout.choose(offerId)}
+      >
+        انتخاب پیشنهاد
+        <span className="sr-only"> با تحویل {toPersianDigits(String(leadTimeDays))} روزه</span>
+      </Button>
+    </div>
+  );
+}
 
 /**
  * Placing an order for one offer.
@@ -64,7 +199,10 @@ import { UnresolvedForm } from '@/app/UnresolvedQuarantine';
  */
 
 export interface PlaceOrderFormProps {
+  readonly initialQuantity?: string;
   readonly offers: readonly Offer[];
+  readonly product?: { readonly name: string; readonly sku: string; readonly unit: string };
+  readonly supplierNames?: Readonly<Record<string, string>>;
   /** The signed stamp of each drawn offer's version, by offer id (`server/offer-stamp.ts`). */
   readonly offerStamps: Readonly<Record<string, string>>;
   readonly csrfToken: string;
@@ -96,7 +234,13 @@ export function PlaceOrderForm(props: PlaceOrderFormProps) {
       : null;
   };
   return (
-    <UnresolvedForm source={orderQuarantine} account={binding} scope={productId} restore={restore}>
+    <UnresolvedForm
+      key={props.submissionId}
+      source={orderQuarantine}
+      account={binding}
+      scope={productId}
+      restore={restore}
+    >
       {(restored) => <OrderForm {...props} initial={restored ?? IDLE_PLACE_ORDER_FORM} />}
     </UnresolvedForm>
   );
@@ -140,8 +284,11 @@ function pendingFrom(form: FormData): Omit<UnresolvedOrder, 'savedAt'> | null {
 }
 
 function OrderForm({
+  initialQuantity = '',
   offers,
   offerStamps,
+  product,
+  supplierNames,
   csrfToken,
   submissionId,
   newOrderHref,
@@ -204,6 +351,11 @@ function OrderForm({
     [productId, binding, sessionMaxAgeSeconds],
   );
   const [state, action, pending] = useSlotActionState(send, initial);
+  // Keep missing offers across refusals, only for this page's snapshot.
+  const [missing, setMissing] = useState<ReadonlySet<string>>(() => new Set());
+  if (state.kind === 'NOT_FOUND' && !missing.has(state.values.offerId)) {
+    setMissing(new Set(missing).add(state.values.offerId));
+  }
 
   if (state.kind === 'UNCONFIRMED') {
     return (
@@ -223,15 +375,164 @@ function OrderForm({
     return <OfferChanged state={state} newOrderHref={newOrderHref} />;
   }
 
+  // An empty catalogue rules out a fresh order, never a replay of a prior send.
+  if (offers.length === 0) {
+    return (
+      <EmptyState
+        title="پیشنهادی برای سفارش نیست"
+        description="برای ثبت سفارش، قیمت واحد باید بیشتر از صفر و حداقل سفارش در محدودهٔ موجودی و سقف مجاز باشد. تأمین‌کننده باید از سازمانی دیگر باشد و صلاحیت فعال تأمین کالا داشته باشد."
+      />
+    );
+  }
+
   const kept = state.kind === 'INVALID' || state.kind === 'NOT_FOUND';
-  const values: PlaceOrderFormValues = kept ? state.values : EMPTY_PLACE_ORDER_FORM;
+  const freshValues =
+    state.kind === 'IDLE'
+      ? { ...EMPTY_PLACE_ORDER_FORM, quantity: initialQuantity }
+      : EMPTY_PLACE_ORDER_FORM;
+  const values: PlaceOrderFormValues = kept ? state.values : freshValues;
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
   const currentSubmissionId = kept ? state.submissionId : submissionId;
 
   return (
-    <form action={action} aria-labelledby="place-order-heading" className="flex flex-col gap-4">
+    <OrderEntry
+      key={`${state.kind}:${currentSubmissionId}:${values.offerId}`}
+      action={action}
+      pending={pending}
+      state={state}
+      values={values}
+      errors={errors}
+      missing={missing}
+      newOrderHref={newOrderHref}
+      offers={offers}
+      offerStamps={offerStamps}
+      product={product}
+      supplierNames={supplierNames}
+      csrfToken={csrfToken}
+      submissionId={currentSubmissionId}
+    />
+  );
+}
+
+function OrderEntry({
+  action,
+  pending,
+  state,
+  values,
+  errors,
+  missing,
+  newOrderHref,
+  offers,
+  offerStamps,
+  product,
+  supplierNames,
+  csrfToken,
+  submissionId,
+}: {
+  action: (form: FormData) => void;
+  pending: boolean;
+  state: PlaceOrderFormState;
+  values: PlaceOrderFormValues;
+  errors: Partial<Record<'offerId' | 'quantity' | 'offerStamp', string>>;
+  missing: ReadonlySet<string>;
+  newOrderHref: string;
+  offers: readonly Offer[];
+  offerStamps: Readonly<Record<string, string>>;
+  product?: PlaceOrderFormProps['product'];
+  supplierNames?: PlaceOrderFormProps['supplierNames'];
+  csrfToken: string;
+  submissionId: string;
+}) {
+  const [offerId, setOfferId] = useState(values.offerId);
+  const [quantity, setQuantity] = useState(values.quantity);
+  const [mismatched, setMismatched] = useState(false);
+  const offer = offers.find((item) => item.id === offerId);
+  const count = canonicalQuantity(quantity);
+  const priceValid = offer !== undefined && validOfferPrice(offer);
+  const unavailable = !offer || missing.has(offerId) || !hasPermittedQuantity(offer);
+  // Stock can change without a new price version. A refusal without a field
+  // gives us no verified replacement limits (and can also mean a used key).
+  const needsRefresh = mismatched || (state.kind === 'INVALID' && state.message !== null);
+  const stamp = offer ? ownText(offerStamps, offer.id) : undefined;
+  const inRange = !unavailable && count !== null && quantityIssue(offer, count) === null;
+  const rangeHint =
+    !needsRefresh && !unavailable
+      ? `عدد صحیح از ${toPersianDigits(String(offer.minimumQuantity))} تا ${toPersianDigits(String(maximumQuantity(offer)))} وارد کنید.`
+      : undefined;
+  const quantityError =
+    offerId === values.offerId && quantity === values.quantity ? errors.quantity : undefined;
+  const rangeError = !quantityError && quantity !== '' && !inRange ? rangeHint : undefined;
+  const ready =
+    !needsRefresh &&
+    inRange &&
+    priceValid &&
+    !!stamp &&
+    stamp.length <= PLACE_ORDER_LIMITS.offerStamp.max;
+  const total = ready ? BigInt(offer.unitPriceMinor) * BigInt(count) : null;
+  const valid = total !== null && total > 0n && total <= MAX_AMOUNT_MINOR;
+
+  const register = useContext(RegisterCheckout);
+  const selectRef = useRef<HTMLSelectElement>(null);
+  useLayoutEffect(() => {
+    if (!register || pending || needsRefresh) return;
+    const choices = new Map<string, Choice>();
+    for (const item of offers) {
+      const signed = ownText(offerStamps, item.id);
+      if (
+        signed &&
+        signed.length <= PLACE_ORDER_LIMITS.offerStamp.max &&
+        !missing.has(item.id) &&
+        hasPermittedQuantity(item)
+      ) {
+        const issue = count === null ? null : quantityIssue(item, count);
+        const total = count !== null && !issue ? BigInt(item.unitPriceMinor) * BigInt(count) : null;
+        choices.set(item.id, { version: item.version, issue, total });
+      }
+    }
+    register({
+      choices,
+      quantity,
+      count,
+      setQuantity,
+      selected: offerId,
+      choose(id) {
+        const choice = choices.get(id);
+        if (!choice || (quantity !== '' && choice.total === null)) return;
+        setOfferId(id);
+        selectRef.current?.focus();
+      },
+    });
+    return () => register(null);
+  }, [register, pending, needsRefresh, offers, offerStamps, missing, offerId, quantity, count]);
+
+  return (
+    <form
+      action={action}
+      onReset={() => setOfferId(values.offerId)}
+      onSubmit={(event) => {
+        // A missing or malformed count can only reach local field validation.
+        if (pending || needsRefresh || unavailable || (count !== null && !valid)) {
+          event.preventDefault();
+          return;
+        }
+        // A browser can restore controls without firing change. Never dispatch
+        // a different line or stamp from the one behind the visible estimate.
+        const form = new FormData(event.currentTarget);
+        if (
+          form.get(SUBMISSION_FIELD) !== submissionId ||
+          form.get('offerId') !== offerId ||
+          form.get('quantity') !== quantity ||
+          form.get(offerStampField(offerId)) !== stamp
+        ) {
+          event.preventDefault();
+          setMismatched(true);
+        }
+      }}
+      aria-labelledby="place-order-heading"
+      className="flex min-w-0 flex-col gap-4"
+    >
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
-      <input type="hidden" name={SUBMISSION_FIELD} value={currentSubmissionId} />
+      <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
       {/* What the page drew, per offer: the action sends the chosen offer's version from it. */}
       {offers.map((offer) => (
         <input
@@ -246,51 +547,163 @@ function OrderForm({
         ثبت سفارش
       </h3>
       <p className="text-sm text-content-muted">
-        سفارش فقط با همان قیمتی ثبت می‌شود که در این صفحه می‌بینید؛ اگر تأمین‌کننده پس از باز شدن
-        صفحه قیمت را تغییر دهد، سفارش ثبت نمی‌شود و پیشنهاد را دوباره می‌بینید. پلتفرم به بانک واقعی
-        وصل نیست: وجه سفارش از موجودی کیف پول شبیه‌سازی‌شدهٔ سازمان شما نگه داشته می‌شود و سفارش تا
-        پذیرش تأمین‌کننده قطعی نیست.
+        سفارش فقط با قیمت و زمان تحویلی که در این صفحه می‌بینید ثبت می‌شود. اگر تأمین‌کننده یکی از
+        این دو را تغییر دهد، باید پیشنهاد را دوباره بررسی کنید. پلتفرم به بانک واقعی وصل نیست: وجه
+        سفارش از موجودی کیف پول شبیه‌سازی‌شدهٔ سازمان شما نگه داشته می‌شود و سفارش تا پذیرش
+        تأمین‌کننده قطعی نیست.
       </p>
 
       <FormBanner state={state} />
+      {mismatched ? (
+        <Alert tone="warning">اطلاعات فرم با خلاصهٔ سفارش یکسان نیست. درخواست ارسال نشد.</Alert>
+      ) : null}
+      {needsRefresh || state.kind === 'NOT_FOUND' ? (
+        <div className="flex flex-wrap gap-4 text-sm">
+          {needsRefresh ? (
+            <Link href="/orders" className="underline">
+              فهرست سفارش‌ها
+            </Link>
+          ) : null}
+          <a href={newOrderHref} className="underline">
+            دیدن دوبارهٔ پیشنهادها
+          </a>
+        </div>
+      ) : null}
 
-      <Field label="پیشنهاد" required error={errors.offerId}>
+      <Field
+        label="پیشنهاد"
+        required
+        error={offerId === values.offerId ? errors.offerId : undefined}
+        className="min-w-0"
+      >
         {(control) => (
           <select
-            // Keyed by its default: a select reads `defaultValue` only at mount (docs/16 § ۱۶٫۱).
-            key={values.offerId}
             {...control}
+            ref={selectRef}
             name="offerId"
-            defaultValue={values.offerId}
-            className={controlClassName}
+            disabled={pending || needsRefresh}
+            value={offerId}
+            onChange={(event) => setOfferId(event.target.value)}
+            className={`min-w-0 ${controlClassName}`}
           >
             <option value="" disabled>
               انتخاب کنید
             </option>
-            {offers.map((offer) => (
-              <option key={offer.id} value={offer.id}>
-                {`${offer.supplierOrganizationId} — ${formatMoney(offer.unitPriceMinor)} — کمینه ${toPersianDigits(String(offer.minimumQuantity))} — موجودی ${toPersianDigits(String(offer.availableQuantity))}`}
-              </option>
-            ))}
+            {offers.map((item) => {
+              const reason = missing.has(item.id)
+                ? 'دیگر در دسترس نیست'
+                : !hasPermittedQuantity(item)
+                  ? (minimumAmountIssue(item) ?? 'تعداد مجاز برای سفارش ندارد')
+                  : null;
+              const price = validOfferPrice(item)
+                ? formatMoney(item.unitPriceMinor)
+                : 'قیمت نامعتبر';
+              const minimum = toPersianDigits(String(item.minimumQuantity));
+              const available = toPersianDigits(String(item.availableQuantity));
+              const delivery = toPersianDigits(String(item.leadTimeDays));
+              const details =
+                reason ??
+                `${price} — تحویل ${delivery} روز — کمینه ${minimum} — موجودی ${available}`;
+              const name = ownText(supplierNames ?? {}, item.supplierOrganizationId);
+              const supplier = name
+                ? `${name} — ${item.supplierOrganizationId}`
+                : item.supplierOrganizationId;
+              return (
+                <option key={item.id} value={item.id} disabled={reason !== null}>
+                  {`${withoutBidiControls(supplier)} — ${details}`}
+                </option>
+              );
+            })}
           </select>
         )}
       </Field>
 
-      <Field label="تعداد" required error={errors.quantity}>
+      <Field
+        label="تعداد"
+        required
+        hint={rangeError ? undefined : rangeHint}
+        error={quantityError ?? rangeError}
+      >
         {(control) => (
           <input
             {...control}
             name="quantity"
+            disabled={pending || needsRefresh}
             inputMode="numeric"
             autoComplete="off"
-            defaultValue={values.quantity}
+            value={quantity}
+            onChange={(event) => setQuantity(event.target.value)}
             className={controlClassName}
           />
         )}
       </Field>
 
+      <section
+        aria-labelledby="order-summary-heading"
+        aria-live="polite"
+        className="min-w-0 wrap-anywhere rounded-md border border-border p-4 text-sm"
+      >
+        <h4 id="order-summary-heading" className="font-medium">
+          خلاصهٔ سفارش
+        </h4>
+        {product ? (
+          <p>
+            کالا: <IsolatedText>{product.name}</IsolatedText> — کد کالا:{' '}
+            <Identifier>{product.sku}</Identifier> — واحد:{' '}
+            <IsolatedText>{product.unit}</IsolatedText>
+          </p>
+        ) : null}
+        {offer && !needsRefresh && !unavailable ? (
+          <>
+            <p>
+              تأمین‌کننده:{' '}
+              <IsolatedText>
+                {ownText(supplierNames ?? {}, offer.supplierOrganizationId) ??
+                  'نام تأمین‌کننده در دسترس نیست'}
+              </IsolatedText>{' '}
+              — شناسه: <Identifier>{offer.supplierOrganizationId}</Identifier>
+            </p>
+            <p>
+              قیمت واحد پیشنهاد:{' '}
+              {priceValid ? formatMoney(offer.unitPriceMinor) : 'نامعتبر یا در دسترس نیست'}
+            </p>
+            <p>زمان تحویل: {toPersianDigits(String(offer.leadTimeDays))} روز</p>
+            <p>
+              کمینه: {toPersianDigits(String(offer.minimumQuantity))} — موجودی اعلام‌شده:{' '}
+              {toPersianDigits(String(offer.availableQuantity))}
+            </p>
+          </>
+        ) : null}
+        {needsRefresh ? (
+          <p>پیش از ثبت سفارش، پیشنهادها را دوباره ببینید.</p>
+        ) : valid ? (
+          <>
+            <p>
+              تعداد: {toPersianDigits(count ?? '')}{' '}
+              {product && <IsolatedText>{product.unit}</IsolatedText>}
+            </p>
+            <p>جمع برآوردی: {formatMoney(total)}</p>
+            <p>موجودی و شرایط هنگام ثبت دوباره توسط سامانه بررسی می‌شود.</p>
+          </>
+        ) : total === 0n ? (
+          <p>مبلغ سفارش باید بیشتر از صفر باشد. پیشنهاد دیگری انتخاب کنید.</p>
+        ) : total !== null ? (
+          <p>مبلغ سفارش از سقف مجاز بیشتر است. تعداد را کاهش دهید یا پیشنهاد دیگری انتخاب کنید.</p>
+        ) : (
+          <p>
+            {unavailable && offer && priceValid
+              ? 'این پیشنهاد در دسترس نیست؛ پیشنهاد دیگری انتخاب کنید.'
+              : !offer
+                ? 'برای دیدن برآورد، پیشنهاد و تعداد را انتخاب کنید.'
+                : !priceValid || !stamp
+                  ? 'قیمت یا اطلاعات پیشنهاد معتبر نیست؛ صفحه را تازه کنید.'
+                  : 'برای دیدن برآورد، تعداد مجاز را وارد کنید.'}
+          </p>
+        )}
+      </section>
+
       <div>
-        <Button type="submit" disabled={pending}>
+        <Button type="submit" disabled={pending || !valid}>
           {pending ? 'در حال ثبت…' : 'ثبت سفارش'}
         </Button>
       </div>
@@ -380,8 +793,7 @@ function OfferChanged({
 }
 
 /**
- * Sent, maybe placed, not confirmed. The service stores its idempotency answer
- * after the order's transaction, so even a 5xx can follow a committed order —
+ * Sent, maybe placed, not confirmed. A response can be lost after commit —
  * this never says "not placed". The retry re-sends the kept values under the kept
  * submission id (the service replays or completes the first request); starting a
  * new order is a separate, labelled action and the only one that mints a new id.
@@ -408,7 +820,8 @@ function UnconfirmedOrder({
   // A restored order from another login, or a call the gate refused because the
   // session ended: its id cannot be sent now, and sending it after a re-login is
   // not an option either (the id is bound to the old login).
-  const canRetry = !state.viewOnly && !state.sessionEnded;
+  const canRetry = !state.viewOnly && !state.sessionEnded && state.values.offerStamp !== '';
+  const canStartNew = !pending && offers.length > 0;
   return (
     <form action={action} aria-labelledby="place-order-heading" className="flex flex-col gap-4">
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
@@ -450,7 +863,12 @@ function UnconfirmedOrder({
           ببینید؛ ممکن است سفارش ثبت شده باشد.
         </Alert>
       ) : null}
-      {state.viewOnly ? (
+      {state.values.offerStamp === '' ? (
+        <Alert tone="warning">
+          اطلاعات پیشنهاد اولیه برای ارسال دوباره کافی نیست. پیش از ثبت سفارش تازه، فهرست سفارش‌ها
+          را ببینید.
+        </Alert>
+      ) : state.viewOnly ? (
         <Alert tone="warning">
           این سفارش در نشست پیشین فرستاده شده بود و از این نشست نمی‌توان آن را دوباره فرستاد. پیش از
           ثبت سفارش تازه، فهرست سفارش‌ها را ببینید.
@@ -460,6 +878,12 @@ function UnconfirmedOrder({
         {offer ? `${offer.supplierOrganizationId} — ` : ''}
         تعداد {toPersianDigits(state.values.quantity)}
       </p>
+      {canRetry ? (
+        <p className="text-sm text-content-muted">
+          درخواست با همان نسخهٔ پیشنهاد و تعداد اولیه فرستاده می‌شود. اگر سفارش ثبت شود، ممکن است
+          مبلغ آن از کیف پول شبیه‌سازی‌شدهٔ سازمان نگه داشته شود. سامانه به بانک واقعی وصل نیست.
+        </p>
+      ) : null}
       <div className="flex flex-wrap gap-2">
         {canRetry ? (
           <Button type="submit" disabled={pending}>
@@ -467,19 +891,23 @@ function UnconfirmedOrder({
           </Button>
         ) : null}
         {/* A full navigation: the page mints a fresh submission id. Forgets the unresolved order first. */}
-        <a
-          href={newOrderHref}
-          {...setAsideOnOpen(onStartNew)}
-          className="underline self-center text-sm"
-        >
-          شروع سفارش تازه
-        </a>
+        {canStartNew ? (
+          <a
+            href={newOrderHref}
+            {...setAsideOnOpen(onStartNew)}
+            className="underline self-center text-sm"
+          >
+            شروع سفارش تازه
+          </a>
+        ) : null}
       </div>
       <p className="text-sm text-content-muted">
         {canRetry
           ? '«ارسال دوباره» همان درخواست را با همان شناسهٔ ارسال می‌فرستد و ممکن است سفارش پیشین را برگرداند، اما این تضمین نیست؛ فهرست سفارش‌ها مرجع است. '
           : 'فهرست سفارش‌ها مرجع است. '}
-        «شروع سفارش تازه» درخواست جدیدی است.
+        {canStartNew
+          ? '«شروع سفارش تازه» درخواست جدیدی است و ممکن است به ثبت سفارش تکراری بینجامد.'
+          : null}
       </p>
     </form>
   );

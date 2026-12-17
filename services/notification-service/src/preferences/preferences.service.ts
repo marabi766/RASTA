@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { RastaError } from '@rasta/nest-common';
 import { resolveActor } from '../access/access';
-import { ruleForKey } from '../rules/rules';
+import { type ActiveRules, type NotificationRule } from '../rules/rules';
 import { CHANNEL_DEFAULTS } from './defaults';
 import { isOverridable, resolvePreference, type Channel } from './precedence';
 import { PreferencesRepository } from './preferences.repository';
@@ -58,7 +58,16 @@ export interface PreferenceView {
 
 @Injectable()
 export class PreferencesService {
-  constructor(private readonly repository: PreferencesRepository) {}
+  private readonly rulesByKey: ReadonlyMap<string, NotificationRule>;
+  private readonly activeRuleKeys: readonly string[];
+
+  constructor(
+    private readonly repository: PreferencesRepository,
+    rules: ActiveRules,
+  ) {
+    this.rulesByKey = new Map(Array.from(rules.values(), (rule) => [rule.ruleKey, rule]));
+    this.activeRuleKeys = [...this.rulesByKey.keys()];
+  }
 
   /**
    * The caller's quiet window (NTF-004).
@@ -105,7 +114,7 @@ export class PreferencesService {
 
   async listOwn(): Promise<{ preferences: PreferenceView[] }> {
     const actor = resolveActor();
-    const rows = await this.repository.listOwn(actor);
+    const rows = await this.repository.listOwn(actor, this.activeRuleKeys);
     return {
       preferences: rows.map((row) => ({
         scope: row.scope,
@@ -131,70 +140,39 @@ export class PreferencesService {
     const actor = resolveActor();
 
     for (const preference of preferences) {
-      if (preference.enabled) continue;
-      this.assertMayDisable(preference);
+      if (preference.scope !== 'RULE') continue;
+      const rule = this.requireActiveRule(preference.scopeKey);
+      if (!preference.enabled && !isOverridable(rule, preference.channel)) {
+        throw RastaError.businessRule(
+          `${rule.ruleKey} is a mandatory notification and cannot be turned off on ${preference.channel}`,
+          { rule: 'MANDATORY_NOTIFICATION', ruleKey: rule.ruleKey, channel: preference.channel },
+        );
+      }
     }
 
-    await this.repository.replaceOwn(actor, preferences);
+    await this.repository.replaceOwn(actor, preferences, this.activeRuleKeys);
     return this.listOwn();
   }
 
   async effective(query: EffectiveQuery): Promise<EffectivePreferenceView> {
     const actor = resolveActor();
-    const rule = ruleForKey(query.ruleKey);
-    // Not logged: an unrecognised key is whatever the client typed — the query
-    // carries it, and a token pasted there would reach the log (S-09).
-    if (!rule) throw RastaError.notFound('NotificationRule');
-
-    const facts = {
-      ruleKey: rule.ruleKey,
-      category: rule.category,
-      classification: rule.classification,
-      severity: rule.severity,
-      mandatoryChannels: rule.mandatoryChannels,
-    };
-
-    const rows = await this.repository.listOwn(actor);
-    const decision = resolvePreference(rows, facts, query.channel, CHANNEL_DEFAULTS);
+    const rule = this.requireActiveRule(query.ruleKey);
+    const rows = await this.repository.listOwn(actor, this.activeRuleKeys);
+    const decision = resolvePreference(rows, rule, query.channel, CHANNEL_DEFAULTS);
 
     return {
       ruleKey: rule.ruleKey,
       channel: query.channel,
       enabled: decision.enabled,
       decidedBy: decision.layer,
-      overridable: isOverridable(facts, query.channel),
+      overridable: isOverridable(rule, query.channel),
     };
   }
 
-  /**
-   * Refuses to store an opt-out the ladder would ignore.
-   *
-   * A `RULE`-scoped row names one rule, so the answer is exact. A `CATEGORY` or
-   * `GLOBAL` row covers rules that do not exist yet, so it is refused only when
-   * a rule it covers *today* is mandatory on that channel — a broad preference
-   * is a reasonable thing to express, and the ladder already lets the platform
-   * policy win over it for the individual rules that need it.
-   */
-  private assertMayDisable(preference: PreferenceInput): void {
-    if (preference.scope !== 'RULE') return;
-
-    const rule = ruleForKey(preference.scopeKey as string);
-    // Not logged, as in `effective`: the unrecognised key is the client's text.
+  private requireActiveRule(key: string | null | undefined): NotificationRule {
+    const rule = key ? this.rulesByKey.get(key) : undefined;
+    // Keep paused and unknown keys indistinguishable and out of logs (S-09).
     if (!rule) throw RastaError.notFound('NotificationRule');
-
-    const facts = {
-      ruleKey: rule.ruleKey,
-      category: rule.category,
-      classification: rule.classification,
-      severity: rule.severity,
-      mandatoryChannels: rule.mandatoryChannels,
-    };
-
-    if (!isOverridable(facts, preference.channel)) {
-      throw RastaError.businessRule(
-        `${rule.ruleKey} is a mandatory notification and cannot be turned off on ${preference.channel}`,
-        { rule: 'MANDATORY_NOTIFICATION', ruleKey: rule.ruleKey, channel: preference.channel },
-      );
-    }
+    return rule;
   }
 }

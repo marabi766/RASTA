@@ -279,7 +279,13 @@ describe('a known event with a malformed payload, through the real EventConsumer
     async (eventName, payload, issues) => {
       const { prisma, touched } = untouchablePrisma();
       const { deliver, dlq, lines } = deliverThrough(
-        (build) => new RewardTriggerConsumer(build, prisma, {} as RewardService, {} as SourceFacts),
+        (build) =>
+          new RewardTriggerConsumer(
+            build,
+            prisma,
+            { grantsEnabled: true } as RewardService,
+            {} as SourceFacts,
+          ),
         envelope(eventName, payload),
       );
 

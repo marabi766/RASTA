@@ -36,7 +36,7 @@ export const WAIT_TRANSACTION_SLACK_MS = 2_000;
  */
 export const REFRESH_TRANSACTION_TIMEOUT_MS = 30_000;
 
-export function assetOperationBudgets(env: AssetEnv): readonly OperationBudget[] {
+export function assetOperationBudgets(env: Omit<AssetEnv, 'profile'>): readonly OperationBudget[] {
   return [
     // Every HTTP write, the insurance sweep, a non-replayed delivery, and the
     // transfer-landed question (its 3 s lock_timeout inside one of these).

@@ -57,7 +57,7 @@ async function bootstrap(): Promise<void> {
     { service: SERVICE_NAME, runtimeVariable: 'DATABASE_URL_ECONOMIC' },
   );
 
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule.forRoot(env), {
     // Nest's own logger is replaced by pino at the module level; this keeps
     // bootstrap noise out of the structured stream.
     logger: bootstrapLogger(env, SERVICE_NAME),

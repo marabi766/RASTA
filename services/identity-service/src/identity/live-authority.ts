@@ -1,10 +1,4 @@
-import {
-  GLOBAL_ROLES,
-  RastaError,
-  assertRolesAdmitted,
-  getContext,
-  type PlatformRole,
-} from '@rasta/nest-common';
+import { RastaError, assertRolesAdmitted, getContext, rolesForRequest } from '@rasta/nest-common';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { IdentityRepository } from './identity.repository';
 
@@ -43,7 +37,7 @@ import type { IdentityRepository } from './identity.repository';
  * the database has nothing to re-read: its authority stays the token's, and a
  * realm role removed in Keycloak keeps working until the token expires — the
  * residual window #381 narrows. The live roles therefore are the live
- * membership's roles plus the token's global roles (`GLOBAL_ROLES`), exactly
+ * membership's allowlisted tenant roles plus the token's global roles, exactly
  * the union a request's roles are built from (ADR-060 § 4).
  *
  * ## Who is checked
@@ -94,11 +88,15 @@ export async function liveAuthority(
     throw RastaError.forbidden('Only a signed-in user may administer identity');
   }
 
-  const global = context.roles.filter((role) => GLOBAL_ROLES.includes(role as PlatformRole));
-  const held = context.organizationId
-    ? await repository.findLiveRoles(tx, context.userId, context.organizationId, now)
-    : null;
-  const roles = [...new Set([...(held ?? []), ...global])];
+  const { organizationId } = context;
+  const byOrganization = new Map<string, readonly string[]>();
+  if (organizationId) {
+    const held = await repository.findLiveRoles(tx, context.userId, organizationId, now);
+    if (held) byOrganization.set(organizationId, held);
+  }
+  // Apply the guard's allowlists again. A stored SYSTEM_ADMIN cannot confer
+  // realm authority, and stale tenant roles in the token cannot survive here.
+  const roles = rolesForRequest(organizationId, { byOrganization, dropped: 0 }, context.roles);
 
   // The predicate `RolesGuard` applies to the token, applied to the live
   // roles: the oversight role's denial first — `AUDITOR` beside an admin role

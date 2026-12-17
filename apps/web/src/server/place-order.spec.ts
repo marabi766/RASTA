@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { signedPlacement } from '@/test/order-placement';
 import {
   PLACE_ORDER_FIELD_MAPPING,
   canPlaceOrder,
@@ -10,6 +11,7 @@ import {
   placeOrderRequest,
 } from './place-order';
 import { EMPTY_PLACE_ORDER_FORM, OFFER_CHANGED_MESSAGE } from '@/lib/place-order-fields';
+import { drawnOffer, stampOffer } from './offer-stamp';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -32,7 +34,12 @@ Object.assign(process.env, {
   WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
 });
 
-const SESSION = { accessToken: ACCESS_TOKEN_VALUE, organizationId: 'ORG-DEH-0001' } as WebSession;
+const SESSION = {
+  subject: 'user-1',
+  csrfToken: 'test-login',
+  accessToken: ACCESS_TOKEN_VALUE,
+  organizationId: 'ORG-DEH-0001',
+} as WebSession;
 const SUBMISSION = 'sub_AAAAAAAAAAAAAAAAAAAA';
 
 function form(fields: Record<string, string>): FormData {
@@ -149,10 +156,41 @@ function jsonResponse(status: number, body: unknown, headers: Record<string, str
   });
 }
 
-const REQUEST = { lines: [{ offerId: 'OFR_1', offerVersion: 2, quantity: 3 }] };
+const REQUEST = { lines: [{ offerId: 'OFR_1', offerVersion: 2, quantity: 3 }] } as const;
+const LINE = {
+  ...REQUEST.lines[0],
+  id: 'OLN_00000000000000000000000001',
+  productId: 'PRD_TEST',
+  productName: 'قطعهٔ آزمایشی',
+  currency: 'IRR',
+  unitPriceMinor: '3002399751580331',
+  lineTotalMinor: '9007199254740993',
+};
+const ORDER_ID = 'ORD_00000000000000000000000001';
+const VIEW = {
+  id: ORDER_ID,
+  status: 'PENDING',
+  buyerOrganizationId: SESSION.organizationId,
+  supplierOrganizationId: 'ORG-TEST-SUPPLIER',
+  currency: 'IRR',
+  totalAmountMinor: LINE.lineTotalMinor,
+  lines: [LINE],
+  placedBy: 'test-buyer',
+  createdAt: '2026-01-01T00:00:00.000Z',
+};
 
-function send(fetchImpl: jest.Mock) {
-  return placeOrder(SESSION, REQUEST, SUBMISSION, fetchImpl as unknown as typeof fetch);
+const RECEIPT = signedPlacement(SESSION, SUBMISSION, REQUEST, VIEW);
+
+function send(fetchImpl: jest.Mock, session: WebSession = SESSION): ReturnType<typeof placeOrder> {
+  const token = stampOffer(SESSION, {
+    ...LINE,
+    id: LINE.offerId,
+    version: LINE.offerVersion,
+    supplierOrganizationId: RECEIPT.supplierOrganizationId,
+  });
+  const drawn = drawnOffer(SESSION, token, LINE.offerId);
+  if (!drawn) throw new Error('Invalid test stamp');
+  return placeOrder(session, REQUEST, SUBMISSION, drawn, fetchImpl as unknown as typeof fetch);
 }
 
 function problem(status: number, code: string, message: string, details?: unknown[]) {
@@ -166,7 +204,7 @@ function problem(status: number, code: string, message: string, details?: unknow
 
 describe('what reaches the gateway', () => {
   it('posts the body to /v1/orders with the submission id as Idempotency-Key', async () => {
-    const fetchImpl = jest.fn(async () => jsonResponse(201, { id: 'ORD_1', status: 'PENDING' }));
+    const fetchImpl = jest.fn(async () => jsonResponse(201, RECEIPT));
     const result = await send(fetchImpl);
 
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
@@ -174,11 +212,15 @@ describe('what reaches the gateway', () => {
     expect(init.method).toBe('POST');
     expect((init.headers as Record<string, string>)['idempotency-key']).toBe(SUBMISSION);
     expect(JSON.parse(String(init.body))).toEqual(REQUEST);
-    expect(result).toMatchObject({ kind: 'CREATED', data: { id: 'ORD_1' } });
+    expect(result).toEqual({
+      kind: 'CREATED',
+      data: { id: RECEIPT.id },
+      correlationId: expect.any(String),
+    });
   });
 
   it('sends the same key on a retry, so a retry is the service’s replay and not a second order', async () => {
-    const fetchImpl = jest.fn(async () => jsonResponse(201, { id: 'ORD_1' }));
+    const fetchImpl = jest.fn(async () => jsonResponse(201, RECEIPT));
     await send(fetchImpl);
     await send(fetchImpl);
     const keys = fetchImpl.mock.calls.map(
@@ -186,6 +228,118 @@ describe('what reaches the gateway', () => {
     );
     expect(keys.map((h) => h['idempotency-key'])).toEqual([SUBMISSION, SUBMISSION]);
   });
+
+  it('keeps the result unresolved when the terms were drawn for another buyer', async () => {
+    const fetchImpl = jest.fn(async () => jsonResponse(201, RECEIPT));
+    expect(await send(fetchImpl, { ...SESSION, subject: 'user-2' })).toMatchObject({
+      kind: 'UNKNOWN_OUTCOME',
+    });
+  });
+
+  it('retries the same body and key until the receipt matches the pinned buyer after refresh', async () => {
+    const refreshed = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG-OTHER', [], {
+        org_ids: ['ORG-DEH-0001', 'ORG-OTHER'],
+        org_roles: ['ORG-DEH-0001:ORGANIZATION_ADMIN', 'ORG-OTHER:ORGANIZATION_ADMIN'],
+      }),
+    };
+    const refreshedReceipt = signedPlacement(refreshed, SUBMISSION, REQUEST, VIEW);
+    const fetchImpl = jest
+      .fn<Promise<Response>, [string, RequestInit]>()
+      .mockResolvedValueOnce(
+        jsonResponse(201, { ...refreshedReceipt, buyerOrganizationId: 'ORG-OTHER' }),
+      )
+      .mockResolvedValueOnce(jsonResponse(201, refreshedReceipt));
+    const first = await send(fetchImpl, refreshed);
+    const firstHeaders = fetchImpl.mock.calls[0]?.[1].headers as Record<string, string>;
+    expect(firstHeaders['x-correlation-id']).toEqual(expect.any(String));
+    expect(first).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: firstHeaders['x-correlation-id'],
+    });
+    expect(await send(fetchImpl, refreshed)).toMatchObject({
+      kind: 'CREATED',
+      data: { id: RECEIPT.id },
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchImpl.mock.calls) {
+      expect(init.headers).toMatchObject({
+        'x-organization-id': SESSION.organizationId,
+        'idempotency-key': SUBMISSION,
+      });
+      expect(JSON.parse(String(init.body))).toEqual(REQUEST);
+    }
+  });
+});
+
+describe('placement receipts', () => {
+  it.each([
+    ['id alone', { id: RECEIPT.id }],
+    ['missing proof', { ...RECEIPT, placementProof: undefined }],
+    ['short proof', { ...RECEIPT, placementProof: RECEIPT.placementProof.slice(2) }],
+    ['non-hex proof', { ...RECEIPT, placementProof: 'x'.repeat(64) }],
+    ['raw key as proof', { ...RECEIPT, placementProof: SUBMISSION }],
+    [
+      'another key',
+      {
+        ...RECEIPT,
+        placementProof: signedPlacement(SESSION, 'sub_BBBBBBBBBBBBBBBBBBBB', REQUEST, VIEW)
+          .placementProof,
+      },
+    ],
+    ['proof copied to another order', { ...RECEIPT, id: 'ORD_00000000000000000000000002' }],
+    ['invalid order id', { ...RECEIPT, id: '..' }],
+    ['failed order', { ...RECEIPT, status: 'FAILED' }],
+    ['missing buyer', { ...RECEIPT, buyerOrganizationId: undefined }],
+    ['self order', { ...RECEIPT, supplierOrganizationId: SESSION.organizationId }],
+    [
+      'padded supplier',
+      { ...RECEIPT, supplierOrganizationId: RECEIPT.supplierOrganizationId + ' ' },
+    ],
+    ['no lines', { ...RECEIPT, lines: [] }],
+    ['extra line', { ...RECEIPT, lines: [LINE, LINE], totalAmountMinor: '18014398509481986' }],
+    [
+      'unsupported currency',
+      { ...RECEIPT, currency: 'USD', lines: [{ ...LINE, currency: 'USD' }] },
+    ],
+    ['wrong order currency', { ...RECEIPT, currency: 'USD' }],
+    ['negative total', { ...RECEIPT, totalAmountMinor: '-1' }],
+    ['numeric total', { ...RECEIPT, totalAmountMinor: 9007199254740992 }],
+    ['order off by one above safe precision', { ...RECEIPT, totalAmountMinor: '9007199254740992' }],
+  ])('does not confirm %s', async (_label, receipt) => {
+    expect(await send(jest.fn(async () => jsonResponse(201, receipt)))).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it.each([
+    ['another offer', { offerId: 'OFR_OTHER' }],
+    ['a padded product', { productId: ' ' + LINE.productId }],
+    ['another version', { offerVersion: 3 }],
+    ['no version', { offerVersion: undefined }],
+    ['another quantity', { quantity: 1, lineTotalMinor: LINE.unitPriceMinor }],
+    ['fractional quantity', { quantity: 1.5 }],
+    ['wrong line currency', { currency: 'USD' }],
+    ['noncanonical price', { unitPriceMinor: '0' + LINE.unitPriceMinor }],
+    ['fractional price', { unitPriceMinor: '1.5' }],
+    ['numeric price', { unitPriceMinor: 3002399751580331 }],
+    ['zero value', { unitPriceMinor: '0', lineTotalMinor: '0' }],
+    ['negative value', { unitPriceMinor: '-1', lineTotalMinor: '-3' }],
+    ['overflow', { unitPriceMinor: '4000000000000000000', lineTotalMinor: '12000000000000000000' }],
+    ['line off by one above safe precision', { lineTotalMinor: '9007199254740992' }],
+  ])(
+    'does not confirm a line with %s even when its total matches the order',
+    async (_label, change) => {
+      const line = { ...LINE, ...change };
+      const receipt = { ...RECEIPT, lines: [line], totalAmountMinor: line.lineTotalMinor };
+      expect(await send(jest.fn(async () => jsonResponse(201, receipt)))).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    },
+  );
 });
 
 describe('what the service can answer', () => {
@@ -271,6 +425,37 @@ describe('what the service can answer', () => {
     const result = await send(jest.fn(async () => problem(422, 'SOMETHING_NEW', 'English text')));
     expect(result.kind).toBe('UNKNOWN_OUTCOME');
     expect(JSON.stringify(result)).not.toContain('English');
+  });
+
+  it('explains a refused service line without exposing upstream details', async () => {
+    const result = await send(
+      jest.fn(async () =>
+        problem(422, 'BUSINESS_RULE_VIOLATION', 'private', [
+          { path: 'lines', code: 'ORDER_REQUIRES_GOODS', message: 'private' },
+        ]),
+      ),
+    );
+    expect(result).toMatchObject({
+      kind: 'INVALID',
+      message: 'سفارش قطعات فقط برای کالاهاست. برای ثبت سفارش، یک کالا انتخاب کنید.',
+    });
+    expect(JSON.stringify(result)).not.toContain('private');
+  });
+
+  it('explains changed eligibility without disclosing a supplier decision', async () => {
+    const result = await send(
+      jest.fn(async () =>
+        problem(422, 'BUSINESS_RULE_VIOLATION', 'private', [
+          { path: 'lines', code: 'SUPPLIER_NOT_ELIGIBLE', message: 'private' },
+        ]),
+      ),
+    );
+    expect(result).toMatchObject({
+      kind: 'INVALID',
+      message:
+        'این تأمین‌کننده اکنون شرایط ثبت سفارش را ندارد. صفحه را تازه کنید و پیشنهاد دیگری برگزینید.',
+    });
+    expect(JSON.stringify(result)).not.toContain('private');
   });
 
   it('translates the self-order refusal and says it in Persian', async () => {

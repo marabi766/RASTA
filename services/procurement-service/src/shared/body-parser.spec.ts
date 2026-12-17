@@ -19,6 +19,8 @@ import {
   withdrawQuotationSchema,
 } from '../quotation/dto';
 import { cancelRfqSchema, issueRfqSchema } from '../rfq/dto';
+import { openQuotationsSchema } from '../rfq/opening.dto';
+import { evaluateSchema, evaluationSchema } from '../rfq/qualification.dto';
 import { recordAggregationSettingSchema } from '../setting/dto';
 import { JSON_BODY_LIMIT_BYTES } from './body-parser';
 
@@ -74,6 +76,39 @@ const LARGEST: Record<string, { schema: z.ZodType; body: unknown; accepted: bool
         maxScore: 1_000_000,
       })),
       invitedSupplierOrganizationIds: Array.from({ length: 500 }, (_, i) => organizationId(i)),
+    },
+    accepted: true,
+  },
+  openQuotationsSchema: {
+    schema: openQuotationsSchema,
+    body: {
+      expectedVersion: 2_147_483_647,
+      proposal: {
+        rfqId: 'RFQ_01H00000000000000000000000',
+        version: 2_147_483_647,
+        proposedBy: heavy(64),
+        proposedAt: '2031-03-01T08:00:00.000Z',
+        salt: 'bf9826f8-3159-406c-8110-929364f07f01',
+        issuerHash: 'a'.repeat(64),
+        subjectHash: 'b'.repeat(64),
+        digest: ['hmac-v1', 'c'.repeat(32), 'a'.repeat(64), 'b'.repeat(64)].join(':'),
+      },
+    },
+    accepted: true,
+  },
+  evaluateSchema: {
+    schema: evaluateSchema,
+    body: { expectedVersion: 2_147_483_647 },
+    accepted: true,
+  },
+  evaluationSchema: {
+    schema: evaluationSchema,
+    body: {
+      kind: 'SCORE',
+      quotationId: 'QOT_01H00000000000000000000000',
+      criterionCode: 'C'.repeat(50),
+      scoreScaled: 100_000_000,
+      expectedRevision: Number.MAX_SAFE_INTEGER,
     },
     accepted: true,
   },

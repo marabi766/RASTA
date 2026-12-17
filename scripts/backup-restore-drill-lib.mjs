@@ -17,6 +17,8 @@ import {
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
+export { matchRestoreTargets } from './restore-targets.mjs';
+
 // No broad comment/whitespace filtering: only these two generated version lines,
 // at the fixed dump-header position, are removed. SQL comments and bodies retain every byte.
 export const SCHEMA_DUMP_FLAGS = [

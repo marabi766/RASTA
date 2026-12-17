@@ -5,7 +5,7 @@ import { expectNotDisclosed } from '@rasta/testing';
 import { mockReferenceWithDirective } from '../src/payment/mock.provider';
 import { hashRequestBody } from '../src/shared/idempotency';
 import { admin, apiTenant, bearer, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { cleanup, id, ITEST_REWARD_PROFILE } from './helpers';
 
 /**
  * The last of the refusals, and the defaults that stand in when a caller says
@@ -35,7 +35,7 @@ describe('refusals and defaults', () => {
   const asPlatform = () => `Bearer ${admin(org, ['UNION_ADMIN'])}`;
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE } });
     http = harness.app.getHttpServer() as Server;
 
     const wallet = await request(http).get('/v1/wallets/me').set('authorization', asOrg());
@@ -231,7 +231,7 @@ describe('refusals and defaults', () => {
       .post(`/v1/wallets/${wallet.body.id}/top-up`)
       .set('authorization', asOrg())
       .set('idempotency-key', id('ref-refund-declined'))
-      .send({ amountMinor: '8000', instrument: 'fail-refund:PROVIDER_UNAVAILABLE' })
+      .send({ amountMinor: '8000', instrument: 'fail-refund:NOT_PERMITTED' })
       .expect(201);
     expect(topUp.body.status).toBe('CAPTURED');
 
@@ -246,7 +246,7 @@ describe('refusals and defaults', () => {
       }),
     );
     expect(intentRow.providerReference).toBe(
-      mockReferenceWithDirective(topUp.body.paymentIntentId, 'fail-refund:PROVIDER_UNAVAILABLE'),
+      mockReferenceWithDirective(topUp.body.paymentIntentId, 'fail-refund:NOT_PERMITTED'),
     );
 
     const before = await request(http).get('/v1/wallets/me').set('authorization', asOrg());

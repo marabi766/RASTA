@@ -1,4 +1,9 @@
 import { test, expect, errorCode, idempotencyKey, minor, type Actor } from '../../src/api';
+import { qualifySeller } from './seller';
+
+test.beforeAll(async ({ tenantB, systemAdmin }) => {
+  await qualifySeller(tenantB, systemAdmin);
+});
 
 /**
  * The marketplace critical path, end to end (`docs/17` § Marketplace).
@@ -48,6 +53,7 @@ async function until(
 }
 
 test.describe.serial('the marketplace critical path', () => {
+  const initialStock = 25;
   let productId: string;
   let offerId: string;
   /** The version the buyer read (D-156): an order names it. */
@@ -77,7 +83,7 @@ test.describe.serial('the marketplace critical path', () => {
         productId,
         unitPriceMinor: '450000',
         currency: 'IRR',
-        availableQuantity: 25,
+        availableQuantity: initialStock,
         leadTimeDays: 4,
         minimumQuantity: 1,
         publish: true,
@@ -87,8 +93,7 @@ test.describe.serial('the marketplace critical path', () => {
     offerId = (offer.body as { id: string }).id;
     offerVersion = (offer.body as { version: number }).version;
 
-    // ADR-041: the qualification check did not run, and the API says so rather
-    // than reporting `false`, which would claim the supplier had failed one.
+    // The catalogue projection alone says nothing about eligibility at placement (ADR-041).
     expect((offer.body as { supplierQualification: string }).supplierQualification).toBe(
       'UNAVAILABLE',
     );
@@ -104,9 +109,7 @@ test.describe.serial('the marketplace critical path', () => {
   });
 
   test('rejects a sort the platform cannot honestly perform', async ({ tenantA }) => {
-    // `RATING` needs supplier-service, which does not exist. Accepting it and
-    // ordering by price instead would tell the client its ordering was applied
-    // (ADR-042 § 2).
+    // A goods qualification supplies no rating to sort by (ADR-042 § 2).
     const response = await tenantA.get('/v1/products?sort=RATING');
     expect(response.status).toBe(400);
     expect(errorCode(response.body)).toBe('VALIDATION_FAILED');
@@ -145,11 +148,22 @@ test.describe.serial('the marketplace critical path', () => {
     const pendingBefore = minor(opening.pendingBalanceMinor);
 
     // ---- place -----------------------------------------------------------
-    const orderKey = idempotencyKey('e2e-order');
-    const placed = await tenantA.post('/v1/orders', {
-      idempotencyKey: orderKey,
-      body: { lines: [{ offerId, offerVersion, quantity: 2 }] },
-    });
+    const quantity = 2;
+    const request = {
+      idempotencyKey: idempotencyKey('e2e-order'),
+      body: { lines: [{ offerId, offerVersion, quantity }] },
+    };
+    const expectReservedStock = async (): Promise<void> => {
+      const offers = await tenantB.get(`/v1/products/${productId}/offers`);
+      expect(offers.status).toBe(200);
+      const { items } = offers.body as {
+        items: { id: string; availableQuantity: number; version: number }[];
+      };
+      const stock = items.find((offer) => offer.id === offerId);
+      expect(stock?.version).toBe(offerVersion);
+      expect(stock?.availableQuantity).toBe(initialStock - quantity);
+    };
+    const placed = await tenantA.post('/v1/orders', request);
 
     expect(placed.status).toBe(201);
     const order = placed.body as { id: string; totalAmountMinor: string; status: string };
@@ -159,9 +173,11 @@ test.describe.serial('the marketplace critical path', () => {
     // ---- the saga holds the funds ----------------------------------------
     const held = await until(tenantA, order.id, ['FUNDS_HELD']);
     expect(held.economicTransactionId).toBeTruthy();
+    await expectReservedStock();
 
     // The money is really reserved, in economic-service's ledger.
     const duringHold = await tenantA.get('/v1/wallets/me');
+    expect(duringHold.status).toBe(200);
     const holding = duringHold.body as {
       availableBalanceMinor: string;
       pendingBalanceMinor: string;
@@ -170,17 +186,22 @@ test.describe.serial('the marketplace critical path', () => {
     expect(minor(holding.pendingBalanceMinor)).toBe(pendingBefore + 900_000n);
 
     // ---- a replay does not place a second order ---------------------------
-    const replay = await tenantA.post('/v1/orders', {
-      idempotencyKey: orderKey,
-      body: { lines: [{ offerId, offerVersion, quantity: 2 }] },
-    });
+    const replay = await tenantA.post('/v1/orders', request);
     expect(replay.status).toBe(201);
     expect((replay.body as { id: string }).id).toBe(order.id);
+    await expectReservedStock();
+
+    const afterRetry = await tenantA.get(`/v1/orders/${order.id}`);
+    expect(afterRetry.status).toBe(200);
+    const current = afterRetry.body as { status: string; economicTransactionId: string };
+    expect(current.status).toBe('FUNDS_HELD');
+    expect(current.economicTransactionId === held.economicTransactionId).toBe(true);
 
     const afterReplay = await tenantA.get('/v1/wallets/me');
-    expect(minor((afterReplay.body as { pendingBalanceMinor: string }).pendingBalanceMinor)).toBe(
-      pendingBefore + 900_000n,
-    );
+    expect(afterReplay.status).toBe(200);
+    const replayedWallet = afterReplay.body as typeof holding;
+    expect(replayedWallet.availableBalanceMinor === holding.availableBalanceMinor).toBe(true);
+    expect(replayedWallet.pendingBalanceMinor === holding.pendingBalanceMinor).toBe(true);
 
     // ---- the supplier accepts and delivers --------------------------------
     const confirmed = await tenantB.post(`/v1/orders/${order.id}/confirm`, {

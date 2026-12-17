@@ -1,3 +1,5 @@
+import type { Request, Response } from 'express';
+import request from 'supertest';
 import { randomBytes } from 'node:crypto';
 import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -8,30 +10,31 @@ import {
   Controller,
   Module,
   Req,
+  Res,
   type INestApplication,
   type MiddlewareConsumer,
   type NestModule,
 } from '@nestjs/common';
-import { APP_FILTER, NestFactory } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, NestFactory, Reflector } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import { loadGatewayEnv } from '../config/env';
 import {
   AllExceptionsFilter,
+  AuthGuard,
   EXCEPTION_FILTER_LOGGER,
   InternalTokenService,
   Public,
+  RastaError,
   runWithContext,
   type RequestContext,
+  type TokenVerifier,
+  type UserClaims,
 } from '@rasta/nest-common';
-import { SERVICE_NAMES, type ServiceUrls } from '../config/routes';
-import { GATEWAY_ENV } from '../tokens';
+import { GATEWAY_ENV, PROVINCE_PROFILE } from '../tokens';
 import { RevocationGate } from '../revocation/revocation-gate';
+import { testGatewaySource, testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
-import {
-  FORWARDABLE_METHODS,
-  MAX_FORWARDED_BODY_NESTING,
-  ProxyService,
-  type ProxyOptions,
-} from './proxy.service';
+import { FORWARDABLE_METHODS, MAX_FORWARDED_BODY_NESTING, ProxyService } from './proxy.service';
 import { RateLimiter } from './rate-limiter';
 
 /**
@@ -57,19 +60,25 @@ const quietLogger = { error: jest.fn(), warn: jest.fn(), debug: jest.fn(), info:
 
 interface Received {
   method: string;
+  path: string;
   headers: IncomingHttpHeaders;
   body: unknown;
 }
 
 const received: Received[] = [];
-let behaviour: 'ok' | 'crash' | 'cut' = 'ok';
+let behaviour: 'ok' | 'crash' | 'cut' | ((req: Request, res: Response) => unknown) = 'ok';
 
 @Controller()
 class ServiceController {
   @All('v1/*path')
   @Public('A stand-in for the routed service')
-  handle(@Req() req: import('express').Request, @Body() body: unknown) {
-    received.push({ method: req.method, headers: req.headers, body });
+  handle(
+    @Req() req: Request,
+    @Body() body: unknown,
+    @Res({ passthrough: true }) res: Response,
+  ): unknown {
+    received.push({ method: req.method, path: req.path, headers: req.headers, body });
+    if (typeof behaviour === 'function') return behaviour(req, res);
     if (behaviour === 'crash') throw new Error('the service crashed');
     if (behaviour === 'cut') req.socket.destroy();
     return { ok: true };
@@ -107,11 +116,20 @@ function caller(user: string, organizationId: string, roles: string[]): RequestC
 const CALLERS: Record<string, RequestContext> = {
   A: caller('USR_A', 'ORG_A', ['ORGANIZATION_ADMIN']),
   B: caller('USR_B', 'ORG_B', ['ORGANIZATION_ADMIN']),
+  REQUESTER: caller('USR_REQUESTER', 'ORG_A', ['PROCUREMENT_USER']),
+  ANON: {
+    correlationId: 'req-anon',
+    requestId: 'req-anon',
+    authType: 'ANONYMOUS',
+    roles: [],
+    organizationIds: [],
+    startedAt: 0,
+  },
   /** A context no header can carry: Fetch's own header check refuses it. */
   UNSENDABLE: caller('USR_C', 'ORG_C', ['ROLE\nINJECTED']),
 };
 
-function selectCaller(req: import('express').Request, _res: unknown, next: () => void): void {
+function selectCaller(req: Request, _res: unknown, next: () => void): void {
   runWithContext({ ...CALLERS[String(req.headers['x-test-caller'] ?? 'A')]! }, next);
 }
 
@@ -235,32 +253,46 @@ const INFLATES_PAST_LIMIT = gzipSync(`{"a":"${'x'.repeat(1024 * 1024)}"}`);
 let service: { app: INestApplication; port: number };
 let gatewayApp: { app: INestApplication; port: number } | undefined;
 let clock = 0;
+const internalTokens = new InternalTokenService(
+  randomBytes(32).toString('hex'),
+  'rasta-internal',
+  300,
+);
 
-function proxyFor(servicePort: number, options: Partial<ProxyOptions> = {}): ProxyService {
-  const urls = Object.fromEntries(
-    SERVICE_NAMES.map((name) => [
-      `${name.toUpperCase()}_SERVICE_URL`,
-      `http://127.0.0.1:${servicePort}`,
-    ]),
-  ) as unknown as ServiceUrls;
-  return new ProxyService(
-    urls,
-    new InternalTokenService(randomBytes(32).toString('hex'), 'rasta-internal', 300),
-    {
-      timeoutMs: 2000,
-      failureThreshold: THRESHOLD,
-      // What counts at all, not who may open: circuit-organizations.spec.ts.
-      organizationsToOpen: 1,
-      resetAfterMs: COOLDOWN_MS,
-      now: () => clock,
-      ...options,
-    },
-  );
-}
-
-async function startGateway(servicePort = service.port): Promise<number> {
-  proxy = proxyFor(servicePort);
-  gatewayApp = await listening(GatewayModule);
+async function startGateway(
+  servicePort = service.port,
+  modules = testProfile.modules,
+  claims?: UserClaims,
+): Promise<number> {
+  const env = loadGatewayEnv({
+    ...testGatewaySource(`http://127.0.0.1:${servicePort}`),
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ ...testProfile, modules }),
+  });
+  proxy = new ProxyService(env.upstreams, internalTokens, {
+    timeoutMs: 2000,
+    failureThreshold: THRESHOLD,
+    // What counts at all, not who may open: circuit-organizations.spec.ts.
+    organizationsToOpen: 1,
+    resetAfterMs: COOLDOWN_MS,
+    now: () => clock,
+  });
+  gatewayApp = await listening({
+    module: GatewayModule,
+    providers: [
+      ...(claims
+        ? [
+            {
+              provide: APP_GUARD,
+              useValue: new AuthGuard(new Reflector(), {
+                serviceName: 'api-gateway',
+                tokenVerifier: { verifyUserToken: async () => claims } as unknown as TokenVerifier,
+              }),
+            },
+          ]
+        : []),
+      { provide: PROVINCE_PROFILE, useValue: env.profile },
+    ],
+  });
   return gatewayApp.port;
 }
 
@@ -300,6 +332,598 @@ async function otherTenantStillServed(port: number): Promise<void> {
   expect(received).toHaveLength(1);
   expect(received[0]!.headers['x-organization-id']).toBe('ORG_B');
 }
+
+describe('audit route with the user authentication guard', () => {
+  it.each([
+    { local: ['SYSTEM_ADMIN'], realm: [], status: 403, code: 'TENANT_MISMATCH' },
+    { local: ['SYSTEM_ADMIN', 'DRIVER'], realm: [], status: 403, code: 'FORBIDDEN' },
+    { local: ['DRIVER'], realm: ['SYSTEM_ADMIN'], status: 200, code: undefined },
+  ])('checks the source of the global grant %#', async ({ local, realm, status, code }) => {
+    const port = await startGateway(service.port, testProfile.modules, {
+      sub: 'subject-reviewer',
+      rastaUserId: 'USR_REVIEWER',
+      organizationId: 'ORG_A',
+      organizationIds: ['ORG_A'],
+      organizationRoles: local.map((role) => `ORG_A:${role}`),
+      roles: realm,
+      expiresAt: Date.now() + 60_000,
+    });
+    const answer = await send(port, {
+      caller: 'ANON',
+      path: '/v1/audit-events',
+      headers: { authorization: 'Bearer test-user' },
+    });
+    expect(answer).toMatchObject({ status, code });
+    expect(received).toHaveLength(status === 200 ? 1 : 0);
+  });
+});
+
+describe('provincial module selection over HTTP', () => {
+  it('keeps seller eligibility internal while forwarding public supplier reads', async () => {
+    const port = await startGateway(service.port, ['parts', 'procurement', 'rfq']);
+    const api = request(`http://127.0.0.1:${port}`);
+    for (const target of [
+      '/v1/suppliers/order-eligibility',
+      '/v1/suppliers/ORDER-ELIGIBILITY/?organizationId=ORG_B',
+      '/v1/suppliers/%6Frder%2Deligibility',
+      '/v1/suppliers/order-eligibility/ORG_A',
+    ]) {
+      for (const caller of ['A', 'B', 'ANON']) {
+        await api
+          .get(target)
+          .set('x-test-caller', caller)
+          .expect(404)
+          .expect(({ body }) => expect(body.code).toBe('NOT_FOUND'));
+        await api.head(target).set('x-test-caller', caller).expect(404);
+      }
+    }
+    expect(received).toHaveLength(0);
+    expect(proxy.circuitStates()).toEqual({});
+    await api.get('/v1/suppliers/qualified').set('x-test-caller', 'A').expect(200);
+    expect(received.map(({ headers }) => headers['x-organization-id'])).toEqual(['ORG_A']);
+  });
+
+  describe('asset quotes with insurance enabled upstream', () => {
+    const path = '/v1/assets/A1/insurance-quotes';
+    const quotes = [{ id: 'Q1' }];
+
+    beforeEach(() => {
+      // The asset service owns the object check. Only ORG_A owns A1.
+      behaviour = (req) => {
+        if (req.headers['x-organization-id'] !== 'ORG_A') {
+          throw RastaError.notFound('Asset', 'A1');
+        }
+        return quotes;
+      };
+    });
+
+    it('blocks GET and HEAD locally when only the three purchase journeys are selected', async () => {
+      const port = await startGateway(service.port, ['parts', 'procurement', 'rfq']);
+      const api = request(`http://127.0.0.1:${port}`);
+      for (const target of [
+        path,
+        '/v1/assets/A1/%69nsurance%2DQuo%74es?limit=1',
+        '/v1/assets/A1%2FB/insurance-quotes',
+        '/v1/assets/A1%2finsurance-quotes',
+      ]) {
+        for (const caller of ['A', 'B']) {
+          await api
+            .get(target)
+            .set('x-test-caller', caller)
+            .expect(403)
+            .expect(({ body }) => expect(body.code).toBe('FORBIDDEN'));
+          await api.head(target).set('x-test-caller', caller).expect(403);
+        }
+      }
+      expect(received).toHaveLength(0);
+      expect(proxy.circuitStates()).toEqual({});
+    });
+
+    it('relays owner access and foreign-tenant denials with insurance selected', async () => {
+      const port = await startGateway(service.port, ['insurance'], {
+        sub: 'subject-owner',
+        rastaUserId: 'USR_OWNER',
+        organizationId: 'ORG_A',
+        organizationIds: ['ORG_A', 'ORG_B'],
+        organizationRoles: ['ORG_A:ORGANIZATION_ADMIN', 'ORG_B:ORGANIZATION_ADMIN'],
+        roles: [],
+        expiresAt: Date.now() + 60_000,
+      });
+      const api = request(`http://127.0.0.1:${port}`);
+      const headers = { 'x-test-caller': 'ANON', authorization: 'Bearer test-user' };
+      await api.get(path).set('x-test-caller', 'ANON').expect(401);
+      await api.get(path).set(headers).set('x-organization-id', 'ORG_C').expect(403);
+      expect(received).toHaveLength(0);
+      const ownerHeaders = {
+        ...headers,
+        'x-organization-id': 'ORG_A',
+        'if-none-match': '*',
+        'if-modified-since': 'Thu, 01 Jan 1970 00:00:00 GMT',
+      };
+      await api
+        .get(path)
+        .set(ownerHeaders)
+        .expect(200, quotes)
+        .expect('Cache-Control', 'private, no-store');
+      await api
+        .head(path)
+        .set(ownerHeaders)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      for (const call of received) {
+        expect(call.headers['if-none-match']).toBeUndefined();
+        expect(call.headers['if-modified-since']).toBeUndefined();
+      }
+      await api
+        .get(path)
+        .set(headers)
+        .set('x-organization-id', 'ORG_B')
+        .expect(404)
+        .expect(({ body }) => expect(body).toMatchObject({ code: 'NOT_FOUND' }));
+      await api.head(path).set(headers).set('x-organization-id', 'ORG_B').expect(404);
+      expect(received.map((call) => [call.method, call.headers['x-organization-id']])).toEqual([
+        ['GET', 'ORG_A'],
+        ['HEAD', 'ORG_A'],
+        ['GET', 'ORG_B'],
+        ['HEAD', 'ORG_B'],
+      ]);
+    });
+  });
+
+  it.each([
+    ['insurance', '/v1/insurance-policies', '/v1/warehouses'],
+    ['inventory', '/v1/warehouses', '/v1/insurance-policies'],
+  ] as const)('sends only selected traffic with %s alone', async (module, allowed, other) => {
+    const port = await startGateway(service.port, [module]);
+    const blocked = [
+      other,
+      '/v1/drivers',
+      '/v1/usage-records',
+      '/v1/maintenance-requests',
+      '/v1/kpis',
+      '/v1/projects',
+      '/v1/tenders',
+      '/v1/contracts',
+      '/v1/suppliers',
+      '/v1/wallets',
+      '/v1/transactions',
+      '/v1/settlements',
+      '/v1/orders',
+      '/v1/aggregations',
+      '/v1/rfqs',
+    ];
+    for (const caller of ['A', 'B']) {
+      for (const path of blocked) {
+        expect(await send(port, { caller, path })).toMatchObject({
+          status: 403,
+          code: 'FORBIDDEN',
+        });
+      }
+    }
+    expect(received).toHaveLength(0);
+    expect(proxy.circuitStates()).toEqual({});
+    expect(await send(port, { caller: 'B', path: allowed })).toMatchObject({ status: 200 });
+    expect(received.map(({ headers }) => headers['x-organization-id'])).toEqual(['ORG_B']);
+  });
+
+  it('refuses excluded services before transport or circuit admission even with all URLs set', async () => {
+    const port = await startGateway(service.port, ['parts']);
+    const blocked = [
+      '/v1/drivers',
+      '/v1/maintenance-requests',
+      '/v1/tenders',
+      '/v1/contracts',
+      '/v1/kpis',
+      '/v1/aggregations',
+      '/v1/rfqs',
+      '/v1/warehouses',
+    ];
+    for (const caller of ['A', 'B']) {
+      for (const path of blocked) {
+        expect(await send(port, { caller, path })).toMatchObject({
+          status: 403,
+          code: 'FORBIDDEN',
+        });
+      }
+    }
+    expect(received).toHaveLength(0);
+    expect(proxy.circuitStates()).toEqual({});
+    expect(await send(port, { caller: 'B', path: '/v1/orders' })).toMatchObject({ status: 200 });
+    expect(received.map(({ headers }) => headers['x-organization-id'])).toEqual(['ORG_B']);
+  });
+
+  it('relays the same scoped simulation key and upstream conflict on retry with insurance enabled', async () => {
+    const port = await startGateway(service.port, ['insurance']);
+    const path = '/v1/assets/A1/insurance-simulations';
+    const key = 'sample-simulation-key';
+    const headers = { 'idempotency-key': key, 'x-organization-id': 'ORG_A' };
+    const attempt = { method: 'POST', path, headers };
+    expect(await send(port, { ...attempt, caller: 'ANON' })).toMatchObject({ status: 401 });
+    expect(received).toHaveLength(0);
+
+    // The asset service owns the receipt and decides whether the key can be replayed.
+    behaviour = () => {
+      throw new RastaError('IDEMPOTENCY_KEY_REUSED', 'Request refused');
+    };
+    for (let i = 0; i < 2; i++) {
+      expect(await send(port, { ...attempt, caller: 'B' })).toMatchObject({
+        status: 409,
+        code: 'IDEMPOTENCY_KEY_REUSED',
+      });
+    }
+    expect(received).toHaveLength(2);
+    for (const call of received) {
+      expect(call).toMatchObject({
+        method: 'POST',
+        path,
+        headers: { 'x-organization-id': 'ORG_B', 'x-user-id': 'USR_B', 'idempotency-key': key },
+      });
+    }
+  });
+
+  it('sends no optional traffic for either tenant with all three purchase journeys enabled', async () => {
+    const port = await startGateway(service.port, ['parts', 'procurement', 'rfq']);
+    const blocked = [
+      ['GET', '/v1/warehouses'],
+      ['POST', '/v1/stock/reservations'],
+      ['GET', '/v1/shipments/S1/tracking'],
+      ['POST', '/v1/return-shipments'],
+      ['GET', '/v1/rewards/me'],
+      ['GET', '/v1/insurance-policies'],
+      ['POST', '/v1/assets/A1/insurance-policies'],
+      ['POST', '/v1/assets/A1/insurance-simulations'],
+      ['POST', '/v1/assets/A1%2FB/%69nsurance%2DSimulations'],
+      ['POST', '/v1/assets/A1%2finsurance-simulations'],
+    ] as const;
+    for (const caller of ['A', 'B']) {
+      for (const [method, path] of blocked) {
+        const headers = { 'idempotency-key': randomBytes(16).toString('hex') };
+        expect(await send(port, { caller, method, path, headers })).toMatchObject({
+          status: 403,
+          code: 'FORBIDDEN',
+        });
+      }
+    }
+    expect(received).toHaveLength(0);
+    for (const path of ['/v1/orders', '/v1/aggregations', '/v1/rfqs']) {
+      expect(await send(port, { caller: 'B', path })).toMatchObject({ status: 200 });
+    }
+    expect(received.map(({ headers }) => headers['x-organization-id'])).toEqual([
+      'ORG_B',
+      'ORG_B',
+      'ORG_B',
+    ]);
+  });
+
+  it.each([
+    ['procurement', 'GET', '/v1/products'],
+    ['procurement', 'GET', '/v1/offers'],
+    ['procurement', 'GET', '/v1/cart'],
+    ['procurement', 'POST', '/v1/orders'],
+    ['procurement', 'POST', '/v1/returns'],
+    ['procurement', 'POST', '/v1/returns/R1/cancellation'],
+    ['parts', 'GET', '/v1/aggregations'],
+    ['parts', 'GET', '/v1/aggregation-settings'],
+    ['parts', 'POST', '/v1/aggregation-settings'],
+    ['parts', 'POST', '/v1/demand-requests'],
+    ['procurement', 'POST', '/v1/aggregations/A1/rfq'],
+    ['procurement', 'GET', '/v1/rfqs/R1/quotations/mine'],
+    ['procurement', 'POST', '/v1/rfqs/R1/quotations/mine/withdraw'],
+    ['procurement', 'GET', '/v1/purchase-orders'],
+  ] as const)('%s alone blocks %s %s before forwarding', async (enabled, method, path) => {
+    const port = await startGateway(service.port, [enabled]);
+    for (const caller of ['A', 'B']) {
+      const headers = { 'idempotency-key': randomBytes(16).toString('hex') };
+      expect(await send(port, { caller, method, path, headers })).toMatchObject({
+        status: 403,
+        code: 'FORBIDDEN',
+      });
+    }
+    expect(received).toHaveLength(0);
+
+    const allowed = enabled === 'parts' ? '/v1/products' : '/v1/aggregations';
+    expect(await send(port, { caller: 'B', path: allowed })).toMatchObject({ status: 200 });
+    expect(received).toHaveLength(1);
+    expect(received[0]!.headers['x-organization-id']).toBe('ORG_B');
+  });
+});
+
+describe('return dispatch reconciliation through the provincial gateway', () => {
+  const path = '/v1/returns/R1/dispatch-reconciliation';
+
+  it.each([{ modules: ['parts'] }, { modules: ['parts', 'inventory'] }] as const)(
+    'blocks keyed retries and path variants before dispatch with $modules',
+    async ({ modules }) => {
+      const port = await startGateway(service.port, modules);
+      for (const caller of ['A', 'B']) {
+        const headers = { 'idempotency-key': randomBytes(16).toString('hex') };
+        for (const target of [
+          path,
+          path,
+          '/v1/returns/R1/DISPATCH-RECONCILIATION/?module=parts',
+          '/v1/returns/R1//%64ispatch%2Dreconciliation/',
+        ]) {
+          expect(await send(port, { caller, method: 'POST', path: target, headers })).toMatchObject(
+            {
+              status: 403,
+              code: 'FORBIDDEN',
+            },
+          );
+        }
+      }
+      expect(received).toHaveLength(0);
+      expect(proxy.circuitStates()).toEqual({});
+
+      expect(await send(port, { path: '/v1/returns/R1' })).toMatchObject({ status: 200 });
+      expect(received.map((call) => call.path)).toEqual(['/v1/returns/R1']);
+    },
+  );
+
+  it('relays the authenticated tenant and original key to marketplace on every enabled attempt', async () => {
+    const port = await startGateway(service.port, ['parts', 'inventory', 'return-shipments']);
+    const key = randomBytes(16).toString('hex');
+    const headers = {
+      'idempotency-key': key,
+      'x-organization-id': 'ORG_A',
+      'x-user-id': 'USR_A',
+      'x-user-roles': 'SYSTEM_ADMIN',
+    };
+    const attempt = { method: 'POST', path, caller: 'B', headers };
+    expect(await send(port, { ...attempt, caller: 'ANON' })).toMatchObject({ status: 401 });
+    expect(await send(port, { ...attempt, headers: {} })).toMatchObject({
+      status: 400,
+      code: 'VALIDATION_FAILED',
+    });
+    expect(received).toHaveLength(0);
+
+    // Marketplace owns idempotency and the reconciliation outcome.
+    behaviour = () => {
+      throw new RastaError('IDEMPOTENCY_KEY_REUSED', 'Request refused');
+    };
+    for (let i = 0; i < 2; i++) {
+      expect(await send(port, attempt)).toMatchObject({
+        status: 409,
+        code: 'IDEMPOTENCY_KEY_REUSED',
+      });
+    }
+    expect(received).toHaveLength(2);
+    for (const call of received) {
+      expect(call).toMatchObject({
+        method: 'POST',
+        path,
+        headers: {
+          'x-organization-id': 'ORG_B',
+          'x-user-id': 'USR_B',
+          'x-user-roles': 'ORGANIZATION_ADMIN',
+          'idempotency-key': key,
+        },
+      });
+      await expect(
+        internalTokens.verify(String(call.headers['x-internal-token']), 'marketplace-service'),
+      ).resolves.toMatchObject({ callerService: 'api-gateway', purpose: 'RELAY' });
+    }
+  });
+});
+
+describe('settlement return evidence through the provincial gateway', () => {
+  const path = '/v1/settlements/S1/returns/R1';
+
+  it.each([{ modules: ['rewards'] }, { modules: ['procurement', 'rfq'] }] as const)(
+    'blocks parts evidence before dispatch with economic available via $modules',
+    async ({ modules }) => {
+      const port = await startGateway(service.port, modules);
+      for (const caller of ['A', 'B']) {
+        for (const target of [path, '/v1/settlements/S1/RETURNS/R1/?module=parts']) {
+          expect(await send(port, { caller, path: target })).toMatchObject({
+            status: 403,
+            code: 'FORBIDDEN',
+          });
+        }
+      }
+      expect(received).toHaveLength(0);
+      expect(proxy.circuitStates()).toEqual({});
+
+      const general = ['/v1/settlements', '/v1/settlements/S1'];
+      for (const target of general) {
+        expect(await send(port, { path: target })).toMatchObject({ status: 200 });
+      }
+      expect(received.map((call) => call.path)).toEqual(general);
+    },
+  );
+
+  it('pins the active tenant and relays the owner’s payer-only response with parts enabled', async () => {
+    const port = await startGateway(service.port, ['parts'], {
+      sub: 'subject-buyer',
+      rastaUserId: 'USR_BUYER',
+      organizationId: 'ORG_A',
+      organizationIds: ['ORG_A', 'ORG_B'],
+      organizationRoles: ['ORG_A:ORGANIZATION_ADMIN', 'ORG_B:ORGANIZATION_ADMIN'],
+      roles: [],
+      expiresAt: Date.now() + 60_000,
+    });
+    const api = request(`http://127.0.0.1:${port}`);
+    const headers = { 'x-test-caller': 'ANON', authorization: 'Bearer test-user' };
+    const evidence = { returnRequestId: 'R1' };
+    // The economic service owns object authorization. Only ORG_A paid S1.
+    behaviour = (req) => {
+      if (req.headers['x-organization-id'] !== 'ORG_A') {
+        throw RastaError.notFound('Settlement', 'S1');
+      }
+      return evidence;
+    };
+
+    await api.get(path).set('x-test-caller', 'ANON').expect(401);
+    await api
+      .get(path)
+      .set(headers)
+      .set('x-organization-id', 'ORG_C')
+      .expect(403)
+      .expect(({ body }) => expect(body.code).toBe('TENANT_MISMATCH'));
+    expect(received).toHaveLength(0);
+
+    await api.get(path).set(headers).set('x-organization-id', 'ORG_A').expect(200, evidence);
+    await api
+      .get(path)
+      .set(headers)
+      .set('x-organization-id', 'ORG_B')
+      .expect(404)
+      .expect(({ body }) => expect(body).not.toHaveProperty('returnRequestId'));
+    expect(received.map((call) => call.headers['x-organization-id'])).toEqual(['ORG_A', 'ORG_B']);
+    for (const call of received) {
+      expect(call).toMatchObject({
+        method: 'GET',
+        path,
+        headers: { authorization: headers.authorization, 'x-user-roles': 'ORGANIZATION_ADMIN' },
+      });
+      await expect(
+        internalTokens.verify(String(call.headers['x-internal-token']), 'economic-service'),
+      ).resolves.toMatchObject({ callerService: 'api-gateway', purpose: 'RELAY' });
+    }
+  });
+});
+
+describe('aggregation settings through the provincial gateway', () => {
+  const path = '/v1/aggregation-settings';
+  const settings = { windowHours: 48, minQuantity: 25, shortfallPolicy: 'REFER' };
+  const update = { ...settings, expectedCurrentVersion: 1 };
+  const recorded = { ...settings, settingVersion: 2, recordedAt: '2026-01-02T00:00:00.000Z' };
+  const defaults = { ...settings, windowHours: 10, settingVersion: null, recordedAt: null };
+
+  it('relays keyless reads to procurement under each authenticated organization', async () => {
+    const port = await startGateway(service.port, ['procurement']);
+    const api = request(`http://127.0.0.1:${port}`);
+    behaviour = (req) => (req.headers['x-organization-id'] === 'ORG_A' ? recorded : defaults);
+
+    await api
+      .get(path)
+      .set('x-test-caller', 'A')
+      .set('x-organization-id', 'ORG_B')
+      .expect(200, recorded);
+    await api
+      .get(path)
+      .set('x-test-caller', 'B')
+      .set('x-organization-id', 'ORG_A')
+      .expect(200, defaults);
+    expect(received).toHaveLength(2);
+    for (const [index, organization] of ['ORG_A', 'ORG_B'].entries()) {
+      const call = received[index]!;
+      expect(call).toMatchObject({
+        method: 'GET',
+        path,
+        headers: { 'x-organization-id': organization },
+      });
+      await expect(
+        internalTokens.verify(String(call.headers['x-internal-token']), 'procurement-service'),
+      ).resolves.toMatchObject({ callerService: 'api-gateway', purpose: 'RELAY' });
+    }
+  });
+
+  it('relays only the selected organization’s grants and blocks writes outside membership', async () => {
+    const port = await startGateway(service.port, ['procurement'], {
+      sub: 'subject-requester',
+      rastaUserId: 'USR_REQUESTER',
+      organizationId: 'ORG_A',
+      organizationIds: ['ORG_A', 'ORG_B'],
+      organizationRoles: ['ORG_A:ORGANIZATION_ADMIN', 'ORG_B:PROCUREMENT_USER'],
+      roles: [],
+      expiresAt: Date.now() + 60_000,
+    });
+    const api = request(`http://127.0.0.1:${port}`);
+    const headers = { 'x-test-caller': 'ANON', authorization: 'Bearer test-user' };
+    await api
+      .post(path)
+      .set(headers)
+      .set('x-organization-id', 'ORG_C')
+      .set('idempotency-key', randomBytes(16).toString('hex'))
+      .send(update)
+      .expect(403)
+      .expect(({ body }) => expect(body.code).toBe('TENANT_MISMATCH'));
+    expect(received).toHaveLength(0);
+
+    await api
+      .get(path)
+      .set(headers)
+      .set('x-organization-id', 'ORG_B')
+      .set('x-user-roles', 'ORGANIZATION_ADMIN')
+      .expect(200);
+    expect(received).toHaveLength(1);
+    expect(received[0]!.headers).toMatchObject({
+      'x-organization-id': 'ORG_B',
+      'x-user-id': 'USR_REQUESTER',
+      'x-user-roles': 'PROCUREMENT_USER',
+    });
+  });
+
+  it('forwards the same actor, tenant, key and version on replay and returns the original receipt', async () => {
+    const port = await startGateway(service.port, ['procurement']);
+    const api = request(`http://127.0.0.1:${port}`);
+    const key = randomBytes(16).toString('hex');
+    const authorization = `Bearer ${randomBytes(16).toString('hex')}`;
+    const headers = {
+      'x-test-caller': 'A',
+      'x-organization-id': 'ORG_B',
+      'x-user-id': 'USR_B',
+      'x-user-roles': 'SYSTEM_ADMIN',
+      'idempotency-key': key,
+      authorization,
+    };
+    // Procurement owns deduplication and must be able to reauthorize each attempt.
+    behaviour = (_req, res) => {
+      res.status(201);
+      return recorded;
+    };
+    await api.post(path).set(headers).send(update).expect(201, recorded);
+    await api.post(path).set(headers).send(update).expect(201, recorded);
+    expect(received).toHaveLength(2);
+    for (const call of received) {
+      expect(call).toMatchObject({
+        method: 'POST',
+        path,
+        headers: {
+          authorization,
+          'x-organization-id': 'ORG_A',
+          'x-user-id': 'USR_A',
+          'x-user-roles': 'ORGANIZATION_ADMIN',
+          'idempotency-key': key,
+        },
+      });
+      expect(call.body).toEqual(update);
+    }
+  });
+
+  it.each([
+    ['A', 409, 'OPTIMISTIC_LOCK_FAILED'],
+    ['A', 409, 'IDEMPOTENCY_KEY_REUSED'],
+    ['REQUESTER', 403, 'INSUFFICIENT_ROLE'],
+  ] as const)('preserves procurement refusal for %s (%i %s)', async (caller, status, code) => {
+    const port = await startGateway(service.port, ['procurement']);
+    behaviour = () => {
+      throw new RastaError(code, 'Request refused');
+    };
+    const headers = { ...JSON_TYPE, 'idempotency-key': randomBytes(16).toString('hex') };
+    expect(
+      await send(port, { path, caller, method: 'POST', headers, body: JSON.stringify(update) }),
+    ).toMatchObject({ status, code });
+    expect(received).toHaveLength(1);
+  });
+
+  it('rejects anonymous access and missing or blank write keys before forwarding', async () => {
+    const port = await startGateway(service.port, ['procurement']);
+    for (const method of ['GET', 'POST']) {
+      expect(await send(port, { path, method, caller: 'ANON' })).toMatchObject({
+        status: 401,
+        code: 'UNAUTHENTICATED',
+      });
+    }
+    for (const headers of [undefined, { 'idempotency-key': '   ' }]) {
+      expect(await send(port, { path, method: 'POST', headers })).toMatchObject({
+        status: 400,
+        code: 'VALIDATION_FAILED',
+      });
+    }
+    expect(received).toHaveLength(0);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Family 1: compressed bodies

@@ -13,6 +13,8 @@ import { EventPublisher } from '../events/publisher';
 import { DOCUMENT_EVENTS } from '../events/events';
 import { ENV, LOGGER, MALWARE_SCANNER, OBJECT_STORAGE } from '../tokens';
 import { SERVICE_NAME, type DocumentEnv } from '../config/env';
+import { DOCUMENT_CLASSES } from '../content/policy';
+import { matchesSealedObjectKey } from '../storage/object-key';
 import type { ObjectStorage } from '../storage/storage.port';
 import {
   scanDurationSeconds,
@@ -325,8 +327,25 @@ export class ScanWorker {
     });
   }
 
-  /** Opens the object and asks the scanner. Failure to read is a scan failure. */
+  /** A queue lease authorizes work on the row, not access to an arbitrary object. */
   private async runScan(document: ClaimedDocument): Promise<ScanResult> {
+    const { objectKey, organizationId } = document;
+    const documentClass = DOCUMENT_CLASSES.find((value) => value === document.documentClass);
+    if (!documentClass || !matchesSealedObjectKey(objectKey, organizationId, documentClass)) {
+      // Retrying cannot repair a mismatched key. Use the normal leased verdict and outbox.
+      return {
+        verdict: 'FAILED',
+        engine: this.scanner.name,
+        engineVersion: null,
+        signatureVersion: null,
+        signatureAgeSeconds: null,
+        signature: null,
+        failureReason: 'OBJECT_UNREADABLE',
+        retryable: false,
+        scannedAt: new Date(),
+      };
+    }
+
     return this.scanner.scan({
       // Opened lazily, inside its own span, and only if the scanner gets past
       // its size and freshness checks — so an oversized object is refused
@@ -334,7 +353,7 @@ export class ScanWorker {
       open: () =>
         withSpan('document.scan.fetch', async () =>
           this.storage.openReadStream({
-            objectKey: document.objectKey,
+            objectKey,
             maxBytes: this.env.DOCUMENT_SCAN_MAX_BYTES,
           }),
         ),
@@ -366,7 +385,7 @@ export class ScanWorker {
 
       const won = await this.prisma.transaction((tx) =>
         this.scans.rescheduleIfHeld(tx, {
-          documentId: document.id,
+          claim: document,
           owner: this.owner,
           nextAttemptAt: new Date(Date.now() + delay),
         }),
@@ -395,7 +414,7 @@ export class ScanWorker {
 
     const won = await this.prisma.transaction(async (tx) => {
       const applied = await this.scans.completeIfHeld(tx, {
-        documentId: document.id,
+        claim: document,
         owner: this.owner,
         scanState,
         engine: result.engine,
@@ -414,8 +433,7 @@ export class ScanWorker {
         scannedAt: result.scannedAt,
       });
 
-      // Lost the race, or the document already has a verdict. Nothing is
-      // written and nothing is published — the worker that won did both.
+      // A stale lease or object identity cannot authorize either event.
       if (!applied) return false;
 
       await this.events.enqueue(tx, {
@@ -475,7 +493,7 @@ export class ScanWorker {
     if (!won) {
       this.logger.debug(
         { documentId: document.id, verdict: scanState },
-        'A scan result was discarded because another worker had already recorded one',
+        'Discarded a scan result because the pending document no longer matched its claim',
       );
       return;
     }

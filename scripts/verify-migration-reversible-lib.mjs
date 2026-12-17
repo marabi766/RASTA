@@ -2293,6 +2293,20 @@ export const ECONOMIC_DATA_ROLLBACK = {
     'intents B0 left marked, and the open tasks they get; then charges and rules before and under business lines; then disputes before and beside their resolution column',
   steps: [
     {
+      label: 'down: recorded purchase points prevent removal of their reservation details',
+      runDownScript: ['20261217170000_purchase_reward_reservation_detail'],
+      mustFail: 'refusing rollback: purchase reward reservation details exist',
+      // The refusal rolls both inserts back, leaving the immutable trigger in force.
+      refusalFixture: `
+        INSERT INTO reward_source_evaluation
+          (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids)
+        VALUES ('ORG-MIGCHECK', 'ORDER_COMPLETED', 'ORDER-DOWN', 'EVENT', 'EVT-DOWN',
+                'EVALUATED', ARRAY['RULE-DOWN']);
+        INSERT INTO reward_purchase_reservation_detail
+          (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+        VALUES ('ORG-MIGCHECK', 'ORDER_COMPLETED', 'ORDER-DOWN', 'RULE-DOWN', 5, '2026-03');`,
+    },
+    {
       label: 'down: the rollback succeeds while no task is open (the resolutions first)',
       runDownScript: [
         // FU-230: its evidence trigger reads the task table 20260930200000's down drops, and
@@ -2571,6 +2585,122 @@ export const CONSTRUCTION_DATA_ROLLBACK = {
   ],
 };
 
+// Exercise the migrated tables on each deploy. The points are already clipped
+// by the caller. A retry must retain the original split, even if it proposes
+// more points. No fixture DDL or committed rows may outlive this probe.
+const PURCHASE_RESERVATION_PROBE = `
+DECLARE
+  tenant CONSTANT text := 'ORG-MIGCHECK';
+  other_tenant CONSTANT text := 'ORG-MIGCHECK-OTHER';
+  event_kind CONSTANT text := 'ORDER_COMPLETED';
+  monthly CONSTANT text := 'RULE-MIGCHECK';
+  period CONSTANT text := '2026-03';
+  invalid record;
+  failed_table text;
+  failed_constraint text;
+  failed_column text;
+BEGIN
+  INSERT INTO reward_source_evaluation
+    (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids)
+  VALUES
+    (tenant, event_kind, 'ORDER-1', 'EVENT', 'EVT-1', 'EVALUATED', ARRAY[monthly, 'RULE-2']),
+    (tenant, event_kind, 'ORDER-2', 'EVENT', 'EVT-2', 'EVALUATED', ARRAY[monthly]),
+    (other_tenant, event_kind, 'ORDER-1', 'EVENT', 'EVT-3', 'EVALUATED', ARRAY[monthly]);
+
+  INSERT INTO reward_purchase_reservation_detail
+    (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+  VALUES
+    (tenant, event_kind, 'ORDER-1', monthly, 15, period),
+    (tenant, event_kind, 'ORDER-2', monthly, 5, period),
+    (tenant, event_kind, 'ORDER-1', 'RULE-2', 1, period),
+    (other_tenant, event_kind, 'ORDER-1', monthly, 1, period);
+
+  INSERT INTO reward_source_evaluation
+    (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids)
+  VALUES (tenant, event_kind, 'ORDER-2', 'EVENT', 'EVT-2', 'EVALUATED', ARRAY[monthly])
+  ON CONFLICT (organization_id, trigger_event, source_reference) DO NOTHING;
+  IF FOUND THEN RAISE EXCEPTION 'purchase replay created another evaluation'; END IF;
+
+  INSERT INTO reward_purchase_reservation_detail
+    (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+  VALUES (tenant, event_kind, 'ORDER-2', monthly, 15, period)
+  ON CONFLICT (organization_id, trigger_event, source_reference, rule_id) DO NOTHING;
+  IF FOUND THEN RAISE EXCEPTION 'purchase replay created another detail'; END IF;
+
+  BEGIN
+    INSERT INTO reward_purchase_reservation_detail
+      (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+    VALUES (other_tenant, event_kind, 'ORDER-2', monthly, 5, period);
+    RAISE EXCEPTION 'purchase detail accepted a cross-tenant evaluation';
+  EXCEPTION WHEN foreign_key_violation THEN
+    GET STACKED DIAGNOSTICS failed_constraint = CONSTRAINT_NAME;
+    IF failed_constraint IS DISTINCT FROM 'fk_purchase_detail_evaluation' THEN RAISE; END IF;
+  END;
+
+  -- Each refused detail must undo the evaluation written in its subtransaction.
+  -- Supply a matching parent even for the wrong event so the FK cannot mask it.
+  FOR invalid IN SELECT * FROM (VALUES
+    ('OTHER_EVENT', monthly, 5, period, 'ck_purchase_detail_event'),
+    (event_kind, '', 5, period, 'ck_purchase_detail_rule'),
+    (event_kind, '   ', 5, period, 'ck_purchase_detail_rule'),
+    (event_kind, NULL, 5, period, 'rule_id'),
+    (event_kind, monthly, 0, period, 'ck_purchase_detail_points'),
+    (event_kind, monthly, -1, period, 'ck_purchase_detail_points'),
+    (event_kind, monthly, NULL, period, 'points'),
+    (event_kind, monthly, 5, '', 'ck_purchase_detail_period'),
+    (event_kind, monthly, 5, '   ', 'ck_purchase_detail_period'),
+    (event_kind, monthly, 5, NULL, 'period_key')
+  ) AS bad(kind, rule, amount, bucket, expected)
+  LOOP
+    BEGIN
+      INSERT INTO reward_source_evaluation
+        (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids)
+      VALUES (tenant, invalid.kind, 'ORDER-BAD', 'EVENT', 'EVT-BAD', 'EVALUATED', ARRAY[monthly]);
+      INSERT INTO reward_purchase_reservation_detail
+        (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+      VALUES (tenant, invalid.kind, 'ORDER-BAD', invalid.rule, invalid.amount, invalid.bucket);
+      RAISE EXCEPTION 'purchase detail did not enforce %', invalid.expected;
+    EXCEPTION WHEN check_violation OR not_null_violation THEN
+      GET STACKED DIAGNOSTICS failed_table = TABLE_NAME, failed_constraint = CONSTRAINT_NAME,
+                              failed_column = COLUMN_NAME;
+      IF failed_table IS DISTINCT FROM 'reward_purchase_reservation_detail'
+         OR (CASE WHEN SQLSTATE = '23502' THEN failed_column ELSE failed_constraint END)
+            IS DISTINCT FROM invalid.expected THEN RAISE; END IF;
+    END;
+    IF EXISTS (SELECT FROM reward_source_evaluation WHERE organization_id = tenant
+               AND trigger_event = invalid.kind AND source_reference = 'ORDER-BAD') THEN
+      RAISE EXCEPTION 'failed purchase left an evaluation';
+    END IF;
+  END LOOP;
+
+  BEGIN
+    UPDATE reward_purchase_reservation_detail SET points = 10
+      WHERE organization_id = tenant AND trigger_event = event_kind
+        AND source_reference = 'ORDER-2' AND rule_id = monthly;
+    RAISE assert_failure USING MESSAGE = 'purchase detail allowed update';
+  EXCEPTION WHEN restrict_violation THEN NULL;
+  END;
+  BEGIN
+    DELETE FROM reward_purchase_reservation_detail
+      WHERE organization_id = tenant AND trigger_event = event_kind
+        AND source_reference = 'ORDER-2' AND rule_id = monthly;
+    RAISE assert_failure USING MESSAGE = 'purchase detail allowed delete';
+  EXCEPTION WHEN restrict_violation THEN NULL;
+  END;
+  BEGIN
+    TRUNCATE reward_purchase_reservation_detail;
+    RAISE assert_failure USING MESSAGE = 'purchase detail allowed truncate';
+  EXCEPTION WHEN restrict_violation THEN NULL;
+  END;
+
+  IF (SELECT array_agg(points ORDER BY source_reference)
+      FROM reward_purchase_reservation_detail
+      WHERE organization_id = tenant AND trigger_event = event_kind
+        AND rule_id = monthly AND period_key = period) IS DISTINCT FROM ARRAY[15, 5] THEN
+    RAISE EXCEPTION 'purchase reservation split changed';
+  END IF;
+END`;
+
 /**
  * What each service's schema must contain after `up`, and must not contain
  * after `down`.
@@ -2580,6 +2710,8 @@ export const CONSTRUCTION_DATA_ROLLBACK = {
  * the down script drops but the forward migration forgets to recreate would
  * leave a ledger that is append-only in name only.
  *
+ * `upProbe` is an optional PL/pgSQL block run inside a rolled-back transaction
+ * after both forward deployments.
  * `dataRollback` is optional and describes a rollback that has to be tested
  * against **rows**, not just against an empty schema.
  */
@@ -2909,6 +3041,7 @@ export const EXPECTED = {
     ],
   },
   economic: {
+    upProbe: PURCHASE_RESERVATION_PROBE,
     // D-045: the runtime role owns nothing and cannot create the scratch schema
     // or database; the migrator owns rasta_economic.
     connectAs: 'migrator',
@@ -2929,6 +3062,8 @@ export const EXPECTED = {
       'payment_reconciliation_resolution',
       'payment_reconciliation_requeue',
       'payment_refund_decline',
+      'reward_source_evaluation',
+      'reward_purchase_reservation_detail',
       // What the provider answered, and how each task was decided (#1017 r3).
       'payment_provider_outcome',
       'payment_reconciliation_decision',
@@ -2954,6 +3089,7 @@ export const EXPECTED = {
       'transaction_hold_decision',
     ],
     triggers: [
+      'tg_purchase_reward_detail_immutable',
       'trg_ledger_entry_immutable',
       'trg_journal_immutable',
       'trg_journal_balanced',
@@ -3060,6 +3196,7 @@ export const EXPECTED = {
       ['JournalType', 'SETTLEMENT_REVERSAL'],
     ],
     functions: [
+      'preserve_purchase_reward_detail',
       'reject_commission_mutation',
       'commission_rule_effective_dated',
       // One scope's rule changes and the pricings that read them take turns (D-057).
@@ -3166,6 +3303,11 @@ export const EXPECTED = {
       'ck_payment_intent_creator_identity',
       // Only the STATEMENT_APPROVED consumer records a statement's obligation (ADR-068 § 6).
       'ck_transaction_statement_obligation',
+      'fk_purchase_detail_evaluation',
+      'ck_purchase_detail_event',
+      'ck_purchase_detail_rule',
+      'ck_purchase_detail_points',
+      'ck_purchase_detail_period',
       // A participation subject is a person with an instant; versions are numbered once.
       'ck_reward_source_evaluation_subject',
       'ck_participation_rule_contributions',
@@ -4241,6 +4383,29 @@ export const EXPECTED = {
     // D-045: the runtime role owns nothing and lost CREATEDB, so the scratch schema is
     // created — and migrated — as the migrator, which owns rasta_procurement.
     connectAs: 'migrator',
+    dataRollback: {
+      migration: '20261217090000_approval_policy',
+      label: 'a draft approval policy and its audit history',
+      steps: [
+        {
+          label: 'refuse to discard approval policy history',
+          runDownScript: true,
+          mustFail: 'refusing to reverse 20261217090000_approval_policy: policy history exists',
+          // Insert inside the refused transaction so the empty reversal needs no guard bypass.
+          refusalFixture: `
+            INSERT INTO approval_policy
+              (organization_id, workflow_key, id, policy_version, author_organization_id,
+               author_role, author, steps, created_at, status, version, hierarchy_version)
+            VALUES ('ORG-MIGCHECK', 'WF-MIGCHECK', 'POLICY-MIGCHECK', 1, 'ORG-MIGCHECK',
+                    'TEST-AUTHOR', '{}', '[{}]', '2026-03-01T00:00:00Z', 'DRAFT', 1, 1);
+            INSERT INTO approval_policy_audit
+              (organization_id, workflow_key, policy_id, version, status, hierarchy_version,
+               action, actor_id, actor_organization_id, correlation_id, occurred_at)
+            VALUES ('ORG-MIGCHECK', 'WF-MIGCHECK', 'POLICY-MIGCHECK', 1, 'DRAFT', 1,
+                    'CREATED', 'ACTOR-MIGCHECK', 'ORG-MIGCHECK', 'CORR-MIGCHECK', '2026-03-01T00:00:00Z');`,
+        },
+      ],
+    },
     tables: [
       'demand_aggregation',
       'demand_request',
@@ -4254,6 +4419,8 @@ export const EXPECTED = {
       // COM-007 PR 8: a supplier's sealed quotation and the RFQ's receipt chain.
       'quotation',
       'quotation_receipt',
+      'approval_policy',
+      'approval_policy_audit',
     ],
     types: [],
     triggers: [
@@ -4282,6 +4449,9 @@ export const EXPECTED = {
       'tg_quotation_receipt_check',
       'tg_quotation_receipt_guard',
       'tg_quotation_receipt_no_truncate',
+      'tg_approval_policy_guard',
+      'tg_approval_policy_preserve',
+      'tg_approval_policy_audit_guard',
     ],
     functions: [
       'demand_aggregation_guard',
@@ -4294,6 +4464,8 @@ export const EXPECTED = {
       'quotation_guard',
       'quotation_receipt_guard',
       'quotation_receipt_check',
+      'approval_policy_guard',
+      'approval_policy_preserve_history',
     ],
     indexes: [
       'ux_demand_aggregation_org_id',
@@ -4316,6 +4488,9 @@ export const EXPECTED = {
       'ux_quotation_receipt_receipt',
       'ux_quotation_receipt_previous',
       'ux_quotation_receipt_revision',
+      'ux_po_policy_sequence',
+      'ux_po_policy_active',
+      'ix_po_policy_hierarchy',
     ],
     constraints: [
       'fk_demand_request_aggregation',
@@ -4335,6 +4510,12 @@ export const EXPECTED = {
       'ck_quotation_seal',
       'ck_quotation_withdrawn',
       'ck_quotation_receipt_shape',
+      'ck_po_policy_versions',
+      'ck_po_policy_status',
+      'ck_po_policy_active',
+      'ck_po_policy_evidence',
+      'ck_po_policy_audit_versions',
+      'fk_po_policy_audit_policy',
       // COM-007 PR 2: demands still to follow an ended window, the sweeper's claim, a cancellation.
       'ck_demand_aggregation_follow',
       'ck_demand_aggregation_sweep_claim',
@@ -4825,7 +5006,18 @@ export function assertionScript(expected, present, schema) {
     ),
   ].join('\n');
 
-  return `DO $$\nBEGIN\n${checks}\nEND\n$$;`;
+  const catalog = `DO $$\nBEGIN\n${checks}\nEND\n$$;`;
+  if (!present || !expected.upProbe) return catalog;
+  if (!/^[a-z_][a-z0-9_]*$/.test(schema) || schema === 'public') {
+    throw new Error('A forward data probe requires a scratch schema');
+  }
+  return `${catalog}
+BEGIN;
+SET LOCAL search_path TO pg_catalog, "${schema}", pg_temp;
+DO $probe$
+${expected.upProbe}
+$probe$;
+ROLLBACK;`;
 }
 
 // -----------------------------------------------------------------------------
@@ -5476,6 +5668,15 @@ export function downChainProblems(dataRollback, migrations, readSql) {
 
   for (const [index, step] of dataRollback.steps.entries()) {
     const where = `step ${index + 1} ("${step.label}")`;
+    if (
+      step.refusalFixture &&
+      (!step.mustFail ||
+        !step.runDownScript ||
+        (Array.isArray(step.runDownScript) && step.runDownScript.length !== 1))
+    ) {
+      problems.push(`${where}: a refusal fixture requires a single down that must fail`);
+      continue;
+    }
     if (step.runDownScript) {
       const chain = Array.isArray(step.runDownScript)
         ? step.runDownScript
@@ -6038,8 +6239,23 @@ export function psqlFileRunner(url, schema) {
     throw new Error(`psqlFileRunner: "${schema}" is not a plain lowercase identifier`);
   }
   const { target, env } = libpqInvocation(url);
-  return (file) => {
+  return (file, refusalFixture) => {
     const { mode, problems } = downFileMode(readFileSync(file, 'utf8'));
+    // psql wraps the -c fixture and --file together only in this mode.
+    if (refusalFixture) {
+      if (mode !== 'single-transaction') {
+        return { ok: false, output: 'A refusal fixture requires --single-transaction.' };
+      }
+      const fixture = lexSql(refusalFixture);
+      if (
+        fixture.problems.length ||
+        fixture.metaCommands.length ||
+        !fixture.statements.length ||
+        fixture.statements.some((sql) => !/^INSERT\s+INTO\b/i.test(sql))
+      ) {
+        return { ok: false, output: 'A refusal fixture may only insert synthetic rows.' };
+      }
+    }
     if (problems.length > 0) {
       return {
         ok: false,
@@ -6057,6 +6273,7 @@ export function psqlFileRunner(url, schema) {
         ...(mode === 'single-transaction' ? ['--single-transaction'] : []),
         '-c',
         `SET search_path TO "${schema}"`,
+        ...(refusalFixture ? ['-c', refusalFixture] : []),
         '--file',
         file,
       ],

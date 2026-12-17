@@ -24,6 +24,10 @@
 
 import { isValidElement, type ReactElement } from 'react';
 
+import { organizationProfile, renderTenantPage } from '@/test/tenant-identity';
+import { signedTopUp } from '@/test/top-up-receipt';
+import legacyDecline from '../../../../packages/testing/fixtures/legacy-top-up-decline.json';
+
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
@@ -53,7 +57,8 @@ jest.mock('next/navigation', () => ({
 }));
 
 /* eslint-disable @typescript-eslint/no-require-imports */
-const { TopBar } = require('@/ui') as typeof import('@/ui');
+const { ErrorState, TopBar } = require('@/ui') as typeof import('@/ui');
+const { PortalTenantName } = require('./PortalTenantName') as typeof import('./PortalTenantName');
 const { WalletScreen } = require('./wallet/WalletScreen') as typeof import('./wallet/WalletScreen');
 const WalletPage = (require('./wallet/page') as { default: WalletPageFn }).default;
 const HomePage = (require('./page') as { default: () => Promise<ReactElement> }).default;
@@ -72,9 +77,14 @@ const { forgetSharedRefreshes, renewSession } =
   require('@/server/session-refresh') as typeof import('@/server/session-refresh');
 const { openSession, sealSession } =
   require('@/server/session') as typeof import('@/server/session');
-const { NoActingOrganization } =
+const { NoActingOrganization, UnresolvedSessionOrganization } =
   require('@/server/session-organization') as typeof import('@/server/session-organization');
-const { fetchWallet } = require('@/server/wallet') as typeof import('@/server/wallet');
+const { fetchWallet, fetchHolds, fetchTransactions, fetchPaymentProvider, topUpWallet } =
+  require('@/server/wallet') as typeof import('@/server/wallet');
+const { useUnresolvedStore } =
+  require('@/server/unresolved-request') as typeof import('@/server/unresolved-request');
+const { memoryUnresolvedStore } =
+  require('@/server/unresolved-request-store') as typeof import('@/server/unresolved-request-store');
 const { pageContext } = require('@/server/page-context') as typeof import('@/server/page-context');
 const { CONTEXT_PARAM } = require('@/lib/page-context') as typeof import('@/lib/page-context');
 const { actingAccessToken } =
@@ -89,7 +99,11 @@ type WalletPageFn = (props: {
 const SECRET = 'a-secret-that-is-long-enough-to-be-a-key';
 const A = 'ORG-DEH-0001';
 const B = 'ORG-DEH-0002';
+const WALLET_A = 'WLT_00000000000000000000000001';
+const WALLET_B = 'WLT_00000000000000000000000002';
+const TOP_UP_MINOR = '50000';
 const ADMIN = 'ORGANIZATION_ADMIN';
+const MOCK_PROVIDER = { provider: 'mock', simulated: true } as const;
 const now = () => Math.floor(Date.now() / 1000);
 
 /** A token active in `active`, granting `grants` (organization → roles). */
@@ -126,7 +140,9 @@ let sent: Sent[] = [];
 /** Wallets opened, by organization (`GET /v1/wallets/me` opens one, economic wallet.controller). */
 let opened: Set<string>;
 /** Credits, by wallet, with the key they were sent under (a replay is not a second credit). */
-let credits: Map<string, Set<string>>;
+let credits: Map<string, Map<string, bigint>>;
+let failedReceipt: { key: string; status?: number; body: Record<string, unknown> } | undefined;
+let responseFault: 'FOREIGN_WALLET' | 'MISSING_JOURNAL' | undefined;
 const originalFetch = globalThis.fetch;
 
 function actedFor(accessToken: string, header: string | null): string | null {
@@ -144,9 +160,13 @@ const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 beforeEach(() => {
+  process.env.WEB_HAS_DISCOVERY_PAGES = 'true';
   sent = [];
   opened = new Set();
   credits = new Map();
+  failedReceipt = undefined;
+  responseFault = undefined;
+  useUnresolvedStore(memoryUnresolvedStore());
   jar.cookie = undefined;
   jar.state = null;
   forgetSharedRefreshes();
@@ -165,18 +185,23 @@ beforeEach(() => {
       actedFor: organization,
       key: headers.get('idempotency-key'),
     });
-    if (organization === null) return json(403, { code: 'TENANT_MISMATCH', message: 'refused' });
-    const walletOf = (org: string) => `WAL_${org}`;
+    if (organization !== A && organization !== B)
+      return json(403, { code: 'TENANT_MISMATCH', message: 'refused' });
+    const walletId = organization === A ? WALLET_A : WALLET_B;
     if (method === 'GET' && url.pathname === '/v1/wallets/me') {
+      if (url.searchParams.get('currency') !== 'IRR')
+        return json(400, { code: 'VALIDATION_ERROR', message: 'currency' });
       opened.add(organization);
+      let balance = 0n;
+      for (const amount of credits.get(walletId)?.values() ?? []) balance += amount;
       return json(200, {
-        id: walletOf(organization),
-        organizationId: organization,
+        id: responseFault === 'FOREIGN_WALLET' ? WALLET_B : walletId,
+        organizationId: responseFault === 'FOREIGN_WALLET' ? B : organization,
         currency: 'IRR',
         status: 'ACTIVE',
-        ledgerBalanceMinor: '0',
+        ledgerBalanceMinor: balance.toString(),
         pendingBalanceMinor: '0',
-        availableBalanceMinor: '0',
+        availableBalanceMinor: balance.toString(),
         createdAt: '2026-11-01T00:00:00.000Z',
         updatedAt: '2026-11-01T00:00:00.000Z',
       });
@@ -188,26 +213,46 @@ beforeEach(() => {
       return json(200, { items: [], nextCursor: null, hasMore: false });
     }
     if (method === 'GET' && url.pathname === '/v1/wallets/provider') {
-      return json(200, { provider: 'MOCK', simulated: true });
+      return json(200, MOCK_PROVIDER);
     }
     const topUp = /^\/v1\/wallets\/([^/]+)\/top-up$/.exec(url.pathname);
     if (method === 'POST' && topUp) {
       // economic-service's ownWallet: a wallet of another organization is a 404.
-      if (topUp[1] !== walletOf(organization))
-        return json(404, { code: 'NOT_FOUND', message: 'x' });
-      const keys = credits.get(topUp[1]!) ?? new Set<string>();
-      keys.add(headers.get('idempotency-key') ?? '');
-      credits.set(topUp[1]!, keys);
-      return json(201, {
-        paymentIntentId: 'PIN_1',
-        transactionId: 'TXN_1',
+      if (topUp[1] !== walletId) return json(404, { code: 'NOT_FOUND', message: 'x' });
+      const key = headers.get('idempotency-key');
+      if (!key || init?.body !== JSON.stringify({ amountMinor: TOP_UP_MINOR }))
+        return json(400, { code: 'VALIDATION_ERROR', message: 'invalid top-up' });
+      const signed = (body: Record<string, unknown>) =>
+        json(201, signedTopUp(body, bearer, organization, walletId, key));
+      if (key === failedReceipt?.key) {
+        const { status = 201, body } = failedReceipt;
+        return status === 201 ? signed(body) : json(status, body);
+      }
+      const entries = credits.get(walletId) ?? new Map<string, bigint>();
+      if (!entries.has(key)) entries.set(key, BigInt(TOP_UP_MINOR));
+      credits.set(walletId, entries);
+      return signed({
+        balances: {
+          ledgerBalanceMinor: TOP_UP_MINOR,
+          pendingBalanceMinor: '0',
+          availableBalanceMinor: TOP_UP_MINOR,
+        },
+        paymentIntentId: 'PAY_00000000000000000000000001',
+        transactionId: 'TXN_00000000000000000000000002',
+        journalId:
+          responseFault === 'MISSING_JOURNAL' ? undefined : 'JRN_00000000000000000000000003',
         status: 'CAPTURED',
-        amountMinor: '50000',
+        amountMinor: TOP_UP_MINOR,
         currency: 'IRR',
-        provider: 'MOCK',
-        simulated: true,
+        ...MOCK_PROVIDER,
         failureReason: null,
       });
+    }
+    if (method === 'GET' && url.pathname === `/v1/organizations/${organization}`) {
+      return json(
+        200,
+        organizationProfile(organization, organization === A ? 'سازمان نخست' : 'سازمان دوم'),
+      );
     }
     if (method === 'GET' && url.pathname === '/v1/users/me') {
       return json(200, {
@@ -223,6 +268,7 @@ beforeEach(() => {
 });
 
 afterAll(() => {
+  useUnresolvedStore();
   globalThis.fetch = originalFetch;
 });
 
@@ -284,6 +330,12 @@ const propsOf = (tree: ReactElement, type: unknown): Record<string, unknown> => 
   return found[0]!.props as Record<string, unknown>;
 };
 
+/** The sidebar and home shortcuts may both link to the same destination. */
+function purchasingLinks(html: string): Set<string> {
+  const links = html.matchAll(/<a\b[^>]*\bhref="(\/(?:marketplace|orders|procurement\/)[^"]*)"/g);
+  return new Set(Array.from(links, (match) => match[1]!.replaceAll('&amp;', '&')));
+}
+
 const wallet = (query: Record<string, string> = {}) =>
   WalletPage({ searchParams: Promise.resolve(query) });
 
@@ -291,7 +343,7 @@ function topUpForm(csrf: string, submissionId: string): FormData {
   const form = new FormData();
   form.set('csrf', csrf);
   form.set('submission', submissionId);
-  form.set('amountMinor', '50000');
+  form.set('amountMinor', TOP_UP_MINOR);
   return form;
 }
 
@@ -324,17 +376,178 @@ describe('a refresh after the account was switched to B elsewhere', () => {
   it('the wallet page is A’s: labelled A, keyed A, and every read names A and is answered for A', async () => {
     await refreshWith(signedInForA(), switched);
     const tree = await wallet();
-    expect(propsOf(tree, TopBar).organizationName).toBe(A);
+    expect(propsOf(tree, TopBar).organizationName).toMatchObject({
+      type: PortalTenantName,
+      props: { session: { organizationId: A } },
+    });
+    const { labels } = await renderTenantPage(tree);
+    expect(labels).toEqual(['سازمان نخست']);
+    expect(sent.some(({ path }) => path === `/v1/organizations/${A}`)).toBe(true);
     expect(tree.key).toBe(`organization:${A}`);
     const screen = propsOf(tree, WalletScreen) as {
       wallet: { kind: string; data?: { id: string } };
     };
-    expect(screen.wallet).toMatchObject({ kind: 'OK', data: { id: `WAL_${A}` } });
+    expect(screen.wallet).toMatchObject({
+      kind: 'OK',
+      data: { id: WALLET_A, organizationId: A, currency: 'IRR', availableBalanceMinor: '0' },
+    });
 
     expect(sent.length).toBeGreaterThanOrEqual(4);
     expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
     // Oracle (addendum H): reading A's wallet opened no wallet in B.
     expect([...opened]).toEqual([A]);
+  });
+
+  it('withholds B’s wallet, its holds and the top-up form on a mismatched reply for A', async () => {
+    await refreshWith(signedInForA(), switched);
+    responseFault = 'FOREIGN_WALLET';
+    const start = sent.length;
+    const tree = await wallet();
+    const error = propsOf(tree, ErrorState);
+    expect(error).toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    expect(error).not.toHaveProperty('data');
+    expect(JSON.stringify(error)).not.toContain(WALLET_B);
+    expect(elements(tree).some((element) => element.type === WalletScreen)).toBe(false);
+    // Stop before any holds, transaction, provider or payment recovery request.
+    expect(sent.slice(start)).toEqual([
+      expect.objectContaining({ path: '/v1/wallets/me', method: 'GET', header: A, actedFor: A }),
+    ]);
+    expect([...opened]).toEqual([A]);
+  });
+
+  it.each([
+    legacyDecline.failureReason,
+    'PROVIDER_DECLINED',
+    'CAPTURE_DECLINED',
+    'WALLET_BALANCE_LIMIT',
+    'CAPTURE_NOT_CREDITED',
+  ])(
+    'replays terminal %s without credit and accepts a fresh request exactly once',
+    async (reason) => {
+      await refreshWith(signedInForA(), switched);
+      type Screen = { submissionId: string; csrfToken: string };
+      const first = propsOf(await wallet(), WalletScreen) as Screen;
+      failedReceipt = {
+        key: first.submissionId,
+        body: { ...legacyDecline, failureReason: reason },
+      };
+      const form = topUpForm(first.csrfToken, first.submissionId);
+      const declined = { kind: 'DECLINED', correlationId: expect.any(String) };
+      expect(await submit(WALLET_A, form)).toEqual(declined);
+      expect(await submit(WALLET_A, form)).toEqual(declined);
+      expect(credits.size).toBe(0);
+
+      const next = propsOf(await wallet(), WalletScreen) as Screen;
+      expect(next).toMatchObject({
+        topUpState: { kind: 'IDLE' },
+        wallet: { kind: 'OK', data: { id: WALLET_A, availableBalanceMinor: '0' } },
+      });
+      expect(next.submissionId).not.toBe(first.submissionId);
+      const fresh = topUpForm(next.csrfToken, next.submissionId);
+      expect(await submit(WALLET_A, fresh)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
+      expect(await submit(WALLET_A, fresh)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
+      expect(credits).toEqual(
+        new Map([[WALLET_A, new Map([[next.submissionId, BigInt(TOP_UP_MINOR)]])]]),
+      );
+      const writes = sent.filter(({ method }) => method === 'POST');
+      expect(writes.map(({ key }) => key)).toEqual([
+        first.submissionId,
+        first.submissionId,
+        next.submissionId,
+        next.submissionId,
+      ]);
+      expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
+    },
+  );
+
+  it.each([
+    { failureReason: 'UNKNOWN' },
+    { failureReason: 'CAPTURED_REFUND_UNKNOWN' },
+    { failureReason: 'CAPTURED_NOT_CREDITED' },
+    { failureReason: 'REFUND_UNKNOWN' },
+    { failureReason: 'FUTURE_DECLINE' },
+    { transactionId: 'TXN_00000000000000000000000002' },
+    { journalId: 'JRN_00000000000000000000000003' },
+    {
+      balances: {
+        ledgerBalanceMinor: TOP_UP_MINOR,
+        pendingBalanceMinor: '0',
+        availableBalanceMinor: TOP_UP_MINOR,
+      },
+    },
+    {
+      status: 'CAPTURED',
+      transactionId: 'TXN_00000000000000000000000002',
+      journalId: 'JRN_00000000000000000000000003',
+      balances: undefined,
+    },
+    { organizationId: B },
+    { walletId: WALLET_B },
+  ])('holds ambiguous %j across reload and blocks retries from either tab', (changes) =>
+    expectHeldAcrossTabs(201, { ...legacyDecline, ...changes }),
+  );
+
+  it('holds an unresolved capture on 422 across reload and both tabs', () =>
+    expectHeldAcrossTabs(422, { code: 'BUSINESS_RULE_VIOLATION', message: 'unresolved' }));
+
+  it('holds an unresolved active replay after an internal error across reload and both tabs', () =>
+    expectHeldAcrossTabs(500, { code: 'INTERNAL_ERROR', message: 'Internal error' }));
+
+  async function expectHeldAcrossTabs(
+    status: number,
+    body: Record<string, unknown>,
+  ): Promise<void> {
+    await refreshWith(signedInForA(), switched);
+    type Screen = { submissionId: string; csrfToken: string };
+    const { submissionId, csrfToken } = propsOf(await wallet(), WalletScreen) as Screen;
+    const other = propsOf(await wallet(), WalletScreen) as Screen;
+    expect(other.submissionId).not.toBe(submissionId);
+    const form = topUpForm(csrfToken, submissionId);
+    failedReceipt = { key: submissionId, status, body };
+    const values = { amountMinor: TOP_UP_MINOR };
+    expect(await submit(WALLET_A, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: expect.any(String),
+      submissionId,
+      values,
+    });
+
+    failedReceipt = undefined;
+    const held = { kind: 'HELD', submissionId, values };
+    expect(propsOf(await wallet(), WalletScreen)).toMatchObject({ topUpState: held });
+    expect(await submit(WALLET_A, form)).toMatchObject(held);
+    expect(await submit(WALLET_A, topUpForm(other.csrfToken, other.submissionId))).toMatchObject(
+      held,
+    );
+    expect(sent.filter(({ method }) => method === 'POST')).toHaveLength(1);
+    expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
+    expect(credits.size).toBe(0);
+  }
+
+  it('holds a credited request with no journal on reload and blocks another dispatch', async () => {
+    await refreshWith(signedInForA(), switched);
+    const screen = propsOf(await wallet(), WalletScreen) as {
+      submissionId: string;
+      csrfToken: string;
+    };
+    const form = topUpForm(screen.csrfToken, screen.submissionId);
+    responseFault = 'MISSING_JOURNAL';
+    expect(await submit(WALLET_A, form)).toMatchObject({
+      kind: 'UNCONFIRMED',
+      submissionId: screen.submissionId,
+    });
+    responseFault = undefined;
+    const held = { kind: 'HELD', submissionId: screen.submissionId };
+    expect(propsOf(await wallet(), WalletScreen)).toMatchObject({
+      wallet: { kind: 'OK', data: { id: WALLET_A, availableBalanceMinor: TOP_UP_MINOR } },
+      topUpState: held,
+    });
+    expect(await submit(WALLET_A, form)).toMatchObject(held);
+    expect(sent.filter(({ method }) => method === 'POST')).toHaveLength(1);
+    expect(sent.every(({ header, actedFor }) => header === A && actedFor === A)).toBe(true);
+    expect(credits).toEqual(
+      new Map([[WALLET_A, new Map([[screen.submissionId, BigInt(TOP_UP_MINOR)]])]]),
+    );
   });
 
   it('a form drawn for A is sent for A, and its replay too — B’s wallet is never credited, never opened', async () => {
@@ -343,37 +556,88 @@ describe('a refresh after the account was switched to B elsewhere', () => {
     const screen = propsOf(tree, WalletScreen) as { submissionId: string; csrfToken: string };
     const form = topUpForm(screen.csrfToken, screen.submissionId);
 
-    expect(await submit(`WAL_${A}`, form)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
+    expect(await submit(WALLET_A, form)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
     // The same submission again — a retry of the same form: the same key, for A.
-    expect(await submit(`WAL_${A}`, form)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
+    expect(await submit(WALLET_A, form)).toEqual({ thrown: 'Error: NEXT_REDIRECT:/wallet' });
 
+    expect(propsOf(await wallet(), WalletScreen).wallet).toMatchObject({
+      kind: 'OK',
+      data: {
+        id: WALLET_A,
+        organizationId: A,
+        currency: 'IRR',
+        ledgerBalanceMinor: TOP_UP_MINOR,
+        availableBalanceMinor: TOP_UP_MINOR,
+      },
+    });
     const writes = sent.filter(({ method }) => method === 'POST');
     expect(writes).toHaveLength(2);
     for (const write of writes) {
       expect(write).toMatchObject({
-        path: `/v1/wallets/WAL_${A}/top-up`,
+        path: `/v1/wallets/${WALLET_A}/top-up`,
         header: A,
         actedFor: A,
         key: screen.submissionId,
       });
     }
     expect(sent.every(({ actedFor }) => actedFor === A)).toBe(true);
-    expect([...credits.keys()]).toEqual([`WAL_${A}`]);
-    expect(credits.get(`WAL_${A}`)).toEqual(new Set([screen.submissionId]));
-    expect(credits.has(`WAL_${B}`)).toBe(false);
+    expect([...credits.keys()]).toEqual([WALLET_A]);
+    expect(credits.get(WALLET_A)).toEqual(new Map([[screen.submissionId, BigInt(TOP_UP_MINOR)]]));
+    expect(credits.has(WALLET_B)).toBe(false);
     expect(opened.has(B)).toBe(false);
   });
 
   it('home draws A and A’s roles — not B’s — and asks for the person’s own record naming A', async () => {
     await refreshWith(signedInForA(), token(B, { [A]: ['FLEET_MANAGER'], [B]: [ADMIN] }));
-    const { renderToStaticMarkup } = jest.requireActual(
-      'react-dom/server',
-    ) as typeof import('react-dom/server');
-    const html = renderToStaticMarkup(await HomePage());
+    const { html, labels } = await renderTenantPage(await HomePage());
+    expect(labels).toEqual(['سازمان نخست']);
     expect(html).toContain('مدیر ناوگان');
     expect(html).not.toContain('مدیر سازمان');
-    expect(sent).toEqual([expect.objectContaining({ path: '/v1/users/me', header: A })]);
+    expect(purchasingLinks(html)).toEqual(new Set());
+    expect(sent.map(({ path }) => path).sort()).toEqual([
+      '/v1/assets',
+      `/v1/organizations/${A}`,
+      '/v1/users/me',
+    ]);
+    expect(
+      sent.every(
+        ({ method, header, actedFor }) => method === 'GET' && header === A && actedFor === A,
+      ),
+    ).toBe(true);
   });
+
+  it.each([
+    { roleA: 'PROCUREMENT_USER', roleB: 'SUPPLIER', view: 'buyer' },
+    { roleA: 'SUPPLIER', roleB: 'PROCUREMENT_USER', view: 'supplier' },
+    { roleA: 'PROCUREMENT_USER', roleB: 'SUPPLIER', view: null },
+    { roleA: 'SUPPLIER', roleB: 'PROCUREMENT_USER', view: null },
+  ])(
+    'pins $roleA purchasing links to A after renewal with RFQ view $view',
+    async ({ roleA, roleB, view }) => {
+      // Next enables discovery only in builds containing both RFQ pages.
+      process.env.WEB_HAS_DISCOVERY_PAGES = String(view !== null);
+      const before = signedInForA();
+      const renewal = await refreshWith(before, token(B, { [A]: [roleA], [B]: [roleB] }));
+      expect(renewal.kind).toBe('RENEWED');
+      const { html, labels } = await renderTenantPage(await HomePage());
+      expect(labels).toEqual(['سازمان نخست']);
+      expect(purchasingLinks(html)).toEqual(
+        new Set([
+          '/marketplace',
+          '/orders',
+          ...(roleA === 'PROCUREMENT_USER' ? ['/procurement/demands'] : []),
+          ...(view === 'buyer' ? ['/procurement/discovery'] : []),
+          ...(view
+            ? [`/procurement/discovery?view=${view}&${CONTEXT_PARAM}=${pageContext(before)}`]
+            : []),
+        ]),
+      );
+      expect(sent).toContainEqual(expect.objectContaining({ path: '/v1/users/me' }));
+      for (const request of sent) {
+        expect(request).toMatchObject({ method: 'GET', header: A, actedFor: A });
+      }
+    },
+  );
 });
 
 describe('a refresh whose token no longer grants A', () => {
@@ -399,7 +663,7 @@ describe('a refresh whose token no longer grants A', () => {
       expect(claimsOf(session.accessToken).org_id).toBe(B);
 
       await expect(wallet()).rejects.toThrow('NEXT_REDIRECT:/login?returnTo=/wallet');
-      expect(await submit(`WAL_${A}`, topUpForm(screen.csrfToken, screen.submissionId))).toEqual({
+      expect(await submit(WALLET_A, topUpForm(screen.csrfToken, screen.submissionId))).toEqual({
         kind: 'REFUSED',
         reason: 'NO_SESSION',
       });
@@ -457,7 +721,7 @@ describe('a form drawn for A, after the session acts for another organization (a
       { ...inA, organizationId: B, accessToken: token(B, { [A]: [ADMIN], [B]: [ADMIN] }) },
       SECRET,
     );
-    expect(await submit(`WAL_${A}`, topUpForm(screen.csrfToken, screen.submissionId))).toEqual({
+    expect(await submit(WALLET_A, topUpForm(screen.csrfToken, screen.submissionId))).toEqual({
       kind: 'REFUSED',
       reason: 'SUBMISSION',
     });
@@ -475,7 +739,14 @@ describe('a form drawn for A, after the session acts for another organization (a
       { ...inA, organizationId: B, accessToken: token(B, { [B]: [ADMIN] }) },
       SECRET,
     );
-    await wallet(query);
+    const tree = await wallet(query);
+    expect((await renderTenantPage(tree)).labels).toEqual(['سازمان دوم']);
+    expect(tree.key).toBe(`organization:${B}`);
+    expect(propsOf(tree, WalletScreen).wallet).toMatchObject({
+      kind: 'OK',
+      data: { id: WALLET_B, organizationId: B, currency: 'IRR', availableBalanceMinor: '0' },
+    });
+    expect(sent.every(({ header, actedFor }) => header === B && actedFor === B)).toBe(true);
     const read = sent.find(({ path }) => path === '/v1/transactions');
     expect(read?.search ?? '').not.toContain('CURSOR_OF_A');
     expect(read?.header).toBe(B);
@@ -491,16 +762,30 @@ describe('a session that acts for no organization (addendum B)', () => {
       accessTokenExpiresAt: now() + 900,
     });
 
-  it('sends no tenant read at all — never a header-less one the guard would answer for B', async () => {
-    await expect(fetchWallet(none())).rejects.toThrow(NoActingOrganization);
-    expect(sent).toEqual([]);
-  });
+  it.each([
+    { organizationId: null, error: NoActingOrganization },
+    { organizationId: A, error: UnresolvedSessionOrganization },
+  ])(
+    'refuses wallet reads and writes before fetch for pin $organizationId without authority',
+    async ({ organizationId, error }) => {
+      const session = { ...none(), organizationId };
+      // Financial reads withhold all data. The write still reports the specific pin error.
+      await expect(fetchWallet(session)).resolves.toStrictEqual({ kind: 'FORBIDDEN' });
+      await expect(fetchHolds(session, WALLET_A)).resolves.toStrictEqual({ kind: 'FORBIDDEN' });
+      await expect(fetchTransactions(session)).resolves.toStrictEqual({ kind: 'FORBIDDEN' });
+      await expect(fetchPaymentProvider(session)).resolves.toStrictEqual({ kind: 'FORBIDDEN' });
+      await expect(
+        topUpWallet(session, WALLET_A, { amountMinor: TOP_UP_MINOR }, 'sub_invalid'),
+      ).rejects.toThrow(error);
+      expect(sent).toEqual([]);
+    },
+  );
 
   it('an action hidden from it by middleware answers NO_ORGANIZATION, nothing sent', async () => {
     // What `tenant-gate.ts` hands the action: no session, marked.
     jar.cookie = undefined;
     jar.state = 'no-organization';
-    expect(await submit(`WAL_${B}`, topUpForm('csrf-of-this-login', 'sub_x'))).toEqual({
+    expect(await submit(WALLET_B, topUpForm('csrf-of-this-login', 'sub_x'))).toEqual({
       kind: 'REFUSED',
       reason: 'NO_ORGANIZATION',
     });
@@ -512,8 +797,9 @@ describe('a session that acts for no organization (addendum B)', () => {
     const { renderToStaticMarkup } = jest.requireActual(
       'react-dom/server',
     ) as typeof import('react-dom/server');
-    const html = renderToStaticMarkup(await HomePage());
-    expect(html).toContain('انتخاب نشده');
+    const { html, labels } = await renderTenantPage(await HomePage());
+    expect(labels).toEqual(['بدون سازمان فعال']);
+    expect(purchasingLinks(html)).toEqual(new Set());
     expect(sent).toEqual([expect.objectContaining({ path: '/v1/users/me', header: null })]);
     expect(renderToStaticMarkup(await NoOrganizationPage())).toContain(NO_ORGANIZATION_TITLE);
   });

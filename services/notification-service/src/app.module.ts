@@ -45,9 +45,9 @@ import { ResolutionWorker } from './resolution/resolution.worker';
 import { IdentityHttpRecipientAdapter } from './recipients/identity-http.adapter';
 import { CachedRecipientPort } from './recipients/cached-recipient.port';
 import { RECIPIENT_PORT, type RecipientPort } from './recipients/recipient.port';
-import { SUBSCRIBED_TOPICS } from './rules/rules';
+import { rulesForProfile, subscribedTopics, type ActiveRules } from './rules/rules';
 import { withAddressScrubbing, type ScrubbedLogger } from './logging/scrub';
-import { ENV, LOGGER, MAIL_CHANNEL, SCRUBBED_LOGGER } from './tokens';
+import { ACTIVE_RULES, ENV, LOGGER, MAIL_CHANNEL, SCRUBBED_LOGGER } from './tokens';
 import { notificationItemBudgetMs, SMTP_TIMEOUT_PHASES } from './config/operation-budgets';
 import type { MailChannel } from './channels/mail.channel.port';
 import { SmtpMailChannel } from './channels/smtp.mail.channel';
@@ -144,12 +144,31 @@ import {
       useFactory: (env: NotificationEnv): PrismaService => new PrismaService(env.DATABASE_URL),
     },
 
-    NotificationRepository,
+    { provide: ACTIVE_RULES, useFactory: (): ActiveRules => rulesForProfile() },
+    {
+      provide: NotificationRepository,
+      inject: [PrismaService, ACTIVE_RULES],
+      useFactory: (prisma: PrismaService, rules: ActiveRules): NotificationRepository =>
+        new NotificationRepository(prisma, rules),
+    },
     EventPublisher,
-    InAppRepository,
+    {
+      provide: InAppRepository,
+      inject: [PrismaService, EventPublisher, ACTIVE_RULES],
+      useFactory: (
+        prisma: PrismaService,
+        events: EventPublisher,
+        rules: ActiveRules,
+      ): InAppRepository => new InAppRepository(prisma, events, rules),
+    },
     NotificationApiService,
     PreferencesRepository,
-    PreferencesService,
+    {
+      provide: PreferencesService,
+      inject: [PreferencesRepository, ACTIVE_RULES],
+      useFactory: (repository: PreferencesRepository, rules: ActiveRules): PreferencesService =>
+        new PreferencesService(repository, rules),
+    },
 
     /**
      * The mail channel behind its port (ADR-054 § 6, `docs/24` Q-37).
@@ -262,11 +281,12 @@ import {
 
     {
       provide: DispatcherConsumer,
-      inject: [ENV, SCRUBBED_LOGGER, NotificationRepository],
+      inject: [ENV, SCRUBBED_LOGGER, NotificationRepository, ACTIVE_RULES],
       useFactory: (
         env: NotificationEnv,
         logger: ScrubbedLogger,
         repository: NotificationRepository,
+        rules: ActiveRules,
       ): DispatcherConsumer =>
         new DispatcherConsumer(
           (handler) =>
@@ -274,7 +294,7 @@ import {
               {
                 ...kafkaConnection(env, env.KAFKA_CLIENT_ID),
                 groupId: env.KAFKA_CONSUMER_GROUP ?? DISPATCHER_CONSUMER_GROUP,
-                topics: [...SUBSCRIBED_TOPICS],
+                topics: subscribedTopics(rules),
                 // A first deployment must not replay seven days of warnings
                 // into people's inboxes. Nothing durable is lost: an active
                 // expiry condition is re-published by the next sweep (ADR § 8).
@@ -291,6 +311,7 @@ import {
           repository,
           env.NOTIFICATION_DEDUPE_RETENTION_DAYS,
           logger,
+          rules,
         ),
     },
 

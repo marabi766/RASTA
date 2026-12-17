@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import type { ReactNode } from 'react';
 
 import {
@@ -485,10 +486,10 @@ export function ContractDetailScreen({
         </div>
         <dl className="mt-4 grid gap-3 sm:grid-cols-2">
           <Term label="کارفرما">
-            <Identifier>{contract.organizationId}</Identifier>
+            <OrganizationReference id={contract.organizationId} />
           </Term>
           <Term label="پیمانکار">
-            <Identifier>{contract.contractorOrganizationId}</Identifier>
+            <OrganizationReference id={contract.contractorOrganizationId} />
           </Term>
           <Term label="پروژه">
             <Identifier>{contract.projectId}</Identifier>

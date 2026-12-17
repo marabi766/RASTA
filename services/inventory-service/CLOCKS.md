@@ -1,5 +1,10 @@
 # Inventory command clocks (audit F1)
 
+Only a valid `RASTA_PROVINCE_PROFILE` selecting `inventory` enables commands, replays, reads
+and background work. Otherwise the runtime database role check still runs, but the sweeper,
+outbox workers and maintenance timer stay stopped. Restarting with inventory enabled resumes
+expiry against the original deadlines. Each release and its outbox entry share a transaction.
+
 Expiry uses one database wall-clock reading (`clock_timestamp()`) after every stock lock and
 reservation lock needed for the decision. The command reuses that instant for reservation,
 stock balance, movement and event writes. `expires_at <= decision instant` is due, including

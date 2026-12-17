@@ -1,5 +1,20 @@
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { legacyParse } from '@rasta/contracts';
+import {
+  amountMinorSchema,
+  assetIdSchema,
+  ID_PREFIXES,
+  legacyParse,
+  seedIdSchema,
+} from '@rasta/contracts';
+import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
+import { EnvValidationError } from '@rasta/config';
+import {
+  INSURANCE_FIXTURE_DAYS,
+  insuranceComparisonSchema,
+  insuranceOfferSchema,
+  type InsuranceComparison,
+} from '@rasta/contracts/dist/common/insurance-quotes';
 
 import {
   POLICY_COVERAGES,
@@ -20,16 +35,25 @@ import {
   parseMoneyInput,
   toPersianDigits,
 } from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
 import { MAX_AMOUNT_MINOR } from '@/lib/repair-order-fields';
 
-import { ASSET_DISPLAY_TEXT, firstIssuePerField, readFields } from './asset-commands';
+import {
+  ASSET_DISPLAY_TEXT,
+  canonicalAssetIdentifier,
+  firstIssuePerField,
+  readFields,
+} from './asset-commands';
 import { readFromGateway, type ReadResult } from './assets';
 import { BIDI_CONTROL, localDateToIso } from './drivers';
 import { webServerEnv } from './env';
-import { renderableDate } from './instant';
+import { moduleEnabled } from './province';
+import { renderableDate, utcInstant } from './instant';
 import { signPayload, verifyPayload } from './signed-payload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import type { WebSession } from './session';
+import type { PageParamsResult } from './page-context';
+import { actingOrganizationId, sessionWriteRoles } from './session-organization';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
 
@@ -144,21 +168,82 @@ export function openAssetRecordBaseline(
 // Reads
 // ---------------------------------------------------------------------------
 
-const policySchema = z.object({
-  id: z.string(),
-  policyNumber: z.string(),
-  insurerName: z.string(),
-  coverage: z.string(),
-  /** Minor units as a string — a rial amount does not survive a JSON number. */
-  premiumMinor: z.string().nullable().prefault(null),
-  insuredValueMinor: z.string().nullable().prefault(null),
-  validFrom: renderableDate,
-  validTo: renderableDate,
-  status: z.string(),
-  daysUntilExpiry: z.number().int(),
-});
+// Bound canonical digits before the contract's BigInt check. Keep exact strings for formatMoney.
+const policyAmount = z
+  .string()
+  .regex(/^(0|[1-9]\d{0,18})$/)
+  .pipe(amountMinorSchema)
+  .nullable()
+  .prefault(null);
+
+export const POLICY_COMPARISON_FIELDS = ['policyNumber', 'insurerName', 'coverage'] as const;
+
+const verificationSchema = z
+  .strictObject({
+    source: z.literal('FIXTURE'),
+    result: z.enum(['MATCH', 'MISMATCH', 'UNAVAILABLE']),
+    live: z.literal('UNCONFIRMED'),
+    // Older services report a mismatch without naming the affected fields.
+    mismatchedFields: z
+      .array(z.enum(POLICY_COMPARISON_FIELDS))
+      .min(1)
+      .max(POLICY_COMPARISON_FIELDS.length)
+      .refine((fields) => new Set(fields).size === fields.length)
+      .optional(),
+  })
+  .refine(({ result, mismatchedFields }) => result === 'MISMATCH' || !mismatchedFields);
+
+const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
+const policySchema = z
+  .object({
+    id: z.string(),
+    policyNumber: z.string(),
+    insurerName: z.string(),
+    coverage: z.string(),
+    premiumMinor: policyAmount,
+    insuredValueMinor: policyAmount,
+    validFrom: renderableDate,
+    validTo: renderableDate,
+    status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),
+    verification: verificationSchema.optional(),
+    renewalEligible: z.boolean().optional(),
+    renewalOpensAt: utcInstant.optional(),
+    renewalBlockingPolicyIds: z.array(policyId).min(1).optional(),
+    renewalUnavailableReason: z
+      .enum(['NOT_STARTED', 'TOO_EARLY', 'EXPIRED', 'INACTIVE', 'UNSUPPORTED_COVERAGE', 'OVERLAP'])
+      .optional(),
+    daysUntilExpiry: z.number().int(),
+  })
+  .refine((policy) => {
+    const { renewalEligible, renewalOpensAt, renewalUnavailableReason: reason } = policy;
+    if (reason && renewalEligible !== false) return false;
+    const ids = policy.renewalBlockingPolicyIds;
+    if (
+      ids &&
+      (reason !== 'OVERLAP' || ids.includes(policy.id) || new Set(ids).size !== ids.length)
+    )
+      return false;
+    const hasWindow = reason === 'NOT_STARTED' || reason === 'TOO_EARLY' || reason === 'OVERLAP';
+    // Older lists give only a boolean. New opening times must fall inside the policy.
+    if (!renewalOpensAt) return !hasWindow;
+    return (
+      (renewalEligible === true || hasWindow) &&
+      policy.status === 'ACTIVE' &&
+      policy.coverage === 'THIRD_PARTY' &&
+      validityWindowOf(policy.validFrom, policy.validTo, new Date(renewalOpensAt)) === 'CURRENT'
+    );
+  });
 
 export type InsurancePolicySummary = z.infer<typeof policySchema>;
+
+const policyListSchema = z.array(policySchema).refine((rows) => {
+  if (!rows.some((row) => row.renewalBlockingPolicyIds)) return true;
+  const ids = new Set(rows.map((row) => row.id));
+  return (
+    ids.size === rows.length &&
+    rows.every((row) => row.renewalBlockingPolicyIds?.every((id) => ids.has(id)) ?? true)
+  );
+});
 
 const inspectionSchema = z.object({
   id: z.string(),
@@ -173,15 +258,468 @@ const inspectionSchema = z.object({
 
 export type InspectionSummary = z.infer<typeof inspectionSchema>;
 
-export function fetchInsurancePolicies(
+// Older policy lists carry no decision. Recheck dates in case the policy expired in transit.
+export function canPreviewRenewal(policy: InsurancePolicySummary, now: Date): boolean {
+  return (
+    policy.renewalEligible === true &&
+    policy.renewalUnavailableReason === undefined &&
+    policy.renewalBlockingPolicyIds === undefined &&
+    (policy.renewalOpensAt === undefined || Date.parse(policy.renewalOpensAt) <= now.getTime()) &&
+    policyId.safeParse(policy.id).success &&
+    policy.status === 'ACTIVE' &&
+    policy.coverage === 'THIRD_PARTY' &&
+    validityWindowOf(policy.validFrom, policy.validTo, now) === 'CURRENT'
+  );
+}
+
+const publicQuoteSchema = insuranceComparisonSchema.extend({
+  coverageOverlap: z.literal(true).optional(),
+});
+const quoteResponseSchema = publicQuoteSchema.extend({
+  ownershipBinding: z
+    .string()
+    .regex(/^[A-Za-z0-9_-]{43}$/)
+    .optional(),
+});
+type InsuranceQuoteResponse = z.infer<typeof quoteResponseSchema>;
+
+function renewalStart(validTo: string): number {
+  const expiry = new Date(validTo);
+  const midnight = new Date(expiry).setUTCHours(0, 0, 0, 0);
+  return midnight === expiry.getTime() ? midnight : expiry.setUTCHours(24, 0, 0, 0);
+}
+
+export function activeOverlaps(
+  policies: readonly InsurancePolicySummary[],
+  coverage: string,
+  start: number,
+  end: number,
+): InsurancePolicySummary[] {
+  return policies.filter((policy) => {
+    if (policy.status !== 'ACTIVE' || policy.coverage !== coverage) return false;
+    const from = Date.parse(policy.validFrom);
+    const to = Date.parse(policy.validTo);
+    return from < to && from < end && start < to;
+  });
+}
+
+export function renewalBlockers(
+  policy: InsurancePolicySummary,
+  policies: readonly InsurancePolicySummary[],
+): InsurancePolicySummary[] {
+  if (
+    policy.renewalEligible !== false ||
+    policy.renewalUnavailableReason !== 'OVERLAP' ||
+    !policy.renewalBlockingPolicyIds
+  )
+    return [];
+  // History can include prior owners. Dates can narrow the service's list, never expand it.
+  const ids = new Set(policy.renewalBlockingPolicyIds);
+  const start = renewalStart(policy.validTo);
+  const end = new Date(start);
+  end.setUTCDate(end.getUTCDate() + INSURANCE_FIXTURE_DAYS);
+  return activeOverlaps(
+    policies.filter((row) => ids.has(row.id)),
+    policy.coverage,
+    start,
+    end.getTime(),
+  );
+}
+
+// ADR-046. Read the server clock at validation time, including on requests spanning midnight.
+export function insuranceComparisonSchemaFor(
+  clock: () => Date,
+  renewal?: InsurancePolicySummary,
+): typeof quoteResponseSchema {
+  return quoteResponseSchema.refine(({ window, coverageOverlap, ownershipBinding }) => {
+    if (!renewal && ownershipBinding) return false;
+    const now = clock();
+    if (renewal && (coverageOverlap || !canPreviewRenewal(renewal, now))) return false;
+    const expected = renewal
+      ? renewalStart(renewal.validTo)
+      : new Date(now).setUTCHours(24, 0, 0, 0);
+    return Date.parse(window.validFrom) === expected;
+  });
+}
+
+function insuranceEnabled(): boolean {
+  try {
+    return moduleEnabled('insurance');
+  } catch (error) {
+    if (error instanceof EnvValidationError) return false;
+    throw error;
+  }
+}
+
+async function readInsuranceQuotes(
   session: WebSession,
   assetId: string,
-): Promise<ReadResult<InsurancePolicySummary[]>> {
+  renewal?: InsurancePolicySummary,
+): Promise<ReadResult<InsuranceQuoteResponse> | undefined> {
+  if (!insuranceEnabled()) return undefined;
+  if (renewal && !canPreviewRenewal(renewal, new Date())) return { kind: 'NOT_FOUND' };
+  const query = renewal
+    ? `?renewalPolicyId=${encodeURIComponent(renewal.id)}&bindOwnership=true`
+    : '?includeOverlap=true';
+  return readFromGateway(
+    session,
+    `/v1/assets/${encodeURIComponent(assetId)}/insurance-quotes${query}`,
+    insuranceComparisonSchemaFor(() => new Date(), renewal),
+  );
+}
+
+const REVIEW_PURPOSE = 'insurance-fixture-review';
+const SIMULATION_PURPOSE = 'insurance-fixture-simulation';
+const sampleAmounts = insuranceOfferSchema.pick({ premiumMinor: true, deductibleMinor: true });
+type SampleAmounts = z.infer<typeof sampleAmounts>;
+
+function amountsOf({ premiumMinor, deductibleMinor }: SampleAmounts): SampleAmounts {
+  return { premiumMinor, deductibleMinor };
+}
+
+const reviewSelection = z.object({
+  assetId: assetIdSchema,
+  renewalPolicyId: policyId.nullable(),
+  sample: z.enum(['sampleA', 'sampleB']),
+  terms: z.string(),
+  original: sampleAmounts.optional(),
+});
+type Sample = z.infer<typeof reviewSelection>['sample'];
+const simulationSelection = reviewSelection
+  .pick({ assetId: true, sample: true, terms: true })
+  .extend({ submissionId: z.uuidv4(), renewalPolicyId: policyId.nullable().prefault(null) });
+const simulationReceipt = z.union([
+  z.strictObject({
+    status: z.literal('SIMULATED'),
+    reference: z.templateLiteral(['SIM-', z.uuidv4()]),
+    receiptProof: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  }),
+  z.strictObject({ status: z.literal('UNVERIFIED') }),
+]);
+
+// Only these fields from the scoped policy list belong in the client comparison.
+function currentTerms(
+  policy: InsurancePolicySummary,
+): Pick<
+  InsurancePolicySummary,
+  'coverage' | 'validFrom' | 'validTo' | 'premiumMinor' | 'insuredValueMinor'
+> {
+  const { coverage, validFrom, validTo, premiumMinor, insuredValueMinor } = policy;
+  return { coverage, validFrom, validTo, premiumMinor, insuredValueMinor };
+}
+
+export interface InsuranceReviewForm {
+  readonly assetId: string;
+  readonly renewalPolicyId: string | null;
+  readonly csrfToken: string;
+  readonly tokens: Partial<Record<Sample, string>>;
+  readonly preview?: Pick<InsuranceComparison, 'window' | 'offers'> & {
+    current: ReturnType<typeof currentTerms>;
+  };
+}
+
+export type InsuranceQuoteRead = ReadResult<z.infer<typeof publicQuoteSchema>> & {
+  readonly review?: InsuranceReviewForm;
+};
+
+function uniquePolicy(
+  policies: ReadResult<InsurancePolicySummary[]> | undefined,
+  id: unknown,
+): InsurancePolicySummary | null {
+  if (policies?.kind !== 'OK') return null;
+  const matches = policies.data.filter((policy) => policy.id === id);
+  return matches.length === 1 ? (matches[0] ?? null) : null;
+}
+
+/** A distinct URL forces a document GET and a new selection even at the same anchor. */
+export function freshInsuranceComparisonHref(
+  context: string,
+  assetId: string,
+  renewalPolicyId: string | null,
+): string {
+  return contextHref(context, `/assets/${encodeURIComponent(assetId)}#insurance-quotes`, {
+    renewalPolicyId,
+    recompare: randomUUID(),
+  });
+}
+
+/** An empty query after an organization switch must not start a new-policy comparison. */
+export function insuranceComparisonTarget(
+  page: PageParamsResult,
+  policies: ReadResult<InsurancePolicySummary[]>,
+): { renewal: InsurancePolicySummary | null | undefined; requireSelection: boolean } | undefined {
+  if (page.kind === 'rejected') return undefined;
+  const { renewalPolicyId, recompare } = page.params;
+  if (recompare !== undefined && !z.string().uuid().safeParse(recompare).success) return undefined;
+  return {
+    renewal: renewalPolicyId === undefined ? undefined : uniquePolicy(policies, renewalPolicyId),
+    requireSelection: recompare !== undefined,
+  };
+}
+
+// Bind the disclosed gap or overlap even if dates and prices stay the same.
+// Renewal amounts and policy details stay behind the digest.
+function termsDigest(
+  data: InsuranceQuoteResponse,
+  sample: Sample,
+  renewal?: InsurancePolicySummary,
+  original?: SampleAmounts,
+): string {
+  const offer = data.offers[sample];
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        data.window,
+        original ? { ...offer, ...original } : offer,
+        // Keep the two empty date slots for existing new-policy selections.
+        ...(renewal ? [currentTerms(renewal), data.ownershipBinding] : [null, null]),
+        ...(data.coverageOverlap ? [data.coverageOverlap] : []),
+      ]),
+    )
+    .digest('base64url');
+}
+
+export async function fetchInsuranceQuotes(
+  session: WebSession,
+  assetId: string,
+  renewal?: InsurancePolicySummary,
+): Promise<InsuranceQuoteRead | undefined> {
+  const result = await readInsuranceQuotes(session, assetId, renewal);
+  if (result?.kind !== 'OK') return result;
+  // The binding stays on the server. Only its digest belongs in a signed form.
+  const { source, window, offers, coverageOverlap } = result.data;
+  const comparison = {
+    ...result,
+    data: { source, window, offers, ...(coverageOverlap && { coverageOverlap }) },
+  };
+  if (
+    !assetIdSchema.safeParse(assetId).success ||
+    !canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
+  )
+    return comparison;
+
+  const renewalPolicyId = renewal?.id ?? null;
+  const tokens: InsuranceReviewForm['tokens'] = {};
+  for (const sample of reviewSelection.shape.sample.options) {
+    const offer = result.data.offers[sample];
+    if (offer.status !== 'AVAILABLE') continue;
+    tokens[sample] = signPayload(
+      session,
+      REVIEW_PURPOSE,
+      {
+        assetId,
+        renewalPolicyId,
+        sample,
+        terms: termsDigest(result.data, sample, renewal),
+        // Signed payloads are readable. Keep current policy terms in the digest only.
+        original: amountsOf(offer),
+      },
+      webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+    );
+  }
+  if (!Object.keys(tokens).length) return comparison;
+  return {
+    ...comparison,
+    review: {
+      assetId,
+      renewalPolicyId,
+      csrfToken: session.csrfToken,
+      tokens,
+      ...(renewal && { preview: { current: currentTerms(renewal), window, offers } }),
+    },
+  };
+}
+
+type ReviewFailure =
+  | { kind: 'UNAVAILABLE' }
+  | {
+      kind: 'CHANGED';
+      repricing?: { sample: Sample; original: SampleAmounts; fresh: SampleAmounts };
+    };
+
+type ReviewedTerms = {
+  sample: Sample;
+  window: InsuranceComparison['window'];
+  offer: Extract<InsuranceComparison['offers'][Sample], { status: 'AVAILABLE' }>;
+};
+
+export type InsuranceSimulationResult =
+  | ReviewFailure
+  | ({ kind: 'SIMULATED' } & ReviewedTerms)
+  | { kind: 'UNVERIFIED' }
+  | { kind: 'RETRY'; confirmation: string };
+
+export type InsuranceReviewResult =
+  ReviewFailure | ({ kind: 'REVIEWED'; confirmation?: string } & ReviewedTerms);
+
+async function freshReviewContext(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+): Promise<{ kind: 'OK'; renewal?: InsurancePolicySummary } | { kind: 'UNAVAILABLE' } | undefined> {
+  // Never downgrade a missing or ambiguous renewal to a new-policy quote.
+  let renewal: InsurancePolicySummary | undefined;
+  if (renewalPolicyId !== null) {
+    const policies = await fetchInsurancePolicies(session, assetId);
+    if (policies?.kind === 'FORBIDDEN' || policies?.kind === 'NOT_FOUND') return undefined;
+    const policy = uniquePolicy(policies, renewalPolicyId);
+    if (!policy || !canPreviewRenewal(policy, new Date())) return { kind: 'UNAVAILABLE' };
+    renewal = policy;
+  }
+  return { kind: 'OK', renewal };
+}
+
+export async function reviewInsuranceQuote(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+  token: unknown,
+): Promise<InsuranceReviewResult | undefined> {
+  const selection = verifyPayload(session, REVIEW_PURPOSE, token, reviewSelection);
+  if (
+    !selection ||
+    selection.assetId !== assetId ||
+    selection.renewalPolicyId !== renewalPolicyId ||
+    !canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
+  ) {
+    // Unverified form arguments must never become a recovery URL.
+    return undefined;
+  }
+  const fresh = await freshReviewContext(session, assetId, renewalPolicyId);
+  if (!fresh || fresh.kind !== 'OK') return fresh;
+  const { renewal } = fresh;
+  // The scoped quote GET checks current ownership and overlaps again after the list read.
+  const result = await readInsuranceQuotes(session, selection.assetId, renewal);
+  if (result?.kind === 'FORBIDDEN' || result?.kind === 'NOT_FOUND') return undefined;
+  if (result?.kind !== 'OK') return { kind: 'UNAVAILABLE' };
+  const { sample } = selection;
+  const offer = result.data.offers[sample];
+  if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
+  if (termsDigest(result.data, sample, renewal) !== selection.terms) {
+    const { original } = selection;
+    // Restore only the fixture amounts. The fresh policy, window and overlap must still match.
+    if (original && termsDigest(result.data, sample, renewal, original) === selection.terms) {
+      return { kind: 'CHANGED', repricing: { sample, original, fresh: amountsOf(offer) } };
+    }
+    return { kind: 'CHANGED' };
+  }
+  const reviewed = { kind: 'REVIEWED' as const, sample, window: result.data.window, offer };
+  if (renewal && !result.data.ownershipBinding) return reviewed;
+  return {
+    ...reviewed,
+    confirmation: signPayload(
+      session,
+      SIMULATION_PURPOSE,
+      { assetId, renewalPolicyId, sample, terms: selection.terms, submissionId: randomUUID() },
+      webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+    ),
+  };
+}
+
+export async function confirmInsuranceSimulation(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+  token: unknown,
+): Promise<InsuranceSimulationResult | undefined> {
+  if (typeof token !== 'string' || !canRecordAssetCompliance(sessionWriteRoles(session) ?? []))
+    return undefined;
+  const selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
+  const organizationId = actingOrganizationId(session);
+  if (
+    !selection ||
+    selection.assetId !== assetId ||
+    selection.renewalPolicyId !== renewalPolicyId ||
+    organizationId === null
+  )
+    return undefined;
+
+  // Rebuild the command from a scoped read. The signed digest also covers overlap.
+  const fresh = await freshReviewContext(session, assetId, renewalPolicyId);
+  if (!fresh || fresh.kind !== 'OK') return fresh;
+  const { renewal } = fresh;
+  const quotes = await readInsuranceQuotes(session, assetId, renewal);
+  if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
+  const retry = { kind: 'RETRY' as const, confirmation: token };
+  if (quotes.kind !== 'OK') return retry;
+  const { sample, terms, submissionId } = selection;
+  const offer = quotes.data.offers[sample];
+  const { ownershipBinding } = quotes.data;
+  if (
+    offer.status !== 'AVAILABLE' ||
+    (renewal && !ownershipBinding) ||
+    termsDigest(quotes.data, sample, renewal) !== terms
+  )
+    return { kind: 'CHANGED' };
+
+  const reviewed = { sample, window: quotes.data.window, offer };
+  const result = await writeThroughGateway(session, {
+    path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
+    body: {
+      selection: { kind: 'REVIEWED', ...reviewed },
+      receipt: 'BOUND_V1',
+      ...(renewal && {
+        operation: 'RENEWAL_SIMULATION',
+        renewalPolicyId: renewal.id,
+        ownershipBinding,
+      }),
+    },
+    submissionId,
+    schema: simulationReceipt,
+    mapping: { paths: {} },
+  });
+  switch (result.kind) {
+    case 'CREATED': {
+      if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
+      // Match the asset API's BOUND_V1 tuple. Only the rechecked terms cross
+      // the server action boundary, never the proof or provider reference.
+      const { window } = reviewed;
+      const expected = createHmac('sha256', session.accessToken)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-simulation:v1',
+            organizationId,
+            assetId,
+            submissionId,
+            result.data.reference,
+            sample,
+            window.coverage,
+            window.validFrom,
+            window.validTo,
+            offer.currency,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+            ...(renewal ? [renewal.id, ownershipBinding] : []),
+          ]),
+        )
+        .digest('base64url');
+      if (!timingSafeEqual(Buffer.from(expected), Buffer.from(result.data.receiptProof)))
+        return retry;
+      return { kind: 'SIMULATED', ...reviewed };
+    }
+    case 'FORBIDDEN':
+    case 'NOT_FOUND':
+      return undefined;
+    case 'INVALID':
+      return { kind: 'UNAVAILABLE' };
+    case 'UNAVAILABLE':
+      return result.replayWindowClosed ? { kind: 'UNAVAILABLE' } : retry;
+    case 'IN_PROGRESS':
+    case 'UNKNOWN_OUTCOME':
+      return retry;
+  }
+}
+
+export async function fetchInsurancePolicies(
+  session: WebSession,
+  assetId: string,
+): Promise<ReadResult<InsurancePolicySummary[]> | undefined> {
+  if (!insuranceEnabled()) return undefined;
   // The id goes in a path segment, so it is encoded rather than interpolated.
   return readFromGateway(
     session,
     `/v1/assets/${encodeURIComponent(assetId)}/insurance-policies`,
-    z.array(policySchema),
+    policyListSchema,
   );
 }
 
@@ -530,8 +1068,54 @@ export const RECORD_INSPECTION_FIELD_MAPPING = mappingOf<RecordInspectionField>(
 // Sending
 // ---------------------------------------------------------------------------
 
-const answerSchema = z.object({ id: z.string().min(1) });
-export type WrittenRecord = z.infer<typeof answerSchema>;
+export type WrittenRecord = { id: string };
+
+// A replay carries the original countdown. Validate its shape without recalculating it.
+const recordFields = {
+  id: z.string().regex(/^\S+$/u),
+  daysUntilExpiry: z.number().int(),
+};
+
+// The forms already produce UTC instants and exact decimal rial strings. Require
+// explicit nulls for omitted inputs, even where the list reader tolerates omissions.
+function inspectionConfirmation(body: RecordInspectionBody): z.ZodType<WrittenRecord> {
+  // Certificate numbers keep their submitted digits in asset-service.
+  return z
+    .strictObject({
+      ...recordFields,
+      certificateNo: z.literal(body.certificateNo),
+      centerName: z.literal(body.centerName ?? null),
+      inspectedAt: z.literal(body.inspectedAt),
+      validTo: z.literal(body.validTo),
+      result: z.literal(body.result),
+      notes: z.literal(body.notes ?? null),
+    })
+    .transform(({ id }) => ({ id }));
+}
+
+function policyReceiptSchema(
+  session: WebSession,
+  assetId: string,
+  body: RecordPolicyBody,
+  submissionId: string,
+): z.ZodType<WrittenRecord> {
+  // Compare the stored values without changing the original, replayable request.
+  // Unlike the read view, a receipt must explicitly account for both amounts.
+  const organizationId = actingOrganizationId(session);
+  if (organizationId === null) return z.never();
+  return scopedPolicyReceiptSchema(organizationId, assetId, submissionId, session.accessToken)
+    .refine(
+      (receipt) =>
+        receipt.policyNumber === canonicalAssetIdentifier(body.policyNumber) &&
+        receipt.insurerName === canonicalAssetIdentifier(body.insurerName) &&
+        receipt.coverage === body.coverage &&
+        receipt.validFrom === body.validFrom &&
+        receipt.validTo === body.validTo &&
+        receipt.premiumMinor === (body.premiumMinor ?? null) &&
+        receipt.insuredValueMinor === (body.insuredValueMinor ?? null),
+    )
+    .transform(({ id }) => ({ id }));
+}
 
 function post<F extends string>(
   session: WebSession,
@@ -540,6 +1124,7 @@ function post<F extends string>(
   body: object,
   submissionId: string,
   mapping: FieldMapping<F>,
+  schema: z.ZodType<WrittenRecord>,
   fetchImpl?: typeof fetch,
 ): Promise<WriteResult<WrittenRecord, F>> {
   return writeThroughGateway(session, {
@@ -549,28 +1134,31 @@ function post<F extends string>(
     // The bound submission id is the `Idempotency-Key`: asset-service stores the
     // answer under it, so a second send is the first one's response.
     submissionId,
-    schema: answerSchema,
+    schema,
     mapping,
     fetchImpl,
   });
 }
 
-export const recordInsurancePolicy = (
+export async function recordInsurancePolicy(
   session: WebSession,
   assetId: string,
   body: RecordPolicyBody,
   submissionId: string,
   fetchImpl?: typeof fetch,
-) =>
-  post(
+): Promise<WriteResult<WrittenRecord, RecordPolicyField>> {
+  if (!insuranceEnabled()) return { kind: 'FORBIDDEN', correlationId: randomUUID() };
+  return post(
     session,
     assetId,
     'insurance-policies',
     body,
     submissionId,
     RECORD_POLICY_FIELD_MAPPING,
+    policyReceiptSchema(session, assetId, body, submissionId),
     fetchImpl,
   );
+}
 
 export const recordInspection = (
   session: WebSession,
@@ -578,7 +1166,7 @@ export const recordInspection = (
   body: RecordInspectionBody,
   submissionId: string,
   fetchImpl?: typeof fetch,
-) =>
+): Promise<WriteResult<WrittenRecord, RecordInspectionField>> =>
   post(
     session,
     assetId,
@@ -586,5 +1174,6 @@ export const recordInspection = (
     body,
     submissionId,
     RECORD_INSPECTION_FIELD_MAPPING,
+    inspectionConfirmation(body),
     fetchImpl,
   );

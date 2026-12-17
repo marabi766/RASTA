@@ -76,6 +76,7 @@ export interface AuthorizationRequest {
    * provider, so it is not offered.
    */
   readonly prompt?: 'login';
+  readonly uiLocale?: 'fa';
 }
 
 /**
@@ -96,6 +97,7 @@ export function authorizationUrl(request: AuthorizationRequest): string {
   url.searchParams.set('nonce', request.nonce);
   url.searchParams.set('code_challenge', request.challenge);
   url.searchParams.set('code_challenge_method', 'S256');
+  if (request.uiLocale) url.searchParams.set('ui_locales', request.uiLocale);
   if (request.prompt === 'login') url.searchParams.set('prompt', 'login');
   return url.toString();
 }

@@ -16,7 +16,10 @@ export const REFUSAL_AREAS = {
   rfqIssue: 'RFQ cannot be issued',
   rfqClose: 'RFQ cannot be closed',
   rfqCancellation: 'RFQ cannot be cancelled',
+  evaluation: 'Evaluation refused',
+  qualification: 'Qualification refused',
   quotation: 'Quotation refused',
+  purchaseOrder: 'Purchase order refused',
 } as const;
 export type RefusalArea = keyof typeof REFUSAL_AREAS;
 
@@ -101,7 +104,19 @@ export const REFUSAL_REASONS = {
     /** AWARDED and CANCELLED are final. */
     RFQ_NOT_CANCELLABLE: 422,
   },
-  /** Submitting, revising and withdrawing a quotation (ADR-070 § 4, plan PR 8). */
+  /** Readiness to freeze the RFQ matrix (ADR-070 § 5). */
+  evaluation: {
+    PENDING_QUALIFICATION: 422,
+    NO_QUALIFIED_QUOTATIONS: 422,
+    INCOMPLETE_SCORING: 422,
+  },
+  qualification: {
+    SUPPLIER_NOT_ELIGIBLE: 422,
+    QUOTATION_NOT_QUALIFIED: 422,
+    ACTOR_IDENTITY_UNKNOWN: 422,
+    INVALID_CRITERION: 422,
+    SCORE_OUT_OF_RANGE: 422,
+  },
   quotation: {
     /**
      * The RFQ is not PUBLISHED, or the database clock read after the RFQ's share lock is at or past
@@ -129,6 +144,7 @@ export const REFUSAL_REASONS = {
     /** The RFQ's chain holds the 10,000 links audit-service returns: one more could never be opened. */
     QUOTATION_RECEIPT_LIMIT: 422,
   },
+  purchaseOrder: { APPROVAL_POLICY_REQUIRED: 422 },
 } as const satisfies Record<RefusalArea, Record<string, 403 | 409 | 422>>;
 
 export type ReasonOf<A extends RefusalArea> = Extract<keyof (typeof REFUSAL_REASONS)[A], string>;

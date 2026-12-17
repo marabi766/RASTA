@@ -16,15 +16,18 @@ import { RastaError } from '@rasta/nest-common';
  *
  * The one thing a line does name is the offer **version** the buyer read
  * (D-156). It is not a price and never becomes one: it is compared with the
- * locked row's own version, and any difference refuses the order. So the price
- * charged is the row's, and the row is the one the buyer saw.
+ * locked row's own version, and any difference refuses the order. Both the
+ * price and the lead time come from that same version.
  */
 
-/** The subset of an `Offer` row a price depends on. */
+/** The offer and product fields locked together for placement. */
 export interface PriceableOffer {
   readonly id: string;
   readonly organizationId: string;
   readonly productId: string;
+  readonly productStatus: string;
+  readonly productKind: string;
+  readonly productName: string;
   readonly unitPriceMinor: bigint;
   readonly currency: string;
   readonly availableQuantity: number;
@@ -45,6 +48,7 @@ export interface RequestedLine {
 export interface PricedLine {
   readonly offerId: string;
   readonly productId: string;
+  readonly productName: string;
   readonly quantity: number;
   readonly unitPriceMinor: bigint;
   readonly lineTotalMinor: bigint;
@@ -103,21 +107,22 @@ export function priceOrder(
     seen.add(line.offerId);
 
     const offer = offers.get(line.offerId);
-    if (!offer) {
-      // 404 rather than 422: an offer that is not published is, to this
-      // buyer, an offer that does not exist.
-      throw RastaError.notFound('Offer');
-    }
-
-    if (offer.status !== 'PUBLISHED') {
+    if (!offer || offer.status !== 'PUBLISHED' || offer.productStatus !== 'ACTIVE') {
       throw RastaError.notFound('Offer');
     }
 
     // Only after the offer is known to be one this buyer may read: a stranger
     // to it has had its 404 above and learns nothing here. Strict equality, so
-    // a version from the future is as stale as one from the past — neither is
-    // the price on the row.
+    // a version from the future is as stale as one from the past.
     if (offer.version !== line.offerVersion) throw offerVersionChanged(index);
+
+    // Supplier standing for this flow covers GOODS_SUPPLY only.
+    if (offer.productKind !== 'GOOD') {
+      const message = 'Parts orders may contain only goods';
+      throw new RastaError(ERROR_CODES.BUSINESS_RULE_VIOLATION, message, {
+        details: [{ path: 'lines', code: ORDER_REQUIRES_GOODS, message }],
+      });
+    }
 
     if (line.quantity < offer.minimumQuantity) {
       throw RastaError.businessRule(
@@ -169,6 +174,7 @@ export function priceOrder(
     lines.push({
       offerId: offer.id,
       productId: offer.productId,
+      productName: offer.productName,
       quantity: line.quantity,
       unitPriceMinor: offer.unitPriceMinor,
       lineTotalMinor: lineTotal,
@@ -199,6 +205,7 @@ export function priceOrder(
  * the largest amount any service stores (a PostgreSQL `BIGINT`).
  */
 export const ORDER_AMOUNT_EXCEEDS_LIMIT = 'ORDER_AMOUNT_EXCEEDS_LIMIT';
+export const ORDER_REQUIRES_GOODS = 'ORDER_REQUIRES_GOODS';
 
 const ORDER_AMOUNT_EXCEEDS_LIMIT_MESSAGE =
   'The order total exceeds the largest amount the platform can record';
@@ -218,8 +225,7 @@ function amountExceedsLimit(path: string): RastaError {
 
 /**
  * The closed reason (`details[].code`) an order is refused for when a line's
- * offer has been repriced since the buyer read it (D-156): the offer row locked
- * for pricing is at another version than the line names.
+ * quoted price or lead time has changed since the buyer read it (D-156).
  */
 export const OFFER_VERSION_CHANGED = 'OFFER_VERSION_CHANGED';
 

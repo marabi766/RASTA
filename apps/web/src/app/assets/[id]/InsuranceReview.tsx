@@ -1,0 +1,335 @@
+'use client';
+
+import { useActionState, useId, useState, type ReactElement } from 'react';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
+import { policyCoverageLabel } from '@/lib/labels';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import type { InsuranceReviewForm } from '@/server/asset-records';
+import { Alert, Button, Identifier, TableScroll } from '@/ui';
+import { submitInsuranceReview, type InsuranceReviewState } from './insurance-actions';
+
+type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
+type Preview = NonNullable<InsuranceReviewForm['preview']>;
+const SAMPLES = ['sampleA', 'sampleB'] as const;
+const MINUTE_MS = 60_000;
+
+function priceDifference(original: string, fresh: string): string {
+  const delta = BigInt(fresh) - BigInt(original);
+  if (delta === 0n) return 'بدون تغییر';
+  return `${formatMoney(delta < 0n ? -delta : delta)} ${delta < 0n ? 'کاهش' : 'افزایش'}`;
+}
+
+function RepricedOffer({
+  change: { sample, original, fresh },
+  samples,
+}: {
+  change: NonNullable<Extract<InsuranceReviewState, { kind: 'CHANGED' }>['repricing']>;
+  samples: Labels;
+}): ReactElement {
+  const caption = `تغییر مبالغ پیشنهادی ${samples[sample]} در همان دورهٔ پوشش`;
+  const rows = [
+    ['حق بیمه', original.premiumMinor, fresh.premiumMinor],
+    ['فرانشیز', original.deductibleMinor, fresh.deductibleMinor],
+  ] as const;
+  return (
+    <TableScroll label={caption}>
+      <table className="w-full text-start text-sm">
+        <caption className="pb-2 text-start">{caption}</caption>
+        <thead>
+          <tr>
+            {['مورد', 'هنگام انتخاب', 'بررسی تازه', 'تفاوت'].map((heading) => (
+              <th key={heading} scope="col" className="p-2 text-start">
+                {heading}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(([label, before, after]) => (
+            <tr key={label} className="border-t border-border">
+              <th scope="row" className="p-2 text-start font-medium">
+                {label}
+              </th>
+              <td className="p-2">{formatMoney(before)}</td>
+              <td className="p-2">{formatMoney(after)}</td>
+              <td className="p-2">{priceDifference(before, after)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </TableScroll>
+  );
+}
+
+function premiumChange(recorded: string | null, proposed: string): string {
+  if (recorded === null) {
+    return 'حق بیمهٔ فعلی ثبت نشده و محاسبهٔ تفاوت ممکن نیست.';
+  }
+  const delta = BigInt(proposed) - BigInt(recorded);
+  if (delta === 0n) return 'حق بیمهٔ پیشنهادی با حق بیمهٔ فعلی برابر است.';
+  const amount = formatMoney(delta < 0n ? -delta : delta);
+  return `حق بیمهٔ پیشنهادی ${amount} ${delta < 0n ? 'کمتر' : 'بیشتر'} از حق بیمهٔ فعلی است.`;
+}
+
+function RenewalComparison({
+  preview: { current, window, offers },
+  sample,
+  label,
+}: {
+  preview: Preview;
+  sample: keyof Labels;
+  label: string;
+}): ReactElement | null {
+  const offer = offers[sample];
+  if (offer.status !== 'AVAILABLE') return null;
+  const gap = Date.parse(window.validFrom) - Date.parse(current.validTo);
+  const rows = [
+    ['نوع پوشش', policyCoverageLabel(current.coverage), policyCoverageLabel(window.coverage)],
+    ['شروع', formatJalaliDateTime(current.validFrom), formatJalaliDateTime(window.validFrom)],
+    ['پایان', formatJalaliDateTime(current.validTo), formatJalaliDateTime(window.validTo)],
+    [
+      'حق بیمه',
+      current.premiumMinor === null ? 'ثبت نشده' : formatMoney(current.premiumMinor),
+      formatMoney(offer.premiumMinor),
+    ],
+    ['فرانشیز', 'در دسترس نیست', formatMoney(offer.deductibleMinor)],
+    [
+      'سرمایهٔ بیمه',
+      current.insuredValueMinor === null ? 'ثبت نشده' : formatMoney(current.insuredValueMinor),
+      'در پیشنهاد نیامده',
+    ],
+  ] as const;
+  return (
+    <>
+      <TableScroll label="شرایط تمدید">
+        <table className="w-full text-start text-sm">
+          <caption className="pb-2 text-start">مقایسهٔ پیش از بررسی به وقت تهران</caption>
+          <thead>
+            <tr>
+              <th scope="col" className="p-2 text-start">
+                شرایط
+              </th>
+              <th scope="col" className="p-2 text-start">
+                بیمه‌نامهٔ فعلی
+              </th>
+              <th scope="col" className="p-2 text-start">
+                {label}
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(([term, recorded, proposed]) => (
+              <tr key={term} className="border-t border-border">
+                <th scope="row" className="p-2 text-start font-medium">
+                  {term}
+                </th>
+                <td className="p-2">
+                  <Identifier>{recorded}</Identifier>
+                </td>
+                <td className="p-2">
+                  <Identifier>{proposed}</Identifier>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </TableScroll>
+      <div className="text-sm">
+        <p role="status" aria-label="تفاوت حق بیمهٔ تمدید" className="font-medium">
+          {premiumChange(current.premiumMinor, offer.premiumMinor)}
+        </p>
+        <p className="text-content-muted">
+          این مقایسه فقط دربارهٔ مبلغ حق بیمه است و یکسان بودن پوشش‌ها را نشان نمی‌دهد.
+        </p>
+      </div>
+      {gap > 0 ? (
+        <Alert tone="warning">
+          بین پایان بیمه‌نامهٔ فعلی و شروع پیشنهاد نمونه وقفهٔ پوشش وجود دارد.
+          {gap % MINUTE_MS === 0 &&
+            ` مدت وقفه ${toPersianDigits(String(gap / MINUTE_MS))} دقیقه است.`}
+        </Alert>
+      ) : (
+        <p className="text-sm">شروع پیشنهاد نمونه با پایان بیمه‌نامهٔ فعلی هم‌زمان است.</p>
+      )}
+    </>
+  );
+}
+
+function reviewMessage(state: InsuranceReviewState): string | null {
+  switch (state.kind) {
+    case 'UNVERIFIED':
+      return 'پاسخ شبیه‌ساز تأیید نشد. هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
+    case 'RETRY':
+      return 'نتیجهٔ شبیه‌سازی مشخص نیست. برای پیگیری همین درخواست دوباره تلاش کنید.';
+    case 'REFUSED':
+      return state.reason === 'CSRF'
+        ? 'فرم معتبر نیست. صفحه را تازه کنید.'
+        : SESSION_REFUSAL_MESSAGES[state.reason];
+    case 'CHANGED':
+      if (state.repricing)
+        return 'مبالغ پیشنهاد نمونه تغییر کرده است. برای بررسی دوباره، پیشنهاد را از مقایسهٔ تازه انتخاب کنید.';
+      return 'اطلاعات بیمه‌نامه یا شرایط پیشنهاد تغییر کرده است. پس از مقایسهٔ دوباره، پیشنهاد را از نو انتخاب کنید.';
+    case 'UNAVAILABLE':
+      return state.comparisonHref
+        ? 'بررسی این پیشنهاد در دسترس نیست. پس از مقایسهٔ دوباره، از میان پیشنهادهای موجود انتخاب کنید.'
+        : 'بررسی این پیشنهاد در دسترس نیست. صفحه را تازه کنید و دوباره تلاش کنید.';
+    default:
+      return null;
+  }
+}
+
+type ReviewProps = {
+  review: InsuranceReviewForm;
+  samples: Labels;
+  requireSelection: boolean;
+};
+
+export function InsuranceReview(props: ReviewProps): ReactElement {
+  const [picked, select] = useState<keyof Labels>();
+  // Discard the action result on every switch, even when returning to the original offer.
+  return <OfferReview key={picked} {...props} picked={picked} select={select} />;
+}
+
+// Keep arrow-key navigation on the chosen radio across the remount. Skip the initial default.
+function focusPickedRadio(input: HTMLInputElement | null): void {
+  input?.focus({ preventScroll: true });
+}
+
+function OfferReview({
+  review,
+  samples,
+  requireSelection,
+  picked,
+  select,
+}: ReviewProps & {
+  picked: keyof Labels | undefined;
+  select: (id: keyof Labels) => void;
+}): ReactElement {
+  const [state, action, pending] = useActionState(
+    submitInsuranceReview.bind(null, review.assetId, review.renewalPolicyId),
+    { kind: 'IDLE' },
+  );
+  const message = reviewMessage(state);
+  const { preview } = review;
+  const renewal = review.renewalPolicyId !== null;
+  const choices = SAMPLES.filter(
+    (id) => review.tokens[id] && (!renewal || preview?.offers[id].status === 'AVAILABLE'),
+  );
+  const selected = picked ?? (requireSelection ? undefined : choices[0]);
+  const chooseOffer = renewal || requireSelection;
+  const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
+  const simulated =
+    state.kind === 'SIMULATED' &&
+    choices.includes(state.sample) &&
+    (!chooseOffer || state.sample === selected);
+  const confirmation = (reviewed || state.kind === 'RETRY') && state.confirmation;
+  const groupId = useId();
+  return (
+    <div dir="rtl" className="flex flex-col gap-3">
+      <h3 className="font-medium text-content">
+        {review.renewalPolicyId === null
+          ? 'بررسی آزمایشی بیمه‌نامهٔ جدید'
+          : 'بررسی آزمایشی تمدید بیمه‌نامه'}
+      </h3>
+      <p className="text-sm text-content-muted">
+        با زدن دکمهٔ بررسی، شرایط پیشنهاد نمونه دوباره بررسی می‌شود. هیچ پرداختی انجام نمی‌شود،
+        بیمه‌نامه‌ای صادر یا تمدید نمی‌شود و پوششی ایجاد نمی‌شود.
+      </p>
+      {chooseOffer && !message ? (
+        <>
+          {(choices.length > 1 || requireSelection) && (
+            <fieldset disabled={pending} className="flex flex-wrap gap-3">
+              <legend className="mb-2 text-sm">
+                {renewal ? 'پیشنهاد تمدید را انتخاب کنید' : 'پیشنهاد بیمه را انتخاب کنید'}
+              </legend>
+              {choices.map((id) => (
+                <label key={id} htmlFor={`${groupId}-${id}`} className="flex items-center gap-2">
+                  <input
+                    id={`${groupId}-${id}`}
+                    type="radio"
+                    name={groupId}
+                    aria-label={samples[id]}
+                    ref={picked === id ? focusPickedRadio : null}
+                    checked={selected === id}
+                    onChange={() => select(id)}
+                  />
+                  {samples[id]}
+                </label>
+              ))}
+            </fieldset>
+          )}
+          {renewal && preview && selected && (
+            <RenewalComparison preview={preview} sample={selected} label={samples[selected]} />
+          )}
+        </>
+      ) : null}
+      <div className="grid gap-3 sm:grid-cols-2">
+        {choices.map((id) =>
+          !message && !simulated && (!chooseOffer || id === selected) ? (
+            <form key={id} action={action}>
+              <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
+              <input type="hidden" name={BASELINE_FIELD} value={review.tokens[id]} />
+              <Button type="submit" className="w-full" disabled={pending}>
+                بررسی پیشنهاد {samples[id]}
+              </Button>
+            </form>
+          ) : null,
+        )}
+      </div>
+      <div aria-live="polite">
+        {pending ? (
+          <p>در حال بررسی دوبارهٔ پیشنهاد…</p>
+        ) : message ? (
+          <div className="flex flex-col gap-2">
+            <Alert tone="info">{message}</Alert>
+            {state.kind === 'CHANGED' && state.repricing && (
+              <RepricedOffer change={state.repricing} samples={samples} />
+            )}
+            {(state.kind === 'CHANGED' || state.kind === 'UNAVAILABLE') && state.comparisonHref && (
+              <a className="text-sm underline underline-offset-4" href={state.comparisonHref}>
+                {renewal ? 'بازگشت به مقایسهٔ تازهٔ تمدید' : 'بازگشت به مقایسهٔ تازهٔ بیمه'}
+              </a>
+            )}
+          </div>
+        ) : reviewed || simulated ? (
+          <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
+            <h4 className="font-bold">
+              {simulated ? 'رسید شبیه‌سازی' : 'شرایط آزمایشی'} {samples[state.sample]}
+            </h4>
+            {simulated && (
+              <Alert tone="info">
+                هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.
+                {renewal && ' بیمه‌نامهٔ فعلی تمدید نشد.'}
+              </Alert>
+            )}
+            <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
+            <p>
+              از <Identifier>{formatJalaliDateTime(state.window.validFrom)}</Identifier> تا{' '}
+              <Identifier>{formatJalaliDateTime(state.window.validTo)}</Identifier> به وقت تهران
+            </p>
+            <p>حق بیمهٔ نمونه {formatMoney(state.offer.premiumMinor)}</p>
+            <p>فرانشیز نمونه {formatMoney(state.offer.deductibleMinor)}</p>
+          </div>
+        ) : null}
+        {!pending && confirmation && (
+          <form action={action} className="mt-3 flex flex-col gap-2">
+            <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
+            <input type="hidden" name={SUBMISSION_FIELD} value={confirmation} />
+            <p className="text-sm text-content-muted">
+              این تأیید فقط برای شبیه‌سازی است و به پرداخت، صدور بیمه‌نامه یا ایجاد پوشش منجر
+              نمی‌شود.
+            </p>
+            <Button type="submit">
+              {state.kind === 'RETRY'
+                ? 'تلاش دوباره برای همان شبیه‌سازی'
+                : renewal
+                  ? 'تأیید شبیه‌سازی تمدید'
+                  : 'تأیید شبیه‌سازی پیشنهاد'}
+            </Button>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}

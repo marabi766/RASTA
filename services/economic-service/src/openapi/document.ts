@@ -18,7 +18,7 @@ import {
   trialBalanceQuerySchema,
 } from '../ledger/dto';
 import { listHoldsQuerySchema, walletQuerySchema } from '../wallet/dto';
-import { listSettlementsQuerySchema } from '../settlement/dto';
+import { returnReversalSchema, listSettlementsQuerySchema } from '../settlement/dto';
 import {
   listPaymentsQuerySchema,
   operatorDecisionSchema,
@@ -137,8 +137,8 @@ const QUERY_SCHEMAS: Record<string, JsonSchema> = {
 /**
  * Routes that will not accept a request without an `Idempotency-Key`.
  *
- * Every unsafe route in this service, because every one of them either moves
- * money or creates an irreversible effect in docs/06 § 6.8's sense —
+ * These unsafe routes either move
+ * money or create an irreversible effect in docs/06 § 6.8's sense —
  * authorising settlement is what lets money move afterwards, and a dispute
  * halts it indefinitely.
  *
@@ -148,7 +148,9 @@ const QUERY_SCHEMAS: Record<string, JsonSchema> = {
  * of it. A service that accepted a key on some of these and refused it on
  * others would make the gateway's rule wrong rather than coarse.
  */
-const IDEMPOTENT_ROUTES = new Set([
+const REQUIRED_KEY_ROUTES = new Set([
+  'POST /v1/commissions/rules',
+  'PATCH /v1/commissions/rules/{id}',
   'POST /v1/wallets/{id}/top-up',
   'POST /v1/transactions',
   'POST /v1/transactions/{id}/authorise-settlement',
@@ -171,6 +173,7 @@ const IDEMPOTENT_ROUTES = new Set([
   // A retried monetised rule was a second rule paying for the same fact
   // (economic audit F1). Required by the service, as the two above.
   'POST /v1/rewards/rules',
+  'PATCH /v1/rewards/rules/{id}',
 ]);
 
 /**
@@ -208,6 +211,7 @@ const ERRORS: Record<string, readonly number[]> = {
   'POST /v1/settlements': WRITE,
   'GET /v1/settlements': LIST,
   'GET /v1/settlements/{id}': READ_ONE,
+  'GET /v1/settlements/{id}/returns/{returnRequestId}': [...READ_ONE, 400, 503],
   'GET /v1/ledger/accounts': COMMON,
   'GET /v1/ledger/accounts/{id}/entries': [...LIST, 404],
   'GET /v1/ledger/journals/{id}': READ_ONE,
@@ -217,7 +221,7 @@ const ERRORS: Record<string, readonly number[]> = {
   'GET /v1/commissions/rules': COMMON,
   'POST /v1/commissions/rules': WRITE,
   'PATCH /v1/commissions/rules/{id}': WRITE,
-  'GET /v1/rewards/me': COMMON,
+  'GET /v1/rewards/me': LIST,
   'GET /v1/rewards/rules': COMMON,
   'POST /v1/rewards/rules': WRITE,
   'PATCH /v1/rewards/rules/{id}': WRITE,
@@ -257,6 +261,9 @@ const STATUS_TEXT: Record<number, string> = {
  * own that a client branches on.
  */
 const ROUTE_STATUS_TEXT: Record<string, Partial<Record<number, string>>> = {
+  'GET /v1/rewards/me': {
+    400: 'Invalid filter, limit or cursor outside this reward history (VALIDATION_FAILED)',
+  },
   'POST /v1/transactions': {
     422:
       'A business rule refuses the obligation, and nothing was recorded: INSUFFICIENT_BALANCE ' +
@@ -265,8 +272,8 @@ const ROUTE_STATUS_TEXT: Record<string, Partial<Record<number, string>>> = {
       'and test, `ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE`), so a new obligation must name ' +
       '`businessLine`. Only marketplace-service recording its own `ORDER` may leave it out ' +
       '(docs/24 Q-130) — or HOLD_DEADLINE_PASSED: the `holdNotAfter` the caller fixed has passed ' +
-      "by this service's clock, and this key answers that from now on — or HOLD_DEADLINE_REQUIRED: " +
-      'an `ORDER` sent without `holdNotAfter`; the key stays free',
+      "by this service's clock and no transaction exists for this payer and key — or " +
+      'HOLD_DEADLINE_REQUIRED: an `ORDER` sent without `holdNotAfter`; the key stays free',
   },
   'POST /v1/settlements': {
     422:
@@ -339,10 +346,15 @@ const RETRY_AFTER_HEADER = {
  * by `api-wallet.int-spec.ts` with `schemaMismatches`, both ways.
  */
 const OTHER_VIEW_SCHEMAS: Record<string, JsonSchema> = {
+  ReturnReversal: toJsonSchema(returnReversalSchema),
   TransactionCapabilities: {
     type: 'object',
-    required: ['heldProven', 'orderHoldDeadlineRequired'],
+    required: ['heldProven', 'orderHoldDeadlineRequired', 'simulated'],
     properties: {
+      simulated: {
+        type: 'boolean',
+        description: 'Only true permits new marketplace order financial commands.',
+      },
       heldProven: {
         type: 'boolean',
         description:
@@ -375,6 +387,7 @@ const OTHER_VIEW_SCHEMAS: Record<string, JsonSchema> = {
 };
 
 const OTHER_RESPONSES: Record<string, string> = {
+  'GET /v1/settlements/{id}/returns/{returnRequestId}': 'ReturnReversal',
   'GET /v1/wallets/provider/disclosure': 'PaymentDisclosure',
   'GET /v1/transactions/capabilities': 'TransactionCapabilities',
 };
@@ -417,7 +430,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         operation.parameters = [...(operation.parameters ?? []), ...toQueryParameters(query)];
       }
 
-      if (IDEMPOTENT_ROUTES.has(key)) {
+      if (REQUIRED_KEY_ROUTES.has(key)) {
         operation.parameters = [
           ...(operation.parameters ?? []),
           {
@@ -426,8 +439,8 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
             required: true,
             schema: { type: 'string', minLength: 8, maxLength: 128 },
             description:
-              'Required. A retry with the same key returns the first response without ' +
-              'executing again; the same key with a different body is refused with 409 ' +
+              'A retry by the same actor with the same key returns the first response without ' +
+              'executing again; the same key with a different body or target is refused with 409 ' +
               'IDEMPOTENCY_KEY_REUSED, and while the first request is still in flight with ' +
               'CONFLICT and a Retry-After header, in seconds. Keys are honoured for 24 hours.',
           },
@@ -452,7 +465,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
             (internal ? INTERNAL_STATUS_TEXT[status] : undefined) ??
             STATUS_TEXT[status] ??
             'Error',
-          ...(status === 409 && IDEMPOTENT_ROUTES.has(key)
+          ...(status === 409 && REQUIRED_KEY_ROUTES.has(key)
             ? { headers: { 'Retry-After': RETRY_AFTER_HEADER } }
             : {}),
           content: {
@@ -474,21 +487,25 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
  * Read from the route, never guessed from the request. Guessing that a POST
  * with a body creates something documented the dispute, resolution, refund
  * and cancel views under a 201 those routes never send, and left their real
- * 200 with no schema (Codex on #322). A route with no success status, or
- * more than one, is refused: there is nothing to attach the body to that
- * would not be a guess.
+ * 200 with no schema (Codex on #322). Require exactly one success status
+ * after accounting for the explicit reward history contract below.
  */
 function successStatus(key: string, operation: MutableOperation): string {
   const declared = Object.keys(operation.responses ?? {}).filter((status) =>
     /^2\d\d$/.test(status),
   );
-  if (declared.length !== 1) {
-    throw new Error(
-      `OpenAPI: ${key} declares ${declared.length} success statuses (${declared.join(', ')}); ` +
-        'exactly one is needed to document its body',
-    );
+  const [success] = declared;
+  if (success && declared.length === 1) return success;
+
+  // @ApiBadRequestResponse on RewardController.me suppresses Swagger's default
+  // 200 for this GET. Restore it only when that error replaced the success.
+  if (key === 'GET /v1/rewards/me' && declared.length === 0 && operation.responses?.['400']) {
+    return '200';
   }
-  return declared[0]!;
+  throw new Error(
+    `OpenAPI: ${key} declares ${declared.length} success statuses (${declared.join(', ')}); ` +
+      'exactly one is needed to document its body',
+  );
 }
 
 /**

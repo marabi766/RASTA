@@ -18,6 +18,7 @@ import {
 } from '@/lib/return-fields';
 import {
   collect,
+  handlerOf,
   literalsOf,
   parseSource,
   readSource,
@@ -189,7 +190,13 @@ describe('the bodies', () => {
     expect(squash(text)).toContain(
       "cancel(@Param('id')id:string,@Body(zodPipe(cancelReturnSchema))dto:CancelReturnDto,@Headers('idempotency-key')idempotencyKey?:string",
     );
-    expect(squash(text)).toMatch(/idempotencyKey\?:string,?\)\{constkey=requireIdempotencyKey/);
+    const cancel = handlerOf(controller, 'cancel');
+    expect(
+      cancel.body?.statements.slice(0, 2).map((statement) => squash(statement.getText())),
+    ).toEqual([
+      'assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);',
+      'constkey=requireIdempotencyKey(idempotencyKey);',
+    ]);
     // The one field, required, a status the service cancels from — and the portal's is one of them.
     expect(squash(topLevelConst(dto, 'cancelReturnSchema').getText())).toBe(
       'z.object({expectedStatus:z.enum(CANCELLABLE_STATUSES)}).strict()',
@@ -348,11 +355,10 @@ describe('the goods’ side (inventory-service), read only', () => {
  */
 describe('what the goods did, as marketplace-service judges it (#323)', () => {
   const mirrorText = readSource(...RETURNS, 'return-mirror.ts');
-  const decide = squash(
-    collect(parseSource(mirrorText), ts.isFunctionDeclaration)
-      .find((node) => node.name?.text === 'decideMirror')
-      ?.getText(),
-  );
+  const mirrorFunctions = collect(parseSource(mirrorText), ts.isFunctionDeclaration);
+  const mirrorFunction = (name: string): string =>
+    squash(mirrorFunctions.find((node) => node.name?.text === name)?.getText()) ?? '';
+  const decide = mirrorFunction('decideMirror');
   const viewsText = readSource(
     'services',
     'inventory-service',
@@ -380,9 +386,12 @@ describe('what the goods did, as marketplace-service judges it (#323)', () => {
   });
 
   it('moves a request only for a shipment of its supplier, buyer and order, once authorized, and only the one already on it', () => {
-    expect(decide).toContain(
-      'request.supplierOrganizationId!==envelope.tenantId||request.organizationId!==payload.buyerOrganizationId||request.orderId!==payload.orderId',
+    expect(decide).toContain('assertMirrorSource(envelope,step,request)');
+    const source = mirrorFunction('assertMirrorSource');
+    expect(source).toContain(
+      'request.id!==payload.returnRequestId||request.supplierOrganizationId!==envelope.tenantId||request.organizationId!==payload.buyerOrganizationId||request.orderId!==payload.orderId',
     );
+    expect(source).toContain('throwrefuse(DLQ_REASONS.SOURCE_UNCONFIRMED');
     expect(decide).toContain("request.status!=='AUTHORIZED'&&!PHYSICAL.includes(request.status)");
     expect(decide).toContain(
       'request.returnShipmentId!==null&&request.returnShipmentId!==payload.returnShipmentId',
@@ -392,15 +401,16 @@ describe('what the goods did, as marketplace-service judges it (#323)', () => {
   });
 
   it('checks lines as the portal does: of the request, its product, at most authorized; exact unless partial dispatch is allowed', () => {
-    const lines = squash(
-      collect(parseSource(mirrorText), ts.isFunctionDeclaration)
-        .find((node) => node.name?.text === 'assertLinesOfRequest')
-        ?.getText(),
-    );
+    expect(decide).toContain('assertLinesOfRequest(envelope,step,request,rules,priorLineHash)');
+    const lines = mirrorFunction('assertLinesOfRequest');
     expect(lines).toContain('if(!own||own.productId!==line.productId)thrownotOfRequest');
     expect(lines).toContain('if(line.expectedQuantity>own.quantity)');
     expect(lines).toContain('!rules.partialDispatchAllowed&&line.expectedQuantity!==own.quantity');
-    expect(lines).toContain('if(quantity>requested.get(orderLineId)!.quantity)');
+    expect(lines).toContain('constown=requested.get(row.orderLineId);if(!own)thrownotOfRequest');
+    expect(lines).toContain('constquantity=(units.get(row.orderLineId)??0)+row.quantity;');
+    expect(lines).toContain('if(quantity>own.quantity)throwexceeds(row.orderLineId');
+    expect(lines).toContain('units.set(row.orderLineId,quantity)');
+    expect(lines).toContain("if(lineHash(step.payload,'RECEIVED',[...units])!==priorLineHash)");
     // The portal cannot know this setting, so it holds a shipment nothing has
     // mirrored to the strict rule; its default is that rule.
     expect(squash(marketplaceEnv)).toContain(

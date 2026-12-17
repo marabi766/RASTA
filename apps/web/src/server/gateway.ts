@@ -3,8 +3,15 @@ import { refusedBeforeSending } from '@rasta/config';
 import { z } from 'zod';
 
 import { readBoundedJson } from './bounded-body';
+import { matchesOrderPlacement, ORDER_PLACEMENT_PATH } from './gateway-order-receipt';
+import { matchesReturnReceipt, returnWriteTarget } from './gateway-return-receipt';
+import { provinceApiEnabled } from './province';
 import { credentialFetch } from './credential-fetch';
-import { credentialHeaders, type GatewayCredential } from './session-organization';
+import {
+  credentialAllowsRequest,
+  credentialHeaders,
+  type GatewayCredential,
+} from './session-organization';
 import { MAX_REQUEST_TIMEOUT_MS } from './unresolved-request-policy';
 
 /**
@@ -16,7 +23,7 @@ import { MAX_REQUEST_TIMEOUT_MS } from './unresolved-request-policy';
  * circuit breaker — and a request that went straight to a service port would
  * run with none of them.
  *
- * That rule was a sentence in an ADR until now. `refuseForeignOrigin` makes it
+ * That rule was a sentence in an ADR until now. `resolveGatewayTarget` makes it
  * a function, and `gateway.spec.ts` makes it a test.
  */
 
@@ -86,7 +93,7 @@ export class GatewayOutcomeUnknownError extends GatewayRequestError {
   constructor(
     status: number,
     correlationId: string,
-    readonly reason: 'TRANSPORT' | 'UNREADABLE_BODY',
+    readonly reason: 'TRANSPORT' | 'UNREADABLE_BODY' | 'RECEIPT_MISMATCH',
   ) {
     super(status, correlationId, null);
     this.name = 'GatewayOutcomeUnknownError';
@@ -143,14 +150,54 @@ export function neverSent(error: unknown): boolean {
  * gateway base, and that is refused rather than fetched.
  */
 export function gatewayUrl(baseUrl: string, path: string): string {
+  return resolveGatewayTarget(baseUrl, path).url;
+}
+
+const API_PREFIX = '/v1/';
+
+/** Strip the configured mount only after URL resolution and a whole-segment match. */
+function resolveGatewayTarget(
+  baseUrl: string,
+  path: string,
+): { url: string; pathname: string; apiPath: string; search: string } {
   const base = new URL(baseUrl);
-  const resolved = new URL(path, base);
+  const mount = base.pathname.replace(/\/+$/, '');
+  // Both spellings name an application route. A mount can itself be /v1,
+  // so only a complete mount followed by the API prefix is already mounted.
+  const applicationPath = path.startsWith(API_PREFIX.slice(1)) ? '/' + path : path;
+  const rebase =
+    applicationPath.startsWith(API_PREFIX) && !applicationPath.startsWith(mount + API_PREFIX);
+  if (rebase) base.pathname = mount + '/';
+  const resolved = new URL(rebase ? '.' + applicationPath : applicationPath, base);
+  const { pathname, search } = resolved;
+  if (
+    resolved.origin !== base.origin ||
+    (pathname !== mount && !pathname.startsWith(mount + '/'))
+  ) {
+    throw new GatewayOriginError(resolved.origin);
+  }
 
-  const sameOrigin = resolved.origin === base.origin;
-  const underBasePath = resolved.pathname.startsWith(base.pathname.replace(/\/+$/, ''));
-  if (!sameOrigin || !underBasePath) throw new GatewayOriginError(resolved.toString());
+  const apiPath = pathname.slice(mount.length) || '/';
+  // URL normalization must never let a version-shaped mount consume the API
+  // prefix needed by credential and deployment checks.
+  if ((rebase || pathname.startsWith(API_PREFIX)) && !apiPath.startsWith(API_PREFIX)) {
+    throw new GatewayOriginError(resolved.origin);
+  }
+  return { url: resolved.href, pathname, apiPath, search };
+}
 
-  return resolved.toString();
+/** Also check route aliases without relaxing exact allowlists or changing case-sensitive IDs. */
+function credentialRoute(apiPath: string): string | undefined {
+  try {
+    const segments = decodeURIComponent(apiPath).split(/[/\\]/).filter(Boolean);
+    // URL resolution already removed dot segments. Decoding separators must not introduce new ones.
+    if (segments.includes('.') || segments.includes('..')) return undefined;
+    const [version, resource, ...rest] = segments;
+    if (!version || !resource) return apiPath;
+    return '/' + [version.toLowerCase(), resource.toLowerCase(), ...rest].join('/');
+  } catch {
+    return undefined;
+  }
 }
 
 export interface GatewayCall {
@@ -158,8 +205,8 @@ export interface GatewayCall {
   readonly path: string;
   /**
    * The bearer **and** the organization this call acts for, minted from the
-   * session by `tenantCredential` (or, for the person's own record only,
-   * `personalCredential`) in `session-organization.ts` — never a bare token.
+   * session by `tenantCredential`, `personalCredential` (profile only) or
+   * `platformCredential` (authorized reads) in `session-organization.ts`.
    * Sent as `Authorization` and `X-Organization-Id`, so the guard acts for the
    * organization the session is pinned to and refuses the call if the token
    * no longer grants it; it is never answered for the token's active
@@ -297,7 +344,7 @@ export async function callGatewayWrite<T>(input: GatewayCall): Promise<GatewayRe
 async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>> {
   // Decide from the snapshot before URL coercion, credential checks or body serialization.
   const method = call.method;
-  const url = gatewayUrl(call.baseUrl, call.path);
+  const { url, pathname, apiPath, search } = resolveGatewayTarget(call.baseUrl, call.path);
   // Before anything else: a credential this portal did not mint is refused
   // here, not sent.
   const identity = credentialHeaders(call.credential);
@@ -310,6 +357,25 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     throw new Error('a replay deadline needs an idempotency key and a positive safe integer');
   }
   const correlationId = call.correlationId ?? randomUUID();
+  const route = credentialRoute(apiPath);
+  if (
+    route === undefined ||
+    !credentialAllowsRequest(call.credential, method, apiPath, search) ||
+    (route !== apiPath && !credentialAllowsRequest(call.credential, method, route, search))
+  ) {
+    throw new GatewayRequestError(403, correlationId, {
+      code: 'FORBIDDEN',
+      message: 'Credential does not permit this operation',
+    });
+  }
+  // Actions can be posted to another page. Enforce the resolved API target independently.
+  // A gateway mounted under a prefix also sees the path relative to its mount.
+  if (!provinceApiEnabled(pathname) || (apiPath !== pathname && !provinceApiEnabled(apiPath))) {
+    throw new GatewayRequestError(403, correlationId, {
+      code: 'FORBIDDEN',
+      message: 'This operation is disabled for this deployment',
+    });
+  }
   // Absent: credentialFetch's own fetch, the only raw one (Q-155 boundary).
   const fetchImpl = call.fetchImpl;
 
@@ -318,7 +384,9 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
   const timeoutMs = call.timeoutMs ?? GATEWAY_TIMEOUT_MS;
   const deadlineAt = performance.now() + timeoutMs;
   let response: Response;
+  let body: string | undefined;
   try {
+    body = call.body === undefined ? undefined : JSON.stringify(call.body);
     // Never follows a redirect: the bearer token, and a write's key and body,
     // are sent to this URL once and nowhere else (Q-155).
     response = await credentialFetch(
@@ -335,7 +403,7 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
             ? {}
             : { 'idempotency-replay-deadline': String(call.replayDeadline) }),
         },
-        body: call.body === undefined ? undefined : JSON.stringify(call.body),
+        body,
         cache: 'no-store',
         signal: AbortSignal.timeout(timeoutMs),
       },
@@ -374,6 +442,24 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     );
   }
 
+  if (
+    method === 'POST' &&
+    /^\/v1\/orders\/[^/]+\/reviews$/i.test(route) &&
+    response.status !== 201
+  ) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
+  }
+
+  const returnTarget = method === 'POST' ? returnWriteTarget(route) : undefined;
+  const placing = method === 'POST' && route === ORDER_PLACEMENT_PATH;
+  if (
+    (returnTarget || placing) &&
+    (response.status === 204 || response.headers.get('content-length') === '0')
+  ) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
+  }
   // `204 No Content` is a success with nothing to parse, and the platform
   // answers it wherever the result is the absence of something —
   // `POST /v1/memberships/:id/revoke` is `@HttpCode(204)`. Calling `.json()`
@@ -392,11 +478,9 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     return { data: undefined as T, correlationId };
   }
 
+  let data: unknown;
   try {
-    return {
-      data: (await readBoundedJson(response, MAX_GATEWAY_BODY_BYTES, deadlineAt)) as T,
-      correlationId,
-    };
+    data = await readBoundedJson(response, MAX_GATEWAY_BODY_BYTES, deadlineAt);
   } catch {
     // Past the byte ceiling or the deadline too (PR #722 r1 F1/F2): the
     // answer was not read, and a write it answered is still unconfirmed.
@@ -405,6 +489,27 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     // still a 2xx: a write it answers has most likely happened.
     throw new GatewayOutcomeUnknownError(502, correlationId, 'UNREADABLE_BODY');
   }
+  if (
+    placing &&
+    (response.status !== 201 ||
+      !matchesOrderPlacement(call.credential, call.idempotencyKey, call.body, body, data))
+  ) {
+    throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
+  }
+  if (
+    returnTarget &&
+    !matchesReturnReceipt(
+      returnTarget,
+      call.credential,
+      call.idempotencyKey,
+      body,
+      response.status,
+      data,
+    )
+  ) {
+    throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
+  }
+  return { data: data as T, correlationId };
 }
 
 /**

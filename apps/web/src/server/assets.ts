@@ -1,3 +1,5 @@
+import { restrictedAssetDossier, restrictedAssetTimeline } from '@rasta/config';
+import { moduleEnabled } from './province';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
@@ -48,6 +50,11 @@ const assetSchema = z.object({
 });
 
 export type AssetSummary = z.infer<typeof assetSchema>;
+
+// Check the entire page before assetSchema strips organizationId from each row.
+const assetPageIdentitySchema = z.object({
+  items: z.array(z.object({ organizationId: z.string().min(1) })),
+});
 
 const assetPageSchema = z.object({
   items: z.array(assetSchema),
@@ -109,6 +116,11 @@ export const assetDocumentSchema = z.object({
 
 export type AssetDocumentSummary = z.infer<typeof assetDocumentSchema>;
 
+// Check the raw reply before either projection drops fields such as organizationId.
+const dossierIdentitySchema = z.object({
+  asset: z.object({ id: z.string().min(1), organizationId: z.string().min(1) }),
+});
+
 const dossierSchema = z.object({
   asset: assetSchema,
   organizationName: z.string().nullable().prefault(null),
@@ -124,7 +136,15 @@ const dossierSchema = z.object({
   transferCount: z.number().int().prefault(0),
 });
 
-export type AssetDossier = z.infer<typeof dossierSchema>;
+const limitedDossierSchema = dossierSchema.extend({
+  compliance: complianceSchema.extend({ activeInsurance: z.undefined().optional() }),
+  costs: dossierSchema.shape.costs.extend({
+    totalMinor: z.undefined().optional(),
+    entryCount: z.undefined().optional(),
+  }),
+});
+
+export type AssetDossier = z.infer<typeof dossierSchema> | z.infer<typeof limitedDossierSchema>;
 
 /**
  * Every way a read can end, as something a screen can render.
@@ -148,15 +168,20 @@ async function read<S extends z.ZodTypeAny>(
   // a `.prefault()`, so the parsed value is narrower than what Zod accepts, and
   // a `ZodType<T>` parameter would make the two disagree at every call site.
   schema: S,
+  project?: (body: unknown, organizationId: string | null) => unknown,
 ): Promise<ReadResult<z.infer<S>>> {
+  const credential = tenantCredential(session);
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
       path,
-      credential: tenantCredential(session),
+      credential,
     });
 
-    const parsed = schema.safeParse(response.data);
+    // Filter before parsing display fields so event metadata is still available.
+    const parsed = schema.safeParse(
+      project ? project(response.data, credential.organizationId) : response.data,
+    );
     if (!parsed.success) return { kind: 'MALFORMED', correlationId: response.correlationId };
     return { kind: 'OK', data: parsed.data };
   } catch (error) {
@@ -198,7 +223,13 @@ export function fetchAssets(
   if (query.q) params.set('q', query.q);
   if (query.cursor) params.set('cursor', query.cursor);
 
-  return read(session, `/v1/assets?${params.toString()}`, assetPageSchema);
+  return read(session, `/v1/assets?${params.toString()}`, assetPageSchema, (body, tenant) => {
+    const page = assetPageIdentitySchema.safeParse(body);
+    if (!page.success || page.data.items.some((item) => item.organizationId !== tenant)) {
+      return undefined;
+    }
+    return body;
+  });
 }
 
 export function fetchDossier(
@@ -207,7 +238,15 @@ export function fetchDossier(
 ): Promise<ReadResult<AssetDossier>> {
   // The id goes in a path segment, so it is encoded rather than interpolated:
   // an id containing a slash would otherwise address a different endpoint.
-  return read(session, `/v1/assets/${encodeURIComponent(assetId)}/dossier`, dossierSchema);
+  const path = `/v1/assets/${encodeURIComponent(assetId)}/dossier`;
+  const insurance = moduleEnabled('insurance');
+  return read(session, path, insurance ? dossierSchema : limitedDossierSchema, (body, tenant) => {
+    const identity = dossierIdentitySchema.safeParse(body);
+    if (!identity.success) return undefined;
+    const { asset } = identity.data;
+    if (asset.id !== assetId || asset.organizationId !== tenant) return undefined;
+    return insurance ? body : restrictedAssetDossier(body);
+  });
 }
 
 const timelinePageSchema = z.object({
@@ -242,5 +281,6 @@ export function fetchAssetTimeline(
     session,
     `/v1/assets/${encodeURIComponent(assetId)}/timeline?${params.toString()}`,
     timelinePageSchema,
+    moduleEnabled('insurance') ? undefined : restrictedAssetTimeline,
   );
 }

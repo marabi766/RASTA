@@ -63,7 +63,7 @@ describe('malware scanning with a real ClamAV', () => {
    * This run's lease identity, carried by every owner string the suite claims
    * under.
    *
-   * The owner is the only fence the write-back paths have: `releaseIfHeld`,
+   * All write-back paths check the owner: `releaseIfHeld`,
    * `completeIfHeld` and `rescheduleIfHeld` all match on
    * `(id, scan_state = 'PENDING', scan_lease_owner = $owner)`. A fixed literal
    * such as `worker-holding-it` is therefore an identity two concurrent runs
@@ -756,24 +756,27 @@ describe('malware scanning with a real ClamAV', () => {
       await drain();
 
       const settled = await row(document.id);
-      expect(settled?.scanState).toBe('CLEAN');
+      if (!settled) throw new Error('Expected the scanned document');
+      expect(settled.scanState).toBe('CLEAN');
 
       // A worker that stalled past its lease, returning to write what it
       // found. The conditional update requires the row to still be PENDING and
       // the lease to still be its own; both are gone.
-      const applied = await prisma.transaction((tx) =>
-        wiring.scans.completeIfHeld(tx, {
-          documentId: document.id,
-          owner: 'a-worker-that-lost-its-lease',
-          scanState: 'FAILED',
-          engine: 'clamav',
-          engineVersion: '1.5.4',
-          signatureVersion: '1',
-          signature: null,
-          failureReason: 'TIMEOUT',
-          quarantineReason: null,
-          scannedAt: new Date(),
-        }),
+      const applied = await asOrgA(() =>
+        prisma.transaction((tx) =>
+          wiring.scans.completeIfHeld(tx, {
+            claim: settled,
+            owner: 'a-worker-that-lost-its-lease',
+            scanState: 'FAILED',
+            engine: 'clamav',
+            engineVersion: '1.5.4',
+            signatureVersion: '1',
+            signature: null,
+            failureReason: 'TIMEOUT',
+            quarantineReason: null,
+            scannedAt: new Date(),
+          }),
+        ),
       );
 
       expect(applied).toBe(false);

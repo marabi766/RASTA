@@ -175,3 +175,78 @@ describe('ReturnGoodsClient', () => {
     expect(JSON.stringify(timedOut)).not.toContain('inventory.test');
   });
 });
+
+describe('return mirror evidence', () => {
+  const id = '01JBQ0000000000000000000AB';
+  const base = {
+    organizationId: 'ORG-SUP',
+    buyerOrganizationId: 'ORG-BUY',
+    returnRequestId: 'RET_' + id,
+    orderId: 'ORD_' + id,
+    returnShipmentId: 'RSP_' + id,
+    destinationWarehouseId: 'WHS_' + id,
+    trackingEventId: 'RTK_' + id,
+  };
+  const receipt = {
+    ...base,
+    returnShipmentVersion: 2,
+    receivedAt: '2026-10-16T11:00:00.000Z',
+    receivedBy: 'USR-W',
+    lines: [{ orderLineId: 'OLN_1', productId: 'PRD_1', expectedQuantity: 2, receivedQuantity: 1 }],
+  };
+  const resolution = {
+    ...base,
+    returnShipmentVersion: 4,
+    resolvedAt: '2026-10-16T13:00:00.000Z',
+    resolvedBy: 'USR-W',
+    dispositions: [{ orderLineId: 'OLN_1', disposition: 'SCRAP', quantity: 1 }],
+  };
+  it('uses the supplier identity and validates both facts', async () => {
+    const { client, issue, sent } = clientAnswering(200, { receipt, resolution });
+    await expect(client.mirrorFacts(base.organizationId, base.returnRequestId)).resolves.toEqual({
+      receipt,
+      resolution,
+    });
+    expect(issue).toHaveBeenCalledWith(
+      'marketplace-service',
+      'inventory-service',
+      'SERVICE',
+      base.organizationId,
+    );
+    expect(sent[0]).toMatchObject({
+      method: 'GET',
+      url:
+        'http://inventory.test/v1/internal/return-requests/' +
+        base.returnRequestId +
+        '/return-mirror',
+      headers: { 'x-internal-token': 'signed-token' },
+    });
+  });
+  it('accepts empty dispositions when no units arrived', async () => {
+    const body = {
+      receipt: { ...receipt, lines: [{ ...receipt.lines[0], receivedQuantity: 0 }] },
+      resolution: { ...resolution, dispositions: [] },
+    };
+    const { client } = clientAnswering(200, body);
+    await expect(client.mirrorFacts(base.organizationId, base.returnRequestId)).resolves.toEqual(
+      body,
+    );
+  });
+  it.each([
+    { receipt, resolution: { ...resolution, buyerOrganizationId: 'ORG-OTHER' } },
+    {
+      receipt,
+      resolution: {
+        ...resolution,
+        dispositions: [{ ...resolution.dispositions[0], orderLineId: 'OLN_2' }],
+      },
+    },
+    { receipt: null, resolution: null },
+    { receipt: { ...receipt, organizationId: 'ORG-OTHER' }, resolution: null },
+    { receipt, resolution: { ...resolution, returnRequestId: 'RET_01JABCDEFGHJKMNPQRSTVWXYZ0' } },
+    { receipt, resolution: { ...resolution, dispositions: [] } },
+  ])('refuses invalid or unrelated evidence %#', async (body) => {
+    const { client } = clientAnswering(200, body);
+    await expect(client.mirrorFacts(base.organizationId, base.returnRequestId)).resolves.toBeNull();
+  });
+});

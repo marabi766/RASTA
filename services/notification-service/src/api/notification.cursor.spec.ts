@@ -1,7 +1,7 @@
 import { decodeCursor, encodeCursor, InvalidCursorError } from './notification.cursor';
 
 describe('the notification page cursor', () => {
-  const position = { createdAt: new Date('2026-09-17T10:00:00.123Z'), id: 'NTN_01J' };
+  const position = { createdAtUtc: '2026-09-17T10:00:00.123900Z', id: 'NTN_01J' };
 
   it('round-trips a position and is opaque', () => {
     const encoded = encodeCursor(position);
@@ -13,6 +13,23 @@ describe('the notification page cursor', () => {
   it('carries no scope: only a time and an id are inside', () => {
     const decoded = JSON.parse(Buffer.from(encodeCursor(position), 'base64url').toString('utf8'));
     expect(Object.keys(decoded).sort()).toEqual(['c', 'i']);
+  });
+
+  it('accepts a legacy millisecond cursor at its original instant', () => {
+    const raw = Buffer.from(
+      JSON.stringify({ c: '2026-09-17T10:00:00.123Z', i: position.id }),
+    ).toString('base64url');
+    expect(decodeCursor(raw)).toEqual({ ...position, createdAtUtc: '2026-09-17T10:00:00.123000Z' });
+  });
+
+  it.each([
+    '2026-09-17T10:00:00.1239001Z',
+    '2026-09-17T10:00:00.1239Z',
+    '2026-09-17T10:00:00.123900+00:00',
+    '0000-01-01T10:00:00.123900Z',
+  ])('rejects a noncanonical database position %s', (c) => {
+    const raw = Buffer.from(JSON.stringify({ c, i: position.id })).toString('base64url');
+    expect(() => decodeCursor(raw)).toThrow(InvalidCursorError);
   });
 
   it.each([

@@ -74,9 +74,24 @@ export default tseslint.config(
     rules: { 'internal/token-source': 'off' },
   },
   {
+    // Keep deployment parsing in one place across portal and discovery routes.
+    files: [code('src/**/*')],
+    ignores: ['src/server/province.ts', '**/*.spec.{ts,tsx}', '**/*.test.{ts,tsx}', 'src/test/**'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector:
+            "Identifier[name=/^(RASTA_PROVINCE_PROFILE|parseProvinceProfile|loadProvinceProfile)$/], Literal[value='RASTA_PROVINCE_PROFILE']",
+          message: 'Use provinceDiscoveryEnabled or provinceProfile from @/server/province.',
+        },
+      ],
+    },
+  },
+  {
     // Production source only, as in the services: specs and test helpers
     // build credential sentinels against local fakes.
-    files: [code('src/**/*'), 'next.config.mjs', 'upload-limit.cjs'],
+    files: [code('src/**/*'), 'next.config.mjs', 'upload-limit.cjs', 'discovery-pages.cjs'],
     ignores: ['**/*.spec.{ts,tsx}', 'src/test/**'],
     plugins: { internal },
     rules: {
@@ -86,7 +101,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['next.config.mjs', 'upload-limit.cjs'],
+    files: ['next.config.mjs', 'upload-limit.cjs', 'discovery-pages.cjs'],
     languageOptions: { globals: { process: 'readonly' } },
     rules: { '@typescript-eslint/no-require-imports': 'off' },
   },

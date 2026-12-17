@@ -1,3 +1,4 @@
+import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import { z } from 'zod';
 import {
   authEnvSchema,
@@ -6,6 +7,9 @@ import {
   fixedEnvMessages,
   kafkaEnvSchema,
   loadEnv,
+  loadProvinceProfile,
+  provinceServices,
+  type ProvinceProfile,
   outboxPurgeEnvSchema,
   serviceUrlSchema,
   wholeBigintEnv,
@@ -26,6 +30,7 @@ export const assetEnvSchema = baseEnvSchema
   .merge(outboxPurgeEnvSchema)
   .merge(authEnvSchema)
   .extend({
+    RASTA_PROVINCE_PROFILE: z.string().optional().transform(parseProcurementProfile),
     CORS_ORIGINS: z.string().prefault(''),
 
     /**
@@ -125,13 +130,9 @@ export const assetEnvSchema = baseEnvSchema
           }),
       ),
 
-    /**
-     * The services that own a machine's open work, asked before every
-     * transfer (ADR-062). Required, with no default: without them no transfer
-     * can be cleared, which is better found at boot than at the first one.
-     */
-    FLEET_SERVICE_URL: serviceUrlSchema,
-    MAINTENANCE_SERVICE_URL: serviceUrlSchema,
+    // Required only for selected work owners. Clearance still needs both (ADR-062).
+    FLEET_SERVICE_URL: serviceUrlSchema.optional(),
+    MAINTENANCE_SERVICE_URL: serviceUrlSchema.optional(),
     /**
      * document-service, asked who owns a document before a reference to it is
      * stored (EXP-002 slice 7). Required: without it nothing can be verified,
@@ -181,11 +182,17 @@ export const assetEnvSchema = baseEnvSchema
 
 export const ASSET_ENV_MESSAGES = seal();
 
-export type AssetEnv = z.infer<typeof assetEnvSchema>;
+export type AssetEnv = z.infer<typeof assetEnvSchema> & { readonly profile: ProvinceProfile };
 
 export function loadAssetEnv(source: NodeJS.ProcessEnv = process.env): AssetEnv {
-  return loadEnv(
-    assetEnvSchema,
+  const profile = loadProvinceProfile(source);
+  const services = provinceServices(profile);
+  const excludedUrl = z.transform(() => undefined);
+  const env = loadEnv(
+    assetEnvSchema.extend({
+      FLEET_SERVICE_URL: services.has('fleet') ? serviceUrlSchema : excludedUrl,
+      MAINTENANCE_SERVICE_URL: services.has('maintenance') ? serviceUrlSchema : excludedUrl,
+    }),
     {
       ...source,
       SERVICE_NAME: source.SERVICE_NAME ?? 'asset-service',
@@ -197,6 +204,7 @@ export function loadAssetEnv(source: NodeJS.ProcessEnv = process.env): AssetEnv 
     },
     { operationBudgets: assetOperationBudgets, fixedMessages: ASSET_ENV_MESSAGES },
   );
+  return { ...env, profile };
 }
 
 export function corsOrigins(env: AssetEnv): string[] {

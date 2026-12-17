@@ -56,6 +56,8 @@ import {
 } from '@/test/import-graph';
 
 const GATEWAY = 'src/server/gateway.ts';
+const ACTIVITY_ACTIONS = 'src/app/activity-center/actions.ts';
+const NEXT_CACHE = 'pkg:next/cache';
 /** The writer, and the module that defines `callGateway`. */
 const EXEMPT = new Set(['src/server/write.ts', GATEWAY]);
 /** What a module may import from the gateway; any other name is a finding until reviewed. */
@@ -119,6 +121,17 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
       '@date-fns/tz',
     ].map((specifier) => [`pkg:${specifier}`, NO_NETWORK]),
   ),
+  'pkg:next/image': {
+    'src/ui/layout/RastaMark.tsx':
+      'renders only the embedded Rasta logo, with no remote source or loader',
+  },
+  [NEXT_CACHE]: {
+    [ACTIVITY_ACTIONS]:
+      'revalidates /activity-center and /calendar only after the writer confirms the matching READ',
+  },
+  'node:fs': {
+    'discovery-pages.cjs': 'checks only the two fixed discovery page paths at build time',
+  },
   'node:crypto': NO_NETWORK,
   'node:async_hooks': NO_NETWORK,
   'pkg:ioredis': {
@@ -185,6 +198,18 @@ function findingsIn(graph: Graph): string[] {
         const allowed = PACKAGES[edge.to];
         if (allowed === undefined || (allowed !== NO_NETWORK && !Object.hasOwn(allowed, id)))
           findings.push(`${at} uses ${edge.to}, not reviewed for this module`);
+        else if (edge.to === NEXT_CACHE) {
+          // Like transports, revalidatePath may only be called directly, never passed on.
+          const [name] = edge.names;
+          if (
+            edge.how !== 'import' ||
+            edge.whole ||
+            edge.names.length !== 1 ||
+            name?.imported !== 'revalidatePath'
+          )
+            findings.push(`${at} reaches an unreviewed cache capability`);
+          else transportNames.add(name.local);
+        }
       } else if (Object.hasOwn(TRANSPORTS, edge.to)) {
         if (!Object.hasOwn(TRANSPORTS[edge.to], id) || edge.how !== 'import' || edge.whole)
           findings.push(`${at} reaches the transport ${edge.to}`);
@@ -346,6 +371,9 @@ it('sees the reads it lets through, and each reviewed module reaching what it re
  * the round-1 guard (20de2f10) let through.
  */
 const PROBES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  'an unreviewed cache importer': { 'a.ts': "import { revalidatePath } from 'next/cache';" },
+  'an unreviewed image importer': { 'a.ts': "import Image from 'next/image';" },
+  'an unreviewed filesystem importer': { 'a.ts': "import { existsSync } from 'node:fs';" },
   'a write method': {
     'a.ts':
       "import { callGateway } from '@/server/gateway';\ncallGateway({ path, method: 'POST' });",
@@ -579,6 +607,15 @@ describe('the guard, on each way a write could bypass the writer', () => {
   const dirOf = (set: string, label: string) =>
     `src/zz-probe-${set}-${label.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`;
   const virtual = new Map<string, string>();
+  const cacheEscapes = [
+    "import { revalidateTag as invalidate } from 'next/cache';",
+    "import { revalidatePath, revalidateTag } from 'next/cache';",
+    "import * as cache from 'next/cache';",
+    "export { revalidatePath } from 'next/cache';",
+    "import('next/cache');",
+    "import { revalidatePath as refresh } from 'next/cache'; export { refresh };",
+  ];
+  virtual.set(join(WEB_ROOT, ACTIVITY_ACTIONS), cacheEscapes.join('\n'));
   for (const [set, probes] of [
     ['f', PROBES],
     ['ok', ALLOWED],
@@ -589,6 +626,11 @@ describe('the guard, on each way a write could bypass the writer', () => {
   const findings = findingsIn(importGraph(virtual));
   const inProbe = (set: string, label: string) =>
     findings.filter((finding) => finding.startsWith(`${dirOf(set, label)}/`));
+
+  it.each(cacheEscapes)('refuses broader cache access in the activity action: %s', (source) => {
+    const line = cacheEscapes.indexOf(source) + 1;
+    expect(findings).toContainEqual(expect.stringContaining(`${ACTIVITY_ACTIONS}:${line} `));
+  });
 
   it('resolves every probe it means to: only the file outside src/ names no module', () => {
     const unresolved = findings.filter((finding) => / resolves to no module /.test(finding));

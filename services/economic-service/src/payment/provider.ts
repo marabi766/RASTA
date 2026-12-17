@@ -1,3 +1,6 @@
+import { currencySchema, MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import { z } from 'zod';
+
 /**
  * The payment provider boundary (ADR-024, docs/10 § 10.6).
  *
@@ -69,18 +72,13 @@ export interface CaptureResult {
   simulated: boolean;
 }
 
-export interface RefundRequest {
-  paymentIntentId: string;
-  providerReference: string;
-  amountMinor: bigint;
-  currency: string;
-  idempotencyKey: string;
+export interface RefundRequest extends RefundStatusQuery {
   reason: string;
 }
 
-export interface RefundResult {
+/** Both outcomes must echo the attempt identifiers and capture terms (ADR-064). */
+export interface RefundResult extends RefundStatusQuery {
   outcome: 'REFUNDED' | 'FAILED';
-  providerReference: string;
   failureCode?: string;
   simulated: boolean;
 }
@@ -91,7 +89,9 @@ export type ProviderPaymentStatus =
 /**
  * Which refund attempt the reconciler is asking about (ADR-064 step B2).
  *
- * An attempt is a (reference, idempotency key) pair: `<key>:refund` for an
+ * Both refund and status evidence must identify the original payment intent,
+ * capture reference, full amount, currency and exact attempt key, with the same simulated flag.
+ * The key is `<key>:refund` for an
  * operator refund, `<key>:uncredited` for the refund of a capture the ledger
  * could not credit. Two keys of one reference are two attempts.
  */
@@ -99,23 +99,26 @@ export interface RefundStatusQuery {
   paymentIntentId: string;
   providerReference: string;
   idempotencyKey: string;
+  amountMinor: bigint;
+  currency: string;
 }
 
 /**
- * The provider's own record of one refund attempt.
+ * The provider's own record of one refund attempt. Only a non-authoritative
+ * UNKNOWN can omit the identity. Never reconstruct missing evidence from a query.
  *
  * `NOT_FOUND` means the provider never received the attempt. It is acted on
  * **only** when `authoritative` is true **and** the provider declares
  * {@link PaymentProvider.authoritativeAbsence}; otherwise it is no better than
  * `UNKNOWN`. Never assume.
  */
-export interface RefundStatusResult {
+export type RefundStatusResult = {
   refund: 'REFUNDED' | 'DECLINED' | 'NOT_FOUND' | 'UNKNOWN';
   authoritative: boolean;
   /** For `DECLINED`: a code, never a message (S-09). */
   failureCode?: string;
   simulated: boolean;
-}
+} & (RefundStatusQuery | { refund: 'UNKNOWN'; authoritative: false });
 
 /**
  * The interface ADR-024 specifies, with one addition: `getRefundStatus`
@@ -147,4 +150,13 @@ export interface PaymentProvider {
   refund(request: RefundRequest): Promise<RefundResult>;
   getStatus(providerReference: string): Promise<ProviderPaymentStatus>;
   getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult>;
+}
+
+export const refundTermsSchema = z.object({
+  amountMinor: z.bigint().positive().max(MAX_AMOUNT_MINOR),
+  currency: currencySchema,
+});
+
+export function hasRefundReference(reference: unknown): reference is string {
+  return typeof reference === 'string' && reference.length > 0 && reference.trim() === reference;
 }

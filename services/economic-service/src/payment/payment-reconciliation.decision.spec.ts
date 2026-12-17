@@ -1,6 +1,9 @@
+import { MockPaymentProvider } from './mock.provider';
 import {
   backoffSeconds,
+  decideOperatorReconciliation,
   decideReconciliation,
+  established,
   needsProviderAnswer,
   shouldEscalate,
   type DecisionInput,
@@ -15,12 +18,21 @@ import {
  * vouch for are all "ask again later", never "declined".
  */
 describe('decideReconciliation', () => {
+  const expected = {
+    amountMinor: 2500n,
+    currency: 'IRR',
+    paymentIntentId: 'sample-intent',
+    providerReference: 'mock_sample-intent',
+    idempotencyKey: 'capture:refund',
+    simulated: true,
+  };
   const refund = (overrides: Partial<DecisionInput>): DecisionInput => ({
     kind: 'REFUND',
     intentStatus: 'CAPTURED',
     marker: 'REFUND_UNKNOWN',
     walletStatus: 'ACTIVE',
     refundHoldActive: true,
+    expected,
     answer: null,
     ...overrides,
   });
@@ -30,11 +42,98 @@ describe('decideReconciliation', () => {
     marker: 'CAPTURED_REFUND_UNKNOWN',
     walletStatus: 'ACTIVE',
     refundHoldActive: false,
+    expected,
     answer: null,
     ...overrides,
   });
   const said = (refund: 'REFUNDED' | 'DECLINED' | 'NOT_FOUND' | 'UNKNOWN', authoritative = true) =>
-    ({ refund, authoritative, simulated: true }) as const;
+    ({ ...expected, refund, authoritative }) as const;
+
+  it.each([
+    { refund: 'REFUNDED', authoritative: true, simulated: true },
+    { refund: 'DECLINED', authoritative: true, simulated: true },
+    { refund: 'NOT_FOUND', authoritative: true, simulated: true },
+    { ...said('REFUNDED'), paymentIntentId: 'other' },
+    { ...said('DECLINED'), providerReference: 'other' },
+    { ...said('NOT_FOUND'), idempotencyKey: 'other' },
+    { ...said('NOT_FOUND'), amountMinor: 2501n },
+    { ...said('NOT_FOUND'), currency: 'USD' },
+    { ...said('DECLINED'), simulated: false },
+    said('REFUNDED', false),
+    said('DECLINED', false),
+    { ...said('DECLINED'), authoritative: 'true' },
+    { ...said('NOT_FOUND'), authoritative: 1 },
+    { ...said('REFUNDED'), simulated: null },
+    { ...said('REFUNDED'), failureCode: 'NOT_PERMITTED' },
+    { ...said('NOT_FOUND'), failureCode: 'ALREADY_REFUNDED' },
+    { ...said('DECLINED'), failureCode: 'ISSUER_TIMEOUT' },
+    { ...said('DECLINED'), failureCode: 'PROVIDER_UNAVAILABLE' },
+    { ...said('DECLINED'), failureCode: 'UNRECOGNIZED' },
+    { ...said('DECLINED'), failureCode: { code: 'NOT_PERMITTED' } },
+  ])('retries both kinds on inconclusive status %#', (reply) => {
+    const answer = reply as DecisionInput['answer'];
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
+    expect(decideReconciliation(uncredited({ answer })).action).toBe('RETRY');
+  });
+
+  it('keeps approved operator evidence separate from an unverified provider absence', () => {
+    const answer = said('NOT_FOUND', false);
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
+    expect(decideOperatorReconciliation(refund({ answer }), 'NOT_REACHED').action).toBe(
+      'RETURN_HOLD',
+    );
+    expect(decideOperatorReconciliation(uncredited({ answer }), 'NOT_REACHED').action).toBe(
+      'MARK_CREDITABLE',
+    );
+  });
+
+  it('distinguishes the mock’s duplicate refusal from the original confirmed refund', async () => {
+    const provider = new MockPaymentProvider();
+    const original = {
+      paymentIntentId: 'sample-intent',
+      providerReference: 'mock_sample-intent',
+      amountMinor: 2500n,
+      currency: 'IRR',
+      reason: 'sample refund',
+      idempotencyKey: 'capture:refund',
+    };
+    const duplicate = { ...original, idempotencyKey: 'capture:uncredited' };
+    const capture = { ...original, idempotencyKey: 'capture' };
+    await provider.authorize({ ...capture, organizationId: 'sample-organization' });
+    await provider.capture(capture);
+    await provider.refund(original);
+    await provider.refund(duplicate);
+    const answer = await provider.getRefundStatus(duplicate);
+    expect(answer).toMatchObject({
+      refund: 'DECLINED',
+      failureCode: 'ALREADY_REFUNDED',
+      authoritative: true,
+    });
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
+    expect(decideReconciliation(uncredited({ answer })).action).toBe('RETRY');
+    const confirmed = await provider.getRefundStatus(original);
+    expect(decideReconciliation(refund({ answer: confirmed })).action).toBe('RECORD_REFUNDED');
+    expect(decideReconciliation(uncredited({ answer: confirmed })).action).toBe('FAIL_UNCREDITED');
+  });
+
+  it.each([
+    { ...said('DECLINED'), failureCode: 'ALREADY_REFUNDED' },
+    { ...said('REFUNDED'), failureCode: 'NOT_PERMITTED' },
+    { ...said('NOT_FOUND'), failureCode: 'ALREADY_REFUNDED' },
+    said('REFUNDED', false),
+    said('DECLINED', false),
+  ])('moves nothing on inconclusive evidence (%j)', (answer) => {
+    expect(established(answer)).toBeNull();
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETRY');
+    expect(decideReconciliation(uncredited({ answer })).action).toBe('RETRY');
+  });
+
+  it('accepts a confirmed provider decline with its reason', () => {
+    const answer = { ...said('DECLINED'), failureCode: 'NOT_PERMITTED' };
+    expect(established(answer)).toBe('DECLINED');
+    expect(decideReconciliation(refund({ answer })).action).toBe('RETURN_HOLD');
+    expect(decideReconciliation(uncredited({ answer })).action).toBe('MARK_CREDITABLE');
+  });
 
   describe('a known outcome needs no question', () => {
     it('records a refund the provider made and the ledger did not', () => {

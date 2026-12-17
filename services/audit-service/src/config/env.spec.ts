@@ -11,11 +11,12 @@ import {
   DEFAULT_MAX_QUERY_WINDOW_DAYS,
   DEFAULT_MAX_VERIFICATION_RECORDS,
 } from '../audit/audit.query.dto';
-import { withUtcSession, envEnumProbes } from '@rasta/config';
+import { EnvValidationError, withUtcSession, envEnumProbes } from '@rasta/config';
 import { auditOperationBudgets } from './operation-budgets';
 
 const RUNTIME_URL = 'postgresql://rasta_audit:pw@localhost:5433/rasta_audit?schema=audit';
 const MIGRATOR_URL = 'postgresql://rasta_audit_migrator:pw@localhost:5433/rasta_audit?schema=audit';
+const PROFILE = { provinceId: 'test-province', modules: ['parts', 'procurement', 'rfq'] };
 
 /**
  * The identity settings every service needs, and this one needs as of AUD-002.
@@ -34,6 +35,7 @@ const AUTH = {
 
 function base(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
+    RASTA_PROVINCE_PROFILE: JSON.stringify(PROFILE),
     DATABASE_URL_AUDIT: RUNTIME_URL,
     KAFKA_BROKERS: 'localhost:9092',
     ...AUTH,
@@ -42,6 +44,24 @@ function base(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 describe('audit-service configuration', () => {
+  it('retains the validated deployment selection without accepting a profile override', () => {
+    const env = loadAuditEnv(base({ profile: 'untrusted' }));
+    expect(env.profile).toEqual(PROFILE);
+    expect(Object.isFrozen(env.profile.modules)).toBe(true);
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['malformed', 'private-marker{'],
+    ['unknown module', JSON.stringify({ ...PROFILE, modules: ['private-marker'] })],
+    ['empty selection', JSON.stringify({ ...PROFILE, modules: [] })],
+    ['RFQ without procurement', JSON.stringify({ ...PROFILE, modules: ['parts', 'rfq'] })],
+  ] as const)('rejects invalid province profiles (%s) without echoing input', (_reason, raw) => {
+    const load = (): unknown => loadAuditEnv(base({ RASTA_PROVINCE_PROFILE: raw }));
+    expect(load).toThrow(EnvValidationError);
+    expect(load).not.toThrow(/private-marker/);
+  });
+
   it('falls back to the documented port when neither PORT nor PORT_AUDIT is set', () => {
     // 3115 is what `.env.example` (`PORT_AUDIT`), `AUDIT_SERVICE_URL` and the
     // service map in CLAUDE.md all name. Pinned so a future edit cannot
@@ -122,7 +142,7 @@ describe('audit-service configuration', () => {
   });
 
   it('requires a broker list, because the projector is the whole service', () => {
-    expect(() => loadAuditEnv({ DATABASE_URL_AUDIT: RUNTIME_URL, ...AUTH })).toThrow();
+    expect(() => loadAuditEnv(base({ KAFKA_BROKERS: undefined }))).toThrow();
   });
 
   it('defaults the consumer group to the one ADR-053 names', () => {

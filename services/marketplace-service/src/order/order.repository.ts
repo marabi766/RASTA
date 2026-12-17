@@ -1,8 +1,11 @@
 import { Injectable } from '@nestjs/common';
+import { ERROR_CODES } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import type { OrderParties } from '../access/access';
+import { partyWhere, readOrderParties } from '../access/party-lookup';
 import { newId, ID_PREFIX } from '../events/publisher';
-import type { OrderStatus, Prisma } from '../generated/prisma';
+import { type OrderStatus, type OrderStatusHistory, Prisma } from '../generated/prisma';
 
 /**
  * What every path that builds an order view selects (`toView`): its lines,
@@ -20,6 +23,48 @@ export const ORDER_VIEW_INCLUDE = {
     take: 1,
   },
 } as const satisfies Prisma.OrderInclude;
+
+// Party reads verify the owning order and buyer even when viewed by the supplier.
+const PARTY_READ_INCLUDE = {
+  ...ORDER_VIEW_INCLUDE,
+  review: {
+    select: { id: true, orderId: true, organizationId: true, supplierOrganizationId: true },
+  },
+  disputes: {
+    ...ORDER_VIEW_INCLUDE.disputes,
+    select: { id: true, orderId: true, organizationId: true, status: true },
+  },
+} as const satisfies Prisma.OrderInclude;
+
+export type PartyOrderRow = Prisma.OrderGetPayload<{ include: typeof PARTY_READ_INCLUDE }>;
+
+const DETAIL_INCLUDE = {
+  ...PARTY_READ_INCLUDE,
+  fulfillments: {
+    select: {
+      organizationId: true,
+      orderId: true,
+      fulfilledByOrganizationId: true,
+      fulfilledAt: true,
+      trackingReference: true,
+    },
+    // Whole-order fulfilment. A second row makes the reference ambiguous.
+    take: 2,
+  },
+} as const satisfies Prisma.OrderInclude;
+
+type OrderDetailRow = Prisma.OrderGetPayload<{ include: typeof DETAIL_INCLUDE }>;
+
+const REVIEW_REPLAY_SELECT = {
+  ...PARTY_READ_INCLUDE.review.select,
+  rating: true,
+  qualityRating: true,
+  comment: true,
+  submittedBy: true,
+} as const satisfies Prisma.ReviewSelect;
+
+export type ReviewSnapshot = Prisma.ReviewGetPayload<{ select: typeof REVIEW_REPLAY_SELECT }>;
+export type ReplayOrderRow = Prisma.OrderGetPayload<{ include: typeof ORDER_VIEW_INCLUDE }>;
 
 /**
  * Data access for orders and offers.
@@ -48,74 +93,152 @@ export class OrderRepository {
    * Raw SQL because Prisma has no expression for `FOR UPDATE`, and the whole
    * correctness of concurrent ordering rests on it: without the lock, two
    * requests both read `availableQuantity: 1` and both succeed.
+   * FOR SHARE keeps product status, kind and name stable until commit
+   * while allowing orders for different offers of the same product to proceed.
    *
    * Crosses the tenant guard deliberately: a buyer prices offers belonging to
    * a *supplier*, so scoping this read to the caller would return nothing and
    * make the marketplace unable to sell anything.
    */
-  async lockOffers(tx: ExtendedPrismaClient, offerIds: readonly string[]) {
+  async lockOffers(
+    tx: ExtendedPrismaClient,
+    offerIds: readonly string[],
+  ): Promise<LockedOfferRow[]> {
     const ordered = [...new Set(offerIds)].sort();
     if (ordered.length === 0) return [];
 
     return runUnscoped(
       'a buyer prices offers owned by suppliers; the object-level check is in pricing and access',
       () => tx.$queryRaw<LockedOfferRow[]>`
-        SELECT id, organization_id, product_id, unit_price_minor, currency,
-               available_quantity, minimum_quantity, version, status::text AS status,
-               lead_time_days
-        FROM "offer"
-        WHERE id = ANY(${ordered}::text[])
-        ORDER BY id
-        FOR UPDATE
+        SELECT o.id, o.organization_id, o.product_id, o.unit_price_minor, o.currency,
+               o.available_quantity, o.minimum_quantity, o.version, o.status::text AS status,
+               o.lead_time_days, p.status::text AS product_status, p.kind::text AS product_kind,
+               p.name AS product_name
+        FROM "offer" o
+        JOIN "product" p ON p.id = o.product_id
+        WHERE o.id = ANY(${ordered}::text[])
+        ORDER BY o.id
+        FOR UPDATE OF o
+        FOR SHARE OF p
       `,
     );
   }
 
-  /** Reduces availability by the ordered quantity, under the lock above. */
+  /** Debit only the priced supplier's locked stock, or abort the whole placement. */
   async consumeAvailability(
     tx: ExtendedPrismaClient,
     lines: readonly { offerId: string; quantity: number }[],
+    supplierOrganizationId: string,
   ): Promise<void> {
     for (const line of lines) {
-      await runUnscoped(
+      const debited = await runUnscoped(
         'availability belongs to the supplier whose offer the buyer just bought',
         () => tx.$executeRaw`
           UPDATE "offer"
-          SET available_quantity = available_quantity - ${line.quantity}
+          SET available_quantity = available_quantity - ${line.quantity},
+              updated_at = GREATEST(updated_at + INTERVAL '1 millisecond', clock_timestamp() AT TIME ZONE 'UTC')
           WHERE id = ${line.offerId}
+            AND organization_id = ${supplierOrganizationId}
+            AND available_quantity >= ${line.quantity}
         `,
       );
+      if (debited !== 1) throw RastaError.notFound('Offer');
     }
   }
 
-  /** Restores availability when an order is cancelled before delivery. */
+  /** Releases a reservation on the locked order's own supplier offers. */
   async restoreAvailability(
     tx: ExtendedPrismaClient,
     lines: readonly { offerId: string; quantity: number }[],
+    supplierOrganizationId: string,
   ): Promise<void> {
     for (const line of lines) {
-      await runUnscoped(
-        'a cancelled order returns what it reserved to its supplier',
+      const released = await runUnscoped(
+        'the buyer saga releases its reservation on the supplier’s offer',
         () =>
           tx.$executeRaw`
           UPDATE "offer"
-          SET available_quantity = available_quantity + ${line.quantity}
-          WHERE id = ${line.offerId}
+          SET available_quantity = available_quantity + ${line.quantity},
+              updated_at = GREATEST(updated_at + INTERVAL '1 millisecond', clock_timestamp() AT TIME ZONE 'UTC')
+          WHERE id = ${line.offerId} AND organization_id = ${supplierOrganizationId}
         `,
       );
+      if (released !== 1) throw RastaError.notFound('Offer', line.offerId);
     }
   }
 
-  /**
-   * Reads an order either party may see.
-   *
-   * Crosses the guard because the supplier is not the scoped owner, and
-   * narrows to the two named organizations immediately. The caller then runs
-   * `assertOrderVisible`, which is where a stranger gets a 404.
-   */
-  /** `client` is the caller's transaction when the read belongs to its snapshot. */
-  async findForParty(orderId: string, client: ExtendedPrismaClient = this.prisma.client) {
-    return runUnscoped('an order names two organizations and the seller is one of them', () =>
+  /** Read just the parties before key access and again before replay. */
+  findOrderParties(id: string): Promise<OrderParties | null> {
+    return readOrderParties(this.prisma.client, id);
+  }
+
+  /** Bind the second read to the buyer authorized before the key was claimed. */
+  async findForReplay(id: string, organizationId: string): Promise<ReplayOrderRow | null> {
+    return runUnscoped('the authorized supplier or resolver reads the named buyer order', () =>
+      this.prisma.client.order.findUnique({
+        where: { id, organizationId },
+        include: ORDER_VIEW_INCLUDE,
+      }),
+    );
+  }
+
+  /** Only a buyer replaying a review needs its private content. */
+  findForReviewReplay(
+    id: string,
+    organizationId: string,
+  ): Promise<(OrderParties & { review: ReviewSnapshot | null }) | null> {
+    return this.prisma.client.order.findUnique({
+      where: { id, organizationId },
+      select: {
+        id: true,
+        organizationId: true,
+        supplierOrganizationId: true,
+        review: { select: REVIEW_REPLAY_SELECT },
+      },
+    });
+  }
+
+  /** Only needed for supplier receipts written before reminder snapshots were bound. */
+  countRemindersBefore(
+    orderId: string,
+    organizationId: string,
+    command: 'confirm' | 'fulfill',
+  ): Promise<number> {
+    return runUnscoped('the authorized supplier checks the named buyer order history', () =>
+      this.prisma.client.orderStatusHistory.count({
+        where: {
+          organizationId,
+          orderId,
+          kind: 'REMINDER',
+          fromStatus: command === 'confirm' ? 'FUNDS_HELD' : { in: ['FUNDS_HELD', 'CONFIRMED'] },
+        },
+      }),
+    );
+  }
+
+  /** Resolve the durable buyer/key binding independently of the cached receipt. */
+  findPlacement(
+    idempotencyKey: string,
+  ): Promise<Prisma.OrderGetPayload<{ include: typeof ORDER_VIEW_INCLUDE }> | null> {
+    return this.prisma.client.order.findFirst({
+      where: { organizationId: getOrganizationId(), idempotencyKey },
+      include: ORDER_VIEW_INCLUDE,
+    });
+  }
+
+  async findForParty(orderId: string): Promise<OrderDetailRow | null> {
+    const where = partyWhere(orderId);
+    return runUnscoped('either named organization or a platform operator may read the order', () =>
+      this.prisma.client.order.findUnique({ where, include: DETAIL_INCLUDE }),
+    );
+  }
+
+  /** The internal saga bootstraps its tenant from the order it drives. */
+  async findForSaga(
+    orderId: string,
+    client: ExtendedPrismaClient = this.prisma.client,
+  ): Promise<Prisma.OrderGetPayload<{ include: typeof ORDER_VIEW_INCLUDE }> | null> {
+    return runUnscoped('the saga needs the parties to the order it drives', () =>
       client.order.findUnique({
         where: { id: orderId },
         include: ORDER_VIEW_INCLUDE,
@@ -130,17 +253,25 @@ export class OrderRepository {
    * commands on the same order serialise rather than both reading the old
    * status and both deciding their transition is legal.
    */
-  async lockOrder(tx: ExtendedPrismaClient, orderId: string) {
+  async lockOrder(
+    tx: ExtendedPrismaClient,
+    orderId: string,
+    buyerOrganizationId?: string,
+  ): Promise<LockedOrderRow> {
+    const buyerScope =
+      buyerOrganizationId === undefined
+        ? Prisma.empty
+        : Prisma.sql`AND organization_id = ${buyerOrganizationId}`;
     const rows = await runUnscoped(
       'an order is locked for transition by either of its two parties',
       () => tx.$queryRaw<RawLockedOrderRow[]>`
         SELECT id, organization_id, supplier_organization_id, status::text AS status,
                total_amount_minor, currency, economic_transaction_id, correlation_id,
-               cancellation_cause::text AS cancellation_cause,
+               cancellation_cause::text AS cancellation_cause, fulfilled_at,
                (receipt_confirmed_at IS NOT NULL AND receipt_confirmed_by IS NOT NULL)
                  AS receipt_confirmed
         FROM "order"
-        WHERE id = ${orderId}
+        WHERE id = ${orderId} ${buyerScope}
         FOR UPDATE
       `,
     );
@@ -161,6 +292,7 @@ export class OrderRepository {
       economicTransactionId: row.economic_transaction_id,
       correlationId: row.correlation_id,
       cancellationCause: row.cancellation_cause,
+      fulfilledAt: row.fulfilled_at,
       receiptConfirmed: row.receipt_confirmed,
     };
   }
@@ -202,22 +334,27 @@ export class OrderRepository {
     },
   ): Promise<void> {
     const context = getContext();
-    await runUnscoped('history mirrors the order it belongs to and carries its own tenant', () =>
-      tx.orderStatusHistory.create({
-        data: {
-          id: newId(ID_PREFIX.history),
-          organizationId: input.organizationId,
-          orderId: input.orderId,
-          kind: input.kind,
-          fromStatus: input.fromStatus,
-          toStatus: input.toStatus,
-          reason: input.reason ?? null,
-          actorId: context.userId ?? context.callerService ?? 'unknown',
-          actorType: context.authType,
-          correlationId: context.correlationId,
-        },
-      }),
+    // Keep the expected scalar values independent of the mutable Prisma arguments.
+    const expected = {
+      id: newId(ID_PREFIX.history),
+      organizationId: input.organizationId,
+      orderId: input.orderId,
+      kind: input.kind,
+      fromStatus: input.fromStatus,
+      toStatus: input.toStatus,
+      reason: input.reason ?? null,
+      actorId: context.userId ?? context.callerService ?? 'unknown',
+      actorType: context.authType,
+      correlationId: context.correlationId,
+    } satisfies Omit<OrderStatusHistory, 'occurredAt'>;
+    const row = await runUnscoped(
+      'history mirrors the order it belongs to and carries its own tenant',
+      () => tx.orderStatusHistory.create({ data: { ...expected } }),
     );
+    const fields = Object.keys(expected) as (keyof typeof expected)[];
+    if (!row || fields.some((field) => row[field] !== expected[field])) {
+      throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Order history could not be verified');
+    }
   }
 
   /**
@@ -538,13 +675,13 @@ export class OrderRepository {
     return found !== null;
   }
 
-  /** Lists orders the caller is a party to, on whichever side. */
+  /** Includes one extra order on the requested side to detect a following page. */
   async listForCaller(query: {
     status?: OrderStatus;
     role: 'BUYER' | 'SUPPLIER';
     cursor?: string;
     limit: number;
-  }) {
+  }): Promise<PartyOrderRow[]> {
     const organizationId = getOrganizationId();
     const where: Prisma.OrderWhereInput =
       query.role === 'BUYER' ? { organizationId } : { supplierOrganizationId: organizationId };
@@ -557,9 +694,9 @@ export class OrderRepository {
       () =>
         this.prisma.client.order.findMany({
           where,
-          include: ORDER_VIEW_INCLUDE,
+          include: PARTY_READ_INCLUDE,
           orderBy: { id: 'desc' },
-          take: query.limit,
+          take: query.limit + 1,
         }),
     );
   }
@@ -620,6 +757,9 @@ export interface LockedOfferRow {
   id: string;
   organization_id: string;
   product_id: string;
+  product_status: string;
+  product_kind: string;
+  product_name: string;
   unit_price_minor: bigint;
   currency: string;
   available_quantity: number;
@@ -640,6 +780,7 @@ interface RawLockedOrderRow {
   economic_transaction_id: string | null;
   correlation_id: string;
   cancellation_cause: string | null;
+  fulfilled_at: Date | null;
   receipt_confirmed: boolean;
 }
 
@@ -669,6 +810,7 @@ export interface LockedOrderRow {
    * finishes. Null for every order that never entered `CANCELLING`.
    */
   cancellationCause: string | null;
+  fulfilledAt: Date | null;
   /**
    * The buyer's receipt is recorded — who and when (ADR-038 § 5). What lets
    * an operator's SETTLE return an order to RECEIPT_CONFIRMED (D-083).

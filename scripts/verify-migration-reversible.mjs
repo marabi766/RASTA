@@ -321,11 +321,11 @@ function mustFail(label, script, expectedError) {
  * first that fails. Never through `prisma db execute`, which gives no say over
  * the transaction mode.
  */
-function runDown(names) {
+function runDown(names, refusalFixture) {
   const run = psqlFileRunner(scratchUrl(), targetSchema);
   let output = '';
   for (const name of names) {
-    const result = run(join(migrationsDir, name, 'down.sql'));
+    const result = run(join(migrationsDir, name, 'down.sql'), refusalFixture);
     output += result.output;
     if (!result.ok) return { ok: false, output };
   }
@@ -338,13 +338,13 @@ function runDown(names) {
  * enough when the file commits statements one by one — it must refuse before
  * the first of them.
  */
-function mustRefuseDown(label, names, expectedError, snapshotLabel) {
+function mustRefuseDown({ label, mustFail: expectedError, refusalFixture }, names, snapshotLabel) {
   mustRun(
     `${label}: record the state before the refusal`,
     searchPath(targetSchema) +
       recordSnapshotScript(metaSchema, snapshotLabel, targetSchema, extensionHome),
   );
-  const result = runDown(names);
+  const result = runDown(names, refusalFixture);
   if (result.ok) fail(`${label}: the database accepted a statement it should have refused.`);
   if (expectedError && !result.output.includes(expectedError)) {
     fail(
@@ -561,7 +561,7 @@ if (expected.dataRollback) {
       // A down script that must refuse the data in front of it — and, run as a
       // file, must refuse *before* it has changed anything: a preflight placed
       // after a statement that commits on its own would leave half a rollback.
-      mustRefuseDown(step.label, downsFor(step), step.mustFail, `refusal:${stepIndex}`);
+      mustRefuseDown(step, downsFor(step), `refusal:${stepIndex}`);
     } else if (step.runDownScript) {
       const result = runDown(downsFor(step));
       if (!result.ok) {

@@ -153,12 +153,13 @@ describe('the top-up section', () => {
     expect(container.textContent).toContain(providerNotice(true));
   });
 
-  it('says the live provider in Persian too', () => {
+  it('withholds the form and both payment notices for a rejected disclosure', () => {
     const { container } = render_({
-      provider: { kind: 'OK', data: { ...PROVIDER, simulated: false } },
+      provider: { kind: 'MALFORMED', correlationId: 'COR_2' },
     });
-    expect(container.textContent).toContain(providerNotice(false));
-    expect(container.textContent).not.toMatch(/Live payment provider/);
+    expect(container.textContent).not.toContain(providerNotice(false));
+    expect(container.textContent).not.toContain(providerNotice(true));
+    expect(container.querySelector('[name="amountMinor"]')).toBeNull();
   });
 
   it('withholds the form rather than showing an amount field with no disclosure above it', () => {
@@ -184,19 +185,7 @@ describe('the whole screen: «حالت نمایشی» (Q-14)', () => {
   it('is drawn once, above the balances, while the provider is simulated', () => {
     const { getAllByText, queryByText } = render_();
     expect(getAllByText('حالت نمایشی')).toHaveLength(1);
-    expect(queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
-  });
-
-  it('is absent once the provider is real', () => {
-    const { queryByText, container } = render_({
-      provider: {
-        kind: 'OK',
-        data: { ...PROVIDER, simulated: false },
-      },
-    });
-    expect(queryByText('حالت نمایشی')).toBeNull();
-    expect(queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
-    expect(container.querySelector('[name="amountMinor"]')).toBeInTheDocument();
+    expect(queryByText('اطلاعات پرداخت موقتاً در دسترس نیست.')).toBeNull();
   });
 
   it.each([
@@ -211,7 +200,7 @@ describe('the whole screen: «حالت نمایشی» (Q-14)', () => {
         provider,
         wallet: { kind: 'UNAVAILABLE', status: 503, correlationId: 'COR_9' },
       });
-      expect(getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+      expect(getByText('اطلاعات پرداخت موقتاً در دسترس نیست.')).toBeInTheDocument();
       expect(queryByText('حالت نمایشی')).toBeNull();
       expect(getByText('تراکنش‌ها')).toBeInTheDocument();
     },
@@ -231,6 +220,23 @@ describe('escrow holds', () => {
 });
 
 describe('transaction history', () => {
+  it('limits the Persian type filter to enabled history', () => {
+    const { getByRole, queryByRole } = render_();
+    expect(getByRole('option', { name: 'سفارش بازار' })).toBeVisible();
+    expect(getByRole('option', { name: 'سفارش تدارکات' })).toBeVisible();
+    expect(getByRole('option', { name: 'افزایش موجودی' })).toBeVisible();
+    expect(queryByRole('option', { name: 'خدمت نگهداری' })).toBeNull();
+  });
+
+  it('withholds transaction links and pagination when a page fails validation', () => {
+    const { container, queryByRole } = render_({
+      transactions: { kind: 'MALFORMED', correlationId: 'COR_SCOPE' },
+    });
+    expect(container.textContent).toContain('COR_SCOPE');
+    expect(container.querySelector('a[href^="/transactions/"]')).toBeNull();
+    expect(queryByRole('link', { name: 'صفحهٔ بعد' })).toBeNull();
+  });
+
   it('links each transaction to its own page, where its dispute is shown', () => {
     const { getAllByRole } = render_();
     const links = getAllByRole('link').filter((link) =>

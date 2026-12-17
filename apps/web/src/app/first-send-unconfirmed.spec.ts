@@ -57,9 +57,10 @@ const SESSION = {
   csrfToken: 'csrf-token-for-this-session',
   issuedAt: 1_900_000_000,
 } satisfies WebSession;
+let session: WebSession = SESSION;
 
 jest.mock('@/server/current-session', () => ({
-  currentSession: async () => SESSION,
+  currentSession: async () => session,
   missingSessionReason: async () => 'NO_SESSION',
 }));
 jest.mock('next/navigation', () => ({
@@ -112,6 +113,7 @@ let sent: { method: string; path: string; correlationId: string | null }[] = [];
 const originalFetch = globalThis.fetch;
 
 beforeEach(() => {
+  session = SESSION;
   reads = {};
   sent = [];
   // A fresh unresolved-request store for every case (PR-921 F2): a case whose send stays
@@ -145,14 +147,15 @@ afterEach(() => {
 function drawnForm(fields: ReadonlyArray<readonly [string, string]>): FormData {
   const form = new FormData();
   for (const [key, value] of fields) form.append(key, value);
-  form.set(CSRF_FIELD, SESSION.csrfToken);
-  form.set(SUBMISSION_FIELD, mintSubmissionId(SESSION));
+  form.set(CSRF_FIELD, session.csrfToken);
+  form.set(SUBMISSION_FIELD, mintSubmissionId(session));
   return form;
 }
 const fieldsOf = (fields: Record<string, string>) => Object.entries(fields);
 
 interface Area {
   readonly name: string;
+  readonly session?: WebSession;
   /** The reads the page drew the form from, answered as they would be. */
   readonly reads?: Record<string, Answer>;
   readonly draw: () => FormData;
@@ -169,6 +172,7 @@ const disclosed = { status: 200, body: { simulated: true } };
 const AREAS: readonly Area[] = [
   {
     name: 'wallet top-up (wallet/actions.ts)',
+    session: { ...SESSION, accessToken: actingAccessToken(ORG, ['ORGANIZATION_ADMIN']) },
     reads: {
       [PROVIDER]: {
         status: 200,
@@ -357,6 +361,7 @@ const AREAS: readonly Area[] = [
 
 /** Submits once, as a first send, and checks the write itself was sent — once. */
 async function firstSend(area: Area, answer: Answer): Promise<unknown> {
+  session = area.session ?? SESSION;
   reads = { ...(area.reads ?? {}) };
   write = answer;
   const state = await area.submit(area.draw());

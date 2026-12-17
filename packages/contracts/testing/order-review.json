@@ -1,0 +1,20 @@
+{
+  "claims": {
+    "org_id": "ORG-BUYER",
+    "org_ids": ["ORG-BUYER"],
+    "org_roles": ["ORG-BUYER:PROCUREMENT_USER"],
+    "sub": "test-buyer"
+  },
+  "order": "ORD_1",
+  "key": "sub_AAAAAAAAAAAAAAAAAAAA",
+  "id": "REV_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  "body": {
+    "rating": 4,
+    "qualityRating": 3,
+    "comment": "تحویل به‌موقع"
+  },
+  "binding": "1225be726cc51fb066986fc71435e91d3b5aee888986b452219db61cf2714194",
+  "legacyBinding": "42a1cce35c84a437c09dcd7270da073161b828395e033136d95ed146d294ff24",
+  "first": "3tPP8WHpRsZ46gkGT4Lp8YcY5cUni7cGUNndjXtZD-k",
+  "refreshed": "fPnb2mbVlDScunODq9IVv815t2kMh_XCOOsNufoGUfM"
+}

@@ -15,17 +15,19 @@
  * by path, so "nothing was sent" is the gateway never being asked for the
  * write — not a stub left uncalled.
  *
- * And the other side, so the gate is not simply shut: a provider that answers
+ * And the other side, so the gate is not simply shut: a permitted provider
  * gets the write sent, and a command that moves no money is sent without the
  * provider being asked at all.
  */
 
+import { signedPlacement } from '@/test/order-placement';
 import { BASELINE_FIELD } from '@/lib/form-fields';
 import { CSRF_FIELD } from '@/server/csrf';
 import { sealRepairOrderBaseline } from '@/server/repair-order-commands';
 import type { WebSession } from '@/server/session';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import { stampOffer } from '@/server/offer-stamp';
+import { restoreTopUp } from '@/server/top-up-request';
 import { actingAccessToken } from '@/test/session-token';
 import { useUnresolvedStore } from '@/server/unresolved-request';
 import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
@@ -38,7 +40,7 @@ Object.assign(process.env, {
   WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
 });
 
-const SESSION = {
+const OPERATOR = {
   subject: 'user-1',
   username: 'u',
   organizationId: 'ORG-DEH-0001',
@@ -48,9 +50,14 @@ const SESSION = {
   csrfToken: 'csrf-token-for-this-session',
   issuedAt: 1_900_000_000,
 } satisfies WebSession;
+const WALLET_ADMIN = {
+  ...OPERATOR,
+  accessToken: actingAccessToken(OPERATOR.organizationId, ['ORGANIZATION_ADMIN']),
+};
+let session: WebSession = OPERATOR;
 
 jest.mock('@/server/current-session', () => ({
-  currentSession: async () => SESSION,
+  currentSession: async () => session,
   missingSessionReason: async () => 'NO_SESSION',
 }));
 jest.mock('next/navigation', () => ({
@@ -90,6 +97,7 @@ let asked: { method: string; path: string }[] = [];
 const originalFetch = globalThis.fetch;
 
 beforeEach(() => {
+  session = OPERATOR;
   useUnresolvedStore(memoryUnresolvedStore());
   answers = {};
   asked = [];
@@ -123,14 +131,23 @@ const failures = (malformed: unknown): [string, Answer][] => [
 const REQUEST_ID = 'MNT_01J00000000000000000000000';
 const REPAIR_ORDER = 'RPO_01J00000000000000000000000';
 const ORDER_ID = 'ORD_1';
+const ORDER_OFFER = {
+  id: 'OFR_SEED_AGGREGATE_D2',
+  version: 1,
+  productId: 'PRD_TEST',
+  supplierOrganizationId: 'ORG-TEST-SUPPLIER',
+  unitPriceMinor: '100',
+  currency: 'IRR',
+};
+const PLACE_ORDER_PATH = '/v1/orders';
 const WALLET_ID = 'WLT_1';
 
 /** A form as the page drew it: this session's CSRF token and a submission id minted for it. */
 function drawnForm(fields: Record<string, string>): FormData {
   const form = new FormData();
   for (const [key, value] of Object.entries(fields)) form.set(key, value);
-  form.set(CSRF_FIELD, SESSION.csrfToken);
-  form.set(SUBMISSION_FIELD, mintSubmissionId(SESSION));
+  form.set(CSRF_FIELD, session.csrfToken);
+  form.set(SUBMISSION_FIELD, mintSubmissionId(session));
   return form;
 }
 
@@ -148,6 +165,19 @@ interface GatedAction {
 }
 
 const disclosed = { status: 200, body: { simulated: true } } as const;
+const simulatedWallet = {
+  status: 200,
+  body: { provider: 'mock', simulated: true, notice: 'Simulated payment provider.' },
+} as const;
+const invalidWalletDisclosures: [string, Answer][] = [
+  ['missing body', { status: 200 }],
+  ['empty disclosure', { status: 200, body: {} }],
+  ['empty provider', { status: 200, body: { provider: '', simulated: true } }],
+  ['foreign provider', { status: 200, body: { provider: 'other', simulated: true } }],
+  ['missing flag', { status: 200, body: { provider: 'mock' } }],
+  ['non-boolean flag', { status: 200, body: { provider: 'mock', simulated: 'true' } }],
+  ['non-simulated mock', { status: 200, body: { ...simulatedWallet.body, simulated: false } }],
+];
 
 const resolveDispute = (outcome: 'SETTLE' | 'REFUND'): GatedAction => ({
   name: `order RESOLVE_DISPUTE (${outcome})`,
@@ -193,7 +223,7 @@ const GATED: readonly GatedAction[] = [
       drawnForm({
         requestId: REQUEST_ID,
         workPerformed: 'شیلنگ تعویض شد',
-        [BASELINE_FIELD]: sealRepairOrderBaseline(SESSION, {
+        [BASELINE_FIELD]: sealRepairOrderBaseline(session, {
           requestId: REQUEST_ID,
           repairOrderId: REPAIR_ORDER,
           command: 'complete',
@@ -230,24 +260,18 @@ const GATED: readonly GatedAction[] = [
     malformed: { provider: 'mock' },
     draw: () =>
       drawnForm({
-        offerId: 'OFR_SEED_AGGREGATE_D2',
+        offerId: ORDER_OFFER.id,
         quantity: '3',
         // The page draws a stamp per offer (D-156); without it nothing would be sent anyway.
-        'offerStamp:OFR_SEED_AGGREGATE_D2': stampOffer(SESSION, {
-          id: 'OFR_SEED_AGGREGATE_D2',
-          version: 1,
-        }),
+        [`offerStamp:${ORDER_OFFER.id}`]: stampOffer(session, ORDER_OFFER),
       }),
     submit: (form) => submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form),
-    write: '/v1/orders',
+    write: PLACE_ORDER_PATH,
   },
   {
     name: 'wallet top-up (deposits), by the wallet’s own provider read',
     read: PROVIDER,
-    known: {
-      status: 200,
-      body: { provider: 'mock', simulated: true, notice: 'Simulated payment provider.' },
-    },
+    known: simulatedWallet,
     // The members' disclosure shape: enough for the label, not for the top-up.
     malformed: { simulated: true },
     draw: () => drawnForm({ amountMinor: '1000000' }),
@@ -270,7 +294,13 @@ async function submitted(submit: () => Promise<unknown>): Promise<unknown> {
 }
 
 describe.each(GATED)('$name', (action) => {
-  it.each(failures(action.malformed))(
+  beforeEach(() => {
+    if (action.read === PROVIDER) session = WALLET_ADMIN;
+  });
+
+  const rejected = failures(action.malformed);
+  if (action.read === PROVIDER) rejected.push(...invalidWalletDisclosures);
+  it.each(rejected)(
     'a form drawn while the provider was known is refused, and nothing is sent, once the read is %s',
     async (_, failure) => {
       answers[action.read] = action.known;
@@ -286,19 +316,36 @@ describe.each(GATED)('$name', (action) => {
       expect(reads(action.read)).toBe(1);
       expect(asked).toEqual([{ method: 'GET', path: action.read }]);
       expect(writes(action.write)).toEqual([]);
+      if (action.read === PROVIDER) {
+        expect((await restoreTopUp(session, WALLET_ID)).kind).toBe('IDLE');
+      }
     },
   );
 
   it.each([
     ['simulated', true],
     ['real', false],
-  ])('the same form is sent while the provider is %s', async (_, simulated) => {
+  ])('checks the retained form against the current %s provider', async (_, simulated) => {
+    answers[action.read] = action.known;
+    const form = action.draw();
     const known = action.known as { status: number; body: Record<string, unknown> };
     answers[action.read] = { status: 200, body: { ...known.body, simulated } };
-    const form = action.draw();
 
-    await submitted(() => action.submit(form));
+    const state = await submitted(() => action.submit(form));
 
+    if (
+      !simulated &&
+      (action.read === PROVIDER || action.write.startsWith(PLACE_ORDER_PATH + '/'))
+    ) {
+      expect(asked).toEqual([{ method: 'GET', path: action.read }]);
+      expect(state).toEqual({ kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' });
+      return;
+    }
+    if (action.write === PLACE_ORDER_PATH && !simulated) {
+      expect(asked).toEqual([{ method: 'GET', path: action.read }]);
+      expect(state).toMatchObject({ kind: 'INVALID' });
+      return;
+    }
     expect(writes(action.write)).toEqual([{ method: 'POST', path: action.write }]);
     // Read before the write, not after.
     expect(asked.findIndex((call) => call.path === action.read)).toBeLessThan(
@@ -307,27 +354,131 @@ describe.each(GATED)('$name', (action) => {
   });
 });
 
+it('refuses an operator before reading the wallet provider or dispatching a top-up', async () => {
+  answers[PROVIDER] = simulatedWallet;
+  const form = drawnForm({ amountMinor: '1000000' });
+  await expect(submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).resolves.toEqual({
+    kind: 'REFUSED',
+    reason: 'PROVIDER_UNKNOWN',
+  });
+  expect(asked).toEqual([]);
+});
+
+it('keeps an unresolved top-up under its original key when the provider changes', async () => {
+  session = WALLET_ADMIN;
+  const write = `/v1/wallets/${WALLET_ID}/top-up`;
+  answers[PROVIDER] = simulatedWallet;
+  answers[write] = 'TIMEOUT';
+  const form = drawnForm({ amountMinor: '1000000' });
+  const original = {
+    submissionId: form.get(SUBMISSION_FIELD),
+    values: { amountMinor: '1000000' },
+  };
+  await expect(submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).resolves.toMatchObject({
+    kind: 'UNCONFIRMED',
+    ...original,
+  });
+
+  answers[PROVIDER] = { status: 200, body: { provider: 'mock', simulated: false } };
+  const fresh = drawnForm({ amountMinor: '2000000' });
+  const held = { kind: 'HELD', ...original, releaseToken: expect.any(String) };
+  await expect(submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, fresh)).resolves.toMatchObject(held);
+  await expect(restoreTopUp(session, WALLET_ID)).resolves.toMatchObject(held);
+  expect(writes(write)).toEqual([{ method: 'POST', path: write }]);
+});
+
+function orderReceipt(offer: typeof ORDER_OFFER, submission: string): Answer {
+  const orderId = 'ORD_00000000000000000000000001';
+  const { id, version, productId, supplierOrganizationId, unitPriceMinor, currency } = offer;
+  const quantity = 3;
+  const totalAmountMinor = String(BigInt(unitPriceMinor) * BigInt(quantity));
+  const request = { lines: [{ offerId: id, offerVersion: version, quantity }] };
+  // Only IRR can be signed. Introduce an unsupported currency after signing.
+  const view = signedPlacement(session, submission, request, {
+    id: orderId,
+    status: 'PENDING',
+    buyerOrganizationId: session.organizationId,
+    supplierOrganizationId,
+    currency: ORDER_OFFER.currency,
+    totalAmountMinor,
+    lines: [
+      {
+        id: 'OLN_TEST',
+        offerId: id,
+        offerVersion: version,
+        productId,
+        productName: 'قطعهٔ آزمایشی',
+        quantity,
+        currency: ORDER_OFFER.currency,
+        unitPriceMinor,
+        lineTotalMinor: totalAmountMinor,
+      },
+    ],
+  });
+  return {
+    status: 201,
+    body: { ...view, currency, lines: view.lines.map((line) => ({ ...line, currency })) },
+  };
+}
+
 describe('a retry of an unconfirmed order is the same hold, and is gated too', () => {
+  it.each([
+    { supplierOrganizationId: 'ORG-OTHER' },
+    { productId: 'PRD_OTHER' },
+    { unitPriceMinor: '900' },
+    { currency: 'USD' },
+  ])('keeps the original key on fresh and replayed receipts substituting %p', async (changes) => {
+    const gateway = jest.fn(globalThis.fetch);
+    globalThis.fetch = gateway;
+    const offerId = ORDER_OFFER.id;
+    const offerStamp = stampOffer(session, ORDER_OFFER);
+    const form = drawnForm({ offerId, quantity: '3', [`offerStamp:${offerId}`]: offerStamp });
+    const submission = String(form.get(SUBMISSION_FIELD));
+    for (const [field, value] of Object.entries(changes)) form.set(field, value);
+    answers[DISCLOSURE] = disclosed;
+    answers[PLACE_ORDER_PATH] = orderReceipt({ ...ORDER_OFFER, ...changes }, submission);
+
+    const first = await submitPlaceOrder(IDLE_PLACE_ORDER_FORM, form);
+    expect(first).toMatchObject({
+      kind: 'UNCONFIRMED',
+      submissionId: form.get(SUBMISSION_FIELD),
+      values: { offerId, quantity: '3', offerStamp },
+    });
+    const retry = await submitPlaceOrder(first, form);
+    expect(retry).toEqual({ ...first, retryUnknown: true });
+
+    answers[PLACE_ORDER_PATH] = orderReceipt(ORDER_OFFER, submission);
+    await expect(submitPlaceOrder(retry, form)).rejects.toThrow(
+      /NEXT_REDIRECT:\/orders\/ORD_00000000000000000000000001/,
+    );
+    const posts = gateway.mock.calls.filter(([, init]) => init?.method === 'POST');
+    expect(posts).toHaveLength(3);
+    for (const [, init] of posts) {
+      expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get(SUBMISSION_FIELD));
+      expect(JSON.parse(String(init?.body))).toEqual({
+        lines: [{ offerId, offerVersion: ORDER_OFFER.version, quantity: 3 }],
+      });
+    }
+  });
+
   it('is not sent while the provider is unknown, and the original stays unknown', async () => {
     answers[DISCLOSURE] = disclosed;
-    const form = drawnForm({ offerId: 'OFR_SEED_AGGREGATE_D2', quantity: '3' });
+    const offerId = ORDER_OFFER.id;
+    const offerStamp = stampOffer(session, ORDER_OFFER);
+    const form = drawnForm({ offerId, quantity: '3', [`offerStamp:${offerId}`]: offerStamp });
     const submissionId = String(form.get(SUBMISSION_FIELD));
     const previous = {
       kind: 'UNCONFIRMED',
       correlationId: 'COR_1',
       submissionId,
-      values: {
-        offerId: 'OFR_SEED_AGGREGATE_D2',
-        quantity: '3',
-        offerStamp: 'stamp-OFR_SEED_AGGREGATE_D2',
-      },
+      values: { offerId, quantity: '3', offerStamp },
     } as const;
 
     answers[DISCLOSURE] = { status: 503 };
     const state = await submitPlaceOrder(previous, form);
 
     expect(state).toEqual({ ...previous, retryRefused: true });
-    expect(writes('/v1/orders')).toEqual([]);
+    expect(asked).toEqual([{ method: 'GET', path: DISCLOSURE }]);
   });
 });
 
@@ -363,7 +514,7 @@ describe('what moves no money is not held up by a provider outage', () => {
     const form = drawnForm({
       requestId: REQUEST_ID,
       workSummary: 'تعویض شیلنگ',
-      [BASELINE_FIELD]: sealRepairOrderBaseline(SESSION, {
+      [BASELINE_FIELD]: sealRepairOrderBaseline(session, {
         requestId: REQUEST_ID,
         repairOrderId: REPAIR_ORDER,
         command: 'start',

@@ -1,16 +1,20 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import { REPLAY_FIELD } from '@/lib/form-fields';
 import { feedbackFor } from '@/test/release-query';
 import { RELEASE_FIELD } from '@/lib/release-messages';
 import { CSRF_FIELD } from '@/server/csrf';
+import type * as DemandCommands from '@/server/demand-commands';
+import type * as DemandActions from './demand-actions';
 import {
   DEMAND_SUBMIT_UNRESOLVED,
   demandReplayWindowSeconds,
   mintDemandStamp,
 } from '@/server/demand-replay';
 import { readFlash } from '@/server/flash';
+import { provinceProfile } from '@/server/province';
 
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import type { WebSession } from '@/server/session';
@@ -25,6 +29,7 @@ import {
   UnresolvedStoreUnavailable,
   type UnresolvedStore,
 } from '@/server/unresolved-request-store';
+import { procurementProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 
 import {
@@ -35,7 +40,7 @@ import {
 
 /**
  * The demand form's write path: the order is the assertion (session, CSRF,
- * submission id, signed deadline, form, reservation, gateway), each refusal
+ * pinned demand grant, submission id, signed deadline, form, reservation, gateway), each refusal
  * proves nothing was sent, the submission id travels as the Idempotency-Key, and
  * an unconfirmed submission holds the slot on the server until it is resolved or
  * knowingly released (checklist A, B 3).
@@ -44,9 +49,9 @@ import {
 const currentSession = jest.fn();
 const submitDemand = jest.fn();
 // The real sender, for the cases that must go through the shared writer's classification.
-const { submitDemand: realSubmitDemand } = jest.requireActual(
+const { submitDemand: realSubmitDemand } = jest.requireActual<typeof DemandCommands>(
   '@/server/demand-commands',
-) as typeof import('@/server/demand-commands');
+);
 /** The real writer answering `status` with `body` (none: an empty response). */
 const answeredWith =
   (status: number, body?: unknown) =>
@@ -66,13 +71,20 @@ jest.mock('@/server/current-session', () => ({
   currentSession: () => currentSession(),
   missingSessionReason: async () => 'NO_SESSION',
 }));
-jest.mock('next/navigation', () => ({ redirect: (url: string) => redirect(url) }));
+jest.mock('next/navigation', () => ({
+  redirect: (url: string) => redirect(url),
+  notFound: () => {
+    throw new Error('NEXT_NOT_FOUND');
+  },
+}));
 jest.mock('@/server/demand-commands', () => {
   const actual = jest.requireActual('@/server/demand-commands');
   return { ...actual, submitDemand: (...args: unknown[]) => submitDemand(...args) };
 });
 
 Object.assign(process.env, {
+  RASTA_PROVINCE_PROFILE: procurementProfile,
+  WEB_PROCUREMENT_DEMAND_ROLES: 'PROCUREMENT_USER',
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -82,22 +94,33 @@ Object.assign(process.env, {
 
 const { releaseUnresolvedDemand, submitDemandRequest } =
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  require('./demand-actions') as typeof import('./demand-actions');
+  require('./demand-actions') as typeof DemandActions;
 
 const SESSION = {
   subject: 'user-1',
   username: 'buyer',
   organizationId: 'ORG-BUYER',
-  accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER']),
+  accessToken: actingAccessToken('ORG-BUYER', ['PROCUREMENT_USER'], {
+    sub: 'user-1',
+    rasta_uid: 'USR_1',
+  }),
   accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf-token-for-this-session',
   issuedAt: 1_900_000_000,
 } satisfies WebSession;
 
+const SECOND_SESSION = {
+  ...SESSION,
+  organizationId: 'ORG-SECOND',
+  accessToken: actingAccessToken('ORG-SECOND', ['PROCUREMENT_USER']),
+} satisfies WebSession;
+
 const PRODUCT = 'PRD_01J00000000000000000000000';
 const VALID = { productId: PRODUCT, quantity: '۱۲', note: '' };
-const CREATED = { kind: 'CREATED', data: { id: 'DMR_1' }, correlationId: 'c' };
+const DEMAND_ID = 'DMD_01J00000000000000000000001';
+const partsOnlyProfile = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
+const CREATED = { kind: 'CREATED', data: { id: DEMAND_ID }, correlationId: 'c' };
 const LOST = { kind: 'UNKNOWN_OUTCOME', correlationId: 'lost' };
 
 function formData(
@@ -125,8 +148,8 @@ function formData(
 
 const submit = (form: FormData) => submitDemandRequest(IDLE_DEMAND_FORM, form);
 const held = (): Promise<UnresolvedRead> => readUnresolved(SESSION, DEMAND_SUBMIT_UNRESOLVED);
-async function heldRequest() {
-  const read = await held();
+async function heldRequest(session: WebSession = SESSION) {
+  const read = await readUnresolved(session, DEMAND_SUBMIT_UNRESOLVED);
   if (read.kind !== 'PENDING') throw new Error(`expected a held request, got ${read.kind}`);
   return read.request;
 }
@@ -137,7 +160,22 @@ async function sendAndLose(fields = VALID) {
   return form;
 }
 
+function releaseForm(token: string | null, confirm = true): FormData {
+  const form = new FormData();
+  form.set(CSRF_FIELD, SESSION.csrfToken);
+  if (confirm) form.set(CONFIRM_DUPLICATE_FIELD, CONFIRM_DUPLICATE_VALUE);
+  if (token) form.set(RELEASE_FIELD, token);
+  return form;
+}
+
+// Mirror instrumentation.register before a signed form loses its live discovery grant.
+// The deployment profile used by the unresolved store is fixed at startup.
+beforeAll(() => {
+  expect(provinceProfile().modules).toContain('procurement');
+});
+
 beforeEach(() => {
+  process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
   currentSession.mockResolvedValue(SESSION);
   submitDemand.mockReset();
   submitDemand.mockResolvedValue(CREATED);
@@ -145,6 +183,127 @@ beforeEach(() => {
   useUnresolvedStore(memoryUnresolvedStore());
 });
 afterEach(() => jest.restoreAllMocks());
+
+it('cannot enable a disabled deployment by changing the live discovery profile', async () => {
+  const form = formData();
+  await jest.isolateModulesAsync(async () => {
+    process.env.RASTA_PROVINCE_PROFILE = partsOnlyProfile;
+    const deployment = await import('@/server/province');
+    expect(deployment.provinceProfile().modules).not.toContain('procurement');
+    const pending = await import('@/server/unresolved-request');
+    const store = memoryUnresolvedStore();
+    const reserve = jest.spyOn(store, 'reserve');
+    pending.useUnresolvedStore(store);
+    const actions = await import('./demand-actions');
+
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    expect(await actions.submitDemandRequest(IDLE_DEMAND_FORM, form)).toMatchObject({
+      kind: 'NOT_CHECKED',
+    });
+    expect(await pending.readUnresolved(SESSION, DEMAND_SUBMIT_UNRESOLVED)).toEqual({
+      kind: 'UNAVAILABLE',
+    });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(submitDemand).not.toHaveBeenCalled();
+  });
+});
+
+describe.each([
+  {
+    change: 'procurement is disabled',
+    revoke: () => {
+      process.env.RASTA_PROVINCE_PROFILE = partsOnlyProfile;
+    },
+  },
+  {
+    change: 'the province profile becomes malformed',
+    revoke: () => {
+      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+        provinceId: 'test',
+        modules: ['procurement', true],
+      });
+    },
+  },
+  {
+    change: 'the pinned organization loses the demand role',
+    revoke: () => {
+      currentSession.mockResolvedValue({
+        ...SESSION,
+        accessToken: actingAccessToken(SESSION.organizationId, ['DRIVER']),
+      });
+    },
+  },
+  {
+    change: 'only another organization retains the demand role',
+    revoke: () => {
+      currentSession.mockResolvedValue({
+        ...SESSION,
+        accessToken: actingAccessToken('ORG-SECOND', ['PROCUREMENT_USER'], {
+          org_ids: [SESSION.organizationId, 'ORG-SECOND'],
+          org_roles: [`${SESSION.organizationId}:DRIVER`, 'ORG-SECOND:PROCUREMENT_USER'],
+        }),
+      });
+    },
+  },
+])('signed submissions after $change', ({ revoke }) => {
+  it('keeps the hold despite valid release consent and token until access returns', async () => {
+    const store = memoryUnresolvedStore();
+    useUnresolvedStore(store);
+    await sendAndLose();
+    const pending = await heldRequest();
+    const form = releaseForm(releaseToken(SESSION, DEMAND_SUBMIT_UNRESOLVED, pending));
+    const release = jest.spyOn(store, 'release');
+    revoke();
+
+    await expect(releaseUnresolvedDemand(form)).rejects.toThrow('NEXT_NOT_FOUND');
+    expect(release).not.toHaveBeenCalled();
+    expect(await heldRequest()).toEqual(pending);
+
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    currentSession.mockResolvedValue(SESSION);
+    await expect(releaseUnresolvedDemand(form)).rejects.toThrow('NEXT_REDIRECT:');
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(await held()).toEqual({ kind: 'NONE' });
+    expect(submitDemand).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a fresh form before reservation or dispatch', async () => {
+    const store = memoryUnresolvedStore();
+    useUnresolvedStore(store);
+    const reserve = jest.spyOn(store, 'reserve');
+    const form = formData();
+    revoke();
+
+    expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'SUBMISSION' });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(submitDemand).not.toHaveBeenCalled();
+    expect(await held()).toEqual({ kind: 'NONE' });
+  });
+
+  it('leaves the hold untouched until the same retry is authorized again', async () => {
+    const store = memoryUnresolvedStore();
+    useUnresolvedStore(store);
+    const form = await sendAndLose();
+    const pending = await heldRequest();
+    const reserve = jest.spyOn(store, 'reserve');
+    const settle = jest.spyOn(store, 'settle');
+    revoke();
+
+    expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'SUBMISSION' });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+    expect(submitDemand).toHaveBeenCalledTimes(1);
+    expect(await heldRequest()).toEqual(pending);
+
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    currentSession.mockResolvedValue(SESSION);
+    submitDemand.mockResolvedValue(CREATED);
+    await expect(submit(form)).rejects.toThrow('NEXT_REDIRECT:');
+    expect(submitDemand).toHaveBeenCalledTimes(2);
+    expect(submitDemand.mock.calls[1]).toEqual(submitDemand.mock.calls[0]);
+    expect(await held()).toEqual({ kind: 'NONE' });
+  });
+});
 
 describe('what is refused before anything is sent', () => {
   it.each([
@@ -208,9 +367,78 @@ describe('what is sent', () => {
       expect.any(Number),
     );
     const url = new URL(redirect.mock.calls[0]![0], 'http://portal.test');
-    expect(url.pathname).toBe('/procurement/demands/DMR_1');
-    expect(readFlash(SESSION, url.searchParams.get('flash'), 'DMR_1', ['submitted'])).toBe(
+    expect(url.pathname).toBe(`/procurement/demands/${DEMAND_ID}`);
+    expect(readFlash(SESSION, url.searchParams.get('flash'), DEMAND_ID, ['submitted'])).toBe(
       'submitted',
+    );
+    expect(await held()).toEqual({ kind: 'NONE' });
+  });
+
+  it('holds the same key through mismatched fresh and replay answers until the creation matches', async () => {
+    const created = {
+      id: DEMAND_ID,
+      organizationId: SESSION.organizationId,
+      productId: PRODUCT,
+      quantity: 12,
+      note: 'نیاز فوری',
+      aggregationId: 'AGG_01J00000000000000000000002',
+      status: 'SUBMITTED',
+      submittedAt: '2026-11-01T08:00:00.000Z',
+      withdrawnAt: null,
+      withdrawReason: null,
+      version: 1,
+    };
+    const form = formData({ ...VALID, note: created.note });
+    const key = String(form.get(SUBMISSION_FIELD));
+    const signingKey = createHmac('sha256', SESSION.accessToken)
+      .update('demand-submission-receipt:v1')
+      .digest();
+    const receipt = (buyer: string, submissionId: string) => ({
+      ...created,
+      receiptTag: createHmac('sha256', signingKey)
+        .update(
+          JSON.stringify([
+            buyer,
+            SESSION.subject,
+            created.organizationId,
+            submissionId,
+            created.id,
+            created.productId,
+            created.quantity,
+            created.note,
+            created.aggregationId,
+            created.status,
+            created.submittedAt,
+            created.withdrawnAt,
+            created.withdrawReason,
+            created.version,
+          ]),
+        )
+        .digest('hex'),
+    });
+    const correct = receipt('USR_1', key);
+    const wrong = [
+      receipt('USR_1', mintSubmissionId(SESSION)),
+      receipt('USR_2', key),
+      created,
+      { ...correct, organizationId: 'ORG-OTHER' },
+      { ...correct, note: null },
+    ];
+    for (const response of wrong) submitDemand.mockImplementationOnce(answeredWith(201, response));
+    submitDemand.mockImplementationOnce(answeredWith(201, correct));
+
+    for (let attempt = 0; attempt < wrong.length; attempt++) {
+      expect(await submit(form)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: expect.any(String),
+      });
+      expect((await heldRequest()).key).toBe(key);
+      expect(redirect).not.toHaveBeenCalled();
+    }
+    await expect(submit(form)).rejects.toThrow(`NEXT_REDIRECT:/procurement/demands/${created.id}`);
+    const deadline = submitDemand.mock.calls[0]![3];
+    expect(submitDemand.mock.calls.map((call) => call.slice(2))).toEqual(
+      Array.from({ length: wrong.length + 1 }, () => [key, deadline]),
     );
     expect(await held()).toEqual({ kind: 'NONE' });
   });
@@ -446,12 +674,9 @@ describe('an unresolved submission outlives the form that sent it (checklist A 2
 
   it('is held per organization: another organization of the same login is not blocked by it, nor sees it', async () => {
     await sendAndLose();
-    const other = {
-      ...SESSION,
-      organizationId: 'ORG-SECOND',
-      accessToken: actingAccessToken('ORG-SECOND', ['PROCUREMENT_USER']),
-    };
-    expect(await readUnresolved(other, DEMAND_SUBMIT_UNRESOLVED)).toEqual({ kind: 'NONE' });
+    expect(await readUnresolved(SECOND_SESSION, DEMAND_SUBMIT_UNRESOLVED)).toEqual({
+      kind: 'NONE',
+    });
   });
 });
 
@@ -469,18 +694,42 @@ function outcomeOf(landing: string): string | undefined {
 
 describe('send as new', () => {
   async function release(fields: { confirm?: boolean; token?: string | null }) {
-    const form = new FormData();
-    form.set(CSRF_FIELD, SESSION.csrfToken);
-    if (fields.confirm !== false) form.set(CONFIRM_DUPLICATE_FIELD, CONFIRM_DUPLICATE_VALUE);
-    const request = (await held()).kind === 'PENDING' ? await heldRequest() : null;
     const token =
-      fields.token === undefined && request
-        ? releaseToken(SESSION, DEMAND_SUBMIT_UNRESOLVED, request)
+      fields.token === undefined
+        ? releaseToken(SESSION, DEMAND_SUBMIT_UNRESOLVED, await heldRequest())
         : fields.token;
-    if (token) form.set(RELEASE_FIELD, token);
+    const form = releaseForm(token, fields.confirm);
     await expect(releaseUnresolvedDemand(form)).rejects.toThrow('NEXT_REDIRECT:');
     return String(redirect.mock.calls.at(-1)![0]);
   }
+
+  it('clears only the matching organization’s hold for the same login', async () => {
+    await sendAndLose();
+    currentSession.mockResolvedValue(SECOND_SESSION);
+    const submission = mintSubmissionId(SECOND_SESSION);
+    const form = formData(VALID, {
+      submission,
+      replay: mintDemandStamp(SECOND_SESSION, submission),
+    });
+    expect(await submit(form)).toMatchObject({ kind: 'UNCONFIRMED' });
+    const second = await heldRequest(SECOND_SESSION);
+
+    currentSession.mockResolvedValue(SESSION);
+    await release({});
+    expect(await held()).toEqual({ kind: 'NONE' });
+    expect(await heldRequest(SECOND_SESSION)).toEqual(second);
+    expect(submitDemand).toHaveBeenCalledTimes(2);
+  });
+
+  it('still requires CSRF with the grant, consent and matching release token', async () => {
+    await sendAndLose();
+    const pending = await heldRequest();
+    const form = releaseForm(releaseToken(SESSION, DEMAND_SUBMIT_UNRESOLVED, pending));
+    form.set(CSRF_FIELD, 'forged');
+    await expect(releaseUnresolvedDemand(form)).rejects.toThrow('NEXT_REDIRECT:');
+    expect(outcomeOf(redirect.mock.calls.at(-1)![0])).toBe('CSRF_REFUSED');
+    expect(await heldRequest()).toEqual(pending);
+  });
 
   it('lets go of the held request only with the confirmation and the token drawn for it', async () => {
     await sendAndLose();

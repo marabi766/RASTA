@@ -32,6 +32,16 @@ const load = (overrides: NodeJS.ProcessEnv = {}) => loadProcurementEnv({ ...base
 describe('the provisional defaults (Q-10, Q-119, ADR-070 § 2)', () => {
   const env = load();
 
+  it('limits qualification to buyer admins by default and allows the issuer conflict rule', () => {
+    expect(env.PROCUREMENT_RFQ_EVALUATOR_ROLES).toEqual(['ORGANIZATION_ADMIN']);
+    expect(env.PROCUREMENT_COI_RULES).toEqual(['SELECTOR_NOT_EVALUATOR']);
+    expect(
+      load({
+        PROCUREMENT_COI_RULES: 'SELECTOR_NOT_EVALUATOR, EVALUATOR_NOT_RFQ_ISSUER',
+      }).PROCUREMENT_COI_RULES,
+    ).toEqual(['SELECTOR_NOT_EVALUATOR', 'EVALUATOR_NOT_RFQ_ISSUER']);
+  });
+
   it('lets the buyer’s PROCUREMENT_USER and ORGANIZATION_ADMIN register and read demands', () => {
     expect(env.PROCUREMENT_DEMAND_ROLES).toEqual(['PROCUREMENT_USER', 'ORGANIZATION_ADMIN']);
   });
@@ -81,6 +91,8 @@ describe('the provisional defaults (Q-10, Q-119, ADR-070 § 2)', () => {
     expect(named.sort()).toEqual([
       'PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS',
       'PROCUREMENT_SUPPLIER_ROLES',
+      'PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS',
+      'PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS',
       'SUPPLIER_SERVICE_URL',
     ]);
   });
@@ -174,6 +186,10 @@ describe('overrides', () => {
       { PROCUREMENT_RFQ_ISSUER_ROLES: 'ORGANIZATION_ADMIN,SYSTEM_ADMIN' },
     ],
     ['an empty RFQ issuer role list', { PROCUREMENT_RFQ_ISSUER_ROLES: '' }],
+    ['a supplier evaluator', { PROCUREMENT_RFQ_EVALUATOR_ROLES: 'SUPPLIER' }],
+    ['a union evaluator', { PROCUREMENT_RFQ_EVALUATOR_ROLES: 'UNION_ADMIN' }],
+    ['an empty evaluator list', { PROCUREMENT_RFQ_EVALUATOR_ROLES: '' }],
+    ['an unknown conflict rule', { PROCUREMENT_COI_RULES: 'UNKNOWN' }],
     ['AUDITOR among the setting roles', { PROCUREMENT_AGGREGATION_SETTING_ROLES: 'AUDITOR' }],
     [
       'SYSTEM_ADMIN among the setting roles: the operator does not write a tenant’s configuration',
@@ -254,6 +270,20 @@ describe('DATABASE_STATEMENT_TIMEOUT_MS against the operation budgets (#268 r4)'
     const env = load();
     expect(env.DATABASE_STATEMENT_TIMEOUT_MS).toBeUndefined();
     expect(env.DATABASE_URL).not.toContain('statement_timeout');
+  });
+
+  it('budgets for opening when RFQs are enabled', () => {
+    const env = load();
+    expect(
+      procurementOperationBudgets({
+        ...env,
+        RASTA_PROVINCE_PROFILE: {
+          modules: ['procurement', 'rfq'],
+        } as unknown as typeof env.RASTA_PROVINCE_PROFILE,
+      }),
+    ).toContainEqual(
+      expect.objectContaining({ name: 'PROCUREMENT_RFQ_OPEN_TIMEOUT_MS', budgetMs: 30000 }),
+    );
   });
 
   it('declares every budget, at the defaults', () => {
@@ -410,6 +440,10 @@ describe('enum settings are refused without the value written (#385 r2 F2)', () 
 describe('strict whole-number timing budgets', () => {
   it.each([
     ['PROCUREMENT_AGGREGATION_WINDOW_HOURS', 1, 8760, 168],
+    ['PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS', 1, 60_000, 30_000],
+    ['PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS', 0, 5000, 5000],
+    ['PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS', 1, 60_000, 30_000],
+    ['PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS', 0, 5000, 5000],
     ['PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS', 100, 60_000, 5000],
     ['PROCUREMENT_RFQ_CLOSE_SWEEP_INTERVAL_MS', 500, 300_000, 5000],
     ['PROCUREMENT_RFQ_CLOSE_SWEEP_BATCH_SIZE', 1, 500, 20],
@@ -469,4 +503,17 @@ describe('FU-320 complete claimed-item lease budget', () => {
       expect(() => load({ [field]: String(bound / 1000 + 1) })).not.toThrow();
     },
   );
+});
+
+describe('policy reconciliation configuration', () => {
+  it('requires explicit buyer enrollment and bounds the recurring work', () => {
+    expect(load().PROCUREMENT_POLICY_RECONCILE_BUYERS).toEqual([]);
+    expect(
+      load({ PROCUREMENT_POLICY_RECONCILE_BUYERS: 'ORG-A, ORG-B, ORG-A' })
+        .PROCUREMENT_POLICY_RECONCILE_BUYERS,
+    ).toEqual(['ORG-A', 'ORG-B']);
+    expect(() => load({ PROCUREMENT_POLICY_RECONCILE_BUYERS: '*' })).toThrow();
+    expect(() => load({ PROCUREMENT_POLICY_RECONCILE_INTERVAL_MS: '0' })).toThrow();
+    expect(() => load({ PROCUREMENT_POLICY_RECONCILE_BATCH_SIZE: '101' })).toThrow();
+  });
 });

@@ -1,0 +1,451 @@
+import { runWithContext, type RequestContext } from '@rasta/nest-common';
+import type { AssetRepository } from '../asset/asset.repository';
+import type { AssetService } from '../asset/asset.service';
+import { assetEnvSchema } from '../config/env';
+import { attemptStore } from '../../test/insurance-attempt-store';
+import { FixtureInsuranceComparison } from './insurance-quotes';
+import { createInsuranceService } from './insurance.service';
+import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from './new-sale-issuance';
+
+const actor: RequestContext = {
+  requestId: 'req-test',
+  correlationId: 'corr-test',
+  startedAt: 0,
+  authType: 'USER',
+  roles: ['FLEET_MANAGER'],
+  userId: 'USR-TEST',
+  organizationId: 'ORG-A',
+  organizationIds: ['ORG-A', 'ORG-B'],
+};
+const now = new Date('2028-02-28T23:59:59.999Z');
+const quotes = new FixtureInsuranceComparison();
+const { window, offers } = quotes.compare(now);
+const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
+const command = { assetId: 'AST-A', idempotencyKey: 'sample-key', selection };
+const timeoutMs = 100;
+
+function gate(): { wait: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { wait, release };
+}
+
+function delayRead(store: ReturnType<typeof attemptStore>, wait: Promise<void>): void {
+  const read = store.read.bind(store);
+  jest.spyOn(store, 'read').mockImplementationOnce(async (request) => {
+    const row = await read(request);
+    await wait;
+    return row;
+  });
+}
+
+function setup() {
+  const findFirst = jest.fn().mockResolvedValue({ organizationId: 'ORG-A', status: 'ACTIVE' });
+  const insurance = createInsuranceService(
+    { client: { asset: { findFirst } } } as unknown as AssetRepository,
+    {} as AssetService,
+    {
+      EXPIRY_WARNING_DAYS: 30,
+      RASTA_PROVINCE_PROFILE: assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(
+        '{"provinceId":"sample","modules":["insurance"]}',
+      ),
+    },
+  );
+  const provider = new FixtureNewSaleProvider();
+  const acknowledge = provider.simulate.bind(provider);
+  const simulate = jest.spyOn(provider, 'simulate');
+  const lookup = jest.spyOn(provider, 'lookup');
+  const store = attemptStore();
+  const adapter = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
+  const issue = (input: unknown = command, context: Partial<RequestContext> = {}) =>
+    runWithContext({ ...actor, ...context }, () => adapter.issue(input));
+  const status = (input: unknown = command, context: Partial<RequestContext> = {}) =>
+    runWithContext({ ...actor, ...context }, () => adapter.status(input));
+  return { issue, status, simulate, lookup, acknowledge, findFirst, insurance, store, provider };
+}
+
+async function timedOutSale() {
+  const fixture = setup();
+  const record = jest.spyOn(fixture.insurance, 'recordPolicy');
+  let finish!: () => ReturnType<typeof fixture.acknowledge>;
+  fixture.simulate.mockImplementationOnce(
+    (binding) =>
+      new Promise((resolve) => {
+        finish = () => {
+          const reply = fixture.acknowledge(binding);
+          resolve(reply);
+          return reply;
+        };
+      }),
+  );
+  const attempt = fixture.issue();
+  await jest.advanceTimersByTimeAsync(timeoutMs);
+  await expect(attempt).resolves.toEqual({ status: 'UNVERIFIED' });
+  return { ...fixture, finish, record };
+}
+
+describe('isolated new-sale simulation', () => {
+  beforeEach(() => {
+    jest.useFakeTimers({ now });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('coalesces concurrent and subsequent retries without disclosing the request', async () => {
+    const { issue, simulate, findFirst } = setup();
+    const [first, retry] = await Promise.all([issue(), issue()]);
+    expect(first).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
+    expect(retry).toEqual(first);
+    expect(await issue({ ...command, idempotencyKey: ' sample-key ' })).toEqual(first);
+    expect(simulate.mock.calls).toEqual([[expect.stringMatching(/^[a-f0-9]{64}$/)]]);
+    // Three callers check access on entry and disclosure, one also checks dispatch.
+    expect(findFirst).toHaveBeenCalledTimes(7);
+    expect(await issue({ ...command, idempotencyKey: 'sample-other' })).not.toEqual(first);
+  });
+
+  it.each([
+    ['transfer', 404],
+    ['midnight', 422],
+    ['repricing', 422],
+  ] as const)('blocks dispatch after %s during a delayed claim', async (change, statusCode) => {
+    const { issue, status, store, simulate, lookup, findFirst, insurance } = setup();
+    const claim = store.claim.bind(store);
+    const delay = gate();
+    const claimed = gate();
+    jest.spyOn(store, 'claim').mockImplementationOnce(async (request) => {
+      const token = await claim(request);
+      claimed.release();
+      await delay.wait;
+      return token;
+    });
+    const attempt = issue();
+    await claimed.wait;
+    if (change === 'transfer') findFirst.mockResolvedValueOnce(null);
+    if (change === 'midnight') jest.setSystemTime(new Date(window.validFrom));
+    if (change === 'repricing') {
+      const current = offers.sampleA;
+      if (current.status !== 'AVAILABLE') throw new Error('Expected available fixture');
+      jest.spyOn(insurance, 'compareQuotes').mockResolvedValueOnce({
+        source: 'FIXTURE',
+        window,
+        offers: { ...offers, sampleA: { ...current, premiumMinor: '1' } },
+      });
+    }
+    delay.release();
+    await expect(attempt).rejects.toMatchObject({ status: statusCode });
+    jest.setSystemTime(now);
+    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(simulate).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('withholds a delayed provider result from both callers after transfer', async () => {
+    const { issue, simulate, acknowledge, findFirst } = setup();
+    const delay = gate();
+    let reference: string | undefined;
+    simulate.mockImplementationOnce(async (binding) => {
+      const reply = await acknowledge(binding);
+      reference = reply.reference;
+      await delay.wait;
+      return reply;
+    });
+    const calls = [issue(), issue()];
+    await jest.advanceTimersByTimeAsync(0);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    findFirst.mockResolvedValue(null);
+    delay.release();
+    await Promise.all(calls.map((call) => expect(call).rejects.toMatchObject({ status: 404 })));
+    findFirst.mockResolvedValue({ organizationId: 'ORG-A', status: 'ACTIVE' });
+    await expect(issue()).resolves.toEqual({ status: 'SIMULATED', reference: `SIM-${reference}` });
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['read', 'lookup'] as const)(
+    'blocks late evidence after transfer during %s',
+    async (step) => {
+      const { issue, status, store, lookup, finish, findFirst, simulate } = await timedOutSale();
+      const receipt = await finish();
+      const delay = gate();
+      if (step === 'read') {
+        delayRead(store, delay.wait);
+      } else {
+        lookup.mockImplementationOnce(async () => {
+          await delay.wait;
+          return receipt;
+        });
+      }
+      const pending = status();
+      await jest.advanceTimersByTimeAsync(0);
+      findFirst.mockResolvedValueOnce(null);
+      delay.release();
+      await expect(pending).rejects.toMatchObject({ status: 404 });
+      expect(lookup).toHaveBeenCalledTimes(step === 'read' ? 0 : 1);
+      const original = { status: 'SIMULATED', reference: `SIM-${receipt.reference}` };
+      await expect(status()).resolves.toEqual(original);
+      await expect(issue()).resolves.toEqual(original);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('checks access after a delayed replay read', async () => {
+    const { issue, status, simulate, store, findFirst } = setup();
+    const original = await issue();
+    const delay = gate();
+    delayRead(store, delay.wait);
+    const replay = status();
+    await jest.advanceTimersByTimeAsync(0);
+    findFirst.mockResolvedValueOnce(null);
+    delay.release();
+    await expect(replay).rejects.toMatchObject({ status: 404 });
+    await expect(issue()).resolves.toEqual(original);
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks authorization before replay and separates the same key across tenants', async () => {
+    const { issue, simulate, findFirst } = setup();
+    const first = await issue();
+    await expect(issue(command, { roles: ['DRIVER'] })).rejects.toMatchObject({ status: 403 });
+    await expect(issue(command, { authType: 'SERVICE' })).rejects.toMatchObject({ status: 403 });
+    const tenantB = { organizationId: 'ORG-B' };
+    await expect(issue(command, tenantB)).rejects.toMatchObject({ status: 404 });
+    expect(findFirst).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { id: command.assetId, organizationId: 'ORG-B', deletedAt: null },
+      }),
+    );
+    findFirst.mockResolvedValue({ organizationId: 'ORG-B', status: 'ACTIVE' });
+    await expect(issue()).rejects.toMatchObject({ status: 404 });
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(await issue(command, tenantB)).not.toEqual(first);
+    expect(simulate.mock.calls[0]).not.toEqual(simulate.mock.calls[1]);
+  });
+
+  it('only replays the original reference after the quote expires', async () => {
+    const { issue, simulate } = setup();
+    const first = await issue();
+    jest.setSystemTime(new Date(window.validFrom));
+    await expect(issue()).resolves.toEqual(first);
+    await expect(issue({ ...command, idempotencyKey: 'sample-other' })).rejects.toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects key reuse across actors, assets, offers, prices and coverage windows', async () => {
+    const { issue, simulate } = setup();
+    const first = issue();
+    const conflict = { code: 'IDEMPOTENCY_KEY_REUSED' };
+    await expect(issue({ ...command, assetId: 'AST-B' })).rejects.toMatchObject(conflict);
+    await first;
+    await expect(issue(command, { userId: 'USR-OTHER' })).rejects.toMatchObject(conflict);
+    for (const change of [
+      { sample: 'sampleB', offer: offers.sampleB },
+      { offer: { ...selection.offer, premiumMinor: '1' } },
+      { window: quotes.compare(new Date(window.validFrom)).window },
+    ]) {
+      await expect(
+        issue({ ...command, selection: { ...selection, ...change } }),
+      ).rejects.toMatchObject(conflict);
+    }
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { sample: 'sampleB' },
+    { offer: { ...selection.offer, premiumMinor: '12000001' } },
+    { offer: { ...selection.offer, deductibleMinor: '2000001' } },
+    { window: quotes.compare(new Date(window.validFrom)).window },
+  ])('refuses changed terms before reserving a request %#', async (change) => {
+    const { issue, simulate } = setup();
+    await expect(
+      issue({ ...command, selection: { ...selection, ...change } }),
+    ).rejects.toMatchObject({
+      code: 'BUSINESS_RULE_VIOLATION',
+    });
+    expect(simulate).not.toHaveBeenCalled();
+    await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+  });
+
+  it('refuses a stale selection across UTC midnight and an unavailable selected offer', async () => {
+    const { issue, simulate, insurance } = setup();
+    jest.setSystemTime(new Date(window.validFrom));
+    await expect(issue()).rejects.toMatchObject({ status: 422 });
+    jest.setSystemTime(now);
+    const compare = jest.spyOn(insurance, 'compareQuotes').mockResolvedValue({
+      source: 'FIXTURE',
+      window,
+      offers: { ...offers, sampleA: { status: 'UNAVAILABLE' } },
+    });
+    await expect(issue()).rejects.toMatchObject({ status: 422 });
+    expect(simulate).not.toHaveBeenCalled();
+    await expect(
+      issue({ ...command, selection: { ...selection, sample: 'sampleB', offer: offers.sampleB } }),
+    ).resolves.toMatchObject({ status: 'SIMULATED' });
+    expect(compare).toHaveBeenCalledWith(command.assetId);
+  });
+
+  it.each([
+    { renewalPolicyId: 'INS-TEST' },
+    { organizationId: 'ORG-B' },
+    { idempotencyKey: ' ' },
+    { selection: { ...selection, offer: { ...selection.offer, premiumMinor: 12000000 } } },
+    { selection: { ...selection, offer: { ...selection.offer, currency: 'USD' } } },
+  ])('rejects malformed or out-of-scope requests %#', async (change) => {
+    const { issue, simulate, findFirst } = setup();
+    await expect(issue({ ...command, ...change })).rejects.toMatchObject({ status: 400 });
+    expect(findFirst).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it('does not reserve a key or contact the fixture for an unknown status', async () => {
+    const { issue, status, simulate, lookup } = setup();
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+    await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+  });
+
+  it('reconciles once across UTC midnight only after an explicit lookup finds late evidence', async () => {
+    const { issue, status, simulate, lookup, finish, record } = await timedOutSale();
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    const late = await finish();
+    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(issue({ ...command, assetId: 'AST-B' })).rejects.toMatchObject({ status: 409 });
+    const [first, concurrent] = await Promise.all([status(), status()]);
+    expect(first).toEqual({ status: 'SIMULATED', reference: `SIM-${late.reference}` });
+    expect(concurrent).toEqual(first);
+    await expect(issue()).resolves.toEqual(first);
+    await expect(status({ ...command, idempotencyKey: ' sample-key ' })).resolves.toEqual(first);
+    expect(lookup.mock.calls).toEqual([simulate.mock.calls[0], simulate.mock.calls[0]]);
+    expect(record).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks current ownership, role and original request before lookup and replay', async () => {
+    const { status, lookup, finish, findFirst } = await timedOutSale();
+    await finish();
+    await expect(status(command, { roles: ['DRIVER'] })).rejects.toMatchObject({ status: 403 });
+    await expect(status(command, { authType: 'SERVICE' })).rejects.toMatchObject({ status: 403 });
+    await expect(status(command, { organizationId: 'ORG-B' })).rejects.toMatchObject({
+      status: 404,
+    });
+    expect(findFirst).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { id: command.assetId, organizationId: 'ORG-B', deletedAt: null },
+      }),
+    );
+    const conflict = { code: 'IDEMPOTENCY_KEY_REUSED' };
+    await expect(status(command, { userId: 'USR-OTHER' })).rejects.toMatchObject(conflict);
+    await expect(status({ ...command, assetId: 'AST-B' })).rejects.toMatchObject(conflict);
+    const offer = { ...selection.offer, premiumMinor: '1' };
+    await expect(status({ ...command, selection: { ...selection, offer } })).rejects.toMatchObject(
+      conflict,
+    );
+    findFirst.mockResolvedValueOnce(null);
+    await expect(status()).rejects.toMatchObject({ status: 404 });
+    expect(lookup).not.toHaveBeenCalled();
+    await expect(status()).resolves.toMatchObject({ status: 'SIMULATED' });
+    findFirst.mockResolvedValue({ organizationId: 'ORG-B', status: 'ACTIVE' });
+    await expect(status()).rejects.toMatchObject({ status: 404 });
+    await expect(status(command, { organizationId: 'ORG-B' })).resolves.toEqual({
+      status: 'UNVERIFIED',
+    });
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds invalid evidence and bounds a stalled lookup without resubmitting', async () => {
+    const { issue, status, simulate, lookup, finish, record } = await timedOutSale();
+    const late = await finish();
+    for (const change of [
+      { binding: 'other' },
+      { source: 'OTHER' },
+      { reference: 'invalid' },
+      { premiumMinor: '1' },
+    ]) {
+      lookup.mockResolvedValueOnce({ ...late, ...change });
+      await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+      await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    }
+    lookup.mockRejectedValueOnce(new Error('confidential'));
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    lookup.mockImplementationOnce(() => new Promise(() => {}));
+    const stalled = status();
+    await jest.advanceTimersByTimeAsync(timeoutMs);
+    await expect(stalled).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(status()).resolves.toMatchObject({ status: 'SIMULATED' });
+    expect(record).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('recovers a recorded dispatch after disconnect only by authorized matching lookup', async () => {
+    const { issue, simulate, lookup, acknowledge, insurance, provider, store } = setup();
+    const record = jest.spyOn(insurance, 'recordPolicy');
+    let reference: string | undefined;
+    simulate.mockImplementationOnce(async (binding) => {
+      reference = (await acknowledge(binding)).reference;
+      throw new Error('confidential');
+    });
+    const uncertain = { status: 'UNVERIFIED' };
+    await expect(issue()).resolves.toEqual(uncertain);
+    const cold = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
+    const check = () => cold.status(command);
+    await expect(runWithContext(actor, () => cold.issue(command))).resolves.toEqual(uncertain);
+    await expect(runWithContext({ ...actor, roles: ['DRIVER'] }, check)).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(
+      runWithContext({ ...actor, organizationId: 'ORG-B' }, check),
+    ).rejects.toMatchObject({
+      status: 404,
+    });
+    expect(lookup).not.toHaveBeenCalled();
+
+    lookup.mockRejectedValueOnce(new Error('confidential'));
+    lookup.mockResolvedValueOnce(await new FixtureNewSaleProvider().simulate('other'));
+    await expect(runWithContext(actor, check)).resolves.toEqual(uncertain);
+    await expect(runWithContext(actor, check)).resolves.toEqual(uncertain);
+    await expect(issue()).resolves.toEqual(uncertain);
+    const receipt = { status: 'SIMULATED', reference: `SIM-${reference}` };
+    await expect(runWithContext(actor, check)).resolves.toEqual(receipt);
+    await expect(issue()).resolves.toEqual(receipt);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(lookup.mock.calls).toEqual(Array(3).fill(simulate.mock.calls[0]));
+    expect(record).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('keeps unreadable dispatch evidence terminal even if the fixture recorded the request', async () => {
+    const { issue, status, simulate, lookup, acknowledge } = setup();
+    simulate.mockImplementationOnce(async (binding) => ({
+      ...(await acknowledge(binding)),
+      get reference(): string {
+        throw new Error('confidential');
+      },
+    }));
+    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('withholds references for misbound replies and suppresses provider errors', async () => {
+    const { issue, status, lookup, simulate } = setup();
+    simulate
+      .mockResolvedValueOnce(await new FixtureNewSaleProvider().simulate('other'))
+      .mockRejectedValueOnce(new Error('confidential'));
+    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(lookup).not.toHaveBeenCalled();
+    const other = { ...command, idempotencyKey: 'sample-other' };
+    await expect(issue(other)).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(issue(other)).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(simulate).toHaveBeenCalledTimes(2);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+});

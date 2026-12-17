@@ -30,6 +30,8 @@ import { defineConfig } from '@playwright/test';
  * deliberately. An E2E stage that reports green while executing nothing is the
  * exact failure this whole task exists to close (PROJECT_MEMORY § 22).
  */
+const provincial = process.env.RASTA_PROVINCIAL_E2E === 'true';
+
 export default defineConfig({
   testDir: './specs',
   testMatch: '**/*.e2e-spec.ts',
@@ -82,6 +84,7 @@ export default defineConfig({
   },
 
   projects: [
+    { name: 'procurement-api', testDir: './specs/procurement' },
     {
       name: 'economic-api',
       testDir: './specs/economic',
@@ -143,5 +146,9 @@ export default defineConfig({
       // organizations, people and tenders and shares no row with that project.
       dependencies: ['construction-api'],
     },
-  ],
+  ].filter(({ name }) =>
+    provincial
+      ? name !== 'contract-api' && name !== 'construction-api'
+      : name !== 'procurement-api',
+  ),
 });

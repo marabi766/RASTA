@@ -18,7 +18,10 @@ jest.mock('./runtime-logger', () => ({ installTemporalRuntimeLogger: jest.fn() }
  * goes stale, or a starter that stopped, withdraws the series so the alert
  * reads it as unknown and keeps firing.
  */
-const env = { MARKETPLACE_TEMPORAL_ENABLED: false } as unknown as MarketplaceEnv;
+const env = {
+  RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['parts'] }),
+  MARKETPLACE_TEMPORAL_ENABLED: false,
+} as unknown as MarketplaceEnv;
 
 async function series(name: string): Promise<Record<string, number>> {
   const metric = await registry.getSingleMetric(name)?.get();
@@ -158,7 +161,7 @@ describe('saga state gauges (#770 r2 F3)', () => {
     let release!: (claims: unknown[]) => void;
     const claim = jest.fn(() => new Promise((resolve) => (release = resolve)));
     const client = new OrderSagaClient(
-      { MARKETPLACE_TEMPORAL_ENABLED: true } as unknown as MarketplaceEnv,
+      { ...env, MARKETPLACE_TEMPORAL_ENABLED: true },
       { ...healthy, unresolved, claim } as unknown as SagaStartStore,
       economic,
     );

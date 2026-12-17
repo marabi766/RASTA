@@ -1,6 +1,7 @@
 import { redirect } from 'next/navigation';
+import type { ReactElement } from 'react';
 
-import { AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { isOrderCommand, ORDER_COMMANDS, ORDER_PLACED } from '@/lib/order-fields';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
@@ -8,7 +9,9 @@ import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { webServerEnv } from '@/server/env';
 import { fetchOrder } from '@/server/orders';
+import { pageHref, pageParamsWithContext } from '@/server/page-context';
 import { mintReturnSubmission } from '@/server/return-replay';
+import { sellerOfferLinks } from '@/server/seller-offers';
 import {
   RETURNABLE_ORDER_STATUS,
   canRequestReturn,
@@ -17,17 +20,20 @@ import {
   returnableLines,
   sideOf,
 } from '@/server/returns';
+import type { WebSession } from '@/server/session';
+import { actingScope } from '@/server/session-organization';
+import { signPayload } from '@/server/signed-payload';
 import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
+import { orderQueueParams } from '../OrdersScreen';
 import { OrderDetailScreen, type OrderDetailScreenProps } from './OrderDetailScreen';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
-import { pageParams } from '@/server/page-context';
 
 /**
  * The `/orders/[id]` route — جزئیات سفارش + Stepper (docs/16 § ۱۶٫۶).
  *
- * **No role check here.** Whether this caller may see the order, and which
+ * Whether this caller may see the order, and which
  * commands they may issue on it, are both marketplace-service's answers,
  * against the record: a non-party gets `404` (rendered as absent), and the
  * commands arrive as `availableActions`, computed for this caller.
@@ -40,12 +46,15 @@ export default async function OrderPage({
 }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<ReactElement> {
   const { id } = await params;
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/orders/${id}`)}`);
 
-  const query = await pageParams(session, searchParams);
+  const { kind, params: query } = await pageParamsWithContext(session, searchParams);
+  // Both parties may see the same order, but a tagged link belongs to only one organization.
+  if (kind === 'rejected') return renderOrderPage(session, null);
+
   // The confirmation this session's own write earned for this order, signed for it and for
   // this organization (`server/flash.ts`) — never a flag somebody could type (PR 405 review 2, F2).
   const confirmed = readFlash(session, query[FLASH_PARAM], id, [...ORDER_COMMANDS, ORDER_PLACED]);
@@ -58,11 +67,27 @@ export default async function OrderPage({
   // request form where `canRequestReturn` — a copy of marketplace-service's
   // checks, from the token's roles — says the service would take one.
   let returns: OrderDetailScreenProps['returns'] = null;
+  let isBuyer = false;
+  let queueHref = '/orders';
+  let queueToken: string | undefined;
   if (result.kind === 'OK') {
     const order = result.data;
     const caller = returnCallerOf(session);
     const side = sideOf(caller, order);
+    isBuyer = side === 'BUYER';
     if (side !== null) {
+      const queue = orderQueueParams(query, side);
+      if (queue) {
+        queueHref = pageHref(session, '/orders', { ...queue });
+        // Carry only this party's validated list filters through the command POST.
+        queueToken = signPayload(
+          session,
+          'order-queue',
+          { orderId: order.id, ...queue },
+          webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+        );
+      }
+
       const requests = await fetchReturnsOfOrder(session, order.id, side);
       const mayRequest = side === 'BUYER' && canRequestReturn(caller, order);
       const available = returnableLines(order, requests.kind === 'OK' ? requests.data : null);
@@ -91,6 +116,7 @@ export default async function OrderPage({
                 {
                   orderLineId: known.orderLineId,
                   productName: line.productName,
+                  identifiers: { productId: line.productId, offerId: line.offerId },
                   sold: line.quantity,
                   available: known.available,
                 },
@@ -107,41 +133,54 @@ export default async function OrderPage({
 
   const demoMode = await fetchDemoMode(session);
 
+  return renderOrderPage(
+    session,
+    <OrderDetailScreen
+      result={result}
+      isBuyer={isBuyer}
+      offerLinks={result.kind === 'OK' ? sellerOfferLinks(session, result.data) : undefined}
+      csrfToken={session.csrfToken}
+      queueToken={queueToken}
+      mintSubmissionId={() => mintSubmissionId(session)}
+      done={done}
+      placed={placed}
+      returns={returns}
+      demoMode={demoMode}
+    />,
+    queueHref,
+  );
+}
+
+function renderOrderPage(
+  session: WebSession,
+  detail: ReactElement | null,
+  queueHref = '/orders',
+): ReactElement {
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/orders" />}
     >
       <PageHeader
         title="جزئیات سفارش"
-        description="این سفارش کجاست، و در این مرحله چه اقدامی از سوی شما لازم است."
+        description={
+          detail
+            ? 'این سفارش کجاست، و در این مرحله چه اقدامی از سوی شما لازم است.'
+            : 'این پیوند برای سازمان فعلی معتبر نیست. سفارش را از فهرست سفارش‌ها باز کنید.'
+        }
       />
       <div className="mt-2">
-        <ButtonLink href="/orders" tone="quiet">
+        <ButtonLink href={queueHref} tone="quiet">
           بازگشت به فهرست سفارش‌ها
         </ButtonLink>
       </div>
-      <div className="mt-4">
-        <OrderDetailScreen
-          result={result}
-          csrfToken={session.csrfToken}
-          mintSubmissionId={() => mintSubmissionId(session)}
-          done={done}
-          placed={placed}
-          returns={returns}
-          demoMode={demoMode}
-        />
-      </div>
+      {detail ? <div className="mt-4">{detail}</div> : null}
     </AppShell>
   );
 }

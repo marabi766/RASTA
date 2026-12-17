@@ -1,5 +1,5 @@
 import { redirect } from 'next/navigation';
-import { AppShell, Button, EmptyState, PageHeader, Section, TopBar } from '@/ui';
+import { AppShell, EmptyState, PageHeader, Section, TopBar } from '@/ui';
 import type { DriverPicker } from '@/lib/driver-fields';
 import { currentSession } from '@/server/current-session';
 import { readReleaseFeedback } from '@/server/release-feedback';
@@ -8,12 +8,12 @@ import { canManageDrivers, fetchDrivers, type DriverListQuery } from '@/server/d
 import { loadDriverRoster, type DriverRoster } from '@/server/driver-roster';
 import { driverCreationRequest } from '@/server/create-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { DriversScreen } from './DriversScreen';
 import { releaseUnresolvedDriverCreation } from './actions';
 import { UnresolvedRegistrationNotice } from '@/app/UnresolvedRegistrationNotice';
 import { NewDriverForm } from './NewDriverForm';
 import {
-  actingOrganizationLabel,
   actingScope,
   sessionWriteRoles,
 } from '@/server/session-organization';
@@ -85,14 +85,7 @@ export default async function DriversPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/drivers" />}
     >

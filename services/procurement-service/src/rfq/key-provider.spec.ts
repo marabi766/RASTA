@@ -38,6 +38,15 @@ const codeOf = (fn: () => unknown): string | undefined => {
 
 describe('EnvKekProvider (RFQ keys)', () => {
   const provider = new EnvKekProvider(`v1:${K1}`, 'v1');
+  it('scopes actor fingerprints to one tenant and RFQ and retains them across rotation', () => {
+    const rfq = { organizationId: 'ORG_A', id: 'RFQ_A', kekId: 'v1' };
+    const fingerprint = provider.actorFingerprint(rfq, 'subject');
+    const rotated = new EnvKekProvider('v1:' + K1 + ',v2:' + K2, 'v2');
+    expect(rotated.actorFingerprint(rfq, 'subject')).toBe(fingerprint);
+    for (const change of [{ organizationId: 'ORG_B' }, { id: 'RFQ_B' }, { kekId: 'v2' }])
+      expect(rotated.actorFingerprint({ ...rfq, ...change }, 'subject')).not.toBe(fingerprint);
+  });
+
   let der: Buffer;
   let wrapped: WrappedKey;
 

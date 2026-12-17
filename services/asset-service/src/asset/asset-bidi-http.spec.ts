@@ -1,6 +1,7 @@
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
+import { recordTestContext } from '../../test/record-context';
 import { AllExceptionsFilter } from '@rasta/nest-common';
 import { ClaimService } from '../insurance/claim.service';
 import { InsuranceService } from '../insurance/insurance.service';
@@ -26,11 +27,18 @@ describe('an asset write carrying a bidi control (HTTP)', () => {
   const assets = {
     create: jest.fn(),
     update: jest.fn(),
+    checkAttachmentAccess: jest.fn(),
     attachDocument: jest.fn(),
     changeStatus: jest.fn(),
     decommission: jest.fn(),
   };
-  const insurance = { recordPolicy: jest.fn(), recordInspection: jest.fn() };
+  const insurance = {
+    checkRecordAccess: jest.fn(),
+    assertInsuranceEnabled: jest.fn(),
+    recordPolicy: jest.fn(),
+    signPolicyReceipt: jest.fn(),
+    recordInspection: jest.fn(),
+  };
   const idempotency = { execute: jest.fn() };
   let app: INestApplication;
 
@@ -47,6 +55,7 @@ describe('an asset write carrying a bidi control (HTTP)', () => {
     app = moduleRef.createNestApplication();
     app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
     app.useGlobalFilters(new AllExceptionsFilter(QUIET_LOGGER as never));
+    app.use(recordTestContext);
     await app.init();
   });
 
@@ -162,6 +171,7 @@ describe('an asset write carrying a bidi control (HTTP)', () => {
       it.each(SPOOFED_IDS)('refuses a documentId carrying %s', async (_label, documentId) => {
         const response = await request(app.getHttpServer())
           .post(path)
+          .set('Authorization', 'Bearer synthetic-record-test')
           .set('Idempotency-Key', 'record-key-0001')
           .send({ ...body, documentId });
         expectRefused(response, handler);
@@ -170,6 +180,7 @@ describe('an asset write carrying a bidi control (HTTP)', () => {
       it('still accepts a clean documentId', async () => {
         const response = await request(app.getHttpServer())
           .post(path)
+          .set('Authorization', 'Bearer synthetic-record-test')
           .set('Idempotency-Key', 'record-key-0001')
           .send({ ...body, documentId: 'DOC_01J9ZK7Q' });
 

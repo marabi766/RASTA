@@ -3,7 +3,7 @@ import type { Server } from 'node:http';
 import { ulid } from 'ulid';
 import { runUnscoped } from '@rasta/nest-common';
 import { admin, apiTenant, auditor, bearer, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { cleanup, id, ITEST_REWARD_PROFILE } from './helpers';
 import { RewardService } from '../src/reward/reward.service';
 import { LedgerService } from '../src/ledger/ledger.service';
 import { IdempotencyStore } from '../src/shared/idempotency';
@@ -90,7 +90,7 @@ describe('responses serialised without the bigint shim', () => {
     );
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE } });
     http = harness.app.getHttpServer() as Server;
   });
 
@@ -167,7 +167,9 @@ describe('responses serialised without the bigint shim', () => {
 
       const updated = await request(http)
         .patch(`/v1/rewards/rules/${created.body.id}`)
+        .set('idempotency-key', id('api-reward-update'))
         .set('authorization', asSystem())
+        .set('idempotency-key', id('reward-patch'))
         .send({ label: `${label}-renamed` })
         .expect(200);
       expect(updated.body).toEqual({
@@ -391,19 +393,24 @@ describe('responses serialised without the bigint shim', () => {
 
     it('wallets, holds, transactions, settlements, commissions, ledger and payments', async () => {
       const rule = ok(
-        await request(http).post('/v1/commissions/rules').set('authorization', asSystem()).send({
-          organizationId: payee,
-          businessLine: 'LOGISTICS',
-          rateBasisPoints: 250,
-          minAmountMinor: '100',
-          maxAmountMinor: BEYOND_DOUBLE,
-        }),
+        await request(http)
+          .post('/v1/commissions/rules')
+          .set('Idempotency-Key', ulid())
+          .set('authorization', asSystem())
+          .send({
+            organizationId: payee,
+            businessLine: 'LOGISTICS',
+            rateBasisPoints: 250,
+            minAmountMinor: '100',
+            maxAmountMinor: BEYOND_DOUBLE,
+          }),
         'POST /v1/commissions/rules',
       );
       expect(rule.body.maxAmountMinor).toBe(BEYOND_DOUBLE);
       ok(
         await request(http)
           .patch(`/v1/commissions/rules/${rule.body.id}`)
+          .set('Idempotency-Key', ulid())
           .set('authorization', asSystem())
           .send({ label: 'wire' }),
         'PATCH /v1/commissions/rules/{id}',

@@ -1,3 +1,5 @@
+import type { ProvinceProfile } from '@rasta/config';
+
 import {
   LAYOUT_GATEWAY_PORT,
   LAYOUT_ORIGIN,
@@ -7,12 +9,19 @@ import {
 import { serverStart, type ServerStart } from './server-reuse';
 
 const PORTAL_PORT = 3200;
+const FIXTURE_PROFILE = JSON.stringify({
+  provinceId: 'playwright-fixture',
+  modules: ['parts', 'procurement', 'rfq', 'inventory', 'return-shipments', 'rewards', 'insurance'],
+} satisfies ProvinceProfile);
 
 /**
  * The three servers of the browser suite (`playwright.config.ts` passes them as `webServer`). Building
  * them inspects nothing and starts nothing: see `server-reuse.ts` for how each one is proved ready.
  */
 export function webServers(ci: boolean): (ServerStart & { timeout: number })[] {
+  // Only offline portals get a default. Forward even empty overrides to startup validation.
+  const profile = process.env.RASTA_PROVINCE_PROFILE;
+  const fixtureEnv = { RASTA_PROVINCE_PROFILE: profile ?? FIXTURE_PROFILE };
   return [
     {
       // Production mode everywhere, from ONE `next build`. The layout suite's
@@ -30,6 +39,7 @@ export function webServers(ci: boolean): (ServerStart & { timeout: number })[] {
         port: PORTAL_PORT,
         command: ci ? 'pnpm run start' : 'pnpm run build && pnpm run start',
         url: 'http://localhost:3200',
+        env: process.env.WEB_LIVE_STACK_E2E === 'true' && profile === undefined ? {} : fixtureEnv,
       }),
       // A cold build is part of a local start.
       timeout: ci ? 120_000 : 360_000,
@@ -56,6 +66,7 @@ export function webServers(ci: boolean): (ServerStart & { timeout: number })[] {
         command: `pnpm exec next start --port ${LAYOUT_PORT}`,
         url: `${LAYOUT_ORIGIN}/login`,
         env: {
+          ...fixtureEnv,
           API_GATEWAY_URL: `http://127.0.0.1:${LAYOUT_GATEWAY_PORT}`,
           OIDC_ISSUER_URL: `http://127.0.0.1:${LAYOUT_GATEWAY_PORT}/realms/layout`,
           OIDC_CLIENT_ID: 'rasta-web',

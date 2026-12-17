@@ -1,7 +1,15 @@
+import { HttpStatus } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
+import { canonicalText } from './canonical';
 import { formatMinor } from './money';
 import type { JournalView, LedgerAccountView, LedgerEntryView } from '../ledger/dto';
 import type { WalletHoldView, WalletView } from '../wallet/dto';
-import type { TransactionDetailView, TransactionView } from '../transaction/dto';
+import type {
+  DisputeTransactionDto,
+  ResolveDisputeDto,
+  TransactionDetailView,
+  TransactionView,
+} from '../transaction/dto';
 import type { CommissionRuleView, CommissionView } from '../commission/dto';
 import type { RewardBalanceView, RewardRuleApiView, RewardView } from '../reward/dto';
 import type { PaymentIntentView } from '../payment/dto';
@@ -125,7 +133,10 @@ export interface EntryRow {
   journal: { journalType: string; description: string; transactionId: string | null };
 }
 
-export function toEntryView(row: EntryRow): LedgerEntryView {
+// A hold description repeats its transaction ID. Treat free text and the
+// structured reference as one disclosure, closed by default on both reads.
+export function toEntryView(row: EntryRow, visible?: ReadonlySet<string>): LedgerEntryView {
+  const disclose = visible?.has(row.journalId);
   return {
     id: row.id,
     journalId: row.journalId,
@@ -135,8 +146,8 @@ export function toEntryView(row: EntryRow): LedgerEntryView {
     currency: row.currency,
     postedAt: row.postedAt.toISOString(),
     journalType: row.journal.journalType,
-    description: row.journal.description,
-    transactionId: row.journal.transactionId,
+    description: disclose ? row.journal.description : row.journal.journalType,
+    transactionId: disclose ? row.journal.transactionId : null,
   };
 }
 
@@ -161,17 +172,18 @@ export interface JournalRow {
   }[];
 }
 
-export function toJournalView(row: JournalRow): JournalView {
+export function toJournalView(row: JournalRow, visible?: ReadonlySet<string>): JournalView {
+  const disclose = visible?.has(row.id);
   return {
     id: row.id,
     organizationId: row.organizationId,
-    transactionId: row.transactionId,
+    transactionId: disclose ? row.transactionId : null,
     journalType: row.journalType,
-    description: row.description,
+    description: disclose ? row.description : row.journalType,
     postedAt: row.postedAt.toISOString(),
     postedBy: row.postedBy,
     reversesId: row.reversesId,
-    reversalReason: row.reversalReason,
+    reversalReason: disclose ? row.reversalReason : null,
     correlationId: row.correlationId,
     entries: row.entries.map((entry) => ({
       id: entry.id,
@@ -314,6 +326,253 @@ export function storedTransactionDetailView(
   answer: TransactionDetailView | Omit<TransactionDetailView, 'resolvedDisputeId'>,
 ): TransactionDetailView {
   return 'resolvedDisputeId' in answer ? answer : { ...answer, resolvedDisputeId: null };
+}
+
+/** Match only the public fields. The returned view always comes from trusted evidence. */
+export function matchesView(value: unknown, expected: unknown): boolean {
+  if (expected === null || typeof expected !== 'object') return value === expected;
+  if (Array.isArray(expected)) {
+    return (
+      Array.isArray(value) &&
+      value.length === expected.length &&
+      expected.every((item, index) => matchesView(value[index], item))
+    );
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.entries(expected).every(([field, item]) =>
+    matchesView((value as Record<string, unknown>)[field], item),
+  );
+}
+
+function beforeSettlementView(
+  row: Parameters<typeof toTransactionDetailView>[0],
+  stored: Record<string, unknown>,
+): TransactionDetailView {
+  // Both legs carry the gross until settlement. Relation order is unspecified.
+  const legs = [{ role: 'PAYER', organizationId: row.organizationId }];
+  if (row.counterpartyOrganizationId) {
+    legs.push({ role: 'PAYEE', organizationId: row.counterpartyOrganizationId });
+    if (Array.isArray(stored.legs) && stored.legs[0]?.role === 'PAYEE') legs.reverse();
+  }
+  return toTransactionDetailView({
+    ...row,
+    heldProven: false,
+    commissionAmountMinor: 0n,
+    netAmountMinor: 0n,
+    commission: null,
+    settlement: null,
+    settledAt: null,
+    legs: legs.map((leg) => ({
+      ...leg,
+      amountMinor: row.grossAmountMinor,
+      currency: row.currency,
+    })),
+  });
+}
+
+function checkedTransactionView(
+  stored: Record<string, unknown>,
+  expected: TransactionDetailView,
+  verified: boolean,
+  invalid: () => RastaError,
+): TransactionDetailView {
+  // Older responses did not attribute a resolution by identity (D-060).
+  if (!verified && !('resolvedDisputeId' in stored)) {
+    expected.resolvedDisputeId = null;
+    if (!matchesView({ ...stored, resolvedDisputeId: null }, expected)) throw invalid();
+  } else if (!matchesView(stored, expected)) throw invalid();
+  return expected;
+}
+
+export function storedTerminalTransactionView(
+  body: unknown,
+  status: number | null,
+  row: Parameters<typeof toTransactionDetailView>[0],
+  verified = false,
+): TransactionDetailView {
+  const invalid = () => RastaError.internal('Inconsistent terminal transaction response');
+  if (status !== HttpStatus.OK || !body || typeof body !== 'object' || Array.isArray(body)) {
+    throw invalid();
+  }
+  const stored = body as Record<string, unknown>;
+  const expected = beforeSettlementView(row, stored);
+  // Unlike a confirmation, these terminal outcomes can never have repriced legs.
+  const { legs } = toTransactionDetailView(row);
+  if (!matchesView(legs, expected.legs) && !matchesView(legs.reverse(), expected.legs)) {
+    throw invalid();
+  }
+  return checkedTransactionView(stored, expected, verified, invalid);
+}
+
+const disputeFields = [
+  'disputeId',
+  'resolvedDisputeId',
+  'disputedAt',
+  'disputedBy',
+  'disputeReason',
+  'disputeResolvedAt',
+  'disputeResolvedBy',
+  'disputeResolution',
+] as const;
+
+function restoreDisputeFields(
+  stored: Record<string, unknown>,
+  expected: TransactionDetailView,
+  invalid: () => RastaError,
+): void {
+  for (const field of disputeFields) {
+    const value = stored[field];
+    if (value !== null && typeof value !== 'string') throw invalid();
+    expected[field] = value;
+  }
+}
+
+/** Rebuild the public snapshot at the command, before any settlement or refund. */
+export function storedDisputeView(
+  body: unknown,
+  status: number | null,
+  row: Parameters<typeof toTransactionDetailView>[0],
+  dto: DisputeTransactionDto | ResolveDisputeDto,
+  verified = false,
+): TransactionDetailView {
+  const invalid = () => RastaError.internal('Inconsistent dispute response');
+  if (
+    status !== HttpStatus.OK ||
+    !body ||
+    typeof body !== 'object' ||
+    Array.isArray(body) ||
+    !row.disputeId
+  ) {
+    throw invalid();
+  }
+  const stored = body as Record<string, unknown>;
+  const expected = beforeSettlementView({ ...row, failureReason: null }, stored);
+  const live = toTransactionDetailView(row);
+  if (
+    !row.settledAt &&
+    (row.commissionAmountMinor !== 0n ||
+      row.netAmountMinor !== 0n ||
+      row.commission ||
+      row.settlement ||
+      (!matchesView(live.legs, expected.legs) && !matchesView(live.legs.reverse(), expected.legs)))
+  ) {
+    throw invalid();
+  }
+
+  // Leaving a dispute requires its resolution, except for a direct refund.
+  // A new dispute retains the preceding resolution until it too is decided.
+  const resolved = live.resolvedDisputeId === live.disputeId;
+  if (
+    (live.status === 'DISPUTED' && resolved) ||
+    (live.status !== 'DISPUTED' && live.status !== 'REFUNDED' && !resolved) ||
+    (live.disputeId !== stored.disputeId && !live.resolvedDisputeId) ||
+    ('resolution' in dto && live.disputeId === stored.disputeId && !resolved)
+  ) {
+    throw invalid();
+  }
+
+  // Only the receipt can witness history overwritten by another dispute, a
+  // later authorisation or a change to the proof of escrow. Legacy keys must
+  // still be corroborated by the current record, including the outcome.
+  if (verified) {
+    restoreDisputeFields(stored, expected, invalid);
+    if (stored.settlementAuthorisation === null) expected.settlementAuthorisation = null;
+    if (
+      expected.disputeId === live.disputeId &&
+      (expected.disputedBy !== live.disputedBy ||
+        expected.disputedAt !== live.disputedAt ||
+        expected.disputeReason !== live.disputeReason)
+    )
+      throw invalid();
+    if (
+      expected.resolvedDisputeId === live.resolvedDisputeId &&
+      (expected.disputeResolvedBy !== live.disputeResolvedBy ||
+        expected.disputeResolvedAt !== live.disputeResolvedAt ||
+        expected.disputeResolution !== live.disputeResolution)
+    )
+      throw invalid();
+  }
+
+  if (
+    !expected.disputeId ||
+    !expected.disputedAt ||
+    !expected.disputedBy ||
+    !expected.disputeReason
+  ) {
+    throw invalid();
+  }
+  if ('reason' in dto) {
+    if (
+      expected.disputeId === expected.resolvedDisputeId ||
+      canonicalText(expected.disputeReason) !== canonicalText(dto.reason)
+    )
+      throw invalid();
+    expected.status = 'DISPUTED';
+  } else {
+    if (
+      expected.disputeId !== expected.resolvedDisputeId ||
+      (dto.disputeId !== undefined && dto.disputeId !== expected.disputeId) ||
+      !expected.disputeResolvedAt ||
+      !expected.disputeResolvedBy ||
+      canonicalText(expected.disputeResolution) !== canonicalText(dto.resolution)
+    )
+      throw invalid();
+    const outcome = verified ? stored.status : live.status;
+    if (outcome !== 'HELD' && outcome !== 'PENDING_SETTLEMENT') throw invalid();
+    expected.status = outcome;
+    expected.heldProven =
+      outcome === 'HELD' && (verified ? stored.heldProven === true : live.heldProven);
+  }
+  return checkedTransactionView(stored, expected, verified, invalid);
+}
+
+/**
+ * Replay the confirmation at PENDING_SETTLEMENT, even if a later command
+ * settled or disputed it. Never substitute the live breakdown or dispute.
+ */
+export function storedSettlementAuthorisationView(
+  body: unknown,
+  row: Parameters<typeof toTransactionDetailView>[0],
+  verified = false,
+): TransactionDetailView {
+  const invalid = () => RastaError.internal('Inconsistent settlement authorisation response');
+  if (!body || typeof body !== 'object' || Array.isArray(body) || !row.settlementAuthorisedAt) {
+    throw invalid();
+  }
+  const stored = body as Record<string, unknown>;
+  const expected = beforeSettlementView(
+    { ...row, status: 'PENDING_SETTLEMENT', failureReason: null },
+    stored,
+  );
+
+  if (verified) {
+    // The completed key binds these exact public fields, even after another
+    // dispute and resolution have replaced both halves of the live record.
+    restoreDisputeFields(stored, expected, invalid);
+  } else {
+    // Legacy receipts have no digest. Establish the history independently of
+    // the answer. A later first dispute leaves no earlier resolution behind.
+    // Once a subsequent resolution has overwritten it, fail closed.
+    const noResolution =
+      expected.resolvedDisputeId === null &&
+      !row.disputeResolvedAt &&
+      row.disputeResolvedBy === null &&
+      row.disputeResolution === null;
+    if (noResolution) {
+      if (row.disputeId && row.disputedAt && row.disputedAt > row.settlementAuthorisedAt) {
+        for (const field of disputeFields) expected[field] = null;
+      } else if (disputeFields.some((field) => expected[field] !== null)) throw invalid();
+    } else if (
+      !row.disputeId ||
+      row.disputeId !== row.resolvedDisputeId ||
+      !row.disputedAt ||
+      !row.disputeResolvedAt ||
+      row.disputedAt > row.disputeResolvedAt ||
+      row.disputeResolvedAt > row.settlementAuthorisedAt
+    )
+      throw invalid();
+  }
+  return checkedTransactionView(stored, expected, verified, invalid);
 }
 
 // ---------------------------------------------------------------------------

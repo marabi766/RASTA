@@ -10,6 +10,7 @@ import { assetOperationBudgets } from './operation-budgets';
  */
 describe('DATABASE_STATEMENT_TIMEOUT_MS against the operation budgets', () => {
   const BASE: NodeJS.ProcessEnv = {
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
     DATABASE_URL: 'postgresql://u:p@localhost:5433/rasta_asset?schema=public',
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
@@ -21,6 +22,16 @@ describe('DATABASE_STATEMENT_TIMEOUT_MS against the operation budgets', () => {
     DOCUMENT_SERVICE_URL: 'http://localhost:3107',
   };
   const load = (overrides: NodeJS.ProcessEnv) => () => loadAssetEnv({ ...BASE, ...overrides });
+
+  it('boots parts without work owners and ignores their stale URLs, but requires documents', () => {
+    const isolated = { ...BASE, FLEET_SERVICE_URL: undefined, MAINTENANCE_SERVICE_URL: undefined };
+    expect(loadAssetEnv(isolated).profile.modules).toEqual(['parts']);
+    const env = loadAssetEnv({ ...BASE, FLEET_SERVICE_URL: 'invalid' });
+    expect(env.FLEET_SERVICE_URL).toBeUndefined();
+    expect(env.MAINTENANCE_SERVICE_URL).toBeUndefined();
+    expect(load({ DOCUMENT_SERVICE_URL: undefined })).toThrow(/DOCUMENT_SERVICE_URL/);
+    expect(load({ RASTA_PROVINCE_PROFILE: undefined })).toThrow();
+  });
 
   it('unset, applies no statement timeout', () => {
     const env = loadAssetEnv(BASE);
@@ -134,6 +145,7 @@ describe('claim attachment policy configuration', () => {
 
   it('stops the service at start-up on an invalid value', () => {
     const base: NodeJS.ProcessEnv = {
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
       DATABASE_URL: 'postgresql://u:p@localhost:5433/rasta_asset?schema=public',
       KAFKA_BROKERS: 'localhost:9092',
       OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
@@ -184,6 +196,7 @@ describe('enum settings are refused without the value written (#385 r2 F2)', () 
     assetEnvSchema,
     (source) => loadAssetEnv(source),
     {
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules: ['parts'] }),
       DATABASE_URL: 'postgresql://u:p@localhost:5433/rasta_asset?schema=public',
       KAFKA_BROKERS: 'localhost:9092',
       OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',

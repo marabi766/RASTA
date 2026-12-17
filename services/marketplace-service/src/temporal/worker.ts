@@ -12,6 +12,7 @@ import { outboxShutdownBudgetMs } from '@rasta/config';
 import { fatalShutdown, withinDeadline, type OutboxStopOptions } from '@rasta/nest-common';
 import { ENV } from '../tokens';
 import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
+import { moduleSelected } from '../config/province-profile';
 import { sagaWorkerUp } from '../observability/metrics';
 import { OrderService } from '../order/order.service';
 import { EconomicClient } from '../economic/economic.client';
@@ -87,6 +88,11 @@ export class OrderSagaWorker implements OnApplicationBootstrap, OnModuleDestroy 
   async onApplicationBootstrap(): Promise<void> {
     // Down until proven up: disabled, or failing to start, it stays 0.
     sagaWorkerUp.set({ service: SERVICE_NAME }, 0);
+    // Gate both workflow and activity polling here, outside deterministic workflow replay.
+    if (!moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'parts')) {
+      this.logger.log('Order worker disabled by deployment profile');
+      return;
+    }
     if (!this.env.MARKETPLACE_TEMPORAL_ENABLED) {
       this.logger.warn(
         'Temporal is disabled; orders will be created but will not advance past PENDING',

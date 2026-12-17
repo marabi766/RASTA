@@ -1,4 +1,4 @@
-import { DISPLAY_TEXT_PATTERN, legacyParse } from '@rasta/contracts';
+import { assetIdSchema, DISPLAY_TEXT_PATTERN, legacyParse } from '@rasta/contracts';
 import { z } from 'zod';
 
 import { firstIssuePerField } from '@/lib/form-issues';
@@ -11,12 +11,18 @@ import {
   type UpdateAssetField,
   type UpdateAssetFormValues,
 } from '@/lib/asset-form-fields';
-import { normalizePersianText, toLatinDigits, toPersianDigits } from '@/lib/format';
+import {
+  normalizePersianLetters,
+  normalizePersianText,
+  toLatinDigits,
+  toPersianDigits,
+} from '@/lib/format';
 
 import { BIDI_CONTROL } from './drivers';
 import { signPayload, verifyPayload } from './signed-payload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import type { WebSession } from './session';
+import { actingOrganizationId } from './session-organization';
 import { rolesGuardAdmits } from './roles-guard';
 import { formMessage } from '@/lib/form-issues';
 
@@ -187,9 +193,7 @@ const SERVICE_MESSAGES: Readonly<Record<string, string>> = {
   'Asset already exists': 'ماشینی با این شمارهٔ سریال یا شمارهٔ دارایی پیش‌تر ثبت شده است',
 };
 
-const responseSchema = z.object({ id: z.string().min(1) });
-
-export type WrittenAsset = z.infer<typeof responseSchema>;
+export type WrittenAsset = { id: string };
 
 export { firstIssuePerField };
 
@@ -284,7 +288,35 @@ export const REGISTER_ASSET_FIELD_MAPPING: FieldMapping<RegisterAssetField> = {
   messages: SERVICE_MESSAGES,
 };
 
-export function registerAsset(
+function registrationConfirmation(
+  organizationId: string | null,
+  request: RegisterAssetRequest,
+): z.ZodType<WrittenAsset> {
+  if (!organizationId) return z.never();
+
+  // Both creation and replay return the original AssetView. Omitted values are
+  // stored as null. Location is a separate record and isn't in this response.
+  const { assetTag, serialNumber } = request;
+  return z
+    .object({
+      id: assetIdSchema,
+      organizationId: z.literal(organizationId),
+      status: z.literal('REGISTERED'),
+      version: z.literal(1),
+      name: z.literal(request.name),
+      type: z.literal(request.type),
+      assetTag: z.literal(assetTag === undefined ? null : canonicalAssetIdentifier(assetTag)),
+      manufacturer: z.literal(request.manufacturer ?? null),
+      model: z.literal(request.model ?? null),
+      serialNumber: z.literal(
+        serialNumber === undefined ? null : canonicalAssetIdentifier(serialNumber),
+      ),
+      manufactureYear: z.literal(request.manufactureYear ?? null),
+    })
+    .transform(({ id }) => ({ id }));
+}
+
+export async function registerAsset(
   session: WebSession,
   request: RegisterAssetRequest,
   submissionId: string,
@@ -294,7 +326,7 @@ export function registerAsset(
     path: '/v1/assets',
     body: request,
     submissionId,
-    schema: responseSchema,
+    schema: registrationConfirmation(actingOrganizationId(session), request),
     mapping: REGISTER_ASSET_FIELD_MAPPING,
     fetchImpl,
   });
@@ -397,7 +429,57 @@ export const UPDATE_ASSET_FIELD_MAPPING: FieldMapping<UpdateAssetField> = {
   },
 };
 
-export function updateAsset(
+// Mirror asset-service's canonicalIdentifier when checking stored identifiers.
+// Case, punctuation and ZWNJ remain significant. The request keeps its original spelling.
+export function canonicalAssetIdentifier(value: string): string {
+  return toLatinDigits(normalizePersianLetters(value.normalize('NFKC')))
+    .replace(/ـ/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function updateConfirmation(
+  assetId: string,
+  organizationId: string | null,
+  request: UpdateAssetRequest,
+  expectedVersion: number,
+): z.ZodType<WrittenAsset> {
+  // The form already normalized display text, trimmed the model and parsed the year.
+  // Require each submitted value, including explicit nulls, without checking untouched fields.
+  const fields: Partial<Record<UpdateAssetField, z.ZodType>> = {};
+  for (const field of UPDATE_ASSET_FIELDS) {
+    const value = request[field];
+    if (value === undefined) continue;
+    fields[field] = z.literal(
+      field === 'assetTag' && typeof value === 'string' ? canonicalAssetIdentifier(value) : value,
+    );
+  }
+  if (
+    !Object.keys(fields).length ||
+    !Number.isSafeInteger(expectedVersion) ||
+    expectedVersion < 1
+  ) {
+    return z.never();
+  }
+
+  return z
+    .object({
+      ...fields,
+      id: z.string().min(1),
+      organizationId: z.string().min(1),
+      version: z.number().int().min(1),
+    })
+    .refine(
+      (asset) =>
+        asset.id === assetId &&
+        asset.organizationId === organizationId &&
+        // A no-op keeps the version. An actual edit increments it exactly once.
+        (asset.version === expectedVersion || asset.version === expectedVersion + 1),
+    )
+    .transform(({ id }) => ({ id }));
+}
+
+export async function updateAsset(
   session: WebSession,
   assetId: string,
   request: UpdateAssetRequest,
@@ -415,7 +497,7 @@ export function updateAsset(
     // restore what somebody else changed.
     body: { ...request, expectedVersion },
     submissionId,
-    schema: responseSchema,
+    schema: updateConfirmation(assetId, actingOrganizationId(session), request, expectedVersion),
     mapping: UPDATE_ASSET_FIELD_MAPPING,
     fetchImpl,
   });

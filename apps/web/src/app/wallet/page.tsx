@@ -1,20 +1,20 @@
 import { redirect } from 'next/navigation';
-import { AppShell, Button, TopBar } from '@/ui';
+import type { JSX } from 'react';
+import { AppShell, ErrorState, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import {
   fetchHolds,
   fetchPaymentProvider,
   fetchTransactions,
   fetchWallet,
-  type HoldsPage,
-  type ReadResult,
   type TransactionListQuery,
 } from '@/server/wallet';
 import { readReleaseFeedback } from '@/server/release-feedback';
 import { restoreTopUp } from '@/server/top-up-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { WalletScreen } from './WalletScreen';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -39,7 +39,7 @@ export default async function WalletPage({
   searchParams,
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<JSX.Element> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/wallet');
 
@@ -51,55 +51,65 @@ export default async function WalletPage({
   };
 
   const wallet = await fetchWallet(session);
-  // A wallet read that did not come back `OK` has nothing to fetch holds
-  // for; its own refusal, absence or outage is the honest answer for holds
-  // too, so it is reused rather than invented as an empty success.
-  const holdsRead: Promise<ReadResult<HoldsPage>> =
-    wallet.kind === 'OK' ? fetchHolds(session, wallet.data.id) : Promise.resolve(wallet);
-
-  const [holds, transactions, provider] = await Promise.all([
-    holdsRead,
-    fetchTransactions(session, query),
-    fetchPaymentProvider(session),
-  ]);
-
-  const topUp = wallet.kind === 'OK' ? await restoreTopUp(session, wallet.data.id) : undefined;
-
-  return (
+  const holds =
+    wallet.kind === 'OK'
+      ? await fetchHolds(session, wallet.data.id, undefined, wallet.data.currency)
+      : wallet;
+  const shell = (content: JSX.Element): JSX.Element => (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={
+            holds.kind === 'MALFORMED' ? 'سازمان فعال' : <PortalTenantName session={session} />
+          }
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/wallet" />}
     >
-      <WalletScreen
-        wallet={wallet}
-        holds={holds}
-        transactions={transactions}
-        provider={provider}
-        query={{ ...query, context: pageContext(session) }}
-        csrfToken={session.csrfToken}
-        submissionId={topUp?.submissionId ?? ''}
-        topUpState={topUp}
-        releaseOutcome={
-          wallet.kind === 'OK'
-            ? readReleaseFeedback(
-                session,
-                { surface: 'wallet', target: wallet.data.id },
-                params,
-                topUp?.kind === 'IDLE',
-              )
-            : undefined
-        }
-      />
+      {content}
     </AppShell>
+  );
+
+  // A contract mismatch on either read invalidates the whole view. Stop before
+  // requesting any more data or looking up a pending payment for this wallet.
+  if (holds.kind === 'MALFORMED') {
+    return shell(
+      <ErrorState
+        title="اطلاعات کیف پول قابل تأیید نیست"
+        code="CONTRACT_MISMATCH"
+        correlationId={holds.correlationId}
+      />,
+    );
+  }
+
+  const [transactions, provider] = await Promise.all([
+    fetchTransactions(session, query),
+    fetchPaymentProvider(session),
+  ]);
+  const topUp = wallet.kind === 'OK' ? await restoreTopUp(session, wallet.data.id) : undefined;
+
+  return shell(
+    <WalletScreen
+      wallet={wallet}
+      holds={holds}
+      transactions={transactions}
+      provider={provider}
+      query={{ ...query, context: pageContext(session) }}
+      csrfToken={session.csrfToken}
+      submissionId={topUp?.submissionId ?? ''}
+      topUpState={topUp}
+      releaseOutcome={
+        wallet.kind === 'OK'
+          ? readReleaseFeedback(
+              session,
+              { surface: 'wallet', target: wallet.data.id },
+              params,
+              topUp?.kind === 'IDLE',
+            )
+          : undefined
+      }
+    />,
   );
 }

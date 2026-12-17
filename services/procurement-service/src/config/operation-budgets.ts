@@ -52,5 +52,14 @@ export function procurementOperationBudgets(env: ProcurementEnv): readonly Opera
       WAIT_TRANSACTION_SLACK_MS,
     ),
     outboxRenewalOperationBudget(env),
+    ...(env.RASTA_PROVINCE_PROFILE?.modules.includes('rfq')
+      ? [
+          {
+            name: 'PROCUREMENT_RFQ_OPEN_TIMEOUT_MS',
+            budgetMs: env.PROCUREMENT_RFQ_OPEN_TIMEOUT_MS,
+            derivation: 'Opening and verifying sealed quotations under the RFQ lock',
+          },
+        ]
+      : []),
   ];
 }

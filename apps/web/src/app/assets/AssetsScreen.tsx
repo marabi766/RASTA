@@ -1,3 +1,4 @@
+import { Plus } from 'lucide-react';
 import type { ReactNode } from 'react';
 import {
   Button,
@@ -217,13 +218,13 @@ export function AssetsScreen({ result, query, registerForm }: AssetsScreenProps)
       <PageHeader
         title="ماشین‌آلات"
         description="دارایی‌های ثبت‌شدهٔ سازمان فعال شما، با وضعیت بهره‌برداری هر کدام."
+        actions={registerForm ? (
+          <ButtonLink href="#register-asset">
+            <Plus size={18} aria-hidden />
+            ثبت ماشین جدید
+          </ButtonLink>
+        ) : undefined}
       />
-
-      {registerForm ? (
-        <Section headingId="register-asset" title="ثبت ماشین">
-          {registerForm}
-        </Section>
-      ) : null}
 
       <Section headingId="filters" title="پالایش">
         <Filters query={query} />
@@ -267,6 +268,12 @@ export function AssetsScreen({ result, query, registerForm }: AssetsScreenProps)
           <AssetRows page={result.data} query={query} />
         ) : null}
       </Section>
+
+      {registerForm ? (
+        <Section headingId="register-asset" title="ثبت ماشین">
+          {registerForm}
+        </Section>
+      ) : null}
     </>
   );
 }

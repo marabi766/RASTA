@@ -1,3 +1,4 @@
+import { parseProvinceProfile, provinceServices, type ProvinceService } from '@rasta/config';
 import type { EventEnvelope } from '@rasta/contracts';
 import { TimelineConsumer } from './timeline.consumer';
 import type { AssetRepository } from '../asset/asset.repository';
@@ -37,6 +38,7 @@ interface Harness {
   consumer: TimelineConsumer;
   appended: Array<Record<string, unknown>>;
   statusChanges: Array<{ assetId: string; status: string; tx: unknown }>;
+  findById: AssetRepository['findById'];
   markProcessed: jest.Mock;
   lockAsset: jest.Mock;
   transaction: jest.Mock;
@@ -46,6 +48,7 @@ interface Harness {
 
 function harness(
   options: {
+    services?: ReadonlySet<ProvinceService>;
     alreadyProcessed?: boolean;
     assetExists?: boolean;
     /** The asset changed owner between the read and the lock. */
@@ -92,7 +95,14 @@ function harness(
 
   // `null` for the factory: no broker, no kafkajs, just the projection rules.
   return {
-    consumer: new TimelineConsumer(null, repository, assets),
+    consumer: new TimelineConsumer(
+      null,
+      repository,
+      assets,
+      undefined,
+      options.services ?? new Set(['fleet', 'maintenance', 'construction', 'marketplace']),
+    ),
+    findById: repository.findById,
     appended,
     statusChanges,
     markProcessed,
@@ -103,6 +113,48 @@ function harness(
 }
 
 describe('TimelineConsumer', () => {
+  describe('provincial sources', () => {
+    const selected = (modules: string[]): ReadonlySet<ProvinceService> =>
+      provinceServices(parseProvinceProfile({ provinceId: 'example', modules }));
+
+    it.each([
+      ['MAINTENANCE_STARTED', 'maintenance-service', 'rasta.maintenance.v1'],
+      ['ASSET_ASSIGNED', 'fleet-service', 'rasta.fleet.v1'],
+      ['MISSION_STARTED', 'construction-service', 'rasta.construction.v1'],
+      ['MAINTENANCE_STARTED', 'marketplace-service', 'rasta.marketplace.v1'],
+    ])(
+      'parts ignores %s from %s before storage, including retry',
+      async (eventName, producer, topic) => {
+        const h = harness({ services: selected(['parts']) });
+        const event = envelope({ eventName, producer });
+        for (const delivery of [
+          undefined,
+          { topic, partition: 0 },
+          { topic: topic + '.retry', partition: 0 },
+        ]) {
+          await expect(h.consumer.handle(event, delivery)).resolves.toBe('SKIPPED');
+        }
+        expect(h.findById).not.toHaveBeenCalled();
+        expect(h.transaction).not.toHaveBeenCalled();
+        expect(h.markProcessed).not.toHaveBeenCalled();
+        expect(h.appended).toEqual([]);
+        expect(h.statusChanges).toEqual([]);
+      },
+    );
+
+    it('requires the producer and delivery topic to match the projection even on retry', async () => {
+      const h = harness();
+      const retry = { topic: 'rasta.maintenance.v1.retry', partition: 0 };
+      await expect(h.consumer.handle(envelope(), retry)).resolves.toBe('SKIPPED');
+      await expect(h.consumer.handle(envelope({ producer: 'maintenance-service' }))).resolves.toBe(
+        'SKIPPED',
+      );
+      expect(h.findById).not.toHaveBeenCalled();
+      await h.consumer.handle(envelope(), { topic: 'rasta.fleet.v1.retry', partition: 0 });
+      expect(h.appended).toHaveLength(1);
+    });
+  });
+
   describe('what becomes history', () => {
     it('projects a known event onto the timeline', async () => {
       const h = harness();
@@ -272,14 +324,18 @@ describe('TimelineConsumer', () => {
 
     it('moves the asset into maintenance when a repair starts', async () => {
       const h = harness();
-      await h.consumer.handle(envelope({ eventName: 'MAINTENANCE_STARTED' }));
+      await h.consumer.handle(
+        envelope({ eventName: 'MAINTENANCE_STARTED', producer: 'maintenance-service' }),
+      );
 
       expect(h.statusChanges).toMatchObject([{ assetId: ASSET_ID, status: 'IN_MAINTENANCE' }]);
     });
 
     it('leaves the status alone for events that only add history', async () => {
       const h = harness();
-      await h.consumer.handle(envelope({ eventName: 'BREAKDOWN_REPORTED' }));
+      await h.consumer.handle(
+        envelope({ eventName: 'BREAKDOWN_REPORTED', producer: 'maintenance-service' }),
+      );
 
       expect(h.appended).toHaveLength(1);
       expect(h.statusChanges).toHaveLength(0);
@@ -300,7 +356,9 @@ describe('TimelineConsumer', () => {
       // after the first commit left the event marked handled and the status
       // never applied: the redelivery found the marker and skipped.
       const h = harness();
-      await h.consumer.handle(envelope({ eventName: 'MAINTENANCE_STARTED' }));
+      await h.consumer.handle(
+        envelope({ eventName: 'MAINTENANCE_STARTED', producer: 'maintenance-service' }),
+      );
 
       expect(h.transaction).toHaveBeenCalledTimes(1);
       expect(h.markProcessed.mock.calls[0]?.[0]).toBe(h.txs[0]);
@@ -313,7 +371,9 @@ describe('TimelineConsumer', () => {
       const h = harness({ statusChangeError: new Error('conflict') });
 
       await expect(
-        h.consumer.handle(envelope({ eventName: 'MAINTENANCE_STARTED' })),
+        h.consumer.handle(
+          envelope({ eventName: 'MAINTENANCE_STARTED', producer: 'maintenance-service' }),
+        ),
       ).rejects.toThrow('conflict');
       expect(h.transaction).toHaveBeenCalledTimes(1);
     });
@@ -542,6 +602,7 @@ describe('TimelineConsumer', () => {
       await h.consumer.handle(
         envelope({
           eventName: 'BREAKDOWN_REPORTED',
+          producer: 'maintenance-service',
           payload: { assetId: ASSET_ID, description: 'نشتی روغن موتور' },
         }),
       );

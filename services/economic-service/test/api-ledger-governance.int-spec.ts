@@ -1,8 +1,9 @@
+import { ulid } from 'ulid';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
 import { admin, apiTenant, auditor, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { cleanup, id, ITEST_REWARD_PROFILE } from './helpers';
 
 /**
  * The ledger and the governance configuration, over HTTP.
@@ -34,7 +35,7 @@ describe('ledger and governance API', () => {
   const asSystem = () => `Bearer ${admin(org, ['SYSTEM_ADMIN'])}`;
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi({ environment: { RASTA_PROVINCE_PROFILE: ITEST_REWARD_PROFILE } });
     http = harness.app.getHttpServer() as Server;
 
     const wallet = await request(http).get('/v1/wallets/me').set('authorization', asOrg());
@@ -269,6 +270,7 @@ describe('ledger and governance API', () => {
 
     await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asOrg())
       .send(body)
       .expect(403);
@@ -277,12 +279,14 @@ describe('ledger and governance API', () => {
     // by the steering group and the platform records who applied it.
     await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asPlatform())
       .send(body)
       .expect(403);
 
     const created = await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send(body)
       .expect(201);
@@ -303,6 +307,7 @@ describe('ledger and governance API', () => {
     // force is that close, from now (docs/23 D-057).
     const closed = await request(http)
       .patch(`/v1/commissions/rules/${created.body.id}`)
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({ status: 'INACTIVE' })
       .expect(200);
@@ -313,6 +318,7 @@ describe('ledger and governance API', () => {
   it('refuses a rate outside nought to one hundred per cent', async () => {
     const response = await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({
         organizationId: org,
@@ -327,6 +333,7 @@ describe('ledger and governance API', () => {
   it('charges the configured rate on a settlement and reports the rule that matched', async () => {
     await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({
         // Against the **payee**: the commission is deducted from the proceeds
@@ -434,7 +441,9 @@ describe('ledger and governance API', () => {
     // PATCH may change is the window, the status and the label.
     const updated = await request(http)
       .patch(`/v1/rewards/rules/${created.body.id}`)
+      .set('idempotency-key', id('api-reward-update'))
       .set('authorization', asSystem())
+      .set('idempotency-key', id('reward-patch'))
       .send({ label: 'بازبینی‌شده' })
       .expect(200);
     expect(updated.body.label).toBe('بازبینی‌شده');

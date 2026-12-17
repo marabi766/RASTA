@@ -1,6 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { ApplicationFailure, Context, CancelledFailure } from '@temporalio/activity';
-import { ERROR_STATUS, type ErrorCode } from '@rasta/contracts';
+import { amountMinorSchema, ERROR_STATUS, type ErrorCode } from '@rasta/contracts';
 import {
   createSystemContext,
   isRastaError,
@@ -9,7 +9,7 @@ import {
   type RequestContext,
 } from '@rasta/nest-common';
 import { ulid } from 'ulid';
-import type { OrderService } from '../order/order.service';
+import type { OrderService, ReminderStage } from '../order/order.service';
 import {
   SagaCallSuperseded,
   type HeldOrderRow,
@@ -27,6 +27,7 @@ import {
   type ObligationFunds,
   type ObligationTerms,
   type TransactionDetailView,
+  type TransactionView,
 } from '../economic/economic.client';
 import { SERVICE_NAME } from '../config/env';
 import {
@@ -284,6 +285,14 @@ const PAST_ANY_CALL = [
   'FAILED',
 ];
 
+const KNOWN_OBLIGATION_STATES = new Set([
+  'CREATED',
+  'HELD',
+  'PENDING_SETTLEMENT',
+  'DISPUTED',
+  ...PAST_ANY_CALL,
+]);
+
 /**
  * `transaction` as an {@link ObligationFinal} step answer when past any call, else null.
  * Null too for a caller that did not declare the answer (`FINAL_ANSWER_CONTRACT`): an
@@ -313,6 +322,47 @@ function obligationTermsOf(order: Awaited<ReturnType<OrderService['describe']>>)
     totalAmountMinor: BigInt(order.totalAmountMinor),
     currency: order.currency,
   };
+}
+
+function holdDifferences(
+  order: Awaited<ReturnType<OrderService['describe']>>,
+  transaction: TransactionView,
+): string[] {
+  const differ = termsDiffer(obligationTermsOf(order), transaction);
+  if (
+    typeof transaction.id !== 'string' ||
+    !transaction.id.trim() ||
+    (order.economicTransactionId != null && transaction.id !== order.economicTransactionId)
+  ) {
+    differ.push('transactionId');
+  }
+  return differ;
+}
+
+/** Untrusted financial evidence leaves the call open for another owner read. */
+function invalidEvidence(activity: SagaActivity): ApplicationFailure {
+  return ApplicationFailure.retryable(
+    `Saga step ${activity} received incomplete or inconsistent economic evidence`,
+    'RECONCILIATION_READ_FAILED',
+  );
+}
+
+function settlementResult(
+  settlementId: string | undefined,
+  commissionAmountMinor: string,
+  netAmountMinor: string,
+  grossAmountMinor: string,
+): SettledResult {
+  if (
+    typeof settlementId !== 'string' ||
+    !settlementId.trim() ||
+    !amountMinorSchema.safeParse(commissionAmountMinor).success ||
+    !amountMinorSchema.safeParse(netAmountMinor).success ||
+    BigInt(commissionAmountMinor) + BigInt(netAmountMinor) !== BigInt(grossAmountMinor)
+  ) {
+    throw invalidEvidence('settle');
+  }
+  return { settlementId, commissionAmountMinor, netAmountMinor };
 }
 
 export function createActivities(deps: ActivityDependencies) {
@@ -517,10 +567,11 @@ export function createActivities(deps: ActivityDependencies) {
    * Fenced, nothing is sent, and `fence`'s answer is recorded like any other. The
    * lock is released before anything else runs: the record, or a reconciliation.
    *
-   * In doubt, the obligation is asked first. An earlier attempt's effect is
-   * answered from there and never by sending again. Only when it shows no effect
-   * yet, and `fence` still passes, does the same key go out again. A fenced
-   * attempt in doubt has therefore asked economic-service before the saga moves on.
+   * Authorisation, settlement and compensation can recover an earlier
+   * answer before the provider check, even when the provider has changed.
+   * For settlement and compensation an open episode can outlive a scheduled
+   * command. Its next command may already be in doubt on attempt one.
+   * A missing answer still requires the provider check before any send.
    */
   async function economicStep<T>(
     orderId: string,
@@ -528,6 +579,8 @@ export function createActivities(deps: ActivityDependencies) {
     call: (order: Awaited<ReturnType<OrderService['describe']>>) => Promise<T>,
     applied?: {
       transactionId: string;
+      /** An earlier settlement or refund may be unanswered, even for a legacy caller. */
+      priorUnanswered?: boolean;
       /** This command's effect on the obligation, as its answer; null when not there. */
       answer: (transaction: TransactionDetailView) => { result: T } | null;
       confirmed?: {
@@ -545,9 +598,70 @@ export function createActivities(deps: ActivityDependencies) {
   ): Promise<T> {
     const step = currentStep();
     const confirmed = applied?.confirmed;
-    const inDoubt = confirmed !== undefined && (confirmed.inDoubt || currentAttempt() !== 1);
+    const retry = currentAttempt() !== 1;
+    const inDoubt = confirmed !== undefined && (confirmed.inDoubt || retry);
     const unanswered = (refusal: unknown): unknown =>
       confirmed && !inDoubt ? provenIfListed(refusal) : refusal;
+    const askObligation = async (
+      order: Awaited<ReturnType<OrderService['describe']>>,
+      transactionId: string,
+    ): Promise<TransactionDetailView | null> => {
+      const transaction = await deps.economic
+        .readObligation({
+          orderId: order.id,
+          transactionId,
+          buyerOrganizationId: order.buyerOrganizationId,
+          correlationId: order.correlationId,
+        })
+        .catch((failure: unknown) => {
+          throw reconciliationReadFailed(activity, failure);
+        });
+
+      // A foreign or incomplete read proves neither the effect nor that a resend is safe.
+      // Check both the pre-send read and the read following a state refusal.
+      if (
+        (activity === 'settle' || activity === 'compensate') &&
+        (!transaction ||
+          transaction.id !== transactionId ||
+          !KNOWN_OBLIGATION_STATES.has(transaction.status) ||
+          termsDiffer(obligationTermsOf(order), transaction).length > 0)
+      ) {
+        throw invalidEvidence(activity);
+      }
+      return transaction;
+    };
+
+    const fence = confirmed?.fence;
+    const passes = fence
+      ? (row: HeldOrderRow): { answer: T } | null => {
+          try {
+            return fence(row, inDoubt);
+          } catch (fenceRefusal) {
+            throw unanswered(fenceRefusal);
+          }
+        }
+      : undefined;
+    // Recovery is independent of the workflow's refusal-proof contract.
+    const recover = applied?.priorUnanswered !== undefined && (applied.priorUnanswered || retry);
+    const reconcile =
+      applied && (recover || (passes && inDoubt))
+        ? async (): Promise<{ result: T } | null> => {
+            const order = await deps.orders.describe(orderId);
+            // Its refusal comes first: an obligation is not asked for an order
+            // that may not ask. What it lets through is decided again below.
+            passes?.(order);
+            const transaction = await askObligation(order, applied.transactionId);
+            const answer = transaction ? applied.answer(transaction) : null;
+            if (answer) {
+              logger.warn(
+                `Saga step ${activity} of order ${order.id} is in doubt, and the transaction's state ` +
+                  `(${transaction?.status}) answers it; answering from economic-service's record`,
+              );
+            }
+            return answer;
+          }
+        : undefined;
+
     return asSystemFor(orderId, ({ id, buyerOrganizationId }) =>
       deps.orders.onceForSaga(
         { id, organizationId: buyerOrganizationId },
@@ -555,42 +669,8 @@ export function createActivities(deps: ActivityDependencies) {
         activity,
         async () => {
           const order = await deps.orders.describe(id);
-          const askObligation = (transactionId: string) =>
-            deps.economic
-              .readObligation({
-                orderId: order.id,
-                transactionId,
-                buyerOrganizationId: order.buyerOrganizationId,
-                correlationId: order.correlationId,
-              })
-              .catch((failure: unknown) => {
-                throw reconciliationReadFailed(activity, failure);
-              });
-
           let refusal: unknown;
-          const fence = confirmed?.fence;
-          if (applied && fence) {
-            const passes = (row: HeldOrderRow): { answer: T } | null => {
-              try {
-                return fence(row, inDoubt);
-              } catch (fenceRefusal) {
-                throw unanswered(fenceRefusal);
-              }
-            };
-            if (inDoubt) {
-              // Its refusal comes first: an obligation is not asked for an order
-              // that may not ask. What it lets through is decided again below.
-              passes(order);
-              const transaction = await askObligation(applied.transactionId);
-              const answer = transaction ? applied.answer(transaction) : null;
-              if (answer) {
-                logger.warn(
-                  `Saga step ${activity} of order ${order.id} is in doubt, and the transaction's state ` +
-                    `(${transaction?.status}) answers it; answering from economic-service's record`,
-                );
-                return answer.result;
-              }
-            }
+          if (applied && passes) {
             const held = await deps.orders.whileOrderHeld(
               order.id,
               async (row): Promise<{ answer: T } | { failure: unknown }> => {
@@ -621,7 +701,7 @@ export function createActivities(deps: ActivityDependencies) {
           }
 
           if (!applied || !(inDoubt || refusedForState(refusal))) throw unanswered(refusal);
-          const transaction = await askObligation(applied.transactionId);
+          const transaction = await askObligation(order, applied.transactionId);
           const answer = transaction ? applied.answer(transaction) : null;
           if (!answer) {
             if (inDoubt && transaction && confirmed?.isFinal?.(transaction)) {
@@ -640,8 +720,42 @@ export function createActivities(deps: ActivityDependencies) {
           );
           return answer.result;
         },
+        reconcile,
       ),
     );
+  }
+
+  async function verifyHold(orderId: string, transactionId: string): Promise<HeldResult> {
+    if (typeof transactionId !== 'string' || !transactionId.trim()) {
+      throw invalidEvidence('createObligation');
+    }
+    return asSystemFor(orderId, async (order) => {
+      const now = await deps.economic.readObligation({
+        orderId: order.id,
+        transactionId,
+        buyerOrganizationId: order.buyerOrganizationId,
+        correlationId: order.correlationId,
+      });
+      if (
+        now &&
+        (now.id !== transactionId ||
+          holdDifferences(order, now).length > 0 ||
+          !KNOWN_OBLIGATION_STATES.has(now.status))
+      ) {
+        throw invalidEvidence('createObligation');
+      }
+      if (now && heldProofMissing(now)) throw heldProofUnavailable(order.id, now.id);
+      const funds = now ? fundsOf(now) : 'UNPROVEN';
+      if (funds === 'HELD') return { transactionId };
+      logger.error(
+        `Order ${order.id}: its obligation ${transactionId} is ${now?.status ?? 'not found as its own'} ` +
+          `at economic-service (funds ${funds}); the hold is not adopted`,
+      );
+      throw ApplicationFailure.nonRetryable(
+        `economic-service does not hold order ${order.id}'s obligation now (funds ${funds})`,
+        'OBLIGATION_NOT_HELD',
+      );
+    });
   }
 
   return {
@@ -657,8 +771,8 @@ export function createActivities(deps: ActivityDependencies) {
      * answer: adopting that id recorded FUNDS_HELD and published
      * ORDER_FUNDS_HELD for money back with the buyer (review of #334
      * round 3, F2). So whatever the step answers is checked against the
-     * obligation as economic-service has it now, outside the step's record,
-     * on every attempt. Not HELD: a non-retryable `OBLIGATION_NOT_HELD`, and
+     * obligation as economic-service has it now, before recording a new answer
+     * and on every replay. Not HELD: a non-retryable `OBLIGATION_NOT_HELD`, and
      * the workflow's recovery (`findObligation`) names the status and stops.
      * HELD from a release too old to say whether it is proven: retryable, and
      * that recovery waits for one that can (`heldProofUnavailable`).
@@ -671,7 +785,7 @@ export function createActivities(deps: ActivityDependencies) {
      */
     async createObligation(orderId: string, holdNotAfter?: string): Promise<HeldResult> {
       // The hold's intent, keyed by the order (#836 r1 R2): a create that times out may
-      // commit after the saga stopped looking, so only its own answer, a refusal proving
+      // commit after the saga stopped looking, so only a verified hold, a refusal proving
       // it held nothing, or a lookup that finds the obligation (`findObligation`) ends it.
       // An empty lookup, the order's terminal status or the record's age never does: a
       // create delayed before its claim can still commit, and economic-service's
@@ -683,12 +797,13 @@ export function createActivities(deps: ActivityDependencies) {
       // never goes, and nothing could close it again. A count with no record after it (the
       // opening failed, or was superseded) is a send that never left: it only keeps a
       // later refusal from being proof.
-      const sending: { opening?: Opening } = {};
+      let opening: Opening | undefined;
       const held = await economicStep(orderId, 'createObligation', async (order) => {
-        if (order.economicTransactionId) {
+        if (order.economicTransactionId != null) {
           // A retry after the call succeeded but the recording did not. The
           // obligation exists; do not create a second one.
-          return { transactionId: order.economicTransactionId };
+          opening = await openCall(orderId, 'createObligation', orderId);
+          return verifyHold(orderId, order.economicTransactionId);
         }
         // An attempt that outlived its worker's timeout, running on past the end of the
         // saga's wait: nobody would read its answer. Not proof: the saga learns nothing.
@@ -724,7 +839,7 @@ export function createActivities(deps: ActivityDependencies) {
         }
         const deadline = claim.holdNotAfter;
         const sent = await openCall(orderId, 'createObligation', orderId);
-        sending.opening = sent;
+        opening = sent;
 
         const sentAt = Date.now();
         const transaction = await deps.economic
@@ -792,35 +907,14 @@ export function createActivities(deps: ActivityDependencies) {
             }
             throw proven ? provenIfListed(refusal) : refusal;
           });
-        return { transactionId: transaction.id };
+        return verifyHold(orderId, transaction.id);
       });
-      // Answered. An answer without a send of this attempt (the id already on the order,
-      // the step's own record) still answers the record an earlier attempt opened.
-      await confirmCall(
-        orderId,
-        'createObligation',
-        orderId,
-        sending.opening ?? (await openCall(orderId, 'createObligation', orderId)),
-      );
-      await asSystemFor(orderId, async (order) => {
-        const now = await deps.economic.readObligation({
-          orderId: order.id,
-          transactionId: held.transactionId,
-          buyerOrganizationId: order.buyerOrganizationId,
-          correlationId: order.correlationId,
-        });
-        if (now && heldProofMissing(now)) throw heldProofUnavailable(order.id, now.id);
-        const funds = now ? fundsOf(now) : 'UNPROVEN';
-        if (funds === 'HELD') return;
-        logger.error(
-          `Order ${order.id}: its obligation ${held.transactionId} is ${now?.status ?? 'not found as its own'} ` +
-            `at economic-service (funds ${funds}); the hold is not adopted`,
-        );
-        throw ApplicationFailure.nonRetryable(
-          `economic-service does not hold order ${order.id}'s obligation now (funds ${funds})`,
-          'OBLIGATION_NOT_HELD',
-        );
-      });
+      // A recorded step bypassed the callback. Its id is a hint, never proof of a live hold.
+      if (!opening) {
+        opening = await openCall(orderId, 'createObligation', orderId);
+        await verifyHold(orderId, held.transactionId);
+      }
+      await confirmCall(orderId, 'createObligation', orderId, opening);
       return held;
     },
 
@@ -861,8 +955,7 @@ export function createActivities(deps: ActivityDependencies) {
             correlationId: order.correlationId,
           });
           if (found.length === 0) return null;
-          const terms = obligationTermsOf(order);
-          const own = found.find((transaction) => termsDiffer(terms, transaction).length === 0);
+          const own = found.find((transaction) => holdDifferences(order, transaction).length === 0);
           if (own) {
             // The order's own obligation exists, whatever its status: no create
             // for this order is in doubt any more (#836 r1 R2). A row on other
@@ -884,7 +977,7 @@ export function createActivities(deps: ActivityDependencies) {
             return { notHeld: true, transactionId: own.id, status: own.status, funds };
           }
           const differ = [
-            ...new Set(found.flatMap((transaction) => termsDiffer(terms, transaction))),
+            ...new Set(found.flatMap((transaction) => holdDifferences(order, transaction))),
           ];
           logger.error(
             `Order ${order.id}: economic-service holds ${found.length} obligation(s) naming it on ` +
@@ -1079,25 +1172,35 @@ export function createActivities(deps: ActivityDependencies) {
             buyerOrganizationId: order.buyerOrganizationId,
             correlationId: order.correlationId,
           });
-          return {
-            settlementId: settlement.settlementId,
-            commissionAmountMinor: settlement.commissionAmountMinor,
-            netAmountMinor: settlement.netAmountMinor,
-          };
+          if (
+            settlement?.transactionId !== transactionId ||
+            settlement.grossAmountMinor !== order.totalAmountMinor ||
+            settlement.currency !== order.currency
+          ) {
+            throw invalidEvidence('settle');
+          }
+          return settlementResult(
+            settlement.settlementId,
+            settlement.commissionAmountMinor,
+            settlement.netAmountMinor,
+            settlement.grossAmountMinor,
+          );
         },
         {
           transactionId,
+          priorUnanswered: !opening.started,
           // A transaction settles once (`settlement.transaction_id` is unique),
           // and the settlement writes its commission and net onto it: the same
           // three values its answer carried.
           answer: (transaction) => {
-            if (transaction.status === 'SETTLED' && transaction.settlement) {
+            if (transaction.status === 'SETTLED') {
               return {
-                result: {
-                  settlementId: transaction.settlement.id,
-                  commissionAmountMinor: transaction.commissionAmountMinor,
-                  netAmountMinor: transaction.netAmountMinor,
-                },
+                result: settlementResult(
+                  transaction.settlement?.id,
+                  transaction.commissionAmountMinor,
+                  transaction.netAmountMinor,
+                  transaction.grossAmountMinor,
+                ),
               };
             }
             // Not this command's effect, but the reason no attempt of it can
@@ -1168,6 +1271,7 @@ export function createActivities(deps: ActivityDependencies) {
         },
         {
           transactionId,
+          priorUnanswered: inDoubt || !opening.started,
           // Terminal, and only a refund reaches it: the held money is back
           // with the buyer, which is all compensation is for.
           answer: (transaction) =>
@@ -1366,9 +1470,9 @@ export function createActivities(deps: ActivityDependencies) {
      * row and increments a counter, which is what makes an overdue order
      * visible to an operator. Once per reminder, however many attempts it took.
      */
-    async recordReminder(orderId: string): Promise<void> {
+    async recordReminder(orderId: string, expectedStage: ReminderStage): Promise<boolean> {
       const step = currentStep();
-      await asSystemFor(orderId, () => deps.orders.recordReminder(orderId, step));
+      return asSystemFor(orderId, () => deps.orders.recordReminder(orderId, step, expectedStage));
     },
   };
 }

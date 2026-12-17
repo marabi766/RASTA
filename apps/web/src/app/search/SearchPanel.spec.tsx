@@ -1,0 +1,76 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+
+import { SearchPanel } from './SearchPanel';
+import type { SearchEntry } from './match';
+
+const entries: readonly SearchEntry[] = [
+  { id: 'assets', title: 'ماشین‌آلات', href: '/assets', group: 'module' },
+  {
+    id: 'organization',
+    title: 'دهیاری اله‌آباد',
+    href: '/organizations#organization-directory',
+    group: 'organization',
+  },
+];
+
+describe('global search input', () => {
+  it('filters linked results from a labeled search box and announces the count', () => {
+    render(<SearchPanel entries={entries} organizationsAvailable />);
+    const box = screen.getByRole('searchbox', { name: 'نام بخش، سازمان یا شناسهٔ رکورد' });
+
+    expect(screen.getByRole('link', { name: 'ماشین‌آلات' })).toHaveAttribute('href', '/assets');
+    expect(screen.getByRole('link', { name: 'دهیاری اله‌آباد' })).toBeVisible();
+
+    fireEvent.change(box, { target: { value: 'ماشين' } });
+
+    expect(screen.getByText('۱ نتیجه')).toHaveAttribute('aria-live', 'polite');
+    expect(screen.getByRole('link', { name: 'ماشین‌آلات' })).toBeVisible();
+    expect(screen.queryByRole('link', { name: 'دهیاری اله‌آباد' })).not.toBeInTheDocument();
+
+    fireEvent.change(box, { target: { value: 'گزینه ناموجود' } });
+    expect(screen.getByText('نتیجه‌ای پیدا نشد')).toBeVisible();
+  });
+
+  it('links the matching Persian-digit query to the buyer order with its context intact', () => {
+    const href = '/orders/ORD_1001?role=BUYER&ctx=test-tag';
+    const order: SearchEntry = {
+      id: 'order:ORD_1001', title: 'سفارش خرید', group: 'order', identifier: 'ORD_1001', href,
+    };
+    render(<SearchPanel entries={[...entries, order]} organizationsAvailable recordCoverage={[{
+      group: 'order', label: 'سفارش‌های خرید', href: '/orders', state: 'READY', count: 1, limited: false,
+    }]} />);
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'ord۱۰۰۱' } });
+    expect(screen.getByText('۱ نتیجه')).toBeVisible();
+    expect(screen.getByRole('link', { name: /سفارش خرید.*ORD_1001/ })).toHaveAttribute('href', href);
+  });
+
+  it('separates incoming orders from purchases and filters by the supplier reference', () => {
+    const href = '/orders/ORD_2002?role=SUPPLIER&ctx=test-tag';
+    render(<SearchPanel entries={[
+      { id: 'order:ORD_1001', title: 'سفارش خرید', group: 'order', identifier: 'ORD_1001',
+        href: '/orders/ORD_1001?role=BUYER&ctx=test-tag' },
+      { id: 'supplierOrder:ORD_2002', title: 'سفارش دریافتی', group: 'supplierOrder', identifier: 'ORD_2002', href },
+    ]} organizationsAvailable />);
+    expect(screen.getByRole('heading', { name: 'سفارش‌های خرید' })).toBeVisible();
+    expect(screen.getByRole('heading', { name: 'سفارش‌های دریافتی' })).toBeVisible();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'ord۲۰۰۲' } });
+    expect(screen.getByText('۱ نتیجه')).toBeVisible();
+    expect(screen.getByRole('link', { name: /سفارش دریافتی.*ORD_2002/ })).toHaveAttribute('href', href);
+    expect(screen.queryByRole('heading', { name: 'سفارش‌های خرید' })).not.toBeInTheDocument();
+  });
+
+  it('warns when buyer orders are unavailable and keeps other links usable', () => {
+    render(<SearchPanel entries={entries} organizationsAvailable recordCoverage={[{
+      group: 'order', label: 'سفارش‌های خرید', href: '/orders', state: 'UNAVAILABLE', count: 0, limited: false,
+    }]} />);
+    expect(screen.getByRole('alert')).toHaveTextContent('سفارش‌های خرید بارگیری نشد');
+    expect(screen.queryByRole('link', { name: /سفارش/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'ماشین‌آلات' })).toBeVisible();
+  });
+
+  it('keeps module links usable when the organization data is unavailable', () => {
+    render(<SearchPanel entries={[entries[0]!]} organizationsAvailable={false} />);
+    expect(screen.getByRole('alert')).toHaveTextContent('فهرست سازمان‌ها بارگیری نشد');
+    expect(screen.getByRole('link', { name: 'ماشین‌آلات' })).toBeVisible();
+  });
+});

@@ -36,6 +36,8 @@ export type TopUpFormState =
       readonly reason: SessionRefusal | 'CSRF' | 'SUBMISSION' | ProviderRefusal;
     }
   | { readonly kind: 'FORBIDDEN'; readonly correlationId: string }
+  // The key is spent. Only a fresh wallet read can offer another submission.
+  | { readonly kind: 'DECLINED'; readonly correlationId: string }
   | { readonly kind: 'FAILED'; readonly status: number; readonly correlationId: string }
   | (UnconfirmedWriteState & { readonly values?: TopUpFormValues });
 

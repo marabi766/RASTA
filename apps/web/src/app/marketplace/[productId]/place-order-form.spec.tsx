@@ -1,4 +1,5 @@
-import { render } from '@testing-library/react';
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
+import { fireEvent, render, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { formatMoney } from '@/lib/format';
@@ -46,12 +47,27 @@ afterEach(() => {
   pending = false;
 });
 
-function renderForm(state: PlaceOrderFormState = { kind: 'IDLE' }, isPending = false) {
+function renderForm(
+  state: PlaceOrderFormState = { kind: 'IDLE' },
+  isPending = false,
+  firstOffer: Offer = OFFER,
+  supplierName = 'فروشنده یک',
+) {
   currentState = state;
   pending = isPending;
   return render(
     <PlaceOrderForm
-      offers={[OFFER, { ...OFFER, id: 'OFR_2', supplierOrganizationId: 'ORG-DEH-0003' }]}
+      offers={[
+        firstOffer,
+        {
+          ...OFFER,
+          id: 'OFR_2',
+          supplierOrganizationId: 'ORG-DEH-0003',
+          unitPriceMinor: '9007199254740993',
+        },
+      ]}
+      product={{ name: 'فیلتر', sku: 'SKU-1', unit: 'عدد' }}
+      supplierNames={{ 'ORG-DEH-0002': supplierName, 'ORG-DEH-0003': 'فروشنده دو' }}
       offerStamps={Object.fromEntries(
         [OFFER, { ...OFFER, id: 'OFR_2', supplierOrganizationId: 'ORG-DEH-0003' }].map((o) => [
           o.id,
@@ -69,6 +85,139 @@ function renderForm(state: PlaceOrderFormState = { kind: 'IDLE' }, isPending = f
 }
 
 describe('PlaceOrderForm', () => {
+  it('updates the exact estimate and seller when the offer or quantity changes', () => {
+    const { getByRole, container } = renderForm();
+    const summary = within(getByRole('region', { name: 'خلاصهٔ سفارش' }));
+    const select = getByRole('combobox');
+    const quantity = getByRole('textbox');
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+    fireEvent.change(select, { target: { value: 'OFR_1' } });
+    fireEvent.change(quantity, { target: { value: '۳' } });
+    expect(summary.getByText(/فروشنده یک/)).toBeInTheDocument();
+    expect(summary.getByText('SKU-1', { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+    expect(getByRole('region')).toHaveTextContent(/فیلتر.*SKU-1.*عدد/);
+    expect(summary.getByText(`جمع برآوردی: ${formatMoney('900000')}`)).toBeInTheDocument();
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
+    fireEvent.change(select, { target: { value: 'OFR_2' } });
+    expect(summary.getByText(/فروشنده دو/)).toBeInTheDocument();
+    expect(
+      summary.getByText(`جمع برآوردی: ${formatMoney('27021597764222979')}`),
+    ).toBeInTheDocument();
+    expect(container.querySelector('[name*="price" i]')).toBeNull();
+  });
+
+  it('starts native keyboard choices with the shown supplier and isolates mixed-script labels', () => {
+    const { getByRole } = renderForm(undefined, false, OFFER, 'قطعات \u202eAB-12');
+    const option = getByRole('option', { name: /^قطعات AB-12 .*ORG-DEH-0002/ });
+    expect(option).toHaveValue(OFFER.id);
+    fireEvent.change(getByRole('combobox'), { target: { value: OFFER.id } });
+    const summary = within(getByRole('region', { name: 'خلاصهٔ سفارش' }));
+    for (const label of ['قطعات AB-12', 'ORG-DEH-0002', 'فیلتر', 'عدد']) {
+      expect(summary.getByText(label, { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+    }
+  });
+
+  it('describes the order cap even when reported stock is higher and accepts corrected digits', () => {
+    const { getByRole } = renderForm(undefined, false, { ...OFFER, availableQuantity: 2_000_000 });
+    fireEvent.change(getByRole('combobox'), { target: { value: OFFER.id } });
+    const quantity = getByRole('textbox');
+    fireEvent.change(quantity, { target: { value: '۱۰۰۰۰۰۱' } });
+    expect(quantity).toHaveAttribute('aria-invalid', 'true');
+    expect(quantity).toHaveAccessibleDescription(/۲ تا ۱۰۰۰۰۰۰/);
+    expect(getByRole('button')).toBeDisabled();
+    fireEvent.change(quantity, { target: { value: '٠٠٣' } });
+    expect(quantity).not.toHaveAttribute('aria-invalid');
+    expect(getByRole('button')).toBeEnabled();
+    expect(getByRole('region')).toHaveTextContent('تعداد: ۳ عدد');
+  });
+
+  it.each(['0', '1', '16', '1.5', '1000001', ''])(
+    'does not estimate or enable an invalid quantity %s',
+    (quantity) => {
+      const { getByRole, queryByText } = renderForm();
+      fireEvent.change(getByRole('combobox'), { target: { value: 'OFR_1' } });
+      fireEvent.change(getByRole('textbox'), { target: { value: quantity } });
+      expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+      expect(queryByText(/جمع برآوردی:/)).toBeNull();
+    },
+  );
+
+  it.each([
+    ['0', /مبلغ سفارش باید بیشتر از صفر باشد/],
+    [String(MAX_AMOUNT_MINOR / 2n + 1n), /مبلغ حداقل سفارش از سقف مجاز بیشتر است/],
+  ] as const)('blocks an unrecordable total at unit price %s', (unitPriceMinor, reason) => {
+    const { getByRole, getByText, queryByText } = renderForm({ kind: 'IDLE' }, false, {
+      ...OFFER,
+      unitPriceMinor,
+    });
+    fireEvent.change(getByRole('combobox'), { target: { value: OFFER.id } });
+    fireEvent.change(getByRole('textbox'), { target: { value: '۲' } });
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+    expect(queryByText(/جمع برآوردی:/)).toBeNull();
+    expect(getByText(reason)).toBeInTheDocument();
+  });
+
+  it('disables only the supplier whose minimum exceeds the amount limit', () => {
+    const { getAllByRole } = renderForm(undefined, false, {
+      ...OFFER,
+      unitPriceMinor: '5000000000000000000',
+    });
+    const [, unavailable, other] = getAllByRole('option');
+    expect(unavailable).toBeDisabled();
+    expect(unavailable).toHaveTextContent('مبلغ حداقل سفارش از سقف مجاز بیشتر است');
+    expect(other).toBeEnabled();
+  });
+
+  it('accepts the exact maximum after reducing an overflowing quantity', () => {
+    const { getByRole, getByText } = renderForm({ kind: 'IDLE' }, false, {
+      ...OFFER,
+      unitPriceMinor: String(MAX_AMOUNT_MINOR / 7n),
+    });
+    fireEvent.change(getByRole('combobox'), { target: { value: OFFER.id } });
+    expect(getByText('عدد صحیح از ۲ تا ۷ وارد کنید.')).toBeInTheDocument();
+    fireEvent.change(getByRole('textbox'), { target: { value: '8' } });
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+    fireEvent.change(getByRole('textbox'), { target: { value: '7' } });
+    expect(getByText(`جمع برآوردی: ${formatMoney(MAX_AMOUNT_MINOR)}`)).toBeInTheDocument();
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
+  });
+
+  it('withholds the estimate when the offer price is invalid', () => {
+    const { getByRole, getByText, queryByText } = renderForm({ kind: 'IDLE' }, false, {
+      ...OFFER,
+      unitPriceMinor: '1.5',
+    });
+    fireEvent.change(getByRole('combobox'), { target: { value: 'OFR_1' } });
+    fireEvent.change(getByRole('textbox'), { target: { value: '3' } });
+    expect(getByText(/قیمت یا اطلاعات پیشنهاد معتبر نیست/)).toBeInTheDocument();
+    expect(queryByText(/جمع برآوردی:/)).toBeNull();
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+  });
+
+  it.each([
+    { availableQuantity: 0 },
+    { availableQuantity: 1 },
+    { minimumQuantity: 1_000_001, availableQuantity: 2_000_000 },
+  ])('disables an offer with no permitted quantity %j', (limits) => {
+    const { getAllByRole } = renderForm({ kind: 'IDLE' }, false, { ...OFFER, ...limits });
+    const [, unavailable, other] = getAllByRole('option');
+    expect(unavailable).toBeDisabled();
+    expect(unavailable).toHaveTextContent('تعداد مجاز برای سفارش ندارد');
+    expect(other).toBeEnabled();
+  });
+
+  it('does not offer the refused missing offer again but allows another', () => {
+    const { getByRole, getByText } = renderForm({
+      kind: 'NOT_FOUND',
+      submissionId: SUBMISSION,
+      values: { offerId: 'OFR_1', quantity: '3', offerStamp: 'stamp-OFR_1' },
+    });
+    expect(getByText(/این پیشنهاد در دسترس نیست؛/)).toBeInTheDocument();
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+    fireEvent.change(getByRole('combobox'), { target: { value: 'OFR_2' } });
+    expect(getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
+  });
+
   it('carries the CSRF token and the submission id, and no price field', () => {
     const { container } = renderForm();
     expect(container.querySelector('[name="csrf"]')).toHaveValue(CSRF);
@@ -98,9 +247,11 @@ describe('PlaceOrderForm', () => {
     expect(container.querySelector('select[name="offerId"]')).toHaveValue('');
   });
 
-  it('says the order is placed only at the price shown, and that no bank is connected', () => {
+  it('confirms the displayed price and delivery terms and says no bank is connected', () => {
     const { container } = renderForm();
-    expect(container.textContent).toMatch(/فقط با همان قیمتی ثبت می‌شود که در این صفحه می‌بینید/);
+    expect(container).toHaveTextContent(
+      'فقط با قیمت و زمان تحویلی که در این صفحه می‌بینید ثبت می‌شود',
+    );
     expect(container.textContent).not.toMatch(/ممکن است با آنچه در این\s*صفحه خوانده‌اید فرق کند/);
     expect(container.textContent).toMatch(/به بانک واقعی وصل\s*نیست/);
     expect(container.textContent).toMatch(/شبیه‌سازی/);
@@ -118,7 +269,27 @@ describe('PlaceOrderForm', () => {
       message: null,
     });
     expect(getByText('تعداد باید دست‌کم ۱ باشد')).toBeInTheDocument();
-    expect(container.querySelector('[name="quantity"]')).toHaveAttribute('aria-invalid', 'true');
+    const quantity = within(container).getByRole('textbox');
+    expect(quantity).toHaveAttribute('aria-invalid', 'true');
+    fireEvent.change(quantity, { target: { value: '۲' } });
+    expect(quantity).not.toHaveAttribute('aria-invalid');
+    expect(container).not.toHaveTextContent('تعداد باید دست‌کم ۱ باشد');
+  });
+
+  it('clears the rejected choice and checks the replacement offer’s limits', () => {
+    const { getByRole } = renderForm({
+      kind: 'INVALID',
+      submissionId: SUBMISSION,
+      values: { offerId: 'OFR_1', quantity: '1', offerStamp: 'stamp-OFR_1' },
+      fieldErrors: { offerId: 'پیشنهاد را انتخاب کنید' },
+      message: null,
+    });
+    const select = getByRole('combobox');
+    expect(select).toHaveAccessibleDescription('پیشنهاد را انتخاب کنید');
+    fireEvent.change(select, { target: { value: 'OFR_2' } });
+    expect(select).not.toHaveAttribute('aria-invalid');
+    expect(getByRole('textbox')).toHaveAccessibleDescription(/۲ تا ۱۵/);
+    expect(getByRole('button')).toBeDisabled();
   });
 
   it('keeps the person’s choice after a refusal — the select-reset pattern', () => {
@@ -175,7 +346,7 @@ describe('PlaceOrderForm', () => {
 
   it('says the provider could not be read and nothing was sent when the action withheld it (PR 361 r4)', () => {
     const { getByText, queryByText } = renderForm({ kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' });
-    expect(getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(getByText('درخواست ارسال نشد')).toBeInTheDocument();
     expect(getByText(/فرستاده نشد و چیزی تغییر نکرد/)).toBeInTheDocument();
     expect(queryByText(/این درخواست معتبر شناخته نشد/)).not.toBeInTheDocument();
   });

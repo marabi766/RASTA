@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { runUnscoped } from '@rasta/nest-common';
+import { getOrganizationId, RastaError, runUnscoped } from '@rasta/nest-common';
 import { Prisma, type NotificationIntent } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import {
@@ -8,6 +8,7 @@ import {
   INGEST_TRANSACTION_TIMEOUT_MS,
 } from '../config/operation-budgets';
 import { newId, type IntentInput } from '../intake/intake';
+import { rulesForProfile, type ActiveRules } from '../rules/rules';
 import type { RenderedInApp } from '../rules/render';
 import { applyQuietHours } from '../channels/quiet-hours';
 import { DISCARD_REASONS, SUPPRESSION_REASONS } from '../observability/metrics';
@@ -111,6 +112,18 @@ export class LeaseLostError extends Error {
   }
 }
 
+type IntentClaim = Pick<NotificationIntent, 'id' | 'claimToken'>;
+
+function pendingClaimWhere({
+  id,
+  claimToken,
+}: IntentClaim): Prisma.NotificationIntentWhereInput | null {
+  // Prisma can omit undefined filters, and null would match unclaimed intents.
+  // Check for whitespace without changing the token used for exact comparison.
+  if (typeof claimToken !== 'string' || claimToken.trim().length === 0) return null;
+  return { id, claimToken, status: 'PENDING' };
+}
+
 const IN_APP = 'IN_APP' as const;
 const EMAIL = 'EMAIL' as const;
 /** In-app delivery is a database insert: one attempt, no retry ladder. */
@@ -124,6 +137,18 @@ const IN_APP_MAX_ATTEMPTS = 1;
 export const EMAIL_MAX_ATTEMPTS = 6;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** A partial insert must roll back the fenced DISPATCHED update as well. */
+async function insertDispatchBatch<Row>(
+  rows: Row[],
+  insert: (data: Row[]) => Promise<Prisma.BatchPayload>,
+): Promise<void> {
+  if (rows.length === 0) return;
+  const { count } = await insert(rows);
+  if (count !== rows.length) {
+    throw RastaError.internal('Unexpected notification dispatch insertion count');
+  }
+}
 
 /**
  * Bounds on the two transactions, stated rather than inherited.
@@ -144,7 +169,15 @@ const DISPATCH_TRANSACTION = {
 
 @Injectable()
 export class NotificationRepository {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly activeRuleKeys: string[];
+
+  constructor(
+    private readonly prisma: PrismaService,
+    rules: ActiveRules = rulesForProfile(),
+  ) {
+    // Filter both queues before LIMIT so paused work cannot starve enabled rules.
+    this.activeRuleKeys = Array.from(rules.values(), (rule) => rule.ruleKey);
+  }
 
   // =========================================================================
   // Ingest — the consumer's write
@@ -172,14 +205,7 @@ export class NotificationRepository {
       // if a later position on the same stream already produced an intent for
       // this subject, this event describes an older state of it.
       if (intent.sourceStreamSeq !== null && (await this.isStale(tx, intent))) {
-        await tx.notificationIntent.create({
-          data: {
-            ...toIntentRow(intent),
-            status: 'DISCARDED',
-            terminalReason: DISCARD_REASONS.STALE_STREAM_SEQ,
-            nextResolutionAt: null,
-          },
-        });
+        await this.createIntent(tx, intent, 'DISCARDED');
         return { kind: 'DISCARDED_STALE' };
       }
 
@@ -209,22 +235,15 @@ export class NotificationRepository {
       // each of the four window tests below and could decide them
       // inconsistently.
       //
-      // Separately, and deliberately left alone here: `expiresAt` below is the
-      // *application* clock, while the window test (`expires_at <= now()`) and
-      // the constraint's second half (`first_seen_at < expires_at`) read the
-      // *database* clock. The two only disagree by clock skew, and
-      // NOTIFICATION_DEDUPE_RETENTION_DAYS is an integer of at least 1, so a
-      // violation would need the application to be a full day behind the
-      // database. That is a latent coupling, not this defect — the row that
-      // failed had seen_count 2, the repeat branch, which does not write
-      // `expires_at` at all. Computing it in SQL would remove the coupling and
-      // is worth doing on its own, with its own tests.
-      const expiresAt = new Date(Date.now() + dedupeRetentionDays * DAY_MS);
+      // Start expiry from the same transaction time as first_seen_at on
+      // insert and reopen (EXCLUDED.expires_at). A fixed 24 hours keeps
+      // retention independent of daylight-saving changes in the session zone.
       const decided = await tx.$queryRaw<{ fresh: boolean; seen_count: number }[]>`
         INSERT INTO "notification_dedupe"
           ("dedupe_key", "organization_id", "intent_id", "first_seen_at", "last_seen_at", "seen_count", "expires_at")
         VALUES
-          (${intent.dedupeKey}, ${intent.organizationId}, ${intent.id}, now(), now(), 1, ${expiresAt})
+          (${intent.dedupeKey}, ${intent.organizationId}, ${intent.id}, now(), now(), 1,
+           now() + ${dedupeRetentionDays} * INTERVAL '24 hours')
         ON CONFLICT ("dedupe_key") DO UPDATE SET
           -- GREATEST, not bare now() -- see the note above this statement.
           "last_seen_at"  = GREATEST("notification_dedupe"."last_seen_at", now()),
@@ -236,30 +255,72 @@ export class NotificationRepository {
                                  THEN EXCLUDED."intent_id" ELSE "notification_dedupe"."intent_id" END,
           "expires_at"    = CASE WHEN "notification_dedupe"."expires_at" <= now()
                                  THEN EXCLUDED."expires_at" ELSE "notification_dedupe"."expires_at" END
+        WHERE "notification_dedupe"."organization_id" = EXCLUDED."organization_id"
         RETURNING ("intent_id" = ${intent.id}) AS "fresh", "seen_count"
       `;
 
       const decision = decided[0];
       if (!decision) {
-        throw new Error('The dedupe upsert returned no row, which ON CONFLICT DO UPDATE cannot do');
+        // A cross-tenant collision skips the update and RETURNING. Roll back the event marker too.
+        throw RastaError.internal(
+          'Notification dedupe window did not match the incoming organization',
+        );
       }
       if (!decision.fresh) {
         return { kind: 'DEDUPED', seenCount: decision.seen_count };
       }
 
-      await tx.notificationIntent.create({
-        data: {
-          ...toIntentRow(intent),
-          status: 'PENDING',
-          // Null means "due now". The worker's clock is the database's, never
-          // this process's: a host clock a few tens of milliseconds ahead of
-          // PostgreSQL (PROJECT_MEMORY § 30) would otherwise leave a fresh
-          // intent invisible to the next tick.
-          nextResolutionAt: null,
-        },
-      });
+      await this.createIntent(tx, intent, 'PENDING');
       return { kind: 'CREATED' };
     }, INGEST_TRANSACTION);
+  }
+
+  private async createIntent(
+    tx: ExtendedPrismaClient,
+    intent: IntentInput,
+    status: 'PENDING' | 'DISCARDED',
+  ): Promise<void> {
+    const terminalReason = status === 'DISCARDED' ? DISCARD_REASONS.STALE_STREAM_SEQ : null;
+    const created = await tx.notificationIntent.create({
+      data: {
+        ...toIntentRow(intent),
+        status,
+        terminalReason,
+        // Null makes a pending intent due immediately by the database clock.
+        nextResolutionAt: null,
+      },
+      select: {
+        id: true,
+        organizationId: true,
+        sourceEventId: true,
+        sourceEventName: true,
+        sourceTopic: true,
+        sourcePartitionKey: true,
+        sourceStreamSeq: true,
+        dedupeKey: true,
+        status: true,
+        terminalReason: true,
+        nextResolutionAt: true,
+      },
+    });
+
+    // Reject inside the transaction so the event marker cannot suppress a retry.
+    if (
+      !created ||
+      created.id !== intent.id ||
+      created.organizationId !== intent.organizationId ||
+      created.sourceEventId !== intent.sourceEventId ||
+      created.sourceEventName !== intent.sourceEventName ||
+      created.sourceTopic !== intent.sourceTopic ||
+      created.sourcePartitionKey !== intent.sourcePartitionKey ||
+      created.sourceStreamSeq !== intent.sourceStreamSeq ||
+      created.dedupeKey !== intent.dedupeKey ||
+      created.status !== status ||
+      created.terminalReason !== terminalReason ||
+      created.nextResolutionAt !== null
+    ) {
+      throw RastaError.internal('Unexpected notification intent creation result');
+    }
   }
 
   private async isStale(tx: ExtendedPrismaClient, intent: IntentInput): Promise<boolean> {
@@ -299,11 +360,14 @@ export class NotificationRepository {
     return runUnscoped(
       'the resolution worker claims due intents across tenants; each is processed in its own tenant context',
       async () => {
-        const claimed = await this.prisma.client.$queryRaw<{ id: string }[]>`
+        const claimed = await this.prisma.client.$queryRaw<
+          { id: string; organizationId: string; claimToken: string }[]
+        >`
           WITH "candidates" AS (
-            SELECT "id"
+            SELECT "id", "organization_id"
               FROM "notification_intent"
              WHERE "status" = 'PENDING'
+               AND "rule_key" = ANY(${this.activeRuleKeys}::text[])
                AND ("next_resolution_at" IS NULL OR "next_resolution_at" <= now())
                AND ("claim_expires_at" IS NULL OR "claim_expires_at" <= now())
              ORDER BY "next_resolution_at" ASC NULLS FIRST, "created_at" ASC
@@ -317,11 +381,15 @@ export class NotificationRepository {
                  "updated_at"       = now()
             FROM "candidates"
            WHERE "i"."id" = "candidates"."id"
-          RETURNING "i"."id"
+             AND "i"."organization_id" = "candidates"."organization_id"
+          RETURNING "i"."id", "i"."organization_id" AS "organizationId",
+                    "i"."claim_token" AS "claimToken"
         `;
         if (claimed.length === 0) return [];
+        // A successor may have reclaimed or completed an intent since the UPDATE.
+        // Match each issued token with its own intent and tenant on reload.
         return this.prisma.client.notificationIntent.findMany({
-          where: { id: { in: claimed.map((row) => row.id) } },
+          where: { status: 'PENDING', OR: claimed },
           orderBy: [{ nextResolutionAt: { sort: 'asc', nulls: 'first' } }, { createdAt: 'asc' }],
         });
       },
@@ -333,12 +401,14 @@ export class NotificationRepository {
    * lost its lease changes nothing.
    */
   async deferResolution(
-    intent: Pick<NotificationIntent, 'id' | 'claimToken'>,
+    intent: IntentClaim,
     errorClass: string,
     nextResolutionAt: Date,
   ): Promise<boolean> {
+    const where = pendingClaimWhere(intent);
+    if (!where) return false;
     const result = await this.prisma.client.notificationIntent.updateMany({
-      where: { id: intent.id, claimToken: intent.claimToken, status: 'PENDING' },
+      where,
       data: {
         resolutionAttempts: { increment: 1 },
         lastResolutionError: errorClass,
@@ -352,12 +422,11 @@ export class NotificationRepository {
   }
 
   /** Terminal, by decision: nobody is entitled, and the row says so. */
-  async suppress(
-    intent: Pick<NotificationIntent, 'id' | 'claimToken'>,
-    reason: string,
-  ): Promise<boolean> {
+  async suppress(intent: IntentClaim, reason: string): Promise<boolean> {
+    const where = pendingClaimWhere(intent);
+    if (!where) return false;
     const result = await this.prisma.client.notificationIntent.updateMany({
-      where: { id: intent.id, claimToken: intent.claimToken, status: 'PENDING' },
+      where,
       data: {
         status: 'SUPPRESSED',
         terminalReason: reason,
@@ -417,13 +486,15 @@ export class NotificationRepository {
     emailTemplate: { key: string; version: number } | null;
   }): Promise<DispatchSummary> {
     const { intent, recipients, rendered } = input;
+    const where = pendingClaimWhere(intent);
+    if (!where) throw new LeaseLostError(intent.id);
     const now = new Date();
     const failure = 'errorClass' in rendered ? rendered : null;
     const content = 'errorClass' in rendered ? null : rendered;
 
     return this.prisma.transaction(async (tx) => {
       const fenced = await tx.notificationIntent.updateMany({
-        where: { id: intent.id, claimToken: intent.claimToken, status: 'PENDING' },
+        where,
         data: {
           status: 'DISPATCHED',
           resolvedAt: now,
@@ -634,14 +705,10 @@ export class NotificationRepository {
         }
       }
 
-      if (resolutions.length > 0) {
-        await tx.recipientResolution.createMany({ data: resolutions });
-        await tx.notificationDelivery.createMany({ data: deliveries });
-        await tx.deliveryAttempt.createMany({ data: attempts });
-      }
-      if (inApp.length > 0) {
-        await tx.inAppNotification.createMany({ data: inApp });
-      }
+      await insertDispatchBatch(resolutions, (data) => tx.recipientResolution.createMany({ data }));
+      await insertDispatchBatch(deliveries, (data) => tx.notificationDelivery.createMany({ data }));
+      await insertDispatchBatch(attempts, (data) => tx.deliveryAttempt.createMany({ data }));
+      await insertDispatchBatch(inApp, (data) => tx.inAppNotification.createMany({ data }));
 
       return {
         deliveries: deliveries.length,
@@ -682,12 +749,20 @@ export class NotificationRepository {
     return runUnscoped(
       'the mail worker claims due deliveries across tenants; each is sent in its own tenant context',
       async () => {
-        const claimed = await this.prisma.client.$queryRaw<{ id: string }[]>`
+        const claimed = await this.prisma.client.$queryRaw<
+          Pick<SendableDelivery, 'id' | 'organizationId' | 'claimToken'>[]
+        >`
           WITH "candidates" AS (
-            SELECT "id"
+            SELECT "id", "organization_id"
               FROM "notification_delivery"
              WHERE "channel" = 'EMAIL'
                AND "status" IN ('QUEUED', 'SENDING')
+               AND EXISTS (
+                 SELECT 1 FROM "notification_intent" AS "i"
+                  WHERE "i"."id" = "notification_delivery"."intent_id"
+                    AND "i"."organization_id" = "notification_delivery"."organization_id"
+                    AND "i"."rule_key" = ANY(${this.activeRuleKeys}::text[])
+               )
                AND ("next_attempt_at" IS NULL OR "next_attempt_at" <= now())
                AND ("claim_expires_at" IS NULL OR "claim_expires_at" <= now())
              ORDER BY "next_attempt_at" ASC NULLS FIRST, "created_at" ASC
@@ -702,9 +777,17 @@ export class NotificationRepository {
                  "updated_at"       = now()
             FROM "candidates"
            WHERE "d"."id" = "candidates"."id"
-          RETURNING "d"."id"
+             AND "d"."organization_id" = "candidates"."organization_id"
+          RETURNING "d"."id", "d"."organization_id" AS "organizationId",
+                    "d"."claim_token" AS "claimToken"
         `;
         if (claimed.length === 0) return [];
+
+        // A takeover between statements must never hand this worker its successor's token.
+        const leases = claimed.map(
+          ({ id, organizationId, claimToken }) =>
+            Prisma.sql`(${id}, ${organizationId}, ${claimToken})`,
+        );
 
         // The address and the locale come from the resolution snapshot, joined
         // here rather than looked up from identity: the snapshot is what this
@@ -729,13 +812,50 @@ export class NotificationRepository {
                  "i"."correlation_id"   AS "correlationId"
             FROM "notification_delivery" AS "d"
             JOIN "notification_intent" AS "i" ON "i"."id" = "d"."intent_id"
+             AND "i"."organization_id" = "d"."organization_id"
             LEFT JOIN "recipient_resolution" AS "r"
               ON "r"."intent_id" = "d"."intent_id" AND "r"."user_id" = "d"."user_id"
-           WHERE "d"."id" IN (${Prisma.join(claimed.map((row) => row.id))})
+             AND "r"."organization_id" = "d"."organization_id"
+           WHERE "d"."status" = 'SENDING'
+             AND ("d"."id", "d"."organization_id", "d"."claim_token") IN (${Prisma.join(leases)})
            ORDER BY "d"."next_attempt_at" ASC NULLS FIRST, "d"."created_at" ASC
         `;
       },
     );
+  }
+
+  /**
+   * Lock before testing expiry so a concurrent claimant cannot leave us
+   * renewing a stale snapshot. A busy row is ineligible for this send.
+   * Settlement still fences on the original token after SMTP submission.
+   */
+  async renewMailClaim(
+    delivery: Pick<SendableDelivery, 'organizationId' | 'id' | 'claimToken'>,
+    leaseSeconds: number,
+  ): Promise<boolean> {
+    if (getOrganizationId() !== delivery.organizationId) return false;
+    const rows = await this.prisma.client.$queryRaw<{ id: string }[]>`
+      WITH "candidate" AS (
+        SELECT "id" AS "delivery_id", "organization_id" AS "tenant_id",
+               "claim_expires_at" AS "expires_at"
+          FROM "notification_delivery"
+         WHERE "organization_id" = ${delivery.organizationId}
+           AND "id" = ${delivery.id}
+           AND "channel" = 'EMAIL'
+           AND "status" = 'SENDING'
+           AND "claim_token" = ${delivery.claimToken}
+           FOR UPDATE SKIP LOCKED
+      )
+      UPDATE "notification_delivery" AS "d"
+         SET "claim_expires_at" = clock_timestamp() + make_interval(secs => ${leaseSeconds}),
+             "updated_at" = clock_timestamp()
+        FROM "candidate"
+       WHERE "d"."organization_id" = "candidate"."tenant_id"
+         AND "d"."id" = "candidate"."delivery_id"
+         AND "candidate"."expires_at" > clock_timestamp()
+      RETURNING "id"
+    `;
+    return rows.length === 1 && rows[0]?.id === delivery.id;
   }
 
   /**
@@ -772,7 +892,12 @@ export class NotificationRepository {
       const settled = await this.resolveTerminal(input, attemptNo);
 
       const fenced = await tx.notificationDelivery.updateMany({
-        where: { id: delivery.id, claimToken: delivery.claimToken, status: 'SENDING' },
+        where: {
+          id: delivery.id,
+          organizationId: delivery.organizationId,
+          claimToken: delivery.claimToken,
+          status: 'SENDING',
+        },
         data: {
           status: settled.status,
           attemptCount: attemptNo,
@@ -789,9 +914,10 @@ export class NotificationRepository {
       });
       if (fenced.count !== 1) throw new LeaseLostError(delivery.id);
 
-      await tx.deliveryAttempt.create({
+      const attemptId = newId('attempt');
+      const created = await tx.deliveryAttempt.create({
         data: {
-          id: newId('attempt'),
+          id: attemptId,
           deliveryId: delivery.id,
           organizationId: delivery.organizationId,
           attemptNo,
@@ -801,6 +927,23 @@ export class NotificationRepository {
           finishedAt: input.finishedAt,
         },
       });
+
+      // Roll back the fenced update before any outbox write if the attempt is unconfirmed.
+      if (
+        !created ||
+        created.id !== attemptId ||
+        created.organizationId !== delivery.organizationId ||
+        created.deliveryId !== delivery.id ||
+        created.attemptNo !== attemptNo ||
+        created.outcome !== input.outcome ||
+        created.errorClass !== input.errorClass ||
+        !(created.startedAt instanceof Date) ||
+        created.startedAt.getTime() !== input.startedAt.getTime() ||
+        !(created.finishedAt instanceof Date) ||
+        created.finishedAt.getTime() !== input.finishedAt.getTime()
+      ) {
+        throw RastaError.internal('Unexpected notification attempt creation result');
+      }
 
       if (input.publish) await input.publish(tx);
       return settled.reported;
@@ -835,9 +978,20 @@ export class NotificationRepository {
   ): Promise<{ startMinute: number; endMinute: number; timezone: string } | null> {
     const row = await this.prisma.client.notificationQuietHours.findUnique({
       where: { organizationId_userId: { organizationId, userId } },
-      select: { startMinute: true, endMinute: true, timezone: true },
+      select: {
+        organizationId: true,
+        userId: true,
+        startMinute: true,
+        endMinute: true,
+        timezone: true,
+      },
     });
-    return row ?? null;
+    // Only a confirmed miss permits delivery without a window. Failed reads defer.
+    if (row === null) return null;
+    if (!row || row.organizationId !== organizationId || row.userId !== userId) {
+      throw RastaError.internal('Unexpected quiet window recipient');
+    }
+    return { startMinute: row.startMinute, endMinute: row.endMinute, timezone: row.timezone };
   }
 
   /** Hands a claimed delivery back untouched — a deferral is not an attempt. */

@@ -4,10 +4,11 @@ import type { OpenAPIObject } from '@nestjs/swagger';
 import request from 'supertest';
 import { ulid } from 'ulid';
 import { buildProcurementOpenApiDocument, formatDocument } from '../src/openapi/document';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { actor, buyer, client, key, startApi, TestClock, type ApiHarness } from './api-helpers';
 import { cleanup, newOrganizationId, newProductId } from './helpers';
 import { responseSchemaOf, validateBody } from './openapi-body';
-import { kekEnvironment } from './rfq-helpers';
+import { kekEnvironment, stubIssuerMembership } from './rfq-helpers';
 import { startSupplierStub, type SupplierStub } from './supplier-stub';
 
 /**
@@ -39,9 +40,16 @@ describe('the published OpenAPI contract (real application)', () => {
   let supplier: SupplierStub;
 
   beforeAll(async () => {
-    supplier = await startSupplierStub({ slowMs: 1500 });
+    supplier = await startSupplierStub({
+      slowMs: 1500,
+      now: (): Promise<Date> => clock.now(api.prisma.client),
+    });
     api = await startApi(
       {
+        RASTA_PROVINCE_PROFILE: JSON.stringify({
+          provinceId: 'test',
+          modules: ['procurement', 'rfq'],
+        }),
         PROCUREMENT_AGGREGATION_WINDOW_HOURS: '168',
         PROCUREMENT_AGGREGATION_MIN_QUANTITY: '0',
         PROCUREMENT_AGGREGATION_SHORTFALL_POLICY: 'EXTEND',
@@ -51,6 +59,7 @@ describe('the published OpenAPI contract (real application)', () => {
       },
       { clock },
     );
+    stubIssuerMembership(api);
     document = buildProcurementOpenApiDocument(api.app);
   });
 
@@ -294,6 +303,18 @@ describe('the published OpenAPI contract (real application)', () => {
     documentedAs('GET', RFQ, await other.rfq(rfqId));
     documentedAs('GET', RFQ, await as.rfq(missing.rfq));
 
+    const unavailable = jest
+      .spyOn(api.get(OpeningMemberships), 'read')
+      .mockRejectedValue(new Error('offline'));
+    try {
+      documentedAs('GET', RFQS, await as.rfqs('?side=BUYER'));
+      documentedAs('GET', RFQ, await as.rfq(rfqId));
+      documentedAs('POST', CLOSE, await issuer.closeRfq(rfqId));
+      documentedAs('POST', CANCEL_RFQ, await issuer.cancelRfq(rfqId, 1));
+    } finally {
+      unavailable.mockRestore();
+    }
+
     const closePath = `${RFQS}/${rfqId}/close`;
     documentedAs('POST', CLOSE, await issuer.closeRfq(rfqId));
     documentedAs('POST', CLOSE, await issuer.post(closePath, {}, 'short'));
@@ -323,7 +344,7 @@ describe('the published OpenAPI contract (real application)', () => {
     documentedAs('POST', CANCEL_RFQ, await issuer.cancelRfq(rfqId, 3));
 
     // A quotation (plan PR 8), on an RFQ whose deadline the database clock has not reached.
-    const PUT_QUOTATION = '/v1/rfqs/{id}/quotations/mine';
+    const QUOTATION_PATH = '/v1/rfqs/{id}/quotations/mine';
     const WITHDRAW_QUOTATION = '/v1/rfqs/{id}/quotations/mine/withdraw';
     const quotedProduct = newProductId();
     clock.set(new Date('2031-01-01T08:00:00.000Z'));
@@ -351,6 +372,17 @@ describe('the published OpenAPI contract (real application)', () => {
     supplier.set(down!, 'DOWN');
     supplier.set(slow!, 'SLOW');
     const quotationPath = `${RFQS}/${quotedRfq}/quotations/mine`;
+    const readAs = (organizationId: string, roles = ['SUPPLIER']) =>
+      anonymous()
+        .get(quotationPath)
+        .set('authorization', 'Bearer ' + actor(organizationId, roles));
+    documentedAs('GET', QUOTATION_PATH, await anonymous().get(quotationPath));
+    documentedAs('GET', QUOTATION_PATH, await readAs(quoting!, ['FLEET_MANAGER']));
+    documentedAs('GET', QUOTATION_PATH, await readAs(supplier.organization()));
+    const empty = await readAs(quoting!);
+    expect(empty.status).toBe(204);
+    expect(empty.text).toBe('');
+    provoked.add('GET ' + QUOTATION_PATH + ' 204');
     const putAs = (organizationId: string | null, body: object, rfq = quotedRfq, k = key()) => {
       const sent = anonymous().put(`${RFQS}/${rfq}/quotations/mine`).set('idempotency-key', k);
       return (
@@ -362,23 +394,26 @@ describe('the published OpenAPI contract (real application)', () => {
     const quotation = (unitPriceMinor = '1000') => ({
       content: { unitPriceMinor, answers: [{ criterionCode: 'Q', answer: 'good' }] },
     });
-    documentedAs('PUT', PUT_QUOTATION, await putAs(quoting!, { content: {} }));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(null, quotation()));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, { content: {} }));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(null, quotation()));
     documentedAs(
       'PUT',
-      PUT_QUOTATION,
+      QUOTATION_PATH,
       await anonymous()
         .put(quotationPath)
         .set('authorization', `Bearer ${buyer(a)}`)
         .set('idempotency-key', key())
         .send(quotation()),
     );
-    documentedAs('PUT', PUT_QUOTATION, await putAs(quoting!, quotation(), missing.rfq));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(quoting!, quotation('9223372036854775807')));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(down!, quotation()));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(slow!, quotation()));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(quoting!, quotation()));
-    documentedAs('PUT', PUT_QUOTATION, await putAs(quoting!, quotation()));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, quotation(), missing.rfq));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, quotation('9223372036854775807')));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(down!, quotation()));
+    documentedAs('PUT', QUOTATION_PATH, await putAs(slow!, quotation()));
+    const submitted = documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, quotation()));
+    expect((await readAs(quoting!)).body).toEqual(submitted.body);
+    expect((await readAs(quoting!, ['FLEET_MANAGER'])).status).toBe(403);
+    expect((await readAs(supplier.organization())).status).toBe(404);
+    documentedAs('PUT', QUOTATION_PATH, await putAs(quoting!, quotation()));
 
     const withdrawAs = (organizationId: string | null, body: object, rfq = quotedRfq) => {
       const sent = anonymous()
@@ -407,8 +442,29 @@ describe('the published OpenAPI contract (real application)', () => {
       await withdrawAs(quoting!, { expectedRevision: 1 }, missing.rfq),
     );
     documentedAs('POST', WITHDRAW_QUOTATION, await withdrawAs(quoting!, { expectedRevision: 5 }));
+    const withdrawn = documentedAs(
+      'POST',
+      WITHDRAW_QUOTATION,
+      await withdrawAs(quoting!, { expectedRevision: 1 }),
+    );
     documentedAs('POST', WITHDRAW_QUOTATION, await withdrawAs(quoting!, { expectedRevision: 1 }));
-    documentedAs('POST', WITHDRAW_QUOTATION, await withdrawAs(quoting!, { expectedRevision: 1 }));
+    clock.set(new Date('2031-01-11T08:00:00.000Z'));
+    // Withdrawal does not restore buyer access to the RFQ or a page containing it.
+    const bidder = client(api, actor(a, ['ORGANIZATION_ADMIN'], { memberships: [quoting!] }));
+    for (const denied of [
+      await bidder.rfq(quotedRfq),
+      await bidder.rfqs('?side=BUYER'),
+      await bidder.closeRfq(quotedRfq),
+    ]) {
+      expect(denied.status).toBe(403);
+      expect(denied.body.details).toMatchObject([{ code: 'CONFLICT_OF_INTEREST' }]);
+      expect(denied.text).not.toContain(quoting!);
+    }
+    const recovered = documentedAs('GET', QUOTATION_PATH, await readAs(quoting!));
+    expect(recovered.status).toBe(200);
+    expect(recovered.body).toEqual(withdrawn.body);
+    expect(recovered.headers['cache-control']).toContain('no-store');
+    expect((await readAs(down!)).status).toBe(204);
     clock.set(null);
 
     expect(problems).toEqual([]);

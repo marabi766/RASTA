@@ -16,6 +16,7 @@ const ANSWER = {
   id: DOC,
   organizationId: ORG,
   status: 'REGISTERED',
+  documentClass: 'INSURANCE_POLICY',
   ownerResourceType: 'Asset',
   ownerResourceId: 'AST_1',
   // Fields the lookup does not read stay out of what it returns.
@@ -69,6 +70,7 @@ describe('DocumentLookupClient', () => {
       id: DOC,
       organizationId: ORG,
       status: 'REGISTERED',
+      documentClass: 'INSURANCE_POLICY',
       ownerResourceType: 'Asset',
       ownerResourceId: 'AST_1',
     });
@@ -82,6 +84,16 @@ describe('DocumentLookupClient', () => {
     expect(calls[0]!.headers['x-internal-token']).toBe('service-token');
     expect(Object.keys(calls[0]!.headers)).not.toContain('x-organization-id');
   });
+
+  it.each(['OTHER', 'CONTRACT'])(
+    'preserves the document class %s without a default',
+    async (documentClass) => {
+      const { lookup } = client(() => json(200, { ...ANSWER, documentClass }));
+      const found = await lookup.find(DOC, ORG);
+      expect(found).not.toBeNull();
+      expect(found?.documentClass).toBe(documentClass);
+    },
+  );
 
   it('encodes the id into the path, so an id with a slash cannot address another endpoint', async () => {
     const { lookup, calls } = client(() => json(404, { code: 'NOT_FOUND', message: 'x' }));
@@ -108,6 +120,10 @@ describe('DocumentLookupClient', () => {
     ['a 503', () => json(503, { code: 'UPSTREAM_UNAVAILABLE', message: 'x' })],
     ['a 200 that is not JSON', () => new Response('not json', { status: 200 })],
     ['a 200 with the wrong shape', () => json(200, { id: DOC })],
+    ['a 200 without a class', () => json(200, { ...ANSWER, documentClass: undefined })],
+    ['an empty class', () => json(200, { ...ANSWER, documentClass: '' })],
+    ['a null class', () => json(200, { ...ANSWER, documentClass: null })],
+    ['a non-string class', () => json(200, { ...ANSWER, documentClass: ['INSURANCE_POLICY'] })],
     ['a 200 with an unknown status', () => json(200, { ...ANSWER, status: 'ARCHIVED' })],
     ['a 200 about another document', () => json(200, { ...ANSWER, id: 'DOC_OTHER' })],
     ['a 204', () => new Response(null, { status: 204 })],

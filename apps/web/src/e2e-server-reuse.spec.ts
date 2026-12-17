@@ -15,6 +15,8 @@ import net, { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { EnvValidationError, loadProvinceProfile, type ProvinceProfile } from '@rasta/config';
+
 import { OWNED_MARKER, serverStart } from '../e2e/server-reuse';
 import { webServers } from '../e2e/web-servers';
 
@@ -291,6 +293,60 @@ describe('own-server.mjs (the suite’s only way to start a server locally)', ()
     expect(run.exit()).toBe(1);
     expect(run.stderr()).toContain('a process that could not be identified');
     expect(run.has('ran')).toBe(false);
+  });
+});
+
+describe.each([false, true])('Playwright province profiles (ci=%s)', (ci) => {
+  function launchProfile(env: Record<string, string>): ProvinceProfile {
+    return loadProvinceProfile({ NODE_ENV: 'production', ...env });
+  }
+
+  beforeEach(() => {
+    jest.replaceProperty(process, 'env', { ...process.env });
+    delete process.env.RASTA_PROVINCE_PROFILE;
+    delete process.env.WEB_LIVE_STACK_E2E;
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('starts both offline portals with a valid fixture profile without setting a global default', () => {
+    const [portal, gateway, layout] = webServers(ci);
+    const profile = launchProfile(portal.env);
+    expect(profile.modules).toEqual(expect.arrayContaining(['parts', 'procurement', 'rfq']));
+    expect(launchProfile(layout.env)).toEqual(profile);
+    expect(gateway.env).not.toHaveProperty('RASTA_PROVINCE_PROFILE');
+    expect(process.env.RASTA_PROVINCE_PROFILE).toBeUndefined();
+  });
+
+  it('preserves a parts-only override verbatim on both portals', () => {
+    const override = '{ "provinceId": "fixture-parts", "modules": ["parts"] }';
+    process.env.RASTA_PROVINCE_PROFILE = override;
+    const [portal, , layout] = webServers(ci);
+    for (const server of [portal, layout]) {
+      expect(server.env.RASTA_PROVINCE_PROFILE).toBe(override);
+      expect(launchProfile(server.env).modules).toEqual(['parts']);
+    }
+  });
+
+  it.each(['', '{', JSON.stringify({ provinceId: 'fixture', modules: ['rfq'] })])(
+    'leaves invalid override %# for startup to reject on both portals',
+    (override) => {
+      process.env.RASTA_PROVINCE_PROFILE = override;
+      const [portal, , layout] = webServers(ci);
+      for (const server of [portal, layout]) {
+        expect(server.env.RASTA_PROVINCE_PROFILE).toBe(override);
+        expect(() => launchProfile(server.env)).toThrow(EnvValidationError);
+      }
+    },
+  );
+
+  it('keeps the explicit profile requirement for a live-stack portal', () => {
+    process.env.WEB_LIVE_STACK_E2E = 'true';
+    const [portal, , layout] = webServers(ci);
+    expect(() => launchProfile(portal.env)).toThrow(EnvValidationError);
+    expect(() => launchProfile(layout.env)).not.toThrow();
   });
 });
 

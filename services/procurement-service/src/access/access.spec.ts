@@ -18,6 +18,7 @@ function env(overrides: NodeJS.ProcessEnv = {}): ProcurementEnv {
     OIDC_AUDIENCE: 'rasta-api',
     INTERNAL_TOKEN_SECRET: ['only', 'this', 'spec', 'reads', 'it'].join('-').padEnd(40, '-'),
     DATABASE_URL: 'postgresql://u:p@localhost:5433/rasta_procurement?schema=public',
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['procurement', 'rfq'] }),
     ...overrides,
   });
 }
@@ -48,6 +49,11 @@ function outcome(access: ProcurementAccess, overrides: Partial<RequestContext>) 
 
 describe('ProcurementAccess.assertBuyer', () => {
   const access = new ProcurementAccess(env());
+
+  it('refuses direct buyer access without procurement even for an administrator', () => {
+    const off = new ProcurementAccess(env({ RASTA_PROVINCE_PROFILE: undefined }));
+    expect(outcome(off, { roles: ['ORGANIZATION_ADMIN'] })).toEqual({ code: 'FORBIDDEN' });
+  });
 
   it.each([['PROCUREMENT_USER'], ['ORGANIZATION_ADMIN']])(
     'lets %s of the buyer’s own organization act, for that organization only',
@@ -122,6 +128,14 @@ describe('ProcurementAccess.assertRfqIssuer (cancelling an aggregation, ADR-070 
     expect(issuer(access, overrides as Partial<RequestContext>)).toEqual({ code });
   });
 
+  it('excludes suppliers even alongside an issuer grant or explicitly configured as issuers', () => {
+    const configured = new ProcurementAccess(env({ PROCUREMENT_RFQ_ISSUER_ROLES: 'SUPPLIER' }));
+    expect(issuer(access, { roles: ['ORGANIZATION_ADMIN', 'SUPPLIER'] })).toEqual({
+      code: 'FORBIDDEN',
+    });
+    expect(issuer(configured, { roles: ['SUPPLIER'] })).toEqual({ code: 'FORBIDDEN' });
+  });
+
   it('follows its own configuration, apart from the demand roles', () => {
     const configured = new ProcurementAccess(
       env({ PROCUREMENT_RFQ_ISSUER_ROLES: 'PROCUREMENT_USER' }),
@@ -188,6 +202,22 @@ describe('ProcurementAccess on an RFQ (ADR-070 § 3, § 10; plan PR 6)', () => {
     const configured = new ProcurementAccess(env({ PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP' }));
     expect(supplierSide(configured, ['SUPPLIER'])).toEqual({ value: false });
     expect(supplierSide(configured, ['WORKSHOP'])).toEqual({ value: true });
+  });
+
+  it('applies quotation exclusions even alongside a configured supplier role', () => {
+    const configured = new ProcurementAccess(env({ PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP' }));
+    const mixed = { roles: ['UNION_ADMIN', 'WORKSHOP'] };
+    const allowed = { value: { organizationId: ORG } };
+    expect(attempt({ roles: ['SUPPLIER'] }, () => access.assertQuotationSupplier())).toEqual(
+      allowed,
+    );
+    expect(attempt({ roles: ['WORKSHOP'] }, () => configured.assertQuotationSupplier())).toEqual(
+      allowed,
+    );
+    expect(attempt(mixed, () => configured.assertRfqSupplierReader())).toEqual(allowed);
+    expect(attempt(mixed, () => configured.assertQuotationSupplier())).toEqual({
+      code: 'FORBIDDEN',
+    });
   });
 
   it('lists the buyer’s RFQs by the read roles, judged first', () => {

@@ -425,6 +425,11 @@ describe('shipments', () => {
       const dispatched = await owner.dispatch(first.body.id, {}, d);
       expect((await owner.dispatch(first.body.id, {}, d)).body).toEqual(dispatched.body);
       expect(await trackingRows(first.body.id)).toHaveLength(2);
+      expect((await owner.deliver(first.body.id)).status).toBe(200);
+      const afterDelivery = await owner.createShipment(warehouseId, consignee, {}, k);
+      expect(afterDelivery.status).toBe(201);
+      expect(afterDelivery.body).toEqual(first.body);
+      expect(await outboxOf(a)).toHaveLength(3);
     });
 
     it('never applies a key twice, even after its record expired (the domain backstop)', async () => {

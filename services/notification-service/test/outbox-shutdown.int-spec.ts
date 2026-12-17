@@ -15,7 +15,6 @@ import {
   type PurgePublishedBatch,
   type TokenVerifier,
 } from '@rasta/nest-common';
-import { ulid } from 'ulid';
 import { AppModule } from '../src/app.module';
 import { ENV } from '../src/tokens';
 import { loadNotificationEnv, SERVICE_NAME, type NotificationEnv } from '../src/config/env';
@@ -23,7 +22,7 @@ import { DispatcherConsumer } from '../src/intake/dispatcher.consumer';
 import { NotificationRepository } from '../src/notification/notification.repository';
 import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PrismaOutboxStore } from '../src/outbox/outbox.store';
-import { databaseUrl, MAINTENANCE_TOPIC, maintenanceDue, newOrganizationId } from './helpers';
+import { databaseUrl, INSURANCE_TOPIC, inspectionExpiring, newOrganizationId } from './helpers';
 
 /**
  * The shutdown path through the real `AppModule` (follow-up to #247).
@@ -135,13 +134,8 @@ class FakeKafkaConsumer {
   }
 }
 
-/** A due-soon reminder, as maintenance-service publishes it: a rule claims it. */
-const dueSoon = (): Buffer =>
-  Buffer.from(
-    JSON.stringify(
-      maintenanceDue({ organizationId: newOrganizationId(), scheduleId: `MSC_${ulid()}` }),
-    ),
-  );
+const inspectionReminder = (): Buffer =>
+  Buffer.from(JSON.stringify(inspectionExpiring(newOrganizationId())));
 
 interface Probe {
   /** Every relay claim, by its place in the order of events (`nextEvent`), taken as it is issued. */
@@ -412,7 +406,7 @@ describe('notification-service shutdown: relay, purge, workers and consumer by o
   it('ends a dispatcher ingest that never returns by the shared budget: exit 0, its event not committed (Codex r1 on #276)', async () => {
     const booted = await boot({ endlessRows: false, publishHangs: false, mailHangs: false });
     app = booted.app;
-    void booted.kafka.deliver(MAINTENANCE_TOPIC, '61', dueSoon());
+    void booted.kafka.deliver(INSURANCE_TOPIC, '61', inspectionReminder());
     await waitFor(() => booted.probe.ingests === 1, 'the dispatcher to ingest');
 
     const closed = await closeLikeMain(app, booted.env);
@@ -440,7 +434,7 @@ describe('notification-service shutdown: relay, purge, workers and consumer by o
       ingestGate,
     });
     app = booted.app;
-    const delivered = booted.kafka.deliver(MAINTENANCE_TOPIC, '62', dueSoon());
+    const delivered = booted.kafka.deliver(INSURANCE_TOPIC, '62', inspectionReminder());
     await waitFor(() => booted.probe.ingests === 1, 'the dispatcher to ingest');
 
     const closed = await closeLikeMain(app, booted.env);
@@ -461,7 +455,7 @@ describe('notification-service shutdown: relay, purge, workers and consumer by o
     app = booted.app;
     const purge = app.get(OutboxPurgeScheduler);
     void purge.runOnce();
-    void booted.kafka.deliver(MAINTENANCE_TOPIC, '63', dueSoon());
+    void booted.kafka.deliver(INSURANCE_TOPIC, '63', inspectionReminder());
     await waitFor(
       () =>
         booted.probe.publishes === 1 &&

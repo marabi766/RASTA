@@ -1,5 +1,7 @@
 import { createRequire } from 'node:module';
 
+import discovery from './discovery-pages.cjs';
+
 const { uploadMaxBytes } = createRequire(import.meta.url)('./upload-limit.cjs');
 const uploadCeiling = uploadMaxBytes(process.env.WEB_UPLOAD_MAX_BYTES);
 
@@ -14,6 +16,10 @@ const uploadCeiling = uploadMaxBytes(process.env.WEB_UPLOAD_MAX_BYTES);
  * scanning, and gives nothing back.
  */
 const nextConfig = {
+  // Only advertise discovery in a build that contains both ends of its links.
+  env: {
+    WEB_HAS_DISCOVERY_PAGES: String(discovery.hasDiscoveryPages),
+  },
   reactStrictMode: true,
   poweredByHeader: false,
   experimental: {

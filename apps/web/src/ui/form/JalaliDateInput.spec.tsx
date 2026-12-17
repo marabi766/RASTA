@@ -1,5 +1,5 @@
 import { axe } from 'jest-axe';
-import { act, fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 
 import { renderInDirection } from '@/test/directions';
 
@@ -18,61 +18,88 @@ function form(type: 'date' | 'datetime-local', defaultValue = '') {
   );
 }
 
+const field = () => screen.getByLabelText('تاریخ') as HTMLInputElement;
+const owner = () => screen.getByRole('form', { name: 'فرم' }) as HTMLFormElement;
+const submitted = () => new FormData(owner()).get('when');
+
 describe('JalaliDateInput', () => {
-  it('keeps the native control, its name and its value', () => {
+  it('renders the Gregorian default in Jalali and submits its canonical value once', () => {
     renderInDirection(form('date', '2026-09-18'), 'rtl');
-    const input = screen.getByLabelText('تاریخ') as HTMLInputElement;
-    expect(input).toHaveAttribute('type', 'date');
-    expect(input).toHaveAttribute('name', 'when');
-    expect(input.value).toBe('2026-09-18');
+
+    expect(field()).toHaveValue('۱۴۰۵/۰۶/۲۷');
+    expect([...new FormData(owner()).entries()]).toEqual([['when', '2026-09-18']]);
   });
 
-  it('names the format in Persian and shows the chosen day in Jalali', () => {
-    renderInDirection(form('date'), 'rtl');
-    expect(screen.getByText(/تاریخ را میلادی و به قالب مرورگر وارد کنید/)).toBeInTheDocument();
-    expect(screen.getByTestId('jalali-echo')).toHaveTextContent('تاریخی انتخاب نشده است');
+  it.each(['۱۴۰۳/۱۲/۳۰', '١٤٠٣/١٢/٣٠', '1403/12/30'])(
+    'accepts a real leap day entered as %s',
+    (value) => {
+      renderInDirection(form('date'), 'rtl');
+      fireEvent.change(field(), { target: { value } });
 
-    fireEvent.change(screen.getByLabelText('تاریخ'), { target: { value: '2026-09-18' } });
-    expect(screen.getByTestId('jalali-echo')).toHaveTextContent('معادل شمسی: ۲۷ شهریور ۱۴۰۵');
+      expect(field()).toBeValid();
+      expect(submitted()).toBe('2025-03-20');
+    },
+  );
+
+  it.each(['۱۴۰۴/۱۲/۳۰', '۱۴۰۵/۰۷/۳۱', '۱۴۰۵/۱۳/۰۱', '۱۴۰۵/۰۱/۰۰'])(
+    'blocks submission of impossible date %s even when the date is optional',
+    (value) => {
+      renderInDirection(form('date'), 'rtl');
+      fireEvent.change(field(), { target: { value } });
+
+      expect(owner().checkValidity()).toBe(false);
+      expect(submitted()).toBe('');
+    },
+  );
+
+  it('keeps a wall-clock reading in Tehran and validates the clock separately', () => {
+    renderInDirection(form('datetime-local', '2026-09-19T01:00'), 'rtl');
+    expect(field()).toHaveValue('۱۴۰۵/۰۶/۲۸ ۰۱:۰۰');
+    expect(submitted()).toBe('2026-09-19T01:00');
+
+    fireEvent.change(field(), { target: { value: '۱۴۰۵/۰۶/۲۸ ۲۳:۵۹:۴۲' } });
+    expect(submitted()).toBe('2026-09-19T23:59:42');
+
+    fireEvent.change(field(), { target: { value: '۱۴۰۵/۰۶/۲۸ ۲۴:۰۰' } });
+    expect(owner().checkValidity()).toBe(false);
   });
 
-  it('starts from the form’s own default (a refused form comes back with its value)', () => {
-    renderInDirection(form('date', '2026-03-21'), 'rtl');
-    expect(screen.getByTestId('jalali-echo')).toHaveTextContent('۱ فروردین ۱۴۰۵');
+  it('lets a user select a Jalali year, month and day with labeled controls', async () => {
+    renderInDirection(form('date', '2025-03-20'), 'rtl');
+    const calendar = screen.getByText('انتخاب از تقویم شمسی').closest('details')!;
+    calendar.open = true;
+
+    const year = await screen.findByLabelText('سال');
+    fireEvent.change(year, { target: { value: '1404' } });
+    expect(screen.queryByRole('option', { name: '۳۰' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'اعمال تاریخ' }));
+    expect(field()).toHaveFocus();
+    expect(field()).toHaveValue('۱۴۰۴/۱۲/۲۹');
+    expect(submitted()).toBe('2026-03-20');
+    expect(calendar.open).toBe(false);
   });
 
-  it('reads a date-time in Tehran time', () => {
-    renderInDirection(form('datetime-local'), 'rtl');
-    expect(screen.getByText(/ساعت را به وقت تهران/)).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText('تاریخ'), { target: { value: '2026-09-19T01:00' } });
-    expect(screen.getByTestId('jalali-echo')).toHaveTextContent('۱۴۰۵/۰۶/۲۸ ۰۱:۰۰');
-  });
-
-  it('shows nothing for an emptied value and follows a form reset', async () => {
+  it('resets both the displayed and submitted values with the parent form', async () => {
     renderInDirection(form('date', '2026-09-18'), 'rtl');
-    const input = screen.getByLabelText('تاریخ');
-    fireEvent.change(input, { target: { value: '' } });
-    expect(screen.getByTestId('jalali-echo')).toHaveTextContent('تاریخی انتخاب نشده است');
+    fireEvent.change(field(), { target: { value: '' } });
+    expect(submitted()).toBe('');
 
-    fireEvent.change(input, { target: { value: '2026-12-31' } });
-    await act(async () => {
-      (screen.getByRole('form', { name: 'فرم' }) as HTMLFormElement).reset();
-      await new Promise((done) => setTimeout(done, 5));
-    });
-    expect(screen.getByTestId('jalali-echo')).toHaveTextContent('۲۷ شهریور ۱۴۰۵');
+    await act(async () => owner().reset());
+
+    expect(field()).toHaveValue('۱۴۰۵/۰۶/۲۷');
+    expect(submitted()).toBe('2026-09-18');
   });
 
-  it('ties the format line and the echo to the control for a screen reader', () => {
-    renderInDirection(form('date'), 'rtl');
-    const input = screen.getByLabelText('تاریخ');
-    const described = (input.getAttribute('aria-describedby') ?? '').split(' ');
-    // The field's own hint, the format line, the echo.
-    expect(described).toHaveLength(3);
-    for (const id of described) expect(document.getElementById(id)).not.toBeNull();
-  });
-
-  it('has no accessibility violations', async () => {
+  it('ties the field hint and format to the control and has no axe violations', async () => {
     const { container } = renderInDirection(form('date', '2026-09-18'), 'rtl');
+    const described = (field().getAttribute('aria-describedby') ?? '').split(' ');
+    expect(described).toHaveLength(2);
+    for (const id of described) expect(document.getElementById(id)).not.toBeNull();
+
+    const calendar = screen.getByText('انتخاب از تقویم شمسی').closest('details')!;
+    calendar.open = true;
+    await waitFor(() => expect(screen.getByLabelText('ماه')).toBeVisible());
     expect(await axe(container)).toHaveNoViolations();
   });
 });

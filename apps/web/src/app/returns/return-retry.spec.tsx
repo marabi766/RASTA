@@ -1,7 +1,10 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import type { ReactNode } from 'react';
 
+import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { REASON_FIELD, quantityField } from '@/lib/return-fields';
+import { parseReturnRequest, returnRequestFormValues } from '@/lib/return-request';
 import {
   clearUnresolvedReturn,
   markReturnsOpen,
@@ -12,8 +15,20 @@ import {
   type ReplayStamp,
   type ReturnScope,
 } from '@/lib/unresolved-return';
-import { LINE_A, LINE_B, ORDER_ID, RETURN_ID } from '@/test/return-fixtures';
+import { currentSession } from '@/server/current-session';
+import { callGateway } from '@/server/gateway';
+import {
+  BUYER,
+  COMPLETED_ORDER,
+  LINE_A,
+  LINE_B,
+  ORDER_ID,
+  REQUESTED,
+  RETURN_ID,
+} from '@/test/return-fixtures';
+import { actingAccessToken } from '@/test/session-token';
 
+import OrderPage from '../orders/[id]/page';
 import { ReturnCommandForm } from './ReturnCommandForm';
 import { ReturnCommands } from './ReturnCommands';
 import type { ReturnFormState } from './return-form-state';
@@ -21,8 +36,8 @@ import { OTHER_PERSON, bindingOf, keyFor } from '@/test/unresolved-binding';
 
 /**
  * The unconfirmed path with the real `useActionState` — the statement and
- * dispute retry specs, for the return commands; only the actions and
- * `/auth/session` are scripted:
+ * dispute retry specs, for the return commands. The order page reads a
+ * synthetic buyer session and gateway responses. Writes and `/auth/session` are scripted:
  *
  * - a request is remembered **before** it is sent, with the body it sends, and
  *   a reload finds it and offers no fresh request form (a request under a
@@ -38,6 +53,16 @@ import { OTHER_PERSON, bindingOf, keyFor } from '@/test/unresolved-binding';
 
 const request = jest.fn<Promise<ReturnFormState>, [string, ReturnFormState, FormData]>();
 const command = jest.fn<Promise<ReturnFormState>, [string, ReturnFormState, FormData]>();
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
+    WEB_MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
+    WEB_RETURN_REPLAY_MARGIN_SECONDS: 60,
+  }),
+}));
 jest.mock('./return-actions', () => ({
   submitReturnRequest: (o: string, p: ReturnFormState, f: FormData) => request(o, p, f),
   submitReturnCommand: (r: string, p: ReturnFormState, f: FormData) => command(r, p, f),
@@ -138,6 +163,89 @@ afterEach(() => {
 });
 
 describe('a return request sent and not confirmed', () => {
+  it('distinguishes identical lines on a completed order and retries only the second line at its remaining limit', async () => {
+    jest.mocked(currentSession).mockResolvedValueOnce({
+      subject: 'USR_TEST',
+      username: 'test',
+      organizationId: BUYER,
+      accessToken: actingAccessToken(BUYER, ['PROCUREMENT_USER'], { sub: 'USR_TEST' }),
+      accessTokenExpiresAt: 2_000_000_000,
+      refreshToken: 'test-refresh',
+      csrfToken: 'test-csrf',
+      issuedAt: 1_900_000_000,
+    });
+    const [first, second] = COMPLETED_ORDER.lines;
+    const order = {
+      ...COMPLETED_ORDER,
+      totalAmountMinor: '178000000',
+      lines: [
+        first,
+        { ...first, id: second.id, productId: second.productId, offerId: second.offerId },
+      ],
+    };
+    const previous = {
+      ...REQUESTED,
+      lines: [
+        ...REQUESTED.lines,
+        { orderLineId: LINE_B, productId: second.productId, quantity: 3 },
+      ],
+    };
+    jest
+      .mocked(callGateway)
+      .mockResolvedValueOnce({ data: order, correlationId: 'order-test' })
+      .mockResolvedValueOnce({
+        data: { items: [previous], nextCursor: null },
+        correlationId: 'returns-test',
+      })
+      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure-test' });
+    const page = await OrderPage({
+      params: Promise.resolve({ id: ORDER_ID }),
+      searchParams: Promise.resolve({}),
+    });
+    const { children } = page.props as { children: ReactNode };
+    render(<>{children}</>);
+    const quantity = (product: string, offer: string) =>
+      screen.getByRole('textbox', {
+        name: `تعداد بازگشتی — شن و ماسه شناسهٔ محصول ${product} شناسهٔ پیشنهاد ${offer}`,
+      });
+    const target = quantity('PRD_B', 'OFR_B');
+    for (const field of [quantity('PRD_A', 'OFR_A'), target]) {
+      expect(field).toHaveAccessibleDescription('فروخته‌شده: ۱۰ · قابل بازگشت: ۷');
+    }
+    const reason = 'هفت کیسه از شن رسیده خیس بود.';
+    fireEvent.change(screen.getByRole('textbox', { name: 'دلیل بازگشت' }), {
+      target: { value: reason },
+    });
+    fireEvent.change(target, { target: { value: '۸' } });
+    await submit(target.closest('form'));
+    expect(request).not.toHaveBeenCalled();
+    expect(quantity('PRD_B', 'OFR_B')).toHaveAccessibleDescription(/حداکثر ۷ واحد/);
+
+    request.mockRejectedValue(lostResponse());
+    const corrected = quantity('PRD_B', 'OFR_B');
+    fireEvent.change(corrected, { target: { value: '۷' } });
+    await submit(corrected.closest('form'));
+    const retry = await screen.findByRole('button', { name: 'ارسال دوبارهٔ همین درخواست' });
+    await submit(retry.closest('form'));
+
+    expect(request).toHaveBeenCalledTimes(2);
+    const original = request.mock.calls[0]![2];
+    for (const [orderId, , form] of request.mock.calls) {
+      expect(orderId).toBe(ORDER_ID);
+      expect(form.get(CSRF_FIELD)).toBe('test-csrf');
+      expect(parseReturnRequest(returnRequestFormValues(form), null)).toEqual({
+        ok: true,
+        body: { reason, lines: [{ orderLineId: LINE_B, quantity: 7 }] },
+      });
+    }
+    const replay = request.mock.calls[1]![2];
+    expect(replay.has(quantityField(LINE_A))).toBe(false);
+    for (const field of [SUBMISSION_FIELD, REPLAY_FIELD]) {
+      expect(original.get(field)).toBeTruthy();
+      expect(replay.get(field)).toBe(original.get(field));
+    }
+  });
+
   it('is remembered before it leaves, with the body it sends', async () => {
     let seenWhileSending: Record<string, unknown> | null = null;
     request.mockImplementation(async () => {

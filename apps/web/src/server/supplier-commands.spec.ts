@@ -313,11 +313,29 @@ const S = session();
 
 describe('what is sent to the gateway', () => {
   const OK = { id: 'SUP_1' };
+  const previous = {
+    id: 'SSP_A',
+    suspendedAt: '2026-10-20T08:00:00.000Z',
+    reinstatedAt: '2026-10-21T08:00:00.000Z',
+    open: false,
+  };
+  const opened = {
+    id: 'SSP_B',
+    suspendedAt: '2026-10-22T08:00:00.000Z',
+    reinstatedAt: null,
+    open: true,
+    reason: 'private',
+  };
+  const lifted = { ...opened, open: false, reinstatedAt: '2026-10-23T08:00:00.000Z' };
+  const suspended = { ...OK, status: 'SUSPENDED', suspensions: [previous, opened] };
+  const active = { ...OK, status: 'ACTIVE', suspensions: [lifted, previous] };
 
   const CALLS: readonly {
     name: string;
     path: string;
     body: unknown;
+    decision?: 'APPROVED' | 'REJECTED';
+    receipt?: typeof suspended | typeof active;
     run: (impl: typeof fetch) => Promise<{ kind: string }>;
   }[] = [
     {
@@ -341,18 +359,21 @@ describe('what is sent to the gateway', () => {
     },
     {
       name: 'approve',
+      decision: 'APPROVED',
       path: '/v1/suppliers/SUP_1/qualifications/QUA_1/approve',
       body: { note: 'خوب' },
       run: (impl) => approveQualification(S, 'SUP_1', 'QUA_1', { note: 'خوب' }, impl),
     },
     {
       name: 'reject',
+      decision: 'REJECTED',
       path: '/v1/suppliers/SUP_1/qualifications/QUA_1/reject',
       body: { reason: 'دلیل کافی نیست' },
       run: (impl) => rejectQualification(S, 'SUP_1', 'QUA_1', { reason: 'دلیل کافی نیست' }, impl),
     },
     {
       name: 'suspend',
+      receipt: suspended,
       path: '/v1/suppliers/SUP_1/suspend',
       body: { reason: 'شکایت تکراری', latestSuspensionId: 'SSP_A' },
       run: (impl) =>
@@ -360,6 +381,7 @@ describe('what is sent to the gateway', () => {
     },
     {
       name: 'reinstate',
+      receipt: active,
       path: '/v1/suppliers/SUP_1/reinstate',
       body: { reason: 'شکایت برطرف شد', suspensionId: 'SSP_B' },
       run: (impl) =>
@@ -370,9 +392,16 @@ describe('what is sent to the gateway', () => {
   it.each(CALLS)(
     '$name: POSTs the body to $path with the bearer token and no Idempotency-Key',
     async (call) => {
-      const { impl, seen } = gateway(200, OK);
+      const answer = call.decision
+        ? { id: 'QUA_1', state: call.decision, decisionNote: 'private' }
+        : (call.receipt ?? OK);
+      const { impl, seen } = gateway(200, answer);
       const result = await call.run(impl);
-      expect(result.kind).toBe('CREATED');
+      expect(result).toEqual({
+        kind: 'CREATED',
+        data: { id: answer.id },
+        correlationId: expect.any(String),
+      });
       expect(seen).toHaveLength(1);
       expect(seen[0]!.url).toBe(`http://gateway.test:3000${call.path}`);
       expect(seen[0]!.method).toBe('POST');
@@ -382,9 +411,195 @@ describe('what is sent to the gateway', () => {
     },
   );
 
-  it('encodes the supplier and qualification ids into the path', async () => {
-    const { impl, seen } = gateway(200, OK);
-    await approveQualification(S, '../x?y', 'a/b', {}, impl);
+  const suspend = CALLS.find((call) => call.name === 'suspend')!;
+  const reinstate = CALLS.find((call) => call.name === 'reinstate')!;
+  const oldest = {
+    ...previous,
+    id: 'SSP_Z',
+    suspendedAt: '2026-10-19T08:00:00.000Z',
+    reinstatedAt: '2026-10-20T11:30:00.000+03:30',
+  };
+  it.each([
+    { call: suspend, receipt: suspended, target: opened },
+    { call: reinstate, receipt: active, target: lifted },
+  ])('$call.name accepts shuffled, touching episodes', async ({ call, receipt, target }) => {
+    const { impl, seen } = gateway(200, {
+      ...receipt,
+      suspensions: [target, oldest, { ...previous, reinstatedAt: target.suspendedAt }],
+    });
+    expect(await call.run(impl)).toEqual({
+      kind: 'CREATED',
+      data: OK,
+      correlationId: expect.any(String),
+    });
+    expect(seen).toHaveLength(1);
+  });
+
+  it('uses the service id order for a zero-duration episode at the same instant', async () => {
+    const instant = {
+      ...previous,
+      suspendedAt: opened.suspendedAt,
+      reinstatedAt: opened.suspendedAt,
+    };
+    const { impl } = gateway(200, { ...suspended, suspensions: [opened, instant] });
+    expect((await suspend.run(impl)).kind).toBe('CREATED');
+  });
+
+  it('accepts equal fractional boundaries in different zones and precisions', async () => {
+    const { impl } = gateway(200, {
+      ...active,
+      suspensions: [
+        { ...lifted, suspendedAt: '2026-10-22T08:00:00.00001Z' },
+        { ...previous, reinstatedAt: '2026-10-22T11:30:00.000010+03:30' },
+      ],
+    });
+    expect((await reinstate.run(impl)).kind).toBe('CREATED');
+  });
+
+  const overlapping = { ...oldest, reinstatedAt: '2026-10-20T11:30:00.001+03:30' };
+  const intervening = { ...previous, id: 'SSP_X', suspendedAt: previous.reinstatedAt };
+  const later = { ...lifted, id: 'SSP_C', suspendedAt: lifted.reinstatedAt };
+  it.each<[string, typeof suspend, unknown]>([
+    [
+      'sub-millisecond overlap',
+      suspend,
+      {
+        ...suspended,
+        suspensions: [{ ...previous, reinstatedAt: '2026-10-22T08:00:00.000001Z' }, opened],
+      },
+    ],
+    [
+      'overlap before the baseline',
+      suspend,
+      { ...suspended, suspensions: [previous, opened, overlapping] },
+    ],
+    [
+      'overlap before the lifted episode',
+      reinstate,
+      { ...active, suspensions: [overlapping, lifted, previous] },
+    ],
+    ['substituted supplier', suspend, { ...suspended, id: 'SUP_2' }],
+    ['wrong status', suspend, { ...suspended, status: 'ACTIVE' }],
+    ['id alone', suspend, OK],
+    ['empty history', suspend, { ...suspended, suspensions: [] }],
+    ['missing baseline', suspend, { ...suspended, suspensions: [opened] }],
+    ['no open episode', suspend, { ...suspended, suspensions: [previous, lifted] }],
+    ['reopened baseline', suspend, { ...suspended, suspensions: [{ ...opened, id: previous.id }] }],
+    [
+      'blank episode id',
+      suspend,
+      { ...suspended, suspensions: [previous, { ...opened, id: ' ' }] },
+    ],
+    [
+      'open episode with lift time',
+      suspend,
+      { ...suspended, suspensions: [previous, { ...lifted, open: true }] },
+    ],
+    [
+      'two open episodes',
+      suspend,
+      { ...suspended, suspensions: [previous, opened, { ...opened, id: 'SSP_C' }] },
+    ],
+    [
+      'intervening suspension',
+      suspend,
+      { ...suspended, suspensions: [previous, intervening, opened] },
+    ],
+    ['later closed episode', suspend, { ...suspended, suspensions: [previous, opened, later] }],
+    [
+      'duplicate baseline id',
+      suspend,
+      { ...suspended, suspensions: [previous, { ...opened, id: previous.id }] },
+    ],
+    [
+      'open episode predates baseline',
+      suspend,
+      {
+        ...suspended,
+        suspensions: [previous, { ...opened, suspendedAt: '2026-10-19T08:00:00.000Z' }],
+      },
+    ],
+    [
+      'malformed start time',
+      suspend,
+      { ...suspended, suspensions: [previous, { ...opened, suspendedAt: 'invalid' }] },
+    ],
+    ['substituted supplier', reinstate, { ...active, id: 'SUP_2' }],
+    ['wrong status', reinstate, { ...active, status: 'SUSPENDED' }],
+    ['id alone', reinstate, OK],
+    ['missing target', reinstate, { ...active, suspensions: [previous] }],
+    ['target still open', reinstate, { ...active, suspensions: [previous, opened] }],
+    [
+      'missing lift time',
+      reinstate,
+      { ...active, suspensions: [previous, { ...opened, open: false }] },
+    ],
+    [
+      'lift before suspension',
+      reinstate,
+      { ...active, suspensions: [{ ...lifted, reinstatedAt: previous.reinstatedAt }] },
+    ],
+    ['duplicate target', reinstate, { ...active, suspensions: [lifted, lifted] }],
+    [
+      'another open episode',
+      reinstate,
+      { ...active, suspensions: [lifted, { ...opened, id: 'SSP_C' }] },
+    ],
+    ['another episode already lifted', reinstate, { ...active, suspensions: [lifted, later] }],
+  ])(
+    'ambiguous episode receipt %s stays unconfirmed without retry (#%#)',
+    async (_label, call, answer) => {
+      const { impl, seen } = gateway(200, answer);
+      expect(await call.run(impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+      expect(seen).toHaveLength(1);
+    },
+  );
+
+  it('confirms a first suspension only when the new episode stands alone', async () => {
+    const body = { reason: 'شکایت تکراری', latestSuspensionId: null };
+    const first = gateway(200, { ...suspended, suspensions: [opened] });
+    expect(await suspendSupplier(S, OK.id, body, first.impl)).toEqual({
+      kind: 'CREATED',
+      data: OK,
+      correlationId: expect.any(String),
+    });
+    const stale = gateway(200, suspended);
+    expect((await suspendSupplier(S, OK.id, body, stale.impl)).kind).toBe('UNKNOWN_OUTCOME');
+  });
+
+  for (const { name, decision, run } of CALLS) {
+    if (!decision) continue;
+    const reversed = decision === 'APPROVED' ? 'REJECTED' : 'APPROVED';
+    it.each([
+      { id: 'QUA_2', state: decision },
+      { id: 'QUA_2', state: reversed },
+      { id: 'QUA_1', state: reversed },
+      { id: 'QUA_1', state: 'SUBMITTED' },
+      { id: 'QUA_1' },
+      { id: '', state: decision },
+      { id: '   ', state: decision },
+      { id: ' QUA_1 ', state: decision },
+    ])(`${name}: leaves a mismatched decision %j unconfirmed without retry`, async (answer) => {
+      const { impl, seen } = gateway(200, answer);
+      expect(await run(impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+      expect(seen).toHaveLength(1);
+    });
+  }
+
+  it('cannot confirm a blank qualification even if the answer echoes it', async () => {
+    const { impl } = gateway(200, { id: '   ', state: 'APPROVED' });
+    expect((await approveQualification(S, 'SUP_1', '   ', {}, impl)).kind).toBe('UNKNOWN_OUTCOME');
+  });
+
+  it('encodes ids in the path but matches the original qualification id in the answer', async () => {
+    const { impl, seen } = gateway(200, { id: 'a/b', state: 'APPROVED' });
+    expect((await approveQualification(S, '../x?y', 'a/b', {}, impl)).kind).toBe('CREATED');
     expect(seen[0]!.url).toBe(
       'http://gateway.test:3000/v1/suppliers/..%2Fx%3Fy/qualifications/a%2Fb/approve',
     );

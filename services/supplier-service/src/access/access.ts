@@ -1,3 +1,4 @@
+import { organizationIdSchema } from '@rasta/contracts';
 import {
   RastaError,
   getContext,
@@ -45,16 +46,8 @@ import {
  * sufficient alone: an authorized caller reading a leaky projection is still a
  * leak.
  *
- * ## Service callers get nothing
- *
- * No endpoint in this service carries `@AllowService`, so `AuthGuard` refuses a
- * service token before any of this runs (ADR-020: a valid internal token proves
- * *which* service is calling and by itself grants access to nothing). This file
- * refuses `SERVICE` again anyway. `marketplace-service` will eventually need a
- * `SupplierQualificationPort`, and the endpoint that serves it should be opened
- * deliberately with a named caller — not inherited because a helper here
- * treated an internal token as a wildcard, which is how other services'
- * `hasAnyRole` behaves today.
+ * Service reads require a named caller both on the route and here. Only the
+ * marketplace order decision uses a tenant-bound token (the seller).
  */
 
 /** Roles that may register and maintain their own organization's profile. */
@@ -174,6 +167,22 @@ export function assertCanRegisterSupplier(): void {
   getOrganizationId();
 }
 
+export const ORDER_ELIGIBILITY_CALLER = 'marketplace-service';
+
+/** Only the seller signed into the service token can be queried (ADR-035). */
+export function orderEligibilityOrganization(): string {
+  const context = getContext();
+  const seller = organizationIdSchema.safeParse(context.organizationId);
+  if (
+    context.authType !== 'SERVICE' ||
+    context.callerService !== ORDER_ELIGIBILITY_CALLER ||
+    !seller.success
+  ) {
+    throw RastaError.forbidden('Order eligibility requires a seller-bound marketplace token');
+  }
+  return seller.data;
+}
+
 /** The one service allowed to read the standing snapshot (ADR-061 § 4). */
 export const STANDING_SNAPSHOT_CALLER = 'construction-service';
 
@@ -187,8 +196,7 @@ export const STANDING_OF_CALLERS = ['construction-service', 'procurement-service
 /**
  * Whether the caller is construction-service, acting platform-wide.
  *
- * The only service-to-service entry in this service, opened deliberately with a
- * named caller (the note above anticipated exactly this). A person, with any
+ * A person, with any
  * role, is refused; so is any other service (`@AllowService` already, and again
  * here); and so is a token signed for a tenant, because the snapshot is a
  * platform-wide read and ADR-035 rule 7 allows a tenant-less service token only

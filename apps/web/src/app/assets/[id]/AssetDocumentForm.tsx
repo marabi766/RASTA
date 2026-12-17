@@ -39,6 +39,7 @@ export interface DocumentIdentity {
   readonly csrfToken: string;
   /** Minted for this render and bound to this session. */
   readonly submissionId: string;
+  readonly insuranceEnabled?: boolean;
   /** The asset, signed for this session (`sealAssetDocumentBaseline`). */
   readonly baseline: string;
 }
@@ -184,7 +185,9 @@ export function AttachDocumentForm(identity: DocumentIdentity) {
                 className={controlClassName}
               >
                 <option value="">انتخاب کنید…</option>
-                {DOCUMENT_KINDS.map((kind) => (
+                {DOCUMENT_KINDS.filter(
+                  (kind) => identity.insuranceEnabled !== false || kind !== 'INSURANCE_POLICY',
+                ).map((kind) => (
                   <option key={kind} value={kind}>
                     {documentKindLabel(kind)}
                   </option>

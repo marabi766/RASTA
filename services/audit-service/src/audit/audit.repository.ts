@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { runUnscoped } from '@rasta/nest-common';
+import { RastaError, runUnscoped } from '@rasta/nest-common';
 import { Prisma } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { INGEST_TRANSACTION_TIMEOUT_MS } from '../config/operation-budgets';
@@ -256,6 +256,16 @@ export type AuditReadScope =
   | { readonly kind: 'PLATFORM'; readonly organizationId?: string }
   | { readonly kind: 'ORGANIZATION'; readonly organizationId: string };
 
+function isInReadScope(scope: AuditReadScope, organizationId: string | null): boolean {
+  if (scope.kind === 'PLATFORM' && scope.organizationId === undefined) return true;
+  return typeof scope.organizationId === 'string' && organizationId === scope.organizationId;
+}
+
+export interface AuditCorrectionLinks {
+  /** Omission is safe only for a read already bound to a single organization. */
+  get(id: string, organizationId?: string | null): readonly string[] | undefined;
+}
+
 /** The filters a search may narrow an already-scoped range with. */
 export interface AuditSearchFilters {
   readonly from: Date;
@@ -337,18 +347,17 @@ export class AuditRepository {
     projection: OrganizationProjection | null = null,
     reconciliation: PaymentReconciliationEvidence | null = null,
   ): Promise<IngestOutcome> {
+    const marker = { eventId: record.sourceEventId, consumerName };
+    const markerLookup = {
+      where: { eventId_consumerName: marker },
+      select: { eventId: true },
+    } as const;
+
     try {
       return await this.prisma.client.$transaction(async (tx) => {
-        // Checked inside the transaction, not before it. A check outside would
-        // be a race: two workers rebalancing onto the same partition could both
-        // see "not processed" and both proceed, and only the unique index would
-        // stop them.
-        const already = await tx.processedEvent.findUnique({
-          where: {
-            eventId_consumerName: { eventId: record.sourceEventId, consumerName },
-          },
-          select: { eventId: true },
-        });
+        // Avoid locking the chain on ordinary redelivery. Concurrent deliveries
+        // can both miss here, so the unique indexes still arbitrate the race.
+        const already = await tx.processedEvent.findUnique(markerLookup);
         if (already) return 'DUPLICATE';
 
         const key = chainKeyOf(record.organizationId, record.occurredAt);
@@ -503,7 +512,7 @@ export class AuditRepository {
         // any other outcome, so a future edit that dropped the `COALESCE`
         // fails in the database rather than silently moving the boundary
         // between "legacy" and "damaged" forward.
-        await tx.$executeRaw`
+        const updatedHeads = await tx.$executeRaw`
           UPDATE audit_chain_head
              SET chain_length      = chain_length + 1,
                  head_hash         = ${recordHash},
@@ -517,9 +526,12 @@ export class AuditRepository {
              AND chain_month = ${key.chainMonth}::date
         `;
 
-        await tx.processedEvent.create({
-          data: { eventId: record.sourceEventId, consumerName },
-        });
+        // Roll back the appended event unless its locked head advanced exactly once.
+        if (updatedHeads !== 1) {
+          throw RastaError.internal('Audit chain head update must affect exactly one row');
+        }
+
+        await tx.processedEvent.create({ data: marker });
 
         if (record.organizationId !== null) {
           await tx.organizationRef.upsert({
@@ -564,12 +576,11 @@ export class AuditRepository {
         return 'WRITTEN';
       }, INGEST_TRANSACTION);
     } catch (error) {
-      // P2002 is the unique index doing its job: the same event arriving on the
-      // same topic twice, close enough together that both transactions passed
-      // the check above. The row that exists is the row we would have written,
-      // so this is a duplicate, not a failure.
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-        return 'DUPLICATE';
+        // Any unique constraint in the transaction can fail. After rollback,
+        // only a committed marker for this delivery proves another writer won.
+        const committed = await this.prisma.client.processedEvent.findUnique(markerLookup);
+        if (committed) return 'DUPLICATE';
       }
       throw error;
     }
@@ -795,6 +806,12 @@ export class AuditRepository {
       select: AUDIT_EVENT_SELECT,
     });
 
+    // Even the lookahead discloses existence through hasMore and nextCursor.
+    // Reject the whole result before deriving either from an invalid page.
+    if (rows.some((row) => !isInReadScope(scope, row.organizationId))) {
+      throw RastaError.internal('Audit search returned evidence outside the authorized scope');
+    }
+
     const hasMore = rows.length > filters.limit;
     return { rows: (hasMore ? rows.slice(0, filters.limit) : rows) as AuditEventRow[], hasMore };
   }
@@ -837,20 +854,17 @@ export class AuditRepository {
       select: AUDIT_EVENT_SELECT,
     });
 
-    return (row as AuditEventRow | null) ?? null;
+    if (!row || row.id !== id || !isInReadScope(scope, row.organizationId)) return null;
+    return row as AuditEventRow;
   }
 
   /**
    * The corrections of a set of already-read records, under the **same** scope
    * those records were read with (AUD-003 correction, ADR-053 § 7).
    *
-   * One query for a whole page, never one per row. The scope predicate is the
-   * one `search` and `findById` use — `organization_id = $1` when the read was
-   * tenant-bound, nothing when a `SYSTEM_ADMIN` read every tenant — so a link can
-   * only ever name a record the caller could have read directly. A correction
-   * carries its target's organization (the producer copies it from a trusted
-   * lookup), so it lives in the same scope as the record it corrects, and no
-   * `OR organization_id IS NULL` is ever needed.
+   * Event ids can repeat across partitions. A correction carries the target's
+   * organization, including null for platform evidence. Keep that pair intact
+   * in the one batched query and in the result, even for a SYSTEM_ADMIN.
    *
    * Bounded below by the earliest target's `occurredAt`: a correction is minted
    * after the record it corrects, so every partition older than that is pruned.
@@ -860,36 +874,49 @@ export class AuditRepository {
    */
   async findCorrectionIds(
     scope: AuditReadScope,
-    targets: readonly { id: string; occurredAt: Date }[],
-  ): Promise<Map<string, string[]>> {
-    const links = new Map<string, string[]>();
+    targets: readonly Pick<AuditEventRow, 'organizationId' | 'id' | 'occurredAt'>[],
+  ): Promise<AuditCorrectionLinks> {
+    const byOrganization = new Map<string | null, Map<string, string[]>>();
+    const links: AuditCorrectionLinks = {
+      get(id, organizationId = scope.organizationId): readonly string[] | undefined {
+        return organizationId === undefined
+          ? undefined
+          : byOrganization.get(organizationId)?.get(id);
+      },
+    };
     const first = targets[0];
     if (first === undefined) return links;
 
     let earliest = first.occurredAt;
     for (const target of targets) {
+      if (target.organizationId === undefined || !isInReadScope(scope, target.organizationId)) {
+        throw RastaError.internal('Audit correction target outside the authorized scope');
+      }
+      const ids = byOrganization.get(target.organizationId) ?? new Map<string, string[]>();
+      ids.set(target.id, []);
+      byOrganization.set(target.organizationId, ids);
       if (target.occurredAt < earliest) earliest = target.occurredAt;
     }
 
+    const groups = Array.from(byOrganization, ([organizationId, ids]) => ({
+      organizationId,
+      correctionOf: { in: [...ids.keys()] },
+    }));
     const where: Prisma.AuditEventWhereInput = {
-      correctionOf: { in: [...new Set(targets.map((target) => target.id))] },
+      ...(groups.length === 1 ? groups[0] : { OR: groups }),
       occurredAt: { gte: earliest },
     };
-    if (scope.kind === 'ORGANIZATION' || scope.organizationId !== undefined) {
-      where.organizationId = scope.organizationId;
-    }
 
     const rows = await this.prisma.client.auditEvent.findMany({
       where,
       orderBy: [{ occurredAt: 'asc' }, { id: 'asc' }],
-      select: { id: true, correctionOf: true },
+      select: { id: true, organizationId: true, correctionOf: true },
     });
 
+    // Only the requested pairs have buckets. Never create one from a result row.
     for (const row of rows) {
       if (row.correctionOf === null) continue;
-      const list = links.get(row.correctionOf) ?? [];
-      list.push(row.id);
-      links.set(row.correctionOf, list);
+      byOrganization.get(row.organizationId)?.get(row.correctionOf)?.push(row.id);
     }
     return links;
   }

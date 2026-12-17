@@ -21,7 +21,7 @@ import { createOfferSchema, searchProductsQuerySchema, updateOfferSchema } from 
  * nowhere to put one — and these tests are what keep it structural.
  */
 
-describe('an order request cannot carry a price', () => {
+describe('an order request cannot supply catalogue fields', () => {
   const valid = { lines: [{ offerId: 'OFR_1', offerVersion: 1, quantity: 2 }] };
 
   it('accepts an offer id, the offer version the buyer read, and a quantity', () => {
@@ -33,6 +33,7 @@ describe('an order request cannot carry a price', () => {
     ['unitPriceMinor', { unitPriceMinor: '1' }],
     ['lineTotalMinor', { lineTotalMinor: '1' }],
     ['price', { price: 1 }],
+    ['productKind', { productKind: 'GOOD' }],
   ])('refuses a line carrying %s', (_name, extra) => {
     // Refused, not stripped. Stripping is quiet, and a client that believes it
     // sets the price would go on believing it.
@@ -325,14 +326,45 @@ describe('an offer update must change something', () => {
     expect(updateOfferSchema.safeParse({}).success).toBe(false);
   });
 
-  it('accepts a repricing alone', () => {
-    expect(updateOfferSchema.safeParse({ unitPriceMinor: '9000' }).success).toBe(true);
+  it.each([{ unitPriceMinor: '9000' }, { leadTimeDays: 0 }])(
+    'requires both a positive quote version and the reviewed revision for %j',
+    (patch) => {
+      const reviewed = {
+        ...patch,
+        expectedVersion: 1,
+        expectedRevision: '2026-10-20T12:00:00.000Z',
+      };
+      for (const expectedVersion of [undefined, 0, -1, 1.5, '1', null]) {
+        expect(updateOfferSchema.safeParse({ ...reviewed, expectedVersion }).success).toBe(false);
+      }
+      for (const expectedRevision of [undefined, 'not-a-date', null]) {
+        expect(updateOfferSchema.safeParse({ ...reviewed, expectedRevision }).success).toBe(false);
+      }
+      expect(updateOfferSchema.parse(reviewed)).toEqual(reviewed);
+    },
+  );
+
+  it('rejects preconditions without a change', () => {
+    expect(updateOfferSchema.safeParse({ expectedVersion: 1 }).success).toBe(false);
+    expect(
+      updateOfferSchema.safeParse({
+        expectedVersion: 1,
+        expectedRevision: '2026-10-20T12:00:00.000Z',
+      }).success,
+    ).toBe(false);
   });
 
   it('refuses a version the client picked', () => {
     // The version is incremented by the service on a repricing; letting a
     // client set it would break the link an OrderLine records.
-    expect(updateOfferSchema.safeParse({ unitPriceMinor: '1', version: 9 }).success).toBe(false);
+    expect(
+      updateOfferSchema.safeParse({
+        unitPriceMinor: '1',
+        expectedVersion: 1,
+        expectedRevision: '2026-10-20T12:00:00.000Z',
+        version: 9,
+      }).success,
+    ).toBe(false);
   });
 });
 

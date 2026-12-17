@@ -102,7 +102,9 @@ describe('procurement-service’s demand contract', () => {
     expect(store).toContain(
       'constreplayDeadlineMs=parseReplayDeadline(headers[REPLAY_DEADLINE_HEADER.toLowerCase()]);',
     );
-    expect(routes).toContain("{prefix:'demand-requests',service:'procurement'}");
+    expect(routes).toContain(
+      "{prefix:'demand-requests',service:'procurement',requiresIdempotencyKey:true}",
+    );
   });
 
   it('the form’s schema accepts exactly 500 code points of astral text and refuses 501', () => {

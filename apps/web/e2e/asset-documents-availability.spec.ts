@@ -485,7 +485,7 @@ test.describe('a machine’s documents, through the portal and the live stack', 
   });
 });
 
-test.describe('a machine’s availability, through the portal and the live stack', () => {
+test.describe('a machine’s availability, through the portal and the live stack @full-stack', () => {
   let token: string;
 
   test.beforeEach(async ({ context }) => {
@@ -737,7 +737,7 @@ test.describe('another organization’s machine: documents and availability, thr
     await retireRegistered(request);
   });
 
-  test('is answered as a machine that does not exist, for every read and every write', async ({
+  test('is answered as a machine that does not exist, for every read and every write @full-stack', async ({
     context,
     page,
     request,

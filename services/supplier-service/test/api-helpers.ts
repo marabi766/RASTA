@@ -198,6 +198,10 @@ export function internalToken(
  * deployment uses, and worth exercising rather than bypassing.
  */
 function applyEnvironment(): void {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+    provinceId: 'sample',
+    modules: ['parts', 'procurement', 'rfq'],
+  });
   process.env.DATABASE_URL = databaseUrl();
   process.env.SERVICE_NAME ??= SERVICE_NAME;
   process.env.PORT ??= '3108';

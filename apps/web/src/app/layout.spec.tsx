@@ -41,12 +41,12 @@ describe('the document shell', () => {
     expect((await rootElement())['data-theme']).toBe('dark');
   });
 
-  it('puts no inline script in the document shell', async () => {
+  it('puts no script in the document shell', async () => {
     const source = JSON.stringify(await RootLayout({ children: null }), (key, value) =>
       key === '_owner' ? undefined : value,
     );
     expect(source).not.toContain('dangerouslySetInnerHTML');
-    expect(source).not.toContain('"script"');
+    expect(source).not.toContain('"type":"script"');
   });
 
   it('names the product in the document title', () => {

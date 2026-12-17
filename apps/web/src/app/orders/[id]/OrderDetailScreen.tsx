@@ -3,24 +3,36 @@ import {
   EmptyState,
   ErrorState,
   Identifier,
+  IsolatedText,
   NoAccessState,
   Section,
   StatusBadge,
   TableScroll,
 } from '@/ui';
-import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
+import {
+  formatGregorianUtc,
+  formatJalaliDateLong,
+  formatJalaliDateTime,
+  toPersianDigits,
+} from '@/lib/format';
+import { contextHref } from '@/lib/page-context';
+import { contextTagFor } from '@/server/context-tag';
+import { webServerEnv } from '@/server/env';
+import { utcInstant } from '@/server/instant';
 import {
   BRANCH_EXPLANATIONS,
+  COMMAND_LABELS,
   orderStatusLabel,
   stepperFor,
   type OrderCommand,
+  type StepperOrder,
   type StepState,
 } from '@/lib/order-fields';
 import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
 import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
-import type { Order, ReadResult } from '@/server/orders';
+import type { Order, OrderDetail, ReadResult } from '@/server/orders';
 
-import { formatOrderAmount } from '../OrdersScreen';
+import { OrderAmountNotice, formatOrderAmount } from '../OrdersScreen';
 import { OrderCommandForm } from './OrderCommandForm';
 import { OrderReturns, type OrderReturnsProps } from './OrderReturns';
 import { ownValue } from '@/lib/own-key';
@@ -38,14 +50,17 @@ import { ownValue } from '@/lib/own-key';
  * its supplier "accept" and its buyer nothing but the wait. Nothing here maps
  * a status to a button; that mapping is the one a client gets wrong.
  *
- * `mintSubmissionId` is passed in rather than imported so this stays a pure
- * function of its props, renderable in a test, while the page mints the ids —
- * an id is bound to the signed-in session, which only the page has.
+ * The page mints submission ids bound to the signed-in session. Revisiting
+ * the marketplace is only navigation and never needs a submission id.
  */
 
 export interface OrderDetailScreenProps {
-  readonly result: ReadResult<Order>;
+  readonly result: ReadResult<OrderDetail>;
+  /** The active organization is the buyer. Selects buyer information and links only. */
+  readonly isBuyer?: boolean;
+  readonly offerLinks?: ReadonlyMap<string, string>;
   readonly csrfToken: string;
+  readonly queueToken?: string;
   /** One fresh id per form — `submission.ts`: one per form, never shared. */
   readonly mintSubmissionId: () => string;
   /** The command that just succeeded, from the redirect's query flag. */
@@ -73,7 +88,40 @@ const STEP_STATE_LABELS: Readonly<Record<StepState, string>> = {
   'not-reached': 'به آن نرسید',
 };
 
-function Stepper({ order }: { order: Order }) {
+// Off the normal path the stepper treats every non-null timestamp as evidence.
+// Use the same validated instants for those steps and the buyer's time labels.
+function recordedTime(value: string | null): string | null {
+  return utcInstant.safeParse(value).data ?? null;
+}
+
+function OrderTimes({ order }: { order: StepperOrder }) {
+  const times = [
+    ['ثبت ارسال یا تحویل توسط فروشنده', order.fulfilledAt],
+    ['تأیید دریافت توسط خریدار', order.receiptConfirmedAt],
+    ['تکمیل سفارش', order.completedAt],
+  ] as const;
+
+  return (
+    <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-3">
+      {times.map(([label, instant]) => (
+        <div key={label}>
+          <dt className="text-content-muted">{label}</dt>
+          <dd className="mt-1">
+            {instant ? (
+              <time dir="ltr" dateTime={instant} title={formatGregorianUtc(instant)}>
+                {formatJalaliDateTime(instant)}
+              </time>
+            ) : (
+              'نامشخص'
+            )}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function Stepper({ order }: { order: StepperOrder }) {
   const steps = stepperFor(order);
   return (
     <ol aria-label="مراحل سفارش" className="flex flex-wrap gap-2">
@@ -92,10 +140,24 @@ function Stepper({ order }: { order: Order }) {
   );
 }
 
-function Lines({ order }: { order: Order }) {
+// A historical line is readable even when its id cannot name a catalogue route.
+const PRODUCT_SEGMENT = /^PRD[_-][A-Za-z0-9_-]{1,60}$/;
+
+const LINE_LINK_CLASS =
+  'mt-1 inline-block text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus';
+
+function Lines({
+  order,
+  comparisonContext,
+  offerLinks,
+}: {
+  order: Order;
+  comparisonContext: string | null;
+  offerLinks?: ReadonlyMap<string, string>;
+}) {
   return (
     <TableScroll label="اقلام سفارش">
-      <table className="w-full text-sm">
+      <table className="w-full text-sm [&_td]:whitespace-nowrap [&_td]:p-2 [&_th]:px-2">
         <caption className="sr-only">اقلام سفارش</caption>
         <thead>
           <tr className="text-content-muted">
@@ -116,10 +178,53 @@ function Lines({ order }: { order: Order }) {
         <tbody>
           {order.lines.map((line) => (
             <tr key={line.offerId} className="border-t border-border">
-              <td className="py-2">{line.productName}</td>
-              <td className="py-2">{toPersianDigits(String(line.quantity))}</td>
-              <td className="py-2">{formatOrderAmount(line.unitPriceMinor, line.currency)}</td>
-              <td className="py-2">{formatOrderAmount(line.lineTotalMinor, line.currency)}</td>
+              <th scope="row" className="min-w-32 wrap-anywhere py-2 text-start font-normal">
+                <IsolatedText>{line.productName}</IsolatedText>
+                <span className="block text-xs text-content-muted">
+                  شناسهٔ محصول <Identifier>{line.productId}</Identifier>
+                </span>
+                <span className="block text-xs text-content-muted">
+                  شناسهٔ پیشنهاد <Identifier>{line.offerId}</Identifier>
+                </span>
+                {offerLinks?.has(line.offerId) ? (
+                  <a
+                    className={LINE_LINK_CLASS}
+                    href={offerLinks.get(line.offerId)}
+                    referrerPolicy="no-referrer"
+                  >
+                    جست‌وجو در پیشنهادهای من
+                    <span className="sr-only">
+                      {' '}
+                      با شناسهٔ <Identifier>{line.offerId}</Identifier>
+                    </span>
+                  </a>
+                ) : null}
+                {comparisonContext && PRODUCT_SEGMENT.test(line.productId) ? (
+                  <a
+                    className={LINE_LINK_CLASS}
+                    href={contextHref(
+                      comparisonContext,
+                      `/marketplace/${encodeURIComponent(line.productId)}`,
+                      { sort: 'PRICE_ASC', quantity: String(line.quantity) },
+                    )}
+                    referrerPolicy="no-referrer"
+                  >
+                    مقایسهٔ پیشنهادهای فعلی
+                    <span className="sr-only">
+                      {' '}
+                      برای <IsolatedText>{line.productName}</IsolatedText>{' '}
+                      <Identifier>{line.productId}</Identifier>
+                    </span>
+                  </a>
+                ) : null}
+              </th>
+              <td>{toPersianDigits(String(line.quantity))}</td>
+              <td>
+                <IsolatedText>{formatOrderAmount(line.unitPriceMinor, line.currency)}</IsolatedText>
+              </td>
+              <td>
+                <IsolatedText>{formatOrderAmount(line.lineTotalMinor, line.currency)}</IsolatedText>
+              </td>
             </tr>
           ))}
         </tbody>
@@ -128,7 +233,11 @@ function Lines({ order }: { order: Order }) {
             <th scope="row" colSpan={3} className="py-2 text-start">
               مبلغ کل
             </th>
-            <td className="py-2">{formatOrderAmount(order.totalAmountMinor, order.currency)}</td>
+            <td>
+              <IsolatedText>
+                {formatOrderAmount(order.totalAmountMinor, order.currency)}
+              </IsolatedText>
+            </td>
           </tr>
         </tfoot>
       </table>
@@ -136,25 +245,64 @@ function Lines({ order }: { order: Order }) {
   );
 }
 
+function buyerGuidance(status: string, offered: readonly OrderCommand[]): string {
+  switch (status) {
+    case 'PENDING':
+      return 'منتظر نتیجهٔ نگه‌داشت وجه در کیف پول سازمان بمانید. سفارش را دوباره ثبت نکنید.';
+    case 'FUNDS_HELD':
+      return 'منتظر پذیرش سفارش از سوی فروشنده بمانید.';
+    case 'CONFIRMED':
+      return 'فروشنده سفارش را پذیرفته است. منتظر ارسال کالا یا انجام خدمت و ثبت تحویل بمانید.';
+    case 'AWAITING_RECEIPT_CONFIRMATION': {
+      const receipt = offered.includes('CONFIRM_RECEIPT')
+        ? 'فروشنده تحویل را ثبت کرده است. فقط پس از دریافت و بررسی اقلام، دریافت را تأیید کنید.'
+        : 'فروشنده تحویل را ثبت کرده است. سفارش در انتظار تأیید دریافت از سوی خریدار است.';
+      return offered.includes('RAISE_DISPUTE')
+        ? `${receipt} اگر سفارش نرسیده یا مغایرتی دارد، می‌توانید اختلاف ثبت کنید.`
+        : receipt;
+    }
+    case 'RECEIPT_CONFIRMED':
+      return 'تأیید دریافت به‌معنای تسویه نیست. وضعیت تسویه را از همین صفحه پیگیری کنید.';
+    case 'SETTLING':
+      return 'تسویه در جریان است. منتظر نتیجهٔ آن بمانید.';
+    case 'DISPUTED':
+      return 'منتظر تصمیم اپراتور پلتفرم دربارهٔ اختلاف بمانید. وضعیت سفارش را از همین صفحه پیگیری کنید.';
+    case 'CANCELLING':
+      return 'لغو هنوز نهایی نشده است. وضعیت سفارش را دوباره بررسی کنید.';
+    case 'CANCELLED':
+      return 'سفارش لغو شده است و دیگر در انتظار تحویل نیست.';
+    case 'FAILED':
+      return 'سفارش ناموفق بود. دیگر لازم نیست منتظر تحویل بمانید.';
+    case 'COMPLETED':
+      return offered.includes('REVIEW')
+        ? 'سفارش تکمیل شده است. می‌توانید دربارهٔ آن نظر بدهید.'
+        : 'سفارش تکمیل شده است و پیگیری دیگری لازم نیست.';
+    default:
+      return 'راهنمای این مرحله در دسترس نیست.';
+  }
+}
+
 function WhatNext({
   order,
+  isBuyer,
   csrfToken,
+  queueToken,
   mintSubmissionId,
   demoMode,
 }: {
   order: Order;
+  isBuyer: boolean;
   csrfToken: string;
+  queueToken?: string;
   mintSubmissionId: () => string;
   demoMode: DemoMode;
 }) {
-  if (order.availableActions.length === 0) {
-    // Not "you may not": for a buyer at FUNDS_HELD this is simply the
-    // supplier's turn, and for a finished order there is nothing left. The
-    // stepper above already says which.
+  if (!isBuyer && order.availableActions.length === 0) {
+    // An empty action list can simply mean it is another party's turn.
     return <p className="text-sm text-content-muted">در این مرحله اقدامی از سوی شما لازم نیست.</p>;
   }
 
-  // While the provider is unknown, what moves money is withheld and nothing else (Q-14):
+  // Only simulation permits order holds, settlement and refunds.
   // a supplier still accepts and records delivery, a buyer still disputes.
   const offered = order.availableActions.filter((command) =>
     mayOffer(demoMode, MONEY_EFFECTS.order[command]),
@@ -162,8 +310,24 @@ function WhatNext({
 
   return (
     <div className="flex flex-col gap-4">
+      {isBuyer ? <p className="text-sm">{buyerGuidance(order.status, offered)}</p> : null}
+      {isBuyer && offered.length > 0 ? (
+        <nav aria-label="رفتن به فرم اقدام" className="flex flex-wrap gap-4 text-sm">
+          {offered.map((command) => (
+            <a key={command} href={`#command-${command}`} className="underline">
+              {COMMAND_LABELS[command]}
+            </a>
+          ))}
+        </nav>
+      ) : null}
       {offered.length < order.availableActions.length ? (
-        <MoneyActionWithheld title="اقدام‌های مالی این سفارش اکنون در دسترس نیست" />
+        demoMode === 'REAL' ? (
+          <Alert tone="warning" title="اقدام‌های مالی این سفارش اکنون در دسترس نیست">
+            اقدام‌های مالی سفارش فقط در حالت نمایشی مجاز است.
+          </Alert>
+        ) : (
+          <MoneyActionWithheld title="اقدام‌های مالی این سفارش اکنون در دسترس نیست" />
+        )
       ) : null}
       {offered.map((command) => (
         <OrderCommandForm
@@ -171,6 +335,7 @@ function WhatNext({
           orderId={order.id}
           command={command}
           csrfToken={csrfToken}
+          queueToken={queueToken}
           submissionId={mintSubmissionId()}
           disputeId={order.openDisputeId}
         />
@@ -179,19 +344,24 @@ function WhatNext({
   );
 }
 
+// A signed flash proves a past command. The order can already be at a later
+// stage when the buyer visits that URL again.
 const DONE_MESSAGES: Readonly<Record<OrderCommand, string>> = {
   CONFIRM: 'سفارش پذیرفته شد.',
-  FULFILL: 'تحویل ثبت شد. سفارش منتظر تأیید خریدار است.',
-  CONFIRM_RECEIPT: 'دریافت تأیید شد. تسویه با فروشنده آغاز می‌شود.',
-  RAISE_DISPUTE: 'اختلاف ثبت شد. تسویه تا تصمیم اپراتور متوقف است.',
+  FULFILL: 'تحویل ثبت شد.',
+  CONFIRM_RECEIPT: 'دریافت تأیید شد.',
+  RAISE_DISPUTE: 'اختلاف ثبت شد.',
   RESOLVE_DISPUTE: 'تصمیم دربارهٔ اختلاف ثبت شد.',
-  CANCEL: 'درخواست لغو ثبت شد. پس از بازگشت وجه، سفارش لغوشده می‌شود.',
+  CANCEL: 'درخواست لغو ثبت شد.',
   REVIEW: 'نظر شما ثبت شد.',
 };
 
 export function OrderDetailScreen({
   result,
+  isBuyer = false,
+  offerLinks,
   csrfToken,
+  queueToken,
   mintSubmissionId,
   done,
   placed,
@@ -224,7 +394,21 @@ export function OrderDetailScreen({
   }
 
   const order = result.data;
+  const progress: StepperOrder = {
+    status: order.status,
+    confirmedAt: recordedTime(order.confirmedAt),
+    fulfilledAt: recordedTime(order.fulfilledAt),
+    receiptConfirmedAt: recordedTime(order.receiptConfirmedAt),
+    completedAt: recordedTime(order.completedAt),
+  };
   const branch = ownValue(BRANCH_EXPLANATIONS, order.status);
+  // The page checks the active organization against this buyer before setting isBuyer.
+  const comparisonContext =
+    isBuyer &&
+    (order.status === 'COMPLETED' || order.status === 'CANCELLED') &&
+    order.lines.some((line) => PRODUCT_SEGMENT.test(line.productId))
+      ? contextTagFor(webServerEnv().WEB_SESSION_SECRET, order.buyerOrganizationId)
+      : null;
 
   return (
     <div className="flex flex-col gap-4">
@@ -232,14 +416,16 @@ export function OrderDetailScreen({
       {done ? <Alert tone="success">{DONE_MESSAGES[done]}</Alert> : null}
       {placed ? (
         <Alert tone="success">
-          سفارش ثبت شد. هنوز قطعی نیست: وجه آن باید نگه داشته شود و تأمین‌کننده آن را بپذیرد؛ هر
-          مرحله در نمودار زیر دیده می‌شود.
+          سفارش ثبت شد.{' '}
+          {order.status === 'PENDING' || order.status === 'FUNDS_HELD'
+            ? 'سفارش هنوز قطعی نیست.'
+            : null}
         </Alert>
       ) : null}
 
       <Section headingId="order-summary" title="وضعیت سفارش">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <p className="text-sm">
+          <p className="min-w-0 wrap-anywhere text-sm">
             سفارش <Identifier>{order.id}</Identifier> · ثبت در{' '}
             {formatJalaliDateLong(order.createdAt)}
           </p>
@@ -251,8 +437,17 @@ export function OrderDetailScreen({
             {branch}
           </Alert>
         ) : null}
+        {order.trackingReference ? (
+          <p className="mt-2 wrap-anywhere text-sm">
+            کد رهگیری ارسال: <IsolatedText>{order.trackingReference}</IsolatedText>
+            {isBuyer ? ' این کد به‌معنای تأیید دریافت نیست.' : null}
+          </p>
+        ) : null}
+        {isBuyer ? <OrderTimes order={progress} /> : null}
         {order.cancellationReason ? (
-          <p className="mt-2 text-sm">دلیل لغو: {order.cancellationReason}</p>
+          <p className="mt-2 wrap-anywhere text-sm">
+            دلیل لغو: <IsolatedText>{order.cancellationReason}</IsolatedText>
+          </p>
         ) : null}
         {order.failureReason ? (
           // The reason is economic-service's English refusal text (the saga
@@ -266,21 +461,33 @@ export function OrderDetailScreen({
         ) : null}
 
         <div className="mt-4">
-          <Stepper order={order} />
+          <Stepper order={progress} />
         </div>
       </Section>
 
       <Section headingId="order-next" title="اقدام بعدی شما">
         <WhatNext
           order={order}
+          isBuyer={isBuyer}
           csrfToken={csrfToken}
+          queueToken={queueToken}
           mintSubmissionId={mintSubmissionId}
           demoMode={demoMode}
         />
       </Section>
 
       <Section headingId="order-lines" title="اقلام و مبلغ">
-        <Lines order={order} />
+        <OrderAmountNotice mode={demoMode} />
+        {comparisonContext ? (
+          <p className="my-2 text-sm text-content-muted">
+            قیمت و موجودی ممکن است تغییر کرده باشد. پیشنهادهای فعلی را با تعداد همین ردیف مقایسه
+            کنید.{' '}
+            {order.status === 'CANCELLED'
+              ? 'برای خرید دوباره باید پیشنهاد را انتخاب و سفارش تازه‌ای ثبت کنید.'
+              : 'پیش از ثبت سفارش تازه می‌توانید تعداد را تغییر دهید.'}
+          </p>
+        ) : null}
+        <Lines order={order} comparisonContext={comparisonContext} offerLinks={offerLinks} />
       </Section>
 
       {returns ? (

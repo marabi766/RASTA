@@ -7,6 +7,7 @@ import type { Request, Response } from 'express';
 import { InternalTokenService, runWithContext } from '@rasta/nest-common';
 import { ProxyService } from './proxy.service';
 import { RevocationGate } from '../revocation/revocation-gate';
+import { testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
 import type { RateLimiter } from './rate-limiter';
 
@@ -65,6 +66,7 @@ describe('gateway conditional GET against Express', () => {
           GATEWAY_TENANT_RATE_LIMIT_MAX: 100,
         } as never,
         RevocationGate.off(),
+        testProfile,
       );
       const edge = new ExpressAdapter().getInstance();
       edge.get('/v1/users/me', (req: Request, res: Response) => {

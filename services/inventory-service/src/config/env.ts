@@ -153,6 +153,7 @@ export const inventoryEnvSchema = baseEnvSchema
   .merge(outboxPurgeEnvSchema)
   .merge(authEnvSchema)
   .extend({
+    RASTA_PROVINCE_PROFILE: z.string().optional(),
     CORS_ORIGINS: z.string().prefault(''),
 
     INVENTORY_OPERATOR_ROLES: z

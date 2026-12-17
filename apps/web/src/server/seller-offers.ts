@@ -1,0 +1,365 @@
+import { amountMinorSchema, currencySchema, money, plainText } from '@rasta/contracts';
+import { z } from 'zod';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { toLatinDigits } from '@/lib/format';
+import { signPayload, verifyPayload } from './signed-payload';
+import { mintSubmissionId, isBoundSubmissionId } from './submission';
+import { writeThroughGateway } from './write';
+import type { ReadResult } from './assets';
+import { webServerEnv } from './env';
+import { callGateway, GatewayRequestError } from './gateway';
+import { catalogueQuery } from './marketplace';
+import type { Order } from './orders';
+import { pageHref } from './page-context';
+import type { WebSession } from './session';
+import { sessionAuthority, tenantCredential } from './session-organization';
+
+// Mirror the catalogue's read/write permission and auditor veto. The service authorizes every read.
+const SELLER_ROLES = new Set(['SUPPLIER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN']);
+const INITIAL_OFFER_VERSION = 1;
+const MAX_DECLARED_QUANTITY = 10_000_000;
+const MAX_LEAD_DAYS = 365;
+const MAX_ID_LENGTH = 64;
+const catalogueId = z
+  .string()
+  .max(MAX_ID_LENGTH)
+  .regex(/^[A-Za-z0-9_-]+$/);
+
+// A cancellation can restore units on top of the latest seller declaration.
+const persistedQuantity = z.int32().nonnegative();
+const sellerOffer = z.object({
+  version: z.number().int().positive(),
+  revision: z.iso.datetime({ precision: 3 }),
+  id: catalogueId,
+  productId: catalogueId,
+  supplierOrganizationId: z.string(),
+  status: z.enum(['DRAFT', 'PUBLISHED', 'SUSPENDED', 'WITHDRAWN']),
+  unitPriceMinor: amountMinorSchema,
+  currency: currencySchema,
+  availableQuantity: persistedQuantity,
+  minimumQuantity: z.number().int().min(1).max(MAX_DECLARED_QUANTITY),
+  leadTimeDays: z.number().int().min(0).max(MAX_LEAD_DAYS),
+});
+
+export const sellerOfferFilter = z.enum(['DRAFT', 'PUBLISHED', 'WITHDRAWN', 'LOW_STOCK']);
+const sellerOfferQuery = catalogueQuery.refine((value) => !/\p{Cc}/u.test(value)).optional();
+
+export function parseSellerOfferQuery(value: unknown): z.ZodSafeParseResult<string | undefined> {
+  const blank = typeof value === 'string' && !value.trim();
+  return sellerOfferQuery.safeParse(blank ? undefined : value);
+}
+
+const MAX_PAGE_SIZE = 100;
+const sellerProduct = z.object({
+  id: catalogueId,
+  name: catalogueQuery,
+  sku: plainText().min(1).max(MAX_ID_LENGTH),
+  status: z.literal('ACTIVE'),
+});
+const sellerPage = z
+  .object({
+    items: z.array(sellerOffer).max(MAX_PAGE_SIZE),
+    products: z.array(sellerProduct).max(MAX_PAGE_SIZE).optional(),
+    nextCursor: catalogueId.nullable(),
+  })
+  .refine(({ items, nextCursor }) => nextCursor === null || nextCursor === items.at(-1)?.id)
+  .refine(({ items, products }) => {
+    // Each product must belong to this page and have exactly one unambiguous label.
+    const remaining = new Set(items.map(({ productId }) => productId));
+    return !products || products.every(({ id }) => remaining.delete(id));
+  });
+export type SellerOffer = z.infer<typeof sellerOffer>;
+export function isLowStock(offer: SellerOffer): boolean {
+  return offer.status === 'PUBLISHED' && offer.availableQuantity < offer.minimumQuantity;
+}
+
+export type SellerProduct = z.infer<typeof sellerProduct>;
+type SellerOffersResult =
+  | Exclude<ReadResult<z.infer<typeof sellerPage>>, { kind: 'NOT_FOUND' }>
+  | { kind: 'INVALID_CURSOR' }
+  | { kind: 'INVALID_SEARCH' }
+  | { kind: 'INVALID_STATUS' };
+
+function sellerOrganization(session: WebSession): string | null {
+  const authority = sessionAuthority(session);
+  if (
+    !authority?.organizationId ||
+    authority.roles.includes('AUDITOR') ||
+    !authority.roles.some((role) => SELLER_ROLES.has(role))
+  ) {
+    return null;
+  }
+  return authority.organizationId;
+}
+
+export function sellerOfferLinks(
+  session: WebSession,
+  order: Pick<Order, 'supplierOrganizationId' | 'buyerOrganizationId' | 'lines'>,
+): ReadonlyMap<string, string> {
+  const links = new Map<string, string>();
+  const organizationId = sellerOrganization(session);
+  if (
+    !organizationId ||
+    organizationId !== order.supplierOrganizationId ||
+    organizationId === order.buyerOrganizationId
+  )
+    return links;
+
+  // Keep historical identifiers readable without sending arbitrary text to search.
+  for (const { offerId } of order.lines) {
+    if (catalogueId.safeParse(offerId).success) {
+      links.set(offerId, pageHref(session, '/marketplace/offers', { offerQ: offerId }));
+    }
+  }
+  return links;
+}
+
+export async function listSellerOffers(
+  session: WebSession,
+  cursor?: string | string[],
+  status?: string | string[],
+  offerQ?: string | string[],
+): Promise<SellerOffersResult> {
+  const organizationId = sellerOrganization(session);
+  if (!organizationId) return { kind: 'FORBIDDEN' };
+
+  const filter = sellerOfferFilter.optional().safeParse(status);
+  if (!filter.success) return { kind: 'INVALID_STATUS' };
+  const search = parseSellerOfferQuery(offerQ);
+  if (!search.success) return { kind: 'INVALID_SEARCH' };
+  const anchor = catalogueId.optional().safeParse(cursor);
+  if (!anchor.success) return { kind: 'INVALID_CURSOR' };
+  const query = new URLSearchParams();
+  if (filter.data) query.set('status', filter.data);
+  if (search.data) query.set('q', search.data);
+  if (anchor.data) query.set('cursor', anchor.data);
+  const searchParams = query.toString();
+  try {
+    const response = await callGateway<unknown>({
+      baseUrl: webServerEnv().API_GATEWAY_URL,
+      path: `/v1/offers${searchParams ? `?${searchParams}` : ''}`,
+      credential: tenantCredential(session),
+    });
+
+    // A mixed response must never become a partial list or an apparent empty catalogue.
+    const parsed = sellerPage.safeParse(response.data);
+    if (
+      !parsed.success ||
+      parsed.data.items.some(
+        (offer) =>
+          offer.supplierOrganizationId !== organizationId ||
+          (filter.data === 'LOW_STOCK'
+            ? !isLowStock(offer)
+            : filter.data !== undefined && offer.status !== filter.data) ||
+          offer.id === anchor.data,
+      ) ||
+      new Set(parsed.data.items.map((offer) => offer.id)).size !== parsed.data.items.length
+    ) {
+      return { kind: 'MALFORMED', correlationId: response.correlationId };
+    }
+    return { kind: 'OK', data: parsed.data };
+  } catch (error) {
+    if (!(error instanceof GatewayRequestError)) throw error;
+    if (error.status === 400 && anchor.data) return { kind: 'INVALID_CURSOR' };
+    if (error.status === 403) return { kind: 'FORBIDDEN' };
+    return { kind: 'UNAVAILABLE', status: error.status, correlationId: error.correlationId };
+  }
+}
+
+export const OFFER_SAVED = 'SELLER_OFFER_SAVED';
+const PURPOSE = 'seller-offer';
+// Stay inside even the shortest marketplace retention (one hour), including transit.
+const FORM_SECONDS = 55 * 60;
+// After confirmation start the worklist again, since replenishment can invalidate its cursor.
+const worklist = z.object({ status: z.literal('LOW_STOCK'), offerQ: sellerOfferQuery });
+export type StockWorklist = z.infer<typeof worklist>;
+const baseline = z.object({
+  submissionId: z.string(),
+  offer: sellerOffer.nullable(),
+  worklist: worklist.optional(),
+});
+
+export function mintSellerForm(
+  session: WebSession,
+  offer: SellerOffer | null = null,
+  returnTo?: StockWorklist,
+): {
+  submissionId: string;
+  stamp: string;
+} {
+  const organizationId = sellerOrganization(session);
+  if (!organizationId || (offer && offer.supplierOrganizationId !== organizationId)) {
+    throw new Error('Invalid seller scope');
+  }
+  const submissionId = mintSubmissionId(session);
+  return {
+    submissionId,
+    stamp: signPayload(session, PURPOSE, { submissionId, offer, worklist: returnTo }, FORM_SECONDS),
+  };
+}
+
+const digits = z.string().trim().transform(toLatinDigits);
+const count = digits.pipe(z.string().regex(/^\d{1,8}$/)).transform(Number);
+const deliveryDays = count.pipe(sellerOffer.shape.leadTimeDays);
+const fields = {
+  unitPriceMinor: digits.pipe(amountMinorSchema.regex(/[1-9]/)),
+  availableQuantity: count.pipe(persistedQuantity.max(MAX_DECLARED_QUANTITY)),
+};
+const creation = z.strictObject({
+  ...fields,
+  productId: z.string().trim().pipe(catalogueId),
+  leadTimeDays: deliveryDays,
+  minimumQuantity: count.pipe(sellerOffer.shape.minimumQuantity),
+  publish: z.enum(['yes', 'no']),
+});
+const withdrawal = z.strictObject({ withdraw: z.literal('yes') });
+const edit = (offer: SellerOffer) =>
+  z.strictObject({
+    ...fields,
+    // Older signed edit forms omitted delivery. Keep their sparse retry body unchanged.
+    leadTimeDays: deliveryDays.prefault(String(offer.leadTimeDays)),
+    // Only the unchanged, signed quantity may exceed the cap. The PATCH omits it.
+    availableQuantity: fields.availableQuantity.or(
+      digits
+        .pipe(z.literal(String(offer.availableQuantity)))
+        .transform(() => offer.availableQuantity),
+    ),
+    publish: z.literal('yes').optional(),
+  });
+const metadata = new Set([CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD]);
+
+type SaveResult =
+  | { kind: 'SAVED'; worklist?: StockWorklist }
+  | { kind: 'INVALID' | 'STALE' | 'UNCHANGED' | 'FORBIDDEN' | 'UNAVAILABLE' }
+  | { kind: 'UNCONFIRMED'; correlationId: string; values: string; publish?: boolean };
+
+export async function saveSellerOffer(
+  session: WebSession,
+  form: FormData,
+  retryValues?: string,
+): Promise<SaveResult> {
+  const organizationId = sellerOrganization(session);
+  if (!organizationId) return { kind: 'FORBIDDEN' };
+  const submissionId = form.get(SUBMISSION_FIELD);
+  const drawn = verifyPayload(session, PURPOSE, form.get(BASELINE_FIELD), baseline);
+  if (!drawn || !isBoundSubmissionId(submissionId, session) || drawn.submissionId !== submissionId)
+    return { kind: 'STALE' };
+  const { offer } = drawn;
+  if (
+    offer &&
+    (offer.supplierOrganizationId !== organizationId ||
+      !['DRAFT', 'PUBLISHED'].includes(offer.status))
+  )
+    return { kind: 'FORBIDDEN' };
+
+  const entries = new Map<string, FormDataEntryValue>();
+  for (const [name, value] of form) {
+    if (name.startsWith('$ACTION_')) continue;
+    if (entries.has(name)) return { kind: 'INVALID' };
+    entries.set(name, value);
+  }
+  for (const name of metadata) entries.delete(name);
+  const input = Object.fromEntries(entries);
+  let body: Record<string, string | number | boolean>;
+  if (offer && entries.has('withdraw')) {
+    // Withdrawal changes visibility only. Never combine it with edits or a client revision.
+    if (offer.status !== 'PUBLISHED' || !withdrawal.safeParse(input).success)
+      return { kind: 'INVALID' };
+    body = { status: 'DRAFT', expectedRevision: offer.revision };
+  } else if (offer) {
+    const parsed = edit(offer).safeParse(input);
+    if (!parsed.success) return { kind: 'INVALID' };
+    const { availableQuantity, leadTimeDays, publish } = parsed.data;
+    const unitPriceMinor = money(parsed.data.unitPriceMinor).amountMinor;
+    if (publish && offer.status !== 'DRAFT') return { kind: 'INVALID' };
+    // Diff against the signed snapshot so a quantity-only edit cannot reset a newer price.
+    body = {
+      ...(unitPriceMinor !== offer.unitPriceMinor ? { unitPriceMinor } : {}),
+      ...(availableQuantity !== offer.availableQuantity ? { availableQuantity } : {}),
+      ...(leadTimeDays !== offer.leadTimeDays ? { leadTimeDays } : {}),
+      ...(publish ? { status: 'PUBLISHED' } : {}),
+    };
+    if (!Object.keys(body).length) return { kind: 'UNCHANGED' };
+    // Only the signed baseline can supply the revision, including on retries.
+    body.expectedRevision = offer.revision;
+    if (body.unitPriceMinor !== undefined || body.leadTimeDays !== undefined) {
+      body.expectedVersion = offer.version;
+    }
+  } else {
+    const parsed = creation.safeParse(input);
+    if (!parsed.success) return { kind: 'INVALID' };
+    const { publish, ...terms } = parsed.data;
+    const price = money(terms.unitPriceMinor);
+    body = {
+      ...terms,
+      unitPriceMinor: price.amountMinor,
+      currency: price.currency,
+      publish: publish === 'yes',
+    };
+  }
+
+  const values = JSON.stringify(body);
+  if (retryValues !== undefined && retryValues !== values) return { kind: 'STALE' };
+  // A sparse PATCH still needs confirmation of the terms the seller reviewed.
+  const expected = offer
+    ? {
+        unitPriceMinor: offer.unitPriceMinor,
+        currency: offer.currency,
+        availableQuantity: offer.availableQuantity,
+        minimumQuantity: offer.minimumQuantity,
+        leadTimeDays: offer.leadTimeDays,
+        status: offer.status,
+        ...body,
+      }
+    : body;
+  const result = await writeThroughGateway(session, {
+    path: offer ? `/v1/offers/${offer.id}` : '/v1/offers',
+    method: offer ? 'PATCH' : 'POST',
+    submissionId,
+    body,
+    mapping: {
+      paths: { expectedRevision: 'snapshot', expectedVersion: 'snapshot' },
+      byDetailCode: {
+        OFFER_REVISION_STALE: 'پیشنهاد تغییر کرده است.',
+        OFFER_VERSION_STALE: 'شرایط پیشنهاد تغییر کرده است.',
+      },
+    },
+    schema: sellerOffer.refine(
+      (saved) =>
+        saved.supplierOrganizationId === organizationId &&
+        (offer
+          ? saved.id === offer.id &&
+            saved.productId === offer.productId &&
+            saved.version === offer.version + (body.expectedVersion === undefined ? 0 : 1) &&
+            saved.revision > offer.revision
+          : saved.status === (body.publish ? 'PUBLISHED' : 'DRAFT') &&
+            saved.version === INITIAL_OFFER_VERSION) &&
+        Object.entries(expected).every(
+          ([key, value]) =>
+            key === 'publish' ||
+            key === 'expectedRevision' ||
+            key === 'expectedVersion' ||
+            saved[key as keyof typeof saved] === value,
+        ),
+    ),
+  });
+  switch (result.kind) {
+    case 'CREATED':
+      return { kind: 'SAVED', ...(drawn.worklist && { worklist: drawn.worklist }) };
+    case 'UNKNOWN_OUTCOME':
+    case 'IN_PROGRESS':
+      return {
+        kind: 'UNCONFIRMED',
+        correlationId: result.correlationId,
+        values,
+        ...(offer ? {} : { publish: body.publish === true }),
+      };
+    case 'NOT_FOUND':
+    case 'FORBIDDEN':
+      return { kind: 'FORBIDDEN' };
+    case 'INVALID':
+      return result.fieldErrors.snapshot ? { kind: 'STALE' } : { kind: 'INVALID' };
+    case 'UNAVAILABLE':
+      return { kind: 'UNAVAILABLE' };
+  }
+}

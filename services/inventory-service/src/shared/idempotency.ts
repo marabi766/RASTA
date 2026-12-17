@@ -207,7 +207,9 @@ export interface ClaimFence<T> {
  */
 export type ReplayGuard<T> = (stored: T) => Promise<void>;
 
-type Claim = { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number; body: unknown };
+type Claim =
+  | { kind: 'PROCEED'; token: string }
+  | { kind: 'REPLAY'; status: number | null; body: unknown; token: string };
 
 export type IdempotencyEnv = Pick<
   InventoryEnv,
@@ -353,15 +355,32 @@ export class IdempotencyStore {
     successStatus: number,
     work: (fence: ClaimFence<T>) => Promise<T>,
     stillVisible: ReplayGuard<T>,
+    options?: { bindResponse: true },
   ): Promise<{ result: T; executed: boolean }> {
     this.authorize();
     const { key, replayDeadlineMs } = request;
+    // For creations without a command key on the resource, bind the original result (including
+    // its generated ID) to this caller, request and key. Unbound legacy claims fail closed.
+    const binding = (response: unknown): string =>
+      hashRequest({
+        organizationId: getOrganizationId(),
+        endpoint,
+        key,
+        requestHash: this.hash(body),
+        status: successStatus,
+        response,
+      });
     const claim = await this.claim(endpoint, key, body, replayDeadlineMs);
     if (claim.kind === 'REPLAY') {
+      if (claim.status !== successStatus)
+        throw RastaError.internal('Invalid stored response status');
+      if (options?.bindResponse && claim.token !== binding(claim.body))
+        throw RastaError.internal('Invalid stored response binding');
       const stored = claim.body as T;
       await stillVisible(stored);
       // The guard's read was a wait too: the last word before the stored body leaves.
       await this.assertStoredWindowOpen(endpoint, replayDeadlineMs);
+      idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
       return { result: stored, executed: false };
     }
 
@@ -378,6 +397,7 @@ export class IdempotencyStore {
           successStatus,
           value,
           replayDeadlineMs,
+          options?.bindResponse ? binding(value) : undefined,
         );
         stored = { value };
         return value;
@@ -442,12 +462,16 @@ export class IdempotencyStore {
     status: number,
     body: unknown,
     replayDeadlineMs: number | undefined,
+    responseBinding?: string,
   ): Promise<void> {
     const organizationId = getOrganizationId();
     const { count } = await tx.idempotencyKey.updateMany({
       where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
       data: {
         state: 'COMPLETED',
+        // The random lease token fences the update above. Only completion retires it, in the
+        // same transaction as the resource, outbox and response.
+        ...(responseBinding === undefined ? {} : { claimToken: responseBinding }),
         responseStatus: status,
         responseBody: body as object,
         expiresAt: new Date(
@@ -633,10 +657,11 @@ export class IdempotencyStore {
 
     if (existing.state === 'IN_PROGRESS') return IN_FLIGHT;
 
-    idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
+    if (existing.state !== 'COMPLETED') throw RastaError.internal('Invalid stored command state');
     return {
       kind: 'REPLAY',
-      status: existing.responseStatus ?? 200,
+      token: existing.claimToken,
+      status: existing.responseStatus,
       body: existing.responseBody,
     };
   }

@@ -32,6 +32,7 @@ import { ContextField } from '@/app/ContextField';
  */
 
 export interface TimelineScreenProps {
+  readonly insuranceEnabled?: boolean;
   readonly result: ReadResult<AssetTimelinePage>;
   readonly assetId: string;
   readonly query: InContext<AssetTimelineQuery>;
@@ -63,7 +64,15 @@ const CONTROL =
   'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ' +
   'focus-visible:outline-focus';
 
-function Filters({ assetId, query }: { assetId: string; query: InContext<AssetTimelineQuery> }) {
+function Filters({
+  assetId,
+  query,
+  insuranceEnabled,
+}: {
+  insuranceEnabled: boolean;
+  assetId: string;
+  query: InContext<AssetTimelineQuery>;
+}) {
   return (
     <form
       method="get"
@@ -81,11 +90,13 @@ function Filters({ assetId, query }: { assetId: string; query: InContext<AssetTi
           className={CONTROL}
         >
           <option value="">همه</option>
-          {timelineCategoryOptions.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
+          {timelineCategoryOptions
+            .filter((option) => insuranceEnabled || option.value !== 'INSURANCE')
+            .map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
         </select>
       </label>
 
@@ -133,7 +144,17 @@ function EntryRows({
   );
 }
 
-export function TimelineScreen({ result, assetId, query, demoMode }: TimelineScreenProps) {
+export function TimelineScreen({
+  result,
+  assetId,
+  query,
+  demoMode,
+  insuranceEnabled = true,
+}: TimelineScreenProps) {
+  // A page containing only hidden events can still lead to visible history.
+  const hasPage =
+    result.kind === 'OK' &&
+    (result.data.items.length > 0 || (result.data.hasMore && result.data.nextCursor !== null));
   const filtered = Boolean(query.category);
   const dossierHref = `/assets/${encodeURIComponent(assetId)}`;
 
@@ -152,7 +173,7 @@ export function TimelineScreen({ result, assetId, query, demoMode }: TimelineScr
       <DemoModeNotice mode={demoMode} />
 
       <Section headingId="filters" title="پالایش">
-        <Filters assetId={assetId} query={query} />
+        <Filters insuranceEnabled={insuranceEnabled} assetId={assetId} query={query} />
       </Section>
 
       <Section headingId="timeline-entries" title="فهرست">
@@ -176,7 +197,7 @@ export function TimelineScreen({ result, assetId, query, demoMode }: TimelineScr
           />
         ) : null}
 
-        {result.kind === 'OK' && result.data.items.length === 0 ? (
+        {result.kind === 'OK' && !hasPage ? (
           filtered ? (
             <EmptyState
               title="چیزی با این پالایش پیدا نشد"
@@ -191,9 +212,7 @@ export function TimelineScreen({ result, assetId, query, demoMode }: TimelineScr
           )
         ) : null}
 
-        {result.kind === 'OK' && result.data.items.length > 0 ? (
-          <EntryRows page={result.data} assetId={assetId} query={query} />
-        ) : null}
+        {hasPage ? <EntryRows page={result.data} assetId={assetId} query={query} /> : null}
       </Section>
     </>
   );

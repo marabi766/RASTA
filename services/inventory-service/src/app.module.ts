@@ -1,4 +1,5 @@
 import {
+  Inject,
   Module,
   type MiddlewareConsumer,
   type NestModule,
@@ -67,6 +68,7 @@ import { databaseClock } from './shared/clock';
 import { IdempotencyStore } from './shared/idempotency';
 import { inventoryReservationsOverdue } from './observability/metrics';
 import { HealthController, MetricsController } from './health/health.controller';
+import { moduleSelected } from './config/province-profile';
 import { ENV, LOGGER } from './tokens';
 import { loadInventoryEnv, SERVICE_NAME, type InventoryEnv } from './config/env';
 
@@ -302,6 +304,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
   private gaugeTimer?: NodeJS.Timeout;
 
   constructor(
+    @Inject(ENV) private readonly env: InventoryEnv,
     private readonly prisma: PrismaService,
     private readonly relay: OutboxRelay,
     private readonly purge: OutboxPurgeScheduler,
@@ -323,6 +326,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     // First of all (D-045): nothing is served, swept or relayed as a role that could lift
     // this service's database guards.
     await this.prisma.assertRuntimeRole();
+    if (!moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'inventory')) return;
 
     this.sweeper.start();
     this.relay.start();

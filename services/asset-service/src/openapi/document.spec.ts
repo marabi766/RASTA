@@ -222,8 +222,24 @@ describe('POST /v1/assets in the served document (#169)', () => {
   });
 });
 
+it('requires a scoped receipt on insurance policy writes without exposing raw identifiers', async () => {
+  const document = await buildDocument();
+  const response = document.paths['/v1/assets/{id}/insurance-policies']?.post?.responses['201'];
+  const schema =
+    response && 'content' in response ? response.content?.['application/json']?.schema : undefined;
+  expect(schema).toMatchObject({
+    required: expect.arrayContaining(['receiptProof', 'premiumMinor', 'insuredValueMinor']),
+    properties: { receiptProof: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$' } },
+  });
+  for (const field of ['organizationId', 'assetId', 'submissionId']) {
+    expect(schema).not.toHaveProperty(`properties.${field}`);
+  }
+});
+
 describe.each([
+  ['/v1/assets/{id}/insurance-simulations', 'insurance simulation'],
   ['/v1/assets/{id}/insurance-policies', 'insurance policy'],
+  ['/v1/assets/{id}/insurance-claims', 'insurance claim'],
   ['/v1/assets/{id}/inspections', 'technical inspection'],
   ['/v1/assets/{id}/documents', 'document reference'],
 ])('POST %s in the served document (EXP-002 slices 6 and 7)', (path, _what) => {
@@ -414,9 +430,9 @@ describe('every validated input is published from its validator (FU-078)', () =>
     return operation;
   }
 
-  it('finds every validated input of the real controllers (15 bodies, 3 queries)', () => {
-    expect(validated.filter((input) => input.kind === 'body')).toHaveLength(15);
-    expect(validated.filter((input) => input.kind === 'query')).toHaveLength(3);
+  it('finds every validated input of the real controllers (16 bodies, 5 queries)', () => {
+    expect(validated.filter((input) => input.kind === 'body')).toHaveLength(16);
+    expect(validated.filter((input) => input.kind === 'query')).toHaveLength(5);
   });
 
   it('publishes every validated body as its validator, converted', () => {
@@ -513,7 +529,7 @@ describe('every validated input is published from its validator (FU-078)', () =>
       }
     }
     expect(failures).toEqual([]);
-    expect(compiled).toBe(15);
+    expect(compiled).toBe(16);
   });
 
   it.each([

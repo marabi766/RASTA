@@ -1,0 +1,183 @@
+import { getOrganizationId, tryGetContext } from '@rasta/nest-common';
+import { ORDER_OBLIGATION_TYPE } from '../access/access';
+import { SERVICE_NAME } from '../config/env';
+import type { Prisma, SettlementReversalStatus, TransactionStatus } from '../generated/prisma';
+import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
+
+type PurchaseReview =
+  { status: 'PENDING' | 'APPLIED'; rewardIds: string[] } | { status: 'REJECTED'; rewardIds: [] };
+
+type Grant = { id: string; userId?: string; ruleId?: string; points?: number };
+type Evaluation = { userId: string; ruleIds: string[] };
+export type PurchaseReversalStatus = 'PENDING' | 'PARTIALLY_APPLIED' | 'APPLIED' | 'REJECTED';
+type Snapshot = {
+  status: PurchaseReversalStatus;
+  grants: Grant[];
+  evaluation: Evaluation | null;
+};
+
+type Evidence = {
+  status: TransactionStatus;
+  cases: SettlementReversalStatus[];
+  fullyReversed: boolean;
+  grants: Grant[];
+  evaluation: Evaluation | null;
+};
+
+/**
+ * Internal review only. Resolve the buyer's order from economic records, never
+ * from a return event or a reversal's source reference. No reversal or
+ * inconsistent evidence yields null. A rejected case alone affects no grants.
+ */
+export async function readPurchaseReversal(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  orderId: string,
+  settlementId: string,
+): Promise<PurchaseReview | null> {
+  const snapshot = await readPurchaseReversalSnapshot(
+    db,
+    organizationId,
+    orderId,
+    settlementId,
+    false,
+  );
+  if (!snapshot) return null;
+  if (snapshot.status === 'REJECTED') return { status: 'REJECTED', rewardIds: [] };
+  return {
+    status: snapshot.status === 'PARTIALLY_APPLIED' ? 'APPLIED' : snapshot.status,
+    rewardIds: snapshot.grants.map(({ id }) => id),
+  };
+}
+
+/** A member breakdown is restricted to this service's tenant-bound system context. */
+export async function readPurchaseReversalGrants(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  orderId: string,
+  settlementId: string,
+): Promise<Snapshot | null> {
+  const caller = tryGetContext();
+  if (
+    caller?.authType !== 'SERVICE' ||
+    caller.callerService !== SERVICE_NAME ||
+    !caller.roles.includes('SYSTEM') ||
+    caller.organizationId !== organizationId
+  )
+    return null;
+  return readPurchaseReversalSnapshot(db, organizationId, orderId, settlementId, true);
+}
+
+/** Keep status, frozen evaluation and grants in one statement snapshot. */
+async function readPurchaseReversalSnapshot(
+  db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  organizationId: string,
+  orderId: string,
+  settlementId: string,
+  includeMembers: boolean,
+): Promise<Snapshot | null> {
+  if (!organizationId || !orderId || !settlementId || getOrganizationId() !== organizationId)
+    return null;
+
+  // Aggregate cases separately so multiple rules never multiply reversed sums.
+  // PostgreSQL sums bigint as numeric. Keep subjects out of the ID-only review.
+  const rows = await db.$queryRaw<Evidence[]>`
+    SELECT t.status, evidence.cases,
+           evidence.gross = s.gross_amount_minor AS "fullyReversed",
+           (
+             SELECT COALESCE(jsonb_agg(
+                      CASE WHEN ${includeMembers}
+                        THEN jsonb_build_object('id', g.id, 'userId', g.user_id,
+                                                'ruleId', g.rule_id, 'points', g.points)
+                        ELSE jsonb_build_object('id', g.id)
+                      END ORDER BY g.id), '[]'::jsonb)
+             FROM reward g
+             JOIN reward_rule rule ON rule.id = g.rule_id
+              AND (rule.organization_id = ${organizationId} OR rule.organization_id IS NULL)
+              AND rule.trigger_event = g.trigger_event
+              AND rule.reward_type = 'POINTS' AND rule.credit_per_point_minor IS NULL
+             WHERE g.organization_id = ${organizationId}
+               AND g.trigger_event = 'ORDER_COMPLETED' AND g.source_reference = t.source_reference
+               AND g.points > 0 AND NOT g.monetised AND g.credit_amount_minor = 0
+               AND g.journal_id IS NULL AND g.currency = t.currency
+           ) AS grants,
+           CASE WHEN ${includeMembers} THEN (
+             SELECT jsonb_build_object('userId', e.subject_user_id, 'ruleIds', ARRAY(
+               SELECT rule.id FROM reward_rule rule
+                WHERE rule.id = ANY(e.rule_ids)
+                  AND (rule.organization_id = ${organizationId} OR rule.organization_id IS NULL)
+                  AND rule.trigger_event = e.trigger_event
+                  AND rule.reward_type = 'POINTS' AND rule.credit_per_point_minor IS NULL
+                ORDER BY rule.id
+             ))
+             FROM reward_source_evaluation e
+             WHERE e.organization_id = ${organizationId} AND e.source_reference = t.source_reference
+               AND e.trigger_event = 'ORDER_COMPLETED' AND e.origin = 'EVENT'
+               AND e.outcome = 'EVALUATED' AND e.subject_user_id IS NOT NULL
+           ) END AS evaluation
+    FROM "transaction" t
+    JOIN settlement s ON s.transaction_id = t.id AND s.id = ${settlementId}
+     AND s.organization_id = ${organizationId} AND s.payer_organization_id = ${organizationId}
+     AND s.payee_organization_id = t.counterparty_organization_id
+     AND s.gross_amount_minor = t.gross_amount_minor
+     AND s.commission_amount_minor = t.commission_amount_minor
+     AND s.net_amount_minor = t.net_amount_minor AND s.currency = t.currency
+    CROSS JOIN LATERAL (
+      SELECT array_agg(DISTINCT r.status::text) AS cases,
+             COALESCE(sum(r.gross_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS gross,
+             COALESCE(sum(r.commission_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS commission,
+             COALESCE(sum(r.net_minor) FILTER (WHERE r.status = 'APPLIED'), 0) AS net
+        FROM settlement_reversal r
+        LEFT JOIN journal j ON j.id = r.journal_id AND j.organization_id = ${organizationId}
+         AND j.transaction_id = t.id AND j.journal_type = 'SETTLEMENT_REVERSAL'
+       WHERE r.organization_id = ${organizationId}
+         AND r.transaction_id = t.id AND r.settlement_id = s.id
+      HAVING count(r.journal_id) = count(DISTINCT r.journal_id)
+         AND bool_and((CASE WHEN r.status = 'APPLIED' THEN
+               j.id IS NOT NULL AND r.gross_minor > 0 AND r.commission_minor >= 0
+               AND r.net_minor >= 0 AND r.gross_minor = r.commission_minor::numeric + r.net_minor
+             WHEN r.status IN ('OPEN', 'PROPOSED', 'REJECTED') THEN r.journal_id IS NULL
+             ELSE FALSE END) IS TRUE)
+    ) evidence
+    WHERE t.organization_id = ${organizationId} AND t.counterparty_organization_id <> ${organizationId}
+      AND t.source_type = ${ORDER_SOURCE_TYPE} AND t.source_reference = ${orderId}
+      AND t.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
+      AND t.business_line = 'PARTS' AND t.currency = 'IRR' AND t.gross_amount_minor > 0
+      AND t.gross_amount_minor = t.commission_amount_minor::numeric + t.net_amount_minor
+      AND evidence.gross <= s.gross_amount_minor AND evidence.net <= s.net_amount_minor
+      AND evidence.commission <= s.commission_amount_minor
+      AND NOT EXISTS (
+        SELECT 1 FROM settlement_creation_quarantine q WHERE q.transaction_id = t.id
+      )
+  `;
+  const [row] = rows;
+  if (!row || rows.length !== 1) return null;
+  const { status, cases, fullyReversed, evaluation } = row;
+  const byId = new Map<string, Grant>();
+  for (const grant of row.grants) {
+    if (!grant.id?.trim()) return null;
+    const prior = byId.get(grant.id);
+    if (
+      prior &&
+      (prior.userId !== grant.userId ||
+        prior.ruleId !== grant.ruleId ||
+        prior.points !== grant.points)
+    )
+      return null;
+    byId.set(grant.id, grant);
+  }
+  const grants = [...byId.values()];
+
+  // An applied partial reversal still matters after another request is rejected
+  // or while another proposal awaits approval. Never prorate or debit points.
+  if (cases.includes('APPLIED')) {
+    if (status !== (fullyReversed ? 'REVERSED' : 'PARTIALLY_REVERSED')) return null;
+    return { status: fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED', grants, evaluation };
+  }
+  if (status !== 'SETTLED') return null;
+  if (cases.includes('OPEN') || cases.includes('PROPOSED'))
+    return { status: 'PENDING', grants, evaluation };
+  if (cases.length === 1 && cases[0] === 'REJECTED')
+    return { status: 'REJECTED', grants: [], evaluation: null };
+  return null;
+}

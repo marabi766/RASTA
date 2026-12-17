@@ -1,11 +1,23 @@
-import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
-import { UnprocessableEventError } from '@rasta/nest-common';
-import { decideMirror, mirrorStepOf, type MirroredRequest, type MirrorStep } from './return-mirror';
+import { DLQ_REASONS, ERROR_CODES, EVENT_HEADERS, type EventEnvelope } from '@rasta/contracts';
+import { UnprocessableEventError, type EventHandler } from '@rasta/nest-common';
+import type { ReturnStatusHistory } from '../generated/prisma';
 import {
+  decideMirror,
+  mirrorLineEvidence,
+  mirrorStepOf,
+  type MirroredRequest,
+  type MirrorStep,
+} from './return-mirror';
+import {
+  RETURN_MIRROR_CONSUMED_TOPICS,
+  RETURN_MIRROR_CONSUMER,
   RETURN_MIRROR_DISABLED,
   ReturnMirrorConsumer,
+  ReturnStepAheadError,
   returnMirrorConsumerFactory,
 } from './return-mirror.consumer';
+import { commandKeyHash } from './return.service';
+import { ReturnRepository } from './return.repository';
 
 /**
  * The return mirror's pure half (RUN-005 PR 3): what an inventory return event is, and whether it
@@ -166,6 +178,16 @@ describe('mirrorStepOf — what an inventory event is to the mirror', () => {
     }
   });
 
+  it.each([{ aggregateType: 'Order' }, { aggregateId: REQUEST }, { streamKey: REQUEST }])(
+    'refuses a shipment envelope crossed with %j',
+    (overrides) => {
+      const error = refusal(() =>
+        mirrorStepOf(envelope('RETURN_SHIPMENT_DISPATCHED', {}, overrides)),
+      );
+      expect(error.reason).toBe(DLQ_REASONS.SOURCE_UNCONFIRMED);
+    },
+  );
+
   it('refuses a stream position that is not the payload’s', () => {
     expect(mirrorStepOf(envelope('RETURN_SHIPMENT_RECEIVED', {}, { streamSeq: 2 }))?.seq).toBe(2);
     const error = refusal(() =>
@@ -182,11 +204,15 @@ describe('decideMirror — whether a step may move the request it names', () => 
 
     const [received, second] = step('RETURN_SHIPMENT_RECEIVED');
     const inTransit = request({ status: 'IN_TRANSIT', version: 3, returnShipmentId: SHIPMENT });
-    expect(decideMirror(received, second, inTransit, STRICT)).toBe('APPLY');
+    expect(decideMirror(received, second, inTransit, STRICT, mirrorLineEvidence(first))).toBe(
+      'APPLY',
+    );
 
     const [resolved, fourth] = step('RETURN_SHIPMENT_RESOLVED');
     const inspected = request({ status: 'INSPECTED', version: 5, returnShipmentId: SHIPMENT });
-    expect(decideMirror(resolved, fourth, inspected, STRICT)).toBe('APPLY');
+    expect(decideMirror(resolved, fourth, inspected, STRICT, mirrorLineEvidence(second))).toBe(
+      'APPLY',
+    );
   });
 
   it('calls a step at or below the one reached stale, and one beyond the next ahead', () => {
@@ -204,15 +230,16 @@ describe('decideMirror — whether a step may move the request it names', () => 
     expect(decideMirror(x, resolved, done, STRICT)).toBe('STALE');
   });
 
-  it('refuses a request it does not know', () => {
+  it('does not distinguish a missing request from another buyer’s', () => {
     const [source, first] = step('RETURN_SHIPMENT_DISPATCHED');
     const error = refusal(() => decideMirror(source, first, null, STRICT));
-    expect(error.reason).toBe(DLQ_REASONS.BUSINESS_RULE_VIOLATION);
+    expect(error.reason).toBe(DLQ_REASONS.SOURCE_UNCONFIRMED);
   });
 
   it('refuses, before telling anything apart, a request of other organizations or order', () => {
     const [source, first] = step('RETURN_SHIPMENT_DISPATCHED');
     for (const other of [
+      request({ id: 'RET_OTHER' }),
       request({ supplierOrganizationId: 'ORG-OTHER-SUPPLIER' }),
       request({ organizationId: 'ORG-OTHER-BUYER' }),
       request({ orderId: `ORD_${'1'.repeat(26)}` }),
@@ -327,9 +354,65 @@ describe('decideMirror — whether a step may move the request it names', () => 
         ],
       });
       expect(refusal(() => decideMirror(tooMany, t, inspected, STRICT)).message).toMatch(/exceeds/);
+    });
 
-      const [nothing, n] = step('RETURN_SHIPMENT_RESOLVED', { dispositions: [] });
-      expect(decideMirror(nothing, n, inspected, STRICT)).toBe('APPLY');
+    it('requires evidence even for an empty resolution and refuses legacy event-only hashes', () => {
+      const inTransit = request({ status: 'IN_TRANSIT', version: 3, returnShipmentId: SHIPMENT });
+      const inspected = request({ status: 'INSPECTED', version: 5, returnShipmentId: SHIPMENT });
+      const receipt = step('RETURN_SHIPMENT_RECEIVED');
+      const empty = step('RETURN_SHIPMENT_RESOLVED', { dispositions: [] });
+      for (const hash of [null, 'a'.repeat(64)]) {
+        expect(() => decideMirror(...receipt, inTransit, STRICT, hash)).toThrow(
+          UnprocessableEventError,
+        );
+        expect(() => decideMirror(...empty, inspected, STRICT, hash)).toThrow(
+          UnprocessableEventError,
+        );
+      }
+    });
+
+    it('matches even zero receipts to partial dispatch and compares outcomes per line regardless of order', () => {
+      const other = { ...line, orderLineId: 'OLN_2', productId: 'PRD_2' };
+      const lines = [line, other].map(({ orderLineId, productId }) => ({
+        orderLineId,
+        productId,
+        quantity: 3,
+      }));
+      const partial = { partialDispatchAllowed: true };
+      const inTransit = request({
+        lines,
+        status: 'IN_TRANSIT',
+        version: 3,
+        returnShipmentId: SHIPMENT,
+      });
+      const dispatched = mirrorLineEvidence(
+        step('RETURN_SHIPMENT_DISPATCHED', { lines: [line, other] })[1],
+      );
+      const first = { ...line, receivedQuantity: 2 };
+      const second = { ...other, receivedQuantity: 0 };
+      const receipt = step('RETURN_SHIPMENT_RECEIVED', { lines: [second, first] });
+      expect(decideMirror(...receipt, inTransit, partial, dispatched)).toBe('APPLY');
+      for (const invalid of [[first], [first, { ...second, expectedQuantity: 3 }]]) {
+        const changed = step('RETURN_SHIPMENT_RECEIVED', { lines: invalid });
+        expect(() => decideMirror(...changed, inTransit, partial, dispatched)).toThrow(/dispatch/);
+      }
+      const onlyFirst = mirrorLineEvidence(step('RETURN_SHIPMENT_DISPATCHED')[1]);
+      expect(() => decideMirror(...receipt, inTransit, partial, onlyFirst)).toThrow(/dispatch/);
+
+      const inspected = request({
+        lines,
+        status: 'INSPECTED',
+        version: 5,
+        returnShipmentId: SHIPMENT,
+      });
+      const received = mirrorLineEvidence(receipt[1]);
+      const outcome = { orderLineId: line.orderLineId, disposition: 'RESTOCK', quantity: 2 };
+      const moved = step('RETURN_SHIPMENT_RESOLVED', {
+        dispositions: [{ ...outcome, orderLineId: other.orderLineId }],
+      });
+      expect(() => decideMirror(...moved, inspected, partial, received)).toThrow(/receipt/);
+      const exact = step('RETURN_SHIPMENT_RESOLVED', { dispositions: [outcome] });
+      expect(decideMirror(...exact, inspected, partial, received)).toBe('APPLY');
     });
   });
 });
@@ -345,13 +428,69 @@ describe('ReturnMirrorConsumer without a database', () => {
     },
   );
 
-  it('does not subscribe unless enabled, and says so', async () => {
-    expect(
-      returnMirrorConsumerFactory({ MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED: false }, jest.fn()),
-    ).toBeNull();
+  const selection = (provinceId: string, ...modules: string[]): string =>
+    JSON.stringify({ provinceId, modules });
+  const profile = (...modules: string[]): string => selection('region:01', ...modules);
+  const required = ['parts', 'inventory', 'return-shipments'];
+  const enabled = {
+    SERVICE_NAME: 'marketplace-service',
+    KAFKA_SASL_USERNAME: 'marketplace-service',
+    KAFKA_SASL_PASSWORD: 'synthetic',
+    KAFKA_SSL: true,
+    KAFKA_ALLOW_PLAINTEXT: false,
+    MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED: true,
+    RASTA_PROVINCE_PROFILE: profile(...required),
+  };
+  const backlog = Object.keys(PAYLOADS).map((name) => envelope(name));
+
+  it.each([
+    'یزد',
+    'ir.yazd',
+    'ir.یزد',
+    'region:01',
+    'ir+01',
+    'ir..yazd',
+    '.یزد',
+    'ir.yazd.',
+    'ir/یزد',
+  ])('selects the mirror for %s with only the required modules', (provinceId) => {
+    const build = jest.fn();
+    const env = { ...enabled, RASTA_PROVINCE_PROFILE: selection(provinceId, ...required) };
+    expect(returnMirrorConsumerFactory(env, build)).toBe(build);
+  });
+
+  it.each([
+    ['parts only', profile('parts')],
+    ['parts with inventory', profile('parts', 'inventory')],
+    ['direct orders, grouped demands and RFQ', profile('parts', 'procurement', 'rfq')],
+    ['absent profile', undefined],
+    ['malformed JSON', '{'],
+    ['missing province', JSON.stringify({ modules: required })],
+    ['empty province', JSON.stringify({ provinceId: ' ', modules: required })],
+    ['non-string province', JSON.stringify({ provinceId: 1, modules: required })],
+    ['extra field', JSON.stringify({ provinceId: 'یزد', modules: required, extra: true })],
+    ['empty string', selection('', ...required)],
+    ['leading whitespace', selection(' region:01', ...required)],
+    ['trailing whitespace', selection('ir+01\n', ...required)],
+    ['embedded whitespace', selection('ir. یزد', ...required)],
+    ['non-breaking space', selection('ir\u00a001', ...required)],
+    ['control', selection('ir\u000001', ...required)],
+    ['C1 control', selection('ir\u008001', ...required)],
+    ['bidi override', selection('ir\u202e01', ...required)],
+    ['missing inventory in dotted profile', selection('ir.yazd', 'parts', 'return-shipments')],
+    ['missing parts in Unicode profile', selection('یزد', 'inventory', 'return-shipments')],
+    ['missing parts', profile('inventory', 'return-shipments')],
+    ['missing inventory', profile('parts', 'return-shipments')],
+    ['duplicate module', profile(...required, 'parts')],
+    ['unknown module', profile(...required, 'unknown')],
+    ['RFQ without procurement', profile(...required, 'rfq')],
+  ])('does not subscribe or touch persistence for %s', async (_label, raw) => {
+    const build = jest.fn();
+    const factory = returnMirrorConsumerFactory({ ...enabled, RASTA_PROVINCE_PROFILE: raw }, build);
+    expect(factory).toBeNull();
     const logger = silent();
     const consumer = new ReturnMirrorConsumer(
-      null,
+      factory,
       untouchable as never,
       untouchable as never,
       untouchable as never,
@@ -359,13 +498,27 @@ describe('ReturnMirrorConsumer without a database', () => {
       logger,
     );
     await consumer.start();
+    for (const event of backlog) {
+      await expect(consumer.handle(event)).resolves.toBe('SKIPPED');
+    }
     await consumer.stop();
+    expect(build).not.toHaveBeenCalled();
     expect(logger.warn).toHaveBeenCalledWith(RETURN_MIRROR_DISABLED);
+  });
+
+  it.each([
+    { MARKETPLACE_RETURN_MIRROR_CONSUMER_ENABLED: false },
+    { KAFKA_SSL: false },
+    { KAFKA_ALLOW_PLAINTEXT: true },
+    { KAFKA_SASL_USERNAME: 'inventory-service' },
+    { KAFKA_SASL_PASSWORD: '' },
+  ])('selection cannot override the flag or broker policy %j', (override) => {
+    expect(returnMirrorConsumerFactory({ ...enabled, ...override }, jest.fn())).toBeNull();
   });
 
   it('skips another event, and refuses a forged tenant, before any transaction', async () => {
     const consumer = new ReturnMirrorConsumer(
-      null,
+      returnMirrorConsumerFactory(enabled, jest.fn()),
       untouchable as never,
       untouchable as never,
       untouchable as never,
@@ -377,4 +530,503 @@ describe('ReturnMirrorConsumer without a database', () => {
       consumer.handle(envelope('RETURN_SHIPMENT_DISPATCHED', {}, { tenantId: BUYER })),
     ).rejects.toMatchObject({ reason: DLQ_REASONS.SOURCE_UNCONFIRMED });
   });
+
+  function fixture(quantity = ownLine.quantity) {
+    let history = new Map<string, string>();
+    const historyResult = jest.fn((data: ReturnStatusHistory) => ({
+      ...data,
+      occurredAt: new Date(data.occurredAt),
+    }));
+    const marked = new Set<string>();
+    const processedEvent = {
+      findUnique: ({ where }: { where: { eventId_consumerName: { eventId: string } } }) => {
+        const { eventId } = where.eventId_consumerName;
+        return marked.has(eventId) ? { eventId } : null;
+      },
+      create: jest.fn(({ data }: { data: { eventId: string } }) => marked.add(data.eventId)),
+    };
+    const goods = {
+      mirrorFacts: jest.fn().mockResolvedValue({
+        receipt: PAYLOADS.RETURN_SHIPMENT_RECEIVED,
+        resolution: PAYLOADS.RETURN_SHIPMENT_RESOLVED,
+      }),
+    };
+    const tx = {
+      outboxMessage: { findFirst: jest.fn().mockResolvedValue(null) },
+      processedEvent,
+      returnStatusHistory: {
+        create: ({ data }: { data: ReturnStatusHistory }) => {
+          history.set(data.toStatus, data.commandKeyHash);
+          return historyResult(data);
+        },
+        findFirst: jest.fn(({ where }: { where: { toStatus: string } }) => {
+          const commandKeyHash = history.get(where.toStatus);
+          return commandKeyHash ? { commandKeyHash } : null;
+        }),
+      },
+    };
+    const prisma = {
+      transaction: jest.fn(async (work: (client: typeof tx) => Promise<unknown>) => {
+        const before = row;
+        const previousHistory = new Map(history);
+        try {
+          return await work(tx);
+        } catch (error) {
+          row = before;
+          history = previousHistory;
+          throw error;
+        }
+      }),
+    };
+    let row = { ...request(), lines: [{ ...ownLine, quantity }], updatedAt: new Date(0) };
+    const persisted = new ReturnRepository(prisma as never);
+    const repository = {
+      lockRequest: jest.fn(() => {
+        const { lines: _lines, ...locked } = row;
+        return locked;
+      }),
+      findWithLines: jest.fn(() => row),
+      advance: jest.fn((_tx: unknown, _locked: unknown, update: Partial<typeof row>) => {
+        row = { ...row, ...update };
+        return true;
+      }),
+      insertHistory: jest.fn(persisted.insertHistory.bind(persisted)),
+      mirrorLineHash: persisted.mirrorLineHash.bind(persisted),
+    };
+    const events = { enqueue: jest.fn() };
+    const subscription = { start: jest.fn(), stop: jest.fn() };
+    const build = jest.fn((_handler: EventHandler) => subscription);
+    const mirror = (raw: string): ReturnMirrorConsumer =>
+      new ReturnMirrorConsumer(
+        returnMirrorConsumerFactory({ ...enabled, RASTA_PROVINCE_PROFILE: raw }, build),
+        prisma as never,
+        repository as never,
+        events as never,
+        STRICT,
+        silent(),
+        goods,
+      );
+
+    return {
+      get history() {
+        return history;
+      },
+      historyResult,
+      goods,
+      mirror,
+      repository,
+      prisma,
+      tx,
+      processedEvent,
+      marked,
+      events,
+      subscription,
+      build,
+      get row() {
+        return row;
+      },
+    };
+  }
+
+  const ownLine = {
+    ...request().lines[0]!,
+    id: 'RLN_1',
+    organizationId: BUYER,
+    returnRequestId: REQUEST,
+  };
+  async function upgraded(index: number) {
+    const f = fixture();
+    const consumer = f.mirror(profile(...required));
+    for (const event of backlog.slice(0, index)) await consumer.handle(event);
+    const prior = index === 1 ? backlog[0]! : backlog[1]!;
+    const status = index === 1 ? 'IN_TRANSIT' : 'RECEIVED';
+    const hash = commandKeyHash('EVENT rasta.inventory.v1', SHIPMENT, prior.eventId);
+    f.history.set(status, hash);
+    f.tx.outboxMessage.findFirst.mockResolvedValue({
+      headers: { [EVENT_HEADERS.causationId]: prior.eventId },
+    });
+    return { f, consumer, prior, status, hash, next: backlog[index]! };
+  }
+
+  it.each([1, 3])(
+    'recovers legacy evidence once at backlog index %i without rewriting history',
+    async (index) => {
+      const { f, consumer, status, hash, next } = await upgraded(index);
+      await expect(consumer.handle(next)).resolves.toBeUndefined();
+      await expect(f.mirror(profile(...required)).handle(next)).resolves.toBe('SKIPPED');
+      expect(f.tx.outboxMessage.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ organizationId: BUYER, aggregateId: REQUEST }),
+        }),
+      );
+      expect(f.goods.mirrorFacts).toHaveBeenCalledWith(SUPPLIER, REQUEST);
+      expect(f.goods.mirrorFacts).toHaveBeenCalledTimes(1);
+      expect(f.history.get(status)).toBe(hash);
+      for (const write of [
+        f.events.enqueue,
+        f.repository.insertHistory,
+        f.repository.advance,
+        f.processedEvent.create,
+      ])
+        expect(write).toHaveBeenCalledTimes(index + 1);
+    },
+  );
+
+  it.each([1, 3])('uses an exact stale replay after outbox cleanup at index %i', async (index) => {
+    const { f, consumer, prior, status, hash, next } = await upgraded(index);
+    f.tx.outboxMessage.findFirst.mockResolvedValue(null);
+    await consumer.handle({ ...prior, eventId: 'EVT_OTHER' });
+    await expect(consumer.handle(next)).rejects.toMatchObject({
+      reason: DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+    });
+    expect(f.goods.mirrorFacts).not.toHaveBeenCalled();
+    for (const event of [prior, prior])
+      await expect(consumer.handle(event)).resolves.toBe('SKIPPED');
+    expect(f.processedEvent.create).toHaveBeenCalledTimes(index + 1);
+    expect(f.events.enqueue).toHaveBeenCalledTimes(index);
+    await expect(f.mirror(profile(...required)).handle(next)).resolves.toBeUndefined();
+    expect(f.history.get(status)).toBe(hash);
+    expect(f.events.enqueue).toHaveBeenCalledTimes(index + 1);
+  });
+
+  it.each([1, 3])(
+    'never overrides a modern commitment with owner facts at index %i',
+    async (index) => {
+      const { f, consumer, status, prior } = await upgraded(index);
+      const step = mirrorStepOf(prior)!;
+      f.history.set(status, mirrorLineEvidence(step)!);
+      const changed =
+        index === 1
+          ? envelope('RETURN_SHIPMENT_RECEIVED', {
+              lines: [{ ...line, expectedQuantity: 1, receivedQuantity: 1 }],
+            })
+          : envelope('RETURN_SHIPMENT_RESOLVED', { dispositions: [] });
+      await expect(consumer.handle(changed)).rejects.toMatchObject({
+        reason: DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+      });
+      expect(f.goods.mirrorFacts).not.toHaveBeenCalled();
+      expect(f.events.enqueue).toHaveBeenCalledTimes(index);
+    },
+  );
+
+  const receipt = PAYLOADS.RETURN_SHIPMENT_RECEIVED;
+  const resolution = PAYLOADS.RETURN_SHIPMENT_RESOLVED;
+  it.each<[number, string, unknown]>([
+    [1, 'absent receipt', null],
+    [1, 'supplier', { receipt: { ...receipt, organizationId: BUYER } }],
+    [1, 'buyer', { receipt: { ...receipt, buyerOrganizationId: SUPPLIER } }],
+    [1, 'quantity', { receipt: { ...receipt, lines: [{ ...line, receivedQuantity: 2 }] } }],
+    [3, 'warehouse', { receipt: { ...receipt, destinationWarehouseId: 'WHS_other' }, resolution }],
+    [3, 'order', { receipt: { ...receipt, orderId: 'ORD_other' }, resolution }],
+    [3, 'receipt time', { receipt: { ...receipt, receivedAt: resolution.resolvedAt }, resolution }],
+    [
+      3,
+      'product',
+      { receipt: { ...receipt, lines: [{ ...receipt.lines[0], productId: 'PRD_2' }] }, resolution },
+    ],
+    [
+      3,
+      'receipt total',
+      { receipt: { ...receipt, lines: [{ ...line, receivedQuantity: 2 }] }, resolution },
+    ],
+    [3, 'shipment', { receipt, resolution: { ...resolution, returnShipmentId: 'RSP_other' } }],
+    [
+      3,
+      'disposition',
+      {
+        receipt,
+        resolution: {
+          ...resolution,
+          dispositions: [{ ...resolution.dispositions[0], disposition: 'RESTOCK' }],
+        },
+      },
+    ],
+    [3, 'missing resolution', { receipt, resolution: null }],
+  ])('refuses legacy step %i on inconsistent %s', async (index, _reason, answer) => {
+    const { f, consumer, status, hash, next } = await upgraded(index);
+    f.goods.mirrorFacts.mockResolvedValue(answer);
+    await expect(consumer.handle(next)).rejects.toBeInstanceOf(UnprocessableEventError);
+    expect(f.history.get(status)).toBe(hash);
+    expect(f.marked.has(next.eventId)).toBe(false);
+    expect(f.repository.advance).toHaveBeenCalledTimes(index);
+    expect(f.events.enqueue).toHaveBeenCalledTimes(index);
+  });
+
+  it('leaves inventory failure retryable with no second effect', async () => {
+    const { f, consumer, next } = await upgraded(1);
+    f.goods.mirrorFacts.mockRejectedValueOnce(new Error('offline'));
+    await expect(consumer.handle(next)).rejects.not.toBeInstanceOf(UnprocessableEventError);
+    expect(f.marked.has(next.eventId)).toBe(false);
+    await expect(consumer.handle(next)).resolves.toBeUndefined();
+    expect(f.events.enqueue).toHaveBeenCalledTimes(2);
+  });
+
+  const foreignLine = { ...ownLine, organizationId: 'ORG-OTHER', returnRequestId: 'RET_OTHER' };
+  const crossed = {
+    id: foreignLine.returnRequestId,
+    organizationId: foreignLine.organizationId,
+    lines: [foreignLine],
+  };
+
+  it.each<[string, (data: ReturnStatusHistory) => ReturnStatusHistory]>([
+    ['id', (data) => ({ ...data, id: 'RSH_OTHER' })],
+    ['tenant', (data) => ({ ...data, organizationId: SUPPLIER })],
+    ['request', (data) => ({ ...data, returnRequestId: 'RET_OTHER' })],
+    ['from status', (data) => ({ ...data, fromStatus: null })],
+    ['to status', (data) => ({ ...data, toStatus: 'RECEIVED' })],
+    ['version', (data) => ({ ...data, version: data.version + 1 })],
+    ['actor', (data) => ({ ...data, actorId: 'USR-OTHER' })],
+    ['correlation', (data) => ({ ...data, correlationId: 'COR-OTHER' })],
+    ['evidence hash', (data) => ({ ...data, commandKeyHash: '0'.repeat(64) })],
+    ['timestamp', (data) => ({ ...data, occurredAt: new Date(data.occurredAt.getTime() + 1) })],
+    ['mutated input', (data) => Object.assign(data, { organizationId: SUPPLIER })],
+    [
+      'mutated input timestamp',
+      (data) => {
+        data.occurredAt.setTime(data.occurredAt.getTime() + 1);
+        return data;
+      },
+    ],
+  ])(
+    'rolls back a substituted history %s and accepts valid retry once',
+    async (_field, replace) => {
+      const f = fixture();
+      const consumer = f.mirror(profile(...required));
+      const [source, dispatch] = step('RETURN_SHIPMENT_DISPATCHED');
+      const before = f.row;
+      f.historyResult.mockImplementationOnce(replace);
+
+      await expect(consumer.handle(source)).rejects.toMatchObject({
+        code: ERROR_CODES.INTERNAL_ERROR,
+        message: 'Return status history could not be verified',
+      });
+      expect(f.repository.advance).toHaveBeenCalledTimes(1);
+      expect(f.row).toEqual(before);
+      expect(f.history.size).toBe(0);
+      expect(f.processedEvent.create).not.toHaveBeenCalled();
+      expect(f.events.enqueue).not.toHaveBeenCalled();
+
+      await expect(consumer.handle(source)).resolves.toBeUndefined();
+      await expect(consumer.handle(source)).resolves.toBe('SKIPPED');
+      expect(f.row).toMatchObject({
+        organizationId: BUYER,
+        id: REQUEST,
+        status: 'IN_TRANSIT',
+        version: 3,
+      });
+      expect(f.history).toEqual(new Map([['IN_TRANSIT', mirrorLineEvidence(dispatch)]]));
+      expect(f.processedEvent.create).toHaveBeenCalledTimes(1);
+      expect(f.events.enqueue).toHaveBeenCalledTimes(1);
+      expect(f.events.enqueue).toHaveBeenCalledWith(
+        f.tx,
+        expect.objectContaining({
+          organizationId: BUYER,
+          aggregateId: REQUEST,
+          causationId: source.eventId,
+          eventName: 'RETURN_IN_TRANSIT',
+        }),
+      );
+    },
+  );
+
+  it.each<[string, number, Record<string, unknown>]>([
+    ['initial request', 1, crossed],
+    ['initial empty lines', 1, { lines: [] }],
+    ['initial duplicate line', 1, { lines: [ownLine, ownLine] }],
+    ['initial line buyer', 1, { lines: [{ ...ownLine, organizationId: 'ORG-OTHER' }] }],
+    ['initial line request', 1, { lines: [{ ...ownLine, returnRequestId: 'RET_OTHER' }] }],
+    ['initial version', 1, { version: 3 }],
+    ['persisted request', 2, crossed],
+    ['shipment', 2, { returnShipmentId: 'RSP_OTHER' }],
+    ['version', 2, { version: 4 }],
+    ['status', 2, { status: 'AUTHORIZED' }],
+    ['dispatch instant', 2, { inTransitAt: new Date(0) }],
+    ['line quantity', 2, { lines: [{ ...ownLine, quantity: 1 }] }],
+    ['line ownership', 2, { lines: [foreignLine] }],
+    ['reservation', 2, { dispatchReservationId: 'OTHER' }],
+  ])('rejects a substituted %s and accepts genuine redelivery once', async (_name, read, patch) => {
+    const f = fixture();
+    const consumer = f.mirror(profile(...required));
+    const source = envelope('RETURN_SHIPMENT_DISPATCHED');
+    const before = f.row;
+    if (read === 2) f.repository.findWithLines.mockImplementationOnce(() => f.row);
+    f.repository.findWithLines.mockImplementationOnce(() => ({ ...f.row, ...patch }));
+    await expect(consumer.handle(source)).rejects.toThrow(
+      'Return mirror transition could not be verified',
+    );
+    expect(f.repository.advance).toHaveBeenCalledTimes(read - 1);
+    expect(f.row).toEqual(before);
+    expect(f.processedEvent.create).not.toHaveBeenCalled();
+    expect(f.events.enqueue).not.toHaveBeenCalled();
+    await expect(consumer.handle(source)).resolves.toBeUndefined();
+    await expect(consumer.handle(source)).resolves.toBe('SKIPPED');
+    expect(f.repository.lockRequest).toHaveBeenCalledWith(f.tx, REQUEST, BUYER);
+    expect(f.repository.findWithLines).toHaveBeenCalledWith(REQUEST, f.tx, BUYER);
+    expect(f.processedEvent.create).toHaveBeenCalledTimes(1);
+    expect(f.events.enqueue).toHaveBeenCalledTimes(1);
+    expect(f.events.enqueue).toHaveBeenCalledWith(
+      f.tx,
+      expect.objectContaining({
+        organizationId: BUYER,
+        aggregateId: REQUEST,
+        eventName: 'RETURN_IN_TRANSIT',
+        payload: expect.objectContaining({
+          returnRequestId: REQUEST,
+          returnShipmentId: SHIPMENT,
+          returnVersion: 3,
+        }),
+      }),
+    );
+  });
+
+  it.each<[number, Record<string, unknown>]>([
+    [1, { receivedAt: new Date(0) }],
+    [2, { inspectionReportDocumentId: 'DOC_OTHER' }],
+    [3, { resolvedAt: new Date(0) }],
+  ])('verifies the persisted fields after %i prior steps', async (index, patch) => {
+    const f = fixture();
+    const consumer = f.mirror(profile(...required));
+    for (const prior of backlog.slice(0, index)) await consumer.handle(prior);
+    const source = backlog[index]!;
+    f.repository.findWithLines
+      .mockImplementationOnce(() => f.row)
+      .mockImplementationOnce(() => ({ ...f.row, ...patch }));
+    await expect(consumer.handle(source)).rejects.toThrow(
+      'Return mirror transition could not be verified',
+    );
+    expect(f.marked.has(source.eventId)).toBe(false);
+    expect(f.events.enqueue).toHaveBeenCalledTimes(index);
+    await expect(consumer.handle(source)).resolves.toBeUndefined();
+    await expect(consumer.handle(source)).resolves.toBe('SKIPPED');
+    expect(f.events.enqueue).toHaveBeenCalledTimes(index + 1);
+  });
+
+  it.each([0, 1, 3])(
+    'accounts for exactly %i units received out of five across restarts and redelivery',
+    async (receivedQuantity) => {
+      const f = fixture(5);
+      const consumer = f.mirror(profile(...required));
+      const shipped = { ...line, expectedQuantity: 5 };
+      await consumer.handle(envelope('RETURN_SHIPMENT_DISPATCHED', { lines: [shipped] }));
+
+      const rejectTwice = async (event: EventEnvelope, applied: number): Promise<void> => {
+        const restarted = f.mirror(profile(...required));
+        for (const attempt of [event, event]) {
+          await expect(restarted.handle(attempt)).rejects.toMatchObject({
+            reason: DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+          });
+        }
+        expect(f.marked.has(event.eventId)).toBe(false);
+        expect(f.repository.advance).toHaveBeenCalledTimes(applied);
+        expect(f.repository.insertHistory).toHaveBeenCalledTimes(applied);
+        expect(f.processedEvent.create).toHaveBeenCalledTimes(applied);
+        expect(f.events.enqueue).toHaveBeenCalledTimes(applied);
+      };
+
+      await rejectTwice(
+        envelope('RETURN_SHIPMENT_RECEIVED', {
+          lines: [{ ...shipped, expectedQuantity: 4, receivedQuantity }],
+        }),
+        1,
+      );
+      await consumer.handle(
+        envelope('RETURN_SHIPMENT_RECEIVED', { lines: [{ ...shipped, receivedQuantity }] }),
+      );
+      await consumer.handle(envelope('RETURN_SHIPMENT_INSPECTED'));
+      const restock = { orderLineId: line.orderLineId, disposition: 'RESTOCK', quantity: 1 };
+      const resolve = (dispositions: (typeof restock)[]): EventEnvelope =>
+        envelope('RETURN_SHIPMENT_RESOLVED', { dispositions });
+      await rejectTwice(resolve([{ ...restock, quantity: 5 }]), 3);
+      if (receivedQuantity > 0) await rejectTwice(resolve([]), 3);
+      if (receivedQuantity === 3) {
+        await rejectTwice(resolve([restock, { ...restock, disposition: 'SCRAP', quantity: 3 }]), 3);
+      }
+      expect(f.row.status).toBe('INSPECTED');
+      const outcomes = receivedQuantity === 0 ? [] : [restock];
+      if (receivedQuantity > 1)
+        outcomes.push({ ...restock, disposition: 'SCRAP', quantity: receivedQuantity - 1 });
+      const corrected = resolve(outcomes);
+      await expect(consumer.handle(corrected)).resolves.toBeUndefined();
+      await expect(consumer.handle(corrected)).resolves.toBe('SKIPPED');
+      expect(f.row.status).toBe('RESOLVED');
+      for (const [toStatus, version] of [
+        ['IN_TRANSIT', 3],
+        ['RECEIVED', 4],
+      ] as const) {
+        expect(f.tx.returnStatusHistory.findFirst).toHaveBeenCalledWith({
+          where: { organizationId: BUYER, returnRequestId: REQUEST, toStatus, version },
+          select: { commandKeyHash: true },
+        });
+      }
+      expect(f.events.enqueue).toHaveBeenCalledTimes(4);
+      expect(f.processedEvent.create).toHaveBeenCalledTimes(4);
+    },
+  );
+
+  async function replayBacklog(provinceId: string): Promise<void> {
+    const f = fixture();
+    const { mirror, repository, prisma, tx, processedEvent, marked, events, subscription, build } =
+      f;
+    const disabled = mirror(selection(provinceId, 'parts', 'inventory'));
+    await disabled.start();
+    for (const event of backlog) await disabled.handle(event);
+    await disabled.stop();
+    expect(prisma.transaction).not.toHaveBeenCalled();
+    expect(build).not.toHaveBeenCalled();
+
+    const active = mirror(selection(provinceId, ...required, 'procurement', 'rfq'));
+    await active.start();
+    expect(subscription.start).toHaveBeenCalledTimes(1);
+    const [handle] = build.mock.calls[0]!;
+    const delivery = { topic: RETURN_MIRROR_CONSUMED_TOPICS[0], partition: 0 };
+    for (const forged of [
+      envelope('RETURN_SHIPMENT_DISPATCHED', { buyerOrganizationId: 'ORG-OTHER' }),
+      envelope(
+        'RETURN_SHIPMENT_DISPATCHED',
+        { organizationId: 'ORG-OTHER' },
+        { tenantId: 'ORG-OTHER' },
+      ),
+    ]) {
+      await expect(handle(forged, delivery)).rejects.toMatchObject({
+        reason: DLQ_REASONS.SOURCE_UNCONFIRMED,
+      });
+    }
+    await expect(handle(envelope('RETURN_SHIPMENT_RECEIVED'), delivery)).rejects.toThrow(
+      ReturnStepAheadError,
+    );
+    expect(repository.advance).not.toHaveBeenCalled();
+    expect(marked.size).toBe(0);
+
+    for (const event of backlog) {
+      await expect(handle(event, delivery)).resolves.toBeUndefined();
+      expect(processedEvent.create).toHaveBeenCalledWith({
+        data: { eventId: event.eventId, consumerName: RETURN_MIRROR_CONSUMER },
+      });
+      expect(events.enqueue).toHaveBeenCalledWith(
+        tx,
+        expect.objectContaining({
+          organizationId: BUYER,
+          causationId: event.eventId,
+        }),
+      );
+      await expect(handle(event, delivery)).resolves.toBe('SKIPPED');
+    }
+    for (const event of backlog) {
+      await expect(handle({ ...event, eventId: event.eventId + '_STALE' }, delivery)).resolves.toBe(
+        'SKIPPED',
+      );
+    }
+    expect(f.row).toMatchObject({ status: 'RESOLVED', version: 6, organizationId: BUYER });
+    expect(repository.advance).toHaveBeenCalledTimes(backlog.length);
+    expect(repository.insertHistory).toHaveBeenCalledTimes(backlog.length);
+    expect(events.enqueue).toHaveBeenCalledTimes(backlog.length);
+    expect(processedEvent.create).toHaveBeenCalledTimes(backlog.length);
+    await active.stop();
+    expect(subscription.stop).toHaveBeenCalledTimes(1);
+  }
+
+  it.each(['test', 'یزد', 'ir.yazd', 'ir.یزد', 'region:01', 'ir+01'])(
+    'resumes the backlog for %s after re-enablement, applying only the buyer’s ordered steps once',
+    replayBacklog,
+  );
 });

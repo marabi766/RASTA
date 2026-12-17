@@ -1,4 +1,9 @@
 import { test, expect, errorCode, idempotencyKey, minor, type Actor } from '../../src/api';
+import { publishedOffer, qualifySeller } from './seller';
+
+test.beforeAll(async ({ tenantB, systemAdmin }) => {
+  await qualifySeller(tenantB, systemAdmin);
+});
 
 /**
  * The two ways an order ends without a settlement.
@@ -64,47 +69,16 @@ async function untilTransaction(
   }
 }
 
-/** A just-created offer is at version 1 (`createOffer`); an order names the version it read (D-156). */
-const FRESH_OFFER_VERSION = 1;
-
-async function publishedOffer(tenantB: Actor, unitPriceMinor = '300000'): Promise<string> {
-  const product = await tenantB.post('/v1/products', {
-    idempotencyKey: idempotencyKey('e2e-catalogue'),
-    body: {
-      sku: `E2E-SKU-${Date.now()}-${Math.trunc(Math.random() * 1e6)}`,
-      name: 'شیلنگ هیدرولیک',
-      category: 'PARTS',
-      kind: 'GOOD',
-      unit: 'عدد',
-    },
-  });
-  const productId = (product.body as { id: string }).id;
-
-  const offer = await tenantB.post('/v1/offers', {
-    idempotencyKey: idempotencyKey('e2e-catalogue'),
-    body: {
-      productId,
-      unitPriceMinor,
-      currency: 'IRR',
-      availableQuantity: 30,
-      leadTimeDays: 2,
-      minimumQuantity: 1,
-      publish: true,
-    },
-  });
-  return (offer.body as { id: string }).id;
-}
-
 test.describe.serial('a dispute stops settlement completely', () => {
   test('leaves the money held and refuses every route to settlement', async ({
     tenantA,
     tenantB,
   }) => {
-    const offerId = await publishedOffer(tenantB);
+    const { offerId, offerVersion } = await publishedOffer(tenantB);
 
     const placed = await tenantA.post('/v1/orders', {
       idempotencyKey: idempotencyKey('e2e-disputed'),
-      body: { lines: [{ offerId, offerVersion: FRESH_OFFER_VERSION, quantity: 1 }] },
+      body: { lines: [{ offerId, offerVersion, quantity: 1 }] },
     });
     expect(placed.status).toBe(201);
     const order = placed.body as { id: string };
@@ -182,7 +156,7 @@ test.describe.serial('cancellation returns the money before the order closes', (
     tenantA,
     tenantB,
   }) => {
-    const offerId = await publishedOffer(tenantB, '150000');
+    const { offerId, offerVersion } = await publishedOffer(tenantB, '150000');
 
     const before = await tenantA.get('/v1/wallets/me');
     const opening = before.body as {
@@ -194,7 +168,7 @@ test.describe.serial('cancellation returns the money before the order closes', (
 
     const placed = await tenantA.post('/v1/orders', {
       idempotencyKey: idempotencyKey('e2e-cancel'),
-      body: { lines: [{ offerId, offerVersion: FRESH_OFFER_VERSION, quantity: 2 }] },
+      body: { lines: [{ offerId, offerVersion, quantity: 2 }] },
     });
     expect(placed.status).toBe(201);
     const order = placed.body as { id: string };
@@ -233,7 +207,7 @@ test.describe.serial('cancellation returns the money before the order closes', (
     tenantA,
     tenantB,
   }) => {
-    const offerId = await publishedOffer(tenantB, '90000');
+    const { offerId, offerVersion } = await publishedOffer(tenantB, '90000');
 
     const beforeOffer = await tenantB.get(`/v1/offers`);
     const available = (
@@ -243,8 +217,9 @@ test.describe.serial('cancellation returns the money before the order closes', (
 
     const placed = await tenantA.post('/v1/orders', {
       idempotencyKey: idempotencyKey('e2e-restore'),
-      body: { lines: [{ offerId, offerVersion: FRESH_OFFER_VERSION, quantity: 4 }] },
+      body: { lines: [{ offerId, offerVersion, quantity: 4 }] },
     });
+    expect(placed.status).toBe(201);
     const order = placed.body as { id: string };
     await until(tenantA, order.id, ['FUNDS_HELD']);
 

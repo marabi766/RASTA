@@ -25,7 +25,7 @@ import {
   kafkaConnection,
   StrictQueryParserInstaller,
 } from '@rasta/nest-common';
-import { outboxShutdownBudgetMs } from '@rasta/config';
+import { provinceServices, outboxShutdownBudgetMs } from '@rasta/config';
 import { createLogger, setLogContextProvider, type Logger } from '@rasta/logging';
 import {
   outboxAckFencedTotal,
@@ -52,13 +52,14 @@ import {
   MAINTENANCE_SERVICE,
   TRANSFER_CLEARANCE,
   TransferClearanceClient,
+  UNCONFIGURED_TRANSFER_CLEARANCE,
   type TransferClearance,
 } from './asset/transfer-clearance';
 import { AssetController } from './asset/asset.controller';
 import { AssetInternalController, TransferRecordService } from './asset/transfer-record';
 import { AssetSnapshotService } from './asset/asset-snapshot';
 import { InsurancePolicyStandingService } from './insurance/policy-standing';
-import { InsuranceService } from './insurance/insurance.service';
+import { createInsuranceService, InsuranceService } from './insurance/insurance.service';
 import { InsuranceExpirySweepScheduler } from './insurance/expiry-sweep.scheduler';
 import { ClaimService } from './insurance/claim.service';
 import { TimelineConsumer } from './consumers/timeline.consumer';
@@ -70,17 +71,6 @@ import { loadAssetEnv, SERVICE_NAME, type AssetEnv } from './config/env';
 export const ENV = Symbol('ASSET_ENV');
 export const LOGGER = Symbol('ASSET_LOGGER');
 
-/**
- * Topics the dossier is built from.
- *
- * Listed here rather than derived, because subscribing to a topic is a
- * deployment fact — it decides consumer-group membership and lag — and should
- * be visible in one place when someone asks what this service listens to.
- *
- * The topics exist from day one even though several producers do not; an empty
- * topic costs nothing, and the alternative is editing this list on every
- * service launch.
- */
 /** A minting `InternalTokenService`, from the secret the guard verifies with. */
 const internalTokens = (env: AssetEnv): InternalTokenService =>
   new InternalTokenService(
@@ -88,13 +78,6 @@ const internalTokens = (env: AssetEnv): InternalTokenService =>
     env.INTERNAL_TOKEN_ISSUER,
     env.INTERNAL_TOKEN_TTL_SECONDS,
   );
-
-const CONSUMED_TOPICS = [
-  'rasta.fleet.v1',
-  'rasta.maintenance.v1',
-  'rasta.marketplace.v1',
-  'rasta.construction.v1',
-];
 
 @Module({
   controllers: [AssetController, AssetInternalController, HealthController, MetricsController],
@@ -150,20 +133,19 @@ const CONSUMED_TOPICS = [
     {
       provide: TRANSFER_CLEARANCE,
       inject: [ENV],
-      useFactory: (env: AssetEnv): TransferClearance =>
-        new TransferClearanceClient({
+      useFactory: (env: AssetEnv): TransferClearance => {
+        if (!env.FLEET_SERVICE_URL || !env.MAINTENANCE_SERVICE_URL)
+          return UNCONFIGURED_TRANSFER_CLEARANCE;
+        return new TransferClearanceClient({
           baseUrls: {
             [FLEET_SERVICE]: env.FLEET_SERVICE_URL,
             [MAINTENANCE_SERVICE]: env.MAINTENANCE_SERVICE_URL,
           },
           timeoutMs: env.ASSET_TRANSFER_CLEARANCE_TIMEOUT_MS,
           fenceTtlSeconds: env.ASSET_TRANSFER_FENCE_TTL_SECONDS,
-          tokens: new InternalTokenService(
-            env.INTERNAL_TOKEN_SECRET,
-            env.INTERNAL_TOKEN_ISSUER,
-            env.INTERNAL_TOKEN_TTL_SECONDS,
-          ),
-        }),
+          tokens: internalTokens(env),
+        });
+      },
     },
     // EXP-002 slice 7: who owns a document, asked before a reference to it is
     // stored. Its own minting `InternalTokenService`, as the clearance has.
@@ -195,17 +177,22 @@ const CONSUMED_TOPICS = [
     {
       provide: InsuranceService,
       inject: [AssetRepository, AssetService, ENV],
-      useFactory: (repository: AssetRepository, assets: AssetService, env: AssetEnv) =>
-        new InsuranceService(repository, assets, env.EXPIRY_WARNING_DAYS),
+      useFactory: createInsuranceService,
     },
 
     {
       provide: ClaimService,
-      inject: [AssetRepository, AssetService, ENV],
-      useFactory: (repository: AssetRepository, assets: AssetService, env: AssetEnv) =>
+      inject: [AssetRepository, AssetService, InsuranceService, ENV],
+      useFactory: (
+        repository: AssetRepository,
+        assets: AssetService,
+        insurance: InsuranceService,
+        env: AssetEnv,
+      ) =>
         new ClaimService(
           repository,
           assets,
+          insurance,
           {
             decisionRoles: env.INSURANCE_CLAIM_DECISION_ROLES,
             approvalCeilingMinor: env.INSURANCE_CLAIM_APPROVAL_CEILING_MINOR,
@@ -221,13 +208,14 @@ const CONSUMED_TOPICS = [
       // Q-128: document-service's deletion of a file an insurance claim holds a
       // reference to. Its own group and topic; the reference is marked, never removed.
       provide: DocumentRemovalConsumer,
-      inject: [ENV, LOGGER, AssetRepository, AssetService, DOCUMENT_LOOKUP],
+      inject: [ENV, LOGGER, AssetRepository, AssetService, DOCUMENT_LOOKUP, InsuranceService],
       useFactory: (
         env: AssetEnv,
         logger: Logger,
         repository: AssetRepository,
         assets: AssetService,
         lookup: DocumentLookup,
+        insurance: InsuranceService,
       ) =>
         new DocumentRemovalConsumer(
           (handler) =>
@@ -249,6 +237,7 @@ const CONSUMED_TOPICS = [
           repository,
           assets,
           lookup,
+          insurance.insuranceEnabled,
         ),
     },
 
@@ -262,12 +251,12 @@ const CONSUMED_TOPICS = [
         assets: AssetService,
       ) =>
         new TimelineConsumer(
-          (handler) =>
+          (handler, topics) =>
             new EventConsumer(
               {
                 ...kafkaConnection(env, `${env.KAFKA_CLIENT_ID}-timeline`),
                 groupId: 'asset-service.timeline',
-                topics: CONSUMED_TOPICS,
+                topics,
                 deadLetterTopic: 'rasta.asset.v1.dlq',
                 // Projectors read from the start: a dossier that begins at the
                 // moment this service was first deployed is not a dossier.
@@ -284,19 +273,22 @@ const CONSUMED_TOPICS = [
           assets,
           // D-039: a `.retry` delivery derives the status from what the owners
           // of a machine's work say now, not from the replayed payload.
-          new AssetWorkStateClient({
-            from: SERVICE_NAME,
-            fleet: {
-              baseUrl: env.FLEET_SERVICE_URL,
-              timeoutMs: env.ASSET_TRANSFER_CLEARANCE_TIMEOUT_MS,
-              tokens: internalTokens(env),
-            },
-            maintenance: {
-              baseUrl: env.MAINTENANCE_SERVICE_URL,
-              timeoutMs: env.ASSET_TRANSFER_CLEARANCE_TIMEOUT_MS,
-              tokens: internalTokens(env),
-            },
-          }),
+          env.FLEET_SERVICE_URL && env.MAINTENANCE_SERVICE_URL
+            ? new AssetWorkStateClient({
+                from: SERVICE_NAME,
+                fleet: {
+                  baseUrl: env.FLEET_SERVICE_URL,
+                  timeoutMs: env.ASSET_TRANSFER_CLEARANCE_TIMEOUT_MS,
+                  tokens: internalTokens(env),
+                },
+                maintenance: {
+                  baseUrl: env.MAINTENANCE_SERVICE_URL,
+                  timeoutMs: env.ASSET_TRANSFER_CLEARANCE_TIMEOUT_MS,
+                  tokens: internalTokens(env),
+                },
+              })
+            : undefined,
+          provinceServices(env.profile),
         ),
     },
 
@@ -461,6 +453,7 @@ export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdow
     this.gaugeTimer = setInterval(() => void sample(), 15_000);
     this.gaugeTimer.unref?.();
 
+    // Technical inspections still need this timer when insurance is disabled.
     this.expirySweep.start();
   }
 

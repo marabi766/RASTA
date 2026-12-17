@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
 import { Prisma } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { ShipmentSide, ShipmentStatus } from './dto';
@@ -11,6 +12,7 @@ export interface ShipmentRow {
   orderReference: string | null;
   status: ShipmentStatus;
   legCount: number;
+  commandKeyHash: string;
   createdAt: Date;
   createdBy: string;
   dispatchedAt: Date | null;
@@ -49,7 +51,8 @@ export interface Visibility {
 const COLUMNS = Prisma.sql`
   "id", "organization_id" AS "organizationId", "origin_warehouse_id" AS "originWarehouseId",
   "consignee_organization_id" AS "consigneeOrganizationId", "order_reference" AS "orderReference",
-  "status", "leg_count" AS "legCount", "created_at" AS "createdAt", "created_by" AS "createdBy",
+  "status", "leg_count" AS "legCount", "command_key_hash" AS "commandKeyHash",
+  "created_at" AS "createdAt", "created_by" AS "createdBy",
   "dispatched_at" AS "dispatchedAt", "delivered_at" AS "deliveredAt",
   "updated_at" AS "updatedAt", "version"`;
 
@@ -132,13 +135,29 @@ export class ShipmentRepository {
       at: Date;
     },
   ): Promise<ShipmentLegRow> {
-    const rows = await tx.$queryRaw<ShipmentLegRow[]>`
+    type InsertedLeg = ShipmentLegRow & { organizationId: string; shipmentId: string };
+    const rows = await tx.$queryRaw<InsertedLeg[]>`
       INSERT INTO "shipment_leg" ("id", "organization_id", "shipment_id", "sequence",
                                   "carrier_name", "carrier_reference", "created_at")
       VALUES (${input.id}, ${input.organizationId}, ${input.shipmentId}, ${input.sequence}::integer,
               ${input.carrierName}, ${input.carrierReference}, ${input.at})
-      RETURNING ${LEG_COLUMNS}`;
-    return rows[0] as ShipmentLegRow;
+      RETURNING ${LEG_COLUMNS}, "organization_id" AS "organizationId", "shipment_id" AS "shipmentId"`;
+
+    const [leg] = rows;
+    if (
+      rows.length !== 1 ||
+      !leg ||
+      leg.id !== input.id ||
+      leg.organizationId !== input.organizationId ||
+      leg.shipmentId !== input.shipmentId ||
+      leg.sequence !== input.sequence ||
+      leg.carrierName !== input.carrierName ||
+      leg.carrierReference !== input.carrierReference
+    ) {
+      throw RastaError.internal('Shipment leg could not be verified');
+    }
+    const { id, sequence, carrierName, carrierReference } = leg;
+    return { id, sequence, carrierName, carrierReference };
   }
 
   /**
@@ -167,7 +186,25 @@ export class ShipmentRepository {
               ${input.shipmentVersion}::integer, ${input.at}, ${input.at}, ${input.actor},
               ${input.correlationId}, ${input.commandKeyHash})
       RETURNING ${EVENT_COLUMNS}`;
-    return rows[0] as TrackingEventRow;
+
+    // The outbox will cite this event as evidence of the shipment transition.
+    const [event] = rows;
+    const at = input.at.getTime();
+    if (
+      rows.length !== 1 ||
+      !event ||
+      event.id !== input.id ||
+      event.shipmentId !== input.shipmentId ||
+      event.type !== input.type ||
+      event.shipmentVersion !== input.shipmentVersion ||
+      !(event.occurredAt instanceof Date) ||
+      event.occurredAt.getTime() !== at ||
+      !(event.recordedAt instanceof Date) ||
+      event.recordedAt.getTime() !== at
+    ) {
+      throw RastaError.internal('Shipment tracking event could not be verified');
+    }
+    return event;
   }
 
   /** Locks one of the owner's shipments — the only row a shipment command locks. */

@@ -1,8 +1,9 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
+import { MARKETPLACE_EVENTS } from '../src/events/events';
 import { IdempotencyStore } from '../src/shared/idempotency';
 import { apiKey, apiTenant, buyer, startApi, supplier, type ApiHarness } from './api-helpers';
-import { cleanup } from './helpers';
+import { asActor, cleanup } from './helpers';
 
 /**
  * docs/06 § 6.8 over real HTTP: a request whose Idempotency-Key is still in
@@ -22,9 +23,11 @@ describe('an Idempotency-Key in flight: 409 with Retry-After (real HTTP)', () =>
   const buyerOrg = apiTenant('INFLIGHT-BUY');
   const otherBuyerOrg = apiTenant('INFLIGHT-OTH');
   const supplierOrg = apiTenant('INFLIGHT-SUP');
+  const initialStock = 20;
+  const unitPriceMinor = 250000n;
 
   beforeAll(async () => {
-    harness = await startApi();
+    harness = await startApi(supplierOrg);
     // Listening before the first request, so two requests in flight at once
     // share one server rather than each asking supertest to start it.
     await harness.app.listen(0, '127.0.0.1');
@@ -33,8 +36,12 @@ describe('an Idempotency-Key in flight: 409 with Retry-After (real HTTP)', () =>
   });
 
   afterAll(async () => {
-    await cleanup(harness.prisma, [buyerOrg, otherBuyerOrg, supplierOrg]);
-    await harness.close();
+    if (!harness) return;
+    try {
+      await cleanup(harness.prisma, [buyerOrg, otherBuyerOrg, supplierOrg]);
+    } finally {
+      await harness.close();
+    }
   });
 
   /**
@@ -82,9 +89,9 @@ describe('an Idempotency-Key in flight: 409 with Retry-After (real HTTP)', () =>
       .set('authorization', asSupplier)
       .send({
         productId: product.body.id,
-        unitPriceMinor: '250000',
+        unitPriceMinor: unitPriceMinor.toString(),
         currency: 'IRR',
-        availableQuantity: 20,
+        availableQuantity: initialStock,
         leadTimeDays: 3,
         minimumQuantity: 1,
         publish: true,
@@ -104,11 +111,48 @@ describe('an Idempotency-Key in flight: 409 with Retry-After (real HTTP)', () =>
   it('the second of two concurrent requests is told to wait, and the first completes once', async () => {
     const offerId = await publishOffer();
     const key = apiKey('inflight-place');
+    const { client } = harness.prisma;
+    const stock = () =>
+      asActor({ organizationId: supplierOrg }, async () => {
+        const offer = await client.offer.findFirstOrThrow({
+          where: { organizationId: supplierOrg, id: offerId },
+          select: { availableQuantity: true },
+        });
+        return offer.availableQuantity;
+      });
+    const expectOnePlacement = (organizationId: string, orderId: string): Promise<void> =>
+      asActor({ organizationId }, async () => {
+        const orders = await client.order.findMany({
+          where: { organizationId, idempotencyKey: key },
+          select: { id: true, totalAmountMinor: true, currency: true },
+        });
+        expect(orders).toEqual([
+          { id: orderId, totalAmountMinor: unitPriceMinor, currency: 'IRR' },
+        ]);
+        const lines = await client.orderLine.findMany({
+          where: { organizationId, offerId },
+          select: { orderId: true, quantity: true, unitPriceMinor: true },
+        });
+        expect(lines).toEqual([{ orderId, quantity: 1, unitPriceMinor }]);
+        const events = await client.outboxMessage.count({
+          where: {
+            organizationId,
+            aggregateId: orderId,
+            eventName: MARKETPLACE_EVENTS.ORDER_CREATED,
+          },
+        });
+        expect(events).toBe(1);
+      });
     const gate = holdFirstClaim();
     const first = placeOrder(buyerOrg, key, offerId).then((response) => response);
 
     try {
-      await gate.claimed;
+      await Promise.race([
+        gate.claimed,
+        first.then(({ status }) => {
+          throw new Error(`First placement returned HTTP ${status} before claiming its key`);
+        }),
+      ]);
 
       const second = await placeOrder(buyerOrg, key, offerId);
       expect(second.status).toBe(409);
@@ -125,18 +169,24 @@ describe('an Idempotency-Key in flight: 409 with Retry-After (real HTTP)', () =>
       const foreign = await placeOrder(otherBuyerOrg, key, offerId);
       expect(foreign.status).toBe(201);
       expect(foreign.headers['retry-after']).toBeUndefined();
+      await expectOnePlacement(otherBuyerOrg, foreign.body.id);
+      expect(await stock()).toBe(initialStock - 1);
 
       gate.release();
       const done = await first;
       expect(done.status).toBe(201);
       expect(done.headers['retry-after']).toBeUndefined();
       expect(foreign.body.id).not.toBe(done.body.id);
+      await expectOnePlacement(buyerOrg, done.body.id);
+      expect(await stock()).toBe(initialStock - 2);
 
       // The retry the header asked for: the stored response, not a second order.
       const retried = await placeOrder(buyerOrg, key, offerId);
       expect(retried.status).toBe(201);
       expect(retried.body).toEqual(done.body);
       expect(retried.headers['retry-after']).toBeUndefined();
+      await expectOnePlacement(buyerOrg, done.body.id);
+      expect(await stock()).toBe(initialStock - 2);
     } finally {
       // Whatever failed above, the held request finishes inside this test:
       // left running, it would outlive the application and hold Jest open.

@@ -6,12 +6,17 @@ import { DossierScreen } from './[id]/DossierScreen';
 import type { AssetDossier, AssetPage, ReadResult } from '@/server/assets';
 import { TEST_CONTEXT } from '@/test/page-context';
 import { withContext } from '@/lib/page-context';
+import { provincePageEnabled } from '@/server/province';
+
+jest.mock('@/server/province', () => {
+  const province = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+  return { ...province, provincePageEnabled: jest.fn(province.provincePageEnabled) };
+});
 
 /**
  * The two asset screens, in every state the server can put them in.
  *
- * Both are pure functions of a read result, which is what makes this possible
- * without a database, a gateway or a session. The states that matter most are
+ * Both render without a database, a gateway or a session. The states that matter most are
  * the unhappy ones: they are the ones a developer never sees by accident and a
  * user meets on their worst day.
  */
@@ -138,14 +143,15 @@ describe('the machinery list', () => {
   describe('the registration form slot', () => {
     const form = <p>فرم نمونهٔ ثبت ماشین</p>;
 
-    it('puts the form under its own heading, before the filters, when it is handed one', () => {
+    it('keeps the asset list first and links from the title to the registration form', () => {
       const { getByRole, getByText } = render(
         <AssetsScreen result={page()} query={{ context: TEST_CONTEXT }} registerForm={form} />,
       );
       const heading = getByRole('heading', { name: 'ثبت ماشین' });
       expect(getByText('فرم نمونهٔ ثبت ماشین')).toBeInTheDocument();
-      const filters = getByRole('heading', { name: 'پالایش' });
-      expect(heading.compareDocumentPosition(filters) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
+      const list = getByRole('heading', { name: 'فهرست' });
+      expect(getByRole('link', { name: 'ثبت ماشین جدید' })).toHaveAttribute('href', '#register-asset');
+      expect(list.compareDocumentPosition(heading) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
         Node.DOCUMENT_POSITION_FOLLOWING,
       );
     });
@@ -431,17 +437,18 @@ describe('the electronic dossier', () => {
     });
   });
 
-  it('links to the report form with this machine already filled in', () => {
-    const { getByRole } = render(
+  it('omits the report action when the province excludes maintenance', () => {
+    const { container, queryByText } = render(
       <DossierScreen context={TEST_CONTEXT} demoMode="REAL" result={ok()} assetId="AST_1" />,
     );
-    expect(getByRole('link', { name: 'ثبت درخواست نگهداری' })).toHaveAttribute(
-      'href',
-      withContext(TEST_CONTEXT, '/maintenance?assetId=AST_1#report-request'),
-    );
+    expect(queryByText('ثبت درخواست نگهداری')).toBeNull();
+    expect(container.querySelector('a[href^="/maintenance"]')).toBeNull();
   });
 
-  it('percent-encodes the machine id in that link', () => {
+  it('keeps the encoded machine id and organization context when the report page is enabled', () => {
+    jest
+      .mocked(provincePageEnabled)
+      .mockImplementationOnce((href) => href === '/maintenance#report-request');
     const { getByRole } = render(
       <DossierScreen context={TEST_CONTEXT} demoMode="REAL" result={ok()} assetId="AST/1 x" />,
     );
@@ -584,8 +591,8 @@ describe('the dossier: «حالت نمایشی» over its costs and insurance (Q
 
   it.each([
     ['SIMULATED', LABEL, UNKNOWN],
-    ['UNKNOWN', UNKNOWN, LABEL],
-  ] as const)('draws %s’s notice, above the costs and the records', (demoMode, shown, hidden) => {
+    ['UNKNOWN', null, LABEL],
+  ] as const)('labels the costs and records for provider mode %s', (demoMode, shown, hidden) => {
     const { getByText, queryByText } = render(
       <DossierScreen
         context={TEST_CONTEXT}
@@ -595,8 +602,9 @@ describe('the dossier: «حالت نمایشی» over its costs and insurance (Q
         records={records}
       />,
     );
-    expect(getByText(shown)).toBeInTheDocument();
+    if (shown) expect(getByText(shown)).toBeInTheDocument();
     expect(queryByText(hidden)).toBeNull();
+    expect(queryByText(UNKNOWN)).toBeNull();
     // Nothing here moves money: the record forms stay, whatever the provider.
     expect(getByText('بیمه‌نامه نمونه با حق بیمه')).toBeInTheDocument();
   });

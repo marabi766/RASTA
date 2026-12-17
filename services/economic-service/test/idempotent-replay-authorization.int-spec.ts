@@ -15,8 +15,8 @@ import { cleanup, id } from './helpers';
  * transaction. An `ORGANIZATION_ADMIN` of A who sent the same target and K was
  * handed it, where the same request with a fresh key is `NOT_FOUND`. Now:
  *
- *   - the same key from another actor is `409 IDEMPOTENCY_KEY_REUSED`, with
- *     nothing of the record — never a replay;
+ *   - a non-party gets the same `NOT_FOUND` for fresh and retained keys;
+ *   - another authorized actor gets `409 IDEMPOTENCY_KEY_REUSED`;
  *   - the same actor gets the stored answer back, unchanged;
  *   - the same actor who has since lost the access gets the `NOT_FOUND` a
  *     fresh request gets: the endpoint's object checks run again before any
@@ -164,7 +164,7 @@ describe('who an idempotent economic answer is replayed to (HTTP)', () => {
   ];
 
   it.each(commands)(
-    '$name: another actor with the same key is refused as a reused key, never answered',
+    '$name: access is checked before actor binding and both refusals conceal the answer',
     async (command) => {
       const transactionId = await transaction(command.from);
       const key = id(`replay-${command.name}`);
@@ -175,15 +175,26 @@ describe('who an idempotent economic answer is replayed to (HTTP)', () => {
       expect(JSON.stringify(first.body)).toContain(transactionId);
 
       // A fresh key from the organization admin: the transaction is not theirs.
-      const fresh = await post(command.path(transactionId), asOrganizationAdmin(), id('f'), body);
+      const retained = await record(command.endpoint, key);
+      const freshKey = id('f');
+      const fresh = await post(command.path(transactionId), asOrganizationAdmin(), freshKey, body);
       expect(fresh.status).toBe(404);
       expect(fresh.body.code).toBe('NOT_FOUND');
 
-      // The same target and K: before the fix, B and C's transaction (200).
+      disclosesNothing(fresh);
+      expect(await record(command.endpoint, freshKey)).toBeNull();
+
       const replay = await post(command.path(transactionId), asOrganizationAdmin(), key, body);
-      expect(replay.status).toBe(409);
-      expect(replay.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      expect(replay.status).toBe(fresh.status);
+      expect(replay.body.code).toBe(fresh.body.code);
       disclosesNothing(replay);
+
+      const authorized = `Bearer ${admin(acting, ['SYSTEM_ADMIN'], 'another')}`;
+      const other = await post(command.path(transactionId), authorized, key, body);
+      expect(other.status).toBe(409);
+      expect(other.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      disclosesNothing(other);
+      expect(await record(command.endpoint, key)).toEqual(retained);
     },
   );
 
@@ -237,7 +248,7 @@ describe('who an idempotent economic answer is replayed to (HTTP)', () => {
     const key = id('replay-resolve');
     const path = `/v1/transactions/${transactionId}/resolve-dispute`;
     const body = { resolution: 'The supplier showed the delivery note' };
-    const anotherPlatformAdmin = `Bearer ${admin(acting, ['UNION_ADMIN'], 'another')}`;
+    const anotherPlatformAdmin = `Bearer ${admin(acting, ['SYSTEM_ADMIN'], 'another')}`;
 
     const first = await post(path, asPlatformAdmin(), key, body).expect(200);
 
@@ -296,8 +307,7 @@ describe('who an idempotent economic answer is replayed to (HTTP)', () => {
       }),
     );
 
-    // No actor to compare: the organization admin passes the binding, and the
-    // object check refuses them exactly as a fresh request.
+    // The object check also protects records without an actor binding.
     const replay = await post(path, asOrganizationAdmin(), key);
     expect(replay.status).toBe(404);
     expect(replay.body.code).toBe('NOT_FOUND');

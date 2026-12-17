@@ -1,12 +1,22 @@
 /**
  * @jest-environment node
  */
-import { fetchStock, fetchWarehouse, fetchWarehouses } from './inventory';
+import {
+  fetchMovements,
+  fetchShipment,
+  fetchShipments,
+  fetchShipmentTracking,
+  fetchStock,
+  fetchWarehouse,
+  fetchWarehouses,
+} from './inventory';
 import type { WebSession } from './session';
+import { NoActingOrganization, UnresolvedSessionOrganization } from './session-organization';
+import { readOperationalSearchSources } from '@/app/search/records';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
-const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_OWNER');
+const ACCESS_TOKEN_VALUE = actingAccessToken('ORG_OWNER', ['OPERATOR']);
 
 /**
  * Reading warehouses and stock. The cases that would be silent if wrong: a
@@ -28,6 +38,9 @@ const SESSION: WebSession = {
 };
 
 const ENV = {
+  WEB_INVENTORY_ROLES: 'OPERATOR',
+  WEB_INVENTORY_READER_ROLES: 'ORGANIZATION_ADMIN',
+  INVENTORY_CONSIGNEE_READER_ROLES: 'ORGANIZATION_ADMIN,PROCUREMENT_USER',
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -63,7 +76,7 @@ const WAREHOUSE_ID = 'WHS_01HZZZZZZZZZZZZZZZZZZZZZZZ';
 
 const WAREHOUSE = {
   id: WAREHOUSE_ID,
-  organizationId: 'ORG_SECRET',
+  organizationId: 'ORG_OWNER',
   name: 'انبار مرکزی',
   location: { latitude: 35.7, longitude: 51.4 },
   status: 'ACTIVE',
@@ -72,9 +85,16 @@ const WAREHOUSE = {
   version: 3,
 };
 
+const OTHER_WAREHOUSE = {
+  ...WAREHOUSE,
+  id: 'WHS_OTHER',
+  organizationId: 'ORG_OTHER',
+  name: 'انبار خصوصی',
+};
+
 const STOCK_ITEM = {
   id: 'SKI_01HZZZZZZZZZZZZZZZZZZZZZZZ',
-  organizationId: 'ORG_SECRET',
+  organizationId: WAREHOUSE.organizationId,
   warehouseId: WAREHOUSE_ID,
   productId: 'PRD_01HZZZZZZZZZZZZZZZZZZZZZZZ',
   onHandQuantity: 120,
@@ -91,7 +111,89 @@ const page = (items: unknown[], nextCursor: string | null = null) => ({
   hasMore: nextCursor !== null,
 });
 
+const malformed = { kind: 'MALFORMED', correlationId: expect.any(String) };
+
+describe('inventory ownership', () => {
+  it('uses the pinned organization after a switch even when the token still names the previous one', async () => {
+    const switched = {
+      ...SESSION,
+      organizationId: 'ORG_NEXT',
+      accessToken: actingAccessToken('ORG_OWNER', [], {
+        org_ids: ['ORG_OWNER', 'ORG_NEXT'],
+        org_roles: ['ORG_OWNER:OPERATOR', 'ORG_NEXT:OPERATOR'],
+      }),
+    };
+    const list = answering(page([WAREHOUSE]));
+    const detail = answering(WAREHOUSE);
+    const stock = answering(page([STOCK_ITEM]));
+    expect(await withFetch(list.impl, () => fetchWarehouses(switched))).toEqual(malformed);
+    expect(await withFetch(detail.impl, () => fetchWarehouse(switched, WAREHOUSE_ID))).toEqual(
+      malformed,
+    );
+    expect(await withFetch(stock.impl, () => fetchStock(switched, WAREHOUSE_ID))).toEqual(
+      malformed,
+    );
+
+    const warehouse = { ...WAREHOUSE, organizationId: switched.organizationId };
+    const item = { ...STOCK_ITEM, organizationId: switched.organizationId };
+    const ownDetail = answering(warehouse);
+    expect(await withFetch(ownDetail.impl, () => fetchWarehouse(switched, WAREHOUSE_ID))).toEqual({
+      kind: 'OK',
+      data: { id: WAREHOUSE_ID, name: warehouse.name, createdAt: warehouse.createdAt },
+    });
+    const ownList = answering(page([warehouse]));
+    const ownStock = answering(page([item]));
+    expect((await withFetch(ownList.impl, () => fetchWarehouses(switched))).kind).toBe('OK');
+    expect((await withFetch(ownStock.impl, () => fetchStock(switched, WAREHOUSE_ID))).kind).toBe(
+      'OK',
+    );
+  });
+
+  it.each(['ORG_OTHER', undefined])(
+    'discards mixed pages and detail for owner %s',
+    async (organizationId) => {
+      const list = answering(
+        page([WAREHOUSE, { ...WAREHOUSE, id: 'WHS_OTHER', organizationId }], 'private'),
+      );
+      const detail = answering({ ...WAREHOUSE, organizationId });
+      const stock = answering(
+        page([STOCK_ITEM, { ...STOCK_ITEM, id: 'SKI_OTHER', organizationId }], 'private'),
+      );
+      expect(await withFetch(list.impl, () => fetchWarehouses(SESSION, 'prev'))).toEqual(malformed);
+      expect(await withFetch(detail.impl, () => fetchWarehouse(SESSION, WAREHOUSE_ID))).toEqual(
+        malformed,
+      );
+      expect(await withFetch(stock.impl, () => fetchStock(SESSION, WAREHOUSE_ID, 'prev'))).toEqual(
+        malformed,
+      );
+    },
+  );
+
+  it('rejects another warehouse of the same organization in detail or on a stock page', async () => {
+    const warehouseId = 'WHS_OTHER';
+    const detail = answering({ ...WAREHOUSE, id: warehouseId });
+    const stock = answering(
+      page([STOCK_ITEM, { ...STOCK_ITEM, id: 'SKI_OTHER', warehouseId }], 'private'),
+    );
+    expect(await withFetch(detail.impl, () => fetchWarehouse(SESSION, WAREHOUSE_ID))).toEqual(
+      malformed,
+    );
+    expect(await withFetch(stock.impl, () => fetchStock(SESSION, WAREHOUSE_ID))).toEqual(malformed);
+  });
+});
+
 describe('reading warehouses', () => {
+  it('keeps only what is rendered: no coordinates, organization id or version', async () => {
+    const { impl } = answering(page([WAREHOUSE]));
+    const result = await withFetch(impl, () => fetchWarehouses(SESSION));
+
+    const serialized = JSON.stringify(result);
+    expect(serialized).not.toContain('ORG_OWNER');
+    expect(serialized).not.toContain('latitude');
+    expect(serialized).not.toContain('version');
+    expect(result.kind === 'OK' && result.data.items[0]?.name).toBe('انبار مرکزی');
+  });
+
   it('asks for a page of the caller’s warehouses and follows the cursor', async () => {
     const { impl, urls } = answering(page([WAREHOUSE], 'WHS_NEXT'));
     const result = await withFetch(impl, () => fetchWarehouses(SESSION, 'WHS_PREV'));
@@ -104,21 +206,101 @@ describe('reading warehouses', () => {
     expect(bare.urls[0]).toBe('http://gateway.test:3000/v1/warehouses?limit=20');
   });
 
-  it('keeps only what is rendered: no coordinates, organization id or version', async () => {
-    const { impl } = answering(page([WAREHOUSE]));
-    const result = await withFetch(impl, () => fetchWarehouses(SESSION));
+  it('projects only the pinned tenant’s warehouse even when the token is active elsewhere', async () => {
+    const session = {
+      ...SESSION,
+      accessToken: actingAccessToken('ORG_OTHER', ['OPERATOR'], {
+        org_ids: ['ORG_OTHER', 'ORG_OWNER'],
+        org_roles: ['ORG_OTHER:OPERATOR', 'ORG_OWNER:OPERATOR'],
+      }),
+    };
+    const summary = { id: WAREHOUSE_ID, name: WAREHOUSE.name, createdAt: WAREHOUSE.createdAt };
+    const list = answering(page([WAREHOUSE]));
+    const detail = answering(WAREHOUSE);
+    expect(await withFetch(list.impl, () => fetchWarehouses(session))).toStrictEqual({
+      kind: 'OK',
+      data: page([summary]),
+    });
+    expect(await withFetch(detail.impl, () => fetchWarehouse(session, WAREHOUSE_ID))).toStrictEqual(
+      {
+        kind: 'OK',
+        data: summary,
+      },
+    );
+    const sources = await withFetch(list.impl, () =>
+      Promise.all(readOperationalSearchSources(session, new Set(['/inventory']))),
+    );
+    expect(sources).toMatchObject([
+      {
+        entries: [{ title: WAREHOUSE.name, identifier: WAREHOUSE_ID }],
+        coverage: { group: 'warehouse', state: 'READY', count: 1 },
+      },
+    ]);
+  });
 
-    const serialized = JSON.stringify(result);
-    expect(serialized).not.toContain('ORG_SECRET');
-    expect(serialized).not.toContain('latitude');
-    expect(serialized).not.toContain('version');
-    expect(result.kind === 'OK' && result.data.items[0]?.name).toBe('انبار مرکزی');
+  it.each([
+    { reason: 'missing tenant', items: [{ ...WAREHOUSE, organizationId: undefined }] },
+    { reason: 'null tenant', items: [{ ...WAREHOUSE, organizationId: null }] },
+    { reason: 'foreign tenant', items: [OTHER_WAREHOUSE] },
+    { reason: 'mixed tenants', items: [WAREHOUSE, OTHER_WAREHOUSE] },
+  ])('withholds the entire page and search links for $reason', async ({ items }) => {
+    const { impl } = answering(page(items, 'CUR_PRIVATE'));
+    const result = await withFetch(impl, () => fetchWarehouses(SESSION));
+    const sources = await withFetch(impl, () =>
+      Promise.all(readOperationalSearchSources(SESSION, new Set(['/inventory']))),
+    );
+    expect(result).toStrictEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+    expect(sources).toMatchObject([
+      {
+        entries: [],
+        coverage: { group: 'warehouse', state: 'UNAVAILABLE', count: 0, limited: false },
+      },
+    ]);
+    const serialized = JSON.stringify(sources);
+    for (const { id, name } of items) {
+      expect(serialized).not.toContain(id);
+      expect(serialized).not.toContain(name);
+    }
+    expect(serialized).not.toContain('CUR_PRIVATE');
+  });
+
+  it.each([
+    { reason: 'missing tenant', body: { ...WAREHOUSE, organizationId: undefined } },
+    { reason: 'null tenant', body: { ...WAREHOUSE, organizationId: null } },
+    { reason: 'foreign tenant', body: { ...OTHER_WAREHOUSE, id: WAREHOUSE_ID } },
+    { reason: 'substituted ID', body: { ...OTHER_WAREHOUSE, organizationId: 'ORG_OWNER' } },
+  ])('rejects warehouse detail with $reason', async ({ body }) => {
+    const { impl } = answering(body);
+    const result = await withFetch(impl, () => fetchWarehouse(SESSION, WAREHOUSE_ID));
+    expect(result).toStrictEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+
+  it('makes no warehouse request without a tenant pin', async () => {
+    const session = { ...SESSION, organizationId: null, accessToken: actingAccessToken(null) };
+    const { impl, urls } = answering(WAREHOUSE);
+    await expect(withFetch(impl, () => fetchWarehouses(session))).rejects.toThrow(
+      NoActingOrganization,
+    );
+    await expect(withFetch(impl, () => fetchWarehouse(session, WAREHOUSE_ID))).rejects.toThrow(
+      NoActingOrganization,
+    );
+    expect(readOperationalSearchSources(session, new Set(['/inventory']))).toEqual([]);
+    expect(urls).toEqual([]);
   });
 
   it('encodes the id into the path', async () => {
+    const id = 'WHS/x?y';
+    const { impl, urls } = answering({ ...WAREHOUSE, id });
+    const result = await withFetch(impl, () => fetchWarehouse(SESSION, id));
+    expect(urls[0]).toBe('http://gateway.test:3000/v1/warehouses/WHS%2Fx%3Fy');
+    expect(result.kind).toBe('OK');
+  });
+
+  it('refuses an encoded traversal before sending a warehouse request', async () => {
     const { impl, urls } = answering(WAREHOUSE);
-    await withFetch(impl, () => fetchWarehouse(SESSION, '../x?y'));
-    expect(urls[0]).toBe('http://gateway.test:3000/v1/warehouses/..%2Fx%3Fy');
+    const result = await withFetch(impl, () => fetchWarehouse(SESSION, '../x?y'));
+    expect(result).toStrictEqual({ kind: 'FORBIDDEN' });
+    expect(urls).toEqual([]);
   });
 
   it.each(['createdAt'] as const)('refuses a malformed or missing %s', async (field) => {
@@ -168,7 +350,9 @@ describe('reading stock', () => {
     const result = await withFetch(impl, () => fetchStock(SESSION, WAREHOUSE_ID));
 
     const serialized = JSON.stringify(result);
-    expect(serialized).not.toContain('ORG_SECRET');
+    expect(result.kind).toBe('OK');
+    expect(serialized).not.toContain(STOCK_ITEM.organizationId);
+    expect(serialized).not.toContain('"organizationId"');
     expect(serialized).not.toContain('"version"');
     expect(serialized).not.toContain('createdAt');
   });
@@ -208,6 +392,258 @@ describe('reading stock', () => {
   });
 });
 
+const MOVEMENT = {
+  id: 'MOV_1',
+  stockItemId: STOCK_ITEM.id,
+  warehouseId: WAREHOUSE_ID,
+  type: 'RECEIPT',
+  onHandDelta: 1,
+  reservedDelta: 0,
+  onHandAfter: 1,
+  reservedAfter: 0,
+  itemVersion: 1,
+  createdAt: WAREHOUSE.createdAt,
+  createdBy: 'USR_PRIVATE',
+};
+
+const INCOMING = {
+  id: 'SHP_1',
+  organizationId: OTHER_WAREHOUSE.organizationId,
+  originWarehouseId: OTHER_WAREHOUSE.id,
+  consigneeOrganizationId: WAREHOUSE.organizationId,
+  status: 'CREATED',
+  createdAt: WAREHOUSE.createdAt,
+  version: 1,
+};
+const UNRELATED = { ...INCOMING, consigneeOrganizationId: 'ORG_THIRD' };
+const TRACKING = {
+  shipmentId: INCOMING.id,
+  originWarehouseId: INCOMING.originWarehouseId,
+  consigneeOrganizationId: INCOMING.consigneeOrganizationId,
+  status: INCOMING.status,
+  events: [],
+};
+
+describe('inventory response binding', () => {
+  const withheld = { kind: 'MALFORMED', correlationId: expect.any(String) };
+  // Q-113: exercise response binding with a reader allowed on both sides by default.
+  const admin: WebSession = {
+    ...SESSION,
+    accessToken: actingAccessToken(SESSION.organizationId, ['ORGANIZATION_ADMIN']),
+  };
+
+  it('allows a configured warehouse reader without the operator role', async () => {
+    const { impl } = answering(page([WAREHOUSE]));
+    expect(await withFetch(impl, () => fetchWarehouses(admin))).toMatchObject({
+      kind: 'OK',
+      data: { items: [{ id: WAREHOUSE_ID }] },
+    });
+  });
+
+  it.each([
+    ['consignee only', actingAccessToken('ORG_OWNER', ['PROCUREMENT_USER'])],
+    ['auditor', actingAccessToken('ORG_OWNER', ['AUDITOR', 'OPERATOR'])],
+    [
+      'platform admin',
+      actingAccessToken('ORG_OWNER', ['OPERATOR'], {
+        realm_access: { roles: ['SYSTEM_ADMIN'] },
+      }),
+    ],
+    [
+      'operator elsewhere',
+      actingAccessToken('ORG_OTHER', ['OPERATOR'], {
+        org_ids: ['ORG_OWNER', 'ORG_OTHER'],
+        org_roles: ['ORG_OWNER:SUPPLIER', 'ORG_OTHER:OPERATOR'],
+      }),
+    ],
+  ])('blocks warehouse reads before dispatch for %s', async (_role, accessToken) => {
+    const session = { ...SESSION, accessToken };
+    const { impl, urls } = answering(page([]));
+    const results = await withFetch(impl, () =>
+      Promise.all([
+        fetchWarehouses(session),
+        fetchWarehouse(session, WAREHOUSE_ID),
+        fetchStock(session, WAREHOUSE_ID),
+        fetchMovements(session, WAREHOUSE_ID),
+      ]),
+    );
+    expect(urls).toEqual([]);
+    for (const result of results) expect(result).toStrictEqual({ kind: 'FORBIDDEN' });
+  });
+
+  it.each([
+    { reason: 'foreign tenant', change: { organizationId: OTHER_WAREHOUSE.organizationId } },
+    { reason: 'missing tenant', change: { organizationId: undefined } },
+    { reason: 'different warehouse', change: { warehouseId: OTHER_WAREHOUSE.id } },
+  ])('withholds the whole stock page for $reason', async ({ change }) => {
+    const row = { ...STOCK_ITEM, id: 'SKI_2', ...change };
+    const { impl } = answering(page([STOCK_ITEM, row], 'CUR_PRIVATE'));
+    expect(await withFetch(impl, () => fetchStock(SESSION, WAREHOUSE_ID))).toStrictEqual(withheld);
+  });
+
+  it.each([
+    { warehouseId: OTHER_WAREHOUSE.id },
+    { warehouseId: undefined },
+    { organizationId: OTHER_WAREHOUSE.organizationId },
+  ])('withholds the whole movement page for %j', async (change) => {
+    const row = { ...MOVEMENT, id: 'MOV_2', ...change };
+    const { impl } = answering(page([MOVEMENT, row], 'CUR_PRIVATE'));
+    expect(await withFetch(impl, () => fetchMovements(SESSION, WAREHOUSE_ID))).toStrictEqual(
+      withheld,
+    );
+  });
+
+  it('allows the recipient to read incoming shipments and tracking without extra fields', async () => {
+    const { impl } = answering(page([INCOMING]));
+    expect(await withFetch(impl, () => fetchShipments(admin, { side: 'consignee' }))).toMatchObject(
+      {
+        kind: 'OK',
+        data: { items: [INCOMING] },
+      },
+    );
+    const detail = await withFetch(answering(INCOMING).impl, () =>
+      fetchShipment(admin, INCOMING.id),
+    );
+    expect(detail).toMatchObject({ kind: 'OK', data: INCOMING });
+    if (detail.kind !== 'OK') throw new Error('Expected incoming shipment');
+    const tracking = answering(TRACKING);
+    expect(
+      await withFetch(tracking.impl, () => fetchShipmentTracking(admin, INCOMING.id, detail.data)),
+    ).toStrictEqual({
+      kind: 'OK',
+      data: { shipmentId: INCOMING.id, status: INCOMING.status, events: [] },
+    });
+    expect(tracking.urls).toEqual([
+      `http://gateway.test:3000/v1/shipments/${INCOMING.id}/tracking`,
+    ]);
+  });
+
+  it('withholds incoming shipments and tracking from an OPERATOR by default', async () => {
+    const { impl } = answering(page([INCOMING], 'CUR_PRIVATE'));
+    expect(
+      await withFetch(impl, () => fetchShipments(SESSION, { side: 'consignee' })),
+    ).toStrictEqual(withheld);
+    expect(
+      await withFetch(answering(INCOMING).impl, () => fetchShipment(SESSION, INCOMING.id)),
+    ).toStrictEqual(withheld);
+    expect(
+      await withFetch(answering(TRACKING).impl, () =>
+        fetchShipmentTracking(SESSION, INCOMING.id, INCOMING),
+      ),
+    ).toStrictEqual({ kind: 'NOT_FOUND' });
+  });
+
+  it('withholds all rows and the cursor when a third party shipment slips in', async () => {
+    const { impl } = answering(page([INCOMING, { ...UNRELATED, id: 'SHP_2' }], 'CUR_PRIVATE'));
+    expect(await withFetch(impl, () => fetchShipments(admin))).toStrictEqual(withheld);
+  });
+
+  it.each(['origin', 'consignee'] as const)(
+    'enforces the original %s filter even if changed in flight',
+    async (side) => {
+      const outgoing = {
+        ...INCOMING,
+        organizationId: WAREHOUSE.organizationId,
+        originWarehouseId: WAREHOUSE_ID,
+        consigneeOrganizationId: OTHER_WAREHOUSE.organizationId,
+      };
+      const { impl } = answering(page([side === 'origin' ? INCOMING : outgoing]));
+      const query = { side };
+      const result = await withFetch(impl, () => {
+        const pending = fetchShipments(admin, query);
+        query.side = side === 'origin' ? 'consignee' : 'origin';
+        return pending;
+      });
+      expect(result).toStrictEqual(withheld);
+    },
+  );
+
+  it.each([UNRELATED, { ...INCOMING, id: 'SHP_2' }])(
+    'rejects unauthorized or substituted shipment %#',
+    async (body) => {
+      expect(
+        await withFetch(answering(body).impl, () => fetchShipment(admin, INCOMING.id)),
+      ).toStrictEqual(withheld);
+    },
+  );
+
+  it.each([
+    { shipmentId: 'SHP_2' },
+    { consigneeOrganizationId: undefined },
+    { originWarehouseId: '' },
+    {
+      organizationId: UNRELATED.organizationId,
+      consigneeOrganizationId: UNRELATED.consigneeOrganizationId,
+    },
+  ])('rejects unbound tracking for %j', async (change) => {
+    const { impl } = answering({ ...TRACKING, ...change });
+    expect(
+      await withFetch(impl, () => fetchShipmentTracking(admin, INCOMING.id, INCOMING)),
+    ).toStrictEqual(withheld);
+  });
+
+  it.each([
+    {
+      name: 'warehouse',
+      body: { ...WAREHOUSE, organizationId: OTHER_WAREHOUSE.organizationId },
+      read: (session: WebSession) => fetchWarehouse(session, WAREHOUSE_ID),
+    },
+    {
+      name: 'stock',
+      body: page([{ ...STOCK_ITEM, organizationId: OTHER_WAREHOUSE.organizationId }]),
+      read: (session: WebSession) => fetchStock(session, WAREHOUSE_ID),
+    },
+    {
+      name: 'shipment list',
+      body: page([UNRELATED]),
+      read: (session: WebSession) => fetchShipments(session),
+    },
+    {
+      name: 'shipment detail',
+      body: UNRELATED,
+      read: (session: WebSession) => fetchShipment(session, INCOMING.id),
+    },
+  ])('rejects the new tenant’s $name if the session switches in flight', async ({ body, read }) => {
+    const session = { ...admin };
+    const result = await withFetch<unknown>(answering(body).impl, () => {
+      const pending = read(session);
+      session.organizationId = OTHER_WAREHOUSE.organizationId;
+      session.accessToken = actingAccessToken(session.organizationId, ['ORGANIZATION_ADMIN']);
+      return pending;
+    });
+    expect(result).toStrictEqual(withheld);
+  });
+
+  it.each([
+    ['membership', actingAccessToken(OTHER_WAREHOUSE.organizationId)],
+    [
+      'last role',
+      actingAccessToken(OTHER_WAREHOUSE.organizationId, ['OPERATOR'], {
+        org_ids: [WAREHOUSE.organizationId, OTHER_WAREHOUSE.organizationId],
+      }),
+    ],
+  ])(
+    'makes no shipment or tracking request when the pin loses its %s',
+    async (_reason, accessToken) => {
+      const session = { ...SESSION, accessToken };
+      const { impl, urls } = answering(INCOMING);
+      await expect(withFetch(impl, () => fetchShipments(session))).rejects.toThrow(
+        UnresolvedSessionOrganization,
+      );
+      await expect(withFetch(impl, () => fetchShipment(session, INCOMING.id))).rejects.toThrow(
+        UnresolvedSessionOrganization,
+      );
+      await expect(
+        withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id)),
+      ).rejects.toThrow(UnresolvedSessionOrganization);
+      await expect(
+        withFetch(impl, () => fetchShipmentTracking(session, INCOMING.id, INCOMING)),
+      ).rejects.toThrow(UnresolvedSessionOrganization);
+      expect(urls).toEqual([]);
+    },
+  );
+});
+
 describe('what the service answers instead', () => {
   it.each([
     [403, 'FORBIDDEN'],
@@ -219,6 +655,10 @@ describe('what the service answers instead', () => {
       () => fetchWarehouses(SESSION),
       () => fetchWarehouse(SESSION, WAREHOUSE_ID),
       () => fetchStock(SESSION, WAREHOUSE_ID),
+      () => fetchMovements(SESSION, WAREHOUSE_ID),
+      () => fetchShipments(SESSION),
+      () => fetchShipment(SESSION, INCOMING.id),
+      () => fetchShipmentTracking(SESSION, INCOMING.id),
     ];
     for (const run of reads) {
       const { impl } = answering(body, status);

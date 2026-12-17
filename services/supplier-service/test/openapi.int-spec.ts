@@ -76,10 +76,11 @@ describe('the OpenAPI document describes the application that is running', () =>
     await api.close();
   });
 
-  it('documents exactly the twelve supplier routes the controller serves', () => {
+  it('documents exactly the thirteen supplier routes the controller serves', () => {
     const documented = documentedRoutes().filter((route) => route.includes('/suppliers'));
     expect(documented).toEqual([
       'GET /v1/suppliers',
+      'GET /v1/suppliers/order-eligibility',
       'GET /v1/suppliers/qualifications',
       'GET /v1/suppliers/qualified',
       'GET /v1/suppliers/standing-snapshot',
@@ -167,7 +168,9 @@ describe('the OpenAPI document describes the application that is running', () =>
     expect((schemes?.internalToken as { name: string }).name).toBe('X-Internal-Token');
 
     for (const [path, item] of Object.entries(document.paths ?? {})) {
-      const internal = path.startsWith('/v1/suppliers/standing-snapshot');
+      const internal =
+        path === '/v1/suppliers/order-eligibility' ||
+        path.startsWith('/v1/suppliers/standing-snapshot');
       // `/health/*` and `/metrics` are `@Public`: the guard admits anyone, so no scheme (FU-075;
       // the path rule used to stamp bearer on them).
       const open = !path.startsWith('/v1/');

@@ -1,0 +1,934 @@
+import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
+import { parseProvinceProfile } from '@rasta/config';
+import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import { Prisma, type DeliveryAttempt, type NotificationIntent } from '../generated/prisma';
+import type { IntentInput } from '../intake/intake';
+import { CHANNEL_DEFAULTS } from '../preferences/defaults';
+import type { PrismaService } from '../prisma/prisma.service';
+import { ResolutionWorker } from '../resolution/resolution.worker';
+import { INSPECTION_EXPIRING_RULE, rulesForProfile } from '../rules/rules';
+import { LeaseLostError, NotificationRepository } from './notification.repository';
+
+describe('quietWindowFor', () => {
+  const recipient = { organizationId: 'ORG_A', userId: 'USR_1' };
+  const window = { startMinute: 22 * 60, endMinute: 7 * 60, timezone: 'Asia/Tehran' };
+
+  function lookup(row: unknown): {
+    result: ReturnType<NotificationRepository['quietWindowFor']>;
+    findUnique: jest.Mock;
+  } {
+    const findUnique = jest.fn().mockResolvedValue(row);
+    const repository = new NotificationRepository({
+      client: { notificationQuietHours: { findUnique } },
+    } as unknown as PrismaService);
+    return {
+      result: repository.quietWindowFor(recipient.organizationId, recipient.userId),
+      findUnique,
+    };
+  }
+
+  it('reads both recipient keys and returns only the matching window', async () => {
+    const { result, findUnique } = lookup({ ...recipient, ...window });
+    await expect(result).resolves.toStrictEqual(window);
+    expect(findUnique).toHaveBeenCalledWith({
+      where: { organizationId_userId: recipient },
+      select: {
+        organizationId: true,
+        userId: true,
+        startMinute: true,
+        endMinute: true,
+        timezone: true,
+      },
+    });
+  });
+
+  it('returns null for an absent preference', async () => {
+    await expect(lookup(null).result).resolves.toBeNull();
+  });
+
+  it.each([
+    { ...recipient, organizationId: 'ORG_B' },
+    { ...recipient, userId: 'USR_2' },
+    { userId: recipient.userId },
+    { organizationId: recipient.organizationId },
+  ])('rejects an unconfirmed recipient %j', async (owner) => {
+    await expect(lookup({ ...owner, ...window }).result).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Unexpected quiet window recipient',
+    });
+  });
+});
+
+describe('notification dedupe window', () => {
+  const dayMs = 86_400_000;
+  const start = Date.parse('2026-03-07T12:00:00Z');
+
+  function intent(id: string): IntentInput {
+    return {
+      id,
+      organizationId: 'org-a',
+      sourceEventId: `event-${id}`,
+      sourceEventName: 'INSPECTION_EXPIRING',
+      sourceTopic: 'rasta.insurance.v1',
+      sourcePartitionKey: 'inspection-a',
+      sourceStreamSeq: null,
+      occurredAt: new Date(start),
+      correlationId: 'correlation-a',
+      causationId: null,
+      ruleKey: 'inspection.expiring',
+      templateKey: 'inspection.expiring.in-app',
+      severity: 'WARNING',
+      classification: 'ROUTINE',
+      subjectType: 'TechnicalInspection',
+      subjectId: 'inspection-a',
+      dedupeKey: 'a'.repeat(64),
+      contextData: { assetId: 'AST_1', validTo: '2026-03-14', daysRemaining: 7 },
+      droppedContextKeys: [],
+    };
+  }
+
+  function dedupeRepository(
+    db: DatabaseSync,
+    now: () => number,
+    result: (row: Prisma.NotificationIntentCreateInput) => unknown = (row) => row,
+  ): { repository: NotificationRepository; create: jest.Mock } {
+    db.function('now', now);
+    db.exec(`
+      CREATE TABLE processed_event (event_id, consumer_name, PRIMARY KEY (event_id, consumer_name));
+      CREATE TABLE notification_intent (
+        id TEXT PRIMARY KEY, organization_id, source_topic, source_partition_key,
+        subject_id, source_stream_seq, status, terminal_reason, next_resolution_at
+      );
+      CREATE TABLE notification_dedupe (
+        dedupe_key TEXT PRIMARY KEY, organization_id, intent_id,
+        first_seen_at, last_seen_at, seen_count, expires_at
+      );
+    `);
+    const tx = {
+      notificationIntent: {
+        create: jest.fn(({ data }: { data: Prisma.NotificationIntentCreateInput }) => {
+          // Persist before returning so a bad result must roll back the insert too.
+          db.prepare('INSERT INTO notification_intent VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+            data.id,
+            data.organizationId,
+            data.sourceTopic,
+            data.sourcePartitionKey,
+            data.subjectId,
+            data.sourceStreamSeq ?? null,
+            data.status ?? 'PENDING',
+            data.terminalReason ?? null,
+            data.nextResolutionAt?.toString() ?? null,
+          );
+          return result({ terminalReason: null, ...data });
+        }),
+      },
+      $queryRaw(
+        strings: TemplateStringsArray,
+        ...values: (string | number | Date)[]
+      ): Record<string, SQLOutputValue>[] {
+        // Execute the repository SQL with SQLite timestamps in milliseconds.
+        const sql = strings
+          .join('?')
+          .replace("INTERVAL '24 hours'", String(dayMs))
+          .replace('GREATEST(', 'max(');
+        return db.prepare(sql).all(...values.map((v) => (v instanceof Date ? v.getTime() : v)));
+      },
+    };
+    const prisma = {
+      async transaction(work: (client: typeof tx) => Promise<unknown>): Promise<unknown> {
+        db.exec('BEGIN');
+        try {
+          const result = await work(tx);
+          db.exec('COMMIT');
+          return result;
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
+      },
+    } as unknown as PrismaService;
+    return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
+  }
+
+  describe.each([
+    { path: 'fresh', seq: 3n, kind: 'CREATED', status: 'PENDING', reason: null },
+    {
+      path: 'stale',
+      seq: 1n,
+      kind: 'DISCARDED_STALE',
+      status: 'DISCARDED',
+      reason: 'STALE_STREAM_SEQ',
+    },
+  ])('$path intent', ({ seq, kind, status, reason }) => {
+    it.each([
+      ['missing result', null],
+      ['intent', { id: 'other' }],
+      ['tenant', { organizationId: 'org-b' }],
+      ['event', { sourceEventId: 'event-other' }],
+      ['event name', { sourceEventName: 'OTHER' }],
+      ['topic', { sourceTopic: 'other' }],
+      ['partition', { sourcePartitionKey: 'other' }],
+      ['sequence', { sourceStreamSeq: 2n }],
+      ['dedupe key', { dedupeKey: 'b'.repeat(64) }],
+      ['status', { status: status === 'PENDING' ? 'DISCARDED' : 'PENDING' }],
+      ['reason', { terminalReason: reason === null ? 'STALE_STREAM_SEQ' : null }],
+      ['scheduled resolution', { nextResolutionAt: new Date(start) }],
+    ] as const)('rolls back on %s and permits a valid retry', async (_field, replacement) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        const incoming = { ...intent('incoming'), sourceStreamSeq: seq };
+        let corrupt = true;
+        const { repository } = dedupeRepository(
+          db,
+          () => start,
+          (row) => {
+            if (!corrupt || row.id !== incoming.id) return row;
+            return replacement === null ? null : { ...row, ...replacement };
+          },
+        );
+        const previous = { ...intent('previous'), sourceStreamSeq: 2n, dedupeKey: 'c'.repeat(64) };
+        await expect(repository.ingest(previous, 1)).resolves.toEqual({ kind: 'CREATED' });
+        const marker = db.prepare('SELECT event_id FROM processed_event WHERE event_id = ?');
+        const window = db.prepare('SELECT intent_id FROM notification_dedupe WHERE dedupe_key = ?');
+        const stored = db.prepare('SELECT * FROM notification_intent WHERE id = ?');
+
+        await expect(repository.ingest(incoming, 1)).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          message: 'Unexpected notification intent creation result',
+        });
+        expect(marker.get(incoming.sourceEventId)).toBeUndefined();
+        expect(window.get(incoming.dedupeKey)).toBeUndefined();
+        expect(stored.get(incoming.id)).toBeUndefined();
+
+        corrupt = false;
+        await expect(repository.ingest(incoming, 1)).resolves.toEqual({ kind });
+        expect(stored.get(incoming.id)).toMatchObject({
+          status,
+          terminal_reason: reason,
+          next_resolution_at: null,
+        });
+        expect(window.get(incoming.dedupeKey)).toEqual(
+          kind === 'CREATED' ? { intent_id: incoming.id } : undefined,
+        );
+        await expect(repository.ingest(incoming, 1)).resolves.toEqual({ kind: 'DUPLICATE_EVENT' });
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  it.each([
+    { state: 'active', elapsed: dayMs - 1 },
+    { state: 'expired', elapsed: dayMs + 1 },
+  ])(
+    'rejects a collision with another organization’s $state window and rolls back the marker',
+    async ({ elapsed }) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        let transactionTime = start;
+        const { repository, create } = dedupeRepository(db, () => transactionTime);
+        const owner = intent('owner');
+        const incoming = { ...intent('collision'), organizationId: 'org-b' };
+        const window = db.prepare('SELECT * FROM notification_dedupe WHERE organization_id = ?');
+        const marker = db.prepare('SELECT event_id FROM processed_event WHERE event_id = ?');
+
+        await expect(repository.ingest(owner, 1)).resolves.toEqual({ kind: 'CREATED' });
+        const original = window.get(owner.organizationId);
+        expect(original).toMatchObject({ intent_id: owner.id, seen_count: 1 });
+        transactionTime += elapsed;
+
+        await expect(repository.ingest(incoming, 2)).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          message: 'Notification dedupe window did not match the incoming organization',
+        });
+        expect(window.get(owner.organizationId)).toEqual(original);
+        expect(window.get(incoming.organizationId)).toBeUndefined();
+        expect(marker.get(incoming.sourceEventId)).toBeUndefined();
+        expect(marker.get(owner.sourceEventId)).toBeDefined();
+        expect(create).toHaveBeenCalledTimes(1);
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it.each(['2000-01-01', '2050-01-01'])(
+    'uses transaction time for inserts and reopens with the application clock at %s',
+    async (applicationDate) => {
+      const db = new DatabaseSync(':memory:');
+      jest.useFakeTimers({ now: Date.parse(applicationDate) });
+      try {
+        let transactionTime = start;
+        const { repository, create } = dedupeRepository(db, () => transactionTime);
+        const window = db.prepare('SELECT * FROM notification_dedupe WHERE organization_id = ?');
+        const expiry = start + 2 * dayMs;
+        await expect(repository.ingest(intent('first'), 2)).resolves.toEqual({ kind: 'CREATED' });
+        expect(window.get('org-a')).toMatchObject({
+          first_seen_at: start,
+          last_seen_at: start,
+          expires_at: expiry,
+          seen_count: 1,
+        });
+
+        transactionTime = expiry - 1;
+        await expect(repository.ingest(intent('first'), 1)).resolves.toEqual({
+          kind: 'DUPLICATE_EVENT',
+        });
+        await expect(repository.ingest(intent('repeat'), 1)).resolves.toEqual({
+          kind: 'DEDUPED',
+          seenCount: 2,
+        });
+        expect(window.get('org-a')).toMatchObject({ last_seen_at: expiry - 1, expires_at: expiry });
+        // An older transaction acquires the row lock last. GREATEST must preserve last_seen_at.
+        transactionTime = start - 1;
+        await expect(repository.ingest(intent('older'), 1)).resolves.toEqual({
+          kind: 'DEDUPED',
+          seenCount: 3,
+        });
+        expect(window.get('org-a')).toMatchObject({
+          intent_id: 'first',
+          first_seen_at: start,
+          last_seen_at: expiry - 1,
+          expires_at: expiry,
+        });
+
+        transactionTime = expiry;
+        await expect(repository.ingest(intent('reopened'), 3)).resolves.toEqual({
+          kind: 'CREATED',
+        });
+        expect(window.get('org-a')).toMatchObject({
+          intent_id: 'reopened',
+          first_seen_at: expiry,
+          last_seen_at: expiry,
+          expires_at: expiry + 3 * dayMs,
+          seen_count: 1,
+        });
+        expect(create).toHaveBeenCalledTimes(2);
+      } finally {
+        jest.useRealTimers();
+        db.close();
+      }
+    },
+  );
+});
+
+describe('notification dispatch transaction', () => {
+  const batches = [
+    'recipientResolution',
+    'notificationDelivery',
+    'deliveryAttempt',
+    'inAppNotification',
+  ] as const;
+  type Batch = (typeof batches)[number];
+
+  function fixture(options: { shortWrite?: Batch; suppressAll?: boolean } = {}) {
+    const now = new Date('2026-01-01T00:00:00Z');
+    const intent: NotificationIntent = {
+      id: 'intent-a',
+      organizationId: 'org-a',
+      sourceEventId: 'event-a',
+      sourceEventName: 'INSPECTION_EXPIRING',
+      sourceTopic: 'rasta.insurance.v1',
+      sourcePartitionKey: 'inspection-a',
+      sourceStreamSeq: null,
+      claimToken: 'claim-a',
+      claimOwner: 'resolution',
+      claimExpiresAt: new Date('2026-01-01T00:01:00Z'),
+      correlationId: 'correlation-a',
+      causationId: null,
+      ruleKey: 'inspection.expiring',
+      templateKey: 'inspection.expiring.in-app',
+      severity: 'WARNING',
+      classification: 'ROUTINE',
+      subjectType: 'TechnicalInspection',
+      subjectId: 'inspection-a',
+      occurredAt: now,
+      dedupeKey: 'a'.repeat(64),
+      contextData: { assetId: 'AST_1', validTo: '2026-01-08', daysRemaining: 7 },
+      status: 'PENDING',
+      resolutionAttempts: 0,
+      nextResolutionAt: now,
+      lastResolutionError: null,
+      resolvedAt: null,
+      dispatchedAt: null,
+      terminalReason: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const recipients = [
+      { userId: 'one', role: 'FLEET_MANAGER', email: 'one@example.test' },
+      { userId: 'two', role: 'FLEET_MANAGER', email: null },
+      { userId: 'three', role: 'FLEET_MANAGER', email: 'three@example.test' },
+    ];
+    const preferences = recipients.flatMap(({ userId }) =>
+      ['IN_APP', 'EMAIL']
+        .filter((channel) => options.suppressAll || (channel === 'IN_APP' && userId === 'three'))
+        .map((channel) => ({ userId, scope: 'GLOBAL', scopeKey: null, channel, enabled: false })),
+    );
+    const writes: Partial<Record<Batch, number>> = {};
+    const table = (batch: Batch) => ({
+      createMany: async ({ data }: { data: { organizationId: string }[] }) => {
+        expect(data.every((row) => row.organizationId === intent.organizationId)).toBe(true);
+        writes[batch] = data.length;
+        return { count: data.length - (options.shortWrite === batch ? 1 : 0) };
+      },
+    });
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const tx = {
+      notificationIntent: { updateMany },
+      notificationPreference: { findMany: async () => preferences },
+      notificationQuietHours: { findMany: async () => [] },
+      recipientResolution: table('recipientResolution'),
+      notificationDelivery: table('notificationDelivery'),
+      deliveryAttempt: table('deliveryAttempt'),
+      inAppNotification: table('inAppNotification'),
+    };
+    const commit = jest.fn();
+    const transaction = jest.fn(async (work: (client: typeof tx) => Promise<unknown>) => {
+      const summary = await work(tx);
+      commit(summary);
+      return summary;
+    });
+    const prisma = { client: tx, transaction } as unknown as PrismaService;
+    const profile = parseProvinceProfile({ provinceId: 'example', modules: ['parts'] });
+    const repository = new NotificationRepository(prisma, rulesForProfile(profile));
+    const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
+    const worker = new ResolutionWorker(
+      repository,
+      { resolve: async () => ({ recipients, truncated: false }) },
+      {
+        owner: 'resolution',
+        batchSize: 1,
+        leaseSeconds: 60,
+        processingBudgetMs: 1_000,
+        pollIntervalMs: 60_000,
+        backoffMaxSeconds: 600,
+        maxRecipients: 10,
+        inAppTtlDays: 60,
+      },
+      logger,
+    );
+    const dispatch = () =>
+      repository.dispatch({
+        intent,
+        recipients,
+        rendered: { errorClass: 'RENDER_FAILED' },
+        templateVersion: 1,
+        inAppTtlDays: 60,
+        rule: INSPECTION_EXPIRING_RULE,
+        channelDefaults: CHANNEL_DEFAULTS,
+        emailTemplate: null,
+      });
+    return {
+      run: () => worker.processIntent(intent),
+      defer: () => repository.deferResolution(intent, 'RETRY', now),
+      suppress: () => repository.suppress(intent, 'NO_ELIGIBLE_RECIPIENT'),
+      dispatch,
+      intent,
+      updateMany,
+      transaction,
+      writes,
+      commit,
+      logger,
+    };
+  }
+
+  it.each([undefined, null, '', ' \t\n'])(
+    'refuses every resolution write with claim token %p',
+    async (token) => {
+      const h = fixture();
+      // Simulate a partial row arriving at runtime despite the generated type.
+      if (token === undefined) Reflect.deleteProperty(h.intent, 'claimToken');
+      else h.intent.claimToken = token;
+
+      const deferred = await h.defer();
+      const suppressed = await h.suppress();
+      await expect(h.dispatch()).rejects.toBeInstanceOf(LeaseLostError);
+      expect(deferred).toBe(false);
+      expect(suppressed).toBe(false);
+      expect(h.updateMany).not.toHaveBeenCalled();
+      expect(h.transaction).not.toHaveBeenCalled();
+      expect(h.writes).toEqual({});
+    },
+  );
+
+  it.each(['defer', 'suppress'] as const)(
+    'keeps the pending claim fence for %s',
+    async (action) => {
+      const h = fixture();
+      h.intent.claimToken = ' claim-a ';
+      await expect(h[action]()).resolves.toBe(true);
+      h.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(h[action]()).resolves.toBe(false);
+      expect(h.updateMany).toHaveBeenCalledTimes(2);
+      expect(h.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: h.intent.id, claimToken: ' claim-a ', status: 'PENDING' },
+        }),
+      );
+    },
+  );
+
+  it('stops dispatch before dependent writes when a valid claim has been replaced', async () => {
+    const h = fixture();
+    h.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(h.dispatch()).rejects.toBeInstanceOf(LeaseLostError);
+    expect(h.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: h.intent.id, claimToken: 'claim-a', status: 'PENDING' },
+      }),
+    );
+    expect(h.writes).toEqual({});
+    expect(h.commit).not.toHaveBeenCalled();
+  });
+
+  it.each(batches)('rejects a short %s write before commit or success reporting', async (batch) => {
+    const h = fixture({ shortWrite: batch });
+    await expect(h.run()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: 'DISPATCHED' }) }),
+    );
+    expect(h.writes[batch]).toBeGreaterThan(1);
+    expect(h.commit).not.toHaveBeenCalled();
+    expect(h.logger.info).not.toHaveBeenCalled();
+  });
+
+  it('commits mixed channel batches at their individual sizes', async () => {
+    const h = fixture();
+    await h.run();
+    expect(h.writes).toEqual({
+      recipientResolution: 3,
+      notificationDelivery: 6,
+      deliveryAttempt: 2,
+      inAppNotification: 2,
+    });
+    expect(h.commit).toHaveBeenCalledWith({
+      deliveries: 6,
+      inApp: 2,
+      inAppSuppressed: 1,
+      emailQueued: 2,
+      emailSuppressed: 1,
+      emailDeferred: 0,
+    });
+    expect(h.logger.info).toHaveBeenCalledTimes(1);
+  });
+
+  it('records failed render attempts without inbox rows', async () => {
+    const h = fixture();
+    h.intent.contextData = {};
+    await h.run();
+    expect(h.writes).toEqual({
+      recipientResolution: 3,
+      notificationDelivery: 6,
+      deliveryAttempt: 2,
+    });
+    expect(h.commit).toHaveBeenCalledWith(expect.objectContaining({ inApp: 0, emailQueued: 2 }));
+  });
+
+  it('commits fully suppressed deliveries without attempts or inbox rows', async () => {
+    const h = fixture({ suppressAll: true });
+    await h.run();
+    expect(h.writes).toEqual({ recipientResolution: 3, notificationDelivery: 6 });
+    expect(h.commit).toHaveBeenCalledWith({
+      deliveries: 6,
+      inApp: 0,
+      inAppSuppressed: 3,
+      emailQueued: 0,
+      emailSuppressed: 3,
+      emailDeferred: 0,
+    });
+  });
+});
+
+describe('settleAttempt', () => {
+  const delivery = {
+    id: 'delivery-a',
+    organizationId: 'org-a',
+    claimToken: 'sample-claim',
+    attemptCount: 1,
+    maxAttempts: 3,
+  };
+  const startedAt = new Date('2026-01-01T00:00:00.123Z');
+  const finishedAt = new Date('2026-01-01T00:00:00.456Z');
+  const success = {
+    delivery,
+    startedAt,
+    finishedAt,
+    outcome: 'SUCCESS',
+    errorClass: null,
+    nextAttemptAt: null,
+  } as const;
+  const retry = {
+    ...success,
+    outcome: 'TRANSIENT_FAILURE',
+    errorClass: 'TIMEOUT',
+    nextAttemptAt: new Date('2026-01-01T00:00:05.456Z'),
+  } as const;
+
+  function fixture(replacement: Record<string, unknown> | null = {}, fencedCount = 1) {
+    const updateMany = jest.fn().mockResolvedValue({ count: fencedCount });
+    const create = jest.fn(async ({ data }: { data: Omit<DeliveryAttempt, 'createdAt'> }) =>
+      replacement === null
+        ? null
+        : {
+            ...data,
+            startedAt: new Date(data.startedAt),
+            finishedAt: new Date(data.finishedAt),
+            ...replacement,
+          },
+    );
+    const tx = { notificationDelivery: { updateMany }, deliveryAttempt: { create } };
+    const commit = jest.fn();
+    const transaction = async (work: (client: typeof tx) => Promise<unknown>) => {
+      const result = await work(tx);
+      commit(result);
+      return result;
+    };
+    const repository = new NotificationRepository({ transaction } as unknown as PrismaService);
+    const publish = jest.fn().mockResolvedValue(undefined);
+    return { repository, tx, create, updateMany, publish, commit };
+  }
+
+  it.each([
+    ['missing row', null],
+    ['attempt id', { id: 'other-attempt' }],
+    ['tenant', { organizationId: 'org-b' }],
+    ['delivery', { deliveryId: 'delivery-b' }],
+    ['sequence', { attemptNo: 1 }],
+    ['outcome', { outcome: 'PERMANENT_FAILURE' }],
+    ['unexpected error', { errorClass: 'TIMEOUT' }],
+    ['missing error field', { errorClass: undefined }],
+    ['start time', { startedAt: new Date(startedAt.getTime() + 1) }],
+    ['finish time', { finishedAt: new Date(finishedAt.getTime() - 1) }],
+    ['missing start time', { startedAt: null }],
+    ['malformed finish time', { finishedAt: finishedAt.toISOString() }],
+    ['invalid date', { finishedAt: new Date(NaN) }],
+  ] as const)('rejects a mismatched %s before publication or commit', async (_field, change) => {
+    const { repository, publish, commit } = fixture(change);
+    await expect(repository.settleAttempt({ ...success, publish })).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Unexpected notification attempt creation result',
+    });
+    expect(publish).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('rejects a retry with a different error class even without a publisher', async () => {
+    const { repository, commit } = fixture({ errorClass: 'OTHER' });
+    await expect(repository.settleAttempt(retry)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('stops at a lost lease before writing or publishing', async () => {
+    const { repository, create, publish, commit } = fixture({}, 0);
+    await expect(repository.settleAttempt({ ...success, publish })).rejects.toBeInstanceOf(
+      LeaseLostError,
+    );
+    expect(create).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('publishes a confirmed success once in the settlement transaction', async () => {
+    const { repository, create, publish, tx, commit } = fixture();
+    await expect(repository.settleAttempt({ ...success, publish })).resolves.toBe('SENT');
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(create.mock.calls[0]?.[0].data).toEqual({
+      id: expect.any(String),
+      organizationId: delivery.organizationId,
+      deliveryId: delivery.id,
+      attemptNo: 2,
+      outcome: success.outcome,
+      errorClass: null,
+      startedAt,
+      finishedAt,
+    });
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(publish).toHaveBeenCalledWith(tx);
+    expect(commit).toHaveBeenCalledWith('SENT');
+  });
+
+  it('commits a confirmed transient failure with its retry time', async () => {
+    const { repository, updateMany, commit } = fixture();
+    await expect(repository.settleAttempt(retry)).resolves.toBe('RETRY');
+    expect(updateMany).toHaveBeenCalledWith({
+      where: {
+        id: delivery.id,
+        organizationId: delivery.organizationId,
+        claimToken: delivery.claimToken,
+        status: 'SENDING',
+      },
+      data: expect.objectContaining({
+        status: 'QUEUED',
+        attemptCount: 2,
+        lastErrorClass: retry.errorClass,
+        nextAttemptAt: retry.nextAttemptAt,
+      }),
+    });
+    expect(commit).toHaveBeenCalledWith('RETRY');
+  });
+});
+
+describe('provincial notification claims', () => {
+  const mailClaim = { id: 'delivery-a', organizationId: 'org-a', claimToken: 'first' };
+  const context = createSystemContext({ organizationId: 'org-a', correlationId: 'sample-mail' });
+  const databaseNow = 10_000;
+  const leaseSeconds = 73;
+  const liveRow = {
+    ...mailClaim,
+    channel: 'EMAIL',
+    status: 'SENDING',
+    expiresAt: databaseNow + 1,
+  };
+
+  it.each([
+    ['one millisecond left', liveRow, true],
+    ['another tenant', { ...liveRow, organizationId: 'org-b' }, false],
+    ['another delivery', { ...liveRow, id: 'delivery-b' }, false],
+    ['another channel', { ...liveRow, channel: 'IN_APP' }, false],
+    ['requeued', { ...liveRow, status: 'QUEUED' }, false],
+    ['reclaimed', { ...liveRow, claimToken: 'replacement' }, false],
+    ['expired', { ...liveRow, expiresAt: databaseNow - 1 }, false],
+    ['at expiry', { ...liveRow, expiresAt: databaseNow }, false],
+    ['no expiry', { ...liveRow, expiresAt: null }, false],
+  ] as const)(
+    'renews only a live mail claim from database time (%s)',
+    async (_case, row, expected) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.function('clock_timestamp', () => databaseNow);
+        db.exec(`CREATE TABLE notification_delivery (
+        id, organization_id, claim_token, channel, status, claim_expires_at, updated_at
+      )`);
+        db.prepare('INSERT INTO notification_delivery VALUES (?, ?, ?, ?, ?, ?, NULL)').run(
+          row.id,
+          row.organizationId,
+          row.claimToken,
+          row.channel,
+          row.status,
+          row.expiresAt,
+        );
+        const query = jest.fn((strings: TemplateStringsArray, ...values: (string | number)[]) => {
+          // SQLite models time in milliseconds and has no row locks.
+          const sql = strings
+            .join('?')
+            .replace('FOR UPDATE SKIP LOCKED', '')
+            .replace('make_interval(secs => ?)', '(? * 1000)');
+          return db.prepare(sql).all(...values);
+        });
+        const prisma = { client: { $queryRaw: query } } as unknown as PrismaService;
+        const repository = new NotificationRepository(prisma);
+        await expect(
+          runWithContext(context, () => repository.renewMailClaim(mailClaim, leaseSeconds)),
+        ).resolves.toBe(expected);
+        expect(query).toHaveBeenCalledTimes(1);
+        expect(query).toHaveBeenCalledWith(
+          expect.any(Array),
+          mailClaim.organizationId,
+          mailClaim.id,
+          mailClaim.claimToken,
+          leaseSeconds,
+        );
+        expect(db.prepare('SELECT * FROM notification_delivery').all()).toEqual([
+          {
+            id: row.id,
+            organization_id: row.organizationId,
+            claim_token: row.claimToken,
+            channel: row.channel,
+            status: row.status,
+            claim_expires_at: expected ? databaseNow + leaseSeconds * 1000 : row.expiresAt,
+            updated_at: expected ? databaseNow : null,
+          },
+        ]);
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it('refuses another tenant’s mail claim before running raw SQL', async () => {
+    const query = jest.fn();
+    const prisma = { client: { $queryRaw: query } } as unknown as PrismaService;
+    const repository = new NotificationRepository(prisma);
+    const foreign = { ...mailClaim, organizationId: 'org-b' };
+    await expect(
+      runWithContext(context, () => repository.renewMailClaim(foreign, leaseSeconds)),
+    ).resolves.toBe(false);
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { modules: ['parts'], keys: ['inspection.expiring'] },
+    { modules: ['parts', 'insurance'], keys: ['insurance.expiring', 'inspection.expiring'] },
+    { modules: [], keys: [] },
+  ])('limits both candidate sets before leasing rows for $modules', async ({ modules, keys }) => {
+    const query = jest.fn().mockResolvedValue([]);
+    const prisma = { client: { $queryRaw: query } } as unknown as PrismaService;
+    const rules = modules.length
+      ? rulesForProfile(parseProvinceProfile({ provinceId: 'example', modules }))
+      : new Map();
+    const repository = new NotificationRepository(prisma, rules);
+    await repository.claimPending('resolution', 1, 60);
+    await repository.claimSendable('email', 1, 60);
+
+    expect(query).toHaveBeenCalledTimes(2);
+    const candidates = query.mock.calls.map(([sql, boundKeys]) => {
+      expect(boundKeys).toEqual(keys);
+      const [beforeLimit] = (sql as TemplateStringsArray).join('?').split('LIMIT');
+      expect(beforeLimit).toContain('"rule_key" = ANY(?::text[])');
+      return beforeLimit;
+    });
+    expect(candidates[0]).toContain('"status" = \'PENDING\'');
+    expect(candidates[1]).toContain("\"status\" IN ('QUEUED', 'SENDING')");
+    expect(candidates[1]).toContain('"i"."id" = "notification_delivery"."intent_id"');
+    expect(candidates[1]).toContain(
+      '"i"."organization_id" = "notification_delivery"."organization_id"',
+    );
+  });
+
+  it('resolves only the still-owned pending intent after takeover and completion in a batch', async () => {
+    const claimed = [
+      { id: 'a', organizationId: 'org-a', claimToken: 'first' },
+      { id: 'b', organizationId: 'org-b', claimToken: 'second' },
+      { id: 'c', organizationId: 'org-a', claimToken: 'third' },
+      { id: 'd', organizationId: 'org-b', claimToken: 'fourth' },
+      { id: 'e', organizationId: 'org-b', claimToken: 'fifth' },
+    ];
+    // State at reload. Reuse another lease's token to catch independent IN filters.
+    const current = [
+      { id: 'a', organizationId: 'org-a', claimToken: 'third', status: 'PENDING' },
+      { id: 'b', organizationId: 'org-a', claimToken: 'second', status: 'PENDING' },
+      { id: 'c', organizationId: 'org-a', claimToken: 'third', status: 'DISPATCHED' },
+      { id: 'd', organizationId: 'org-b', claimToken: 'fourth', status: 'PENDING' },
+      { id: 'e', organizationId: 'org-b', claimToken: 'replacement', status: 'PENDING' },
+      { id: 'other', organizationId: 'org-a', claimToken: 'first', status: 'PENDING' },
+    ].map((row) => ({ ...row, correlationId: row.id, ruleKey: 'inspection.expiring' }));
+
+    const query = (strings: TemplateStringsArray) => {
+      const returning = strings.join('?').split('RETURNING')[1] ?? '';
+      expect(returning).toContain('"i"."id"');
+      expect(returning).toContain('"i"."organization_id" AS "organizationId"');
+      return /"i"\."claim_token"\s+AS\s+"claimToken"/.test(returning)
+        ? claimed
+        : claimed.map(({ id, organizationId }) => ({ id, organizationId }));
+    };
+    type Filter = { status?: string; OR: Partial<(typeof claimed)[number]>[] };
+    const findMany = ({ where }: { where: Filter }) =>
+      current.filter(
+        (row) =>
+          (where.status === undefined || row.status === where.status) &&
+          where.OR.some((lease) =>
+            Object.entries(lease).every(([key, value]) => row[key as keyof typeof row] === value),
+          ),
+      );
+    const prisma = {
+      client: { $queryRaw: query, notificationIntent: { findMany } },
+    } as unknown as PrismaService;
+    const profile = parseProvinceProfile({ provinceId: 'example', modules: ['parts'] });
+    const repository = new NotificationRepository(prisma, rulesForProfile(profile));
+    const resolve = jest.fn().mockResolvedValue({ recipients: [], truncated: false });
+    const suppress = jest.spyOn(repository, 'suppress').mockResolvedValue(true);
+    const options = {
+      owner: 'resolution',
+      batchSize: claimed.length,
+      leaseSeconds: 60,
+      processingBudgetMs: 1_000,
+      pollIntervalMs: 60_000,
+      backoffMaxSeconds: 600,
+      maxRecipients: 10,
+      inAppTtlDays: 60,
+    };
+    const worker = new ResolutionWorker(repository, { resolve }, options, {
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      debug: jest.fn(),
+    });
+
+    const batch = await repository.claimPending(
+      options.owner,
+      options.batchSize,
+      options.leaseSeconds,
+    );
+    for (const intent of batch) await worker.processIntent(intent);
+
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith(
+      expect.objectContaining({ organizationId: 'org-b', correlationId: 'd' }),
+    );
+    expect(suppress).toHaveBeenCalledTimes(1);
+    expect(suppress).toHaveBeenCalledWith(expect.objectContaining(claimed[3]!), expect.any(String));
+  });
+
+  it.each([
+    {
+      scenario: 'another worker took over the only delivery',
+      claimed: [{ id: 'a', organizationId: 'org-a', claimToken: 'first' }],
+      current: [['a', 'org-a', 'replacement', 'SENDING']],
+      expected: [],
+    },
+    {
+      scenario: 'only one lease in the batch is unchanged',
+      claimed: [
+        { id: 'a', organizationId: 'org-a', claimToken: 'first' },
+        { id: 'b', organizationId: 'org-b', claimToken: 'second' },
+        { id: 'c', organizationId: 'org-a', claimToken: 'third' },
+        { id: 'd', organizationId: 'org-b', claimToken: 'fourth' },
+      ],
+      current: [
+        ['a', 'org-a', 'third', 'SENDING'],
+        ['b', 'org-a', 'second', 'SENDING'],
+        ['c', 'org-a', 'third', 'QUEUED'],
+        ['d', 'org-b', 'fourth', 'SENDING'],
+        ['other', 'org-a', 'first', 'SENDING'],
+      ],
+      expected: [
+        expect.objectContaining({ id: 'd', organizationId: 'org-b', claimToken: 'fourth' }),
+      ],
+    },
+  ])(
+    'reloads only its own SENDING leases when $scenario',
+    async ({ claimed, current, expected }) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        // Model the rows visible after UPDATE commits, before the worker reloads them.
+        db.exec(`
+          CREATE TABLE notification_delivery (
+            id, organization_id, claim_token, status, intent_id, user_id, template_key,
+            template_version, attempt_count, max_attempts, next_attempt_at, created_at
+          );
+          CREATE VIEW notification_intent AS
+            SELECT intent_id AS id, organization_id, 'INFO' AS severity,
+                   'inspection.expiring' AS rule_key, '{}' AS context_data, id AS correlation_id
+              FROM notification_delivery;
+          CREATE TABLE recipient_resolution (
+            intent_id, organization_id, user_id, email_snapshot, locale_snapshot, timezone_snapshot
+          );
+        `);
+        const insert = db.prepare(`
+          INSERT INTO notification_delivery (id, organization_id, claim_token, status, intent_id)
+          VALUES (?, ?, ?, ?, ?)
+        `);
+        for (const row of current) insert.run(...row, row[0]);
+
+        // Stub PostgreSQL locking, then execute the real parameterized reload without PG casts.
+        const query = jest
+          .fn()
+          .mockResolvedValueOnce(claimed)
+          .mockImplementationOnce((strings: TemplateStringsArray, ...values: unknown[]) => {
+            const sql = Prisma.sql(strings, ...values);
+            return db.prepare(sql.sql.replaceAll('::text', '')).all(...(sql.values as string[]));
+          });
+        const prisma = { client: { $queryRaw: query } } as unknown as PrismaService;
+        const profile = parseProvinceProfile({ provinceId: 'example', modules: ['parts'] });
+        const repository = new NotificationRepository(prisma, rulesForProfile(profile));
+        const deliveries = await repository.claimSendable('email', claimed.length, 60);
+        expect(deliveries).toEqual(expected);
+        const update = (query.mock.calls[0][0] as TemplateStringsArray).join('?');
+        expect(update).toMatch(/RETURNING[\s\S]*"d"\."claim_token"\s+AS\s+"claimToken"/);
+      } finally {
+        db.close();
+      }
+    },
+  );
+});

@@ -22,7 +22,7 @@ export const DEFAULT_PORT = '3108';
 /**
  * supplier-service configuration.
  *
- * Nothing domain-specific is configurable yet, and that absence is deliberate.
+ * Deployment selection gates supplier access. Domain policy remains unchanged.
  *
  * The obvious candidate would be the performance-score weights, which `docs/04`
  * § 4.10 requires to be configurable. They are not here because Q-12 — what the
@@ -42,6 +42,7 @@ export const supplierEnvSchema = baseEnvSchema
   .merge(outboxPurgeEnvSchema)
   .merge(authEnvSchema)
   .extend({
+    RASTA_PROVINCE_PROFILE: z.string().optional(),
     CORS_ORIGINS: z.string().prefault(''),
     /**
      * The ADR-052 step-5 performance consumer. **Off by default, and it fails

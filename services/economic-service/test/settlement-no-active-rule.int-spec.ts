@@ -1,3 +1,4 @@
+import { ulid } from 'ulid';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import type { BusinessLine } from '@rasta/contracts';
@@ -217,6 +218,7 @@ describe('settlement without an active commission rule (docs/24 Q-29, Q-08)', ()
   async function createRule(organizationId: string, line: BusinessLine, rateBasisPoints: number) {
     const created = await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('authorization', asSystem())
       .send({
         organizationId,

@@ -16,6 +16,13 @@ import {
 } from './portal-nav';
 import { pinnedTokens } from '@/test/session-token';
 
+// Exercise the role matrix independently of service selection. province-portal.spec.tsx
+// covers the intersection with the deployed profile using real session grants.
+jest.mock('./province', () => ({
+  ...jest.requireActual<typeof import('./province')>('./province'),
+  provincePageEnabled: () => true,
+}));
+
 /**
  * Who is shown the Projects link. It mirrors construction-service's defaults
  * (writers `ORGANIZATION_ADMIN`, readers none; `SYSTEM_ADMIN` always; `AUDITOR`
@@ -182,6 +189,21 @@ const INVENTORY_DEFAULTS = {
 };
 
 describe('canReadInventory', () => {
+  it('accepts a consignee grant independently and retains warehouse access if it is invalid', () => {
+    const env = jest.replaceProperty(process, 'env', {
+      ...process.env,
+      INVENTORY_CONSIGNEE_READER_ROLES: 'DRIVER, PROCUREMENT_USER',
+    });
+    try {
+      expect(canReadInventory(['PROCUREMENT_USER'], INVENTORY_DEFAULTS)).toBe(true);
+      process.env.INVENTORY_CONSIGNEE_READER_ROLES = 'PROCUREMENT_USER,AUDITOR';
+      expect(canReadInventory(['PROCUREMENT_USER'], INVENTORY_DEFAULTS)).toBe(false);
+      expect(canReadInventory(['ORGANIZATION_ADMIN'], INVENTORY_DEFAULTS)).toBe(true);
+    } finally {
+      env.restore();
+    }
+  });
+
   it('shows the link to the configured operator and reader roles', () => {
     expect(canReadInventory(['ORGANIZATION_ADMIN'], INVENTORY_DEFAULTS)).toBe(true);
     const settings = {

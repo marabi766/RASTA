@@ -53,6 +53,10 @@ export function newPrisma(): PrismaService {
 export function testEnv(overrides: Record<string, string> = {}): SupplierEnv {
   return loadSupplierEnv({
     ...process.env,
+    RASTA_PROVINCE_PROFILE: JSON.stringify({
+      provinceId: 'sample',
+      modules: ['parts', 'procurement', 'rfq'],
+    }),
     DATABASE_URL: databaseUrl(),
     KAFKA_BROKERS: process.env.KAFKA_BROKERS ?? 'localhost:9092',
 
@@ -100,9 +104,9 @@ export function wire(env: SupplierEnv = testEnv()): Wiring {
     env,
     events,
     repository,
-    suppliers: new SupplierService(prisma, repository, events),
-    qualifications: new QualificationService(prisma, repository, events),
-    suspensions: new SuspensionService(prisma, repository, events),
+    suppliers: new SupplierService(prisma, repository, events, env),
+    qualifications: new QualificationService(prisma, repository, events, env),
+    suspensions: new SuspensionService(prisma, repository, events, env),
   };
 }
 

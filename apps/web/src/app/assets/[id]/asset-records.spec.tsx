@@ -1,9 +1,20 @@
-import { render, screen, within } from '@testing-library/react';
+import tailwind from '@tailwindcss/postcss';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import postcss from 'postcss';
 
-import type { InspectionSummary, InsurancePolicySummary } from '@/server/asset-records';
+import {
+  insuranceComparisonTarget,
+  type InspectionSummary,
+  type InsurancePolicySummary,
+} from '@/server/asset-records';
 
 import { AssetRecords } from './AssetRecords';
+import { submitInsuranceReview } from './insurance-actions';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { formatJalaliDateTime, formatMoney } from '@/lib/format';
+
+jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
 
 /**
  * The lists: what a person reads about each policy and inspection, and — the
@@ -51,6 +62,8 @@ describe('the policies', () => {
     expect(within(list).getByText('POL-1405-77')).toBeInTheDocument();
     expect(within(list).getByText('جامع (بدنه)')).toBeInTheDocument();
     expect(within(list).getByText('معتبر')).toBeInTheDocument();
+    expect(within(list).getByText('تأیید نشده است')).toBeInTheDocument();
+    expect(within(list).queryByText('مقایسهٔ شبیه‌سازی‌شده')).not.toBeInTheDocument();
     // Solar Hijri, Persian digits.
     expect(list.textContent).toMatch(/۱۴۰۵/);
     expect(list.textContent).toMatch(/۲۶۴ روز مانده/);
@@ -59,14 +72,66 @@ describe('the policies', () => {
   });
 
   it.each([
+    ['MATCH', 'CANCELLED', 'لغوشده', /با نمونه مطابقت دارند/],
+    ['MISMATCH', 'ACTIVE', 'معتبر', /با نمونه مغایرت دارد/],
+    ['UNAVAILABLE', 'ACTIVE', 'معتبر', /اطلاعات نمونه در دسترس نیست/],
+  ] as const)(
+    'separates simulated %s from recorded validity and live confirmation',
+    (result, status, badge, message) => {
+      const row = policy({
+        status,
+        verification: { source: 'FIXTURE', result, live: 'UNCONFIRMED' },
+      });
+      render(<AssetRecords policies={ok([row])} inspections={ok([])} now={NOW} />);
+      const list = within(screen.getByTestId('policy-list'));
+      expect(list.getByText('وضعیت بر اساس سوابق')).toBeInTheDocument();
+      expect(list.getByText(badge)).toBeInTheDocument();
+      expect(list.getByText('استعلام زنده از بیمه‌گر')).toBeInTheDocument();
+      expect(list.getByText('تأیید نشده است')).toBeInTheDocument();
+      expect(list.getByText('مقایسهٔ شبیه‌سازی‌شده')).toBeInTheDocument();
+      expect(list.getByText(message)).toBeInTheDocument();
+    },
+  );
+
+  it('names only differing recorded fields and keeps foreign evidence out of the dossier', () => {
+    const reference = { organizationId: 'ORG_B', policyNumber: 'private-test-number' };
+    const comparison = {
+      source: 'FIXTURE',
+      result: 'MISMATCH',
+      live: 'UNCONFIRMED',
+      mismatchedFields: ['coverage', 'policyNumber'],
+    } satisfies NonNullable<InsurancePolicySummary['verification']>;
+    const unavailable = { ...comparison, result: 'UNAVAILABLE' as const, reference };
+    const withExtraData = { ...comparison, reference: { insurerName: 'private-test-insurer' } };
+    const rows = [
+      policy({ verification: withExtraData }),
+      policy({ id: 'INS_2', policyNumber: 'POL-2', verification: unavailable }),
+    ];
+    render(<AssetRecords policies={ok(rows)} inspections={ok([])} now={NOW} />);
+    const list = screen.getByTestId('policy-list');
+    const [first, second] = within(list).getAllByRole('listitem');
+    expect(first).toHaveTextContent('POL-1405-77');
+    expect(first).toContainElement(
+      within(list).getByText('مغایرت با نمونه در شمارهٔ بیمه‌نامه و نوع پوشش'),
+    );
+    expect(second).toHaveTextContent('اطلاعات نمونه در دسترس نیست.');
+    expect(second).not.toHaveTextContent('مغایرت');
+    expect(within(list).getAllByText('تأیید نشده است')).toHaveLength(2);
+    expect(list.innerHTML).not.toMatch(/ORG_B|private-test|policyNumber|insurerName|coverage/);
+  });
+
+  it.each([
     ['current', '2027-01-10T08:00:00.000Z', 'CURRENT', 'معتبر'],
+    ['at start', policy().validFrom, 'CURRENT', 'معتبر'],
+    ['at end', policy().validTo, 'EXPIRED', 'منقضی'],
     ['expired', '2028-01-10T08:00:00.000Z', 'EXPIRED', 'منقضی'],
     ['future', '2026-06-01T08:00:00.000Z', 'FUTURE', 'هنوز آغاز نشده'],
-  ])('judges a %s policy against the clock it was handed', (_name, now, window, label) => {
+  ])('judges an ACTIVE policy (%s) against the supplied clock', (_name, now, window, label) => {
     render(<AssetRecords policies={ok([policy()])} inspections={ok([])} now={new Date(now)} />);
     const item = screen.getByTestId('policy-list').querySelector('li')!;
     expect(item).toHaveAttribute('data-window', window);
     expect(within(item).getByText(label)).toBeInTheDocument();
+    expect(/روز مانده/.test(item.textContent ?? '')).toBe(window === 'CURRENT');
   });
 
   it('does not use the machine’s clock: a clock far in the future changes nothing', () => {
@@ -82,15 +147,26 @@ describe('the policies', () => {
     }
   });
 
-  it('says a cancelled policy is cancelled, whatever its dates say', () => {
-    render(
-      <AssetRecords
-        policies={ok([policy({ status: 'CANCELLED' })])}
-        inspections={ok([])}
-        now={NOW}
-      />,
-    );
-    expect(within(screen.getByTestId('policy-list')).getByText('لغوشده')).toBeInTheDocument();
+  it.each([
+    ['CANCELLED', 'لغوشده'],
+    ['EXPIRED', 'منقضی'],
+  ] as const)('honours %s even when the policy dates are current', (status, label) => {
+    render(<AssetRecords policies={ok([policy({ status })])} inspections={ok([])} now={NOW} />);
+    const item = within(screen.getByTestId('policy-list')).getByRole('listitem');
+    expect(item).toHaveAttribute('data-window', status);
+    expect(within(item).getByText(label)).toBeInTheDocument();
+    expect(item).not.toHaveTextContent(/معتبر|روز مانده|امروز منقضی می‌شود|روز از انقضا گذشته/);
+  });
+
+  it('renders both rial amounts exactly beyond the safe integer range', () => {
+    const large = policy({
+      premiumMinor: '9007199254740993',
+      insuredValueMinor: '9223372036854775807',
+    });
+    render(<AssetRecords policies={ok([large])} inspections={ok([])} now={NOW} />);
+    const list = screen.getByTestId('policy-list');
+    expect(list).toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+    expect(list).toHaveTextContent('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال');
   });
 
   it('leaves out an amount the policy does not have', () => {
@@ -214,6 +290,24 @@ describe('when a read does not come back', () => {
 });
 
 describe('the forms', () => {
+  it('keeps inspections available without rendering disabled insurance or stale forms', () => {
+    render(
+      <AssetRecords
+        policies={undefined}
+        quotes={{ kind: 'MALFORMED', correlationId: 'stale' }}
+        inspections={ok([inspection()])}
+        now={NOW}
+        policyForm={<p>policy-form-slot</p>}
+        inspectionForm={<p>inspection-form-slot</p>}
+      />,
+    );
+    expect(screen.queryByText('بیمه‌نامه‌ها')).not.toBeInTheDocument();
+    expect(screen.queryByText('مقایسهٔ آزمایشی بیمه')).not.toBeInTheDocument();
+    expect(screen.queryByText('policy-form-slot')).not.toBeInTheDocument();
+    expect(screen.getByText('inspection-form-slot')).toBeInTheDocument();
+    expect(screen.getByTestId('inspection-list')).toBeInTheDocument();
+  });
+
   it('draws the forms it was handed, each in its own section', () => {
     render(
       <AssetRecords
@@ -277,5 +371,1576 @@ describe('stored inspection text with a bidi override (#220)', () => {
     expect(container.textContent).not.toContain(RLO);
     const isolated = [...container.querySelectorAll('bdi')].map((bdi) => bdi.textContent);
     expect(isolated).toEqual(expect.arrayContaining(['INSP-4471', 'لاستیکها فرسوده‌اند']));
+  });
+});
+
+describe('fixture comparison', () => {
+  const comparison = {
+    source: 'FIXTURE',
+    window: {
+      coverage: 'THIRD_PARTY',
+      validFrom: '2027-01-11T00:00:00Z',
+      validTo: '2028-01-11T00:00:00Z',
+    },
+    offers: {
+      sampleA: {
+        status: 'AVAILABLE',
+        currency: 'IRR',
+        premiumMinor: '9223372036854775807',
+        deductibleMinor: '0',
+      },
+      sampleB: { status: 'UNAVAILABLE' },
+    },
+  } as const;
+  const title = 'مقایسهٔ آزمایشی بیمه';
+  const premiumStatus = { name: 'تفاوت حق بیمهٔ تمدید' };
+  const differences = 'تفاوت پیشنهادهای نمونه در همین دورهٔ پوشش';
+  const bothAvailable = {
+    ...comparison,
+    offers: {
+      ...comparison.offers,
+      sampleB: {
+        ...comparison.offers.sampleA,
+        premiumMinor: '9223372036854775806',
+        deductibleMinor: '9223372036854775807',
+      },
+    },
+  };
+  const renewal = policy({
+    renewalEligible: true,
+    id: 'INS_01J00000000000000000000000',
+    coverage: 'THIRD_PARTY',
+    validTo: '2027-01-10T20:30:00Z',
+    daysUntilExpiry: 1,
+  });
+  const quoteLinks = { context: 'pinned', assetId: 'AST-TEST' };
+  const renewalProps = {
+    policies: ok([renewal]),
+    inspections: ok([]),
+    now: NOW,
+    renewal,
+    quoteLinks,
+    quotes: ok(comparison),
+  };
+
+  // The server-rendered filter works without hydration. Exercise its actual CSS in jsdom.
+  const styles = document.createElement('style');
+  beforeAll(async () => {
+    const result = await postcss([tailwind({ optimize: true })]).process(
+      '@tailwind utilities source(none); @source "./AssetRecords.tsx"; @source "./AssetRecordsPolicyLookup.tsx";',
+      { from: __filename },
+    );
+    // jsdom rejects Tailwind's @layer for custom properties. The utilities are top-level rules.
+    styles.textContent = result.root.nodes.filter((node) => node.type === 'rule').join('\n');
+    document.head.append(styles);
+  });
+  afterAll(() => styles.remove());
+
+  describe('policy views', () => {
+    const another = (
+      index: number,
+      overrides: Partial<InsurancePolicySummary>,
+    ): InsurancePolicySummary => ({
+      ...renewal,
+      id: `INS_01J0000000000000000000000${index}`,
+      policyNumber: `POL-TEST-${index}`,
+      ...overrides,
+    });
+    const opened = another(1, { renewalOpensAt: NOW.toISOString() });
+    const mixed = [
+      another(2, { validFrom: '2027-01-10T08:00:00.001Z' }),
+      opened,
+      another(3, { validTo: NOW.toISOString() }),
+      another(4, { coverage: 'COMPREHENSIVE' }),
+      another(5, { renewalOpensAt: '2027-01-10T08:00:00.001Z' }),
+      another(6, { renewalEligible: false }),
+      renewal,
+      another(7, { status: 'CANCELLED' }),
+    ];
+
+    const fixture = { source: 'FIXTURE', live: 'UNCONFIRMED' } as const;
+    const matched = another(1, { verification: { ...fixture, result: 'MATCH' } });
+
+    describe('exact policy number lookup', () => {
+      const later = another(2, {
+        policyNumber: 'POL-007',
+        insurerName: 'بیمهٔ نمونه الف',
+        validTo: '2027-01-11T08:00:00Z',
+        verification: { ...fixture, result: 'MISMATCH', mismatchedFields: ['insurerName'] },
+      });
+      const sooner = another(3, {
+        policyNumber: later.policyNumber,
+        insurerName: 'بیمهٔ نمونه ب',
+        verification: { ...fixture, result: 'UNAVAILABLE' },
+      });
+      const longer = another(4, {
+        policyNumber: 'POL-0070',
+        verification: later.verification,
+      });
+      const history = ok([later, longer, sooner]);
+      const section = () => within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const input = (): HTMLElement =>
+        section().getByRole('searchbox', { name: 'جست‌وجوی شمارهٔ کامل بیمه‌نامه' });
+      const search = (value: string): void => {
+        fireEvent.change(input(), { target: { value } });
+      };
+
+      it('keeps duplicate insurers distinct in history and in expiry order without submitting the number', () => {
+        render(<AssetRecords {...renewalProps} policies={history} renewal={undefined} />);
+        expect(input()).not.toHaveAttribute('name');
+        expect(input().closest('form')).toBeNull();
+        const url = window.location.href;
+        search('  POL-۰۰۷ ');
+        expect(
+          section()
+            .getAllByRole('listitem')
+            .map((row) => row.textContent),
+        ).toEqual([
+          expect.stringContaining(later.insurerName),
+          expect.stringContaining(sooner.insurerName),
+        ]);
+        fireEvent.click(section().getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۲)' }));
+        search('POL-007');
+        const cards = section().getAllByRole('listitem');
+        expect(cards).toHaveLength(2);
+        [sooner, later].forEach((item, index) => {
+          const card = within(cards[index]!);
+          expect(card.getByText(item.insurerName)).toBeVisible();
+          expect(card.getByText('شخص ثالث')).toBeVisible();
+          expect(card.getByText(formatJalaliDateTime(item.validTo))).toBeVisible();
+          expect(card.getByRole('link')).toHaveAttribute(
+            'href',
+            `/assets/AST-TEST?renewalPolicyId=${item.id}&ctx=pinned#insurance-quotes`,
+          );
+        });
+        expect(window.location.href).toBe(url);
+      });
+
+      it('keeps verification filters through absent matches and clearing', () => {
+        render(<AssetRecords {...renewalProps} policies={history} renewal={undefined} />);
+        const mismatch = section().getByRole('radio', { name: 'مغایرت با نمونه (۲)' });
+        fireEvent.click(mismatch);
+        for (const value of ['POL-00', 'pol-007', 'POL007', 'POL-7', 'missing']) {
+          search(value);
+          expect(section().getByRole('status')).toHaveTextContent(
+            'بیمه‌نامه‌ای با این شماره پیدا نشد',
+          );
+          expect(section().queryByRole('listitem')).toBeNull();
+          expect(section().queryByRole('link')).toBeNull();
+        }
+        search(later.policyNumber);
+        expect(mismatch).toBeChecked();
+        expect(mismatch).toHaveAccessibleName('مغایرت با نمونه (۱)');
+        expect(section().getByRole('listitem')).toHaveTextContent(later.insurerName);
+        fireEvent.click(section().getByRole('button', { name: 'پاک کردن جست‌وجو' }));
+        expect(input()).toHaveValue('');
+        expect(input()).toHaveFocus();
+        expect(mismatch).toBeChecked();
+        expect(section().getAllByRole('listitem')).toHaveLength(2);
+        fireEvent.click(section().getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۱)' }));
+        search(sooner.policyNumber);
+        expect(section().getByRole('listitem')).toHaveTextContent(sooner.insurerName);
+      });
+
+      it('resets the query when the asset or pinned context changes', () => {
+        const props = { ...renewalProps, policies: history, renewal: undefined };
+        const { rerender } = render(<AssetRecords {...props} />);
+        for (const links of [
+          { ...quoteLinks, assetId: 'AST-OTHER' },
+          { assetId: 'AST-OTHER', context: 'other' },
+        ]) {
+          search(longer.policyNumber);
+          rerender(<AssetRecords {...props} quoteLinks={links} />);
+          expect(input()).toHaveValue('');
+          expect(section().getAllByRole('listitem')).toHaveLength(3);
+        }
+      });
+
+      it('resets read-only histories without exposing actions or withheld amounts', () => {
+        const props = { inspections: ok([]), now: NOW };
+        const hiddenAmounts = { premiumMinor: null, insuredValueMinor: null };
+        const { rerender } = render(
+          <AssetRecords {...props} policies={ok([renewal, another(5, hiddenAmounts)])} />,
+        );
+        search('POL-TEST-5');
+        expect(section().getByRole('listitem')).toHaveAttribute('data-policy-number', 'POL-TEST-5');
+        expect(section().queryByRole('link')).toBeNull();
+        expect(section().queryByText('حق بیمه')).toBeNull();
+        expect(section().queryByText('سرمایهٔ بیمه')).toBeNull();
+        rerender(<AssetRecords {...props} policies={ok([another(6, {})])} />);
+        expect(input()).toHaveValue('');
+        expect(section().getByRole('listitem')).toHaveAttribute('data-policy-number', 'POL-TEST-6');
+      });
+    });
+
+    it('separates fixture issues while preserving explanations, history and renewal eligibility', () => {
+      const mismatch = another(2, {
+        verification: {
+          ...fixture,
+          result: 'MISMATCH',
+          mismatchedFields: ['insurerName', 'coverage'],
+        },
+      });
+      const unavailable = another(3, {
+        renewalEligible: false,
+        verification: { ...fixture, result: 'UNAVAILABLE' },
+      });
+      const olderMismatch = another(4, {
+        renewalEligible: false,
+        verification: { ...fixture, result: 'MISMATCH' },
+      });
+      const history = [matched, mismatch, unavailable, renewal, olderMismatch];
+      render(<AssetRecords {...renewalProps} policies={ok(history)} />);
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const all = section.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۵)' });
+      const ready = section.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۳)' });
+      const visibleNumbers = (): (string | null)[] =>
+        section.getAllByRole('listitem').map((row) => row.getAttribute('data-policy-number'));
+      const originalNumbers = history.map(({ policyNumber }) => policyNumber);
+      expect(all).toBeChecked();
+      expect(visibleNumbers()).toEqual(originalNumbers);
+
+      fireEvent.click(section.getByRole('radio', { name: 'مغایرت با نمونه (۲)' }));
+      expect(visibleNumbers()).toEqual([mismatch.policyNumber, olderMismatch.policyNumber]);
+      expect(
+        within(section.getByRole('list')).getByText('مغایرت با نمونه در بیمه‌گر و نوع پوشش'),
+      ).toBeVisible();
+      expect(section.getByText('اطلاعات ثبت‌شده با نمونه مغایرت دارد.')).toBeVisible();
+      expect(section.getByRole('link')).toHaveAttribute(
+        'href',
+        `/assets/AST-TEST?renewalPolicyId=${mismatch.id}&ctx=pinned#insurance-quotes`,
+      );
+      for (const row of section.getAllByRole('listitem')) {
+        expect(within(row).getByText('استعلام زنده از بیمه‌گر')).toBeVisible();
+        expect(within(row).getByText('تأیید نشده است')).toBeVisible();
+      }
+
+      fireEvent.click(section.getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۱)' }));
+      expect(visibleNumbers()).toEqual([unavailable.policyNumber]);
+      const row = within(section.getByRole('listitem'));
+      expect(row.getByText('اطلاعات نمونه در دسترس نیست.')).toBeVisible();
+      expect(row.getByText('تأیید نشده است')).toBeVisible();
+      expect(section.queryByRole('link')).toBeNull();
+
+      fireEvent.click(ready);
+      expect(visibleNumbers()).toEqual([
+        renewal.policyNumber,
+        matched.policyNumber,
+        mismatch.policyNumber,
+      ]);
+      fireEvent.click(all);
+      expect(visibleNumbers()).toEqual(originalNumbers);
+      expect(section.getAllByRole('link')).toHaveLength(3);
+    });
+
+    it('explains each empty fixture view without exposing renewal controls to a reader', () => {
+      render(<AssetRecords policies={ok([matched])} inspections={ok([])} now={NOW} />);
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const all = section.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۱)' });
+      const noMismatch = section.getByText('مغایرتی با نمونه گزارش نشده است');
+      const noUnavailable = section.getByText('موردی از نبود اطلاعات نمونه گزارش نشده است');
+      expect(section.getAllByRole('radio')).toHaveLength(3);
+      expect(section.queryByRole('link')).toBeNull();
+      expect(section.getByRole('listitem')).not.toHaveAttribute('data-renewal-ready');
+      expect(noMismatch).not.toBeVisible();
+      expect(noUnavailable).not.toBeVisible();
+
+      fireEvent.click(section.getByRole('radio', { name: 'مغایرت با نمونه (۰)' }));
+      expect(noMismatch).toBeVisible();
+      expect(noUnavailable).not.toBeVisible();
+      expect(section.queryByRole('list')).toBeNull();
+      fireEvent.click(section.getByRole('radio', { name: 'اطلاعات نمونه در دسترس نیست (۰)' }));
+      expect(noMismatch).not.toBeVisible();
+      expect(noUnavailable).toBeVisible();
+      expect(section.queryByRole('list')).toBeNull();
+      fireEvent.click(all);
+      expect(noUnavailable).not.toBeVisible();
+      expect(section.getByRole('listitem')).toHaveTextContent(matched.policyNumber);
+      expect(section.getByText('تأیید نشده است')).toBeVisible();
+    });
+
+    it('filters by the server snapshot and restores the ordered history with pinned links', () => {
+      render(<AssetRecords {...renewalProps} policies={ok(mixed)} />);
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const all = section.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۸)' });
+      const ready = section.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۲)' });
+      const visibleNumbers = (): (string | null)[] =>
+        section.getAllByRole('listitem').map((row) => row.getAttribute('data-policy-number'));
+      const history = mixed.map((record) => record.policyNumber);
+      expect(all).toBeChecked();
+      expect(visibleNumbers()).toEqual(history);
+
+      fireEvent.click(ready);
+      expect(ready).toBeChecked();
+      expect(visibleNumbers()).toEqual([renewal.policyNumber, opened.policyNumber]);
+      expect(section.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
+        [renewal, opened].map(
+          ({ id }) => `/assets/AST-TEST?renewalPolicyId=${id}&ctx=pinned#insurance-quotes`,
+        ),
+      );
+      fireEvent.click(all);
+      expect(visibleNumbers()).toEqual(history);
+      expect(section.getAllByRole('link')).toHaveLength(2);
+    });
+
+    describe('renewals by expiry', () => {
+      beforeEach(() => {
+        jest.useFakeTimers({ now: NOW });
+      });
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      const nearest = another(4, { validTo: '2027-01-10T08:00:00.001Z' });
+      const later = another(2, { validTo: '2027-01-12T09:05:00Z', daysUntilExpiry: 3 });
+      const tied = another(3, { validTo: '2027-01-10T20:30:00.000Z' });
+      const order = [nearest, opened, tied, later];
+      const listName = 'تمدیدهای آزمایشی به ترتیب نزدیک‌ترین انقضا';
+
+      it.each([
+        { history: [later, tied, nearest, opened] },
+        { history: [opened, nearest, tied, later] },
+      ])(
+        'sorts by instant then ID, keeping each period and pinned link together (#$#)',
+        ({ history }) => {
+          const now = new Date();
+          jest.setSystemTime(new Date('2090-01-01T00:00:00Z'));
+          render(
+            <AssetRecords {...renewalProps} now={now} policies={ok(history)} renewal={undefined} />,
+          );
+          fireEvent.click(screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۴)' }));
+          const list = screen.getByRole('list', { name: listName });
+          const rows = within(list).getAllByRole('listitem');
+          expect(rows.map((row) => row.dataset.policyNumber)).toEqual(
+            order.map((item) => item.policyNumber),
+          );
+          const remaining = [
+            'کمتر از یک دقیقه',
+            '۱۲ ساعت و ۳۰ دقیقه',
+            '۱۲ ساعت و ۳۰ دقیقه',
+            '۲ روز و ۱ ساعت و ۵ دقیقه',
+          ];
+          order.forEach((item, index) => {
+            const row = within(rows[index]!);
+            expect(row.getByText('زمان باقی‌مانده از پوشش')).toBeVisible();
+            expect(row.getByText(remaining[index]!)).toBeVisible();
+            expect(row.getByText(formatJalaliDateTime(item.validTo))).toBeVisible();
+            expect(row.getByRole('link', { name: new RegExp(item.policyNumber) })).toHaveAttribute(
+              'href',
+              `/assets/AST-TEST?renewalPolicyId=${item.id}&ctx=pinned#insurance-quotes`,
+            );
+          });
+          fireEvent.click(screen.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۴)' }));
+          expect(list).not.toBeVisible();
+          expect(screen.getAllByRole('listitem').map((row) => row.dataset.policyNumber)).toEqual(
+            history.map((item) => item.policyNumber),
+          );
+        },
+      );
+
+      it('drops the expiring link at the exact end and excludes overlaps and a late rejection', () => {
+        const blocked = another(5, {
+          renewalEligible: false,
+          renewalUnavailableReason: 'OVERLAP',
+          renewalBlockingPolicyIds: [later.id],
+          renewalOpensAt: NOW.toISOString(),
+        });
+        const props = {
+          ...renewalProps,
+          policies: ok([renewal, blocked, nearest, later]),
+          quotes: { kind: 'UNAVAILABLE' as const, status: 422, correlationId: 'test' },
+        };
+        const { rerender } = render(<AssetRecords {...props} now={new Date()} />);
+        fireEvent.click(screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۲)' }));
+        const visible = (): (string | undefined)[] =>
+          within(screen.getByRole('list', { name: listName }))
+            .getAllByRole('listitem')
+            .map((row) => row.dataset.policyNumber);
+        expect(visible()).toEqual([nearest.policyNumber, later.policyNumber]);
+        jest.setSystemTime(new Date(nearest.validTo));
+        rerender(<AssetRecords {...props} now={new Date()} />);
+        expect(screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۱)' })).toBeChecked();
+        expect(visible()).toEqual([later.policyNumber]);
+      });
+    });
+
+    it('only removes the rejected comparison from the ready view', () => {
+      render(
+        <AssetRecords
+          {...renewalProps}
+          policies={ok([renewal, opened])}
+          quotes={{ kind: 'UNAVAILABLE', status: 422, correlationId: 'test' }}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      fireEvent.click(section.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۱)' }));
+      expect(section.getByRole('listitem')).toHaveTextContent(opened.policyNumber);
+      expect(section.getByRole('link')).toHaveAttribute(
+        'href',
+        `/assets/AST-TEST?renewalPolicyId=${opened.id}&ctx=pinned#insurance-quotes`,
+      );
+    });
+
+    it('explains zero results and returns to the saved policy', () => {
+      render(
+        <AssetRecords
+          {...renewalProps}
+          quotes={{ kind: 'UNAVAILABLE', status: 422, correlationId: 'test' }}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const empty = section.getByText('بیمه‌نامه‌ای آمادهٔ بررسی تمدید آزمایشی نیست');
+      expect(empty).not.toBeVisible();
+      fireEvent.click(section.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۰)' }));
+      expect(empty).toBeVisible();
+      expect(section.queryByRole('list')).toBeNull();
+      expect(section.queryByRole('link')).toBeNull();
+      fireEvent.click(section.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۱)' }));
+      expect(empty).not.toBeVisible();
+      expect(section.getByText(renewal.policyNumber)).toBeVisible();
+      expect(section.queryByRole('link')).toBeNull();
+    });
+
+    it.each([
+      { quoteLinks: undefined, quotes: undefined },
+      { quotes: { kind: 'FORBIDDEN' as const } },
+      { quotes: { kind: 'NOT_FOUND' as const } },
+    ])('withholds controls and eligibility markers without comparison access (%o)', (access) => {
+      render(<AssetRecords {...renewalProps} {...access} />);
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      expect(section.queryByRole('radio')).toBeNull();
+      expect(section.queryByRole('link')).toBeNull();
+      expect(section.getByRole('listitem')).not.toHaveAttribute('data-renewal-ready');
+      expect(section.queryByText('زمان باقی‌مانده از پوشش')).toBeNull();
+    });
+  });
+
+  const selectable = {
+    ...ok(comparison),
+    review: {
+      assetId: quoteLinks.assetId,
+      renewalPolicyId: null,
+      csrfToken: 'csrf',
+      tokens: { sampleA: 'selection' },
+    },
+  };
+
+  describe('new insurance after expiry', () => {
+    const expired = {
+      ...renewal,
+      validTo: NOW.toISOString(),
+      daysUntilExpiry: 0,
+      renewalEligible: false,
+      renewalUnavailableReason: 'EXPIRED' as const,
+    };
+    const props = { ...renewalProps, renewal: undefined, policies: ok([expired]) };
+    const name = /مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید/;
+
+    it.each(['ACTIVE', 'EXPIRED'] as const)('opens a fresh comparison at expiry (%s)', (status) => {
+      const policies = ok([{ ...expired, status }]);
+      const { rerender } = render(<AssetRecords {...props} policies={policies} />);
+      const link = screen.getByRole<HTMLAnchorElement>('link', { name });
+      expect(link).toHaveAccessibleName(expect.stringContaining(expired.policyNumber));
+      expect(
+        screen.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۰)' }),
+      ).not.toBeChecked();
+      const url = new URL(link.href);
+      expect(url.pathname).toBe('/assets/AST-TEST');
+      expect(url.hash).toBe('#insurance-quotes');
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual({ ctx: quoteLinks.context, recompare: expect.any(String) });
+      const target = insuranceComparisonTarget({ kind: 'valid', params }, policies);
+      expect(target).toEqual({ renewal: undefined, requireSelection: true });
+
+      rerender(
+        <AssetRecords
+          {...props}
+          policies={policies}
+          renewal={target?.renewal}
+          quoteLinks={{ ...quoteLinks, requireSelection: target?.requireSelection ?? false }}
+          quotes={{ ...selectable, ...ok({ ...comparison, coverageOverlap: true as const }) }}
+        />,
+      );
+      expect(screen.getByRole<HTMLAnchorElement>('link', { name }).href).not.toBe(url.href);
+      const section = within(screen.getByRole('region', { name: title }));
+      expect(section.getByRole('alert')).toHaveTextContent(/هم‌پوشانی دارد/);
+      expect(section.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+      expect(section.getByRole('radio')).not.toBeChecked();
+      expect(section.queryByRole('button')).toBeNull();
+    });
+
+    it.each([
+      { coverage: 'COMPREHENSIVE' as const },
+      { status: 'CANCELLED' as const },
+      { renewalUnavailableReason: undefined },
+      { validTo: renewal.validTo },
+    ])('withholds the link for an ineligible record (%o)', (override) => {
+      render(<AssetRecords {...props} policies={ok([{ ...expired, ...override }])} />);
+      expect(screen.queryByRole('link', { name })).toBeNull();
+    });
+
+    it.each([
+      { quoteLinks: undefined, quotes: undefined },
+      { quotes: { kind: 'FORBIDDEN' as const } },
+      { quotes: { kind: 'NOT_FOUND' as const } },
+    ])('withholds the link without comparison access (%o)', (access) => {
+      render(<AssetRecords {...props} {...access} />);
+      expect(screen.queryByRole('link', { name })).toBeNull();
+      expect(screen.queryByRole('region', { name: title })).toBeNull();
+    });
+  });
+
+  it('shows exact opposing differences alongside the overlap warning and sample disclosure', async () => {
+    const { container } = render(
+      <AssetRecords
+        {...renewalProps}
+        policies={ok([])}
+        renewal={undefined}
+        quotes={{
+          ...ok({ ...bothAvailable, coverageOverlap: true as const }),
+          review: { ...selectable.review, tokens: { sampleA: 'first', sampleB: 'second' } },
+        }}
+      />,
+    );
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.getByRole('heading', { name: differences })).toBeInTheDocument();
+    expect(
+      section.getByText('نمونهٔ الف ۱ ریال بیشتر از نمونهٔ ب است.').parentElement,
+    ).toHaveTextContent(/^حق بیمه/);
+    expect(
+      section.getByText('نمونهٔ الف ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال کمتر از نمونهٔ ب است.')
+        .parentElement,
+    ).toHaveTextContent(/^فرانشیز/);
+    expect(
+      section.getByText(
+        /همهٔ نام‌ها و مبالغ نمونه‌اند.*استعلام واقعی، صدور، تمدید و پرداخت انجام نمی‌شود/,
+      ),
+    ).toBeInTheDocument();
+    expect(section.getByText(/بیمهٔ فعال شخص ثالث این دارایی هم‌پوشانی دارد/)).toBeInTheDocument();
+    expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' })).toBeEnabled();
+    expect(section.getByText(/هیچ پرداختی انجام نمی‌شود.*پوششی ایجاد نمی‌شود/)).toBeInTheDocument();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  const overlapping = { ...renewal, validTo: '2027-01-11T00:00:00.001Z' };
+  const overlapProps = {
+    ...renewalProps,
+    renewal: undefined,
+    policies: ok([overlapping]),
+    quotes: ok({ ...comparison, coverageOverlap: true as const }),
+  };
+
+  it('lists only overlapping active third-party periods and pins the eligible renewal', async () => {
+    const future = {
+      ...overlapping,
+      id: 'INS_01J00000000000000000000001',
+      policyNumber: 'POL-FUTURE',
+      validFrom: '2028-01-10T23:59:59.999Z',
+      validTo: '2028-02-01T00:00:00Z',
+      renewalEligible: false,
+    };
+    const { container } = render(
+      <AssetRecords
+        {...overlapProps}
+        policies={ok([
+          overlapping,
+          future,
+          {
+            ...overlapping,
+            id: 'before',
+            policyNumber: 'BEFORE',
+            validTo: comparison.window.validFrom,
+          },
+          { ...future, id: 'after', policyNumber: 'AFTER', validFrom: comparison.window.validTo },
+          { ...overlapping, id: 'cancelled', policyNumber: 'CANCELLED', status: 'CANCELLED' },
+          { ...overlapping, id: 'expired', policyNumber: 'EXPIRED', status: 'EXPIRED' },
+          policy({ policyNumber: 'OTHER-COVERAGE' }),
+        ])}
+      />,
+    );
+    const warning = within(screen.getByRole('alert'));
+    expect(warning.getAllByRole('listitem')).toHaveLength(2);
+    expect(warning.getByText(overlapping.policyNumber)).toBeVisible();
+    expect(warning.getByText(formatJalaliDateTime(overlapping.validTo))).toBeVisible();
+    expect(warning.getByText(future.policyNumber)).toBeVisible();
+    expect(warning.getByText(formatJalaliDateTime(future.validFrom))).toBeVisible();
+    expect(warning.getByRole('link')).toHaveAttribute(
+      'href',
+      `/assets/AST-TEST?renewalPolicyId=${overlapping.id}&ctx=pinned#insurance-quotes`,
+    );
+    expect(warning.queryByText(/ریال/)).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it.each([
+    { kind: 'FORBIDDEN' },
+    { kind: 'NOT_FOUND' },
+    { kind: 'UNAVAILABLE', status: 503, correlationId: 'test' },
+    { kind: 'MALFORMED', correlationId: 'test' },
+    ok([renewal]),
+  ] as const)('keeps the warning without matching visible policies (%s)', (policies) => {
+    render(<AssetRecords {...overlapProps} policies={policies} />);
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.getByRole('alert')).toHaveTextContent(/هم‌پوشانی دارد/);
+    expect(section.queryByText(renewal.policyNumber)).toBeNull();
+    expect(section.queryByRole('link')).toBeNull();
+  });
+
+  it.each([false, undefined])(
+    'requires explicit eligibility for overlapping records (%s)',
+    (renewalEligible) => {
+      render(
+        <AssetRecords {...overlapProps} policies={ok([{ ...overlapping, renewalEligible }])} />,
+      );
+      expect(within(screen.getByRole('alert')).getByText(overlapping.policyNumber)).toBeVisible();
+      expect(screen.queryByRole('link')).toBeNull();
+    },
+  );
+
+  it('does not infer an overlap or grant renewal access from dates alone', () => {
+    const { rerender } = render(<AssetRecords {...overlapProps} quotes={ok(comparison)} />);
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.queryByRole('alert')).toBeNull();
+    expect(section.queryByText(overlapping.policyNumber)).toBeNull();
+    rerender(<AssetRecords {...overlapProps} quoteLinks={undefined} />);
+    expect(screen.getByRole('alert')).toHaveTextContent(/هم‌پوشانی دارد/);
+    expect(screen.queryByRole('link')).toBeNull();
+    rerender(<AssetRecords {...overlapProps} quotes={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.queryByRole('region', { name: title })).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
+  it('compares each amount independently when one or both are tied', () => {
+    const { sampleA, sampleB } = bothAvailable.offers;
+    const view = (deductibleMinor: string) => (
+      <AssetRecords
+        policies={ok([])}
+        inspections={ok([])}
+        now={NOW}
+        quotes={ok({
+          ...comparison,
+          offers: {
+            sampleA,
+            sampleB: { ...sampleB, premiumMinor: sampleA.premiumMinor, deductibleMinor },
+          },
+        })}
+      />
+    );
+    const { rerender } = render(view('35000'));
+    expect(screen.getByText('هر دو نمونه برابرند.').parentElement).toHaveTextContent(/^حق بیمه/);
+    expect(
+      screen.getByText('نمونهٔ الف ۳۵٬۰۰۰ ریال کمتر از نمونهٔ ب است.').parentElement,
+    ).toHaveTextContent(/^فرانشیز/);
+    rerender(view('0'));
+    expect(screen.getAllByText('هر دو نمونه برابرند.')).toHaveLength(2);
+    expect(screen.queryByText(/کمتر از نمونه/)).toBeNull();
+  });
+
+  it.each([
+    [comparison.offers.sampleB, bothAvailable.offers.sampleB],
+    [comparison.offers.sampleA, comparison.offers.sampleB],
+    [comparison.offers.sampleB, comparison.offers.sampleB],
+  ] as const)('drops differences when an offer becomes unavailable (%#)', (sampleA, sampleB) => {
+    const props = { policies: ok([]), inspections: ok([]), now: NOW };
+    const { rerender } = render(<AssetRecords {...props} quotes={ok(bothAvailable)} />);
+    expect(screen.getByText(differences)).toBeInTheDocument();
+    rerender(
+      <AssetRecords {...props} quotes={ok({ ...comparison, offers: { sampleA, sampleB } })} />,
+    );
+    expect(screen.queryByText(differences)).toBeNull();
+    expect(screen.queryByText(/از نمونهٔ ب است|هر دو نمونه برابرند/)).toBeNull();
+    expect(screen.getAllByText('پیشنهاد در دسترس نیست.').length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['SIMULATED', 'sampleA', 'بیمه‌گر نمونهٔ الف'],
+    ['SIMULATED', 'sampleB', 'بیمه‌گر نمونهٔ ب'],
+    ['UNVERIFIED', 'sampleA', 'بیمه‌گر نمونهٔ الف'],
+  ] as const)(
+    'shows only verified terms for %s on %s after an explicit retry',
+    async (kind, sample, label) => {
+      const confirmation = 'signed-confirmation';
+      const terms = { sample, window: bothAvailable.window, offer: bothAvailable.offers[sample] };
+      const action = jest
+        .mocked(submitInsuranceReview)
+        .mockClear()
+        .mockResolvedValueOnce({
+          kind: 'REVIEWED',
+          ...terms,
+          confirmation,
+        })
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
+        .mockResolvedValueOnce(kind === 'SIMULATED' ? { kind, ...terms } : { kind });
+      const review = {
+        ...selectable.review,
+        tokens: { sampleA: 'selection', sampleB: 'second-selection' },
+      };
+      render(
+        <AssetRecords
+          {...renewalProps}
+          renewal={undefined}
+          quoteLinks={{ ...quoteLinks, requireSelection: true }}
+          quotes={{ ...ok(bothAvailable), review }}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: title }));
+      fireEvent.click(section.getByRole('radio', { name: label }));
+      fireEvent.click(section.getByRole('button', { name: `بررسی پیشنهاد ${label}` }));
+      const confirm = await section.findByRole('button', { name: 'تأیید شبیه‌سازی پیشنهاد' });
+      expect(section.getByText(/این تأیید فقط برای شبیه‌سازی است/)).toBeInTheDocument();
+      expect(action).toHaveBeenCalledTimes(1);
+      fireEvent.click(confirm);
+      const retry = await section.findByRole('button', { name: 'تلاش دوباره برای همان شبیه‌سازی' });
+      expect(section.queryByText(/رسید شبیه‌سازی|حق بیمهٔ نمونه/)).toBeNull();
+      fireEvent.click(retry);
+      const disclaimer = 'هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
+      if (kind === 'SIMULATED') {
+        expect(
+          await section.findByRole('heading', { name: `رسید شبیه‌سازی ${label}` }),
+        ).toBeVisible();
+        expect(section.getByText(disclaimer)).toBeVisible();
+        expect(section.getByText(/پوشش پیشنهادی .*شخص ثالث/)).toBeVisible();
+        expect(section.getByText(formatJalaliDateTime(terms.window.validFrom))).toBeVisible();
+        expect(section.getByText(formatJalaliDateTime(terms.window.validTo))).toBeVisible();
+        expect(
+          section.getByText(`حق بیمهٔ نمونه ${formatMoney(terms.offer.premiumMinor)}`),
+        ).toBeVisible();
+        expect(
+          section.getByText(`فرانشیز نمونه ${formatMoney(terms.offer.deductibleMinor)}`),
+        ).toBeVisible();
+      } else {
+        expect(await section.findByText(`پاسخ شبیه‌ساز تأیید نشد. ${disclaimer}`)).toBeVisible();
+        expect(section.queryByText(/رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
+      }
+      expect(section.queryByRole('button')).toBeNull();
+      if (kind === 'SIMULATED') {
+        fireEvent.click(section.getByRole('radio', { checked: false }));
+        expect(section.queryByText(/رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
+      }
+      expect(action).toHaveBeenCalledTimes(3);
+      for (const [assetId, renewalId, , form] of action.mock.calls.slice(1)) {
+        expect(assetId).toBe(quoteLinks.assetId);
+        expect(renewalId).toBeNull();
+        expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
+        expect(form.getAll(SUBMISSION_FIELD)).toEqual([confirmation]);
+        expect(form.has(BASELINE_FIELD)).toBe(false);
+      }
+    },
+  );
+
+  it('submits only an available selection, shows exact simulated terms and clears a stale review', async () => {
+    const action = jest.mocked(submitInsuranceReview);
+    const comparisonHref = '/assets/AST-TEST?recompare=fresh&ctx=pinned#insurance-quotes';
+    action
+      .mockClear()
+      .mockResolvedValueOnce({
+        kind: 'REVIEWED',
+        confirmation: 'signed-confirmation',
+        sample: 'sampleA',
+        window: comparison.window,
+        offer: comparison.offers.sampleA,
+      })
+      .mockResolvedValueOnce({ kind: 'CHANGED', comparisonHref });
+    const { container, rerender } = render(
+      <AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />,
+    );
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.queryByText(/هم‌پوشانی دارد/)).toBeNull();
+    expect(section.getByText(/هیچ پرداختی انجام نمی‌شود.*پوششی ایجاد نمی‌شود/)).toBeInTheDocument();
+    expect(section.queryByText(/شرایط آزمایشی/)).toBeNull();
+    const button = section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' });
+    expect(section.getAllByRole('button')).toHaveLength(1);
+    fireEvent.click(button);
+    expect(await section.findByText('شرایط آزمایشی بیمه‌گر نمونهٔ الف')).toBeInTheDocument();
+    const [assetId, renewalPolicyId, , form] = action.mock.calls.at(-1)!;
+    expect(assetId).toBe(quoteLinks.assetId);
+    expect(renewalPolicyId).toBeNull();
+    expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
+    expect(form.getAll(BASELINE_FIELD)).toEqual(['selection']);
+    expect(section.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(section.getByText('فرانشیز نمونه ۰ ریال')).toBeInTheDocument();
+    expect(
+      section.getByText(formatJalaliDateTime(comparison.window.validFrom)),
+    ).toBeInTheDocument();
+    expect(section.getByText(formatJalaliDateTime(comparison.window.validTo))).toBeInTheDocument();
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(section.getByRole('button', { name: 'تأیید شبیه‌سازی پیشنهاد' }));
+    expect(await section.findByText(/شرایط پیشنهاد تغییر کرده است/)).toBeInTheDocument();
+    expect(section.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ بیمه' })).toHaveAttribute(
+      'href',
+      comparisonHref,
+    );
+    rerender(
+      <AssetRecords
+        {...renewalProps}
+        renewal={undefined}
+        quotes={selectable}
+        quoteLinks={{ ...quoteLinks, requireSelection: true }}
+      />,
+    );
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.getByRole('radio')).not.toBeChecked();
+    fireEvent.click(section.getByRole('radio'));
+    expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' })).toBeEnabled();
+    expect(section.queryByText(/شرایط آزمایشی/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['35001', '۳۵٬۰۰۱ ریال', '۱ ریال افزایش'],
+    ['35000', '۳۵٬۰۰۰ ریال', 'بدون تغییر'],
+  ])(
+    'shows exact new-sale differences and requires fresh review (deductible %s)',
+    async (deductibleMinor, amount, difference) => {
+      const comparisonHref = '/assets/AST-TEST?recompare=fresh&ctx=pinned#insurance-quotes';
+      const action = jest
+        .mocked(submitInsuranceReview)
+        .mockClear()
+        .mockResolvedValueOnce({
+          kind: 'CHANGED',
+          comparisonHref,
+          repricing: {
+            sample: 'sampleA',
+            original: { premiumMinor: '9223372036854775807', deductibleMinor: '35000' },
+            fresh: { premiumMinor: '9223372036854775806', deductibleMinor },
+          },
+        });
+      const quotes = {
+        ...selectable,
+        data: {
+          ...comparison,
+          offers: {
+            ...comparison.offers,
+            sampleA: { ...comparison.offers.sampleA, deductibleMinor: '35000' },
+          },
+        },
+      };
+      const { rerender } = render(
+        <AssetRecords {...renewalProps} renewal={undefined} quotes={quotes} />,
+      );
+      const section = within(screen.getByRole('region', { name: title }));
+      fireEvent.click(section.getByRole('button'));
+      const name = 'تغییر مبالغ پیشنهادی بیمه‌گر نمونهٔ الف در همان دورهٔ پوشش';
+      const table = within(await section.findByRole('table', { name }));
+      const cells = (label: RegExp) =>
+        within(table.getByRole('row', { name: label }))
+          .getAllByRole('cell')
+          .map((cell) => cell.textContent);
+      expect(cells(/^حق بیمه/)).toEqual([
+        '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال',
+        '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال',
+        '۱ ریال کاهش',
+      ]);
+      expect(cells(/^فرانشیز/)).toEqual(['۳۵٬۰۰۰ ریال', amount, difference]);
+      expect(section.queryByText(/شرایط آزمایشی/)).toBeNull();
+      expect(section.queryByRole('button')).toBeNull();
+      expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ بیمه' })).toHaveAttribute(
+        'href',
+        comparisonHref,
+      );
+      rerender(
+        <AssetRecords
+          {...renewalProps}
+          renewal={undefined}
+          quotes={quotes}
+          quoteLinks={{ ...quoteLinks, requireSelection: true }}
+        />,
+      );
+      expect(section.queryByRole('table', { name })).toBeNull();
+      expect(section.queryByRole('button')).toBeNull();
+      fireEvent.click(section.getByRole('radio'));
+      expect(section.getByRole('button')).toBeEnabled();
+      expect(action).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('offers no retry link or stale form after an unverified review', async () => {
+    jest.mocked(submitInsuranceReview).mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    render(<AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />);
+    const section = within(screen.getByRole('region', { name: title }));
+    fireEvent.click(section.getByRole('button'));
+    expect(await section.findByText(/بررسی این پیشنهاد در دسترس نیست/)).toBeInTheDocument();
+    expect(section.queryByRole('link')).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
+  });
+
+  it('reviews only the pinned renewal, displaying the exact rial amount and both Tehran dates', async () => {
+    const action = jest.mocked(submitInsuranceReview);
+    action.mockClear().mockResolvedValueOnce({
+      kind: 'REVIEWED',
+      sample: 'sampleA',
+      window: comparison.window,
+      offer: comparison.offers.sampleA,
+    });
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: renewal.id,
+      preview: { current: renewal, window: comparison.window, offers: comparison.offers },
+    };
+    const { container } = render(
+      <AssetRecords {...renewalProps} quotes={{ ...selectable, review }} />,
+    );
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    expect(section.getByText('بررسی آزمایشی تمدید بیمه‌نامه')).toBeInTheDocument();
+    expect(section.getByText(/صادر یا تمدید نمی‌شود و پوششی ایجاد نمی‌شود/)).toBeInTheDocument();
+    const table = within(section.getByRole('table'));
+    expect(table.getByRole('columnheader', { name: 'بیمه‌نامهٔ فعلی' })).toBeInTheDocument();
+    expect(table.getByRole('columnheader', { name: 'بیمه‌گر نمونهٔ الف' })).toBeInTheDocument();
+    for (const period of [renewal, comparison.window]) {
+      expect(table.getByText(formatJalaliDateTime(period.validFrom))).toBeInTheDocument();
+      expect(table.getByText(formatJalaliDateTime(period.validTo))).toBeInTheDocument();
+    }
+    expect(table.getByText('۱۲۰٬۰۰۰٬۰۰۰ ریال')).toBeInTheDocument();
+    expect(table.getByText('۵٬۰۰۰٬۰۰۰٬۰۰۰ ریال')).toBeInTheDocument();
+    expect(table.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(table.getByText('۰ ریال')).toBeInTheDocument();
+    expect(section.getByRole('status', premiumStatus)).toHaveTextContent(
+      'حق بیمهٔ پیشنهادی ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۷۳۴٬۷۷۵٬۸۰۷ ریال بیشتر از حق بیمهٔ فعلی است.',
+    );
+    expect(section.getByText(/مدت وقفه ۲۱۰ دقیقه/)).toBeInTheDocument();
+    expect(section.queryByRole('radio')).toBeNull();
+    expect(section.getAllByRole('button')).toHaveLength(1);
+    expect(action).not.toHaveBeenCalled();
+    fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+    const heading = await section.findByText('شرایط آزمایشی بیمه‌گر نمونهٔ الف');
+    const terms = within(heading.parentElement!);
+    expect(terms.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(terms.getByText(formatJalaliDateTime(comparison.window.validFrom))).toBeInTheDocument();
+    expect(terms.getByText(formatJalaliDateTime(comparison.window.validTo))).toBeInTheDocument();
+    const [assetId, policyId, , form] = action.mock.calls.at(-1)!;
+    expect([assetId, policyId]).toEqual([quoteLinks.assetId, renewal.id]);
+    expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
+    expect(form.getAll(BASELINE_FIELD)).toEqual(['selection']);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it.each([
+    ['1', 'حق بیمهٔ پیشنهادی ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۵ ریال کمتر از حق بیمهٔ فعلی است.'],
+    ['9223372036854775806', 'حق بیمهٔ پیشنهادی با حق بیمهٔ فعلی برابر است.'],
+  ] as const)(
+    'compares the selected renewal premium of %s rials without submitting',
+    (premiumMinor, expected) => {
+      const action = jest.mocked(submitInsuranceReview).mockClear();
+      const current = { ...renewal, premiumMinor: '9223372036854775806' };
+      const offers = {
+        ...bothAvailable.offers,
+        sampleB: { ...bothAvailable.offers.sampleB, premiumMinor },
+      };
+      const review = {
+        ...selectable.review,
+        renewalPolicyId: current.id,
+        tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+        preview: { current, window: comparison.window, offers },
+      };
+      render(
+        <AssetRecords
+          {...renewalProps}
+          policies={ok([current])}
+          renewal={current}
+          quotes={{ ...ok({ ...comparison, offers }), review }}
+          quoteLinks={{ ...quoteLinks, requireSelection: true }}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+      expect(section.queryByRole('status', premiumStatus)).toBeNull();
+      const selectA = () =>
+        fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' }));
+      const increase = 'حق بیمهٔ پیشنهادی ۱ ریال بیشتر از حق بیمهٔ فعلی است.';
+      selectA();
+      expect(section.getByRole('status', premiumStatus)).toHaveTextContent(increase);
+      fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+      expect(section.getByRole('status', premiumStatus)).toHaveTextContent(expected);
+      expect(section.getByText(/یکسان بودن پوشش‌ها را نشان نمی‌دهد/)).toBeInTheDocument();
+      expect(section.getByText(/صادر یا تمدید نمی‌شود/)).toBeInTheDocument();
+      selectA();
+      expect(section.getByRole('status', premiumStatus)).toHaveTextContent(increase);
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps tied renewal offers distinct from the selected offer’s change against the policy', () => {
+    const action = jest.mocked(submitInsuranceReview).mockClear();
+    const offer = {
+      ...comparison.offers.sampleA,
+      premiumMinor: '120000001',
+      deductibleMinor: '35000',
+    };
+    const offers = { sampleA: offer, sampleB: { ...offer } };
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: renewal.id,
+      tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+      preview: { current: renewal, window: comparison.window, offers },
+    };
+    render(
+      <AssetRecords
+        {...renewalProps}
+        quotes={{ ...ok({ ...comparison, offers }), review }}
+        quoteLinks={{ ...quoteLinks, requireSelection: true }}
+      />,
+    );
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    const ties = section.getAllByText('هر دو نمونه برابرند.');
+    expect(ties.map((tie) => tie.parentElement?.querySelector('dt')?.textContent)).toEqual([
+      'حق بیمه',
+      'فرانشیز',
+    ]);
+    expect(section.queryByRole('table')).toBeNull();
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+    expect(section.getByRole('status', premiumStatus)).toHaveTextContent(
+      'حق بیمهٔ پیشنهادی ۱ ریال بیشتر از حق بیمهٔ فعلی است.',
+    );
+    expect(section.getAllByText('هر دو نمونه برابرند.')).toHaveLength(2);
+    expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' })).toBeEnabled();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('compares the selected renewal fixture to its refresh and requires a new selection', async () => {
+    jest.useFakeTimers({ now: NOW });
+    try {
+      const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
+      const { window, offers } = bothAvailable;
+      const { premiumMinor, deductibleMinor } = offers.sampleB;
+      const action = jest
+        .mocked(submitInsuranceReview)
+        .mockClear()
+        .mockResolvedValueOnce({
+          kind: 'CHANGED',
+          comparisonHref,
+          repricing: {
+            sample: 'sampleB',
+            original: { premiumMinor, deductibleMinor },
+            fresh: { premiumMinor: '9223372036854775807', deductibleMinor: '9223372036854775806' },
+          },
+        });
+      const review = {
+        ...selectable.review,
+        renewalPolicyId: renewal.id,
+        tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+        preview: { current: renewal, window, offers },
+      };
+      const quotes = { ...ok(bothAvailable), review };
+      const { rerender } = render(<AssetRecords {...renewalProps} quotes={quotes} />);
+      const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+      const sampleB = { name: 'بیمه‌گر نمونهٔ ب' };
+      fireEvent.click(section.getByRole('radio', sampleB));
+      fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' }));
+      const name = 'تغییر مبالغ پیشنهادی بیمه‌گر نمونهٔ ب در همان دورهٔ پوشش';
+      const table = within(await section.findByRole('table', { name }));
+      const high = '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال';
+      const low = '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال';
+      expect(table.getAllByRole('cell').map((cell) => cell.textContent)).toEqual([
+        low,
+        high,
+        '۱ ریال افزایش',
+        high,
+        low,
+        '۱ ریال کاهش',
+      ]);
+      expect(section.queryByRole('status', premiumStatus)).toBeNull();
+      expect(section.queryByRole('button')).toBeNull();
+      expect(section.queryByRole('radio')).toBeNull();
+      expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ تمدید' })).toHaveAttribute(
+        'href',
+        comparisonHref,
+      );
+      rerender(
+        <AssetRecords
+          {...renewalProps}
+          quotes={quotes}
+          quoteLinks={{ ...quoteLinks, requireSelection: true }}
+        />,
+      );
+      expect(section.queryByRole('table')).toBeNull();
+      expect(section.queryByRole('button')).toBeNull();
+      fireEvent.click(section.getByRole('radio', sampleB));
+      expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' })).toBeEnabled();
+      expect(action).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('shows a renewal fixture receipt only after explicit confirmation with CSRF', async () => {
+    const terms = {
+      sample: 'sampleA',
+      window: bothAvailable.window,
+      offer: bothAvailable.offers.sampleA,
+    } as const;
+    const action = jest
+      .mocked(submitInsuranceReview)
+      .mockClear()
+      .mockResolvedValueOnce({ kind: 'REVIEWED', ...terms, confirmation: 'signed-renewal' })
+      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: renewal.id,
+      tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+      preview: { current: renewal, window: bothAvailable.window, offers: bothAvailable.offers },
+    };
+    render(<AssetRecords {...renewalProps} quotes={{ ...ok(bothAvailable), review }} />);
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+    const confirm = await section.findByRole('button', { name: 'تأیید شبیه‌سازی تمدید' });
+    expect(section.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+    fireEvent.click(confirm);
+    expect(
+      await section.findByRole('heading', { name: 'رسید شبیه‌سازی بیمه‌گر نمونهٔ الف' }),
+    ).toBeInTheDocument();
+    expect(section.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeInTheDocument();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+    const confirmationCall = action.mock.calls[1];
+    if (!confirmationCall) throw new Error('Missing renewal confirmation');
+    const [assetId, policyId, , form] = confirmationCall;
+    expect([assetId, policyId]).toEqual([quoteLinks.assetId, renewal.id]);
+    expect(Array.from(form.entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [SUBMISSION_FIELD, 'signed-renewal'],
+    ]);
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+    expect(section.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+  });
+
+  it('requires a fresh review after switching renewal offers and a new comparison on changed terms', async () => {
+    const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
+    const action = jest.mocked(submitInsuranceReview);
+    const reviewedA = {
+      kind: 'REVIEWED',
+      confirmation: 'signed-renewal',
+      sample: 'sampleA',
+      window: bothAvailable.window,
+      offer: bothAvailable.offers.sampleA,
+    } as const;
+    action
+      .mockClear()
+      .mockResolvedValueOnce(reviewedA)
+      .mockResolvedValueOnce(reviewedA)
+      .mockResolvedValueOnce({ kind: 'CHANGED', comparisonHref });
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: renewal.id,
+      tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+      preview: { current: renewal, window: bothAvailable.window, offers: bothAvailable.offers },
+    };
+    render(<AssetRecords {...renewalProps} quotes={{ ...ok(bothAvailable), review }} />);
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    const submitA = () => section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' });
+    const reviewed = 'شرایط آزمایشی بیمه‌گر نمونهٔ الف';
+    expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).not.toHaveFocus();
+    fireEvent.click(submitA());
+    expect(await section.findByText(reviewed)).toBeInTheDocument();
+    expect(section.getByRole('button', { name: 'تأیید شبیه‌سازی تمدید' })).toBeEnabled();
+
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+    expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' })).toHaveFocus();
+    expect(section.queryByText(reviewed)).toBeNull();
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' }));
+    expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).toHaveFocus();
+    expect(section.queryByText(reviewed)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(submitA());
+    expect(await section.findByText(reviewed)).toBeInTheDocument();
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(action.mock.calls[1]![2]).toEqual({ kind: 'IDLE' });
+
+    fireEvent.click(submitA());
+    expect(await section.findByText(/شرایط پیشنهاد تغییر کرده است/)).toBeInTheDocument();
+    expect(action).toHaveBeenCalledTimes(3);
+    for (const [assetId, policyId, , form] of action.mock.calls) {
+      expect([assetId, policyId]).toEqual([quoteLinks.assetId, renewal.id]);
+      expect(Array.from(form.entries())).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, review.tokens.sampleA],
+      ]);
+    }
+    expect(section.queryByText(reviewed)).toBeNull();
+    expect(section.queryByRole('table')).toBeNull();
+    expect(section.queryByRole('status', premiumStatus)).toBeNull();
+    expect(section.queryByRole('radio')).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ تمدید' })).toHaveAttribute(
+      'href',
+      comparisonHref,
+    );
+  });
+
+  it('compares contiguous offers without inventing missing terms and drops an unavailable review', async () => {
+    const action = jest.mocked(submitInsuranceReview);
+    const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
+    action.mockClear().mockResolvedValueOnce({ kind: 'UNAVAILABLE', comparisonHref });
+    const current = {
+      ...renewal,
+      validTo: comparison.window.validFrom,
+      premiumMinor: null,
+      insuredValueMinor: null,
+    };
+    const offers = {
+      ...comparison.offers,
+      sampleB: { ...comparison.offers.sampleA, premiumMinor: '500001', deductibleMinor: '35000' },
+    };
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: current.id,
+      tokens: { ...selectable.review.tokens, sampleB: 'second-selection' },
+      preview: { current, window: comparison.window, offers },
+    };
+    const { container, rerender } = render(
+      <AssetRecords
+        {...renewalProps}
+        policies={ok([current])}
+        renewal={current}
+        quotes={{ ...ok({ ...comparison, offers }), review }}
+      />,
+    );
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    expect(section.getByRole('heading', { name: differences })).toBeVisible();
+    expect(
+      section.getByText('نمونهٔ الف ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۲۷۵٬۸۰۶ ریال بیشتر از نمونهٔ ب است.')
+        .parentElement,
+    ).toHaveTextContent(/^حق بیمه/);
+    expect(
+      section.getByText('نمونهٔ الف ۳۵٬۰۰۰ ریال کمتر از نمونهٔ ب است.').parentElement,
+    ).toHaveTextContent(/^فرانشیز/);
+    expect(
+      section.getByText(/همهٔ نام‌ها و مبالغ نمونه‌اند.*تمدید و پرداخت انجام نمی‌شود/),
+    ).toBeVisible();
+    expect(section.getByText(/پایان بیمه‌نامهٔ فعلی هم‌زمان است/)).toBeInTheDocument();
+    expect(section.queryByText(/وقفهٔ پوشش/)).toBeNull();
+    expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).toBeChecked();
+    const missing = 'حق بیمهٔ فعلی ثبت نشده و محاسبهٔ تفاوت ممکن نیست.';
+    expect(section.getByRole('status', premiumStatus).textContent).toBe(missing);
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+    expect(section.getByRole('status', premiumStatus).textContent).toBe(missing);
+    expect(section.queryByText(/حق بیمهٔ پیشنهادی/)).toBeNull();
+    const table = within(section.getByRole('table'));
+    expect(table.getByRole('columnheader', { name: 'بیمه‌گر نمونهٔ ب' })).toBeInTheDocument();
+    expect(table.getAllByText('ثبت نشده')).toHaveLength(2);
+    expect(table.getByText('در دسترس نیست')).toBeInTheDocument();
+    expect(table.getByText('در پیشنهاد نیامده')).toBeInTheDocument();
+    expect(table.getByText('۵۰۰٬۰۰۱ ریال')).toBeInTheDocument();
+    expect(table.getByText('۳۵٬۰۰۰ ریال')).toBeInTheDocument();
+    expect(section.getAllByRole('button')).toHaveLength(1);
+    expect(action).not.toHaveBeenCalled();
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' }));
+    expect(await section.findByText(/بررسی این پیشنهاد در دسترس نیست/)).toBeInTheDocument();
+    expect(section.queryByRole('table')).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
+    const [, , , form] = action.mock.calls[0]!;
+    expect(Array.from(form.entries())).toEqual([
+      [CSRF_FIELD, 'csrf'],
+      [BASELINE_FIELD, 'second-selection'],
+    ]);
+    expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ تمدید' })).toHaveAttribute(
+      'href',
+      comparisonHref,
+    );
+    const freshReview = {
+      ...review,
+      tokens: { sampleA: 'fresh-selection' },
+      preview: { current, window: comparison.window, offers: comparison.offers },
+    };
+    rerender(
+      <AssetRecords
+        {...renewalProps}
+        policies={ok([current])}
+        renewal={current}
+        quotes={{ ...ok(comparison), review: freshReview }}
+        quoteLinks={{ ...quoteLinks, requireSelection: true }}
+      />,
+    );
+    expect(section.queryByText(differences)).toBeNull();
+    expect(section.queryByText(/از نمونهٔ ب است/)).toBeNull();
+    expect(section.queryByRole('table')).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.getByRole('radio')).not.toBeChecked();
+    fireEvent.click(section.getByRole('radio'));
+    expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' })).toBeEnabled();
+    expect(section.queryByText(/شرایط آزمایشی/)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('hides review controls on a mismatched review mode, policy or asset', () => {
+    const { rerender } = render(<AssetRecords {...renewalProps} quotes={selectable} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    const review = { ...selectable.review, renewalPolicyId: 'INS_01J00000000000000000000001' };
+    rerender(<AssetRecords {...renewalProps} quotes={{ ...selectable, review }} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    rerender(
+      <AssetRecords
+        {...renewalProps}
+        renewal={undefined}
+        quotes={selectable}
+        quoteLinks={{ ...quoteLinks, assetId: 'other' }}
+      />,
+    );
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+
+  function expectGeneralComparisonReturn(): void {
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    const link = section.getByRole<HTMLAnchorElement>('link', {
+      name: 'بازگشت به مقایسهٔ عمومی بیمه',
+    });
+    const url = new URL(link.href);
+    expect(url.pathname).toBe('/assets/AST-TEST');
+    expect(url.hash).toBe('#insurance-quotes');
+    expect(url.searchParams.getAll('ctx')).toEqual(['pinned']);
+    expect(url.searchParams.has('renewalPolicyId')).toBe(false);
+    const params = Object.fromEntries(url.searchParams);
+    expect(insuranceComparisonTarget({ kind: 'valid', params }, renewalProps.policies)).toEqual({
+      renewal: undefined,
+      requireSelection: true,
+    });
+  }
+
+  it('pins the renewal link, identifies the selected policy and discloses a Tehran-midnight gap', async () => {
+    const { container } = render(
+      <AssetRecords
+        {...renewalProps}
+        policies={ok([
+          renewal,
+          policy(),
+          { ...renewal, id: 'INS-CANCELLED', status: 'CANCELLED' },
+          { ...renewal, id: 'INS-ENDED', validTo: NOW.toISOString() },
+        ])}
+      />,
+    );
+    expect(screen.getByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toHaveAttribute(
+      'href',
+      `/assets/AST-TEST?renewalPolicyId=${renewal.id}&ctx=pinned#insurance-quotes`,
+    );
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    expect(section.getByText(renewal.policyNumber)).toBeInTheDocument();
+    expect(section.getByText(/پوشش داده نمی‌شود/)).toBeInTheDocument();
+    expect(section.getByText(/صدور، تمدید و پرداخت انجام نمی‌شود/)).toBeInTheDocument();
+    expect(section.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(section.queryByRole('button')).toBeNull();
+    expectGeneralComparisonReturn();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  const renewalOpensAt = '2027-01-09T20:30:00.000Z';
+  const early = {
+    ...renewal,
+    renewalEligible: false,
+    renewalOpensAt,
+    renewalUnavailableReason: 'TOO_EARLY' as const,
+  };
+
+  it('names only authorized renewal blockers with their Tehran dates and keeps renewal closed', () => {
+    const first = {
+      ...renewal,
+      renewalEligible: false,
+      id: 'INS-A',
+      policyNumber: 'BLOCK-A',
+      validFrom: '2027-01-11T00:00:00Z',
+      validTo: '2027-06-11T00:00:00Z',
+    };
+    const last = {
+      ...first,
+      id: 'INS-B',
+      policyNumber: 'BLOCK-B',
+      validFrom: '2028-01-10T23:59:59Z',
+      validTo: '2028-04-10T00:00:00Z',
+    };
+    const before = {
+      ...first,
+      id: 'INS-BEFORE',
+      policyNumber: 'BEFORE',
+      validFrom: renewal.validTo,
+      validTo: first.validFrom,
+    };
+    const after = {
+      ...last,
+      id: 'INS-AFTER',
+      policyNumber: 'AFTER',
+      validFrom: '2028-01-11T00:00:00Z',
+    };
+    const priorOwner = { ...first, id: 'INS-OLD', policyNumber: 'OLD' };
+    const selected = {
+      ...early,
+      renewalUnavailableReason: 'OVERLAP' as const,
+      // Stale references at the two boundaries must not be presented as overlaps.
+      renewalBlockingPolicyIds: [first.id, last.id, before.id, after.id],
+    };
+    const props = {
+      ...renewalProps,
+      policies: ok([selected, first, last, before, after, priorOwner]),
+      renewal: selected,
+    };
+    const { rerender } = render(<AssetRecords {...props} />);
+    const group = { name: 'بیمه‌نامه‌های مانع تمدید' };
+    const blockers = within(screen.getByRole('list', group));
+    const items = blockers.getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    for (const [index, row] of [first, last].entries()) {
+      const item = within(items[index]!);
+      expect(item.getByText(row.policyNumber)).toBeInTheDocument();
+      expect(item.getByText(formatJalaliDateTime(row.validFrom))).toBeInTheDocument();
+      expect(item.getByText(formatJalaliDateTime(row.validTo))).toBeInTheDocument();
+    }
+    expect(blockers.queryByText(/OLD|BEFORE|AFTER|ریال/)).toBeNull();
+    expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    rerender(<AssetRecords {...props} quotes={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.queryByRole('list', group)).toBeNull();
+  });
+
+  it('explains a blocked direct selection and offers renewal only on fresh eligibility', () => {
+    const opening = new Date(renewalOpensAt);
+    const { rerender } = render(
+      <AssetRecords
+        {...renewalProps}
+        now={new Date(opening.getTime() - 1)}
+        policies={ok([early])}
+        renewal={early}
+        quotes={{ kind: 'NOT_FOUND' }}
+      />,
+    );
+    expect(screen.getByText('بازهٔ بررسی تمدید هنوز آغاز نشده است.')).toBeInTheDocument();
+    expect(screen.getByText(formatJalaliDateTime(renewalOpensAt)).closest('time')).toHaveAttribute(
+      'datetime',
+      renewalOpensAt,
+    );
+    expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+
+    const opened = { ...renewal, renewalOpensAt };
+    const props = { ...renewalProps, policies: ok([opened]), renewal: opened };
+    rerender(<AssetRecords {...props} now={opening} />);
+    expect(screen.getByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeInTheDocument();
+    expect(screen.queryByText(/هنوز آغاز نشده است/)).toBeNull();
+
+    rerender(<AssetRecords {...props} now={new Date(renewal.validTo)} />);
+    expect(screen.getByText('اعتبار بیمه‌نامه به پایان رسیده است.')).toBeInTheDocument();
+    expect(screen.queryByText('آغاز بازهٔ بررسی تمدید')).toBeNull();
+    expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+  });
+
+  it.each([
+    ['OVERLAP', { renewalOpensAt }, /دورهٔ پیشنهادی تمدید با بیمه‌نامهٔ فعال دیگری هم‌پوشانی دارد/],
+    ['EXPIRED', { validTo: NOW.toISOString() }, /اعتبار بیمه‌نامه به پایان رسیده است/],
+    ['INACTIVE', { status: 'CANCELLED' }, /این بیمه‌نامه فعال نیست/],
+    ['UNSUPPORTED_COVERAGE', { coverage: 'COMPREHENSIVE' }, /فقط برای بیمهٔ شخص ثالث/],
+    [
+      'NOT_STARTED',
+      { validFrom: '2027-01-10T12:00:00Z', renewalOpensAt: '2027-01-10T12:00:00Z' },
+      /دورهٔ بیمه‌نامه هنوز آغاز نشده است/,
+    ],
+  ] as const)(
+    'explains %s without a renewal action or sample price',
+    (reason, override, wording) => {
+      const selected = {
+        ...renewal,
+        ...override,
+        renewalEligible: false,
+        renewalUnavailableReason: reason,
+      };
+      render(<AssetRecords {...renewalProps} policies={ok([selected])} renewal={selected} />);
+      expect(screen.getByText(wording)).toBeInTheDocument();
+      expect(screen.queryByText(reason)).toBeNull();
+      expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+      expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    },
+  );
+
+  it('withholds renewal details outside comparison access', () => {
+    const props = { ...renewalProps, policies: ok([early]), renewal: early };
+    const { rerender } = render(
+      <AssetRecords {...props} quoteLinks={undefined} quotes={undefined} />,
+    );
+    expect(screen.queryByText('آغاز بازهٔ بررسی تمدید')).toBeNull();
+    expect(screen.queryByText(/بازهٔ بررسی تمدید هنوز/)).toBeNull();
+    rerender(<AssetRecords {...props} quotes={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.queryByText('آغاز بازهٔ بررسی تمدید')).toBeNull();
+    expect(screen.queryByText(/بازهٔ بررسی تمدید هنوز/)).toBeNull();
+  });
+
+  it.each([false, undefined])(
+    'hides renewal without affirmative eligibility (%s)',
+    (renewalEligible) => {
+      const selected = { ...renewal, renewalEligible };
+      render(<AssetRecords {...renewalProps} policies={ok([selected])} renewal={selected} />);
+      expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+      expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    },
+  );
+
+  it('offers no renewal link or prices when forbidden', () => {
+    render(<AssetRecords {...renewalProps} quotes={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+  });
+
+  it('explains an ineligible period without a price', () => {
+    render(
+      <AssetRecords
+        {...renewalProps}
+        quotes={{ kind: 'UNAVAILABLE', status: 422, correlationId: 'test' }}
+      />,
+    );
+    expect(screen.getByText(/بدون هم‌پوشانی/)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    expectGeneralComparisonReturn();
+  });
+
+  it.each([null, { ...renewal, validTo: '2027-01-12T00:00:00Z' }])(
+    'never shows general prices for an unknown or mismatched selection %j',
+    (selection) => {
+      render(<AssetRecords {...renewalProps} renewal={selection} />);
+      expect(screen.getByText('مقایسهٔ بیمه در دسترس نیست.')).toBeInTheDocument();
+      expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    },
+  );
+
+  it('labels fixtures, shows exact rials and offers no transaction', async () => {
+    const { container } = render(
+      <AssetRecords policies={ok([])} inspections={ok([])} now={NOW} quotes={ok(comparison)} />,
+    );
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.getByText(/همهٔ نام‌ها و مبالغ نمونه‌اند/)).toBeInTheDocument();
+    expect(section.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(section.getByText('۰ ریال')).toBeInTheDocument();
+    expect(section.getByText('پیشنهاد در دسترس نیست.')).toBeInTheDocument();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(section.queryByRole('link')).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it.each(['FORBIDDEN', 'NOT_FOUND'] as const)('hides the section for %s', (kind) => {
+    render(<AssetRecords policies={ok([])} inspections={ok([])} now={NOW} quotes={{ kind }} />);
+    expect(screen.queryByText(title)).toBeNull();
+  });
+
+  it.each([
+    ['already started', new Date(comparison.window.validFrom), comparison.window],
+    ['one hour', NOW, { ...comparison.window, validTo: '2027-01-11T01:00:00Z' }],
+    ['extended', NOW, { ...comparison.window, validTo: '2028-01-12T00:00:00Z' }],
+    [
+      'shifted',
+      NOW,
+      { ...comparison.window, validFrom: '2027-01-11T01:00:00Z', validTo: '2028-01-11T01:00:00Z' },
+    ],
+    ['too early to quote', new Date('2027-01-09T23:59:59.999Z'), comparison.window],
+  ] as const)('withholds both samples for an invalid window (%s)', (_, now, window) => {
+    render(
+      <AssetRecords
+        policies={ok([])}
+        inspections={ok([])}
+        now={now}
+        quotes={ok({ ...bothAvailable, window })}
+      />,
+    );
+    expect(screen.getByText('مقایسهٔ بیمه در دسترس نیست.')).toBeInTheDocument();
+    expect(screen.queryByText(/بیمه‌گر نمونه/)).toBeNull();
+    expect(screen.queryByText(/ریال/)).toBeNull();
   });
 });

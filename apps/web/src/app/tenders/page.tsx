@@ -1,15 +1,16 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, PageHeader, TopBar } from '@/ui';
+import { AppShell, PageHeader, TopBar } from '@/ui';
 import { isTenderStatus } from '@/lib/tender-fields';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { tenderDoorsFor } from '@/server/portal-nav';
 import { fetchOpenTenders, fetchTenders } from '@/server/tenders';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { TendersScreen, type TendersQuery, type TendersView } from './TendersScreen';
-import { actingOrganizationLabel, actingScope, sessionRoles } from '@/server/session-organization';
+import { actingScope, sessionRoles } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -63,14 +64,7 @@ export default async function TendersPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/tenders" />}
     >

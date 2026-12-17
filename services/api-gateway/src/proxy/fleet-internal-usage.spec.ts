@@ -1,3 +1,4 @@
+import { testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
 import { resolveRoute } from '../config/routes';
 import { RevocationGate } from '../revocation/revocation-gate';
@@ -14,6 +15,7 @@ it('does not route or forward the fleet internal usage collection or its sibling
     { consume } as unknown as RateLimiter,
     {} as GatewayEnv,
     RevocationGate.off(),
+    testProfile,
   );
   for (const path of ['/v1/internal/usage-records', '/v1/internal/usage-records/USG_1']) {
     expect(resolveRoute(path.replace(/^\/v1/, ''))).toBeUndefined();

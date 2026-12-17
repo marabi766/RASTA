@@ -1,0 +1,516 @@
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import type { AggregationDiscoveryPage } from '@/server/aggregations';
+import { currentSession } from '@/server/current-session';
+import { callGateway } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
+import type { WebSession } from '@/server/session';
+import { actingAccessToken } from '@/test/session-token';
+import RfqPage from './[id]/page';
+import { DiscoveryScreen } from './DiscoveryScreen';
+
+const mockRefresh = jest.fn();
+jest.mock('next/navigation', () => ({
+  useRouter: () => ({ refresh: mockRefresh }),
+  notFound: () => {
+    throw new Error('not found');
+  },
+}));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual('@/server/gateway'),
+  callGateway: jest.fn(),
+}));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+
+it.each([
+  ['aggregations', 'خریدهای تجمیعی', /پنجره تجمیعی یافت نشد/],
+  ['buyer', 'استعلام‌های سازمان', /استعلامی یافت نشد/],
+  ['supplier', 'دعوت‌های تأمین‌کننده', /دعوت‌نامه‌ای برای سازمان فعال یافت نشد/],
+] as const)('identifies the active %s list even when empty', (view, name, message) => {
+  render(
+    <DiscoveryScreen
+      views={['aggregations', 'buyer', 'supplier']}
+      view={view}
+      context="tenant-tag"
+      result={{ kind: 'OK', data: { items: [], nextCursor: null } }}
+    />,
+  );
+  expect(screen.getByRole('link', { current: 'page' }).textContent).toBe(name);
+  expect(screen.getByRole('heading', { name })).toBeTruthy();
+  expect(screen.getByText(message)).toBeTruthy();
+  if (view === 'aggregations') expect(screen.queryByRole('combobox')).toBeNull();
+  expect(screen.queryByRole('link', { name: 'صفحه بعد' })).toBeNull();
+});
+
+it.each([
+  ['buyer', 'EVALUATED', 'PUBLISHED'],
+  ['supplier', 'PUBLISHED', 'EVALUATED'],
+] as const)(
+  'keeps the %s status across pages and resets the cursor on edits',
+  (view, status, changed) => {
+    const context = 'tenant-tag';
+    const queue = `/procurement/discovery?view=${view}&status=${status}`;
+    const page = (cursor?: string): React.JSX.Element => (
+      <DiscoveryScreen
+        views={['aggregations', 'buyer', 'supplier']}
+        view={view}
+        context={context}
+        status={status}
+        cursor={cursor}
+        result={{
+          kind: 'OK',
+          data: {
+            items: [
+              {
+                id: cursor ? 'RFQ-10' : 'RFQ-11',
+                organizationId: view === 'buyer' ? 'ORG-A' : 'ORG-B',
+                aggregationId: null,
+                buyerFields: false,
+                productId: 'P1',
+                status,
+                totalQuantity: 3,
+                issuedAt: '2026-12-16T08:00:00.000Z',
+                quotationClosingAt: '2026-12-20T08:00:00.000Z',
+              },
+            ],
+            nextCursor: cursor ? null : 'RFQ-11',
+          },
+        }}
+      />
+    );
+    const select = (): HTMLSelectElement => screen.getByRole('combobox', { name: 'وضعیت استعلام' });
+    const { rerender } = render(page());
+    const side = view === 'buyer' ? 'BUYER' : 'SUPPLIER';
+    expect(screen.getByRole('link', { name: /RFQ-11/ }).getAttribute('href')).toBe(
+      `/procurement/discovery/RFQ-11?side=${side}&status=${status}&ctx=${context}`,
+    );
+    expect(select().value).toBe(status);
+    expect(screen.getByRole('link', { name: 'صفحه بعد' }).getAttribute('href')).toBe(
+      `${queue}&cursor=RFQ-11&ctx=${context}`,
+    );
+    fireEvent.change(select(), { target: { value: changed } });
+    rerender(page('RFQ-11'));
+    expect(screen.getByRole('link', { name: /RFQ-10/ }).getAttribute('href')).toBe(
+      `/procurement/discovery/RFQ-10?side=${side}&status=${status}&cursor=RFQ-11&ctx=${context}`,
+    );
+    expect(select().value).toBe(status);
+    expect(screen.queryByRole('link', { name: 'صفحه بعد' })).toBeNull();
+    expect(screen.getByRole('link', { name: 'از ابتدای فهرست' }).getAttribute('href')).toBe(
+      `${queue}&ctx=${context}`,
+    );
+    expect(screen.getByRole('link', { name: 'خریدهای تجمیعی' }).getAttribute('href')).toBe(
+      '/procurement/discovery?view=aggregations&ctx=tenant-tag',
+    );
+    const form = screen.getByRole<HTMLFormElement>('form', { name: 'پالایش استعلام‌ها' });
+    expect(form.method).toBe('get');
+    expect(form.getAttribute('action')).toBe('/procurement/discovery');
+    for (const value of [changed, '']) {
+      fireEvent.change(select(), { target: { value } });
+      expect(Object.fromEntries(new FormData(form))).toEqual({ ctx: context, view, status: value });
+    }
+  },
+);
+
+it('keeps the supplier path focusable and isolates long codes and precise Tehran deadlines', () => {
+  const product = 'P'.repeat(120);
+  const deadline = '2026-09-18T21:30:01.005Z';
+  render(
+    <DiscoveryScreen
+      views={['aggregations', 'buyer', 'supplier']}
+      view="supplier"
+      context="tenant-tag"
+      cursor="old"
+      result={{
+        kind: 'OK',
+        data: {
+          items: [
+            {
+              id: 'RFQ-7',
+              organizationId: 'ORG-A',
+              productId: product + '\u202e',
+              buyerFields: false,
+              aggregationId: 'AGG-private',
+              status: 'PUBLISHED',
+              totalQuantity: 2147483647,
+              issuedAt: '2026-09-17T00:00:00.000Z',
+              quotationClosingAt: deadline,
+            },
+          ],
+          nextCursor: 'next',
+        },
+      }}
+    />,
+  );
+  const row = screen.getByRole('listitem');
+  expect(row.classList.contains('wrap-anywhere')).toBe(true);
+  expect(screen.getByText(product).closest('bdi')?.dir).toBe('auto');
+  expect(row.textContent).toContain('۲٬۱۴۷٬۴۸۳٬۶۴۷');
+  expect(row.innerHTML).not.toContain('AGG-private');
+  expect(screen.getByText(/به وقت تهران/)).toBeTruthy();
+  const time = screen.getByText('۱۴۰۵/۰۶/۲۸ ۰۱:۰۰:۰۱.۰۰۵');
+  expect(time.dir).toBe('ltr');
+  expect(time.getAttribute('datetime')).toBe(deadline);
+  const links = screen.getAllByRole('link');
+  expect(links.slice(3).map((link) => link.getAttribute('href'))).toEqual([
+    '/procurement/discovery/RFQ-7?side=SUPPLIER&cursor=old&ctx=tenant-tag',
+    '/procurement/discovery?view=supplier&cursor=next&ctx=tenant-tag',
+    '/procurement/discovery?view=supplier&ctx=tenant-tag',
+  ]);
+  for (const link of links) {
+    expect(link.tabIndex).toBe(0);
+    link.focus();
+    expect(document.activeElement).toBe(link);
+  }
+});
+
+it('retries a failed read in place with a native button', () => {
+  render(
+    <DiscoveryScreen
+      views={['aggregations', 'buyer', 'supplier']}
+      view="buyer"
+      context="tenant-tag"
+      result={{ kind: 'UNAVAILABLE', status: 503, correlationId: 'trace-1' }}
+    />,
+  );
+  expect(screen.getByText('trace-1')).toBeTruthy();
+  const retry = screen.getByRole('button', { name: 'تلاش دوباره' });
+  expect(retry.getAttribute('type')).toBe('button');
+  retry.focus();
+  expect(document.activeElement).toBe(retry);
+  fireEvent.click(retry);
+  expect(mockRefresh).toHaveBeenCalledTimes(1);
+});
+
+it('offers the next page when an empty page has a cursor', () => {
+  render(
+    <DiscoveryScreen
+      views={['aggregations', 'buyer', 'supplier']}
+      view="buyer"
+      context="tenant-tag"
+      result={{ kind: 'OK', data: { items: [], nextCursor: 'next' } }}
+    />,
+  );
+  expect(screen.getByText(/ممکن است در صفحه بعد/)).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'صفحه بعد' }).getAttribute('href')).toContain(
+    'ctx=tenant-tag',
+  );
+});
+it('does not present a refusal as an empty list', () => {
+  render(
+    <DiscoveryScreen
+      views={['aggregations', 'buyer', 'supplier']}
+      view="supplier"
+      context="tenant-tag"
+      result={{ kind: 'FORBIDDEN' }}
+    />,
+  );
+  expect(screen.getByText(/برای نقش شما در دسترس نیست/)).toBeTruthy();
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByText(/یافت نشد/)).toBeNull();
+});
+describe('aggregation shortfall', () => {
+  const open: AggregationDiscoveryPage['items'][number] = {
+    id: 'AGG-1',
+    organizationId: 'ORG-A',
+    productId: 'PRD_01J00000000000000000000001',
+    status: 'OPEN',
+    totalQuantity: 7,
+    demandCount: 2,
+    extensionCount: 0,
+    setting: { windowHours: 24, minQuantity: 10, shortfallPolicy: 'CLOSE', settingVersion: 1 },
+    openedAt: '2026-12-19T08:00:00.000Z',
+    closesAt: '2026-12-20T08:00:00.000Z',
+    rfqId: null,
+  };
+  const contribution = /ثبت نیاز برای همین کالا/;
+  const label = /مقدار باقی‌مانده تا آستانه/;
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: new Date(open.openedAt) });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  function list(
+    row: typeof open,
+    views: React.ComponentProps<typeof DiscoveryScreen>['views'] = ['aggregations', 'buyer'],
+  ): React.JSX.Element {
+    return (
+      <DiscoveryScreen
+        views={views}
+        view="aggregations"
+        context="tenant-tag"
+        result={{ kind: 'OK', data: { items: [row], nextCursor: null } }}
+      />
+    );
+  }
+
+  it('links the 7 of 10 shortfall at opening and removes the prompt once met', () => {
+    const view = render(list(open));
+    expect(screen.getByText(label).textContent).toBe('مقدار باقی‌مانده تا آستانه: ۳');
+    expect(screen.getByRole('link', { name: contribution }).getAttribute('href')).toBe(
+      '/procurement/demands?fromAggregation=AGG-1&ctx=tenant-tag#demand-create',
+    );
+    for (const totalQuantity of [10, 11]) {
+      view.rerender(list({ ...open, totalQuantity }));
+      expect(screen.queryByText(label)).toBeNull();
+      expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+    }
+  });
+
+  it.each([
+    ['before opening', Date.parse(open.openedAt) - 1],
+    ['at the exclusive deadline', Date.parse(open.closesAt)],
+    ['after expiry before the sweep', Date.parse(open.closesAt) + 1],
+  ] as const)('hides the prompt %s', (_, now) => {
+    jest.setSystemTime(now);
+    render(list(open));
+    expect(screen.queryByText(label)).toBeNull();
+    expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+  });
+
+  it.each(['READY', 'RFQ_ISSUED', 'REFERRED', 'LAPSED', 'CANCELLED'] as const)(
+    'does not solicit contributions for %s',
+    (status) => {
+      render(list({ ...open, status }));
+      expect(screen.queryByText(label)).toBeNull();
+      expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+    },
+  );
+
+  it('requires both views and a product accepted by the contribution form', () => {
+    const view = render(list(open, ['aggregations', 'supplier']));
+    expect(screen.getByText(label)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+    view.rerender(list(open, ['buyer']));
+    expect(screen.queryByText(open.productId)).toBeNull();
+    expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+    view.rerender(list({ ...open, productId: 'invalid' }));
+    expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+  });
+});
+
+it('links an aggregation to its RFQ with buyer context', () => {
+  render(
+    <DiscoveryScreen
+      views={['aggregations', 'buyer', 'supplier']}
+      view="aggregations"
+      context="tenant-tag"
+      result={{
+        kind: 'OK',
+        data: {
+          items: [
+            {
+              id: 'A',
+              organizationId: 'O',
+              productId: 'P',
+              status: 'RFQ_ISSUED',
+              totalQuantity: 3,
+              demandCount: 1,
+              extensionCount: 0,
+              setting: {
+                windowHours: 24,
+                minQuantity: 3,
+                shortfallPolicy: 'EXTEND',
+                settingVersion: null,
+              },
+              openedAt: '2026-12-19T08:00:00.000Z',
+              closesAt: '2026-12-20T08:00:00.000Z',
+              rfqId: 'R',
+            },
+          ],
+          nextCursor: null,
+        },
+      }}
+    />,
+  );
+  expect(screen.getByRole('link', { name: 'مشاهده استعلام R' }).getAttribute('href')).toContain(
+    '/procurement/discovery/R?side=BUYER&ctx=tenant-tag',
+  );
+});
+
+describe('audited finalist comparison', () => {
+  const gateway = jest.mocked(callGateway);
+  const buyer: WebSession = {
+    subject: 'user',
+    username: 'test',
+    organizationId: 'ORG-A',
+    accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN']),
+    accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
+    refreshToken: 'refresh',
+    csrfToken: 'csrf',
+    issuedAt: 1900000000,
+  };
+  const criterion = { weightBp: 5000, scoringMethod: 'MANUAL_SCORE', maxScore: 10 };
+  const rfq = {
+    id: 'RFQ-1',
+    organizationId: buyer.organizationId,
+    aggregationId: 'AGG-1',
+    productId: 'product-marker',
+    procurementNature: 'INQUIRY',
+    cancelledAt: null,
+    criteria: [
+      { ...criterion, code: 'QUALITY', label: 'کیفیت کالا' },
+      { ...criterion, code: 'DELIVERY', label: 'زمان تحویل' },
+    ],
+    status: 'EVALUATED',
+    version: 4,
+    totalQuantity: 3,
+    quotationClosingAt: '2026-12-20T08:00:00.000Z',
+    closedAt: '2026-12-20T08:00:00.000Z',
+    issuedAt: '2026-12-16T08:00:00.000Z',
+  };
+  const evaluation = {
+    rfqId: rfq.id,
+    ready: true,
+    readinessBlockedBy: null,
+    ownScoring: [],
+    rows: [
+      { quotationId: 'QOT-1', totalScaled: '9290000', rank: 1, tied: false },
+      { quotationId: 'QOT-2', totalScaled: '0', rank: 2, tied: false },
+    ],
+  };
+  const bid = (
+    quotationId: string,
+    supplierOrganizationId: string,
+    unitPriceMinor: string,
+    quality: string,
+    delivery: string,
+  ) => ({
+    quotationId,
+    supplierOrganizationId,
+    receivedAt: '2026-12-17T08:00:00.000Z',
+    status: 'SUBMITTED',
+    content: {
+      unitPriceMinor,
+      answers: [
+        { criterionCode: 'QUALITY', answer: quality },
+        { criterionCode: 'DELIVERY', answer: delivery },
+      ],
+      note: 'private-note',
+    },
+  });
+  const first = bid('QOT-1', 'ORG-B', '2222', 'درجه یک', 'دو روز');
+  const second = bid('QOT-2', 'ORG-C', '1111', 'درجه دو', 'سه روز');
+  const cheaper = bid('QOT-3', 'ORG-D', '1', 'unranked-quality', 'unranked-delivery');
+  const opened = {
+    rfqId: rfq.id,
+    opened: true,
+    count: 3,
+    items: [
+      { ...second, content: { ...second.content, answers: [...second.content.answers].reverse() } },
+      cheaper,
+      first,
+    ],
+  };
+
+  beforeAll(() => {
+    Object.assign(process.env, {
+      API_GATEWAY_URL: 'http://gateway.test:3000',
+      OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+      OIDC_CLIENT_ID: 'rasta-web',
+      WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+      WEB_SESSION_SECRET: 'synthetic-context-key'.repeat(2),
+    });
+  });
+  beforeEach(() => {
+    gateway.mockReset();
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+  });
+  function respond(...responses: unknown[]): void {
+    for (const data of responses) gateway.mockResolvedValueOnce({ data, correlationId: 'COR-1' });
+  }
+  function page(
+    query: Record<string, string> = {
+      ctx: pageContext(buyer),
+      side: 'BUYER',
+      evaluation: 'finalists',
+    },
+  ): Promise<React.JSX.Element> {
+    return RfqPage({
+      params: Promise.resolve({ id: rfq.id }),
+      searchParams: Promise.resolve(query),
+    });
+  }
+
+  it('joins reordered answers by code in rank order and excludes cheaper unranked bids from totals and differences', async () => {
+    respond(rfq, evaluation);
+    const ranks = render(await page({ ctx: pageContext(buyer), side: 'BUYER', evaluation: '1' }));
+    const link = screen.getByRole('link', { name: /مقایسه پاسخ‌ها.*مشاهده ثبت می‌شود/ });
+    const url = new URL(link.getAttribute('href')!, 'http://localhost');
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(ranks.container.textContent).not.toMatch(/درجه|ریال/);
+    ranks.unmount();
+
+    respond(rfq, evaluation, opened);
+    const { container } = render(await page(Object.fromEntries(url.searchParams)));
+    expect(gateway.mock.calls.slice(2).map(([call]) => call.path)).toEqual([
+      '/v1/rfqs/RFQ-1',
+      '/v1/rfqs/RFQ-1/evaluation',
+      '/v1/rfqs/RFQ-1/quotations',
+    ]);
+    const table = screen.getByRole('table', { name: 'مقایسه پیشنهادهای رتبه‌دار' });
+    expect(
+      within(table)
+        .getAllByRole('row')
+        .map((row) => Array.from(row.children, (cell) => cell.textContent)),
+    ).toEqual([
+      ['شناسه پیشنهاد', 'QOT-1', 'QOT-2'],
+      ['رتبه نهایی', '۱', '۲'],
+      ['مبلغ کل برای مقدار درخواستی', '۶٬۶۶۶ ریال', '۳٬۳۳۳ ریال'],
+      ['اختلاف با کمترین مبلغ کل', '۳٬۳۳۳ ریال', '۰ ریال'],
+      ['کیفیت کالاQUALITY', 'درجه یک', 'درجه دو'],
+      ['زمان تحویلDELIVERY', 'دو روز', 'سه روز'],
+    ]);
+    expect(container.innerHTML).not.toMatch(/QOT-3|unranked|private-note|ORG-[BCD]|۱٬۱۱۱|۲٬۲۲۲/);
+  });
+
+  it.each([
+    [
+      'sealed',
+      { rfqId: rfq.id, opened: false, count: 1, items: [{ receivedAt: first.receivedAt }] },
+    ],
+    ['missing a finalist', { ...opened, count: 2, items: [first, cheaper] }],
+    ['from another RFQ', { ...opened, rfqId: 'RFQ-2' }],
+  ])('withholds the whole comparison when the review is %s', async (_, review) => {
+    respond(rfq, evaluation, review);
+    const { container } = render(await page());
+    expect(gateway).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(container.textContent).not.toMatch(/درجه|ریال|unranked|private-note/);
+  });
+
+  it.each([
+    ['sealed', { ...rfq, status: 'PUBLISHED', version: 1, closedAt: null }],
+    ['provisional', { ...rfq, status: 'EVALUATING', version: 3 }],
+    ['foreign', { ...rfq, organizationId: 'ORG-B' }],
+  ])('never requests ranks or quotations for a %s RFQ', async (_, detail) => {
+    respond(detail);
+    const { container } = render(await page());
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toMatch(/مقایسه پاسخ‌ها|QOT-|ریال/);
+  });
+
+  it('ignores a comparison link issued for another organization', async () => {
+    respond(rfq);
+    const ctx = pageContext({
+      ...buyer,
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['ORGANIZATION_ADMIN']),
+    });
+    const { container } = render(await page({ ctx, side: 'BUYER', evaluation: 'finalists' }));
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toMatch(/مقایسه پاسخ‌ها|QOT-|ریال/);
+  });
+
+  it('does not open a comparison for a buyer who also holds a supplier role', async () => {
+    jest.mocked(currentSession).mockResolvedValueOnce({
+      ...buyer,
+      accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER']),
+    });
+    await expect(page()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+  });
+});

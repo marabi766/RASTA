@@ -47,7 +47,9 @@ import type { ExtendedPrismaClient } from '../prisma/prisma.service';
  * is that both sides now come from the same clock, so the comparison measures
  * the domain rather than the infrastructure.
  */
-export async function transactionNow(tx: ExtendedPrismaClient): Promise<Date> {
+export async function transactionNow(
+  tx: Pick<ExtendedPrismaClient, '$queryRawUnsafe'>,
+): Promise<Date> {
   const rows = await tx.$queryRawUnsafe<{ now: Date }[]>('SELECT now() AS now');
   const now = rows[0]?.now;
   if (!(now instanceof Date)) {

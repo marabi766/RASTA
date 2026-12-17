@@ -1,19 +1,38 @@
-import { render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import type { ReactNode } from 'react';
 
+import type { DemoMode } from '@/lib/demo-mode';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { formatMoney } from '@/lib/format';
 import { EMPTY_ORDER_COMMAND_FORM } from '@/lib/order-fields';
+import { offerStampField } from '@/lib/place-order-fields';
+import { currentSession } from '@/server/current-session';
+import { callGateway, GatewayRequestError } from '@/server/gateway';
+import type { Offer } from '@/server/marketplace';
+import { drawnOffer, matchesPlacementTerms } from '@/server/offer-stamp';
+import { pageContext, pageHref } from '@/server/page-context';
+import type { WebSession } from '@/server/session';
+import { credentialHeaders } from '@/server/session-organization';
+import { isBoundSubmissionId } from '@/server/submission';
+import { actingAccessToken } from '@/test/session-token';
 import {
   ORDER_COMMAND_FIELD_MAPPING,
   RECEIPT_NOTE_REFUSAL,
+  issueOrderCommand,
   type Order,
+  type OrderDetail,
   type OrderPage,
   type ReadResult,
 } from '@/server/orders';
 
+import ProductOffersPage from '../marketplace/[productId]/page';
+import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
 import { OrdersScreen, formatOrderAmount } from './OrdersScreen';
 import { OrderDetailScreen } from './[id]/OrderDetailScreen';
-import type { OrderCommandFormState } from './[id]/form-state';
+import { submitOrderCommand } from './[id]/actions';
+import OrderDetailPage from './[id]/page';
+import { IDLE_ORDER_COMMAND_FORM, type OrderCommandFormState } from './[id]/form-state';
 import { TEST_CONTEXT } from '@/test/page-context';
 import { withContext } from '@/lib/page-context';
 
@@ -32,6 +51,26 @@ import { withContext } from '@/lib/page-context';
  */
 
 let currentState: OrderCommandFormState = { kind: 'IDLE' };
+
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/orders', () => ({
+  ...jest.requireActual<typeof import('@/server/orders')>('@/server/orders'),
+  issueOrderCommand: jest.fn(),
+}));
+jest.mock('../marketplace/[productId]/place-order-actions', () => ({
+  submitPlaceOrder: jest.fn(),
+}));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
+  callGateway: jest.fn(),
+}));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test',
+    WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
+  }),
+}));
 
 jest.mock('react', () => {
   const actual = jest.requireActual('react');
@@ -79,15 +118,17 @@ const ORDER: Order = {
 
 const ok = (order: Order): ReadResult<Order> => ({ kind: 'OK', data: order });
 
-const renderDetail = (order: Order) =>
-  render(
-    <OrderDetailScreen
-      demoMode="REAL"
-      result={ok(order)}
-      csrfToken={CSRF}
-      mintSubmissionId={mint}
-    />,
-  );
+const detail = (order: Order, isBuyer = false, demoMode: DemoMode = 'SIMULATED') => (
+  <OrderDetailScreen
+    demoMode={demoMode}
+    result={ok(order)}
+    isBuyer={isBuyer}
+    csrfToken={CSRF}
+    mintSubmissionId={mint}
+  />
+);
+
+const renderDetail = (order: Order, isBuyer = false) => render(detail(order, isBuyer));
 
 const formsOffered = () =>
   screen.queryAllByRole('form').map((f) => f.getAttribute('aria-labelledby'));
@@ -110,6 +151,52 @@ describe('a status named like an Object.prototype member (Codex PR-439 r1 F2)', 
 });
 
 describe('one order, two viewers', () => {
+  it('pairs same-name parts with their recorded identifiers and quantities from dispatch to receipt', () => {
+    const first = ORDER.lines[0];
+    const second = {
+      ...first,
+      id: 'OLN_2',
+      productId: 'PRD_2',
+      offerId: 'OFR_7',
+      quantity: 3,
+      lineTotalMinor: '135000000',
+    };
+    const order = { ...ORDER, lines: [first, second], totalAmountMinor: '225000000' };
+    const { rerender } = renderDetail({
+      ...order,
+      status: 'CONFIRMED',
+      fulfilledAt: null,
+      availableActions: ['FULFILL'],
+    });
+
+    function expectParts(): void {
+      const table = within(screen.getByRole('table', { name: 'اقلام سفارش' }));
+      expect(table.getAllByText('فیلتر روغن')).toHaveLength(2);
+      for (const [product, offer, quantity, total] of [
+        ['PRD_1', 'OFR_1', '۲', '۹۰٬۰۰۰٬۰۰۰ ریال'],
+        ['PRD_2', 'OFR_7', '۳', '۱۳۵٬۰۰۰٬۰۰۰ ریال'],
+      ]) {
+        const row = within(table.getByRole('row', { name: (name) => name.includes(product) }));
+        expect(row.getByRole('rowheader')).toHaveAccessibleName(
+          `فیلتر روغن شناسهٔ محصول ${product} شناسهٔ پیشنهاد ${offer}`,
+        );
+        for (const id of [product, offer]) {
+          expect(row.getByText(id, { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+        }
+        expect(row.getByRole('cell', { name: quantity })).toBeVisible();
+        expect(row.getByRole('cell', { name: total })).toBeVisible();
+      }
+    }
+
+    expectParts();
+    expect(formsOffered()).toEqual(['command-FULFILL']);
+    rerender(
+      detail({ ...order, lines: [second, first], availableActions: ['CONFIRM_RECEIPT'] }, true),
+    );
+    expectParts();
+    expect(formsOffered()).toEqual(['command-CONFIRM_RECEIPT']);
+  });
+
   it('shows the buyer the command that releases money, once the goods are delivered', () => {
     renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'] });
 
@@ -141,6 +228,209 @@ describe('one order, two viewers', () => {
 
     renderDetail({ ...atFundsHeld, availableActions: ['RAISE_DISPUTE', 'CANCEL'] });
     expect(formsOffered()).not.toContain('command-CONFIRM');
+  });
+});
+
+describe('recorded times on the buyer’s order', () => {
+  const dispatched: OrderDetail = { ...ORDER, trackingReference: 'TRACK-SAMPLE' };
+  const received = {
+    ...dispatched,
+    status: 'RECEIPT_CONFIRMED',
+    receiptConfirmedAt: '2026-09-22T09:05:00.000Z',
+  };
+  const completed = {
+    ...received,
+    status: 'COMPLETED',
+    completedAt: '2026-09-22T21:40:00.000Z',
+  };
+  const summary = () => within(screen.getByRole('region', { name: 'وضعیت سفارش' }));
+
+  it('keeps tracking, receipt and completion distinct as the same order progresses', () => {
+    const { rerender } = renderDetail(dispatched, true);
+    const dispatch = '۱۴۰۵/۰۶/۳۰ ۱۱:۳۰';
+    const receipt = '۱۴۰۵/۰۶/۳۱ ۱۲:۳۵';
+    const completion = '۱۴۰۵/۰۷/۰۱ ۰۱:۱۰';
+
+    function expectTimes(...expected: string[]): void {
+      expect(summary().getByText('TRACK-SAMPLE')).toBeVisible();
+      expect(
+        summary()
+          .getAllByRole('term')
+          .map((term) => term.textContent),
+      ).toEqual(['ثبت ارسال یا تحویل توسط فروشنده', 'تأیید دریافت توسط خریدار', 'تکمیل سفارش']);
+      expect(
+        summary()
+          .getAllByRole('definition')
+          .map((dd) => dd.textContent),
+      ).toEqual(expected);
+      expect(formsOffered()).toEqual([]);
+    }
+
+    expectTimes(dispatch, 'نامشخص', 'نامشخص');
+    expect(summary().getByText(dispatch)).toHaveAttribute('datetime', dispatched.fulfilledAt);
+    expect(summary().getByText(/این کد به‌معنای تأیید دریافت نیست/)).toBeVisible();
+    expect(summary().getByRole('listitem', { current: 'step' })).toHaveTextContent('تحویل');
+    expect(screen.queryByText(/دریافت تأیید شد|تسویه شد|پرداخت شد/)).toBeNull();
+
+    rerender(detail(received, true));
+    expectTimes(dispatch, receipt, 'نامشخص');
+    expect(summary().getByText(receipt)).toHaveAttribute('datetime', received.receiptConfirmedAt);
+    expect(screen.getByText(/تأیید دریافت به‌معنای تسویه نیست/)).toBeVisible();
+    expect(summary().getByRole('listitem', { current: 'step' })).toHaveTextContent('تأیید دریافت');
+    expect(summary().getByText('تسویه')).toHaveTextContent('پیش رو');
+    expect(screen.queryByText(/تسویه شد|پرداخت شد|سفارش تکمیل شده/)).toBeNull();
+
+    rerender(detail(completed, true));
+    expectTimes(dispatch, receipt, completion);
+    expect(summary().getByText(completion)).toHaveAttribute('datetime', completed.completedAt);
+    expect(summary().getByRole('listitem', { current: 'step' })).toHaveTextContent('پایان');
+    expect(screen.queryByText(/تسویه شد|پرداخت شد/)).toBeNull();
+
+    rerender(detail(completed, false));
+    expect(summary().queryByRole('definition')).toBeNull();
+    expect(summary().queryByText(completion)).toBeNull();
+  });
+
+  it('does not fill gaps from status, neighbouring times or the creation date', () => {
+    renderDetail(
+      { ...ORDER, status: 'COMPLETED', fulfilledAt: null, completedAt: completed.completedAt },
+      true,
+    );
+    expect(summary().getAllByText('نامشخص')).toHaveLength(2);
+    expect(summary().getByText('۱۴۰۵/۰۷/۰۱ ۰۱:۱۰')).toBeVisible();
+    expect(summary().queryByText(/کد رهگیری/)).toBeNull();
+  });
+
+  it('rejects invalid instants as both display values and evidence on a disputed order', () => {
+    renderDetail(
+      {
+        ...ORDER,
+        status: 'DISPUTED',
+        fulfilledAt: '2026-02-30T10:00:00Z',
+        receiptConfirmedAt: '2026-09-22T09:05:00',
+        completedAt: 'invalid-private-text',
+      },
+      true,
+    );
+    expect(summary().getAllByText('نامشخص')).toHaveLength(3);
+    expect(document.body.innerHTML).not.toContain('invalid-private-text');
+    for (const step of ['تحویل', 'تأیید دریافت', 'تسویه', 'پایان']) {
+      expect(summary().getByText(step)).toHaveTextContent('به آن نرسید');
+    }
+  });
+});
+
+describe('buyer follow-up', () => {
+  const next = () => within(screen.getByRole('region', { name: 'اقدام بعدی شما' }));
+
+  it.each([
+    ['PENDING', /منتظر نتیجهٔ نگه‌داشت وجه/],
+    ['FUNDS_HELD', /منتظر پذیرش سفارش/],
+    ['CONFIRMED', /منتظر ارسال کالا/],
+    ['AWAITING_RECEIPT_CONFIRMATION', /در انتظار تأیید دریافت/],
+    ['RECEIPT_CONFIRMED', /وضعیت تسویه را/],
+    ['SETTLING', /تسویه در جریان است/],
+    ['DISPUTED', /منتظر تصمیم اپراتور/],
+    ['CANCELLING', /لغو هنوز نهایی نشده/],
+    ['CANCELLED', /سفارش لغو شده/],
+    ['FAILED', /سفارش ناموفق بود/],
+    ['COMPLETED', /سفارش تکمیل شده/],
+    ['constructor', /راهنمای این مرحله در دسترس نیست/],
+  ] as const)('explains %s without inferring any command', (status, guidance) => {
+    renderDetail({ ...ORDER, status }, true);
+    expect(next().getByText(guidance)).toBeInTheDocument();
+    expect(
+      next().queryByText(/تأیید کنید|اختلاف ثبت کنید|نظر بدهید|پرداخت شد|تسویه شد/),
+    ).toBeNull();
+    expect(next().queryByRole('link')).toBeNull();
+    expect(screen.queryAllByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toHaveLength(
+      status === 'COMPLETED' || status === 'CANCELLED' ? 1 : 0,
+    );
+    expect(formsOffered()).toEqual([]);
+    expect(minted).toBe(0);
+  });
+
+  it.each(['COMPLETED', 'CANCELLED'])(
+    'only links safe %s product paths for the buyer, leaving the historical rows intact',
+    async (status) => {
+      const line = ORDER.lines[0];
+      const order = {
+        ...ORDER,
+        status,
+        lines: [
+          line,
+          { ...line, offerId: 'OFR_2', id: 'OLN_2', productId: '../offers?quantity=2' },
+        ],
+        totalAmountMinor: '180000000',
+      };
+      const { container, rerender } = renderDetail(order);
+      expect(screen.queryByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toBeNull();
+      rerender(detail(order, true));
+      expect(screen.getAllByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toHaveLength(1);
+      const malformed = screen.getByRole('row', { name: /OFR_2/ });
+      expect(within(malformed).queryByRole('link')).toBeNull();
+      expect(malformed).toHaveTextContent('۹۰٬۰۰۰٬۰۰۰ ریال');
+      expect(screen.getByText(/قیمت و موجودی ممکن است تغییر کرده باشد/)).toBeVisible();
+      expect(await axe(container)).toHaveNoViolations();
+    },
+  );
+
+  it('links only to the actual forms and leaves the financial acknowledgement in place', async () => {
+    const { container } = renderDetail(
+      {
+        ...ORDER,
+        availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'],
+      },
+      true,
+    );
+    expect(next().getByText(/فقط پس از دریافت و بررسی اقلام.*اختلاف ثبت کنید/)).toBeInTheDocument();
+    const links = next().getAllByRole<HTMLAnchorElement>('link');
+    expect(links.map((link) => link.hash)).toEqual(formsOffered().map((id) => `#${id}`));
+    for (const link of links) {
+      expect(container.querySelector(link.hash)).toHaveTextContent(link.textContent!);
+    }
+    const receipt = next().getByRole('form', { name: 'تأیید دریافت' });
+    expect(within(receipt).getByRole('checkbox')).toBeRequired();
+    expect(minted).toBe(3);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('does not suggest a dispute when only receipt is offered', () => {
+    renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] }, true);
+    expect(next().getByText(/فقط پس از دریافت/)).toBeInTheDocument();
+    expect(next().queryByText(/اختلاف/)).toBeNull();
+  });
+
+  it('offers feedback only when the completed order still allows a review', () => {
+    renderDetail({ ...ORDER, status: 'COMPLETED', availableActions: ['REVIEW'] }, true);
+    expect(next().getByText(/نظر بدهید/)).toBeInTheDocument();
+    expect(next().getByRole('link', { name: 'ثبت نظر' })).toHaveAttribute(
+      'href',
+      '#command-REVIEW',
+    );
+  });
+
+  it('keeps buyer guidance off the supplier view', () => {
+    renderDetail({ ...ORDER, status: 'CONFIRMED', availableActions: ['FULFILL'] });
+    expect(next().queryByText(/منتظر ارسال کالا/)).toBeNull();
+    expect(next().queryByRole('link')).toBeNull();
+    expect(formsOffered()).toEqual(['command-FULFILL']);
+  });
+
+  it('does not promise settlement from a previous receipt flash during a dispute', () => {
+    render(
+      <OrderDetailScreen
+        isBuyer
+        demoMode="SIMULATED"
+        result={ok({ ...ORDER, status: 'DISPUTED' })}
+        csrfToken={CSRF}
+        mintSubmissionId={mint}
+        done="CONFIRM_RECEIPT"
+      />,
+    );
+    expect(next().getByText(/منتظر تصمیم اپراتور/)).toBeInTheDocument();
+    expect(screen.queryByText(/تسویه با فروشنده آغاز/)).toBeNull();
+    expect(formsOffered()).toEqual([]);
   });
 });
 
@@ -190,6 +480,56 @@ describe('the screen renders what the service sent, and derives nothing', () => 
 });
 
 describe('the command forms', () => {
+  it('keeps the unresolved receipt key even when the page supplies a fresh one', () => {
+    const submissionId = mint();
+    currentState = { kind: 'UNCONFIRMED', correlationId: 'corr-first', submissionId };
+    const { container } = renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] });
+    expect(container.querySelector(`input[name="${SUBMISSION_FIELD}"]`)).toHaveValue(submissionId);
+    expect(screen.getByText(/ممکن است ذخیره شده باشد/)).toBeInTheDocument();
+  });
+
+  it.each([
+    ['', '۱'],
+    ['3', '۳'],
+  ])('focuses the radio entry point for rejected rating "%s"', (rating, label) => {
+    currentState = {
+      kind: 'INVALID',
+      command: 'REVIEW',
+      submissionId: mint(),
+      values: { ...EMPTY_ORDER_COMMAND_FORM, command: 'REVIEW', rating },
+      fieldErrors: { rating: 'امتیاز را بررسی کنید' },
+      message: null,
+    };
+    renderDetail({ ...ORDER, status: 'COMPLETED', availableActions: ['REVIEW'] }, true);
+    expect(screen.getByRole('radio', { name: label })).toHaveFocus();
+    expect(screen.getByRole('group', { name: 'امتیاز' })).toHaveAccessibleDescription(
+      'امتیاز را بررسی کنید',
+    );
+  });
+
+  it.each([true, false])(
+    'focuses the rejected field only while still in the form (%s)',
+    (inside) => {
+      const order: Order = { ...ORDER, availableActions: ['RAISE_DISPUTE'] };
+      const { rerender } = renderDetail(order);
+      const submit = within(screen.getByRole('form')).getByRole('button');
+      const lines = screen.getByRole('group', { name: 'اقلام سفارش' });
+      (inside ? submit : lines).focus();
+      currentState = {
+        kind: 'INVALID',
+        command: 'RAISE_DISPUTE',
+        submissionId: mint(),
+        values: { ...EMPTY_ORDER_COMMAND_FORM, command: 'RAISE_DISPUTE' },
+        fieldErrors: { reason: 'دلیل اختلاف را کامل کنید' },
+        message: null,
+      };
+      rerender(detail(order));
+      const reason = screen.getByLabelText(/دلیل اختلاف/);
+      expect(reason).toHaveAccessibleDescription(/دلیل اختلاف را کامل کنید/);
+      expect(inside ? reason : lines).toHaveFocus();
+    },
+  );
+
   it('asks for an acknowledgement before releasing money', () => {
     renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] });
     expect(screen.getByLabelText('می‌دانم این اقدام بازگشت‌پذیر نیست.')).toBeRequired();
@@ -245,10 +585,10 @@ describe('the command forms', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
-  it('says the provider could not be read and nothing was sent when the action withheld a money command (PR 361 r4)', () => {
+  it('says simulation was unconfirmed and nothing was sent when the action withheld a money command (PR 361 r4)', () => {
     currentState = { kind: 'REFUSED', reason: 'PROVIDER_UNKNOWN' };
     renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] });
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(screen.getByText('درخواست ارسال نشد')).toBeInTheDocument();
     expect(screen.getByText(/فرستاده نشد و چیزی تغییر نکرد/)).toBeInTheDocument();
     expect(screen.queryByText(/این درخواست معتبر شناخته نشد/)).toBeNull();
   });
@@ -282,6 +622,7 @@ describe('the command forms', () => {
     };
     renderDetail({ ...ORDER, status: 'FUNDS_HELD', availableActions: ['CONFIRM'] });
     expect(screen.getByText(/وضعیت سفارش اجازه‌ی این اقدام را نمی‌دهد/)).toBeInTheDocument();
+    expect(within(screen.getByRole('form')).getByRole('heading')).toHaveFocus();
   });
 
   // Q-110: marketplace-service refuses a non-empty receipt note and has nowhere
@@ -349,27 +690,87 @@ describe('the stepper and the amounts', () => {
     expect(screen.getByText(/تسویه متوقف شده/)).toBeInTheDocument();
   });
 
+  it('keeps long mixed-script lines keyboard reachable with distinct, exact rial amounts', () => {
+    const product = 'فیلتر ' + 'AB-12'.repeat(30);
+    renderDetail({
+      ...ORDER,
+      status: 'CANCELLED',
+      cancellationReason: 'کد \u202eSKU-9',
+      totalAmountMinor: '27021597764222979',
+      lines: ORDER.lines.map((line) => ({
+        ...line,
+        productName: '\u202e' + product,
+        quantity: 3,
+        unitPriceMinor: '9007199254740993',
+        lineTotalMinor: '27021597764222979',
+      })),
+    });
+    const lines = screen.getByRole('group', { name: 'اقلام سفارش' });
+    expect(lines).toHaveAttribute('tabindex', '0');
+    lines.focus();
+    expect(lines).toHaveFocus();
+    expect(
+      within(lines).getByRole('rowheader', { name: (name) => name.startsWith(product) }),
+    ).toHaveClass('wrap-anywhere');
+    expect(within(lines).getByText(product, { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+    expect(screen.getByText('کد SKU-9', { selector: 'bdi' })).toHaveAttribute('dir', 'auto');
+    const cells = within(lines).getAllByRole('cell');
+    expect(cells.map((cell) => cell.textContent)).toEqual([
+      '۳',
+      '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال',
+      '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال',
+      '۲۷٬۰۲۱٬۵۹۷٬۷۶۴٬۲۲۲٬۹۷۹ ریال',
+    ]);
+  });
+
   it('formats the total from the string it arrived as, in Persian digits', () => {
     renderDetail(ORDER);
     expect(screen.getAllByText(/۹۰٬۰۰۰٬۰۰۰ ریال/).length).toBeGreaterThan(0);
   });
 
-  it('does not label an unknown currency as rials', () => {
-    renderDetail({
-      ...ORDER,
-      currency: 'XAU',
-      lines: ORDER.lines.map((l) => ({ ...l, currency: 'XAU' })),
-    });
-    expect(screen.queryByText(/ریال/)).toBeNull();
+  it('withholds amounts, actions and placement confirmation for a malformed order', () => {
+    render(
+      <OrderDetailScreen
+        demoMode="REAL"
+        result={{ kind: 'MALFORMED', correlationId: 'corr-1' }}
+        isBuyer
+        placed
+        csrfToken={CSRF}
+        mintSubmissionId={mint}
+      />,
+    );
+    expect(screen.getByText(/این سفارش خوانده نشد/)).toBeInTheDocument();
+    expect(screen.queryByText(/ریال|سفارش ثبت شد/)).toBeNull();
+    expect(formsOffered()).toEqual([]);
+    expect(minted).toBe(0);
   });
 });
 
 describe('an order this viewer may not see', () => {
+  it.each(['NOT_FOUND', 'FORBIDDEN'] as const)('clears the previous order on %s', (kind) => {
+    const { rerender } = renderDetail(ORDER, true);
+    expect(screen.getByText('PRD_1')).toBeVisible();
+    rerender(
+      <OrderDetailScreen
+        demoMode="SIMULATED"
+        result={{ kind }}
+        isBuyer={false}
+        csrfToken={CSRF}
+        mintSubmissionId={mint}
+      />,
+    );
+    expect(screen.queryByText(/PRD_1|OFR_1|فیلتر روغن|ریال/)).toBeNull();
+    expect(formsOffered()).toEqual([]);
+    expect(minted).toBe(0);
+  });
+
   it('says the same thing whether it is absent or not theirs', () => {
     render(
       <OrderDetailScreen
         demoMode="REAL"
         result={{ kind: 'NOT_FOUND' }}
+        isBuyer
+        placed
         csrfToken={CSRF}
         mintSubmissionId={mint}
       />,
@@ -377,6 +778,9 @@ describe('an order this viewer may not see', () => {
     // marketplace-service answers 404 for both precisely so an order's
     // existence cannot be learned by asking for it.
     expect(screen.getByText('سفارشی با این شناسه یافت نشد')).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'اقدام بعدی شما' })).toBeNull();
+    expect(screen.queryByText(/سفارش ثبت شد/)).toBeNull();
+    expect(minted).toBe(0);
   });
 });
 
@@ -384,6 +788,655 @@ describe('the list', () => {
   const page = (items: Order[]): ReadResult<OrderPage> => ({
     kind: 'OK',
     data: { items, nextCursor: null },
+  });
+
+  describe('navigation from the order queue', () => {
+    const id = 'ORD_01K0123456789ABCDEFGHJKMNP';
+    const buyer: WebSession = {
+      subject: 'USR_TEST',
+      username: 'test',
+      organizationId: ORDER.buyerOrganizationId,
+      accessToken: actingAccessToken(ORDER.buyerOrganizationId, ['PROCUREMENT_USER']),
+      accessTokenExpiresAt: 2_000_000_000,
+      refreshToken: 'test-refresh',
+      csrfToken: CSRF,
+      issuedAt: 1_900_000_000,
+    };
+    const supplier = {
+      ...buyer,
+      organizationId: ORDER.supplierOrganizationId,
+      accessToken: actingAccessToken(ORDER.supplierOrganizationId, ['SUPPLIER']),
+    };
+    const gateway = jest.mocked(callGateway);
+    const disclosure = { data: { simulated: true }, correlationId: 'disclosure-test' };
+    const lookup = () => screen.getByRole('textbox', { name: 'شناسهٔ سفارش' });
+    const open = { name: 'مشاهدهٔ سفارش' };
+
+    beforeEach(() => {
+      gateway.mockReset();
+      jest.mocked(currentSession).mockReset();
+    });
+
+    async function followLookup(session: WebSession, role: 'BUYER' | 'SUPPLIER'): Promise<void> {
+      const filters = { role, status: 'CONFIRMED', cursor: 'ORD_PREV' };
+      const query = { ...filters, context: pageContext(session) };
+      const { rerender } = render(
+        <OrdersScreen result={page([])} query={query} demoMode="SIMULATED" />,
+      );
+      fireEvent.change(lookup(), { target: { value: ` ${id} ` } });
+      const link = screen.getByRole('link', open);
+      expect(link).toHaveAttribute('href', pageHref(session, `/orders/${id}`, filters));
+      rerender(await followDetail(session, link));
+    }
+
+    async function followDetail(session: WebSession, link: HTMLElement): Promise<ReactNode> {
+      expect(gateway).not.toHaveBeenCalled();
+
+      jest.mocked(currentSession).mockResolvedValueOnce(session);
+      const target = new URL(link.getAttribute('href') ?? '', 'http://portal.test');
+      const detailPage = await OrderDetailPage({
+        params: Promise.resolve({ id: target.pathname.slice('/orders/'.length) }),
+        searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+      });
+      const [[request]] = gateway.mock.calls;
+      expect(request.path).toBe(`/v1/orders/${id}`);
+      expectTenantReads(session);
+      const { children } = detailPage.props as { children: ReactNode };
+      return children;
+    }
+
+    function expectTenantReads(session: WebSession): void {
+      for (const [read] of gateway.mock.calls) {
+        expect(read.method ?? 'GET').toBe('GET');
+        expect(credentialHeaders(read.credential)).toEqual({
+          authorization: `Bearer ${session.accessToken}`,
+          'x-organization-id': session.organizationId,
+        });
+      }
+    }
+
+    it('waits for cancellation, then compares each line at current prices without replaying checkout', async () => {
+      const first = ORDER.lines[0];
+      const second = {
+        ...first,
+        id: 'OLN_2',
+        productId: 'PRD_2',
+        productName: 'تسمه دینام',
+        offerId: 'OFR_2',
+        quantity: 3,
+        lineTotalMinor: '135000000',
+      };
+      const held: Order = {
+        ...ORDER,
+        id,
+        supplierOrganizationId: 'ORG-SELLER',
+        status: 'FUNDS_HELD',
+        confirmedAt: null,
+        fulfilledAt: null,
+        lines: [first, second],
+        totalAmountMinor: '225000000',
+        availableActions: ['CANCEL'],
+      };
+      async function view(order: Order): Promise<void> {
+        cleanup();
+        gateway
+          .mockClear()
+          .mockResolvedValueOnce({ data: order, correlationId: 'order-test' })
+          .mockResolvedValueOnce({
+            data: { items: [], nextCursor: null },
+            correlationId: 'returns-test',
+          })
+          .mockResolvedValueOnce(disclosure);
+        await followLookup(buyer, 'BUYER');
+      }
+
+      await view(held);
+      const cancel = screen.getByRole<HTMLFormElement>('form', { name: 'لغو سفارش' });
+      const reason = 'تعداد مورد نیاز تغییر کرده است';
+      fireEvent.change(within(cancel).getByRole('textbox'), { target: { value: reason } });
+      const acknowledgement = within(cancel).getByRole('checkbox');
+      expect(acknowledgement).toBeRequired();
+      expect(acknowledgement).not.toBeChecked();
+      fireEvent.click(acknowledgement);
+      const cancellation = new FormData(cancel);
+      jest.mocked(currentSession).mockResolvedValueOnce(buyer);
+      gateway.mockResolvedValueOnce(disclosure);
+      jest.mocked(issueOrderCommand).mockResolvedValueOnce({
+        kind: 'CREATED',
+        data: { id },
+        correlationId: 'cancel-test',
+      });
+      await expect(submitOrderCommand(id, IDLE_ORDER_COMMAND_FORM, cancellation)).rejects.toThrow(
+        'NEXT_REDIRECT',
+      );
+      expect(issueOrderCommand).toHaveBeenCalledWith(
+        buyer,
+        id,
+        { command: 'CANCEL', body: { reason } },
+        cancellation.get(SUBMISSION_FIELD),
+      );
+
+      const pending: Order = {
+        ...held,
+        status: 'CANCELLING',
+        cancellationReason: reason,
+        availableActions: [],
+      };
+      await view(pending);
+      const compare = { name: /مقایسهٔ پیشنهادهای فعلی/ };
+      expect(screen.queryByRole('link', compare)).toBeNull();
+      await view({ ...pending, status: 'CANCELLED', cancelledAt: '2026-09-20T08:00:00.000Z' });
+      expect(formsOffered()).toEqual([]);
+      expect(screen.getByText(/برای خرید دوباره/)).toBeVisible();
+      const links = screen.getAllByRole<HTMLAnchorElement>('link', compare);
+      expect(links).toHaveLength(held.lines.length);
+      held.lines.forEach((line, index) => {
+        expect(links[index]).toHaveAccessibleName(expect.stringContaining(line.productId));
+        expect(links[index]).toHaveAttribute('referrerpolicy', 'no-referrer');
+        expect(links[index]).toHaveAttribute(
+          'href',
+          pageHref(buyer, `/marketplace/${line.productId}`, {
+            sort: 'PRICE_ASC',
+            quantity: String(line.quantity),
+          }),
+        );
+        expect(links[index].closest('tr')).toHaveTextContent(formatMoney(line.lineTotalMinor));
+      });
+
+      const target = new URL(links[1].href);
+      async function followComparison(session: WebSession): Promise<void> {
+        jest.mocked(currentSession).mockResolvedValueOnce(session);
+        const offers = await ProductOffersPage({
+          params: Promise.resolve({ productId: target.pathname.slice('/marketplace/'.length) }),
+          searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+        });
+        cleanup();
+        render(<>{(offers.props as { children: ReactNode }).children}</>);
+      }
+      gateway.mockClear();
+      await followComparison(supplier);
+      expect(gateway).not.toHaveBeenCalled();
+      expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+      expect(document.getElementsByName(SUBMISSION_FIELD)).toHaveLength(0);
+
+      const repriced: Offer = {
+        id: second.offerId,
+        productId: second.productId,
+        supplierOrganizationId: held.supplierOrganizationId,
+        unitPriceMinor: '73000',
+        currency: 'IRR',
+        availableQuantity: 6,
+        leadTimeDays: 5,
+        minimumQuantity: 1,
+        version: 7,
+        supplierQualification: 'QUALIFIED',
+      };
+      const product = {
+        id: second.productId,
+        sku: 'SKU-2',
+        name: second.productName,
+        category: 'PARTS',
+        kind: 'GOOD',
+        unit: 'عدد',
+      };
+      const seller = {
+        id: 'SUP_1',
+        organizationId: held.supplierOrganizationId,
+        displayName: 'بازرگانی البرز',
+        status: 'ACTIVE',
+        capabilities: ['GOODS_SUPPLY'],
+        qualifiedFor: ['GOODS_SUPPLY'],
+        registeredAt: '2026-08-01T08:00:00.000Z',
+      };
+      gateway
+        .mockResolvedValueOnce({ data: product, correlationId: 'product' })
+        .mockResolvedValueOnce({ data: { items: [repriced] }, correlationId: 'offers' })
+        .mockResolvedValueOnce(disclosure)
+        .mockResolvedValueOnce({
+          data: { items: [seller], nextCursor: null, hasMore: false },
+          correlationId: 'directory',
+        });
+      await followComparison(buyer);
+      const path = `/v1/products/${second.productId}`;
+      expect(gateway.mock.calls.slice(0, 2).map(([read]) => read.path)).toEqual([
+        path,
+        `${path}/offers?sort=PRICE_ASC`,
+      ]);
+      const form = screen.getByRole<HTMLFormElement>('form', { name: 'ثبت سفارش' });
+      expect(screen.getByText(/پولی جابه‌جا نمی‌شود/)).toBeVisible();
+      const onSubmit = jest.fn();
+      form.addEventListener('submit', onSubmit);
+      const submit = within(form).getByRole('button', { name: 'ثبت سفارش' });
+      expect(within(form).getByRole('textbox')).toHaveValue('3');
+      expect(within(form).getByRole('combobox')).toHaveValue('');
+      expect(submit).toBeDisabled();
+      fireEvent.click(within(screen.getByRole('table')).getByRole('button'));
+      expect(within(form).getByRole('combobox')).toHaveValue(second.offerId);
+      expect(form).toHaveTextContent(formatMoney(219000n));
+      expect(form).not.toHaveTextContent(formatMoney(second.unitPriceMinor));
+      const fields = new FormData(form);
+      expect(fields.get(CSRF_FIELD)).toBe(buyer.csrfToken);
+      expect(fields.get(SUBMISSION_FIELD)).not.toBe(cancellation.get(SUBMISSION_FIELD));
+      expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), buyer)).toBe(true);
+      expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), supplier)).toBe(false);
+      const stamp = drawnOffer(buyer, fields.get(offerStampField(second.offerId)), second.offerId);
+      expect(matchesPlacementTerms(buyer, stamp!, repriced)).toBe(true);
+      expect(
+        matchesPlacementTerms(buyer, stamp!, {
+          ...repriced,
+          unitPriceMinor: second.unitPriceMinor,
+        }),
+      ).toBe(false);
+      expect(submit).toBeEnabled();
+      expect(onSubmit).not.toHaveBeenCalled();
+      expect(submitPlaceOrder).not.toHaveBeenCalled();
+      expect(issueOrderCommand).toHaveBeenCalledTimes(1);
+      expectTenantReads(buyer);
+    });
+
+    it('pairs each supplier confirmation with its own recorded same-name parts and amounts', () => {
+      const first = ORDER.lines[0];
+      const second = {
+        ...first,
+        id: 'OLN_2',
+        productId: 'PRD_2',
+        offerId: 'OFR_7',
+        quantity: 3,
+        lineTotalMinor: '135000000',
+      };
+      const third = {
+        ...first,
+        id: 'OLN_3',
+        offerId: 'OFR_8',
+        quantity: 12,
+        unitPriceMinor: '40000000',
+        lineTotalMinor: '480000000',
+      };
+      const held: Order = {
+        ...ORDER,
+        status: 'FUNDS_HELD',
+        confirmedAt: null,
+        fulfilledAt: null,
+        availableActions: ['CONFIRM'],
+      };
+      const filters = { role: 'SUPPLIER', status: held.status, cursor: 'ORD_PREV' } as const;
+      render(
+        <OrdersScreen
+          demoMode="UNKNOWN"
+          result={page([
+            { ...held, lines: [first, second], totalAmountMinor: '225000000' },
+            { ...held, id, lines: [third], totalAmountMinor: third.lineTotalMinor },
+          ])}
+          query={{ ...filters, context: pageContext(supplier) }}
+        />,
+      );
+
+      function review(orderId: string): HTMLElement[] {
+        const title = screen.getByRole('link', { name: `سفارش ${orderId}` });
+        const row = within(title.closest('li')!);
+        const summary = row.getByText('بررسی اقلام پیش از پذیرش سفارش', { selector: 'summary' });
+        expect(summary).toHaveAccessibleDescription(`سفارش ${orderId}`);
+        const confirm = row.getByRole('link', { name: 'پذیرش سفارش' });
+        expect(confirm).toHaveAccessibleDescription(`سفارش ${orderId}`);
+        expect(confirm).toHaveAttribute(
+          'href',
+          `${pageHref(supplier, `/orders/${orderId}`, filters)}#command-CONFIRM`,
+        );
+        return within(summary.closest('details')!).getAllByRole('listitem');
+      }
+
+      const one = review(held.id);
+      const two = review(id);
+      expect(one).toHaveLength(2);
+      expect(two).toHaveLength(1);
+      expectLine(one[0]!, first, '۲', '۹۰٬۰۰۰٬۰۰۰ ریال');
+      expectLine(one[1]!, second, '۳', '۱۳۵٬۰۰۰٬۰۰۰ ریال');
+      expectLine(two[0]!, third, '۱۲', '۴۸۰٬۰۰۰٬۰۰۰ ریال');
+      expect(screen.getByText(/نمایش مبلغ به معنی تأیید پرداخت نیست/)).toBeVisible();
+      expect(screen.queryByText('فهرست اقلام برای ارسال')).toBeNull();
+      expect(screen.queryByRole('link', { name: 'ثبت تحویل' })).toBeNull();
+      expect(document.querySelector('form')).toBeNull();
+    });
+
+    it('checks a multi-line delivery before explicit receipt or dispute on the same queue page', async () => {
+      const first = ORDER.lines[0];
+      const second = {
+        ...first,
+        id: 'OLN_2',
+        productName: 'تسمه دینام',
+        productId: 'PRD_2',
+        offerId: 'OFR_2',
+        quantity: 12,
+        lineTotalMinor: '540000000',
+      };
+      const delivery: Order = {
+        ...ORDER,
+        id,
+        lines: [first, second],
+        totalAmountMinor: '630000000',
+        availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'],
+      };
+      const filters = { role: 'BUYER', status: delivery.status, cursor: 'ORD_PREV' } as const;
+      const { rerender } = render(
+        <OrdersScreen
+          demoMode="SIMULATED"
+          result={page([ORDER, delivery])}
+          query={{ ...filters, context: pageContext(buyer) }}
+        />,
+      );
+      const title = screen.getByRole('link', { name: `سفارش ${id}` });
+      const row = within(title.closest('li')!);
+      const summary = row.getByText('مقایسهٔ اقلام دریافتی با سفارش', { selector: 'summary' });
+      expect(summary).toHaveAccessibleDescription(`سفارش ${id}`);
+      const items = within(summary.closest('details')!).getAllByRole('listitem');
+      expect(items).toHaveLength(2);
+      expectLine(items[0]!, first, '۲');
+      expectLine(items[1]!, second, '۱۲');
+      expect(screen.getAllByText(first.productName)).toHaveLength(1);
+      expect(document.querySelector('form')).toBeNull();
+      const detailHref = pageHref(buyer, `/orders/${id}`, filters);
+      const confirm = row.getByRole('link', { name: 'تأیید دریافت' });
+      const dispute = row.getByRole('link', { name: 'ثبت اختلاف' });
+      expect(confirm).toHaveAttribute('href', `${detailHref}#command-CONFIRM_RECEIPT`);
+      expect(dispute).toHaveAttribute('href', `${detailHref}#command-RAISE_DISPUTE`);
+      expect(row.queryByText(/در جزئیات سفارش: ثبت اختلاف/)).toBeNull();
+
+      gateway
+        .mockResolvedValueOnce({ data: delivery, correlationId: 'order-test' })
+        .mockResolvedValueOnce({
+          data: { items: [], nextCursor: null },
+          correlationId: 'returns-test',
+        })
+        .mockResolvedValueOnce(disclosure);
+      rerender(await followDetail(buyer, confirm));
+      expect(screen.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' })).toHaveAttribute(
+        'href',
+        pageHref(buyer, '/orders', filters),
+      );
+      const receipt = screen.getByRole<HTMLFormElement>('form', { name: 'تأیید دریافت' });
+      const issue = screen.getByRole<HTMLFormElement>('form', { name: 'ثبت اختلاف' });
+      expect(document.getElementById('command-CONFIRM_RECEIPT')?.closest('form')).toBe(receipt);
+      expect(document.getElementById('command-RAISE_DISPUTE')?.closest('form')).toBe(issue);
+      expect(within(issue).getByRole('textbox', { name: /دلیل اختلاف/ })).toBeRequired();
+      const ack = within(receipt).getByRole('checkbox');
+      expect(ack).toBeRequired();
+      expect(ack).not.toBeChecked();
+      expect(receipt.checkValidity()).toBe(false);
+      fireEvent.click(ack);
+      expect(receipt.checkValidity()).toBe(true);
+      const fields = new FormData(receipt);
+      expect(fields.get('acknowledge')).toBe('yes');
+      expect(fields.get('command')).toBe('CONFIRM_RECEIPT');
+      expect(fields.get(CSRF_FIELD)).toBe(CSRF);
+      expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), buyer)).toBe(true);
+      expect(fields.get('orderQueue')).toBeTruthy();
+      const disputeFields = new FormData(issue);
+      expect(disputeFields.get('orderQueue')).toBe(fields.get('orderQueue'));
+      expect(disputeFields.get('command')).toBe('RAISE_DISPUTE');
+      expect(disputeFields.get(CSRF_FIELD)).toBe(CSRF);
+      expect(isBoundSubmissionId(disputeFields.get(SUBMISSION_FIELD), buyer)).toBe(true);
+      expect(disputeFields.get(SUBMISSION_FIELD)).not.toBe(fields.get(SUBMISSION_FIELD));
+    });
+
+    it.each(['BUYER', 'SUPPLIER'] as const)(
+      'opens an off-page dispatched order from the %s queue with only authorized controls',
+      async (role) => {
+        const session = role === 'BUYER' ? buyer : supplier;
+        const availableActions = role === 'BUYER' ? ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'] : [];
+        gateway
+          .mockResolvedValueOnce({
+            data: { ...ORDER, id, availableActions },
+            correlationId: 'order-test',
+          })
+          .mockResolvedValueOnce({
+            data: { items: [], nextCursor: null },
+            correlationId: 'returns-test',
+          })
+          .mockResolvedValueOnce(disclosure);
+        await followLookup(session, role);
+        expect(screen.getByText(id)).toBeVisible();
+        expect(screen.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' })).toHaveAttribute(
+          'href',
+          pageHref(session, '/orders', { role, status: 'CONFIRMED', cursor: 'ORD_PREV' }),
+        );
+        if (role === 'SUPPLIER') {
+          expect(formsOffered()).toEqual([]);
+          return;
+        }
+        const receipt = screen.getByRole<HTMLFormElement>('form', { name: 'تأیید دریافت' });
+        const acknowledgment = within(receipt).getByRole('checkbox');
+        expect(acknowledgment).toBeRequired();
+        expect(acknowledgment).not.toBeChecked();
+        const form = new FormData(receipt);
+        expect(form.get(CSRF_FIELD)).toBe(CSRF);
+        expect(isBoundSubmissionId(form.get(SUBMISSION_FIELD), buyer)).toBe(true);
+        expect(isBoundSubmissionId(form.get(SUBMISSION_FIELD), supplier)).toBe(false);
+        expect(form.get('orderQueue')).toBeTruthy();
+        expect(form.get('command')).toBe('CONFIRM_RECEIPT');
+      },
+    );
+
+    it('clears the lookup before rendering another organization’s queue', () => {
+      const queue = (session: WebSession) => (
+        <OrdersScreen
+          result={page([])}
+          query={{ role: 'BUYER', context: pageContext(session) }}
+          demoMode="REAL"
+        />
+      );
+      const { rerender } = render(queue(buyer));
+      fireEvent.change(lookup(), { target: { value: id } });
+      expect(screen.getByRole('link', open)).toBeVisible();
+      rerender(queue(supplier));
+      expect(lookup()).toHaveValue('');
+      expect(screen.queryByRole('link', open)).toBeNull();
+      fireEvent.click(screen.getByRole('button', open));
+      expect(lookup()).toHaveAttribute('aria-invalid', 'true');
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      '',
+      'ORD_1',
+      id.replace('ORD_', 'OFR_'),
+      id.replace('K', 'I'),
+      `${id}0`,
+      `${id}/..`,
+      `${id}?ctx=other`,
+    ])('rejects malformed input %j without leaving the previous link active', (value) => {
+      render(
+        <OrdersScreen
+          result={page([ORDER])}
+          query={{ role: 'BUYER', context: TEST_CONTEXT }}
+          demoMode="REAL"
+        />,
+      );
+      fireEvent.change(lookup(), { target: { value: id } });
+      expect(screen.getByRole('link', open)).toBeVisible();
+      fireEvent.change(lookup(), { target: { value } });
+      fireEvent.keyDown(lookup(), { key: 'Enter' });
+      expect(lookup()).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.queryByRole('link', open)).toBeNull();
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it.each(['absent', 'misrouted'])('conceals a foreign order when %s', async (response) => {
+      if (response === 'absent') {
+        gateway.mockRejectedValueOnce(new GatewayRequestError(404, 'missing-test'));
+      } else {
+        gateway.mockResolvedValueOnce({
+          data: {
+            ...ORDER,
+            id,
+            buyerOrganizationId: 'ORG_OTHER',
+            availableActions: ['CONFIRM_RECEIPT'],
+          },
+          correlationId: 'misrouted-test',
+        });
+      }
+      gateway.mockResolvedValueOnce(disclosure);
+      await followLookup(buyer, 'BUYER');
+      expect(gateway.mock.calls.map(([read]) => read.path)).toEqual([
+        `/v1/orders/${id}`,
+        '/v1/wallets/provider/disclosure',
+      ]);
+      if (response === 'absent')
+        expect(screen.getByText('سفارشی با این شناسه یافت نشد')).toBeVisible();
+      expect(document.body).not.toHaveTextContent(id);
+      expect(document.body).not.toHaveTextContent('فیلتر روغن');
+      expect(document.body).not.toHaveTextContent(
+        formatOrderAmount(ORDER.totalAmountMinor, ORDER.currency),
+      );
+      expect(formsOffered()).toEqual([]);
+    });
+  });
+
+  function expectLine(
+    item: HTMLElement,
+    line: Order['lines'][number],
+    quantity: string,
+    amount?: string,
+  ): void {
+    const part = within(item);
+    expect(part.getByText(line.productName, { selector: 'bdi' })).toBeVisible();
+    expect(part.getByText('شناسهٔ محصول')).toHaveTextContent(`شناسهٔ محصول ${line.productId}`);
+    expect(part.getByText('شناسهٔ پیشنهاد')).toHaveTextContent(`شناسهٔ پیشنهاد ${line.offerId}`);
+    expect(part.getByText(`تعداد: ${quantity}`)).toBeVisible();
+    if (amount) {
+      expect(part.getByText(amount, { selector: 'bdi' })).toBeVisible();
+    } else {
+      expect(item).not.toHaveTextContent(/ریال/);
+    }
+  }
+
+  it.each([
+    ['BUYER', 'FUNDS_HELD', ['CONFIRM']],
+    ['SUPPLIER', 'FUNDS_HELD', []],
+    ['SUPPLIER', 'CONFIRMED', ['CONFIRM']],
+  ] as const)('hides confirmation and its review for %s in %s with %j', (role, status, actions) => {
+    render(
+      <OrdersScreen
+        demoMode="SIMULATED"
+        result={page([{ ...ORDER, status, availableActions: [...actions] }])}
+        query={{ context: TEST_CONTEXT, role }}
+      />,
+    );
+    expect(screen.queryByRole('link', { name: 'پذیرش سفارش' })).toBeNull();
+    expect(screen.queryByText('بررسی اقلام پیش از پذیرش سفارش')).toBeNull();
+    expect(screen.queryByText(ORDER.lines[0].productId)).toBeNull();
+    expect(screen.queryByText(ORDER.lines[0].offerId)).toBeNull();
+  });
+
+  it('keeps each supplier picking list and delivery shortcut with its own order', () => {
+    const first = ORDER.lines[0];
+    const dispatch: Order = {
+      ...ORDER,
+      status: 'CONFIRMED',
+      fulfilledAt: null,
+      availableActions: ['FULFILL'],
+    };
+    const second = {
+      ...first,
+      id: 'OLN_2',
+      productName: 'فیلتر روغن موتور',
+      productId: 'PRD_2',
+      offerId: 'OFR_7',
+      quantity: 3,
+      lineTotalMinor: '135000000',
+    };
+    const third = { ...first, id: 'OLN_3', quantity: 12, lineTotalMinor: '540000000' };
+    render(
+      <OrdersScreen
+        demoMode="UNKNOWN"
+        result={page([
+          { ...dispatch, lines: [first, second], totalAmountMinor: '225000000' },
+          { ...dispatch, id: 'ORD_2', lines: [third], totalAmountMinor: third.lineTotalMinor },
+        ])}
+        query={{ context: TEST_CONTEXT, role: 'SUPPLIER' }}
+      />,
+    );
+
+    function pickingSummary(id: string): HTMLElement {
+      const title = screen.getByRole('link', { name: `سفارش ${id}` });
+      const row = within(title.closest('li')!);
+      expect(row.getByRole('link', { name: 'ثبت تحویل' })).toHaveAttribute(
+        'href',
+        withContext(TEST_CONTEXT, `/orders/${id}?role=SUPPLIER#command-FULFILL`),
+      );
+      const summary = row.getByText('فهرست اقلام برای ارسال', { selector: 'summary' });
+      expect(summary).toHaveAccessibleDescription(`سفارش ${id}`);
+      return summary;
+    }
+
+    const one = pickingSummary('ORD_1');
+    const two = pickingSummary('ORD_2');
+    expect(one.closest('details')).not.toHaveAttribute('open');
+    fireEvent.click(one);
+    expect(two.closest('details')).not.toHaveAttribute('open');
+    fireEvent.click(two);
+    const items = within(one.closest('details')!).getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    expectLine(items[0]!, first, '۲');
+    expectLine(items[1]!, second, '۳');
+    expectLine(within(two.closest('details')!).getByRole('listitem'), third, '۱۲');
+    fireEvent.click(one);
+    expect(one.closest('details')).not.toHaveAttribute('open');
+    expect(two.closest('details')).toHaveAttribute('open');
+    expect(document.querySelector('form')).toBeNull();
+  });
+
+  it.each([
+    ['BUYER', 'CONFIRMED', ['FULFILL']],
+    ['SUPPLIER', 'CONFIRMED', []],
+    ['SUPPLIER', 'AWAITING_RECEIPT_CONFIRMATION', ['CONFIRM_RECEIPT']],
+  ] as const)('omits dispatch details for %s in %s with %j', (role, status, actions) => {
+    render(
+      <OrdersScreen
+        demoMode="SIMULATED"
+        result={page([{ ...ORDER, status, availableActions: [...actions] }])}
+        query={{ context: TEST_CONTEXT, role }}
+      />,
+    );
+    expect(screen.queryByRole('link', { name: 'ثبت تحویل' })).toBeNull();
+    expect(screen.queryByText('فهرست اقلام برای ارسال')).toBeNull();
+    expect(screen.queryByText(ORDER.lines[0].productName)).toBeNull();
+  });
+
+  it('keeps receipt available without suggesting an unauthorized dispute', () => {
+    render(
+      <OrdersScreen
+        demoMode="SIMULATED"
+        result={page([{ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] }])}
+        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+      />,
+    );
+    const row = within(screen.getByRole('link', { name: 'سفارش ORD_1' }).closest('li')!);
+    expect(row.getByText(ORDER.lines[0].productName)).toBeVisible();
+    expect(row.getByRole('link', { name: 'تأیید دریافت' })).toBeVisible();
+    expect(row.queryByText(/اختلاف/)).toBeNull();
+  });
+
+  it.each([
+    { status: 'CONFIRMED' },
+    { status: 'DISPUTED' },
+    { status: 'COMPLETED' },
+    { openDisputeId: 'DSP_TEST' },
+    { receiptConfirmedAt: '2026-09-22T08:00:00.000Z' },
+  ])('does not trust stale receipt actions with %j', (state) => {
+    const order: Order = {
+      ...ORDER,
+      ...state,
+      availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'],
+    };
+    render(
+      <OrdersScreen
+        demoMode="SIMULATED"
+        result={page([order])}
+        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+      />,
+    );
+    expect(document.querySelector('a[href*="#command-"], details')).toBeNull();
+    expect(screen.queryByText(ORDER.lines[0].productName)).toBeNull();
   });
 
   it('marks the side being shown, and links to the other', () => {
@@ -401,27 +1454,121 @@ describe('the list', () => {
     );
   });
 
-  it('flags an order waiting on this viewer, without offering the action here', () => {
+  it.each([
+    ['SIMULATED', 'BUYER', ['CONFIRM', 'FULFILL']],
+    ['SIMULATED', 'SUPPLIER', ['CONFIRM_RECEIPT', 'RAISE_DISPUTE']],
+    ['SIMULATED', 'BUYER', ['RAISE_DISPUTE']],
+    ['SIMULATED', 'BUYER', []],
+    ['SIMULATED', 'SUPPLIER', []],
+    ['REAL', 'BUYER', ['CONFIRM_RECEIPT', 'CANCEL', 'RAISE_DISPUTE']],
+    ['UNKNOWN', 'BUYER', ['CONFIRM_RECEIPT', 'CANCEL', 'RAISE_DISPUTE']],
+  ] as const)('withholds shortcuts in %s for %s with %j', (demoMode, role, actions) => {
     render(
       <OrdersScreen
-        demoMode="REAL"
-        result={page([{ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] }])}
-        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+        demoMode={demoMode}
+        result={page([{ ...ORDER, availableActions: [...actions] }])}
+        query={{ context: TEST_CONTEXT, role }}
       />,
     );
-    expect(screen.getByText('اقدامی از سوی شما لازم است')).toBeInTheDocument();
-    expect(screen.queryAllByRole('form')).toHaveLength(0);
+    expect(document.querySelector('a[href*="#command-"]')).toBeNull();
+    expect(screen.queryByText(ORDER.lines[0].productName)).toBeNull();
+    expect(screen.queryByText('مقایسهٔ اقلام دریافتی با سفارش')).toBeNull();
+    if (role === 'SUPPLIER') expect(screen.queryByText(/ثبت اختلاف/)).toBeNull();
+    expect(screen.queryByText(/پذیرش سفارش|ثبت تحویل|تأیید دریافت$|لغو سفارش/)).toBeNull();
+    if (demoMode !== 'SIMULATED')
+      expect(screen.getByText(/در جزئیات سفارش: ثبت اختلاف/)).toBeVisible();
   });
 
-  it('tells an empty supplier list from an empty buyer list', () => {
+  it.each([
+    ['REAL', 'FUNDS_HELD', 'CONFIRM', 'پذیرش سفارش'],
+    ['UNKNOWN', 'CONFIRMED', 'FULFILL', 'ثبت تحویل'],
+  ] as const)('keeps supplier navigation available in %s', (demoMode, status, command, name) => {
+    const order = { ...ORDER, id: 'ORD_1#2?', status, availableActions: [command] };
     render(
       <OrdersScreen
-        demoMode="REAL"
-        result={page([])}
+        demoMode={demoMode}
+        result={page([order])}
         query={{ context: TEST_CONTEXT, role: 'SUPPLIER' }}
       />,
     );
-    expect(screen.getByText('هنوز سفارشی به این سازمان داده نشده است.')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name })).toHaveAttribute(
+      'href',
+      withContext(TEST_CONTEXT, `/orders/ORD_1%232%3F?role=SUPPLIER#command-${command}`),
+    );
+    expect(document.querySelector('form')).toBeNull();
+  });
+
+  describe.each([
+    ['BUYER', 'این سازمان هنوز سفارشی ثبت نکرده است.'],
+    ['SUPPLIER', 'هنوز سفارشی به این سازمان داده نشده است.'],
+  ] as const)('empty %s list', (role, initialMessage) => {
+    const query = { context: TEST_CONTEXT, role };
+
+    it('keeps the original message on the unfiltered first page', () => {
+      render(<OrdersScreen demoMode="REAL" result={page([])} query={query} />);
+      const empty = within(screen.getByRole('status'));
+      expect(empty.getByText('سفارشی نیست')).toBeInTheDocument();
+      expect(empty.getByText(initialMessage)).toBeInTheDocument();
+      expect(empty.queryByRole('link')).toBeNull();
+    });
+
+    it.each([undefined, 'COMPLETED'])('returns to page one with status %s', (status) => {
+      render(
+        <OrdersScreen
+          demoMode="REAL"
+          result={page([])}
+          query={{ ...query, cursor: 'sample-cursor', status }}
+        />,
+      );
+      const empty = within(screen.getByRole('status'));
+      expect(empty.getByText('در این صفحه سفارشی نیست')).toBeInTheDocument();
+      expect(empty.queryByText(initialMessage)).toBeNull();
+      expect(empty.getByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toHaveAttribute(
+        'href',
+        withContext(TEST_CONTEXT, `/orders?role=${role}${status ? '&status=COMPLETED' : ''}`),
+      );
+    });
+
+    it('clears only the status on a filtered first page', () => {
+      render(
+        <OrdersScreen demoMode="REAL" result={page([])} query={{ ...query, status: 'FAILED' }} />,
+      );
+      const empty = within(screen.getByRole('status'));
+      expect(empty.getByText('سفارشی با این وضعیت پیدا نشد')).toBeInTheDocument();
+      expect(empty.queryByText(initialMessage)).toBeNull();
+      expect(empty.getByRole('link', { name: 'حذف فیلتر وضعیت' })).toHaveAttribute(
+        'href',
+        withContext(TEST_CONTEXT, `/orders?role=${role}`),
+      );
+    });
+  });
+
+  it.each([
+    [{ kind: 'FORBIDDEN' }, 'فهرست سفارش‌های این سازمان در اختیار شما نیست.'],
+    [{ kind: 'NOT_FOUND' }, 'این نشست سازمان فعالی ندارد.'],
+    [
+      { kind: 'UNAVAILABLE', status: 503, correlationId: 'sample-unavailable' },
+      'فهرست سفارش‌ها خوانده نشد. کمی بعد دوباره تلاش کنید.',
+    ],
+    [
+      { kind: 'MALFORMED', correlationId: 'sample-malformed' },
+      'فهرست سفارش‌ها خوانده نشد. کمی بعد دوباره تلاش کنید.',
+    ],
+  ] as const)('keeps %j separate from empty results', (result, message) => {
+    render(
+      <OrdersScreen
+        demoMode="REAL"
+        result={result}
+        query={{
+          context: TEST_CONTEXT,
+          role: 'SUPPLIER',
+          cursor: 'sample-cursor',
+          status: 'FAILED',
+        }}
+      />,
+    );
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /بازگشت به صفحهٔ اول|حذف فیلتر وضعیت/ })).toBeNull();
   });
 });
 
@@ -430,7 +1577,7 @@ describe('an order that was just placed', () => {
     const { container } = render(
       <OrderDetailScreen
         demoMode="REAL"
-        result={ok(ORDER)}
+        result={ok({ ...ORDER, status: 'PENDING' })}
         csrfToken={CSRF}
         mintSubmissionId={mint}
         placed
@@ -441,6 +1588,21 @@ describe('an order that was just placed', () => {
     expect(container.textContent).not.toMatch(/پرداخت شد|پذیرفته شد/);
   });
 
+  it('does not describe a completed order as pending on a return to the signed placement URL', () => {
+    render(
+      <OrderDetailScreen
+        demoMode="SIMULATED"
+        result={ok({ ...ORDER, status: 'COMPLETED' })}
+        csrfToken={CSRF}
+        mintSubmissionId={mint}
+        placed
+        isBuyer
+      />,
+    );
+    expect(screen.getByText(/سفارش ثبت شد/)).toBeInTheDocument();
+    expect(screen.queryByText(/هنوز قطعی نیست/)).toBeNull();
+  });
+
   it('says nothing of the kind on an ordinary visit', () => {
     renderDetail(ORDER);
     expect(screen.queryByText(/سفارش ثبت شد/)).toBeNull();
@@ -448,12 +1610,19 @@ describe('an order that was just placed', () => {
 });
 
 describe('accessibility', () => {
+  async function checkAccessibility(container: HTMLElement): Promise<void> {
+    // Next links update their visibility during the asynchronous axe scan.
+    await act(async () => {
+      expect(await axe(container)).toHaveNoViolations();
+    });
+  }
+
   it('has no violations on the detail screen with every form a buyer can see', async () => {
     const { container } = renderDetail({
       ...ORDER,
       availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'],
     });
-    expect(await axe(container)).toHaveNoViolations();
+    await checkAccessibility(container);
   });
 
   it('has no violations on the dispute resolution form', async () => {
@@ -462,36 +1631,42 @@ describe('accessibility', () => {
       status: 'DISPUTED',
       availableActions: ['RESOLVE_DISPUTE'],
     });
-    expect(await axe(container)).toHaveNoViolations();
+    await checkAccessibility(container);
   });
 
   it('has no violations on the list', async () => {
+    const order: Order = { ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'] };
     const { container } = render(
       <OrdersScreen
-        demoMode="REAL"
-        result={{ kind: 'OK', data: { items: [ORDER], nextCursor: null } }}
+        demoMode="SIMULATED"
+        result={{ kind: 'OK', data: { items: [order], nextCursor: null } }}
         query={{ context: TEST_CONTEXT, role: 'BUYER' }}
       />,
     );
-    expect(await axe(container)).toHaveNoViolations();
+    await checkAccessibility(container);
   });
 });
 
-describe('the order page while the provider is unknown (Q-14)', () => {
-  const renderUnknown = (order: Order) =>
-    render(
-      <OrderDetailScreen
-        result={ok(order)}
-        csrfToken={CSRF}
-        mintSubmissionId={mint}
-        demoMode="UNKNOWN"
-      />,
-    );
+describe('order payment disclosure and pilot commands (Q-14)', () => {
+  const renderUnknown = (order: Order, isBuyer = false) =>
+    render(detail(order, isBuyer, 'UNKNOWN'));
   const WITHHELD = 'اقدام‌های مالی این سفارش اکنون در دسترس نیست';
+  const UNKNOWN = 'وضعیت درگاه پرداخت معلوم نیست';
 
-  it('says so in place of the label, and withholds what releases money but not the dispute that stops it', () => {
-    renderUnknown({ ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'] });
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+  it('withholds what releases money but not the dispute that stops it', () => {
+    renderUnknown(
+      { ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'] },
+      true,
+    );
+    expect(screen.getByRole('link', { name: 'ثبت اختلاف' })).toHaveAttribute(
+      'href',
+      '#command-RAISE_DISPUTE',
+    );
+    expect(screen.queryByRole('link', { name: /تأیید دریافت|لغو سفارش/ })).toBeNull();
+    expect(screen.queryByText(/دریافت را تأیید کنید/)).toBeNull();
+    const amounts = within(screen.getByRole('region', { name: 'اقلام و مبلغ' }));
+    expect(amounts.getByText(UNKNOWN)).toBeInTheDocument();
+    expect(amounts.getByText('فیلتر روغن')).toBeInTheDocument();
     expect(screen.queryByText('حالت نمایشی')).toBeNull();
     expect(screen.getByText(WITHHELD)).toBeInTheDocument();
     expect(formsOffered()).toEqual(['command-RAISE_DISPUTE']);
@@ -504,33 +1679,56 @@ describe('the order page while the provider is unknown (Q-14)', () => {
     ['CONFIRMED', 'FULFILL'],
   ] as const)('offers the supplier of a %s order %s, and withholds nothing', (status, command) => {
     renderUnknown({ ...ORDER, status, availableActions: [command] });
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(screen.getByText(UNKNOWN)).toBeInTheDocument();
     expect(screen.queryByText(WITHHELD)).toBeNull();
     expect(formsOffered()).toEqual([`command-${command}`]);
   });
 
   it.each([
-    ['DISPUTED', 'RESOLVE_DISPUTE'],
-    ['AWAITING_RECEIPT_CONFIRMATION', 'CONFIRM_RECEIPT'],
-    ['CONFIRMED', 'CANCEL'],
-  ] as const)('withholds %s → %s, which settles or refunds', (status, command) => {
-    renderUnknown({ ...ORDER, status, availableActions: [command] });
+    ['UNKNOWN', 'DISPUTED', 'RESOLVE_DISPUTE'],
+    ['REAL', 'DISPUTED', 'RESOLVE_DISPUTE'],
+    ['UNKNOWN', 'AWAITING_RECEIPT_CONFIRMATION', 'CONFIRM_RECEIPT'],
+    ['UNKNOWN', 'CONFIRMED', 'CANCEL'],
+  ] as const)('in %s withholds %s → %s, which settles or refunds', (demoMode, status, command) => {
+    const order: Order = {
+      ...ORDER,
+      status,
+      openDisputeId: status === 'DISPUTED' ? 'DSP_01JC0000000000000000000000' : null,
+      availableActions: [command],
+    };
+    render(detail(order, false, demoMode));
     expect(screen.getByText(WITHHELD)).toBeInTheDocument();
     expect(formsOffered()).toEqual([]);
+    expect(minted).toBe(0);
   });
 
-  it('offers the same commands once the provider is known', () => {
+  it('only offers financial commands in simulation and keeps dispute reporting available', () => {
     for (const demoMode of ['SIMULATED', 'REAL'] as const) {
       const { unmount } = render(
         <OrderDetailScreen
-          result={ok({ ...ORDER, availableActions: ['CONFIRM_RECEIPT', 'CANCEL'] })}
+          result={ok({
+            ...ORDER,
+            availableActions: ['CONFIRM_RECEIPT', 'CANCEL', 'RAISE_DISPUTE'],
+          })}
           csrfToken={CSRF}
           mintSubmissionId={mint}
           demoMode={demoMode}
         />,
       );
-      expect(screen.queryByText(WITHHELD)).toBeNull();
-      expect(formsOffered()).toEqual(['command-CONFIRM_RECEIPT', 'command-CANCEL']);
+      expect(screen.queryByText(UNKNOWN)).toBeNull();
+      if (demoMode === 'SIMULATED') {
+        expect(screen.queryByText(WITHHELD)).toBeNull();
+        expect(formsOffered()).toEqual([
+          'command-CONFIRM_RECEIPT',
+          'command-CANCEL',
+          'command-RAISE_DISPUTE',
+        ]);
+      } else {
+        expect(
+          screen.getByText(/اقدام‌های مالی سفارش فقط در حالت نمایشی مجاز است/),
+        ).toBeInTheDocument();
+        expect(formsOffered()).toEqual(['command-RAISE_DISPUTE']);
+      }
       unmount();
     }
   });
@@ -541,7 +1739,7 @@ describe('the order page while the provider is unknown (Q-14)', () => {
     expect(formsOffered()).toEqual(['command-REVIEW']);
   });
 
-  it('says so on the list too', () => {
+  it('labels order totals even when no financial commands are available', () => {
     render(
       <OrdersScreen
         result={{ kind: 'OK', data: { items: [ORDER], nextCursor: null } }}
@@ -549,7 +1747,20 @@ describe('the order page while the provider is unknown (Q-14)', () => {
         demoMode="UNKNOWN"
       />,
     );
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    const orders = within(screen.getByRole('region', { name: 'سفارش‌هایی که ثبت کرده‌ایم' }));
+    expect(orders.getByText(UNKNOWN)).toBeInTheDocument();
+    expect(orders.getByText(/مبلغ کل/)).toBeInTheDocument();
+  });
+
+  it('omits the amount notice on an empty list', () => {
+    render(
+      <OrdersScreen
+        result={{ kind: 'OK', data: { items: [], nextCursor: null } }}
+        query={{ context: TEST_CONTEXT, role: 'BUYER' }}
+        demoMode="UNKNOWN"
+      />,
+    );
+    expect(screen.queryByText(UNKNOWN)).toBeNull();
   });
 });
 

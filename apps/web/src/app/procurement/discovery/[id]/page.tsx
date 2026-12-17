@@ -1,0 +1,898 @@
+import { RFQ_STATES } from '@rasta/contracts';
+import { notFound } from 'next/navigation';
+import { z } from 'zod';
+import { discoveryCursorSchema } from '@/server/rfq-links';
+import { canAccessQuotation, canIssueRfq, rfqEnabled } from '@/server/rfq-capability';
+import {
+  discoveryLogin,
+  rfqSide,
+  discoveryViews,
+  requirePermittedTarget,
+} from '@/server/rfq-navigation';
+import {
+  Alert,
+  AppShell,
+  ButtonLink,
+  EmptyState,
+  Identifier,
+  IsolatedText,
+  NoAccessState,
+  PageHeader,
+  Section,
+  StatusBadge,
+  TableScroll,
+  TopBar,
+} from '@/ui';
+import { Fact, formatCount, ProcurementTime } from '../../ProcurementFacts';
+import { ProcurementReadError } from '../../ProcurementReadError';
+import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
+import { formatScaledDecimal, formatMoney } from '@/lib/format';
+import { currentSession } from '@/server/current-session';
+import type { ReadResult } from '@/server/assets';
+import { mintRfqCancelOptions, type RfqCancelOptions } from '@/server/rfq-cancel';
+import { mintRfqClose, type RfqCloseFields } from '@/server/rfq-close';
+import {
+  canRequestEvaluation,
+  canReadEvaluation,
+  canRequestReview,
+  fetchBuyerEvaluation,
+  fetchBuyerQuotations,
+  fetchRfq,
+  rankedQuotationTag,
+  type BuyerEvaluation,
+  type BuyerReview,
+  type RfqDetail,
+} from '@/server/rfqs';
+import { pageContext, pageHref, pageParams } from '@/server/page-context';
+import { actingScope, actingOrganizationId } from '@/server/session-organization';
+import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
+import { AggregationLink } from '../../ProcurementLinks';
+import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
+import { RfqCancelForm } from './RfqCancelForm';
+import type { WebSession } from '@/server/session';
+import { RfqFinalizeForm } from './RfqFinalizeForm';
+import { mintFinalization, prepareEvaluations } from '@/server/rfq-evaluation';
+import { RfqEvaluationForm } from './RfqEvaluationForm';
+import { RfqSelectionDraft } from './RfqSelectionDraft';
+import { mintOpening } from '@/server/rfq-opening';
+import { RfqOpeningForm } from './RfqOpeningForm';
+import { RfqCloseForm } from './RfqCloseForm';
+import { readQuotation, type QuotationSnapshot } from '@/server/rfq-quotation';
+import { QuotationForm } from './QuotationForm';
+
+export const dynamic = 'force-dynamic';
+const COMPARE_PRICES = 'compare';
+const COMPARE_ANSWERS = 'finalists';
+type ComparisonMode = typeof COMPARE_PRICES | typeof COMPARE_ANSWERS;
+const listStateSchema = z.object({
+  status: z.enum(RFQ_STATES).optional(),
+  cursor: discoveryCursorSchema.optional(),
+});
+type BuyerPanelHref = (
+  panel:
+    | { review: '1'; assess?: '1' }
+    | { evaluation: '1'; ranked?: string }
+    | { evaluation: ComparisonMode },
+) => string;
+
+export default async function RfqPage(props: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}): Promise<React.JSX.Element> {
+  if (!rfqEnabled()) notFound();
+  const { id } = await props.params;
+  const session = await currentSession();
+  if (!session) return discoveryLogin(props, id);
+  const views = discoveryViews(session);
+  const buyer = views.includes('buyer');
+  const supplier = views.includes('supplier');
+  if (!buyer && !supplier) notFound();
+  const { searchParams } = props;
+  const query = await pageParams(session, searchParams);
+  await requirePermittedTarget(props, query, views, 'side');
+  const hint =
+    rfqSide(query.side) ?? (buyer && supplier ? undefined : buyer ? 'BUYER' : 'SUPPLIER');
+  const result = await fetchRfq(session, id, hint);
+  // A bare link has no side. Only the authenticated detail endpoint verifies invitations.
+  const side =
+    result.kind === 'OK'
+      ? result.data.organizationId === actingOrganizationId(session)
+        ? 'BUYER'
+        : 'SUPPLIER'
+      : (hint ?? 'BUYER');
+  // Only restore a tagged list for the resolved side. Disclosure choices and
+  // caller-provided destinations must never become part of the return link.
+  const origin = query.side === side ? listStateSchema.safeParse(query).data : undefined;
+  const backHref = discoveryHref(
+    pageContext(session),
+    side === 'BUYER' ? 'buyer' : 'supplier',
+    origin?.cursor,
+    origin?.status,
+  );
+  const buyerPanelHref: BuyerPanelHref = (panel) =>
+    pageHref(session, `/procurement/discovery/${encodeURIComponent(id)}`, {
+      side: 'BUYER',
+      ...origin,
+      ...panel,
+    });
+  return (
+    <AppShell
+      key={actingScope(session)}
+      topBar={
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
+      }
+      sidebar={<PortalSidebar session={session} currentHref="/procurement/demands" />}
+    >
+      <PageHeader title="استعلام خرید" description="اطلاعات قابل دسترس استعلام" />
+      <div className="mt-2">
+        <ButtonLink tone="quiet" href={backHref}>
+          {side === 'BUYER' ? 'بازگشت به استعلام‌های سازمان' : 'بازگشت به دعوت‌های تأمین‌کننده'}
+        </ButtonLink>
+      </div>
+      <div className="mt-4">
+        {result.kind === 'FORBIDDEN' ? (
+          <NoAccessState description="این استعلام برای نقش شما در دسترس نیست." />
+        ) : result.kind === 'NOT_FOUND' ? (
+          <EmptyState title="استعلام یافت نشد" description="استعلام در دسترس نیست یا وجود ندارد." />
+        ) : result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED' ? (
+          <ProcurementReadError
+            description="استعلام خوانده نشد. دوباره تلاش کنید."
+            correlationId={result.correlationId}
+          />
+        ) : (
+          <>
+            {' '}
+            <RfqDetails
+              rfq={result.data}
+              quotation={
+                side === 'SUPPLIER' && canAccessQuotation(session)
+                  ? await readQuotation(session, result.data)
+                  : undefined
+              }
+              cancelOptions={side === 'BUYER' ? mintRfqCancelOptions(session, result.data) : null}
+              closeFields={mintRfqClose(session, result.data)}
+              showWindow={side === 'BUYER' && views.includes('aggregations')}
+            />
+            {side === 'BUYER' && canRequestReview(session, result.data) && (
+              <Section
+                headingId="rfq-review"
+                title="بررسی پیشنهادهای دریافتی"
+                description="هر بار مشاهده ثبت می‌شود. تا پیش از گشایش فقط تعداد و زمان دریافت پیشنهادهای فعال نمایش داده می‌شود."
+              >
+                {query.review === '1' &&
+                query.evaluation === undefined &&
+                query.ranked === undefined ? (
+                  await buyerQuotations({
+                    buyerPanelHref,
+                    session,
+                    rfq: result.data,
+                    assess: query.side === 'BUYER' && query.assess === '1',
+                    result: await fetchBuyerQuotations(session, result.data),
+                  })
+                ) : (
+                  <ButtonLink
+                    href={
+                      buyerPanelHref({
+                        review: '1',
+                      }) + '#rfq-review'
+                    }
+                  >
+                    مشاهده پیشنهادها
+                  </ButtonLink>
+                )}
+              </Section>
+            )}
+            {side === 'BUYER' && canReadEvaluation(session, result.data) && (
+              <Section
+                headingId="rfq-evaluation"
+                title="ارزیابی پیشنهادها"
+                description="هر بار مشاهده برای ارزیاب مجاز ثبت می‌شود. رتبه‌ها به معنی انتخاب برنده یا صدور سفارش خرید نیستند."
+              >
+                {query.side === 'BUYER' &&
+                (query.evaluation === '1' ||
+                  ((query.evaluation === COMPARE_PRICES || query.evaluation === COMPARE_ANSWERS) &&
+                    query.ranked === undefined &&
+                    result.data.status === 'EVALUATED')) &&
+                query.review === undefined &&
+                query.assess === undefined ? (
+                  await evaluationView({
+                    buyerPanelHref,
+                    session,
+                    rfq: result.data,
+                    selection: query.ranked,
+                    compare: query.evaluation === '1' ? undefined : query.evaluation,
+                  })
+                ) : (
+                  <ButtonLink
+                    href={
+                      buyerPanelHref({
+                        evaluation: '1',
+                      }) + '#rfq-evaluation'
+                    }
+                  >
+                    مشاهده ارزیابی
+                  </ButtonLink>
+                )}
+              </Section>
+            )}
+          </>
+        )}
+      </div>
+    </AppShell>
+  );
+}
+
+// Scores in hundredths, weighted in basis points.
+const WEIGHTED_TOTAL_SCALE = 6;
+const FIRST_RANK = 1;
+const evaluationBlockers = {
+  PENDING_QUALIFICATION: 'بررسی صلاحیت برخی پیشنهادها هنوز تمام نشده است.',
+  NO_QUALIFIED_QUOTATIONS: 'هیچ پیشنهادی تأیید صلاحیت نشده است.',
+  INCOMPLETE_SCORING: 'امتیازدهی به برخی پیشنهادهای واجد شرایط کامل نیست.',
+} satisfies Record<NonNullable<BuyerEvaluation['readinessBlockedBy']>, string>;
+
+// ADR-070 §6. Only the service can verify live eligibility to select.
+function justificationRule({ rank, tied }: BuyerEvaluation['rows'][number]): {
+  required: boolean;
+  guidance: string;
+} {
+  if (rank !== FIRST_RANK)
+    return {
+      required: true,
+      guidance: 'برای انتخاب پیشنهادی با رتبه پایین‌تر از اول، ثبت دلیل الزامی است.',
+    };
+  return {
+    required: tied,
+    guidance: tied
+      ? 'برای انتخاب یکی از پیشنهادهای با رتبه اول مشترک، ثبت دلیل الزامی است.'
+      : 'این پیشنهاد به‌تنهایی رتبه اول را دارد و برای انتخاب آن ثبت دلیل الزامی نیست.',
+  };
+}
+
+type OpenedItems = Extract<BuyerReview, { opened: true }>['items'];
+type ComparisonColumn = {
+  quotationId: string;
+  total: bigint;
+  answers: ReadonlyMap<string, string>;
+};
+type RankedPrice = ComparisonColumn & { rank: string; difference: bigint };
+
+function comparisonColumn(
+  { quotationId, content }: OpenedItems[number],
+  quantity: bigint,
+): ComparisonColumn {
+  return {
+    quotationId,
+    total: BigInt(content.unitPriceMinor) * quantity,
+    answers: new Map(content.answers.map(({ criterionCode, answer }) => [criterionCode, answer])),
+  };
+}
+
+type RankedBid = { item: OpenedItems[number]; rank: number; tied: boolean };
+
+async function fetchRankedBids(
+  session: WebSession,
+  rfq: RfqDetail,
+  rows: BuyerEvaluation['rows'],
+): Promise<ReadResult<RankedBid[]>> {
+  const review = await fetchBuyerQuotations(session, rfq);
+  if (review.kind !== 'OK') return review;
+  if (!review.data.opened) return { kind: 'NOT_FOUND' };
+
+  // Both reads validate unique IDs. Only frozen rows set column order and the baseline.
+  const byId = new Map(review.data.items.map((item) => [item.quotationId, item]));
+  const bids: RankedBid[] = [];
+  for (const { quotationId, rank, tied } of rows) {
+    const item = byId.get(quotationId);
+    if (!item) return { kind: 'NOT_FOUND' };
+    bids.push({ item, rank, tied });
+  }
+  return bids.length ? { kind: 'OK', data: bids } : { kind: 'NOT_FOUND' };
+}
+
+type SelectedQuotation = ComparisonColumn & {
+  supplierOrganizationId: string;
+  unitPriceMinor: string;
+};
+
+async function selectedQuotation(
+  session: WebSession,
+  rfq: RfqDetail,
+  rows: BuyerEvaluation['rows'],
+  selection: unknown,
+): Promise<ReadResult<SelectedQuotation>> {
+  const selected =
+    typeof selection === 'string' &&
+    rows.find(({ quotationId }) => rankedQuotationTag(rfq, quotationId) === selection);
+  if (!selected) return { kind: 'NOT_FOUND' };
+  const bids = await fetchRankedBids(session, rfq, rows);
+  if (bids.kind !== 'OK') return bids;
+  const bid = bids.data.find(({ item }) => item.quotationId === selected.quotationId)?.item;
+  if (!bid) return { kind: 'NOT_FOUND' };
+  return {
+    kind: 'OK',
+    data: {
+      ...comparisonColumn(bid, BigInt(rfq.totalQuantity)),
+      supplierOrganizationId: bid.supplierOrganizationId,
+      unitPriceMinor: bid.content.unitPriceMinor,
+    },
+  };
+}
+
+async function compareRankedPrices(
+  session: WebSession,
+  rfq: RfqDetail,
+  rows: BuyerEvaluation['rows'],
+): Promise<ReadResult<ReadonlyMap<string, RankedPrice>>> {
+  const bids = await fetchRankedBids(session, rfq, rows);
+  if (bids.kind !== 'OK') return bids;
+  const quantity = BigInt(rfq.totalQuantity);
+  const totals = bids.data.map(({ item, rank, tied }) => ({
+    ...comparisonColumn(item, quantity),
+    rank: formatCount(rank) + (tied ? ' (مشترک)' : ''),
+  }));
+  const lowest = totals.map(({ total }) => total).reduce((a, b) => (a < b ? a : b));
+  return {
+    kind: 'OK',
+    data: new Map(
+      totals.map((column) => [
+        column.quotationId,
+        { ...column, difference: column.total - lowest },
+      ]),
+    ),
+  };
+}
+
+function SelectedAnswers({
+  criteria,
+  answers,
+}: {
+  criteria: RfqDetail['criteria'];
+  answers: ComparisonColumn['answers'];
+}): React.JSX.Element {
+  return (
+    <Section headingId="rfq-ranked-answers" title="پاسخ‌های پیشنهاد به معیارها">
+      <dl className="flex flex-col gap-3 wrap-anywhere">
+        {criteria.map(({ code, label }) => (
+          <div key={code} className="flex flex-col gap-1">
+            <dt className="text-sm text-content-muted">
+              <IsolatedText>{label}</IsolatedText> · <Identifier>{code}</Identifier>
+            </dt>
+            <dd className="whitespace-pre-wrap">
+              <IsolatedText>{answers.get(code)}</IsolatedText>
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </Section>
+  );
+}
+
+async function evaluationView({
+  buyerPanelHref,
+  session,
+  rfq,
+  selection,
+  compare,
+}: {
+  buyerPanelHref: BuyerPanelHref;
+  session: WebSession;
+  rfq: RfqDetail;
+  selection: unknown;
+  compare: ComparisonMode | undefined;
+}): Promise<React.JSX.Element> {
+  const result = await fetchBuyerEvaluation(session, rfq);
+  if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
+    return (
+      <ProcurementReadError
+        description="مشاهده ارزیابی ممکن نشد. صفحه را تازه کنید."
+        correlationId={result.correlationId}
+      />
+    );
+  if (result.kind !== 'OK')
+    return <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert>;
+  const { readinessBlockedBy, rows } = result.data;
+  const frozen = rfq.status === 'EVALUATED';
+  const quotation =
+    frozen && selection !== undefined
+      ? await selectedQuotation(session, rfq, rows, selection)
+      : undefined;
+  const comparable = frozen && rows.length > 1 && !quotation;
+  const comparison =
+    comparable && compare ? await compareRankedPrices(session, rfq, rows) : undefined;
+  const bid = quotation?.kind === 'OK' ? quotation.data : undefined;
+  const canDraft = frozen && canIssueRfq(session);
+  const details = canDraft
+    ? 'تأمین‌کننده، قیمت واحد، مبلغ کل و پاسخ‌ها'
+    : 'تأمین‌کننده، قیمت واحد و مبلغ کل';
+  function evaluationHref(quotationId?: string): string {
+    return (
+      buyerPanelHref({
+        evaluation: '1',
+        ranked: quotationId === undefined ? undefined : rankedQuotationTag(rfq, quotationId),
+      }) + (quotationId === undefined ? '#rfq-evaluation' : '#rfq-ranked-quotation')
+    );
+  }
+  const fields = mintFinalization(session, rfq, result.data);
+  return (
+    <div className="flex flex-col gap-3">
+      {readinessBlockedBy ? (
+        <Alert tone="warning">{evaluationBlockers[readinessBlockedBy]}</Alert>
+      ) : (
+        <p>
+          {frozen
+            ? 'ارزیابی نهایی شده است و امکان ویرایش وجود ندارد.'
+            : 'ارزیابی برای بررسی نهایی آماده است.'}
+        </p>
+      )}
+      {rows.length ? (
+        <>
+          <p>فقط پیشنهادهای واجد شرایط با امتیازدهی کامل نمایش داده می‌شوند.</p>
+          {frozen && <p>مشاهدهٔ {details} برای هر پیشنهاد جداگانه ثبت می‌شود.</p>}
+          {comparable && !comparison && (
+            <div className="flex flex-wrap gap-2">
+              <ButtonLink
+                tone="quiet"
+                href={
+                  buyerPanelHref({
+                    evaluation: COMPARE_PRICES,
+                  }) + '#rfq-evaluation'
+                }
+              >
+                مقایسه مبلغ کل پیشنهادهای رتبه‌دار (مشاهده ثبت می‌شود)
+              </ButtonLink>
+              <ButtonLink
+                tone="quiet"
+                href={buyerPanelHref({ evaluation: COMPARE_ANSWERS }) + '#rfq-evaluation'}
+              >
+                مقایسه پاسخ‌ها و مبلغ کل پیشنهادهای رتبه‌دار (مشاهده ثبت می‌شود)
+              </ButtonLink>
+            </div>
+          )}
+          {comparison && (
+            <>
+              {comparison.kind === 'OK' ? (
+                <>
+                  <p>
+                    اختلاف‌ها برای مقدار درخواستی و نسبت به کمترین مبلغ کل بین پیشنهادهای رتبه‌دار
+                    محاسبه شده‌اند. رتبه‌ها تغییر نمی‌کنند و انتخاب برنده با خریدار است.
+                  </p>
+                  {compare === COMPARE_ANSWERS && (
+                    <QuotationComparison rfq={rfq} finalists={[...comparison.data.values()]} />
+                  )}
+                </>
+              ) : comparison.kind === 'MALFORMED' || comparison.kind === 'UNAVAILABLE' ? (
+                <ProcurementReadError
+                  description="خواندن مبلغ پیشنهادها برای مقایسه ممکن نشد."
+                  correlationId={comparison.correlationId}
+                />
+              ) : (
+                <Alert tone="warning">مقایسه مبلغ پیشنهادها در دسترس نیست.</Alert>
+              )}
+              <ButtonLink tone="quiet" href={evaluationHref()}>
+                بازگشت به رتبه‌بندی
+              </ButtonLink>
+            </>
+          )}
+          {quotation && quotation.kind !== 'OK' && (
+            <div id="rfq-ranked-quotation">
+              {quotation.kind === 'MALFORMED' || quotation.kind === 'UNAVAILABLE' ? (
+                <ProcurementReadError
+                  description="خواندن جزئیات پیشنهاد ممکن نشد. دوباره تلاش کنید."
+                  correlationId={quotation.correlationId}
+                />
+              ) : (
+                <Alert tone="warning">جزئیات این پیشنهاد در دسترس نیست.</Alert>
+              )}
+              <ButtonLink tone="quiet" href={evaluationHref()}>
+                بازگشت به رتبه‌بندی
+              </ButtonLink>
+            </div>
+          )}
+          <ul className="flex flex-col gap-3">
+            {rows.map((row) => {
+              const selected = bid?.quotationId === row.quotationId;
+              const rule = justificationRule(row);
+              const price =
+                compare === COMPARE_PRICES && comparison?.kind === 'OK'
+                  ? comparison.data.get(row.quotationId)
+                  : undefined;
+              const facts = (
+                <dl className="grid gap-3 sm:grid-cols-3">
+                  <Fact label="شناسه پیشنهاد">
+                    <Identifier>{row.quotationId}</Identifier>
+                  </Fact>
+                  <Fact label="امتیاز وزنی کل">
+                    <bdi dir="ltr">
+                      {formatScaledDecimal(row.totalScaled, WEIGHTED_TOTAL_SCALE)}
+                    </bdi>
+                  </Fact>
+                  <Fact label={frozen ? 'رتبه نهایی' : 'رتبه موقت'}>
+                    {formatCount(row.rank)}
+                    {row.tied && ' (مشترک)'}
+                  </Fact>
+                </dl>
+              );
+              return (
+                <li key={row.quotationId} id={selected ? 'rfq-ranked-quotation' : undefined}>
+                  {selected ? (
+                    <Section
+                      headingId="rfq-bid-review"
+                      title="بررسی پیشنهاد نهایی"
+                      description="این بررسی فقط برای مشاهده است و سفارشی ثبت نمی‌کند."
+                      className="gap-3 p-4"
+                    >
+                      {facts}
+                      <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                        <Fact label="شناسه تأمین‌کننده">
+                          <Identifier>{bid.supplierOrganizationId}</Identifier>
+                        </Fact>
+                        <Fact label="مقدار درخواستی">{formatCount(rfq.totalQuantity)}</Fact>
+                        <Fact label="قیمت واحد">
+                          <bdi>{formatMoney(bid.unitPriceMinor)}</bdi>
+                        </Fact>
+                        <Fact label="مبلغ کل برای مقدار درخواستی">
+                          <bdi>{formatMoney(bid.total)}</bdi>
+                        </Fact>
+                      </dl>
+                      <p className="text-sm font-semibold">{rule.guidance}</p>
+                    </Section>
+                  ) : (
+                    facts
+                  )}
+                  {selected && canDraft && (
+                    <div className="my-3 grid gap-4 lg:grid-cols-2" dir="rtl">
+                      <SelectedAnswers criteria={rfq.criteria} answers={bid.answers} />
+                      <RfqSelectionDraft
+                        context={pageContext(session)}
+                        quotationTag={rankedQuotationTag(rfq, row.quotationId)}
+                        version={rfq.version}
+                        required={rule.required}
+                      />
+                    </div>
+                  )}
+                  {price && (
+                    <dl className="mt-3 grid gap-3 sm:grid-cols-2">
+                      <Fact label="مبلغ کل برای مقدار درخواستی">
+                        <bdi>{formatMoney(price.total)}</bdi>
+                      </Fact>
+                      <Fact label="اختلاف با کمترین مبلغ کل">
+                        <bdi>{formatMoney(price.difference)}</bdi>
+                      </Fact>
+                    </dl>
+                  )}
+                  {frozen && (
+                    <ButtonLink
+                      tone="quiet"
+                      href={evaluationHref(selected ? undefined : row.quotationId)}
+                    >
+                      {selected ? 'پنهان کردن جزئیات' : `مشاهده ${details}`}
+                      <span className="sr-only"> پیشنهاد {row.quotationId}</span>
+                    </ButtonLink>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      ) : (
+        <p>هنوز امتیاز کاملی برای نمایش وجود ندارد.</p>
+      )}
+      {fields && <RfqFinalizeForm {...fields} />}
+    </div>
+  );
+}
+
+const PERCENT_SCALE = 2;
+
+function RfqDetails({
+  rfq,
+  cancelOptions,
+  closeFields,
+  quotation,
+  showWindow,
+}: {
+  cancelOptions: RfqCancelOptions | null;
+  closeFields: RfqCloseFields | null;
+  quotation: QuotationSnapshot | null | undefined;
+  rfq: RfqDetail;
+  showWindow: boolean;
+}): React.JSX.Element {
+  return (
+    <div className="flex flex-col gap-4">
+      <Section
+        headingId="rfq-detail"
+        title="مشخصات استعلام"
+        description="مهلت به وقت تهران است. از لحظه پایان مهلت، پیشنهاد پذیرفته نمی‌شود. وضعیت نمایش‌داده‌شده آخرین وضعیت ثبت‌شده است."
+      >
+        <dl className="grid gap-4 sm:grid-cols-2">
+          <Fact label="وضعیت">
+            <StatusBadge status={rfq.status} label={rfqLabel(rfq.status)} />
+          </Fact>
+          <Fact label="شناسه استعلام">
+            <Identifier>{rfq.id}</Identifier>
+          </Fact>
+          <Fact label="کالا">
+            <Identifier>{rfq.productId}</Identifier>
+          </Fact>
+          <Fact label="مقدار هنگام انتشار">{formatCount(rfq.totalQuantity)}</Fact>
+          <Fact label="زمان انتشار">
+            <ProcurementTime value={rfq.issuedAt} />
+          </Fact>
+          <Fact label="پایان مهلت پیشنهاد">
+            <ProcurementTime value={rfq.quotationClosingAt} />
+          </Fact>
+          {rfq.closedAt ? (
+            <Fact label="زمان بسته شدن">
+              <ProcurementTime value={rfq.closedAt} />
+            </Fact>
+          ) : null}
+          {rfq.cancelledAt ? (
+            <Fact label="زمان لغو">
+              <ProcurementTime value={rfq.cancelledAt} />
+            </Fact>
+          ) : null}
+          <Fact label="نوع خرید">{tenderNatureLabel(rfq.procurementNature)}</Fact>
+          {showWindow && rfq.aggregationId ? (
+            <Fact label="منبع استعلام">
+              <AggregationLink id={rfq.aggregationId} />
+            </Fact>
+          ) : null}
+        </dl>
+      </Section>
+      {closeFields && (
+        <Section headingId="rfq-close" title="بستن استعلام">
+          <RfqCloseForm key={closeFields.baseline} {...closeFields} />
+        </Section>
+      )}
+      <Section
+        headingId="rfq-criteria"
+        title="معیارهای اعلام‌شده در استعلام"
+        description="محتوای پیشنهادها محرمانه است."
+      >
+        <ul className="flex flex-col gap-3">
+          {rfq.criteria.map((criterion) => (
+            <li key={criterion.code} className="rounded-lg border border-border p-3 wrap-anywhere">
+              <p>
+                <IsolatedText>{criterion.label}</IsolatedText> ·{' '}
+                <Identifier>{criterion.code}</Identifier>
+              </p>
+              <p className="text-sm text-content-muted">
+                وزن{' '}
+                <bdi dir="ltr">
+                  {formatScaledDecimal(String(criterion.weightBp), PERCENT_SCALE)}٪
+                </bdi>{' '}
+                · {scoringMethodLabel(criterion.scoringMethod)} · سقف امتیاز{' '}
+                {formatCount(criterion.maxScore)}
+              </p>
+            </li>
+          ))}
+        </ul>
+      </Section>
+      {cancelOptions && (
+        <Section headingId="rfq-cancel" title="لغو استعلام">
+          <RfqCancelForm key={cancelOptions.reasons[0]?.baseline} {...cancelOptions} />
+        </Section>
+      )}
+      {quotation !== undefined && (
+        <Section headingId="rfq-quotation" title="پیشنهاد محرمانه">
+          {quotation === null ? (
+            <Alert tone="warning">
+              وضعیت پیشنهاد خوانده نشد. دسترسی را بررسی و صفحه را تازه کنید.
+            </Alert>
+          ) : quotation.fields || quotation.receipt ? (
+            <QuotationForm
+              key={quotation.fields?.baseline ?? quotation.receipt?.receipt}
+              fields={quotation.fields}
+              initialReceipt={quotation.receipt}
+              criteria={rfq.criteria}
+            />
+          ) : (
+            <p>تا این لحظه پیشنهادی از سازمان شما ثبت نشده است.</p>
+          )}
+        </Section>
+      )}
+    </div>
+  );
+}
+
+function QuotationComparison(
+  props: { rfq: Pick<RfqDetail, 'criteria' | 'totalQuantity'> } & (
+    { items: OpenedItems } | { finalists: RankedPrice[] }
+  ),
+): React.JSX.Element {
+  const { rfq } = props;
+  const ranked = 'finalists' in props;
+  const columns = ranked
+    ? props.finalists
+    : props.items.map((item) => ({
+        ...comparisonColumn(item, BigInt(rfq.totalQuantity)),
+        price: formatMoney(item.content.unitPriceMinor),
+      }));
+  const title = ranked ? 'مقایسه پیشنهادهای رتبه‌دار' : 'مقایسه پیشنهادهای گشوده‌شده';
+  const rowHeader = 'sticky start-0 w-32 min-w-28 bg-surface-base p-3 text-start wrap-anywhere';
+  return (
+    <TableScroll label={title}>
+      <table className="w-full text-start text-sm">
+        <caption className="py-2 text-start font-semibold">{title}</caption>
+        <thead>
+          <tr>
+            <th scope="col" className={rowHeader}>
+              شناسه پیشنهاد
+            </th>
+            {columns.map(({ quotationId }) => (
+              <th key={quotationId} scope="col" className="min-w-52 p-3 text-start wrap-anywhere">
+                <Identifier>{quotationId}</Identifier>
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          <tr className="border-t border-border">
+            <th scope="row" className={rowHeader}>
+              {ranked ? 'رتبه نهایی' : 'قیمت واحد'}
+            </th>
+            {columns.map((column) => (
+              <td key={column.quotationId} className="p-3 whitespace-nowrap">
+                <bdi>{'rank' in column ? column.rank : column.price}</bdi>
+              </td>
+            ))}
+          </tr>
+          <tr className="border-t border-border">
+            <th scope="row" className={rowHeader}>
+              {ranked ? 'مبلغ کل برای مقدار درخواستی' : 'قیمت کل'}
+            </th>
+            {columns.map(({ quotationId, total }) => (
+              <td key={quotationId} className="p-3 whitespace-nowrap">
+                <bdi>{formatMoney(total)}</bdi>
+              </td>
+            ))}
+          </tr>
+          {ranked && (
+            <tr className="border-t border-border">
+              <th scope="row" className={rowHeader}>
+                اختلاف با کمترین مبلغ کل
+              </th>
+              {props.finalists.map(({ quotationId, difference }) => (
+                <td key={quotationId} className="p-3 whitespace-nowrap">
+                  <bdi>{formatMoney(difference)}</bdi>
+                </td>
+              ))}
+            </tr>
+          )}
+          {rfq.criteria.map(({ code, label }) => (
+            <tr key={code} className="border-t border-border align-top">
+              <th scope="row" className={rowHeader}>
+                <IsolatedText>{label}</IsolatedText>
+                <div className="text-xs font-normal text-content-muted">
+                  <Identifier>{code}</Identifier>
+                </div>
+              </th>
+              {columns.map(({ quotationId, answers }) => (
+                <td key={quotationId} className="max-w-80 p-3 whitespace-pre-wrap wrap-anywhere">
+                  <IsolatedText>{answers.get(code)}</IsolatedText>
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </TableScroll>
+  );
+}
+
+async function buyerQuotations({
+  buyerPanelHref,
+  assess,
+  session,
+  rfq,
+  result,
+}: {
+  buyerPanelHref: BuyerPanelHref;
+  session: WebSession;
+  rfq: RfqDetail;
+  assess: boolean;
+  result: Awaited<ReturnType<typeof fetchBuyerQuotations>>;
+}): Promise<React.JSX.Element> {
+  if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
+    return (
+      <ProcurementReadError
+        description="بررسی پیشنهادها ممکن نشد. صفحه را تازه کنید."
+        correlationId={result.correlationId}
+      />
+    );
+  if (result.kind !== 'OK')
+    return <Alert tone="warning">دسترسی به پیشنهادهای این استعلام امکان‌پذیر نیست.</Alert>;
+  const { data } = result;
+  const fields = !data.opened && mintOpening(session, rfq);
+  const opening = fields && <RfqOpeningForm key={fields.propose} {...fields} />;
+  if (!data.count)
+    return (
+      <>
+        <p>پیشنهاد فعالی ثبت نشده است.</p>
+        {opening}
+      </>
+    );
+  const eligible = data.opened && canRequestEvaluation(session, rfq);
+  // Both reads are audited. Only request the matrix on explicit evaluator intent.
+  const evaluations = eligible && assess ? await prepareEvaluations(session, rfq, data) : null;
+  return (
+    <>
+      {opening}
+      {eligible && !assess && (
+        <ButtonLink
+          href={
+            buyerPanelHref({
+              review: '1',
+              assess: '1',
+            }) + '#rfq-review'
+          }
+        >
+          بررسی دسترسی و ثبت ارزیابی (مشاهده دوباره ثبت می‌شود)
+        </ButtonLink>
+      )}
+      {eligible && assess && !evaluations && (
+        <Alert tone="warning">دسترسی به ثبت ارزیابی تأیید نشد.</Alert>
+      )}
+      <p>تعداد پیشنهادهای فعال: {formatCount(data.count)}</p>
+      {data.opened && data.items.length > 1 && <QuotationComparison rfq={rfq} items={data.items} />}
+      <ol className="flex flex-col gap-3">
+        {data.opened
+          ? data.items.map((item) => {
+              const fields = evaluations?.get(item.quotationId);
+              return (
+                <li
+                  key={item.quotationId}
+                  className="rounded-lg border border-border p-3 wrap-anywhere"
+                >
+                  <dl className="grid gap-3 sm:grid-cols-2">
+                    <Fact label="شناسه تأمین‌کننده">
+                      <Identifier>{item.supplierOrganizationId}</Identifier>
+                    </Fact>
+                    <Fact label="شناسه پیشنهاد">
+                      <Identifier>{item.quotationId}</Identifier>
+                    </Fact>
+                    <Fact label="زمان دریافت">
+                      <ProcurementTime value={item.receivedAt} />
+                    </Fact>
+                    <Fact label="قیمت واحد">
+                      <bdi>{formatMoney(item.content.unitPriceMinor)}</bdi>
+                    </Fact>
+                  </dl>
+                  {item.content.answers.map((answer) => (
+                    <p key={answer.criterionCode} className="mt-2 whitespace-pre-wrap">
+                      <strong>
+                        <IsolatedText>
+                          {rfq.criteria.find((c) => c.code === answer.criterionCode)?.label ??
+                            answer.criterionCode}
+                        </IsolatedText>
+                      </strong>{' '}
+                      — <IsolatedText>{answer.answer}</IsolatedText>
+                    </p>
+                  ))}
+                  {item.content.note && (
+                    <p className="mt-2 whitespace-pre-wrap">
+                      یادداشت تأمین‌کننده — <IsolatedText>{item.content.note}</IsolatedText>
+                    </p>
+                  )}
+                  {fields === null && <p>شما از ارزیابی این پیشنهاد کناره‌گیری کرده‌اید.</p>}
+                  {fields && (
+                    <RfqEvaluationForm key={fields.baseline} {...fields} criteria={rfq.criteria} />
+                  )}
+                </li>
+              );
+            })
+          : data.items.map(({ receivedAt }, index) => (
+              <li key={index}>
+                زمان دریافت پیشنهاد {formatCount(index + 1)} —{' '}
+                <ProcurementTime value={receivedAt} />
+              </li>
+            ))}
+      </ol>
+    </>
+  );
+}

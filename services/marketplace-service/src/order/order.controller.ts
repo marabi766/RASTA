@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import {
   Body,
   Controller,
@@ -5,12 +6,17 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Inject,
   Param,
   Post,
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Roles, zodPipe } from '@rasta/nest-common';
+import type { OrderReviewReceipt } from '@rasta/contracts';
+import { getContext, getOrganizationId, RastaError, Roles, zodPipe } from '@rasta/nest-common';
+import type { MarketplaceEnv } from '../config/env';
+import { assertPartsEnabled } from '../config/province-profile';
+import { ENV } from '../tokens';
 import {
   IdempotencyStore,
   requireIdempotencyKey,
@@ -19,6 +25,7 @@ import {
 } from '../shared/idempotency';
 import { OrderSagaClient } from '../temporal/saga.client';
 import { OrderService, type OrderCommand } from './order.service';
+import { ReviewReceipt, type StoredReview } from './review-receipt';
 import {
   cancelOrderSchema,
   confirmReceiptSchema,
@@ -38,6 +45,11 @@ import {
   type ResolveDisputeDto,
   type SubmitReviewDto,
 } from './dto';
+
+const COMMAND_RECEIPT =
+  ' The commandProof field correlates the result with the caller, parties, order, action, submitted terms and idempotency key.';
+const PLACEMENT_ENDPOINT = 'POST /v1/orders';
+const REVIEW_ENDPOINT = 'POST /v1/orders/:id/reviews';
 
 /**
  * The order HTTP surface (`docs/06` § Marketplace).
@@ -78,6 +90,7 @@ export class OrderController {
     private readonly orders: OrderService,
     private readonly saga: OrderSagaClient,
     private readonly idempotency: IdempotencyStore,
+    @Inject(ENV) private readonly env: Pick<MarketplaceEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
   @Post()
@@ -95,27 +108,38 @@ export class OrderController {
       '(another `offerVersion` included) is 409 `IDEMPOTENCY_KEY_REUSED`. A line total or an ' +
       'order total past the largest storable amount (2^63 - 1 minor units) is refused with ' +
       '422 `BUSINESS_RULE_VIOLATION`, `details[].code` `ORDER_AMOUNT_EXCEEDS_LIMIT`, and ' +
-      'nothing is placed.',
+      'nothing is placed. Every product in a new order must be a good (422 ORDER_REQUIRES_GOODS). ' +
+      'New orders require current goods supply approval and no open ' +
+      'suspension (422 SUPPLIER_NOT_ELIGIBLE). An unresolved check returns 503 or 504 ' +
+      'before reservation. A committed replay retains its original result. Both responses ' +
+      'include `placementProof`, the lowercase hex HMAC-SHA256 keyed by `Idempotency-Key` ' +
+      'over UTF-8 JSON.stringify(["POST /v1/orders", buyerOrganizationId, id]). The HTTP ' +
+      'response also includes a bearer-bound receiptProof for the verified placement.',
   })
   async place(
     @Body(zodPipe(createOrderSchema)) dto: CreateOrderDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+  ): Promise<OrderView & { placementProof: string }> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
 
     const order = await this.idempotency.run<OrderView>(
-      'POST /v1/orders',
+      PLACEMENT_ENDPOINT,
       key,
       dto,
       201,
       (record) => this.orders.place(dto, key, record),
-      (stored) => this.orders.assertReplayVisible(stored.id, 'place'),
+      (stored) => this.orders.replayPlacement(key, stored),
     );
 
     // After the order is committed. A saga started before the commit could
     // observe an order that then rolls back.
     await this.saga.start(order.id);
-    return order;
+    // Derive only on the wire, including for verified replays of older snapshots.
+    const placementProof = createHmac('sha256', key)
+      .update(JSON.stringify([PLACEMENT_ENDPOINT, order.buyerOrganizationId, order.id]))
+      .digest('hex');
+    return { ...order, placementProof };
   }
 
   @Get()
@@ -127,6 +151,7 @@ export class OrderController {
       'is the seller; the default lists orders it placed.',
   })
   async list(@Query(zodPipe(listOrdersQuerySchema)) query: ListOrdersQuery) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.orders.list(query);
   }
 
@@ -139,6 +164,7 @@ export class OrderController {
       '403, because refusing by name would confirm the order exists.',
   })
   async get(@Param('id') id: string) {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.orders.get(id);
   }
 
@@ -147,11 +173,12 @@ export class OrderController {
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'SUPPLIER', 'ORGANIZATION_ADMIN')
   @ApiOperation({
     summary: 'Accept an order',
-    description: 'The supplier accepts. Only the supplying organization may.',
+    description: 'The supplier accepts. Only the supplying organization may.' + COMMAND_RECEIPT,
   })
   async confirm(@Param('id') id: string, @Headers('idempotency-key') idempotencyKey?: string) {
     return this.command('POST /v1/orders/:id/confirm', id, idempotencyKey, undefined, {
       command: 'confirm',
+      terms: () => [],
       work: (record) => this.orders.confirm(id, record),
       signal: ['orderConfirmed'],
     });
@@ -164,7 +191,8 @@ export class OrderController {
     summary: 'Record fulfilment',
     description:
       'The supplier records delivery. The order then waits for the buyer — nothing here ' +
-      'releases money, and no timer will.',
+      'releases money, and no timer will.' +
+      COMMAND_RECEIPT,
   })
   async fulfill(
     @Param('id') id: string,
@@ -173,6 +201,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/fulfill', id, idempotencyKey, dto, {
       command: 'fulfill',
+      terms: () => [dto.trackingReference ?? null, dto.note ?? null],
       work: (record) => this.orders.fulfill(id, dto, record),
       signal: ['orderFulfilled'],
     });
@@ -186,7 +215,8 @@ export class OrderController {
     description:
       'The only command that permits settlement. Only the **buying** organization may ' +
       'issue it — not the supplier, who would be confirming their own delivery, and not ' +
-      'a platform operator, who was not there.',
+      'a platform operator, who was not there.' +
+      COMMAND_RECEIPT,
   })
   async confirmReceipt(
     @Param('id') id: string,
@@ -195,6 +225,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/confirm-receipt', id, idempotencyKey, dto, {
       command: 'confirmReceipt',
+      terms: () => [dto.note ?? null],
       work: (record) => this.orders.confirmReceipt(id, dto, record),
       signal: ['receiptConfirmed'],
     });
@@ -207,7 +238,8 @@ export class OrderController {
     summary: 'Raise a dispute',
     description:
       'Stops settlement completely, on both this service and economic-service. Requires ' +
-      'a reason of at least a sentence: whoever resolves it needs to know what it is about.',
+      'a reason of at least a sentence: whoever resolves it needs to know what it is about. ' +
+      'Returns the order with disputeProof binding this filing to its openDisputeId.',
   })
   async dispute(
     @Param('id') id: string,
@@ -216,6 +248,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/disputes', id, idempotencyKey, dto, {
       command: 'raiseDispute',
+      terms: (order) => [order.openDisputeId, dto.reason],
       work: (record) => this.orders.raiseDispute(id, dto, record),
       signal: ['orderDisputed', dto.reason],
     });
@@ -236,7 +269,8 @@ export class OrderController {
       'A decision about a dispute the order no longer holds is refused 409 `CONFLICT`, ' +
       '`details[].code` `DISPUTE_DECISION_STALE`; `SETTLE` where the origin is not recorded, ' +
       'or a receipt to return to is missing, is refused 422 `BUSINESS_RULE_VIOLATION` ' +
-      '(`DISPUTE_ORIGIN_UNKNOWN`, `DISPUTE_RECEIPT_EVIDENCE_MISSING`).',
+      '(`DISPUTE_ORIGIN_UNKNOWN`, `DISPUTE_RECEIPT_EVIDENCE_MISSING`). ' +
+      'Returns the order with disputeProof binding this decision to the resolved dispute.',
   })
   async resolveDispute(
     @Param('id') id: string,
@@ -245,6 +279,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/disputes/resolve', id, idempotencyKey, dto, {
       command: 'resolveDispute',
+      terms: () => [dto.disputeId, dto.outcome, dto.resolution, dto.responsibility],
       work: (record) => this.orders.resolveDispute(id, dto, record),
       signal: ['disputeResolved', dto.outcome],
     });
@@ -257,7 +292,8 @@ export class OrderController {
     summary: 'Cancel an order',
     description:
       "Moves the order to CANCELLING. The refund is the saga's compensation step, so " +
-      'the order is not CANCELLED until the money has actually come back.',
+      'the order is not CANCELLED until the money has actually come back.' +
+      COMMAND_RECEIPT,
   })
   async cancel(
     @Param('id') id: string,
@@ -266,6 +302,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/cancel', id, idempotencyKey, dto, {
       command: 'cancel',
+      terms: () => [dto.reason],
       work: (record) => this.orders.cancel(id, dto, record),
       signal: ['orderCancelled', dto.reason],
     });
@@ -278,22 +315,47 @@ export class OrderController {
     summary: 'Review a completed order',
     description:
       'Only after the order is COMPLETED, and only once. A rating on an order that was ' +
-      'never delivered would be a rating of nothing.',
+      'never delivered would be a rating of nothing. The receiptProof binds this submission ' +
+      'and the committed review to the authenticated buyer and is renewed on replay.',
   })
   async review(
     @Param('id') id: string,
     @Body(zodPipe(submitReviewSchema)) dto: SubmitReviewDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+    @Headers() headers?: { authorization?: string },
+  ): Promise<OrderReviewReceipt> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
-    return this.idempotency.run(
-      'POST /v1/orders/:id/reviews',
+    const token = headers?.authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
+    if (!token) throw RastaError.unauthenticated();
+    const receipt = new ReviewReceipt(getOrganizationId(), id, key, dto);
+    const buyer = await this.orders.assertReplayVisible(id, 'review');
+    const stored = await this.idempotency.run<StoredReview>(
+      REVIEW_ENDPOINT,
       key,
       targeted(id, dto),
-      201,
-      (record) => this.orders.submitReview(id, dto, record),
-      () => this.orders.assertReplayVisible(id, 'review'),
+      HttpStatus.CREATED,
+      async (record) => {
+        const review = await this.orders.submitReview(id, dto, (tx, result) =>
+          record(tx, receipt.bind(result)),
+        );
+        return receipt.bind(review);
+      },
+      async (completion) => {
+        const review = await this.orders.replayReview(id, dto, completion, buyer);
+        if (
+          !completion ||
+          typeof completion !== 'object' ||
+          !('binding' in completion) ||
+          typeof completion.binding !== 'string'
+        ) {
+          throw RastaError.internal('Invalid order review completion');
+        }
+        // Keep the original fields for the strict completion check before signing.
+        return { ...completion, ...review, binding: completion.binding };
+      },
     );
+    return receipt.confirm(stored, token);
   }
 
   /**
@@ -309,9 +371,9 @@ export class OrderController {
    * `receiptConfirmed` to Y's saga, any tenant's. With `cancel` the saga's
    * compensation then refunded Y's money while Y's order row never moved.
    *
-   * **The order id is part of the request identity** ({@link targeted}). Key K
-   * reused on another order is the documented `409 IDEMPOTENCY_KEY_REUSED`,
-   * not a replay.
+   * **The order id is part of the request identity** ({@link targeted}). Only after
+   * the caller passes the party check can reusing a key on a different order
+   * return `409 IDEMPOTENCY_KEY_REUSED`. Recheck on replay and under the write lock.
    *
    * **The saga is signalled only when the command ran in this request.** A
    * replay ran nothing, so it has nothing to tell the saga: the original
@@ -328,27 +390,53 @@ export class OrderController {
    * `step.command` requires, by the rules as they are now — otherwise the
    * live command's 404 or 403, never the stored body.
    */
-  private async command<T>(
+  private async command(
     endpoint: string,
     id: string,
     idempotencyKey: string | undefined,
     body: unknown,
     step: {
-      command: OrderCommand;
-      work: (record: RecordResponse<T>) => Promise<T>;
+      work: (record: RecordResponse<OrderView>) => Promise<OrderView>;
       signal: [name: string, ...args: unknown[]];
+      command: Exclude<OrderCommand, 'place' | 'review'>;
+      terms: (order: OrderView) => readonly (string | null)[];
     },
-  ): Promise<T> {
+  ): Promise<OrderView & { disputeProof?: string; commandProof?: string }> {
+    assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
+    const buyer = await this.orders.assertReplayVisible(id, step.command);
     const { result, executed } = await this.idempotency.execute(
       endpoint,
       key,
       targeted(id, body),
       200,
       step.work,
-      () => this.orders.assertReplayVisible(id, step.command),
+      (stored, resultId) =>
+        this.orders.replayCommand(id, step.command, body, stored, buyer, resultId),
     );
     if (executed) await this.saga.signal(id, ...step.signal);
-    return result;
+
+    // Correlate only committed or revalidated responses. Never persist the proof
+    // or echo the key, actor or submitted text in an additional receipt field.
+    const actor = getContext();
+    const proof = createHmac('sha256', key)
+      .update(
+        JSON.stringify([
+          endpoint,
+          getOrganizationId(),
+          actor.authType,
+          actor.userId ?? null,
+          actor.callerService ?? null,
+          id,
+          result.buyerOrganizationId,
+          result.supplierOrganizationId,
+          result.status,
+          ...step.terms(result),
+        ]),
+      )
+      .digest('hex');
+    return step.command === 'raiseDispute' || step.command === 'resolveDispute'
+      ? { ...result, disputeProof: proof }
+      : { ...result, commandProof: proof };
   }
 }

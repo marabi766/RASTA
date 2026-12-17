@@ -254,6 +254,12 @@ const directoryOrganizationId = z
   .string()
   .regex(DIRECTORY_ORGANIZATION_ID_PATTERN, 'Expected an identifier of the form ORG_<ULID>');
 
+export const orderEligibilitySchema = z.strictObject({
+  organizationId: directoryOrganizationId,
+  eligible: z.boolean(),
+});
+export type OrderEligibility = z.infer<typeof orderEligibilitySchema>;
+
 const directoryOrganizationIds = z.preprocess(
   (value) => (typeof value === 'string' ? [value] : value),
   z

@@ -1,3 +1,4 @@
+import { testGatewayBase, testGatewaySource, testProfile } from '../../test/province';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { EnvValidationError, envEnumProbes, envRefusalOf } from '@rasta/config';
@@ -25,36 +26,94 @@ import {
  * owning configuration boundary and again at the behavioural one in
  * `../proxy/rate-limiter.spec.ts`.
  */
-const SERVICE_URLS: NodeJS.ProcessEnv = Object.fromEntries(
-  [
-    'IDENTITY',
-    'ORGANIZATION',
-    'ASSET',
-    'FLEET',
-    'MAINTENANCE',
-    'MARKETPLACE',
-    'PROCUREMENT',
-    'SUPPLIER',
-    'INVENTORY',
-    'CONSTRUCTION',
-    'CONTRACT',
-    'ECONOMIC',
-    'NOTIFICATION',
-    'DOCUMENT',
-    'AUDIT',
-    'ANALYTICS',
-  ].map((name) => [`${name}_SERVICE_URL`, `http://${name.toLowerCase()}:3000`]),
-);
+const BASE = testGatewaySource();
 
-const BASE: NodeJS.ProcessEnv = {
-  ...SERVICE_URLS,
-  REDIS_URL: 'redis://localhost:6379',
-  OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
-  OIDC_JWKS_URI: 'http://localhost:8080/realms/rasta/protocol/openid-connect/certs',
-  OIDC_AUDIENCE: 'rasta-api',
-  INTERNAL_TOKEN_SECRET: 'a_secret_that_is_at_least_thirty_two_chars',
-  NODE_ENV: 'test',
-};
+describe('provincial gateway upstreams', () => {
+  const profile = (...modules: string[]): string => JSON.stringify({ ...testProfile, modules });
+  const shared = {
+    IDENTITY_SERVICE_URL: 'http://identity:3000',
+    ORGANIZATION_SERVICE_URL: 'http://organization:3000',
+    ASSET_SERVICE_URL: 'http://asset:3000',
+    NOTIFICATION_SERVICE_URL: 'http://notification:3000',
+    DOCUMENT_SERVICE_URL: 'http://document:3000',
+    AUDIT_SERVICE_URL: 'http://audit:3000',
+  };
+  const parts = {
+    ...shared,
+    MARKETPLACE_SERVICE_URL: 'http://marketplace:3000',
+    SUPPLIER_SERVICE_URL: 'http://supplier:3000',
+    ECONOMIC_SERVICE_URL: 'http://economic:3000',
+  };
+
+  it('starts with just shared and direct-order URLs and ignores unrelated host settings', () => {
+    const source = { ...testGatewayBase, ...parts, RASTA_PROVINCE_PROFILE: profile('parts') };
+    expect(loadGatewayEnv(source).upstreams).toEqual(parts);
+    const env = loadGatewayEnv({ ...BASE, ...source, FLEET_SERVICE_URL: 'invalid' });
+    expect(env.upstreams).toEqual(parts);
+    expect(env.profile.modules).toEqual(['parts']);
+  });
+
+  it('keeps grouped demands independent and adds economic for confidential RFQ', () => {
+    const grouped = {
+      ...shared,
+      PROCUREMENT_SERVICE_URL: 'http://procurement:3000',
+      SUPPLIER_SERVICE_URL: parts.SUPPLIER_SERVICE_URL,
+    };
+    expect(
+      loadGatewayEnv({
+        ...testGatewayBase,
+        ...grouped,
+        RASTA_PROVINCE_PROFILE: profile('procurement'),
+      }).upstreams,
+    ).toEqual(grouped);
+    expect(
+      loadGatewayEnv({
+        ...BASE,
+        RASTA_PROVINCE_PROFILE: profile('procurement', 'rfq'),
+      }).upstreams,
+    ).toEqual({ ...grouped, ECONOMIC_SERVICE_URL: parts.ECONOMIC_SERVICE_URL });
+  });
+
+  it.each([
+    ['parts', 'MARKETPLACE_SERVICE_URL'],
+    ['parts', 'SUPPLIER_SERVICE_URL'],
+    ['parts', 'ECONOMIC_SERVICE_URL'],
+    ['parts', 'IDENTITY_SERVICE_URL'],
+    ['procurement', 'PROCUREMENT_SERVICE_URL'],
+    ['procurement', 'SUPPLIER_SERVICE_URL'],
+    ['inventory', 'INVENTORY_SERVICE_URL'],
+    ['rewards', 'ECONOMIC_SERVICE_URL'],
+    ['insurance', 'ASSET_SERVICE_URL'],
+  ])('refuses %s without %s', (module, key) => {
+    expect(() =>
+      loadGatewayEnv({
+        ...BASE,
+        RASTA_PROVINCE_PROFILE: profile(module),
+        [key]: undefined,
+      }),
+    ).toThrow(key);
+  });
+
+  it.each([undefined, profile('rfq'), profile('parts', 'return-shipments'), profile('unknown')])(
+    'rejects missing or invalid module dependencies before URL selection (case %#)',
+    (value) => {
+      expect(() => loadGatewayEnv({ ...BASE, RASTA_PROVINCE_PROFILE: value })).toThrow(
+        EnvValidationError,
+      );
+    },
+  );
+
+  it('keeps credential-bearing selected URLs out of validation failures', () => {
+    const loadInvalid = (): void => {
+      loadGatewayEnv({
+        ...BASE,
+        MARKETPLACE_SERVICE_URL: 'http://private-sentinel@marketplace:3000',
+      });
+    };
+    expect(loadInvalid).toThrow('MARKETPLACE_SERVICE_URL');
+    expect(loadInvalid).not.toThrow('private-sentinel');
+  });
+});
 
 const load = (value?: string) =>
   loadGatewayEnv({

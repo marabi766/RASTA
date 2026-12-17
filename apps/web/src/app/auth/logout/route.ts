@@ -27,7 +27,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   // still be able to sign out (`readStoredSessionForLogout`).
   const session = await readStoredSessionForLogout();
 
-  if (!session) return NextResponse.redirect(`${env.WEB_PUBLIC_ORIGIN}/login`);
+  if (!session) return NextResponse.redirect(`${env.WEB_PUBLIC_ORIGIN}/login`, 303);
 
   const form = await request.formData().catch(() => null);
   if (!form || !csrfMatches(session.csrfToken, form.get('csrf'))) {
@@ -38,9 +38,11 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   const endSession = new URL(endpointsFor(env.OIDC_ISSUER_URL).endSession);
   endSession.searchParams.set('client_id', env.OIDC_CLIENT_ID);
+  endSession.searchParams.set('ui_locales', 'fa');
+  endSession.searchParams.set('kc_locale', 'fa');
   endSession.searchParams.set('post_logout_redirect_uri', `${env.WEB_PUBLIC_ORIGIN}/login`);
 
-  const response = NextResponse.redirect(endSession.toString());
+  const response = NextResponse.redirect(endSession.toString(), 303);
   response.cookies.delete(SESSION_COOKIE);
   // What this login held on the server (`server/unresolved-request.ts`) goes with
   // it — deleted, not merely unreachable. A store that cannot be reached does not

@@ -176,3 +176,28 @@ export const quotationReceiptViewSchema = z
   })
   .strict();
 export type QuotationReceiptView = z.infer<typeof quotationReceiptViewSchema>;
+
+export const authenticatedQuotationReceiptSchema = quotationReceiptViewSchema.extend({
+  receiptTag: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .describe(
+      'Response-only HMAC-SHA256 binding the bearer, buyer, supplier, RFQ, operation, submission, canonical terms and receipt. Recomputed for each authorized read or replay. Never store or log it.',
+    ),
+});
+export type AuthenticatedQuotationReceipt = z.infer<typeof authenticatedQuotationReceiptSchema>;
+
+const receiptTime = z.strictObject({ receivedAt: z.iso.datetime() });
+export const reviewedQuotationSchema = receiptTime.extend({
+  quotationId: z.string().min(1),
+  supplierOrganizationId: z.string().min(1),
+  status: z.literal('SUBMITTED'),
+  content: quotationContentSchema,
+});
+const list = z.strictObject({ rfqId: z.string(), count: z.number().int().nonnegative() });
+export const quotationListSchema = z.union([
+  list.extend({ opened: z.literal(false), items: z.array(receiptTime) }),
+  list.extend({ opened: z.literal(true), items: z.array(reviewedQuotationSchema) }),
+]);
+export type QuotationList = z.infer<typeof quotationListSchema>;
+export type ReviewedQuotation = z.infer<typeof reviewedQuotationSchema>;

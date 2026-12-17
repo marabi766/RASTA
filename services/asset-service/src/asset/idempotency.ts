@@ -9,6 +9,45 @@ import { IN_FLIGHT_WAIT_MS, WAIT_TRANSACTION_SLACK_MS } from '../config/operatio
 
 export { IN_FLIGHT_WAIT_MS };
 
+export const CREATE_ASSET_ENDPOINT = 'POST /v1/assets';
+export const ATTACH_DOCUMENT_ENDPOINT = 'POST /v1/assets/{id}/documents';
+export const RECORD_POLICY_ENDPOINT = 'POST /v1/assets/{id}/insurance-policies';
+export const SUBMIT_CLAIM_ENDPOINT = 'POST /v1/assets/{id}/insurance-claims';
+export const RECORD_INSPECTION_ENDPOINT = 'POST /v1/assets/{id}/inspections';
+export const CREATED_STATUS = 201;
+
+const RESPONSE_BINDINGS = {
+  [CREATE_ASSET_ENDPOINT]: 'registration-v1',
+  [ATTACH_DOCUMENT_ENDPOINT]: 'attachment-v1',
+  [RECORD_POLICY_ENDPOINT]: 'policy-v1',
+  [SUBMIT_CLAIM_ENDPOINT]: 'claim-v1',
+  [RECORD_INSPECTION_ENDPOINT]: 'inspection-v1',
+} as const;
+type BoundEndpoint = keyof typeof RESPONSE_BINDINGS;
+
+function bindsResponse(endpoint: string): endpoint is BoundEndpoint {
+  return Object.hasOwn(RESPONSE_BINDINGS, endpoint);
+}
+
+/** Separate from responseBody so replacing the JSON cannot redirect the replay. */
+export function responseBinding(
+  endpoint: BoundEndpoint,
+  key: string,
+  request: unknown,
+  view: unknown,
+): string {
+  const digest = hashRequest({
+    organizationId: getOrganizationId(),
+    caller: getContext().userId ?? null,
+    endpoint,
+    key,
+    request,
+    status: CREATED_STATUS,
+    view,
+  });
+  return `${RESPONSE_BINDINGS[endpoint]}:${digest}`;
+}
+
 /** `Retry-After` on the in-flight 409, as docs/06 § 6.8 states it. */
 const IN_FLIGHT_RETRY_AFTER_SECONDS = 1;
 
@@ -122,9 +161,11 @@ export interface ClaimFence<T> {
  * request would answer (for an asset transferred away since: `404 NOT_FOUND`,
  * as for one that never existed); the stored body is then never returned.
  */
-export type ReplayGuard<T> = (stored: T) => Promise<void>;
+export type ReplayGuard<T> = (stored: T, binding?: string) => Promise<T>;
 
-type Claim = { kind: 'PROCEED'; token: string } | { kind: 'REPLAY'; status: number; body: unknown };
+type Claim =
+  | { kind: 'PROCEED'; token: string }
+  | { kind: 'REPLAY'; status: number | null; body: unknown; binding?: string };
 
 export type IdempotencyEnv = Pick<
   AssetEnv,
@@ -204,10 +245,8 @@ export class IdempotencyStore {
   ) {}
 
   /**
-   * Runs `work` at most once for this key, and returns its result — or the
-   * stored result of the request that already ran it, once `stillVisible` has
-   * confirmed the caller may still see what it names. Either way the value is
-   * the JSON the first request answered with.
+   * Runs `work` at most once for this key, and returns its result or
+   * the authorized response projected by the route on a completed replay.
    */
   async execute<T>(
     endpoint: string,
@@ -215,13 +254,12 @@ export class IdempotencyStore {
     body: unknown,
     successStatus: number,
     work: (fence: ClaimFence<T>) => Promise<T>,
-    stillVisible: ReplayGuard<T>,
+    replay: ReplayGuard<T>,
   ): Promise<{ result: T; executed: boolean }> {
     const claim = await this.claim(endpoint, key, body);
     if (claim.kind === 'REPLAY') {
-      const stored = claim.body as T;
-      await stillVisible(stored);
-      return { result: stored, executed: false };
+      if (claim.status !== successStatus) throw RastaError.upstreamUnavailable('asset');
+      return { result: await replay(claim.body as T, claim.binding), executed: false };
     }
 
     let stored: { value: T } | undefined;
@@ -229,7 +267,10 @@ export class IdempotencyStore {
       hold: (tx) => this.hold(tx, endpoint, key, claim.token),
       complete: async (tx, result) => {
         const value = JSON.parse(JSON.stringify(result)) as T;
-        await this.storeResponse(tx, endpoint, key, claim.token, successStatus, value);
+        const binding = bindsResponse(endpoint)
+          ? responseBinding(endpoint, key, body, value)
+          : undefined;
+        await this.storeResponse(tx, endpoint, key, claim.token, successStatus, value, binding);
         stored = { value };
         return value;
       },
@@ -288,12 +329,16 @@ export class IdempotencyStore {
     token: string,
     status: number,
     body: unknown,
+    binding?: string,
   ): Promise<void> {
     const organizationId = getOrganizationId();
     const { count } = await tx.idempotencyKey.updateMany({
       where: { organizationId, endpoint, key, claimToken: token, state: 'IN_PROGRESS' },
       data: {
         state: 'COMPLETED',
+        // The UUID fences IN_PROGRESS only. Install the binding in this same
+        // update, still matching the original UUID in the predicate.
+        ...(binding ? { claimToken: binding } : {}),
         responseStatus: status,
         responseBody: body as object,
         expiresAt: this.expiry(new Date()),
@@ -414,8 +459,9 @@ export class IdempotencyStore {
     idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
     return {
       kind: 'REPLAY',
-      status: existing.responseStatus ?? 200,
+      status: existing.responseStatus,
       body: existing.responseBody,
+      ...(bindsResponse(endpoint) ? { binding: existing.claimToken } : {}),
     };
   }
 

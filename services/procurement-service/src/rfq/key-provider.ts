@@ -40,7 +40,12 @@ export interface WrappedKey {
   readonly tag: Buffer;
 }
 
+type ActorScope = { organizationId: string; id: string; kekId: string };
+
 export interface RfqKeyProvider {
+  /** Same namespace for all claims to preserve compareActors' cross-claim checks. */
+  actorFingerprint(rfq: ActorScope, value: string): string;
+  matrixDigest(rfq: ActorScope, value: string): string;
   /** Wraps a PKCS#8 private key. Never mutates or retains `privateKeyDer`. */
   wrap(privateKeyDer: Buffer, context: KeyContext): WrappedKey;
   /** Returns the PKCS#8 private key. The caller zeroises it (`fill(0)`) when done. */
@@ -177,6 +182,27 @@ export class EnvKekProvider implements RfqKeyProvider {
     );
   }
 
+  actorFingerprint(rfq: ActorScope, value: string): string {
+    return this.fingerprint('rasta.procurement.rfq-actor.v1', rfq, value);
+  }
+
+  matrixDigest(rfq: ActorScope, value: string): string {
+    return this.fingerprint('rasta.procurement.rfq-matrix.v1', rfq, value);
+  }
+
+  private fingerprint(label: string, rfq: ActorScope, value: string): string {
+    const kek = this.configuration?.keys.get(rfq.kekId);
+    if (!kek) throw new SealingError('KEY_UNAVAILABLE');
+    const key = Buffer.from(hkdfSync('sha256', kek, Buffer.alloc(0), label, KEK_BYTES));
+    try {
+      return createHmac('sha256', key)
+        .update(lengthPrefixed(label, rfq.organizationId, rfq.id, value))
+        .digest('hex');
+    } finally {
+      key.fill(0);
+    }
+  }
+
   requestDigest(context: RequestDigestContext, data: string): string {
     const configuration = this.configuration;
     const kek = configuration?.keys.get(configuration.currentId);
@@ -202,7 +228,11 @@ export class EnvKekProvider implements RfqKeyProvider {
     if (salt.length !== SALT_BYTES || salt.toString('hex') !== saltHex) return false;
     const expected = requestMac(kek, salt, context, data);
     const actual = Buffer.from(macHex, 'hex');
-    return actual.length === expected.length && timingSafeEqual(actual, expected);
+    return (
+      actual.length === expected.length &&
+      actual.toString('hex') === macHex &&
+      timingSafeEqual(actual, expected)
+    );
   }
 }
 

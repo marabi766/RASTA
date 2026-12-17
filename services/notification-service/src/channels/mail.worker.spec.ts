@@ -1,13 +1,15 @@
 import { MailWorker, MAIL_ERROR_CLASSES } from './mail.worker';
 import { localMinuteOfDay, MINUTES_PER_DAY, type QuietWindow } from './quiet-hours';
-import { LeaseLostError } from '../notification/notification.repository';
-import type {
+import {
+  LeaseLostError,
   NotificationRepository,
-  SendableDelivery,
+  type SendableDelivery,
 } from '../notification/notification.repository';
 import type { EventPublisher } from '../events/publisher';
 import type { MailChannel, MailSendResult } from './mail.channel.port';
 import type { EmailTemplate } from './email-render';
+import { templateReader, type TemplateReader } from './template.reader';
+import type { PrismaService } from '../prisma/prisma.service';
 import type { ScrubbedLogger } from '../logging/scrub';
 
 /**
@@ -88,6 +90,7 @@ function fakeRepository(options: { quiet?: boolean; leaseLost?: boolean } = {}) 
 
   const repository = {
     claimSendable: jest.fn(async () => []),
+    renewMailClaim: jest.fn(async () => true),
     quietWindowFor: jest.fn(async () => (options.quiet ? quietAroundNow('Asia/Tehran') : null)),
     releaseUntil: jest.fn(async (_d: unknown, at: Date) => {
       released.push({ at });
@@ -149,13 +152,13 @@ const options = {
 function worker(
   repo: ReturnType<typeof fakeRepository>,
   mail: ReturnType<typeof fakeMail>,
-  template: EmailTemplate | null = TEMPLATE,
+  readTemplate: TemplateReader = async () => TEMPLATE,
 ): MailWorker {
   return new MailWorker(
     repo.repository,
     mail.channel,
     repo.publisher,
-    async () => template,
+    readTemplate,
     options,
     silent(),
   );
@@ -256,6 +259,86 @@ describe('which failures are worth another attempt', () => {
   });
 });
 
+describe('template lookup outages', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it.each(['primary', 'fallback'])(
+    'defers a %s read failure without spending the last attempt, then sends once',
+    async (lookup) => {
+      jest.useFakeTimers();
+      const repo = fakeRepository();
+      const mail = fakeMail({ outcome: 'SENT' });
+      const claimed = delivery({ locale: 'en-US', attemptCount: 5, maxAttempts: 6 });
+      const locales = lookup === 'primary' ? [claimed.locale] : [claimed.locale, TEMPLATE.locale];
+      const read = jest.fn<ReturnType<TemplateReader>, Parameters<TemplateReader>>();
+      if (lookup === 'fallback') read.mockResolvedValueOnce(null);
+      read.mockRejectedValueOnce(new Error('database unavailable'));
+      if (lookup === 'fallback') read.mockResolvedValueOnce(null);
+      read.mockResolvedValueOnce(
+        lookup === 'primary' ? { ...TEMPLATE, locale: claimed.locale } : TEMPLATE,
+      );
+      const current = worker(repo, mail, read);
+      const reads = locales.map((locale) => [claimed.templateKey, claimed.templateVersion, locale]);
+
+      await current.sendOne(claimed);
+
+      expect(read.mock.calls).toEqual(reads);
+      expect(mail.sent).toHaveLength(0);
+      expect(repo.settled).toHaveLength(0);
+      expect(repo.published).toHaveLength(0);
+      expect(repo.released).toHaveLength(1);
+      const retryAt = repo.released[0]!.at;
+      expect(repo.repository.releaseUntil).toHaveBeenCalledWith(claimed, retryAt, null);
+      expect(retryAt.getTime()).toBeGreaterThan(Date.now());
+      expect(retryAt.getTime() - Date.now()).toBeLessThanOrEqual(options.backoffMaxSeconds * 1000);
+
+      jest.setSystemTime(retryAt);
+      await current.sendOne({ ...claimed, claimToken: 'token-reclaimed' });
+
+      expect(read.mock.calls).toEqual([...reads, ...reads]);
+      expect(repo.released).toHaveLength(1);
+      expect(mail.sent).toHaveLength(1);
+      expect(repo.settled).toMatchObject([{ outcome: 'SUCCESS', nextAttemptAt: null }]);
+      expect(repo.published).toMatchObject([
+        {
+          eventName: 'NOTIFICATION_SENT',
+          payload: { deliveryId: claimed.id, organizationId: claimed.organizationId, attemptNo: 6 },
+        },
+      ]);
+    },
+  );
+
+  it('leaves a lost lease alone and keeps the database error out of logs', async () => {
+    const repo = fakeRepository();
+    const mail = fakeMail({ outcome: 'SENT' });
+    const logger = { ...silent(), warn: jest.fn(), error: jest.fn() };
+    const read = async (): Promise<never> => {
+      throw new Error('private database detail');
+    };
+    jest.mocked(repo.repository.releaseUntil).mockResolvedValueOnce(false);
+    const current = new MailWorker(
+      repo.repository,
+      mail.channel,
+      repo.publisher,
+      read,
+      options,
+      logger,
+    );
+
+    await current.sendOne(delivery());
+
+    expect(repo.repository.releaseUntil).toHaveBeenCalledTimes(1);
+    expect(mail.sent).toHaveLength(0);
+    expect(repo.settled).toHaveLength(0);
+    expect(repo.published).toHaveLength(0);
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('lease lost'));
+    expect(JSON.stringify(logger.warn.mock.calls)).not.toContain('private database detail');
+  });
+});
+
 describe('what is refused before a socket is opened', () => {
   it('fails permanently when the template cannot render', async () => {
     const repo = fakeRepository();
@@ -269,14 +352,57 @@ describe('what is refused before a socket is opened', () => {
     expect(repo.settled[0]!.errorClass).toBe(MAIL_ERROR_CLASSES.RENDER_FAILED);
   });
 
-  it('fails permanently when no published version exists', async () => {
+  it.each([
+    { locale: 'en-US', expected: ['en-US', TEMPLATE.locale] },
+    { locale: TEMPLATE.locale, expected: [TEMPLATE.locale] },
+  ])(
+    'fails permanently when no published version exists for $locale',
+    async ({ locale, expected }) => {
+      const repo = fakeRepository();
+      const mail = fakeMail({ outcome: 'SENT' });
+
+      const read = jest.fn(async () => null);
+      await worker(repo, mail, read).sendOne(delivery({ locale }));
+
+      expect(read.mock.calls).toEqual(
+        expected.map((value) => [TEMPLATE.key, TEMPLATE.version, value]),
+      );
+      expect(mail.sent).toHaveLength(0);
+      expect(repo.released).toHaveLength(0);
+      expect(repo.settled).toMatchObject([
+        {
+          outcome: 'PERMANENT_FAILURE',
+          errorClass: MAIL_ERROR_CLASSES.TEMPLATE_MISSING,
+          nextAttemptAt: null,
+        },
+      ]);
+      expect(repo.published).toMatchObject([
+        { eventName: 'NOTIFICATION_FAILED', payload: { finalStatus: 'FAILED' } },
+      ]);
+    },
+  );
+
+  it('rejects malformed stored variables permanently without trying another locale', async () => {
     const repo = fakeRepository();
     const mail = fakeMail({ outcome: 'SENT' });
+    const findUnique = jest.fn(async () => ({
+      subjectTemplate: TEMPLATE.subject,
+      bodyTemplate: TEMPLATE.body,
+      requiredVariables: [{ name: 'assetId', format: 'INVALID' }],
+    }));
+    const read = templateReader({
+      client: { notificationTemplateVersion: { findUnique } },
+    } as unknown as PrismaService);
 
-    await worker(repo, mail, null).sendOne(delivery());
+    await worker(repo, mail, read).sendOne(delivery({ locale: 'en-US' }));
 
+    expect(findUnique).toHaveBeenCalledTimes(1);
     expect(mail.sent).toHaveLength(0);
-    expect(repo.settled[0]!.errorClass).toBe(MAIL_ERROR_CLASSES.TEMPLATE_MISSING);
+    expect(repo.released).toHaveLength(0);
+    expect(repo.settled).toMatchObject([
+      { outcome: 'PERMANENT_FAILURE', errorClass: MAIL_ERROR_CLASSES.TEMPLATE_MISSING },
+    ]);
+    expect(repo.published).toMatchObject([{ eventName: 'NOTIFICATION_FAILED' }]);
   });
 
   it('fails permanently when the snapshot has no address', async () => {
@@ -291,6 +417,265 @@ describe('what is refused before a socket is opened', () => {
 });
 
 describe('quiet hours are re-checked at the moment of sending', () => {
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  const night = { startMinute: 22 * 60, endMinute: 7 * 60, timezone: 'Asia/Tehran' };
+
+  function useQuietWindowLookup(repository: NotificationRepository, row: unknown): jest.Mock {
+    const findUnique = jest.fn().mockResolvedValue(row);
+    const preferences = new NotificationRepository({
+      client: { notificationQuietHours: { findUnique } },
+    } as unknown as PrismaService);
+    repository.quietWindowFor = preferences.quietWindowFor.bind(preferences);
+    return findUnique;
+  }
+
+  it.each(['matching', 'absent'])('honours %s preferences at night', async (state) => {
+    jest.useFakeTimers({ now: new Date('2026-12-17T19:00:00Z') });
+    const claimed = delivery();
+    const repo = fakeRepository();
+    const mail = fakeMail({});
+    const row = { organizationId: claimed.organizationId, userId: claimed.userId, ...night };
+    useQuietWindowLookup(repo.repository, state === 'matching' ? row : null);
+
+    await worker(repo, mail).sendOne(claimed);
+
+    if (state === 'matching') {
+      const end = new Date('2026-12-18T03:30:00Z');
+      expect(repo.repository.releaseUntil).toHaveBeenCalledWith(claimed, end, end);
+      expect(mail.channel.send).not.toHaveBeenCalled();
+      expect(repo.repository.settleAttempt).not.toHaveBeenCalled();
+    } else {
+      expect(repo.repository.releaseUntil).not.toHaveBeenCalled();
+      expect(mail.channel.send).toHaveBeenCalledTimes(1);
+      expect(repo.settled).toMatchObject([{ outcome: 'SUCCESS' }]);
+    }
+  });
+
+  it.each([
+    ['initial', { organizationId: 'ORG_B' }],
+    ['initial', { userId: 'USR_2' }],
+    ['refresh', { organizationId: 'ORG_B' }],
+    ['refresh', { userId: 'USR_2' }],
+  ] as const)(
+    'defers a mismatched %s quiet window (%j) without an attempt',
+    async (stage, other) => {
+      jest.useFakeTimers({ now: new Date('2026-12-17T12:00:00Z') });
+      const claimed = delivery({ attemptCount: 2, maxAttempts: 3 });
+      const repo = fakeRepository();
+      const mail = fakeMail({});
+      // Outside quiet hours, trusting this row or treating it as absent would send mail.
+      const findUnique = useQuietWindowLookup(repo.repository, {
+        organizationId: claimed.organizationId,
+        userId: claimed.userId,
+        ...other,
+        ...night,
+      });
+      if (stage === 'refresh') findUnique.mockResolvedValueOnce(null);
+
+      await worker(repo, mail).sendOne(claimed);
+
+      expect(findUnique).toHaveBeenCalledTimes(stage === 'refresh' ? 2 : 1);
+      const release = jest.mocked(repo.repository.releaseUntil);
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(release).toHaveBeenCalledWith(claimed, expect.any(Date), null);
+      expect(release.mock.calls[0]![1].getTime()).toBeGreaterThan(Date.now());
+      expect(mail.channel.send).not.toHaveBeenCalled();
+      expect(repo.repository.settleAttempt).not.toHaveBeenCalled();
+      expect(repo.publisher.enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['released', 'lease lost', 'unconfirmed'])(
+    'defers on an unreadable quiet window and processes the next claim (%s)',
+    async (result) => {
+      jest.useFakeTimers();
+      const repo = fakeRepository();
+      const mail = fakeMail({});
+      const logger = { ...silent(), warn: jest.fn(), error: jest.fn(), info: jest.fn() };
+      const read = jest.fn(async () => TEMPLATE);
+      const blocked = delivery({ attemptCount: 2, maxAttempts: 3 });
+      const next = delivery({
+        id: 'NTD_2',
+        intentId: 'NTI_2',
+        organizationId: 'ORG_B',
+        userId: 'USR_2',
+        claimToken: 'token-2',
+        email: 'next@example.invalid',
+      });
+      jest
+        .mocked(repo.repository.claimSendable)
+        .mockResolvedValueOnce([blocked])
+        .mockResolvedValueOnce([next]);
+      const lookup = jest.mocked(repo.repository.quietWindowFor);
+      lookup.mockRejectedValueOnce(new Error('private read detail'));
+      const release = jest.mocked(repo.repository.releaseUntil);
+      if (result === 'lease lost') release.mockResolvedValueOnce(false);
+      if (result === 'unconfirmed')
+        release.mockRejectedValueOnce(new Error('private write detail'));
+      const current = new MailWorker(
+        repo.repository,
+        mail.channel,
+        repo.publisher,
+        read,
+        options,
+        logger,
+      );
+
+      await expect(current.tick()).resolves.toBe(2);
+
+      expect(lookup.mock.calls).toEqual([
+        [blocked.organizationId, blocked.userId],
+        [next.organizationId, next.userId],
+        [next.organizationId, next.userId],
+      ]);
+      expect(release).toHaveBeenCalledTimes(1);
+      const retryAt = release.mock.calls[0]![1];
+      expect(release).toHaveBeenCalledWith(blocked, retryAt, null);
+      // Two spent attempts put this claim on the 30s rung, with half-to-full jitter.
+      expect(retryAt.getTime() - Date.now()).toBeGreaterThanOrEqual(15_000);
+      expect(retryAt.getTime() - Date.now()).toBeLessThanOrEqual(30_000);
+      const outcome = result === 'released' ? `retry at ${retryAt.toISOString()}` : result;
+      expect(logger.warn).toHaveBeenCalledTimes(1);
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(outcome));
+      if (result !== 'released') {
+        expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('retry at'));
+      }
+      expect(logger.error).not.toHaveBeenCalled();
+      const logs = JSON.stringify([logger.warn.mock.calls, logger.info.mock.calls]);
+      expect(logs).not.toContain('private');
+      expect(logs).not.toContain(blocked.claimToken);
+      expect(logs).not.toContain(blocked.email);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(mail.sent).toMatchObject([{ to: next.email }]);
+      expect(repo.settled).toMatchObject([{ delivery: next, outcome: 'SUCCESS' }]);
+      expect(repo.published).toMatchObject([
+        {
+          eventName: 'NOTIFICATION_SENT',
+          payload: { deliveryId: next.id, organizationId: next.organizationId, attemptNo: 1 },
+        },
+      ]);
+    },
+  );
+
+  it.each(['enabled', 'removed', 'unavailable', 'critical'])(
+    'refreshes quiet hours after a delayed template read (%s)',
+    async (change) => {
+      jest.useFakeTimers({ now: new Date('2026-12-17T18:29:59Z') });
+      const repo = fakeRepository();
+      const mail = fakeMail({});
+      const claimed = delivery({
+        severity: change === 'critical' ? 'CRITICAL' : 'WARNING',
+        attemptCount: 2,
+        maxAttempts: 3,
+      });
+      const window = { startMinute: 22 * 60, endMinute: 7 * 60, timezone: 'Asia/Tehran' };
+      const lookup = jest.mocked(repo.repository.quietWindowFor);
+      if (change === 'removed') lookup.mockResolvedValue(window);
+      const renew = jest.mocked(repo.repository.renewMailClaim);
+      const delayMs = 1_000;
+      const read = jest.fn(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        return TEMPLATE;
+      });
+      const running = worker(repo, mail, read).sendOne(claimed);
+      await jest.advanceTimersByTimeAsync(delayMs - 1);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(renew).not.toHaveBeenCalled();
+
+      if (change === 'unavailable') lookup.mockRejectedValue(new Error('private read detail'));
+      else lookup.mockResolvedValue(change === 'removed' ? null : window);
+      await jest.advanceTimersByTimeAsync(1);
+      await running;
+
+      expect(lookup.mock.calls).toEqual([
+        [claimed.organizationId, claimed.userId],
+        [claimed.organizationId, claimed.userId],
+      ]);
+      if (change !== 'unavailable') {
+        expect(renew).toHaveBeenCalledTimes(1);
+        expect(lookup.mock.invocationCallOrder[1]!).toBeLessThan(
+          renew.mock.invocationCallOrder[0]!,
+        );
+      }
+      if (change === 'removed' || change === 'critical') {
+        expect(repo.repository.releaseUntil).not.toHaveBeenCalled();
+        expect(mail.sent).toMatchObject([{ to: claimed.email }]);
+        expect(repo.settled).toMatchObject([{ outcome: 'SUCCESS' }]);
+        return;
+      }
+      expect(mail.channel.send).not.toHaveBeenCalled();
+      expect(repo.repository.settleAttempt).not.toHaveBeenCalled();
+      expect(repo.publisher.enqueue).not.toHaveBeenCalled();
+      const release = jest.mocked(repo.repository.releaseUntil);
+      expect(release).toHaveBeenCalledTimes(1);
+      if (change === 'unavailable') {
+        expect(renew).not.toHaveBeenCalled();
+        const retryAt = release.mock.calls[0]![1];
+        expect(release).toHaveBeenCalledWith(claimed, retryAt, null);
+        expect(retryAt.getTime()).toBeGreaterThan(Date.now());
+      } else {
+        const end = new Date('2026-12-18T03:30:00Z');
+        expect(release).toHaveBeenCalledWith(claimed, end, end);
+      }
+    },
+  );
+
+  it.each(['template lookup', 'claim renewal', 'neither'])(
+    'honours the resolved window when %s crosses 22:00 in Tehran',
+    async (crossing) => {
+      const repo = fakeRepository();
+      const mail = fakeMail({});
+      const claimed = delivery();
+      const window = { startMinute: 22 * 60, endMinute: 7 * 60, timezone: 'Asia/Tehran' };
+      const start = new Date('2026-12-17T18:30:00Z');
+      const end = new Date('2026-12-18T03:30:00Z');
+      let now = new Date('2026-12-17T18:29:59Z');
+      jest.mocked(repo.repository.quietWindowFor).mockResolvedValue(window);
+      const read = jest.fn(async () => {
+        if (crossing === 'template lookup') now = start;
+        return TEMPLATE;
+      });
+      jest.mocked(repo.repository.renewMailClaim).mockImplementationOnce(async () => {
+        if (crossing === 'claim renewal') now = start;
+        return true;
+      });
+      const current = new MailWorker(
+        repo.repository,
+        mail.channel,
+        repo.publisher,
+        read,
+        { ...options, now: () => now },
+        silent(),
+      );
+
+      await current.sendOne(claimed);
+
+      expect(repo.repository.quietWindowFor).toHaveBeenCalledTimes(2);
+      expect(repo.repository.quietWindowFor).toHaveBeenCalledWith(
+        claimed.organizationId,
+        claimed.userId,
+      );
+      expect(read).toHaveBeenCalledTimes(1);
+      if (crossing === 'neither') {
+        expect(repo.repository.releaseUntil).not.toHaveBeenCalled();
+        expect(mail.sent).toHaveLength(1);
+        expect(repo.settled).toMatchObject([{ outcome: 'SUCCESS' }]);
+        expect(repo.published).toMatchObject([{ eventName: 'NOTIFICATION_SENT' }]);
+        return;
+      }
+
+      expect(repo.repository.releaseUntil).toHaveBeenCalledTimes(1);
+      expect(repo.repository.releaseUntil).toHaveBeenCalledWith(claimed, end, end);
+      expect(mail.channel.send).not.toHaveBeenCalled();
+      expect(repo.repository.settleAttempt).not.toHaveBeenCalled();
+      expect(repo.publisher.enqueue).not.toHaveBeenCalled();
+    },
+  );
+
   it('defers without recording an attempt', async () => {
     // A deferral is not a failure. Recording one would spend a rung of the
     // retry ladder on somebody being asleep, and six nights would kill a
@@ -399,6 +784,119 @@ describe('stopping on shutdown (OutboxShutdown)', () => {
 describe('claim admission and abandonment', () => {
   beforeEach(() => jest.useFakeTimers());
   afterEach(() => jest.useRealTimers());
+
+  it.each([
+    ['expiry', 'quiet window'],
+    ['takeover', 'quiet window refresh'],
+    ['takeover', 'fallback template'],
+    ['renewal failure', 'fallback template'],
+    ['foreign tenant', 'quiet window'],
+    ['near expiry', 'quiet window'],
+  ])('checks for %s after a slow %s lookup', async (scenario, lookup) => {
+    const repo = fakeRepository();
+    const mail = fakeMail({});
+    const claimed = delivery({ locale: 'en-US' });
+    const logger = { ...silent(), warn: jest.fn(), error: jest.fn() };
+    const leaseMs = options.leaseSeconds * 1000;
+    const delayMs = scenario === 'expiry' ? leaseMs : leaseMs - 1;
+    const delay = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (lookup === 'quiet window' || lookup === 'quiet window refresh') {
+      const preference = jest.mocked(repo.repository.quietWindowFor);
+      if (lookup === 'quiet window refresh') preference.mockResolvedValueOnce(null);
+      preference.mockImplementationOnce(async () => {
+        await delay();
+        return null;
+      });
+    }
+    const read: TemplateReader = async (_key, _version, locale) => {
+      if (locale === claimed.locale) return null;
+      if (lookup === 'fallback template') await delay();
+      return TEMPLATE;
+    };
+    const renew = jest.mocked(repo.repository.renewMailClaim);
+    jest.mocked(repo.repository.claimSendable).mockResolvedValueOnce([claimed]);
+    const current = new MailWorker(
+      repo.repository,
+      mail.channel,
+      repo.publisher,
+      read,
+      options,
+      logger,
+    );
+    const running = current.tick();
+    await jest.advanceTimersByTimeAsync(delayMs - 1);
+    expect(renew).not.toHaveBeenCalled();
+    expect(mail.channel.send).not.toHaveBeenCalled();
+
+    // The claim was valid when loaded. Change its state while the lookup is pending.
+    if (scenario === 'renewal failure')
+      renew.mockRejectedValueOnce(new Error('private renewal detail'));
+    else renew.mockResolvedValueOnce(scenario === 'near expiry');
+    await jest.advanceTimersByTimeAsync(1);
+    await running;
+
+    expect(renew).toHaveBeenCalledTimes(1);
+    expect(renew).toHaveBeenCalledWith(claimed, options.leaseSeconds);
+    const sends = scenario === 'near expiry' ? 1 : 0;
+    expect(mail.channel.send).toHaveBeenCalledTimes(sends);
+    expect(repo.repository.settleAttempt).toHaveBeenCalledTimes(sends);
+    expect(repo.published).toHaveLength(sends);
+    expect(repo.released).toHaveLength(0);
+    expect(logger.error).not.toHaveBeenCalled();
+    const warnings = JSON.stringify(logger.warn.mock.calls);
+    expect(warnings).not.toContain('private renewal detail');
+    expect(warnings).not.toContain(claimed.claimToken);
+    expect(warnings).not.toContain(claimed.email);
+  });
+
+  it('refuses a renewal acknowledged after the shutdown deadline', async () => {
+    const repo = fakeRepository();
+    const mail = fakeMail({});
+    const current = worker(repo, mail);
+    const renew = jest.mocked(repo.repository.renewMailClaim);
+    renew.mockImplementationOnce(
+      () => new Promise((resolve) => setTimeout(() => resolve(true), 100)),
+    );
+    jest.mocked(repo.repository.claimSendable).mockResolvedValueOnce([delivery()]);
+    const refused = expect(current.tick()).rejects.toThrow('Worker abandoned');
+    await jest.advanceTimersByTimeAsync(0);
+    expect(renew).toHaveBeenCalledTimes(1);
+    const stopping = current.stop({ deadlineAt: Date.now() + 50 });
+    await jest.advanceTimersByTimeAsync(50);
+    await stopping;
+    await jest.advanceTimersByTimeAsync(50);
+    await refused;
+    expect(mail.channel.send).not.toHaveBeenCalled();
+    expect(repo.repository.settleAttempt).not.toHaveBeenCalled();
+    expect(repo.released).toHaveLength(0);
+    expect(repo.published).toHaveLength(0);
+  });
+
+  it.each([0, 1, options.leaseSeconds * 1000])(
+    'waits for renewal and requires the full send budget after acknowledgement (+%s ms)',
+    async (extra) => {
+      const repo = fakeRepository();
+      const mail = fakeMail({});
+      const delayMs = options.leaseSeconds * 1000 - options.processingBudgetMs + extra;
+      jest
+        .mocked(repo.repository.renewMailClaim)
+        .mockImplementationOnce(
+          () => new Promise((resolve) => setTimeout(() => resolve(true), delayMs)),
+        );
+
+      const running = worker(repo, mail).sendOne(delivery());
+      await jest.advanceTimersByTimeAsync(delayMs - 1);
+      expect(mail.channel.send).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      await running;
+
+      const sends = extra === 0 ? 1 : 0;
+      expect(mail.channel.send).toHaveBeenCalledTimes(sends);
+      expect(repo.settled).toHaveLength(sends);
+      expect(repo.published).toHaveLength(sends);
+      expect(repo.released).toHaveLength(0);
+    },
+  );
 
   it.each([0, 1, options.leaseSeconds * 1000])(
     'checks remaining lease after claim acknowledgement (+%s)',

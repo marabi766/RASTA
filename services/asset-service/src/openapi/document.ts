@@ -23,7 +23,11 @@ export function assetRouteDocument(app: INestApplication, version = '0.1.0'): Op
       .setDescription(
         'The asset is the centre of the platform, not the user. Every machine ' +
           'carries an electronic dossier assembled from the events other services ' +
-          'publish about it — usage, maintenance, insurance, cost and location.',
+          'publish about it — usage, maintenance, insurance, cost and location. ' +
+          'When insurance is disabled, public asset policy and claim operations, insurance ' +
+          'document attachments, expiringWithinDays and the INSURANCE timeline filter return ' +
+          '403 before replay. Dossiers and timelines omit insurance details, including combined ' +
+          'cost totals and counts. Technical inspections remain available.',
       )
       .setVersion(version)
       .addBearerAuth()

@@ -1,8 +1,9 @@
 'use client';
 
-import { useActionState, useEffect, useState } from 'react';
+import { useActionState, useEffect, useId, useState } from 'react';
 
-import { Alert, Button, Field, controlClassName } from '@/ui';
+import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
+import type { CatalogueChoice } from '@/server/marketplace';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { IN_PROGRESS_WRITE_MESSAGE } from '@/lib/in-progress-write';
@@ -23,6 +24,7 @@ import {
 import { toPersianDigits } from '@/lib/format';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 
+import { AggregationPreview, type AggregationSnapshot } from './AggregationPreview';
 import { submitDemandRequest } from './demand-actions';
 import { IDLE_DEMAND_FORM, type DemandFormState } from './demand-form-state';
 
@@ -53,16 +55,22 @@ function valuesOf(state: DemandFormState): DemandFormValues {
 export function DemandForm({
   csrfToken,
   submission,
+  aggregation,
+  products = [],
 }: {
   csrfToken: string;
+  aggregation?: AggregationSnapshot;
+  products?: readonly CatalogueChoice[];
   /**
    * Minted for this render and bound to this session — or, while a submission
    * is unresolved, that submission's own key and stamp from the server's record,
    * so a retry is the same request (`server/demand-replay.ts`).
    */
   submission: { readonly id: string; readonly replay: string };
-}) {
+}): React.JSX.Element {
   const [state, action, pending] = useActionState(submitDemandRequest, IDLE_DEMAND_FORM);
+  const [draft, setDraft] = useState<Pick<DemandFormValues, 'productId' | 'quantity'> | null>(null);
+  const choiceId = useId();
 
   const values = valuesOf(state);
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
@@ -75,9 +83,38 @@ export function DemandForm({
   // are disabled (so they post nothing) and the sent values travel hidden.
   const locked = state.kind === 'IN_PROGRESS';
   const closed = state.kind === 'EXPIRED' || state.kind === 'UNCONFIRMED';
+  const choosing = products.length > 0 && !locked && !closed && state.kind !== 'HELD';
+  const preview =
+    !choosing && !pending && (state.kind === 'IDLE' || state.kind === 'INVALID')
+      ? aggregation
+      : undefined;
+
+  function updateDraft(event: React.ChangeEvent<HTMLInputElement>): void {
+    const form = event.currentTarget.form;
+    if (form) syncDraft(form);
+  }
+
+  function syncDraft(form: HTMLFormElement, fill?: number): void {
+    const product = form.elements.namedItem('productId');
+    const quantity = form.elements.namedItem('quantity');
+    const productId = product instanceof HTMLInputElement ? product.value : '';
+    if (
+      fill !== undefined &&
+      productId === preview?.productId &&
+      quantity instanceof HTMLInputElement &&
+      !quantity.disabled
+    ) {
+      quantity.value = String(fill);
+      quantity.focus();
+    }
+    setDraft({
+      productId,
+      quantity: quantity instanceof HTMLInputElement ? quantity.value : '',
+    });
+  }
 
   return (
-    <form action={action} className="flex flex-col gap-4">
+    <form action={action} onReset={() => setDraft(null)} className="flex flex-col gap-4">
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={current.id} />
       <input type="hidden" name={REPLAY_FIELD} value={current.replay} />
@@ -90,31 +127,81 @@ export function DemandForm({
           ))
         : null}
 
+      {choosing && (
+        <fieldset disabled={pending} className="grid min-w-0 gap-2">
+          <legend className="mb-2 font-medium">
+            کالای مورد نیاز را با بررسی کد و واحد آن انتخاب کنید
+          </legend>
+          {errors.productId && <Alert tone="warning">{errors.productId}</Alert>}
+          {products.map((product) => (
+            <label
+              key={product.id}
+              htmlFor={`${choiceId}-option-${product.id}`}
+              className="flex items-center gap-3 rounded-lg border border-border p-3 has-checked:bg-surface-sunken"
+            >
+              <input
+                id={`${choiceId}-option-${product.id}`}
+                type="radio"
+                aria-labelledby={`${choiceId}-text-${product.id}`}
+                name="productId"
+                value={product.id}
+                required
+                defaultChecked={values.productId === product.id}
+              />
+              <span
+                id={`${choiceId}-text-${product.id}`}
+                className="grid min-w-0 gap-1 wrap-anywhere"
+              >
+                <span>
+                  نام <IsolatedText>{product.name}</IsolatedText>
+                </span>
+                <span className="text-sm text-content-muted">
+                  کد <Identifier>{product.sku}</Identifier> ·{' '}
+                  <IsolatedText>{product.category}</IsolatedText> · واحد{' '}
+                  <IsolatedText>{product.unit}</IsolatedText> · شناسه{' '}
+                  <Identifier>{product.id}</Identifier>
+                </span>
+              </span>
+            </label>
+          ))}
+        </fieldset>
+      )}
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field
-          label="شناسه کالا"
-          required
-          error={errors.productId}
-          hint="شناسه کالا در بازار، به شکل PRD_…"
-        >
-          {(control) => (
-            <input
-              {...control}
-              name="productId"
-              defaultValue={values.productId}
-              dir="ltr"
-              autoComplete="off"
-              className={controlClassName}
-              disabled={locked}
-            />
-          )}
-        </Field>
+        {!choosing && (
+          <Field
+            label="شناسه کالا"
+            required
+            error={errors.productId}
+            hint={
+              aggregation
+                ? 'کالای خرید تجمیعی انتخاب‌شده. پنجرهٔ تجمیع هنگام ثبت نیاز تعیین می‌شود.'
+                : 'شناسه کالا در بازار، به شکل PRD_…'
+            }
+          >
+            {(control) => (
+              <input
+                {...control}
+                name="productId"
+                readOnly={aggregation !== undefined}
+                onChange={preview && updateDraft}
+                defaultValue={
+                  locked ? values.productId : (aggregation?.productId ?? values.productId)
+                }
+                dir="ltr"
+                autoComplete="off"
+                className={controlClassName}
+                disabled={locked}
+              />
+            )}
+          </Field>
+        )}
 
         <Field label="مقدار" required error={errors.quantity} hint="عدد صحیح، به واحد پایه کالا.">
           {(control) => (
             <input
               {...control}
               name="quantity"
+              onChange={preview && updateDraft}
               defaultValue={values.quantity}
               inputMode="numeric"
               dir="ltr"
@@ -125,6 +212,17 @@ export function DemandForm({
           )}
         </Field>
       </div>
+
+      {preview && (
+        <AggregationPreview
+          snapshot={preview}
+          productId={
+            draft?.productId ?? (state.kind === 'IDLE' ? preview.productId : values.productId)
+          }
+          quantity={draft?.quantity ?? values.quantity}
+          onFill={syncDraft}
+        />
+      )}
 
       <Field
         label="یادداشت"

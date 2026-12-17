@@ -2,9 +2,13 @@ import { Component, type ReactNode } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import { refuseBeforeBody } from '@/server/request-gate';
+import { drawnOffer, stampOffer } from '@/server/offer-stamp';
+import { mintSubmissionId } from '@/server/submission';
+import { actingAccessToken } from '@/test/session-token';
 import { sealSession, type WebSession } from '@/server/session';
 import type { Offer } from '@/server/marketplace';
 
+import { formatMoney } from '@/lib/format';
 import {
   markAccountOpen,
   purgeAllUnresolvedOrders,
@@ -15,6 +19,7 @@ import { PlaceOrderForm, type PlaceOrderFormProps } from './PlaceOrderForm';
 import type { PlaceOrderFormState } from './place-order-form-state';
 import { OTHER_PERSON as OTHER_PERSON_TAG, bindingOf, keyFor } from '@/test/unresolved-binding';
 import { QUARANTINE_TITLE } from '@/app/UnresolvedQuarantine';
+import { OFFER_CHANGED_MESSAGE } from '@/lib/place-order-fields';
 
 /**
  * What survives a reload, the sort form's GET navigation, a call the gate
@@ -43,6 +48,15 @@ jest.mock('next/link', () => ({
 
 const SECRET = 'a-session-secret-that-is-long-enough-to-be-one';
 const SESSION_MAX_AGE = 3600;
+
+Object.assign(process.env, {
+  API_GATEWAY_URL: 'http://gateway.test:3000',
+  OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+  OIDC_CLIENT_ID: 'rasta-web',
+  WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+  WEB_SESSION_SECRET: SECRET,
+  WEB_SESSION_MAX_AGE_SECONDS: String(SESSION_MAX_AGE),
+});
 
 const SESSION: WebSession = {
   subject: 'user-1',
@@ -131,7 +145,7 @@ function plant(overrides: Record<string, unknown> = {}, binding = LOGIN_1) {
   window.sessionStorage.setItem(
     keyFor('rasta.unresolved-order.', binding, 'PRD_1'),
     JSON.stringify({
-      v: 1,
+      v: 2,
       submissionId: KEY,
       values: { offerId: 'OFR_1', quantity: '3', offerStamp: 'stamp-OFR_1' },
       correlationId: 'COR_ORIGINAL',
@@ -184,6 +198,155 @@ beforeEach(() => {
   window.sessionStorage.clear();
   markAccountOpen();
 });
+
+it('keeps both missing offers disabled until a fresh page reads the offers', async () => {
+  const second = { ...OFFER, id: 'OFR_2' };
+  const props = {
+    offers: [OFFER, second],
+    offerStamps: { OFR_1: 'stamp-OFR_1', OFR_2: 'stamp-OFR_2' },
+  };
+  const { container, unmount } = loadPage(props);
+  // The actual action returns the same submission id after each 404.
+  for (const offerId of [OFFER.id, second.id]) {
+    submit.mockResolvedValueOnce({
+      kind: 'NOT_FOUND',
+      submissionId: PAGE_KEY,
+      values: { offerId, quantity: '3', offerStamp: `stamp-${offerId}` },
+    });
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: offerId } });
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '۳' } });
+    const button = screen.getByRole('button', { name: 'ثبت سفارش' });
+    expect(button).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(stored()).toBeNull();
+    expect(screen.getByRole('combobox')).toHaveValue(offerId);
+    expect(screen.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+  }
+  expect(submit).toHaveBeenCalledTimes(2);
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
+  expect(screen.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+  expect(screen.queryByText(/جمع برآوردی:/)).toBeNull();
+  expect(container.querySelectorAll('option[value]:not([value=""]):disabled')).toHaveLength(2);
+  unmount();
+  loadPage(props);
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '3' } });
+  expect(screen.getByRole('button', { name: 'ثبت سفارش' })).toBeEnabled();
+});
+
+it('does not send an offer different from the one in the estimate', async () => {
+  const { container } = loadPage({
+    offers: [OFFER, { ...OFFER, id: 'OFR_2', unitPriceMinor: '500000' }],
+    offerStamps: { OFR_1: 'stamp-OFR_1', OFR_2: 'stamp-OFR_2' },
+  });
+  const select = screen.getByRole<HTMLSelectElement>('combobox');
+  fireEvent.change(select, { target: { value: OFFER.id } });
+  fireEvent.change(screen.getByRole('textbox'), { target: { value: '۳' } });
+  expect(screen.getByRole('button')).toBeEnabled();
+  // A browser-restored value without a change event leaves the summary stale.
+  select.value = 'OFR_2';
+  submit.mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'COR_1' });
+  await retry(container);
+  expect(submit).not.toHaveBeenCalled();
+  expect(stored()).toBeNull();
+});
+
+it.each([
+  ['a stock refusal', 'سفارش با شرایط کنونی این پیشنهاد جور نیست'],
+  ['a version conflict without field details', OFFER_CHANGED_MESSAGE],
+])('requires a new read after %s instead of resending the stale estimate', async (_, message) => {
+  submit.mockResolvedValueOnce({
+    kind: 'INVALID',
+    submissionId: PAGE_KEY,
+    values: UNCONFIRMED.values,
+    fieldErrors: {},
+    message,
+  });
+  const { container } = loadPage();
+  await fillAndSend(container);
+  expect(screen.getByText(message)).toBeInTheDocument();
+  expect(screen.queryByText(/جمع برآوردی:/)).toBeNull();
+  expect(screen.getByRole('button', { name: 'ثبت سفارش' })).toBeDisabled();
+  expect(screen.getByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toHaveAttribute(
+    'href',
+    '/marketplace/PRD_1',
+  );
+  await retry(container);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(stored()).toBeNull();
+});
+
+it('blocks even a form submit below the minimum, then sends the Persian minimum once', async () => {
+  const { container } = loadPage({ offers: [{ ...OFFER, minimumQuantity: 10 }] });
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
+  const quantity = screen.getByRole('textbox');
+  const button = screen.getByRole('button', { name: 'ثبت سفارش' });
+  fireEvent.change(quantity, { target: { value: '1' } });
+  expect(button).toBeDisabled();
+  // Exercise the form's submit guard independently of the disabled button.
+  await retry(container);
+  expect(submit).not.toHaveBeenCalled();
+  expect(stored()).toBeNull();
+
+  fireEvent.change(quantity, { target: { value: '۱۰' } });
+  expect(button).toBeEnabled();
+  expect(container).toHaveTextContent(`جمع برآوردی: ${formatMoney('3000000')}`);
+  submit.mockRejectedValueOnce(new Error('lost response'));
+  await act(async () => {
+    fireEvent.click(button);
+  });
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(stored()).toMatchObject({
+    submissionId: PAGE_KEY,
+    values: { ...UNCONFIRMED.values, quantity: '10' },
+  });
+});
+
+it.each([
+  { change: 'price', patch: { unitPriceMinor: '500000' }, total: '1500000', days: '۵' },
+  { change: 'delivery', patch: { leadTimeDays: 60 }, total: '900000', days: '۶۰' },
+])(
+  'discards a stale stamp and requires a new choice after a $change change',
+  async ({ patch, total, days }) => {
+    submit.mockResolvedValueOnce({ kind: 'OFFER_CHANGED', correlationId: 'COR_STALE' });
+    const { container, unmount } = loadPage();
+    await fillAndSend(container);
+    expect(container).toHaveTextContent(OFFER_CHANGED_MESSAGE);
+    expect(container).toHaveTextContent('قیمت یا زمان تحویل این پیشنهاد تغییر کرده است');
+    expect(container).toHaveTextContent('COR_STALE');
+    expect(container.querySelector('form')).toBeNull();
+    expect(screen.getByRole('link', { name: 'دیدن دوبارهٔ پیشنهادها' })).toHaveAttribute(
+      'href',
+      '/marketplace/PRD_1',
+    );
+    expect(stored()).toBeNull();
+    unmount();
+
+    const refreshed = loadPage({
+      submissionId: KEY,
+      offers: [{ ...OFFER, version: 2, ...patch }],
+      offerStamps: { [OFFER.id]: 'stamp-new' },
+    });
+    const button = screen.getByRole('button', { name: 'ثبت سفارش' });
+    expect(button).toBeDisabled();
+    expect(submit).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: OFFER.id } });
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '۳' } });
+    expect(refreshed.container).toHaveTextContent(`زمان تحویل: ${days} روز`);
+    expect(refreshed.container).toHaveTextContent(`جمع برآوردی: ${formatMoney(total)}`);
+    expect(button).toBeEnabled();
+    submit.mockRejectedValueOnce(new Error('lost response'));
+    await act(async () => {
+      fireEvent.click(button);
+    });
+    expect(submit).toHaveBeenCalledTimes(2);
+    const sent = submit.mock.calls[1]![1];
+    expect(sent.get('submission')).toBe(KEY);
+    expect(sent.get('offerStamp:OFR_1')).toBe('stamp-new');
+  },
+);
 
 describe('the record is a precondition of sending, and logout is final (r6)', () => {
   it('storage that refuses the PENDING entry: the action is never called, a fixed text is shown', async () => {
@@ -285,6 +448,123 @@ describe('an unresolved order survives a navigation (F1)', () => {
     });
     await waitFor(() => expect(container.querySelector('[name="submission"]')).toHaveValue(KEY));
     expect(container.querySelector('[name="submission"]')).not.toHaveValue(PAGE_KEY);
+  });
+
+  it('resends the original signed stamp and submission after a full remount and reprice', async () => {
+    const buyer = { ...SESSION, accessToken: actingAccessToken('ORG-DEH-0001') };
+    const submissionId = mintSubmissionId(buyer);
+    const stamp = stampOffer(buyer, OFFER);
+    submit.mockRejectedValueOnce(new Error('lost response'));
+    const first = loadPage({ submissionId, offerStamps: { [OFFER.id]: stamp } });
+    await fillAndSend(first.container);
+    first.unmount();
+
+    const updated = { ...OFFER, version: 2, unitPriceMinor: '500000' };
+    const second = loadPage({
+      submissionId: mintSubmissionId(buyer),
+      offers: [updated],
+      offerStamps: { [OFFER.id]: stampOffer(buyer, updated) },
+    });
+    expect(screen.queryByRole('combobox')).toBeNull();
+    submit.mockRejectedValueOnce(new Error('retry response lost'));
+    await retry(second.container);
+    expect(submit).toHaveBeenCalledTimes(2);
+    const form = submit.mock.calls[1]![1];
+    expect(form.get('submission')).toBe(submissionId);
+    expect(form.get('quantity')).toBe('3');
+    const restored = form.get('offerStamp:OFR_1');
+    expect(restored).toBe(stamp);
+    expect(drawnOffer(buyer, restored, OFFER.id)?.version).toBe(OFFER.version);
+  });
+
+  it('a refresh after a lost response restores the first key and stamp despite a reprice', async () => {
+    submit.mockRejectedValueOnce(new Error('lost response'));
+    const first = render(<PlaceOrderForm {...pageProps()} />);
+    await fillAndSend(first.container);
+    first.rerender(
+      <PlaceOrderForm
+        {...pageProps({
+          submissionId: KEY,
+          offers: [{ ...OFFER, version: 2, unitPriceMinor: '500000' }],
+          offerStamps: { [OFFER.id]: 'stamp-new' },
+        })}
+      />,
+    );
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(screen.getByText(/ممکن است سفارش ثبت شده باشد/)).toBeInTheDocument();
+    submit.mockResolvedValueOnce({ ...UNCONFIRMED, submissionId: PAGE_KEY, retryRefused: true });
+    await retry(first.container);
+    expect(submit).toHaveBeenCalledTimes(2);
+    const form = submit.mock.calls[1]![1];
+    expect(form.get('submission')).toBe(PAGE_KEY);
+    expect(form.get('offerId')).toBe(OFFER.id);
+    expect(form.get('quantity')).toBe('3');
+    expect(form.get('offerStamp:OFR_1')).toBe('stamp-OFR_1');
+    expect(stored()).toMatchObject({ submissionId: PAGE_KEY, values: UNCONFIRMED.values });
+  });
+
+  it('cannot start a second order while a retry is in flight', async () => {
+    plant();
+    let answer!: (state: PlaceOrderFormState) => void;
+    submit.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    const { container } = loadPage();
+    await retry(container);
+    expect(screen.queryByRole('link', { name: 'شروع سفارش تازه' })).toBeNull();
+    expect(screen.getByRole('button')).toBeDisabled();
+    await act(async () => answer({ ...UNCONFIRMED, retryRefused: true }));
+    expect(screen.getByRole('link', { name: 'شروع سفارش تازه' })).toBeInTheDocument();
+    expect(stored()).toMatchObject({ submissionId: KEY });
+  });
+
+  it('removes a legacy stamp but keeps the unresolved order and attempt across reloads', () => {
+    const savedAt = Date.now();
+    const attempt = 'a'.repeat(32);
+    plant({
+      v: 1,
+      savedAt,
+      attempt,
+      values: { ...UNCONFIRMED.values, offerStamp: 'legacy-stamp' },
+    });
+    const first = loadPage();
+    expect(screen.getByText(/اطلاعات پیشنهاد اولیه/)).toBeInTheDocument();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(stored()).toMatchObject({
+      submissionId: KEY,
+      savedAt,
+      attempt,
+      correlationId: 'COR_ORIGINAL',
+      values: { ...UNCONFIRMED.values, offerStamp: '' },
+    });
+    first.unmount();
+    loadPage();
+    expect(screen.getByText(/COR_ORIGINAL/)).toBeInTheDocument();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(screen.queryByRole('combobox')).toBeNull();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unanswered legacy send visible if storage refuses the cleanup', () => {
+    plant({ v: 1, pending: true, correlationId: null });
+    const write = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('storage unavailable');
+    });
+    try {
+      loadPage();
+      expect(write).toHaveBeenCalled();
+      expect(screen.getByText(/اطلاعات پیشنهاد اولیه/)).toBeInTheDocument();
+      expect(screen.queryByRole('button')).toBeNull();
+      expect(stored()).toMatchObject({ submissionId: KEY, pending: true });
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it('does not substitute a fresh stamp for a legacy request without one', () => {
+    plant({ values: { offerId: 'OFR_1', quantity: '3' } });
+    loadPage();
+    expect(screen.getByText(/ممکن است سفارش ثبت شده باشد/)).toBeInTheDocument();
+    expect(screen.queryByRole('button')).toBeNull();
+    expect(stored()).toMatchObject({ submissionId: KEY });
   });
 
   it('a retry sends the remembered key and values', async () => {

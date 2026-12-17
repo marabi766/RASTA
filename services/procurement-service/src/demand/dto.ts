@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { cursorPaginationSchema, plainText } from '@rasta/contracts';
-import { SHORTFALL_POLICIES } from '../config/env';
+import { MAX_WINDOW_HOURS, SHORTFALL_POLICIES } from '../config/env';
 import { codePointLength } from '@rasta/nest-common';
 import { AGGREGATION_STATES, DEMAND_STATES } from './demand.state-machine';
 
@@ -133,10 +133,26 @@ export const demandViewSchema = z
   .strict();
 export type DemandView = z.infer<typeof demandViewSchema>;
 
+export const authenticatedDemandReceiptSchema = demandViewSchema.extend({
+  receiptTag: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .describe(
+      'HMAC-SHA256 (demand-submission-receipt:v1) binding the buyer, organization, Idempotency-Key and creation snapshot. Regenerated with the request credential on replay.',
+    ),
+});
+export type AuthenticatedDemandReceipt = z.infer<typeof authenticatedDemandReceiptSchema>;
+
+export const authenticatedWithdrawalReceiptSchema = demandViewSchema.extend({
+  receiptTag: authenticatedDemandReceiptSchema.shape.receiptTag.describe(
+    'HMAC-SHA256 (demand-withdrawal-receipt:v1) binding the buyer, organization, Idempotency-Key, demand ID, expectedVersion, reason and withdrawal snapshot. Regenerated with the request credential on replay.',
+  ),
+});
+
 /** The settings a window opened with — never the configuration of today (docs/08 § 8.9). */
 export const settingSnapshotSchema = z
   .object({
-    windowHours: z.number().int().min(1),
+    windowHours: z.number().int().min(1).max(MAX_WINDOW_HOURS),
     minQuantity: z
       .number()
       .int()
@@ -146,7 +162,12 @@ export const settingSnapshotSchema = z
         'A quantity, not an amount (Q-10); never above MAX_QUANTITY, so a window can reach it.',
       ),
     shortfallPolicy: z.enum(SHORTFALL_POLICIES),
-    settingVersion: z.number().int().nullable().describe('null = the environment defaults (Q-10).'),
+    settingVersion: z
+      .number()
+      .int()
+      .min(1)
+      .nullable()
+      .describe('null = the environment defaults (Q-10).'),
   })
   .strict();
 
@@ -185,11 +206,26 @@ export const aggregationViewSchema = z
       .nullable()
       .describe('When the READY aggregation was cancelled (UTC, ISO 8601 with Z), or null.'),
     cancelReason: z.string().nullable().describe('Why it was cancelled, or null.'),
-    rfqId: z.string().nullable(),
+    rfqId: z
+      .string()
+      .nullable()
+      .describe(
+        'Null before issue or when the deployment withholds RFQ links. An issued window retains RFQ_ISSUED in either profile.',
+      ),
     version: z.number().int(),
   })
   .strict();
 export type AggregationView = z.infer<typeof aggregationViewSchema>;
+
+export const authenticatedCancellationReceiptSchema = aggregationViewSchema.extend({
+  receiptTag: authenticatedDemandReceiptSchema.shape.receiptTag.describe(
+    'HMAC-SHA256 (aggregation-cancellation-receipt:v1) binding issuer, organization, submission, ' +
+      'aggregation, expected version, reason and result. Regenerated with the request credential on replay.',
+  ),
+});
+export type AuthenticatedCancellationReceipt = z.infer<
+  typeof authenticatedCancellationReceiptSchema
+>;
 
 export interface CursorPage<T> {
   items: T[];

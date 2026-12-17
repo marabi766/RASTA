@@ -8,7 +8,7 @@ import {
   startApi,
   type ApiHarness,
 } from './api-helpers';
-import { cleanup, id } from './helpers';
+import { cleanup, id, ORDER_HOLD_DEADLINE } from './helpers';
 
 /**
  * Who may refund a transaction, over the real HTTP stack (docs/24 Q-62).
@@ -49,17 +49,20 @@ describe('refund authority (actor × state), dispute and tenant isolation', () =
   }
 
   /**
-   * A held transaction, moved on to `state` the way it really would be: by its
-   * payer — and, for a dispute, by the order saga mirroring the order's
-   * dispute, the only way an order's obligation is disputed (docs/24 Q-138).
+   * The order saga places the hold and mirrors any dispute (docs/24 Q-138).
+   * The payer authorises settlement.
    */
   async function transactionIn(state: State): Promise<string> {
+    const marketplace = await internalToken('marketplace-service', { organizationId: payer });
     const created = await request(http)
       .post('/v1/transactions')
-      .set('authorization', asPayerAdmin())
+      .set('x-internal-token', marketplace)
       .set('idempotency-key', id('rfd-create'))
       .send({
         transactionType: 'MARKETPLACE_ORDER',
+        sourceType: 'ORDER',
+        sourceReference: id('ORD'),
+        holdNotAfter: ORDER_HOLD_DEADLINE,
         counterpartyOrganizationId: payee,
         grossAmountMinor: '4000',
         currency: 'IRR',
@@ -78,10 +81,7 @@ describe('refund authority (actor × state), dispute and tenant isolation', () =
     if (state === 'DISPUTED') {
       await request(http)
         .post(`/v1/transactions/${transactionId}/dispute`)
-        .set(
-          'x-internal-token',
-          await internalToken('marketplace-service', { organizationId: payer }),
-        )
+        .set('x-internal-token', marketplace)
         .set('idempotency-key', id('rfd-dispute'))
         .send({ reason: 'The delivered quantity does not match the order.' })
         .expect(200);

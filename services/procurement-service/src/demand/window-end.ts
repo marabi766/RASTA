@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
 import type { DemandAggregation } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { EventPublisher } from '../events/publisher';
@@ -97,30 +99,67 @@ export class WindowEnd {
     );
 
     if (outcome.command === 'extend') {
+      const previousClosesAt = window.closesAt.toISOString();
       const closesAt = extendedClosingInstant(window.closesAt, window.windowHours, outcome.windows);
+      const expected = structuredClone({
+        ...window,
+        status: outcome.to,
+        closesAt,
+        updatedAt: now,
+        extensionCount: window.extensionCount + outcome.windows,
+        version: window.version + 1,
+      } satisfies DemandAggregation);
       await this.repository.extendWindow(tx, window, closesAt, outcome.windows, now);
+      await this.verifySavedWindow(tx, window, expected);
       await this.publisher.enqueue(tx, {
-        aggregateId: window.id,
-        organizationId: window.organizationId,
-        occurredAt: now,
+        aggregateId: expected.id,
+        organizationId: expected.organizationId,
+        occurredAt: expected.updatedAt,
         eventName: 'AGGREGATION_WINDOW_EXTENDED',
         payload: {
-          ...factsOf(window),
-          previousClosesAt: window.closesAt.toISOString(),
-          closesAt: closesAt.toISOString(),
+          ...factsOf(expected),
+          previousClosesAt,
+          closesAt: expected.closesAt.toISOString(),
           windows: outcome.windows,
-          extensionCount: window.extensionCount + outcome.windows,
+          extensionCount: expected.extensionCount,
         },
       });
       return { outcome, pending: false };
     }
 
-    await this.repository.endWindow(tx, window, outcome.to, now, {
+    const end = {
       demandsToFollow: outcome.to === 'READY' ? 0 : window.demandCount,
       digestState: ResumableSha256.fresh().save(),
-    });
-    const ended = await this.repository.aggregationAfter(tx, window);
-    return { outcome, pending: await this.carryOn(tx, ended, now) };
+    };
+    // Only later batches may resume a partial digest or find the event already written.
+    // Snapshot before the write, including independent copies of dates and digest bytes.
+    const expected = structuredClone({
+      ...window,
+      status: outcome.to,
+      version: window.version + 1,
+      closedAt: now,
+      updatedAt: now,
+      demandsToFollow: end.demandsToFollow,
+      demandIdsSha256: null,
+      endDigestState: end.digestState,
+      endDigestCursor: null,
+      endDigestCounted: 0,
+    } satisfies DemandAggregation);
+    await this.repository.endWindow(tx, window, outcome.to, now, end);
+    await this.verifySavedWindow(tx, window, expected);
+    return { outcome, pending: await this.carryOn(tx, expected, expected.closedAt) };
+  }
+
+  private async verifySavedWindow(
+    tx: ExtendedPrismaClient,
+    window: DemandAggregation,
+    expected: DemandAggregation,
+  ): Promise<void> {
+    const saved = await this.repository.aggregationAfter(tx, window);
+    // Cloning both sides normalizes Buffer and Prisma Uint8Array to the same byte type.
+    if (!isDeepStrictEqual(structuredClone(saved), expected)) {
+      throw RastaError.internal('Inconsistent demand aggregation window');
+    }
   }
 
   /**
@@ -143,8 +182,19 @@ export class WindowEnd {
   private async digestBatch(tx: ExtendedPrismaClient, window: DemandAggregation): Promise<boolean> {
     const state = window.endDigestState;
     if (state === null) throw new Error(`window ${window.id} has no digest being built`);
-    const hash = ResumableSha256.restore(state);
     const ids = await this.repository.nextDemandIds(tx, window, this.batchSize);
+    // Match PostgreSQL COLLATE "C" across the cursor and the whole page before hashing any ID.
+    let previous =
+      window.endDigestCursor === null ? null : Buffer.from(window.endDigestCursor, 'utf8');
+    for (const id of ids) {
+      const current = Buffer.from(id, 'utf8');
+      if (previous !== null && previous.compare(current) >= 0) {
+        throw RastaError.internal('Demand IDs are not in strictly increasing byte order');
+      }
+      previous = current;
+    }
+
+    const hash = ResumableSha256.restore(state);
     let counted = window.endDigestCounted;
     for (const id of ids) {
       hash.update(counted === 0 ? id : `\n${id}`);
@@ -152,18 +202,13 @@ export class WindowEnd {
     }
     // The window's count is its live demands' (the deferred totals check), and the set is frozen:
     // reading fewer, or more, is a defect, never something to end the window on.
-    if (
-      counted > window.demandCount ||
-      (counted < window.demandCount && ids.length < this.batchSize)
-    ) {
-      throw new Error(
-        `window ${window.id} states ${window.demandCount} demands and holds ${counted} or more`,
-      );
-    }
     const last = ids[ids.length - 1];
-    if (counted < window.demandCount && last !== undefined) {
+    if (counted < window.demandCount && ids.length === this.batchSize && last !== undefined) {
       await this.repository.digestTaken(tx, window, { state: hash.save(), cursor: last, counted });
       return false;
+    }
+    if (counted !== window.demandCount) {
+      throw RastaError.internal('Inconsistent demand count at digest finalization');
     }
 
     const digest = hash.hex();

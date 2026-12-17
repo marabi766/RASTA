@@ -5,8 +5,11 @@ import {
   DOCUMENT_LOOKUP,
   UNCONFIGURED_DOCUMENT_LOOKUP,
   type DocumentLookup,
+  type ResolvedDocument,
 } from './document-lookup';
+import { z } from 'zod';
 import { ulid } from 'ulid';
+import { ASSET_DOCUMENT_CLASSES } from '@rasta/config';
 import { ID_PREFIXES } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { AssetRepository, isUniqueViolation, type CostSummaryRow } from './asset.repository';
@@ -26,7 +29,12 @@ import {
   type TransitionActor,
 } from './lifecycle';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { ClaimFence } from './idempotency';
+import {
+  ATTACH_DOCUMENT_ENDPOINT,
+  CREATE_ASSET_ENDPOINT,
+  responseBinding,
+  type ClaimFence,
+} from './idempotency';
 import { storedAmountRefusal } from '../insurance/negative-amount';
 import {
   DEFAULT_TRANSFER_INSURANCE_POLICY,
@@ -100,16 +108,6 @@ export class AssetService {
     return toView(asset);
   }
 
-  /**
-   * The caller's organization may see this asset now — the rule {@link get}
-   * applies — or `404`, exactly as for one that does not exist. An
-   * idempotent replay passes this before it answers (`ReplayGuard`): a stored
-   * 201 must not outlive the asset leaving the caller's tenant.
-   */
-  async assertVisible(id: string): Promise<void> {
-    if (!(await this.repository.findById(id))) throw RastaError.notFound('Asset', id);
-  }
-
   async list(query: ListAssetsQuery) {
     const result = await this.repository.list(query);
     return {
@@ -170,9 +168,28 @@ export class AssetService {
     ]);
 
     const documents = await this.repository.client.assetDocumentRef.findMany({
-      where: { assetId: id, deletedAt: null },
+      where: { assetId: id, organizationId: asset.organizationId, deletedAt: null },
       orderBy: { createdAt: 'desc' },
     });
+
+    // The local attachment event commits with the reference. Read its immutable
+    // evidence in one batch, independent of the recent activity page.
+    const evidence = documents.length
+      ? await this.repository.client.assetTimelineEntry.findMany({
+          where: {
+            organizationId: asset.organizationId,
+            assetId: id,
+            category: 'DOCUMENT',
+            sourceService: SERVICE_NAME,
+            eventName: ASSET_EVENTS.ASSET_DOCUMENT_ATTACHED,
+            sourceEventId: { in: documents.map((doc) => doc.id) },
+          },
+          select: { sourceEventId: true, detail: true },
+        })
+      : [];
+    const byReference = new Map(
+      evidence.map(({ sourceEventId, detail }) => [sourceEventId, detail]),
+    );
 
     const currentLocation = await this.repository.client.assetLocation.findFirst({
       where: { assetId: id, isCurrent: true },
@@ -234,6 +251,7 @@ export class AssetService {
         id: doc.id,
         documentId: doc.documentId,
         kind: doc.kind,
+        ...attachmentClass(byReference.get(doc.id), doc.kind),
         title: doc.title,
         issuedAt: doc.issuedAt?.toISOString() ?? null,
         expiresAt: doc.expiresAt?.toISOString() ?? null,
@@ -381,6 +399,64 @@ export class AssetService {
       const view = toView(asset);
       return fence ? fence.complete(tx, view) : view;
     });
+  }
+
+  async replayRegistration(
+    key: string,
+    dto: CreateAssetDto,
+    stored: unknown,
+    binding?: string,
+  ): Promise<AssetView> {
+    const organizationId = getOrganizationId();
+    // Project the public registration fields before checking the commitment.
+    // Free-form specifications must match in full, including nested keys.
+    const parsed = z
+      .object({
+        id: z.string().min(1),
+        organizationId: z.literal(organizationId),
+        name: z.literal(dto.name),
+        type: z.literal(dto.type),
+        assetTag: z.literal(dto.assetTag ?? null),
+        manufacturer: z.literal(dto.manufacturer ?? null),
+        model: z.literal(dto.model ?? null),
+        serialNumber: z.literal(dto.serialNumber ?? null),
+        manufactureYear: z.literal(dto.manufactureYear ?? null),
+        status: z.literal('REGISTERED'),
+        commissionedAt: z.null(),
+        decommissionedAt: z.null(),
+        specifications: z.unknown(),
+        version: z.literal(1),
+        createdAt: z.iso.datetime(),
+        updatedAt: z.iso.datetime(),
+      })
+      .safeParse(stored);
+    if (
+      !parsed.success ||
+      !isDeepStrictEqual(parsed.data.specifications, dto.specifications) ||
+      binding !== responseBinding(CREATE_ASSET_ENDPOINT, key, dto, parsed.data)
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+
+    // Current ownership and immutable creation facts only. Edits must leave
+    // the original 201 intact, including its initial status and version.
+    const view = { ...parsed.data, specifications: dto.specifications };
+    const asset = await this.repository.findById(view.id);
+    if (
+      !asset ||
+      asset.id !== view.id ||
+      asset.organizationId !== organizationId ||
+      asset.deletedAt !== null
+    ) {
+      throw RastaError.notFound('Asset', view.id);
+    }
+    if (
+      asset.createdBy !== (getContext().userId ?? 'SYSTEM') ||
+      asset.createdAt.toISOString() !== view.createdAt
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+    return view;
   }
 
   async update(id: string, dto: UpdateAssetDto): Promise<AssetView> {
@@ -1199,7 +1275,7 @@ export class AssetService {
     organizationId: string,
     assetId: string,
     documentId: string,
-  ): Promise<void> {
+  ): Promise<ResolvedDocument> {
     const found = await this.documentLookup.find(documentId, organizationId);
     const theirs =
       found !== null &&
@@ -1209,6 +1285,87 @@ export class AssetService {
       (found.ownerResourceType !== 'Asset' || found.ownerResourceId === assetId);
     // `documentId` is the client's text and may name nothing: not logged (S-09).
     if (!theirs) throw RastaError.notFound('Document');
+    return found;
+  }
+
+  // Key lookup can wait for a concurrent writer. Check both owners before
+  // touching the key and reauthorize on either path after the wait.
+  async checkAttachmentAccess(
+    id: string,
+    dto: AttachDocumentDto,
+  ): Promise<ResolvedDocument & { documentClass: string }> {
+    const organizationId = getOrganizationId();
+    const asset = await this.repository.findById(id);
+    if (!asset || asset.id !== id || asset.organizationId !== organizationId) {
+      throw RastaError.notFound('Asset', id);
+    }
+    const document = await this.assertDocumentIsTheirs(organizationId, id, dto.documentId);
+    const documentClass = ASSET_DOCUMENT_CLASSES[dto.kind];
+    if (document.documentClass !== documentClass) {
+      throw RastaError.notFound('Document');
+    }
+    return { ...document, documentClass };
+  }
+
+  async replayAttachment(
+    id: string,
+    dto: AttachDocumentDto,
+    key: string,
+    stored: unknown,
+    binding?: string,
+  ): Promise<AttachedDocumentView> {
+    const { organizationId, documentClass } = await this.checkAttachmentAccess(id, dto);
+    // Only the original public fields can leave the service, even for older keys.
+    const parsed = z
+      .object({
+        id: z.string().min(1),
+        documentId: z.literal(dto.documentId),
+        documentClass: z.literal(documentClass),
+        kind: z.literal(dto.kind),
+        title: z.literal(dto.title),
+        issuedAt: z.literal(dto.issuedAt ? new Date(dto.issuedAt).toISOString() : null),
+        expiresAt: z.literal(dto.expiresAt ? new Date(dto.expiresAt).toISOString() : null),
+      })
+      .safeParse(stored);
+    // Two references may agree on every term. Verify the key's original ID
+    // before using the stored ID to select a row.
+    if (
+      !parsed.success ||
+      binding !==
+        responseBinding(ATTACH_DOCUMENT_ENDPOINT, key, { assetId: id, ...dto }, parsed.data)
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+
+    const view = parsed.data;
+    const actor = getContext().userId ?? 'SYSTEM';
+    const row = await this.repository.client.assetDocumentRef.findFirst({
+      where: {
+        organizationId,
+        assetId: id,
+        id: view.id,
+        deletedAt: null,
+        createdBy: actor,
+        // A transfer can commit during the document-service call.
+        asset: { organizationId, deletedAt: null },
+      },
+    });
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.assetId !== id ||
+      row.createdBy !== actor ||
+      row.deletedAt !== null ||
+      row.id !== view.id ||
+      row.documentId !== view.documentId ||
+      row.kind !== view.kind ||
+      row.title !== view.title ||
+      (row.issuedAt?.toISOString() ?? null) !== view.issuedAt ||
+      (row.expiresAt?.toISOString() ?? null) !== view.expiresAt
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+    return view;
   }
 
   /**
@@ -1226,15 +1383,7 @@ export class AssetService {
     dto: AttachDocumentDto,
     fence?: ClaimFence<AttachedDocumentView>,
   ): Promise<AttachedDocumentView> {
-    const asset = await this.repository.findById(id);
-    if (!asset) throw RastaError.notFound('Asset', id);
-
-    // Who owns the document is document-service's to say, asked before anything
-    // is written and outside the transaction (a network call holds no lock). A
-    // refusal or an outage here releases the idempotency claim, so a corrected
-    // retry under the same key runs.
-    await this.assertDocumentIsTheirs(asset.organizationId, id, dto.documentId);
-
+    const { organizationId, documentClass } = await this.checkAttachmentAccess(id, dto);
     const refId = `ADR_${ulid()}`;
     const actor = getContext().userId ?? 'SYSTEM';
 
@@ -1242,13 +1391,13 @@ export class AssetService {
       // The claim is locked by its token before anything else, so an attach
       // whose claim lapsed and was re-taken by a retry commits nothing.
       if (fence) await fence.hold(tx);
-      await this.lockOwned(tx, id, asset.organizationId, 'SHARE');
+      await this.lockOwned(tx, id, organizationId, 'SHARE');
 
       const row = await tx.assetDocumentRef.create({
         data: {
           id: refId,
           assetId: id,
-          organizationId: asset.organizationId,
+          organizationId,
           documentId: dto.documentId,
           kind: dto.kind,
           title: dto.title,
@@ -1263,10 +1412,10 @@ export class AssetService {
         aggregateId: id,
         eventName: ASSET_EVENTS.ASSET_DOCUMENT_ATTACHED,
         topic: ASSET_TOPIC,
-        organizationId: asset.organizationId,
+        organizationId,
         payload: validateAssetPayload(ASSET_EVENTS.ASSET_DOCUMENT_ATTACHED, {
           assetId: id,
-          organizationId: asset.organizationId,
+          organizationId,
           documentId: dto.documentId,
           kind: dto.kind,
           expiresAt: dto.expiresAt ?? null,
@@ -1275,13 +1424,13 @@ export class AssetService {
 
       await this.appendTimeline(tx, {
         assetId: id,
-        organizationId: asset.organizationId,
+        organizationId,
         eventName: ASSET_EVENTS.ASSET_DOCUMENT_ATTACHED,
         sourceEventId: refId,
         category: 'DOCUMENT',
         title: 'افزودن مدرک',
         description: dto.title,
-        detail: { kind: dto.kind },
+        detail: { kind: dto.kind, documentClass },
         occurredAt: new Date(),
       });
 
@@ -1289,6 +1438,7 @@ export class AssetService {
         id: row.id,
         documentId: row.documentId,
         kind: row.kind,
+        documentClass,
         title: row.title,
         issuedAt: row.issuedAt?.toISOString() ?? null,
         expiresAt: row.expiresAt?.toISOString() ?? null,
@@ -1430,15 +1580,14 @@ export class AssetService {
   }
 
   /**
-   * Whether a policy counts for the asset's current owner (docs/24 Q-66). One
-   * rule for activation, the dossier and claims (src/insurance/ownership.ts).
+   * Claims must use the generation from the asset lock (docs/24 Q-66).
+   * Use the same configured coverage rule as activation and the dossier.
    */
-  async policyCountsForCurrentOwner(
-    assetId: string,
+  policyCountsForCurrentOwner(
+    lockedGeneration: number,
     policy: { coverage: string; ownershipGeneration: number },
-  ): Promise<boolean> {
-    const generation = await this.repository.ownershipGeneration(assetId);
-    return countsForCurrentOwner(policy, generation, this.transferInsurance);
+  ): boolean {
+    return countsForCurrentOwner(policy, lockedGeneration, this.transferInsurance);
   }
 
   /** The in-force policy that counts for the current owner, if any. */
@@ -1722,6 +1871,21 @@ interface TimelineRow {
   amountMinor: bigint | null;
   detail: unknown;
   occurredAt: Date;
+}
+
+function attachmentClass(detail: unknown, kind: string): { documentClass?: string } {
+  if (
+    detail &&
+    typeof detail === 'object' &&
+    !('claimId' in detail) &&
+    'kind' in detail &&
+    detail.kind === kind &&
+    'documentClass' in detail &&
+    typeof detail.documentClass === 'string'
+  ) {
+    return { documentClass: detail.documentClass };
+  }
+  return {};
 }
 
 function toTimelineView(entry: TimelineRow): TimelineEntryView {

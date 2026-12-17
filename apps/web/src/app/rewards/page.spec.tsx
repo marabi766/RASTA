@@ -1,0 +1,1648 @@
+/** @jest-environment node */
+import { renderToStaticMarkup } from 'react-dom/server';
+import { expectNotDisclosed } from '@rasta/testing';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import type * as CredentialFetchModule from '@/server/credential-fetch';
+import { credentialFetch } from '@/server/credential-fetch';
+import { nonStandardSpelling } from '@/test/orthography';
+import { currentSession } from '@/server/current-session';
+import { pageContext, pageHref } from '@/server/page-context';
+import { fetchMyParticipation, fetchMyRecognition, fetchMyRewards } from '@/server/rewards';
+import type { WebSession } from '@/server/session';
+import { mintSubmissionId } from '@/server/submission';
+import { actingAccessToken } from '@/test/session-token';
+import { findPurchasePoints } from './actions';
+import RewardsPage from './page';
+
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    WEB_SESSION_SECRET: 'test-only-rewards-page-context',
+  }),
+}));
+jest.mock('@/server/credential-fetch', () => ({
+  ...jest.requireActual<typeof CredentialFetchModule>('@/server/credential-fetch'),
+  credentialFetch: jest.fn(),
+}));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+jest.mock('next/navigation', () => ({
+  notFound: () => {
+    throw new Error('not found');
+  },
+  redirect: (url: string) => {
+    throw new Error(url);
+  },
+  useRouter: () => ({ refresh: jest.fn() }),
+}));
+
+const gateway = jest.mocked(credentialFetch);
+const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
+const owner = { organizationId: 'ORG-A', userId: 'USR-A' };
+const balance = { ...owner, totalPoints: 1234, lifetimeCreditMinor: '990001' };
+const rewardsUrl = 'http://gateway.test:3000/v1/rewards/me';
+const expandedUrl = rewardsUrl + '?limit=100';
+const purchasesUrl = rewardsUrl + '?triggerEvent=ORDER_COMPLETED';
+const expandedPurchasesUrl = expandedUrl + '&triggerEvent=ORDER_COMPLETED';
+const asOf = '2026-04-04T10:00:00.000Z';
+const noRule = {
+  ...owner,
+  status: 'NO_RULE',
+  asOf,
+  spendable: false,
+  score: null,
+  rule: null,
+  window: null,
+  breakdown: [],
+  recentFacts: [],
+};
+const usage = { triggerEvent: 'USAGE_RECORDED', weight: 7, maxPerWindow: 2 };
+const maintenance = { triggerEvent: 'MAINTENANCE_COMPLETED', weight: 5, maxPerWindow: null };
+const capped = { ...usage, facts: 4, counted: 2, contribution: 14 };
+const uncapped = { ...maintenance, facts: 3, counted: 3, contribution: 15 };
+const cappedFact = {
+  triggerEvent: usage.triggerEvent,
+  occurredAt: asOf,
+  counted: false,
+  effect: 0,
+};
+const countedFact = {
+  triggerEvent: maintenance.triggerEvent,
+  occurredAt: '2026-04-03T08:15:00.000Z',
+  counted: true,
+  effect: maintenance.weight,
+};
+const scored = {
+  ...noRule,
+  status: 'SCORED',
+  score: 29,
+  rule: {
+    id: 'private-id',
+    label: 'private-label',
+    version: 1,
+    createdAt: '2026-03-01T10:00:00.000Z',
+    windowDays: 2,
+    contributions: [usage, maintenance],
+  },
+  window: { from: '2026-04-02T10:00:00.000Z', to: asOf },
+  breakdown: [capped, uncapped],
+  recentFacts: [
+    { ...cappedFact, sourceReference: 'private-usage' },
+    { ...countedFact, sourceReference: 'private-maintenance', creditMinor: '990002' },
+  ],
+};
+const noRecognition = {
+  ...owner,
+  asOf,
+  status: 'NO_RULE',
+  rule: null,
+  basis: null,
+  level: null,
+  badges: [],
+};
+const recognitionRule = {
+  id: 'private-rule',
+  label: 'private-label',
+  version: 3,
+  basis: 'PARTICIPATION_SCORE',
+  createdAt: scored.rule.createdAt,
+};
+const noBasis = {
+  ...noRecognition,
+  status: 'NO_BASIS',
+  rule: recognitionRule,
+  basis: { kind: recognitionRule.basis, value: null, participationRuleVersion: null },
+};
+const badge = { code: 'PRIVATE_BADGE', name: 'همیار', threshold: 20 };
+const evaluated = {
+  ...noBasis,
+  status: 'EVALUATED',
+  basis: { kind: recognitionRule.basis, value: 29, participationRuleVersion: 1 },
+  level: { rank: 2, name: 'خبره', threshold: 25 },
+  badges: [badge, { code: 'SECOND_BADGE', name: 'پیشگام', threshold: 29 }],
+};
+const byPoints = {
+  ...evaluated,
+  rule: { ...recognitionRule, basis: 'REWARD_POINTS_CUMULATIVE' },
+  basis: { kind: 'REWARD_POINTS_CUMULATIVE', value: 1234, participationRuleVersion: null },
+};
+const grant = {
+  ...owner,
+  points: 15,
+  triggerEvent: 'USAGE_RECORDED',
+  grantedAt: '2026-04-04T10:00:00.000Z',
+  id: 'private-grant',
+  ruleId: 'private-rule',
+  sourceReference: 'private-source',
+  journalId: 'private-journal',
+  creditAmountMinor: '990002',
+  monetised: true,
+  currency: 'IRR',
+};
+const secondGrant = { ...grant, id: 'private-grant-2' };
+const rewardId = (index: number): string => 'RWD_' + String(index).padStart(26, '0');
+const purchaseGrant = {
+  ...grant,
+  id: rewardId(500),
+  triggerEvent: 'ORDER_COMPLETED',
+  sourceReference: 'private-order-reference',
+  points: 1200,
+  monetised: false,
+  journalId: null,
+  creditAmountMinor: '0',
+};
+const recentWindow = Array.from({ length: 25 }, (_, index) => ({
+  ...grant,
+  id: rewardId(26 - index),
+}));
+const olderGrant = { ...grant, points: 47, grantedAt: '2026-03-01T10:00:00.000Z' };
+
+function member(roles: string[] = ['DRIVER'], claims: Record<string, unknown> = {}): WebSession {
+  return {
+    subject: 'subject',
+    username: 'test',
+    organizationId: owner.organizationId,
+    accessToken: actingAccessToken(owner.organizationId, roles, {
+      sub: 'subject',
+      rasta_uid: owner.userId,
+      ...claims,
+    }),
+    accessTokenExpiresAt: 1900000600,
+    refreshToken: 'refresh',
+    csrfToken: 'csrf',
+    issuedAt: 1900000000,
+  };
+}
+
+function answer(
+  data: unknown,
+  status = 200,
+  participation: unknown = noRule,
+  participationStatus = 200,
+  recognition: unknown = noRecognition,
+  recognitionStatus = 200,
+): void {
+  gateway.mockImplementation(async (url) => {
+    if (
+      String(url) === rewardsUrl ||
+      String(url) === purchasesUrl ||
+      String(url).startsWith(rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED') ||
+      String(url).startsWith(purchasesUrl + '&granted') ||
+      String(url).startsWith(expandedPurchasesUrl + '&granted') ||
+      String(url).startsWith(rewardsUrl + '/purchase?grantId=') ||
+      String(url) === expandedPurchasesUrl ||
+      String(url).startsWith(expandedPurchasesUrl + '&cursor=') ||
+      String(url) === expandedUrl ||
+      String(url).startsWith(expandedUrl + '&cursor=')
+    ) {
+      return Response.json(data, { status });
+    }
+    if (String(url) === rewardsUrl + '/recognition') {
+      if (recognition instanceof Error) throw recognition;
+      return Response.json(recognition, { status: recognitionStatus });
+    }
+    if (String(url) !== rewardsUrl + '/participation') throw new Error('unexpected gateway path');
+    if (participation instanceof Error) throw participation;
+    return Response.json(participation, { status: participationStatus });
+  });
+}
+
+async function render(query: Record<string, string | string[] | undefined> = {}): Promise<string> {
+  const html = renderToStaticMarkup(await RewardsPage({ searchParams: Promise.resolve(query) }));
+  expect(nonStandardSpelling(html)).toBeNull();
+  return html;
+}
+
+beforeEach(() => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['rewards'] });
+  jest.mocked(currentSession).mockReset().mockResolvedValue(member());
+  gateway.mockReset();
+});
+
+afterEach(() => {
+  if (originalProfile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+  else process.env.RASTA_PROVINCE_PROFILE = originalProfile;
+});
+
+it.each([
+  '',
+  '{',
+  '{"provinceId":"test","modules":["parts"]}',
+  '{"provinceId":"test","modules":["rewards","rewards"]}',
+])('hides disabled or invalid profiles before session lookup (%s)', async (profile) => {
+  process.env.RASTA_PROVINCE_PROFILE = profile;
+  // The portal caches a validated profile for the lifetime of a deployment.
+  await jest.isolateModulesAsync(async () => {
+    const { default: page } = await import('./page');
+    const readers = await import('@/server/rewards');
+    const { currentSession: session } = await import('@/server/current-session');
+    const { credentialFetch: request } = await import('@/server/credential-fetch');
+    await expect(page({ searchParams: Promise.resolve({}) })).rejects.toThrow('not found');
+    expect(session).not.toHaveBeenCalled();
+    expect(await readers.fetchMyRewards(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(await readers.fetchMyParticipation(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(await readers.fetchMyRecognition(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(request).not.toHaveBeenCalled();
+  });
+});
+
+it('requires sign-in', async () => {
+  jest.mocked(currentSession).mockResolvedValue(null);
+  await expect(render()).rejects.toThrow('/login?returnTo=/rewards');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each([
+  member(['AUDITOR']),
+  member(['AUDITOR', 'DRIVER']),
+  member(['AUDITOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+  member(['SYSTEM_ADMIN']),
+  member(['SUPPLIER', 'SYSTEM_ADMIN']),
+  member(['SUPPLIER']),
+  member(['SUPPLIER'], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:SUPPLIER', 'ORG-B:DRIVER'],
+  }),
+  member(['DRIVER'], { sub: undefined, rasta_uid: undefined }),
+  { ...member(), organizationId: 'ORG-B' },
+  {
+    ...member(),
+    organizationId: null,
+    accessToken: actingAccessToken(null, [], {
+      sub: 'subject',
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  },
+])(
+  'denies unauthorized or unresolved callers without sending credentials (case %#)',
+  async (session) => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    await expect(render()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
+
+it('reads only the active user’s rewards, participation and recognition with uncached tenant GETs', async () => {
+  answer({ balance, rewards: [grant, { ...secondGrant, triggerEvent: 'MAINTENANCE_COMPLETED' }] });
+  const html = await render();
+  expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+    rewardsUrl,
+    rewardsUrl + '/participation',
+    rewardsUrl + '/recognition',
+  ]);
+  for (const [, init] of gateway.mock.calls) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+  }
+  expect(html).toContain('dir="rtl"');
+  expect(html).toContain('۱٬۲۳۴');
+  expect(html).toContain('۱۵ امتیاز');
+  expect(html).toContain('ثبت کارکرد');
+  expect(html).toContain('تکمیل تعمیر و نگهداری');
+  expect(html).toContain(grant.grantedAt);
+  expect(html).not.toContain('نمایش تا ۱۰۰ مورد اخیر');
+  expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|IRR|USR-A|ORG-A/);
+});
+
+it('shows purchase points alongside activity grants and keeps the exact cumulative balance', async () => {
+  const repair = { ...secondGrant, triggerEvent: maintenance.triggerEvent };
+  answer({ balance, rewards: [grant, purchaseGrant, repair] });
+  expect(await fetchMyRewards(member())).toStrictEqual({
+    kind: 'OK',
+    data: {
+      balance: 1234,
+      rewards: [
+        { points: 15, grantedAt: asOf, triggerEvent: 'USAGE_RECORDED' },
+        { points: 1200, grantedAt: asOf, triggerEvent: 'ORDER_COMPLETED' },
+        { points: 15, grantedAt: asOf, triggerEvent: 'MAINTENANCE_COMPLETED' },
+      ],
+    },
+  });
+  const html = await render();
+  expect(html).toContain('>۱٬۲۳۴</dd>');
+  expect(html).toContain('ثبت کارکرد');
+  expect(html).toContain('امتیاز خرید');
+  expect(html).toContain('۱٬۲۰۰ امتیاز');
+  expect(html).toContain('تکمیل تعمیر و نگهداری');
+  expectNotDisclosed(html, [
+    purchaseGrant.sourceReference,
+    'private-',
+    'ORDER_COMPLETED',
+    balance.lifetimeCreditMinor,
+    grant.creditAmountMinor,
+    '۹۹۰۰۰',
+    'IRR',
+  ]);
+});
+
+it.each([
+  'UNION_ADMIN',
+  'ORGANIZATION_ADMIN',
+  'FLEET_MANAGER',
+  'OPERATOR',
+  'DRIVER',
+  'SYSTEM_ADMIN',
+])('projects only display fields for %s and accepts the subject fallback', async (role) => {
+  const session =
+    role === 'SYSTEM_ADMIN'
+      ? member(['SUPPLIER'], { rasta_uid: undefined, realm_access: { roles: [role] } })
+      : member([role], { rasta_uid: undefined });
+  answer(
+    {
+      balance: { ...balance, userId: 'subject' },
+      rewards: [{ ...grant, userId: 'subject' }],
+    },
+    200,
+    { ...scored, userId: 'subject' },
+    200,
+    { ...evaluated, userId: 'subject' },
+  );
+  expect(await fetchMyRewards(session)).toEqual({
+    kind: 'OK',
+    data: {
+      balance: 1234,
+      rewards: [{ points: 15, grantedAt: grant.grantedAt, triggerEvent: grant.triggerEvent }],
+    },
+  });
+  expect(await fetchMyParticipation(session)).toEqual({
+    kind: 'OK',
+    data: {
+      status: 'SCORED',
+      score: 29,
+      window: scored.window,
+      breakdown: [capped, uncapped],
+      recentFacts: [cappedFact, countedFact],
+    },
+  });
+  expect(await fetchMyRecognition(session)).toEqual({
+    kind: 'OK',
+    data: {
+      status: 'EVALUATED',
+      asOf,
+      version: 3,
+      basis: evaluated.basis,
+      level: { name: 'خبره', threshold: 25 },
+      badges: [
+        { name: 'همیار', threshold: 20 },
+        { name: 'پیشگام', threshold: 29 },
+      ],
+    },
+  });
+});
+
+it('expands and collapses 26 grants without replacing the cumulative balance with a window sum', async () => {
+  const history = [...recentWindow, olderGrant];
+  gateway.mockImplementation(async (url) => {
+    if (String(url) === rewardsUrl)
+      return Response.json({ balance, rewards: history.slice(0, 25), nextCursor: history[24]?.id });
+    if (String(url) === expandedUrl) return Response.json({ balance, rewards: history });
+    if (String(url) === rewardsUrl + '/participation') return Response.json(noRule);
+    if (String(url) === rewardsUrl + '/recognition') return Response.json(noRecognition);
+    throw new Error('unexpected gateway path');
+  });
+
+  const initial = await render();
+  const href = pageHref(member(), '/rewards', { limit: '100' });
+  expect(initial).toContain(`href="${href.replace('&', '&amp;')}#recent-grants"`);
+  const expanded = await render(
+    Object.fromEntries(new URL(href, 'https://portal.test').searchParams),
+  );
+  expect(expanded).toContain('۴۷ امتیاز');
+  expect(expanded).toContain(olderGrant.grantedAt);
+  expect(expanded).toContain('نمایش فقط ۲۵ مورد اخیر');
+  expect(expanded).toContain('href="/rewards#recent-grants"');
+  const collapsed = await render();
+  for (const html of [initial, collapsed]) {
+    expect(html).toContain('نمایش تا ۱۰۰ مورد اخیر');
+    expect(html).not.toContain('۴۷ امتیاز');
+    const dates = Array.from(html.matchAll(/dateTime="([^"]+)"/gi), ([, instant]) => instant);
+    expect(dates).toEqual(recentWindow.map(({ grantedAt }) => grantedAt));
+  }
+  for (const html of [initial, expanded, collapsed]) {
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expect(html.match(/۱۵ امتیاز/g)).toHaveLength(25);
+    expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|IRR|USR-A|ORG-A/);
+  }
+  const reads = gateway.mock.calls.filter(([url]) =>
+    [rewardsUrl, expandedUrl].includes(String(url)),
+  );
+  expect(reads.map(([url]) => String(url))).toEqual([rewardsUrl, expandedUrl, rewardsUrl]);
+  for (const [, init] of reads) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store' });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+  }
+});
+
+it.each([
+  { ...olderGrant, organizationId: 'ORG-B' },
+  { ...olderGrant, userId: 'USR-B' },
+  { ...olderGrant, id: recentWindow[0]?.id },
+  { ...olderGrant, points: balance.totalPoints },
+])('withholds the entire expanded result when grant 26 is inconsistent (case %#)', async (row) => {
+  answer({ balance, rewards: [...recentWindow, row] });
+  const html = await render({ ctx: pageContext(member()), limit: '100' });
+  expect(String(gateway.mock.calls[0]?.[0])).toBe(expandedUrl);
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).not.toMatch(/۱٬۲۳۴|ثبت کارکرد|۴۷ امتیاز|private-|ORG-B|USR-B/);
+});
+
+it('accepts 100 distinct grants and rejects a 101st grant', async () => {
+  const rewards = Array.from({ length: 100 }, (_, id) => ({ ...grant, id: String(id), points: 1 }));
+  const query = { ctx: pageContext(member()), limit: '100' };
+  answer({ balance, rewards });
+  expect((await render(query)).match(/ثبت کارکرد/g)).toHaveLength(100);
+  answer({ balance, rewards: [...rewards, olderGrant] });
+  expect(await render(query)).toContain('دریافت امتیازها ممکن نشد');
+});
+
+const fullPage = Array.from({ length: 100 }, (_, index) => ({
+  ...grant,
+  id: rewardId(101 - index),
+  points: 1,
+}));
+
+const singlePurchase = {
+  ...owner,
+  triggerEvent: 'ORDER_COMPLETED',
+  grossPoints: 1200,
+  orderCount: 1,
+  byRule: [{ grossPoints: 1200, grantCount: 1 }],
+};
+const twiceRewarded = {
+  ...singlePurchase,
+  grossPoints: 1215,
+  byRule: [...singlePurchase.byRule, { grossPoints: 15, grantCount: 1 }],
+};
+
+function detailToken(html: string): string {
+  const match = html.match(/href="([^"]*[?&](?:amp;)?detail=[^"]+)"/);
+  if (!match?.[1]) throw new Error('Missing purchase link');
+  const url = new URL(match[1].replaceAll('&amp;', '&'), 'http://portal.test');
+  const token = url.searchParams.get('detail');
+  if (!token) throw new Error('Missing detail token');
+  return token;
+}
+
+const grantDates = { grantedFrom: '2026-03-01', grantedThrough: '2026-03-01' };
+
+describe('exact purchase lookup', () => {
+  const orderId = 'ORD_' + '1'.repeat(26);
+  const query = { ctx: pageContext(member()), history: 'purchases' };
+
+  function formFor(id: string, session = member()): FormData {
+    const form = new FormData();
+    form.set(CSRF_FIELD, session.csrfToken);
+    form.set(SUBMISSION_FIELD, mintSubmissionId(session));
+    form.set('orderId', id);
+    return form;
+  }
+
+  async function submit(form: FormData): Promise<URL> {
+    try {
+      await findPurchasePoints(form);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('/rewards?')) {
+        return new URL(error.message, 'http://portal.test');
+      }
+      throw error;
+    }
+    throw new Error('Expected rewards redirect');
+  }
+
+  it('uses the rendered form to open all grants outside the current page and dates without exposing the order', async () => {
+    answer({
+      balance,
+      rewards: [{ ...purchaseGrant, grantedAt: olderGrant.grantedAt }],
+      purchaseSummary: singlePurchase,
+    });
+    const html = await render({ ...query, ...grantDates });
+    expect(html).toContain('جست‌وجوی امتیاز خرید');
+    expect(html).toMatch(/<label[^>]*id="order-label"[^>]*>شناسهٔ سفارش<\/label>/);
+    expect(html).toMatch(/<input[^>]*id="orderId"[^>]*dir="ltr"[^>]*aria-labelledby="order-label"/);
+    const form = new FormData();
+    const markup =
+      html.match(/<form\b[\s\S]*?<\/form>/g)?.find((item) => item.includes('name="orderId"')) ?? '';
+    for (const [, name, value] of markup.matchAll(/name="(csrf|submission)" value="([^"]+)"/g)) {
+      if (name && value) form.set(name, value);
+    }
+    form.set('orderId', orderId);
+    const grants = [
+      { ...owner, id: rewardId(101), points: 1, grantedAt: asOf, triggerEvent: 'ORDER_COMPLETED' },
+      {
+        ...owner,
+        id: rewardId(1),
+        points: 47,
+        grantedAt: olderGrant.grantedAt,
+        triggerEvent: 'ORDER_COMPLETED',
+      },
+    ];
+    gateway.mockClear();
+    gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: rewardId(101) }));
+    const url = await submit(form);
+    const request = gateway.mock.calls[0];
+    expect(String(request?.[0])).toBe(rewardsUrl + '/purchase/lookup');
+    expect(request?.[1]).toMatchObject({ method: 'POST', body: JSON.stringify({ orderId }) });
+    const headers = new Headers(request?.[1].headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+    const detail = url.searchParams.get('detail');
+    if (!detail) throw new Error('Missing signed purchase detail');
+    expect(Object.fromEntries(url.searchParams)).toEqual({ ...query, detail });
+    expectNotDisclosed(url.href, [orderId, rewardId(101)]);
+    expect(Buffer.from(detail.split('.')[0] ?? '', 'base64url').toString()).not.toContain(orderId);
+    answer({ ...owner, totalPoints: balance.totalPoints, grossPoints: 48, grants });
+    const page = await render(Object.fromEntries(url.searchParams));
+    expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+      rewardsUrl + '/purchase?grantId=' + rewardId(101),
+    );
+    expect(page).toContain('dir="rtl"');
+    expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۴۸ امتیاز.*۱ امتیاز.*۴۷ امتیاز/);
+    expect(page).toContain('>۱٬۲۳۴</dd>');
+    expectNotDisclosed(page, [orderId, rewardId(101), balance.lifetimeCreditMinor, 'IRR']);
+  });
+
+  it('shows identical misses for absent and foreign orders and refuses malformed replies', async () => {
+    const missing = pageHref(member(), '/rewards#recent-grants', {
+      history: 'purchases',
+      lookup: 'missing',
+    });
+    for (const id of [orderId, 'ORD_' + '2'.repeat(26)]) {
+      gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null }));
+      const url = await submit(formFor(id));
+      expect(url.pathname + url.search + url.hash).toBe(missing);
+      answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+      const page = await render(Object.fromEntries(url.searchParams));
+      expect(page).toContain('برای این شناسه در سابقهٔ خریدهای شما امتیازی پیدا نشد.');
+      expectNotDisclosed(page, [id, balance.lifetimeCreditMinor]);
+    }
+    const valid = { ...owner, grantId: rewardId(1) };
+    for (const reply of [
+      { ...valid, userId: 'USR-B' },
+      { ...valid, organizationId: 'ORG-B' },
+      { ...valid, grantId: orderId },
+      { ...valid, sourceReference: orderId },
+    ]) {
+      gateway.mockResolvedValueOnce(Response.json(reply));
+      const url = await submit(formFor(orderId));
+      expect(url.searchParams.get('lookup')).toBe('unavailable');
+      expect(url.searchParams.has('detail')).toBe(false);
+    }
+  });
+
+  it('rejects incomplete IDs, duplicate fields, stale forms, bad CSRF and auditors before dispatch', async () => {
+    for (const id of ['', orderId.slice(0, -1), ' ' + orderId, rewardId(1)]) {
+      expect((await submit(formFor(id))).searchParams.get('lookup')).toBe('invalid');
+    }
+    for (const field of [CSRF_FIELD, SUBMISSION_FIELD, 'orderId']) {
+      const form = formFor(orderId);
+      form.append(field, orderId);
+      expect((await submit(form)).searchParams.get('lookup')).toBe('stale');
+    }
+    const forged = formFor(orderId);
+    forged.set(CSRF_FIELD, 'forged');
+    expect((await submit(forged)).searchParams.get('lookup')).toBe('stale');
+    const otherMember = {
+      ...member(['DRIVER'], { sub: 'another', rasta_uid: 'USR-B' }),
+      subject: 'another',
+    };
+    const otherTenant = {
+      ...member(),
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['DRIVER'], {
+        sub: 'subject',
+        rasta_uid: owner.userId,
+      }),
+    };
+    for (const stale of [otherMember, otherTenant]) {
+      expect((await submit(formFor(orderId, stale))).searchParams.get('lookup')).toBe('stale');
+    }
+    const auditor = member(['AUDITOR', 'DRIVER']);
+    jest.mocked(currentSession).mockResolvedValue(auditor);
+    expect((await submit(formFor(orderId, auditor))).searchParams.get('lookup')).toBe(
+      'unavailable',
+    );
+    expect(gateway).not.toHaveBeenCalled();
+  });
+});
+
+it('shows each tied purchase once across Tehran-filtered single-order pages', async () => {
+  const session = member();
+  const ctx = pageContext(session);
+  const query = { history: 'purchases', limit: '1', ...grantDates };
+  const head = {
+    ...purchaseGrant,
+    id: rewardId(3),
+    points: 11,
+    grantedAt: '2026-03-01T20:29:59.999Z',
+  };
+  const sibling = { ...head, id: rewardId(1), points: 7, grantedAt: '2026-02-28T20:30:00.000Z' };
+  const other = { ...head, id: rewardId(2), points: 13, sourceReference: 'private-other' };
+  const purchaseSummary = {
+    ...singlePurchase,
+    grossPoints: 31,
+    orderCount: 2,
+    byRule: [
+      { grossPoints: 20, grantCount: 2 },
+      { grossPoints: 11, grantCount: 1 },
+    ],
+  };
+  const response = { balance, purchaseSummary, rewards: [head, sibling], nextCursor: head.id };
+  answer(response);
+  const first = await render({ ctx, ...query });
+  const continued = { ...query, cursor: head.id };
+  expect(first).toContain(pageHref(session, '/rewards', continued).replaceAll('&', '&amp;'));
+  answer({ balance, purchaseSummary, rewards: [other] });
+  const last = await render({ ctx, ...continued });
+  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+    rewardsUrl +
+      '?limit=1&triggerEvent=ORDER_COMPLETED&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' +
+      head.id,
+  );
+  for (const [html, total] of [
+    [first, '۱۸'],
+    [last, '۱۳'],
+  ] as const) {
+    expect(html).toContain('dir="rtl"');
+    expect(
+      Array.from(
+        html.matchAll(/جمع امتیازهای این خرید<\/span><strong[^>]*>([^<]+)<\/strong>/g),
+        (m) => m[1],
+      ),
+    ).toEqual([total + ' امتیاز']);
+    expect(html).toContain('>۳۱</dd>');
+    expect(html).toContain('>۲</dd>');
+    expectNotDisclosed(html, ['private-', 'IRR']);
+  }
+  expect(last).not.toContain('نمایش امتیازهای قدیمی‌تر');
+  for (const change of [
+    { nextCursor: sibling.id },
+    { rewards: [head, other, sibling] },
+    { rewards: [head, { ...sibling, userId: 'USR-B' }] },
+    { rewards: [head, { ...sibling, organizationId: 'ORG-B' }] },
+  ]) {
+    answer({ ...response, ...change });
+    const html = await render({ ctx, ...query });
+    expect(html).toContain('دریافت امتیازها ممکن نشد');
+    expect(html).not.toMatch(/۱٬۲۳۴|جمع امتیازهای این خرید|private-/);
+  }
+});
+
+it('keeps Tehran grant dates and totals across pages and full purchase detail, resetting the cursor on edits', async () => {
+  const session = member();
+  const ctx = pageContext(session);
+  const expanded = { history: 'purchases', limit: '100', ...grantDates };
+  const continued = { ...expanded, cursor: rewardId(2) };
+  const link = (query: Record<string, string>): string =>
+    `href="${pageHref(session, '/rewards', query).replaceAll('&', '&amp;')}#recent-grants"`;
+  const rows = fullPage.map(({ id }) => ({
+    ...purchaseGrant,
+    id,
+    points: 1,
+    sourceReference: `private-order-${id}`,
+    grantedAt: '2026-03-01T20:29:59.999Z',
+  }));
+  const purchaseSummary = {
+    ...singlePurchase,
+    grossPoints: 101,
+    orderCount: 101,
+    byRule: [{ grossPoints: 101, grantCount: 101 }],
+  };
+  answer({ balance, purchaseSummary, rewards: rows, nextCursor: continued.cursor });
+  const first = await render({ ctx, ...expanded });
+  expect(first).toContain(link(continued));
+  const start = '2026-02-28T20:30:00.000Z';
+  answer({
+    balance,
+    purchaseSummary,
+    rewards: [{ ...purchaseGrant, id: rewardId(1), points: 1, grantedAt: start }],
+  });
+  const last = await render({ ctx, ...continued });
+  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+    expandedPurchasesUrl +
+      '&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' +
+      continued.cursor,
+  );
+  for (const html of [first, last]) {
+    expect(html).toContain('>۱۰۱</dd>');
+    expect(html).toContain('۱۰۱ پاداش');
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expect(html).toContain('در بازهٔ انتخابی');
+    expect(html).toContain(link({ history: 'purchases' }));
+    expectNotDisclosed(html, ['private-', 'IRR']);
+    const form =
+      html.match(/<form[^>]*action="\/rewards#recent-grants"[\s\S]*?<\/form>/)?.[0] ?? '';
+    expect(form).toContain(ctx);
+    for (const name of Object.keys(expanded)) expect(form).toContain(`name="${name}"`);
+    expect(form).not.toMatch(/name="(cursor|detail)"/);
+  }
+  const detail = detailToken(last);
+  expect(last).toContain(link({ ...continued, detail }));
+  const grants = [start, '2026-02-28T20:29:59.999Z'].map((grantedAt, index) => ({
+    ...owner,
+    id: rewardId(index + 1),
+    points: 1,
+    triggerEvent: purchaseGrant.triggerEvent,
+    grantedAt,
+  }));
+  answer({ ...owner, totalPoints: 1234, grossPoints: 2, grants });
+  const page = await render({ ctx, ...continued, detail });
+  expect(page).toContain(link(continued));
+  expect(page).toContain('خارج از بازهٔ انتخابی');
+  expect(page).toContain('۲ امتیاز');
+});
+
+it('allows blank ends and shows zero matches separately from the current balance', async () => {
+  answer({
+    balance,
+    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
+    rewards: [],
+  });
+  const html = await render({
+    ctx: pageContext(member()),
+    history: 'purchases',
+    ...grantDates,
+    grantedFrom: '',
+  });
+  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+    purchasesUrl + '&grantedThrough=2026-03-01',
+  );
+  expect(html).toContain('>۱٬۲۳۴</dd>');
+  expect(html.match(/>۰<\/dd>/g)).toHaveLength(2);
+});
+
+it('rejects invalid, duplicated or misplaced dates without requesting grants or echoing input', async () => {
+  answer({ balance, rewards: [grant] });
+  for (const query of [
+    { grantedFrom: '2026-02-29' },
+    { ...grantDates, grantedThrough: '2026-02-28' },
+    { grantedFrom: ['2026-03-01', '2026-03-01'] },
+    { grantedThrough: 'private-input' },
+    { ...grantDates, history: undefined },
+  ]) {
+    const html = await render({ ctx: pageContext(member()), history: 'purchases', ...query });
+    expect(html).toContain('بازهٔ تاریخ دریافت امتیاز خرید معتبر نیست');
+    expectNotDisclosed(html, ['private-input', '۱٬۲۳۴']);
+  }
+  expect(gateway.mock.calls.every(([url]) => String(url).startsWith(rewardsUrl + '/'))).toBe(true);
+});
+
+it.each(['2026-02-28T20:29:59.999Z', '2026-03-01T20:30:00.000Z'])(
+  'withholds out-of-range purchase data at %s',
+  async (grantedAt) => {
+    answer({
+      balance,
+      rewards: [{ ...purchaseGrant, grantedAt }],
+      purchaseSummary: singlePurchase,
+    });
+    const html = await render({ ctx: pageContext(member()), history: 'purchases', ...grantDates });
+    expect(html).toContain('دریافت امتیازها ممکن نشد');
+    expectNotDisclosed(html, ['private-', '۱٬۲۳۴', grantedAt]);
+  },
+);
+
+it('resets the cursor on filter changes and keeps purchases scoped through expansion and continuation', async () => {
+  const session = member();
+  const ctx = pageContext(session);
+  const filter = { history: 'purchases' };
+  const expanded = { ...filter, limit: '100' };
+  const continued = { ...expanded, cursor: rewardId(2) };
+  const link = (query: Record<string, string>): string =>
+    `href="${pageHref(session, '/rewards', query).replaceAll('&', '&amp;')}#recent-grants"`;
+  const activities = fullPage.map((row, index) => ({ ...row, id: rewardId(201 - index) }));
+  answer({ balance, rewards: activities, nextCursor: rewardId(102) });
+  const all = await render({ ctx, limit: '100', cursor: rewardId(202) });
+  expect(all).toContain('فقط خریدهای تکمیل‌شده');
+  expect(all).toContain(link(filter));
+
+  const purchaseSummary = {
+    ...singlePurchase,
+    grossPoints: 148,
+    orderCount: 101,
+    byRule: [
+      { grossPoints: 101, grantCount: 101 },
+      { grossPoints: 47, grantCount: 1 },
+    ],
+  };
+  const purchases = fullPage.map(({ id }, index) => ({
+    ...purchaseGrant,
+    sourceReference: index === 0 ? purchaseGrant.sourceReference : `private-order-${index}`,
+    id,
+    points: 1,
+    grantedAt: olderGrant.grantedAt,
+  }));
+  const sibling = {
+    ...purchaseGrant,
+    id: rewardId(1),
+    ruleId: 'private-second-rule',
+    points: 47,
+    grantedAt: olderGrant.grantedAt,
+  };
+  answer({
+    balance,
+    purchaseSummary,
+    rewards: [...purchases.slice(0, 25), sibling],
+    nextCursor: purchases[24]?.id,
+  });
+  const recent = await render({ ctx, ...filter });
+  expect(recent).toContain(link(expanded));
+  expect(recent).toContain(olderGrant.grantedAt);
+  answer({
+    balance,
+    purchaseSummary,
+    rewards: [...purchases, sibling],
+    nextCursor: continued.cursor,
+  });
+  const first = await render({ ctx, ...expanded });
+  expect(first).toContain(link(filter));
+  expect(first).toContain(link(continued));
+  answer({
+    balance,
+    purchaseSummary,
+    rewards: [
+      {
+        ...purchaseGrant,
+        id: rewardId(0),
+        sourceReference: 'private-tail',
+        points: 1,
+        grantedAt: olderGrant.grantedAt,
+      },
+    ],
+  });
+  const last = await render({ ctx, ...continued });
+  expect(last).toContain('۴۷ امتیاز');
+  expect(last).not.toContain('نمایش امتیازهای قدیمی‌تر');
+  const subtotal = /جمع امتیازهای این خرید<\/span><strong[^>]*>([^<]+)<\/strong>/g;
+  for (const [html, count] of [
+    [recent, 25],
+    [first, 100],
+  ] as const) {
+    expect(Array.from(html.matchAll(subtotal), (match) => match[1])).toEqual([
+      '۴۸ امتیاز',
+      ...Array(count - 1).fill('۱ امتیاز'),
+    ]);
+  }
+  expect(Array.from(last.matchAll(subtotal), (match) => match[1])).toEqual(['۱ امتیاز']);
+  for (const html of [recent, first, last]) {
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expect(html).toContain('dir="rtl"');
+    expect(html).toContain('موجودی فعلی امتیازهای من');
+    expect(html).toContain('امتیاز خریدهای تکمیل‌شده');
+    expect(html).toMatch(/کل امتیازهای کسب‌شده از خرید<\/dt><dd[^>]*>۱۴۸<\/dd>/);
+    expect(html).toMatch(/تعداد سفارش‌های امتیازدار<\/dt><dd[^>]*>۱۰۱<\/dd>/);
+    expect(html).toMatch(/قاعدهٔ ۱<.*?>۱۰۱ امتیاز<.*?>۱۰۱ پاداش</);
+    expect(html).toMatch(/قاعدهٔ ۲<.*?>۴۷ امتیاز<.*?>۱ پاداش</);
+    expect(html).toContain('نمایش همهٔ امتیازها');
+    expect(html).toContain(link({}));
+    expectNotDisclosed(html, [
+      'ثبت کارکرد',
+      'ORDER_COMPLETED',
+      'private-',
+      balance.lifetimeCreditMinor,
+      grant.creditAmountMinor,
+      '۹۹۰۰۰',
+      'IRR',
+      'USR-A',
+      'ORG-A',
+    ]);
+  }
+  const grants = [
+    {
+      ...owner,
+      id: rewardId(101),
+      points: 1,
+      triggerEvent: purchaseGrant.triggerEvent,
+      grantedAt: olderGrant.grantedAt,
+    },
+    {
+      ...owner,
+      id: rewardId(1),
+      points: 47,
+      triggerEvent: purchaseGrant.triggerEvent,
+      grantedAt: olderGrant.grantedAt,
+    },
+  ];
+  answer({ ...owner, totalPoints: 1234, grossPoints: 48, grants });
+  for (const [html, query, id] of [
+    [first, expanded, rewardId(101)],
+    [recent, filter, rewardId(101)],
+  ] as const) {
+    const detail = detailToken(html);
+    expect(html).toContain(link({ ...query, detail }));
+    expect(
+      JSON.stringify(JSON.parse(Buffer.from(detail.split('.')[0] ?? '', 'base64url').toString())),
+    ).not.toContain('private-');
+    const page = await render({ ctx, ...query, detail });
+    expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+      rewardsUrl + '/purchase?grantId=' + id,
+    );
+    expect(page).toContain(link(query));
+    expect(page).toContain('بازگشت به سابقهٔ خریدها');
+    expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۴۸ امتیاز.*۱ امتیاز.*۴۷ امتیاز/);
+    expect(page).toContain('>۱٬۲۳۴</dd>');
+    expectNotDisclosed(page, [
+      'private-',
+      'جمع امتیازهای این خرید',
+      '۱۴۸',
+      'USR-A',
+      'ORG-A',
+      'IRR',
+      id,
+    ]);
+  }
+  answer({ balance, rewards: [grant] });
+  expect(await render()).toContain('ثبت کارکرد');
+  expect(
+    gateway.mock.calls
+      .map(([url]) => String(url))
+      .filter((url) => !url.startsWith(rewardsUrl + '/')),
+  ).toEqual([
+    expandedUrl + '&cursor=' + rewardId(202),
+    purchasesUrl,
+    expandedPurchasesUrl,
+    expandedPurchasesUrl + '&cursor=' + continued.cursor,
+    rewardsUrl,
+  ]);
+});
+
+it('rejects invalid purchase links, mismatched owners, missing anchors and inexact totals', async () => {
+  const session = member();
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const detail = detailToken(await render(query));
+  gateway.mockClear();
+  for (const token of [detail + 'x', [detail, detail], purchaseGrant.sourceReference]) {
+    expect(await fetchMyRewards(session, undefined, undefined, query.history, token)).toEqual({
+      kind: 'INVALID_HISTORY',
+    });
+  }
+  expect(
+    await fetchMyRewards(
+      { ...session, csrfToken: 'different-session' },
+      undefined,
+      undefined,
+      query.history,
+      detail,
+    ),
+  ).toEqual({ kind: 'INVALID_HISTORY' });
+  expect(gateway).not.toHaveBeenCalled();
+  const { id, triggerEvent, points, grantedAt } = purchaseGrant;
+  const row = { ...owner, id, triggerEvent, points, grantedAt };
+  for (const change of [
+    { userId: 'USR-B' },
+    { grants: [{ ...row, organizationId: 'ORG-B' }] },
+    { grants: [{ ...row, id: rewardId(1) }] },
+    { grants: [row, row], grossPoints: 2400 },
+    { grants: [{ ...row, triggerEvent: grant.triggerEvent }] },
+    { grossPoints: 1201 },
+    { grants: [{ ...row, sourceReference: purchaseGrant.sourceReference }] },
+  ]) {
+    answer({ ...owner, totalPoints: 1234, grossPoints: 1200, grants: [row], ...change });
+    const page = await render({ ...query, detail });
+    expect(page).toContain('دریافت امتیازها ممکن نشد');
+    expectNotDisclosed(page, ['private-', '۱٬۲۰۰', '۱٬۲۳۴', 'ORG-B', 'USR-B']);
+  }
+  answer({ message: 'private-error' }, 400);
+  const denied = await render({ ...query, detail });
+  expect(denied).toContain('بازگشت به امتیازهای اخیر');
+  expectNotDisclosed(denied, ['private-', detail, id]);
+});
+
+it('keeps the overall balance and a way to clear an empty purchase history', async () => {
+  answer({
+    balance,
+    rewards: [],
+    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
+  });
+  const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html.match(/>۰<\/dd>/g)).toHaveLength(2);
+  expect(html).toContain('>۱٬۲۳۴</dd>');
+  expect(html).toContain('در این فهرست امتیازی');
+  expect(html).not.toContain('به تفکیک قاعده');
+  expect(html).toContain('href="/rewards#recent-grants"');
+});
+
+it.each([
+  grant,
+  { ...purchaseGrant, userId: 'USR-B' },
+  { ...purchaseGrant, organizationId: 'ORG-B' },
+])('withholds out-of-scope purchase results (case %#)', async (row) => {
+  answer({ balance, rewards: [row], purchaseSummary: singlePurchase });
+  const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).not.toMatch(/۱٬۲۳۴|ثبت کارکرد|امتیاز خرید|private-|USR-B|ORG-B/);
+});
+
+it('shows gross earnings independently of available points and counts a twice-rewarded order once', async () => {
+  answer({
+    balance: { ...balance, totalPoints: 7 },
+    rewards: [purchaseGrant, { ...purchaseGrant, id: rewardId(1), points: 15 }],
+    purchaseSummary: twiceRewarded,
+  });
+  const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html).toContain('>۷</dd>');
+  expect(html).toContain('>۱٬۲۱۵</dd>');
+  expect(html).toContain('>۱</dd>');
+  expectNotDisclosed(html, ['private-', 'USR-A', 'ORG-A', 'IRR', 'ORDER_COMPLETED']);
+});
+
+it('groups interleaved purchase grants by source and projects only visible components', async () => {
+  const otherOrder = {
+    ...purchaseGrant,
+    id: rewardId(2),
+    sourceReference: 'private-other-order',
+    points: 9,
+  };
+  const secondRule = {
+    ...purchaseGrant,
+    id: rewardId(1),
+    ruleId: 'private-second-rule',
+    points: 15,
+    grantedAt: olderGrant.grantedAt,
+  };
+  answer({
+    balance: { ...balance, totalPoints: 7 },
+    rewards: [purchaseGrant, otherOrder, secondRule],
+    purchaseSummary: {
+      ...singlePurchase,
+      grossPoints: 1224,
+      orderCount: 2,
+      byRule: [
+        { grossPoints: 1209, grantCount: 2 },
+        { grossPoints: 15, grantCount: 1 },
+      ],
+    },
+  });
+  const result = await fetchMyRewards(member(), undefined, undefined, 'purchases');
+  expect(result).toMatchObject({
+    kind: 'OK',
+    data: {
+      balance: 7,
+      purchaseGroups: [
+        {
+          subtotal: 1215,
+          grants: [
+            { points: 1200, grantedAt: asOf },
+            { points: 15, grantedAt: olderGrant.grantedAt },
+          ],
+        },
+        { subtotal: 9, grants: [{ points: 9, grantedAt: asOf }] },
+      ],
+    },
+  });
+  const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html).toContain('>۷</dd>');
+  expect(html).toContain('>۱٬۲۲۴</dd>');
+  expect(html).toMatch(/قاعدهٔ ۱<.*?>۱٬۲۰۹ امتیاز<.*?>۲ پاداش</);
+  expect(html).toMatch(/قاعدهٔ ۲<.*?>۱۵ امتیاز<.*?>۱ پاداش</);
+  const [, first, second] = html.split('جمع امتیازهای این خرید');
+  expect(first).toMatch(/۱٬۲۱۵ امتیاز.*۱٬۲۰۰ امتیاز.*۱۵ امتیاز/);
+  expect(first).toContain(olderGrant.grantedAt);
+  expect(second).toMatch(/۹ امتیاز.*۹ امتیاز/);
+  for (const output of [JSON.stringify(result), html]) {
+    expectNotDisclosed(output, ['private-', 'RWD_', 'USR-A', 'ORG-A', 'IRR', 'creditAmountMinor']);
+  }
+});
+
+it.each([
+  { userId: 'USR-B' },
+  { organizationId: 'ORG-B' },
+  { sourceReference: undefined },
+  { sourceReference: ' ' },
+  { sourceReference: 42 },
+])('rejects a purchase containing an unverified component (case %#)', async (override) => {
+  answer({
+    balance,
+    rewards: [
+      purchaseGrant,
+      { ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 15, ...override },
+    ],
+    purchaseSummary: twiceRewarded,
+  });
+  const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).not.toMatch(/جمع امتیازهای این خرید|۱٬۲۳۴|۱٬۲۱۵|۱٬۲۰۰|private-|USR-B|ORG-B/);
+});
+
+it.each([
+  undefined,
+  { ...singlePurchase, userId: 'USR-B' },
+  { ...singlePurchase, organizationId: 'ORG-B' },
+  { ...singlePurchase, triggerEvent: grant.triggerEvent },
+  { ...singlePurchase, grossPoints: 1199 },
+  { ...singlePurchase, orderCount: 2 },
+  { ...singlePurchase, orderCount: 0.5 },
+  { ...singlePurchase, byRule: undefined },
+  { ...singlePurchase, byRule: [] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1199, grantCount: 1 }] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 0 }] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 2 }] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 1, organizationId: 'ORG-B' }] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 1, label: 'private-label' }] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 1, ruleId: 'private-rule' }] },
+  {
+    ...singlePurchase,
+    byRule: [
+      { grossPoints: 800, grantCount: 1 },
+      { grossPoints: 400, grantCount: 1 },
+    ],
+  },
+])('withholds the page on an invalid purchase summary (case %#)', async (purchaseSummary) => {
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary });
+  const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).not.toMatch(/۱٬۲۳۴|۱٬۲۰۰|امتیاز خرید|private-|USR-B|ORG-B/);
+});
+
+it('follows the scoped link past 100 tied grants and stops on the last page', async () => {
+  const cursor = rewardId(2);
+  const session = member();
+  const query = { ctx: pageContext(session), limit: '100' };
+  answer({ balance, rewards: fullPage, nextCursor: cursor });
+  const first = await render(query);
+  const href = pageHref(session, '/rewards', { limit: '100', cursor });
+  expect(first).toContain(`href="${href.replaceAll('&', '&amp;')}#recent-grants"`);
+  expect(first).toContain('نمایش امتیازهای قدیمی‌تر');
+  expect(first.match(/ثبت کارکرد/g)).toHaveLength(100);
+  expect(first).not.toContain(rewardId(101));
+  gateway.mockClear();
+  answer({ balance, rewards: [{ ...grant, id: rewardId(1), points: 47 }] });
+  const last = await render(Object.fromEntries(new URL(href, 'https://portal.test').searchParams));
+  expect(String(gateway.mock.calls[0]?.[0])).toBe(expandedUrl + '&cursor=' + cursor);
+  expect(new Headers(gateway.mock.calls[0]?.[1].headers).get('x-organization-id')).toBe('ORG-A');
+  expect(last).toContain('امتیازهای پیشین');
+  expect(last).toContain('۴۷ امتیاز');
+  expect(last.match(/ثبت کارکرد/g)).toHaveLength(1);
+  expect(last).not.toContain('نمایش امتیازهای قدیمی‌تر');
+  expect(last).not.toContain('RWD_');
+  for (const html of [first, last]) {
+    expect(html).toContain('>۱٬۲۳۴</dd>');
+    expectNotDisclosed(html, [
+      'private-',
+      balance.lifetimeCreditMinor,
+      grant.creditAmountMinor,
+      '۹۹۰۰۰',
+      'IRR',
+      'USR-A',
+      'ORG-A',
+    ]);
+  }
+});
+
+it('keeps the scoped history link for a retry after a transient failure', async () => {
+  const session = member();
+  const query = { limit: '100', cursor: rewardId(2) };
+  answer({ message: 'private-error' }, 503);
+  const html = await render({ ctx: pageContext(session), ...query });
+  const href = pageHref(session, '/rewards', query);
+  expect(html).toContain(`href="${href.replaceAll('&', '&amp;')}#recent-grants"`);
+  expect(html).toContain('تلاش دوباره');
+  expect(html).not.toContain('private-error');
+});
+
+it('rejects malformed filters and invalid cursors before sending a history request', async () => {
+  const ctx = pageContext(member());
+  answer({ balance, rewards: [grant] });
+  for (const query of [
+    { ctx, limit: '100', cursor: '' },
+    { ctx, limit: '100', cursor: 'private-input&limit=1' },
+    { ctx, limit: '100', cursor: [rewardId(2), rewardId(3)] },
+    { ctx, cursor: rewardId(2) },
+    { ctx, history: 'private-input' },
+    { ctx, history: ['purchases', 'purchases'] },
+  ]) {
+    const html = await render(query);
+    expect(html).toContain('بازگشت به امتیازهای اخیر');
+    expect(html).not.toMatch(/private-input|RWD_|۱٬۲۳۴|ثبت کارکرد/);
+  }
+  expect(gateway.mock.calls.every(([url]) => String(url).startsWith(rewardsUrl + '/'))).toBe(true);
+});
+
+it('drops an incompatible cursor while retaining the purchase filter on recovery', async () => {
+  const session = member();
+  const filter = { history: 'purchases' };
+  answer({ code: 'VALIDATION_FAILED' }, 400);
+  const html = await render({
+    ctx: pageContext(session),
+    ...filter,
+    limit: '100',
+    cursor: rewardId(2),
+  });
+  const href = pageHref(session, '/rewards', filter);
+  expect(html).toContain(`href="${href.replaceAll('&', '&amp;')}#recent-grants"`);
+  expect(html).not.toMatch(/VALIDATION_FAILED|RWD_|۱٬۲۳۴/);
+});
+
+it('recovers from a refused cursor without echoing the anchor or gateway details', async () => {
+  answer({ code: 'VALIDATION_FAILED', message: 'private-message' }, 400);
+  const html = await render({ ctx: pageContext(member()), limit: '100', cursor: rewardId(2) });
+  expect(html).toContain('بازگشت به امتیازهای اخیر');
+  expect(html).toContain('href="/rewards#recent-grants"');
+  expect(html).not.toMatch(/private-|VALIDATION_FAILED|RWD_|۱٬۲۳۴/);
+});
+
+it.each([
+  { rewards: fullPage, nextCursor: rewardId(3) },
+  { rewards: fullPage, nextCursor: 'private-cursor' },
+  { rewards: fullPage.slice(-1), nextCursor: rewardId(2) },
+  { rewards: [{ ...grant, id: rewardId(102) }] },
+  { rewards: [{ ...grant, organizationId: 'ORG-B' }] },
+  { rewards: [{ ...grant, userId: 'USR-B' }] },
+])('withholds inconsistent continued history and its next link (case %#)', async (page) => {
+  answer({ balance, ...page });
+  const html = await render({ ctx: pageContext(member()), limit: '100', cursor: rewardId(102) });
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).not.toMatch(/۱٬۲۳۴|ثبت کارکرد|private-|ORG-B|USR-B|نمایش امتیازهای قدیمی‌تر/);
+});
+
+it('resets missing, stale, repeated or unsupported history choices in the active organization', async () => {
+  const session = member(['DRIVER'], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:DRIVER', 'ORG-B:OPERATOR'],
+  });
+  const switched = { ...session, organizationId: 'ORG-B' };
+  jest.mocked(currentSession).mockResolvedValue(switched);
+  const ctx = pageContext(switched);
+  answer({ balance: { ...balance, organizationId: 'ORG-B', totalPoints: 12 }, rewards: [] });
+  for (const query of [
+    { limit: '100' },
+    {
+      ctx: pageContext(session),
+      limit: '100',
+      cursor: rewardId(2),
+      history: 'purchases',
+      ...grantDates,
+    },
+    { ctx, limit: ['100', '100'] },
+    { ctx, limit: '101' },
+  ]) {
+    const html = await render(query);
+    expect(html).toContain('>۱۲</dd>');
+    expect(html).not.toContain('۱٬۲۳۴');
+    expect(html).not.toContain('RWD_');
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      rewardsUrl,
+      rewardsUrl + '/participation',
+      rewardsUrl + '/recognition',
+    ]);
+    for (const [, init] of gateway.mock.calls) {
+      expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-B');
+    }
+    gateway.mockClear();
+  }
+});
+
+it.each([
+  { balance, rewards: [grant, { ...purchaseGrant, userId: 'USR-B' }] },
+  { balance, rewards: [grant, { ...purchaseGrant, organizationId: 'ORG-B' }] },
+  { balance: { ...balance, totalPoints: 1214 }, rewards: [grant, purchaseGrant] },
+  { balance: { ...balance, totalPoints: 5 }, rewards: [grant, secondGrant] },
+  { balance: { ...balance, totalPoints: 29 }, rewards: [grant, secondGrant] },
+  { balance, rewards: [grant, grant] },
+  { balance, rewards: [grant, secondGrant, { ...grant, points: 1 }] },
+  { balance, rewards: [{ ...grant, id: undefined }] },
+  { balance, rewards: [{ ...grant, id: '   ' }] },
+  { balance: { ...balance, userId: 'subject' }, rewards: [grant] },
+  { balance: { ...balance, organizationId: 'ORG-B' }, rewards: [grant] },
+  { balance, rewards: [grant, { ...secondGrant, userId: 'USR-B' }] },
+  { balance, rewards: [grant, { ...secondGrant, organizationId: 'ORG-B' }] },
+  { balance, rewards: [grant, { ...secondGrant, userId: undefined }] },
+  { balance, rewards: [{ ...grant, grantedAt: 'private-date' }] },
+  { balance, rewards: [{ ...grant, points: 0.5 }] },
+  { balance, rewards: [{ ...grant, points: 1_000_001 }] },
+  { balance, rewards: [...recentWindow, grant] },
+  { balance: { ...balance, totalPoints: 2_147_483_648 }, rewards: [] },
+  { balance, rewards: [{ ...grant, triggerEvent: 'private-event' }] },
+  { balance: { ...balance, totalPoints: -1 }, rewards: [] },
+  { balance: null, rewards: [grant] },
+  { balance },
+])('rejects the entire mismatched or malformed response (case %#)', async (data) => {
+  answer(data);
+  const html = await render();
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).not.toMatch(
+    /موجودی فعلی امتیازهای من|ثبت کارکرد|امتیاز خرید|private-|در این فهرست امتیازی/,
+  );
+});
+
+it('uses the switched organization even when the token default still points to the old one', async () => {
+  const session = member(['DRIVER'], {
+    org_ids: ['ORG-A', 'ORG-B'],
+    org_roles: ['ORG-A:DRIVER', 'ORG-B:OPERATOR'],
+  });
+  jest.mocked(currentSession).mockResolvedValue(session);
+  answer({ balance, rewards: [grant] });
+  expect(await render()).toContain('۱٬۲۳۴');
+  jest.mocked(currentSession).mockResolvedValue({ ...session, organizationId: 'ORG-B' });
+  answer({ balance, rewards: [grant] });
+  expect(await render()).toContain('دریافت امتیازها ممکن نشد');
+  const switchedBalance = { ...balance, organizationId: 'ORG-B', totalPoints: 30 };
+  const switchedGrants = [grant, secondGrant].map((row) => ({ ...row, organizationId: 'ORG-B' }));
+  answer({ balance: { ...switchedBalance, totalPoints: 29 }, rewards: switchedGrants });
+  expect(await render()).toContain('دریافت امتیازها ممکن نشد');
+  answer({ balance: switchedBalance, rewards: switchedGrants }, 200, scored, 200, evaluated);
+  const switched = await render();
+  expect(switched).toContain('۳۰');
+  expect(switched).not.toContain('۱٬۲۳۴');
+  expect(switched).toContain('دریافت شاخص مشارکت ممکن نشد');
+  expect(switched).not.toContain('مجموع مشارکت');
+  expect(switched).toContain('دریافت سطح و نشان‌ها ممکن نشد');
+  expect(switched).not.toMatch(/خبره|همیار/);
+  expect(
+    gateway.mock.calls.map(([, init]) => new Headers(init.headers).get('x-organization-id')),
+  ).toEqual([...Array(3).fill('ORG-A'), ...Array(9).fill('ORG-B')]);
+});
+
+it('distinguishes no balance from a confirmed zero with empty history', async () => {
+  answer({ balance: null, rewards: [] });
+  const empty = await render();
+  expect(empty).toContain('در این فهرست امتیازی');
+  expect(empty).not.toContain('موجودی فعلی امتیازهای من');
+  answer({ balance: { ...balance, totalPoints: 0 }, rewards: [] });
+  const zero = await render();
+  expect(zero).toContain('در این فهرست امتیازی');
+  expect(zero).toContain('>۰</dd>');
+});
+
+it.each([403, 404])('hides the page on an upstream %i', async (status) => {
+  answer({ message: 'private-error' }, status);
+  await expect(render()).rejects.toThrow('not found');
+});
+
+it.each([401, 503])('offers a safe retry on %i without disclosing details', async (status) => {
+  answer({ message: 'private-error' }, status);
+  const html = await render();
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).toContain('تلاش دوباره');
+  expect(html).not.toMatch(/private-|در این فهرست امتیازی/);
+});
+
+it('withholds the balance when the gateway cannot be reached', async () => {
+  gateway.mockRejectedValue(new Error('private-network-error'));
+  const html = await render();
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).not.toMatch(/private-|موجودی فعلی امتیازهای من/);
+});
+
+it('separates the rolling score, window and weighted contributions from the reward total', async () => {
+  answer({ balance, rewards: [] }, 200, scored);
+  const html = await render();
+  expect(html).toContain('>۱٬۲۳۴</dd>');
+  expect(html).toContain('قابل خرج یا تبدیل به اعتبار نیست');
+  expect(html).toContain('>۲۹</dd>');
+  expect(html).toContain(`dateTime="${scored.window.from}">۱۴۰۵/۰۱/۱۳ ۱۳:۳۰`);
+  expect(html).toContain(`dateTime="${asOf}">۱۴۰۵/۰۱/۱۵ ۱۳:۳۰`);
+  expect(html).toContain('ثبت کارکرد');
+  expect(html).toContain('۲ مورد از ۴ مورد تأییدشده محاسبه شد (سقف بازه ۲ مورد)');
+  expect(html).toContain('وزن ۷، سهم از شاخص <strong>۱۴</strong>');
+  expect(html).toContain('تکمیل تعمیر و نگهداری');
+  expect(html).toContain('۳ مورد از ۳ مورد تأییدشده محاسبه شد');
+  expect(html).toContain('وزن ۵، سهم از شاخص <strong>۱۵</strong>');
+  expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|USR-A|ORG-A/);
+});
+
+it('shows dated, capped and counted activities while keeping the full score for partial history', async () => {
+  answer({ balance, rewards: [] }, 200, scored);
+  const html = await render();
+  expect(html).toContain('>۲۹</dd>');
+  expect(html).toContain('نمایش ۲ فعالیت اخیر از ۷ فعالیت این بازه');
+  expect(html).toContain('فعالیت‌های اخیر من');
+  const list = html.split('aria-labelledby="recent-activities"')[1]?.split('</ol>')[0];
+  const rows = list?.match(/<li\b.*?<\/li>/g);
+  expect(rows).toHaveLength(2);
+  expect(rows?.[0]).toContain('ثبت کارکرد');
+  expect(rows?.[0]).toContain(`dateTime="${asOf}">۱۴۰۵/۰۱/۱۵ ۱۳:۳۰`);
+  expect(rows?.[0]).toContain('محاسبه نشد (سقف بازه)');
+  expect(rows?.[0]).toContain('اثر بر شاخص <strong>۰</strong>');
+  expect(rows?.[1]).toContain('تکمیل تعمیر و نگهداری');
+  expect(rows?.[1]).toContain(`dateTime="${countedFact.occurredAt}">۱۴۰۵/۰۱/۱۴ ۱۱:۴۵`);
+  expect(rows?.[1]).toContain('محاسبه شد');
+  expect(rows?.[1]).toContain('اثر بر شاخص <strong>۵</strong>');
+  expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|USR-A|ORG-A/);
+});
+
+it('keeps the full score when all 25 visible activities are over the cap', async () => {
+  const recentFacts = Array.from({ length: 25 }, (_, i) => ({
+    ...cappedFact,
+    sourceReference: `private-${25 - i}`,
+  }));
+  const history = {
+    ...scored,
+    breakdown: [{ ...capped, facts: 28 }, uncapped],
+    recentFacts,
+  };
+  answer({ balance, rewards: [] }, 200, history);
+  const html = await render();
+  expect(html).toContain('نمایش ۲۵ فعالیت اخیر از ۳۱ فعالیت این بازه');
+  expect(html.match(/اثر بر شاخص <strong>۰<\/strong>/g)).toHaveLength(25);
+  expect(html).toContain('>۲۹</dd>');
+  expect(html).not.toContain('private-');
+
+  answer({ balance, rewards: [] }, 200, {
+    ...history,
+    recentFacts: [...recentFacts, { ...cappedFact, sourceReference: 'private-0' }],
+  });
+  expect((await fetchMyParticipation(member())).kind).toBe('MALFORMED');
+});
+
+it('shows a measured zero even without a balance, and no score for NO_RULE', async () => {
+  const empty = { balance: null, rewards: [] };
+  answer(empty, 200, {
+    ...scored,
+    score: 0,
+    breakdown: [usage, maintenance].map((term) => ({
+      ...term,
+      facts: 0,
+      counted: 0,
+      contribution: 0,
+    })),
+    recentFacts: [],
+  });
+  const zero = await render();
+  expect(zero).toContain('مجموع مشارکت در این بازه');
+  expect(zero).toContain('>۰</dd>');
+  expect(zero).toContain('فعالیت اخیری برای نمایش وجود ندارد');
+  expect(zero).not.toContain('هنوز قاعده‌ای');
+  answer(empty, 200, noRule);
+  const missing = await render();
+  expect(missing).toContain('هنوز قاعده‌ای برای محاسبهٔ شاخص مشارکت تعریف نشده است');
+  expect(missing).not.toMatch(
+    />۰<|مجموع مشارکت|بازهٔ محاسبه به وقت تهران|دریافت شاخص مشارکت ممکن نشد|فعالیت اخیر|فعالیت‌های اخیر/,
+  );
+});
+
+it.each([
+  {
+    ...scored,
+    rule: { ...scored.rule, contributions: [{ ...usage, triggerEvent: 'ORDER_COMPLETED' }] },
+    breakdown: [{ ...capped, triggerEvent: 'ORDER_COMPLETED' }],
+    score: capped.contribution,
+    recentFacts: [{ ...scored.recentFacts[0], triggerEvent: 'ORDER_COMPLETED' }],
+  },
+  { ...scored, userId: 'USR-B' },
+  { ...noRule, userId: 'USR-B' },
+  { ...scored, organizationId: 'ORG-B' },
+  { ...scored, spendable: true },
+  { ...noRule, score: 0 },
+  { ...scored, score: 30 },
+  { ...scored, score: 29.5 },
+  { ...scored, asOf: 'private-date' },
+  { ...scored, window: { ...scored.window, from: asOf } },
+  { ...scored, asOf: scored.window.from },
+  { ...scored, score: 28, breakdown: [capped, capped] },
+  { ...scored, score: 14, breakdown: [capped] },
+  { ...scored, score: 43, breakdown: [{ ...capped, counted: 4, contribution: 28 }, uncapped] },
+  { ...scored, score: 31, breakdown: [{ ...capped, weight: 8, contribution: 16 }, uncapped] },
+  { ...scored, score: 31, breakdown: [{ ...capped, contribution: 16 }, uncapped] },
+])('withholds inconsistent or foreign participation alone (case %#)', async (payload) => {
+  answer({ balance, rewards: [grant] }, 200, payload);
+  const html = await render();
+  expect(html).toContain('دریافت شاخص مشارکت ممکن نشد');
+  expect(html).toContain('۱٬۲۳۴');
+  expect(html).toContain('۱۵ امتیاز');
+  expect(html).not.toMatch(
+    /private-|USR-B|ORG-B|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص|فعالیت‌های اخیر/,
+  );
+});
+
+it.each([
+  { userId: 'USR-B' },
+  { organizationId: 'ORG-B' },
+  { occurredAt: 'private-invalid' },
+  { occurredAt: scored.window.from },
+  { occurredAt: '2026-04-04T10:00:00.001Z' },
+  { triggerEvent: 'UNKNOWN' },
+  { counted: 'false' },
+  { counted: true, effect: usage.weight },
+  { effect: 1 },
+  { effect: -1 },
+])('rejects foreign or inconsistent recent activities (case %#)', async (patch) => {
+  answer({ balance, rewards: [] }, 200, {
+    ...scored,
+    recentFacts: [{ ...scored.recentFacts[0], ...patch }],
+  });
+  expect((await fetchMyParticipation(member())).kind).toBe('MALFORMED');
+});
+
+it.each([
+  { recentFacts: null },
+  { recentFacts: [scored.recentFacts[0], scored.recentFacts[0]] },
+  { recentFacts: [...scored.recentFacts].reverse() },
+  { recentFacts: [{ ...scored.recentFacts[1], effect: 0 }] },
+])('rejects invalid participation history (case %#)', async (patch) => {
+  answer({ balance, rewards: [] }, 200, { ...scored, ...patch });
+  expect((await fetchMyParticipation(member())).kind).toBe('MALFORMED');
+});
+
+it.each([401, 403, 404, 503, 'offline'])(
+  'keeps rewards visible on participation failure (%s)',
+  async (status) => {
+    const failure =
+      status === 'offline' ? new Error('private-error') : { message: 'private-error' };
+    answer({ balance, rewards: [grant] }, 200, failure, typeof status === 'number' ? status : 200);
+    const html = await render();
+    expect(html).toContain('۱٬۲۳۴');
+    expect(html).toContain('۱۵ امتیاز');
+    expect(html).toContain(
+      status === 403 || status === 404
+        ? 'شاخص مشارکت در دسترس نیست'
+        : 'دریافت شاخص مشارکت ممکن نشد',
+    );
+    expect(html).not.toMatch(/private-|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص/);
+  },
+);
+
+function answerRecognition(payload: unknown, status = 200): void {
+  answer({ balance, rewards: [grant] }, 200, scored, 200, payload, status);
+}
+
+it('shows only held recognition and the qualifying participation snapshot', async () => {
+  answerRecognition({
+    ...evaluated,
+    rule: { ...recognitionRule, levels: [{ name: 'private-future' }] },
+    nextLevel: 'private-next',
+    creditAmountMinor: '990002',
+  });
+  const html = await render();
+  expect(html).toContain(
+    'مبنای ارزیابی، شاخص مشارکت با مقدار <strong class="tabular-nums">۲۹</strong>',
+  );
+  expect(html).toContain('نسخهٔ قاعدهٔ سطح و نشان‌ها ۳، نسخهٔ قاعدهٔ مشارکت ۱');
+  expect(html).toContain('خبره');
+  expect(html).toContain('حد نصاب ۲۵');
+  expect(html).toContain('همیار');
+  expect(html).toContain('حد نصاب ۲۰');
+  expect(html).toContain('پیشگام');
+  expect(html).toContain('حد نصاب ۲۹');
+  expect(html).not.toMatch(/private-|PRIVATE_BADGE|SECOND_BADGE|99000|۹۹۰۰۰|USR-A|ORG-A|سطح بعد/);
+});
+
+it('uses cumulative points for badges alone and distinguishes an evaluated zero', async () => {
+  answerRecognition({ ...byPoints, level: null });
+  const html = await render();
+  expect(html).toContain(
+    'مبنای ارزیابی، مجموع امتیازهای پاداش با مقدار <strong class="tabular-nums">۱٬۲۳۴</strong>',
+  );
+  expect(html).toContain('همیار');
+  expect(html).not.toMatch(/سطح فعلی|نسخهٔ قاعدهٔ مشارکت/);
+  answer({ balance: null, rewards: [] }, 200, noRule, 200, {
+    ...byPoints,
+    basis: { ...byPoints.basis, value: 0 },
+    level: null,
+    badges: [],
+  });
+  const zero = await render();
+  expect(zero).toContain('>۰</strong>');
+  expect(zero).toContain('در این ارزیابی سطح یا نشانی ندارید');
+  expect(zero).not.toMatch(/خبره|همیار|حد نصاب/);
+});
+
+it.each([
+  [noRecognition, 'برای سطح و نشان‌ها قاعده‌ای تعریف نشده است'],
+  [noBasis, 'برای تعیین سطح و نشان‌ها به شاخص مشارکت نیاز است'],
+] as const)('keeps missing recognition distinct from zero (case %#)', async (payload, title) => {
+  answer({ balance, rewards: [] }, 200, noRule, 200, payload);
+  const html = await render();
+  expect(html).toContain(title);
+  expect(html).not.toMatch(/مبنای ارزیابی|حد نصاب|سطح فعلی|در این ارزیابی|>۰</);
+});
+
+it.each([
+  { ...evaluated, userId: 'USR-B' },
+  { ...evaluated, organizationId: 'ORG-B' },
+  { ...noBasis, organizationId: 'ORG-B' },
+  { ...noRecognition, userId: 'USR-B' },
+  { ...noRecognition, level: evaluated.level },
+  { ...noBasis, badges: [badge] },
+  { ...noBasis, basis: { ...noBasis.basis, value: 0 } },
+  { ...evaluated, asOf: 'private-date' },
+  { ...evaluated, rule: byPoints.rule },
+  { ...evaluated, basis: { ...evaluated.basis, participationRuleVersion: null } },
+  { ...byPoints, basis: { ...byPoints.basis, participationRuleVersion: 1 } },
+  { ...evaluated, level: { ...evaluated.level, threshold: 30 } },
+  { ...evaluated, badges: [badge, { ...badge, code: 'OTHER', threshold: 30 }] },
+  { ...evaluated, badges: [badge, badge] },
+])('withholds all recognition for foreign or inconsistent data (case %#)', async (payload) => {
+  answerRecognition(payload);
+  const html = await render();
+  expect(html).toContain('دریافت سطح و نشان‌ها ممکن نشد');
+  expect(html).toContain('۱۵ امتیاز');
+  expect(html).not.toMatch(/مبنای ارزیابی|حد نصاب|خبره|همیار|پیشگام|private-|USR-B|ORG-B/);
+});
+
+it.each([401, 403, 404, 503, 'offline'])('isolates recognition failures (%s)', async (status) => {
+  if (typeof status === 'number') answerRecognition(evaluated, status);
+  else answerRecognition(new Error('private-error'));
+  const html = await render();
+  expect(html).toContain(
+    status === 403 || status === 404
+      ? 'سطح و نشان‌ها در دسترس نیستند'
+      : 'دریافت سطح و نشان‌ها ممکن نشد',
+  );
+  expect(html).toContain('۱۵ امتیاز');
+  expect(html).not.toMatch(/خبره|همیار|مبنای ارزیابی|private-/);
+});

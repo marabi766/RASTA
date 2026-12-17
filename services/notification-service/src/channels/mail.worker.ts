@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { Injectable, type OnApplicationShutdown } from '@nestjs/common';
+import { ZodError } from 'zod';
 import {
   WorkerBoundary,
   workerOperation,
   claimWhenReady,
+  hasClaimBudget,
   createSystemContext,
   runWithContext,
   withinDeadline,
@@ -19,7 +21,7 @@ import { NOTIFICATION_EVENTS } from '../events/published';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { ScrubbedLogger } from '../logging/scrub';
 import { SERVICE_NAME } from '../config/env';
-import { jitteredDelaySeconds } from '../resolution/backoff';
+import { jitteredDelaySeconds, nextResolutionAt } from '../resolution/backoff';
 import {
   notificationDeliveriesTotal,
   notificationMailAttemptsTotal,
@@ -27,7 +29,7 @@ import {
 } from '../observability/metrics';
 import type { ContextData } from '../rules/context-sanitiser';
 import type { MailChannel } from './mail.channel.port';
-import { applyQuietHours } from './quiet-hours';
+import { applyQuietHours, type QuietWindow } from './quiet-hours';
 import { renderEmail, EmailRenderError, FALLBACK_LOCALE, type EmailTemplate } from './email-render';
 import type { TemplateReader } from './template.reader';
 
@@ -72,7 +74,8 @@ export const MAIL_ERROR_CLASSES = {
  *      catalogue. The delivery cites `(templateKey, version)`, and rendering
  *      from anything else would make that citation a lie the moment the
  *      catalogue moved on.
- *   3. **sends, then records.** Never the other way round: a row marked sent
+ *   3. **refreshes preferences, renews the lease, checks quiet hours, then sends
+ *      and records.** A row marked sent
  *      before the send is a message this platform claims to have delivered
  *      without evidence. The cost of this order is stated in `claimSendable` —
  *      a crash between the two sends the message twice.
@@ -204,15 +207,11 @@ export class MailWorker implements OnApplicationShutdown {
     const now = this.options.now?.() ?? new Date();
 
     // 1 — is this person asleep?
-    const window = await this.repository.quietWindowFor(delivery.organizationId, delivery.userId);
+    const window = await this.readQuietWindowOrDefer(delivery);
+    if (window === undefined) return;
     const quiet = applyQuietHours(now, delivery.severity, window);
     if (quiet.deferred && quiet.scheduledFor) {
-      const scheduledFor = quiet.scheduledFor;
-      await this.repository.releaseUntil(delivery, scheduledFor, scheduledFor);
-      this.logger.info(
-        `Delivery ${delivery.id} waits until ${quiet.scheduledFor.toISOString()}: quiet hours`,
-      );
-      return;
+      return this.deferForQuietHours(delivery, quiet.scheduledFor);
     }
 
     // 2 — what exactly are we sending?
@@ -221,9 +220,13 @@ export class MailWorker implements OnApplicationShutdown {
       template = await this.loadTemplate(delivery);
     } catch (error) {
       this.boundary.assertActive();
-      // No published version under this key and version, in the recipient's
-      // locale or the fallback. Permanent: a retry reads the same table.
-      this.logger.error(`Delivery ${delivery.id} has no template: ${describe(error)}`);
+      // Only a confirmed miss or invalid stored variables condemn the pinned
+      // version. A failed read spends no send attempt, even on the last rung.
+      if (!(error instanceof EmailRenderError || error instanceof ZodError)) {
+        return this.deferUnavailableLookup(delivery, 'template');
+      }
+
+      this.logger.error(`Delivery ${delivery.id} template is missing or malformed`);
       await this.fail(delivery, now, MAIL_ERROR_CLASSES.TEMPLATE_MISSING, 'PERMANENT_FAILURE');
       return;
     }
@@ -254,7 +257,36 @@ export class MailWorker implements OnApplicationShutdown {
       return;
     }
 
-    // 3 — send, then record.
+    // The recipient may have changed preferences while the template was loading.
+    // Finish this read before renewal so the claim check covers its latency too.
+    const refreshedWindow = await this.readQuietWindowOrDefer(delivery);
+    if (refreshedWindow === undefined) return;
+
+    // The lookups can consume almost the entire lease. Budget from before
+    // renewal so a slow acknowledgement cannot admit a stale send either.
+    const renewalStarted = performance.now();
+    let renewed: boolean;
+    try {
+      renewed = await workerOperation(() =>
+        this.repository.renewMailClaim(delivery, this.options.leaseSeconds),
+      );
+    } catch {
+      this.boundary.assertActive();
+      this.logger.warn(`Delivery ${delivery.id} claim renewal unavailable; skipping send`);
+      return;
+    }
+    if (!renewed || !hasClaimBudget(renewalStarted, this.options)) {
+      this.logger.warn(`Delivery ${delivery.id} lacks a usable renewed lease; skipping send`);
+      return;
+    }
+
+    // Renewal itself can cross a window boundary. Check the clock just before SMTP.
+    const sendTime = this.options.now?.() ?? new Date();
+    const beforeSend = applyQuietHours(sendTime, delivery.severity, refreshedWindow);
+    if (beforeSend.deferred && beforeSend.scheduledFor) {
+      return this.deferForQuietHours(delivery, beforeSend.scheduledFor);
+    }
+
     const startedAt = new Date();
     const email = delivery.email;
     const result = await workerOperation(() =>
@@ -340,6 +372,51 @@ export class MailWorker implements OnApplicationShutdown {
     });
   }
 
+  /** null means no window is configured. On a failed read, defer and return undefined. */
+  private async readQuietWindowOrDefer(
+    delivery: SendableDelivery,
+  ): Promise<QuietWindow | null | undefined> {
+    try {
+      return await workerOperation(() =>
+        this.repository.quietWindowFor(delivery.organizationId, delivery.userId),
+      );
+    } catch {
+      await this.deferUnavailableLookup(delivery, 'quiet window');
+      return undefined;
+    }
+  }
+
+  private async deferForQuietHours(delivery: SendableDelivery, scheduledFor: Date): Promise<void> {
+    const released = await this.repository.releaseUntil(delivery, scheduledFor, scheduledFor);
+    if (released) {
+      this.logger.info(
+        `Delivery ${delivery.id} waits until ${scheduledFor.toISOString()}: quiet hours`,
+      );
+    }
+  }
+
+  private async deferUnavailableLookup(
+    delivery: SendableDelivery,
+    lookup: 'quiet window' | 'template',
+  ): Promise<void> {
+    this.boundary.assertActive();
+    const retryAt = nextResolutionAt(delivery.attemptCount, this.options.backoffMaxSeconds);
+    const message = `Delivery ${delivery.id} ${lookup} lookup unavailable; `;
+    let released: boolean;
+    try {
+      released = await this.repository.releaseUntil(delivery, retryAt, null);
+    } catch {
+      this.boundary.assertActive();
+      // The write may have committed. Leave recovery to the queue or lease expiry.
+      this.logger.warn(message + 'deferral unconfirmed');
+      return;
+    }
+    this.boundary.assertActive();
+    this.logger.warn(
+      message + (released ? `retry at ${retryAt.toISOString()}` : 'lease lost before deferral'),
+    );
+  }
+
   /**
    * The stored version, turned back into something the renderer accepts.
    *
@@ -352,10 +429,12 @@ export class MailWorker implements OnApplicationShutdown {
     );
     if (found) return found;
 
-    const fallback = await workerOperation(() =>
-      this.readTemplate(delivery.templateKey, delivery.templateVersion, FALLBACK_LOCALE),
-    );
-    if (fallback) return fallback;
+    if (delivery.locale !== FALLBACK_LOCALE) {
+      const fallback = await workerOperation(() =>
+        this.readTemplate(delivery.templateKey, delivery.templateVersion, FALLBACK_LOCALE),
+      );
+      if (fallback) return fallback;
+    }
 
     throw new EmailRenderError(
       delivery.templateKey,

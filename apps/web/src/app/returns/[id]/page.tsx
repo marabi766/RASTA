@@ -1,12 +1,13 @@
 import { redirect } from 'next/navigation';
 
-import { AppShell, Button, ButtonLink, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { RETURN_COMMANDS } from '@/lib/return-fields';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
-import { fetchOrder } from '@/server/orders';
+import { readReturnRefund } from '@/server/return-refund';
+import { fetchReturnOrder } from '@/server/orders';
 import { mintReturnSubmission } from '@/server/return-replay';
 import {
   assessShipments,
@@ -18,10 +19,11 @@ import {
 } from '@/server/returns';
 import { submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 
 import type { OfferedReturnCommand } from '../ReturnCommands';
 import { ReturnDetailScreen } from './ReturnDetailScreen';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 import { pageParams } from '@/server/page-context';
 
 /**
@@ -30,7 +32,7 @@ import { pageParams } from '@/server/page-context';
  * **No role check on the read.** marketplace-service lets the order's two
  * parties read it, and answers `404` to everyone else, exactly as for an id
  * that does not exist; the screen says the same for both. The order is read
- * after, only for its product names (the request carries line ids), and the
+ * after, for its product names and settlement references, and the
  * goods' side from inventory-service, which opens it to configured roles of
  * the shipment's two organizations — a refusal there hides nothing about the
  * request.
@@ -68,7 +70,7 @@ export default async function ReturnPage({
   const [order, listed] =
     result.kind === 'OK'
       ? await Promise.all([
-          fetchOrder(session, result.data.orderId),
+          fetchReturnOrder(session, result.data.orderId),
           fetchReturnShipments(session, id),
         ])
       : [null, null];
@@ -76,6 +78,16 @@ export default async function ReturnPage({
   // are its goods (`isShipmentOfRequest`, PR 336 review 1, finding 1).
   const shipments = result.kind === 'OK' && listed ? assessShipments(result.data, listed) : null;
   const caller = returnCallerOf(session);
+  const refund =
+    result.kind === 'OK'
+      ? await readReturnRefund(
+          session,
+          id,
+          result.data,
+          order?.kind === 'OK' ? order.data : null,
+          shipments,
+        )
+      : null;
 
   const productNames =
     order?.kind === 'OK'
@@ -98,14 +110,10 @@ export default async function ReturnPage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/returns" />}
     >
@@ -122,6 +130,7 @@ export default async function ReturnPage({
         <ReturnDetailScreen
           result={result}
           productNames={productNames}
+          refund={refund}
           shipments={shipments}
           cancelNotInPortal={result.kind === 'OK' && cancelNotInPortal(caller, result.data)}
           offered={offered}

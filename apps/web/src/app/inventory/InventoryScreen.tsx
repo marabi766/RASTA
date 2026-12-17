@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import Link from 'next/link';
 
 import {
@@ -463,7 +464,7 @@ function ShipmentsSection({
               key={shipment.id}
               className="flex flex-wrap items-baseline justify-between gap-2 rounded-lg border border-border bg-surface-raised p-4"
             >
-              <div>
+              <div className="min-w-0 wrap-anywhere">
                 <Link
                   href={`/inventory/shipments/${encodeURIComponent(shipment.id)}`}
                   className="font-medium underline"
@@ -472,7 +473,7 @@ function ShipmentsSection({
                 </Link>
                 <p className="mt-1 text-sm text-content-muted">
                   از انبار <Identifier>{shipment.originWarehouseId}</Identifier> به سازمان{' '}
-                  <Identifier>{shipment.consigneeOrganizationId}</Identifier> · ایجاد در{' '}
+                  <OrganizationReference id={shipment.consigneeOrganizationId} /> · ایجاد در{' '}
                   {formatJalaliDateLong(shipment.createdAt)}
                 </p>
               </div>

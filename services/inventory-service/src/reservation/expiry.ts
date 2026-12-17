@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import {
   RastaError,
@@ -7,6 +8,7 @@ import {
   type RequestContext,
 } from '@rasta/nest-common';
 import { SERVICE_NAME, type InventoryEnv } from '../config/env';
+import { assertInventoryEnabled, moduleSelected } from '../config/province-profile';
 import { expiryTransactionTimeoutMs } from '../config/operation-budgets';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { inventoryReservationsExpiredTotal } from '../observability/metrics';
@@ -125,8 +127,13 @@ export class ReservationExpiry {
     @Inject(ENV) private readonly env: InventoryEnv,
   ) {}
 
+  get enabled(): boolean {
+    return moduleSelected(this.env.RASTA_PROVINCE_PROFILE, 'inventory');
+  }
+
   /** Called after stock locking, BEFORE the single decision instant is sampled. */
   async lockCandidates(tx: ExtendedPrismaClient, item: StockItemRow): Promise<ReservationRow[]> {
+    assertInventoryEnabled(this.env.RASTA_PROVINCE_PROFILE);
     return this.reservations.lockExpirable(
       tx,
       item.organizationId,
@@ -147,15 +154,40 @@ export class ReservationExpiry {
     path: 'command' | 'sweeper',
     candidates: readonly ReservationRow[],
   ): Promise<ExpiryBatch> {
+    assertInventoryEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    assertExpiryCandidates(item, candidates);
     const size = this.env.INVENTORY_RESERVATION_EXPIRY_BATCH_SIZE;
     // Candidates were locked before at; no reservation lock may wait after the clock sample.
     const due = candidates.filter((reservation) => isDue(reservation, at));
+    // Verify the whole bounded batch before the first balance change or outbox write.
+    const verified: ReservationRow[] = [];
+    for (const reservation of due.slice(0, size)) {
+      const { id, organizationId, version } = reservation;
+      const ended = await this.reservations.end(
+        tx,
+        { id, organizationId, version },
+        'EXPIRED',
+        EXPIRY_ACTOR,
+        new Date(at),
+      );
+      if (ended === null) continue;
+      const expected: ReservationRow = {
+        ...reservation,
+        status: 'EXPIRED',
+        version: version + 1,
+        endedBy: EXPIRY_ACTOR,
+        endedAt: at,
+        updatedAt: at,
+      };
+      if (!isDeepStrictEqual(ended, expected)) {
+        throw RastaError.internal('Reservation transition could not be verified');
+      }
+      verified.push(expected);
+    }
+
     const context = expiryContext(item.organizationId, correlationId);
     let current = item;
-    let expired = 0;
-    for (const reservation of due.slice(0, size)) {
-      const ended = await this.reservations.end(tx, reservation, 'EXPIRED', EXPIRY_ACTOR, at);
-      if (!ended) continue;
+    for (const ended of verified) {
       current = await this.stock.move(
         tx,
         current,
@@ -186,7 +218,6 @@ export class ReservationExpiry {
           payload: { ...facts, reason: 'EXPIRED', releasedBy: null, releasedAt: at.toISOString() },
         }),
       );
-      expired += 1;
       inventoryReservationsExpiredTotal.inc({ service: SERVICE_NAME, path });
     }
     const backlog = due.length > size;
@@ -194,7 +225,7 @@ export class ReservationExpiry {
     const backlogQuantity = backlog
       ? await this.reservations.dueQuantity(tx, item.organizationId, item.id, at)
       : 0;
-    return { item: current, expired, backlog, backlogQuantity };
+    return { item: current, expired: verified.length, backlog, backlogQuantity };
   }
 
   /**
@@ -209,6 +240,7 @@ export class ReservationExpiry {
     correlationId: string,
     path: 'command' | 'sweeper',
   ): Promise<ExpiryBatch | null> {
+    assertInventoryEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const lockTimeoutMs = this.env.INVENTORY_LOCK_TIMEOUT_MS;
     return runWithContext(expiryContext(organizationId, correlationId), () =>
       this.prisma.transaction(
@@ -218,6 +250,9 @@ export class ReservationExpiry {
             skipLocked: true,
           });
           if (!item) return null;
+          if (item.organizationId !== organizationId || item.id !== stockItemId) {
+            throw RastaError.notFound('StockItem', stockItemId);
+          }
           const candidates = await this.lockCandidates(tx, item);
           const at = await databaseClock(tx);
           return this.expireDue(tx, item, at, correlationId, path, candidates);
@@ -244,6 +279,23 @@ export class ReservationExpiry {
         );
       }
     }
+  }
+}
+
+/** Check the entire locked set, including the backlog probe, before the first transition. */
+function assertExpiryCandidates(item: StockItemRow, candidates: readonly ReservationRow[]): void {
+  const seen = new Set<string>();
+  for (const row of candidates) {
+    if (
+      row.organizationId !== item.organizationId ||
+      row.holderOrganizationId !== item.organizationId ||
+      row.stockItemId !== item.id ||
+      row.warehouseId !== item.warehouseId ||
+      seen.has(row.id)
+    ) {
+      throw RastaError.notFound('StockReservation');
+    }
+    seen.add(row.id);
   }
 }
 

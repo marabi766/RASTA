@@ -70,11 +70,12 @@ const HELD: Transaction = {
   id: 'TXN_1',
   organizationId: 'ORG-DEH-0001',
   counterpartyOrganizationId: 'ORG-DEH-0002',
-  transactionType: 'MAINTENANCE_SERVICE',
+  transactionType: 'PROCUREMENT_ORDER',
+  businessLine: null,
   status: 'HELD',
-  grossAmountMinor: '90071992547409931234',
+  grossAmountMinor: '9007199254740993123',
   commissionAmountMinor: '0',
-  netAmountMinor: '90071992547409931234',
+  netAmountMinor: '9007199254740993123',
   currency: 'IRR',
   occurredAt: '2026-10-01T08:00:00.000Z',
   sourceType: 'E2E',
@@ -145,7 +146,7 @@ describe('the transaction', () => {
   it('shows its money digit for digit in Persian, and its dates in the Jalali calendar', async () => {
     const { container } = renderScreen(ok(HELD), ['DISPUTE']);
     const text = container.textContent ?? '';
-    expect(text).toContain('۹۰٬۰۷۱٬۹۹۲٬۵۴۷٬۴۰۹٬۹۳۱٬۲۳۴');
+    expect(text).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳٬۱۲۳');
     expect(text).not.toMatch(/9007199254740993/);
     expect(text).toContain('۱۴۰۵');
     expect(text).toContain('ORG-DEH-0001');
@@ -229,7 +230,14 @@ describe('the dispute state, as the record says it', () => {
       />,
     );
     expect(mint).toHaveBeenCalledTimes(1);
-    expect(mint).toHaveBeenCalledWith({ transactionId: 'TXN_1', disputeId: 'TXD_A' });
+    expect(mint).toHaveBeenCalledWith({
+      transactionId: 'TXN_1',
+      disputeId: 'TXD_A',
+      parties: {
+        organizationId: DISPUTED.organizationId,
+        counterpartyOrganizationId: DISPUTED.counterpartyOrganizationId,
+      },
+    });
   });
 
   it('binds an opening dispute to no dispute at all', () => {
@@ -244,7 +252,14 @@ describe('the dispute state, as the record says it', () => {
         sessionMaxAgeSeconds={SESSION_MAX_AGE}
       />,
     );
-    expect(mint).toHaveBeenCalledWith({ transactionId: 'TXN_1', disputeId: null });
+    expect(mint).toHaveBeenCalledWith({
+      transactionId: 'TXN_1',
+      disputeId: null,
+      parties: {
+        organizationId: DISPUTED.organizationId,
+        counterpartyOrganizationId: DISPUTED.counterpartyOrganizationId,
+      },
+    });
   });
 
   it('resolved: the reason, when it was decided and the decision, each under its own name (#322, D-060)', async () => {
@@ -631,13 +646,15 @@ describe('a marketplace order’s transaction (Q-138)', () => {
 
 describe('what the read can hand back', () => {
   it('another party’s, or a missing, transaction: one wording for both', async () => {
-    const { container } = renderScreen({ kind: 'NOT_FOUND' });
+    const { container } = renderScreen({ kind: 'NOT_FOUND' }, ['DISPUTE', 'RESOLVE_DISPUTE']);
+    expect(container.querySelector('form')).toBeNull();
     expect(container.textContent).toContain('تراکنشی یافت نشد');
     await expectAccessible(container);
   });
 
   it('a refusal reads as no access, not as an error', async () => {
-    const { container } = renderScreen({ kind: 'FORBIDDEN' });
+    const { container } = renderScreen({ kind: 'FORBIDDEN' }, ['DISPUTE', 'RESOLVE_DISPUTE']);
+    expect(container.querySelector('form')).toBeNull();
     expect(container.textContent).toContain('این تراکنش در اختیار شما نیست');
     await expectAccessible(container);
   });
@@ -654,7 +671,13 @@ describe('what the read can hand back', () => {
   });
 
   it('a malformed answer is never rendered as data', async () => {
-    const { container } = renderScreen({ kind: 'MALFORMED', correlationId: 'C-BAD' });
+    const { container } = renderScreen(
+      { kind: 'MALFORMED', correlationId: 'C-BAD' },
+      ['DISPUTE', 'RESOLVE_DISPUTE'],
+      'DISPUTE',
+    );
+    expect(container.querySelector('form')).toBeNull();
+    expect(container.textContent).not.toContain('اعتراض شما ثبت شد');
     expect(container.textContent).toContain('این تراکنش خوانده نشد');
     expect(container.textContent).not.toContain('HELD');
     await expectAccessible(container);

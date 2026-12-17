@@ -5,12 +5,17 @@ import {
   quotationWithdrawnPayloadSchema,
   rfqClosedPayloadSchema,
 } from '@rasta/contracts';
+import { SealingScheme } from '@rasta/sealing';
 import { expectNotDisclosed } from '@rasta/testing';
 import { EventPublisher } from '../src/events/publisher';
-import { LOGGER } from '../src/tokens';
+import { LOGGER, RFQ_KEY_PROVIDER } from '../src/tokens';
+import { PrismaOutboxStore } from '../src/outbox/outbox.store';
+import type { IdempotencyKey } from '../src/generated/prisma';
+import type { RfqKeyProvider } from '../src/rfq/key-provider';
+import { confirmsWithdrawal, withdrawalScope } from '../src/quotation/withdrawal-evidence';
 import { QUOTATION_SEALING } from '../src/quotation/sealing';
-import { QuotationRepository } from '../src/quotation/quotation.repository';
-import { QUOTATION_BODY_MAX_BYTES } from '../src/quotation/dto';
+import { QuotationRepository, QuotationWindowClosed } from '../src/quotation/quotation.repository';
+import { QUOTATION_BODY_MAX_BYTES, type AuthenticatedQuotationReceipt } from '../src/quotation/dto';
 import { JSON_BODY_LIMIT_BYTES } from '../src/shared/body-parser';
 import { actor, internalToken, key } from './api-helpers';
 import { cleanup } from './helpers';
@@ -51,6 +56,13 @@ describe('sealed quotations', () => {
     h.clock.set(null);
   });
 
+  function expectRead(write: AuthenticatedQuotationReceipt): (response: request.Response) => void {
+    return ({ body }: request.Response): void => {
+      expect(body).toEqual({ ...write, receiptTag: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(body.receiptTag).not.toBe(write.receiptTag);
+    };
+  }
+
   /** The RFQ's two criteria answered, and a price. */
   const content = (unitPriceMinor = '1250000', extra: Record<string, unknown> = {}) => ({
     unitPriceMinor,
@@ -74,6 +86,8 @@ describe('sealed quotations', () => {
           .set('idempotency-key', k)
           .type('json')
           .send(body),
+      read: (rfqId: string) =>
+        http().get(`/v1/rfqs/${rfqId}/quotations/mine`).set('authorization', `Bearer ${token}`),
       withdraw: (rfqId: string, expectedRevision: number, k = key()) =>
         http()
           .post(`/v1/rfqs/${rfqId}/quotations/mine/withdraw`)
@@ -179,6 +193,7 @@ describe('sealed quotations', () => {
         revision: 1,
         receivedAt: new Date(AFTER_READY.getTime() + HOUR).toISOString(),
         contentCommitment: expect.stringMatching(/^[0-9a-f]{64}$/),
+        receiptTag: expect.stringMatching(/^[0-9a-f]{64}$/),
         receipt: expect.stringMatching(/^[0-9a-f]{64}$/),
         withdrawnAt: null,
       });
@@ -214,7 +229,9 @@ describe('sealed quotations', () => {
       const other = (await b.put(rfq.id, { content: content('990000') })).body;
 
       expect((await a.put(rfq.id, { expectedRevision: 2, content: content() })).status).toBe(409);
-      const second = await a.put(rfq.id, { expectedRevision: 1, content: content('1200000') });
+      const revisionKey = key();
+      const revision = { expectedRevision: 1, content: content('1200000') };
+      const second = await a.put(rfq.id, revision, revisionKey);
       expect(second.status).toBe(200);
       expect(second.body).toMatchObject({ quotationId: first.quotationId, revision: 2 });
       expect(second.body.contentCommitment).not.toBe(first.contentCommitment);
@@ -227,6 +244,8 @@ describe('sealed quotations', () => {
       ]);
       expect(chain[1]!.previous_receipt).toBe(first.receipt);
       expect(chain[2]!.previous_receipt).toBe(other.receipt);
+      await a.read(rfq.id).expect(200).expect(expectRead(second.body));
+      await b.read(rfq.id).expect(200).expect(expectRead(other));
       const [revised] = await h.events(buyer, 'QUOTATION_REVISED');
       expect(quotationRevisedPayloadSchema.parse(revised)).toMatchObject({
         revision: 2,
@@ -243,6 +262,8 @@ describe('sealed quotations', () => {
       expect(withdrawn.status).toBe(200);
       expect(withdrawn.body).toMatchObject({ status: 'WITHDRAWN', revision: 3 });
       expect(withdrawn.body.withdrawnAt).toEqual(expect.any(String));
+      // The historical revision still follows supplier B's receipt after withdrawal.
+      await a.put(rfq.id, revision, revisionKey).expect(200, second.body);
       const [gone] = await h.events(buyer, 'QUOTATION_WITHDRAWN');
       expect(quotationWithdrawnPayloadSchema.parse(gone)).toMatchObject({
         quotationId: first.quotationId,
@@ -269,6 +290,58 @@ describe('sealed quotations', () => {
       expect(await links(rfq.id)).toHaveLength(1);
     });
 
+    it('rolls back a second supplier’s submission and claim on a tail digest mismatch', async () => {
+      const { buyer, rfq, invitees } = await issued();
+      const a = supplierAs(invitees[0]!);
+      const b = supplierAs(invitees[1]!);
+      const first = await a.put(rfq.id, { content: content() }).expect(200);
+      const k = key();
+      // Inject a corrupt hash at recomputation without altering immutable database evidence.
+      const digest = QUOTATION_SEALING.nextReceipt.bind(QUOTATION_SEALING);
+      const mismatch = jest
+        .spyOn(SealingScheme.prototype, 'nextReceipt')
+        .mockImplementationOnce((scope, previous, link) =>
+          digest(scope, previous, { ...link, ciphertextSha256: '0'.repeat(64) }),
+        );
+
+      await b.put(rfq.id, { content: content() }, k).expect(500);
+      expect(mismatch).toHaveBeenCalledWith(
+        rfq.id,
+        QUOTATION_SEALING.genesisReceipt(rfq.id),
+        expect.objectContaining({ entryId: first.body.quotationId }),
+      );
+      mismatch.mockRestore();
+      await a.read(rfq.id).expect(200).expect(expectRead(first.body));
+      const stored = await h.api.prisma.client.$queryRaw<{ id: string; seq: number }[]>`
+        SELECT q.id, r.seq FROM quotation q
+        LEFT JOIN quotation_receipt r ON r.organization_id = q.organization_id
+          AND r.rfq_id = q.rfq_id AND r.quotation_id = q.id
+        WHERE q.organization_id = ${buyer} AND q.rfq_id = ${rfq.id}`;
+      expect(stored).toEqual([{ id: first.body.quotationId, seq: 1 }]);
+      expect(await h.events(buyer, 'QUOTATION_SUBMITTED')).toHaveLength(1);
+      const claims = await h.api.prisma.client.$queryRaw<{ state: string }[]>`
+        SELECT state FROM idempotency_key WHERE organization_id = ${invitees[1]!} AND key = ${k}`;
+      expect(claims).toEqual([]);
+
+      await b.put(rfq.id, { content: content() }, k).expect(200);
+      expect(await h.events(buyer, 'QUOTATION_SUBMITTED')).toHaveLength(2);
+    });
+
+    it('rolls back withdrawal and releases its key when the repository cannot confirm the receipt', async () => {
+      const { buyer, rfq, invitees } = await issued();
+      const a = supplierAs(invitees[0]!);
+      const first = await a.put(rfq.id, { content: content() }).expect(200);
+      const withdrawalKey = key();
+      jest.spyOn(h.api.get(QuotationRepository), 'receiptOf').mockResolvedValueOnce(null);
+
+      await a.withdraw(rfq.id, 1, withdrawalKey).expect(500);
+      await a.read(rfq.id).expect(200).expect(expectRead(first.body));
+      expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toHaveLength(0);
+
+      await a.withdraw(rfq.id, 1, withdrawalKey).expect(200);
+      expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toHaveLength(1);
+    });
+
     it('replays a repeated request with its key, recognised by a keyed digest — never a plain hash of the price', async () => {
       const { buyer, rfq, invitees } = await issued();
       const user = 'USR-QUOTER-1';
@@ -288,10 +361,154 @@ describe('sealed quotations', () => {
       const [stored] = await h.api.prisma.client.$queryRaw<{ request_hash: string }[]>`
         SELECT request_hash FROM idempotency_key WHERE organization_id = ${invitees[0]!} AND key = ${k}`;
       expect(stored!.request_hash).toMatch(/^hmac-v1:run:[0-9a-f]{64}:[0-9a-f]{64}$/);
+
+      expect((await a.put(rfq.id, { expectedRevision: 1, content: content() })).status).toBe(200);
+      const withdrawalKey = key();
+      const withdrawn = await a.withdraw(rfq.id, 2, withdrawalKey);
+      expect(withdrawn.status).toBe(200);
+      const original = await a.put(rfq.id, { content: content('4410000') }, k);
+      expect(original.status).toBe(200);
+      expect(original.body).toEqual(first.body);
+      const replay = await a.withdraw(rfq.id, 2, withdrawalKey);
+      expect(replay.status).toBe(200);
+      expect(replay.body).toEqual(withdrawn.body);
+      expect(await links(rfq.id)).toHaveLength(2);
+      expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toHaveLength(1);
     });
   });
 
+  it('retains one authenticated withdrawal through published outbox purge and supplier replay', async () => {
+    const { buyer, rfq, invitees } = await issued();
+    const supplier = supplierAs(invitees[0]!);
+    expect((await supplier.put(rfq.id, { content: content() })).status).toBe(200);
+    const k = key();
+    const withdrawn = await supplier.withdraw(rfq.id, 1, k);
+    expect(withdrawn.status).toBe(200);
+    const [event] = await h.events(buyer, 'QUOTATION_WITHDRAWN');
+    const payload = quotationWithdrawnPayloadSchema.parse(event);
+    const { endpoint } = withdrawalScope(buyer, rfq.id);
+    const db = h.api.prisma.client;
+    const proofs = () => db.$queryRaw<IdempotencyKey[]>`
+      SELECT key, organization_id AS "organizationId", endpoint, request_hash AS "requestHash",
+             claim_token AS "claimToken", state, response_body AS "responseBody",
+             response_status AS "responseStatus", created_at AS "createdAt", expires_at AS "expiresAt"
+        FROM idempotency_key WHERE organization_id = ${buyer} AND endpoint = ${endpoint}`;
+    const before = await proofs();
+    expect(before).toHaveLength(1);
+    // The relay is inert. Lease just this tenant's copy, then exercise the store's
+    // fenced acknowledgement and retention sweep without claiming other tests' rows.
+    const store = new PrismaOutboxStore(h.api.prisma);
+    const token = key();
+    const leased = await db.$queryRaw<{ id: string }[]>`
+      UPDATE outbox_message SET claim_token = ${token}, claim_owner = 'quotation-test',
+             claim_expires_at = now() + interval '1 minute', claim_count = claim_count + 1
+       WHERE organization_id = ${buyer} AND aggregate_id = ${rfq.id}
+         AND event_name = 'QUOTATION_WITHDRAWN' AND published_at IS NULL AND claim_token IS NULL
+       RETURNING id`;
+    expect(leased).toHaveLength(1);
+    expect(await store.markPublished([leased[0]!.id], token)).toBe(1);
+    expect(
+      await db.$executeRaw`
+      UPDATE outbox_message SET created_at = now() - interval '9 days',
+             published_at = published_at - interval '8 days'
+       WHERE organization_id = ${buyer} AND id = ${leased[0]!.id} AND published_at IS NOT NULL`,
+    ).toBe(1);
+    await store.purgePublished({
+      retentionSeconds: 168 * 60 * 60,
+      limit: 10000,
+      statementTimeoutMs: 5000,
+      maxWaitMs: 2000,
+    });
+    expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toEqual([]);
+    await supplier.read(rfq.id).expect(200).expect(expectRead(withdrawn.body));
+    const replay = await supplier.withdraw(rfq.id, 1, k);
+    expect(replay.status).toBe(200);
+    expect(replay.body).toEqual(withdrawn.body);
+    expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toEqual([]);
+    const after = await proofs();
+    expect(after).toEqual(before);
+    const keys = h.api.app.get<RfqKeyProvider>(RFQ_KEY_PROVIDER);
+    expect(confirmsWithdrawal(keys, after[0]!, payload)).toBe(true);
+  });
+
+  it('rolls back both buyer access records on failure and commits a related refusal before 404', async () => {
+    const { buyer, rfq, invitees } = await issued();
+    const supplier = supplierAs(invitees[0]!);
+    const submitted = await supplier.put(rfq.id, { content: content() }).expect(200);
+    const endpoint = `internal:quotation_access_log:v1:${rfq.id}`;
+    const records = () => h.api.prisma.client.$queryRaw<{ response_body: unknown }[]>`
+      SELECT response_body FROM idempotency_key
+       WHERE organization_id = ${buyer} AND endpoint = ${endpoint}`;
+    const publisher = h.api.get(EventPublisher);
+    const enqueue = publisher.enqueue.bind(publisher);
+    let staged = false;
+    jest.spyOn(publisher, 'enqueue').mockImplementationOnce(async (tx, event) => {
+      await enqueue(tx, event);
+      const rows = await tx.$queryRaw<{ key: string }[]>`
+        SELECT key FROM idempotency_key WHERE organization_id = ${buyer} AND endpoint = ${endpoint}`;
+      staged = rows.length === 1 && event.eventName === 'QUOTATION_ACCESSED';
+      throw new Error('Simulated failure after outbox insert');
+    });
+    await supplier.read(rfq.id).expect(500);
+    expect(staged).toBe(true);
+    expect(await records()).toEqual([]);
+    expect(await h.events(buyer, 'QUOTATION_ACCESSED')).toEqual([]);
+
+    await supplier.read(rfq.id).expect(200).expect(expectRead(submitted.body));
+    // Buyer gets its own role denial. An unrelated caller cannot discover this RFQ.
+    await supplierAs(h.org(), ['FLEET_MANAGER']).read(rfq.id).expect(404);
+    await supplierAs(buyer, ['FLEET_MANAGER']).read(rfq.id).expect(403);
+    const committed = await records();
+    expect(committed).toHaveLength(2);
+    expect(committed.map((row) => row.response_body)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          accessorOrganizationId: invitees[0],
+          outcome: 'READ',
+          refusalCode: null,
+        }),
+        expect.objectContaining({
+          accessorOrganizationId: buyer,
+          outcome: 'DENIED',
+          refusalCode: 'INSUFFICIENT_ROLE',
+        }),
+      ]),
+    );
+    expect(await h.events(buyer, 'QUOTATION_ACCESSED')).toHaveLength(2);
+  });
+
   describe('the deadline: half-open, on the database clock, after the lock', () => {
+    it('rejects pre-issuance and regressing writes without changing the receipt chain', async () => {
+      const { buyer, rfq, invitees } = await issued();
+      const supplier = invitees[0]!;
+      const a = supplierAs(supplier);
+      const offset = (ms: number): Date => new Date(AFTER_READY.getTime() + ms);
+      h.clock.set(offset(-1));
+      expect(codeOf(await a.put(rfq.id, { content: content() }))).toBe('QUOTATION_WINDOW_CLOSED');
+      expect(await rows(rfq.id)).toEqual([]);
+      expect(await links(rfq.id)).toEqual([]);
+      expect(await h.events(buyer, 'QUOTATION_SUBMITTED')).toEqual([]);
+
+      h.clock.set(AFTER_READY);
+      expect((await a.put(rfq.id, { content: content() })).status).toBe(200);
+      h.clock.set(offset(2));
+      expect((await a.put(rfq.id, { expectedRevision: 1, content: content() })).status).toBe(200);
+
+      // Exercise the SQL check independently of the service's clock check.
+      const repository = h.api.get(QuotationRepository);
+      await expect(
+        h.api.prisma.transaction(async (tx) => {
+          const locked = await repository.lockInvitedRfq(tx, supplier, rfq.id);
+          expect(locked?.issuedAt).toEqual(AFTER_READY);
+          const own = await repository.lockOwnQuotation(tx, locked!, supplier);
+          return repository.withdraw(tx, own!, { actor: own!.submittedBy, at: offset(1) });
+        }),
+      ).rejects.toBeInstanceOf(QuotationWindowClosed);
+      expect(await rows(rfq.id)).toMatchObject([{ status: 'SUBMITTED', revision: 2 }]);
+      expect(await links(rfq.id)).toHaveLength(2);
+      expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toEqual([]);
+    });
+
     it('takes a quotation one millisecond before quotationClosingAt and refuses it at that instant and after', async () => {
       const { rfq, deadline, invitees } = await issued();
       const a = supplierAs(invitees[0]!);

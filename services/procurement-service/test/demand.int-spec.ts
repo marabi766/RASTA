@@ -1,4 +1,5 @@
 import { eventEnvelopeSchema } from '@rasta/contracts';
+import { DemandRepository } from '../src/demand/demand.repository';
 import { validateProcurementPayload, type ProcurementEventName } from '../src/events/events';
 import { actor, buyer, client, key, startApi, type ApiHarness } from './api-helpers';
 import { cleanup, newOrganizationId, newProductId } from './helpers';
@@ -185,6 +186,58 @@ describe('demand requests', () => {
     expect(JSON.stringify(last)).not.toContain('ordered elsewhere');
   });
 
+  it('rolls back a crossed withdrawal reread and allows the same key to retry once', async () => {
+    const a = org();
+    const as = client(api, buyer(a));
+    const own = await as.submit({ quantity: 3, note: 'own private note' }).expect(201);
+    const foreign = await client(api, buyer(org()))
+      .submit({ note: 'foreign private note' })
+      .expect(201);
+    const { id, aggregationId } = own.body;
+    const k = key();
+    const withdraw = () => as.withdraw(id, 1, 'private withdrawal reason', k);
+    const repository = api.app.get(DemandRepository);
+    const write = repository.withdraw.bind(repository);
+    const crossed = jest.spyOn(repository, 'withdraw').mockImplementationOnce(async (...args) => {
+      const after = await write(...args);
+      return {
+        ...after,
+        organizationId: foreign.body.organizationId,
+        id: foreign.body.id,
+        note: foreign.body.note,
+      };
+    });
+    try {
+      const failed = await withdraw().expect(500);
+      expect(failed.body.code).toBe('INTERNAL_ERROR');
+      for (const value of [foreign.body.id, foreign.body.organizationId, foreign.body.note])
+        expect(failed.text).not.toContain(value);
+      expect(crossed).toHaveBeenCalledTimes(1);
+    } finally {
+      crossed.mockRestore();
+    }
+
+    expect((await as.demand(id).expect(200)).body).toMatchObject({
+      status: 'SUBMITTED',
+      version: 1,
+      withdrawnAt: null,
+      withdrawReason: null,
+    });
+    expect((await as.aggregation(aggregationId).expect(200)).body).toMatchObject({
+      demandCount: 1,
+      totalQuantity: 3,
+    });
+    expect((await eventsOf(a)).map((event) => event.name)).toEqual(['DEMAND_SUBMITTED']);
+
+    const result = await withdraw().expect(200);
+    expect(result.body).toMatchObject({ id, organizationId: a, note: own.body.note, version: 2 });
+    await withdraw().expect(200, result.body);
+    expect((await eventsOf(a)).map((event) => event.name)).toEqual([
+      'DEMAND_SUBMITTED',
+      'DEMAND_WITHDRAWN',
+    ]);
+  });
+
   it('refuses a second withdrawal (422 DEMAND_NOT_SUBMITTED) and a stale version (409), changing nothing', async () => {
     const a = org();
     const demand = await client(api, buyer(a)).submit({ quantity: 3 });
@@ -251,7 +304,15 @@ describe('demand requests', () => {
     const first = await client(api, token).submit({ productId, quantity: 2 }, k);
     const replay = await client(api, token).submit({ productId, quantity: 2 }, k);
     expect([first.status, replay.status]).toEqual([201, 201]);
+    expect(first.body.receiptTag).toMatch(/^[0-9a-f]{64}$/);
     expect(replay.body).toEqual(first.body);
+    const read = await client(api, token).demand(first.body.id);
+    expect(read.status).toBe(200);
+    expect(read.body).not.toHaveProperty('receiptTag');
+    const crossed = await client(api, buyer(a)).submit({ productId, quantity: 2 }, k);
+    expect(crossed.status).toBe(409);
+    expect(crossed.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(crossed.body).not.toHaveProperty('receiptTag');
 
     const reused = await client(api, token).submit({ productId, quantity: 3 }, k);
     expect(reused.status).toBe(409);
@@ -272,6 +333,17 @@ describe('demand requests', () => {
     );
     expect([withdrawn.status, withdrawnAgain.status]).toEqual([200, 200]);
     expect(withdrawnAgain.body).toEqual(withdrawn.body);
+    expect(withdrawn.body.receiptTag).toMatch(/^[0-9a-f]{64}$/);
+    const detail = await client(api, token).demand(first.body.id).expect(200);
+    expect(detail.body).not.toHaveProperty('receiptTag');
+    const crossedWithdrawal = await client(api, buyer(a))
+      .withdraw(first.body.id, 1, 'not needed any more', wk)
+      .expect(409);
+    expect(crossedWithdrawal.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(crossedWithdrawal.body).not.toHaveProperty('receiptTag');
+    const afterWithdrawal = await client(api, token).submit({ productId, quantity: 2 }, k);
+    expect(afterWithdrawal.status).toBe(201);
+    expect(afterWithdrawal.body).toEqual(first.body);
 
     expect((await eventsOf(a)).map((e) => e.name)).toEqual([
       'DEMAND_SUBMITTED',

@@ -1,6 +1,7 @@
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
+import { recordTestContext } from '../../test/record-context';
 import { AllExceptionsFilter } from '@rasta/nest-common';
 import { AssetController } from '../asset/asset.controller';
 import { AssetService } from '../asset/asset.service';
@@ -22,8 +23,13 @@ import { negativeAmountRefusal } from './negative-amount';
  */
 describe('a negative insurance amount (HTTP)', () => {
   const QUIET_LOGGER = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
-  const insurance = { recordPolicy: jest.fn(), recordInspection: jest.fn() };
-  const claims = { submitClaim: jest.fn(), decide: jest.fn() };
+  const insurance = {
+    checkRecordAccess: jest.fn(),
+    assertInsuranceEnabled: jest.fn(),
+    recordPolicy: jest.fn(),
+    recordInspection: jest.fn(),
+  };
+  const claims = { checkSubmissionAccess: jest.fn(), submitClaim: jest.fn(), decide: jest.fn() };
   const idempotency = { execute: jest.fn() };
   let app: INestApplication;
 
@@ -40,6 +46,7 @@ describe('a negative insurance amount (HTTP)', () => {
     app = moduleRef.createNestApplication();
     app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
     app.useGlobalFilters(new AllExceptionsFilter(QUIET_LOGGER as never));
+    app.use(recordTestContext);
     await app.init();
   });
 
@@ -90,7 +97,11 @@ describe('a negative insurance amount (HTTP)', () => {
   ] as const;
 
   const post = (path: string, body: object) =>
-    request(app.getHttpServer()).post(path).set('Idempotency-Key', 'record-key-0001').send(body);
+    request(app.getHttpServer())
+      .post(path)
+      .set('Authorization', 'Bearer synthetic-record-test')
+      .set('Idempotency-Key', 'record-key-0001')
+      .send(body);
 
   const ISSUE = (path: string) => ({
     path,

@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { PORTAL_NAV } from '@/app/nav';
@@ -20,14 +20,14 @@ import { withContext } from '@/lib/page-context';
 jest.mock('@/server/identity', () => ({ fetchCurrentUser: jest.fn() }));
 
 const SETTLEMENT: Settlement = {
-  id: 'SET_1',
-  transactionId: 'TX_1',
-  journalId: 'JRN_1',
-  payerOrganizationId: 'ORG_A',
-  payeeOrganizationId: 'ORG_B',
-  grossAmountMinor: '90071992547409931234',
+  id: 'STL_00000000000000000000000001',
+  transactionId: 'TXN-1',
+  journalId: 'JRN-1',
+  payerOrganizationId: 'ORG-A',
+  payeeOrganizationId: 'ORG-B',
+  grossAmountMinor: '9223372036854775807',
   commissionAmountMinor: '100',
-  netAmountMinor: '90071992547409931134',
+  netAmountMinor: '9223372036854775707',
   currency: 'IRR',
   settledAt: '2026-09-20T08:00:00.000Z',
 };
@@ -45,8 +45,8 @@ describe('the list', () => {
         query={{ context: TEST_CONTEXT, view: 'PAID' }}
       />,
     );
-    expect(screen.getByText('ORG_B')).toBeInTheDocument();
-    expect(screen.queryByText('ORG_A')).toBeNull();
+    expect(screen.getByText('ORG-B')).toBeInTheDocument();
+    expect(screen.queryByText('ORG-A')).toBeNull();
     unmount();
 
     render(
@@ -55,8 +55,8 @@ describe('the list', () => {
         query={{ context: TEST_CONTEXT, view: 'RECEIVED' }}
       />,
     );
-    expect(screen.getByText('ORG_A')).toBeInTheDocument();
-    expect(screen.queryByText('ORG_B')).toBeNull();
+    expect(screen.getByText('ORG-A')).toBeInTheDocument();
+    expect(screen.queryByText('ORG-B')).toBeNull();
   });
 
   it('shows a net amount past 2^53 digit for digit, in Persian digits', () => {
@@ -66,7 +66,7 @@ describe('the list', () => {
         query={{ context: TEST_CONTEXT, view: 'PAID' }}
       />,
     );
-    expect(container.textContent).toContain('۹۰٬۰۷۱٬۹۹۲٬۵۴۷٬۴۰۹٬۹۳۱٬۱۳۴');
+    expect(container.textContent).toContain('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۷۰۷');
   });
 
   it('says it is simulated and never claims a bank', () => {
@@ -83,13 +83,13 @@ describe('the list', () => {
   it('links the next page only when the read produced a cursor, keeping the side', () => {
     const { unmount } = render(
       <SettlementsScreen
-        result={ok([SETTLEMENT], 'SET_1')}
+        result={ok([SETTLEMENT], SETTLEMENT.id)}
         query={{ context: TEST_CONTEXT, view: 'RECEIVED' }}
       />,
     );
     expect(screen.getByRole('link', { name: 'صفحهٔ بعد' })).toHaveAttribute(
       'href',
-      withContext(TEST_CONTEXT, '/settlements?view=RECEIVED&cursor=SET_1'),
+      withContext(TEST_CONTEXT, `/settlements?view=RECEIVED&cursor=${SETTLEMENT.id}`),
     );
     unmount();
 
@@ -137,11 +137,13 @@ describe('the list', () => {
   it('has no accessibility violations', async () => {
     const { container } = render(
       <SettlementsScreen
-        result={ok([SETTLEMENT], 'SET_1')}
+        result={ok([SETTLEMENT], SETTLEMENT.id)}
         query={{ context: TEST_CONTEXT, view: 'PAID' }}
       />,
     );
-    expect(await axe(container)).toHaveNoViolations();
+    await act(async () => {
+      expect(await axe(container)).toHaveNoViolations();
+    });
   });
 });
 
@@ -150,9 +152,11 @@ describe('the detail', () => {
     const { container } = render(
       <SettlementDetailScreen result={{ kind: 'OK', data: SETTLEMENT }} />,
     );
-    expect(screen.getByText('ORG_A')).toBeInTheDocument();
-    expect(screen.getByText('ORG_B')).toBeInTheDocument();
-    expect(container.textContent).toContain('۹۰٬۰۷۱٬۹۹۲٬۵۴۷٬۴۰۹٬۹۳۱٬۲۳۴');
+    expect(screen.getByText('ORG-A')).toBeInTheDocument();
+    expect(screen.getByText('ORG-B')).toBeInTheDocument();
+    expect(container.textContent).toContain('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷');
+    expect(container.textContent).toContain('۱۰۰');
+    expect(container.textContent).toContain('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۷۰۷');
     expect(screen.getByText(SETTLEMENT_SIMULATION_NOTICE)).toBeInTheDocument();
   });
 
@@ -166,7 +170,9 @@ describe('the detail', () => {
     const { container } = render(
       <SettlementDetailScreen result={{ kind: 'OK', data: SETTLEMENT }} />,
     );
-    expect(await axe(container)).toHaveNoViolations();
+    await act(async () => {
+      expect(await axe(container)).toHaveNoViolations();
+    });
   });
 });
 

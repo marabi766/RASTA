@@ -3,7 +3,7 @@
 exports[`order API POST /v1/orders/:id/reviews publishes the registered review OpenAPI contract 1`] = `
 {
   "post": {
-    "description": "Only after the order is COMPLETED, and only once. A rating on an order that was never delivered would be a rating of nothing.",
+    "description": "Only after the order is COMPLETED, and only once. A rating on an order that was never delivered would be a rating of nothing. The receiptProof binds this submission and the committed review to the authenticated buyer and is renewed on replay.",
     "operationId": "OrderController_review_v1",
     "parameters": [
       {
@@ -69,7 +69,30 @@ exports[`order API POST /v1/orders/:id/reviews publishes the registered review O
       "201": {
         "content": {
           "application/json": {
-            "schema": {},
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "pattern": "^REV_[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+                  "type": "string",
+                },
+                "rating": {
+                  "maximum": 5,
+                  "minimum": 1,
+                  "type": "integer",
+                },
+                "receiptProof": {
+                  "pattern": "^[A-Za-z0-9_-]{43}$",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "id",
+                "rating",
+                "receiptProof",
+              ],
+              "type": "object",
+            },
           },
         },
         "description": "Success",
@@ -102,7 +125,7 @@ exports[`order API POST /v1/orders/:id/reviews publishes the registered review O
             },
           },
         },
-        "description": "Authenticated, but the role or the requested organization is not permitted",
+        "description": "Parts must be enabled for this deployment, including on replay. The role and organization must also be permitted.",
       },
       "404": {
         "content": {

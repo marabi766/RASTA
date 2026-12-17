@@ -108,8 +108,9 @@ export class DocumentController {
       'Confirms the object exists, reads its size from storage metadata and its real ' +
       'content type from its first bytes, and refuses a mismatch with what was declared. ' +
       'Publishes DOCUMENT_UPLOADED, which means the object was confirmed and registered — ' +
-      'not that it was scanned or approved. Repeating a successful call returns the same ' +
-      'document rather than creating a second one.',
+      'not that it was scanned or approved. To receive the same document on retry, reuse ' +
+      'the upload intent and the exact owner type and ID. If the original request omitted ' +
+      'both owner fields, omit both again. A different owner reference returns 404.',
   })
   async finalize(@Body(zodPipe(finalizeDocumentSchema)) dto: FinalizeDocumentDto) {
     return this.documents.finalize(dto);

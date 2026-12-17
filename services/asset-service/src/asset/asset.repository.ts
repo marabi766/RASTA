@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { ASSET_DOCUMENT_CLASSES, loadProvinceProfile, provinceServices } from '@rasta/config';
 import {
   allocateStreamSeqSql,
   buildOutboxRow,
@@ -7,8 +8,9 @@ import {
 } from '@rasta/nest-common';
 import { canonicalIdentifier } from './identifier';
 import { resolvePartitionKey } from './routing';
-import type { AssetEventName, InsuranceEventName } from './events';
-import { Prisma } from '../generated/prisma';
+import { timelineProducers } from './timeline-sources';
+import { ASSET_EVENTS, type AssetEventName, type InsuranceEventName } from './events';
+import { Prisma, type AssetTimelineEntry } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { SERVICE_NAME } from '../config/env';
 import type { ListAssetsQuery, NearbyQuery, TimelineQuery } from './dto';
@@ -23,6 +25,30 @@ import { TERMINAL_CLAIM_STATUSES } from '../insurance/claim-lifecycle';
  */
 const KEEPABLE_AMOUNTS = Prisma.sql`(COALESCE(premium_minor, 0) >= 0 AND COALESCE(insured_value_minor, 0) >= 0)`;
 
+// Match restrictedAssetTimeline before either the page lookahead or the
+// dossier limit. PostgreSQL LIKE treats an unescaped underscore as a wildcard.
+const WITHOUT_INSURANCE: Prisma.AssetTimelineEntryWhereInput = {
+  category: { not: 'INSURANCE' },
+  eventName: { not: { startsWith: 'INSURANCE\\_' } },
+  OR: [
+    { category: { not: 'DOCUMENT' } },
+    {
+      sourceService: SERVICE_NAME,
+      eventName: ASSET_EVENTS.ASSET_DOCUMENT_ATTACHED,
+      // Only a missing key qualifies. A JSON null still identifies a claim attachment.
+      detail: { path: ['claimId'], equals: Prisma.DbNull },
+      OR: Object.entries(ASSET_DOCUMENT_CLASSES)
+        .filter(([, documentClass]) => documentClass !== 'INSURANCE_POLICY')
+        .map(([kind, documentClass]) => ({
+          AND: [
+            { detail: { path: ['kind'], equals: kind } },
+            { detail: { path: ['documentClass'], equals: documentClass } },
+          ],
+        })),
+    },
+  ],
+};
+
 /**
  * Data access for assets.
  *
@@ -36,6 +62,9 @@ const KEEPABLE_AMOUNTS = Prisma.sql`(COALESCE(premium_minor, 0) >= 0 AND COALESC
  */
 @Injectable()
 export class AssetRepository {
+  private readonly profile = loadProvinceProfile();
+  private readonly visibleProducers = timelineProducers(provinceServices(this.profile));
+
   constructor(private readonly prisma: PrismaService) {}
 
   get client(): ExtendedPrismaClient {
@@ -242,7 +271,8 @@ export class AssetRepository {
     const cutoff = new Date(Date.now() + days * 86_400_000);
     return this.client.insurancePolicy.findMany({
       where: { status: 'ACTIVE', deletedAt: null, validTo: { lte: cutoff, gt: new Date() } },
-      orderBy: { validTo: 'asc' },
+      select: { id: true, assetId: true, organizationId: true },
+      orderBy: [{ validTo: 'asc' }, { id: 'asc' }],
     });
   }
 
@@ -250,7 +280,8 @@ export class AssetRepository {
     const cutoff = new Date(Date.now() + days * 86_400_000);
     return this.client.technicalInspection.findMany({
       where: { validTo: { lte: cutoff, gt: new Date() }, result: { not: 'FAILED' } },
-      orderBy: { validTo: 'asc' },
+      select: { id: true, assetId: true, organizationId: true },
+      orderBy: [{ validTo: 'asc' }, { id: 'asc' }],
     });
   }
 
@@ -423,21 +454,40 @@ export class AssetRepository {
   // Timeline — the electronic dossier
   // -------------------------------------------------------------------------
 
-  async listTimeline(assetId: string, query: TimelineQuery) {
+  async listTimeline(
+    assetId: string,
+    query: TimelineQuery,
+  ): Promise<{ items: AssetTimelineEntry[]; nextCursor: string | null; hasMore: boolean }> {
+    const where: Prisma.AssetTimelineEntryWhereInput = {
+      assetId,
+      sourceService: { in: this.visibleProducers },
+      ...(query.category ? { category: query.category } : {}),
+      ...(query.from || query.to
+        ? {
+            occurredAt: {
+              ...(query.from ? { gte: new Date(query.from) } : {}),
+              ...(query.to ? { lte: new Date(query.to) } : {}),
+            },
+          }
+        : {}),
+      ...(this.profile.modules.includes('insurance') ? {} : { AND: [WITHOUT_INSURANCE] }),
+    };
+    if (query.cursor) {
+      // Resolve the anchor under the same tenant, asset and visibility filters.
+      // Late arrivals can have newer IDs than events that occurred after them.
+      const anchor = await this.client.assetTimelineEntry.findFirst({
+        where: { ...where, id: query.cursor },
+        select: { occurredAt: true },
+      });
+      if (!anchor) return { items: [], nextCursor: null, hasMore: false };
+      where.OR = [
+        { occurredAt: { lt: anchor.occurredAt } },
+        { occurredAt: anchor.occurredAt, id: { lt: query.cursor } },
+      ];
+    }
+
     const rows = await this.client.assetTimelineEntry.findMany({
-      where: {
-        assetId,
-        ...(query.category ? { category: query.category } : {}),
-        ...(query.from || query.to
-          ? {
-              occurredAt: {
-                ...(query.from ? { gte: new Date(query.from) } : {}),
-                ...(query.to ? { lte: new Date(query.to) } : {}),
-              },
-            }
-          : {}),
-        ...(query.cursor ? { id: { lt: query.cursor } } : {}),
-      },
+      where,
       // Newest first: a dossier is read from the most recent event backwards.
       orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
       take: query.limit + 1,

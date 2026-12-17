@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { testProfile } from '../../test/province';
 import { GatewayController } from './gateway.controller';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { RateLimiter, RateLimitRule } from './rate-limiter';
@@ -84,7 +85,7 @@ async function budgetUsedFor(
   path: string,
 ): Promise<{ scope: string; rule: RateLimitRule }> {
   const { limiter, calls } = recordingLimiter();
-  const controller = new GatewayController(proxy, limiter, env, RevocationGate.off());
+  const controller = new GatewayController(proxy, limiter, env, RevocationGate.off(), testProfile);
 
   await runWithContext(context, () => controller.handle(requestFor(method, path), response()));
 

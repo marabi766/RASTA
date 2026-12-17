@@ -236,7 +236,7 @@ describe('the asset timeline: «حالت نمایشی» over its amounts (Q-14)'
   const LABEL = 'حالت نمایشی';
   const UNKNOWN = 'وضعیت درگاه پرداخت معلوم نیست';
 
-  it('is drawn while the provider is simulated, and says so when it is unknown', () => {
+  it('is drawn while the provider is simulated, and omits the payment alert when it is unknown', () => {
     const simulated = render(
       <TimelineScreen
         demoMode="SIMULATED"
@@ -255,7 +255,7 @@ describe('the asset timeline: «حالت نمایشی» over its amounts (Q-14)'
         query={{ context: TEST_CONTEXT }}
       />,
     );
-    expect(unknown.getByText(UNKNOWN)).toBeInTheDocument();
+    expect(unknown.queryByText(UNKNOWN)).toBeNull();
     expect(unknown.queryByText(LABEL)).toBeNull();
   });
 

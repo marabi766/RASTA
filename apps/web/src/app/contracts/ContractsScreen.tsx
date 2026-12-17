@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import Link from 'next/link';
 
 import {
@@ -96,8 +97,8 @@ function ContractRow({ contract }: { contract: ContractSummary }) {
         <span className="font-medium">{formatMoney(contract.currentAmountMinor, IRR)}</span>
       </p>
       <p className="mt-1 text-sm text-content-muted">
-        کارفرما <Identifier>{contract.organizationId}</Identifier> · پیمانکار{' '}
-        <Identifier>{contract.contractorOrganizationId}</Identifier>
+        کارفرما <OrganizationReference id={contract.organizationId} /> · پیمانکار{' '}
+        <OrganizationReference id={contract.contractorOrganizationId} />
       </p>
       <p className="mt-1 text-sm text-content-muted">
         پروژه <Identifier>{contract.projectId}</Identifier> · واگذاری در{' '}

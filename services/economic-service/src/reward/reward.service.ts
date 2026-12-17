@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { ERROR_CODES, ID_PREFIXES } from '@rasta/contracts';
@@ -22,16 +23,249 @@ import {
   type RewardRuleView,
 } from './rule-engine';
 import { ECONOMIC_EVENTS } from '../events/events';
+import { after, invalidCursor, resolveCursor, type KeysetBoundary } from '../shared/cursor';
 import { formatMinor, isStorableMinor, parseMinor } from '../shared/money';
 import { nextValidTo } from '../shared/rule-validity';
 import type { IdempotentAnswer } from '../shared/idempotency';
 import { rewardsGrantedTotal, rewardsSkippedTotal } from '../observability/metrics';
 import { ENV } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { Prisma } from '../generated/prisma';
+import { Prisma, type Reward, type RewardBalance, type RewardLevel } from '../generated/prisma';
 import { reportAfterCommit } from '../prisma/commit-reporting';
+import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
-import type { CreateRewardRuleDto, UpdateRewardRuleDto } from './dto';
+import type { CreateRewardRuleDto, MyRewardsQuery, UpdateRewardRuleDto } from './dto';
+
+type StandingLevel = Pick<RewardLevel, 'id' | 'organizationId' | 'name' | 'rank' | 'minPoints'>;
+interface RewardStanding {
+  balance: (RewardBalance & { level: StandingLevel | null }) | null;
+  purchaseSummary?: PurchaseSummary;
+  rewards: Reward[];
+  hasMore: boolean;
+  nextCursor?: string;
+}
+
+export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
+const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
+export type PurchaseLookup = RewardOwner & { grantId: string | null };
+const purchaseIdentity = {
+  id: true,
+  organizationId: true,
+  userId: true,
+  triggerEvent: true,
+  sourceReference: true,
+} as const;
+
+export interface PurchaseDetail extends RewardOwner {
+  totalPoints: number;
+  grossPoints: number;
+  grants: (RewardOwner & {
+    id: string;
+    triggerEvent: typeof PURCHASE_TRIGGER;
+    points: number;
+    grantedAt: string;
+  })[];
+}
+
+export interface PurchaseSummary extends RewardOwner {
+  triggerEvent: typeof PURCHASE_TRIGGER;
+  grossPoints: number;
+  orderCount: number;
+  byRule: { grossPoints: number; grantCount: number }[];
+}
+
+interface PurchaseAggregate extends RewardOwner {
+  triggerEvent: typeof PURCHASE_TRIGGER;
+  isTotal: boolean;
+  grossPoints: bigint;
+  count: bigint;
+}
+
+type GrantBounds = { gte?: Date; lt?: Date };
+const tehranDay = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tehran' });
+const DAY_MS = 86_400_000;
+
+// UTC midnight lies inside the same Tehran day. Find its first instant or
+// the first instant after it, including historical days with a skipped midnight.
+function grantBoundary(day: string, edge: 'start' | 'end'): Date {
+  const midnight = Date.parse(day);
+  const target = tehranDay.format(midnight);
+  let low = edge === 'start' ? midnight - DAY_MS : midnight;
+  let high = low + DAY_MS;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    const sameDay = tehranDay.format(mid) === target;
+    if (edge === 'start' ? sameDay : !sameDay) high = mid;
+    else low = mid + 1;
+  }
+  return new Date(low);
+}
+
+function inGrantRange(at: Date, bounds: GrantBounds): boolean {
+  return (!bounds.gte || at >= bounds.gte) && (!bounds.lt || at < bounds.lt);
+}
+
+function purchaseScope(owner: RewardOwner, bounds: GrantBounds): Prisma.Sql {
+  return Prisma.sql`WHERE organization_id = ${owner.organizationId} AND user_id = ${owner.userId}
+       AND trigger_event = ${PURCHASE_TRIGGER}
+       ${bounds.gte ? Prisma.sql`AND granted_at >= ${bounds.gte}` : Prisma.empty}
+       ${bounds.lt ? Prisma.sql`AND granted_at < ${bounds.lt}` : Prisma.empty}`;
+}
+
+type PurchaseHead = Pick<Reward, keyof typeof purchaseIdentity | 'grantedAt'>;
+
+// Pick each order's newest matching grant BEFORE applying the keyset. Otherwise
+// an older sibling could become the head again on every subsequent page.
+async function purchaseHeads(
+  tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
+  owner: RewardOwner,
+  bounds: GrantBounds,
+  boundary: KeysetBoundary | undefined,
+  limit: number,
+): Promise<PurchaseHead[]> {
+  const rows = await tx.$queryRaw<PurchaseHead[]>(Prisma.sql`
+    SELECT * FROM (
+      SELECT DISTINCT ON (source_reference) id, organization_id AS "organizationId",
+             user_id AS "userId", trigger_event AS "triggerEvent",
+             source_reference AS "sourceReference", granted_at AS "grantedAt"
+        FROM reward
+        ${purchaseScope(owner, bounds)}
+       ORDER BY source_reference, granted_at DESC, id DESC
+    ) AS heads
+    ${boundary ? Prisma.sql`WHERE ("grantedAt", id) <= (${boundary.at}, ${boundary.id})` : Prisma.empty}
+    ORDER BY "grantedAt" DESC, id DESC
+    LIMIT ${limit + 1 + (boundary ? 1 : 0)}
+  `);
+  assertOwnRewardRows(rows);
+  if (
+    rows.some(
+      (row) => row.triggerEvent !== PURCHASE_TRIGGER || !inGrantRange(row.grantedAt, bounds),
+    )
+  ) {
+    throw RastaError.forbidden();
+  }
+  // Include the anchor to reject a sibling or a cursor superseded by a new grant.
+  if (!boundary) return rows;
+  if (rows[0]?.id !== boundary.id) throw invalidCursor();
+  return rows.slice(1);
+}
+
+// Each matching rule can grant points for the same order. Only the order count
+// is distinct. The cursor and balance adjustments never narrow this aggregate.
+async function purchaseTotals(
+  tx: Pick<ExtendedPrismaClient, '$queryRaw'>,
+  owner: RewardOwner,
+  bounds: GrantBounds,
+): Promise<PurchaseSummary> {
+  // Number rules by contribution within this filter. Never read mutable rule
+  // labels (including inaccessible legacy metadata) or project rule IDs.
+  const rows = await tx.$queryRaw<PurchaseAggregate[]>(Prisma.sql`
+    SELECT organization_id AS "organizationId", user_id AS "userId", trigger_event AS "triggerEvent",
+           GROUPING(rule_id) = 1 AS "isTotal", SUM(points) AS "grossPoints",
+           CASE WHEN GROUPING(rule_id) = 1 THEN COUNT(DISTINCT source_reference)
+                ELSE COUNT(*) END AS "count"
+      FROM reward
+     ${purchaseScope(owner, bounds)}
+     GROUP BY organization_id, user_id, trigger_event, GROUPING SETS ((), (rule_id))
+     ORDER BY "isTotal" DESC, "grossPoints" DESC, rule_id
+  `);
+  const summary = { ...owner, triggerEvent: PURCHASE_TRIGGER } as const;
+  if (!rows.length) return { ...summary, grossPoints: 0, orderCount: 0, byRule: [] };
+  assertOwnRewardRows(rows);
+  const [total, ...rules] = rows;
+  if (total?.isTotal !== true || rows.some((row) => row.triggerEvent !== PURCHASE_TRIGGER)) {
+    throw RastaError.forbidden();
+  }
+  const grossPoints = Number(total.grossPoints);
+  const orderCount = Number(total.count);
+  if (!Number.isSafeInteger(grossPoints) || !Number.isSafeInteger(orderCount) || orderCount < 1) {
+    throw RastaError.forbidden();
+  }
+  let points = 0n;
+  let grants = 0n;
+  const byRule = rules.map((row) => {
+    // A rule grants at most once per source. Positive subtotals are bounded
+    // by the checked grand total once the exact sums reconcile.
+    if (
+      row.isTotal !== false ||
+      row.count < 1n ||
+      row.count > total.count ||
+      row.grossPoints < row.count
+    ) {
+      throw RastaError.forbidden();
+    }
+    points += row.grossPoints;
+    grants += row.count;
+    return { grossPoints: Number(row.grossPoints), grantCount: Number(row.count) };
+  });
+  if (points !== total.grossPoints || grants < total.count) throw RastaError.forbidden();
+  return { ...summary, grossPoints, orderCount, byRule };
+}
+
+function rewardReader(): RewardOwner {
+  const organizationId = getOrganizationId();
+  const userId = getContext().userId;
+  if (!userId) throw RastaError.forbidden('This request has no user identity to read rewards for');
+  return { organizationId, userId };
+}
+
+/** Bind every row to the authenticated reader, even if a scoped lookup returned a mixed set. */
+export function assertOwnRewardRows(rows: readonly RewardOwner[]): void {
+  const { organizationId, userId } = rewardReader();
+  if (!Array.isArray(rows)) throw RastaError.forbidden();
+  for (const row of rows) {
+    if (!row || row.organizationId !== organizationId || row.userId !== userId) {
+      throw RastaError.forbidden();
+    }
+  }
+}
+
+/** Check the entire snapshot before releasing any points, journal references or level details. */
+export function assertOwnRewardStanding(
+  { balance, rewards, purchaseSummary }: RewardStanding,
+  triggerEvent?: MyRewardsQuery['triggerEvent'],
+): void {
+  assertOwnRewardRows(rewards);
+  if (triggerEvent === PURCHASE_TRIGGER) {
+    if (purchaseSummary?.triggerEvent !== PURCHASE_TRIGGER) throw RastaError.forbidden();
+    assertOwnRewardRows([purchaseSummary]);
+  } else if (purchaseSummary !== undefined) {
+    throw RastaError.forbidden();
+  }
+  if (triggerEvent !== undefined && rewards.some((row) => row.triggerEvent !== triggerEvent)) {
+    throw RastaError.forbidden();
+  }
+  if (balance === null) return;
+  assertOwnRewardRows([balance]);
+
+  const { levelId, level } = balance;
+  if (levelId === null && level === null) return;
+  if (
+    !levelId ||
+    level?.id !== levelId ||
+    (level.organizationId !== null && level.organizationId !== balance.organizationId)
+  ) {
+    throw RastaError.forbidden();
+  }
+}
+
+/** Reject the whole list before exposing any credit rates or author identities. */
+export function assertVisibleRewardRules(
+  rows: readonly RewardRuleRow[],
+  triggerEvent?: string,
+): void {
+  const organizationId = getOrganizationId();
+  if (!Array.isArray(rows)) throw RastaError.forbidden();
+  for (const row of rows) {
+    if (
+      !row ||
+      (row.organizationId !== null && row.organizationId !== organizationId) ||
+      (triggerEvent !== undefined && row.triggerEvent !== triggerEvent)
+    ) {
+      throw RastaError.forbidden();
+    }
+  }
+}
 
 /**
  * Rewards (docs/10 § 10.8, ADR-033).
@@ -62,12 +296,31 @@ import type { CreateRewardRuleDto, UpdateRewardRuleDto } from './dto';
  */
 @Injectable()
 export class RewardService {
+  readonly moduleEnabled: boolean;
+
+  // The legacy worker subscribes to both fleet and maintenance. Neither is
+  // eligible in this fork. Enabling awards requires approved, scoped sources
+  // and a replay policy for retained events, independent of module selection.
+  get grantsEnabled(): boolean {
+    return false;
+  }
+
+  assertAwardsAvailable(): void {
+    if (!this.grantsEnabled) {
+      throw RastaError.forbidden(
+        'تا زمان تأیید رویدادهای مجاز، اعطای پاداش و تغییر قواعد آن در دسترس نیست.',
+      );
+    }
+  }
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly ledger: LedgerService,
     private readonly wallets: WalletService,
     @Inject(ENV) private readonly env: EconomicEnv,
-  ) {}
+  ) {
+    this.moduleEnabled = env.RASTA_PROVINCE_PROFILE?.modules.includes('rewards') === true;
+  }
 
   // ==========================================================================
   // Granting
@@ -103,6 +356,9 @@ export class RewardService {
      */
     onlyRuleIds?: readonly string[];
   }): Promise<GrantOutcome[]> {
+    // Also covers the separate post-commit settlement hook.
+    if (!this.grantsEnabled) return [];
+
     const userId = input.userId;
     if (!userId) {
       rewardsSkippedTotal.inc({ service: SERVICE_NAME, reason: 'no_actor' });
@@ -524,8 +780,9 @@ export class RewardService {
     organizationId: string,
     triggerEvent: string,
     occurredAt: Date,
-    tx: ExtendedPrismaClient = this.prisma.client,
+    tx?: ExtendedPrismaClient,
   ): Promise<string[]> {
+    if (!this.grantsEnabled) return [];
     const rules = await this.candidateRules(organizationId, triggerEvent, occurredAt, tx);
     return applicableRules(rules as RewardRuleView[], organizationId, triggerEvent, occurredAt)
       .map((rule) => rule.id)
@@ -575,7 +832,12 @@ export class RewardService {
    * response was lost replays this rule, and never creates a second one that
    * would pay for the same fact again (economic audit F1).
    */
-  async createRule(dto: CreateRewardRuleDto, answer: IdempotentAnswer<RewardRuleRow>) {
+  async createRule(
+    dto: CreateRewardRuleDto,
+    answer: IdempotentAnswer<RewardRuleRow>,
+    key?: string,
+  ): Promise<RewardRuleRow> {
+    this.assertAwardsAvailable();
     const actor = getContext().userId ?? SERVICE_NAME;
 
     if (dto.rewardType === 'CASHBACK' && !this.env.ECONOMIC_REWARD_CASHBACK_ENABLED) {
@@ -626,10 +888,20 @@ export class RewardService {
 
     return this.prisma.transaction(async (tx) => {
       await lockRewardConfiguration(tx, 'write');
+      const expected = structuredClone(data);
       const created = await runUnscoped(
         'a reward rule may be platform-wide, which no tenant scope can express',
         () => tx.rewardRule.create({ data }),
       );
+      // Only these two timestamps are generated by the database and Prisma.
+      const { createdAt, updatedAt, ...saved } = created;
+      if (
+        !(createdAt instanceof Date && Number.isFinite(createdAt.getTime())) ||
+        !(updatedAt instanceof Date && Number.isFinite(updatedAt.getTime())) ||
+        !isDeepStrictEqual(structuredClone(saved), expected)
+      ) {
+        throw RastaError.internal('Reward rule creation could not be verified');
+      }
       await runUnscoped('initial status history belongs to the newly created rule', () =>
         tx.rewardRuleStatusHistory.create({
           data: {
@@ -640,10 +912,37 @@ export class RewardService {
           },
         }),
       );
-      await this.recordRuleChange(tx, { rule: created, before: null, actor });
+      await this.recordRuleChange(tx, {
+        rule: created,
+        before: null,
+        actor,
+        ...(key ? { causationId: await this.ruleCause(tx, RULE_ENDPOINT.reward, key) } : {}),
+      });
       await answer.respond(tx, created);
       return created;
     });
+  }
+
+  private async ruleCause(
+    tx: ExtendedPrismaClient,
+    endpoint: typeof RULE_ENDPOINT.reward | typeof RULE_ENDPOINT.update,
+    key: string,
+  ): Promise<string> {
+    const reservation = await tx.idempotencyKey.findUniqueOrThrow({
+      where: {
+        organizationId_endpoint_key: { organizationId: getOrganizationId(), endpoint, key },
+      },
+      select: {
+        organizationId: true,
+        endpoint: true,
+        key: true,
+        claimToken: true,
+        actorHash: true,
+        requestHash: true,
+        canonicalHash: true,
+      },
+    });
+    return rewardChangeCause(reservation);
   }
 
   /**
@@ -657,40 +956,62 @@ export class RewardService {
    * when it is (ADR-033 § 3, as amended). The window only moves forward
    * ({@link nextValidTo}).
    */
-  async updateRule(id: string, dto: UpdateRewardRuleDto) {
+  async updateRule(
+    id: string,
+    dto: UpdateRewardRuleDto,
+    answer: IdempotentAnswer<RewardRuleRow>,
+    key?: string,
+  ): Promise<RewardRuleRow> {
+    this.assertAwardsAvailable();
     const actor = getContext().userId ?? SERVICE_NAME;
 
     return this.prisma.transaction(async (tx) => {
       await lockRewardConfiguration(tx, 'write');
-      const locked = await runUnscoped(
+      const organizationId = getOrganizationId();
+      const [locked] = await runUnscoped(
         'reward rules may be platform-wide',
         () =>
-          tx.$queryRaw<{ id: string }[]>`SELECT id FROM reward_rule WHERE id = ${id} FOR UPDATE`,
+          tx.$queryRaw<Pick<RewardRuleRow, 'id' | 'organizationId'>[]>`
+            SELECT id, organization_id AS "organizationId" FROM reward_rule
+            WHERE id = ${id} AND (organization_id = ${organizationId} OR organization_id IS NULL)
+            FOR UPDATE`,
       );
-      if (locked.length === 0) throw RastaError.notFound('RewardRule', id);
+      if (!locked) throw RastaError.notFound('RewardRule', id);
+      if (
+        locked.id !== id ||
+        (locked.organizationId !== null && locked.organizationId !== organizationId)
+      ) {
+        throw RastaError.internal('Reward rule lock could not be verified');
+      }
 
+      const where = { id, organizationId: locked.organizationId };
       const existing = await runUnscoped('reward rules may be platform-wide', () =>
-        tx.rewardRule.findUniqueOrThrow({ where: { id } }),
+        tx.rewardRule.findUniqueOrThrow({ where }),
       );
+      if (existing.id !== id || existing.organizationId !== locked.organizationId) {
+        throw RastaError.internal('Locked reward rule could not be verified');
+      }
 
       const [clock] = await tx.$queryRaw<
         { at: Date }[]
       >`SELECT (clock_timestamp() AT TIME ZONE 'UTC')::timestamp(3) AS at`;
       if (!clock) throw RastaError.internal('Rule change clock unavailable');
+      const data = {
+        ...(dto.status !== undefined ? { status: dto.status } : {}),
+        ...(dto.validTo !== undefined
+          ? { validTo: nextValidTo(existing, dto.validTo, clock.at) }
+          : {}),
+        ...(dto.label !== undefined ? { label: dto.label } : {}),
+        updatedBy: actor,
+        updatedAt: clock.at,
+      };
+      const expected = structuredClone({ ...existing, ...data });
       const updated = await runUnscoped('reward rules may be platform-wide', () =>
-        tx.rewardRule.update({
-          where: { id },
-          data: {
-            ...(dto.status !== undefined ? { status: dto.status } : {}),
-            ...(dto.validTo !== undefined
-              ? { validTo: nextValidTo(existing, dto.validTo, clock.at) }
-              : {}),
-            ...(dto.label !== undefined ? { label: dto.label } : {}),
-            updatedBy: actor,
-            updatedAt: clock.at,
-          },
-        }),
+        tx.rewardRule.update({ where, data }),
       );
+      if (!isDeepStrictEqual(structuredClone(updated), expected)) {
+        throw RastaError.internal('Reward rule update could not be verified');
+      }
 
       if (updated.status !== existing.status) {
         await runUnscoped('append a status transition under the rule lock', () =>
@@ -699,7 +1020,13 @@ export class RewardService {
           }),
         );
       }
-      await this.recordRuleChange(tx, { rule: updated, before: existing, actor });
+      await this.recordRuleChange(tx, {
+        rule: updated,
+        before: existing,
+        actor,
+        ...(key ? { causationId: await this.ruleCause(tx, RULE_ENDPOINT.update, key) } : {}),
+      });
+      await answer.respond(tx, updated);
       return updated;
     });
   }
@@ -712,11 +1039,17 @@ export class RewardService {
    */
   private async recordRuleChange(
     tx: ExtendedPrismaClient,
-    input: { rule: RewardRuleRow; before: RewardRuleRow | null; actor: string },
+    input: {
+      rule: RewardRuleRow;
+      before: RewardRuleRow | null;
+      actor: string;
+      causationId?: string;
+    },
   ): Promise<void> {
     await this.ledger.enqueue(tx, {
       eventName: ECONOMIC_EVENTS.REWARD_RULE_CHANGED,
       aggregateId: input.rule.id,
+      ...(input.causationId ? { causationId: input.causationId } : {}),
       organizationId: input.rule.organizationId ?? getOrganizationId(),
       payload: {
         ruleId: input.rule.id,
@@ -729,24 +1062,107 @@ export class RewardService {
     });
   }
 
-  listRules(triggerEvent?: string) {
+  async listRules(triggerEvent?: string): Promise<RewardRuleRow[]> {
+    if (!this.moduleEnabled) throw RastaError.forbidden();
     const organizationId = getOrganizationId();
-    return runUnscoped(
+    const rows = await runUnscoped(
       'a tenant sees platform-wide rules and its own; the OR below is the scope',
       () =>
         this.prisma.client.rewardRule.findMany({
           where: {
-            ...(triggerEvent ? { triggerEvent } : {}),
+            ...(triggerEvent !== undefined ? { triggerEvent } : {}),
             OR: [{ organizationId: null }, { organizationId }],
           },
           orderBy: [{ triggerEvent: 'asc' }, { validFrom: 'desc' }],
         }),
     );
+    assertVisibleRewardRules(rows, triggerEvent);
+    return rows;
   }
 
   // ==========================================================================
   // Reads
   // ==========================================================================
+
+  standingReader(): RewardOwner {
+    if (this.moduleEnabled !== true) throw RastaError.forbidden();
+    return rewardReader();
+  }
+
+  // One owned grant opens the existing detail read, independent of list filters or cursors.
+  async lookupPurchase(orderId: string): Promise<PurchaseLookup> {
+    const scope = this.standingReader();
+    const anchor = await this.prisma.client.reward.findFirst({
+      where: { ...scope, triggerEvent: PURCHASE_TRIGGER, sourceReference: orderId },
+      orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+      select: purchaseIdentity,
+    });
+    const matches =
+      anchor &&
+      anchor.organizationId === scope.organizationId &&
+      anchor.userId === scope.userId &&
+      anchor.triggerEvent === PURCHASE_TRIGGER &&
+      anchor.sourceReference === orderId;
+    return { ...scope, grantId: matches ? anchor.id : null };
+  }
+
+  // Resolve the private order from an owned grant, never from a caller-supplied source.
+  async myPurchase(grantId: string): Promise<PurchaseDetail> {
+    const scope = this.standingReader();
+    const history = { ...scope, triggerEvent: PURCHASE_TRIGGER };
+    return this.prisma.client.$transaction(
+      async (tx) => {
+        const anchor = await tx.reward.findFirst({
+          where: { ...history, id: grantId },
+          select: purchaseIdentity,
+        });
+        if (
+          !anchor ||
+          anchor.id !== grantId ||
+          anchor.organizationId !== scope.organizationId ||
+          anchor.userId !== scope.userId ||
+          anchor.triggerEvent !== PURCHASE_TRIGGER ||
+          !anchor.sourceReference ||
+          /\s/u.test(anchor.sourceReference)
+        ) {
+          throw RastaError.validation(
+            [{ path: 'grantId', message: 'Invalid purchase grant' }],
+            'Invalid purchase grant',
+          );
+        }
+        const rows = await tx.reward.findMany({
+          where: { ...history, sourceReference: anchor.sourceReference },
+          orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+          select: { ...purchaseIdentity, points: true, grantedAt: true },
+        });
+        const balance = await tx.rewardBalance.findUnique({
+          where: { organizationId_userId: scope },
+          select: { organizationId: true, userId: true, totalPoints: true },
+        });
+        if (!balance) throw RastaError.forbidden();
+        assertOwnRewardRows([balance, ...rows]);
+        const ids = new Set(rows.map((row) => row.id));
+        if (!ids.has(grantId) || ids.size !== rows.length) throw RastaError.forbidden();
+        let grossPoints = 0;
+        const grants = rows.map<PurchaseDetail['grants'][number]>(
+          ({ id, triggerEvent, sourceReference, points, grantedAt }) => {
+            if (
+              triggerEvent !== PURCHASE_TRIGGER ||
+              sourceReference !== anchor.sourceReference ||
+              !Number.isSafeInteger(points) ||
+              points <= 0
+            )
+              throw RastaError.forbidden();
+            grossPoints += points;
+            return { ...scope, id, triggerEvent, points, grantedAt: grantedAt.toISOString() };
+          },
+        );
+        if (!Number.isSafeInteger(grossPoints)) throw RastaError.forbidden();
+        return { ...scope, totalPoints: balance.totalPoints, grossPoints, grants };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
+  }
 
   /**
    * `GET /v1/rewards/me` — the caller's own points, level and recent grants.
@@ -756,25 +1172,105 @@ export class RewardService {
    * data about a person, and nothing in the product document asks for it to be
    * visible to anyone else.
    */
-  async myRewards(limit: number) {
-    const organizationId = getOrganizationId();
-    const userId = getContext().userId;
-    if (!userId) {
-      throw RastaError.forbidden('This request has no user identity to read rewards for');
-    }
-
-    const balance = await this.prisma.client.rewardBalance.findUnique({
-      where: { organizationId_userId: { organizationId, userId } },
-      include: { level: true },
-    });
-
-    const rewards = await this.prisma.client.reward.findMany({
-      where: { organizationId, userId },
-      orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-      take: limit,
-    });
-
-    return { balance, rewards };
+  async myRewards(
+    limit: number,
+    cursor?: string,
+    triggerEvent?: MyRewardsQuery['triggerEvent'],
+    range: Pick<MyRewardsQuery, 'grantedFrom' | 'grantedThrough'> = {},
+  ): Promise<RewardStanding> {
+    const scope = this.standingReader();
+    const bounds: GrantBounds = {};
+    if (range.grantedFrom) bounds.gte = grantBoundary(range.grantedFrom, 'start');
+    if (range.grantedThrough) bounds.lt = grantBoundary(range.grantedThrough, 'end');
+    const history = {
+      ...scope,
+      ...(triggerEvent ? { triggerEvent } : {}),
+      ...(bounds.gte || bounds.lt ? { grantedAt: bounds } : {}),
+    };
+    // A grant committed between reads must never appear against an older balance.
+    return this.prisma.client.$transaction(
+      async (tx) => {
+        const boundary = await resolveCursor(cursor, async (id) => {
+          const row = await tx.reward.findFirst({
+            where: { ...history, id },
+            select: {
+              id: true,
+              organizationId: true,
+              userId: true,
+              grantedAt: true,
+              triggerEvent: true,
+            },
+          });
+          if (
+            !row ||
+            row.id !== id ||
+            row.organizationId !== scope.organizationId ||
+            row.userId !== scope.userId ||
+            !inGrantRange(row.grantedAt, bounds) ||
+            (triggerEvent !== undefined && row.triggerEvent !== triggerEvent)
+          ) {
+            return null;
+          }
+          return { id: row.id, at: row.grantedAt };
+        });
+        const balance = await tx.rewardBalance.findUnique({
+          where: { organizationId_userId: scope },
+        });
+        // The legacy FK binds only the level ID. Never load a private ladder from another tenant.
+        const level = balance?.levelId
+          ? await tx.rewardLevel.findFirst({
+              where: {
+                id: balance.levelId,
+                OR: [{ organizationId: null }, { organizationId: scope.organizationId }],
+              },
+              select: { id: true, organizationId: true, name: true, rank: true, minPoints: true },
+            })
+          : null;
+        const heads =
+          triggerEvent === PURCHASE_TRIGGER
+            ? await purchaseHeads(tx, scope, bounds, boundary, limit)
+            : undefined;
+        const page = heads?.slice(0, limit);
+        const rewards = await tx.reward.findMany({
+          where: page
+            ? { ...history, sourceReference: { in: page.map((row) => row.sourceReference) } }
+            : { ...history, ...(boundary ? after('grantedAt', boundary) : {}) },
+          orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+          ...(page ? {} : { take: limit + 1 }),
+        });
+        if (rewards.some((row) => !inGrantRange(row.grantedAt, bounds)))
+          throw RastaError.forbidden();
+        if (page) {
+          const first = new Map<string, string>();
+          for (const row of rewards) {
+            if (!first.has(row.sourceReference)) first.set(row.sourceReference, row.id);
+          }
+          if (
+            first.size !== page.length ||
+            page.some((row) => first.get(row.sourceReference) !== row.id)
+          ) {
+            throw RastaError.forbidden();
+          }
+        }
+        const units = heads ?? rewards;
+        const hasMore = units.length > limit;
+        const standing = {
+          balance: balance === null ? null : { ...balance, level },
+          ...(triggerEvent === PURCHASE_TRIGGER
+            ? { purchaseSummary: await purchaseTotals(tx, scope, bounds) }
+            : {}),
+          rewards,
+          hasMore,
+        };
+        assertOwnRewardStanding(standing, triggerEvent);
+        return {
+          ...standing,
+          rewards: page ? rewards : rewards.slice(0, limit),
+          ...(hasMore ? { nextCursor: units[limit - 1]?.id } : {}),
+        };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
   }
 }
 

@@ -1,0 +1,423 @@
+import { createHmac } from 'node:crypto';
+import { Logger, VersioningType, type INestApplication } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import { AllExceptionsFilter, RolesGuard } from '@rasta/nest-common';
+import { insuranceComparisonSchema } from '@rasta/contracts/dist/common/insurance-quotes';
+import { attemptDelegate } from '../../test/insurance-attempt-store';
+import { recordTestContext } from '../../test/record-context';
+import { AssetController } from '../asset/asset.controller';
+import { AssetRepository } from '../asset/asset.repository';
+import { AssetService } from '../asset/asset.service';
+import { IdempotencyStore } from '../asset/idempotency';
+import { assetEnvSchema } from '../config/env';
+import { ClaimService } from './claim.service';
+import { FixtureInsuranceComparison, insuranceQuoteResponseSchema } from './insurance-quotes';
+import { createInsuranceService, InsuranceService } from './insurance.service';
+import { FixtureNewSaleProvider } from './new-sale-issuance';
+import { countsForCurrentOwner, DEFAULT_TRANSFER_INSURANCE_POLICY } from './ownership';
+import { simulationResponseSchema } from './renewal-issuance';
+
+const assetId = 'AST_01J00000000000000000000000';
+const path = `/v1/assets/${assetId}/insurance-simulations`;
+const key = 'sample-simulation-key';
+const now = new Date('2028-02-28T15:00:00Z');
+const quotes = new FixtureInsuranceComparison();
+const { window, offers } = quotes.compare(now);
+const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.sampleA };
+const enabled = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(
+  '{"provinceId":"sample","modules":["insurance"]}',
+);
+
+describe('POST insurance-simulations', () => {
+  let app: INestApplication;
+  let insurance: InsuranceService;
+  let attempts: ReturnType<typeof attemptDelegate>;
+  const findFirst = jest.fn();
+  const writePolicy = jest.fn();
+  const publish = jest.fn();
+  const transaction = jest.fn();
+  const repository = {
+    get client() {
+      return {
+        asset: { findFirst },
+        idempotencyKey: attempts,
+        insurancePolicy: { create: writePolicy },
+        outboxMessage: { create: publish },
+      };
+    },
+    transaction,
+    enqueueEvent: publish,
+  } as unknown as AssetRepository;
+  const simulate = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
+  const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+
+  function service(profile: typeof enabled): InsuranceService {
+    return createInsuranceService(
+      repository,
+      {
+        policyCountsForCurrentOwner: (
+          generation: number,
+          row: Parameters<typeof countsForCurrentOwner>[0],
+        ) => countsForCurrentOwner(row, generation, DEFAULT_TRANSFER_INSURANCE_POLICY),
+      } as unknown as AssetService,
+      {
+        EXPIRY_WARNING_DAYS: 30,
+        RASTA_PROVINCE_PROFILE: profile,
+      },
+    );
+  }
+
+  function post(): request.Test {
+    return request(app.getHttpServer()).post(path).set('Idempotency-Key', key);
+  }
+
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({
+      controllers: [AssetController],
+      providers: [
+        { provide: AssetRepository, useValue: repository },
+        { provide: AssetService, useValue: {} },
+        {
+          provide: InsuranceService,
+          useValue: {
+            compareQuotes: (...args: Parameters<InsuranceService['compareQuotes']>) =>
+              insurance.compareQuotes(...args),
+            simulateNewSale: (...args: Parameters<InsuranceService['simulateNewSale']>) =>
+              insurance.simulateNewSale(...args),
+          },
+        },
+        { provide: ClaimService, useValue: {} },
+        { provide: IdempotencyStore, useValue: {} },
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication();
+    app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+    app.use(recordTestContext);
+    app.useGlobalGuards(new RolesGuard(new Reflector()));
+    const logger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
+    app.useGlobalFilters(new AllExceptionsFilter(logger as never));
+    await app.init();
+  });
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    jest.useFakeTimers({
+      now,
+      doNotFake: [
+        'nextTick',
+        'setImmediate',
+        'clearImmediate',
+        'setTimeout',
+        'clearTimeout',
+        'performance',
+        'hrtime',
+        'queueMicrotask',
+      ],
+    });
+    findFirst.mockImplementation(({ where }) =>
+      where.organizationId === 'org-a' && where.id === assetId && where.deletedAt === null
+        ? { organizationId: 'org-a', status: 'ACTIVE' }
+        : null,
+    );
+    attempts = attemptDelegate();
+    jest.spyOn(attempts, 'findFirst');
+    jest.spyOn(attempts, 'createMany');
+    jest.spyOn(attempts, 'updateMany');
+    insurance = service(enabled);
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+    expect(transaction).not.toHaveBeenCalled();
+    expect(writePolicy).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  afterAll(async () => {
+    jest.restoreAllMocks();
+    await app.close();
+  });
+
+  describe('bound renewal', () => {
+    const renewalPolicyId = 'INS_01J0000000000000000000000A';
+    const token = 'fixture-caller';
+    const asset = {
+      organizationId: 'org-a',
+      status: 'ACTIVE',
+      ownershipGeneration: 7,
+      transfers: Array.from({ length: 7 }, (_, index) => ({ id: `private-transfer-${index}` })),
+      policies: [
+        {
+          id: renewalPolicyId,
+          assetId,
+          organizationId: 'org-a',
+          ownershipGeneration: 7,
+          status: 'ACTIVE',
+          coverage: 'THIRD_PARTY',
+          deletedAt: null,
+          validFrom: new Date('2027-03-01T00:00:00Z'),
+          validTo: new Date('2028-03-01T00:00:00Z'),
+        },
+      ],
+    };
+    const returned = {
+      ...asset,
+      ownershipGeneration: 9,
+      transfers: [...asset.transfers, { id: 'moved' }, { id: 'returned' }],
+    };
+    const quotePath = `/v1/assets/${assetId}/insurance-quotes`;
+    const submit = () => post().set('Authorization', `Bearer ${token}`);
+    async function review() {
+      findFirst.mockImplementation(({ where }) =>
+        where.organizationId === asset.organizationId &&
+        where.id === assetId &&
+        where.deletedAt === null
+          ? asset
+          : null,
+      );
+      const response = await request(app.getHttpServer())
+        .get(quotePath)
+        .query({ renewalPolicyId, bindOwnership: 'true' })
+        .expect(200);
+      const quote = insuranceQuoteResponseSchema.parse(response.body);
+      expect(quote.ownershipBinding).toMatch(/^[\w-]{43}$/);
+      expect(response.body).not.toHaveProperty('ownershipGeneration');
+      expect(response.text).not.toContain('private-transfer');
+      expect(findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          select: expect.objectContaining({
+            transfers: {
+              where: { organizationId: 'org-a', assetId },
+              select: { id: true },
+              orderBy: { id: 'asc' },
+            },
+          }),
+        }),
+      );
+      return {
+        operation: 'RENEWAL_SIMULATION',
+        receipt: 'BOUND_V1',
+        renewalPolicyId,
+        ownershipBinding: quote.ownershipBinding,
+        selection: { ...selection, window: quote.window, offer: quote.offers.sampleA },
+      };
+    }
+
+    it('rechecks the scoped quote and returns one bound receipt on retry and status', async () => {
+      const body = await review();
+      insurance = service(enabled);
+      const { window, offer, sample } = body.selection;
+      if (offer.status !== 'AVAILABLE') throw new Error('Missing fixture');
+      const result = simulationResponseSchema.parse((await submit().send(body).expect(200)).body);
+      if (result.status !== 'SIMULATED') throw new Error('Missing receipt');
+      const proof = createHmac('sha256', token)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-simulation:v1',
+            'org-a',
+            assetId,
+            key,
+            result.reference,
+            sample,
+            window.coverage,
+            window.validFrom,
+            window.validTo,
+            offer.currency,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+            renewalPolicyId,
+            body.ownershipBinding,
+          ]),
+        )
+        .digest('base64url');
+      expect(result).toEqual({
+        status: 'SIMULATED',
+        reference: result.reference,
+        receiptProof: proof,
+      });
+      await submit().send(body).expect(200, result);
+      await submit()
+        .send({ ...body, operation: 'RENEWAL_STATUS' })
+        .expect(200, result);
+      findFirst.mockResolvedValue(returned);
+      await submit().send(body).expect(404);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(audit.mock.calls)).not.toContain(body.ownershipBinding);
+    });
+
+    it('rejects mixed, unscoped or stale commands before dispatch', async () => {
+      const body = await review();
+      await request(app.getHttpServer())
+        .get(quotePath)
+        .query({ bindOwnership: 'true' })
+        .expect(400);
+      await post().send(body).expect(401);
+      await submit().set('test-role', 'DRIVER').send(body).expect(403);
+      await submit().set('test-org', 'org-b').send(body).expect(404);
+      await submit().set('test-user', 'another').send(body).expect(404);
+      await submit()
+        .send({ ...body, ownershipGeneration: 7 })
+        .expect(400);
+      await submit()
+        .send({ ...body, receipt: undefined })
+        .expect(400);
+      await submit()
+        .send({
+          ...body,
+          selection: { ...body.selection, offer: { ...body.selection.offer, premiumMinor: '1' } },
+        })
+        .expect(422);
+      expect(attempts.createMany).not.toHaveBeenCalled();
+      findFirst.mockResolvedValueOnce({ ...asset, ownershipGeneration: 9 });
+      await submit().send(body).expect(404);
+      findFirst.mockResolvedValueOnce(asset).mockResolvedValue(returned);
+      await submit().send(body).expect(404);
+      expect(simulate).not.toHaveBeenCalled();
+    });
+  });
+
+  it('replays one receipt across concurrent requests and a restart without policy or payment effects', async () => {
+    const response = await request(app.getHttpServer())
+      .get(`/v1/assets/${assetId}/insurance-quotes`)
+      .expect(200);
+    const comparison = insuranceComparisonSchema.parse(response.body);
+    const body = {
+      selection: { ...selection, window: comparison.window, offer: comparison.offers.sampleA },
+    };
+    const submit = () => post().send(body).expect(200).expect('Cache-Control', 'private, no-store');
+    const [first, retry] = await Promise.all([submit(), submit()]);
+    expect(first.body).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
+    expect(retry.body).toEqual(first.body);
+    insurance = service(enabled);
+    expect((await submit()).body).toEqual(first.body);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledWith(expect.stringMatching(/^[a-f0-9]{64}$/));
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledWith({
+      action: 'insurance.new-sale.simulation',
+      userId: 'user-sample',
+      organizationId: 'org-a',
+      assetId,
+      requestId: 'req-sample',
+      correlationId: 'corr-sample',
+      status: 'SIMULATED',
+    });
+  });
+
+  it.each(['sampleA', 'sampleB'] as const)(
+    'binds a confirmed %s receipt to the authenticated request on replay',
+    async (sample) => {
+      const offer = offers[sample];
+      if (offer.status !== 'AVAILABLE') throw new Error('Expected available fixture');
+      const reviewed = { ...selection, sample, offer };
+      const body = { selection: reviewed, receipt: 'BOUND_V1' };
+      const token = 'sample-credential';
+      const submit = () => post().set('Authorization', `Bearer ${token}`).send(body).expect(200);
+      await post().send(body).expect(401);
+      await post()
+        .set('Authorization', `Bearer ${token}`)
+        .set('test-org', 'org-b')
+        .send(body)
+        .expect(404);
+      expect(simulate).not.toHaveBeenCalled();
+      const result = simulationResponseSchema.parse((await submit()).body);
+      if (result.status !== 'SIMULATED') throw new Error('Missing fixture result');
+      const proof = createHmac('sha256', token)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-simulation:v1',
+            'org-a',
+            assetId,
+            key,
+            result.reference,
+            sample,
+            window.coverage,
+            window.validFrom,
+            window.validTo,
+            offer.currency,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+          ]),
+        )
+        .digest('base64url');
+      expect(result).toHaveProperty('receiptProof', proof);
+      expect((await submit()).body).toEqual(result);
+      await post()
+        .send({ selection: reviewed })
+        .expect(200, { status: result.status, reference: result.reference });
+      expect(simulate).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('rejects altered prices and expired windows without consuming the key', async () => {
+    const offer = { ...selection.offer, premiumMinor: '9999999999' };
+    const stale = quotes.compare(new Date('2028-02-27T15:00:00Z'));
+    const changed = await post()
+      .send({ selection: { ...selection, offer } })
+      .expect(422);
+    expect(changed.text).not.toContain(offer.premiumMinor);
+    await post()
+      .send({ selection: { ...selection, window: stale.window } })
+      .expect(422);
+    expect(attempts.createMany).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+    await post().send({ selection }).expect(200);
+  });
+
+  it('requires a valid key and only the reviewed new-sale terms', async () => {
+    await request(app.getHttpServer()).post(path).send({ selection }).expect(400);
+    await post().set('Idempotency-Key', 'short').send({ selection }).expect(400);
+    await post().set('Idempotency-Key', 'x'.repeat(256)).send({ selection }).expect(400);
+    await post()
+      .send({ selection: { ...selection, kind: 'AUTO' } })
+      .expect(400);
+    await post().send({ selection, organizationId: 'org-b' }).expect(400);
+    await post().query({ renewalPolicyId: 'other' }).send({ selection }).expect(400);
+    const offer = { ...selection.offer, premiumMinor: 123 };
+    await post()
+      .send({ selection: { ...selection, offer } })
+      .expect(400);
+    expect(findFirst).not.toHaveBeenCalled();
+    expect(attempts.findFirst).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
+  it('checks role, module and current organization before any receipt lookup', async () => {
+    await post().set('test-role', 'DRIVER').send({ selection }).expect(403);
+    insurance = service(undefined);
+    await post().send({ selection }).expect(403);
+    expect(findFirst).not.toHaveBeenCalled();
+    insurance = service(enabled);
+    await post().set('test-org', 'org-b').send({ selection }).expect(404);
+    expect(attempts.findFirst).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+    await post().send({ selection }).expect(200);
+    jest.mocked(attempts.findFirst).mockClear();
+    findFirst.mockResolvedValue(null);
+    await post().send({ selection }).expect(404);
+    expect(attempts.findFirst).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds a key to the actor and exact offer', async () => {
+    await post().send({ selection }).expect(200);
+    await post().set('test-user', 'another').send({ selection }).expect(409);
+    await post()
+      .send({ selection: { ...selection, sample: 'sampleB', offer: offers.sampleB } })
+      .expect(409);
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an uncertain dispatch unverified and never sends it again', async () => {
+    simulate.mockRejectedValueOnce(new Error('private fixture detail'));
+    await post()
+      .set('Authorization', 'Bearer sample-credential')
+      .send({ selection, receipt: 'BOUND_V1' })
+      .expect(200, { status: 'UNVERIFIED' });
+    await post().send({ selection }).expect(200, { status: 'UNVERIFIED' });
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+});

@@ -71,7 +71,7 @@ describe('a retried saga activity answers what its first attempt answered (D-053
     asActor({ organizationId: org.other, roles: ['SYSTEM_ADMIN'], userId: 'USR-RPL-OPS' }, fn);
 
   /** An economic-service stub that counts what it was asked, per method. */
-  function stubEconomic(settle: () => Promise<unknown> = async () => SETTLED) {
+  function stubEconomic(settle: () => Promise<typeof SETTLED> = async () => SETTLED) {
     const calls: string[] = [];
     const method = (name: string, answer: () => Promise<unknown>) => async (): Promise<unknown> => {
       // Asserted so a call can never leave without the buyer's tenant.
@@ -84,7 +84,13 @@ describe('a retried saga activity answers what its first attempt answered (D-053
       // economic-service with the D-150 rule, which the row's proof needs (FU-233).
       requiresOrderHoldDeadline: async () => true,
       authoriseSettlement: method('authoriseSettlement', async () => undefined),
-      settle: method('settle', settle),
+      settle: ({ transactionId }: { transactionId: string }) =>
+        method('settle', async () => ({
+          ...(await settle()),
+          transactionId,
+          grossAmountMinor: '500000',
+          currency: 'IRR',
+        }))(),
       refund: method('refund', async () => undefined),
       cancel: method('cancel', async () => undefined),
       dispute: method('dispute', async () => ({ disputeId: 'TXD_STUB' })),
@@ -98,6 +104,10 @@ describe('a retried saga activity answers what its first attempt answered (D-053
         return {
           id: input.transactionId,
           organizationId: org.buyer,
+          counterpartyOrganizationId: org.supplier,
+          grossAmountMinor: '500000',
+          currency: 'IRR',
+          sourceType: 'ORDER',
           transactionType: 'MARKETPLACE_ORDER',
           status: 'HELD',
           heldProven: true,
@@ -258,7 +268,12 @@ describe('a retried saga activity answers what its first attempt answered (D-053
             settledAt: new Date().toISOString(),
           };
         });
-        return SETTLED;
+        return {
+          ...SETTLED,
+          transactionId: obligation.id,
+          grossAmountMinor: '500000',
+          currency: 'IRR',
+        };
       },
       refund: async () => move('refund', ['HELD', 'PENDING_SETTLEMENT', 'DISPUTED'], 'REFUNDED'),
       readObligation: async (input: { orderId: string; transactionId: string }) => {
@@ -280,6 +295,7 @@ describe('a retried saga activity answers what its first attempt answered (D-053
           netAmountMinor: obligation.netAmountMinor,
           currency: 'IRR',
           sourceReference: obligation.orderId,
+          sourceType: 'ORDER',
           disputedAt: obligation.disputedAt,
           disputeReason: obligation.disputeReason,
           ...(obligation.disputeResolution === undefined
@@ -431,7 +447,8 @@ describe('a retried saga activity answers what its first attempt answered (D-053
             });
             const row = await rowOf(orderId);
             expect(row.status).toBe('RECEIPT_CONFIRMED');
-            expect(row.reminderCount).toBe(chain + 1);
+            // Receipt already confirmed: neither activity order can count a reminder.
+            expect(row.reminderCount).toBe(0);
             expect(await eventsOf(orderId, 'ORDER_SETTLEMENT_STARTED')).toBe(chain + 1);
             expect(await eventsOf(orderId, 'ORDER_SETTLEMENT_FAILED')).toBe(chain + 1);
           }
@@ -636,22 +653,44 @@ describe('a retried saga activity answers what its first attempt answered (D-053
     it('counts a reminder once, however many attempts it took', async () => {
       const { orderId, saga } = await held();
 
-      await saga.run(4, 1, (a) => a.recordReminder(orderId));
-      await saga.run(4, 2, (a) => a.recordReminder(orderId));
+      await expect(saga.run(4, 1, (a) => a.recordReminder(orderId, 'FUNDS_HELD'))).resolves.toBe(
+        true,
+      );
+      await asSupplier(() => wiring.orders.confirm(orderId));
+      await expect(saga.run(4, 2, (a) => a.recordReminder(orderId, 'FUNDS_HELD'))).resolves.toBe(
+        true,
+      );
 
       const row = await rowOf(orderId);
       expect(row.reminderCount).toBe(1);
       expect((await historyOf(orderId)).filter((h) => h.kind === 'REMINDER')).toHaveLength(1);
     });
 
+    it('skips an obsolete hold reminder after confirmation, including the retry', async () => {
+      const { orderId, saga } = await held();
+      await asSupplier(() => wiring.orders.confirm(orderId));
+
+      for (const attempt of [1, 2]) {
+        await expect(
+          saga.run(4, attempt, (a) => a.recordReminder(orderId, 'FUNDS_HELD')),
+        ).resolves.toBe(false);
+      }
+      expect((await rowOf(orderId)).reminderCount).toBe(0);
+      expect((await historyOf(orderId)).filter((h) => h.kind === 'REMINDER')).toHaveLength(0);
+      await expect(saga.run(5, 1, (a) => a.recordReminder(orderId, 'CONFIRMED'))).resolves.toBe(
+        true,
+      );
+      expect((await rowOf(orderId)).reminderCount).toBe(1);
+    });
+
     it('counts the next reminder: another scheduled activity', async () => {
       const { orderId, saga } = await held();
 
-      await saga.run(4, 1, (a) => a.recordReminder(orderId));
-      await saga.run(4, 2, (a) => a.recordReminder(orderId));
+      await saga.run(4, 1, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
+      await saga.run(4, 2, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
       // The next reminder is scheduled a reminder interval later: a day at least.
       saga.schedule(6, Date.now() + DAY_MS);
-      await saga.run(6, 1, (a) => a.recordReminder(orderId));
+      await saga.run(6, 1, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
 
       expect((await rowOf(orderId)).reminderCount).toBe(2);
       expect((await historyOf(orderId)).filter((h) => h.kind === 'REMINDER')).toHaveLength(2);
@@ -663,11 +702,13 @@ describe('a retried saga activity answers what its first attempt answered (D-053
     // steps are its own decisions, not replays of the old run's.
     const { orderId } = await held();
 
-    await sagaRun(orderId, stubEconomic().economic).run(4, 1, (a) => a.recordReminder(orderId));
+    await sagaRun(orderId, stubEconomic().economic).run(4, 1, (a) =>
+      a.recordReminder(orderId, 'FUNDS_HELD'),
+    );
     // The new run's reminder comes a window after it began waiting again.
     const reset = sagaRun(orderId, stubEconomic().economic);
     reset.schedule(4, Date.now() + DAY_MS);
-    await reset.run(4, 1, (a) => a.recordReminder(orderId));
+    await reset.run(4, 1, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
 
     expect((await rowOf(orderId)).reminderCount).toBe(2);
   });
@@ -716,14 +757,13 @@ describe('a retried saga activity answers what its first attempt answered (D-053
       });
       expect(econ.obligation.status).toBe('SETTLED');
 
-      // Refused SETTLED -> SETTLED, then read back: the one settlement this
-      // transaction has, with its commission and net.
+      // Recover the settlement with its commission and net before another send.
       const retried = await saga.run(6, 2, (a) => a.settle(orderId, transactionId));
       expect(retried).toEqual(SETTLED);
       await expect(saga.run(6, 3, (a) => a.settle(orderId, transactionId))).resolves.toEqual(
         SETTLED,
       );
-      expect(econ.calls.filter((c) => c === 'settle')).toHaveLength(2);
+      expect(econ.calls.filter((c) => c === 'settle')).toHaveLength(1);
       // The hold's funding check, and the settlement's read back.
       expect(econ.calls.filter((c) => c === 'readObligation')).toHaveLength(2);
 
@@ -754,9 +794,9 @@ describe('a retried saga activity answers what its first attempt answered (D-053
       econ.obligation.status = 'SETTLED';
 
       // The saga names a transaction economic-service does not hold for this
-      // order: the read answers nothing, and the refusal stands.
+      // order. The unverified read leaves the call open.
       await expect(saga.run(6, 1, (a) => a.settle(orderId, `TXN_${ulid()}`))).rejects.toMatchObject(
-        { type: 'INVALID_STATE_TRANSITION' },
+        { type: 'RECONCILIATION_READ_FAILED' },
       );
       expect(await recordsOf(orderId)).not.toContainEqual({ activity: 'settle' });
     });
@@ -1390,10 +1430,10 @@ describe('a retried saga activity answers what its first attempt answered (D-053
 
     it('a reminder counted by an older worker is not counted again', async () => {
       const { orderId, saga } = await held();
-      await saga.run(4, 1, (a) => a.recordReminder(orderId));
+      await saga.run(4, 1, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
       await forgetRecords(orderId);
 
-      await saga.run(4, 2, (a) => a.recordReminder(orderId));
+      await saga.run(4, 2, (a) => a.recordReminder(orderId, 'FUNDS_HELD'));
 
       expect((await rowOf(orderId)).reminderCount).toBe(1);
       expect((await historyOf(orderId)).filter((h) => h.kind === 'REMINDER')).toHaveLength(1);

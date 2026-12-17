@@ -1,6 +1,19 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import {
+  ID_PREFIXES,
+  MAX_AMOUNT_MINOR,
+  MIN_SIGNED_AMOUNT_MINOR,
+  amountMinorSchema,
+  prefixedIdSchema,
+  seedIdSchema,
+  signedAmountMinorSchema,
+  topUpReceiptMessage,
+  topUpReceiptProof,
+} from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
-import { tenantCredential } from './session-organization';
+import { financialReader, transactionIdentity } from './financial-read';
+import { actingOrganizationId, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { renderableDate } from './instant';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
@@ -18,19 +31,41 @@ import type { ReadResult } from './assets';
  * through the payment provider (`docs/06 § 6.10`); there is no endpoint that
  * conjures a balance, and this module does not pretend otherwise.
  *
- * **This MVP moves no real money** (`CLAUDE.md`, ADR-024). `provider()` below
- * reads the disclosure `economic-service` itself publishes — the UI shows
- * that sentence rather than writing its own, so the two can never disagree.
+ * **This MVP moves no real money** (ADR-024). The page and the submit action
+ * both require the simulated provider disclosed by economic-service.
  */
 
-const walletSchema = z.object({
-  id: z.string(),
+const walletIdSchema = seedIdSchema(ID_PREFIXES.wallet);
+
+// Bound the input before converting it to bigint, including on malformed reads.
+const boundedMinor = z
+  .string()
+  .max(MAX_AMOUNT_MINOR.toString().length, { abort: true })
+  .regex(/^(0|[1-9]\d*)$/, { abort: true })
+  .pipe(amountMinorSchema);
+const boundedPositiveMinor = boundedMinor.refine((value) => value !== '0');
+const boundedSignedMinor = z
+  .string()
+  .max(MIN_SIGNED_AMOUNT_MINOR.toString().length, { abort: true })
+  .pipe(signedAmountMinorSchema);
+
+const balancesSchema = z
+  .object({
+    ledgerBalanceMinor: boundedMinor,
+    pendingBalanceMinor: boundedMinor,
+    availableBalanceMinor: boundedMinor,
+  })
+  .refine(
+    ({ ledgerBalanceMinor, pendingBalanceMinor, availableBalanceMinor }) =>
+      BigInt(ledgerBalanceMinor) === BigInt(pendingBalanceMinor) + BigInt(availableBalanceMinor),
+    { when: ({ issues }) => issues.length === 0 },
+  );
+
+const walletSchema = balancesSchema.safeExtend({
+  id: walletIdSchema,
   organizationId: z.string(),
-  currency: z.string(),
+  currency: z.literal(IRR.code),
   status: z.string(),
-  ledgerBalanceMinor: z.string(),
-  pendingBalanceMinor: z.string(),
-  availableBalanceMinor: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -39,9 +74,9 @@ export type Wallet = z.infer<typeof walletSchema>;
 
 const holdSchema = z.object({
   id: z.string(),
-  walletId: z.string(),
-  amountMinor: z.string(),
-  currency: z.string(),
+  walletId: walletIdSchema,
+  amountMinor: boundedPositiveMinor,
+  currency: z.literal(IRR.code),
   status: z.string(),
   reference: z.string(),
   referenceType: z.string(),
@@ -58,26 +93,20 @@ const holdsPageSchema = z.object({
 
 export type HoldsPage = z.infer<typeof holdsPageSchema>;
 
-const transactionSchema = z.object({
-  id: z.string(),
-  transactionType: z.string(),
+const transactionSchema = transactionIdentity.extend({
   status: z.string(),
   /** Whether HELD is proven (`presentTransactionStatus`). Absent from an older service: not proven. */
   heldProven: z.boolean().optional(),
   /**
    * What the transaction is for, fixed at creation (economic-service
-   * `grossAmountMinor`; `views.ts` `toTransactionView`). A string of whole minor
-   * units (the same shape the transaction detail accepts), never a number. It is **not** the net amount and **not** a statement
+   * `grossAmountMinor`; `views.ts` `toTransactionView`). A non-negative BIGINT
+   * in minor units, encoded as a string. It is **not** the net amount and **not** a statement
    * that a hold is active: the net is zero until settlement, and whether funds
    * are held is the wallet's holds list. Absent: `null`, shown as a dash.
    */
-  grossAmountMinor: z
-    .string()
-    .regex(/^-?\d+$/, 'amount must be whole minor units')
-    .nullable()
-    .prefault(null),
-  netAmountMinor: z.string(),
-  currency: z.string(),
+  grossAmountMinor: boundedMinor.nullable().prefault(null),
+  netAmountMinor: boundedSignedMinor,
+  currency: z.literal(IRR.code),
   occurredAt: renderableDate,
   sourceType: z.string().nullable().prefault(null),
   sourceReference: z.string().nullable().prefault(null),
@@ -86,24 +115,36 @@ const transactionSchema = z.object({
   failureReason: z.string().nullable().prefault(null),
 });
 
-export type WalletTransaction = z.infer<typeof transactionSchema>;
+const transactionPageSchema = (organizationId: string, includeIncoming: boolean, type?: string) => {
+  // Party ids and the business line are evidence only. Keep them out of the rendered model.
+  const visibleRow = transactionSchema.transform(
+    ({ organizationId: payer, counterpartyOrganizationId: payee, businessLine, ...row }, ctx) => {
+      void businessLine;
+      const party = payer === organizationId || (includeIncoming && payee === organizationId);
+      if (party && (!type || row.transactionType === type)) return row;
+      ctx.addIssue({ code: 'custom', message: 'Transaction outside the requested scope' });
+      return z.NEVER;
+    },
+  );
 
-const transactionPageSchema = z.object({
-  items: z.array(transactionSchema),
-  nextCursor: z.string().nullable().prefault(null),
-  hasMore: z.boolean().prefault(false),
-});
+  return z
+    .object({
+      items: z.array(visibleRow),
+      nextCursor: transactionIdentity.shape.id.nullable(),
+      hasMore: z.boolean(),
+    })
+    .refine(({ items, nextCursor, hasMore }) =>
+      hasMore ? nextCursor !== null && nextCursor === items.at(-1)?.id : nextCursor === null,
+    );
+};
 
-export type TransactionPage = z.infer<typeof transactionPageSchema>;
+export type TransactionPage = z.infer<ReturnType<typeof transactionPageSchema>>;
+export type WalletTransaction = TransactionPage['items'][number];
 
+// Strip the service's English notice. The screen renders its own Persian disclosure.
 const providerSchema = z.object({
-  provider: z.string(),
-  simulated: z.boolean(),
-  // The service also sends an English `notice`. It is deliberately not kept:
-  // what the person reads is `providerNotice(simulated)` (lib/wallet-fields.ts),
-  // worded here from the boolean, so a reworded or missing sentence cannot put
-  // English on the page. `simulated` stays required — a read without it is
-  // MALFORMED and the top-up is withheld (fail closed).
+  provider: z.literal('mock'),
+  simulated: z.literal(true),
 });
 
 export type PaymentProviderDisclosure = z.infer<typeof providerSchema>;
@@ -115,8 +156,11 @@ export type { ReadResult };
 async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
-  schema: S,
+  schemaFor: (organizationId: string) => S,
 ): Promise<ReadResult<z.infer<S>>> {
+  const reader = financialReader(session);
+  if (!reader) return { kind: 'FORBIDDEN' };
+  const schema = schemaFor(reader.organizationId);
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
@@ -137,26 +181,41 @@ async function read<S extends z.ZodTypeAny>(
   }
 }
 
-export function fetchWallet(session: WebSession, currency = 'IRR'): Promise<ReadResult<Wallet>> {
-  return read(session, `/v1/wallets/me?currency=${encodeURIComponent(currency)}`, walletSchema);
+export async function fetchWallet(
+  session: WebSession,
+  currency = IRR.code,
+): Promise<ReadResult<Wallet>> {
+  return read(
+    session,
+    `/v1/wallets/me?currency=${encodeURIComponent(currency)}`,
+    (organizationId) =>
+      walletSchema.refine(
+        (wallet) => wallet.organizationId === organizationId && wallet.currency === currency,
+      ),
+  );
 }
 
 export function fetchHolds(
   session: WebSession,
   walletId: string,
   status?: string,
+  currency = IRR.code,
 ): Promise<ReadResult<HoldsPage>> {
   const params = new URLSearchParams();
+  if (!walletIdSchema.safeParse(walletId).success) return Promise.resolve({ kind: 'FORBIDDEN' });
   if (status) params.set('status', status);
   const query = params.toString();
   return read(
     session,
     `/v1/wallets/${encodeURIComponent(walletId)}/holds${query ? `?${query}` : ''}`,
-    holdsPageSchema,
+    () => holdsPageSchema.refine(({ items }) =>
+      items.every((hold) => hold.walletId === walletId && hold.currency === currency),
+    ),
   );
 }
 
 export interface TransactionListQuery {
+  readonly includeIncoming?: boolean;
   readonly status?: string;
   readonly transactionType?: string;
   readonly cursor?: string;
@@ -165,40 +224,96 @@ export interface TransactionListQuery {
 /** How many rows one page shows. The service caps it far higher; this is a screen. */
 export const TRANSACTIONS_PER_PAGE = 20;
 
-export function fetchTransactions(
+export async function fetchTransactions(
   session: WebSession,
   query: TransactionListQuery = {},
 ): Promise<ReadResult<TransactionPage>> {
+  const includeIncoming = query.includeIncoming === true;
   const params = new URLSearchParams({ limit: String(TRANSACTIONS_PER_PAGE) });
+  if (includeIncoming) params.set('includeIncoming', 'true');
   if (query.status) params.set('status', query.status);
-  if (query.transactionType) params.set('transactionType', query.transactionType);
+  if (query.transactionType) {
+    if (!transactionSchema.shape.transactionType.safeParse(query.transactionType).success) {
+      return { kind: 'FORBIDDEN' };
+    }
+    params.set('transactionType', query.transactionType);
+  }
   if (query.cursor) params.set('cursor', query.cursor);
 
-  return read(session, `/v1/transactions?${params.toString()}`, transactionPageSchema);
+  return read(session, `/v1/transactions?${params.toString()}`, (organizationId) =>
+    transactionPageSchema(organizationId, includeIncoming, query.transactionType),
+  );
 }
 
 export function fetchPaymentProvider(
   session: WebSession,
 ): Promise<ReadResult<PaymentProviderDisclosure>> {
-  return read(session, '/v1/wallets/provider', providerSchema);
+  return read(session, '/v1/wallets/provider', () => providerSchema);
 }
 
 // ---------------------------------------------------------------------------
 // Top-up — the one write in this module
 // ---------------------------------------------------------------------------
 
-const topUpResultSchema = z.object({
-  paymentIntentId: z.string(),
-  transactionId: z.string(),
-  status: z.string(),
-  amountMinor: z.string(),
-  currency: z.string(),
-  provider: z.string(),
-  simulated: z.boolean(),
-  failureReason: z.string().nullable().prefault(null),
+// Only a capture from the enabled MVP provider confirms this write. A contradictory
+// 2xx must stay unresolved, even if the credit has already been posted.
+const topUpReceipt = z.strictObject({
+  ...providerSchema.shape,
+  receiptProof: topUpReceiptProof.schema,
+  paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
+  amountMinor: boundedPositiveMinor,
+  currency: z.literal(IRR.code),
+  // The service binds these through the authenticated route and key. Check any echoes too.
+  organizationId: z.string().optional(),
+  walletId: z.string().optional(),
+  submissionId: z.string().optional(),
+  idempotencyKey: z.string().optional(),
 });
 
-export type TopUpResult = z.infer<typeof topUpResultSchema>;
+// Only a terminal mock failure can release the submission. Timeout and
+// availability codes here are explicit mock replies, never transport errors.
+const terminalMockFailure = z.enum([
+  // Failed legacy mock intents replay their stored reason verbatim.
+  'DECLINED',
+  // MockPaymentProvider directives and PaymentService decline fallbacks.
+  'PROVIDER_DECLINED',
+  'INSUFFICIENT_FUNDS',
+  'ISSUER_TIMEOUT',
+  'NOT_PERMITTED',
+  'PROVIDER_UNAVAILABLE',
+  'UNSUPPORTED_DIRECTIVE',
+  'CAPTURE_DECLINED',
+  // Confirmed compensation only. CAPTURED_NOT_CREDITED can still credit (ADR-064).
+  'WALLET_BALANCE_LIMIT',
+  'CAPTURE_NOT_CREDITED',
+]);
+
+const topUpResultSchema = z.discriminatedUnion('status', [
+  topUpReceipt.extend({
+    status: z.literal('CAPTURED'),
+    transactionId: prefixedIdSchema(ID_PREFIXES.transaction),
+    journalId: prefixedIdSchema(ID_PREFIXES.journal),
+    failureReason: z.null().prefault(null),
+    balances: balancesSchema,
+  }),
+  topUpReceipt.extend({
+    status: z.literal('FAILED'),
+    transactionId: z.null(),
+    journalId: z.null(),
+    failureReason: terminalMockFailure,
+    balances: z.null(),
+  }),
+]);
+
+function publicReceipt({ receiptProof, ...receipt }: z.infer<typeof topUpResultSchema>) {
+  void receiptProof;
+  return receipt;
+}
+
+export type TopUpResult = ReturnType<typeof publicReceipt>;
+type TopUpOutcome =
+  | WriteResult<Extract<TopUpResult, { status: 'CAPTURED' }>, TopUpFormField>
+  | { readonly kind: 'DECLINED'; readonly correlationId: string };
 
 export interface TopUpRequest {
   readonly amountMinor: string;
@@ -242,6 +357,9 @@ export function parseTopUpForm(values: TopUpFormValues): ParsedTopUpForm {
     if (minor <= 0n) {
       return { ok: false, fieldErrors: { amountMinor: 'مبلغ باید بیشتر از صفر باشد' } };
     }
+    if (minor > MAX_AMOUNT_MINOR) {
+      return { ok: false, fieldErrors: { amountMinor: 'مبلغ از حد مجاز بیشتر است' } };
+    }
     return { ok: true, request: { amountMinor: minor.toString() } };
   } catch (cause) {
     if (cause instanceof MoneyInputError) {
@@ -251,19 +369,57 @@ export function parseTopUpForm(values: TopUpFormValues): ParsedTopUpForm {
   }
 }
 
-export function topUpWallet(
+export async function topUpWallet(
   session: WebSession,
   walletId: string,
   request: TopUpRequest,
   submissionId: string,
   fetchImpl?: typeof fetch,
-): Promise<WriteResult<TopUpResult, TopUpFormField>> {
-  return writeThroughGateway(session, {
+): Promise<TopUpOutcome> {
+  const { amountMinor } = request;
+  const organizationId = actingOrganizationId(session);
+  const result = await writeThroughGateway(session, {
     path: `/v1/wallets/${encodeURIComponent(walletId)}/top-up`,
     body: request,
     submissionId,
-    schema: topUpResultSchema,
+    unresolvedOn422: true,
+    schema: topUpResultSchema
+      .refine(
+        (receipt) =>
+          organizationId !== null &&
+          !!session.subject &&
+          !!session.accessToken &&
+          receipt.amountMinor === amountMinor &&
+          (receipt.organizationId === undefined || receipt.organizationId === organizationId) &&
+          (receipt.walletId === undefined || receipt.walletId === walletId) &&
+          (receipt.submissionId === undefined || receipt.submissionId === submissionId) &&
+          (receipt.idempotencyKey === undefined || receipt.idempotencyKey === submissionId) &&
+          timingSafeEqual(
+            Buffer.from(receipt.receiptProof, topUpReceiptProof.encoding),
+            createHmac(topUpReceiptProof.algorithm, session.accessToken)
+              .update(
+                topUpReceiptMessage(
+                  {
+                    organizationId,
+                    issuer: webServerEnv().OIDC_ISSUER_URL.replace(/\/+$/, ''),
+                    subject: session.subject,
+                    walletId,
+                    idempotencyKey: submissionId,
+                  },
+                  receipt,
+                ),
+              )
+              .digest(),
+          ),
+        { when: ({ issues }) => issues.length === 0 },
+      )
+      .transform(publicReceipt),
     mapping: TOP_UP_FIELD_MAPPING,
     fetchImpl,
   });
+  if (result.kind !== 'CREATED') return result;
+  if (result.data.status === 'FAILED') {
+    return { kind: 'DECLINED', correlationId: result.correlationId };
+  }
+  return { ...result, data: result.data };
 }

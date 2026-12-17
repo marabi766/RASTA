@@ -1,10 +1,19 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError } from '@rasta/nest-common';
 import { resolveActor, type NotificationActor } from '../access/access';
+import type { InAppNotification } from '../generated/prisma';
+import { rulesForProfile, type ActiveRules } from '../rules/rules';
+import { requireVisible } from './notification.visibility';
 import { InAppRepository } from './in-app.repository';
-import { decodeCursor, encodeCursor, InvalidCursorError } from './notification.cursor';
+import {
+  decodeCursor,
+  encodeCursor,
+  InvalidCursorError,
+  matchesCreatedAt,
+} from './notification.cursor';
 import { UNREAD_COUNT_CAP, type ListNotificationsQuery } from './notification.dto';
 import {
+  stateOf,
   toNotificationView,
   type NotificationPage,
   type NotificationView,
@@ -12,17 +21,15 @@ import {
   type UnreadCount,
 } from './notification.view';
 import { notificationInAppTransitionsTotal, IN_APP_TRANSITIONS } from '../observability/metrics';
-import { SCRUBBED_LOGGER } from '../tokens';
+import { ACTIVE_RULES, SCRUBBED_LOGGER } from '../tokens';
 import type { ScrubbedLogger } from '../logging/scrub';
 
 /**
  * The read side of the in-app channel (ADR-054 § 4, § 11).
  *
  * Every method starts by resolving the actor from the verified token and
- * ends by serialising rows through one view. In between there is no
- * decision about *who* may see *what* beyond the ownership predicate the
- * repository carries: this API has no administrative mode, no "on behalf
- * of", and no way to name a tenant.
+ * checks the repository's results against that actor and the deployment's
+ * active rules before returning content, deriving a cursor or acting on a row.
  *
  * ## `404`, never `403`, for a row that is not the caller's
  *
@@ -40,16 +47,21 @@ import type { ScrubbedLogger } from '../logging/scrub';
  */
 @Injectable()
 export class NotificationApiService {
+  private readonly activeRuleKeys: readonly string[];
+
   constructor(
     private readonly repository: InAppRepository,
     @Inject(SCRUBBED_LOGGER) private readonly logger: ScrubbedLogger,
-  ) {}
+    @Inject(ACTIVE_RULES) rules: ActiveRules = rulesForProfile(),
+  ) {
+    this.activeRuleKeys = Array.from(rules.values(), (rule) => rule.ruleKey);
+  }
 
   async list(query: ListNotificationsQuery): Promise<NotificationPage> {
     const actor = resolveActor();
     const cursor = query.cursor === undefined ? undefined : this.parseCursor(query.cursor);
 
-    const { rows, hasMore } = await this.repository.listPage({
+    const page = await this.repository.listPage({
       actor,
       limit: query.limit,
       state: query.state,
@@ -57,10 +69,41 @@ export class NotificationApiService {
       now: new Date(),
     });
 
+    // Validate the entire page first. Filtering a bad row would still expose
+    // pagination information from a result outside the caller's scope.
+    if (
+      !Array.isArray(page?.rows) ||
+      typeof page.hasMore !== 'boolean' ||
+      page.rows.length > query.limit ||
+      (page.hasMore && page.rows.length !== query.limit)
+    ) {
+      throw RastaError.notFound('Notification');
+    }
+    const { rows, hasMore } = page;
+    const now = new Date();
+    const seen = new Set(cursor ? [cursor.id] : []);
+    let previous = cursor;
+    for (const row of rows) {
+      requireVisible(row, actor, this.activeRuleKeys, now);
+      const state = stateOf(row);
+      if (
+        seen.has(row.id) ||
+        !matchesCreatedAt(row.createdAtUtc, row.createdAt) ||
+        (previous &&
+          (row.createdAtUtc > previous.createdAtUtc ||
+            (row.createdAtUtc === previous.createdAtUtc && row.id >= previous.id))) ||
+        (query.state ? state !== query.state : state === 'DISMISSED')
+      ) {
+        throw RastaError.notFound('Notification');
+      }
+      previous = row;
+      seen.add(row.id);
+    }
+
     const last = rows[rows.length - 1];
     return {
       items: rows.map(toNotificationView),
-      nextCursor: hasMore && last ? encodeCursor({ createdAt: last.createdAt, id: last.id }) : null,
+      nextCursor: hasMore && last ? encodeCursor(last) : null,
       hasMore,
     };
   }
@@ -73,39 +116,39 @@ export class NotificationApiService {
 
   async get(id: string): Promise<NotificationView> {
     const actor = resolveActor();
-    const row = await this.repository.findOwned(actor, id, new Date());
-    if (!row) throw this.notFound(id);
-    return toNotificationView(row);
+    return toNotificationView(await this.findVisible(actor, id));
   }
 
   async markRead(id: string): Promise<NotificationView> {
     const actor = resolveActor();
-    const before = await this.repository.findOwned(actor, id, new Date());
-    if (!before) throw this.notFound(id);
+    const before = await this.findVisible(actor, id);
 
     if (before.readAt !== null) {
       // Already read: the same answer as the first call, and no second effect.
       return toNotificationView(before);
     }
 
-    const row = await this.repository.markRead(actor, id, new Date());
-    if (!row) throw this.notFound(id);
-    this.recordTransition(actor, IN_APP_TRANSITIONS.READ, row.id);
+    const result = await this.repository.markRead(actor, id, new Date());
+    const row = result?.row ?? null;
+    requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
+    if (row.readAt === null) throw RastaError.notFound('Notification', id);
+    if (result?.updated) this.recordTransition(actor, IN_APP_TRANSITIONS.READ, row.id);
     return toNotificationView(row);
   }
 
   async dismiss(id: string): Promise<NotificationView> {
     const actor = resolveActor();
-    const before = await this.repository.findOwned(actor, id, new Date());
-    if (!before) throw this.notFound(id);
+    const before = await this.findVisible(actor, id);
 
     if (before.dismissedAt !== null) {
       return toNotificationView(before);
     }
 
-    const row = await this.repository.dismiss(actor, id, new Date());
-    if (!row) throw this.notFound(id);
-    this.recordTransition(actor, IN_APP_TRANSITIONS.DISMISSED, row.id);
+    const result = await this.repository.dismiss(actor, id, new Date());
+    const row = result?.row ?? null;
+    requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
+    if (row.dismissedAt === null) throw RastaError.notFound('Notification', id);
+    if (result?.updated) this.recordTransition(actor, IN_APP_TRANSITIONS.DISMISSED, row.id);
     return toNotificationView(row);
   }
 
@@ -135,15 +178,16 @@ export class NotificationApiService {
     }
   }
 
-  private notFound(id: string): RastaError {
-    return RastaError.notFound('Notification', id);
+  private async findVisible(actor: NotificationActor, id: string): Promise<InAppNotification> {
+    const row = await this.repository.findOwned(actor, id, new Date());
+    requireVisible(row, actor, this.activeRuleKeys, new Date(), id);
+    return row;
   }
 
   /**
    * The who/what/when/where of a state change (AGENTS.md S-06), written to
    * the structured log under the request's correlation id, tenant and user.
-   * A domain event for this transition is not published: this service has no
-   * outbox until NTF-004, and no such event exists in the catalogue.
+   * The repository publishes the audit event transactionally on a real update.
    */
   private recordTransition(actor: NotificationActor, transition: string, id: string): void {
     notificationInAppTransitionsTotal.inc({ transition });

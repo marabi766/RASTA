@@ -55,8 +55,11 @@ interface Recorded {
 
 const recorded: Recorded[] = [];
 
-/** The only three behaviours the controller needs from the service here. */
 const serviceStub = {
+  organizationDirectory: async (organizationId: string) => {
+    recorded.push({ context: getContext(), organizationId });
+    return { organizationId };
+  },
   listUsers: async () => {
     const context = getContext();
     const organizationId = getOrganizationId();
@@ -152,12 +155,75 @@ describe('GET /v1/users service access (ADR-054 § 1)', () => {
 
   const server = () => app.getHttpServer();
 
+  describe('GET /v1/users/organization-directory/:id', () => {
+    const path = '/v1/users/organization-directory/ORG-TEST-B';
+    const platform = 'directory-admin';
+    beforeEach(() => {
+      userTokens.set(platform, {
+        sub: 'kc-platform',
+        rastaUserId: 'USR_ADMIN',
+        organizationIds: [],
+        organizationRoles: [],
+        roles: ['SYSTEM_ADMIN'],
+        expiresAt: Date.now() + 60_000,
+      });
+    });
+
+    it('allows a global administrator without an assigned organization', async () => {
+      await request(server())
+        .get(path + '?membersAfter=M_1&pendingAfter=R_2')
+        .set('authorization', 'Bearer ' + platform)
+        .expect(200, { organizationId: 'ORG-TEST-B' });
+      expect(recorded[0]?.context.organizationId).toBeUndefined();
+    });
+
+    it('rejects anonymous, tenant, forged tenant-role and service credentials', async () => {
+      await request(server()).get(path).expect(401);
+      const admin = userToken('tenant', ['ORGANIZATION_ADMIN']);
+      await request(server())
+        .get(path)
+        .set('authorization', 'Bearer ' + admin)
+        .expect(403);
+      const forged = userToken('forged', []);
+      const claims = userTokens.get(forged);
+      if (!claims) throw new Error('Missing test token');
+      userTokens.set(forged, { ...claims, organizationRoles: [ORG_A + ':SYSTEM_ADMIN'] });
+      await request(server())
+        .get(path)
+        .set('authorization', 'Bearer ' + forged)
+        .expect(403);
+      const token = await mintTestInternalToken(
+        tokenKey,
+        'notification-service',
+        'identity-service',
+        'SERVICE',
+        ORG_A,
+      );
+      await request(server()).get(path).set('x-internal-token', token).expect(403);
+      expect(recorded).toHaveLength(0);
+    });
+
+    it.each([
+      path.replace('ORG-TEST-B', 'invalid'),
+      path + '?organizationId=ORG-TEST-A',
+      path + '?membersAfter=a&membersAfter=b',
+      path + '?pendingAfter=' + 'a'.repeat(91),
+    ])('rejects invalid scope or cursor %s', async (url) => {
+      await request(server())
+        .get(url)
+        .set('authorization', 'Bearer ' + platform)
+        .expect(400);
+      expect(recorded).toHaveLength(0);
+    });
+  });
+
   it('declares the allowance on exactly one handler, naming notification-service alone', () => {
     const prototype = UserController.prototype as unknown as Record<string, unknown>;
     expect(Reflect.getMetadata(ALLOW_SERVICE_KEY, prototype.list as object)).toEqual([
       'notification-service',
     ]);
     for (const handler of [
+      'directory',
       'getCurrentUser',
       'switchOrganization',
       'get',

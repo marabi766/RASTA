@@ -1,6 +1,8 @@
 import { z } from 'zod';
+import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import { PLATFORM_ROLES } from '@rasta/nest-common';
 import {
+  organizationIdSchema,
   DEFAULT_RFQ_CANCELLATION_CODES,
   PROCUREMENT_MAX_REPLAY_WINDOW_SECONDS,
   RESERVED_RFQ_CANCELLATION_CODES,
@@ -16,6 +18,8 @@ import {
   fixedEnvMessages,
   kafkaEnvSchema,
   loadEnv,
+  loadProvinceProfile,
+  type ProvinceProfile,
   outboxPurgeEnvSchema,
   serviceUrlSchema,
   wholeNumberEnv,
@@ -56,6 +60,9 @@ export const PROCUREMENT_TOPIC = 'rasta.procurement.v1';
 
 /** The port `.env.example` and the gateway's `PROCUREMENT_SERVICE_URL` both name. */
 export const DEFAULT_PORT = '3107';
+
+/** The longest aggregation window, shared by defaults, recorded settings and snapshots. */
+export const MAX_WINDOW_HOURS = 8760;
 
 /** The closed set of what a window that ends short of its threshold does (ADR-070 § 2, Q-10). */
 export const SHORTFALL_POLICIES = ['EXTEND', 'REFER', 'CLOSE'] as const;
@@ -243,6 +250,7 @@ export const procurementEnvSchema = baseEnvSchema
   .merge(authEnvSchema)
   .extend({
     CORS_ORIGINS: z.string().prefault(''),
+    RASTA_PROVINCE_PROFILE: z.string().optional().transform(parseProcurementProfile),
 
     PROCUREMENT_DEMAND_ROLES: z
       .string()
@@ -250,7 +258,7 @@ export const procurementEnvSchema = baseEnvSchema
       .pipe(roleList('PROCUREMENT_DEMAND_ROLES', { min: 1 })),
 
     /** Q-10: seven days. At most a year: a window nobody closes is not a window. */
-    PROCUREMENT_AGGREGATION_WINDOW_HOURS: boundedWholeNumberEnv(1, 8760, 168),
+    PROCUREMENT_AGGREGATION_WINDOW_HOURS: boundedWholeNumberEnv(1, MAX_WINDOW_HOURS, 168),
 
     /**
      * Q-10: no threshold. A whole quantity of the product's base unit, as a demand's is (Q-105).
@@ -274,7 +282,32 @@ export const procurementEnvSchema = baseEnvSchema
       .prefault('ORGANIZATION_ADMIN')
       .pipe(roleList('PROCUREMENT_AGGREGATION_SETTING_ROLES', { min: 1 })),
 
-    /** ADR-070 § 3: who cancels a READY aggregation (and, from PR 6, issues its RFQ). */
+    PROCUREMENT_RFQ_EVALUATOR_ROLES: z
+      .string()
+      .prefault('ORGANIZATION_ADMIN')
+      .pipe(roleList('PROCUREMENT_RFQ_EVALUATOR_ROLES', { min: 1 }))
+      .refine((roles) => !roles.some((role) => role === 'SUPPLIER' || role === 'UNION_ADMIN'), {
+        message: fixed('Only buyer roles may evaluate quotations'),
+      }),
+    PROCUREMENT_COI_RULES: z
+      .string()
+      .prefault('SELECTOR_NOT_EVALUATOR')
+      .pipe(commaList())
+      .pipe(z.array(z.enum(['SELECTOR_NOT_EVALUATOR', 'EVALUATOR_NOT_RFQ_ISSUER']))),
+    PROCUREMENT_RFQ_OPEN_ROLES: z
+      .string()
+      .prefault('ORGANIZATION_ADMIN')
+      .pipe(roleList('PROCUREMENT_RFQ_OPEN_ROLES', { min: 1 })),
+    PROCUREMENT_RFQ_OPEN_TIMEOUT_MS: boundedWholeNumberEnv(5000, 120000, 30000),
+    ORGANIZATION_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3102'),
+    PROCUREMENT_ORGANIZATION_REQUEST_TIMEOUT_MS: boundedWholeNumberEnv(100, 60_000, 5000),
+    AUDIT_SERVICE_URL: serviceUrlSchema.optional(),
+    PROCUREMENT_AUDIT_REQUEST_TIMEOUT_MS: boundedWholeNumberEnv(100, 60000, 5000),
+    IDENTITY_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3101'),
+    PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: boundedWholeNumberEnv(1, 60_000, 30_000),
+    PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: boundedWholeNumberEnv(0, 5000, 5000),
+    PROCUREMENT_IDENTITY_REQUEST_TIMEOUT_MS: boundedWholeNumberEnv(100, 60000, 5000),
+    /** ADR-070 § 3: who cancels a READY aggregation and issues its RFQ. */
     PROCUREMENT_RFQ_ISSUER_ROLES: z
       .string()
       .prefault('ORGANIZATION_ADMIN')
@@ -376,6 +409,18 @@ export const procurementEnvSchema = baseEnvSchema
      */
     SUPPLIER_SERVICE_URL: serviceUrlSchema.prefault('http://localhost:3108'),
     PROCUREMENT_SUPPLIER_REQUEST_TIMEOUT_MS: boundedWholeNumberEnv(100, 60_000, 5000),
+    // ADR-070 § 7. As for membership reads, tolerate 30s of age and 5s of clock skew by
+    // default. Only asOf crosses clocks. Events on the supplier's clock may never exceed asOf.
+    PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS: boundedWholeNumberEnv(1, 60_000, 30_000),
+    PROCUREMENT_SUPPLIER_STANDING_MAX_FUTURE_MS: boundedWholeNumberEnv(0, 5000, 5000),
+
+    // Empty until the policy migration, hierarchy access and consumer grant are approved.
+    PROCUREMENT_POLICY_RECONCILE_BUYERS: commaList()
+      .prefault('')
+      .pipe(z.array(organizationIdSchema))
+      .transform((ids) => [...new Set(ids)]),
+    PROCUREMENT_POLICY_RECONCILE_INTERVAL_MS: boundedWholeNumberEnv(500, 300_000, 5000),
+    PROCUREMENT_POLICY_RECONCILE_BATCH_SIZE: boundedWholeNumberEnv(1, 100, 20),
 
     /**
      * The sweeper that closes RFQs at their deadline (ADR-070 § 3, plan PR 6; the shape of the
@@ -519,6 +564,15 @@ export const PROCUREMENT_ENV_MESSAGES = seal();
 
 export type ProcurementEnv = z.infer<typeof procurementEnvSchema>;
 
+export function procurementEnabled(profile: ProcurementEnv['RASTA_PROVINCE_PROFILE']): boolean {
+  return profile?.modules.includes('procurement') === true;
+}
+
+/** RFQ depends on procurement. Only a validated selection of both enables it. */
+export function rfqEnabled(profile: ProcurementEnv['RASTA_PROVINCE_PROFILE']): boolean {
+  return procurementEnabled(profile) && profile?.modules.includes('rfq') === true;
+}
+
 /**
  * The longest replay window (seconds, the portal's skew allowance included) this service can accept
  * on its slowest legal clock: `TTL − B − skew`. The boot check holds it at or above
@@ -556,6 +610,17 @@ export function loadProcurementEnv(source: NodeJS.ProcessEnv = process.env): Pro
     },
     { operationBudgets: procurementOperationBudgets, fixedMessages: PROCUREMENT_ENV_MESSAGES },
   );
+}
+
+export type ProcurementRuntimeEnv = ProcurementEnv & { readonly profile: ProvinceProfile };
+
+/** Validate the selection before database preflight and reuse it for the lifetime of the app. */
+export function loadProcurementRuntimeEnv(
+  source: NodeJS.ProcessEnv = process.env,
+): ProcurementRuntimeEnv {
+  const profile = loadProvinceProfile(source);
+  // Keep the validated profile bound to the same ENV token after registration.
+  return Object.freeze({ ...loadProcurementEnv(source), profile });
 }
 
 export function corsOrigins(env: ProcurementEnv): string[] {

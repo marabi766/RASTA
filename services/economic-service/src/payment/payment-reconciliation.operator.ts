@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Inject, Injectable, Logger } from '@nestjs/common';
 import { ulid } from 'ulid';
 import {
   RastaError,
@@ -19,13 +19,19 @@ import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import { assertNotAuditor } from '../access/access';
 import type { IdempotentAnswer } from '../shared/idempotency';
-import type {
-  PaymentIntent,
-  PaymentReconciliationResolution,
-  PaymentReconciliationTask,
+import {
+  Prisma,
+  type PaymentIntent,
+  type PaymentReconciliationResolution,
+  type PaymentReconciliationTask,
 } from '../generated/prisma';
-import type { PaymentProvider } from './provider';
+import { refundTermsSchema, type PaymentProvider } from './provider';
 import { PaymentService, REFUND_HOLD_REFERENCE_TYPE } from './payment.service';
+import {
+  matchesPaymentWallet,
+  matchesSimulatedProvider,
+  verifiedPaymentView,
+} from './payment-replay';
 import { LeaseLost, PaymentReconciler } from './payment-reconciler';
 import {
   PaymentReconciliationRepository,
@@ -33,14 +39,16 @@ import {
   type PaymentReconciliationKind,
 } from './payment-reconciliation.repository';
 import {
-  decideReconciliation,
+  decideOperatorReconciliation,
   needsProviderAnswer,
-  type ProviderRefundAnswer,
+  type RefundOutcome,
   type Verdict,
 } from './payment-reconciliation.decision';
 
+const PRISMA_RECORD_NOT_FOUND = 'P2025';
+
 /** What the provider did with the refund attempt, as the operator's evidence shows it. */
-export type OperatorProviderOutcome = 'REFUNDED' | 'DECLINED' | 'NOT_REACHED';
+export type OperatorProviderOutcome = RefundOutcome;
 
 export interface ProposeResolution {
   providerOutcome: OperatorProviderOutcome;
@@ -112,6 +120,50 @@ export interface OperatorActor {
   userId: string;
   issuer: string;
   subject: string;
+}
+
+/** Internal only. A task may have several otherwise identical requeues. */
+export interface RequeueReceipt {
+  requeueId: string;
+  task: ReconciliationTaskView;
+}
+
+function invalidReceipt(): RastaError {
+  return RastaError.internal('Inconsistent reconciliation receipt');
+}
+
+function historicalTime(value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    !Number.isFinite(Date.parse(value)) ||
+    new Date(value).toISOString() !== value
+  ) {
+    throw invalidReceipt();
+  }
+  return value;
+}
+
+export function reconciliationReceipt<T>(
+  actor: OperatorActor,
+  authorize: () => Promise<void>,
+  evidence: (stored: T) => Promise<T>,
+): {
+  bindResponse: { recordedActor: () => string };
+  mayReplay: (stored: T | undefined) => Promise<T>;
+  stored: (body: T, status: number | null, view: T, verified?: true) => T;
+} {
+  return {
+    // Both evidence readers require the recorded user, issuer and subject.
+    bindResponse: { recordedActor: () => actor.userId },
+    mayReplay: async (stored) => {
+      await authorize();
+      if (!stored) throw invalidReceipt();
+      return evidence(stored);
+    },
+    // A matching row alone cannot tie a legacy response to this particular key.
+    stored: (body, status, view, verified) =>
+      verifiedPaymentView(body, status, HttpStatus.OK, verified ? view : undefined),
+  };
 }
 
 /**
@@ -229,6 +281,119 @@ export class PaymentReconciliationOperator {
     if (!resolution) throw RastaError.notFound('PaymentReconciliationResolution', resolutionId);
   }
 
+  async requeueEvidence(
+    paymentIntentId: string,
+    actor: OperatorActor,
+    reason: string,
+    stored: RequeueReceipt,
+  ): Promise<RequeueReceipt> {
+    const { task, requeueId } = stored;
+    if (typeof requeueId !== 'string' || !requeueId || typeof task?.id !== 'string' || !task.id) {
+      throw invalidReceipt();
+    }
+    const organizationId = getOrganizationId();
+    const row = await this.prisma.client.paymentReconciliationRequeue.findFirst({
+      where: {
+        id: requeueId,
+        organizationId,
+        paymentIntentId,
+        taskId: task.id,
+        task: { organizationId, paymentIntentId },
+      },
+      include: { task: { select: { id: true, kind: true, createdAt: true } } },
+    });
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.paymentIntentId !== paymentIntentId ||
+      row.id !== requeueId ||
+      row.taskId !== task.id ||
+      row.requestedBy !== actor.userId ||
+      row.requestedByIssuer !== actor.issuer ||
+      row.requestedBySubject !== actor.subject ||
+      row.reason !== reason
+    ) {
+      throw invalidReceipt();
+    }
+    // The sweeper can already have changed both timestamps and completed the task.
+    return {
+      requeueId: row.id,
+      task: {
+        id: row.task.id,
+        kind: row.task.kind,
+        createdAt: row.task.createdAt.toISOString(),
+        status: 'PENDING',
+        attempts: 0,
+        lastOutcome: 'REQUEUED',
+        nextAttemptAt: historicalTime(task.nextAttemptAt),
+        escalatedAt: task.escalatedAt === null ? null : historicalTime(task.escalatedAt),
+        resolution: null,
+        resolvedBy: null,
+        doneAt: null,
+      },
+    };
+  }
+
+  async resolutionEvidence(
+    paymentIntentId: string,
+    actor: OperatorActor,
+    input:
+      ProposeResolution | { resolutionId: string; status: 'APPROVED' | 'REJECTED'; reason: string },
+    stored: ResolutionView,
+  ): Promise<ResolutionView> {
+    const decision = 'resolutionId' in input;
+    const id = decision ? input.resolutionId : stored.id;
+    if (typeof id !== 'string' || !id || stored.id !== id) throw invalidReceipt();
+    const organizationId = getOrganizationId();
+    const row = await this.prisma.client.paymentReconciliationResolution.findFirst({
+      where: { id, organizationId, paymentIntentId, task: { organizationId, paymentIntentId } },
+    });
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.paymentIntentId !== paymentIntentId ||
+      row.id !== id ||
+      row.taskId !== stored.taskId
+    ) {
+      throw invalidReceipt();
+    }
+    if (!decision) {
+      if (
+        row.proposedBy !== actor.userId ||
+        row.proposedByIssuer !== actor.issuer ||
+        row.proposedBySubject !== actor.subject ||
+        row.providerOutcome !== input.providerOutcome ||
+        row.evidenceReference !== input.evidenceReference ||
+        row.reason !== input.reason
+      ) {
+        throw invalidReceipt();
+      }
+      // The proposal's receipt predates any second resolver's decision.
+      if (row.fourEyes) {
+        return {
+          ...toResolutionView(row),
+          status: 'PENDING_APPROVAL',
+          decidedBy: null,
+          decidedAt: null,
+          decisionReason: null,
+        };
+      }
+    }
+    // Without four eyes the proposal itself committed the approval.
+    if (
+      row.fourEyes !== decision ||
+      row.status !== (decision ? input.status : 'APPROVED') ||
+      row.decidedBy !== actor.userId ||
+      row.decidedByIssuer !== actor.issuer ||
+      row.decidedBySubject !== actor.subject ||
+      !row.decidedAt ||
+      row.decisionReason !== input.reason
+    ) {
+      throw invalidReceipt();
+    }
+    return toResolutionView(row);
+  }
+
   /**
    * Puts the open task back for the sweeper, due now, attempts reset. Moves
    * nothing. The reason is kept in an append-only, tenant-scoped requeue row
@@ -242,7 +407,7 @@ export class PaymentReconciliationOperator {
   async requeue(
     paymentIntentId: string,
     reason: string,
-    answer?: IdempotentAnswer<ReconciliationTaskView>,
+    answer?: IdempotentAnswer<RequeueReceipt>,
   ): Promise<ReconciliationTaskView> {
     const actor = this.authorize();
     const organizationId = getOrganizationId();
@@ -287,7 +452,7 @@ export class PaymentReconciliationOperator {
         where: { id: task.id, organizationId },
       });
       const requeuedView = toTaskView(row);
-      await answer?.respond(tx, requeuedView);
+      await answer?.respond(tx, { requeueId: requeued.id, task: requeuedView });
       return { requeueId: requeued.id, view: requeuedView };
     });
     this.logAction('REQUEUED', paymentIntentId, requeueId, actor.userId);
@@ -312,8 +477,16 @@ export class PaymentReconciliationOperator {
       const intent = await this.lockIntent(tx, paymentIntentId, organizationId);
       // With four eyes, an approval proves the creator apart later; applied at once, now.
       assertNotCreator(intent, actor, { mustProve: !fourEyes });
-      const [wallet] = await this.walletRepository.lock(tx, [intent.walletId]);
-      if (!wallet) throw RastaError.internal('Wallet vanished while locking it');
+      if (
+        !matchesSimulatedProvider(intent, this.provider) ||
+        !refundTermsSchema.safeParse(intent).success
+      ) {
+        throw RastaError.internal('Inconsistent refund target');
+      }
+      const [wallet] = await this.walletRepository.lock(tx, [intent.walletId], organizationId);
+      if (!wallet || !matchesPaymentWallet(intent, wallet)) {
+        throw RastaError.internal('Inconsistent refund wallet');
+      }
       const task = await this.tasks.lockOpenTask(tx, organizationId, paymentIntentId);
       if (!task) throw noOpenTask('PROPOSED');
       if (!needsProviderAnswer(task.kind, intent.failureReason)) {
@@ -344,14 +517,16 @@ export class PaymentReconciliationOperator {
         referenceType: REFUND_HOLD_REFERENCE_TYPE,
       });
       refuseUnlessEffect(
-        decideReconciliation({
-          kind: task.kind,
-          intentStatus: intent.status,
-          marker: intent.failureReason,
-          walletStatus: wallet.status,
-          refundHoldActive: hold !== null,
-          answer: answerOf(input.providerOutcome),
-        }),
+        decideOperatorReconciliation(
+          {
+            kind: task.kind,
+            intentStatus: intent.status,
+            marker: intent.failureReason,
+            walletStatus: wallet.status,
+            refundHoldActive: hold !== null,
+          },
+          input.providerOutcome,
+        ),
       );
       const pending = await this.pendingOf(tx, task.id);
       if (pending) throw RastaError.alreadyExists('PaymentReconciliationResolution', pending.id);
@@ -393,7 +568,7 @@ export class PaymentReconciliationOperator {
       return this.answered(
         tx,
         answer,
-        await this.approveLocked(tx, task, proposed, actor, input.reason),
+        await this.approveLocked(tx, intent, task, proposed, actor, input.reason),
       );
     });
     this.logAction(
@@ -417,11 +592,12 @@ export class PaymentReconciliationOperator {
     const organizationId = getOrganizationId();
     const { resolution, verdict } = await this.prisma.transaction(async (tx) => {
       const intent = await this.lockIntent(tx, paymentIntentId, organizationId);
-      const proposed = await this.decidable(tx, intent, resolutionId, actor, 'APPROVED');
-      const task = await tx.paymentReconciliationTask.findFirstOrThrow({
-        where: { id: proposed.taskId, organizationId },
-      });
-      return this.answered(tx, answer, await this.approveLocked(tx, task, proposed, actor, reason));
+      const { proposed, task } = await this.decidable(tx, intent, resolutionId, actor, 'APPROVED');
+      return this.answered(
+        tx,
+        answer,
+        await this.approveLocked(tx, intent, task, proposed, actor, reason),
+      );
     });
     this.logAction('APPROVED', paymentIntentId, resolution.id, actor.userId);
     this.countEffect(verdict);
@@ -439,11 +615,8 @@ export class PaymentReconciliationOperator {
     const organizationId = getOrganizationId();
     const { resolution } = await this.prisma.transaction(async (tx) => {
       const intent = await this.lockIntent(tx, paymentIntentId, organizationId);
-      const proposed = await this.decidable(tx, intent, resolutionId, actor, 'REJECTED');
+      const { proposed, task } = await this.decidable(tx, intent, resolutionId, actor, 'REJECTED');
       const decided = await this.decide(tx, proposed, 'REJECTED', actor, reason);
-      const task = await tx.paymentReconciliationTask.findFirstOrThrow({
-        where: { id: proposed.taskId, organizationId },
-      });
       await this.enqueueAction(tx, intent, task.kind, {
         action: 'REJECTED',
         actor: actor.userId,
@@ -482,6 +655,7 @@ export class PaymentReconciliationOperator {
    */
   private async approveLocked(
     tx: ExtendedPrismaClient,
+    intent: PaymentIntent,
     task: Pick<
       PaymentReconciliationTask | OpenTaskRow,
       'id' | 'organizationId' | 'paymentIntentId' | 'kind' | 'attempts'
@@ -502,18 +676,22 @@ export class PaymentReconciliationOperator {
           attempts: task.attempts,
         },
         this.tasks.operatorOwnershipOf(task),
-        answerOf(proposed.providerOutcome),
+        null,
         {
           actor: actor.userId,
           because: `approved operator resolution ${proposed.id} (evidence ${proposed.evidenceReference})`,
           operator: {
-            resolutionId: proposed.id,
-            proposedBy: proposed.proposedBy,
-            approvedBy: actor.userId,
-            evidenceReference: proposed.evidenceReference,
-            fourEyes: proposed.fourEyes,
+            outcome: proposed.providerOutcome,
+            evidence: {
+              resolutionId: proposed.id,
+              proposedBy: proposed.proposedBy,
+              approvedBy: actor.userId,
+              evidenceReference: proposed.evidenceReference,
+              fourEyes: proposed.fourEyes,
+            },
           },
         },
+        intent,
       );
     } catch (error) {
       if (error instanceof LeaseLost) throw sweeperHolds('APPROVED');
@@ -524,14 +702,14 @@ export class PaymentReconciliationOperator {
     return { resolution, verdict };
   }
 
-  /** The pending resolution `actor` may decide, or the refusal that says why not. */
+  /** Both the pending proposal and its task must belong to the locked intent. */
   private async decidable(
     tx: ExtendedPrismaClient,
     intent: PaymentIntent,
     resolutionId: string,
     actor: OperatorActor,
     to: 'APPROVED' | 'REJECTED',
-  ): Promise<PaymentReconciliationResolution> {
+  ): Promise<{ proposed: PaymentReconciliationResolution; task: PaymentReconciliationTask }> {
     const proposed = await tx.paymentReconciliationResolution.findFirst({
       where: {
         id: resolutionId,
@@ -568,7 +746,32 @@ export class PaymentReconciliationOperator {
         to,
       );
     }
-    return proposed;
+    const task = await tx.paymentReconciliationTask
+      .findFirstOrThrow({
+        where: {
+          id: proposed.taskId,
+          organizationId: intent.organizationId,
+          paymentIntentId: intent.id,
+        },
+      })
+      .catch((error: unknown) => {
+        if (
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === PRISMA_RECORD_NOT_FOUND
+        ) {
+          return null;
+        }
+        throw error;
+      });
+    if (
+      !task ||
+      task.id !== proposed.taskId ||
+      task.organizationId !== intent.organizationId ||
+      task.paymentIntentId !== intent.id
+    ) {
+      throw RastaError.notFound('PaymentReconciliationResolution', resolutionId);
+    }
+    return { proposed, task };
   }
 
   /** Records the decision on a still-pending resolution, or refuses a concurrent second one. */
@@ -610,7 +813,17 @@ export class PaymentReconciliationOperator {
   ): Promise<PaymentIntent> {
     const status = await this.payments.lockIntent(tx, paymentIntentId, organizationId);
     if (status === undefined) throw RastaError.notFound('PaymentIntent', paymentIntentId);
-    return tx.paymentIntent.findFirstOrThrow({ where: { id: paymentIntentId, organizationId } });
+    const intent = await tx.paymentIntent.findFirstOrThrow({
+      where: { id: paymentIntentId, organizationId },
+    });
+    if (
+      intent.id !== paymentIntentId ||
+      intent.organizationId !== organizationId ||
+      intent.status !== status
+    ) {
+      throw RastaError.internal('Inconsistent reconciliation intent');
+    }
+    return intent;
   }
 
   private pendingOf(tx: ExtendedPrismaClient, taskId: string) {
@@ -705,17 +918,6 @@ export class PaymentReconciliationOperator {
       outcome: verdict.action === 'RECORD_REFUNDED' ? 'REFUNDED' : 'FAILED',
     });
   }
-}
-
-/**
- * The operator's outcome in the form the decision table takes. Authoritative
- * by construction: the evidence — not the provider port — vouches for it, and
- * a second person has checked it. That is why `NOT_REACHED` may return a hold
- * here although the simulated provider's own NOT_FOUND never does.
- */
-function answerOf(outcome: OperatorProviderOutcome): ProviderRefundAnswer {
-  const refund = outcome === 'NOT_REACHED' ? 'NOT_FOUND' : outcome;
-  return { refund, authoritative: true, simulated: false };
 }
 
 /** Only an outcome that moves the intent on may be proposed or approved. */

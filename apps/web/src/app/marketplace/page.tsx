@@ -1,11 +1,17 @@
 import { redirect } from 'next/navigation';
-import { AppShell, Button, TopBar } from '@/ui';
+import { AppShell, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
-import { OFFER_SORTS, searchProducts, type ProductSearchQuery } from '@/server/marketplace';
+import {
+  OFFER_SORTS,
+  PRODUCT_SEARCH_LIMITS,
+  searchProducts,
+  type ProductSearchQuery,
+} from '@/server/marketplace';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { MarketplaceScreen } from './MarketplaceScreen';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingOrganizationId, actingScope } from '@/server/session-organization';
 import { pageContext, pageParams } from '@/server/page-context';
 
 /**
@@ -46,6 +52,7 @@ export default async function MarketplacePage({
     q: one(params.q),
     category: one(params.category),
     sort: sortOf(params.sort),
+    limit: PRODUCT_SEARCH_LIMITS.find((limit) => String(limit) === params.limit),
   };
 
   const result = await searchProducts(session, query);
@@ -56,18 +63,15 @@ export default async function MarketplacePage({
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/marketplace" />}
     >
       <MarketplaceScreen
+        buyerOrganizationId={actingOrganizationId(session)}
         result={result}
         query={{ ...query, context: pageContext(session) }}
         demoMode={demoMode}

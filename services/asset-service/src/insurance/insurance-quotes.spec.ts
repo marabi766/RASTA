@@ -1,0 +1,738 @@
+import { VersioningType, type INestApplication } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import {
+  AllExceptionsFilter,
+  RolesGuard,
+  runWithContext,
+  type RequestContext,
+} from '@rasta/nest-common';
+import {
+  insuranceComparisonSchema,
+  type InsuranceWindow,
+} from '@rasta/contracts/dist/common/insurance-quotes';
+import { AssetController } from '../asset/asset.controller';
+import type { AssetRepository } from '../asset/asset.repository';
+import { AssetService } from '../asset/asset.service';
+import { IdempotencyStore } from '../asset/idempotency';
+import { assetEnvSchema } from '../config/env';
+import { ClaimService } from './claim.service';
+import { createInsuranceService, InsuranceService } from './insurance.service';
+import { fixtureVerification } from './policy-verification';
+import {
+  countsForCurrentOwner,
+  DEFAULT_TRANSFER_INSURANCE_POLICY,
+  type TransferInsurancePolicy,
+} from './ownership';
+import { FixtureInsuranceComparison } from './insurance-quotes';
+
+const now = new Date('2028-02-28T23:59:59.999Z');
+const expectedWindow = {
+  coverage: 'THIRD_PARTY',
+  validFrom: '2028-02-29T00:00:00.000Z',
+  validTo: '2029-02-28T00:00:00.000Z',
+};
+const unavailable = { status: 'UNAVAILABLE' };
+
+describe('fixture comparison', () => {
+  it('uses the same next UTC day and 365-day term for both samples', () => {
+    const fixtures = new FixtureInsuranceComparison();
+    const result = insuranceComparisonSchema.parse(fixtures.compare(now));
+    expect(result.window).toEqual(expectedWindow);
+    expect(result.offers.sampleA).toMatchObject({
+      premiumMinor: '12000000',
+      deductibleMinor: '2000000',
+    });
+    expect(result.offers.sampleB).toMatchObject({
+      premiumMinor: '14000000',
+      deductibleMinor: '1000000',
+    });
+    expect(fixtures.compare(now)).toEqual(result);
+  });
+
+  it.each([
+    { validFrom: '2028-03-01T00:00:00.000Z' },
+    { validTo: '2029-03-01T00:00:00.000Z' },
+    { coverage: 'LIABILITY' },
+  ])('does not compare different coverage or terms %#', (other) => {
+    const quote = jest.fn((window: InsuranceWindow) => ({
+      window: { ...window, ...other },
+      offer: { status: 'AVAILABLE', currency: 'IRR', premiumMinor: '1', deductibleMinor: '0' },
+    }));
+    const result = new FixtureInsuranceComparison({ quote }).compare(now);
+    expect(quote).toHaveBeenCalledWith(expectedWindow);
+    expect(result.offers.sampleA).toEqual(unavailable);
+    expect(result.offers.sampleB.status).toBe('AVAILABLE');
+  });
+
+  it('never falls back to a price or exposes provider errors when both fail', () => {
+    const comparison = new FixtureInsuranceComparison(
+      {
+        quote: () => {
+          throw new Error('confidential');
+        },
+      },
+      {
+        quote: (window) => ({
+          window,
+          offer: {
+            status: 'AVAILABLE',
+            currency: 'IRR',
+            premiumMinor: '9223372036854775808',
+            deductibleMinor: '0',
+          },
+        }),
+      },
+    );
+    expect(comparison.compare(now)).toEqual({
+      source: 'FIXTURE',
+      window: expectedWindow,
+      offers: { sampleA: unavailable, sampleB: unavailable },
+    });
+  });
+});
+
+const actor: RequestContext = {
+  requestId: 'req-test',
+  correlationId: 'corr-test',
+  startedAt: 0,
+  authType: 'USER',
+  userId: 'USR_A',
+  roles: ['FLEET_MANAGER'],
+  organizationId: 'ORG_A',
+  organizationIds: ['ORG_A', 'ORG_B'],
+};
+const assetId = 'AST_01J00000000000000000000000';
+const path = `/v1/assets/${assetId}/insurance-quotes`;
+const overlapPath = path + '?includeOverlap=true';
+const policy = {
+  id: 'INS_01J00000000000000000000000',
+  organizationId: 'ORG_A',
+  assetId,
+  policyNumber: 'SAMPLE-1',
+  insurerName: 'نمونه',
+  premiumMinor: null,
+  insuredValueMinor: null,
+  deletedAt: null,
+  status: 'ACTIVE',
+  ownershipGeneration: 2,
+  coverage: 'THIRD_PARTY',
+  validFrom: new Date('2027-03-01T00:00:00Z'),
+  validTo: new Date('2028-03-01T00:00:00Z'),
+};
+const renewal = path + '?renewalPolicyId=' + policy.id;
+const enabled = '{"provinceId":"sample","modules":["insurance"]}';
+const findFirst = jest.fn();
+const findMany = jest.fn();
+function service(
+  profile: string | undefined,
+  warningDays = 30,
+  transfer: TransferInsurancePolicy = { coveragesFollowingVehicle: [] },
+): InsuranceService {
+  const selection = assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile);
+  return createInsuranceService(
+    {
+      findById: findFirst,
+      client: { asset: { findFirst }, insurancePolicy: { findMany } },
+    } as unknown as AssetRepository,
+    {
+      policyCountsForCurrentOwner: (generation: number, row: typeof policy) =>
+        countsForCurrentOwner(row, generation, transfer),
+    } as unknown as AssetService,
+    { EXPIRY_WARNING_DAYS: warningDays, RASTA_PROVINCE_PROFILE: selection },
+  );
+}
+
+describe('GET insurance-quotes', () => {
+  let app: INestApplication;
+  let context: RequestContext;
+  let insurance: InsuranceService;
+  const compare = jest.spyOn(FixtureInsuranceComparison.prototype, 'compareWindow');
+  beforeAll(async () => {
+    const moduleRef = await Test.createTestingModule({
+      controllers: [AssetController],
+      providers: [
+        { provide: AssetService, useValue: {} },
+        {
+          provide: InsuranceService,
+          useValue: {
+            listPolicies: (id: string) => insurance.listPolicies(id),
+            compareQuotes: (...args: Parameters<InsuranceService['compareQuotes']>) =>
+              insurance.compareQuotes(...args),
+          },
+        },
+        { provide: ClaimService, useValue: {} },
+        { provide: IdempotencyStore, useValue: {} },
+      ],
+    }).compile();
+    app = moduleRef.createNestApplication();
+    app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });
+    app.use((_req: unknown, _res: unknown, next: () => void) => runWithContext(context, next));
+    app.useGlobalGuards(new RolesGuard(new Reflector()));
+    const logger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
+    app.useGlobalFilters(new AllExceptionsFilter(logger as never));
+    await app.init();
+  });
+
+  beforeEach(() => {
+    compare.mockClear();
+    context = actor;
+    insurance = service(enabled);
+    findFirst.mockReset().mockResolvedValue({ organizationId: 'ORG_A', status: 'ACTIVE' });
+  });
+
+  afterAll(async () => {
+    compare.mockRestore();
+    await app.close();
+  });
+
+  it.each(['FLEET_MANAGER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', RolesGuard.SUPER_ROLE])(
+    'returns only non-cacheable sample prices to an owner with %s',
+    async (role) => {
+      context = { ...actor, roles: [role] };
+      const response = await request(app.getHttpServer())
+        .get(path)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      expect(findFirst).toHaveBeenCalledWith({
+        where: { id: assetId, organizationId: 'ORG_A', deletedAt: null },
+        select: { organizationId: true, status: true, ownershipGeneration: true, policies: false },
+      });
+      expect(insuranceComparisonSchema.parse(response.body).offers.sampleA.status).toBe(
+        'AVAILABLE',
+      );
+    },
+  );
+
+  it.each([
+    undefined,
+    'invalid',
+    '{"provinceId":"sample","modules":["parts"]}',
+    '{"provinceId":"sample","modules":["insurance","insurance"]}',
+  ])('fails closed before any lookup for disabled profile %#', async (profile) => {
+    insurance = service(profile);
+    await request(app.getHttpServer()).get(path).expect(403);
+    await request(app.getHttpServer()).get(overlapPath).expect(403);
+    await request(app.getHttpServer()).get(renewal).expect(403);
+    expect(findFirst).not.toHaveBeenCalled();
+    expect(compare).not.toHaveBeenCalled();
+  });
+
+  it.each<Partial<RequestContext>>([
+    { authType: 'SERVICE' },
+    { roles: ['DRIVER'] },
+    { roles: ['AUDITOR', 'FLEET_MANAGER'] },
+    { organizationId: '' },
+    { userId: '' },
+  ])('requires an admitted user in an acting tenant %#', async (overrides) => {
+    context = { ...actor, ...overrides };
+    await request(app.getHttpServer()).get(path).expect(403);
+    await request(app.getHttpServer()).get(overlapPath).expect(403);
+    await request(app.getHttpServer()).get(renewal).expect(403);
+    expect(findFirst).not.toHaveBeenCalled();
+    expect(compare).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null,
+    { organizationId: 'ORG_B', status: 'ACTIVE' },
+    { organizationId: 'ORG_A', status: 'DECOMMISSIONED' },
+  ])('hides absent, foreign (even with dual membership) and retired assets %#', async (asset) => {
+    findFirst.mockResolvedValue(asset);
+    await request(app.getHttpServer()).get(renewal).expect(404);
+    await request(app.getHttpServer()).get(overlapPath).expect(404);
+    const response = await request(app.getHttpServer()).get(path).expect(404);
+    expect(response.text).not.toMatch(/ORG_B|premiumMinor/);
+    expect(compare).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid asset identifiers before lookup', async () => {
+    await request(app.getHttpServer()).get('/v1/assets/invalid/insurance-quotes').expect(400);
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    '',
+    'invalid',
+    policy.id + '&renewalPolicyId=' + policy.id,
+    policy.id + '&validFrom=2030',
+  ])('rejects malformed or ambiguous renewal parameters %# before lookup', async (value) => {
+    await request(app.getHttpServer())
+      .get(path + '?renewalPolicyId=' + value)
+      .expect(400);
+    expect(findFirst).not.toHaveBeenCalled();
+  });
+
+  describe('read-only policy verification', () => {
+    const scope = {
+      organizationId: 'ORG-DEH-0001',
+      assetId: 'AST-SEED-0001',
+      id: 'INS-SEED-0001',
+      ownershipGeneration: 0,
+    };
+    const sample = Object.freeze({
+      ...policy,
+      ...scope,
+      insurerName: 'بیمه نمونه',
+      policyNumber: 'SEED-POL-0001',
+      status: 'CANCELLED',
+      premiumMinor: 9007199254740993n,
+    });
+    const owner = {
+      id: scope.assetId,
+      organizationId: scope.organizationId,
+      deletedAt: null,
+      status: 'ACTIVE',
+      ownershipGeneration: 0,
+    };
+    const url = `/v1/assets/${scope.assetId}/insurance-policies`;
+    const lookup = jest.spyOn(fixtureVerification, 'lookup');
+
+    beforeEach(() => {
+      lookup.mockClear();
+      context = {
+        ...actor,
+        organizationId: scope.organizationId,
+        organizationIds: [scope.organizationId, 'ORG_B'],
+      };
+      findFirst.mockResolvedValue(owner);
+      findMany.mockReset().mockResolvedValue([sample]);
+    });
+    afterAll(() => lookup.mockRestore());
+
+    async function readVerification(
+      result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE',
+      mismatchedFields?: string[],
+    ): Promise<void> {
+      const response = await request(app.getHttpServer())
+        .get(url)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      expect(response.body[0]).toMatchObject({
+        status: 'CANCELLED',
+        renewalEligible: false,
+        premiumMinor: '9007199254740993',
+      });
+      expect(response.body[0].verification).toStrictEqual({
+        source: 'FIXTURE',
+        result,
+        live: 'UNCONFIRMED',
+        ...(mismatchedFields ? { mismatchedFields } : {}),
+      });
+      expect(response.text).not.toMatch(/organizationId|ownershipGeneration|private-marker|ORG_B/);
+    }
+
+    it('repeats a scoped match without sending terms, money or changing cancellation', async () => {
+      await readVerification('MATCH');
+      await readVerification('MATCH');
+      expect(lookup.mock.calls).toStrictEqual([[scope], [scope]]);
+      expect(findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { assetId: scope.assetId, organizationId: scope.organizationId, deletedAt: null },
+        }),
+      );
+    });
+
+    it.each([{ policyNumber: 'OTHER' }, { insurerName: 'دیگر' }, { coverage: 'COMPREHENSIVE' }])(
+      'reports a disagreement in recorded terms %#',
+      async (change) => {
+        findMany.mockResolvedValue([{ ...sample, ...change }]);
+        await readVerification('MISMATCH', Object.keys(change));
+      },
+    );
+
+    it('reports all differences without disclosing any reference values', async () => {
+      lookup.mockReturnValueOnce({
+        ...scope,
+        policyNumber: 'private-marker-number',
+        insurerName: 'private-marker-insurer',
+        coverage: 'COMPREHENSIVE',
+      });
+      await readVerification('MISMATCH', ['policyNumber', 'insurerName', 'coverage']);
+    });
+
+    it.each([
+      { organizationId: 'ORG_B' },
+      { assetId },
+      { id: policy.id },
+      { ownershipGeneration: 1 },
+      { raw: 'private-marker' },
+    ])('discards unrelated or malformed evidence %#', async (change) => {
+      lookup.mockReturnValueOnce({
+        ...scope,
+        policyNumber: 'private-marker-number',
+        insurerName: 'private-marker-insurer',
+        coverage: 'COMPREHENSIVE',
+        ...change,
+      });
+      await readVerification('UNAVAILABLE');
+    });
+
+    it('keeps the recorded policy readable when evidence is missing or the provider fails', async () => {
+      lookup.mockImplementationOnce(() => {
+        throw new Error('private-marker');
+      });
+      await readVerification('UNAVAILABLE');
+      findMany.mockResolvedValue([{ ...sample, id: policy.id }]);
+      await readVerification('UNAVAILABLE');
+    });
+
+    it('rejects a foreign asset before policy or fixture access even with dual membership', async () => {
+      findFirst.mockResolvedValue({ ...owner, organizationId: 'ORG_B' });
+      await request(app.getHttpServer()).get(url).expect(404);
+      expect(findMany).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it('rejects a mixed dossier before consulting the fixture for any row', async () => {
+      findMany.mockResolvedValue([sample, { ...sample, organizationId: 'ORG_B' }]);
+      const response = await request(app.getHttpServer()).get(url).expect(404);
+      expect(response.text).not.toMatch(/premiumMinor|verification|ORG_B/);
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it('denies mixed auditor roles before reading the asset or fixture', async () => {
+      context = { ...context, roles: ['FLEET_MANAGER', 'AUDITOR'] };
+      await request(app.getHttpServer()).get(url).expect(403);
+      expect(findFirst).not.toHaveBeenCalled();
+      expect(findMany).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
+    });
+
+    it.each<Partial<RequestContext>>([{ roles: ['DRIVER'] }, { authType: 'SERVICE' }])(
+      'omits verification outside comparison access %#',
+      async (override) => {
+        context = { ...context, ...override };
+        const response = await request(app.getHttpServer()).get(url).expect(200);
+        expect(response.body[0]).not.toHaveProperty('verification');
+        expect(lookup).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([{ ownershipGeneration: 1 }, { status: 'DECOMMISSIONED' }])(
+      'does not check historical or retired records %#',
+      async (change) => {
+        findFirst.mockResolvedValue({ ...owner, ...change });
+        const response = await request(app.getHttpServer()).get(url).expect(200);
+        expect(response.body[0]).not.toHaveProperty('verification');
+        expect(lookup).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it.each([path + '?includeOverlap=yes', renewal + '&includeOverlap=true'])(
+    'rejects malformed or mixed overlap requests before lookup %#',
+    async (url) => {
+      await request(app.getHttpServer()).get(url).expect(400);
+      expect(findFirst).not.toHaveBeenCalled();
+    },
+  );
+
+  describe('policy-aware comparison', () => {
+    function withPolicies(...policies: unknown[]): void {
+      findMany.mockResolvedValue(policies);
+      findFirst.mockResolvedValue({
+        id: assetId,
+        deletedAt: null,
+        organizationId: actor.organizationId,
+        status: 'ACTIVE',
+        ownershipGeneration: 2,
+        policies,
+      });
+    }
+
+    beforeEach(() => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] }).setSystemTime(now);
+      withPolicies(policy);
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    describe('new-sale overlap warning', () => {
+      const start = Date.parse(expectedWindow.validFrom);
+      const end = Date.parse(expectedWindow.validTo);
+      const futureEnd = new Date(end + 1);
+
+      it.each([
+        { validTo: new Date(start + 1) },
+        { validFrom: new Date(end - 1), validTo: futureEnd },
+        { validFrom: new Date(start), validTo: new Date(end) },
+      ])('adds only a warning and keeps the original offers %#', async (interval) => {
+        withPolicies({ ...policy, ...interval });
+        const legacy = await request(app.getHttpServer()).get(path).expect(200);
+        const response = await request(app.getHttpServer())
+          .get(overlapPath)
+          .expect(200)
+          .expect('Cache-Control', 'private, no-store');
+        expect(response.body).toEqual({
+          ...insuranceComparisonSchema.parse(legacy.body),
+          coverageOverlap: true,
+        });
+        expect(findFirst).toHaveBeenLastCalledWith({
+          where: { id: assetId, organizationId: 'ORG_A', deletedAt: null },
+          select: expect.objectContaining({
+            policies: expect.objectContaining({
+              where: expect.objectContaining({ organizationId: 'ORG_A', assetId, deletedAt: null }),
+            }),
+          }),
+        });
+      });
+
+      it.each([
+        { validTo: new Date(start) },
+        { validFrom: new Date(end), validTo: futureEnd },
+        { coverage: 'COMPREHENSIVE' },
+        { status: 'CANCELLED' },
+        { status: 'EXPIRED' },
+        { ownershipGeneration: 1 },
+        { organizationId: 'ORG_B' },
+        { assetId: 'AST-OTHER' },
+        { deletedAt: now },
+      ])('omits the warning for adjacent or unrelated coverage %j', async (override) => {
+        // Even coverage that follows a vehicle for renewal belongs to a distinct generation.
+        insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY);
+        withPolicies({ ...policy, ...override });
+        const response = await request(app.getHttpServer()).get(overlapPath).expect(200);
+        expect(insuranceComparisonSchema.parse(response.body).window).toEqual(expectedWindow);
+      });
+    });
+
+    async function expectEligibility(
+      renewalEligible: boolean,
+      reason?: string,
+      opensAt?: string,
+    ): Promise<void> {
+      const response = await request(app.getHttpServer())
+        .get(`/v1/assets/${assetId}/insurance-policies`)
+        .expect(200);
+      expect(response.body[0]).toMatchObject({ id: policy.id, renewalEligible });
+      expect(response.body[0].renewalUnavailableReason).toBe(reason);
+      if (opensAt || (!renewalEligible && !reason)) {
+        expect(response.body[0].renewalOpensAt).toBe(opensAt);
+      }
+      expect(response.text).not.toMatch(/organizationId|ownershipGeneration|offers|window/);
+      expect(compare).not.toHaveBeenCalled();
+    }
+
+    it('uses the configured warning period down to the millisecond', async () => {
+      insurance = service(enabled, 1);
+      const opening = '2028-02-29T00:00:00.000Z';
+      await expectEligibility(false, 'TOO_EARLY', opening);
+      await request(app.getHttpServer()).get(renewal).expect(422);
+      jest.setSystemTime(new Date(opening));
+      await expectEligibility(true, undefined, opening);
+      await request(app.getHttpServer()).get(renewal).expect(200);
+    });
+
+    it('clips the opening to the policy start and closes at the exact expiry', async () => {
+      const start = new Date(now.getTime() + 1);
+      withPolicies({ ...policy, validFrom: start });
+      await expectEligibility(false, 'NOT_STARTED', start.toISOString());
+      jest.setSystemTime(start);
+      await expectEligibility(true, undefined, start.toISOString());
+      jest.setSystemTime(policy.validTo);
+      await expectEligibility(false, 'EXPIRED');
+      await request(app.getHttpServer()).get(renewal).expect(422);
+    });
+
+    it('keeps history visible and follows the configured transfer rule', async () => {
+      withPolicies({ ...policy, ownershipGeneration: 1 });
+      await expectEligibility(false);
+      await request(app.getHttpServer()).get(renewal).expect(404);
+      insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY);
+      await expectEligibility(true);
+      await request(app.getHttpServer()).get(renewal).expect(200);
+    });
+
+    it('does not offer comparisons to a read-only driver', async () => {
+      context = { ...actor, roles: ['DRIVER'] };
+      await expectEligibility(false);
+      await request(app.getHttpServer()).get(renewal).expect(403);
+    });
+
+    it('does not offer renewals on retired assets', async () => {
+      findFirst.mockResolvedValue({
+        id: assetId,
+        deletedAt: null,
+        organizationId: actor.organizationId,
+        status: 'DECOMMISSIONED',
+        ownershipGeneration: 2,
+        policies: [policy],
+      });
+      await expectEligibility(false);
+      await request(app.getHttpServer()).get(renewal).expect(404);
+    });
+
+    it('repeats a private, read-only sample without disclosing policy data', async () => {
+      await expectEligibility(true);
+      const first = await request(app.getHttpServer())
+        .get(renewal)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      expect(findFirst).toHaveBeenCalledWith({
+        where: { id: assetId, organizationId: 'ORG_A', deletedAt: null },
+        select: expect.objectContaining({
+          policies: expect.objectContaining({
+            where: expect.objectContaining({ organizationId: 'ORG_A', assetId, deletedAt: null }),
+          }),
+        }),
+      });
+      const result = insuranceComparisonSchema.parse(first.body);
+      expect(result.source).toBe('FIXTURE');
+      expect(result.window).toEqual({
+        coverage: 'THIRD_PARTY',
+        validFrom: policy.validTo.toISOString(),
+        validTo: '2029-03-01T00:00:00.000Z',
+      });
+      expect(result.offers.sampleA).toMatchObject({
+        status: 'AVAILABLE',
+        currency: 'IRR',
+        premiumMinor: '12000000',
+      });
+      expect(first.text).not.toContain(policy.id);
+      expect((await request(app.getHttpServer()).get(renewal).expect(200)).body).toEqual(result);
+    });
+
+    it.each([
+      { id: 'INS-OTHER' },
+      { organizationId: 'ORG_B' },
+      { assetId: 'AST-OTHER' },
+      { deletedAt: now },
+      { ownershipGeneration: 1 },
+    ])('conceals inaccessible source policies %#', async (override) => {
+      withPolicies({ ...policy, ...override });
+      const response = await request(app.getHttpServer()).get(renewal).expect(404);
+      expect(response.text).not.toMatch(/ORG_B|INS_|premiumMinor/);
+      expect(compare).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [{ status: 'CANCELLED' }, 'INACTIVE'],
+      [{ status: 'EXPIRED' }, 'EXPIRED'],
+      [{ coverage: 'COMPREHENSIVE' }, 'UNSUPPORTED_COVERAGE'],
+      [{ validFrom: new Date(now.getTime() + 1) }, 'NOT_STARTED'],
+      [{ validTo: now }, 'EXPIRED'],
+      [{ validTo: new Date(now.getTime() - 1) }, 'EXPIRED'],
+      [{ validTo: new Date('2028-03-30T00:00:00Z') }, 'TOO_EARLY'],
+    ] as const)(
+      'rejects invalid or out-of-period policies before comparing %#',
+      async (override, reason) => {
+        withPolicies({ ...policy, ...override });
+        await expectEligibility(false, reason);
+        await request(app.getHttpServer()).get(renewal).expect(422);
+        expect(compare).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['2028-02-29T00:00:00.000Z', '2028-02-29T00:00:00.000Z'],
+      ['2028-02-29T20:30:00.000Z', '2028-03-01T00:00:00.000Z'],
+      ['2028-03-29T23:59:59.999Z', '2028-03-30T00:00:00.000Z'],
+    ])('includes both warning boundaries and never rounds back at %s', async (expiry, start) => {
+      withPolicies({ ...policy, validFrom: now, validTo: new Date(expiry) });
+      await expectEligibility(true);
+      const response = await request(app.getHttpServer()).get(renewal).expect(200);
+      expect(insuranceComparisonSchema.parse(response.body).window.validFrom).toBe(start);
+    });
+
+    const next = {
+      ...policy,
+      id: 'INS-NEXT',
+      validFrom: policy.validTo,
+      validTo: new Date('2030-01-01T00:00:00Z'),
+    };
+    const listPath = `/v1/assets/${assetId}/insurance-policies`;
+    it('identifies only current-generation blockers in the authorized dossier', async () => {
+      insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY);
+      const end = new Date('2029-03-01T00:00:00Z');
+      const last = new Date(end.getTime() - 1);
+      withPolicies(
+        policy,
+        { ...next, policyNumber: 'BLOCK-A' },
+        { ...next, id: 'INS-LAST', policyNumber: 'BLOCK-B', validFrom: last },
+        { ...policy, id: 'INS-BEFORE' },
+        { ...next, id: 'INS-AFTER', validFrom: end },
+        { ...next, id: 'INS-OLD', ownershipGeneration: 1 },
+        { ...next, id: 'INS-CANCELLED', status: 'CANCELLED' },
+        { ...next, id: 'INS-OTHER', coverage: 'COMPREHENSIVE' },
+      );
+      const response = await request(app.getHttpServer()).get(listPath).expect(200);
+      expect(response.body[0]).toMatchObject({
+        renewalEligible: false,
+        renewalUnavailableReason: 'OVERLAP',
+        renewalBlockingPolicyIds: [next.id, 'INS-LAST'],
+      });
+      expect(response.body.slice(1, 3)).toMatchObject([
+        {
+          id: next.id,
+          policyNumber: 'BLOCK-A',
+          validFrom: policy.validTo.toISOString(),
+          validTo: next.validTo.toISOString(),
+        },
+        {
+          id: 'INS-LAST',
+          policyNumber: 'BLOCK-B',
+          validFrom: last.toISOString(),
+          validTo: next.validTo.toISOString(),
+        },
+      ]);
+      const rejected = await request(app.getHttpServer()).get(renewal).expect(422);
+      expect(rejected.text).not.toMatch(/BLOCK-|INS-NEXT|renewalBlockingPolicyIds/);
+      expect(compare).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [1, 2],
+      [2, 1],
+    ])(
+      'keeps transferred coverage blocking without linking generations %i/%i',
+      async (source, blocker) => {
+        insurance = service(enabled, 30, DEFAULT_TRANSFER_INSURANCE_POLICY);
+        withPolicies(
+          { ...policy, ownershipGeneration: source },
+          { ...next, ownershipGeneration: blocker },
+        );
+        await expectEligibility(false, 'OVERLAP');
+        const response = await request(app.getHttpServer()).get(listPath).expect(200);
+        expect(response.text).not.toContain('renewalBlockingPolicyIds');
+        await request(app.getHttpServer()).get(renewal).expect(422);
+      },
+    );
+
+    it('withholds blocker links from drivers and rejects mixed-tenant history', async () => {
+      withPolicies(policy, next);
+      context = { ...actor, roles: ['DRIVER'] };
+      const history = await request(app.getHttpServer()).get(listPath).expect(200);
+      expect(history.text).not.toMatch(/renewalBlockingPolicyIds|OVERLAP/);
+      context = actor;
+      withPolicies(policy, { ...next, organizationId: 'ORG_B' });
+      const rejected = await request(app.getHttpServer()).get(listPath).expect(404);
+      expect(rejected.text).not.toMatch(/INS-NEXT|renewalBlockingPolicyIds/);
+    });
+
+    it.each([policy.validTo, new Date('2029-02-28T23:59:59.999Z')])(
+      'refuses duplicate coverage beginning at %s',
+      async (validFrom) => {
+        withPolicies(policy, { ...next, validFrom });
+        await expectEligibility(false, 'OVERLAP', '2028-01-31T00:00:00.000Z');
+        await request(app.getHttpServer()).get(renewal).expect(422);
+        expect(compare).not.toHaveBeenCalled();
+      },
+    );
+
+    it('allows adjacent, cancelled and unrelated coverage', async () => {
+      withPolicies(
+        policy,
+        { ...policy, id: 'INS-PREV' },
+        { ...next, validFrom: new Date('2029-03-01T00:00:00Z') },
+        { ...next, status: 'CANCELLED' },
+        { ...next, coverage: 'COMPREHENSIVE' },
+        { ...next, ownershipGeneration: 1 },
+      );
+      await expectEligibility(true);
+      await request(app.getHttpServer()).get(renewal).expect(200);
+    });
+  });
+});

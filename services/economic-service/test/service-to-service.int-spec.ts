@@ -1,3 +1,4 @@
+import { ulid } from 'ulid';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
@@ -272,6 +273,7 @@ describe('service-to-service access', () => {
     // its own authority (ADR-023) — and a signed tenant does not change that.
     const response = await request(http)
       .post('/v1/commissions/rules')
+      .set('Idempotency-Key', ulid())
       .set('x-internal-token', await forTenant(payer))
       .send({ organizationId: payer, businessLine: 'LOGISTICS', rateBasisPoints: 100 })
       .expect(403);

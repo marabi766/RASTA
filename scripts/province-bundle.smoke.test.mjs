@@ -1,0 +1,417 @@
+// Explicit, offline test of a trusted production bundle (see docs/province-profile.md).
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer as httpServer } from 'node:http';
+import { generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
+import { once } from 'node:events';
+import { readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { createServer } from 'node:net';
+import { join, sep } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { credentialFetch } from './credential-fetch.mjs';
+
+const workspace = realpathSync(join(import.meta.dirname, '..'));
+const fullRoot = 'RASTA_PROVINCE_SMOKE_ROOT';
+// Each reduced profile needs its own pinned bundle, even with the same services.
+const partsRoot = 'RASTA_PROVINCE_PARTS_SMOKE_ROOT';
+const procurementRoot = 'RASTA_PROVINCE_PROCUREMENT_SMOKE_ROOT';
+const preload = readFileSync(
+  join(import.meta.dirname, '__tests__/province-smoke-preload.mjs'),
+).toString('base64');
+const services = [
+  'asset',
+  'audit',
+  'document',
+  'economic',
+  'identity',
+  'marketplace',
+  'notification',
+  'organization',
+  'procurement',
+  'supplier',
+];
+const apiPaths = {
+  parts: ['orders'],
+  procurement: ['demand-requests', 'aggregations'],
+  rfq: ['rfqs', 'rfqs/R1/quotations/mine'],
+  inventory: ['warehouses'],
+  rewards: ['rewards'],
+};
+const pagePaths = {
+  parts: ['/orders'],
+  procurement: [
+    '/procurement/demands',
+    '/procurement/discovery',
+    '/procurement/discovery?view=aggregations&cursor=next&ctx=abcdefghijklmnop',
+  ],
+  rfq: [
+    '/procurement/discovery?view=buyer&cursor=next&ctx=abcdefghijklmnop',
+    '/procurement/discovery?view=supplier&cursor=next&ctx=abcdefghijklmnop',
+  ],
+  inventory: ['/inventory'],
+  rewards: ['/rewards'],
+};
+const host = '127.0.0.1';
+const secret = () => randomBytes(32).toString('hex');
+
+function settings(app, port, dbPort, profile) {
+  const address = host + ':' + port;
+  const url = 'http://' + address;
+  const redis = 'redis://' + address;
+  const common = {
+    NODE_ENV: 'production',
+    RASTA_PROVINCE_PROFILE: profile,
+    SMOKE_PORTS: String(port),
+    OTEL_EXPORTER_OTLP_ENDPOINT: url,
+    OIDC_ISSUER_URL: url,
+  };
+  if (app === 'web')
+    return {
+      ...common,
+      NEXT_TELEMETRY_DISABLED: '1',
+      API_GATEWAY_URL: url,
+      OIDC_CLIENT_ID: 'sample',
+      WEB_PUBLIC_ORIGIN: url,
+      WEB_SESSION_SECRET: secret(),
+      WEB_REDIS_URL: redis,
+    };
+  const auth = {
+    ...common,
+    OIDC_JWKS_URI: url,
+    OIDC_AUDIENCE: 'sample',
+    INTERNAL_TOKEN_SECRET: secret(),
+  };
+  if (app === 'api-gateway')
+    return {
+      ...auth,
+      REDIS_URL: redis,
+      GATEWAY_REVOCATION_LIST: 'off',
+      KEYCLOAK_ATTRIBUTE_PROPAGATION_SECONDS: '10',
+    };
+  const name = app.replace(/-service$/, '');
+  const owner = 'rasta_' + name;
+  const database = 'DATABASE_URL_' + name.toUpperCase();
+  const extra = {
+    asset: { DOCUMENT_SERVICE_URL: url },
+    document: {
+      S3_ACCESS_KEY: 'sample',
+      S3_SECRET_KEY: secret(),
+      S3_ENDPOINT: url,
+      DOCUMENT_CLAMAV_SOCKET_PATH: '/nonexistent/smoke.sock',
+    },
+    identity: {
+      AUDIT_SERVICE_URL: url,
+      KEYCLOAK_URL: url,
+      KEYCLOAK_REALM: 'sample',
+      KEYCLOAK_BACKEND_CLIENT_ID: 'sample',
+      KEYCLOAK_BACKEND_CLIENT_SECRET: secret(),
+    },
+    economic: { ORGANIZATION_SERVICE_URL: url },
+    marketplace: {
+      TEMPORAL_ADDRESS: address,
+      ECONOMIC_SERVICE_URL: url,
+      ORGANIZATION_SERVICE_URL: url,
+      SUPPLIER_SERVICE_URL: url,
+    },
+    notification: { IDENTITY_SERVICE_URL: url },
+    procurement: { SUPPLIER_SERVICE_URL: url },
+  };
+  return {
+    ...auth,
+    KAFKA_BROKERS: address,
+    KAFKA_SSL: 'true',
+    KAFKA_SASL_USERNAME: app,
+    KAFKA_SASL_PASSWORD: secret(),
+    SMOKE_DATABASE: database,
+    [database]: `postgresql://${owner}:${secret()}@${host}:${dbPort}/${owner}?connect_timeout=2`,
+    ...extra[name],
+  };
+}
+
+function checkDependencies(app, cwd) {
+  const manifest = join(workspace, app === 'web' ? 'apps' : 'services', app, 'package.json');
+  const { dependencies } = JSON.parse(readFileSync(manifest, 'utf8'));
+  const require = createRequire(join(cwd, 'start.mjs'));
+  for (const name of Object.keys(dependencies)) {
+    assert.ok(
+      realpathSync(require.resolve(name)).startsWith(join(cwd, 'node_modules') + sep),
+      name,
+    );
+  }
+}
+
+async function gatewayFixture(t, env) {
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const org = randomUUID();
+  const requests = [];
+  const ports = [env.SMOKE_PORTS];
+  // Keep a recording endpoint even for excluded procurement. A stray dispatch must fail.
+  const upstreams = services.map((name) => name.toUpperCase() + '_SERVICE_URL');
+  for (const name of ['OIDC_JWKS_URI', ...upstreams]) {
+    const server = httpServer((request, response) => {
+      response.setHeader('content-type', 'application/json');
+      if (name === 'OIDC_JWKS_URI' && request.url === '/') {
+        response.end(
+          JSON.stringify({
+            keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'sample', alg: 'RS256' }],
+          }),
+        );
+      } else {
+        requests.push([
+          name,
+          request.method,
+          request.url,
+          Boolean(request.headers['x-internal-token']),
+          request.headers['x-organization-id'] === org,
+          Boolean(request.headers.authorization),
+        ]);
+        response.writeHead(503).end('{}');
+      }
+    });
+    server.listen(0, host);
+    await once(server, 'listening');
+    t.after(() => server.close());
+    ports.push(server.address().port);
+    env[name] = 'http://' + host + ':' + server.address().port;
+  }
+  env.SMOKE_PORTS = ports.join(',');
+  const iat = Math.floor(Date.now() / 1000);
+  const claims = {
+    iss: env.OIDC_ISSUER_URL,
+    aud: env.OIDC_AUDIENCE,
+    sub: randomUUID(),
+    rasta_uid: randomUUID(),
+    org_id: org,
+    org_ids: [org],
+    org_roles: [org + ':FLEET_MANAGER'],
+    iat,
+    exp: iat + 60,
+  };
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const input = encode({ alg: 'RS256', kid: 'sample' }) + '.' + encode(claims);
+  const token =
+    input + '.' + sign('RSA-SHA256', Buffer.from(input), privateKey).toString('base64url');
+  return { requests, headers: { authorization: 'Bearer ' + token } };
+}
+
+async function probe(app, port, gateway, webOrigin, modules) {
+  const enabled = [];
+  const disabled = [];
+  for (const [name, paths] of Object.entries(app === 'web' ? pagePaths : apiPaths)) {
+    const target = modules.includes(name) ? enabled : disabled;
+    target.push(...paths);
+  }
+  const get = (path, headers) => {
+    const url = 'http://' + host + ':' + port + path;
+    const signal = AbortSignal.timeout(5000);
+    // Only the anonymous UI checks need to inspect a login redirect.
+    return app === 'web'
+      ? fetch(url, { redirect: 'manual', signal })
+      : credentialFetch(url, { headers, signal });
+  };
+  if (app === 'api-gateway') {
+    for (const path of [...enabled, ...disabled]) {
+      const response = await get('/v1/' + path);
+      assert.equal(response.status, 401, path);
+      await response.body?.cancel();
+    }
+    assert.equal(gateway.requests.length, 0);
+    const foreign = await get('/v1/orders', {
+      ...gateway.headers,
+      'x-organization-id': randomUUID(),
+    });
+    assert.equal(foreign.status, 403);
+    assert.equal((await foreign.json()).code, 'TENANT_MISMATCH');
+    assert.equal(gateway.requests.length, 0);
+    for (const path of disabled) {
+      const response = await get('/v1/' + path, gateway.headers);
+      assert.equal(response.status, 403, path);
+      assert.equal((await response.json()).code, 'FORBIDDEN');
+      assert.equal(gateway.requests.length, 0, path);
+    }
+    for (const path of enabled) {
+      const response = await get('/v1/' + path, gateway.headers);
+      await response.body?.cancel();
+      assert.equal(response.status, 503, path);
+      const service = path === 'orders' ? 'MARKETPLACE_SERVICE_URL' : 'PROCUREMENT_SERVICE_URL';
+      assert.deepEqual(gateway.requests.splice(0), [
+        [service, 'GET', '/v1/' + path, true, true, true],
+      ]);
+    }
+    return;
+  }
+  assert.equal(app, 'web');
+  // The preload binds an ephemeral internal port distinct from WEB_PUBLIC_ORIGIN.
+  const login = new URL('/login', webOrigin);
+  for (const path of enabled) {
+    const response = await get(path);
+    assert.equal(response.status, 307, path);
+    const location = new URL(response.headers.get('location'), webOrigin);
+    assert.deepEqual([...location.searchParams], [['returnTo', path]], path);
+    location.search = '';
+    assert.equal(location.href, login.href, path);
+    await response.body?.cancel();
+  }
+  for (const path of disabled) {
+    const response = await get(path);
+    assert.equal(response.status, 404, path);
+    assert.equal(response.headers.has('location'), false, path);
+    const cacheControl = response.headers.get('cache-control');
+    assert.match(cacheControl, /(?:^|,)\s*private\s*(?:,|$)/i, path);
+    assert.match(cacheControl, /(?:^|,)\s*no-store\s*(?:,|$)/i, path);
+    const html = await response.text();
+    assert.match(html, /dir="rtl"/);
+    assert.match(html, /صفحه پیدا نشد/);
+  }
+}
+
+async function boot(t, app, port, db, { runtime, profile, modules }) {
+  const cwd = realpathSync(join(runtime, app));
+  assert.equal(cwd, join(runtime, app));
+  checkDependencies(app, cwd);
+  const env = settings(app, port, db.port, profile);
+  const initialConnections = db.connections;
+  const gateway = app === 'api-gateway' ? await gatewayFixture(t, env) : undefined;
+  // Prisma detects the host OpenSSL ABI before loading its packaged native engine.
+  const arch = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
+  const prismaFlags = env.SMOKE_DATABASE
+    ? [
+        '--allow-addons',
+        '--allow-fs-read=/etc/os-release',
+        '--allow-fs-read=/usr/lib/' + arch + '-linux-gnu',
+      ]
+    : [];
+  assert.ok(
+    process.platform === 'linux' && arch,
+    'Expected a Debian Linux x64 or arm64 build host',
+  );
+  const started = performance.now();
+  const child = spawn(
+    process.execPath,
+    [
+      '--permission',
+      '--allow-fs-read=' + cwd,
+      ...prismaFlags,
+      '--no-global-search-paths',
+      '--import',
+      'data:text/javascript;base64,' + preload,
+      'start.mjs',
+    ],
+    {
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+      timeout: 30000,
+      killSignal: 'SIGKILL',
+    },
+  );
+  const closed = once(child, 'close');
+  // Never echo child output, which can include URLs or credentials.
+  let output = '';
+  const capture = (chunk) => {
+    output = (output + chunk).slice(-65536);
+  };
+  child.stdout.on('data', capture);
+  child.stderr.on('data', capture);
+  let peak = 0;
+  let listening = false;
+  let prisma;
+  try {
+    for await (const line of createInterface({ input: child.stdio[3] })) {
+      const event = JSON.parse(line);
+      peak = Math.max(peak, event.maxRSS);
+      assert.ok(!event.violation, event.violation);
+      if (event.prisma) prisma = event.prisma;
+      if (event.port) {
+        assert.ok(
+          !app.endsWith('-service'),
+          'Service accepted traffic without database verification',
+        );
+        await probe(app, event.port, gateway, env.WEB_PUBLIC_ORIGIN, modules);
+        listening = true;
+        child.kill('SIGTERM');
+      }
+    }
+  } catch (error) {
+    child.kill('SIGKILL');
+    throw error;
+  } finally {
+    await closed;
+    if (output.includes('ERR_ACCESS_DENIED'))
+      t.diagnostic('Node permission denied access outside the app');
+    t.diagnostic(
+      `elapsed=${Math.round(performance.now() - started)}ms peakRSS=${peak}KiB exit=${child.signalCode ?? child.exitCode} prisma=${prisma ?? '-'}`,
+    );
+  }
+  if (!app.endsWith('-service')) {
+    assert.ok(listening, 'HTTP probes did not run');
+    if (gateway) assert.deepEqual(gateway.requests, [], 'Unexpected late dispatch');
+    assert.equal(child.exitCode, 0);
+    return;
+  }
+  assert.ok(prisma, 'Generated Prisma engine did not reach isolated database endpoint');
+  assert.equal(child.exitCode, 1);
+  assert.ok(
+    db.connections - initialConnections >= 2,
+    'Expected both Prisma and service bootstrap to contact the scoped database',
+  );
+  assert.ok(
+    output.includes('RuntimeRoleUnverifiedError') && output.includes(env.SMOKE_DATABASE),
+    'Unexpected bootstrap failure',
+  );
+  t.diagnostic('Database unavailable as designed. Service readiness untested.');
+}
+
+async function smoke(t, rootVariable, modules) {
+  const root = process.env[rootVariable];
+  assert.ok(root?.trim(), `Set ${rootVariable} to a trusted bundle`);
+  const runtime = realpathSync(join(root, 'runtime'));
+  assert.ok(
+    !runtime.startsWith(workspace + sep) ||
+      (process.env.RASTA_SMOKE_ALLOW_LOCAL_BUILD === '1' &&
+        runtime.startsWith(join(workspace, 'build') + sep)),
+    'Use a bundle outside the workspace',
+  );
+  const profile = JSON.stringify({ provinceId: 'sample', modules });
+  const selected = services.filter((name) => name !== 'procurement' || modules.includes(name));
+  const apps = ['web', 'api-gateway', ...selected.map((name) => name + '-service')];
+  assert.deepEqual(readdirSync(runtime).sort(), [...apps].sort());
+  const db = { connections: 0, port: 0 };
+  const database = createServer((socket) => {
+    db.connections++;
+    socket.destroy();
+  });
+  database.listen(0, host);
+  await once(database, 'listening');
+  t.after(() => database.close());
+  db.port = database.address().port;
+  const unavailable = createServer((socket) => socket.destroy());
+  unavailable.listen(0, host);
+  await once(unavailable, 'listening');
+  t.after(() => unavailable.close());
+  for (const app of apps)
+    await t.test(app, (child) =>
+      boot(child, app, unavailable.address().port, db, { runtime, profile, modules }),
+    );
+}
+
+test('relocated production province deployment with full purchasing', (t) =>
+  smoke(t, fullRoot, ['parts', 'procurement', 'rfq']));
+
+test(
+  'relocated production province deployment with parts and procurement without RFQ',
+  {
+    skip:
+      process.env[procurementRoot] === undefined &&
+      `Set ${procurementRoot} for procurement without RFQ coverage`,
+  },
+  (t) => smoke(t, procurementRoot, ['parts', 'procurement']),
+);
+
+test(
+  'relocated production province deployment with parts only',
+  { skip: process.env[partsRoot] === undefined && `Set ${partsRoot} for parts-only coverage` },
+  (t) => smoke(t, partsRoot, ['parts']),
+);

@@ -1,11 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import {
-  RastaError,
+  type RastaError,
   runWithContext,
   type AuthState,
   type RequestContext,
 } from '@rasta/nest-common';
 import { registry } from '@rasta/observability';
+import { testProfile } from '../../test/province';
 import { GatewayController } from '../proxy/gateway.controller';
 import type { ProxyService } from '../proxy/proxy.service';
 import type { RateLimiter } from '../proxy/rate-limiter';
@@ -288,6 +289,7 @@ describe('a refused request reaches nothing upstream — a retried payment inclu
       { consume } as unknown as RateLimiter,
       env,
       gate,
+      testProfile,
     );
     const request = {
       method,

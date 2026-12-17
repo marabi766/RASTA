@@ -125,14 +125,23 @@ realm organizations whose whole pages `tenant-isolation.spec.ts` compares.
   (inventory-service started), and under `CI` a skip fails the job.
 - Like returns, it **provisions one person per run**, here the owner, into `ORG-E2E-INV-<run>`.
 
-## Settlements (`settlements.spec.ts`) — the one scenario that settles
+## Transactions and settlements
 
-`/settlements` is read-only, so the scenario has to make settlements before it
-can read them. It does that **through the gateway, as ORG-DEH-0001's
-administrator** (top-up → obligation → authorise → settle), which is a ledger
-movement and is why the sentence above ("no browser test may start money moving")
-carries this one exception. Nothing real moves: economic-service's only payment
-provider is the mock one, and the browser job starts it for this spec alone.
+Both suites fund the simulated wallet as ORG-DEH-0001's administrator through
+the gateway. The browser job passes the local economic runtime connection as
+`WEB_E2E_ECONOMIC_DATABASE_URL` to the test harness. Only the isolated
+`ci-live-fixture` profile is supported. The harness reconstructs fixed historical
+orders with actual wallet holds using economic-service's integration helper.
+It returns transaction ids only. No production seed route is involved.
+
+The transactions suite disputes a retained grouped purchase. Its marketplace
+record lacks an owner-issued order reference, so the portal offers the orders
+list and the gateway refuses a direct dispute. Separate API checks cover
+reserved and fabricated order sources, maintenance and grouped origination.
+
+Only the settlements suite moves simulated funds out of escrow. The payer
+authorises each retained grouped purchase and settles it through the gateway.
+The browser reads the results. The only payment provider here is the mock.
 
 - It has no cleanup, because a settlement is final and append-only: each run adds
   two, found by the ids it just made, so earlier runs on the same stack do not

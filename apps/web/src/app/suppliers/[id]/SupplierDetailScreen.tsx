@@ -1,3 +1,4 @@
+import { OrganizationReference } from '@/app/OrganizationReference';
 import type { ReactNode } from 'react';
 
 import {
@@ -89,7 +90,7 @@ export function SupplierDetailScreen({
             شناسه <Identifier>{supplier.id}</Identifier>
           </span>
           <span className="text-sm text-content-muted">
-            شناسه‌ی سازمان <Identifier>{supplier.organizationId}</Identifier>
+            شناسه‌ی سازمان <OrganizationReference id={supplier.organizationId} />
           </span>
         </div>
         <dl className="mt-4 grid gap-3 sm:grid-cols-2">

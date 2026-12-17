@@ -97,6 +97,7 @@ export class ShipmentController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ShipmentView> {
     const request = idempotentRequest(headers);
+    await this.shipments.assertOrigin(dto.originWarehouseId);
     const keyHash = commandKeyHash(CREATE_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ShipmentView>(
       CREATE_SHIPMENT_ENDPOINT,
@@ -104,7 +105,7 @@ export class ShipmentController {
       dto,
       201,
       (fence) => this.shipments.create(dto, { fence, keyHash }),
-      (stored) => this.shipments.assertVisible(stored.id),
+      (stored) => this.shipments.assertCreateReplay(dto, keyHash, stored),
     );
     return result;
   }
@@ -129,6 +130,7 @@ export class ShipmentController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ShipmentView> {
     const request = idempotentRequest(headers);
+    await this.shipments.assertCanMove(id);
     const keyHash = commandKeyHash(DISPATCH_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ShipmentView>(
       DISPATCH_SHIPMENT_ENDPOINT,
@@ -136,7 +138,7 @@ export class ShipmentController {
       { id, ...dto },
       200,
       (fence) => this.shipments.dispatch(id, dto, { fence, keyHash }),
-      (stored) => this.shipments.assertVisible(stored.id),
+      (stored) => this.shipments.assertMoveReplay('DISPATCHED', id, dto, keyHash, stored),
     );
     return result;
   }
@@ -163,6 +165,7 @@ export class ShipmentController {
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ShipmentView> {
     const request = idempotentRequest(headers);
+    await this.shipments.assertCanMove(id);
     const keyHash = commandKeyHash(DELIVER_SHIPMENT_ENDPOINT, request.key);
     const { result } = await this.idempotency.execute<ShipmentView>(
       DELIVER_SHIPMENT_ENDPOINT,
@@ -170,7 +173,7 @@ export class ShipmentController {
       { id, ...dto },
       200,
       (fence) => this.shipments.deliver(id, dto, { fence, keyHash }),
-      (stored) => this.shipments.assertVisible(stored.id),
+      (stored) => this.shipments.assertMoveReplay('DELIVERED', id, dto, keyHash, stored),
     );
     return result;
   }

@@ -1,9 +1,12 @@
 import 'reflect-metadata';
 import { APP_GUARD } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import { EnvValidationError } from '@rasta/config';
 import { AUDIT_TRAIL_TOPIC, OPS_REPLAY_TOPIC } from '@rasta/contracts';
 import {
   AuthGuard,
   AUTH_OPTIONS,
+  EventConsumer,
   InternalTokenService,
   RolesGuard,
   TokenVerifier,
@@ -17,6 +20,8 @@ import { RfqEvidenceConsumer } from './consumers/rfq-evidence.consumer';
 import { TenderEvidenceConsumer } from './consumers/tender-evidence.consumer';
 import { OPS_REPLAY_CONSUMER } from './audit/ops-replay.mapper';
 import { AuditRepository } from './audit/audit.repository';
+import { RfqEvidenceRepository } from './audit/rfq-evidence.repository';
+import { TenderEvidenceRepository } from './audit/tender-evidence.repository';
 import { AuditController } from './audit/audit.controller';
 import { AuditInternalController } from './audit/audit-internal.controller';
 import { RfqEvidenceController } from './audit/rfq-evidence.controller';
@@ -33,11 +38,7 @@ import { ENV, LOGGER } from './tokens';
 import { metricsText } from '@rasta/observability';
 import { auditExpectedActiveProducer, auditRecordsIngestedTotal } from './observability/metrics';
 import type { AuditEnv } from './config/env';
-import {
-  AUDIT_DEAD_LETTER_TOPIC,
-  DOMAIN_PROJECTOR_CONSUMER,
-  DOMAIN_TOPICS,
-} from './audit/audit.mapper';
+import { AUDIT_DEAD_LETTER_TOPIC, DOMAIN_PROJECTOR_CONSUMER } from './audit/audit.mapper';
 import { AUDIT_TRAIL_CONSUMER } from './audit/audit-trail.mapper';
 
 /**
@@ -112,7 +113,12 @@ function consumerOptions(
  */
 const QUERY_ARGUMENT = { type: 'query' } as const;
 
+function profile(...modules: string[]): string {
+  return JSON.stringify({ provinceId: 'test-province', modules });
+}
+
 const ENVIRONMENT = {
+  RASTA_PROVINCE_PROFILE: profile('parts', 'procurement', 'rfq'),
   DATABASE_URL_AUDIT: 'postgresql://rasta_audit:pw@localhost:5433/rasta_audit?schema=audit',
   KAFKA_BROKERS: 'localhost:9092',
   NODE_ENV: 'test',
@@ -337,13 +343,39 @@ describe('audit-service composition root', () => {
     expect(prisma).toBeInstanceOf(PrismaService);
   });
 
-  it('builds the projector over exactly the ten domain topics', () => {
-    // The wiring assertion that matters most: a consumer built over the wrong
-    // topic set records the wrong evidence, and nothing else would notice.
+  it('refuses an invalid profile at the environment provider', () => {
+    process.env.RASTA_PROVINCE_PROFILE = profile('rfq');
+    expect(() => providerFor(ENV).useFactory?.()).toThrow(EnvValidationError);
+  });
+
+  it.each([
+    { modules: ['insurance'], extra: [] },
+    { modules: ['parts'], extra: ['marketplace', 'supplier', 'economic'] },
+    { modules: ['procurement'], extra: ['procurement', 'supplier'] },
+    { modules: ['procurement', 'rfq'], extra: ['procurement', 'supplier', 'economic'] },
+    {
+      modules: ['parts', 'procurement', 'rfq'],
+      extra: ['marketplace', 'supplier', 'economic', 'procurement'],
+    },
+    {
+      modules: ['parts', 'procurement', 'rfq', 'inventory', 'return-shipments', 'rewards'],
+      extra: ['marketplace', 'supplier', 'economic', 'procurement', 'inventory'],
+    },
+  ])('projects exactly the active producers for $modules', ({ modules, extra }) => {
+    process.env.RASTA_PROVINCE_PROFILE = profile(...modules);
+    // Both asset topics belong to the same shared producer, even without the insurance module.
+    const shared = ['identity', 'organization', 'asset', 'insurance', 'document', 'notification'];
+    const expected = [...shared, ...extra].map((name) => `rasta.${name}.v1`);
+    const { options } = consumerOptions(DomainProjectorConsumer);
+    expect([...options.topics].sort()).toEqual(expected.sort());
+    expect(consumerOptions(AuditTrailConsumer).options.topics).toEqual([AUDIT_TRAIL_TOPIC]);
+    expect(consumerOptions(OpsReplayConsumer).options.topics).toEqual([OPS_REPLAY_TOPIC]);
+  });
+
+  it('preserves the projector group, replay policy and dead-letter topic', () => {
     const { consumer, options } = consumerOptions(DomainProjectorConsumer);
 
     expect(consumer).toBeInstanceOf(DomainProjectorConsumer);
-    expect(options.topics).toEqual([...DOMAIN_TOPICS]);
     expect(options.topics).not.toContain(AUDIT_TRAIL_TOPIC);
     expect(options.groupId).toBe(DOMAIN_PROJECTOR_CONSUMER);
     // Replay must be safe and must be on: the store rebuilds from the log.
@@ -456,22 +488,143 @@ describe('audit-service composition root', () => {
     expect(order).toEqual([]);
   });
 
-  it('starts both consumers on init, the projector first', async () => {
+  it.each([
+    // Insurance adds no service beyond the shared core.
+    { modules: ['insurance'], rfq: false },
+    { modules: ['parts'], rfq: false },
+    { modules: ['procurement'], rfq: false },
+    { modules: ['procurement', 'rfq'], rfq: true },
+    { modules: ['parts', 'procurement', 'rfq'], rfq: true },
+  ])(
+    'starts only the consumers selected by the validated profile $modules',
+    async ({ modules, rfq }) => {
+      process.env.RASTA_PROVINCE_PROFILE = profile(...modules);
+      const env = providerFor(ENV).useFactory?.() as AuditEnv;
+      // A later change to the raw environment must not change the validated selection.
+      process.env.RASTA_PROVINCE_PROFILE = rfq
+        ? profile('procurement')
+        : profile('procurement', 'rfq');
+      const order: string[] = [];
+      const module = new AppModule(
+        startable('projector', order) as unknown as DomainProjectorConsumer,
+        startable('trail', order) as unknown as AuditTrailConsumer,
+        startable('replay', order) as unknown as OpsReplayConsumer,
+        startable('evidence', order, true) as unknown as TenderEvidenceConsumer,
+        startable('rfqEvidence', order, !rfq) as unknown as RfqEvidenceConsumer,
+        idleRepository,
+        env,
+        runtimeRole,
+      );
+
+      await module.onModuleInit();
+
+      const core = ['projector', 'trail', 'replay'];
+      expect(order).toEqual(rfq ? [...core, 'rfqEvidence'] : core);
+      expect(samplerStops).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    { modules: ['procurement'], rfq: false, economic: false },
+    { modules: ['inventory'], rfq: false, economic: false },
+    { modules: ['parts'], rfq: false, economic: true },
+    { modules: ['rewards'], rfq: false, economic: true },
+    { modules: ['procurement', 'rfq'], rfq: true, economic: true },
+    { modules: ['parts', 'procurement', 'rfq'], rfq: true, economic: true },
+  ])(
+    'runs only selected audit samplers for $modules until close',
+    async ({ modules, rfq, economic }) => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+      try {
+        process.env.RASTA_PROVINCE_PROFILE = profile(...modules);
+        const empty = { held: 0, overdueCount: 0, oldestAgeSeconds: 0, newlyOverdue: [] };
+        const tenders = jest.fn().mockResolvedValue(empty);
+        const quotations = jest.fn().mockResolvedValue(empty);
+        const reconciliation = jest.fn().mockResolvedValue(0);
+        const capacity = jest.fn().mockResolvedValue([]);
+        const builder = Test.createTestingModule({ imports: [AppModule] })
+          .overrideProvider(PrismaService)
+          .useValue({ ...runtimeRole, onModuleDestroy: stopSamplers })
+          .overrideProvider(AuditRepository)
+          .useValue({
+            partitionRowCounts: capacity,
+            countMissingReconciliationEvidence: reconciliation,
+          })
+          .overrideProvider(RfqEvidenceRepository)
+          .useValue({ pendingSummary: quotations })
+          .overrideProvider(TenderEvidenceRepository)
+          .useValue({ pendingSummary: tenders });
+        for (const consumer of [
+          DomainProjectorConsumer,
+          AuditTrailConsumer,
+          OpsReplayConsumer,
+          TenderEvidenceConsumer,
+          RfqEvidenceConsumer,
+        ]) {
+          builder.overrideProvider(consumer).useValue({ start: jest.fn() });
+        }
+        const app = await builder.compile();
+        const intervalMs = 60_000;
+        const expectSamples = (rounds: number): void => {
+          expect(capacity).toHaveBeenCalledTimes(rounds);
+          expect(tenders).not.toHaveBeenCalled();
+          expect(quotations).toHaveBeenCalledTimes(rfq ? rounds : 0);
+          expect(reconciliation).toHaveBeenCalledTimes(economic ? rounds : 0);
+        };
+        try {
+          // The compiled profile stays pinned even if the environment changes before init.
+          process.env.RASTA_PROVINCE_PROFILE = rfq
+            ? profile('procurement')
+            : profile('procurement', 'rfq');
+          await app.init();
+          expectSamples(1);
+          expect(samplerStops).toHaveLength(1 + Number(rfq) + Number(economic));
+          await jest.advanceTimersByTimeAsync(intervalMs);
+          expectSamples(2);
+          await jest.advanceTimersByTimeAsync(intervalMs);
+          expectSamples(3);
+        } finally {
+          await app.close();
+        }
+        expect(samplerStops).toHaveLength(0);
+        await jest.advanceTimersByTimeAsync(intervalMs);
+        expectSamples(3);
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  it('propagates a required projector topic failure before starting other consumers', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = profile('parts');
+    const env = providerFor(ENV).useFactory?.() as AuditEnv;
+    const logger = providerFor(LOGGER).useFactory?.(env);
+    const projector = providerFor(DomainProjectorConsumer).useFactory?.(
+      env,
+      logger,
+      idleRepository,
+    ) as DomainProjectorConsumer;
     const order: string[] = [];
     const module = new AppModule(
-      startable('projector', order) as unknown as DomainProjectorConsumer,
+      projector,
       startable('trail', order) as unknown as AuditTrailConsumer,
       startable('replay', order) as unknown as OpsReplayConsumer,
       startable('evidence', order) as unknown as TenderEvidenceConsumer,
       startable('rfqEvidence', order) as unknown as RfqEvidenceConsumer,
       idleRepository,
-      providerFor(ENV).useFactory?.() as AuditEnv,
+      env,
       runtimeRole,
     );
-
-    await module.onModuleInit();
-
-    expect(order).toEqual(['projector', 'trail', 'replay', 'evidence', 'rfqEvidence']);
+    const failure = new Error('This server does not host this topic-partition');
+    const start = jest.spyOn(EventConsumer.prototype, 'start').mockRejectedValue(failure);
+    try {
+      await expect(module.onModuleInit()).rejects.toBe(failure);
+      expect(start).toHaveBeenCalledTimes(1);
+      expect(order).toEqual([]);
+    } finally {
+      start.mockRestore();
+    }
   });
 
   it('fails startup when the audit-trail consumer cannot start', async () => {
@@ -532,7 +685,8 @@ describe('audit-service composition root', () => {
 
     await expect(module.onModuleInit()).rejects.toThrow(/does not host this topic-partition/);
 
-    expect(order).toEqual(['projector', 'trail', 'replay', 'evidence', 'rfqEvidence']);
+    expect(order).toEqual(['projector', 'trail', 'replay', 'rfqEvidence']);
+    expect(samplerStops).toHaveLength(0);
   });
 
   it('stops its capacity sampler on shutdown', async () => {

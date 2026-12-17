@@ -600,7 +600,7 @@ describe('the repair orders on a request', () => {
   it('withholds completing the repair while the provider is unknown, and nothing else on the order', () => {
     expect(offered('IN_PROGRESS', 'UNKNOWN')).toEqual(['cancel', 'part', 'labour', 'cost']);
     expect(screen.getByText('تکمیل تعمیر اکنون در دسترس نیست')).toBeInTheDocument();
-    expect(screen.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(screen.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
     cleanupRender();
     expect(offered('OPEN', 'UNKNOWN')).toEqual(['start', 'cancel', 'part', 'labour', 'cost']);
   });
@@ -761,7 +761,7 @@ describe('the maintenance request page: «حالت نمایشی» (Q-14)', () =>
 
   // The approval records the obligation; a separate settlement pays it, so it moves no money
   // and a disclosure outage must not stop it (Codex PR-361 r2, the same rule as orders).
-  it('says the provider is unknown, and still offers the cost approval and cancelling', () => {
+  it('retains the cost approval and cancelling', () => {
     const view = render(
       <RequestDetailScreen
         result={{ kind: 'OK', data: { ...DETAIL, status: 'COMPLETED' } }}
@@ -770,7 +770,7 @@ describe('the maintenance request page: «حالت نمایشی» (Q-14)', () =>
         demoMode="UNKNOWN"
       />,
     );
-    expect(view.getByText('وضعیت درگاه پرداخت معلوم نیست')).toBeInTheDocument();
+    expect(view.queryByText('وضعیت درگاه پرداخت معلوم نیست')).toBeNull();
     expect(view.queryByText('حالت نمایشی')).toBeNull();
     expect(view.queryByText(/اکنون در دسترس نیست/)).toBeNull();
     expect(view.getByText('فرم تأیید نمونه')).toBeInTheDocument();

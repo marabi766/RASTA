@@ -10,6 +10,7 @@ import type {
 // `app.module.ts`, so no constructor parameter doubles as an injection token.
 import type { NotificationRepository } from '../notification/notification.repository';
 import type { ScrubbedLogger } from '../logging/scrub';
+import { rulesForProfile, type ActiveRules } from '../rules/rules';
 import { decideIntake, PoisonEventError, type IntakeDecision } from './intake';
 import {
   notificationContextKeysDroppedTotal,
@@ -56,6 +57,7 @@ export class DispatcherConsumer implements OnApplicationShutdown {
     private readonly repository: NotificationRepository,
     private readonly dedupeRetentionDays: number,
     private readonly logger: ScrubbedLogger,
+    private readonly rules: ActiveRules = rulesForProfile(),
   ) {}
 
   async start(): Promise<void> {
@@ -89,7 +91,7 @@ export class DispatcherConsumer implements OnApplicationShutdown {
   async handle(envelope: EventEnvelope, delivery: EventDelivery): Promise<HandlerOutcome> {
     let decision: IntakeDecision;
     try {
-      decision = decideIntake(envelope, delivery);
+      decision = decideIntake(envelope, delivery, this.rules);
     } catch (error) {
       if (error instanceof PoisonEventError) {
         notificationPoisonEventsTotal.inc({ reason: error.reason });

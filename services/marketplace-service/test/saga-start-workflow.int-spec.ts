@@ -28,6 +28,7 @@ it('a cancelled order recovered after missed start completes once without creati
   const client = new OrderSagaClient(
     {
       ...wiring.env,
+      RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['parts'] }),
       MARKETPLACE_TEMPORAL_ENABLED: true,
       TEMPORAL_ADDRESS: temporal.address,
       TEMPORAL_NAMESPACE: temporal.namespace ?? 'default',

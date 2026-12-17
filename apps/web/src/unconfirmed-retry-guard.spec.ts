@@ -13,7 +13,9 @@
  *
  * A module that keeps its unresolved sends by a mechanism of its own is listed
  * in `OWN_MECHANISM` with the file that does it; a new module is in neither
- * list and so is held to the shared rule. Store-backed modules account for every
+ * list and so is held to the shared rule. The form-only notification acknowledgement
+ * is exercised by exact export through its redirect and gateway request below.
+ * Store-backed modules account for every
  * static and runtime export by name, including reconciliation exemptions.
  */
 
@@ -300,10 +302,43 @@ const IN_PROGRESS = {
   correlationId: 'COR-WAIT',
 };
 
-const SHARED = CASES.filter(({ module }) => OWN_MECHANISM[module] === undefined);
+function signedSubmission(): { session: WebSession; submissionId: string; form: FormData } {
+  const session: WebSession = {
+    subject: 'guard-user',
+    username: 'guard',
+    organizationId: 'ORG_GUARD',
+    accessToken: actingAccessToken('ORG_GUARD'),
+    accessTokenExpiresAt: 2000000000,
+    refreshToken: 'test-refresh',
+    csrfToken: 'guard-csrf',
+    issuedAt: 1900000000,
+  };
+  Object.assign(process.env, {
+    API_GATEWAY_URL: 'http://gateway.test:3000',
+    OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+    OIDC_CLIENT_ID: 'rasta-web',
+    WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+    WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
+  });
+  storeSession = session;
+  const submissionId = mintSubmissionId(session);
+  const form = new FormData();
+  form.set('csrf', session.csrfToken);
+  form.set('submission', submissionId);
+  return { session, submissionId, form };
+}
+
+const ACKNOWLEDGEMENTS = CASES.filter(
+  ({ module, exported }) =>
+    module === 'apps/web/src/app/activity-center/actions.ts' && exported === 'markNotificationRead',
+);
+const SHARED = CASES.filter(
+  (entry) => OWN_MECHANISM[entry.module] === undefined && !ACKNOWLEDGEMENTS.includes(entry),
+);
 const OWN_PREVIOUS = CASES.filter(({ module }) => OWN_MECHANISM[module]?.[0] === 'PREVIOUS_STATE');
 
-it('finds the write actions, and holds every one outside OWN_MECHANISM to the shared rule', () => {
+it('discovers the acknowledgement and holds unclassified actions to the shared rule', () => {
+  expect(ACKNOWLEDGEMENTS).toHaveLength(1);
   expect(CASES.length).toBeGreaterThan(30);
   // The 7 project commands and the 14 modules of PR-830 r2's follow-up table, at least.
   expect(SHARED.length).toBeGreaterThanOrEqual(35);
@@ -311,6 +346,43 @@ it('finds the write actions, and holds every one outside OWN_MECHANISM to the sh
 
 it('names only modules that exist in OWN_MECHANISM', () => {
   for (const module of Object.keys(OWN_MECHANISM)) expect(DISCOVERED.modules).toContain(module);
+});
+
+// Acknowledgement has no previous-state parameter. Replaying the same signed
+// form must keep the original key and tenant, and uncertainty must stay visible.
+describe.each(ACKNOWLEDGEMENTS)('$label (form-only acknowledgement)', ({ action }) => {
+  afterEach(() => {
+    storeSession = null;
+    jest.restoreAllMocks();
+  });
+
+  it.each(['UNCONFIRMED', 'IN_PROGRESS'])('does not confirm a retry of %s', async (kind) => {
+    const { session, submissionId, form } = signedSubmission();
+    form.set('notification', 'NTF_test');
+    const network = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('lost reply'));
+    if (kind === 'IN_PROGRESS') {
+      network.mockImplementation(async () =>
+        Response.json(
+          { code: 'CONFLICT', message: 'pending' },
+          { status: 409, headers: { 'retry-after': '1' } },
+        ),
+      );
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(action(form)).rejects.toThrow('NEXT_REDIRECT:/activity-center?error=read');
+    }
+    expect(network).toHaveBeenCalledTimes(2);
+    for (const [url, init] of network.mock.calls) {
+      expect(String(url)).toBe('http://gateway.test:3000/v1/notifications/NTF_test/read');
+      expect(init?.method).toBe('POST');
+      const headers = new Headers(init?.headers);
+      expect(headers.get('idempotency-key')).toBe(submissionId);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+    }
+    storeSession = null;
+    await expect(action(form)).rejects.toThrow('NEXT_REDIRECT:/activity-center?error=state');
+    expect(network).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe.each(SHARED)('$label (the shared rule)', ({ action }) => {
@@ -373,21 +445,7 @@ describe.each(STORE_WRITES)('$label (SERVER_STORE behaviour)', ({ action, export
   it.each(['UNCONFIRMED', 'IN_PROGRESS'])('retry of %s stays UNCONFIRMED; a held record sends nothing', async (kind) => {
     const mode = STORE_BEHAVIOURS[module]?.[exported];
     expect(mode).toBeDefined();
-    const session: WebSession = {
-      subject: 'guard-user', username: 'guard', organizationId: 'ORG_GUARD',
-      accessToken: actingAccessToken('ORG_GUARD'), accessTokenExpiresAt: 2000000000,
-      refreshToken: 'test-refresh', csrfToken: 'guard-csrf', issuedAt: 1900000000,
-    };
-    Object.assign(process.env, {
-      API_GATEWAY_URL: 'http://gateway.test:3000', OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
-      OIDC_CLIENT_ID: 'rasta-web', WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
-      WEB_SESSION_SECRET: 'a-secret-that-is-long-enough-to-be-a-key',
-    });
-    storeSession = session;
-    const submissionId = mintSubmissionId(session);
-    const form = new FormData();
-    form.set('csrf', session.csrfToken);
-    form.set('submission', submissionId);
+    const { session, submissionId, form } = signedSubmission();
     for (const [key, value] of new URLSearchParams(
       'title=test&operationType=test&locationDescription=test&scopeOfWork=test&estimatedCost=1000&productId=PRD_01J00000000000000000000000&quantity=1&amountMinor=1000',
     )) form.set(key, value);

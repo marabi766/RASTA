@@ -1,15 +1,20 @@
+import { Plus } from 'lucide-react';
 import { redirect } from 'next/navigation';
 
-import { Alert, AppShell, Button, Identifier, PageHeader, Section, TopBar } from '@/ui';
-import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
+import { Alert, AppShell, ButtonLink, EmptyState, Identifier, PageHeader, Section, TopBar } from '@/ui';
+import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { PortalSidebar } from '@/app/PortalSidebar';
+import { PortalTenantName } from '@/app/PortalTenantName';
 import { MONEY_EFFECTS, mayOffer } from '@/lib/demo-mode';
 import { currentSession } from '@/server/current-session';
+import { fetchAssets } from '@/server/assets';
 import { fetchDemoMode } from '@/server/demo-mode';
+import { fetchRecentUsage } from '@/server/recent-usage';
 import { mintSubmissionId } from '@/server/submission';
 
+import { RecentUsageSection } from './RecentUsageSection';
 import { UsageForm } from './UsageForm';
-import { actingOrganizationLabel, actingScope } from '@/server/session-organization';
+import { actingScope } from '@/server/session-organization';
 import { pageParams } from '@/server/page-context';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
@@ -52,29 +57,30 @@ export default async function UsagePage({
     readFlash(session, params[FLASH_PARAM], named, [USAGE_CREATED]) === USAGE_CREATED
       ? named
       : null;
-  const demoMode = await fetchDemoMode(session);
+  const [demoMode, recent, assets] = await Promise.all([
+    fetchDemoMode(session),
+    fetchRecentUsage(session),
+    fetchAssets(session),
+  ]);
+  const canRecord = mayOffer(demoMode, MONEY_EFFECTS.usageRecord);
 
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={actingOrganizationLabel(session)}>
-          <form method="post" action="/auth/logout">
-            <input type="hidden" name="csrf" value={session.csrfToken} />
-            <Button type="submit" tone="secondary">
-              خروج
-            </Button>
-          </form>
-        </TopBar>
+        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
       }
       sidebar={<PortalSidebar session={session} currentHref="/usage" />}
     >
       <PageHeader
         title="ثبت کارکرد"
-        description="ساعت کارکرد یا کیلومتر پیموده‌شدهٔ یک ماشین را برای یک بازهٔ زمانی ثبت کنید."
+        description="کارکرد ماشین‌آلات را در بازه‌های زمانی بررسی و ثبت کنید."
+        actions={canRecord ? (
+          <ButtonLink href="#usage-form"><Plus size={18} aria-hidden /> ثبت کارکرد جدید</ButtonLink>
+        ) : undefined}
       />
 
-      <DemoModeNotice mode={demoMode} />
+      {demoMode === 'SIMULATED' ? <DemoModeNotice mode={demoMode} /> : null}
 
       {created ? (
         // After the redirect that follows a successful write, so a refresh
@@ -84,11 +90,13 @@ export default async function UsagePage({
         </Alert>
       ) : null}
 
-      <Section headingId="usage-form" title="بازهٔ کارکرد" className="mt-4">
-        {mayOffer(demoMode, MONEY_EFFECTS.usageRecord) ? (
+      <RecentUsageSection result={recent} assets={assets} />
+
+      <Section headingId="usage-form" title="بازهٔ کارکرد">
+        {canRecord ? (
           <UsageForm csrfToken={session.csrfToken} submissionId={mintSubmissionId(session)} />
         ) : (
-          <MoneyActionWithheld title="ثبت کارکرد اکنون در دسترس نیست" />
+          <EmptyState title="ثبت کارکرد جدید فعلاً در دسترس نیست" />
         )}
       </Section>
     </AppShell>

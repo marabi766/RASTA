@@ -73,6 +73,7 @@ const squash = (text: string | undefined) => text?.replace(/\s+/g, '');
 
 const dto = parse(read(...ASSET, 'dto.ts'));
 const controller = parse(read(...ASSET, 'asset.controller.ts'));
+const idempotency = parse(read(...ASSET, 'idempotency.ts'));
 const insuranceSource = read(
   'services',
   'asset-service',
@@ -165,7 +166,8 @@ describe('the replay key', () => {
       expect(text).toContain('this.idempotency.execute');
       // The asset is part of what the key is bound to.
       expect(text).toContain('{assetId:id,...dto}');
-      expect(text).toContain(',201,');
+      expect(text).toContain(',CREATED_STATUS,');
+      expect(topLevelConst(idempotency, 'CREATED_STATUS').getText()).toBe('201');
     },
   );
 
@@ -367,7 +369,8 @@ describe('what the service says, pinned to where it says it', () => {
       "'This policy has already expired. Record the current policy instead.'",
     );
     expect(insuranceSource).toContain("rule: 'POLICY_ALREADY_EXPIRED'");
-    expect(insuranceSource).toMatch(/if \(validTo <= new Date\(\)\)/);
+    expect(insuranceSource).toContain('if (validTo <= at)');
+    expect(insuranceSource).toContain('assertNotExpired(new Date())');
     expect(POLICY_EXPIRED_MESSAGE).toMatch(/گذشته/);
   });
 
@@ -389,9 +392,25 @@ describe('what the service says, pinned to where it says it', () => {
       const start = insuranceSource.indexOf(`async ${method}(`);
       expect(start).toBeGreaterThan(-1);
       const body = insuranceSource.slice(start, insuranceSource.indexOf('\n  }\n', start));
-      expect(body).toContain('if (fence) await fence.hold(tx)');
+      const hold =
+        method === 'recordPolicy' ? 'await fence?.hold(tx)' : 'if (fence) await fence.hold(tx)';
+      expect(body).toContain(hold);
+      expect(body.indexOf(hold)).toBeLessThan(body.indexOf('this.lockOwned('));
       expect(body).toContain('return fence ? fence.complete(tx, view) : view');
-      expect(body.indexOf('fence.hold')).toBeLessThan(body.indexOf('enqueueEvent'));
+      if (method === 'recordPolicy') {
+        const recheck = body.indexOf('assertNotExpired(recordedAt)');
+        const insert = body.indexOf('tx.insurancePolicy.create(');
+        const verify = body.indexOf('this.verifiedPolicy(dto, {');
+        expect(recheck).toBeGreaterThan(body.indexOf('this.lockOwned('));
+        expect(insert).toBeGreaterThan(recheck);
+        expect(verify).toBeGreaterThan(insert);
+        expect(verify).toBeLessThan(body.indexOf('enqueueEvent'));
+        const verifiedView = body.slice(verify, body.indexOf('enqueueEvent'));
+        expect(verifiedView).toContain('...toPolicyView(row, recordedAt.getTime())');
+        expect(verifiedView).toContain('recordedAt: recordedAt.toISOString()');
+        expect(body).not.toContain('receiptProof');
+      }
+      expect(body.indexOf('fence.complete')).toBeGreaterThan(body.indexOf('appendTimeline'));
     }
   });
 });

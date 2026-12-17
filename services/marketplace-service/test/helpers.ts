@@ -194,9 +194,19 @@ export function wire(
   const events = new EventPublisher(env);
   const idempotency = new IdempotencyStore(prisma, env);
   const repository = new OrderRepository(prisma);
-  const orders = new OrderService(prisma, repository, events, env, hierarchy);
+  const orders = new OrderService(
+    prisma,
+    repository,
+    events,
+    env,
+    hierarchy,
+    {
+      assertEligible: async () => undefined,
+    },
+    { assertSimulated: async () => undefined },
+  );
   const returns = new ReturnService(prisma, new ReturnRepository(prisma), events, env, goods);
-  const catalogue = new CatalogueService(prisma, events);
+  const catalogue = new CatalogueService(prisma, events, { isEligible: async () => false });
 
   return { prisma, env, events, idempotency, repository, orders, returns, catalogue };
 }
@@ -240,7 +250,8 @@ export function asActor<T>(options: ActorOptions, fn: () => Promise<T>): Promise
     ...(options.callerService ? { callerService: options.callerService } : {}),
   } as RequestContext;
 
-  return runWithContext(context, fn);
+  // Await lazy Prisma promises before leaving the tenant context.
+  return runWithContext(context, async () => await fn());
 }
 
 /** A unique idempotency key per call site. */
@@ -387,6 +398,21 @@ export function outboxFor(prisma: PrismaService, organizationId: string) {
   );
 }
 
+/** Read both preconditions together after an order has changed stock. */
+export async function sellerSnapshot(
+  prisma: PrismaService,
+  organizationId: string,
+  offerId: string,
+): Promise<{ expectedVersion: number; expectedRevision: string }> {
+  return asActor({ organizationId, roles: ['SUPPLIER'] }, async () => {
+    const row = await prisma.client.offer.findUniqueOrThrow({
+      where: { id: offerId, organizationId },
+      select: { version: true, updatedAt: true },
+    });
+    return { expectedVersion: row.version, expectedRevision: row.updatedAt.toISOString() };
+  });
+}
+
 /**
  * A product and a published offer, ready to order.
  *
@@ -403,7 +429,7 @@ export async function publishOffer(
     leadTimeDays?: number;
     name?: string;
   } = {},
-): Promise<{ productId: string; offerId: string }> {
+): Promise<{ productId: string; offerId: string; revision: string }> {
   return asActor(
     { organizationId: supplierOrganizationId, roles: ['SUPPLIER'], userId: 'USR-ITEST-SUP' },
     async () => {
@@ -425,7 +451,7 @@ export async function publishOffer(
         publish: true,
       });
 
-      return { productId: product.id, offerId: offer.id };
+      return { productId: product.id, offerId: offer.id, revision: offer.revision };
     },
   );
 }

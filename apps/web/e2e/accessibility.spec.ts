@@ -142,6 +142,7 @@ const SIGNED_IN_PAGES: readonly { readonly path: string; readonly title: string 
   { path: '/maintenance/MNT-SEED-0001', title: /.+/ },
   { path: '/usage', title: 'ثبت کارکرد' },
   { path: '/inventory', title: 'انبار' },
+  { path: '/procurement/demands', title: 'نیازهای تدارکات' },
   { path: '/suppliers', title: 'تأمین‌کنندگان' },
   { path: '/projects', title: 'پروژه‌های عمرانی' },
   { path: '/organizations', title: /.+/ },
@@ -154,6 +155,11 @@ test.describe('the signed-in pages (live stack)', () => {
   );
 
   for (const { path, title } of SIGNED_IN_PAGES) {
+    if (
+      process.env.RASTA_PROVINCIAL_E2E === 'true' &&
+      /^\/(drivers|maintenance|usage|projects)(\/|$)/.test(path)
+    )
+      continue;
     test(`${path} has no WCAG 2.1 AA violations and fits the screen`, async ({ context, page }) => {
       await installLiveSession(context, 'orgAdmin');
       await page.goto(path);

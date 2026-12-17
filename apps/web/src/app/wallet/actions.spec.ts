@@ -1,10 +1,11 @@
 /**
  * @jest-environment node
  */
+import { signedTopUp } from '@/test/top-up-receipt';
 import { CSRF_FIELD } from '@/server/csrf';
 import { feedbackFor } from '@/test/release-query';
 import { RELEASE_FIELD } from '@/lib/release-messages';
-import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
+import { SUBMISSION_FIELD, isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
 import type { WebSession } from '@/server/session';
 
 import WalletPage from './page';
@@ -91,6 +92,29 @@ const SESSION = {
 } satisfies WebSession;
 
 const WALLET_ID = 'WLT_1';
+const CAPTURED = {
+  paymentIntentId: 'PAY_00000000000000000000000001',
+  transactionId: 'TXN_00000000000000000000000002',
+  journalId: 'JRN_00000000000000000000000003',
+  status: 'CAPTURED',
+  amountMinor: '1000000',
+  currency: 'IRR',
+  provider: 'mock',
+  simulated: true,
+  balances: {
+    ledgerBalanceMinor: '1000000',
+    pendingBalanceMinor: '0',
+    availableBalanceMinor: '1000000',
+  },
+} as const;
+const DECLINED = {
+  ...CAPTURED,
+  status: 'FAILED',
+  transactionId: null,
+  journalId: null,
+  balances: null,
+  failureReason: 'PROVIDER_DECLINED',
+} as const;
 const WALLET_SUBJECT = { surface: 'wallet', target: WALLET_ID } as const;
 
 function formData(
@@ -114,10 +138,313 @@ beforeEach(() => {
   currentSession.mockResolvedValue(SESSION);
   topUpWallet.mockReset().mockResolvedValue({
     kind: 'CREATED',
-    data: { paymentIntentId: 'PI_1', transactionId: 'TXN_1' },
+    data: CAPTURED,
     correlationId: 'corr-sample',
   });
   redirect.mockClear();
+});
+
+describe('top-up gateway responses', () => {
+  it('uses the economic-service v2 capture and decline vectors for the synthetic gateway', () => {
+    const context = {
+      bearer: 'sample-access',
+      issuer: 'https://issuer.example',
+      subject: 'sample-creator',
+      organizationId: 'org-caller',
+      walletId: 'wallet-sample',
+      submissionId: 'sample-payment-key',
+    };
+    const payment = { paymentIntentId: 'intent-sample', amountMinor: '2500' };
+    const capture = signedTopUp(
+      {
+        ...CAPTURED,
+        ...payment,
+        transactionId: 'tx',
+        journalId: 'credit',
+        balances: {
+          ledgerBalanceMinor: '3100',
+          pendingBalanceMinor: '100',
+          availableBalanceMinor: '3000',
+        },
+      },
+      context,
+    );
+    const decline = signedTopUp({ ...DECLINED, ...payment }, context);
+    // Pinned independently by economic-service's payment-ownership.spec.ts.
+    expect(capture.receiptProof).toBe(
+      '3c47ff6313268ffc025aa6dda4a12cdea0f4c8ea79f4457cf2da40f8fdc1f70e',
+    );
+    expect(decline.receiptProof).toBe(
+      '252fe890d71a21eab38e2e0dc974997aaeead462debadfde04ac9c35fd3ba28d',
+    );
+  });
+
+  const { topUpWallet: post } =
+    jest.requireActual<typeof import('@/server/wallet')>('@/server/wallet');
+
+  const binding = {
+    bearer: SESSION.accessToken,
+    organizationId: SESSION.organizationId,
+    subject: SESSION.subject,
+    walletId: WALLET_ID,
+  };
+  function gateway(...receipts: (Record<string, unknown> | Response)[]): string[] {
+    const keys: string[] = [];
+    const send: typeof fetch = async (_url, init) => {
+      const submissionId = new Headers(init?.headers).get('idempotency-key') ?? '';
+      keys.push(submissionId);
+      const receipt = receipts.shift();
+      if (!receipt) throw new Error('Unexpected top-up request');
+      return receipt instanceof Response
+        ? receipt
+        : Response.json(signedTopUp(receipt, { ...binding, submissionId }), { status: 201 });
+    };
+    topUpWallet.mockImplementation((...args: Parameters<typeof post>) =>
+      post(args[0], args[1], args[2], args[3], send),
+    );
+    return keys;
+  }
+
+  it.each([
+    {
+      scenario: 'an explicitly unresolved 422',
+      body: {
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: 'private service message',
+        details: [{ path: 'topUp', code: 'TOP_UP_UNRESOLVED', message: 'private detail' }],
+      },
+    },
+    {
+      scenario: 'a bare 422 with a validation-like message',
+      body: { code: 'BUSINESS_RULE_VIOLATION', message: 'A top-up must be positive' },
+    },
+  ])(
+    'holds $scenario across reloads and blocks another charge under a new key',
+    async ({ body }) => {
+      const keys = gateway(Response.json(body, { status: 422 }));
+      const form = formData({ amountMinor: '۱٬۰۰۰٬۰۰۰' });
+      const submissionId = form.get(SUBMISSION_FIELD);
+      const saved = { submissionId, values: { amountMinor: CAPTURED.amountMinor } };
+      expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: expect.any(String),
+        ...saved,
+      });
+      expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'HELD', ...saved });
+      const other = formData({ amountMinor: '2000' });
+      expect(other.get(SUBMISSION_FIELD)).not.toBe(submissionId);
+      expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, other)).toMatchObject({
+        kind: 'HELD',
+        ...saved,
+      });
+      expect(keys).toEqual([submissionId]);
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps a proven 400 validation refusal editable with the same submission id', async () => {
+    gateway(
+      Response.json(
+        { code: 'VALIDATION_FAILED', message: 'A top-up must be positive' },
+        { status: 400 },
+      ),
+    );
+    const form = formData({ amountMinor: CAPTURED.amountMinor });
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
+      kind: 'INVALID',
+      submissionId: form.get(SUBMISSION_FIELD),
+      values: { amountMinor: CAPTURED.amountMinor },
+      fieldErrors: {},
+      message: 'مبلغ باید بیشتر از صفر باشد',
+    });
+    expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'IDLE' });
+  });
+
+  it.each([
+    CAPTURED,
+    DECLINED,
+    ...[
+      'INSUFFICIENT_FUNDS',
+      'ISSUER_TIMEOUT',
+      'NOT_PERMITTED',
+      'PROVIDER_UNAVAILABLE',
+      'UNSUPPORTED_DIRECTIVE',
+      'DECLINED',
+      'CAPTURE_DECLINED',
+      'CAPTURE_NOT_CREDITED',
+      'WALLET_BALANCE_LIMIT',
+    ].map((failureReason) => ({ ...DECLINED, failureReason })),
+  ])('settles fresh and replayed $status receipts $#', async (receipt) => {
+    const form = formData({ amountMinor: '۱٬۰۰۰٬۰۰۰' });
+    const key = form.get(SUBMISSION_FIELD);
+    const keys = gateway(receipt, receipt);
+    for (const attempt of [1, 2]) {
+      const result = submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form);
+      if (receipt.status === 'CAPTURED') {
+        await expect(result).rejects.toThrow('NEXT_REDIRECT:/wallet');
+        expect(redirect).toHaveBeenCalledTimes(attempt);
+      } else {
+        const state = await result;
+        expect(state).toStrictEqual({
+          kind: 'DECLINED',
+          correlationId: expect.any(String),
+        });
+        expect(state).not.toHaveProperty('submissionId');
+        expect(redirect).not.toHaveBeenCalled();
+      }
+      const restored = await restoreTopUp(SESSION, WALLET_ID);
+      expect(restored).toStrictEqual({
+        kind: 'IDLE',
+        submissionId: expect.any(String),
+      });
+      expect(isBoundSubmissionId(restored.submissionId, SESSION)).toBe(true);
+      expect(restored.submissionId).not.toBe(key);
+    }
+    expect(keys).toEqual([key, key]);
+  });
+
+  describe.each([CAPTURED, DECLINED])('binding a $status receipt', (receipt) => {
+    it.each([
+      ['missing', { receiptProof: undefined }],
+      ['malformed', { receiptProof: 'legacy' }],
+      ['tenant', { organizationId: 'ORG-OTHER' }],
+      ['issuer', { issuer: 'https://other.example' }],
+      ['subject', { subject: 'another-admin' }],
+      ['bearer', { bearer: 'another-token' }],
+      ['wallet', { walletId: 'WLT_2' }],
+      ['submission', { submissionId: mintSubmissionId(SESSION) }],
+      ['intent', { paymentIntentId: 'PAY_00000000000000000000000004' }],
+      ['outcome', { status: receipt.status === 'FAILED' ? 'CAPTURED' : 'FAILED' }],
+    ] as const)(
+      'holds an equal-amount response with a crossed or absent %s proof',
+      async (_label, change) => {
+        const form = formData({ amountMinor: receipt.amountMinor });
+        const submissionId = String(form.get(SUBMISSION_FIELD));
+        const crossed = signedTopUp(
+          { ...receipt, ...change },
+          { ...binding, submissionId, ...change },
+        );
+        const keys = gateway({ ...receipt, receiptProof: crossed.receiptProof });
+        const saved = { submissionId, values: { amountMinor: receipt.amountMinor } };
+        expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
+          kind: 'UNCONFIRMED',
+          correlationId: expect.any(String),
+          ...saved,
+        });
+        const held = { kind: 'HELD', ...saved };
+        expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject(held);
+        const other = formData({ amountMinor: receipt.amountMinor });
+        expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, other)).toMatchObject(held);
+        expect(keys).toEqual([submissionId]);
+        expect(redirect).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('holds a replay even for a one-rial mismatch beyond safe integer precision', async () => {
+    const amountMinor = '9007199254740992';
+    const keys = gateway(
+      { ...DECLINED, amountMinor },
+      { ...CAPTURED, amountMinor: '9007199254740993' },
+    );
+    const form = formData({ amountMinor });
+    const submissionId = form.get(SUBMISSION_FIELD);
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toMatchObject({
+      kind: 'DECLINED',
+    });
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toMatchObject({
+      kind: 'UNCONFIRMED',
+      submissionId,
+      values: { amountMinor },
+    });
+    expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'HELD', submissionId });
+    expect(keys).toEqual([submissionId, submissionId]);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('keeps the form locked if the store cannot clear a verified decline', async () => {
+    const store = memoryUnresolvedStore();
+    useUnresolvedStore(store);
+    jest.spyOn(store, 'settle').mockRejectedValueOnce(new UnresolvedStoreUnavailable());
+    const keys = gateway(DECLINED);
+    const form = formData({ amountMinor: CAPTURED.amountMinor });
+    const submissionId = form.get(SUBMISSION_FIELD);
+    const saved = { submissionId, values: { amountMinor: CAPTURED.amountMinor } };
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: expect.any(String),
+      ...saved,
+    });
+    expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'HELD', ...saved });
+    const other = formData({ amountMinor: '2000' });
+    expect(other.get(SUBMISSION_FIELD)).not.toBe(submissionId);
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, other)).toMatchObject({
+      kind: 'HELD',
+      ...saved,
+    });
+    expect(keys).toEqual([submissionId]);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['unknown status', { ...CAPTURED, status: 'APPROVED' }],
+    ['wrong currency', { ...CAPTURED, currency: 'USD' }],
+    ['wrong amount', { ...CAPTURED, amountMinor: '1000001' }],
+    ['noncanonical amount', { ...CAPTURED, amountMinor: '01000000' }],
+    ['wrong provider', { ...CAPTURED, provider: 'other' }],
+    ['real payment', { ...CAPTURED, simulated: false }],
+    ['invalid payment ID', { ...CAPTURED, paymentIntentId: 'PAY_bad' }],
+    ['invalid transaction ID', { ...CAPTURED, transactionId: CAPTURED.journalId }],
+    ['missing journal', { ...CAPTURED, journalId: undefined }],
+    ['invalid journal ID', { ...CAPTURED, journalId: 'JRN_bad' }],
+    ['capture with failure', { ...CAPTURED, failureReason: 'private' }],
+    [
+      'inconsistent balances',
+      { ...CAPTURED, balances: { ...CAPTURED.balances, pendingBalanceMinor: '1' } },
+    ],
+    ['decline with transaction', { ...DECLINED, transactionId: CAPTURED.transactionId }],
+    ['decline with journal', { ...DECLINED, journalId: CAPTURED.journalId }],
+    ['decline with balances', { ...DECLINED, balances: CAPTURED.balances }],
+    ['decline missing balances', { ...DECLINED, balances: undefined }],
+    ['unknown refund', { ...DECLINED, failureReason: 'CAPTURED_REFUND_UNKNOWN' }],
+    ['pending credit', { ...DECLINED, failureReason: 'CAPTURED_NOT_CREDITED' }],
+    ['null reason', { ...DECLINED, failureReason: null }],
+    ['missing reason', { ...DECLINED, failureReason: undefined }],
+    ['private reason', { ...DECLINED, failureReason: 'private-provider-detail' }],
+    ['padded reason', { ...DECLINED, failureReason: ' PROVIDER_DECLINED ' }],
+    ['foreign decline', { ...DECLINED, organizationId: 'ORG_OTHER' }],
+    ['foreign capture', { ...CAPTURED, organizationId: 'ORG_OTHER' }],
+    ['wrong declined wallet', { ...DECLINED, walletId: 'WLT_OTHER' }],
+    ['wrong captured wallet', { ...CAPTURED, walletId: 'WLT_OTHER' }],
+    ['wrong decline key', { ...DECLINED, idempotencyKey: 'other-key' }],
+    ['wrong capture key', { ...CAPTURED, idempotencyKey: 'other-key' }],
+    ['null tenant', { ...DECLINED, organizationId: null }],
+    ['conflicting tenant alias', { ...DECLINED, tenantId: 'ORG_OTHER' }],
+    ['conflicting key alias', { ...CAPTURED, submissionId: 'other-key' }],
+    ['decline without intent', { ...DECLINED, paymentIntentId: null }],
+    ['decline for another amount', { ...DECLINED, amountMinor: '1000001' }],
+    ['decline in another currency', { ...DECLINED, currency: 'USD' }],
+    ['decline from another provider', { ...DECLINED, provider: 'other' }],
+    ['real decline', { ...DECLINED, simulated: false }],
+  ] as const)('keeps %s unresolved and blocks a second send', async (_label, receipt) => {
+    const keys = gateway(receipt);
+    const form = formData({ amountMinor: '۱٬۰۰۰٬۰۰۰' });
+    const submissionId = form.get(SUBMISSION_FIELD);
+    const saved = { submissionId, values: { amountMinor: CAPTURED.amountMinor } };
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: expect.any(String),
+      ...saved,
+    });
+    const held = { kind: 'HELD', ...saved };
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toMatchObject(held);
+    expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject(held);
+    const other = formData({ amountMinor: '2000' });
+    expect(other.get(SUBMISSION_FIELD)).not.toBe(submissionId);
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, other)).toMatchObject(held);
+    expect(keys).toEqual([submissionId]);
+    expect(redirect).not.toHaveBeenCalled();
+  });
 });
 
 describe('topping up — the full order of checks', () => {
@@ -486,6 +813,7 @@ describe('F1: explicit reconciliation for every held top-up', () => {
         jest.spyOn(store, 'settle').mockRejectedValueOnce(new UnresolvedStoreUnavailable());
       topUpWallet.mockResolvedValue({
         kind: cause === 'LOST_CONFIRMATION' ? 'CREATED' : 'UNKNOWN_OUTCOME', correlationId: 'LOST',
+        data: { ...CAPTURED, amountMinor: '1000' },
       });
       await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, formData({ amountMinor: '1000' })).catch((error) => {
         if (!String(error).includes('NEXT_REDIRECT')) throw error;

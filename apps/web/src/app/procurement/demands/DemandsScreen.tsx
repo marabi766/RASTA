@@ -15,6 +15,7 @@ import { formatJalaliDateTime, toPersianDigits } from '@/lib/format';
 import { demandStatusLabel } from '@/lib/labels';
 import { withContext, type InContext } from '@/lib/page-context';
 import type { DemandListQuery, DemandPage, DemandRecord, ReadResult } from '@/server/demands';
+import { formatCount } from '../ProcurementFacts';
 
 /**
  * The organization's demands (`/procurement/demands`), newest first. A pure
@@ -70,7 +71,7 @@ function StatusFilter({ query }: { query: InContext<DemandListQuery> }) {
 
 function DemandRow({ demand, context }: { demand: DemandRecord; context: string }) {
   return (
-    <li className="rounded-lg border border-border bg-surface-raised p-4">
+    <li className="rounded-lg border border-border bg-surface-raised p-4 wrap-anywhere">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <Link
           href={withContext(context, `/procurement/demands/${encodeURIComponent(demand.id)}`)}
@@ -81,9 +82,9 @@ function DemandRow({ demand, context }: { demand: DemandRecord; context: string 
         <StatusBadge status={demand.status} label={demandStatusLabel(demand.status)} />
       </div>
       <p className="mt-2 text-sm">
-        کالا <Identifier>{demand.productId}</Identifier> · مقدار{' '}
-        {toPersianDigits(String(demand.quantity))}
+        کالا <Identifier>{demand.productId}</Identifier> · مقدار {formatCount(demand.quantity)}
       </p>
+      {demand.note ? <p className="mt-2 text-sm text-content-muted">{demand.note}</p> : null}
       <p className="mt-1 text-sm text-content-muted">
         ثبت در {formatJalaliDateTime(demand.submittedAt)}
       </p>

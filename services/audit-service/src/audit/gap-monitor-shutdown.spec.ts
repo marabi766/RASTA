@@ -1,3 +1,4 @@
+import { parseProvinceProfile } from '@rasta/config';
 import { createSafePrismaClient } from '@rasta/nest-common';
 import { Test } from '@nestjs/testing';
 import { ENV } from '../tokens';
@@ -31,6 +32,10 @@ import { TenderGapMonitor } from './tender-gap-monitor';
  */
 
 const SUMMARY = [{ held: 0n, overdue: 0n, oldest: null }];
+const PROFILE = parseProvinceProfile({
+  provinceId: 'test-province',
+  modules: ['procurement', 'rfq'],
+});
 
 /** A database whose `heldQuery`-th query is held until the test releases it, and which counts what runs after `$disconnect`. */
 function slowDatabase(heldQuery = 1) {
@@ -315,6 +320,7 @@ describe('the other samplers at the shutdown deadline', () => {
       noop,
       { partitionRowCounts } as unknown as AuditRepository,
       {
+        profile: PROFILE,
         AUDIT_EXPECTED_ACTIVE_PRODUCERS: [],
       } as never,
       {
@@ -370,6 +376,7 @@ describe('the other samplers at the shutdown deadline', () => {
       },
     };
     const env = {
+      profile: PROFILE,
       AUDIT_EXPECTED_ACTIVE_PRODUCERS: [],
       AUDIT_RECONCILIATION_EVIDENCE_LOOKBACK_HOURS: 24,
     } as never;

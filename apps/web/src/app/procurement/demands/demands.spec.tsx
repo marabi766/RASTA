@@ -17,6 +17,8 @@ import type { DemandFormState } from './demand-form-state';
 import { DemandsScreen } from './DemandsScreen';
 import { UnresolvedDemandNotice } from './UnresolvedDemandNotice';
 
+jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
+
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- CommonJS, shared with the .mjs checks
 const { authoredFiles } = require('../../../../../../scripts/authored-source-inventory.cjs') as {
   authoredFiles: (dir: string) => string[];
@@ -87,6 +89,7 @@ describe('the list', () => {
       screen.getByText(labels.demandStatusLabel('WITHDRAWN'), { selector: 'span' }),
     ).toBeTruthy();
     const link = screen.getByRole('link', { name: /DMR_1/ });
+    expect(screen.getByText(/۱٬۲۰۰/)).toBeTruthy();
     expect(link.getAttribute('href')).toContain('/procurement/demands/DMR_1');
   });
 
@@ -148,6 +151,7 @@ describe('the detail', () => {
   it('shows the demand and the window it joined, read-only', () => {
     const { container } = render(
       <DemandDetailScreen
+        context={QUERY.context}
         result={{ kind: 'OK', data: DEMAND }}
         aggregation={{ kind: 'OK', data: AGGREGATION }}
         notice="submitted"
@@ -159,8 +163,9 @@ describe('the detail', () => {
       'بودجه تغییر کرد',
       labels.aggregationStatusLabel('CANCELLED'),
       labels.shortfallPolicyLabel('EXTEND'),
-      '۱۲۰۰',
-      '۴۰۰۰',
+      '۱٬۲۰۰',
+      '۴٬۰۰۰',
+      '۳٬۰۰۰',
       demandCommands.DEMAND_NOTICE_TEXT.submitted,
     ]) {
       expect(text).toContain(expected);
@@ -171,7 +176,11 @@ describe('the detail', () => {
 
   it('another organization’s demand reads exactly like one that does not exist', () => {
     const { container } = render(
-      <DemandDetailScreen result={{ kind: 'NOT_FOUND' }} aggregation={null} />,
+      <DemandDetailScreen
+        context={QUERY.context}
+        result={{ kind: 'NOT_FOUND' }}
+        aggregation={null}
+      />,
     );
     expect(container.textContent).toContain('این نیاز پیدا نشد');
     expect(container.textContent).toContain('در سازمان فعال شما نیست');
@@ -180,6 +189,7 @@ describe('the detail', () => {
   it('an aggregation that could not be read is said apart from the demand', () => {
     const { container } = render(
       <DemandDetailScreen
+        context={QUERY.context}
         result={{ kind: 'OK', data: DEMAND }}
         aggregation={{ kind: 'UNAVAILABLE', status: 503, correlationId: 'corr-agg' }}
       />,
@@ -355,13 +365,20 @@ describe('Persian orthography of everything the demand screens say', () => {
       <DemandsScreen key="f" result={{ kind: 'FORBIDDEN' }} query={QUERY} />,
       <DemandsScreen key="n" result={{ kind: 'NOT_FOUND' }} query={QUERY} />,
       <DemandDetailScreen
+        context={QUERY.context}
         key="d"
         result={{ kind: 'OK', data: DEMAND }}
         aggregation={{ kind: 'OK', data: AGGREGATION }}
         notice="submitted"
       />,
-      <DemandDetailScreen key="x" result={{ kind: 'NOT_FOUND' }} aggregation={null} />,
       <DemandDetailScreen
+        context={QUERY.context}
+        key="x"
+        result={{ kind: 'NOT_FOUND' }}
+        aggregation={null}
+      />,
+      <DemandDetailScreen
+        context={QUERY.context}
         key="a"
         result={{ kind: 'OK', data: DEMAND }}
         aggregation={{ kind: 'FORBIDDEN' }}

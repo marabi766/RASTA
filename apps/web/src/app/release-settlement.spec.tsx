@@ -19,8 +19,10 @@ import { ReleaseFeedback } from '@/app/ReleaseFeedback';
 import { CSRF_FIELD } from '@/lib/form-fields';
 import { releaseMessage, type ReleaseSurface } from '@/lib/release-messages';
 import { boundQuery } from '@/test/page-context';
+import { procurementProfile } from '@/test/procurement/profiles';
 
 Object.assign(process.env, {
+  RASTA_PROVINCE_PROFILE: procurementProfile,
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',

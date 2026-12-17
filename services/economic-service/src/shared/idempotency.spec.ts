@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { ArgumentsHost } from '@nestjs/common';
 import type { Logger } from '@rasta/logging';
-import { AllExceptionsFilter, createSystemContext, runWithContext } from '@rasta/nest-common';
+import {
+  AllExceptionsFilter,
+  RastaError,
+  createSystemContext,
+  runWithContext,
+} from '@rasta/nest-common';
 import {
   IdempotencyStore,
   TerminalRefusalError,
@@ -646,6 +651,37 @@ describe('IdempotencyStore.run — when the claim is released', () => {
     expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
   });
 
+  it('binds a refusal in the transaction that returned a declined refund hold', async () => {
+    const update = jest.fn().mockResolvedValueOnce({ count: 1 }).mockResolvedValue({ count: 0 });
+    const { store, idempotencyKey, tx } = claimedStore(update);
+    const refusals = { DECLINED: { code: 'BUSINESS_RULE_VIOLATION', message: 'Final' } } as const;
+    const refusal = new TerminalRefusalError('DECLINED', refusals.DECLINED);
+    await expect(
+      asTenant(() =>
+        store.run(
+          'POST /x',
+          'K',
+          {},
+          200,
+          async (answer) => {
+            await answer.refuse(tx, refusal);
+            throw refusal;
+          },
+          { ...openly, terminalRefusals: refusals },
+        ),
+      ),
+    ).rejects.toBe(refusal);
+    expect(update).toHaveBeenNthCalledWith(1, {
+      where: ownClaim(idempotencyKey),
+      data: {
+        state: 'COMPLETED',
+        responseStatus: 422,
+        responseBody: { refusal: 'DECLINED' },
+        claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
+      },
+    });
+  });
+
   it('records a declared refusal only on its own claim', async () => {
     const { store, idempotencyKey } = claimedStore(jest.fn().mockResolvedValue({ count: 1 }));
     const refusals = { DECLINED: { code: 'BUSINESS_RULE_VIOLATION', message: 'Final' } } as const;
@@ -660,7 +696,12 @@ describe('IdempotencyStore.run — when the claim is released', () => {
     ).rejects.toThrow('Final');
     expect(idempotencyKey.updateMany).toHaveBeenCalledWith({
       where: ownClaim(idempotencyKey),
-      data: { state: 'COMPLETED', responseStatus: 422, responseBody: { refusal: 'DECLINED' } },
+      data: {
+        state: 'COMPLETED',
+        responseStatus: 422,
+        responseBody: { refusal: 'DECLINED' },
+        claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
+      },
     });
     expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
   });
@@ -674,7 +715,7 @@ describe('IdempotencyStore.run — when the claim is released', () => {
 describe('IdempotencyStore.run — a replay passes the endpoint’s object checks first', () => {
   const uniqueViolation = Object.assign(new Error('Unique constraint failed'), { code: 'P2002' });
 
-  function storedStore(row: { responseStatus: number; responseBody: unknown }) {
+  function storedStore(row: { responseStatus: number | null; responseBody: unknown }) {
     const idempotencyKey = {
       create: jest.fn().mockRejectedValue(uniqueViolation),
       findUnique: jest.fn().mockResolvedValue({
@@ -752,7 +793,21 @@ describe('IdempotencyStore.run — a replay passes the endpoint’s object check
     ).resolves.toEqual({ id: 'TXN_STORED', added: null });
     // The guard saw the answer as stored.
     expect(mayReplay).toHaveBeenCalledWith({ id: 'TXN_STORED' });
-    expect(stored).toHaveBeenCalledWith({ id: 'TXN_STORED' });
+    expect(stored).toHaveBeenCalledWith({ id: 'TXN_STORED' }, 200, undefined);
+  });
+
+  it('passes the actual missing status and authorised object to the replay projection', async () => {
+    const body = { id: 'TXN_STORED' };
+    const { store } = storedStore({ responseStatus: null, responseBody: body });
+    const evidence = { organizationId: 'ORG-UNIT' };
+    const stored = jest.fn().mockReturnValue(body);
+    await asTenant(() =>
+      store.run('POST /x', 'K', {}, 200, work, {
+        mayReplay: async () => evidence,
+        stored,
+      }),
+    );
+    expect(stored).toHaveBeenCalledWith(body, null, evidence);
   });
 
   it('never passes a recorded refusal through `stored`', async () => {
@@ -805,7 +860,7 @@ describe('IdempotencyStore.run with a deadline', () => {
   const options = (at = DEADLINE, refusal = 'PAST_IT') => ({
     ...openly,
     terminalRefusals: REFUSALS,
-    notAfter: { at, refusal },
+    notAfter: { at, refusal, verifyRefusal: jest.fn() },
   });
   const asTenant = <T>(fn: () => Promise<T>) =>
     runWithContext(
@@ -862,6 +917,7 @@ describe('IdempotencyStore.run with a deadline', () => {
       state: 'COMPLETED',
       responseStatus: 422,
       responseBody: { refusal: 'PAST_IT' },
+      claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
     });
   });
 
@@ -887,6 +943,7 @@ describe('IdempotencyStore.run with a deadline', () => {
 
   it('past it by the effect: refused inside its transaction, before its answer, and recorded', async () => {
     const { store, idempotencyKey, order, tx } = storeAt([BEFORE, AFTER]);
+    const policy = options();
     await expect(
       asTenant(() =>
         store.run(
@@ -895,20 +952,51 @@ describe('IdempotencyStore.run with a deadline', () => {
           {},
           201,
           (answer) => answer.respond(tx as never, { ok: true }),
-          options(),
+          policy,
         ),
       ),
     ).rejects.toMatchObject({ code: 'HOLD_DEADLINE_PASSED' });
     // Never the COMPLETED of a response: thrown first, the effect's transaction rolls back.
-    expect(order).toEqual(['lock', 'clock', 'claim', 'idle', 'clock', 'complete']);
+    expect(order).toEqual(['lock', 'clock', 'claim', 'idle', 'clock', 'lock', 'complete']);
+    expect(policy.notAfter.verifyRefusal).toHaveBeenCalledWith(tx);
     expect(idempotencyKey.updateMany.mock.calls).toEqual([
       [
         expect.objectContaining({
-          data: { state: 'COMPLETED', responseStatus: 422, responseBody: { refusal: 'PAST_IT' } },
+          data: {
+            state: 'COMPLETED',
+            responseStatus: 422,
+            responseBody: { refusal: 'PAST_IT' },
+            claimToken: expect.stringMatching(/^[^:]+:refusal-v1:[a-f0-9]{64}$/),
+          },
         }),
       ],
     ]);
   });
+
+  it.each(['lost claim', 'prior creation'])(
+    'withholds a stalled hold’s deadline refusal on %s',
+    async (failure) => {
+      const { store, idempotencyKey, tx } = storeAt([BEFORE, AFTER]);
+      const policy = options();
+      const lost = failure === 'lost claim';
+      if (lost) idempotencyKey.updateMany.mockResolvedValueOnce({ count: 0 });
+      else policy.notAfter.verifyRefusal.mockRejectedValueOnce(RastaError.internal('conflict'));
+      await expect(
+        asTenant(() =>
+          store.run(
+            'POST /x',
+            'K',
+            {},
+            201,
+            (answer) => answer.respond(tx as never, { ok: true }),
+            policy,
+          ),
+        ),
+      ).rejects.toMatchObject({ code: lost ? 'CONFLICT' : 'INTERNAL_ERROR' });
+      expect(policy.notAfter.verifyRefusal).toHaveBeenCalledTimes(lost ? 0 : 1);
+      expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('a refusal stored with an effect is that effect: past it, refused by the deadline instead', async () => {
     const { store, idempotencyKey, tx } = storeAt([BEFORE, AFTER]);

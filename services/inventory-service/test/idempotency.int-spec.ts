@@ -4,6 +4,7 @@ import { PrismaClient as Owner } from '../src/generated/prisma';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { databaseClock } from '../src/shared/clock';
 import { IdempotencyStore, hashRequest, idempotentRequest } from '../src/shared/idempotency';
+import { CREATE_WAREHOUSE_ENDPOINT } from '../src/warehouse/warehouse.controller';
 import { WarehouseService } from '../src/warehouse/warehouse.service';
 import { actor, client, key, orgAdmin, seedStock, startApi, type ApiHarness } from './api-helpers';
 import {
@@ -51,6 +52,35 @@ describe('idempotent stock commands', () => {
     await api.close();
   });
 
+  it('replays a warehouse through JSONB and PostGIS and refuses a substituted response', async () => {
+    const organizationId = org();
+    const owner = client(api, orgAdmin(organizationId));
+    const k = key();
+    const body = { name: 'انبار نمونه', location: { latitude: 35.6892, longitude: 51.389 } };
+    const first = await owner.createWarehouse(body, k);
+    expect(first.status).toBe(201);
+    const retry = await owner.createWarehouse(body, k);
+    expect(retry.status).toBe(201);
+    expect(retry.body).toStrictEqual(first.body);
+    expect(retry.body).not.toHaveProperty('createdBy');
+
+    const second = await owner.createWarehouse(body, key());
+    expect(second.status).toBe(201);
+    expect(second.body.id).not.toBe(first.body.id);
+    const changed = await raw.idempotencyKey.updateMany({
+      where: { organizationId, endpoint: CREATE_WAREHOUSE_ENDPOINT, key: k },
+      data: { responseBody: second.body },
+    });
+    expect(changed.count).toBe(1);
+    const rejected = await owner.createWarehouse(body, k);
+    expect(rejected.status).toBe(500);
+    expect(JSON.stringify(rejected.body)).not.toContain(body.name);
+    expect(await raw.warehouse.count({ where: { organizationId } })).toBe(2);
+    expect(
+      await raw.outboxMessage.count({ where: { organizationId, eventName: 'WAREHOUSE_CREATED' } }),
+    ).toBe(2);
+  });
+
   it('replays the same request’s answer and moves nothing again', async () => {
     const a = org();
     const { stockItemId, warehouseId, productId } = await seedStock(api, a, 5);
@@ -71,6 +101,57 @@ describe('idempotent stock commands', () => {
     expect(replayed.body).toEqual(reserved.body);
     expect((await owner.stockItem(stockItemId)).body.reservedQuantity).toBe(2);
   });
+
+  it('replays historical receipts and adjustments after later stock changes', async () => {
+    const a = org();
+    const { stockItemId, warehouseId, productId } = await seedStock(api, a, 5);
+    const owner = client(api, orgAdmin(a));
+    const receiveKey = key();
+    const adjustKey = key();
+    const receipt = await owner.receive(warehouseId, 3, productId, receiveKey);
+    expect(receipt.status).toBe(201);
+    expect((await owner.reserve([{ stockItemId, quantity: 2 }])).status).toBe(201);
+    const adjustment = await owner.adjust(stockItemId, -1, adjustKey);
+    expect(adjustment.status).toBe(201);
+    expect((await owner.adjust(stockItemId, 4)).status).toBe(201);
+
+    const receivedAgain = await owner.receive(warehouseId, 3, productId, receiveKey);
+    const adjustedAgain = await owner.adjust(stockItemId, -1, adjustKey);
+    expect(receivedAgain.status).toBe(201);
+    expect(receivedAgain.body).toEqual(receipt.body);
+    expect(adjustedAgain.status).toBe(201);
+    expect(adjustedAgain.body).toEqual(adjustment.body);
+    expect(await raw.stockMovement.count({ where: { organizationId: a, stockItemId } })).toBe(5);
+    await expectReconciled(raw, [a]);
+  });
+
+  it.each(['issue', 'release'] as const)(
+    'replays reserve and %s after the terminal transition with one movement each',
+    async (kind) => {
+      const a = org();
+      const { stockItemId } = await seedStock(api, a, 5);
+      const owner = client(api, orgAdmin(a));
+      const reserveKey = key();
+      const endKey = key();
+      const lines = [{ stockItemId, quantity: 2 }];
+      const reserved = await owner.reserve(lines, {}, reserveKey);
+      expect(reserved.status).toBe(201);
+      const id = reserved.body.reservations[0].id;
+      const ended = await owner[kind](id, endKey);
+      expect(ended.status).toBe(200);
+      expect(await owner.reserve(lines, {}, reserveKey)).toMatchObject({
+        status: 201,
+        body: reserved.body,
+      });
+      expect(await owner[kind](id, endKey)).toMatchObject({ status: 200, body: ended.body });
+      expect(
+        await raw.stockMovement.count({
+          where: { organizationId: a, stockItemId, reservationId: id },
+        }),
+      ).toBe(2);
+      await expectReconciled(raw, [a]);
+    },
+  );
 
   it('refuses the same key with another request (409 IDEMPOTENCY_KEY_REUSED)', async () => {
     const a = org();

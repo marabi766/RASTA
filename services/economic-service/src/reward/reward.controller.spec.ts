@@ -1,0 +1,2201 @@
+import 'reflect-metadata';
+import { VersioningType } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
+import { Test } from '@nestjs/testing';
+import { EnvValidationError, loadProvinceProfile } from '@rasta/config';
+import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
+import {
+  AllExceptionsFilter,
+  AUTH_OPTIONS,
+  AuthGuard,
+  EXCEPTION_FILTER_LOGGER,
+  RequestContextMiddleware,
+  RolesGuard,
+  runWithContext,
+} from '@rasta/nest-common';
+import { expectNotDisclosed } from '@rasta/testing';
+import request from 'supertest';
+import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
+import { DUPLICATE_PROFILE_KEYS } from '../../test/province';
+import { Prisma, type IdempotencyKey, type RewardRule } from '../generated/prisma';
+import { LedgerService } from '../ledger/ledger.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { IdempotentAnswer, IdempotencyStore } from '../shared/idempotency';
+import { ENV } from '../tokens';
+import {
+  createParticipationRuleSchema,
+  createRecognitionRuleSchema,
+  createRewardRuleSchema,
+  legacyCreateRewardRuleSchema,
+  type UpdateRewardRuleDto,
+} from './dto';
+import { scoreParticipation } from './participation';
+import { ParticipationService } from './participation.service';
+import { recognise } from './recognition';
+import { RecognitionService } from './recognition.service';
+import { RewardController } from './reward.controller';
+import { RewardService } from './reward.service';
+import { rewardChangeCause } from './rule-reservation';
+
+const root = '/v1/rewards';
+const tenantA = 'ORG-ALPHA';
+const tenantB = 'ORG-BETA';
+const key = 'reward-profile-key';
+const rule = { triggerEvent: 'USAGE_RECORDED', points: 2 };
+const participation = {
+  expectedCurrentVersion: 0,
+  windowDays: 7,
+  contributions: [{ triggerEvent: 'USAGE_RECORDED', weight: 1 }],
+};
+const recognition = {
+  expectedCurrentVersion: 0,
+  basis: 'REWARD_POINTS_CUMULATIVE',
+  levels: [{ name: 'یک', threshold: 1 }],
+  badges: [],
+};
+
+const profile = (...modules: string[]): string => JSON.stringify({ provinceId: 'test', modules });
+
+async function start(raw?: string, Service: typeof RewardService = RewardService) {
+  // Probe the controller's fail-closed behavior even if boot validation is bypassed.
+  let selection;
+  try {
+    selection = loadProvinceProfile({ RASTA_PROVINCE_PROFILE: raw });
+  } catch (error) {
+    if (!(error instanceof EnvValidationError)) throw error;
+  }
+  const revoked = new Set<string>();
+  // ADR-060: realm authority still requires a tenant role in the acting organization.
+  const adminMembership = {
+    organizationIds: [tenantA],
+    organizationRoles: [tenantA + ':OPERATOR'],
+  };
+  const tokenVerifier = {
+    verifyUserToken: async (sub: string) => {
+      const organizationId = sub === 'other' ? tenantB : tenantA;
+      const isAdmin = ['admin', 'other', 'second', 'auditor'].includes(sub) && !revoked.has(sub);
+      const tenantRole = sub === 'auditor' ? 'AUDITOR' : isAdmin ? 'OPERATOR' : 'DRIVER';
+      const membership =
+        sub === 'admin' && isAdmin
+          ? adminMembership
+          : {
+              organizationIds: [organizationId],
+              organizationRoles: [organizationId + ':' + tenantRole],
+            };
+      return {
+        sub,
+        rastaUserId: 'USR_' + sub,
+        organizationId,
+        ...membership,
+        roles: isAdmin ? ['SYSTEM_ADMIN'] : [],
+        username: 'test',
+        expiresAt: Date.now() + 60_000,
+      };
+    },
+  };
+  const reservations = new Map<string, IdempotencyKey>();
+  const address = ({
+    organizationId,
+    endpoint,
+    key,
+  }: Pick<IdempotencyKey, 'organizationId' | 'endpoint' | 'key'>): string =>
+    JSON.stringify([organizationId, endpoint, key]);
+  const receipt = (): IdempotencyKey => {
+    const reservation = [...reservations.values()].at(-1);
+    if (!reservation) throw new Error('Missing test reservation');
+    return reservation;
+  };
+  function rules() {
+    const findUnique = jest.fn();
+    const create = jest.fn().mockImplementation(({ data }) => {
+      const row = { ...data, createdAt: new Date(), updatedAt: new Date() };
+      findUnique.mockResolvedValue(row);
+      return row;
+    });
+    return {
+      findMany: jest.fn().mockResolvedValue([]),
+      findFirst: jest.fn().mockResolvedValue(null),
+      findUnique,
+      create,
+    };
+  }
+  const rewardRule = rules();
+  const snapshot = {
+    $queryRaw: jest.fn().mockImplementation(async (sql: TemplateStringsArray, id, tenant) => {
+      if (sql.join('').includes('FROM reward_rule')) {
+        const row = await rewardRule.findUnique();
+        return row?.id === id && (row.organizationId === null || row.organizationId === tenant)
+          ? [{ id, organizationId: row.organizationId }]
+          : [];
+      }
+      return [{ now: new Date(), at: new Date() }];
+    }),
+    participationRule: rules(),
+    recognitionRule: rules(),
+    rewardRule: {
+      ...rewardRule,
+      findFirst: rewardRule.findUnique,
+      findUniqueOrThrow: rewardRule.findUnique,
+      update: jest.fn().mockImplementation(async ({ data }) => {
+        const row = { ...(await rewardRule.findUnique()), ...data };
+        rewardRule.findUnique.mockResolvedValue(row);
+        return row;
+      }),
+    },
+    rewardRuleStatusHistory: { create: jest.fn() },
+    outboxMessage: { findMany: jest.fn() },
+    idempotencyKey: {
+      findUnique: jest
+        .fn()
+        .mockImplementation(
+          ({ where }) => reservations.get(address(where.organizationId_endpoint_key)) ?? null,
+        ),
+      findUniqueOrThrow: jest
+        .fn()
+        .mockImplementation(({ where }) =>
+          reservations.get(address(where.organizationId_endpoint_key)),
+        ),
+      create: jest.fn().mockImplementation(({ data }) => {
+        if (reservations.has(address(data)))
+          throw new Prisma.PrismaClientKnownRequestError('duplicate', {
+            code: 'P2002',
+            clientVersion: 'test',
+          });
+        const reservation = { ...data, createdAt: new Date() };
+        reservations.set(address(data), reservation);
+        return reservation;
+      }),
+      updateMany: jest.fn().mockImplementation(({ data, where }) => {
+        const pending = reservations.get(address(where));
+        if (!pending || pending.claimToken !== where.claimToken || pending.state !== where.state)
+          return { count: 0 };
+        Object.assign(pending, data);
+        return { count: 1 };
+      }),
+      deleteMany: jest.fn().mockImplementation(({ where }) => {
+        const pending = reservations.get(address(where));
+        if (!pending || pending.claimToken !== where.claimToken || pending.state !== where.state)
+          return { count: 0 };
+        reservations.delete(address(where));
+        return { count: 1 };
+      }),
+    },
+  };
+  const enqueue = jest.fn();
+  const audits = () =>
+    enqueue.mock.calls.map(([, input]) => ({
+      aggregateId: input.aggregateId,
+      payload: { ...input, tenantId: input.organizationId },
+    }));
+  snapshot.outboxMessage.findMany.mockImplementation(({ where }) =>
+    audits().filter(
+      ({ aggregateId, payload }) =>
+        payload.tenantId === where.organizationId &&
+        payload.eventName === where.eventName &&
+        (!where.aggregateId || aggregateId === where.aggregateId) &&
+        (!where.payload || payload.causationId === where.payload.equals),
+    ),
+  );
+  // Only the transaction client can combine grants and balance for standing.
+  const tx = {
+    ...snapshot,
+    rewardBalance: { findUnique: jest.fn().mockResolvedValue(null) },
+    rewardLevel: { findFirst: jest.fn().mockResolvedValue(null) },
+    reward: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      findMany: jest.fn().mockResolvedValue([]),
+    },
+  };
+  const db = {
+    ...snapshot,
+    reward: { findFirst: jest.fn().mockResolvedValue(null) },
+    $transaction: jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx)),
+  };
+  const storage = jest.fn(() => db);
+  const module = await Test.createTestingModule({
+    controllers: [RewardController],
+    providers: [
+      { provide: RewardService, useClass: Service },
+      ParticipationService,
+      RecognitionService,
+      IdempotencyStore,
+      AllExceptionsFilter,
+      {
+        provide: ENV,
+        useValue: {
+          ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
+          RASTA_PROVINCE_PROFILE: selection,
+        },
+      },
+      { provide: LedgerService, useValue: { enqueue } },
+      {
+        provide: PrismaService,
+        useValue: {
+          transaction: db.$transaction,
+          get client() {
+            return storage();
+          },
+        },
+      },
+      { provide: AUTH_OPTIONS, useValue: { serviceName: 'economic-service', tokenVerifier } },
+      { provide: APP_GUARD, useClass: AuthGuard },
+      { provide: APP_GUARD, useClass: RolesGuard },
+      {
+        provide: EXCEPTION_FILTER_LOGGER,
+        useValue: { debug: jest.fn(), warn: jest.fn(), error: jest.fn() },
+      },
+    ],
+  })
+    .useMocker(() => ({}))
+    .compile();
+  const store = module.get(IdempotencyStore);
+  const replay = jest.spyOn(store, 'replayLegacy');
+  const run = jest.spyOn(store, 'run');
+  const app = module.createNestApplication({ logger: false });
+  app.enableVersioning({ type: VersioningType.URI });
+  app.useGlobalFilters(module.get(AllExceptionsFilter));
+  const context = new RequestContextMiddleware();
+  app.use(context.use.bind(context));
+  await app.init();
+
+  const api = (actor: string) =>
+    request.agent(app.getHttpServer()).set('Authorization', 'Bearer ' + actor);
+  return {
+    app,
+    api,
+    storage,
+    replay,
+    run,
+    db,
+    tx,
+    receipt,
+    enqueue,
+    store,
+    revoked,
+    audits,
+    adminMembership,
+  };
+}
+
+describe('reward module selection', () => {
+  let harness: Awaited<ReturnType<typeof start>>;
+  afterEach(async () => {
+    await harness.app.close();
+  });
+
+  it.each([
+    ...[...new Set([...DUPLICATE_PROFILE_KEYS, ...profiles.duplicateKeys])].map<[string, string]>(
+      (raw, index) => [`duplicate key ${index}`, raw],
+    ),
+    ['procurement only', profile('procurement')],
+    ['missing', undefined],
+    ['malformed', '{'],
+    ['duplicate opt-in', profile('rewards', 'rewards')],
+    ['missing inventory', profile('parts', 'return-shipments', 'rewards')],
+    ['missing parts', profile('inventory', 'return-shipments', 'rewards')],
+  ])('denies the entire API before storage or key access (%s)', async (_, raw) => {
+    harness = await start(raw);
+    const admin = harness.api('admin').set('Idempotency-Key', key);
+    const responses = [
+      await admin.get(root + '/me'),
+      await admin.get(root + '/me/purchase').query({ grantId: 'RWD_' + '0'.repeat(26) }),
+      await admin.post(root + '/me/purchase/lookup').send({ orderId: 'ORD_' + '0'.repeat(26) }),
+      await admin.get(root + '/me/participation'),
+      await admin.get(root + '/me/recognition'),
+      await admin.get(root + '/rules'),
+      await admin.get(root + '/participation-rules'),
+      await admin.get(root + '/recognition-rules'),
+      await admin.post(root + '/rules').send(rule),
+      await admin.post(root + '/participation-rules').send({
+        expectedCurrentVersion: 0,
+        windowDays: 7,
+        contributions: [{ triggerEvent: 'USAGE_RECORDED', weight: 1 }],
+      }),
+      await admin.post(root + '/recognition-rules').send({
+        expectedCurrentVersion: 0,
+        basis: 'REWARD_POINTS_CUMULATIVE',
+        levels: [{ name: 'یک', threshold: 1 }],
+        badges: [],
+      }),
+      await admin.patch(root + '/rules/RUL_1').send({ label: 'نمونه' }),
+      await harness
+        .api('admin')
+        .post(root + '/rules')
+        .send(rule),
+    ];
+    expect(responses.map((response) => response.status)).toEqual(responses.map(() => 403));
+    for (const response of responses) expect(response.text).not.toContain('profile-probe');
+    expect(harness.storage).not.toHaveBeenCalled();
+    expect(harness.replay).not.toHaveBeenCalled();
+    expect(harness.run).not.toHaveBeenCalled();
+  });
+
+  it('keeps authentication, role, auditor and tenant checks ahead of access when enabled', async () => {
+    harness = await start(profile('procurement', 'inventory', 'rewards'));
+    const { api, app, storage, replay, run } = harness;
+    await request(app.getHttpServer())
+      .get(root + '/me')
+      .expect(401);
+    await api('admin')
+      .get(root + '/me')
+      .set('x-organization-id', tenantB)
+      .expect(403);
+    const auditor = await api('auditor')
+      .get(root + '/me')
+      .expect(403);
+    expect(auditor.body.code).toBe('INSUFFICIENT_ROLE');
+    for (const path of ['/rules', '/participation-rules', '/recognition-rules']) {
+      await api('driver')
+        .get(root + path)
+        .expect(403);
+      await api('driver')
+        .post(root + path)
+        .set('Idempotency-Key', key)
+        .send(rule)
+        .expect(403);
+    }
+    await api('driver')
+      .patch(root + '/rules/RUL_1')
+      .send({ label: 'نمونه' })
+      .expect(403);
+    expect(storage).not.toHaveBeenCalled();
+    expect(replay).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('reads standing in one snapshot for the authenticated person in the acting tenant', async () => {
+    harness = await start(profile('inventory', 'rewards'));
+    const { api, db, tx } = harness;
+    for (const [actor, organizationId] of [
+      ['driver', tenantA],
+      ['other', tenantB],
+    ] as const) {
+      db.$transaction.mockClear();
+      await api(actor)
+        .get(root + '/me')
+        .expect(200, { balance: null, rewards: [] });
+      expect(db.$transaction).toHaveBeenCalledTimes(1);
+      expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
+      const scope = { organizationId, userId: 'USR_' + actor };
+      expect(tx.rewardBalance.findUnique).toHaveBeenLastCalledWith(
+        expect.objectContaining({ where: { organizationId_userId: scope } }),
+      );
+      expect(tx.reward.findMany).toHaveBeenLastCalledWith({
+        where: scope,
+        orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+        take: 26,
+      });
+      for (const path of ['/me/participation', '/me/recognition']) {
+        const response = await api(actor)
+          .get(root + path)
+          .expect(200);
+        expect(response.body).toMatchObject(scope);
+      }
+    }
+  });
+
+  describe('private participation and recognition', () => {
+    const owner = { organizationId: tenantA, userId: 'USR_driver' };
+    const crossed = [
+      ['user', { ...owner, userId: 'USR_admin' }],
+      ['tenant', { ...owner, organizationId: tenantB }],
+    ] as const;
+    const asOf = new Date('2026-01-03T00:00:00Z');
+    const version = { version: 1, createdAt: asOf, label: null };
+    const triggerEvent = 'USAGE_RECORDED';
+    const points = 87321;
+    const fact = { triggerEvent, sourceReference: 'USG_private', occurredAt: asOf, ordinal: 1 };
+    const count = { triggerEvent, facts: points };
+    const scoring = {
+      ...version,
+      id: 'PCR_test',
+      windowDays: 7,
+      contributions: [{ triggerEvent, weight: 1, maxPerWindow: null }],
+    } as const;
+    const badge = { code: 'PRIVATE', name: 'نشان نمونه', threshold: 1 };
+    const ladder = {
+      ...version,
+      id: 'RCR_test',
+      basis: 'REWARD_POINTS_CUMULATIVE',
+      levels: [{ rank: 1, name: 'سطح نمونه', threshold: 1 }],
+      badges: [badge],
+    } as const;
+
+    async function denied(path: 'participation' | 'recognition'): Promise<void> {
+      const response = await harness
+        .api('driver')
+        .get(root + '/me/' + path)
+        .expect(403);
+      expectNotDisclosed(response.body, [
+        fact.sourceReference,
+        new RegExp(String(points)),
+        badge.name,
+        ladder.levels[0].name,
+      ]);
+    }
+
+    it.each(crossed)(
+      'refuses a substituted participation result from another %s',
+      async (_, scope) => {
+        harness = await start(profile('rewards'));
+        jest.spyOn(harness.app.get(ParticipationService), 'myParticipation').mockResolvedValueOnce({
+          ...scope,
+          breakdown: scoreParticipation({
+            rule: scoring,
+            asOf,
+            factCounts: new Map([[triggerEvent, points]]),
+            recentFacts: [fact],
+          }),
+        });
+        await denied('participation');
+      },
+    );
+
+    it.each(crossed)(
+      'refuses a substituted recognition result from another %s',
+      async (_, scope) => {
+        harness = await start(profile('rewards'));
+        jest.spyOn(harness.app.get(RecognitionService), 'myRecognition').mockResolvedValueOnce({
+          ...scope,
+          recognition: recognise({
+            rule: ladder,
+            asOf,
+            basis: { basis: ladder.basis, value: points },
+          }),
+        });
+        await denied('recognition');
+      },
+    );
+
+    it.each([...crossed, ['missing owner', {}]] as const)(
+      'refuses a points balance with mismatched ownership (%s)',
+      async (_, scope) => {
+        harness = await start(profile('rewards'));
+        harness.tx.recognitionRule.findFirst.mockResolvedValueOnce(ladder);
+        harness.tx.rewardBalance.findUnique.mockResolvedValueOnce({
+          ...scope,
+          totalPoints: points,
+        });
+        await denied('recognition');
+      },
+    );
+
+    it.each(crossed)('rejects mixed recent facts from another %s', async (_, scope) => {
+      harness = await start(profile('rewards'));
+      harness.tx.participationRule.findFirst.mockResolvedValueOnce(scoring);
+      harness.tx.$queryRaw
+        .mockResolvedValueOnce([{ now: asOf }])
+        .mockResolvedValueOnce([{ ...owner, ...count }])
+        .mockResolvedValueOnce([
+          { ...owner, ...fact },
+          { ...scope, ...fact },
+        ]);
+      await denied('participation');
+    });
+
+    it.each(crossed)('rejects mixed counts from another %s on both paths', async (_, scope) => {
+      harness = await start(profile('rewards'));
+      const { tx } = harness;
+      tx.recognitionRule.findFirst.mockResolvedValueOnce({
+        ...ladder,
+        basis: 'PARTICIPATION_SCORE',
+      });
+      tx.participationRule.findFirst.mockResolvedValue(scoring);
+      tx.$queryRaw.mockResolvedValue([]);
+      for (const path of ['participation', 'recognition'] as const) {
+        tx.$queryRaw.mockResolvedValueOnce([{ now: asOf }]).mockResolvedValueOnce([
+          { ...owner, ...count },
+          { ...scope, ...count },
+        ]);
+        await denied(path);
+      }
+    });
+
+    it('reads only scoped points and treats a missing balance as zero', async () => {
+      harness = await start(profile('rewards'));
+      const { tx, api } = harness;
+      tx.recognitionRule.findFirst.mockResolvedValue(ladder);
+      tx.rewardBalance.findUnique.mockResolvedValueOnce({ ...owner, totalPoints: points });
+      for (const value of [points, 0]) {
+        const response = await api('driver')
+          .get(root + '/me/recognition')
+          .expect(200);
+        expect(tx.rewardBalance.findUnique).toHaveBeenCalledWith({
+          where: { organizationId_userId: owner },
+          select: { organizationId: true, userId: true, totalPoints: true },
+        });
+        expect(response.body).toMatchObject({
+          ...owner,
+          basis: { value },
+          badges: value ? [badge] : [],
+        });
+      }
+    });
+
+    it('keeps scoped facts private to their owner and uses counts alone for recognition', async () => {
+      harness = await start(profile('rewards'));
+      const { tx, api } = harness;
+      tx.participationRule.findFirst.mockResolvedValue(scoring);
+      tx.recognitionRule.findFirst.mockResolvedValueOnce({
+        ...ladder,
+        basis: 'PARTICIPATION_SCORE',
+      });
+      tx.$queryRaw
+        .mockResolvedValueOnce([{ now: asOf }])
+        .mockResolvedValueOnce([{ ...owner, ...count }])
+        .mockResolvedValueOnce([{ ...owner, ...fact }])
+        .mockResolvedValueOnce([{ now: asOf }])
+        .mockResolvedValueOnce([{ ...owner, ...count }]);
+      const score = await api('driver')
+        .get(root + '/me/participation')
+        .expect(200);
+      expect(score.body).toMatchObject({
+        ...owner,
+        score: points,
+        recentFacts: [{ sourceReference: fact.sourceReference }],
+      });
+      expect(score.body.recentFacts[0]).not.toHaveProperty('userId');
+      expect(score.body.recentFacts[0]).not.toHaveProperty('organizationId');
+      const result = await api('driver')
+        .get(root + '/me/recognition')
+        .expect(200);
+      expect(result.body).toMatchObject({ ...owner, basis: { value: points }, badges: [badge] });
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(5);
+      const queries = tx.$queryRaw.mock.calls.filter(([sql]) =>
+        (sql as TemplateStringsArray).join('').includes('FROM reward_source_evaluation'),
+      );
+      expect(queries).toHaveLength(3);
+      for (const [sql, organizationId, userId] of queries) {
+        expect({ organizationId, userId }).toEqual(owner);
+        expect(sql.join('?')).toMatch(/organization_id = \?\s+AND subject_user_id = \?/);
+      }
+    });
+  });
+
+  describe('private reward standing', () => {
+    const owner = { organizationId: tenantA, userId: 'USR_driver' };
+    const at = new Date('2026-01-01T00:00:00Z');
+    const credit = 9007199254740993n;
+    const level = { id: 'RWL_test', name: 'سطح نمونه', rank: 1, minPoints: 2 };
+    const storedBalance = {
+      ...owner,
+      totalPoints: 3,
+      lifetimeCreditMinor: credit,
+      updatedAt: at,
+      levelId: level.id,
+    };
+    const balance = {
+      ...storedBalance,
+      level: { ...level, organizationId: owner.organizationId },
+    };
+    const grant = {
+      ...owner,
+      id: 'RWD_test',
+      ruleId: 'RUL_test',
+      triggerEvent: 'USAGE_RECORDED',
+      sourceReference: 'USG_private',
+      points: 3,
+      creditAmountMinor: credit,
+      currency: 'IRR',
+      monetised: true,
+      journalId: 'JRN_private',
+      periodKey: '2026-01',
+      occurredAt: at,
+      grantedAt: at,
+    };
+
+    const purchaseTotals = [
+      { ...owner, triggerEvent: 'ORDER_COMPLETED', grossPoints: 6n, count: 1n, isTotal: true },
+      { ...owner, triggerEvent: 'ORDER_COMPLETED', grossPoints: 3n, count: 1n, isTotal: false },
+      { ...owner, triggerEvent: 'ORDER_COMPLETED', grossPoints: 3n, count: 1n, isTotal: false },
+    ];
+
+    const asDriver = <T>(read: () => T): T =>
+      runWithContext(
+        {
+          ...owner,
+          correlationId: 'corr-test',
+          requestId: 'req-test',
+          roles: ['DRIVER'],
+          organizationIds: [owner.organizationId],
+          authType: 'USER',
+          startedAt: Date.now(),
+        },
+        read,
+      );
+    const readStanding = (): ReturnType<RewardService['myRewards']> =>
+      asDriver(() => harness.app.get(RewardService).myRewards(25));
+
+    const rewardId = (index: number): string => 'RWD_' + String(index).padStart(26, '0');
+
+    it('traverses tied timestamps across two full pages and a tail without skipping grants', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const rows = Array.from({ length: 205 }, (_, i) => ({
+        ...grant,
+        id: rewardId(205 - i),
+        grantedAt: i < 150 ? at : new Date(at.getTime() - 1),
+      }));
+      tx.rewardBalance.findUnique.mockResolvedValue({
+        ...storedBalance,
+        levelId: null,
+        totalPoints: rows.length * grant.points,
+      });
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      for (const offset of [0, 100, 200]) {
+        const anchor = rows[offset - 1];
+        if (anchor) tx.reward.findFirst.mockResolvedValueOnce(anchor);
+        tx.reward.findMany.mockResolvedValueOnce(rows.slice(offset, offset + 101));
+        const response = await api('driver')
+          .get(root + '/me')
+          .query({ limit: 100, cursor })
+          .expect(200);
+        if (anchor) {
+          expect(tx.reward.findFirst).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+              where: { ...owner, id: anchor.id },
+            }),
+          );
+        }
+        expect(tx.reward.findMany).toHaveBeenLastCalledWith({
+          where: anchor
+            ? {
+                ...owner,
+                OR: [
+                  { grantedAt: { lt: anchor.grantedAt } },
+                  { grantedAt: anchor.grantedAt, id: { lt: anchor.id } },
+                ],
+              }
+            : owner,
+          orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+          take: 101,
+        });
+        expect(response.body.balance.totalPoints).toBe(rows.length * grant.points);
+        seen.push(...response.body.rewards.map(({ id }: { id: string }) => id));
+        cursor = response.body.nextCursor;
+        expect(cursor).toBe(offset === 200 ? undefined : rows[offset + 99]?.id);
+      }
+      expect(seen).toEqual(rows.map(({ id }) => id));
+    });
+
+    const purchasePath = root + '/me/purchase';
+    const purchase = {
+      ...grant,
+      id: rewardId(2),
+      triggerEvent: 'ORDER_COMPLETED',
+      sourceReference: 'ORD_private',
+    };
+    const grantId = purchase.id;
+    const lookupPath = purchasePath + '/lookup';
+    const orderId = 'ORD_' + '1'.repeat(26);
+
+    it('resolves only the exact owned purchase to an opaque grant without reading money', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db, tx, enqueue } = harness;
+      const lookup = () => api('driver').post(lookupPath).send({ orderId }).expect(200);
+      const anchor = { ...purchase, sourceReference: orderId };
+      db.reward.findFirst.mockResolvedValueOnce(anchor);
+      expect((await lookup()).body).toEqual({ ...owner, grantId });
+      expect(db.reward.findFirst).toHaveBeenCalledWith({
+        where: { ...owner, triggerEvent: purchase.triggerEvent, sourceReference: orderId },
+        orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+        select: {
+          id: true,
+          organizationId: true,
+          userId: true,
+          triggerEvent: true,
+          sourceReference: true,
+        },
+      });
+      for (const row of [
+        null,
+        { ...anchor, userId: 'peer' },
+        { ...anchor, organizationId: tenantB },
+        { ...anchor, triggerEvent: grant.triggerEvent },
+        { ...anchor, sourceReference: orderId + '0' },
+      ]) {
+        db.reward.findFirst.mockResolvedValueOnce(row);
+        expect((await lookup()).body).toEqual({ ...owner, grantId: null });
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+
+    it('rejects invalid order IDs, scope overrides and unauthorized lookups before storage', async () => {
+      harness = await start(profile('rewards'));
+      const { app, api, db } = harness;
+      await request(app.getHttpServer()).post(lookupPath).send({ orderId }).expect(401);
+      await api('auditor').post(lookupPath).send({ orderId }).expect(403);
+      await api('driver')
+        .post(lookupPath)
+        .set('x-organization-id', tenantB)
+        .send({ orderId })
+        .expect(403);
+      for (const body of [
+        {},
+        { orderId: grantId },
+        { orderId: orderId.slice(1) },
+        { orderId: [orderId] },
+        { orderId, ...owner },
+      ]) {
+        await api('driver').post(lookupPath).send(body).expect(400);
+      }
+      expect(db.reward.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('reads all siblings independent of page limits and balance, without credit or order metadata', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const rows = Array.from({ length: 101 }, (_, index) => ({
+        ...purchase,
+        id: rewardId(101 - index),
+      }));
+      tx.reward.findFirst.mockResolvedValueOnce(purchase);
+      tx.reward.findMany.mockResolvedValueOnce(rows);
+      tx.rewardBalance.findUnique.mockResolvedValueOnce(storedBalance);
+      const response = await api('driver').get(purchasePath).query({ grantId }).expect(200);
+      const history = { ...owner, triggerEvent: purchase.triggerEvent };
+      expect(tx.reward.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { ...history, id: grantId } }),
+      );
+      expect(tx.reward.findMany).toHaveBeenCalledWith({
+        where: { ...history, sourceReference: purchase.sourceReference },
+        orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+        select: expect.any(Object),
+      });
+      expect(tx.rewardBalance.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { organizationId_userId: owner } }),
+      );
+      expect(response.body).toEqual({
+        ...owner,
+        totalPoints: 3,
+        grossPoints: 303,
+        grants: rows.map(({ id, points }) => ({
+          ...history,
+          id,
+          points,
+          grantedAt: at.toISOString(),
+        })),
+      });
+    });
+
+    it('keeps the driver balance unchanged when another member or tenant requests the grant', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      tx.rewardBalance.findUnique.mockResolvedValue({ ...storedBalance, levelId: null });
+      tx.reward.findMany.mockResolvedValue([purchase]);
+      const read = () => api('driver').get(root + '/me');
+      const before = await read().expect(200);
+      expect(before.body.balance.totalPoints).toBe(3);
+      for (const [actor, organizationId] of [
+        ['admin', tenantA],
+        ['other', tenantB],
+      ] as const) {
+        tx.reward.findFirst.mockResolvedValueOnce(purchase);
+        const denied = await api(actor).get(purchasePath).query({ grantId }).expect(400);
+        expect(tx.reward.findFirst).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            where: {
+              organizationId,
+              userId: 'USR_' + actor,
+              id: grantId,
+              triggerEvent: purchase.triggerEvent,
+            },
+          }),
+        );
+        expectNotDisclosed(denied.body, [purchase.sourceReference, owner.userId, grantId]);
+      }
+      expect(tx.rewardBalance.findUnique).toHaveBeenCalledTimes(1);
+      expect(tx.reward.findMany).toHaveBeenCalledTimes(1);
+      expect((await read().expect(200)).body.balance).toEqual(before.body.balance);
+    });
+
+    it('rejects unauthorized and malformed purchase reads before looking up grants', async () => {
+      harness = await start(profile('rewards'));
+      const { app, api, tx } = harness;
+      await request(app.getHttpServer()).get(purchasePath).query({ grantId }).expect(401);
+      await api('auditor').get(purchasePath).query({ grantId }).expect(403);
+      await api('driver')
+        .get(purchasePath)
+        .set('x-organization-id', tenantB)
+        .query({ grantId })
+        .expect(403);
+      for (const query of [
+        {},
+        { grantId: 'bad' },
+        { grantId: [grantId, grantId] },
+        { grantId, userId: owner.userId },
+        { grantId, sourceReference: purchase.sourceReference },
+      ]) {
+        await api('driver').get(purchasePath).query(query).expect(400);
+      }
+      expect(tx.reward.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('treats missing, non-purchase and foreign anchors alike and refuses mixed siblings', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const read = () => api('driver').get(purchasePath).query({ grantId });
+      const invalid = [
+        { ...purchase, userId: 'USR_peer' },
+        { ...purchase, organizationId: tenantB },
+        { ...purchase, triggerEvent: grant.triggerEvent },
+      ];
+      for (const anchor of [null, ...invalid, { ...purchase, id: rewardId(1) }]) {
+        tx.reward.findFirst.mockResolvedValueOnce(anchor);
+        await read().expect(400);
+      }
+      expect(tx.reward.findMany).not.toHaveBeenCalled();
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      tx.reward.findFirst.mockResolvedValue(purchase);
+      tx.rewardBalance.findUnique.mockResolvedValue(storedBalance);
+      for (const row of [...invalid, { ...purchase, sourceReference: 'ORD_other' }]) {
+        tx.reward.findMany.mockResolvedValueOnce([purchase, { ...row, id: rewardId(1) }]);
+        await read().expect(403);
+      }
+      for (const rows of [[], [purchase, purchase]]) {
+        tx.reward.findMany.mockResolvedValueOnce(rows);
+        await read().expect(403);
+      }
+    });
+
+    it('keeps tied interleaved grants together, pages by order and clears back to all grants', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const unrelated = Array.from({ length: 100 }, (_, i) => ({
+        ...grant,
+        id: rewardId(103 - i),
+      }));
+      const purchases = [3, 2, 1].map((index) => ({
+        ...grant,
+        triggerEvent,
+        id: rewardId(index),
+        sourceReference: index === 2 ? 'ORD_other' : 'ORD_shared',
+        ruleId: `RWR_${index}`,
+        grantedAt: new Date(at.getTime() - 1),
+      }));
+      const rows = [...unrelated, ...purchases];
+      const purchaseSummary = {
+        ...owner,
+        triggerEvent,
+        grossPoints: 9,
+        orderCount: 2,
+        byRule: [
+          { grossPoints: 6, grantCount: 2 },
+          { grossPoints: 3, grantCount: 1 },
+        ],
+      };
+      const totals = [
+        { ...purchaseTotals[0], grossPoints: 9n, count: 2n },
+        { ...purchaseTotals[1], grossPoints: 6n, count: 2n },
+        purchaseTotals[2],
+      ];
+      const heads = purchases.slice(0, 2);
+      tx.$queryRaw
+        .mockResolvedValueOnce(heads)
+        .mockResolvedValueOnce(totals)
+        .mockResolvedValueOnce(heads)
+        .mockResolvedValueOnce(totals);
+      const totalPoints = rows.length * grant.points;
+      tx.rewardBalance.findUnique.mockResolvedValue({
+        ...storedBalance,
+        levelId: null,
+        totalPoints,
+      });
+      tx.reward.findMany
+        .mockResolvedValueOnce([purchases[0], purchases[2]])
+        .mockResolvedValueOnce([purchases[1]])
+        .mockResolvedValueOnce(rows.slice(0, 101));
+      const read = () => api('driver').get(root + '/me');
+      const first = await read().query({ triggerEvent, limit: 1 }).expect(200);
+      expect(tx.$queryRaw.mock.calls.at(-1)?.[0].values).toEqual([
+        owner.organizationId,
+        owner.userId,
+        triggerEvent,
+      ]);
+      expect(tx.reward.findMany).toHaveBeenLastCalledWith({
+        where: { ...owner, triggerEvent, sourceReference: { in: ['ORD_shared'] } },
+        orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+      });
+      expect(first.body).toMatchObject({
+        balance: { ...owner, totalPoints },
+        purchaseSummary,
+        rewards: [
+          { id: rewardId(3), triggerEvent },
+          { id: rewardId(1), triggerEvent },
+        ],
+        nextCursor: rewardId(3),
+      });
+      const cursor = first.body.nextCursor;
+      tx.reward.findFirst.mockResolvedValueOnce(purchases[0]);
+
+      const tail = await read().query({ triggerEvent, limit: 1, cursor }).expect(200);
+      expect(tx.reward.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { ...owner, triggerEvent, id: cursor } }),
+      );
+      const sql = tx.$queryRaw.mock.calls[2]?.[0];
+      expect(sql.values).toEqual([
+        owner.organizationId,
+        owner.userId,
+        triggerEvent,
+        purchases[0]?.grantedAt,
+        cursor,
+        3,
+      ]);
+      expect(sql.sql).toMatch(
+        /DISTINCT ON \(source_reference\)[\s\S]*WHERE \("grantedAt", id\) <=/,
+      );
+      expect(tx.reward.findMany).toHaveBeenLastCalledWith({
+        where: { ...owner, triggerEvent, sourceReference: { in: ['ORD_other'] } },
+        orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+      });
+      expect(tail.body).toMatchObject({ balance: { totalPoints }, rewards: [{ id: rewardId(2) }] });
+      expect(tail.body.purchaseSummary).toEqual(purchaseSummary);
+      expect(tail.body).not.toHaveProperty('nextCursor');
+      const all = await read().query({ limit: 100 }).expect(200);
+      expect(all.body.rewards).toHaveLength(100);
+      expect(all.body.nextCursor).toBe(rewardId(4));
+      expect(all.body.balance.totalPoints).toBe(totalPoints);
+      expect(all.body).not.toHaveProperty('purchaseSummary');
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(4);
+      tx.reward.findFirst.mockResolvedValueOnce(purchases[2]);
+      tx.$queryRaw.mockResolvedValueOnce([]);
+      await read()
+        .query({ triggerEvent, limit: 1, cursor: rewardId(1) })
+        .expect(400);
+      for (const other of [{ organizationId: tenantB }, { userId: 'USR_admin' }]) {
+        tx.$queryRaw.mockResolvedValueOnce([purchases[0], { ...purchases[1], ...other }]);
+        await read().query({ triggerEvent, limit: 1 }).expect(403);
+      }
+      expect(tx.reward.findMany).toHaveBeenCalledTimes(3);
+    });
+
+    it('returns zero for no purchases and rejects mismatched aggregate groups before disclosure', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const read = () =>
+        api('driver')
+          .get(root + '/me')
+          .query({ triggerEvent });
+      tx.rewardBalance.findUnique.mockResolvedValue(null);
+      tx.reward.findMany.mockResolvedValue([]);
+      tx.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+      const empty = await read().expect(200);
+      expect(empty.body.purchaseSummary).toEqual({
+        ...owner,
+        triggerEvent,
+        grossPoints: 0,
+        orderCount: 0,
+        byRule: [],
+      });
+      const summary = { ...owner, triggerEvent, grossPoints: 87123n, count: 1n, isTotal: true };
+      const rule = { ...summary, isTotal: false };
+      const unsafe = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
+      for (const groups of [
+        [{ ...summary, organizationId: tenantB }, rule],
+        [{ ...summary, userId: 'USR_admin' }, rule],
+        [{ ...summary, triggerEvent: grant.triggerEvent }, rule],
+        [summary, { ...rule, organizationId: tenantB }],
+        [summary, { ...rule, userId: 'USR_admin' }],
+        [summary, { ...rule, triggerEvent: grant.triggerEvent }],
+        [summary, summary],
+        [summary],
+        [summary, { ...rule, grossPoints: 87122n }],
+        [summary, { ...rule, count: 2n }],
+        [summary, { ...rule, count: 0n }],
+        [
+          { ...summary, grossPoints: unsafe },
+          { ...rule, grossPoints: unsafe },
+        ],
+      ]) {
+        tx.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce(groups);
+        const response = await read().expect(403);
+        expectNotDisclosed(response.body, [tenantB, 'USR_admin', '87123', grant.triggerEvent]);
+      }
+    });
+
+    it('applies Tehran grant days to the cursor, lookahead and totals, independent of balance', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const cursor = rewardId(2);
+      const query = {
+        triggerEvent,
+        grantedFrom: '2026-01-01',
+        grantedThrough: '2026-01-01',
+        cursor,
+        limit: 1,
+      };
+      const gte = new Date('2025-12-31T20:30:00Z');
+      const lt = new Date('2026-01-01T20:30:00Z');
+      const history = { ...owner, triggerEvent, grantedAt: { gte, lt } };
+      const anchor = { ...grant, triggerEvent, id: cursor, grantedAt: new Date(lt.getTime() - 1) };
+      const read = () =>
+        api('driver')
+          .get(root + '/me')
+          .query(query);
+      for (const grantedAt of [new Date(gte.getTime() - 1), lt]) {
+        tx.reward.findFirst.mockResolvedValueOnce({ ...anchor, grantedAt });
+        await read().expect(400);
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      tx.reward.findFirst.mockResolvedValue(anchor);
+      tx.rewardBalance.findUnique.mockResolvedValue({
+        ...storedBalance,
+        levelId: null,
+        totalPoints: 99,
+      });
+      const first = { ...anchor, id: rewardId(1), sourceReference: 'ORD_other', grantedAt: gte };
+      tx.$queryRaw.mockResolvedValueOnce([anchor, first]).mockResolvedValueOnce(purchaseTotals);
+      tx.reward.findMany.mockResolvedValueOnce([first]);
+      const result = await read().expect(200);
+      expect(result.body).toMatchObject({
+        balance: { totalPoints: 99 },
+        purchaseSummary: { grossPoints: 6, orderCount: 1 },
+        rewards: [{ grantedAt: gte.toISOString() }],
+      });
+      expect(tx.reward.findFirst).toHaveBeenLastCalledWith(
+        expect.objectContaining({ where: { ...history, id: cursor } }),
+      );
+      expect(tx.reward.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { ...history, sourceReference: { in: [first.sourceReference] } },
+        }),
+      );
+      const sql = tx.$queryRaw.mock.calls.at(-1)?.[0];
+      expect(sql.values).toEqual([owner.organizationId, owner.userId, triggerEvent, gte, lt]);
+      expect(sql.sql).toMatch(/AND granted_at >= \?\s+AND granted_at < \?/);
+      tx.$queryRaw.mockResolvedValueOnce([anchor, first]);
+      tx.reward.findMany.mockResolvedValueOnce([first, { ...anchor, grantedAt: lt }]);
+      await read().expect(403);
+    });
+
+    it('handles open bounds at the skipped Tehran midnight in March 2021', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      tx.rewardBalance.findUnique.mockResolvedValue(null);
+      tx.reward.findMany.mockResolvedValue([]);
+      tx.$queryRaw.mockResolvedValue([]);
+      const triggerEvent = 'ORDER_COMPLETED';
+      for (const [field, key, instant] of [
+        ['grantedFrom', 'gte', '2021-03-21T20:30:00Z'],
+        ['grantedThrough', 'lt', '2021-03-22T19:30:00Z'],
+      ] as const) {
+        await api('driver')
+          .get(root + '/me')
+          .query({ triggerEvent, [field]: '2021-03-22' })
+          .expect(200);
+        expect(tx.reward.findMany).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            where: {
+              ...owner,
+              triggerEvent,
+              sourceReference: { in: [] },
+              grantedAt: { [key]: new Date(instant) },
+            },
+          }),
+        );
+        expect(tx.$queryRaw.mock.calls.at(-1)?.[0].values).toEqual([
+          owner.organizationId,
+          owner.userId,
+          triggerEvent,
+          new Date(instant),
+        ]);
+      }
+    });
+
+    it('rejects malformed, reversed and non-purchase grant dates before reading history', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const grantedFrom = '2026-02-01';
+      for (const query of [
+        { grantedFrom },
+        { triggerEvent, grantedFrom, grantedThrough: '2026-01-31' },
+        { triggerEvent, grantedFrom: [grantedFrom, grantedFrom] },
+        ...['', '2026-02-29', '0000-01-01', at.toISOString()].map((grantedThrough) => ({
+          triggerEvent,
+          grantedThrough,
+        })),
+      ])
+        await api('driver')
+          .get(root + '/me')
+          .query(query)
+          .expect(400);
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(tx.reward.findMany).not.toHaveBeenCalled();
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it('rejects invalid filters and anchors outside the caller’s purchase history', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const cursor = rewardId(1);
+      for (const invalid of ['', 'USAGE_RECORDED', [triggerEvent, triggerEvent]]) {
+        await api('driver')
+          .get(root + '/me')
+          .query({ triggerEvent: invalid, cursor })
+          .expect(400);
+      }
+      expect(tx.reward.findFirst).not.toHaveBeenCalled();
+      for (const row of [
+        { ...grant, id: cursor },
+        { ...grant, id: cursor, triggerEvent, userId: 'USR_admin' },
+        { ...grant, id: cursor, triggerEvent, organizationId: tenantB },
+      ]) {
+        tx.reward.findFirst.mockResolvedValueOnce(row);
+        const response = await api('driver')
+          .get(root + '/me')
+          .query({ triggerEvent, cursor })
+          .expect(400);
+        expect(response.body).toMatchObject({
+          details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+        });
+        expectNotDisclosed(response.body, [cursor, tenantB, 'USR_admin', grant.journalId]);
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(tx.reward.findMany).not.toHaveBeenCalled();
+    });
+
+    it('rejects unknown, cross-organization and cross-member anchors identically before reading the balance', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const cursor = rewardId(1);
+      for (const row of [
+        null,
+        { ...grant, id: cursor, organizationId: tenantB },
+        { ...grant, id: cursor, userId: 'USR_admin' },
+      ]) {
+        tx.reward.findFirst.mockResolvedValueOnce(row);
+        const response = await api('driver')
+          .get(root + '/me')
+          .query({ cursor })
+          .expect(400);
+        expect(response.body).toMatchObject({
+          code: 'VALIDATION_FAILED',
+          details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+        });
+        expectNotDisclosed(response.body, [cursor, tenantB, 'USR_admin', grant.journalId]);
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(tx.reward.findMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses empty, malformed and repeated cursors before storage', async () => {
+      harness = await start(profile('rewards'));
+      for (const cursor of ['', 'private-value', [rewardId(1), rewardId(2)]]) {
+        const response = await harness
+          .api('driver')
+          .get(root + '/me')
+          .query({ cursor })
+          .expect(400);
+        expectNotDisclosed(response.body, ['private-value', rewardId(1), rewardId(2)]);
+      }
+      expect(harness.storage).not.toHaveBeenCalled();
+    });
+
+    it('omits the cursor when the last page is exactly full', async () => {
+      harness = await start(profile('rewards'));
+      harness.tx.rewardBalance.findUnique.mockResolvedValueOnce({
+        ...storedBalance,
+        levelId: null,
+      });
+      harness.tx.reward.findMany.mockResolvedValueOnce([{ ...grant, id: rewardId(1) }]);
+      const response = await harness
+        .api('driver')
+        .get(root + '/me')
+        .query({ limit: 1 })
+        .expect(200);
+      expect(response.body.rewards).toHaveLength(1);
+      expect(response.body).not.toHaveProperty('nextCursor');
+    });
+
+    it('checks ownership of the extra row before revealing another page exists', async () => {
+      harness = await start(profile('rewards'));
+      harness.tx.reward.findMany.mockResolvedValueOnce([
+        grant,
+        { ...grant, organizationId: tenantB },
+      ]);
+      await harness
+        .api('driver')
+        .get(root + '/me')
+        .query({ limit: 1 })
+        .expect(403);
+    });
+
+    it('refuses a disabled read before opening a snapshot', async () => {
+      harness = await start(profile('procurement'));
+      await expect(readStanding()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(
+        asDriver(() => harness.app.get(ParticipationService).myParticipation(1)),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await expect(
+        asDriver(() => harness.app.get(RecognitionService).myRecognition()),
+      ).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(harness.storage).not.toHaveBeenCalled();
+    });
+
+    it('rejects mixed grants even for a direct service caller without a balance', async () => {
+      harness = await start(profile('rewards'));
+      harness.tx.reward.findMany.mockResolvedValueOnce([grant, { ...grant, userId: 'USR_admin' }]);
+      await expect(readStanding()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    });
+
+    it.each([
+      ['another user balance', { ...balance, userId: 'USR_admin' }, [grant]],
+      ['another tenant balance', { ...balance, organizationId: tenantB }, [grant]],
+      ['mixed users', balance, [grant, { ...grant, id: 'RWD_other', userId: 'USR_admin' }]],
+      ['mixed tenants', balance, [grant, { ...grant, id: 'RWD_other', organizationId: tenantB }]],
+      ['foreign level', { ...balance, level: { ...level, organizationId: tenantB } }, [grant]],
+      [
+        'wrong global level',
+        { ...balance, level: { ...level, id: 'RWL_other', organizationId: null } },
+        [grant],
+      ],
+      ['unlinked level', { ...balance, levelId: null }, [grant]],
+      ['missing level', { ...balance, level: null }, [grant]],
+    ] as const)('rejects the entire substituted result for %s', async (_, row, rewards) => {
+      harness = await start(profile('rewards'));
+      jest.spyOn(harness.app.get(RewardService), 'myRewards').mockResolvedValueOnce({
+        balance: row,
+        rewards: [...rewards],
+        hasMore: false,
+      });
+      const response = await harness
+        .api('driver')
+        .get(root + '/me')
+        .expect(403);
+      expectNotDisclosed(response.body, [
+        grant.journalId,
+        grant.sourceReference,
+        new RegExp(`\\b${credit}\\b`),
+        level.name,
+      ]);
+      expect(response.body).not.toHaveProperty('balance');
+      expect(response.body).not.toHaveProperty('rewards');
+    });
+
+    it.each([null, owner.organizationId])(
+      'accepts a scoped level from %s',
+      async (organizationId) => {
+        harness = await start(profile('rewards'));
+        const { api, tx } = harness;
+        tx.rewardBalance.findUnique.mockResolvedValueOnce(storedBalance);
+        tx.rewardLevel.findFirst.mockResolvedValueOnce({ ...level, organizationId });
+        tx.reward.findMany.mockResolvedValueOnce([grant]);
+        const response = await api('driver')
+          .get(root + '/me')
+          .expect(200);
+        expect(tx.rewardLevel.findFirst).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: {
+              id: level.id,
+              OR: [{ organizationId: null }, { organizationId: owner.organizationId }],
+            },
+          }),
+        );
+        expect(response.body.balance.level).toEqual(level);
+        expect(response.body.balance.lifetimeCreditMinor).toBe(credit.toString());
+        expect(response.body.rewards).toEqual([
+          expect.objectContaining({
+            ...owner,
+            creditAmountMinor: credit.toString(),
+            journalId: grant.journalId,
+          }),
+        ]);
+      },
+    );
+
+    it('refuses a linked level absent from the scoped lookup', async () => {
+      harness = await start(profile('rewards'));
+      harness.tx.rewardBalance.findUnique.mockResolvedValueOnce(storedBalance);
+      await harness
+        .api('driver')
+        .get(root + '/me')
+        .expect(403);
+    });
+
+    it('keeps an unranked balance without looking up a level', async () => {
+      harness = await start(profile('rewards'));
+      harness.tx.rewardBalance.findUnique.mockResolvedValueOnce({
+        ...storedBalance,
+        levelId: null,
+      });
+      const response = await harness
+        .api('driver')
+        .get(root + '/me')
+        .expect(200);
+      expect(response.body.balance).toMatchObject({ ...owner, level: null });
+      expect(harness.tx.rewardLevel.findFirst).not.toHaveBeenCalled();
+    });
+  });
+
+  it('lets enabled admins list rule versions and only applicable reward rules', async () => {
+    harness = await start(profile('procurement', 'rewards'));
+    const { api, db } = harness;
+    for (const path of ['/rules', '/participation-rules', '/recognition-rules']) {
+      await api('other')
+        .get(root + path)
+        .expect(200, { items: [] });
+    }
+    expect(db.rewardRule.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { OR: [{ organizationId: null }, { organizationId: tenantB }] },
+      }),
+    );
+  });
+
+  it('refuses rule activation and retained success receipts before storage even for an opted-in admin', async () => {
+    harness = await start(profile('rewards'));
+    const { api, app, storage, replay, run } = harness;
+    const admin = api('admin').set('Idempotency-Key', key);
+    const unavailable = 'تا زمان تأیید رویدادهای مجاز';
+    for (const response of [
+      await admin.post(root + '/rules').send(rule),
+      await admin
+        .post(root + '/rules')
+        .send({ ...rule, triggerEvent: 'MAINTENANCE_COMPLETED', creditPerPointMinor: '10' }),
+      await admin.post(root + '/participation-rules').send(participation),
+      await admin.post(root + '/recognition-rules').send(recognition),
+      await admin.patch(root + '/rules/RUL_1').send({ status: 'ACTIVE' }),
+      await admin.patch(root + '/rules/RUL_1').send({ validTo: null }),
+    ]) {
+      expect(response.status).toBe(403);
+      expect(response.body).toMatchObject({ message: expect.stringContaining(unavailable) });
+    }
+
+    const rewards = app.get(RewardService);
+    const store = jest.fn();
+    await expect(
+      rewards.createRule(createRewardRuleSchema.parse(rule), new IdempotentAnswer(store, store)),
+    ).rejects.toThrow(unavailable);
+    await expect(
+      rewards.updateRule('RUL_1', { status: 'ACTIVE' }, new IdempotentAnswer(store, store)),
+    ).rejects.toThrow(unavailable);
+    await expect(
+      app
+        .get(ParticipationService)
+        .createRule(
+          createParticipationRuleSchema.parse(participation),
+          new IdempotentAnswer(store, store),
+        ),
+    ).rejects.toThrow(unavailable);
+    await expect(
+      app
+        .get(RecognitionService)
+        .createRule(
+          createRecognitionRuleSchema.parse(recognition),
+          new IdempotentAnswer(store, store),
+        ),
+    ).rejects.toThrow(unavailable);
+    expect(store).not.toHaveBeenCalled();
+    expect(storage).not.toHaveBeenCalled();
+    expect(replay).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  function storedRule(organizationId: string | null): RewardRule {
+    return {
+      ...rule,
+      points: 5,
+      id: 'RWR_1',
+      organizationId,
+      rewardType: 'POINTS',
+      condition: null,
+      creditPerPointMinor: 9007199254740993n,
+      periodCap: null,
+      periodType: null,
+      validFrom: new Date(),
+      validTo: null,
+      status: 'ACTIVE',
+      label: null,
+      createdAt: new Date(),
+      createdBy: 'USR_creator',
+      updatedAt: new Date(),
+      updatedBy: 'USR_creator',
+    };
+  }
+
+  describe('reward rule visibility', () => {
+    const own = storedRule(tenantA);
+    const globalRule = { ...storedRule(null), id: 'RWR_global' };
+    const foreign = { ...storedRule(tenantB), id: 'RWR_private', updatedBy: 'USR_private' };
+    const unrelated = { ...globalRule, triggerEvent: 'MAINTENANCE_COMPLETED' };
+    const list = (triggerEvent?: string): Promise<RewardRule[]> =>
+      runWithContext(
+        {
+          organizationId: tenantA,
+          organizationIds: [tenantA],
+          userId: 'USR_admin',
+          roles: ['SYSTEM_ADMIN'],
+          authType: 'USER',
+          correlationId: 'corr-test',
+          requestId: 'req-test',
+          startedAt: Date.now(),
+        },
+        () => harness.app.get(RewardService).listRules(triggerEvent),
+      );
+
+    it('denies a disabled service read before storage', async () => {
+      harness = await start(profile('procurement'));
+      await expect(list()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(harness.storage).not.toHaveBeenCalled();
+    });
+
+    describe.each([
+      ['mixed tenants', foreign, undefined],
+      ['wrong global trigger', unrelated, rule.triggerEvent],
+    ] as const)('%s', (_, invalid, triggerEvent) => {
+      const rows = [own, invalid];
+      it('refuses the whole list for a direct service caller', async () => {
+        harness = await start(profile('rewards'));
+        harness.db.rewardRule.findMany.mockResolvedValueOnce(rows);
+        await expect(list(triggerEvent)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      });
+
+      it.each(['storage', 'service'])(
+        'refuses a substituted %s result before disclosure',
+        async (boundary) => {
+          harness = await start(profile('rewards'));
+          if (boundary === 'storage') harness.db.rewardRule.findMany.mockResolvedValueOnce(rows);
+          else jest.spyOn(harness.app.get(RewardService), 'listRules').mockResolvedValueOnce(rows);
+          const response = await harness
+            .api('admin')
+            .get(root + '/rules')
+            .query({ triggerEvent })
+            .expect(403);
+          expect(response.body).toMatchObject({ code: 'FORBIDDEN' });
+          expect(response.body).not.toHaveProperty('items');
+          expectNotDisclosed(response.body, [
+            own.id,
+            invalid.id,
+            invalid.createdBy,
+            invalid.updatedBy,
+            '9007199254740993',
+          ]);
+        },
+      );
+    });
+
+    it('rejects a missing owner instead of treating it as global', async () => {
+      harness = await start(profile('rewards'));
+      harness.db.rewardRule.findMany.mockResolvedValueOnce([
+        globalRule,
+        { ...own, organizationId: undefined },
+      ]);
+      await harness
+        .api('admin')
+        .get(root + '/rules')
+        .query({ triggerEvent: rule.triggerEvent })
+        .expect(403);
+    });
+
+    it('allows different triggers when the caller omits the filter', async () => {
+      harness = await start(profile('rewards'));
+      harness.db.rewardRule.findMany.mockResolvedValueOnce([unrelated, own]);
+      await expect(list()).resolves.toEqual([unrelated, own]);
+    });
+
+    it('returns global and own matches in query order with exact credit strings', async () => {
+      harness = await start(profile('rewards'));
+      const { api, db } = harness;
+      db.rewardRule.findMany.mockResolvedValueOnce([globalRule, own]);
+      const response = await api('admin')
+        .get(root + '/rules')
+        .query({ triggerEvent: rule.triggerEvent })
+        .expect(200);
+      expect(db.rewardRule.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            triggerEvent: rule.triggerEvent,
+            OR: [{ organizationId: null }, { organizationId: tenantA }],
+          },
+        }),
+      );
+      expect(response.body.items).toMatchObject([
+        { id: globalRule.id, organizationId: null, creditPerPointMinor: '9007199254740993' },
+        { id: own.id, organizationId: tenantA, creditPerPointMinor: '9007199254740993' },
+      ]);
+    });
+  });
+
+  const deactivate = { status: 'INACTIVE' } as const;
+  async function editable(organizationId: string | null = tenantA) {
+    harness = await start(profile('rewards'), LegacyRewardService);
+    const { db, api } = harness;
+    db.$queryRaw.mockImplementation(() => [{ at: new Date(), id: 'RWR_1', organizationId }]);
+    const row = storedRule(organizationId);
+    let current = row;
+    db.rewardRule.findUnique.mockImplementation(() => Promise.resolve(current));
+    db.rewardRule.update.mockImplementation(({ data }) => {
+      current = { ...current, ...data };
+      return current;
+    });
+    const patch = (actor = 'admin', value = key, id = row.id) =>
+      api(actor)
+        .patch(root + '/rules/' + id)
+        .set('Idempotency-Key', value);
+    return { ...harness, row, patch };
+  }
+
+  it('replays the original PATCH after reactivation without another status transition', async () => {
+    const { patch, db, enqueue } = await editable();
+    const first = await patch().send(deactivate).expect(200);
+    expect(first.body).toMatchObject({ ...deactivate, creditPerPointMinor: '9007199254740993' });
+    const audit = enqueue.mock.calls[0][1];
+    await patch('admin', 'reactivate-key').send({ status: 'ACTIVE' }).expect(200);
+    db.outboxMessage.findMany.mockResolvedValue([
+      { aggregateId: audit.aggregateId, payload: { ...audit, tenantId: audit.organizationId } },
+    ]);
+    await patch().send(deactivate).expect(200, first.body);
+    expect(db.outboxMessage.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: tenantA,
+          aggregateId: 'RWR_1',
+          payload: { path: ['causationId'], equals: audit.causationId },
+        }),
+      }),
+    );
+    expect((await db.rewardRule.findUnique()).status).toBe('ACTIVE');
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(2);
+    expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(2);
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(2);
+  });
+
+  it('accepts a PATCH audit at the reservation start and scopes the outbox lookup to the same window', async () => {
+    const { patch, receipt, db } = await editable();
+    const first = await patch().send(deactivate).expect(200);
+    const record = receipt();
+    record.createdAt = new Date(first.body.updatedAt);
+    await patch().send(deactivate).expect(200, first.body);
+    expect(db.outboxMessage.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: tenantA,
+          createdAt: { gte: record.createdAt, lt: record.expiresAt },
+        }),
+      }),
+    );
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['before reservation', 'at expiry', 'wrong actor'] as const)(
+    'refuses a PATCH audit even when the stored response agrees (%s)',
+    async (scenario) => {
+      const { patch, receipt, enqueue, db, row } = await editable();
+      const first = await patch().send(deactivate).expect(200);
+      const record = receipt();
+      const audit = enqueue.mock.calls[0][1].payload;
+      // The outbox row can be in-window while the event itself is stale.
+      if (scenario === 'before reservation') {
+        audit.changedAt = new Date(record.createdAt.getTime() - 1).toISOString();
+      } else if (scenario === 'at expiry') {
+        audit.changedAt = record.expiresAt.toISOString();
+      } else {
+        audit.changedBy = 'USR_second';
+      }
+      record.responseBody = {
+        ...first.body,
+        updatedAt: audit.changedAt,
+        updatedBy: audit.changedBy,
+      };
+
+      const refused = await patch().send(deactivate).expect(409);
+      expect(refused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      expectNotDisclosed(refused.body, [
+        'creditPerPointMinor',
+        new RegExp(`\\b${row.creditPerPointMinor}\\b`),
+      ]);
+      expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+      expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(1);
+      expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each<[string, UpdateRewardRuleDto, object, object]>([
+    ['unrequested label', deactivate, {}, { label: 'hidden' }],
+    ['unrequested end', deactivate, {}, { validTo: '2099-01-01T00:00:00.000Z' }],
+    ['wrong requested status', deactivate, {}, { status: 'ACTIVE' }],
+    ['changed points', deactivate, { points: 100 }, {}],
+    ['changed money', deactivate, { creditPerPointMinor: '9007199254740992' }, {}],
+    ['changed scope', deactivate, { organizationId: tenantB }, {}],
+    ['changed condition', deactivate, { condition: { private: 'hidden' } }, {}],
+    ['wrong label', { label: 'درخواست' }, {}, { label: 'hidden' }],
+    ['altered line endings', { label: 'الف\r\nدوم' }, {}, { label: 'الف\nدوم' }],
+    ['unrequested status', { label: '' }, {}, { status: 'INACTIVE' }],
+    ['ignored clear', { validTo: null }, {}, { validTo: '2099-01-01T00:00:00.000Z' }],
+    ['reopened expired rule', { validTo: null }, { validTo: '2000-01-01T00:00:00.000Z' }, {}],
+  ])('rejects a matching PATCH audit and receipt with %s', async (_, body, prior, result) => {
+    const { patch, db, receipt, enqueue } = await editable();
+    const first = await patch().send(body).expect(200);
+    const audit = enqueue.mock.calls[0][1];
+    Object.assign(audit.payload.before, prior);
+    Object.assign(audit.payload.after, result);
+    receipt().responseBody = { ...first.body, ...result };
+    const refused = await patch().send(body).expect(409);
+    expect(refused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(refused.text).not.toContain('hidden');
+    expect(refused.text).not.toContain('"9007199254740992"');
+    expect(refused.text).not.toContain('"9007199254740993"');
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+    expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(
+      body.status === 'INACTIVE' ? 1 : 0,
+    );
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks the targeted canonical PATCH even when the as-sent hash still matches', async () => {
+    const { patch, receipt, enqueue, store, db } = await editable();
+    await patch().send(deactivate).expect(200);
+    const record = receipt();
+    record.canonicalHash = store.hash({ id: 'RWR_2', body: deactivate });
+    const audit = enqueue.mock.calls[0][1];
+    db.outboxMessage.findMany.mockResolvedValue([
+      {
+        aggregateId: audit.aggregateId,
+        payload: {
+          ...audit,
+          tenantId: audit.organizationId,
+          causationId: rewardChangeCause(record),
+        },
+      },
+    ]);
+    const refused = await patch().send(deactivate).expect(409);
+    expect(refused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers the executed label spelling on a canonical retry and rejects a substituted spelling', async () => {
+    const { patch, receipt, enqueue } = await editable();
+    const first = await patch().send({ label: 'الف\r\nدوم' }).expect(200);
+    const retry = { label: 'الف\nدوم' };
+    await patch().send(retry).expect(200, first.body);
+    enqueue.mock.calls[0][1].payload.after.label = retry.label;
+    receipt().responseBody = { ...first.body, ...retry };
+    await patch().send(retry).expect(409);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('replays canonical PATCH retries after the original end and later edits', async () => {
+    const { patch, db, enqueue, row } = await editable(null);
+    const end = new Date(row.validFrom.getTime() + 60_000);
+    const body = { ...deactivate, label: 'الف\r\nدوم', validTo: end.toISOString() };
+    const first = await patch().send(body).expect(200);
+    const audit = enqueue.mock.calls[0][1];
+    const reopen = { status: 'ACTIVE', validTo: null, label: '' };
+    const later = await patch('admin', 'reopen-key').send(reopen).expect(200);
+    expect(later.body).toMatchObject(reopen);
+    await patch('admin', 'reopen-key').send(reopen).expect(200, later.body);
+    db.outboxMessage.findMany.mockResolvedValue([
+      { aggregateId: audit.aggregateId, payload: { ...audit, tenantId: audit.organizationId } },
+    ]);
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'setTimeout'] });
+    try {
+      jest.setSystemTime(end.getTime() + 1);
+      await patch()
+        .send({ ...body, label: 'الف\nدوم', validTo: end.toISOString().replace('Z', '000Z') })
+        .expect(200, first.body);
+    } finally {
+      jest.useRealTimers();
+    }
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(2);
+    expect(enqueue).toHaveBeenCalledTimes(2);
+  });
+
+  it('blocks a duplicate while a platform rule change is committing', async () => {
+    const { patch, db, enqueue } = await editable(null);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      db.rewardRuleStatusHistory.create.mockImplementationOnce(() => {
+        resolve();
+        return pending;
+      });
+    });
+    const first = patch()
+      .send(deactivate)
+      .expect(200)
+      .then((response) => response);
+    try {
+      await Promise.race([entered, first]);
+      await patch().send(deactivate).expect(409);
+    } finally {
+      release();
+    }
+    const committed = await first;
+    await patch().send(deactivate).expect(200, committed.body);
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds PATCH to the actor, organization, rule and terms and rechecks access', async () => {
+    const { api, patch, db, app, run, row } = await editable();
+    await api('admin')
+      .patch(root + '/rules/' + row.id)
+      .send(deactivate)
+      .expect(400);
+    await patch().send(deactivate).expect(200);
+    await patch().send({ status: 'ACTIVE' }).expect(409);
+    await patch('admin', key, 'RWR_2').send(deactivate).expect(409);
+    await patch('second').send(deactivate).expect(409);
+    db.$queryRaw.mockImplementation((sql: TemplateStringsArray, ...values: unknown[]) =>
+      sql.join('').includes('FROM reward_rule') && values.includes(tenantB)
+        ? []
+        : [{ at: new Date() }],
+    );
+    await patch('other').send(deactivate).expect(404);
+    expect(db.$queryRaw.mock.calls.at(-1)?.slice(1)).toEqual([row.id, tenantB]);
+    db.rewardRule.findFirst.mockResolvedValueOnce({ ...row, organizationId: tenantB });
+    await patch().send(deactivate).expect(409);
+    run.mockClear();
+    await patch('driver').send(deactivate).expect(403);
+    await patch('auditor').send(deactivate).expect(403);
+    Object.defineProperty(app.get(RewardService), 'moduleEnabled', { value: false });
+    await patch().send(deactivate).expect(403);
+    expect(run).not.toHaveBeenCalled();
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses an unconfirmed PATCH receipt without exposing stored amounts', async () => {
+    const { patch, db, receipt } = await editable();
+    const first = await patch().send(deactivate).expect(200);
+    db.outboxMessage.findMany.mockResolvedValueOnce([]);
+    await patch().send(deactivate).expect(409);
+    receipt().responseBody = { ...first.body, creditPerPointMinor: '123456789' };
+    const refused = await patch().send(deactivate).expect(409);
+    expect(refused.text).not.toContain('"123456789"');
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
+  const paid = {
+    ...rule,
+    creditPerPointMinor: '10',
+    organizationId: 'ORG-TARGET',
+    validFrom: '2027-01-01T12:00:00.000Z',
+  };
+  async function patchFixture(platform = false) {
+    harness = await start(profile('rewards'), LegacyRewardService);
+    const { api } = harness;
+    const created = await api('admin')
+      .post(root + '/rules')
+      .set('Idempotency-Key', key)
+      .send({ ...paid, organizationId: platform ? undefined : tenantA })
+      .expect(201);
+    const path = root + '/rules/' + created.body.id;
+    const patch = (actor = 'admin', token = key, target = path) =>
+      api(actor).patch(target).set('Idempotency-Key', token);
+    const a = { status: 'INACTIVE', label: 'الف\r\nدوم', validTo: '2099-01-01T00:00:00Z' };
+    const first = await patch().send(a).expect(200);
+    const [, audit] = harness.audits();
+    if (!audit) throw new Error('Missing PATCH event');
+    return { ...harness, path, patch, a, first, audit, record: harness.receipt() };
+  }
+
+  it('replays PATCH A after B without rewriting the rule, the audit or status history', async () => {
+    const { api, db, enqueue, patch, path, a, first, audit } = await patchFixture();
+    await api('admin').patch(path).send(a).expect(400);
+    expect(first.body).toMatchObject({
+      ...a,
+      validTo: '2099-01-01T00:00:00.000Z',
+      creditPerPointMinor: '10',
+    });
+    expect(audit.payload.causationId).toMatch(/^[a-f0-9]{64}$/);
+    expect(JSON.stringify(audit)).not.toContain(key);
+    const b = { status: 'ACTIVE', label: 'ب', validTo: null };
+    await patch('admin', 'reward-profile-B').send(b).expect(200);
+    await patch()
+      .send({ ...a, label: 'الف\nدوم', validTo: first.body.validTo })
+      .expect(200, first.body);
+    expect(db.outboxMessage.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: tenantA,
+          aggregateId: first.body.id,
+          payload: { path: ['causationId'], equals: audit.payload.causationId },
+        }),
+      }),
+    );
+    expect(await db.rewardRule.findUnique()).toMatchObject(b);
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(2);
+    expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(3);
+    expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(3);
+    expect(enqueue).toHaveBeenCalledTimes(3);
+  });
+
+  it('separates same-key platform updates by acting tenant', async () => {
+    const { patch, a, first, db } = await patchFixture(true);
+    const b = { label: 'ب' };
+    const second = await patch('other').send(b).expect(200);
+    expect(second.body).toMatchObject({ organizationId: null, updatedBy: 'USR_other', ...b });
+    await patch().send(a).expect(200, first.body);
+    await patch('other').send(b).expect(200, second.body);
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(2);
+  });
+
+  it('binds PATCH to the target, body and current actor and rejects a foreign tenant', async () => {
+    const { patch, a, path, db } = await patchFixture();
+    await patch().send({ label: 'ب' }).expect(409);
+    await patch('admin', key, path + '2')
+      .send(a)
+      .expect(409);
+    await patch('second').send(a).expect(409);
+    await patch('other').send(a).expect(404);
+    db.rewardRule.findFirst.mockResolvedValueOnce({
+      ...(await db.rewardRule.findUnique()),
+      organizationId: tenantB,
+    });
+    await patch().send(a).expect(409);
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires unique, matching PATCH evidence and projects only verified fields', async () => {
+    const { patch, a, db, audit, first, record } = await patchFixture();
+    for (const change of [
+      { causationId: 'wrong' },
+      { tenantId: tenantB },
+      { payload: { ...audit.payload.payload, changedBy: 'USR_other' } },
+      {
+        payload: {
+          ...audit.payload.payload,
+          after: { ...audit.payload.payload.after, points: 999 },
+        },
+      },
+    ]) {
+      db.outboxMessage.findMany.mockResolvedValueOnce([
+        { ...audit, payload: { ...audit.payload, ...change } },
+      ]);
+      await patch().send(a).expect(409);
+    }
+    db.outboxMessage.findMany.mockResolvedValueOnce([{ ...audit, aggregateId: 'RWR_other' }]);
+    await patch().send(a).expect(409);
+    db.outboxMessage.findMany.mockResolvedValueOnce([audit, audit]);
+    await patch().send(a).expect(409);
+    db.outboxMessage.findMany.mockResolvedValueOnce([]);
+    await patch().send(a).expect(409);
+    record.responseBody = { ...first.body, creditPerPointMinor: '999', private: 'hidden' };
+    const refused = await patch().send(a).expect(409);
+    expect(refused.text).not.toContain('hidden');
+    record.responseBody = { ...first.body, private: 'hidden' };
+    await patch().send(a).expect(200, first.body);
+    record.claimToken = null;
+    await patch().send(a).expect(409);
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['missing membership', [], [tenantA + ':OPERATOR']],
+    ['missing tenant role', [tenantA], []],
+    ['global role as tenant role', [tenantA], [tenantA + ':SYSTEM_ADMIN']],
+    ['role in another tenant only', [tenantA, tenantB], [tenantB + ':OPERATOR']],
+  ] as const)(
+    'denies a global admin with %s before reads or PATCH replay',
+    async (_, ids, roles) => {
+      const { api, adminMembership, patch, a, storage, db, replay, run, enqueue } =
+        await patchFixture();
+      adminMembership.organizationIds = [...ids];
+      adminMembership.organizationRoles = [...roles];
+      storage.mockClear();
+      db.$transaction.mockClear();
+      replay.mockClear();
+      run.mockClear();
+      enqueue.mockClear();
+      const read = await api('admin')
+        .get(root + '/rules')
+        .expect(403);
+      const retry = await patch().send(a).expect(403);
+      expect(read.body.code).toBe('TENANT_MISMATCH');
+      expect(retry.body.code).toBe('TENANT_MISMATCH');
+      expect(storage).not.toHaveBeenCalled();
+      expect(db.$transaction).not.toHaveBeenCalled();
+      expect(replay).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('checks revoked access, auditor status and award availability before PATCH replay', async () => {
+    const { patch, a, app, run, revoked, db } = await patchFixture();
+    run.mockClear();
+    revoked.add('admin');
+    await patch().send(a).expect(403);
+    revoked.clear();
+    await patch('auditor').send(a).expect(403);
+    jest.spyOn(app.get(RewardService), 'grantsEnabled', 'get').mockReturnValue(false);
+    await patch().send(a).expect(403);
+    expect(run).not.toHaveBeenCalled();
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
+  const condition = { field: 'hours', op: 'gte', value: '7.5' };
+  it.each([
+    ['lock', { id: 'RWR_other' }],
+    ['lock', { organizationId: tenantB }],
+    ['read', { id: 'RWR_other' }],
+    ['read', { organizationId: null }],
+    ['read', { organizationId: tenantB }],
+  ] as const)('rejects a mismatched %s (%j) before updating the rule', async (source, change) => {
+    const { row, patch, db, enqueue, receipt } = await editable();
+    if (source === 'lock') {
+      db.$queryRaw.mockImplementation((sql: TemplateStringsArray) =>
+        sql.join('').includes('FROM reward_rule') ? [{ ...row, ...change }] : [{ at: new Date() }],
+      );
+    } else {
+      db.rewardRule.findUniqueOrThrow.mockResolvedValueOnce({ ...row, ...change });
+    }
+    await patch().send(deactivate).expect(500);
+    expect(db.rewardRule.update).not.toHaveBeenCalled();
+    expect(db.rewardRuleStatusHistory.create).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(receipt).toThrow('Missing test reservation');
+  });
+
+  describe.each(['create', 'update'] as const)('reward rule %s result', (operation) => {
+    const substitutions: [string, object, boolean?][] = [
+      ['foreign terms', { organizationId: 'ORG-B', points: 500 }],
+      ['id', { id: 'RWR_other' }],
+      ['tenant', { organizationId: 'ORG-B' }],
+      ['widened scope', { organizationId: null }],
+      ['narrowed scope', { organizationId: tenantA }, true],
+      ['trigger', { triggerEvent: 'OTHER_EVENT' }],
+      ['type', { rewardType: 'CASHBACK' }],
+      ['condition', { condition: { ...condition, value: '8' } }],
+      ['points', { points: 500 }],
+      ['credit', { creditPerPointMinor: 9007199254740992n }],
+      ['cap', { periodCap: 20 }],
+      ['period', { periodType: 'MONTH' }],
+      ['start', { validFrom: new Date(0) }],
+      ['end', { validTo: new Date('2030-01-01') }],
+      ['status', deactivate],
+      ['label', { label: 'جایگزین' }],
+      ['creator', { createdBy: 'USR_other' }],
+      ['editor', { updatedBy: 'USR_other' }],
+    ];
+    if (operation === 'update') {
+      substitutions.push(
+        ['creation time', { createdAt: new Date(0) }],
+        ['edit time', { updatedAt: new Date(0) }],
+      );
+    } else {
+      substitutions.push(
+        ['invalid creation time', { createdAt: null }],
+        ['invalid edit time', { updatedAt: 'invalid' }],
+      );
+    }
+
+    it.each(substitutions)(
+      'rolls back substituted %s before publication and permits retry',
+      async (_, change, platform = false) => {
+        const editing =
+          operation === 'update' ? await editable(platform ? null : tenantA) : undefined;
+        harness = editing ?? (await start(profile('rewards'), LegacyRewardService));
+        const { api, db, tx, enqueue, receipt } = harness;
+        const organizationId = platform ? null : editing ? tenantA : 'ORG-A';
+        const send = () =>
+          editing
+            ? editing.patch().send({ label: 'تازه' })
+            : api('admin')
+                .post(root + '/rules')
+                .set('Idempotency-Key', key)
+                .send({
+                  ...rule,
+                  points: 5,
+                  condition,
+                  creditPerPointMinor: '9007199254740993',
+                  ...(organizationId ? { organizationId } : {}),
+                });
+        const before = editing?.row ?? null;
+        let committed: unknown = before;
+        let staged: unknown;
+        let rolledBack: unknown;
+        db.rewardRule[operation].mockImplementationOnce(({ data }) => {
+          staged = {
+            ...(before ?? { createdAt: new Date(), updatedAt: new Date() }),
+            ...data,
+            ...change,
+          };
+          return staged;
+        });
+        db.$transaction.mockImplementation(async (work) => {
+          try {
+            const result = await work(tx);
+            if (staged) committed = staged;
+            return result;
+          } catch (error) {
+            if (staged) rolledBack = staged;
+            throw error;
+          } finally {
+            staged = undefined;
+          }
+        });
+
+        const refused = await send().expect(500);
+        expect(refused.body.code).toBe('INTERNAL_ERROR');
+        expect(refused.text).not.toMatch(/ORG-B|creditPerPointMinor|USR_other|جایگزین/);
+        expect(refused.text).not.toContain('"9007199254740992"');
+        expect(rolledBack).toMatchObject(change);
+        expect(committed).toBe(before);
+        expect(db.rewardRuleStatusHistory.create).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(db.idempotencyKey.updateMany).not.toHaveBeenCalled();
+        expect(receipt).toThrow('Missing test reservation');
+
+        const status = editing ? 200 : 201;
+        const retry = await send().expect(status);
+        const terms = {
+          organizationId,
+          points: 5,
+          creditPerPointMinor: '9007199254740993',
+          label: editing ? 'تازه' : null,
+        };
+        expect(retry.body).toMatchObject({ ...terms, updatedBy: 'USR_admin' });
+        expect(enqueue.mock.calls[0][1]).toMatchObject({
+          organizationId: organizationId ?? tenantA,
+          aggregateId: retry.body.id,
+          payload: { ruleId: retry.body.id, changedBy: 'USR_admin', after: terms },
+        });
+        await send().expect(status, retry.body);
+        expect(db.rewardRule[operation]).toHaveBeenCalledTimes(2);
+        expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(editing ? 0 : 1);
+        expect(enqueue).toHaveBeenCalledTimes(1);
+        expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
+  it.each([
+    [
+      '/recognition-rules',
+      { ...recognition, label: 'الف\r\nدوم' },
+      'recognitionRule',
+      { levels: [] },
+      false,
+    ],
+    [
+      '/participation-rules',
+      { ...participation, label: 'الف\r\nدوم' },
+      'participationRule',
+      { windowDays: 9 },
+      false,
+    ],
+    ['/rules', paid, 'rewardRule', { creditPerPointMinor: '999' }, false],
+    ['/rules', paid, 'rewardRule', { organizationId: tenantB }, true],
+    [
+      '/rules',
+      { ...rule, condition },
+      'rewardRule',
+      { condition: { ...condition, private: 'hidden' } },
+      false,
+    ],
+  ] as const)(
+    'checks the committed %s receipt (body %j, table %s, substitution %j, legacy %s)',
+    async (path, body, table, substitution, legacy) => {
+      harness = await start(profile('rewards'), LegacyRewardService);
+      const { api, db, receipt, enqueue, store } = harness;
+      const post = (actor = 'admin') =>
+        api(actor)
+          .post(root + path)
+          .set('Idempotency-Key', key);
+      const first = await post().send(body).expect(201);
+      const record = receipt();
+      const row = await db[table].findUnique();
+      if (legacy) {
+        record.requestHash = store.hash(legacyCreateRewardRuleSchema.parse(body));
+        record.claimToken = null;
+        const input = enqueue.mock.calls[0][1];
+        const event = {
+          aggregateId: input.aggregateId,
+          payload: {
+            tenantId: input.organizationId,
+            eventName: input.eventName,
+            aggregateId: input.aggregateId,
+            payload: input.payload,
+          },
+        };
+        db.outboxMessage.findMany.mockResolvedValue([event]);
+        db.outboxMessage.findMany.mockResolvedValueOnce([event, event]);
+        await post().send(body).expect(409);
+      }
+      await post().send(body).expect(201, first.body);
+      expect(db.idempotencyKey.findUnique).toHaveBeenCalledWith({
+        where: {
+          organizationId_endpoint_key: {
+            organizationId: tenantA,
+            endpoint: 'POST ' + root + path,
+            key,
+          },
+        },
+      });
+      if (table !== 'rewardRule') {
+        await post()
+          .send({ ...body, label: 'الف\nدوم' })
+          .expect(201, first.body);
+        const changed = { ...row, label: 'different' };
+        db[table].findUnique.mockResolvedValueOnce(changed);
+        record.responseBody = { ...first.body, label: changed.label };
+        await post().send(body).expect(409);
+        record.responseBody = first.body;
+      } else {
+        if (!legacy) {
+          const token = record.claimToken;
+          record.claimToken = 'different';
+          await post().send(body).expect(409);
+          record.claimToken = token;
+        }
+        if ('validFrom' in body) {
+          await post()
+            .send({ ...body, validFrom: '2027-01-01T12:00Z', creditPerPointMinor: '0010' })
+            .expect(201, first.body);
+        }
+        db.rewardRule.findFirst.mockResolvedValue({
+          ...row,
+          label: 'later',
+          status: 'INACTIVE',
+          updatedBy: 'another',
+          updatedAt: new Date(),
+        });
+        db.outboxMessage.findMany.mockResolvedValueOnce([]);
+        if (!legacy) db.outboxMessage.findMany.mockResolvedValueOnce([]);
+        await post().send(body).expect(409);
+        await post()
+          .send({ ...body, points: 3 })
+          .expect(409);
+      }
+      record.responseBody = { ...first.body, private: 'hidden' };
+      await post().send(body).expect(201, first.body);
+      for (const change of [{ id: 'substituted' }, { createdBy: 'another' }, substitution]) {
+        record.responseBody = { ...first.body, ...change, private: 'hidden' };
+        const error = await post().send(body).expect(409);
+        expect(error.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+        expect(error.text).not.toContain('hidden');
+      }
+      record.responseBody = first.body;
+      await post('second').send(body).expect(409);
+      await post('driver').send(body).expect(403);
+      record.organizationId = tenantB;
+      await post().send(body).expect(409);
+      record.organizationId = tenantA;
+      db[table].findUnique.mockResolvedValueOnce({ ...row, createdBy: 'another' });
+      await post().send(body).expect(409);
+      db[table].findUnique.mockResolvedValueOnce(null);
+      await post().send(body).expect(409);
+      record.actorHash = null;
+      await post().send(body).expect(409);
+      expect(db[table].create).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    },
+  );
+});

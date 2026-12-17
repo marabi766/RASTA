@@ -77,6 +77,16 @@ describe('a replayed top-up and the intent behind it (HTTP)', () => {
       .set('authorization', asOrg(organization))
       .expect(200);
 
+  it('preserves both historical snapshots after another credit on the same wallet', async () => {
+    const firstKey = id('first-credit');
+    const nextKey = id('next-credit');
+    const first = await topUp(firstKey);
+    const next = await topUp(nextKey);
+    expect(next.body.balances).not.toEqual(first.body.balances);
+    expect((await topUp(firstKey)).body).toEqual(first.body);
+    expect((await topUp(nextKey)).body).toEqual(next.body);
+  });
+
   it('replays CAPTURED after a lost refund answer, while the intent reports REFUND_UNKNOWN', async () => {
     const key = id('replay-lost');
     const first = await topUp(key);
