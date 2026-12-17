@@ -1,7 +1,7 @@
 'use client';
 
 import { useActionState, useId, useState, type ReactElement } from 'react';
-import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime, formatMoney, toPersianDigits } from '@/lib/format';
 import { policyCoverageLabel } from '@/lib/labels';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
@@ -158,6 +158,12 @@ function RenewalComparison({
 
 function reviewMessage(state: InsuranceReviewState): string | null {
   switch (state.kind) {
+    case 'SIMULATED':
+      return 'فقط شبیه‌سازی پیشنهاد انجام شد. هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
+    case 'UNVERIFIED':
+      return 'پاسخ شبیه‌ساز تأیید نشد. هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
+    case 'RETRY':
+      return 'نتیجهٔ شبیه‌سازی مشخص نیست. برای پیگیری همین درخواست دوباره تلاش کنید.';
     case 'REFUSED':
       return state.reason === 'CSRF'
         ? 'فرم معتبر نیست. صفحه را تازه کنید.'
@@ -214,6 +220,8 @@ function OfferReview({
   );
   const selected = picked ?? (requireSelection ? undefined : choices[0]);
   const chooseOffer = renewal || requireSelection;
+  const reviewed = state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected);
+  const confirmation = !renewal && (reviewed || state.kind === 'RETRY') && state.confirmation;
   const groupId = useId();
   return (
     <div dir="rtl" className="flex flex-col gap-3">
@@ -282,7 +290,7 @@ function OfferReview({
               </a>
             )}
           </div>
-        ) : state.kind === 'REVIEWED' && (!chooseOffer || state.sample === selected) ? (
+        ) : reviewed ? (
           <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
             <h4 className="font-bold">شرایط آزمایشی {samples[state.sample]}</h4>
             <p>پوشش پیشنهادی {policyCoverageLabel(state.window.coverage)}</p>
@@ -294,6 +302,21 @@ function OfferReview({
             <p>فرانشیز نمونه {formatMoney(state.offer.deductibleMinor)}</p>
           </div>
         ) : null}
+        {!pending && confirmation && (
+          <form action={action} className="mt-3 flex flex-col gap-2">
+            <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
+            <input type="hidden" name={SUBMISSION_FIELD} value={confirmation} />
+            <p className="text-sm text-content-muted">
+              این تأیید فقط برای شبیه‌سازی است و به پرداخت، صدور بیمه‌نامه یا ایجاد پوشش منجر
+              نمی‌شود.
+            </p>
+            <Button type="submit">
+              {state.kind === 'RETRY'
+                ? 'تلاش دوباره برای همان شبیه‌سازی'
+                : 'تأیید شبیه‌سازی پیشنهاد'}
+            </Button>
+          </form>
+        )}
       </div>
     </div>
   );

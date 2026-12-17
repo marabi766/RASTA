@@ -1,11 +1,13 @@
 'use server';
 
-import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { SessionRefusal } from '@/lib/session-refusal';
 import {
+  confirmInsuranceSimulation,
   freshInsuranceComparisonHref,
   reviewInsuranceQuote,
   type InsuranceReviewResult,
+  type InsuranceSimulationResult,
 } from '@/server/asset-records';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession, missingSessionReason } from '@/server/current-session';
@@ -14,7 +16,7 @@ import { pageContext } from '@/server/page-context';
 export type InsuranceReviewState =
   | { kind: 'IDLE' }
   | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' }
-  | (Exclude<InsuranceReviewResult, { kind: 'REVIEWED' }> & { comparisonHref?: string })
+  | (InsuranceSimulationResult & { comparisonHref?: string })
   | Extract<InsuranceReviewResult, { kind: 'REVIEWED' }>;
 
 export async function submitInsuranceReview(
@@ -34,10 +36,14 @@ export async function submitInsuranceReview(
   }
 
   const selections = form.getAll(BASELINE_FIELD);
-  if (selections.length !== 1) return { kind: 'UNAVAILABLE' };
-  const result = await reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0]);
+  const confirmations = form.getAll(SUBMISSION_FIELD);
+  if (selections.length + confirmations.length !== 1) return { kind: 'UNAVAILABLE' };
+  if (confirmations.length && renewalPolicyId !== null) return { kind: 'UNAVAILABLE' };
+  const result = confirmations.length
+    ? await confirmInsuranceSimulation(session, assetId, confirmations[0])
+    : await reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0]);
   if (!result) return { kind: 'UNAVAILABLE' };
-  if (result.kind === 'REVIEWED') return result;
+  if (result.kind !== 'CHANGED' && result.kind !== 'UNAVAILABLE') return result;
 
   return {
     ...result,

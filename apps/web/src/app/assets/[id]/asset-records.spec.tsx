@@ -11,7 +11,7 @@ import {
 
 import { AssetRecords } from './AssetRecords';
 import { submitInsuranceReview } from './insurance-actions';
-import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime } from '@/lib/format';
 
 jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
@@ -940,6 +940,52 @@ describe('fixture comparison', () => {
     expect(screen.getAllByText('پیشنهاد در دسترس نیست.').length).toBeGreaterThan(0);
   });
 
+  it.each([
+    ['SIMULATED', 'فقط شبیه‌سازی پیشنهاد انجام شد.'],
+    ['UNVERIFIED', 'پاسخ شبیه‌ساز تأیید نشد.'],
+  ] as const)(
+    'keeps %s distinct from payment or issued coverage after an explicit retry',
+    async (kind, message) => {
+      const confirmation = 'signed-confirmation';
+      const action = jest
+        .mocked(submitInsuranceReview)
+        .mockClear()
+        .mockResolvedValueOnce({
+          kind: 'REVIEWED',
+          sample: 'sampleA',
+          window: comparison.window,
+          offer: comparison.offers.sampleA,
+          confirmation,
+        })
+        .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
+        .mockResolvedValueOnce({ kind });
+      render(<AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />);
+      const section = within(screen.getByRole('region', { name: title }));
+      fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+      const confirm = await section.findByRole('button', { name: 'تأیید شبیه‌سازی پیشنهاد' });
+      expect(section.getByText(/این تأیید فقط برای شبیه‌سازی است/)).toBeInTheDocument();
+      expect(action).toHaveBeenCalledTimes(1);
+      fireEvent.click(confirm);
+      fireEvent.click(
+        await section.findByRole('button', { name: 'تلاش دوباره برای همان شبیه‌سازی' }),
+      );
+      expect(
+        await section.findByText(
+          `${message} هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.`,
+        ),
+      ).toBeInTheDocument();
+      expect(section.queryByRole('button')).toBeNull();
+      expect(action).toHaveBeenCalledTimes(3);
+      for (const [assetId, renewalId, , form] of action.mock.calls.slice(1)) {
+        expect(assetId).toBe(quoteLinks.assetId);
+        expect(renewalId).toBeNull();
+        expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
+        expect(form.getAll(SUBMISSION_FIELD)).toEqual([confirmation]);
+        expect(form.has(BASELINE_FIELD)).toBe(false);
+      }
+    },
+  );
+
   it('submits only an available selection, shows exact simulated terms and clears a stale review', async () => {
     const action = jest.mocked(submitInsuranceReview);
     const comparisonHref = '/assets/AST-TEST?recompare=fresh&ctx=pinned#insurance-quotes';
@@ -947,6 +993,7 @@ describe('fixture comparison', () => {
       .mockClear()
       .mockResolvedValueOnce({
         kind: 'REVIEWED',
+        confirmation: 'signed-confirmation',
         sample: 'sampleA',
         window: comparison.window,
         offer: comparison.offers.sampleA,
@@ -975,7 +1022,7 @@ describe('fixture comparison', () => {
     ).toBeInTheDocument();
     expect(section.getByText(formatJalaliDateTime(comparison.window.validTo))).toBeInTheDocument();
     expect(await axe(container)).toHaveNoViolations();
-    fireEvent.click(button);
+    fireEvent.click(section.getByRole('button', { name: 'تأیید شبیه‌سازی پیشنهاد' }));
     expect(await section.findByText(/شرایط پیشنهاد تغییر کرده است/)).toBeInTheDocument();
     expect(section.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
     expect(section.queryByRole('button')).toBeNull();
@@ -1213,6 +1260,7 @@ describe('fixture comparison', () => {
     const action = jest.mocked(submitInsuranceReview);
     const reviewedA = {
       kind: 'REVIEWED',
+      confirmation: 'unexpected-on-renewal',
       sample: 'sampleA',
       window: bothAvailable.window,
       offer: bothAvailable.offers.sampleA,
@@ -1235,6 +1283,7 @@ describe('fixture comparison', () => {
     expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).not.toHaveFocus();
     fireEvent.click(submitA());
     expect(await section.findByText(reviewed)).toBeInTheDocument();
+    expect(section.queryByRole('button', { name: 'تأیید شبیه‌سازی پیشنهاد' })).toBeNull();
 
     fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
     expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' })).toHaveFocus();
