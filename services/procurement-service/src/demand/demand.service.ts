@@ -567,9 +567,9 @@ export class DemandService {
       ...(query.cursor ? { cursor: query.cursor } : {}),
       limit: query.limit,
     });
+    rows.forEach((row) => assertOwnedBy(row, acting, 'DemandRequest'));
     const more = rows.length > query.limit;
     const shown = more ? rows.slice(0, query.limit) : rows;
-    shown.forEach((row) => assertOwnedBy(row, acting, 'DemandRequest'));
     return {
       items: shown.map(toDemandView),
       nextCursor: more ? (shown[shown.length - 1]?.id ?? null) : null,
@@ -591,9 +591,9 @@ export class DemandService {
       ...(query.cursor ? { cursor: query.cursor } : {}),
       limit: query.limit,
     });
+    rows.forEach((row) => assertOwnedBy(row, acting, 'DemandAggregation'));
     const more = rows.length > query.limit;
     const shown = more ? rows.slice(0, query.limit) : rows;
-    shown.forEach((row) => assertOwnedBy(row, acting, 'DemandAggregation'));
     return {
       items: shown.map((row) => toAggregationView(row, this.env.RASTA_PROVINCE_PROFILE)),
       nextCursor: more ? (shown[shown.length - 1]?.id ?? null) : null,

@@ -228,6 +228,48 @@ async function startApp(
 }
 
 it.each([
+  { url: requests, resource: 'DemandRequest', first: demand },
+  { url: path, resource: 'DemandAggregation', first: cancelled },
+])('checks the lookahead row before returning a page of $url', async ({ url, resource, first }) => {
+  const app = await startApp(enabled, buyer);
+  try {
+    const api = request(app.getHttpServer());
+    const repo = jest.mocked(app.get(DemandRepository));
+    const page = (organizationId: string): request.Test => {
+      repo.listDemands.mockResolvedValue([
+        demand,
+        {
+          ...demand,
+          id: 'DMD_01JABCDEFGHJKMNPQRSTVWXYZ2',
+          organizationId,
+        },
+      ]);
+      repo.listAggregations.mockResolvedValue([
+        cancelled,
+        { ...cancelled, id: 'AGG_0', organizationId },
+      ]);
+      return api.get(url).query({ limit: 1 });
+    };
+
+    const rejected = await page('ORG-B').expect(404);
+    expect(rejected.body).toStrictEqual({
+      code: 'NOT_FOUND',
+      message: `${resource} not found`,
+      correlationId: buyer.correlationId,
+      timestamp: expect.any(String),
+    });
+
+    const valid = await page(first.organizationId).expect(200);
+    expect(valid.body).toStrictEqual({
+      items: [expect.objectContaining({ id: first.id })],
+      nextCursor: first.id,
+    });
+  } finally {
+    await app.close();
+  }
+});
+
+it.each([
   { windowHours: 1, settingVersion: 1 },
   { windowHours: 8760, settingVersion: 2 },
   { windowHours: 168, settingVersion: null },
