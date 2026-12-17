@@ -36,6 +36,7 @@ import { AggregationWindowSweeper } from './demand/aggregation-window.sweeper';
 import { DemandRepository } from './demand/demand.repository';
 import { WindowSweepRepository } from './demand/window-sweep.repository';
 import { EventPublisher } from './events/publisher';
+import { HealthController } from './health/health.controller';
 import { rfqCloseDue, windowSweepDue } from './observability/metrics';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PrismaOutboxStore } from './outbox/outbox.store';
@@ -156,12 +157,11 @@ function bootWithRoutingProbes(...modules: ProvinceModule[]): ReturnType<typeof 
   return bootProfile(modules, modules.includes('rfq') ? probeRegistration : undefined);
 }
 
-async function bootProfile(
+function profileEnvironment(
   modules: readonly ProvinceModule[],
-  registration?: provincialRfq.RfqRegistration,
   kek?: string,
-) {
-  const startup = loadProcurementRuntimeEnv({
+): ProcurementRuntimeEnv {
+  return loadProcurementRuntimeEnv({
     PROCUREMENT_RFQ_KEKS: kek && `synthetic:${kek}`,
     PROCUREMENT_RFQ_KEK_CURRENT: kek && 'synthetic',
     RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'آزمایش', modules }),
@@ -175,6 +175,14 @@ async function bootProfile(
     INTERNAL_TOKEN_SECRET: randomBytes(32).toString('hex'),
     DATABASE_URL: 'postgresql://u:p@localhost:5433/rasta_procurement?schema=public',
   });
+}
+
+async function bootProfile(
+  modules: readonly ProvinceModule[],
+  registration?: provincialRfq.RfqRegistration,
+  kek?: string,
+) {
+  const startup = profileEnvironment(modules, kek);
   // A second read between preflight and Nest startup would fail or change the selection.
   jest.replaceProperty(process, 'env', {});
   const rfq = {
@@ -609,18 +617,33 @@ it.each([
 });
 
 it.each([
+  { binding: 'memberships', token: ProcurementAccess },
+  { binding: 'opening', token: IdempotencyStore },
+  { binding: 'evaluation', token: QuotationService },
+  { binding: 'openingController', token: HealthController },
+])('rejects a conflicting $binding before building the module', ({ binding, token }) => {
+  const registration = { ...probeRegistration, [binding]: token };
+  jest.spyOn(provincialRfq, 'reviewedRfqRegistration').mockReturnValue(registration);
+  const startup = profileEnvironment(mixed);
+  expect(() => AppModule.forRoot(startup)).toThrow(missingRegistration);
+});
+
+it.each([
   { binding: 'environment', token: ENV },
+  { binding: 'database', token: PrismaService },
+  { binding: 'RFQ repository', token: RfqRepository },
+  { binding: 'authorization', token: ProcurementAccess },
   { binding: 'key provider', token: RFQ_KEY_PROVIDER },
   { binding: 'opening service', token: OpeningProbe },
   { binding: 'internal tokens', token: InternalTokenService },
-])('rejects an evidence token colliding with $binding', async ({ token }) => {
-  await expect(
-    bootProfile(mixed, {
-      ...probeRegistration,
-      evidenceToken: token,
-      evidence: { ...probeRegistration.evidence, provide: token },
-    }),
-  ).rejects.toThrow(missingRegistration);
+])('rejects an evidence token colliding with $binding', ({ token }) => {
+  jest.spyOn(provincialRfq, 'reviewedRfqRegistration').mockReturnValue({
+    ...probeRegistration,
+    evidenceToken: token,
+    evidence: { ...probeRegistration.evidence, provide: token },
+  });
+  const startup = profileEnvironment(mixed);
+  expect(() => AppModule.forRoot(startup)).toThrow(missingRegistration);
 });
 
 it.each([

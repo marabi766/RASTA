@@ -8,6 +8,7 @@ import {
   type DynamicModule,
   type ExecutionContext,
   type MiddlewareConsumer,
+  type ModuleMetadata,
   type NestModule,
   type OnApplicationShutdown,
   type OnModuleInit,
@@ -149,40 +150,46 @@ function completeRegistration(
   controllers: readonly Type[],
 ): boolean {
   const reviewedControllers = [registration.openingController, registration.evaluationController];
+  // Nest combines the static and dynamic providers. A duplicate token could silently
+  // replace access checks, idempotency or persistence before a request reaches a guard.
+  const reservedTokens = new Set<unknown>([
+    ...procurementModule.controllers,
+    ...procurementModule.providers.map((provider) =>
+      typeof provider === 'function' ? provider : provider.provide,
+    ),
+    ENV,
+    ProcurementSelection,
+    SUPPLIER_STANDING,
+    SupplierStandingClient,
+    QuotationRepository,
+    QuotationService,
+  ]);
+  // Only the buyer implementation may itself be the RfqService injection token.
+  if (
+    typeof registration.buyerService !== 'function' ||
+    reservedTokens.has(registration.buyerService)
+  ) {
+    return false;
+  }
+  reservedTokens.add(registration.buyerService);
+  reservedTokens.add(RfqService);
   const bindings = [
     ...controllers,
     ...reviewedControllers,
-    registration.buyerService,
     registration.memberships,
     registration.opening,
     registration.evaluation,
   ];
-  if (
-    !bindings.every((binding) => typeof binding === 'function') ||
-    new Set(bindings).size !== bindings.length ||
-    !reviewedControllers.every(
-      (controller) => Reflect.getMetadata(CONTROLLER_WATERMARK, controller) === true,
-    )
-  ) {
-    return false;
+  for (const binding of bindings) {
+    if (typeof binding !== 'function' || reservedTokens.has(binding)) return false;
+    reservedTokens.add(binding);
   }
 
   const { evidence, evidenceToken } = registration;
-  const reservedTokens = new Set<unknown>([
-    ...bindings,
-    ENV,
-    ...evidenceDependencies,
-    AUTH_OPTIONS,
-    EXCEPTION_FILTER_LOGGER,
-    LOGGER,
-    RFQ_KEY_PROVIDER,
-    SUPPLIER_STANDING,
-    QuotationRepository,
-    QuotationService,
-    SupplierStandingClient,
-    RfqService,
-  ]);
   return (
+    reviewedControllers.every(
+      (controller) => Reflect.getMetadata(CONTROLLER_WATERMARK, controller) === true,
+    ) &&
     (typeof evidenceToken === 'symbol' || typeof evidenceToken === 'function') &&
     !reservedTokens.has(evidenceToken) &&
     !!evidence &&
@@ -349,7 +356,7 @@ export class ProcurementUpkeep {
  * An RFQ closes at its deadline by the leased, fenced `RfqCloseSweeper`, or by a person of the
  * buyer after it: the same command.
  */
-@Module({
+const procurementModule = {
   controllers: [
     DemandController,
     AggregationController,
@@ -575,7 +582,9 @@ export class ProcurementUpkeep {
     { provide: APP_GUARD, useClass: ProvinceGuard },
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
   ],
-})
+} satisfies ModuleMetadata;
+
+@Module(procurementModule)
 export class AppModule implements NestModule, OnModuleInit, OnApplicationShutdown {
   constructor(
     private readonly prisma: PrismaService,
