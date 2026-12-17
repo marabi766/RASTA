@@ -88,7 +88,12 @@ function harness(existingOffer = offerRow()) {
       findUnique: jest.fn(async () => ({ id: 'PRD_1', status: 'ACTIVE' })),
     },
     offer: {
-      findMany: jest.fn(async () => []),
+      findMany: jest
+        .fn<
+          Promise<Record<string, unknown>[]>,
+          [{ where: { productId: string; status: string } }]
+        >()
+        .mockResolvedValue([]),
       create: jest.fn(async ({ data }: { data: Record<string, unknown> }) =>
         write({
           minimumQuantity: 1,
@@ -692,6 +697,73 @@ describe('createOffer — audit', () => {
     leadTimeDays: 3,
     minimumQuantity: 1,
   };
+
+  it('replays a lost draft once and exposes that same offer to buyers only after publication', async () => {
+    const row = offerRow();
+    const h = replayHarness(row);
+    const submit = (publish: boolean) =>
+      asSupplier(() =>
+        h.controller.create(createOfferSchema.parse({ ...dto, publish }), 'draft-once'),
+      );
+    h.tx.offer.findMany.mockImplementation(async ({ where }) => {
+      const current = h.committed.at(-1);
+      return current && current.productId === where.productId && current.status === where.status
+        ? [{ ...current, product: { ...sharedProduct, kind: 'GOOD' } }]
+        : [];
+    });
+    const compare = () =>
+      runWithContext(
+        {
+          correlationId: 'COR_BUY',
+          requestId: 'REQ_BUY',
+          organizationId: 'ORG_BUYER',
+          userId: 'USR_BUY',
+          roles: ['PROCUREMENT_USER'],
+          organizationIds: [],
+          authType: 'USER',
+          startedAt: 0,
+        } as RequestContext,
+        () => h.service.offersFor(dto.productId, 'PRICE_ASC'),
+      );
+
+    // The transaction committed but its caller never received the response.
+    await submit(false);
+    expect(h.committed).toMatchObject([
+      { status: 'DRAFT', organizationId: SUPPLIER, publishedAt: null },
+    ]);
+    Object.assign(row, h.committed[0]);
+    h.idempotencyKey.findUnique.mockResolvedValue(h.completed());
+    h.tx.offerPriceHistory.findMany.mockResolvedValue(
+      h.tx.offerPriceHistory.create.mock.calls.map(([write]) => write.data),
+    );
+    await expect(submit(true)).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    const draft = await submit(false);
+    expect(draft).toMatchObject({
+      id: row.id,
+      status: 'DRAFT',
+      unitPriceMinor: dto.unitPriceMinor,
+    });
+    expect(h.committed).toHaveLength(1);
+    expect(h.tx.offer.create).toHaveBeenCalledTimes(1);
+    await expect(compare()).resolves.toEqual([]);
+
+    h.idempotencyKey.create.mockResolvedValueOnce({});
+    const published = await asSupplier(() =>
+      h.controller.update(
+        draft.id,
+        { status: 'PUBLISHED', expectedRevision: draft.revision },
+        'publish-draft',
+      ),
+    );
+    expect(published).toMatchObject({ id: draft.id, status: 'PUBLISHED', version: draft.version });
+    await expect(compare()).resolves.toMatchObject([
+      { id: draft.id, status: 'PUBLISHED', unitPriceMinor: dto.unitPriceMinor },
+    ]);
+    expect(h.enqueued.map(({ eventName }) => eventName)).toEqual([
+      MARKETPLACE_EVENTS.OFFER_DRAFTED,
+      MARKETPLACE_EVENTS.OFFER_PUBLISHED,
+    ]);
+  });
 
   it('binds identical creates to their own committed IDs even after edits', async () => {
     const h = replayHarness();

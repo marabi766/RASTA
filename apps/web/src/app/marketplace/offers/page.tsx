@@ -232,7 +232,11 @@ export default async function SellerOffersPage({
         </Alert>
       )}
       {result.kind === 'OK' && (
-        <Section headingId="seller-offer-create" title="انتشار پیشنهاد جدید">
+        <Section headingId="seller-offer-create" title="پیشنهاد جدید">
+          <p className="text-sm">
+            پیش‌نویس برای خریداران نمایش داده نمی‌شود. می‌توانید بعداً آن را از فهرست پیشنهادها
+            منتشر کنید.
+          </p>
           <p className="text-sm text-content-muted">
             موجودی اعلام‌شده، توان تأمین شماست و موجودی انبار را تغییر نمی‌دهد. قیمت سفارش‌های
             ثبت‌شده با ویرایش پیشنهاد تغییر نمی‌کند.

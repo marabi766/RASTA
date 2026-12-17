@@ -132,6 +132,7 @@ const creation = z.strictObject({
   productId: z.string().trim().pipe(catalogueId),
   leadTimeDays: deliveryDays,
   minimumQuantity: count.pipe(sellerOffer.shape.minimumQuantity),
+  publish: z.enum(['yes', 'no']),
 });
 const edit = (offer: SellerOffer) =>
   z.strictObject({
@@ -151,7 +152,7 @@ const metadata = new Set([CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD]);
 type SaveResult =
   | { kind: 'SAVED' }
   | { kind: 'INVALID' | 'STALE' | 'UNCHANGED' | 'FORBIDDEN' | 'UNAVAILABLE' }
-  | { kind: 'UNCONFIRMED'; correlationId: string; values: string };
+  | { kind: 'UNCONFIRMED'; correlationId: string; values: string; publish?: boolean };
 
 export async function saveSellerOffer(
   session: WebSession,
@@ -203,12 +204,13 @@ export async function saveSellerOffer(
   } else {
     const parsed = creation.safeParse(input);
     if (!parsed.success) return { kind: 'INVALID' };
-    const price = money(parsed.data.unitPriceMinor);
+    const { publish, ...terms } = parsed.data;
+    const price = money(terms.unitPriceMinor);
     body = {
-      ...parsed.data,
+      ...terms,
       unitPriceMinor: price.amountMinor,
       currency: price.currency,
-      publish: true,
+      publish: publish === 'yes',
     };
   }
 
@@ -246,7 +248,8 @@ export async function saveSellerOffer(
             saved.productId === offer.productId &&
             saved.version === offer.version + (body.expectedVersion === undefined ? 0 : 1) &&
             saved.revision > offer.revision
-          : saved.status === 'PUBLISHED' && saved.version === INITIAL_OFFER_VERSION) &&
+          : saved.status === (body.publish ? 'PUBLISHED' : 'DRAFT') &&
+            saved.version === INITIAL_OFFER_VERSION) &&
         Object.entries(expected).every(
           ([key, value]) =>
             key === 'publish' ||
@@ -261,7 +264,12 @@ export async function saveSellerOffer(
       return { kind: 'SAVED' };
     case 'UNKNOWN_OUTCOME':
     case 'IN_PROGRESS':
-      return { kind: 'UNCONFIRMED', correlationId: result.correlationId, values };
+      return {
+        kind: 'UNCONFIRMED',
+        correlationId: result.correlationId,
+        values,
+        ...(offer ? {} : { publish: body.publish === true }),
+      };
     case 'NOT_FOUND':
     case 'FORBIDDEN':
       return { kind: 'FORBIDDEN' };

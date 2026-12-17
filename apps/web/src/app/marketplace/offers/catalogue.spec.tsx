@@ -2,7 +2,12 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
-import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
+import {
+  callGateway,
+  callGatewayWrite,
+  GatewayOutcomeUnknownError,
+  GatewayRequestError,
+} from '@/server/gateway';
 import { fetchOffers } from '@/server/marketplace';
 import { mintSellerForm, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
@@ -124,11 +129,28 @@ it('skips the exact lookup when the ID is already among the choices', async () =
   expect(choices.map((choice) => choice.value)).toEqual([skuMatch.id, exact.id]);
 });
 
+// Jest's jsdom lacks SubmitEvent.submitter and ignores the second FormData argument.
+// Include just the clicked button's actual name/value while React serializes the form.
+function withSubmitter<T>(button: HTMLButtonElement, submit: () => T): T {
+  if (new FormData(button.form!, button).has(button.name)) return submit();
+  const field = document.createElement('input');
+  field.type = 'hidden';
+  field.name = button.name;
+  field.value = button.value;
+  button.before(field);
+  try {
+    return submit();
+  } finally {
+    field.remove();
+  }
+}
+
 async function selectSecondPart() {
   prepareSearch([first, second]);
   const view = await renderSearch('لنت');
-  const submit = screen.getByRole('button', { name: 'ثبت و انتشار پیشنهاد' });
+  const submit = screen.getByRole<HTMLButtonElement>('button', { name: 'ثبت و انتشار پیشنهاد' });
   expect(submit).toBeDisabled();
+  expect(screen.getByRole('button', { name: 'ذخیره پیش‌نویس' })).toBeDisabled();
   const choice = screen.getByRole('radio', { name: /PAD-B/ });
   fireEvent.click(choice);
   expect(choice).toBeChecked();
@@ -142,15 +164,38 @@ async function selectSecondPart() {
     fireEvent.change(form.querySelector(`input[name="${name}"]`)!, { target: { value } });
   }
   expect(submit).toBeEnabled();
-  const fields = new FormData(form);
+  const fields = withSubmitter(submit, () => new FormData(form, submit));
   expect(fields.getAll('productId')).toEqual([second.id]);
   return { view, fields, form, submit, choice };
 }
 
+it('keeps a draft private on retry after a lost response and rejects a publication receipt', async () => {
+  const { fields, form, choice } = await selectSecondPart();
+  const draft = screen.getByRole<HTMLButtonElement>('button', { name: 'ذخیره پیش‌نویس' });
+  expect(form.querySelector('button[type="submit"]')).toBe(draft);
+  jest
+    .mocked(callGatewayWrite)
+    .mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'test-lost', 'TRANSPORT'))
+    .mockResolvedValueOnce(response(saved));
+  withSubmitter(draft, () => fireEvent.click(draft));
+  const retry = await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
+  expect(screen.queryByRole('button', { name: 'ثبت و انتشار پیشنهاد' })).toBeNull();
+  expect(choice).toBeDisabled();
+  expect(new FormData(form).getAll('publish')).toEqual(['no']);
+  fireEvent.click(retry);
+  await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
+  expect(screen.getByText('درخواست ذخیرهٔ پیش‌نویس')).toBeInTheDocument();
+  expect(callGatewayWrite).toHaveBeenCalledTimes(2);
+  for (const [call] of jest.mocked(callGatewayWrite).mock.calls) {
+    expect(call.idempotencyKey).toBe(fields.get('submission'));
+    expect(call.body).toEqual({ ...terms, publish: false });
+  }
+});
+
 it('locks the selected product and reuses the same key after a mismatched reply', async () => {
   const { fields, form, submit, choice } = await selectSecondPart();
   jest.mocked(callGatewayWrite).mockResolvedValue(response({ ...saved, productId: first.id }));
-  fireEvent.click(submit);
+  withSubmitter(submit, () => fireEvent.click(submit));
   const retry = await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
   expect(choice).toBeDisabled();
   expect(screen.getByRole('radio', { name: /PAD-A/ })).toBeDisabled();
@@ -160,7 +205,7 @@ it('locks the selected product and reuses the same key after a mismatched reply'
   expect(callGatewayWrite).toHaveBeenCalledTimes(2);
   for (const [call] of jest.mocked(callGatewayWrite).mock.calls) {
     expect(call.idempotencyKey).toBe(fields.get('submission'));
-    expect(call.body).toMatchObject({ productId: second.id, unitPriceMinor: price });
+    expect(call.body).toMatchObject({ productId: second.id, unitPriceMinor: price, publish: true });
   }
 });
 
