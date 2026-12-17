@@ -75,7 +75,7 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
           payments,
           store,
         ).topUp(id, key, { amountMinor: '2500' }, 'Bearer test-credential');
-        expect(receiptProof).toMatch(/^[A-Za-z0-9_-]{43}$/);
+        expect(receiptProof).toMatch(/^[0-9a-f]{64}$/);
         return view;
       }
       return new PaymentController(payments, store).refund(id, key, { reason: 'sample refund' });

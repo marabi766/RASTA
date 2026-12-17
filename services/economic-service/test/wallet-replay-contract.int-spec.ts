@@ -20,7 +20,7 @@ const authorization = 'Bearer synthetic-replay-credential';
 // Fixed wire vector. The stored legacy response remains unchanged.
 const signedDecline = {
   ...legacyDecline,
-  receiptProof: 'YXQcmO6_a3P__d4BG1XNydRF_B7L9Dqmi8p8_phHPnw',
+  receiptProof: '812ccfb6b260ee98dca25e9f1674e04ca0bbd03053fd0a7ed8dd0e5f51fc3552',
 };
 const context: RequestContext = {
   organizationId,

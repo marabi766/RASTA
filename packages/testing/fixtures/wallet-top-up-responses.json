@@ -1,0 +1,37 @@
+[
+  {
+    "receipt": {
+      "paymentIntentId": "PAY_00000000000000000000000001",
+      "transactionId": "TXN_00000000000000000000000002",
+      "journalId": "JRN_00000000000000000000000003",
+      "status": "CAPTURED",
+      "amountMinor": "2500",
+      "currency": "IRR",
+      "provider": "mock",
+      "simulated": true,
+      "balances": {
+        "ledgerBalanceMinor": "2500",
+        "pendingBalanceMinor": "0",
+        "availableBalanceMinor": "2500"
+      }
+    },
+    "proof": "ef6dafadd1d821ee3a15f43859a0fda0e769f796ea802d8e86f30964956737e2",
+    "refreshedProof": "78e590448b68bbbe9907a6ffa18b0e34c8ddf1526c1ae05dd73795a981073f81"
+  },
+  {
+    "receipt": {
+      "paymentIntentId": "PAY_00000000000000000000000001",
+      "transactionId": null,
+      "journalId": null,
+      "status": "FAILED",
+      "amountMinor": "2500",
+      "currency": "IRR",
+      "provider": "mock",
+      "simulated": true,
+      "failureReason": "INSUFFICIENT_FUNDS",
+      "balances": null
+    },
+    "proof": "c3bcfdf2e0695e3e9915f1a6c3263a8be5835a6b6e036b7fad11e3fd434626f0",
+    "refreshedProof": "3bc70e92896698d7d6474294deeb210967f2426fbc3e0cd43619ba9bf87b5f39"
+  }
+]

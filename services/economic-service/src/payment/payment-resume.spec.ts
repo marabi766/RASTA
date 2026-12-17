@@ -1,5 +1,5 @@
-import { createHmac } from 'node:crypto';
-import { topUpReceiptMessage } from '@rasta/contracts';
+import type * as Ulid from 'ulid';
+import responses from '../../../../packages/testing/fixtures/wallet-top-up-responses.json';
 import { platformId, refundJournal, topUpJournal } from '../../test/payment-journal.fixture';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
@@ -16,9 +16,9 @@ import { PaymentController } from './payment.controller';
 import { CAPTURED_NOT_CREDITED, REFUNDED_NOT_REVERSED, PaymentService } from './payment.service';
 import type { PaymentProvider } from './provider';
 
-const organizationId = 'sample-org';
-const walletId = 'sample-wallet';
-const key = 'sample-top-up-key';
+const organizationId = 'ORG_1';
+const walletId = 'WLT_00000000000000000000000001';
+const key = 'sub_00000000000000000000000001';
 const creator = createSystemContext({
   correlationId: 'sample-retry',
   authType: 'USER',
@@ -26,8 +26,8 @@ const creator = createSystemContext({
   organizationId,
   organizationIds: [organizationId],
   userId: 'sample-user',
-  issuer: 'https://issuer.example',
-  subject: 'sample-creator',
+  issuer: 'http://keycloak.test/realms/rasta',
+  subject: 'USR_1',
 });
 const balances = {
   ledgerBalanceMinor: 2500n,
@@ -42,7 +42,11 @@ const reasons: Partial<Record<(typeof states)[number], string>> = {
 
 // Only the intent survives between requests. A purged claim accepts the insert
 // immediately. An expired one collides first, then the real store reclaims it.
-function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
+function retry(
+  claim: 'expired' | 'purged',
+  status: (typeof states)[number],
+  journalId = 'sample-journal',
+) {
   const intent = {
     id: 'sample-intent',
     organizationId,
@@ -110,7 +114,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
                   organizationId,
                   wallet.ledgerAccountId,
                   intent.transactionId,
-                  'sample-journal',
+                  journalId,
                 ),
               ]
             : [],
@@ -129,9 +133,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
   const repository = new WalletRepository(prisma);
   const ledger = { enqueue: jest.fn(), reverse: jest.fn() };
   const wallets = new WalletService(repository, ledger as unknown as LedgerService, prisma, env);
-  const credit = jest
-    .spyOn(wallets, 'credit')
-    .mockResolvedValue({ journalId: 'sample-journal', balances });
+  const credit = jest.spyOn(wallets, 'credit').mockResolvedValue({ journalId, balances });
   const lock = jest.spyOn(repository, 'lock').mockResolvedValue([wallet]);
   const provider = {
     name: 'mock',
@@ -418,7 +420,15 @@ it.each([{ issuer: '' }, { subject: '' }, { userId: '' }, { authType: 'SERVICE' 
     // Even exact equality cannot turn an empty identity into proof.
     if (fields.issuer !== undefined) f.intent.createdByIssuer = fields.issuer;
     if (fields.subject !== undefined) f.intent.createdBySubject = fields.subject;
-    await f.refused({ ...creator, ...fields });
+    const actor = { ...creator, ...fields };
+    await expect(f.request(actor)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect(f.tx.idempotencyKey.create).not.toHaveBeenCalled();
+    await expect(
+      runWithContext(actor, () =>
+        f.payments.topUp(walletId, { amountMinor: '2500', idempotencyKey: key }),
+      ),
+    ).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    expect(f.credit).not.toHaveBeenCalled();
   },
 );
 
@@ -459,23 +469,44 @@ it.each([{ name: 'other' }, { simulated: false }])(
   },
 );
 
-it.each(['AUTHORIZED', 'FAILED'] as const)(
-  'rebinds the verified %s result after credential refresh',
-  async (status) => {
-    const f = retry('purged', status);
+// Same unsigned test credentials as the web adapter. Authentication is supplied
+// separately by the request context, never by decoding these fixture strings.
+function bearer(extra: Record<string, string> = {}): string {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const claims = {
+    org_id: organizationId,
+    org_ids: [organizationId],
+    org_roles: [`${organizationId}:ORGANIZATION_ADMIN`],
+    ...extra,
+  };
+  return `Bearer ${encode({ alg: 'none' })}.${encode(claims)}.signature`;
+}
+
+it.each(responses)(
+  'emits the exact web $receipt.status response and rebinds it on replay',
+  async ({ receipt, proof, refreshedProof }) => {
+    const capture = receipt.status === 'CAPTURED';
+    const f = retry('purged', capture ? 'AUTHORIZED' : 'FAILED', 'JRN_00000000000000000000000003');
+    f.intent.id = 'PAY_00000000000000000000000001';
     const row = retainClaim(f.tx.idempotencyKey);
-    const { receiptProof, ...receipt } = await f.request();
-    const proof = (token: string) =>
-      createHmac('sha256', token)
-        .update(topUpReceiptMessage(organizationId, walletId, key, receipt))
-        .digest('base64url');
-    expect(receiptProof).toBe(proof('test-first'));
-    const replay = await f.request(creator, '2500', 'Bearer test-next');
-    expect(replay).toStrictEqual({ ...receipt, receiptProof: proof('test-next') });
-    expect(replay.receiptProof).not.toBe(receiptProof);
+    const ids = jest.requireActual<typeof Ulid>('ulid');
+    const transactionId = jest.spyOn(ids, 'ulid').mockReturnValueOnce('00000000000000000000000002');
+    try {
+      await expect(f.request(creator, '2500', bearer())).resolves.toStrictEqual({
+        ...receipt,
+        receiptProof: proof,
+      });
+      await expect(f.request(creator, '2500', bearer({ jti: 'refresh' }))).resolves.toStrictEqual({
+        ...receipt,
+        receiptProof: refreshedProof,
+      });
+    } finally {
+      transactionId.mockRestore();
+    }
+    expect(refreshedProof).not.toBe(proof);
     expect(row.responseBody).toStrictEqual(receipt);
     expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
-    expect(f.credit).toHaveBeenCalledTimes(status === 'AUTHORIZED' ? 1 : 0);
+    expect(f.credit).toHaveBeenCalledTimes(capture ? 1 : 0);
   },
 );
 

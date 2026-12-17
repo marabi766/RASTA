@@ -8,6 +8,7 @@ import {
   seedIdSchema,
   signedAmountMinorSchema,
   topUpReceiptMessage,
+  topUpReceiptProof,
 } from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
@@ -253,7 +254,7 @@ export function fetchPaymentProvider(
 // Only a capture from the enabled MVP provider confirms this write. A contradictory
 // 2xx must stay unresolved, even if the credit has already been posted.
 const topUpReceipt = providerSchema.extend({
-  receiptProof: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  receiptProof: topUpReceiptProof.schema,
   paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
   amountMinor: boundedPositiveMinor,
   currency: z.literal(IRR.code),
@@ -387,12 +388,21 @@ export async function topUpWallet(
           (receipt.submissionId === undefined || receipt.submissionId === submissionId) &&
           (receipt.idempotencyKey === undefined || receipt.idempotencyKey === submissionId) &&
           timingSafeEqual(
-            Buffer.from(receipt.receiptProof),
-            Buffer.from(
-              createHmac('sha256', session.accessToken)
-                .update(topUpReceiptMessage(organizationId, walletId, submissionId, receipt))
-                .digest('base64url'),
-            ),
+            Buffer.from(receipt.receiptProof, topUpReceiptProof.encoding),
+            createHmac(topUpReceiptProof.algorithm, session.accessToken)
+              .update(
+                topUpReceiptMessage(
+                  {
+                    organizationId,
+                    issuer: webServerEnv().OIDC_ISSUER_URL.replace(/\/+$/, ''),
+                    subject: session.subject,
+                    walletId,
+                    idempotencyKey: submissionId,
+                  },
+                  receipt,
+                ),
+              )
+              .digest(),
           ),
         { when: ({ issues }) => issues.length === 0 },
       )

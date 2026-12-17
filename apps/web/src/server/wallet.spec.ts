@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import responses from '../../../../packages/testing/fixtures/wallet-top-up-responses.json';
 import {
   fetchHolds,
   fetchPaymentProvider,
@@ -258,6 +259,32 @@ describe('wallet top-up', () => {
     signedTopUp(body, token, WALLET.organizationId, WALLET.id, submissionId);
   const refreshed = actingAccessToken('ORG_1', ['ORGANIZATION_ADMIN'], { jti: 'refresh' });
 
+  // Consume the exact controller responses asserted by payment-resume.spec.ts.
+  it.each(responses)(
+    'accepts the controller’s $receipt.status only with the matching credential',
+    async ({ receipt: wire, proof, refreshedProof }) => {
+      process.env.OIDC_ISSUER_URL = `${ENV.OIDC_ISSUER_URL}/`;
+      const submit = (accessToken: string, receiptProof: string) =>
+        topUpWallet(
+          { ...SESSION, accessToken },
+          WALLET.id,
+          { amountMinor: wire.amountMinor },
+          submissionId,
+          answering({ ...wire, receiptProof }, 201).impl,
+        );
+      const expected = wire.status === 'CAPTURED' ? 'CREATED' : 'DECLINED';
+      for (const result of [
+        await submit(ACCESS_TOKEN_VALUE, proof),
+        await submit(refreshed, refreshedProof),
+      ]) {
+        expect(result.kind).toBe(expected);
+        expect(result).not.toHaveProperty('data.receiptProof');
+      }
+      expect((await submit(refreshed, proof)).kind).toBe('UNKNOWN_OUTCOME');
+      expect((await submit(ACCESS_TOKEN_VALUE, refreshedProof)).kind).toBe('UNKNOWN_OUTCOME');
+    },
+  );
+
   it.each([receipt, decline])(
     'rejects equal-amount swaps and tampering for $status',
     async (body) => {
@@ -266,8 +293,31 @@ describe('wallet top-up', () => {
         signedTopUp(body, ACCESS_TOKEN_VALUE, 'ORG_2', WALLET.id, submissionId),
         signedTopUp(body, ACCESS_TOKEN_VALUE, WALLET.organizationId, 'WLT_2', submissionId),
         signedTopUp(body, ACCESS_TOKEN_VALUE, WALLET.organizationId, WALLET.id, 'sub_other'),
+        signedTopUp(
+          body,
+          ACCESS_TOKEN_VALUE,
+          WALLET.organizationId,
+          WALLET.id,
+          submissionId,
+          'https://other.invalid',
+        ),
+        signedTopUp(
+          body,
+          ACCESS_TOKEN_VALUE,
+          WALLET.organizationId,
+          WALLET.id,
+          submissionId,
+          ENV.OIDC_ISSUER_URL,
+          'USR_2',
+        ),
         body,
         { ...signed, receiptProof: 'invalid' },
+        {
+          ...signed,
+          receiptProof: Buffer.from(String(signed.receiptProof), 'hex').toString('base64url'),
+        },
+        { ...signed, receiptProof: String(signed.receiptProof).toUpperCase() },
+        { ...signed, receiptProof: String(signed.receiptProof) + '0' },
         { ...signed, paymentIntentId: 'PAY_00000000000000000000000009' },
         { ...signed, receiptProof: sign(body === receipt ? decline : receipt).receiptProof },
         body === receipt

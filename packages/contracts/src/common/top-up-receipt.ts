@@ -1,3 +1,19 @@
+import { z } from 'zod';
+
+export const topUpReceiptProof = {
+  algorithm: 'sha256',
+  encoding: 'hex',
+  schema: z.string().regex(/^[0-9a-f]{64}$/),
+} as const;
+
+interface TopUpReceiptScope {
+  readonly organizationId: string;
+  readonly issuer: string;
+  readonly subject: string;
+  readonly walletId: string;
+  readonly idempotencyKey: string;
+}
+
 /** Public projection only. Neither provider references nor bearer credentials enter the message. */
 interface TopUpReceipt {
   readonly paymentIntentId: string;
@@ -18,15 +34,15 @@ interface TopUpReceipt {
 
 /** Fixed tuple for HMAC-SHA256. Independent of JSON property order and extra response fields. */
 export function topUpReceiptMessage(
-  organizationId: string,
-  walletId: string,
-  idempotencyKey: string,
+  { organizationId, issuer, subject, walletId, idempotencyKey }: TopUpReceiptScope,
   receipt: TopUpReceipt,
 ): string {
   const { balances } = receipt;
   return JSON.stringify([
-    'rasta:wallet-top-up:v1',
+    'rasta:wallet-top-up:v2',
     organizationId,
+    issuer,
+    subject,
     walletId,
     idempotencyKey,
     receipt.paymentIntentId,

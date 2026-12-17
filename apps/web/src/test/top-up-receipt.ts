@@ -8,11 +8,15 @@ export function signedTopUp(
   organizationId: string,
   walletId: string,
   key: string,
+  issuer = 'http://keycloak.test/realms/rasta',
+  subject = 'USR_1',
 ): Record<string, unknown> {
   const balances = body.balances as Record<string, unknown> | null | undefined;
   const message = JSON.stringify([
-    'rasta:wallet-top-up:v1',
+    'rasta:wallet-top-up:v2',
     organizationId,
+    issuer,
+    subject,
     walletId,
     key,
     body.paymentIntentId,
@@ -28,5 +32,5 @@ export function signedTopUp(
       ? [balances.ledgerBalanceMinor, balances.pendingBalanceMinor, balances.availableBalanceMinor]
       : null,
   ]);
-  return { ...body, receiptProof: createHmac('sha256', token).update(message).digest('base64url') };
+  return { ...body, receiptProof: createHmac('sha256', token).update(message).digest('hex') };
 }
