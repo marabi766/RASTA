@@ -1930,7 +1930,37 @@ describe('provisional buyer evaluation', () => {
       bid('QOT-2', 'ORG-C', '9007199254740993'),
     ];
     const review = { rfqId: rfq.id, count: items.length, opened: true, items };
-    const privateData = /ORG-[BCDE]|private-|۹٬۰۰۷|9007199254740993/;
+    const privateData = /ORG-[BCDE]|private-|۱٬۱۱۱|۳٬۳۳۳|۴٬۴۴۴|۹٬۰۰۷|9007199254740993/;
+    const reviewContent = /rfq-bid-review|مقدار درخواستی|ثبت دلیل|پنهان کردن جزئیات/;
+
+    function revealLinks(html: string): Query[] {
+      return [...html.matchAll(/href="([^"]*ranked=[^"]*)"/g)].map((match) => {
+        const href = match[1]!.replaceAll('&amp;', '&');
+        expect(href).not.toMatch(/QOT-|ORG-|9007199254740993/);
+        return Object.fromEntries(new URL(href, 'http://web.test').searchParams);
+      });
+    }
+
+    function clearedQuery(html: string): Query {
+      const href = html.match(/href="([^"]*#rfq-evaluation)"/)?.[1];
+      expect(href).toBeDefined();
+      const url = new URL(href!.replaceAll('&amp;', '&'), 'http://web.test');
+      expect(url.pathname).toBe('/procurement/discovery/RFQ-1');
+      const params = Object.fromEntries(url.searchParams);
+      expect(params).toEqual(query());
+      return params;
+    }
+
+    function reviewPanel(html: string): string {
+      expect(html.match(/id="rfq-bid-review"/g)).toHaveLength(1);
+      const panel = html.match(
+        /<section[^>]*aria-labelledby="rfq-bid-review"[^>]*>([\s\S]*?)<\/section>/,
+      )?.[1];
+      expect(panel).toContain('بررسی پیشنهاد نهایی');
+      expect(panel).not.toMatch(/<form|<input|<button|<a\b/);
+      expect(html).not.toMatch(/\/award|\/purchase-order|نهایی کردن ارزیابی/);
+      return panel!;
+    }
 
     async function selectSecond(): Promise<Query> {
       answer(frozen);
@@ -1938,12 +1968,36 @@ describe('provisional buyer evaluation', () => {
       const html = await detail(query());
       expect(gateway).toHaveBeenCalledTimes(2);
       expect(html).not.toMatch(privateData);
-      const links = [...html.matchAll(/href="([^"]*ranked=[^"]*)"/g)];
+      expect(html).not.toMatch(reviewContent);
+      const links = revealLinks(html);
       expect(links).toHaveLength(3);
-      const href = links[1]![1]!.replaceAll('&amp;', '&');
-      expect(href).not.toMatch(/QOT-|ORG-|9007199254740993/);
-      return Object.fromEntries(new URL(href, 'http://web.test').searchParams);
+      return links[1]!;
     }
+
+    it('waives justification only for an outright first and shows the full RFQ quantity', async () => {
+      const ranked = {
+        ...matrix,
+        rows: [
+          { ...first, totalScaled: '10000000', tied: false },
+          { ...second, rank: 2, tied: false },
+          third,
+        ],
+      };
+      const request = { ...frozen, totalQuantity: 1000 };
+      answer(request);
+      answer(ranked);
+      const selection = revealLinks(await detail(query()))[0]!;
+      answer(request);
+      answer(ranked);
+      answer(review);
+      const html = await detail(selection);
+      const panel = reviewPanel(html);
+      expect(panel).toContain('ORG-B');
+      expect(panel).toContain('مقدار درخواستی</dt><dd>۱٬۰۰۰</dd>');
+      expect(panel).toContain('رتبه نهایی</dt><dd>۱</dd>');
+      expect(panel).toContain('ثبت دلیل الزامی نیست');
+      expect(html).not.toMatch(/ثبت دلیل الزامی است|ORG-[CDE]|private-|۹٬۰۰۷/);
+    });
 
     it('matches the second tied row by ID across shuffled bids and ignores unranked bids', async () => {
       const selection = await selectSecond();
@@ -1951,6 +2005,11 @@ describe('provisional buyer evaluation', () => {
       answer(matrix);
       answer(review);
       const html = await detail(selection);
+      const panel = reviewPanel(html);
+      expect(panel).toContain('رتبه نهایی</dt><dd>۱ (مشترک)</dd>');
+      expect(panel).toContain('رتبه اول مشترک، ثبت دلیل الزامی است');
+      expect(panel).toContain('مقدار درخواستی</dt><dd>۳</dd>');
+      expect(panel).not.toContain('ثبت دلیل الزامی نیست');
       const row = html.match(/<li id="rfq-ranked-quotation">([\s\S]*?)<\/li>/)?.[1];
       expect(row).toContain('QOT-2');
       expect(row).toContain('ORG-C');
@@ -1977,8 +2036,39 @@ describe('provisional buyer evaluation', () => {
       }
     });
 
+    it('replaces a tied review with a lower rank, then hides it without rereading bids', async () => {
+      const selection = await selectSecond();
+      answer(frozen);
+      answer(matrix);
+      answer(review);
+      const tied = await detail(selection);
+      expect(reviewPanel(tied)).toContain('ORG-C');
+      const lower = revealLinks(tied)[1]!;
+      answer(frozen);
+      answer(matrix);
+      answer(review);
+      const html = await detail(lower);
+      const panel = reviewPanel(html);
+      expect(panel).toContain('ORG-D');
+      expect(panel).toContain('رتبه نهایی</dt><dd>۳</dd>');
+      expect(panel).toContain('رتبه پایین‌تر از اول، ثبت دلیل الزامی است');
+      expect(html).not.toMatch(/ORG-[BCE]|private-|۹٬۰۰۷|ثبت دلیل الزامی نیست/);
+
+      answer(frozen);
+      answer(matrix);
+      const hidden = await detail(clearedQuery(html));
+      expect(hidden).not.toMatch(privateData);
+      expect(hidden).not.toMatch(reviewContent);
+      expect(gateway).toHaveBeenCalledTimes(10);
+    });
+
     it.each([
       ['foreign RFQ', { ...review, rfqId: 'RFQ-2' }, 200],
+      [
+        'peer total above the monetary limit',
+        { ...review, items: [bid('QOT-3', 'ORG-D', '9223372036854775807'), ...items.slice(1)] },
+        200,
+      ],
       ['missing selection', { ...review, count: 3, items: items.slice(0, 3) }, 200],
       ['missing peer', { ...review, count: 3, items: items.slice(1) }, 200],
       [
@@ -1997,6 +2087,8 @@ describe('provisional buyer evaluation', () => {
       const html = await detail(selection);
       expect(html).toMatch(/جزئیات این پیشنهاد در دسترس نیست|خواندن جزئیات پیشنهاد ممکن نشد/);
       expect(html).not.toMatch(privateData);
+      expect(html).not.toMatch(reviewContent);
+      clearedQuery(html);
       expect(gateway).toHaveBeenCalledTimes(5);
     });
 
@@ -2008,7 +2100,10 @@ describe('provisional buyer evaluation', () => {
       const selection = await selectSecond();
       answer(detailRow);
       answer(data, status);
-      expect(await detail(selection)).not.toMatch(/ranked=|ORG-C/);
+      const html = await detail(selection);
+      expect(html).not.toContain('ranked=');
+      expect(html).not.toMatch(privateData);
+      expect(html).not.toMatch(reviewContent);
       expect(gateway).toHaveBeenCalledTimes(4);
     });
 
@@ -2037,7 +2132,12 @@ describe('provisional buyer evaluation', () => {
       expect(renderToStaticMarkup(other)).toContain('جزئیات این پیشنهاد در دسترس نیست');
       answer(frozen);
       answer({ ...matrix, rows: [first, { ...second, quotationId: 'QOT-4' }, third] });
-      expect(await detail(selection)).toContain('جزئیات این پیشنهاد در دسترس نیست');
+      const stale = await detail(selection);
+      expect(stale).toContain('جزئیات این پیشنهاد در دسترس نیست');
+      expect(stale).not.toContain(selection.ranked);
+      expect(stale).not.toMatch(reviewContent);
+      expect(stale).not.toMatch(privateData);
+      clearedQuery(stale);
       expect(gateway).toHaveBeenCalledTimes(6);
     });
 

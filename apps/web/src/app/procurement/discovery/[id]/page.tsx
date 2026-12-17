@@ -193,11 +193,21 @@ export default async function RfqPage(props: {
 
 // Scores in hundredths, weighted in basis points.
 const WEIGHTED_TOTAL_SCALE = 6;
+const FIRST_RANK = 1;
 const evaluationBlockers = {
   PENDING_QUALIFICATION: 'بررسی صلاحیت برخی پیشنهادها هنوز تمام نشده است.',
   NO_QUALIFIED_QUOTATIONS: 'هیچ پیشنهادی تأیید صلاحیت نشده است.',
   INCOMPLETE_SCORING: 'امتیازدهی به برخی پیشنهادهای واجد شرایط کامل نیست.',
 } satisfies Record<NonNullable<BuyerEvaluation['readinessBlockedBy']>, string>;
+
+// ADR-070 §6. Display the frozen rank's rule without inferring authority to select.
+function justificationGuidance({ rank, tied }: BuyerEvaluation['rows'][number]): string {
+  if (rank !== FIRST_RANK)
+    return 'برای انتخاب پیشنهادی با رتبه پایین‌تر از اول، ثبت دلیل الزامی است.';
+  return tied
+    ? 'برای انتخاب یکی از پیشنهادهای با رتبه اول مشترک، ثبت دلیل الزامی است.'
+    : 'این پیشنهاد به‌تنهایی رتبه اول را دارد و برای انتخاب آن ثبت دلیل الزامی نیست.';
+}
 
 function Evaluation({
   session,
@@ -219,7 +229,16 @@ function Evaluation({
     return <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert>;
   const { readinessBlockedBy, rows } = result.data;
   const frozen = rfq.status === 'EVALUATED';
-  const bid = quotation?.kind === 'OK' ? quotation.data : undefined;
+  const bid = frozen && quotation?.kind === 'OK' ? quotation.data : undefined;
+  function evaluationHref(quotationId?: string): string {
+    return (
+      pageHref(session, `/procurement/discovery/${encodeURIComponent(rfq.id)}`, {
+        side: 'BUYER',
+        evaluation: '1',
+        ranked: quotationId === undefined ? undefined : rankedQuotationTag(rfq, quotationId),
+      }) + (quotationId === undefined ? '#rfq-evaluation' : '#rfq-ranked-quotation')
+    );
+  }
   const fields = mintFinalization(session, rfq, result.data);
   return (
     <div className="flex flex-col gap-3">
@@ -246,47 +265,60 @@ function Evaluation({
               ) : (
                 <Alert tone="warning">جزئیات این پیشنهاد در دسترس نیست.</Alert>
               )}
+              <ButtonLink tone="quiet" href={evaluationHref()}>
+                بازگشت به رتبه‌بندی
+              </ButtonLink>
             </div>
           )}
           <ul className="flex flex-col gap-3">
             {rows.map((row) => {
               const selected = bid?.quotationId === row.quotationId;
+              const facts = (
+                <dl className="grid gap-3 sm:grid-cols-3">
+                  <Fact label="شناسه پیشنهاد">
+                    <Identifier>{row.quotationId}</Identifier>
+                  </Fact>
+                  <Fact label="امتیاز وزنی کل">
+                    <bdi dir="ltr">
+                      {formatScaledDecimal(row.totalScaled, WEIGHTED_TOTAL_SCALE)}
+                    </bdi>
+                  </Fact>
+                  <Fact label={frozen ? 'رتبه نهایی' : 'رتبه موقت'}>
+                    {formatCount(row.rank)}
+                    {row.tied && ' (مشترک)'}
+                  </Fact>
+                  {selected && (
+                    <>
+                      <Fact label="شناسه تأمین‌کننده">
+                        <Identifier>{bid.supplierOrganizationId}</Identifier>
+                      </Fact>
+                      <Fact label="مقدار درخواستی">{formatCount(rfq.totalQuantity)}</Fact>
+                      <Fact label="قیمت واحد">
+                        <bdi>{formatMoney(bid.unitPriceMinor)}</bdi>
+                      </Fact>
+                    </>
+                  )}
+                </dl>
+              );
               return (
                 <li key={row.quotationId} id={selected ? 'rfq-ranked-quotation' : undefined}>
-                  <dl className="grid gap-3 sm:grid-cols-3">
-                    <Fact label="شناسه پیشنهاد">
-                      <Identifier>{row.quotationId}</Identifier>
-                    </Fact>
-                    <Fact label="امتیاز وزنی کل">
-                      <bdi dir="ltr">
-                        {formatScaledDecimal(row.totalScaled, WEIGHTED_TOTAL_SCALE)}
-                      </bdi>
-                    </Fact>
-                    <Fact label={frozen ? 'رتبه نهایی' : 'رتبه موقت'}>
-                      {formatCount(row.rank)}
-                      {row.tied && ' (مشترک)'}
-                    </Fact>
-                    {selected && (
-                      <>
-                        <Fact label="شناسه تأمین‌کننده">
-                          <Identifier>{bid.supplierOrganizationId}</Identifier>
-                        </Fact>
-                        <Fact label="قیمت واحد">
-                          <bdi>{formatMoney(bid.unitPriceMinor)}</bdi>
-                        </Fact>
-                      </>
-                    )}
-                  </dl>
+                  {selected ? (
+                    <Section
+                      headingId="rfq-bid-review"
+                      title="بررسی پیشنهاد نهایی"
+                      description="این بررسی فقط برای مشاهده است و سفارشی ثبت نمی‌کند."
+                      className="gap-3 p-4"
+                    >
+                      {facts}
+                      <p className="text-sm font-semibold">{justificationGuidance(row)}</p>
+                    </Section>
+                  ) : (
+                    facts
+                  )}
                   {frozen && (
                     <ButtonLink
                       tone="quiet"
-                      href={
-                        pageHref(session, `/procurement/discovery/${encodeURIComponent(rfq.id)}`, {
-                          side: 'BUYER',
-                          evaluation: '1',
-                          ranked: selected ? undefined : rankedQuotationTag(rfq, row.quotationId),
-                        }) + (selected ? '#rfq-evaluation' : '#rfq-ranked-quotation')
-                      }
+                      href={evaluationHref(selected ? undefined : row.quotationId)}
                     >
                       {selected ? 'پنهان کردن جزئیات' : 'مشاهده تأمین‌کننده و قیمت واحد'}
                       <span className="sr-only"> پیشنهاد {row.quotationId}</span>
