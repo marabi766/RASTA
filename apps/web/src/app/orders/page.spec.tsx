@@ -9,11 +9,12 @@ import { CONTEXT_PARAM } from '@/lib/page-context';
 import { offerStampField } from '@/lib/place-order-fields';
 import { currentSession } from '@/server/current-session';
 import { flashHref } from '@/server/flash';
-import { callGateway } from '@/server/gateway';
+import { callGateway, callGatewayWrite } from '@/server/gateway';
 import type { Offer } from '@/server/marketplace';
 import { drawnOffer, matchesPlacementTerms } from '@/server/offer-stamp';
 import { issueOrderCommand, ORDERS_PER_PAGE } from '@/server/orders';
 import { pageContext, pageHref } from '@/server/page-context';
+import type { SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
@@ -21,6 +22,8 @@ import { landing as readLanding } from '@/test/landing';
 import { actingAccessToken } from '@/test/session-token';
 import ProductOffersPage from '../marketplace/[productId]/page';
 import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
+import { submitSellerOffer } from '../marketplace/offers/actions';
+import SellerOffersPage from '../marketplace/offers/page';
 import OrdersPage from './page';
 import { submitOrderCommand } from './[id]/actions';
 import { IDLE_ORDER_COMMAND_FORM } from './[id]/form-state';
@@ -43,7 +46,7 @@ jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('../marketplace/[productId]/place-order-actions', () => ({
   submitPlaceOrder: jest.fn(),
 }));
-jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
+jest.mock('@/server/gateway', () => ({ callGateway: jest.fn(), callGatewayWrite: jest.fn() }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
@@ -463,6 +466,143 @@ describe('order detail organization context', () => {
     expect(fields.get(CSRF_FIELD)).toBe(session.csrfToken);
     expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), session)).toBe(true);
     expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), buyer)).toBe(false);
+  });
+});
+
+describe('finding the supplier’s own offers from an order', () => {
+  const seller = {
+    ...session,
+    accessToken: actingAccessToken('ORG_B', [], {
+      org_ids: ['ORG_A', 'ORG_B'],
+      org_roles: ['ORG_A:SUPPLIER', 'ORG_B:SUPPLIER'],
+    }),
+  };
+  const sale = row('SUPPLIER', 'CONFIRMED');
+  const lines = [
+    sale.lines[0],
+    { ...sale.lines[0], productId: 'PRD_SECOND', offerId: 'OFR_SECOND' },
+  ];
+  const order = { ...sale, lines, totalAmountMinor: '100000', availableActions: [] };
+  const offers: SellerOffer[] = lines.map((line) => ({
+    id: line.offerId,
+    productId: line.productId,
+    supplierOrganizationId: sale.supplierOrganizationId,
+    status: 'PUBLISHED',
+    unitPriceMinor: '73000',
+    currency: 'IRR',
+    availableQuantity: 4,
+    minimumQuantity: 1,
+    leadTimeDays: 2,
+    version: 2,
+    revision: '2026-10-20T12:00:00.000Z',
+  }));
+  const gateway = jest.mocked(callGateway);
+  afterEach(() => {
+    gateway.mockReset();
+    jest.mocked(callGatewayWrite).mockReset();
+  });
+
+  async function openListing(url: string, viewer: WebSession, items: SellerOffer[]): Promise<void> {
+    jest.mocked(currentSession).mockResolvedValue(viewer);
+    gateway
+      .mockReset()
+      .mockResolvedValueOnce({ data: { items, nextCursor: null }, correlationId: 'seller-test' })
+      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure-test' });
+    const target = new URL(url, 'http://portal.test');
+    expect(target.pathname).toBe('/marketplace/offers');
+    const page = await SellerOffersPage({
+      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+    });
+    const { children } = page.props as { children: ReactNode };
+    cleanup();
+    render(<>{children}</>);
+    expect(gateway.mock.calls.map(([request]) => request.method ?? 'GET')).toEqual(['GET', 'GET']);
+    const [[listing], [disclosure]] = gateway.mock.calls;
+    expect(disclosure.path).toBe('/v1/wallets/provider/disclosure');
+    for (const request of [listing, disclosure]) {
+      expect(credentialHeaders(request.credential)).toEqual({
+        authorization: `Bearer ${viewer.accessToken}`,
+        'x-organization-id': viewer.organizationId,
+      });
+    }
+  }
+
+  it('searches by the exact offer on each same-name line under the pinned seller', async () => {
+    jest.mocked(currentSession).mockResolvedValue(seller);
+    await followShortcut(`/orders/${order.id}`, order);
+    const urls = lines.map(({ productId, offerId }) => {
+      const header = screen.getByRole('rowheader', { name: new RegExp(productId) });
+      const link = within(header).getByRole('link', { name: new RegExp(offerId) });
+      expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+      expect(href(link)).toBe(pageHref(seller, '/marketplace/offers', { offerQ: offerId }));
+      return href(link);
+    });
+    for (const [index, offer] of offers.entries()) {
+      await openListing(urls[index], seller, [offer]);
+      expect(gateway.mock.calls[0][0].path).toBe(`/v1/offers?q=${offer.id}`);
+      expect(screen.getByRole('rowheader', { name: offer.id })).toBeVisible();
+    }
+  });
+
+  it('drops the original search and refuses its signed edit after switching suppliers', async () => {
+    jest.mocked(currentSession).mockResolvedValue(seller);
+    await followShortcut(`/orders/${order.id}`, order);
+    const url = href(screen.getByRole('link', { name: /OFR_TEST/ }));
+    await openListing(url, seller, [offers[0]]);
+    const edit = new FormData(document.querySelector<HTMLFormElement>('details form')!);
+    const switched = { ...seller, organizationId: 'ORG_B' };
+    expect(edit.get(CSRF_FIELD)).toBe(seller.csrfToken);
+    expect(isBoundSubmissionId(edit.get(SUBMISSION_FIELD), seller)).toBe(true);
+    expect(isBoundSubmissionId(edit.get(SUBMISSION_FIELD), switched)).toBe(false);
+    edit.set('availableQuantity', '6');
+    edit.set('publish', 'yes');
+    await openListing(url, switched, []);
+    expect(gateway.mock.calls[0][0].path).toBe('/v1/offers');
+    expect(document.body.innerHTML).not.toContain(offers[0].id);
+    expect(screen.queryByText('ویرایش پیشنهاد')).toBeNull();
+    await expect(submitSellerOffer({ kind: 'IDLE' }, edit)).resolves.toEqual({ kind: 'STALE' });
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['buyer with seller permission', session, row('BUYER', 'CONFIRMED')],
+    [
+      'supplier without seller permission',
+      { ...session, accessToken: actingAccessToken('ORG_A') },
+      sale,
+    ],
+    ['invalid historical offer', seller, { ...sale, lines: [{ ...lines[0], offerId: 'bad/id' }] }],
+  ] as const)('omits the seller shortcut for a %s', async (_, viewer, current) => {
+    jest.mocked(currentSession).mockResolvedValue(viewer);
+    await followShortcut(`/orders/${current.id}`, {
+      ...current,
+      lines: [...current.lines],
+      availableActions: [],
+    });
+    expect(screen.getByText(current.lines[0].offerId)).toBeVisible();
+    expect(document.querySelector('a[href^="/marketplace/offers"]')).toBeNull();
+  });
+
+  it('denies the order and its shortcuts to an auditor even with seller permission', async () => {
+    jest.mocked(currentSession).mockResolvedValue({
+      ...session,
+      accessToken: actingAccessToken('ORG_A', ['SUPPLIER', 'AUDITOR']),
+    });
+    gateway
+      .mockReset()
+      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure-test' });
+    const page = await OrderPage({
+      params: Promise.resolve({ id: order.id }),
+      searchParams: Promise.resolve({}),
+    });
+    const { children } = page.props as { children: ReactNode };
+    render(<>{children}</>);
+    expect(screen.getByText('دسترسی به سفارش‌ها در اختیار شما نیست.')).toBeVisible();
+    expect(document.querySelector('a[href^="/marketplace/offers"]')).toBeNull();
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+      '/v1/wallets/provider/disclosure',
+    ]);
   });
 });
 

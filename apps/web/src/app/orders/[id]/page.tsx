@@ -11,6 +11,7 @@ import { webServerEnv } from '@/server/env';
 import { fetchOrder } from '@/server/orders';
 import { pageHref, pageParamsWithContext } from '@/server/page-context';
 import { mintReturnSubmission } from '@/server/return-replay';
+import { sellerOfferLinks } from '@/server/seller-offers';
 import {
   RETURNABLE_ORDER_STATUS,
   canRequestReturn,
@@ -32,7 +33,7 @@ import { OrderDetailScreen, type OrderDetailScreenProps } from './OrderDetailScr
 /**
  * The `/orders/[id]` route — جزئیات سفارش + Stepper (docs/16 § ۱۶٫۶).
  *
- * **No role check here.** Whether this caller may see the order, and which
+ * Whether this caller may see the order, and which
  * commands they may issue on it, are both marketplace-service's answers,
  * against the record: a non-party gets `404` (rendered as absent), and the
  * commands arrive as `availableActions`, computed for this caller.
@@ -137,6 +138,7 @@ export default async function OrderPage({
     <OrderDetailScreen
       result={result}
       isBuyer={isBuyer}
+      offerLinks={result.kind === 'OK' ? sellerOfferLinks(session, result.data) : undefined}
       csrfToken={session.csrfToken}
       queueToken={queueToken}
       mintSubmissionId={() => mintSubmissionId(session)}
