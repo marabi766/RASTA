@@ -9,6 +9,7 @@ import {
   jalaliDaysInMonth,
   JALALI_MONTHS,
 } from '@/lib/format/jalali-input';
+import { contextHref } from '@/lib/page-context';
 import { Button, ButtonLink, IsolatedText, Section } from '@/ui';
 
 export interface AgendaItem {
@@ -35,6 +36,7 @@ function monthStart(year: number, month: number): number | null {
 }
 
 export function Agenda({
+  context,
   items,
   personal,
   calendar,
@@ -42,6 +44,7 @@ export function Agenda({
   initialDate,
   unreadOnly = false,
 }: {
+  context: string;
   items: AgendaItem[];
   personal: boolean;
   calendar: boolean;
@@ -157,7 +160,10 @@ export function Agenda({
           {personal && calendar && (
             <ButtonLink
               tone="secondary"
-              href={'/calendar?date=' + date + (unreadOnly ? '' : '&state=UNREAD')}
+              href={contextHref(context, '/calendar', {
+                date,
+                state: unreadOnly ? undefined : 'UNREAD',
+              })}
             >
               {unreadOnly ? 'همهٔ اعلان‌ها' : 'فقط خوانده‌نشده‌ها'}
             </ButtonLink>
