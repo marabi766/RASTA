@@ -63,6 +63,7 @@ it.each([admin, session(null)])('exports only the requested page for $organizati
     },
   });
   const response = await GET(new Request(exportUrl(reader)));
+  expect(gateway).toHaveBeenCalledTimes(1);
   const { path, credential } = gateway.mock.calls[0]![0];
   expect(credentialHeaders(credential)['x-organization-id']).toBe(reader.organizationId ?? undefined);
   const request = new URL(path, 'https://gateway.test');
@@ -82,6 +83,7 @@ it.each([admin, session(null)])('exports only the requested page for $organizati
 it.each([
   [CONTEXT_PARAM, null], [CONTEXT_PARAM, pageContext(other)], [CONTEXT_PARAM, 'malformed'],
   [CONTEXT_PARAM, pageContext(session(null))], ['end', null], ['end', '2020-01-01T00:00:00Z'],
+  ['end', '2025-10-18T11:59:59.999Z'], ['end', '2026-01-16T12:00:00.001Z'],
   ['cursor', 'invalid cursor'], ['outcome', 'invalid'],
 ] as const)('rejects %s = %s without exporting a default report', async (key, value) => {
   const url = exportUrl();
@@ -97,6 +99,24 @@ it('refuses duplicate context even when the last tag is valid', async () => {
   const url = exportUrl(other);
   url.searchParams.append(CONTEXT_PARAM, pageContext(admin));
   expect((await GET(new Request(url))).status).toBe(400);
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each(Object.entries(snapshot))('rejects a repeated %s even with identical values', async (key, value) => {
+  const url = exportUrl();
+  url.searchParams.append(key, value);
+  const response = await GET(new Request(url));
+  expect(response.status).toBe(400);
+  expect(response.body).toBeNull();
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('rejects the displayed snapshot after the reader switches organizations', async () => {
+  const url = exportUrl(admin);
+  jest.mocked(currentSession).mockResolvedValue(other);
+  const response = await GET(new Request(url));
+  expect(response.status).toBe(400);
+  expect(response.body).toBeNull();
   expect(gateway).not.toHaveBeenCalled();
 });
 
