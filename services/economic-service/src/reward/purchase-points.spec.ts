@@ -1,5 +1,7 @@
 import { createSystemContext, getContext, runWithContext } from '@rasta/nest-common';
+import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { decidePurchasePoints, type PurchasePointsReader } from './purchase-points';
+import { reservePurchasePoints } from './purchase-reservation';
 import { previewPurchasePoints } from './purchase-preview';
 import { purchaseSettlementReader } from './purchase-settlement';
 import type { RewardRuleView } from './rule-engine';
@@ -142,6 +144,116 @@ describe('purchase settlement reader and composed preview', () => {
     businessLine: transaction.businessLine,
     status: transaction.status,
   };
+
+  describe('internal purchase reservation', () => {
+    const principal = createSystemContext({
+      organizationId: buyer,
+      callerService: 'economic-service',
+      correlationId: event.correlationId,
+    });
+
+    it.each([
+      undefined,
+      context,
+      { ...principal, organizationId: supplier },
+      { ...principal, callerService: 'marketplace-service' },
+      { ...principal, roles: [] },
+    ])(
+      'denies an unauthorized caller before owner or database access (case %#)',
+      async (caller) => {
+        const marketplace = { order: jest.fn() };
+        const db = { transaction: jest.fn() };
+        const run = (): ReturnType<typeof reservePurchasePoints> =>
+          reservePurchasePoints(event, { marketplace, db, profile }, after);
+        await expect(caller ? runWithContext(caller, run) : run()).resolves.toStrictEqual(
+          unconfirmed,
+        );
+        expect(db.transaction).not.toHaveBeenCalled();
+        expect(marketplace.order).not.toHaveBeenCalled();
+      },
+    );
+
+    // Exercise decisions and failure handling only. Lock contention requires PostgreSQL.
+    function reservationFixture(reservations = 0n, used = 0n, inserted = 1) {
+      const marketplace = { order: jest.fn().mockResolvedValue(order) };
+      const tx = {
+        $queryRaw: jest
+          .fn()
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([{ id: transactionId }])
+          .mockResolvedValueOnce([row])
+          .mockResolvedValueOnce([{ user_id: placedBy }])
+          .mockResolvedValueOnce([
+            { ...rule, historyId: 1n, effectiveAt: at, cutoverAt: at, evaluated: false, used },
+          ])
+          .mockResolvedValueOnce([{ id: rule.id, reservations }]),
+        $executeRaw: jest.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(inserted),
+      };
+      const db = {
+        transaction<T>(work: (client: ExtendedPrismaClient) => Promise<T>): Promise<T> {
+          return work(tx as unknown as ExtendedPrismaClient);
+        },
+      };
+      return {
+        marketplace,
+        tx,
+        reserve: () =>
+          runWithContext(principal, () =>
+            reservePurchasePoints(event, { marketplace, db, profile }, after),
+          ),
+      };
+    }
+
+    it.each([
+      [0n, 0n, 15],
+      [1n, 0n, 5],
+      [1n, 4n, 1],
+      [1n, 5n, 0],
+      [2n, 0n, 0],
+      [2n ** 60n, 0n, 0],
+    ] as const)(
+      'counts %s prior reservations plus %s points on fixed rules',
+      async (count, used, points) => {
+        const { reserve, tx } = reservationFixture(count, used);
+        await expect(reserve()).resolves.toMatchObject(
+          points
+            ? {
+                eligible: true,
+                userId: placedBy,
+                candidates: [{ ruleId: rule.id, points }],
+              }
+            : noRule,
+        );
+        expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+        expect(tx.$executeRaw.mock.calls[1].slice(1)).toEqual([
+          buyer,
+          event.eventName,
+          orderId,
+          event.eventId,
+          points ? 'EVALUATED' : 'NO_RULE',
+          points ? [rule.id] : [],
+          placedBy,
+          at,
+        ]);
+      },
+    );
+
+    it('never reports a lost source insert as reserved', async () => {
+      const { reserve } = reservationFixture(0n, 0n, 0);
+      await expect(reserve()).resolves.toEqual({ eligible: false, reason: 'ALREADY_EVALUATED' });
+    });
+
+    it('rejects a return or owner failure before any SQL and redacts errors', async () => {
+      const { reserve, marketplace, tx } = reservationFixture();
+      marketplace.order
+        .mockResolvedValueOnce({ ...order, returnClear: false })
+        .mockRejectedValueOnce(new Error(payload.totalAmountMinor));
+      await expect(reserve()).resolves.toEqual(unconfirmed);
+      await expect(reserve()).resolves.toEqual(unavailable);
+      expect(tx.$queryRaw).not.toHaveBeenCalled();
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+    });
+  });
 
   function previewFixture(callerService = 'economic-service') {
     const marketplace = {
