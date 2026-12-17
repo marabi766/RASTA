@@ -1499,7 +1499,12 @@ describe('RFQ scoring and recusal (ADR-070 §5)', () => {
 
 describe('buyer evaluation matrix', () => {
   const row = { quotationId, totalScaled: '6200000', rank: 1, tied: false };
-  const empty = { rfqId: id, ready: false, rows: [] };
+  const empty = { rfqId: id, ready: false, rows: [], ownScoring: [] };
+  const fit = (revision: number) => ({ criterionCode: 'fit', revision });
+  const own = (bid = quotationId, revision = 1) => ({
+    quotationId: bid,
+    revisions: [fit(revision), { criterionCode: 'pass', revision: 1 }],
+  });
   const other = { userId: 'USR_TWO', subject: 'sub2' };
 
   it('distinguishes pending, disqualified and incomplete without exposing any partial score', async () => {
@@ -1518,7 +1523,33 @@ describe('buyer evaluation matrix', () => {
     await g.call(score, {}, 'fit');
     await expect(g.matrix()).resolves.toEqual({
       ...empty,
+      ownScoring: [{ quotationId, revisions: [fit(1)] }],
       readinessBlockedBy: 'INCOMPLETE_SCORING',
+    });
+  });
+
+  it('recovers a lost receipt from verified history without disclosing it to another identity', async () => {
+    const f = await fixture();
+    await f.call();
+    await f.call(score, {}, 'lost');
+    const partial = { ...empty, readinessBlockedBy: 'INCOMPLETE_SCORING' };
+    const recovered = { ...partial, ownScoring: [{ quotationId, revisions: [fit(1)] }] };
+    await expect(f.matrix()).resolves.toEqual(recovered);
+    expect(f.enqueue.mock.calls.at(-1)?.[1].payload).toMatchObject({ outcome: 'READ' });
+    await expect(f.matrix(other)).resolves.toEqual(partial);
+    await expect(f.matrix({ subject: 'changed' })).resolves.toEqual(partial);
+    await expect(f.matrix({ userId: 'USR_ALIAS' })).resolves.toEqual(partial);
+    await f.call(score, {}, 'lost');
+    await expect(f.matrix()).resolves.toEqual(recovered);
+    const correction = { ...score, expectedRevision: 1 };
+    await f.call(correction, {}, 'first-tab');
+    await expect(f.call({ ...correction, scoreScaled: 0 }, {}, 'stale-tab')).rejects.toMatchObject({
+      status: 409,
+      code: 'OPTIMISTIC_LOCK_FAILED',
+    });
+    await expect(f.matrix()).resolves.toEqual({
+      ...partial,
+      ownScoring: [{ quotationId, revisions: [fit(2)] }],
     });
   });
 
@@ -1532,16 +1563,19 @@ describe('buyer evaluation matrix', () => {
       rfqId: id,
       ready: true,
       readinessBlockedBy: null,
+      ownScoring: [own(quotationId, 2)],
       rows: [row],
     });
     await f.call(recusal, {}, 'out');
     await expect(f.matrix()).resolves.toEqual({
       ...empty,
+      ownScoring: [{ quotationId, revisions: null }],
       readinessBlockedBy: 'INCOMPLETE_SCORING',
     });
     await f.call({ ...score, scoreScaled: 0 }, other, 'next');
     await expect(f.matrix()).resolves.toEqual({
       ...empty,
+      ownScoring: [{ quotationId, revisions: null }],
       readinessBlockedBy: 'INCOMPLETE_SCORING',
     });
     await f.call({ ...pass, scoreScaled: 0 }, other, 'zero-pass');
@@ -1549,6 +1583,7 @@ describe('buyer evaluation matrix', () => {
       rfqId: id,
       ready: true,
       readinessBlockedBy: null,
+      ownScoring: [{ quotationId, revisions: null }],
       rows: [{ ...row, totalScaled: '0' }],
     });
   });
@@ -1561,12 +1596,14 @@ describe('buyer evaluation matrix', () => {
     await expect(f.matrix()).resolves.toEqual({
       ...empty,
       readinessBlockedBy: 'PENDING_QUALIFICATION',
+      ownScoring: [own()],
       rows: [row],
     });
     await f.call({ ...approve, quotationId: absentId }, {}, 'qualify2');
     await expect(f.matrix()).resolves.toEqual({
       ...empty,
       readinessBlockedBy: 'INCOMPLETE_SCORING',
+      ownScoring: [own()],
       rows: [row],
     });
     await f.call({ ...score, quotationId: absentId }, {}, 'fit2');
@@ -1575,6 +1612,7 @@ describe('buyer evaluation matrix', () => {
       rfqId: id,
       ready: true,
       readinessBlockedBy: null,
+      ownScoring: [own(), own(absentId)],
       rows: [
         { ...row, tied: true },
         { ...row, quotationId: absentId, tied: true },

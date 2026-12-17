@@ -79,6 +79,20 @@ export const evaluationMatrixSchema = z.strictObject({
   readinessBlockedBy: z
     .enum(['PENDING_QUALIFICATION', 'NO_QUALIFIED_QUOTATIONS', 'INCOMPLETE_SCORING'])
     .nullable(),
+  ownScoring: z.array(
+    z.strictObject({
+      quotationId: quotationIdSchema,
+      revisions: z
+        .array(
+          z.strictObject({
+            criterionCode: criterionSchema.shape.code,
+            revision: z.number().int().positive(),
+          }),
+        )
+        .min(1)
+        .nullable(),
+    }),
+  ),
   rows: z.array(
     z.strictObject({
       quotationId: quotationIdSchema,

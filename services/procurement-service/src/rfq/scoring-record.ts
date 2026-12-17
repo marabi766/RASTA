@@ -63,7 +63,7 @@ function evaluator(bid: OpenBid, body: RecordBody): Evaluator {
   return { userId: fingerprint(bid, body.actorId), issuer: body.issuer, subject: body.subject };
 }
 
-function decision(bid: OpenBid, command: Scoring): RecordBody {
+function scoringIdentity(bid: OpenBid): Omit<RecordBody, 'command'> {
   const { userId, issuer, subject } = currentActor({ requirePlatformUserId: true });
   if (!issuer || !subject)
     throw ruleRefusal('Unknown evaluator identity', 'qualification', ['ACTOR_IDENTITY_UNKNOWN']);
@@ -71,7 +71,35 @@ function decision(bid: OpenBid, command: Scoring): RecordBody {
     actorId: userId,
     issuer: fingerprint(bid, issuer),
     subject: fingerprint(bid, subject),
-    command,
+  };
+}
+
+function decision(bid: OpenBid, command: Scoring): RecordBody {
+  return { ...scoringIdentity(bid), command };
+}
+
+// Match all three claims exactly. An alias rejected by the write path cannot read revisions.
+function ownProgress(
+  bid: OpenBid,
+  entries: readonly Entry[],
+): EvaluationMatrix['ownScoring'][number] | null {
+  const actor = scoringIdentity(bid);
+  const revisions = new Map<string, number>();
+  for (const entry of entries) {
+    if (
+      entry.actorId !== actor.actorId ||
+      entry.issuer !== actor.issuer ||
+      entry.subject !== actor.subject
+    )
+      continue;
+    if (entry.command.kind === 'RECUSAL') return { quotationId: bid.id, revisions: null };
+    const { criterionCode } = entry.command;
+    revisions.set(criterionCode, (revisions.get(criterionCode) ?? 0) + 1);
+  }
+  if (!revisions.size) return null;
+  return {
+    quotationId: bid.id,
+    revisions: Array.from(revisions, ([criterionCode, revision]) => ({ criterionCode, revision })),
   };
 }
 
@@ -359,6 +387,7 @@ export async function evaluationMatrix(
     }
   }
 
+  const ownScoring: EvaluationMatrix['ownScoring'] = [];
   const totals = new Map<string, bigint>();
   let pending = false;
   let qualified = 0;
@@ -375,6 +404,8 @@ export async function evaluationMatrix(
     }
     qualified++;
     const { entries } = verifyHistory(keys, rfq, bid, decision, rows, head);
+    const progress = ownProgress(bid, entries);
+    if (progress) ownScoring.push(progress);
     const total = weightedTotal(
       criteria,
       entries.map((row) => ({ evaluator: evaluator(bid, row), command: row.command })),
@@ -393,6 +424,7 @@ export async function evaluationMatrix(
     rfqId: rfq.id,
     ready: readinessBlockedBy === null,
     readinessBlockedBy,
+    ownScoring,
     rows: Array.from(rankTotals(totals), ([quotationId, rank]) => {
       const total = totals.get(quotationId);
       if (total === undefined) throw RastaError.internal('Missing ranked total');

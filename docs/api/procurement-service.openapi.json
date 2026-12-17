@@ -3167,7 +3167,7 @@
     },
     "/v1/rfqs/{id}/evaluation": {
       "get": {
-        "description": "Buyer evaluators only during EVALUATING. Readiness requires all standing quotations decided, at least one qualified and every qualified quotation fully scored by a non-recused evaluator. This read does not freeze the matrix or select a supplier.",
+        "description": "Buyer evaluators only during EVALUATING. Readiness requires all standing quotations decided, at least one qualified and every qualified quotation fully scored by a non-recused evaluator. ownScoring contains only your scored criteria and their latest revisions, including incomplete quotations. Missing criteria start at zero. Null revisions indicate your permanent recusal. This read does not freeze the matrix or select a supplier.",
         "operationId": "getEvaluationMatrix",
         "parameters": [
           {
@@ -3203,6 +3203,41 @@
                       ],
                       "nullable": true
                     },
+                    "ownScoring": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "quotationId": {
+                            "type": "string",
+                            "pattern": "^QOT_[0-9A-HJKMNP-TV-Z]{26}$"
+                          },
+                          "revisions": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "criterionCode": {
+                                  "type": "string",
+                                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,49}$",
+                                  "description": "Identifies the criterion within the RFQ; what scores will refer to."
+                                },
+                                "revision": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                }
+                              },
+                              "required": ["criterionCode", "revision"],
+                              "additionalProperties": false
+                            },
+                            "minItems": 1,
+                            "nullable": true
+                          }
+                        },
+                        "required": ["quotationId", "revisions"],
+                        "additionalProperties": false
+                      }
+                    },
                     "rows": {
                       "type": "array",
                       "items": {
@@ -3229,7 +3264,7 @@
                       }
                     }
                   },
-                  "required": ["rfqId", "ready", "readinessBlockedBy", "rows"],
+                  "required": ["rfqId", "ready", "readinessBlockedBy", "ownScoring", "rows"],
                   "additionalProperties": false
                 }
               }

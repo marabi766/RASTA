@@ -35,7 +35,7 @@ export class RfqQualificationController {
     operationId: 'getEvaluationMatrix',
     summary: 'Read provisional ranks for complete, qualified quotations',
     description:
-      'Buyer evaluators only during EVALUATING. Readiness requires all standing quotations decided, at least one qualified and every qualified quotation fully scored by a non-recused evaluator. This read does not freeze the matrix or select a supplier.',
+      'Buyer evaluators only during EVALUATING. Readiness requires all standing quotations decided, at least one qualified and every qualified quotation fully scored by a non-recused evaluator. ownScoring contains only your scored criteria and their latest revisions, including incomplete quotations. Missing criteria start at zero. Null revisions indicate your permanent recusal. This read does not freeze the matrix or select a supplier.',
   })
   matrix(@Param('id', zodPipe(openingId)) id: string): Promise<EvaluationMatrix> {
     return this.qualification.matrix(id);

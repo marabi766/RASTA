@@ -108,7 +108,7 @@ export class RfqQualificationService {
               ? view.status === 500
                 ? 'INCONSISTENT'
                 : 'DENIED'
-              : view.rows.length
+              : view.rows.length || view.ownScoring.length
                 ? 'READ'
                 : 'EMPTY',
           missingRole: view instanceof RastaError && view.code === ERROR_CODES.INSUFFICIENT_ROLE,

@@ -150,7 +150,22 @@ it('ranks only complete qualified bids and recomputes provisional ranks after re
   const score = (quotation: OpenBid, criterionCode: string, scoreScaled: number): Promise<void> =>
     record(quotation, { kind: 'SCORE', quotationId: quotation.id, criterionCode, scoreScaled });
   const matrix = async () =>
-    evaluationMatrixSchema.parse(await evaluationMatrix(reader, keys, rfq, opened));
+    runWithContext(
+      {
+        requestId: 'req',
+        correlationId: 'corr',
+        startedAt: 0,
+        authType: 'USER',
+        organizationId: rfq.organizationId,
+        organizationIds: [rfq.organizationId],
+        userId: 'USR_ANOTHER',
+        platformUserId: true,
+        roles: ['ORGANIZATION_ADMIN'],
+        issuer: 'issuer',
+        subject: 'another-subject',
+      },
+      async () => evaluationMatrixSchema.parse(await evaluationMatrix(reader, keys, rfq, opened)),
+    );
 
   await decide(lower, true);
   await decide(first, true);
@@ -163,6 +178,7 @@ it('ranks only complete qualified bids and recomputes provisional ranks after re
   const provisional = {
     rfqId: rfq.id,
     ready: false,
+    ownScoring: [],
     rows: [
       { quotationId: first.id, totalScaled: '6200000', rank: 1, tied: false },
       { quotationId: lower.id, totalScaled: '6192000', rank: 2, tied: false },
@@ -182,6 +198,7 @@ it('ranks only complete qualified bids and recomputes provisional ranks after re
     rfqId: rfq.id,
     ready: true,
     readinessBlockedBy: null,
+    ownScoring: [],
     rows: [
       { quotationId: first.id, totalScaled: '6200000', rank: 1, tied: true },
       { quotationId: second.id, totalScaled: '6200000', rank: 1, tied: true },

@@ -425,7 +425,13 @@ it('requires authentication and a valid RFQ id for the uncached matrix without a
       .set('Authorization', 'Bearer ' + buyer)
       .expect(400);
     expect(matrix).not.toHaveBeenCalled();
-    const view = { rfqId, ready: false, readinessBlockedBy: 'PENDING_QUALIFICATION', rows: [] };
+    const view = {
+      rfqId,
+      ready: false,
+      readinessBlockedBy: 'PENDING_QUALIFICATION',
+      ownScoring: [],
+      rows: [],
+    };
     matrix.mockResolvedValueOnce(view);
     await request(server)
       .get(path)
