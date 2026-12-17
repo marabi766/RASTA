@@ -1,9 +1,9 @@
 import { MailWorker, MAIL_ERROR_CLASSES } from './mail.worker';
 import { localMinuteOfDay, MINUTES_PER_DAY, type QuietWindow } from './quiet-hours';
-import { LeaseLostError } from '../notification/notification.repository';
-import type {
+import {
+  LeaseLostError,
   NotificationRepository,
-  SendableDelivery,
+  type SendableDelivery,
 } from '../notification/notification.repository';
 import type { EventPublisher } from '../events/publisher';
 import type { MailChannel, MailSendResult } from './mail.channel.port';
@@ -420,6 +420,73 @@ describe('quiet hours are re-checked at the moment of sending', () => {
   afterEach(() => {
     jest.useRealTimers();
   });
+
+  const night = { startMinute: 22 * 60, endMinute: 7 * 60, timezone: 'Asia/Tehran' };
+
+  function useQuietWindowLookup(repository: NotificationRepository, row: unknown): jest.Mock {
+    const findUnique = jest.fn().mockResolvedValue(row);
+    const preferences = new NotificationRepository({
+      client: { notificationQuietHours: { findUnique } },
+    } as unknown as PrismaService);
+    repository.quietWindowFor = preferences.quietWindowFor.bind(preferences);
+    return findUnique;
+  }
+
+  it.each(['matching', 'absent'])('honours %s preferences at night', async (state) => {
+    jest.useFakeTimers({ now: new Date('2026-12-17T19:00:00Z') });
+    const claimed = delivery();
+    const repo = fakeRepository();
+    const mail = fakeMail({});
+    const row = { organizationId: claimed.organizationId, userId: claimed.userId, ...night };
+    useQuietWindowLookup(repo.repository, state === 'matching' ? row : null);
+
+    await worker(repo, mail).sendOne(claimed);
+
+    if (state === 'matching') {
+      const end = new Date('2026-12-18T03:30:00Z');
+      expect(repo.repository.releaseUntil).toHaveBeenCalledWith(claimed, end, end);
+      expect(mail.channel.send).not.toHaveBeenCalled();
+      expect(repo.repository.settleAttempt).not.toHaveBeenCalled();
+    } else {
+      expect(repo.repository.releaseUntil).not.toHaveBeenCalled();
+      expect(mail.channel.send).toHaveBeenCalledTimes(1);
+      expect(repo.settled).toMatchObject([{ outcome: 'SUCCESS' }]);
+    }
+  });
+
+  it.each([
+    ['initial', { organizationId: 'ORG_B' }],
+    ['initial', { userId: 'USR_2' }],
+    ['refresh', { organizationId: 'ORG_B' }],
+    ['refresh', { userId: 'USR_2' }],
+  ] as const)(
+    'defers a mismatched %s quiet window (%j) without an attempt',
+    async (stage, other) => {
+      jest.useFakeTimers({ now: new Date('2026-12-17T12:00:00Z') });
+      const claimed = delivery({ attemptCount: 2, maxAttempts: 3 });
+      const repo = fakeRepository();
+      const mail = fakeMail({});
+      // Outside quiet hours, trusting this row or treating it as absent would send mail.
+      const findUnique = useQuietWindowLookup(repo.repository, {
+        organizationId: claimed.organizationId,
+        userId: claimed.userId,
+        ...other,
+        ...night,
+      });
+      if (stage === 'refresh') findUnique.mockResolvedValueOnce(null);
+
+      await worker(repo, mail).sendOne(claimed);
+
+      expect(findUnique).toHaveBeenCalledTimes(stage === 'refresh' ? 2 : 1);
+      const release = jest.mocked(repo.repository.releaseUntil);
+      expect(release).toHaveBeenCalledTimes(1);
+      expect(release).toHaveBeenCalledWith(claimed, expect.any(Date), null);
+      expect(release.mock.calls[0]![1].getTime()).toBeGreaterThan(Date.now());
+      expect(mail.channel.send).not.toHaveBeenCalled();
+      expect(repo.repository.settleAttempt).not.toHaveBeenCalled();
+      expect(repo.publisher.enqueue).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['released', 'lease lost', 'unconfirmed'])(
     'defers on an unreadable quiet window and processes the next claim (%s)',
