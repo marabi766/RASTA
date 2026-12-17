@@ -353,7 +353,9 @@ export class QuotationService {
           submittedBy: actor,
         },
       });
-      return this.ownView(tx, rfq, supplier.organizationId);
+      const saved = await this.repository.findOwn(tx, rfq, supplier.organizationId);
+      if (!saved) throw RastaError.internal(INCONSISTENT_RECEIPT);
+      return this.ownView(tx, saved);
     });
   }
 
@@ -377,7 +379,32 @@ export class QuotationService {
       if ((await this.repository.withdraw(tx, current, { actor, at })) !== 1) {
         throw RastaError.optimisticLockFailed('Quotation', current.id);
       }
-      const receipt = await this.ownView(tx, rfq, supplier.organizationId);
+      // Confirm the write against the locked revision's immutable receipt in this transaction.
+      const lockedReceipt = await this.verifiedReceipt(tx, current);
+      // Check scope before using the reloaded row to look up its receipt.
+      const withdrawn = await this.repository.findOwn(tx, rfq, supplier.organizationId);
+      if (
+        !withdrawn ||
+        withdrawn.id !== current.id ||
+        withdrawn.organizationId !== current.organizationId ||
+        withdrawn.rfqId !== current.rfqId ||
+        withdrawn.supplierOrganizationId !== current.supplierOrganizationId ||
+        withdrawn.revision !== current.revision ||
+        withdrawn.status !== 'WITHDRAWN' ||
+        withdrawn.updatedBy !== actor ||
+        withdrawn.updatedAt.getTime() !== at.getTime() ||
+        withdrawn.withdrawnAt?.getTime() !== at.getTime() ||
+        withdrawn.submittedBy !== current.submittedBy ||
+        withdrawn.submittedAt.getTime() !== current.submittedAt.getTime() ||
+        withdrawn.receivedAt.getTime() !== current.receivedAt.getTime() ||
+        withdrawn.sealVersion !== current.sealVersion ||
+        withdrawn.contentCommitment !== current.contentCommitment ||
+        withdrawn.ciphertextSha256 !== current.ciphertextSha256
+      ) {
+        throw RastaError.internal(INCONSISTENT_RECEIPT);
+      }
+      const receipt = await this.ownView(tx, withdrawn);
+      if (receipt.receipt !== lockedReceipt) throw RastaError.internal(INCONSISTENT_RECEIPT);
       await recordWithdrawal(tx, this.publisher, this.keys, {
         rfqId: rfq.id,
         quotationId: current.id,
@@ -640,16 +667,17 @@ export class QuotationService {
     return { previousReceipt, receipt };
   }
 
+  private async verifiedReceipt(tx: ExtendedPrismaClient, quotation: Quotation): Promise<string> {
+    const receipt = await this.repository.receiptOf(tx, quotation);
+    if (!receipt) {
+      throw RastaError.internal(`quotation ${quotation.id} has no receipt for its revision`);
+    }
+    return receipt;
+  }
+
   /** The supplier's own quotation, read in the transaction that wrote it. */
-  private async ownView(
-    tx: ExtendedPrismaClient,
-    rfq: LockedRfqForQuotation,
-    supplierOrganizationId: string,
-  ): Promise<QuotationReceiptView> {
-    const own = await this.repository.findOwn(tx, rfq, supplierOrganizationId);
-    if (!own) throw new Error(`quotation of ${rfq.id} vanished inside its own transaction`);
-    const receipt = await this.repository.receiptOf(tx, own);
-    if (!receipt) throw new Error(`quotation ${own.id} has no receipt for its revision`);
+  private async ownView(tx: ExtendedPrismaClient, own: Quotation): Promise<QuotationReceiptView> {
+    const receipt = await this.verifiedReceipt(tx, own);
     return {
       quotationId: own.id,
       rfqId: own.rfqId,
