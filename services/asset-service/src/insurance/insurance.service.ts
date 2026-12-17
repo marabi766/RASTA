@@ -3,7 +3,11 @@ import { ulid } from 'ulid';
 import { z } from 'zod';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts/dist/common/money';
 import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
-import { INSURANCE_QUOTE_ROLES, FixtureInsuranceComparison } from './insurance-quotes';
+import {
+  INSURANCE_QUOTE_ROLES,
+  FixtureInsuranceComparison,
+  fixtureWindow,
+} from './insurance-quotes';
 import {
   insurancePolicyReceiptProof,
   insurancePolicyCompletionSchema,
@@ -151,7 +155,7 @@ export class InsuranceService {
     if (!this.insuranceEnabled) throw RastaError.forbidden('Insurance unavailable');
   }
 
-  async compareQuotes(assetId: string): Promise<InsuranceComparison> {
+  async compareQuotes(assetId: string, renewalPolicyId?: string): Promise<InsuranceComparison> {
     this.assertInsuranceEnabled();
     const { authType, userId, organizationId, roles } = getContext();
     if (!this.quotes || authType !== 'USER' || !userId || !organizationId) {
@@ -160,12 +164,78 @@ export class InsuranceService {
     assertRolesAdmitted(roles, { required: INSURANCE_QUOTE_ROLES });
     const asset = await this.repository.client.asset.findFirst({
       where: { id: assetId, organizationId, deletedAt: null },
-      select: { organizationId: true, status: true },
+      select: {
+        organizationId: true,
+        status: true,
+        ownershipGeneration: true,
+        policies:
+          renewalPolicyId === undefined
+            ? false
+            : {
+                where: {
+                  organizationId,
+                  assetId,
+                  deletedAt: null,
+                  OR: [
+                    { id: renewalPolicyId },
+                    { coverage: 'THIRD_PARTY', status: 'ACTIVE', validTo: { gt: new Date() } },
+                  ],
+                },
+                select: {
+                  id: true,
+                  organizationId: true,
+                  assetId: true,
+                  deletedAt: true,
+                  ownershipGeneration: true,
+                  coverage: true,
+                  status: true,
+                  validFrom: true,
+                  validTo: true,
+                },
+              },
+      },
     });
     if (!asset || asset.organizationId !== organizationId || asset.status === 'DECOMMISSIONED') {
       throw RastaError.notFound('Asset', assetId);
     }
-    return this.quotes.compare(new Date());
+    const now = new Date();
+    if (renewalPolicyId === undefined) return this.quotes.compare(now);
+
+    const policies = asset.policies.filter(
+      (row) =>
+        row.organizationId === organizationId &&
+        row.assetId === assetId &&
+        row.deletedAt === null &&
+        this.assets.policyCountsForCurrentOwner(asset.ownershipGeneration, row),
+    );
+    const policy = policies.find((row) => row.id === renewalPolicyId);
+    if (!policy) throw RastaError.notFound('Asset', assetId);
+    // Use the configured warning period for renewal previews. Policy intervals are [from, to).
+    if (
+      policy.status !== 'ACTIVE' ||
+      policy.coverage !== 'THIRD_PARTY' ||
+      !(policy.validFrom <= now && now < policy.validTo) ||
+      daysUntil(policy.validTo, now.getTime()) > this.expiryWarningDays
+    ) {
+      throw RastaError.businessRule('Policy is not eligible for a renewal comparison.');
+    }
+
+    const window = fixtureWindow(policy.validTo);
+    const start = new Date(window.validFrom);
+    const end = new Date(window.validTo);
+    if (
+      policies.some(
+        (row) =>
+          row.id !== policy.id &&
+          row.status === 'ACTIVE' &&
+          row.coverage === window.coverage &&
+          row.validFrom < end &&
+          start < row.validTo,
+      )
+    ) {
+      throw RastaError.businessRule('An existing policy overlaps the renewal window.');
+    }
+    return this.quotes.compareWindow(window);
   }
 
   async listPolicies(assetId: string): Promise<InsurancePolicyView[]> {

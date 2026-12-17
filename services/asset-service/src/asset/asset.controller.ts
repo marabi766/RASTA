@@ -1,4 +1,14 @@
-import { Controller, Get, Header, Headers, HttpCode, Param, Patch, Post, UseInterceptors } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Header,
+  Headers,
+  HttpCode,
+  Param,
+  Patch,
+  Post,
+  UseInterceptors,
+} from '@nestjs/common';
 import {
   ApiCreatedResponse,
   ApiHeader,
@@ -10,7 +20,11 @@ import {
   insurancePolicyReceiptSchema,
   type InsurancePolicyReceipt,
 } from '@rasta/contracts/dist/common/insurance-policy-receipt';
-import { INSURANCE_QUOTE_ROLES } from '../insurance/insurance-quotes';
+import {
+  INSURANCE_QUOTE_ROLES,
+  insuranceQuoteQuerySchema,
+  type InsuranceQuoteQuery,
+} from '../insurance/insurance-quotes';
 import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
 import {
   insuranceComparisonSchema,
@@ -179,10 +193,15 @@ export class AssetController {
   @Header('Cache-Control', 'private, no-store')
   @ApiOperation({
     summary: 'Compare sample third-party premiums and deductibles in IRR (fixtures only)',
+    description:
+      'With renewalPolicyId, requires an active third-party policy in the expiry warning period. The 365-day sample starts at the first UTC midnight at or after expiry. Ineligible or overlapping coverage returns 422. No issuance, renewal or payment.',
   })
   @ApiOkResponse({ schema: toJsonSchema(insuranceComparisonSchema) as SchemaObject })
-  insuranceQuotes(@Param('id', zodPipe(assetIdSchema)) id: string): Promise<InsuranceComparison> {
-    return this.insurance.compareQuotes(id);
+  insuranceQuotes(
+    @Param('id', zodPipe(assetIdSchema)) id: string,
+    @ValidatedQuery(insuranceQuoteQuerySchema) query: InsuranceQuoteQuery,
+  ): Promise<InsuranceComparison> {
+    return this.insurance.compareQuotes(id, query.renewalPolicyId);
   }
 
   @Get(':id/insurance-policies')

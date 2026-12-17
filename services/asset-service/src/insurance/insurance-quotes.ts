@@ -1,5 +1,6 @@
 import type { AssetEnv } from '../config/env';
 import { z } from 'zod';
+import { ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import {
   INSURANCE_FIXTURE_DAYS,
   insuranceOfferSchema,
@@ -13,6 +14,24 @@ export const INSURANCE_QUOTE_ROLES = [
   'FLEET_MANAGER',
   'UNION_ADMIN',
 ] as const;
+
+export const insuranceQuoteQuerySchema = z.strictObject({
+  renewalPolicyId: seedIdSchema(ID_PREFIXES.insurancePolicy).optional(),
+});
+export type InsuranceQuoteQuery = z.infer<typeof insuranceQuoteQuerySchema>;
+
+// Fixtures accept only UTC midnight. Never round back into existing coverage.
+export function fixtureWindow(from: Date): InsuranceWindow {
+  const start = new Date(from);
+  if (start.setUTCHours(0, 0, 0, 0) < from.getTime()) start.setUTCDate(start.getUTCDate() + 1);
+  const end = new Date(start);
+  end.setUTCDate(end.getUTCDate() + INSURANCE_FIXTURE_DAYS);
+  return Object.freeze({
+    coverage: 'THIRD_PARTY',
+    validFrom: start.toISOString(),
+    validTo: end.toISOString(),
+  });
+}
 
 // Only a common coverage window reaches the fixtures. No asset, owner or policy data.
 interface InsuranceProvider {
@@ -72,13 +91,10 @@ export class FixtureInsuranceComparison {
   compare(now: Date): InsuranceComparison {
     const start = new Date(now);
     start.setUTCHours(24, 0, 0, 0);
-    const end = new Date(start);
-    end.setUTCDate(end.getUTCDate() + INSURANCE_FIXTURE_DAYS);
-    const window = Object.freeze({
-      coverage: 'THIRD_PARTY',
-      validFrom: start.toISOString(),
-      validTo: end.toISOString(),
-    });
+    return this.compareWindow(fixtureWindow(start));
+  }
+
+  compareWindow(window: InsuranceWindow): InsuranceComparison {
     return {
       source: 'FIXTURE',
       window,

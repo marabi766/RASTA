@@ -429,9 +429,9 @@ describe('every validated input is published from its validator (FU-078)', () =>
     return operation;
   }
 
-  it('finds every validated input of the real controllers (15 bodies, 3 queries)', () => {
+  it('finds every validated input of the real controllers (15 bodies, 4 queries)', () => {
     expect(validated.filter((input) => input.kind === 'body')).toHaveLength(15);
-    expect(validated.filter((input) => input.kind === 'query')).toHaveLength(3);
+    expect(validated.filter((input) => input.kind === 'query')).toHaveLength(4);
   });
 
   it('publishes every validated body as its validator, converted', () => {
