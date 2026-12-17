@@ -99,7 +99,7 @@ function groupPurchases(
   return [...groups.values()];
 }
 
-// GET /me defaults to the latest 25 grants. Never derive the total from this window.
+// GET /me defaults to the latest 25 grants or 25 distinct purchases. Never derive the total from this window.
 export const RECENT_GRANT_LIMIT = 25;
 export const EXPANDED_GRANT_LIMIT = 100;
 
@@ -162,7 +162,7 @@ const grantRange = z
 
 export async function fetchMyRewards(
   session: WebSession,
-  expanded = false,
+  requestedLimit?: number,
   cursor?: string | string[],
   history?: string | string[],
   detail?: string | string[],
@@ -183,14 +183,24 @@ export async function fetchMyRewards(
   if ((grantedFrom || grantedThrough) && history !== PURCHASE_HISTORY)
     return { kind: 'INVALID_RANGE' };
   if (history !== undefined && history !== PURCHASE_HISTORY) return { kind: 'INVALID_HISTORY' };
+  const purchases = history === PURCHASE_HISTORY;
+  const expanded = requestedLimit !== undefined;
+  if (
+    expanded &&
+    (!Number.isInteger(requestedLimit) ||
+      requestedLimit < 1 ||
+      requestedLimit > EXPANDED_GRANT_LIMIT ||
+      (!purchases && requestedLimit !== EXPANDED_GRANT_LIMIT))
+  ) {
+    return { kind: 'INVALID_HISTORY' };
+  }
   if (
     cursor !== undefined &&
     (!expanded || typeof cursor !== 'string' || !grantCursor.safeParse(cursor).success)
   ) {
     return { kind: 'INVALID_HISTORY' };
   }
-  const limit = expanded ? EXPANDED_GRANT_LIMIT : RECENT_GRANT_LIMIT;
-  const purchases = history === PURCHASE_HISTORY;
+  const limit = requestedLimit ?? RECENT_GRANT_LIMIT;
   if (detail !== undefined) {
     const link = purchases && verifyPayload(session, purchasePurpose, detail, purchaseLink);
     if (!link) return { kind: 'INVALID_HISTORY' };
@@ -251,24 +261,31 @@ export async function fetchMyRewards(
           byRule: z.array(ruleSubtotal),
         })
         .optional(),
-      rewards: z
-        .array(
-          grant.extend({
-            ...owner,
-            id: purchases ? grantCursor : z.string().regex(/^\S+$/u),
-            sourceReference: purchases ? z.string().regex(/^\S+$/u) : z.unknown(),
-          }),
-        )
-        .max(limit),
+      rewards: z.array(
+        grant.extend({
+          ...owner,
+          id: purchases ? grantCursor : z.string().regex(/^\S+$/u),
+          sourceReference: purchases ? z.string().regex(/^\S+$/u) : z.unknown(),
+        }),
+      ),
       nextCursor: grantCursor.optional(),
     })
     .refine(({ balance, rewards, nextCursor, purchaseSummary }) => {
       if (purchases !== (purchaseSummary !== undefined)) return false;
-      if (
-        nextCursor !== undefined &&
-        (rewards.length !== limit || rewards.at(-1)?.id !== nextCursor)
-      )
-        return false;
+      // The first appearance of each order is its newest matching grant.
+      // Later rows may belong to any of the orders already on this page.
+      const heads = new Map<unknown, string>();
+      if (purchases) {
+        for (const { sourceReference, id } of rewards) {
+          if (!heads.has(sourceReference)) heads.set(sourceReference, id);
+        }
+      }
+      const size = purchases ? heads.size : rewards.length;
+      if (size > limit) return false;
+      if (nextCursor !== undefined) {
+        const last = purchases ? [...heads.values()].at(-1) : rewards.at(-1)?.id;
+        if (size !== limit || last !== nextCursor) return false;
+      }
       if (!balance && rewards.length > 0) return false;
       const ids = new Set(rewards.map(({ id }) => id));
       if (ids.size !== rewards.length || (cursor && ids.has(cursor))) return false;
@@ -300,22 +317,19 @@ export async function fetchMyRewards(
         totalGrants += rule.grantCount;
       }
       if (totalPoints !== grossPoints || totalGrants < orderCount) return false;
-      const orders = new Set(rewards.map((row) => row.sourceReference)).size;
+      const orders = heads.size;
       if (!cursor && !nextCursor)
         return (
           grossPoints === recentPoints && orderCount === orders && totalGrants === rewards.length
         );
-      // An unseen grant may share an order with this page. Each unseen
-      // order and each continuation still requires at least one grant.
+      // Every adjacent page needs another distinct order and at least one grant.
       const unseenPoints = grossPoints - recentPoints;
       const unseenGrants = totalGrants - rewards.length;
       return (
         !!balance &&
-        unseenGrants >= Number(!!cursor) + Number(!!nextCursor) &&
+        orderCount - orders >= Number(!!cursor) + Number(!!nextCursor) &&
         unseenPoints >= unseenGrants &&
         unseenPoints <= unseenGrants * maxGrantPoints &&
-        orderCount > 0 &&
-        orderCount >= orders &&
         orderCount - orders <= unseenGrants
       );
     });

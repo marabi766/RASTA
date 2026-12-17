@@ -40,8 +40,8 @@ it('counts every purchase grant but each member order once across cursor pages',
     trigger = triggerEvent,
     grantedAt = at,
     existingRuleId?: string,
+    id = `RWD_${ulid()}`,
   ): Promise<string> {
-    const id = `RWD_${ulid()}`;
     const ruleId = existingRuleId ?? (await createRule(owner, points, trigger));
     await asActor(owner, async () => {
       await prisma.client.reward.create({
@@ -70,18 +70,29 @@ it('counts every purchase grant but each member order once across cursor pages',
     // Legacy references can point outside the reader's visible rules. Only
     // the member's saved grants are authoritative for historical points.
     const hiddenRule = await createRule(foreign, 11);
-    const before = await seed(
+    const before = await seed(member, 5, sharedOrder, triggerEvent, new Date(start.getTime() - 1));
+    const sibling = await seed(member, 7, sharedOrder, triggerEvent, start, localRule);
+    const tied = new Date(end.getTime() - 1);
+    const head = await seed(
       member,
-      5,
-      order(),
+      11,
+      sharedOrder,
       triggerEvent,
-      new Date(start.getTime() - 1),
-      localRule,
+      tied,
+      hiddenRule,
+      `RWD_${ulid(end.getTime())}`,
     );
-    await seed(member, 7, sharedOrder, triggerEvent, start, localRule);
-    await seed(member, 11, sharedOrder, triggerEvent, new Date(end.getTime() - 1), hiddenRule);
     const after = await seed(member, 19, order(), triggerEvent, end, hiddenRule);
-    await seed(member, 13, order(), triggerEvent, at, localRule);
+    const otherOrder = order();
+    const other = await seed(
+      member,
+      13,
+      otherOrder,
+      triggerEvent,
+      tied,
+      localRule,
+      `RWD_${ulid(tied.getTime())}`,
+    );
     await seed(member, 17, `USG_${ulid()}`, 'USAGE_RECORDED', start);
     const peer = { ...member, userId: `${ITEST_ACTOR}-PEER` };
     const peerId = await seed(peer, 101, sharedOrder, triggerEvent, start);
@@ -97,25 +108,38 @@ it('counts every purchase grant but each member order once across cursor pages',
     const read = (cursor?: string) =>
       asActor(member, () => rewards.myRewards(1, cursor, triggerEvent));
     const first = await read();
-    const second = await read(first.rewards[0]?.id);
-    const last = await read(second.rewards[0]?.id);
-    const fourth = await read(last.rewards[0]?.id);
-    const fifth = await read(fourth.rewards[0]?.id);
-    const pages = [first, second, last, fourth, fifth];
-    expect(pages.map((page) => page.hasMore)).toEqual([true, true, true, true, false]);
+    const second = await read(first.nextCursor);
+    const last = await read(second.nextCursor);
+    const pages = [first, second, last];
+    expect(pages.map((page) => page.nextCursor)).toEqual([after, head, undefined]);
+    expect(pages.map((page) => page.rewards.map((row) => row.points))).toEqual([
+      [19],
+      [11, 7, 5],
+      [13],
+    ]);
     expect(
-      pages.flatMap((page) => page.rewards.map((row) => row.points)).sort((a, b) => a - b),
-    ).toEqual([5, 7, 11, 13, 19]);
+      new Set(pages.flatMap((page) => page.rewards.map((row) => row.sourceReference))).size,
+    ).toBe(3);
+    const ordinary = (cursor?: string) => asActor(member, () => rewards.myRewards(1, cursor));
+    const ordinaryFirst = await ordinary();
+    const ordinarySecond = await ordinary(ordinaryFirst.nextCursor);
+    const ordinaryThird = await ordinary(ordinarySecond.nextCursor);
+    expect(
+      [ordinaryFirst, ordinarySecond, ordinaryThird].map((page) =>
+        page.rewards.map((row) => row.id),
+      ),
+    ).toEqual([[after], [head], [other]]);
     for (const page of pages) {
       expect(page.balance?.totalPoints).toBe(72);
       expect(page.purchaseSummary).toEqual({
         ...member,
         triggerEvent,
         grossPoints: 55,
-        orderCount: 4,
+        orderCount: 3,
         byRule: [
           { grossPoints: 30, grantCount: 2 },
-          { grossPoints: 25, grantCount: 3 },
+          { grossPoints: 20, grantCount: 2 },
+          { grossPoints: 5, grantCount: 1 },
         ],
       });
     }
@@ -123,32 +147,33 @@ it('counts every purchase grant but each member order once across cursor pages',
     const filtered = (cursor?: string) =>
       asActor(member, () => rewards.myRewards(1, cursor, triggerEvent, range));
     const newer = await filtered();
-    const older = await filtered(newer.rewards[0]?.id);
+    const older = await filtered(newer.nextCursor);
     expect([newer, older].map((page) => page.rewards.map((row) => row.points))).toEqual([
-      [11],
-      [7],
+      [11, 7],
+      [13],
     ]);
+    expect(newer.nextCursor).toBe(head);
     expect([newer.hasMore, older.hasMore]).toEqual([true, false]);
     for (const page of [newer, older]) {
       expect(page.balance?.totalPoints).toBe(72);
       expect(page.purchaseSummary).toEqual({
         ...member,
         triggerEvent,
-        grossPoints: 18,
-        orderCount: 1,
+        grossPoints: 31,
+        orderCount: 2,
         byRule: [
+          { grossPoints: 20, grantCount: 2 },
           { grossPoints: 11, grantCount: 1 },
-          { grossPoints: 7, grantCount: 1 },
         ],
       });
     }
-    for (const id of [before, after, peerId, foreignId]) {
+    for (const id of [before, after, sibling, peerId, foreignId]) {
       await expect(filtered(id)).rejects.toThrow();
     }
     const siblings = pages
       .flatMap((page) => page.rewards)
       .filter((row) => row.sourceReference === sharedOrder);
-    expect(siblings).toHaveLength(2);
+    expect(siblings).toHaveLength(3);
     const lookup = (orderId: string) => asActor(member, () => rewards.lookupPurchase(orderId));
     for (const orderId of [order(), peerOnly, foreignOnly]) {
       expect(await lookup(orderId)).toEqual({ ...member, grantId: null });
@@ -157,12 +182,12 @@ it('counts every purchase grant but each member order once across cursor pages',
     expect(grantId).toBe(siblings[0]?.id);
     if (!grantId) throw new Error('Expected an owned purchase grant');
     const purchase = await asActor(member, () => rewards.myPurchase(grantId));
-    expect(purchase.grants.map((row) => row.points)).toEqual([11, 7]);
-    expect(purchase).toMatchObject({ ...member, grossPoints: 18, totalPoints: 72 });
+    expect(purchase.grants.map((row) => row.points)).toEqual([11, 7, 5]);
+    expect(purchase).toMatchObject({ ...member, grossPoints: 23, totalPoints: 72 });
     for (const { id } of siblings) {
       const detail = await asActor(member, () => rewards.myPurchase(id));
       expect(detail.grants.map((row) => row.id)).toEqual(siblings.map((row) => row.id));
-      expect(detail.grossPoints).toBe(18);
+      expect(detail.grossPoints).toBe(23);
       expect(detail.totalPoints).toBe(72);
       expect(JSON.stringify(detail)).not.toContain(sharedOrder);
       for (const actor of [peer, foreign]) {

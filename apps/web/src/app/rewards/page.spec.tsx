@@ -187,6 +187,7 @@ function answer(
     if (
       String(url) === rewardsUrl ||
       String(url) === purchasesUrl ||
+      String(url).startsWith(rewardsUrl + '?limit=1&triggerEvent=ORDER_COMPLETED') ||
       String(url).startsWith(purchasesUrl + '&granted') ||
       String(url).startsWith(expandedPurchasesUrl + '&granted') ||
       String(url).startsWith(rewardsUrl + '/purchase?grantId=') ||
@@ -521,7 +522,8 @@ describe('exact purchase lookup', () => {
     });
     const html = await render({ ...query, ...grantDates });
     expect(html).toContain('جست‌وجوی امتیاز خرید');
-    expect(html).toMatch(/<input[^>]*id="orderId"[^>]*dir="ltr"/);
+    expect(html).toMatch(/<label[^>]*id="order-label"[^>]*>شناسهٔ سفارش<\/label>/);
+    expect(html).toMatch(/<input[^>]*id="orderId"[^>]*dir="ltr"[^>]*aria-labelledby="order-label"/);
     const form = new FormData();
     const markup =
       html.match(/<form\b[\s\S]*?<\/form>/g)?.find((item) => item.includes('name="orderId"')) ?? '';
@@ -626,6 +628,68 @@ describe('exact purchase lookup', () => {
     );
     expect(gateway).not.toHaveBeenCalled();
   });
+});
+
+it('shows each tied purchase once across Tehran-filtered single-order pages', async () => {
+  const session = member();
+  const ctx = pageContext(session);
+  const query = { history: 'purchases', limit: '1', ...grantDates };
+  const head = {
+    ...purchaseGrant,
+    id: rewardId(3),
+    points: 11,
+    grantedAt: '2026-03-01T20:29:59.999Z',
+  };
+  const sibling = { ...head, id: rewardId(1), points: 7, grantedAt: '2026-02-28T20:30:00.000Z' };
+  const other = { ...head, id: rewardId(2), points: 13, sourceReference: 'private-other' };
+  const purchaseSummary = {
+    ...singlePurchase,
+    grossPoints: 31,
+    orderCount: 2,
+    byRule: [
+      { grossPoints: 20, grantCount: 2 },
+      { grossPoints: 11, grantCount: 1 },
+    ],
+  };
+  const response = { balance, purchaseSummary, rewards: [head, sibling], nextCursor: head.id };
+  answer(response);
+  const first = await render({ ctx, ...query });
+  const continued = { ...query, cursor: head.id };
+  expect(first).toContain(pageHref(session, '/rewards', continued).replaceAll('&', '&amp;'));
+  answer({ balance, purchaseSummary, rewards: [other] });
+  const last = await render({ ctx, ...continued });
+  expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+    rewardsUrl +
+      '?limit=1&triggerEvent=ORDER_COMPLETED&grantedFrom=2026-03-01&grantedThrough=2026-03-01&cursor=' +
+      head.id,
+  );
+  for (const [html, total] of [
+    [first, '۱۸'],
+    [last, '۱۳'],
+  ] as const) {
+    expect(html).toContain('dir="rtl"');
+    expect(
+      Array.from(
+        html.matchAll(/جمع امتیازهای این خرید<\/span><strong[^>]*>([^<]+)<\/strong>/g),
+        (m) => m[1],
+      ),
+    ).toEqual([total + ' امتیاز']);
+    expect(html).toContain('>۳۱</dd>');
+    expect(html).toContain('>۲</dd>');
+    expectNotDisclosed(html, ['private-', 'IRR']);
+  }
+  expect(last).not.toContain('نمایش امتیازهای قدیمی‌تر');
+  for (const change of [
+    { nextCursor: sibling.id },
+    { rewards: [head, other, sibling] },
+    { rewards: [head, { ...sibling, userId: 'USR-B' }] },
+    { rewards: [head, { ...sibling, organizationId: 'ORG-B' }] },
+  ]) {
+    answer({ ...response, ...change });
+    const html = await render({ ctx, ...query });
+    expect(html).toContain('دریافت امتیازها ممکن نشد');
+    expect(html).not.toMatch(/۱٬۲۳۴|جمع امتیازهای این خرید|private-/);
+  }
 });
 
 it('keeps Tehran grant dates and totals across pages and full purchase detail, resetting the cursor on edits', async () => {
@@ -757,10 +821,10 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
 
   const purchaseSummary = {
     ...singlePurchase,
-    grossPoints: 147,
-    orderCount: 100,
+    grossPoints: 148,
+    orderCount: 101,
     byRule: [
-      { grossPoints: 100, grantCount: 100 },
+      { grossPoints: 101, grantCount: 101 },
       { grossPoints: 47, grantCount: 1 },
     ],
   };
@@ -771,46 +835,66 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
     points: 1,
     grantedAt: olderGrant.grantedAt,
   }));
+  const sibling = {
+    ...purchaseGrant,
+    id: rewardId(1),
+    ruleId: 'private-second-rule',
+    points: 47,
+    grantedAt: olderGrant.grantedAt,
+  };
   answer({
     balance,
     purchaseSummary,
-    rewards: purchases.slice(0, 25),
+    rewards: [...purchases.slice(0, 25), sibling],
     nextCursor: purchases[24]?.id,
   });
   const recent = await render({ ctx, ...filter });
   expect(recent).toContain(link(expanded));
   expect(recent).toContain(olderGrant.grantedAt);
-  answer({ balance, purchaseSummary, rewards: purchases, nextCursor: continued.cursor });
+  answer({
+    balance,
+    purchaseSummary,
+    rewards: [...purchases, sibling],
+    nextCursor: continued.cursor,
+  });
   const first = await render({ ctx, ...expanded });
   expect(first).toContain(link(filter));
   expect(first).toContain(link(continued));
   answer({
     balance,
     purchaseSummary,
-    rewards: [{ ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 47 }],
+    rewards: [
+      {
+        ...purchaseGrant,
+        id: rewardId(0),
+        sourceReference: 'private-tail',
+        points: 1,
+        grantedAt: olderGrant.grantedAt,
+      },
+    ],
   });
   const last = await render({ ctx, ...continued });
   expect(last).toContain('۴۷ امتیاز');
   expect(last).not.toContain('نمایش امتیازهای قدیمی‌تر');
-  // The same purchase earns one point on the first page and 47 on the next.
-  const subtotal = /جمع این خرید در این صفحه<\/span><strong[^>]*>([^<]+)<\/strong>/g;
+  const subtotal = /جمع امتیازهای این خرید<\/span><strong[^>]*>([^<]+)<\/strong>/g;
   for (const [html, count] of [
     [recent, 25],
     [first, 100],
   ] as const) {
-    expect(Array.from(html.matchAll(subtotal), (match) => match[1])).toEqual(
-      Array(count).fill('۱ امتیاز'),
-    );
+    expect(Array.from(html.matchAll(subtotal), (match) => match[1])).toEqual([
+      '۴۸ امتیاز',
+      ...Array(count - 1).fill('۱ امتیاز'),
+    ]);
   }
-  expect(Array.from(last.matchAll(subtotal), (match) => match[1])).toEqual(['۴۷ امتیاز']);
+  expect(Array.from(last.matchAll(subtotal), (match) => match[1])).toEqual(['۱ امتیاز']);
   for (const html of [recent, first, last]) {
     expect(html).toContain('>۱٬۲۳۴</dd>');
     expect(html).toContain('dir="rtl"');
     expect(html).toContain('موجودی فعلی امتیازهای من');
     expect(html).toContain('امتیاز خریدهای تکمیل‌شده');
-    expect(html).toMatch(/کل امتیازهای کسب‌شده از خرید<\/dt><dd[^>]*>۱۴۷<\/dd>/);
-    expect(html).toMatch(/تعداد سفارش‌های امتیازدار<\/dt><dd[^>]*>۱۰۰<\/dd>/);
-    expect(html).toMatch(/قاعدهٔ ۱<.*?>۱۰۰ امتیاز<.*?>۱۰۰ پاداش</);
+    expect(html).toMatch(/کل امتیازهای کسب‌شده از خرید<\/dt><dd[^>]*>۱۴۸<\/dd>/);
+    expect(html).toMatch(/تعداد سفارش‌های امتیازدار<\/dt><dd[^>]*>۱۰۱<\/dd>/);
+    expect(html).toMatch(/قاعدهٔ ۱<.*?>۱۰۱ امتیاز<.*?>۱۰۱ پاداش</);
     expect(html).toMatch(/قاعدهٔ ۲<.*?>۴۷ امتیاز<.*?>۱ پاداش</);
     expect(html).toContain('نمایش همهٔ امتیازها');
     expect(html).toContain(link({}));
@@ -839,13 +923,13 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
       id: rewardId(1),
       points: 47,
       triggerEvent: purchaseGrant.triggerEvent,
-      grantedAt: asOf,
+      grantedAt: olderGrant.grantedAt,
     },
   ];
   answer({ ...owner, totalPoints: 1234, grossPoints: 48, grants });
   for (const [html, query, id] of [
     [first, expanded, rewardId(101)],
-    [last, continued, rewardId(1)],
+    [recent, filter, rewardId(101)],
   ] as const) {
     const detail = detailToken(html);
     expect(html).toContain(link({ ...query, detail }));
@@ -862,8 +946,8 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
     expect(page).toContain('>۱٬۲۳۴</dd>');
     expectNotDisclosed(page, [
       'private-',
-      'جمع این خرید در این صفحه',
-      '۱۴۷',
+      'جمع امتیازهای این خرید',
+      '۱۴۸',
       'USR-A',
       'ORG-A',
       'IRR',
@@ -892,14 +976,14 @@ it('rejects invalid purchase links, mismatched owners, missing anchors and inexa
   const detail = detailToken(await render(query));
   gateway.mockClear();
   for (const token of [detail + 'x', [detail, detail], purchaseGrant.sourceReference]) {
-    expect(await fetchMyRewards(session, false, undefined, query.history, token)).toEqual({
+    expect(await fetchMyRewards(session, undefined, undefined, query.history, token)).toEqual({
       kind: 'INVALID_HISTORY',
     });
   }
   expect(
     await fetchMyRewards(
       { ...session, csrfToken: 'different-session' },
-      false,
+      undefined,
       undefined,
       query.history,
       detail,
@@ -993,7 +1077,7 @@ it('groups interleaved purchase grants by source and projects only visible compo
       ],
     },
   });
-  const result = await fetchMyRewards(member(), false, undefined, 'purchases');
+  const result = await fetchMyRewards(member(), undefined, undefined, 'purchases');
   expect(result).toMatchObject({
     kind: 'OK',
     data: {
@@ -1015,7 +1099,7 @@ it('groups interleaved purchase grants by source and projects only visible compo
   expect(html).toContain('>۱٬۲۲۴</dd>');
   expect(html).toMatch(/قاعدهٔ ۱<.*?>۱٬۲۰۹ امتیاز<.*?>۲ پاداش</);
   expect(html).toMatch(/قاعدهٔ ۲<.*?>۱۵ امتیاز<.*?>۱ پاداش</);
-  const [, first, second] = html.split('جمع این خرید در این صفحه');
+  const [, first, second] = html.split('جمع امتیازهای این خرید');
   expect(first).toMatch(/۱٬۲۱۵ امتیاز.*۱٬۲۰۰ امتیاز.*۱۵ امتیاز/);
   expect(first).toContain(olderGrant.grantedAt);
   expect(second).toMatch(/۹ امتیاز.*۹ امتیاز/);
@@ -1041,7 +1125,7 @@ it.each([
   });
   const html = await render({ ctx: pageContext(member()), history: 'purchases' });
   expect(html).toContain('دریافت امتیازها ممکن نشد');
-  expect(html).not.toMatch(/جمع این خرید|۱٬۲۳۴|۱٬۲۱۵|۱٬۲۰۰|private-|USR-B|ORG-B/);
+  expect(html).not.toMatch(/جمع امتیازهای این خرید|۱٬۲۳۴|۱٬۲۱۵|۱٬۲۰۰|private-|USR-B|ORG-B/);
 });
 
 it.each([
