@@ -14,8 +14,9 @@ import { credentialFetch } from './credential-fetch.mjs';
 
 const workspace = realpathSync(join(import.meta.dirname, '..'));
 const fullRoot = 'RASTA_PROVINCE_SMOKE_ROOT';
-// Supply the separately pinned parts bundle alongside the original purchasing bundle.
+// Each reduced profile needs its own pinned bundle, even with the same services.
 const partsRoot = 'RASTA_PROVINCE_PARTS_SMOKE_ROOT';
+const procurementRoot = 'RASTA_PROVINCE_PROCUREMENT_SMOKE_ROOT';
 const preload = readFileSync(
   join(import.meta.dirname, '__tests__/province-smoke-preload.mjs'),
 ).toString('base64');
@@ -31,12 +32,27 @@ const services = [
   'procurement',
   'supplier',
 ];
-const procurementApi = ['demand-requests', 'aggregations', 'rfqs'];
-const procurementPages = [
-  '/procurement/demands',
-  '/procurement/discovery',
-  '/procurement/discovery?view=buyer&cursor=next&ctx=abcdefghijklmnop',
-];
+const apiPaths = {
+  parts: ['orders'],
+  procurement: ['demand-requests', 'aggregations'],
+  rfq: ['rfqs', 'rfqs/R1/quotations/mine'],
+  inventory: ['warehouses'],
+  rewards: ['rewards'],
+};
+const pagePaths = {
+  parts: ['/orders'],
+  procurement: [
+    '/procurement/demands',
+    '/procurement/discovery',
+    '/procurement/discovery?view=aggregations&cursor=next&ctx=abcdefghijklmnop',
+  ],
+  rfq: [
+    '/procurement/discovery?view=buyer&cursor=next&ctx=abcdefghijklmnop',
+    '/procurement/discovery?view=supplier&cursor=next&ctx=abcdefghijklmnop',
+  ],
+  inventory: ['/inventory'],
+  rewards: ['/rewards'],
+};
 const host = '127.0.0.1';
 const secret = () => randomBytes(32).toString('hex');
 
@@ -180,7 +196,13 @@ async function gatewayFixture(t, env) {
   return { requests, headers: { authorization: 'Bearer ' + token } };
 }
 
-async function probe(app, port, gateway, webOrigin, partsOnly) {
+async function probe(app, port, gateway, webOrigin, modules) {
+  const enabled = [];
+  const disabled = [];
+  for (const [name, paths] of Object.entries(app === 'web' ? pagePaths : apiPaths)) {
+    const target = modules.includes(name) ? enabled : disabled;
+    target.push(...paths);
+  }
   const get = (path, headers) => {
     const url = 'http://' + host + ':' + port + path;
     const signal = AbortSignal.timeout(5000);
@@ -190,8 +212,6 @@ async function probe(app, port, gateway, webOrigin, partsOnly) {
       : credentialFetch(url, { headers, signal });
   };
   if (app === 'api-gateway') {
-    const disabled = ['warehouses', 'rewards', ...(partsOnly ? procurementApi : [])];
-    const enabled = ['orders', ...(partsOnly ? [] : procurementApi)];
     for (const path of [...enabled, ...disabled]) {
       const response = await get('/v1/' + path);
       assert.equal(response.status, 401, path);
@@ -209,7 +229,7 @@ async function probe(app, port, gateway, webOrigin, partsOnly) {
       const response = await get('/v1/' + path, gateway.headers);
       assert.equal(response.status, 403, path);
       assert.equal((await response.json()).code, 'FORBIDDEN');
-      assert.equal(gateway.requests.length, 0);
+      assert.equal(gateway.requests.length, 0, path);
     }
     for (const path of enabled) {
       const response = await get('/v1/' + path, gateway.headers);
@@ -225,7 +245,7 @@ async function probe(app, port, gateway, webOrigin, partsOnly) {
   assert.equal(app, 'web');
   // The preload binds an ephemeral internal port distinct from WEB_PUBLIC_ORIGIN.
   const login = new URL('/login', webOrigin);
-  for (const path of ['/orders', ...(partsOnly ? [] : procurementPages)]) {
+  for (const path of enabled) {
     const response = await get(path);
     assert.equal(response.status, 307, path);
     const location = new URL(response.headers.get('location'), webOrigin);
@@ -234,18 +254,20 @@ async function probe(app, port, gateway, webOrigin, partsOnly) {
     assert.equal(location.href, login.href, path);
     await response.body?.cancel();
   }
-  for (const path of ['/inventory', '/rewards', ...(partsOnly ? procurementPages : [])]) {
+  for (const path of disabled) {
     const response = await get(path);
     assert.equal(response.status, 404, path);
     assert.equal(response.headers.has('location'), false, path);
-    assert.match(response.headers.get('cache-control'), /(?:^|,)\s*no-store\s*(?:,|$)/i, path);
+    const cacheControl = response.headers.get('cache-control');
+    assert.match(cacheControl, /(?:^|,)\s*private\s*(?:,|$)/i, path);
+    assert.match(cacheControl, /(?:^|,)\s*no-store\s*(?:,|$)/i, path);
     const html = await response.text();
     assert.match(html, /dir="rtl"/);
     assert.match(html, /صفحه پیدا نشد/);
   }
 }
 
-async function boot(t, app, port, db, { runtime, profile, partsOnly }) {
+async function boot(t, app, port, db, { runtime, profile, modules }) {
   const cwd = realpathSync(join(runtime, app));
   assert.equal(cwd, join(runtime, app));
   checkDependencies(app, cwd);
@@ -307,7 +329,7 @@ async function boot(t, app, port, db, { runtime, profile, partsOnly }) {
           !app.endsWith('-service'),
           'Service accepted traffic without database verification',
         );
-        await probe(app, event.port, gateway, env.WEB_PUBLIC_ORIGIN, partsOnly);
+        await probe(app, event.port, gateway, env.WEB_PUBLIC_ORIGIN, modules);
         listening = true;
         child.kill('SIGTERM');
       }
@@ -352,9 +374,8 @@ async function smoke(t, rootVariable, modules) {
         runtime.startsWith(join(workspace, 'build') + sep)),
     'Use a bundle outside the workspace',
   );
-  const partsOnly = !modules.includes('procurement');
   const profile = JSON.stringify({ provinceId: 'sample', modules });
-  const selected = services.filter((name) => !partsOnly || name !== 'procurement');
+  const selected = services.filter((name) => name !== 'procurement' || modules.includes(name));
   const apps = ['web', 'api-gateway', ...selected.map((name) => name + '-service')];
   assert.deepEqual(readdirSync(runtime).sort(), [...apps].sort());
   const db = { connections: 0, port: 0 };
@@ -372,12 +393,22 @@ async function smoke(t, rootVariable, modules) {
   t.after(() => unavailable.close());
   for (const app of apps)
     await t.test(app, (child) =>
-      boot(child, app, unavailable.address().port, db, { runtime, profile, partsOnly }),
+      boot(child, app, unavailable.address().port, db, { runtime, profile, modules }),
     );
 }
 
 test('relocated production province deployment with full purchasing', (t) =>
   smoke(t, fullRoot, ['parts', 'procurement', 'rfq']));
+
+test(
+  'relocated production province deployment with parts and procurement without RFQ',
+  {
+    skip:
+      process.env[procurementRoot] === undefined &&
+      `Set ${procurementRoot} for procurement without RFQ coverage`,
+  },
+  (t) => smoke(t, procurementRoot, ['parts', 'procurement']),
+);
 
 test(
   'relocated production province deployment with parts only',
