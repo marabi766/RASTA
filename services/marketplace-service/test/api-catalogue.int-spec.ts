@@ -531,6 +531,52 @@ describe('catalogue API', () => {
       expect(found.offers.length).toBeGreaterThan(0);
     });
 
+    it.each([
+      ['B_12', 'BX12'],
+      ['B%12', 'BXYZ12'],
+      ['B\\12', 'B12'],
+    ])('matches %s literally before ranking and limiting, excluding %s', async (q, decoy) => {
+      const category = sku();
+      const list = async (
+        code: string,
+        unitPriceMinor: string,
+        visible = true,
+      ): Promise<string> => {
+        const product = await createProduct(supplierOrg, { category, name: `قطعه مدل ${code}-A` });
+        expect(product.status).toBe(201);
+        const offer = await publish(product.body.id, supplierOrg, {
+          unitPriceMinor,
+          publish: visible,
+        });
+        expect(offer.status).toBe(201);
+        return String(product.body.id);
+      };
+
+      // Both a wildcard hit and a private offer would displace the real minimum.
+      await list(decoy, '1');
+      await list(q, '2', false);
+      const expensive = await list(q, '400000');
+      const cheap = await list(q.toLowerCase(), '300000');
+      const draft = await publish(expensive, otherSupplierOrg, {
+        unitPriceMinor: '3',
+        publish: false,
+      });
+      expect(draft.status).toBe(201);
+
+      const search = (limit: number) =>
+        request(http)
+          .get('/v1/products')
+          .query({ q, category, sort: 'PRICE_ASC', limit })
+          .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+          .expect(200);
+      const expected = [
+        { id: cheap, offers: [{ unitPriceMinor: '300000' }] },
+        { id: expensive, offers: [{ unitPriceMinor: '400000' }] },
+      ];
+      expect((await search(1)).body.items).toMatchObject(expected.slice(0, 1));
+      expect((await search(4)).body.items).toMatchObject(expected);
+    });
+
     it('filters by category', async () => {
       const product = await createProduct(supplierOrg, { category: 'LUBRICANTS' });
       await publish(product.body.id);

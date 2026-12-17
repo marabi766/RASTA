@@ -8,7 +8,7 @@ import { searchProductsQuerySchema } from './dto';
 const activeProduct = { id: 'A', kind: 'GOOD', status: 'ACTIVE' };
 const published = { productId: 'A', status: 'PUBLISHED' };
 
-function catalogue() {
+function catalogue(q = 'واشر') {
   const $queryRaw = jest.fn();
   const findMany = jest.fn();
   const tx = {
@@ -48,7 +48,7 @@ function catalogue() {
         service.searchProducts(
           searchProductsQuerySchema.parse({
             sort,
-            q: 'واشر',
+            q,
             category: 'PARTS',
             limit: '2',
           }),
@@ -114,6 +114,19 @@ describe('catalogue ranking', () => {
     $queryRaw.mockResolvedValue([{ productId: 'A' }]);
     findMany.mockResolvedValue([row]);
     await expect(search()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  });
+
+  it('binds the same literal substring for supplier discovery and product ranking', async () => {
+    const { search, candidates, $queryRaw } = catalogue('B_12%\\A_\\');
+    $queryRaw.mockResolvedValue([]);
+
+    await search();
+
+    for (const query of [candidates, $queryRaw]) {
+      const { sql, values } = query.mock.calls[0][0];
+      expect(sql).toContain('p.search_text ILIKE ?');
+      expect(values[1]).toBe('%B\\_12\\%\\\\A\\_\\\\%');
+    }
   });
 
   it.each([
