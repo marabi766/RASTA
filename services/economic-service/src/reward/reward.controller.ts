@@ -387,15 +387,35 @@ export class RewardController {
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @ApiOperation({
     summary: 'Reward rules that could apply to this organization',
-    description: 'Platform-wide rules and this organization own.',
+    description: 'Platform-wide rules and rules for the current organization.',
+  })
+  @ApiOkResponse({
+    schema: {
+      type: 'object',
+      required: ['items', 'orderRuleCreationAvailable'],
+      properties: {
+        items: { type: 'array', items: { type: 'object' } },
+        orderRuleCreationAvailable: {
+          type: 'boolean',
+          description:
+            'Whether the service accepts ORDER_COMPLETED rule creation, even for inactive rules. SYSTEM_ADMIN is still required.',
+        },
+      },
+    },
   })
   async listRules(
     @Query(zodPipe(listRewardRulesQuerySchema)) query: ListRewardRulesQuery,
-  ): Promise<{ items: ReturnType<typeof toRewardRuleView>[] }> {
+  ): Promise<{
+    items: ReturnType<typeof toRewardRuleView>[];
+    orderRuleCreationAvailable: boolean;
+  }> {
     this.assertAccess();
     const rows = await this.rewards.listRules(query.triggerEvent);
     assertVisibleRewardRules(rows, query.triggerEvent);
-    return { items: rows.map(toRewardRuleView) };
+    return {
+      items: rows.map(toRewardRuleView),
+      orderRuleCreationAvailable: this.rewards.orderRuleCreationAvailable,
+    };
   }
 
   @Post('rules')
