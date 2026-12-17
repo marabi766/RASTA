@@ -4,14 +4,20 @@ import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
 import type { IdempotencyKey, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { criteriaDigest, type Criterion } from '../rfq/dto';
+import { readQualification, recordQualification } from '../rfq/qualification-record';
+import { initializeScoring, inspectEvaluation, recordScoring } from '../rfq/scoring-record';
 import { freezeEvaluation } from '../rfq/evaluation-record';
 import { EnvKekProvider } from '../rfq/key-provider';
-import { writeOpeningProof } from '../rfq/opening-proof';
+import { type openingBids, writeOpeningProof } from '../rfq/opening-proof';
 import { bindSelection, type SelectionBinding, type SelectionEvidence } from './selection';
 
 const organizationId = 'ORG_' + '1'.repeat(26);
 const rfqId = 'RFQ_' + '2'.repeat(26);
 const openedAt = new Date('2031-02-01T12:00:00Z');
+const criteria: Criterion[] = [
+  { code: 'fit', label: 'تناسب', scoringMethod: 'MANUAL_SCORE', weightBp: 10000, maxScore: 10 },
+];
 const rfq = {
   organizationId,
   id: rfqId,
@@ -22,9 +28,10 @@ const rfq = {
   cancelledAt: null,
   updatedAt: new Date('2031-02-02T12:00:00Z'),
   kekId: 'v1',
-  criteriaDigest: 'a'.repeat(64),
+  criteriaDigest: criteriaDigest(criteria),
+  criteriaCount: criteria.length,
 } as Rfq;
-function bid(digit: string): SelectionEvidence['bids'][number] {
+function bid(digit: string): Awaited<ReturnType<typeof openingBids>>[number] {
   return {
     organizationId,
     rfqId,
@@ -43,6 +50,9 @@ const withdrawn = { ...bid('6'), status: 'WITHDRAWN', withdrawnAt: openedAt };
 const bids = [first, second, rejected, withdrawn];
 const freezer = { userId: 'USR_FREEZER', issuer: 'issuer', subject: 'freezer' };
 const scorer = { userId: 'USR_SCORER', issuer: 'issuer', subject: 'scorer' };
+const qualifier = { userId: 'USR_QUALIFIER', subject: 'qualifier' };
+const disqualifier = { userId: 'USR_REJECT', subject: 'reject' };
+const recused = { userId: 'USR_RECUSED', subject: 'recused' };
 const buyer = {
   requestId: 'request',
   correlationId: 'correlation',
@@ -62,18 +72,78 @@ const live = { asOf: rfq.updatedAt.toISOString(), memberships: [membership] };
 const conflict = { status: 403, details: [{ code: 'CONFLICT_OF_INTEREST' }] };
 const reasonRequired = { status: 422, details: [{ code: 'JUSTIFICATION_REQUIRED' }] };
 
+type Filter = string | { in: string[] };
+type Query = { where: { organizationId: string; endpoint: Filter; key?: Filter } };
+
+function matches(filter: Filter, value: string): boolean {
+  return typeof filter === 'string' ? filter === value : filter.in.includes(value);
+}
+
+// Keep the signed evidence produced by the real writers. Matrix reads get no write methods.
+function evidenceStore() {
+  const rows: IdempotencyKey[] = [];
+  const findMany = jest.fn(async ({ where }: Query): Promise<IdempotencyKey[]> => {
+    expect(where.organizationId).toBe(rfq.organizationId);
+    return rows.filter(
+      (row) =>
+        row.organizationId === where.organizationId &&
+        matches(where.endpoint, row.endpoint) &&
+        (where.key === undefined || matches(where.key, row.key)),
+    );
+  });
+  const reader = {
+    quotation: { findMany: jest.fn().mockResolvedValue(bids) },
+    rfqCriterion: {
+      findMany: async ({ where }: { where: unknown }) => {
+        expect(where).toEqual({ organizationId: rfq.organizationId, rfqId: rfq.id });
+        return criteria;
+      },
+    },
+    idempotencyKey: { findMany },
+  };
+  const writer = {
+    ...reader,
+    idempotencyKey: {
+      findMany,
+      findFirst: async (query: Query) => (await findMany(query))[0] ?? null,
+      createMany: async ({ data }: { data: IdempotencyKey[] }) => {
+        rows.push(...data);
+        return { count: data.length };
+      },
+      create: jest.fn(
+        async ({ data }: { data: IdempotencyKey }): Promise<IdempotencyKey | null> => {
+          rows.push(data);
+          return { ...data };
+        },
+      ),
+      updateMany: async ({
+        where,
+        data,
+      }: {
+        where: Pick<
+          IdempotencyKey,
+          'organizationId' | 'endpoint' | 'key' | 'requestHash' | 'state'
+        >;
+        data: Pick<IdempotencyKey, 'requestHash' | 'responseBody'>;
+      }) => {
+        const heads = (await findMany({ where })).filter(
+          (row) => row.requestHash === where.requestHash && row.state === where.state,
+        );
+        for (const head of heads) Object.assign(head, data);
+        return { count: heads.length };
+      },
+    },
+  };
+  return {
+    records: rows,
+    writer: writer as unknown as ExtendedPrismaClient,
+    findMany,
+    readBids: reader.quotation.findMany,
+  };
+}
 async function fixture(tied = false) {
   const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
-  const records: IdempotencyKey[] = [];
-  const writer = {
-    idempotencyKey: {
-      create: async ({ data }: { data: IdempotencyKey }) => {
-        records.push(data);
-        return data;
-      },
-      createMany: async ({ data }: { data: IdempotencyKey[] }) => ({ count: data.length }),
-    },
-  } as unknown as ExtendedPrismaClient;
+  const { records, writer, findMany, readBids } = evidenceStore();
   const proposal = {
     rfqId,
     version: 2,
@@ -119,28 +189,78 @@ async function fixture(tied = false) {
       bids,
     },
   );
-  const matrixDigest = await freezeEvaluation(writer, keys, rfq, openedAt, freezer.userId, [
-    { quotationId: first.id, totalScaled: '100', rank: 1, tied },
-    { quotationId: second.id, totalScaled: tied ? '100' : '90', rank: tied ? 1 : 2, tied },
-  ]);
-
-  type Scope = Pick<IdempotencyKey, 'organizationId' | 'endpoint' | 'key'>;
-  const findMany = jest.fn(({ where }: { where: Scope }) =>
-    records.filter(
-      (row) =>
-        row.organizationId === where.organizationId &&
-        row.endpoint === where.endpoint &&
-        row.key === where.key,
+  const opening = { ...rfq, version: 3, status: 'EVALUATING', updatedAt: openedAt };
+  const standing = [first, second, rejected];
+  for (const item of standing) {
+    const state = await readQualification(writer, keys, opening, item);
+    if (state.decision) throw Error('Expected pending bid');
+    const quotationId = item.id;
+    const actor = item === rejected ? disqualifier : qualifier;
+    const actorId = actor.userId;
+    await runWithContext({ ...buyer, ...actor }, () =>
+      recordQualification(
+        writer,
+        keys,
+        opening,
+        item,
+        {
+          actorId,
+          command:
+            item === rejected
+              ? { kind: 'QUALIFICATION', quotationId, qualified: false, reasonCode: 'OTHER' }
+              : { kind: 'QUALIFICATION', quotationId, qualified: true },
+          eligibleAsOf: item === rejected ? null : openedAt.toISOString(),
+        },
+        openedAt,
+        state.pendingHash,
+      ),
+    );
+    if (item === rejected) continue;
+    await initializeScoring(writer, keys, opening, item, { actorId, at: openedAt });
+    await runWithContext({ ...buyer, ...scorer }, () =>
+      recordScoring(
+        writer,
+        keys,
+        opening,
+        item,
+        {
+          kind: 'SCORE',
+          quotationId,
+          criterionCode: 'fit',
+          scoreScaled: item === first || tied ? 100 : 90,
+        },
+        async () => openedAt,
+      ),
+    );
+  }
+  const priorHead = {
+    ...records.find((r) => r.key === second.id && r.endpoint.includes('scoring-head'))!,
+  };
+  await runWithContext({ ...buyer, ...recused }, () =>
+    recordScoring(
+      writer,
+      keys,
+      opening,
+      second,
+      { kind: 'RECUSAL', quotationId: second.id, reasonCode: 'OTHER' },
+      async () => openedAt,
     ),
   );
-  const reader = {
-    idempotencyKey: { findMany, findFirst: (query: { where: Scope }) => findMany(query)[0] },
-  } as unknown as ExtendedPrismaClient;
-  const evidence: SelectionEvidence = {
-    bids,
-    evaluators: [freezer, scorer],
-    live,
-  };
+  const recusal = records.at(-1)!;
+  const matrixDigest = await runWithContext({ ...buyer, ...freezer }, async () => {
+    const { matrix, evidenceDigest } = await inspectEvaluation(writer, keys, opening, standing);
+    return freezeEvaluation(
+      writer,
+      keys,
+      rfq,
+      openedAt,
+      freezer.userId,
+      matrix.rows,
+      evidenceDigest,
+    );
+  });
+  findMany.mockClear();
+  const evidence: SelectionEvidence = { live };
   const env = loadProcurementEnv({
     KAFKA_BROKERS: 'localhost:9092',
     OIDC_ISSUER_URL: 'http://localhost:8080/realms/rasta',
@@ -157,20 +277,43 @@ async function fixture(tied = false) {
     options: {
       context?: Partial<typeof buyer>;
       evidence?: Partial<SelectionEvidence>;
+      bids?: typeof bids;
       rfq?: Partial<Rfq>;
     } = {},
   ): Promise<SelectionBinding> {
+    readBids.mockResolvedValue(options.bids ?? bids);
     return runWithContext({ ...buyer, ...options.context }, () =>
       bindSelection(
-        reader,
-        { keys, env, access, clock },
-        { ...rfq, ...options.rfq },
+        writer,
+        {
+          keys,
+          env,
+          access,
+          clock,
+          repository: {
+            lockRfq: async (tx, org, id) => {
+              expect(tx).toBe(writer);
+              expect(id).toBe(rfqId);
+              return org === organizationId ? { ...rfq, ...options.rfq } : null;
+            },
+          },
+        },
+        rfqId,
         { ...evidence, ...options.evidence },
         command,
       ),
     );
   }
-  return { select, env, matrixDigest, findMany, receipt: records[2]! };
+  return {
+    select,
+    env,
+    matrixDigest,
+    findMany,
+    receipt: records.at(-1)!,
+    records,
+    priorHead,
+    recusal,
+  };
 }
 
 describe('ADR-070 selection', () => {
@@ -215,6 +358,8 @@ describe('ADR-070 selection', () => {
 
   it.each([
     { quantity: 1 },
+    { evaluators: [] },
+    { evaluatorIds: [] },
     { quotations: [first.id, second.id] },
     { quotationId: [first.id, second.id] },
     { rank: 1 },
@@ -237,9 +382,9 @@ describe('ADR-070 selection', () => {
       { organizationId: second.supplierOrganizationId },
       { rfqId: 'RFQ_' + '8'.repeat(26) },
     ]) {
-      await expect(
-        f.select(choice, { evidence: { bids: [{ ...first, ...foreign }] } }),
-      ).rejects.toMatchObject({ status: 404 });
+      await expect(f.select(choice, { bids: [{ ...first, ...foreign }] })).rejects.toMatchObject({
+        status: 404,
+      });
     }
     expect(f.findMany).not.toHaveBeenCalled();
     await expect(f.select({ ...choice, quotationId: bid('9').id })).rejects.toMatchObject({
@@ -259,14 +404,60 @@ describe('ADR-070 selection', () => {
 
   it('rejects the freezer, scorer aliases and missing or ambiguous evaluator evidence', async () => {
     const { select, env } = await fixture();
-    for (const context of [freezer, scorer, { subject: scorer.subject }])
+    for (const context of [
+      freezer,
+      scorer,
+      qualifier,
+      disqualifier,
+      recused,
+      { subject: scorer.subject },
+      { subject: recused.subject },
+      { subject: freezer.userId },
+      { userId: qualifier.subject },
+      { issuer: 'other' },
+      { subject: '' },
+    ])
       await expect(select(choice, { context })).rejects.toMatchObject(conflict);
-    for (const evaluators of [[], [scorer], [freezer, { ...scorer, issuer: null }]])
-      await expect(select(choice, { evidence: { evaluators } })).rejects.toMatchObject(conflict);
     env.PROCUREMENT_COI_RULES = [];
     await expect(select(choice, { context: freezer })).resolves.toMatchObject({
       quotationId: first.id,
     });
+  });
+
+  it.each(['qualification:v1', 'evaluation:v1'])(
+    'rejects an altered signed identity on %s',
+    async (endpoint) => {
+      const { select, records } = await fixture();
+      const record = records.find(
+        (r) =>
+          r.endpoint.includes(endpoint) && (endpoint === 'evaluation:v1' || r.key === rejected.id),
+      )!;
+      const body = record.responseBody as { identity: { subject: string } };
+      body.identity.subject = '0'.repeat(64);
+      await expect(select(choice)).rejects.toThrow(
+        /Invalid (qualification record|frozen evaluation)/,
+      );
+    },
+  );
+
+  it('rejects missing evidence and a rollback to a valid pre-recusal head with identical ranks', async () => {
+    const { select, records, priorHead, recusal } = await fixture();
+    records.splice(records.indexOf(recusal), 1);
+    await expect(select(choice)).rejects.toThrow('Invalid scoring history');
+    Object.assign(
+      records.find((r) => r.endpoint === priorHead.endpoint && r.key === priorHead.key)!,
+      priorHead,
+    );
+    await expect(select(choice)).rejects.toMatchObject({ status: 409 });
+  });
+
+  it('rejects a missing qualification even on a different disqualified quotation', async () => {
+    const { select, records } = await fixture();
+    records.splice(
+      records.findIndex((r) => r.key === rejected.id && r.endpoint.includes('qualification:v1')),
+      1,
+    );
+    await expect(select(choice)).rejects.toThrow();
   });
 
   it('blocks token and live bidder conflicts including withdrawals regardless of evaluator policy', async () => {
@@ -336,7 +527,7 @@ describe('ADR-070 selection', () => {
       [{ ...first, revision: 3 }, second, rejected, withdrawn],
       bids.slice(0, -1),
     ])
-      await expect(select(choice, { evidence: { bids: changed } })).rejects.toMatchObject({
+      await expect(select(choice, { bids: changed })).rejects.toMatchObject({
         status: 409,
       });
     receipt.requestHash = 'tampered';

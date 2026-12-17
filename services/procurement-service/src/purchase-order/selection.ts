@@ -1,22 +1,18 @@
+import { isDeepStrictEqual } from 'node:util';
 import { plainText } from '@rasta/contracts';
-import {
-  codePointLength,
-  compareActors,
-  currentActor,
-  getContext,
-  RastaError,
-  type ActorIdentity,
-} from '@rasta/nest-common';
+import { codePointLength, currentActor, getContext, RastaError } from '@rasta/nest-common';
 import type { ProcurementAccess } from '../access/access';
 import { MAX_INVITEES_LIMIT, type ProcurementEnv } from '../config/env';
-import type { Quotation, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { canonicalText } from '../quotation/dto';
 import { rfqViewSchema } from '../rfq/dto';
 import { frozenEvaluation } from '../rfq/evaluation-record';
+import { distinctFromSelector } from '../rfq/evaluator-identity';
+import type { RfqRepository } from '../rfq/rfq.repository';
+import { inspectEvaluation } from '../rfq/scoring-record';
 import type { RfqKeyProvider } from '../rfq/key-provider';
 import { assertFreshMemberships, type OpeningMemberships } from '../rfq/opening-memberships.client';
-import { confirmsEvaluation, type OpeningSnapshot } from '../rfq/opening-proof';
+import { confirmsEvaluation, openingBids } from '../rfq/opening-proof';
 import { evaluateSchema, qualificationResultSchema } from '../rfq/qualification.dto';
 import type { DatabaseClock } from '../shared/clock';
 import { ruleRefusal } from '../shared/refusal';
@@ -31,8 +27,8 @@ const selectionSchema = evaluateSchema.extend({
   ).optional(),
 });
 
-type Bid = OpeningSnapshot['bids'][number] & Pick<Quotation, 'organizationId' | 'rfqId'>;
 interface SelectionDependencies {
+  readonly repository: Pick<RfqRepository, 'lockRfq'>;
   readonly keys: RfqKeyProvider;
   readonly env: ProcurementEnv;
   readonly access: ProcurementAccess;
@@ -40,10 +36,7 @@ interface SelectionDependencies {
 }
 
 export interface SelectionEvidence {
-  readonly bids: readonly Bid[];
   readonly live: Awaited<ReturnType<OpeningMemberships['read']>>;
-  /** Verified participants for this RFQ, including qualification, scoring, recusal and freeze. */
-  readonly evaluators: readonly ActorIdentity[];
 }
 
 export type SelectionBinding = Readonly<{
@@ -69,23 +62,27 @@ function conflict(): never {
 }
 
 /**
- * ADR-070 §6. The authorized buyer service supplies locked RFQ data, all bids in opening
- * order and fresh server-side identity evidence. Only command comes from the requester.
+ * ADR-070 §6. The authorized buyer service supplies a transaction and fresh server-side identity evidence. Only command comes from the requester.
  * Buyer read access is a prerequisite. The caller must enforce selection permission.
  * This binding grants no approval, price access or authority to issue an order.
  */
 export async function bindSelection(
   tx: ExtendedPrismaClient,
-  { keys, env, access, clock }: SelectionDependencies,
-  rfq: Rfq,
+  { keys, env, access, clock, repository }: SelectionDependencies,
+  rfqId: string,
   evidence: SelectionEvidence,
   command: unknown,
 ): Promise<SelectionBinding> {
   const context = getContext();
-  if (context.organizationId !== rfq.organizationId) throw RastaError.notFound('Rfq');
   access.assertRfqBuyerReader();
   const selector = currentActor({ requirePlatformUserId: true });
-  const { bids, evaluators, live } = evidence;
+  const { live } = evidence;
+  if (!context.organizationId) throw RastaError.notFound('Rfq');
+  if (typeof tx.$transaction === 'function')
+    throw RastaError.internal('Selection requires a transaction');
+  const rfq = await repository.lockRfq(tx, context.organizationId, rfqId);
+  if (!rfq || rfq.organizationId !== context.organizationId || rfq.id !== rfqId)
+    throw RastaError.notFound('Rfq');
   assertFreshMemberships(live.asOf, await clock.now(tx), env);
   access.assertRfqBuyerRole(
     {
@@ -106,10 +103,16 @@ export async function bindSelection(
   )
     throw new RastaError('CONFLICT', 'Selection requires an evaluated RFQ');
 
+  const bids = await openingBids(tx, rfq);
   if (bids.some((bid) => bid.organizationId !== rfq.organizationId || bid.rfqId !== rfq.id))
     throw RastaError.notFound('Rfq');
   const frozen = await frozenEvaluation(tx, keys, rfq);
-  const opening = { ...rfq, version: rfq.version - 1, updatedAt: new Date(frozen.openedAt) };
+  const opening = {
+    ...rfq,
+    status: 'EVALUATING',
+    version: rfq.version - 1,
+    updatedAt: new Date(frozen.openedAt),
+  };
   if (bids.length > MAX_INVITEES_LIMIT || !(await confirmsEvaluation(tx, keys, opening, bids)))
     throw new RastaError('CONFLICT', 'Selection requires verified opening evidence');
 
@@ -119,16 +122,34 @@ export async function bindSelection(
     ...live.memberships.map((m) => m.organizationId),
   ]);
   if (bids.some((bid) => organizations.has(bid.supplierOrganizationId))) conflict();
+  const checkSelector = env.PROCUREMENT_COI_RULES.includes('SELECTOR_NOT_EVALUATOR');
   if (
-    env.PROCUREMENT_COI_RULES.includes('SELECTOR_NOT_EVALUATOR') &&
-    (!evaluators.some((actor) => actor.userId === frozen.actorId) ||
-      evaluators.some((actor) => compareActors(selector, actor) !== 'DISTINCT'))
+    checkSelector &&
+    (!selector.issuer?.trim() ||
+      !selector.subject?.trim() ||
+      !distinctFromSelector(keys, rfq, frozen))
   )
     conflict();
 
+  const verified = await inspectEvaluation(
+    tx,
+    keys,
+    opening,
+    bids.filter((bid) => bid.status === 'SUBMITTED' && bid.withdrawnAt === null),
+    checkSelector,
+  );
+  if (
+    !verified.matrix.ready ||
+    verified.evidenceDigest !== frozen.evidenceDigest ||
+    !isDeepStrictEqual(verified.matrix.rows, frozen.rows)
+  )
+    throw new RastaError('CONFLICT', 'Selection requires complete evaluation evidence');
+  if (verified.selectorConflict) conflict();
+  assertFreshMemberships(live.asOf, await clock.now(tx), env);
+
   const bid = bids.find((item) => item.id === quotationId);
   if (!bid) throw RastaError.notFound('Quotation');
-  // The frozen matrix contains only qualified bids. Never rank anew or infer a winner.
+  // The frozen matrix contains only qualified bids. Only the frozen rank may be bound.
   const row = frozen.rows.find((item) => item.quotationId === quotationId);
   if (!row || bid.status !== 'SUBMITTED' || bid.withdrawnAt !== null)
     throw ruleRefusal('Quotation is not qualified', 'qualification', ['QUOTATION_NOT_QUALIFIED']);

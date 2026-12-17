@@ -6,6 +6,7 @@ import { canonicalize, SealingError } from '@rasta/sealing';
 import { z } from 'zod';
 import type { IdempotencyKey, Quotation, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { evaluatorIdentity, evaluatorIdentitySchema } from './evaluator-identity';
 import type { RfqKeyProvider } from './key-provider';
 import {
   qualificationSchema,
@@ -20,6 +21,8 @@ export type OpenBid = Pick<
 const permanent = new Date('9999-12-31T23:59:59.999Z');
 const recorded = z.strictObject({
   actorId: z.string().min(1),
+  // Older receipts remain readable for replay but cannot prove selector separation.
+  identity: evaluatorIdentitySchema.optional(),
   command: qualificationSchema,
   eligibleAsOf: z.string().check(isoDateTime()).nullable(),
 });
@@ -218,13 +221,15 @@ export async function recordQualification(
   keys: RfqKeyProvider,
   rfq: Rfq,
   bid: OpenBid,
-  body: Recorded,
+  decision: Omit<Recorded, 'identity'>,
   at: Date,
   pendingHash: string,
 ): Promise<QualificationResult> {
+  let body: typeof decision & { identity: ReturnType<typeof evaluatorIdentity> };
   let requestHash: string;
   let headHash: string;
   try {
+    body = { ...decision, identity: evaluatorIdentity(keys, rfq, decision.actorId) };
     requestHash = keys.requestDigest(
       { organizationId: rfq.organizationId, userId: body.actorId },
       binding(rfq, bid, body, at),

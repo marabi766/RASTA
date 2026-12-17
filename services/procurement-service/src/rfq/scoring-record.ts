@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { currentActor, RastaError } from '@rasta/nest-common';
+import { compareActors, currentActor, RastaError } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
 import { z } from 'zod';
 import type { IdempotencyKey, Rfq } from '../generated/prisma';
@@ -8,6 +8,7 @@ import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { RequestHasher } from '../shared/idempotency';
 import { ruleRefusal } from '../shared/refusal';
 import { criteriaDigest, issueRfqSchema, type Criterion } from './dto';
+import { distinctFromSelector } from './evaluator-identity';
 import type { RfqKeyProvider } from './key-provider';
 import { readQualification, readQualifications, type OpenBid } from './qualification-record';
 import {
@@ -59,13 +60,13 @@ function fingerprint(bid: OpenBid, value: string): string {
     .digest('hex');
 }
 
-function evaluator(bid: OpenBid, body: RecordBody): Evaluator {
+function evaluator(bid: OpenBid, body: Omit<RecordBody, 'command'>): Evaluator {
   return { userId: fingerprint(bid, body.actorId), issuer: body.issuer, subject: body.subject };
 }
 
 function scoringIdentity(bid: OpenBid): Omit<RecordBody, 'command'> {
   const { userId, issuer, subject } = currentActor({ requirePlatformUserId: true });
-  if (!issuer || !subject)
+  if (!issuer?.trim() || !subject?.trim())
     throw ruleRefusal('Unknown evaluator identity', 'qualification', ['ACTOR_IDENTITY_UNKNOWN']);
   return {
     actorId: userId,
@@ -371,6 +372,20 @@ export async function evaluationMatrix(
   rfq: Rfq,
   bids: readonly OpenBid[],
 ): Promise<EvaluationMatrix> {
+  return (await inspectEvaluation(tx, keys, rfq, bids)).matrix;
+}
+
+// Bind decisions and authenticated scoring heads, including revisions and recusals
+// that do not affect rank. Never expose this commitment or conflict state via the matrix API.
+export async function inspectEvaluation(
+  tx: ExtendedPrismaClient,
+  keys: RfqKeyProvider,
+  rfq: Rfq,
+  bids: readonly OpenBid[],
+  checkSelector = false,
+): Promise<{ matrix: EvaluationMatrix; evidenceDigest: string; selectorConflict: boolean }> {
+  const historyDigest = createHash('sha256');
+  let selectorConflict = false;
   const criteria = await frozenCriteria(tx, rfq);
   const qualifications = await readQualifications(tx, keys, rfq, bids);
   const heads = new Map<string, IdempotencyKey>();
@@ -408,13 +423,23 @@ export async function evaluationMatrix(
   } of qualifications) {
     const head = heads.get(bid.id);
     const rows = scores.get(scope(rfq, bid).endpoint) ?? [];
+    if (decision) {
+      historyDigest.update(canonicalize([bid.id, { ...decision, at: decision.at.toISOString() }]));
+      if (checkSelector && !distinctFromSelector(keys, rfq, decision)) selectorConflict = true;
+    }
     if (!decision?.command.qualified) {
       if (head || rows.length) throw RastaError.internal('Unexpected scoring history');
       if (!decision) pending = true;
       continue;
     }
     qualified++;
-    const { entries } = verifyHistory(keys, rfq, bid, decision, rows, head);
+    const { entries, headHash } = verifyHistory(keys, rfq, bid, decision, rows, head);
+    historyDigest.update(canonicalize([bid.id, headHash]));
+    if (checkSelector) {
+      const selector = evaluator(bid, scoringIdentity(bid));
+      if (entries.some((entry) => compareActors(selector, evaluator(bid, entry)) !== 'DISTINCT'))
+        selectorConflict = true;
+    }
     const progress = ownProgress(bid, entries);
     if (progress) ownScoring.push(progress);
     const total = weightedTotal(
@@ -431,7 +456,7 @@ export async function evaluationMatrix(
       : totals.size !== qualified
         ? 'INCOMPLETE_SCORING'
         : null;
-  return {
+  const matrix: EvaluationMatrix = {
     rfqId: rfq.id,
     ready: readinessBlockedBy === null,
     readinessBlockedBy,
@@ -442,4 +467,5 @@ export async function evaluationMatrix(
       return { quotationId, totalScaled: total.toString(), ...rank };
     }),
   };
+  return { matrix, evidenceDigest: historyDigest.digest('hex'), selectorConflict };
 }

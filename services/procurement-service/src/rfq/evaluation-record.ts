@@ -6,6 +6,7 @@ import { canonicalize, SealingError } from '@rasta/sealing';
 import { z } from 'zod';
 import type { IdempotencyKey, Rfq } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
+import { evaluatorIdentity, evaluatorIdentitySchema } from './evaluator-identity';
 import type { RfqKeyProvider } from './key-provider';
 import { evaluationMatrixSchema, type EvaluationMatrix } from './qualification.dto';
 
@@ -13,6 +14,12 @@ const permanent = new Date('9999-12-31T23:59:59.999Z');
 const snapshot = z.strictObject({
   openedAt: z.string().check(isoDateTime()),
   actorId: z.string().min(1),
+  // Older receipts remain readable for replay but cannot prove selector separation.
+  identity: evaluatorIdentitySchema.optional(),
+  evidenceDigest: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
   rows: evaluationMatrixSchema.shape.rows.min(1),
   matrixDigest: z.string().regex(/^[0-9a-f]{64}$/),
 });
@@ -53,10 +60,18 @@ export async function freezeEvaluation(
   openedAt: Date,
   actorId: string,
   rows: EvaluationMatrix['rows'],
+  evidenceDigest: string,
 ): Promise<string> {
   try {
     const matrixDigest = digest(keys, rfq, rows);
-    const body = { actorId, openedAt: openedAt.toISOString(), rows, matrixDigest };
+    const body = {
+      actorId,
+      identity: evaluatorIdentity(keys, rfq, actorId),
+      evidenceDigest,
+      openedAt: openedAt.toISOString(),
+      rows,
+      matrixDigest,
+    };
     const requestHash = keys.requestDigest(
       { organizationId: rfq.organizationId, userId: rfq.id },
       binding(rfq, body),
