@@ -945,7 +945,8 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
             // Exercise the actual transition, event and both compare-and-set writes.
             const writes = new DemandRepository(app.get(PrismaService));
             const updateMany = jest.fn().mockResolvedValue({ count: 1 });
-            Object.assign(client, { demandAggregation: { updateMany } });
+            const findFirst = jest.fn().mockResolvedValue(extended);
+            Object.assign(client, { demandAggregation: { updateMany, findFirst } });
             const transition = new WindowEnd(writes, app.get(EventPublisher), app.get(ENV));
             end.mockImplementation(transition.end.bind(transition));
             repo.join.mockImplementation(writes.join.bind(writes));

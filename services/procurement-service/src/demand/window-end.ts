@@ -99,19 +99,29 @@ export class WindowEnd {
     );
 
     if (outcome.command === 'extend') {
+      const previousClosesAt = window.closesAt.toISOString();
       const closesAt = extendedClosingInstant(window.closesAt, window.windowHours, outcome.windows);
+      const expected = structuredClone({
+        ...window,
+        status: outcome.to,
+        closesAt,
+        updatedAt: now,
+        extensionCount: window.extensionCount + outcome.windows,
+        version: window.version + 1,
+      } satisfies DemandAggregation);
       await this.repository.extendWindow(tx, window, closesAt, outcome.windows, now);
+      await this.verifySavedWindow(tx, window, expected);
       await this.publisher.enqueue(tx, {
-        aggregateId: window.id,
-        organizationId: window.organizationId,
-        occurredAt: now,
+        aggregateId: expected.id,
+        organizationId: expected.organizationId,
+        occurredAt: expected.updatedAt,
         eventName: 'AGGREGATION_WINDOW_EXTENDED',
         payload: {
-          ...factsOf(window),
-          previousClosesAt: window.closesAt.toISOString(),
-          closesAt: closesAt.toISOString(),
+          ...factsOf(expected),
+          previousClosesAt,
+          closesAt: expected.closesAt.toISOString(),
           windows: outcome.windows,
-          extensionCount: window.extensionCount + outcome.windows,
+          extensionCount: expected.extensionCount,
         },
       });
       return { outcome, pending: false };
@@ -136,12 +146,20 @@ export class WindowEnd {
       endDigestCounted: 0,
     } satisfies DemandAggregation);
     await this.repository.endWindow(tx, window, outcome.to, now, end);
-    const ended = await this.repository.aggregationAfter(tx, window);
+    await this.verifySavedWindow(tx, window, expected);
+    return { outcome, pending: await this.carryOn(tx, expected, expected.closedAt) };
+  }
+
+  private async verifySavedWindow(
+    tx: ExtendedPrismaClient,
+    window: DemandAggregation,
+    expected: DemandAggregation,
+  ): Promise<void> {
+    const saved = await this.repository.aggregationAfter(tx, window);
     // Cloning both sides normalizes Buffer and Prisma Uint8Array to the same byte type.
-    if (!isDeepStrictEqual(structuredClone(ended), expected)) {
+    if (!isDeepStrictEqual(structuredClone(saved), expected)) {
       throw RastaError.internal('Inconsistent demand aggregation window');
     }
-    return { outcome, pending: await this.carryOn(tx, expected, expected.closedAt) };
   }
 
   /**

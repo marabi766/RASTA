@@ -200,6 +200,61 @@ describe('the window sweeper', () => {
       ]);
     });
 
+    it('rolls back a short EXTEND write and retries the same claim exactly once', async () => {
+      const hours = 24;
+      const { harness, clock } = await api({ hours, min: 100, policy: 'EXTEND' });
+      const { organizationId, aggregationId } = await dueWindow(harness, clock, [3]);
+      const fence = 'FENCE-EXTEND-RETRY';
+      const leaseSeconds = 60;
+      const sweeps = harness.app.get(WindowSweepRepository);
+      expect(await sweeps.claimDue(500, leaseSeconds, fence)).toContainEqual({
+        id: aggregationId,
+        organizationId,
+        fence,
+      });
+      const before = await row(organizationId, aggregationId);
+      // Exactly two lengths late requires three whole lengths to get past the clock.
+      clock.set(new Date(before.closesAt.getTime() + 2 * hours * HOUR));
+      const service = harness.app.get(WindowSweepService);
+      const step = () => service.step({ organizationId, aggregationId, fence }, leaseSeconds);
+      const repository = harness.app.get(DemandRepository);
+      const extend = repository.extendWindow.bind(repository);
+      const shortWrite = jest
+        .spyOn(repository, 'extendWindow')
+        .mockImplementationOnce((tx, window, _closesAt, windows, at) =>
+          extend(tx, window, new Date(window.closesAt.getTime() + HOUR), windows, at),
+        );
+      try {
+        await expect(step()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      } finally {
+        shortWrite.mockRestore();
+      }
+      expect(await row(organizationId, aggregationId)).toEqual(before);
+      expect(await endEvents(organizationId, aggregationId)).toEqual([]);
+
+      await expect(step()).resolves.toMatchObject({ result: 'ENDED', pending: false });
+      await expect(step()).resolves.toEqual({ result: 'NOT_OWNER', pending: false });
+      const closesAt = new Date(before.closesAt.getTime() + 3 * hours * HOUR);
+      expect(await row(organizationId, aggregationId)).toMatchObject({
+        status: 'OPEN',
+        version: before.version + 1,
+        extensionCount: 3,
+        closesAt,
+        sweepFence: null,
+        sweepLeaseUntil: null,
+      });
+      expect(await endEvents(organizationId, aggregationId)).toEqual([
+        {
+          name: 'AGGREGATION_WINDOW_EXTENDED',
+          payload: expect.objectContaining({
+            closesAt: closesAt.toISOString(),
+            windows: 3,
+            extensionCount: 3,
+          }),
+        },
+      ]);
+    });
+
     it('EXTEND short of the threshold: moves it on by whole lengths past now, counted, and it stays OPEN and joinable', async () => {
       const { harness, clock } = await api({ hours: 1, min: 100, policy: 'EXTEND' });
       const w = await dueWindow(harness, clock, [3]);
