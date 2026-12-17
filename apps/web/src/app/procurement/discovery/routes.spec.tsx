@@ -4,7 +4,7 @@ import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles
 import { fetchAggregationSettings } from '@/server/aggregation-settings';
 import SettingsPage from '../aggregation-settings/page';
 import { submitAggregationSetting } from '../aggregation-settings/setting-actions';
-import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { mintAggregationCancel } from '@/server/aggregation-cancel';
 import { mintRfqIssue } from '@/server/rfq-issue';
 import { aggregationSchema, type AggregationRecord } from '@/server/demands';
@@ -16,6 +16,7 @@ import { demandReplayWindowSeconds } from '@/server/demand-replay';
 import type * as serverEnv from '@/server/env';
 import { pageContext, pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
+import { isBoundSubmissionId, mintSubmissionId } from '@/server/submission';
 import * as unresolved from '@/server/unresolved-request';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
@@ -29,12 +30,21 @@ import { submitEvaluation, submitFinalization } from './[id]/evaluation-actions'
 import { submitOpening } from './[id]/opening-actions';
 
 let mockDemandRoles: string | undefined;
+// Exercise the policy's own checks on a malformed snapshot separately from boot validation.
+let mockGrantSnapshot: Partial<
+  Pick<
+    serverEnv.WebServerEnv,
+    'WEB_PROCUREMENT_RFQ_ISSUER_ROLES' | 'WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES'
+  >
+>;
 jest.mock('@/server/env', () => {
   const env = jest.requireActual<typeof serverEnv>('@/server/env');
   return {
     ...env,
-    webServerEnv: () =>
-      env.loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_DEMAND_ROLES: mockDemandRoles }),
+    webServerEnv: (): serverEnv.WebServerEnv => ({
+      ...env.loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_DEMAND_ROLES: mockDemandRoles }),
+      ...mockGrantSnapshot,
+    }),
   };
 });
 jest.mock('@/server/credential-fetch', () => {
@@ -121,6 +131,7 @@ beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
   mockDemandRoles = undefined;
+  mockGrantSnapshot = {};
   process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
   session.mockResolvedValue(buyer);
 });
@@ -1225,11 +1236,49 @@ describe('READY aggregation cancellation', () => {
       session.mockResolvedValueOnce(actor);
       expect(await submitAggregationCancel(null, post)).toMatchObject({ kind: 'RELOAD' });
     }
-    for (const grant of ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER,SYSTEM_ADMIN', '']) {
+    for (const grant of ['ORGANIZATION_ADMIN', 'PROCUREMENT_USER,UNKNOWN', '']) {
       process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = grant;
       expect(await submitAggregationCancel(null, post)).toMatchObject({ kind: 'RELOAD' });
     }
     expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('rejects a platform issuer grant before reading the session or aggregation', async () => {
+    process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'PROCUREMENT_USER,SYSTEM_ADMIN';
+    await expect(aggregation()).rejects.toThrow('WEB_PROCUREMENT_RFQ_ISSUER_ROLES');
+    expect(session).not.toHaveBeenCalled();
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('refuses a mixed issuer snapshot even when the configured issuer matches', async () => {
+    const post = form();
+    mockGrantSnapshot = { WEB_PROCUREMENT_RFQ_ISSUER_ROLES: ['PROCUREMENT_USER', 'SYSTEM_ADMIN'] };
+    expect(mintAggregationCancel(issuer, ready)).toBeNull();
+    expect(await submitAggregationCancel(null, post)).toMatchObject({ kind: 'RELOAD' });
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('uses the signed READY target and issuer submission despite forged form fields', async () => {
+    const post = form();
+    const foreignKey = mintSubmissionId(supplier);
+    post.set(SUBMISSION_FIELD, foreignKey);
+    post.set('organizationId', 'ORG-B');
+    post.set('id', 'AGG-2');
+    post.set('expectedVersion', String(ready.version + 1));
+    answerCancellation(receipt);
+    expect(await submitAggregationCancel(null, post)).toEqual({ kind: 'CONFIRMED' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const [url, init] = gateway.mock.calls[0]!;
+    expect(String(url)).toBe('http://gateway.test:3000/v1/aggregations/AGG-1/cancel');
+    expect(init).toMatchObject({ method: 'POST', redirect: 'manual' });
+    expect(JSON.parse(init.body)).toEqual({ expectedVersion: ready.version, reason });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + issuer.accessToken);
+    expect(headers.get('x-organization-id')).toBe(ready.organizationId);
+    const key = submissionKey(init);
+    expect(key).not.toBe(foreignKey);
+    expect(isBoundSubmissionId(key, issuer)).toBe(true);
+    expect(isBoundSubmissionId(key, supplier)).toBe(false);
   });
 
   it('refuses expired or altered baselines, invalid CSRF and ambiguous or unsafe inputs', async () => {
@@ -1486,6 +1535,13 @@ describe('organization aggregation settings', () => {
     return form;
   }
 
+  it('rejects a platform writer grant before reading the session or settings', async () => {
+    process.env[grant] = 'SYSTEM_ADMIN,ORGANIZATION_ADMIN';
+    await expect(page()).rejects.toThrow(grant);
+    expect(session).not.toHaveBeenCalled();
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
   it('blocks disabled procurement, invalid grants, unresolved pins and oversight without a read', async () => {
     delete process.env.RASTA_PROVINCE_PROFILE;
     await expect(page()).rejects.toThrow('not found');
@@ -1499,7 +1555,7 @@ describe('organization aggregation settings', () => {
       session.mockResolvedValueOnce(denied);
       expect(await page()).toContain('برای شما در دسترس نیست');
     }
-    process.env[grant] = 'SYSTEM_ADMIN,ORGANIZATION_ADMIN';
+    mockGrantSnapshot = { [grant]: ['SYSTEM_ADMIN', 'ORGANIZATION_ADMIN'] };
     expect(await page()).toContain('برای شما در دسترس نیست');
     expect(gateway).not.toHaveBeenCalled();
   });
@@ -1606,6 +1662,8 @@ describe('organization aggregation settings', () => {
 
   it('uses the signed null version for defaults, ignores forged scope and accepts inclusive limits', async () => {
     const form = await edit(defaults);
+    const foreignKey = mintSubmissionId(supplier);
+    form.set(SUBMISSION_FIELD, foreignKey);
     form.set('organizationId', 'ORG-B');
     form.set('expectedCurrentVersion', '9');
     const limits = { windowHours: 8760, minQuantity: 2147483647, shortfallPolicy: 'REFER' };
@@ -1623,6 +1681,10 @@ describe('organization aggregation settings', () => {
     const headers = new Headers(init.headers);
     expect(headers.get('x-organization-id')).toBe('ORG-A');
     expect(headers.get('authorization')).toBe('Bearer ' + writer.accessToken);
+    const key = headers.get('idempotency-key');
+    expect(key).not.toBe(foreignKey);
+    expect(isBoundSubmissionId(key, writer)).toBe(true);
+    expect(isBoundSubmissionId(key, supplier)).toBe(false);
     expect(JSON.parse(init.body)).toEqual({ ...limits, expectedCurrentVersion: null });
   });
 

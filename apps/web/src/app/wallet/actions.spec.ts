@@ -145,7 +145,7 @@ beforeEach(() => {
 });
 
 describe('top-up gateway responses', () => {
-  it('uses the economic-service v1 capture and decline vectors for the synthetic gateway', () => {
+  it('uses the economic-service v2 capture and decline vectors for the synthetic gateway', () => {
     const context = {
       bearer: 'sample-access',
       issuer: 'https://issuer.example',
@@ -169,12 +169,13 @@ describe('top-up gateway responses', () => {
       },
       context,
     );
-    const decline = signedTopUp({ ...DECLINED, ...payment, failureReason: 'DECLINED' }, context);
+    const decline = signedTopUp({ ...DECLINED, ...payment }, context);
+    // Pinned independently by economic-service's payment-ownership.spec.ts.
     expect(capture.receiptProof).toBe(
-      '2d243ad524325ed4b7a0f37e5085c880478ee58afe878edf01eeaf05b55dd61e',
+      '3c47ff6313268ffc025aa6dda4a12cdea0f4c8ea79f4457cf2da40f8fdc1f70e',
     );
     expect(decline.receiptProof).toBe(
-      'e3231d9cd655a154eeb06cc22d9b52f75bf581d7f4dc97fe13197ea93079d20a',
+      '252fe890d71a21eab38e2e0dc974997aaeead462debadfde04ac9c35fd3ba28d',
     );
   });
 
@@ -204,17 +205,21 @@ describe('top-up gateway responses', () => {
     return keys;
   }
 
-  it('holds an unresolved 422 across reloads and blocks another charge under a new key', async () => {
-    const keys = gateway(
-      Response.json(
-        {
-          code: 'BUSINESS_RULE_VIOLATION',
-          message: 'private service message',
-          details: [{ path: 'topUp', code: 'TOP_UP_UNRESOLVED', message: 'private detail' }],
-        },
-        { status: 422 },
-      ),
-    );
+  it.each([
+    {
+      scenario: 'an explicitly unresolved 422',
+      body: {
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: 'private service message',
+        details: [{ path: 'topUp', code: 'TOP_UP_UNRESOLVED', message: 'private detail' }],
+      },
+    },
+    {
+      scenario: 'a bare 422 with a validation-like message',
+      body: { code: 'BUSINESS_RULE_VIOLATION', message: 'A top-up must be positive' },
+    },
+  ])('holds $scenario across reloads and blocks another charge under a new key', async ({ body }) => {
+    const keys = gateway(Response.json(body, { status: 422 }));
     const form = formData({ amountMinor: '۱٬۰۰۰٬۰۰۰' });
     const submissionId = form.get(SUBMISSION_FIELD);
     const saved = { submissionId, values: { amountMinor: CAPTURED.amountMinor } };
@@ -234,16 +239,19 @@ describe('top-up gateway responses', () => {
     expect(redirect).not.toHaveBeenCalled();
   });
 
-  it('keeps an ordinary 422 refusal editable', async () => {
+  it('keeps a proven 400 validation refusal editable with the same submission id', async () => {
     gateway(
       Response.json(
-        { code: 'BUSINESS_RULE_VIOLATION', message: 'A top-up must be positive' },
-        { status: 422 },
+        { code: 'VALIDATION_FAILED', message: 'A top-up must be positive' },
+        { status: 400 },
       ),
     );
     const form = formData({ amountMinor: CAPTURED.amountMinor });
-    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toMatchObject({
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
       kind: 'INVALID',
+      submissionId: form.get(SUBMISSION_FIELD),
+      values: { amountMinor: CAPTURED.amountMinor },
+      fieldErrors: {},
       message: 'مبلغ باید بیشتر از صفر باشد',
     });
     expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'IDLE' });
@@ -274,20 +282,20 @@ describe('top-up gateway responses', () => {
         expect(redirect).toHaveBeenCalledTimes(attempt);
       } else {
         const state = await result;
-        expect(state).toEqual({
+        expect(state).toStrictEqual({
           kind: 'DECLINED',
-          submissionId: expect.any(String),
           correlationId: expect.any(String),
         });
-        if (state.kind !== 'DECLINED') throw new Error('expected a verified decline');
-        expect(isBoundSubmissionId(state.submissionId, SESSION)).toBe(true);
-        expect(state.submissionId).not.toBe(key);
+        expect(state).not.toHaveProperty('submissionId');
         expect(redirect).not.toHaveBeenCalled();
       }
-      expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({
+      const restored = await restoreTopUp(SESSION, WALLET_ID);
+      expect(restored).toStrictEqual({
         kind: 'IDLE',
         submissionId: expect.any(String),
       });
+      expect(isBoundSubmissionId(restored.submissionId, SESSION)).toBe(true);
+      expect(restored.submissionId).not.toBe(key);
     }
     expect(keys).toEqual([key, key]);
   });
@@ -358,12 +366,21 @@ describe('top-up gateway responses', () => {
     const keys = gateway(DECLINED);
     const form = formData({ amountMinor: CAPTURED.amountMinor });
     const submissionId = form.get(SUBMISSION_FIELD);
-    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toMatchObject({
+    const saved = { submissionId, values: { amountMinor: CAPTURED.amountMinor } };
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
       kind: 'UNCONFIRMED',
-      submissionId,
+      correlationId: expect.any(String),
+      ...saved,
     });
-    expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'HELD', submissionId });
+    expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'HELD', ...saved });
+    const other = formData({ amountMinor: '2000' });
+    expect(other.get(SUBMISSION_FIELD)).not.toBe(submissionId);
+    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, other)).toMatchObject({
+      kind: 'HELD',
+      ...saved,
+    });
     expect(keys).toEqual([submissionId]);
+    expect(redirect).not.toHaveBeenCalled();
   });
 
   it.each([

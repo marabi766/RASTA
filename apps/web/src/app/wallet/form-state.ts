@@ -17,7 +17,6 @@ import type { TopUpFormField, TopUpFormValues } from '@/lib/wallet-fields';
  */
 export type TopUpFormState =
   | { readonly kind: 'IDLE' }
-  | { readonly kind: 'DECLINED'; readonly submissionId: string; readonly correlationId: string }
   | RequestNotChecked
   | {
       readonly kind: 'HELD';
@@ -37,6 +36,7 @@ export type TopUpFormState =
       readonly reason: SessionRefusal | 'CSRF' | 'SUBMISSION' | ProviderRefusal;
     }
   | { readonly kind: 'FORBIDDEN'; readonly correlationId: string }
+  // The key is spent. Only a fresh wallet read can offer another submission.
   | { readonly kind: 'DECLINED'; readonly correlationId: string }
   | { readonly kind: 'FAILED'; readonly status: number; readonly correlationId: string }
   | (UnconfirmedWriteState & { readonly values?: TopUpFormValues });

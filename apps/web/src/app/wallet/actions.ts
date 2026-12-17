@@ -6,7 +6,7 @@ import { MONEY_EFFECTS, demoModeOf } from '@/lib/demo-mode';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
 import type { WebSession } from '@/server/session';
-import { isBoundSubmissionId, mintSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
+import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { mayDispatch } from '@/server/money-gate';
 import {
   fetchPaymentProvider,
@@ -106,18 +106,14 @@ async function attemptTopUp(walletId: string, form: FormData): Promise<TopUpForm
     values: { amountMinor: parsed.request.amountMinor },
   } as const;
   if (result.kind === 'CREATED') {
-    if (result.data.status === 'CAPTURED') {
-      await settleUnresolved(reserved.attempt, 'CONFIRMED');
-      // The fresh balance on the wallet page is the confirmation.
-      redirect('/wallet');
-    }
-    // The provider recorded this decline. Reusing the key would replay it.
+    // topUpWallet only returns CREATED for a verified capture.
+    await settleUnresolved(reserved.attempt, 'CONFIRMED');
+    redirect('/wallet');
+  }
+  if (result.kind === 'DECLINED') {
+    // A verified decline consumes the key. Keep the original hold on settlement failure.
     if (!(await settleUnresolved(reserved.attempt, 'REFUSED'))) return unconfirmed;
-    return {
-      kind: 'DECLINED',
-      submissionId: mintSubmissionId(session),
-      correlationId: result.correlationId,
-    };
+    return { kind: 'DECLINED', correlationId: result.correlationId };
   }
   const ambiguous =
     result.kind === 'UNKNOWN_OUTCOME' ||
@@ -129,8 +125,6 @@ async function attemptTopUp(walletId: string, form: FormData): Promise<TopUpForm
   if (ambiguous) return unconfirmed;
 
   switch (result.kind) {
-    case 'DECLINED':
-      return result;
     case 'INVALID':
       return {
         kind: 'INVALID',

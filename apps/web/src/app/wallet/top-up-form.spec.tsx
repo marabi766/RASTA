@@ -116,14 +116,25 @@ describe('TopUpForm', () => {
     expect(failed.getByText(/COR_2/)).toBeInTheDocument();
   });
 
-  it('explains a verified decline and uses a fresh key for the next payment', async () => {
-    const { container, getByText, getByRole } = renderForm({
+  it('offers a fresh key only after reloading the wallet following a verified decline', async () => {
+    const declined = renderForm({
       kind: 'DECLINED',
-      submissionId: 'fresh-key',
       correlationId: 'corr-declined',
     });
-    expect(getByText(/پرداخت نمایشی ناموفق بود/)).toHaveTextContent('corr-declined');
+    const notice = declined.getByText(/افزایش موجودی نمایشی رد شد/);
+    expect(notice).toHaveTextContent('corr-declined');
+    expect(notice).toHaveTextContent('مبلغی به کیف پول اضافه نشد');
+    expect(notice).toHaveTextContent('صفحه را تازه کنید');
+    expect(declined.container.querySelector('[name="submission"]')).toBeNull();
+    expect(await axe(declined.container)).toHaveNoViolations();
+    declined.unmount();
+
+    currentState = undefined;
+    const { container, getByRole } = render(
+      <TopUpForm walletId="WLT_1" csrfToken={CSRF} submissionId="fresh-key" />,
+    );
     expect(container.querySelector('[name="submission"]')).toHaveValue('fresh-key');
+    expect(container.querySelector('[name="amountMinor"]')).toHaveValue('');
     expect(getByRole('button')).toBeEnabled();
     expect(await axe(container)).toHaveNoViolations();
   });
