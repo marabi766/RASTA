@@ -69,6 +69,19 @@ function asUser(fn: () => Promise<void>, role = 'ORGANIZATION_ADMIN'): Promise<v
   );
 }
 
+type IntentInsert = Parameters<DocumentRepository['createIntent']>[1];
+
+function issuedIntent({ data }: { data: IntentInsert }) {
+  return {
+    ...data,
+    expiresAt: new Date(data.expiresAt),
+    createdAt: new Date(),
+    state: 'ISSUED',
+    consumedAt: null,
+    consumedDocumentId: null,
+  };
+}
+
 function setup(profile = parts) {
   const document = {
     create: jest.fn(),
@@ -80,7 +93,7 @@ function setup(profile = parts) {
   const uploadIntent = {
     findUnique: jest.fn().mockResolvedValue(intent),
     updateMany: jest.fn(),
-    create: jest.fn().mockResolvedValue({ ...intent, createdAt: new Date(0) }),
+    create: jest.fn().mockImplementation(issuedIntent),
   };
   const client = { document, uploadIntent };
   const transaction = jest.fn((work: (tx: typeof client) => Promise<unknown>) => work(client));
@@ -116,7 +129,7 @@ function setup(profile = parts) {
     expect(uploadIntent.updateMany).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   }
-  return { service, document, uploadIntent, storage, enqueue, expectNoEffects };
+  return { service, document, uploadIntent, storage, transaction, enqueue, expectNoEffects };
 }
 
 describe('provincial document selection', () => {
@@ -251,6 +264,124 @@ describe('provincial document selection', () => {
       const { service, expectNoEffects } = setup();
       await expect(service.requestUploadUrl(policy)).rejects.toMatchObject({ status: 403 });
       expectNoEffects();
+    }));
+
+  const declaration = {
+    documentClass: contract.documentClass,
+    contentType: ' Application/PDF ',
+    sizeBytes: contract.sizeBytes,
+    filename: 'folder/contract.pdf',
+  };
+
+  it.each([
+    ['missing row', null],
+    ['id', 'UPI_other'],
+    ['organizationId', 'org-b'],
+    ['createdBy', 'user-b'],
+    ['objectKey', buildObjectKey(contract.organizationId, contract.documentClass)],
+    ['documentClass', 'STATEMENT'],
+    ['declaredContentType', declaration.contentType],
+    ['declaredSizeBytes', declaration.sizeBytes + 1],
+    ['declaredFilename', declaration.filename],
+    ['expiresAt', intent.expiresAt],
+    ['expiresAt', new Date(NaN)],
+    ['expiresAt', null],
+    ['createdAt', new Date(NaN)],
+    ['createdAt', null],
+    ['createdAt', intent.expiresAt],
+    ['state', 'CONSUMED'],
+    ['state', 'EXPIRED'],
+    ['consumedAt', new Date(0)],
+    ['consumedDocumentId', contract.id],
+  ] as const)(
+    'aborts issuance on inconsistent %s without disclosing the URL (#%#)',
+    (field, value) =>
+      asUser(async () => {
+        const { service, uploadIntent, storage, transaction, enqueue } = setup();
+        uploadIntent.create.mockImplementationOnce((input: { data: IntentInsert }) =>
+          field === 'missing row' ? null : { ...issuedIntent(input), [field]: value },
+        );
+        const failure = {
+          code: 'INTERNAL_ERROR',
+          message: 'The upload intent does not match the request',
+          details: undefined,
+        };
+        await expect(service.requestUploadUrl(declaration)).rejects.toMatchObject(failure);
+        expect(storage.createUploadUrl).toHaveBeenCalledTimes(1);
+        expect(uploadIntent.create).toHaveBeenCalledTimes(1);
+        expect(transaction).toHaveBeenCalledTimes(1);
+        await expect(transaction.mock.results[0]?.value).rejects.toMatchObject(failure);
+        expect(enqueue).not.toHaveBeenCalled();
+      }),
+  );
+
+  it('withholds the URL if the matching intent expires during insertion', () =>
+    asUser(async () => {
+      const { service, uploadIntent, enqueue } = setup();
+      jest.useFakeTimers();
+      try {
+        uploadIntent.create.mockImplementationOnce((input: { data: IntentInsert }) => {
+          const row = issuedIntent(input);
+          jest.setSystemTime(row.expiresAt);
+          return row;
+        });
+        await expect(service.requestUploadUrl(declaration)).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          details: undefined,
+        });
+        expect(enqueue).not.toHaveBeenCalled();
+      } finally {
+        jest.useRealTimers();
+      }
+    }));
+
+  it('audits the matching, normalized issuance once and returns the signed URL', () =>
+    asUser(async () => {
+      const { service, uploadIntent, storage, document, enqueue } = setup();
+      const result = await service.requestUploadUrl(declaration);
+      expect(uploadIntent.create).toHaveBeenCalledTimes(1);
+      const row = uploadIntent.create.mock.results[0]?.value as ReturnType<typeof issuedIntent>;
+      expect(row).toMatchObject({
+        id: expect.stringMatching(/^UPI_/),
+        organizationId: contract.organizationId,
+        createdBy: 'user-a',
+        documentClass: contract.documentClass,
+        declaredContentType: contract.contentType,
+        declaredSizeBytes: contract.sizeBytes,
+        declaredFilename: contract.filename,
+      });
+      expect(storage.createUploadUrl).toHaveBeenCalledTimes(1);
+      expect(storage.createUploadUrl).toHaveBeenCalledWith({
+        objectKey: row.objectKey,
+        contentType: contract.contentType,
+        contentLength: contract.sizeBytes,
+        expiresInSeconds: 60,
+      });
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledWith(
+        { document, uploadIntent },
+        {
+          eventName: DOCUMENT_EVENTS.UPLOAD_INTENT_ISSUED,
+          aggregateId: row.id,
+          organizationId: contract.organizationId,
+          payload: {
+            uploadIntentId: row.id,
+            organizationId: contract.organizationId,
+            documentClass: contract.documentClass,
+            declaredContentType: contract.contentType,
+            declaredSizeBytes: contract.sizeBytes,
+            requestedBy: 'user-a',
+            issuedAt: row.createdAt.toISOString(),
+            expiresAt: row.expiresAt.toISOString(),
+          },
+        },
+      );
+      expect(result).toEqual({
+        uploadIntentId: row.id,
+        uploadUrl: 'signed-put',
+        expiresAt: row.expiresAt,
+        maxBytes: contract.sizeBytes,
+      });
     }));
 
   it.each(['ISSUED', 'EXPIRED', 'CONSUMED'])(

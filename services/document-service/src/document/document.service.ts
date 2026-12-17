@@ -111,7 +111,7 @@ export class DocumentService {
 
     const organizationId = getOrganizationId();
     const actor = getContext().userId ?? SERVICE_NAME;
-    const { documentClass } = dto;
+    const { documentClass, sizeBytes: declaredSizeBytes } = dto;
     if (!this.visibleClasses.includes(documentClass)) {
       throw RastaError.forbidden('This document class is disabled');
     }
@@ -120,7 +120,7 @@ export class DocumentService {
     assertDeclarationAllowed(
       documentClass,
       dto.contentType,
-      dto.sizeBytes,
+      declaredSizeBytes,
       this.env.DOCUMENT_MAX_BYTES,
     );
 
@@ -129,6 +129,7 @@ export class DocumentService {
 
     const intentId = newId(ID_PREFIX.uploadIntent);
     const declaredContentType = dto.contentType.trim().toLowerCase();
+    const declaredFilename = sanitizeFilename(dto.filename);
 
     // Signed first, recorded second (Codex #114 R1-5). Signing has no side
     // effect — the URL is not handed to anybody until the intent and its
@@ -141,7 +142,7 @@ export class DocumentService {
         // Bound into the signature, the same way the content type is: an
         // upload that sends a different number of bytes than this fails at
         // storage rather than being accepted and caught later at finalize.
-        contentLength: dto.sizeBytes,
+        contentLength: declaredSizeBytes,
         // The URL is shorter-lived than the intent: a client that uploaded at
         // the last second can still finalize, but the credential itself is
         // gone.
@@ -152,18 +153,43 @@ export class DocumentService {
     // The intent row and its audit record commit together (AGENTS.md S-06,
     // A-08). If this fails, the signed URL above is simply never returned, and
     // `finalize` would refuse it anyway: it redeems intents, not keys.
-    const intent = await this.prisma.transaction(async (tx) => {
+    await this.prisma.transaction(async (tx) => {
       const created = await this.repository.createIntent(tx, {
         id: intentId,
         organizationId,
         objectKey,
         documentClass,
         declaredContentType,
-        declaredSizeBytes: dto.sizeBytes,
-        declaredFilename: sanitizeFilename(dto.filename),
-        expiresAt,
+        declaredSizeBytes,
+        declaredFilename,
+        expiresAt: new Date(expiresAt),
         createdBy: actor,
       });
+
+      // Only a fresh, unredeemed row matching the signed request can authorize
+      // the audit event and release of the credential after commit.
+      if (
+        !created ||
+        created.id !== intentId ||
+        created.organizationId !== organizationId ||
+        created.createdBy !== actor ||
+        created.objectKey !== objectKey ||
+        created.documentClass !== documentClass ||
+        created.declaredContentType !== declaredContentType ||
+        created.declaredSizeBytes !== declaredSizeBytes ||
+        created.declaredFilename !== declaredFilename ||
+        !(created.expiresAt instanceof Date) ||
+        created.expiresAt.getTime() !== expiresAt.getTime() ||
+        expiresAt.getTime() <= Date.now() ||
+        !(created.createdAt instanceof Date) ||
+        !Number.isFinite(created.createdAt.getTime()) ||
+        created.createdAt >= expiresAt ||
+        created.state !== 'ISSUED' ||
+        created.consumedAt !== null ||
+        created.consumedDocumentId !== null
+      ) {
+        throw RastaError.internal('The upload intent does not match the request');
+      }
 
       await this.events.enqueue(tx, {
         eventName: DOCUMENT_EVENTS.UPLOAD_INTENT_ISSUED,
@@ -173,27 +199,25 @@ export class DocumentService {
           uploadIntentId: intentId,
           organizationId,
           documentClass,
-          declaredContentType: created.declaredContentType,
-          declaredSizeBytes: created.declaredSizeBytes,
+          declaredContentType,
+          declaredSizeBytes,
           requestedBy: actor,
           issuedAt: created.createdAt.toISOString(),
           expiresAt: expiresAt.toISOString(),
         },
       });
-
-      return created;
     });
 
     uploadUrlsIssuedTotal.inc({ service: SERVICE_NAME, document_class: documentClass });
 
     return {
-      uploadIntentId: intent.id,
+      uploadIntentId: intentId,
       uploadUrl,
       expiresAt,
       maxBytes: Math.min(
         this.env.DOCUMENT_MAX_BYTES,
         // Echoed so a client can enforce the same ceiling before uploading.
-        dto.sizeBytes,
+        declaredSizeBytes,
       ),
     };
   }
