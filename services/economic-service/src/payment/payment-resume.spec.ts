@@ -10,7 +10,7 @@ import { IdempotencyStore } from '../shared/idempotency';
 import { WalletController } from '../wallet/wallet.controller';
 import { walletBalanceLimit, WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
-import { ALREADY_REFUNDED, MockPaymentProvider } from './mock.provider';
+import { ALREADY_REFUNDED, mockAuthorizationTerms, MockPaymentProvider } from './mock.provider';
 import { PaymentReconciler } from './payment-reconciler';
 import type {
   ClaimedTask,
@@ -25,6 +25,7 @@ import {
   REFUND_UNKNOWN,
 } from './payment.service';
 import type { PaymentProvider, RefundRequest } from './provider';
+import { PROVIDER_TIMEOUT, TimedPaymentProvider } from './provider-timeout';
 
 const unresolvedTopUp = {
   code: 'BUSINESS_RULE_VIOLATION',
@@ -1028,6 +1029,7 @@ function uncreditedCapture(reply: unknown) {
 function expectUnresolved(
   f: Pick<ReturnType<typeof retry>, 'intent' | 'reconciliation' | 'tx' | 'provider' | 'ledger'>,
   kind: 'REFUND' | 'UNCREDITED_REFUND',
+  instrument?: string,
 ): void {
   expect(f.reconciliation.recordOutcome).not.toHaveBeenCalled();
   expect(f.reconciliation.close).not.toHaveBeenCalled();
@@ -1043,7 +1045,7 @@ function expectUnresolved(
     expect.objectContaining({
       paymentIntentId: f.intent.id,
       idempotencyKey: key + (kind === 'REFUND' ? ':refund' : ':uncredited'),
-      providerReference: kind === 'REFUND' ? simulated.providerReference : `mock_${f.intent.id}`,
+      providerReference: mockAuthorizationTerms(f.intent.id, instrument).providerReference,
     }),
   );
   expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
@@ -1311,6 +1313,133 @@ function recovery(kind: ClaimedTask['kind'] = 'REFUND', terms = defaultTerms) {
   };
   return { ...f, run, escalated, getRefundStatus, query, confirmed, task, ownership, tasks };
 }
+
+const insufficientFunds = 'fail-refund:INSUFFICIENT_FUNDS';
+const hangingRefund = 'hang-refund:';
+const lostRefund = 'lose-refund:';
+
+it('releases the hold once for an exact mock decline and its same-key retry', async () => {
+  const f = refundRetry('FAILED');
+  const mock = new MockPaymentProvider();
+  const { providerReference } = mockAuthorizationTerms(f.intent.id, insufficientFunds);
+  f.intent.providerReference = providerReference;
+  await mock.capture({
+    ...defaultTerms,
+    paymentIntentId: f.intent.id,
+    providerReference,
+    idempotencyKey: key,
+  });
+  f.provider.refund.mockImplementation(mock.refund.bind(mock));
+  const decline = { code: 'BUSINESS_RULE_VIOLATION', refusal: 'REFUND_DECLINED' };
+  await expect(f.request()).rejects.toMatchObject(decline);
+  await expect(f.request()).rejects.toMatchObject(decline);
+  f.once();
+});
+
+it.each(['REFUND', 'UNCREDITED_REFUND'] as const)(
+  'rejects a claim of authoritative absence for hanging %s',
+  async (kind) => {
+    const f = recovery(kind);
+    const { providerReference } = mockAuthorizationTerms(f.intent.id, hangingRefund);
+    f.intent.providerReference = providerReference;
+    f.getRefundStatus.mockResolvedValue({ ...f.confirmed, providerReference, refund: 'NOT_FOUND' });
+    await f.escalated('PROVIDER_MISMATCH');
+    expect(f.credit).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  [lostRefund, 'resolved_refunded'],
+  [lostRefund + ',' + insufficientFunds, 'resolved_declined'],
+  [hangingRefund, 'retried'],
+] as const)('recovers only recorded mock evidence for %s', async (instrument, resolution) => {
+  const f = recovery();
+  const { providerReference } = mockAuthorizationTerms(f.intent.id, instrument);
+  f.intent.providerReference = providerReference;
+  f.intent.failureReason = null;
+  const timed = new TimedPaymentProvider(new MockPaymentProvider(), 20);
+  await timed.capture({ ...f.query, providerReference, idempotencyKey: key });
+  f.provider.refund.mockImplementation(timed.refund.bind(timed));
+  f.getRefundStatus.mockImplementation(timed.getRefundStatus.bind(timed));
+
+  const error =
+    instrument === hangingRefund
+      ? { code: PROVIDER_TIMEOUT }
+      : { message: 'simulated lost provider response' };
+  await expect(f.request()).rejects.toMatchObject(error);
+  expectUnresolved(f, 'REFUND', instrument);
+  expect(f.release).not.toHaveBeenCalled();
+  await expect(f.run()).resolves.toBe(resolution);
+  expect(f.provider.refund).toHaveBeenCalledTimes(1);
+  expect(f.getRefundStatus).toHaveBeenCalledWith({ ...f.query, providerReference });
+  expect(f.release).toHaveBeenCalledTimes(resolution === 'retried' ? 0 : 1);
+  expect(f.ledger.reverse).toHaveBeenCalledTimes(resolution === 'resolved_refunded' ? 1 : 0);
+  expect(f.tasks.recordOutcome).toHaveBeenCalledTimes(resolution === 'retried' ? 0 : 1);
+});
+
+describe.each([
+  { instrument: insufficientFunds, outcome: 'REFUNDED' },
+  { instrument: insufficientFunds, outcome: 'FAILED', failureCode: 'NOT_PERMITTED' },
+  { instrument: insufficientFunds, outcome: 'FAILED', failureCode: 'REFUND_DECLINED' },
+  { instrument: insufficientFunds, outcome: 'FAILED' },
+  { instrument: hangingRefund, outcome: 'REFUNDED' },
+  {
+    instrument: hangingRefund + ',' + insufficientFunds,
+    outcome: 'FAILED',
+    failureCode: 'INSUFFICIENT_FUNDS',
+  },
+  { instrument: lostRefund, outcome: 'FAILED', failureCode: 'NOT_PERMITTED' },
+])('contradictory mock refund %#', ({ instrument, outcome, ...code }) => {
+  const reply = { simulated: true, outcome, ...code };
+
+  it('retains the operator hold across a retry', async () => {
+    const f = refundRetry('REFUNDED');
+    const { providerReference } = mockAuthorizationTerms(f.intent.id, instrument);
+    f.intent.providerReference = providerReference;
+    f.provider.refund.mockResolvedValue({ ...operatorAttempt, providerReference, ...reply });
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    f.keys.create.mockResolvedValueOnce(undefined);
+    await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expect(f.intent).toMatchObject({ status: 'CAPTURED', failureReason: REFUND_UNKNOWN });
+    expectUnresolved(f, 'REFUND', instrument);
+    expect(f.place).toHaveBeenCalledTimes(1);
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.tx.paymentRefundDecline.createMany).not.toHaveBeenCalled();
+  });
+
+  it('keeps an uncredited capture unresolved across a retry', async () => {
+    const f = uncreditedCapture(reply);
+    f.provider.refund.mockImplementation(
+      async ({ reason: _reason, ...attempt }: RefundRequest) => ({
+        ...attempt,
+        ...reply,
+      }),
+    );
+    const request = () => f.request(creator, '2500', instrument);
+    await expect(request()).rejects.toMatchObject(unresolvedTopUp);
+    await expect(request()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.intent).toMatchObject({
+      status: 'AUTHORIZED',
+      failureReason: CAPTURED_REFUND_UNKNOWN,
+    });
+    expectUnresolved(f, 'UNCREDITED_REFUND', instrument);
+    expect(f.credit).not.toHaveBeenCalled();
+  });
+
+  it.each(['REFUND', 'UNCREDITED_REFUND'] as const)('escalates %s status', async (kind) => {
+    const f = recovery(kind);
+    const { providerReference } = mockAuthorizationTerms(f.intent.id, instrument);
+    f.intent.providerReference = providerReference;
+    f.getRefundStatus.mockResolvedValue({
+      ...f.confirmed,
+      providerReference,
+      refund: outcome === 'FAILED' ? 'DECLINED' : outcome,
+      ...code,
+    });
+    await f.escalated('PROVIDER_MISMATCH');
+    expect(f.credit).not.toHaveBeenCalled();
+  });
+});
 
 const originalTerms = { amountMinor: 100n, currency: 'IRR' };
 

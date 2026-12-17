@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { currencySchema, MAX_AMOUNT_MINOR } from '@rasta/contracts';
-import { MOCK_DIRECTIVE_CODES } from './mock.provider';
+import { MOCK_DIRECTIVE_CODES, mockCaptureFailureCode, mockRefundTerms } from './mock.provider';
 import type { RefundStatusQuery, RefundStatusResult } from './provider';
 
 // ALREADY_REFUNDED says a different attempt returned the money. It proves
@@ -14,19 +14,6 @@ const evidence = {
   amountMinor: z.bigint().positive().max(MAX_AMOUNT_MINOR),
   currency: currencySchema,
 };
-
-export function matchesRefundAttempt(
-  reply: RefundStatusQuery,
-  expected: RefundStatusQuery,
-): boolean {
-  return (
-    reply.paymentIntentId === expected.paymentIntentId &&
-    reply.providerReference === expected.providerReference &&
-    reply.idempotencyKey === expected.idempotencyKey &&
-    reply.amountMinor === expected.amountMinor &&
-    reply.currency === expected.currency
-  );
-}
 
 export const simulatedRefund = z
   .discriminatedUnion('outcome', [
@@ -54,3 +41,33 @@ export const simulatedRefundStatus = z
     failureCode: z.string().optional(),
   })
   .refine(consistentRefundStatus);
+
+/** Apply the same evidence rules to the immediate reply and to recovery (ADR-064). */
+export function matchesRefundAttempt(
+  reply: z.infer<typeof simulatedRefund> | z.infer<typeof simulatedRefundStatus>,
+  expected: RefundStatusQuery,
+): boolean {
+  if (
+    reply.paymentIntentId !== expected.paymentIntentId ||
+    reply.providerReference !== expected.providerReference ||
+    reply.idempotencyKey !== expected.idempotencyKey ||
+    reply.amountMinor !== expected.amountMinor ||
+    reply.currency !== expected.currency
+  ) {
+    return false;
+  }
+
+  const outcome = 'outcome' in reply ? reply.outcome : reply.refund;
+  // An empty provider cache proves nothing, even for a deterministic directive.
+  if (outcome === 'UNKNOWN') return true;
+  const terms = mockRefundTerms(expected.providerReference);
+  if (terms.hangs || mockCaptureFailureCode(expected.providerReference)) return false;
+  if (terms.failureCode !== undefined) {
+    return (
+      outcome === 'DECLINED' && 'failureCode' in reply && reply.failureCode === terms.failureCode
+    );
+  }
+  // A lost reply can be recovered by status or by replaying the same key.
+  // Plain references retain the provider's ordinary decline and absence contract.
+  return !terms.losesReply || outcome === 'REFUNDED';
+}

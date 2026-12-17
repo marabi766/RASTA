@@ -274,21 +274,21 @@ export class MockPaymentProvider implements PaymentProvider {
     const replayed = payment.refunds.get(request.idempotencyKey);
     if (replayed) return { ...replayed };
 
-    if (directive(request.providerReference, 'hang-refund')) {
+    const terms = mockRefundTerms(request.providerReference);
+    if (terms.hangs) {
       // Never answers, never refunds: what the provider call timeout is for.
       return new Promise<RefundResult>(() => undefined);
     }
 
     const attempt = refundAttempt(request);
     const failureCode =
-      directive(attempt.providerReference, 'fail-refund') ??
-      (payment.status === 'REFUNDED' ? ALREADY_REFUNDED : undefined);
+      terms.failureCode ?? (payment.status === 'REFUNDED' ? ALREADY_REFUNDED : undefined);
     const result: RefundResult = failureCode
       ? { ...attempt, outcome: 'FAILED', failureCode, simulated: true }
       : { ...attempt, outcome: 'REFUNDED', simulated: true };
     if (result.outcome === 'REFUNDED') payment.status = 'REFUNDED';
     payment.refunds.set(attempt.idempotencyKey, { ...result });
-    if (directive(request.providerReference, 'lose-refund')) {
+    if (terms.losesReply) {
       throw new Error('simulated lost provider response');
     }
     return result;
@@ -344,6 +344,19 @@ const CARRIED_DIRECTIVES = ['fail-capture', 'fail-refund', 'lose-refund', 'hang-
 /** Capture is determined by the canonical reference issued at authorization. */
 export function mockCaptureFailureCode(providerReference: string): string | undefined {
   return directive(providerReference, 'fail-capture');
+}
+
+/** A hang precedes execution. A lost reply follows storage of the outcome. */
+export function mockRefundTerms(providerReference: string): {
+  hangs: boolean;
+  failureCode: string | undefined;
+  losesReply: boolean;
+} {
+  return {
+    hangs: directive(providerReference, 'hang-refund') !== undefined,
+    failureCode: directive(providerReference, 'fail-refund'),
+    losesReply: directive(providerReference, 'lose-refund') !== undefined,
+  };
 }
 
 /**
