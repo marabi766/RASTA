@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
+import type { AggregationDiscoveryPage } from '@/server/aggregations';
 import { currentSession } from '@/server/current-session';
 import { callGateway } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
@@ -208,6 +209,89 @@ it('does not present a refusal as an empty list', () => {
   expect(screen.queryByRole('button')).toBeNull();
   expect(screen.queryByText(/یافت نشد/)).toBeNull();
 });
+describe('aggregation shortfall', () => {
+  const open: AggregationDiscoveryPage['items'][number] = {
+    id: 'AGG-1',
+    organizationId: 'ORG-A',
+    productId: 'PRD_01J00000000000000000000001',
+    status: 'OPEN',
+    totalQuantity: 7,
+    demandCount: 2,
+    extensionCount: 0,
+    setting: { windowHours: 24, minQuantity: 10, shortfallPolicy: 'CLOSE', settingVersion: 1 },
+    openedAt: '2026-12-19T08:00:00.000Z',
+    closesAt: '2026-12-20T08:00:00.000Z',
+    rfqId: null,
+  };
+  const contribution = /ثبت نیاز برای همین کالا/;
+  const label = /مقدار باقی‌مانده تا آستانه/;
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now: new Date(open.openedAt) });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  function list(
+    row: typeof open,
+    views: React.ComponentProps<typeof DiscoveryScreen>['views'] = ['aggregations', 'buyer'],
+  ): React.JSX.Element {
+    return (
+      <DiscoveryScreen
+        views={views}
+        view="aggregations"
+        context="tenant-tag"
+        result={{ kind: 'OK', data: { items: [row], nextCursor: null } }}
+      />
+    );
+  }
+
+  it('links the 7 of 10 shortfall at opening and removes the prompt once met', () => {
+    const view = render(list(open));
+    expect(screen.getByText(label).textContent).toBe('مقدار باقی‌مانده تا آستانه: ۳');
+    expect(screen.getByRole('link', { name: contribution }).getAttribute('href')).toBe(
+      '/procurement/demands?fromAggregation=AGG-1&ctx=tenant-tag#demand-create',
+    );
+    for (const totalQuantity of [10, 11]) {
+      view.rerender(list({ ...open, totalQuantity }));
+      expect(screen.queryByText(label)).toBeNull();
+      expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+    }
+  });
+
+  it.each([
+    ['before opening', Date.parse(open.openedAt) - 1],
+    ['at the exclusive deadline', Date.parse(open.closesAt)],
+    ['after expiry before the sweep', Date.parse(open.closesAt) + 1],
+  ] as const)('hides the prompt %s', (_, now) => {
+    jest.setSystemTime(now);
+    render(list(open));
+    expect(screen.queryByText(label)).toBeNull();
+    expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+  });
+
+  it.each(['READY', 'RFQ_ISSUED', 'REFERRED', 'LAPSED', 'CANCELLED'] as const)(
+    'does not solicit contributions for %s',
+    (status) => {
+      render(list({ ...open, status }));
+      expect(screen.queryByText(label)).toBeNull();
+      expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+    },
+  );
+
+  it('requires both views and a product accepted by the contribution form', () => {
+    const view = render(list(open, ['aggregations', 'supplier']));
+    expect(screen.getByText(label)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+    view.rerender(list(open, ['buyer']));
+    expect(screen.queryByText(open.productId)).toBeNull();
+    expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+    view.rerender(list({ ...open, productId: 'invalid' }));
+    expect(screen.queryByRole('link', { name: contribution })).toBeNull();
+  });
+});
+
 it('links an aggregation to its RFQ with buyer context', () => {
   render(
     <DiscoveryScreen
