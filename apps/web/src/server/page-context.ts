@@ -11,12 +11,11 @@ import { actingOrganizationId } from './session-organization';
 /**
  * The one boundary between a page and its URL's query (PR 405 review 2, F2).
  *
- * Every page reads its query through `pageParams` — a guard spec fails on any
- * page that reads `searchParams` itself (`page-context.spec.ts`). It hands the
- * query over only when its `ctx` is the tag of the organization this session
- * acts for; otherwise it hands over nothing, **before** any read: no cursor,
- * no filter, no chosen record, no tab, no confirmation — the page draws its
- * default view, as if the bare path had been asked for.
+ * Every page reads its query through `pageParams` or `pageParamsWithContext`.
+ * A guard spec rejects direct reads of `searchParams` (`page-context.spec.ts`).
+ * Only a matching `ctx` preserves filters, cursors, selections and confirmations.
+ * Other links yield empty params. Pages can still distinguish a bare path
+ * from a rejected link before fetching a record by its path ID.
  *
  * Every URL the portal draws with a query carries the tag (`pageHref`, or
  * `contextHref` with the `context` a page hands its screen), so navigation
@@ -33,6 +32,12 @@ type Params = Record<string, string | string[] | undefined>;
 
 /** What `pageParams` hands a page: the query without the context tag and without the release outcome. */
 export type PageParams = Readonly<Params>;
+
+/** Only a valid tag carries query state. A bare link has no tag at all. */
+export type PageParamsResult = Readonly<{
+  kind: 'bare' | 'valid' | 'rejected';
+  params: PageParams;
+}>;
 
 /** The `release` token of each handed-over query, reachable by `releaseTokenOf` and nothing else. */
 const RELEASE_TOKENS = new WeakMap<object, unknown>();
@@ -58,7 +63,8 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
  * of the same length are compared, in constant time.
  */
 function sameTag(received: unknown, expected: string): boolean {
-  if (typeof received !== 'string' || !BASE64URL.test(received)) return false;
+  if (typeof received !== 'string' || received.length !== expected.length) return false;
+  if (!BASE64URL.test(received)) return false;
   const bytes = Buffer.from(received, 'base64url');
   const want = Buffer.from(expected, 'base64url');
   // Spare bits let several texts decode to the same bytes; only the canonical one was drawn.
@@ -77,16 +83,35 @@ export async function pageParams(
   return handOver(session, await searchParams);
 }
 
+/**
+ * For routes that also read a record named in the path. Check for `rejected`
+ * before fetching it, even when the sanitized query would be empty either way.
+ */
+export async function pageParamsWithContext(
+  session: WebSession,
+  searchParams: Promise<Params> | Params,
+): Promise<PageParamsResult> {
+  return validateQuery(session, await searchParams);
+}
+
 /** `pageParams` for a query already awaited. */
 export function handOver(session: WebSession, query: Params): PageParams {
-  if (!sameTag(query[CONTEXT_PARAM], pageContext(session))) return {};
+  return validateQuery(session, query).params;
+}
+
+function validateQuery(session: WebSession, query: Params): PageParamsResult {
+  // Resolve the session's pinned organization even for a bare link.
+  const expected = pageContext(session);
+  const tag = query[CONTEXT_PARAM];
+  if (tag === undefined) return { kind: 'bare', params: {} };
+  if (!sameTag(tag, expected)) return { kind: 'rejected', params: {} };
   const params: PageParams = Object.fromEntries(
     Object.entries(query).filter(([name]) => name !== CONTEXT_PARAM && name !== RELEASE_QUERY),
   );
   // The release outcome is signed and read by one function; to a page the key does not exist.
   const token = query[RELEASE_QUERY];
   RELEASE_TOKENS.set(params, Array.isArray(token) ? token[0] : token);
-  return params;
+  return { kind: 'valid', params };
 }
 
 /** `path` with `params`, bound to the organization this session acts for. */
