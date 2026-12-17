@@ -1,5 +1,6 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
+import { MAX_QUANTITY } from '@/lib/demand-commands';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { currentSession } from '@/server/current-session';
 import { submitDemand } from '@/server/demand-commands';
@@ -99,6 +100,12 @@ function form(): HTMLFormElement {
   return screen.getByRole('button', { name: 'ثبت نیاز' }).closest('form')!;
 }
 
+function editQuantity(value: string): void {
+  fireEvent.change(form().querySelector('[name="quantity"]')!, { target: { value } });
+}
+
+const previewName = { name: 'برآورد تجمیع' };
+
 beforeEach(() => {
   jest.clearAllMocks();
   useUnresolvedStore(memoryUnresolvedStore());
@@ -153,6 +160,7 @@ it('follows the scoped link without parts, sends only product and entered quanti
   );
   expect(new FormData(fresh).getAll('productId')).toEqual([open.productId]);
   expect(new FormData(fresh).getAll('quantity')).toEqual(['12']);
+  expect(screen.queryByRole('region', previewName)).toBeNull();
 
   view.rerender(await page(boundQuery(session, { fromAggregation: 'AGG-2' })));
   expect(callGateway).toHaveBeenCalledTimes(2);
@@ -160,6 +168,83 @@ it('follows the scoped link without parts, sends only product and entered quanti
   expect(held.get('productId')).toBe('');
   for (const field of [SUBMISSION_FIELD, REPLAY_FIELD]) {
     expect(held.get(field)).toBe(data.get(field));
+  }
+});
+
+it('projects below, at and above the authorized threshold without sending a command', async () => {
+  jest.mocked(callGateway).mockResolvedValue({
+    data: { ...open, setting: { ...open.setting, minQuantity: 10 } },
+    correlationId: 'detail',
+  });
+  render(
+    await page({
+      ...boundQuery(session, source),
+      totalQuantity: '90',
+      minQuantity: '99',
+      quantity: '1',
+    }),
+  );
+  const panel = within(screen.getByRole('region', previewName));
+  const status = panel.getByRole('status');
+  expect(panel.getByText('جمع هنگام بارگذاری').nextElementSibling?.textContent).toBe('۳');
+  expect(panel.getByText('آستانه').nextElementSibling?.textContent).toBe('۱۰');
+  expect(status.textContent).toBe('');
+  for (const [quantity, total, remaining] of [
+    [' ۲ ', '۵', '۵'],
+    ['٧', '۱۰', '۰'],
+    ['9', '۱۲', '۰'],
+  ] as const) {
+    editQuantity(quantity);
+    expect(panel.getByText('جمع برآوردی با نیاز شما').nextElementSibling?.textContent).toBe(total);
+    expect(panel.getByText('مقدار باقی‌مانده تا آستانه').nextElementSibling?.textContent).toBe(
+      remaining,
+    );
+  }
+  editQuantity(String(MAX_QUANTITY));
+  expect(status.textContent).toContain('از سقف مجاز پنجره');
+  for (const value of ['0', '1.5', '1e3', String(MAX_QUANTITY + 1), '']) {
+    editQuantity(value);
+    expect(status.textContent).toBe('');
+  }
+  expect(callGateway).toHaveBeenCalledTimes(1);
+  expect(submitDemand).not.toHaveBeenCalled();
+});
+
+it('drops the estimate on a product mismatch and starts a fresh draft for a changed product', async () => {
+  const view = render(await page());
+  editQuantity('2');
+  expect(screen.getByText('جمع برآوردی با نیاز شما')).toBeTruthy();
+  const productId = 'PRD_01J00000000000000000000002';
+  fireEvent.change(form().querySelector('[name="productId"]')!, { target: { value: productId } });
+  editQuantity('4');
+  expect(screen.queryByRole('region', previewName)).toBeNull();
+  jest
+    .mocked(callGateway)
+    .mockResolvedValue({ data: { ...open, productId }, correlationId: 'detail' });
+  view.rerender(await page());
+  expect(new FormData(form()).get('productId')).toBe(productId);
+  expect(new FormData(form()).get('quantity')).toBe('');
+  expect(within(screen.getByRole('region', previewName)).getByRole('status').textContent).toBe('');
+  expect(submitDemand).not.toHaveBeenCalled();
+});
+
+it('retires the estimate at the closing instant even if the buyer stops typing', async () => {
+  jest.useFakeTimers({ now });
+  try {
+    render(await page());
+    editQuantity('۱');
+    expect(screen.getByText('جمع برآوردی با نیاز شما')).toBeTruthy();
+    act(() => {
+      jest.advanceTimersByTime(hour);
+    });
+    expect(screen.queryByRole('region', previewName)).toBeNull();
+    expect(screen.getByText(/مهلت این پنجره گذشته است/)).toBeTruthy();
+    editQuantity('2');
+    expect(screen.queryByRole('region', previewName)).toBeNull();
+    expect(callGateway).toHaveBeenCalledTimes(1);
+    expect(submitDemand).not.toHaveBeenCalled();
+  } finally {
+    jest.useRealTimers();
   }
 });
 
@@ -184,6 +269,7 @@ it.each([
   expect(screen.queryByRole('link', { name: actionName })).toBeNull();
   view.rerender(await page());
   expect(screen.queryByRole('button', { name: 'ثبت نیاز' })).toBeNull();
+  expect(screen.queryByRole('region', previewName)).toBeNull();
   expect(screen.getByText('باز بودن پنجرهٔ تجمیع برای این کالا تأیید نشد.')).toBeTruthy();
   expect(view.container.textContent).not.toContain(row.productId);
 });
@@ -193,6 +279,7 @@ it.each(['missing', 'foreign'])('discards %s organization context before lookup'
   render(await page(params));
   expect(callGateway).not.toHaveBeenCalled();
   expect(new FormData(form()).get('productId')).toBe('');
+  expect(screen.queryByRole('region', previewName)).toBeNull();
 });
 
 it('does not resolve ambiguous window references', async () => {

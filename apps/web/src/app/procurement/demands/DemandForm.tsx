@@ -24,6 +24,7 @@ import {
 import { toPersianDigits } from '@/lib/format';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 
+import { AggregationPreview, type AggregationSnapshot } from './AggregationPreview';
 import { submitDemandRequest } from './demand-actions';
 import { IDLE_DEMAND_FORM, type DemandFormState } from './demand-form-state';
 
@@ -54,11 +55,11 @@ function valuesOf(state: DemandFormState): DemandFormValues {
 export function DemandForm({
   csrfToken,
   submission,
-  aggregationProductId,
+  aggregation,
   products = [],
 }: {
   csrfToken: string;
-  aggregationProductId?: string;
+  aggregation?: AggregationSnapshot;
   products?: readonly CatalogueChoice[];
   /**
    * Minted for this render and bound to this session — or, while a submission
@@ -68,6 +69,7 @@ export function DemandForm({
   submission: { readonly id: string; readonly replay: string };
 }): React.JSX.Element {
   const [state, action, pending] = useActionState(submitDemandRequest, IDLE_DEMAND_FORM);
+  const [draft, setDraft] = useState<Pick<DemandFormValues, 'productId' | 'quantity'> | null>(null);
   const choiceId = useId();
 
   const values = valuesOf(state);
@@ -82,9 +84,23 @@ export function DemandForm({
   const locked = state.kind === 'IN_PROGRESS';
   const closed = state.kind === 'EXPIRED' || state.kind === 'UNCONFIRMED';
   const choosing = products.length > 0 && !locked && !closed && state.kind !== 'HELD';
+  const preview =
+    !choosing && !pending && (state.kind === 'IDLE' || state.kind === 'INVALID')
+      ? aggregation
+      : undefined;
+
+  function updateDraft(event: React.ChangeEvent<HTMLInputElement>): void {
+    const fields = event.currentTarget.form?.elements;
+    const product = fields?.namedItem('productId');
+    const quantity = fields?.namedItem('quantity');
+    setDraft({
+      productId: product instanceof HTMLInputElement ? product.value : '',
+      quantity: quantity instanceof HTMLInputElement ? quantity.value : '',
+    });
+  }
 
   return (
-    <form action={action} className="flex flex-col gap-4">
+    <form action={action} onReset={() => setDraft(null)} className="flex flex-col gap-4">
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={current.id} />
       <input type="hidden" name={REPLAY_FIELD} value={current.replay} />
@@ -143,7 +159,7 @@ export function DemandForm({
             required
             error={errors.productId}
             hint={
-              aggregationProductId
+              aggregation
                 ? 'کالای خرید تجمیعی انتخاب‌شده. پنجرهٔ تجمیع هنگام ثبت نیاز تعیین می‌شود.'
                 : 'شناسه کالا در بازار، به شکل PRD_…'
             }
@@ -152,9 +168,10 @@ export function DemandForm({
               <input
                 {...control}
                 name="productId"
-                readOnly={aggregationProductId !== undefined}
+                readOnly={aggregation !== undefined}
+                onChange={preview && updateDraft}
                 defaultValue={
-                  locked ? values.productId : (aggregationProductId ?? values.productId)
+                  locked ? values.productId : (aggregation?.productId ?? values.productId)
                 }
                 dir="ltr"
                 autoComplete="off"
@@ -170,6 +187,7 @@ export function DemandForm({
             <input
               {...control}
               name="quantity"
+              onChange={preview && updateDraft}
               defaultValue={values.quantity}
               inputMode="numeric"
               dir="ltr"
@@ -180,6 +198,16 @@ export function DemandForm({
           )}
         </Field>
       </div>
+
+      {preview && (
+        <AggregationPreview
+          snapshot={preview}
+          productId={
+            draft?.productId ?? (state.kind === 'IDLE' ? preview.productId : values.productId)
+          }
+          quantity={draft?.quantity ?? values.quantity}
+        />
+      )}
 
       <Field
         label="یادداشت"

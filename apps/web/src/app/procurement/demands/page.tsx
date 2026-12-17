@@ -65,15 +65,20 @@ async function newDemand(
   if (fromAggregation !== undefined) {
     const sourceId = typeof fromAggregation === 'string' ? fromAggregation : undefined;
     const source = sourceId ? await fetchAggregation(session, sourceId) : null;
-    const productId = source?.kind === 'OK' ? aggregationProduct(source.data) : null;
+    const window = source?.kind === 'OK' && aggregationProduct(source.data) ? source.data : null;
     return (
       <>
-        {productId ? (
+        {window ? (
           <DemandForm
-            key={sourceId}
+            key={`${window.id}:${window.productId}`}
             csrfToken={session.csrfToken}
             submission={mintDemandSubmission(session)}
-            aggregationProductId={productId}
+            aggregation={{
+              productId: window.productId,
+              totalQuantity: window.totalQuantity,
+              minQuantity: window.setting.minQuantity,
+              closesAt: window.closesAt,
+            }}
           />
         ) : (
           <Alert tone="warning">باز بودن پنجرهٔ تجمیع برای این کالا تأیید نشد.</Alert>
