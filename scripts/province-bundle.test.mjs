@@ -34,7 +34,12 @@ function appPathsFor(modules) {
     '/auth/login/route': 'app/auth/login/route.js',
     '/auth/callback/route': 'app/auth/callback/route.js',
   };
-  if (modules.includes('parts')) paths['/orders/page'] = ordersPage;
+  if (modules.includes('parts')) {
+    paths['/marketplace/page'] = 'app/marketplace/page.js';
+    paths['/marketplace/[productId]/page'] = 'app/marketplace/[productId]/page.js';
+    paths['/orders/page'] = ordersPage;
+    paths['/orders/[id]/page'] = 'app/orders/[id]/page.js';
+  }
   if (modules.includes('procurement')) paths['/procurement/demands/page'] = demandsPage;
   return paths;
 }

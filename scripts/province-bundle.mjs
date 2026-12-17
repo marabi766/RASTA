@@ -24,8 +24,13 @@ const PRIVATE_FILE = /^(?:\.env.*|\.npmrc|\.netrc|\.pgpass|\.git|.*\.(?:pem|key|
 const WORKSPACE_SCOPE = '@rasta/';
 const REQUIRED_AUTH_PATHS = ['/login/page', '/auth/login/route', '/auth/callback/route'];
 const REQUIRED_MODULE_PATHS = {
-  parts: '/orders/page',
-  procurement: '/procurement/demands/page',
+  parts: [
+    '/marketplace/page',
+    '/marketplace/[productId]/page',
+    '/orders/page',
+    '/orders/[id]/page',
+  ],
+  procurement: ['/procurement/demands/page'],
 };
 
 /** @param {string} root @param {string} path */
@@ -56,8 +61,11 @@ function verifyAppPaths(server, modules) {
   for (const route of REQUIRED_AUTH_PATHS) {
     if (!Object.hasOwn(paths, route)) throw new Error();
   }
-  for (const [module, route] of Object.entries(REQUIRED_MODULE_PATHS)) {
-    if (modules.includes(module) && !Object.hasOwn(paths, route)) throw new Error();
+  for (const [module, routes] of Object.entries(REQUIRED_MODULE_PATHS)) {
+    if (!modules.includes(module)) continue;
+    for (const route of routes) {
+      if (!Object.hasOwn(paths, route)) throw new Error();
+    }
   }
   for (const [route, target] of Object.entries(paths)) {
     // Next emits relative paths with forward slashes. The copy filter forbids links in .next.
