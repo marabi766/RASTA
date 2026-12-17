@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { QuotationWithdrawnPayload } from '@rasta/contracts';
 import { RastaError, runUnscoped } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
@@ -51,8 +52,8 @@ export async function recordWithdrawal(
     eventName: 'QUOTATION_WITHDRAWN',
     aggregateId: payload.rfqId,
     organizationId: payload.organizationId,
-    occurredAt: createdAt,
-    payload,
+    occurredAt: new Date(createdAt),
+    payload: { ...payload },
   });
   const claimToken = randomUUID();
   let requestHash: string;
@@ -63,23 +64,31 @@ export async function recordWithdrawal(
       throw RastaError.upstreamUnavailable('rfq-key-provider');
     throw error;
   }
-  await runUnscoped(
+  const expected = {
+    ...withdrawalScope(payload.organizationId, payload.rfqId),
+    key: payload.quotationId,
+    claimToken,
+    requestHash,
+    state: COMPLETED,
+    responseStatus: ACKNOWLEDGED,
+    responseBody: true,
+    createdAt,
+    expiresAt: PERMANENT,
+  } satisfies IdempotencyKey;
+  // Keep the original proof and permanent expiry independent of mutable Prisma input.
+  const inserted = await runUnscoped(
     'Invited supplier completes its own withdrawal under the locked RFQ buyer and quotation',
     () =>
       tx.idempotencyKey.create({
         data: {
-          ...withdrawalScope(payload.organizationId, payload.rfqId),
-          key: payload.quotationId,
-          claimToken,
-          requestHash,
-          state: COMPLETED,
-          responseStatus: ACKNOWLEDGED,
-          responseBody: true,
-          createdAt,
-          expiresAt: PERMANENT,
+          ...expected,
+          createdAt: new Date(createdAt),
+          expiresAt: new Date(PERMANENT),
         },
       }),
   );
+  if (!isDeepStrictEqual(inserted, expected))
+    throw RastaError.internal('Persisted quotation withdrawal proof is inconsistent');
 }
 
 export function confirmsWithdrawal(
