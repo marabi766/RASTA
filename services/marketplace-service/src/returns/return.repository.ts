@@ -1,5 +1,7 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Injectable } from '@nestjs/common';
-import { getOrganizationId, runUnscoped } from '@rasta/nest-common';
+import { ERROR_CODES } from '@rasta/contracts';
+import { getOrganizationId, RastaError, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { Prisma } from '../generated/prisma';
 import type { OrderParties } from '../access/access';
@@ -258,10 +260,22 @@ export class ReturnRepository {
     tx: ExtendedPrismaClient,
     data: Prisma.ReturnStatusHistoryUncheckedCreateInput,
   ): Promise<void> {
-    await runUnscoped(
+    // Snapshot before create, including the mutable Date shared with the request update.
+    const expected = {
+      ...data,
+      fromStatus: data.fromStatus ?? null,
+      occurredAt: new Date(data.occurredAt),
+    };
+    const saved = await runUnscoped(
       'history mirrors the request it belongs to, whichever party moved it, and carries the buyer tenant',
       () => tx.returnStatusHistory.create({ data }),
     );
+    if (!isDeepStrictEqual(saved, expected)) {
+      throw new RastaError(
+        ERROR_CODES.INTERNAL_ERROR,
+        'Return status history could not be verified',
+      );
+    }
   }
 
   /**
