@@ -231,7 +231,8 @@ function apiModule(resource?: string, operation?: string): ProvinceModule | unde
     case 'assets':
       return operation === 'insurance-policies' ||
         operation === 'insurance-claims' ||
-        operation === 'insurance-quotes'
+        operation === 'insurance-quotes' ||
+        operation === 'insurance-simulations'
         ? 'insurance'
         : undefined;
     default:
