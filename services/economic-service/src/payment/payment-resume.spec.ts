@@ -170,8 +170,15 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
   );
   const store = new IdempotencyStore(prisma, env);
   const controller = new WalletController(wallets, payments, store);
-  const request = (actor = creator, amountMinor = '2500', instrument?: string) =>
-    runWithContext(actor, async () => controller.topUp(walletId, key, { amountMinor, instrument }));
+  const request = (
+    actor = creator,
+    amountMinor = '2500',
+    instrument?: string,
+    bearer = 'sample-access',
+  ) =>
+    runWithContext(actor, async () =>
+      controller.topUp(walletId, key, { amountMinor, instrument }, 'Bearer ' + bearer),
+    );
   const refused = async (actor = creator, amountMinor = '2500'): Promise<void> => {
     await expect(request(actor, amountMinor)).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
@@ -488,7 +495,10 @@ it.each([{ issuer: '' }, { subject: '' }, { userId: '' }, { authType: 'SERVICE' 
     // Even exact equality cannot turn an empty identity into proof.
     if (fields.issuer !== undefined) f.intent.createdByIssuer = fields.issuer;
     if (fields.subject !== undefined) f.intent.createdBySubject = fields.subject;
-    await f.refused({ ...creator, ...fields });
+    await expect(f.request({ ...creator, ...fields })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(f.tx.idempotencyKey.create).not.toHaveBeenCalled();
+    expect(f.provider.authorize).not.toHaveBeenCalled();
+    expect(f.credit).not.toHaveBeenCalled();
   },
 );
 
@@ -507,6 +517,26 @@ function retainClaim(
   keys.findUnique.mockResolvedValue(row);
   return row;
 }
+
+it.each(['AUTHORIZED', 'FAILED'] as const)(
+  'reissues proof without changing the historical %s outcome after refresh',
+  async (status) => {
+    const f = retry('purged', status);
+    const row = retainClaim(f.tx.idempotencyKey);
+    const { receiptProof, ...historical } = await f.request();
+    expect(receiptProof).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.responseBody).toStrictEqual(historical);
+    const refreshed = await f.request(creator, '2500', undefined, 'refreshed-access');
+    expect(refreshed).toStrictEqual({
+      ...historical,
+      receiptProof: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
+    expect(refreshed.receiptProof).not.toBe(receiptProof);
+    expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(f.credit).toHaveBeenCalledTimes(status === 'AUTHORIZED' ? 1 : 0);
+    expect(f.provider.capture).not.toHaveBeenCalled();
+  },
+);
 
 it.each([{ name: 'other' }, { simulated: false }])(
   'rejects an active decline if the injected provider changes %j',
@@ -535,6 +565,7 @@ it('rechecks a genuine decline on every active replay without replacing the rece
   retainClaim(keys);
   const first = await f.request();
   expect(first).toStrictEqual({
+    receiptProof: expect.stringMatching(/^[0-9a-f]{64}$/),
     paymentIntentId: f.intent.id,
     amountMinor: '2500',
     currency: 'IRR',

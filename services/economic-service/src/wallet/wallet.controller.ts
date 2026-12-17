@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import {
   Body,
   Controller,
@@ -10,7 +11,14 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { AllowService, RastaError, Roles, getOrganizationId, zodPipe } from '@rasta/nest-common';
+import {
+  AllowService,
+  RastaError,
+  Roles,
+  getContext,
+  getOrganizationId,
+  zodPipe,
+} from '@rasta/nest-common';
 import { WalletService } from './wallet.service';
 import { type PaymentReplay, verifiedPaymentView } from '../payment/payment-replay';
 import { PaymentService, type TopUpResult } from '../payment/payment.service';
@@ -165,7 +173,9 @@ export class WalletController {
     description:
       '**No real money moves.** The provider is a deterministic simulation (ADR-024); the ' +
       'response says so on every call. Requires an `Idempotency-Key`: a retry returns the ' +
-      'first response and does not charge again. The wallet is credited only on capture, ' +
+      'historical outcome and does not charge again. Both outcomes include receiptProof, ' +
+      'a lowercase hex HMAC-SHA256 over the v1 request context and historical result. ' +
+      'It is reissued for the current authenticated bearer on each retry. The wallet is credited only on capture, ' +
       'never on authorisation, so a failed capture leaves no balance to claw back. ' +
       'HTTP 422 BUSINESS_RULE_VIOLATION with `details[].code = TOP_UP_UNRESOLVED` means ' +
       'the outcome is still pending, including after the replay window expires. Keep the ' +
@@ -182,14 +192,24 @@ export class WalletController {
       canonicalBodyPipe(topUpSchema.omit({ idempotencyKey: true }).partial({ instrument: true })),
     )
     body: Omit<TopUpDto, 'idempotencyKey'>,
-  ): Promise<ReturnType<typeof toTopUpView>> {
+    @Headers('authorization') authorization: string | undefined,
+  ): Promise<ReturnType<typeof toTopUpView> & { receiptProof: string }> {
     assertNotAuditor();
     const key = requireIdempotencyKey(idempotencyKey);
     // A key conflict can disclose prior use before the replay guard runs.
     await this.payments.ownWallet(id);
+    // The guard has verified this bearer. Never persist it or its per-request MAC.
+    const bearer = authorization?.match(/^Bearer ([^ ]+)$/i)?.[1];
+    const { authType, issuer, subject, userId } = getContext();
+    if (!bearer || authType !== 'USER' || !issuer?.trim() || !subject?.trim() || !userId?.trim()) {
+      throw RastaError.forbidden('Missing top-up identity');
+    }
     const command = { ...body, idempotencyKey: key };
 
-    return this.idempotency.run<ReturnType<typeof toTopUpView>, PaymentReplay<TopUpResult>>(
+    const result = await this.idempotency.run<
+      ReturnType<typeof toTopUpView>,
+      PaymentReplay<TopUpResult>
+    >(
       'POST /v1/wallets/:id/top-up',
       key,
       targeted(id, body),
@@ -207,6 +227,14 @@ export class WalletController {
           ),
       },
     );
+    // Only sign after the owner, intent and historical replay checks have passed.
+    return {
+      ...result,
+      receiptProof: topUpProof(
+        { bearer, issuer, subject, walletId: id, submissionId: key },
+        result,
+      ),
+    };
   }
 }
 
@@ -254,4 +282,46 @@ function toTopUpView(result: TopUpResult) {
         }
       : null,
   };
+}
+
+/** Fixed field order, independent of JSONB ordering. Mirrored by the web wallet adapter. */
+function topUpProof(
+  {
+    bearer,
+    issuer,
+    subject,
+    walletId,
+    submissionId,
+  }: { bearer: string; issuer: string; subject: string; walletId: string; submissionId: string },
+  result: ReturnType<typeof toTopUpView>,
+): string {
+  const organizationId = getOrganizationId();
+  return createHmac('sha256', bearer)
+    .update(
+      JSON.stringify([
+        'rasta/wallet/top-up/v1',
+        organizationId,
+        issuer,
+        subject,
+        walletId,
+        submissionId,
+        result.amountMinor,
+        result.currency,
+        result.provider,
+        result.simulated,
+        result.paymentIntentId,
+        result.status,
+        result.transactionId,
+        result.journalId,
+        result.failureReason ?? null,
+        result.balances
+          ? [
+              result.balances.ledgerBalanceMinor,
+              result.balances.pendingBalanceMinor,
+              result.balances.availableBalanceMinor,
+            ]
+          : null,
+      ]),
+    )
+    .digest('hex');
 }

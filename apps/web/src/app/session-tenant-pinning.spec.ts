@@ -22,6 +22,7 @@
  * session stops acting — it is never moved to B.
  */
 
+import { signedTopUp } from '@/test/top-up-receipt';
 import { isValidElement, type ReactElement } from 'react';
 
 Object.assign(process.env, {
@@ -199,17 +200,29 @@ beforeEach(() => {
       const keys = credits.get(topUp[1]!) ?? new Set<string>();
       keys.add(headers.get('idempotency-key') ?? '');
       credits.set(topUp[1]!, keys);
-      return json(201, {
-        paymentIntentId: 'PAY_00000000000000000000000001',
-        transactionId: 'TXN_00000000000000000000000002',
-        journalId: 'JRN_00000000000000000000000003',
-        status: 'CAPTURED',
-        amountMinor: '50000',
-        currency: 'IRR',
-        provider: 'mock',
-        simulated: true,
-        failureReason: null,
-      });
+      return json(
+        201,
+        signedTopUp(
+          {
+            paymentIntentId: 'PAY_00000000000000000000000001',
+            transactionId: 'TXN_00000000000000000000000002',
+            journalId: 'JRN_00000000000000000000000003',
+            status: 'CAPTURED',
+            amountMinor: '50000',
+            currency: 'IRR',
+            provider: 'mock',
+            simulated: true,
+            failureReason: null,
+          },
+          {
+            bearer,
+            organizationId: organization,
+            subject: 'USR_1',
+            walletId: topUp[1]!,
+            submissionId: headers.get('idempotency-key')!,
+          },
+        ),
+      );
     }
     if (method === 'GET' && url.pathname === '/v1/users/me') {
       return json(200, {

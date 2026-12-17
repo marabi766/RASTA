@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import {
   amountMinorSchema,
   ID_PREFIXES,
@@ -258,11 +259,9 @@ const terminalFailureReason = z.enum([
 ]);
 
 // economic-service returns 201 for both terminal outcomes, including replays.
-// Its view omits request identifiers. Check any echoes before discarding them.
+// A legacy receipt without authenticated binding cannot settle a held submission.
 const topUpReceipt = z.strictObject({
-  organizationId: z.string().optional(),
-  walletId: z.string().optional(),
-  idempotencyKey: z.string().optional(),
+  receiptProof: z.string().regex(/^[0-9a-f]{64}$/),
   paymentIntentId: prefixedIdSchema(ID_PREFIXES.payment),
   amountMinor: balanceMinor.refine((amount) => amount !== '0'),
   currency: z.literal(IRR.code),
@@ -287,28 +286,52 @@ const topUpResultSchema = z.discriminatedUnion('status', [
   }),
 ]);
 
+// Mirror economic-service's topUpProof. Never pass the proof through to form state.
 const boundTopUpResult = (
-  organizationId: string | null,
+  session: WebSession,
   walletId: string,
   submissionId: string,
   amountMinor: string,
-) =>
-  topUpResultSchema.transform((receipt, ctx) => {
-    const { organizationId: tenant, walletId: wallet, idempotencyKey, ...result } = receipt;
-    if (
-      organizationId === null ||
-      (tenant !== undefined && tenant !== organizationId) ||
-      (wallet !== undefined && wallet !== walletId) ||
-      (idempotencyKey !== undefined && idempotencyKey !== submissionId) ||
-      result.amountMinor !== amountMinor
-    ) {
-      ctx.addIssue({ code: 'custom', message: 'Top-up receipt does not match request' });
-      return z.NEVER;
-    }
-    return result;
-  });
+  receipt: z.infer<typeof topUpResultSchema>,
+) => {
+  if (receipt.amountMinor !== amountMinor) return null;
+  const organizationId = actingOrganizationId(session);
+  const issuer = webServerEnv().OIDC_ISSUER_URL.replace(/\/+$/, '');
+  const { subject, accessToken } = session;
+  if (!organizationId || !issuer || !subject || !accessToken) return null;
+  const { receiptProof, ...result } = receipt;
+  const expected = createHmac('sha256', accessToken)
+    .update(
+      JSON.stringify([
+        'rasta/wallet/top-up/v1',
+        organizationId,
+        issuer,
+        subject,
+        walletId,
+        submissionId,
+        result.amountMinor,
+        result.currency,
+        result.provider,
+        result.simulated,
+        result.paymentIntentId,
+        result.status,
+        result.transactionId,
+        result.journalId,
+        result.failureReason ?? null,
+        result.balances
+          ? [
+              result.balances.ledgerBalanceMinor,
+              result.balances.pendingBalanceMinor,
+              result.balances.availableBalanceMinor,
+            ]
+          : null,
+      ]),
+    )
+    .digest();
+  return timingSafeEqual(expected, Buffer.from(receiptProof, 'hex')) ? result : null;
+};
 
-export type TopUpResult = z.infer<ReturnType<typeof boundTopUpResult>>;
+export type TopUpResult = NonNullable<ReturnType<typeof boundTopUpResult>>;
 
 export interface TopUpRequest {
   readonly amountMinor: string;
@@ -377,13 +400,19 @@ export async function topUpWallet(
     path: `/v1/wallets/${encodeURIComponent(walletId)}/top-up`,
     body: request,
     submissionId,
-    schema: boundTopUpResult(actingOrganizationId(session), walletId, submissionId, amountMinor),
+    schema: topUpResultSchema,
     mapping: {
       ...TOP_UP_FIELD_MAPPING,
       byDetailCode: { [TOP_UP_UNRESOLVED]: TOP_UP_UNRESOLVED },
     },
     fetchImpl,
   });
+  if (result.kind === 'CREATED') {
+    const data = boundTopUpResult(session, walletId, submissionId, amountMinor, result.data);
+    return data
+      ? { ...result, data }
+      : { kind: 'UNKNOWN_OUTCOME', correlationId: result.correlationId };
+  }
   if (
     result.kind === 'INVALID' &&
     (result.message?.includes(TOP_UP_UNRESOLVED) ||

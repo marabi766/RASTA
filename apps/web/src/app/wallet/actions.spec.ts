@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { signedTopUp } from '@/test/top-up-receipt';
 import { CSRF_FIELD } from '@/server/csrf';
 import { feedbackFor } from '@/test/release-query';
 import { RELEASE_FIELD } from '@/lib/release-messages';
@@ -144,15 +145,58 @@ beforeEach(() => {
 });
 
 describe('top-up gateway responses', () => {
+  it('uses the economic-service v1 capture and decline vectors for the synthetic gateway', () => {
+    const context = {
+      bearer: 'sample-access',
+      issuer: 'https://issuer.example',
+      subject: 'sample-creator',
+      organizationId: 'org-caller',
+      walletId: 'wallet-sample',
+      submissionId: 'sample-payment-key',
+    };
+    const payment = { paymentIntentId: 'intent-sample', amountMinor: '2500' };
+    const capture = signedTopUp(
+      {
+        ...CAPTURED,
+        ...payment,
+        transactionId: 'tx',
+        journalId: 'credit',
+        balances: {
+          ledgerBalanceMinor: '3100',
+          pendingBalanceMinor: '100',
+          availableBalanceMinor: '3000',
+        },
+      },
+      context,
+    );
+    const decline = signedTopUp({ ...DECLINED, ...payment, failureReason: 'DECLINED' }, context);
+    expect(capture.receiptProof).toBe(
+      '2d243ad524325ed4b7a0f37e5085c880478ee58afe878edf01eeaf05b55dd61e',
+    );
+    expect(decline.receiptProof).toBe(
+      'e3231d9cd655a154eeb06cc22d9b52f75bf581d7f4dc97fe13197ea93079d20a',
+    );
+  });
+
   const { topUpWallet: post } =
     jest.requireActual<typeof import('@/server/wallet')>('@/server/wallet');
 
-  function gateway(...receipts: unknown[]): string[] {
+  const binding = {
+    bearer: SESSION.accessToken,
+    organizationId: SESSION.organizationId,
+    subject: SESSION.subject,
+    walletId: WALLET_ID,
+  };
+  function gateway(...receipts: (Record<string, unknown> | Response)[]): string[] {
     const keys: string[] = [];
     const send: typeof fetch = async (_url, init) => {
-      keys.push(new Headers(init?.headers).get('idempotency-key') ?? '');
+      const submissionId = new Headers(init?.headers).get('idempotency-key') ?? '';
+      keys.push(submissionId);
       const receipt = receipts.shift();
-      return receipt instanceof Response ? receipt : Response.json(receipt, { status: 201 });
+      if (!receipt) throw new Error('Unexpected top-up request');
+      return receipt instanceof Response
+        ? receipt
+        : Response.json(signedTopUp(receipt, { ...binding, submissionId }), { status: 201 });
     };
     topUpWallet.mockImplementation((...args: Parameters<typeof post>) =>
       post(args[0], args[1], args[2], args[3], send),
@@ -222,12 +266,7 @@ describe('top-up gateway responses', () => {
   ])('settles fresh and replayed $status receipts $#', async (receipt) => {
     const form = formData({ amountMinor: '۱٬۰۰۰٬۰۰۰' });
     const key = form.get(SUBMISSION_FIELD);
-    const keys = gateway(receipt, {
-      ...receipt,
-      organizationId: SESSION.organizationId,
-      walletId: WALLET_ID,
-      idempotencyKey: key,
-    });
+    const keys = gateway(receipt, receipt);
     for (const attempt of [1, 2]) {
       const result = submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form);
       if (receipt.status === 'CAPTURED') {
@@ -251,6 +290,44 @@ describe('top-up gateway responses', () => {
       });
     }
     expect(keys).toEqual([key, key]);
+  });
+
+  describe.each([CAPTURED, DECLINED])('binding a $status receipt', (receipt) => {
+    it.each([
+      ['missing', { receiptProof: undefined }],
+      ['malformed', { receiptProof: 'legacy' }],
+      ['tenant', { organizationId: 'ORG-OTHER' }],
+      ['issuer', { issuer: 'https://other.example' }],
+      ['subject', { subject: 'another-admin' }],
+      ['bearer', { bearer: 'another-token' }],
+      ['wallet', { walletId: 'WLT_2' }],
+      ['submission', { submissionId: mintSubmissionId(SESSION) }],
+      ['intent', { paymentIntentId: 'PAY_00000000000000000000000004' }],
+      ['outcome', { status: receipt.status === 'FAILED' ? 'CAPTURED' : 'FAILED' }],
+    ] as const)(
+      'holds an equal-amount response with a crossed or absent %s proof',
+      async (_label, change) => {
+        const form = formData({ amountMinor: receipt.amountMinor });
+        const submissionId = String(form.get(SUBMISSION_FIELD));
+        const crossed = signedTopUp(
+          { ...receipt, ...change },
+          { ...binding, submissionId, ...change },
+        );
+        const keys = gateway({ ...receipt, receiptProof: crossed.receiptProof });
+        const saved = { submissionId, values: { amountMinor: receipt.amountMinor } };
+        expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
+          kind: 'UNCONFIRMED',
+          correlationId: expect.any(String),
+          ...saved,
+        });
+        const held = { kind: 'HELD', ...saved };
+        expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject(held);
+        const other = formData({ amountMinor: receipt.amountMinor });
+        expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, other)).toMatchObject(held);
+        expect(keys).toEqual([submissionId]);
+        expect(redirect).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it('holds a replay even for a one-rial mismatch beyond safe integer precision', async () => {

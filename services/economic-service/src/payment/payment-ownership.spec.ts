@@ -70,9 +70,14 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
   const request = (): Promise<unknown> =>
     runWithContext(context, async () => {
       if (route === 'topUp') {
-        return new WalletController(wallets, payments, store).topUp(id, key, {
-          amountMinor: '2500',
-        });
+        return new WalletController(wallets, payments, store).topUp(
+          id,
+          key,
+          {
+            amountMinor: '2500',
+          },
+          'Bearer sample-access',
+        );
       }
       return new PaymentController(payments, store).refund(id, key, { reason: 'sample refund' });
     });
@@ -148,6 +153,9 @@ const payment = {
   simulated: true,
   provider: 'mock',
 };
+// Synthetic v1 protocol vectors shared with the web wallet tests.
+const captureProof = '2d243ad524325ed4b7a0f37e5085c880478ee58afe878edf01eeaf05b55dd61e';
+const declineProof = 'e3231d9cd655a154eeb06cc22d9b52f75bf581d7f4dc97fe13197ea93079d20a';
 const balances = {
   ledgerBalanceMinor: '3100',
   pendingBalanceMinor: '100',
@@ -304,8 +312,9 @@ describe.each(routes)('%s retained payment', (route) => {
       failureReason: 'private',
       balances: { ...f.view.balances, accountId: 'private' },
     });
-    await expect(f.request()).resolves.toStrictEqual(f.view);
-    await expect(f.request()).resolves.toStrictEqual(f.view);
+    const expected = route === 'topUp' ? { ...f.view, receiptProof: captureProof } : f.view;
+    await expect(f.request()).resolves.toStrictEqual(expected);
+    await expect(f.request()).resolves.toStrictEqual(expected);
     expect(f.execute).not.toHaveBeenCalled();
     expect(f.release).not.toHaveBeenCalled();
     expect(f.transaction.findFirst).toHaveBeenCalledWith({
@@ -472,7 +481,7 @@ it('preserves the capture while a refund is unresolved', async () => {
     failureReason: 'REFUND_UNKNOWN',
   });
   f.journal.findMany.mockResolvedValue([{ ...f.capture, reversedBy: null }]);
-  await expect(f.request()).resolves.toStrictEqual(topUp);
+  await expect(f.request()).resolves.toStrictEqual({ ...topUp, receiptProof: captureProof });
 });
 
 function retainedFailure(failureReason: string | null, provider = payment.provider) {
@@ -521,7 +530,10 @@ it.each(['PROVIDER_DECLINED', 'CAPTURE_DECLINED', 'WALLET_BALANCE_LIMIT', 'CAPTU
   async (reason) => {
     const f = retainedFailure(reason);
     f.store(f.failed);
-    await expect(f.request()).resolves.toStrictEqual(f.failed);
+    await expect(f.request()).resolves.toStrictEqual({
+      ...f.failed,
+      receiptProof: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
   },
 );
 
@@ -529,7 +541,7 @@ it('replays only the recorded failure without inventing a capture', async () => 
   const f = retainedFailure('DECLINED');
   const { failed } = f;
   f.legacy({ ...failed, providerReference: 'private' });
-  await expect(f.request()).resolves.toStrictEqual(failed);
+  await expect(f.request()).resolves.toStrictEqual({ ...failed, receiptProof: declineProof });
   expect(f.transaction.findFirst).toHaveBeenCalledWith({
     where: { organizationId, sourceType: 'PAYMENT_INTENT', sourceReference: intent.id },
     select: { id: true },
