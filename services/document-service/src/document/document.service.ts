@@ -544,20 +544,9 @@ export class DocumentService {
   // 4. Download
   // =========================================================================
 
-  /**
-   * Issues a short-lived signed GET URL, if the document may be downloaded.
-   *
-   * The refusals are the point. A signed URL is a bearer credential for a
-   * private object: once issued it works for anyone holding it, with no token
-   * and no role. So the decision has to be made *before* signing, and it is
-   * made by {@link canDownload}, which is a pure function precisely so it can
-   * be enumerated in tests.
-   */
-  async createDownloadUrl(documentId: string): Promise<{
-    downloadUrl: string;
-    expiresInSeconds: number;
-    filename: string;
-    contentType: string;
+  private async downloadTarget(documentId: string): Promise<{
+    document: Document;
+    objectKey: string;
   }> {
     const document = await this.visibleDocument(documentId, assertDocumentReadable);
 
@@ -574,7 +563,17 @@ export class DocumentService {
       throw refusalError(decision);
     }
 
-    const objectKey = requireSealedKey(document);
+    return { document, objectKey: requireSealedKey(document) };
+  }
+
+  /** Issues a short-lived signed GET URL for an authorized, clean document. */
+  async createDownloadUrl(documentId: string): Promise<{
+    downloadUrl: string;
+    expiresInSeconds: number;
+    filename: string;
+    contentType: string;
+  }> {
+    const { document, objectKey } = await this.downloadTarget(documentId);
     const downloadUrl = await this.timeStorage('createDownloadUrl', () =>
       this.storage.createDownloadUrl({
         objectKey,
@@ -583,6 +582,11 @@ export class DocumentService {
         contentType: document.contentType,
       }),
     );
+
+    // Signing can race deletion, a new scan verdict or replacement of the
+    // sealed object. Reauthorize the exact key before releasing the bearer URL.
+    const current = await this.downloadTarget(documentId);
+    if (current.objectKey !== objectKey) throw RastaError.notFound('Document', documentId);
 
     downloadUrlsIssuedTotal.inc({
       service: SERVICE_NAME,
