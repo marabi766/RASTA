@@ -5491,7 +5491,7 @@
         ]
       },
       "post": {
-        "description": "Appends the next version (versions are never edited; the next one replaces it). It applies to windows opened afterwards only: an OPEN window keeps its snapshot. `expectedCurrentVersion` is the version the caller saw in force (null: none); any other current version — another person recorded one meanwhile — is 409 OPTIMISTIC_LOCK_FAILED and nothing is written. windowHours 1 to 8760; minQuantity 0 to 2147483647 (a threshold above the most a window can hold would never be reached); shortfallPolicy EXTEND, REFER or CLOSE — otherwise 400 VALIDATION_FAILED. AGGREGATION_SETTING_CHANGED, the audit record, is written in the same transaction. The caller holds a role PROCUREMENT_AGGREGATION_SETTING_ROLES names (default ORGANIZATION_ADMIN); any other role is 403 INSUFFICIENT_ROLE. Closed by default (S-02). One setting for the whole organization, every product (Q-119 (3)). The buyer’s own organization only: the organization the request acts for. AUDITOR, the platform administrator (SYSTEM_ADMIN, whatever organization it selected — the operator does not write a tenant’s business configuration, Q-119 (2)) and a service token are refused (403) before anything is read. Requires an `Idempotency-Key` (docs/06 § 6.8): the same key with the same body from the same user answers the original response and records nothing again; the same key with another body or user is 409 IDEMPOTENCY_KEY_REUSED.",
+        "description": "Appends the next version (versions are never edited; the next one replaces it). It applies to windows opened afterwards only: an OPEN window keeps its snapshot. `expectedCurrentVersion` is the version the caller saw in force (null: none); any other current version — another person recorded one meanwhile — is 409 OPTIMISTIC_LOCK_FAILED and nothing is written. windowHours 1 to 8760; minQuantity 0 to 2147483647 (a threshold above the most a window can hold would never be reached); shortfallPolicy EXTEND, REFER or CLOSE — otherwise 400 VALIDATION_FAILED. AGGREGATION_SETTING_CHANGED, the audit record, is written in the same transaction. The caller holds a role PROCUREMENT_AGGREGATION_SETTING_ROLES names (default ORGANIZATION_ADMIN); any other role is 403 INSUFFICIENT_ROLE. Closed by default (S-02). One setting for the whole organization, every product (Q-119 (3)). The buyer’s own organization only: the organization the request acts for. AUDITOR, the platform administrator (SYSTEM_ADMIN, whatever organization it selected — the operator does not write a tenant’s business configuration, Q-119 (2)) and a service token are refused (403) before anything is read. Requires an `Idempotency-Key` (docs/06 § 6.8): the same key with the same body from the same user returns the original setting with a refreshed receipt and records nothing again; the same key with another body or user is 409 IDEMPOTENCY_KEY_REUSED.",
         "operationId": "AggregationSettingController_record_v1",
         "parameters": [
           {
@@ -5541,14 +5541,16 @@
                     },
                     "settingVersion": {
                       "type": "integer",
-                      "minimum": 1,
-                      "nullable": true,
-                      "description": "null = the environment defaults (Q-10)."
+                      "minimum": 1
                     },
                     "recordedAt": {
                       "type": "string",
-                      "nullable": true,
-                      "description": "When that version was recorded (UTC, ISO 8601 with Z), or null for the environment defaults."
+                      "format": "date-time"
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "HMAC-SHA256 (aggregation-setting-receipt:v1) binding the writer, organization, Idempotency-Key, expected version, settings, recorded version and UTC instant. Regenerated with the request credential on replay."
                     }
                   },
                   "required": [
@@ -5556,7 +5558,8 @@
                     "minQuantity",
                     "shortfallPolicy",
                     "settingVersion",
-                    "recordedAt"
+                    "recordedAt",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }

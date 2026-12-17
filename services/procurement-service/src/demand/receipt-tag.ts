@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { currentActor, RastaError } from '@rasta/nest-common';
+import type { AggregationSettingView, AuthenticatedSettingReceipt } from '../setting/dto';
 import type {
   AggregationView,
   AuthenticatedCancellationReceipt,
@@ -102,6 +103,41 @@ export function cancellationReceiptSigner(
     ];
     return {
       ...view,
+      receiptTag: createHmac('sha256', key).update(JSON.stringify(tuple)).digest('hex'),
+    };
+  };
+}
+
+export function settingReceiptSigner(
+  authorization: string | string[] | undefined,
+  organizationId: string,
+  submissionId: string,
+  expectedCurrentVersion: number | null,
+): (view: AggregationSettingView) => AuthenticatedSettingReceipt {
+  const { userId, subject, token } = receiptCredential(authorization);
+  const key = createHmac('sha256', token).update('aggregation-setting-receipt:v1').digest();
+  return (view) => {
+    const { settingVersion, recordedAt } = view;
+    if (settingVersion !== (expectedCurrentVersion ?? 0) + 1 || !recordedAt) {
+      throw RastaError.internal('Inconsistent aggregation setting receipt');
+    }
+    // Fixed positions mirrored in the portal's aggregation-settings.ts.
+    const tuple = [
+      userId,
+      subject,
+      organizationId,
+      submissionId,
+      expectedCurrentVersion,
+      view.windowHours,
+      view.minQuantity,
+      view.shortfallPolicy,
+      settingVersion,
+      recordedAt,
+    ];
+    return {
+      ...view,
+      settingVersion,
+      recordedAt,
       receiptTag: createHmac('sha256', key).update(JSON.stringify(tuple)).digest('hex'),
     };
   };

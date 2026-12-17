@@ -91,14 +91,16 @@ describe('aggregation settings (plan PR 3)', () => {
       shortfallPolicy: 'REFER',
     });
     expect(recorded.status).toBe(201);
-    expect(recorded.body).toEqual({
+    const { receiptTag, ...view } = recorded.body;
+    expect(receiptTag).toMatch(/^[0-9a-f]{64}$/);
+    expect(view).toEqual({
       windowHours: 72,
       minQuantity: 500,
       shortfallPolicy: 'REFER',
       settingVersion: 1,
       recordedAt: T0.toISOString(),
     });
-    expect((await client(api, buyer(organizationId)).setting()).body).toEqual(recorded.body);
+    expect((await client(api, buyer(organizationId)).setting()).body).toEqual(view);
     expect(await events(organizationId)).toEqual([
       {
         organizationId,
@@ -416,7 +418,9 @@ describe('aggregation settings (plan PR 3)', () => {
     const retry = await setter.recordSetting(body, k).expect(201);
     expect(retry.body).toMatchObject({ settingVersion: 1, minQuantity: 5 });
     expect(await versions(organizationId)).toHaveLength(1);
-    expect(await events(organizationId)).toEqual([expect.objectContaining(retry.body)]);
+    const { receiptTag, ...view } = retry.body;
+    expect(receiptTag).toMatch(/^[0-9a-f]{64}$/);
+    expect(await events(organizationId)).toEqual([expect.objectContaining(view)]);
   });
 
   it('is idempotent under its key: the same answer, one version; another body under it is refused', async () => {

@@ -1,6 +1,10 @@
 import { z } from 'zod';
 import { SHORTFALL_POLICIES } from '../config/env';
-import { MAX_QUANTITY, settingSnapshotSchema } from '../demand/dto';
+import {
+  authenticatedDemandReceiptSchema,
+  MAX_QUANTITY,
+  settingSnapshotSchema,
+} from '../demand/dto';
 
 export { MAX_WINDOW_HOURS } from '../config/env';
 
@@ -57,3 +61,13 @@ export const aggregationSettingViewSchema = settingSnapshotSchema
   })
   .strict();
 export type AggregationSettingView = z.infer<typeof aggregationSettingViewSchema>;
+
+/** Only a completed write has a version, a recording instant and a credential-bound receipt. */
+export const authenticatedSettingReceiptSchema = aggregationSettingViewSchema.extend({
+  settingVersion: settingSnapshotSchema.shape.settingVersion.unwrap(),
+  recordedAt: z.string().datetime(),
+  receiptTag: authenticatedDemandReceiptSchema.shape.receiptTag.describe(
+    'HMAC-SHA256 (aggregation-setting-receipt:v1) binding the writer, organization, Idempotency-Key, expected version, settings, recorded version and UTC instant. Regenerated with the request credential on replay.',
+  ),
+});
+export type AuthenticatedSettingReceipt = z.infer<typeof authenticatedSettingReceiptSchema>;

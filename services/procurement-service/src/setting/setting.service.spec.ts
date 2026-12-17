@@ -4,6 +4,8 @@ import type { ProcurementEnv } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
 import type { AggregationSetting } from '../generated/prisma';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
+import type { IdempotencyStore } from '../shared/idempotency';
+import { AggregationSettingController } from './setting.controller';
 import type { DatabaseClock } from '../shared/clock';
 import type { AggregationSettingView, RecordAggregationSettingDto } from './dto';
 import { AggregationSettingRepository } from './setting.repository';
@@ -16,6 +18,7 @@ const actor: RequestContext = {
   startedAt: 0,
   authType: 'USER',
   userId: 'USR_1',
+  subject: 'user',
   platformUserId: true,
   roles: ['OPERATOR'],
   organizationId,
@@ -81,6 +84,7 @@ function fixture(row: AggregationSetting | null) {
     env,
   );
   return {
+    service,
     read,
     readInTransaction,
     create,
@@ -247,3 +251,65 @@ it.each([
     expect(f.commit).toHaveBeenCalledTimes(1);
   },
 );
+
+it('authenticates only verified writes and historical retries using the current credential', async () => {
+  const f = fixture(own);
+  let stored: AggregationSettingView | undefined;
+  const execute = jest.fn(
+    async (
+      _endpoint: string,
+      _key: unknown,
+      _command: unknown,
+      _status: number,
+      work: (claim: typeof f.fence) => Promise<AggregationSettingView>,
+      replay: { project(value: unknown): Promise<AggregationSettingView> },
+    ) => {
+      if (stored) return { result: await replay.project(stored) };
+      stored = await work(f.fence);
+      return { result: stored };
+    },
+  );
+  const controller = new AggregationSettingController(f.service, {
+    execute,
+  } as unknown as IdempotencyStore);
+  const post = (authorization?: string) =>
+    runWithContext(actor, () =>
+      controller.record(change, { 'idempotency-key': 'sub-key-0001', authorization }),
+    );
+  await expect(post()).rejects.toMatchObject({ status: 403 });
+  expect(execute).not.toHaveBeenCalled();
+
+  const first = await post('Bearer test-credential');
+  expect(first).toEqual({
+    windowHours: 12,
+    minQuantity: 20,
+    shortfallPolicy: 'CLOSE',
+    settingVersion: 4,
+    recordedAt: now.toISOString(),
+    receiptTag: '1089053ea5f10ef10b2ad118b1cc508377b1fec48637ec062c9750ec6a909799',
+  });
+  expect(stored).not.toHaveProperty('receiptTag');
+  const row = f.create.mock.calls[0]![0].data;
+  f.read.mockResolvedValue(row);
+  await expect(post('Bearer test-credential')).resolves.toEqual(first);
+  const refreshed = await post('Bearer refreshed-credential');
+  expect(refreshed).toEqual({ ...first, receiptTag: expect.stringMatching(/^[0-9a-f]{64}$/) });
+  expect(refreshed.receiptTag).not.toBe(first.receiptTag);
+  expect(f.read).toHaveBeenCalledWith({ where: { organizationId, version: 4 } });
+  for (const patch of [
+    { organizationId: 'ORG-B' },
+    { recordedBy: 'USR_2' },
+    { recordedAt: own.recordedAt },
+    { version: 5 },
+    { windowHours: 13 },
+    { minQuantity: 21 },
+    { shortfallPolicy: 'REFER' },
+  ]) {
+    f.read.mockResolvedValueOnce({ ...row, ...patch });
+    await expect(post('Bearer test-credential')).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  }
+  expect(f.create).toHaveBeenCalledTimes(1);
+  expect(f.enqueue).toHaveBeenCalledTimes(1);
+  expect(f.fence.complete).toHaveBeenCalledTimes(1);
+  expect(stored).not.toHaveProperty('receiptTag');
+});

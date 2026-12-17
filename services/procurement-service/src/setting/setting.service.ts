@@ -112,8 +112,8 @@ export class AggregationSettingService {
   }
 
   /** Check permission before looking up an idempotency key. */
-  assertMayRecord(): void {
-    this.access.assertSettingWriter();
+  assertMayRecord(): string {
+    return this.access.assertSettingWriter().organizationId;
   }
 
   /** Recheck the writer after the claim wait and rebuild only the version this command wrote. */

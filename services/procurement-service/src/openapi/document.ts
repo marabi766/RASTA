@@ -17,7 +17,11 @@ import { DemandService } from '../demand/demand.service';
 import { ENV } from '../tokens';
 import { AggregationSettingController } from '../setting/setting.controller';
 import { AggregationSettingService } from '../setting/setting.service';
-import { aggregationSettingViewSchema, recordAggregationSettingSchema } from '../setting/dto';
+import {
+  authenticatedSettingReceiptSchema,
+  aggregationSettingViewSchema,
+  recordAggregationSettingSchema,
+} from '../setting/dto';
 import {
   aggregationViewSchema,
   cancelAggregationSchema,
@@ -125,7 +129,7 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
     schema: authenticatedCancellationReceiptSchema,
   },
   'GET /v1/aggregation-settings': { status: '200', schema: aggregationSettingViewSchema },
-  'POST /v1/aggregation-settings': { status: '201', schema: aggregationSettingViewSchema },
+  'POST /v1/aggregation-settings': { status: '201', schema: authenticatedSettingReceiptSchema },
   'POST /v1/aggregations/{id}/rfq': { status: '201', schema: rfqViewSchema },
   'GET /v1/rfqs': { status: '200', schema: cursorPageOf(rfqViewSchema) },
   'GET /v1/rfqs/{id}': { status: '200', schema: rfqViewSchema },
