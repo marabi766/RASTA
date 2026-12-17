@@ -387,6 +387,21 @@ describe('fixture comparison', () => {
     },
   };
 
+  it('warns about active coverage without hiding the sample or requiring policy details', () => {
+    render(
+      <AssetRecords
+        {...renewalProps}
+        policies={ok([])}
+        renewal={undefined}
+        quotes={{ ...selectable, data: { ...comparison, coverageOverlap: true } }}
+      />,
+    );
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.getByText(/بیمهٔ فعال شخص ثالث این دارایی هم‌پوشانی دارد/)).toBeInTheDocument();
+    expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' })).toBeEnabled();
+    expect(section.getByText(/هیچ پرداختی انجام نمی‌شود.*پوششی ایجاد نمی‌شود/)).toBeInTheDocument();
+  });
+
   it('submits only an available selection, shows exact simulated terms and clears a stale review', async () => {
     const action = jest.mocked(submitInsuranceReview);
     action
@@ -401,6 +416,7 @@ describe('fixture comparison', () => {
       <AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />,
     );
     const section = within(screen.getByRole('region', { name: title }));
+    expect(section.queryByText(/هم‌پوشانی دارد/)).toBeNull();
     expect(section.getByText(/هیچ پرداختی انجام نمی‌شود.*پوششی ایجاد نمی‌شود/)).toBeInTheDocument();
     expect(section.queryByText(/شرایط آزمایشی/)).toBeNull();
     const button = section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' });

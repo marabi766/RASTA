@@ -221,14 +221,19 @@ export function canPreviewRenewal(policy: InsurancePolicySummary, now: Date): bo
   );
 }
 
+const quoteResponseSchema = insuranceComparisonSchema.extend({
+  coverageOverlap: z.literal(true).optional(),
+});
+type InsuranceQuoteResponse = z.infer<typeof quoteResponseSchema>;
+
 // ADR-046. Read the server clock at validation time, including on requests spanning midnight.
 export function insuranceComparisonSchemaFor(
   clock: () => Date,
   renewal?: InsurancePolicySummary,
-): typeof insuranceComparisonSchema {
-  return insuranceComparisonSchema.refine(({ window }) => {
+): typeof quoteResponseSchema {
+  return quoteResponseSchema.refine(({ window, coverageOverlap }) => {
     const now = clock();
-    if (renewal && !canPreviewRenewal(renewal, now)) return false;
+    if (renewal && (coverageOverlap || !canPreviewRenewal(renewal, now))) return false;
     const start = new Date(renewal?.validTo ?? now);
     const midnight = new Date(start).setUTCHours(0, 0, 0, 0);
     const expected =
@@ -250,10 +255,12 @@ async function readInsuranceQuotes(
   session: WebSession,
   assetId: string,
   renewal?: InsurancePolicySummary,
-): Promise<ReadResult<InsuranceComparison> | undefined> {
+): Promise<ReadResult<InsuranceQuoteResponse> | undefined> {
   if (!insuranceEnabled()) return undefined;
   if (renewal && !canPreviewRenewal(renewal, new Date())) return { kind: 'NOT_FOUND' };
-  const query = renewal ? `?renewalPolicyId=${encodeURIComponent(renewal.id)}` : '';
+  const query = renewal
+    ? `?renewalPolicyId=${encodeURIComponent(renewal.id)}`
+    : '?includeOverlap=true';
   return readFromGateway(
     session,
     `/v1/assets/${encodeURIComponent(assetId)}/insurance-quotes${query}`,
@@ -277,20 +284,26 @@ export interface InsuranceReviewForm {
   readonly tokens: Partial<Record<Sample, string>>;
 }
 
-export type InsuranceQuoteRead = ReadResult<InsuranceComparison> & {
+export type InsuranceQuoteRead = ReadResult<InsuranceQuoteResponse> & {
   readonly review?: InsuranceReviewForm;
 };
 
-// A changed expiry can change the disclosed gap even if the quote starts
-// at the same UTC midnight. Keep amounts and policy details out of the token.
+// Bind the disclosed gap or overlap even if dates and prices stay the same.
+// Keep amounts and policy details out of the token.
 function termsDigest(
-  data: InsuranceComparison,
+  data: InsuranceQuoteResponse,
   sample: Sample,
   renewal?: InsurancePolicySummary,
 ): string {
   return createHash('sha256')
     .update(
-      JSON.stringify([data.window, data.offers[sample], renewal?.validFrom, renewal?.validTo]),
+      JSON.stringify([
+        data.window,
+        data.offers[sample],
+        renewal?.validFrom,
+        renewal?.validTo,
+        ...(data.coverageOverlap ? [data.coverageOverlap] : []),
+      ]),
     )
     .digest('base64url');
 }
