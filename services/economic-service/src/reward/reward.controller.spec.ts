@@ -201,7 +201,10 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
     ...snapshot,
     rewardBalance: { findUnique: jest.fn().mockResolvedValue(null) },
     rewardLevel: { findFirst: jest.fn().mockResolvedValue(null) },
-    reward: { findMany: jest.fn().mockResolvedValue([]) },
+    reward: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      findMany: jest.fn().mockResolvedValue([]),
+    },
   };
   const db = {
     ...snapshot,
@@ -379,7 +382,7 @@ describe('reward module selection', () => {
       expect(tx.reward.findMany).toHaveBeenLastCalledWith({
         where: scope,
         orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-        take: 25,
+        take: 26,
       });
       for (const path of ['/me/participation', '/me/recognition']) {
         const response = await api(actor)
@@ -616,6 +619,125 @@ describe('reward module selection', () => {
     const readStanding = (): ReturnType<RewardService['myRewards']> =>
       asDriver(() => harness.app.get(RewardService).myRewards(25));
 
+    const rewardId = (index: number): string => 'RWD_' + String(index).padStart(26, '0');
+
+    it('traverses tied timestamps across two full pages and a tail without skipping grants', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const rows = Array.from({ length: 205 }, (_, i) => ({
+        ...grant,
+        id: rewardId(205 - i),
+        grantedAt: i < 150 ? at : new Date(at.getTime() - 1),
+      }));
+      tx.rewardBalance.findUnique.mockResolvedValue({
+        ...storedBalance,
+        levelId: null,
+        totalPoints: rows.length * grant.points,
+      });
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      for (const offset of [0, 100, 200]) {
+        const anchor = rows[offset - 1];
+        if (anchor) tx.reward.findFirst.mockResolvedValueOnce(anchor);
+        tx.reward.findMany.mockResolvedValueOnce(rows.slice(offset, offset + 101));
+        const response = await api('driver')
+          .get(root + '/me')
+          .query({ limit: 100, cursor })
+          .expect(200);
+        if (anchor) {
+          expect(tx.reward.findFirst).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+              where: { ...owner, id: anchor.id },
+            }),
+          );
+        }
+        expect(tx.reward.findMany).toHaveBeenLastCalledWith({
+          where: anchor
+            ? {
+                ...owner,
+                OR: [
+                  { grantedAt: { lt: anchor.grantedAt } },
+                  { grantedAt: anchor.grantedAt, id: { lt: anchor.id } },
+                ],
+              }
+            : owner,
+          orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+          take: 101,
+        });
+        expect(response.body.balance.totalPoints).toBe(rows.length * grant.points);
+        seen.push(...response.body.rewards.map(({ id }: { id: string }) => id));
+        cursor = response.body.nextCursor;
+        expect(cursor).toBe(offset === 200 ? undefined : rows[offset + 99]?.id);
+      }
+      expect(seen).toEqual(rows.map(({ id }) => id));
+    });
+
+    it('rejects unknown, cross-organization and cross-member anchors identically before reading the balance', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const cursor = rewardId(1);
+      for (const row of [
+        null,
+        { ...grant, id: cursor, organizationId: tenantB },
+        { ...grant, id: cursor, userId: 'USR_admin' },
+      ]) {
+        tx.reward.findFirst.mockResolvedValueOnce(row);
+        const response = await api('driver')
+          .get(root + '/me')
+          .query({ cursor })
+          .expect(400);
+        expect(response.body).toMatchObject({
+          code: 'VALIDATION_FAILED',
+          details: [{ path: 'cursor', message: 'cursor is not a row of this list' }],
+        });
+        expectNotDisclosed(response.body, [cursor, tenantB, 'USR_admin', grant.journalId]);
+      }
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      expect(tx.reward.findMany).not.toHaveBeenCalled();
+    });
+
+    it('refuses empty, malformed and repeated cursors before storage', async () => {
+      harness = await start(profile('rewards'));
+      for (const cursor of ['', 'private-value', [rewardId(1), rewardId(2)]]) {
+        const response = await harness
+          .api('driver')
+          .get(root + '/me')
+          .query({ cursor })
+          .expect(400);
+        expectNotDisclosed(response.body, ['private-value', rewardId(1), rewardId(2)]);
+      }
+      expect(harness.storage).not.toHaveBeenCalled();
+    });
+
+    it('omits the cursor when the last page is exactly full', async () => {
+      harness = await start(profile('rewards'));
+      harness.tx.rewardBalance.findUnique.mockResolvedValueOnce({
+        ...storedBalance,
+        levelId: null,
+      });
+      harness.tx.reward.findMany.mockResolvedValueOnce([{ ...grant, id: rewardId(1) }]);
+      const response = await harness
+        .api('driver')
+        .get(root + '/me')
+        .query({ limit: 1 })
+        .expect(200);
+      expect(response.body.rewards).toHaveLength(1);
+      expect(response.body).not.toHaveProperty('nextCursor');
+    });
+
+    it('checks ownership of the extra row before revealing another page exists', async () => {
+      harness = await start(profile('rewards'));
+      harness.tx.reward.findMany.mockResolvedValueOnce([
+        grant,
+        { ...grant, organizationId: tenantB },
+      ]);
+      await harness
+        .api('driver')
+        .get(root + '/me')
+        .query({ limit: 1 })
+        .expect(403);
+    });
+
     it('refuses a disabled read before opening a snapshot', async () => {
       harness = await start(profile('procurement'));
       await expect(readStanding()).rejects.toMatchObject({ code: 'FORBIDDEN' });
@@ -652,6 +774,7 @@ describe('reward module selection', () => {
       jest.spyOn(harness.app.get(RewardService), 'myRewards').mockResolvedValueOnce({
         balance: row,
         rewards: [...rewards],
+        hasMore: false,
       });
       const response = await harness
         .api('driver')
