@@ -447,7 +447,7 @@ function sampleDifference(first: string, second: string): string {
   return `نمونهٔ الف ${amount} ${delta < 0n ? 'کمتر' : 'بیشتر'} از نمونهٔ ب است.`;
 }
 
-function NewSaleDifferences({ offers }: { offers: InsuranceComparison['offers'] }): ReactNode {
+function OfferDifferences({ offers }: { offers: InsuranceComparison['offers'] }): ReactNode {
   const { sampleA, sampleB } = offers;
   if (sampleA.status !== 'AVAILABLE' || sampleB.status !== 'AVAILABLE') return null;
 
@@ -609,7 +609,7 @@ export function AssetRecords({
                 </Alert>
               ) : null}
               <InsuranceQuotes data={quotes.data} />
-              {renewal === undefined && <NewSaleDifferences offers={quotes.data.offers} />}
+              <OfferDifferences offers={quotes.data.offers} />
               {quoteLinks &&
               quotes.review?.assetId === quoteLinks.assetId &&
               quotes.review.renewalPolicyId === (renewal?.id ?? null) ? (

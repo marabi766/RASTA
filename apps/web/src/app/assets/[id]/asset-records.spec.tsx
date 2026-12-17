@@ -932,6 +932,43 @@ describe('fixture comparison', () => {
     },
   );
 
+  it('keeps tied renewal offers distinct from the selected offer’s change against the policy', () => {
+    const action = jest.mocked(submitInsuranceReview).mockClear();
+    const offer = {
+      ...comparison.offers.sampleA,
+      premiumMinor: '120000001',
+      deductibleMinor: '35000',
+    };
+    const offers = { sampleA: offer, sampleB: { ...offer } };
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: renewal.id,
+      tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+      preview: { current: renewal, window: comparison.window, offers },
+    };
+    render(
+      <AssetRecords
+        {...renewalProps}
+        quotes={{ ...ok({ ...comparison, offers }), review }}
+        quoteLinks={{ ...quoteLinks, requireSelection: true }}
+      />,
+    );
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    const ties = section.getAllByText('هر دو نمونه برابرند.');
+    expect(ties.map((tie) => tie.parentElement?.querySelector('dt')?.textContent)).toEqual([
+      'حق بیمه',
+      'فرانشیز',
+    ]);
+    expect(section.queryByRole('table')).toBeNull();
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+    expect(section.getByRole('status', premiumStatus)).toHaveTextContent(
+      'حق بیمهٔ پیشنهادی ۱ ریال بیشتر از حق بیمهٔ فعلی است.',
+    );
+    expect(section.getAllByText('هر دو نمونه برابرند.')).toHaveLength(2);
+    expect(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' })).toBeEnabled();
+    expect(action).not.toHaveBeenCalled();
+  });
+
   it('requires a fresh review after switching renewal offers and a new comparison on changed terms', async () => {
     const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
     const action = jest.mocked(submitInsuranceReview);
@@ -1023,7 +1060,17 @@ describe('fixture comparison', () => {
       />,
     );
     const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
-    expect(section.queryByText(differences)).toBeNull();
+    expect(section.getByRole('heading', { name: differences })).toBeVisible();
+    expect(
+      section.getByText('نمونهٔ الف ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۲۷۵٬۸۰۶ ریال بیشتر از نمونهٔ ب است.')
+        .parentElement,
+    ).toHaveTextContent(/^حق بیمه/);
+    expect(
+      section.getByText('نمونهٔ الف ۳۵٬۰۰۰ ریال کمتر از نمونهٔ ب است.').parentElement,
+    ).toHaveTextContent(/^فرانشیز/);
+    expect(
+      section.getByText(/همهٔ نام‌ها و مبالغ نمونه‌اند.*تمدید و پرداخت انجام نمی‌شود/),
+    ).toBeVisible();
     expect(section.getByText(/پایان بیمه‌نامهٔ فعلی هم‌زمان است/)).toBeInTheDocument();
     expect(section.queryByText(/وقفهٔ پوشش/)).toBeNull();
     expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).toBeChecked();
@@ -1069,6 +1116,8 @@ describe('fixture comparison', () => {
         quoteLinks={{ ...quoteLinks, requireSelection: true }}
       />,
     );
+    expect(section.queryByText(differences)).toBeNull();
+    expect(section.queryByText(/از نمونهٔ ب است/)).toBeNull();
     expect(section.queryByRole('table')).toBeNull();
     expect(section.queryByRole('button')).toBeNull();
     expect(section.getByRole('radio')).not.toBeChecked();
