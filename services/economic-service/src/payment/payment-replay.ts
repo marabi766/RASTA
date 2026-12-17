@@ -189,16 +189,10 @@ export async function failedTopUpView(
   };
 }
 
-// Follow only owned records. No identifier from the stored body selects a row.
-export async function captureEvidence(
+export async function captureTransactionId(
   db: ExtendedPrismaClient,
-  wallet: Pick<Wallet, 'ledgerAccountId'>,
   intent: PaymentIntent,
-): Promise<{
-  transactionId: string;
-  journalId: string;
-  leg: Pick<PaymentIntent, 'organizationId' | 'amountMinor' | 'currency'> & { accountId: string };
-}> {
+): Promise<string> {
   const { organizationId, transactionId, amountMinor, currency } = intent;
   if (!transactionId) throw invalid();
   const transaction = await db.transaction.findFirst({
@@ -217,6 +211,21 @@ export async function captureEvidence(
     select: { id: true },
   });
   if (transaction?.id !== transactionId) throw invalid();
+  return transactionId;
+}
+
+// Follow only owned records. No identifier from the stored body selects a row.
+export async function captureEvidence(
+  db: ExtendedPrismaClient,
+  wallet: Pick<Wallet, 'ledgerAccountId'>,
+  intent: PaymentIntent,
+): Promise<{
+  transactionId: string;
+  journalId: string;
+  leg: Pick<PaymentIntent, 'organizationId' | 'amountMinor' | 'currency'> & { accountId: string };
+}> {
+  const { organizationId, amountMinor, currency } = intent;
+  const transactionId = await captureTransactionId(db, intent);
   const leg = { organizationId, accountId: wallet.ledgerAccountId, amountMinor, currency };
   const journal = await db.journal.findFirst({
     where: {

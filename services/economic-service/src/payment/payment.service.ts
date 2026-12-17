@@ -4,6 +4,7 @@ import { ERROR_CODES, ID_PREFIXES, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { LedgerService } from '../ledger/ledger.service';
+import { PURPOSE_TYPE } from '../ledger/accounts';
 import { HOLD_NOT_FUNDED, WalletService } from '../wallet/wallet.service';
 import {
   WALLET_BALANCE_LIMIT,
@@ -27,6 +28,7 @@ import type { PaymentProvider, RefundResult } from './provider';
 import {
   assertTopUpCreator,
   captureEvidence,
+  captureTransactionId,
   failedTopUpView,
   matchesPaymentProvider,
   matchesPaymentWallet,
@@ -1034,6 +1036,7 @@ export class PaymentService {
       // wallet is active again. Returning a declined refund's hold, above,
       // moves money back *into* the wallet and is still allowed.
       if (wallet.status !== 'ACTIVE') throw refundWalletNotActive(intentId, wallet);
+      const journalId = await this.refundableJournalId(tx, row, wallet);
       const { holdId } = await this.wallets.placeHold(tx, {
         wallet,
         amountMinor: row.amountMinor,
@@ -1065,7 +1068,7 @@ export class PaymentService {
         outcome: REFUND_REQUESTED,
         due: 'GRACE',
       });
-      return { row, next: 'ASK' as const };
+      return { row, next: 'ASK' as const, journalId };
     });
 
     if (requested.next === 'RELEASED') throw requested.refusal;
@@ -1150,7 +1153,14 @@ export class PaymentService {
         if (row.failureReason !== REFUND_REQUESTED && row.failureReason !== REFUNDED_NOT_REVERSED) {
           throw RastaError.internal(`Payment intent ${intentId} lost its refund marker`);
         }
-        const view = await this.recordRefund(tx, row, wallet, actor, reason);
+        const view = await this.recordRefund(
+          tx,
+          row,
+          wallet,
+          actor,
+          reason,
+          requested.next === 'ASK' ? requested.journalId : undefined,
+        );
         await this.reconciliation.close(tx, {
           organizationId,
           paymentIntentId: intentId,
@@ -1182,6 +1192,98 @@ export class PaymentService {
     }
   }
 
+  // A transaction reference is not unique. Check all candidate headers before
+  // judging the legs, so a second malformed top-up cannot disappear in a filter.
+  private async refundableJournalId(
+    tx: ExtendedPrismaClient,
+    intent: PaymentIntent,
+    wallet: LockedWallet,
+    expectedId?: string,
+  ): Promise<string> {
+    const { organizationId, amountMinor, currency } = intent;
+    if (
+      organizationId !== getOrganizationId() ||
+      !matchesPaymentWallet(intent, wallet) ||
+      intent.status !== 'CAPTURED' ||
+      amountMinor <= 0n
+    ) {
+      throw RastaError.internal('Inconsistent refund target');
+    }
+    const transactionId = await captureTransactionId(tx, intent);
+    const platformId = this.ledger.ownerOf('PAYMENT_CLEARING', organizationId);
+    const legCount = 2;
+    const journals = await tx.journal.findMany({
+      where: { organizationId, transactionId, journalType: 'WALLET_TOP_UP' },
+      take: 2,
+      select: {
+        id: true,
+        organizationId: true,
+        transactionId: true,
+        journalType: true,
+        reversesId: true,
+        reversedBy: { select: { id: true } },
+        // Count even out-of-scope legs without reading their financial details.
+        _count: { select: { entries: true } },
+        entries: {
+          where: { organizationId: { in: [organizationId, platformId] } },
+          take: legCount,
+          select: {
+            organizationId: true,
+            accountId: true,
+            direction: true,
+            amountMinor: true,
+            currency: true,
+            account: {
+              select: { organizationId: true, currency: true, purpose: true, accountType: true },
+            },
+          },
+        },
+      },
+    });
+    const [journal] = journals;
+    if (
+      journals.length !== 1 ||
+      !journal?.id ||
+      (expectedId !== undefined && journal.id !== expectedId) ||
+      journal.organizationId !== organizationId ||
+      journal.transactionId !== transactionId ||
+      journal.journalType !== 'WALLET_TOP_UP' ||
+      journal.reversesId !== null ||
+      journal.reversedBy !== null ||
+      journal._count.entries !== legCount ||
+      journal.entries.length !== legCount
+    ) {
+      throw RastaError.internal('Inconsistent refund journal');
+    }
+    if (
+      !journal.entries.every(
+        (leg) =>
+          leg.amountMinor === amountMinor &&
+          leg.currency === currency &&
+          leg.account.organizationId === leg.organizationId &&
+          leg.account.currency === currency &&
+          leg.account.accountType === PURPOSE_TYPE[leg.account.purpose],
+      ) ||
+      !journal.entries.some(
+        (leg) =>
+          leg.direction === 'CREDIT' &&
+          leg.organizationId === organizationId &&
+          leg.accountId === wallet.ledgerAccountId &&
+          leg.account.purpose === 'WALLET',
+      ) ||
+      !journal.entries.some(
+        (leg) =>
+          leg.direction === 'DEBIT' &&
+          leg.organizationId === platformId &&
+          leg.accountId !== wallet.ledgerAccountId &&
+          leg.account.purpose === 'PAYMENT_CLEARING',
+      )
+    ) {
+      throw RastaError.internal('Inconsistent refund entries');
+    }
+    return journal.id;
+  }
+
   /**
    * Step 3 of a refund, in the caller's transaction: the hold goes back to the
    * wallet, the top-up is reversed, the balance is recomputed from the ledger,
@@ -1208,8 +1310,10 @@ export class PaymentService {
     wallet: LockedWallet,
     actor: string,
     reason: string,
+    expectedJournalId?: string,
   ): Promise<RefundResultView> {
     if (wallet.status !== 'ACTIVE') throw refundWalletNotActive(row.id, wallet);
+    const journalId = await this.refundableJournalId(tx, row, wallet, expectedJournalId);
     const hold = await this.refundHoldOf(tx, wallet, row.id);
     const returned = await this.wallets.refundHold(tx, {
       wallet,
@@ -1223,30 +1327,13 @@ export class PaymentService {
     // A defence, not the guard: the hold already reserved this amount.
     assertSufficient(wallet.id, returned.balances, row.amountMinor);
 
-    const topUpJournal = await runUnscoped(
-      'the top-up journal is found by the transaction it funded',
-      () =>
-        tx.journal.findFirst({
-          where: { transactionId: topUpTransactionOf(row), journalType: 'WALLET_TOP_UP' },
-          select: { id: true },
-        }),
-    );
-    if (!topUpJournal) {
-      throw RastaError.internal('The top-up journal for this payment could not be found');
-    }
-
-    const reversal = await this.ledger.reverse(
-      tx,
-      topUpJournal.id,
-      refundReason(row.id, reason),
-      actor,
-    );
+    const reversal = await this.ledger.reverse(tx, journalId, refundReason(row.id, reason), actor);
 
     const balances = await this.walletRepository.recomputeFromLedger(tx, wallet);
 
     const refundedAt = new Date();
     await tx.paymentIntent.update({
-      where: { id: row.id },
+      where: { id: row.id, organizationId: row.organizationId },
       // Resolved: the marker does not outlive the refund it described.
       data: { status: 'REFUNDED', refundedAt, failureReason: null },
     });

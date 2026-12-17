@@ -101,6 +101,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
         ),
     },
     journal: {
+      findMany: jest.fn(),
       findFirst: jest.fn().mockResolvedValue({ id: 'sample-journal' }),
     },
   };
@@ -111,7 +112,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
   } as unknown as PrismaService;
   const env = { ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24 } as EconomicEnv;
   const repository = new WalletRepository(prisma);
-  const ledger = { enqueue: jest.fn(), reverse: jest.fn() };
+  const ledger = { enqueue: jest.fn(), reverse: jest.fn(), ownerOf: jest.fn() };
   const wallets = new WalletService(repository, ledger as unknown as LedgerService, prisma);
   const credit = jest
     .spyOn(wallets, 'credit')
@@ -550,6 +551,41 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   });
   const reversal = { id: 'sample-reversal' };
   f.ledger.reverse.mockResolvedValue(reversal);
+  const platformId = 'sample-platform';
+  f.ledger.ownerOf.mockReturnValue(platformId);
+  const { amountMinor, currency, transactionId } = f.intent;
+  const credit = {
+    organizationId,
+    accountId: f.wallet.ledgerAccountId,
+    direction: 'CREDIT',
+    amountMinor,
+    currency,
+    account: { organizationId, currency, purpose: 'WALLET', accountType: 'LIABILITY' },
+  };
+  const debit = {
+    organizationId: platformId,
+    accountId: 'sample-clearing',
+    direction: 'DEBIT',
+    amountMinor,
+    currency,
+    account: {
+      organizationId: platformId,
+      currency,
+      purpose: 'PAYMENT_CLEARING',
+      accountType: 'ASSET',
+    },
+  };
+  const journal = {
+    id: 'sample-journal',
+    organizationId,
+    transactionId,
+    journalType: 'WALLET_TOP_UP',
+    reversesId: null,
+    reversedBy: null,
+    _count: { entries: 2 },
+    entries: [debit, credit],
+  };
+  f.tx.journal.findMany.mockResolvedValue([journal]);
   f.tx.journal.findFirst.mockImplementation(({ where }: { where: { journalType: string } }) =>
     where.journalType === 'REVERSAL' ? reversal : { id: 'sample-journal' },
   );
@@ -564,7 +600,7 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
     expect(f.ledger.reverse).toHaveBeenCalledTimes(outcome === 'REFUNDED' ? 1 : 0);
   };
-  return { ...f, request, once, keys, row, place, release };
+  return { ...f, request, once, keys, row, place, release, journal, debit, walletCredit: credit };
 }
 
 function recovery() {
@@ -585,7 +621,11 @@ function recovery() {
     finish: jest.fn().mockResolvedValue(1),
     escalate: jest.fn().mockResolvedValue(1),
   };
-  const tasks = { ownershipOf: () => ownership, recordOutcome: jest.fn() };
+  const tasks = {
+    ownershipOf: () => ownership,
+    recordOutcome: jest.fn(),
+    retryLater: jest.fn().mockResolvedValue(1),
+  };
   const confirmed = { refund: 'REFUNDED', authoritative: true, simulated: true };
   const getRefundStatus = jest.fn().mockResolvedValue(confirmed);
   const reconciler = new PaymentReconciler(
@@ -607,8 +647,128 @@ function recovery() {
     expect(f.ledger.reverse).not.toHaveBeenCalled();
     expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
   };
-  return { ...f, run, escalated, getRefundStatus, confirmed, task, ownership };
+  return { ...f, run, escalated, getRefundStatus, confirmed, task, ownership, tasks };
 }
+
+describe('refund journal evidence', () => {
+  it('only reverses the tenant top-up even when a foreign journal shares the reference', async () => {
+    const f = refundRetry('REFUNDED');
+    const foreign = { ...f.journal, id: 'foreign-journal', organizationId: 'foreign' };
+    f.tx.journal.findMany.mockImplementation(({ where }: { where: { organizationId: string } }) =>
+      [foreign, f.journal].filter((j) => j.organizationId === where.organizationId),
+    );
+    await expect(f.request()).resolves.toMatchObject({
+      reversalJournalId: 'sample-reversal',
+      amountMinor: '2500',
+      simulated: true,
+    });
+    expect(f.intent.status).toBe('REFUNDED');
+    f.once();
+    expect(f.tx.journal.findMany).toHaveBeenCalledTimes(2);
+    expect(f.tx.journal.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          organizationId,
+          transactionId: f.intent.transactionId,
+          journalType: 'WALLET_TOP_UP',
+        },
+        take: 2,
+      }),
+    );
+    expect(f.ledger.ownerOf).toHaveBeenCalledWith('PAYMENT_CLEARING', organizationId);
+    expect(f.ledger.reverse).toHaveBeenCalledWith(
+      f.tx,
+      f.journal.id,
+      expect.any(String),
+      creator.userId,
+    );
+  });
+
+  it.each<[string, (f: ReturnType<typeof refundRetry>) => void]>([
+    ['missing owned transaction', (f) => f.tx.transaction.findFirst.mockResolvedValue(null)],
+    ['missing journal', (f) => f.tx.journal.findMany.mockResolvedValue([])],
+    ['foreign journal', (f) => Object.assign(f.journal, { organizationId: 'foreign' })],
+    [
+      'duplicate top-up',
+      (f) =>
+        f.tx.journal.findMany.mockResolvedValue([f.journal, { ...f.journal, id: 'duplicate' }]),
+    ],
+    ['reversal', (f) => Object.assign(f.journal, { reversesId: 'original' })],
+    ['already reversed', (f) => Object.assign(f.journal, { reversedBy: { id: 'reversal' } })],
+    ['missing debit', (f) => f.journal.entries.shift()],
+    ['extra leg', (f) => f.journal.entries.push(f.debit)],
+    ['extra foreign leg', (f) => Object.assign(f.journal._count, { entries: 3 })],
+    ['foreign wallet', (f) => Object.assign(f.walletCredit, { accountId: 'foreign' })],
+    ['foreign wallet owner', (f) => Object.assign(f.walletCredit, { organizationId: 'foreign' })],
+    ['wrong credit amount', (f) => Object.assign(f.walletCredit, { amountMinor: 2499n })],
+    ['wrong debit amount', (f) => Object.assign(f.debit, { amountMinor: 2501n })],
+    ['wrong debit currency', (f) => Object.assign(f.debit, { currency: 'USD' })],
+    ['wrong clearing owner', (f) => Object.assign(f.debit.account, { organizationId: 'foreign' })],
+    [
+      'foreign clearing leg',
+      (f) => {
+        f.debit.organizationId = 'foreign';
+        f.debit.account.organizationId = 'foreign';
+      },
+    ],
+    ['debit to wallet', (f) => Object.assign(f.debit, { accountId: f.wallet.ledgerAccountId })],
+    [
+      'wrong clearing purpose',
+      (f) => Object.assign(f.debit.account, { purpose: 'WALLET', accountType: 'LIABILITY' }),
+    ],
+    ['wrong direction', (f) => Object.assign(f.debit, { direction: 'CREDIT' })],
+  ])('refuses %s before the hold or provider call', async (_, change) => {
+    const f = refundRetry('REFUNDED');
+    change(f);
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.place).not.toHaveBeenCalled();
+    expect(f.provider.refund).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('keeps the hold if a different journal is returned after provider confirmation', async () => {
+    const f = refundRetry('REFUNDED');
+    f.tx.journal.findMany
+      .mockResolvedValueOnce([f.journal])
+      .mockResolvedValue([{ ...f.journal, id: 'changed' }]);
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.intent).toMatchObject({ status: 'CAPTURED', failureReason: 'REFUNDED_NOT_REVERSED' });
+    expect(f.provider.refund).toHaveBeenCalledTimes(1);
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+  });
+
+  it('retries reconciliation without releasing the hold on ambiguous evidence', async () => {
+    const f = recovery();
+    f.intent.failureReason = 'REFUNDED_NOT_REVERSED';
+    f.env.ECONOMIC_PAYMENT_RECONCILER_BACKOFF_SECONDS = 10;
+    f.env.ECONOMIC_PAYMENT_RECONCILER_BACKOFF_MAX_SECONDS = 60;
+    f.tx.journal.findMany.mockResolvedValue([f.journal, { ...f.journal, id: 'duplicate' }]);
+    await expect(f.run()).resolves.toBe('retried');
+    expect(f.tasks.retryLater).toHaveBeenCalledWith(f.task, 'APPLY_FAILED', 10, true);
+    expect(f.getRefundStatus).not.toHaveBeenCalled();
+    expect(f.provider.refund).not.toHaveBeenCalled();
+    expect(f.ownership.finish).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the legs on a known refund without asking the provider again', async () => {
+    const f = refundRetry('REFUNDED');
+    f.intent.failureReason = 'REFUNDED_NOT_REVERSED';
+    f.walletCredit.currency = 'USD';
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.provider.refund).not.toHaveBeenCalled();
+    expect(f.place).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.intent.failureReason).toBe('REFUNDED_NOT_REVERSED');
+  });
+});
 
 describe('refund identity', () => {
   it.each([{ provider: 'foreign' }, { simulated: false }])(
