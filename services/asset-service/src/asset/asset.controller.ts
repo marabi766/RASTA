@@ -358,7 +358,7 @@ export class AssetController {
   @Roles('ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'UNION_ADMIN')
   @ApiOperation({
     summary: 'Record an insurance policy',
-    description: IDEMPOTENT_RECORD_DESCRIPTION,
+    description: `${IDEMPOTENT_RECORD_DESCRIPTION} If supplied, documentId must reference a registered INSURANCE_POLICY document. A missing or different class returns NOT_FOUND.`,
   })
   @ApiCreatedResponse({
     description:

@@ -49,6 +49,7 @@ import type {
 const EXPIRY_BATCH_SIZE = 200;
 /** How many held policies the sweep's error names; the gauge has the full count. */
 const HELD_POLICIES_LOGGED = 20;
+const POLICY_DOCUMENT_CLASS = 'INSURANCE_POLICY';
 
 interface PolicyClaim {
   key: string;
@@ -167,7 +168,12 @@ export class InsuranceService {
     // Keep the document-service call outside the transaction so it holds neither lock.
     const { documentId } = dto;
     if (documentId !== undefined) {
-      await this.assets.assertDocumentIsTheirs(asset.organizationId, assetId, documentId);
+      const document = await this.assets.assertDocumentIsTheirs(
+        asset.organizationId,
+        assetId,
+        documentId,
+      );
+      if (document.documentClass !== POLICY_DOCUMENT_CLASS) throw RastaError.notFound('Document');
     }
 
     const policyId = `INS_${ulid()}`;

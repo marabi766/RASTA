@@ -206,17 +206,24 @@ describe('InsuranceService', () => {
       return { h, key, claim, save, release, assertVisible, send };
     }
 
-    const registered: ResolvedDocument = {
+    const unclassified: ResolvedDocument = {
       id: 'DOC_POLICY',
       organizationId: DEH1,
       status: 'REGISTERED',
       ownerResourceType: 'Asset',
       ownerResourceId: ASSET_ID,
     };
+    const registered: ResolvedDocument = {
+      ...unclassified,
+      documentClass: 'INSURANCE_POLICY',
+    };
     const withDocument = createPolicySchema.parse({ ...POLICY, documentId: registered.id });
 
     it.each<[string, ResolvedDocument | null | RastaError]>([
       ['missing document', null],
+      ['wrong document class', { ...registered, documentClass: 'OTHER' }],
+      ['missing document class', unclassified],
+      ['noncanonical document class', { ...registered, documentClass: 'insurance_policy' }],
       ['foreign document', { ...registered, organizationId: 'ORG_OTHER' }],
       ['unregistered document', { ...registered, status: 'DELETED' }],
       ['document of another asset', { ...registered, ownerResourceId: 'AST_OTHER' }],
@@ -224,7 +231,7 @@ describe('InsuranceService', () => {
       ['lookup outage', RastaError.upstreamUnavailable('document-service')],
       ['lookup timeout', RastaError.upstreamTimeout('document-service', 3000)],
     ])('releases the claim without any policy writes for %s', async (_label, answer) => {
-      const { h, send, save, release } = policyReplay(withDocument);
+      const { h, send, save, release, key } = policyReplay(withDocument);
       if (answer instanceof RastaError) h.findDocument.mockRejectedValueOnce(answer);
       else h.findDocument.mockResolvedValueOnce(answer);
 
@@ -238,6 +245,7 @@ describe('InsuranceService', () => {
       expect(h.appended).toHaveLength(0);
       expect(save).not.toHaveBeenCalled();
       expect(release).toHaveBeenCalledTimes(1);
+      expect(release).toHaveBeenCalledWith(RECORD_POLICY_ENDPOINT, key, 'test-claim');
     });
 
     describe('policy expiry at write time', () => {
@@ -311,7 +319,7 @@ describe('InsuranceService', () => {
         expect(h.createPolicy).not.toHaveBeenCalled();
       });
 
-      it('checks a registered document once and replays its saved receipt after expiry', async () => {
+      it('checks an INSURANCE_POLICY document once and replays its saved receipt after expiry', async () => {
         const { h, send, save, claim, assertVisible } = policyReplay(withDocument);
         h.findDocument.mockResolvedValueOnce(registered);
 

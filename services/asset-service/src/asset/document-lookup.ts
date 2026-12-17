@@ -44,6 +44,7 @@ const MAX_ANSWER_BYTES = 1024 * 1024;
 export interface ResolvedDocument {
   readonly id: string;
   readonly organizationId: string;
+  readonly documentClass?: string;
   readonly status: 'REGISTERED' | 'DELETED';
   readonly ownerResourceType: string | null;
   readonly ownerResourceId: string | null;
@@ -74,6 +75,7 @@ export const UNCONFIGURED_DOCUMENT_LOOKUP: DocumentLookup = {
 const answerSchema = z.object({
   id: z.string(),
   organizationId: z.string(),
+  documentClass: z.string().optional(),
   status: z.enum(['REGISTERED', 'DELETED']),
   ownerResourceType: z.string().nullable(),
   ownerResourceId: z.string().nullable(),

@@ -5,6 +5,7 @@ import {
   DOCUMENT_LOOKUP,
   UNCONFIGURED_DOCUMENT_LOOKUP,
   type DocumentLookup,
+  type ResolvedDocument,
 } from './document-lookup';
 import { ulid } from 'ulid';
 import { ID_PREFIXES } from '@rasta/contracts';
@@ -1199,7 +1200,7 @@ export class AssetService {
     organizationId: string,
     assetId: string,
     documentId: string,
-  ): Promise<void> {
+  ): Promise<ResolvedDocument> {
     const found = await this.documentLookup.find(documentId, organizationId);
     const theirs =
       found !== null &&
@@ -1209,6 +1210,7 @@ export class AssetService {
       (found.ownerResourceType !== 'Asset' || found.ownerResourceId === assetId);
     // `documentId` is the client's text and may name nothing: not logged (S-09).
     if (!theirs) throw RastaError.notFound('Document');
+    return found;
   }
 
   /**
