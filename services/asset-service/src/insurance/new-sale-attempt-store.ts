@@ -22,18 +22,33 @@ const outcomeSchema = z.discriminatedUnion('status', [
 
 type Outcome = Readonly<z.infer<typeof outcomeSchema>>;
 export type Simulation = Exclude<Outcome, { status: 'TIMED_OUT' }>;
-export type AttemptKey = Readonly<{ key: string; requestHash: string; renewal?: true }>;
+export type AttemptKey = Readonly<{
+  key: string;
+  requestHash: string;
+  recheckRenewal?: () => Promise<void>;
+}>;
 type Attempt = { token: string; outcome: Outcome | null };
 
-function scope({ key, renewal }: AttemptKey) {
-  const endpoint = renewal ? renewalEndpoint : newSaleEndpoint;
+function scope({ key, recheckRenewal }: AttemptKey): {
+  organizationId: string;
+  endpoint: string;
+  key: string;
+} {
+  const endpoint = recheckRenewal ? renewalEndpoint : newSaleEndpoint;
   return { organizationId: getOrganizationId(), endpoint, key };
 }
 
 // As for asset registration, bind the stored response separately from the
 // JSON column. A substituted reference must never be shown on replay.
 function seal(request: AttemptKey, outcome: Outcome): string {
-  return hashRequest({ ...scope(request), ...request, responseStatus, outcome });
+  // Keep the v1 seal stable across restarts. The live guard is never serialized.
+  return hashRequest({
+    ...scope(request),
+    requestHash: request.requestHash,
+    ...(request.recheckRenewal ? { renewal: true } : {}),
+    responseStatus,
+    outcome,
+  });
 }
 
 export class NewSaleAttemptStore {
@@ -63,6 +78,8 @@ export class NewSaleAttemptStore {
     ) {
       throw RastaError.internal('Invalid insurance simulation record');
     }
+    // A competing claim may have kept this reader waiting past eligibility.
+    if (data.status === 'SIMULATED') await request.recheckRenewal?.();
     return { token, outcome: Object.freeze(data) };
   }
 
@@ -84,6 +101,9 @@ export class NewSaleAttemptStore {
   }
 
   async finish(request: AttemptKey, token: string, outcome: Outcome): Promise<boolean> {
+    // Evidence may arrive after expiry or transfer. Leave an uncertain claim
+    // intact on rejection so a retry can never dispatch a second simulation.
+    if (outcome.status === 'SIMULATED') await request.recheckRenewal?.();
     // Only the original claim or the exact saved timeout may be resolved.
     const resolvingTimeout = token === seal(request, { status: 'TIMED_OUT' });
     const { count } = await this.prisma.client.idempotencyKey.updateMany({

@@ -38,7 +38,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter {
     };
     await recheck();
     return {
-      request: { key: scope, requestHash, renewal: true },
+      request: { key: scope, requestHash, recheckRenewal: recheck },
       beforeDispatch: recheck,
     };
   }
