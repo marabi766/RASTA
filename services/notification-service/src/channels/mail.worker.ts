@@ -5,6 +5,7 @@ import {
   WorkerBoundary,
   workerOperation,
   claimWhenReady,
+  hasClaimBudget,
   createSystemContext,
   runWithContext,
   withinDeadline,
@@ -73,7 +74,7 @@ export const MAIL_ERROR_CLASSES = {
  *      catalogue. The delivery cites `(templateKey, version)`, and rendering
  *      from anything else would make that citation a lie the moment the
  *      catalogue moved on.
- *   3. **rechecks the lease and quiet hours, sends, then records.** A row marked sent
+ *   3. **renews the lease, rechecks quiet hours, sends, then records.** A row marked sent
  *      before the send is a message this platform claims to have delivered
  *      without evidence. The cost of this order is stated in `claimSendable` —
  *      a crash between the two sends the message twice.
@@ -260,22 +261,25 @@ export class MailWorker implements OnApplicationShutdown {
       return;
     }
 
-    // Both lookups can outlast the lease. Leave an unconfirmed claim untouched
-    // for recovery and keep the last read adjacent to SMTP submission.
-    let live: boolean;
+    // The lookups can consume almost the entire lease. Budget from before
+    // renewal so a slow acknowledgement cannot admit a stale send either.
+    const renewalStarted = performance.now();
+    let renewed: boolean;
     try {
-      live = await workerOperation(() => this.repository.hasLiveMailClaim(delivery));
+      renewed = await workerOperation(() =>
+        this.repository.renewMailClaim(delivery, this.options.leaseSeconds),
+      );
     } catch {
       this.boundary.assertActive();
-      this.logger.warn(`Delivery ${delivery.id} claim check unavailable; skipping send`);
+      this.logger.warn(`Delivery ${delivery.id} claim renewal unavailable; skipping send`);
       return;
     }
-    if (!live) {
-      this.logger.warn(`Delivery ${delivery.id} claim no longer live; skipping send`);
+    if (!renewed || !hasClaimBudget(renewalStarted, this.options)) {
+      this.logger.warn(`Delivery ${delivery.id} lacks a usable renewed lease; skipping send`);
       return;
     }
 
-    // Template loading or claim confirmation may have crossed the window start.
+    // Template loading or claim renewal may have crossed the window start.
     // Reuse the resolved preference so no further I/O separates this check from SMTP.
     const sendTime = this.options.now?.() ?? new Date();
     const beforeSend = applyQuietHours(sendTime, delivery.severity, window);

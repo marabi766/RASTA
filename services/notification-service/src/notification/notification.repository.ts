@@ -825,21 +825,35 @@ export class NotificationRepository {
   }
 
   /**
-   * Admission to SMTP only. Use the database wall clock at the check, even
-   * inside a transaction. Once submitted, settlement still fences by token.
+   * Lock before testing expiry so a concurrent claimant cannot leave us
+   * renewing a stale snapshot. A busy row is ineligible for this send.
+   * Settlement still fences on the original token after SMTP submission.
    */
-  async hasLiveMailClaim(
+  async renewMailClaim(
     delivery: Pick<SendableDelivery, 'organizationId' | 'id' | 'claimToken'>,
+    leaseSeconds: number,
   ): Promise<boolean> {
     if (getOrganizationId() !== delivery.organizationId) return false;
     const rows = await this.prisma.client.$queryRaw<{ id: string }[]>`
-      SELECT "id" FROM "notification_delivery"
-       WHERE "organization_id" = ${delivery.organizationId}
-         AND "id" = ${delivery.id}
-         AND "channel" = 'EMAIL'
-         AND "status" = 'SENDING'
-         AND "claim_token" = ${delivery.claimToken}
-         AND "claim_expires_at" > clock_timestamp()
+      WITH "candidate" AS (
+        SELECT "id" AS "delivery_id", "organization_id" AS "tenant_id",
+               "claim_expires_at" AS "expires_at"
+          FROM "notification_delivery"
+         WHERE "organization_id" = ${delivery.organizationId}
+           AND "id" = ${delivery.id}
+           AND "channel" = 'EMAIL'
+           AND "status" = 'SENDING'
+           AND "claim_token" = ${delivery.claimToken}
+           FOR UPDATE SKIP LOCKED
+      )
+      UPDATE "notification_delivery" AS "d"
+         SET "claim_expires_at" = clock_timestamp() + make_interval(secs => ${leaseSeconds}),
+             "updated_at" = clock_timestamp()
+        FROM "candidate"
+       WHERE "d"."organization_id" = "candidate"."tenant_id"
+         AND "d"."id" = "candidate"."delivery_id"
+         AND "candidate"."expires_at" > clock_timestamp()
+      RETURNING "id"
     `;
     return rows.length === 1 && rows[0]?.id === delivery.id;
   }

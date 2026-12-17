@@ -494,6 +494,7 @@ describe('provincial notification claims', () => {
   const mailClaim = { id: 'delivery-a', organizationId: 'org-a', claimToken: 'first' };
   const context = createSystemContext({ organizationId: 'org-a', correlationId: 'sample-mail' });
   const databaseNow = 10_000;
+  const leaseSeconds = 73;
   const liveRow = {
     ...mailClaim,
     channel: 'EMAIL',
@@ -502,7 +503,7 @@ describe('provincial notification claims', () => {
   };
 
   it.each([
-    ['live', liveRow, true],
+    ['one millisecond left', liveRow, true],
     ['another tenant', { ...liveRow, organizationId: 'org-b' }, false],
     ['another delivery', { ...liveRow, id: 'delivery-b' }, false],
     ['another channel', { ...liveRow, channel: 'IN_APP' }, false],
@@ -511,48 +512,69 @@ describe('provincial notification claims', () => {
     ['expired', { ...liveRow, expiresAt: databaseNow - 1 }, false],
     ['at expiry', { ...liveRow, expiresAt: databaseNow }, false],
     ['no expiry', { ...liveRow, expiresAt: null }, false],
-  ] as const)('checks the current mail claim before sending (%s)', async (_case, row, expected) => {
-    const db = new DatabaseSync(':memory:');
-    try {
-      db.function('clock_timestamp', () => databaseNow);
-      db.exec(`CREATE TABLE notification_delivery (
-        id, organization_id, claim_token, channel, status, claim_expires_at
+  ] as const)(
+    'renews only a live mail claim from database time (%s)',
+    async (_case, row, expected) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        db.function('clock_timestamp', () => databaseNow);
+        db.exec(`CREATE TABLE notification_delivery (
+        id, organization_id, claim_token, channel, status, claim_expires_at, updated_at
       )`);
-      db.prepare('INSERT INTO notification_delivery VALUES (?, ?, ?, ?, ?, ?)').run(
-        row.id,
-        row.organizationId,
-        row.claimToken,
-        row.channel,
-        row.status,
-        row.expiresAt,
-      );
-      const query = jest.fn((strings: TemplateStringsArray, ...values: string[]) =>
-        db.prepare(strings.join('?')).all(...values),
-      );
-      const prisma = { client: { $queryRaw: query } } as unknown as PrismaService;
-      const repository = new NotificationRepository(prisma);
-      await expect(
-        runWithContext(context, () => repository.hasLiveMailClaim(mailClaim)),
-      ).resolves.toBe(expected);
-      expect(query).toHaveBeenCalledWith(
-        expect.any(Array),
-        mailClaim.organizationId,
-        mailClaim.id,
-        mailClaim.claimToken,
-      );
-    } finally {
-      db.close();
-    }
-  });
+        db.prepare('INSERT INTO notification_delivery VALUES (?, ?, ?, ?, ?, ?, NULL)').run(
+          row.id,
+          row.organizationId,
+          row.claimToken,
+          row.channel,
+          row.status,
+          row.expiresAt,
+        );
+        const query = jest.fn((strings: TemplateStringsArray, ...values: (string | number)[]) => {
+          // SQLite models time in milliseconds and has no row locks.
+          const sql = strings
+            .join('?')
+            .replace('FOR UPDATE SKIP LOCKED', '')
+            .replace('make_interval(secs => ?)', '(? * 1000)');
+          return db.prepare(sql).all(...values);
+        });
+        const prisma = { client: { $queryRaw: query } } as unknown as PrismaService;
+        const repository = new NotificationRepository(prisma);
+        await expect(
+          runWithContext(context, () => repository.renewMailClaim(mailClaim, leaseSeconds)),
+        ).resolves.toBe(expected);
+        expect(query).toHaveBeenCalledTimes(1);
+        expect(query).toHaveBeenCalledWith(
+          expect.any(Array),
+          mailClaim.organizationId,
+          mailClaim.id,
+          mailClaim.claimToken,
+          leaseSeconds,
+        );
+        expect(db.prepare('SELECT * FROM notification_delivery').all()).toEqual([
+          {
+            id: row.id,
+            organization_id: row.organizationId,
+            claim_token: row.claimToken,
+            channel: row.channel,
+            status: row.status,
+            claim_expires_at: expected ? databaseNow + leaseSeconds * 1000 : row.expiresAt,
+            updated_at: expected ? databaseNow : null,
+          },
+        ]);
+      } finally {
+        db.close();
+      }
+    },
+  );
 
   it('refuses another tenant’s mail claim before running raw SQL', async () => {
     const query = jest.fn();
     const prisma = { client: { $queryRaw: query } } as unknown as PrismaService;
     const repository = new NotificationRepository(prisma);
     const foreign = { ...mailClaim, organizationId: 'org-b' };
-    await expect(runWithContext(context, () => repository.hasLiveMailClaim(foreign))).resolves.toBe(
-      false,
-    );
+    await expect(
+      runWithContext(context, () => repository.renewMailClaim(foreign, leaseSeconds)),
+    ).resolves.toBe(false);
     expect(query).not.toHaveBeenCalled();
   });
 
