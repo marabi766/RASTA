@@ -237,6 +237,37 @@ describe('the list', () => {
     ]);
   });
 
+  describe.each([
+    { page: 'populated page', position: 1, items: [demand()] },
+    { page: 'empty follow-up', position: 2, items: [] },
+    { page: 'last allowed empty page', position: DEMAND_LIST_MAX_PAGES, items: [] },
+  ])('$page', ({ position, items }) => {
+    it.each([' \t', ' C', 'C\u00a0'])(
+      'rejects %j before returning or following it',
+      async (nextCursor) => {
+        const before = Array.from({ length: position - 1 }, (_, index) =>
+          ok({ items: [], nextCursor: String(index) }),
+        );
+        const { seen } = gateway(...before, ok({ items, nextCursor }));
+        const result = await fetchDemands(S);
+        expect(seen).toHaveLength(position);
+        expect(result).toEqual({
+          kind: 'MALFORMED',
+          correlationId: seen[position - 1]!.headers.get('x-correlation-id'),
+        });
+      },
+    );
+  });
+
+  it('preserves opaque cursors when following and returning them', async () => {
+    const cursor = 'A +/%&=';
+    const data = { items: [demand()], nextCursor: 'B +/%&=' };
+    const { seen } = gateway(ok({ items: [], nextCursor: cursor }), ok(data));
+    expect(await fetchDemands(S)).toEqual({ kind: 'OK', data });
+    expect(seen).toHaveLength(2);
+    expect(new URL(seen[1]!.url).searchParams.get('cursor')).toBe(cursor);
+  });
+
   it('rejects even a populated page that echoes the requested cursor', async () => {
     const { seen } = gateway(ok({ items: [demand()], nextCursor: 'A' }));
     const result = await fetchDemands(S, { cursor: 'A' });
