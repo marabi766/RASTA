@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { RastaError } from '@rasta/nest-common';
 import type {
@@ -29,6 +30,36 @@ type CapturedPayment = Readonly<CaptureTerms> & {
   readonly refunds: Map<string, RefundResult>;
 };
 type MockPayment = { status: 'AUTHORIZED' | 'FAILED' } | CapturedPayment;
+
+type MockAttempt = {
+  readonly captureHash: string;
+  // A capture received after restart has no local authorization evidence.
+  readonly authorization?: {
+    readonly requestHash: string;
+    readonly result: Readonly<AuthorizeResult>;
+  };
+};
+
+// Keep opaque instruments and authorization keys out of attempt records and errors.
+function fingerprint(...fields: (string | undefined)[]): string {
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+}
+
+function captureHash({
+  paymentIntentId,
+  providerReference,
+  amountMinor,
+  currency,
+  idempotencyKey,
+}: CaptureRequest): string {
+  return fingerprint(
+    paymentIntentId,
+    providerReference,
+    amountMinor.toString(),
+    currency,
+    idempotencyKey,
+  );
+}
 
 function matchesCapture(
   payment: MockPayment | undefined,
@@ -104,6 +135,10 @@ export class MockPaymentProvider implements PaymentProvider {
    * this service's own database.
    */
   private readonly states = new Map<string, MockPayment>();
+  // References can change with directives. Bind the intent independently of
+  // the reference, and reserve each authorization key within its organization.
+  private readonly attempts = new Map<string, MockAttempt>();
+  private readonly authorizationKeys = new Set<string>();
 
   /**
    * It cannot vouch for an absence (Codex on #164, HIGH 2). Its memory is one
@@ -117,29 +152,67 @@ export class MockPaymentProvider implements PaymentProvider {
   constructor(private readonly latencyMs = 0) {}
 
   async authorize(request: AuthorizeRequest): Promise<AuthorizeResult> {
+    const { paymentIntentId, organizationId, instrument, idempotencyKey, amountMinor, currency } =
+      request;
     await this.delay();
 
-    const { providerReference, failureCode } = mockAuthorizationTerms(
-      request.paymentIntentId,
-      request.instrument,
-    );
-
-    // The request determines the reply, but only the first authorization
-    // initializes the reference. A retry must preserve later capture/refund evidence.
-    if (!this.states.has(providerReference)) {
-      this.states.set(providerReference, { status: failureCode ? 'FAILED' : 'AUTHORIZED' });
+    const { providerReference, failureCode } = mockAuthorizationTerms(paymentIntentId, instrument);
+    const terms = captureHash({
+      paymentIntentId,
+      providerReference,
+      amountMinor,
+      currency,
+      idempotencyKey,
+    });
+    const requestHash = fingerprint(organizationId, terms, instrument);
+    const original = this.attempts.get(paymentIntentId)?.authorization;
+    if (original?.requestHash === requestHash) {
+      // Replaying the original reply must preserve later capture and refund evidence.
+      return { ...original.result };
     }
-    if (failureCode) {
-      return { outcome: 'FAILED', providerReference, failureCode, simulated: true };
+    const key = fingerprint(organizationId, idempotencyKey);
+    if (
+      this.attempts.has(paymentIntentId) ||
+      this.authorizationKeys.has(key) ||
+      this.states.has(providerReference)
+    ) {
+      throw RastaError.internal('Inconsistent mock authorization evidence');
     }
 
-    return { outcome: 'AUTHORIZED', providerReference, simulated: true };
+    const result: AuthorizeResult = failureCode
+      ? { outcome: 'FAILED', providerReference, failureCode, simulated: true }
+      : { outcome: 'AUTHORIZED', providerReference, simulated: true };
+    this.authorizationKeys.add(key);
+    this.attempts.set(paymentIntentId, {
+      captureHash: terms,
+      authorization: { requestHash, result },
+    });
+    this.states.set(providerReference, { status: result.outcome });
+    return { ...result };
   }
 
-  async capture(request: CaptureRequest): Promise<CaptureResult> {
+  async capture(input: CaptureRequest): Promise<CaptureResult> {
+    const terms = captureHash(input);
     await this.delay();
+    const request = { ...input };
     if (!isMockReference(request.paymentIntentId, request.providerReference)) {
       throw RastaError.internal('Inconsistent mock payment reference');
+    }
+    if (captureHash(request) !== terms) {
+      throw RastaError.internal('Inconsistent mock capture evidence');
+    }
+
+    const attempt = this.attempts.get(request.paymentIntentId);
+    const current = this.states.get(request.providerReference);
+    if (attempt) {
+      if (attempt.authorization?.result.outcome === 'FAILED' || attempt.captureHash !== terms) {
+        throw RastaError.internal('Inconsistent mock capture evidence');
+      }
+    } else {
+      // A valid reference can arrive after restart. Bind its first capture
+      // without claiming that this instance witnessed an authorization.
+      if (current) throw RastaError.internal('Inconsistent mock capture evidence');
+      this.attempts.set(request.paymentIntentId, { captureHash: terms });
     }
 
     // The directive travelled on the authorize call, so it is recovered from
@@ -147,9 +220,6 @@ export class MockPaymentProvider implements PaymentProvider {
     // consistent is what lets a test drive a capture failure without having to
     // thread a flag through the domain.
     const failure = directive(request.providerReference, 'fail-capture');
-    // A valid reference can arrive after a restart without local history.
-    // Otherwise only an authorization can advance to a capture outcome.
-    const current = this.states.get(request.providerReference);
     if (failure) {
       if (!current || current.status === 'AUTHORIZED') {
         this.states.set(request.providerReference, { status: 'FAILED' });
