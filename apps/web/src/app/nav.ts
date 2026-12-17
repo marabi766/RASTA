@@ -18,6 +18,7 @@ import {
   Shield,
   ShoppingCart,
   Store,
+  Tags,
   Truck,
   Undo2,
   Users,
@@ -79,6 +80,7 @@ export const DEMANDS_NAV_ITEM: SidebarItem = {
   label: 'نیازهای تدارکات',
 };
 
+export const SELLER_OFFERS = '/marketplace/offers';
 export const AGGREGATIONS = '/procurement/discovery';
 export const BUYER_RFQS = 'buyer-rfqs';
 export const INCOMING_SHIPMENTS = 'incoming-shipments';
@@ -119,6 +121,7 @@ export function portalNavFor(options: {
   readonly canReadIncomingShipments?: boolean;
   readonly canReadSuppliers?: boolean;
   readonly canReadReturns?: boolean;
+  readonly canManageSellerOffers?: boolean;
   readonly canReadDemands?: boolean;
   readonly discoveryContext?: string;
   readonly canReadBuyerRfqs?: boolean;
@@ -132,6 +135,9 @@ export function portalNavFor(options: {
     : NAV_BEFORE_PROJECTS;
   const items = [
     ...before,
+    ...(options.canManageSellerOffers
+      ? [{ href: SELLER_OFFERS, label: 'پیشنهادهای فروش سازمان' }]
+      : []),
     ...(options.canReadProjects ? [PROJECTS_ITEM] : []),
     ...(options.canReadTenders ? [TENDERS_ITEM] : []),
     ...(options.canReadContracts ? [CONTRACTS_ITEM] : []),
@@ -206,6 +212,7 @@ const NAVIGATION_APPEARANCE: Readonly<Partial<Record<string, NavigationAppearanc
   '/orders': { icon: ShoppingCart, group: PROCUREMENT_GROUP },
   '/returns': { icon: Undo2, group: PROCUREMENT_GROUP },
   '/marketplace': { icon: Store, group: PROCUREMENT_GROUP },
+  [SELLER_OFFERS]: { icon: Tags, group: PROCUREMENT_GROUP },
   '/inventory': { icon: Warehouse, group: PROCUREMENT_GROUP },
   [INCOMING_SHIPMENTS]: { icon: Truck, group: PROCUREMENT_GROUP },
   '/suppliers': { icon: Handshake, group: PROCUREMENT_GROUP },

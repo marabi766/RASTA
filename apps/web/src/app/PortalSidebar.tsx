@@ -1,6 +1,6 @@
 import { Sidebar } from '@/ui';
 import { canReadFleetInsights } from '@/server/fleet-insights';
-import { portalNavForSession } from '@/server/portal-nav';
+import { hasSellerRole, portalNavForSession } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
 import { globalRealmRoles } from '@/server/realm-roles';
 import type { WebSession } from '@/server/session';
@@ -24,9 +24,7 @@ export function visiblePortalNavigation(session: WebSession): readonly PortalIte
   const isSystemAdmin = globalRealmRoles(session.accessToken).includes('SYSTEM_ADMIN');
   const roles = sessionRoles(session) ?? [];
   const isAuditor = roles.includes('AUDITOR');
-  const canUseMarketplace = roles.some(role =>
-    ['SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'SUPPLIER'].includes(role),
-  );
+  const canUseMarketplace = roles.includes('PROCUREMENT_USER') || hasSellerRole(roles);
   const scopedItems = items.filter(({ href }) => {
     if (href === '/') return true;
     if (isAuditor) return false;

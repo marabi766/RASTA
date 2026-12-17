@@ -29,12 +29,21 @@ import {
   sessionRoles,
 } from '@/server/session-organization';
 
-import { AGGREGATIONS, BUYER_RFQS, INCOMING_SHIPMENTS, SUPPLIER_INVITATIONS, portalNavAppearance } from './nav';
+import {
+  AGGREGATIONS,
+  BUYER_RFQS,
+  INCOMING_SHIPMENTS,
+  SELLER_OFFERS,
+  SUPPLIER_INVITATIONS,
+  portalNavAppearance,
+} from './nav';
 import styles from './workspace-home.module.css';
 
 const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
+const HOME_SHORTCUT_LIMIT = 6;
 const ORGANIZATION_WORK = [
-  '/marketplace', '/orders', '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS,
+  '/marketplace', '/orders', SELLER_OFFERS,
+  '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS,
   '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
 ] as const;
@@ -51,6 +60,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [INCOMING_SHIPMENTS]: 'پیگیری محموله‌های ارسالی به سازمان شما',
   '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
   '/orders': 'مشاهده و پیگیری سفارش‌ها',
+  [SELLER_OFFERS]: 'ثبت پیشنهاد فروش و ویرایش قیمت و موجودی قطعات',
   '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
   [AGGREGATIONS]: 'پیگیری وضعیت و مهلت تجمیع نیازها',
   [BUYER_RFQS]: 'مشاهدهٔ استعلام‌های محرمانهٔ سازمان خریدار',
@@ -110,13 +120,15 @@ export default async function HomePage() {
   const organizationName = membershipName ??
     (organization?.kind === 'OK' && organization.data.id === actingOrganization ? organization.data.name : null);
   const workOrder = isPlatform ? PLATFORM_WORK : ORGANIZATION_WORK;
+  // Give sellers an extra slot so both confidential RFQ shortcuts remain reachable.
+  const shortcutLimit = HOME_SHORTCUT_LIMIT + (visibleDestinations.has(SELLER_OFFERS) ? 1 : 0);
   const shortcuts = workOrder.flatMap(href => {
     const item = navigation.find(entry => (entry.destination ?? entry.href) === href);
     if (!item) return [];
     const label = href === '/marketplace' ? 'بازارگاه قطعات'
       : href === '/procurement/demands' ? 'خرید تجمیعی' : item.label;
     return [{ ...item, destination: href, label }];
-  }).slice(0, 6);
+  }).slice(0, shortcutLimit);
   const scopeName = organizationName ?? (
     actingOrganization ? 'سازمان فعال' : isPlatform ? 'مدیریت سراسری رستا' : 'حساب کاربری رستا'
   );

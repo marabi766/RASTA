@@ -17,6 +17,10 @@ const mockReadWarehouses = jest.fn(async () => ({
   data: { items: [{ id: 'W1', name: 'انبار نخست' }], hasMore: false },
 }));
 jest.mock('@/server/current-session', () => ({ currentSession: async () => mockSession }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual('@/server/gateway'),
+  callGateway: jest.fn(),
+}));
 jest.mock('@/server/identity', () => ({
   ...jest.requireActual('@/server/identity'),
   fetchCurrentUser: async () => ({
@@ -61,11 +65,13 @@ function session(roles: string[], global: string[] = []): WebSession {
 }
 
 const purchase = ['/marketplace', '/orders'];
+const offers = '/marketplace/offers';
+const selling = [...purchase, offers];
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
 const supplier = '/procurement/discovery?view=supplier';
 const journey = (href: string): boolean =>
-  purchase.includes(href) || href.startsWith('/procurement/');
+  selling.includes(href) || href.startsWith('/procurement/');
 
 async function portal(
   actor: WebSession,
@@ -96,11 +102,11 @@ async function portal(
 }
 
 it.each([
-  { modules: ['parts'], links: purchase },
+  { modules: ['parts'], links: selling },
   { modules: ['procurement'], links: grouped },
   { modules: ['procurement', 'rfq'], links: [...grouped, buyer, supplier] },
-  { modules: ['parts', 'procurement'], links: [...purchase, ...grouped] },
-  { modules: ['parts', 'procurement', 'rfq'], links: [...purchase, ...grouped, buyer, supplier] },
+  { modules: ['parts', 'procurement'], links: [...selling, ...grouped] },
+  { modules: ['parts', 'procurement', 'rfq'], links: [...selling, ...grouped, buyer, supplier] },
 ])('agrees across sidebar, home and search with $modules', async ({ modules, links }) => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
   const { entries } = await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), links);
@@ -111,6 +117,103 @@ it.each([
   expect(searchEntries(entries, 'خرید تجمیعی')).toHaveLength(
     modules.includes('procurement') ? 2 : 0,
   );
+});
+
+it('takes a supplier to its own offer editor with the provider disclosure', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
+  const actor = session(['SUPPLIER']);
+  const { entries, home } = await portal(actor, selling);
+  const title = 'پیشنهادهای فروش سازمان';
+  expect(
+    home.querySelector(`[aria-labelledby="home-shortcuts"] a[href="${offers}"]`)?.textContent,
+  ).toContain(title);
+  expect(searchEntries(entries, title).map(({ href }) => href)).toEqual([offers]);
+
+  const { callGateway } = await import('@/server/gateway');
+  expect(callGateway).not.toHaveBeenCalled();
+  const draft = {
+    version: 1,
+    revision: '2026-10-20T12:00:00.000Z',
+    id: 'OFR_PRIVATE_A',
+    productId: 'PRD_A',
+    supplierOrganizationId: actor.organizationId,
+    unitPriceMinor: '9007199254740993',
+    currency: 'IRR',
+    availableQuantity: 12,
+    minimumQuantity: 3,
+    leadTimeDays: 2,
+    status: 'DRAFT',
+  };
+  jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce({ data: { items: [draft], nextCursor: null }, correlationId: 'list' })
+    .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
+  const { default: SellerOffersPage } = await import('./marketplace/offers/page');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const page = await SellerOffersPage({ searchParams: Promise.resolve({}) });
+  const { children } = page.props as { children: React.ReactNode };
+  const editor = document.createElement('div');
+  editor.innerHTML = renderToStaticMarkup(children);
+  const reads = jest.mocked(callGateway).mock.calls.map(([request]) => request);
+  expect(reads.map(({ path }) => path)).toEqual([
+    '/v1/offers',
+    '/v1/wallets/provider/disclosure',
+  ]);
+  for (const { credential } of reads) expect(credential.organizationId).toBe(actor.organizationId);
+  expect(editor.textContent).toContain('حالت نمایشی');
+  expect(editor.querySelector('details summary')?.textContent).toContain('ویرایش پیشنهاد');
+  const field = (name: string): string | undefined =>
+    editor.querySelector<HTMLInputElement>(`details form input[name="${name}"]`)?.value;
+  expect(field('unitPriceMinor')).toBe('۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
+  expect(field('csrf')).toBe(actor.csrfToken);
+  expect(field('submission')).toBeTruthy();
+  expect(field('baseline')).toBeTruthy();
+});
+
+it('matches seller form eligibility for tenant and platform administrators', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
+  const { portalNavForSession } = await import('@/server/portal-nav');
+  const { mintSellerForm } = await import('@/server/seller-offers');
+  const linked = (actor: WebSession): boolean =>
+    portalNavForSession(actor).some(({ href }) => href === offers);
+  const admin = session(['PROCUREMENT_USER'], ['SYSTEM_ADMIN']);
+  for (const actor of [session(['ORGANIZATION_ADMIN']), session(['UNION_ADMIN']), admin]) {
+    expect(mintSellerForm(actor).submissionId).toBeTruthy();
+    expect(linked(actor)).toBe(true);
+  }
+  for (const actor of [
+    { ...admin, organizationId: null },
+    session(['ORGANIZATION_ADMIN', 'AUDITOR']),
+    session(['PROCUREMENT_USER']),
+  ]) {
+    expect(() => mintSellerForm(actor)).toThrow('Invalid seller scope');
+    expect(linked(actor)).toBe(false);
+  }
+});
+
+it.each([
+  {
+    reason: 'buyer only',
+    actor: session(['PROCUREMENT_USER']),
+    modules: ['parts'],
+    links: purchase,
+  },
+  {
+    reason: 'mixed auditor',
+    actor: session(['SUPPLIER', 'AUDITOR']),
+    modules: ['parts'],
+    links: [],
+  },
+  {
+    reason: 'no organization',
+    actor: { ...session(['SUPPLIER']), organizationId: null },
+    modules: ['parts'],
+    links: [],
+  },
+  { reason: 'parts disabled', actor: session(['SUPPLIER']), modules: ['procurement'], links: [] },
+])('hides seller offers across portal surfaces for $reason', async ({ actor, modules, links }) => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
+  await portal(actor, links);
 });
 
 it.each([
@@ -224,7 +327,7 @@ it.each(['insurance', 'inventory'])(
 
 it('keeps the existing journeys usable in a build without discovery pages', async () => {
   process.env.WEB_HAS_DISCOVERY_PAGES = 'false';
-  await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), [...purchase, grouped[0]]);
+  await portal(session(['PROCUREMENT_USER', 'SUPPLIER']), [...selling, grouped[0]]);
 });
 
 describe('discovery with configured procurement roles', () => {
@@ -273,7 +376,7 @@ describe('discovery with configured procurement roles', () => {
     expect(provincePageEnabled('/procurement/discovery/R1?view=aggregations')).toBe(rfq);
     await portal(session(['FLEET_MANAGER']), rfq ? [buyer] : []);
     await portal(session(['WORKSHOP']), rfq ? [supplier] : []);
-    await portal(session(['SUPPLIER']), modules.includes('parts') ? purchase : []);
+    await portal(session(['SUPPLIER']), modules.includes('parts') ? selling : []);
   });
 
   it.each([
@@ -292,7 +395,7 @@ describe('discovery with configured procurement roles', () => {
 it('excludes oversight and platform roles from confidential discovery even with tenant grants', async () => {
   const roles = ['PROCUREMENT_USER', 'SUPPLIER'];
   await portal(session([...roles, 'AUDITOR']), []);
-  await portal(session(roles, ['SYSTEM_ADMIN']), purchase);
+  await portal(session(roles, ['SYSTEM_ADMIN']), selling);
 });
 
 it('skips hidden organization reads on the dashboard and in search including its header', async () => {
@@ -431,7 +534,7 @@ it.each([false, true])(
 it('drops stale links, counts, records, tabs and cursors when switching organizations', async () => {
   process.env.WEB_INVENTORY_READER_ROLES = 'SUPPLIER';
   const [a, b] = switchingSessions();
-  const { entries: invited, home: first } = await portal(a, [...purchase, supplier]);
+  const { entries: invited, home: first } = await portal(a, [...selling, supplier]);
   const warehouseCount = '[aria-label="خلاصهٔ سازمان"] a[href="/inventory"] bdi';
   expect(first.querySelector(warehouseCount)?.textContent).toBe('۱');
   expect(first.textContent).toContain('سازمان نخست');
