@@ -388,17 +388,18 @@ export class RfqRepository {
     );
   }
 
-  /** Lets go of the claim; its failures are forgotten. Only the holder's fence matches. */
+  /** The locked claim must be released in the same transaction as the close and its event. */
   async release(
     tx: ExtendedPrismaClient,
     rfq: { organizationId: string; id: string },
     fence: string,
-  ) {
-    await tx.$executeRaw`
+  ): Promise<void> {
+    const changed = await tx.$executeRaw`
       UPDATE rfq
          SET sweep_lease_until = NULL, sweep_fence = NULL, sweep_attempts = 0,
              sweep_next_attempt_at = NULL
        WHERE organization_id = ${rfq.organizationId} AND id = ${rfq.id} AND sweep_fence = ${fence}`;
+    if (changed !== 1) throw RastaError.optimisticLockFailed('Rfq', rfq.id);
   }
 
   /**
