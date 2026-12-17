@@ -444,9 +444,24 @@ describe.each(cases)('$command target authorization', ({ command, party }) => {
     // The controller adds a correlation proof only to the revalidated HTTP response.
     const proofFor = (fields: readonly unknown[]): string =>
       createHmac('sha256', h.key).update(JSON.stringify(fields)).digest('hex');
-    const expected: typeof h.stored & { reviewProof?: string; returnProof?: string } = {
-      ...h.stored,
-    };
+    const expected: typeof h.stored & {
+      commandProof?: string;
+      reviewProof?: string;
+      returnProof?: string;
+    } = { ...h.stored };
+    if (command === 'confirm') {
+      expected.commandProof = proofFor([
+        'POST /v1/orders/:id/confirm',
+        seller,
+        'USER',
+        userId,
+        null,
+        orderId,
+        buyer,
+        seller,
+        confirmed.status,
+      ]);
+    }
     if (command === 'review') {
       expected.reviewProof = proofFor(['POST /v1/orders/:id/reviews', buyer, orderId, review.id]);
     }
