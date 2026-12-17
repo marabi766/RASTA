@@ -1,4 +1,5 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
+import { expectNotDisclosed } from '@rasta/testing';
 import { ulid } from 'ulid';
 import { ProcurementAccess } from '../src/access/access';
 import type { ProcurementEnv } from '../src/config/env';
@@ -347,7 +348,8 @@ describe('PO policy storage and command transactions', () => {
     expect(rows[0]?.status).toBe('RETIRED');
     expect(rows.filter((row) => row.status === 'PENDING_PLATFORM_APPROVAL')).toHaveLength(1);
     expect(events).toHaveLength(audits.length);
-    expect(JSON.stringify(events)).not.toContain(minimum);
+    // Match the exact numeric threshold without mistaking a generated ULID for an amount.
+    expectNotDisclosed(events, [new RegExp(`(?<![0-9A-Za-z])${minimum}(?![0-9A-Za-z])`)]);
   });
 
   it('rolls back both changes, evidence and events on failure, then accepts the same key', async () => {

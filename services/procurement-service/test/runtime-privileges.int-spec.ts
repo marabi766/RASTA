@@ -20,6 +20,9 @@ const DENIED = /Code: `42501`/;
 const GUARDS = [
   ['aggregation_setting', 'tg_aggregation_setting_guard'],
   ['aggregation_setting', 'tg_aggregation_setting_no_truncate'],
+  ['approval_policy', 'tg_approval_policy_guard'],
+  ['approval_policy', 'tg_approval_policy_preserve'],
+  ['approval_policy_audit', 'tg_approval_policy_audit_guard'],
   ['demand_aggregation', 'tg_demand_aggregation_born'],
   ['demand_aggregation', 'tg_demand_aggregation_snapshot'],
   ['demand_aggregation', 'tg_demand_aggregation_guard'],
@@ -151,6 +154,8 @@ describe('the runtime role cannot lift an integrity guard (D-045)', () => {
     expect(rows.map((row) => row.table)).toEqual([
       '_prisma_migrations',
       'aggregation_setting',
+      'approval_policy',
+      'approval_policy_audit',
       'demand_aggregation',
       'demand_request',
       'idempotency_key',
