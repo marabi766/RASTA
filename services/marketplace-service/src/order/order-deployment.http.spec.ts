@@ -151,6 +151,12 @@ describe('direct order HTTP access', () => {
         .get('/v1/orders' + suffix)
         .set('Authorization', 'Bearer ' + role);
     const page = '?role=' + side + '&limit=2&status=CANCELLED';
+    const continuation = page + '&cursor=ORD_5';
+    const orderWithId = (id: string): typeof row => ({
+      ...row,
+      id,
+      lines: [{ ...line, orderId: id }],
+    });
 
     beforeEach(() => {
       env.RASTA_PROVINCE_PROFILE = enabled;
@@ -198,11 +204,7 @@ describe('direct order HTTP access', () => {
     });
 
     it('resumes at the extra order and ends on an exactly full second page', async () => {
-      const ordersById = ['ORD_4', 'ORD_3', 'ORD_2', 'ORD_1'].map((id) => ({
-        ...row,
-        id,
-        lines: [{ ...line, orderId: id }],
-      }));
+      const ordersById = ['ORD_4', 'ORD_3', 'ORD_2', 'ORD_1'].map(orderWithId);
       order.findMany.mockResolvedValueOnce(ordersById.slice(0, 3));
       const first = await read(page).expect(200);
       expect(first.body.items).toMatchObject([{ id: 'ORD_4' }, { id: 'ORD_3' }]);
@@ -223,6 +225,48 @@ describe('direct order HTTP access', () => {
         2,
         expect.objectContaining({ ...paging, where: { ...where, id: { lt: 'ORD_3' } } }),
       );
+    });
+
+    it('treats an empty cursor as the first page', async () => {
+      order.findMany.mockResolvedValueOnce([row]);
+      const response = await read(page + '&cursor=').expect(200);
+      expect(response.body.items).toMatchObject([{ id: row.id }]);
+      expect(response.body.nextCursor).toBeNull();
+    });
+
+    it('continues below the cursor and keeps the lookahead out of the response', async () => {
+      order.findMany.mockResolvedValueOnce(['ORD_4', 'ORD_3', 'ORD_2'].map(orderWithId));
+      const response = await read(continuation).expect(200);
+      expect(response.body.items).toMatchObject([{ id: 'ORD_4' }, { id: 'ORD_3' }]);
+      expect(response.body.nextCursor).toBe('ORD_3');
+      expect(response.text).not.toContain('ORD_2');
+    });
+
+    it.each([
+      { issue: 'cursor repeated', ids: ['ORD_5', 'ORD_4'], query: continuation },
+      { issue: 'above cursor', ids: ['ORD_6', 'ORD_4'], query: continuation },
+      { issue: 'duplicate visible ID', ids: ['ORD_4', 'ORD_4'], query: page },
+      { issue: 'ascending visible IDs', ids: ['ORD_2', 'ORD_3'], query: page },
+      { issue: 'duplicate lookahead', ids: ['ORD_4', 'ORD_3', 'ORD_3'], query: continuation },
+      { issue: 'ascending lookahead', ids: ['ORD_4', 'ORD_2', 'ORD_3'], query: continuation },
+      { issue: 'more than one extra row', ids: ['ORD_4', 'ORD_3', 'ORD_2', 'ORD_1'], query: page },
+    ])('rejects $issue before projecting any order', async ({ ids, query }) => {
+      const projected = jest.fn(() => row.cancellationReason);
+      order.findMany.mockResolvedValueOnce(
+        ids.map((id) =>
+          Object.defineProperty(orderWithId(id), 'cancellationReason', { get: projected }),
+        ),
+      );
+      const response = await read(query).expect(500);
+      expect(projected).not.toHaveBeenCalled();
+      expect(response.body).toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'An unexpected error occurred',
+      });
+      expect(response.body).not.toHaveProperty('items');
+      expect(response.body).not.toHaveProperty('nextCursor');
+      expect(response.text).not.toContain('ORD_');
+      expect(response.text).not.toContain(row.cancellationReason);
     });
 
     it.each([

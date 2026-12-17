@@ -679,15 +679,20 @@ export class OrderService {
     const organizationId = getOrganizationId();
     const side = query.role === 'BUYER' ? 'organizationId' : 'supplierOrganizationId';
     const rows = await this.repository.listForCaller(query);
-    // The extra row also affects the response, so verify it before slicing the page.
+    if (rows.length > query.limit + 1) throw invalidOrderPage();
+
+    // Each ID tightens the exclusive bound, including for the lookahead.
+    let upperBound = query.cursor || undefined; // listForCaller treats an empty cursor as absent.
     for (const row of rows) {
       if (
         row[side] !== organizationId ||
         (query.status !== undefined && row.status !== query.status) ||
-        !hasBoundChildren(row)
+        !hasBoundChildren(row) ||
+        (upperBound !== undefined && row.id >= upperBound)
       ) {
-        throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Order page could not be verified');
+        throw invalidOrderPage();
       }
+      upperBound = row.id;
     }
     const visible = rows.slice(0, query.limit);
     return {
@@ -2342,6 +2347,10 @@ function assertVerifiedLines(row: OrderRow): void {
   if (!hasVerifiedLines(row)) {
     throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Order lines could not be verified');
   }
+}
+
+function invalidOrderPage(): RastaError {
+  return new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Order page could not be verified');
 }
 
 function hasBoundChildren(row: PartyOrderRow): boolean {
