@@ -8,7 +8,9 @@ import {
 } from './asset/transfer-clearance';
 import { loadAssetEnv } from './config/env';
 import { AppModule, ENV } from './app.module';
+import { DocumentRemovalConsumer } from './consumers/document-removal.consumer';
 import { TimelineConsumer } from './consumers/timeline.consumer';
+import { InsuranceService } from './insurance/insurance.service';
 
 /**
  * Codex on #267 (Medium): the timeline consumer's own `onModuleDestroy`
@@ -42,12 +44,8 @@ describe('AppModule provincial startup without work owners', () => {
     jest.restoreAllMocks();
   });
 
-  it.each([
-    { modules: ['parts'], topics: ['rasta.marketplace.v1'] },
-    { modules: ['procurement', 'rfq'], topics: [] },
-    { modules: ['parts', 'procurement', 'rfq'], topics: ['rasta.marketplace.v1'] },
-  ])('starts only the selected timeline sources for $modules', async ({ modules, topics }) => {
-    const env = loadAssetEnv({
+  function provincialEnv(modules: string[]): ReturnType<typeof loadAssetEnv> {
+    return loadAssetEnv({
       RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'sample', modules }),
       DATABASE_URL: 'postgresql://u:p@localhost:5433/rasta_asset?schema=public',
       KAFKA_BROKERS: 'localhost:9092',
@@ -60,6 +58,38 @@ describe('AppModule provincial startup without work owners', () => {
       INTERNAL_TOKEN_SECRET: 'a-throwaway-value-used-only-by-this-spec-32',
       DOCUMENT_SERVICE_URL: 'http://localhost:3107',
     });
+  }
+
+  it.each([
+    { modules: ['parts', 'procurement', 'rfq'], starts: 0 },
+    { modules: ['insurance'], starts: 1 },
+  ])('starts document removal only for insurance ($modules)', async ({ modules, starts }) => {
+    const env = provincialEnv(modules);
+    const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
+    const insurance = factoryProvider(InsuranceService).useFactory({}, {}, env);
+    const provider = factoryProvider(DocumentRemovalConsumer);
+    const args = provider.inject?.map((token) => {
+      if (token === ENV) return env;
+      if (token === InsuranceService) return insurance;
+      return {};
+    });
+    const removal = provider.useFactory(...(args ?? [])) as DocumentRemovalConsumer;
+    await removal.onModuleInit();
+    expect(start).toHaveBeenCalledTimes(starts);
+    if (starts) {
+      expect(start.mock.contexts[0]).toMatchObject({
+        options: { groupId: 'asset-service.document-removal', topics: ['rasta.document.v1'] },
+      });
+    }
+    await removal.stop();
+  });
+
+  it.each([
+    { modules: ['parts'], topics: ['rasta.marketplace.v1'] },
+    { modules: ['procurement', 'rfq'], topics: [] },
+    { modules: ['parts', 'procurement', 'rfq'], topics: ['rasta.marketplace.v1'] },
+  ])('starts only the selected timeline sources for $modules', async ({ modules, topics }) => {
+    const env = provincialEnv(modules);
     const clearance = factoryProvider(TRANSFER_CLEARANCE).useFactory(env) as TransferClearance;
     expect(clearance).toBe(UNCONFIGURED_TRANSFER_CLEARANCE);
     await expect(clearance.ask(FLEET_SERVICE, 'ORG_1', 'AST_1', 'FENCE_1')).rejects.toMatchObject({
