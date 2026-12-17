@@ -40,11 +40,35 @@ const grant = z.object({
   triggerEvent: grantTrigger,
 });
 
+export interface PurchaseGroup {
+  subtotal: number;
+  grants: { points: number; grantedAt: string }[];
+}
+
 interface MyRewards {
   readonly balance: number | null;
   readonly purchaseSummary?: { grossPoints: number; orderCount: number };
+  readonly purchaseGroups?: PurchaseGroup[];
   readonly rewards: z.infer<typeof grant>[];
   readonly nextCursor?: string;
+}
+
+// Only called for validated purchase pages. Keep the opaque source on the server
+// and preserve first appearance and grant order even for interleaved rules.
+function groupPurchases(
+  rows: readonly { sourceReference: unknown; points: number; grantedAt: string }[],
+): PurchaseGroup[] {
+  const groups = new Map<unknown, PurchaseGroup>();
+  for (const { sourceReference, points, grantedAt } of rows) {
+    let group = groups.get(sourceReference);
+    if (!group) {
+      group = { subtotal: 0, grants: [] };
+      groups.set(sourceReference, group);
+    }
+    group.subtotal += points;
+    group.grants.push({ points, grantedAt });
+  }
+  return [...groups.values()];
 }
 
 // GET /me defaults to the latest 25 grants. Never derive the total from this window.
@@ -159,6 +183,7 @@ export async function fetchMyRewards(
       balance: balance?.totalPoints ?? null,
       ...(purchaseSummary
         ? {
+            purchaseGroups: groupPurchases(rewards),
             purchaseSummary: {
               grossPoints: purchaseSummary.grossPoints,
               orderCount: purchaseSummary.orderCount,

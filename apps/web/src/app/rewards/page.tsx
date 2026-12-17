@@ -7,6 +7,7 @@ import { pageHref, pageParams } from '@/server/page-context';
 import {
   EXPANDED_GRANT_LIMIT,
   PURCHASE_HISTORY,
+  type PurchaseGroup,
   RECENT_GRANT_LIMIT,
   fetchMyParticipation,
   fetchMyRecognition,
@@ -28,6 +29,40 @@ const invalidHistoryLink = 'پیوند سابقه امتیازها معتبر ن
 
 function points(value: number): string {
   return toPersianDigits(groupDigits(String(value)));
+}
+
+function PurchaseHistory({ groups }: { groups: PurchaseGroup[] }): React.JSX.Element {
+  return (
+    <>
+      <p className="mb-3 text-sm text-content-muted">
+        پاداش‌های هر خرید در این صفحه با هم جمع شده‌اند. ممکن است بخشی از پاداش‌های همان خرید در
+        صفحهٔ دیگری باشد.
+      </p>
+      <ol className="space-y-3">
+        {groups.map(({ subtotal, grants }, index) => (
+          <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
+            <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
+              <span>جمع این خرید در این صفحه</span>
+              <strong className="tabular-nums">{points(subtotal)} امتیاز</strong>
+            </h3>
+            <ul className="mt-3 divide-y divide-border border-t border-border">
+              {grants.map(({ points: value, grantedAt }, component) => (
+                <li
+                  key={component}
+                  className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"
+                >
+                  <time className="text-content-muted" dateTime={grantedAt}>
+                    {formatJalaliDateTime(grantedAt)}
+                  </time>
+                  <span className="tabular-nums">{points(value)} امتیاز</span>
+                </li>
+              ))}
+            </ul>
+          </li>
+        ))}
+      </ol>
+    </>
+  );
 }
 
 function ParticipationDetails({
@@ -314,6 +349,8 @@ export default async function RewardsPage({
               )}
               {result.data.rewards.length === 0 ? (
                 <EmptyState title="در این فهرست امتیازی برای نمایش وجود ندارد" />
+              ) : result.data.purchaseGroups ? (
+                <PurchaseHistory groups={result.data.purchaseGroups} />
               ) : (
                 <ol className="divide-y divide-border">
                   {result.data.rewards.map(({ points: value, grantedAt, triggerEvent }, index) => (

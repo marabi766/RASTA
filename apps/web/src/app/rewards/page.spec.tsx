@@ -508,6 +508,17 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
   const last = await render({ ctx, ...continued });
   expect(last).toContain('۴۷ امتیاز');
   expect(last).not.toContain('نمایش امتیازهای قدیمی‌تر');
+  // The same purchase earns one point on the first page and 47 on the next.
+  const subtotal = /جمع این خرید در این صفحه<\/span><strong[^>]*>([^<]+)<\/strong>/g;
+  for (const [html, count] of [
+    [recent, 25],
+    [first, 100],
+  ] as const) {
+    expect(Array.from(html.matchAll(subtotal), (match) => match[1])).toEqual(
+      Array(count).fill('۱ امتیاز'),
+    );
+  }
+  expect(Array.from(last.matchAll(subtotal), (match) => match[1])).toEqual(['۴۷ امتیاز']);
   for (const html of [recent, first, last]) {
     expect(html).toContain('>۱٬۲۳۴</dd>');
     expect(html).toContain('dir="rtl"');
@@ -579,6 +590,74 @@ it('shows gross earnings independently of available points and counts a twice-re
   expect(html).toContain('>۱٬۲۱۵</dd>');
   expect(html).toContain('>۱</dd>');
   expectNotDisclosed(html, ['private-', 'USR-A', 'ORG-A', 'IRR', 'ORDER_COMPLETED']);
+});
+
+it('groups interleaved purchase grants by source and projects only visible components', async () => {
+  const otherOrder = {
+    ...purchaseGrant,
+    id: rewardId(2),
+    sourceReference: 'private-other-order',
+    points: 9,
+  };
+  const secondRule = {
+    ...purchaseGrant,
+    id: rewardId(1),
+    ruleId: 'private-second-rule',
+    points: 15,
+    grantedAt: olderGrant.grantedAt,
+  };
+  answer({
+    balance: { ...balance, totalPoints: 7 },
+    rewards: [purchaseGrant, otherOrder, secondRule],
+    purchaseSummary: { ...singlePurchase, grossPoints: 1224, orderCount: 2 },
+  });
+  const result = await fetchMyRewards(member(), false, undefined, 'purchases');
+  expect(result).toMatchObject({
+    kind: 'OK',
+    data: {
+      balance: 7,
+      purchaseGroups: [
+        {
+          subtotal: 1215,
+          grants: [
+            { points: 1200, grantedAt: asOf },
+            { points: 15, grantedAt: olderGrant.grantedAt },
+          ],
+        },
+        { subtotal: 9, grants: [{ points: 9, grantedAt: asOf }] },
+      ],
+    },
+  });
+  const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html).toContain('>۷</dd>');
+  expect(html).toContain('>۱٬۲۲۴</dd>');
+  const [, first, second] = html.split('جمع این خرید در این صفحه');
+  expect(first).toMatch(/۱٬۲۱۵ امتیاز.*۱٬۲۰۰ امتیاز.*۱۵ امتیاز/);
+  expect(first).toContain(olderGrant.grantedAt);
+  expect(second).toMatch(/۹ امتیاز.*۹ امتیاز/);
+  for (const output of [JSON.stringify(result), html]) {
+    expectNotDisclosed(output, ['private-', 'RWD_', 'USR-A', 'ORG-A', 'IRR', 'creditAmountMinor']);
+  }
+});
+
+it.each([
+  { userId: 'USR-B' },
+  { organizationId: 'ORG-B' },
+  { sourceReference: undefined },
+  { sourceReference: ' ' },
+  { sourceReference: 42 },
+])('rejects a purchase containing an unverified component (case %#)', async (override) => {
+  answer({
+    balance,
+    rewards: [
+      purchaseGrant,
+      { ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 15, ...override },
+    ],
+    purchaseSummary: { ...singlePurchase, grossPoints: 1215 },
+  });
+  const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).not.toMatch(/جمع این خرید|۱٬۲۳۴|۱٬۲۱۵|۱٬۲۰۰|private-|USR-B|ORG-B/);
 });
 
 it.each([
