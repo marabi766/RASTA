@@ -7,6 +7,7 @@ import { IdempotencyStore } from '../shared/idempotency';
 import { WalletController } from '../wallet/wallet.controller';
 import { WalletRepository } from '../wallet/wallet.repository';
 import { WalletService } from '../wallet/wallet.service';
+import { MockPaymentProvider } from './mock.provider';
 import { PaymentReconciler } from './payment-reconciler';
 import type {
   ClaimedTask,
@@ -149,8 +150,8 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
   );
   const store = new IdempotencyStore(prisma, env);
   const controller = new WalletController(wallets, payments, store);
-  const request = (actor = creator, amountMinor = '2500') =>
-    runWithContext(actor, async () => controller.topUp(walletId, key, { amountMinor }));
+  const request = (actor = creator, amountMinor = '2500', instrument?: string) =>
+    runWithContext(actor, async () => controller.topUp(walletId, key, { amountMinor, instrument }));
   const refused = async (actor = creator, amountMinor = '2500'): Promise<void> => {
     await expect(request(actor, amountMinor)).rejects.toMatchObject({
       code: 'IDEMPOTENCY_KEY_REUSED',
@@ -615,11 +616,162 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
 
 const simulated = { simulated: true, providerReference: 'sample-reference' };
 
-function uncreditedCapture(reply: unknown) {
+function freshTopUp(): ReturnType<typeof retry> {
   const f = retry('purged', 'CREATED');
   f.tx.paymentIntent.findUnique.mockResolvedValueOnce(null);
   f.provider.authorize.mockResolvedValue({ ...simulated, outcome: 'AUTHORIZED' });
   f.provider.capture.mockResolvedValue({ ...simulated, outcome: 'CAPTURED' });
+  return f;
+}
+
+function expectPendingTopUp(f: ReturnType<typeof retry>, authorized: boolean): void {
+  expect(f.intent).toMatchObject({
+    organizationId,
+    status: authorized ? 'AUTHORIZED' : 'CREATED',
+    transactionId: null,
+    failureReason: null,
+  });
+  if (authorized)
+    expect(f.intent).toMatchObject({ providerReference: simulated.providerReference });
+  else expect(f.intent).not.toHaveProperty('providerReference');
+  expect(f.tx.paymentIntent.create).toHaveBeenCalledTimes(1);
+  expect(f.provider.authorize).toHaveBeenCalledTimes(1);
+  expect(f.provider.capture).toHaveBeenCalledTimes(authorized ? 1 : 0);
+  expect(f.provider.refund).not.toHaveBeenCalled();
+  expect(f.tx.transaction.create).not.toHaveBeenCalled();
+  expect(f.credit).not.toHaveBeenCalled();
+  expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+  expect(f.ledger.enqueue.mock.calls.map(([, event]) => event.eventName)).toEqual(
+    authorized ? ['PAYMENT_AUTHORIZED'] : [],
+  );
+}
+
+describe.each(['authorize', 'capture'] as const)('top-up %s', (stage) => {
+  const authorized = stage === 'capture';
+  const outcome = authorized ? 'CAPTURED' : 'AUTHORIZED';
+  const success = { ...simulated, outcome };
+  const failed = { ...simulated, outcome: 'FAILED' };
+  const mismatch = { providerReference: 'different-reference' };
+
+  it.each([
+    { label: 'missing reply', reply: undefined },
+    { label: 'null reply', reply: null },
+    { label: 'missing outcome', reply: simulated },
+    { label: 'unknown outcome', reply: { ...simulated, outcome: 'UNKNOWN' } },
+    {
+      label: 'wrong stage',
+      reply: { ...simulated, outcome: authorized ? 'AUTHORIZED' : 'CAPTURED' },
+    },
+    { label: 'missing simulation flag', reply: { outcome, providerReference: 'ref' } },
+    { label: 'string simulation flag', reply: { ...success, simulated: 'true' } },
+    { label: 'nonsimulated success', reply: { ...success, simulated: false } },
+    { label: 'nonsimulated decline', reply: { ...failed, simulated: false } },
+    { label: 'missing reference', reply: { simulated: true, outcome } },
+    { label: 'numeric reference', reply: { ...success, providerReference: 42 } },
+    { label: 'blank reference', reply: { ...failed, providerReference: ' ' } },
+    { label: 'contradictory success', reply: { ...success, failureCode: 'NOT_PERMITTED' } },
+    { label: 'malformed decline', reply: { ...failed, failureCode: [] } },
+    { label: 'internal recovery code', reply: { ...failed, failureCode: CAPTURED_NOT_CREDITED } },
+    ...(authorized
+      ? [
+          { label: 'mismatched success', reply: { ...success, ...mismatch } },
+          { label: 'mismatched decline', reply: { ...failed, ...mismatch } },
+        ]
+      : []),
+  ])('preserves the reservation through retry on $label', async ({ reply }) => {
+    const f = freshTopUp();
+    f.provider[stage].mockResolvedValue(reply);
+    await expect(f.request()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: authorized ? 'Inconsistent capture response' : 'Inconsistent authorization response',
+    });
+    await expect(f.request()).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
+    expectPendingTopUp(f, authorized);
+  });
+
+  it('rejects a provider identity change during the call', async () => {
+    const f = freshTopUp();
+    f.provider[stage].mockImplementationOnce(async () => {
+      f.provider.name = 'substitute';
+      return success;
+    });
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectPendingTopUp(f, authorized);
+  });
+
+  it('keeps the safe fallback for a simulated decline without a code', async () => {
+    const f = freshTopUp();
+    f.provider[stage].mockResolvedValue(failed);
+    await expect(f.request()).resolves.toMatchObject({
+      status: 'FAILED',
+      simulated: true,
+      failureReason: authorized ? 'CAPTURE_DECLINED' : 'PROVIDER_DECLINED',
+    });
+    expect(f.credit).not.toHaveBeenCalled();
+  });
+});
+
+it.each([{ name: 'substitute' }, { simulated: false }, { simulated: 'true' }])(
+  'refuses a substituted provider before reservation %p',
+  async (identity) => {
+    const f = freshTopUp();
+    Object.assign(f.provider, identity);
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.tx.paymentIntent.create).not.toHaveBeenCalled();
+    expect(f.provider.authorize).not.toHaveBeenCalled();
+    expect(f.provider.capture).not.toHaveBeenCalled();
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  },
+);
+
+it('checks the locked authorization reference before credit or compensation', async () => {
+  const f = freshTopUp();
+  f.provider.capture.mockImplementationOnce(async () => {
+    Object.assign(f.intent, { providerReference: 'different-reference' });
+    return { ...simulated, outcome: 'CAPTURED' };
+  });
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.tx.transaction.create).not.toHaveBeenCalled();
+  expect(f.credit).not.toHaveBeenCalled();
+  expect(f.provider.refund).not.toHaveBeenCalled();
+  expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+});
+
+it.each([
+  { instrument: undefined, reason: null, events: ['PAYMENT_AUTHORIZED', 'PAYMENT_COMPLETED'] },
+  {
+    instrument: 'fail:INSUFFICIENT_FUNDS',
+    reason: 'INSUFFICIENT_FUNDS',
+    events: ['PAYMENT_FAILED'],
+  },
+  {
+    instrument: 'fail-capture:ISSUER_TIMEOUT',
+    reason: 'ISSUER_TIMEOUT',
+    events: ['PAYMENT_AUTHORIZED', 'PAYMENT_FAILED'],
+  },
+])('honors the actual simulated provider for %p', async ({ instrument, reason, events }) => {
+  const f = freshTopUp();
+  const mock = new MockPaymentProvider();
+  f.provider.authorize.mockImplementation(mock.authorize.bind(mock));
+  f.provider.capture.mockImplementation(mock.capture.bind(mock));
+  const result = await f.request(creator, '2500', instrument);
+  expect(result).toMatchObject({
+    status: reason ? 'FAILED' : 'CAPTURED',
+    amountMinor: '2500',
+    currency: 'IRR',
+    simulated: true,
+    provider: 'mock',
+    ...(reason ? { failureReason: reason } : {}),
+  });
+  expect(f.intent.failureReason).toBe(reason);
+  expect(f.ledger.enqueue.mock.calls.map(([, event]) => event.eventName)).toEqual(events);
+  expect(f.credit).toHaveBeenCalledTimes(reason ? 0 : 1);
+  expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+});
+
+function uncreditedCapture(reply: unknown) {
+  const f = freshTopUp();
   const cause = RastaError.internal('sample capture write failure');
   f.tx.transaction.create.mockRejectedValueOnce(cause);
   f.provider.refund.mockResolvedValue(reply);

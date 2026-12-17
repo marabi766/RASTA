@@ -2,6 +2,7 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
 import { admin, apiTenant, bearer, startApi, type ApiHarness } from './api-helpers';
+import { MOCK_PROVIDER_NAME } from '../src/payment/mock.provider';
 import { cleanup } from './helpers';
 import type {
   AuthorizeRequest,
@@ -40,9 +41,9 @@ import type {
  * that already existed and had never been executed.
  */
 
-/** A provider that refuses without ever saying why. */
+/** Keep the configured mock identity and exercise a refusal without a code. */
 class SilentlyRefusingProvider implements PaymentProvider {
-  readonly name = 'silent-test-double';
+  readonly name = MOCK_PROVIDER_NAME;
   readonly simulated = true;
   readonly authoritativeAbsence = false;
 

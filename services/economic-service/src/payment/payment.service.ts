@@ -25,13 +25,13 @@ import {
 } from '../observability/metrics';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
+import { MOCK_DIRECTIVE_CODES, MOCK_PROVIDER_NAME, UNSUPPORTED } from './mock.provider';
 import type { PaymentProvider, RefundRequest } from './provider';
 import {
   assertTopUpCreator,
   captureEvidence,
   captureTransactionId,
   failedTopUpView,
-  matchesPaymentProvider,
   matchesPaymentWallet,
   matchesSimulatedProvider,
   sameRefundTarget,
@@ -50,6 +50,26 @@ import {
 import { PaymentReconciliationRepository } from './payment-reconciliation.repository';
 import { ECONOMIC_RECORDED_SOURCE_TYPES } from '../transaction/recorded-sources';
 import type { PaymentIntent } from '../generated/prisma';
+
+// Unknown replies leave the reservation at its last confirmed stage. A retry
+// must never turn uncertainty into a new provider call, decline or credit.
+const topUpEvidence = {
+  simulated: z.literal(true),
+  providerReference: z.string().regex(/^\S+$/),
+};
+const simulatedDecline = z.strictObject({
+  ...topUpEvidence,
+  outcome: z.literal('FAILED'),
+  failureCode: z.enum([...MOCK_DIRECTIVE_CODES, UNSUPPORTED]).optional(),
+});
+const simulatedAuthorization = z.discriminatedUnion('outcome', [
+  z.strictObject({ ...topUpEvidence, outcome: z.literal('AUTHORIZED') }),
+  simulatedDecline,
+]);
+const simulatedCapture = z.discriminatedUnion('outcome', [
+  z.strictObject({ ...topUpEvidence, outcome: z.literal('CAPTURED') }),
+  simulatedDecline,
+]);
 
 // Only an explicit simulated FAILED is evidence of a decline (ADR-064).
 // Use the same validated outcome for the evidence and the wallet decision.
@@ -150,6 +170,8 @@ export class PaymentService {
       throw RastaError.businessRule('This wallet cannot be topped up', { walletId });
     }
 
+    this.assertTopUpProvider();
+
     // The request this intent is for, kept on the row (Codex round 3 on #121,
     // H2): by the time a retry reaches `resume`, the API's idempotency record
     // of the first attempt is gone, so this is what proves it is the same one.
@@ -195,6 +217,7 @@ export class PaymentService {
       const projected = locked.ledgerBalanceMinor + (inFlight._sum.amountMinor ?? 0n) + amountMinor;
       if (projected > MAX_AMOUNT_MINOR) throw walletBalanceLimit(walletId);
 
+      this.assertTopUpProvider();
       await tx.paymentIntent.create({
         data: {
           id: intentId,
@@ -214,7 +237,8 @@ export class PaymentService {
       });
     });
 
-    const authorization = await this.provider.authorize({
+    this.assertTopUpProvider();
+    const authorizationReply = await this.provider.authorize({
       paymentIntentId: intentId,
       organizationId,
       amountMinor,
@@ -223,6 +247,10 @@ export class PaymentService {
       instrument: dto.instrument,
     });
 
+    this.assertTopUpProvider();
+    const authorized = simulatedAuthorization.safeParse(authorizationReply);
+    if (!authorized.success) throw RastaError.internal('Inconsistent authorization response');
+    const authorization = authorized.data;
     if (authorization.outcome === 'FAILED') {
       return this.fail(
         intentId,
@@ -240,7 +268,13 @@ export class PaymentService {
     const authorizedAt = new Date();
     await this.prisma.transaction(async (tx) => {
       await tx.paymentIntent.update({
-        where: { id: intentId },
+        where: {
+          id: intentId,
+          organizationId,
+          status: 'CREATED',
+          provider: MOCK_PROVIDER_NAME,
+          simulated: true,
+        },
         data: {
           status: 'AUTHORIZED',
           authorizedAt,
@@ -272,7 +306,8 @@ export class PaymentService {
       outcome: 'AUTHORIZED',
     });
 
-    const capture = await this.provider.capture({
+    this.assertTopUpProvider();
+    const captureReply = await this.provider.capture({
       paymentIntentId: intentId,
       // The reference the provider issued, as with any real provider — never
       // the caller's raw instrument (global audit L7-20).
@@ -282,6 +317,12 @@ export class PaymentService {
       idempotencyKey: dto.idempotencyKey,
     });
 
+    this.assertTopUpProvider();
+    const captured = simulatedCapture.safeParse(captureReply);
+    if (!captured.success || captured.data.providerReference !== authorization.providerReference) {
+      throw RastaError.internal('Inconsistent capture response');
+    }
+    const capture = captured.data;
     if (capture.outcome === 'FAILED') {
       return this.fail(
         intentId,
@@ -293,10 +334,11 @@ export class PaymentService {
       );
     }
 
-    const recorded = await this.recordCaptureOrFindIt(target, actor, answer);
+    const confirmed = { ...target, providerReference: capture.providerReference };
+    const recorded = await this.recordCaptureOrFindIt(confirmed, actor, answer);
     if (recorded.captured) return recorded.captured;
     return this.returnUncreditedCapture(
-      target,
+      confirmed,
       authorization.providerReference,
       dto.idempotencyKey,
       recorded.cause,
@@ -393,6 +435,12 @@ export class PaymentService {
     });
   }
 
+  private assertTopUpProvider(): void {
+    if (this.provider.name !== MOCK_PROVIDER_NAME || this.provider.simulated !== true) {
+      throw RastaError.internal('Inconsistent top-up provider');
+    }
+  }
+
   private assertCaptureTarget(intent: PaymentIntent, target: CaptureTarget): void {
     if (target.recovering) assertTopUpCreator(intent);
     if (intent.requestHash !== target.requestHash) throw RastaError.idempotencyKeyReused();
@@ -403,8 +451,9 @@ export class PaymentService {
       intent.idempotencyKey !== target.idempotencyKey ||
       intent.amountMinor !== target.amountMinor ||
       intent.currency !== target.currency ||
-      !matchesPaymentProvider(intent, this.provider) ||
-      (target.recovering && !intent.simulated)
+      !matchesSimulatedProvider(intent, this.provider) ||
+      (target.providerReference !== undefined &&
+        intent.providerReference !== target.providerReference)
     ) {
       throw RastaError.internal('Inconsistent payment replay');
     }
@@ -918,7 +967,7 @@ export class PaymentService {
   ): Promise<void> {
     const failedAt = new Date();
     await tx.paymentIntent.update({
-      where: { id: failure.intentId },
+      where: { id: failure.intentId, organizationId: failure.organizationId },
       data: { status: 'FAILED', failedAt, failureReason: failure.reason },
     });
 
@@ -1896,6 +1945,7 @@ function topUpTransactionOf(intent: PaymentIntent): string {
 
 /** The intent a capture is written for. */
 interface CaptureTarget {
+  providerReference?: string;
   recovering: boolean;
   requestHash: string;
   idempotencyKey: string;

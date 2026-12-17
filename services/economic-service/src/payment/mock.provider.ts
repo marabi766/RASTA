@@ -12,6 +12,8 @@ import type {
   RefundStatusResult,
 } from './provider';
 
+export const MOCK_PROVIDER_NAME = 'mock';
+
 /**
  * The only payment provider this platform has (ADR-024).
  *
@@ -59,7 +61,7 @@ import type {
  */
 @Injectable()
 export class MockPaymentProvider implements PaymentProvider {
-  readonly name = 'mock';
+  readonly name = MOCK_PROVIDER_NAME;
   readonly simulated = true;
 
   /**
