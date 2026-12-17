@@ -12,6 +12,7 @@ import { EnvValidationError } from '@rasta/config';
 import {
   INSURANCE_FIXTURE_DAYS,
   insuranceComparisonSchema,
+  insuranceOfferSchema,
   type InsuranceComparison,
 } from '@rasta/contracts/dist/common/insurance-quotes';
 
@@ -361,11 +362,19 @@ async function readInsuranceQuotes(
 }
 
 const REVIEW_PURPOSE = 'insurance-fixture-review';
+const sampleAmounts = insuranceOfferSchema.pick({ premiumMinor: true, deductibleMinor: true });
+type SampleAmounts = z.infer<typeof sampleAmounts>;
+
+function amountsOf({ premiumMinor, deductibleMinor }: SampleAmounts): SampleAmounts {
+  return { premiumMinor, deductibleMinor };
+}
+
 const reviewSelection = z.object({
   assetId: assetIdSchema,
   renewalPolicyId: policyId.nullable(),
   sample: z.enum(['sampleA', 'sampleB']),
   terms: z.string(),
+  original: sampleAmounts.optional(),
 });
 type Sample = z.infer<typeof reviewSelection>['sample'];
 
@@ -430,17 +439,19 @@ export function insuranceComparisonTarget(
 }
 
 // Bind the disclosed gap or overlap even if dates and prices stay the same.
-// Keep amounts and policy details out of the token.
+// Renewal amounts and policy details stay behind the digest.
 function termsDigest(
   data: InsuranceQuoteResponse,
   sample: Sample,
   renewal?: InsurancePolicySummary,
+  original?: SampleAmounts,
 ): string {
+  const offer = data.offers[sample];
   return createHash('sha256')
     .update(
       JSON.stringify([
         data.window,
-        data.offers[sample],
+        original ? { ...offer, ...original } : offer,
         // Keep the two empty date slots for existing new-policy selections.
         ...(renewal ? [currentTerms(renewal)] : [null, null]),
         ...(data.coverageOverlap ? [data.coverageOverlap] : []),
@@ -465,11 +476,19 @@ export async function fetchInsuranceQuotes(
   const renewalPolicyId = renewal?.id ?? null;
   const tokens: InsuranceReviewForm['tokens'] = {};
   for (const sample of reviewSelection.shape.sample.options) {
-    if (result.data.offers[sample].status !== 'AVAILABLE') continue;
+    const offer = result.data.offers[sample];
+    if (offer.status !== 'AVAILABLE') continue;
     tokens[sample] = signPayload(
       session,
       REVIEW_PURPOSE,
-      { assetId, renewalPolicyId, sample, terms: termsDigest(result.data, sample, renewal) },
+      {
+        assetId,
+        renewalPolicyId,
+        sample,
+        terms: termsDigest(result.data, sample, renewal),
+        // Signed payloads are readable. Include only the displayed new-sale fixture amounts.
+        ...(!renewal && { original: amountsOf(offer) }),
+      },
       webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
     );
   }
@@ -488,7 +507,11 @@ export async function fetchInsuranceQuotes(
 }
 
 export type InsuranceReviewResult =
-  | { kind: 'CHANGED' | 'UNAVAILABLE' }
+  | { kind: 'UNAVAILABLE' }
+  | {
+      kind: 'CHANGED';
+      repricing?: { sample: Sample; original: SampleAmounts; fresh: SampleAmounts };
+    }
   | {
       kind: 'REVIEWED';
       sample: Sample;
@@ -528,7 +551,18 @@ export async function reviewInsuranceQuote(
   const { sample } = selection;
   const offer = result.data.offers[sample];
   if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
-  if (termsDigest(result.data, sample, renewal) !== selection.terms) return { kind: 'CHANGED' };
+  if (termsDigest(result.data, sample, renewal) !== selection.terms) {
+    const { original } = selection;
+    // Restoring only the signed amounts must recover the exact original terms, including overlap.
+    if (
+      !renewal &&
+      original &&
+      termsDigest(result.data, sample, undefined, original) === selection.terms
+    ) {
+      return { kind: 'CHANGED', repricing: { sample, original, fresh: amountsOf(offer) } };
+    }
+    return { kind: 'CHANGED' };
+  }
   return { kind: 'REVIEWED', sample, window: result.data.window, offer };
 }
 

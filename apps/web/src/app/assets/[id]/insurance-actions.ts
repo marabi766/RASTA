@@ -14,7 +14,7 @@ import { pageContext } from '@/server/page-context';
 export type InsuranceReviewState =
   | { kind: 'IDLE' }
   | { kind: 'REFUSED'; reason: SessionRefusal | 'CSRF' }
-  | { kind: 'CHANGED' | 'UNAVAILABLE'; comparisonHref?: string }
+  | (Exclude<InsuranceReviewResult, { kind: 'REVIEWED' }> & { comparisonHref?: string })
   | Extract<InsuranceReviewResult, { kind: 'REVIEWED' }>;
 
 export async function submitInsuranceReview(
@@ -40,7 +40,7 @@ export async function submitInsuranceReview(
   if (result.kind === 'REVIEWED') return result;
 
   return {
-    kind: result.kind,
+    ...result,
     comparisonHref: freshInsuranceComparisonHref(pageContext(session), assetId, renewalPolicyId),
   };
 }

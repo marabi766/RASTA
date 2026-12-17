@@ -1362,17 +1362,86 @@ describe('reading', () => {
         expectRecovery(await withFetch(impl, () => submit(form)), 'CHANGED');
       });
 
+      const original = {
+        premiumMinor: selected.premiumMinor,
+        deductibleMinor: selected.deductibleMinor,
+      };
+      const repriced = {
+        ...both,
+        offers: {
+          ...both.offers,
+          sampleB: { ...selected, premiumMinor: '9223372036854775806', deductibleMinor: '35001' },
+        },
+      };
+
       it.each([{ premiumMinor: '9223372036854775806' }, { deductibleMinor: '35001' }])(
-        'withholds a quote changed by one rial %j',
+        'requires a fresh selection and compares both amounts on a one-rial change %j',
         async (change) => {
           const form = await selection();
+          form.set('premiumMinor', '1');
+          form.set('deductibleMinor', '2');
+          form.set('sample', 'sampleA');
           const { impl } = answering({
             ...both,
             offers: { ...both.offers, sampleB: { ...selected, ...change } },
           });
-          expectRecovery(await withFetch(impl, () => submit(form)), 'CHANGED');
+          const result = await withFetch(impl, () => submit(form));
+          expect(result).toEqual({
+            kind: 'CHANGED',
+            repricing: { sample: 'sampleB', original, fresh: { ...original, ...change } },
+            comparisonHref: expect.any(String),
+          });
         },
       );
+
+      it('only reads on replay and drops prior prices when the organization or access changes', async () => {
+        const form = await selection();
+        const gateway = answering(repriced);
+        const denied = answering(repriced, 403);
+        const calls: RequestInit[] = [];
+        await withFetch(
+          async (url, init) => {
+            calls.push(init ?? {});
+            return (calls.length <= 2 ? gateway : denied).impl(url, init);
+          },
+          async () => {
+            const first = await submit(form);
+            const replay = () => submitInsuranceReview(ASSET, null, first, form);
+            const second = await replay();
+            for (const result of [first, second]) {
+              if (result.kind !== 'CHANGED') throw new Error('Expected fresh selection');
+              const { repricing, ...recovery } = result;
+              expect(repricing).toEqual({
+                sample: 'sampleB',
+                original,
+                fresh: { premiumMinor: '9223372036854775806', deductibleMinor: '35001' },
+              });
+              expectRecovery(recovery, 'CHANGED');
+            }
+            jest.mocked(currentSession).mockResolvedValueOnce({
+              ...manager,
+              organizationId: 'ORG_2',
+              accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+            });
+            expect(await replay()).toEqual({ kind: 'UNAVAILABLE' });
+            expect(calls).toHaveLength(2);
+            expect(await replay()).toEqual({ kind: 'UNAVAILABLE' });
+          },
+        );
+        const url = `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?includeOverlap=true`;
+        expect(gateway.urls).toEqual([url, url]);
+        expect(denied.urls).toEqual([url]);
+        for (const call of calls) {
+          expect(call).toMatchObject({ method: 'GET', cache: 'no-store' });
+          expect(call.body).toBeUndefined();
+        }
+      });
+
+      it('withholds both prices when the overlap changes alongside them', async () => {
+        const form = await selection();
+        const { impl } = answering({ ...repriced, coverageOverlap: true });
+        expectRecovery(await withFetch(impl, () => submit(form)), 'CHANGED');
+      });
 
       it('withholds even a valid new window after UTC midnight', async () => {
         const form = await selection();
@@ -1383,7 +1452,7 @@ describe('reading', () => {
           validTo: '2028-01-12T00:00:00Z',
         };
         expectRecovery(
-          await withFetch(answering({ ...both, window }).impl, () => submit(form)),
+          await withFetch(answering({ ...repriced, window }).impl, () => submit(form)),
           'CHANGED',
         );
       });

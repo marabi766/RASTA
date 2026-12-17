@@ -14,6 +14,54 @@ type Preview = NonNullable<InsuranceReviewForm['preview']>;
 const SAMPLES = ['sampleA', 'sampleB'] as const;
 const MINUTE_MS = 60_000;
 
+function priceDifference(original: string, fresh: string): string {
+  const delta = BigInt(fresh) - BigInt(original);
+  if (delta === 0n) return 'بدون تغییر';
+  return `${formatMoney(delta < 0n ? -delta : delta)} ${delta < 0n ? 'کاهش' : 'افزایش'}`;
+}
+
+function RepricedOffer({
+  change: { sample, original, fresh },
+  samples,
+}: {
+  change: NonNullable<Extract<InsuranceReviewState, { kind: 'CHANGED' }>['repricing']>;
+  samples: Labels;
+}): ReactElement {
+  const caption = `تغییر مبالغ پیشنهادی ${samples[sample]} در همان دورهٔ پوشش`;
+  const rows = [
+    ['حق بیمه', original.premiumMinor, fresh.premiumMinor],
+    ['فرانشیز', original.deductibleMinor, fresh.deductibleMinor],
+  ] as const;
+  return (
+    <TableScroll label={caption}>
+      <table className="w-full text-start text-sm">
+        <caption className="pb-2 text-start">{caption}</caption>
+        <thead>
+          <tr>
+            {['مورد', 'هنگام انتخاب', 'بررسی تازه', 'تفاوت'].map((heading) => (
+              <th key={heading} scope="col" className="p-2 text-start">
+                {heading}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(([label, before, after]) => (
+            <tr key={label} className="border-t border-border">
+              <th scope="row" className="p-2 text-start font-medium">
+                {label}
+              </th>
+              <td className="p-2">{formatMoney(before)}</td>
+              <td className="p-2">{formatMoney(after)}</td>
+              <td className="p-2">{priceDifference(before, after)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </TableScroll>
+  );
+}
+
 function premiumChange(recorded: string | null, proposed: string): string {
   if (recorded === null) {
     return 'حق بیمهٔ فعلی ثبت نشده و محاسبهٔ تفاوت ممکن نیست.';
@@ -115,6 +163,8 @@ function reviewMessage(state: InsuranceReviewState): string | null {
         ? 'فرم معتبر نیست. صفحه را تازه کنید.'
         : SESSION_REFUSAL_MESSAGES[state.reason];
     case 'CHANGED':
+      if (state.repricing)
+        return 'مبالغ پیشنهاد نمونه تغییر کرده است. برای بررسی دوباره، پیشنهاد را از مقایسهٔ تازه انتخاب کنید.';
       return 'اطلاعات بیمه‌نامه یا شرایط پیشنهاد تغییر کرده است. پس از مقایسهٔ دوباره، پیشنهاد را از نو انتخاب کنید.';
     case 'UNAVAILABLE':
       return state.comparisonHref
@@ -223,6 +273,9 @@ function OfferReview({
         ) : message ? (
           <div className="flex flex-col gap-2">
             <Alert tone="info">{message}</Alert>
+            {!renewal && state.kind === 'CHANGED' && state.repricing && (
+              <RepricedOffer change={state.repricing} samples={samples} />
+            )}
             {(state.kind === 'CHANGED' || state.kind === 'UNAVAILABLE') && state.comparisonHref && (
               <a className="text-sm underline underline-offset-4" href={state.comparisonHref}>
                 {renewal ? 'بازگشت به مقایسهٔ تازهٔ تمدید' : 'بازگشت به مقایسهٔ تازهٔ بیمه'}
