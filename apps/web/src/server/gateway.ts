@@ -3,6 +3,7 @@ import { refusedBeforeSending } from '@rasta/config';
 import { z } from 'zod';
 
 import { readBoundedJson } from './bounded-body';
+import { matchesOrderPlacement, ORDER_PLACEMENT_PATH } from './gateway-order-receipt';
 import { provinceApiEnabled } from './province';
 import { credentialFetch } from './credential-fetch';
 import {
@@ -91,7 +92,7 @@ export class GatewayOutcomeUnknownError extends GatewayRequestError {
   constructor(
     status: number,
     correlationId: string,
-    readonly reason: 'TRANSPORT' | 'UNREADABLE_BODY',
+    readonly reason: 'TRANSPORT' | 'UNREADABLE_BODY' | 'RECEIPT_MISMATCH',
   ) {
     super(status, correlationId, null);
     this.name = 'GatewayOutcomeUnknownError';
@@ -379,7 +380,9 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
   const timeoutMs = call.timeoutMs ?? GATEWAY_TIMEOUT_MS;
   const deadlineAt = performance.now() + timeoutMs;
   let response: Response;
+  let body: string | undefined;
   try {
+    body = call.body === undefined ? undefined : JSON.stringify(call.body);
     // Never follows a redirect: the bearer token, and a write's key and body,
     // are sent to this URL once and nowhere else (Q-155).
     response = await credentialFetch(
@@ -396,7 +399,7 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
             ? {}
             : { 'idempotency-replay-deadline': String(call.replayDeadline) }),
         },
-        body: call.body === undefined ? undefined : JSON.stringify(call.body),
+        body,
         cache: 'no-store',
         signal: AbortSignal.timeout(timeoutMs),
       },
@@ -453,11 +456,9 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     return { data: undefined as T, correlationId };
   }
 
+  let data: unknown;
   try {
-    return {
-      data: (await readBoundedJson(response, MAX_GATEWAY_BODY_BYTES, deadlineAt)) as T,
-      correlationId,
-    };
+    data = await readBoundedJson(response, MAX_GATEWAY_BODY_BYTES, deadlineAt);
   } catch {
     // Past the byte ceiling or the deadline too (PR #722 r1 F1/F2): the
     // answer was not read, and a write it answered is still unconfirmed.
@@ -466,6 +467,14 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     // still a 2xx: a write it answers has most likely happened.
     throw new GatewayOutcomeUnknownError(502, correlationId, 'UNREADABLE_BODY');
   }
+  if (
+    method === 'POST' &&
+    route === ORDER_PLACEMENT_PATH &&
+    (response.status !== 201 || !matchesOrderPlacement(identity['x-organization-id'], body, data))
+  ) {
+    throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
+  }
+  return { data: data as T, correlationId };
 }
 
 /**

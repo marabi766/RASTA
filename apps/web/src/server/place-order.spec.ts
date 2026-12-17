@@ -165,8 +165,26 @@ function problem(status: number, code: string, message: string, details?: unknow
 }
 
 describe('what reaches the gateway', () => {
+  const receipt = {
+    id: 'ORD_1',
+    status: 'PENDING',
+    buyerOrganizationId: SESSION.organizationId,
+    supplierOrganizationId: 'ORG-SELLER',
+    currency: 'IRR',
+    totalAmountMinor: '30',
+    lines: [
+      {
+        ...REQUEST.lines[0],
+        productId: 'PRD_1',
+        unitPriceMinor: '10',
+        lineTotalMinor: '30',
+        currency: 'IRR',
+      },
+    ],
+  };
+
   it('posts the body to /v1/orders with the submission id as Idempotency-Key', async () => {
-    const fetchImpl = jest.fn(async () => jsonResponse(201, { id: 'ORD_1', status: 'PENDING' }));
+    const fetchImpl = jest.fn(async () => jsonResponse(201, receipt));
     const result = await send(fetchImpl);
 
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
@@ -178,7 +196,7 @@ describe('what reaches the gateway', () => {
   });
 
   it('sends the same key on a retry, so a retry is the service’s replay and not a second order', async () => {
-    const fetchImpl = jest.fn(async () => jsonResponse(201, { id: 'ORD_1' }));
+    const fetchImpl = jest.fn(async () => jsonResponse(201, receipt));
     await send(fetchImpl);
     await send(fetchImpl);
     const keys = fetchImpl.mock.calls.map(
