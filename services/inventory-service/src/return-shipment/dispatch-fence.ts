@@ -1,4 +1,10 @@
 import { Inject, Injectable } from '@nestjs/common';
+import {
+  INVENTORY_RETURN_EVENT_SCHEMAS,
+  legacyParse,
+  type ReturnShipmentReceivedPayload,
+  type ReturnShipmentResolvedPayload,
+} from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
 import type { InventoryEnv } from '../config/env';
 import { commandTransactionTimeoutMs } from '../config/operation-budgets';
@@ -13,6 +19,7 @@ import {
   type ReturnRequestShipmentView,
   type WithdrawDispatchDto,
 } from './dto';
+import { RETURN_SHIPMENT_VERSION_OF } from './return-shipment.state-machine';
 import { ReturnShipmentRepository } from './return-shipment.repository';
 
 /**
@@ -54,6 +61,11 @@ export function assertDispatchFenceCaller(): void {
   }
 }
 
+export interface MirrorFactsView {
+  receipt: ReturnShipmentReceivedPayload | null;
+  resolution: ReturnShipmentResolvedPayload | null;
+}
+
 @Injectable()
 export class ReturnDispatchFenceService {
   constructor(
@@ -62,6 +74,66 @@ export class ReturnDispatchFenceService {
     private readonly publisher: EventPublisher,
     @Inject(ENV) private readonly env: InventoryEnv,
   ) {}
+
+  /** Reconstruct only public event facts from durable rows, even after outbox retention. */
+  async mirrorFacts(returnRequestId: string): Promise<MirrorFactsView> {
+    const organizationId = this.owner();
+    const id = requestId(returnRequestId);
+    return this.shipments.inSnapshot(async (tx) => {
+      const row = await this.shipments.findByRequest(tx, organizationId, id);
+      if (!row?.receivedAt) return { receipt: null, resolution: null };
+      const tracking = await tx.returnTrackingEvent.findMany({
+        where: { organizationId, returnShipmentId: row.id, type: { in: ['RECEIVED', 'RESOLVED'] } },
+        select: { id: true, type: true, shipmentVersion: true, recordedBy: true, occurredAt: true },
+      });
+      const facts = (status: 'RECEIVED' | 'RESOLVED', at: Date) => {
+        const event = tracking.find((e) => e.type === status);
+        if (
+          !event ||
+          event.shipmentVersion !== RETURN_SHIPMENT_VERSION_OF[status] ||
+          event.occurredAt.getTime() !== at.getTime()
+        )
+          throw invalidMirrorFacts();
+        return {
+          returnShipmentId: row.id,
+          organizationId: row.organizationId,
+          returnRequestId: row.returnRequestId,
+          orderId: row.orderId,
+          buyerOrganizationId: row.buyerOrganizationId,
+          destinationWarehouseId: row.destinationWarehouseId,
+          trackingEventId: event.id,
+          returnShipmentVersion: event.shipmentVersion,
+          ...(status === 'RECEIVED'
+            ? { receivedBy: event.recordedBy, receivedAt: at.toISOString() }
+            : { resolvedBy: event.recordedBy, resolvedAt: at.toISOString() }),
+        };
+      };
+      const lines = (await this.shipments.linesOf([row], tx)).get(row.id);
+      if (lines?.length !== row.lineCount) throw invalidMirrorFacts();
+      const receipt = legacyParse(INVENTORY_RETURN_EVENT_SCHEMAS.RETURN_SHIPMENT_RECEIVED, {
+        ...facts('RECEIVED', row.receivedAt),
+        lines: lines.map(({ orderLineId, productId, expectedQuantity, receivedQuantity }) => ({
+          orderLineId,
+          productId,
+          expectedQuantity,
+          receivedQuantity,
+        })),
+      });
+      if (!receipt.success) throw invalidMirrorFacts();
+      if (!row.resolvedAt) return { receipt: receipt.data, resolution: null };
+      const rows = (await this.shipments.dispositionsOf([row], tx)).get(row.id);
+      const resolution = legacyParse(INVENTORY_RETURN_EVENT_SCHEMAS.RETURN_SHIPMENT_RESOLVED, {
+        ...facts('RESOLVED', row.resolvedAt),
+        dispositions: rows?.map(({ orderLineId, disposition, quantity }) => ({
+          orderLineId,
+          disposition,
+          quantity,
+        })),
+      });
+      if (!resolution.success) throw invalidMirrorFacts();
+      return { receipt: receipt.data, resolution: resolution.data };
+    });
+  }
 
   /** The request's shipment in the caller's books, whatever its status, or `null`. */
   async shipmentOf(returnRequestId: string): Promise<ReturnRequestShipmentView> {
@@ -181,4 +253,8 @@ function requestId(value: string): string {
     );
   }
   return parsed.data;
+}
+
+function invalidMirrorFacts(): RastaError {
+  return RastaError.internal('Stored return shipment facts could not be verified');
 }

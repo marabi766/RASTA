@@ -8,7 +8,13 @@ import {
   type InternalTokenService,
 } from '@rasta/nest-common';
 import { z } from 'zod';
-import { isoDateTime } from '@rasta/contracts';
+import {
+  isoDateTime,
+  legacyParse,
+  INVENTORY_RETURN_EVENT_SCHEMAS,
+  type ReturnShipmentReceivedPayload,
+  type ReturnShipmentResolvedPayload,
+} from '@rasta/contracts';
 import { SERVICE_NAME } from '../config/env';
 
 /**
@@ -16,13 +22,16 @@ import { SERVICE_NAME } from '../config/env';
  * and, for a reconciliation, to withdraw one dispatch reservation (Codex r1 on #339, findings 2
  * and 3; PM ruling on Q-133 (9)(a)).
  *
- * ## The two questions
+ * ## Questions for inventory
  *
  * - **Is there a shipment for this request?** Asked before an AUTHORIZED request is cancelled: a
  *   request authorized before the dispatch reservation existed — or whose inventory dispatched it
  *   without one — may have goods on the road that this service never heard of (its mirror off or
  *   behind). Only inventory knows. A new dispatch cannot slip in after the answer: it must reserve
  *   here first, under the row lock the cancellation then takes.
+ * - **What did inventory receive and resolve?** GET …/{id}/return-mirror reconstructs those
+ *   steps when append-only marketplace history predates line commitments. A missing or
+ *   inconsistent fact cannot confirm a transition.
  * - **Withdraw this reservation.** Asked by a reconciliation of a reserved request. Inventory,
  *   under its own lock, either names the shipment that exists for the request, or records the
  *   reservation id as withdrawn — after which a dispatch carrying that id is refused there, however
@@ -106,6 +115,15 @@ export interface ReturnGoodsOwner {
 /** Nest's injection token for {@link ReturnGoodsOwner}. */
 export const RETURN_GOODS_OWNER = Symbol('RETURN_GOODS_OWNER');
 
+export interface MirrorFacts {
+  receipt: ReturnShipmentReceivedPayload;
+  resolution: ReturnShipmentResolvedPayload | null;
+}
+
+// Only the mirror answer can carry the full shipment and all disposition rows.
+const MAX_MIRROR_BYTES = 512 * 1024;
+const mirrorAnswer = z.object({ receipt: z.unknown(), resolution: z.unknown() }).strict();
+
 export interface ReturnGoodsClientOptions {
   /** `INVENTORY_SERVICE_URL`. */
   readonly baseUrl: string;
@@ -123,6 +141,58 @@ export class ReturnGoodsClient implements ReturnGoodsOwner {
 
   constructor(private readonly options: ReturnGoodsClientOptions) {
     this.fetchImpl = options.fetch;
+  }
+
+  async mirrorFacts(
+    supplierOrganizationId: string,
+    returnRequestId: string,
+  ): Promise<MirrorFacts | null> {
+    const body = await this.exchange(
+      'GET',
+      supplierOrganizationId,
+      `${encodeURIComponent(returnRequestId)}/return-mirror`,
+      undefined,
+      MAX_MIRROR_BYTES,
+    );
+    const parsed = mirrorAnswer.safeParse(body);
+    if (!parsed.success) return null;
+    const receipt = legacyParse(
+      INVENTORY_RETURN_EVENT_SCHEMAS.RETURN_SHIPMENT_RECEIVED,
+      parsed.data.receipt,
+    );
+    if (
+      !receipt.success ||
+      receipt.data.organizationId !== supplierOrganizationId ||
+      receipt.data.returnRequestId !== returnRequestId
+    )
+      return null;
+    if (parsed.data.resolution === null) return { receipt: receipt.data, resolution: null };
+    const resolution = legacyParse(
+      INVENTORY_RETURN_EVENT_SCHEMAS.RETURN_SHIPMENT_RESOLVED,
+      parsed.data.resolution,
+    );
+    if (
+      !resolution.success ||
+      resolution.data.organizationId !== supplierOrganizationId ||
+      resolution.data.returnRequestId !== returnRequestId ||
+      resolution.data.buyerOrganizationId !== receipt.data.buyerOrganizationId ||
+      resolution.data.orderId !== receipt.data.orderId ||
+      resolution.data.returnShipmentId !== receipt.data.returnShipmentId ||
+      resolution.data.destinationWarehouseId !== receipt.data.destinationWarehouseId
+    )
+      return null;
+    // A shipment may already be resolved when its receipt reaches the mirror.
+    // Even then, do not accept a snapshot whose dispositions contradict its receipt.
+    const remaining = new Map(
+      receipt.data.lines.map((line) => [line.orderLineId, line.receivedQuantity]),
+    );
+    for (const disposition of resolution.data.dispositions) {
+      const units = remaining.get(disposition.orderLineId);
+      if (units === undefined || disposition.quantity > units) return null;
+      remaining.set(disposition.orderLineId, units - disposition.quantity);
+    }
+    if ([...remaining.values()].some((quantity) => quantity !== 0)) return null;
+    return { receipt: receipt.data, resolution: resolution.data };
   }
 
   async shipmentOf(supplierOrganizationId: string, returnRequestId: string) {
@@ -170,6 +240,7 @@ export class ReturnGoodsClient implements ReturnGoodsOwner {
     organizationId: string,
     path: string,
     payload: Record<string, string> | undefined,
+    maxBytes = MAX_GOODS_ANSWER_BYTES,
   ): Promise<unknown> {
     const sender = await new InternalHttpClient(this.options.tokens, this.fetchImpl).authorize({
       from: SERVICE_NAME,
@@ -199,7 +270,7 @@ export class ReturnGoodsClient implements ReturnGoodsOwner {
           ),
         async (response) => {
           if (response.status !== 200) throw this.refused(`status ${response.status}`);
-          const text = await readCappedText(response, MAX_GOODS_ANSWER_BYTES);
+          const text = await readCappedText(response, maxBytes);
           if (text === null) throw this.refused('a body larger than the contract');
           try {
             return JSON.parse(text) as unknown;

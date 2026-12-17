@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { MirrorFacts } from './return-goods';
 import { createHash } from 'node:crypto';
 import {
   DLQ_REASONS,
@@ -337,11 +339,7 @@ function assertLinesOfRequest(
         }
       }
       if (step.to === 'RECEIVED' && dispatchHash(step.payload) !== priorLineHash) {
-        throw refuse(
-          DLQ_REASONS.BUSINESS_RULE_VIOLATION,
-          envelope,
-          'receipt lines differ from dispatch',
-        );
+        throw new LineEvidenceMismatch(envelope, 'receipt lines differ from dispatch');
       }
       if (step.eventName === 'RETURN_SHIPMENT_DISPATCHED' && !rules.partialDispatchAllowed) {
         const shipped = new Set(step.payload.lines.map((line) => line.orderLineId));
@@ -369,13 +367,59 @@ function assertLinesOfRequest(
         units.set(row.orderLineId, quantity);
       }
       if (lineHash(step.payload, 'RECEIVED', [...units]) !== priorLineHash) {
-        throw refuse(
-          DLQ_REASONS.BUSINESS_RULE_VIOLATION,
-          envelope,
-          'disposition totals differ from receipt lines',
-        );
+        throw new LineEvidenceMismatch(envelope, 'disposition totals differ from receipt lines');
       }
       return;
     }
   }
+}
+
+// Only these two checks may need reconciliation. All other refusals remain final.
+export class LineEvidenceMismatch extends UnprocessableEventError {
+  constructor(envelope: EventEnvelope, why: string) {
+    super(DLQ_REASONS.BUSINESS_RULE_VIOLATION, `${envelope.eventName} ${envelope.eventId}: ${why}`);
+  }
+}
+
+/** Rebuild the missing commitment from inventory, never from a replay's quantities.
+ * The caller still runs the ordinary line checks with the recovered hash. */
+export function ownerLineEvidence(
+  step: MirrorStep,
+  facts: MirrorFacts,
+  request: MirroredRequest,
+  receivedAt: Date | null,
+): string | null {
+  const { receipt, resolution } = facts;
+  if (step.to === 'RECEIVED') {
+    // Both sides have passed the same contract (unique lines, order insignificant).
+    return isDeepStrictEqual(
+      { ...receipt, lines: new Set(receipt.lines) },
+      { ...step.payload, lines: new Set(step.payload.lines) },
+    )
+      ? dispatchHash(receipt)
+      : null;
+  }
+  if (
+    step.to !== 'RESOLVED' ||
+    !resolution ||
+    receivedAt?.getTime() !== Date.parse(receipt.receivedAt) ||
+    !isDeepStrictEqual(
+      { ...resolution, dispositions: new Set(resolution.dispositions) },
+      { ...step.payload, dispositions: new Set(step.payload.dispositions) },
+    )
+  )
+    return null;
+  for (const line of receipt.lines) {
+    const own = request.lines.find((row) => row.orderLineId === line.orderLineId);
+    if (!own || own.productId !== line.productId || line.expectedQuantity > own.quantity)
+      return null;
+  }
+  // The receipt hash binds both parties, request, order, shipment and warehouse
+  // to the resolution as well as the per-line totals (including zero receipts).
+  return mirrorLineEvidence({
+    eventName: 'RETURN_SHIPMENT_RECEIVED',
+    seq: 2,
+    to: 'RECEIVED',
+    payload: receipt,
+  });
 }

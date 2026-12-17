@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { DLQ_REASONS, ERROR_CODES, type EventEnvelope } from '@rasta/contracts';
+import { DLQ_REASONS, ERROR_CODES, EVENT_HEADERS, type EventEnvelope } from '@rasta/contracts';
 import {
   RastaError,
   UnprocessableEventError,
@@ -19,11 +19,15 @@ import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
 import {
   assertMirrorSource,
   decideMirror,
+  LineEvidenceMismatch,
+  ownerLineEvidence,
+  type MirrorDecision,
   mirrorLineEvidence,
   mirrorStepOf,
   type MirrorRules,
   type MirrorStep,
 } from './return-mirror';
+import type { ReturnGoodsClient } from './return-goods';
 import { ReturnRepository, type LockedReturnRow, type ReturnRequestRow } from './return.repository';
 import { commandKeyHash, facts, hasBoundLines } from './return.service';
 import { canMoveReturn, PHYSICAL_RETURN_STATUSES, versionAfter } from './state-machine';
@@ -76,6 +80,24 @@ export class ReturnStepAheadError extends Error {
   override readonly name = 'ReturnStepAheadError';
 }
 
+const LEGACY_PROOF = RETURN_MIRROR_CONSUMER + '.legacy';
+const EVENT_ROUTE = 'EVENT rasta.inventory.v1';
+type PriorStatus = 'IN_TRANSIT' | 'RECEIVED';
+
+function proofId(locked: LockedReturnRow, status: PriorStatus, hash: string): string {
+  return commandKeyHash(
+    LEGACY_PROOF,
+    JSON.stringify([
+      locked.organizationId,
+      locked.supplierOrganizationId,
+      locked.id,
+      locked.returnShipmentId,
+      status,
+    ]),
+    hash,
+  );
+}
+
 /** The index that keeps one shipment on one request of a buyer. */
 const SHIPMENT_INDEX = 'ux_return_request_shipment';
 
@@ -101,7 +123,7 @@ const SHIPMENT_INDEX = 'ux_return_request_shipment';
  *
  * No step here has a financial effect: no Hold, Refund or Reversal is asked for, and `RESOLVED`
  * is not a refund (ADR-048 § 3). A refund for a settled order has no economic operation yet
- * (docs/10 § 10.4, Q-76). So § 4's verify-at-source is not required, and no source is read.
+ * (docs/10 § 10.4, Q-76). Only legacy line commitments require a read from inventory.
  *
  * ## Idempotency and order (ADR-032; the contract's ordering rule)
  *
@@ -112,7 +134,7 @@ const SHIPMENT_INDEX = 'ux_return_request_shipment';
  *   - the next step applies: the move, its history row, its outbox event and the
  *     `processed_event` marker commit together;
  *   - a step at or below it is a duplicate or a stale redelivery and has no effect (`SKIPPED`,
- *     unmarked — there is no effect to record);
+ *     an original legacy event can restore a proof of its identity for the next step);
  *   - a step beyond the next is **not applied out of order**: it fails as retriable, the consumer
  *     retries it, and if its predecessor still has not been applied it is dead-lettered
  *     (`MAX_RETRIES_EXCEEDED`) to be replayed once that predecessor is. Nothing is parked here.
@@ -131,6 +153,7 @@ export class ReturnMirrorConsumer {
     private readonly events: EventPublisher,
     private readonly rules: MirrorRules,
     private readonly logger: Pick<Logger, 'info' | 'warn' | 'debug'>,
+    private readonly goods?: Pick<ReturnGoodsClient, 'mirrorFacts'>,
   ) {}
 
   async start(): Promise<void> {
@@ -211,22 +234,54 @@ export class ReturnMirrorConsumer {
     ) {
       throw unverifiedMirror();
     }
-    let priorLineHash: string | null = null;
-    if (locked.status === 'IN_TRANSIT' && step.to === 'RECEIVED') {
-      priorLineHash = await this.repository.mirrorLineHash(tx, locked, 'IN_TRANSIT');
-    } else if (locked.status === 'INSPECTED' && step.to === 'RESOLVED') {
-      priorLineHash = await this.repository.mirrorLineHash(tx, locked, 'RECEIVED');
+    const request = { ...locked, lines: before.lines };
+    const prior =
+      locked.status === 'IN_TRANSIT' && step.to === 'RECEIVED'
+        ? 'IN_TRANSIT'
+        : locked.status === 'INSPECTED' && step.to === 'RESOLVED'
+          ? 'RECEIVED'
+          : null;
+    const hash = prior && (await this.repository.mirrorLineHash(tx, locked, prior));
+    let decision: MirrorDecision;
+    try {
+      decision = decideMirror(envelope, step, request, this.rules, hash);
+    } catch (error) {
+      if (
+        !(error instanceof LineEvidenceMismatch) ||
+        !prior ||
+        !hash ||
+        !this.goods ||
+        !(await this.legacyProven(tx, locked, prior, hash))
+      )
+        throw error;
+      const source = await this.goods.mirrorFacts(locked.supplierOrganizationId, locked.id);
+      const recovered = source && ownerLineEvidence(step, source, request, before.receivedAt);
+      if (!recovered)
+        throw new UnprocessableEventError(
+          DLQ_REASONS.SOURCE_UNCONFIRMED,
+          `Return shipment ${payload.returnShipmentId} could not be confirmed by inventory`,
+        );
+      decision = decideMirror(envelope, step, request, this.rules, recovered);
     }
-    const decision = decideMirror(
-      envelope,
-      step,
-      { ...locked, lines: before.lines },
-      this.rules,
-      priorLineHash,
-    );
     const marked = await this.isMarked(tx, envelope.eventId);
 
-    if (decision === 'STALE') return marked ? 'duplicate' : 'stale';
+    if (decision === 'STALE') {
+      // An expired outbox row can be replaced by proof from the original delivery.
+      // No domain transition or line data is written. The request lock serializes replays.
+      if (
+        (step.to === 'IN_TRANSIT' && locked.status === 'IN_TRANSIT') ||
+        (step.to === 'RECEIVED' && (locked.status === 'RECEIVED' || locked.status === 'INSPECTED'))
+      ) {
+        const stored = await this.repository.mirrorLineHash(tx, locked, step.to);
+        if (stored === commandKeyHash(EVENT_ROUTE, payload.returnShipmentId, envelope.eventId)) {
+          const eventId = proofId(locked, step.to, stored);
+          if (!(await this.isMarked(tx, eventId, LEGACY_PROOF))) {
+            await tx.processedEvent.create({ data: { eventId, consumerName: LEGACY_PROOF } });
+          }
+        }
+      }
+      return marked ? 'duplicate' : 'stale';
+    }
     if (decision === 'AHEAD') {
       throw new ReturnStepAheadError(
         `${envelope.eventName} ${envelope.eventId} is step ${step.seq} of return shipment ` +
@@ -248,9 +303,42 @@ export class ReturnMirrorConsumer {
     return 'applied';
   }
 
-  private async isMarked(tx: ExtendedPrismaClient, eventId: string): Promise<boolean> {
+  /** A mismatch alone cannot distinguish a bad modern event from an old command hash. */
+  private async legacyProven(
+    tx: ExtendedPrismaClient,
+    locked: LockedReturnRow,
+    prior: PriorStatus,
+    hash: string,
+  ): Promise<boolean> {
+    if (!locked.returnShipmentId) return false;
+    if (await this.isMarked(tx, proofId(locked, prior, hash), LEGACY_PROOF)) return true;
+    const row = await tx.outboxMessage.findFirst({
+      where: {
+        organizationId: locked.organizationId,
+        aggregateId: locked.id,
+        eventName:
+          prior === 'IN_TRANSIT'
+            ? MARKETPLACE_EVENTS.RETURN_IN_TRANSIT
+            : MARKETPLACE_EVENTS.RETURN_RECEIVED,
+      },
+      select: { headers: true },
+    });
+    const headers = row?.headers;
+    if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return false;
+    const eventId = headers[EVENT_HEADERS.causationId];
+    return (
+      typeof eventId === 'string' &&
+      hash === commandKeyHash(EVENT_ROUTE, locked.returnShipmentId, eventId)
+    );
+  }
+
+  private async isMarked(
+    tx: ExtendedPrismaClient,
+    eventId: string,
+    consumerName = RETURN_MIRROR_CONSUMER,
+  ): Promise<boolean> {
     const marker = await tx.processedEvent.findUnique({
-      where: { eventId_consumerName: { eventId, consumerName: RETURN_MIRROR_CONSUMER } },
+      where: { eventId_consumerName: { eventId, consumerName } },
       select: { eventId: true },
     });
     return marker !== null;
@@ -291,7 +379,7 @@ export class ReturnMirrorConsumer {
       correlationId: envelope.correlationId,
       commandKeyHash:
         mirrorLineEvidence(step) ??
-        commandKeyHash('EVENT rasta.inventory.v1', step.payload.returnShipmentId, envelope.eventId),
+        commandKeyHash(EVENT_ROUTE, step.payload.returnShipmentId, envelope.eventId),
       occurredAt: at,
     });
 

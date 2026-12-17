@@ -1,4 +1,4 @@
-import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
+import { DLQ_REASONS, EVENT_HEADERS, type EventEnvelope } from '@rasta/contracts';
 import { UnprocessableEventError, type EventHandler } from '@rasta/nest-common';
 import {
   decideMirror,
@@ -15,6 +15,7 @@ import {
   ReturnStepAheadError,
   returnMirrorConsumerFactory,
 } from './return-mirror.consumer';
+import { commandKeyHash } from './return.service';
 import { ReturnRepository } from './return.repository';
 
 /**
@@ -539,7 +540,14 @@ describe('ReturnMirrorConsumer without a database', () => {
       },
       create: jest.fn(({ data }: { data: { eventId: string } }) => marked.add(data.eventId)),
     };
+    const goods = {
+      mirrorFacts: jest.fn().mockResolvedValue({
+        receipt: PAYLOADS.RETURN_SHIPMENT_RECEIVED,
+        resolution: PAYLOADS.RETURN_SHIPMENT_RESOLVED,
+      }),
+    };
     const tx = {
+      outboxMessage: { findFirst: jest.fn().mockResolvedValue(null) },
       processedEvent,
       returnStatusHistory: {
         create: ({ data }: { data: { toStatus: string; commandKeyHash: string } }) =>
@@ -589,9 +597,14 @@ describe('ReturnMirrorConsumer without a database', () => {
         events as never,
         STRICT,
         silent(),
+        goods,
       );
 
     return {
+      get history() {
+        return history;
+      },
+      goods,
       mirror,
       repository,
       prisma,
@@ -613,6 +626,133 @@ describe('ReturnMirrorConsumer without a database', () => {
     organizationId: BUYER,
     returnRequestId: REQUEST,
   };
+  async function upgraded(index: number) {
+    const f = fixture();
+    const consumer = f.mirror(profile(...required));
+    for (const event of backlog.slice(0, index)) await consumer.handle(event);
+    const prior = index === 1 ? backlog[0]! : backlog[1]!;
+    const status = index === 1 ? 'IN_TRANSIT' : 'RECEIVED';
+    const hash = commandKeyHash('EVENT rasta.inventory.v1', SHIPMENT, prior.eventId);
+    f.history.set(status, hash);
+    f.tx.outboxMessage.findFirst.mockResolvedValue({
+      headers: { [EVENT_HEADERS.causationId]: prior.eventId },
+    });
+    return { f, consumer, prior, status, hash, next: backlog[index]! };
+  }
+
+  it.each([1, 3])(
+    'recovers legacy evidence once at backlog index %i without rewriting history',
+    async (index) => {
+      const { f, consumer, status, hash, next } = await upgraded(index);
+      await expect(consumer.handle(next)).resolves.toBeUndefined();
+      await expect(f.mirror(profile(...required)).handle(next)).resolves.toBe('SKIPPED');
+      expect(f.tx.outboxMessage.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({ organizationId: BUYER, aggregateId: REQUEST }),
+        }),
+      );
+      expect(f.goods.mirrorFacts).toHaveBeenCalledWith(SUPPLIER, REQUEST);
+      expect(f.goods.mirrorFacts).toHaveBeenCalledTimes(1);
+      expect(f.history.get(status)).toBe(hash);
+      for (const write of [
+        f.events.enqueue,
+        f.repository.insertHistory,
+        f.repository.advance,
+        f.processedEvent.create,
+      ])
+        expect(write).toHaveBeenCalledTimes(index + 1);
+    },
+  );
+
+  it.each([1, 3])('uses an exact stale replay after outbox cleanup at index %i', async (index) => {
+    const { f, consumer, prior, status, hash, next } = await upgraded(index);
+    f.tx.outboxMessage.findFirst.mockResolvedValue(null);
+    await consumer.handle({ ...prior, eventId: 'EVT_OTHER' });
+    await expect(consumer.handle(next)).rejects.toMatchObject({
+      reason: DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+    });
+    expect(f.goods.mirrorFacts).not.toHaveBeenCalled();
+    for (const event of [prior, prior])
+      await expect(consumer.handle(event)).resolves.toBe('SKIPPED');
+    expect(f.processedEvent.create).toHaveBeenCalledTimes(index + 1);
+    expect(f.events.enqueue).toHaveBeenCalledTimes(index);
+    await expect(f.mirror(profile(...required)).handle(next)).resolves.toBeUndefined();
+    expect(f.history.get(status)).toBe(hash);
+    expect(f.events.enqueue).toHaveBeenCalledTimes(index + 1);
+  });
+
+  it.each([1, 3])(
+    'never overrides a modern commitment with owner facts at index %i',
+    async (index) => {
+      const { f, consumer, status, prior } = await upgraded(index);
+      const step = mirrorStepOf(prior)!;
+      f.history.set(status, mirrorLineEvidence(step)!);
+      const changed =
+        index === 1
+          ? envelope('RETURN_SHIPMENT_RECEIVED', {
+              lines: [{ ...line, expectedQuantity: 1, receivedQuantity: 1 }],
+            })
+          : envelope('RETURN_SHIPMENT_RESOLVED', { dispositions: [] });
+      await expect(consumer.handle(changed)).rejects.toMatchObject({
+        reason: DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+      });
+      expect(f.goods.mirrorFacts).not.toHaveBeenCalled();
+      expect(f.events.enqueue).toHaveBeenCalledTimes(index);
+    },
+  );
+
+  const receipt = PAYLOADS.RETURN_SHIPMENT_RECEIVED;
+  const resolution = PAYLOADS.RETURN_SHIPMENT_RESOLVED;
+  it.each<[number, string, unknown]>([
+    [1, 'absent receipt', null],
+    [1, 'supplier', { receipt: { ...receipt, organizationId: BUYER } }],
+    [1, 'buyer', { receipt: { ...receipt, buyerOrganizationId: SUPPLIER } }],
+    [1, 'quantity', { receipt: { ...receipt, lines: [{ ...line, receivedQuantity: 2 }] } }],
+    [3, 'warehouse', { receipt: { ...receipt, destinationWarehouseId: 'WHS_other' }, resolution }],
+    [3, 'order', { receipt: { ...receipt, orderId: 'ORD_other' }, resolution }],
+    [3, 'receipt time', { receipt: { ...receipt, receivedAt: resolution.resolvedAt }, resolution }],
+    [
+      3,
+      'product',
+      { receipt: { ...receipt, lines: [{ ...receipt.lines[0], productId: 'PRD_2' }] }, resolution },
+    ],
+    [
+      3,
+      'receipt total',
+      { receipt: { ...receipt, lines: [{ ...line, receivedQuantity: 2 }] }, resolution },
+    ],
+    [3, 'shipment', { receipt, resolution: { ...resolution, returnShipmentId: 'RSP_other' } }],
+    [
+      3,
+      'disposition',
+      {
+        receipt,
+        resolution: {
+          ...resolution,
+          dispositions: [{ ...resolution.dispositions[0], disposition: 'RESTOCK' }],
+        },
+      },
+    ],
+    [3, 'missing resolution', { receipt, resolution: null }],
+  ])('refuses legacy step %i on inconsistent %s', async (index, _reason, answer) => {
+    const { f, consumer, status, hash, next } = await upgraded(index);
+    f.goods.mirrorFacts.mockResolvedValue(answer);
+    await expect(consumer.handle(next)).rejects.toBeInstanceOf(UnprocessableEventError);
+    expect(f.history.get(status)).toBe(hash);
+    expect(f.marked.has(next.eventId)).toBe(false);
+    expect(f.repository.advance).toHaveBeenCalledTimes(index);
+    expect(f.events.enqueue).toHaveBeenCalledTimes(index);
+  });
+
+  it('leaves inventory failure retryable with no second effect', async () => {
+    const { f, consumer, next } = await upgraded(1);
+    f.goods.mirrorFacts.mockRejectedValueOnce(new Error('offline'));
+    await expect(consumer.handle(next)).rejects.not.toBeInstanceOf(UnprocessableEventError);
+    expect(f.marked.has(next.eventId)).toBe(false);
+    await expect(consumer.handle(next)).resolves.toBeUndefined();
+    expect(f.events.enqueue).toHaveBeenCalledTimes(2);
+  });
+
   const foreignLine = { ...ownLine, organizationId: 'ORG-OTHER', returnRequestId: 'RET_OTHER' };
   const crossed = {
     id: foreignLine.returnRequestId,
