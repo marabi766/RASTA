@@ -13,6 +13,7 @@ import {
   type Wiring,
   resolveOpenDispute,
 } from './helpers';
+import type { OrderView } from '../src/order/dto';
 import type { PrismaService } from '../src/prisma/prisma.service';
 
 /**
@@ -92,6 +93,65 @@ describe('order lifecycle (real database)', () => {
     // ADR-036 applied here: every order-lifecycle event keyed by the order.
     expect(created?.partitionKey).toBe(order.id);
     expect(created?.aggregateType).toBe('Order');
+  });
+
+  it('rolls back a mismatched placement and lets the same key buy exactly once', async () => {
+    const { offerId } = await publishOffer(wiring, org.supplier, { availableQuantity: 5 });
+    const placementKey = key('ord');
+    const dto = { lines: [{ offerId, offerVersion: 1, quantity: 2 }] };
+    const place = () =>
+      asBuyer(() =>
+        wiring.idempotency.execute<OrderView>(
+          'POST /v1/orders',
+          placementKey,
+          dto,
+          201,
+          (record) => wiring.orders.place(dto, placementKey, record),
+          (stored) => wiring.orders.replayPlacement(placementKey, stored),
+        ),
+      );
+    const where = { organizationId: org.buyer, idempotencyKey: placementKey };
+    const stock = () =>
+      asSupplier(
+        async () =>
+          (
+            await prisma.client.offer.findUnique({
+              where: { id: offerId, organizationId: org.supplier },
+            })
+          )?.availableQuantity,
+      );
+    const before = await outboxFor(prisma, org.buyer);
+    const consume = wiring.repository.consumeAvailability.bind(wiring.repository);
+    const fault = jest
+      .spyOn(wiring.repository, 'consumeAvailability')
+      .mockImplementationOnce(async (tx, lines) => {
+        await consume(tx, lines);
+        // Simulate an unexpected state change between insertion and verification.
+        const changed = await tx.order.updateMany({ where, data: { reminderCount: 1 } });
+        expect(changed.count).toBe(1);
+      });
+    try {
+      await expect(place()).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Stored order could not be verified',
+      });
+    } finally {
+      fault.mockRestore();
+    }
+    expect(await asBuyer(() => prisma.client.order.count({ where }))).toBe(0);
+    expect(await stock()).toBe(5);
+    expect(await outboxFor(prisma, org.buyer)).toEqual(before);
+
+    const retry = await place();
+    expect(retry.executed).toBe(true);
+    await expect(place()).resolves.toEqual({ executed: false, result: retry.result });
+    expect(await stock()).toBe(3);
+    const rows = await outboxFor(prisma, org.buyer);
+    expect(
+      rows.filter(
+        (row) => row.eventName === 'ORDER_CREATED' && row.partitionKey === retry.result.id,
+      ),
+    ).toHaveLength(1);
   });
 
   it('reduces what the offer has available, under the constraint', async () => {

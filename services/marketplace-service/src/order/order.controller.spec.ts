@@ -472,6 +472,31 @@ describe('POST /orders — supplier standing at placement', () => {
       review: { create: jest.fn() },
       orderDispute: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
     };
+    // A fresh placement must read back the generated identities, including
+    // the parent and buyer on each line. Other commands use the fixture above.
+    tx.order.create.mockImplementation(
+      ({ data }: { data: { id: string; lines: { create: typeof row.lines } } }) => {
+        const { lines, ...header } = data;
+        Object.assign(row, {
+          confirmedAt: null,
+          fulfilledAt: null,
+          completedAt: null,
+          cancelledAt: null,
+          cancellationCause: null,
+          lastReminderAt: null,
+          holdNotAfter: null,
+          holdSendsClosedAt: null,
+          sagaStartAttemptedAt: null,
+          sagaStartDeliveredAt: null,
+          sagaStartClaimToken: null,
+          sagaStartClaimExpiresAt: null,
+          linesSealed: false,
+          createdAt: new Date(instant),
+          ...header,
+          lines: lines.create.map((line) => ({ ...line, orderId: data.id })),
+        });
+      },
+    );
     const disputes = { findFirst: jest.fn() };
     const prisma = {
       client: { orderDispute: disputes },
@@ -601,13 +626,110 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.saga.start.mock.calls).toEqual([[committed.id], [committed.id]]);
   });
 
+  it.each([
+    { id: VICTIM_ORDER },
+    { organizationId: VICTIM_ORG },
+    { supplierOrganizationId: VICTIM_ORG },
+    { placedBy: 'SENTINEL' },
+    { createdBy: 'SENTINEL' },
+    { idempotencyKey: 'SENTINEL' },
+    { status: 'CONFIRMED' },
+    { economicTransactionId: 'SENTINEL' },
+    { economicSettlementId: 'SENTINEL' },
+    { holdSendClaims: 1 },
+    { reminderCount: 1 },
+    { receiptConfirmedBy: 'SENTINEL' },
+    { review: { id: 'SENTINEL' } },
+    { disputes: [{ id: 'SENTINEL' }] },
+    { promisedDeliveryAt: null },
+    { createdAt: new Date(0) },
+    { totalAmountMinor: 800n },
+    { currency: 'USD' },
+    { lines: [] },
+  ])('rejects a fresh order mismatch %p before enqueue or receipt', async (patch) => {
+    const h = placement();
+    h.tx.order.findUnique.mockImplementationOnce(() => ({ ...h.row, ...patch }));
+    await expectRejectedPlacement(h);
+  });
+
+  it.each([
+    { id: 'SENTINEL' },
+    { organizationId: VICTIM_ORG },
+    { orderId: VICTIM_ORDER },
+    { offerId: 'SENTINEL' },
+    { productId: 'SENTINEL' },
+    { productName: 'SENTINEL' },
+    { offerVersion: 2 },
+    { quantity: 1 },
+    { unitPriceMinor: 400n },
+    { lineTotalMinor: 800n },
+    { currency: 'USD' },
+  ])('rejects a fresh line mismatch %p before enqueue or receipt', async (patch) => {
+    const h = placement();
+    h.tx.order.findUnique.mockImplementationOnce(() => ({
+      ...h.row,
+      lines: [{ ...h.row.lines[0], ...patch }],
+    }));
+    await expectRejectedPlacement(h);
+  });
+
+  it('rejects a fresh order repriced consistently after the lock', async () => {
+    const h = placement();
+    h.tx.order.findUnique.mockImplementationOnce(() => ({
+      ...h.row,
+      totalAmountMinor: 800n,
+      lines: [{ ...h.row.lines[0], unitPriceMinor: 400n, lineTotalMinor: 800n }],
+    }));
+    await expectRejectedPlacement(h);
+  });
+
+  async function expectRejectedPlacement(h: ReturnType<typeof placement>): Promise<void> {
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    const result = h.place();
+    await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(
+      await result.catch((error: unknown) => String(error) + JSON.stringify(error)),
+    ).not.toContain('SENTINEL');
+    expect(h.events.enqueue).not.toHaveBeenCalled();
+    expect(h.receipt()).toBeUndefined();
+    expect(h.saga.start).not.toHaveBeenCalled();
+  }
+
+  it('releases the key after a missing order or duplicate line and replays a genuine unordered read', async () => {
+    const h = placement();
+    h.lines.push({ offerId: 'OFR_2', offerVersion: 1, quantity: 1 });
+    h.repository.lockOffers.mockResolvedValue([
+      h.offer,
+      { ...h.offer, id: 'OFR_2', product_id: 'PRD_2' },
+    ]);
+    h.tx.order.findUnique
+      .mockResolvedValueOnce(null)
+      .mockImplementationOnce(() => ({ ...h.row, lines: [h.row.lines[0], h.row.lines[0]] }))
+      .mockImplementationOnce(() => ({ ...h.row, lines: [...h.row.lines].reverse() }));
+    await expectRejectedPlacement(h);
+    await expectRejectedPlacement(h);
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    const order = await h.place();
+    expect(h.tx.order.findUnique).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { id: order.id, organizationId: BUYER_ORG },
+      }),
+    );
+    expect(order.totalAmountMinor).toBe('600');
+    await expect(h.place()).resolves.toStrictEqual(order);
+    expect(h.create).toHaveBeenCalledTimes(3);
+    expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(3);
+    expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+    expect(h.repository.findPlacement).toHaveBeenCalledTimes(1);
+  });
+
   it('binds the placement and replay to the key without returning it or storing the proof', async () => {
     const h = placement();
     h.request.mockResolvedValueOnce(Response.json(approved));
     const first = await h.place();
     expect(first.placementProof).toBe(
       createHmac('sha256', KEY)
-        .update(JSON.stringify(['POST /v1/orders', BUYER_ORG, OWN_ORDER]))
+        .update(JSON.stringify(['POST /v1/orders', BUYER_ORG, first.id]))
         .digest('hex'),
     );
     expect(JSON.stringify(first)).not.toContain(KEY);
@@ -777,7 +899,7 @@ describe('POST /orders — supplier standing at placement', () => {
     const replay = h.place();
     await expect(replay).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(await replay.catch((err: unknown) => JSON.stringify(err))).not.toContain('SENTINEL');
-    expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER]]);
+    expect(h.saga.start.mock.calls).toEqual([[h.row.id]]);
     expect(h.create).toHaveBeenCalledTimes(1);
   });
 
@@ -795,7 +917,7 @@ describe('POST /orders — supplier standing at placement', () => {
     const first = await h.place();
     h.receipt().responseBody = { ...first, ...patch };
     await expect(h.place()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
-    expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER]]);
+    expect(h.saga.start.mock.calls).toEqual([[first.id]]);
   });
 
   it('projects only the original placement after the order advances', async () => {
@@ -816,7 +938,7 @@ describe('POST /orders — supplier standing at placement', () => {
       completedAt: new Date(),
     });
     await expect(h.place()).resolves.toStrictEqual(first);
-    expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER], [OWN_ORDER]]);
+    expect(h.saga.start.mock.calls).toEqual([[first.id], [first.id]]);
     expect(h.create).toHaveBeenCalledTimes(1);
   });
 
@@ -832,7 +954,7 @@ describe('POST /orders — supplier standing at placement', () => {
     await expect(h.place()).rejects.toMatchObject({
       code: patch.organizationId ? 'NOT_FOUND' : 'INTERNAL_ERROR',
     });
-    expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER]]);
+    expect(h.saga.start.mock.calls).toEqual([[h.row.id]]);
   });
 
   function expectCommandProof(
@@ -1642,7 +1764,7 @@ describe('POST /orders — supplier standing at placement', () => {
       }
 
       const committed = await h.place();
-      expect(committed).toMatchObject({ id: OWN_ORDER, totalAmountMinor: '400' });
+      expect(committed).toMatchObject({ id: h.row.id, totalAmountMinor: '400' });
       // Replaying the committed goods order must not reprice against today's catalogue.
       h.offer.product_kind = 'SERVICE';
       h.repository.lockOffers.mockClear();
@@ -1668,7 +1790,7 @@ describe('POST /orders — supplier standing at placement', () => {
         },
       });
       expect(h.events.enqueue).toHaveBeenCalledTimes(1);
-      expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER], [OWN_ORDER]]);
+      expect(h.saga.start.mock.calls).toEqual([[committed.id], [committed.id]]);
       await expectSingleHoldRequest(h, committed.id);
     });
   }, 30000);
@@ -1684,7 +1806,7 @@ describe('POST /orders — supplier standing at placement', () => {
     // The HTTP response is lost after the durable commit. Only the retry reaches the buyer.
     await h.place();
     const replay = await h.place();
-    expect(replay).toMatchObject({ id: OWN_ORDER, status: 'PENDING', totalAmountMinor: '400' });
+    expect(replay).toMatchObject({ id: h.row.id, status: 'PENDING', totalAmountMinor: '400' });
     expect(h.create).toHaveBeenCalledTimes(1);
     expect(h.repository.findPlacement).toHaveBeenCalledWith(KEY);
     expect(h.request).toHaveBeenCalledTimes(2);
@@ -1692,7 +1814,7 @@ describe('POST /orders — supplier standing at placement', () => {
     await expect(h.place(VICTIM_ORG)).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
     expect(h.repository.consumeAvailability).toHaveBeenCalledTimes(1);
     expect(h.events.enqueue).toHaveBeenCalledTimes(1);
-    expect(h.saga.start.mock.calls).toEqual([[OWN_ORDER], [OWN_ORDER]]);
+    expect(h.saga.start.mock.calls).toEqual([[replay.id], [replay.id]]);
     await expectSingleHoldRequest(h, replay.id);
   });
 
@@ -1743,7 +1865,7 @@ describe('POST /orders — supplier standing at placement', () => {
     await activities.createObligation(orderId, deadline);
     expect(recordSagaStep).toHaveBeenCalledTimes(1);
     const [db, owner, step, activity, result] = recordSagaStep.mock.calls[0]!;
-    expect(owner).toEqual({ id: OWN_ORDER, organizationId: BUYER_ORG });
+    expect(owner).toEqual({ id: orderId, organizationId: BUYER_ORG });
     findSagaStep.mockResolvedValue({ result });
     attempt++;
     await expect(activities.createObligation(orderId, deadline)).resolves.toEqual({
@@ -1752,12 +1874,12 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(findSagaStep).toHaveBeenLastCalledWith(db, owner, step, activity);
     expect(createObligation).toHaveBeenCalledTimes(1);
     expect(createObligation).toHaveBeenCalledWith({
-      orderId: OWN_ORDER,
+      orderId,
       buyerOrganizationId: BUYER_ORG,
       supplierOrganizationId: seller,
       totalAmountMinor: 400n,
       currency: 'IRR',
-      correlationId: 'corr-placement',
+      correlationId: `corr-${BUYER_ORG}`,
       holdNotAfter: deadline,
     });
     expect(readObligation).toHaveBeenCalledTimes(2);

@@ -59,7 +59,7 @@ import {
 } from './order.repository';
 import { DISPUTE_ORIGINS, ORDER_TRANSITIONS, assertTransition, isTerminal } from './state-machine';
 import { COMMAND_FROM, availableOrderActions } from './order-actions';
-import { priceOrder, type PriceableOffer } from './pricing';
+import { priceOrder, type PriceableOffer, type PricedLine } from './pricing';
 import type {
   CancelOrderDto,
   ConfirmReceiptDto,
@@ -242,6 +242,29 @@ export class OrderService {
         const createdAt = new Date();
         const promisedDeliveryAt = new Date(createdAt.getTime() + priced.maxLeadTimeDays * DAY_MS);
 
+        const placement = {
+          id: orderId,
+          organizationId: buyerOrganizationId,
+          supplierOrganizationId: priced.supplierOrganizationId,
+          placedBy: actor,
+          status: 'PENDING',
+          // No send yet: the column's default says otherwise, for any other writer.
+          holdSendClaims: 0,
+          sagaStartRequestedAt: createdAt,
+          totalAmountMinor: priced.totalAmountMinor,
+          currency: priced.currency,
+          idempotencyKey,
+          correlationId: context.correlationId,
+          createdBy: actor,
+          createdAt,
+          promisedDeliveryAt,
+        } as const;
+        const lines = priced.lines.map((line) => ({
+          ...line,
+          id: newId(ID_PREFIX.orderLine),
+          organizationId: buyerOrganizationId,
+        }));
+
         await runWithNestedTenantWrite(
           {
             relation: 'Order.lines',
@@ -251,39 +274,30 @@ export class OrderService {
           () =>
             tx.order.create({
               data: {
-                id: orderId,
-                organizationId: buyerOrganizationId,
-                supplierOrganizationId: priced.supplierOrganizationId,
-                placedBy: actor,
-                status: 'PENDING',
-                // No send yet: the column's default says otherwise, for any other writer.
-                holdSendClaims: 0,
-                sagaStartRequestedAt: createdAt,
-                totalAmountMinor: priced.totalAmountMinor,
-                currency: priced.currency,
-                idempotencyKey,
-                correlationId: context.correlationId,
-                createdBy: actor,
-                promisedDeliveryAt,
-                lines: {
-                  create: priced.lines.map((line) => ({
-                    id: newId(ID_PREFIX.orderLine),
-                    organizationId: buyerOrganizationId,
-                    offerId: line.offerId,
-                    productId: line.productId,
-                    unitPriceMinor: line.unitPriceMinor,
-                    quantity: line.quantity,
-                    lineTotalMinor: line.lineTotalMinor,
-                    currency: line.currency,
-                    offerVersion: line.offerVersion,
-                    productName: line.productName,
-                  })),
-                },
+                ...placement,
+                lines: { create: lines.map((line) => ({ ...line })) },
               },
             }),
         );
 
         await this.repository.consumeAvailability(tx, priced.lines);
+
+        // Verify the exact write before either the outbox or the key can attest
+        // to it. A mismatch must roll back the stock deduction as well.
+        const saved = await tx.order.findUnique({
+          where: { id: orderId, organizationId: buyerOrganizationId },
+          include: ORDER_VIEW_INCLUDE,
+        });
+        if (
+          !saved ||
+          !matchesSnapshot(saved, { ...placement, ...INITIAL_ORDER_FIELDS }) ||
+          !Array.isArray(saved.disputes) ||
+          saved.disputes.length !== 0 ||
+          !matchesPlacedLines(saved.lines, orderId, lines)
+        ) {
+          throw new RastaError('INTERNAL_ERROR', 'Stored order could not be verified');
+        }
+        const view = toView(saved);
 
         await this.events.enqueue(tx, {
           eventName: MARKETPLACE_EVENTS.ORDER_CREATED,
@@ -308,7 +322,6 @@ export class OrderService {
           },
         });
 
-        const view = await this.load(tx, orderId);
         // The last statement: the order and its completed key commit together.
         await record?.(tx, view);
         return view;
@@ -2016,6 +2029,59 @@ export class OrderService {
     if (!row) throw RastaError.notFound('Order', orderId);
     return toView(row);
   }
+}
+
+type PlacementRow = Prisma.OrderGetPayload<{ include: typeof ORDER_VIEW_INCLUDE }>;
+
+// These defaults apply only inside the placing transaction. A committed
+// order may already have progressed by the time its receipt is replayed.
+const INITIAL_ORDER_FIELDS = {
+  economicTransactionId: null,
+  economicSettlementId: null,
+  holdNotAfter: null,
+  holdSendsClosedAt: null,
+  sagaStartAttemptedAt: null,
+  sagaStartDeliveredAt: null,
+  sagaStartClaimToken: null,
+  sagaStartClaimExpiresAt: null,
+  reminderCount: 0,
+  lastReminderAt: null,
+  confirmedAt: null,
+  fulfilledAt: null,
+  receiptConfirmedAt: null,
+  receiptConfirmedBy: null,
+  completedAt: null,
+  cancelledAt: null,
+  cancellationReason: null,
+  cancellationCause: null,
+  failureReason: null,
+  review: null,
+} satisfies Partial<PlacementRow>;
+
+function matchesSnapshot<T extends object>(row: T, expected: Partial<T>): boolean {
+  return (Object.keys(expected) as (keyof T)[]).every((key) => {
+    const actual = row[key];
+    const value = expected[key];
+    return value instanceof Date
+      ? actual instanceof Date && actual.getTime() === value.getTime()
+      : actual === value;
+  });
+}
+
+function matchesPlacedLines(
+  saved: PlacementRow['lines'],
+  orderId: string,
+  expected: readonly (PricedLine & { id: string; organizationId: string })[],
+): boolean {
+  if (!Array.isArray(saved) || saved.length !== expected.length) return false;
+  // Relation order is unspecified. Consume each generated ID exactly once.
+  const remaining = new Map(expected.map((line) => [line.id, line]));
+  for (const line of saved) {
+    const snapshot = remaining.get(line?.id);
+    if (!snapshot || line.orderId !== orderId || !matchesSnapshot(line, snapshot)) return false;
+    remaining.delete(line.id);
+  }
+  return remaining.size === 0;
 }
 
 /**
