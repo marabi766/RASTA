@@ -23,6 +23,7 @@ import type { ReadResult } from '@/server/assets';
 import {
   canPreviewRenewal,
   insuranceComparisonSchemaFor,
+  POLICY_COMPARISON_FIELDS,
   validityWindowOf,
   type InspectionSummary,
   type InsurancePolicySummary,
@@ -132,14 +133,26 @@ function comparisonPath(assetId: string): string {
   return `/assets/${encodeURIComponent(assetId)}#insurance-quotes`;
 }
 
-const FIXTURE_RESULT: Record<
-  NonNullable<InsurancePolicySummary['verification']>['result'],
-  string
-> = {
-  MATCH: 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.',
-  MISMATCH: 'شمارهٔ بیمه‌نامه، بیمه‌گر یا نوع پوشش با نمونه مغایرت دارد.',
-  UNAVAILABLE: 'اطلاعات نمونه در دسترس نیست.',
+const fieldList = new Intl.ListFormat('fa-IR');
+const FIELD_LABELS: Record<(typeof POLICY_COMPARISON_FIELDS)[number], string> = {
+  policyNumber: 'شمارهٔ بیمه‌نامه',
+  insurerName: 'بیمه‌گر',
+  coverage: 'نوع پوشش',
 };
+
+function comparisonMessage(
+  verification: NonNullable<InsurancePolicySummary['verification']>,
+): string {
+  if (verification.result === 'UNAVAILABLE') return 'اطلاعات نمونه در دسترس نیست.';
+  if (verification.result === 'MATCH')
+    return 'شمارهٔ بیمه‌نامه، بیمه‌گر و نوع پوشش با نمونه مطابقت دارند.';
+  const labels = POLICY_COMPARISON_FIELDS.filter((field) =>
+    verification.mismatchedFields?.includes(field),
+  ).map((field) => FIELD_LABELS[field]);
+  return labels.length
+    ? `مغایرت با نمونه در ${fieldList.format(labels)}`
+    : 'اطلاعات ثبت‌شده با نمونه مغایرت دارد.';
+}
 
 const RENEWAL_REASON: Record<
   NonNullable<InsurancePolicySummary['renewalUnavailableReason']>,
@@ -245,9 +258,7 @@ function PolicyList({
               </Pair>
               <Pair term="استعلام زنده از بیمه‌گر">تأیید نشده است</Pair>
               {policy.verification ? (
-                <Pair term="مقایسهٔ شبیه‌سازی‌شده">
-                  {FIXTURE_RESULT[policy.verification.result]}
-                </Pair>
+                <Pair term="مقایسهٔ شبیه‌سازی‌شده">{comparisonMessage(policy.verification)}</Pair>
               ) : null}
               {showRenewalDetails && reason ? (
                 <Pair term="علت در دسترس نبودن مقایسهٔ آزمایشی تمدید">
