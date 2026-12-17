@@ -1006,6 +1006,7 @@ export class OrderService {
 
     return this.prisma.transaction(async (tx) => {
       const order = await this.repository.lockOrder(tx, orderId);
+      if (order.id !== orderId) throw invalidReplay();
       // As in `transition()`: a stranger learns nothing, a party learns why.
       assertOrderVisible(order);
       COMMAND_AUTHORISATION.review(order);
@@ -1021,39 +1022,47 @@ export class OrderService {
         });
       }
 
-      const reviewId = newId(ID_PREFIX.review);
-
-      await runUnscoped('a review is filed under the order it belongs to', () =>
-        tx.review.create({
-          data: {
-            id: reviewId,
-            organizationId: order.organizationId,
-            orderId: order.id,
-            supplierOrganizationId: order.supplierOrganizationId,
-            rating: dto.rating,
-            qualityRating: dto.qualityRating ?? null,
-            comment: dto.comment ?? null,
-            submittedBy: context.userId ?? SERVICE_NAME,
-          },
-        }),
+      const expected = {
+        id: newId(ID_PREFIX.review),
+        organizationId: order.organizationId,
+        orderId,
+        supplierOrganizationId: order.supplierOrganizationId,
+        rating: dto.rating,
+        qualityRating: dto.qualityRating ?? null,
+        comment: dto.comment ?? null,
+        submittedBy: context.userId ?? SERVICE_NAME,
+      };
+      // Keep the intended values independent of any mutation of the insert arguments.
+      const persisted = await runUnscoped('a review is filed under the order it belongs to', () =>
+        tx.review.create({ data: { ...expected } }),
       );
+      for (const field of Object.keys(expected) as (keyof typeof expected)[]) {
+        if (persisted?.[field] !== expected[field]) throw invalidReplay();
+      }
 
+      const {
+        id: reviewId,
+        organizationId,
+        supplierOrganizationId,
+        rating,
+        qualityRating,
+      } = expected;
       await this.events.enqueue(tx, {
         eventName: MARKETPLACE_EVENTS.REVIEW_SUBMITTED,
         aggregateId: reviewId,
-        organizationId: order.organizationId,
+        organizationId,
         payload: {
           reviewId,
-          orderId: order.id,
-          buyerOrganizationId: order.organizationId,
-          supplierOrganizationId: order.supplierOrganizationId,
-          rating: dto.rating,
-          ...(dto.qualityRating !== undefined ? { qualityRating: dto.qualityRating } : {}),
+          orderId,
+          buyerOrganizationId: organizationId,
+          supplierOrganizationId,
+          rating,
+          ...(qualityRating !== null ? { qualityRating } : {}),
           submittedAt: new Date().toISOString(),
         },
       });
 
-      const review = { id: reviewId, rating: dto.rating };
+      const review = { id: reviewId, rating };
       await record?.(tx, review);
       return review;
     });

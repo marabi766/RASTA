@@ -469,7 +469,12 @@ describe('POST /orders — supplier standing at placement', () => {
       ...table.tx,
       order: { create: jest.fn(), update: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
       fulfillment: { create: jest.fn() },
-      review: { create: jest.fn() },
+      review: {
+        create: jest.fn().mockImplementation(({ data }: { data: object }) => ({
+          ...data,
+          submittedAt: new Date(instant),
+        })),
+      },
       orderDispute: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
     };
     // A fresh placement must read back the generated identities, including
@@ -1146,6 +1151,70 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.saga.signal).toHaveBeenCalledTimes(1);
     expect(work).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ['locked order', 'lock'],
+    ['missing insert result', null],
+    ['review ID', { id: 'REV_OTHER' }],
+    ['order ID', { orderId: 'ORD_OTHER' }],
+    ['buyer', { organizationId: VICTIM_ORG }],
+    ['supplier', { supplierOrganizationId: VICTIM_ORG }],
+    ['actor', { submittedBy: 'USR_OTHER' }],
+    ['rating', { rating: 1 }],
+    ['quality rating', { qualityRating: 4 }],
+    ['missing quality rating', { qualityRating: null }],
+    ['comment', { comment: 'تغییر یافته' }],
+    ['missing comment', { comment: null }],
+  ] as const)(
+    'rejects a substituted %s before publication and allows a clean same-key retry',
+    async (_label, change) => {
+      const h = placement();
+      h.row.status = 'COMPLETED';
+      const dto = { rating: 5, qualityRating: 2, comment: 'تحویل به‌موقع' };
+      const send = () => as(BUYER_ORG, () => h.controller.review(OWN_ORDER, dto, KEY));
+      const complete = jest.spyOn(h.store, 'complete');
+      if (change === 'lock') {
+        h.repository.lockOrder.mockResolvedValueOnce({ ...h.row, id: 'ORD_OTHER' });
+      } else {
+        h.tx.review.create.mockImplementationOnce(({ data }: { data: object }) =>
+          change === null ? null : Object.assign(data, change, { submittedAt: new Date(instant) }),
+        );
+      }
+
+      await expect(send()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      await expect(h.transaction.mock.results[0].value).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(h.tx.review.create).toHaveBeenCalledTimes(change === 'lock' ? 0 : 1);
+      expect(complete).not.toHaveBeenCalled();
+      h.expectNoEffects();
+
+      const { id, rating, reviewProof } = await send();
+      expect(reviewProof).toBe(
+        createHmac('sha256', KEY)
+          .update(JSON.stringify(['POST /v1/orders/:id/reviews', BUYER_ORG, OWN_ORDER, id]))
+          .digest('hex'),
+      );
+      expect(rating).toBe(dto.rating);
+      expect(h.receipt().responseBody).toStrictEqual({ id, rating });
+      expect(complete).toHaveBeenCalledTimes(1);
+      expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+      expect(h.events.enqueue).toHaveBeenCalledWith(h.tx, {
+        eventName: 'REVIEW_SUBMITTED',
+        aggregateId: id,
+        organizationId: BUYER_ORG,
+        payload: {
+          reviewId: id,
+          orderId: OWN_ORDER,
+          buyerOrganizationId: BUYER_ORG,
+          supplierOrganizationId: seller,
+          rating,
+          qualityRating: dto.qualityRating,
+          submittedAt: expect.any(String),
+        },
+      });
+    },
+  );
 
   it('binds fresh and replayed review receipts without storing the proof or repeating effects', async () => {
     const h = placement();
