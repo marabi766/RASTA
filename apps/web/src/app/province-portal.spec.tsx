@@ -87,6 +87,7 @@ const journey = (href: string): boolean =>
 async function portal(
   actor: WebSession,
   expected: readonly string[],
+  orderSearchRole?: 'BUYER' | 'SUPPLIER',
 ): Promise<{ entries: SearchEntry[]; home: HTMLElement }> {
   mockSession = actor;
   const { renderToStaticMarkup } = await import('react-dom/server');
@@ -104,7 +105,23 @@ async function portal(
     Array.from(home.querySelectorAll(selector), (a) => a.getAttribute('href') ?? '').filter(
       journey,
     );
+  // Home shortcuts require no reads. Search loads the active role's first order page.
+  const { callGateway } = await import('@/server/gateway');
+  const gateway = jest.mocked(callGateway);
+  if (orderSearchRole) {
+    expect(gateway).not.toHaveBeenCalled();
+    gateway.mockResolvedValueOnce({
+      data: { items: [], nextCursor: null },
+      correlationId: 'search-orders',
+    });
+  }
   const { entries } = await loadSearchCatalog(actor);
+  if (orderSearchRole) {
+    const { ORDERS_PER_PAGE } = await import('@/server/orders');
+    expect(gateway.mock.calls.map(([{ path, credential }]) => [path, credential.organizationId]))
+      .toEqual([[`/v1/orders?role=${orderSearchRole}&limit=${ORDERS_PER_PAGE}`, actor.organizationId]]);
+    gateway.mockClear();
+  }
   const hrefs = entries.map(({ href }) => href).filter(journey);
   expect(hrefs.map((href) => href.split('&ctx=')[0]).sort()).toEqual([...expected].sort());
   expect(links('nav a').sort()).toEqual([...hrefs].sort());
@@ -232,17 +249,7 @@ it.each([
   };
   const { callGateway } = await import('@/server/gateway');
   const { ORDERS_PER_PAGE } = await import('@/server/orders');
-  // The search catalog reads the buyer's first page. Home queues need no additional reads.
-  if (isBuyer) {
-    jest.mocked(callGateway).mockResolvedValueOnce({
-      data: { items: [], nextCursor: null },
-      correlationId: 'search-orders',
-    });
-  }
-  const { home } = await portal(actor, isBuyer ? purchase : selling);
-  expect(jest.mocked(callGateway).mock.calls.map(([{ path, credential }]) => [
-    path, credential.organizationId,
-  ])).toEqual(isBuyer ? [[`/v1/orders?role=BUYER&limit=${ORDERS_PER_PAGE}`, actor.organizationId]] : []);
+  const { home } = await portal(actor, isBuyer ? purchase : selling, isBuyer ? 'BUYER' : 'SUPPLIER');
   expect(home.querySelector(isBuyer ? supplierQueues : receiptQueue)).toBeNull();
   const link = home.querySelector(selector);
   expect(link?.getAttribute('aria-label')).toBe(label);
@@ -310,7 +317,7 @@ it('opens low stock only for the seller organization that issued the shortcut', 
       org_roles: ['ORG-A:SUPPLIER', 'ORG-B:SUPPLIER'],
     }),
   };
-  const { home } = await portal(actor, selling);
+  const { home } = await portal(actor, selling, 'SUPPLIER');
   const link = home.querySelector(lowStockQueue);
   expect(link?.getAttribute('aria-label')).toBe('کمبود موجودی قطعات');
   const href = link?.getAttribute('href') ?? '';
@@ -321,7 +328,6 @@ it('opens low stock only for the seller organization that issued the shortcut', 
   const { default: SellerOffersPage } = await import('./marketplace/offers/page');
   const { renderToStaticMarkup } = await import('react-dom/server');
   const gateway = jest.mocked(callGateway);
-  expect(gateway).not.toHaveBeenCalled();
 
   async function follow(active: WebSession, path: string): Promise<string | null | undefined> {
     mockSession = active;
@@ -346,7 +352,7 @@ it('opens low stock only for the seller organization that issued the shortcut', 
 it('takes a supplier to its own offer editor with the provider disclosure', async () => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
   const actor = session(['SUPPLIER']);
-  const { entries, home } = await portal(actor, selling);
+  const { entries, home } = await portal(actor, selling, 'SUPPLIER');
   const title = 'پیشنهادهای فروش سازمان';
   expect(
     home.querySelector(`[aria-labelledby="home-shortcuts"] a[href="${offers}"]`)?.textContent,
@@ -354,7 +360,6 @@ it('takes a supplier to its own offer editor with the provider disclosure', asyn
   expect(searchEntries(entries, title).map(({ href }) => href)).toEqual([offers]);
 
   const { callGateway } = await import('@/server/gateway');
-  expect(callGateway).not.toHaveBeenCalled();
   const draft = {
     version: 1,
     revision: '2026-10-20T12:00:00.000Z',
@@ -397,7 +402,7 @@ it('takes a supplier to its own offer editor with the provider disclosure', asyn
 it('takes a seller from registration to the confirmed product in its own offer editor', async () => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
   const [actor, switched] = switchingSessions('SUPPLIER');
-  const { home, entries } = await portal(actor, selling);
+  const { home, entries } = await portal(actor, selling, 'SUPPLIER');
   const title = 'ثبت کالا یا خدمت جدید';
   const link = home.querySelector<HTMLAnchorElement>(`nav a[href="${registration}"]`);
   if (!link) throw new Error('Missing product registration link');
