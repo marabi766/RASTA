@@ -1,15 +1,28 @@
+import { RFQ_STATES } from '@rasta/contracts';
+import { ContextField } from '@/app/ContextField';
 import { ownText } from '@/lib/own-key';
 import type { DiscoveryView as View } from '@/server/rfq-navigation';
 import Link from 'next/link';
 import { AggregationLink, rfqHref } from '../ProcurementLinks';
-import { ButtonLink, EmptyState, Identifier, NoAccessState, Section, StatusBadge } from '@/ui';
+import {
+  Button,
+  ButtonLink,
+  EmptyState,
+  Identifier,
+  NoAccessState,
+  Section,
+  StatusBadge,
+} from '@/ui';
 import { formatCount, ProcurementTime } from '../ProcurementFacts';
 import { ProcurementReadError } from '../ProcurementReadError';
 import { aggregationStatusLabel } from '@/lib/labels';
 import { contextHref } from '@/lib/page-context';
 import type { ReadResult } from '@/server/assets';
 import type { AggregationDiscoveryPage } from '@/server/aggregations';
-import type { RfqDiscoveryPage } from '@/server/rfqs';
+import type { RfqDiscovery, RfqDiscoveryPage } from '@/server/rfqs';
+
+type RfqStatus = RfqDiscovery['status'];
+const discoveryPath = '/procurement/discovery';
 
 const viewLabels: Record<View, string> = {
   aggregations: 'خریدهای تجمیعی',
@@ -22,10 +35,15 @@ const emptyDescriptions: Record<View, string> = {
   supplier: 'دعوت‌نامه‌ای برای سازمان فعال یافت نشد.',
 };
 
-export function discoveryHref(context: string, view: View, cursor?: string): string {
-  return contextHref(context, '/procurement/discovery', { view, cursor });
+export function discoveryHref(
+  context: string,
+  view: View,
+  cursor?: string,
+  status?: RfqStatus,
+): string {
+  return contextHref(context, discoveryPath, { view, status, cursor });
 }
-const rfqLabels: Record<string, string> = {
+const rfqLabels: Record<RfqStatus, string> = {
   PUBLISHED: 'منتشرشده',
   CLOSED: 'بسته‌شده',
   EVALUATING: 'در حال ارزیابی',
@@ -41,12 +59,14 @@ export function DiscoveryScreen({
   view,
   context,
   cursor,
+  status,
   result,
 }: {
   views: readonly View[];
   view: View;
   context: string;
   cursor?: string;
+  status?: RfqStatus;
   result: ReadResult<AggregationDiscoveryPage | RfqDiscoveryPage>;
 }): React.JSX.Element {
   if (
@@ -55,6 +75,8 @@ export function DiscoveryScreen({
       result.data.items.some((row) => 'demandCount' in row !== (view === 'aggregations')))
   )
     return <NoAccessState description="این فهرست در دسترس نیست." />;
+  const canNavigate = result.kind !== 'FORBIDDEN' && result.kind !== 'NOT_FOUND';
+  const firstPage = discoveryHref(context, view, undefined, status);
   return (
     <div className="flex flex-col gap-4">
       <nav aria-label="بخش تدارکات" className="flex flex-wrap gap-2">
@@ -63,12 +85,41 @@ export function DiscoveryScreen({
             className="rounded-md border border-border px-3 py-2 aria-[current=page]:bg-surface-sunken aria-[current=page]:font-bold aria-[current=page]:underline aria-[current=page]:underline-offset-4"
             aria-current={view === key ? 'page' : undefined}
             key={key}
-            href={discoveryHref(context, key)}
+            href={view === key ? firstPage : discoveryHref(context, key)}
           >
             {viewLabels[key]}
           </Link>
         ))}
       </nav>
+      {view !== 'aggregations' && canNavigate ? (
+        <form
+          key={discoveryHref(context, view, cursor, status)}
+          method="get"
+          action={discoveryPath}
+          aria-label="پالایش استعلام‌ها"
+          className="flex flex-wrap items-end gap-3"
+        >
+          <ContextField context={context} />
+          <input type="hidden" name="view" value={view} />
+          <label htmlFor="rfq-status" className="flex flex-col gap-1.5 text-sm font-medium">
+            وضعیت استعلام
+            <select
+              id="rfq-status"
+              name="status"
+              defaultValue={status ?? ''}
+              className="rounded-md border border-border-strong bg-surface-base px-3 py-2 text-content"
+            >
+              <option value="">همه وضعیت‌ها</option>
+              {RFQ_STATES.map((state) => (
+                <option key={state} value={state}>
+                  {rfqLabel(state)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <Button type="submit">اعمال</Button>
+        </form>
+      ) : null}
       {result.kind === 'FORBIDDEN' ? (
         <NoAccessState description="این فهرست برای نقش شما در دسترس نیست." />
       ) : result.kind === 'NOT_FOUND' ? (
@@ -101,7 +152,9 @@ export function DiscoveryScreen({
                   ? 'ممکن است در صفحه بعد مواردی وجود داشته باشد.'
                   : cursor
                     ? 'فهرست ممکن است تغییر کرده باشد؛ از ابتدا آن را ببینید.'
-                    : emptyDescriptions[view]
+                    : status
+                      ? 'استعلامی با این وضعیت یافت نشد.'
+                      : emptyDescriptions[view]
               }
             />
           ) : (
@@ -166,7 +219,7 @@ export function DiscoveryScreen({
             <div className="mt-4">
               <ButtonLink
                 tone="secondary"
-                href={discoveryHref(context, view, result.data.nextCursor)}
+                href={discoveryHref(context, view, result.data.nextCursor, status)}
               >
                 صفحه بعد
               </ButtonLink>
@@ -174,9 +227,9 @@ export function DiscoveryScreen({
           ) : null}
         </Section>
       )}
-      {cursor && result.kind !== 'FORBIDDEN' && result.kind !== 'NOT_FOUND' ? (
+      {cursor && canNavigate ? (
         <div>
-          <ButtonLink tone="quiet" href={discoveryHref(context, view)}>
+          <ButtonLink tone="quiet" href={firstPage}>
             از ابتدای فهرست
           </ButtonLink>
         </div>

@@ -146,9 +146,14 @@ const page = z.object({
 export type RfqDiscoveryPage = z.infer<typeof page>;
 export type RfqDiscovery = z.infer<typeof item>;
 
-function validRfqPage({ items, nextCursor }: RfqDiscoveryPage, cursor?: string): boolean {
+function validRfqPage(
+  { items, nextCursor }: RfqDiscoveryPage,
+  cursor?: string,
+  status?: RfqDiscovery['status'],
+): boolean {
   let upperBound = cursor;
-  for (const { id } of items) {
+  for (const { id, status: rowStatus } of items) {
+    if (status !== undefined && rowStatus !== status) return false;
     if (upperBound !== undefined && id >= upperBound) return false;
     upperBound = id;
   }
@@ -202,8 +207,10 @@ export function fetchRfqs(
   session: WebSession,
   side: RfqSide,
   cursor?: string,
+  status?: RfqDiscovery['status'],
 ): Promise<ReadResult<RfqDiscoveryPage>> {
   const query = new URLSearchParams({ side, limit: String(RFQ_PAGE_LIMIT) });
+  if (status !== undefined) query.set('status', status);
   if (cursor) query.set('cursor', cursor);
   return read(
     session,
@@ -211,7 +218,7 @@ export function fetchRfqs(
     page,
     side,
     (data, authorizeAndRedact) =>
-      validRfqPage(data, cursor) && data.items.every(authorizeAndRedact),
+      validRfqPage(data, cursor, status) && data.items.every(authorizeAndRedact),
     'MALFORMED',
   );
 }
