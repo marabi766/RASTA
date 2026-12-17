@@ -182,7 +182,7 @@ export default async function AssetDossierPage({
     result.kind === 'OK' &&
     result.data.asset.status !== 'DECOMMISSIONED';
 
-  const quotes = recordForms ? await fetchInsuranceQuotes(session, id) : undefined;
+  const quotes = recordForms && policies ? await fetchInsuranceQuotes(session, id) : undefined;
 
   // The attach form: a role asset-service admits for the POST, on a machine that
   // is still a live record. UX as everywhere — the service decides again.
@@ -244,7 +244,7 @@ export default async function AssetDossierPage({
             inspections={inspections}
             now={now}
             policyForm={
-              recordForms ? (
+              recordForms && policies ? (
                 <RecordPolicyForm
                   assetId={id}
                   csrfToken={session.csrfToken}

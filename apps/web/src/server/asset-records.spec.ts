@@ -49,8 +49,15 @@ const SESSION = {
   issuedAt: 1_900_000_000,
 } satisfies WebSession;
 
+const previousProfile = process.env.RASTA_PROVINCE_PROFILE;
+afterEach(() => {
+  if (previousProfile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+  else process.env.RASTA_PROVINCE_PROFILE = previousProfile;
+});
+
 beforeEach(() => {
   Object.assign(process.env, {
+    RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['insurance'] }),
     API_GATEWAY_URL: 'http://gateway.test:3000',
     OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
     OIDC_CLIENT_ID: 'rasta-web',
@@ -296,6 +303,14 @@ describe('the inspection form', () => {
   });
 });
 
+const POLICY_BODY = {
+  policyNumber: 'POL-1',
+  insurerName: 'بیمه ایران',
+  coverage: 'THIRD_PARTY' as const,
+  validFrom: '2026-09-30T20:30:00.000Z',
+  validTo: '2027-09-30T20:30:00.000Z',
+};
+
 describe('sending', () => {
   interface Recorded {
     url: string;
@@ -321,13 +336,6 @@ describe('sending', () => {
     return { impl, calls };
   }
 
-  const POLICY_BODY = {
-    policyNumber: 'POL-1',
-    insurerName: 'بیمه ایران',
-    coverage: 'THIRD_PARTY' as const,
-    validFrom: '2026-09-30T20:30:00.000Z',
-    validTo: '2027-09-30T20:30:00.000Z',
-  };
   const INSPECTION_BODY = {
     certificateNo: 'INSP-1',
     inspectedAt: '2026-09-19T20:30:00.000Z',
@@ -642,18 +650,11 @@ describe('reading', () => {
   }
 
   describe('insurance comparison', () => {
-    const previous = process.env.RASTA_PROVINCE_PROFILE;
     beforeEach(() => {
       jest.useFakeTimers({ now: new Date('2027-01-10T23:59:59.999Z') });
-      process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
-        provinceId: 'test',
-        modules: ['insurance'],
-      });
     });
     afterEach(() => {
       jest.useRealTimers();
-      if (previous === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
-      else process.env.RASTA_PROVINCE_PROFILE = previous;
     });
 
     const comparison = {
@@ -674,15 +675,23 @@ describe('reading', () => {
       },
     };
 
-    it.each(['', 'invalid', '{"provinceId":"test","modules":["parts"]}'])(
-      'skips requests without an explicit opt-in (%s)',
-      async (profile) => {
-        process.env.RASTA_PROVINCE_PROFILE = profile;
-        const { impl, urls } = answering(comparison);
-        expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toBeUndefined();
-        expect(urls).toEqual([]);
-      },
-    );
+    it.each([
+      undefined,
+      '',
+      'invalid',
+      '{"provinceId":"test","modules":["parts"]}',
+      '{"provinceId":"test","modules":["insurance","insurance"]}',
+    ])('skips requests without an explicit opt-in (%s)', async (profile) => {
+      if (profile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+      else process.env.RASTA_PROVINCE_PROFILE = profile;
+      const { impl, urls } = answering(comparison);
+      expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toBeUndefined();
+      expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toBeUndefined();
+      expect(
+        await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abcd', impl),
+      ).toMatchObject({ kind: 'FORBIDDEN' });
+      expect(urls).toEqual([]);
+    });
 
     it('reads only the asset comparison through the session gateway', async () => {
       const { impl, urls } = answering(comparison);
@@ -786,8 +795,8 @@ describe('reading', () => {
     const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
 
     expect(urls).toEqual([`http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies`]);
-    expect(result.kind).toBe('OK');
-    if (result.kind !== 'OK') return;
+    expect(result?.kind).toBe('OK');
+    if (result?.kind !== 'OK') return;
     expect(result.data).toHaveLength(1);
     expect(JSON.stringify(result.data)).not.toMatch(/DOC_SECRET|organizationId|assetId/);
   });
@@ -841,7 +850,7 @@ describe('reading', () => {
     async (status) => {
       const { impl } = answering([POLICY, { ...POLICY, id: 'INS_2', status }]);
       const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
-      expect(result.kind).toBe('MALFORMED');
+      expect(result?.kind).toBe('MALFORMED');
       expect(result).not.toHaveProperty('data');
     },
   );

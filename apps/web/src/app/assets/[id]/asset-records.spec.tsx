@@ -228,6 +228,24 @@ describe('when a read does not come back', () => {
 });
 
 describe('the forms', () => {
+  it('keeps inspections available without rendering disabled insurance or stale forms', () => {
+    render(
+      <AssetRecords
+        policies={undefined}
+        quotes={{ kind: 'MALFORMED', correlationId: 'stale' }}
+        inspections={ok([inspection()])}
+        now={NOW}
+        policyForm={<p>policy-form-slot</p>}
+        inspectionForm={<p>inspection-form-slot</p>}
+      />,
+    );
+    expect(screen.queryByText('بیمه‌نامه‌ها')).not.toBeInTheDocument();
+    expect(screen.queryByText('مقایسهٔ آزمایشی بیمه')).not.toBeInTheDocument();
+    expect(screen.queryByText('policy-form-slot')).not.toBeInTheDocument();
+    expect(screen.getByText('inspection-form-slot')).toBeInTheDocument();
+    expect(screen.getByTestId('inspection-list')).toBeInTheDocument();
+  });
+
   it('draws the forms it was handed, each in its own section', () => {
     render(
       <AssetRecords

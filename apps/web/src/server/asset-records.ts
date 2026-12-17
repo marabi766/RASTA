@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { amountMinorSchema, legacyParse } from '@rasta/contracts';
 import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
@@ -196,12 +197,18 @@ export function insuranceComparisonSchemaFor(clock: () => Date): typeof insuranc
   });
 }
 
+function insuranceEnabled(): boolean {
+  return (
+    parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE)?.modules.includes('insurance') ===
+    true
+  );
+}
+
 export async function fetchInsuranceQuotes(
   session: WebSession,
   assetId: string,
 ): Promise<ReadResult<InsuranceComparison> | undefined> {
-  const profile = parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE);
-  if (!profile?.modules.includes('insurance')) return undefined;
+  if (!insuranceEnabled()) return undefined;
   return readFromGateway(
     session,
     `/v1/assets/${encodeURIComponent(assetId)}/insurance-quotes`,
@@ -209,10 +216,11 @@ export async function fetchInsuranceQuotes(
   );
 }
 
-export function fetchInsurancePolicies(
+export async function fetchInsurancePolicies(
   session: WebSession,
   assetId: string,
-): Promise<ReadResult<InsurancePolicySummary[]>> {
+): Promise<ReadResult<InsurancePolicySummary[]> | undefined> {
+  if (!insuranceEnabled()) return undefined;
   // The id goes in a path segment, so it is encoded rather than interpolated.
   return readFromGateway(
     session,
@@ -624,14 +632,15 @@ function post<F extends string>(
   });
 }
 
-export const recordInsurancePolicy = (
+export async function recordInsurancePolicy(
   session: WebSession,
   assetId: string,
   body: RecordPolicyBody,
   submissionId: string,
   fetchImpl?: typeof fetch,
-): Promise<WriteResult<WrittenRecord, RecordPolicyField>> =>
-  post(
+): Promise<WriteResult<WrittenRecord, RecordPolicyField>> {
+  if (!insuranceEnabled()) return { kind: 'FORBIDDEN', correlationId: randomUUID() };
+  return post(
     session,
     assetId,
     'insurance-policies',
@@ -641,6 +650,7 @@ export const recordInsurancePolicy = (
     policyReceiptSchema(session, assetId, body, submissionId),
     fetchImpl,
   );
+}
 
 export const recordInspection = (
   session: WebSession,

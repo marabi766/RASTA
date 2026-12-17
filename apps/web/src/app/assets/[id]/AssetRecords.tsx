@@ -38,7 +38,7 @@ import { ownValue } from '@/lib/own-key';
 
 export interface AssetRecordsProps {
   readonly quotes?: ReadResult<InsuranceComparison> | undefined;
-  readonly policies: ReadResult<InsurancePolicySummary[]>;
+  readonly policies: ReadResult<InsurancePolicySummary[]> | undefined;
   readonly inspections: ReadResult<InspectionSummary[]>;
   /** The server's clock when the page was drawn. */
   readonly now: Date;
@@ -270,20 +270,22 @@ export function AssetRecords({
 }: AssetRecordsProps) {
   return (
     <>
-      <Section
-        headingId="policies"
-        title="بیمه‌نامه‌ها"
-        description="اعتبار هر بیمه‌نامه بر پایهٔ وضعیت ثبت‌شده و ساعت سرور هنگام نمایش صفحه سنجیده می‌شود."
-      >
-        {policies.kind === 'OK' ? (
-          <PolicyList policies={policies.data} now={now} />
-        ) : (
-          <Failure result={policies} what="بیمه‌نامه‌های" />
-        )}
-        {policyForm}
-      </Section>
+      {policies ? (
+        <Section
+          headingId="policies"
+          title="بیمه‌نامه‌ها"
+          description="اعتبار هر بیمه‌نامه بر پایهٔ وضعیت ثبت‌شده و ساعت سرور هنگام نمایش صفحه سنجیده می‌شود."
+        >
+          {policies.kind === 'OK' ? (
+            <PolicyList policies={policies.data} now={now} />
+          ) : (
+            <Failure result={policies} what="بیمه‌نامه‌های" />
+          )}
+          {policyForm}
+        </Section>
+      ) : null}
 
-      {quotes && quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND' ? (
+      {policies && quotes && quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND' ? (
         <Section
           headingId="insurance-quotes"
           title="مقایسهٔ آزمایشی بیمه"
