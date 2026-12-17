@@ -26,6 +26,7 @@ import {
   type ReturnDispositionRow,
   type ReturnShipmentLineRow,
   type ReturnShipmentRow,
+  type ReturnTrackingEventRow,
 } from './return-shipment.repository';
 import {
   dispatchReservationIdSchema,
@@ -753,10 +754,15 @@ export class ReturnShipmentService {
   async tracking(id: string): Promise<ReturnTrackingView> {
     const reader = this.access.assertReturnShipmentReader();
     const tracked = await this.shipments.findTracked(reader, id);
-    if (!tracked || !canReadShipment(reader, id, tracked.shipment)) {
+    const shipment = tracked?.shipment;
+    if (!tracked || !shipment || !canReadShipment(reader, id, shipment)) {
       throw RastaError.notFound('ReturnShipment', id);
     }
-    return toReturnTrackingView(tracked.shipment, tracked.events);
+    const { events } = tracked;
+    if (!matchesTrackingHistory(shipment, events)) {
+      throw RastaError.internal('Return shipment tracking history could not be verified');
+    }
+    return toReturnTrackingView(shipment, events);
   }
 
   /** A page of shipments with their lines and dispositions, read in one snapshot, as {@link get}. */
@@ -797,6 +803,36 @@ function canReadShipment(
     (reader.asDestination && row.organizationId === reader.organizationId) ||
     (reader.asSender && row.buyerOrganizationId === reader.organizationId)
   );
+}
+
+/** Every move adds exactly one event. Verify the entire ordered prefix before exposing any of it. */
+function matchesTrackingHistory(
+  shipment: ReturnShipmentRow,
+  events: readonly ReturnTrackingEventRow[],
+): boolean {
+  if (
+    !Array.isArray(events) ||
+    events.length !== shipment.version ||
+    RETURN_SHIPMENT_VERSION_OF[shipment.status] !== shipment.version
+  ) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const [index, event] of events.entries()) {
+    if (
+      !event ||
+      event.returnShipmentId !== shipment.id ||
+      event.shipmentVersion !== index + 1 ||
+      event.type !== RETURN_SHIPMENT_STATES[index] ||
+      typeof event.id !== 'string' ||
+      !event.id.trim() ||
+      seen.has(event.id)
+    ) {
+      return false;
+    }
+    seen.add(event.id);
+  }
+  return true;
 }
 
 type ReturnMove =
