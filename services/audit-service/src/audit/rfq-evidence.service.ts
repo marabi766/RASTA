@@ -85,10 +85,18 @@ export class RfqEvidenceService {
       throw RastaError.internal('The RFQ chain is longer than this service will return');
     }
     const genesis = genesisReceipt(rfqId);
+    let head = genesis;
+    for (const [index, link] of links.entries()) {
+      // Never expose a prefix or let a nonempty chain return to its genesis.
+      if (link.seq !== index + 1 || link.previousReceipt !== head || link.receipt === genesis) {
+        throw RastaError.upstreamUnavailable(SERVICE_NAME);
+      }
+      head = link.receipt;
+    }
     return {
       rfqId,
       genesis,
-      head: links.at(-1)?.receipt ?? genesis,
+      head,
       links: links.map(toLinkView),
     };
   }
