@@ -4,7 +4,8 @@ import { runWithContext } from '@rasta/nest-common';
 import request from 'supertest';
 import { ProcurementAccess } from '../src/access/access';
 import type { ProcurementEnv } from '../src/config/env';
-import { bindSelection } from '../src/purchase-order/selection';
+import { withBuyerSelection } from '../src/purchase-order/selection-command';
+import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { rfqViewSchema } from '../src/rfq/dto';
 import type { RfqKeyProvider } from '../src/rfq/key-provider';
 import { RfqRepository } from '../src/rfq/rfq.repository';
@@ -50,35 +51,35 @@ it('binds only a distinct selector to complete locked evidence without issuing a
       (await first.issueRfq(aggregation.id, body).expect(201)).body,
     );
     clock.set(null);
-    const supplierOrganizationId = body.invitedSupplierOrganizationIds[0]!;
-    await request(api.app.getHttpServer())
-      .put('/v1/rfqs/' + id + '/quotations/mine')
-      .set('authorization', 'Bearer ' + actor(supplierOrganizationId, ['SUPPLIER']))
-      .set('idempotency-key', key())
-      .send({
-        content: { unitPriceMinor: '1250000', answers: [{ criterionCode: 'FIT', answer: 'بله' }] },
-      })
-      .expect(200);
-    const [submitted] = await h.events(organizationId, 'QUOTATION_SUBMITTED');
-    const {
-      quotationId,
-      revision,
-      receivedAt,
-      contentCommitment,
-      ciphertextSha256,
-      previousReceipt,
-      receipt,
-    } = quotationSubmittedPayloadSchema.parse(submitted);
-    const link = {
-      seq: 1,
-      quotationId,
-      revision,
-      receivedAt,
-      contentCommitment,
-      ciphertextSha256,
-      previousReceipt,
-      receipt,
-    };
+    for (const supplier of suppliers) {
+      await request(api.app.getHttpServer())
+        .put('/v1/rfqs/' + id + '/quotations/mine')
+        .set('authorization', 'Bearer ' + actor(supplier, ['SUPPLIER']))
+        .set('idempotency-key', key())
+        .send({
+          content: {
+            unitPriceMinor: '1250000',
+            answers: [{ criterionCode: 'FIT', answer: 'بله' }],
+          },
+        })
+        .expect(200);
+    }
+    const submitted = (await h.events(organizationId, 'QUOTATION_SUBMITTED')).map((event) =>
+      quotationSubmittedPayloadSchema.parse(event),
+    );
+    expect(submitted).toHaveLength(2);
+    const { quotationId, revision, supplierOrganizationId, previousReceipt } = submitted[0]!;
+    const lowerId = submitted[1]!.quotationId;
+    const links = submitted.map((bid, index) => ({
+      seq: index + 1,
+      quotationId: bid.quotationId,
+      revision: bid.revision,
+      receivedAt: bid.receivedAt,
+      contentCommitment: bid.contentCommitment,
+      ciphertextSha256: bid.ciphertextSha256,
+      previousReceipt: bid.previousReceipt,
+      receipt: bid.receipt,
+    }));
     jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const req = new Request(input, init);
       if (new URL(req.url).origin === h.supplier.url) return originalFetch(req);
@@ -88,7 +89,12 @@ it('binds only a distinct selector to complete locked evidence without issuing a
         req.url !== audit + '/v1/internal/rfq-evidence/' + id + '/chain'
       )
         throw new Error('Unexpected RFQ dependency');
-      return Response.json({ rfqId: id, genesis: previousReceipt, head: receipt, links: [link] });
+      return Response.json({
+        rfqId: id,
+        genesis: previousReceipt,
+        head: submitted[1]!.receipt,
+        links,
+      });
     });
     // The database enforces the real quotation window independently of the test clock.
     while ((await clock.now(api.prisma.client)) < deadline) await delay(50);
@@ -99,26 +105,39 @@ it('binds only a distinct selector to complete locked evidence without issuing a
       .admin(organizationId, 'U2')
       .openQuotations(id, { ...command, proposal: proposal.body })
       .expect(200);
-    const evaluator = h.admin(organizationId, 'U3');
-    await evaluator
-      .recordEvaluation(id, { kind: 'QUALIFICATION', quotationId, qualified: true })
-      .expect(201);
-    await evaluator
-      .recordEvaluation(id, { kind: 'SCORE', quotationId, criterionCode: 'FIT', scoreScaled: 100 })
-      .expect(201);
     const roles = ['ORGANIZATION_ADMIN'];
+    const asBuyer = (sub: string, rastaUserId: string) =>
+      client(
+        api,
+        bearer({
+          sub,
+          rastaUserId,
+          organizationId,
+          organizationIds: [organizationId],
+          roles,
+          username: sub,
+        }),
+      );
+    const evaluator = asBuyer('evaluator', 'U3');
+    for (const bid of submitted) {
+      await evaluator
+        .recordEvaluation(id, {
+          kind: 'QUALIFICATION',
+          quotationId: bid.quotationId,
+          qualified: true,
+        })
+        .expect(201);
+      await evaluator
+        .recordEvaluation(id, {
+          kind: 'SCORE',
+          quotationId: bid.quotationId,
+          criterionCode: 'FIT',
+          scoreScaled: bid.quotationId === quotationId ? 100 : 50,
+        })
+        .expect(201);
+    }
     const recusedSubject = 'recused';
-    const recused = client(
-      api,
-      bearer({
-        sub: recusedSubject,
-        rastaUserId: 'U4',
-        organizationId,
-        organizationIds: [organizationId],
-        roles,
-        username: 'recused',
-      }),
-    );
+    const recused = asBuyer(recusedSubject, 'U4');
     await recused
       .recordEvaluation(id, { kind: 'RECUSAL', quotationId, reasonCode: 'OTHER' })
       .expect(201);
@@ -127,6 +146,8 @@ it('binds only a distinct selector to complete locked evidence without issuing a
     );
     const env = api.app.get<ProcurementEnv>(ENV);
     const deps = {
+      prisma: api.prisma,
+      memberships: api.get(OpeningMemberships),
       env,
       clock,
       repository: api.get(RfqRepository),
@@ -135,53 +156,86 @@ it('binds only a distinct selector to complete locked evidence without issuing a
     };
     const events = () => api.prisma.client.outboxMessage.count({ where: { organizationId } });
     const before = await events();
-    const select = (subject: string, incomplete = false) =>
+    const select = (
+      subject: string,
+      options: {
+        tenant?: string;
+        roles?: string[];
+        userId?: string;
+        choice?: string;
+        justification?: string;
+      } = {},
+    ) =>
       runWithContext(
         {
           requestId: key(),
           correlationId: key(),
           startedAt: 0,
           authType: 'USER',
-          organizationId,
-          organizationIds: [organizationId],
-          roles,
-          userId: 'U5',
+          organizationId: options.tenant ?? organizationId,
+          organizationIds: [options.tenant ?? organizationId],
+          roles: options.roles ?? roles,
+          userId: options.userId ?? 'U5',
           platformUserId: true,
           issuer: env.OIDC_ISSUER_URL,
           subject,
         },
         () =>
-          api.prisma.transaction(async (tx) => {
-            if (incomplete) {
-              // Simulate a missing signed head only in this synthetic transaction. Rejection rolls it back.
-              const endpoint = 'internal:rfq-scoring-head:v1:' + id;
-              expect(
-                await tx.idempotencyKey.updateMany({
-                  where: { organizationId, endpoint, key: quotationId },
-                  data: { endpoint: endpoint + ':missing' },
-                }),
-              ).toEqual({ count: 1 });
-            }
-            const live = {
-              asOf: (await clock.now(tx)).toISOString(),
-              memberships: [{ organizationId, roles }],
-            };
-            return bindSelection(
-              tx,
-              deps,
-              id,
-              { live },
-              { expectedVersion: evaluated.version, quotationId },
-            );
-          }),
+          withBuyerSelection(
+            deps,
+            id,
+            {
+              expectedVersion: evaluated.version,
+              quotationId: options.choice ?? quotationId,
+              justification: options.justification,
+            },
+            async (tx, binding) => {
+              expect(tx).not.toBe(api.prisma.client);
+              return binding;
+            },
+          ),
       );
+    await expect(select('reader', { roles: ['PROCUREMENT_USER'] })).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(select('foreign', { tenant: supplierOrganizationId })).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(select('evaluator', { userId: 'U3' })).rejects.toMatchObject({
+      status: 403,
+      details: [{ code: 'CONFLICT_OF_INTEREST' }],
+    });
     await expect(select(recusedSubject)).rejects.toMatchObject({
       status: 403,
       details: [
         { path: 'purchaseOrder', code: 'CONFLICT_OF_INTEREST', message: 'Conflict of interest' },
       ],
     });
-    await expect(select('selector', true)).rejects.toThrow('Invalid scoring history');
+    await expect(select('selector', { choice: lowerId })).rejects.toMatchObject({
+      status: 422,
+      details: [{ code: 'JUSTIFICATION_REQUIRED' }],
+    });
+    const justification = 'زمان تحویل کوتاه‌تر';
+    await expect(select('selector', { choice: lowerId, justification })).resolves.toMatchObject({
+      quotationId: lowerId,
+      rank: 2,
+      justification,
+    });
+
+    // Simulate a missing signed head only under the RFQ lock. Rejection rolls it back.
+    const lockRfq = deps.repository.lockRfq.bind(deps.repository);
+    jest.spyOn(deps.repository, 'lockRfq').mockImplementationOnce(async (tx, org, rfqId) => {
+      const locked = await lockRfq(tx, org, rfqId);
+      const endpoint = 'internal:rfq-scoring-head:v1:' + id;
+      expect(
+        await tx.idempotencyKey.updateMany({
+          where: { organizationId, endpoint, key: quotationId },
+          data: { endpoint: endpoint + ':missing' },
+        }),
+      ).toEqual({ count: 1 });
+      return locked;
+    });
+    await expect(select('selector')).rejects.toThrow('Invalid scoring history');
     await expect(select('selector')).resolves.toMatchObject({
       organizationId,
       rfqId: id,
