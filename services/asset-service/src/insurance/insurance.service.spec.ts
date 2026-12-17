@@ -52,7 +52,7 @@ function context(overrides: Partial<RequestContext> = {}): RequestContext {
 interface Harness {
   service: InsuranceService;
   findDocument: jest.MockedFunction<DocumentLookup['find']>;
-  holdClaim: jest.Mock<Promise<{ held: number }[]>, []>;
+  queryRaw: jest.Mock<Promise<unknown[]>, []>;
   lockAsset: jest.MockedFunction<AssetRepository['lockAsset']>;
   createPolicy: jest.Mock<unknown, [{ data: Record<string, unknown> }]>;
   transaction: AssetRepository['transaction'];
@@ -69,7 +69,7 @@ function harness(
   const appended: Harness['appended'] = [];
 
   const tx = {
-    $queryRaw: jest.fn(async () => [{ held: 1 }]),
+    $queryRaw: jest.fn(async (): Promise<unknown[]> => [{ held: 1 }]),
     insurancePolicy: {
       create: jest.fn((args: { data: Record<string, unknown> }) => ({
         ...args.data,
@@ -91,7 +91,7 @@ function harness(
     transaction: jest.fn(async (fn: (t: unknown) => Promise<unknown>) => fn(tx)),
     enqueueEvent: jest.fn(
       async (_tx: unknown, input: { eventName: string; payload: Record<string, unknown> }) => {
-        enqueued.push({ eventName: input.eventName, payload: input.payload });
+        enqueued.push(input);
         return 'EVT_1';
       },
     ),
@@ -116,7 +116,7 @@ function harness(
       RASTA_PROVINCE_PROFILE: assetEnvSchema.shape.RASTA_PROVINCE_PROFILE.parse(profile),
     }),
     findDocument,
-    holdClaim: tx.$queryRaw,
+    queryRaw: tx.$queryRaw,
     lockAsset: jest.mocked(repository.lockAsset),
     createPolicy: tx.insurancePolicy.create,
     transaction: repository.transaction,
@@ -460,7 +460,7 @@ describe('InsuranceService', () => {
             if (wait === 'document lookup') jest.advanceTimersByTime(lookupMs);
             return registered;
           });
-          h.holdClaim.mockImplementationOnce(async () => {
+          h.queryRaw.mockImplementationOnce(async () => {
             if (wait === 'claim lock') jest.advanceTimersByTime(remainingMs);
             return [{ held: 1 }];
           });
@@ -474,7 +474,7 @@ describe('InsuranceService', () => {
             internalContext: { rule: 'POLICY_ALREADY_EXPIRED' },
           };
           await expect(send()).rejects.toMatchObject(expired);
-          expect(h.holdClaim).toHaveBeenCalledTimes(1);
+          expect(h.queryRaw).toHaveBeenCalledTimes(1);
           expect(h.lockAsset).toHaveBeenCalledWith(expect.anything(), ASSET_ID, DEH1, 'SHARE');
           await expect(jest.mocked(h.transaction).mock.results[0]!.value).rejects.toMatchObject(
             expired,
@@ -821,26 +821,130 @@ describe('InsuranceService', () => {
   });
 
   describe('expiry sweep', () => {
-    it('warns about a policy inside the window and says how long is left', async () => {
+    const candidate = { id: 'INS_1', assetId: ASSET_ID, organizationId: DEH1 };
+    const active = () => ({
+      status: 'ACTIVE',
+      deletedAt: null,
+      insurerName: 'بیمه نمونه',
+      validTo: new Date(Date.now() + 20 * day),
+    });
+
+    it('skips a transfer after discovery and warns only the new owner on the next sweep', async () => {
+      const nextOwner = 'ORG-SAMPLE-B';
+      let owner = DEH1;
       const h = harness({
-        findPoliciesExpiringWithin: jest.fn(async () => [
-          {
-            id: 'INS_1',
-            assetId: ASSET_ID,
-            organizationId: DEH1,
-            insurerName: 'بیمه نمونه',
-            validTo: new Date(Date.now() + 20 * day),
-          },
-        ]),
+        findPoliciesExpiringWithin: async () => [
+          { ...candidate, ...active(), organizationId: owner },
+        ],
+        findInspectionsExpiringWithin: async () => {
+          const snapshot = {
+            ...candidate,
+            id: 'INP_1',
+            validTo: active().validTo,
+            organizationId: owner,
+          };
+          owner = nextOwner;
+          return [snapshot];
+        },
+      });
+      h.lockAsset.mockImplementation(async (_tx, _id, expectedOwner) => {
+        return owner === expectedOwner ? { status: 'ACTIVE', ownershipGeneration: 3 } : null;
       });
 
-      const result = await h.service.runExpirySweep();
+      expect((await h.service.runExpirySweep()).warned).toBe(0);
+      expect(h.enqueued).toEqual([]);
+      expect(h.queryRaw).not.toHaveBeenCalled();
 
-      expect(result.warned).toBe(1);
-      const warning = h.enqueued.find((e) => e.eventName === INSURANCE_EVENTS.INSURANCE_EXPIRING);
-      // notification-service picks a template from this without recomputing
-      // dates, so a 30-day and a 3-day reminder read differently.
-      expect(warning?.payload.daysRemaining).toBe(20);
+      const policy = active();
+      h.queryRaw
+        .mockResolvedValueOnce([policy])
+        .mockResolvedValueOnce([{ result: 'PASSED', validTo: policy.validTo }]);
+      expect((await h.service.runExpirySweep()).warned).toBe(2);
+      expect(h.enqueued).toMatchObject([
+        {
+          organizationId: nextOwner,
+          eventName: INSURANCE_EVENTS.INSURANCE_EXPIRING,
+          payload: { organizationId: nextOwner, policyId: candidate.id, daysRemaining: 20 },
+        },
+        {
+          organizationId: nextOwner,
+          eventName: INSURANCE_EVENTS.INSPECTION_EXPIRING,
+          payload: { organizationId: nextOwner, inspectionId: 'INP_1' },
+        },
+      ]);
+    });
+
+    it.each([
+      { status: 'CANCELLED' },
+      { status: 'EXPIRED' },
+      { deletedAt: new Date() },
+      { validTo: new Date(Date.now() + 31 * day) },
+      { validTo: new Date(Date.now() - day) },
+    ])('ignores a policy that changed between discovery and the lock %#', async (change) => {
+      const h = harness({
+        findPoliciesExpiringWithin: async () => [{ ...candidate, ...active() }],
+      });
+      h.queryRaw.mockResolvedValueOnce([{ ...active(), ...change }]);
+      expect((await h.service.runExpirySweep()).warned).toBe(0);
+      expect(h.enqueued).toEqual([]);
+    });
+
+    it('skips a missing or reassigned policy even when the asset still matches', async () => {
+      const h = harness({
+        findPoliciesExpiringWithin: async () => [{ ...candidate, ...active() }],
+      });
+      h.queryRaw.mockResolvedValueOnce([]);
+      expect((await h.service.runExpirySweep()).warned).toBe(0);
+      expect(h.enqueued).toEqual([]);
+    });
+
+    it('checks time after waiting for the policy lock, excluding the instant of expiry', async () => {
+      jest.useFakeTimers();
+      try {
+        const policy = active();
+        const h = harness({
+          findPoliciesExpiringWithin: async () => [{ ...candidate, ...policy }],
+        });
+        h.queryRaw.mockImplementationOnce(async () => {
+          jest.setSystemTime(policy.validTo);
+          return [policy];
+        });
+        expect((await h.service.runExpirySweep()).warned).toBe(0);
+        expect(h.enqueued).toEqual([]);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('uses the locked terms and holds both locks in the outbox transaction', async () => {
+      const h = harness({
+        findPoliciesExpiringWithin: async () => [{ ...candidate, ...active() }],
+      });
+      const current = {
+        ...active(),
+        insurerName: 'بیمه جدید',
+        validTo: new Date(Date.now() + 3 * day),
+      };
+      h.queryRaw.mockResolvedValueOnce([current]);
+      expect((await h.service.runExpirySweep()).warned).toBe(1);
+      const tx = h.lockAsset.mock.calls[0]?.[0];
+      expect(h.lockAsset).toHaveBeenCalledWith(tx, ASSET_ID, DEH1, 'SHARE');
+      expect(tx?.$queryRaw).toBe(h.queryRaw);
+      expect(h.queryRaw).toHaveBeenCalledWith(
+        expect.arrayContaining([expect.stringMatching(/FOR SHARE/)]),
+        candidate.id,
+        ASSET_ID,
+        DEH1,
+      );
+      expect(h.service['repository'].enqueueEvent).toHaveBeenCalledWith(tx, expect.anything());
+      expect(h.enqueued[0]?.payload).toEqual({
+        assetId: ASSET_ID,
+        organizationId: DEH1,
+        policyId: candidate.id,
+        insurerName: current.insurerName,
+        validTo: current.validTo.toISOString(),
+        daysRemaining: 3,
+      });
     });
 
     const lapsedPolicy = (id: string) => ({
@@ -921,6 +1025,16 @@ describe('InsuranceService', () => {
       expect(enqueueTxs).toEqual([claimTx]);
     });
 
+    it('commits only the current warning batch on shutdown', async () => {
+      const rows = Array.from({ length: 201 }, (_, i) => ({ ...candidate, id: `INS_W${i}` }));
+      const h = harness({ findPoliciesExpiringWithin: async () => rows });
+      h.queryRaw.mockResolvedValue([active()]);
+      const result = await h.service.runExpirySweep({ shouldStop: () => h.enqueued.length > 0 });
+      expect(result).toEqual({ warned: 200, expired: 0, held: 0 });
+      expect(h.transaction).toHaveBeenCalledTimes(1);
+      expect(h.enqueued).toHaveLength(200);
+    });
+
     it('starts no further expiry batch once told to stop (shutdown, #247 r4)', async () => {
       // A full first batch: without the stop the loop would claim again.
       const full = Array.from({ length: 200 }, (_, i) => lapsedPolicy(`INS_F${i}`));
@@ -985,22 +1099,15 @@ describe('InsuranceService', () => {
       expect(result.expired).toBe(201);
     });
 
-    it('warns about expiring inspections as well as policies', async () => {
+    it('skips an inspection that failed after discovery', async () => {
       const h = harness({
-        findInspectionsExpiringWithin: jest.fn(async () => [
-          {
-            id: 'INP_1',
-            assetId: ASSET_ID,
-            organizationId: DEH1,
-            validTo: new Date(Date.now() + 5 * day),
-          },
-        ]),
+        findInspectionsExpiringWithin: async () => [
+          { ...candidate, id: 'INP_1', validTo: active().validTo },
+        ],
       });
-
-      const result = await h.service.runExpirySweep();
-
-      expect(result.warned).toBe(1);
-      expect(h.enqueued.map((e) => e.eventName)).toContain(INSURANCE_EVENTS.INSPECTION_EXPIRING);
+      h.queryRaw.mockResolvedValueOnce([{ result: 'FAILED', validTo: active().validTo }]);
+      expect((await h.service.runExpirySweep()).warned).toBe(0);
+      expect(h.enqueued).toEqual([]);
     });
 
     it('publishes nothing when nothing is expiring', async () => {

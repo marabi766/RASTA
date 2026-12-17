@@ -42,7 +42,7 @@ import type {
  * no joins into asset tables beyond ownership lookups.
  */
 /**
- * Lapsed policies expired per transaction by the sweep. Large enough that a
+ * Warning candidates or lapsed policies per transaction. Large enough that a
  * normal day's lapses take one batch, small enough that a backlog after an
  * outage does not hold thousands of row locks in one transaction.
  */
@@ -50,6 +50,13 @@ const EXPIRY_BATCH_SIZE = 200;
 /** How many held policies the sweep's error names; the gauge has the full count. */
 const HELD_POLICIES_LOGGED = 20;
 const POLICY_DOCUMENT_CLASS = 'INSURANCE_POLICY';
+
+interface WarningCandidate {
+  kind: 'policy' | 'inspection';
+  id: string;
+  assetId: string;
+  organizationId: string;
+}
 
 interface PolicyClaim {
   key: string;
@@ -437,10 +444,9 @@ export class InsuranceService {
    *  - The warning event carries `daysRemaining`, so notification-service can
    *    tell a 30-day reminder from a 3-day one without recomputing dates.
    *
-   * Re-emitting a warning on every sweep is avoided by the outbox's own
-   * dedupe: a repeat carries the same aggregate and event name, and consumers
-   * are idempotent. The alternative — tracking "already warned" state — buys
-   * little and adds a column that can drift.
+   * Discovery supplies only candidate keys. Each batch locks and rechecks
+   * ownership and eligibility before writing warnings. A transfer that won
+   * the race leaves the new owner's warning for the next sweep.
    *
    * Expiry is different, because it changes state. Each batch of lapsed
    * policies is marked EXPIRED and announced in the same transaction (audit
@@ -466,48 +472,22 @@ export class InsuranceService {
       ),
     ]);
 
-    if (options.shouldStop?.()) return { warned: 0, expired: 0, held: 0 };
-
+    const candidates: WarningCandidate[] = [
+      ...expiringPolicies.map((row) => ({ ...row, kind: 'policy' as const })),
+      ...expiringInspections.map((row) => ({ ...row, kind: 'inspection' as const })),
+    ];
     let warned = 0;
-
-    await this.repository.transaction(async (tx) => {
-      for (const policy of expiringPolicies) {
-        await this.repository.enqueueEvent(tx, {
-          aggregateType: 'InsurancePolicy',
-          aggregateId: policy.id,
-          eventName: INSURANCE_EVENTS.INSURANCE_EXPIRING,
-          topic: INSURANCE_TOPIC,
-          organizationId: policy.organizationId,
-          payload: validateInsurancePayload(INSURANCE_EVENTS.INSURANCE_EXPIRING, {
-            assetId: policy.assetId,
-            organizationId: policy.organizationId,
-            policyId: policy.id,
-            insurerName: policy.insurerName,
-            validTo: policy.validTo.toISOString(),
-            daysRemaining: daysUntil(policy.validTo),
-          }),
-        });
-        warned += 1;
-      }
-
-      for (const inspection of expiringInspections) {
-        await this.repository.enqueueEvent(tx, {
-          aggregateType: 'TechnicalInspection',
-          aggregateId: inspection.id,
-          eventName: INSURANCE_EVENTS.INSPECTION_EXPIRING,
-          topic: INSURANCE_TOPIC,
-          organizationId: inspection.organizationId,
-          payload: validateInsurancePayload(INSURANCE_EVENTS.INSPECTION_EXPIRING, {
-            assetId: inspection.assetId,
-            organizationId: inspection.organizationId,
-            inspectionId: inspection.id,
-            validTo: inspection.validTo.toISOString(),
-            daysRemaining: daysUntil(inspection.validTo),
-          }),
-        });
-        warned += 1;
-      }
-    });
+    for (let start = 0; start < candidates.length; start += EXPIRY_BATCH_SIZE) {
+      if (options.shouldStop?.()) return { warned, expired: 0, held: 0 };
+      const batch = candidates.slice(start, start + EXPIRY_BATCH_SIZE);
+      warned += await this.repository.transaction(async (tx) => {
+        let count = 0;
+        for (const candidate of batch) {
+          if (await this.enqueueWarning(tx, candidate)) count += 1;
+        }
+        return count;
+      });
+    }
 
     // Batches, each its own transaction, so a large backlog does not become
     // one long transaction holding every lapsed row. A batch shorter than the
@@ -565,6 +545,71 @@ export class InsuranceService {
   }
 
   // =========================================================================
+
+  private async enqueueWarning(
+    tx: ExtendedPrismaClient,
+    { kind, id, assetId, organizationId }: WarningCandidate,
+  ): Promise<boolean> {
+    // Match transfer's lock order. Both locks last through the outbox commit.
+    if (!(await this.repository.lockAsset(tx, assetId, organizationId, 'SHARE'))) return false;
+
+    if (kind === 'policy') {
+      const [policy] = await tx.$queryRaw<
+        { status: string; deletedAt: Date | null; validTo: Date; insurerName: string }[]
+      >`
+        SELECT status::text AS status, deleted_at AS "deletedAt",
+               valid_to AS "validTo", insurer_name AS "insurerName"
+        FROM insurance_policy
+        WHERE id = ${id} AND asset_id = ${assetId} AND organization_id = ${organizationId}
+        FOR SHARE`;
+      if (!policy || policy.status !== 'ACTIVE' || policy.deletedAt !== null) return false;
+      const daysRemaining = daysUntil(policy.validTo);
+      if (!(daysRemaining > 0 && daysRemaining <= this.expiryWarningDays)) return false;
+
+      await this.repository.enqueueEvent(tx, {
+        aggregateType: 'InsurancePolicy',
+        aggregateId: id,
+        eventName: INSURANCE_EVENTS.INSURANCE_EXPIRING,
+        topic: INSURANCE_TOPIC,
+        organizationId,
+        payload: validateInsurancePayload(INSURANCE_EVENTS.INSURANCE_EXPIRING, {
+          assetId,
+          organizationId,
+          policyId: id,
+          insurerName: policy.insurerName,
+          validTo: policy.validTo.toISOString(),
+          daysRemaining,
+        }),
+      });
+      return true;
+    }
+
+    const [inspection] = await tx.$queryRaw<{ result: string; validTo: Date }[]>`
+      SELECT result::text AS result, valid_to AS "validTo"
+      FROM technical_inspection
+      WHERE id = ${id} AND asset_id = ${assetId} AND organization_id = ${organizationId}
+      FOR SHARE`;
+    if (!inspection || (inspection.result !== 'PASSED' && inspection.result !== 'CONDITIONAL'))
+      return false;
+    const daysRemaining = daysUntil(inspection.validTo);
+    if (!(daysRemaining > 0 && daysRemaining <= this.expiryWarningDays)) return false;
+
+    await this.repository.enqueueEvent(tx, {
+      aggregateType: 'TechnicalInspection',
+      aggregateId: id,
+      eventName: INSURANCE_EVENTS.INSPECTION_EXPIRING,
+      topic: INSURANCE_TOPIC,
+      organizationId,
+      payload: validateInsurancePayload(INSURANCE_EVENTS.INSPECTION_EXPIRING, {
+        assetId,
+        organizationId,
+        inspectionId: id,
+        validTo: inspection.validTo.toISOString(),
+        daysRemaining,
+      }),
+    });
+    return true;
+  }
 
   /**
    * Locks the asset before a policy or inspection is filed under its owner.
