@@ -791,7 +791,17 @@ export class PaymentReconciliationOperator {
   ): Promise<PaymentIntent> {
     const status = await this.payments.lockIntent(tx, paymentIntentId, organizationId);
     if (status === undefined) throw RastaError.notFound('PaymentIntent', paymentIntentId);
-    return tx.paymentIntent.findFirstOrThrow({ where: { id: paymentIntentId, organizationId } });
+    const intent = await tx.paymentIntent.findFirstOrThrow({
+      where: { id: paymentIntentId, organizationId },
+    });
+    if (
+      intent.id !== paymentIntentId ||
+      intent.organizationId !== organizationId ||
+      intent.status !== status
+    ) {
+      throw RastaError.internal('Inconsistent reconciliation intent');
+    }
+    return intent;
   }
 
   private pendingOf(tx: ExtendedPrismaClient, taskId: string) {
