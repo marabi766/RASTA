@@ -1,5 +1,5 @@
 import { currentSession } from '@/server/current-session';
-import { handOver } from '@/server/page-context';
+import { pageParams } from '@/server/page-context';
 import { globalRealmRoles } from '@/server/realm-roles';
 import { sessionRoles } from '@/server/session-organization';
 import { fetchWorkReport, workReportFilters } from '@/server/work-report';
@@ -22,7 +22,7 @@ export async function GET(request: Request): Promise<Response> {
   const params = new URL(request.url).searchParams;
   const query = Object.fromEntries(params);
   if (Object.keys(query).length !== params.size) return new Response(null, { status: 400 });
-  const bound = handOver(session, query);
+  const bound = await pageParams(session, query);
   const filters = workReportFilters(bound);
   if (
     bound.days !== filters.days ||
