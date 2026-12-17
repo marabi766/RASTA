@@ -129,6 +129,9 @@ describe('completed-order reward terms', () => {
     trigger: order.triggerEvent,
     ctx: pageContext(member()),
   });
+  const effective = (): Record<string, string> => ({ ...filter(), validity: 'EFFECTIVE' });
+  const effectiveHref = (): string =>
+    `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;validity=EFFECTIVE&amp;ctx=${filter().ctx}"`;
 
   beforeEach(() => {
     jest.useFakeTimers({ now: Date.parse(now) });
@@ -161,10 +164,67 @@ describe('completed-order reward terms', () => {
       expect(terms).toContain('۳۷ امتیاز');
       expect(terms).toContain('هفتگی ۵۰۰ امتیاز');
       expect(terms).not.toMatch(/ثبت کارکرد|تکمیل تعمیر|بدون سقف دوره‌ای/);
-      expect(terms?.match(/معتبر|زمان‌بندی‌شده|منقضی|غیرفعال/gu)).toEqual([label]);
+      expect(terms?.match(/(?:معتبر|زمان‌بندی‌شده|منقضی|غیرفعال)(?=<\/span>)/gu)).toEqual([label]);
       expect(participation).toContain('ثبت کارکرد');
     },
   );
+
+  it('filters at one instant and restores all order rules before resetting the trigger', async () => {
+    const justAfter = '2026-05-01T10:00:00.001Z';
+    const items = [
+      platform,
+      { ...order, validFrom: now, points: 11 },
+      { ...order, validTo: justAfter, points: 12 },
+      { ...order, organizationId: null, validTo: null, points: 13 },
+      { ...order, validFrom: justAfter, points: 14 },
+      { ...order, status: 'INACTIVE', points: 15 },
+      { ...order, validTo: now, points: 16 },
+      { ...order, validTo: '2026-04-30T10:00:00.000Z', points: 17 },
+    ];
+    grants.mockImplementation(async () => Response.json({ items }));
+    versions.mockResolvedValueOnce(Response.json({ items: [previous] }));
+    const pointsPerEvent = /(?<=<dd>)[۰-۹]+ امتیاز/gu;
+    const [terms, participation] = (await render(effective())).split(
+      'aria-labelledby="participation-rules"',
+    );
+    expect(terms).toContain('قواعد معتبر پاداش تکمیل سفارش');
+    expect(terms?.match(pointsPerEvent)).toEqual(['۱۱ امتیاز', '۱۲ امتیاز', '۱۳ امتیاز']);
+    expect(terms).not.toMatch(/ثبت کارکرد|زمان‌بندی‌شده|منقضی|غیرفعال/);
+    expect(participation).toContain('ثبت کارکرد');
+    expect(terms).toContain('نمایش همهٔ قواعد تکمیل سفارش');
+    expect(terms).toContain(
+      `href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${filter().ctx}"`,
+    );
+    const restored = await render(filter());
+    expect(restored).toContain(effectiveHref());
+    expect(restored).toContain('فقط قواعد معتبر در این لحظه');
+    expect(restored.match(pointsPerEvent)).toHaveLength(items.length - 1);
+    expect(restored).not.toContain('ثبت کارکرد');
+    expect(restored).toContain('href="/rewards/rules"');
+    const all = await render();
+    expect(all.match(pointsPerEvent)).toHaveLength(items.length);
+    expect(all).toContain('ثبت کارکرد');
+  });
+
+  it('offers the complete order list when no purchase rule is effective', async () => {
+    grants.mockResolvedValueOnce(Response.json({ items: [platform, { ...order, validTo: now }] }));
+    const html = await render(effective());
+    expect(html).toContain('اکنون هیچ قاعده‌ای برای تکمیل سفارش معتبر نیست');
+    expect(html).toContain(`href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${filter().ctx}"`);
+    expect(html).not.toMatch(/۳۷ امتیاز|تلاش دوباره/);
+  });
+
+  it('keeps both filters on each retry and rejects foreign rows before filtering', async () => {
+    grants.mockResolvedValueOnce(
+      Response.json({ items: [order, { ...order, status: 'INACTIVE', organizationId: 'ORG-B' }] }),
+    );
+    versions.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const html = await render({ ...effective(), extra: 'private-text' });
+    expect(html).toContain('دریافت قواعد پاداش ممکن نشد');
+    expect(html).toContain('دریافت قواعد مشارکت ممکن نشد');
+    expect(html.split(effectiveHref())).toHaveLength(3);
+    expect(html).not.toMatch(/۳۷ امتیاز|private-text|معتبر نیست/);
+  });
 
   it('links to the scoped filter and offers a reset when no order rule matches', async () => {
     grants.mockImplementation(async () => Response.json({ items: [platform, own] }));
@@ -205,9 +265,10 @@ describe('completed-order reward terms', () => {
     };
     jest.mocked(currentSession).mockResolvedValue(switched);
     grants.mockResolvedValueOnce(Response.json({ items: [{ ...own, organizationId: 'ORG-B' }] }));
-    const html = await render(filter());
+    const html = await render(effective());
     expect(html).toContain('تکمیل تعمیر و نگهداری');
     expect(html).not.toContain(filter().ctx);
+    expect(html).not.toContain('validity=');
     for (const [, init] of gateway.mock.calls)
       expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-B');
   });

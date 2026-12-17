@@ -33,17 +33,21 @@ const triggers = {
 const periods = { DAY: 'روزانه', WEEK: 'هفتگی', MONTH: 'ماهانه' };
 const orderTrigger = 'ORDER_COMPLETED';
 const rulesPath = '/rewards/rules';
+const validityLabels = {
+  INACTIVE: 'غیرفعال',
+  SCHEDULED: 'زمان‌بندی‌شده',
+  EXPIRED: 'منقضی',
+  EFFECTIVE: 'معتبر',
+};
 
-function validityBadge(
+function ruleValidity(
   rule: { status: 'ACTIVE' | 'INACTIVE'; validFrom: string; validTo: string | null },
   asOf: number,
-): React.JSX.Element {
-  if (rule.status === 'INACTIVE') return <StatusBadge status="INACTIVE" label="غیرفعال" />;
-  if (asOf < Date.parse(rule.validFrom))
-    return <StatusBadge status="SCHEDULED" label="زمان‌بندی‌شده" />;
-  if (rule.validTo !== null && asOf >= Date.parse(rule.validTo))
-    return <StatusBadge status="EXPIRED" label="منقضی" />;
-  return <StatusBadge status="EFFECTIVE" label="معتبر" />;
+): keyof typeof validityLabels {
+  if (rule.status === 'INACTIVE') return 'INACTIVE';
+  if (asOf < Date.parse(rule.validFrom)) return 'SCHEDULED';
+  if (rule.validTo !== null && asOf >= Date.parse(rule.validTo)) return 'EXPIRED';
+  return 'EFFECTIVE';
 }
 
 function digits(value: number): string {
@@ -98,12 +102,36 @@ export default async function RewardRulesPage({
 
   const params = await pageParams(session, searchParams);
   const ordersOnly = params.trigger === orderTrigger;
+  const effectiveOnly = ordersOnly && params.validity === 'EFFECTIVE';
   const ordersHref = pageHref(session, rulesPath, { trigger: orderTrigger });
-  const retryHref = ordersOnly ? ordersHref : rulesPath;
+  const effectiveHref = pageHref(session, rulesPath, {
+    trigger: orderTrigger,
+    validity: 'EFFECTIVE',
+  });
+  const { title, emptyTitle, retryHref } = effectiveOnly
+    ? {
+        title: 'قواعد معتبر پاداش تکمیل سفارش',
+        emptyTitle: 'در این فهرست اکنون هیچ قاعده‌ای برای تکمیل سفارش معتبر نیست',
+        retryHref: effectiveHref,
+      }
+    : ordersOnly
+      ? {
+          title: 'قواعد پاداش تکمیل سفارش',
+          emptyTitle: 'در این فهرست قاعده‌ای برای تکمیل سفارش وجود ندارد',
+          retryHref: ordersHref,
+        }
+      : {
+          title: 'قواعد اعطای امتیاز پاداش',
+          emptyTitle: 'قاعده‌ای برای نمایش در بخش پاداش وجود ندارد',
+          retryHref: rulesPath,
+        };
   const asOf = new Date();
   const rules =
     result.kind === 'OK'
-      ? result.data.items.filter((rule) => !ordersOnly || rule.triggerEvent === orderTrigger)
+      ? result.data.items
+          .filter((rule) => !ordersOnly || rule.triggerEvent === orderTrigger)
+          .map((rule) => ({ rule, validity: ruleValidity(rule, asOf.getTime()) }))
+          .filter(({ validity }) => !effectiveOnly || validity === 'EFFECTIVE')
       : [];
 
   return (
@@ -129,7 +157,7 @@ export default async function RewardRulesPage({
         />
         <Section
           headingId="rules"
-          title={ordersOnly ? 'قواعد پاداش تکمیل سفارش' : 'قواعد اعطای امتیاز پاداش'}
+          title={title}
           description={
             <>
               وضعیت اعتبار در {instant(asOf.toISOString())} به وقت تهران. سقف هر قاعده برای هر فرد
@@ -138,9 +166,16 @@ export default async function RewardRulesPage({
           }
           actions={
             (result.kind === 'OK' || ordersOnly) && (
-              <ButtonLink href={ordersOnly ? rulesPath : ordersHref} tone="secondary">
-                {ordersOnly ? 'نمایش همهٔ قواعد پاداش' : 'فقط تکمیل سفارش'}
-              </ButtonLink>
+              <div className="flex flex-wrap gap-2">
+                {ordersOnly && (
+                  <ButtonLink href={effectiveOnly ? ordersHref : effectiveHref} tone="secondary">
+                    {effectiveOnly ? 'نمایش همهٔ قواعد تکمیل سفارش' : 'فقط قواعد معتبر در این لحظه'}
+                  </ButtonLink>
+                )}
+                <ButtonLink href={ordersOnly ? rulesPath : ordersHref} tone="secondary">
+                  {ordersOnly ? 'نمایش همهٔ قواعد پاداش' : 'فقط تکمیل سفارش'}
+                </ButtonLink>
+              </div>
             )
           }
         >
@@ -151,21 +186,15 @@ export default async function RewardRulesPage({
               retryHref={retryHref}
             />
           ) : rules.length === 0 ? (
-            <EmptyState
-              title={
-                ordersOnly
-                  ? 'در این فهرست قاعده‌ای برای تکمیل سفارش وجود ندارد'
-                  : 'قاعده‌ای برای نمایش در بخش پاداش وجود ندارد'
-              }
-            />
+            <EmptyState title={emptyTitle} />
           ) : (
             <ul className="divide-y divide-border">
-              {rules.map((rule, index) => (
+              {rules.map(({ rule, validity }, index) => (
                 <li key={index} className="space-y-3 py-4">
                   <div className="flex flex-wrap items-center gap-3">
                     <h3 className="font-bold">{triggers[rule.triggerEvent]}</h3>
                     <span>{rule.platform ? 'سراسری' : 'ویژهٔ این سازمان'}</span>
-                    {validityBadge(rule, asOf.getTime())}
+                    <StatusBadge status={validity} label={validityLabels[validity]} />
                   </div>
                   <dl className="grid gap-3 tabular-nums sm:grid-cols-2 lg:grid-cols-4">
                     <div>
