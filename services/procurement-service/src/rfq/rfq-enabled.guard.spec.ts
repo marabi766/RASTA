@@ -502,7 +502,10 @@ it('requires authentication, a key and a strict qualification decision', async (
       .expect(400);
     const score = { kind: 'SCORE', quotationId, criterionCode: 'fit', scoreScaled: 0 };
     const recusal = { kind: 'RECUSAL', quotationId, reasonCode: 'OTHER' };
+    const decisionCommandTag = 'a'.repeat(64);
     for (const invalid of [
+      { ...body, decisionCommandTag },
+      { ...recusal, decisionCommandTag },
       { ...score, actorId: 'USR_OTHER' },
       { ...score, weightBp: 100 },
       { ...score, price: '1' },
@@ -516,12 +519,13 @@ it('requires authentication, a key and a strict qualification decision', async (
     ])
       await api(app, buyer).post(path).send(invalid).expect(400);
     expect(qualify).not.toHaveBeenCalled();
-    qualify.mockResolvedValueOnce(result);
-    await api(app, buyer).post(path).send(body).expect(201, result);
+    const qualified = { ...result, decisionCommandTag };
+    qualify.mockResolvedValueOnce(qualified);
+    await api(app, buyer).post(path).send(body).expect(201, qualified);
     expect(qualify).toHaveBeenCalledWith(rfqId, body, expect.objectContaining({ key: 'test-key' }));
     for (const [command, receipt] of [
       [score, { ...result, decision: 'SCORED', scoreRevision: 1, scoreCommandTag: 'a'.repeat(64) }],
-      [recusal, { ...result, decision: 'RECUSED' }],
+      [recusal, { ...result, decision: 'RECUSED', decisionCommandTag }],
     ] as const) {
       qualify.mockResolvedValueOnce(receipt);
       await api(app, buyer).post(path).send(command).expect(201, receipt);

@@ -1816,6 +1816,18 @@ describe('buyer quotation review', () => {
   const query = (): Query => ({ ctx: pageContext(buyer), side: 'BUYER', review: '1' });
 
   describe('evaluation commands', () => {
+    const evaluatorId = 'USR_ONE';
+    function evaluatorSession(organizationId: string, ...roles: string[]): WebSession {
+      return {
+        ...member(organizationId, ...roles),
+        accessToken: actingAccessToken(organizationId, roles, { rasta_uid: evaluatorId }),
+      };
+    }
+    const evaluator = evaluatorSession('ORG-A', 'PROCUREMENT_USER');
+    beforeEach(() => {
+      session.mockResolvedValue(evaluator);
+    });
+
     const matrix = {
       rfqId: rfq.id,
       ready: false,
@@ -1830,6 +1842,48 @@ describe('buyer quotation review', () => {
       decidedAt: receivedAt,
       decision: 'QUALIFIED',
     };
+    function decisionTag(
+      key: string,
+      decision: string,
+      reason: string | null,
+      {
+        organizationId = rfq.organizationId,
+        actorId = evaluatorId,
+        rfqId = rfq.id,
+        quotationId = bid.quotationId,
+      } = {},
+    ): string {
+      return createHmac('sha256', key)
+        .update(
+          JSON.stringify([
+            'rfq-decision:v1',
+            organizationId,
+            actorId,
+            rfqId,
+            quotationId,
+            decision,
+            reason,
+          ]),
+        )
+        .digest('hex');
+    }
+
+    function answerDecision(
+      decision: string,
+      reason: string | null,
+      quotationId = bid.quotationId,
+    ): void {
+      gateway.mockImplementationOnce(async (_url: unknown, init: RequestInit) => {
+        const key = new Headers(init.headers).get('idempotency-key');
+        if (!key) throw new Error('Missing evaluation key');
+        const decisionCommandTag = decisionTag(key, decision, reason, { quotationId });
+        return Response.json(
+          { ...receipt, quotationId, decision, decisionCommandTag },
+          { status: 201 },
+        );
+      });
+    }
+
     function scoreReceipt(
       key: string,
       criterion: string,
@@ -1914,7 +1968,7 @@ describe('buyer quotation review', () => {
       expect(String(url)).toBe('http://gateway.test:3000/v1/rfqs/RFQ-1/evaluations');
       expect(init).toMatchObject({ method: 'POST', cache: 'no-store', redirect: 'manual' });
       const headers = new Headers(init.headers);
-      expect(headers.get('authorization')).toBe('Bearer ' + buyer.accessToken);
+      expect(headers.get('authorization')).toBe('Bearer ' + evaluator.accessToken);
       expect(headers.get('x-organization-id')).toBe('ORG-A');
       expect(Number(headers.get('idempotency-replay-deadline'))).toBeGreaterThan(Date.now());
       expect(JSON.parse(init.body)).toEqual(command);
@@ -2019,7 +2073,7 @@ describe('buyer quotation review', () => {
       const keys = new Set<string>();
       for (const [index, { quotationId }] of bids.entries()) {
         answer(openedRfq);
-        answer({ ...receipt, quotationId }, 201);
+        answerDecision('QUALIFIED', null, quotationId);
         expect(await submitEvaluation(null, forms[index]!)).toMatchObject({ kind: 'RECORDED' });
         keys.add(lastKey({ kind: 'QUALIFICATION', qualified: true, quotationId }));
       }
@@ -2051,11 +2105,15 @@ describe('buyer quotation review', () => {
       expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
       process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
       for (const actor of [
-        member('ORG-A', 'SUPPLIER', 'PROCUREMENT_USER'),
-        member('ORG-A', 'AUDITOR', 'PROCUREMENT_USER'),
-        member('ORG-B', 'PROCUREMENT_USER'),
-        { ...buyer, subject: 'changed' },
-        { ...buyer, csrfToken: 'new-session' },
+        evaluatorSession('ORG-A', 'SUPPLIER', 'PROCUREMENT_USER'),
+        evaluatorSession('ORG-A', 'AUDITOR', 'PROCUREMENT_USER'),
+        evaluatorSession('ORG-B', 'PROCUREMENT_USER'),
+        ...[{ sub: buyer.subject }, { rasta_uid: 'USR_TWO' }].map((claims) => ({
+          ...buyer,
+          accessToken: actingAccessToken('ORG-A', ['PROCUREMENT_USER'], claims),
+        })),
+        { ...evaluator, subject: 'changed' },
+        { ...evaluator, csrfToken: 'new-session' },
       ]) {
         session.mockResolvedValue(actor);
         form.set(CSRF_FIELD, actor.csrfToken);
@@ -2115,7 +2173,7 @@ describe('buyer quotation review', () => {
       expect(await submitEvaluation(null, form)).toEqual({ kind: 'RELOAD' });
     });
 
-    it.each([
+    const decisions = [
       ['QUALIFIED', '', { kind: 'QUALIFICATION', qualified: true }],
       [
         'DISQUALIFIED',
@@ -2123,14 +2181,15 @@ describe('buyer quotation review', () => {
         { kind: 'QUALIFICATION', qualified: false, reasonCode: 'NON_RESPONSIVE' },
       ],
       ['RECUSED', 'CONFLICT_OF_INTEREST', { kind: 'RECUSAL', reasonCode: 'CONFLICT_OF_INTEREST' }],
-    ] as const)(
+    ] as const;
+    it.each(decisions)(
       'sends only the bound %s command, with the same key on duplicate submission',
       async (decision, reason, command) => {
         const form = await formFor(decision);
         if (reason) form.set('reasonCode', reason);
         const send = async (): Promise<string> => {
           answer(openedRfq);
-          answer({ ...receipt, decision }, 201);
+          answerDecision(decision, reason || null);
           expect(await submitEvaluation(null, form)).toEqual({
             kind: 'RECORDED',
             decision,
@@ -2139,6 +2198,73 @@ describe('buyer quotation review', () => {
           return lastKey({ ...command, quotationId: bid.quotationId });
         };
         expect(await send()).toBe(await send());
+      },
+    );
+
+    it.each(decisions)(
+      'holds %s unconfirmed through crossed receipts until an exact retry succeeds',
+      async (decision, reason, command) => {
+        const form = await formFor(decision);
+        if (reason) form.set('reasonCode', reason);
+        const body = { ...command, quotationId: bid.quotationId };
+        answer(openedRfq);
+        answerDecision(decision, 'OTHER');
+        const unknown = await submitEvaluation(null, form);
+        expect(unknown).toEqual({
+          kind: 'UNCONFIRMED',
+          correlationId: expect.any(String),
+          submissionId: expect.any(String),
+        });
+        const key = lastKey(body);
+        const tag = decisionTag(key, decision, reason || null);
+        if (reason) {
+          gateway.mockClear();
+          form.set('reasonCode', 'OTHER');
+          expect(await submitEvaluation(unknown, form)).toEqual(unknown);
+          expect(gateway).not.toHaveBeenCalled();
+          form.set('reasonCode', reason);
+        }
+        for (const mismatch of [
+          { decisionCommandTag: undefined },
+          {
+            decisionCommandTag: decisionTag(key, decision, reason || null, { actorId: 'USR_TWO' }),
+          },
+          {
+            decisionCommandTag: decisionTag(key, decision, reason || null, {
+              organizationId: 'ORG-B',
+            }),
+          },
+          { decisionCommandTag: decisionTag(key, decision, reason || null, { rfqId: 'RFQ-2' }) },
+          {
+            decisionCommandTag: decisionTag(key, decision, reason || null, {
+              quotationId: 'QOT-2',
+            }),
+          },
+          {
+            decisionCommandTag: decisionTag(
+              key,
+              decision === 'RECUSED' ? 'DISQUALIFIED' : 'RECUSED',
+              reason || null,
+            ),
+          },
+          { decisionCommandTag: decisionTag('different-key', decision, reason || null) },
+          { reasonCode: reason },
+          { actorId: evaluatorId },
+        ]) {
+          answer(openedRfq);
+          answer({ ...receipt, decision, decisionCommandTag: tag, ...mismatch }, 201);
+          expect(await submitEvaluation(unknown, form)).toEqual(unknown);
+          expect(lastKey(body)).toBe(key);
+        }
+        answer(openedRfq);
+        answerDecision(decision, reason || null);
+        expect(await submitEvaluation(unknown, form)).toEqual({
+          kind: 'RECORDED',
+          decision,
+          scoreRevision: null,
+          submissionId: 'submissionId' in unknown ? unknown.submissionId : undefined,
+        });
+        expect(lastKey(body)).toBe(key);
       },
     );
 

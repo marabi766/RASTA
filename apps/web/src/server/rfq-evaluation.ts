@@ -11,6 +11,7 @@ import {
 } from '@/lib/rfq-evaluation';
 import { verifyCsrf } from './csrf';
 import { demandReplayWindowSeconds } from './demand-replay';
+import { tokenPerson } from './realm-roles';
 import { rfqIdSchema } from './rfq-links';
 import {
   MAX_CRITERIA,
@@ -29,6 +30,10 @@ import { isBoundSubmissionId, mintSubmissionId } from './submission';
 import { writeThroughGateway } from './write';
 
 const PURPOSE = 'rfq-evaluation';
+function evaluationPurpose(actorId: string): string {
+  return `${PURPOSE}:${actorId}`;
+}
+
 const RELOAD = { kind: 'RELOAD' } as const;
 const baselineSchema = z.object({
   organizationId: z.string().min(1),
@@ -56,6 +61,8 @@ export async function prepareEvaluations(
   review: BuyerReview,
 ): Promise<ReadonlyMap<string, EvaluationFields | null> | null> {
   if (!review.opened || review.rfqId !== rfq.id || !canRequestEvaluation(session, rfq)) return null;
+  const evaluator = tokenPerson(session.accessToken);
+  if (!evaluator?.platformUser || !evaluator.actorId) return null;
   const matrix = await fetchBuyerEvaluation(session, rfq);
   if (matrix.kind !== 'OK') return null;
   const ids = new Set(review.items.map((item) => item.quotationId));
@@ -81,7 +88,7 @@ export async function prepareEvaluations(
     }
     const byCode = new Map(cells?.map(({ criterionCode, revision }) => [criterionCode, revision]));
     const revisions = rfq.criteria.map(({ code }) => byCode.get(code) ?? 0);
-    forms.set(id, mintEvaluation(session, rfq, id, revisions));
+    forms.set(id, mintEvaluation(session, evaluator.actorId, rfq, id, revisions));
   }
   return forms;
 }
@@ -95,6 +102,7 @@ function criteriaDigest(rfq: RfqDetail): string {
 
 function mintEvaluation(
   session: WebSession,
+  actorId: string,
   rfq: RfqDetail,
   quotationId: string,
   revisions: number[],
@@ -106,7 +114,7 @@ function mintEvaluation(
     revisions,
     baseline: signPayload(
       session,
-      PURPOSE,
+      evaluationPurpose(actorId),
       {
         organizationId: rfq.organizationId,
         id: rfq.id,
@@ -194,6 +202,26 @@ function scoreCommandTag(
     .digest('hex');
 }
 
+function decisionCommandTag(
+  stamp: z.infer<typeof baselineSchema>,
+  actorId: string,
+  input: Input,
+): string {
+  return createHmac('sha256', stamp.submissionId)
+    .update(
+      JSON.stringify([
+        'rfq-decision:v1',
+        stamp.organizationId,
+        actorId,
+        stamp.id,
+        stamp.quotationId,
+        input.decision,
+        'reasonCode' in input ? input.reasonCode : null,
+      ]),
+    )
+    .digest('hex');
+}
+
 export type EvaluationResult =
   | typeof RELOAD
   | { kind: 'UNCONFIRMED'; correlationId: string }
@@ -206,7 +234,16 @@ export async function evaluateQuotation(
   if (new Set(form.keys()).size !== Array.from(form.keys()).length || !verifyCsrf(session, form).ok)
     return RELOAD;
   const now = Date.now();
-  const stamp = verifyPayload(session, PURPOSE, form.get(BASELINE_FIELD), baselineSchema, now);
+  const evaluator = tokenPerson(session.accessToken);
+  if (!evaluator?.platformUser || !evaluator.actorId) return RELOAD;
+  const { actorId } = evaluator;
+  const stamp = verifyPayload(
+    session,
+    evaluationPurpose(actorId),
+    form.get(BASELINE_FIELD),
+    baselineSchema,
+    now,
+  );
   if (
     !stamp ||
     !canRequestReview(session, stamp) ||
@@ -256,7 +293,11 @@ export async function evaluateQuotation(
               .string()
               .refine((value) => value === scoreCommandTag(stamp, operation)),
           })
-        : receipt,
+        : receipt.extend({
+            decisionCommandTag: z
+              .string()
+              .refine((value) => value === decisionCommandTag(stamp, actorId, parsed.data)),
+          }),
     mapping: { paths: {}, fallback: 'وضعیت ارزیابی را دوباره بررسی کنید.' },
   });
   switch (result.kind) {

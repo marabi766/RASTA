@@ -70,6 +70,12 @@ const recusalResultSchema = qualificationResultSchema.extend({ decision: z.liter
 export type ScoringResult = z.infer<typeof storedScoreSchema> | z.infer<typeof recusalResultSchema>;
 export type StoredEvaluationResult = QualificationResult | ScoringResult;
 
+const decisionCommandTag = z
+  .string()
+  .regex(/^[0-9a-f]{64}$/)
+  .describe(
+    'Lowercase HMAC-SHA256 hex keyed by the unique random Idempotency-Key over UTF-8 compact JSON ["rfq-decision:v1",organizationId,evaluatorId (rasta_uid),rfqId,quotationId,decision,reasonCode or null].',
+  );
 export const scoringResultSchema = z.discriminatedUnion('decision', [
   storedScoreSchema.extend({
     scoreCommandTag: z
@@ -79,10 +85,10 @@ export const scoringResultSchema = z.discriminatedUnion('decision', [
         'Lowercase HMAC-SHA256 hex keyed by the unique random Idempotency-Key over UTF-8 compact JSON ["rfq-score:v1",organizationId,rfqId,quotationId,criterionCode,scoreScaled,expectedRevision or null].',
       ),
   }),
-  recusalResultSchema,
+  recusalResultSchema.extend({ decisionCommandTag }),
 ]);
 export const evaluationResultSchema = z.union([
-  qualificationResultSchema,
+  qualificationResultSchema.extend({ decisionCommandTag }),
   ...scoringResultSchema.options,
 ]);
 export type EvaluationResult = z.infer<typeof evaluationResultSchema>;

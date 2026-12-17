@@ -395,9 +395,27 @@ export class RfqQualificationService {
           ? undefined
           : scoringHasher(this.keys, organizationId, actorId),
       );
-      if (result.decision !== 'SCORED') return result;
-      if (command.kind !== 'SCORE') throw RastaError.internal('Invalid scoring receipt');
       // Only bind a committed or verified replay. Keep the durable receipt and audit data unchanged.
+      if (command.kind !== 'SCORE') {
+        const decision =
+          command.kind === 'RECUSAL' ? 'RECUSED' : command.qualified ? 'QUALIFIED' : 'DISQUALIFIED';
+        if (result.decision !== decision) throw RastaError.internal('Invalid evaluation receipt');
+        const decisionCommandTag = createHmac('sha256', request.key)
+          .update(
+            JSON.stringify([
+              'rfq-decision:v1',
+              organizationId,
+              actorId,
+              id,
+              quotationId,
+              decision,
+              'reasonCode' in command ? command.reasonCode : null,
+            ]),
+          )
+          .digest('hex');
+        return { ...result, decisionCommandTag };
+      }
+      if (result.decision !== 'SCORED') throw RastaError.internal('Invalid scoring receipt');
       const scoreCommandTag = createHmac('sha256', request.key)
         .update(
           JSON.stringify([

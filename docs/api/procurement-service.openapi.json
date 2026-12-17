@@ -3775,9 +3775,21 @@
                           "format": "date-time",
                           "pattern": "Z$",
                           "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                        },
+                        "decisionCommandTag": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "description": "Lowercase HMAC-SHA256 hex keyed by the unique random Idempotency-Key over UTF-8 compact JSON [\"rfq-decision:v1\",organizationId,evaluatorId (rasta_uid),rfqId,quotationId,decision,reasonCode or null]."
                         }
                       },
-                      "required": ["rfqId", "quotationId", "revision", "decision", "decidedAt"],
+                      "required": [
+                        "rfqId",
+                        "quotationId",
+                        "revision",
+                        "decision",
+                        "decidedAt",
+                        "decisionCommandTag"
+                      ],
                       "additionalProperties": false
                     },
                     {
@@ -3848,9 +3860,21 @@
                           "format": "date-time",
                           "pattern": "Z$",
                           "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                        },
+                        "decisionCommandTag": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}$",
+                          "description": "Lowercase HMAC-SHA256 hex keyed by the unique random Idempotency-Key over UTF-8 compact JSON [\"rfq-decision:v1\",organizationId,evaluatorId (rasta_uid),rfqId,quotationId,decision,reasonCode or null]."
                         }
                       },
-                      "required": ["rfqId", "quotationId", "revision", "decision", "decidedAt"],
+                      "required": [
+                        "rfqId",
+                        "quotationId",
+                        "revision",
+                        "decision",
+                        "decidedAt",
+                        "decisionCommandTag"
+                      ],
                       "additionalProperties": false
                     }
                   ]

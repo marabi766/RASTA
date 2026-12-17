@@ -73,9 +73,9 @@ describe('the committed OpenAPI document', () => {
         'application/json': {
           schema: {
             anyOf: [
-              variant(fields),
+              variant([...fields, 'decisionCommandTag']),
               variant([...fields, 'scoreRevision', 'scoreCommandTag']),
-              variant(fields),
+              variant([...fields, 'decisionCommandTag']),
             ],
           },
         },

@@ -35,6 +35,26 @@ const quotationId = 'QOT_' + '4'.repeat(26);
 const absentId = 'QOT_' + '5'.repeat(26);
 const withdrawnId = 'QOT_' + '6'.repeat(26);
 const actorId = 'USR_ONE';
+function expectedDecisionTag(
+  key: string,
+  evaluator: string,
+  decision: string,
+  reason: string | null,
+): string {
+  return createHmac('sha256', key)
+    .update(
+      JSON.stringify([
+        'rfq-decision:v1',
+        organizationId,
+        evaluator,
+        id,
+        quotationId,
+        decision,
+        reason,
+      ]),
+    )
+    .digest('hex');
+}
 const roles = ['ORGANIZATION_ADMIN'];
 const at = new Date('2031-02-01T12:00:00.000Z');
 const asOf = at.toISOString();
@@ -782,6 +802,7 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
       quotationId,
       revision: 2,
       decision: 'QUALIFIED',
+      decisionCommandTag: expect.stringMatching(/^[0-9a-f]{64}$/),
       decidedAt: asOf,
     });
     expect(f.fetchStanding).toHaveBeenCalledWith(supplier);
@@ -817,7 +838,10 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
       },
     });
     await expect(f.call()).resolves.toEqual(receipt);
-    await expect(f.call(approve, {}, 'after-expiry')).resolves.toEqual(receipt);
+    await expect(f.call(approve, {}, 'after-expiry')).resolves.toEqual({
+      ...receipt,
+      decisionCommandTag: expectedDecisionTag('after-expiry', actorId, 'QUALIFIED', null),
+    });
     expect(f.records).toHaveLength(1);
     expect(f.enqueue).toHaveBeenCalledTimes(1);
     expect(f.fetchStanding).toHaveBeenCalledTimes(1);
@@ -828,7 +852,16 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
       const f = await fixture();
       const first = await f.call(command);
       await expect(f.call(command)).resolves.toEqual(first);
-      await expect(f.call(command, {}, 'fresh-key')).resolves.toEqual(first);
+      if (first.decision === 'SCORED') throw new Error('Expected qualification receipt');
+      await expect(f.call(command, {}, 'fresh-key')).resolves.toEqual({
+        ...first,
+        decisionCommandTag: expectedDecisionTag(
+          'fresh-key',
+          actorId,
+          first.decision,
+          command.qualified ? null : command.reasonCode,
+        ),
+      });
       f.records.shift();
       const opposite = command.qualified ? reject : approve;
       await expect(f.call(opposite, {}, 'opposing-key')).rejects.toMatchObject({ status: 500 });
@@ -850,7 +883,10 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
       reason: expect.objectContaining({ status: 409 }),
     });
     const winner = winners[0]!.value;
-    expect([...f.saved.values()]).toEqual([winner]);
+    if (!('decisionCommandTag' in winner)) throw new Error('Expected decision receipt');
+    const { decisionCommandTag, ...stored } = winner;
+    expect(decisionCommandTag).toMatch(/^[0-9a-f]{64}$/);
+    expect([...f.saved.values()]).toEqual([stored]);
     expect(f.records).toHaveLength(1);
     expect(f.heads).toHaveLength(winner.decision === 'QUALIFIED' ? 1 : 0);
     expect(f.enqueue.mock.calls.map(([, event]) => event.payload.outcome).sort()).toEqual(
@@ -1190,6 +1226,41 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
 
 describe('RFQ scoring and recusal (ADR-070 §5)', () => {
   const other = { userId: 'USR_TWO', subject: 'sub2' };
+
+  it('binds only the HTTP receipt to the authenticated evaluator and exact decision on commit and replay', async () => {
+    const key = 'decision-key';
+    const tags = new Set<string>();
+    for (const [command, decision, reason] of [
+      [approve, 'QUALIFIED', null],
+      [reject, 'DISQUALIFIED', 'NOT_ELIGIBLE'],
+      [{ ...reject, reasonCode: 'OTHER' }, 'DISQUALIFIED', 'OTHER'],
+      [recusal, 'RECUSED', 'CONFLICT_OF_INTEREST'],
+      [{ ...recusal, reasonCode: 'OTHER' }, 'RECUSED', 'OTHER'],
+    ] as const) {
+      for (const actor of [{ userId: actorId }, other]) {
+        const f = await fixture();
+        if (command.kind === 'RECUSAL') await f.call();
+        const result = await f.call(command, actor, key);
+        const decisionCommandTag = expectedDecisionTag(key, actor.userId, decision, reason);
+        expect(evaluationResultSchema.parse(result)).toEqual({
+          rfqId: id,
+          quotationId,
+          revision: 2,
+          decidedAt: asOf,
+          decision,
+          decisionCommandTag,
+        });
+        expect(tags.has(decisionCommandTag)).toBe(false);
+        tags.add(decisionCommandTag);
+        await expect(f.call(command, actor, key)).resolves.toEqual(result);
+        expect(f.saved.get(key)).not.toHaveProperty('decisionCommandTag');
+        expect(f.enqueue).toHaveBeenCalledTimes(command.kind === 'RECUSAL' ? 2 : 1);
+        expect(JSON.stringify(f.enqueue.mock.calls.map(([, event]) => event))).not.toContain(
+          decisionCommandTag,
+        );
+      }
+    }
+  });
 
   const correction: Scoring = { ...score, expectedRevision: 1, scoreScaled: 900 };
   it.each([recusal, correction])(
