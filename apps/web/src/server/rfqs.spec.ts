@@ -13,7 +13,14 @@ import {
   canCancelAggregation,
   provinceDiscoveryEnabled,
 } from './rfq-discovery-policy';
-import { fetchBuyerEvaluation, fetchRfq, fetchRfqs, rfqDetailSchema } from './rfqs';
+import {
+  fetchBuyerEvaluation,
+  fetchBuyerQuotations,
+  fetchRfq,
+  fetchRfqs,
+  rfqDetailSchema,
+  type BuyerReview,
+} from './rfqs';
 import type { WebSession } from './session';
 import { sessionRoles, UnresolvedSessionOrganization } from './session-organization';
 
@@ -177,6 +184,61 @@ const opened = {
   }),
   buyerFields: false,
 };
+
+describe.each([false, true])('buyer quotation window (opened=%s)', (isOpen) => {
+  const issuedAt = '2026-12-16T08:00:00.000500Z';
+  const quotationClosingAt = '2026-12-20T08:00:00.000900Z';
+  const detail = {
+    ...rfqDetailSchema.parse({
+      ...(isOpen ? opened : rfq),
+      issuedAt,
+      quotationClosingAt,
+      closedAt: isOpen ? quotationClosingAt : null,
+    }),
+    buyerFields: false,
+  };
+  const atIssue = '2026-12-16T11:30:00.0005+03:30';
+  const beforeClose = '2026-12-20T03:00:00.000899-05:00';
+
+  function review(...times: string[]): BuyerReview {
+    const list = { rfqId: detail.id, count: times.length };
+    if (!isOpen)
+      return { ...list, opened: false, items: times.map((receivedAt) => ({ receivedAt })) };
+    return {
+      ...list,
+      opened: true,
+      items: times.map((receivedAt, index) => ({
+        receivedAt,
+        quotationId: `QOT-${index + 1}`,
+        supplierOrganizationId: `ORG-${index + 1}`,
+        status: 'SUBMITTED',
+        content: {
+          unitPriceMinor: '9007199254740993',
+          answers: [{ criterionCode: 'QUALITY', answer: 'پاسخ محرمانه' }],
+        },
+      })),
+    };
+  }
+
+  it('accepts issuance and the last microsecond before closing across offsets', async () => {
+    const data = review(atIssue, beforeClose);
+    reply(data);
+    expect(await fetchBuyerQuotations(session, detail)).toStrictEqual({ kind: 'OK', data });
+  });
+
+  it.each([
+    '2026-12-16T11:30:00.000499+03:30',
+    '2026-12-20T03:00:00.0009-05:00',
+    '2026-12-20T03:00:00.000901-05:00',
+  ])('rejects the entire response without disclosing bids for receipt %s', async (invalid) => {
+    reply(review(atIssue, invalid, beforeClose));
+    expect(await fetchBuyerQuotations(session, detail)).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+});
+
 it('rechecks the acting tenant and conflicts before a direct evaluation read', async () => {
   const gateway = reply(rfq);
   const switched = {
