@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
+import { z } from 'zod';
+import { SUBMIT_CLAIM_ENDPOINT, responseBinding, type ClaimFence } from '../asset/idempotency';
 import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
 import { ID_PREFIXES } from '@rasta/contracts';
 import type { AssetRepository } from '../asset/asset.repository';
@@ -36,6 +38,14 @@ import {
   assertWithinApprovalCeiling,
   type ClaimAuthority,
 } from './claim-access';
+
+// Never copy the claim narrative or financial data into the key store.
+const claimReceiptSchema = z.strictObject({
+  id: z.string().min(1),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+});
+export type ClaimReceipt = z.infer<typeof claimReceiptSchema>;
 
 /**
  * Insurance claims (پرونده خسارت) — the basic claim of docs/17 § 17.2:
@@ -138,7 +148,64 @@ export class ClaimService {
   // Writes
   // =========================================================================
 
-  async submitClaim(assetId: string, dto: SubmitClaimDto): Promise<InsuranceClaimView> {
+  async checkSubmissionAccess(assetId: string): Promise<void> {
+    const { userId, authType } = getContext();
+    if (authType !== 'USER' || !userId) throw RastaError.unauthenticated('Missing claim submitter');
+    await this.assertAssetExists(assetId);
+  }
+
+  async replaySubmission(
+    assetId: string,
+    dto: SubmitClaimDto,
+    stored: unknown,
+    key: string,
+    binding?: string,
+  ): Promise<ClaimReceipt> {
+    // Access may have changed while the key was locked by the first request.
+    await this.checkSubmissionAccess(assetId);
+    const parsed = claimReceiptSchema.safeParse(stored);
+    if (
+      !parsed.success ||
+      binding !== responseBinding(SUBMIT_CLAIM_ENDPOINT, key, { assetId, ...dto }, parsed.data)
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+    const row = await this.findClaim(assetId, parsed.data.id);
+    if (
+      !matchesSubmission(row, dto, this.actor()) ||
+      row.createdAt.toISOString() !== parsed.data.createdAt
+    ) {
+      throw RastaError.upstreamUnavailable('asset');
+    }
+    return parsed.data;
+  }
+
+  // Reconstruct only the original filing, even after review or settlement.
+  submissionView(assetId: string, dto: SubmitClaimDto, receipt: ClaimReceipt): InsuranceClaimView {
+    return {
+      ...receipt,
+      assetId,
+      policyId: dto.policyId,
+      claimNumber: dto.claimNumber ?? null,
+      description: dto.description,
+      incidentAt: new Date(dto.incidentAt).toISOString(),
+      claimedAmountMinor: dto.claimedAmountMinor ? BigInt(dto.claimedAmountMinor).toString() : null,
+      submittedBy: this.actor(),
+      status: 'SUBMITTED',
+      approvedAmountMinor: null,
+      decidedAt: null,
+      decidedBy: null,
+      decisionNotes: null,
+      settledAt: null,
+      settlementReference: null,
+    };
+  }
+
+  async submitClaim(
+    assetId: string,
+    dto: SubmitClaimDto,
+    fence?: ClaimFence<ClaimReceipt>,
+  ): Promise<InsuranceClaimView> {
     const asset = await this.assertAssetExists(assetId);
 
     const claimId = `${ID_PREFIXES.insuranceClaim}_${ulid()}`;
@@ -146,6 +213,7 @@ export class ClaimService {
     const claimedAmountMinor = dto.claimedAmountMinor ? BigInt(dto.claimedAmountMinor) : null;
 
     const created = await this.repository.transaction(async (tx) => {
+      await fence?.hold(tx);
       // Ordered against a concurrent transfer. The transfer refuses while a
       // claim is open, and this lock makes sure it sees one filed a moment
       // before (audit L3-03, L3-08).
@@ -212,6 +280,9 @@ export class ClaimService {
         throw negativeAmountRefusal(error) ?? error;
       }
       assertClaim(row, assetId, claimId);
+      if (row.status !== 'SUBMITTED' || !matchesSubmission(row, dto, actor)) {
+        throw RastaError.internal('Insurance claim submission could not be verified');
+      }
 
       await this.enqueue(
         tx,
@@ -246,6 +317,11 @@ export class ClaimService {
         },
       });
 
+      await fence?.complete(tx, {
+        id: row.id,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      });
       return row;
     });
 
@@ -693,6 +769,17 @@ export class ClaimService {
     }
     return asset;
   }
+}
+
+function matchesSubmission(row: ClaimRow, dto: SubmitClaimDto, actor: string): boolean {
+  return (
+    row.createdBy === actor &&
+    row.policyId === dto.policyId &&
+    row.claimNumber === (dto.claimNumber ?? null) &&
+    row.description === dto.description &&
+    sameInstant(row.incidentAt, new Date(dto.incidentAt)) &&
+    row.claimedAmountMinor === (dto.claimedAmountMinor ? BigInt(dto.claimedAmountMinor) : null)
+  );
 }
 
 function assertClaim(

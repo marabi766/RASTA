@@ -907,12 +907,19 @@ GET    /v1/insurance-policies/expiring   بیمه‌های در آستانه ا�
 # نه زیر /v1/insurance/claims که برای insurance-service آینده رزرو است
 GET    /v1/assets/{id}/insurance-claims                    ادعاهای خسارت دارایی
 GET    /v1/assets/{id}/insurance-claims/{claimId}          پرونده، تاریخچه وضعیت و مدارک (Q-128)
-POST   /v1/assets/{id}/insurance-claims                    اعلام خسارت (SUBMITTED)
+POST   /v1/assets/{id}/insurance-claims                    اعلام خسارت (SUBMITTED) با Idempotency-Key اجباری (§ ۶٫۸)
 POST   /v1/assets/{id}/insurance-claims/{claimId}/documents ارجاع به مدرک document-service، فقط پروندهٔ باز (Q-128)
 POST   /v1/assets/{id}/insurance-claims/{claimId}/review   شروع بررسی (UNDER_REVIEW)
 POST   /v1/assets/{id}/insurance-claims/{claimId}/decision تصمیم صریح مرجع پیکربندی‌شده (Q-59)
 POST   /v1/assets/{id}/insurance-claims/{claimId}/settlement ثبت تسویه‌ای که جای دیگر انجام شده
 ```
+
+**اعلام خسارت.** کلید ۸ تا ۲۵۵ نویسه‌ای در محدودهٔ سازمان و مسیر ثبت می‌شود. در مدت اعتبار
+کلید، تکرار همان درخواست برای همان دارایی و کاربر پس از کنترل دوبارهٔ دسترسی، پاسخ اولیهٔ
+`201 SUBMITTED` را بدون افزودن پرونده، سطر تاریخچه یا رویداد برمی‌گرداند. رسید فقط شناسه و
+زمان‌های ثبت را نگه می‌دارد. تغییر کاربر، دارایی یا بدنه با همان کلید به
+`409 IDEMPOTENCY_KEY_REUSED` می‌انجامد. غیرفعال بودن بیمه `403` و نبود دسترسی به دارایی
+سازمان `404` می‌دهد. برای وضعیت فعلی، جزئیات پرونده را بخوانید.
 
 **ویرایش دارایی و نسخهٔ موردانتظار (`expectedVersion`).** `PATCH /v1/assets/{id}`
 بدنه‌ای می‌پذیرد که فیلد **اجباری** `expectedVersion` دارد: همان `version` که خواندن
