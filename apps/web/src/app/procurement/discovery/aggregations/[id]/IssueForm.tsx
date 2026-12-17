@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
-import { toPersianDigits } from '@/lib/format';
+import { groupDigits, toLatinDigits, toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
 import type { IssueFields, IssueResult } from '@/server/rfq-issue';
@@ -143,7 +143,30 @@ function Invitees({ fields }: { fields: IssueFields }): React.JSX.Element {
   );
 }
 
-function Criterion({ index, remove }: { index: number; remove?: () => void }): React.JSX.Element {
+const TOTAL_WEIGHT_BP = 10_000;
+
+function parseWeight(raw: string): number | null {
+  const digits = toLatinDigits(raw.trim());
+  if (!/^\d+$/.test(digits)) return null;
+  const weight = Number(digits);
+  return weight >= 1 && weight <= TOTAL_WEIGHT_BP ? weight : null;
+}
+
+function formatWeight(weight: number): string {
+  return toPersianDigits(groupDigits(String(weight)));
+}
+
+function Criterion({
+  index,
+  weight,
+  onWeightChange,
+  remove,
+}: {
+  index: number;
+  weight: string;
+  onWeightChange: (value: string) => void;
+  remove?: () => void;
+}): React.JSX.Element {
   const number = toPersianDigits(String(index + 1));
   return (
     <fieldset className="grid gap-3 rounded-lg border border-border p-4 sm:grid-cols-2">
@@ -201,11 +224,22 @@ function Criterion({ index, remove }: { index: number; remove?: () => void }): R
           />
         )}
       </Field>
-      <Field label="وزن به واحد پایه" hint="مثلاً ۲۵۰۰ برای ۲۵ درصد" required>
+      <Field
+        label="وزن به واحد پایه"
+        hint="مثلاً ۲۵۰۰ برای ۲۵ درصد"
+        error={
+          weight !== '' && parseWeight(weight) === null
+            ? 'وزن باید عدد صحیحی از ۱ تا ۱۰٬۰۰۰ باشد.'
+            : undefined
+        }
+        required
+      >
         {(control) => (
           <input
             {...control}
             name={`weightBp.${index}`}
+            value={weight}
+            onChange={(event) => onWeightChange(event.target.value)}
             className={controlClassName}
             inputMode="numeric"
             required
@@ -236,7 +270,12 @@ export function IssueForm({
 }): React.JSX.Element {
   const [ready, setReady] = useState(false);
   useEffect(() => setReady(true), []);
-  const [rows, setRows] = useState([0]);
+  const [rows, setRows] = useState([{ key: 0, weight: '' }]);
+  const weights = rows.map((row) => parseWeight(row.weight));
+  const allocated = weights.reduce<number>((sum, weight) => sum + (weight ?? 0), 0);
+  const remaining = TOTAL_WEIGHT_BP - allocated;
+  const hasInvalidWeight = weights.includes(null);
+  const balanced = remaining === 0 && !hasInvalidWeight;
   const next = useRef(1);
   const [result, setResult] = useState<IssueResult | null>(null);
   const [pending, setPending] = useState(false);
@@ -246,7 +285,11 @@ export function IssueForm({
   async function send(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (!ready || sending.current) return;
-    const post = held.current ?? new FormData(event.currentTarget);
+    if (!retry && !balanced) return;
+    const post = retry ? held.current : new FormData(event.currentTarget);
+    if (!post) return;
+    // Only send the weights the buyer saw balanced. Retries reuse the sealed post.
+    if (!retry && rows.some((row, i) => post.get(`weightBp.${i}`) !== row.weight)) return;
     sending.current = true;
     setPending(true);
     onLockChange?.('pending');
@@ -315,11 +358,19 @@ export function IssueForm({
           </div>
           <Invitees fields={fields} />
           <p>مجموع وزن معیارها باید دقیقاً ۱۰٬۰۰۰ واحد پایه باشد.</p>
-          {rows.map((key, index) => (
+          {rows.map(({ key, weight }, index) => (
             <Criterion
               key={key}
               index={index}
-              remove={rows.length > 1 ? () => setRows(rows.filter((id) => id !== key)) : undefined}
+              weight={weight}
+              onWeightChange={(value) =>
+                setRows((current) =>
+                  current.map((row) => (row.key === key ? { ...row, weight: value } : row)),
+                )
+              }
+              remove={
+                rows.length > 1 ? () => setRows(rows.filter((row) => row.key !== key)) : undefined
+              }
             />
           ))}
           <div>
@@ -327,10 +378,21 @@ export function IssueForm({
               type="button"
               tone="quiet"
               disabled={rows.length >= maxCriteria}
-              onClick={() => setRows([...rows, next.current++])}
+              onClick={() => setRows([...rows, { key: next.current++, weight: '' }])}
             >
               افزودن معیار
             </Button>
+          </div>
+          <div role="status" aria-atomic="true" className="text-sm">
+            <p>مجموع وزن‌های معتبر {formatWeight(allocated)} واحد پایه است.</p>
+            {remaining < 0 ? (
+              <p className="text-danger-text">
+                {formatWeight(-remaining)} واحد پایه بیش از حد مجاز است.
+              </p>
+            ) : (
+              <p>{formatWeight(remaining)} واحد پایه باقی مانده است.</p>
+            )}
+            {hasInvalidWeight && <p>برای هر معیار یک وزن معتبر وارد کنید.</p>}
           </div>
         </fieldset>
       )}
@@ -341,7 +403,7 @@ export function IssueForm({
           را ببینید. شناسه پیگیری <Identifier>{retry.correlationId}</Identifier>
         </Alert>
       )}
-      <Button type="submit" disabled={!ready || pending}>
+      <Button type="submit" disabled={!ready || pending || (!retry && !balanced)}>
         {pending ? 'در حال بررسی…' : retry ? 'بررسی دوباره همین درخواست' : 'صدور استعلام محرمانه'}
       </Button>
     </form>
