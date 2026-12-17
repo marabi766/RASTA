@@ -218,7 +218,7 @@ export class DocumentService {
 
     const intent = await this.repository.findIntent(dto.uploadIntentId);
     // The unrecognised id is the client's text: not logged (S-09).
-    if (!intent) throw RastaError.notFound('UploadIntent');
+    if (!intent || intent.id !== dto.uploadIntentId) throw RastaError.notFound('UploadIntent');
 
     // Object-level authorization before anything is read from storage.
     assertIntentRedeemable(intent);
@@ -312,6 +312,9 @@ export class DocumentService {
       metadata.sizeBytes,
       this.env.DOCUMENT_MAX_BYTES,
     );
+    if (metadata.sizeBytes !== intent.declaredSizeBytes) {
+      throw RastaError.businessRule('The uploaded size does not match the declared size');
+    }
 
     // Seals the just-inspected bytes into a key the upload URL was never
     // signed for, before anything is registered, scanned or ever served.
@@ -376,11 +379,32 @@ export class DocumentService {
         sizeBytes: metadata.sizeBytes,
         filename: intent.declaredFilename,
         checksum: metadata.etag,
-        scanQueuedAt: queuedAt,
+        scanQueuedAt: new Date(queuedAt),
         ...owner,
         uploadIntentId: intent.id,
         createdBy: actor,
       });
+
+      // Check the insert against the authorized upload before either durable
+      // side effect. A mismatch rolls back the insert and keeps staging intact.
+      if (
+        !document ||
+        document.id !== documentId ||
+        document.uploadIntentId !== intent.id ||
+        document.organizationId !== organizationId ||
+        document.createdBy !== actor ||
+        document.ownerResourceType !== owner.ownerResourceType ||
+        document.ownerResourceId !== owner.ownerResourceId ||
+        document.objectKey !== sealedKey ||
+        document.documentClass !== intent.documentClass ||
+        document.contentType !== detected ||
+        document.sizeBytes !== metadata.sizeBytes ||
+        document.filename !== intent.declaredFilename ||
+        document.checksum !== metadata.etag ||
+        !hasInitialDocumentState(document, queuedAt)
+      ) {
+        throw RastaError.internal('The registered document does not match the upload');
+      }
 
       await this.repository.consumeIntent(tx, intent.id, documentId);
 
@@ -648,6 +672,34 @@ export class DocumentService {
       );
     }
   }
+}
+
+/** A new registration cannot already have a scan, lease, quarantine or deletion. */
+function hasInitialDocumentState(document: Document, queuedAt: Date): boolean {
+  return (
+    document.createdAt instanceof Date &&
+    Number.isFinite(document.createdAt.getTime()) &&
+    document.version === 1 &&
+    document.status === 'REGISTERED' &&
+    document.deletedAt === null &&
+    document.deletedBy === null &&
+    document.deletionReason === null &&
+    document.scanState === 'PENDING' &&
+    document.scanQueuedAt instanceof Date &&
+    document.scanQueuedAt.getTime() === queuedAt.getTime() &&
+    document.scanAttempts === 0 &&
+    document.scanEngine === null &&
+    document.scanVersion === null &&
+    document.scanSignature === null &&
+    document.scanSignatureVersion === null &&
+    document.scanFailureReason === null &&
+    document.scanNextAttemptAt === null &&
+    document.scanLeaseOwner === null &&
+    document.scanLeaseExpiresAt === null &&
+    document.scannedAt === null &&
+    document.quarantinedAt === null &&
+    document.quarantineReason === null
+  );
 }
 
 function requireSealedKey(document: Document): string {

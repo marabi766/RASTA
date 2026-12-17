@@ -4,6 +4,7 @@ import type { DocumentEnv } from '../config/env';
 import { DOCUMENT_CLASSES, type DocumentClass } from '../content/policy';
 import { DOCUMENT_EVENTS } from '../events/events';
 import type { EventPublisher } from '../events/publisher';
+import type { Document } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
 import {
   buildObjectKey,
@@ -274,6 +275,7 @@ describe('provincial document selection', () => {
     ...intent,
     documentClass: contract.documentClass,
     declaredContentType: contract.contentType,
+    declaredSizeBytes: contract.sizeBytes,
     declaredFilename: contract.filename,
     objectKey: buildObjectKey(contract.organizationId, contract.documentClass),
   };
@@ -302,33 +304,162 @@ describe('provincial document selection', () => {
     }),
   );
 
-  it('seals a valid staging upload and consumes its intent once', () =>
-    asUser(async () => {
-      const { service, uploadIntent, document, storage, enqueue } = setup();
-      uploadIntent.findUnique.mockResolvedValue(active);
-      uploadIntent.updateMany.mockResolvedValue({ count: 1 });
-      storage.head.mockResolvedValue({ sizeBytes: contract.sizeBytes, etag: 'test-etag' });
-      storage.readPrefix.mockResolvedValue(Buffer.from('%PDF-1.7'));
-      document.create.mockImplementation(({ data }: { data: object }) => ({
+  function setupUpload(patch: Partial<Document> | null = {}): ReturnType<typeof setup> {
+    const fixture = setup();
+    const { uploadIntent, storage, document } = fixture;
+    uploadIntent.findUnique.mockResolvedValue(active);
+    uploadIntent.updateMany.mockResolvedValue({ count: 1 });
+    storage.head.mockResolvedValue({ sizeBytes: contract.sizeBytes, etag: 'test-etag' });
+    storage.readPrefix.mockResolvedValue(Buffer.from('%PDF-1.7'));
+    document.create.mockImplementation(({ data }: { data: object }) => {
+      if (!patch) return null;
+      const row = {
         ...data,
         createdAt: new Date(0),
         status: 'REGISTERED',
+        version: 1,
         scanState: 'PENDING',
-      }));
+        scanAttempts: 0,
+        scanEngine: null,
+        scanVersion: null,
+        scanSignature: null,
+        scanSignatureVersion: null,
+        scanFailureReason: null,
+        scanNextAttemptAt: null,
+        scanLeaseOwner: null,
+        scanLeaseExpiresAt: null,
+        scannedAt: null,
+        quarantinedAt: null,
+        quarantineReason: null,
+        deletedAt: null,
+        deletedBy: null,
+        deletionReason: null,
+        ...patch,
+      };
+      document.findUnique.mockResolvedValue(row);
+      return row;
+    });
+    return fixture;
+  }
 
-      const result = await service.finalize({ uploadIntentId, ...asset });
+  it('rejects a different intent returned for the requested ID before storage', () =>
+    asUser(async () => {
+      const { service, uploadIntent, expectNoEffects } = setupUpload();
+      uploadIntent.findUnique.mockResolvedValue({ ...active, id: 'UPI_2' });
+      await expect(service.finalize({ uploadIntentId })).rejects.toMatchObject({ status: 404 });
+      expectNoEffects();
+    }));
+
+  it('rejects storage size drift from the signed declaration before sealing', () =>
+    asUser(async () => {
+      const { service, uploadIntent, storage, document, enqueue } = setupUpload();
+      uploadIntent.findUnique.mockResolvedValue({
+        ...active,
+        declaredSizeBytes: contract.sizeBytes + 1,
+      });
+      await expect(service.finalize({ uploadIntentId })).rejects.toMatchObject({ status: 422 });
+      expect(storage.copyToSealedKey).not.toHaveBeenCalled();
+      expect(document.create).not.toHaveBeenCalled();
+      expect(uploadIntent.updateMany).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(storage.remove).not.toHaveBeenCalled();
+    }));
+
+  it.each<[keyof Document, unknown]>([
+    ['id', 'DOC_OTHER'],
+    ['uploadIntentId', 'UPI_2'],
+    ['organizationId', 'org-b'],
+    ['createdBy', 'user-b'],
+    ['ownerResourceId', 'ASSET_B'],
+    ['ownerResourceType', 'ORDER'],
+    ['objectKey', buildSealedObjectKey(active.organizationId, contract.documentClass)],
+    ['objectKey', active.objectKey],
+    ['documentClass', policy.documentClass],
+    ['contentType', 'image/png'],
+    ['sizeBytes', contract.sizeBytes + 1],
+    ['filename', 'other.pdf'],
+    ['checksum', 'other-etag'],
+    ['createdAt', new Date(NaN)],
+    ['version', 2],
+    ['status', 'DELETED'],
+    ['deletedAt', new Date(0)],
+    ['deletedBy', 'user-b'],
+    ['deletionReason', 'duplicate record'],
+    ['scanState', 'CLEAN'],
+    ['scanQueuedAt', new Date(0)],
+    ['scanAttempts', 1],
+    ['scanEngine', 'scanner'],
+    ['scanVersion', 'v1'],
+    ['scanSignature', 'signature'],
+    ['scanSignatureVersion', 'v1'],
+    ['scanFailureReason', 'failure'],
+    ['scanNextAttemptAt', new Date(0)],
+    ['scanLeaseOwner', 'worker'],
+    ['scanLeaseExpiresAt', new Date(0)],
+    ['scannedAt', new Date(0)],
+    ['quarantinedAt', new Date(0)],
+    ['quarantineReason', 'reason'],
+  ])('rejects a created row with inconsistent %s before consumption (#%#)', (field, value) =>
+    asUser(async () => {
+      const { service, uploadIntent, storage, document, enqueue } = setupUpload({ [field]: value });
+      await expect(service.finalize({ uploadIntentId, ...asset })).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        details: undefined,
+      });
+      expect(document.create).toHaveBeenCalledTimes(1);
+      expect(uploadIntent.updateMany).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(storage.remove).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.each([
+    { mismatch: 'missing row', patch: null },
+    { mismatch: 'unexpected owner', patch: asset },
+  ])('rejects an unowned upload with $mismatch', ({ patch }) =>
+    asUser(async () => {
+      const { service, uploadIntent, storage, document, enqueue } = setupUpload(patch);
+      await expect(service.finalize({ uploadIntentId })).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        details: undefined,
+      });
+      expect(document.create).toHaveBeenCalledTimes(1);
+      expect(uploadIntent.updateMany).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(storage.remove).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.each([
+    { name: 'owned', request: asset, owner: asset },
+    { name: 'unowned', request: {}, owner: { ownerResourceId: null, ownerResourceType: null } },
+  ])('seals and consumes an $name upload once across a retry', ({ request, owner }) =>
+    asUser(async () => {
+      const { service, uploadIntent, document, storage, enqueue } = setupUpload();
+      const result = await service.finalize({ uploadIntentId, ...request });
       expect(result).toMatchObject({
-        ...asset,
+        ...owner,
         documentClass: active.documentClass,
+        status: 'REGISTERED',
         scanState: 'PENDING',
+        createdBy: 'user-a',
       });
       expect(result).not.toHaveProperty('objectKey');
+      uploadIntent.findUnique.mockResolvedValue({
+        ...active,
+        state: 'CONSUMED',
+        consumedDocumentId: result.id,
+      });
+      await expect(service.finalize({ uploadIntentId, ...request })).resolves.toEqual(result);
+      expect(document.create).toHaveBeenCalledTimes(1);
+      expect(storage.copyToSealedKey).toHaveBeenCalledTimes(1);
       expect(storage.head).toHaveBeenCalledWith(active.objectKey);
       expect(storage.copyToSealedKey).toHaveBeenCalledWith({
         sourceKey: active.objectKey,
         destinationKey: expect.stringMatching(new RegExp(`^${sealedPrefix}`)),
         ifMatchETag: 'test-etag',
       });
+      expect(storage.remove).toHaveBeenCalledTimes(1);
       expect(storage.remove).toHaveBeenCalledWith(active.objectKey);
       expect(uploadIntent.updateMany).toHaveBeenCalledTimes(1);
       expect(uploadIntent.updateMany).toHaveBeenCalledWith({
@@ -342,9 +473,21 @@ describe('provincial document selection', () => {
           eventName: DOCUMENT_EVENTS.DOCUMENT_UPLOADED,
           aggregateId: result.id,
           organizationId: active.organizationId,
+          payload: expect.objectContaining({
+            ...owner,
+            documentId: result.id,
+            organizationId: active.organizationId,
+            documentClass: active.documentClass,
+            contentType: active.declaredContentType,
+            sizeBytes: active.declaredSizeBytes,
+            filename: active.declaredFilename,
+            uploadedBy: 'user-a',
+            scanState: 'PENDING',
+          }),
         }),
       );
-    }));
+    }),
+  );
 
   const owned = { ...contract, ...asset };
   it.each([
