@@ -330,7 +330,7 @@ export class RfqEvidenceRepository {
     };
   }
 
-  /** A held successor makes even an empty prefix incomplete (null). Only [] means no receipts. */
+  /** A held successor or a scope mismatch makes the chain unavailable (null). Only [] means no receipts. */
   async chainOf(organizationId: string, rfqId: string): Promise<ChainLink[] | null> {
     const where = { organizationId, rfqId };
     // See both tables at the same instant even when a delivery holds or drains a receipt.
@@ -339,11 +339,13 @@ export class RfqEvidenceRepository {
         const pending = await tx.rfqReceiptPending.findFirst({ where, select: { rfqId: true } });
         if (pending !== null) return null;
 
-        return tx.rfqReceiptLink.findMany({
+        const rows = await tx.rfqReceiptLink.findMany({
           where,
           orderBy: { seq: 'asc' },
           take: MAX_CHAIN_LINKS + 1,
           select: {
+            organizationId: true,
+            rfqId: true,
             seq: true,
             quotationId: true,
             revision: true,
@@ -354,6 +356,14 @@ export class RfqEvidenceRepository {
             receipt: true,
           },
         });
+
+        // Dropping a mismatched receipt could present a false head or a broken chain.
+        const links: ChainLink[] = [];
+        for (const { organizationId: owner, rfqId: source, ...link } of rows) {
+          if (owner !== organizationId || source !== rfqId) return null;
+          links.push(link);
+        }
+        return links;
       },
       { isolationLevel: 'RepeatableRead' },
     );
