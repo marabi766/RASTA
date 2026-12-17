@@ -1,10 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { loadProvinceProfile } from '@rasta/config';
+import { z } from 'zod';
 
-import { test, expect, type APIRequestContext, type BrowserContext } from './expect';
+import { test, expect, type APIRequestContext, type BrowserContext, type Page } from './expect';
 
 import { formatMoney } from '../src/lib/format';
-import { ORDER_STATUS_LABELS } from '../src/lib/order-fields';
+import { SUBMISSION_FIELD } from '../src/lib/form-fields';
+import {
+  COMMAND_LABELS,
+  ORDER_COMMANDS,
+  ORDER_STATUS_LABELS,
+  SPINE_LABELS,
+  type OrderCommand,
+  type SpineStatus,
+} from '../src/lib/order-fields';
 import { newCsrfToken, sealSession, SESSION_COOKIE } from '../src/server/session';
 import { actingAccessToken } from '../src/test/session-token';
 import { LAYOUT_ORIGIN, layoutSessionSecret } from './layout/constants';
@@ -68,6 +77,18 @@ test.describe('portal product search', () => {
   });
 });
 
+const gatewayUrl = (path: string): string => {
+  const base = process.env.API_GATEWAY_URL;
+  if (!base) throw new Error('The live portal browser test requires API_GATEWAY_URL');
+  return `${base.replace(/\/+$/, '')}${path}`;
+};
+
+const headers = (token: string, key?: string): Record<string, string> => ({
+  authorization: `Bearer ${token}`,
+  'content-type': 'application/json',
+  ...(key ? { 'idempotency-key': key } : {}),
+});
+
 /**
  * Placing an order through the live stack (EXP-003), and who can see it.
  *
@@ -75,9 +96,8 @@ test.describe('portal product search', () => {
  *
  * CI starts marketplace-service with `MARKETPLACE_TEMPORAL_ENABLED=false`
  * (ADR-039's explicit no-Temporal mode), so no saga runs: an order stays
- * `PENDING`, nothing is held, and economic-service is not in this stack. The
- * suite never confirms receipt, never settles — `e2e/README.md`: no browser test
- * may start money moving.
+ * `PENDING` and nothing is held. The receipt test below uses a separate
+ * marketplace fixture with no corresponding economic transaction.
  *
  * ## The data
  *
@@ -118,18 +138,6 @@ test.describe('placing an order through the live stack', () => {
   const UNIT_PRICE = 8_900_000n;
   const BUYER = 'ORG-DEH-0001';
   const SUPPLIER = 'ORG-DEH-0002';
-
-  const gatewayUrl = (path: string): string => {
-    const base = process.env.API_GATEWAY_URL;
-    if (!base) throw new Error('The live portal browser test requires API_GATEWAY_URL');
-    return `${base.replace(/\/+$/, '')}${path}`;
-  };
-
-  const headers = (token: string, key?: string) => ({
-    authorization: `Bearer ${token}`,
-    'content-type': 'application/json',
-    ...(key ? { 'idempotency-key': key } : {}),
-  });
 
   interface OrderBody {
     id: string;
@@ -393,5 +401,201 @@ test.describe('placing an order through the live stack', () => {
     expect(answer).toMatchObject({ status: 422, code: 'BUSINESS_RULE_VIOLATION' });
     expect(answer.message).toBe('An organization cannot order from itself');
     await context.close();
+  });
+});
+
+/**
+ * The provincial browser job loads marketplace-returns.sql after the catalogue seed
+ * and starts marketplace with Temporal disabled (ADR-039). One fresh order per job.
+ * Never use a placed order or run this against a stack that can settle it.
+ */
+test.describe('direct parts order through receipt', () => {
+  test.skip(
+    process.env.WEB_LIVE_STACK_E2E !== 'true' ||
+      process.env.WEB_LIVE_STACK_E2E_RETURNS !== 'true' ||
+      process.env.RASTA_PROVINCIAL_E2E !== 'true',
+    'requires the provincial browser job with its disposable marketplace fixtures',
+  );
+  test.describe.configure({ retries: 0 });
+
+  const id = 'ORD_01JE2ERECE1PT0000000000001';
+  const apiPath = `/v1/orders/${id}`;
+  const trackingReference = 'E2E-HOSE-001';
+  const steps = [
+    {
+      from: 'FUNDS_HELD',
+      command: 'CONFIRM',
+      path: 'confirm',
+      success: 'سفارش پذیرفته شد.',
+      to: 'CONFIRMED',
+      milestone: 'confirmedAt',
+    },
+    {
+      from: 'CONFIRMED',
+      command: 'FULFILL',
+      path: 'fulfill',
+      success: 'تحویل ثبت شد.',
+      to: 'AWAITING_RECEIPT_CONFIRMATION',
+      milestone: 'fulfilledAt',
+    },
+    {
+      from: 'AWAITING_RECEIPT_CONFIRMATION',
+      command: 'CONFIRM_RECEIPT',
+      path: 'confirm-receipt',
+      success: 'دریافت تأیید شد.',
+      to: 'RECEIPT_CONFIRMED',
+      milestone: 'receiptConfirmedAt',
+    },
+  ] as const;
+
+  // Project only the fixture identity and transition evidence. In particular,
+  // never compare or report entire authenticated replies, proofs or form keys.
+  const snapshot = z.object({
+    id: z.literal(id),
+    buyerOrganizationId: z.literal('ORG-DEH-0002'),
+    supplierOrganizationId: z.literal('ORG-DEH-0001'),
+    totalAmountMinor: z.literal('4800000'),
+    currency: z.literal('IRR'),
+    economicTransactionId: z.literal('TXN_E2E_RECEIPT_ONLY'),
+    economicSettlementId: z.null(),
+    completedAt: z.null(),
+    status: z.string(),
+    confirmedAt: z.iso.datetime().nullable(),
+    fulfilledAt: z.iso.datetime().nullable(),
+    receiptConfirmedAt: z.iso.datetime().nullable(),
+  });
+  const detail = snapshot.extend({
+    trackingReference: z.string().optional(),
+    lines: z.tuple([z.object({ offerId: z.literal('OFR_SEED_HOSE_D1'), quantity: z.literal(1) })]),
+  });
+
+  async function checkControls(
+    page: Page,
+    stage: SpineStatus,
+    allowed: readonly OrderCommand[],
+  ): Promise<void> {
+    await page.goto(`/orders/${id}`);
+    const main = page.getByRole('main');
+    await expect(main.getByText(/پلتفرم به هیچ بانک یا درگاه واقعی متصل نیست/)).toBeVisible();
+    await expect(
+      main.getByRole('list', { name: 'مراحل سفارش' }).locator('[aria-current="step"]'),
+    ).toContainText(SPINE_LABELS[stage]);
+    for (const command of ORDER_COMMANDS) {
+      const label = { name: COMMAND_LABELS[command], exact: true };
+      const form = main.getByRole('form', label);
+      if (allowed.includes(command)) {
+        await expect(form).toBeVisible();
+        await expect(form.getByRole('button', label)).toBeEnabled();
+      } else {
+        await expect(form).toHaveCount(0);
+        await expect(main.getByRole('button', label)).toHaveCount(0);
+      }
+    }
+  }
+
+  test('supplier accepts and dispatches once, buyer confirms receipt once without settlement', async ({
+    browser,
+    context,
+    page: buyerPage,
+    request,
+  }) => {
+    test.setTimeout(90_000);
+    expect(loadProvinceProfile().provinceId).toBe('ci-live-fixture');
+    expect(gatewayUrl('')).toBe('http://localhost:3000');
+    // CI sets this on marketplace-service itself, not on the browser runner.
+    if (!process.env.CI || process.env.MARKETPLACE_TEMPORAL_ENABLED !== undefined) {
+      expect(process.env.MARKETPLACE_TEMPORAL_ENABLED).toBe('false');
+    }
+
+    const buyer = await installLiveSession(context, 'orgAdminB');
+    expect(buyer.organizationId).toBe('ORG-DEH-0002');
+    const disclosure = await request.get(gatewayUrl('/v1/wallets/provider/disclosure'), {
+      headers: headers(buyer.accessToken),
+    });
+    expect(disclosure.status()).toBe(200);
+    z.object({ simulated: z.literal(true) }).parse(await disclosure.json());
+
+    async function readOrder(): Promise<z.infer<typeof detail>> {
+      const response = await request.get(gatewayUrl(apiPath), {
+        headers: headers(buyer.accessToken),
+      });
+      expect(response.status()).toBe(200);
+      return detail.parse(await response.json());
+    }
+
+    let before = await readOrder();
+    expect(before).toMatchObject({
+      status: 'FUNDS_HELD',
+      confirmedAt: null,
+      fulfilledAt: null,
+      receiptConfirmedAt: null,
+    });
+
+    const supplierContext = await browser.newContext({
+      locale: 'fa-IR',
+      timezoneId: 'Asia/Tehran',
+    });
+    try {
+      const supplier = await installLiveSession(supplierContext, 'orgAdmin');
+      expect(supplier.organizationId).toBe('ORG-DEH-0001');
+      const supplierPage = await supplierContext.newPage();
+
+      for (const { from, command, path, success, to, milestone } of steps) {
+        const receipt = command === 'CONFIRM_RECEIPT';
+        await checkControls(supplierPage, from, receipt ? [] : [command]);
+        await checkControls(
+          buyerPage,
+          from,
+          receipt ? ['CONFIRM_RECEIPT', 'RAISE_DISPUTE', 'CANCEL'] : ['RAISE_DISPUTE', 'CANCEL'],
+        );
+
+        const url = gatewayUrl(`${apiPath}/${path}`);
+        const data = command === 'FULFILL' ? { trackingReference } : {};
+        const other = receipt ? supplier : buyer;
+        const denied = await request.post(url, {
+          headers: headers(other.accessToken, `e2e-${randomUUID()}`),
+          data,
+        });
+        expect(denied.status()).toBe(403);
+        expect(await readOrder()).toEqual(before);
+
+        const page = receipt ? buyerPage : supplierPage;
+        const label = { name: COMMAND_LABELS[command], exact: true };
+        const form = page.getByRole('form', label);
+        const key = await form.locator(`input[name="${SUBMISSION_FIELD}"]`).inputValue();
+        if (command === 'FULFILL') {
+          await form.getByRole('textbox', { name: /کد رهگیری ارسال/ }).fill(trackingReference);
+        }
+        if (receipt) {
+          await expect(page.getByText(trackingReference, { exact: true })).toBeVisible();
+          await expect(form).toContainText('اجازهٔ تسویه با فروشنده');
+          await form.getByRole('checkbox', { name: 'می‌دانم این اقدام بازگشت‌پذیر نیست.' }).check();
+        }
+        await form.getByRole('button', label).click();
+        await expect(page.getByText(success, { exact: true })).toBeVisible();
+
+        const persisted = await readOrder();
+        expect(persisted).toEqual({
+          ...before,
+          status: to,
+          [milestone]: expect.any(String),
+          ...(command === 'FULFILL' ? { trackingReference } : {}),
+        });
+
+        // Replay the actual portal submission. A new key would only test a stale
+        // transition. The reply and a fresh GET must retain the original timestamps.
+        const actor = receipt ? buyer : supplier;
+        const replay = await request.post(url, { headers: headers(actor.accessToken, key), data });
+        expect(replay.status()).toBe(200);
+        expect(snapshot.parse(await replay.json())).toEqual(snapshot.parse(persisted));
+        expect(await readOrder()).toEqual(persisted);
+        before = persisted;
+      }
+
+      await checkControls(buyerPage, 'RECEIPT_CONFIRMED', ['RAISE_DISPUTE']);
+      await checkControls(supplierPage, 'RECEIPT_CONFIRMED', []);
+    } finally {
+      await supplierContext.close();
+    }
   });
 });
