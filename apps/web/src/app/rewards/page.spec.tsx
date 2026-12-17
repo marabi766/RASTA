@@ -137,9 +137,10 @@ const grant = {
   currency: 'IRR',
 };
 const secondGrant = { ...grant, id: 'private-grant-2' };
+const rewardId = (index: number): string => 'RWD_' + String(index).padStart(26, '0');
 const purchaseGrant = {
   ...grant,
-  id: 'private-purchase-grant',
+  id: rewardId(500),
   triggerEvent: 'ORDER_COMPLETED',
   sourceReference: 'private-order-reference',
   points: 1200,
@@ -147,7 +148,6 @@ const purchaseGrant = {
   journalId: null,
   creditAmountMinor: '0',
 };
-const rewardId = (index: number): string => 'RWD_' + String(index).padStart(26, '0');
 const recentWindow = Array.from({ length: 25 }, (_, index) => ({
   ...grant,
   id: rewardId(26 - index),
@@ -183,6 +183,7 @@ function answer(
     if (
       String(url) === rewardsUrl ||
       String(url) === purchasesUrl ||
+      String(url).startsWith(rewardsUrl + '/purchase?grantId=') ||
       String(url) === expandedPurchasesUrl ||
       String(url).startsWith(expandedPurchasesUrl + '&cursor=') ||
       String(url) === expandedUrl ||
@@ -465,6 +466,15 @@ const singlePurchase = {
   orderCount: 1,
 };
 
+function detailToken(html: string): string {
+  const match = html.match(/href="([^"]*[?&](?:amp;)?detail=[^"]+)"/);
+  if (!match?.[1]) throw new Error('Missing purchase link');
+  const url = new URL(match[1].replaceAll('&amp;', '&'), 'http://portal.test');
+  const token = url.searchParams.get('detail');
+  if (!token) throw new Error('Missing detail token');
+  return token;
+}
+
 it('resets the cursor on filter changes and keeps purchases scoped through expansion and continuation', async () => {
   const session = member();
   const ctx = pageContext(session);
@@ -540,6 +550,50 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
       'ORG-A',
     ]);
   }
+  const grants = [
+    {
+      ...owner,
+      id: rewardId(101),
+      points: 1,
+      triggerEvent: purchaseGrant.triggerEvent,
+      grantedAt: olderGrant.grantedAt,
+    },
+    {
+      ...owner,
+      id: rewardId(1),
+      points: 47,
+      triggerEvent: purchaseGrant.triggerEvent,
+      grantedAt: asOf,
+    },
+  ];
+  answer({ ...owner, totalPoints: 1234, grossPoints: 48, grants });
+  for (const [html, query, id] of [
+    [first, expanded, rewardId(101)],
+    [last, continued, rewardId(1)],
+  ] as const) {
+    const detail = detailToken(html);
+    expect(html).toContain(link({ ...query, detail }));
+    expect(
+      JSON.stringify(JSON.parse(Buffer.from(detail.split('.')[0] ?? '', 'base64url').toString())),
+    ).not.toContain('private-');
+    const page = await render({ ctx, ...query, detail });
+    expect(gateway.mock.calls.map(([url]) => String(url))).toContain(
+      rewardsUrl + '/purchase?grantId=' + id,
+    );
+    expect(page).toContain(link(query));
+    expect(page).toContain('بازگشت به سابقهٔ خریدها');
+    expect(page).toMatch(/جمع ناخالص امتیازهای این خرید.*۴۸ امتیاز.*۱ امتیاز.*۴۷ امتیاز/);
+    expect(page).toContain('>۱٬۲۳۴</dd>');
+    expectNotDisclosed(page, [
+      'private-',
+      'جمع این خرید در این صفحه',
+      '۱۴۷',
+      'USR-A',
+      'ORG-A',
+      'IRR',
+      id,
+    ]);
+  }
   answer({ balance, rewards: [grant] });
   expect(await render()).toContain('ثبت کارکرد');
   expect(
@@ -553,6 +607,49 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
     expandedPurchasesUrl + '&cursor=' + continued.cursor,
     rewardsUrl,
   ]);
+});
+
+it('rejects invalid purchase links, mismatched owners, missing anchors and inexact totals', async () => {
+  const session = member();
+  const query = { ctx: pageContext(session), history: 'purchases' };
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary: singlePurchase });
+  const detail = detailToken(await render(query));
+  gateway.mockClear();
+  for (const token of [detail + 'x', [detail, detail], purchaseGrant.sourceReference]) {
+    expect(await fetchMyRewards(session, false, undefined, query.history, token)).toEqual({
+      kind: 'INVALID_HISTORY',
+    });
+  }
+  expect(
+    await fetchMyRewards(
+      { ...session, csrfToken: 'different-session' },
+      false,
+      undefined,
+      query.history,
+      detail,
+    ),
+  ).toEqual({ kind: 'INVALID_HISTORY' });
+  expect(gateway).not.toHaveBeenCalled();
+  const { id, triggerEvent, points, grantedAt } = purchaseGrant;
+  const row = { ...owner, id, triggerEvent, points, grantedAt };
+  for (const change of [
+    { userId: 'USR-B' },
+    { grants: [{ ...row, organizationId: 'ORG-B' }] },
+    { grants: [{ ...row, id: rewardId(1) }] },
+    { grants: [row, row], grossPoints: 2400 },
+    { grants: [{ ...row, triggerEvent: grant.triggerEvent }] },
+    { grossPoints: 1201 },
+    { grants: [{ ...row, sourceReference: purchaseGrant.sourceReference }] },
+  ]) {
+    answer({ ...owner, totalPoints: 1234, grossPoints: 1200, grants: [row], ...change });
+    const page = await render({ ...query, detail });
+    expect(page).toContain('دریافت امتیازها ممکن نشد');
+    expectNotDisclosed(page, ['private-', '۱٬۲۰۰', '۱٬۲۳۴', 'ORG-B', 'USR-B']);
+  }
+  answer({ message: 'private-error' }, 400);
+  const denied = await render({ ...query, detail });
+  expect(denied).toContain('بازگشت به امتیازهای اخیر');
+  expectNotDisclosed(denied, ['private-', detail, id]);
 });
 
 it('keeps the overall balance and a way to clear an empty purchase history', async () => {

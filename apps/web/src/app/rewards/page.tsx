@@ -31,18 +31,27 @@ function points(value: number): string {
   return toPersianDigits(groupDigits(String(value)));
 }
 
-function PurchaseHistory({ groups }: { groups: PurchaseGroup[] }): React.JSX.Element {
+function PurchaseHistory({
+  groups,
+  detail,
+  detailHref,
+}: {
+  groups: PurchaseGroup[];
+  detail: boolean;
+  detailHref: (token: string) => string;
+}): React.JSX.Element {
   return (
     <>
       <p className="mb-3 text-sm text-content-muted">
-        پاداش‌های هر خرید در این صفحه با هم جمع شده‌اند. ممکن است بخشی از پاداش‌های همان خرید در
-        صفحهٔ دیگری باشد.
+        {detail
+          ? 'همهٔ پاداش‌های این خرید از تمام صفحه‌های سابقه در این جمع آمده‌اند. موجودی فعلی شما جداگانه نمایش داده می‌شود.'
+          : 'پاداش‌های هر خرید در این صفحه با هم جمع شده‌اند. ممکن است بخشی از پاداش‌های همان خرید در صفحهٔ دیگری باشد.'}
       </p>
       <ol className="space-y-3">
-        {groups.map(({ subtotal, grants }, index) => (
+        {groups.map(({ subtotal, grants, detailToken }, index) => (
           <li key={index} className="rounded-lg border border-border bg-surface-base p-4">
             <h3 className="flex flex-wrap items-center justify-between gap-2 font-medium">
-              <span>جمع این خرید در این صفحه</span>
+              <span>{detail ? 'جمع ناخالص امتیازهای این خرید' : 'جمع این خرید در این صفحه'}</span>
               <strong className="tabular-nums">{points(subtotal)} امتیاز</strong>
             </h3>
             <ul className="mt-3 divide-y divide-border border-t border-border">
@@ -58,6 +67,11 @@ function PurchaseHistory({ groups }: { groups: PurchaseGroup[] }): React.JSX.Ele
                 </li>
               ))}
             </ul>
+            {detailToken && (
+              <ButtonLink href={detailHref(detailToken)} tone="quiet">
+                همهٔ پاداش‌های این خرید
+              </ButtonLink>
+            )}
           </li>
         ))}
       </ol>
@@ -240,17 +254,20 @@ export default async function RewardsPage({
   const params = await pageParams(session, searchParams);
   const expanded = params.limit === String(EXPANDED_GRANT_LIMIT);
   const purchases = params.history === PURCHASE_HISTORY;
-  const historyHref = (expand: boolean, cursor?: string): string =>
+  const detail = params.detail !== undefined;
+  const returnCursor = typeof params.cursor === 'string' ? params.cursor : undefined;
+  const historyHref = (expand: boolean, cursor?: string, token?: string): string =>
     pageHref(session, '/rewards#recent-grants', {
       history: purchases ? PURCHASE_HISTORY : undefined,
       limit: expand ? String(EXPANDED_GRANT_LIMIT) : undefined,
       cursor,
+      detail: token,
     });
   const toggleHistoryHref = pageHref(session, '/rewards#recent-grants', {
     history: purchases ? undefined : PURCHASE_HISTORY,
   });
   const [result, participation, recognition] = await Promise.all([
-    fetchMyRewards(session, expanded, params.cursor, params.history),
+    fetchMyRewards(session, expanded, params.cursor, params.history, params.detail),
     fetchMyParticipation(session),
     fetchMyRecognition(session),
   ]);
@@ -302,26 +319,36 @@ export default async function RewardsPage({
             <Section
               headingId="recent-grants"
               title={
-                purchases
-                  ? 'امتیاز خریدهای تکمیل‌شده'
-                  : params.cursor
-                    ? 'امتیازهای پیشین'
-                    : 'امتیازهای اخیر'
+                detail
+                  ? 'جزئیات امتیازهای خرید'
+                  : purchases
+                    ? 'امتیاز خریدهای تکمیل‌شده'
+                    : params.cursor
+                      ? 'امتیازهای پیشین'
+                      : 'امتیازهای اخیر'
               }
               actions={
                 <div className="flex flex-wrap gap-2">
-                  <ButtonLink href={toggleHistoryHref} tone="quiet">
-                    {purchases ? 'نمایش همهٔ امتیازها' : 'فقط خریدهای تکمیل‌شده'}
-                  </ButtonLink>
-                  {expanded ? (
-                    <ButtonLink href={historyHref(false)} tone="quiet">
-                      نمایش فقط {points(RECENT_GRANT_LIMIT)} مورد اخیر
+                  {detail ? (
+                    <ButtonLink href={historyHref(expanded, returnCursor)} tone="quiet">
+                      بازگشت به سابقهٔ خریدها
                     </ButtonLink>
-                  ) : result.data.nextCursor ? (
-                    <ButtonLink href={historyHref(true)} tone="quiet">
-                      نمایش تا {points(EXPANDED_GRANT_LIMIT)} مورد اخیر
-                    </ButtonLink>
-                  ) : null}
+                  ) : (
+                    <>
+                      <ButtonLink href={toggleHistoryHref} tone="quiet">
+                        {purchases ? 'نمایش همهٔ امتیازها' : 'فقط خریدهای تکمیل‌شده'}
+                      </ButtonLink>
+                      {expanded ? (
+                        <ButtonLink href={historyHref(false)} tone="quiet">
+                          نمایش فقط {points(RECENT_GRANT_LIMIT)} مورد اخیر
+                        </ButtonLink>
+                      ) : result.data.nextCursor ? (
+                        <ButtonLink href={historyHref(true)} tone="quiet">
+                          نمایش تا {points(EXPANDED_GRANT_LIMIT)} مورد اخیر
+                        </ButtonLink>
+                      ) : null}
+                    </>
+                  )}
                 </div>
               }
             >
@@ -350,7 +377,11 @@ export default async function RewardsPage({
               {result.data.rewards.length === 0 ? (
                 <EmptyState title="در این فهرست امتیازی برای نمایش وجود ندارد" />
               ) : result.data.purchaseGroups ? (
-                <PurchaseHistory groups={result.data.purchaseGroups} />
+                <PurchaseHistory
+                  groups={result.data.purchaseGroups}
+                  detail={detail}
+                  detailHref={(token) => historyHref(expanded, returnCursor, token)}
+                />
               ) : (
                 <ol className="divide-y divide-border">
                   {result.data.rewards.map(({ points: value, grantedAt, triggerEvent }, index) => (
@@ -399,7 +430,8 @@ export default async function RewardsPage({
                 expanded || purchases
                   ? historyHref(
                       expanded,
-                      typeof params.cursor === 'string' ? params.cursor : undefined,
+                      returnCursor,
+                      typeof params.detail === 'string' ? params.detail : undefined,
                     )
                   : '/rewards'
               }
