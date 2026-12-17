@@ -1,12 +1,18 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { quotationRevisedPayloadSchema, quotationSubmittedPayloadSchema } from '@rasta/contracts';
-import { runWithContext } from '@rasta/nest-common';
+import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import request from 'supertest';
+import { ulid } from 'ulid';
 import { ProcurementAccess } from '../src/access/access';
 import type { ProcurementEnv } from '../src/config/env';
 import { EventPublisher } from '../src/events/publisher';
+import { PolicyRepository } from '../src/policy/policy.repository';
+import { PurchaseOrderPolicies } from '../src/policy/policy.service';
+import { WORKFLOW } from '../src/policy/policy.state-machine';
 import { RfqEvidenceClient } from '../src/rfq/rfq-evidence.client';
 import {
+  type ApprovalRequestPreview,
+  withBuyerApprovalRequestPreview,
   withBuyerApprovalTerms,
   withBuyerSelection,
 } from '../src/purchase-order/selection-command';
@@ -17,8 +23,44 @@ import { RfqRepository } from '../src/rfq/rfq.repository';
 import type { SupplierStandingSource } from '../src/rfq/supplier-standing.client';
 import { ENV, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from '../src/tokens';
 import { actor, bearer, client, key } from './api-helpers';
-import { cleanup, databaseUrl, ownerDatabaseUrl } from './helpers';
+import { cleanup, databaseUrl, newOrganizationId, ownerDatabaseUrl } from './helpers';
 import { HOUR, startRfqApi } from './rfq-helpers';
+
+const winningAmount = '45035996273704965';
+
+function activePolicy(organizationId: string, policyVersion: number) {
+  const author = { userId: 'USR-AUTHOR', issuer: 'realm', subject: 'author' };
+  const above = String(BigInt(winningAmount) + 1n);
+  const step = {
+    authorityOrganizationId: organizationId,
+    role: 'ORGANIZATION_ADMIN',
+    label: 'بررسی سفارش',
+  };
+  return {
+    organizationId,
+    workflowKey: WORKFLOW,
+    id: 'POP_' + ulid(),
+    policyVersion,
+    version: 3,
+    authorOrganizationId: newOrganizationId(),
+    authorRole: 'UNION_ADMIN',
+    author,
+    submittedBy: author,
+    decidedBy: { userId: 'USR-DECIDER', issuer: 'realm', subject: 'decider' },
+    createdAt: new Date(0),
+    submittedAt: new Date(1),
+    decidedAt: new Date(2),
+    active: true,
+    status: 'ACTIVE',
+    hierarchyVersion: 1n,
+    steps: [
+      { ...step, maxAmountMinor: winningAmount },
+      { ...step, minAmountMinor: winningAmount },
+      { ...step, minAmountMinor: above },
+      { ...step, maxAmountMinor: above },
+    ],
+  };
+}
 
 it('binds only a distinct selector to complete locked evidence without issuing an order', async () => {
   databaseUrl();
@@ -290,42 +332,41 @@ it('binds only a distinct selector to complete locked evidence without issuing a
     expect(await events()).toBe(before);
 
     const priced = jest.fn();
+    const selector = (tenant = organizationId): RequestContext => ({
+      requestId: key(),
+      correlationId: key(),
+      startedAt: 0,
+      authType: 'USER',
+      organizationId: tenant,
+      organizationIds: [tenant],
+      roles,
+      userId: 'U5',
+      platformUserId: true,
+      issuer: env.OIDC_ISSUER_URL,
+      subject: 'selector',
+    });
     const price = () =>
-      runWithContext(
-        {
-          requestId: key(),
-          correlationId: key(),
-          startedAt: 0,
-          authType: 'USER',
-          organizationId,
-          organizationIds: [organizationId],
-          roles,
-          userId: 'U5',
-          platformUserId: true,
-          issuer: env.OIDC_ISSUER_URL,
-          subject: 'selector',
-        },
-        () =>
-          withBuyerApprovalTerms(
-            deps,
-            id,
-            { expectedVersion: evaluated.version, quotationId },
-            async (tx, terms) => {
-              priced();
-              expect(tx).not.toBe(api.prisma.client);
-              expect(Object.isFrozen(terms)).toBe(true);
-              expect(terms).toMatchObject({
-                organizationId,
-                rfqId: id,
-                quotationId,
-                supplierOrganizationId,
-                revision: 2,
-                quantity: 5,
-                unitPriceMinor,
-                amountMinor: '45035996273704965',
-              });
-            },
-          ),
+      runWithContext(selector(), () =>
+        withBuyerApprovalTerms(
+          deps,
+          id,
+          { expectedVersion: evaluated.version, quotationId },
+          async (tx, terms) => {
+            priced();
+            expect(tx).not.toBe(api.prisma.client);
+            expect(Object.isFrozen(terms)).toBe(true);
+            expect(terms).toMatchObject({
+              organizationId,
+              rfqId: id,
+              quotationId,
+              supplierOrganizationId,
+              revision: 2,
+              quantity: 5,
+              unitPriceMinor,
+              amountMinor: winningAmount,
+            });
+          },
+        ),
       );
     const chain = jest.spyOn(deps.evidence, 'fetchChain');
     chain.mockResolvedValueOnce({
@@ -356,6 +397,77 @@ it('binds only a distinct selector to complete locked evidence without issuing a
       })),
     );
     expect(await events()).toBe(before + 3);
+
+    const policyRepository = api.get(PolicyRepository);
+    const policies = new PurchaseOrderPolicies(deps.access, { withinVersion: async () => 1 }, env);
+    const initial = activePolicy(organizationId, 1);
+    const replacement = activePolicy(organizationId, 2);
+    await runWithContext(selector(), async () => {
+      await api.prisma.client.purchaseOrderPolicy.create({ data: initial });
+    });
+    const inspect = jest.fn(async ({ terms, policy, steps }: ApprovalRequestPreview) => {
+      expect(terms).toMatchObject({
+        organizationId,
+        rfqId: id,
+        quotationId,
+        supplierOrganizationId,
+        revision: 2,
+        quantity: 5,
+        unitPriceMinor,
+        amountMinor: winningAmount,
+      });
+      expect(policy).toMatchObject({ organizationId, policyId: replacement.id, policyVersion: 2 });
+      expect(policy.steps).toHaveLength(4);
+      expect(steps.map((step) => step.stepOrder)).toEqual([2, 4]);
+      // A separate connection cannot replace the policy until inspection finishes.
+      const slot = JSON.stringify([WORKFLOW, organizationId]);
+      const [probe] = await api.prisma.client.$queryRaw<
+        { acquired: boolean }[]
+      >`SELECT pg_try_advisory_xact_lock(hashtextextended(${slot}, 0)) AS acquired`;
+      expect(probe?.acquired).toBe(false);
+    });
+    const preview = (tenant = organizationId) =>
+      runWithContext(selector(tenant), () =>
+        withBuyerApprovalRequestPreview(
+          { ...deps, policyRepository, policies },
+          id,
+          { expectedVersion: evaluated.version, quotationId },
+          inspect,
+        ),
+      );
+    await expect(preview(supplierOrganizationId)).rejects.toMatchObject({ status: 404 });
+    expect(await events()).toBe(before + 3);
+
+    // Commit a competing replacement after the winner is locked, before binding the policy.
+    const lock = policyRepository.lock.bind(policyRepository);
+    jest.spyOn(policyRepository, 'lock').mockImplementationOnce(async (tx, org, prior) => {
+      await api.prisma.transaction(async (writer) => {
+        await lock(writer, organizationId, null);
+        const retired = await writer.purchaseOrderPolicy.updateMany({
+          where: { organizationId, workflowKey: WORKFLOW, id: initial.id, active: true },
+          data: { status: 'RETIRED', active: null, version: { increment: 1 } },
+        });
+        expect(retired.count).toBe(1);
+        await writer.purchaseOrderPolicy.create({ data: replacement });
+      });
+      await lock(tx, org, prior);
+    });
+    await expect(preview()).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+    expect(inspect).not.toHaveBeenCalled();
+    await expect(preview()).resolves.toBeUndefined();
+    expect(inspect).toHaveBeenCalledTimes(1);
+
+    // Only the two price accesses survive. No approval or order event or RFQ transition.
+    expect(await events()).toBe(before + 5);
+    expect((await h.events(organizationId, 'QUOTATION_ACCESSED')).slice(-2)).toStrictEqual(
+      [0, 1].map(() => ({
+        organizationId,
+        rfqId: id,
+        action: 'READ_BUYER_QUOTATIONS',
+        outcome: 'READ',
+        accessedAt: expect.any(String),
+      })),
+    );
     expect((await first.rfq(id).expect(200)).body).toMatchObject({
       status: 'EVALUATED',
       version: evaluated.version,

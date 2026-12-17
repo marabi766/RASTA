@@ -15,8 +15,14 @@ import { bindSelection, type SelectionBinding, type SelectionEvidence } from './
 import { EventPublisher } from '../events/publisher';
 import { lockOpeningRows, openingSnapshot, verifyEnvelopes } from '../quotation/opening';
 import { checkReceipts, assertLocalReceipts } from '../quotation/receipt-check';
+import { WORKFLOW } from '../policy/policy.state-machine';
 import type { ApprovalTerms } from './approval-terms';
-import { withBuyerApprovalTerms, withBuyerSelection } from './selection-command';
+import {
+  withBuyerApprovalRequestPreview,
+  type ApprovalRequestPreview,
+  withBuyerApprovalTerms,
+  withBuyerSelection,
+} from './selection-command';
 
 jest.mock('../quotation/opening', () => ({
   ...jest.requireActual<typeof import('../quotation/opening')>('../quotation/opening'),
@@ -959,8 +965,108 @@ describe('internal buyer approval terms', () => {
         withBuyerApprovalTerms(deps, rfqId, command, consume),
       );
     }
-    return { ...f, execute, consume, enqueue, audit };
+    return { ...f, deps, execute, consume, enqueue, audit };
   }
+
+  async function previewFixture() {
+    const f = await setup();
+    const policyId = 'POP_01J00000000000000000000001';
+    const policyVersion = 2;
+    const step = {
+      authorityOrganizationId: organizationId,
+      role: 'ORGANIZATION_ADMIN',
+      label: 'بررسی سفارش',
+    };
+    const above = String(BigInt(amountMinor) + 1n);
+    const policy = Object.freeze({
+      organizationId,
+      workflowKey: WORKFLOW,
+      policyId,
+      policyVersion,
+      hierarchyVersion: 1,
+      steps: [
+        { ...step, stepOrder: 1, maxAmountMinor: amountMinor },
+        { ...step, stepOrder: 2, minAmountMinor: amountMinor },
+        { ...step, stepOrder: 3, minAmountMinor: above },
+        { ...step, stepOrder: 4, maxAmountMinor: above },
+      ],
+    });
+    const active = jest.fn().mockResolvedValue({ view: { id: policyId }, policyVersion });
+    const lock = jest.fn().mockResolvedValue(undefined);
+    const snapshot = jest.fn().mockResolvedValue(policy);
+    const inspect = jest.fn(async (_preview: ApprovalRequestPreview): Promise<void> => {});
+    const preview = (command: unknown = choice, context: Partial<typeof buyer> = {}) =>
+      runWithContext({ ...buyer, ...context }, () =>
+        withBuyerApprovalRequestPreview(
+          { ...f.deps, policyRepository: { active, lock }, policies: { snapshot } },
+          rfqId,
+          command,
+          inspect,
+        ),
+      );
+    return { ...f, preview, inspect, policy, active, snapshot, lock };
+  }
+
+  it('previews the exact winning total against the locked policy, preserving step numbers', async () => {
+    const f = await previewFixture();
+    await expect(f.preview()).resolves.toBeUndefined();
+    expect(f.active.mock.calls).toEqual([
+      [f.deps.prisma.client, organizationId],
+      [f.writer, organizationId],
+    ]);
+    expect(f.lock).toHaveBeenCalledWith(f.writer, organizationId, null);
+    expect(f.inspect).toHaveBeenCalledTimes(1);
+    const [preview] = f.inspect.mock.calls[0]!;
+    expect(preview.policy).toBe(f.policy);
+    expect(preview.terms).toMatchObject({ organizationId, quotationId: first.id, amountMinor });
+    expect(preview.steps.map((step) => step.stepOrder)).toEqual([2, 4]);
+    expect([preview, preview.terms, preview.steps].every(Object.isFrozen)).toBe(true);
+    expect(f.enqueue).toHaveBeenCalledTimes(1);
+    expect(f.enqueue.mock.calls[0]![1].payload).toMatchObject({ outcome: 'READ' });
+  });
+
+  it('rejects foreign RFQs and injected prices before reading policy or opening the bid', async () => {
+    const f = await previewFixture();
+    const foreign = first.supplierOrganizationId;
+    await expect(
+      f.preview(choice, { organizationId: foreign, organizationIds: [foreign] }),
+    ).rejects.toMatchObject({ status: 404 });
+    await expect(f.preview({ ...choice, amountMinor: '1' })).rejects.toMatchObject({ status: 400 });
+    expect(f.active).not.toHaveBeenCalled();
+    expect(verifyEnvelopes).not.toHaveBeenCalled();
+    expect(f.inspect).not.toHaveBeenCalled();
+  });
+
+  it('refuses a replacement under lock and retains the price access audit', async () => {
+    const f = await previewFixture();
+    f.active.mockResolvedValueOnce({ view: { id: f.policy.policyId }, policyVersion: 1 });
+    await expect(f.preview()).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+    expect(f.inspect).not.toHaveBeenCalled();
+    expect(f.enqueue.mock.calls[1]![1].payload).toMatchObject({ outcome: 'READ' });
+  });
+
+  it('fails closed when no step covers the winning amount', async () => {
+    const f = await previewFixture();
+    f.snapshot.mockResolvedValueOnce({ ...f.policy, steps: f.policy.steps.slice(0, 1) });
+    await expect(f.preview()).rejects.toMatchObject({
+      status: 422,
+      details: [{ path: 'purchaseOrder', code: 'APPROVAL_POLICY_REQUIRED' }],
+    });
+    expect(f.inspect).not.toHaveBeenCalled();
+  });
+
+  it('withholds the preview when buyer authority expires during the policy lock', async () => {
+    const f = await previewFixture();
+    f.lock.mockImplementationOnce(async () => {
+      jest
+        .spyOn(f.clock, 'now')
+        .mockResolvedValueOnce(
+          new Date(rfq.updatedAt.getTime() + f.env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS + 1),
+        );
+    });
+    await expect(f.preview()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    expect(f.inspect).not.toHaveBeenCalled();
+  });
 
   it('rechecks the complete opening under lock, decrypts only the winner and records a price-free read', async () => {
     const f = await setup();

@@ -32,6 +32,10 @@ import {
   type SupplierStandingSource,
   withStandingAudit,
 } from '../rfq/supplier-standing.client';
+import type { PolicySnapshot } from '../policy/policy.state-machine';
+import { ruleRefusal } from '../shared/refusal';
+import { applicableApprovalSteps } from './approval-actors';
+import { prepareApprovalPolicy } from './approval-policy';
 import { bindApprovalTerms, type ApprovalTerms } from './approval-terms';
 import { bindLockedSelection, type SelectionBinding } from './selection';
 
@@ -313,6 +317,19 @@ export async function withBuyerApprovalTerms(
   consume: (tx: ExtendedPrismaClient, terms: ApprovalTerms) => Promise<void>,
 ): Promise<void> {
   const selection = await prepareSelection(deps, rfqId, command);
+  await withPreparedApprovalTerms(deps, selection, consume);
+}
+
+async function withPreparedApprovalTerms(
+  deps: ApprovalDependencies,
+  selection: PreparedSelection,
+  consume: (
+    tx: ExtendedPrismaClient,
+    terms: ApprovalTerms,
+    assertFresh: LockedSelection['assertFresh'],
+  ) => Promise<void>,
+): Promise<void> {
+  const rfqId = selection.rfq.id;
   const { organizationId } = selection.rfq;
   const log = async (tx: ExtendedPrismaClient, error?: RastaError): Promise<void> => {
     await recordQuotationAccess(tx, deps.publisher, deps.keys, {
@@ -336,7 +353,7 @@ export async function withBuyerApprovalTerms(
         await log(tx);
         await locked.assertFresh();
         disclosed = true;
-        await consume(tx, terms);
+        await consume(tx, terms, locked.assertFresh);
       },
       { timeoutMs: deps.env.PROCUREMENT_RFQ_OPEN_TIMEOUT_MS },
     );
@@ -346,4 +363,38 @@ export async function withBuyerApprovalTerms(
     else if (error instanceof RastaError) await deps.prisma.transaction((tx) => log(tx, error));
     throw error;
   }
+}
+
+type PolicyDependencies = Parameters<typeof prepareApprovalPolicy>[0];
+
+export interface ApprovalRequestPreview {
+  readonly terms: ApprovalTerms;
+  readonly policy: PolicySnapshot;
+  readonly steps: PolicySnapshot['steps'];
+}
+
+/** ADR-070 §6. Internal inspection only, with no request, decision or issuance. */
+export async function withBuyerApprovalRequestPreview(
+  deps: ApprovalDependencies & {
+    readonly policyRepository: PolicyDependencies['repository'];
+    readonly policies: PolicyDependencies['policies'];
+  },
+  rfqId: string,
+  command: unknown,
+  inspect: (preview: ApprovalRequestPreview) => Promise<void>,
+): Promise<void> {
+  // Check RFQ ownership and live buyer authority before consulting policy or hierarchy.
+  const selection = await prepareSelection(deps, rfqId, command);
+  const bind = await prepareApprovalPolicy({ ...deps, repository: deps.policyRepository });
+  await withPreparedApprovalTerms(deps, selection, async (tx, terms, assertFresh) => {
+    const policy = await bind(tx, terms);
+    const steps = applicableApprovalSteps({ policy, terms });
+    if (!steps.length)
+      throw ruleRefusal('An applicable policy is required', 'purchaseOrder', [
+        'APPROVAL_POLICY_REQUIRED',
+      ]);
+    // Waiting for a policy replacement can outlive membership or supplier evidence.
+    await assertFresh();
+    await inspect(Object.freeze({ terms, policy, steps: Object.freeze(steps) }));
+  });
 }
