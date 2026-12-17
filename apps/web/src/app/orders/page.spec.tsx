@@ -4,13 +4,15 @@ import type { ReactNode } from 'react';
 import { formatMoney } from '@/lib/format';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { OrderCommand, OrderListRole } from '@/lib/order-fields';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { offerStampField } from '@/lib/place-order-fields';
 import { currentSession } from '@/server/current-session';
+import { flashHref } from '@/server/flash';
 import { callGateway } from '@/server/gateway';
 import type { Offer } from '@/server/marketplace';
 import { drawnOffer, matchesPlacementTerms } from '@/server/offer-stamp';
 import { ORDERS_PER_PAGE } from '@/server/orders';
-import { pageHref } from '@/server/page-context';
+import { pageContext, pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { isBoundSubmissionId } from '@/server/submission';
@@ -161,6 +163,18 @@ describe.each(['SUPPLIER', 'BUYER'] as const)('orders as %s', (role) => {
   });
 });
 
+function mockOrderReads(
+  current: ReturnType<typeof row> & { availableActions: OrderCommand[] },
+  simulated = true,
+): void {
+  jest
+    .mocked(callGateway)
+    .mockReset()
+    .mockResolvedValueOnce({ data: current, correlationId: 'detail-test' })
+    .mockResolvedValueOnce({ data: { items: [], nextCursor: null }, correlationId: 'returns-test' })
+    .mockResolvedValueOnce({ data: { simulated }, correlationId: 'disclosure-test' });
+}
+
 async function followShortcut(
   url: string,
   current: ReturnType<typeof row> & { availableActions: OrderCommand[] },
@@ -168,11 +182,8 @@ async function followShortcut(
 ): Promise<HTMLElement | null> {
   const target = new URL(url, 'http://portal.test');
   const id = decodeURIComponent(target.pathname.slice('/orders/'.length));
-  const gateway = jest.mocked(callGateway).mockClear();
-  gateway
-    .mockResolvedValueOnce({ data: current, correlationId: 'detail-test' })
-    .mockResolvedValueOnce({ data: { items: [], nextCursor: null }, correlationId: 'returns-test' })
-    .mockResolvedValueOnce({ data: { simulated }, correlationId: 'disclosure-test' });
+  mockOrderReads(current, simulated);
+  const gateway = jest.mocked(callGateway);
   const page = await OrderPage({
     params: Promise.resolve({ id }),
     searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
@@ -191,6 +202,80 @@ async function followShortcut(
   expect(screen.getByText(current.id)).toBeVisible();
   return document.getElementById(target.hash.slice(1));
 }
+
+describe('order detail organization context', () => {
+  const order = {
+    ...row('SUPPLIER', 'CONFIRMED'),
+    buyerOrganizationId: 'ORG_B',
+    availableActions: ['FULFILL' as const],
+  };
+  const path = `/orders/${order.id}`;
+  const buyer = { ...session, organizationId: 'ORG_B' };
+
+  afterEach(() => {
+    jest.mocked(callGateway).mockReset();
+  });
+
+  async function expectRejected(query: Record<string, string | string[]>): Promise<void> {
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+    mockOrderReads({ ...order, availableActions: ['RAISE_DISPUTE'] });
+    const page = await OrderPage({
+      params: Promise.resolve({ id: order.id }),
+      searchParams: Promise.resolve(query),
+    });
+    const { children } = page.props as { children: ReactNode };
+    cleanup();
+    render(<>{children}</>);
+    expect(jest.mocked(callGateway).mock.calls.map(([request]) => request.path)).toEqual([]);
+    expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+    expect(screen.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' })).toHaveAttribute(
+      'href',
+      '/orders',
+    );
+    expect(document.body).not.toHaveTextContent(order.id);
+    expect(document.body).not.toHaveTextContent('سفارش پذیرفته شد.');
+    expect(document.querySelector('form, [id^="command-"]')).toBeNull();
+    expect(document.getElementsByName(SUBMISSION_FIELD)).toHaveLength(0);
+  }
+
+  it('rejects a supplier link after switching to the buyer of the same order', async () => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    const link = flashHref(session, path, order.id, 'CONFIRM');
+    await followShortcut(link, order);
+    expect(screen.getByText('سفارش پذیرفته شد.')).toBeVisible();
+    expect(screen.getByRole('form', { name: 'ثبت تحویل' })).toBeVisible();
+    await expectRejected(Object.fromEntries(new URL(link, 'http://portal.test').searchParams));
+  });
+
+  it.each([
+    ['empty', ''],
+    ['malformed', 'نامعتبر'],
+    ['duplicate', [pageContext(buyer), pageContext(buyer)]],
+  ] as const)('rejects %s tags before reading the order', async (_, tag) => {
+    await expectRejected({ [CONTEXT_PARAM]: typeof tag === 'string' ? tag : [...tag] });
+  });
+
+  it.each(['bare', 'valid'])('keeps %s access scoped to the supplier', async (kind) => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    const query = new URLSearchParams({ [CONTEXT_PARAM]: pageContext(session) });
+    await followShortcut(kind === 'bare' ? path : `${path}?${query}`, order);
+    const calls = jest.mocked(callGateway).mock.calls;
+    const returns = new URL(calls[1][0].path, 'http://portal.test');
+    expect(returns.pathname).toBe('/v1/returns');
+    expect(returns.searchParams.get('orderId')).toBe(order.id);
+    expect(returns.searchParams.get('role')).toBe('SUPPLIER');
+    for (const [{ credential }] of calls) {
+      expect(credentialHeaders(credential)).toEqual({
+        authorization: `Bearer ${session.accessToken}`,
+        'x-organization-id': session.organizationId,
+      });
+    }
+    const fields = new FormData(screen.getByRole<HTMLFormElement>('form', { name: 'ثبت تحویل' }));
+    expect(fields.get(CSRF_FIELD)).toBe(session.csrfToken);
+    expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), session)).toBe(true);
+    expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), buyer)).toBe(false);
+  });
+});
 
 describe('comparing again from a completed purchase', () => {
   const purchase = row('BUYER', 'COMPLETED');
