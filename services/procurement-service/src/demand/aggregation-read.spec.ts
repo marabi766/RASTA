@@ -213,7 +213,7 @@ async function startApp(
           findAggregation: jest.fn().mockResolvedValue(issued),
           listAggregations: jest
             .fn()
-            .mockResolvedValue([issued, { ...issued, id: 'AGG_2', rfqId: 'RFQ_2' }]),
+            .mockResolvedValue([issued, { ...issued, id: 'AGG_0', rfqId: 'RFQ_0' }]),
         },
       },
     ],
@@ -267,6 +267,90 @@ it.each([
   } finally {
     await app.close();
   }
+});
+
+describe.each([
+  { url: requests, prefix: 'DMD_', status: demand.status },
+  { url: path, prefix: 'AGG_', status: issued.status },
+])('buyer pagination on $url', ({ url, prefix, status }) => {
+  const filter = { cursor: prefix + '5', status, limit: 2 };
+  const newest = prefix + '4';
+  const second = prefix + '3';
+  const extra = prefix + '2';
+  const oldest = prefix + '1';
+
+  function mockPage(
+    repo: jest.Mocked<DemandRepository>,
+    ids: string[],
+    wrongStatusAt?: number,
+  ): void {
+    if (url === requests) {
+      repo.listDemands.mockResolvedValueOnce(
+        ids.map((id, index) => ({ ...(index === wrongStatusAt ? withdrawn : demand), id })),
+      );
+    } else {
+      repo.listAggregations.mockResolvedValueOnce(
+        ids.map((id, index) => ({
+          ...(index === wrongStatusAt ? cancelled : issued),
+          id,
+        })) as DemandAggregation[],
+      );
+    }
+  }
+
+  it.each([
+    { fault: 'duplicate visible ID', ids: [newest, newest] },
+    { fault: 'duplicate lookahead', ids: [newest, second, second] },
+    { fault: 'ascending visible IDs', ids: [second, newest] },
+    { fault: 'ascending lookahead', ids: [newest, extra, second] },
+    { fault: 'cursor equality', ids: [filter.cursor, newest] },
+    { fault: 'ID above cursor', ids: [prefix + '6', newest] },
+    { fault: 'blank lookahead ID', ids: [newest, second, ' '] },
+    { fault: 'wrong visible status', ids: [newest, second], wrongStatusAt: 1 },
+    { fault: 'wrong lookahead status', ids: [newest, second, extra], wrongStatusAt: 2 },
+    { fault: 'oversized result', ids: [newest, second, extra, oldest] },
+  ])('withholds the entire page for $fault', async ({ ids, wrongStatusAt }) => {
+    const app = await startApp(enabled, buyer);
+    try {
+      mockPage(jest.mocked(app.get(DemandRepository)), ids, wrongStatusAt);
+      const response = await request(app.getHttpServer()).get(url).query(filter).expect(500);
+      expect(response.body).toStrictEqual({
+        code: 'INTERNAL_ERROR',
+        message: 'An unexpected error occurred',
+        correlationId: buyer.correlationId,
+        timestamp: expect.any(String),
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('resumes after the last visible ID and ends on an exact-size page', async () => {
+    const app = await startApp(enabled, buyer);
+    try {
+      const api = request(app.getHttpServer());
+      const repo = jest.mocked(app.get(DemandRepository));
+      const list = url === requests ? repo.listDemands : repo.listAggregations;
+      mockPage(repo, [newest, second, extra]);
+      const first = await api.get(url).query(filter).expect(200);
+      expect(list).toHaveBeenLastCalledWith(filter);
+      expect(first.body).toStrictEqual({
+        items: [expect.objectContaining({ id: newest }), expect.objectContaining({ id: second })],
+        nextCursor: second,
+      });
+
+      mockPage(repo, [extra, oldest]);
+      const next = { ...filter, cursor: first.body.nextCursor };
+      const last = await api.get(url).query(next).expect(200);
+      expect(list).toHaveBeenLastCalledWith(next);
+      expect(last.body).toStrictEqual({
+        items: [expect.objectContaining({ id: extra }), expect.objectContaining({ id: oldest })],
+        nextCursor: null,
+      });
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 it.each([

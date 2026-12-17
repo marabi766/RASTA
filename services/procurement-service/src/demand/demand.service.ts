@@ -13,7 +13,7 @@ import { ENV } from '../tokens';
 import { SERVICE_NAME, type ProcurementEnv } from '../config/env';
 import { aggregationCancelledTotal, demandCommandsTotal } from '../observability/metrics';
 import { AggregationSettingService } from '../setting/setting.service';
-import { DemandRepository } from './demand.repository';
+import { DemandRepository, type PageFilter } from './demand.repository';
 import {
   closingInstant,
   extendedClosingInstant,
@@ -116,6 +116,35 @@ function inconsistentReplay(): RastaError {
 function verifiedReplay<T>(stored: unknown, expected: T): T {
   if (!isDeepStrictEqual(stored, expected)) throw inconsistentReplay();
   return expected;
+}
+
+/** The lookahead controls nextCursor, so validate the entire result before projecting any row. */
+function buyerPage<Row extends DemandRequest | DemandAggregation, View>(
+  rows: readonly Row[],
+  acting: Acting,
+  resource: 'DemandRequest' | 'DemandAggregation',
+  filter: PageFilter<string>,
+  view: (row: Row) => View,
+): CursorPage<View> {
+  if (rows.length > filter.limit + 1) throw RastaError.internal('Demand page is inconsistent');
+  let upperBound = filter.cursor;
+  for (const row of rows) {
+    assertOwnedBy(row, acting, resource);
+    if (
+      !row.id?.trim() ||
+      (upperBound !== undefined && row.id >= upperBound) ||
+      (filter.status !== undefined && row.status !== filter.status)
+    ) {
+      throw RastaError.internal('Demand page is inconsistent');
+    }
+    upperBound = row.id;
+  }
+
+  const shown = rows.slice(0, filter.limit);
+  return {
+    items: shown.map(view),
+    nextCursor: rows.length > filter.limit ? (shown.at(-1)?.id ?? null) : null,
+  };
 }
 
 /**
@@ -562,18 +591,13 @@ export class DemandService {
 
   async listDemands(query: ListDemandsQuery): Promise<CursorPage<DemandView>> {
     const acting = this.access.assertBuyer();
-    const rows = await this.repository.listDemands({
+    const filter = {
       ...(query.status ? { status: query.status } : {}),
       ...(query.cursor ? { cursor: query.cursor } : {}),
       limit: query.limit,
-    });
-    rows.forEach((row) => assertOwnedBy(row, acting, 'DemandRequest'));
-    const more = rows.length > query.limit;
-    const shown = more ? rows.slice(0, query.limit) : rows;
-    return {
-      items: shown.map(toDemandView),
-      nextCursor: more ? (shown[shown.length - 1]?.id ?? null) : null,
     };
+    const rows = await this.repository.listDemands(filter);
+    return buyerPage(rows, acting, 'DemandRequest', filter, toDemandView);
   }
 
   async getAggregation(id: string): Promise<AggregationView> {
@@ -586,18 +610,15 @@ export class DemandService {
 
   async listAggregations(query: ListAggregationsQuery): Promise<CursorPage<AggregationView>> {
     const acting = this.access.assertBuyer();
-    const rows = await this.repository.listAggregations({
+    const filter = {
       ...(query.status ? { status: query.status } : {}),
       ...(query.cursor ? { cursor: query.cursor } : {}),
       limit: query.limit,
-    });
-    rows.forEach((row) => assertOwnedBy(row, acting, 'DemandAggregation'));
-    const more = rows.length > query.limit;
-    const shown = more ? rows.slice(0, query.limit) : rows;
-    return {
-      items: shown.map((row) => toAggregationView(row, this.env.RASTA_PROVINCE_PROFILE)),
-      nextCursor: more ? (shown[shown.length - 1]?.id ?? null) : null,
     };
+    const rows = await this.repository.listAggregations(filter);
+    return buyerPage(rows, acting, 'DemandAggregation', filter, (row) =>
+      toAggregationView(row, this.env.RASTA_PROVINCE_PROFILE),
+    );
   }
 
   /**
