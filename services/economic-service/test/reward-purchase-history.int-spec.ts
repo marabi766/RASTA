@@ -51,8 +51,10 @@ it('counts every purchase grant but each member order once across cursor pages',
     await seed(member, 11, sharedOrder);
     await seed(member, 13);
     await seed(member, 17, `USG_${ulid()}`, 'USAGE_RECORDED');
-    await seed({ ...member, userId: `${ITEST_ACTOR}-PEER` }, 101);
-    await seed({ ...member, organizationId: org.b }, 103);
+    const peer = { ...member, userId: `${ITEST_ACTOR}-PEER` };
+    const foreign = { ...member, organizationId: org.b };
+    await seed(peer, 101, sharedOrder);
+    await seed(foreign, 103, sharedOrder);
     await asActor(member, () =>
       prisma.client.rewardBalance.create({ data: { ...member, totalPoints: 48 } }),
     );
@@ -76,6 +78,23 @@ it('counts every purchase grant but each member order once across cursor pages',
         orderCount: 2,
       });
     }
+    const siblings = pages
+      .flatMap((page) => page.rewards)
+      .filter((row) => row.sourceReference === sharedOrder);
+    expect(siblings).toHaveLength(2);
+    for (const { id } of siblings) {
+      const detail = await asActor(member, () => rewards.myPurchase(id));
+      expect(detail.grants.map((row) => row.id)).toEqual(siblings.map((row) => row.id));
+      expect(detail.grossPoints).toBe(18);
+      expect(detail.totalPoints).toBe(48);
+      expect(JSON.stringify(detail)).not.toContain(sharedOrder);
+      for (const actor of [peer, foreign]) {
+        await expect(asActor(actor, () => rewards.myPurchase(id))).rejects.toThrow(
+          'Invalid purchase grant',
+        );
+      }
+    }
+    expect((await read()).balance?.totalPoints).toBe(48);
   } finally {
     await cleanup(prisma, [org.a, org.b]);
     await prisma.stop();

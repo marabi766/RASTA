@@ -47,6 +47,17 @@ interface RewardStanding {
 export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
 
+export interface PurchaseDetail extends RewardOwner {
+  totalPoints: number;
+  grossPoints: number;
+  grants: (RewardOwner & {
+    id: string;
+    triggerEvent: typeof PURCHASE_TRIGGER;
+    points: number;
+    grantedAt: string;
+  })[];
+}
+
 export interface PurchaseSummary<Points = number> extends RewardOwner {
   triggerEvent: typeof PURCHASE_TRIGGER;
   grossPoints: Points;
@@ -964,6 +975,71 @@ export class RewardService {
   standingReader(): RewardOwner {
     if (this.moduleEnabled !== true) throw RastaError.forbidden();
     return rewardReader();
+  }
+
+  // Resolve the private order from an owned grant, never from a caller-supplied source.
+  async myPurchase(grantId: string): Promise<PurchaseDetail> {
+    const scope = this.standingReader();
+    const history = { ...scope, triggerEvent: PURCHASE_TRIGGER };
+    const identity = {
+      id: true,
+      organizationId: true,
+      userId: true,
+      triggerEvent: true,
+      sourceReference: true,
+    } as const;
+    return this.prisma.client.$transaction(
+      async (tx) => {
+        const anchor = await tx.reward.findFirst({
+          where: { ...history, id: grantId },
+          select: identity,
+        });
+        if (
+          !anchor ||
+          anchor.id !== grantId ||
+          anchor.organizationId !== scope.organizationId ||
+          anchor.userId !== scope.userId ||
+          anchor.triggerEvent !== PURCHASE_TRIGGER ||
+          !anchor.sourceReference ||
+          /\s/u.test(anchor.sourceReference)
+        ) {
+          throw RastaError.validation(
+            [{ path: 'grantId', message: 'Invalid purchase grant' }],
+            'Invalid purchase grant',
+          );
+        }
+        const rows = await tx.reward.findMany({
+          where: { ...history, sourceReference: anchor.sourceReference },
+          orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+          select: { ...identity, points: true, grantedAt: true },
+        });
+        const balance = await tx.rewardBalance.findUnique({
+          where: { organizationId_userId: scope },
+          select: { organizationId: true, userId: true, totalPoints: true },
+        });
+        if (!balance) throw RastaError.forbidden();
+        assertOwnRewardRows([balance, ...rows]);
+        const ids = new Set(rows.map((row) => row.id));
+        if (!ids.has(grantId) || ids.size !== rows.length) throw RastaError.forbidden();
+        let grossPoints = 0;
+        const grants = rows.map<PurchaseDetail['grants'][number]>(
+          ({ id, triggerEvent, sourceReference, points, grantedAt }) => {
+            if (
+              triggerEvent !== PURCHASE_TRIGGER ||
+              sourceReference !== anchor.sourceReference ||
+              !Number.isSafeInteger(points) ||
+              points <= 0
+            )
+              throw RastaError.forbidden();
+            grossPoints += points;
+            return { ...scope, id, triggerEvent, points, grantedAt: grantedAt.toISOString() };
+          },
+        );
+        if (!Number.isSafeInteger(grossPoints)) throw RastaError.forbidden();
+        return { ...scope, totalPoints: balance.totalPoints, grossPoints, grants };
+      },
+      { isolationLevel: 'RepeatableRead' },
+    );
   }
 
   /**

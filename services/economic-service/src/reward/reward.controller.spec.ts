@@ -297,6 +297,7 @@ describe('reward module selection', () => {
     const admin = harness.api('admin').set('Idempotency-Key', key);
     const responses = [
       await admin.get(root + '/me'),
+      await admin.get(root + '/me/purchase').query({ grantId: 'RWD_' + '0'.repeat(26) }),
       await admin.get(root + '/me/participation'),
       await admin.get(root + '/me/recognition'),
       await admin.get(root + '/rules'),
@@ -670,6 +671,131 @@ describe('reward module selection', () => {
         expect(cursor).toBe(offset === 200 ? undefined : rows[offset + 99]?.id);
       }
       expect(seen).toEqual(rows.map(({ id }) => id));
+    });
+
+    const purchasePath = root + '/me/purchase';
+    const purchase = {
+      ...grant,
+      id: rewardId(2),
+      triggerEvent: 'ORDER_COMPLETED',
+      sourceReference: 'ORD_private',
+    };
+    const grantId = purchase.id;
+
+    it('reads all siblings independent of page limits and balance, without credit or order metadata', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const rows = Array.from({ length: 101 }, (_, index) => ({
+        ...purchase,
+        id: rewardId(101 - index),
+      }));
+      tx.reward.findFirst.mockResolvedValueOnce(purchase);
+      tx.reward.findMany.mockResolvedValueOnce(rows);
+      tx.rewardBalance.findUnique.mockResolvedValueOnce(storedBalance);
+      const response = await api('driver').get(purchasePath).query({ grantId }).expect(200);
+      const history = { ...owner, triggerEvent: purchase.triggerEvent };
+      expect(tx.reward.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { ...history, id: grantId } }),
+      );
+      expect(tx.reward.findMany).toHaveBeenCalledWith({
+        where: { ...history, sourceReference: purchase.sourceReference },
+        orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+        select: expect.any(Object),
+      });
+      expect(tx.rewardBalance.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { organizationId_userId: owner } }),
+      );
+      expect(response.body).toEqual({
+        ...owner,
+        totalPoints: 3,
+        grossPoints: 303,
+        grants: rows.map(({ id, points }) => ({
+          ...history,
+          id,
+          points,
+          grantedAt: at.toISOString(),
+        })),
+      });
+    });
+
+    it('keeps the driver balance unchanged when another member or tenant requests the grant', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      tx.rewardBalance.findUnique.mockResolvedValue({ ...storedBalance, levelId: null });
+      tx.reward.findMany.mockResolvedValue([purchase]);
+      const read = () => api('driver').get(root + '/me');
+      const before = await read().expect(200);
+      expect(before.body.balance.totalPoints).toBe(3);
+      for (const [actor, organizationId] of [
+        ['admin', tenantA],
+        ['other', tenantB],
+      ] as const) {
+        tx.reward.findFirst.mockResolvedValueOnce(purchase);
+        const denied = await api(actor).get(purchasePath).query({ grantId }).expect(400);
+        expect(tx.reward.findFirst).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            where: {
+              organizationId,
+              userId: 'USR_' + actor,
+              id: grantId,
+              triggerEvent: purchase.triggerEvent,
+            },
+          }),
+        );
+        expectNotDisclosed(denied.body, [purchase.sourceReference, owner.userId, grantId]);
+      }
+      expect(tx.rewardBalance.findUnique).toHaveBeenCalledTimes(1);
+      expect(tx.reward.findMany).toHaveBeenCalledTimes(1);
+      expect((await read().expect(200)).body.balance).toEqual(before.body.balance);
+    });
+
+    it('rejects unauthorized and malformed purchase reads before looking up grants', async () => {
+      harness = await start(profile('rewards'));
+      const { app, api, tx } = harness;
+      await request(app.getHttpServer()).get(purchasePath).query({ grantId }).expect(401);
+      await api('auditor').get(purchasePath).query({ grantId }).expect(403);
+      await api('driver')
+        .get(purchasePath)
+        .set('x-organization-id', tenantB)
+        .query({ grantId })
+        .expect(403);
+      for (const query of [
+        {},
+        { grantId: 'bad' },
+        { grantId: [grantId, grantId] },
+        { grantId, userId: owner.userId },
+        { grantId, sourceReference: purchase.sourceReference },
+      ]) {
+        await api('driver').get(purchasePath).query(query).expect(400);
+      }
+      expect(tx.reward.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('treats missing, non-purchase and foreign anchors alike and refuses mixed siblings', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const read = () => api('driver').get(purchasePath).query({ grantId });
+      const invalid = [
+        { ...purchase, userId: 'USR_peer' },
+        { ...purchase, organizationId: tenantB },
+        { ...purchase, triggerEvent: grant.triggerEvent },
+      ];
+      for (const anchor of [null, ...invalid, { ...purchase, id: rewardId(1) }]) {
+        tx.reward.findFirst.mockResolvedValueOnce(anchor);
+        await read().expect(400);
+      }
+      expect(tx.reward.findMany).not.toHaveBeenCalled();
+      expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+      tx.reward.findFirst.mockResolvedValue(purchase);
+      tx.rewardBalance.findUnique.mockResolvedValue(storedBalance);
+      for (const row of [...invalid, { ...purchase, sourceReference: 'ORD_other' }]) {
+        tx.reward.findMany.mockResolvedValueOnce([purchase, { ...row, id: rewardId(1) }]);
+        await read().expect(403);
+      }
+      for (const rows of [[], [purchase, purchase]]) {
+        tx.reward.findMany.mockResolvedValueOnce(rows);
+        await read().expect(403);
+      }
     });
 
     it('filters purchases before take, continues tied purchases and clears back to all grants', async () => {

@@ -6,6 +6,7 @@ import { utcInstant } from './instant';
 import { moduleEnabled } from './province';
 import { tokenPerson } from './realm-roles';
 import type { WebSession } from './session';
+import { signPayload, verifyPayload } from './signed-payload';
 import { sessionAuthority } from './session-organization';
 
 const readerRoles = new Set([
@@ -40,7 +41,12 @@ const grant = z.object({
   triggerEvent: grantTrigger,
 });
 
+const purchasePurpose = 'reward-purchase';
+const purchaseLinkSeconds = 60 * 60;
+const purchaseLink = z.object({ grantId: grantCursor });
+
 export interface PurchaseGroup {
+  readonly detailToken?: string;
   subtotal: number;
   grants: { points: number; grantedAt: string }[];
 }
@@ -56,13 +62,18 @@ interface MyRewards {
 // Only called for validated purchase pages. Keep the opaque source on the server
 // and preserve first appearance and grant order even for interleaved rules.
 function groupPurchases(
-  rows: readonly { sourceReference: unknown; points: number; grantedAt: string }[],
+  session: WebSession,
+  rows: readonly { id: string; sourceReference: unknown; points: number; grantedAt: string }[],
 ): PurchaseGroup[] {
   const groups = new Map<unknown, PurchaseGroup>();
-  for (const { sourceReference, points, grantedAt } of rows) {
+  for (const { id, sourceReference, points, grantedAt } of rows) {
     let group = groups.get(sourceReference);
     if (!group) {
-      group = { subtotal: 0, grants: [] };
+      group = {
+        subtotal: 0,
+        grants: [],
+        detailToken: signPayload(session, purchasePurpose, { grantId: id }, purchaseLinkSeconds),
+      };
       groups.set(sourceReference, group);
     }
     group.subtotal += points;
@@ -103,6 +114,7 @@ export async function fetchMyRewards(
   expanded = false,
   cursor?: string | string[],
   history?: string | string[],
+  detail?: string | string[],
 ): Promise<ReadResult<MyRewards> | { kind: 'INVALID_HISTORY'; correlationId?: string }> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'FORBIDDEN' };
@@ -115,6 +127,52 @@ export async function fetchMyRewards(
   }
   const limit = expanded ? EXPANDED_GRANT_LIMIT : RECENT_GRANT_LIMIT;
   const purchases = history === PURCHASE_HISTORY;
+  if (detail !== undefined) {
+    const link = purchases && verifyPayload(session, purchasePurpose, detail, purchaseLink);
+    if (!link) return { kind: 'INVALID_HISTORY' };
+    const detailSchema = z
+      .object({
+        ...owner,
+        totalPoints: z.number().int().nonnegative().max(maxTotalPoints),
+        grossPoints: z.number().int().positive().safe(),
+        grants: z.array(
+          grant
+            .extend({ ...owner, id: grantCursor, triggerEvent: z.literal(purchaseTrigger) })
+            .strict(),
+        ),
+      })
+      .strict()
+      .refine(({ grossPoints, grants }) => {
+        const ids = new Set(grants.map((row) => row.id));
+        return (
+          ids.has(link.grantId) &&
+          ids.size === grants.length &&
+          grants.reduce((sum, row) => sum + row.points, 0) === grossPoints
+        );
+      });
+    const result = await readFromGateway(
+      session,
+      '/v1/rewards/me/purchase?' + new URLSearchParams(link),
+      detailSchema,
+    );
+    if (result.kind === 'UNAVAILABLE' && result.status === 400)
+      return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
+    if (result.kind !== 'OK') return result;
+    const { totalPoints, grossPoints, grants } = result.data;
+    const rewards = grants.map(({ points, grantedAt, triggerEvent }) => ({
+      points,
+      grantedAt,
+      triggerEvent,
+    }));
+    return {
+      kind: 'OK',
+      data: {
+        balance: totalPoints,
+        rewards,
+        purchaseGroups: [{ subtotal: grossPoints, grants: rewards }],
+      },
+    };
+  }
   const schema = z
     .object({
       balance: z
@@ -132,7 +190,7 @@ export async function fetchMyRewards(
         .array(
           grant.extend({
             ...owner,
-            id: z.string().regex(/^\S+$/u),
+            id: purchases ? grantCursor : z.string().regex(/^\S+$/u),
             sourceReference: purchases ? z.string().regex(/^\S+$/u) : z.unknown(),
           }),
         )
@@ -183,7 +241,7 @@ export async function fetchMyRewards(
       balance: balance?.totalPoints ?? null,
       ...(purchaseSummary
         ? {
-            purchaseGroups: groupPurchases(rewards),
+            purchaseGroups: groupPurchases(session, rewards),
             purchaseSummary: {
               grossPoints: purchaseSummary.grossPoints,
               orderCount: purchaseSummary.orderCount,

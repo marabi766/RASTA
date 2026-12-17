@@ -239,6 +239,11 @@ export const myRewardsQuerySchema = z
   })
   .strict();
 
+export const myPurchaseQuerySchema = z
+  .object({ grantId: prefixedIdSchema(ID_PREFIXES.reward) })
+  .strict();
+export type MyPurchaseQuery = z.infer<typeof myPurchaseQuerySchema>;
+
 export type MyRewardsQuery = z.infer<typeof myRewardsQuerySchema>;
 
 // ---------------------------------------------------------------------------
