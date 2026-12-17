@@ -5,7 +5,7 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import { DemandRepository } from '../demand/demand.repository';
-import type { DemandAggregation, Rfq } from '../generated/prisma';
+import type { DemandAggregation, IdempotencyKey, Rfq } from '../generated/prisma';
 import type { PrismaService } from '../prisma/prisma.service';
 import { QuotationService } from '../quotation/quotation.service';
 import { criteriaDigest } from './dto';
@@ -48,6 +48,7 @@ const env = {
 } as ProcurementEnv;
 
 type Command = 'issue' | 'submit' | 'revise';
+type ProofScope = Pick<IdempotencyKey, 'organizationId' | 'endpoint' | 'key'>;
 
 function fixture(
   command: Command,
@@ -68,13 +69,24 @@ function fixture(
     id === supplier ? { ...eligible, ...changes } : { ...eligible, organizationId: id },
   );
   const standing = { fetchStanding };
-  const createProof = jest.fn();
+  let storedProof: IdempotencyKey | null = null;
+  const createProof = jest.fn(async ({ data }: { data: IdempotencyKey }) => {
+    storedProof = structuredClone(data);
+  });
+  const findProof = jest.fn(({ where }: { where: ProofScope }) =>
+    storedProof &&
+    storedProof.organizationId === where.organizationId &&
+    storedProof.endpoint === where.endpoint &&
+    storedProof.key === where.key
+      ? structuredClone(storedProof)
+      : null,
+  );
   const demandAggregation = {
     updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     findFirst: jest.fn(),
   };
   const transaction = jest.fn(async (work: (tx: object) => Promise<unknown>) =>
-    work({ idempotencyKey: { create: createProof }, demandAggregation }),
+    work({ idempotencyKey: { create: createProof, findFirst: findProof }, demandAggregation }),
   );
   const prisma = { client: {}, transaction };
   const fence = { hold: jest.fn(), complete: jest.fn() };
