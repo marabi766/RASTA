@@ -1,3 +1,4 @@
+import { SELLER_OFFERS } from '@/app/nav';
 import { fetchAssets, type ReadResult } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
 import { searchProducts } from '@/server/marketplace';
@@ -7,6 +8,7 @@ import { canPlaceOrder } from '@/server/place-order';
 import { hasSellerRole } from '@/server/portal-nav';
 import { fetchProjects } from '@/server/projects';
 import { OVERSIGHT_ROLE } from '@/server/roles-guard';
+import { listSellerOffers } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
 
@@ -59,7 +61,7 @@ async function readSource<T extends { readonly id: string }>(
   group: RecordSearchGroup,
   label: string,
   href: string,
-  request: Promise<ReadResult<SourcePage<T>>>,
+  request: Promise<ReadResult<SourcePage<T>> | { readonly kind: `INVALID_${string}` }>,
   toEntry: (item: T) => { title: string; identifier: string; href: string },
 ): Promise<SourceResult> {
   const result = await readWithinSearchDeadline(request);
@@ -122,6 +124,19 @@ export function readOperationalSearchSources(
         }),
       ));
     }
+  }
+  if (visibleLinks.has(SELLER_OFFERS)) {
+    reads.push(readSource(
+      'sellerOffer',
+      'پیشنهادهای فروش سازمان',
+      SELLER_OFFERS,
+      listSellerOffers(session),
+      ({ id }) => ({
+        title: 'پیشنهاد فروش',
+        identifier: id,
+        href: pageHref(session, SELLER_OFFERS, { offerQ: id }),
+      }),
+    ));
   }
   if (visibleLinks.has('/assets')) {
     reads.push(readSource('asset', 'ماشین‌آلات', '/assets', fetchAssets(session), ({ id, name }) => ({

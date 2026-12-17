@@ -59,6 +59,20 @@ describe('global search input', () => {
     expect(screen.queryByRole('heading', { name: 'سفارش‌های خرید' })).not.toBeInTheDocument();
   });
 
+  it('preserves the seller offer filter and shows partial coverage in Persian', () => {
+    const href = '/marketplace/offers?offerQ=OFR_3003&ctx=test-tag';
+    const label = 'پیشنهادهای فروش سازمان';
+    render(<SearchPanel entries={[{
+      id: 'sellerOffer:OFR_3003', title: 'پیشنهاد فروش', group: 'sellerOffer', identifier: 'OFR_3003', href,
+    }]} organizationsAvailable recordCoverage={[{
+      group: 'sellerOffer', label, href: '/marketplace/offers', state: 'READY', count: 1, limited: true,
+    }]} />);
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'ofr۳۰۰۳' } });
+    expect(screen.getByRole('heading', { name: label })).toBeVisible();
+    expect(screen.getByRole('link', { name: /پیشنهاد فروش.*OFR_3003/ })).toHaveAttribute('href', href);
+    expect(screen.getByRole('link', { name: label }).closest('li')).toHaveTextContent('۱ رکورد از فهرست');
+  });
+
   it('warns when buyer orders are unavailable and keeps other links usable', () => {
     render(<SearchPanel entries={entries} organizationsAvailable recordCoverage={[{
       group: 'order', label: 'سفارش‌های خرید', href: '/orders', state: 'UNAVAILABLE', count: 0, limited: false,
