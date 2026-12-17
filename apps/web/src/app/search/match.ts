@@ -1,6 +1,6 @@
 import { normalizePersianText, toLatinDigits, withoutBidiControls } from '@/lib/format';
 
-export type RecordSearchGroup = 'asset' | 'project' | 'warehouse' | 'product';
+export type RecordSearchGroup = 'asset' | 'project' | 'warehouse' | 'product' | 'order';
 
 export interface SearchEntry {
   readonly id: string;
@@ -72,8 +72,9 @@ export function searchEntries(entries: readonly SearchEntry[], input: string): S
     const identifier = normalize(entry.identifier ?? '');
     const fields = [identifier, ...[entry.description ?? '', ...(entry.aliases ?? [])].map(normalize)];
     const words = [title, ...fields].join(' ');
-    // Product names tolerate typos, but a one-digit difference can identify another SKU.
-    let score = matchWords(parts, words, entry.group === 'product' ? title : words);
+    // A single edit can identify a different SKU or order. Only tolerate typos in their titles.
+    const fuzzyField = entry.group === 'product' || entry.group === 'order' ? title : words;
+    let score = matchWords(parts, words, fuzzyField);
     if (identifier && identifier.replaceAll(' ', '') === compactQuery) score += 120;
     else if (title === query) score += 100;
     else if (title.startsWith(query)) score += 60;

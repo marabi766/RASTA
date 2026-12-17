@@ -1,6 +1,6 @@
 'use client';
 
-import { Archive, ArrowLeft, Building2, FolderKanban, LayoutGrid, Package, Search, Truck } from 'lucide-react';
+import { Archive, ArrowLeft, Building2, FolderKanban, LayoutGrid, Package, Search, ShoppingCart, Truck } from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
 
@@ -14,6 +14,7 @@ const GROUPS = [
   { id: 'module', title: 'بخش‌ها', Icon: LayoutGrid },
   { id: 'organization', title: 'سازمان‌ها', Icon: Building2 },
   { id: 'product', title: 'کالاها و خدمات', Icon: Package },
+  { id: 'order', title: 'سفارش‌های خرید', Icon: ShoppingCart },
   { id: 'asset', title: 'ماشین‌آلات', Icon: Truck },
   { id: 'project', title: 'پروژه‌ها', Icon: FolderKanban },
   { id: 'warehouse', title: 'انبارها', Icon: Archive },
@@ -53,7 +54,9 @@ export function SearchPanel({
             maxLength={MAX_SEARCH_LENGTH}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder={loaded.some(({ group }) => group === 'product')
+            placeholder={loaded.some(({ group }) => group === 'order')
+              ? 'مثلاً شناسهٔ سفارش خرید، نام یا کد کالا'
+              : loaded.some(({ group }) => group === 'product')
               ? 'مثلاً نام یا کد کالا، ماشین یا سازمان'
               : 'مثلاً نام یک ماشین، پروژه یا سازمان'}
             className="w-full rounded-xl border border-border-strong bg-surface-raised py-3 ps-12 pe-4 text-base text-content placeholder:text-content-muted"
@@ -104,7 +107,7 @@ export function SearchPanel({
                   <li key={entry.id} className="min-w-0">
                     <Link
                       href={entry.href}
-                      prefetch={entry.group === 'product' ? false : null}
+                      prefetch={entry.group === 'product' || entry.group === 'order' ? false : null}
                       className="flex h-full min-h-16 items-center gap-3 rounded-xl border border-border px-4 py-3 hover:border-border-strong hover:bg-surface-sunken"
                     >
                       <Icon className="size-5 shrink-0 text-accent-on-surface" aria-hidden="true" />
