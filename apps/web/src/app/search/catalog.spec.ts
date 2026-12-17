@@ -129,6 +129,8 @@ function useProvinceNavigation(session: WebSession, modules: string[]): void {
 
 describe('marketplace records in portal search', () => {
   const buyer = makeSession('ORG_A', ['PROCUREMENT_USER']);
+  const supplier = makeSession('ORG_A', ['SUPPLIER']);
+  const dual = makeSession('ORG_A', ['PROCUREMENT_USER', 'SUPPLIER']);
   const order = {
     id: 'ORD_1001', status: 'PENDING', createdAt: '2026-09-20T08:00:00.000Z',
     buyerOrganizationId: 'ORG_A', supplierOrganizationId: 'ORG_PRIVATE',
@@ -137,6 +139,9 @@ describe('marketplace records in portal search', () => {
       offerId: 'OFR_PRIVATE', productId: 'PRD_PRIVATE', productName: 'private line',
       quantity: 2, unitPriceMinor: '45000000', lineTotalMinor: '90000000', currency: 'IRR',
     }],
+  };
+  const incoming = {
+    ...order, id: 'ORD_2002', buyerOrganizationId: 'ORG_PRIVATE', supplierOrganizationId: 'ORG_A',
   };
   const product: Product = {
     id: 'PRD_SEED_FILTER',
@@ -253,17 +258,73 @@ describe('marketplace records in portal search', () => {
     expect([...entries, ...recordCoverage].some(({ group }) => group === 'order')).toBe(false);
   });
 
-  it('does not request buyer records for a supplier with the orders menu', async () => {
-    const supplier = makeSession('ORG_A', ['SUPPLIER']);
+  it('finds only incoming references for a supplier and binds both links to the supplier tenant', async () => {
     useProvinceNavigation(supplier, ['parts']);
+    gateway.mockResolvedValueOnce({
+      data: { items: [incoming], nextCursor: 'private cursor' }, correlationId: 'incoming',
+    });
+    const catalog = await loadSearchCatalog(supplier);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const [request] = gateway.mock.calls[0]!;
+    expect(request.path).toBe(`/v1/orders?role=SUPPLIER&limit=${ORDERS_PER_PAGE}`);
+    expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG_A');
+    const matches = searchEntries(catalog.entries, 'ord-۲۰۰۲');
+    expect(matches).toEqual([{
+      id: 'supplierOrder:ORD_2002', group: 'supplierOrder', title: 'سفارش دریافتی',
+      identifier: incoming.id, href: expect.any(String),
+    }]);
+    expect(searchEntries(catalog.entries, 'ORD_2003')).toEqual([]);
+    expect(JSON.stringify(catalog)).not.toMatch(/PRIVATE|private|90000000|45000000|IRR|PENDING|ORG_A/);
+    const coverage = catalog.recordCoverage.find(({ group }) => group === 'supplierOrder');
+    expect(coverage).toMatchObject({ state: 'READY', count: 1, limited: true });
+    const detail = new URL(matches[0]!.href, 'https://portal.test');
+    const list = new URL(coverage!.href, 'https://portal.test');
+    expect(detail.pathname).toBe('/orders/ORD_2002');
+    expect(list.pathname).toBe('/orders');
+    for (const url of [detail, list]) {
+      const query = Object.fromEntries(url.searchParams);
+      expect(await pageParams(supplier, query)).toEqual({ role: 'SUPPLIER' });
+      expect(await pageParams(makeSession('ORG_B', ['SUPPLIER']), query)).toEqual({});
+    }
+  });
+
+  it('retains both order groups for a dual-role user', async () => {
+    useProvinceNavigation(dual, ['parts']);
+    gateway.mockImplementation(async ({ path }) => ({
+      data: { items: [path.includes('role=SUPPLIER') ? incoming : order] }, correlationId: 'dual',
+    }));
+    const { entries, recordCoverage } = await loadSearchCatalog(dual);
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(searchEntries(entries, 'ord').map(({ id }) => id)).toEqual([
+      'order:ORD_1001', 'supplierOrder:ORD_2002',
+    ]);
+    expect(recordCoverage.map(({ group }) => group)).toEqual(expect.arrayContaining(['order', 'supplierOrder']));
+  });
+
+  it('rejects a mixed supplier page even when the foreign row belongs to the buyer', async () => {
+    useProvinceNavigation(dual, ['parts']);
+    gateway.mockImplementation(async ({ path }) => ({
+      data: { items: path.includes('role=SUPPLIER') ? [incoming, order] : [order] }, correlationId: 'mixed',
+    }));
+    const { entries, recordCoverage } = await loadSearchCatalog(dual);
+    expect(searchEntries(entries, 'ord').map(({ id }) => id)).toEqual(['order:ORD_1001']);
+    expect(recordCoverage).toContainEqual(expect.objectContaining({
+      group: 'supplierOrder', state: 'UNAVAILABLE', count: 0,
+    }));
+  });
+
+  it('hides forbidden supplier coverage and results', async () => {
+    useProvinceNavigation(supplier, ['parts']);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(403, 'supplier-denied'));
     const { entries, recordCoverage } = await loadSearchCatalog(supplier);
-    expect(entries.some(({ href }) => href === '/orders')).toBe(true);
-    expect(gateway).not.toHaveBeenCalled();
-    expect([...entries, ...recordCoverage].some(({ group }) => group === 'order')).toBe(false);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect([...entries, ...recordCoverage].some(({ group }) => group === 'supplierOrder')).toBe(false);
   });
 
   it.each([
     ['parts disabled', buyer, ['procurement']],
+    ['parts disabled for supplier', supplier, ['procurement']],
+    ['supplier auditor', makeSession('ORG_A', ['SUPPLIER', 'AUDITOR']), ['parts']],
     ['unrelated role', makeSession('ORG_A', ['FLEET_MANAGER']), ['parts']],
     ['auditor', makeSession('ORG_A', ['PROCUREMENT_USER', 'AUDITOR']), ['parts']],
     ['no active tenant', makeSession(null, ['SYSTEM_ADMIN']), ['parts']],

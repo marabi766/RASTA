@@ -1,13 +1,13 @@
 'use client';
 
-import { Archive, ArrowLeft, Building2, FolderKanban, LayoutGrid, Package, Search, ShoppingCart, Truck } from 'lucide-react';
+import { Archive, ArrowLeft, Building2, FolderKanban, Inbox, LayoutGrid, Package, Search, ShoppingCart, Truck } from 'lucide-react';
 import Link from 'next/link';
 import { useState } from 'react';
 
 import { toPersianDigits } from '@/lib/format';
 import { Alert, EmptyState, Identifier, Section } from '@/ui';
 
-import { MAX_SEARCH_LENGTH, searchEntries, type SearchEntry } from './match';
+import { isMarketplaceRecord, MAX_SEARCH_LENGTH, searchEntries, type SearchEntry } from './match';
 import type { SearchRecordCoverage } from './records';
 
 const GROUPS = [
@@ -15,6 +15,7 @@ const GROUPS = [
   { id: 'organization', title: 'سازمان‌ها', Icon: Building2 },
   { id: 'product', title: 'کالاها و خدمات', Icon: Package },
   { id: 'order', title: 'سفارش‌های خرید', Icon: ShoppingCart },
+  { id: 'supplierOrder', title: 'سفارش‌های دریافتی', Icon: Inbox },
   { id: 'asset', title: 'ماشین‌آلات', Icon: Truck },
   { id: 'project', title: 'پروژه‌ها', Icon: FolderKanban },
   { id: 'warehouse', title: 'انبارها', Icon: Archive },
@@ -81,7 +82,11 @@ export function SearchPanel({
             {loaded.map(({ group, label, href, count, limited }) => (
               <li key={group}>
                 {results.some((entry) => entry.group === 'module' && entry.href === href) ? label : (
-                  <Link href={href} className="font-medium text-accent-on-surface underline underline-offset-4">
+                  <Link
+                    href={href}
+                    prefetch={isMarketplaceRecord(group) ? false : null}
+                    className="font-medium text-accent-on-surface underline underline-offset-4"
+                  >
                     {label}
                   </Link>
                 )}
@@ -107,7 +112,7 @@ export function SearchPanel({
                   <li key={entry.id} className="min-w-0">
                     <Link
                       href={entry.href}
-                      prefetch={entry.group === 'product' || entry.group === 'order' ? false : null}
+                      prefetch={isMarketplaceRecord(entry.group) ? false : null}
                       className="flex h-full min-h-16 items-center gap-3 rounded-xl border border-border px-4 py-3 hover:border-border-strong hover:bg-surface-sunken"
                     >
                       <Icon className="size-5 shrink-0 text-accent-on-surface" aria-hidden="true" />
