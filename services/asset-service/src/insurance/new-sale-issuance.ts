@@ -10,7 +10,12 @@ import {
 import { getContext, RastaError } from '@rasta/nest-common';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
-import type { AttemptKey, NewSaleAttemptStore, Simulation } from './new-sale-attempt-store';
+import {
+  recheckAccess,
+  type AttemptKey,
+  type NewSaleAttemptStore,
+  type Simulation,
+} from './new-sale-attempt-store';
 import type { InsuranceService } from './insurance.service';
 
 export const fixtureCommandSchema = z.strictObject({
@@ -61,9 +66,11 @@ const initialPollMs = 50;
 const maxPollMs = 500;
 
 // Isolated fixture only. No HTTP/module registration, policy or payment.
-export type PreparedSimulation = { request: AttemptKey } & (
-  { beforeClaim: () => void } | { beforeDispatch: () => Promise<void> }
-);
+export type PreparedSimulation = {
+  request: AttemptKey;
+  beforeClaim?: () => void;
+  beforeDispatch: () => Promise<void>;
+};
 
 export abstract class FixtureIssuanceAdapter {
   // Coalesce overlapping calls here only. The database owns every decision
@@ -94,17 +101,23 @@ export abstract class FixtureIssuanceAdapter {
   private async run(input: unknown, operation: Operation): Promise<Simulation> {
     const prepared = await this.prepare(input);
     const flight = operation + prepared.request.requestHash;
-    const pending = this.inFlight.get(flight);
-    if (pending) return pending;
-    const result = this.resolveAttempt(prepared, operation);
-    const safe = result
-      .catch((error: unknown) => {
-        if (error instanceof RastaError) throw error;
-        throw RastaError.internal('Insurance simulation store unavailable');
-      })
-      .finally(() => this.inFlight.delete(flight));
-    this.inFlight.set(flight, safe);
-    return safe;
+    let pending = this.inFlight.get(flight);
+    if (!pending) {
+      pending = this.resolveAttempt(prepared, operation).finally(() =>
+        this.inFlight.delete(flight),
+      );
+      this.inFlight.set(flight, pending);
+    }
+    try {
+      const result = await pending;
+      // Share the durable outcome, never the caller's authorization. A transfer
+      // can happen during provider I/O, the completion write or a replay read.
+      if (result.status === 'SIMULATED') await recheckAccess(prepared.request);
+      return result;
+    } catch (error) {
+      if (error instanceof RastaError) throw error;
+      throw RastaError.internal('Insurance simulation store unavailable');
+    }
   }
 
   protected assertFresh(
@@ -130,17 +143,15 @@ export abstract class FixtureIssuanceAdapter {
     let prior = await this.attempts.read(request);
     if (!prior) {
       if (operation === 'lookup') return unverified;
-      if ('beforeClaim' in prepared) prepared.beforeClaim();
+      prepared.beforeClaim?.();
       const token = await this.attempts.claim(request);
       if (token) {
-        if ('beforeDispatch' in prepared) {
-          try {
-            await prepared.beforeDispatch();
-          } catch (error) {
-            // Close a claim invalidated while waiting for the durable insert.
-            await this.attempts.finish(request, token, unverified);
-            throw error;
-          }
+        try {
+          await prepared.beforeDispatch();
+        } catch (error) {
+          // Close a claim invalidated while waiting for the durable insert.
+          await this.attempts.finish(request, token, unverified);
+          throw error;
         }
         const reply = await this.request(request.requestHash, 'simulate');
         const outcome = reply === timeout ? ({ status: 'TIMED_OUT' } as const) : reply;
@@ -166,7 +177,7 @@ export abstract class FixtureIssuanceAdapter {
     if (operation !== 'lookup') return unverified;
 
     // Only explicit status checks may recover timeouts or a crashed writer.
-    if ('beforeDispatch' in prepared) await prepared.beforeDispatch();
+    await recheckAccess(request);
     const reply = await this.request(request.requestHash, 'lookup');
     if (reply === timeout || reply.status !== 'SIMULATED') return unverified;
     if (await this.attempts.finish(request, prior.token, reply)) return reply;
@@ -208,12 +219,21 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter {
 
     // Recheck the module, role and current asset ownership even on replay.
     // Omitting renewalPolicyId always obtains the new-sale window.
-    const comparison = await this.insurance.compareQuotes(assetId);
+    const compare = () => this.insurance.compareQuotes(assetId);
+    const comparison = await compare();
     const scope = hashRequest({ organizationId, key });
     const binding = hashRequest({ scope, userId, assetId, selection });
     return {
-      request: { key: scope, requestHash: binding },
+      request: {
+        key: scope,
+        requestHash: binding,
+        // Historical receipts remain available to authorized callers after expiry.
+        recheckNewSale: async () => {
+          await compare();
+        },
+      },
       beforeClaim: () => this.assertFresh(comparison, selection),
+      beforeDispatch: async () => this.assertFresh(await compare(), selection),
     };
   }
 }
