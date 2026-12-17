@@ -1000,7 +1000,16 @@ describe('reading', () => {
         premiumMinor: '9223372036854775807',
         deductibleMinor: '35000',
       };
+      const original = {
+        premiumMinor: selected.premiumMinor,
+        deductibleMinor: selected.deductibleMinor,
+      };
+      const fresh = { premiumMinor: '9223372036854775806', deductibleMinor: '35001' };
       const both = { ...comparison, offers: { ...comparison.offers, sampleB: selected } };
+      const repriced = {
+        ...both,
+        offers: { ...both.offers, sampleB: { ...selected, ...fresh } },
+      };
       const renewing = {
         ...both,
         window: {
@@ -1010,6 +1019,7 @@ describe('reading', () => {
         },
       };
       const otherPolicy = 'INS_01J00000000000000000000001';
+      const repricedRenewal = { ...renewing, offers: repriced.offers };
       const submit = (form: FormData, id = ASSET, renewalPolicyId: string | null = null) =>
         submitInsuranceReview(id, renewalPolicyId, { kind: 'IDLE' }, form);
 
@@ -1168,6 +1178,7 @@ describe('reading', () => {
           assetId: ASSET,
           renewalPolicyId: renewal.id,
           sample: 'sampleB',
+          original,
           terms: expect.stringMatching(/^[\w-]{43}$/),
           exp: expect.any(Number),
         });
@@ -1224,16 +1235,76 @@ describe('reading', () => {
       });
 
       it.each([
-        [
-          'one rial premium',
-          renewal,
-          {
+        { premiumMinor: fresh.premiumMinor },
+        { deductibleMinor: fresh.deductibleMinor },
+        fresh,
+      ])(
+        'requires fresh renewal review and compares only signed fixture amounts for %j',
+        async (change) => {
+          const form = await selection(true);
+          form.set('premiumMinor', '1');
+          form.set('deductibleMinor', '2');
+          form.set('sample', 'sampleA');
+          const quote = {
             ...renewing,
-            offers: {
-              ...both.offers,
-              sampleB: { ...selected, premiumMinor: '9223372036854775806' },
+            offers: { ...renewing.offers, sampleB: { ...selected, ...change } },
+          };
+          const policies = answering([renewal]);
+          const quotes = answering(quote);
+          await withFetch(
+            (url, init) =>
+              (String(url).endsWith('/insurance-policies') ? policies : quotes).impl(url, init),
+            async () => {
+              const result = await submit(form, ASSET, renewal.id);
+              if (result.kind !== 'CHANGED') throw new Error('Expected fresh renewal selection');
+              const { repricing, ...recovery } = result;
+              expect(repricing).toEqual({
+                sample: 'sampleB',
+                original,
+                fresh: { ...original, ...change },
+              });
+              expectRecovery(recovery, 'CHANGED', renewal.id);
+              jest.mocked(currentSession).mockResolvedValueOnce({
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              });
+              expect(await submitInsuranceReview(ASSET, renewal.id, result, form)).toEqual({
+                kind: 'UNAVAILABLE',
+              });
             },
-          },
+          );
+          expect(policies.urls).toHaveLength(1);
+          expect(quotes.urls).toHaveLength(1);
+        },
+      );
+
+      it.each([
+        [
+          'repriced after a premium change',
+          { ...renewal, premiumMinor: '1' },
+          repricedRenewal,
+          200,
+          'CHANGED',
+        ],
+        [
+          'repriced after an insured value change',
+          { ...renewal, insuredValueMinor: '0' },
+          repricedRenewal,
+          200,
+          'CHANGED',
+        ],
+        [
+          'repriced with a different gap',
+          { ...renewal, validTo: '2027-01-11T21:30:00Z' },
+          repricedRenewal,
+          200,
+          'CHANGED',
+        ],
+        [
+          'repriced with shifted dates',
+          { ...renewal, validTo: both.window.validFrom },
+          repriced,
           200,
           'CHANGED',
         ],
@@ -1374,18 +1445,6 @@ describe('reading', () => {
         const { impl } = answering({ ...both, coverageOverlap: true });
         expectRecovery(await withFetch(impl, () => submit(form)), 'CHANGED');
       });
-
-      const original = {
-        premiumMinor: selected.premiumMinor,
-        deductibleMinor: selected.deductibleMinor,
-      };
-      const repriced = {
-        ...both,
-        offers: {
-          ...both.offers,
-          sampleB: { ...selected, premiumMinor: '9223372036854775806', deductibleMinor: '35001' },
-        },
-      };
 
       describe('explicit new-sale simulation', () => {
         const endpoint = `http://gateway.test:3000/v1/assets/${ASSET}`;

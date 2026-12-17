@@ -497,8 +497,8 @@ export async function fetchInsuranceQuotes(
         renewalPolicyId,
         sample,
         terms: termsDigest(result.data, sample, renewal),
-        // Signed payloads are readable. Include only the displayed new-sale fixture amounts.
-        ...(!renewal && { original: amountsOf(offer) }),
+        // Signed payloads are readable. Keep current policy terms in the digest only.
+        original: amountsOf(offer),
       },
       webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
     );
@@ -571,12 +571,8 @@ export async function reviewInsuranceQuote(
   if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
   if (termsDigest(result.data, sample, renewal) !== selection.terms) {
     const { original } = selection;
-    // Restoring only the signed amounts must recover the exact original terms, including overlap.
-    if (
-      !renewal &&
-      original &&
-      termsDigest(result.data, sample, undefined, original) === selection.terms
-    ) {
+    // Restore only the fixture amounts. The fresh policy, window and overlap must still match.
+    if (original && termsDigest(result.data, sample, renewal, original) === selection.terms) {
       return { kind: 'CHANGED', repricing: { sample, original, fresh: amountsOf(offer) } };
     }
     return { kind: 'CHANGED' };

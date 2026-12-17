@@ -281,7 +281,7 @@ function OfferReview({
         ) : message ? (
           <div className="flex flex-col gap-2">
             <Alert tone="info">{message}</Alert>
-            {!renewal && state.kind === 'CHANGED' && state.repricing && (
+            {state.kind === 'CHANGED' && state.repricing && (
               <RepricedOffer change={state.repricing} samples={samples} />
             )}
             {(state.kind === 'CHANGED' || state.kind === 'UNAVAILABLE') && state.comparisonHref && (
