@@ -768,7 +768,17 @@ export class ReturnService {
       context.userId ?? context.callerService ?? SERVICE_NAME,
       command === 'reconcile' ? 'release' : { status, version },
     );
-    if (!row) throw invalidReplay();
+    // The receipt projection drops the buyer and request IDs on each line.
+    // Verify the whole filing against the authorized parties while those IDs are available.
+    if (
+      !row ||
+      row.id !== parties.id ||
+      row.orderId !== parties.orderId ||
+      row.organizationId !== parties.organizationId ||
+      row.supplierOrganizationId !== parties.supplierOrganizationId ||
+      !hasBoundLines(row)
+    )
+      throw invalidReplay();
 
     // Reconstruct the original view. Later decisions and physical progress must neither
     // invalidate a genuine retry nor disclose anything from after the recorded command.
