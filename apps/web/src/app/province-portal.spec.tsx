@@ -81,6 +81,8 @@ const receiptQueue = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=B
 const grouped = ['/procurement/demands', '/procurement/discovery'] as const;
 const buyer = '/procurement/discovery?view=buyer';
 const supplier = '/procurement/discovery?view=supplier';
+const publishedInvitations = `${supplier}&status=PUBLISHED`;
+const publishedQueue = `[aria-labelledby="home-shortcuts"] a[href^="${publishedInvitations}&"]`;
 const journey = (href: string): boolean =>
   selling.includes(href) || href.startsWith('/procurement/');
 
@@ -129,7 +131,10 @@ async function portal(
   expect(links('[aria-labelledby="home-shortcuts"] a')).toEqual(
     expected
       .filter((path) => path !== registration)
-      .map((path) => hrefs.find((href) => href.split('&ctx=')[0] === path)),
+      .flatMap((path) => {
+        const href = hrefs.find((entry) => entry.split('&ctx=')[0] === path);
+        return path === supplier ? [href, href?.replace(supplier, publishedInvitations)] : [href];
+      }),
   );
   for (const href of hrefs) {
     if (href.includes('?')) expect(href).toMatch(/&ctx=[A-Za-z0-9_-]+$/);
@@ -165,6 +170,15 @@ it.each([
     deniedRoles: ['PROCUREMENT_USER'],
     link: supplier,
     side: 'SUPPLIER',
+    status: 'PUBLISHED',
+    empty: 'استعلامی با این وضعیت یافت نشد.',
+  },
+  {
+    roles: ['SUPPLIER', 'PROCUREMENT_USER'],
+    deniedRoles: ['PROCUREMENT_USER'],
+    link: supplier,
+    side: 'SUPPLIER',
+    status: undefined,
     empty: 'دعوت‌نامه‌ای برای سازمان فعال یافت نشد.',
   },
   {
@@ -172,19 +186,21 @@ it.each([
     deniedRoles: ['SUPPLIER', 'PROCUREMENT_USER'],
     link: buyer,
     side: 'BUYER',
+    status: undefined,
     empty: 'برای سازمان فعال استعلامی یافت نشد.',
   },
-])('opens only the permitted $side RFQ list and rechecks saved links', async (scenario) => {
-  const { roles, deniedRoles, link, side, empty } = scenario;
+])('opens only the permitted $side RFQ list with status $status and rechecks saved links', async (scenario) => {
+  const { roles, deniedRoles, link, side, empty, status } = scenario;
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
     provinceId: 'sample',
     modules: ['procurement', 'rfq'],
   });
   const actor = session(roles);
-  const { entries } = await portal(actor, [...grouped, link]);
+  const { entries, home } = await portal(actor, [...grouped, link]);
   const [entry] = searchEntries(entries, 'RFQ');
-  if (!entry) throw new Error('Missing RFQ navigation');
-  const { searchParams } = new URL(entry.href, 'http://portal.test');
+  const href = status ? home.querySelector(publishedQueue)?.getAttribute('href') : entry?.href;
+  if (!href) throw new Error('Missing RFQ navigation');
+  const { searchParams } = new URL(href, 'http://portal.test');
   const { default: DiscoveryPage } = await import('./procurement/discovery/page');
   const { callGateway } = await import('@/server/gateway');
   const { renderToStaticMarkup } = await import('react-dom/server');
@@ -195,10 +211,11 @@ it.each([
   });
   const props = { searchParams: Promise.resolve(Object.fromEntries(searchParams)) };
   const page = await DiscoveryPage(props);
+  const filter = status ? `&status=${status}` : '';
   expect(gateway).toHaveBeenCalledTimes(1);
   expect(gateway).toHaveBeenCalledWith(
     expect.objectContaining({
-      path: expect.stringMatching(`^/v1/rfqs[?]side=${side}&`),
+      path: expect.stringMatching(`^/v1/rfqs[?]side=${side}&limit=[0-9]+${filter}$`),
       credential: expect.objectContaining({ organizationId: actor.organizationId }),
     }),
   );
@@ -919,6 +936,11 @@ it('drops stale links, counts, records, tabs and cursors when switching organiza
     pageParams(actor, Object.fromEntries(new URLSearchParams(location.search)));
   const [invitation] = searchEntries(invited, 'دعوت تأمین‌کننده');
   const [rfq] = searchEntries(buying, 'RFQ');
+  const filtered = first.querySelector(publishedQueue)?.getAttribute('href');
+  if (!filtered) throw new Error('Missing published invitations');
+  history.replaceState(null, '', filtered);
+  expect(await params(a)).toEqual({ view: 'supplier', status: 'PUBLISHED' });
+  expect(await params(b)).toEqual({});
   if (!invitation || !rfq) throw new Error('Missing RFQ navigation');
   history.replaceState(null, '', invitation.href + '&cursor=first');
   expect(await params(a)).toEqual({ view: 'supplier', cursor: 'first' });

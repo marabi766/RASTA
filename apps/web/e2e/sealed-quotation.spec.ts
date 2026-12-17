@@ -142,8 +142,15 @@ test('an invited supplier retains one sealed quotation across reload and buyer r
       };
     }
     const { page: supplier } = await visit('supplier');
-    await supplier.goto('/procurement/discovery');
+    const published = { name: 'دعوت‌نامه‌های استعلام منتشرشده', exact: true };
+    await supplier.goto('/');
     await expect(supplier.locator('html')).toHaveAttribute('dir', 'rtl');
+    const shortcuts = supplier.getByRole('region', { name: 'دسترسی سریع' });
+    await expect(
+      shortcuts.getByRole('link', { name: 'دعوت‌نامه‌های استعلام قیمت', exact: true }),
+    ).toHaveAttribute('href', /^\/procurement\/discovery\?view=supplier&ctx=[\w-]+$/);
+    await shortcuts.getByRole('link', published).click();
+    await expect(supplier.getByRole('combobox', { name: 'وضعیت استعلام' })).toHaveValue('PUBLISHED');
     await supplier.locator('main a[href*="' + detail + '"]').click({ timeout: 15000 });
 
     await supplier.getByLabel(/قیمت واحد/).fill('۳۰۰۲۳۹۹۷۵۱۵۸۰۳۳۱', { timeout: 5000 });
@@ -202,6 +209,10 @@ test('an invited supplier retains one sealed quotation across reload and buyer r
     expect(deniedWrite.status()).toBe(404);
     expectNotDisclosed(await deniedWrite.text(), privateFields);
     const { page: buyer, headers: owner } = await visit('buyer');
+    await buyer.goto('/');
+    const buyerShortcuts = buyer.getByRole('region', { name: 'دسترسی سریع' });
+    await expect(buyerShortcuts.getByRole('link', { name: 'استعلام‌های خرید' })).toBeVisible();
+    await expect(buyerShortcuts.getByRole('link', published)).toHaveCount(0);
     const buyerDetail = await buyer.goto(detail);
     expectNotDisclosed(await buyerDetail?.text(), sealedFields);
     await buyer

@@ -47,10 +47,11 @@ const BUYER_RECEIPTS = 'buyer-receipts';
 const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
 const SUPPLIER_DISPATCHES = 'supplier-dispatches';
 const SELLER_LOW_STOCK = 'seller-low-stock';
+const PUBLISHED_INVITATIONS = 'published-invitations';
 const ORGANIZATION_WORK = [
   '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
   SELLER_OFFERS, SELLER_LOW_STOCK,
-  '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS,
+  '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
   '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
 ] as const;
@@ -76,6 +77,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [AGGREGATIONS]: 'پیگیری وضعیت و مهلت تجمیع نیازها',
   [BUYER_RFQS]: 'مشاهدهٔ استعلام‌های محرمانهٔ سازمان خریدار',
   [SUPPLIER_INVITATIONS]: 'استعلام‌هایی که سازمان شما به آن‌ها دعوت شده است',
+  [PUBLISHED_INVITATIONS]: 'بررسی مهلت ارسال پیشنهاد محرمانه برای دعوت‌نامه‌های سازمان شما',
   '/suppliers': 'بررسی مشخصات و وضعیت تأمین‌کنندگان',
   '/returns': 'پیگیری درخواست‌های بازگشت کالا',
   '/maintenance': 'برنامه و سوابق نگهداری',
@@ -157,7 +159,13 @@ export default async function HomePage() {
       label: 'کمبود موجودی قطعات',
     });
   }
-  // Keep both confidential RFQ shortcuts reachable alongside order queues and seller tools.
+  if (actingOrganization && visibleDestinations.has(SUPPLIER_INVITATIONS)) {
+    queues.set(PUBLISHED_INVITATIONS, {
+      href: pageHref(session, AGGREGATIONS, { view: 'supplier', status: 'PUBLISHED' }),
+      label: 'دعوت‌نامه‌های استعلام منتشرشده',
+    });
+  }
+  // Filtered queues must not displace the full RFQ lists or other shortcuts.
   const shortcutLimit = HOME_SHORTCUT_LIMIT + (seller ? 1 : 0) + queues.size;
   const shortcuts = workOrder.flatMap(href => {
     const item = queues.get(href) ?? navigation.find(entry => (entry.destination ?? entry.href) === href);
