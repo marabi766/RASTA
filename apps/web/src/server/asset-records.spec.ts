@@ -973,6 +973,7 @@ describe('reading', () => {
     const renewal = {
       id: 'INS_01J00000000000000000000000',
       policyNumber: 'POL-PRIVATE',
+      renewalEligible: true,
       insurerName: 'نمونه',
       coverage: 'THIRD_PARTY',
       premiumMinor: null,
@@ -1178,6 +1179,8 @@ describe('reading', () => {
     });
 
     it.each([
+      { renewalEligible: false },
+      { renewalEligible: undefined },
       { id: 'POL-PRIVATE' },
       { coverage: 'COMPREHENSIVE' },
       { status: 'CANCELLED' as const },
@@ -1319,14 +1322,22 @@ describe('reading', () => {
   };
 
   it('reads the policies of this asset and keeps only what a screen renders', async () => {
-    const { impl, urls } = answering([POLICY]);
+    const { impl, urls } = answering([{ ...POLICY, renewalEligible: true }]);
     const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
 
     expect(urls).toEqual([`http://gateway.test:3000/v1/assets/${ASSET}/insurance-policies`]);
     expect(result?.kind).toBe('OK');
     if (result?.kind !== 'OK') return;
     expect(result.data).toHaveLength(1);
+    expect(result.data[0]?.renewalEligible).toBe(true);
     expect(JSON.stringify(result.data)).not.toMatch(/DOC_SECRET|organizationId|assetId/);
+  });
+
+  it('rejects a non-boolean renewal decision', async () => {
+    const { impl } = answering([{ ...POLICY, renewalEligible: 'false' }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'MALFORMED',
+    });
   });
 
   describe.each(['premiumMinor', 'insuredValueMinor'] as const)('policy %s', (field) => {

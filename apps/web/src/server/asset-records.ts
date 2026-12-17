@@ -182,6 +182,7 @@ const policySchema = z.object({
   validFrom: renderableDate,
   validTo: renderableDate,
   status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),
+  renewalEligible: z.boolean().optional(),
   daysUntilExpiry: z.number().int(),
 });
 
@@ -202,9 +203,10 @@ export type InspectionSummary = z.infer<typeof inspectionSchema>;
 
 const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 
-// The service also checks ownership, the configured warning period and overlapping policies.
+// Older policy lists carry no decision. Recheck dates in case the policy expired in transit.
 export function canPreviewRenewal(policy: InsurancePolicySummary, now: Date): boolean {
   return (
+    policy.renewalEligible === true &&
     policyId.safeParse(policy.id).success &&
     policy.status === 'ACTIVE' &&
     policy.coverage === 'THIRD_PARTY' &&

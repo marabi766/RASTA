@@ -337,6 +337,7 @@ describe('fixture comparison', () => {
   } as const;
   const title = 'مقایسهٔ آزمایشی بیمه';
   const renewal = policy({
+    renewalEligible: true,
     id: 'INS_01J00000000000000000000000',
     coverage: 'THIRD_PARTY',
     validTo: '2027-01-10T20:30:00Z',
@@ -432,6 +433,16 @@ describe('fixture comparison', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
+  it.each([false, undefined])(
+    'hides renewal without affirmative eligibility (%s)',
+    (renewalEligible) => {
+      const selected = { ...renewal, renewalEligible };
+      render(<AssetRecords {...renewalProps} policies={ok([selected])} renewal={selected} />);
+      expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+      expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    },
+  );
+
   it('offers no renewal link or prices when forbidden', () => {
     render(<AssetRecords {...renewalProps} quotes={{ kind: 'FORBIDDEN' }} />);
     expect(screen.queryByRole('link')).toBeNull();
@@ -446,6 +457,7 @@ describe('fixture comparison', () => {
       />,
     );
     expect(screen.getByText(/بدون هم‌پوشانی/)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
     expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
   });
 
