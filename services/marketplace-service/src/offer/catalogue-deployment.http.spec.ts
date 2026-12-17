@@ -9,6 +9,7 @@ import {
   RequestContextMiddleware,
   RolesGuard,
 } from '@rasta/nest-common';
+import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
 import { EventPublisher } from '../events/publisher';
 import { PrismaService } from '../prisma/prisma.service';
@@ -204,6 +205,63 @@ describe('catalogue deployment access', () => {
     expect(findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { organizationId: 'ORG_TEST' } }),
     );
+  });
+
+  it.each([
+    { path: '/v1/offers', role: seller },
+    { path: '/v1/products/PRD_TEST/offers', role: buyer },
+  ])('withholds substituted drafts from $path and its error body', async ({ path, role }) => {
+    env.RASTA_PROVINCE_PROFILE = enabled;
+    const privateStock = 987654;
+    const correlationId = '01JABCDEFGHJKMNPQRSTVWXYZ0';
+    findMany.mockResolvedValueOnce([
+      {
+        ...offer,
+        availableQuantity: privateStock,
+        id: 'OFR_PRIVATE',
+        organizationId: 'ORG_FOREIGN',
+        productId: 'PRD_OTHER',
+        product: { id: 'PRD_OTHER', status: 'ACTIVE', kind: 'GOOD' },
+        status: 'DRAFT',
+        minimumQuantity: 1,
+        unitPriceMinor: BigInt(offer.unitPriceMinor),
+        updatedAt: new Date(priceEdit.expectedRevision),
+      },
+    ]);
+    const response = await request(app.getHttpServer())
+      .get(path)
+      .set('x-correlation-id', correlationId)
+      .set('Authorization', 'Bearer ' + role)
+      .expect(500);
+    expect(response.body).toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(response.body).not.toHaveProperty('items');
+    expectNotDisclosed(
+      response.body,
+      [
+        'OFR_PRIVATE',
+        'ORG_FOREIGN',
+        'PRD_OTHER',
+        offer.unitPriceMinor,
+        String(privateStock),
+        priceEdit.expectedRevision,
+      ],
+      { metadata: { correlationId } },
+    );
+  });
+
+  it('treats a different active product as missing on the compare page', async () => {
+    env.RASTA_PROVINCE_PROFILE = enabled;
+    findProduct.mockResolvedValueOnce({
+      ...product,
+      id: 'PRD_OTHER',
+      status: 'ACTIVE',
+      kind: 'GOOD',
+    });
+    const response = await request(app.getHttpServer())
+      .get('/v1/products/PRD_TEST')
+      .set('Authorization', 'Bearer ' + buyer)
+      .expect(404);
+    expect(response.text).not.toContain('PRD_OTHER');
   });
 
   describe('completed product keys', () => {

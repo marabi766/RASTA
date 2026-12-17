@@ -5,6 +5,9 @@ import type { PrismaService } from '../prisma/prisma.service';
 import { CatalogueService } from './catalogue.service';
 import { searchProductsQuerySchema } from './dto';
 
+const activeProduct = { id: 'A', kind: 'GOOD', status: 'ACTIVE' };
+const published = { productId: 'A', status: 'PUBLISHED' };
+
 function catalogue() {
   const $queryRaw = jest.fn();
   const findMany = jest.fn();
@@ -66,6 +69,53 @@ function catalogue() {
 }
 
 describe('catalogue ranking', () => {
+  const listing = {
+    ...published,
+    product: activeProduct,
+    organizationId: 'ORG_A',
+    minimumQuantity: 1,
+    availableQuantity: 2,
+    unitPriceMinor: 5n,
+  };
+
+  it.each([
+    { reason: 'wrong offer product', change: { productId: 'B' } },
+    { reason: 'wrong joined product', change: { product: { ...activeProduct, id: 'B' } } },
+    { reason: 'archived', change: { product: { ...activeProduct, status: 'ARCHIVED' } } },
+    { reason: 'mixed kinds', change: { product: { ...activeProduct, kind: 'SERVICE' } } },
+    { reason: 'missing product', change: { product: null } },
+    { reason: 'draft', change: { status: 'DRAFT' } },
+    { reason: 'withdrawn without stock', change: { status: 'WITHDRAWN', availableQuantity: 0 } },
+  ])('rejects mixed comparisons before checking any supplier ($reason)', async ({ change }) => {
+    const { offersFor, findOffers, isEligible } = catalogue();
+    findOffers.mockResolvedValue([listing, { ...listing, organizationId: 'ORG_B', ...change }]);
+    await expect(offersFor('ORG_BUYER')).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(isEligible).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ...listing, product: null },
+    { ...listing, product: { ...activeProduct, kind: 'UNKNOWN' } },
+    { ...listing, productId: 'B', product: { ...activeProduct, id: 'B' } },
+  ])('does not trust the first row as the requested product (case %#)', async (row) => {
+    const { offersFor, findOffers, isEligible } = catalogue();
+    findOffers.mockResolvedValue([row]);
+    await expect(offersFor('ORG_BUYER')).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(isEligible).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ...activeProduct, offers: [listing, { ...listing, status: 'DRAFT' }] },
+    { ...activeProduct, offers: [{ ...listing, productId: 'B' }] },
+    { ...activeProduct, status: 'ARCHIVED', offers: [listing] },
+    { ...activeProduct, kind: 'UNKNOWN', offers: [listing] },
+  ])('rejects inconsistent ranked comparisons before projection (case %#)', async (row) => {
+    const { search, $queryRaw, findMany } = catalogue();
+    $queryRaw.mockResolvedValue([{ productId: 'A' }]);
+    findMany.mockResolvedValue([row]);
+    await expect(search()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  });
+
   it.each([
     { sort: undefined, key: { unitPriceMinor: 'asc' } },
     { sort: 'PRICE_DESC', key: { unitPriceMinor: 'desc' } },
@@ -77,8 +127,25 @@ describe('catalogue ranking', () => {
       $queryRaw.mockResolvedValue([{ productId: 'PRD_3' }, { productId: 'PRD_1' }]);
       const firstPrice = sort === 'PRICE_DESC' ? 9007199254740997n : 9007199254740995n;
       findMany.mockResolvedValue([
-        { id: 'PRD_1', offers: [{ unitPriceMinor: 9007199254740996n, leadTimeDays: 2 }] },
-        { id: 'PRD_3', offers: [{ unitPriceMinor: firstPrice, leadTimeDays: 1 }] },
+        {
+          ...activeProduct,
+          id: 'PRD_1',
+          offers: [
+            {
+              ...published,
+              productId: 'PRD_1',
+              unitPriceMinor: 9007199254740996n,
+              leadTimeDays: 2,
+            },
+          ],
+        },
+        {
+          ...activeProduct,
+          id: 'PRD_3',
+          offers: [
+            { ...published, productId: 'PRD_3', unitPriceMinor: firstPrice, leadTimeDays: 1 },
+          ],
+        },
       ]);
 
       const { items } = await search(sort);
@@ -129,18 +196,24 @@ describe('catalogue ranking', () => {
     'keeps both sellers and prioritizes direct orders for $kind and $buyer',
     async ({ kind, buyer, expected }) => {
       const { search, offersFor, findOffers, $queryRaw, findMany } = catalogue();
-      const stock = { minimumQuantity: 1, availableQuantity: 1 };
+      const stock = { ...published, minimumQuantity: 1, availableQuantity: 1 };
       const offers = [
         { ...stock, organizationId: 'ORG_A', unitPriceMinor: 1n },
         { ...stock, organizationId: 'ORG_B', unitPriceMinor: 2n },
       ];
       $queryRaw.mockResolvedValue([{ productId: 'A' }]);
-      findMany.mockResolvedValue([{ id: 'A', kind, offers }]);
-      findOffers.mockResolvedValue(offers.map((offer) => ({ ...offer, product: { kind } })));
+      const product = { ...activeProduct, kind };
+      findMany.mockResolvedValue([{ ...product, offers }]);
+      findOffers.mockResolvedValue(offers.map((offer) => ({ ...offer, product })));
       const { items } = await search('PRICE_ASC', undefined, buyer);
       expect($queryRaw.mock.calls[0][0].values).toContain(buyer);
       expect(items[0].offers?.map((row) => row.supplierOrganizationId)).toEqual(expected);
       const detail = await offersFor(buyer);
+      expect(findOffers).toHaveBeenCalledWith(
+        expect.objectContaining({
+          include: { product: { select: { id: true, status: true, kind: true } } },
+        }),
+      );
       expect(detail).toEqual(items[0].offers);
       expect(detail[0]).not.toHaveProperty('product');
     },
@@ -164,11 +237,13 @@ describe('catalogue ranking', () => {
       unitPriceMinor: 3n,
     };
     findMany.mockResolvedValue([
-      { id: 'A', kind: 'GOOD', offers: [empty] },
+      { ...activeProduct, offers: [{ ...published, ...empty }] },
       {
+        ...activeProduct,
         id: 'B',
-        kind: 'GOOD',
         offers: [empty, short, overCap, exact, overflow, ceiling].map((offer) => ({
+          ...published,
+          productId: 'B',
           ...offer,
           organizationId: 'ORG_OTHER',
         })),
@@ -191,7 +266,10 @@ describe('catalogue ranking', () => {
     const { search, $queryRaw, findMany } = catalogue();
     $queryRaw.mockResolvedValueOnce([{ productId: 'A' }]);
     findMany.mockResolvedValue([
-      { id: 'A', offers: [{ minimumQuantity: 2, availableQuantity: 1, unitPriceMinor: 2n }] },
+      {
+        ...activeProduct,
+        offers: [{ ...published, minimumQuantity: 2, availableQuantity: 1, unitPriceMinor: 2n }],
+      },
     ]);
     expect((await search('PRICE_DESC')).items).toMatchObject([
       { id: 'A', offers: [{ unitPriceMinor: '2' }] },
@@ -210,6 +288,7 @@ describe('catalogue ranking', () => {
       catalogue();
     const sellers = ['SUSPENDED', 'EXPIRED', 'UNKNOWN', 'ELIGIBLE'];
     const offers = [...sellers, 'NEW'].map((organizationId, index) => ({
+      ...published,
       organizationId,
       minimumQuantity: 1,
       availableQuantity: 1,
@@ -222,8 +301,8 @@ describe('catalogue ranking', () => {
       return id === 'ELIGIBLE';
     });
     $queryRaw.mockResolvedValue([{ productId: 'A' }]);
-    findMany.mockResolvedValue([{ id: 'A', kind: 'GOOD', offers }]);
-    findOffers.mockResolvedValue(offers.map((offer) => ({ ...offer, product: { kind: 'GOOD' } })));
+    findMany.mockResolvedValue([{ ...activeProduct, offers }]);
+    findOffers.mockResolvedValue(offers.map((offer) => ({ ...offer, product: activeProduct })));
 
     const { items } = await search('LEAD_TIME_ASC');
     const discovery = candidates.mock.calls[0][0];
@@ -249,9 +328,10 @@ describe('catalogue ranking', () => {
     $queryRaw.mockResolvedValue([{ productId: 'A' }]);
     findMany.mockResolvedValue([
       {
-        id: 'A',
-        kind: 'GOOD',
-        offers: [{ ...seller, minimumQuantity: 1, availableQuantity: 1, unitPriceMinor: 5n }],
+        ...activeProduct,
+        offers: [
+          { ...published, ...seller, minimumQuantity: 1, availableQuantity: 1, unitPriceMinor: 5n },
+        ],
       },
     ]);
     expect((await search()).items[0].offers?.[0].supplierQualification).toBe('QUALIFIED');

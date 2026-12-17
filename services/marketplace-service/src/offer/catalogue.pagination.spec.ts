@@ -107,6 +107,32 @@ describe('supplier offer pages', () => {
     }
   });
 
+  it('rejects a matching cursor ID owned by another membership as an invalid anchor', async () => {
+    const { list, findMany } = fixture(2);
+    const anchor = offer(3, 'ORG_B');
+    findMany.mockReturnValueOnce([anchor, offer(2), offer(1)]);
+    await expect(list({ cursor: anchor.id, limit: '1' })).rejects.toMatchObject({
+      code: 'VALIDATION_FAILED',
+      message: 'Invalid offer cursor',
+    });
+  });
+
+  it.each([
+    { position: 'first', rows: [offer(2, 'ORG_B')] },
+    { position: 'mixed', rows: [offer(2), offer(1, 'ORG_B')] },
+    { position: 'lookahead', rows: [offer(3), offer(2), offer(1, 'ORG_B')] },
+    { position: 'after cursor', cursor: offer(3).id, rows: [offer(3), offer(2, 'ORG_B')] },
+    {
+      position: 'lookahead after cursor',
+      cursor: offer(4).id,
+      rows: [offer(4), offer(3), offer(2), offer(1, 'ORG_B')],
+    },
+  ])('rejects the entire page for a foreign draft ($position)', async ({ rows, cursor }) => {
+    const { list, findMany } = fixture(3);
+    findMany.mockReturnValueOnce(rows);
+    await expect(list({ cursor, limit: '2' })).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  });
+
   it('vetoes auditors before listing', async () => {
     const { list, findMany } = fixture(1);
     await expect(list({}, 'ORG_A', ['SUPPLIER', 'AUDITOR'])).rejects.toMatchObject({ status: 403 });

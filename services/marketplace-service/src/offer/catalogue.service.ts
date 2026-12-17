@@ -191,6 +191,8 @@ export class CatalogueService {
             return ids.map((id) => {
               const product = byId.get(id);
               if (!product) throw RastaError.internal('Ranked catalogue product missing');
+              assertComparisonProduct(product, id);
+              for (const offer of product.offers) assertPublishedOffer(offer, id);
               return product;
             });
           },
@@ -228,6 +230,7 @@ export class CatalogueService {
       () => this.prisma.client.product.findUnique({ where: { id: productId } }),
     );
     assertActiveProduct(row, productId);
+    if (row.id !== productId) throw RastaError.notFound('Product', productId);
 
     return toProductView(row);
   }
@@ -240,13 +243,19 @@ export class CatalogueService {
     const rows = await runUnscoped('a buyer compares offers across suppliers', () =>
       this.prisma.client.offer.findMany({
         where: { productId, status: 'PUBLISHED', product: { status: 'ACTIVE' } },
-        include: { product: { select: { kind: true } } },
+        include: { product: { select: { id: true, status: true, kind: true } } },
         orderBy: orderingFor(sort),
       }),
     );
 
     if (!rows.length) return [];
-    const kind = rows[0].product.kind;
+    // Validate the entire comparison before contacting any supplier service,
+    // including rows that will only be displayed as unavailable.
+    const kind = rows[0].product?.kind;
+    for (const row of rows) {
+      assertComparisonProduct(row.product, productId, kind);
+      assertPublishedOffer(row, productId);
+    }
     const eligible = await this.eligibleSuppliers(
       rows.filter((row) => fitsDirectOrder(row, kind, buyerOrganizationId)),
     );
@@ -713,17 +722,22 @@ export class CatalogueService {
   /** A supplier's own offers, in whatever state. */
   async listOwnOffers({ cursor, limit }: ListOwnOffersQuery): Promise<OwnOffersPage> {
     assertNotAuditor();
+    const organizationId = getOrganizationId();
     // Read the anchor and one extra row in the same tenant-scoped snapshot.
     // A missing or foreign ID must never act as a range boundary.
     const start = cursor ? 1 : 0;
     const end = start + limit;
     const rows = await this.prisma.client.offer.findMany({
-      where: { organizationId: getOrganizationId(), ...(cursor && { id: { lte: cursor } }) },
+      where: { organizationId, ...(cursor && { id: { lte: cursor } }) },
       orderBy: { id: 'desc' },
       take: end + 1,
     });
-    if (cursor && rows[0]?.id !== cursor) {
+    if (cursor && (rows[0]?.id !== cursor || rows[0].organizationId !== organizationId)) {
       throw new RastaError('VALIDATION_FAILED', 'Invalid offer cursor');
+    }
+    // The lookahead affects nextCursor even though it is never projected.
+    if (rows.some((row) => row.organizationId !== organizationId)) {
+      throw RastaError.internal('Invalid seller offer page');
     }
     const items = rows.slice(start, end).map(toSellerOfferView);
     return { items, nextCursor: rows.length > end ? (items.at(-1)?.id ?? null) : null };
@@ -766,6 +780,27 @@ type ProductRow = {
 
 function assertActiveProduct(row: ProductRow | null, id: string): asserts row is ProductRow {
   if (!row || row.status !== 'ACTIVE') throw RastaError.notFound('Product', id);
+}
+
+function assertComparisonProduct(
+  product: Pick<ProductRow, 'id' | 'status' | 'kind'>,
+  productId: string,
+  expectedKind?: string,
+): void {
+  if (
+    product?.id !== productId ||
+    product.status !== 'ACTIVE' ||
+    (product.kind !== 'GOOD' && product.kind !== 'SERVICE') ||
+    (expectedKind !== undefined && product.kind !== expectedKind)
+  ) {
+    throw RastaError.internal('Invalid comparison product');
+  }
+}
+
+function assertPublishedOffer(row: OfferRow, productId: string): void {
+  if (row.productId !== productId || row.status !== 'PUBLISHED') {
+    throw RastaError.internal('Invalid comparison offer');
+  }
 }
 
 function assertRequestedTerms(
