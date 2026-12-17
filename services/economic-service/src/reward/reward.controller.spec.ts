@@ -604,6 +604,12 @@ describe('reward module selection', () => {
       grantedAt: at,
     };
 
+    const purchaseTotals = [
+      { ...owner, triggerEvent: 'ORDER_COMPLETED', grossPoints: 6n, count: 1n, isTotal: true },
+      { ...owner, triggerEvent: 'ORDER_COMPLETED', grossPoints: 3n, count: 1n, isTotal: false },
+      { ...owner, triggerEvent: 'ORDER_COMPLETED', grossPoints: 3n, count: 1n, isTotal: false },
+    ];
+
     const asDriver = <T>(read: () => T): T =>
       runWithContext(
         {
@@ -810,11 +816,21 @@ describe('reward module selection', () => {
         ...grant,
         triggerEvent,
         id: rewardId(index),
+        ruleId: `RWR_${index}`,
         grantedAt: new Date(at.getTime() - 1),
       }));
       const rows = [...unrelated, ...purchases];
-      const purchaseSummary = { ...owner, triggerEvent, grossPoints: 6, orderCount: 1 };
-      tx.$queryRaw.mockResolvedValue([{ ...purchaseSummary, grossPoints: 6n, orderCount: 1n }]);
+      const purchaseSummary = {
+        ...owner,
+        triggerEvent,
+        grossPoints: 6,
+        orderCount: 1,
+        byRule: [
+          { grossPoints: 3, grantCount: 1 },
+          { grossPoints: 3, grantCount: 1 },
+        ],
+      };
+      tx.$queryRaw.mockResolvedValue(purchaseTotals);
       const totalPoints = rows.length * grant.points;
       tx.rewardBalance.findUnique.mockResolvedValue({
         ...storedBalance,
@@ -889,13 +905,27 @@ describe('reward module selection', () => {
         triggerEvent,
         grossPoints: 0,
         orderCount: 0,
+        byRule: [],
       });
-      const summary = { ...owner, triggerEvent, grossPoints: 87123n, orderCount: 1n };
+      const summary = { ...owner, triggerEvent, grossPoints: 87123n, count: 1n, isTotal: true };
+      const rule = { ...summary, isTotal: false };
+      const unsafe = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
       for (const groups of [
-        [{ ...summary, organizationId: tenantB }],
-        [{ ...summary, userId: 'USR_admin' }],
-        [{ ...summary, triggerEvent: grant.triggerEvent }],
-        [summary, { ...summary, organizationId: tenantB }],
+        [{ ...summary, organizationId: tenantB }, rule],
+        [{ ...summary, userId: 'USR_admin' }, rule],
+        [{ ...summary, triggerEvent: grant.triggerEvent }, rule],
+        [summary, { ...rule, organizationId: tenantB }],
+        [summary, { ...rule, userId: 'USR_admin' }],
+        [summary, { ...rule, triggerEvent: grant.triggerEvent }],
+        [summary, summary],
+        [summary],
+        [summary, { ...rule, grossPoints: 87122n }],
+        [summary, { ...rule, count: 2n }],
+        [summary, { ...rule, count: 0n }],
+        [
+          { ...summary, grossPoints: unsafe },
+          { ...rule, grossPoints: unsafe },
+        ],
       ]) {
         tx.$queryRaw.mockResolvedValueOnce(groups);
         const response = await read().expect(403);
@@ -935,7 +965,7 @@ describe('reward module selection', () => {
         levelId: null,
         totalPoints: 99,
       });
-      tx.$queryRaw.mockResolvedValue([{ ...owner, triggerEvent, grossPoints: 6n, orderCount: 1n }]);
+      tx.$queryRaw.mockResolvedValue(purchaseTotals);
       const first = { ...anchor, id: rewardId(1), grantedAt: gte };
       tx.reward.findMany.mockResolvedValueOnce([first]);
       const result = await read().expect(200);

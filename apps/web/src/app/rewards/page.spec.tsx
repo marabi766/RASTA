@@ -1,6 +1,7 @@
 /** @jest-environment node */
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expectNotDisclosed } from '@rasta/testing';
+import type * as CredentialFetchModule from '@/server/credential-fetch';
 import { credentialFetch } from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
 import { currentSession } from '@/server/current-session';
@@ -18,7 +19,7 @@ jest.mock('@/server/env', () => ({
   }),
 }));
 jest.mock('@/server/credential-fetch', () => ({
-  ...jest.requireActual<typeof import('@/server/credential-fetch')>('@/server/credential-fetch'),
+  ...jest.requireActual<typeof CredentialFetchModule>('@/server/credential-fetch'),
   credentialFetch: jest.fn(),
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
@@ -466,6 +467,12 @@ const singlePurchase = {
   triggerEvent: 'ORDER_COMPLETED',
   grossPoints: 1200,
   orderCount: 1,
+  byRule: [{ grossPoints: 1200, grantCount: 1 }],
+};
+const twiceRewarded = {
+  ...singlePurchase,
+  grossPoints: 1215,
+  byRule: [...singlePurchase.byRule, { grossPoints: 15, grantCount: 1 }],
 };
 
 function detailToken(html: string): string {
@@ -490,9 +497,15 @@ it('keeps Tehran grant dates and totals across pages and full purchase detail, r
     ...purchaseGrant,
     id,
     points: 1,
+    sourceReference: `private-order-${id}`,
     grantedAt: '2026-03-01T20:29:59.999Z',
   }));
-  const purchaseSummary = { ...singlePurchase, grossPoints: 101 };
+  const purchaseSummary = {
+    ...singlePurchase,
+    grossPoints: 101,
+    orderCount: 101,
+    byRule: [{ grossPoints: 101, grantCount: 101 }],
+  };
   answer({ balance, purchaseSummary, rewards: rows, nextCursor: continued.cursor });
   const first = await render({ ctx, ...expanded });
   expect(first).toContain(link(continued));
@@ -510,6 +523,7 @@ it('keeps Tehran grant dates and totals across pages and full purchase detail, r
   );
   for (const html of [first, last]) {
     expect(html).toContain('>۱۰۱</dd>');
+    expect(html).toContain('۱۰۱ پاداش');
     expect(html).toContain('>۱٬۲۳۴</dd>');
     expect(html).toContain('در بازهٔ انتخابی');
     expect(html).toContain(link({ history: 'purchases' }));
@@ -539,7 +553,7 @@ it('keeps Tehran grant dates and totals across pages and full purchase detail, r
 it('allows blank ends and shows zero matches separately from the current balance', async () => {
   answer({
     balance,
-    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0 },
+    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
     rewards: [],
   });
   const html = await render({
@@ -599,7 +613,15 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
   expect(all).toContain('فقط خریدهای تکمیل‌شده');
   expect(all).toContain(link(filter));
 
-  const purchaseSummary = { ...singlePurchase, grossPoints: 147, orderCount: 100 };
+  const purchaseSummary = {
+    ...singlePurchase,
+    grossPoints: 147,
+    orderCount: 100,
+    byRule: [
+      { grossPoints: 100, grantCount: 100 },
+      { grossPoints: 47, grantCount: 1 },
+    ],
+  };
   const purchases = fullPage.map(({ id }, index) => ({
     ...purchaseGrant,
     sourceReference: index === 0 ? purchaseGrant.sourceReference : `private-order-${index}`,
@@ -623,7 +645,7 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
   answer({
     balance,
     purchaseSummary,
-    rewards: [{ ...purchaseGrant, id: rewardId(1), points: 47 }],
+    rewards: [{ ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 47 }],
   });
   const last = await render({ ctx, ...continued });
   expect(last).toContain('۴۷ امتیاز');
@@ -646,6 +668,8 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
     expect(html).toContain('امتیاز خریدهای تکمیل‌شده');
     expect(html).toMatch(/کل امتیازهای کسب‌شده از خرید<\/dt><dd[^>]*>۱۴۷<\/dd>/);
     expect(html).toMatch(/تعداد سفارش‌های امتیازدار<\/dt><dd[^>]*>۱۰۰<\/dd>/);
+    expect(html).toMatch(/قاعدهٔ ۱<.*?>۱۰۰ امتیاز<.*?>۱۰۰ پاداش</);
+    expect(html).toMatch(/قاعدهٔ ۲<.*?>۴۷ امتیاز<.*?>۱ پاداش</);
     expect(html).toContain('نمایش همهٔ امتیازها');
     expect(html).toContain(link({}));
     expectNotDisclosed(html, [
@@ -766,12 +790,13 @@ it('keeps the overall balance and a way to clear an empty purchase history', asy
   answer({
     balance,
     rewards: [],
-    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0 },
+    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0, byRule: [] },
   });
   const html = await render({ ctx: pageContext(member()), history: 'purchases' });
   expect(html.match(/>۰<\/dd>/g)).toHaveLength(2);
   expect(html).toContain('>۱٬۲۳۴</dd>');
   expect(html).toContain('در این فهرست امتیازی');
+  expect(html).not.toContain('به تفکیک قاعده');
   expect(html).toContain('href="/rewards#recent-grants"');
 });
 
@@ -790,7 +815,7 @@ it('shows gross earnings independently of available points and counts a twice-re
   answer({
     balance: { ...balance, totalPoints: 7 },
     rewards: [purchaseGrant, { ...purchaseGrant, id: rewardId(1), points: 15 }],
-    purchaseSummary: { ...singlePurchase, grossPoints: 1215 },
+    purchaseSummary: twiceRewarded,
   });
   const html = await render({ ctx: pageContext(member()), history: 'purchases' });
   expect(html).toContain('>۷</dd>');
@@ -816,7 +841,15 @@ it('groups interleaved purchase grants by source and projects only visible compo
   answer({
     balance: { ...balance, totalPoints: 7 },
     rewards: [purchaseGrant, otherOrder, secondRule],
-    purchaseSummary: { ...singlePurchase, grossPoints: 1224, orderCount: 2 },
+    purchaseSummary: {
+      ...singlePurchase,
+      grossPoints: 1224,
+      orderCount: 2,
+      byRule: [
+        { grossPoints: 1209, grantCount: 2 },
+        { grossPoints: 15, grantCount: 1 },
+      ],
+    },
   });
   const result = await fetchMyRewards(member(), false, undefined, 'purchases');
   expect(result).toMatchObject({
@@ -838,6 +871,8 @@ it('groups interleaved purchase grants by source and projects only visible compo
   const html = await render({ ctx: pageContext(member()), history: 'purchases' });
   expect(html).toContain('>۷</dd>');
   expect(html).toContain('>۱٬۲۲۴</dd>');
+  expect(html).toMatch(/قاعدهٔ ۱<.*?>۱٬۲۰۹ امتیاز<.*?>۲ پاداش</);
+  expect(html).toMatch(/قاعدهٔ ۲<.*?>۱۵ امتیاز<.*?>۱ پاداش</);
   const [, first, second] = html.split('جمع این خرید در این صفحه');
   expect(first).toMatch(/۱٬۲۱۵ امتیاز.*۱٬۲۰۰ امتیاز.*۱۵ امتیاز/);
   expect(first).toContain(olderGrant.grantedAt);
@@ -860,7 +895,7 @@ it.each([
       purchaseGrant,
       { ...purchaseGrant, id: rewardId(1), ruleId: 'private-second-rule', points: 15, ...override },
     ],
-    purchaseSummary: { ...singlePurchase, grossPoints: 1215 },
+    purchaseSummary: twiceRewarded,
   });
   const html = await render({ ctx: pageContext(member()), history: 'purchases' });
   expect(html).toContain('دریافت امتیازها ممکن نشد');
@@ -875,6 +910,21 @@ it.each([
   { ...singlePurchase, grossPoints: 1199 },
   { ...singlePurchase, orderCount: 2 },
   { ...singlePurchase, orderCount: 0.5 },
+  { ...singlePurchase, byRule: undefined },
+  { ...singlePurchase, byRule: [] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1199, grantCount: 1 }] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 0 }] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 2 }] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 1, organizationId: 'ORG-B' }] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 1, label: 'private-label' }] },
+  { ...singlePurchase, byRule: [{ grossPoints: 1200, grantCount: 1, ruleId: 'private-rule' }] },
+  {
+    ...singlePurchase,
+    byRule: [
+      { grossPoints: 800, grantCount: 1 },
+      { grossPoints: 400, grantCount: 1 },
+    ],
+  },
 ])('withholds the page on an invalid purchase summary (case %#)', async (purchaseSummary) => {
   answer({ balance, rewards: [purchaseGrant], purchaseSummary });
   const html = await render({ ctx: pageContext(member()), history: 'purchases' });

@@ -41,6 +41,12 @@ const grant = z.object({
   grantedAt: utcInstant,
   triggerEvent: grantTrigger,
 });
+const ruleSubtotal = z
+  .object({
+    grossPoints: z.number().int().positive().safe(),
+    grantCount: z.number().int().positive().safe(),
+  })
+  .strict();
 
 const purchasePurpose = 'reward-purchase';
 const purchaseLinkSeconds = 60 * 60;
@@ -54,7 +60,11 @@ export interface PurchaseGroup {
 
 interface MyRewards {
   readonly balance: number | null;
-  readonly purchaseSummary?: { grossPoints: number; orderCount: number };
+  readonly purchaseSummary?: {
+    grossPoints: number;
+    orderCount: number;
+    byRule: z.infer<typeof ruleSubtotal>[];
+  };
   readonly purchaseGroups?: PurchaseGroup[];
   readonly rewards: z.infer<typeof grant>[];
   readonly nextCursor?: string;
@@ -210,6 +220,7 @@ export async function fetchMyRewards(
           triggerEvent: z.literal(purchaseTrigger),
           grossPoints: z.number().int().nonnegative().safe(),
           orderCount: z.number().int().nonnegative().safe(),
+          byRule: z.array(ruleSubtotal),
         })
         .optional(),
       rewards: z
@@ -244,18 +255,40 @@ export async function fetchMyRewards(
         })
       )
         return false;
-      const { grossPoints, orderCount } = purchaseSummary;
+      const { grossPoints, orderCount, byRule } = purchaseSummary;
+      let totalPoints = 0;
+      let totalGrants = 0;
+      let previousPoints = grossPoints;
+      for (const rule of byRule) {
+        if (
+          rule.grantCount > orderCount ||
+          rule.grossPoints < rule.grantCount ||
+          rule.grossPoints > rule.grantCount * maxGrantPoints ||
+          rule.grossPoints > previousPoints
+        )
+          return false;
+        previousPoints = rule.grossPoints;
+        totalPoints += rule.grossPoints;
+        totalGrants += rule.grantCount;
+      }
+      if (totalPoints !== grossPoints || totalGrants < orderCount) return false;
       const orders = new Set(rewards.map((row) => row.sourceReference)).size;
-      if (!cursor && !nextCursor) return grossPoints === recentPoints && orderCount === orders;
-      // Other pages can add grants for orders already present. Each new order
-      // still needs at least one point outside this page.
+      if (!cursor && !nextCursor)
+        return (
+          grossPoints === recentPoints && orderCount === orders && totalGrants === rewards.length
+        );
+      // An unseen grant may share an order with this page. Each unseen
+      // order and each continuation still requires at least one grant.
       const unseenPoints = grossPoints - recentPoints;
+      const unseenGrants = totalGrants - rewards.length;
       return (
         !!balance &&
-        unseenPoints > 0 &&
+        unseenGrants >= Number(!!cursor) + Number(!!nextCursor) &&
+        unseenPoints >= unseenGrants &&
+        unseenPoints <= unseenGrants * maxGrantPoints &&
         orderCount > 0 &&
         orderCount >= orders &&
-        orderCount - orders <= unseenPoints
+        orderCount - orders <= unseenGrants
       );
     });
 
@@ -281,6 +314,7 @@ export async function fetchMyRewards(
             purchaseSummary: {
               grossPoints: purchaseSummary.grossPoints,
               orderCount: purchaseSummary.orderCount,
+              byRule: purchaseSummary.byRule,
             },
           }
         : {}),
@@ -322,9 +356,12 @@ const participationVersion = z.object({
 // The API identifies the version in force by position. Never guess from a reordered list.
 export const participationRulesSchema = z.object({
   ...platformOnly,
-  items: z
-    .array(participationVersion)
-    .refine((items) => items.every((rule, i) => i === 0 || rule.version < items[i - 1]!.version)),
+  items: z.array(participationVersion).refine((items) =>
+    items.every((rule, i) => {
+      const previous = items[i - 1];
+      return i === 0 || (previous !== undefined && rule.version < previous.version);
+    }),
+  ),
 });
 
 const count = z.int().nonnegative();

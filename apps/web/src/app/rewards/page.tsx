@@ -448,6 +448,30 @@ export default async function RewardsPage({
                       : 'این آمار همهٔ خریدهای تکمیل‌شده را در بر می‌گیرد.'}{' '}
                     هر سفارش با چند پاداش هم فقط یک بار شمرده می‌شود.
                   </p>
+                  {result.data.purchaseSummary.byRule.length > 0 && (
+                    <>
+                      <h3 className="mt-4 font-semibold">امتیاز و تعداد پاداش به تفکیک قاعده</h3>
+                      <p className="mt-1 text-sm text-content-muted">
+                        شمارهٔ هر قاعده رتبهٔ آن بر اساس مجموع امتیاز در این فهرست است.
+                      </p>
+                      <dl className="mt-2 divide-y divide-border">
+                        {result.data.purchaseSummary.byRule.map(
+                          ({ grossPoints, grantCount }, index) => (
+                            <div
+                              key={index}
+                              className="flex flex-wrap items-center justify-between gap-2 py-2"
+                            >
+                              <dt className="font-medium">{`قاعدهٔ ${points(index + 1)}`}</dt>
+                              <dd className="flex flex-wrap gap-x-4 tabular-nums">
+                                <strong>{`${points(grossPoints)} امتیاز`}</strong>
+                                <span className="text-content-muted">{`${points(grantCount)} پاداش`}</span>
+                              </dd>
+                            </div>
+                          ),
+                        )}
+                      </dl>
+                    </>
+                  )}
                 </div>
               )}
               {result.data.rewards.length === 0 ? (
