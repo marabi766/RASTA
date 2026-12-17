@@ -6,7 +6,7 @@ import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
 import { buildObjectKey, buildSealedObjectKey, KEY_ROOT_SEALED } from '../storage/object-key';
 import type { ObjectStorage } from '../storage/storage.port';
-import type { ClaimedDocument, ScanRepository } from './scan.repository';
+import { type ClaimedDocument, ScanRepository } from './scan.repository';
 import { ScanWorker } from './scan.worker';
 import type { MalwareScanner, ScanRequest, ScanResult } from './scanner.port';
 
@@ -25,13 +25,40 @@ function setup(objectKey: string, claimedClass: string = documentClass) {
     sizeBytes: 4,
     scanAttempts: 0,
   };
-  const scans = {
-    claim: jest.fn().mockResolvedValue([document]),
-    completeIfHeld: jest.fn().mockResolvedValue(true),
-    rescheduleIfHeld: jest.fn(),
+  const row: Record<string, unknown> = {
+    ...document,
+    scanState: 'PENDING',
+    scanLeaseOwner: null,
+    scanNextAttemptAt: null,
   };
-  const tx = {};
+  // Match Prisma's scalar equality filters, including omission of undefined fields.
+  const updateMany = jest.fn(
+    async ({
+      where,
+      data,
+    }: {
+      where: Record<string, unknown>;
+      data: Record<string, unknown> & { scanAttempts: { increment: number } };
+    }) => {
+      if (
+        !Object.entries(where).every(([key, value]) => value === undefined || row[key] === value)
+      ) {
+        return { count: 0 };
+      }
+      Object.assign(row, data, {
+        scanAttempts: Number(row.scanAttempts) + data.scanAttempts.increment,
+      });
+      return { count: 1 };
+    },
+  );
+  const tx = { document: { updateMany } };
   const transaction = jest.fn((work: (client: typeof tx) => Promise<boolean>) => work(tx));
+  const prisma = { transaction } as unknown as PrismaService;
+  const scans = new ScanRepository(prisma);
+  jest.spyOn(scans, 'claim').mockImplementation(async ({ owner }) => {
+    row.scanLeaseOwner = owner;
+    return [document];
+  });
   const enqueue = jest
     .fn<Promise<void>, [unknown, { payload: unknown }]>()
     .mockResolvedValue(undefined);
@@ -46,6 +73,17 @@ function setup(objectKey: string, claimedClass: string = documentClass) {
     isHealthy: jest.fn(),
   } satisfies ObjectStorage;
   const engine = 'test-scanner';
+  const result: ScanResult = {
+    engine,
+    verdict: 'CLEAN',
+    engineVersion: null,
+    signatureVersion: null,
+    signatureAgeSeconds: null,
+    signature: null,
+    failureReason: null,
+    retryable: false,
+    scannedAt: new Date(),
+  };
   const scanner = {
     name: engine,
     inspectsContent: true,
@@ -53,35 +91,27 @@ function setup(objectKey: string, claimedClass: string = documentClass) {
     scan: jest.fn(async ({ open }: ScanRequest): Promise<ScanResult> => {
       const stream = await open();
       stream.resume();
-      return {
-        engine,
-        verdict: 'CLEAN',
-        engineVersion: null,
-        signatureVersion: null,
-        signatureAgeSeconds: null,
-        signature: null,
-        failureReason: null,
-        retryable: false,
-        scannedAt: new Date(),
-      };
+      return result;
     }),
   } satisfies MalwareScanner;
   const log = jest.fn();
   const worker = new ScanWorker(
-    { transaction } as unknown as PrismaService,
-    scans as unknown as ScanRepository,
+    prisma,
+    scans,
     { enqueue } as unknown as EventPublisher,
     {
       DOCUMENT_SCAN_BATCH_SIZE: 1,
       DOCUMENT_SCAN_LEASE_SECONDS: 60,
       DOCUMENT_SCAN_MAX_ATTEMPTS: 3,
+      DOCUMENT_SCAN_RETRY_BASE_MS: 1000,
+      DOCUMENT_SCAN_RETRY_MAX_MS: 5000,
       DOCUMENT_SCAN_MAX_BYTES: maxBytes,
     } as DocumentEnv,
     storage,
     scanner,
     { error: log, warn: log, debug: log, info: log } as unknown as Logger,
   );
-  return { worker, document, scans, scanner, storage, enqueue, tx, log };
+  return { worker, document, scanner, storage, enqueue, tx, log, row, updateMany, result };
 }
 
 describe('ScanWorker sealed object boundary', () => {
@@ -99,11 +129,10 @@ describe('ScanWorker sealed object boundary', () => {
     ],
     ['extra segment', `${sealed}/extra`, documentClass],
     ['staging', buildObjectKey(organizationId, documentClass), documentClass],
-    ['unknown claimed class', sealed.replace('/CONTRACT/', '/UNKNOWN/'), 'UNKNOWN'],
   ] as const)(
     'rejects %s before scanning or reading, with retries still available',
     async (_, key, claimedClass) => {
-      const { worker, document, scans, scanner, storage, enqueue, tx, log } = setup(
+      const { worker, document, row, scanner, storage, enqueue, tx, log } = setup(
         key,
         claimedClass,
       );
@@ -111,15 +140,19 @@ describe('ScanWorker sealed object boundary', () => {
       expect(scanner.scan).not.toHaveBeenCalled();
       expect(scanner.health).not.toHaveBeenCalled();
       for (const method of Object.values(storage)) expect(method).not.toHaveBeenCalled();
-      expect(scans.rescheduleIfHeld).not.toHaveBeenCalled();
+
       const failure = {
         documentId: document.id,
         scanState: 'FAILED',
         failureReason: 'OBJECT_UNREADABLE',
         engine: scanner.name,
       };
-      expect(scans.completeIfHeld).toHaveBeenCalledTimes(1);
-      expect(scans.completeIfHeld).toHaveBeenCalledWith(tx, expect.objectContaining(failure));
+      expect(row).toMatchObject({
+        scanState: failure.scanState,
+        scanFailureReason: failure.failureReason,
+        scanEngine: failure.engine,
+        scanNextAttemptAt: null,
+      });
       expect(enqueue).toHaveBeenCalledTimes(1);
       expect(enqueue).toHaveBeenCalledWith(
         tx,
@@ -138,26 +171,95 @@ describe('ScanWorker sealed object boundary', () => {
     },
   );
 
-  it('does not publish a rejected key after losing the lease', async () => {
-    const { worker, scans, enqueue } = setup(buildObjectKey(organizationId, documentClass));
-    scans.completeIfHeld.mockResolvedValue(false);
+  it('refuses an unknown claimed class without reading, writing or publishing', async () => {
+    const { worker, scanner, storage, updateMany, enqueue } = setup(
+      sealed.replace('/CONTRACT/', '/UNKNOWN/'),
+      'UNKNOWN',
+    );
     await expect(worker.tick()).resolves.toBe(1);
-    expect(scans.completeIfHeld).toHaveBeenCalledTimes(1);
+    expect(scanner.scan).not.toHaveBeenCalled();
+    for (const method of Object.values(storage)) expect(method).not.toHaveBeenCalled();
+    expect(updateMany).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('does not publish a rejected key after losing the lease', async () => {
+    const { worker, updateMany, enqueue } = setup(buildObjectKey(organizationId, documentClass));
+    updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(worker.tick()).resolves.toBe(1);
+    expect(updateMany).toHaveBeenCalledTimes(1);
     expect(enqueue).not.toHaveBeenCalled();
   });
 
   it('scans the matching sealed object once and records the scanner verdict', async () => {
-    const { worker, scanner, storage, scans, tx } = setup(sealed);
+    const { worker, scanner, storage, row, enqueue } = setup(sealed);
     await expect(worker.tick()).resolves.toBe(1);
     expect(scanner.scan).toHaveBeenCalledTimes(1);
     expect(storage.openReadStream).toHaveBeenCalledTimes(1);
     expect(storage.openReadStream).toHaveBeenCalledWith({ objectKey: sealed, maxBytes });
-    expect(scans.completeIfHeld).toHaveBeenCalledWith(
-      tx,
-      expect.objectContaining({
-        scanState: 'CLEAN',
-        failureReason: null,
-      }),
-    );
+    expect(row).toMatchObject({ scanState: 'CLEAN', scanFailureReason: null });
+    expect(enqueue).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ScanWorker conditional writes', () => {
+  const infected = { verdict: 'INFECTED', signature: 'sample-signature' } as const;
+  const retry = { verdict: 'FAILED', failureReason: 'TIMEOUT', retryable: true } as const;
+
+  describe.each([infected, retry])('$verdict', (outcome) => {
+    it.each([
+      ['organizationId', 'ORG-B'],
+      ['objectKey', buildSealedObjectKey(organizationId, documentClass)],
+      ['documentClass', 'STATEMENT'],
+      ['scanLeaseOwner', 'another-worker'],
+      ['scanState', 'CLEAN'],
+      ['id', 'DOC_OTHER'],
+    ])('discards the result when %s differs', async (field, replacement) => {
+      const { worker, row, scanner, result, updateMany, enqueue } = setup(sealed);
+      const before: Record<string, unknown> = {};
+      scanner.scan.mockImplementationOnce(async () => {
+        row[field] = replacement;
+        Object.assign(before, row);
+        return { ...result, ...outcome };
+      });
+
+      await expect(worker.tick()).resolves.toBe(1);
+      expect(updateMany).toHaveBeenCalledTimes(1);
+      expect(row).toEqual(before);
+      expect(enqueue).not.toHaveBeenCalled();
+    });
+  });
+
+  it('quarantines the matching object and enqueues both facts once', async () => {
+    const { worker, row, scanner, result, enqueue, tx } = setup(sealed);
+    scanner.scan.mockResolvedValueOnce({ ...result, ...infected });
+    await expect(worker.tick()).resolves.toBe(1);
+    expect(row).toMatchObject({
+      scanState: 'INFECTED',
+      quarantinedAt: result.scannedAt,
+      scanAttempts: 1,
+      scanLeaseOwner: null,
+    });
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    for (const eventName of [DOCUMENT_EVENTS.DOCUMENT_SCANNED, DOCUMENT_EVENTS.VIRUS_DETECTED]) {
+      expect(enqueue).toHaveBeenCalledWith(
+        tx,
+        expect.objectContaining({ eventName, organizationId }),
+      );
+    }
+    expect(JSON.stringify(enqueue.mock.calls.map(([, event]) => event))).not.toContain(sealed);
+  });
+
+  it('schedules a matching retry without publishing a verdict', async () => {
+    const { worker, row, scanner, result, enqueue } = setup(sealed);
+    scanner.scan.mockResolvedValueOnce({ ...result, ...retry });
+    await expect(worker.tick()).resolves.toBe(1);
+    expect(row).toMatchObject({
+      scanState: 'PENDING',
+      scanAttempts: 1,
+      scanNextAttemptAt: expect.any(Date),
+      scanLeaseOwner: null,
+    });
+    expect(enqueue).not.toHaveBeenCalled();
   });
 });

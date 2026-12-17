@@ -385,7 +385,7 @@ export class ScanWorker {
 
       const won = await this.prisma.transaction((tx) =>
         this.scans.rescheduleIfHeld(tx, {
-          documentId: document.id,
+          claim: document,
           owner: this.owner,
           nextAttemptAt: new Date(Date.now() + delay),
         }),
@@ -414,7 +414,7 @@ export class ScanWorker {
 
     const won = await this.prisma.transaction(async (tx) => {
       const applied = await this.scans.completeIfHeld(tx, {
-        documentId: document.id,
+        claim: document,
         owner: this.owner,
         scanState,
         engine: result.engine,
@@ -433,8 +433,7 @@ export class ScanWorker {
         scannedAt: result.scannedAt,
       });
 
-      // Lost the race, or the document already has a verdict. Nothing is
-      // written and nothing is published — the worker that won did both.
+      // A stale lease or object identity cannot authorize either event.
       if (!applied) return false;
 
       await this.events.enqueue(tx, {
@@ -494,7 +493,7 @@ export class ScanWorker {
     if (!won) {
       this.logger.debug(
         { documentId: document.id, verdict: scanState },
-        'A scan result was discarded because another worker had already recorded one',
+        'Discarded a scan result because the pending document no longer matched its claim',
       );
       return;
     }
