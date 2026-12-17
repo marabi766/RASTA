@@ -12,9 +12,8 @@ import type { DocumentClass } from '../content/policy';
  *
  * The organization prefix is deliberate and does two things. It makes a key
  * self-describing for an operator reading a bucket listing, and it gives
- * {@link keyBelongsTo} a cheap structural check that a key handed back at
- * finalize belongs to the tenant finalizing it — defence in depth behind the
- * database lookup, not a replacement for it.
+ * {@link matchesStagingObjectKey} a way to check the stored key against
+ * the authorized upload intent before finalization touches storage.
  */
 
 /** The prefix under which every object this service owns is written. */
@@ -44,7 +43,7 @@ export function buildObjectKey(organizationId: string, documentClass: DocumentCl
 export const KEY_ROOT_SEALED = 'documents-sealed';
 const MAX_KEY_LENGTH = 512;
 // A 128-bit ULID has only three significant bits in its first base32 digit.
-const SEALED_SUFFIX = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+const ULID_SUFFIX = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 const ORGANIZATION_SEGMENT = /^[A-Za-z0-9_-]+$/;
 
 /**
@@ -60,8 +59,8 @@ export function buildSealedObjectKey(organizationId: string, documentClass: Docu
   return `${KEY_ROOT_SEALED}/${organizationId}/${documentClass}/${ulid()}`;
 }
 
-/** Bind storage access to the authorized row, including for platform operators. */
-export function matchesSealedObjectKey(
+function matchesObjectKey(
+  root: typeof KEY_ROOT | typeof KEY_ROOT_SEALED,
   objectKey: string,
   organizationId: string,
   documentClass: DocumentClass,
@@ -70,12 +69,30 @@ export function matchesSealedObjectKey(
   const segments = objectKey.split('/');
   return (
     segments.length === 4 &&
-    segments[0] === KEY_ROOT_SEALED &&
+    segments[0] === root &&
     segments[1] === organizationId &&
     ORGANIZATION_SEGMENT.test(organizationId) &&
     segments[2] === documentClass &&
-    SEALED_SUFFIX.test(segments[3] ?? '')
+    ULID_SUFFIX.test(segments[3] ?? '')
   );
+}
+
+/** Only an upload key for the authorized intent can be sealed. */
+export function matchesStagingObjectKey(
+  objectKey: string,
+  organizationId: string,
+  documentClass: DocumentClass,
+): boolean {
+  return matchesObjectKey(KEY_ROOT, objectKey, organizationId, documentClass);
+}
+
+/** Bind storage access to the authorized row, including for platform operators. */
+export function matchesSealedObjectKey(
+  objectKey: string,
+  organizationId: string,
+  documentClass: DocumentClass,
+): boolean {
+  return matchesObjectKey(KEY_ROOT_SEALED, objectKey, organizationId, documentClass);
 }
 
 /**
@@ -90,13 +107,8 @@ export function keyBelongsTo(objectKey: string, organizationId: string): boolean
 }
 
 /**
- * Whether a key is one this service could have produced.
- *
- * Used before a key from a request is trusted enough to look up. A key
- * containing `..`, an absolute path, a backslash or an empty segment is
- * refused outright — not because such a key could reach the filesystem, but
- * because it could only have been constructed by hand, which is the signal
- * worth acting on.
+ * Checks staging path shape only. Use {@link matchesStagingObjectKey} to
+ * validate a key against an authorized intent before storage access.
  */
 export function isWellFormedKey(objectKey: string): boolean {
   if (objectKey.length === 0 || objectKey.length > MAX_KEY_LENGTH) return false;

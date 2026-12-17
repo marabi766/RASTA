@@ -11,9 +11,8 @@ import { ObjectChangedError, type ObjectStorage } from '../storage/storage.port'
 import {
   buildObjectKey,
   buildSealedObjectKey,
-  isWellFormedKey,
-  keyBelongsTo,
   matchesSealedObjectKey,
+  matchesStagingObjectKey,
 } from '../storage/object-key';
 import { MAGIC_PREFIX_BYTES, declarationMatches, detectMime } from '../content/magic-number';
 import {
@@ -261,10 +260,8 @@ export class DocumentService {
       });
     }
 
-    // Defence in depth: the key came from our own row, so this can only fail
-    // if something wrote a malformed key into the table.
-    if (!isWellFormedKey(intent.objectKey) || !keyBelongsTo(intent.objectKey, organizationId)) {
-      throw RastaError.forbidden('This upload intent does not belong to your organization');
+    if (!matchesStagingObjectKey(intent.objectKey, intent.organizationId, intent.documentClass)) {
+      throw RastaError.forbidden('This upload intent cannot be finalized');
     }
 
     const metadata = await this.timeStorage('head', () => this.storage.head(intent.objectKey));
