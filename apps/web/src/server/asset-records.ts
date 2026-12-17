@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { legacyParse } from '@rasta/contracts';
+import { amountMinorSchema, legacyParse } from '@rasta/contracts';
 import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 import {
@@ -152,14 +152,21 @@ export function openAssetRecordBaseline(
 // Reads
 // ---------------------------------------------------------------------------
 
+// Bound canonical digits before the contract's BigInt check. Keep exact strings for formatMoney.
+const policyAmount = z
+  .string()
+  .regex(/^(0|[1-9]\d{0,18})$/)
+  .pipe(amountMinorSchema)
+  .nullable()
+  .prefault(null);
+
 const policySchema = z.object({
   id: z.string(),
   policyNumber: z.string(),
   insurerName: z.string(),
   coverage: z.string(),
-  /** Minor units as a string — a rial amount does not survive a JSON number. */
-  premiumMinor: z.string().nullable().prefault(null),
-  insuredValueMinor: z.string().nullable().prefault(null),
+  premiumMinor: policyAmount,
+  insuredValueMinor: policyAmount,
   validFrom: renderableDate,
   validTo: renderableDate,
   status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),

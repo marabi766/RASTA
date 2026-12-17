@@ -792,6 +792,42 @@ describe('reading', () => {
     expect(JSON.stringify(result.data)).not.toMatch(/DOC_SECRET|organizationId|assetId/);
   });
 
+  describe.each(['premiumMinor', 'insuredValueMinor'] as const)('policy %s', (field) => {
+    it.each([
+      '-1',
+      '-0',
+      '1.5',
+      'private-test-marker',
+      '',
+      ' 1',
+      '1\n',
+      '01',
+      '+1',
+      '1e3',
+      '0x10',
+      '۱۲',
+      '9223372036854775808',
+      '9'.repeat(1000),
+      1,
+    ])('rejects malformed amount #%# without disclosing any policy data', async (amount) => {
+      const { impl } = answering([POLICY, { ...POLICY, id: 'INS_2', [field]: amount }]);
+      const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
+      expect(result).toStrictEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.stringMatching(/^[a-f0-9-]{36}$/),
+      });
+    });
+
+    it.each([null, undefined, '0', '9007199254740993', '9223372036854775807'])(
+      'preserves %p exactly and treats an omitted amount as null',
+      async (amount) => {
+        const { impl } = answering([{ ...POLICY, [field]: amount }]);
+        const result = await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET));
+        expect(result).toMatchObject({ kind: 'OK', data: [{ [field]: amount ?? null }] });
+      },
+    );
+  });
+
   it.each(['ACTIVE', 'EXPIRED', 'CANCELLED'])('preserves the policy status %s', async (status) => {
     const { impl } = answering([{ ...POLICY, status }]);
     expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({

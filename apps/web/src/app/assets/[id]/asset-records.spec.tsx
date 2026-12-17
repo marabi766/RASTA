@@ -96,6 +96,17 @@ describe('the policies', () => {
     expect(item).not.toHaveTextContent(/معتبر|روز مانده|امروز منقضی می‌شود|روز از انقضا گذشته/);
   });
 
+  it('renders both rial amounts exactly beyond the safe integer range', () => {
+    const large = policy({
+      premiumMinor: '9007199254740993',
+      insuredValueMinor: '9223372036854775807',
+    });
+    render(<AssetRecords policies={ok([large])} inspections={ok([])} now={NOW} />);
+    const list = screen.getByTestId('policy-list');
+    expect(list).toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+    expect(list).toHaveTextContent('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال');
+  });
+
   it('leaves out an amount the policy does not have', () => {
     render(
       <AssetRecords
