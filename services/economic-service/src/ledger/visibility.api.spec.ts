@@ -107,7 +107,9 @@ describe('ledger HTTP visibility', () => {
   const env: { RASTA_PROVINCE_PROFILE: string | undefined } = { RASTA_PROVINCE_PROFILE: undefined };
   // Execute the repository query with its bound parameters, omitting only PostgreSQL enum casts.
   const read = jest.fn(async (query: Prisma.Sql) =>
-    db.prepare(query.sql.replace(/::"TransactionType"/g, '')).all(...(query.values as string[])),
+    db
+      .prepare(query.sql.replace(/::"(?:TransactionType|BusinessLine)"/g, ''))
+      .all(...(query.values as string[])),
   );
   const guard = createTenantGuardExtension({
     scalarFkFamily: 'economic',
@@ -195,9 +197,10 @@ describe('ledger HTTP visibility', () => {
     db.exec(`
      CREATE TABLE journal(id TEXT PRIMARY KEY,organization_id TEXT,transaction_id TEXT,journal_type TEXT,reverses_id TEXT);
      CREATE TABLE ledger_entry(journal_id TEXT,organization_id TEXT);
-     CREATE TABLE "transaction"(id TEXT PRIMARY KEY,organization_id TEXT,transaction_type TEXT);
-     INSERT INTO "transaction" VALUES ('TX_PRIVATE','payer','MARKETPLACE_ORDER'),
-      ('TX_GROUP','payer','PROCUREMENT_ORDER'),('TX_OTHER','seller','PROCUREMENT_ORDER'),('TX_LEGACY','payer','LOGISTICS');
+     CREATE TABLE "transaction"(id TEXT PRIMARY KEY,organization_id TEXT,transaction_type TEXT,business_line TEXT);
+     INSERT INTO "transaction" VALUES ('TX_PRIVATE','payer','MARKETPLACE_ORDER','PARTS'),
+      ('TX_GROUP','payer','PROCUREMENT_ORDER','PROCUREMENT'),
+      ('TX_OTHER','seller','PROCUREMENT_ORDER','PROCUREMENT'),('TX_LEGACY','payer','LOGISTICS',NULL);
      INSERT INTO ledger_entry VALUES ('incoming','payer');
    `);
     const insert = db.prepare('INSERT INTO journal VALUES(?,?,?,?,?)');
@@ -361,6 +364,43 @@ describe('ledger HTTP visibility', () => {
     const res = await request(app.getHttpServer()).get(statement).expect(200);
     expect(res.text).not.toContain('TX_PRIVATE');
   });
+  it.each([
+    { modules: ['parts'], line: 'INSURANCE', owner: 'payer', visible: false },
+    { modules: ['parts'], line: null, owner: 'payer', visible: true },
+    { modules: ['parts', 'insurance'], line: 'INSURANCE', owner: 'payer', visible: true },
+    { modules: ['parts', 'insurance'], line: 'INSURANCE', owner: 'foreign', visible: false },
+    { modules: ['insurance'], line: 'INSURANCE', owner: 'payer', visible: false },
+  ])(
+    'checks $owner order line $line under $modules on a journal and its reversal',
+    async ({ modules, line, owner, visible }) => {
+      env.RASTA_PROVINCE_PROFILE = profile(modules);
+      db.prepare(
+        'UPDATE "transaction" SET business_line = ?, organization_id = ? WHERE id = ?',
+      ).run(line, owner, hold.transactionId);
+      const page = await request(app.getHttpServer()).get(statement).expect(200);
+      for (const journal of [hold, reversal]) {
+        const detail = await request(app.getHttpServer())
+          .get(path + '/journals/' + journal.id)
+          .expect(200);
+        const metadata = {
+          transactionId: visible ? journal.transactionId : null,
+          description: visible ? journal.description : journal.journalType,
+        };
+        expect(detail.body).toMatchObject({
+          ...metadata,
+          reversalReason: visible ? journal.reversalReason : null,
+          entries: journal.entries.map((e) => ({ ...e, amountMinor: amountMinor.toString() })),
+        });
+        expect(page.body.items).toContainEqual(
+          expect.objectContaining({
+            journalId: journal.id,
+            ...metadata,
+            amountMinor: amountMinor.toString(),
+          }),
+        );
+      }
+    },
+  );
   it('preserves enabled order details and reversal reasons', async () => {
     env.RASTA_PROVINCE_PROFILE = profile(['parts']);
     const res = await request(app.getHttpServer())
