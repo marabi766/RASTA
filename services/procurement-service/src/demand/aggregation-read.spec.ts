@@ -1478,7 +1478,7 @@ it.each([
       demands.findDemand.mockResolvedValue(withdrawn);
       demands.findAggregation.mockResolvedValue(cancelled);
       const replay = await send(existing, body).expect(status);
-      expect(replay.body).toStrictEqual(url === settings ? view : { ...view, receiptTag });
+      expect(replay.body).toStrictEqual({ ...view, receiptTag });
       const conflict = await send(existing, changed).expect(409);
       expect(conflict.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
 
@@ -1562,10 +1562,11 @@ it('replays the original setting after a later version without reading or writin
     repo.byVersion.mockResolvedValue({ ...recordedSetting, version: 2 });
     const result = await request(app.getHttpServer())
       .post(settings)
+      .set('Authorization', authorization)
       .set('Idempotency-Key', existing)
       .send(body)
       .expect(201);
-    expect(result.body).toStrictEqual(view);
+    expect(result.body).toStrictEqual({ ...view, receiptTag });
     expect(repo.byVersion).toHaveBeenCalledWith(buyer.organizationId, 2);
     expect(repo.current).not.toHaveBeenCalled();
     expect(repo.record).not.toHaveBeenCalled();
@@ -1585,7 +1586,12 @@ it('rejects corrupted setting replays and rechecks the writer after a duplicate 
   const app = await startApp(enabled, { ...buyer, roles, path: settings }, { grants, store });
   try {
     const api = request(app.getHttpServer());
-    const send = () => api.post(settings).set('Idempotency-Key', existing).send(setting);
+    const send = () =>
+      api
+        .post(settings)
+        .set('Authorization', authorization)
+        .set('Idempotency-Key', existing)
+        .send(setting);
     const repo = jest.mocked(app.get(AggregationSettingRepository));
     const write = jest.spyOn(app.get(AggregationSettingService), 'record');
     const reject = async (responseBody: unknown, responseStatus = 201): Promise<void> => {
