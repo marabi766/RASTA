@@ -1,4 +1,5 @@
 import { redirect } from 'next/navigation';
+import type { ReactElement } from 'react';
 
 import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { isOrderCommand, ORDER_COMMANDS, ORDER_PLACED } from '@/lib/order-fields';
@@ -8,6 +9,7 @@ import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { webServerEnv } from '@/server/env';
 import { fetchOrder } from '@/server/orders';
+import { pageParamsWithContext } from '@/server/page-context';
 import { mintReturnSubmission } from '@/server/return-replay';
 import {
   RETURNABLE_ORDER_STATUS,
@@ -17,13 +19,13 @@ import {
   returnableLines,
   sideOf,
 } from '@/server/returns';
+import type { WebSession } from '@/server/session';
+import { actingScope } from '@/server/session-organization';
 import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
 import { OrderDetailScreen, type OrderDetailScreenProps } from './OrderDetailScreen';
-import { actingScope } from '@/server/session-organization';
-import { pageParams } from '@/server/page-context';
 
 /**
  * The `/orders/[id]` route — جزئیات سفارش + Stepper (docs/16 § ۱۶٫۶).
@@ -41,12 +43,15 @@ export default async function OrderPage({
 }: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<ReactElement> {
   const { id } = await params;
   const session = await currentSession();
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/orders/${id}`)}`);
 
-  const query = await pageParams(session, searchParams);
+  const { kind, params: query } = await pageParamsWithContext(session, searchParams);
+  // Both parties may see the same order, but a tagged link belongs to only one organization.
+  if (kind === 'rejected') return renderOrderPage(session, null);
+
   // The confirmation this session's own write earned for this order, signed for it and for
   // this organization (`server/flash.ts`) — never a flag somebody could type (PR 405 review 2, F2).
   const confirmed = readFlash(session, query[FLASH_PARAM], id, [...ORDER_COMMANDS, ORDER_PLACED]);
@@ -110,35 +115,47 @@ export default async function OrderPage({
 
   const demoMode = await fetchDemoMode(session);
 
+  return renderOrderPage(
+    session,
+    <OrderDetailScreen
+      result={result}
+      isBuyer={isBuyer}
+      csrfToken={session.csrfToken}
+      mintSubmissionId={() => mintSubmissionId(session)}
+      done={done}
+      placed={placed}
+      returns={returns}
+      demoMode={demoMode}
+    />,
+  );
+}
+
+function renderOrderPage(session: WebSession, detail: ReactElement | null): ReactElement {
   return (
     <AppShell
       key={actingScope(session)}
       topBar={
-        <TopBar organizationName={<PortalTenantName session={session} />} logoutCsrfToken={session.csrfToken} />
+        <TopBar
+          organizationName={<PortalTenantName session={session} />}
+          logoutCsrfToken={session.csrfToken}
+        />
       }
       sidebar={<PortalSidebar session={session} currentHref="/orders" />}
     >
       <PageHeader
         title="جزئیات سفارش"
-        description="این سفارش کجاست، و در این مرحله چه اقدامی از سوی شما لازم است."
+        description={
+          detail
+            ? 'این سفارش کجاست، و در این مرحله چه اقدامی از سوی شما لازم است.'
+            : 'این پیوند برای سازمان فعلی معتبر نیست. سفارش را از فهرست سفارش‌ها باز کنید.'
+        }
       />
       <div className="mt-2">
         <ButtonLink href="/orders" tone="quiet">
           بازگشت به فهرست سفارش‌ها
         </ButtonLink>
       </div>
-      <div className="mt-4">
-        <OrderDetailScreen
-          result={result}
-          isBuyer={isBuyer}
-          csrfToken={session.csrfToken}
-          mintSubmissionId={() => mintSubmissionId(session)}
-          done={done}
-          placed={placed}
-          returns={returns}
-          demoMode={demoMode}
-        />
-      </div>
+      {detail ? <div className="mt-4">{detail}</div> : null}
     </AppShell>
   );
 }
