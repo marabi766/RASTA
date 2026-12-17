@@ -498,9 +498,10 @@ describe('POST /orders — supplier standing at placement', () => {
       },
     );
     const disputes = { findFirst: jest.fn() };
+    const transaction = jest.fn((fn: (client: typeof tx) => Promise<unknown>) => fn(tx));
     const prisma = {
       client: { orderDispute: disputes },
-      transaction: (fn: (client: typeof tx) => Promise<unknown>) => fn(tx),
+      transaction,
     } as unknown as PrismaService;
     const offer = {
       id: 'OFR_1',
@@ -557,6 +558,7 @@ describe('POST /orders — supplier standing at placement', () => {
       place,
       row,
       disputes,
+      transaction,
       tx,
       receipt: () => [...table.rows.values()].at(-1)!,
       controller,
@@ -1197,6 +1199,89 @@ describe('POST /orders — supplier standing at placement', () => {
     );
     return h;
   }
+
+  it.each([
+    null,
+    { id: VICTIM_ORDER, organizationId: VICTIM_ORG, supplierOrganizationId: 'ORG-OTHER' },
+    { id: VICTIM_ORDER },
+    { organizationId: VICTIM_ORG },
+    { supplierOrganizationId: VICTIM_ORG },
+    { totalAmountMinor: 999n },
+    { currency: 'USD' },
+    { economicTransactionId: 'TX_OTHER' },
+    { economicTransactionId: null },
+    { status: 'FUNDS_HELD' },
+  ])(
+    'rejects a mismatched confirmation reread %p before completing or signalling',
+    async (patch) => {
+      const h = waitingOrder('FUNDS_HELD');
+      const complete = jest.spyOn(h.store, 'complete');
+      h.tx.order.findUnique.mockImplementationOnce(() => patch && { ...h.row, ...patch });
+      await expect(
+        as(seller, () => h.controller.confirm(OWN_ORDER, KEY), undefined, ['SUPPLIER']),
+      ).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Stored response could not be verified',
+      });
+      expect(h.tx.order.update).toHaveBeenCalledTimes(1);
+      expect(h.repository.recordHistory).toHaveBeenCalledTimes(1);
+      expect(h.events.enqueue).toHaveBeenCalledWith(
+        h.tx,
+        expect.objectContaining({ aggregateId: OWN_ORDER, organizationId: BUYER_ORG }),
+      );
+      expect(h.tx.order.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { id: OWN_ORDER, organizationId: BUYER_ORG } }),
+      );
+      // The transaction callback itself must reject, before Prisma can commit the writes.
+      await expect(h.transaction.mock.results[0]!.value).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(complete).not.toHaveBeenCalled();
+      expect(h.receipt()).toBeUndefined();
+      expect(h.saga.signal).not.toHaveBeenCalled();
+    },
+  );
+
+  it('releases the key after a foreign reread and signs only the genuine retry and replay', async () => {
+    const h = waitingOrder('FUNDS_HELD');
+    const confirm = () =>
+      as(seller, () => h.controller.confirm(OWN_ORDER, KEY), undefined, ['SUPPLIER']);
+    // Keep the first write provisional so the retry sees the original held order.
+    h.tx.order.update.mockResolvedValueOnce({ ...h.row, status: 'CONFIRMED' });
+    h.tx.order.findUnique.mockResolvedValueOnce({
+      ...h.row,
+      id: VICTIM_ORDER,
+      organizationId: VICTIM_ORG,
+      status: 'CONFIRMED',
+    });
+    await expect(confirm()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.receipt()).toBeUndefined();
+    expect(h.saga.signal).not.toHaveBeenCalled();
+
+    const retried = await confirm();
+    expect(retried).toMatchObject({
+      id: OWN_ORDER,
+      buyerOrganizationId: BUYER_ORG,
+      status: 'CONFIRMED',
+    });
+    expectCommandProof(retried, h.receipt().responseBody, seller, 'confirm', []);
+    await expect(confirm()).resolves.toStrictEqual(retried);
+    expect(h.tx.order.update).toHaveBeenCalledTimes(2);
+    expect(h.saga.signal.mock.calls).toEqual([[OWN_ORDER, 'orderConfirmed']]);
+  });
+
+  it('refuses a lock on a different order before applying the command', async () => {
+    const h = waitingOrder('FUNDS_HELD');
+    h.repository.lockOrder.mockResolvedValueOnce({ ...h.row, id: VICTIM_ORDER });
+    await expect(
+      as(seller, () => h.controller.confirm(OWN_ORDER, KEY), undefined, ['SUPPLIER']),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.tx.order.update).not.toHaveBeenCalled();
+    expect(h.repository.recordHistory).not.toHaveBeenCalled();
+    expect(h.events.enqueue).not.toHaveBeenCalled();
+    expect(h.receipt()).toBeUndefined();
+    expect(h.saga.signal).not.toHaveBeenCalled();
+  });
 
   it.each([
     ['cancel', 'FUNDS_HELD'],

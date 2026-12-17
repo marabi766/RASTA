@@ -1788,6 +1788,7 @@ export class OrderService {
     let target: OrderStatus | undefined;
     const view = await this.prisma.transaction(async (tx) => {
       const order = await this.repository.lockOrder(tx, orderId);
+      if (order.id !== orderId) throw invalidReplay();
 
       // Visibility before the party check, as `get()` does. `lockOrder` is
       // unscoped — the supplier must be able to reach the buyer's row — so
@@ -1828,7 +1829,7 @@ export class OrderService {
         reason: handlers.reason ?? null,
       });
 
-      const loaded = await this.load(tx, order.id);
+      const loaded = await this.loadTransition(tx, order, destination);
       if (
         destination === 'DISPUTED' &&
         (!created?.disputeId || loaded.openDisputeId !== created.disputeId)
@@ -2019,14 +2020,30 @@ export class OrderService {
     };
   }
 
-  private async load(tx: ExtendedPrismaClient, orderId: string): Promise<OrderView> {
-    const row = await runUnscoped('reading back the order just written in this transaction', () =>
+  private async loadTransition(
+    tx: ExtendedPrismaClient,
+    locked: LockedOrderRow,
+    destination: OrderStatus,
+  ): Promise<OrderView> {
+    const row = await runUnscoped('either party may transition the locked buyer order', () =>
       tx.order.findUnique({
-        where: { id: orderId },
+        where: { id: locked.id, organizationId: locked.organizationId },
         include: ORDER_VIEW_INCLUDE,
       }),
     );
-    if (!row) throw RastaError.notFound('Order', orderId);
+    // Verify the raw row before projecting or recording it. A mismatch must
+    // roll back the command, history and outbox together inside this transaction.
+    if (
+      !row ||
+      row.id !== locked.id ||
+      row.organizationId !== locked.organizationId ||
+      row.supplierOrganizationId !== locked.supplierOrganizationId ||
+      row.totalAmountMinor !== locked.totalAmountMinor ||
+      row.currency !== locked.currency ||
+      row.economicTransactionId !== locked.economicTransactionId ||
+      row.status !== destination
+    )
+      throw invalidReplay();
     return toView(row);
   }
 }

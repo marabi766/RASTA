@@ -1,6 +1,8 @@
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
+import { OrderRepository } from '../src/order/order.repository';
+import { OrderService } from '../src/order/order.service';
 import { IdempotencyStore } from '../src/shared/idempotency';
 import {
   apiKey,
@@ -11,7 +13,7 @@ import {
   supplier,
   type ApiHarness,
 } from './api-helpers';
-import { cleanup } from './helpers';
+import { asActor, cleanup, sagaStep } from './helpers';
 
 /**
  * The idempotent response is stored **inside** the domain transaction
@@ -147,6 +149,74 @@ describe('the idempotent response is stored in the domain transaction (real data
       expect(await ordersUnder()).toBe(1);
       expect(await available(offerId)).toBe(18);
     });
+  });
+
+  it('rolls back a confirmation with inconsistent totals and accepts the same key once', async () => {
+    const offerId = await publishOffer();
+    const placed = await request(http)
+      .post('/v1/orders')
+      .set('authorization', `Bearer ${buyer(buyerOrg)}`)
+      .set('idempotency-key', apiKey('txn-confirm-place'))
+      .send({ lines: [{ offerId, offerVersion: 1, quantity: 1 }] })
+      .expect(201);
+    const orderId = placed.body.id as string;
+    const orders = harness.app.get(OrderService);
+    await asActor(
+      {
+        organizationId: buyerOrg,
+        authType: 'SERVICE',
+        callerService: 'marketplace-service',
+        roles: ['SERVICE'],
+      },
+      () => orders.markFundsHeld(orderId, `TXN_${orderId}`, sagaStep()),
+    );
+    const key = apiKey('txn-confirm');
+    const confirm = () =>
+      request(http)
+        .post(`/v1/orders/${orderId}/confirm`)
+        .set('authorization', `Bearer ${supplier(supplierOrg)}`)
+        .set('idempotency-key', key)
+        .send({});
+    const orderNow = () =>
+      runUnscoped('inspect the buyer order and confirmation history after the command', () =>
+        harness.prisma.client.order.findUniqueOrThrow({
+          where: { id: orderId, organizationId: buyerOrg },
+          include: { history: { where: { toStatus: 'CONFIRMED' } } },
+        }),
+      );
+    const before = await outboxCount(buyerOrg);
+    const signal = jest.spyOn(sagaClientOf(harness), 'signal');
+    // Keep the real lock, writes and reread. Only the in-memory comparison differs.
+    const repository = harness.app.get(OrderRepository);
+    const lock = repository.lockOrder.bind(repository);
+    jest.spyOn(repository, 'lockOrder').mockImplementationOnce(async (...args) => {
+      const locked = await lock(...args);
+      return { ...locked, totalAmountMinor: locked.totalAmountMinor + 1n };
+    });
+    const history = jest.spyOn(repository, 'recordHistory');
+    const failed = await confirm().expect(500);
+    expect(failed.body).not.toHaveProperty('commandProof');
+    expect(history).toHaveBeenCalledTimes(1);
+    expect(await orderNow()).toMatchObject({
+      status: 'FUNDS_HELD',
+      confirmedAt: null,
+      history: [],
+    });
+    expect(await outboxCount(buyerOrg)).toBe(before);
+    expect(await keyRow(supplierOrg, 'POST /v1/orders/:id/confirm', key)).toBeNull();
+    expect(signal).not.toHaveBeenCalled();
+
+    const retried = await confirm().expect(200);
+    expect(retried.body).toMatchObject({
+      id: orderId,
+      status: 'CONFIRMED',
+      commandProof: expect.any(String),
+    });
+    const replay = await confirm().expect(200);
+    expect(replay.body).toEqual(retried.body);
+    expect((await orderNow()).history).toHaveLength(1);
+    expect(await outboxCount(buyerOrg)).toBe(before + 1);
+    expect(signal).toHaveBeenCalledTimes(1);
   });
 
   describe('a command on an existing order', () => {
