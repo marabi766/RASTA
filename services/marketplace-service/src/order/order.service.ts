@@ -6,7 +6,7 @@ import {
   runUnscoped,
   runWithNestedTenantWrite,
 } from '@rasta/nest-common';
-import { ERROR_CODES } from '@rasta/contracts';
+import { currencySchema, ERROR_CODES, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { MARKETPLACE_EVENTS } from '../events/events';
@@ -47,7 +47,13 @@ import {
   transitionResult,
   type ReceiptStage,
 } from './order-replay';
-import { cancelOrderSchema, raiseDisputeSchema, resolveDisputeSchema } from './dto';
+import {
+  MAX_ORDER_LINES,
+  MAX_ORDER_LINE_QUANTITY,
+  cancelOrderSchema,
+  raiseDisputeSchema,
+  resolveDisputeSchema,
+} from './dto';
 import { invalidReplay, type RecordResponse } from '../shared/idempotency';
 import {
   OrderRepository,
@@ -360,7 +366,7 @@ export class OrderService {
     }
 
     assertOrderVisible(row);
-    return toView(row);
+    return projectVerifiedOrder(row);
   }
 
   /**
@@ -609,7 +615,7 @@ export class OrderService {
       }
     }
     return {
-      items: rows.map(toView),
+      items: rows.map(projectVerifiedOrder),
       nextCursor: rows.length === query.limit ? (rows[rows.length - 1]?.id ?? null) : null,
     };
   }
@@ -1671,6 +1677,7 @@ export class OrderService {
   }> {
     const row = await this.repository.findForSaga(orderId);
     if (!row || row.id !== orderId) throw RastaError.notFound('Order', orderId);
+    assertVerifiedLines(row);
     return {
       id: row.id,
       status: row.status,
@@ -1726,6 +1733,7 @@ export class OrderService {
       async (tx) => {
         const row = await this.repository.findForSaga(orderId, tx as ExtendedPrismaClient);
         if (!row || row.id !== orderId) throw RastaError.notFound('Order', orderId);
+        assertVerifiedLines(row);
         const dispute = await runUnscoped('the saga reads the dispute on the order it drives', () =>
           tx.orderDispute.findFirst({
             where: { orderId: row.id, status: 'OPEN' },
@@ -2213,17 +2221,7 @@ type OrderRow = {
   failureReason: string | null;
   createdAt: Date;
   placedBy: string;
-  lines: {
-    id: string;
-    offerId: string;
-    productId: string;
-    productName: string;
-    quantity: number;
-    unitPriceMinor: bigint;
-    lineTotalMinor: bigint;
-    currency: string;
-    offerVersion: number;
-  }[];
+  lines: (PricedLine & { id: string; orderId: string; organizationId: string })[];
   /**
    * Whether this order has been reviewed — `Review.orderId` is unique, so at
    * most one. Selected by **every** path that builds a view (both reads and
@@ -2239,16 +2237,68 @@ type OrderRow = {
   disputes: { id: string }[];
 };
 
+function hasIdentifier(value: string): boolean {
+  return typeof value === 'string' && value.length > 0 && value.trim() === value;
+}
+
+// Reconcile the original price snapshot before disclosure or use by the saga.
+// Current offers may have changed since placement (ADR-037 § 5).
+function hasVerifiedLines(row: OrderRow): boolean {
+  if (
+    !hasIdentifier(row.id) ||
+    !hasIdentifier(row.organizationId) ||
+    !hasIdentifier(row.supplierOrganizationId) ||
+    row.organizationId === row.supplierOrganizationId ||
+    !currencySchema.safeParse(row.currency).success ||
+    typeof row.totalAmountMinor !== 'bigint' ||
+    row.totalAmountMinor <= 0n ||
+    row.totalAmountMinor > MAX_AMOUNT_MINOR ||
+    !Array.isArray(row.lines) ||
+    row.lines.length === 0 ||
+    row.lines.length > MAX_ORDER_LINES
+  )
+    return false;
+
+  const lineIds = new Set<string>();
+  const offerIds = new Set<string>();
+  let total = 0n;
+  for (const line of row.lines) {
+    if (
+      !line ||
+      line.orderId !== row.id ||
+      line.organizationId !== row.organizationId ||
+      !hasIdentifier(line.id) ||
+      lineIds.has(line.id) ||
+      !hasIdentifier(line.offerId) ||
+      offerIds.has(line.offerId) ||
+      !hasIdentifier(line.productId) ||
+      line.currency !== row.currency ||
+      !Number.isSafeInteger(line.quantity) ||
+      line.quantity <= 0 ||
+      line.quantity > MAX_ORDER_LINE_QUANTITY ||
+      typeof line.unitPriceMinor !== 'bigint' ||
+      line.unitPriceMinor <= 0n ||
+      line.lineTotalMinor !== line.unitPriceMinor * BigInt(line.quantity)
+    )
+      return false;
+    lineIds.add(line.id);
+    offerIds.add(line.offerId);
+    total += line.lineTotalMinor;
+  }
+  return total === row.totalAmountMinor;
+}
+
+function assertVerifiedLines(row: OrderRow): void {
+  if (!hasVerifiedLines(row)) {
+    throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Order lines could not be verified');
+  }
+}
+
 function hasBoundChildren(row: PartyOrderRow): boolean {
   const belongs = (child: { orderId: string; organizationId: string }): boolean =>
     child?.orderId === row.id && child.organizationId === row.organizationId;
   return (
-    !!row.id &&
-    !!row.organizationId &&
-    !!row.supplierOrganizationId &&
-    Array.isArray(row.lines) &&
-    row.lines.length > 0 &&
-    row.lines.every(belongs) &&
+    hasVerifiedLines(row) &&
     Array.isArray(row.disputes) &&
     row.disputes.length <= 1 &&
     row.disputes.every((dispute) => belongs(dispute) && dispute.status === 'OPEN') &&
@@ -2265,6 +2315,11 @@ function priorStage(row: OrderRow): OrderStatus {
 }
 
 export function toView(row: OrderRow): OrderView {
+  assertVerifiedLines(row);
+  return projectVerifiedOrder(row);
+}
+
+function projectVerifiedOrder(row: OrderRow): OrderView {
   return {
     id: row.id,
     status: row.status,

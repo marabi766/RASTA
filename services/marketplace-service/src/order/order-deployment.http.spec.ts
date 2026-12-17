@@ -264,6 +264,7 @@ describe('direct order HTTP access', () => {
         'line tenant',
         { lines: [line, { ...line, ...child, organizationId: supplierOrganizationId }] },
       ],
+      ['header total', { totalAmountMinor: 900n }],
       ['missing lines', { lines: [] }],
       ['review order', { review: { ...child, supplierOrganizationId, orderId: 'ORD_X' } }],
       ['review supplier', { review: { ...child, supplierOrganizationId: 'ORG_X' } }],
