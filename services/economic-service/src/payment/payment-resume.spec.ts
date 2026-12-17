@@ -647,7 +647,11 @@ it.each([{ issuer: '' }, { subject: '' }, { userId: '' }, { authType: 'SERVICE' 
     // Even exact equality cannot turn an empty identity into proof.
     if (fields.issuer !== undefined) f.intent.createdByIssuer = fields.issuer;
     if (fields.subject !== undefined) f.intent.createdBySubject = fields.subject;
-    await expect(f.request({ ...creator, ...fields })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(f.request({ ...creator, ...fields })).rejects.toMatchObject({
+      code: 'UNAUTHENTICATED',
+    });
+    expect(f.tx.wallet.findUnique).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.findUnique).not.toHaveBeenCalled();
     expect(f.tx.idempotencyKey.create).not.toHaveBeenCalled();
     expect(f.provider.authorize).not.toHaveBeenCalled();
     expect(f.credit).not.toHaveBeenCalled();
@@ -701,7 +705,17 @@ it.each(responses)(
         ...receipt,
         receiptProof: proof,
       });
-      await expect(f.request(creator, '2500', undefined, bearer({ jti: 'refresh' }))).resolves.toStrictEqual({
+      const replay = () => f.request(creator, '2500', undefined, bearer({ jti: 'refresh' }));
+      // A refreshed credential must never re-sign a substituted historical result.
+      expect(row.responseBody).toStrictEqual(receipt);
+      f.tx.idempotencyKey.findUnique.mockResolvedValueOnce({
+        ...row,
+        responseBody: capture
+          ? { ...receipt, journalId: 'JRN_00000000000000000000000004' }
+          : { ...receipt, failureReason: 'NOT_PERMITTED' },
+      });
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      await expect(replay()).resolves.toStrictEqual({
         ...receipt,
         receiptProof: refreshedProof,
       });
@@ -798,6 +812,9 @@ it('binds a captured top-up to its original balances across later wallet activit
   const row = retainClaim(keys);
   const first = await f.request();
   expect(first).toMatchObject({ status: 'CAPTURED', balances: { ledgerBalanceMinor: '2500' } });
+  const { receiptProof, ...historical } = first;
+  expect(receiptProof).toMatch(/^[0-9a-f]{64}$/);
+  expect(row.responseBody).toStrictEqual(historical);
   Object.assign(f.wallet, { ledgerBalanceMinor: 999999n, availableBalanceMinor: 999999n });
   await expect(f.request()).resolves.toStrictEqual(first);
 
@@ -813,7 +830,7 @@ it('binds a captured top-up to its original balances across later wallet activit
     keys.findUnique.mockResolvedValueOnce({
       ...row,
       responseBody: {
-        ...first,
+        ...historical,
         balances: {
           ledgerBalanceMinor: value,
           pendingBalanceMinor: '0',
@@ -1851,11 +1868,37 @@ it('keeps the hold if the adapter rewrites the requested amount before replying'
   expect(f.release).not.toHaveBeenCalled();
 });
 
-describe.each([
-  { amountMinor: 200n, currency: 'IRR' },
-  { amountMinor: 100n, currency: 'USD' },
-  { amountMinor: 200n, currency: 'USD' },
-])('replayed 100 IRR refund against changed terms %#', (terms) => {
+describe.each([100n, 200n])('unsupported refund currency against a 100 IRR refund %#', (amountMinor) => {
+  const terms = { amountMinor, currency: 'USD' };
+
+  it('refuses the intent before placing a hold or asking for a refund', async () => {
+    const { reply } = await recordedRefund();
+    const f = refundRetry('REFUNDED', terms);
+    f.provider.refund.mockResolvedValue(reply);
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.place).not.toHaveBeenCalled();
+    expect(f.provider.refund).not.toHaveBeenCalled();
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+  });
+
+  it('escalates before lookup and preserves the original refund', async () => {
+    const { mock, original, reply, status } = await recordedRefund();
+    const f = recovery('REFUND', terms);
+    await expect(mock.getRefundStatus(f.query)).resolves.toMatchObject({
+      refund: 'UNKNOWN',
+      authoritative: false,
+    });
+    await f.escalated('INTENT_MISMATCH');
+    expect(f.getRefundStatus).not.toHaveBeenCalled();
+    await expect(mock.refund(original)).resolves.toEqual(reply);
+    await expect(mock.getRefundStatus(original)).resolves.toEqual(status);
+  });
+});
+
+describe('replayed 100 IRR refund against a different amount', () => {
+  const terms = { amountMinor: 200n, currency: 'IRR' };
   it('keeps the operator hold on a genuine reply for different terms', async () => {
     const { reply } = await recordedRefund();
     const f = refundRetry('REFUNDED', terms);
@@ -1895,14 +1938,20 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (ki
 
   const otherKey = kind === 'REFUND' ? `${key}:uncredited` : `${key}:refund`;
   it.each([{ amountMinor: 1n }, { currency: 'USD' }])(
-    'cannot settle from a cached refund with different capture terms %#',
+    'cannot settle a refund with different capture terms %#',
     async (change) => {
       const f = recovery(kind);
       const mock = new MockPaymentProvider();
       const request = { ...f.query, ...change, reason: 'sample refund' };
-      await mock.authorize({ ...request, organizationId, idempotencyKey: key });
-      await mock.capture({ ...request, idempotencyKey: key });
-      await expect(mock.refund(request)).resolves.toMatchObject({ outcome: 'REFUNDED' });
+      const authorization = mock.authorize({ ...request, organizationId, idempotencyKey: key });
+      if ('currency' in change) {
+        // An unsupported currency cannot enter the provider's capture cache.
+        await expect(authorization).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      } else {
+        await authorization;
+        await mock.capture({ ...request, idempotencyKey: key });
+        await expect(mock.refund(request)).resolves.toMatchObject({ outcome: 'REFUNDED' });
+      }
       f.getRefundStatus.mockImplementation(mock.getRefundStatus.bind(mock));
       await expect(f.run()).resolves.toBe('retried');
       expect(f.tasks.retryLater).toHaveBeenCalledWith(

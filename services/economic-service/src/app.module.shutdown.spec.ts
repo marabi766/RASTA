@@ -38,7 +38,7 @@ import { TransactionService } from './transaction/transaction.service';
 import { LedgerBalanceAudit } from './wallet/balance-audit';
 
 // Check production shutdown wiring separately from the standalone consumer
-// lifecycle tests below. The provincial service has no inbound Kafka workers.
+// lifecycle tests below. Excluded owners must leave no active Kafka workers.
 interface FactoryProvider {
   provide: unknown;
   inject?: unknown[];
@@ -228,8 +228,7 @@ async function checkOrderAccess(
 describe('province order access and worker lifecycle', () => {
   afterEach(() => jest.restoreAllMocks());
 
-  // No current provincial profile selects these producers. Inject synthetic
-  // owner settings after validation to exercise partial and full worker sets.
+  // Legacy source URLs must never activate provincial subscriptions.
   const maintenance = { MAINTENANCE_SERVICE_URL: 'http://maintenance.invalid' };
   const contract = { CONTRACT_SERVICE_URL: 'http://contract.invalid' };
   const fleet = { FLEET_SERVICE_URL: 'http://fleet.invalid' };
@@ -250,6 +249,17 @@ describe('province order access and worker lifecycle', () => {
     { profile: provinceJson('rewards'), owners: {}, groups: [] },
     { profile: PURCHASING_PROVINCE, owners: {}, groups: [] },
     { profile: TEST_PROVINCE, owners: {}, groups: [] },
+    { profile: PURCHASING_PROVINCE, legacy: { ...maintenance, ...fleet }, owners: {}, groups: [] },
+    { profile: TEST_PROVINCE, legacy: contract, owners: {}, groups: [] },
+    { profile: TEST_PROVINCE, legacy: fleet, owners: {}, groups: [] },
+    { profile: TEST_PROVINCE, legacy: maintenance, owners: {}, groups: [] },
+    {
+      profile: TEST_PROVINCE,
+      legacy: { ...maintenance, ...contract, ...fleet },
+      owners: {},
+      groups: [],
+    },
+    // Exercise partial and full worker sets with synthetic owners after validation.
     { profile: PURCHASING_PROVINCE, owners: { ...maintenance, ...fleet }, groups: [approval] },
     { profile: TEST_PROVINCE, owners: contract, groups: [statement] },
     { profile: TEST_PROVINCE, owners: fleet, groups: [] },
@@ -264,11 +274,15 @@ describe('province order access and worker lifecycle', () => {
       groups: [approval, statement],
     },
   ])(
-    'checks order access and drains selected groups for $profile with $owners',
-    async ({ profile, owners, groups }) => {
+    'checks order access and drains selected groups for $profile with $owners ($#)',
+    async ({ profile, legacy, owners, groups }) => {
       const env = {
         ...loadEconomicEnv({
           ...ECONOMIC_TEST_SOURCE,
+          MAINTENANCE_SERVICE_URL: undefined,
+          CONTRACT_SERVICE_URL: undefined,
+          FLEET_SERVICE_URL: undefined,
+          ...legacy,
           NODE_ENV: 'test',
           KAFKA_ALLOW_PLAINTEXT: 'true',
           RASTA_PROVINCE_PROFILE: profile,
@@ -305,7 +319,6 @@ describe('province order access and worker lifecycle', () => {
       }));
       const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
       const stop = jest.spyOn(EventConsumer.prototype, 'stop').mockResolvedValue(undefined);
-      // Resolve the consumers' real service graph. Only the account write needs a stand-in.
       const ensureAccounts = jest
         .spyOn(LedgerService.prototype, 'ensurePlatformAccounts')
         .mockResolvedValue(undefined);
