@@ -1,5 +1,7 @@
+import tailwind from '@tailwindcss/postcss';
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import postcss from 'postcss';
 
 import type { InspectionSummary, InsurancePolicySummary } from '@/server/asset-records';
 
@@ -388,6 +390,115 @@ describe('fixture comparison', () => {
     quoteLinks,
     quotes: ok(comparison),
   };
+
+  describe('renewal-ready policy view', () => {
+    // The server-rendered filter works without hydration. Exercise its actual CSS in jsdom.
+    const styles = document.createElement('style');
+    beforeAll(async () => {
+      const result = await postcss([tailwind({ optimize: true })]).process(
+        '@tailwind utilities source(none); @source "./AssetRecords.tsx";',
+        { from: __filename },
+      );
+      // jsdom rejects Tailwind's @layer for custom properties. The utilities are top-level rules.
+      styles.textContent = result.root.nodes.filter((node) => node.type === 'rule').join('\n');
+      document.head.append(styles);
+    });
+    afterAll(() => styles.remove());
+
+    const another = (
+      index: number,
+      overrides: Partial<InsurancePolicySummary>,
+    ): InsurancePolicySummary => ({
+      ...renewal,
+      id: `INS_01J0000000000000000000000${index}`,
+      policyNumber: `POL-TEST-${index}`,
+      ...overrides,
+    });
+    const opened = another(1, { renewalOpensAt: NOW.toISOString() });
+    const mixed = [
+      another(2, { validFrom: '2027-01-10T08:00:00.001Z' }),
+      opened,
+      another(3, { validTo: NOW.toISOString() }),
+      another(4, { coverage: 'COMPREHENSIVE' }),
+      another(5, { renewalOpensAt: '2027-01-10T08:00:00.001Z' }),
+      another(6, { renewalEligible: false }),
+      renewal,
+      another(7, { status: 'CANCELLED' }),
+    ];
+
+    it('filters by the server snapshot and restores the ordered history with pinned links', () => {
+      render(<AssetRecords {...renewalProps} policies={ok(mixed)} />);
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const all = section.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۸)' });
+      const ready = section.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۲)' });
+      const visibleNumbers = (): (string | null)[] =>
+        section.getAllByRole('listitem').map((row) => row.getAttribute('data-policy-number'));
+      const history = mixed.map((record) => record.policyNumber);
+      expect(all).toBeChecked();
+      expect(visibleNumbers()).toEqual(history);
+
+      fireEvent.click(ready);
+      expect(ready).toBeChecked();
+      expect(visibleNumbers()).toEqual([opened.policyNumber, renewal.policyNumber]);
+      expect(section.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual(
+        [opened, renewal].map(
+          ({ id }) => `/assets/AST-TEST?renewalPolicyId=${id}&ctx=pinned#insurance-quotes`,
+        ),
+      );
+      fireEvent.click(all);
+      expect(visibleNumbers()).toEqual(history);
+      expect(section.getAllByRole('link')).toHaveLength(2);
+    });
+
+    it('only removes the rejected comparison from the ready view', () => {
+      render(
+        <AssetRecords
+          {...renewalProps}
+          policies={ok([renewal, opened])}
+          quotes={{ kind: 'UNAVAILABLE', status: 422, correlationId: 'test' }}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      fireEvent.click(section.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۱)' }));
+      expect(section.getByRole('listitem')).toHaveTextContent(opened.policyNumber);
+      expect(section.getByRole('link')).toHaveAttribute(
+        'href',
+        `/assets/AST-TEST?renewalPolicyId=${opened.id}&ctx=pinned#insurance-quotes`,
+      );
+    });
+
+    it('explains zero results and returns to the saved policy', () => {
+      render(
+        <AssetRecords
+          {...renewalProps}
+          quotes={{ kind: 'UNAVAILABLE', status: 422, correlationId: 'test' }}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      const empty = section.getByText('بیمه‌نامه‌ای آمادهٔ بررسی تمدید آزمایشی نیست');
+      expect(empty).not.toBeVisible();
+      fireEvent.click(section.getByRole('radio', { name: 'آمادهٔ بررسی تمدید آزمایشی (۰)' }));
+      expect(empty).toBeVisible();
+      expect(section.queryByRole('list')).toBeNull();
+      expect(section.queryByRole('link')).toBeNull();
+      fireEvent.click(section.getByRole('radio', { name: 'همهٔ بیمه‌نامه‌ها (۱)' }));
+      expect(empty).not.toBeVisible();
+      expect(section.getByText(renewal.policyNumber)).toBeVisible();
+      expect(section.queryByRole('link')).toBeNull();
+    });
+
+    it.each([
+      { quoteLinks: undefined, quotes: undefined },
+      { quotes: { kind: 'FORBIDDEN' as const } },
+      { quotes: { kind: 'NOT_FOUND' as const } },
+    ])('withholds controls and eligibility markers without comparison access (%o)', (access) => {
+      render(<AssetRecords {...renewalProps} {...access} />);
+      const section = within(screen.getByRole('region', { name: 'بیمه‌نامه‌ها' }));
+      expect(section.queryByRole('radio')).toBeNull();
+      expect(section.queryByRole('link')).toBeNull();
+      expect(section.getByRole('listitem')).not.toHaveAttribute('data-renewal-ready');
+    });
+  });
 
   const selectable = {
     ...ok(comparison),

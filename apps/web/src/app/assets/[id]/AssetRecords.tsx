@@ -153,15 +153,11 @@ const RENEWAL_REASON: Record<
   OVERLAP: 'دورهٔ پیشنهادی تمدید با بیمه‌نامهٔ فعال دیگری هم‌پوشانی دارد.',
 };
 
-function RenewalLink({
-  policy,
-  quoteLinks,
-  now,
-}: {
-  policy: InsurancePolicySummary;
-  quoteLinks: AssetRecordsProps['quoteLinks'];
-  now: Date;
-}): ReactNode {
+function renewalLink(
+  policy: InsurancePolicySummary,
+  quoteLinks: AssetRecordsProps['quoteLinks'],
+  now: Date,
+): ReactNode {
   if (!quoteLinks || !canPreviewRenewal(policy, now)) return null;
   return (
     <a
@@ -188,7 +184,7 @@ function PolicyList({
   quoteLinks: AssetRecordsProps['quoteLinks'];
   showRenewalDetails: boolean;
   rejectedRenewalId: string | undefined;
-}) {
+}): ReactNode {
   if (policies.length === 0) {
     return (
       <EmptyState
@@ -197,9 +193,22 @@ function PolicyList({
       />
     );
   }
-  return (
-    <ul className="flex flex-col gap-4" data-testid="policy-list">
-      {policies.map((policy) => {
+  // Count exactly the links this snapshot can offer, including a late rejection.
+  const rows = policies.map((policy) => ({
+    policy,
+    link: policy.id === rejectedRenewalId ? null : renewalLink(policy, quoteLinks, now),
+  }));
+  const readyCount = rows.filter(({ link }) => link !== null).length;
+  const list = (
+    <ul
+      className={`flex flex-col gap-4 ${
+        readyCount === 0
+          ? 'peer-has-[.renewals:checked]:hidden'
+          : 'peer-has-[.renewals:checked]:[&>li[data-renewal-ready=false]]:hidden'
+      }`}
+      data-testid="policy-list"
+    >
+      {rows.map(({ policy, link }) => {
         const window =
           policy.status === 'ACTIVE'
             ? validityWindowOf(policy.validFrom, policy.validTo, now)
@@ -214,6 +223,7 @@ function PolicyList({
           <li
             key={policy.id}
             data-policy-number={policy.policyNumber}
+            data-renewal-ready={quoteLinks ? link !== null : undefined}
             data-window={window}
             className="flex flex-col gap-3 rounded-lg border border-border p-4"
           >
@@ -259,13 +269,50 @@ function PolicyList({
                 <Pair term="سرمایهٔ بیمه">{formatMoney(policy.insuredValueMinor)}</Pair>
               ) : null}
             </dl>
-            {policy.id !== rejectedRenewalId ? (
-              <RenewalLink policy={policy} quoteLinks={quoteLinks} now={now} />
-            ) : null}
+            {link}
           </li>
         );
       })}
     </ul>
+  );
+  if (!quoteLinks) return list;
+  return (
+    <>
+      <fieldset dir="rtl" className="peer flex flex-wrap gap-x-5 gap-y-2 text-sm text-content">
+        <legend className="sr-only">نمایش بیمه‌نامه‌ها</legend>
+        <label htmlFor="policies-all" className="flex min-h-11 cursor-pointer items-center gap-2">
+          <input
+            id="policies-all"
+            type="radio"
+            name="policy-view"
+            value="all"
+            aria-labelledby="policies-all-label"
+            defaultChecked
+          />
+          <span id="policies-all-label">همهٔ بیمه‌نامه‌ها ({fa(rows.length)})</span>
+        </label>
+        <label htmlFor="policies-ready" className="flex min-h-11 cursor-pointer items-center gap-2">
+          <input
+            id="policies-ready"
+            type="radio"
+            name="policy-view"
+            value="ready"
+            aria-labelledby="policies-ready-label"
+            className="renewals"
+          />
+          <span id="policies-ready-label">آمادهٔ بررسی تمدید آزمایشی ({fa(readyCount)})</span>
+        </label>
+      </fieldset>
+      {readyCount === 0 ? (
+        <div className="hidden peer-has-[.renewals:checked]:block">
+          <EmptyState
+            title="بیمه‌نامه‌ای آمادهٔ بررسی تمدید آزمایشی نیست"
+            description="برای بررسی وضعیت هر بیمه‌نامه، «همهٔ بیمه‌نامه‌ها» را انتخاب کنید."
+          />
+        </div>
+      ) : null}
+      {list}
+    </>
   );
 }
 
@@ -398,7 +445,7 @@ function NewSaleOverlap({
                   از <Identifier>{formatJalaliDateTime(policy.validFrom)}</Identifier> تا{' '}
                   <Identifier>{formatJalaliDateTime(policy.validTo)}</Identifier> به وقت تهران
                 </span>
-                <RenewalLink policy={policy} quoteLinks={quoteLinks} now={now} />
+                {renewalLink(policy, quoteLinks, now)}
               </li>
             ))}
           </ul>
