@@ -17,6 +17,7 @@ import {
   evaluate,
   isRefusal,
   periodKeyFor,
+  type RewardRefusal,
   type RewardRuleView,
 } from './rule-engine';
 
@@ -47,19 +48,37 @@ const completion = eventEnvelopeSchema.extend({
 type Claim = z.infer<typeof completion>['payload'];
 type SourceKey = { organizationId: string; triggerEvent: typeof TRIGGER; sourceReference: string };
 type Candidate = { ruleId: string; points: number; periodKey: string };
+type Exclusion = Pick<Extract<RewardRefusal, { ruleId: string }>, 'ruleId' | 'reason'>;
+type Unevaluated = {
+  eligible: false;
+  reason:
+    | 'DISABLED'
+    | 'SOURCE_UNCONFIRMED'
+    | 'UPSTREAM_UNAVAILABLE'
+    | 'OUTSIDE_WINDOW'
+    | 'ALREADY_EVALUATED';
+};
+type NoEligibleRule = { eligible: false; reason: 'NO_ELIGIBLE_RULE' };
 
 export type PurchasePointsDecision =
   | { eligible: true; source: SourceKey; userId: string; candidates: Candidate[] }
-  | {
-      eligible: false;
-      reason:
-        | 'DISABLED'
-        | 'SOURCE_UNCONFIRMED'
-        | 'UPSTREAM_UNAVAILABLE'
-        | 'OUTSIDE_WINDOW'
-        | 'ALREADY_EVALUATED'
-        | 'NO_ELIGIBLE_RULE';
-    };
+  | NoEligibleRule
+  | Unevaluated;
+
+type Evaluation = {
+  source: SourceKey;
+  userId: string;
+  awards: (Candidate & { partial: boolean })[];
+  exclusions: Exclusion[];
+};
+
+export type PurchasePointsBreakdown =
+  | Unevaluated
+  | (({ eligible: true } | NoEligibleRule) & {
+      eligiblePoints: number;
+      awards: { ruleId: string; points: number; partial: boolean }[];
+      exclusions: Exclusion[];
+    });
 
 export interface PurchasePointsReader {
   /** Authenticated tenant-bound marketplace read (ADR-061), including return clearance.
@@ -178,6 +197,44 @@ export async function decidePurchasePoints(
   reader: PurchasePointsReader,
   asOf: Date,
 ): Promise<PurchasePointsDecision> {
+  const result = await evaluatePurchasePoints(event, profile, reader, asOf);
+  if ('reason' in result) return result;
+  const { source, userId, awards } = result;
+  if (!awards.length) return { eligible: false, reason: 'NO_ELIGIBLE_RULE' };
+  return {
+    eligible: true,
+    source,
+    userId,
+    candidates: awards.map(({ ruleId, points, periodKey }) => ({ ruleId, points, periodKey })),
+  };
+}
+
+/** Project only fully evaluated, verified purchases. Never expose the rule or its inputs. */
+export async function explainPurchasePoints(
+  event: unknown,
+  profile: ProvinceProfileInput,
+  reader: PurchasePointsReader,
+  asOf: Date,
+): Promise<PurchasePointsBreakdown> {
+  const result = await evaluatePurchasePoints(event, profile, reader, asOf);
+  if ('reason' in result) return result;
+  const awards = result.awards.map(({ ruleId, points, partial }) => ({ ruleId, points, partial }));
+  const details = {
+    eligiblePoints: awards.reduce((total, award) => total + award.points, 0),
+    awards,
+    exclusions: result.exclusions,
+  };
+  return awards.length
+    ? { eligible: true, ...details }
+    : { eligible: false, reason: 'NO_ELIGIBLE_RULE', ...details };
+}
+
+async function evaluatePurchasePoints(
+  event: unknown,
+  profile: ProvinceProfileInput,
+  reader: PurchasePointsReader,
+  asOf: Date,
+): Promise<Evaluation | Unevaluated> {
   if (!moduleSelected(profile, 'parts') || !moduleSelected(profile, 'rewards'))
     return { eligible: false, reason: 'DISABLED' };
   const parsed = completion.safeParse(event);
@@ -208,25 +265,35 @@ export async function decidePurchasePoints(
     if (!(state.cutoverAt.getTime() <= at.getTime() && at.getTime() <= asOf.getTime()))
       return { eligible: false, reason: 'OUTSIDE_WINDOW' };
 
-    const candidates: Candidate[] = [];
+    const awards: Evaluation['awards'] = [];
+    const exclusions: Exclusion[] = [];
+    const seen = new Set<string>();
     const rules = applicableRules(state.rules, tenantId, TRIGGER, at);
     const facts = { ...payload, totalCostMinor: payload.totalAmountMinor };
     for (const rule of rules) {
       const validated = pointsRule.safeParse(rule);
       if (!validated.success || !knownFields(validated.data.condition, facts)) continue;
+      if (seen.has(rule.id)) return unavailable;
+      seen.add(rule.id);
       const used =
         rule.periodCap === null
           ? 0
           : state.pointsInPeriod(rule.id, periodKeyFor(rule.periodType, at));
       if (!Number.isSafeInteger(used) || used < 0) return unavailable;
       const decision = evaluate({ ...rule, condition: validated.data.condition }, facts, at, used);
-      if (isRefusal(decision)) continue;
-      if (candidates.some((candidate) => candidate.ruleId === rule.id)) return unavailable;
-      candidates.push({ ruleId: rule.id, points: decision.points, periodKey: decision.periodKey });
+      if (isRefusal(decision)) {
+        if (decision.reason !== 'no_rule')
+          exclusions.push({ ruleId: rule.id, reason: decision.reason });
+        continue;
+      }
+      awards.push({
+        ruleId: rule.id,
+        points: decision.points,
+        periodKey: decision.periodKey,
+        partial: decision.points < rule.points,
+      });
     }
-    return candidates.length
-      ? { eligible: true, source, userId, candidates }
-      : { eligible: false, reason: 'NO_ELIGIBLE_RULE' };
+    return { source, userId, awards, exclusions };
   } catch {
     // Reader failures may contain sensitive owner responses.
     return unavailable;

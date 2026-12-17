@@ -3,7 +3,7 @@ import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { decidePurchasePoints, type PurchasePointsReader } from './purchase-points';
 import { reservePurchasePoints } from './purchase-reservation';
 import { PurchaseReservationRepository } from './purchase-reservation.repository';
-import { previewPurchasePoints } from './purchase-preview';
+import { previewPurchasePoints, previewPurchasePointsBreakdown } from './purchase-preview';
 import { purchaseSettlementReader } from './purchase-settlement';
 import type { RewardRuleView } from './rule-engine';
 
@@ -146,13 +146,13 @@ describe('purchase settlement reader and composed preview', () => {
     status: transaction.status,
   };
 
-  describe('internal purchase reservation', () => {
-    const principal = createSystemContext({
-      organizationId: buyer,
-      callerService: 'economic-service',
-      correlationId: event.correlationId,
-    });
+  const principal = createSystemContext({
+    organizationId: buyer,
+    callerService: 'economic-service',
+    correlationId: event.correlationId,
+  });
 
+  describe('internal purchase reservation', () => {
     it.each([
       undefined,
       context,
@@ -353,10 +353,10 @@ describe('purchase settlement reader and composed preview', () => {
   function previewFixture(callerService = 'economic-service') {
     const marketplace = {
       order: jest.fn(async (tenant: string, id: string) => {
-        const principal = getContext();
-        return principal.authType === 'SERVICE' &&
-          principal.callerService === 'economic-service' &&
-          principal.organizationId === tenant &&
+        const caller = getContext();
+        return caller.authType === 'SERVICE' &&
+          caller.callerService === 'economic-service' &&
+          caller.organizationId === tenant &&
           tenant === buyer &&
           id === orderId
           ? order
@@ -392,6 +392,7 @@ describe('purchase settlement reader and composed preview', () => {
       query: db.$queryRaw,
       snapshot,
       expectReadsOnly,
+      breakdown: () => previewPurchasePointsBreakdown(event, { db, marketplace, profile }, after),
       preview: (organizationId = buyer, claim = event) =>
         runWithContext(
           createSystemContext({
@@ -403,6 +404,95 @@ describe('purchase settlement reader and composed preview', () => {
         ),
     };
   }
+
+  describe('internal purchase points breakdown', () => {
+    const unmet = { field: 'totalCostMinor', op: 'lte', value: payload.netAmountMinor };
+
+    it('sums only eligible points and explains a mixed snapshot without disclosing money', async () => {
+      const { breakdown, marketplace, query, snapshot, expectReadsOnly } = previewFixture();
+      query.mockResolvedValueOnce([row]).mockResolvedValueOnce([
+        { ...snapshot, id: 'full', organizationId: null },
+        { ...snapshot, id: 'partial', reservations: 1n, used: 2n },
+        { ...snapshot, id: 'exhausted', used: 20n },
+        { ...snapshot, id: 'unmet', condition: unmet, used: 20n },
+        { ...snapshot, id: 'foreign', organizationId: supplier },
+        { ...snapshot, id: 'monetised', creditPerPointMinor: 1n },
+        { ...snapshot, id: 'invalid', condition: { field: 'unknown', op: 'absent' } },
+      ]);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual({
+        eligible: true,
+        eligiblePoints: 18,
+        awards: [
+          { ruleId: 'full', points: 15, partial: false },
+          { ruleId: 'partial', points: 3, partial: true },
+        ],
+        exclusions: [
+          { ruleId: 'exhausted', reason: 'cap_reached' },
+          { ruleId: 'unmet', reason: 'condition_unmet' },
+        ],
+      });
+      expect(marketplace.order).toHaveBeenCalledTimes(1);
+      expectReadsOnly(2);
+    });
+
+    it.each([
+      [{ used: 20n }, 'cap_reached'],
+      [{ condition: unmet }, 'condition_unmet'],
+    ] as const)('explains a verified zero-point result (case %#)', async (patch, reason) => {
+      const { breakdown, query, snapshot, expectReadsOnly } = previewFixture();
+      query.mockResolvedValueOnce([row]).mockResolvedValueOnce([{ ...snapshot, ...patch }]);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual({
+        ...noRule,
+        eligiblePoints: 0,
+        awards: [],
+        exclusions: [{ ruleId: rule.id, reason }],
+      });
+      expectReadsOnly(2);
+    });
+
+    it.each([
+      undefined,
+      context,
+      { ...principal, organizationId: supplier },
+      { ...principal, callerService: 'marketplace-service' },
+      { ...principal, roles: [] },
+    ])('denies access before any reads (case %#)', async (caller) => {
+      const { breakdown, marketplace, expectReadsOnly } = previewFixture();
+      await expect(caller ? runWithContext(caller, breakdown) : breakdown()).resolves.toStrictEqual(
+        unconfirmed,
+      );
+      expect(marketplace.order).not.toHaveBeenCalled();
+      expectReadsOnly(0);
+    });
+
+    it('withholds rule details on owner denial, outage and settlement mismatch', async () => {
+      const { breakdown, marketplace, query, expectReadsOnly } = previewFixture();
+      marketplace.order
+        .mockResolvedValueOnce({ ...order, returnClear: false })
+        .mockRejectedValueOnce(new Error('private owner response'));
+      query.mockResolvedValueOnce([{ ...row, grossAmountMinor: amounts.grossAmountMinor - 1n }]);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual(unconfirmed);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual(unavailable);
+      expectReadsOnly(0);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual(unconfirmed);
+      expectReadsOnly(1);
+    });
+
+    it('never returns partial evidence from an inconsistent snapshot or a replay', async () => {
+      const { breakdown, query, snapshot, expectReadsOnly } = previewFixture();
+      query
+        .mockResolvedValueOnce([row])
+        .mockResolvedValueOnce([snapshot, { ...snapshot, condition: unmet }])
+        .mockResolvedValueOnce([row])
+        .mockResolvedValueOnce([{ ...snapshot, evaluated: true }]);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual(unavailable);
+      await expect(runWithContext(principal, breakdown)).resolves.toStrictEqual({
+        eligible: false,
+        reason: 'ALREADY_EVALUATED',
+      });
+      expectReadsOnly(4);
+    });
+  });
 
   it.each([
     [0n, 15],

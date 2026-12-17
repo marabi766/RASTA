@@ -3,9 +3,12 @@ import type { ProvinceProfileInput } from '../config/province-profile';
 import type { Prisma } from '../generated/prisma';
 import {
   decidePurchasePoints,
+  explainPurchasePoints,
+  type PurchasePointsBreakdown,
   type PurchasePointsDecision,
   type PurchasePointsReader,
 } from './purchase-points';
+import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import { purchaseSettlementReader } from './purchase-settlement';
 import { purchaseSnapshotReader } from './purchase-snapshot';
 
@@ -22,17 +25,34 @@ interface PreviewDependencies {
  */
 export function previewPurchasePoints(
   event: unknown,
-  { db, marketplace, profile }: PreviewDependencies,
+  dependencies: PreviewDependencies,
   asOf: Date,
 ): Promise<PurchasePointsDecision> {
-  const reader: PurchasePointsReader = {
+  const reader = previewReader(dependencies, (tenant) => getOrganizationId() === tenant);
+  return decidePurchasePoints(event, dependencies.profile, reader, asOf);
+}
+
+/** Rule outcomes are internal to the buyer tenant's economic system principal. */
+export function previewPurchasePointsBreakdown(
+  event: unknown,
+  dependencies: PreviewDependencies,
+  asOf: Date,
+): Promise<PurchasePointsBreakdown> {
+  const reader = previewReader(dependencies, canAccessPurchaseReservation);
+  return explainPurchasePoints(event, dependencies.profile, reader, asOf);
+}
+
+function previewReader(
+  { db, marketplace }: PreviewDependencies,
+  canRead: (organizationId: string) => boolean,
+): PurchasePointsReader {
+  return {
     async order(organizationId, orderId) {
       // Check the caller before asking the owner to disclose any order evidence.
-      if (getOrganizationId() !== organizationId) return null;
+      if (!canRead(organizationId)) return null;
       return marketplace.order(organizationId, orderId);
     },
     settlement: purchaseSettlementReader(db),
     snapshot: purchaseSnapshotReader(db),
   };
-  return decidePurchasePoints(event, profile, reader, asOf);
 }
