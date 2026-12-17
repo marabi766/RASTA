@@ -2,7 +2,15 @@
 
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import Link from 'next/link';
-import { useCallback, useState } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 
 import { Alert, Button, EmptyState, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { ProviderUnknownRefusal } from '@/app/DemoModeNotice';
@@ -48,6 +56,53 @@ import {
   type UnconfirmedPlaceOrder,
 } from './place-order-form-state';
 import { UnresolvedForm } from '@/app/UnresolvedQuarantine';
+
+// Only a mounted, editable checkout can offer row shortcuts. A retry or a
+// stale snapshot must never let a comparison row replace the original choice.
+interface Checkout {
+  versions: ReadonlyMap<string, number>;
+  selected: string;
+  choose: (offerId: string) => void;
+}
+
+const ActiveCheckout = createContext<Checkout | null>(null);
+const RegisterCheckout = createContext<((checkout: Checkout | null) => void) | null>(null);
+
+export function OfferSelection({ children }: { children: ReactNode }): React.JSX.Element {
+  const [checkout, register] = useState<Checkout | null>(null);
+  return (
+    <RegisterCheckout.Provider value={register}>
+      <ActiveCheckout.Provider value={checkout}>{children}</ActiveCheckout.Provider>
+    </RegisterCheckout.Provider>
+  );
+}
+
+export function ChooseOffer({
+  offerId,
+  version,
+  leadTimeDays,
+}: {
+  offerId: string;
+  version: number;
+  leadTimeDays: number;
+}): React.JSX.Element | null {
+  const checkout = useContext(ActiveCheckout);
+  if (!checkout || checkout.versions.get(offerId) !== version) return null;
+  const selected = checkout.selected === offerId;
+  return (
+    <div className="mt-2">
+      <Button
+        type="button"
+        tone={selected ? 'primary' : 'secondary'}
+        aria-pressed={selected}
+        onClick={() => checkout.choose(offerId)}
+      >
+        انتخاب پیشنهاد
+        <span className="sr-only"> با تحویل {toPersianDigits(String(leadTimeDays))} روزه</span>
+      </Button>
+    </div>
+  );
+}
 
 /**
  * Placing an order for one offer.
@@ -341,6 +396,34 @@ function OrderEntry({
   const total = ready ? BigInt(offer.unitPriceMinor) * BigInt(count) : null;
   const valid = total !== null && total > 0n && total <= MAX_AMOUNT_MINOR;
 
+  const register = useContext(RegisterCheckout);
+  const selectRef = useRef<HTMLSelectElement>(null);
+  useLayoutEffect(() => {
+    if (!register || pending || needsRefresh) return;
+    const versions = new Map<string, number>();
+    for (const item of offers) {
+      const signed = ownText(offerStamps, item.id);
+      if (
+        signed &&
+        signed.length <= PLACE_ORDER_LIMITS.offerStamp.max &&
+        !missing.has(item.id) &&
+        hasPermittedQuantity(item)
+      ) {
+        versions.set(item.id, item.version);
+      }
+    }
+    register({
+      versions,
+      selected: offerId,
+      choose(id) {
+        if (!versions.has(id)) return;
+        setOfferId(id);
+        selectRef.current?.focus();
+      },
+    });
+    return () => register(null);
+  }, [register, pending, needsRefresh, offers, offerStamps, missing, offerId]);
+
   return (
     <form
       action={action}
@@ -414,11 +497,11 @@ function OrderEntry({
       >
         {(control) => (
           <select
-            key={values.offerId}
             {...control}
+            ref={selectRef}
             name="offerId"
             disabled={pending || needsRefresh}
-            defaultValue={values.offerId}
+            value={offerId}
             onChange={(event) => setOfferId(event.target.value)}
             className={`min-w-0 ${controlClassName}`}
           >
@@ -436,7 +519,10 @@ function OrderEntry({
                 : 'قیمت نامعتبر';
               const minimum = toPersianDigits(String(item.minimumQuantity));
               const available = toPersianDigits(String(item.availableQuantity));
-              const details = reason ?? `${price} — کمینه ${minimum} — موجودی ${available}`;
+              const delivery = toPersianDigits(String(item.leadTimeDays));
+              const details =
+                reason ??
+                `${price} — تحویل ${delivery} روز — کمینه ${minimum} — موجودی ${available}`;
               const name = ownText(supplierNames ?? {}, item.supplierOrganizationId);
               const supplier = name
                 ? `${name} — ${item.supplierOrganizationId}`
