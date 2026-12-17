@@ -41,16 +41,16 @@ export function inspectInputs(ids, git = localGit) {
   const commits = {};
   /** @type {Set<string>} */
   const overlaps = new Set();
-  if (
-    ids.length !== 2 ||
-    !ids[0]?.startsWith(PARTS) ||
-    !ids[1]?.startsWith(RFQ) ||
-    !ids.every((id) => OBJECT_ID.test(id))
-  ) {
-    issues.push('Expected coordinator full commit IDs for parts and RFQ, in that order.');
+  const validIds =
+    ids.length === 2 &&
+    ids[0] !== ids[1] &&
+    ids.every((id) => typeof id === 'string' && OBJECT_ID.test(id));
+  if (!validIds) {
+    issues.push('Expected distinct full commit IDs for parts and RFQ, in that order.');
   }
 
-  for (const prefix of [PARTS, RFQ, ...SELLER]) {
+  /** @param {string} prefix */
+  function resolveCommit(prefix) {
     const matches = git(['rev-parse', '--disambiguate=' + prefix])
       .trim()
       .split('\n')
@@ -65,19 +65,32 @@ export function inspectInputs(ids, git = localGit) {
     ) {
       issues.push('Invalid commit ' + prefix);
     } else {
-      commits[prefix] = oid;
+      return oid;
     }
+    return undefined;
   }
 
-  if (!issues.length && (commits[PARTS] !== ids[0] || commits[RFQ] !== ids[1])) {
-    issues.push('Coordinator IDs differ from local objects.');
+  for (const prefix of [PARTS, RFQ, ...SELLER]) {
+    const oid = resolveCommit(prefix);
+    if (oid) commits[prefix] = oid;
   }
-  if (!issues.length) {
-    const parts = commits[PARTS];
-    const rfq = commits[RFQ];
+
+  // The coordinator may supply reviewed descendants. Validate the exact local
+  // objects independently and never substitute a checkpoint for a missing tip.
+  const [parts, rfq] = validIds ? ids.map(resolveCommit) : [];
+  if (parts && rfq && !issues.length) {
     const head = git(['rev-parse', '--verify', 'HEAD']).trim();
-    for (const tip of [head, parts, rfq]) {
+    for (const tip of [head, commits[PARTS], commits[RFQ]]) {
       if (git(['merge-base', BASE, tip]).trim() !== BASE) issues.push('Wrong base for ' + tip);
+    }
+    for (const [prefix, tip] of [
+      [PARTS, parts],
+      [RFQ, rfq],
+    ]) {
+      const checkpoint = commits[prefix];
+      if (git(['merge-base', checkpoint, tip]).trim() !== checkpoint) {
+        issues.push('Missing reviewed checkpoint ' + prefix + ' in ' + tip);
+      }
     }
     for (const prefix of SELLER) {
       const source = commits[prefix];
@@ -110,7 +123,7 @@ export function inspectInputs(ids, git = localGit) {
       }
     }
   }
-  return { commits, issues, sharedServicePaths: [...overlaps].sort() };
+  return { commits, heads: { parts, rfq }, issues, sharedServicePaths: [...overlaps].sort() };
 }
 
 if (import.meta.main) {
