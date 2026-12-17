@@ -7,10 +7,12 @@ import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits, withoutBidiControls } from '@/lib/format';
 import { formatJalaliDate, formatJalaliDateTime } from '@/lib/format/datetime';
 import { currentJalaliDate } from '@/lib/format/jalali-input';
-import { currentSession } from '@/server/current-session';
+import { contextHref } from '@/lib/page-context';
 import { personalInbox } from '@/server/notifications';
+import { pageContext } from '@/server/page-context';
 import { canReadPlatformOrganizations } from '@/server/platform-organizations';
 import { registrationAgenda } from '@/server/province-overview';
+import type { WebSession } from '@/server/session';
 import { actingOrganizationId, actingScope } from '@/server/session-organization';
 import { mintSubmissionId } from '@/server/submission';
 import { NO_ORGANIZATION_PATH } from '@/server/tenant-gate';
@@ -20,21 +22,22 @@ import { markNotificationRead } from './actions';
 import { Agenda, type AgendaItem, type JalaliDay } from './Agenda';
 
 export async function Center({
+  session,
   calendar,
   initialDate,
   unreadOnly = false,
   failed = false,
 }: {
+  session: WebSession;
   calendar: boolean;
   initialDate?: JalaliDay;
   unreadOnly?: boolean;
   failed?: boolean;
 }): Promise<React.JSX.Element> {
-  const session = await currentSession();
-  if (!session) redirect('/login');
   const personal = actingOrganizationId(session) !== null;
   if (!personal && !canReadPlatformOrganizations(session)) redirect(NO_ORGANIZATION_PATH);
 
+  const context = pageContext(session);
   const inbox = personal ? await personalInbox(session, unreadOnly) : null;
   const registrations = personal ? null : await registrationAgenda(session);
   const items: AgendaItem[] = personal
@@ -101,7 +104,7 @@ export async function Center({
           </>
         }
       />
-      {failed && (
+      {personal && failed && (
         <Alert tone="warning">
           تغییر وضعیت تأیید نشد. پیش از تلاش دوباره، وضعیت اعلان و سازمان جاری را بررسی کنید.
         </Alert>
@@ -116,7 +119,7 @@ export async function Center({
             همهٔ اعلان‌ها
           </ButtonLink>
           <ButtonLink
-            href="/activity-center?state=UNREAD"
+            href={contextHref(context, '/activity-center', { state: 'UNREAD' })}
             tone={unreadOnly ? 'primary' : 'secondary'}
             aria-current={unreadOnly ? 'page' : undefined}
           >
@@ -134,6 +137,7 @@ export async function Center({
       {inbox || registrations ? (
         <Agenda
           key={JSON.stringify([unreadOnly, initialDate])}
+          context={context}
           items={items}
           personal={personal}
           calendar={calendar}

@@ -13,7 +13,7 @@ function click(name: string): void {
 }
 
 it('aligns Nowruz to Wednesday and carries the whole month into the unread query', () => {
-  render(<Agenda items={items} personal calendar today={[1403, 1, 1]} />);
+  render(<Agenda context="sample" items={items} personal calendar today={[1403, 1, 1]} />);
   const label = '۱ فروردین ۱۴۰۳، ۱ مورد';
   const first = screen.getByRole('button', { name: label });
   expect(first.getAttribute('aria-current')).toBe('date');
@@ -25,23 +25,26 @@ it('aligns Nowruz to Wednesday and carries the whole month into the unread query
   expect(screen.getByText('دوم')).toBeTruthy();
   expect(screen.getByRole('link', { name: 'فقط خوانده‌نشده‌ها' })).toHaveAttribute(
     'href',
-    '/calendar?date=1403-01&state=UNREAD',
+    '/calendar?date=1403-01&state=UNREAD&ctx=sample',
   );
 });
 
 it('uses the returned unread page for counts and articles and keeps the selected day on clear', () => {
-  const { unmount } = render(<Agenda items={items} personal calendar today={[1403, 1, 1]} />);
+  const { unmount } = render(
+    <Agenda context="sample" items={items} personal calendar today={[1403, 1, 1]} />,
+  );
   click('ماه قبل');
   click('۲۹ اسفند ۱۴۰۲، ۱ مورد');
   expect(screen.getByRole('link', { name: 'فقط خوانده‌نشده‌ها' })).toHaveAttribute(
     'href',
-    '/calendar?date=1402-12-29&state=UNREAD',
+    '/calendar?date=1402-12-29&state=UNREAD&ctx=sample',
   );
   unmount();
 
   const older = { ...items[0]!, date: '۱۴۰۲/۱۲/۲۹' };
   render(
     <Agenda
+      context="sample"
       items={[older]}
       personal
       calendar
@@ -55,12 +58,12 @@ it('uses the returned unread page for counts and articles and keeps the selected
   expect(screen.queryByText('سال قبل')).toBeNull();
   expect(screen.getByRole('link', { name: 'همهٔ اعلان‌ها' })).toHaveAttribute(
     'href',
-    '/calendar?date=1402-12-29',
+    '/calendar?date=1402-12-29&ctx=sample',
   );
 });
 
 it('crosses the year boundary, respects Esfand length and returns to today', () => {
-  render(<Agenda items={items} personal calendar today={[1403, 1, 1]} />);
+  render(<Agenda context="sample" items={items} personal calendar today={[1403, 1, 1]} />);
   click('ماه قبل');
   expect(screen.getByText('سال قبل')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /^۳۰ اسفند/ })).toBeNull();
@@ -80,7 +83,9 @@ it('counts registrations across counties and pages the groups without a personal
     date: '۱۴۰۳/۱۲/۳۰',
     count: 2,
   }));
-  render(<Agenda items={groups} personal={false} calendar today={[1403, 12, 1]} />);
+  render(
+    <Agenda context="sample" items={groups} personal={false} calendar today={[1403, 12, 1]} />,
+  );
   click('۳۰ اسفند ۱۴۰۳، ۲۶ مورد');
   expect(screen.queryByText('فقط خوانده‌نشده‌ها')).toBeNull();
   expect(screen.getAllByRole('article')).toHaveLength(12);

@@ -1,6 +1,9 @@
+import { redirect } from 'next/navigation';
 import { z } from 'zod';
 
 import { canonicalDateInput } from '@/lib/format/jalali-input';
+import { currentSession } from '@/server/current-session';
+import { pageParams } from '@/server/page-context';
 
 import type { JalaliDay } from '../activity-center/Agenda';
 import { Center } from '../activity-center/Center';
@@ -19,9 +22,13 @@ const selection = z
 export default async function CalendarPage({
   searchParams,
 }: {
-  searchParams: Promise<{ state?: string | string[]; date?: string | string[] }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }): Promise<React.JSX.Element> {
-  const { state, date } = await searchParams;
+  const session = await currentSession();
+  if (!session) redirect('/login');
+  const { state, date } = await pageParams(session, searchParams);
   const parsed = selection.safeParse(date);
-  return <Center calendar unreadOnly={state === 'UNREAD'} initialDate={parsed.data} />;
+  return (
+    <Center session={session} calendar unreadOnly={state === 'UNREAD'} initialDate={parsed.data} />
+  );
 }

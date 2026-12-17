@@ -11,6 +11,7 @@ import {
   GatewayRequestError,
 } from '@/server/gateway';
 import { personalInbox } from '@/server/notifications';
+import { pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
 import { mintSubmissionId } from '@/server/submission';
@@ -85,10 +86,9 @@ it.each(['/calendar', '/activity-center'])(
   async (pathname) => {
     expect(tenantGate({ pathname, method: 'GET', organization: null })).toBe('PASS');
     expect(tenantGate({ pathname, method: 'POST', organization: null })).toBe('HIDE');
-    current.mockResolvedValueOnce(tenantless);
-    await expect(Center({ calendar: pathname === '/calendar' })).rejects.toThrow(
-      '/account/no-organization',
-    );
+    await expect(
+      Center({ session: tenantless, calendar: pathname === '/calendar' }),
+    ).rejects.toThrow('/account/no-organization');
     expect(await personalInbox(tenantless)).toBeNull();
     expect(read).not.toHaveBeenCalled();
   },
@@ -139,21 +139,31 @@ it('rejects invalid CSRF, identifiers, duplicates and unbound submissions before
   ] as const) {
     const form = submission();
     form.set(field, value);
-    await expect(markNotificationRead(form)).rejects.toThrow('error=state');
+    await expect(markNotificationRead(form)).rejects.toThrow(
+      new Error(pageHref(session, '/activity-center', { error: 'state' })),
+    );
   }
   const duplicate = submission();
   duplicate.append('notification', 'other');
-  await expect(markNotificationRead(duplicate)).rejects.toThrow('error=state');
+  await expect(markNotificationRead(duplicate)).rejects.toThrow(
+    new Error(pageHref(session, '/activity-center', { error: 'state' })),
+  );
   expect(write).not.toHaveBeenCalled();
   expect(revalidatePath).not.toHaveBeenCalled();
 });
 
 it('refuses a stale form after an organization switch or sign-out', async () => {
   const form = submission();
-  for (const user of [{ ...session, organizationId: 'ORG-TEST-A' }, tenantless, null]) {
-    current.mockResolvedValueOnce(user);
-    await expect(markNotificationRead(form)).rejects.toThrow('error=state');
-  }
+  const switched = { ...session, organizationId: 'ORG-TEST-A' };
+  current
+    .mockResolvedValueOnce(switched)
+    .mockResolvedValueOnce(tenantless)
+    .mockResolvedValueOnce(null);
+  await expect(markNotificationRead(form)).rejects.toThrow(
+    new Error(pageHref(switched, '/activity-center', { error: 'state' })),
+  );
+  await expect(markNotificationRead(form)).rejects.toThrow(new Error('/activity-center'));
+  await expect(markNotificationRead(form)).rejects.toThrow(new Error('/login'));
   expect(write).not.toHaveBeenCalled();
   expect(revalidatePath).not.toHaveBeenCalled();
 });
@@ -182,7 +192,9 @@ it('reuses the signed key and the pinned tenant on a repeated read acknowledgeme
 
 it('does not revalidate after the owner denies object access', async () => {
   write.mockRejectedValueOnce(new GatewayRequestError(403, 'test'));
-  await expect(markNotificationRead(submission())).rejects.toThrow('error=read');
+  await expect(markNotificationRead(submission())).rejects.toThrow(
+    new Error(pageHref(session, '/activity-center', { error: 'read' })),
+  );
   expect(revalidatePath).not.toHaveBeenCalled();
 });
 
@@ -192,6 +204,8 @@ it('never confirms a different message, unread response or lost reply', async ()
     .mockResolvedValueOnce({ correlationId: 'test', data: message })
     .mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'test', 'TRANSPORT'));
   for (let i = 0; i < 3; i++)
-    await expect(markNotificationRead(submission())).rejects.toThrow('error=read');
+    await expect(markNotificationRead(submission())).rejects.toThrow(
+      new Error(pageHref(session, '/activity-center', { error: 'read' })),
+    );
   expect(revalidatePath).not.toHaveBeenCalled();
 });
