@@ -34,16 +34,20 @@ export function InsuranceReview({
   samples: Labels;
 }) {
   const [state, action, pending] = useActionState(
-    submitInsuranceReview.bind(null, review.assetId),
+    submitInsuranceReview.bind(null, review.assetId, review.renewalPolicyId),
     { kind: 'IDLE' },
   );
   const message = reviewMessage(state);
   return (
     <div dir="rtl" className="flex flex-col gap-3">
-      <h3 className="font-medium text-content">بررسی آزمایشی بیمه‌نامهٔ جدید</h3>
+      <h3 className="font-medium text-content">
+        {review.renewalPolicyId === null
+          ? 'بررسی آزمایشی بیمه‌نامهٔ جدید'
+          : 'بررسی آزمایشی تمدید بیمه‌نامه'}
+      </h3>
       <p className="text-sm text-content-muted">
         با انتخاب پیشنهاد، شرایط آن دوباره بررسی می‌شود. هیچ پرداختی انجام نمی‌شود، بیمه‌نامه‌ای
-        صادر نمی‌شود و پوششی ایجاد نمی‌شود.
+        صادر یا تمدید نمی‌شود و پوششی ایجاد نمی‌شود.
       </p>
       <div className="grid gap-3 sm:grid-cols-2">
         {(['sampleA', 'sampleB'] as const).map((id) =>

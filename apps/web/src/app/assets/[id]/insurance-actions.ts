@@ -11,6 +11,7 @@ export type InsuranceReviewState =
 
 export async function submitInsuranceReview(
   assetId: string,
+  renewalPolicyId: string | null,
   _previous: InsuranceReviewState,
   form: FormData,
 ): Promise<InsuranceReviewState> {
@@ -26,5 +27,5 @@ export async function submitInsuranceReview(
 
   const selections = form.getAll(BASELINE_FIELD);
   if (selections.length !== 1) return { kind: 'UNAVAILABLE' };
-  return reviewInsuranceQuote(session, assetId, selections[0]);
+  return reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0]);
 }
