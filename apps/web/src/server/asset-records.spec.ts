@@ -962,6 +962,60 @@ describe('reading', () => {
       },
     };
 
+    const renewal = {
+      id: 'INS_01J00000000000000000000000',
+      policyNumber: 'POL-PRIVATE',
+      insurerName: 'نمونه',
+      coverage: 'THIRD_PARTY',
+      premiumMinor: null,
+      insuredValueMinor: null,
+      validFrom: '2026-03-01T00:00:00Z',
+      validTo: '2027-01-11T20:30:00Z',
+      status: 'ACTIVE',
+      daysUntilExpiry: 1,
+    } as const;
+
+    it.each([
+      ['2027-01-11T20:30:00Z', '2027-01-12T00:00:00Z', '2028-01-12T00:00:00Z'],
+      ['2027-01-12T00:00:00Z', '2027-01-12T00:00:00Z', '2028-01-12T00:00:00Z'],
+    ])(
+      'binds the renewal window to expiry %s and sends only identifiers',
+      async (expiry, validFrom, validTo) => {
+        const data = { ...comparison, window: { ...comparison.window, validFrom, validTo } };
+        const { impl, urls } = answering(data);
+        expect(
+          await withFetch(impl, () =>
+            fetchInsuranceQuotes(SESSION, ASSET, { ...renewal, validTo: expiry }),
+          ),
+        ).toMatchObject({ kind: 'OK', data });
+        expect(urls).toEqual([
+          `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?renewalPolicyId=${renewal.id}`,
+        ]);
+      },
+    );
+
+    it('discards a general comparison starting before policy expiry', async () => {
+      const { impl } = answering(comparison);
+      expect(
+        await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET, renewal)),
+      ).toMatchObject({ kind: 'MALFORMED' });
+    });
+
+    it.each([
+      { id: 'POL-PRIVATE' },
+      { coverage: 'COMPREHENSIVE' },
+      { status: 'CANCELLED' as const },
+      { status: 'EXPIRED' as const },
+      { validFrom: '2027-01-11T00:00:00Z' },
+      { validTo: '2027-01-10T23:59:59.999Z' },
+    ])('never queries a locally ineligible renewal %j', async (over) => {
+      const { impl, urls } = answering(comparison);
+      expect(
+        await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET, { ...renewal, ...over })),
+      ).toEqual({ kind: 'NOT_FOUND' });
+      expect(urls).toEqual([]);
+    });
+
     it.each([
       undefined,
       '',
@@ -972,11 +1026,22 @@ describe('reading', () => {
       if (profile === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
       else process.env.RASTA_PROVINCE_PROFILE = profile;
       const { impl, urls } = answering(comparison);
-      expect(await withFetch(impl, () => fetchInsuranceQuotes(SESSION, ASSET))).toBeUndefined();
-      expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toBeUndefined();
-      expect(
-        await recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abcd', impl),
-      ).toMatchObject({ kind: 'FORBIDDEN' });
+      // Province selection is cached per server bundle. Give each deployment its own cache.
+      await jest.isolateModulesAsync(async () => {
+        const records = await import('./asset-records');
+        expect(
+          await withFetch(impl, () => records.fetchInsuranceQuotes(SESSION, ASSET)),
+        ).toBeUndefined();
+        expect(
+          await withFetch(impl, () => records.fetchInsuranceQuotes(SESSION, ASSET, renewal)),
+        ).toBeUndefined();
+        expect(
+          await withFetch(impl, () => records.fetchInsurancePolicies(SESSION, ASSET)),
+        ).toBeUndefined();
+        expect(
+          await records.recordInsurancePolicy(SESSION, ASSET, POLICY_BODY, 'sub_abcd', impl),
+        ).toMatchObject({ kind: 'FORBIDDEN' });
+      });
       expect(urls).toEqual([]);
     });
 
