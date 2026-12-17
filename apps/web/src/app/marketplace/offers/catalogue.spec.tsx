@@ -1,6 +1,7 @@
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
+import { SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatMoney } from '@/lib/format';
 import { offerStampField } from '@/lib/place-order-fields';
 import { currentSession } from '@/server/current-session';
@@ -412,6 +413,72 @@ it('removes a withdrawn offer on buyer refresh, refuses the open checkout and re
   await compareAsBuyer(restored);
   expect(screen.getByText(formatMoney(price))).toBeInTheDocument();
   expect(screen.getByText('۲ روز')).toBeInTheDocument();
+});
+
+it('keeps zero stock visible until an explicit save and reopens the filtered list without a stale cursor', async () => {
+  jest.clearAllMocks();
+  jest.mocked(currentSession).mockResolvedValue(seller);
+  const original = { ...saved, availableQuantity: 0, minimumQuantity: 3 };
+  const query = { status: 'LOW_STOCK', offerQ: second.sku };
+  const reads = jest
+    .mocked(callGateway)
+    .mockReset()
+    .mockResolvedValueOnce(response({ items: [original], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const page = await SellerOffersPage({
+    searchParams: Promise.resolve(boundQuery(seller, { ...query, cursor: 'OFR_2' })),
+  });
+  expect(reads.mock.calls[0]?.[0].path).toBe('/v1/offers?status=LOW_STOCK&q=PAD-B&cursor=OFR_2');
+  const view = render(<>{(page.props as { children: ReactNode }).children}</>);
+  fireEvent.click(screen.getByText('ویرایش پیشنهاد'));
+  const stock = screen.getByRole<HTMLInputElement>('textbox', { name: /موجودی اعلام‌شده/ });
+  expect(stock).toHaveValue('۰');
+  fireEvent.change(stock, { target: { value: '۳' } });
+  expect(screen.getByText(original.id)).toBeInTheDocument();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+
+  const form = stock.form!;
+  const submit = jest.fn((event: Event) => event.preventDefault());
+  form.addEventListener('submit', submit, { once: true });
+  fireEvent.click(screen.getByRole('button', { name: 'ذخیره تغییرات' }));
+  expect(submit).toHaveBeenCalledTimes(1);
+  const fields = new FormData(form);
+  jest.mocked(callGatewayWrite).mockResolvedValueOnce(
+    response({
+      ...original,
+      availableQuantity: 3,
+      revision: '2026-10-20T12:00:00.001Z',
+    }),
+  );
+  const redirect = await submitSellerOffer({ kind: 'IDLE' }, fields).catch(
+    (error: Error & { digest: string }) => {
+      expect(error.message).toBe('NEXT_REDIRECT');
+      return error.digest.split(';')[2];
+    },
+  );
+  if (typeof redirect !== 'string') throw new Error('Missing redirect');
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+  const [patch] = jest.mocked(callGatewayWrite).mock.calls[0]!;
+  expect(patch).toMatchObject({
+    method: 'PATCH',
+    path: '/v1/offers/OFR_1',
+    credential: { organizationId: seller.organizationId },
+    idempotencyKey: fields.get(SUBMISSION_FIELD),
+  });
+  expect(patch.body).toStrictEqual({ availableQuantity: 3, expectedRevision: original.revision });
+  view.unmount();
+  const params = Object.fromEntries(new URL(redirect, 'http://portal.test').searchParams);
+  expect(params).toMatchObject(boundQuery(seller, query));
+  expect(params).not.toHaveProperty('cursor');
+  reads
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const refreshed = await SellerOffersPage({ searchParams: Promise.resolve(params) });
+  render(<>{(refreshed.props as { children: ReactNode }).children}</>);
+  expect(reads.mock.calls[2]?.[0].path).toBe('/v1/offers?status=LOW_STOCK&q=PAD-B');
+  expect(screen.getByText('درخواست شما ثبت شد')).toBeInTheDocument();
+  expect(screen.getByText('پیشنهادی با این عبارت پیدا نشد')).toBeInTheDocument();
+  expect(screen.queryByText(original.id)).not.toBeInTheDocument();
 });
 
 it('shortens delivery from seven days to two on the next buyer comparison', async () => {

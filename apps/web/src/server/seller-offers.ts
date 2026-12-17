@@ -39,7 +39,7 @@ const sellerOffer = z.object({
   leadTimeDays: z.number().int().min(0).max(MAX_LEAD_DAYS),
 });
 
-export const sellerOfferFilter = z.enum(['DRAFT', 'PUBLISHED', 'WITHDRAWN']);
+export const sellerOfferFilter = z.enum(['DRAFT', 'PUBLISHED', 'WITHDRAWN', 'LOW_STOCK']);
 const sellerOfferQuery = catalogueQuery.refine((value) => !/\p{Cc}/u.test(value)).optional();
 
 export function parseSellerOfferQuery(value: unknown): z.ZodSafeParseResult<string | undefined> {
@@ -67,6 +67,10 @@ const sellerPage = z
     return !products || products.every(({ id }) => remaining.delete(id));
   });
 export type SellerOffer = z.infer<typeof sellerOffer>;
+export function isLowStock(offer: SellerOffer): boolean {
+  return offer.status === 'PUBLISHED' && offer.availableQuantity < offer.minimumQuantity;
+}
+
 export type SellerProduct = z.infer<typeof sellerProduct>;
 type SellerOffersResult =
   | Exclude<ReadResult<z.infer<typeof sellerPage>>, { kind: 'NOT_FOUND' }>
@@ -105,10 +109,11 @@ export async function listSellerOffers(
   if (filter.data) query.set('status', filter.data);
   if (search.data) query.set('q', search.data);
   if (anchor.data) query.set('cursor', anchor.data);
+  const searchParams = query.toString();
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
-      path: `/v1/offers${query.size ? `?${query}` : ''}`,
+      path: `/v1/offers${searchParams ? `?${searchParams}` : ''}`,
       credential: tenantCredential(session),
     });
 
@@ -119,7 +124,9 @@ export async function listSellerOffers(
       parsed.data.items.some(
         (offer) =>
           offer.supplierOrganizationId !== organizationId ||
-          (filter.data !== undefined && offer.status !== filter.data) ||
+          (filter.data === 'LOW_STOCK'
+            ? !isLowStock(offer)
+            : filter.data !== undefined && offer.status !== filter.data) ||
           offer.id === anchor.data,
       ) ||
       new Set(parsed.data.items.map((offer) => offer.id)).size !== parsed.data.items.length
@@ -139,11 +146,19 @@ export const OFFER_SAVED = 'SELLER_OFFER_SAVED';
 const PURPOSE = 'seller-offer';
 // Stay inside even the shortest marketplace retention (one hour), including transit.
 const FORM_SECONDS = 55 * 60;
-const baseline = z.object({ submissionId: z.string(), offer: sellerOffer.nullable() });
+// After confirmation start the worklist again, since replenishment can invalidate its cursor.
+const worklist = z.object({ status: z.literal('LOW_STOCK'), offerQ: sellerOfferQuery });
+export type StockWorklist = z.infer<typeof worklist>;
+const baseline = z.object({
+  submissionId: z.string(),
+  offer: sellerOffer.nullable(),
+  worklist: worklist.optional(),
+});
 
 export function mintSellerForm(
   session: WebSession,
   offer: SellerOffer | null = null,
+  returnTo?: StockWorklist,
 ): {
   submissionId: string;
   stamp: string;
@@ -155,7 +170,7 @@ export function mintSellerForm(
   const submissionId = mintSubmissionId(session);
   return {
     submissionId,
-    stamp: signPayload(session, PURPOSE, { submissionId, offer }, FORM_SECONDS),
+    stamp: signPayload(session, PURPOSE, { submissionId, offer, worklist: returnTo }, FORM_SECONDS),
   };
 }
 
@@ -190,7 +205,7 @@ const edit = (offer: SellerOffer) =>
 const metadata = new Set([CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD]);
 
 type SaveResult =
-  | { kind: 'SAVED' }
+  | { kind: 'SAVED'; worklist?: StockWorklist }
   | { kind: 'INVALID' | 'STALE' | 'UNCHANGED' | 'FORBIDDEN' | 'UNAVAILABLE' }
   | { kind: 'UNCONFIRMED'; correlationId: string; values: string; publish?: boolean };
 
@@ -306,7 +321,7 @@ export async function saveSellerOffer(
   });
   switch (result.kind) {
     case 'CREATED':
-      return { kind: 'SAVED' };
+      return { kind: 'SAVED', ...(drawn.worklist && { worklist: drawn.worklist }) };
     case 'UNKNOWN_OUTCOME':
     case 'IN_PROGRESS':
       return {

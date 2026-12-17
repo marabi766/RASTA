@@ -358,6 +358,60 @@ describe('catalogue API', () => {
   });
 
   describe('GET /v1/offers', () => {
+    it('pages only the seller’s published low stock and removes a replenished offer', async () => {
+      const marker = sku();
+      const create = async (availableQuantity: number, org = supplierOrg, published = true) => {
+        const product = await createProduct(org, { name: marker });
+        expect(product.status).toBe(201);
+        const result = await publish(product.body.id, org, {
+          availableQuantity,
+          minimumQuantity: 3,
+          publish: published,
+        });
+        expect(result.status).toBe(201);
+        return {
+          id: String(result.body.id),
+          revision: String(result.body.revision),
+          availableQuantity,
+        };
+      };
+      const zero = await create(0);
+      const low = await create(2);
+      const excluded = [
+        await create(3),
+        await create(0, supplierOrg, false),
+        await create(0, otherSupplierOrg),
+      ];
+      const [first, last] = zero.id > low.id ? ([zero, low] as const) : ([low, zero] as const);
+      const read = () =>
+        request(http)
+          .get('/v1/offers')
+          .query({ status: 'LOW_STOCK', q: marker, limit: 1 })
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`);
+      expect((await read().expect(200)).body).toMatchObject({
+        items: [{ ...first, status: 'PUBLISHED', supplierOrganizationId: supplierOrg }],
+        nextCursor: first.id,
+      });
+      expect((await read().query({ cursor: first.id }).expect(200)).body).toMatchObject({
+        items: [{ ...last, status: 'PUBLISHED', supplierOrganizationId: supplierOrg }],
+        nextCursor: null,
+      });
+      for (const { id } of excluded) await read().query({ cursor: id }).expect(400);
+
+      const key = apiKey('catalogue');
+      const save = () =>
+        request(http)
+          .patch(`/v1/offers/${zero.id}`)
+          .set('idempotency-key', key)
+          .set('authorization', `Bearer ${supplier(supplierOrg)}`)
+          .send({ availableQuantity: 3, expectedRevision: zero.revision });
+      const saved = await save().expect(200);
+      expect(saved.body).toMatchObject({ id: zero.id, availableQuantity: 3, version: 1 });
+      expect((await save().expect(200)).body).toEqual(saved.body);
+      await read().query({ cursor: zero.id }).expect(400);
+      expect((await read().expect(200)).body).toMatchObject({ items: [low], nextCursor: null });
+    });
+
     it('finds a later-page draft by name or SKU within the seller and status', async () => {
       const marker = sku();
       const createDraft = async (part: string, code: string) => {
