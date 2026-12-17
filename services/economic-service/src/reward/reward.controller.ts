@@ -9,7 +9,12 @@ import {
   Post,
   Query,
 } from '@nestjs/common';
-import { ApiForbiddenResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  ApiBadRequestResponse,
+  ApiForbiddenResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
 import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
 import { PrismaService } from '../prisma/prisma.service';
 import { RuleReplay, ruleReplay } from './rule-replay';
@@ -46,7 +51,9 @@ import {
   type MyRecognitionQuery,
   type ListRewardRulesQuery,
   type MyRewardsQuery,
+  type RewardBalanceView,
   type RewardRuleApiView,
+  type RewardView,
   type UpdateRewardRuleDto,
 } from './dto';
 
@@ -101,8 +108,10 @@ export class RewardController {
   @Get('me')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
   @ApiOperation({
-    summary: 'The calling user points, level and recent rewards',
+    summary: 'The calling user points, level and reward history',
     description:
+      'Grants are newest first, ordered by grantedAt then id descending. Pass the optional ' +
+      'nextCursor as cursor for the next page. The balance remains cumulative. ' +
       'Scoped to the authenticated user within the active organization. There is no endpoint ' +
       'that reads another user standing: it is behavioural data about a person, and nothing ' +
       'in the product document asks for it to be visible to anyone else. ' +
@@ -112,13 +121,19 @@ export class RewardController {
       'read on the basis their version names (COM-012, docs/24 Q-140). Neither grants a ' +
       'benefit (docs/24 Q-13).',
   })
-  async me(@Query(zodPipe(myRewardsQuerySchema)) query: MyRewardsQuery) {
+  @ApiBadRequestResponse({ description: 'Invalid limit or cursor outside this reward history.' })
+  async me(@Query(zodPipe(myRewardsQuerySchema)) query: MyRewardsQuery): Promise<{
+    balance: RewardBalanceView | null;
+    rewards: RewardView[];
+    nextCursor?: string;
+  }> {
     this.assertAccess();
-    const result = await this.rewards.myRewards(query.limit);
+    const result = await this.rewards.myRewards(query.limit, query.cursor);
     assertOwnRewardStanding(result);
     return {
       balance: result.balance ? toRewardBalanceView(result.balance) : null,
       rewards: result.rewards.map(toRewardView),
+      ...(result.hasMore ? { nextCursor: result.rewards.at(-1)?.id } : {}),
     };
   }
 

@@ -23,6 +23,7 @@ import {
   type RewardRuleView,
 } from './rule-engine';
 import { ECONOMIC_EVENTS } from '../events/events';
+import { after, resolveCursor } from '../shared/cursor';
 import { formatMinor, isStorableMinor, parseMinor } from '../shared/money';
 import { nextValidTo } from '../shared/rule-validity';
 import type { IdempotentAnswer } from '../shared/idempotency';
@@ -39,6 +40,7 @@ type StandingLevel = Pick<RewardLevel, 'id' | 'organizationId' | 'name' | 'rank'
 interface RewardStanding {
   balance: (RewardBalance & { level: StandingLevel | null }) | null;
   rewards: Reward[];
+  hasMore: boolean;
 }
 
 export type RewardOwner = Pick<Reward, 'organizationId' | 'userId'>;
@@ -926,11 +928,26 @@ export class RewardService {
    * data about a person, and nothing in the product document asks for it to be
    * visible to anyone else.
    */
-  async myRewards(limit: number): Promise<RewardStanding> {
+  async myRewards(limit: number, cursor?: string): Promise<RewardStanding> {
     const scope = this.standingReader();
     // A grant committed between reads must never appear against an older balance.
     return this.prisma.client.$transaction(
       async (tx) => {
+        const boundary = await resolveCursor(cursor, async (id) => {
+          const row = await tx.reward.findFirst({
+            where: { ...scope, id },
+            select: { id: true, organizationId: true, userId: true, grantedAt: true },
+          });
+          if (
+            !row ||
+            row.id !== id ||
+            row.organizationId !== scope.organizationId ||
+            row.userId !== scope.userId
+          ) {
+            return null;
+          }
+          return { id: row.id, at: row.grantedAt };
+        });
         const balance = await tx.rewardBalance.findUnique({
           where: { organizationId_userId: scope },
         });
@@ -945,13 +962,17 @@ export class RewardService {
             })
           : null;
         const rewards = await tx.reward.findMany({
-          where: scope,
+          where: boundary ? { ...scope, ...after('grantedAt', boundary) } : scope,
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
-          take: limit,
+          take: limit + 1,
         });
-        const standing = { balance: balance === null ? null : { ...balance, level }, rewards };
+        const standing = {
+          balance: balance === null ? null : { ...balance, level },
+          rewards,
+          hasMore: rewards.length > limit,
+        };
         assertOwnRewardStanding(standing);
-        return standing;
+        return { ...standing, rewards: rewards.slice(0, limit) };
       },
       { isolationLevel: 'RepeatableRead' },
     );

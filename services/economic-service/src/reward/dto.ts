@@ -2,12 +2,15 @@ import { NUMERIC_FACT_TYPES, exactComparison } from './exact-comparison';
 import { z } from 'zod';
 import {
   amountMinorSchema,
+  ID_PREFIXES,
   isoDateTime,
   numberInput,
   organizationIdSchema,
+  prefixedIdSchema,
 } from '@rasta/contracts';
 import { RULE_STATUSES } from '../commission/dto';
 import { canonicalDecimal, canonicalWithin, withCanonicalForm } from '../shared/canonical';
+import { cursorQueryParameter } from '../shared/cursor';
 import {
   PARTICIPATION_FACTS,
   PARTICIPATION_MAX_PER_WINDOW,
@@ -228,6 +231,9 @@ export type ListRewardRulesQuery = z.infer<typeof listRewardRulesQuerySchema>;
 export const myRewardsQuerySchema = z
   .object({
     limit: numberInput(z.number().int().min(1).max(100)).prefault(25),
+    cursor: prefixedIdSchema(ID_PREFIXES.reward)
+      .optional()
+      .describe(cursorQueryParameter.description ?? 'Last reward ID on the previous page.'),
   })
   .strict();
 
