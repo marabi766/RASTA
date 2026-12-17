@@ -54,6 +54,18 @@ const usage = { triggerEvent: 'USAGE_RECORDED', weight: 7, maxPerWindow: 2 };
 const maintenance = { triggerEvent: 'MAINTENANCE_COMPLETED', weight: 5, maxPerWindow: null };
 const capped = { ...usage, facts: 4, counted: 2, contribution: 14 };
 const uncapped = { ...maintenance, facts: 3, counted: 3, contribution: 15 };
+const cappedFact = {
+  triggerEvent: usage.triggerEvent,
+  occurredAt: asOf,
+  counted: false,
+  effect: 0,
+};
+const countedFact = {
+  triggerEvent: maintenance.triggerEvent,
+  occurredAt: '2026-04-03T08:15:00.000Z',
+  counted: true,
+  effect: maintenance.weight,
+};
 const scored = {
   ...noRule,
   status: 'SCORED',
@@ -69,7 +81,8 @@ const scored = {
   window: { from: '2026-04-02T10:00:00.000Z', to: asOf },
   breakdown: [capped, uncapped],
   recentFacts: [
-    { ...usage, sourceReference: 'private-fact', occurredAt: asOf, counted: false, effect: 0 },
+    { ...cappedFact, sourceReference: 'private-usage' },
+    { ...countedFact, sourceReference: 'private-maintenance', creditMinor: '990002' },
   ],
 };
 const noRecognition = {
@@ -296,7 +309,13 @@ it.each([
   });
   expect(await fetchMyParticipation(session)).toEqual({
     kind: 'OK',
-    data: { status: 'SCORED', score: 29, window: scored.window, breakdown: [capped, uncapped] },
+    data: {
+      status: 'SCORED',
+      score: 29,
+      window: scored.window,
+      breakdown: [capped, uncapped],
+      recentFacts: [cappedFact, countedFact],
+    },
   });
   expect(await fetchMyRecognition(session)).toEqual({
     kind: 'OK',
@@ -515,6 +534,50 @@ it('separates the rolling score, window and weighted contributions from the rewa
   expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|USR-A|ORG-A/);
 });
 
+it('shows dated, capped and counted activities while keeping the full score for partial history', async () => {
+  answer({ balance, rewards: [] }, 200, scored);
+  const html = await render();
+  expect(html).toContain('>۲۹</dd>');
+  expect(html).toContain('نمایش ۲ فعالیت اخیر از ۷ فعالیت این بازه');
+  expect(html).toContain('فعالیت‌های اخیر من');
+  const list = html.split('aria-labelledby="recent-activities"')[1]?.split('</ol>')[0];
+  const rows = list?.match(/<li\b.*?<\/li>/g);
+  expect(rows).toHaveLength(2);
+  expect(rows?.[0]).toContain('ثبت کارکرد');
+  expect(rows?.[0]).toContain(`dateTime="${asOf}">۱۴۰۵/۰۱/۱۵ ۱۳:۳۰`);
+  expect(rows?.[0]).toContain('محاسبه نشد (سقف بازه)');
+  expect(rows?.[0]).toContain('اثر بر شاخص <strong>۰</strong>');
+  expect(rows?.[1]).toContain('تکمیل تعمیر و نگهداری');
+  expect(rows?.[1]).toContain(`dateTime="${countedFact.occurredAt}">۱۴۰۵/۰۱/۱۴ ۱۱:۴۵`);
+  expect(rows?.[1]).toContain('محاسبه شد');
+  expect(rows?.[1]).toContain('اثر بر شاخص <strong>۵</strong>');
+  expect(html).not.toMatch(/private-|99000|۹۹۰۰۰|USR-A|ORG-A/);
+});
+
+it('keeps the full score when all 25 visible activities are over the cap', async () => {
+  const recentFacts = Array.from({ length: 25 }, (_, i) => ({
+    ...cappedFact,
+    sourceReference: `private-${25 - i}`,
+  }));
+  const history = {
+    ...scored,
+    breakdown: [{ ...capped, facts: 28 }, uncapped],
+    recentFacts,
+  };
+  answer({ balance, rewards: [] }, 200, history);
+  const html = await render();
+  expect(html).toContain('نمایش ۲۵ فعالیت اخیر از ۳۱ فعالیت این بازه');
+  expect(html.match(/اثر بر شاخص <strong>۰<\/strong>/g)).toHaveLength(25);
+  expect(html).toContain('>۲۹</dd>');
+  expect(html).not.toContain('private-');
+
+  answer({ balance, rewards: [] }, 200, {
+    ...history,
+    recentFacts: [...recentFacts, { ...cappedFact, sourceReference: 'private-0' }],
+  });
+  expect((await fetchMyParticipation(member())).kind).toBe('MALFORMED');
+});
+
 it('shows a measured zero even without a balance, and no score for NO_RULE', async () => {
   const empty = { balance: null, rewards: [] };
   answer(empty, 200, {
@@ -531,12 +594,13 @@ it('shows a measured zero even without a balance, and no score for NO_RULE', asy
   const zero = await render();
   expect(zero).toContain('مجموع مشارکت در این بازه');
   expect(zero).toContain('>۰</dd>');
+  expect(zero).toContain('فعالیت اخیری برای نمایش وجود ندارد');
   expect(zero).not.toContain('هنوز قاعده‌ای');
   answer(empty, 200, noRule);
   const missing = await render();
   expect(missing).toContain('هنوز قاعده‌ای برای محاسبهٔ شاخص مشارکت تعریف نشده است');
   expect(missing).not.toMatch(
-    />۰<|مجموع مشارکت|بازهٔ محاسبه به وقت تهران|دریافت شاخص مشارکت ممکن نشد/,
+    />۰<|مجموع مشارکت|بازهٔ محاسبه به وقت تهران|دریافت شاخص مشارکت ممکن نشد|فعالیت اخیر|فعالیت‌های اخیر/,
   );
 });
 
@@ -562,7 +626,38 @@ it.each([
   expect(html).toContain('دریافت شاخص مشارکت ممکن نشد');
   expect(html).toContain('۱٬۲۳۴');
   expect(html).toContain('۱۵ امتیاز');
-  expect(html).not.toMatch(/private-|USR-B|ORG-B|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص/);
+  expect(html).not.toMatch(
+    /private-|USR-B|ORG-B|مجموع مشارکت|هنوز قاعده‌ای|سهم از شاخص|فعالیت‌های اخیر/,
+  );
+});
+
+it.each([
+  { userId: 'USR-B' },
+  { organizationId: 'ORG-B' },
+  { occurredAt: 'private-invalid' },
+  { occurredAt: scored.window.from },
+  { occurredAt: '2026-04-04T10:00:00.001Z' },
+  { triggerEvent: 'UNKNOWN' },
+  { counted: 'false' },
+  { counted: true, effect: usage.weight },
+  { effect: 1 },
+  { effect: -1 },
+])('rejects foreign or inconsistent recent activities (case %#)', async (patch) => {
+  answer({ balance, rewards: [] }, 200, {
+    ...scored,
+    recentFacts: [{ ...scored.recentFacts[0], ...patch }],
+  });
+  expect((await fetchMyParticipation(member())).kind).toBe('MALFORMED');
+});
+
+it.each([
+  { recentFacts: null },
+  { recentFacts: [scored.recentFacts[0], scored.recentFacts[0]] },
+  { recentFacts: [...scored.recentFacts].reverse() },
+  { recentFacts: [{ ...scored.recentFacts[1], effect: 0 }] },
+])('rejects invalid participation history (case %#)', async (patch) => {
+  answer({ balance, rewards: [] }, 200, { ...scored, ...patch });
+  expect((await fetchMyParticipation(member())).kind).toBe('MALFORMED');
 });
 
 it.each([401, 403, 404, 503, 'offline'])(

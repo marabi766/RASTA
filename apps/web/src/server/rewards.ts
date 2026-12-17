@@ -116,7 +116,53 @@ const term = z.object({
   maxPerWindow: z.number().int().positive().max(maxPerWindow).nullable(),
 });
 const count = z.int().nonnegative();
-const line = term.extend({ facts: count, counted: count, contribution: count });
+// The service returns count(*)::int per event. Their sum fits a safe integer.
+const line = term.extend({ facts: z.int32().nonnegative(), counted: count, contribution: count });
+// GET /me/participation defaults to the latest 25 facts, independently of grant history.
+const recentFactLimit = 25;
+const recentFact = z.object({
+  triggerEvent,
+  sourceReference: z.string().min(1),
+  occurredAt: utcInstant,
+  counted: z.boolean(),
+  effect: count.max(maxWeight),
+  // The API binds ownership on the envelope only. Refuse per-row overrides.
+  organizationId: z.never().optional(),
+  userId: z.never().optional(),
+});
+
+function validRecentFacts(
+  facts: z.infer<typeof recentFact>[],
+  breakdown: z.infer<typeof line>[],
+  from: number,
+  to: number,
+): boolean {
+  // The service applies caps oldest first, then returns the newest rows first.
+  // The full count gives the newest ordinal even when history is truncated.
+  const remaining = new Map(
+    breakdown.map(({ triggerEvent, facts, counted, weight }) => [
+      triggerEvent,
+      { ordinal: facts, counted, weight },
+    ]),
+  );
+  const seen = new Set<string>();
+  let latest = to;
+  for (const fact of facts) {
+    const time = Date.parse(fact.occurredAt);
+    const key = `${fact.triggerEvent}:${fact.sourceReference}`;
+    if (time <= from || time > latest || seen.has(key)) return false;
+    const row = remaining.get(fact.triggerEvent);
+    if (!row || row.ordinal === 0) return false;
+    const shouldCount = row.ordinal <= row.counted;
+    if (fact.counted !== shouldCount) return false;
+    if (fact.effect !== (fact.counted ? row.weight : 0)) return false;
+    row.ordinal -= 1;
+    seen.add(key);
+    latest = time;
+  }
+  return true;
+}
+
 const scored = z
   .object({
     status: z.literal('SCORED'),
@@ -128,11 +174,12 @@ const scored = z
       contributions: z.array(term).min(1).max(triggerEvent.options.length),
     }),
     breakdown: z.array(line).min(1).max(triggerEvent.options.length),
+    recentFacts: z.array(recentFact).max(recentFactLimit),
   })
-  .refine(({ rule, window, asOf, score, breakdown }) => {
+  .refine(({ rule, window, asOf, score, breakdown, recentFacts }) => {
+    const start = Date.parse(window.from);
     const end = Date.parse(window.to);
-    if (end !== Date.parse(asOf) || end - Date.parse(window.from) !== rule.windowDays * dayMs)
-      return false;
+    if (end !== Date.parse(asOf) || end - start !== rule.windowDays * dayMs) return false;
     const terms = new Map(rule.contributions.map((item) => [item.triggerEvent, item]));
     if (terms.size !== rule.contributions.length || terms.size !== breakdown.length) return false;
     let total = 0;
@@ -145,7 +192,7 @@ const scored = z
       if (row.counted !== counted || row.contribution !== counted * row.weight) return false;
       total += row.contribution;
     }
-    return total === score;
+    return total === score && validRecentFacts(recentFacts, breakdown, start, end);
   });
 const noRule = z.object({
   status: z.literal('NO_RULE'),
@@ -158,7 +205,13 @@ const noRule = z.object({
 });
 
 type Participation =
-  { status: 'NO_RULE' } | Pick<z.infer<typeof scored>, 'status' | 'score' | 'window' | 'breakdown'>;
+  | { status: 'NO_RULE' }
+  | (Pick<z.infer<typeof scored>, 'status' | 'score' | 'window' | 'breakdown'> & {
+      recentFacts: Pick<
+        z.infer<typeof recentFact>,
+        'triggerEvent' | 'occurredAt' | 'counted' | 'effect'
+      >[];
+    });
 
 export async function fetchMyParticipation(
   session: WebSession,
@@ -167,13 +220,26 @@ export async function fetchMyParticipation(
   if (!owner) return { kind: 'FORBIDDEN' };
   const schema = z
     .object({ ...owner, spendable: z.literal(false) })
-    .and(z.discriminatedUnion('status', [noRule, scored]))
-    .transform((value): Participation => {
-      if (value.status === 'NO_RULE') return { status: value.status };
-      const { status, score, window, breakdown } = value;
-      return { status, score, window, breakdown };
-    });
-  return readFromGateway(session, '/v1/rewards/me/participation', schema);
+    .and(z.discriminatedUnion('status', [noRule, scored]));
+  const result = await readFromGateway(session, '/v1/rewards/me/participation', schema);
+  if (result.kind !== 'OK') return result;
+  if (result.data.status === 'NO_RULE') return { kind: 'OK', data: { status: 'NO_RULE' } };
+  const { status, score, window, breakdown, recentFacts } = result.data;
+  return {
+    kind: 'OK',
+    data: {
+      status,
+      score,
+      window,
+      breakdown,
+      recentFacts: recentFacts.map(({ triggerEvent, occurredAt, counted, effect }) => ({
+        triggerEvent,
+        occurredAt,
+        counted,
+        effect,
+      })),
+    },
+  };
 }
 
 // ADR-047. Compare only against the recognition snapshot. The other two reads
