@@ -112,6 +112,18 @@ export class LeaseLostError extends Error {
   }
 }
 
+type IntentClaim = Pick<NotificationIntent, 'id' | 'claimToken'>;
+
+function pendingClaimWhere({
+  id,
+  claimToken,
+}: IntentClaim): Prisma.NotificationIntentWhereInput | null {
+  // Prisma can omit undefined filters, and null would match unclaimed intents.
+  // Check for whitespace without changing the token used for exact comparison.
+  if (typeof claimToken !== 'string' || claimToken.trim().length === 0) return null;
+  return { id, claimToken, status: 'PENDING' };
+}
+
 const IN_APP = 'IN_APP' as const;
 const EMAIL = 'EMAIL' as const;
 /** In-app delivery is a database insert: one attempt, no retry ladder. */
@@ -361,12 +373,14 @@ export class NotificationRepository {
    * lost its lease changes nothing.
    */
   async deferResolution(
-    intent: Pick<NotificationIntent, 'id' | 'claimToken'>,
+    intent: IntentClaim,
     errorClass: string,
     nextResolutionAt: Date,
   ): Promise<boolean> {
+    const where = pendingClaimWhere(intent);
+    if (!where) return false;
     const result = await this.prisma.client.notificationIntent.updateMany({
-      where: { id: intent.id, claimToken: intent.claimToken, status: 'PENDING' },
+      where,
       data: {
         resolutionAttempts: { increment: 1 },
         lastResolutionError: errorClass,
@@ -380,12 +394,11 @@ export class NotificationRepository {
   }
 
   /** Terminal, by decision: nobody is entitled, and the row says so. */
-  async suppress(
-    intent: Pick<NotificationIntent, 'id' | 'claimToken'>,
-    reason: string,
-  ): Promise<boolean> {
+  async suppress(intent: IntentClaim, reason: string): Promise<boolean> {
+    const where = pendingClaimWhere(intent);
+    if (!where) return false;
     const result = await this.prisma.client.notificationIntent.updateMany({
-      where: { id: intent.id, claimToken: intent.claimToken, status: 'PENDING' },
+      where,
       data: {
         status: 'SUPPRESSED',
         terminalReason: reason,
@@ -445,13 +458,15 @@ export class NotificationRepository {
     emailTemplate: { key: string; version: number } | null;
   }): Promise<DispatchSummary> {
     const { intent, recipients, rendered } = input;
+    const where = pendingClaimWhere(intent);
+    if (!where) throw new LeaseLostError(intent.id);
     const now = new Date();
     const failure = 'errorClass' in rendered ? rendered : null;
     const content = 'errorClass' in rendered ? null : rendered;
 
     return this.prisma.transaction(async (tx) => {
       const fenced = await tx.notificationIntent.updateMany({
-        where: { id: intent.id, claimToken: intent.claimToken, status: 'PENDING' },
+        where,
         data: {
           status: 'DISPATCHED',
           resolvedAt: now,

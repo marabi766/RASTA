@@ -1,10 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
 import { parseProvinceProfile } from '@rasta/config';
 import { Prisma, type NotificationIntent } from '../generated/prisma';
+import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import type { PrismaService } from '../prisma/prisma.service';
 import { ResolutionWorker } from '../resolution/resolution.worker';
-import { rulesForProfile } from '../rules/rules';
-import { NotificationRepository } from './notification.repository';
+import { INSPECTION_EXPIRING_RULE, rulesForProfile } from '../rules/rules';
+import { LeaseLostError, NotificationRepository } from './notification.repository';
 
 describe('notification dispatch transaction', () => {
   const batches = [
@@ -78,13 +79,12 @@ describe('notification dispatch transaction', () => {
       inAppNotification: table('inAppNotification'),
     };
     const commit = jest.fn();
-    const prisma = {
-      transaction: async (work: (client: typeof tx) => Promise<unknown>) => {
-        const summary = await work(tx);
-        commit(summary);
-        return summary;
-      },
-    } as unknown as PrismaService;
+    const transaction = jest.fn(async (work: (client: typeof tx) => Promise<unknown>) => {
+      const summary = await work(tx);
+      commit(summary);
+      return summary;
+    });
+    const prisma = { client: tx, transaction } as unknown as PrismaService;
     const profile = parseProvinceProfile({ provinceId: 'example', modules: ['parts'] });
     const repository = new NotificationRepository(prisma, rulesForProfile(profile));
     const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };
@@ -103,8 +103,79 @@ describe('notification dispatch transaction', () => {
       },
       logger,
     );
-    return { run: () => worker.processIntent(intent), intent, updateMany, writes, commit, logger };
+    const dispatch = () =>
+      repository.dispatch({
+        intent,
+        recipients,
+        rendered: { errorClass: 'RENDER_FAILED' },
+        templateVersion: 1,
+        inAppTtlDays: 60,
+        rule: INSPECTION_EXPIRING_RULE,
+        channelDefaults: CHANNEL_DEFAULTS,
+        emailTemplate: null,
+      });
+    return {
+      run: () => worker.processIntent(intent),
+      defer: () => repository.deferResolution(intent, 'RETRY', now),
+      suppress: () => repository.suppress(intent, 'NO_ELIGIBLE_RECIPIENT'),
+      dispatch,
+      intent,
+      updateMany,
+      transaction,
+      writes,
+      commit,
+      logger,
+    };
   }
+
+  it.each([undefined, null, '', ' \t\n'])(
+    'refuses every resolution write with claim token %p',
+    async (token) => {
+      const h = fixture();
+      // Simulate a partial row arriving at runtime despite the generated type.
+      if (token === undefined) Reflect.deleteProperty(h.intent, 'claimToken');
+      else h.intent.claimToken = token;
+
+      const deferred = await h.defer();
+      const suppressed = await h.suppress();
+      await expect(h.dispatch()).rejects.toBeInstanceOf(LeaseLostError);
+      expect(deferred).toBe(false);
+      expect(suppressed).toBe(false);
+      expect(h.updateMany).not.toHaveBeenCalled();
+      expect(h.transaction).not.toHaveBeenCalled();
+      expect(h.writes).toEqual({});
+    },
+  );
+
+  it.each(['defer', 'suppress'] as const)(
+    'keeps the pending claim fence for %s',
+    async (action) => {
+      const h = fixture();
+      h.intent.claimToken = ' claim-a ';
+      await expect(h[action]()).resolves.toBe(true);
+      h.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(h[action]()).resolves.toBe(false);
+      expect(h.updateMany).toHaveBeenCalledTimes(2);
+      expect(h.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: h.intent.id, claimToken: ' claim-a ', status: 'PENDING' },
+        }),
+      );
+    },
+  );
+
+  it('stops dispatch before dependent writes when a valid claim has been replaced', async () => {
+    const h = fixture();
+    h.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(h.dispatch()).rejects.toBeInstanceOf(LeaseLostError);
+    expect(h.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: h.intent.id, claimToken: 'claim-a', status: 'PENDING' },
+      }),
+    );
+    expect(h.writes).toEqual({});
+    expect(h.commit).not.toHaveBeenCalled();
+  });
 
   it.each(batches)('rejects a short %s write before commit or success reporting', async (batch) => {
     const h = fixture({ shortWrite: batch });
