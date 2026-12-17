@@ -8,6 +8,8 @@ import { Button, controlClassName, JalaliDateInput } from '@/ui';
 import { submitRewardRule, type RuleState } from './actions';
 
 const messages = {
+  RESTRICTED: 'تا زمان تأیید رویداد تکمیل سفارش، ثبت قاعده حتی به‌صورت غیرفعال در دسترس نیست.',
+  UNAVAILABLE: 'امکان ثبت قاعده تأیید نشد. صفحه را دوباره باز کنید.',
   REFUSED: 'دسترسی یا اعتبار فرم تأیید نشد. صفحه را دوباره باز کنید.',
   INVALID:
     'امتیاز و تاریخ‌ها را بررسی کنید. پایان باید پس از آغاز باشد. سقف و دوره را با هم وارد کنید یا هر دو را خالی بگذارید.',
@@ -28,16 +30,15 @@ export function RewardRuleForm({
   const [pending, setPending] = useState(false);
   const sending = useRef(false);
   const retry = useRef<FormData | null>(null);
+  const locked =
+    state.kind === 'EXPIRED' ||
+    state.kind === 'REFUSED' ||
+    state.kind === 'RESTRICTED' ||
+    state.kind === 'UNAVAILABLE';
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (
-      sending.current ||
-      state.kind === 'CREATED' ||
-      state.kind === 'EXPIRED' ||
-      state.kind === 'REFUSED'
-    )
-      return;
+    if (sending.current || state.kind === 'CREATED' || locked) return;
     const request = retry.current ?? new FormData(event.currentTarget);
     sending.current = true;
     setPending(true);
@@ -66,7 +67,6 @@ export function RewardRuleForm({
         </a>
       </p>
     );
-  const locked = state.kind === 'EXPIRED' || state.kind === 'REFUSED';
   const retrying = state.kind === 'UNCONFIRMED';
   return (
     <form method="post" onSubmit={submit} className="space-y-4" aria-busy={pending}>

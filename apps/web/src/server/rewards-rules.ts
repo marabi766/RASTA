@@ -54,7 +54,11 @@ function rulesFor(organizationId: string) {
       ({ validFrom, validTo }) => validTo === null || Date.parse(validFrom) < Date.parse(validTo),
     )
     .transform(({ organizationId: owner, ...fields }) => ({ ...fields, platform: owner === null }));
-  return z.object({ items: z.array(rule) });
+  return z.object({
+    items: z.array(rule),
+    // Older services can still supply valid read-only rules.
+    orderRuleCreationAvailable: z.boolean().optional().catch(undefined),
+  });
 }
 
 export async function fetchRewardRules(
@@ -152,13 +156,35 @@ function rewardReplayEnv(): ReplayEnv {
   };
 }
 
+type RuleList = Awaited<ReturnType<typeof fetchRewardRules>>;
+type CreationBlocked = 'RESTRICTED' | 'UNAVAILABLE';
+
+function orderRuleAvailability(result: RuleList): 'AVAILABLE' | CreationBlocked {
+  if (result.kind !== 'OK' || result.data.orderRuleCreationAvailable === undefined)
+    return 'UNAVAILABLE';
+  return result.data.orderRuleCreationAvailable === true ? 'AVAILABLE' : 'RESTRICTED';
+}
+
 export function newRewardRuleSubmission(
   session: WebSession,
-): { id: string; replay: string } | null {
+  result: RuleList,
+):
+  | { kind: 'AVAILABLE'; submission: { id: string; replay: string } }
+  | { kind: CreationBlocked }
+  | null {
   const creator = ruleCreator(session);
-  return creator
-    ? stamps.mintSubmission(session, creator.organizationId, Date.now(), rewardReplayEnv())
-    : null;
+  if (!creator) return null;
+  const kind = orderRuleAvailability(result);
+  if (kind !== 'AVAILABLE') return { kind };
+  return {
+    kind,
+    submission: stamps.mintSubmission(
+      session,
+      creator.organizationId,
+      Date.now(),
+      rewardReplayEnv(),
+    ),
+  };
 }
 
 function pointCount(limit: number) {
@@ -183,7 +209,7 @@ const input = z.strictObject({
 });
 
 export type RuleOutcome =
-  'CREATED' | 'UNCONFIRMED' | 'REFUSED' | 'EXPIRED' | 'INVALID' | 'REJECTED';
+  CreationBlocked | 'CREATED' | 'UNCONFIRMED' | 'REFUSED' | 'EXPIRED' | 'INVALID' | 'REJECTED';
 
 export async function createInactiveOrderRule(
   session: WebSession,
@@ -220,6 +246,10 @@ export async function createInactiveOrderRule(
     (validTo && Date.parse(validTo) <= Date.parse(validFrom))
   )
     return 'INVALID';
+
+  // A signed form can outlive the service policy. Recheck on every attempt, including retries.
+  const availability = orderRuleAvailability(await fetchRewardRules(session));
+  if (availability !== 'AVAILABLE') return availability;
 
   // Omitting organizationId or status would create a global or active rule.
   const body = {

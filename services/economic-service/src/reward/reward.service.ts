@@ -34,7 +34,12 @@ import { Prisma, type Reward, type RewardBalance, type RewardLevel } from '../ge
 import { reportAfterCommit } from '../prisma/commit-reporting';
 import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
-import type { CreateRewardRuleDto, MyRewardsQuery, UpdateRewardRuleDto } from './dto';
+import {
+  createRewardRuleSchema,
+  type CreateRewardRuleDto,
+  type MyRewardsQuery,
+  type UpdateRewardRuleDto,
+} from './dto';
 
 type StandingLevel = Pick<RewardLevel, 'id' | 'organizationId' | 'name' | 'rank' | 'minPoints'>;
 interface RewardStanding {
@@ -304,6 +309,14 @@ export class RewardService {
   // and a replay policy for retained events, independent of module selection.
   get grantsEnabled(): boolean {
     return false;
+  }
+
+  get orderRuleCreationAvailable(): boolean {
+    return (
+      this.moduleEnabled &&
+      this.grantsEnabled &&
+      createRewardRuleSchema.shape.triggerEvent.safeParse(PURCHASE_TRIGGER).success
+    );
   }
 
   assertAwardsAvailable(): void {

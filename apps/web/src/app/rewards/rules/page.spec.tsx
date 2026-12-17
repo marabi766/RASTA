@@ -1,6 +1,6 @@
 /** @jest-environment node */
 import { renderToStaticMarkup } from 'react-dom/server';
-import { credentialFetch } from '@/server/credential-fetch';
+import * as credentials from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
 import { currentSession } from '@/server/current-session';
 import { pageContext } from '@/server/page-context';
@@ -29,7 +29,7 @@ jest.mock('@/server/env', () => ({
   }),
 }));
 jest.mock('@/server/credential-fetch', () => ({
-  ...jest.requireActual<typeof import('@/server/credential-fetch')>('@/server/credential-fetch'),
+  ...jest.requireActual<typeof credentials>('@/server/credential-fetch'),
   credentialFetch: jest.fn(),
 }));
 jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
@@ -44,7 +44,7 @@ jest.mock('next/navigation', () => ({
   useRouter: () => ({ refresh: jest.fn() }),
 }));
 
-const gateway = jest.mocked(credentialFetch);
+const gateway = jest.mocked(credentials.credentialFetch);
 const rulesUrl = 'http://gateway.test:3000/v1/rewards/rules';
 const versionsUrl = 'http://gateway.test:3000/v1/rewards/participation-rules';
 const recognitionUrl = 'http://gateway.test:3000/v1/rewards/recognition-rules';
@@ -750,8 +750,13 @@ describe('inactive order rule creation', () => {
     creditPerPointMinor: null,
   };
 
+  // Simulate a previously open form. The provincial service currently refuses this write.
+  const availableRules = (): Response =>
+    Response.json({ items: [], orderRuleCreationAvailable: true });
+
   async function drawnForm(): Promise<FormData> {
     jest.mocked(currentSession).mockResolvedValue(admin);
+    grants.mockResolvedValueOnce(availableRules());
     const html = await render();
     const markup =
       html
@@ -777,14 +782,50 @@ describe('inactive order rule creation', () => {
       expect(markup).toContain('name="' + name + '"');
       form.set(name, value);
     }
-    gateway.mockReset();
+    gateway.mockClear();
     return form;
   }
+
+  it.each([
+    ['closed', { items: [own], orderRuleCreationAvailable: false }, 200, 'RESTRICTED'],
+    ['legacy', { items: [own] }, 200, 'UNAVAILABLE'],
+    ['invalid', { items: [own], orderRuleCreationAvailable: 'true' }, 200, 'UNAVAILABLE'],
+    ['offline', { items: [own], orderRuleCreationAvailable: true }, 503, 'UNAVAILABLE'],
+    [
+      'foreign',
+      { items: [{ ...own, organizationId: 'ORG-B' }], orderRuleCreationAvailable: true },
+      200,
+      'UNAVAILABLE',
+    ],
+  ] as const)(
+    'blocks the form and stale submissions for a %s rules response',
+    async (scenario, body, status, kind) => {
+      const form = await drawnForm();
+      grants.mockImplementation(async () => Response.json(body, { status }));
+      const html = await render();
+      expect(html).not.toMatch(/name="(points|submission|replay)"/);
+      expect(html).toContain(
+        kind === 'RESTRICTED' ? 'تا زمان تأیید رویداد تکمیل سفارش' : 'امکان ثبت قاعده تأیید نشد',
+      );
+      if (scenario !== 'foreign' && scenario !== 'offline')
+        expect(html).toContain('تکمیل تعمیر و نگهداری');
+      gateway.mockClear();
+      expect(await submitRewardRule(form)).toEqual({ kind });
+      expect(gateway).toHaveBeenCalledTimes(1);
+      for (const [url, init] of gateway.mock.calls) {
+        expect(String(url)).toBe(rulesUrl);
+        expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+        expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-A');
+        expect(new Headers(init.headers).get('authorization')).toBe('Bearer ' + admin.accessToken);
+      }
+    },
+  );
 
   it('replays a lost receipt for exactly one inactive tenant rule with no credit or grant', async () => {
     const form = await drawnForm();
     const stored = new Map<string, typeof receipt>();
     gateway.mockImplementation(async (_url, init) => {
+      if (init.method === 'GET') return availableRules();
       const key = new Headers(init.headers).get('idempotency-key') ?? '';
       const existing = stored.get(key);
       if (existing) return Response.json(existing, { status: 201 });
@@ -794,8 +835,14 @@ describe('inactive order rule creation', () => {
     const first = await submitRewardRule(form);
     expect(first).toEqual({ kind: 'UNCONFIRMED' });
     expect(await submitRewardRule(form)).toEqual({ kind: 'CREATED' });
-    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(gateway.mock.calls.map(([, init]) => init.method)).toEqual([
+      'GET',
+      'POST',
+      'GET',
+      'POST',
+    ]);
     for (const [url, init] of gateway.mock.calls) {
+      if (init.method === 'GET') continue;
       const headers = new Headers(init.headers);
       expect(String(url)).toBe(rulesUrl);
       expect(init.method).toBe('POST');
@@ -811,14 +858,16 @@ describe('inactive order rule creation', () => {
   it('omits empty optional fields and verifies their null response', async () => {
     const form = await drawnForm();
     for (const name of ['periodType', 'periodCap', 'validTo']) form.set(name, '');
-    gateway.mockResolvedValue(
-      Response.json(
-        { ...receipt, periodType: null, periodCap: null, validTo: null },
-        { status: 201 },
-      ),
-    );
+    gateway
+      .mockResolvedValueOnce(availableRules())
+      .mockResolvedValueOnce(
+        Response.json(
+          { ...receipt, periodType: null, periodCap: null, validTo: null },
+          { status: 201 },
+        ),
+      );
     expect(await submitRewardRule(form)).toEqual({ kind: 'CREATED' });
-    expect(JSON.parse(String(gateway.mock.calls[0]?.[1].body))).toStrictEqual({
+    expect(JSON.parse(String(gateway.mock.calls[1]?.[1].body))).toStrictEqual({
       organizationId: 'ORG-A',
       triggerEvent: 'ORDER_COMPLETED',
       rewardType: 'POINTS',
@@ -874,6 +923,7 @@ describe('inactive order rule creation', () => {
   });
 
   it('keeps rule readers read-only and rechecks session, membership and module on submit', async () => {
+    grants.mockImplementation(async () => availableRules());
     for (const role of ['ORGANIZATION_ADMIN', 'UNION_ADMIN']) {
       jest.mocked(currentSession).mockResolvedValue(member([role]));
       expect(await render()).not.toContain('name="points"');
@@ -921,7 +971,9 @@ describe('inactive order rule creation', () => {
     { createdBy: 'USR-B' },
   ])('never confirms a mismatched receipt %j', async (change) => {
     const form = await drawnForm();
-    gateway.mockResolvedValue(Response.json({ ...receipt, ...change }, { status: 201 }));
+    gateway
+      .mockResolvedValueOnce(availableRules())
+      .mockResolvedValueOnce(Response.json({ ...receipt, ...change }, { status: 201 }));
     expect(await submitRewardRule(form)).toEqual({ kind: 'UNCONFIRMED' });
   });
 });

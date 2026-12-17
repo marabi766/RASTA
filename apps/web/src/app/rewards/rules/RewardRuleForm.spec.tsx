@@ -5,8 +5,23 @@ import { RewardRuleForm } from './RewardRuleForm';
 
 jest.mock('./actions', () => ({ submitRewardRule: jest.fn() }));
 
+it.each(['RESTRICTED', 'UNAVAILABLE'] as const)('locks a stale form after %s', async (kind) => {
+  const submit = jest.mocked(submitRewardRule).mockReset().mockResolvedValueOnce({ kind });
+  render(<RewardRuleForm csrf="csrf" submission={{ id: 'id', replay: 'stamp' }} />);
+  const button = screen.getByRole('button', { name: 'ثبت قاعدهٔ غیرفعال' });
+  const form = button.closest('form');
+  if (!form) throw new Error('Missing rule form');
+  fireEvent.submit(form);
+  expect((await screen.findByRole('alert')).textContent).toContain('ثبت قاعده');
+  expect(button.matches(':disabled')).toBe(true);
+  expect(screen.getByLabelText('امتیاز هر سفارش').matches(':disabled')).toBe(true);
+  fireEvent.submit(form);
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole('status')).toBeNull();
+});
+
 it('keeps the original controls and signed request together until a retry confirms creation', async () => {
-  const submit = jest.mocked(submitRewardRule);
+  const submit = jest.mocked(submitRewardRule).mockReset();
   submit
     .mockRejectedValueOnce(new Error('lost response'))
     .mockResolvedValueOnce({ kind: 'REJECTED' })

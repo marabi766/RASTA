@@ -203,7 +203,7 @@ export default async function RewardRulesPage({
   if (participation.kind === 'FORBIDDEN' || participation.kind === 'NOT_FOUND') notFound();
   if (recognition.kind === 'FORBIDDEN' || recognition.kind === 'NOT_FOUND') notFound();
 
-  const submission = newRewardRuleSubmission(session);
+  const creation = newRewardRuleSubmission(session, result);
   const params = await pageParams(session, searchParams);
   const ordersOnly = params.trigger === orderTrigger;
   const effectiveOnly = ordersOnly && params.validity === 'EFFECTIVE';
@@ -364,14 +364,22 @@ export default async function RewardRulesPage({
             </ul>
           )}
         </Section>
-        {submission && (
+        {creation?.kind === 'AVAILABLE' ? (
           <Section
             headingId="create-order-rule"
             title="ثبت قاعدهٔ غیرفعال برای تکمیل سفارش"
             description="این قاعده فقط برای سازمان فعال ثبت می‌شود. ثبت آن امتیاز یا اعتبار مالی ایجاد نمی‌کند."
           >
-            <RewardRuleForm csrf={session.csrfToken} submission={submission} />
+            <RewardRuleForm csrf={session.csrfToken} submission={creation.submission} />
           </Section>
+        ) : (
+          creation && (
+            <p role="status" className="text-sm text-content-muted">
+              {creation.kind === 'RESTRICTED'
+                ? 'تا زمان تأیید رویداد تکمیل سفارش برای اعطای پاداش، ثبت قاعده حتی به‌صورت غیرفعال در دسترس نیست.'
+                : 'امکان ثبت قاعده تأیید نشد. برای بررسی دوباره، صفحه را تازه کنید.'}
+            </p>
+          )
         )}
         <Section
           headingId="participation-rules"

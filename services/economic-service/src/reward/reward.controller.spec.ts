@@ -1394,7 +1394,10 @@ describe('reward module selection', () => {
   it('lets enabled admins list rule versions and only applicable reward rules', async () => {
     harness = await start(profile('procurement', 'rewards'));
     const { api, db } = harness;
-    for (const path of ['/rules', '/participation-rules', '/recognition-rules']) {
+    await api('other')
+      .get(root + '/rules')
+      .expect(200, { items: [], orderRuleCreationAvailable: false });
+    for (const path of ['/participation-rules', '/recognition-rules']) {
       await api('other')
         .get(root + path)
         .expect(200, { items: [] });
@@ -1404,6 +1407,35 @@ describe('reward module selection', () => {
         where: { OR: [{ organizationId: null }, { organizationId: tenantB }] },
       }),
     );
+  });
+
+  it('reports inactive order creation closed and rejects the admin form before replay or storage', async () => {
+    harness = await start(profile('rewards'));
+    const { api, app, storage, replay, run } = harness;
+    const admin = api('admin');
+    const order = {
+      organizationId: tenantA,
+      triggerEvent: 'ORDER_COMPLETED',
+      rewardType: 'POINTS',
+      status: 'INACTIVE',
+      points: 37,
+      validFrom: '2026-04-04T10:00:00.000Z',
+    };
+    const denied = await admin
+      .post(root + '/rules')
+      .set('Idempotency-Key', key)
+      .send(order)
+      .expect(403);
+    expect(denied.body.message).toContain('تا زمان تأیید رویدادهای مجاز');
+    expect(storage).not.toHaveBeenCalled();
+    expect(replay).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    await admin.get(root + '/rules').expect(200, { items: [], orderRuleCreationAvailable: false });
+
+    // Lifting the general award restriction alone cannot authorize an unsupported trigger.
+    expect(createRewardRuleSchema.safeParse(order).success).toBe(false);
+    jest.spyOn(app.get(RewardService), 'grantsEnabled', 'get').mockReturnValue(true);
+    await admin.get(root + '/rules').expect(200, { items: [], orderRuleCreationAvailable: false });
   });
 
   it('refuses rule activation and retained success receipts before storage even for an opted-in admin', async () => {
