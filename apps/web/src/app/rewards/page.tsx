@@ -46,7 +46,8 @@ function ParticipationDetails({
   if (result.data.status === 'NO_RULE')
     return <EmptyState title="هنوز قاعده‌ای برای محاسبهٔ شاخص مشارکت تعریف نشده است" />;
 
-  const { score, window, breakdown } = result.data;
+  const { score, window, breakdown, recentFacts } = result.data;
+  const totalFacts = breakdown.reduce((sum, row) => sum + row.facts, 0);
   return (
     <>
       <dl className="flex flex-wrap items-center gap-x-8 gap-y-3">
@@ -84,6 +85,40 @@ function ParticipationDetails({
           </li>
         ))}
       </ul>
+      <h3 id="recent-activities" className="mt-5 font-semibold">
+        فعالیت‌های اخیر من
+      </h3>
+      {recentFacts.length === 0 ? (
+        <EmptyState title="فعالیت اخیری برای نمایش وجود ندارد" />
+      ) : (
+        <>
+          {recentFacts.length < totalFacts && (
+            <p className="text-sm text-content-muted">
+              نمایش {points(recentFacts.length)} فعالیت اخیر از {points(totalFacts)} فعالیت این بازه
+            </p>
+          )}
+          <ol aria-labelledby="recent-activities" className="divide-y divide-border">
+            {recentFacts.map(({ triggerEvent, occurredAt, counted, effect }, index) => (
+              <li key={index} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div>
+                  <p className="font-medium">{activity[triggerEvent]}</p>
+                  <time className="text-sm text-content-muted" dir="ltr" dateTime={occurredAt}>
+                    {formatJalaliDateTime(occurredAt)}
+                  </time>
+                </div>
+                <div className="text-end">
+                  <p className="tabular-nums">
+                    اثر بر شاخص <strong>{points(effect)}</strong>
+                  </p>
+                  <p className="text-sm text-content-muted">
+                    {counted ? 'محاسبه شد' : 'محاسبه نشد (سقف بازه)'}
+                  </p>
+                </div>
+              </li>
+            ))}
+          </ol>
+        </>
+      )}
     </>
   );
 }
