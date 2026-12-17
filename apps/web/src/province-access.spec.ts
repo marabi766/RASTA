@@ -59,6 +59,19 @@ describe('anonymous discovery', () => {
     ],
     ['GET', `?ctx=${tag}&ctx=${tag}&view=buyer`, ''],
     ['GET', '?ctx=invalid&view=buyer', ''],
+    ['GET', '?view=buyer&status=EVALUATED&cursor=next', ''],
+    ['GET', `?ctx=${tag}&ctx=${tag}&view=supplier&status=PUBLISHED`, ''],
+    ['GET', `?ctx=${tag}&view=buyer&status=`, `?view=buyer&ctx=${tag}`],
+    [
+      'GET',
+      `?ctx=${tag}&view=aggregations&status=PUBLISHED&cursor=next`,
+      `?view=aggregations&cursor=next&ctx=${tag}`,
+    ],
+    [
+      'HEAD',
+      `?ctx=${tag}&view=supplier&status=PUBLISHED&returnTo=//other.test&note=omit`,
+      `?view=supplier&status=PUBLISHED&ctx=${tag}`,
+    ],
     ['GET', `?ctx=${tag}&view=buyer&view=supplier&cursor=a&cursor=b`, ''],
   ])('redirects %s %s before streaming', async (method, query, retained) => {
     restart('procurement', 'rfq');
@@ -73,6 +86,24 @@ describe('anonymous discovery', () => {
     expect(response.headers.get('cache-control')).toContain('no-store');
     expect(response.headers.get('content-security-policy')).toBeTruthy();
     expect(response.headers.has('x-middleware-next')).toBe(false);
+  });
+
+  it.each([
+    'view=buyer&status=evaluated',
+    'view=buyer&status=EVALUATED%26note%3Domit',
+    'view=supplier&status=PUBLISHED&status=PUBLISHED',
+    'view=supplier&status=PUBLISHED&%73tatus=CLOSED',
+    'view=buyer&view=supplier&status=PUBLISHED',
+    'view=unknown&status=PUBLISHED',
+    'view=buyer&status=EVALUATED&cursor=next&cursor=other',
+    'view=buyer&status=EVALUATED&cursor=%20',
+  ])('refuses a malformed or ambiguous RFQ filter before login: %s', async (query) => {
+    restart('procurement', 'rfq');
+    const { middleware } = await import('./middleware');
+    const response = await middleware(new NextRequest(`${origin}${path}?ctx=${tag}&${query}`));
+    expect(response.status).toBe(404);
+    expect(response.headers.has('location')).toBe(false);
+    expect(response.headers.get('cache-control')).toContain('no-store');
   });
 
   it.each([

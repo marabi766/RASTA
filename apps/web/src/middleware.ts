@@ -1,4 +1,6 @@
+import { RFQ_STATES } from '@rasta/contracts';
 import { NextResponse, type NextRequest } from 'next/server';
+import { z } from 'zod';
 import { CONTEXT_PARAM, contextHref } from '@/lib/page-context';
 import { webServerEnv } from '@/server/env';
 import { provincePageEnabled } from '@/server/province';
@@ -107,6 +109,7 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
 
 const DISCOVERY_PATH = '/procurement/discovery';
 const CONTEXT_TAG = /^[A-Za-z0-9_-]{16}$/u;
+const RFQ_STATUS_FILTER = z.enum(RFQ_STATES).or(z.literal(''));
 
 function pageResponse(request: NextRequest, headers: Headers): NextResponse {
   const { pathname, search, searchParams } = request.nextUrl;
@@ -120,7 +123,7 @@ function pageResponse(request: NextRequest, headers: Headers): NextResponse {
     !request.cookies.get(SESSION_COOKIE)?.value
   ) {
     const policy = provinceDiscoveryEnabled();
-    const view = singleParam(searchParams, 'view');
+    const view = discoveryView(singleParam(searchParams, 'view'));
     if (
       !policy.procurement ||
       (!policy.rfq && searchParams.has('view') && view !== 'aggregations')
@@ -131,13 +134,25 @@ function pageResponse(request: NextRequest, headers: Headers): NextResponse {
     // Match discoveryLogin's allowlist. Only pageParams can verify the tag
     // against the organization selected after login.
     const tag = singleParam(searchParams, CONTEXT_PARAM);
-    const target =
-      tag && CONTEXT_TAG.test(tag)
-        ? contextHref(tag, DISCOVERY_PATH, {
-            view: discoveryView(view),
-            cursor: discoveryCursor(singleParam(searchParams, 'cursor')),
-          })
-        : DISCOVERY_PATH;
+    let target = DISCOVERY_PATH;
+    if (tag && CONTEXT_TAG.test(tag)) {
+      const cursor = discoveryCursor(singleParam(searchParams, 'cursor'));
+      let status: string | undefined;
+      if (policy.rfq && view !== 'aggregations' && searchParams.has('status')) {
+        // discoveryStatus uses Next's page-only notFound(). Reject ambiguous
+        // filtered links here before a cursor can resume in a different queue.
+        const parsed = RFQ_STATUS_FILTER.safeParse(singleParam(searchParams, 'status'));
+        if (
+          !parsed.success ||
+          (searchParams.has('view') && !view) ||
+          (searchParams.has('cursor') && !cursor)
+        ) {
+          return pageNotFound();
+        }
+        status = parsed.data;
+      }
+      target = contextHref(tag, DISCOVERY_PATH, { view, status, cursor });
+    }
     const login = new URL('/login', webServerEnv().WEB_PUBLIC_ORIGIN);
     login.searchParams.set('returnTo', target);
     const response = NextResponse.redirect(login);

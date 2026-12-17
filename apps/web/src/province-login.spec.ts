@@ -1,6 +1,7 @@
 /** @jest-environment node */
 import { randomBytes } from 'node:crypto';
 import { NextRequest } from 'next/server';
+import { contextTagFor } from '@/server/context-tag';
 import { LOGIN_ATTEMPT_COOKIE } from '@/server/login-attempt';
 import { openSession, SESSION_COOKIE } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
@@ -10,19 +11,22 @@ const secret = randomBytes(32).toString('hex');
 const organizationId = 'ORG-BUYER';
 
 // Keep both redirects, the sealed attempt and the new tenant session real.
-// Only the two calls to the identity provider are replaced.
+// The identity provider and the resumed page's gateway read stay offline.
 jest.mock('@/server/oidc', () => ({
   ...jest.requireActual<typeof import('@/server/oidc')>('@/server/oidc'),
   exchangeCode: jest.fn(),
   verifyIdToken: jest.fn(),
 }));
 
-async function afterLogin(returnTo: string): Promise<NextRequest> {
+jest.mock('@/server/credential-fetch', () => ({ credentialFetch: jest.fn() }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+
+async function afterLogin(returnTo: string, role = 'PROCUREMENT_USER'): Promise<NextRequest> {
   const { GET: login } = await import('./app/auth/login/route');
   const { GET: callback } = await import('./app/auth/callback/route');
   const { exchangeCode, verifyIdToken } = await import('@/server/oidc');
   jest.mocked(exchangeCode).mockResolvedValueOnce({
-    access_token: actingAccessToken(organizationId, ['PROCUREMENT_USER']),
+    access_token: actingAccessToken(organizationId, [role]),
     refresh_token: 'test-refresh',
     id_token: 'test-identity',
     expires_in: 900,
@@ -67,6 +71,55 @@ describe.each([{ modules: ['procurement'] }, { modules: ['procurement', 'rfq'] }
       });
     });
     afterEach(() => jest.restoreAllMocks());
+
+    it.each([
+      ['buyer', 'EVALUATED', 'PROCUREMENT_USER'],
+      ['supplier', 'PUBLISHED', 'SUPPLIER'],
+    ])('resumes the %s %s queue only for the original organization', async (view, status, role) => {
+      const { middleware } = await import('./middleware');
+      const path = '/procurement/discovery';
+      const ctx = contextTagFor(secret, organizationId);
+      const target = `${path}?view=${view}&status=${status}&cursor=next&ctx=${ctx}`;
+      const anonymous = await middleware(new NextRequest(origin + target));
+      if (!modules.includes('rfq')) {
+        expect(anonymous.status).toBe(404);
+        expect(anonymous.headers.has('location')).toBe(false);
+        return;
+      }
+      expect(anonymous.status).toBe(307);
+      const login = new URL(anonymous.headers.get('location') ?? '');
+      const returnTo = login.searchParams.get('returnTo');
+      expect(returnTo).toBe(target);
+      const request = await afterLogin(returnTo ?? '', role);
+      expect((await middleware(request)).headers.get('x-middleware-next')).toBe('1');
+
+      const { currentSession } = await import('@/server/current-session');
+      const { credentialFetch } = await import('@/server/credential-fetch');
+      const { default: discovery } = await import('./app/procurement/discovery/page');
+      const session = openSession(request.cookies.get(SESSION_COOKIE)?.value ?? '', secret);
+      if (!session) throw new Error('Missing callback session');
+      jest.mocked(currentSession).mockResolvedValueOnce(session);
+      const read = jest.mocked(credentialFetch);
+      read.mockResolvedValueOnce(Response.json({ items: [], nextCursor: null }));
+      const query = Object.fromEntries(request.nextUrl.searchParams);
+      await discovery({ searchParams: Promise.resolve(query) });
+      expect(read).toHaveBeenCalledTimes(1);
+      const firstRead = read.mock.calls[0];
+      if (!firstRead) throw new Error('Missing discovery read');
+      const [url, init] = firstRead;
+      expect(String(url)).toBe(
+        `http://gateway.test:3000/v1/rfqs?side=${view.toUpperCase()}&limit=20&status=${status}&cursor=next`,
+      );
+      expect(new Headers(init.headers).get('x-organization-id')).toBe(organizationId);
+
+      const { pageParams } = await import('@/server/page-context');
+      const other = {
+        ...session,
+        organizationId: 'ORG-OTHER',
+        accessToken: actingAccessToken('ORG-OTHER', [role]),
+      };
+      expect(await pageParams(other, query)).toEqual({});
+    });
 
     it.each([
       ['/aggregations/A1', 'procurement'],
