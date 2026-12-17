@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import type * as ReturnActions from './return-actions';
 import { REPLAY_FIELD } from '@/lib/form-fields';
 import { REASON_FIELD, RETURN_REFUSAL_TEXT, quantityField } from '@/lib/return-fields';
 import { CSRF_FIELD } from '@/server/csrf';
@@ -10,6 +11,7 @@ import type { WebSession } from '@/server/session';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import {
   AUTHORIZED,
+  BUYER,
   LINE_A,
   ORDER_ID,
   REQUESTED,
@@ -18,6 +20,7 @@ import {
 } from '@/test/return-fixtures';
 
 import { IDLE_RETURN_FORM, type UnconfirmedReturn } from './return-form-state';
+import { signedReturn } from '@/test/return-receipt';
 import { actingAccessToken } from '@/test/session-token';
 
 /**
@@ -51,7 +54,7 @@ jest.mock('next/navigation', () => ({ redirect: (url: string) => redirect(url) }
 
 const { submitReturnRequest, submitReturnCommand } =
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  require('./return-actions') as typeof import('./return-actions');
+  require('./return-actions') as typeof ReturnActions;
 
 const SESSION = {
   subject: 'user-1',
@@ -109,12 +112,28 @@ function form(
 
 const REQUEST_FIELDS = { [REASON_FIELD]: REASON, [quantityField(LINE_A)]: '۳' };
 
+function actAs(org: string): void {
+  SESSION.organizationId = org;
+  SESSION.accessToken = actingAccessToken(org);
+  currentSession.mockResolvedValue(SESSION);
+}
+
+function success(): Response {
+  const { url, key, body } = sent.at(-1)!;
+  const command = url.endsWith('/returns')
+    ? 'REQUEST'
+    : url.endsWith('/cancellation')
+      ? 'CANCEL'
+      : 'AUTHORIZE';
+  return signedReturn(SESSION, key!, body, command);
+}
+
 beforeEach(() => {
   sent = [];
-  currentSession.mockResolvedValue(SESSION);
+  actAs(SUPPLIER);
   missingSessionReason.mockResolvedValue('NO_SESSION');
   redirect.mockClear();
-  answer = () => json(200, AUTHORIZED);
+  answer = success;
   reads = [];
   current = () => json(200, REQUESTED);
   jest.spyOn(globalThis, 'fetch').mockImplementation((async (url: string, init: RequestInit) => {
@@ -213,6 +232,7 @@ describe('a decision', () => {
   });
 
   it('a withdrawal posts to …/cancellation naming the status it saw', async () => {
+    actAs(BUYER);
     await expect(decide(form({}, { command: 'CANCEL', returnId: RETURN_ID }))).rejects.toThrow(
       'NEXT_REDIRECT',
     );
@@ -229,11 +249,12 @@ describe('a decision', () => {
  * crafted stamp, must not withdraw one that is — the action re-reads first.
  */
 describe('a withdrawal, re-read before it is sent', () => {
+  beforeEach(() => actAs(BUYER));
   const CANCEL: ReturnTarget = { command: 'CANCEL', returnId: RETURN_ID };
   const REQUEST_URL = `http://gateway.test:3000/v1/returns/${RETURN_ID}`;
 
   it('a REQUESTED one is read, then withdrawn, then confirmed', async () => {
-    answer = () => json(200, { ...REQUESTED, status: 'CANCELLED' });
+    answer = success;
     await expect(decide(form({}, CANCEL))).rejects.toThrow('NEXT_REDIRECT');
     expect(reads).toEqual([REQUEST_URL]);
     expect(sent.map((write) => write.url)).toEqual([`${REQUEST_URL}/cancellation`]);
@@ -295,17 +316,26 @@ describe('a withdrawal, re-read before it is sent', () => {
     expect(sent).toHaveLength(0);
   });
 
-  it('a retry of an unconfirmed withdrawal that committed meanwhile is sent again, and confirmed by the replay', async () => {
-    const data = form({}, CANCEL);
-    answer = () => problem(503, 'SERVICE_UNAVAILABLE');
-    const first = (await decide(data)) as UnconfirmedReturn;
-    expect(first.kind).toBe('UNCONFIRMED');
-    current = () => json(200, { ...REQUESTED, status: 'CANCELLED' });
-    answer = () => json(200, { ...REQUESTED, status: 'CANCELLED' });
-    await expect(decide(data, first)).rejects.toThrow('NEXT_REDIRECT');
-    expect(sent).toHaveLength(2);
-    expect(sent[1]!.key).toBe(sent[0]!.key);
-  });
+  it.each([
+    ['service unavailable', () => problem(503, 'SERVICE_UNAVAILABLE')],
+    [
+      'unrelated rejection',
+      () => json(200, { ...REQUESTED, status: 'REJECTED', id: 'RET_01J0000000000000000000000C' }),
+    ],
+  ] as const)(
+    'confirms a withdrawal only on same-key replay after %s',
+    async (_label, unconfirmed) => {
+      const data = form({}, CANCEL);
+      answer = unconfirmed;
+      const first = (await decide(data)) as UnconfirmedReturn;
+      expect(first.kind).toBe('UNCONFIRMED');
+      current = () => json(200, { ...REQUESTED, status: 'CANCELLED' });
+      answer = success;
+      await expect(decide(data, first)).rejects.toThrow('NEXT_REDIRECT');
+      expect(sent).toHaveLength(2);
+      expect(sent[1]!.key).toBe(sent[0]!.key);
+    },
+  );
 
   it('a retry refused because the request was authorized meanwhile proves nothing about the first', async () => {
     const data = form({}, CANCEL);
@@ -321,12 +351,14 @@ describe('a withdrawal, re-read before it is sent', () => {
   });
 
   it('a decision is not re-read first: the service decides', async () => {
+    actAs(SUPPLIER);
     await expect(decide(form({}, AUTHORIZE))).rejects.toThrow('NEXT_REDIRECT');
     expect(reads).toHaveLength(0);
   });
 });
 
 describe('a request', () => {
+  beforeEach(() => actAs(BUYER));
   it('an unreadable form is refused before anything is sent, the values kept', async () => {
     const state = await ask(
       form({ [REASON_FIELD]: 'کوتاه', [quantityField(LINE_A)]: '3' }, REQUEST),
@@ -341,7 +373,7 @@ describe('a request', () => {
   });
 
   it('confirmed: to the new request, with its confirmation', async () => {
-    answer = () => json(201, REQUESTED);
+    answer = success;
     await expect(ask(form(REQUEST_FIELDS, REQUEST))).rejects.toThrow('NEXT_REDIRECT');
     expect(sent[0]).toMatchObject({
       url: `http://gateway.test:3000/v1/orders/${ORDER_ID}/returns`,
@@ -407,7 +439,7 @@ describe('a request', () => {
 
     it('a retry is the same key and the same body', async () => {
       const { state } = await unconfirmed();
-      answer = () => json(201, REQUESTED);
+      answer = success;
       await expect(ask(retryForm(state), state)).rejects.toThrow('NEXT_REDIRECT');
       expect(sent).toHaveLength(2);
       expect(sent[1]!.key).toBe(sent[0]!.key);

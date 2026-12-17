@@ -29,6 +29,7 @@ export {
   orderReviewReceiptSchema,
   type OrderReviewReceipt,
 } from './common/order-review-receipt';
+export { RETURN_WRITE, returnReceiptMessage, returnReceiptSchema } from './common/return-receipt';
 
 export {
   DISPLAY_TEXT_PATTERN,

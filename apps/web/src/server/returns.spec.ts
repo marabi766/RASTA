@@ -40,6 +40,7 @@ import {
 import type { WebSession } from './session';
 import type { ReturnRequest, ReturnShipment } from './returns';
 import { pinnedTokens } from '@/test/session-token';
+import { signedReturn } from '@/test/return-receipt';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
@@ -240,7 +241,7 @@ describe('through the gateway', () => {
   });
 
   it('asks with exactly the body the DTO takes, under the submission id', async () => {
-    answer = () => json(201, REQUESTED);
+    answer = () => signedReturn(SESSION, 'sub_KEYKEYKEYKEY', body, 'REQUEST');
     const body = { reason: 'سه کیسه خیس رسید.', lines: [{ orderLineId: LINE_A, quantity: 3 }] };
     const result = await issueReturnRequest(SESSION, ORDER_ID, body, 'sub_KEYKEYKEYKEY');
     expect(result.kind).toBe('CREATED');

@@ -5,7 +5,7 @@ import {
   type OnApplicationShutdown,
   type OnModuleInit,
 } from '@nestjs/common';
-import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import {
   AllExceptionsFilter,
   AuthGuard,
@@ -39,6 +39,7 @@ import { PrismaService } from './prisma/prisma.service';
 import { PrismaOutboxStore } from './outbox/outbox.store';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { EventPublisher } from './events/publisher';
+import { ReturnReceiptInterceptor } from './shared/return-receipt';
 import { IdempotencyStore } from './shared/idempotency';
 import { OrderRepository } from './order/order.repository';
 import { OrderService } from './order/order.service';
@@ -133,6 +134,7 @@ import { loadMarketplaceEnv, SERVICE_NAME, type MarketplaceEnv } from './config/
     PrismaOutboxStore,
     EventPublisher,
     IdempotencyStore,
+    { provide: APP_INTERCEPTOR, useClass: ReturnReceiptInterceptor },
     OrderRepository,
     OrderService,
     ReturnRepository,

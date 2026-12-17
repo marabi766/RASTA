@@ -1,0 +1,179 @@
+import type { ExecutionContext } from '@nestjs/common';
+import { createSystemContext, runWithContext } from '@rasta/nest-common';
+import { firstValueFrom, from } from 'rxjs';
+import { base, key, proofs } from '../../../../packages/contracts/testing/return-receipt.json';
+import type { MarketplaceEnv } from '../config/env';
+import type { PrismaService } from '../prisma/prisma.service';
+import { OrderReturnsController, ReturnController } from '../returns/return.controller';
+import type { ReturnService } from '../returns/return.service';
+import { IdempotencyStore } from './idempotency';
+import { ReturnReceiptInterceptor } from './return-receipt';
+
+type Operation = keyof typeof proofs;
+const statuses = {
+  REQUEST: 'REQUESTED',
+  CANCEL: 'CANCELLED',
+  AUTHORIZE: 'AUTHORIZED',
+  REJECT: 'REJECTED',
+};
+const operations = Object.keys(proofs) as Operation[];
+type Row = Record<string, unknown>;
+
+// Exercise the controllers, claim, transactional completion, replay and HTTP projection together.
+// Only the persistence adapter and the underlying return transition are simulated.
+function harness(op: Operation, changes: Row = {}) {
+  const org =
+    op === 'REQUEST' || op === 'CANCEL' ? base.buyerOrganizationId : base.supplierOrganizationId;
+  let row: Row | undefined;
+  const idempotencyKey = {
+    create: jest.fn(async ({ data }: { data: Row }) => {
+      if (row) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+      row = data;
+    }),
+    findUnique: jest.fn(async () => row),
+    updateMany: jest.fn(async ({ data }: { data: Row }) => {
+      row = { ...row, ...data };
+      return { count: 1 };
+    }),
+    deleteMany: jest.fn(async () => ({ count: 1 })),
+  };
+  const tx = { idempotencyKey, $queryRaw: jest.fn().mockResolvedValue([]) };
+  const prisma = {
+    client: {
+      idempotencyKey,
+      $transaction: (fn: (client: typeof tx) => Promise<unknown>) => fn(tx),
+    },
+  } as unknown as PrismaService;
+  const store = new IdempotencyStore(prisma, {
+    MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
+    MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
+  } as MarketplaceEnv);
+  const guard = jest.fn().mockResolvedValue(undefined);
+  const view = {
+    ...base,
+    status: statuses[op],
+    cancelledFrom: op === 'CANCEL' ? 'REQUESTED' : null,
+    ...changes,
+  };
+  const work = jest.fn(async (...args: unknown[]) => {
+    const record = args.at(-1) as (client: typeof tx, response: Row) => Promise<void>;
+    await record(tx, view);
+    return view;
+  });
+  const service = {
+    request: work,
+    cancel: work,
+    authorize: work,
+    reject: work,
+    assertRequestReplayVisible: guard,
+    assertReplayVisible: guard,
+  } as unknown as ReturnService;
+  const body = {
+    reason: base.reason,
+    lines: base.lines.map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
+  };
+  const controller = new ReturnController(service, store);
+  const call = () =>
+    op === 'REQUEST'
+      ? new OrderReturnsController(service, store).request(base.orderId, body, key)
+      : op === 'CANCEL'
+        ? controller.cancel(base.id, { expectedStatus: 'REQUESTED' }, key)
+        : controller.decide(base.id, { decision: op }, key);
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const bearer =
+    encode({ alg: 'none' }) +
+    '.' +
+    encode({ org_id: org, org_ids: [org], org_roles: [org + ':OPERATOR'] }) +
+    '.signature';
+  const invoke = (token = bearer) =>
+    runWithContext(
+      createSystemContext({ correlationId: 'unit', organizationId: org }),
+      async () => {
+        const context = {
+          switchToHttp: () => ({
+            getRequest: () => ({ headers: { authorization: 'Bearer ' + token } }),
+          }),
+        } as unknown as ExecutionContext;
+        return firstValueFrom(
+          new ReturnReceiptInterceptor().intercept(context, { handle: () => from(call()) }),
+        );
+      },
+    );
+  return { invoke, guard, work, view, stored: () => row!, idempotencyKey };
+}
+
+it.each(operations)(
+  'binds %s once and rechecks access before signing a genuine replay',
+  async (op) => {
+    const { invoke, guard, work, view, stored, idempotencyKey } = harness(op);
+    const receipt = { ...view, receiptProof: proofs[op] };
+    await expect(invoke()).resolves.toEqual(receipt);
+    expect(stored().responseBody).toEqual({
+      ...view,
+      binding: expect.stringMatching(/^[a-f0-9]{64}$/),
+    });
+    await expect(invoke()).resolves.toEqual(receipt);
+    await expect(invoke('refreshed')).resolves.toMatchObject({
+      receiptProof: expect.not.stringMatching(proofs[op]),
+    });
+    guard.mockRejectedValueOnce(new Error('access revoked'));
+    await expect(invoke()).rejects.toThrow('access revoked');
+    expect(guard).toHaveBeenCalledTimes(3);
+    expect(work).toHaveBeenCalledTimes(1);
+    expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    expect(idempotencyKey.findUnique).toHaveBeenCalledWith({
+      where: {
+        organizationId_endpoint_key: expect.objectContaining({
+          key,
+          organizationId:
+            op === 'REQUEST' || op === 'CANCEL'
+              ? base.buyerOrganizationId
+              : base.supplierOrganizationId,
+        }),
+      },
+    });
+  },
+);
+it.each(operations)(
+  'refuses missing or crossed stored evidence for %s without repeating work',
+  async (op) => {
+    const { invoke, work, view, stored } = harness(op);
+    await invoke();
+    const original = stored().responseBody as Row;
+    for (const body of [
+      view,
+      { ...original, binding: 'wrong' },
+      { ...original, id: base.id.slice(0, -1) + 'F' },
+      { ...original, status: 'FOREIGN' },
+    ]) {
+      stored().responseBody = body;
+      await expect(invoke()).rejects.toThrow();
+    }
+    stored().responseBody = original;
+    stored().responseStatus = null;
+    await expect(invoke()).rejects.toThrow();
+    stored().responseStatus = 202;
+    await expect(invoke()).rejects.toThrow();
+    expect(work).toHaveBeenCalledTimes(1);
+  },
+);
+it.each([
+  { reason: base.reason + '\u202e' },
+  { id: base.orderId },
+  { buyerOrganizationId: 'invalid' },
+])('does not certify malformed return fields', async (changes) => {
+  const { invoke, idempotencyKey } = harness('AUTHORIZE', changes);
+  await expect(invoke()).rejects.toThrow();
+  expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+});
+it.each(['REQUEST', 'CANCEL'] as const)(
+  'rejects a foreign REJECTED result before completing %s',
+  async (op) => {
+    const { invoke, idempotencyKey } = harness(op, {
+      id: base.id.slice(0, -1) + 'F',
+      status: 'REJECTED',
+    });
+    await expect(invoke()).rejects.toThrow();
+    expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+  },
+);

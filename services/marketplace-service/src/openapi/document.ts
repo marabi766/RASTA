@@ -1,6 +1,6 @@
 import type { INestApplication } from '@nestjs/common';
 import type { OpenAPIObject } from '@nestjs/swagger';
-import { apiErrorSchema, orderReviewReceiptSchema } from '@rasta/contracts';
+import { apiErrorSchema, orderReviewReceiptSchema, returnReceiptSchema } from '@rasta/contracts';
 import {
   applyOperationSecurity,
   INTERNAL_TOKEN_SCHEME,
@@ -49,6 +49,13 @@ import {
  * status codes below are the ones the shared exception filter can actually
  * produce for these routes.
  */
+
+const RECEIPTS: Record<string, JsonSchema> = {
+  'POST /v1/orders/{id}/reviews': toJsonSchema(orderReviewReceiptSchema),
+  'POST /v1/orders/{orderId}/returns': toJsonSchema(returnReceiptSchema),
+  'POST /v1/returns/{id}/decisions': toJsonSchema(returnReceiptSchema),
+  'POST /v1/returns/{id}/cancellation': toJsonSchema(returnReceiptSchema),
+};
 
 /** Request bodies, keyed by `METHOD /path` as Nest emits them. */
 const REQUEST_BODIES: Record<string, JsonSchema> = {
@@ -300,8 +307,7 @@ export function enrichOpenApiDocument(
         description: 'Success',
         content: {
           'application/json': {
-            schema:
-              key === 'POST /v1/orders/{id}/reviews' ? toJsonSchema(orderReviewReceiptSchema) : {},
+            schema: RECEIPTS[key] ?? {},
           },
         },
       };

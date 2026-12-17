@@ -4,6 +4,7 @@ import { z } from 'zod';
 
 import { readBoundedJson } from './bounded-body';
 import { matchesOrderPlacement, ORDER_PLACEMENT_PATH } from './gateway-order-receipt';
+import { matchesReturnReceipt, returnWriteTarget } from './gateway-return-receipt';
 import { provinceApiEnabled } from './province';
 import { credentialFetch } from './credential-fetch';
 import {
@@ -450,6 +451,11 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
   }
 
+  const returnTarget = method === 'POST' ? returnWriteTarget(route) : undefined;
+  if (returnTarget && (response.status === 204 || response.headers.get('content-length') === '0')) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
+  }
   // `204 No Content` is a success with nothing to parse, and the platform
   // answers it wherever the result is the absence of something —
   // `POST /v1/memberships/:id/revoke` is `@HttpCode(204)`. Calling `.json()`
@@ -483,6 +489,19 @@ async function exchangeGateway<T>(call: GatewayCall): Promise<GatewayResponse<T>
     method === 'POST' &&
     route === ORDER_PLACEMENT_PATH &&
     (response.status !== 201 || !matchesOrderPlacement(identity['x-organization-id'], body, data))
+  ) {
+    throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
+  }
+  if (
+    returnTarget &&
+    !matchesReturnReceipt(
+      returnTarget,
+      call.credential,
+      call.idempotencyKey,
+      body,
+      response.status,
+      data,
+    )
   ) {
     throw new GatewayOutcomeUnknownError(502, correlationId, 'RECEIPT_MISMATCH');
   }

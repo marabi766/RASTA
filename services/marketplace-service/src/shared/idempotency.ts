@@ -8,6 +8,8 @@ import { ENV } from '../tokens';
 import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import { CLAIM_WAIT_MS, WAIT_TRANSACTION_SLACK_MS } from '../config/operation-budgets';
 
+import { ReturnCompletion } from './return-receipt';
+
 export { CLAIM_WAIT_MS };
 
 /** `Retry-After` on the in-flight 409, as docs/06 § 6.8 states it. */
@@ -282,6 +284,9 @@ export class IdempotencyStore {
     }
 
     if (existing.state === 'IN_PROGRESS') throw inFlight(endpoint);
+    if (existing.responseStatus == null && ReturnCompletion.appliesTo(endpoint)) {
+      throw RastaError.internal('Missing return completion status');
+    }
 
     return {
       kind: 'REPLAY',
@@ -467,21 +472,26 @@ export class IdempotencyStore {
     work: (record: RecordResponse<T>) => Promise<T>,
     stillVisible: ReplayGuard<T>,
   ): Promise<{ result: T; executed: boolean }> {
+    const receipt = ReturnCompletion.forWrite(endpoint, key, body, successStatus);
     const claim = await this.claim(endpoint, key, body);
     if (claim.kind === 'REPLAY') {
       const stored = claim.body as T;
       // The live endpoint's answer when the caller may no longer see it; the
       // stored body is then never returned.
       await stillVisible(stored);
+      const result = receipt ? receipt.replay(stored, claim.status) : stored;
       idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
-      return { result: stored, executed: false };
+      return { result, executed: false };
     }
 
     let recorded = false;
+    let binding: string | undefined;
     let result: T;
     try {
       result = await work(async (tx, response) => {
-        await this.complete(tx, endpoint, key, claim.token, successStatus, response);
+        binding = receipt?.binding(response);
+        const completion = binding ? { ...response, binding } : response;
+        await this.complete(tx, endpoint, key, claim.token, successStatus, completion);
         recorded = true;
       });
     } catch (error) {
@@ -502,7 +512,7 @@ export class IdempotencyStore {
       await this.pinQuietly(endpoint, key, claim.token);
       throw new Error(`Idempotent work for ${endpoint} did not record its response`);
     }
-    return { result, executed: true };
+    return { result: receipt ? receipt.confirm(result, binding) : result, executed: true };
   }
 
   /**

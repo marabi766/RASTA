@@ -92,6 +92,27 @@ describe('the served return-request routes', () => {
     ]);
   });
 
+  it.each([
+    ['/v1/orders/{orderId}/returns', '201'],
+    ['/v1/returns/{id}/decisions', '200'],
+    ['/v1/returns/{id}/cancellation', '200'],
+  ])('publishes the required return proof for %s', (path, status) => {
+    expect(operation(path, 'post').responses[status]?.content).toMatchObject({
+      'application/json': {
+        schema: {
+          required: expect.arrayContaining([
+            'receiptProof',
+            'id',
+            'orderId',
+            'status',
+            'cancelledFrom',
+            'lines',
+          ]),
+        },
+      },
+    });
+  });
+
   it('describes the creation body, requires its key, and answers 201 only', () => {
     const create = operation('/v1/orders/{orderId}/returns', 'post');
 
