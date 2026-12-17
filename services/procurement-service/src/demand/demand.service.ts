@@ -16,6 +16,7 @@ import { AggregationSettingService } from '../setting/setting.service';
 import { DemandRepository } from './demand.repository';
 import {
   closingInstant,
+  extendedClosingInstant,
   INITIAL_AGGREGATION_STATE,
   INITIAL_DEMAND_STATE,
   type WindowOutcome,
@@ -44,24 +45,24 @@ const submissionResponse = demandViewSchema.extend({
   id: prefixedIdSchema(ID_PREFIX.demandRequest),
 });
 
-/** Only the initial product lookup can select an ID. Opens and extensions already know it. */
+/** Opening or extending a window determines the entire row the submission can join. */
 function submissionWindow(
   window: DemandAggregation,
   acting: Acting,
   productId: string,
-  expectedId?: string,
+  expected?: DemandAggregation,
 ): DemandAggregation {
   if (
+    (expected !== undefined && !isDeepStrictEqual(window, expected)) ||
     window.organizationId !== acting.organizationId ||
     window.productId !== productId ||
     window.status !== INITIAL_AGGREGATION_STATE ||
     !(window.openedAt.getTime() < window.closesAt.getTime()) ||
-    !window.id ||
-    (expectedId !== undefined && window.id !== expectedId)
+    !window.id
   ) {
     throw RastaError.internal('Inconsistent demand aggregation window');
   }
-  return window;
+  return expected ?? window;
 }
 
 /** After handling a due window, a clock regression or stale reread must abort the transaction. */
@@ -161,12 +162,21 @@ export class DemandService {
 
       if (now.getTime() >= window.closesAt.getTime()) {
         // The window ended before this demand: end it here, then join what follows it.
-        const endingId = window.id;
-        const { outcome } = await this.windowEnd.end(tx, window, now);
+        // Keep the locked values independent of both the transition and its reread.
+        const ending = structuredClone(window);
+        const { outcome } = await this.windowEnd.end(tx, ending, new Date(now));
         done.ended = outcome;
         if (outcome.to === 'OPEN') {
-          const extended = await this.repository.aggregationAfter(tx, window);
-          window = submissionWindow(extended, acting, dto.productId, endingId);
+          // One write advances the version once, even when several intervals elapsed.
+          const expected = {
+            ...window,
+            closesAt: extendedClosingInstant(window.closesAt, window.windowHours, outcome.windows),
+            extensionCount: window.extensionCount + outcome.windows,
+            updatedAt: now,
+            version: window.version + 1,
+          };
+          const extended = await this.repository.aggregationAfter(tx, ending);
+          window = submissionWindow(extended, acting, dto.productId, expected);
         } else {
           window = await this.openWindowAt(tx, acting, dto.productId, now);
           opened = true;
@@ -689,9 +699,6 @@ export class DemandService {
     if (!inserted) return null;
     const window = await this.repository.lockWindow(tx, acting.organizationId, id);
     if (!window) throw RastaError.internal('Missing demand aggregation window');
-    if (!isDeepStrictEqual(window, expected)) {
-      throw RastaError.internal('Inconsistent demand aggregation window');
-    }
-    return submissionWindow(expected, acting, productId, id);
+    return submissionWindow(window, acting, productId, expected);
   }
 }

@@ -1,7 +1,8 @@
 import { eventEnvelopeSchema } from '@rasta/contracts';
+import { DemandRepository } from '../src/demand/demand.repository';
 import { demandIdsDigest } from '../src/events/events';
 import { PrismaClient } from '../src/generated/prisma';
-import { buyer, client, startApi, TestClock, type ApiHarness } from './api-helpers';
+import { buyer, client, key, startApi, TestClock, type ApiHarness } from './api-helpers';
 import { cleanup, databaseUrl, newOrganizationId, newProductId } from './helpers';
 
 /**
@@ -157,6 +158,53 @@ describe('the window of an aggregation', () => {
       extensionCount: 2,
       totalQuantity: 1,
     });
+  });
+
+  it('rolls back EXTEND and its event on a changed reread, then accepts the same key once', async () => {
+    const { harness, clock } = await api({ hours: 24, min: 100, policy: 'EXTEND' });
+    const a = org();
+    const as = client(harness, buyer(a));
+    const productId = newProductId();
+    clock.set(T0);
+    const first = await as.submit({ productId, quantity: 11 }).expect(201);
+    const id = first.body.aggregationId as string;
+    const before = (await as.aggregation(id).expect(200)).body;
+    const k = key();
+    const submit = () => as.submit({ productId, quantity: 1 }, k);
+    clock.set(new Date(T0.getTime() + 24 * HOUR));
+
+    const repository = harness.app.get(DemandRepository);
+    const read = repository.aggregationAfter.bind(repository);
+    const reread = jest
+      .spyOn(repository, 'aggregationAfter')
+      .mockImplementationOnce(async (...args) => ({
+        ...(await read(...args)),
+        totalQuantity: 2n,
+        closesAt: new Date(T0.getTime() + 25 * HOUR),
+      }));
+    try {
+      const failed = await submit().expect(500);
+      expect(failed.body.code).toBe('INTERNAL_ERROR');
+      expect(reread).toHaveBeenCalledTimes(1);
+    } finally {
+      reread.mockRestore();
+    }
+
+    expect((await as.aggregation(id).expect(200)).body).toEqual(before);
+    expect(await streamOf(harness, a, id)).toEqual(['DEMAND_SUBMITTED']);
+    const accepted = await submit().expect(201);
+    await submit().expect(201, accepted.body);
+    expect((await as.aggregation(id).expect(200)).body).toMatchObject({
+      totalQuantity: 12,
+      demandCount: 2,
+      extensionCount: 1,
+      closesAt: new Date(T0.getTime() + 48 * HOUR).toISOString(),
+    });
+    expect(await streamOf(harness, a, id)).toEqual([
+      'DEMAND_SUBMITTED',
+      'AGGREGATION_WINDOW_EXTENDED',
+      'DEMAND_SUBMITTED',
+    ]);
   });
 
   it('REFER ends a short window and its demands REFERRED — a fact only — and the late demand opens a new one', async () => {

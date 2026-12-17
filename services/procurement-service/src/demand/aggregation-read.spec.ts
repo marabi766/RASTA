@@ -9,7 +9,7 @@ import {
 } from '@rasta/nest-common';
 import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
-import { loadProcurementEnv } from '../config/env';
+import { DEFAULT_MAX_LIVE_DEMANDS, loadProcurementEnv } from '../config/env';
 import type { AggregationSetting, DemandAggregation, DemandRequest } from '../generated/prisma';
 import { EventPublisher } from '../events/publisher';
 import { PrismaService } from '../prisma/prisma.service';
@@ -28,7 +28,7 @@ import {
 } from './demand.controller';
 import { DemandRepository } from './demand.repository';
 import { DemandService } from './demand.service';
-import { aggregationViewSchema } from './dto';
+import { aggregationViewSchema, MAX_QUANTITY } from './dto';
 import { toAggregationView, toDemandView } from './views';
 import { WindowEnd } from './window-end';
 
@@ -653,6 +653,8 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
           ...open,
           closesAt: nextClosesAt,
           extensionCount: 1,
+          version: open.version + 1,
+          updatedAt: now,
           ...mismatch,
         }),
         insertDemand: jest.fn(
@@ -700,6 +702,28 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
               { closesAt: new Date(open.closesAt.getTime() - 1) },
             ] as const,
           ]
+        : []),
+      ...(path === 'extend'
+        ? ([
+            ['changed duration', { windowHours: 1 }],
+            ['changed threshold', { minQuantity: 100 }],
+            ['changed policy', { shortfallPolicy: 'REFER' }],
+            ['lost settings', { settingVersion: null }],
+            ['changed opening', { openedAt: new Date(open.openedAt.getTime() - 1) }],
+            ['shortened extension', { closesAt: new Date('2026-01-02T01:00:00Z') }],
+            ['longer extension', { closesAt: new Date(deadline.getTime() + 1) }],
+            ['changed quantity', { totalQuantity: 1n }],
+            ['changed live count', { demandCount: 1 }],
+            ['false quantity limit', { totalQuantity: BigInt(MAX_QUANTITY) }],
+            ['false demand limit', { demandCount: DEFAULT_MAX_LIVE_DEMANDS }],
+            ['missed extension', { extensionCount: 0 }],
+            ['extra extension', { extensionCount: 2 }],
+            ['stale version', { version: open.version }],
+            ['skipped version', { version: open.version + 2 }],
+            ['wrong update time', { updatedAt: open.openedAt }],
+            ['unexpected closure', { closedAt: open.closesAt }],
+            ['linked RFQ', { rfqId: issued.rfqId }],
+          ] as const)
         : []),
       ...(opens
         ? ([
@@ -759,6 +783,90 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
         await app.close();
       }
     });
+
+    if (path === 'extend') {
+      it.each([
+        [1, '2026-01-02T00:00:00Z', '2026-01-03T00:00:00Z'],
+        [3, '2026-01-04T00:00:00Z', '2026-01-05T00:00:00Z'],
+      ] as const)(
+        'rejects a substituted reread after %i lengths and retries once',
+        async (windows, at, until) => {
+          const { app, repo, client, end, enqueue, send, transaction, idempotencyKey } =
+            await setup();
+          try {
+            const now = new Date(at);
+            const closesAt = new Date(until);
+            const locked = {
+              ...open,
+              openedAt: new Date('2025-12-30T00:00:00Z'),
+              extensionCount: 2,
+              minQuantity: 100,
+              totalQuantity: 11n,
+            };
+            const extended = {
+              ...locked,
+              version: locked.version + 1,
+              extensionCount: locked.extensionCount + windows,
+              updatedAt: now,
+              closesAt,
+            };
+            jest.mocked(app.get(DatabaseClock).now).mockResolvedValue(now);
+            repo.lockOpenWindow.mockResolvedValue(locked);
+            repo.aggregationAfter
+              .mockResolvedValueOnce({
+                ...extended,
+                totalQuantity: 2n,
+                closesAt: new Date(now.getTime() + 3_600_000),
+              })
+              .mockResolvedValue(extended);
+
+            // Exercise the actual transition, event and both compare-and-set writes.
+            const writes = new DemandRepository(app.get(PrismaService));
+            const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+            Object.assign(client, { demandAggregation: { updateMany } });
+            const transition = new WindowEnd(writes, app.get(EventPublisher), app.get(ENV));
+            end.mockImplementation(transition.end.bind(transition));
+            repo.join.mockImplementation(writes.join.bind(writes));
+
+            await send().expect(500);
+            await expect(transaction.mock.results.at(-1)!.value).rejects.toMatchObject({
+              code: 'INTERNAL_ERROR',
+            });
+            expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+            for (const effect of [repo.insertDemand, repo.join, idempotencyKey.updateMany])
+              expect(effect).not.toHaveBeenCalled();
+            expect(updateMany).toHaveBeenCalledTimes(1);
+            expect(enqueue).toHaveBeenCalledTimes(1);
+
+            await send().expect(201);
+            expect(updateMany.mock.calls[2]![0]).toMatchObject({
+              where: {
+                organizationId: locked.organizationId,
+                id: locked.id,
+                version: extended.version,
+              },
+              data: { totalQuantity: 12n, demandCount: 3, version: extended.version + 1 },
+            });
+            expect(enqueue.mock.calls.slice(1).map(([, event]) => event)).toMatchObject([
+              {
+                eventName: 'AGGREGATION_WINDOW_EXTENDED',
+                payload: {
+                  windows,
+                  extensionCount: extended.extensionCount,
+                  closesAt: closesAt.toISOString(),
+                  totalQuantity: 11,
+                },
+              },
+              { eventName: 'DEMAND_SUBMITTED', payload: { closesAt: closesAt.toISOString() } },
+            ]);
+            for (const effect of [repo.insertDemand, repo.join, idempotencyKey.updateMany])
+              expect(effect).toHaveBeenCalledTimes(1);
+          } finally {
+            await app.close();
+          }
+        },
+      );
+    }
 
     const swapped = {
       id: demand.id,
