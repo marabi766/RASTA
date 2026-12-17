@@ -468,6 +468,128 @@ const idle = { kind: 'IDLE' } as const;
 const saved = { ...draft, leadTimeDays: 3, minimumQuantity: 1, status: 'PUBLISHED' };
 const publishedDraft = { ...draft, status: 'PUBLISHED', revision: nextRevision };
 
+it('binds similar parts to their own signed edit across filtered pages', async () => {
+  const parts = ['C', 'B', 'A'].map((suffix, index) => ({
+    offer: {
+      ...draft,
+      id: 'OFR_' + suffix,
+      productId: 'PRD_' + suffix,
+      version: index + 1,
+      revision: new Date(Date.parse(draft.revision) + index).toISOString(),
+    },
+    product: {
+      id: 'PRD_' + suffix,
+      name: 'فیلتر روغن سری ' + suffix,
+      sku: 'OIL-10' + index,
+      status: 'ACTIVE',
+    },
+  }));
+  const calls = jest.mocked(fetch);
+  const query = { status: 'DRAFT', offerQ: 'فیلتر روغن' };
+  let params = boundQuery(session, query);
+  const keys = new Set<string>();
+  for (const page of [parts.slice(0, 2), parts.slice(2)]) {
+    const nextCursor = page.length === 2 ? page[1]!.offer.id : null;
+    calls
+      .mockResolvedValueOnce(
+        response({
+          items: page.map(({ offer }) => offer),
+          products: page.map(({ product }) => product).reverse(),
+          nextCursor,
+        }),
+      )
+      .mockResolvedValueOnce(response({ simulated: true }));
+    const { html } = await renderPage(session, params);
+    if (nextCursor) {
+      params = linkParams(html, 'صفحهٔ بعد');
+      expect(params).toEqual(boundQuery(session, { ...query, cursor: nextCursor }));
+    }
+    const rows = html.split('<tbody>')[1]!.split('</tbody>')[0]!.split('</tr>');
+    for (const { offer, product } of page) {
+      const row = rows.find((value) => value.includes(offer.id))!;
+      expect(row).toContain(product.name);
+      expect(row).toContain(product.sku);
+      for (const other of parts) {
+        if (other.product.id !== product.id) expect(row).not.toContain(other.product.sku);
+      }
+
+      const form = new FormData();
+      for (const [, name, value] of row.matchAll(
+        /<input [^>]*name="([^"]+)"[^>]*value="([^"]*)"/g,
+      )) {
+        form.set(name!, value!);
+      }
+      form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۵');
+      calls.mockResolvedValueOnce(
+        response(
+          {
+            code: 'CONFLICT',
+            message: 'Conflict',
+            details: [
+              { path: 'expectedRevision', code: 'OFFER_REVISION_STALE', message: 'Changed' },
+            ],
+          },
+          409,
+        ),
+      );
+      await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'STALE' });
+      const [url, init] = calls.mock.calls.at(-1)!;
+      expect(String(url)).toBe('http://gateway.test/v1/offers/' + offer.id);
+      expect(init?.method).toBe('PATCH');
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-organization-id')).toBe('ORG_A');
+      expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+      keys.add(String(form.get('submission')));
+      expect(JSON.parse(String(init?.body))).toEqual({
+        unitPriceMinor: '9007199254740995',
+        expectedRevision: offer.revision,
+        expectedVersion: offer.version,
+      });
+    }
+  }
+  expect(keys.size).toBe(parts.length);
+  expect(calls).toHaveBeenCalledTimes(7);
+});
+
+it('keeps the seller offer identifiable when catalogue details are unavailable', async () => {
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [draft], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+  const { html } = await renderPage();
+  expect(html).toContain(draft.id);
+  expect(html).toContain('اطلاعات کالا یا خدمت در دسترس نیست');
+});
+
+const activeProduct = {
+  id: draft.productId,
+  status: 'ACTIVE',
+  name: 'عنوان خصوصی',
+  sku: 'PRIVATE-SKU',
+};
+it.each([
+  { products: [{ ...activeProduct, status: 'ARCHIVED' }] },
+  { products: [{ ...activeProduct, id: 'PRD_FOREIGN' }] },
+  { products: [activeProduct, { ...activeProduct, sku: 'DUPLICATE' }] },
+  { products: [{ ...activeProduct, sku: 'INVALID\u202eSKU' }] },
+  { products: [activeProduct], supplierOrganizationId: 'ORG_B' },
+])(
+  'withholds inaccessible or ambiguous catalogue data (case %#)',
+  async ({ products, supplierOrganizationId = 'ORG_A' }) => {
+    jest.mocked(fetch).mockResolvedValueOnce(
+      response({
+        items: [{ ...draft, supplierOrganizationId }],
+        products,
+        nextCursor: null,
+      }),
+    );
+    const { html } = await renderPage();
+    expect(html).toContain('CONTRACT_MISMATCH');
+    expect(html).not.toMatch(/عنوان خصوصی|PRIVATE-SKU|PRD_|<table/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  },
+);
+
 function signedForm(offer: SellerOffer | null): FormData {
   const { stamp, submissionId } = mintSellerForm(session, offer);
   const form = new FormData();
