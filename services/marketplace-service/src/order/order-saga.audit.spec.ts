@@ -25,6 +25,7 @@ import { OrderService, SAGA_CLOCK_SKEW_MS } from './order.service';
 
 const BUYER = 'ORG-BUYER';
 type HistoryWrite = Omit<OrderStatusHistory, 'occurredAt'>;
+type DisputeWrite = Prisma.OrderDisputeUncheckedCreateInput;
 
 function order(overrides: Partial<LockedOrderRow> = {}): LockedOrderRow {
   return {
@@ -84,7 +85,13 @@ function harness(
         return historyReply(data);
       }),
     },
-    orderDispute: { update: jest.fn(async () => undefined) },
+    orderDispute: {
+      create: jest.fn(({ data }: { data: DisputeWrite }): DisputeWrite | null => ({
+        ...data,
+        raisedFromStatus: row.status,
+      })),
+      update: jest.fn(async () => undefined),
+    },
     fulfillment: { findFirst: jest.fn(async (): Promise<{ id: string } | null> => null) },
     orderLine: { findMany: jest.fn(async () => [{ offerId: 'OFR_1', quantity: 3 }]) },
   };
@@ -102,6 +109,7 @@ function harness(
   const orders = new OrderRepository(prisma);
   const repository = {
     lockOrder: jest.fn(async () => row),
+    openSagaCall: jest.fn(async () => ({ generation: 1, started: true })),
     recordHistory: jest.fn(orders.recordHistory.bind(orders)),
     restoreAvailability: jest.fn(async () => {
       pending.push(() => committed.releases++);
@@ -173,6 +181,76 @@ const parties = {
   totalAmountMinor: '500000',
   currency: 'IRR',
 };
+
+describe('mirrored obligation dispute', () => {
+  const reason = 'The delivered parts do not match the order.';
+  const economicId = 'DSP_ECONOMIC';
+
+  it.each([
+    ['missing row', null],
+    ['id', { id: economicId }],
+    ['orderId', { orderId: 'ORD_OTHER' }],
+    ['organizationId', { organizationId: 'ORG-OTHER' }],
+    ['origin', { raisedFromStatus: 'CONFIRMED' }],
+    ['missing origin', { raisedFromStatus: null }],
+    ['status', { status: 'RESOLVED_SETTLE' }],
+    ['reason', { reason: 'Different private reason' }],
+    ['actor', { raisedBy: 'USR_OTHER' }],
+  ] as const)('rejects a bad insert (%s) before registering a call', async (_, mismatch) => {
+    const row = order({ status: 'RECEIPT_CONFIRMED', receiptConfirmed: true });
+    const h = harness(row);
+    h.tx.orderDispute.create.mockImplementationOnce(
+      ({ data }) => mismatch && Object.assign(data, { raisedFromStatus: row.status }, mismatch),
+    );
+    await expect(
+      h.asSaga(() => h.service.markObligationDisputed(row.id, reason, sagaStep(), economicId)),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.tx.orderDispute.create).toHaveBeenCalledTimes(1);
+    expect(h.repository.openSagaCall).not.toHaveBeenCalled();
+    expect(h.tx.order.update).not.toHaveBeenCalled();
+    expect(h.repository.recordHistory).not.toHaveBeenCalled();
+    expect(h.repository.recordSagaStep).not.toHaveBeenCalled();
+    expect(h.enqueued).toHaveLength(0);
+  });
+
+  it('registers and publishes the local dispute once across a step retry', async () => {
+    const row = order({ status: 'RECEIPT_CONFIRMED', receiptConfirmed: true });
+    const h = harness(row);
+    const step = sagaStep();
+    const run = () =>
+      h.asSaga(() => h.service.markObligationDisputed(row.id, reason, step, economicId));
+    const filed = await run();
+    await expect(run()).resolves.toStrictEqual(filed);
+    expect(h.tx.orderDispute.create).toHaveBeenCalledTimes(1);
+    const { id } = h.tx.orderDispute.create.mock.calls[0]![0].data;
+    expect(id).toMatch(/^DSP_/);
+    expect(id).not.toEqual(economicId);
+    expect(filed).toEqual({ status: 'DISPUTED', disputeId: id, economicDisputeId: economicId });
+    expect(h.repository.openSagaCall).toHaveBeenCalledTimes(1);
+    expect(h.repository.openSagaCall).toHaveBeenCalledWith(
+      h.tx,
+      { id: row.id, organizationId: BUYER },
+      'resolveObligationDispute',
+      id,
+      step,
+    );
+    expect(h.committed.events).toBe(1);
+    expect(h.enqueued).toHaveLength(1);
+    expect(h.enqueued[0]).toMatchObject({
+      tx: h.tx,
+      eventName: MARKETPLACE_EVENTS.ORDER_DISPUTED,
+      organizationId: BUYER,
+      payload: {
+        orderId: row.id,
+        buyerOrganizationId: BUYER,
+        supplierOrganizationId: row.supplierOrganizationId,
+        disputeId: id,
+        reason,
+        raisedBy: ECONOMIC_SERVICE,
+      },
+    });
+  });
+});
 
 describe.each(['TRANSITION', 'REMINDER'] as const)('%s history integrity', (kind) => {
   const transition = kind === 'TRANSITION';

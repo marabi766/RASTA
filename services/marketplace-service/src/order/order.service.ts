@@ -156,6 +156,34 @@ function assertPersistedFulfillment(persisted: Fulfillment | null, expected: Ful
     throw invalidReplay();
 }
 
+async function createOpenDispute(
+  tx: ExtendedPrismaClient,
+  order: LockedOrderRow,
+  id: string,
+  reason: string,
+  raisedBy: string,
+): Promise<void> {
+  const { id: orderId, organizationId, status: origin } = order;
+  const dispute = await runUnscoped('a dispute is filed under the locked buyer order', () =>
+    tx.orderDispute.create({
+      data: { id, organizationId, orderId, reason, status: 'OPEN', raisedBy },
+    }),
+  );
+  // The trigger captures the locked origin for SETTLE. Verify it before
+  // registering a saga call or moving the order out of that state.
+  if (
+    !dispute ||
+    dispute.id !== id ||
+    dispute.orderId !== orderId ||
+    dispute.organizationId !== organizationId ||
+    dispute.raisedFromStatus !== origin ||
+    dispute.status !== 'OPEN' ||
+    dispute.reason !== reason ||
+    dispute.raisedBy !== raisedBy
+  )
+    throw invalidReplay();
+}
+
 /**
  * Whether a unique violation's target is that index. The driver names either
  * the index or its columns, depending on how it reports the violation.
@@ -837,18 +865,10 @@ export class OrderService {
       from: COMMAND_FROM.RAISE_DISPUTE,
       authorise: COMMAND_AUTHORISATION.raiseDispute,
       apply: async (tx, order) => {
-        const dispute = await runUnscoped('a dispute is filed under the order it belongs to', () =>
-          tx.orderDispute.create({
-            data: {
-              id: newId(ID_PREFIX.dispute),
-              organizationId: order.organizationId,
-              orderId: order.id,
-              reason: dto.reason,
-              status: 'OPEN',
-              raisedBy: context.userId ?? SERVICE_NAME,
-            },
-          }),
-        );
+        const disputeId = newId(ID_PREFIX.dispute);
+        const raisedBy = context.userId ?? SERVICE_NAME;
+        const { reason } = dto;
+        await createOpenDispute(tx, order, disputeId, reason, raisedBy);
 
         await tx.order.update({ where: { id: order.id }, data: { status: 'DISPUTED' } });
 
@@ -858,16 +878,15 @@ export class OrderService {
           organizationId: order.organizationId,
           payload: {
             orderId: order.id,
-            // The row just written, by its id — not re-read by time.
-            disputeId: dispute.id,
+            disputeId,
             buyerOrganizationId: order.organizationId,
             supplierOrganizationId: order.supplierOrganizationId,
-            reason: dto.reason,
-            raisedBy: context.userId ?? SERVICE_NAME,
+            reason,
+            raisedBy,
             raisedAt: new Date().toISOString(),
           },
         });
-        return { disputeId: dispute.id };
+        return { disputeId };
       },
     });
 
@@ -1317,19 +1336,7 @@ export class OrderService {
       reason: 'The obligation was disputed in economic-service',
       movedWith: economicDisputeId === null ? { disputeId } : { disputeId, economicDisputeId },
       apply: async (tx, order) => {
-        await runUnscoped('the saga files the dispute economic-service holds on the order', () =>
-          tx.orderDispute.create({
-            data: {
-              id: disputeId,
-              organizationId: order.organizationId,
-              orderId: order.id,
-              reason,
-              status: 'OPEN',
-              // Raised there, by whoever economic-service recorded.
-              raisedBy: ECONOMIC_SERVICE,
-            },
-          }),
-        );
+        await createOpenDispute(tx, order, disputeId, reason, ECONOMIC_SERVICE);
         // With the dispute, not after it: economic-service already holds it, and a
         // saga that died between the two would leave it on no record (FU-104).
         await this.repository.openSagaCall(
