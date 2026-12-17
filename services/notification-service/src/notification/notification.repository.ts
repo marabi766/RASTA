@@ -955,9 +955,20 @@ export class NotificationRepository {
   ): Promise<{ startMinute: number; endMinute: number; timezone: string } | null> {
     const row = await this.prisma.client.notificationQuietHours.findUnique({
       where: { organizationId_userId: { organizationId, userId } },
-      select: { startMinute: true, endMinute: true, timezone: true },
+      select: {
+        organizationId: true,
+        userId: true,
+        startMinute: true,
+        endMinute: true,
+        timezone: true,
+      },
     });
-    return row ?? null;
+    // Only a confirmed miss permits delivery without a window. Failed reads defer.
+    if (row === null) return null;
+    if (!row || row.organizationId !== organizationId || row.userId !== userId) {
+      throw RastaError.internal('Unexpected quiet window recipient');
+    }
+    return { startMinute: row.startMinute, endMinute: row.endMinute, timezone: row.timezone };
   }
 
   /** Hands a claimed delivery back untouched — a deferral is not an attempt. */

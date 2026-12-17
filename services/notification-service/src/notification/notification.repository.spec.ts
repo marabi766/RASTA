@@ -9,6 +9,56 @@ import { ResolutionWorker } from '../resolution/resolution.worker';
 import { INSPECTION_EXPIRING_RULE, rulesForProfile } from '../rules/rules';
 import { LeaseLostError, NotificationRepository } from './notification.repository';
 
+describe('quietWindowFor', () => {
+  const recipient = { organizationId: 'ORG_A', userId: 'USR_1' };
+  const window = { startMinute: 22 * 60, endMinute: 7 * 60, timezone: 'Asia/Tehran' };
+
+  function lookup(row: unknown): {
+    result: ReturnType<NotificationRepository['quietWindowFor']>;
+    findUnique: jest.Mock;
+  } {
+    const findUnique = jest.fn().mockResolvedValue(row);
+    const repository = new NotificationRepository({
+      client: { notificationQuietHours: { findUnique } },
+    } as unknown as PrismaService);
+    return {
+      result: repository.quietWindowFor(recipient.organizationId, recipient.userId),
+      findUnique,
+    };
+  }
+
+  it('reads both recipient keys and returns only the matching window', async () => {
+    const { result, findUnique } = lookup({ ...recipient, ...window });
+    await expect(result).resolves.toStrictEqual(window);
+    expect(findUnique).toHaveBeenCalledWith({
+      where: { organizationId_userId: recipient },
+      select: {
+        organizationId: true,
+        userId: true,
+        startMinute: true,
+        endMinute: true,
+        timezone: true,
+      },
+    });
+  });
+
+  it('returns null for an absent preference', async () => {
+    await expect(lookup(null).result).resolves.toBeNull();
+  });
+
+  it.each([
+    { ...recipient, organizationId: 'ORG_B' },
+    { ...recipient, userId: 'USR_2' },
+    { userId: recipient.userId },
+    { organizationId: recipient.organizationId },
+  ])('rejects an unconfirmed recipient %j', async (owner) => {
+    await expect(lookup({ ...owner, ...window }).result).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Unexpected quiet window recipient',
+    });
+  });
+});
+
 describe('notification dedupe window', () => {
   const dayMs = 86_400_000;
   const start = Date.parse('2026-03-07T12:00:00Z');
