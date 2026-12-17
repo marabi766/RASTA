@@ -4,6 +4,7 @@ import type { DisputeTarget } from '@/lib/transaction-dispute-fields';
 import type { DisputeSubmission, ReplayStamp } from '@/lib/unresolved-dispute';
 
 import { webServerEnv, type WebServerEnv } from './env';
+import { provinceProfile, transactionScope } from './province';
 import { signPayload, verifyPayload } from './signed-payload';
 import type { WebSession } from './session';
 import { mintSubmissionId } from './submission';
@@ -59,7 +60,11 @@ import { mintSubmissionId } from './submission';
  * whoever holds it (nothing secret in it), not a credential for anything.
  */
 
-const PURPOSE = 'dispute-replay';
+// Only the checked detail page mints forms. Reject older forms if the deployment
+// or its financial scope changes, without another read inside the replay window.
+function replayPurpose(): string {
+  return JSON.stringify(['dispute-replay', provinceProfile().provinceId, transactionScope()]);
+}
 
 const replaySchema = z.object({
   transactionId: z.string().min(1).max(200),
@@ -102,7 +107,7 @@ export function mintReplayStamp(
   return {
     token: signPayload(
       session,
-      PURPOSE,
+      replayPurpose(),
       { transactionId, submissionId, issuedAt: now, until, disputeId },
       window,
       now,
@@ -142,7 +147,7 @@ export function verifyReplayStamp(
   now: number = Date.now(),
   env: ReplayEnv = webServerEnv(),
 ): VerifiedReplayStamp | null {
-  const payload = verifyPayload(session, PURPOSE, token, replaySchema, now);
+  const payload = verifyPayload(session, replayPurpose(), token, replaySchema, now);
   if (
     payload === null ||
     payload.transactionId !== transactionId ||

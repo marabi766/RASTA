@@ -46,6 +46,25 @@ function restart(...modules: ProvinceModule[]): void {
 
 afterEach(() => jest.restoreAllMocks());
 
+it.each([
+  {
+    modules: ['parts', 'procurement'],
+    types: ['WALLET_TOP_UP', 'MARKETPLACE_ORDER'],
+    lines: ['PARTS'],
+  },
+  {
+    modules: ['procurement', 'rfq'],
+    types: ['WALLET_TOP_UP', 'PROCUREMENT_ORDER'],
+    lines: ['PROCUREMENT'],
+  },
+  { modules: ['insurance'], types: ['WALLET_TOP_UP'], lines: ['INSURANCE'] },
+  { modules: ['rewards'], types: ['WALLET_TOP_UP'], lines: [] },
+] as const)('limits financial history for $modules', async ({ modules, types, lines }) => {
+  restart(...modules);
+  const { transactionScope } = await import('./server/province');
+  expect(transactionScope()).toEqual({ types, lines });
+});
+
 it.each([true, false])(
   'keeps orders and demands alongside discovery (pages built: %s)',
   async (built) => {

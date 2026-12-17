@@ -43,6 +43,26 @@ const SHORT = { WEB_ECONOMIC_IDEMPOTENCY_TTL_HOURS: 1, WEB_DISPUTE_REPLAY_MARGIN
 
 const submission = mintSubmissionId(SESSION);
 
+it('rejects a previously signed form after the province disables financial domains', () => {
+  const stamp = mintReplayStamp(SESSION, TXN, submission, T0, LONG);
+  const original = process.env.RASTA_PROVINCE_PROFILE;
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
+  try {
+    jest.isolateModules(() => {
+      const replay = jest.requireActual<typeof import('./dispute-replay')>('./dispute-replay');
+      expect(replay.verifyReplayStamp(SESSION, stamp.token, TXN, submission, T0, LONG)).toBeNull();
+      const current = replay.mintReplayStamp(SESSION, TXN, submission, T0, LONG);
+      expect(replay.verifyReplayStamp(SESSION, current.token, TXN, submission, T0, LONG)).toEqual({
+        ...current,
+        disputeId: null,
+      });
+    });
+  } finally {
+    if (original === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+    else process.env.RASTA_PROVINCE_PROFILE = original;
+  }
+});
+
 describe('a stamp issued under a longer retention, after the retention is shortened', () => {
   // Both TTLs 24 h when the form is drawn at T0; both cut to 1 h, same secret.
   // The first send at +2 h made economic's record live until +3 h; a retry at

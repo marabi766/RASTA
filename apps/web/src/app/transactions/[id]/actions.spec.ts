@@ -507,10 +507,15 @@ describe('a resolution names the dispute its form was drawn for', () => {
           { status: 409, headers: { 'content-type': 'application/json' } },
         );
       }
-      return new Response(JSON.stringify({ id: TXN, status: 'PENDING_SETTLEMENT' }), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      });
+      return new Response(
+        JSON.stringify({
+          id: TXN,
+          transactionType: 'PROCUREMENT_ORDER',
+          businessLine: 'PROCUREMENT',
+          status: 'PENDING_SETTLEMENT',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
     });
     issueDisputeCommand.mockImplementation(
       (session: WebSession, transactionId: string, request: never, key: string) =>

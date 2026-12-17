@@ -19,7 +19,7 @@ import {
   type DisputeFormValues,
 } from '@/lib/transaction-dispute-fields';
 
-import { financialReader, transactionIdentity } from './financial-read';
+import { financialReader, transactionDimensions, transactionIdentity } from './financial-read';
 import { callGateway, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
@@ -75,7 +75,6 @@ const minorUnits = z
   .pipe(amountMinorSchema);
 
 const transactionFields = transactionIdentity.extend({
-  transactionType: z.string(),
   status: z.string(),
   /** Whether HELD is proven (`presentTransactionStatus`). Absent from an older service: not proven. */
   heldProven: z.boolean().optional(),
@@ -218,10 +217,17 @@ export interface DisputeViewer {
 export function disputeCommandsFor(
   transaction: Pick<
     Transaction,
-    'status' | 'organizationId' | 'transactionType' | 'sourceType' | 'sourceReference' | 'disputeId'
+    | 'status'
+    | 'organizationId'
+    | 'transactionType'
+    | 'businessLine'
+    | 'sourceType'
+    | 'sourceReference'
+    | 'disputeId'
   >,
   viewer: DisputeViewer,
 ): readonly DisputeCommand[] {
+  if (!transactionDimensions.safeParse(transaction).success) return [];
   const { roles } = viewer;
   if (roles === null || roles.includes(NEVER_ROLE)) return [];
   if (disputedThroughOrder(transaction) !== null) return [];
@@ -369,7 +375,9 @@ export const DISPUTE_FIELD_MAPPING: FieldMapping<DisputeField> = {
  * unconfirmed (`writeThroughGateway`).
  */
 const answerSchema = (transactionId: string, command: DisputeCommand) =>
-  z.object({ id: z.literal(transactionId), status: z.enum(DISPUTE_TARGET_STATES[command]) });
+  transactionDimensions
+    .extend({ id: z.literal(transactionId), status: z.enum(DISPUTE_TARGET_STATES[command]) })
+    .transform(({ id, status }) => ({ id, status }));
 
 export type DisputeCommandResult = Exclude<
   WriteResult<{ id: string; status: string }, DisputeField>,

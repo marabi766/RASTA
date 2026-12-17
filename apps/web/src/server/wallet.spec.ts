@@ -37,6 +37,7 @@ const SESSION: WebSession = {
 };
 
 const ENV = {
+  RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['parts'] }),
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
   OIDC_CLIENT_ID: 'rasta-web',
@@ -386,6 +387,7 @@ describe('transaction history', () => {
     organizationId: payer,
     counterpartyOrganizationId: null,
     transactionType: 'MARKETPLACE_ORDER',
+    businessLine: 'PARTS',
     status: 'HELD',
     netAmountMinor: '0',
     currency: 'IRR',
@@ -442,6 +444,55 @@ describe('transaction history', () => {
       fetchTransactions(session, { includeIncoming: true }),
     );
     expect(denied).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+
+  it.each([
+    { transactionType: 'MAINTENANCE_SERVICE', businessLine: null },
+    { transactionType: 'PROCUREMENT_ORDER' },
+    { transactionType: 'UNKNOWN' },
+    { businessLine: 'INSURANCE' },
+    { businessLine: 'PROCUREMENT' },
+    { businessLine: 'UNKNOWN' },
+    { businessLine: undefined },
+  ])('rejects the whole page for an out-of-scope incoming row %j', async (change) => {
+    const { impl } = answering({
+      items: [outgoing, { ...incoming, ...change }],
+      nextCursor: incoming.id,
+      hasMore: true,
+    });
+    const result = await withFetch(impl, () =>
+      fetchTransactions(reader, { includeIncoming: true }),
+    );
+    expect(result).toEqual({ kind: 'MALFORMED', correlationId: expect.any(String) });
+  });
+
+  it.each(['PROCUREMENT_ORDER', 'MAINTENANCE_SERVICE', 'UNKNOWN'])(
+    'does not forward the unavailable filter %s',
+    async (transactionType) => {
+      const { impl, urls } = answering({});
+      expect(await withFetch(impl, () => fetchTransactions(reader, { transactionType }))).toEqual({
+        kind: 'FORBIDDEN',
+      });
+      expect(urls).toHaveLength(0);
+    },
+  );
+
+  it('keeps legacy top-ups in the requested scope without rendering line or party ids', async () => {
+    const transactionType = 'WALLET_TOP_UP';
+    const item = { ...outgoing, transactionType, businessLine: null };
+    const { impl, urls } = answering({ items: [item], nextCursor: null, hasMore: false });
+    const result = await withFetch(impl, () => fetchTransactions(reader, { transactionType }));
+    expect(new URL(urls[0]!).searchParams.get('transactionType')).toBe(transactionType);
+    expect(result).toMatchObject({ kind: 'OK', data: { items: [{ transactionType }] } });
+    if (result.kind === 'OK') {
+      for (const key of ['organizationId', 'counterpartyOrganizationId', 'businessLine']) {
+        expect(result.data.items[0]).not.toHaveProperty(key);
+      }
+    }
+    const mismatch = await withFetch(impl, () =>
+      fetchTransactions(reader, { transactionType: 'MARKETPLACE_ORDER' }),
+    );
+    expect(mismatch.kind).toBe('MALFORMED');
   });
 
   it('asks the gateway, with only the filters the caller set', async () => {

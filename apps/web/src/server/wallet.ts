@@ -91,7 +91,6 @@ const holdsPageSchema = z.object({
 export type HoldsPage = z.infer<typeof holdsPageSchema>;
 
 const transactionSchema = transactionIdentity.extend({
-  transactionType: z.string(),
   status: z.string(),
   /** Whether HELD is proven (`presentTransactionStatus`). Absent from an older service: not proven. */
   heldProven: z.boolean().optional(),
@@ -113,12 +112,14 @@ const transactionSchema = transactionIdentity.extend({
   failureReason: z.string().nullable().prefault(null),
 });
 
-const transactionPageSchema = (organizationId: string, includeIncoming: boolean) => {
-  // Both party ids are evidence for this check only. Keep them out of the rendered model.
+const transactionPageSchema = (organizationId: string, includeIncoming: boolean, type?: string) => {
+  // Party ids and the business line are evidence only. Keep them out of the rendered model.
   const visibleRow = transactionSchema.transform(
-    ({ organizationId: payer, counterpartyOrganizationId: payee, ...row }, ctx) => {
-      if (payer === organizationId || (includeIncoming && payee === organizationId)) return row;
-      ctx.addIssue({ code: 'custom', message: 'Transaction outside the requested party scope' });
+    ({ organizationId: payer, counterpartyOrganizationId: payee, businessLine, ...row }, ctx) => {
+      void businessLine;
+      const party = payer === organizationId || (includeIncoming && payee === organizationId);
+      if (party && (!type || row.transactionType === type)) return row;
+      ctx.addIssue({ code: 'custom', message: 'Transaction outside the requested scope' });
       return z.NEVER;
     },
   );
@@ -224,11 +225,16 @@ export async function fetchTransactions(
   const params = new URLSearchParams({ limit: String(TRANSACTIONS_PER_PAGE) });
   if (includeIncoming) params.set('includeIncoming', 'true');
   if (query.status) params.set('status', query.status);
-  if (query.transactionType) params.set('transactionType', query.transactionType);
+  if (query.transactionType) {
+    if (!transactionSchema.shape.transactionType.safeParse(query.transactionType).success) {
+      return { kind: 'FORBIDDEN' };
+    }
+    params.set('transactionType', query.transactionType);
+  }
   if (query.cursor) params.set('cursor', query.cursor);
 
   return read(session, `/v1/transactions?${params.toString()}`, (organizationId) =>
-    transactionPageSchema(organizationId, includeIncoming),
+    transactionPageSchema(organizationId, includeIncoming, query.transactionType),
   );
 }
 

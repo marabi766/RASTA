@@ -20,6 +20,26 @@ export function moduleEnabled(required: ProvinceModule | undefined): boolean {
   return required === undefined || provinceProfile().modules.includes(required);
 }
 
+/** Mirror economic-service history visibility. A type never grants a separate line (ADR-045). */
+export function transactionScope(): {
+  readonly types: readonly string[];
+  readonly lines: readonly string[];
+} {
+  const types = ['WALLET_TOP_UP'];
+  const lines: string[] = [];
+  if (moduleEnabled('parts')) {
+    types.push('MARKETPLACE_ORDER');
+    lines.push('PARTS');
+  }
+  // Demand aggregation alone does not enable confidential RFQ orders.
+  if (moduleEnabled('rfq')) {
+    types.push('PROCUREMENT_ORDER');
+    lines.push('PROCUREMENT');
+  }
+  if (moduleEnabled('insurance')) lines.push('INSURANCE');
+  return { types, lines };
+}
+
 function serviceEnabled(service: ProvinceService): boolean {
   return (services ??= provinceServices(provinceProfile())).has(service);
 }

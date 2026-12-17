@@ -220,6 +220,14 @@ describe('escrow holds', () => {
 });
 
 describe('transaction history', () => {
+  it('limits the Persian type filter to enabled history', () => {
+    const { getByRole, queryByRole } = render_();
+    expect(getByRole('option', { name: 'سفارش بازار' })).toBeVisible();
+    expect(getByRole('option', { name: 'سفارش تدارکات' })).toBeVisible();
+    expect(getByRole('option', { name: 'افزایش موجودی' })).toBeVisible();
+    expect(queryByRole('option', { name: 'خدمت نگهداری' })).toBeNull();
+  });
+
   it('links each transaction to its own page, where its dispute is shown', () => {
     const { getAllByRole } = render_();
     const links = getAllByRole('link').filter((link) =>

@@ -64,7 +64,8 @@ const WIRE = {
   id: TXN,
   organizationId: 'ORG-DEH-0001',
   counterpartyOrganizationId: 'ORG-DEH-0002',
-  transactionType: 'MAINTENANCE_SERVICE',
+  transactionType: 'PROCUREMENT_ORDER',
+  businessLine: null,
   status: 'HELD',
   grossAmountMinor: MAX_MINOR,
   commissionAmountMinor: '0',
@@ -100,6 +101,53 @@ async function read(body: unknown, status = 200, session = SESSION) {
 }
 
 describe('reading one transaction', () => {
+  it('checks both dimensions even for a pinned payer in a parts-only deployment', async () => {
+    const original = process.env.RASTA_PROVINCE_PROFILE;
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
+    try {
+      await jest.isolateModulesAsync(async () => {
+        const portal = jest.requireActual<typeof import('./transactions')>('./transactions');
+        const viewer = { roles: ['ORGANIZATION_ADMIN'], organizationId: WIRE.organizationId };
+        for (const [transactionType, businessLine] of [
+          ['MAINTENANCE_SERVICE', null],
+          ['UNKNOWN', 'PARTS'],
+          ['PROCUREMENT_ORDER', null],
+          ['MARKETPLACE_ORDER', 'INSURANCE'],
+          ['MARKETPLACE_ORDER', 'PROCUREMENT'],
+          ['WALLET_TOP_UP', 'UNKNOWN'],
+          ['WALLET_TOP_UP', 'INSURANCE'],
+        ] as const) {
+          const wire = { ...WIRE, transactionType, businessLine };
+          fetchMock.mockResolvedValueOnce(jsonResponse(200, wire));
+          expect(await portal.fetchTransaction(SESSION, TXN)).toEqual({
+            kind: 'MALFORMED',
+            correlationId: expect.any(String),
+          });
+          expect(portal.disputeCommandsFor(wire, viewer)).toEqual([]);
+        }
+        for (const [transactionType, businessLine] of [
+          ['MARKETPLACE_ORDER', 'PARTS'],
+          ['MARKETPLACE_ORDER', null],
+          ['WALLET_TOP_UP', null],
+        ] as const) {
+          fetchMock.mockResolvedValueOnce(
+            jsonResponse(200, { ...WIRE, transactionType, businessLine }),
+          );
+          expect(await portal.fetchTransaction(SESSION, TXN)).toMatchObject({
+            kind: 'OK',
+            data: { transactionType, businessLine },
+          });
+        }
+      });
+    } finally {
+      if (original === undefined) delete process.env.RASTA_PROVINCE_PROFILE;
+      else process.env.RASTA_PROVINCE_PROFILE = original;
+    }
+  });
+
+  it('admits a procurement line when confidential RFQ is enabled', async () => {
+    expect(await read({ ...WIRE, businessLine: 'PROCUREMENT' })).toMatchObject({ kind: 'OK' });
+  });
   const other = 'ORG-TEST-C';
   const union = {
     ...SESSION,
@@ -366,10 +414,11 @@ describe('reading one transaction', () => {
 describe('which commands are offered', () => {
   const PAYER = 'ORG-DEH-0001';
   const PAYEE = 'ORG-DEH-0002';
-  const tx = (status: string, transactionType = 'MAINTENANCE_SERVICE') => ({
+  const tx = (status: string, transactionType = 'PROCUREMENT_ORDER') => ({
     status,
     organizationId: PAYER,
     transactionType,
+    businessLine: null,
     sourceType: transactionType === 'MARKETPLACE_ORDER' ? 'ORDER' : null,
     sourceReference: transactionType === 'MARKETPLACE_ORDER' ? 'ORD_1' : null,
     disputeId: status === 'DISPUTED' ? 'TXD_A' : null,
@@ -449,7 +498,8 @@ describe('which commands are offered, from the token the service will see (revie
   const held = {
     status: 'HELD',
     organizationId: PAYER,
-    transactionType: 'MAINTENANCE_SERVICE',
+    transactionType: 'PROCUREMENT_ORDER',
+    businessLine: null,
     sourceType: null,
     sourceReference: null,
     disputeId: null,
@@ -596,6 +646,8 @@ describe('issuing a command', () => {
   });
 
   it.each([
+    ['a disabled type', { ...WIRE, status: 'DISPUTED', transactionType: 'LOGISTICS' }],
+    ['an unknown line', { ...WIRE, status: 'DISPUTED', businessLine: 'UNKNOWN' }],
     ['another transaction', { ...WIRE, id: 'TXN_OTHER', status: 'DISPUTED' }],
     ['the wrong state', { ...WIRE, status: 'HELD' }],
     ['not a transaction', { nope: true }],

@@ -2,11 +2,21 @@ import { ID_PREFIXES, organizationIdSchema, seedIdSchema } from '@rasta/contract
 import { z } from 'zod';
 
 import { PLATFORM_ROLES, TRANSACTION_READ_ROLES } from '@/lib/transaction-dispute-fields';
+import { transactionScope } from './province';
 import { rolesGuardAdmits } from './roles-guard';
 import type { WebSession } from './session';
 import { sessionAuthority } from './session-organization';
 
-export const transactionIdentity = z.object({
+export const transactionDimensions = z.object({
+  transactionType: z.string().refine((type) => transactionScope().types.includes(type)),
+  // Only an explicit null represents a legacy record without a business line.
+  businessLine: z
+    .string()
+    .refine((line) => transactionScope().lines.includes(line))
+    .nullable(),
+});
+
+export const transactionIdentity = transactionDimensions.extend({
   id: seedIdSchema(ID_PREFIXES.transaction),
   organizationId: organizationIdSchema,
   counterpartyOrganizationId: organizationIdSchema.nullable(),
