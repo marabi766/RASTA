@@ -102,6 +102,7 @@ const deployments = [
   { modules: ['parts', 'procurement', 'rfq'], demands: true, rfqs: true },
 ] as const;
 
+type RfqChange = Parameters<RfqRepository['moveRfq']>[3];
 type BidderScope = { organizationId: string } & ({ ids: readonly string[] } | { id: string });
 
 async function bidderIds(scope: BidderScope): Promise<Set<string>> {
@@ -270,8 +271,9 @@ async function bootProfile(
       .mockResolvedValue([]),
     lockRfq: jest.fn(async () => rfq),
     closeBacklog: jest.fn(async () => ({ due: 0, oldestDueAgeSeconds: 0 })),
-    moveRfq: jest.fn((_tx: unknown, row: typeof rfq, status: string) => ({
+    moveRfq: jest.fn((_tx: unknown, row: typeof rfq, status: string, change: RfqChange) => ({
       ...row,
+      ...change,
       status,
       version: row.version + 1,
     })),

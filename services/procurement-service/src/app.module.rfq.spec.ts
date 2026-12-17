@@ -25,6 +25,8 @@ const deadline = '2026-10-30T10:00:00.000Z';
 const closedAt = '2026-10-30T10:00:01.000Z';
 const gaugeIntervalMs = 30_000;
 
+type RfqChange = Parameters<RfqRepository['moveRfq']>[3];
+
 function publishedRfq() {
   const row = {
     id: rfqId,
@@ -45,9 +47,8 @@ function publishedRfq() {
       .mockResolvedValue([]),
     closeBacklog: jest.fn().mockResolvedValue({ due: 0, oldestDueAgeSeconds: 0 }),
     lockRfq: jest.fn(async () => ({ ...row })),
-    moveRfq: jest.fn(async (_tx: unknown, _rfq: unknown, status: string) => {
-      row.status = status;
-      row.version++;
+    moveRfq: jest.fn(async (_tx: unknown, _rfq: unknown, status: string, change: RfqChange) => {
+      Object.assign(row, change, { status, version: row.version + 1 });
       return { ...row };
     }),
     countStandingQuotations: () => 1,
@@ -292,6 +293,7 @@ describe('AppModule RFQ deadline processing', () => {
     const rfq = publishedRfq();
     await runProfile(profile('procurement'), rfq);
     expect(rfq.row.status).toBe('PUBLISHED');
+    expect(rfq.tx.outboxMessage.create).not.toHaveBeenCalled();
     const { start, windowStart, policyPage } = await runProfile(raw, rfq);
     expect(windowStart).toHaveBeenCalledTimes(1);
     expect(start).toHaveBeenCalledTimes(1);
@@ -310,7 +312,13 @@ describe('AppModule RFQ deadline processing', () => {
     expect(rfq.repository.lockRfq).toHaveBeenCalledTimes(2);
     expect(rfq.repository.lockRfq).toHaveBeenCalledWith(rfq.tx, 'ORG_BUYER', rfqId);
     expect(rfq.repository.moveRfq).toHaveBeenCalledTimes(1);
-    expect(rfq.row.status).toBe('CLOSED');
+    expect(rfq.row).toMatchObject({
+      status: 'CLOSED',
+      version: 2,
+      closedAt: new Date(closedAt),
+      closedBy: null,
+      updatedAt: new Date(closedAt),
+    });
     expect(rfq.tx.outboxMessage.create).toHaveBeenCalledTimes(1);
     expect(rfq.tx.outboxMessage.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
