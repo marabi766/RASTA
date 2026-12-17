@@ -182,8 +182,19 @@ export class WindowEnd {
   private async digestBatch(tx: ExtendedPrismaClient, window: DemandAggregation): Promise<boolean> {
     const state = window.endDigestState;
     if (state === null) throw new Error(`window ${window.id} has no digest being built`);
-    const hash = ResumableSha256.restore(state);
     const ids = await this.repository.nextDemandIds(tx, window, this.batchSize);
+    // Match PostgreSQL COLLATE "C" across the cursor and the whole page before hashing any ID.
+    let previous =
+      window.endDigestCursor === null ? null : Buffer.from(window.endDigestCursor, 'utf8');
+    for (const id of ids) {
+      const current = Buffer.from(id, 'utf8');
+      if (previous !== null && previous.compare(current) >= 0) {
+        throw RastaError.internal('Demand IDs are not in strictly increasing byte order');
+      }
+      previous = current;
+    }
+
+    const hash = ResumableSha256.restore(state);
     let counted = window.endDigestCounted;
     for (const id of ids) {
       hash.update(counted === 0 ? id : `\n${id}`);

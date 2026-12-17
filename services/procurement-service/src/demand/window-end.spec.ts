@@ -1,8 +1,11 @@
+import { createHash } from 'node:crypto';
 import type { ProcurementEnv } from '../config/env';
+import { demandIdsDigest } from '../events/events';
 import type { EventPublisher } from '../events/publisher';
 import type { DemandAggregation } from '../generated/prisma';
-import type { PrismaService } from '../prisma/prisma.service';
+import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import type { DatabaseClock } from '../shared/clock';
+import { ResumableSha256 } from '../shared/resumable-sha256';
 import { DemandRepository } from './demand.repository';
 import { WindowEnd } from './window-end';
 import { WindowSweepRepository } from './window-sweep.repository';
@@ -48,6 +51,102 @@ const target = {
   fence: locked.sweepFence,
 };
 const leaseSeconds = 60;
+
+describe('window end digest pagination', () => {
+  const batchSize = 2;
+  const tx = {} as ExtendedPrismaClient;
+  const now = locked.closesAt;
+  // These two code points sort in the opposite order as UTF-16 code units.
+  const lower = 'D_\uE000';
+  const higher = 'D_\u{10000}';
+
+  function digestWindow(demandCount: number, prefix: string[] = []) {
+    const window: DemandAggregation = {
+      ...locked,
+      minQuantity: 1,
+      status: 'READY',
+      closedAt: now,
+      demandCount,
+      endDigestState: ResumableSha256.fresh().update(prefix.join('\n')).save(),
+      endDigestCursor: prefix.at(-1) ?? null,
+      endDigestCounted: prefix.length,
+    };
+    const repository = new DemandRepository({} as PrismaService);
+    const next = jest.spyOn(repository, 'nextDemandIds');
+    const taken = jest.spyOn(repository, 'digestTaken').mockResolvedValue();
+    const written = jest.spyOn(repository, 'digestWritten').mockResolvedValue();
+    const enqueue = jest.fn();
+    const transition = new WindowEnd(
+      repository,
+      { enqueue } as unknown as EventPublisher,
+      { PROCUREMENT_WINDOW_FOLLOW_BATCH_SIZE: batchSize } as ProcurementEnv,
+    );
+    return { window, transition, next, taken, written, enqueue };
+  }
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it.each([
+    { fault: 'duplicate', prefix: [], page: ['D_2', 'D_2'], count: 3 },
+    { fault: 'backward ID', prefix: [], page: ['D_3', 'D_2'], count: 2 },
+    { fault: 'repeated cursor', prefix: ['D_1', 'D_2'], page: ['D_2', 'D_3'], count: 4 },
+    { fault: 'before cursor', prefix: ['D_1', 'D_3'], page: ['D_2', 'D_4'], count: 5 },
+    { fault: 'UTF-8 inversion', prefix: [], page: [higher, lower], count: 2 },
+    { fault: 'UTF-8 cursor inversion', prefix: ['D_1', higher], page: [lower], count: 3 },
+  ])('rejects $fault before hashing, saving or publishing', async ({ prefix, page, count }) => {
+    const h = digestWindow(count, prefix);
+    h.next.mockResolvedValueOnce(page);
+    const update = jest.spyOn(ResumableSha256.prototype, 'update');
+    await expect(h.transition.carryOn(tx, h.window, now)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(update).not.toHaveBeenCalled();
+    expect(h.taken).not.toHaveBeenCalled();
+    expect(h.written).not.toHaveBeenCalled();
+    expect(h.enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { order: 'ASCII', ids: ['D_1', 'D_2', 'D_3'], digest: demandIdsDigest(['D_1', 'D_2', 'D_3']) },
+    {
+      order: 'UTF-8',
+      ids: ['D_1', lower, higher],
+      digest: createHash('sha256').update(`D_1\n${lower}\n${higher}`).digest('hex'),
+    },
+  ])('matches a single pass in $order order and publishes once', async ({ ids, digest }) => {
+    const h = digestWindow(ids.length);
+    h.next
+      .mockResolvedValueOnce(ids.slice(0, batchSize))
+      .mockResolvedValueOnce(ids.slice(batchSize));
+    await expect(h.transition.carryOn(tx, h.window, now)).resolves.toBe(true);
+    expect(h.taken).toHaveBeenCalledTimes(1);
+    expect(h.written).not.toHaveBeenCalled();
+    expect(h.enqueue).not.toHaveBeenCalled();
+    const saved = h.taken.mock.calls[0]![2];
+    expect(saved).toMatchObject({ cursor: ids[1], counted: batchSize });
+    const resumed: DemandAggregation = {
+      ...h.window,
+      endDigestState: Uint8Array.from(saved.state),
+      endDigestCursor: saved.cursor,
+      endDigestCounted: saved.counted,
+    };
+    await expect(h.transition.carryOn(tx, resumed, now)).resolves.toBe(false);
+    expect(h.next).toHaveBeenLastCalledWith(tx, resumed, batchSize);
+    expect(h.taken).toHaveBeenCalledTimes(1);
+    expect(h.written).toHaveBeenCalledTimes(1);
+    expect(h.written).toHaveBeenCalledWith(tx, resumed, { digest, counted: ids.length });
+    expect(h.enqueue).toHaveBeenCalledTimes(1);
+    expect(h.enqueue).toHaveBeenCalledWith(tx, {
+      aggregateId: locked.id,
+      organizationId: locked.organizationId,
+      occurredAt: now,
+      eventName: 'DEMAND_AGGREGATED',
+      payload: expect.objectContaining({ demandCount: ids.length, demandIdsSha256: digest }),
+    });
+  });
+});
 
 // Exercise the real sweep step and repositories. Each transaction sees its own staged write.
 function sweepWithFaultOnce(fault: Partial<DemandAggregation>) {
