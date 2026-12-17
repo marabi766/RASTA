@@ -306,6 +306,41 @@ it.each([
   },
 );
 
+it('withholds a different same-tenant aggregation and serves only the requested buyer detail', async () => {
+  const app = await startApp(enabled, buyer);
+  try {
+    const api = request(app.getHttpServer());
+    const url = `${path}/AGG_2`;
+    const repo = jest.mocked(app.get(DemandRepository));
+
+    // The repository fixture returns AGG_1 for every lookup.
+    const mismatch = await api.get(url).expect(404);
+    expect(repo.findAggregation).toHaveBeenCalledWith('AGG_2');
+    repo.findAggregation.mockResolvedValueOnce(null);
+    const missing = await api.get(url).expect(404);
+    for (const response of [mismatch, missing]) {
+      expect(response.body).toStrictEqual({
+        code: 'NOT_FOUND',
+        message: 'DemandAggregation not found',
+        correlationId: buyer.correlationId,
+        timestamp: expect.any(String),
+      });
+      expect(response.text).not.toContain(issued.id);
+      expect(response.text).not.toContain(issued.productId);
+      expect(response.text).not.toContain(issued.rfqId);
+    }
+
+    const detail = await api.get(`${path}/${issued.id}`).expect(200);
+    expect(aggregationViewSchema.parse(detail.body)).toMatchObject({
+      id: issued.id,
+      productId: issued.productId,
+      rfqId: issued.rfqId,
+    });
+  } finally {
+    await app.close();
+  }
+});
+
 it.each([
   {
     name: 'foreign tenant',
