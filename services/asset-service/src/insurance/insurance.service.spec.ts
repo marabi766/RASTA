@@ -3,7 +3,8 @@ import { InsuranceService } from './insurance.service';
 import { AssetController } from '../asset/asset.controller';
 import { IdempotencyStore } from '../asset/idempotency';
 import type { AssetRepository } from '../asset/asset.repository';
-import type { AssetService } from '../asset/asset.service';
+import { AssetService } from '../asset/asset.service';
+import type { DocumentLookup, ResolvedDocument } from '../asset/document-lookup';
 import { INSURANCE_EVENTS } from '../asset/events';
 import { policiesExpiryHeldGauge } from '../observability/metrics';
 import { STORED_AMOUNT_INVALID } from './negative-amount';
@@ -38,6 +39,9 @@ function context(overrides: Partial<RequestContext> = {}): RequestContext {
 
 interface Harness {
   service: InsuranceService;
+  findDocument: jest.MockedFunction<DocumentLookup['find']>;
+  createPolicy: jest.Mock<unknown, [{ data: Record<string, unknown> }]>;
+  transaction: AssetRepository['transaction'];
   enqueued: Array<{ eventName: string; payload: Record<string, unknown> }>;
   appended: Array<Record<string, unknown>>;
 }
@@ -81,13 +85,20 @@ function harness(overrides: Record<string, unknown> = {}): Harness {
     ...overrides,
   } as unknown as AssetRepository;
 
-  const assets = {
-    appendTimeline: jest.fn(async (_tx: unknown, entry: Record<string, unknown>) => {
-      appended.push(entry);
-    }),
-  } as unknown as AssetService;
+  const findDocument: jest.MockedFunction<DocumentLookup['find']> = jest.fn();
+  const assets = new AssetService(repository, undefined, undefined, { find: findDocument });
+  jest.spyOn(assets, 'appendTimeline').mockImplementation(async (_tx, entry) => {
+    appended.push(entry);
+  });
 
-  return { service: new InsuranceService(repository, assets, 30), enqueued, appended };
+  return {
+    service: new InsuranceService(repository, assets, 30),
+    findDocument,
+    createPolicy: tx.insurancePolicy.create,
+    transaction: repository.transaction,
+    enqueued,
+    appended,
+  };
 }
 
 const run = <T>(fn: () => Promise<T>): Promise<T> => runWithContext(context(), fn);
@@ -176,6 +187,7 @@ describe('InsuranceService', () => {
         .spyOn(store, 'claim')
         .mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-claim' });
       const save = jest.spyOn(store, 'storeResponse').mockResolvedValue(undefined);
+      const release = jest.spyOn(store, 'release').mockResolvedValue(undefined);
       const assertVisible = jest.fn(async (_id: string) => undefined);
       const controller = new AssetController(
         { assertVisible } as unknown as AssetService,
@@ -187,8 +199,64 @@ describe('InsuranceService', () => {
         runWithContext(context({ organizationId }), () =>
           controller.recordPolicy(asset, dto, submission),
         );
-      return { h, key, claim, save, assertVisible, send };
+      return { h, key, claim, save, release, assertVisible, send };
     }
+
+    const registered: ResolvedDocument = {
+      id: 'DOC_POLICY',
+      organizationId: DEH1,
+      status: 'REGISTERED',
+      ownerResourceType: 'Asset',
+      ownerResourceId: ASSET_ID,
+    };
+    const withDocument = createPolicySchema.parse({ ...POLICY, documentId: registered.id });
+
+    it.each<[string, ResolvedDocument | null | RastaError]>([
+      ['missing document', null],
+      ['foreign document', { ...registered, organizationId: 'ORG_OTHER' }],
+      ['unregistered document', { ...registered, status: 'DELETED' }],
+      ['document of another asset', { ...registered, ownerResourceId: 'AST_OTHER' }],
+      ['mismatched document ID', { ...registered, id: 'DOC_OTHER' }],
+      ['lookup outage', RastaError.upstreamUnavailable('document-service')],
+      ['lookup timeout', RastaError.upstreamTimeout('document-service', 3000)],
+    ])('releases the claim without any policy writes for %s', async (_label, answer) => {
+      const { h, send, save, release } = policyReplay(withDocument);
+      if (answer instanceof RastaError) h.findDocument.mockRejectedValueOnce(answer);
+      else h.findDocument.mockResolvedValueOnce(answer);
+
+      await expect(send()).rejects.toMatchObject({
+        code: answer instanceof RastaError ? answer.code : 'NOT_FOUND',
+      });
+      expect(h.findDocument).toHaveBeenCalledWith(registered.id, DEH1);
+      expect(h.transaction).not.toHaveBeenCalled();
+      expect(h.createPolicy).not.toHaveBeenCalled();
+      expect(h.enqueued).toHaveLength(0);
+      expect(h.appended).toHaveLength(0);
+      expect(save).not.toHaveBeenCalled();
+      expect(release).toHaveBeenCalledTimes(1);
+    });
+
+    it('checks a registered document once for a new policy and replays only the receipt', async () => {
+      const { h, send, save, claim, assertVisible } = policyReplay(withDocument);
+      h.findDocument.mockResolvedValueOnce(registered);
+
+      const receipt = await send();
+      expect(h.findDocument).toHaveBeenCalledWith(registered.id, DEH1);
+      expect(h.createPolicy.mock.calls[0]![0].data).toMatchObject({
+        documentId: registered.id,
+        organizationId: DEH1,
+        assetId: ASSET_ID,
+      });
+      expect(JSON.stringify([receipt, h.enqueued, h.appended])).not.toContain(registered.id);
+      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: receipt });
+      await expect(send()).resolves.toEqual(receipt);
+      expect(assertVisible).toHaveBeenCalledWith(ASSET_ID);
+      expect(h.findDocument).toHaveBeenCalledTimes(1);
+      expect(h.createPolicy).toHaveBeenCalledTimes(1);
+      expect(h.enqueued).toHaveLength(1);
+      expect(h.appended).toHaveLength(1);
+      expect(save).toHaveBeenCalledTimes(1);
+    });
 
     const terms = createPolicySchema.parse({
       ...POLICY,
@@ -239,6 +307,8 @@ describe('InsuranceService', () => {
 
       const first = await send();
       const stored = save.mock.calls[0]![5];
+      expect(h.findDocument).not.toHaveBeenCalled();
+      expect(h.createPolicy.mock.calls[0]![0].data.documentId).toBeNull();
       expect(stored).toEqual(first);
       const { receiptProof, ...legacy } = first;
       expect(receiptProof).toMatch(/^[a-f0-9]{64}$/);
@@ -315,7 +385,12 @@ describe('InsuranceService', () => {
 
     it('raises 404 for an asset the caller cannot see', async () => {
       const h = harness({ findById: jest.fn(async () => null) });
-      await expect(run(() => h.service.recordPolicy(ASSET_ID, POLICY))).rejects.toThrow(RastaError);
+      await expect(run(() => h.service.recordPolicy(ASSET_ID, withDocument))).rejects.toMatchObject(
+        {
+          code: 'NOT_FOUND',
+        },
+      );
+      expect(h.findDocument).not.toHaveBeenCalled();
     });
   });
 

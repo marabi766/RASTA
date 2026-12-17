@@ -163,6 +163,12 @@ export class InsuranceService {
       );
     }
 
+    // Keep the document-service call outside the transaction so it holds neither lock.
+    const { documentId } = dto;
+    if (documentId !== undefined) {
+      await this.assets.assertDocumentIsTheirs(asset.organizationId, assetId, documentId);
+    }
+
     const policyId = `INS_${ulid()}`;
     const actor = getContext().userId ?? 'SYSTEM';
 
@@ -186,7 +192,7 @@ export class InsuranceService {
             insuredValueMinor: policyAmount(dto.insuredValueMinor),
             validFrom,
             validTo,
-            documentId: dto.documentId ?? null,
+            documentId: documentId ?? null,
             status: 'ACTIVE',
             // Read under the lock just taken: this owner's generation, which
             // is what decides whether the policy counts after a transfer.
