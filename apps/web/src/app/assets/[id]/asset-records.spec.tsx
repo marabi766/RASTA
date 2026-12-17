@@ -828,6 +828,74 @@ describe('fixture comparison', () => {
     expect(action).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ['35001', '۳۵٬۰۰۱ ریال', '۱ ریال افزایش'],
+    ['35000', '۳۵٬۰۰۰ ریال', 'بدون تغییر'],
+  ])(
+    'shows exact new-sale differences and requires fresh review (deductible %s)',
+    async (deductibleMinor, amount, difference) => {
+      const comparisonHref = '/assets/AST-TEST?recompare=fresh&ctx=pinned#insurance-quotes';
+      const action = jest
+        .mocked(submitInsuranceReview)
+        .mockClear()
+        .mockResolvedValueOnce({
+          kind: 'CHANGED',
+          comparisonHref,
+          repricing: {
+            sample: 'sampleA',
+            original: { premiumMinor: '9223372036854775807', deductibleMinor: '35000' },
+            fresh: { premiumMinor: '9223372036854775806', deductibleMinor },
+          },
+        });
+      const quotes = {
+        ...selectable,
+        data: {
+          ...comparison,
+          offers: {
+            ...comparison.offers,
+            sampleA: { ...comparison.offers.sampleA, deductibleMinor: '35000' },
+          },
+        },
+      };
+      const { rerender } = render(
+        <AssetRecords {...renewalProps} renewal={undefined} quotes={quotes} />,
+      );
+      const section = within(screen.getByRole('region', { name: title }));
+      fireEvent.click(section.getByRole('button'));
+      const name = 'تغییر مبالغ پیشنهادی بیمه‌گر نمونهٔ الف در همان دورهٔ پوشش';
+      const table = within(await section.findByRole('table', { name }));
+      const cells = (label: RegExp) =>
+        within(table.getByRole('row', { name: label }))
+          .getAllByRole('cell')
+          .map((cell) => cell.textContent);
+      expect(cells(/^حق بیمه/)).toEqual([
+        '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال',
+        '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال',
+        '۱ ریال کاهش',
+      ]);
+      expect(cells(/^فرانشیز/)).toEqual(['۳۵٬۰۰۰ ریال', amount, difference]);
+      expect(section.queryByText(/شرایط آزمایشی/)).toBeNull();
+      expect(section.queryByRole('button')).toBeNull();
+      expect(section.getByRole('link', { name: 'بازگشت به مقایسهٔ تازهٔ بیمه' })).toHaveAttribute(
+        'href',
+        comparisonHref,
+      );
+      rerender(
+        <AssetRecords
+          {...renewalProps}
+          renewal={undefined}
+          quotes={quotes}
+          quoteLinks={{ ...quoteLinks, requireSelection: true }}
+        />,
+      );
+      expect(section.queryByRole('table', { name })).toBeNull();
+      expect(section.queryByRole('button')).toBeNull();
+      fireEvent.click(section.getByRole('radio'));
+      expect(section.getByRole('button')).toBeEnabled();
+      expect(action).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('offers no retry link or stale form after an unverified review', async () => {
     jest.mocked(submitInsuranceReview).mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
     render(<AssetRecords {...renewalProps} renewal={undefined} quotes={selectable} />);
