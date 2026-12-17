@@ -36,6 +36,8 @@ import { RewardService } from './reward.service';
 import { rewardChangeCause } from './rule-reservation';
 
 const root = '/v1/rewards';
+const tenantA = 'ORG-ALPHA';
+const tenantB = 'ORG-BETA';
 const key = 'reward-profile-key';
 const rule = { triggerEvent: 'USAGE_RECORDED', points: 2 };
 const participation = {
@@ -61,22 +63,29 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
     if (!(error instanceof EnvValidationError)) throw error;
   }
   const revoked = new Set<string>();
+  // ADR-060: realm authority still requires a tenant role in the acting organization.
+  const adminMembership = {
+    organizationIds: [tenantA],
+    organizationRoles: [tenantA + ':OPERATOR'],
+  };
   const tokenVerifier = {
     verifyUserToken: async (sub: string) => {
-      const organizationId = sub === 'other' ? 'ORG_B' : 'ORG_A';
-      const roles =
-        sub === 'driver' || revoked.has(sub)
-          ? ['DRIVER']
-          : sub === 'auditor'
-            ? ['SYSTEM_ADMIN', 'AUDITOR']
-            : ['SYSTEM_ADMIN'];
+      const organizationId = sub === 'other' ? tenantB : tenantA;
+      const isAdmin = ['admin', 'other', 'second', 'auditor'].includes(sub) && !revoked.has(sub);
+      const tenantRole = sub === 'auditor' ? 'AUDITOR' : isAdmin ? 'OPERATOR' : 'DRIVER';
+      const membership =
+        sub === 'admin' && isAdmin
+          ? adminMembership
+          : {
+              organizationIds: [organizationId],
+              organizationRoles: [organizationId + ':' + tenantRole],
+            };
       return {
         sub,
         rastaUserId: 'USR_' + sub,
         organizationId,
-        organizationIds: [organizationId],
-        organizationRoles: roles.map((role) => organizationId + ':' + role),
-        roles,
+        ...membership,
+        roles: isAdmin ? ['SYSTEM_ADMIN'] : [],
         username: 'test',
         expiresAt: Date.now() + 60_000,
       };
@@ -245,7 +254,21 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
 
   const api = (actor: string) =>
     request.agent(app.getHttpServer()).set('Authorization', 'Bearer ' + actor);
-  return { app, api, storage, replay, run, db, tx, receipt, enqueue, store, revoked, audits };
+  return {
+    app,
+    api,
+    storage,
+    replay,
+    run,
+    db,
+    tx,
+    receipt,
+    enqueue,
+    store,
+    revoked,
+    audits,
+    adminMembership,
+  };
 }
 
 describe('reward module selection', () => {
@@ -307,11 +330,12 @@ describe('reward module selection', () => {
       .expect(401);
     await api('admin')
       .get(root + '/me')
-      .set('x-organization-id', 'ORG_B')
+      .set('x-organization-id', tenantB)
       .expect(403);
-    await api('auditor')
+    const auditor = await api('auditor')
       .get(root + '/me')
       .expect(403);
+    expect(auditor.body.code).toBe('INSUFFICIENT_ROLE');
     for (const path of ['/rules', '/participation-rules', '/recognition-rules']) {
       await api('driver')
         .get(root + path)
@@ -335,8 +359,8 @@ describe('reward module selection', () => {
     harness = await start(profile('inventory', 'rewards'));
     const { api, db, tx } = harness;
     for (const [actor, organizationId] of [
-      ['driver', 'ORG_A'],
-      ['other', 'ORG_B'],
+      ['driver', tenantA],
+      ['other', tenantB],
     ] as const) {
       db.$transaction.mockClear();
       await api(actor)
@@ -365,7 +389,7 @@ describe('reward module selection', () => {
   });
 
   describe('private reward standing', () => {
-    const owner = { organizationId: 'ORG_A', userId: 'USR_driver' };
+    const owner = { organizationId: tenantA, userId: 'USR_driver' };
     const at = new Date('2026-01-01T00:00:00Z');
     const credit = 9007199254740993n;
     const level = { id: 'RWL_test', name: 'سطح نمونه', rank: 1, minPoints: 2 };
@@ -424,10 +448,10 @@ describe('reward module selection', () => {
 
     it.each([
       ['another user balance', { ...balance, userId: 'USR_admin' }, [grant]],
-      ['another tenant balance', { ...balance, organizationId: 'ORG_B' }, [grant]],
+      ['another tenant balance', { ...balance, organizationId: tenantB }, [grant]],
       ['mixed users', balance, [grant, { ...grant, id: 'RWD_other', userId: 'USR_admin' }]],
-      ['mixed tenants', balance, [grant, { ...grant, id: 'RWD_other', organizationId: 'ORG_B' }]],
-      ['foreign level', { ...balance, level: { ...level, organizationId: 'ORG_B' } }, [grant]],
+      ['mixed tenants', balance, [grant, { ...grant, id: 'RWD_other', organizationId: tenantB }]],
+      ['foreign level', { ...balance, level: { ...level, organizationId: tenantB } }, [grant]],
       [
         'wrong global level',
         { ...balance, level: { ...level, id: 'RWL_other', organizationId: null } },
@@ -520,7 +544,7 @@ describe('reward module selection', () => {
     }
     expect(db.rewardRule.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { OR: [{ organizationId: null }, { organizationId: 'ORG_B' }] },
+        where: { OR: [{ organizationId: null }, { organizationId: tenantB }] },
       }),
     );
   });
@@ -597,15 +621,15 @@ describe('reward module selection', () => {
   }
 
   describe('reward rule visibility', () => {
-    const own = storedRule('ORG_A');
+    const own = storedRule(tenantA);
     const globalRule = { ...storedRule(null), id: 'RWR_global' };
-    const foreign = { ...storedRule('ORG_B'), id: 'RWR_private', updatedBy: 'USR_private' };
+    const foreign = { ...storedRule(tenantB), id: 'RWR_private', updatedBy: 'USR_private' };
     const unrelated = { ...globalRule, triggerEvent: 'MAINTENANCE_COMPLETED' };
     const list = (triggerEvent?: string): Promise<RewardRule[]> =>
       runWithContext(
         {
-          organizationId: 'ORG_A',
-          organizationIds: ['ORG_A'],
+          organizationId: tenantA,
+          organizationIds: [tenantA],
           userId: 'USR_admin',
           roles: ['SYSTEM_ADMIN'],
           authType: 'USER',
@@ -688,19 +712,19 @@ describe('reward module selection', () => {
         expect.objectContaining({
           where: {
             triggerEvent: rule.triggerEvent,
-            OR: [{ organizationId: null }, { organizationId: 'ORG_A' }],
+            OR: [{ organizationId: null }, { organizationId: tenantA }],
           },
         }),
       );
       expect(response.body.items).toMatchObject([
         { id: globalRule.id, organizationId: null, creditPerPointMinor: '9007199254740993' },
-        { id: own.id, organizationId: 'ORG_A', creditPerPointMinor: '9007199254740993' },
+        { id: own.id, organizationId: tenantA, creditPerPointMinor: '9007199254740993' },
       ]);
     });
   });
 
   const deactivate = { status: 'INACTIVE' } as const;
-  async function editable(organizationId: string | null = 'ORG_A') {
+  async function editable(organizationId: string | null = tenantA) {
     harness = await start(profile('rewards'), LegacyRewardService);
     const { db, api } = harness;
     db.$queryRaw.mockImplementation(() => [{ at: new Date(), id: 'RWR_1', organizationId }]);
@@ -731,7 +755,7 @@ describe('reward module selection', () => {
     expect(db.outboxMessage.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          organizationId: 'ORG_A',
+          organizationId: tenantA,
           aggregateId: 'RWR_1',
           payload: { path: ['causationId'], equals: audit.causationId },
         }),
@@ -750,7 +774,7 @@ describe('reward module selection', () => {
     ['wrong requested status', deactivate, {}, { status: 'ACTIVE' }],
     ['changed points', deactivate, { points: 100 }, {}],
     ['changed money', deactivate, { creditPerPointMinor: '9007199254740992' }, {}],
-    ['changed scope', deactivate, { organizationId: 'ORG_B' }, {}],
+    ['changed scope', deactivate, { organizationId: tenantB }, {}],
     ['changed condition', deactivate, { condition: { private: 'hidden' } }, {}],
     ['wrong label', { label: 'درخواست' }, {}, { label: 'hidden' }],
     ['altered line endings', { label: 'الف\r\nدوم' }, {}, { label: 'الف\nدوم' }],
@@ -873,13 +897,13 @@ describe('reward module selection', () => {
     await patch('admin', key, 'RWR_2').send(deactivate).expect(409);
     await patch('second').send(deactivate).expect(409);
     db.$queryRaw.mockImplementation((sql: TemplateStringsArray, ...values: unknown[]) =>
-      sql.join('').includes('FROM reward_rule') && values.includes('ORG_B')
+      sql.join('').includes('FROM reward_rule') && values.includes(tenantB)
         ? []
         : [{ at: new Date() }],
     );
     await patch('other').send(deactivate).expect(404);
-    expect(db.$queryRaw.mock.calls.at(-1)?.slice(1)).toEqual([row.id, 'ORG_B']);
-    db.rewardRule.findFirst.mockResolvedValueOnce({ ...row, organizationId: 'ORG_B' });
+    expect(db.$queryRaw.mock.calls.at(-1)?.slice(1)).toEqual([row.id, tenantB]);
+    db.rewardRule.findFirst.mockResolvedValueOnce({ ...row, organizationId: tenantB });
     await patch().send(deactivate).expect(409);
     run.mockClear();
     await patch('driver').send(deactivate).expect(403);
@@ -913,7 +937,7 @@ describe('reward module selection', () => {
     const created = await api('admin')
       .post(root + '/rules')
       .set('Idempotency-Key', key)
-      .send({ ...paid, organizationId: platform ? undefined : 'ORG_A' })
+      .send({ ...paid, organizationId: platform ? undefined : tenantA })
       .expect(201);
     const path = root + '/rules/' + created.body.id;
     const patch = (actor = 'admin', token = key, target = path) =>
@@ -943,7 +967,7 @@ describe('reward module selection', () => {
     expect(db.outboxMessage.findMany).toHaveBeenLastCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
-          organizationId: 'ORG_A',
+          organizationId: tenantA,
           aggregateId: first.body.id,
           payload: { path: ['causationId'], equals: audit.payload.causationId },
         }),
@@ -976,7 +1000,7 @@ describe('reward module selection', () => {
     await patch('other').send(a).expect(404);
     db.rewardRule.findFirst.mockResolvedValueOnce({
       ...(await db.rewardRule.findUnique()),
-      organizationId: 'ORG_B',
+      organizationId: tenantB,
     });
     await patch().send(a).expect(409);
     expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
@@ -986,7 +1010,7 @@ describe('reward module selection', () => {
     const { patch, a, db, audit, first, record } = await patchFixture();
     for (const change of [
       { causationId: 'wrong' },
-      { tenantId: 'ORG_B' },
+      { tenantId: tenantB },
       { payload: { ...audit.payload.payload, changedBy: 'USR_other' } },
       {
         payload: {
@@ -1016,6 +1040,38 @@ describe('reward module selection', () => {
     expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['missing membership', [], [tenantA + ':OPERATOR']],
+    ['missing tenant role', [tenantA], []],
+    ['global role as tenant role', [tenantA], [tenantA + ':SYSTEM_ADMIN']],
+    ['role in another tenant only', [tenantA, tenantB], [tenantB + ':OPERATOR']],
+  ] as const)(
+    'denies a global admin with %s before reads or PATCH replay',
+    async (_, ids, roles) => {
+      const { api, adminMembership, patch, a, storage, db, replay, run, enqueue } =
+        await patchFixture();
+      adminMembership.organizationIds = [...ids];
+      adminMembership.organizationRoles = [...roles];
+      storage.mockClear();
+      db.$transaction.mockClear();
+      replay.mockClear();
+      run.mockClear();
+      enqueue.mockClear();
+      const read = await api('admin')
+        .get(root + '/rules')
+        .expect(403);
+      const retry = await patch().send(a).expect(403);
+      expect(read.body.code).toBe('TENANT_MISMATCH');
+      expect(retry.body.code).toBe('TENANT_MISMATCH');
+      expect(storage).not.toHaveBeenCalled();
+      expect(db.$transaction).not.toHaveBeenCalled();
+      expect(replay).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('checks revoked access, auditor status and award availability before PATCH replay', async () => {
     const { patch, a, app, run, revoked, db } = await patchFixture();
     run.mockClear();
@@ -1032,10 +1088,10 @@ describe('reward module selection', () => {
   const condition = { field: 'hours', op: 'gte', value: '7.5' };
   it.each([
     ['lock', { id: 'RWR_other' }],
-    ['lock', { organizationId: 'ORG_B' }],
+    ['lock', { organizationId: tenantB }],
     ['read', { id: 'RWR_other' }],
     ['read', { organizationId: null }],
-    ['read', { organizationId: 'ORG_B' }],
+    ['read', { organizationId: tenantB }],
   ] as const)('rejects a mismatched %s (%j) before updating the rule', async (source, change) => {
     const { row, patch, db, enqueue, receipt } = await editable();
     if (source === 'lock') {
@@ -1058,7 +1114,7 @@ describe('reward module selection', () => {
       ['id', { id: 'RWR_other' }],
       ['tenant', { organizationId: 'ORG-B' }],
       ['widened scope', { organizationId: null }],
-      ['narrowed scope', { organizationId: 'ORG_A' }, true],
+      ['narrowed scope', { organizationId: tenantA }, true],
       ['trigger', { triggerEvent: 'OTHER_EVENT' }],
       ['type', { rewardType: 'CASHBACK' }],
       ['condition', { condition: { ...condition, value: '8' } }],
@@ -1089,10 +1145,10 @@ describe('reward module selection', () => {
       'rolls back substituted %s before publication and permits retry',
       async (_, change, platform = false) => {
         const editing =
-          operation === 'update' ? await editable(platform ? null : 'ORG_A') : undefined;
+          operation === 'update' ? await editable(platform ? null : tenantA) : undefined;
         harness = editing ?? (await start(profile('rewards'), LegacyRewardService));
         const { api, db, tx, enqueue, receipt } = harness;
-        const organizationId = platform ? null : editing ? 'ORG_A' : 'ORG-A';
+        const organizationId = platform ? null : editing ? tenantA : 'ORG-A';
         const send = () =>
           editing
             ? editing.patch().send({ label: 'تازه' })
@@ -1152,7 +1208,7 @@ describe('reward module selection', () => {
         };
         expect(retry.body).toMatchObject({ ...terms, updatedBy: 'USR_admin' });
         expect(enqueue.mock.calls[0][1]).toMatchObject({
-          organizationId: organizationId ?? 'ORG_A',
+          organizationId: organizationId ?? tenantA,
           aggregateId: retry.body.id,
           payload: { ruleId: retry.body.id, changedBy: 'USR_admin', after: terms },
         });
@@ -1181,7 +1237,7 @@ describe('reward module selection', () => {
       false,
     ],
     ['/rules', paid, 'rewardRule', { creditPerPointMinor: '999' }, false],
-    ['/rules', paid, 'rewardRule', { organizationId: 'ORG_B' }, true],
+    ['/rules', paid, 'rewardRule', { organizationId: tenantB }, true],
     [
       '/rules',
       { ...rule, condition },
@@ -1222,7 +1278,7 @@ describe('reward module selection', () => {
       expect(db.idempotencyKey.findUnique).toHaveBeenCalledWith({
         where: {
           organizationId_endpoint_key: {
-            organizationId: 'ORG_A',
+            organizationId: tenantA,
             endpoint: 'POST ' + root + path,
             key,
           },
@@ -1274,9 +1330,9 @@ describe('reward module selection', () => {
       record.responseBody = first.body;
       await post('second').send(body).expect(409);
       await post('driver').send(body).expect(403);
-      record.organizationId = 'ORG_B';
+      record.organizationId = tenantB;
       await post().send(body).expect(409);
-      record.organizationId = 'ORG_A';
+      record.organizationId = tenantA;
       db[table].findUnique.mockResolvedValueOnce({ ...row, createdBy: 'another' });
       await post().send(body).expect(409);
       db[table].findUnique.mockResolvedValueOnce(null);
