@@ -2340,11 +2340,14 @@ describe('buyer quotation review', () => {
   describe('opened quotation comparison', () => {
     const quality = { ...rfq.criteria[0]!, weightBp: 5000 };
     const delivery = { ...quality, code: 'DELIVERY', label: 'زمان تحویل' };
+    // Seven units at the first bid's price reach the exact signed 64-bit rial limit.
+    const source = { ...openedRfq, totalQuantity: 7, criteria: [quality, delivery] };
     const items = [
       {
         ...bid,
         content: {
           ...bid.content,
+          unitPriceMinor: '1317624576693539401',
           answers: [...bid.content.answers, { criterionCode: delivery.code, answer: 'سه روز' }],
         },
       },
@@ -2353,7 +2356,7 @@ describe('buyer quotation review', () => {
         quotationId: 'QOT-2',
         supplierOrganizationId: 'ORG-C',
         content: {
-          unitPriceMinor: '12345',
+          unitPriceMinor: bid.content.unitPriceMinor,
           answers: [
             { criterionCode: delivery.code, answer: 'پنج روز' },
             { criterionCode: quality.code, answer: 'second-quality' },
@@ -2361,10 +2364,14 @@ describe('buyer quotation review', () => {
         },
       },
     ];
-    const source = { ...openedRfq, criteria: [quality, delivery] };
-    const competingContent = /مقایسه پیشنهادها|QOT-2|second-quality|پنج روز|۱۲٬۳۴۵|12345|ORG-C/;
+    function expectNoComparison(html: string): void {
+      expect(html).not.toMatch(/مقایسه پیشنهادها|قیمت کل|QOT-2|second-quality|پنج روز|ORG-C/);
+      expect(html).not.toMatch(/۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳|9007199254740993/);
+      expect(html).not.toMatch(/۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷|9223372036854775807/);
+      expect(html).not.toMatch(/۶۳٬۰۵۰٬۳۹۴٬۷۸۳٬۱۸۶٬۹۵۱|63050394783186951/);
+    }
 
-    it('aligns answers by code in the original quotation columns with only the audited reads', async () => {
+    it('aligns exact published-quantity totals and answers by bid with only the audited reads', async () => {
       answer(source);
       answer({ ...review, count: items.length, items });
       const html = await detail(query());
@@ -2384,24 +2391,43 @@ describe('buyer quotation review', () => {
       );
       expect(rows).toEqual([
         ['شناسه پیشنهاد', 'QOT-1', 'QOT-2'],
-        ['قیمت واحد', '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال', '۱۲٬۳۴۵ ریال'],
+        ['قیمت واحد', '۱٬۳۱۷٬۶۲۴٬۵۷۶٬۶۹۳٬۵۳۹٬۴۰۱ ریال', '۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال'],
+        ['قیمت کل', '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال', '۶۳٬۰۵۰٬۳۹۴٬۷۸۳٬۱۸۶٬۹۵۱ ریال'],
         ['کیفیت کالاQUALITY', '&lt;private-answer&gt;', 'second-quality'],
         ['زمان تحویلDELIVERY', 'سه روز', 'پنج روز'],
       ]);
     });
 
+    it.each(['1317624576693539402', '9223372036854775808', '0', '-1'])(
+      'withholds both bids when a unit price or its total is out of range (%s)',
+      async (unitPriceMinor) => {
+        const invalid = { ...items[0]!, content: { ...items[0]!.content, unitPriceMinor } };
+        answer(source);
+        answer({ ...review, count: 2, items: [invalid, items[1]] });
+        const html = await detail(query());
+        expect(html).toContain('بررسی پیشنهادها ممکن نشد');
+        expectNoComparison(html);
+        expect(html).not.toMatch(/QOT-1|private-answer|private-note/);
+      },
+    );
+
     it('ignores embedded bids until the buyer explicitly requests review', async () => {
       answer({ ...source, quotations: items });
-      expect(await detail()).not.toMatch(competingContent);
+      expectNoComparison(await detail());
       expect(gateway).toHaveBeenCalledTimes(1);
     });
 
     it('shows only receipts for two sealed bids', async () => {
-      answer({ ...rfq, quotations: items });
+      answer({
+        ...rfq,
+        totalQuantity: source.totalQuantity,
+        criteria: source.criteria,
+        quotations: items,
+      });
       answer({ ...review, opened: false, count: 2, items: [{ receivedAt }, { receivedAt }] });
       const html = await detail(query());
       expect(html).toContain('زمان دریافت پیشنهاد');
-      expect(html).not.toMatch(competingContent);
+      expectNoComparison(html);
       expect(gateway).toHaveBeenCalledTimes(2);
     });
 
@@ -2410,7 +2436,7 @@ describe('buyer quotation review', () => {
       answer({ ...source, quotations: items });
       answerNoQuotation();
       const html = await detail({ ...query(), ctx: pageContext(supplier), side: 'SUPPLIER' });
-      expect(html).not.toMatch(competingContent);
+      expectNoComparison(html);
       expectSupplierDetailReads(0);
     });
 
@@ -2420,7 +2446,7 @@ describe('buyer quotation review', () => {
       answer({ ...source, quotations: items });
       const html = await detail({ ...query(), ctx: pageContext(foreign) });
       expect(html).toContain('استعلام یافت نشد');
-      expect(html).not.toMatch(competingContent);
+      expectNoComparison(html);
       expect(gateway).toHaveBeenCalledTimes(1);
     });
   });
