@@ -158,20 +158,22 @@ const SHORTCUT_SIDE: Partial<Record<OrderCommand, OrderListRole>> = {
   CONFIRM_RECEIPT: 'BUYER',
 };
 
-function PickingList({
+function OrderItems({
   lines,
   titleId,
+  forReceipt,
 }: {
   lines: Order['lines'];
   titleId: string;
+  forReceipt: boolean;
 }): React.JSX.Element {
   return (
-    <details className="mt-3 rounded-md border border-border px-3 text-sm">
+    <details open={forReceipt} className="mt-3 rounded-md border border-border px-3 text-sm">
       <summary
         className="cursor-pointer py-3 font-medium text-accent-on-surface"
         aria-describedby={titleId}
       >
-        فهرست اقلام برای ارسال
+        {forReceipt ? 'مقایسهٔ اقلام دریافتی با سفارش' : 'فهرست اقلام برای ارسال'}
       </summary>
       <ul>
         {lines.map((line) => (
@@ -214,8 +216,22 @@ function OrderRow({
   const offered = order.availableActions.filter((command) =>
     mayOffer(demoMode, MONEY_EFFECTS.order[command]),
   );
-  const shortcuts = offered.filter((command) => SHORTCUT_SIDE[command] === role);
-  const others = offered.filter((command) => SHORTCUT_SIDE[command] === undefined);
+  const shortcuts = offered.filter(
+    (command) =>
+      SHORTCUT_SIDE[command] === role &&
+      (command !== 'CONFIRM_RECEIPT' ||
+        (order.status === 'AWAITING_RECEIPT_CONFIRMATION' &&
+          order.openDisputeId === null &&
+          order.receiptConfirmedAt === null)),
+  );
+  const forReceipt = shortcuts.includes('CONFIRM_RECEIPT');
+  const canDispute = forReceipt && offered.includes('RAISE_DISPUTE');
+  if (canDispute) shortcuts.push('RAISE_DISPUTE');
+  const others = offered.filter((command) =>
+    command === 'RAISE_DISPUTE'
+      ? role === 'BUYER' && !canDispute
+      : SHORTCUT_SIDE[command] === undefined,
+  );
 
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
@@ -235,7 +251,15 @@ function OrderRow({
         {toPersianDigits(String(order.lines.length))} قلم · ثبت در{' '}
         {formatJalaliDateLong(order.createdAt)}
       </p>
-      {shortcuts.includes('FULFILL') ? <PickingList lines={order.lines} titleId={titleId} /> : null}
+      {forReceipt || shortcuts.includes('FULFILL') ? (
+        <OrderItems lines={order.lines} titleId={titleId} forReceipt={forReceipt} />
+      ) : null}
+      {forReceipt ? (
+        <p className="mt-2 text-sm text-content-muted">
+          پیش از تأیید دریافت، کالاها و تعداد آن‌ها را با سفارش مقایسه کنید.
+          {canDispute ? ' اگر سفارش نرسیده یا مغایرتی دارد، اختلاف ثبت کنید.' : null}
+        </p>
+      ) : null}
       {shortcuts.length > 0 ? (
         // Full navigation lets the detail route recheck actions and disclosure before rendering a form.
         <div className="mt-3 flex flex-wrap gap-2">
