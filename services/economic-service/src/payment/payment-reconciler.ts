@@ -13,6 +13,7 @@ import {
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import type { PaymentIntent } from '../generated/prisma';
+import { isMockReference } from './mock.provider';
 import { matchesPaymentWallet, matchesSimulatedProvider, sameRefundTarget } from './payment-replay';
 import type { PaymentProvider } from './provider';
 import { simulatedRefundStatus } from './refund-evidence';
@@ -150,7 +151,7 @@ export class PaymentReconciler {
     if (!matchesSimulatedProvider(intent, this.provider)) {
       return this.giveUp(task, 'PROVIDER_MISMATCH', intent.failureReason, intent);
     }
-    if (intent.amountMinor <= 0n) {
+    if (intent.amountMinor <= 0n || !isMockReference(intent.id, intent.providerReference)) {
       return this.giveUp(task, 'INTENT_MISMATCH', intent.failureReason, intent);
     }
 
@@ -164,7 +165,7 @@ export class PaymentReconciler {
       if (!wallet || !matchesPaymentWallet(intent, wallet)) {
         return this.giveUp(task, 'WALLET_MISMATCH', intent.failureReason, intent);
       }
-      const reply = await this.ask(task, intent);
+      const reply = await this.ask(task, intent, intent.providerReference);
       if (reply === 'PROVIDER_MISMATCH') {
         return this.giveUp(task, reply, intent.failureReason, intent);
       }
@@ -236,9 +237,9 @@ export class PaymentReconciler {
   private async ask(
     task: ClaimedTask,
     intent: PaymentIntent,
+    providerReference: string,
   ): Promise<ProviderRefundAnswer | 'PROVIDER_MISMATCH'> {
     const paymentIntentId = intent.id;
-    const providerReference = intent.providerReference ?? intent.id;
     const idempotencyKey = attemptKeyOf(intent, task.kind);
     try {
       const said = await workerOperation(() =>

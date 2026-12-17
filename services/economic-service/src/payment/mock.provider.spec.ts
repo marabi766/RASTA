@@ -141,6 +141,51 @@ describe('refund', () => {
     reason: 'cancelled',
   };
 
+  it('rejects a crossed reference before capture, refund and cached refund replay', async () => {
+    const mock = new MockPaymentProvider();
+    const { providerReference } = await mock.authorize(authorizeRequest);
+    const genuine = { ...refundRequest, providerReference };
+    const crossed = { ...genuine, paymentIntentId: 'PAY_2' };
+    const error = { code: 'INTERNAL_ERROR' };
+    await expect(mock.capture(crossed)).rejects.toMatchObject(error);
+    expect(await mock.getStatus(providerReference)).toBe('AUTHORIZED');
+    await mock.capture(genuine);
+    await expect(mock.refund(crossed)).rejects.toMatchObject(error);
+    expect(await mock.getStatus(providerReference)).toBe('CAPTURED');
+    await expect(mock.refund(genuine)).resolves.toMatchObject({ outcome: 'REFUNDED' });
+    await expect(mock.refund(crossed)).rejects.toMatchObject(error);
+  });
+
+  it.each([
+    'PAY_1',
+    'mock_PAY_10',
+    'mock_PAY_1_',
+    'mock_PAY_1_fail-refund:OTHER',
+    'mock_PAY_1_fail-refund:NOT_PERMITTED,fail-refund:NOT_PERMITTED',
+    'mock_PAY_1_lose-refund:ISSUER_TIMEOUT,fail-refund:NOT_PERMITTED',
+  ])(
+    'rejects noncanonical refund reference %# without changing state',
+    async (providerReference) => {
+      const mock = new MockPaymentProvider();
+      await expect(mock.refund({ ...refundRequest, providerReference })).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(await mock.getStatus(providerReference)).toBe('UNKNOWN');
+    },
+  );
+
+  it.each(['capture', 'refund'] as const)(
+    'checks the reference after the %s delay',
+    async (method) => {
+      const mock = new MockPaymentProvider();
+      const request = { ...refundRequest };
+      const pending = mock[method](request);
+      request.providerReference = 'mock_PAY_2';
+      await expect(pending).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(await mock.getStatus(request.providerReference)).toBe('UNKNOWN');
+    },
+  );
+
   it('refunds a captured payment', async () => {
     const result = await provider.refund(refundRequest);
     expect(result.outcome).toBe('REFUNDED');
@@ -148,7 +193,11 @@ describe('refund', () => {
 
   it('answers a repeated refund with the same key as the first time, and moves nothing again', async () => {
     const fresh = new MockPaymentProvider();
-    const request = { ...refundRequest, providerReference: 'mock_PAY_DEDUPE' };
+    const request = {
+      ...refundRequest,
+      paymentIntentId: 'PAY_DEDUPE',
+      providerReference: 'mock_PAY_DEDUPE',
+    };
     expect(await fresh.refund(request)).toMatchObject({ outcome: 'REFUNDED' });
     expect(await fresh.refund(request)).toMatchObject({ outcome: 'REFUNDED' });
     expect(await fresh.getStatus('mock_PAY_DEDUPE')).toBe('REFUNDED');
@@ -156,7 +205,11 @@ describe('refund', () => {
 
   it('refuses a second refund of one reference under another key', async () => {
     const fresh = new MockPaymentProvider();
-    const request = { ...refundRequest, providerReference: 'mock_PAY_TWICE' };
+    const request = {
+      ...refundRequest,
+      paymentIntentId: 'PAY_TWICE',
+      providerReference: 'mock_PAY_TWICE',
+    };
     expect((await fresh.refund(request)).outcome).toBe('REFUNDED');
     expect(await fresh.refund({ ...request, idempotencyKey: 'another-key:refund' })).toMatchObject({
       outcome: 'FAILED',
@@ -166,7 +219,11 @@ describe('refund', () => {
 
   it('replays a refused refund as refused', async () => {
     const fresh = new MockPaymentProvider();
-    const request = { ...refundRequest, providerReference: 'mock_PAY_2_fail-refund:NOT_PERMITTED' };
+    const request = {
+      ...refundRequest,
+      paymentIntentId: 'PAY_2',
+      providerReference: 'mock_PAY_2_fail-refund:NOT_PERMITTED',
+    };
     expect((await fresh.refund(request)).outcome).toBe('FAILED');
     expect(await fresh.refund(request)).toMatchObject({
       outcome: 'FAILED',

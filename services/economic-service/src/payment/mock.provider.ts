@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
 import type {
   AuthorizeRequest,
   AuthorizeResult,
@@ -124,6 +125,9 @@ export class MockPaymentProvider implements PaymentProvider {
 
   async capture(request: CaptureRequest): Promise<CaptureResult> {
     await this.delay();
+    if (!isMockReference(request.paymentIntentId, request.providerReference)) {
+      throw RastaError.internal('Inconsistent mock payment reference');
+    }
 
     // The directive travelled on the authorize call, so it is recovered from
     // the reference the mock issued. Keeping the two calls' behaviour
@@ -155,6 +159,9 @@ export class MockPaymentProvider implements PaymentProvider {
    */
   async refund(request: RefundRequest): Promise<RefundResult> {
     await this.delay();
+    if (!isMockReference(request.paymentIntentId, request.providerReference)) {
+      throw RastaError.internal('Inconsistent mock payment reference');
+    }
 
     const dedupeKey = refundKey(request);
     const replayed = this.refunds.get(dedupeKey);
@@ -262,6 +269,23 @@ export function mockAuthorizationTerms(
   const providerReference =
     carried.length === 0 ? plain : mockReferenceWithDirective(paymentIntentId, carried.join(','));
   return { providerReference, failureCode };
+}
+
+// Refunds have no original instrument. Round-trip only the suffix through
+// the issuer so arbitrary text, repeated directives and partial IDs fail closed.
+export function isMockReference(
+  paymentIntentId: string,
+  reference: string | null,
+): reference is string {
+  if (!paymentIntentId || typeof reference !== 'string') return false;
+  const plain = mockAuthorizationTerms(paymentIntentId).providerReference;
+  if (reference === plain) return true;
+  const prefix = plain + '_';
+  return (
+    reference.startsWith(prefix) &&
+    mockAuthorizationTerms(paymentIntentId, reference.slice(prefix.length)).providerReference ===
+      reference
+  );
 }
 
 /**

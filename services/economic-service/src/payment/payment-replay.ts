@@ -12,7 +12,7 @@ import { ECONOMIC_RECORDED_SOURCE_TYPES } from '../transaction/recorded-sources'
 import { isConsistent, type Balances } from '../wallet/balances';
 import { WALLET_BALANCE_LIMIT } from '../wallet/wallet.repository';
 import type { TopUpDto } from './dto';
-import { MOCK_DIRECTIVE_CODES, UNSUPPORTED } from './mock.provider';
+import { isMockReference, MOCK_DIRECTIVE_CODES, UNSUPPORTED } from './mock.provider';
 import type { RefundResultView, TopUpResult } from './payment.service';
 import type { PaymentProvider } from './provider';
 
@@ -121,6 +121,7 @@ export function sameRefundTarget(row: PaymentIntent, expected: PaymentIntent): b
     row.amountMinor === expected.amountMinor &&
     row.transactionId === expected.transactionId &&
     row.idempotencyKey === expected.idempotencyKey &&
+    isMockReference(row.id, row.providerReference) &&
     row.providerReference === expected.providerReference &&
     row.provider === expected.provider &&
     row.simulated === expected.simulated

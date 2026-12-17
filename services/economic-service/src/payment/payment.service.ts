@@ -27,6 +27,7 @@ import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import {
   MOCK_DIRECTIVE_CODES,
   MOCK_PROVIDER_NAME,
+  isMockReference,
   mockAuthorizationTerms,
   UNSUPPORTED,
 } from './mock.provider';
@@ -181,8 +182,10 @@ export class PaymentService {
     });
     // The intent identifies the previous attempt. Its terms must still agree
     // with the independent request and the caller's own wallet.
+    const intentId = existing?.id ?? `${ID_PREFIXES.payment}_${ulid()}`;
     const target: CaptureTarget = {
-      intentId: existing?.id ?? `${ID_PREFIXES.payment}_${ulid()}`,
+      intentId,
+      providerReference: mockAuthorizationTerms(intentId, dto.instrument).providerReference,
       organizationId,
       walletId,
       ledgerAccountId: wallet.ledgerAccountId,
@@ -200,7 +203,6 @@ export class PaymentService {
     // then cannot record left the provider CAPTURED over an intent that was
     // not. Under the wallet's row lock, so two concurrent top-ups each count
     // the other: intents still CREATED or AUTHORIZED are money on its way in.
-    const { intentId } = target;
     await this.prisma.transaction(async (tx) => {
       const locked = await this.lockCaptureWallet(tx, target);
 
@@ -234,7 +236,6 @@ export class PaymentService {
     this.assertTopUpProvider();
     // Bind both outcomes to the reservation before a reply can release it
     // or supply the reference for capture and any later compensation.
-    const expectedReference = mockAuthorizationTerms(intentId, dto.instrument).providerReference;
     const authorizationReply = await this.provider.authorize({
       paymentIntentId: intentId,
       organizationId,
@@ -246,7 +247,7 @@ export class PaymentService {
 
     this.assertTopUpProvider();
     const authorized = simulatedAuthorization.safeParse(authorizationReply);
-    if (!authorized.success || authorized.data.providerReference !== expectedReference) {
+    if (!authorized.success || authorized.data.providerReference !== target.providerReference) {
       throw RastaError.internal('Inconsistent authorization response');
     }
     const authorization = authorized.data;
@@ -333,16 +334,9 @@ export class PaymentService {
       );
     }
 
-    const confirmed = { ...target, providerReference: capture.providerReference };
-    const recorded = await this.recordCaptureOrFindIt(confirmed, actor, answer);
+    const recorded = await this.recordCaptureOrFindIt(target, actor, answer);
     if (recorded.captured) return recorded.captured;
-    return this.returnUncreditedCapture(
-      confirmed,
-      authorization.providerReference,
-      dto.idempotencyKey,
-      recorded.cause,
-      answer,
-    );
+    return this.returnUncreditedCapture(target, recorded.cause, answer);
   }
 
   /**
@@ -353,7 +347,7 @@ export class PaymentService {
    * can commit and the connection drop before the acknowledgement arrives.
    * Refunding the provider then left a credited wallet over a returned
    * charge. So the intent is read again in a fresh query: CAPTURED means the
-   * write happened and its result is rebuilt; still not captured, with no
+   * write happened and its result is rebuilt; still AUTHORIZED, with no
    * top-up transaction for it, is the only state that may be compensated.
    * When even the re-read fails, the outcome is unknown and nothing is
    * compensated. The caller retains the key until the outcome is known.
@@ -423,6 +417,7 @@ export class PaymentService {
     return this.prisma.transaction(async (tx) => {
       const row = await this.lockCaptureIntent(tx, target);
       if (row.status === 'CAPTURED') return this.capturedView(tx, row, target);
+      if (row.status !== 'AUTHORIZED') throw RastaError.internal('Inconsistent payment recovery');
       const transaction = await tx.transaction.findFirst({
         where: {
           organizationId,
@@ -452,7 +447,7 @@ export class PaymentService {
       intent.amountMinor !== target.amountMinor ||
       intent.currency !== target.currency ||
       !matchesSimulatedProvider(intent, this.provider) ||
-      (target.providerReference !== undefined &&
+      ((intent.status === 'AUTHORIZED' || intent.status === 'CAPTURED') &&
         intent.providerReference !== target.providerReference)
     ) {
       throw RastaError.internal('Inconsistent payment replay');
@@ -688,9 +683,15 @@ export class PaymentService {
    *     and fails the intent or makes it creditable.
    */
   private async returnUncreditedCapture(
-    { intentId, walletId, organizationId, amountMinor, currency }: CaptureTarget,
-    providerReference: string,
-    idempotencyKey: string,
+    {
+      intentId,
+      walletId,
+      organizationId,
+      amountMinor,
+      currency,
+      providerReference,
+      idempotencyKey,
+    }: CaptureTarget,
     cause: unknown,
     answer: IdempotentAnswer<TopUpResult> | undefined,
   ): Promise<TopUpResult> {
@@ -1062,7 +1063,12 @@ export class PaymentService {
       throw RastaError.invalidStateTransition('PaymentIntent', intent.status, 'REFUNDED');
     }
 
-    if (!matchesSimulatedProvider(intent, this.provider) || intent.amountMinor <= 0n) {
+    const providerReference = intent.providerReference;
+    if (
+      !matchesSimulatedProvider(intent, this.provider) ||
+      intent.amountMinor <= 0n ||
+      !isMockReference(intent.id, providerReference)
+    ) {
       throw RastaError.internal('Inconsistent refund target');
     }
 
@@ -1151,7 +1157,7 @@ export class PaymentService {
       try {
         providerResult = await this.requestRefund({
           paymentIntentId: intentId,
-          providerReference: requested.row.providerReference ?? intentId,
+          providerReference,
           amountMinor: requested.row.amountMinor,
           currency: requested.row.currency,
           idempotencyKey: refundAttemptKey(requested.row),
@@ -1893,7 +1899,7 @@ function topUpTransactionOf(intent: PaymentIntent): string {
 
 /** The intent a capture is written for. */
 interface CaptureTarget {
-  providerReference?: string;
+  providerReference: string;
   recovering: boolean;
   requestHash: string;
   idempotencyKey: string;

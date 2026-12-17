@@ -113,6 +113,7 @@ describe('PaymentReconciliationSweeper', () => {
               paymentIntent: {
                 findUnique: async () => ({
                   id: 'PAY_T0',
+                  providerReference: 'mock_PAY_T0',
                   walletId: 'sample-wallet',
                   currency: 'IRR',
                   amountMinor: 100n,

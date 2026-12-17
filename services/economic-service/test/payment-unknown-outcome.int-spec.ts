@@ -725,7 +725,7 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       await cleanup(prisma, [organizationId]);
     });
 
-    it('asks the provider under the intent id when no provider reference was recorded', async () => {
+    it('refuses a refund before calling the provider when the reference is missing', async () => {
       const organizationId = `${org.c}-R2-NOREF`;
       const { result } = await topUp(organizationId, 240n, `R2NOREF-${ulid()}`);
       await plantPaymentIntent(
@@ -734,10 +734,10 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       );
       const refund = jest.spyOn(provider, 'refund');
 
-      await refundBy(organizationId, result.paymentIntentId);
-      expect(refund).toHaveBeenCalledWith(
-        expect.objectContaining({ providerReference: result.paymentIntentId }),
-      );
+      await expect(refundBy(organizationId, result.paymentIntentId)).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(refund).not.toHaveBeenCalled();
 
       await cleanup(prisma, [organizationId]);
     });

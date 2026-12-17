@@ -60,6 +60,9 @@ const reasons: Partial<Record<(typeof states)[number], string>> = {
 function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
   const intent = {
     id: 'sample-intent',
+    ...(status === 'AUTHORIZED' || status === 'CAPTURED'
+      ? { providerReference: 'mock_sample-intent' }
+      : {}),
     organizationId,
     walletId,
     idempotencyKey: key,
@@ -318,6 +321,58 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
       expect(f.lock).not.toHaveBeenCalled();
     },
   );
+
+  it.each(['AUTHORIZED', 'CAPTURED'] as const)(
+    'rejects missing or crossed references on %s',
+    async (status) => {
+      for (const providerReference of [
+        null,
+        'mock_other',
+        'mock_sample-intent_fail-refund:NOT_PERMITTED',
+      ]) {
+        const f = retry(claim, status);
+        Object.assign(f.intent, { providerReference });
+        await rejected(f);
+        expect(f.lockIntent).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(['AUTHORIZED', 'CAPTURED'] as const)(
+    'rechecks the exact %s reference under lock',
+    async (status) => {
+      const f = retry(claim, status);
+      f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValue({
+        ...f.intent,
+        providerReference: 'mock_sample-intent_fail-refund:NOT_PERMITTED',
+      });
+      await rejected(f);
+      expect(f.lock).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a crossed reference on the locked read after an ambiguous capture write', async () => {
+    const f = retry(claim, 'AUTHORIZED');
+    f.tx.paymentIntent.findUniqueOrThrow
+      .mockRejectedValueOnce(new Error('connection lost'))
+      .mockResolvedValueOnce({ ...f.intent, providerReference: 'mock_other' });
+    await rejected(f);
+    expect(f.lockIntent).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers once with the exact reference issued for the original instrument', async () => {
+    const f = retry(claim, 'AUTHORIZED');
+    const instrument = 'fail-refund:NOT_PERMITTED';
+    f.intent.requestHash = topUpRequestHash(walletId, 2500n, 'IRR', instrument);
+    f.intent.providerReference = 'mock_sample-intent_fail-refund:NOT_PERMITTED';
+    const request = () => f.request(creator, '2500', instrument);
+    const result = await request();
+    expect(result.status).toBe('CAPTURED');
+    await expect(request()).resolves.toStrictEqual(result);
+    expect(f.credit).toHaveBeenCalledTimes(1);
+    expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
+    expect(f.provider.capture).not.toHaveBeenCalled();
+  });
 
   it('refuses a capture whose recovery marker changed under lock', async () => {
     const f = retry(claim, 'AUTHORIZED');
@@ -628,7 +683,7 @@ it('binds a captured top-up to its original balances across later wallet activit
   expect(f.provider.capture).not.toHaveBeenCalled();
 });
 
-const simulated = { simulated: true, providerReference: 'sample-reference' };
+const simulated = { simulated: true, providerReference: 'mock_sample-intent' };
 
 function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   const f = retry('purged', 'CAPTURED');
@@ -817,10 +872,13 @@ it.each([{ name: 'substitute' }, { simulated: false }, { simulated: 'true' }])(
   },
 );
 
-it('checks the locked authorization reference before credit or compensation', async () => {
+it.each([
+  { providerReference: 'different-reference' },
+  { status: 'CREATED', providerReference: null },
+])('checks the locked authorization reference before credit or compensation %#', async (change) => {
   const f = freshTopUp();
   f.provider.capture.mockImplementationOnce(async () => {
-    Object.assign(f.intent, { providerReference: 'different-reference' });
+    Object.assign(f.intent, change);
     return { ...simulated, providerReference: `mock_${f.intent.id}`, outcome: 'CAPTURED' };
   });
   await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
@@ -1156,6 +1214,16 @@ function recovery(kind: ClaimedTask['kind'] = 'REFUND') {
 }
 
 describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (kind) => {
+  it.each([null, 'mock_other'])(
+    'escalates an invalid reference before lookup %#',
+    async (providerReference) => {
+      const f = recovery(kind);
+      Object.assign(f.intent, { providerReference });
+      await f.escalated('INTENT_MISMATCH');
+      expect(f.getRefundStatus).not.toHaveBeenCalled();
+    },
+  );
+
   const otherKey = kind === 'REFUND' ? `${key}:uncredited` : `${key}:refund`;
   it('keeps a second attempt on an already refunded reference unresolved', async () => {
     const f = recovery(kind);
@@ -1399,6 +1467,44 @@ describe('refund journal evidence', () => {
 });
 
 describe('refund identity', () => {
+  it.each([null, 'sample-intent', 'mock_other', 'mock_sample-intent_extra'])(
+    'blocks invalid references before holding money or asking the provider %#',
+    async (providerReference) => {
+      const f = refundRetry('REFUNDED');
+      Object.assign(f.intent, { providerReference });
+      await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(f.lockIntent).not.toHaveBeenCalled();
+      expect(f.place).not.toHaveBeenCalled();
+      expect(f.provider.refund).not.toHaveBeenCalled();
+      expect(f.keys.updateMany).not.toHaveBeenCalled();
+      expect(f.ledger.enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses a changed canonical reference at the refund lock', async () => {
+    const f = refundRetry('REFUNDED');
+    f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValueOnce({
+      ...f.intent,
+      providerReference: 'mock_sample-intent_fail-refund:NOT_PERMITTED',
+    });
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.place).not.toHaveBeenCalled();
+    expect(f.provider.refund).not.toHaveBeenCalled();
+  });
+
+  it('keeps the hold when the reference changes during the provider call', async () => {
+    const f = refundRetry('REFUNDED');
+    f.provider.refund.mockImplementation(async () => {
+      f.intent.providerReference = 'mock_other';
+      return { ...simulated, outcome: 'REFUNDED' };
+    });
+    await expect(f.request()).rejects.toBeInstanceOf(RastaError);
+    expect(f.place).toHaveBeenCalledTimes(1);
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.ledger.reverse).not.toHaveBeenCalled();
+    expect(f.keys.updateMany).not.toHaveBeenCalled();
+  });
+
   it.each([{ provider: 'foreign' }, { simulated: false }])(
     'rejects persisted provider terms %j before refund or status',
     async (change) => {
@@ -1452,7 +1558,7 @@ describe('refund identity', () => {
       const f = refundRetry(outcome);
       f.provider.refund.mockImplementation(async () => {
         f.intent.provider = 'foreign';
-        return { outcome, simulated: true, providerReference: 'sample-reference' };
+        return { outcome, simulated: true, providerReference: 'mock_sample-intent' };
       });
       await expect(f.request()).rejects.toBeInstanceOf(RastaError);
       expect(f.place).toHaveBeenCalledTimes(1);
@@ -1521,7 +1627,7 @@ describe('refund identity', () => {
     const f = refundRetry('REFUNDED');
     f.provider.refund.mockImplementation(async () => {
       f.wallet.currency = 'USD';
-      return { outcome: 'REFUNDED', simulated: true, providerReference: 'sample-reference' };
+      return { outcome: 'REFUNDED', simulated: true, providerReference: 'mock_sample-intent' };
     });
     await expect(f.request()).rejects.toBeInstanceOf(RastaError);
     expect(f.provider.refund).toHaveBeenCalledTimes(1);
