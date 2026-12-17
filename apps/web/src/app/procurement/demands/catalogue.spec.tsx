@@ -11,7 +11,6 @@ import {
   UnresolvedStoreUnavailable,
 } from '@/server/unresolved-request-store';
 import { boundQuery } from '@/test/page-context';
-import { procurementProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
 import DemandsPage from './page';
 
@@ -33,7 +32,7 @@ jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: jest.fn() }) }));
 
 Object.assign(process.env, {
-  RASTA_PROVINCE_PROFILE: procurementProfile,
+  RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['procurement', 'parts'] }),
   WEB_PROCUREMENT_DEMAND_ROLES: 'PROCUREMENT_USER',
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',

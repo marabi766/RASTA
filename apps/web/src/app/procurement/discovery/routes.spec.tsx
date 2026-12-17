@@ -13,6 +13,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type * as transport from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
 import { demandReplayWindowSeconds } from '@/server/demand-replay';
+import { searchCatalogueChoices } from '@/server/marketplace';
 import type * as serverEnv from '@/server/env';
 import { pageContext, pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
@@ -55,6 +56,11 @@ jest.mock('@/server/credential-fetch', () => {
   return { ...actual, credentialFetch };
 });
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+// The gateway rejects disabled products locally, before the transport spy can see a lookup.
+jest.mock('@/server/marketplace', () => ({
+  ...jest.requireActual('@/server/marketplace'),
+  searchCatalogueChoices: jest.fn(),
+}));
 jest.mock('@/server/unresolved-request', () => ({
   ...jest.requireActual<typeof unresolved>('@/server/unresolved-request'),
   readUnresolved: jest.fn().mockResolvedValue({ kind: 'UNAVAILABLE' }),
@@ -586,23 +592,29 @@ it('rejects demand routes after revocation at the pin despite issuer and other t
 });
 
 it.each([
-  [rfqProfile, 'خریدهای تجمیعی و استعلام‌ها'],
-  [procurementProfile, 'خریدهای تجمیعی'],
+  [procurementProfile, 'خریدهای تجمیعی', undefined],
+  [procurementProfile, 'خریدهای تجمیعی', 'لنت'],
+  [rfqProfile, 'خریدهای تجمیعی و استعلام‌ها', 'لنت'],
 ] as const)(
-  'renders the authorized demand form and discovery link for %s',
-  async (profile, label) => {
+  'renders manual demand entry and discovery without catalogue access for %s (%s, q=%s)',
+  async (profile, label, q) => {
     mockDemandRoles = 'FLEET_MANAGER';
-    session.mockResolvedValue(member('ORG-A', 'FLEET_MANAGER'));
+    const actor = member('ORG-A', 'FLEET_MANAGER');
+    session.mockResolvedValue(actor);
     process.env.RASTA_PROVINCE_PROFILE = profile;
     jest.mocked(unresolved.readUnresolved).mockResolvedValueOnce({ kind: 'NONE' });
     answer({ items: [], nextCursor: null });
-    const html = renderToStaticMarkup(await DemandsPage({ searchParams: Promise.resolve({}) }));
+    const searchParams = Promise.resolve({ ctx: pageContext(actor), q });
+    const html = renderToStaticMarkup(await DemandsPage({ searchParams }));
     expect(html).toContain('href="/procurement/discovery"');
     expect(html).toContain('>' + label + '</a>');
     expect(html).toContain('name="productId"');
     expect(unresolved.readUnresolved).toHaveBeenCalledTimes(1);
     expect(gateway).toHaveBeenCalledTimes(1);
     expect(String(gateway.mock.calls[0]?.[0])).toContain('/v1/demand-requests');
+    expect(searchCatalogueChoices).not.toHaveBeenCalled();
+    expect(html).not.toContain('type="search"');
+    expect(html).not.toContain('جست‌وجو در بازار');
   },
 );
 
