@@ -2,6 +2,9 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import { assetEnvSchema } from '../config/env';
+import type { IdempotencyKey } from '../generated/prisma';
+import type { PrismaService } from '../prisma/prisma.service';
+import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import { FixtureInsuranceComparison } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import { FixtureNewSaleProvider, NewSaleIssuanceAdapter } from './new-sale-issuance';
@@ -23,6 +26,35 @@ const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.s
 const command = { assetId: 'AST-A', idempotencyKey: 'sample-key', selection };
 const timeoutMs = 100;
 
+function attemptStore(): NewSaleAttemptStore {
+  type Row = Partial<IdempotencyKey>;
+  const rows = new Map<string, Row>();
+  const index = (row: Row): string => JSON.stringify([row.organizationId, row.endpoint, row.key]);
+  const idempotencyKey = {
+    async findFirst({ where }: { where: Row }) {
+      return rows.get(index(where)) ?? null;
+    },
+    async createMany({ data }: { data: Row }) {
+      if (rows.has(index(data))) return { count: 0 };
+      rows.set(index(data), { responseBody: null, responseStatus: null, ...data });
+      return { count: 1 };
+    },
+    async updateMany({ where, data }: { where: Row; data: Row }) {
+      const row = rows.get(index(where));
+      if (
+        !row ||
+        row.state !== where.state ||
+        row.claimToken !== where.claimToken ||
+        row.requestHash !== where.requestHash
+      )
+        return { count: 0 };
+      rows.set(index(where), { ...row, ...data });
+      return { count: 1 };
+    },
+  };
+  return new NewSaleAttemptStore({ client: { idempotencyKey } } as unknown as PrismaService);
+}
+
 function setup() {
   const findFirst = jest.fn().mockResolvedValue({ organizationId: 'ORG-A', status: 'ACTIVE' });
   const insurance = createInsuranceService(
@@ -39,7 +71,7 @@ function setup() {
   const acknowledge = provider.simulate.bind(provider);
   const simulate = jest.spyOn(provider, 'simulate');
   const lookup = jest.spyOn(provider, 'lookup');
-  const adapter = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs);
+  const adapter = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, attemptStore());
   const issue = (input: unknown = command, context: Partial<RequestContext> = {}) =>
     runWithContext({ ...actor, ...context }, () => adapter.issue(input));
   const status = (input: unknown = command, context: Partial<RequestContext> = {}) =>
@@ -271,9 +303,10 @@ describe('isolated new-sale simulation', () => {
     await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
     await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
     expect(lookup).not.toHaveBeenCalled();
-    await expect(issue({ ...command, idempotencyKey: 'sample-other' })).resolves.toEqual({
-      status: 'UNVERIFIED',
-    });
+    const other = { ...command, idempotencyKey: 'sample-other' };
+    await expect(issue(other)).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(issue(other)).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(simulate).toHaveBeenCalledTimes(2);
     expect(jest.getTimerCount()).toBe(0);
   });
 });

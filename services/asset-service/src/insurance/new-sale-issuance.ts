@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
 import { assetIdSchema } from '@rasta/contracts';
 import {
@@ -8,6 +9,8 @@ import {
 } from '@rasta/contracts/dist/common/insurance-quotes';
 import { getContext, RastaError } from '@rasta/nest-common';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
+import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
+import type { AttemptKey, NewSaleAttemptStore, Simulation } from './new-sale-attempt-store';
 import type { InsuranceService } from './insurance.service';
 
 const newSaleSchema = z.strictObject({
@@ -52,28 +55,22 @@ export class FixtureNewSaleProvider implements NewSaleProvider {
   }
 }
 
-type Simulation =
-  { readonly status: 'SIMULATED'; readonly reference: string } | { readonly status: 'UNVERIFIED' };
-
 const unverified = Object.freeze({ status: 'UNVERIFIED' } as const);
-
-type Attempt = { readonly binding: string } & (
-  | { state: 'PENDING'; result: Promise<Simulation> }
-  | { state: 'TIMED_OUT' }
-  | { state: 'SETTLED'; result: Simulation }
-);
-
 const timeout = Symbol('timeout');
+const initialPollMs = 50;
+const maxPollMs = 500;
 
-// Isolated fixture lifetime only. No HTTP/module registration: a live command
-// would require a durable request record, reconciliation and audit.
+// Isolated fixture only. No HTTP/module registration, policy or payment.
 export class NewSaleIssuanceAdapter {
-  private readonly attempts = new Map<string, Attempt>();
+  // Coalesce overlapping calls here only. The database owns every decision
+  // to dispatch, including on another replica or after a restart.
+  private readonly inFlight = new Map<string, Promise<Simulation>>();
 
   constructor(
     private readonly insurance: Pick<InsuranceService, 'compareQuotes'>,
     private readonly provider: NewSaleProvider,
     private readonly timeoutMs: number,
+    private readonly attempts: NewSaleAttemptStore,
   ) {
     if (!z.int32().positive().safeParse(timeoutMs).success) {
       throw RastaError.validation([], 'Invalid simulation timeout');
@@ -101,21 +98,21 @@ export class NewSaleIssuanceAdapter {
     const comparison = await this.insurance.compareQuotes(assetId);
     const scope = hashRequest({ organizationId, key });
     const binding = hashRequest({ scope, userId, assetId, selection });
-    const prior = this.attempts.get(scope);
-    if (prior) {
-      if (prior.binding !== binding) throw RastaError.idempotencyKeyReused();
-      // Replaying history does not accept a new quote, even across UTC midnight.
-      if (prior.state !== 'TIMED_OUT') return prior.result;
-      if (operation === 'simulate') return unverified;
-    } else {
-      if (operation === 'lookup') return unverified;
-      this.assertFresh(comparison, selection);
-    }
-
-    // Reserve before dispatch so concurrent checks share one bounded request.
-    const result = Promise.resolve().then(() => this.resolveAttempt(scope, binding, operation));
-    this.attempts.set(scope, { state: 'PENDING', binding, result });
-    return result;
+    const flight = operation + binding;
+    const pending = this.inFlight.get(flight);
+    if (pending) return pending;
+    const request = { key: scope, requestHash: binding };
+    const result = this.resolveAttempt(request, operation, () =>
+      this.assertFresh(comparison, selection),
+    );
+    const safe = result
+      .catch((error: unknown) => {
+        if (error instanceof RastaError) throw error;
+        throw RastaError.internal('Insurance simulation store unavailable');
+      })
+      .finally(() => this.inFlight.delete(flight));
+    this.inFlight.set(flight, safe);
+    return safe;
   }
 
   private assertFresh(
@@ -134,18 +131,45 @@ export class NewSaleIssuanceAdapter {
   }
 
   private async resolveAttempt(
-    scope: string,
-    binding: string,
+    request: AttemptKey,
     operation: Operation,
+    assertFresh: () => void,
   ): Promise<Simulation> {
-    const result = await this.request(binding, operation);
-    // Only a timeout admits further lookups. Missing evidence never closes it.
-    if (result === timeout || (operation === 'lookup' && result.status === 'UNVERIFIED')) {
-      this.attempts.set(scope, { state: 'TIMED_OUT', binding });
-      return unverified;
+    let prior = await this.attempts.read(request);
+    if (!prior) {
+      if (operation === 'lookup') return unverified;
+      assertFresh();
+      const token = await this.attempts.claim(request);
+      if (token) {
+        const reply = await this.request(request.requestHash, 'simulate');
+        const outcome = reply === timeout ? ({ status: 'TIMED_OUT' } as const) : reply;
+        if (await this.attempts.finish(request, token, outcome)) {
+          return reply === timeout ? unverified : reply;
+        }
+      }
+      prior = await this.attempts.read(request);
     }
-    this.attempts.set(scope, { state: 'SETTLED', binding, result });
-    return result;
+
+    // Wait for a concurrent writer, but never take over a stranded claim.
+    const deadline = performance.now() + IN_FLIGHT_WAIT_MS;
+    let pollMs = initialPollMs;
+    while (prior && !prior.outcome) {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) break;
+      await sleep(Math.min(pollMs, remaining));
+      pollMs = Math.min(maxPollMs, pollMs * 2);
+      prior = await this.attempts.read(request);
+    }
+    if (!prior) return unverified;
+    if (prior.outcome && prior.outcome.status !== 'TIMED_OUT') return prior.outcome;
+    if (operation !== 'lookup') return unverified;
+
+    // Only explicit status checks may recover timeouts or a crashed writer.
+    const reply = await this.request(request.requestHash, 'lookup');
+    if (reply === timeout || reply.status !== 'SIMULATED') return unverified;
+    if (await this.attempts.finish(request, prior.token, reply)) return reply;
+    const winner = await this.attempts.read(request);
+    return winner?.outcome?.status === 'SIMULATED' ? winner.outcome : unverified;
   }
 
   private async request(
