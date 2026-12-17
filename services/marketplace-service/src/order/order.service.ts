@@ -79,7 +79,7 @@ import type {
   ResolveDisputeDto,
   SubmitReviewDto,
 } from './dto';
-import type { OrderStatus, Prisma } from '../generated/prisma';
+import type { Fulfillment, OrderStatus, Prisma } from '../generated/prisma';
 
 const REMINDER_STAGES = [
   'FUNDS_HELD',
@@ -138,6 +138,22 @@ function assertPersistedReview(persisted: ReviewSnapshot | null, expected: Revie
   for (const field of Object.keys(expected) as (keyof ReviewSnapshot)[]) {
     if (persisted?.[field] !== expected[field]) throw invalidReplay();
   }
+}
+
+function assertPersistedFulfillment(persisted: Fulfillment | null, expected: Fulfillment): void {
+  if (
+    !persisted ||
+    persisted.id !== expected.id ||
+    persisted.orderId !== expected.orderId ||
+    persisted.organizationId !== expected.organizationId ||
+    persisted.fulfilledByOrganizationId !== expected.fulfilledByOrganizationId ||
+    persisted.fulfilledBy !== expected.fulfilledBy ||
+    !(persisted.fulfilledAt instanceof Date) ||
+    persisted.fulfilledAt.getTime() !== expected.fulfilledAt.getTime() ||
+    persisted.trackingReference !== expected.trackingReference ||
+    persisted.note !== expected.note
+  )
+    throw invalidReplay();
 }
 
 /**
@@ -709,22 +725,23 @@ export class OrderService {
       from: COMMAND_FROM.FULFILL,
       authorise: COMMAND_AUTHORISATION.fulfill,
       apply: async (tx, order) => {
-        const fulfillmentId = newId(ID_PREFIX.fulfillment);
-
-        await runUnscoped('a fulfilment is filed under the order it belongs to', () =>
-          tx.fulfillment.create({
-            data: {
-              id: fulfillmentId,
-              organizationId: order.organizationId,
-              orderId: order.id,
-              trackingReference: dto.trackingReference ?? null,
-              note: dto.note ?? null,
-              fulfilledAt,
-              fulfilledBy: context.userId ?? SERVICE_NAME,
-              fulfilledByOrganizationId: order.supplierOrganizationId,
-            },
-          }),
+        const expected: Fulfillment = {
+          id: newId(ID_PREFIX.fulfillment),
+          organizationId: order.organizationId,
+          orderId: order.id,
+          trackingReference: dto.trackingReference ?? null,
+          note: dto.note ?? null,
+          fulfilledAt,
+          fulfilledBy: context.userId ?? SERVICE_NAME,
+          fulfilledByOrganizationId: order.supplierOrganizationId,
+        };
+        // Keep the intended instant independent of the mutable Date passed to Prisma.
+        const persisted = await runUnscoped(
+          'a fulfilment is filed under the order it belongs to',
+          () =>
+            tx.fulfillment.create({ data: { ...expected, fulfilledAt: new Date(fulfilledAt) } }),
         );
+        assertPersistedFulfillment(persisted, expected);
 
         await runUnscoped('the supplier records delivery on an order the buyer owns', () =>
           tx.order.update({
@@ -739,10 +756,10 @@ export class OrderService {
           organizationId: order.organizationId,
           payload: {
             orderId: order.id,
-            fulfillmentId,
+            fulfillmentId: expected.id,
             buyerOrganizationId: order.organizationId,
             supplierOrganizationId: order.supplierOrganizationId,
-            trackingReference: dto.trackingReference ?? null,
+            trackingReference: expected.trackingReference,
             fulfilledAt: fulfilledAt.toISOString(),
             receiptDueAt: receiptDueAt.toISOString(),
           },

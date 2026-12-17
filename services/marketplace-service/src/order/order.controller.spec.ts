@@ -20,8 +20,15 @@ import {
   type RecordResponse,
 } from '../shared/idempotency';
 import { OrderSupplierStanding } from './order-supplier-standing';
-import { MAX_ORDER_LINE_QUANTITY, type OrderView, type SubmitReviewDto } from './dto';
+import {
+  MAX_ORDER_LINE_QUANTITY,
+  type FulfillOrderDto,
+  type OrderView,
+  type SubmitReviewDto,
+} from './dto';
 import { OrderService, toView } from './order.service';
+import { orderFulfilledPayload } from '../events/events';
+import type { Fulfillment } from '../generated/prisma';
 import type { EconomicClient, TransactionView } from '../economic/economic.client';
 import { createActivities } from '../temporal/activities';
 import type { OrderSagaClient } from '../temporal/saga.client';
@@ -610,7 +617,12 @@ describe('POST /orders — supplier standing at placement', () => {
       ...table.tx,
       $executeRaw: jest.fn().mockResolvedValue(1),
       order: { create: jest.fn(), update: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
-      fulfillment: { create: jest.fn() },
+      fulfillment: {
+        create: jest.fn(({ data }: { data: Fulfillment }): Fulfillment | null => ({
+          ...data,
+          fulfilledAt: new Date(data.fulfilledAt),
+        })),
+      },
       review: {
         create: jest.fn(({ data }: { data: ReviewSnapshot }): ReviewSnapshot | null => ({
           ...data,
@@ -1688,6 +1700,122 @@ describe('POST /orders — supplier standing at placement', () => {
     );
     return h;
   }
+
+  const delivery = { trackingReference: 'WAYBILL-1', note: 'تحویل به انبار' };
+
+  it.each([
+    [VICTIM_ORG, 'SUPPLIER', 'NOT_FOUND'],
+    [BUYER_ORG, 'SUPPLIER', 'FORBIDDEN'],
+    [seller, 'PROCUREMENT_USER', 'FORBIDDEN'],
+  ] as const)('rejects delivery by %s with role %s', async (org, role, code) => {
+    const h = waitingOrder('CONFIRMED');
+    await expect(
+      as(org, () => h.controller.fulfill(OWN_ORDER, delivery, KEY), undefined, [role]),
+    ).rejects.toMatchObject({ code });
+    expect(h.tx.fulfillment.create).not.toHaveBeenCalled();
+    expect(h.saga.signal).not.toHaveBeenCalled();
+    h.expectNoEffects();
+  });
+
+  it.each([
+    ['missing row', null],
+    ['fulfillment ID', { id: 'FUL_OTHER' }],
+    ['order', { orderId: VICTIM_ORDER }],
+    ['buyer', { organizationId: VICTIM_ORG }],
+    ['supplier', { fulfilledByOrganizationId: VICTIM_ORG }],
+    ['actor', { fulfilledBy: 'USR_OTHER' }],
+    ['timestamp', 'mutateTime'],
+    ['invalid timestamp', { fulfilledAt: new Date(NaN) }],
+    ['missing timestamp', { fulfilledAt: null }],
+    ['tracking reference', { trackingReference: 'WAYBILL-2' }],
+    ['missing reference', { trackingReference: null }],
+    ['note', { note: 'تغییر یافته' }],
+    ['missing note', { note: null }],
+  ] as const)(
+    'rejects a bad fulfillment insert (%s) before delivery effects',
+    async (_, change) => {
+      const h = waitingOrder('CONFIRMED');
+      const complete = jest.spyOn(h.store, 'complete');
+      const send = () =>
+        as(seller, () => h.controller.fulfill(OWN_ORDER, delivery, KEY), undefined, ['SUPPLIER']);
+      h.tx.fulfillment.create.mockImplementationOnce(({ data }) => {
+        if (!change) return null;
+        if (change === 'mutateTime') {
+          data.fulfilledAt.setTime(data.fulfilledAt.getTime() + 1);
+          return data;
+        }
+        return Object.assign(data, change);
+      });
+
+      await expect(send()).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Stored response could not be verified',
+      });
+      await expect(h.transaction.mock.results[0]!.value).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(h.tx.fulfillment.create).toHaveBeenCalledTimes(1);
+      expect(h.tx.order.update).not.toHaveBeenCalled();
+      expect(h.row.status).toBe('CONFIRMED');
+      expect(h.repository.recordHistory).not.toHaveBeenCalled();
+      expect(h.events.enqueue).not.toHaveBeenCalled();
+      expect(complete).not.toHaveBeenCalled();
+      expect(h.receipt()).toBeUndefined();
+      expect(h.saga.signal).not.toHaveBeenCalled();
+
+      const retry = await send();
+      expect(retry.status).toBe('AWAITING_RECEIPT_CONFIRMATION');
+      await expect(send()).resolves.toStrictEqual(retry);
+      expect(h.tx.fulfillment.create).toHaveBeenCalledTimes(2);
+      expect(h.tx.order.update).toHaveBeenCalledTimes(1);
+      expect(h.repository.recordHistory).toHaveBeenCalledTimes(1);
+      expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+      expect(complete).toHaveBeenCalledTimes(1);
+      expect(h.saga.signal).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  const deliveries: FulfillOrderDto[] = [delivery, {}];
+  it.each(deliveries)(
+    'publishes the verified delivery once without its private note %p',
+    async (dto) => {
+      const h = waitingOrder('CONFIRMED');
+      const send = () =>
+        as(seller, () => h.controller.fulfill(OWN_ORDER, dto, KEY), 'USR_COURIER', ['SUPPLIER']);
+      const first = await send();
+      await expect(send()).resolves.toStrictEqual(first);
+      expect(h.tx.fulfillment.create).toHaveBeenCalledTimes(1);
+      const { data } = h.tx.fulfillment.create.mock.calls[0]![0];
+      expect(data).toStrictEqual({
+        id: expect.stringMatching(/^FUL_/),
+        orderId: OWN_ORDER,
+        organizationId: BUYER_ORG,
+        fulfilledByOrganizationId: seller,
+        fulfilledBy: 'USR_COURIER',
+        fulfilledAt: new Date(first.fulfilledAt!),
+        trackingReference: dto.trackingReference ?? null,
+        note: dto.note ?? null,
+      });
+      expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+      const payload = {
+        orderId: OWN_ORDER,
+        fulfillmentId: data.id,
+        buyerOrganizationId: BUYER_ORG,
+        supplierOrganizationId: seller,
+        trackingReference: data.trackingReference,
+        fulfilledAt: first.fulfilledAt,
+        receiptDueAt: new Date(
+          data.fulfilledAt.getTime() + h.env.MARKETPLACE_RECEIPT_WINDOW_DAYS * 86_400_000,
+        ).toISOString(),
+      };
+      expect(h.events.enqueue).toHaveBeenCalledWith(h.tx, {
+        eventName: 'ORDER_FULFILLED',
+        aggregateId: OWN_ORDER,
+        organizationId: BUYER_ORG,
+        payload: orderFulfilledPayload.parse(payload),
+      });
+    },
+  );
 
   it.each([
     null,
