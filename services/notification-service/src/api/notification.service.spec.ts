@@ -1,8 +1,7 @@
 import { parseProvinceProfile } from '@rasta/config';
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { rulesForProfile } from '../rules/rules';
-import type { InAppNotification } from '../generated/prisma';
-import type { InAppRepository } from './in-app.repository';
+import type { InboxRow, InAppRepository } from './in-app.repository';
 import { NotificationApiService } from './notification.service';
 import { decodeCursor, encodeCursor } from './notification.cursor';
 import type { ScrubbedLogger } from '../logging/scrub';
@@ -27,7 +26,8 @@ function context(overrides: Partial<RequestContext> = {}): RequestContext {
   };
 }
 
-function row(overrides: Partial<InAppNotification> = {}): InAppNotification {
+function row(overrides: Partial<InboxRow> = {}): InboxRow {
+  const createdAt = overrides.createdAt ?? new Date('2026-09-17T06:00:01.000Z');
   return {
     id: 'NTN_1',
     deliveryId: 'NTD_1',
@@ -46,7 +46,10 @@ function row(overrides: Partial<InAppNotification> = {}): InAppNotification {
     readAt: null,
     dismissedAt: null,
     expiresAt: new Date('2026-11-16T06:00:00.000Z'),
-    createdAt: new Date('2026-09-17T06:00:01.000Z'),
+    createdAt,
+    createdAtUtc: Number.isFinite(createdAt.getTime())
+      ? createdAt.toISOString().replace('Z', '000Z')
+      : '',
     ...overrides,
   };
 }
@@ -57,7 +60,7 @@ function logger(): ScrubbedLogger & { lines: string[] } {
   return { lines, info: push, warn: push, error: push, debug: push };
 }
 
-function fake(rows: InAppNotification[]) {
+function fake(rows: InboxRow[]) {
   const calls: Record<string, unknown[]> = {};
   const record = (name: string, args: unknown[]) => (calls[name] = [...(calls[name] ?? []), args]);
   const repository = {
@@ -134,6 +137,26 @@ describe('NotificationApiService', () => {
   });
 
   it.each([
+    {
+      reason: 'a truncated sort key',
+      rows: [row({ createdAtUtc: row().createdAt.toISOString() })],
+      hasMore: false,
+    },
+    {
+      reason: 'a mismatched sort key',
+      rows: [row({ createdAtUtc: '2026-09-17T06:00:01.123400Z' })],
+      hasMore: false,
+    },
+    {
+      reason: 'ascending IDs on an exact tie',
+      rows: [row(), row({ id: 'NTN_2' })],
+      hasMore: false,
+    },
+    {
+      reason: 'ascending microseconds despite descending IDs',
+      rows: [row({ id: 'NTN_3' }), row({ createdAtUtc: '2026-09-17T06:00:01.000001Z' })],
+      hasMore: false,
+    },
     { reason: 'duplicate IDs', rows: [row(), row()], hasMore: false },
     { reason: 'too many rows', rows: [row(), row({ id: 'b' }), row({ id: 'c' })], hasMore: false },
     { reason: 'a short non-final page', rows: [row()], hasMore: true },
@@ -254,17 +277,53 @@ describe('NotificationApiService', () => {
     const page = await asUser(() => service.list({ limit: 2 }));
     expect(page.items.map((i) => i.id)).toEqual(['NTN_3', 'NTN_2']);
     expect(page.hasMore).toBe(true);
-    expect(decodeCursor(page.nextCursor!)).toEqual({ createdAt: rows[1]!.createdAt, id: 'NTN_2' });
+    expect(decodeCursor(page.nextCursor!)).toEqual({
+      createdAtUtc: rows[1]!.createdAtUtc,
+      id: 'NTN_2',
+    });
 
     const last = await asUser(() => service.list({ limit: 5 }));
     expect(last.hasMore).toBe(false);
     expect(last.nextCursor).toBeNull();
   });
 
+  it.each([1, 2, 3, 4])('pages across microseconds and exact ties with limit %i', async (limit) => {
+    const createdAt = new Date('2026-09-17T06:00:01.123Z');
+    const ordered = [
+      row({ id: 'NTN_1', createdAt, createdAtUtc: '2026-09-17T06:00:01.123900Z' }),
+      row({ id: 'NTN_4', createdAt, createdAtUtc: '2026-09-17T06:00:01.123400Z' }),
+      row({ id: 'NTN_3', createdAt, createdAtUtc: '2026-09-17T06:00:01.123400Z' }),
+      row({ id: 'NTN_2', createdAt }),
+    ];
+    const { repository } = fake([]);
+    jest.mocked(repository.listPage).mockImplementation(async ({ cursor }) => {
+      const remaining = ordered.filter(
+        (r) =>
+          !cursor ||
+          r.createdAtUtc < cursor.createdAtUtc ||
+          (r.createdAtUtc === cursor.createdAtUtc && r.id < cursor.id),
+      );
+      return { rows: remaining.slice(0, limit), hasMore: remaining.length > limit };
+    });
+    const service = new NotificationApiService(repository, logger());
+    let cursor: string | undefined;
+    for (let offset = 0; offset < ordered.length; offset += limit) {
+      const page = await asUser(() => service.list({ limit, cursor }));
+      const expected = ordered.slice(offset, offset + limit);
+      expect(page.items.map((item) => item.id)).toEqual(expected.map((item) => item.id));
+      expect(page.items[0]).not.toHaveProperty('createdAtUtc');
+      expect(page.hasMore).toBe(offset + limit < ordered.length);
+      expect(page.nextCursor).toBe(
+        page.hasMore ? encodeCursor(expected[expected.length - 1]!) : null,
+      );
+      cursor = page.nextCursor ?? undefined;
+    }
+  });
+
   it('passes a decoded cursor and the state filter through, and refuses a forged one as VALIDATION_FAILED', async () => {
     const { repository, calls } = fake([row()]);
     const service = new NotificationApiService(repository, logger());
-    const cursor = encodeCursor({ createdAt: row().createdAt, id: 'NTN_9' });
+    const cursor = encodeCursor({ createdAtUtc: row().createdAtUtc, id: 'NTN_9' });
 
     await asUser(() => service.list({ limit: 25, cursor, state: 'UNREAD' }));
     expect((calls.listPage![0] as [{ cursor: { id: string }; state: string }])[0]).toMatchObject({

@@ -350,6 +350,48 @@ describe('notification read API (real application)', () => {
   // Cursor
   // -------------------------------------------------------------------------
 
+  it('pages by PostgreSQL microseconds and breaks exact ties by descending ID', async () => {
+    const org = organization();
+    const me = newUserId();
+    const token = userToken(me, org);
+    const createdAt = new Date(Date.now() - 60_000);
+    createdAt.setUTCMilliseconds(123);
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const { id } = await seedNotification(api.prisma, {
+        organizationId: org,
+        userId: me,
+        createdAt,
+      });
+      ids.push(id);
+    }
+    // Give the newest row the smallest ID so a millisecond-only comparison fails.
+    ids.sort();
+    const expected = [ids[0]!, ids[3]!, ids[2]!, ids[1]!];
+    for (const [index, fraction] of ['123900', '123400', '123400', '123000'].entries()) {
+      const instant = createdAt.toISOString().replace('123Z', fraction + 'Z');
+      const count = await api.prisma.client.$executeRaw`
+        UPDATE in_app_notification SET created_at = ${instant}::timestamptz
+        WHERE organization_id = ${org} AND user_id = ${me} AND id = ${expected[index]}
+      `;
+      expect(count).toBe(1);
+    }
+    for (const limit of [1, 2, 3, 4]) {
+      let cursor = '';
+      for (let offset = 0; offset < expected.length; offset += limit) {
+        const page = await get(`/v1/notifications?limit=${limit}${cursor}`, token);
+        expect(page.status).toBe(200);
+        expect(page.body.items.map((item: { id: string }) => item.id)).toEqual(
+          expected.slice(offset, offset + limit),
+        );
+        const hasMore = offset + limit < expected.length;
+        expect(page.body.hasMore).toBe(hasMore);
+        expect(page.body.nextCursor).toEqual(hasMore ? expect.any(String) : null);
+        cursor = hasMore ? `&cursor=${page.body.nextCursor}` : '';
+      }
+    }
+  });
+
   it('keeps the order stable across pages and refuses an edited cursor as VALIDATION_FAILED', async () => {
     const org = organization();
     const me = newUserId();
@@ -405,7 +447,10 @@ describe('notification read API (real application)', () => {
 
     // A cursor positioned at the other person's newest row: paging "after" it
     // shows the caller's own older rows, and never the other person's.
-    const forged = encodeCursor({ createdAt: new Date(), id: theirs.id });
+    const forged = encodeCursor({
+      createdAtUtc: new Date().toISOString().replace('Z', '000Z'),
+      id: theirs.id,
+    });
     const response = await get(`/v1/notifications?cursor=${forged}`, userToken(me, org));
     expect(response.status).toBe(200);
     expect(response.body.items.map((i: { id: string }) => i.id)).toEqual([mine.id]);
