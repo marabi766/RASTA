@@ -1,3 +1,4 @@
+import { platformId, topUpJournal } from '../../test/payment-journal.fixture';
 import { RastaError, createSystemContext, runWithContext } from '@rasta/nest-common';
 import type { EconomicEnv } from '../config/env';
 import type { LedgerService } from '../ledger/ledger.service';
@@ -25,12 +26,12 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
   const wallet = { findUnique: jest.fn() };
   const paymentIntent = { findUnique: jest.fn() };
   const transaction = { findFirst: jest.fn() };
-  const journal = { findFirst: jest.fn() };
+  const journal = { findFirst: jest.fn(), findMany: jest.fn() };
   const prisma = {
     client: { wallet, paymentIntent, transaction, journal },
   } as unknown as PrismaService;
   const ledger = {} as LedgerService;
-  const env = {} as EconomicEnv;
+  const env = { ECONOMIC_PLATFORM_ORGANIZATION_ID: platformId } as EconomicEnv;
   const repository = new WalletRepository(prisma);
   const wallets = new WalletService(repository, ledger, prisma, env);
   const payments = new PaymentService(
@@ -209,6 +210,12 @@ function retained(route: (typeof routes)[number]) {
   const row = route === 'topUp' ? intent : { ...intent, idempotencyKey: 'original-top-up-key' };
   f.paymentIntent.findUnique.mockResolvedValue(row);
   f.transaction.findFirst.mockResolvedValue({ id: 'tx' });
+  f.journal.findMany.mockResolvedValue([
+    {
+      ...topUpJournal(organizationId, leg.accountId, 'tx', 'credit'),
+      reversedBy: { id: 'reversal' },
+    },
+  ]);
   f.journal.findFirst.mockImplementation(({ where }: { where: { journalType: string } }) =>
     Promise.resolve({ id: where.journalType === 'REVERSAL' ? 'reversal' : 'credit' }),
   );
@@ -287,6 +294,7 @@ describe.each(routes)('%s retained payment', (route) => {
       where: {
         organizationId,
         id: 'tx',
+        counterpartyOrganizationId: null,
         transactionType: 'WALLET_TOP_UP',
         status: 'SETTLED',
         sourceType: 'PAYMENT_INTENT',
@@ -298,21 +306,27 @@ describe.each(routes)('%s retained payment', (route) => {
       },
       select: { id: true },
     });
-    expect(f.journal.findFirst).toHaveBeenCalledWith({
-      where: {
-        organizationId,
-        transactionId: 'tx',
-        journalType: 'WALLET_TOP_UP',
-        reversesId: null,
-        entries: { some: { ...leg, direction: 'CREDIT' } },
-      },
-      select: { id: true },
-    });
     if (route === 'topUp') {
+      expect(f.journal.findFirst).toHaveBeenCalledWith({
+        where: {
+          organizationId,
+          transactionId: 'tx',
+          journalType: 'WALLET_TOP_UP',
+          reversesId: null,
+          entries: { some: { ...leg, direction: 'CREDIT' } },
+        },
+        select: { id: true },
+      });
       expect(f.paymentIntent.findUnique).toHaveBeenCalledWith({
         where: { organizationId_idempotencyKey: { organizationId, idempotencyKey: key } },
       });
     } else {
+      expect(f.journal.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { organizationId, transactionId: 'tx', journalType: 'WALLET_TOP_UP' },
+          take: 2,
+        }),
+      );
       expect(f.journal.findFirst).toHaveBeenCalledWith({
         where: {
           organizationId,
@@ -358,7 +372,8 @@ describe.each(routes)('%s retained payment', (route) => {
 
   it.each(['transaction', 'journal'] as const)('requires the matching %s', async (name) => {
     const f = retained(route);
-    f[name].findFirst.mockResolvedValue(null);
+    if (name === 'journal' && route === 'refund') f.journal.findMany.mockResolvedValue([]);
+    else f[name].findFirst.mockResolvedValue(null);
     await f.rejected();
   });
 });
@@ -475,9 +490,19 @@ it.each([{ reversalJournalId: 'other' }, { refundedAt: '2026-01-01T00:00:00.000Z
   },
 );
 
+it('refuses to replay a refund with ambiguous top-up evidence', async () => {
+  const f = retained('refund');
+  const original = {
+    ...topUpJournal(organizationId, leg.accountId, 'tx', 'credit'),
+    reversedBy: { id: 'reversal' },
+  };
+  f.journal.findMany.mockResolvedValue([original, { ...original, id: 'duplicate' }]);
+  await f.rejected();
+});
+
 it('requires a reversal matching the command and original credit', async () => {
   const f = retained('refund');
-  f.journal.findFirst.mockResolvedValueOnce({ id: 'credit' }).mockResolvedValueOnce(null);
+  f.journal.findFirst.mockResolvedValueOnce(null);
   await f.rejected();
 });
 

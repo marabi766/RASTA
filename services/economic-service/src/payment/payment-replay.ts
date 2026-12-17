@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { amountMinorSchema } from '@rasta/contracts';
-import { getContext, RastaError } from '@rasta/nest-common';
+import { getContext, getOrganizationId, RastaError } from '@rasta/nest-common';
 import type { PaymentIntent, Wallet } from '../generated/prisma';
+import { PURPOSE_TYPE } from '../ledger/accounts';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { hashRequestBody } from '../shared/idempotency';
 import { formatMinor, parseMinor } from '../shared/money';
@@ -50,7 +51,7 @@ export function refundReason(intentId: string, reason: string): string {
 }
 
 function invalid(): RastaError {
-  return RastaError.internal('Inconsistent payment replay');
+  return RastaError.internal('Inconsistent payment evidence');
 }
 
 // The store authorizes the owned records before checking the response receipt.
@@ -160,22 +161,14 @@ export async function failedTopUpView(
   };
 }
 
-// Follow only owned records. No identifier from the stored body selects a row.
-export async function captureEvidence(
-  db: ExtendedPrismaClient,
-  wallet: Pick<Wallet, 'ledgerAccountId'>,
-  intent: PaymentIntent,
-): Promise<{
-  transactionId: string;
-  journalId: string;
-  leg: Pick<PaymentIntent, 'organizationId' | 'amountMinor' | 'currency'> & { accountId: string };
-}> {
+async function settledTopUp(db: ExtendedPrismaClient, intent: PaymentIntent): Promise<string> {
   const { organizationId, transactionId, amountMinor, currency } = intent;
   if (!transactionId) throw invalid();
   const transaction = await db.transaction.findFirst({
     where: {
       organizationId,
       id: transactionId,
+      counterpartyOrganizationId: null,
       transactionType: 'WALLET_TOP_UP',
       status: 'SETTLED',
       sourceType: ECONOMIC_RECORDED_SOURCE_TYPES.PAYMENT_INTENT,
@@ -188,6 +181,125 @@ export async function captureEvidence(
     select: { id: true },
   });
   if (transaction?.id !== transactionId) throw invalid();
+  return transactionId;
+}
+
+const TOP_UP_LEGS = 2;
+const DETECT_DUPLICATE = 2;
+
+export interface RefundSource {
+  transactionId: string;
+  journalId: string;
+  walletAccountId: string;
+  clearingAccountId: string;
+  amountMinor: bigint;
+  currency: string;
+}
+
+// A reversal copies every leg. Count all legs, even ones outside the two
+// permitted owners, and never filter a malformed duplicate out of the search.
+export async function refundSource(
+  db: ExtendedPrismaClient,
+  wallet: PaymentWallet & Pick<Wallet, 'ledgerAccountId'>,
+  intent: PaymentIntent,
+  provider: ProviderIdentity,
+  platformId: string,
+  status: 'CAPTURED' | 'REFUNDED',
+): Promise<RefundSource> {
+  const { organizationId, amountMinor, currency } = intent;
+  if (organizationId !== getOrganizationId() || intent.status !== status || !platformId)
+    throw invalid();
+  terms(wallet, intent, provider);
+  const transactionId = await settledTopUp(db, intent);
+  const journals = await db.journal.findMany({
+    where: { organizationId, transactionId, journalType: 'WALLET_TOP_UP' },
+    take: DETECT_DUPLICATE,
+    select: {
+      id: true,
+      organizationId: true,
+      transactionId: true,
+      journalType: true,
+      reversesId: true,
+      reversalReason: true,
+      reversedBy: { select: { id: true } },
+      _count: { select: { entries: true } },
+      entries: {
+        where: { organizationId: { in: [organizationId, platformId] } },
+        take: TOP_UP_LEGS,
+        select: {
+          organizationId: true,
+          accountId: true,
+          direction: true,
+          currency: true,
+          amountMinor: true,
+          account: {
+            select: { organizationId: true, purpose: true, accountType: true, currency: true },
+          },
+        },
+      },
+    },
+  });
+  const [journal] = journals;
+  if (
+    journals.length !== 1 ||
+    !journal?.id ||
+    journal.organizationId !== organizationId ||
+    journal.transactionId !== transactionId ||
+    journal.journalType !== 'WALLET_TOP_UP' ||
+    journal.reversesId !== null ||
+    journal.reversalReason !== null ||
+    (status === 'CAPTURED' ? journal.reversedBy !== null : !journal.reversedBy?.id) ||
+    journal._count.entries !== TOP_UP_LEGS ||
+    journal.entries.length !== TOP_UP_LEGS
+  )
+    throw invalid();
+
+  const credit = journal.entries.find((entry) => entry.direction === 'CREDIT');
+  const debit = journal.entries.find((entry) => entry.direction === 'DEBIT');
+  if (
+    !credit ||
+    !debit ||
+    !credit.accountId ||
+    !debit.accountId ||
+    credit.accountId === debit.accountId ||
+    credit.organizationId !== organizationId ||
+    credit.accountId !== wallet.ledgerAccountId ||
+    credit.account.purpose !== 'WALLET' ||
+    credit.account.accountType !== PURPOSE_TYPE.WALLET ||
+    debit.organizationId !== platformId ||
+    debit.account.purpose !== 'PAYMENT_CLEARING' ||
+    debit.account.accountType !== PURPOSE_TYPE.PAYMENT_CLEARING ||
+    journal.entries.some(
+      (entry) =>
+        entry.account.organizationId !== entry.organizationId ||
+        entry.account.currency !== currency ||
+        entry.currency !== currency ||
+        entry.amountMinor !== amountMinor,
+    )
+  )
+    throw invalid();
+  return {
+    transactionId,
+    journalId: journal.id,
+    walletAccountId: credit.accountId,
+    clearingAccountId: debit.accountId,
+    amountMinor,
+    currency,
+  };
+}
+
+// Follow only owned records. No identifier from the stored body selects a row.
+export async function captureEvidence(
+  db: ExtendedPrismaClient,
+  wallet: Pick<Wallet, 'ledgerAccountId'>,
+  intent: PaymentIntent,
+): Promise<{
+  transactionId: string;
+  journalId: string;
+  leg: Pick<PaymentIntent, 'organizationId' | 'amountMinor' | 'currency'> & { accountId: string };
+}> {
+  const { organizationId, amountMinor, currency } = intent;
+  const transactionId = await settledTopUp(db, intent);
   const leg = { organizationId, accountId: wallet.ledgerAccountId, amountMinor, currency };
   const journal = await db.journal.findFirst({
     where: {
@@ -249,12 +361,26 @@ export async function replayRefund(
   reason: string,
   provider: ProviderIdentity,
   hasResponse: boolean,
+  platformId: string,
 ): Promise<PaymentReplay<RefundResultView> | undefined> {
   const payment = terms(wallet, intent, provider);
   // Terminal refusals are projected separately by the store and have no reversal.
   if (!hasResponse) return undefined;
   if (intent.status !== 'REFUNDED' || !intent.refundedAt) throw invalid();
-  const { transactionId, journalId, leg } = await captureEvidence(db, wallet, intent);
+  const { transactionId, journalId } = await refundSource(
+    db,
+    wallet,
+    intent,
+    provider,
+    platformId,
+    'REFUNDED',
+  );
+  const leg = {
+    organizationId: intent.organizationId,
+    accountId: wallet.ledgerAccountId,
+    amountMinor: intent.amountMinor,
+    currency: intent.currency,
+  };
   const reversal = await db.journal.findFirst({
     where: {
       organizationId: intent.organizationId,

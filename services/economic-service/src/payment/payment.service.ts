@@ -31,6 +31,8 @@ import {
   matchesPaymentProvider,
   topUpRequestHash,
   refundReason,
+  refundSource,
+  type RefundSource,
   replayTopUp,
   replayRefund,
   type PaymentReplay,
@@ -476,7 +478,15 @@ export class PaymentService {
   ): Promise<PaymentReplay<RefundResultView> | undefined> {
     const intent = await this.ownIntent(intentId);
     const wallet = await this.ownWallet(intent.walletId);
-    return replayRefund(this.prisma.client, wallet, intent, reason, this.provider, hasResponse);
+    return replayRefund(
+      this.prisma.client,
+      wallet,
+      intent,
+      reason,
+      this.provider,
+      hasResponse,
+      this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
+    );
   }
 
   /**
@@ -545,7 +555,12 @@ export class PaymentService {
         const result: TopUpResult =
           row.status === 'CAPTURED'
             ? await this.capturedView(tx, row, target)
-            : await failedTopUpView(tx, await this.lockCaptureWallet(tx, target), row, this.provider);
+            : await failedTopUpView(
+                tx,
+                await this.lockCaptureWallet(tx, target),
+                row,
+                this.provider,
+              );
         await answer?.respond(tx, result);
         return result;
       });
@@ -1022,12 +1037,20 @@ export class PaymentService {
       // wallet is active again. Returning a declined refund's hold, above,
       // moves money back *into* the wallet and is still allowed.
       if (wallet.status !== 'ACTIVE') throw refundWalletNotActive(intentId, wallet);
+      const source = await refundSource(
+        tx,
+        wallet,
+        row,
+        this.provider,
+        this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
+        'CAPTURED',
+      );
       const { holdId } = await this.wallets.placeHold(tx, {
         wallet,
         amountMinor: row.amountMinor,
         reference: intentId,
         referenceType: REFUND_HOLD_REFERENCE_TYPE,
-        transactionId: topUpTransactionOf(row),
+        transactionId: source.transactionId,
         placedBy: actor,
       });
       // Before the provider is asked for this currency: step 3 could not record a
@@ -1035,6 +1058,7 @@ export class PaymentService {
       const hold = await this.walletRepository.findHoldById(tx, holdId);
       if (
         hold?.currency !== row.currency ||
+        hold.amountMinor !== row.amountMinor ||
         !(await this.walletRepository.isHoldFunded(tx, holdId))
       ) {
         throw RastaError.businessRule(HOLD_NOT_FUNDED, { holdId });
@@ -1053,7 +1077,7 @@ export class PaymentService {
         outcome: REFUND_REQUESTED,
         due: 'GRACE',
       });
-      return { row, next: 'ASK' as const };
+      return { row, source, next: 'ASK' as const };
     });
 
     if (requested.next === 'RELEASED') throw requested.refusal;
@@ -1135,7 +1159,7 @@ export class PaymentService {
         if (row.failureReason !== REFUND_REQUESTED && row.failureReason !== REFUNDED_NOT_REVERSED) {
           throw RastaError.internal(`Payment intent ${intentId} lost its refund marker`);
         }
-        const view = await this.recordRefund(tx, row, wallet, actor, reason);
+        const view = await this.recordRefund(tx, row, wallet, actor, reason, requested.source);
         await this.reconciliation.close(tx, {
           organizationId,
           paymentIntentId: intentId,
@@ -1193,14 +1217,38 @@ export class PaymentService {
     wallet: LockedWallet,
     actor: string,
     reason: string,
+    expected?: RefundSource,
   ): Promise<RefundResultView> {
     if (wallet.status !== 'ACTIVE') throw refundWalletNotActive(row.id, wallet);
+    // The provider call ran outside the locks. Re-prove the source even on
+    // reconciliation, which has no in-memory snapshot from the request.
+    const source = await refundSource(
+      tx,
+      wallet,
+      row,
+      this.provider,
+      this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
+      'CAPTURED',
+    );
+    if (
+      expected &&
+      (expected.journalId !== source.journalId ||
+        expected.transactionId !== source.transactionId ||
+        expected.walletAccountId !== source.walletAccountId ||
+        expected.clearingAccountId !== source.clearingAccountId ||
+        expected.amountMinor !== source.amountMinor ||
+        expected.currency !== source.currency)
+    )
+      throw RastaError.internal('Refund source changed');
     const hold = await this.refundHoldOf(tx, wallet, row.id);
+    if (hold.amountMinor !== source.amountMinor || hold.currency !== source.currency) {
+      throw RastaError.internal('Inconsistent refund hold');
+    }
     const returned = await this.wallets.refundHold(tx, {
       wallet,
       holdId: hold.id,
       referenceType: REFUND_HOLD_REFERENCE_TYPE,
-      transactionId: topUpTransactionOf(row),
+      transactionId: source.transactionId,
       note: `Returned for the refund of payment ${row.id}`,
       resolvedBy: actor,
     });
@@ -1208,21 +1256,9 @@ export class PaymentService {
     // A defence, not the guard: the hold already reserved this amount.
     assertSufficient(wallet.id, returned.balances, row.amountMinor);
 
-    const topUpJournal = await runUnscoped(
-      'the top-up journal is found by the transaction it funded',
-      () =>
-        tx.journal.findFirst({
-          where: { transactionId: topUpTransactionOf(row), journalType: 'WALLET_TOP_UP' },
-          select: { id: true },
-        }),
-    );
-    if (!topUpJournal) {
-      throw RastaError.internal('The top-up journal for this payment could not be found');
-    }
-
     const reversal = await this.ledger.reverse(
       tx,
-      topUpJournal.id,
+      source.journalId,
       refundReason(row.id, reason),
       actor,
     );
@@ -1283,7 +1319,11 @@ export class PaymentService {
     if (status !== 'CAPTURED') {
       throw RastaError.invalidStateTransition('PaymentIntent', status, 'REFUNDED');
     }
-    const intent = await tx.paymentIntent.findUniqueOrThrow({ where: { id: intentId } });
+    const intent = await tx.paymentIntent.findUniqueOrThrow({
+      where: { id: intentId, organizationId },
+    });
+    if (intent.id !== intentId || intent.organizationId !== organizationId)
+      throw RastaError.notFound('PaymentIntent', intentId);
     const [wallet] = await this.walletRepository.lock(tx, [intent.walletId]);
     if (!wallet) throw RastaError.internal('Wallet vanished while locking it');
     return { intent, wallet };

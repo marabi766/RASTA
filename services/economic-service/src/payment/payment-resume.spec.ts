@@ -1,3 +1,5 @@
+import { platformId, topUpJournal } from '../../test/payment-journal.fixture';
+import { ECONOMIC_EVENTS } from '../events/events';
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
 import type { EconomicEnv } from '../config/env';
 import type { LedgerService } from '../ledger/ledger.service';
@@ -9,7 +11,7 @@ import { WalletService } from '../wallet/wallet.service';
 import type { PaymentReconciliationRepository } from './payment-reconciliation.repository';
 import { topUpRequestHash } from './payment-replay';
 import { PaymentController } from './payment.controller';
-import { CAPTURED_NOT_CREDITED, PaymentService } from './payment.service';
+import { CAPTURED_NOT_CREDITED, REFUNDED_NOT_REVERSED, PaymentService } from './payment.service';
 import type { PaymentProvider } from './provider';
 
 const organizationId = 'sample-org';
@@ -96,6 +98,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
         ),
     },
     journal: {
+      findMany: jest.fn(),
       findFirst: jest.fn().mockResolvedValue({ id: 'sample-journal' }),
     },
   };
@@ -104,7 +107,10 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     client: { ...tx, $transaction: transaction },
     transaction,
   } as unknown as PrismaService;
-  const env = { ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24 } as EconomicEnv;
+  const env = {
+    ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
+    ECONOMIC_PLATFORM_ORGANIZATION_ID: platformId,
+  } as EconomicEnv;
   const repository = new WalletRepository(prisma);
   const ledger = { enqueue: jest.fn(), reverse: jest.fn() };
   const wallets = new WalletService(repository, ledger as unknown as LedgerService, prisma, env);
@@ -342,6 +348,7 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
       where: {
         organizationId,
         id: f.intent.transactionId,
+        counterpartyOrganizationId: null,
         transactionType: 'WALLET_TOP_UP',
         status: 'SETTLED',
         sourceType: 'PAYMENT_INTENT',
@@ -512,6 +519,12 @@ it('binds a captured top-up to its original balances across later wallet activit
   expect(f.provider.capture).not.toHaveBeenCalled();
 });
 
+const source = topUpJournal(
+  organizationId,
+  'sample-account',
+  'sample-transaction',
+  'sample-journal',
+);
 function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   const f = retry('purged', 'CAPTURED');
   const controller = new PaymentController(f.payments, f.store);
@@ -520,7 +533,11 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   const before = { ...balances, ledgerBalanceMinor: 2510n, availableBalanceMinor: 2510n };
   const after = { ...balances, ledgerBalanceMinor: 10n, availableBalanceMinor: 10n };
   Object.assign(f.wallet, before);
-  const hold = { id: 'sample-hold', currency: f.wallet.currency };
+  const hold = {
+    id: 'sample-hold',
+    currency: f.wallet.currency,
+    amountMinor: f.intent.amountMinor,
+  };
   f.tx.walletHold.findUnique.mockResolvedValue(hold);
   f.tx.walletHold.findFirst.mockResolvedValue(hold);
   jest.spyOn(f.repository, 'isHoldFunded').mockResolvedValue(true);
@@ -539,6 +556,9 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   f.provider.refund.mockResolvedValue({ outcome, providerReference: 'sample-reference' });
   const reversal = { id: 'sample-reversal' };
   f.ledger.reverse.mockResolvedValue(reversal);
+  f.tx.journal.findMany.mockImplementation(async () => [
+    { ...source, reversedBy: f.intent.status === 'REFUNDED' ? reversal : null },
+  ]);
   f.tx.journal.findFirst.mockImplementation(({ where }: { where: { journalType: string } }) =>
     where.journalType === 'REVERSAL' ? reversal : { id: 'sample-journal' },
   );
@@ -553,12 +573,212 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
     expect(f.ledger.reverse).toHaveBeenCalledTimes(outcome === 'REFUNDED' ? 1 : 0);
   };
-  return { request, once, keys, row, wallet: f.wallet, intent: f.intent };
+  return { ...f, request, once, keys, row, place, release };
 }
 
+const [credit, debit] = source.entries;
+const corruptSources = [
+  { defect: 'missing', rows: [] },
+  { defect: 'foreign journal', rows: [{ ...source, organizationId: 'other' }] },
+  { defect: 'duplicate', rows: [source, { ...source, id: 'duplicate' }] },
+  {
+    defect: 'duplicate with missing legs',
+    rows: [source, { ...source, id: 'duplicate', entries: [] }],
+  },
+  { defect: 'different transaction', rows: [{ ...source, transactionId: 'other' }] },
+  { defect: 'reversal', rows: [{ ...source, reversesId: 'other' }] },
+  { defect: 'already reversed', rows: [{ ...source, reversedBy: { id: 'other' } }] },
+  { defect: 'extra foreign leg', rows: [{ ...source, _count: { entries: 3 } }] },
+  { defect: 'missing clearing leg', rows: [{ ...source, entries: [credit] }] },
+  {
+    defect: 'wrong wallet',
+    rows: [{ ...source, entries: [{ ...credit, accountId: 'other' }, debit] }],
+  },
+  {
+    defect: 'foreign wallet owner',
+    rows: [
+      {
+        ...source,
+        entries: [{ ...credit, account: { ...credit.account, organizationId: 'other' } }, debit],
+      },
+    ],
+  },
+  {
+    defect: 'foreign clearing owner',
+    rows: [
+      {
+        ...source,
+        entries: [
+          credit,
+          {
+            ...debit,
+            organizationId: 'other',
+            account: { ...debit.account, organizationId: 'other' },
+          },
+        ],
+      },
+    ],
+  },
+  {
+    defect: 'wrong clearing purpose',
+    rows: [
+      {
+        ...source,
+        entries: [credit, { ...debit, account: { ...debit.account, purpose: 'REWARD_EXPENSE' } }],
+      },
+    ],
+  },
+  {
+    defect: 'wrong direction',
+    rows: [{ ...source, entries: [credit, { ...debit, direction: 'CREDIT' }] }],
+  },
+  {
+    defect: 'wrong currency',
+    rows: [{ ...source, entries: [{ ...credit, currency: 'USD' }, debit] }],
+  },
+  {
+    defect: 'unbalanced amount',
+    rows: [{ ...source, entries: [credit, { ...debit, amountMinor: 1n }] }],
+  },
+  {
+    defect: 'balanced wrong amount',
+    rows: [{ ...source, entries: source.entries.map((entry) => ({ ...entry, amountMinor: 1n })) }],
+  },
+];
+
+function expectNoRecording(f: ReturnType<typeof refundRetry>): void {
+  expect(f.release).not.toHaveBeenCalled();
+  expect(f.ledger.reverse).not.toHaveBeenCalled();
+  expect(f.intent.status).toBe('CAPTURED');
+  expect(f.keys.updateMany).not.toHaveBeenCalled();
+}
+
+it.each(corruptSources)('blocks $defect before a hold or provider dispatch', async ({ rows }) => {
+  const f = refundRetry('REFUNDED');
+  f.tx.journal.findMany.mockResolvedValue(rows);
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.tx.journal.findMany).toHaveBeenCalledWith(
+    expect.objectContaining({
+      where: { organizationId, transactionId: source.transactionId, journalType: 'WALLET_TOP_UP' },
+      take: 2,
+    }),
+  );
+  expect(f.place).not.toHaveBeenCalled();
+  expect(f.provider.refund).not.toHaveBeenCalled();
+  expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+  expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  expectNoRecording(f);
+});
+
+it.each([
+  ...corruptSources,
+  {
+    defect: 'replacement clearing account',
+    rows: [{ ...source, entries: [credit, { ...debit, accountId: 'replacement' }] }],
+  },
+  { defect: 'replacement journal', rows: [{ ...source, id: 'replacement' }] },
+])('rechecks $defect under the recording lock after provider confirmation', async ({ rows }) => {
+  const f = refundRetry('REFUNDED');
+  f.tx.journal.findMany.mockResolvedValueOnce([source]).mockResolvedValue(rows);
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.place).toHaveBeenCalledTimes(1);
+  expect(f.provider.refund).toHaveBeenCalledTimes(1);
+  expect(f.lock).toHaveBeenCalledTimes(2);
+  expect(f.lock.mock.invocationCallOrder[1]).toBeLessThan(
+    f.tx.journal.findMany.mock.invocationCallOrder[1] ?? 0,
+  );
+  expect(f.intent.failureReason).toBe(REFUNDED_NOT_REVERSED);
+  expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
+  expect(f.ledger.enqueue).toHaveBeenCalledWith(
+    f.tx,
+    expect.objectContaining({
+      organizationId,
+      eventName: ECONOMIC_EVENTS.PAYMENT_REFUND_UNRECONCILED,
+    }),
+  );
+  expectNoRecording(f);
+});
+
+it.each([false, true])(
+  'requires a settled owned transaction (after dispatch = %s)',
+  async (after) => {
+    const f = refundRetry('REFUNDED');
+    if (after) f.tx.transaction.findFirst.mockResolvedValueOnce({ id: source.transactionId });
+    f.tx.transaction.findFirst.mockResolvedValue(null);
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.provider.refund).toHaveBeenCalledTimes(Number(after));
+    expect(f.tx.transaction.findFirst).toHaveBeenLastCalledWith({
+      where: {
+        organizationId,
+        id: source.transactionId,
+        counterpartyOrganizationId: null,
+        transactionType: 'WALLET_TOP_UP',
+        status: 'SETTLED',
+        sourceType: 'PAYMENT_INTENT',
+        sourceReference: f.intent.id,
+        grossAmountMinor: f.intent.amountMinor,
+        netAmountMinor: f.intent.amountMinor,
+        commissionAmountMinor: 0n,
+        currency: f.intent.currency,
+      },
+      select: { id: true },
+    });
+    expectNoRecording(f);
+  },
+);
+
+it.each([false, true])('rejects a mismatched hold (after dispatch = %s)', async (after) => {
+  const f = refundRetry('REFUNDED');
+  const lookup = after ? f.tx.walletHold.findFirst : f.tx.walletHold.findUnique;
+  lookup.mockResolvedValue({ id: 'sample-hold', currency: f.wallet.currency, amountMinor: 1n });
+  await expect(f.request()).rejects.toMatchObject({
+    code: after ? 'INTERNAL_ERROR' : 'BUSINESS_RULE_VIOLATION',
+  });
+  expect(f.provider.refund).toHaveBeenCalledTimes(Number(after));
+  expectNoRecording(f);
+});
+
+it('rechecks a pending reversal without another provider call', async () => {
+  const f = refundRetry('REFUNDED');
+  f.intent.failureReason = REFUNDED_NOT_REVERSED;
+  f.tx.journal.findMany.mockResolvedValue([]);
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expect(f.place).not.toHaveBeenCalled();
+  expect(f.provider.refund).not.toHaveBeenCalled();
+  expect(f.ledger.enqueue).not.toHaveBeenCalled();
+  expectNoRecording(f);
+});
+
 it('replays only the original refund snapshot after later wallet activity', async () => {
-  const { request, once, keys, row, wallet } = refundRetry('REFUNDED');
+  const { request, once, keys, row, wallet, tx, ledger } = refundRetry('REFUNDED');
+  tx.journal.findMany.mockResolvedValueOnce([{ ...source, entries: [debit, credit] }]);
   const first = await request();
+  expect(tx.journal.findFirst).not.toHaveBeenCalled();
+  expect(ledger.reverse).toHaveBeenCalledWith(
+    tx,
+    source.id,
+    expect.any(String),
+    expect.any(String),
+  );
+  for (const phase of [1, 2]) {
+    expect(tx.journal.findMany).toHaveBeenNthCalledWith(
+      phase,
+      expect.objectContaining({
+        where: {
+          organizationId,
+          transactionId: source.transactionId,
+          journalType: 'WALLET_TOP_UP',
+        },
+        take: 2,
+        select: expect.objectContaining({
+          _count: { select: { entries: true } },
+          entries: expect.objectContaining({
+            where: { organizationId: { in: [organizationId, platformId] } },
+          }),
+        }),
+      }),
+    );
+  }
   expect(first.balances).toEqual({
     ledgerBalanceMinor: '10',
     availableBalanceMinor: '10',
