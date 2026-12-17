@@ -12,6 +12,7 @@ import {
   fetchMyRewards,
   rewardsEnabled,
 } from '@/server/rewards';
+import { canReadRewardRules } from '@/server/rewards-rules';
 import { actingScope, sessionOrganization } from '@/server/session-organization';
 import { AppShell, ButtonLink, EmptyState, ErrorState, PageHeader, Section, TopBar } from '@/ui';
 
@@ -187,6 +188,13 @@ export default async function RewardsPage({
       <div dir="rtl" className="space-y-6">
         <PageHeader
           title="امتیازهای من"
+          actions={
+            canReadRewardRules(session) && (
+              <ButtonLink href="/rewards/rules" tone="quiet">
+                قواعد پاداش
+              </ButtonLink>
+            )
+          }
           description="اینجا امتیازهای خود را در سازمان فعال می‌بینید. این امتیازها موجودی کیف پول نیستند."
         />
         {result.kind === 'OK' ? (
