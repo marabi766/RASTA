@@ -658,7 +658,7 @@ export class OrderRepository {
     return found !== null;
   }
 
-  /** Lists orders the caller is a party to, on whichever side. */
+  /** Includes one extra order on the requested side to detect a following page. */
   async listForCaller(query: {
     status?: OrderStatus;
     role: 'BUYER' | 'SUPPLIER';
@@ -679,7 +679,7 @@ export class OrderRepository {
           where,
           include: PARTY_READ_INCLUDE,
           orderBy: { id: 'desc' },
-          take: query.limit,
+          take: query.limit + 1,
         }),
     );
   }

@@ -179,7 +179,7 @@ describe('direct order HTTP access', () => {
       expect(detail.body.lines[0]).not.toHaveProperty('orderId');
       await read('?role=' + side + '&limit=1').expect(200, {
         items: [detail.body],
-        nextCursor: row.id,
+        nextCursor: null,
       });
       expect(order.findUnique).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -192,16 +192,45 @@ describe('direct order HTTP access', () => {
       expect(order.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
           where: { [field]: 'ORG_TEST' },
-          take: 1,
+          take: 2,
         }),
       );
     });
 
+    it('resumes at the extra order and ends on an exactly full second page', async () => {
+      const ordersById = ['ORD_4', 'ORD_3', 'ORD_2', 'ORD_1'].map((id) => ({
+        ...row,
+        id,
+        lines: [{ ...line, orderId: id }],
+      }));
+      order.findMany.mockResolvedValueOnce(ordersById.slice(0, 3));
+      const first = await read(page).expect(200);
+      expect(first.body.items).toMatchObject([{ id: 'ORD_4' }, { id: 'ORD_3' }]);
+      expect(first.body.nextCursor).toBe('ORD_3');
+      expect(first.text).not.toContain('ORD_2');
+
+      order.findMany.mockResolvedValueOnce(ordersById.slice(2));
+      const second = await read(page + '&cursor=' + first.body.nextCursor).expect(200);
+      expect(second.body.items).toMatchObject([{ id: 'ORD_2' }, { id: 'ORD_1' }]);
+      expect(second.body.nextCursor).toBeNull();
+      const where = { [field]: 'ORG_TEST', status: 'CANCELLED' };
+      const paging = { orderBy: { id: 'desc' }, take: 3 };
+      expect(order.findMany).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ ...paging, where }),
+      );
+      expect(order.findMany).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ ...paging, where: { ...where, id: { lt: 'ORD_3' } } }),
+      );
+    });
+
     it.each([
-      ['outsider', 'ORG_FOREIGN', 'ORG_OTHER', row.status],
-      ['opposite side', supplierOrganizationId, organizationId, row.status],
-      ['wrong status', organizationId, supplierOrganizationId, 'PENDING'],
-    ])('rejects a mixed page (%s)', async (_, otherBuyer, otherSupplier, status) => {
+      ['outsider', 'ORG_FOREIGN', 'ORG_OTHER', row.status, page],
+      ['opposite side', supplierOrganizationId, organizationId, row.status, page],
+      ['wrong status', organizationId, supplierOrganizationId, 'PENDING', page],
+      ['foreign extra row', 'ORG_FOREIGN', 'ORG_OTHER', row.status, '?role=' + side + '&limit=1'],
+    ])('rejects a mixed page (%s)', async (_, otherBuyer, otherSupplier, status, query) => {
       const projected = jest.fn(() => row.cancellationReason);
       const first = Object.defineProperty({ ...row }, 'cancellationReason', { get: projected });
       order.findMany.mockResolvedValueOnce([
@@ -215,8 +244,9 @@ describe('direct order HTTP access', () => {
           lines: [{ ...line, orderId: 'ORD_1', organizationId: otherBuyer }],
         },
       ]);
-      const response = await read(page).expect(500);
+      const response = await read(query).expect(500);
       expect(projected).not.toHaveBeenCalled();
+      expect(response.body).not.toHaveProperty('items');
       expect(response.body).not.toHaveProperty('nextCursor');
       expect(response.text).not.toContain('ORD_1');
       expect(response.text).not.toContain(row.cancellationReason);
