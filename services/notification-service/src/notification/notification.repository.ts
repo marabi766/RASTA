@@ -892,7 +892,12 @@ export class NotificationRepository {
       const settled = await this.resolveTerminal(input, attemptNo);
 
       const fenced = await tx.notificationDelivery.updateMany({
-        where: { id: delivery.id, claimToken: delivery.claimToken, status: 'SENDING' },
+        where: {
+          id: delivery.id,
+          organizationId: delivery.organizationId,
+          claimToken: delivery.claimToken,
+          status: 'SENDING',
+        },
         data: {
           status: settled.status,
           attemptCount: attemptNo,
@@ -909,9 +914,10 @@ export class NotificationRepository {
       });
       if (fenced.count !== 1) throw new LeaseLostError(delivery.id);
 
-      await tx.deliveryAttempt.create({
+      const attemptId = newId('attempt');
+      const created = await tx.deliveryAttempt.create({
         data: {
-          id: newId('attempt'),
+          id: attemptId,
           deliveryId: delivery.id,
           organizationId: delivery.organizationId,
           attemptNo,
@@ -921,6 +927,23 @@ export class NotificationRepository {
           finishedAt: input.finishedAt,
         },
       });
+
+      // Roll back the fenced update before any outbox write if the attempt is unconfirmed.
+      if (
+        !created ||
+        created.id !== attemptId ||
+        created.organizationId !== delivery.organizationId ||
+        created.deliveryId !== delivery.id ||
+        created.attemptNo !== attemptNo ||
+        created.outcome !== input.outcome ||
+        created.errorClass !== input.errorClass ||
+        !(created.startedAt instanceof Date) ||
+        created.startedAt.getTime() !== input.startedAt.getTime() ||
+        !(created.finishedAt instanceof Date) ||
+        created.finishedAt.getTime() !== input.finishedAt.getTime()
+      ) {
+        throw RastaError.internal('Unexpected notification attempt creation result');
+      }
 
       if (input.publish) await input.publish(tx);
       return settled.reported;
