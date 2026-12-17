@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { RastaError } from '@rasta/nest-common';
 import { Prisma } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { ShipmentSide, ShipmentStatus } from './dto';
@@ -169,7 +170,25 @@ export class ShipmentRepository {
               ${input.shipmentVersion}::integer, ${input.at}, ${input.at}, ${input.actor},
               ${input.correlationId}, ${input.commandKeyHash})
       RETURNING ${EVENT_COLUMNS}`;
-    return rows[0] as TrackingEventRow;
+
+    // The outbox will cite this event as evidence of the shipment transition.
+    const [event] = rows;
+    const at = input.at.getTime();
+    if (
+      rows.length !== 1 ||
+      !event ||
+      event.id !== input.id ||
+      event.shipmentId !== input.shipmentId ||
+      event.type !== input.type ||
+      event.shipmentVersion !== input.shipmentVersion ||
+      !(event.occurredAt instanceof Date) ||
+      event.occurredAt.getTime() !== at ||
+      !(event.recordedAt instanceof Date) ||
+      event.recordedAt.getTime() !== at
+    ) {
+      throw RastaError.internal('Shipment tracking event could not be verified');
+    }
+    return event;
   }
 
   /** Locks one of the owner's shipments — the only row a shipment command locks. */
