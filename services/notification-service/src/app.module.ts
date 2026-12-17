@@ -47,7 +47,7 @@ import { CachedRecipientPort } from './recipients/cached-recipient.port';
 import { RECIPIENT_PORT, type RecipientPort } from './recipients/recipient.port';
 import { rulesForProfile, subscribedTopics, type ActiveRules } from './rules/rules';
 import { withAddressScrubbing, type ScrubbedLogger } from './logging/scrub';
-import { ENV, LOGGER, MAIL_CHANNEL, SCRUBBED_LOGGER } from './tokens';
+import { ACTIVE_RULES, ENV, LOGGER, MAIL_CHANNEL, SCRUBBED_LOGGER } from './tokens';
 import { notificationItemBudgetMs, SMTP_TIMEOUT_PHASES } from './config/operation-budgets';
 import type { MailChannel } from './channels/mail.channel.port';
 import { SmtpMailChannel } from './channels/smtp.mail.channel';
@@ -61,8 +61,6 @@ import {
   SERVICE_NAME,
   type NotificationEnv,
 } from './config/env';
-
-const ACTIVE_RULES = Symbol('ACTIVE_RULES');
 
 /**
  * notification-service wiring — NTF-001 and NTF-002, the in-app half of ADR-054.

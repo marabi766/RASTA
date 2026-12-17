@@ -1,4 +1,6 @@
+import { parseProvinceProfile } from '@rasta/config';
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
+import { rulesForProfile } from '../rules/rules';
 import type { InAppNotification } from '../generated/prisma';
 import type { InAppRepository } from './in-app.repository';
 import { NotificationApiService } from './notification.service';
@@ -32,11 +34,11 @@ function row(overrides: Partial<InAppNotification> = {}): InAppNotification {
     intentId: 'NTI_1',
     organizationId: 'ORG_A',
     userId: 'USR_A',
-    ruleKey: 'insurance.expiring',
+    ruleKey: 'inspection.expiring',
     severity: 'WARNING',
     classification: 'ROUTINE',
-    subjectType: 'InsurancePolicy',
-    subjectId: 'POL_1',
+    subjectType: 'TechnicalInspection',
+    subjectId: 'INSP_1',
     title: 't',
     body: 'b',
     actionPath: null,
@@ -101,6 +103,150 @@ function fake(rows: InAppNotification[]) {
 const asUser = <T>(fn: () => Promise<T>): Promise<T> => runWithContext(context(), async () => fn());
 
 describe('NotificationApiService', () => {
+  const now = new Date('2026-09-18T00:00:00Z');
+  const parts = rulesForProfile(
+    parseProvinceProfile({ provinceId: 'example', modules: ['parts'] }),
+  );
+  const missing = { code: 'NOT_FOUND', status: 404, message: 'Notification not found' };
+
+  beforeEach(() => {
+    jest.useFakeTimers({ now });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  const hidden = [
+    { reason: 'another tenant', fields: { organizationId: 'ORG_B' } },
+    { reason: 'another recipient', fields: { userId: 'USR_B' } },
+    { reason: 'a disabled rule', fields: { ruleKey: 'insurance.expiring' } },
+    { reason: 'an unknown rule', fields: { ruleKey: 'unknown' } },
+    { reason: 'past expiry', fields: { expiresAt: new Date(now.getTime() - 1) } },
+    { reason: 'exact expiry', fields: { expiresAt: now } },
+    { reason: 'invalid expiry', fields: { expiresAt: new Date(NaN) } },
+    { reason: 'an invalid read timestamp', fields: { readAt: new Date(NaN) } },
+  ];
+
+  it.each(hidden)('rejects the entire page when the cursor row has $reason', async ({ fields }) => {
+    const { repository } = fake([row({ id: 'NTN_3' }), row({ id: 'NTN_2', ...fields }), row()]);
+    const service = new NotificationApiService(repository, logger(), parts);
+    await expect(asUser(() => service.list({ limit: 2 }))).rejects.toMatchObject(missing);
+  });
+
+  it.each([
+    { reason: 'duplicate IDs', rows: [row(), row()], hasMore: false },
+    { reason: 'too many rows', rows: [row(), row({ id: 'b' }), row({ id: 'c' })], hasMore: false },
+    { reason: 'a short non-final page', rows: [row()], hasMore: true },
+    { reason: 'a malformed ID', rows: [row({ id: '' })], hasMore: false },
+    {
+      reason: 'an invalid creation date',
+      rows: [row({ createdAt: new Date(NaN) })],
+      hasMore: false,
+    },
+    {
+      reason: 'a newer row after an older row',
+      rows: [row(), row({ id: 'NTN_2', createdAt: now })],
+      hasMore: false,
+    },
+    {
+      reason: 'a dismissed inbox row',
+      rows: [row({ readAt: now, dismissedAt: now })],
+      hasMore: false,
+    },
+  ])('refuses a page with $reason', async ({ rows, hasMore }) => {
+    const { repository } = fake([]);
+    jest.mocked(repository.listPage).mockResolvedValue({ rows, hasMore });
+    const service = new NotificationApiService(repository, logger(), parts);
+    await expect(asUser(() => service.list({ limit: 2 }))).rejects.toMatchObject(missing);
+  });
+
+  it('rejects rows at or before the cursor position in newest-first order', async () => {
+    const cursor = encodeCursor(row());
+    for (const result of [row(), row({ id: 'NTN_2', createdAt: now })]) {
+      const { repository } = fake([result]);
+      const service = new NotificationApiService(repository, logger(), parts);
+      await expect(asUser(() => service.list({ limit: 1, cursor }))).rejects.toMatchObject(missing);
+    }
+  });
+
+  it('only accepts archived rows for the dismissed filter', async () => {
+    const { repository } = fake([row({ readAt: now, dismissedAt: now })]);
+    const service = new NotificationApiService(repository, logger(), parts);
+    await expect(asUser(() => service.list({ limit: 2, state: 'READ' }))).rejects.toMatchObject(
+      missing,
+    );
+    await expect(
+      asUser(() => service.list({ limit: 2, state: 'DISMISSED' })),
+    ).resolves.toMatchObject({
+      items: [{ id: 'NTN_1', state: 'DISMISSED' }],
+    });
+  });
+
+  it.each(['markRead', 'dismiss'] as const)(
+    'does not report an unconfirmed %s as successful',
+    async (operation) => {
+      const { repository } = fake([row()]);
+      const log = logger();
+      const service = new NotificationApiService(repository, log, parts);
+      jest.mocked(repository[operation]).mockResolvedValue(row());
+      await expect(asUser(() => service[operation]('NTN_1'))).rejects.toMatchObject(missing);
+      expect(log.lines).toEqual([]);
+    },
+  );
+
+  describe.each([...hidden, { reason: 'a different ID', fields: { id: 'NTN_OTHER' } }])(
+    'repository returns $reason',
+    ({ fields }) => {
+      it('answers like an absent ID before any transition or idempotent reply', async () => {
+        const { repository } = fake([]);
+        const service = new NotificationApiService(repository, logger(), parts);
+        for (const timestamps of [{}, { readAt: now, dismissedAt: now }]) {
+          jest.mocked(repository.findOwned).mockResolvedValue(row({ ...timestamps, ...fields }));
+          for (const operation of ['get', 'markRead', 'dismiss'] as const) {
+            await expect(asUser(() => service[operation]('NTN_1'))).rejects.toMatchObject(missing);
+          }
+        }
+        expect(repository.markRead).not.toHaveBeenCalled();
+        expect(repository.dismiss).not.toHaveBeenCalled();
+      });
+
+      it.each(['markRead', 'dismiss'] as const)(
+        'rejects a substituted %s result before logging',
+        async (operation) => {
+          const { repository } = fake([row()]);
+          const log = logger();
+          const service = new NotificationApiService(repository, log, parts);
+          jest
+            .mocked(repository[operation])
+            .mockResolvedValue(
+              row({ readAt: now, dismissedAt: operation === 'dismiss' ? now : null, ...fields }),
+            );
+          await expect(asUser(() => service[operation]('NTN_1'))).rejects.toMatchObject(missing);
+          expect(repository[operation]).toHaveBeenCalledTimes(1);
+          expect(log.lines).toEqual([]);
+        },
+      );
+    },
+  );
+
+  it('uses the injected provincial rules and accepts an owned row until expiry', async () => {
+    const rules = rulesForProfile(
+      parseProvinceProfile({ provinceId: 'example', modules: ['parts', 'insurance'] }),
+    );
+    const { repository } = fake([
+      row({
+        ruleKey: 'insurance.expiring',
+        subjectType: 'InsurancePolicy',
+        subjectId: 'POL_1',
+        expiresAt: new Date(now.getTime() + 1),
+      }),
+    ]);
+    const service = new NotificationApiService(repository, logger(), rules);
+    await expect(asUser(() => service.get('NTN_1'))).resolves.toMatchObject({ id: 'NTN_1' });
+    jest.advanceTimersByTime(1);
+    await expect(asUser(() => service.get('NTN_1'))).rejects.toMatchObject(missing);
+  });
+
   it('lists with a next cursor pointing at the last row, and none on the last page', async () => {
     const rows = [row({ id: 'NTN_3' }), row({ id: 'NTN_2' }), row({ id: 'NTN_1' })];
     const service = new NotificationApiService(fake(rows).repository, logger());
@@ -118,7 +264,7 @@ describe('NotificationApiService', () => {
   it('passes a decoded cursor and the state filter through, and refuses a forged one as VALIDATION_FAILED', async () => {
     const { repository, calls } = fake([row()]);
     const service = new NotificationApiService(repository, logger());
-    const cursor = encodeCursor({ createdAt: new Date('2026-09-17T00:00:00.000Z'), id: 'NTN_9' });
+    const cursor = encodeCursor({ createdAt: row().createdAt, id: 'NTN_9' });
 
     await asUser(() => service.list({ limit: 25, cursor, state: 'UNREAD' }));
     expect((calls.listPage![0] as [{ cursor: { id: string }; state: string }])[0]).toMatchObject({
@@ -153,7 +299,7 @@ describe('NotificationApiService', () => {
       () => service.markRead('NTN_X'),
       () => service.dismiss('NTN_X'),
     ]) {
-      await expect(asUser(call)).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 });
+      await expect(asUser(call)).rejects.toMatchObject(missing);
     }
   });
 
