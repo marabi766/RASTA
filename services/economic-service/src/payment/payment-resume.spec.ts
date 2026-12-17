@@ -647,7 +647,11 @@ it.each([{ issuer: '' }, { subject: '' }, { userId: '' }, { authType: 'SERVICE' 
     // Even exact equality cannot turn an empty identity into proof.
     if (fields.issuer !== undefined) f.intent.createdByIssuer = fields.issuer;
     if (fields.subject !== undefined) f.intent.createdBySubject = fields.subject;
-    await expect(f.request({ ...creator, ...fields })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(f.request({ ...creator, ...fields })).rejects.toMatchObject({
+      code: 'UNAUTHENTICATED',
+    });
+    expect(f.tx.wallet.findUnique).not.toHaveBeenCalled();
+    expect(f.tx.paymentIntent.findUnique).not.toHaveBeenCalled();
     expect(f.tx.idempotencyKey.create).not.toHaveBeenCalled();
     expect(f.provider.authorize).not.toHaveBeenCalled();
     expect(f.credit).not.toHaveBeenCalled();
@@ -701,7 +705,17 @@ it.each(responses)(
         ...receipt,
         receiptProof: proof,
       });
-      await expect(f.request(creator, '2500', undefined, bearer({ jti: 'refresh' }))).resolves.toStrictEqual({
+      const replay = () => f.request(creator, '2500', undefined, bearer({ jti: 'refresh' }));
+      // A refreshed credential must never re-sign a substituted historical result.
+      expect(row.responseBody).toStrictEqual(receipt);
+      f.tx.idempotencyKey.findUnique.mockResolvedValueOnce({
+        ...row,
+        responseBody: capture
+          ? { ...receipt, journalId: 'JRN_00000000000000000000000004' }
+          : { ...receipt, failureReason: 'NOT_PERMITTED' },
+      });
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      await expect(replay()).resolves.toStrictEqual({
         ...receipt,
         receiptProof: refreshedProof,
       });
@@ -798,6 +812,9 @@ it('binds a captured top-up to its original balances across later wallet activit
   const row = retainClaim(keys);
   const first = await f.request();
   expect(first).toMatchObject({ status: 'CAPTURED', balances: { ledgerBalanceMinor: '2500' } });
+  const { receiptProof, ...historical } = first;
+  expect(receiptProof).toMatch(/^[0-9a-f]{64}$/);
+  expect(row.responseBody).toStrictEqual(historical);
   Object.assign(f.wallet, { ledgerBalanceMinor: 999999n, availableBalanceMinor: 999999n });
   await expect(f.request()).resolves.toStrictEqual(first);
 
@@ -813,7 +830,7 @@ it('binds a captured top-up to its original balances across later wallet activit
     keys.findUnique.mockResolvedValueOnce({
       ...row,
       responseBody: {
-        ...first,
+        ...historical,
         balances: {
           ledgerBalanceMinor: value,
           pendingBalanceMinor: '0',
