@@ -44,6 +44,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /** One request per (buyer, command key): the database backstop of the creation key. */
 const REQUEST_COMMAND_INDEX = 'ux_return_request_command';
 
+function unverifiedDecision(): RastaError {
+  return new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Return decision could not be verified');
+}
+
 /** The database orders lines by generated id, independently of the buyer's submission order. */
 function byLineId(row: ReturnRequestRow): ReturnRequestRow {
   return { ...row, lines: row.lines.toSorted((a, b) => a.id.localeCompare(b.id)) };
@@ -474,7 +478,7 @@ export class ReturnService {
 
     return this.prisma.transaction(async (tx) => {
       const locked = await this.repository.lockRequest(tx, id);
-      if (!locked) throw RastaError.notFound('ReturnRequest', id);
+      if (!locked || locked.id !== id) throw RastaError.notFound('ReturnRequest', id);
       // Visibility before the party check, as for orders: a stranger gets 404, never the 403
       // that would confirm the request exists. A real party who tries the other side's command
       // can already see the request, so for it 403 is the truth.
@@ -514,11 +518,26 @@ export class ReturnService {
         }
       }
 
+      // The lock projects only lifecycle fields. Bind the private filing and its immutable lines
+      // to that lock before advancing, so a crossed reread cannot supply either to the receipt.
+      const before = await this.repository.snapshotForDecision(tx, locked);
+      const version = versionAfter(to, locked.status);
+      if (
+        !before ||
+        !isDeepStrictEqual(before, { ...before, ...locked }) ||
+        version !== locked.version + 1 ||
+        !before.lines.length ||
+        before.lines.some(
+          (line) => line.organizationId !== locked.organizationId || line.returnRequestId !== id,
+        )
+      ) {
+        throw unverifiedDecision();
+      }
+
       // Never before what it follows: a command whose transaction began before the previous move
       // committed (it then waited on the row) still records its step after that one.
       const at = new Date(Math.max(Date.now(), locked.updatedAt.getTime()));
-      const version = versionAfter(to, locked.status);
-      const moved = await this.repository.advance(tx, locked, {
+      const change = {
         status: to,
         version,
         updatedAt: at,
@@ -531,7 +550,9 @@ export class ReturnService {
               cancelledFrom: locked.status as 'REQUESTED' | 'AUTHORIZED',
             }
           : {}),
-      });
+      };
+      const expected = { ...before, ...change, lines: before.lines.map((line) => ({ ...line })) };
+      const moved = await this.repository.advance(tx, locked, { ...change });
       if (!moved) throw RastaError.optimisticLockFailed('ReturnRequest', id);
 
       await this.repository.insertHistory(tx, {
@@ -547,8 +568,9 @@ export class ReturnService {
         occurredAt: at,
       });
 
-      const row = await this.repository.findWithLines(id, tx);
-      if (!row) throw new Error(`Return request ${id} vanished inside its own transaction`);
+      // Both reads order lines by id. Every field outside this decision must be unchanged.
+      const row = await this.repository.findWithLines(id, tx, locked.organizationId);
+      if (!row || !isDeepStrictEqual(row, expected)) throw unverifiedDecision();
       await this.publish(tx, row, to, locked.status, actor, at);
       returnTransitionsTotal.inc({ service: SERVICE_NAME, to });
 

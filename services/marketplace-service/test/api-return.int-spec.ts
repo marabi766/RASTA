@@ -416,6 +416,55 @@ describe('return request API', () => {
       return response.body.id as string;
     }
 
+    it.each(['authorize', 'reject', 'cancel'] as const)(
+      'rolls back a crossed %s reread, then commits and replays the same key once',
+      async (command) => {
+        const id = await requested();
+        const key = apiKey('ret-retry-' + command);
+        const token = command === 'cancel' ? buyer(buyerOrg) : supplier(supplierOrg);
+        const attempt = () => decide(id, command, token, key);
+        const repository = harness.app.get(ReturnRepository);
+        const read = repository.findWithLines.bind(repository);
+        const privateReason = 'علت خصوصی مستأجر دیگر';
+        const spy = jest
+          .spyOn(repository, 'findWithLines')
+          .mockImplementationOnce(async (...args) => {
+            const row = await read(...args);
+            return row && { ...row, organizationId: strangerOrg, reason: privateReason };
+          });
+        try {
+          const failed = await attempt().expect(500);
+          expect(spy).toHaveBeenCalledWith(id, expect.anything(), buyerOrg);
+          expect(failed.text).not.toContain(privateReason);
+        } finally {
+          spy.mockRestore();
+        }
+
+        const checkState = async (version: number, status: string) => {
+          await asActor({ organizationId: buyerOrg }, async () => {
+            const db = harness.prisma.client;
+            const where = { organizationId: buyerOrg, returnRequestId: id };
+            expect(
+              await db.returnRequest.findUnique({ where: { id, organizationId: buyerOrg } }),
+            ).toMatchObject({ status, version });
+            expect(await db.returnStatusHistory.count({ where })).toBe(version);
+          });
+          expect(await eventsOf(buyerOrg, id)).toHaveLength(version);
+          expect(await eventsOf(strangerOrg, id)).toHaveLength(0);
+        };
+        await checkState(1, 'REQUESTED');
+        const first = await attempt().expect(200);
+        const replay = await attempt().expect(200);
+        expect(replay.body).toEqual(first.body);
+        expect(first.text).not.toContain(privateReason);
+        const status = { authorize: 'AUTHORIZED', reject: 'REJECTED', cancel: 'CANCELLED' }[
+          command
+        ];
+        expect(first.body).toMatchObject({ id, status, version: 2 });
+        await checkState(2, status);
+      },
+    );
+
     it('REQUESTED → AUTHORIZED by the supplier, with its event and its history', async () => {
       const id = await requested();
 

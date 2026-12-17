@@ -195,6 +195,22 @@ export class ReturnRepository {
     };
   }
 
+  /** Capture the original filing under the decision lock, before any status write. */
+  async snapshotForDecision(
+    tx: ExtendedPrismaClient,
+    locked: LockedReturnRow,
+  ): Promise<ReturnRequestRow | null> {
+    const { id, organizationId, supplierOrganizationId, orderId, status, version } = locked;
+    return runUnscoped(
+      'the authorized supplier reads the buyer filing scoped to the locked request and both parties',
+      () =>
+        tx.returnRequest.findUnique({
+          where: { id, organizationId, supplierOrganizationId, orderId, status, version },
+          include: { lines: { where: { organizationId }, orderBy: { id: 'asc' } } },
+        }),
+    );
+  }
+
   async insertRequest(
     tx: ExtendedPrismaClient,
     data: Prisma.ReturnRequestUncheckedCreateInput,
@@ -233,7 +249,7 @@ export class ReturnRepository {
       'the supplier decides, or the buyer withdraws, a request locked above under its version',
       () =>
         tx.returnRequest.updateMany({
-          where: { id: locked.id, version: locked.version },
+          where: { id: locked.id, organizationId: locked.organizationId, version: locked.version },
           data,
         }),
     );
@@ -333,14 +349,19 @@ export class ReturnRepository {
   }
 
   /** One request with its lines, for either party — the caller checks which. */
-  async findWithLines(id: string, tx?: ExtendedPrismaClient): Promise<ReturnRequestRow | null> {
+  async findWithLines(
+    id: string,
+    tx?: ExtendedPrismaClient,
+    organizationId?: string,
+  ): Promise<ReturnRequestRow | null> {
     const client = tx ?? this.prisma.client;
+    const scope = organizationId === undefined ? {} : { organizationId };
     return runUnscoped(
       'a return request names two organizations and the seller is one of them; the party check follows in access',
       () =>
         client.returnRequest.findUnique({
-          where: { id },
-          include: { lines: { orderBy: { id: 'asc' } } },
+          where: { id, ...scope },
+          include: { lines: { where: scope, orderBy: { id: 'asc' } } },
         }),
     );
   }

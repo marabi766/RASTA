@@ -5,7 +5,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import type { IdempotencyStore } from '../shared/idempotency';
 import { DISPATCH_SOURCE_CALLER, ReturnDispatchSourceService } from './dispatch-source';
 import { ReturnController } from './return.controller';
-import type { ReturnRepository } from './return.repository';
+import type { ReturnRepository, ReturnRequestRow } from './return.repository';
 import { ReturnService } from './return.service';
 
 const id = 'return';
@@ -42,8 +42,12 @@ function as<T>(overrides: Partial<RequestContext>, work: () => T): T {
   );
 }
 
-function fixture(profile: string | undefined, status = 'AUTHORIZED', reserved = false) {
-  const row = {
+function fixture(
+  profile: string | undefined,
+  status: 'REQUESTED' | 'AUTHORIZED' = 'AUTHORIZED',
+  reserved = false,
+) {
+  const row: ReturnRequestRow = {
     id,
     orderId: 'order',
     organizationId: buyer,
@@ -51,21 +55,58 @@ function fixture(profile: string | undefined, status = 'AUTHORIZED', reserved = 
     status,
     requestedAt: now,
     updatedAt: now,
-    lines: [],
+    version: status === 'AUTHORIZED' ? 2 : 1,
+    reason: 'علت خصوصی',
+    requestedBy: 'requester',
+    requestedCorrelationId: 'original',
+    commandKeyHash: 'hash',
+    authorizedAt: status === 'AUTHORIZED' ? now : null,
+    authorizedBy: status === 'AUTHORIZED' ? 'approver' : null,
+    rejectedAt: null,
+    rejectedBy: null,
+    cancelledAt: null,
+    cancelledBy: null,
+    cancelledFrom: null,
+    returnShipmentId: null,
+    inTransitAt: null,
+    receivedAt: null,
+    inspectedAt: null,
+    inspectionReportDocumentId: null,
+    resolvedAt: null,
+    lines: ['a', 'b'].map((line) => ({
+      id: line,
+      organizationId: buyer,
+      returnRequestId: id,
+      orderLineId: 'order-' + line,
+      productId: 'product-' + line,
+      quantity: 1,
+      createdAt: now,
+    })),
     dispatchReservedAt: reserved ? now : null,
     dispatchReservationId: reserved ? 'reservation' : null,
     dispatchReservedBy: reserved ? DISPATCH_SOURCE_CALLER : null,
     dispatchReservedCorrelationId: reserved ? 'correlation' : null,
   };
-  const transaction = jest.fn(async (work: (tx: object) => Promise<unknown>) => work({}));
+  const commit = jest.fn();
+  const transaction = jest.fn(async (work: (tx: object) => Promise<unknown>) => {
+    const result = await work({});
+    commit();
+    return result;
+  });
+  const reread = jest.fn((after: ReturnRequestRow): ReturnRequestRow | null => after);
+  const findWithLines = jest.fn().mockResolvedValue(row);
   const prisma = { transaction } as unknown as PrismaService;
   const repo = {
-    findWithLines: jest.fn().mockResolvedValue(row),
+    findWithLines,
+    snapshotForDecision: jest.fn().mockResolvedValue(row),
     findReturnParties: jest.fn().mockResolvedValue(row),
     lockRequest: jest.fn().mockResolvedValue(row),
     reserveDispatch: jest.fn().mockResolvedValue(true),
     releaseDispatch: jest.fn().mockResolvedValue(true),
-    advance: jest.fn().mockResolvedValue(true),
+    advance: jest.fn(async (_tx: unknown, _locked: unknown, data: Partial<ReturnRequestRow>) => {
+      findWithLines.mockResolvedValue(reread({ ...row, ...data }));
+      return true;
+    }),
     insertHistory: jest.fn(),
   };
   const repository = repo as unknown as ReturnRepository;
@@ -83,8 +124,132 @@ function fixture(profile: string | undefined, status = 'AUTHORIZED', reserved = 
     goods,
   );
   const source = new ReturnDispatchSourceService(prisma, repository, env);
-  return { returns, source, repo, row, goods, transaction, enqueue };
+  return { returns, source, repo, row, goods, transaction, enqueue, commit, reread };
 }
+
+describe('return decision verification', () => {
+  it.each([
+    ['authorize', 'AUTHORIZED', supplier],
+    ['reject', 'REJECTED', supplier],
+    ['cancel', 'CANCELLED', buyer],
+  ] as const)(
+    'aborts %s on a crossed row and allows the same key to retry',
+    async (command, status, organizationId) => {
+      const { returns, repo, reread, commit, enqueue } = fixture(parts, 'REQUESTED');
+      const record = jest.fn();
+      const attempt = () =>
+        as({ organizationId }, () =>
+          command === 'cancel'
+            ? returns.cancel(id, { expectedStatus: 'REQUESTED' }, key, record)
+            : returns[command](id, key, record),
+        );
+      reread.mockImplementationOnce((after) => ({
+        ...after,
+        organizationId: 'other',
+        reason: 'foreign private reason',
+      }));
+      await expect(attempt()).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Return decision could not be verified',
+      });
+      expect(repo.advance).toHaveBeenCalledTimes(1);
+      expect(commit).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+
+      const view = await attempt();
+      expect(view).toMatchObject({ id, status, version: 2, reason: 'علت خصوصی' });
+      expect(record).toHaveBeenCalledWith(expect.anything(), view);
+      expect(commit).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      const event = enqueue.mock.calls[0]![1];
+      expect(event).toMatchObject({
+        aggregateId: id,
+        organizationId: buyer,
+        eventName: 'RETURN_' + status,
+      });
+      expect(event.payload).not.toHaveProperty('reason');
+    },
+  );
+
+  it('refuses a snapshot outside the locked order before writing', async () => {
+    const { returns, row, repo } = fixture(parts, 'REQUESTED');
+    repo.snapshotForDecision.mockResolvedValueOnce({ ...row, orderId: 'other' });
+    await expect(
+      as({ organizationId: supplier }, () => returns.reject(id, key)),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(repo.advance).not.toHaveBeenCalled();
+    expect(repo.insertHistory).not.toHaveBeenCalled();
+  });
+
+  it.each([null, { rejectedBy: 'other' }, { rejectedAt: new Date(0) }])(
+    'rejects a missing or misattributed rejection %j',
+    async (patch) => {
+      const { returns, reread, enqueue } = fixture(parts, 'REQUESTED');
+      reread.mockImplementationOnce((after) => patch && { ...after, ...patch });
+      await expect(
+        as({ organizationId: supplier }, () => returns.reject(id, key)),
+      ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { id: 'other' },
+    { orderId: 'other' },
+    { organizationId: 'other' },
+    { supplierOrganizationId: 'other' },
+    { reason: 'foreign' },
+    { requestedBy: 'other' },
+    { status: 'REQUESTED' },
+    { version: 3 },
+    { authorizedBy: 'other' },
+    { authorizedAt: new Date(0) },
+    { updatedAt: new Date(0) },
+    { lines: [] },
+  ])('rejects a changed decision field %j', async (patch) => {
+    const { returns, reread, enqueue } = fixture(parts, 'REQUESTED');
+    reread.mockImplementationOnce((after) => ({ ...after, ...patch }));
+    await expect(
+      as({ organizationId: supplier }, () => returns.authorize(id, key)),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { id: 'other' },
+    { organizationId: 'other' },
+    { returnRequestId: 'other' },
+    { orderLineId: 'other' },
+    { productId: 'other' },
+    { quantity: 2 },
+  ])('rejects an altered second line %j', async (patch) => {
+    const { returns, reread, enqueue } = fixture(parts, 'REQUESTED');
+    reread.mockImplementationOnce((after) => ({
+      ...after,
+      lines: after.lines.map((line, i) => (i === 1 ? { ...line, ...patch } : line)),
+    }));
+    await expect(
+      as({ organizationId: supplier }, () => returns.reject(id, key)),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { cancelledFrom: 'REQUESTED' },
+    { authorizedBy: 'other' },
+    { cancelledBy: 'other' },
+    { cancelledAt: new Date(0) },
+  ] as const)('preserves the authorization on cancellation %j', async (patch) => {
+    const { returns, goods, reread, enqueue } = fixture(selected);
+    goods.shipmentOf.mockResolvedValue(null);
+    reread.mockImplementationOnce((after) => ({ ...after, ...patch }));
+    await expect(as({}, () => returns.cancel(id, authorized, key))).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+});
 
 describe('return dispatch deployment selection', () => {
   it.each([undefined, '{', parts])(
@@ -134,8 +299,7 @@ describe('return dispatch deployment selection', () => {
   );
 
   it('still cancels a requested return with audit and outbox, then rechecks the buyer on replay', async () => {
-    const { returns, repo, row, goods, enqueue } = fixture(parts, 'REQUESTED');
-    repo.findWithLines.mockResolvedValue({ ...row, status: 'CANCELLED' });
+    const { returns, repo, goods, enqueue } = fixture(parts, 'REQUESTED');
     await as({}, async () => {
       await expect(returns.cancel(id, { expectedStatus: 'REQUESTED' }, key)).resolves.toMatchObject(
         { status: 'CANCELLED' },
@@ -174,7 +338,7 @@ describe('return dispatch deployment selection', () => {
   });
 
   it('asks only for the buyer and only cancels authorized goods on confirmed absence', async () => {
-    const { returns, repo, goods, row } = fixture(selected);
+    const { returns, repo, goods } = fixture(selected);
     await expect(
       as({ organizationId: supplier }, () => returns.cancel(id, authorized, key)),
     ).rejects.toMatchObject({ code: 'FORBIDDEN' });
@@ -185,9 +349,6 @@ describe('return dispatch deployment selection', () => {
         details: [{ code: 'RETURN_DISPATCHED' }],
       });
       expect(repo.advance).not.toHaveBeenCalled();
-      repo.findWithLines
-        .mockResolvedValueOnce(row)
-        .mockResolvedValueOnce({ ...row, status: 'CANCELLED' });
       await expect(returns.cancel(id, authorized, key)).resolves.toMatchObject({
         status: 'CANCELLED',
       });
