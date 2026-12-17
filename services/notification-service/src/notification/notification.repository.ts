@@ -242,22 +242,15 @@ export class NotificationRepository {
       // each of the four window tests below and could decide them
       // inconsistently.
       //
-      // Separately, and deliberately left alone here: `expiresAt` below is the
-      // *application* clock, while the window test (`expires_at <= now()`) and
-      // the constraint's second half (`first_seen_at < expires_at`) read the
-      // *database* clock. The two only disagree by clock skew, and
-      // NOTIFICATION_DEDUPE_RETENTION_DAYS is an integer of at least 1, so a
-      // violation would need the application to be a full day behind the
-      // database. That is a latent coupling, not this defect — the row that
-      // failed had seen_count 2, the repeat branch, which does not write
-      // `expires_at` at all. Computing it in SQL would remove the coupling and
-      // is worth doing on its own, with its own tests.
-      const expiresAt = new Date(Date.now() + dedupeRetentionDays * DAY_MS);
+      // Start expiry from the same transaction time as first_seen_at on
+      // insert and reopen (EXCLUDED.expires_at). A fixed 24 hours keeps
+      // retention independent of daylight-saving changes in the session zone.
       const decided = await tx.$queryRaw<{ fresh: boolean; seen_count: number }[]>`
         INSERT INTO "notification_dedupe"
           ("dedupe_key", "organization_id", "intent_id", "first_seen_at", "last_seen_at", "seen_count", "expires_at")
         VALUES
-          (${intent.dedupeKey}, ${intent.organizationId}, ${intent.id}, now(), now(), 1, ${expiresAt})
+          (${intent.dedupeKey}, ${intent.organizationId}, ${intent.id}, now(), now(), 1,
+           now() + ${dedupeRetentionDays} * INTERVAL '24 hours')
         ON CONFLICT ("dedupe_key") DO UPDATE SET
           -- GREATEST, not bare now() -- see the note above this statement.
           "last_seen_at"  = GREATEST("notification_dedupe"."last_seen_at", now()),

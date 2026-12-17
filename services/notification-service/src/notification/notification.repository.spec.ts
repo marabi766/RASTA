@@ -1,11 +1,126 @@
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { parseProvinceProfile } from '@rasta/config';
 import { Prisma, type NotificationIntent } from '../generated/prisma';
+import type { IntentInput } from '../intake/intake';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import type { PrismaService } from '../prisma/prisma.service';
 import { ResolutionWorker } from '../resolution/resolution.worker';
 import { INSPECTION_EXPIRING_RULE, rulesForProfile } from '../rules/rules';
 import { LeaseLostError, NotificationRepository } from './notification.repository';
+
+describe('notification dedupe window', () => {
+  const dayMs = 86_400_000;
+  const start = Date.parse('2026-03-07T12:00:00Z');
+
+  function intent(id: string): IntentInput {
+    return {
+      id,
+      organizationId: 'org-a',
+      sourceEventId: `event-${id}`,
+      sourceEventName: 'INSPECTION_EXPIRING',
+      sourceTopic: 'rasta.insurance.v1',
+      sourcePartitionKey: 'inspection-a',
+      sourceStreamSeq: null,
+      occurredAt: new Date(start),
+      correlationId: 'correlation-a',
+      causationId: null,
+      ruleKey: 'inspection.expiring',
+      templateKey: 'inspection.expiring.in-app',
+      severity: 'WARNING',
+      classification: 'ROUTINE',
+      subjectType: 'TechnicalInspection',
+      subjectId: 'inspection-a',
+      dedupeKey: 'a'.repeat(64),
+      contextData: { assetId: 'AST_1', validTo: '2026-03-14', daysRemaining: 7 },
+      droppedContextKeys: [],
+    };
+  }
+
+  it.each(['2000-01-01', '2050-01-01'])(
+    'uses transaction time for inserts and reopens with the application clock at %s',
+    async (applicationDate) => {
+      const db = new DatabaseSync(':memory:');
+      jest.useFakeTimers({ now: Date.parse(applicationDate) });
+      try {
+        let transactionTime = start;
+        db.function('now', () => transactionTime);
+        db.exec(`
+          CREATE TABLE processed_event (event_id, consumer_name, PRIMARY KEY (event_id, consumer_name));
+          CREATE TABLE notification_dedupe (
+            dedupe_key TEXT PRIMARY KEY, organization_id, intent_id,
+            first_seen_at, last_seen_at, seen_count, expires_at
+          );
+        `);
+        const tx = {
+          notificationIntent: { create: jest.fn() },
+          $queryRaw(
+            strings: TemplateStringsArray,
+            ...values: (string | number | Date)[]
+          ): Record<string, SQLOutputValue>[] {
+            // Execute the repository SQL with SQLite timestamps in milliseconds.
+            const sql = strings
+              .join('?')
+              .replace("INTERVAL '24 hours'", String(dayMs))
+              .replace('GREATEST(', 'max(');
+            return db.prepare(sql).all(...values.map((v) => (v instanceof Date ? v.getTime() : v)));
+          },
+        };
+        const prisma = {
+          transaction: (work: (client: typeof tx) => Promise<unknown>): Promise<unknown> =>
+            work(tx),
+        } as unknown as PrismaService;
+        const repository = new NotificationRepository(prisma);
+        const window = db.prepare('SELECT * FROM notification_dedupe WHERE organization_id = ?');
+        const expiry = start + 2 * dayMs;
+        await expect(repository.ingest(intent('first'), 2)).resolves.toEqual({ kind: 'CREATED' });
+        expect(window.get('org-a')).toMatchObject({
+          first_seen_at: start,
+          last_seen_at: start,
+          expires_at: expiry,
+          seen_count: 1,
+        });
+
+        transactionTime = expiry - 1;
+        await expect(repository.ingest(intent('first'), 1)).resolves.toEqual({
+          kind: 'DUPLICATE_EVENT',
+        });
+        await expect(repository.ingest(intent('repeat'), 1)).resolves.toEqual({
+          kind: 'DEDUPED',
+          seenCount: 2,
+        });
+        expect(window.get('org-a')).toMatchObject({ last_seen_at: expiry - 1, expires_at: expiry });
+        // An older transaction acquires the row lock last. GREATEST must preserve last_seen_at.
+        transactionTime = start - 1;
+        await expect(repository.ingest(intent('older'), 1)).resolves.toEqual({
+          kind: 'DEDUPED',
+          seenCount: 3,
+        });
+        expect(window.get('org-a')).toMatchObject({
+          intent_id: 'first',
+          first_seen_at: start,
+          last_seen_at: expiry - 1,
+          expires_at: expiry,
+        });
+
+        transactionTime = expiry;
+        await expect(repository.ingest(intent('reopened'), 3)).resolves.toEqual({
+          kind: 'CREATED',
+        });
+        expect(window.get('org-a')).toMatchObject({
+          intent_id: 'reopened',
+          first_seen_at: expiry,
+          last_seen_at: expiry,
+          expires_at: expiry + 3 * dayMs,
+          seen_count: 1,
+        });
+        expect(tx.notificationIntent.create).toHaveBeenCalledTimes(2);
+      } finally {
+        jest.useRealTimers();
+        db.close();
+      }
+    },
+  );
+});
 
 describe('notification dispatch transaction', () => {
   const batches = [
