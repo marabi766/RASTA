@@ -48,6 +48,13 @@ function unverifiedDecision(): RastaError {
   return new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Return decision could not be verified');
 }
 
+function unverifiedRelease(): RastaError {
+  return new RastaError(
+    ERROR_CODES.INTERNAL_ERROR,
+    'Return dispatch release could not be verified',
+  );
+}
+
 /** Even on supplier reads, the buyer owns every line of the filing. */
 function hasBoundLines(row: ReturnRequestRow): boolean {
   return (
@@ -408,7 +415,7 @@ export class ReturnService {
     }
 
     return this.prisma.transaction(async (tx) => {
-      const locked = await this.repository.lockRequest(tx, id);
+      const locked = await this.repository.lockRequest(tx, id, row.organizationId);
       if (!locked) throw RastaError.notFound('ReturnRequest', id);
       assertReturnVisible(locked);
       RETURN_AUTHORISATION.reconcile(locked);
@@ -424,7 +431,20 @@ export class ReturnService {
         throw notReservedRefusal(id);
       }
 
+      // Bind the filing and its lines to both the withdrawal and the row now locked.
+      if (!isDeepStrictEqual(row, { ...row, ...locked })) throw unverifiedRelease();
+      const before = await this.repository.snapshotForDecision(tx, locked);
+      if (!before || !isDeepStrictEqual(before, row)) throw unverifiedRelease();
+
       const at = new Date(Math.max(Date.now(), locked.updatedAt.getTime()));
+      const expected: ReturnRequestRow = {
+        ...before,
+        dispatchReservationId: null,
+        dispatchReservedAt: null,
+        dispatchReservedBy: null,
+        dispatchReservedCorrelationId: null,
+        updatedAt: at,
+      };
       const releaseId = newId(ID_PREFIX.returnDispatchRelease);
       const released = await this.repository.releaseDispatch(
         tx,
@@ -445,6 +465,9 @@ export class ReturnService {
         },
       );
       if (!released) throw RastaError.optimisticLockFailed('ReturnRequest', id);
+      const after = await this.repository.findWithLines(id, tx, locked.organizationId);
+      if (!after || !isDeepStrictEqual(after, expected)) throw unverifiedRelease();
+
       // The release's audit record, with it (AGENTS.md S-06; Codex r2 on #339, finding 1): the
       // person who reconciled, inventory's withdrawal, the reservation that ended. The request's
       // status and version do not move.
@@ -467,8 +490,6 @@ export class ReturnService {
       });
       returnTransitionsTotal.inc({ service: SERVICE_NAME, to: 'DISPATCH_RELEASED' });
 
-      const after = await this.repository.findWithLines(id, tx);
-      if (!after) throw new Error(`Return request ${id} vanished inside its own transaction`);
       const view = toReturnView(after);
       await record?.(tx, view);
       return view;

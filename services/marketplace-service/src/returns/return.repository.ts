@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import type { Prisma } from '../generated/prisma';
+import { Prisma } from '../generated/prisma';
 import type { OrderParties } from '../access/access';
 import { PARTY_SELECT, partyWhere, readOrderParties } from '../access/party-lookup';
 import type { ReturnParties } from './return-access';
@@ -161,10 +161,18 @@ export class ReturnRepository {
   }
 
   /**
-   * Locks one request `FOR UPDATE`. Unscoped because the supplier decides a request the buyer
-   * owns; the caller checks both visibility and the party before anything is written.
+   * Lock the buyer's request, pinning its tenant when already known from a party read.
+   * The caller checks visibility and the acting party before writing.
    */
-  async lockRequest(tx: ExtendedPrismaClient, id: string): Promise<LockedReturnRow | null> {
+  async lockRequest(
+    tx: ExtendedPrismaClient,
+    id: string,
+    organizationId?: string,
+  ): Promise<LockedReturnRow | null> {
+    const scope =
+      organizationId === undefined
+        ? Prisma.empty
+        : Prisma.sql`AND organization_id = ${organizationId}`;
     const rows = await runUnscoped(
       'a return request names two organizations and its supplier decides it; the party check follows in access',
       () => tx.$queryRaw<RawLockedReturn[]>`
@@ -172,7 +180,7 @@ export class ReturnRepository {
                authorized_at, return_shipment_id, dispatch_reservation_id, dispatch_reserved_at,
                dispatch_reserved_by, dispatch_reserved_correlation_id, updated_at
         FROM "return_request"
-        WHERE id = ${id}
+        WHERE id = ${id} ${scope}
         FOR UPDATE
       `,
     );
@@ -195,14 +203,14 @@ export class ReturnRepository {
     };
   }
 
-  /** Capture the original filing under the decision lock, before any status write. */
+  /** Capture the original filing under the request lock before a decision or release. */
   async snapshotForDecision(
     tx: ExtendedPrismaClient,
     locked: LockedReturnRow,
   ): Promise<ReturnRequestRow | null> {
     const { id, organizationId, supplierOrganizationId, orderId, status, version } = locked;
     return runUnscoped(
-      'the authorized supplier reads the buyer filing scoped to the locked request and both parties',
+      'an authorized party reads the buyer filing scoped to the locked request and both parties',
       () =>
         tx.returnRequest.findUnique({
           where: { id, organizationId, supplierOrganizationId, orderId, status, version },
@@ -332,6 +340,8 @@ export class ReturnRepository {
         const { count } = await tx.returnRequest.updateMany({
           where: {
             id: locked.id,
+            organizationId: locked.organizationId,
+            status: locked.status,
             version: locked.version,
             dispatchReservationId: locked.dispatchReservationId,
           },

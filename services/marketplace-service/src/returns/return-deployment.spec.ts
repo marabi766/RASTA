@@ -2,7 +2,7 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
 import type { PrismaService } from '../prisma/prisma.service';
-import type { IdempotencyStore } from '../shared/idempotency';
+import { IdempotencyStore } from '../shared/idempotency';
 import { DISPATCH_SOURCE_CALLER, ReturnDispatchSourceService } from './dispatch-source';
 import { ReturnController } from './return.controller';
 import type { ReturnRepository, ReturnRequestRow } from './return.repository';
@@ -102,7 +102,19 @@ function fixture(
     findReturnParties: jest.fn().mockResolvedValue(row),
     lockRequest: jest.fn().mockResolvedValue(row),
     reserveDispatch: jest.fn().mockResolvedValue(true),
-    releaseDispatch: jest.fn().mockResolvedValue(true),
+    releaseDispatch: jest.fn(async (_tx: unknown, _locked: unknown, { at }: { at: Date }) => {
+      findWithLines.mockResolvedValueOnce(
+        reread({
+          ...row,
+          dispatchReservationId: null,
+          dispatchReservedAt: null,
+          dispatchReservedBy: null,
+          dispatchReservedCorrelationId: null,
+          updatedAt: at,
+        }),
+      );
+      return true;
+    }),
     advance: jest.fn(async (_tx: unknown, _locked: unknown, data: Partial<ReturnRequestRow>) => {
       findWithLines.mockResolvedValue(reread({ ...row, ...data }));
       return true;
@@ -357,12 +369,141 @@ describe('return dispatch deployment selection', () => {
     expect(repo.advance).toHaveBeenCalledTimes(1);
   });
 
+  it('aborts a crossed release after withdrawal and frees the same key for retry', async () => {
+    const { returns, repo, goods, row, reread, enqueue, commit } = fixture(
+      selected,
+      'AUTHORIZED',
+      true,
+    );
+    goods.withdraw.mockResolvedValue({ outcome: 'WITHDRAWN', withdrawnAt: now });
+    const store = new IdempotencyStore({} as PrismaService, {} as MarketplaceEnv);
+    jest
+      .spyOn(store, 'claim')
+      .mockResolvedValueOnce({ kind: 'PROCEED', token: 'first' })
+      .mockResolvedValueOnce({ kind: 'PROCEED', token: 'second' });
+    const release = jest.spyOn(store, 'release').mockResolvedValue(undefined);
+    const complete = jest.spyOn(store, 'complete').mockResolvedValue(undefined);
+    const controller = new ReturnController(returns, store, { RASTA_PROVINCE_PROFILE: selected });
+    const attempt = () => as({}, () => controller.reconcileDispatch(id, key));
+    reread.mockImplementationOnce((after) => ({
+      ...after,
+      organizationId: 'other',
+      reason: 'foreign private reason',
+      lines: after.lines.map((line) => ({ ...line, organizationId: 'other' })),
+    }));
+
+    await expect(attempt()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Return dispatch release could not be verified',
+    });
+    expect(repo.releaseDispatch).toHaveBeenCalledTimes(1);
+    expect(commit).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+    const endpoint = 'POST /v1/returns/:id/dispatch-reconciliation';
+    expect(release).toHaveBeenCalledWith(endpoint, key, 'first');
+
+    const view = await attempt();
+    expect(goods.withdraw.mock.calls).toEqual([
+      [supplier, id, row.dispatchReservationId],
+      [supplier, id, row.dispatchReservationId],
+    ]);
+    expect(view).toMatchObject({
+      buyerOrganizationId: buyer,
+      reason: row.reason,
+      dispatchReservedAt: null,
+    });
+    expect(repo.findWithLines).toHaveBeenLastCalledWith(id, expect.anything(), buyer);
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledTimes(1);
+    expect(complete).toHaveBeenCalledWith(
+      expect.anything(),
+      endpoint,
+      key,
+      'second',
+      200,
+      view,
+      undefined,
+    );
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    const event = enqueue.mock.calls[0]![1];
+    expect(event).toMatchObject({
+      organizationId: buyer,
+      eventName: 'RETURN_DISPATCH_RELEASED',
+      payload: {
+        returnRequestId: id,
+        reservationId: row.dispatchReservationId,
+        withdrawnAt: now.toISOString(),
+      },
+    });
+    expect(event.payload).not.toHaveProperty('reason');
+  });
+
+  it.each(['lock', 'filing'])('refuses a crossed %s before attempting release', async (step) => {
+    const { returns, repo, goods, row, commit, enqueue } = fixture(selected, 'AUTHORIZED', true);
+    goods.withdraw.mockResolvedValue({ outcome: 'WITHDRAWN', withdrawnAt: now });
+    if (step === 'lock')
+      repo.lockRequest.mockResolvedValueOnce({ ...row, organizationId: 'other' });
+    else
+      repo.snapshotForDecision.mockResolvedValueOnce({ ...row, reason: 'foreign private reason' });
+    await expect(
+      as({ organizationId: supplier }, () => returns.reconcileDispatch(id, key)),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(repo.lockRequest).toHaveBeenCalledWith(expect.anything(), id, buyer);
+    expect(repo.releaseDispatch).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null,
+    { id: 'other' },
+    { organizationId: 'other' },
+    { supplierOrganizationId: 'other' },
+    { orderId: 'other' },
+    { reason: 'foreign' },
+    { lines: [] },
+    { status: 'CANCELLED' },
+    { version: 3 },
+    { dispatchReservationId: 'reservation' },
+    { dispatchReservedAt: now },
+    { dispatchReservedBy: DISPATCH_SOURCE_CALLER },
+    { dispatchReservedCorrelationId: 'correlation' },
+    { updatedAt: new Date(0) },
+  ])('refuses release before audit and receipt on a mismatched reread %j', async (patch) => {
+    const { returns, goods, reread, commit, enqueue } = fixture(selected, 'AUTHORIZED', true);
+    goods.withdraw.mockResolvedValue({ outcome: 'WITHDRAWN', withdrawnAt: now });
+    const record = jest.fn();
+    reread.mockImplementationOnce((after) => patch && { ...after, ...patch });
+    await expect(
+      as({ organizationId: supplier }, () => returns.reconcileDispatch(id, key, record)),
+    ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(commit).not.toHaveBeenCalled();
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { organizationId: 'other' },
+    { returnRequestId: 'other' },
+    { productId: 'other' },
+    { quantity: 2 },
+  ])('refuses a changed second line on release %j', async (patch) => {
+    const { returns, goods, reread, enqueue } = fixture(selected, 'AUTHORIZED', true);
+    goods.withdraw.mockResolvedValue({ outcome: 'WITHDRAWN', withdrawnAt: now });
+    reread.mockImplementationOnce((after) => ({
+      ...after,
+      lines: after.lines.map((line, index) => (index === 1 ? { ...line, ...patch } : line)),
+    }));
+    await expect(as({}, () => returns.reconcileDispatch(id, key))).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
   it('releases only after withdrawal and rechecks access on reconciliation replay', async () => {
     const { returns, repo, goods, row, enqueue } = fixture(selected, 'AUTHORIZED', true);
     goods.withdraw.mockResolvedValue({ outcome: 'WITHDRAWN', withdrawnAt: now });
-    repo.findWithLines
-      .mockResolvedValueOnce(row)
-      .mockResolvedValue({ ...row, dispatchReservedAt: null, dispatchReservationId: null });
     await as({}, async () => {
       await expect(returns.reconcileDispatch(id, key)).resolves.toMatchObject({
         dispatchReservedAt: null,

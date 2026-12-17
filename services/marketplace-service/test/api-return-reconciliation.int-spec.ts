@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
+import { ReturnRepository } from '../src/returns/return.repository';
 import {
   apiKey,
   apiTenant,
@@ -622,16 +623,54 @@ describe('return request: conditional cancellation and reconciliation of a dispa
       expect(askedInventory(requested)).toEqual([]);
     });
 
-    it('replays a retried reconciliation with its key, and records one release', async () => {
+    it('rolls back a crossed reread and retries the withdrawn reservation with the same key', async () => {
       const { returnId } = await aReturn();
-      await reserve(returnId).expect(200);
+      const reserved = await reserve(returnId).expect(200);
+      const reservationId = reserved.body.dispatchReservationId as string;
+      const before = await stored(returnId);
+      const eventsBefore = await eventsOf(returnId);
       const key = apiKey('rrc-rec-same');
+      const attempt = () => reconcile(returnId, buyer(buyerOrg), key);
+      const repository = harness.app.get(ReturnRepository);
+      const read = repository.findWithLines.bind(repository);
+      const crossed = jest
+        .spyOn(repository, 'findWithLines')
+        .mockImplementation(async (id, tx, org) => {
+          const row = await read(id, tx, org);
+          if (!row || !tx || id !== returnId) return row;
+          return {
+            ...row,
+            organizationId: strangerOrg,
+            reason: 'foreign private reason',
+            lines: row.lines.map((line) => ({ ...line, organizationId: strangerOrg })),
+          };
+        });
+      try {
+        const failed = await attempt().expect(500);
+        expect(failed.text).not.toContain('foreign private reason');
+      } finally {
+        crossed.mockRestore();
+      }
+      const withdrawal = harness.inventory.withdrawals.get(reservationId);
+      expect(withdrawal).toBeDefined();
+      expect(await stored(returnId)).toEqual(before);
+      expect(await eventsOf(returnId)).toEqual(eventsBefore);
 
-      const first = await reconcile(returnId, buyer(buyerOrg), key).expect(200);
-      const replay = await reconcile(returnId, buyer(buyerOrg), key).expect(200);
-
+      const first = await attempt().expect(200);
+      const replay = await attempt().expect(200);
+      expect(first.body).toMatchObject({
+        buyerOrganizationId: buyerOrg,
+        status: 'AUTHORIZED',
+        version: 2,
+        dispatchReservedAt: null,
+      });
       expect(replay.body).toEqual(first.body);
-      expect((await stored(returnId))?.releases).toBe(1);
+      expect(await releasesOf(returnId)).toMatchObject([
+        { organizationId: buyerOrg, reservationId, withdrawnAt: new Date(withdrawal!.withdrawnAt) },
+      ]);
+      expect(
+        askedInventory(returnId).filter((call) => call.route === 'dispatch-withdrawal'),
+      ).toHaveLength(2);
       // One release, one audit record: the replay writes neither.
       expect(
         (await eventsOf(returnId)).filter(
