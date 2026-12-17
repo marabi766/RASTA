@@ -20,7 +20,7 @@ import {
 } from '@/lib/order-fields';
 import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
 import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
-import type { Order, ReadResult } from '@/server/orders';
+import type { Order, OrderDetail, ReadResult } from '@/server/orders';
 
 import { OrderAmountNotice, formatOrderAmount } from '../OrdersScreen';
 import { OrderCommandForm } from './OrderCommandForm';
@@ -46,7 +46,7 @@ import { ownValue } from '@/lib/own-key';
  */
 
 export interface OrderDetailScreenProps {
-  readonly result: ReadResult<Order>;
+  readonly result: ReadResult<OrderDetail>;
   /** The active organization is the buyer. This selects copy only, never commands. */
   readonly isBuyer?: boolean;
   readonly csrfToken: string;
@@ -322,6 +322,11 @@ export function OrderDetailScreen({
           <Alert tone="warning" className="mt-3">
             {branch}
           </Alert>
+        ) : null}
+        {order.trackingReference ? (
+          <p className="mt-2 wrap-anywhere text-sm">
+            کد رهگیری ارسال: <IsolatedText>{order.trackingReference}</IsolatedText>
+          </p>
         ) : null}
         {order.cancellationReason ? (
           <p className="mt-2 wrap-anywhere text-sm">

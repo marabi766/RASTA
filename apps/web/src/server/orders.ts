@@ -9,6 +9,7 @@ import {
   orderReviewReceiptMessage,
   orderReviewReceiptProof,
   orderReviewReceiptSchema,
+  plainText,
 } from '@rasta/contracts';
 
 import { firstIssuePerField } from '@/lib/form-issues';
@@ -137,6 +138,13 @@ const orderSchema = orderFields.refine(({ lines, currency, totalAmountMinor }) =
  */
 export type Order = z.infer<typeof orderSchema>;
 
+const orderDetailSchema = orderSchema
+  .safeExtend({
+    trackingReference: plainText().min(1).max(LIMITS.trackingReference.max).optional(),
+  })
+  .refine((order) => !order.trackingReference || utcInstant.safeParse(order.fulfilledAt).success);
+export type OrderDetail = z.infer<typeof orderDetailSchema>;
+
 // These references are needed only to verify a return. Keep them out of Order.
 const returnOrderSchema = orderSchema.safeExtend({
   economicTransactionId: z.string().nullish(),
@@ -240,11 +248,11 @@ const PLATFORM_ROLES = [SUPER_ROLE, 'UNION_ADMIN'] as const;
 const SUPPLIER_COMMAND_ROLES = [...PLATFORM_ROLES, 'ORGANIZATION_ADMIN', 'SUPPLIER'] as const;
 const BUYER_COMMAND_ROLES = [...PLATFORM_ROLES, 'ORGANIZATION_ADMIN', 'PROCUREMENT_USER'] as const;
 
-export function fetchOrder(session: WebSession, orderId: string): Promise<ReadResult<Order>> {
+export function fetchOrder(session: WebSession, orderId: string): Promise<ReadResult<OrderDetail>> {
   return read(
     session,
     `/v1/orders/${encodeURIComponent(orderId)}`,
-    orderSchema,
+    orderDetailSchema,
     (order, organizationId, roles) =>
       order.id === orderId &&
       (isOrderParty(order, organizationId) || PLATFORM_ROLES.some((role) => roles.includes(role))),

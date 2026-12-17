@@ -51,6 +51,7 @@ import {
   MAX_ORDER_LINES,
   MAX_ORDER_LINE_QUANTITY,
   cancelOrderSchema,
+  fulfillOrderSchema,
   raiseDisputeSchema,
   resolveDisputeSchema,
 } from './dto';
@@ -427,14 +428,31 @@ export class OrderService {
   // Reads
   // =========================================================================
 
-  async get(orderId: string): Promise<OrderView> {
+  async get(orderId: string): Promise<OrderView & { trackingReference?: string }> {
     const row = await this.repository.findForParty(orderId);
     if (!row || row.id !== orderId || !hasBoundChildren(row)) {
       throw RastaError.notFound('Order', orderId);
     }
 
     assertOrderVisible(row);
-    return projectVerifiedOrder(row);
+    const [shipment] = row.fulfillments;
+    if (!shipment) return projectVerifiedOrder(row);
+    const reference = fulfillOrderSchema.shape.trackingReference.safeParse(
+      shipment.trackingReference ?? undefined,
+    );
+    if (
+      row.fulfillments.length !== 1 ||
+      shipment.orderId !== row.id ||
+      shipment.organizationId !== row.organizationId ||
+      shipment.fulfilledByOrganizationId !== row.supplierOrganizationId ||
+      !(shipment.fulfilledAt instanceof Date) ||
+      shipment.fulfilledAt.getTime() !== row.fulfilledAt?.getTime() ||
+      !reference.success
+    ) {
+      throw RastaError.notFound('Order', orderId);
+    }
+    const view = projectVerifiedOrder(row);
+    return reference.data ? { ...view, trackingReference: reference.data } : view;
   }
 
   /**

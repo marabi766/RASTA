@@ -2,6 +2,9 @@
  * @jest-environment node
  */
 import { createHmac } from 'node:crypto';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { OrderDetailScreen } from '@/app/orders/[id]/OrderDetailScreen';
 import { submitOrderCommand } from '@/app/orders/[id]/actions';
 import { IDLE_ORDER_COMMAND_FORM } from '@/app/orders/[id]/form-state';
 import { CSRF_FIELD } from './csrf';
@@ -150,6 +153,19 @@ const values = (overrides: Partial<OrderCommandFormValues>): OrderCommandFormVal
 // ---------------------------------------------------------------------------
 
 describe('reading an order', () => {
+  it.each([
+    { trackingReference: '   ' },
+    { trackingReference: 'x'.repeat(129) },
+    { trackingReference: 'ABC\u202e123' },
+    { trackingReference: 'ABC', fulfilledAt: null },
+  ])('rejects invalid or premature shipment tracking %#', async (fields) => {
+    const { impl } = answering({ ...ORDER, ...fields });
+    expect(await withFetch(impl, () => fetchOrder(SESSION, ORDER.id))).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
   it('keeps an amount past 2^53 exactly, as the string it arrived as', async () => {
     const { impl } = answering(ORDER);
     const result = await withFetch(impl, () => fetchOrder(SESSION, 'ORD_1'));
@@ -843,6 +859,76 @@ describe('issuing a command', () => {
   const shipped = commandReceipt(fulfilled, 'fulfill', [delivery.trackingReference, delivery.note]);
   const acknowledged = commandReceipt(received, 'confirm-receipt', [null]);
   const cancellation = commandReceipt(cancelling, 'cancel', [reason]);
+
+  it('shows seller tracking on a fresh buyer detail after confirmation and fulfilment only', async () => {
+    const load = (session: WebSession) => fetchOrder(session, ORDER.id);
+    const before = await withFetch(answering(held).impl, () => load(buyer));
+    expect(before).toMatchObject({ kind: 'OK', data: { status: 'FUNDS_HELD' } });
+    expect(before).not.toHaveProperty('data.trackingReference');
+
+    const dispatch = commandReceipt(
+      fulfilled,
+      'fulfill',
+      [delivery.trackingReference, delivery.note],
+      otherKey,
+    );
+    for (const [command, submission, response, path] of [
+      [confirm, key, accepted, 'confirm'],
+      [tracked, otherKey, dispatch, 'fulfill'],
+    ] as const) {
+      const { impl, seen } = answering(response);
+      await expect(
+        issueOrderCommand(supplier, ORDER.id, command, submission, impl),
+      ).resolves.toMatchObject({
+        kind: 'CREATED',
+        data: { id: ORDER.id },
+      });
+      expect(seen).toMatchObject([
+        {
+          url: expect.stringContaining('/v1/orders/' + ORDER.id + '/' + path),
+          method: 'POST',
+          headers: { 'idempotency-key': submission },
+          body: command.body,
+        },
+      ]);
+    }
+
+    const detail = answering({ ...fulfilled, ...delivery, availableActions: [] });
+    const reload = await withFetch(detail.impl, () => load(buyer));
+    expect(reload).toMatchObject({
+      kind: 'OK',
+      data: {
+        status: 'AWAITING_RECEIPT_CONFIRMATION',
+        receiptConfirmedAt: null,
+        trackingReference: delivery.trackingReference,
+        totalAmountMinor: HUGE,
+      },
+    });
+    expect(reload).not.toHaveProperty('data.note');
+    const html = renderToStaticMarkup(
+      createElement(OrderDetailScreen, {
+        result: reload,
+        isBuyer: true,
+        csrfToken: buyer.csrfToken,
+        mintSubmissionId: () => mintSubmissionId(buyer),
+        demoMode: 'SIMULATED',
+      }),
+    );
+    expect(html).toContain('کد رهگیری ارسال');
+    expect(html).toContain(delivery.trackingReference);
+    expect(html).not.toContain(delivery.note);
+
+    const outsider = {
+      ...buyer,
+      organizationId: 'ORG_OTHER',
+      accessToken: actingAccessToken('ORG_OTHER', ['PROCUREMENT_USER'], { sub: 'USR_OTHER' }),
+    };
+    // Even an upstream that mistakenly returns the buyer's row cannot disclose it.
+    expect(await withFetch(detail.impl, () => load(outsider))).toStrictEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
 
   it.each([
     [supplier, confirm, confirmed, 'confirm', []],

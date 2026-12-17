@@ -590,6 +590,7 @@ describe('POST /orders — supplier standing at placement', () => {
       currency: 'IRR',
       createdAt: new Date(instant),
       disputes: [],
+      fulfillments: [],
       review: null,
       idempotencyKey: KEY,
       placedBy: `USR-${BUYER_ORG}`,
@@ -1364,6 +1365,32 @@ describe('POST /orders — supplier standing at placement', () => {
         .digest('hex'),
     );
   }
+
+  it('reloads only the persisted tracking reference for the buyer after seller fulfilment', async () => {
+    const h = placement();
+    Object.assign(h.row, { status: 'FUNDS_HELD', economicTransactionId: 'TX_1' });
+    h.tx.order.update.mockImplementation(({ data }: { data: { status: string } }) =>
+      Object.assign(h.row, data),
+    );
+    const delivery = { trackingReference: 'WAYBILL-1', note: 'یادداشت خصوصی انبار' };
+    const read = () => h.controller.get(OWN_ORDER);
+    await as(seller, () => h.controller.confirm(OWN_ORDER, KEY), undefined, ['SUPPLIER']);
+    await expect(as(BUYER_ORG, read)).resolves.not.toHaveProperty('trackingReference');
+    await as(seller, () => h.controller.fulfill(OWN_ORDER, delivery, KEY + '-ship'), undefined, [
+      'SUPPLIER',
+    ]);
+    expect(h.tx.fulfillment.create).toHaveBeenCalledTimes(1);
+    const persisted = h.tx.fulfillment.create.mock.calls[0]![0].data;
+    h.repository.findForParty.mockResolvedValue({ ...h.row, fulfillments: [persisted] });
+    const detail = await as(BUYER_ORG, read);
+    expect(detail).toMatchObject({
+      status: 'AWAITING_RECEIPT_CONFIRMATION',
+      trackingReference: delivery.trackingReference,
+      receiptConfirmedAt: null,
+    });
+    expect(JSON.stringify(detail)).not.toContain(delivery.note);
+    await expect(as(VICTIM_ORG, read)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
 
   it.each(['confirm', 'fulfill'] as const)(
     'replays %s with exactly its committed reminders and no duplicate effects',
