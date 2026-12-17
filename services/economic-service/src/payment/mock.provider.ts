@@ -93,39 +93,18 @@ export class MockPaymentProvider implements PaymentProvider {
   async authorize(request: AuthorizeRequest): Promise<AuthorizeResult> {
     await this.delay();
 
-    // A directive naming a code outside the closed set is refused whole: the
-    // instrument is caller-controlled, and a code copied from it would reach
-    // the stored reference, `failure_reason`, `PAYMENT_FAILED` and the log —
-    // `fail-capture:4111111111111111` would carry a card number into all four
-    // (S-09; Codex review of PR #121, finding 4). The reference issued for it
-    // carries nothing from the instrument.
-    const directives = ['fail', ...CARRIED_DIRECTIVES] as const;
-    if (directives.some((prefix) => directive(request.instrument, prefix) === UNSUPPORTED)) {
-      const plain = this.reference(request.paymentIntentId, undefined);
-      this.states.set(plain, 'FAILED');
-      return {
-        outcome: 'FAILED',
-        providerReference: plain,
-        failureCode: UNSUPPORTED,
-        simulated: true,
-      };
+    const { providerReference, failureCode } = mockAuthorizationTerms(
+      request.paymentIntentId,
+      request.instrument,
+    );
+
+    if (failureCode) {
+      this.states.set(providerReference, 'FAILED');
+      return { outcome: 'FAILED', providerReference, failureCode, simulated: true };
     }
 
-    const reference = this.reference(request.paymentIntentId, request.instrument);
-    const failure = directive(request.instrument, 'fail');
-
-    if (failure) {
-      this.states.set(reference, 'FAILED');
-      return {
-        outcome: 'FAILED',
-        providerReference: reference,
-        failureCode: failure,
-        simulated: true,
-      };
-    }
-
-    this.states.set(reference, 'AUTHORIZED');
-    return { outcome: 'AUTHORIZED', providerReference: reference, simulated: true };
+    this.states.set(providerReference, 'AUTHORIZED');
+    return { outcome: 'AUTHORIZED', providerReference, simulated: true };
   }
 
   async capture(request: CaptureRequest): Promise<CaptureResult> {
@@ -231,27 +210,6 @@ export class MockPaymentProvider implements PaymentProvider {
     return this.states.get(providerReference) ?? 'UNKNOWN';
   }
 
-  /**
-   * A reference that carries the intent id and any capture/refund directive.
-   *
-   * Encoding the directive into the reference is what makes a capture or
-   * refund failure reachable: `capture` and `refund` are called with the
-   * reference, not with the original instrument, and a real provider's
-   * reference is opaque anyway. The refund one is only reachable this way — a
-   * refund runs later, from the reference stored on the intent. Until global
-   * audit L7-20 the directive was dropped here, so a `fail-refund:` top-up
-   * refunded normally and the refusal path was untestable from the API.
-   */
-  private reference(paymentIntentId: string, instrument: string | undefined): string {
-    const carried = CARRIED_DIRECTIVES.flatMap((prefix) => {
-      const code = directive(instrument, prefix);
-      return code === undefined ? [] : [`${prefix}:${code}`];
-    });
-    return carried.length === 0
-      ? `mock_${paymentIntentId}`
-      : mockReferenceWithDirective(paymentIntentId, carried.join(','));
-  }
-
   private async delay(): Promise<void> {
     if (this.latencyMs <= 0) return;
     await new Promise((resolve) => setTimeout(resolve, this.latencyMs));
@@ -264,6 +222,30 @@ export class MockPaymentProvider implements PaymentProvider {
  * and a code may itself contain underscores.
  */
 const CARRIED_DIRECTIVES = ['fail-capture', 'fail-refund', 'lose-refund', 'hang-refund'] as const;
+
+/**
+ * Canonical mock reference for both issuance and independent reply checks.
+ * Only closed-set capture/refund directives travel to later calls. If even
+ * one directive is unsupported, decline with a plain reference so no caller
+ * text can enter the stored reference, failure reason, event or log (S-09).
+ */
+export function mockAuthorizationTerms(
+  paymentIntentId: string,
+  instrument?: string,
+): { providerReference: string; failureCode?: string } {
+  const plain = `mock_${paymentIntentId}`;
+  const failureCode = directive(instrument, 'fail');
+  const carried: string[] = [];
+  if (failureCode === UNSUPPORTED) return { providerReference: plain, failureCode };
+  for (const prefix of CARRIED_DIRECTIVES) {
+    const code = directive(instrument, prefix);
+    if (code === UNSUPPORTED) return { providerReference: plain, failureCode: code };
+    if (code !== undefined) carried.push(`${prefix}:${code}`);
+  }
+  const providerReference =
+    carried.length === 0 ? plain : mockReferenceWithDirective(paymentIntentId, carried.join(','));
+  return { providerReference, failureCode };
+}
 
 /**
  * Reads `<prefix>:<CODE>` out of a directive string.

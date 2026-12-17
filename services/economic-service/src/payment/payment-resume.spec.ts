@@ -1,3 +1,4 @@
+import { inspect } from 'node:util';
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
 import { paymentJournals, platformId } from '../../test/payment-journals';
@@ -639,11 +640,24 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   return { ...f, request, once, keys, row, place, release };
 }
 
+// Bind only the placeholder to the generated intent. Preserve malformed and
+// crossed references so that each bad reply exercises its own rejection path.
+function topUpReply(reply: unknown) {
+  return async ({ paymentIntentId }: { paymentIntentId: string }): Promise<unknown> =>
+    reply &&
+    typeof reply === 'object' &&
+    'providerReference' in reply &&
+    reply.providerReference === simulated.providerReference
+      ? { ...reply, providerReference: `mock_${paymentIntentId}` }
+      : reply;
+}
+
 function freshTopUp(): ReturnType<typeof retry> {
   const f = retry('purged', 'CREATED');
   f.tx.paymentIntent.findUnique.mockResolvedValueOnce(null);
-  f.provider.authorize.mockResolvedValue({ ...simulated, outcome: 'AUTHORIZED' });
-  f.provider.capture.mockResolvedValue({ ...simulated, outcome: 'CAPTURED' });
+  const mock = new MockPaymentProvider();
+  f.provider.authorize.mockImplementation(mock.authorize.bind(mock));
+  f.provider.capture.mockImplementation(mock.capture.bind(mock));
   return f;
 }
 
@@ -654,9 +668,12 @@ function expectPendingTopUp(f: ReturnType<typeof retry>, authorized: boolean): v
     transactionId: null,
     failureReason: null,
   });
-  if (authorized)
-    expect(f.intent).toMatchObject({ providerReference: simulated.providerReference });
-  else expect(f.intent).not.toHaveProperty('providerReference');
+  if (authorized) {
+    expect(f.intent).toMatchObject({ providerReference: `mock_${f.intent.id}` });
+  } else {
+    expect(f.intent).not.toHaveProperty('providerReference');
+    expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
+  }
   expect(f.tx.paymentIntent.create).toHaveBeenCalledTimes(1);
   expect(f.provider.authorize).toHaveBeenCalledTimes(1);
   expect(f.provider.capture).toHaveBeenCalledTimes(authorized ? 1 : 0);
@@ -674,7 +691,7 @@ describe.each(['authorize', 'capture'] as const)('top-up %s', (stage) => {
   const outcome = authorized ? 'CAPTURED' : 'AUTHORIZED';
   const success = { ...simulated, outcome };
   const failed = { ...simulated, outcome: 'FAILED' };
-  const mismatch = { providerReference: 'different-reference' };
+  const mismatch = { providerReference: 'mock_pay_other' };
 
   it.each([
     { label: 'missing reply', reply: undefined },
@@ -685,7 +702,10 @@ describe.each(['authorize', 'capture'] as const)('top-up %s', (stage) => {
       label: 'wrong stage',
       reply: { ...simulated, outcome: authorized ? 'AUTHORIZED' : 'CAPTURED' },
     },
-    { label: 'missing simulation flag', reply: { outcome, providerReference: 'ref' } },
+    {
+      label: 'missing simulation flag',
+      reply: { outcome, providerReference: simulated.providerReference },
+    },
     { label: 'string simulation flag', reply: { ...success, simulated: 'true' } },
     { label: 'nonsimulated success', reply: { ...success, simulated: false } },
     { label: 'nonsimulated decline', reply: { ...failed, simulated: false } },
@@ -695,15 +715,11 @@ describe.each(['authorize', 'capture'] as const)('top-up %s', (stage) => {
     { label: 'contradictory success', reply: { ...success, failureCode: 'NOT_PERMITTED' } },
     { label: 'malformed decline', reply: { ...failed, failureCode: [] } },
     { label: 'internal recovery code', reply: { ...failed, failureCode: CAPTURED_NOT_CREDITED } },
-    ...(authorized
-      ? [
-          { label: 'mismatched success', reply: { ...success, ...mismatch } },
-          { label: 'mismatched decline', reply: { ...failed, ...mismatch } },
-        ]
-      : []),
+    { label: 'mismatched success', reply: { ...success, ...mismatch } },
+    { label: 'mismatched decline', reply: { ...failed, ...mismatch } },
   ])('preserves the reservation through retry on $label', async ({ reply }) => {
     const f = freshTopUp();
-    f.provider[stage].mockResolvedValue(reply);
+    f.provider[stage].mockImplementation(topUpReply(reply));
     await expect(f.request()).rejects.toMatchObject({
       code: 'INTERNAL_ERROR',
       message: authorized ? 'Inconsistent capture response' : 'Inconsistent authorization response',
@@ -716,7 +732,7 @@ describe.each(['authorize', 'capture'] as const)('top-up %s', (stage) => {
     const f = freshTopUp();
     f.provider[stage].mockImplementationOnce(async () => {
       f.provider.name = 'substitute';
-      return success;
+      return { ...success, providerReference: `mock_${f.intent.id}` };
     });
     await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expectPendingTopUp(f, authorized);
@@ -724,7 +740,7 @@ describe.each(['authorize', 'capture'] as const)('top-up %s', (stage) => {
 
   it('keeps the safe fallback for a simulated decline without a code', async () => {
     const f = freshTopUp();
-    f.provider[stage].mockResolvedValue(failed);
+    f.provider[stage].mockImplementation(topUpReply(failed));
     await expect(f.request()).resolves.toMatchObject({
       status: 'FAILED',
       simulated: true,
@@ -732,6 +748,28 @@ describe.each(['authorize', 'capture'] as const)('top-up %s', (stage) => {
     });
     expect(f.credit).not.toHaveBeenCalled();
   });
+});
+
+it.each([
+  { outcome: 'AUTHORIZED', suffix: '_fail-refund:NOT_PERMITTED' },
+  { outcome: 'FAILED', suffix: '' },
+])('rejects a changed or missing directive on $outcome', async ({ outcome, suffix }) => {
+  const f = freshTopUp();
+  const instrument = 'fail-refund:ISSUER_TIMEOUT';
+  f.provider.authorize.mockImplementation(
+    async ({ paymentIntentId }: { paymentIntentId: string }) => ({
+      simulated: true,
+      outcome,
+      providerReference: `mock_${paymentIntentId}${suffix}`,
+    }),
+  );
+  const request = () => f.request(creator, '2500', instrument);
+  await expect(request()).rejects.toMatchObject({
+    code: 'INTERNAL_ERROR',
+    message: 'Inconsistent authorization response',
+  });
+  await expect(request()).rejects.toMatchObject(unresolvedTopUp);
+  expectPendingTopUp(f, false);
 });
 
 it.each([{ name: 'substitute' }, { simulated: false }, { simulated: 'true' }])(
@@ -752,7 +790,7 @@ it('checks the locked authorization reference before credit or compensation', as
   const f = freshTopUp();
   f.provider.capture.mockImplementationOnce(async () => {
     Object.assign(f.intent, { providerReference: 'different-reference' });
-    return { ...simulated, outcome: 'CAPTURED' };
+    return { ...simulated, providerReference: `mock_${f.intent.id}`, outcome: 'CAPTURED' };
   });
   await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
   expect(f.tx.transaction.create).not.toHaveBeenCalled();
@@ -775,9 +813,6 @@ it.each([
   },
 ])('honors the actual simulated provider for %p', async ({ instrument, reason, events }) => {
   const f = freshTopUp();
-  const mock = new MockPaymentProvider();
-  f.provider.authorize.mockImplementation(mock.authorize.bind(mock));
-  f.provider.capture.mockImplementation(mock.capture.bind(mock));
   const result = await f.request(creator, '2500', instrument);
   expect(result).toMatchObject({
     status: reason ? 'FAILED' : 'CAPTURED',
@@ -793,12 +828,45 @@ it.each([
   expect(f.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  {
+    label: 'canonicalizes supported refund directives',
+    instrument: 'private-marker,lose-refund:,fail-refund:NOT_PERMITTED',
+    suffix: '_fail-refund:NOT_PERMITTED,lose-refund:PROVIDER_DECLINED',
+    reason: null,
+  },
+  {
+    label: 'declines the entire instrument for an unsupported code',
+    instrument: 'fail-refund:NOT_PERMITTED,fail-capture:private-marker',
+    suffix: '',
+    reason: 'UNSUPPORTED_DIRECTIVE',
+  },
+])(
+  'mock authorization $label without disclosing instrument text',
+  async ({ instrument, suffix, reason }) => {
+    const f = freshTopUp();
+    const result = await f.request(creator, '2500', instrument);
+    expect(result).toMatchObject({
+      status: reason ? 'FAILED' : 'CAPTURED',
+      simulated: true,
+      ...(reason ? { failureReason: reason } : {}),
+    });
+    expect(f.intent.failureReason).toBe(reason);
+    if (reason) expect(f.intent).not.toHaveProperty('providerReference');
+    else expect(f.intent).toMatchObject({ providerReference: `mock_${f.intent.id}${suffix}` });
+    expect(f.provider.capture).toHaveBeenCalledTimes(reason ? 0 : 1);
+    expect(f.credit).toHaveBeenCalledTimes(reason ? 0 : 1);
+    const events = f.ledger.enqueue.mock.calls.map(([, event]) => event);
+    expect(inspect([f.intent, events, result], { depth: null })).not.toContain('private-marker');
+  },
+);
+
 function uncreditedCapture(reply: unknown) {
   const f = freshTopUp();
   f.tx.transaction.create.mockRejectedValueOnce(
     RastaError.internal('sample capture write failure'),
   );
-  f.provider.refund.mockResolvedValue(reply);
+  f.provider.refund.mockImplementation(topUpReply(reply));
   return f;
 }
 
@@ -819,7 +887,7 @@ function expectUnresolved(
   expect(f.provider.refund).toHaveBeenCalledWith(
     expect.objectContaining({
       paymentIntentId: f.intent.id,
-      providerReference: simulated.providerReference,
+      providerReference: kind === 'REFUND' ? simulated.providerReference : `mock_${f.intent.id}`,
     }),
   );
   expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
@@ -947,7 +1015,7 @@ it('keeps a balance race unresolved until a declined refund permits one successf
   f.credit
     .mockRejectedValueOnce(walletBalanceLimit(walletId))
     .mockRejectedValueOnce(walletBalanceLimit(walletId));
-  f.provider.refund.mockResolvedValue({ ...simulated, outcome: 'FAILED' });
+  f.provider.refund.mockImplementation(topUpReply({ ...simulated, outcome: 'FAILED' }));
   await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
   await expect(f.request()).rejects.toMatchObject(unresolvedTopUp);
   expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
@@ -959,7 +1027,7 @@ it('keeps a balance race unresolved until a declined refund permits one successf
       kind: 'UNCREDITED_REFUND',
       attemptKey: key + ':uncredited',
       outcome: 'DECLINED',
-      providerReference: simulated.providerReference,
+      providerReference: `mock_${f.intent.id}`,
     }),
   );
   expect(f.intent.failureReason).toBe(CAPTURED_NOT_CREDITED);

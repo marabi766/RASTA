@@ -24,7 +24,12 @@ import {
 } from '../observability/metrics';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { MOCK_DIRECTIVE_CODES, MOCK_PROVIDER_NAME, UNSUPPORTED } from './mock.provider';
+import {
+  MOCK_DIRECTIVE_CODES,
+  MOCK_PROVIDER_NAME,
+  mockAuthorizationTerms,
+  UNSUPPORTED,
+} from './mock.provider';
 import type { PaymentProvider, RefundRequest } from './provider';
 import {
   assertTopUpCreator,
@@ -236,6 +241,9 @@ export class PaymentService {
     });
 
     this.assertTopUpProvider();
+    // Bind both outcomes to the reservation before a reply can release it
+    // or supply the reference for capture and any later compensation.
+    const expectedReference = mockAuthorizationTerms(intentId, dto.instrument).providerReference;
     const authorizationReply = await this.provider.authorize({
       paymentIntentId: intentId,
       organizationId,
@@ -247,7 +255,9 @@ export class PaymentService {
 
     this.assertTopUpProvider();
     const authorized = simulatedAuthorization.safeParse(authorizationReply);
-    if (!authorized.success) throw RastaError.internal('Inconsistent authorization response');
+    if (!authorized.success || authorized.data.providerReference !== expectedReference) {
+      throw RastaError.internal('Inconsistent authorization response');
+    }
     const authorization = authorized.data;
     if (authorization.outcome === 'FAILED') {
       return this.fail(

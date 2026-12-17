@@ -2,7 +2,7 @@ import request from 'supertest';
 import type { Server } from 'node:http';
 import { runUnscoped } from '@rasta/nest-common';
 import { admin, apiTenant, bearer, startApi, type ApiHarness } from './api-helpers';
-import { MOCK_PROVIDER_NAME } from '../src/payment/mock.provider';
+import { MOCK_PROVIDER_NAME, mockAuthorizationTerms } from '../src/payment/mock.provider';
 import { cleanup } from './helpers';
 import type {
   AuthorizeRequest,
@@ -51,17 +51,14 @@ class SilentlyRefusingProvider implements PaymentProvider {
   constructor(private readonly refuse: 'authorize' | 'capture' | 'refund') {}
 
   async authorize(request: AuthorizeRequest): Promise<AuthorizeResult> {
-    if (this.refuse === 'authorize') {
-      // FAILED with no `failureCode`. Permitted by the interface.
-      return {
-        outcome: 'FAILED',
-        providerReference: `ref-${request.paymentIntentId}`,
-        simulated: true,
-      };
-    }
+    const { providerReference } = mockAuthorizationTerms(
+      request.paymentIntentId,
+      request.instrument,
+    );
+    // FAILED with no `failureCode`. Permitted by the interface.
     return {
-      outcome: 'AUTHORIZED',
-      providerReference: `ref-${request.paymentIntentId}`,
+      outcome: this.refuse === 'authorize' ? 'FAILED' : 'AUTHORIZED',
+      providerReference,
       simulated: true,
     };
   }
