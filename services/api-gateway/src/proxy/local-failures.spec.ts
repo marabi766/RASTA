@@ -359,6 +359,75 @@ describe('audit route with the user authentication guard', () => {
 });
 
 describe('provincial module selection over HTTP', () => {
+  describe('asset quotes with insurance enabled upstream', () => {
+    const path = '/v1/assets/A1/insurance-quotes';
+    const quotes = [{ id: 'Q1' }];
+
+    beforeEach(() => {
+      // The asset service owns the object check. Only ORG_A owns A1.
+      behaviour = (req) => {
+        if (req.headers['x-organization-id'] !== 'ORG_A') {
+          throw RastaError.notFound('Asset', 'A1');
+        }
+        return quotes;
+      };
+    });
+
+    it('blocks GET and HEAD locally when only the three purchase journeys are selected', async () => {
+      const port = await startGateway(service.port, ['parts', 'procurement', 'rfq']);
+      const api = request(`http://127.0.0.1:${port}`);
+      for (const target of [
+        path,
+        '/v1/assets/A1/%69nsurance%2DQuo%74es?limit=1',
+        '/v1/assets/A1%2FB/insurance-quotes',
+        '/v1/assets/A1%2finsurance-quotes',
+      ]) {
+        for (const caller of ['A', 'B']) {
+          await api
+            .get(target)
+            .set('x-test-caller', caller)
+            .expect(403)
+            .expect(({ body }) => expect(body.code).toBe('FORBIDDEN'));
+          await api.head(target).set('x-test-caller', caller).expect(403);
+        }
+      }
+      expect(received).toHaveLength(0);
+      expect(proxy.circuitStates()).toEqual({});
+    });
+
+    it('relays owner access and foreign-tenant denials with insurance selected', async () => {
+      const port = await startGateway(service.port, ['insurance'], {
+        sub: 'subject-owner',
+        rastaUserId: 'USR_OWNER',
+        organizationId: 'ORG_A',
+        organizationIds: ['ORG_A', 'ORG_B'],
+        organizationRoles: ['ORG_A:ORGANIZATION_ADMIN', 'ORG_B:ORGANIZATION_ADMIN'],
+        roles: [],
+        expiresAt: Date.now() + 60_000,
+      });
+      const api = request(`http://127.0.0.1:${port}`);
+      const headers = { 'x-test-caller': 'ANON', authorization: 'Bearer test-user' };
+      await api.get(path).set('x-test-caller', 'ANON').expect(401);
+      await api.get(path).set(headers).set('x-organization-id', 'ORG_C').expect(403);
+      expect(received).toHaveLength(0);
+      await api.get(path).set(headers).set('x-organization-id', 'ORG_A').expect(200, quotes);
+      await api.head(path).set(headers).set('x-organization-id', 'ORG_A').expect(200);
+      await api
+        .get(path)
+        .set(headers)
+        .set('x-organization-id', 'ORG_B')
+        .expect(404)
+        .expect(({ body }) => expect(body).toMatchObject({ code: 'NOT_FOUND' }));
+      await api.head(path).set(headers).set('x-organization-id', 'ORG_B').expect(404);
+      expect(received.map((call) => [call.method, call.headers['x-organization-id']])).toEqual([
+        ['GET', 'ORG_A'],
+        ['HEAD', 'ORG_A'],
+        ['GET', 'ORG_B'],
+        ['HEAD', 'ORG_B'],
+      ]);
+    });
+  });
+
   it.each([
     ['insurance', '/v1/insurance-policies', '/v1/warehouses'],
     ['inventory', '/v1/warehouses', '/v1/insurance-policies'],

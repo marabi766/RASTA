@@ -134,11 +134,14 @@ export function provincePageEnabled(href: string): boolean {
     case 'insurance':
     case 'insurance-policies':
       return moduleEnabled('insurance');
-    case 'assets':
-      return (
-        (detail !== 'insurance-policies' && detail !== 'insurance-claims') ||
-        moduleEnabled('insurance')
-      );
+    case 'assets': {
+      // Strip Next.js's suffix only on the last segment. Decoding the whole
+      // path first could shift the operation when an asset ID contains %2F.
+      const segments = pathname.split('/');
+      const last = decodeURIComponent(segments.pop() ?? '').replace(/\.rsc$/i, '');
+      segments.push(encodeURIComponent(last));
+      return moduleEnabled(provinceApiModule(`/v1/${segments.join('/')}`));
+    }
     default:
       return true;
   }

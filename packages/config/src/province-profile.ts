@@ -171,7 +171,14 @@ export function loadProvinceProfile(source: NodeJS.ProcessEnv = process.env): Pr
 export function provinceApiModule(pathname: string): ProvinceModule | undefined {
   const [version, resource, , operation] = apiSegments(pathname);
   if (version !== 'v1') return undefined;
-  return apiModule(resource, operation);
+  const required = apiModule(resource, operation);
+  // Keep encoded slashes inside asset IDs, but also check the route a proxy
+  // that treats them as separators would see.
+  if (required || !/%2f/i.test(pathname)) return required;
+  const [, separatedResource, , separatedOperation] = apiSegments(pathname.replace(/%2f/gi, '/'));
+  return separatedResource === 'assets'
+    ? apiModule(separatedResource, separatedOperation)
+    : undefined;
 }
 
 function apiSegments(pathname: string): string[] {
@@ -222,7 +229,9 @@ function apiModule(resource?: string, operation?: string): ProvinceModule | unde
     case 'insurance-policies':
       return 'insurance';
     case 'assets':
-      return operation === 'insurance-policies' || operation === 'insurance-claims'
+      return operation === 'insurance-policies' ||
+        operation === 'insurance-claims' ||
+        operation === 'insurance-quotes'
         ? 'insurance'
         : undefined;
     default:

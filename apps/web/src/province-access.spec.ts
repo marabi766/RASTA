@@ -108,11 +108,36 @@ it.each([
   expect(provincePageEnabled('/maintenance#report-request')).toBe(false);
 });
 
+it('keeps the operation after an escaped asset ID and strips an encoded RSC suffix once', async () => {
+  restart('parts');
+  const { provincePageEnabled } = await import('./server/province');
+  expect(provincePageEnabled('/assets/A1%2FB/insurance-quotes%2Ersc')).toBe(false);
+  expect(provincePageEnabled('/assets/A1%2FB/inspections%2Ersc')).toBe(true);
+  expect(provincePageEnabled('/assets/insurance-quotes.rsc')).toBe(true);
+});
+
+it('allows asset quote pages and API paths when insurance is selected', async () => {
+  restart('insurance');
+  const { provincePageEnabled, provinceApiEnabled } = await import('./server/province');
+  const path = '/assets/A1/insurance-quotes';
+  expect(provincePageEnabled(path)).toBe(true);
+  expect(provinceApiEnabled('/v1' + path)).toBe(true);
+});
+
 it.each([
   ...(['insurance', 'inventory'] as const).flatMap((enabled) =>
     [
-      '/drivers', '/usage', '/maintenance', '/fleet-insights', '/projects/P1', '/tenders/T1',
-      '/contracts/C1', '/%73uppliers/S1', '/wallet', '/transactions/T1', '/settlements/S1',
+      '/drivers',
+      '/usage',
+      '/maintenance',
+      '/fleet-insights',
+      '/projects/P1',
+      '/tenders/T1',
+      '/contracts/C1',
+      '/%73uppliers/S1',
+      '/wallet',
+      '/transactions/T1',
+      '/settlements/S1',
     ].map((path) => [enabled, '/assets', path] as const),
   ),
   ['parts', '/marketplace', '/procurement/demands'],
@@ -127,6 +152,9 @@ it.each([
   ['parts', '/orders', '/insurance-policies'],
   ['parts', '/orders', '/assets/A1/insurance-policies'],
   ['parts', '/orders', '/assets/A1/insurance-claims'],
+  ['parts', '/orders', '/assets/A1/insurance-quotes'],
+  ['parts', '/orders', '/assets/A1%2FB/%69nsurance%2DQuotes'],
+  ['parts', '/orders', '/assets/A1%2finsurance-quotes'],
   ['procurement', '/procurement/demands', '/procurement/rfqs'],
   ['procurement', '/procurement/demands', '/procurement/aggregations/A1/rfq'],
   ['procurement', '/procurement/discovery', '/procurement/discovery/R1'],
@@ -346,6 +374,8 @@ it.each([
   ['procurement', '/v1/insurance-policies', '/v1/assets/A1/insurance-policies'],
   ['parts', '/v1/assets/A1/insurance-policies', '/v1/assets/A1/insurance-policies'],
   ['parts', '/v1/assets/A1/insurance-claims', '/v1/assets/A1/insurance-claims'],
+  ['parts', '/v1/assets/A1/insurance-quotes?limit=1', '/v1/assets/A1/insurance-quotes'],
+  ['parts', '/v1/assets/A1%2F%69nsurance-quotes', '/v1/assets/A1%2FB/insurance%2Dquotes'],
   ['parts', '/v1/aggregations', '/v1/demand-requests'],
   ['parts', '/v1/aggregation-settings', '/v1/aggregation-settings'],
   ['parts', '/v1/demand-requests/D1', '/v1/demand-requests/D1/withdraw'],
