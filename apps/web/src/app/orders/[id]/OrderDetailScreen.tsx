@@ -9,16 +9,23 @@ import {
   StatusBadge,
   TableScroll,
 } from '@/ui';
-import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
+import {
+  formatGregorianUtc,
+  formatJalaliDateLong,
+  formatJalaliDateTime,
+  toPersianDigits,
+} from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import { contextTagFor } from '@/server/context-tag';
 import { webServerEnv } from '@/server/env';
+import { utcInstant } from '@/server/instant';
 import {
   BRANCH_EXPLANATIONS,
   COMMAND_LABELS,
   orderStatusLabel,
   stepperFor,
   type OrderCommand,
+  type StepperOrder,
   type StepState,
 } from '@/lib/order-fields';
 import { DemoModeNotice, MoneyActionWithheld } from '@/app/DemoModeNotice';
@@ -49,7 +56,7 @@ import { ownValue } from '@/lib/own-key';
 
 export interface OrderDetailScreenProps {
   readonly result: ReadResult<OrderDetail>;
-  /** The active organization is the buyer. Selects guidance and links only. */
+  /** The active organization is the buyer. Selects buyer information and links only. */
   readonly isBuyer?: boolean;
   readonly offerLinks?: ReadonlyMap<string, string>;
   readonly csrfToken: string;
@@ -81,7 +88,40 @@ const STEP_STATE_LABELS: Readonly<Record<StepState, string>> = {
   'not-reached': 'به آن نرسید',
 };
 
-function Stepper({ order }: { order: Order }) {
+// Off the normal path the stepper treats every non-null timestamp as evidence.
+// Use the same validated instants for those steps and the buyer's time labels.
+function recordedTime(value: string | null): string | null {
+  return utcInstant.safeParse(value).data ?? null;
+}
+
+function OrderTimes({ order }: { order: StepperOrder }) {
+  const times = [
+    ['ثبت ارسال یا تحویل توسط فروشنده', order.fulfilledAt],
+    ['تأیید دریافت توسط خریدار', order.receiptConfirmedAt],
+    ['تکمیل سفارش', order.completedAt],
+  ] as const;
+
+  return (
+    <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-3">
+      {times.map(([label, instant]) => (
+        <div key={label}>
+          <dt className="text-content-muted">{label}</dt>
+          <dd className="mt-1">
+            {instant ? (
+              <time dir="ltr" dateTime={instant} title={formatGregorianUtc(instant)}>
+                {formatJalaliDateTime(instant)}
+              </time>
+            ) : (
+              'نامشخص'
+            )}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function Stepper({ order }: { order: StepperOrder }) {
   const steps = stepperFor(order);
   return (
     <ol aria-label="مراحل سفارش" className="flex flex-wrap gap-2">
@@ -222,7 +262,7 @@ function buyerGuidance(status: string, offered: readonly OrderCommand[]): string
         : receipt;
     }
     case 'RECEIPT_CONFIRMED':
-      return 'دریافت ثبت شده است. وضعیت تسویه را از همین صفحه پیگیری کنید.';
+      return 'تأیید دریافت به‌معنای تسویه نیست. وضعیت تسویه را از همین صفحه پیگیری کنید.';
     case 'SETTLING':
       return 'تسویه در جریان است. منتظر نتیجهٔ آن بمانید.';
     case 'DISPUTED':
@@ -354,6 +394,13 @@ export function OrderDetailScreen({
   }
 
   const order = result.data;
+  const progress: StepperOrder = {
+    status: order.status,
+    confirmedAt: recordedTime(order.confirmedAt),
+    fulfilledAt: recordedTime(order.fulfilledAt),
+    receiptConfirmedAt: recordedTime(order.receiptConfirmedAt),
+    completedAt: recordedTime(order.completedAt),
+  };
   const branch = ownValue(BRANCH_EXPLANATIONS, order.status);
   // The page checks the active organization against this buyer before setting isBuyer.
   const comparisonContext =
@@ -393,8 +440,10 @@ export function OrderDetailScreen({
         {order.trackingReference ? (
           <p className="mt-2 wrap-anywhere text-sm">
             کد رهگیری ارسال: <IsolatedText>{order.trackingReference}</IsolatedText>
+            {isBuyer ? ' این کد به‌معنای تأیید دریافت نیست.' : null}
           </p>
         ) : null}
+        {isBuyer ? <OrderTimes order={progress} /> : null}
         {order.cancellationReason ? (
           <p className="mt-2 wrap-anywhere text-sm">
             دلیل لغو: <IsolatedText>{order.cancellationReason}</IsolatedText>
@@ -412,7 +461,7 @@ export function OrderDetailScreen({
         ) : null}
 
         <div className="mt-4">
-          <Stepper order={order} />
+          <Stepper order={progress} />
         </div>
       </Section>
 
