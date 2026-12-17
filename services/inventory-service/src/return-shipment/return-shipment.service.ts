@@ -450,6 +450,7 @@ export class ReturnShipmentService {
       const when = new Date(Math.max(at.getTime(), locked.updatedAt.getTime()));
       const moved = await this.shipments.markReceived(tx, locked, acting.userId, when);
       if (!moved) throw RastaError.optimisticLockFailed('ReturnShipment', id);
+      await verifyMove(tx, locked, moved, acting.userId, when, { status: 'RECEIVED' });
 
       const lines: ReturnShipmentLineRow[] = [];
       for (const line of dispatched) {
@@ -532,6 +533,11 @@ export class ReturnShipmentService {
         when,
       );
       if (!moved) throw RastaError.optimisticLockFailed('ReturnShipment', id);
+      await verifyMove(tx, locked, moved, acting.userId, when, {
+        status: 'INSPECTED',
+        inspectionNote: dto.note ?? null,
+        inspectionReportDocumentId: dto.reportDocumentId ?? null,
+      });
 
       const tracked = await this.shipments.insertTrackingEvent(tx, {
         id: newId(ID_PREFIX.returnTrackingEvent),
@@ -644,6 +650,7 @@ export class ReturnShipmentService {
       const when = new Date(Math.max(at.getTime(), locked.updatedAt.getTime()));
       const moved = await this.shipments.markResolved(tx, locked, acting.userId, when);
       if (!moved) throw RastaError.optimisticLockFailed('ReturnShipment', id);
+      await verifyMove(tx, locked, moved, acting.userId, when, { status: 'RESOLVED' });
 
       const written: ReturnDispositionRow[] = [];
       for (const row of dto.dispositions) {
@@ -761,6 +768,65 @@ export class ReturnShipmentService {
         toReturnShipmentView(row, lines.get(row.id) ?? [], dispositions.get(row.id) ?? []),
       );
     });
+  }
+}
+
+type ReturnMove =
+  | { status: 'RECEIVED' }
+  | {
+      status: 'INSPECTED';
+      inspectionNote: string | null;
+      inspectionReportDocumentId: string | null;
+    }
+  | { status: 'RESOLVED' };
+
+/** Only this step's fields may change before its lines, tracking and outbox are written. */
+async function verifyMove(
+  tx: ExtendedPrismaClient,
+  locked: ReturnShipmentRow,
+  moved: ReturnShipmentRow,
+  actor: string,
+  when: Date,
+  change: ReturnMove,
+): Promise<void> {
+  const [at, by] = (
+    {
+      RECEIVED: ['receivedAt', 'receivedBy'],
+      INSPECTED: ['inspectedAt', 'inspectedBy'],
+      RESOLVED: ['resolvedAt', 'resolvedBy'],
+    } as const
+  )[change.status];
+  const version = locked.version + 1;
+  if (
+    version !== RETURN_SHIPMENT_VERSION_OF[change.status] ||
+    !isDeepStrictEqual(moved, { ...locked, ...change, version, updatedAt: when, [at]: when })
+  ) {
+    throw RastaError.internal('Return shipment transition could not be verified');
+  }
+
+  // UPDATE RETURNING omits the operator. Read it under the same lock, using only trusted keys.
+  const { organizationId, id } = locked;
+  const stored = await tx.returnShipment.findFirst({
+    where: { organizationId, id },
+    select: {
+      organizationId: true,
+      id: true,
+      status: true,
+      version: true,
+      receivedBy: true,
+      inspectedBy: true,
+      resolvedBy: true,
+    },
+  });
+  if (
+    !stored ||
+    stored.organizationId !== organizationId ||
+    stored.id !== id ||
+    stored.status !== change.status ||
+    stored.version !== version ||
+    stored[by] !== actor
+  ) {
+    throw RastaError.internal('Return shipment operator could not be verified');
   }
 }
 
