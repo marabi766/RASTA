@@ -25,6 +25,8 @@ const appPathsManifest = 'web/.next/server/app-paths-manifest.json';
 const loginPage = 'app/login/page.js';
 const ordersPage = 'app/orders/page.js';
 const demandsPage = 'app/procurement/demands/page.js';
+const rfqRoute = '/procurement/discovery/[id]/page';
+const rfqPage = 'app/procurement/discovery/[id]/page.js';
 const routeCode = 'throw Error("must not load route");';
 
 /** @param {string[]} modules @returns {Record<string, string>} */
@@ -50,6 +52,7 @@ function appPathsFor(modules) {
     paths['/procurement/discovery/aggregations/[id]/page'] =
       'app/procurement/discovery/aggregations/[id]/page.js';
   }
+  if (modules.includes('rfq')) paths[rfqRoute] = rfqPage;
   return paths;
 }
 
@@ -207,6 +210,10 @@ function fixture(t, buildModules = ['parts', 'procurement', 'rfq'], prepareBuild
 
 for (const [modules, services] of [
   [['procurement'], [...shared, 'procurement', 'supplier']],
+  [
+    ['procurement', 'rfq'],
+    [...shared, 'economic', 'procurement', 'supplier'],
+  ],
   [['parts'], [...shared, 'economic', 'marketplace', 'supplier']],
   [['rfq', 'procurement', 'parts'], combined],
 ]) {
@@ -566,6 +573,28 @@ for (const modules of [['parts'], ['procurement'], ['parts', 'procurement', 'rfq
       assert.equal(existsSync(output), false);
     });
   }
+}
+
+for (const problem of ['missing', 'swapped']) {
+  test(`RFQ rejects a pinned build with a ${problem} compiled discovery detail page`, (t) => {
+    const modules = ['procurement', 'rfq'];
+    const { pack, output } = fixture(t, modules, (build) => {
+      const server = join(build, dirname(appPathsManifest));
+      if (problem === 'missing') {
+        rmSync(join(server, rfqPage));
+        return;
+      }
+      // Orders is optional here, so only the RFQ route check can detect this swap.
+      put(join(server, ordersPage), routeCode);
+      const paths = { ...appPathsFor(modules), [rfqRoute]: ordersPage, '/orders/page': rfqPage };
+      put(join(build, appPathsManifest), JSON.stringify(paths));
+    });
+    const result = pack();
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Incomplete or unsafe province deployment (web).\n');
+    assert.equal(existsSync(output), false);
+  });
 }
 
 /** @param {unknown} target @returns {string} */

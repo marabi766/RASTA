@@ -42,6 +42,7 @@ const REQUIRED_MODULE_PATHS = {
     '/procurement/discovery/page',
     '/procurement/discovery/aggregations/[id]/page',
   ],
+  rfq: ['/procurement/discovery/[id]/page'],
 };
 
 /** @param {string} root @param {string} path */
