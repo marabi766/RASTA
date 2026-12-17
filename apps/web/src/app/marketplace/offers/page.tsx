@@ -22,6 +22,7 @@ import {
   listSellerOffers,
   mintSellerForm,
   OFFER_SAVED,
+  sellerOfferFilter,
   type SellerOffer,
 } from '@/server/seller-offers';
 import { actingScope } from '@/server/session-organization';
@@ -72,6 +73,7 @@ function sellerForm(
 async function newOffer(
   session: WebSession,
   raw: string | string[] | undefined,
+  status?: string,
 ): Promise<ReactElement> {
   const query = catalogueQuery.safeParse(raw);
   const result = query.success ? await searchCatalogueChoices(session, query.data) : null;
@@ -88,6 +90,7 @@ async function newOffer(
         className="my-3 grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end"
       >
         <ContextField context={pageContext(session)} />
+        {status && <input type="hidden" name="status" value={status} />}
         <Field label="نام یا کد کالا یا خدمت" required>
           {(control) => (
             <input
@@ -200,9 +203,11 @@ export default async function SellerOffersPage({
 
   const params = await pageParams(session, searchParams);
   const { cursor } = params;
-  const result = await listSellerOffers(session, cursor);
+  const result = await listSellerOffers(session, cursor, params.status);
+  const status = sellerOfferFilter.options.find((value) => value === params.status);
   const nextCursor = result.kind === 'OK' ? result.data.nextCursor : null;
-  const showFirst = cursor !== undefined && result.kind !== 'FORBIDDEN';
+  const showFirst =
+    cursor !== undefined && result.kind !== 'FORBIDDEN' && result.kind !== 'INVALID_STATUS';
   const mode = result.kind === 'OK' ? await fetchDemoMode(session) : null;
 
   return (
@@ -241,11 +246,33 @@ export default async function SellerOffersPage({
             موجودی اعلام‌شده، توان تأمین شماست و موجودی انبار را تغییر نمی‌دهد. قیمت سفارش‌های
             ثبت‌شده با ویرایش پیشنهاد تغییر نمی‌کند.
           </p>
-          {await newOffer(session, params.q)}
+          {await newOffer(session, params.q, status)}
         </Section>
       )}
       <Section headingId="seller-offers" title="فهرست پیشنهادها">
         {result.kind === 'FORBIDDEN' && <NoAccessState />}
+        {result.kind !== 'FORBIDDEN' && (
+          <nav aria-label="فیلتر وضعیت پیشنهادها" className="mb-4 flex flex-wrap gap-2">
+            {[undefined, ...sellerOfferFilter.options].map((value) => {
+              const active = result.kind !== 'INVALID_STATUS' && status === value;
+              return (
+                <ButtonLink
+                  key={value ?? 'all'}
+                  href={pageHref(session, '/marketplace/offers', { status: value })}
+                  aria-current={active ? 'page' : undefined}
+                  tone={active ? 'primary' : 'secondary'}
+                >
+                  {value ? STATUS_LABELS[value] : 'همهٔ وضعیت‌ها'}
+                </ButtonLink>
+              );
+            })}
+          </nav>
+        )}
+        {result.kind === 'INVALID_STATUS' && (
+          <Alert tone="warning" title="وضعیت انتخاب‌شده معتبر نیست">
+            یکی از وضعیت‌های بالا را انتخاب کنید.
+          </Alert>
+        )}
         {result.kind === 'INVALID_CURSOR' && (
           <Alert tone="warning" title="پیوند این صفحه معتبر نیست">
             فهرست پیشنهادها را از صفحهٔ نخست باز کنید.
@@ -261,11 +288,19 @@ export default async function SellerOffersPage({
         {result.kind === 'OK' &&
           (result.data.items.length === 0 ? (
             <EmptyState
-              title={showFirst ? 'به پایان فهرست رسیدید' : 'هنوز پیشنهادی ثبت نشده است'}
+              title={
+                showFirst
+                  ? 'به پایان فهرست رسیدید'
+                  : status
+                    ? 'پیشنهادی با این وضعیت پیدا نشد'
+                    : 'هنوز پیشنهادی ثبت نشده است'
+              }
               description={
                 showFirst
                   ? 'پیشنهاد دیگری برای نمایش وجود ندارد.'
-                  : 'این سازمان فعلاً پیشنهاد فروشی ندارد.'
+                  : status
+                    ? 'برای دیدن همهٔ پیشنهادهای سازمان، «همهٔ وضعیت‌ها» را انتخاب کنید.'
+                    : 'این سازمان فعلاً پیشنهاد فروشی ندارد.'
               }
             />
           ) : (
@@ -280,13 +315,13 @@ export default async function SellerOffersPage({
         {(showFirst || nextCursor) && (
           <nav aria-label="صفحه‌بندی پیشنهادها" className="mt-4 flex flex-wrap gap-3">
             {showFirst && (
-              <ButtonLink href="/marketplace/offers" tone="quiet">
+              <ButtonLink href={pageHref(session, '/marketplace/offers', { status })} tone="quiet">
                 صفحهٔ نخست
               </ButtonLink>
             )}
             {nextCursor && (
               <ButtonLink
-                href={pageHref(session, '/marketplace/offers', { cursor: nextCursor })}
+                href={pageHref(session, '/marketplace/offers', { status, cursor: nextCursor })}
                 tone="secondary"
                 rel="next"
               >
