@@ -37,12 +37,37 @@ const testConfig: Partial<InventoryEnv> = {
 };
 const env = testConfig as InventoryEnv;
 const moves = [
-  { action: 'receive', from: 'IN_TRANSIT', to: 'RECEIVED', write: 'markReceived' },
-  { action: 'inspect', from: 'RECEIVED', to: 'INSPECTED', write: 'markInspected' },
-  { action: 'resolve', from: 'INSPECTED', to: 'RESOLVED', write: 'markResolved' },
+  {
+    action: 'receive',
+    from: 'IN_TRANSIT',
+    to: 'RECEIVED',
+    write: 'markReceived',
+    by: 'receivedBy',
+    at: 'receivedAt',
+  },
+  {
+    action: 'inspect',
+    from: 'RECEIVED',
+    to: 'INSPECTED',
+    write: 'markInspected',
+    by: 'inspectedBy',
+    at: 'inspectedAt',
+  },
+  {
+    action: 'resolve',
+    from: 'INSPECTED',
+    to: 'RESOLVED',
+    write: 'markResolved',
+    by: 'resolvedBy',
+    at: 'resolvedAt',
+  },
 ] as const;
 
-function fixture({ action, from, to }: (typeof moves)[number]) {
+function fixture(
+  { action, from, to, by, at }: (typeof moves)[number],
+  inspection?: { note: string; reportDocumentId: string },
+) {
+  const earlier = new Date('2026-01-02T00:00:00Z');
   const now = new Date('2026-01-03T00:00:00Z');
   const expectedVersion = RETURN_SHIPMENT_VERSION_OF[from];
   const locked: ReturnShipmentRow = {
@@ -57,23 +82,25 @@ function fixture({ action, from, to }: (typeof moves)[number]) {
     lineCount: 1,
     status: from,
     version: expectedVersion,
-    createdAt: now,
+    createdAt: earlier,
     createdBy: 'dispatcher',
-    receivedAt: from === 'IN_TRANSIT' ? null : now,
-    inspectedAt: from === 'INSPECTED' ? now : null,
+    receivedAt: from === 'IN_TRANSIT' ? null : earlier,
+    inspectedAt: from === 'INSPECTED' ? earlier : null,
     inspectionNote: null,
     inspectionReportDocumentId: null,
     resolvedAt: null,
-    updatedAt: now,
+    updatedAt: earlier,
   };
   const moved: ReturnShipmentRow = {
     ...locked,
     status: to,
     version: RETURN_SHIPMENT_VERSION_OF[to],
-    receivedAt: now,
-    inspectedAt: to === 'RECEIVED' ? null : now,
-    resolvedAt: to === 'RESOLVED' ? now : null,
+    [at]: new Date(now),
+    updatedAt: new Date(now),
+    inspectionNote: inspection?.note ?? null,
+    inspectionReportDocumentId: inspection?.reportDocumentId ?? null,
   };
+  const persisted = { ...moved, [by]: context.userId };
   const orderLineId = 'line';
   const line = {
     id: 'item',
@@ -98,6 +125,7 @@ function fixture({ action, from, to }: (typeof moves)[number]) {
     insertTrackingEvent: jest.fn().mockResolvedValue({ id: 'tracking' }),
   };
   const tx = {
+    returnShipment: { findFirst: jest.fn().mockResolvedValue(persisted) },
     $queryRaw: jest.fn().mockResolvedValue([]),
     $queryRawUnsafe: jest.fn().mockResolvedValue([{ now }]),
   };
@@ -129,17 +157,13 @@ function fixture({ action, from, to }: (typeof moves)[number]) {
             command,
           );
         case 'inspect':
-          return service.inspect(id, { expectedVersion }, command);
+          return service.inspect(id, { expectedVersion, ...inspection }, command);
         case 'resolve':
           return service.resolve(id, { expectedVersion, dispositions: [disposition] }, command);
       }
     });
-  const expectNoEffects = (): void => {
+  const expectNoDependentWrites = (): void => {
     for (const effect of [
-      repo.linesOf,
-      repo.markReceived,
-      repo.markInspected,
-      repo.markResolved,
       repo.receiveLine,
       repo.insertDisposition,
       repo.insertTrackingEvent,
@@ -149,7 +173,31 @@ function fixture({ action, from, to }: (typeof moves)[number]) {
       expect(effect).not.toHaveBeenCalled();
     }
   };
-  return { invoke, locked, tx, repo, enqueue, fence, expectNoEffects };
+  const expectNoEffects = (): void => {
+    for (const effect of [
+      repo.linesOf,
+      repo.markReceived,
+      repo.markInspected,
+      repo.markResolved,
+      tx.returnShipment.findFirst,
+    ]) {
+      expect(effect).not.toHaveBeenCalled();
+    }
+    expectNoDependentWrites();
+  };
+  return {
+    invoke,
+    locked,
+    moved,
+    persisted,
+    now,
+    tx,
+    repo,
+    enqueue,
+    fence,
+    expectNoEffects,
+    expectNoDependentWrites,
+  };
 }
 
 describe.each(moves)('return shipment $action lock', (move) => {
@@ -197,14 +245,81 @@ describe.each(moves)('return shipment $action lock', (move) => {
     p.expectNoEffects();
   });
 
+  it('preserves a lost compare-and-set conflict', async () => {
+    const p = fixture(move);
+    p.repo[move.write].mockResolvedValue(null);
+    await expect(p.invoke()).rejects.toMatchObject({ code: 'OPTIMISTIC_LOCK_FAILED' });
+    expect(p.tx.returnShipment.findFirst).not.toHaveBeenCalled();
+    p.expectNoDependentWrites();
+  });
+
+  it.each([
+    ['organizationId', otherOrganizationId],
+    ['id', 'RSP_00000000000000000000000002'],
+    ['destinationWarehouseId', 'other-warehouse'],
+    ['buyerOrganizationId', 'other-buyer'],
+    ['returnRequestId', 'other-request'],
+    ['orderId', 'other-order'],
+    ['status', move.from],
+    ['version', RETURN_SHIPMENT_VERSION_OF[move.from]],
+    ['version', RETURN_SHIPMENT_VERSION_OF[move.to] + 1],
+    [move.at, null],
+    [move.at, new Date('2026-01-03T00:00:00.001Z')],
+    ['updatedAt', new Date('2026-01-03T00:00:00.001Z')],
+    ['inspectionReportDocumentId', 'other-report'],
+    ['inspectionNote', 'other-note'],
+  ] as const)('rejects a changed %s in the update result (%#)', async (field, value) => {
+    const p = fixture(move);
+    p.repo[move.write].mockResolvedValue({ ...p.moved, [field]: value });
+    await expect(p.invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(p.tx.returnShipment.findFirst).not.toHaveBeenCalled();
+    p.expectNoDependentWrites();
+  });
+
+  it.each([
+    null,
+    { [move.by]: 'other-operator' },
+    { [move.by]: null },
+    { organizationId: otherOrganizationId },
+    { id: 'RSP_00000000000000000000000002' },
+    { status: move.from },
+    { version: RETURN_SHIPMENT_VERSION_OF[move.from] },
+  ])('refuses missing or inconsistent actor evidence (%#)', async (change) => {
+    const p = fixture(move);
+    p.tx.returnShipment.findFirst.mockResolvedValue(change && { ...p.persisted, ...change });
+    await expect(p.invoke()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    p.expectNoDependentWrites();
+  });
+
   it('moves the requested shipment and records its tracking and outbox event once', async () => {
     const p = fixture(move);
-    await expect(p.invoke()).resolves.toMatchObject({ organizationId, id, status: move.to });
+    const version = p.locked.version + 1;
+    await expect(p.invoke()).resolves.toMatchObject({
+      organizationId,
+      id,
+      status: move.to,
+      version,
+    });
     expect(p.repo[move.write]).toHaveBeenCalledTimes(1);
+    expect(p.tx.returnShipment.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ organizationId, id }),
+        select: expect.objectContaining({ [move.by]: true }),
+      }),
+    );
+    expect(p.repo.receiveLine).toHaveBeenCalledTimes(move.action === 'receive' ? 1 : 0);
+    expect(p.repo.insertDisposition).toHaveBeenCalledTimes(move.action === 'resolve' ? 1 : 0);
     expect(p.repo.insertTrackingEvent).toHaveBeenCalledTimes(1);
     expect(p.repo.insertTrackingEvent).toHaveBeenCalledWith(
       p.tx,
-      expect.objectContaining({ organizationId, returnShipmentId: id, type: move.to }),
+      expect.objectContaining({
+        organizationId,
+        returnShipmentId: id,
+        type: move.to,
+        shipmentVersion: version,
+        actor: context.userId,
+        at: p.now,
+      }),
     );
     expect(p.enqueue).toHaveBeenCalledTimes(1);
     expect(p.enqueue).toHaveBeenCalledWith(
@@ -213,8 +328,33 @@ describe.each(moves)('return shipment $action lock', (move) => {
         organizationId,
         aggregateId: id,
         eventName: `RETURN_SHIPMENT_${move.to}`,
+        payload: expect.objectContaining({
+          returnShipmentVersion: version,
+          [move.by]: context.userId,
+          [move.at]: p.now.toISOString(),
+        }),
       }),
     );
     expect(p.fence.complete).toHaveBeenCalledTimes(1);
   });
+});
+
+it('keeps the inspection note private while publishing the report reference', async () => {
+  const inspection = {
+    note: 'Private inspection finding',
+    reportDocumentId: 'DOC_00000000000000000000000001',
+  };
+  const p = fixture(moves[1], inspection);
+  await expect(p.invoke()).resolves.toMatchObject({
+    inspectionNote: inspection.note,
+    inspectionReportDocumentId: inspection.reportDocumentId,
+  });
+  expect(p.enqueue).toHaveBeenCalledTimes(1);
+  expect(p.enqueue).toHaveBeenCalledWith(
+    p.tx,
+    expect.objectContaining({
+      payload: expect.objectContaining({ reportDocumentId: inspection.reportDocumentId }),
+    }),
+  );
+  expect(JSON.stringify(p.enqueue.mock.calls[0]?.[1])).not.toContain(inspection.note);
 });
