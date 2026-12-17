@@ -782,6 +782,7 @@ export class CatalogueService {
   /** Filter a supplier's offers against the shared catalogue before pagination. */
   async listOwnOffers({
     status: filter,
+    productId,
     q,
     cursor,
     limit,
@@ -799,6 +800,7 @@ export class CatalogueService {
     const rows = await this.prisma.client.offer.findMany({
       where: {
         organizationId,
+        ...(productId !== undefined && { productId }),
         ...(status && { status }),
         ...(lowStock && {
           availableQuantity: { lt: this.prisma.client.offer.fields.minimumQuantity },
@@ -816,6 +818,7 @@ export class CatalogueService {
     });
     const matches = (row: (typeof rows)[number]): boolean =>
       row.organizationId === organizationId &&
+      (productId === undefined || row.productId === productId) &&
       (status === undefined || row.status === status) &&
       (!lowStock || row.availableQuantity < row.minimumQuantity) &&
       row.product.id === row.productId &&

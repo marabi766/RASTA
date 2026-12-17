@@ -33,6 +33,7 @@ function fixture(count: number) {
     }: {
       where: {
         organizationId: string;
+        productId?: string;
         status?: string;
         availableQuantity?: { lt: symbol };
         id?: { lte: string };
@@ -45,6 +46,7 @@ function fixture(count: number) {
         .filter(
           (r) =>
             r.organizationId === where.organizationId &&
+            (!where.productId || r.productId === where.productId) &&
             (!where.status || r.status === where.status) &&
             (!where.availableQuantity ||
               (where.availableQuantity.lt === fields.minimumQuantity &&
@@ -83,6 +85,42 @@ function fixture(count: number) {
 }
 
 describe('supplier offer pages', () => {
+  it('pages only this seller’s exact product across statuses despite identical names', async () => {
+    const { rows, list } = fixture(0);
+    const first = offer(4);
+    const { productId, product } = first;
+    const second = { ...offer(1, 'ORG_A', 'PUBLISHED'), productId, product };
+    const sibling = offer(3);
+    sibling.product.name = product.name;
+    const foreign = { ...offer(5, 'ORG_B'), productId, product };
+    rows.push(first, second, sibling, foreign);
+    const query = { productId, limit: 1 };
+    await expect(list(query)).resolves.toMatchObject({
+      items: [{ id: first.id }],
+      products: [product],
+      nextCursor: first.id,
+    });
+    await expect(list({ ...query, cursor: first.id })).resolves.toMatchObject({
+      items: [{ id: second.id }],
+      products: [product],
+      nextCursor: null,
+    });
+    for (const { id: cursor } of [sibling, foreign]) {
+      await expect(list({ ...query, cursor })).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    }
+  });
+
+  it('rejects a mismatched product even in the cursor or lookahead', async () => {
+    const { findMany, list } = fixture(0);
+    const { productId } = offer(2);
+    findMany.mockReturnValueOnce([offer(2), offer(1)]);
+    await expect(list({ productId, limit: 1 })).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    findMany.mockReturnValueOnce([offer(1)]);
+    await expect(list({ productId, cursor: offer(1).id })).rejects.toMatchObject({
+      code: 'VALIDATION_FAILED',
+    });
+  });
+
   it('compares each published offer with its own minimum before paging and checking cursors', async () => {
     const { rows, list } = fixture(0);
     const zero = { ...offer(2, 'ORG_A', 'PUBLISHED'), availableQuantity: 0 };
@@ -336,6 +374,10 @@ describe('supplier offer pages', () => {
     { limit: '0' },
     { limit: '101' },
     { limit: '1.2' },
+    { productId: ['PRD_1', 'PRD_2'] },
+    { productId: '' },
+    { productId: 'PRD_%' },
+    { productId: 'x'.repeat(65) },
     { cursor: ['a', 'b'] },
     { cursor: 'a/b' },
     { cursor: 'x'.repeat(65) },
