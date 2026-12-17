@@ -73,7 +73,7 @@ export const MAIL_ERROR_CLASSES = {
  *      catalogue. The delivery cites `(templateKey, version)`, and rendering
  *      from anything else would make that citation a lie the moment the
  *      catalogue moved on.
- *   3. **rechecks the lease, sends, then records.** A row marked sent
+ *   3. **rechecks the lease and quiet hours, sends, then records.** A row marked sent
  *      before the send is a message this platform claims to have delivered
  *      without evidence. The cost of this order is stated in `claimSendable` —
  *      a crash between the two sends the message twice.
@@ -214,12 +214,7 @@ export class MailWorker implements OnApplicationShutdown {
     }
     const quiet = applyQuietHours(now, delivery.severity, window);
     if (quiet.deferred && quiet.scheduledFor) {
-      const scheduledFor = quiet.scheduledFor;
-      await this.repository.releaseUntil(delivery, scheduledFor, scheduledFor);
-      this.logger.info(
-        `Delivery ${delivery.id} waits until ${quiet.scheduledFor.toISOString()}: quiet hours`,
-      );
-      return;
+      return this.deferForQuietHours(delivery, quiet.scheduledFor);
     }
 
     // 2 — what exactly are we sending?
@@ -278,6 +273,14 @@ export class MailWorker implements OnApplicationShutdown {
     if (!live) {
       this.logger.warn(`Delivery ${delivery.id} claim no longer live; skipping send`);
       return;
+    }
+
+    // Template loading or claim confirmation may have crossed the window start.
+    // Reuse the resolved preference so no further I/O separates this check from SMTP.
+    const sendTime = this.options.now?.() ?? new Date();
+    const beforeSend = applyQuietHours(sendTime, delivery.severity, window);
+    if (beforeSend.deferred && beforeSend.scheduledFor) {
+      return this.deferForQuietHours(delivery, beforeSend.scheduledFor);
     }
 
     const startedAt = new Date();
@@ -363,6 +366,15 @@ export class MailWorker implements OnApplicationShutdown {
             })
         : undefined,
     });
+  }
+
+  private async deferForQuietHours(delivery: SendableDelivery, scheduledFor: Date): Promise<void> {
+    const released = await this.repository.releaseUntil(delivery, scheduledFor, scheduledFor);
+    if (released) {
+      this.logger.info(
+        `Delivery ${delivery.id} waits until ${scheduledFor.toISOString()}: quiet hours`,
+      );
+    }
   }
 
   private async deferUnavailableLookup(

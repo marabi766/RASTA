@@ -492,6 +492,58 @@ describe('quiet hours are re-checked at the moment of sending', () => {
     },
   );
 
+  it.each(['template lookup', 'claim check', 'neither'])(
+    'honours the resolved window when %s crosses 22:00 in Tehran',
+    async (crossing) => {
+      const repo = fakeRepository();
+      const mail = fakeMail({});
+      const claimed = delivery();
+      const window = { startMinute: 22 * 60, endMinute: 7 * 60, timezone: 'Asia/Tehran' };
+      const start = new Date('2026-12-17T18:30:00Z');
+      const end = new Date('2026-12-18T03:30:00Z');
+      let now = new Date('2026-12-17T18:29:59Z');
+      jest.mocked(repo.repository.quietWindowFor).mockResolvedValueOnce(window);
+      const read = jest.fn(async () => {
+        if (crossing === 'template lookup') now = start;
+        return TEMPLATE;
+      });
+      jest.mocked(repo.repository.hasLiveMailClaim).mockImplementationOnce(async () => {
+        if (crossing === 'claim check') now = start;
+        return true;
+      });
+      const current = new MailWorker(
+        repo.repository,
+        mail.channel,
+        repo.publisher,
+        read,
+        { ...options, now: () => now },
+        silent(),
+      );
+
+      await current.sendOne(claimed);
+
+      expect(repo.repository.quietWindowFor).toHaveBeenCalledTimes(1);
+      expect(repo.repository.quietWindowFor).toHaveBeenCalledWith(
+        claimed.organizationId,
+        claimed.userId,
+      );
+      expect(read).toHaveBeenCalledTimes(1);
+      if (crossing === 'neither') {
+        expect(repo.repository.releaseUntil).not.toHaveBeenCalled();
+        expect(mail.sent).toHaveLength(1);
+        expect(repo.settled).toMatchObject([{ outcome: 'SUCCESS' }]);
+        expect(repo.published).toMatchObject([{ eventName: 'NOTIFICATION_SENT' }]);
+        return;
+      }
+
+      expect(repo.repository.releaseUntil).toHaveBeenCalledTimes(1);
+      expect(repo.repository.releaseUntil).toHaveBeenCalledWith(claimed, end, end);
+      expect(mail.channel.send).not.toHaveBeenCalled();
+      expect(repo.repository.settleAttempt).not.toHaveBeenCalled();
+      expect(repo.publisher.enqueue).not.toHaveBeenCalled();
+    },
+  );
+
   it('defers without recording an attempt', async () => {
     // A deferral is not a failure. Recording one would spend a rung of the
     // retry ladder on somebody being asleep, and six nights would kill a
