@@ -907,6 +907,29 @@ describe('cancellation under lock', () => {
   });
 
   it.each([
+    { ...ready, version: issued.version },
+    { ...ready, ...issued },
+  ])(
+    'rejects a stale version of the requested $status window before lifecycle checks',
+    async (locked) => {
+      const { app, repo, enqueue, send, idempotencyKey } = await setup();
+      try {
+        repo.lockWindow.mockResolvedValue(locked);
+        const response = await send().expect(409);
+        expect(response.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
+        expect(response.text).not.toContain(issued.rfqId);
+        expect(repo.cancelWindow).not.toHaveBeenCalled();
+        expect(repo.aggregationAfter).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+        expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it.each([
     { id: 'AGG_other' },
     { organizationId: 'ORG-B' },
     { productId: 'PRD_other' },
@@ -921,13 +944,32 @@ describe('cancellation under lock', () => {
     { closedAt: null },
     { rfqId: issued.rfqId },
   ])('aborts on a mismatched cancellation reread %p', async (patch) => {
-    const { app, repo, enqueue, send, idempotencyKey } = await setup();
+    const { app, repo, enqueue, send, idempotencyKey, transaction } = await setup();
     try {
       repo.aggregationAfter.mockResolvedValue({ ...after, ...patch });
       const response = await send().expect(500);
-      expect(response.body.code).toBe('INTERNAL_ERROR');
-      for (const value of ['ORG-B', 'AGG_other', 'PRD_other', cancel.reason])
+      expect(response.body).toStrictEqual({
+        code: 'INTERNAL_ERROR',
+        message: 'An unexpected error occurred',
+        path: url,
+        correlationId: expect.any(String),
+        timestamp: expect.any(String),
+      });
+      for (const value of [
+        'ORG-B',
+        'AGG_other',
+        'PRD_other',
+        'USR_2',
+        'other reason',
+        cancel.reason,
+        issued.rfqId,
+        ready.demandIdsSha256,
+      ])
         expect(response.text).not.toContain(value);
+      // The write transaction itself must reject, even if a later HTTP check would also fail.
+      await expect(transaction.mock.results.at(-1)!.value).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
       expect(repo.cancelWindow).toHaveBeenCalledTimes(1);
       expect(enqueue).not.toHaveBeenCalled();
       expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
