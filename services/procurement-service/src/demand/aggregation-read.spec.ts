@@ -11,9 +11,11 @@ import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
 import { DEFAULT_MAX_LIVE_DEMANDS, loadProcurementEnv } from '../config/env';
 import type { AggregationSetting, DemandAggregation, DemandRequest } from '../generated/prisma';
+import { demandIdsDigest } from '../events/events';
 import { EventPublisher } from '../events/publisher';
 import { PrismaService } from '../prisma/prisma.service';
 import { DatabaseClock } from '../shared/clock';
+import { ResumableSha256 } from '../shared/resumable-sha256';
 import { ENV } from '../tokens';
 import { AggregationSettingController } from '../setting/setting.controller';
 import { AggregationSettingRepository } from '../setting/setting.repository';
@@ -783,6 +785,126 @@ describe.each(['join', 'open', 'extend', 'rollover'] as const)(
         await app.close();
       }
     });
+
+    if (path === 'rollover') {
+      describe.each([
+        ['READY', 'CLOSE', 5, 'DEMAND_AGGREGATED'],
+        ['REFERRED', 'REFER', 10, 'AGGREGATION_REFERRED'],
+        ['LAPSED', 'CLOSE', 10, 'AGGREGATION_LAPSED'],
+      ] as const)('ending %s', (status, shortfallPolicy, minQuantity, eventName) => {
+        const partial = ResumableSha256.fresh();
+        partial.update(demand.id);
+        const changes: Record<string, Partial<DemandAggregation>> = {
+          tenant: { organizationId: 'ORG-B' },
+          identity: { id: 'AGG_2' },
+          product: { productId: 'PRD_other' },
+          quantity: { totalQuantity: 500n },
+          count: { demandCount: 2 },
+          setting: { settingVersion: 2 },
+          policy: { shortfallPolicy: 'EXTEND' },
+          minimum: { minQuantity: 20 },
+          duration: { windowHours: 12 },
+          opening: { openedAt: open.closesAt },
+          deadline: { closesAt: nextClosesAt },
+          extensions: { extensionCount: 1 },
+          outcome: { status: status === 'READY' ? 'LAPSED' : 'READY' },
+          version: { version: open.version },
+          close: { closedAt: nextClosesAt },
+          missingDigest: { endDigestState: null },
+          partialDigest: { endDigestState: partial.save() },
+          publishedDigest: { demandIdsSha256: demandIdsDigest([demand.id]) },
+          cursor: { endDigestCursor: demand.id },
+          counted: { endDigestCounted: 1 },
+          following: { demandsToFollow: status === 'READY' ? 1 : 0 },
+        };
+        it.each(Object.entries(changes))(
+          'rejects changed %s before effects and retries once',
+          async (_, change) => {
+            const { app, repo, end, enqueue, send, now, transaction, client, idempotencyKey } =
+              await setup();
+            try {
+              const locked = {
+                ...open,
+                shortfallPolicy,
+                minQuantity,
+                totalQuantity: 5n,
+                demandCount: 1,
+              };
+              repo.lockOpenWindow.mockResolvedValue(locked);
+              const ended = {
+                ...locked,
+                status,
+                closedAt: now,
+                updatedAt: now,
+                version: locked.version + 1,
+                demandsToFollow: status === 'READY' ? 0 : 1,
+                demandIdsSha256: null,
+                endDigestState: new Uint8Array(ResumableSha256.fresh().save()),
+                endDigestCursor: null,
+                endDigestCounted: 0,
+              };
+              const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+              Object.assign(client, { demandAggregation: { updateMany } });
+              const writes = Object.assign(new DemandRepository(app.get(PrismaService)), {
+                aggregationAfter: jest
+                  .fn()
+                  .mockResolvedValueOnce({ ...ended, ...change })
+                  .mockResolvedValue(ended),
+                nextDemandIds: jest.fn().mockResolvedValue([demand.id]),
+                digestWritten: jest.fn(),
+                followWindow: jest.fn(),
+                followed: jest.fn(),
+              });
+              const transition = new WindowEnd(writes, app.get(EventPublisher), app.get(ENV));
+              end.mockImplementation(transition.end.bind(transition));
+
+              await send().expect(500);
+              await expect(transaction.mock.results.at(-1)!.value).rejects.toMatchObject({
+                code: 'INTERNAL_ERROR',
+              });
+              expect(updateMany).toHaveBeenCalledTimes(1);
+              expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+              for (const effect of [
+                writes.nextDemandIds,
+                writes.digestWritten,
+                writes.followWindow,
+                writes.followed,
+                enqueue,
+                repo.openWindow,
+                repo.insertDemand,
+                repo.join,
+                idempotencyKey.updateMany,
+              ])
+                expect(effect).not.toHaveBeenCalled();
+
+              await send().expect(201);
+              expect(writes.digestWritten).toHaveBeenCalledTimes(1);
+              expect(writes.followWindow).toHaveBeenCalledTimes(ended.demandsToFollow);
+              expect(writes.followed).toHaveBeenCalledTimes(ended.demandsToFollow);
+              expect(enqueue.mock.calls.map(([, event]) => event)).toMatchObject([
+                {
+                  eventName,
+                  aggregateId: locked.id,
+                  organizationId: locked.organizationId,
+                  payload: {
+                    productId: locked.productId,
+                    totalQuantity: 5,
+                    demandCount: 1,
+                    demandIdsSha256: demandIdsDigest([demand.id]),
+                    closedAt: now.toISOString(),
+                    ...(status === 'READY' ? { settingVersion: locked.settingVersion } : {}),
+                  },
+                },
+                { eventName: 'DEMAND_SUBMITTED' },
+              ]);
+              expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+            } finally {
+              await app.close();
+            }
+          },
+        );
+      });
+    }
 
     if (path === 'extend') {
       it.each([
