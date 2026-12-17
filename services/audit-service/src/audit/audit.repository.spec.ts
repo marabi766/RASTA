@@ -43,12 +43,13 @@ function collision(target: string[]): Prisma.PrismaClientKnownRequestError {
 function fixture() {
   const tx = {
     processedEvent: { findUnique: jest.fn().mockResolvedValue(null), create: jest.fn() },
-    $executeRaw: jest.fn(),
+    $executeRaw: jest.fn().mockResolvedValue(1),
     $queryRaw: jest
       .fn()
       .mockResolvedValue([{ head_hash: null, recorded_at: record.occurredAt, sequence_no: 1n }]),
     auditEvent: { create: jest.fn() },
     organizationRef: { upsert: jest.fn() },
+    paymentReconciliationEvidence: { create: jest.fn() },
   };
   const committed = jest.fn().mockResolvedValue(null);
   const client = {
@@ -58,6 +59,82 @@ function fixture() {
   const repository = new AuditRepository({ client } as unknown as PrismaService);
   return { repository, tx, committed };
 }
+
+describe('AuditRepository.ingest chain head advancement', () => {
+  // Exercise both optional writes so a skipped projection cannot hide a late guard.
+  const projection = {
+    kind: 'CREATED',
+    organizationId: 'org-sample',
+    parentOrganizationId: null,
+    hierarchyPath: null,
+    hierarchyDepth: 0,
+    status: 'ACTIVE',
+    observedAt: record.occurredAt,
+  } as const;
+  const evidence = {
+    projectionVersion: 1,
+    organizationId: projection.organizationId,
+    eventName: 'PAYMENT_RECONCILIATION_RESOLVED',
+    paymentIntentId: 'intent-sample',
+    kind: 'REFUND',
+    operatorAction: null,
+    actor: null,
+    resolution: 'REFUNDED',
+    resolvedBy: 'PAYMENT_RECONCILER',
+    providerOutcome: null,
+    resolutionId: null,
+    requeueId: null,
+    proposedBy: null,
+    approvedBy: null,
+    evidenceReference: null,
+    fourEyes: null,
+  } as const;
+
+  it.each([0, 2, -1, 1.5, NaN, '1', true, null, undefined, { count: 1 }])(
+    'aborts before the marker and projections for an UPDATE count of %p',
+    async (count) => {
+      const { repository, tx, committed } = fixture();
+      tx.$executeRaw.mockResolvedValueOnce(1).mockResolvedValueOnce(count);
+
+      await expect(
+        repository.ingest(record, consumerName, projection, evidence),
+      ).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Audit chain head update must affect exactly one row',
+      });
+
+      expect(tx.auditEvent.create).toHaveBeenCalledTimes(1);
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(2);
+      expect(tx.$executeRaw.mock.calls[1][0][0]).toContain('UPDATE audit_chain_head');
+      expect(tx.processedEvent.create).not.toHaveBeenCalled();
+      expect(tx.organizationRef.upsert).not.toHaveBeenCalled();
+      expect(tx.paymentReconciliationEvidence.create).not.toHaveBeenCalled();
+      expect(committed).not.toHaveBeenCalled();
+    },
+  );
+
+  it('records the delivery and projections when an existing head advances once', async () => {
+    const { repository, tx } = fixture();
+    // ON CONFLICT DO NOTHING may affect zero rows when the head already exists.
+    tx.$executeRaw.mockResolvedValueOnce(0).mockResolvedValueOnce(1);
+
+    await expect(repository.ingest(record, consumerName, projection, evidence)).resolves.toBe(
+      'WRITTEN',
+    );
+
+    expect(tx.processedEvent.create).toHaveBeenCalledWith({ data: marker });
+    expect(tx.organizationRef.upsert).toHaveBeenCalledTimes(1);
+    expect(tx.$executeRaw.mock.calls[2][0][0]).toContain('INSERT INTO organization_ref');
+    expect(tx.paymentReconciliationEvidence.create).toHaveBeenCalledWith({
+      data: {
+        ...evidence,
+        sourceEventId: record.sourceEventId,
+        auditEventId: record.id,
+        occurredAt: record.occurredAt,
+      },
+    });
+  });
+});
 
 describe('AuditRepository.ingest replay confirmation', () => {
   it('skips the chain when the marker is already committed', async () => {

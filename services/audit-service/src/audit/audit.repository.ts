@@ -512,7 +512,7 @@ export class AuditRepository {
         // any other outcome, so a future edit that dropped the `COALESCE`
         // fails in the database rather than silently moving the boundary
         // between "legacy" and "damaged" forward.
-        await tx.$executeRaw`
+        const updatedHeads = await tx.$executeRaw`
           UPDATE audit_chain_head
              SET chain_length      = chain_length + 1,
                  head_hash         = ${recordHash},
@@ -525,6 +525,11 @@ export class AuditRepository {
              AND organization_id = ${key.organizationKey}
              AND chain_month = ${key.chainMonth}::date
         `;
+
+        // Roll back the appended event unless its locked head advanced exactly once.
+        if (updatedHeads !== 1) {
+          throw RastaError.internal('Audit chain head update must affect exactly one row');
+        }
 
         await tx.processedEvent.create({ data: marker });
 
