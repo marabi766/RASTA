@@ -12,7 +12,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Roles, zodPipe } from '@rasta/nest-common';
+import { getContext, getOrganizationId, Roles, zodPipe } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
 import { assertPartsEnabled } from '../config/province-profile';
 import { ENV } from '../tokens';
@@ -229,7 +229,8 @@ export class OrderController {
     summary: 'Raise a dispute',
     description:
       'Stops settlement completely, on both this service and economic-service. Requires ' +
-      'a reason of at least a sentence: whoever resolves it needs to know what it is about.',
+      'a reason of at least a sentence: whoever resolves it needs to know what it is about. ' +
+      'Returns the order with disputeProof binding this filing to its openDisputeId.',
   })
   async dispute(
     @Param('id') id: string,
@@ -238,6 +239,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/disputes', id, idempotencyKey, dto, {
       command: 'raiseDispute',
+      disputeTerms: (order) => [order.openDisputeId, dto.reason],
       work: (record) => this.orders.raiseDispute(id, dto, record),
       signal: ['orderDisputed', dto.reason],
     });
@@ -258,7 +260,8 @@ export class OrderController {
       'A decision about a dispute the order no longer holds is refused 409 `CONFLICT`, ' +
       '`details[].code` `DISPUTE_DECISION_STALE`; `SETTLE` where the origin is not recorded, ' +
       'or a receipt to return to is missing, is refused 422 `BUSINESS_RULE_VIOLATION` ' +
-      '(`DISPUTE_ORIGIN_UNKNOWN`, `DISPUTE_RECEIPT_EVIDENCE_MISSING`).',
+      '(`DISPUTE_ORIGIN_UNKNOWN`, `DISPUTE_RECEIPT_EVIDENCE_MISSING`). ' +
+      'Returns the order with disputeProof binding this decision to the resolved dispute.',
   })
   async resolveDispute(
     @Param('id') id: string,
@@ -267,6 +270,7 @@ export class OrderController {
   ) {
     return this.command('POST /v1/orders/:id/disputes/resolve', id, idempotencyKey, dto, {
       command: 'resolveDispute',
+      disputeTerms: () => [dto.disputeId, dto.outcome, dto.resolution, dto.responsibility],
       work: (record) => this.orders.resolveDispute(id, dto, record),
       signal: ['disputeResolved', dto.outcome],
     });
@@ -363,11 +367,16 @@ export class OrderController {
     idempotencyKey: string | undefined,
     body: unknown,
     step: {
-      command: Exclude<OrderCommand, 'place' | 'review'>;
       work: (record: RecordResponse<OrderView>) => Promise<OrderView>;
       signal: [name: string, ...args: unknown[]];
-    },
-  ): Promise<OrderView> {
+    } & (
+      | { command: Exclude<OrderCommand, 'place' | 'review' | 'raiseDispute' | 'resolveDispute'> }
+      | {
+          command: 'raiseDispute' | 'resolveDispute';
+          disputeTerms: (order: OrderView) => readonly (string | null)[];
+        }
+    ),
+  ): Promise<OrderView & { disputeProof?: string }> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     const buyer = await this.orders.assertReplayVisible(id, step.command);
@@ -381,6 +390,27 @@ export class OrderController {
         this.orders.replayCommand(id, step.command, body, stored, buyer, resultId),
     );
     if (executed) await this.saga.signal(id, ...step.signal);
-    return result;
+    if (!('disputeTerms' in step)) return result;
+
+    // Correlate only committed or revalidated responses. Never persist the proof
+    // or echo the key, actor or dispute text in an additional receipt field.
+    const actor = getContext();
+    const disputeProof = createHmac('sha256', key)
+      .update(
+        JSON.stringify([
+          endpoint,
+          getOrganizationId(),
+          actor.authType,
+          actor.userId ?? null,
+          actor.callerService ?? null,
+          id,
+          result.buyerOrganizationId,
+          result.supplierOrganizationId,
+          result.status,
+          ...step.disputeTerms(result),
+        ]),
+      )
+      .digest('hex');
+    return { ...result, disputeProof };
   }
 }

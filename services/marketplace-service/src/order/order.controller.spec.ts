@@ -1307,7 +1307,7 @@ describe('POST /orders — supplier standing at placement', () => {
   ] as const)('pins filing and %s dispute reminders through %s', async (status, outcome) => {
     const { h, raise, resolve, reason } = disputeCommands(status);
     const file = () => raise(KEY);
-    const filed = await file();
+    const { disputeProof: filingProof, ...filed } = await file();
     const filing = h.receipt();
     const id = filed.openDisputeId!;
     const legacyFiling = (body: unknown) =>
@@ -1319,18 +1319,60 @@ describe('POST /orders — supplier standing at placement', () => {
     await expect(legacyFiling(filed)).resolves.toStrictEqual(filed);
     await expect(legacyFiling({ ...filed, ...erased })).rejects.toMatchObject(invalid);
     const decide = resolve(id, outcome);
-    const decided = await decide();
+    const { disputeProof: decisionProof, ...decided } = await decide();
     const decision = h.receipt();
+    expect(filing.responseBody).toStrictEqual(filed);
+    expect(decision.responseBody).toStrictEqual(decided);
+    expect(filingProof).toBe(
+      createHmac('sha256', KEY)
+        .update(
+          JSON.stringify([
+            'POST /v1/orders/:id/disputes',
+            BUYER_ORG,
+            'USER',
+            `USR-${BUYER_ORG}`,
+            null,
+            OWN_ORDER,
+            BUYER_ORG,
+            seller,
+            'DISPUTED',
+            id,
+            reason,
+          ]),
+        )
+        .digest('hex'),
+    );
+    expect(decisionProof).toBe(
+      createHmac('sha256', KEY + '-decision')
+        .update(
+          JSON.stringify([
+            'POST /v1/orders/:id/disputes/resolve',
+            BUYER_ORG,
+            'USER',
+            'USR_OPERATOR',
+            null,
+            OWN_ORDER,
+            BUYER_ORG,
+            seller,
+            outcome === 'REFUND' ? 'CANCELLING' : status,
+            id,
+            outcome,
+            'Evidence accepted.',
+            'SUPPLIER',
+          ]),
+        )
+        .digest('hex'),
+    );
     const later = { reminderCount: 3, lastReminderAt: '2026-01-03T00:00:00.000Z' };
     if (outcome === 'SETTLE')
       Object.assign(h.row, { ...later, lastReminderAt: new Date(later.lastReminderAt) });
 
-    for (const [receipt, send, first] of [
-      [filing, file, filed],
-      [decision, decide, decided],
+    for (const [receipt, send, first, disputeProof] of [
+      [filing, file, filed, filingProof],
+      [decision, decide, decided, decisionProof],
     ] as const) {
       expect(receipt.claimToken).toMatch(/^result:v1:/);
-      await expect(send()).resolves.toStrictEqual(first);
+      await expect(send()).resolves.toStrictEqual({ ...first, disputeProof });
       for (const patch of [
         erased,
         { reminderCount: 2 },
@@ -1341,14 +1383,14 @@ describe('POST /orders — supplier standing at placement', () => {
         await expect(send()).rejects.toMatchObject(invalid);
       }
       receipt.responseBody = first;
-      await expect(send()).resolves.toStrictEqual(first);
+      await expect(send()).resolves.toStrictEqual({ ...first, disputeProof });
     }
     expect(h.repository.countRemindersBefore).not.toHaveBeenCalled();
 
     decision.claimToken = null;
     if (outcome === 'REFUND') {
       await expect(legacyFiling(filed)).resolves.toStrictEqual(filed);
-      await expect(decide()).resolves.toStrictEqual(decided);
+      await expect(decide()).resolves.toStrictEqual({ ...decided, disputeProof: decisionProof });
       decision.responseBody = { ...decided, ...erased };
       await expect(decide()).rejects.toMatchObject(invalid);
     } else {
@@ -1362,7 +1404,7 @@ describe('POST /orders — supplier standing at placement', () => {
         Object.assign(h.row, { reminderCount: 1, lastReminderAt: new Date(instant) });
         decision.responseBody = decided;
         await expect(legacyFiling(filed)).resolves.toStrictEqual(filed);
-        await expect(decide()).resolves.toStrictEqual(decided);
+        await expect(decide()).resolves.toStrictEqual({ ...decided, disputeProof: decisionProof });
         expect(h.repository.countRemindersBefore).toHaveBeenCalledWith(
           OWN_ORDER,
           BUYER_ORG,

@@ -694,6 +694,10 @@ describe('the commands that cannot be walked back', () => {
 
 describe('issuing a command', () => {
   const key = 'sub_aaaaaaaaaaaaaaaaaaaa';
+  const buyer = {
+    ...SESSION,
+    accessToken: actingAccessToken('ORG_BUYER', ['PROCUREMENT_USER'], { sub: 'USR_BUYER' }),
+  };
   const supplier = {
     ...SESSION,
     organizationId: ORDER.supplierOrganizationId,
@@ -702,7 +706,10 @@ describe('issuing a command', () => {
   const operator = {
     ...SESSION,
     organizationId: 'ORG_UNION',
-    accessToken: actingAccessToken('ORG_UNION', ['UNION_ADMIN']),
+    accessToken: actingAccessToken('ORG_UNION', ['UNION_ADMIN'], {
+      sub: 'subject',
+      rasta_uid: 'USR_OPERATOR',
+    }),
   };
   const disputeId = 'DSP_01JC0000000000000000000000';
   const reviewId = 'REV_01JC0000000000000000000000';
@@ -747,17 +754,51 @@ describe('issuing a command', () => {
   const settle = { command: 'RESOLVE_DISPUTE', body: { ...decision, outcome: 'SETTLE' } } as const;
   const rate = { command: 'REVIEW', body: { rating: review.rating } } as const;
 
+  function disputeReceipt<T extends { id: string; status: string }>(
+    order: T,
+    action: 'FILE' | 'SETTLE' | 'REFUND',
+    submission = key,
+  ): T & { disputeProof: string } {
+    const scope =
+      action === 'FILE'
+        ? ['POST /v1/orders/:id/disputes', 'ORG_BUYER', 'USER', 'USR_BUYER', null]
+        : ['POST /v1/orders/:id/disputes/resolve', 'ORG_UNION', 'USER', 'USR_OPERATOR', null];
+    const terms = action === 'FILE' ? [disputeId, reason] : [disputeId, action, reason, 'SUPPLIER'];
+    const disputeProof = createHmac('sha256', submission)
+      .update(
+        JSON.stringify([
+          ...scope,
+          order.id,
+          ORDER.buyerOrganizationId,
+          ORDER.supplierOrganizationId,
+          order.status,
+          ...terms,
+        ]),
+      )
+      .digest('hex');
+    return { ...order, disputeProof };
+  }
+  const filed = disputeReceipt(disputed, 'FILE');
+  const settled = disputeReceipt(confirmed, 'SETTLE');
+  const refunded = disputeReceipt(cancelling, 'REFUND');
+  const otherKey = 'sub_bbbbbbbbbbbbbbbbbbbb';
+  const otherDispute = 'DSP_01JC0000000000000000000001';
+  const changedDecision = (change: Record<string, string>): OrderCommandRequest => ({
+    command: 'RESOLVE_DISPUTE',
+    body: { ...settle.body, ...change },
+  });
+
   it.each<[WebSession, OrderCommandRequest, { id: string }]>([
     [supplier, confirm, confirmed],
     [supplier, fulfill, fulfilled],
     [SESSION, receipt, received],
-    [SESSION, raise, disputed],
+    [buyer, raise, filed],
     [SESSION, cancel, cancelling],
-    [operator, refund, cancelling],
-    [operator, settle, held],
-    [operator, settle, confirmed],
-    [operator, settle, fulfilled],
-    [operator, settle, received],
+    [operator, refund, refunded],
+    [operator, settle, disputeReceipt(held, 'SETTLE')],
+    [operator, settle, settled],
+    [operator, settle, disputeReceipt(fulfilled, 'SETTLE')],
+    [operator, settle, disputeReceipt(received, 'SETTLE')],
     [SESSION, rate, review],
   ])(
     'returns only the verified id for a fresh and replayed response %#',
@@ -783,7 +824,97 @@ describe('issuing a command', () => {
     ['another buyer', SESSION, receipt, { ...received, buyerOrganizationId: 'ORG_OTHER' }],
     ['another supplier', supplier, fulfill, { ...fulfilled, supplierOrganizationId: 'ORG_OTHER' }],
     ['buyer accepting as supplier', SESSION, confirm, confirmed],
-    ['non-operator decision', SESSION, settle, received],
+    ['confirmation as settlement', operator, settle, confirmed],
+    ['cancellation as refund', operator, refund, cancelling],
+    ['settlement as confirmation', supplier, confirm, settled],
+    ['refund as cancellation', SESSION, cancel, refunded],
+    ['missing filing proof', buyer, raise, disputed],
+    ['short proof', operator, settle, { ...settled, disputeProof: 'aa' }],
+    ['invalid proof', buyer, raise, { ...filed, disputeProof: 'z'.repeat(64) }],
+    [
+      'missing actor',
+      { ...buyer, accessToken: actingAccessToken('ORG_BUYER', ['PROCUREMENT_USER']) },
+      raise,
+      filed,
+    ],
+    [
+      'lost filing role',
+      {
+        ...buyer,
+        accessToken: actingAccessToken('ORG_BUYER', ['OPERATOR'], { sub: 'USR_BUYER' }),
+      },
+      raise,
+      filed,
+    ],
+    [
+      'another filer',
+      {
+        ...buyer,
+        accessToken: actingAccessToken('ORG_BUYER', ['PROCUREMENT_USER'], { sub: 'USR_OTHER' }),
+      },
+      raise,
+      filed,
+    ],
+    [
+      'another operator',
+      {
+        ...operator,
+        accessToken: actingAccessToken('ORG_UNION', ['UNION_ADMIN'], { sub: 'USR_OTHER' }),
+      },
+      settle,
+      settled,
+    ],
+    [
+      'another acting organization',
+      {
+        ...operator,
+        organizationId: 'ORG_OTHER',
+        accessToken: actingAccessToken('ORG_OTHER', ['UNION_ADMIN'], { sub: 'USR_OPERATOR' }),
+      },
+      settle,
+      settled,
+    ],
+    [
+      'non-operator decision',
+      {
+        ...operator,
+        accessToken: actingAccessToken('ORG_UNION', ['OPERATOR'], { sub: 'USR_OPERATOR' }),
+      },
+      settle,
+      settled,
+    ],
+    ['another filing key', buyer, raise, disputeReceipt(disputed, 'FILE', otherKey)],
+    [
+      'another reason',
+      buyer,
+      { command: 'RAISE_DISPUTE', body: { reason: 'مغایرت در تعداد قطعات ارسال شده' } },
+      filed,
+    ],
+    ['another filing', buyer, raise, { ...filed, openDisputeId: otherDispute }],
+    ['another decision key', operator, settle, disputeReceipt(confirmed, 'SETTLE', otherKey)],
+    ['another decision target', operator, changedDecision({ disputeId: otherDispute }), settled],
+    [
+      'another resolution',
+      operator,
+      changedDecision({ resolution: 'توضیح دیگری برای تصمیم' }),
+      settled,
+    ],
+    ['another responsibility', operator, changedDecision({ responsibility: 'BUYER' }), settled],
+    ['another outcome', operator, settle, disputeReceipt(confirmed, 'REFUND')],
+    [
+      'another order proof',
+      operator,
+      settle,
+      { ...disputeReceipt({ ...confirmed, id: 'ORD_2' }, 'SETTLE'), id: ORDER.id },
+    ],
+    ['another decision buyer', operator, settle, { ...settled, buyerOrganizationId: 'ORG_OTHER' }],
+    [
+      'another decision supplier',
+      operator,
+      refund,
+      { ...refunded, supplierOrganizationId: 'ORG_OTHER' },
+    ],
+    ['another resumed stage', operator, settle, { ...held, disputeProof: settled.disputeProof }],
     ['numeric money', SESSION, receipt, { ...received, totalAmountMinor: 123 }],
     [
       'inconsistent total',
@@ -797,22 +928,27 @@ describe('issuing a command', () => {
     ['missing confirmation', supplier, confirm, { ...confirmed, confirmedAt: undefined }],
     ['missing fulfillment', supplier, fulfill, { ...fulfilled, fulfilledAt: null }],
     ['unexpected dispute', SESSION, receipt, { ...received, openDisputeId: disputeId }],
-    ['missing dispute', SESSION, raise, { ...disputed, openDisputeId: null }],
-    ['invalid dispute', SESSION, raise, { ...disputed, openDisputeId: review.id }],
+    ['missing dispute', buyer, raise, { ...filed, openDisputeId: null }],
+    ['invalid dispute', buyer, raise, { ...filed, openDisputeId: review.id }],
     ['different reason', SESSION, cancel, { ...cancelling, cancellationReason: 'علت دیگری' }],
     ['already cancelled', SESSION, cancel, { ...cancelling, status: 'CANCELLED' }],
+    ['different resolution', operator, refund, { ...refunded, cancellationReason: 'تصمیم دیگری' }],
+    ['refund resumed', operator, refund, disputeReceipt(received, 'REFUND')],
+    ['settle refunded', operator, settle, disputeReceipt(cancelling, 'SETTLE')],
+    ['dispute still open', operator, settle, { ...settled, openDisputeId: disputeId }],
+    ['no closure evidence', operator, settle, disputeReceipt(ORDER, 'SETTLE')],
     [
-      'different resolution',
+      'settle without receipt',
       operator,
-      refund,
-      { ...cancelling, cancellationReason: 'تصمیم دیگری' },
+      settle,
+      disputeReceipt({ ...received, receiptConfirmedAt: null }, 'SETTLE'),
     ],
-    ['refund resumed', operator, refund, received],
-    ['settle refunded', operator, settle, cancelling],
-    ['dispute still open', operator, settle, { ...held, openDisputeId: disputeId }],
-    ['no closure evidence', operator, settle, ORDER],
-    ['settle without receipt', operator, settle, { ...received, receiptConfirmedAt: null }],
-    ['settled immediately', operator, settle, { ...received, status: 'SETTLING' }],
+    [
+      'settled immediately',
+      operator,
+      settle,
+      disputeReceipt({ ...received, status: 'SETTLING' }, 'SETTLE'),
+    ],
     ['order as review', SESSION, rate, { ...received, rating: review.rating }],
     ['empty review id', SESSION, rate, reviewReceipt(key, ORDER.id, '')],
     ['malformed review id', SESSION, rate, reviewReceipt(key, ORDER.id, 'REV_wrong')],

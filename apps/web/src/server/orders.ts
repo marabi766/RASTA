@@ -25,7 +25,8 @@ import {
 import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 
 import { callGateway, GatewayRequestError } from './gateway';
-import { OVERSIGHT_ROLE, SUPER_ROLE } from './roles-guard';
+import { tokenPerson } from './realm-roles';
+import { OVERSIGHT_ROLE, rolesGuardAdmits, SUPER_ROLE } from './roles-guard';
 import { sessionAuthority, tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
 import { renderableDate, utcInstant } from './instant';
@@ -233,6 +234,7 @@ export function fetchOrders(
 // Mirrors marketplace's assertOrderVisible for detail only. The service
 // separately checks the buyer's subtree when a reviewer decides a dispute.
 const PLATFORM_ROLES = [SUPER_ROLE, 'UNION_ADMIN'] as const;
+const DISPUTE_FILING_ROLES = [...PLATFORM_ROLES, 'ORGANIZATION_ADMIN', 'PROCUREMENT_USER'] as const;
 
 export function fetchOrder(session: WebSession, orderId: string): Promise<ReadResult<Order>> {
   return read(
@@ -539,6 +541,7 @@ const commandOrderSchema = orderSchema.safeExtend({
   fulfilledAt: utcInstant.nullable(),
   receiptConfirmedAt: utcInstant.nullable(),
   openDisputeId: z.string().regex(DISPUTE_ID).nullable(),
+  disputeProof: z.string().optional(),
   cancellationReason: z.string().regex(/\S/).nullable(),
   completedAt: z.null(),
   cancelledAt: z.null(),
@@ -598,6 +601,35 @@ function commandResponse(
       if ((order.openDisputeId !== null) !== (command === 'RAISE_DISPUTE')) return false;
       if ((order.cancellationReason !== null) !== (order.status === 'CANCELLING')) return false;
 
+      // CONFIRM and CANCEL can produce the same stages as dispute decisions.
+      // Correlate the authenticated response before accepting any of those stages.
+      if (command === 'RAISE_DISPUTE' || command === 'RESOLVE_DISPUTE') {
+        const actorId = tokenPerson(session.accessToken)?.actorId;
+        if (!actorId || !order.disputeProof || !/^[0-9a-f]{64}$/.test(order.disputeProof))
+          return false;
+        const terms =
+          command === 'RAISE_DISPUTE'
+            ? [order.openDisputeId, body.reason]
+            : [body.disputeId, body.outcome, body.resolution, body.responsibility];
+        const expected = createHmac('sha256', submissionId)
+          .update(
+            JSON.stringify([
+              `POST /v1/orders/:id/${COMMAND_PATHS[command]}`,
+              authority.organizationId,
+              'USER',
+              actorId,
+              null,
+              orderId,
+              order.buyerOrganizationId,
+              order.supplierOrganizationId,
+              order.status,
+              ...terms,
+            ]),
+          )
+          .digest();
+        if (!timingSafeEqual(expected, Buffer.from(order.disputeProof, 'hex'))) return false;
+      } else if (order.disputeProof !== undefined) return false;
+
       const buyer = order.buyerOrganizationId === authority.organizationId;
       const supplier = order.supplierOrganizationId === authority.organizationId;
       switch (command) {
@@ -610,7 +642,11 @@ function commandResponse(
         case 'CONFIRM_RECEIPT':
           return buyer && order.status === 'RECEIPT_CONFIRMED' && matchesOrderStage(order);
         case 'RAISE_DISPUTE':
-          return buyer && order.status === 'DISPUTED';
+          return (
+            buyer &&
+            order.status === 'DISPUTED' &&
+            rolesGuardAdmits(authority.roles, DISPUTE_FILING_ROLES)
+          );
         case 'CANCEL':
           return buyer && order.status === 'CANCELLING' && order.cancellationReason === body.reason;
         case 'RESOLVE_DISPUTE':
