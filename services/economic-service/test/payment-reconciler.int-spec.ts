@@ -54,7 +54,7 @@ class AbsenceVouchingProvider extends MockPaymentProvider {
   override async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     const answer = await super.getRefundStatus(query);
     return answer.refund === 'UNKNOWN'
-      ? { refund: 'NOT_FOUND', authoritative: true, simulated: true }
+      ? { ...answer, refund: 'NOT_FOUND', authoritative: true, simulated: true }
       : answer;
   }
 }
@@ -493,11 +493,14 @@ describe('the payment reconciler (real database)', () => {
     it('does not act on a NOT_FOUND from a provider that never declared it can vouch', async () => {
       const organizationId = `${org.a}-NO-CAPABILITY`;
       const made = await unknownButRefunded(organizationId, 630n);
-      jest.spyOn(provider, 'getRefundStatus').mockResolvedValueOnce({
-        refund: 'NOT_FOUND',
-        authoritative: true,
-        simulated: true,
-      });
+      jest
+        .spyOn(provider, 'getRefundStatus')
+        .mockImplementationOnce(async (query): Promise<RefundStatusResult> => ({
+          ...query,
+          refund: 'NOT_FOUND',
+          authoritative: true,
+          simulated: true,
+        }));
 
       await sweeperWith().runOnce();
 
@@ -510,12 +513,15 @@ describe('the payment reconciler (real database)', () => {
     it('returns the hold when the provider says it declined', async () => {
       const organizationId = `${org.a}-DECLINED`;
       const made = await unknownButRefunded(organizationId, 350n);
-      jest.spyOn(provider, 'getRefundStatus').mockResolvedValueOnce({
-        refund: 'DECLINED',
-        authoritative: true,
-        failureCode: 'NOT_PERMITTED',
-        simulated: true,
-      });
+      jest
+        .spyOn(provider, 'getRefundStatus')
+        .mockImplementationOnce(async (query): Promise<RefundStatusResult> => ({
+          ...query,
+          refund: 'DECLINED',
+          authoritative: true,
+          failureCode: 'NOT_PERMITTED',
+          simulated: true,
+        }));
 
       await sweeperWith().runOnce();
 

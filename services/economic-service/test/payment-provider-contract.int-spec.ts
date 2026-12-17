@@ -13,6 +13,7 @@ import type {
   ProviderPaymentStatus,
   RefundRequest,
   RefundResult,
+  RefundStatusQuery,
   RefundStatusResult,
 } from '../src/payment/provider';
 
@@ -81,8 +82,8 @@ class SilentlyRefusingProvider implements PaymentProvider {
     return 'UNKNOWN';
   }
 
-  async getRefundStatus(): Promise<RefundStatusResult> {
-    return { refund: 'UNKNOWN', authoritative: false, simulated: true };
+  async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
+    return { ...query, refund: 'UNKNOWN', authoritative: false, simulated: true };
   }
 }
 
@@ -108,8 +109,8 @@ class LiveProvider implements PaymentProvider {
   async getStatus(): Promise<ProviderPaymentStatus> {
     return 'UNKNOWN';
   }
-  async getRefundStatus(): Promise<RefundStatusResult> {
-    return { refund: 'UNKNOWN', authoritative: false, simulated: false };
+  async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
+    return { ...query, refund: 'UNKNOWN', authoritative: false, simulated: false };
   }
 }
 

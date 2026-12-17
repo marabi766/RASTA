@@ -1,4 +1,4 @@
-import type { RefundStatusResult } from './provider';
+import type { RefundStatusQuery, RefundStatusResult } from './provider';
 import type { PaymentReconciliationKind } from './payment-reconciliation.repository';
 
 /**
@@ -12,7 +12,10 @@ import type { PaymentReconciliationKind } from './payment-reconciliation.reposit
  * reversal never takes money out of a wallet that is not ACTIVE.
  */
 
-export type ProviderRefundAnswer = RefundStatusResult | 'UNREACHABLE' | null;
+// The decision table also accepts independently verified operator evidence.
+// Only the provider boundary handles the identifiers of a status query.
+export type ProviderRefundAnswer =
+  Omit<RefundStatusResult, keyof RefundStatusQuery> | 'UNREACHABLE' | null;
 
 export interface DecisionInput {
   kind: PaymentReconciliationKind;

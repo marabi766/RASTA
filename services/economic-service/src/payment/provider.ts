@@ -103,14 +103,15 @@ export interface RefundStatusQuery {
 }
 
 /**
- * The provider's own record of one refund attempt.
+ * The provider's own record of one refund attempt. All three identifiers
+ * must match the query exactly before a status can settle that attempt.
  *
  * `NOT_FOUND` means the provider never received the attempt. It is acted on
  * **only** when `authoritative` is true **and** the provider declares
  * {@link PaymentProvider.authoritativeAbsence}; otherwise it is no better than
  * `UNKNOWN`. Never assume.
  */
-export interface RefundStatusResult {
+export interface RefundStatusResult extends RefundStatusQuery {
   refund: 'REFUNDED' | 'DECLINED' | 'NOT_FOUND' | 'UNKNOWN';
   authoritative: boolean;
   /** For `DECLINED`: a code, never a message (S-09). */

@@ -14,6 +14,18 @@ import type {
 
 export const MOCK_PROVIDER_NAME = 'mock';
 
+function refundAttempt({
+  paymentIntentId,
+  providerReference,
+  idempotencyKey,
+}: RefundStatusQuery): RefundStatusQuery {
+  return { paymentIntentId, providerReference, idempotencyKey };
+}
+
+function refundKey({ providerReference, idempotencyKey }: RefundStatusQuery): string {
+  return JSON.stringify([providerReference, idempotencyKey]);
+}
+
 /**
  * The only payment provider this platform has (ADR-024).
  *
@@ -77,7 +89,10 @@ export class MockPaymentProvider implements PaymentProvider {
   private readonly states = new Map<string, ProviderPaymentStatus>();
 
   /** Refund answers already given, by reference and idempotency key. */
-  private readonly refunds = new Map<string, RefundResult>();
+  private readonly refunds = new Map<
+    string,
+    { attempt: RefundStatusQuery; result: RefundResult }
+  >();
 
   /**
    * It cannot vouch for an absence (Codex on #164, HIGH 2). Its memory is one
@@ -141,9 +156,9 @@ export class MockPaymentProvider implements PaymentProvider {
   async refund(request: RefundRequest): Promise<RefundResult> {
     await this.delay();
 
-    const dedupeKey = `${request.providerReference}\u0000${request.idempotencyKey}`;
+    const dedupeKey = refundKey(request);
     const replayed = this.refunds.get(dedupeKey);
-    if (replayed) return replayed;
+    if (replayed) return replayed.result;
 
     if (directive(request.providerReference, 'hang-refund')) {
       // Never answers, never refunds: what the provider call timeout is for.
@@ -174,7 +189,7 @@ export class MockPaymentProvider implements PaymentProvider {
         simulated: true,
       };
     }
-    this.refunds.set(dedupeKey, result);
+    this.refunds.set(dedupeKey, { attempt: refundAttempt(request), result });
     if (directive(request.providerReference, 'lose-refund')) {
       throw new Error('simulated lost provider response');
     }
@@ -190,19 +205,21 @@ export class MockPaymentProvider implements PaymentProvider {
    */
   async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     await this.delay();
-    const known = this.refunds.get(`${query.providerReference}\u0000${query.idempotencyKey}`);
-    if (known?.outcome === 'REFUNDED') {
-      return { refund: 'REFUNDED', authoritative: true, simulated: true };
+    const known = this.refunds.get(refundKey(query));
+    if (!known || known.attempt.paymentIntentId !== query.paymentIntentId) {
+      return { ...refundAttempt(query), refund: 'UNKNOWN', authoritative: false, simulated: true };
     }
-    if (known) {
-      return {
-        refund: 'DECLINED',
-        authoritative: true,
-        ...(known.failureCode ? { failureCode: known.failureCode } : {}),
-        simulated: true,
-      };
+    const { attempt, result } = known;
+    if (result.outcome === 'REFUNDED') {
+      return { ...attempt, refund: 'REFUNDED', authoritative: true, simulated: true };
     }
-    return { refund: 'UNKNOWN', authoritative: false, simulated: true };
+    return {
+      ...attempt,
+      refund: 'DECLINED',
+      authoritative: true,
+      ...(result.failureCode ? { failureCode: result.failureCode } : {}),
+      simulated: true,
+    };
   }
 
   async getStatus(providerReference: string): Promise<ProviderPaymentStatus> {

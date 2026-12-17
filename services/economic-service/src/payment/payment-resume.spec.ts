@@ -1048,14 +1048,21 @@ it('closes a returned capture without credit on explicit simulated success', asy
   expect(f.credit).not.toHaveBeenCalled();
 });
 
-function recovery() {
+function recovery(kind: ClaimedTask['kind'] = 'REFUND') {
   const f = refundRetry('REFUNDED');
-  f.intent.failureReason = 'REFUND_UNKNOWN';
+  f.intent.failureReason = REFUND_UNKNOWN;
+  if (kind === 'UNCREDITED_REFUND') {
+    f.intent.status = 'AUTHORIZED';
+    f.intent.transactionId = null;
+    f.intent.failureReason = CAPTURED_REFUND_UNKNOWN;
+    f.tx.walletHold.findFirst.mockResolvedValue(null);
+    f.tx.walletHold.findUnique.mockResolvedValue(null);
+  }
   const task: ClaimedTask = {
     id: 'sample-task',
     organizationId,
     paymentIntentId: f.intent.id,
-    kind: 'REFUND',
+    kind,
     attempts: 0,
     createdAt: new Date(),
     correlationId: 'sample-recovery',
@@ -1071,13 +1078,21 @@ function recovery() {
     recordOutcome: jest.fn(),
     retryLater: jest.fn().mockResolvedValue(1),
   };
-  const confirmed = { refund: 'REFUNDED', authoritative: true, simulated: true };
+  const query = {
+    paymentIntentId: f.intent.id,
+    providerReference: simulated.providerReference,
+    idempotencyKey: kind === 'REFUND' ? `${key}:refund` : `${key}:uncredited`,
+  };
+  const confirmed = { ...query, refund: 'REFUNDED', authoritative: true, simulated: true };
   const getRefundStatus = jest.fn().mockResolvedValue(confirmed);
   const reconciler = new PaymentReconciler(
     f.prisma,
     f.payments,
     tasks as unknown as PaymentReconciliationRepository,
-    Object.assign(f.provider, { getRefundStatus }) as unknown as PaymentProvider,
+    Object.assign(f.provider, {
+      getRefundStatus,
+      authoritativeAbsence: true,
+    }) as unknown as PaymentProvider,
     f.ledger as unknown as LedgerService,
     f.repository,
     f.env,
@@ -1092,8 +1107,91 @@ function recovery() {
     expect(f.ledger.reverse).not.toHaveBeenCalled();
     expect(f.tx.paymentIntent.update).not.toHaveBeenCalled();
   };
-  return { ...f, run, escalated, getRefundStatus, confirmed, task, ownership, tasks };
+  return { ...f, run, escalated, getRefundStatus, query, confirmed, task, ownership, tasks };
 }
+
+describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (kind) => {
+  const otherKey = kind === 'REFUND' ? `${key}:uncredited` : `${key}:refund`;
+  it.each([
+    { refund: 'REFUNDED', idempotencyKey: otherKey },
+    { refund: 'DECLINED', idempotencyKey: otherKey },
+    { refund: 'NOT_FOUND', idempotencyKey: otherKey },
+    { refund: 'REFUNDED', idempotencyKey: undefined },
+    { refund: 'DECLINED', paymentIntentId: undefined },
+    { refund: 'NOT_FOUND', providerReference: undefined },
+    { refund: 'REFUNDED', paymentIntentId: 'other-intent' },
+    { refund: 'DECLINED', providerReference: 'other-reference' },
+  ])('leaves an unbound reply unresolved (%j)', async (change) => {
+    const f = recovery(kind);
+    f.getRefundStatus.mockResolvedValue({ ...f.confirmed, ...change });
+    await f.escalated('PROVIDER_MISMATCH');
+    expect(f.getRefundStatus).toHaveBeenCalledWith(f.query);
+    expect(f.lockIntent).not.toHaveBeenCalled();
+    expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
+    const payload = f.ledger.enqueue.mock.calls[0]?.[1].payload;
+    expect(paymentReconciliationEscalatedPayload.parse(payload)).toMatchObject({
+      organizationId,
+      paymentIntentId: f.intent.id,
+      kind,
+      lastOutcome: 'PROVIDER_MISMATCH',
+    });
+    expect(JSON.stringify(payload)).not.toContain(otherKey);
+    expect(JSON.stringify(payload)).not.toContain('other-reference');
+  });
+
+  it('rejects a missing reply', async () => {
+    const f = recovery(kind);
+    f.getRefundStatus.mockResolvedValue(undefined);
+    await f.escalated('PROVIDER_MISMATCH');
+  });
+
+  it('keeps the original attempt even if the provider rewrites its query', async () => {
+    const f = recovery(kind);
+    f.getRefundStatus.mockImplementation(async (query: typeof f.query) => {
+      query.idempotencyKey = otherKey;
+      return { ...f.confirmed, ...query };
+    });
+    await f.escalated('PROVIDER_MISMATCH');
+  });
+
+  it.each([
+    ['REFUNDED', 'REFUNDED', 'resolved_refunded'],
+    ['DECLINED', 'DECLINED', 'resolved_declined'],
+    ['NOT_FOUND', 'NOT_REACHED', 'resolved_not_reached'],
+  ])('records a matching %s under the exact attempt', async (refund, outcome, resolution) => {
+    const f = recovery(kind);
+    f.getRefundStatus.mockResolvedValue({ ...f.confirmed, refund });
+    await expect(f.run()).resolves.toBe(kind === 'REFUND' ? resolution : 'resolved_uncredited');
+    expect(f.getRefundStatus).toHaveBeenCalledWith(f.query);
+    expect(f.tasks.recordOutcome).toHaveBeenCalledTimes(1);
+    expect(f.tasks.recordOutcome).toHaveBeenCalledWith(f.tx, {
+      organizationId,
+      paymentIntentId: f.intent.id,
+      kind,
+      attemptKey: f.query.idempotencyKey,
+      outcome,
+      providerReference: null,
+    });
+    expect(f.ownership.finish).toHaveBeenCalledTimes(1);
+    expect(f.release).toHaveBeenCalledTimes(kind === 'REFUND' ? 1 : 0);
+    expect(f.ledger.reverse).toHaveBeenCalledTimes(
+      kind === 'REFUND' && refund === 'REFUNDED' ? 1 : 0,
+    );
+    if (kind === 'UNCREDITED_REFUND') {
+      if (refund !== 'REFUNDED') {
+        expect(f.tx.paymentIntent.update).toHaveBeenCalledWith({
+          where: { id: f.intent.id, organizationId },
+          data: { failureReason: CAPTURED_NOT_CREDITED },
+        });
+      }
+      expect(f.intent).toMatchObject(
+        refund === 'REFUNDED'
+          ? { status: 'FAILED', failureReason: 'CAPTURE_NOT_CREDITED' }
+          : { status: 'AUTHORIZED', failureReason: CAPTURED_NOT_CREDITED },
+      );
+    }
+  });
+});
 
 describe('refund journal evidence', () => {
   it('only reverses the tenant top-up even when a foreign journal shares the reference', async () => {

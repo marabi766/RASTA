@@ -351,6 +351,7 @@ describe('getRefundStatus', () => {
     await mock.refund(refundOf('PAY_RS_DONE', reference));
 
     expect(await mock.getRefundStatus(query('PAY_RS_DONE', reference))).toEqual({
+      ...query('PAY_RS_DONE', reference),
       refund: 'REFUNDED',
       authoritative: true,
       simulated: true,
@@ -363,6 +364,7 @@ describe('getRefundStatus', () => {
     await mock.refund(refundOf('PAY_RS_NO', reference));
 
     expect(await mock.getRefundStatus(query('PAY_RS_NO', reference))).toEqual({
+      ...query('PAY_RS_NO', reference),
       refund: 'DECLINED',
       authoritative: true,
       failureCode: 'NOT_PERMITTED',
@@ -373,6 +375,7 @@ describe('getRefundStatus', () => {
   it('answers UNKNOWN, never NOT_FOUND, for an attempt it has no record of', async () => {
     const mock = new MockPaymentProvider();
     expect(await mock.getRefundStatus(query('PAY_RS_NEVER', 'mock_PAY_RS_NEVER'))).toEqual({
+      ...query('PAY_RS_NEVER', 'mock_PAY_RS_NEVER'),
       refund: 'UNKNOWN',
       authoritative: false,
       simulated: true,
@@ -386,6 +389,7 @@ describe('getRefundStatus', () => {
     await replicaA.refund(refundOf('PAY_RS_REPLICA', reference));
 
     expect(await replicaB.getRefundStatus(query('PAY_RS_REPLICA', reference))).toEqual({
+      ...query('PAY_RS_REPLICA', reference),
       refund: 'UNKNOWN',
       authoritative: false,
       simulated: true,
@@ -397,9 +401,26 @@ describe('getRefundStatus', () => {
     const reference = await captured(mock, 'PAY_RS_KEY');
     await mock.refund(refundOf('PAY_RS_KEY', reference));
 
-    expect(
-      await mock.getRefundStatus(query('PAY_RS_KEY', reference, 'KEY-PAY_RS_KEY:uncredited')),
-    ).toEqual({ refund: 'UNKNOWN', authoritative: false, simulated: true });
+    const other = query('PAY_RS_KEY', reference, 'KEY-PAY_RS_KEY:uncredited');
+    expect(await mock.getRefundStatus(other)).toEqual({
+      ...other,
+      refund: 'UNKNOWN',
+      authoritative: false,
+      simulated: true,
+    });
+  });
+
+  it('does not attribute a known refund to another intent with the same reference and key', async () => {
+    const mock = new MockPaymentProvider();
+    const reference = await captured(mock, 'PAY_RS_OWNER');
+    await mock.refund(refundOf('PAY_RS_OWNER', reference));
+    const other = query('PAY_RS_OTHER', reference, refundKey('PAY_RS_OWNER'));
+    expect(await mock.getRefundStatus(other)).toEqual({
+      ...other,
+      refund: 'UNKNOWN',
+      authoritative: false,
+      simulated: true,
+    });
   });
 
   describe('directives for the unknown outcomes', () => {
@@ -412,6 +433,7 @@ describe('getRefundStatus', () => {
         'simulated lost provider response',
       );
       expect(await mock.getRefundStatus(query('PAY_RS_LOSE', reference))).toEqual({
+        ...query('PAY_RS_LOSE', reference),
         refund: 'REFUNDED',
         authoritative: true,
         simulated: true,
@@ -428,6 +450,7 @@ describe('getRefundStatus', () => {
       ]);
       expect(outcome).toBe('still waiting');
       expect(await mock.getRefundStatus(query('PAY_RS_HANG', reference))).toEqual({
+        ...query('PAY_RS_HANG', reference),
         refund: 'UNKNOWN',
         authoritative: false,
         simulated: true,

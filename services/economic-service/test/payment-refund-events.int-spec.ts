@@ -29,7 +29,7 @@ class AbsenceVouchingProvider extends MockPaymentProvider {
   override async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     const answer = await super.getRefundStatus(query);
     return answer.refund === 'UNKNOWN'
-      ? { refund: 'NOT_FOUND', authoritative: true, simulated: true }
+      ? { ...answer, refund: 'NOT_FOUND', authoritative: true, simulated: true }
       : answer;
   }
 }
@@ -507,6 +507,7 @@ describe('the refund outcome events (real database)', () => {
       jest.spyOn(provider, 'getRefundStatus').mockImplementation(async (query) =>
         query.paymentIntentId === made.intentId
           ? {
+              ...query,
               refund: 'DECLINED',
               authoritative: true,
               failureCode: 'NOT_PERMITTED',

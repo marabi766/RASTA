@@ -163,10 +163,11 @@ export class PaymentReconciler {
       if (!wallet || !matchesPaymentWallet(intent, wallet)) {
         return this.giveUp(task, 'WALLET_MISMATCH', intent.failureReason, intent);
       }
-      answer = await this.ask(task, intent);
-      if (answer !== null && answer !== 'UNREACHABLE' && answer.simulated !== true) {
-        return this.giveUp(task, 'PROVIDER_MISMATCH', intent.failureReason, intent);
+      const reply = await this.ask(task, intent);
+      if (reply === 'PROVIDER_MISMATCH') {
+        return this.giveUp(task, reply, intent.failureReason, intent);
       }
+      answer = reply;
     }
 
     const ownership = this.tasks.ownershipOf(task);
@@ -230,24 +231,39 @@ export class PaymentReconciler {
     }
   }
 
-  /** The provider's record or `UNREACHABLE`; abandonment bypasses ordinary recovery. */
-  private async ask(task: ClaimedTask, intent: PaymentIntent): Promise<ProviderRefundAnswer> {
+  /** Bind the reply before it reaches the decision table or the outcome record. */
+  private async ask(
+    task: ClaimedTask,
+    intent: PaymentIntent,
+  ): Promise<ProviderRefundAnswer | 'PROVIDER_MISMATCH'> {
+    const paymentIntentId = intent.id;
+    const providerReference = intent.providerReference ?? intent.id;
+    const idempotencyKey = attemptKeyOf(intent, task.kind);
     try {
       const said = await workerOperation(() =>
-        this.provider.getRefundStatus({
-          paymentIntentId: intent.id,
-          providerReference: intent.providerReference ?? intent.id,
-          idempotencyKey: attemptKeyOf(intent, task.kind),
-        }),
+        this.provider.getRefundStatus({ paymentIntentId, providerReference, idempotencyKey }),
       );
+      assertWorkerActive();
+      if (
+        !said ||
+        said.simulated !== true ||
+        said.paymentIntentId !== paymentIntentId ||
+        said.providerReference !== providerReference ||
+        said.idempotencyKey !== idempotencyKey
+      ) {
+        return 'PROVIDER_MISMATCH';
+      }
       // "Never received" is evidence only from a provider that declares it
       // can vouch for an absence (Codex on #164, HIGH 2). The mock cannot:
       // its memory is one process's. Its NOT_FOUND is taken as unknown.
-      const answer =
-        said.refund === 'NOT_FOUND' && !this.provider.authoritativeAbsence
-          ? { ...said, authoritative: false }
-          : said;
-      assertWorkerActive();
+      const { refund, authoritative } = said;
+      const answer = {
+        refund,
+        authoritative:
+          authoritative === true &&
+          (refund !== 'NOT_FOUND' || this.provider.authoritativeAbsence === true),
+        simulated: true,
+      };
       paymentProviderRefundStatusTotal.inc({
         service: SERVICE_NAME,
         provider: this.provider.name,
@@ -355,7 +371,7 @@ export class PaymentReconciler {
         break;
       case 'MARK_CREDITABLE':
         await tx.paymentIntent.update({
-          where: { id: row.id },
+          where: { id: row.id, organizationId: row.organizationId },
           data: { failureReason: CAPTURED_NOT_CREDITED },
         });
         break;
