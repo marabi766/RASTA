@@ -1,5 +1,7 @@
+import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { type Prisma, PrismaClient, type TransactionStatus } from '../src/generated/prisma';
 import { readPurchaseReversal } from '../src/reward/purchase-reversal';
+import { readPurchaseReversalImpact } from '../src/reward/purchase-reversal-impact';
 import { asActor, id, ownerDatabaseUrl, tenants } from './helpers';
 
 type Tx = Prisma.TransactionClient;
@@ -41,7 +43,11 @@ describe('purchase reversal review boundary', () => {
     'checks %s against %j with full reversal %s',
     async (status, cases, fullyReversed, expected) => {
       const db = {
-        $queryRaw: jest.fn().mockResolvedValue([{ status, cases, fullyReversed, rewardIds }]),
+        $queryRaw: jest
+          .fn()
+          .mockResolvedValue([
+            { status, cases, fullyReversed, grants: rewardIds.map((id) => ({ id })) },
+          ]),
       };
       await expect(
         asActor({ organizationId: buyer }, () =>
@@ -90,10 +96,14 @@ async function seed(tx: Tx, status: TransactionStatus): Promise<void> {
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+      points, monetised, credit_amount_minor, journal_id, currency, user_id)
+    VALUES (${rewardIds[1]}, ${buyer}, 'local', 'ORDER_COMPLETED', ${order}, 5, false, 0, NULL, 'IRR', 'member-a'),
+           (${rewardIds[0]}, ${buyer}, 'global', 'ORDER_COMPLETED', ${order}, 3, false, 0, NULL, 'IRR', 'member-a')
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
       points, monetised, credit_amount_minor, journal_id, currency)
-    VALUES (${rewardIds[1]}, ${buyer}, 'local', 'ORDER_COMPLETED', ${order}, 5, false, 0, NULL, 'IRR'),
-           (${rewardIds[0]}, ${buyer}, 'global', 'ORDER_COMPLETED', ${order}, 3, false, 0, NULL, 'IRR'),
-           ('other', ${buyer}, 'local', 'ORDER_COMPLETED', ${id('ORD')}, 5, false, 0, NULL, 'IRR'),
+    VALUES ('other', ${buyer}, 'local', 'ORDER_COMPLETED', ${id('ORD')}, 5, false, 0, NULL, 'IRR'),
            ('tenant', ${foreign}, 'global', 'ORDER_COMPLETED', ${order}, 3, false, 0, NULL, 'IRR'),
            ('rule', ${buyer}, 'foreign', 'ORDER_COMPLETED', ${order}, 3, false, 0, NULL, 'IRR'),
            ('event', ${buyer}, 'local', 'USAGE_RECORDED', ${order}, 5, false, 0, NULL, 'IRR'),
@@ -102,6 +112,38 @@ async function seed(tx: Tx, status: TransactionStatus): Promise<void> {
            ('journal', ${buyer}, 'local', 'ORDER_COMPLETED', ${order}, 1, false, 0, 'linked', 'IRR'),
            ('amount', ${buyer}, 'local', 'ORDER_COMPLETED', ${order}, 1, false, 1, NULL, 'IRR'),
            ('money', ${buyer}, 'local', 'ORDER_COMPLETED', ${order}, 1, true, 0, NULL, 'IRR')
+  `;
+}
+
+function impact(tx: Tx, organizationId = buyer): ReturnType<typeof readPurchaseReversalImpact> {
+  const caller = createSystemContext({
+    organizationId,
+    callerService: 'economic-service',
+    correlationId: 'test-reversal-impact',
+  });
+  return runWithContext(caller, () =>
+    readPurchaseReversalImpact(tx, organizationId, order, settlement),
+  );
+}
+
+const members = [
+  { userId: 'member-a', points: 8n },
+  { userId: 'member-b', points: 7n },
+];
+
+async function seedMemberAndReplay(tx: Tx): Promise<void> {
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type)
+    VALUES ('second', ${buyer}, 'ORDER_COMPLETED', 'POINTS')
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
+      points, monetised, credit_amount_minor, journal_id, currency, user_id)
+    VALUES (${id('RWD')}, ${buyer}, 'second', 'ORDER_COMPLETED', ${order}, 7, false, 0, NULL, 'IRR', 'member-b')
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.reward SELECT * FROM pg_temp.reward
+    WHERE organization_id = ${buyer} AND id = ${rewardIds[0]}
   `;
 }
 
@@ -141,6 +183,59 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       }),
     );
   }
+
+  it('reveals no members for rejection and counts each pending grant once for the buyer', async () => {
+    await check('SETTLED', async (tx) => {
+      await seedMemberAndReplay(tx);
+      await expect(impact(tx)).resolves.toBeNull();
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+        VALUES (${buyer}, ${transaction}, ${settlement}, 'REJECTED')
+      `;
+      const rejected = await writes(tx);
+      await expect(impact(tx)).resolves.toStrictEqual({ status: 'REJECTED', members: [] });
+      expect(await writes(tx)).toBe(rejected);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal (organization_id, transaction_id, settlement_id, status)
+        VALUES (${buyer}, ${transaction}, ${settlement}, 'OPEN'),
+               (${buyer}, ${transaction}, ${settlement}, 'PROPOSED')
+      `;
+      const pending = await writes(tx);
+      await expect(impact(tx)).resolves.toStrictEqual({ status: 'PENDING', members });
+      await expect(impact(tx, foreign)).resolves.toBeNull();
+      expect(await writes(tx)).toBe(pending);
+    });
+  });
+
+  it('reports the original grants after partial application and rejects a reused journal', async () => {
+    await check('PARTIALLY_REVERSED', async (tx) => {
+      await applied(tx, 1n, 0n);
+      const before = await writes(tx);
+      await expect(impact(tx)).resolves.toStrictEqual({
+        status: 'PARTIALLY_APPLIED',
+        members: [members[0]],
+      });
+      expect(await writes(tx)).toBe(before);
+      await tx.$executeRaw`
+        INSERT INTO pg_temp.settlement_reversal SELECT * FROM pg_temp.settlement_reversal
+        WHERE organization_id = ${buyer} AND status = 'APPLIED'
+      `;
+      await expect(impact(tx)).resolves.toBeNull();
+    });
+  });
+
+  it('requires full coverage for a reversed order and replays exact member totals without writes', async () => {
+    await check('REVERSED', async (tx) => {
+      await seedMemberAndReplay(tx);
+      await applied(tx, gross - 1n, 1n);
+      await expect(impact(tx)).resolves.toBeNull();
+      await applied(tx, 1n, 0n);
+      const before = await writes(tx);
+      await expect(impact(tx)).resolves.toStrictEqual({ status: 'APPLIED', members });
+      await expect(impact(tx)).resolves.toStrictEqual({ status: 'APPLIED', members });
+      expect(await writes(tx)).toBe(before);
+    });
+  });
 
   it.each(['OPEN', 'PROPOSED'])(
     'distinguishes no case, rejected and %s without exposing unrelated grants',
