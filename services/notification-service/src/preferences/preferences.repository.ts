@@ -32,6 +32,27 @@ export interface QuietHoursRow {
   readonly timezone: string;
 }
 
+async function readOwnQuietHours(
+  client: ExtendedPrismaClient,
+  { organizationId, userId }: NotificationActor,
+): Promise<QuietHoursRow | null> {
+  const row = await client.notificationQuietHours.findUnique({
+    where: { organizationId_userId: { organizationId, userId } },
+    select: {
+      organizationId: true,
+      userId: true,
+      startMinute: true,
+      endMinute: true,
+      timezone: true,
+    },
+  });
+  if (row === null) return null;
+  if (row.organizationId !== organizationId || row.userId !== userId) {
+    throw RastaError.internal('Unexpected quiet hours owner');
+  }
+  return { startMinute: row.startMinute, endMinute: row.endMinute, timezone: row.timezone };
+}
+
 /**
  * The caller's own preference rows, for one tenant.
  *
@@ -78,13 +99,7 @@ export class PreferencesRepository {
    * of three rows a delivery obeys.
    */
   async quietHours(actor: NotificationActor): Promise<QuietHoursRow | null> {
-    const row = await this.prisma.client.notificationQuietHours.findUnique({
-      where: {
-        organizationId_userId: { organizationId: actor.organizationId, userId: actor.userId },
-      },
-      select: { startMinute: true, endMinute: true, timezone: true },
-    });
-    return row ?? null;
+    return readOwnQuietHours(this.prisma.client, actor);
   }
 
   /**
@@ -117,15 +132,10 @@ export class PreferencesRepository {
     await this.prisma.transaction(async (tx) => {
       await this.lockSettings(tx, actor);
 
-      const owner = { organizationId: actor.organizationId, userId: actor.userId };
-      const where = { organizationId_userId: owner };
-      const before = await tx.notificationQuietHours.findUnique({
-        where,
-        select: { startMinute: true, endMinute: true, timezone: true },
-      });
-
+      const before = await readOwnQuietHours(tx, actor);
       if (sameWindow(before, window)) return;
 
+      const owner = { organizationId: actor.organizationId, userId: actor.userId };
       if (!window) {
         const deleted = await tx.notificationQuietHours.deleteMany({ where: owner });
         if (deleted.count !== 1) {
@@ -139,7 +149,7 @@ export class PreferencesRepository {
           updatedBy: actor.userId,
         };
         const saved = await tx.notificationQuietHours.upsert({
-          where,
+          where: { organizationId_userId: owner },
           create: { ...owner, ...data },
           update: data,
         });
