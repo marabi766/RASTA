@@ -19,10 +19,11 @@ import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import { assertNotAuditor } from '../access/access';
 import type { IdempotentAnswer } from '../shared/idempotency';
-import type {
-  PaymentIntent,
-  PaymentReconciliationResolution,
-  PaymentReconciliationTask,
+import {
+  Prisma,
+  type PaymentIntent,
+  type PaymentReconciliationResolution,
+  type PaymentReconciliationTask,
 } from '../generated/prisma';
 import { refundTermsSchema, type PaymentProvider } from './provider';
 import { PaymentService, REFUND_HOLD_REFERENCE_TYPE } from './payment.service';
@@ -43,6 +44,8 @@ import {
   type RefundOutcome,
   type Verdict,
 } from './payment-reconciliation.decision';
+
+const PRISMA_RECORD_NOT_FOUND = 'P2025';
 
 /** What the provider did with the refund attempt, as the operator's evidence shows it. */
 export type OperatorProviderOutcome = RefundOutcome;
@@ -589,10 +592,7 @@ export class PaymentReconciliationOperator {
     const organizationId = getOrganizationId();
     const { resolution, verdict } = await this.prisma.transaction(async (tx) => {
       const intent = await this.lockIntent(tx, paymentIntentId, organizationId);
-      const proposed = await this.decidable(tx, intent, resolutionId, actor, 'APPROVED');
-      const task = await tx.paymentReconciliationTask.findFirstOrThrow({
-        where: { id: proposed.taskId, organizationId },
-      });
+      const { proposed, task } = await this.decidable(tx, intent, resolutionId, actor, 'APPROVED');
       return this.answered(
         tx,
         answer,
@@ -615,11 +615,8 @@ export class PaymentReconciliationOperator {
     const organizationId = getOrganizationId();
     const { resolution } = await this.prisma.transaction(async (tx) => {
       const intent = await this.lockIntent(tx, paymentIntentId, organizationId);
-      const proposed = await this.decidable(tx, intent, resolutionId, actor, 'REJECTED');
+      const { proposed, task } = await this.decidable(tx, intent, resolutionId, actor, 'REJECTED');
       const decided = await this.decide(tx, proposed, 'REJECTED', actor, reason);
-      const task = await tx.paymentReconciliationTask.findFirstOrThrow({
-        where: { id: proposed.taskId, organizationId },
-      });
       await this.enqueueAction(tx, intent, task.kind, {
         action: 'REJECTED',
         actor: actor.userId,
@@ -705,14 +702,14 @@ export class PaymentReconciliationOperator {
     return { resolution, verdict };
   }
 
-  /** The pending resolution `actor` may decide, or the refusal that says why not. */
+  /** Both the pending proposal and its task must belong to the locked intent. */
   private async decidable(
     tx: ExtendedPrismaClient,
     intent: PaymentIntent,
     resolutionId: string,
     actor: OperatorActor,
     to: 'APPROVED' | 'REJECTED',
-  ): Promise<PaymentReconciliationResolution> {
+  ): Promise<{ proposed: PaymentReconciliationResolution; task: PaymentReconciliationTask }> {
     const proposed = await tx.paymentReconciliationResolution.findFirst({
       where: {
         id: resolutionId,
@@ -749,7 +746,32 @@ export class PaymentReconciliationOperator {
         to,
       );
     }
-    return proposed;
+    const task = await tx.paymentReconciliationTask
+      .findFirstOrThrow({
+        where: {
+          id: proposed.taskId,
+          organizationId: intent.organizationId,
+          paymentIntentId: intent.id,
+        },
+      })
+      .catch((error: unknown) => {
+        if (
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === PRISMA_RECORD_NOT_FOUND
+        ) {
+          return null;
+        }
+        throw error;
+      });
+    if (
+      !task ||
+      task.id !== proposed.taskId ||
+      task.organizationId !== intent.organizationId ||
+      task.paymentIntentId !== intent.id
+    ) {
+      throw RastaError.notFound('PaymentReconciliationResolution', resolutionId);
+    }
+    return { proposed, task };
   }
 
   /** Records the decision on a still-pending resolution, or refuses a concurrent second one. */
