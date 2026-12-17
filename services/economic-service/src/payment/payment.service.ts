@@ -5,7 +5,6 @@ import { ERROR_CODES, ID_PREFIXES, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { LedgerService } from '../ledger/ledger.service';
-import { PURPOSE_TYPE } from '../ledger/accounts';
 import { HOLD_NOT_FUNDED, WalletService } from '../wallet/wallet.service';
 import {
   WALLET_BALANCE_LIMIT,
@@ -30,7 +29,6 @@ import type { PaymentProvider, RefundRequest } from './provider';
 import {
   assertTopUpCreator,
   captureEvidence,
-  captureTransactionId,
   failedTopUpView,
   matchesPaymentWallet,
   matchesSimulatedProvider,
@@ -533,7 +531,7 @@ export class PaymentService {
 
   async topUpReplay(walletId: string, dto: TopUpDto): Promise<PaymentReplay<TopUpResult>> {
     const wallet = await this.ownWallet(walletId);
-    return replayTopUp(this.prisma.client, wallet, dto, this.provider);
+    return replayTopUp(this.prisma.client, wallet, dto, this.provider, this.ledger);
   }
 
   async refundReplay(
@@ -543,7 +541,15 @@ export class PaymentService {
   ): Promise<PaymentReplay<RefundResultView> | undefined> {
     const intent = await this.ownIntent(intentId);
     const wallet = await this.ownWallet(intent.walletId);
-    return replayRefund(this.prisma.client, wallet, intent, reason, this.provider, hasResponse);
+    return replayRefund(
+      this.prisma.client,
+      wallet,
+      intent,
+      reason,
+      this.provider,
+      hasResponse,
+      this.ledger,
+    );
   }
 
   /**
@@ -562,7 +568,7 @@ export class PaymentService {
       );
     }
     const wallet = await this.lockCaptureWallet(tx, target);
-    const { transactionId, journalId } = await captureEvidence(tx, wallet, intent);
+    const { transactionId, journalId } = await captureEvidence(tx, wallet, intent, this.ledger);
     return {
       paymentIntentId: intent.id,
       transactionId,
@@ -857,7 +863,7 @@ export class PaymentService {
         });
 
         this.assertCaptureTarget(updated, target);
-        const evidence = await captureEvidence(tx, locked, updated);
+        const evidence = await captureEvidence(tx, locked, updated, this.ledger);
         if (
           updated.status !== 'CAPTURED' ||
           evidence.transactionId !== transactionId ||
@@ -1249,96 +1255,18 @@ export class PaymentService {
     }
   }
 
-  // A transaction reference is not unique. Check all candidate headers before
-  // judging the legs, so a second malformed top-up cannot disappear in a filter.
   private async refundableJournalId(
     tx: ExtendedPrismaClient,
     intent: PaymentIntent,
     wallet: LockedWallet,
     expectedId?: string,
   ): Promise<string> {
-    const { organizationId, amountMinor, currency } = intent;
-    if (
-      organizationId !== getOrganizationId() ||
-      !matchesPaymentWallet(intent, wallet) ||
-      intent.status !== 'CAPTURED' ||
-      amountMinor <= 0n
-    ) {
-      throw RastaError.internal('Inconsistent refund target');
-    }
-    const transactionId = await captureTransactionId(tx, intent);
-    const platformId = this.ledger.ownerOf('PAYMENT_CLEARING', organizationId);
-    const legCount = 2;
-    const journals = await tx.journal.findMany({
-      where: { organizationId, transactionId, journalType: 'WALLET_TOP_UP' },
-      take: 2,
-      select: {
-        id: true,
-        organizationId: true,
-        transactionId: true,
-        journalType: true,
-        reversesId: true,
-        reversedBy: { select: { id: true } },
-        // Count even out-of-scope legs without reading their financial details.
-        _count: { select: { entries: true } },
-        entries: {
-          where: { organizationId: { in: [organizationId, platformId] } },
-          take: legCount,
-          select: {
-            organizationId: true,
-            accountId: true,
-            direction: true,
-            amountMinor: true,
-            currency: true,
-            account: {
-              select: { organizationId: true, currency: true, purpose: true, accountType: true },
-            },
-          },
-        },
-      },
-    });
-    const [journal] = journals;
-    if (
-      journals.length !== 1 ||
-      !journal?.id ||
-      (expectedId !== undefined && journal.id !== expectedId) ||
-      journal.organizationId !== organizationId ||
-      journal.transactionId !== transactionId ||
-      journal.journalType !== 'WALLET_TOP_UP' ||
-      journal.reversesId !== null ||
-      journal.reversedBy !== null ||
-      journal._count.entries !== legCount ||
-      journal.entries.length !== legCount
-    ) {
+    if (intent.status !== 'CAPTURED') throw RastaError.internal('Inconsistent refund target');
+    const { journalId } = await captureEvidence(tx, wallet, intent, this.ledger);
+    if (expectedId !== undefined && journalId !== expectedId) {
       throw RastaError.internal('Inconsistent refund journal');
     }
-    if (
-      !journal.entries.every(
-        (leg) =>
-          leg.amountMinor === amountMinor &&
-          leg.currency === currency &&
-          leg.account.organizationId === leg.organizationId &&
-          leg.account.currency === currency &&
-          leg.account.accountType === PURPOSE_TYPE[leg.account.purpose],
-      ) ||
-      !journal.entries.some(
-        (leg) =>
-          leg.direction === 'CREDIT' &&
-          leg.organizationId === organizationId &&
-          leg.accountId === wallet.ledgerAccountId &&
-          leg.account.purpose === 'WALLET',
-      ) ||
-      !journal.entries.some(
-        (leg) =>
-          leg.direction === 'DEBIT' &&
-          leg.organizationId === platformId &&
-          leg.accountId !== wallet.ledgerAccountId &&
-          leg.account.purpose === 'PAYMENT_CLEARING',
-      )
-    ) {
-      throw RastaError.internal('Inconsistent refund entries');
-    }
-    return journal.id;
+    return journalId;
   }
 
   /**

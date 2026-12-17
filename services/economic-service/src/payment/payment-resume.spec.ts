@@ -1,4 +1,5 @@
 import { createSystemContext, RastaError, runWithContext } from '@rasta/nest-common';
+import { paymentJournals, platformId } from '../../test/payment-journals';
 import type { EconomicEnv } from '../config/env';
 import { paymentReconciliationEscalatedPayload } from '../events/events';
 import type { LedgerService } from '../ledger/ledger.service';
@@ -64,6 +65,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     simulated: true,
     requestHash: topUpRequestHash(walletId, 2500n, 'IRR'),
     status,
+    refundedAt: null,
     transactionId: status === 'CAPTURED' ? 'sample-transaction' : null,
     failureReason: reasons[status] ?? null,
   };
@@ -112,7 +114,6 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     },
     journal: {
       findMany: jest.fn(),
-      findFirst: jest.fn().mockResolvedValue({ id: 'sample-journal' }),
     },
   };
   const transaction = (work: (client: typeof tx) => Promise<unknown>): Promise<unknown> => work(tx);
@@ -126,6 +127,18 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
   } as EconomicEnv;
   const repository = new WalletRepository(prisma);
   const ledger = { enqueue: jest.fn(), reverse: jest.fn(), ownerOf: jest.fn() };
+  ledger.ownerOf.mockReturnValue(platformId);
+  const evidence = paymentJournals(
+    intent,
+    wallet.ledgerAccountId,
+    'sample-journal',
+    'sample-reversal',
+  );
+  tx.journal.findMany.mockImplementation(() =>
+    intent.status === 'REFUNDED'
+      ? [{ ...evidence.journal, reversedBy: { id: evidence.reversal.id } }, evidence.reversal]
+      : [evidence.journal],
+  );
   const wallets = new WalletService(repository, ledger as unknown as LedgerService, prisma);
   const credit = jest
     .spyOn(wallets, 'credit')
@@ -170,7 +183,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
       }),
     });
     expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
-    expect(tx.journal.findFirst).not.toHaveBeenCalled();
+    expect(tx.journal.findMany).not.toHaveBeenCalled();
     expect(lock).not.toHaveBeenCalled();
     expect(tx.paymentIntent.update).not.toHaveBeenCalled();
     expect(tx.transaction.create).not.toHaveBeenCalled();
@@ -181,6 +194,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     expect(provider.refund).not.toHaveBeenCalled();
   };
   return {
+    ...evidence,
     prisma,
     env,
     request,
@@ -291,7 +305,28 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
 
   it.each(['transaction', 'journal'] as const)('requires matching %s evidence', async (source) => {
     const f = retry(claim, 'CAPTURED');
-    f.tx[source].findFirst.mockResolvedValue(null);
+    if (source === 'journal') f.tx.journal.findMany.mockResolvedValue([]);
+    else f.tx.transaction.findFirst.mockResolvedValue(null);
+    await rejected(f);
+  });
+
+  it.each<[string, (f: ReturnType<typeof retry>) => void]>([
+    ['wrong clearing debit', (f) => (f.debit.amountMinor += 1n)],
+    ['foreign clearing account', (f) => (f.debit.account.organizationId = 'other')],
+    ['extra foreign entry', (f) => (f.journal._count.entries = 3)],
+    [
+      'wrong transaction',
+      (f) => f.tx.journal.findMany.mockResolvedValue([{ ...f.journal, transactionId: 'other' }]),
+    ],
+    [
+      'duplicate capture',
+      (f) =>
+        f.tx.journal.findMany.mockResolvedValue([f.journal, { ...f.journal, id: 'duplicate' }]),
+    ],
+    ['already reversed credit', (f) => (f.journal.reversedBy = { id: 'reversal' })],
+  ])('refuses capture recovery with %s', async (_, change) => {
+    const f = retry(claim, 'CAPTURED');
+    change(f);
     await rejected(f);
   });
 
@@ -310,7 +345,7 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
       where: { organizationId, sourceType: 'PAYMENT_INTENT', sourceReference: f.intent.id },
       select: { id: true },
     });
-    expect(f.tx.journal.findFirst).not.toHaveBeenCalled();
+    expect(f.tx.journal.findMany).not.toHaveBeenCalled();
   });
 
   it.each([null, '', 'UNKNOWN', CAPTURED_NOT_CREDITED, 'REFUND_UNKNOWN', 'private text'])(
@@ -324,7 +359,7 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
 
   it('does not save a recovery reply if the credit journal cannot be proved', async () => {
     const f = retry(claim, 'AUTHORIZED');
-    f.tx.journal.findFirst.mockResolvedValue(null);
+    f.tx.journal.findMany.mockResolvedValue([]);
     await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     expect(f.credit).toHaveBeenCalledTimes(1);
     expect(f.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
@@ -372,24 +407,16 @@ describe.each(['expired', 'purged'] as const)('%s top-up claim', (claim) => {
       },
       select: { id: true },
     });
-    expect(f.tx.journal.findFirst).toHaveBeenCalledWith({
-      where: {
-        organizationId,
-        transactionId: f.intent.transactionId,
-        journalType: 'WALLET_TOP_UP',
-        reversesId: null,
-        entries: {
-          some: {
-            organizationId,
-            accountId: f.wallet.ledgerAccountId,
-            direction: 'CREDIT',
-            amountMinor: 2500n,
-            currency: 'IRR',
-          },
+    expect(f.tx.journal.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          organizationId,
+          transactionId: f.intent.transactionId,
+          journalType: { in: ['WALLET_TOP_UP', 'REVERSAL'] },
         },
-      },
-      select: { id: true },
-    });
+        take: 2,
+      }),
+    );
     await expect(f.request()).resolves.toStrictEqual(result);
     expect(f.credit).toHaveBeenCalledTimes(1);
     expect(f.tx.transaction.create).toHaveBeenCalledTimes(1);
@@ -560,46 +587,7 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     simulated: true,
     providerReference: 'sample-reference',
   });
-  const reversal = { id: 'sample-reversal' };
-  f.ledger.reverse.mockResolvedValue(reversal);
-  const platformId = 'sample-platform';
-  f.ledger.ownerOf.mockReturnValue(platformId);
-  const { amountMinor, currency, transactionId } = f.intent;
-  const credit = {
-    organizationId,
-    accountId: f.wallet.ledgerAccountId,
-    direction: 'CREDIT',
-    amountMinor,
-    currency,
-    account: { organizationId, currency, purpose: 'WALLET', accountType: 'LIABILITY' },
-  };
-  const debit = {
-    organizationId: platformId,
-    accountId: 'sample-clearing',
-    direction: 'DEBIT',
-    amountMinor,
-    currency,
-    account: {
-      organizationId: platformId,
-      currency,
-      purpose: 'PAYMENT_CLEARING',
-      accountType: 'ASSET',
-    },
-  };
-  const journal = {
-    id: 'sample-journal',
-    organizationId,
-    transactionId,
-    journalType: 'WALLET_TOP_UP',
-    reversesId: null,
-    reversedBy: null,
-    _count: { entries: 2 },
-    entries: [debit, credit],
-  };
-  f.tx.journal.findMany.mockResolvedValue([journal]);
-  f.tx.journal.findFirst.mockImplementation(({ where }: { where: { journalType: string } }) =>
-    where.journalType === 'REVERSAL' ? reversal : { id: 'sample-journal' },
-  );
+  f.ledger.reverse.mockResolvedValue({ id: f.reversal.id });
   const request = (actor = creator, reason = 'sample refund') =>
     runWithContext({ ...actor, roles: ['SYSTEM_ADMIN'] }, () =>
       controller.refund(f.intent.id, 'sample-refund-key', { reason }),
@@ -611,7 +599,7 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     expect(f.ledger.enqueue).toHaveBeenCalledTimes(1);
     expect(f.ledger.reverse).toHaveBeenCalledTimes(outcome === 'REFUNDED' ? 1 : 0);
   };
-  return { ...f, request, once, keys, row, place, release, journal, debit, walletCredit: credit };
+  return { ...f, request, once, keys, row, place, release };
 }
 
 const simulated = { simulated: true, providerReference: 'sample-reference' };
@@ -955,7 +943,7 @@ describe('refund journal evidence', () => {
         where: {
           organizationId,
           transactionId: f.intent.transactionId,
-          journalType: 'WALLET_TOP_UP',
+          journalType: { in: ['WALLET_TOP_UP', 'REVERSAL'] },
         },
         take: 2,
       }),
