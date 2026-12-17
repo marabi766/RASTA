@@ -431,6 +431,94 @@ describe('fixture comparison', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
+  const overlapping = { ...renewal, validTo: '2027-01-11T00:00:00.001Z' };
+  const overlapProps = {
+    ...renewalProps,
+    renewal: undefined,
+    policies: ok([overlapping]),
+    quotes: ok({ ...comparison, coverageOverlap: true as const }),
+  };
+
+  it('lists only overlapping active third-party periods and pins the eligible renewal', async () => {
+    const future = {
+      ...overlapping,
+      id: 'INS_01J00000000000000000000001',
+      policyNumber: 'POL-FUTURE',
+      validFrom: '2028-01-10T23:59:59.999Z',
+      validTo: '2028-02-01T00:00:00Z',
+      renewalEligible: false,
+    };
+    const { container } = render(
+      <AssetRecords
+        {...overlapProps}
+        policies={ok([
+          overlapping,
+          future,
+          {
+            ...overlapping,
+            id: 'before',
+            policyNumber: 'BEFORE',
+            validTo: comparison.window.validFrom,
+          },
+          { ...future, id: 'after', policyNumber: 'AFTER', validFrom: comparison.window.validTo },
+          { ...overlapping, id: 'cancelled', policyNumber: 'CANCELLED', status: 'CANCELLED' },
+          { ...overlapping, id: 'expired', policyNumber: 'EXPIRED', status: 'EXPIRED' },
+          policy({ policyNumber: 'OTHER-COVERAGE' }),
+        ])}
+      />,
+    );
+    const warning = within(screen.getByRole('alert'));
+    expect(warning.getAllByRole('listitem')).toHaveLength(2);
+    expect(warning.getByText(overlapping.policyNumber)).toBeVisible();
+    expect(warning.getByText(formatJalaliDateTime(overlapping.validTo))).toBeVisible();
+    expect(warning.getByText(future.policyNumber)).toBeVisible();
+    expect(warning.getByText(formatJalaliDateTime(future.validFrom))).toBeVisible();
+    expect(warning.getByRole('link')).toHaveAttribute(
+      'href',
+      `/assets/AST-TEST?renewalPolicyId=${overlapping.id}&ctx=pinned#insurance-quotes`,
+    );
+    expect(warning.queryByText(/ریال/)).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it.each([
+    { kind: 'FORBIDDEN' },
+    { kind: 'NOT_FOUND' },
+    { kind: 'UNAVAILABLE', status: 503, correlationId: 'test' },
+    { kind: 'MALFORMED', correlationId: 'test' },
+    ok([renewal]),
+  ] as const)('keeps the warning without matching visible policies (%s)', (policies) => {
+    render(<AssetRecords {...overlapProps} policies={policies} />);
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.getByRole('alert')).toHaveTextContent(/هم‌پوشانی دارد/);
+    expect(section.queryByText(renewal.policyNumber)).toBeNull();
+    expect(section.queryByRole('link')).toBeNull();
+  });
+
+  it.each([false, undefined])(
+    'requires explicit eligibility for overlapping records (%s)',
+    (renewalEligible) => {
+      render(
+        <AssetRecords {...overlapProps} policies={ok([{ ...overlapping, renewalEligible }])} />,
+      );
+      expect(within(screen.getByRole('alert')).getByText(overlapping.policyNumber)).toBeVisible();
+      expect(screen.queryByRole('link')).toBeNull();
+    },
+  );
+
+  it('does not infer an overlap or grant renewal access from dates alone', () => {
+    const { rerender } = render(<AssetRecords {...overlapProps} quotes={ok(comparison)} />);
+    const section = within(screen.getByRole('region', { name: title }));
+    expect(section.queryByRole('alert')).toBeNull();
+    expect(section.queryByText(overlapping.policyNumber)).toBeNull();
+    rerender(<AssetRecords {...overlapProps} quoteLinks={undefined} />);
+    expect(screen.getByRole('alert')).toHaveTextContent(/هم‌پوشانی دارد/);
+    expect(screen.queryByRole('link')).toBeNull();
+    rerender(<AssetRecords {...overlapProps} quotes={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.queryByRole('region', { name: title })).toBeNull();
+    expect(screen.queryByRole('link')).toBeNull();
+  });
+
   it('compares each amount independently when one or both are tied', () => {
     const { sampleA, sampleB } = bothAvailable.offers;
     const view = (deductibleMinor: string) => (
