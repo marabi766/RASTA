@@ -29,6 +29,7 @@ import { localDateFromIso } from './drivers';
 import { EMPTY_RECORD_INSPECTION_FORM, EMPTY_RECORD_POLICY_FORM } from '@/lib/asset-record-fields';
 import { actingAccessToken } from '@/test/session-token';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { NEW_SALE_STATUS_FIELD } from '@/app/assets/[id]/insurance-form-fields';
 import {
   submitInsuranceReview,
   type InsuranceReviewState,
@@ -1710,39 +1711,44 @@ describe('reading', () => {
           },
         );
 
-        it('rejects invalid CSRF, mixed forms, wrong purpose, asset, renewal, role and tenant before I/O', async () => {
-          const form = await confirmationForm();
-          const token = String(form.get(SUBMISSION_FIELD));
-          const baseline = await selection();
-          const gateway = answering(both);
-          const denied = { kind: 'UNAVAILABLE' };
-          await withFetch(gateway.impl, async () => {
-            form.set(CSRF_FIELD, 'wrong');
-            expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
-            form.set(CSRF_FIELD, manager.csrfToken);
-            expect(await submit(form, 'AST_01J00000000000000000000001')).toEqual(denied);
-            expect(await submit(form, ASSET, renewal.id)).toEqual(denied);
-            jest
-              .mocked(currentSession)
-              .mockResolvedValueOnce(SESSION)
-              .mockResolvedValueOnce({
-                ...manager,
-                organizationId: 'ORG_2',
-                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
-              });
-            expect(await submit(form)).toEqual(denied);
-            expect(await submit(form)).toEqual(denied);
-            form.append(SUBMISSION_FIELD, token);
-            expect(await submit(form)).toEqual(denied);
-            form.set(SUBMISSION_FIELD, String(baseline.get(BASELINE_FIELD)));
-            expect(await submit(form)).toEqual(denied);
-            form.set(SUBMISSION_FIELD, token + 'x');
-            expect(await submit(form)).toEqual(denied);
-            baseline.set(SUBMISSION_FIELD, token);
-            expect(await submit(baseline)).toEqual(denied);
-          });
-          expect(gateway.urls).toEqual([]);
-        });
+        it.each([SUBMISSION_FIELD, NEW_SALE_STATUS_FIELD])(
+          'rejects invalid CSRF, mixed forms, wrong purpose, asset, renewal, role and tenant before I/O for %s',
+          async (field) => {
+            const form = await confirmationForm();
+            const token = String(form.get(SUBMISSION_FIELD));
+            form.delete(SUBMISSION_FIELD);
+            form.set(field, token);
+            const baseline = await selection();
+            const gateway = answering(both);
+            const denied = { kind: 'UNAVAILABLE' };
+            await withFetch(gateway.impl, async () => {
+              form.set(CSRF_FIELD, 'wrong');
+              expect(await submit(form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+              expect(await submit(form, 'AST_01J00000000000000000000001')).toEqual(denied);
+              expect(await submit(form, ASSET, renewal.id)).toEqual(denied);
+              jest
+                .mocked(currentSession)
+                .mockResolvedValueOnce(SESSION)
+                .mockResolvedValueOnce({
+                  ...manager,
+                  organizationId: 'ORG_2',
+                  accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+                });
+              expect(await submit(form)).toEqual(denied);
+              expect(await submit(form)).toEqual(denied);
+              form.append(field, token);
+              expect(await submit(form)).toEqual(denied);
+              form.set(field, String(baseline.get(BASELINE_FIELD)));
+              expect(await submit(form)).toEqual(denied);
+              form.set(field, token + 'x');
+              expect(await submit(form)).toEqual(denied);
+              baseline.set(field, token);
+              expect(await submit(baseline)).toEqual(denied);
+            });
+            expect(gateway.urls).toEqual([]);
+          },
+        );
 
         it.each([repriced, { ...both, coverageOverlap: true }, comparison])(
           'requires fresh review before POST on changed terms or withdrawal %#',
@@ -1754,7 +1760,87 @@ describe('reading', () => {
           },
         );
 
-        it('keeps an unverified receipt terminal and requires fresh review on a last-moment refusal', async () => {
+        it('checks a lost reply using only the signed selection and key until a bound receipt arrives', async () => {
+          const form = await confirmationForm();
+          const confirmation = form.get(SUBMISSION_FIELD);
+          const posts: { key: string | null; body: unknown }[] = [];
+          await withFetch(
+            async (url, init) => {
+              if (init?.method === 'GET') return answering(both).impl(url, init);
+              const headers = new Headers(init?.headers);
+              expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+              expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+              expect(String(url)).toBe(endpoint + '/insurance-simulations');
+              posts.push({
+                key: headers.get('Idempotency-Key'),
+                body: JSON.parse(String(init?.body)),
+              });
+              if (posts.length === 1) return answering({}, 504).impl(url, init);
+              if (posts.length === 2) return answering({ status: 'UNVERIFIED' }).impl(url, init);
+              return answering(
+                boundReceipt(
+                  headers,
+                  'sampleB',
+                  posts.length === 3 ? { premiumMinor: fresh.premiumMinor } : {},
+                ),
+              ).impl(url, init);
+            },
+            async () => {
+              const retry = { kind: 'RETRY', confirmation };
+              expect(await submit(form)).toEqual(retry);
+              form.set(NEW_SALE_STATUS_FIELD, String(confirmation));
+              expect(await submit(form)).toEqual({ kind: 'UNAVAILABLE' });
+              form.delete(SUBMISSION_FIELD);
+              form.set('premiumMinor', '1');
+              expect(await submit(form)).toEqual({ kind: 'UNVERIFIED', confirmation });
+              expect(await submit(form)).toEqual(retry);
+              expect(await submit(form)).toEqual({
+                kind: 'SIMULATED',
+                sample: 'sampleB',
+                window: both.window,
+                offer: both.offers.sampleB,
+              });
+            },
+          );
+          const key = posts[0]?.key;
+          expect(key).toMatch(/^[a-f0-9-]{36}$/);
+          const body = {
+            receipt: 'BOUND_V1',
+            selection: {
+              kind: 'REVIEWED',
+              sample: 'sampleB',
+              window: both.window,
+              offer: both.offers.sampleB,
+            },
+          };
+          const check = { key, body: { ...body, operation: 'NEW_SALE_STATUS' } };
+          expect(posts).toEqual([{ key, body }, check, check, check]);
+        });
+
+        it('keeps status lookup-only across quote outages and rejects renewal tokens', async () => {
+          const form = await confirmationForm();
+          const confirmation = String(form.get(SUBMISSION_FIELD));
+          const gateway = answering({}, 503);
+          const retry = { kind: 'RETRY', confirmation };
+          expect(await withFetch(gateway.impl, () => submit(form))).toEqual({
+            ...retry,
+            retryConfirmation: true,
+          });
+          form.delete(SUBMISSION_FIELD);
+          form.set(NEW_SALE_STATUS_FIELD, confirmation);
+          expect(await withFetch(gateway.impl, () => submit(form))).toEqual(retry);
+          const renewalForm = await renewalConfirmation();
+          renewalForm.set(NEW_SALE_STATUS_FIELD, String(renewalForm.get(SUBMISSION_FIELD)));
+          renewalForm.delete(SUBMISSION_FIELD);
+          expect(
+            await withFetch(gateway.impl, () => submit(renewalForm, ASSET, renewal.id)),
+          ).toEqual({ kind: 'UNAVAILABLE' });
+          expect(gateway.urls).toEqual(
+            Array(2).fill(endpoint + '/insurance-quotes?includeOverlap=true'),
+          );
+        });
+
+        it('preserves the unverified confirmation for lookup and requires fresh review on a last-moment refusal', async () => {
           const confirm = async (reply: typeof fetch): Promise<InsuranceReviewState> => {
             const form = await confirmationForm();
             return withFetch(
@@ -1764,6 +1850,7 @@ describe('reading', () => {
           };
           expect(await confirm(answering({ status: 'UNVERIFIED' }).impl)).toEqual({
             kind: 'UNVERIFIED',
+            confirmation: expect.any(String),
           });
           const refused = answering(
             { code: 'BUSINESS_RULE_VIOLATION', message: 'Insurance offer changed or unavailable' },

@@ -12,6 +12,7 @@ import {
 import { AssetRecords } from './AssetRecords';
 import { submitInsuranceReview } from './insurance-actions';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { NEW_SALE_STATUS_FIELD } from './insurance-form-fields';
 import { formatJalaliDateTime, formatMoney } from '@/lib/format';
 
 jest.mock('./insurance-actions', () => ({ submitInsuranceReview: jest.fn() }));
@@ -1057,7 +1058,7 @@ describe('fixture comparison', () => {
     ['SIMULATED', 'sampleB', 'بیمه‌گر نمونهٔ ب'],
     ['UNVERIFIED', 'sampleA', 'بیمه‌گر نمونهٔ الف'],
   ] as const)(
-    'shows only verified terms for %s on %s after an explicit retry',
+    'shows only verified terms for %s on %s after checking the original simulation',
     async (kind, sample, label) => {
       const confirmation = 'signed-confirmation';
       const terms = { sample, window: bothAvailable.window, offer: bothAvailable.offers[sample] };
@@ -1070,7 +1071,7 @@ describe('fixture comparison', () => {
           confirmation,
         })
         .mockResolvedValueOnce({ kind: 'RETRY', confirmation })
-        .mockResolvedValueOnce(kind === 'SIMULATED' ? { kind, ...terms } : { kind });
+        .mockResolvedValueOnce(kind === 'SIMULATED' ? { kind, ...terms } : { kind, confirmation });
       const review = {
         ...selectable.review,
         tokens: { sampleA: 'selection', sampleB: 'second-selection' },
@@ -1090,7 +1091,8 @@ describe('fixture comparison', () => {
       expect(section.getByText(/این تأیید فقط برای شبیه‌سازی است/)).toBeInTheDocument();
       expect(action).toHaveBeenCalledTimes(1);
       fireEvent.click(confirm);
-      const retry = await section.findByRole('button', { name: 'تلاش دوباره برای همان شبیه‌سازی' });
+      const retry = await section.findByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' });
+      expect(section.getByText(/درخواست شبیه‌سازی دوباره ارسال نمی‌شود/)).toBeVisible();
       expect(section.queryByText(/رسید شبیه‌سازی|حق بیمهٔ نمونه/)).toBeNull();
       fireEvent.click(retry);
       const disclaimer = 'هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد.';
@@ -1112,17 +1114,20 @@ describe('fixture comparison', () => {
         expect(await section.findByText(`پاسخ شبیه‌ساز تأیید نشد. ${disclaimer}`)).toBeVisible();
         expect(section.queryByText(/رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
       }
-      expect(section.queryByRole('button')).toBeNull();
-      if (kind === 'SIMULATED') {
+      if (kind === 'UNVERIFIED') {
+        expect(section.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' })).toBeVisible();
+      } else {
+        expect(section.queryByRole('button')).toBeNull();
         fireEvent.click(section.getByRole('radio', { checked: false }));
         expect(section.queryByText(/رسید شبیه‌سازی|حق بیمهٔ نمونه|فرانشیز نمونه/)).toBeNull();
       }
       expect(action).toHaveBeenCalledTimes(3);
-      for (const [assetId, renewalId, , form] of action.mock.calls.slice(1)) {
+      for (const [index, [assetId, renewalId, , form]] of action.mock.calls.slice(1).entries()) {
         expect(assetId).toBe(quoteLinks.assetId);
         expect(renewalId).toBeNull();
         expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
-        expect(form.getAll(SUBMISSION_FIELD)).toEqual([confirmation]);
+        expect(form.getAll(SUBMISSION_FIELD)).toEqual(index === 0 ? [confirmation] : []);
+        expect(form.getAll(NEW_SALE_STATUS_FIELD)).toEqual(index === 1 ? [confirmation] : []);
         expect(form.has(BASELINE_FIELD)).toBe(false);
       }
     },

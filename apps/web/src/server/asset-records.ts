@@ -546,8 +546,8 @@ type ReviewedTerms = {
 export type InsuranceSimulationResult =
   | ReviewFailure
   | ({ kind: 'SIMULATED' } & ReviewedTerms)
-  | { kind: 'UNVERIFIED' }
-  | { kind: 'RETRY'; confirmation: string };
+  | { kind: 'UNVERIFIED'; confirmation?: string }
+  | { kind: 'RETRY'; confirmation: string; retryConfirmation?: true };
 
 export type InsuranceReviewResult =
   ReviewFailure | ({ kind: 'REVIEWED'; confirmation?: string } & ReviewedTerms);
@@ -621,9 +621,11 @@ export async function confirmInsuranceSimulation(
   assetId: string,
   renewalPolicyId: string | null,
   token: unknown,
+  operation: 'CONFIRM' | 'NEW_SALE_STATUS' = 'CONFIRM',
 ): Promise<InsuranceSimulationResult | undefined> {
   if (typeof token !== 'string' || !canRecordAssetCompliance(sessionWriteRoles(session) ?? []))
     return undefined;
+  if (operation === 'NEW_SALE_STATUS' && renewalPolicyId !== null) return undefined;
   const selection = verifyPayload(session, SIMULATION_PURPOSE, token, simulationSelection);
   const organizationId = actingOrganizationId(session);
   if (
@@ -641,7 +643,10 @@ export async function confirmInsuranceSimulation(
   const quotes = await readInsuranceQuotes(session, assetId, renewal);
   if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
   const retry = { kind: 'RETRY' as const, confirmation: token };
-  if (quotes.kind !== 'OK') return retry;
+  // A failed quote read precedes dispatch. A status check must stay lookup-only
+  // even when a temporary read failure interrupts recovery.
+  if (quotes.kind !== 'OK')
+    return operation === 'CONFIRM' && !renewal ? { ...retry, retryConfirmation: true } : retry;
   const { sample, terms, submissionId } = selection;
   const offer = quotes.data.offers[sample];
   const { ownershipBinding } = quotes.data;
@@ -658,6 +663,7 @@ export async function confirmInsuranceSimulation(
     body: {
       selection: { kind: 'REVIEWED', ...reviewed },
       receipt: 'BOUND_V1',
+      ...(operation === 'NEW_SALE_STATUS' && { operation }),
       ...(renewal && {
         operation: 'RENEWAL_SIMULATION',
         renewalPolicyId: renewal.id,
@@ -670,7 +676,8 @@ export async function confirmInsuranceSimulation(
   });
   switch (result.kind) {
     case 'CREATED': {
-      if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
+      if (result.data.status === 'UNVERIFIED')
+        return renewal ? { kind: 'UNVERIFIED' } : { kind: 'UNVERIFIED', confirmation: token };
       // Match the asset API's BOUND_V1 tuple. Only the rechecked terms cross
       // the server action boundary, never the proof or provider reference.
       const { window } = reviewed;
