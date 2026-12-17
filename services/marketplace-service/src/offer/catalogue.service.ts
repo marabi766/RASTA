@@ -187,7 +187,7 @@ export class CatalogueService {
     const matching = Prisma.sql`FROM offer o JOIN product p ON p.id = o.product_id
       WHERE o.status = 'PUBLISHED' AND p.status = 'ACTIVE'
         ${query.category ? Prisma.sql`AND p.category = ${query.category}` : Prisma.empty}
-        ${query.q ? Prisma.sql`AND p.search_text ILIKE ${`%${query.q}%`}` : Prisma.empty}`;
+        ${query.q ? Prisma.sql`AND p.search_text ILIKE ${`%${escapeLike(query.q)}%`}` : Prisma.empty}`;
     const attainable = Prisma.sql`p.kind = 'GOOD' AND o.organization_id <> ${buyerOrganizationId}
       AND o.minimum_quantity BETWEEN 1 AND ${MAX_ORDER_LINE_QUANTITY}
       AND o.available_quantity >= o.minimum_quantity
@@ -795,8 +795,7 @@ export class CatalogueService {
     const start = cursor ? 1 : 0;
     const end = start + limit;
     const take = end + 1;
-    // PostgreSQL ILIKE treats %, _ and backslash specially, even in a bound parameter.
-    const match = q && { contains: q.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' as const };
+    const match = q && { contains: escapeLike(q), mode: 'insensitive' as const };
     const rows = await this.prisma.client.offer.findMany({
       where: {
         organizationId,
@@ -844,6 +843,11 @@ export class CatalogueService {
       nextCursor: rows.length > end ? (items.at(-1)?.id ?? null) : null,
     };
   }
+}
+
+/** PostgreSQL ILIKE treats %, _ and backslash specially, even in a bound parameter. */
+function escapeLike(text: string): string {
+  return text.replace(/[\\%_]/g, '\\$&');
 }
 
 function orderingFor(sort: SearchProductsQuery['sort']) {
