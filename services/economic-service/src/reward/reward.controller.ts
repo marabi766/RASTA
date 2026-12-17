@@ -13,6 +13,7 @@ import {
   ApiBadRequestResponse,
   ApiForbiddenResponse,
   ApiOperation,
+  ApiQuery,
   ApiTags,
 } from '@nestjs/swagger';
 import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
@@ -23,6 +24,7 @@ import {
   assertOwnRewardRows,
   assertOwnRewardStanding,
   assertVisibleRewardRules,
+  type PurchaseDetail,
   type PurchaseSummary,
   RewardService,
 } from './reward.service';
@@ -44,6 +46,7 @@ import {
   listRewardRulesQuerySchema,
   myParticipationQuerySchema,
   myRecognitionQuerySchema,
+  myPurchaseQuerySchema,
   myRewardsQuerySchema,
   updateRewardRuleSchema,
   type CreateParticipationRuleDto,
@@ -51,6 +54,7 @@ import {
   type MyParticipationQuery,
   type MyRecognitionQuery,
   type ListRewardRulesQuery,
+  type MyPurchaseQuery,
   type MyRewardsQuery,
   type RewardBalanceView,
   type RewardRuleApiView,
@@ -142,6 +146,28 @@ export class RewardController {
       rewards: result.rewards.map(toRewardView),
       ...(result.hasMore ? { nextCursor: result.rewards.at(-1)?.id } : {}),
     };
+  }
+
+  @Get('me/purchase')
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'OPERATOR', 'DRIVER')
+  @ApiOperation({
+    summary: 'All of the caller’s completed-purchase grants for one order',
+    description:
+      'Returns every matching grant newest first across all pages. grossPoints sums these grants. totalPoints is the independent current balance. No order reference or credit amounts are returned.',
+  })
+  @ApiQuery({
+    name: 'grantId',
+    required: true,
+    description: 'An owned ORDER_COMPLETED reward ID from /me.',
+  })
+  @ApiBadRequestResponse({ description: 'Invalid grant or outside the caller’s purchase history.' })
+  async purchase(
+    @Query(zodPipe(myPurchaseQuerySchema)) query: MyPurchaseQuery,
+  ): Promise<PurchaseDetail> {
+    this.assertAccess();
+    const detail = await this.rewards.myPurchase(query.grantId);
+    assertOwnRewardRows([detail, ...detail.grants]);
+    return detail;
   }
 
   @Get('me/participation')
