@@ -2,7 +2,7 @@
 
 import { useActionState, useId, useState, type ReactElement } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import { groupDigits, toPersianDigits } from '@/lib/format';
+import { groupDigits, toLatinDigits, toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { CatalogueChoice } from '@/server/marketplace';
 import type { SellerOffer } from '@/server/seller-offers';
@@ -14,7 +14,7 @@ function feedback(state: OfferState): string | null {
     case 'IDLE':
       return null;
     case 'UNCHANGED':
-      return 'قیمت، موجودی یا زمان تأمین را تغییر دهید یا انتشار پیش‌نویس را انتخاب کنید.';
+      return 'برای ذخیره، قیمت، موجودی، زمان تأمین یا وضعیت انتشار را تغییر دهید.';
     case 'INVALID':
       return 'کالا یا خدمت و مقادیر را بررسی کنید. قیمت، تعداد و زمان تأمین باید عدد صحیح و بدون جداکننده باشند.';
     case 'FORBIDDEN':
@@ -56,8 +56,19 @@ export function OfferForm({
     minimumQuantity: '۱',
     leadTimeDays: toPersianDigits(offer ? String(offer.leadTimeDays) : ''),
   });
-  const publishId = useId();
-  const [publish, setPublish] = useState(false);
+  const visibilityId = useId();
+  const visibilityLabel =
+    offer?.status === 'DRAFT'
+      ? 'انتشار پیش‌نویس برای خریداران'
+      : 'توقف انتشار و بازگرداندن پیشنهاد به پیش‌نویس';
+  const [changeVisibility, setChangeVisibility] = useState(false);
+  const publish = changeVisibility && offer?.status === 'DRAFT';
+  const withdraw = changeVisibility && offer?.status === 'PUBLISHED';
+  const hasPublishedEdits =
+    offer?.status === 'PUBLISHED' &&
+    (toLatinDigits(values.unitPriceMinor.trim()) !== offer.unitPriceMinor ||
+      toLatinDigits(values.availableQuantity.trim()) !== String(offer.availableQuantity) ||
+      toLatinDigits(values.leadTimeDays.trim()) !== String(offer.leadTimeDays));
   const retry = state.kind === 'UNCONFIRMED';
   const retryPublish = retry && typeof state.publish === 'boolean' ? state.publish : undefined;
   const locked = pending || retry;
@@ -71,6 +82,7 @@ export function OfferForm({
             name={name}
             dir="ltr"
             required
+            disabled={withdraw}
             readOnly={locked}
             inputMode="numeric"
             className={controlClassName}
@@ -82,7 +94,13 @@ export function OfferForm({
     );
   }
   return (
-    <form action={action} aria-busy={pending} className="grid gap-3 py-3">
+    <form
+      action={action}
+      aria-busy={pending}
+      className="grid gap-3 py-3"
+      // Action resets can clear the checkbox while the signed edit is still pending confirmation.
+      onReset={offer ? (event) => event.preventDefault() : undefined}
+    >
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
       <input type="hidden" name={BASELINE_FIELD} value={stamp} />
@@ -140,19 +158,27 @@ export function OfferForm({
           <dd>{toPersianDigits(groupDigits(String(offer.minimumQuantity)))}</dd>
         </dl>
       )}
-      {offer?.status === 'DRAFT' && (
-        <label htmlFor={publishId} className="flex items-center gap-2">
+      {(offer?.status === 'DRAFT' || offer?.status === 'PUBLISHED') && (
+        <label htmlFor={visibilityId} className="flex items-center gap-2">
           <input
-            id={publishId}
-            aria-label="انتشار پیش‌نویس برای خریداران"
+            id={visibilityId}
+            aria-label={visibilityLabel}
             type="checkbox"
-            checked={publish}
-            disabled={locked}
-            onChange={(event) => setPublish(event.target.checked)}
+            checked={changeVisibility}
+            disabled={locked || hasPublishedEdits}
+            onChange={(event) => setChangeVisibility(event.target.checked)}
           />
-          انتشار پیش‌نویس برای خریداران
+          {visibilityLabel}
           {publish && <input type="hidden" name="publish" value="yes" />}
+          {withdraw && <input type="hidden" name="withdraw" value="yes" />}
         </label>
+      )}
+      {(hasPublishedEdits || withdraw) && (
+        <p className="text-sm text-content-muted">
+          {withdraw
+            ? 'تا انتشار دوباره، خریداران این پیشنهاد را نمی‌بینند و نمی‌توانند آن را سفارش دهند. شرایط پیشنهاد حفظ می‌شود.'
+            : 'برای توقف انتشار، ابتدا تغییرات را ذخیره کنید یا مقادیر قبلی را برگردانید.'}
+        </p>
       )}
       {!offer && retryPublish !== undefined && (
         <>
@@ -191,9 +217,11 @@ export function OfferForm({
             ? 'در حال ارسال…'
             : retry
               ? 'تلاش دوباره با همین مقادیر'
-              : publish
-                ? 'ذخیره و انتشار'
-                : 'ذخیره تغییرات'}
+              : withdraw
+                ? 'توقف انتشار'
+                : publish
+                  ? 'ذخیره و انتشار'
+                  : 'ذخیره تغییرات'}
         </Button>
       )}
     </form>

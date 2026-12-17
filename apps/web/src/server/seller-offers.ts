@@ -134,6 +134,7 @@ const creation = z.strictObject({
   minimumQuantity: count.pipe(sellerOffer.shape.minimumQuantity),
   publish: z.enum(['yes', 'no']),
 });
+const withdrawal = z.strictObject({ withdraw: z.literal('yes') });
 const edit = (offer: SellerOffer) =>
   z.strictObject({
     ...fields,
@@ -182,7 +183,12 @@ export async function saveSellerOffer(
   for (const name of metadata) entries.delete(name);
   const input = Object.fromEntries(entries);
   let body: Record<string, string | number | boolean>;
-  if (offer) {
+  if (offer && entries.has('withdraw')) {
+    // Withdrawal changes visibility only. Never combine it with edits or a client revision.
+    if (offer.status !== 'PUBLISHED' || !withdrawal.safeParse(input).success)
+      return { kind: 'INVALID' };
+    body = { status: 'DRAFT', expectedRevision: offer.revision };
+  } else if (offer) {
     const parsed = edit(offer).safeParse(input);
     if (!parsed.success) return { kind: 'INVALID' };
     const { availableQuantity, leadTimeDays, publish } = parsed.data;

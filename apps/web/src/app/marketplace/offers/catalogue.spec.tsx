@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { formatMoney } from '@/lib/format';
+import { offerStampField } from '@/lib/place-order-fields';
 import { currentSession } from '@/server/current-session';
 import {
   callGateway,
@@ -9,11 +10,14 @@ import {
   GatewayRequestError,
 } from '@/server/gateway';
 import { fetchOffers } from '@/server/marketplace';
+import { stampOffer } from '@/server/offer-stamp';
 import { mintSellerForm, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
+import { mintSubmissionId } from '@/server/submission';
 import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
 import { actingAccessToken } from '@/test/session-token';
 import { OffersScreen } from '../[productId]/OffersScreen';
+import { submitPlaceOrder } from '../[productId]/place-order-actions';
 import { submitSellerOffer } from './actions';
 import { OfferForm } from './OfferForm';
 import SellerOffersPage from './page';
@@ -23,6 +27,7 @@ jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
   }),
 }));
 jest.mock('@/server/gateway', () => ({
@@ -209,10 +214,12 @@ it('locks the selected product and reuses the same key after a mismatched reply'
   }
 });
 
-async function compareAsBuyer(offer: SellerOffer): Promise<ReturnType<typeof render>> {
+async function compareAsBuyer(offer: SellerOffer | null): Promise<ReturnType<typeof render>> {
   jest
     .mocked(callGateway)
-    .mockResolvedValueOnce(response({ items: [{ ...offer, supplierQualification: 'QUALIFIED' }] }));
+    .mockResolvedValueOnce(
+      response({ items: offer ? [{ ...offer, supplierQualification: 'QUALIFIED' }] : [] }),
+    );
   const offers = await fetchOffers(buyer, second.id);
   expect(callGateway).toHaveBeenLastCalledWith(
     expect.objectContaining({
@@ -230,6 +237,107 @@ async function compareAsBuyer(offer: SellerOffer): Promise<ReturnType<typeof ren
     />,
   );
 }
+
+it('locks the withdrawal choice and terms for a retry after a lost response', async () => {
+  jest.mocked(currentSession).mockResolvedValue(seller);
+  const signed = mintSellerForm(seller, saved);
+  render(<OfferForm csrfToken={seller.csrfToken} offer={saved} {...signed} />);
+  const toggle = screen.getByRole('checkbox', { name: /توقف انتشار/ });
+  const days = screen.getByRole('textbox', { name: /زمان تأمین/ });
+  fireEvent.change(days, { target: { value: '۳' } });
+  expect(toggle).toBeDisabled();
+  fireEvent.change(days, { target: { value: '2' } });
+  fireEvent.click(toggle);
+  expect(days).toBeDisabled();
+  jest
+    .mocked(callGatewayWrite)
+    .mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'test-lost', 'TRANSPORT'));
+  fireEvent.click(screen.getByRole('button', { name: 'توقف انتشار' }));
+  const retry = await screen.findByRole<HTMLButtonElement>('button', {
+    name: 'تلاش دوباره با همین مقادیر',
+  });
+  expect(toggle).toBeChecked();
+  expect(toggle).toBeDisabled();
+  const fields = new FormData(retry.form!);
+  expect(fields.get('submission')).toBe(signed.submissionId);
+  expect(fields.get('withdraw')).toBe('yes');
+  expect(fields.has('leadTimeDays')).toBe(false);
+});
+
+async function changeVisibility(from: SellerOffer, to: SellerOffer): Promise<void> {
+  const signed = mintSellerForm(seller, from);
+  const editor = render(<OfferForm csrfToken={seller.csrfToken} offer={from} {...signed} />);
+  const withdrawing = to.status === 'DRAFT';
+  const toggle = screen.getByRole('checkbox', {
+    name: withdrawing ? /توقف انتشار/ : /انتشار پیش‌نویس/,
+  });
+  fireEvent.click(toggle);
+  const submit = screen.getByRole<HTMLButtonElement>('button', {
+    name: withdrawing ? 'توقف انتشار' : 'ذخیره و انتشار',
+  });
+  const fields = new FormData(submit.form!);
+  if (withdrawing) {
+    expect(fields.has('unitPriceMinor')).toBe(false);
+    expect(screen.getByText(/تا انتشار دوباره/)).toBeInTheDocument();
+  }
+  jest.mocked(callGatewayWrite).mockResolvedValueOnce(response(to));
+  await expect(submitSellerOffer({ kind: 'IDLE' }, fields)).rejects.toThrow('NEXT_REDIRECT');
+  const [patch] = jest.mocked(callGatewayWrite).mock.calls.at(-1)!;
+  expect(patch).toMatchObject({
+    method: 'PATCH',
+    path: '/v1/offers/OFR_1',
+    credential: { organizationId: seller.organizationId },
+    idempotencyKey: signed.submissionId,
+  });
+  expect(patch.body).toStrictEqual({ status: to.status, expectedRevision: from.revision });
+  editor.unmount();
+}
+
+it('removes a withdrawn offer on buyer refresh, refuses the open checkout and restores unchanged terms', async () => {
+  jest.clearAllMocks();
+  jest.mocked(currentSession).mockResolvedValue(seller);
+  const before = await compareAsBuyer(saved);
+  expect(screen.getByText(formatMoney(price))).toBeInTheDocument();
+  const checkout = new FormData();
+  checkout.set('csrf', buyer.csrfToken);
+  checkout.set('submission', mintSubmissionId(buyer));
+  checkout.set('offerId', saved.id);
+  checkout.set('quantity', '1');
+  checkout.set(offerStampField(saved.id), stampOffer(buyer, saved));
+  before.unmount();
+
+  const draft: SellerOffer = { ...saved, status: 'DRAFT', revision: '2026-10-20T12:00:00.001Z' };
+  await changeVisibility(saved, draft);
+  const refreshed = await compareAsBuyer(null);
+  expect(screen.getByText('هیچ پیشنهادی منتشر نشده')).toBeInTheDocument();
+  expect(screen.queryByText(formatMoney(price))).toBeNull();
+  refreshed.unmount();
+
+  jest.mocked(currentSession).mockResolvedValueOnce(buyer);
+  jest.mocked(callGateway).mockResolvedValueOnce(response({ simulated: true }));
+  jest
+    .mocked(callGatewayWrite)
+    .mockRejectedValueOnce(
+      new GatewayRequestError(404, 'test-gone', { code: 'NOT_FOUND', message: 'Not found' }),
+    );
+  await expect(submitPlaceOrder({ kind: 'IDLE' }, checkout)).resolves.toMatchObject({
+    kind: 'NOT_FOUND',
+  });
+  expect(callGatewayWrite).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      path: '/v1/orders',
+      credential: expect.objectContaining({ organizationId: buyer.organizationId }),
+      idempotencyKey: checkout.get('submission'),
+      body: { lines: [{ offerId: saved.id, offerVersion: saved.version, quantity: 1 }] },
+    }),
+  );
+
+  const restored = { ...saved, revision: '2026-10-20T12:00:00.002Z' };
+  await changeVisibility(draft, restored);
+  await compareAsBuyer(restored);
+  expect(screen.getByText(formatMoney(price))).toBeInTheDocument();
+  expect(screen.getByText('۲ روز')).toBeInTheDocument();
+});
 
 it('shortens delivery from seven days to two on the next buyer comparison', async () => {
   jest.clearAllMocks();

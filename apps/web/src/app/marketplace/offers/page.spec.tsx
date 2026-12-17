@@ -312,12 +312,23 @@ const idle = { kind: 'IDLE' } as const;
 const saved = { ...draft, leadTimeDays: 3, minimumQuantity: 1, status: 'PUBLISHED' };
 const publishedDraft = { ...draft, status: 'PUBLISHED', revision: nextRevision };
 
-function formFor(offer: SellerOffer | null = null): FormData {
+function signedForm(offer: SellerOffer | null): FormData {
   const { stamp, submissionId } = mintSellerForm(session, offer);
   const form = new FormData();
   form.set('csrf', session.csrfToken);
   form.set('submission', submissionId);
   form.set('baseline', stamp);
+  return form;
+}
+
+function withdrawalFor(offer: SellerOffer = published): FormData {
+  const form = signedForm(offer);
+  form.set('withdraw', 'yes');
+  return form;
+}
+
+function formFor(offer: SellerOffer | null = null): FormData {
+  const form = signedForm(offer);
   form.set('unitPriceMinor', '۹۰۰۷۱۹۹۲۵۴۷۴۰۹۹۳');
   form.set('availableQuantity', '۱۲۳۴');
   form.set('leadTimeDays', offer ? String(offer.leadTimeDays) : '۳');
@@ -333,6 +344,64 @@ describe('seller writes', () => {
   beforeEach(() => {
     jest.mocked(currentSession).mockResolvedValue(session);
   });
+
+  it('refuses withdrawal after a supplier switch or a failed CSRF check', async () => {
+    const form = withdrawalFor();
+    jest.mocked(currentSession).mockResolvedValueOnce({ ...session, organizationId: 'ORG_B' });
+    await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'STALE' });
+    form.delete('csrf');
+    await expect(submitSellerOffer(idle, form)).resolves.toEqual({
+      kind: 'REFUSED',
+      reason: 'CSRF',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('accepts withdrawal only as a standalone action on a published offer', async () => {
+    const mixed = formFor(published);
+    mixed.set('withdraw', 'yes');
+    const duplicate = withdrawalFor();
+    duplicate.append('withdraw', 'yes');
+    const ambiguous = withdrawalFor();
+    ambiguous.set('publish', 'yes');
+    for (const form of [mixed, duplicate, ambiguous, withdrawalFor(draft)]) {
+      await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 'PUBLISHED' },
+    { revision: published.revision },
+    { unitPriceMinor: '1' },
+    { supplierOrganizationId: 'ORG_B' },
+    { version: published.version + 1 },
+  ])(
+    'keeps withdrawal unconfirmed for a mismatched receipt %j and retries exactly',
+    async (mismatch) => {
+      const withdrawn = { ...published, status: 'DRAFT', revision: nextRevision };
+      const calls = jest
+        .mocked(fetch)
+        .mockResolvedValueOnce(response({ ...withdrawn, ...mismatch }))
+        .mockResolvedValueOnce(response(withdrawn));
+      const form = withdrawalFor();
+      const held = await submitSellerOffer(idle, form);
+      expect(held).toMatchObject({ kind: 'UNCONFIRMED' });
+      await expect(submitSellerOffer(held, form)).rejects.toThrow('NEXT_REDIRECT');
+      expect(calls).toHaveBeenCalledTimes(2);
+      for (const [url, init] of calls.mock.calls) {
+        expect(String(url)).toBe('http://gateway.test/v1/offers/' + published.id);
+        expect(init?.method).toBe('PATCH');
+        const headers = new Headers(init?.headers);
+        expect(headers.get('idempotency-key')).toBe(form.get('submission'));
+        expect(headers.get('x-organization-id')).toBe(session.organizationId);
+        expect(JSON.parse(String(init?.body))).toStrictEqual({
+          status: 'DRAFT',
+          expectedRevision: published.revision,
+        });
+      }
+    },
+  );
 
   describe.each([
     { action: 'create', offer: null },
@@ -756,10 +825,11 @@ describe('seller writes', () => {
     ['availableQuantity', '0'],
     ['leadTimeDays', '۰'],
     ['publish', 'yes'],
+    ['withdraw', 'yes'],
   ])(
     'rejects a posted revision and refuses stale %s without retrying against a newer offer',
     async (field, value) => {
-      const form = formFor(draft);
+      const form = field === 'withdraw' ? withdrawalFor() : formFor(draft);
       form.set(field, value);
       form.set('expectedRevision', nextRevision);
       await expect(submitSellerOffer(idle, form)).resolves.toMatchObject({ kind: 'INVALID' });
