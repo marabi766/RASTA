@@ -1,7 +1,11 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { InventoryAccess } from '../access/access';
 import type { InventoryEnv } from '../config/env';
-import type { ReturnShipmentRepository, ReturnShipmentRow } from './return-shipment.repository';
+import type {
+  ReturnShipmentRepository,
+  ReturnShipmentRow,
+  ReturnTrackingEventRow,
+} from './return-shipment.repository';
 import { ReturnShipmentService } from './return-shipment.service';
 
 const id = 'RSP_00000000000000000000000001';
@@ -12,6 +16,32 @@ const destinationRole = 'SUPPLIER';
 const senderRole = 'PROCUREMENT_USER';
 const bothRoles = [destinationRole, senderRole];
 const at = new Date('2026-01-01T00:00:00Z');
+const dispatch: ReturnTrackingEventRow = {
+  id: 'dispatch',
+  returnShipmentId: id,
+  type: 'IN_TRANSIT',
+  shipmentVersion: 1,
+  occurredAt: at,
+  recordedAt: at,
+};
+const receipt: ReturnTrackingEventRow = {
+  ...dispatch,
+  id: 'receipt',
+  type: 'RECEIVED',
+  shipmentVersion: 2,
+};
+const inspection: ReturnTrackingEventRow = {
+  ...dispatch,
+  id: 'inspection',
+  type: 'INSPECTED',
+  shipmentVersion: 3,
+};
+const resolution: ReturnTrackingEventRow = {
+  ...dispatch,
+  id: 'resolution',
+  type: 'RESOLVED',
+  shipmentVersion: 4,
+};
 const shipment: ReturnShipmentRow = {
   id,
   organizationId: destination,
@@ -57,16 +87,7 @@ function fixture(organizationId: string, roles: string[], row: ReturnShipmentRow
     startedAt: 0,
   } as RequestContext;
   const tx = {};
-  const readEvents = jest.fn(() => [
-    {
-      id: 'dispatch',
-      returnShipmentId: id,
-      type: 'IN_TRANSIT',
-      shipmentVersion: 1,
-      occurredAt: at,
-      recordedAt: at,
-    },
-  ]);
+  const readEvents = jest.fn(() => [dispatch]);
   const line = {
     id: 'item',
     orderLineId: 'line',
@@ -172,5 +193,71 @@ describe.each(['get', 'tracking'] as const)('return shipment %s', (method) => {
       expect(repo.findTracked).toHaveBeenCalledWith(reader, id);
       expect(view).toMatchObject({ returnShipmentId: id, events: [{ id: 'dispatch' }] });
     }
+  });
+});
+
+describe('return shipment tracking history', () => {
+  const history = [dispatch, receipt, inspection, resolution];
+  const inspected: ReturnShipmentRow = { ...shipment, status: 'INSPECTED', version: 3 };
+
+  it.each(history)(
+    'projects the complete prefix through $type',
+    async ({ type, shipmentVersion }) => {
+      const row = { ...shipment, status: type, version: shipmentVersion };
+      const { invoke, readEvents } = fixture(sender, [senderRole], row);
+      const events = history.slice(0, shipmentVersion);
+      readEvents.mockReturnValue(events);
+      await expect(invoke('tracking')).resolves.toStrictEqual({
+        returnShipmentId: id,
+        status: type,
+        destinationWarehouseId: row.destinationWarehouseId,
+        buyerOrganizationId: sender,
+        events: events.map((event) => ({
+          id: event.id,
+          type: event.type,
+          occurredAt: at.toISOString(),
+          recordedAt: at.toISOString(),
+        })),
+      });
+      expect(readEvents).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each<[string, ReturnShipmentRow, ReturnTrackingEventRow[]]>([
+    ['empty history', shipment, []],
+    ['missing receipt', inspected, [dispatch, inspection]],
+    ['missing latest event', inspected, [dispatch, receipt]],
+    ['extra event', inspected, history],
+    ['duplicate event', inspected, [dispatch, dispatch, inspection]],
+    ['reordered events', inspected, [receipt, dispatch, inspection]],
+    ['duplicate ID', inspected, [dispatch, receipt, { ...inspection, id: dispatch.id }]],
+    ['missing ID', inspected, [dispatch, { ...receipt, id: '' }, inspection]],
+    ['foreign event', inspected, [dispatch, { ...receipt, returnShipmentId: otherId }, inspection]],
+    ['duplicate version', inspected, [dispatch, { ...receipt, shipmentVersion: 1 }, inspection]],
+    ['version gap', inspected, [dispatch, receipt, { ...inspection, shipmentVersion: 4 }]],
+    [
+      'wrong intermediate state',
+      inspected,
+      [dispatch, { ...receipt, type: 'RESOLVED' }, inspection],
+    ],
+    ['wrong shipment status', { ...inspected, status: 'RECEIVED' }, history.slice(0, 3)],
+    ['wrong shipment version', { ...inspected, version: 2 }, history.slice(0, 3)],
+  ])('rejects %s before projecting any event', async (_reason, row, events) => {
+    const { invoke, readEvents } = fixture(destination, [destinationRole], row);
+    const readTimestamp = jest.fn(() => at);
+    readEvents.mockReturnValue(
+      events.map((event) =>
+        Object.defineProperty({ ...event }, 'occurredAt', { get: readTimestamp }),
+      ),
+    );
+    await expect(invoke('tracking')).rejects.toMatchObject({
+      status: 500,
+      code: 'INTERNAL_ERROR',
+      message: 'Return shipment tracking history could not be verified',
+      clientSafe: false,
+      details: undefined,
+      internalContext: undefined,
+    });
+    expect(readTimestamp).not.toHaveBeenCalled();
   });
 });
