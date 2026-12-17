@@ -205,14 +205,7 @@ export class NotificationRepository {
       // if a later position on the same stream already produced an intent for
       // this subject, this event describes an older state of it.
       if (intent.sourceStreamSeq !== null && (await this.isStale(tx, intent))) {
-        await tx.notificationIntent.create({
-          data: {
-            ...toIntentRow(intent),
-            status: 'DISCARDED',
-            terminalReason: DISCARD_REASONS.STALE_STREAM_SEQ,
-            nextResolutionAt: null,
-          },
-        });
+        await this.createIntent(tx, intent, 'DISCARDED');
         return { kind: 'DISCARDED_STALE' };
       }
 
@@ -277,19 +270,57 @@ export class NotificationRepository {
         return { kind: 'DEDUPED', seenCount: decision.seen_count };
       }
 
-      await tx.notificationIntent.create({
-        data: {
-          ...toIntentRow(intent),
-          status: 'PENDING',
-          // Null means "due now". The worker's clock is the database's, never
-          // this process's: a host clock a few tens of milliseconds ahead of
-          // PostgreSQL (PROJECT_MEMORY § 30) would otherwise leave a fresh
-          // intent invisible to the next tick.
-          nextResolutionAt: null,
-        },
-      });
+      await this.createIntent(tx, intent, 'PENDING');
       return { kind: 'CREATED' };
     }, INGEST_TRANSACTION);
+  }
+
+  private async createIntent(
+    tx: ExtendedPrismaClient,
+    intent: IntentInput,
+    status: 'PENDING' | 'DISCARDED',
+  ): Promise<void> {
+    const terminalReason = status === 'DISCARDED' ? DISCARD_REASONS.STALE_STREAM_SEQ : null;
+    const created = await tx.notificationIntent.create({
+      data: {
+        ...toIntentRow(intent),
+        status,
+        terminalReason,
+        // Null makes a pending intent due immediately by the database clock.
+        nextResolutionAt: null,
+      },
+      select: {
+        id: true,
+        organizationId: true,
+        sourceEventId: true,
+        sourceEventName: true,
+        sourceTopic: true,
+        sourcePartitionKey: true,
+        sourceStreamSeq: true,
+        dedupeKey: true,
+        status: true,
+        terminalReason: true,
+        nextResolutionAt: true,
+      },
+    });
+
+    // Reject inside the transaction so the event marker cannot suppress a retry.
+    if (
+      !created ||
+      created.id !== intent.id ||
+      created.organizationId !== intent.organizationId ||
+      created.sourceEventId !== intent.sourceEventId ||
+      created.sourceEventName !== intent.sourceEventName ||
+      created.sourceTopic !== intent.sourceTopic ||
+      created.sourcePartitionKey !== intent.sourcePartitionKey ||
+      created.sourceStreamSeq !== intent.sourceStreamSeq ||
+      created.dedupeKey !== intent.dedupeKey ||
+      created.status !== status ||
+      created.terminalReason !== terminalReason ||
+      created.nextResolutionAt !== null
+    ) {
+      throw RastaError.internal('Unexpected notification intent creation result');
+    }
   }
 
   private async isStale(tx: ExtendedPrismaClient, intent: IntentInput): Promise<boolean> {

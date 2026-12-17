@@ -40,17 +40,38 @@ describe('notification dedupe window', () => {
   function dedupeRepository(
     db: DatabaseSync,
     now: () => number,
+    result: (row: Prisma.NotificationIntentCreateInput) => unknown = (row) => row,
   ): { repository: NotificationRepository; create: jest.Mock } {
     db.function('now', now);
     db.exec(`
       CREATE TABLE processed_event (event_id, consumer_name, PRIMARY KEY (event_id, consumer_name));
+      CREATE TABLE notification_intent (
+        id TEXT PRIMARY KEY, organization_id, source_topic, source_partition_key,
+        subject_id, source_stream_seq, status, terminal_reason, next_resolution_at
+      );
       CREATE TABLE notification_dedupe (
         dedupe_key TEXT PRIMARY KEY, organization_id, intent_id,
         first_seen_at, last_seen_at, seen_count, expires_at
       );
     `);
     const tx = {
-      notificationIntent: { create: jest.fn() },
+      notificationIntent: {
+        create: jest.fn(({ data }: { data: Prisma.NotificationIntentCreateInput }) => {
+          // Persist before returning so a bad result must roll back the insert too.
+          db.prepare('INSERT INTO notification_intent VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+            data.id,
+            data.organizationId,
+            data.sourceTopic,
+            data.sourcePartitionKey,
+            data.subjectId,
+            data.sourceStreamSeq ?? null,
+            data.status ?? 'PENDING',
+            data.terminalReason ?? null,
+            data.nextResolutionAt?.toString() ?? null,
+          );
+          return result({ terminalReason: null, ...data });
+        }),
+      },
       $queryRaw(
         strings: TemplateStringsArray,
         ...values: (string | number | Date)[]
@@ -78,6 +99,73 @@ describe('notification dedupe window', () => {
     } as unknown as PrismaService;
     return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
   }
+
+  describe.each([
+    { path: 'fresh', seq: 3n, kind: 'CREATED', status: 'PENDING', reason: null },
+    {
+      path: 'stale',
+      seq: 1n,
+      kind: 'DISCARDED_STALE',
+      status: 'DISCARDED',
+      reason: 'STALE_STREAM_SEQ',
+    },
+  ])('$path intent', ({ seq, kind, status, reason }) => {
+    it.each([
+      ['missing result', null],
+      ['intent', { id: 'other' }],
+      ['tenant', { organizationId: 'org-b' }],
+      ['event', { sourceEventId: 'event-other' }],
+      ['event name', { sourceEventName: 'OTHER' }],
+      ['topic', { sourceTopic: 'other' }],
+      ['partition', { sourcePartitionKey: 'other' }],
+      ['sequence', { sourceStreamSeq: 2n }],
+      ['dedupe key', { dedupeKey: 'b'.repeat(64) }],
+      ['status', { status: status === 'PENDING' ? 'DISCARDED' : 'PENDING' }],
+      ['reason', { terminalReason: reason === null ? 'STALE_STREAM_SEQ' : null }],
+      ['scheduled resolution', { nextResolutionAt: new Date(start) }],
+    ] as const)('rolls back on %s and permits a valid retry', async (_field, replacement) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        const incoming = { ...intent('incoming'), sourceStreamSeq: seq };
+        let corrupt = true;
+        const { repository } = dedupeRepository(
+          db,
+          () => start,
+          (row) => {
+            if (!corrupt || row.id !== incoming.id) return row;
+            return replacement === null ? null : { ...row, ...replacement };
+          },
+        );
+        const previous = { ...intent('previous'), sourceStreamSeq: 2n, dedupeKey: 'c'.repeat(64) };
+        await expect(repository.ingest(previous, 1)).resolves.toEqual({ kind: 'CREATED' });
+        const marker = db.prepare('SELECT event_id FROM processed_event WHERE event_id = ?');
+        const window = db.prepare('SELECT intent_id FROM notification_dedupe WHERE dedupe_key = ?');
+        const stored = db.prepare('SELECT * FROM notification_intent WHERE id = ?');
+
+        await expect(repository.ingest(incoming, 1)).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          message: 'Unexpected notification intent creation result',
+        });
+        expect(marker.get(incoming.sourceEventId)).toBeUndefined();
+        expect(window.get(incoming.dedupeKey)).toBeUndefined();
+        expect(stored.get(incoming.id)).toBeUndefined();
+
+        corrupt = false;
+        await expect(repository.ingest(incoming, 1)).resolves.toEqual({ kind });
+        expect(stored.get(incoming.id)).toMatchObject({
+          status,
+          terminal_reason: reason,
+          next_resolution_at: null,
+        });
+        expect(window.get(incoming.dedupeKey)).toEqual(
+          kind === 'CREATED' ? { intent_id: incoming.id } : undefined,
+        );
+        await expect(repository.ingest(incoming, 1)).resolves.toEqual({ kind: 'DUPLICATE_EVENT' });
+      } finally {
+        db.close();
+      }
+    });
+  });
 
   it.each([
     { state: 'active', elapsed: dayMs - 1 },
