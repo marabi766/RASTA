@@ -1282,12 +1282,12 @@ it('checks one live reader membership per buyer page and only the RFQs shown', a
     ];
     const second = buyerRow({
       ...cancelled,
-      id: 'RFQ_01H00000000000000000000001',
+      id: 'RFQ_01G00000000000000000000001',
       invitedSupplierOrganizationIds: [otherSupplier],
       criteria,
       criteriaDigest: criteriaDigest(criteria),
     });
-    const extra = { ...current, id: 'RFQ_01H00000000000000000000002' };
+    const extra = { ...current, id: 'RFQ_01G00000000000000000000000' };
     repository.listRfqs.mockResolvedValue([current, second, extra]);
     repository.findRfq.mockResolvedValue(current);
     const client = api(app, buyer);

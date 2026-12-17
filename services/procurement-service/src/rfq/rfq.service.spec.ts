@@ -2,7 +2,13 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import type { ProcurementEnv } from '../config/env';
 import type { Rfq } from '../generated/prisma';
-import { cancelRfqSchema, criteriaDigest, type Criterion, type RfqView } from './dto';
+import {
+  cancelRfqSchema,
+  criteriaDigest,
+  type Criterion,
+  type ListRfqsQuery,
+  type RfqView,
+} from './dto';
 import { RfqService } from './rfq.service';
 
 const organizationId = 'ORG_BUYER';
@@ -34,40 +40,16 @@ const locked = {
   invitationCount: 1,
 };
 
-function fixture(overrides: Partial<Rfq>, reason: string) {
-  const dto = cancelRfqSchema.parse({ expectedVersion: locked.version, reasonCode, reason });
-  const persisted = {
-    ...locked,
-    status: 'CANCELLED',
-    version: locked.version + 1,
-    cancelledBy: userId,
-    cancelledAt: new Date(now),
-    cancelReasonCode: reasonCode,
-    cancelReason: reason.trim() || null,
-    ...overrides,
-  };
+function buyerFixture(repository: object) {
   const env = {
     RASTA_PROVINCE_PROFILE: { provinceId: 'test', modules: ['procurement', 'rfq'] },
     PROCUREMENT_RFQ_ISSUER_ROLES: roles,
+    PROCUREMENT_DEMAND_ROLES: roles,
     PROCUREMENT_RFQ_CANCELLATION_CODES: [reasonCode],
     PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS: 30_000,
     PROCUREMENT_RFQ_MEMBERSHIP_MAX_FUTURE_MS: 0,
   } as ProcurementEnv;
   const tx = {};
-  const moveRfq = jest.fn().mockResolvedValue(persisted);
-  const scope = { organizationId, rfqId: locked.id };
-  const buyerRecord = jest.fn().mockResolvedValue({
-    rfq: persisted,
-    criteria: [{ ...scope, ...criterion, position: 1 }],
-    invitations: [{ ...scope, supplierOrganizationId: 'ORG_INVITED' }],
-  });
-  const repository = {
-    findRfq: async () => ({ ...locked, status: 'PUBLISHED', version: 1 }),
-    lockRfq: async () => locked,
-    bidderIds: async () => new Set<string>(),
-    moveRfq,
-    buyerRecord,
-  };
   const enqueue = jest.fn();
   const memberships = {
     read: async () => ({ asOf: now.toISOString(), memberships: [{ organizationId, roles }] }),
@@ -87,12 +69,11 @@ function fixture(overrides: Partial<Rfq>, reason: string) {
       memberships,
     ] as unknown as ConstructorParameters<typeof RfqService>),
   );
-  const fence = { hold: jest.fn(), complete: jest.fn(async (_tx: object, view: RfqView) => view) };
-  const cancel = (): Promise<RfqView> =>
+  const asBuyer = <T>(work: () => Promise<T>): Promise<T> =>
     runWithContext(
       {
         requestId: 'req-test',
-        correlationId: 'req-test-cancel',
+        correlationId: 'req-test-buyer',
         startedAt: 0,
         authType: 'USER',
         userId,
@@ -103,8 +84,123 @@ function fixture(overrides: Partial<Rfq>, reason: string) {
         organizationId,
         organizationIds: [organizationId],
       } as RequestContext,
-      () => service.cancel(locked.id, dto, fence),
+      work,
     );
+  return { service, asBuyer, tx, enqueue };
+}
+
+describe('RfqService.listRfqs (buyer)', () => {
+  const newest = { ...locked, id: 'RFQ_03' };
+  const second = { ...locked, id: 'RFQ_02' };
+  const extra = { ...locked, id: 'RFQ_01' };
+  const query: ListRfqsQuery = { side: 'BUYER', limit: 2, status: 'CLOSED' };
+
+  function listFixture(rows: readonly Partial<Rfq>[]) {
+    const repository = {
+      listRfqs: jest.fn().mockResolvedValue(rows),
+      bidderIds: jest.fn().mockResolvedValue(new Set<string>()),
+      criteriaOf: jest.fn(
+        async (shown: Rfq[]) =>
+          new Map(
+            shown.map(({ id }) => [id, [{ organizationId, rfqId: id, ...criterion, position: 1 }]]),
+          ),
+      ),
+      invitationsOf: jest.fn(
+        async (shown: Rfq[]) =>
+          new Map(
+            shown.map(({ id }) => [
+              id,
+              [{ organizationId, rfqId: id, supplierOrganizationId: 'ORG_INVITED' }],
+            ]),
+          ),
+      ),
+    };
+    const { service, asBuyer } = buyerFixture(repository);
+    const list = (filter: ListRfqsQuery = query) => asBuyer(() => service.listRfqs(filter));
+    return { list, repository };
+  }
+
+  it.each<[string, Partial<Rfq>[], string, string?]>([
+    ['foreign item', [{ ...newest, organizationId: 'ORG_OTHER' }], 'NOT_FOUND'],
+    ['foreign lookahead', [newest, second, { ...extra, organizationId: 'ORG_OTHER' }], 'NOT_FOUND'],
+    ['duplicate item', [newest, newest], 'INTERNAL_ERROR'],
+    ['duplicate lookahead', [newest, second, second], 'INTERNAL_ERROR'],
+    ['ascending items', [second, newest], 'INTERNAL_ERROR'],
+    ['ascending lookahead', [newest, extra, second], 'INTERNAL_ERROR'],
+    ['cursor repeated', [second, extra], 'INTERNAL_ERROR', second.id],
+    ['item above cursor', [newest, extra], 'INTERNAL_ERROR', second.id],
+    ['blank lookahead id', [newest, second, { ...extra, id: '' }], 'INTERNAL_ERROR'],
+    [
+      'wrong lookahead status',
+      [newest, second, { ...extra, status: 'PUBLISHED' }],
+      'INTERNAL_ERROR',
+    ],
+    ['excess rows', [newest, second, extra, { ...extra, id: 'RFQ_00' }], 'INTERNAL_ERROR'],
+  ])('rejects %s before looking up bidders or private data', async (...[_, rows, code, cursor]) => {
+    const { list, repository } = listFixture(rows);
+    await expect(list({ ...query, cursor })).rejects.toMatchObject({ code });
+    expect(repository.bidderIds).not.toHaveBeenCalled();
+    expect(repository.criteriaOf).not.toHaveBeenCalled();
+    expect(repository.invitationsOf).not.toHaveBeenCalled();
+  });
+
+  it('uses the last shown ID as the exclusive cursor and keeps lookahead out of private reads', async () => {
+    const { list, repository } = listFixture([newest, second, extra]);
+    const page = await list();
+    expect(page.items.map(({ id }) => id)).toEqual([newest.id, second.id]);
+    expect(page.nextCursor).toBe(second.id);
+    expect(repository.bidderIds).toHaveBeenCalledWith({
+      organizationId,
+      ids: [newest.id, second.id],
+    });
+    expect(repository.criteriaOf).toHaveBeenCalledWith([newest, second], false);
+    expect(repository.invitationsOf).toHaveBeenCalledWith([newest, second]);
+  });
+
+  it.each([{ rows: [] }, { rows: [extra] }, { rows: [second, extra] }])(
+    'returns a null cursor for terminal page %#',
+    async ({ rows }) => {
+      const { list, repository } = listFixture(rows);
+      const page = await list({ ...query, cursor: newest.id });
+      expect(repository.listRfqs).toHaveBeenCalledWith({
+        status: query.status,
+        limit: query.limit,
+        cursor: newest.id,
+      });
+      expect(page.items.map(({ id }) => id)).toEqual(rows.map(({ id }) => id));
+      expect(page.nextCursor).toBeNull();
+    },
+  );
+});
+
+function fixture(overrides: Partial<Rfq>, reason: string) {
+  const dto = cancelRfqSchema.parse({ expectedVersion: locked.version, reasonCode, reason });
+  const persisted = {
+    ...locked,
+    status: 'CANCELLED',
+    version: locked.version + 1,
+    cancelledBy: userId,
+    cancelledAt: new Date(now),
+    cancelReasonCode: reasonCode,
+    cancelReason: reason.trim() || null,
+    ...overrides,
+  };
+  const moveRfq = jest.fn().mockResolvedValue(persisted);
+  const scope = { organizationId, rfqId: locked.id };
+  const buyerRecord = jest.fn().mockResolvedValue({
+    rfq: persisted,
+    criteria: [{ ...scope, ...criterion, position: 1 }],
+    invitations: [{ ...scope, supplierOrganizationId: 'ORG_INVITED' }],
+  });
+  const { service, asBuyer, tx, enqueue } = buyerFixture({
+    findRfq: async () => ({ ...locked, status: 'PUBLISHED', version: 1 }),
+    lockRfq: async () => locked,
+    bidderIds: async () => new Set<string>(),
+    moveRfq,
+    buyerRecord,
+  });
+  const fence = { hold: jest.fn(), complete: jest.fn(async (_tx: object, view: RfqView) => view) };
+  const cancel = (): Promise<RfqView> => asBuyer(() => service.cancel(locked.id, dto, fence));
   return { cancel, tx, moveRfq, buyerRecord, enqueue, fence };
 }
 
