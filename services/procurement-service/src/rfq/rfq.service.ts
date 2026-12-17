@@ -63,10 +63,10 @@ function assertReplayActor(persisted: string | null, userId: string): void {
  * saw it — missing, stale, not READY end here, before any remote call; each invited organization's
  * standing is asked of supplier-service, fail closed (503/504 when unavailable, and nothing is
  * written); the RFQ's sealing key pair is made and its private half wrapped (503 with no KEK). Then
- * one transaction: the aggregation locked, its version and status judged again (the read before the
- * lock is a first cut, not the decision), the deadline judged against the database clock read after
- * the lock, and the RFQ, its frozen criteria and invitations, the aggregation's READY → RFQ_ISSUED
- * and `RFQ_ISSUED` written together.
+ * one transaction: the locked aggregation must match the authorized buyer, window and frozen
+ * demand. Recheck version and status and judge the deadline against the database clock after
+ * the lock. Write the RFQ, its frozen criteria and invitations, the aggregation's READY → RFQ_ISSUED
+ * and `RFQ_ISSUED` together.
  *
  * ## A version that moved is 409, whichever command won
  *
@@ -128,13 +128,14 @@ export class RfqService {
     dto: IssueRfqDto,
     fence: ClaimFence<RfqView>,
   ): Promise<RfqView> {
-    const aggregation = await this.ownedAggregation(aggregationId);
+    // Keep the authorized facts stable across the membership, standing and key-provider calls.
+    const aggregation = { ...(await this.ownedAggregation(aggregationId)) };
     return this.withBuyerAccess('issue', { aggregation }, async (caller, userId) => {
       assertIssuable(aggregation, dto.expectedVersion);
       // A READY aggregation has no quotations. Invitees are not bidders (ADR-070 § 5).
       const { asOf } = await this.verifyMemberships('issue', caller, userId, new Set());
       return withStandingAudit('issue', aggregationId, () =>
-        this.issueAuthorized(aggregationId, dto, fence, {
+        this.issueAuthorized(aggregation, dto, fence, {
           organizationId: caller.organizationId,
           userId,
           asOf,
@@ -144,11 +145,12 @@ export class RfqService {
   }
 
   private async issueAuthorized(
-    aggregationId: string,
+    authorized: Readonly<DemandAggregation>,
     dto: IssueRfqDto,
     fence: ClaimFence<RfqView>,
     acting: { organizationId: string; userId: string; asOf: string },
   ): Promise<RfqView> {
+    const aggregationId = authorized.id;
     const correlationId = getContext().correlationId;
     const invitees = dto.invitedSupplierOrganizationIds;
 
@@ -181,12 +183,22 @@ export class RfqService {
         await fence.hold(tx);
 
         const window = await this.demands.lockWindow(tx, acting.organizationId, aggregationId);
-        if (!window) throw RastaError.notFound('DemandAggregation', aggregationId);
+        if (!window || window.id !== aggregationId) {
+          throw RastaError.notFound('DemandAggregation', aggregationId);
+        }
+        assertOwnedBy(window, acting, 'DemandAggregation');
 
         // Judge membership, standing and the deadline at the same instant after all waits.
         const now = await this.clock.now(tx);
         assertFreshMemberships(acting.asOf, now, this.env);
-        assertIssuable(window, dto.expectedVersion);
+        assertIssuable(window, authorized.version);
+        if (
+          window.productId !== authorized.productId ||
+          window.totalQuantity !== authorized.totalQuantity ||
+          window.demandIdsSha256 !== authorized.demandIdsSha256
+        ) {
+          throw RastaError.internal('Inconsistent aggregation at RFQ issue');
+        }
         for (const asOf of standingTimes) assertFreshStanding(asOf, now, this.env);
         if (quotationClosingAt.getTime() <= now.getTime()) {
           throw ruleRefusal(
@@ -197,6 +209,11 @@ export class RfqService {
           );
         }
 
+        const demand = {
+          aggregationId,
+          productId: authorized.productId,
+          totalQuantity: Number(authorized.totalQuantity),
+        };
         const issuance = {
           id: rfqId,
           organizationId: acting.organizationId,
@@ -205,9 +222,7 @@ export class RfqService {
         };
         await this.repository.insertRfq(tx, {
           ...issuance,
-          aggregationId,
-          productId: window.productId,
-          totalQuantity: Number(window.totalQuantity),
+          ...demand,
           procurementNature: dto.procurementNature,
           quotationClosingAt,
           criteria: dto.criteria,
@@ -234,10 +249,8 @@ export class RfqService {
           payload: {
             rfqId,
             organizationId: acting.organizationId,
-            aggregationId,
+            ...demand,
             rfqVersion: 1,
-            productId: window.productId,
-            totalQuantity: Number(window.totalQuantity),
             procurementNature: dto.procurementNature,
             quotationClosingAt: quotationClosingAt.toISOString(),
             invitedSupplierOrganizationIds: [...invitees],
