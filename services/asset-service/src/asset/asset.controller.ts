@@ -23,13 +23,11 @@ import {
 import {
   INSURANCE_QUOTE_ROLES,
   insuranceQuoteQuerySchema,
+  insuranceQuoteResponseSchema,
   type InsuranceQuoteQuery,
+  type InsuranceQuoteResponse,
 } from '../insurance/insurance-quotes';
 import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
-import {
-  insuranceComparisonSchema,
-  type InsuranceComparison,
-} from '@rasta/contracts/dist/common/insurance-quotes';
 import { RastaError, Roles, toJsonSchema, zodPipe } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetService } from './asset.service';
@@ -194,14 +192,19 @@ export class AssetController {
   @ApiOperation({
     summary: 'Compare sample third-party premiums and deductibles in IRR (fixtures only)',
     description:
-      'With renewalPolicyId, requires an active third-party policy in the expiry warning period. The 365-day sample starts at the first UTC midnight at or after expiry. Ineligible or overlapping coverage returns 422. No issuance, renewal or payment.',
+      'For new sales, includeOverlap=true adds coverageOverlap=true when active coverage of the same type and ownership generation overlaps the sample. This warning leaves offers available. With renewalPolicyId instead, requires an active third-party policy in the expiry warning period. The 365-day sample starts at the first UTC midnight at or after expiry. Ineligible or overlapping renewals return 422. No issuance, renewal or payment.',
   })
-  @ApiOkResponse({ schema: toJsonSchema(insuranceComparisonSchema) as SchemaObject })
+  @ApiOkResponse({ schema: toJsonSchema(insuranceQuoteResponseSchema) as SchemaObject })
   insuranceQuotes(
     @Param('id', zodPipe(assetIdSchema)) id: string,
     @ValidatedQuery(insuranceQuoteQuerySchema) query: InsuranceQuoteQuery,
-  ): Promise<InsuranceComparison> {
-    return this.insurance.compareQuotes(id, query.renewalPolicyId);
+  ): Promise<InsuranceQuoteResponse> {
+    return this.insurance.compareQuotes(
+      id,
+      query.renewalPolicyId,
+      undefined,
+      query.includeOverlap === 'true',
+    );
   }
 
   @Get(':id/insurance-policies')
