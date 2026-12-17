@@ -122,6 +122,7 @@ export function mintSellerForm(
 
 const digits = z.string().trim().transform(toLatinDigits);
 const count = digits.pipe(z.string().regex(/^\d{1,8}$/)).transform(Number);
+const deliveryDays = count.pipe(sellerOffer.shape.leadTimeDays);
 const fields = {
   unitPriceMinor: digits.pipe(amountMinorSchema.regex(/[1-9]/)),
   availableQuantity: count.pipe(persistedQuantity.max(MAX_DECLARED_QUANTITY)),
@@ -129,12 +130,14 @@ const fields = {
 const creation = z.strictObject({
   ...fields,
   productId: z.string().trim().pipe(catalogueId),
-  leadTimeDays: count.pipe(sellerOffer.shape.leadTimeDays),
+  leadTimeDays: deliveryDays,
   minimumQuantity: count.pipe(sellerOffer.shape.minimumQuantity),
 });
 const edit = (offer: SellerOffer) =>
   z.strictObject({
     ...fields,
+    // Older signed edit forms omitted delivery. Keep their sparse retry body unchanged.
+    leadTimeDays: deliveryDays.prefault(String(offer.leadTimeDays)),
     // Only the unchanged, signed quantity may exceed the cap. The PATCH omits it.
     availableQuantity: fields.availableQuantity.or(
       digits
@@ -181,19 +184,22 @@ export async function saveSellerOffer(
   if (offer) {
     const parsed = edit(offer).safeParse(input);
     if (!parsed.success) return { kind: 'INVALID' };
-    const { availableQuantity, publish } = parsed.data;
+    const { availableQuantity, leadTimeDays, publish } = parsed.data;
     const unitPriceMinor = money(parsed.data.unitPriceMinor).amountMinor;
     if (publish && offer.status !== 'DRAFT') return { kind: 'INVALID' };
     // Diff against the signed snapshot so a quantity-only edit cannot reset a newer price.
     body = {
       ...(unitPriceMinor !== offer.unitPriceMinor ? { unitPriceMinor } : {}),
       ...(availableQuantity !== offer.availableQuantity ? { availableQuantity } : {}),
+      ...(leadTimeDays !== offer.leadTimeDays ? { leadTimeDays } : {}),
       ...(publish ? { status: 'PUBLISHED' } : {}),
     };
     if (!Object.keys(body).length) return { kind: 'UNCHANGED' };
     // Only the signed baseline can supply the revision, including on retries.
     body.expectedRevision = offer.revision;
-    if (body.unitPriceMinor !== undefined) body.expectedVersion = offer.version;
+    if (body.unitPriceMinor !== undefined || body.leadTimeDays !== undefined) {
+      body.expectedVersion = offer.version;
+    }
   } else {
     const parsed = creation.safeParse(input);
     if (!parsed.success) return { kind: 'INVALID' };
@@ -238,7 +244,7 @@ export async function saveSellerOffer(
         (offer
           ? saved.id === offer.id &&
             saved.productId === offer.productId &&
-            saved.version === offer.version + (body.unitPriceMinor === undefined ? 0 : 1) &&
+            saved.version === offer.version + (body.expectedVersion === undefined ? 0 : 1) &&
             saved.revision > offer.revision
           : saved.status === 'PUBLISHED' && saved.version === INITIAL_OFFER_VERSION) &&
         Object.entries(expected).every(
