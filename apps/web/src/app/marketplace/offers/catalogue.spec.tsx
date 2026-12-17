@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
-import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { fetchOffers } from '@/server/marketplace';
 import { mintSellerForm, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
@@ -67,18 +67,59 @@ const saved: SellerOffer = {
   supplierOrganizationId: 'ORG_A',
 };
 
-async function selectSecondPart() {
+function prepareSearch(items: readonly typeof first[]): void {
   jest.clearAllMocks();
   jest.mocked(currentSession).mockResolvedValue(seller);
   jest
     .mocked(callGateway)
+    .mockReset()
     .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
     .mockResolvedValueOnce(response({ simulated: true }))
-    .mockResolvedValueOnce(response({ items: [first, second] }));
+    .mockResolvedValueOnce(response({ items }));
+}
+
+async function renderSearch(q: string): Promise<ReturnType<typeof render>> {
   const page = await SellerOffersPage({
-    searchParams: Promise.resolve(boundQuery(seller, { q: 'لنت' })),
+    searchParams: Promise.resolve(boundQuery(seller, { q })),
   });
-  const view = render(<>{(page.props as { children: ReactNode }).children}</>);
+  return render(<>{(page.props as { children: ReactNode }).children}</>);
+}
+
+const exact = { ...first, id: 'PRD-BRAKE' };
+const skuMatch = { ...second, sku: exact.id };
+
+it('allows a first listing by exact ID even when another product has that SKU', async () => {
+  prepareSearch([skuMatch]);
+  jest.mocked(callGateway).mockResolvedValueOnce(response(exact));
+  await renderSearch(exact.id);
+  const [lookup] = jest.mocked(callGateway).mock.calls[3]!;
+  expect(lookup.path).toBe('/v1/products/' + exact.id);
+  expect(lookup.credential.organizationId).toBe(seller.organizationId);
+  const choices = screen.getAllByRole<HTMLInputElement>('radio');
+  expect(choices.map((choice) => choice.value)).toEqual([exact.id, skuMatch.id]);
+  fireEvent.click(choices[0]!);
+  expect(new FormData(choices[0]!.form!).getAll('productId')).toEqual([exact.id]);
+});
+
+it('keeps the SKU choice when the exact ID is missing', async () => {
+  prepareSearch([skuMatch]);
+  jest.mocked(callGateway).mockRejectedValueOnce(new GatewayRequestError(404, 'test-request'));
+  await renderSearch(exact.id);
+  expect(callGateway).toHaveBeenCalledTimes(4);
+  expect(screen.getByRole('radio')).toHaveAttribute('value', skuMatch.id);
+});
+
+it('skips the exact lookup when the ID is already among the choices', async () => {
+  prepareSearch([skuMatch, exact]);
+  await renderSearch(exact.id);
+  expect(callGateway).toHaveBeenCalledTimes(3);
+  const choices = screen.getAllByRole<HTMLInputElement>('radio');
+  expect(choices.map((choice) => choice.value)).toEqual([skuMatch.id, exact.id]);
+});
+
+async function selectSecondPart() {
+  prepareSearch([first, second]);
+  const view = await renderSearch('لنت');
   const submit = screen.getByRole('button', { name: 'ثبت و انتشار پیشنهاد' });
   expect(submit).toBeDisabled();
   const choice = screen.getByRole('radio', { name: /PAD-B/ });

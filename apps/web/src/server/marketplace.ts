@@ -140,16 +140,22 @@ export async function searchCatalogueChoices(
   q: string,
 ): Promise<ReadResult<z.infer<typeof catalogueChoices>>> {
   const result = await read(session, productSearchPath({ q }), catalogueChoices);
-  // Name/SKU search requires a published offer. Preserve first listings by exact catalogue ID.
-  if (result.kind !== 'OK' || result.data.items.length || !productIdentifier.safeParse(q).success) {
+  // A published SKU may match the ID of a product awaiting its first offer.
+  if (
+    result.kind !== 'OK' ||
+    !productIdentifier.safeParse(q).success ||
+    result.data.items.some(({ id }) => id === q)
+  ) {
     return result;
   }
   const exact = await read(
     session,
     `/v1/products/${encodeURIComponent(q)}`,
-    catalogueChoice.refine(({ id }) => id === q).transform((item) => ({ items: [item] })),
+    catalogueChoice.refine(({ id }) => id === q),
   );
-  return exact.kind === 'NOT_FOUND' ? result : exact;
+  if (exact.kind === 'NOT_FOUND') return result;
+  if (exact.kind !== 'OK') return exact;
+  return { kind: 'OK', data: { items: [exact.data, ...result.data.items] } };
 }
 
 export function fetchProduct(session: WebSession, productId: string): Promise<ReadResult<Product>> {
