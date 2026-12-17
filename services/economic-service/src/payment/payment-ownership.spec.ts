@@ -22,13 +22,19 @@ const keyStates = ['fresh', 'conflicting', 'retained'] as const;
 
 // Keep the actual ownership checks and the store's execution/replay dispatch.
 // Only the target rows and the outcome of claiming the key are scripted.
-function fixture(route: (typeof routes)[number], state: (typeof keyStates)[number]) {
+function fixture(
+  route: (typeof routes)[number],
+  state: (typeof keyStates)[number],
+  instrument?: string,
+) {
   const wallet = { findUnique: jest.fn() };
   const paymentIntent = { findUnique: jest.fn() };
   const transaction = { findFirst: jest.fn() };
   const journal = { findMany: jest.fn() };
+  const writeTransaction = jest.fn();
   const prisma = {
     client: { wallet, paymentIntent, transaction, journal },
+    transaction: writeTransaction,
   } as unknown as PrismaService;
   const ledger = { ownerOf: () => platformId } as unknown as LedgerService;
   const env = {} as EconomicEnv;
@@ -75,6 +81,7 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
           key,
           {
             amountMinor: '2500',
+            ...(instrument && { instrument }),
           },
           'Bearer sample-access',
         );
@@ -93,6 +100,7 @@ function fixture(route: (typeof routes)[number], state: (typeof keyStates)[numbe
     paymentIntent,
     transaction,
     journal,
+    writeTransaction,
     execute,
   };
 }
@@ -185,6 +193,7 @@ const intent = {
   simulated: true,
   amountMinor: 2500n,
   provider: payment.provider,
+  providerReference: `mock_${payment.paymentIntentId}`,
   idempotencyKey: key,
   transactionId: topUp.transactionId,
   status: 'REFUNDED',
@@ -193,8 +202,8 @@ const intent = {
 };
 const ledgerAccountId = 'account';
 
-function retained(route: (typeof routes)[number]) {
-  const f = fixture(route, 'retained');
+function retained(route: (typeof routes)[number], instrument?: string) {
+  const f = fixture(route, 'retained', instrument);
   const view = route === 'topUp' ? topUp : refund;
   const endpoint =
     route === 'topUp' ? 'POST /v1/wallets/:id/top-up' : 'POST /v1/payment-intents/:id/refund';
@@ -235,6 +244,7 @@ function retained(route: (typeof routes)[number]) {
   const rejected = async (code = 'INTERNAL_ERROR'): Promise<void> => {
     await expect(f.request()).rejects.toMatchObject({ code });
     expect(f.execute).not.toHaveBeenCalled();
+    expect(f.writeTransaction).not.toHaveBeenCalled();
     expect(f.release).not.toHaveBeenCalled();
   };
   return {
@@ -261,6 +271,37 @@ it('checks the durable creator even when a retained top-up claim permits replay'
 });
 
 describe.each(routes)('%s retained payment', (route) => {
+  it.each([
+    null,
+    '',
+    `${intent.providerReference}0`,
+    `${intent.providerReference}_fail-refund:OTHER`,
+    `${intent.providerReference}_lose-refund:ISSUER_TIMEOUT,lose-refund:ISSUER_TIMEOUT`,
+  ])(
+    'rejects invalid provider reference %# despite a valid reversal and receipt',
+    async (providerReference) => {
+      const f = retained(route);
+      f.paymentIntent.findUnique.mockResolvedValue({ ...f.row, providerReference });
+      await f.rejected();
+      expect(f.transaction.findFirst).not.toHaveBeenCalled();
+      expect(f.journal.findMany).not.toHaveBeenCalled();
+    },
+  );
+
+  it('accepts a canonical reference after a lost refund answer is reconciled', async () => {
+    const instrument = 'lose-refund:ISSUER_TIMEOUT';
+    const f = retained(route, instrument);
+    f.paymentIntent.findUnique.mockResolvedValue({
+      ...f.row,
+      providerReference: `${intent.providerReference}_${instrument}`,
+      requestHash: hashRequestBody({ walletId, amountMinor: '2500', currency, instrument }),
+    });
+    const expected = route === 'topUp' ? { ...topUp, receiptProof: captureProof } : refund;
+    await expect(f.request()).resolves.toStrictEqual(expected);
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.writeTransaction).not.toHaveBeenCalled();
+  });
+
   it('rejects a bound receipt matching a substituted intent provider', async () => {
     const f = retained(route);
     const provider = 'other';
@@ -472,6 +513,22 @@ it('rejects a reversed capture while the intent still says CAPTURED', async () =
   await f.rejected();
 });
 
+it.each([null, 'mock_other-intent', `${intent.providerReference}_lose-refund:ISSUER_TIMEOUT`])(
+  'rejects a capture with a reference inconsistent with the original instrument %#',
+  async (providerReference) => {
+    const f = retained('topUp');
+    f.paymentIntent.findUnique.mockResolvedValue({
+      ...intent,
+      status: 'CAPTURED',
+      refundedAt: null,
+      providerReference,
+    });
+    f.journal.findMany.mockResolvedValue([{ ...f.capture, reversedBy: null }]);
+    await f.rejected();
+    expect(f.transaction.findFirst).not.toHaveBeenCalled();
+  },
+);
+
 it('preserves the capture while a refund is unresolved', async () => {
   const f = retained('topUp');
   f.paymentIntent.findUnique.mockResolvedValue({
@@ -498,6 +555,7 @@ function retainedFailure(failureReason: string | null, provider = payment.provid
   f.paymentIntent.findUnique.mockResolvedValue({
     ...intent,
     ...failed,
+    providerReference: null,
     id: intent.id,
     amountMinor: 2500n,
     refundedAt: null,

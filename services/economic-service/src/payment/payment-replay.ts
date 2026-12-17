@@ -12,7 +12,12 @@ import { ECONOMIC_RECORDED_SOURCE_TYPES } from '../transaction/recorded-sources'
 import { isConsistent, type Balances } from '../wallet/balances';
 import { WALLET_BALANCE_LIMIT } from '../wallet/wallet.repository';
 import type { TopUpDto } from './dto';
-import { isMockReference, MOCK_DIRECTIVE_CODES, UNSUPPORTED } from './mock.provider';
+import {
+  isMockReference,
+  MOCK_DIRECTIVE_CODES,
+  mockAuthorizationTerms,
+  UNSUPPORTED,
+} from './mock.provider';
 import type { RefundResultView, TopUpResult } from './payment.service';
 import type { PaymentProvider } from './provider';
 
@@ -378,6 +383,13 @@ export async function replayTopUp(
   // Refunds (including unresolved attempts) never rewrite a successful capture.
   if (intent.status !== 'CAPTURED' && intent.status !== 'REFUNDED') throw invalid();
   const payment = terms(wallet, intent, provider);
+  // The original instrument is available here, so even a valid suffix from
+  // a different authorization must not authenticate this capture.
+  if (
+    !intent.id ||
+    intent.providerReference !== mockAuthorizationTerms(intent.id, dto.instrument).providerReference
+  )
+    throw invalid();
   const { transactionId, journalId } = await captureEvidence(db, wallet, intent, ledger);
   return (body, verified) => ({
     ...payment,
@@ -400,7 +412,12 @@ export async function replayRefund(
   const payment = terms(wallet, intent, provider);
   // Terminal refusals are projected separately by the store and have no reversal.
   if (!hasResponse) return undefined;
-  if (intent.status !== 'REFUNDED' || !intent.refundedAt) throw invalid();
+  if (
+    intent.status !== 'REFUNDED' ||
+    !intent.refundedAt ||
+    !isMockReference(intent.id, intent.providerReference)
+  )
+    throw invalid();
   const { reversalJournalId } = await captureEvidence(db, wallet, intent, ledger, reason);
   if (!reversalJournalId) throw invalid();
   const { refundedAt } = intent;
