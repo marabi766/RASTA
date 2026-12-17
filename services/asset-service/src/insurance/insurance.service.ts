@@ -55,6 +55,26 @@ interface PolicyClaim {
   fence: ClaimFence<InsurancePolicyReceipt>;
 }
 
+// Match the database representation of validated amounts, including leading zeros.
+function policyAmount(value: string | undefined): bigint | null {
+  return value === undefined ? null : BigInt(value);
+}
+
+function matchesPolicyTerms(receipt: InsurancePolicyReceipt, dto: CreatePolicyDto): boolean {
+  const from = new Date(dto.validFrom);
+  const to = new Date(dto.validTo);
+  return (
+    receipt.policyNumber === dto.policyNumber &&
+    receipt.insurerName === dto.insurerName &&
+    receipt.coverage === dto.coverage &&
+    receipt.premiumMinor === (policyAmount(dto.premiumMinor)?.toString() ?? null) &&
+    receipt.insuredValueMinor === (policyAmount(dto.insuredValueMinor)?.toString() ?? null) &&
+    from < to &&
+    receipt.validFrom === from.toISOString() &&
+    receipt.validTo === to.toISOString()
+  );
+}
+
 @Injectable()
 export class InsuranceService {
   private readonly logger = new Logger(InsuranceService.name);
@@ -97,10 +117,15 @@ export class InsuranceService {
     return rows.map(toPolicyView);
   }
 
-  /** Never issue a new proof for a cached response, including legacy read views. */
-  verifyPolicyReceipt(assetId: string, key: string, stored: unknown): InsurancePolicyReceipt {
+  /** The proof binds IDs only. Check terms against the validated, request-hashed DTO. */
+  verifyPolicyReceipt(
+    assetId: string,
+    key: string,
+    dto: CreatePolicyDto,
+    stored: unknown,
+  ): InsurancePolicyReceipt {
     const receipt = scopedPolicyReceiptSchema(getOrganizationId(), assetId, key).safeParse(stored);
-    if (!receipt.success)
+    if (!receipt.success || !matchesPolicyTerms(receipt.data, dto))
       throw RastaError.internal('Insurance policy receipt could not be verified');
     return receipt.data;
   }
@@ -157,8 +182,8 @@ export class InsuranceService {
             policyNumber: dto.policyNumber,
             insurerName: dto.insurerName,
             coverage: dto.coverage,
-            premiumMinor: dto.premiumMinor ? BigInt(dto.premiumMinor) : null,
-            insuredValueMinor: dto.insuredValueMinor ? BigInt(dto.insuredValueMinor) : null,
+            premiumMinor: policyAmount(dto.premiumMinor),
+            insuredValueMinor: policyAmount(dto.insuredValueMinor),
             validFrom,
             validTo,
             documentId: dto.documentId ?? null,
@@ -203,14 +228,14 @@ export class InsuranceService {
         category: 'INSURANCE',
         title: 'ثبت بیمه‌نامه',
         description: `${dto.insurerName} — تا ${validTo.toISOString().slice(0, 10)}`,
-        amountMinor: dto.premiumMinor ? BigInt(dto.premiumMinor) : null,
+        amountMinor: policyAmount(dto.premiumMinor),
         detail: { coverage: dto.coverage, policyNumber: dto.policyNumber },
         occurredAt: validFrom,
       });
 
       const view = toPolicyView(row);
       if (!claim) return view;
-      const receipt = this.verifyPolicyReceipt(assetId, claim.key, {
+      const receipt = this.verifyPolicyReceipt(assetId, claim.key, dto, {
         ...view,
         receiptProof: insurancePolicyReceiptProof(
           row.organizationId,

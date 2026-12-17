@@ -383,7 +383,7 @@ export class AssetController {
       // The asset may have been transferred to another organization since.
       async (stored) => {
         await this.assets.assertVisible(id);
-        this.insurance.verifyPolicyReceipt(id, key, stored);
+        this.insurance.verifyPolicyReceipt(id, key, dto, stored);
       },
     );
     return result;

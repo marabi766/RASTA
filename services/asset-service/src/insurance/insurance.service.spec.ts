@@ -7,7 +7,7 @@ import type { AssetService } from '../asset/asset.service';
 import { INSURANCE_EVENTS } from '../asset/events';
 import { policiesExpiryHeldGauge } from '../observability/metrics';
 import { STORED_AMOUNT_INVALID } from './negative-amount';
-import type { CreateInspectionDto, CreatePolicyDto } from '../asset/dto';
+import { createPolicySchema, type CreateInspectionDto, type CreatePolicyDto } from '../asset/dto';
 
 /**
  * Insurance and inspection.
@@ -165,7 +165,7 @@ describe('InsuranceService', () => {
   });
 
   describe('recording a policy', () => {
-    it('stores the proof once and rechecks visibility and scope on every replay', async () => {
+    function policyReplay(dto: CreatePolicyDto) {
       const h = harness();
       const key = 'policy-submission-1';
       const store = new IdempotencyStore({} as never, {
@@ -185,8 +185,57 @@ describe('InsuranceService', () => {
       );
       const send = (asset = ASSET_ID, submission = key, organizationId = DEH1) =>
         runWithContext(context({ organizationId }), () =>
-          controller.recordPolicy(asset, POLICY, submission),
+          controller.recordPolicy(asset, dto, submission),
         );
+      return { h, key, claim, save, assertVisible, send };
+    }
+
+    const terms = createPolicySchema.parse({
+      ...POLICY,
+      validFrom: '2099-01-01T00:00:00Z',
+      validTo: '2099-12-31T00:00:00Z',
+      premiumMinor: '09007199254740993',
+      insuredValueMinor: '0',
+    });
+
+    it.each([
+      ['policy ID', { id: 'INS_OTHER' }],
+      ['policy number', { policyNumber: 'POL-2' }],
+      ['insurer', { insurerName: 'بیمه دیگر' }],
+      ['coverage', { coverage: 'LIABILITY' }],
+      ['premium by one rial', { premiumMinor: '9007199254740992' }],
+      ['premium removed', { premiumMinor: null }],
+      ['insured value', { insuredValueMinor: '1' }],
+      ['zero insured value removed', { insuredValueMinor: null }],
+      ['inception', { validFrom: '2099-02-01T00:00:00.000Z' }],
+      ['expiry', { validTo: '2099-11-30T00:00:00.000Z' }],
+      ['expiry at inception', { validTo: '2099-01-01T00:00:00.000Z' }],
+      ['expiry before inception', { validTo: '2098-12-31T00:00:00.000Z' }],
+    ] as const)('rejects altered %s under the original proof', async (_label, change) => {
+      const { h, claim, save, send } = policyReplay(terms);
+      const first = await send();
+      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: { ...first, ...change } });
+      await expect(send()).rejects.toThrow('Insurance policy receipt could not be verified');
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(h.enqueued).toHaveLength(1);
+      expect(h.appended).toHaveLength(1);
+    });
+
+    it('replays the exact stored rials and UTC dates for a validated request', async () => {
+      const { claim, send } = policyReplay(terms);
+      const first = await send();
+      expect(first).toMatchObject({
+        premiumMinor: '9007199254740993',
+        insuredValueMinor: '0',
+        validFrom: '2099-01-01T00:00:00.000Z',
+        validTo: '2099-12-31T00:00:00.000Z',
+      });
+      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: first });
+      await expect(send()).resolves.toEqual(first);
+    });
+
+    it('stores the proof once and rechecks visibility and scope on every replay', async () => {
+      const { h, key, claim, save, assertVisible, send } = policyReplay(POLICY);
 
       const first = await send();
       const stored = save.mock.calls[0]![5];
@@ -204,6 +253,11 @@ describe('InsuranceService', () => {
       await expect(send('AST_OTHER')).rejects.toThrow(RastaError);
       await expect(send(ASSET_ID, 'policy-submission-2')).rejects.toThrow(RastaError);
       await expect(send(ASSET_ID, key, 'ORG_OTHER')).rejects.toThrow(RastaError);
+
+      for (const field of ['premiumMinor', 'insuredValueMinor']) {
+        claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: { ...first, [field]: '0' } });
+        await expect(send()).rejects.toThrow('Insurance policy receipt could not be verified');
+      }
 
       claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: legacy });
       await expect(send()).rejects.toThrow('Insurance policy receipt could not be verified');
