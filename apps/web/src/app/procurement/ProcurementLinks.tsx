@@ -1,10 +1,19 @@
 import Link from 'next/link';
 import { Identifier } from '@/ui';
 import { contextHref } from '@/lib/page-context';
-import type { RfqSide } from '@/server/rfqs';
+import type { RfqDiscovery, RfqSide } from '@/server/rfqs';
 
-export function rfqHref(context: string, id: string, side: RfqSide): string {
-  return contextHref(context, `/procurement/discovery/${encodeURIComponent(id)}`, { side });
+export function rfqHref(
+  context: string,
+  id: string,
+  side: RfqSide,
+  { status, cursor }: { status?: RfqDiscovery['status']; cursor?: string } = {},
+): string {
+  return contextHref(context, `/procurement/discovery/${encodeURIComponent(id)}`, {
+    side,
+    status,
+    cursor,
+  });
 }
 
 export function AggregationLink({ id }: { id: string }): React.JSX.Element {

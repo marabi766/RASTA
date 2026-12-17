@@ -1,4 +1,7 @@
+import { RFQ_STATES } from '@rasta/contracts';
 import { notFound } from 'next/navigation';
+import { z } from 'zod';
+import { discoveryCursorSchema } from '@/server/rfq-links';
 import { canAccessQuotation, rfqEnabled } from '@/server/rfq-capability';
 import {
   discoveryLogin,
@@ -59,6 +62,17 @@ import { QuotationForm } from './QuotationForm';
 
 export const dynamic = 'force-dynamic';
 const COMPARE_PRICES = 'compare';
+const listStateSchema = z.object({
+  status: z.enum(RFQ_STATES).optional(),
+  cursor: discoveryCursorSchema.optional(),
+});
+type BuyerPanelHref = (
+  panel:
+    | { review: '1'; assess?: '1' }
+    | { evaluation: '1'; ranked?: string }
+    | { evaluation: typeof COMPARE_PRICES },
+) => string;
+
 export default async function RfqPage(props: {
   params: Promise<{ id: string }>;
   searchParams: Promise<Record<string, string | string[] | undefined>>;
@@ -84,6 +98,21 @@ export default async function RfqPage(props: {
         ? 'BUYER'
         : 'SUPPLIER'
       : (hint ?? 'BUYER');
+  // Only restore a tagged list for the resolved side. Disclosure choices and
+  // caller-provided destinations must never become part of the return link.
+  const origin = query.side === side ? listStateSchema.safeParse(query).data : undefined;
+  const backHref = discoveryHref(
+    pageContext(session),
+    side === 'BUYER' ? 'buyer' : 'supplier',
+    origin?.cursor,
+    origin?.status,
+  );
+  const buyerPanelHref: BuyerPanelHref = (panel) =>
+    pageHref(session, `/procurement/discovery/${encodeURIComponent(id)}`, {
+      side: 'BUYER',
+      ...origin,
+      ...panel,
+    });
   return (
     <AppShell
       key={actingScope(session)}
@@ -97,10 +126,7 @@ export default async function RfqPage(props: {
     >
       <PageHeader title="استعلام خرید" description="اطلاعات قابل دسترس استعلام" />
       <div className="mt-2">
-        <ButtonLink
-          tone="quiet"
-          href={discoveryHref(pageContext(session), side === 'BUYER' ? 'buyer' : 'supplier')}
-        >
+        <ButtonLink tone="quiet" href={backHref}>
           {side === 'BUYER' ? 'بازگشت به استعلام‌های سازمان' : 'بازگشت به دعوت‌های تأمین‌کننده'}
         </ButtonLink>
       </div>
@@ -138,6 +164,7 @@ export default async function RfqPage(props: {
                 query.evaluation === undefined &&
                 query.ranked === undefined ? (
                   await buyerQuotations({
+                    buyerPanelHref,
                     session,
                     rfq: result.data,
                     assess: query.side === 'BUYER' && query.assess === '1',
@@ -146,8 +173,7 @@ export default async function RfqPage(props: {
                 ) : (
                   <ButtonLink
                     href={
-                      pageHref(session, `/procurement/discovery/${encodeURIComponent(id)}`, {
-                        side: 'BUYER',
+                      buyerPanelHref({
                         review: '1',
                       }) + '#rfq-review'
                     }
@@ -171,6 +197,7 @@ export default async function RfqPage(props: {
                 query.review === undefined &&
                 query.assess === undefined ? (
                   await evaluationView({
+                    buyerPanelHref,
                     session,
                     rfq: result.data,
                     view: await fetchEvaluationView(session, result.data, query.ranked),
@@ -179,8 +206,7 @@ export default async function RfqPage(props: {
                 ) : (
                   <ButtonLink
                     href={
-                      pageHref(session, `/procurement/discovery/${encodeURIComponent(id)}`, {
-                        side: 'BUYER',
+                      buyerPanelHref({
                         evaluation: '1',
                       }) + '#rfq-evaluation'
                     }
@@ -246,11 +272,13 @@ async function compareRankedPrices(
 }
 
 async function evaluationView({
+  buyerPanelHref,
   session,
   rfq,
   view: { evaluation: result, quotation },
   compare,
 }: {
+  buyerPanelHref: BuyerPanelHref;
   session: WebSession;
   rfq: RfqDetail;
   view: Awaited<ReturnType<typeof fetchEvaluationView>>;
@@ -273,8 +301,7 @@ async function evaluationView({
   const bid = frozen && quotation?.kind === 'OK' ? quotation.data : undefined;
   function evaluationHref(quotationId?: string): string {
     return (
-      pageHref(session, `/procurement/discovery/${encodeURIComponent(rfq.id)}`, {
-        side: 'BUYER',
+      buyerPanelHref({
         evaluation: '1',
         ranked: quotationId === undefined ? undefined : rankedQuotationTag(rfq, quotationId),
       }) + (quotationId === undefined ? '#rfq-evaluation' : '#rfq-ranked-quotation')
@@ -300,8 +327,7 @@ async function evaluationView({
             <ButtonLink
               tone="quiet"
               href={
-                pageHref(session, `/procurement/discovery/${encodeURIComponent(rfq.id)}`, {
-                  side: 'BUYER',
+                buyerPanelHref({
                   evaluation: COMPARE_PRICES,
                 }) + '#rfq-evaluation'
               }
@@ -614,11 +640,13 @@ function QuotationComparison({
 }
 
 async function buyerQuotations({
+  buyerPanelHref,
   assess,
   session,
   rfq,
   result,
 }: {
+  buyerPanelHref: BuyerPanelHref;
   session: WebSession;
   rfq: RfqDetail;
   assess: boolean;
@@ -652,8 +680,7 @@ async function buyerQuotations({
       {eligible && !assess && (
         <ButtonLink
           href={
-            pageHref(session, `/procurement/discovery/${encodeURIComponent(rfq.id)}`, {
-              side: 'BUYER',
+            buyerPanelHref({
               review: '1',
               assess: '1',
             }) + '#rfq-review'

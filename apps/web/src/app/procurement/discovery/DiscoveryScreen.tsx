@@ -194,7 +194,10 @@ export function DiscoveryScreen({
                     <>
                       <Link
                         className="font-medium underline"
-                        href={rfqHref(context, row.id, view === 'supplier' ? 'SUPPLIER' : 'BUYER')}
+                        href={rfqHref(context, row.id, view === 'supplier' ? 'SUPPLIER' : 'BUYER', {
+                          status,
+                          cursor,
+                        })}
                       >
                         استعلام <Identifier>{row.id}</Identifier>
                       </Link>

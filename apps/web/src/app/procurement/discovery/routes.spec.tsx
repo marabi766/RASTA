@@ -182,6 +182,80 @@ const detail = (query: Query = {}) =>
 const list = (query: Query = {}) =>
   DiscoveryPage({ searchParams: Promise.resolve(query) }).then(renderToStaticMarkup);
 
+function linkQuery(html: string, path: string): Record<string, string> {
+  const href = [...html.matchAll(/href="([^"]+)"/g)]
+    .map(([, value]) => value!.replaceAll('&amp;', '&'))
+    .find((value) => value.startsWith(path + '?'));
+  expect(href).toBeDefined();
+  return Object.fromEntries(new URL(href!, 'http://web.test').searchParams);
+}
+
+it.each([
+  { view: 'buyer', side: 'BUYER', actor: buyer },
+  { view: 'supplier', side: 'SUPPLIER', actor: supplier },
+])(
+  'returns to the same filtered $view page using only the tagged list fields',
+  async ({ view, side, actor }) => {
+    session.mockResolvedValue(actor);
+    const ctx = pageContext(actor);
+    const path = '/procurement/discovery';
+    const fields = { status: 'PUBLISHED', cursor: 'RFQ-2+&review=1#test', ctx };
+    const origin = { view, ...fields };
+    answer({ items: [rfq], nextCursor: null });
+    const selected = linkQuery(await list(origin), path + '/' + rfq.id);
+    expect(selected).toEqual({ side, ...fields });
+    answer(rfq);
+    if (view === 'supplier') answerNoQuotation();
+    const html = await detail({
+      ...selected,
+      view: 'aggregations',
+      returnTo: '//foreign.test',
+      returnUrl: 'https://foreign.test/elsewhere',
+    });
+    expect(html).not.toMatch(/foreign\.test|sealed-marker/);
+    expect(linkQuery(html, path)).toEqual(origin);
+    if (view === 'supplier') expectSupplierDetailReads(1);
+    else expect(gateway).toHaveBeenCalledTimes(2);
+
+    let back = linkQuery(html, path);
+    if (view === 'buyer') {
+      const review = linkQuery(html, path + '/' + rfq.id);
+      expect(review).toEqual({ ...selected, review: '1' });
+      answer(rfq);
+      answer({ rfqId: rfq.id, count: 0, opened: false, items: [] });
+      back = linkQuery(await detail(review), path);
+      expect(back).toEqual(origin);
+    }
+    answer({ items: [rfq], nextCursor: null });
+    expect(await list(back)).toContain('product-marker');
+    const [url, init] = gateway.mock.calls.at(-1)!;
+    expect(String(url)).toBe(String(gateway.mock.calls[0]![0]));
+    expect(new Headers(init.headers).get('x-organization-id')).toBe(actor.organizationId);
+  },
+);
+
+it.each([
+  { status: 'UNKNOWN' },
+  { status: ['PUBLISHED', 'CLOSED'] },
+  { cursor: ['first', 'second'] },
+  { cursor: '  ' },
+  { cursor: 'x'.repeat(513) },
+  { side: undefined },
+  { ctx: undefined },
+])('drops malformed or unbound return state (%#) without hiding the RFQ', async (invalid) => {
+  const ctx = pageContext(buyer);
+  answer(rfq);
+  const html = await detail({ ctx, side: 'BUYER', status: 'PUBLISHED', cursor: 'old', ...invalid });
+  expect(html).toContain('product-marker');
+  expect(linkQuery(html, '/procurement/discovery')).toEqual({ view: 'buyer', ctx });
+  expect(linkQuery(html, '/procurement/discovery/RFQ-1')).toEqual({
+    side: 'BUYER',
+    review: '1',
+    ctx,
+  });
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
+
 it('retains only the tagged invitation target through login and reads as the signed-in supplier', async () => {
   session.mockResolvedValueOnce(null);
   const ctx = pageContext(supplier);
@@ -251,14 +325,19 @@ it('rechecks configured grants, links and detail reads on a pin switch within on
   const a = { ...buyer, accessToken };
   const b = { ...supplier, accessToken };
   session.mockResolvedValue(a);
-  const query = { ctx: pageContext(a), view: 'buyer', cursor: 'old' };
+  const query = { ctx: pageContext(a), view: 'buyer', status: 'PUBLISHED', cursor: 'old' };
   answer({ items: [rfq], nextCursor: null });
   const own = await list(query);
   expect(own).toContain('/procurement/discovery/aggregations/AGG-1');
-  expect(own).toContain('/procurement/discovery/RFQ-1?side=BUYER&amp;ctx=' + pageContext(a));
+  const savedLink = linkQuery(own, '/procurement/discovery/RFQ-1');
+  expect(savedLink).toEqual({
+    ctx: pageContext(a),
+    side: 'BUYER',
+    status: 'PUBLISHED',
+    cursor: 'old',
+  });
   expect(own).toContain('view=aggregations');
   expect(own).not.toContain('view=supplier');
-  const savedLink = { ctx: pageContext(a), side: 'BUYER' };
   answer(rfq);
   expect(await detail(savedLink)).toContain('/procurement/discovery/aggregations/AGG-1');
 
@@ -276,7 +355,10 @@ it('rechecks configured grants, links and detail reads on a pin switch within on
   answer(rfq);
   answerNoQuotation();
   const switched = await detail(savedLink);
-  expect(switched).toContain('view=supplier');
+  expect(linkQuery(switched, '/procurement/discovery')).toEqual({
+    view: 'supplier',
+    ctx: pageContext(b),
+  });
   expect(switched).toContain('product-marker');
   expect(switched).not.toMatch(/AGG-1|view=buyer|sealed-marker/);
   await expect(detail({ ...savedLink, ctx: pageContext(b) })).rejects.toThrow('not found');

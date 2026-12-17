@@ -62,12 +62,19 @@ it.each([
     );
     const select = (): HTMLSelectElement => screen.getByRole('combobox', { name: 'وضعیت استعلام' });
     const { rerender } = render(page());
+    const side = view === 'buyer' ? 'BUYER' : 'SUPPLIER';
+    expect(screen.getByRole('link', { name: /RFQ-11/ }).getAttribute('href')).toBe(
+      `/procurement/discovery/RFQ-11?side=${side}&status=${status}&ctx=${context}`,
+    );
     expect(select().value).toBe(status);
     expect(screen.getByRole('link', { name: 'صفحه بعد' }).getAttribute('href')).toBe(
       `${queue}&cursor=RFQ-11&ctx=${context}`,
     );
     fireEvent.change(select(), { target: { value: changed } });
     rerender(page('RFQ-11'));
+    expect(screen.getByRole('link', { name: /RFQ-10/ }).getAttribute('href')).toBe(
+      `/procurement/discovery/RFQ-10?side=${side}&status=${status}&cursor=RFQ-11&ctx=${context}`,
+    );
     expect(select().value).toBe(status);
     expect(screen.queryByRole('link', { name: 'صفحه بعد' })).toBeNull();
     expect(screen.getByRole('link', { name: 'از ابتدای فهرست' }).getAttribute('href')).toBe(
@@ -127,7 +134,7 @@ it('keeps the supplier path focusable and isolates long codes and precise Tehran
   expect(time.getAttribute('datetime')).toBe(deadline);
   const links = screen.getAllByRole('link');
   expect(links.slice(3).map((link) => link.getAttribute('href'))).toEqual([
-    '/procurement/discovery/RFQ-7?side=SUPPLIER&ctx=tenant-tag',
+    '/procurement/discovery/RFQ-7?side=SUPPLIER&cursor=old&ctx=tenant-tag',
     '/procurement/discovery?view=supplier&cursor=next&ctx=tenant-tag',
     '/procurement/discovery?view=supplier&ctx=tenant-tag',
   ]);
