@@ -70,6 +70,20 @@ function assertWindowContains(window: DemandAggregation, now: Date): void {
   throw RastaError.internal('Inconsistent demand aggregation window');
 }
 
+/** Cancellation preserves the entire window, including the settings it opened with. */
+function sameFrozenWindow(ready: DemandAggregation, after: DemandAggregation): boolean {
+  return (
+    after.windowHours === ready.windowHours &&
+    after.minQuantity === ready.minQuantity &&
+    after.shortfallPolicy === ready.shortfallPolicy &&
+    after.settingVersion === ready.settingVersion &&
+    after.openedAt.getTime() === ready.openedAt.getTime() &&
+    after.closesAt.getTime() === ready.closesAt.getTime() &&
+    after.closedAt?.getTime() === ready.closedAt?.getTime() &&
+    after.extensionCount === ready.extensionCount
+  );
+}
+
 /** Fresh and replayed cancellation receipts require the same recorded decision. */
 function matchesCancellation(
   row: DemandAggregation,
@@ -78,8 +92,13 @@ function matchesCancellation(
 ): boolean {
   return (
     row.status === 'CANCELLED' &&
+    row.openedAt instanceof Date &&
+    row.closesAt instanceof Date &&
     row.closedAt instanceof Date &&
     row.cancelledAt instanceof Date &&
+    row.openedAt < row.closesAt &&
+    row.closesAt <= row.closedAt &&
+    row.closedAt <= row.cancelledAt &&
     row.rfqId === null &&
     row.cancelledBy === userId &&
     row.cancelReason === dto.reason &&
@@ -419,8 +438,9 @@ export class DemandService {
         after.totalQuantity !== window.totalQuantity ||
         after.demandCount !== window.demandCount ||
         after.demandIdsSha256 !== digest ||
-        after.cancelledAt?.getTime() !== now.getTime() ||
-        !matchesCancellation(after, dto, actor.userId)
+        !matchesCancellation(after, dto, actor.userId) ||
+        !sameFrozenWindow(window, after) ||
+        after.cancelledAt?.getTime() !== now.getTime()
       ) {
         throw RastaError.internal('Inconsistent aggregation cancellation');
       }

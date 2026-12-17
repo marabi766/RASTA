@@ -1,4 +1,5 @@
 import { eventEnvelopeSchema } from '@rasta/contracts';
+import { DemandRepository } from '../src/demand/demand.repository';
 import { demandIdsDigest } from '../src/events/events';
 import { actor, buyer, client, key, startApi, TestClock, type ApiHarness } from './api-helpers';
 import { cleanup, newOrganizationId, newProductId } from './helpers';
@@ -106,6 +107,45 @@ describe('cancelling an aggregation', () => {
       ]);
     }
   });
+
+  it.each([{ minQuantity: 11 }, { closedAt: new Date(T0.getTime() + 13 * HOUR) }])(
+    'rolls back a changed cancellation reread %p and permits the same key to retry',
+    async (patch) => {
+      const { organizationId, as, aggregation } = await readyAggregation();
+      const admin = client(api, actor(organizationId, ['ORGANIZATION_ADMIN']));
+      const k = key();
+      const reason = 'private cancellation reason';
+      const cancel = () => admin.cancel(aggregation.id, aggregation.version, reason, k);
+      const repository = api.app.get(DemandRepository);
+      const read = repository.aggregationAfter.bind(repository);
+      const reread = jest
+        .spyOn(repository, 'aggregationAfter')
+        .mockImplementationOnce(async (...args) => {
+          const row = await read(...args);
+          return { ...row, ...patch };
+        });
+      try {
+        const failed = await cancel().expect(500);
+        expect(failed.body.code).toBe('INTERNAL_ERROR');
+        expect(failed.text).not.toContain(reason);
+        expect(reread).toHaveBeenCalledTimes(1);
+      } finally {
+        reread.mockRestore();
+      }
+
+      expect((await as.aggregation(aggregation.id).expect(200)).body).toEqual(aggregation);
+      expect(await events(organizationId, 'AGGREGATION_CANCELLED')).toEqual([]);
+      const result = await cancel().expect(200);
+      expect(result.body).toMatchObject({
+        status: 'CANCELLED',
+        version: aggregation.version + 1,
+        setting: aggregation.setting,
+        closedAt: aggregation.closedAt,
+      });
+      await cancel().expect(200, result.body);
+      expect(await events(organizationId, 'AGGREGATION_CANCELLED')).toHaveLength(1);
+    },
+  );
 
   it('is idempotent under its key, and a second cancellation is refused: one event', async () => {
     const { organizationId, aggregation } = await readyAggregation();

@@ -140,6 +140,11 @@ const cancelled = {
   cancelledBy: buyer.userId,
   cancelReason: cancel.reason,
 } as DemandAggregation;
+const invalidCancellationTimelines = [
+  { openedAt: issued.closesAt },
+  { closedAt: new Date(issued.closesAt.getTime() - 1) },
+  { closedAt: new Date(cancelled.cancelledAt!.getTime() + 1) },
+];
 
 async function startApp(
   profile: string | undefined,
@@ -503,6 +508,7 @@ const commands = [
       { version: 5 },
       { cancelledAt: null },
       { closedAt: null },
+      ...invalidCancellationTimelines,
       { status: 'READY' },
       { rfqId: issued.rfqId },
     ],
@@ -1170,6 +1176,15 @@ describe('cancellation under lock', () => {
     { totalQuantity: 13n },
     { demandCount: ready.demandCount + 1 },
     { demandIdsSha256: null },
+    { windowHours: 12 },
+    { minQuantity: 11 },
+    { shortfallPolicy: 'REFER' },
+    { settingVersion: null },
+    { openedAt: new Date(issued.openedAt.getTime() + 1) },
+    { closesAt: new Date(issued.closesAt.getTime() - 1) },
+    { closedAt: new Date(issued.closedAt.getTime() + 1) },
+    { closedAt: new Date(cancelled.cancelledAt!.getTime() + 1) },
+    { extensionCount: 1 },
     { cancelledBy: 'USR_2' },
     { cancelledAt: null },
     { cancelReason: 'other reason' },
@@ -1206,6 +1221,52 @@ describe('cancellation under lock', () => {
       expect(enqueue).not.toHaveBeenCalled();
       expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
       expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each(invalidCancellationTimelines)(
+    'rejects an impossible timeline even when both reads agree %p',
+    async (patch) => {
+      const { app, repo, enqueue, send, idempotencyKey, transaction } = await setup();
+      try {
+        repo.lockWindow.mockResolvedValue({ ...ready, ...patch });
+        repo.aggregationAfter.mockResolvedValue({ ...after, ...patch });
+        const response = await send().expect(500);
+        expect(response.body.code).toBe('INTERNAL_ERROR');
+        await expect(transaction.mock.results.at(-1)!.value).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+        });
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+        expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it('accepts cancellation at the instant an extended window actually ended', async () => {
+    const { app, repo, enqueue, send, idempotencyKey } = await setup();
+    try {
+      const extended = {
+        windowHours: 12,
+        extensionCount: 1,
+        settingVersion: null,
+        closedAt: cancelled.cancelledAt,
+      };
+      repo.lockWindow.mockResolvedValue({ ...ready, ...extended });
+      const row = { ...after, ...extended };
+      repo.aggregationAfter.mockResolvedValue({
+        ...row,
+        openedAt: new Date(row.openedAt),
+        closesAt: new Date(row.closesAt),
+        closedAt: new Date(extended.closedAt!),
+      });
+      await send().expect(200, toAggregationView(row, undefined));
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
     } finally {
       await app.close();
     }
