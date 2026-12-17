@@ -24,6 +24,23 @@ const selection = { kind: 'REVIEWED', sample: 'sampleA', window, offer: offers.s
 const command = { assetId: 'AST-A', idempotencyKey: 'sample-key', selection };
 const timeoutMs = 100;
 
+function gate(): { wait: Promise<void>; release: () => void } {
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { wait, release };
+}
+
+function delayRead(store: ReturnType<typeof attemptStore>, wait: Promise<void>): void {
+  const read = store.read.bind(store);
+  jest.spyOn(store, 'read').mockImplementationOnce(async (request) => {
+    const row = await read(request);
+    await wait;
+    return row;
+  });
+}
+
 function setup() {
   const findFirst = jest.fn().mockResolvedValue({ organizationId: 'ORG-A', status: 'ACTIVE' });
   const insurance = createInsuranceService(
@@ -40,12 +57,13 @@ function setup() {
   const acknowledge = provider.simulate.bind(provider);
   const simulate = jest.spyOn(provider, 'simulate');
   const lookup = jest.spyOn(provider, 'lookup');
-  const adapter = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, attemptStore());
+  const store = attemptStore();
+  const adapter = new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store);
   const issue = (input: unknown = command, context: Partial<RequestContext> = {}) =>
     runWithContext({ ...actor, ...context }, () => adapter.issue(input));
   const status = (input: unknown = command, context: Partial<RequestContext> = {}) =>
     runWithContext({ ...actor, ...context }, () => adapter.status(input));
-  return { issue, status, simulate, lookup, acknowledge, findFirst, insurance };
+  return { issue, status, simulate, lookup, acknowledge, findFirst, insurance, store };
 }
 
 async function timedOutSale() {
@@ -83,8 +101,109 @@ describe('isolated new-sale simulation', () => {
     expect(retry).toEqual(first);
     expect(await issue({ ...command, idempotencyKey: ' sample-key ' })).toEqual(first);
     expect(simulate.mock.calls).toEqual([[expect.stringMatching(/^[a-f0-9]{64}$/)]]);
-    expect(findFirst).toHaveBeenCalledTimes(3);
+    // Three callers check access on entry and disclosure, one also checks dispatch.
+    expect(findFirst).toHaveBeenCalledTimes(7);
     expect(await issue({ ...command, idempotencyKey: 'sample-other' })).not.toEqual(first);
+  });
+
+  it.each([
+    ['transfer', 404],
+    ['midnight', 422],
+    ['repricing', 422],
+  ] as const)('blocks dispatch after %s during a delayed claim', async (change, statusCode) => {
+    const { issue, status, store, simulate, lookup, findFirst, insurance } = setup();
+    const claim = store.claim.bind(store);
+    const delay = gate();
+    const claimed = gate();
+    jest.spyOn(store, 'claim').mockImplementationOnce(async (request) => {
+      const token = await claim(request);
+      claimed.release();
+      await delay.wait;
+      return token;
+    });
+    const attempt = issue();
+    await claimed.wait;
+    if (change === 'transfer') findFirst.mockResolvedValueOnce(null);
+    if (change === 'midnight') jest.setSystemTime(new Date(window.validFrom));
+    if (change === 'repricing') {
+      const current = offers.sampleA;
+      if (current.status !== 'AVAILABLE') throw new Error('Expected available fixture');
+      jest.spyOn(insurance, 'compareQuotes').mockResolvedValueOnce({
+        source: 'FIXTURE',
+        window,
+        offers: { ...offers, sampleA: { ...current, premiumMinor: '1' } },
+      });
+    }
+    delay.release();
+    await expect(attempt).rejects.toMatchObject({ status: statusCode });
+    jest.setSystemTime(now);
+    await expect(issue()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(status()).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(simulate).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('withholds a delayed provider result from both callers after transfer', async () => {
+    const { issue, simulate, acknowledge, findFirst } = setup();
+    const delay = gate();
+    let reference: string | undefined;
+    simulate.mockImplementationOnce(async (binding) => {
+      const reply = await acknowledge(binding);
+      reference = reply.reference;
+      await delay.wait;
+      return reply;
+    });
+    const calls = [issue(), issue()];
+    await jest.advanceTimersByTimeAsync(0);
+    expect(simulate).toHaveBeenCalledTimes(1);
+    findFirst.mockResolvedValue(null);
+    delay.release();
+    await Promise.all(calls.map((call) => expect(call).rejects.toMatchObject({ status: 404 })));
+    findFirst.mockResolvedValue({ organizationId: 'ORG-A', status: 'ACTIVE' });
+    await expect(issue()).resolves.toEqual({ status: 'SIMULATED', reference: `SIM-${reference}` });
+    expect(simulate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['read', 'lookup'] as const)(
+    'blocks late evidence after transfer during %s',
+    async (step) => {
+      const { issue, status, store, lookup, finish, findFirst, simulate } = await timedOutSale();
+      const receipt = await finish();
+      const delay = gate();
+      if (step === 'read') {
+        delayRead(store, delay.wait);
+      } else {
+        lookup.mockImplementationOnce(async () => {
+          await delay.wait;
+          return receipt;
+        });
+      }
+      const pending = status();
+      await jest.advanceTimersByTimeAsync(0);
+      findFirst.mockResolvedValueOnce(null);
+      delay.release();
+      await expect(pending).rejects.toMatchObject({ status: 404 });
+      expect(lookup).toHaveBeenCalledTimes(step === 'read' ? 0 : 1);
+      const original = { status: 'SIMULATED', reference: `SIM-${receipt.reference}` };
+      await expect(status()).resolves.toEqual(original);
+      await expect(issue()).resolves.toEqual(original);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('checks access after a delayed replay read', async () => {
+    const { issue, status, simulate, store, findFirst } = setup();
+    const original = await issue();
+    const delay = gate();
+    delayRead(store, delay.wait);
+    const replay = status();
+    await jest.advanceTimersByTimeAsync(0);
+    findFirst.mockResolvedValueOnce(null);
+    delay.release();
+    await expect(replay).rejects.toMatchObject({ status: 404 });
+    await expect(issue()).resolves.toEqual(original);
+    expect(simulate).toHaveBeenCalledTimes(1);
   });
 
   it('rechecks authorization before replay and separates the same key across tenants', async () => {
