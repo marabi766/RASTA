@@ -1,4 +1,5 @@
--- The orders the return scenarios act on (`e2e/returns.spec.ts`).
+-- Browser job fixtures for returns and a separate direct parts order below.
+-- The first transaction supplies the orders for `e2e/returns.spec.ts`.
 --
 -- Why rows and not routes: a return is asked only of a COMPLETED order, and an
 -- order completes only when economic-service settles it — the saga this job runs
@@ -90,5 +91,35 @@ JOIN "product" product ON product."id" = offer."product_id"
 -- Not ON CONFLICT: a second run's order is sealed, and the trigger refuses any line INSERT
 -- into it before a conflict is looked for (D-156, tg_order_line_admission).
 WHERE NOT EXISTS (SELECT 1 FROM "order_line" existing WHERE existing."id" = line.id);
+
+COMMIT;
+
+-- Independent order for orders.spec.ts in the same disposable no-Temporal job (ADR-039).
+-- Reverse the parties and use the demo catalogue's published hydraulic hose at v1.
+-- The hold reference satisfies ck_order_held_has_transaction only in marketplace.
+-- No wallet, economic transaction, workflow or settlement is created. Never reset a
+-- progressed order on rerun or try to insert another line into a sealed snapshot.
+BEGIN;
+
+INSERT INTO "order"
+  ("id", "organization_id", "supplier_organization_id", "placed_by", "status",
+   "total_amount_minor", "currency", "economic_transaction_id", "idempotency_key",
+   "correlation_id", "created_by", "updated_at")
+VALUES
+  ('ORD_01JE2ERECE1PT0000000000001', 'ORG-DEH-0002', 'ORG-DEH-0001', 'USR-SEED-DEHYARI2-ADMIN',
+   'FUNDS_HELD', 4800000, 'IRR', 'TXN_E2E_RECEIPT_ONLY', 'e2e-order-receipt',
+   'e2e-order-receipt', 'USR-SEED-DEHYARI2-ADMIN', now())
+ON CONFLICT ("id") DO NOTHING;
+
+INSERT INTO "order_line"
+  ("id", "organization_id", "order_id", "offer_id", "product_id", "unit_price_minor",
+   "quantity", "line_total_minor", "currency", "offer_version", "product_name")
+SELECT 'OLN_01JE2ERECE1PT0000000000001', 'ORG-DEH-0002', 'ORD_01JE2ERECE1PT0000000000001',
+       'OFR_SEED_HOSE_D1', 'PRD_SEED_HYDRAULIC_HOSE', 4800000, 1, 4800000, 'IRR', 1,
+       'شیلنگ هیدرولیک ماشین‌آلات سنگین'
+WHERE NOT EXISTS (
+  SELECT 1 FROM "order_line"
+  WHERE "organization_id" = 'ORG-DEH-0002' AND "order_id" = 'ORD_01JE2ERECE1PT0000000000001'
+);
 
 COMMIT;
