@@ -37,6 +37,83 @@ describe('notification dedupe window', () => {
     };
   }
 
+  function dedupeRepository(
+    db: DatabaseSync,
+    now: () => number,
+  ): { repository: NotificationRepository; create: jest.Mock } {
+    db.function('now', now);
+    db.exec(`
+      CREATE TABLE processed_event (event_id, consumer_name, PRIMARY KEY (event_id, consumer_name));
+      CREATE TABLE notification_dedupe (
+        dedupe_key TEXT PRIMARY KEY, organization_id, intent_id,
+        first_seen_at, last_seen_at, seen_count, expires_at
+      );
+    `);
+    const tx = {
+      notificationIntent: { create: jest.fn() },
+      $queryRaw(
+        strings: TemplateStringsArray,
+        ...values: (string | number | Date)[]
+      ): Record<string, SQLOutputValue>[] {
+        // Execute the repository SQL with SQLite timestamps in milliseconds.
+        const sql = strings
+          .join('?')
+          .replace("INTERVAL '24 hours'", String(dayMs))
+          .replace('GREATEST(', 'max(');
+        return db.prepare(sql).all(...values.map((v) => (v instanceof Date ? v.getTime() : v)));
+      },
+    };
+    const prisma = {
+      async transaction(work: (client: typeof tx) => Promise<unknown>): Promise<unknown> {
+        db.exec('BEGIN');
+        try {
+          const result = await work(tx);
+          db.exec('COMMIT');
+          return result;
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
+      },
+    } as unknown as PrismaService;
+    return { repository: new NotificationRepository(prisma), create: tx.notificationIntent.create };
+  }
+
+  it.each([
+    { state: 'active', elapsed: dayMs - 1 },
+    { state: 'expired', elapsed: dayMs + 1 },
+  ])(
+    'rejects a collision with another organization’s $state window and rolls back the marker',
+    async ({ elapsed }) => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        let transactionTime = start;
+        const { repository, create } = dedupeRepository(db, () => transactionTime);
+        const owner = intent('owner');
+        const incoming = { ...intent('collision'), organizationId: 'org-b' };
+        const window = db.prepare('SELECT * FROM notification_dedupe WHERE organization_id = ?');
+        const marker = db.prepare('SELECT event_id FROM processed_event WHERE event_id = ?');
+
+        await expect(repository.ingest(owner, 1)).resolves.toEqual({ kind: 'CREATED' });
+        const original = window.get(owner.organizationId);
+        expect(original).toMatchObject({ intent_id: owner.id, seen_count: 1 });
+        transactionTime += elapsed;
+
+        await expect(repository.ingest(incoming, 2)).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          message: 'Notification dedupe window did not match the incoming organization',
+        });
+        expect(window.get(owner.organizationId)).toEqual(original);
+        expect(window.get(incoming.organizationId)).toBeUndefined();
+        expect(marker.get(incoming.sourceEventId)).toBeUndefined();
+        expect(marker.get(owner.sourceEventId)).toBeDefined();
+        expect(create).toHaveBeenCalledTimes(1);
+      } finally {
+        db.close();
+      }
+    },
+  );
+
   it.each(['2000-01-01', '2050-01-01'])(
     'uses transaction time for inserts and reopens with the application clock at %s',
     async (applicationDate) => {
@@ -44,33 +121,7 @@ describe('notification dedupe window', () => {
       jest.useFakeTimers({ now: Date.parse(applicationDate) });
       try {
         let transactionTime = start;
-        db.function('now', () => transactionTime);
-        db.exec(`
-          CREATE TABLE processed_event (event_id, consumer_name, PRIMARY KEY (event_id, consumer_name));
-          CREATE TABLE notification_dedupe (
-            dedupe_key TEXT PRIMARY KEY, organization_id, intent_id,
-            first_seen_at, last_seen_at, seen_count, expires_at
-          );
-        `);
-        const tx = {
-          notificationIntent: { create: jest.fn() },
-          $queryRaw(
-            strings: TemplateStringsArray,
-            ...values: (string | number | Date)[]
-          ): Record<string, SQLOutputValue>[] {
-            // Execute the repository SQL with SQLite timestamps in milliseconds.
-            const sql = strings
-              .join('?')
-              .replace("INTERVAL '24 hours'", String(dayMs))
-              .replace('GREATEST(', 'max(');
-            return db.prepare(sql).all(...values.map((v) => (v instanceof Date ? v.getTime() : v)));
-          },
-        };
-        const prisma = {
-          transaction: (work: (client: typeof tx) => Promise<unknown>): Promise<unknown> =>
-            work(tx),
-        } as unknown as PrismaService;
-        const repository = new NotificationRepository(prisma);
+        const { repository, create } = dedupeRepository(db, () => transactionTime);
         const window = db.prepare('SELECT * FROM notification_dedupe WHERE organization_id = ?');
         const expiry = start + 2 * dayMs;
         await expect(repository.ingest(intent('first'), 2)).resolves.toEqual({ kind: 'CREATED' });
@@ -114,7 +165,7 @@ describe('notification dedupe window', () => {
           expires_at: expiry + 3 * dayMs,
           seen_count: 1,
         });
-        expect(tx.notificationIntent.create).toHaveBeenCalledTimes(2);
+        expect(create).toHaveBeenCalledTimes(2);
       } finally {
         jest.useRealTimers();
         db.close();
