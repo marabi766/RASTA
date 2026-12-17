@@ -569,11 +569,9 @@ it.each([
   expect(gateway).not.toHaveBeenCalled();
 });
 it('requests buyer RFQs and discards quotation data', async () => {
-  const request = reply({ items: [rfq], nextCursor: 'next' });
-  const result = await fetchRfqs(session, 'BUYER', 'cursor');
-  expect(String(request.mock.calls[0]?.[0])).toContain(
-    '/v1/rfqs?side=BUYER&limit=20&cursor=cursor',
-  );
+  const request = reply({ items: [rfq], nextCursor: null });
+  const result = await fetchRfqs(session, 'BUYER', 'RFQ-2');
+  expect(String(request.mock.calls[0]?.[0])).toContain('/v1/rfqs?side=BUYER&limit=20&cursor=RFQ-2');
   expect(result.kind).toBe('OK');
   expect(JSON.stringify(result)).not.toContain('secret');
 });
@@ -671,7 +669,7 @@ it('fails closed on inconsistent criteria or missing lifecycle timestamps', asyn
   }
 });
 
-describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ lifecycle', (side) => {
+describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ reads', (side) => {
   const reader =
     side === 'BUYER'
       ? session
@@ -680,6 +678,58 @@ describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ lifecycle', (side) => {
   const deadline = rfq.quotationClosingAt;
   const early = '2026-12-20T11:29:59.999+03:30';
   const late = '2026-12-20T08:01:00.000Z';
+
+  describe('discovery pagination', () => {
+    const full = Array.from({ length: 20 }, (_, index) => `RFQ-${30 - index}`);
+    const short = full.slice(0, -1);
+
+    it('withholds the entire first page and continuation for an unauthorized last row', async () => {
+      const unauthorized =
+        side === 'BUYER'
+          ? { organizationId: 'ORG-B' }
+          : { invitedSupplierOrganizationIds: ['ORG-A'] };
+      const items = short.map((id) => ({ ...rfq, organizationId, id }));
+      const last = { ...rfq, organizationId, id: 'RFQ-11', ...unauthorized };
+      reply({ items: [...items, last], nextCursor: last.id });
+      expect(await fetchRfqs(reader, side)).toStrictEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    });
+
+    it.each([
+      { ids: [], nextCursor: null },
+      { ids: short, nextCursor: null },
+      { ids: full, nextCursor: null },
+      { ids: full, nextCursor: 'RFQ-11' },
+    ])('accepts a consistent page %#', async ({ ids, nextCursor }) => {
+      reply({ items: ids.map((id) => ({ ...rfq, organizationId, id })), nextCursor });
+      const result = await fetchRfqs(reader, side, 'RFQ-31');
+      expect(result).toMatchObject({
+        kind: 'OK',
+        data: { items: ids.map((id) => ({ id })), nextCursor },
+      });
+      expect(JSON.stringify(result)).not.toContain('secret');
+    });
+
+    it.each([
+      { problem: 'oversized', ids: [...full, 'RFQ-10'], nextCursor: null },
+      { problem: 'duplicate', ids: ['RFQ-30', 'RFQ-29', 'RFQ-29'], nextCursor: null },
+      { problem: 'out of order', ids: ['RFQ-30', 'RFQ-28', 'RFQ-29'], nextCursor: null },
+      { problem: 'at cursor', ids: ['RFQ-31', 'RFQ-30'], nextCursor: null },
+      { problem: 'above cursor', ids: ['RFQ-32', 'RFQ-30'], nextCursor: null },
+      { problem: 'empty with continuation', ids: [], nextCursor: 'RFQ-11' },
+      { problem: 'short with continuation', ids: short, nextCursor: 'RFQ-12' },
+      { problem: 'continuation before last row', ids: full, nextCursor: 'RFQ-12' },
+      { problem: 'continuation past last row', ids: full, nextCursor: 'RFQ-10' },
+    ])('rejects $problem without returning data', async ({ ids, nextCursor }) => {
+      reply({ items: ids.map((id) => ({ ...rfq, organizationId, id })), nextCursor });
+      expect(await fetchRfqs(reader, side, 'RFQ-31')).toStrictEqual({
+        kind: 'MALFORMED',
+        correlationId: expect.any(String),
+      });
+    });
+  });
 
   it.each([
     ['2026-12-20T11:30:00.0001+03:30', 'OK'],
@@ -695,7 +745,7 @@ describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ lifecycle', (side) => {
         issuedAt,
         quotationClosingAt: '2026-12-20T08:00:00.0009Z',
       };
-      reply({ items: [{ ...rfq, organizationId, id: 'RFQ-2' }, row], nextCursor: 'private' });
+      reply({ items: [{ ...rfq, organizationId, id: 'RFQ-2' }, row], nextCursor: null });
       const page = await fetchRfqs(reader, side);
       expect(page.kind).toBe(kind);
       if (kind === 'MALFORMED') expect(page).not.toHaveProperty('data');
@@ -747,7 +797,13 @@ describe.each(['BUYER', 'SUPPLIER'] as const)('%s RFQ lifecycle', (side) => {
   ])('rejects unreachable $status v$version in detail and mixed pages', async (fields) => {
     expect((await readDetail(fields)).kind).toBe('MALFORMED');
     const row = { ...rfq, organizationId };
-    reply({ items: [row, { ...row, id: 'RFQ-2', ...fields }], nextCursor: 'private' });
+    reply({
+      items: [
+        { ...row, id: 'RFQ-2' },
+        { ...row, ...fields },
+      ],
+      nextCursor: null,
+    });
     expect(await fetchRfqs(reader, side)).toEqual({
       kind: 'MALFORMED',
       correlationId: expect.any(String),
@@ -829,8 +885,8 @@ it.each(['.', '..', 'AGG-1%2Fother', 'RFQ-1'])(
 );
 
 it('rejects mixed pages without returning a partial list or cursor', async () => {
-  const foreign = { id: 'RFQ-2', organizationId: 'ORG-B' };
-  reply({ items: [rfq, { ...rfq, ...foreign }], nextCursor: 'private' });
+  const foreign = { ...rfq, organizationId: 'ORG-B' };
+  reply({ items: [{ ...rfq, id: 'RFQ-2' }, foreign], nextCursor: null });
   expect(await fetchRfqs(session, 'BUYER')).toEqual({
     kind: 'MALFORMED',
     correlationId: expect.any(String),

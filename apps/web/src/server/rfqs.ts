@@ -137,9 +137,23 @@ export const rfqDetailSchema = summaryFields
 const detail = rfqDetailSchema.transform(project);
 export type RfqDetail = z.infer<typeof detail>;
 
-const page = z.object({ items: z.array(item), nextCursor: discoveryCursorSchema.nullable() });
+const RFQ_PAGE_LIMIT = 20;
+const page = z.object({
+  items: z.array(item).max(RFQ_PAGE_LIMIT),
+  nextCursor: discoveryCursorSchema.nullable(),
+});
 export type RfqDiscoveryPage = z.infer<typeof page>;
 export type RfqDiscovery = z.infer<typeof item>;
+
+function validRfqPage({ items, nextCursor }: RfqDiscoveryPage, cursor?: string): boolean {
+  let upperBound = cursor;
+  for (const { id } of items) {
+    if (upperBound !== undefined && id >= upperBound) return false;
+    upperBound = id;
+  }
+  // Only the service sees the lookahead row. A full page can still be terminal.
+  return nextCursor === null || (items.length === RFQ_PAGE_LIMIT && nextCursor === upperBound);
+}
 
 async function read<S extends z.ZodTypeAny>(
   session: WebSession,
@@ -188,7 +202,7 @@ export function fetchRfqs(
   side: RfqSide,
   cursor?: string,
 ): Promise<ReadResult<RfqDiscoveryPage>> {
-  const query = new URLSearchParams({ side, limit: '20' });
+  const query = new URLSearchParams({ side, limit: String(RFQ_PAGE_LIMIT) });
   if (cursor) query.set('cursor', cursor);
   return read(
     session,
@@ -196,7 +210,7 @@ export function fetchRfqs(
     page,
     side,
     (data, authorizeAndRedact) =>
-      data.nextCursor !== cursor && data.items.every(authorizeAndRedact),
+      validRfqPage(data, cursor) && data.items.every(authorizeAndRedact),
     'MALFORMED',
   );
 }
