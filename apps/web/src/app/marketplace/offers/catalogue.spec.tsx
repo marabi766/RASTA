@@ -86,22 +86,24 @@ const saved: SellerOffer = {
   supplierOrganizationId: 'ORG_A',
 };
 
-function prepareSearch(items: readonly (typeof first)[]): void {
+function prepareSearch(items?: readonly (typeof first)[]): void {
   jest.clearAllMocks();
   jest.mocked(currentSession).mockResolvedValue(seller);
   jest
     .mocked(callGateway)
     .mockReset()
     .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
-    .mockResolvedValueOnce(response({ simulated: true }))
-    .mockResolvedValueOnce(response({ items }));
+    .mockResolvedValueOnce(response({ simulated: true }));
+  if (items) jest.mocked(callGateway).mockResolvedValueOnce(response({ items }));
+}
+
+async function sellerPage(params: ReturnType<typeof boundQuery>): Promise<ReactNode> {
+  const page = await SellerOffersPage({ searchParams: Promise.resolve(params) });
+  return <>{(page.props as { children: ReactNode }).children}</>;
 }
 
 async function renderSearch(q: string): Promise<ReturnType<typeof render>> {
-  const page = await SellerOffersPage({
-    searchParams: Promise.resolve(boundQuery(seller, { q })),
-  });
-  return render(<>{(page.props as { children: ReactNode }).children}</>);
+  return render(await sellerPage(boundQuery(seller, { q })));
 }
 
 const exact = { ...first, id: 'PRD-BRAKE' };
@@ -152,6 +154,108 @@ function withSubmitter<T>(button: HTMLButtonElement, submit: () => T): T {
   }
 }
 
+function fillTerms(form: HTMLFormElement): void {
+  for (const [name, value] of Object.entries({
+    unitPriceMinor: price,
+    availableQuantity: '۴',
+    leadTimeDays: '۲',
+  })) {
+    fireEvent.change(form.querySelector(`input[name="${name}"]`)!, { target: { value } });
+  }
+}
+
+const parts = Array.from({ length: 26 }, (_, index) => ({
+  ...first,
+  id: 'PRD_' + (index + 1),
+  sku: 'PAD-' + (index + 1),
+}));
+
+function chooseLastDraft(): FormData {
+  const choices = screen.getAllByRole('radio');
+  expect(choices).toHaveLength(26);
+  const choice = screen.getByRole('radio', { name: /PAD-26/ });
+  expect(choice).toBe(choices[25]);
+  fireEvent.click(choice);
+  const draft = screen.getByRole<HTMLButtonElement>('button', { name: 'ذخیره پیش‌نویس' });
+  fillTerms(draft.form!);
+  expect(draft).toBeEnabled();
+  const fields = withSubmitter(draft, () => new FormData(draft.form!, draft));
+  expect(fields.getAll('productId')).toEqual(['PRD_26']);
+  return fields;
+}
+
+it('expands product results independently of offer filters and drafts the 26th part', async () => {
+  const filters = { q: 'لنت', status: 'DRAFT', offerQ: 'OIL' };
+  prepareSearch(parts.slice(0, 25));
+  const view = render(await sellerPage(boundQuery(seller, filters)));
+  const limit = screen.getByRole<HTMLSelectElement>('combobox', { name: 'تعداد نتایج' });
+  expect(limit).toHaveValue('25');
+  expect(Array.from(limit.options, (option) => option.text)).toEqual(['۲۵', '۵۰', '۱۰۰']);
+  fireEvent.change(limit, { target: { value: '50' } });
+  const params = Object.fromEntries(
+    Array.from(new FormData(limit.form!), ([name, value]) => [name, String(value)] as const),
+  );
+  expect(params).toEqual(boundQuery(seller, { ...filters, limit: '50' }));
+  prepareSearch(parts);
+  view.rerender(await sellerPage(params));
+  expect(screen.getByRole('combobox')).toHaveValue('50');
+  const calls = jest.mocked(callGateway).mock.calls;
+  expect(calls[0]![0].path).toBe('/v1/offers?status=DRAFT&q=OIL');
+  expect(calls[2]![0]).toMatchObject({
+    path: '/v1/products?' + new URLSearchParams({ q: filters.q, limit: '50' }),
+    credential: { organizationId: seller.organizationId },
+  });
+  const fields = chooseLastDraft();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+  const productId = 'PRD_26';
+  jest
+    .mocked(callGatewayWrite)
+    .mockResolvedValueOnce(response({ ...saved, productId, status: 'DRAFT' }));
+  await expect(submitSellerOffer({ kind: 'IDLE' }, fields)).rejects.toThrow('NEXT_REDIRECT');
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+  const [write] = jest.mocked(callGatewayWrite).mock.calls[0]!;
+  expect(write).toMatchObject({
+    method: 'POST',
+    path: '/v1/offers',
+    credential: { organizationId: seller.organizationId },
+    idempotencyKey: fields.get(SUBMISSION_FIELD),
+  });
+  expect(write.body).toEqual({ ...terms, productId, publish: false });
+});
+
+it('clears expanded results on a tenant switch and refuses the previous draft', async () => {
+  const params = boundQuery(seller, { q: 'لنت', limit: '100' });
+  prepareSearch(parts);
+  const view = render(await sellerPage(params));
+  expect(screen.getByRole('combobox')).toHaveValue('100');
+  const fields = chooseLastDraft();
+  const other = {
+    ...seller,
+    organizationId: 'ORG_B',
+    accessToken: actingAccessToken('ORG_B', ['SUPPLIER']),
+  };
+  prepareSearch();
+  jest.mocked(currentSession).mockResolvedValue(other);
+  view.rerender(await sellerPage(params));
+  expect(callGateway).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole('combobox')).toHaveValue('25');
+  expect(screen.queryByRole('radio')).toBeNull();
+  expect(screen.queryByDisplayValue('لنت')).toBeNull();
+  await expect(submitSellerOffer({ kind: 'IDLE' }, fields)).resolves.toEqual({ kind: 'STALE' });
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+});
+
+it.each([{ limit: '101' }, { limit: ['50', '100'] }])(
+  'does not dispatch an invalid or repeated product limit %#',
+  async ({ limit }) => {
+    prepareSearch();
+    render(await sellerPage(boundQuery(seller, { q: 'لنت', limit })));
+    expect(screen.getByText('تعداد نتایج معتبر نیست')).toBeInTheDocument();
+    expect(callGateway).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('radio')).toBeNull();
+  },
+);
+
 async function selectSecondPart() {
   prepareSearch([first, second]);
   const view = await renderSearch('لنت');
@@ -163,13 +267,7 @@ async function selectSecondPart() {
   expect(choice).toBeChecked();
   expect(screen.getByRole('radio', { name: /PAD-A/ })).not.toBeChecked();
   const form = submit.closest('form')!;
-  for (const [name, value] of Object.entries({
-    unitPriceMinor: price,
-    availableQuantity: '۴',
-    leadTimeDays: '۲',
-  })) {
-    fireEvent.change(form.querySelector(`input[name="${name}"]`)!, { target: { value } });
-  }
+  fillTerms(form);
   expect(submit).toBeEnabled();
   const fields = withSubmitter(submit, () => new FormData(form, submit));
   expect(fields.getAll('productId')).toEqual([second.id]);
