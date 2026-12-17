@@ -418,9 +418,15 @@ export class DemandRepository {
     organizationId: string,
     id: string,
   ): Promise<DemandRequest | null> {
-    await tx.$queryRaw`
-      SELECT 1 FROM demand_request WHERE organization_id = ${organizationId} AND id = ${id}
+    const locked = await tx.$queryRaw<Pick<DemandRequest, 'organizationId' | 'id'>[]>`
+      SELECT organization_id AS "organizationId", id FROM demand_request
+      WHERE organization_id = ${organizationId} AND id = ${id}
       FOR UPDATE`;
+    if (locked.length === 0) return null;
+    const row = locked[0];
+    if (locked.length !== 1 || row?.organizationId !== organizationId || row.id !== id) {
+      throw RastaError.optimisticLockFailed('DemandRequest', id);
+    }
     return tx.demandRequest.findFirst({ where: { organizationId, id } });
   }
 
