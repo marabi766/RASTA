@@ -296,14 +296,19 @@ export class PaymentReconciliationRepository {
 
   /**
    * Puts an open task back for the sweeper, due now, its attempts reset
-   * (`REQUEUED`). Not while a sweeper holds it. `escalated_at` stays, as
+   * (`REQUEUED`). Revoke the expired token here: until the next claim it
+   * would still pass the sweeper's ownership check. Keep `escalated_at` as
    * history. Returns the rows moved: 1, or 0 when it was not free.
    */
-  async requeue(tx: ExtendedPrismaClient, task: { id: string; organizationId: string }) {
+  async requeue(
+    tx: ExtendedPrismaClient,
+    task: { id: string; organizationId: string },
+  ): Promise<number> {
     return runUnscoped('a guarded write names the task and its tenant', () =>
       tx.$executeRawUnsafe(
         `UPDATE payment_reconciliation_task
             SET status = 'PENDING', attempts = 0, next_attempt_at = date_trunc('milliseconds', now() AT TIME ZONE 'UTC'),
+                lease_until = NULL, lease_token = NULL,
                 last_outcome = 'REQUEUED', updated_at = (now() AT TIME ZONE 'UTC')
           WHERE organization_id = $1 AND id = $2 AND status IN ('PENDING', 'ESCALATED')
             AND (lease_until IS NULL OR lease_until <= (now() AT TIME ZONE 'UTC'))`,
