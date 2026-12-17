@@ -1356,7 +1356,7 @@ describe.each(['read', 'list', 'issueReplay'] as const)('unlocked RFQ %s', (acti
       const findMany = jest.fn(async () => {
         if (!fetched) return [];
         if (source === 'expired') age = 30_001;
-        return [{ supplierOrganizationId: supplier, status }];
+        return [{ organizationId: buyer, rfqId, supplierOrganizationId: supplier, status }];
       });
       Object.assign(tx, { quotation: { findMany } });
       const real = new RfqRepository(app.get(PrismaService));
@@ -1371,7 +1371,7 @@ describe.each(['read', 'list', 'issueReplay'] as const)('unlocked RFQ %s', (acti
       expect(fetched).toBe(true);
       expect(findMany).toHaveBeenLastCalledWith({
         where: { organizationId: buyer, rfqId: list ? { in: [rfqId] } : rfqId },
-        select: { supplierOrganizationId: true },
+        select: { organizationId: true, rfqId: true, supplierOrganizationId: true },
       });
       if (source === 'unrelated') {
         expect(list ? response.body.items[0] : response.body).toMatchObject({
