@@ -53,11 +53,15 @@ class SilentlyRefusingProvider implements PaymentProvider {
     paymentIntentId,
     providerReference,
     idempotencyKey,
+    amountMinor,
+    currency,
   }: RefundRequest): Promise<RefundResult> {
     return {
       paymentIntentId,
       providerReference,
       idempotencyKey,
+      amountMinor,
+      currency,
       outcome: this.refuse === 'refund' ? 'FAILED' : 'REFUNDED',
       simulated: true,
     };
@@ -69,9 +73,7 @@ class SilentlyRefusingProvider implements PaymentProvider {
 
   async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     return {
-      paymentIntentId: query.paymentIntentId,
-      providerReference: query.providerReference,
-      idempotencyKey: query.idempotencyKey,
+      ...query,
       refund: 'UNKNOWN',
       authoritative: false,
       simulated: true,
@@ -99,11 +101,15 @@ class LiveProvider implements PaymentProvider {
     paymentIntentId,
     providerReference,
     idempotencyKey,
+    amountMinor,
+    currency,
   }: RefundRequest): Promise<RefundResult> {
     return {
       paymentIntentId,
       providerReference,
       idempotencyKey,
+      amountMinor,
+      currency,
       outcome: 'REFUNDED',
       simulated: false,
     };
@@ -113,9 +119,7 @@ class LiveProvider implements PaymentProvider {
   }
   async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     return {
-      paymentIntentId: query.paymentIntentId,
-      providerReference: query.providerReference,
-      idempotencyKey: query.idempotencyKey,
+      ...query,
       refund: 'UNKNOWN',
       authoritative: false,
       simulated: false,

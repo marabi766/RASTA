@@ -4,11 +4,13 @@ import type { RefundRequest, RefundResult } from '../src/payment/provider';
 export function declinedRefund(
   failureCode: string,
 ): (request: RefundRequest) => Promise<RefundResult> {
-  return async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+  return async ({ paymentIntentId, providerReference, idempotencyKey, amountMinor, currency }) => ({
     outcome: 'FAILED',
     paymentIntentId,
     providerReference,
     idempotencyKey,
+    amountMinor,
+    currency,
     failureCode,
     simulated: true,
   });

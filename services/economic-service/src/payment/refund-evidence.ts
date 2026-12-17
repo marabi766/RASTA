@@ -1,6 +1,7 @@
 import { z } from 'zod';
+import { currencySchema, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { MOCK_DIRECTIVE_CODES } from './mock.provider';
-import type { RefundStatusResult } from './provider';
+import type { RefundStatusQuery, RefundStatusResult } from './provider';
 
 // ALREADY_REFUNDED says a different attempt returned the money. It proves
 // neither a safe decline nor a successful refund for this key (ADR-064).
@@ -10,7 +11,22 @@ const evidence = {
   paymentIntentId: z.string().min(1),
   providerReference: z.string().regex(/^\S+$/),
   idempotencyKey: z.string().min(1),
+  amountMinor: z.bigint().positive().max(MAX_AMOUNT_MINOR),
+  currency: currencySchema,
 };
+
+export function matchesRefundAttempt(
+  reply: RefundStatusQuery,
+  expected: RefundStatusQuery,
+): boolean {
+  return (
+    reply.paymentIntentId === expected.paymentIntentId &&
+    reply.providerReference === expected.providerReference &&
+    reply.idempotencyKey === expected.idempotencyKey &&
+    reply.amountMinor === expected.amountMinor &&
+    reply.currency === expected.currency
+  );
+}
 
 export const simulatedRefund = z
   .discriminatedUnion('outcome', [

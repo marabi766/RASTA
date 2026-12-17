@@ -20,8 +20,10 @@ function refundAttempt({
   paymentIntentId,
   providerReference,
   idempotencyKey,
+  amountMinor,
+  currency,
 }: RefundStatusQuery): RefundStatusQuery {
-  return { paymentIntentId, providerReference, idempotencyKey };
+  return { paymentIntentId, providerReference, idempotencyKey, amountMinor, currency };
 }
 
 type CaptureTerms = Pick<CaptureRequest, 'paymentIntentId' | 'amountMinor' | 'currency'>;
@@ -299,21 +301,12 @@ export class MockPaymentProvider implements PaymentProvider {
    * it has no record of is `UNKNOWN`, never `NOT_FOUND`: see
    * {@link authoritativeAbsence}.
    */
-  async getRefundStatus(
-    query: RefundStatusQuery & Partial<CaptureTerms>,
-  ): Promise<RefundStatusResult> {
+  async getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     await this.delay();
     const payment = this.states.get(query.providerReference);
-    // Reconciliation supplies both terms. Identifier-only queries can still
-    // inspect an attempt, but cannot override either recorded term.
-    const result =
-      payment &&
-      'refunds' in payment &&
-      payment.paymentIntentId === query.paymentIntentId &&
-      (!('amountMinor' in query) || query.amountMinor === payment.amountMinor) &&
-      (!('currency' in query) || query.currency === payment.currency)
-        ? payment.refunds.get(query.idempotencyKey)
-        : undefined;
+    const result = matchesCapture(payment, query)
+      ? payment.refunds.get(query.idempotencyKey)
+      : undefined;
     if (!result) {
       return { ...refundAttempt(query), refund: 'UNKNOWN', authoritative: false, simulated: true };
     }

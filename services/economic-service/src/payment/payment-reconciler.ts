@@ -16,7 +16,7 @@ import type { PaymentIntent } from '../generated/prisma';
 import { isMockReference } from './mock.provider';
 import { matchesPaymentWallet, matchesSimulatedProvider, sameRefundTarget } from './payment-replay';
 import type { PaymentProvider } from './provider';
-import { simulatedRefundStatus } from './refund-evidence';
+import { matchesRefundAttempt, simulatedRefundStatus } from './refund-evidence';
 import {
   CAPTURED_NOT_CREDITED,
   PaymentService,
@@ -239,26 +239,18 @@ export class PaymentReconciler {
     intent: PaymentIntent,
     providerReference: string,
   ): Promise<ProviderRefundAnswer | 'PROVIDER_MISMATCH'> {
-    const paymentIntentId = intent.id;
-    const idempotencyKey = attemptKeyOf(intent, task.kind);
+    const expected = {
+      paymentIntentId: intent.id,
+      providerReference,
+      idempotencyKey: attemptKeyOf(intent, task.kind),
+      amountMinor: intent.amountMinor,
+      currency: intent.currency,
+    };
     try {
-      const said = await workerOperation(() =>
-        this.provider.getRefundStatus({
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
-          amountMinor: intent.amountMinor,
-          currency: intent.currency,
-        }),
-      );
+      const said = await workerOperation(() => this.provider.getRefundStatus({ ...expected }));
       assertWorkerActive();
       const reply = simulatedRefundStatus.safeParse(said);
-      if (
-        !reply.success ||
-        reply.data.paymentIntentId !== paymentIntentId ||
-        reply.data.providerReference !== providerReference ||
-        reply.data.idempotencyKey !== idempotencyKey
-      ) {
+      if (!reply.success || !matchesRefundAttempt(reply.data, expected)) {
         return 'PROVIDER_MISMATCH';
       }
       // "Never received" is evidence only from a provider that declares it

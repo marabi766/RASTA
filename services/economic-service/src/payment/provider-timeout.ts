@@ -7,7 +7,7 @@ import type {
   ProviderPaymentStatus,
   RefundRequest,
   RefundResult,
-  RefundStatusLookup,
+  RefundStatusQuery,
   RefundStatusResult,
 } from './provider';
 
@@ -74,7 +74,7 @@ export class TimedPaymentProvider implements PaymentProvider {
     return this.inner.getStatus(providerReference);
   }
 
-  getRefundStatus(query: RefundStatusLookup): Promise<RefundStatusResult> {
+  getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult> {
     return this.within('getRefundStatus', () => this.inner.getRefundStatus(query));
   }
 

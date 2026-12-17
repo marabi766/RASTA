@@ -443,6 +443,8 @@ describe('refund', () => {
         paymentIntentId: first.paymentIntentId,
         providerReference,
         idempotencyKey: first.idempotencyKey,
+        amountMinor: first.amountMinor,
+        currency: first.currency,
         simulated: true,
       });
 
@@ -457,6 +459,8 @@ describe('refund', () => {
       expect(declined).toEqual({
         paymentIntentId: second.paymentIntentId,
         idempotencyKey: second.idempotencyKey,
+        amountMinor: second.amountMinor,
+        currency: second.currency,
         outcome: 'FAILED',
         failureCode: ALREADY_REFUNDED,
         providerReference,
@@ -535,6 +539,8 @@ describe('refund', () => {
       paymentIntentId: request.paymentIntentId,
       providerReference: request.providerReference,
       idempotencyKey: request.idempotencyKey,
+      amountMinor: request.amountMinor,
+      currency: request.currency,
       simulated: true,
       outcome: 'FAILED',
       failureCode: 'NOT_PERMITTED',
@@ -718,6 +724,8 @@ describe('getRefundStatus', () => {
     paymentIntentId: id,
     providerReference,
     idempotencyKey,
+    amountMinor: 1000n,
+    currency: 'IRR',
   });
 
   it('declares that it cannot vouch for an absence', () => {

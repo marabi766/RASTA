@@ -55,9 +55,11 @@ const reasons: Partial<Record<(typeof states)[number], string>> = {
   AUTHORIZED: CAPTURED_NOT_CREDITED,
 };
 
+const defaultTerms = { amountMinor: 2500n, currency: 'IRR' };
+
 // Only the intent survives between requests. A purged claim accepts the insert
 // immediately. An expired one collides first, then the real store reclaims it.
-function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
+function retry(claim: 'expired' | 'purged', status: (typeof states)[number], terms = defaultTerms) {
   const intent = {
     id: 'sample-intent',
     ...(status === 'AUTHORIZED' || status === 'CAPTURED'
@@ -69,11 +71,10 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     createdBy: creator.userId,
     createdByIssuer: creator.issuer ?? null,
     createdBySubject: creator.subject ?? null,
-    amountMinor: 2500n,
-    currency: 'IRR',
+    ...terms,
     provider: 'mock',
     simulated: true,
-    requestHash: topUpRequestHash(walletId, 2500n, 'IRR'),
+    requestHash: topUpRequestHash(walletId, terms.amountMinor, terms.currency),
     status,
     refundedAt: null,
     transactionId: status === 'CAPTURED' ? 'sample-transaction' : null,
@@ -94,7 +95,7 @@ function retry(claim: 'expired' | 'purged', status: (typeof states)[number]) {
     ledgerAccountId: 'sample-account',
     organizationId,
     status: 'ACTIVE',
-    currency: 'IRR',
+    currency: terms.currency,
     ...balances,
   };
   const tx = {
@@ -687,17 +688,19 @@ const simulated = { simulated: true, providerReference: 'mock_sample-intent' };
 
 const operatorAttempt = {
   ...simulated,
+  ...defaultTerms,
   paymentIntentId: 'sample-intent',
   idempotencyKey: key + ':refund',
 };
 
-function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
-  const f = retry('purged', 'CAPTURED');
+function refundRetry(outcome: 'REFUNDED' | 'FAILED', terms = defaultTerms) {
+  const f = retry('purged', 'CAPTURED', terms);
   Object.assign(f.intent, simulated);
   const controller = new PaymentController(f.payments, f.store);
   const keys = f.tx.idempotencyKey;
   const row = retainClaim(keys);
-  const before = { ...balances, ledgerBalanceMinor: 2510n, availableBalanceMinor: 2510n };
+  const balance = terms.amountMinor + 10n;
+  const before = { ...balances, ledgerBalanceMinor: balance, availableBalanceMinor: balance };
   const after = { ...balances, ledgerBalanceMinor: 10n, availableBalanceMinor: 10n };
   Object.assign(f.wallet, before);
   const hold = { id: 'sample-hold', currency: f.wallet.currency };
@@ -716,7 +719,7 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
     amountMinor: f.intent.amountMinor,
     balances: before,
   });
-  f.provider.refund.mockResolvedValue({ ...operatorAttempt, outcome });
+  f.provider.refund.mockResolvedValue({ ...operatorAttempt, ...terms, outcome });
   f.ledger.reverse.mockResolvedValue({ id: f.reversal.id });
   const request = (actor = creator, reason = 'sample refund') =>
     runWithContext({ ...actor, roles: ['SYSTEM_ADMIN'] }, () =>
@@ -1000,10 +1003,15 @@ it('rejects a cached success when the mock actually refused this refund attempt'
 
 function refundReply(reply: unknown) {
   const bindReference = topUpReply(reply);
-  return async ({ paymentIntentId, idempotencyKey }: RefundRequest): Promise<unknown> => {
+  return async ({
+    paymentIntentId,
+    idempotencyKey,
+    amountMinor,
+    currency,
+  }: RefundRequest): Promise<unknown> => {
     const bound = await bindReference({ paymentIntentId });
     return bound && typeof bound === 'object'
-      ? { paymentIntentId, idempotencyKey, ...bound }
+      ? { paymentIntentId, idempotencyKey, amountMinor, currency, ...bound }
       : bound;
   };
 }
@@ -1044,6 +1052,16 @@ function expectUnresolved(
 
 describe.each([
   ...(['REFUNDED', 'FAILED'] as const).flatMap((outcome) => [
+    {
+      label: 'missing amount for ' + outcome,
+      reply: { ...simulated, outcome, amountMinor: undefined },
+    },
+    {
+      label: 'missing currency for ' + outcome,
+      reply: { ...simulated, outcome, currency: undefined },
+    },
+    { label: 'crossed amount for ' + outcome, reply: { ...simulated, outcome, amountMinor: 100n } },
+    { label: 'crossed currency for ' + outcome, reply: { ...simulated, outcome, currency: 'USD' } },
     {
       label: 'crossed attempt key for ' + outcome,
       reply: { ...simulated, outcome, idempotencyKey: 'other-attempt' },
@@ -1231,8 +1249,8 @@ it('closes a returned capture without credit on explicit simulated success', asy
   expect(f.credit).not.toHaveBeenCalled();
 });
 
-function recovery(kind: ClaimedTask['kind'] = 'REFUND') {
-  const f = refundRetry('REFUNDED');
+function recovery(kind: ClaimedTask['kind'] = 'REFUND', terms = defaultTerms) {
+  const f = refundRetry('REFUNDED', terms);
   f.intent.failureReason = REFUND_UNKNOWN;
   if (kind === 'UNCREDITED_REFUND') {
     f.intent.status = 'AUTHORIZED';
@@ -1267,7 +1285,7 @@ function recovery(kind: ClaimedTask['kind'] = 'REFUND') {
     idempotencyKey: kind === 'REFUND' ? `${key}:refund` : `${key}:uncredited`,
   };
   const query = { ...attempt, amountMinor: f.intent.amountMinor, currency: f.intent.currency };
-  const confirmed = { ...attempt, refund: 'REFUNDED', authoritative: true, simulated: true };
+  const confirmed = { ...query, refund: 'REFUNDED', authoritative: true, simulated: true };
   const getRefundStatus = jest.fn().mockResolvedValue(confirmed);
   const reconciler = new PaymentReconciler(
     f.prisma,
@@ -1293,6 +1311,87 @@ function recovery(kind: ClaimedTask['kind'] = 'REFUND') {
   };
   return { ...f, run, escalated, getRefundStatus, query, confirmed, task, ownership, tasks };
 }
+
+const originalTerms = { amountMinor: 100n, currency: 'IRR' };
+
+async function recordedRefund() {
+  const mock = new MockPaymentProvider();
+  const original = {
+    paymentIntentId: operatorAttempt.paymentIntentId,
+    providerReference: operatorAttempt.providerReference,
+    idempotencyKey: operatorAttempt.idempotencyKey,
+    ...originalTerms,
+    reason: 'sample refund',
+  };
+  await mock.capture({ ...original, idempotencyKey: key });
+  const reply = await mock.refund(original);
+  const status = await mock.getRefundStatus(original);
+  expect(reply.outcome).toBe('REFUNDED');
+  expect(status).toMatchObject({ refund: 'REFUNDED', authoritative: true });
+  return { mock, original, reply, status };
+}
+
+it('accepts a genuine retry for the same terms with one hold release and reversal', async () => {
+  const { mock } = await recordedRefund();
+  const f = refundRetry('REFUNDED', originalTerms);
+  f.provider.refund.mockImplementation(mock.refund.bind(mock));
+  const result = await f.request();
+  expect(result).toMatchObject({ amountMinor: '100', simulated: true });
+  await expect(f.request()).resolves.toStrictEqual(result);
+  f.once();
+});
+
+it('reconciles an exact retry from the original mock record', async () => {
+  const { mock } = await recordedRefund();
+  const f = recovery('REFUND', originalTerms);
+  f.getRefundStatus.mockImplementation(mock.getRefundStatus.bind(mock));
+  await expect(f.run()).resolves.toBe('resolved_refunded');
+  expect(f.release).toHaveBeenCalledTimes(1);
+  expect(f.ledger.reverse).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the hold if the adapter rewrites the requested amount before replying', async () => {
+  const { reply } = await recordedRefund();
+  const f = refundRetry('REFUNDED');
+  f.provider.refund.mockImplementation(async (request: RefundRequest) => {
+    request.amountMinor = reply.amountMinor;
+    return reply;
+  });
+  await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  expectUnresolved(f, 'REFUND');
+  expect(f.release).not.toHaveBeenCalled();
+});
+
+describe.each([
+  { amountMinor: 200n, currency: 'IRR' },
+  { amountMinor: 100n, currency: 'USD' },
+  { amountMinor: 200n, currency: 'USD' },
+])('replayed 100 IRR refund against changed terms %#', (terms) => {
+  it('keeps the operator hold on a genuine reply for different terms', async () => {
+    const { reply } = await recordedRefund();
+    const f = refundRetry('REFUNDED', terms);
+    f.provider.refund.mockResolvedValue(reply);
+    await expect(f.request()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(f.provider.refund).toHaveBeenCalledWith(expect.objectContaining(terms));
+    expect(f.intent.failureReason).toBe(REFUND_UNKNOWN);
+    expectUnresolved(f, 'REFUND');
+    expect(f.release).not.toHaveBeenCalled();
+  });
+
+  it('escalates a genuine status for different terms and preserves genuine retries', async () => {
+    const { mock, original, reply, status } = await recordedRefund();
+    const f = recovery('REFUND', terms);
+    await expect(mock.getRefundStatus(f.query)).resolves.toMatchObject({
+      refund: 'UNKNOWN',
+      authoritative: false,
+    });
+    f.getRefundStatus.mockResolvedValue(status);
+    await f.escalated('PROVIDER_MISMATCH');
+    expect(f.getRefundStatus).toHaveBeenCalledWith(f.query);
+    await expect(mock.refund(original)).resolves.toEqual(reply);
+    await expect(mock.getRefundStatus(original)).resolves.toEqual(status);
+  });
+});
 
 describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (kind) => {
   it.each([null, 'mock_other'])(
@@ -1362,6 +1461,11 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (ki
   });
 
   it.each([
+    { refund: 'REFUNDED', amountMinor: undefined },
+    { refund: 'DECLINED', currency: undefined },
+    { refund: 'DECLINED', amountMinor: 100n },
+    { refund: 'NOT_FOUND', currency: 'USD' },
+    { refund: 'NOT_FOUND', amountMinor: 100n },
     { refund: 'REFUNDED', idempotencyKey: otherKey },
     { refund: 'DECLINED', idempotencyKey: otherKey },
     { refund: 'NOT_FOUND', idempotencyKey: otherKey },
@@ -1370,7 +1474,7 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (ki
     { refund: 'NOT_FOUND', providerReference: undefined },
     { refund: 'REFUNDED', paymentIntentId: 'other-intent' },
     { refund: 'DECLINED', providerReference: 'other-reference' },
-  ])('leaves an unbound reply unresolved (%j)', async (change) => {
+  ])('leaves an unbound reply unresolved %#', async (change) => {
     const f = recovery(kind);
     f.getRefundStatus.mockResolvedValue({ ...f.confirmed, ...change });
     await f.escalated('PROVIDER_MISMATCH');
@@ -1394,14 +1498,17 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s status binding', (ki
     await f.escalated('PROVIDER_MISMATCH');
   });
 
-  it('keeps the original attempt even if the provider rewrites its query', async () => {
-    const f = recovery(kind);
-    f.getRefundStatus.mockImplementation(async (query: typeof f.query) => {
-      query.idempotencyKey = otherKey;
-      return { ...f.confirmed, idempotencyKey: query.idempotencyKey };
-    });
-    await f.escalated('PROVIDER_MISMATCH');
-  });
+  it.each([{ idempotencyKey: otherKey }, { amountMinor: 100n }])(
+    'keeps the original attempt even if the provider rewrites its query %#',
+    async (change) => {
+      const f = recovery(kind);
+      f.getRefundStatus.mockImplementation(async (query: typeof f.query) => {
+        Object.assign(query, change);
+        return { ...f.confirmed, ...query };
+      });
+      await f.escalated('PROVIDER_MISMATCH');
+    },
+  );
 
   it.each([
     [{ refund: 'REFUNDED' }, 'REFUNDED', 'resolved_refunded'],

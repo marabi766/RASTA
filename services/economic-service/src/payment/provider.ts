@@ -70,12 +70,10 @@ export interface CaptureResult {
 }
 
 export interface RefundRequest extends RefundStatusQuery {
-  amountMinor: bigint;
-  currency: string;
   reason: string;
 }
 
-/** Both outcomes must echo all three identifiers of the original attempt (ADR-064). */
+/** Both outcomes must echo the attempt identifiers and capture terms (ADR-064). */
 export interface RefundResult extends RefundStatusQuery {
   outcome: 'REFUNDED' | 'FAILED';
   failureCode?: string;
@@ -96,14 +94,13 @@ export interface RefundStatusQuery {
   paymentIntentId: string;
   providerReference: string;
   idempotencyKey: string;
+  amountMinor: bigint;
+  currency: string;
 }
 
-/** Reconciliation must check the full capture. Only the identifiers belong in the reply. */
-export type RefundStatusLookup = RefundStatusQuery & Pick<RefundRequest, 'amountMinor' | 'currency'>;
-
 /**
- * The provider's own record of one refund attempt. All three identifiers
- * must match the query exactly before a status can settle that attempt.
+ * The provider's own record of one refund attempt. Identifiers and capture
+ * terms must match the query exactly before a status can settle that attempt.
  *
  * `NOT_FOUND` means the provider never received the attempt. It is acted on
  * **only** when `authoritative` is true **and** the provider declares
@@ -147,5 +144,5 @@ export interface PaymentProvider {
   capture(request: CaptureRequest): Promise<CaptureResult>;
   refund(request: RefundRequest): Promise<RefundResult>;
   getStatus(providerReference: string): Promise<ProviderPaymentStatus>;
-  getRefundStatus(query: RefundStatusLookup): Promise<RefundStatusResult>;
+  getRefundStatus(query: RefundStatusQuery): Promise<RefundStatusResult>;
 }

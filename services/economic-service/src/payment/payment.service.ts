@@ -33,7 +33,7 @@ import {
   UNSUPPORTED,
 } from './mock.provider';
 import type { PaymentProvider, RefundRequest } from './provider';
-import { simulatedRefund } from './refund-evidence';
+import { matchesRefundAttempt, simulatedRefund } from './refund-evidence';
 import {
   assertTopUpCreator,
   captureEvidence,
@@ -663,15 +663,9 @@ export class PaymentService {
   }
 
   private async requestRefund(request: RefundRequest): Promise<ConfirmedRefund> {
-    // Snapshot the attempt before handing the mutable request to the adapter.
-    const { paymentIntentId, providerReference, idempotencyKey } = request;
-    const reply = simulatedRefund.safeParse(await this.provider.refund(request));
-    if (
-      !reply.success ||
-      reply.data.paymentIntentId !== paymentIntentId ||
-      reply.data.providerReference !== providerReference ||
-      reply.data.idempotencyKey !== idempotencyKey
-    ) {
+    // Keep the original terms private from mutations by the adapter.
+    const reply = simulatedRefund.safeParse(await this.provider.refund({ ...request }));
+    if (!reply.success || !matchesRefundAttempt(reply.data, request)) {
       throw RastaError.internal('Inconsistent refund response');
     }
     return reply.data;
