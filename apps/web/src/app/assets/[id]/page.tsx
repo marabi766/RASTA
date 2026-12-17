@@ -188,7 +188,12 @@ export default async function AssetDossierPage({
 
   const target = recordForms && policies ? insuranceComparisonTarget(page, policies) : undefined;
   const quoteLinks = target
-    ? { context: pageContext(session), assetId: id, requireSelection: target.requireSelection }
+    ? {
+        context: pageContext(session),
+        assetId: id,
+        requireSelection: target.requireSelection,
+        expiredPolicyId: target.expiredPolicyId,
+      }
     : undefined;
   const renewal = target?.renewal;
   const quotes =

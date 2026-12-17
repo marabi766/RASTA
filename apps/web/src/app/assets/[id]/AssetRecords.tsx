@@ -22,7 +22,9 @@ import { inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import type { ReadResult } from '@/server/assets';
 import {
   activeOverlaps,
+  canCompareAfterExpiry,
   canPreviewRenewal,
+  expiredPremiumBaseline,
   freshInsuranceComparisonHref,
   insuranceComparisonSchemaFor,
   POLICY_COMPARISON_FIELDS,
@@ -57,6 +59,7 @@ export interface AssetRecordsProps {
         readonly context: string;
         readonly assetId: string;
         readonly requireSelection?: boolean;
+        readonly expiredPolicyId?: string | undefined;
       }
     | undefined;
   readonly renewal?: InsurancePolicySummary | null | undefined;
@@ -269,14 +272,11 @@ function PolicyList({
         window === 'EXPIRED' && policy.renewalOpensAt ? 'EXPIRED' : policy.renewalUnavailableReason;
       const blockers =
         showRenewalDetails && reason === 'OVERLAP' ? renewalBlockers(policy, policies) : [];
-      // Historical owners' records can also be past validTo. Require the service decision.
       const newSaleHref =
-        quoteLinks &&
-        window === 'EXPIRED' &&
-        policy.coverage === 'THIRD_PARTY' &&
-        policy.renewalEligible === false &&
-        policy.renewalUnavailableReason === 'EXPIRED'
-          ? freshInsuranceComparisonHref(quoteLinks.context, quoteLinks.assetId, null)
+        quoteLinks && canCompareAfterExpiry(policy, now)
+          ? freshInsuranceComparisonHref(quoteLinks.context, quoteLinks.assetId, {
+              expiredPolicyId: policy.id,
+            })
           : undefined;
       const item = (
         <li
@@ -502,7 +502,19 @@ function NewSaleOverlap({
   );
 }
 
-function InsuranceQuotes({ data }: { data: InsuranceComparison }) {
+function recordedPremiumDifference(proposed: string, recorded: string): string {
+  const delta = BigInt(proposed) - BigInt(recorded);
+  if (delta === 0n) return 'برابر است';
+  return `${formatMoney(delta < 0n ? -delta : delta)} ${delta < 0n ? 'کمتر' : 'بیشتر'}`;
+}
+
+function InsuranceQuotes({
+  data,
+  baseline,
+}: {
+  data: InsuranceComparison;
+  baseline: ReturnType<typeof expiredPremiumBaseline>;
+}) {
   return (
     <div dir="rtl" className="flex flex-col gap-3">
       <dl className="grid gap-3 sm:grid-cols-2">
@@ -512,6 +524,12 @@ function InsuranceQuotes({ data }: { data: InsuranceComparison }) {
           {formatJalaliDateLong(data.window.validTo)}
         </Pair>
       </dl>
+      {baseline ? (
+        <p className="text-sm text-content">
+          حق بیمهٔ ثبت‌شده برای بیمه‌نامهٔ منقضی‌شدهٔ{' '}
+          <Identifier>{baseline.policyNumber}</Identifier> {formatMoney(baseline.premiumMinor)} است.
+        </p>
+      ) : null}
       <ul className="grid gap-3 sm:grid-cols-2">
         {(['sampleA', 'sampleB'] as const).map((id) => {
           const offer = data.offers[id];
@@ -521,6 +539,11 @@ function InsuranceQuotes({ data }: { data: InsuranceComparison }) {
               {offer.status === 'AVAILABLE' ? (
                 <dl className="grid gap-3">
                   <Pair term="حق بیمه">{formatMoney(offer.premiumMinor)}</Pair>
+                  {baseline ? (
+                    <Pair term="تفاوت با حق بیمهٔ ثبت‌شده">
+                      {recordedPremiumDifference(offer.premiumMinor, baseline.premiumMinor)}
+                    </Pair>
+                  ) : null}
                   <Pair term="فرانشیز">{formatMoney(offer.deductibleMinor)}</Pair>
                 </dl>
               ) : (
@@ -550,6 +573,22 @@ export function AssetRecords({
   const showComparison = quotes
     ? quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND'
     : renewal === null && !!quoteLinks;
+  const validComparison =
+    renewal !== null &&
+    quotes?.kind === 'OK' &&
+    insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success;
+  const baseline =
+    policies &&
+    renewal === undefined &&
+    quoteLinks?.requireSelection &&
+    quoteLinks.expiredPolicyId &&
+    validComparison &&
+    (!quotes.review ||
+      (quotes.review.assetId === quoteLinks.assetId && quotes.review.renewalPolicyId === null)) &&
+    (quotes.data.offers.sampleA.status === 'AVAILABLE' ||
+      quotes.data.offers.sampleB.status === 'AVAILABLE')
+      ? expiredPremiumBaseline(policies, quoteLinks.expiredPolicyId, now)
+      : undefined;
   return (
     <>
       {policies ? (
@@ -582,7 +621,11 @@ export function AssetRecords({
         <Section
           headingId="insurance-quotes"
           title={renewal === undefined ? 'مقایسهٔ آزمایشی بیمه' : 'مقایسهٔ آزمایشی تمدید'}
-          description="همهٔ نام‌ها و مبالغ نمونه‌اند. استعلام واقعی، صدور، تمدید و پرداخت انجام نمی‌شود."
+          description={
+            baseline
+              ? 'پیشنهادها نمونه و برای خرید بیمهٔ جدیدند. استعلام واقعی، صدور، تمدید و پرداخت انجام نمی‌شود.'
+              : 'همهٔ نام‌ها و مبالغ نمونه‌اند. استعلام واقعی، صدور، تمدید و پرداخت انجام نمی‌شود.'
+          }
         >
           {renewal && (
             <p>
@@ -590,9 +633,7 @@ export function AssetRecords({
               <Identifier>{formatJalaliDateTime(renewal.validTo)}</Identifier> به وقت تهران
             </p>
           )}
-          {renewal !== null &&
-          quotes?.kind === 'OK' &&
-          insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success ? (
+          {validComparison ? (
             <>
               {renewal === undefined && quotes.data.coverageOverlap ? (
                 <NewSaleOverlap
@@ -609,7 +650,7 @@ export function AssetRecords({
                   این مقایسه پوشش داده نمی‌شود.
                 </Alert>
               ) : null}
-              <InsuranceQuotes data={quotes.data} />
+              <InsuranceQuotes data={quotes.data} baseline={baseline} />
               <OfferDifferences offers={quotes.data.offers} />
               {quoteLinks &&
               quotes.review?.assetId === quoteLinks.assetId &&
@@ -618,6 +659,7 @@ export function AssetRecords({
                   key={JSON.stringify([
                     quoteLinks.context,
                     quoteLinks.requireSelection,
+                    quoteLinks.expiredPolicyId,
                     quotes.review.tokens,
                   ])}
                   requireSelection={quoteLinks.requireSelection ?? false}

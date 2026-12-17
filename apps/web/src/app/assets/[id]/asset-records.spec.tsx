@@ -836,9 +836,118 @@ describe('fixture comparison', () => {
     };
     const props = { ...renewalProps, renewal: undefined, policies: ok([expired]) };
     const name = /مقایسهٔ آزمایشی برای خرید بیمهٔ شخص ثالث جدید/;
+    const difference = 'تفاوت با حق بیمهٔ ثبت‌شده';
+    const second = {
+      ...expired,
+      id: 'INS_01J00000000000000000000001',
+      policyNumber: 'POL-SECOND',
+      premiumMinor: '9223372036854775806',
+    };
+
+    it('uses the second expired record for exact fixture differences but reviews a new sale', async () => {
+      const policies = ok([expired, second]);
+      const { rerender } = render(<AssetRecords {...props} policies={policies} />);
+      const links = screen.getAllByRole<HTMLAnchorElement>('link', { name });
+      expect(links).toHaveLength(2);
+      expect(links[1]).toHaveAccessibleName(expect.stringContaining(second.policyNumber));
+      const params = Object.fromEntries(new URL(links[1]!.href).searchParams);
+      expect(params).toEqual({
+        ctx: quoteLinks.context,
+        recompare: expect.any(String),
+        expiredPolicyId: second.id,
+      });
+      const refreshed = ok([second, expired]);
+      const target = insuranceComparisonTarget({ kind: 'valid', params }, refreshed);
+      expect(target?.renewal).toBeUndefined();
+      const offers = {
+        ...bothAvailable.offers,
+        sampleB: { ...bothAvailable.offers.sampleB, premiumMinor: '9223372036854775805' },
+      };
+      rerender(
+        <AssetRecords
+          {...props}
+          policies={refreshed}
+          renewal={target?.renewal}
+          quoteLinks={{ ...quoteLinks, ...target }}
+          quotes={{
+            ...ok({ ...comparison, offers }),
+            review: { ...selectable.review, tokens: { sampleA: 'first', sampleB: 'second' } },
+          }}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: title }));
+      expect(section.getByText(second.policyNumber).parentElement).toHaveTextContent(
+        '۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال',
+      );
+      expect(section.queryByText(expired.policyNumber)).toBeNull();
+      expect(section.getAllByText(difference)).toHaveLength(2);
+      expect(section.getByText('۱ ریال بیشتر').closest('li')).toHaveTextContent(
+        'بیمه‌گر نمونهٔ الف',
+      );
+      expect(section.getByText('۱ ریال کمتر').closest('li')).toHaveTextContent('بیمه‌گر نمونهٔ ب');
+      expect(section.queryByRole('button')).toBeNull();
+      const action = jest
+        .mocked(submitInsuranceReview)
+        .mockClear()
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+      fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+      fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' }));
+      expect(await section.findByText(/بررسی این پیشنهاد در دسترس نیست/)).toBeInTheDocument();
+      const [assetId, renewalId, , form] = action.mock.calls.at(-1)!;
+      expect(assetId).toBe(quoteLinks.assetId);
+      expect(renewalId).toBeNull();
+      expect(form.getAll(BASELINE_FIELD)).toEqual(['second']);
+      expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
+      expect(form.has('expiredPolicyId')).toBe(false);
+    });
+
+    it.each([
+      ['foreign ID', ok([expired])],
+      ['no premium', ok([{ ...second, premiumMinor: null }])],
+      ['prior owner', ok([{ ...second, renewalUnavailableReason: undefined }])],
+      ['cancelled', ok([{ ...second, status: 'CANCELLED' as const }])],
+      ['different coverage', ok([{ ...second, coverage: 'COMPREHENSIVE' }])],
+      ['still active', ok([{ ...second, validTo: renewal.validTo }])],
+      ['unavailable list', { kind: 'UNAVAILABLE' as const, status: 503, correlationId: 'test' }],
+    ] as const)('omits a stale or unavailable baseline (%s)', (_, policies) => {
+      render(
+        <AssetRecords
+          {...props}
+          policies={policies}
+          quoteLinks={{ ...quoteLinks, expiredPolicyId: second.id, requireSelection: true }}
+        />,
+      );
+      const section = within(screen.getByRole('region', { name: title }));
+      expect(section.queryByText(second.policyNumber)).toBeNull();
+      expect(section.queryByText(difference)).toBeNull();
+      expect(
+        section.getByText(formatMoney(comparison.offers.sampleA.premiumMinor)),
+      ).toBeInTheDocument();
+    });
+
+    it('rejects mixed, unpinned and ambiguous expiry selections', () => {
+      const params = {
+        expiredPolicyId: expired.id,
+        recompare: 'c3cf98dd-9574-4270-bdd5-549703ab00db',
+      };
+      const { policies } = props;
+      expect(insuranceComparisonTarget({ kind: 'rejected', params }, policies)).toBeUndefined();
+      for (const query of [
+        { expiredPolicyId: expired.id },
+        { ...params, renewalPolicyId: second.id },
+        { ...params, expiredPolicyId: [expired.id, second.id] },
+        { ...params, expiredPolicyId: 'invalid' },
+      ]) {
+        expect(
+          insuranceComparisonTarget({ kind: 'valid', params: query }, policies),
+        ).toBeUndefined();
+      }
+    });
 
     it.each(['ACTIVE', 'EXPIRED'] as const)('opens a fresh comparison at expiry (%s)', (status) => {
-      const policies = ok([{ ...expired, status }]);
+      const policies = ok([
+        { ...expired, status, premiumMinor: comparison.offers.sampleA.premiumMinor },
+      ]);
       const { rerender } = render(<AssetRecords {...props} policies={policies} />);
       const link = screen.getByRole<HTMLAnchorElement>('link', { name });
       expect(link).toHaveAccessibleName(expect.stringContaining(expired.policyNumber));
@@ -849,22 +958,32 @@ describe('fixture comparison', () => {
       expect(url.pathname).toBe('/assets/AST-TEST');
       expect(url.hash).toBe('#insurance-quotes');
       const params = Object.fromEntries(url.searchParams);
-      expect(params).toEqual({ ctx: quoteLinks.context, recompare: expect.any(String) });
+      expect(params).toEqual({
+        ctx: quoteLinks.context,
+        recompare: expect.any(String),
+        expiredPolicyId: expired.id,
+      });
       const target = insuranceComparisonTarget({ kind: 'valid', params }, policies);
-      expect(target).toEqual({ renewal: undefined, requireSelection: true });
+      expect(target).toEqual({
+        renewal: undefined,
+        requireSelection: true,
+        expiredPolicyId: expired.id,
+      });
 
       rerender(
         <AssetRecords
           {...props}
           policies={policies}
           renewal={target?.renewal}
-          quoteLinks={{ ...quoteLinks, requireSelection: target?.requireSelection ?? false }}
+          quoteLinks={{ ...quoteLinks, ...target }}
           quotes={{ ...selectable, ...ok({ ...comparison, coverageOverlap: true as const }) }}
         />,
       );
       expect(screen.getByRole<HTMLAnchorElement>('link', { name }).href).not.toBe(url.href);
       const section = within(screen.getByRole('region', { name: title }));
       expect(section.getByRole('alert')).toHaveTextContent(/هم‌پوشانی دارد/);
+      expect(section.getAllByText(difference)).toHaveLength(1);
+      expect(section.getByText('برابر است')).toBeInTheDocument();
       expect(section.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
       expect(section.getByRole('radio')).not.toBeChecked();
       expect(section.queryByRole('button')).toBeNull();
