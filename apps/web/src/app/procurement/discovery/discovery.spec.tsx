@@ -1,8 +1,26 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { currentSession } from '@/server/current-session';
+import { callGateway } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
+import type { WebSession } from '@/server/session';
+import { actingAccessToken } from '@/test/session-token';
+import RfqPage from './[id]/page';
 import { DiscoveryScreen } from './DiscoveryScreen';
 
 const mockRefresh = jest.fn();
-jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh: mockRefresh }) }));
+jest.mock('next/navigation', () => ({
+  useRouter: () => ({ refresh: mockRefresh }),
+  notFound: () => {
+    throw new Error('not found');
+  },
+}));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual('@/server/gateway'),
+  callGateway: jest.fn(),
+}));
+jest.mock('@/app/PortalSidebar', () => ({ PortalSidebar: () => null }));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 
 it.each([
   ['aggregations', 'خریدهای تجمیعی', /پنجره تجمیعی یافت نشد/],
@@ -227,4 +245,188 @@ it('links an aggregation to its RFQ with buyer context', () => {
   expect(screen.getByRole('link', { name: 'مشاهده استعلام R' }).getAttribute('href')).toContain(
     '/procurement/discovery/R?side=BUYER&ctx=tenant-tag',
   );
+});
+
+describe('audited finalist comparison', () => {
+  const gateway = jest.mocked(callGateway);
+  const buyer: WebSession = {
+    subject: 'user',
+    username: 'test',
+    organizationId: 'ORG-A',
+    accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN']),
+    accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
+    refreshToken: 'refresh',
+    csrfToken: 'csrf',
+    issuedAt: 1900000000,
+  };
+  const criterion = { weightBp: 5000, scoringMethod: 'MANUAL_SCORE', maxScore: 10 };
+  const rfq = {
+    id: 'RFQ-1',
+    organizationId: buyer.organizationId,
+    aggregationId: 'AGG-1',
+    productId: 'product-marker',
+    procurementNature: 'INQUIRY',
+    cancelledAt: null,
+    criteria: [
+      { ...criterion, code: 'QUALITY', label: 'کیفیت کالا' },
+      { ...criterion, code: 'DELIVERY', label: 'زمان تحویل' },
+    ],
+    status: 'EVALUATED',
+    version: 4,
+    totalQuantity: 3,
+    quotationClosingAt: '2026-12-20T08:00:00.000Z',
+    closedAt: '2026-12-20T08:00:00.000Z',
+    issuedAt: '2026-12-16T08:00:00.000Z',
+  };
+  const evaluation = {
+    rfqId: rfq.id,
+    ready: true,
+    readinessBlockedBy: null,
+    ownScoring: [],
+    rows: [
+      { quotationId: 'QOT-1', totalScaled: '9290000', rank: 1, tied: false },
+      { quotationId: 'QOT-2', totalScaled: '0', rank: 2, tied: false },
+    ],
+  };
+  const bid = (
+    quotationId: string,
+    supplierOrganizationId: string,
+    unitPriceMinor: string,
+    quality: string,
+    delivery: string,
+  ) => ({
+    quotationId,
+    supplierOrganizationId,
+    receivedAt: '2026-12-17T08:00:00.000Z',
+    status: 'SUBMITTED',
+    content: {
+      unitPriceMinor,
+      answers: [
+        { criterionCode: 'QUALITY', answer: quality },
+        { criterionCode: 'DELIVERY', answer: delivery },
+      ],
+      note: 'private-note',
+    },
+  });
+  const first = bid('QOT-1', 'ORG-B', '2222', 'درجه یک', 'دو روز');
+  const second = bid('QOT-2', 'ORG-C', '1111', 'درجه دو', 'سه روز');
+  const cheaper = bid('QOT-3', 'ORG-D', '1', 'unranked-quality', 'unranked-delivery');
+  const opened = {
+    rfqId: rfq.id,
+    opened: true,
+    count: 3,
+    items: [
+      { ...second, content: { ...second.content, answers: [...second.content.answers].reverse() } },
+      cheaper,
+      first,
+    ],
+  };
+
+  beforeAll(() => {
+    Object.assign(process.env, {
+      API_GATEWAY_URL: 'http://gateway.test:3000',
+      OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
+      OIDC_CLIENT_ID: 'rasta-web',
+      WEB_PUBLIC_ORIGIN: 'http://localhost:3200',
+      WEB_SESSION_SECRET: 'synthetic-context-key'.repeat(2),
+    });
+  });
+  beforeEach(() => {
+    gateway.mockReset();
+    jest.mocked(currentSession).mockResolvedValue(buyer);
+  });
+  function respond(...responses: unknown[]): void {
+    for (const data of responses) gateway.mockResolvedValueOnce({ data, correlationId: 'COR-1' });
+  }
+  function page(
+    query: Record<string, string> = {
+      ctx: pageContext(buyer),
+      side: 'BUYER',
+      evaluation: 'finalists',
+    },
+  ): Promise<React.JSX.Element> {
+    return RfqPage({
+      params: Promise.resolve({ id: rfq.id }),
+      searchParams: Promise.resolve(query),
+    });
+  }
+
+  it('joins reordered answers by code in rank order and excludes cheaper unranked bids from totals and differences', async () => {
+    respond(rfq, evaluation);
+    const ranks = render(await page({ ctx: pageContext(buyer), side: 'BUYER', evaluation: '1' }));
+    const link = screen.getByRole('link', { name: /مقایسه پاسخ‌ها.*مشاهده ثبت می‌شود/ });
+    const url = new URL(link.getAttribute('href')!, 'http://localhost');
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(ranks.container.textContent).not.toMatch(/درجه|ریال/);
+    ranks.unmount();
+
+    respond(rfq, evaluation, opened);
+    const { container } = render(await page(Object.fromEntries(url.searchParams)));
+    expect(gateway.mock.calls.slice(2).map(([call]) => call.path)).toEqual([
+      '/v1/rfqs/RFQ-1',
+      '/v1/rfqs/RFQ-1/evaluation',
+      '/v1/rfqs/RFQ-1/quotations',
+    ]);
+    const table = screen.getByRole('table', { name: 'مقایسه پیشنهادهای رتبه‌دار' });
+    expect(
+      within(table)
+        .getAllByRole('row')
+        .map((row) => Array.from(row.children, (cell) => cell.textContent)),
+    ).toEqual([
+      ['شناسه پیشنهاد', 'QOT-1', 'QOT-2'],
+      ['رتبه نهایی', '۱', '۲'],
+      ['مبلغ کل برای مقدار درخواستی', '۶٬۶۶۶ ریال', '۳٬۳۳۳ ریال'],
+      ['اختلاف با کمترین مبلغ کل', '۳٬۳۳۳ ریال', '۰ ریال'],
+      ['کیفیت کالاQUALITY', 'درجه یک', 'درجه دو'],
+      ['زمان تحویلDELIVERY', 'دو روز', 'سه روز'],
+    ]);
+    expect(container.innerHTML).not.toMatch(/QOT-3|unranked|private-note|ORG-[BCD]|۱٬۱۱۱|۲٬۲۲۲/);
+  });
+
+  it.each([
+    [
+      'sealed',
+      { rfqId: rfq.id, opened: false, count: 1, items: [{ receivedAt: first.receivedAt }] },
+    ],
+    ['missing a finalist', { ...opened, count: 2, items: [first, cheaper] }],
+    ['from another RFQ', { ...opened, rfqId: 'RFQ-2' }],
+  ])('withholds the whole comparison when the review is %s', async (_, review) => {
+    respond(rfq, evaluation, review);
+    const { container } = render(await page());
+    expect(gateway).toHaveBeenCalledTimes(3);
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(container.textContent).not.toMatch(/درجه|ریال|unranked|private-note/);
+  });
+
+  it.each([
+    ['sealed', { ...rfq, status: 'PUBLISHED', version: 1, closedAt: null }],
+    ['provisional', { ...rfq, status: 'EVALUATING', version: 3 }],
+    ['foreign', { ...rfq, organizationId: 'ORG-B' }],
+  ])('never requests ranks or quotations for a %s RFQ', async (_, detail) => {
+    respond(detail);
+    const { container } = render(await page());
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toMatch(/مقایسه پاسخ‌ها|QOT-|ریال/);
+  });
+
+  it('ignores a comparison link issued for another organization', async () => {
+    respond(rfq);
+    const ctx = pageContext({
+      ...buyer,
+      organizationId: 'ORG-B',
+      accessToken: actingAccessToken('ORG-B', ['ORGANIZATION_ADMIN']),
+    });
+    const { container } = render(await page({ ctx, side: 'BUYER', evaluation: 'finalists' }));
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toMatch(/مقایسه پاسخ‌ها|QOT-|ریال/);
+  });
+
+  it('does not open a comparison for a buyer who also holds a supplier role', async () => {
+    jest.mocked(currentSession).mockResolvedValueOnce({
+      ...buyer,
+      accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER']),
+    });
+    await expect(page()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+  });
 });

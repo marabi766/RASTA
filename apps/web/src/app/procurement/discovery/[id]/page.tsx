@@ -62,6 +62,8 @@ import { QuotationForm } from './QuotationForm';
 
 export const dynamic = 'force-dynamic';
 const COMPARE_PRICES = 'compare';
+const COMPARE_ANSWERS = 'finalists';
+type ComparisonMode = typeof COMPARE_PRICES | typeof COMPARE_ANSWERS;
 const listStateSchema = z.object({
   status: z.enum(RFQ_STATES).optional(),
   cursor: discoveryCursorSchema.optional(),
@@ -70,7 +72,7 @@ type BuyerPanelHref = (
   panel:
     | { review: '1'; assess?: '1' }
     | { evaluation: '1'; ranked?: string }
-    | { evaluation: typeof COMPARE_PRICES },
+    | { evaluation: ComparisonMode },
 ) => string;
 
 export default async function RfqPage(props: {
@@ -191,7 +193,7 @@ export default async function RfqPage(props: {
               >
                 {query.side === 'BUYER' &&
                 (query.evaluation === '1' ||
-                  (query.evaluation === COMPARE_PRICES &&
+                  ((query.evaluation === COMPARE_PRICES || query.evaluation === COMPARE_ANSWERS) &&
                     query.ranked === undefined &&
                     result.data.status === 'EVALUATED')) &&
                 query.review === undefined &&
@@ -201,7 +203,7 @@ export default async function RfqPage(props: {
                     session,
                     rfq: result.data,
                     view: await fetchEvaluationView(session, result.data, query.ranked),
-                    compare: query.evaluation === COMPARE_PRICES,
+                    compare: query.evaluation === '1' ? undefined : query.evaluation,
                   })
                 ) : (
                   <ButtonLink
@@ -241,7 +243,24 @@ function justificationGuidance({ rank, tied }: BuyerEvaluation['rows'][number]):
     : 'این پیشنهاد به‌تنهایی رتبه اول را دارد و برای انتخاب آن ثبت دلیل الزامی نیست.';
 }
 
-type RankedPrice = { total: bigint; difference: bigint };
+type OpenedItems = Extract<BuyerReview, { opened: true }>['items'];
+type ComparisonColumn = {
+  quotationId: string;
+  total: bigint;
+  answers: ReadonlyMap<string, string>;
+};
+type RankedPrice = ComparisonColumn & { rank: string; difference: bigint };
+
+function comparisonColumn(
+  { quotationId, content }: OpenedItems[number],
+  quantity: bigint,
+): ComparisonColumn {
+  return {
+    quotationId,
+    total: BigInt(content.unitPriceMinor) * quantity,
+    answers: new Map(content.answers.map(({ criterionCode, answer }) => [criterionCode, answer])),
+  };
+}
 
 async function compareRankedPrices(
   session: WebSession,
@@ -252,21 +271,27 @@ async function compareRankedPrices(
   if (review.kind !== 'OK') return review;
   if (!review.data.opened) return { kind: 'NOT_FOUND' };
 
-  // Both reads validate unique IDs. Unranked bids cannot set the baseline.
-  const ranked = new Set(rows.map(({ quotationId }) => quotationId));
+  // Both reads validate unique IDs. Only frozen rows set column order and the baseline.
+  const byId = new Map(review.data.items.map((item) => [item.quotationId, item]));
   const quantity = BigInt(rfq.totalQuantity);
-  const totals = review.data.items
-    .filter(({ quotationId }) => ranked.has(quotationId))
-    .map(({ quotationId, content }) => ({
-      quotationId,
-      total: BigInt(content.unitPriceMinor) * quantity,
-    }));
-  if (!totals.length || totals.length !== rows.length) return { kind: 'NOT_FOUND' };
+  const totals = [];
+  for (const { quotationId, rank, tied } of rows) {
+    const item = byId.get(quotationId);
+    if (!item) return { kind: 'NOT_FOUND' };
+    totals.push({
+      ...comparisonColumn(item, quantity),
+      rank: formatCount(rank) + (tied ? ' (مشترک)' : ''),
+    });
+  }
+  if (!totals.length) return { kind: 'NOT_FOUND' };
   const lowest = totals.map(({ total }) => total).reduce((a, b) => (a < b ? a : b));
   return {
     kind: 'OK',
     data: new Map(
-      totals.map(({ quotationId, total }) => [quotationId, { total, difference: total - lowest }]),
+      totals.map((column) => [
+        column.quotationId,
+        { ...column, difference: column.total - lowest },
+      ]),
     ),
   };
 }
@@ -282,7 +307,7 @@ async function evaluationView({
   session: WebSession;
   rfq: RfqDetail;
   view: Awaited<ReturnType<typeof fetchEvaluationView>>;
-  compare: boolean;
+  compare: ComparisonMode | undefined;
 }): Promise<React.JSX.Element> {
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
     return (
@@ -324,24 +349,37 @@ async function evaluationView({
           <p>فقط پیشنهادهای واجد شرایط با امتیازدهی کامل نمایش داده می‌شوند.</p>
           {frozen && <p>مشاهدهٔ تأمین‌کننده، قیمت واحد و مبلغ کل هر پیشنهاد جداگانه ثبت می‌شود.</p>}
           {comparable && !comparison && (
-            <ButtonLink
-              tone="quiet"
-              href={
-                buyerPanelHref({
-                  evaluation: COMPARE_PRICES,
-                }) + '#rfq-evaluation'
-              }
-            >
-              مقایسه مبلغ کل پیشنهادهای رتبه‌دار (مشاهده ثبت می‌شود)
-            </ButtonLink>
+            <div className="flex flex-wrap gap-2">
+              <ButtonLink
+                tone="quiet"
+                href={
+                  buyerPanelHref({
+                    evaluation: COMPARE_PRICES,
+                  }) + '#rfq-evaluation'
+                }
+              >
+                مقایسه مبلغ کل پیشنهادهای رتبه‌دار (مشاهده ثبت می‌شود)
+              </ButtonLink>
+              <ButtonLink
+                tone="quiet"
+                href={buyerPanelHref({ evaluation: COMPARE_ANSWERS }) + '#rfq-evaluation'}
+              >
+                مقایسه پاسخ‌ها و مبلغ کل پیشنهادهای رتبه‌دار (مشاهده ثبت می‌شود)
+              </ButtonLink>
+            </div>
           )}
           {comparison && (
             <>
               {comparison.kind === 'OK' ? (
-                <p>
-                  اختلاف‌ها برای مقدار درخواستی و نسبت به کمترین مبلغ کل بین پیشنهادهای رتبه‌دار
-                  محاسبه شده‌اند. رتبه‌ها تغییر نمی‌کنند و انتخاب برنده با خریدار است.
-                </p>
+                <>
+                  <p>
+                    اختلاف‌ها برای مقدار درخواستی و نسبت به کمترین مبلغ کل بین پیشنهادهای رتبه‌دار
+                    محاسبه شده‌اند. رتبه‌ها تغییر نمی‌کنند و انتخاب برنده با خریدار است.
+                  </p>
+                  {compare === COMPARE_ANSWERS && (
+                    <QuotationComparison rfq={rfq} finalists={[...comparison.data.values()]} />
+                  )}
+                </>
               ) : comparison.kind === 'MALFORMED' || comparison.kind === 'UNAVAILABLE' ? (
                 <ProcurementReadError
                   description="خواندن مبلغ پیشنهادها برای مقایسه ممکن نشد."
@@ -374,7 +412,9 @@ async function evaluationView({
             {rows.map((row) => {
               const selected = bid?.quotationId === row.quotationId;
               const price =
-                comparison?.kind === 'OK' ? comparison.data.get(row.quotationId) : undefined;
+                compare === COMPARE_PRICES && comparison?.kind === 'OK'
+                  ? comparison.data.get(row.quotationId)
+                  : undefined;
               const facts = (
                 <dl className="grid gap-3 sm:grid-cols-3">
                   <Fact label="شناسه پیشنهاد">
@@ -565,21 +605,20 @@ function RfqDetails({
   );
 }
 
-function QuotationComparison({
-  rfq,
-  items,
-}: {
-  rfq: Pick<RfqDetail, 'criteria' | 'totalQuantity'>;
-  items: Extract<BuyerReview, { opened: true }>['items'];
-}): React.JSX.Element {
-  const quantity = BigInt(rfq.totalQuantity);
-  const columns = items.map(({ quotationId, content }) => ({
-    quotationId,
-    price: formatMoney(content.unitPriceMinor),
-    total: formatMoney(BigInt(content.unitPriceMinor) * quantity),
-    answers: new Map(content.answers.map(({ criterionCode, answer }) => [criterionCode, answer])),
-  }));
-  const title = 'مقایسه پیشنهادهای گشوده‌شده';
+function QuotationComparison(
+  props: { rfq: Pick<RfqDetail, 'criteria' | 'totalQuantity'> } & (
+    { items: OpenedItems } | { finalists: RankedPrice[] }
+  ),
+): React.JSX.Element {
+  const { rfq } = props;
+  const ranked = 'finalists' in props;
+  const columns = ranked
+    ? props.finalists
+    : props.items.map((item) => ({
+        ...comparisonColumn(item, BigInt(rfq.totalQuantity)),
+        price: formatMoney(item.content.unitPriceMinor),
+      }));
+  const title = ranked ? 'مقایسه پیشنهادهای رتبه‌دار' : 'مقایسه پیشنهادهای گشوده‌شده';
   const rowHeader = 'sticky start-0 w-32 min-w-28 bg-surface-base p-3 text-start wrap-anywhere';
   return (
     <TableScroll label={title}>
@@ -600,24 +639,36 @@ function QuotationComparison({
         <tbody>
           <tr className="border-t border-border">
             <th scope="row" className={rowHeader}>
-              قیمت واحد
+              {ranked ? 'رتبه نهایی' : 'قیمت واحد'}
             </th>
-            {columns.map(({ quotationId, price }) => (
-              <td key={quotationId} className="p-3 whitespace-nowrap">
-                <bdi>{price}</bdi>
+            {columns.map((column) => (
+              <td key={column.quotationId} className="p-3 whitespace-nowrap">
+                <bdi>{'rank' in column ? column.rank : column.price}</bdi>
               </td>
             ))}
           </tr>
           <tr className="border-t border-border">
             <th scope="row" className={rowHeader}>
-              قیمت کل
+              {ranked ? 'مبلغ کل برای مقدار درخواستی' : 'قیمت کل'}
             </th>
             {columns.map(({ quotationId, total }) => (
               <td key={quotationId} className="p-3 whitespace-nowrap">
-                <bdi>{total}</bdi>
+                <bdi>{formatMoney(total)}</bdi>
               </td>
             ))}
           </tr>
+          {ranked && (
+            <tr className="border-t border-border">
+              <th scope="row" className={rowHeader}>
+                اختلاف با کمترین مبلغ کل
+              </th>
+              {props.finalists.map(({ quotationId, difference }) => (
+                <td key={quotationId} className="p-3 whitespace-nowrap">
+                  <bdi>{formatMoney(difference)}</bdi>
+                </td>
+              ))}
+            </tr>
+          )}
           {rfq.criteria.map(({ code, label }) => (
             <tr key={code} className="border-t border-border align-top">
               <th scope="row" className={rowHeader}>
