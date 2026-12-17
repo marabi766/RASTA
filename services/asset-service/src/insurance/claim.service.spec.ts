@@ -4,7 +4,8 @@ import { ClaimService } from './claim.service';
 import type { ClaimAuthority } from './claim-access';
 import type { ClaimAttachmentPolicy } from './claim-attachment-policy';
 import type { AssetRepository } from '../asset/asset.repository';
-import type { AssetService } from '../asset/asset.service';
+import type { TransferInsurancePolicy } from './ownership';
+import { AssetService } from '../asset/asset.service';
 import { INSURANCE_EVENTS } from '../asset/events';
 import type { SubmitClaimDto } from '../asset/dto';
 
@@ -94,6 +95,9 @@ function claimRow(overrides: Partial<ClaimRow> = {}): ClaimRow {
 
 interface Harness {
   service: ClaimService;
+  lockedPolicyRead: jest.Mock;
+  lockAsset: jest.Mock;
+  createClaim: jest.Mock;
   enqueued: Array<{ eventName: string; aggregateId: string; payload: Record<string, unknown> }>;
   appended: Array<Record<string, unknown>>;
   /** The claim row as the fake database currently holds it. */
@@ -113,8 +117,8 @@ function harness(
     authority?: ClaimAuthority;
     /** Simulates a concurrent request that moved the claim first. */
     loseRace?: boolean;
-    /** Whether the policy counts for the asset's current owner (docs/24 Q-66). */
-    policyCounts?: boolean;
+    lockedGeneration?: number | null;
+    transferRule?: TransferInsurancePolicy;
     /** document-service does not vouch for the document (docs/24 Q-128). */
     documentRefused?: boolean;
     /** The injected attachment policy; the conservative defaults when absent. */
@@ -126,18 +130,26 @@ function harness(
   const updates: Harness['updates'] = [];
   let stored: ClaimRow | null = options.claim === undefined ? claimRow() : options.claim;
 
-  const policy =
-    options.policy === undefined
-      ? {
-          id: POLICY_ID,
-          organizationId: DEH1,
-          deletedAt: null,
-          assetId: ASSET_ID,
-          status: 'ACTIVE',
-          validFrom: new Date(Date.now() - 100 * day),
-          validTo: new Date(Date.now() + 200 * day),
-        }
-      : options.policy;
+  const initialPolicy = {
+    id: POLICY_ID,
+    organizationId: DEH1,
+    deletedAt: null,
+    assetId: ASSET_ID,
+    status: 'ACTIVE',
+    coverage: 'LIABILITY',
+    ownershipGeneration: 0,
+    validFrom: new Date(Date.now() - 100 * day),
+    validTo: new Date(Date.now() + 200 * day),
+  };
+  // Return even a substituted row, independently of the query predicates.
+  const lockedPolicyRead = jest.fn(async () =>
+    options.policy === null ? null : { ...initialPolicy, ...options.policy },
+  );
+  const lockAsset = jest.fn(async () =>
+    options.lockedGeneration === null
+      ? null
+      : { status: 'ACTIVE', ownershipGeneration: options.lockedGeneration ?? 0 },
+  );
 
   const insuranceClaim = {
     // Return the supplied rows even when the query would exclude them.
@@ -183,19 +195,14 @@ function harness(
     insuranceClaim,
     insuranceClaimDocument,
     $queryRaw: jest.fn(async () => []),
-    insurancePolicy: {
-      findFirst: jest.fn(async (args: { where: { id: string; assetId: string } }) =>
-        policy && policy.id === args.where.id && policy.assetId === args.where.assetId
-          ? policy
-          : null,
-      ),
-    },
+    insurancePolicy: { findFirst: jest.fn(async () => initialPolicy) },
     assetTimelineEntry: { findMany: jest.fn(async () => options.history ?? []) },
   };
 
+  const tx = { ...client, insurancePolicy: { findFirst: lockedPolicyRead } };
   const repository = {
     client,
-    transaction: jest.fn(async (fn: (t: unknown) => Promise<unknown>) => fn(client)),
+    transaction: jest.fn(async (fn: (t: unknown) => Promise<unknown>) => fn(tx)),
     enqueueEvent: jest.fn(
       async (
         _tx: unknown,
@@ -215,18 +222,17 @@ function harness(
         : options.asset,
     ),
     ownershipGeneration: jest.fn(async () => 0),
-    lockAsset: jest.fn(async () => ({ status: 'ACTIVE' })),
+    lockAsset,
   } as unknown as AssetRepository;
 
-  const assets = {
+  const assets = Object.assign(new AssetService(repository, options.transferRule), {
     appendTimeline: jest.fn(async (_tx: unknown, entry: Record<string, unknown>) => {
       appended.push(entry);
     }),
-    policyCountsForCurrentOwner: jest.fn(async () => options.policyCounts ?? true),
     assertDocumentIsTheirs: jest.fn(async () => {
       if (options.documentRefused) throw RastaError.notFound('Document');
     }),
-  } as unknown as AssetService;
+  });
 
   return {
     service: new ClaimService(
@@ -236,12 +242,15 @@ function harness(
       options.authority ?? authority,
       options.attachment,
     ),
+    lockedPolicyRead,
+    lockAsset,
+    createClaim: insuranceClaim.create,
     enqueued,
     appended,
     row: () => stored,
     updates,
     documents,
-    assertDocumentIsTheirs: assets.assertDocumentIsTheirs as unknown as jest.Mock,
+    assertDocumentIsTheirs: assets.assertDocumentIsTheirs,
   };
 }
 
@@ -257,27 +266,68 @@ const SUBMISSION: SubmitClaimDto = {
 
 describe('ClaimService', () => {
   describe('filing a claim', () => {
+    function expectNoWrites(h: Harness): void {
+      expect(h.createClaim).not.toHaveBeenCalled();
+      expect(h.appended).toHaveLength(0);
+      expect(h.enqueued).toHaveLength(0);
+    }
+
     it("takes a claim on the previous owner's policy, which follows the vehicle", async () => {
       // docs/24 Q-66, the project owner's decision: the new owner may claim on
       // an inherited policy, and the claim is filed under the new owner.
-      const h = harness({ policyCounts: true });
+      const h = harness({ claim: null, lockedGeneration: 2 });
       const claim = await run(() => h.service.submitClaim(ASSET_ID, SUBMISSION));
       expect(claim.id).toBeDefined();
       expect(h.row()).toMatchObject({ organizationId: DEH1 });
     });
 
-    it('refuses it only where a narrowed configuration says the coverage stays behind', async () => {
-      const h = harness({ policyCounts: false });
+    it('refuses non-following coverage after a round trip back to the same tenant', async () => {
+      const h = harness({
+        claim: null,
+        lockedGeneration: 2,
+        transferRule: { coveragesFollowingVehicle: ['THIRD_PARTY'] },
+      });
       await expect(run(() => h.service.submitClaim(ASSET_ID, SUBMISSION))).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
         internalContext: expect.objectContaining({ rule: 'POLICY_FROM_PREVIOUS_OWNER' }),
       });
+      expectNoWrites(h);
+    });
+
+    it('accepts non-following coverage recorded in the locked generation', async () => {
+      const h = harness({
+        claim: null,
+        lockedGeneration: 2,
+        policy: { ownershipGeneration: 2 },
+        transferRule: { coveragesFollowingVehicle: [] },
+      });
+      await run(() => h.service.submitClaim(ASSET_ID, SUBMISSION));
+      expect(h.row()).toMatchObject({ policyId: POLICY_ID, organizationId: DEH1 });
+    });
+
+    it('stops before the policy lookup if the asset left the tenant', async () => {
+      const h = harness({ claim: null, lockedGeneration: null });
+      await expect(run(() => h.service.submitClaim(ASSET_ID, SUBMISSION))).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+      expect(h.lockedPolicyRead).not.toHaveBeenCalled();
+      expectNoWrites(h);
     });
 
     it('opens the claim, publishes INSURANCE_CLAIM_OPENED and writes a dossier line', async () => {
       const h = harness({ claim: null });
       const claim = await run(() => h.service.submitClaim(ASSET_ID, SUBMISSION));
 
+      expect(h.lockAsset).toHaveBeenCalledWith(expect.anything(), ASSET_ID, DEH1, 'SHARE');
+      expect(h.lockedPolicyRead).toHaveBeenCalledWith({
+        where: { id: POLICY_ID, assetId: ASSET_ID, organizationId: DEH1, deletedAt: null },
+      });
+      expect(h.lockAsset.mock.invocationCallOrder[0]).toBeLessThan(
+        h.lockedPolicyRead.mock.invocationCallOrder[0]!,
+      );
       expect(claim.status).toBe('SUBMITTED');
+      expect(claim.policyId).toBe(POLICY_ID);
+      expect(h.enqueued[0]?.payload.policyId).toBe(POLICY_ID);
       expect(claim.id).toMatch(/^CLM_/);
       expect(h.enqueued.map((e) => e.eventName)).toEqual([INSURANCE_EVENTS.INSURANCE_CLAIM_OPENED]);
       expect(h.enqueued[0]?.aggregateId).toBe(claim.id);
@@ -295,54 +345,40 @@ describe('ClaimService', () => {
       expect(h.enqueued[0]?.payload.claimedAmountMinor).toBe('120000000');
     });
 
-    it('answers 404 for a policy on a different asset, not 422', async () => {
-      // Confirming that the policy exists elsewhere would map another
-      // machine's — or another tenant's — cover. Same code as a missing one.
-      const h = harness({ claim: null, policy: { id: POLICY_ID, assetId: 'AST_OTHER' } });
-
+    it.each([
+      ['missing', null],
+      ['different ID', { id: 'INS_OTHER' }],
+      ['different asset', { assetId: 'AST_OTHER' }],
+      ['different tenant', { organizationId: 'ORG_OTHER', status: 'CANCELLED' }],
+      ['deleted', { deletedAt: new Date() }],
+    ] as const)('conceals a %s policy returned inside the transaction', async (_, policy) => {
+      const h = harness({ claim: null, policy });
       await expect(run(() => h.service.submitClaim(ASSET_ID, SUBMISSION))).rejects.toMatchObject({
         code: 'NOT_FOUND',
       });
-      expect(h.enqueued).toHaveLength(0);
+      expectNoWrites(h);
     });
 
-    it('refuses an incident outside the policy term', async () => {
-      const h = harness({
-        claim: null,
-        policy: {
-          id: POLICY_ID,
-          organizationId: DEH1,
-          deletedAt: null,
-          assetId: ASSET_ID,
-          status: 'ACTIVE',
-          validFrom: new Date(Date.now() - day),
-          validTo: new Date(Date.now() + 200 * day),
-        },
-      });
-
+    it.each([
+      ['POLICY_CANCELLED', { status: 'CANCELLED' }],
+      ['INCIDENT_OUTSIDE_POLICY_TERM', { validFrom: new Date(Date.now() - day) }],
+      ['INCIDENT_OUTSIDE_POLICY_TERM', { validTo: new Date(Date.now() - 4 * day) }],
+    ] as const)('checks the locked policy for %s (%#)', async (rule, policy) => {
+      const h = harness({ claim: null, policy });
       await expect(run(() => h.service.submitClaim(ASSET_ID, SUBMISSION))).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',
-        internalContext: expect.objectContaining({ rule: 'INCIDENT_OUTSIDE_POLICY_TERM' }),
+        internalContext: expect.objectContaining({ rule }),
       });
+      expectNoWrites(h);
     });
 
-    it('refuses a claim against a cancelled policy', async () => {
+    it('accepts an incident on the last covered instant of an expired policy', async () => {
       const h = harness({
         claim: null,
-        policy: {
-          id: POLICY_ID,
-          organizationId: DEH1,
-          deletedAt: null,
-          assetId: ASSET_ID,
-          status: 'CANCELLED',
-          validFrom: new Date(Date.now() - 100 * day),
-          validTo: new Date(Date.now() + 200 * day),
-        },
+        policy: { status: 'EXPIRED', validTo: new Date(SUBMISSION.incidentAt) },
       });
-
-      await expect(run(() => h.service.submitClaim(ASSET_ID, SUBMISSION))).rejects.toThrow(
-        /cancelled policy/,
-      );
+      await run(() => h.service.submitClaim(ASSET_ID, SUBMISSION));
+      expect(h.row()?.policyId).toBe(POLICY_ID);
     });
 
     it('raises 404 for an asset the caller cannot see', async () => {

@@ -142,50 +142,6 @@ export class ClaimService {
   async submitClaim(assetId: string, dto: SubmitClaimDto): Promise<InsuranceClaimView> {
     const asset = await this.assertAssetExists(assetId);
 
-    const policy = await this.repository.client.insurancePolicy.findFirst({
-      where: { id: dto.policyId, assetId, organizationId: asset.organizationId, deletedAt: null },
-    });
-    if (
-      policy?.id !== dto.policyId ||
-      policy.assetId !== assetId ||
-      policy.organizationId !== asset.organizationId ||
-      policy.deletedAt !== null
-    ) {
-      throw RastaError.notFound('InsurancePolicy', dto.policyId);
-    }
-
-    if (policy.status === 'CANCELLED') {
-      throw RastaError.businessRule('A claim cannot be filed against a cancelled policy', {
-        rule: 'POLICY_CANCELLED',
-        policyId: policy.id,
-      });
-    }
-
-    // The insurance follows the vehicle (docs/24 Q-66, project owner's
-    // decision 2026-09-25): the new owner may claim on a policy the previous
-    // owner recorded, and the claim is theirs, filed under their organization
-    // below. Only a coverage configured as *not* following the vehicle is
-    // refused, and by default every coverage follows.
-    if (!(await this.assets.policyCountsForCurrentOwner(assetId, policy))) {
-      throw RastaError.businessRule(
-        "This policy was recorded under the asset's previous owner, and its coverage does not follow the vehicle",
-        { rule: 'POLICY_FROM_PREVIOUS_OWNER', policyId: policy.id },
-      );
-    }
-
-    // A policy covers incidents inside its term. Outside it, the claim is
-    // either against the wrong policy or a data-entry error — and accepting it
-    // would put an uncovered loss on the dossier as if it were covered.
-    const incidentAt = new Date(dto.incidentAt);
-    if (incidentAt < policy.validFrom || incidentAt > policy.validTo) {
-      throw RastaError.businessRule('The incident falls outside the policy term', {
-        rule: 'INCIDENT_OUTSIDE_POLICY_TERM',
-        incidentAt: dto.incidentAt,
-        validFrom: policy.validFrom.toISOString(),
-        validTo: policy.validTo.toISOString(),
-      });
-    }
-
     const claimId = `${ID_PREFIXES.insuranceClaim}_${ulid()}`;
     const actor = this.actor();
     const claimedAmountMinor = dto.claimedAmountMinor ? BigInt(dto.claimedAmountMinor) : null;
@@ -196,6 +152,44 @@ export class ClaimService {
       // before (audit L3-03, L3-08).
       const locked = await this.repository.lockAsset(tx, assetId, asset.organizationId, 'SHARE');
       if (!locked) throw RastaError.notFound('Asset', assetId);
+
+      const policy = await tx.insurancePolicy.findFirst({
+        where: { id: dto.policyId, assetId, organizationId: asset.organizationId, deletedAt: null },
+      });
+      if (
+        policy?.id !== dto.policyId ||
+        policy.assetId !== assetId ||
+        policy.organizationId !== asset.organizationId ||
+        policy.deletedAt !== null
+      ) {
+        throw RastaError.notFound('InsurancePolicy', dto.policyId);
+      }
+
+      if (policy.status === 'CANCELLED') {
+        throw RastaError.businessRule('A claim cannot be filed against a cancelled policy', {
+          rule: 'POLICY_CANCELLED',
+          policyId: policy.id,
+        });
+      }
+
+      // A transfer away and back restores the tenant but advances the generation (Q-66).
+      if (!this.assets.policyCountsForCurrentOwner(locked.ownershipGeneration, policy)) {
+        throw RastaError.businessRule(
+          "This policy was recorded under the asset's previous owner, and its coverage does not follow the vehicle",
+          { rule: 'POLICY_FROM_PREVIOUS_OWNER', policyId: policy.id },
+        );
+      }
+
+      // Expired policies still cover incidents within their original term.
+      const incidentAt = new Date(dto.incidentAt);
+      if (incidentAt < policy.validFrom || incidentAt > policy.validTo) {
+        throw RastaError.businessRule('The incident falls outside the policy term', {
+          rule: 'INCIDENT_OUTSIDE_POLICY_TERM',
+          incidentAt: dto.incidentAt,
+          validFrom: policy.validFrom.toISOString(),
+          validTo: policy.validTo.toISOString(),
+        });
+      }
 
       let row;
       try {
