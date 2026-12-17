@@ -61,7 +61,9 @@ export class FixtureNewSaleProvider implements NewSaleProvider {
 }
 
 const unverified = Object.freeze({ status: 'UNVERIFIED' } as const);
-const timeout = Symbol('timeout');
+// The existing sealed TIMED_OUT state covers any dispatch without a reply.
+// Only an explicit lookup can reconcile it, never another dispatch.
+const missingReply = Object.freeze({ status: 'TIMED_OUT' } as const);
 const initialPollMs = 50;
 const maxPollMs = 500;
 
@@ -153,10 +155,9 @@ export abstract class FixtureIssuanceAdapter {
           await this.attempts.finish(request, token, unverified);
           throw error;
         }
-        const reply = await this.request(request.requestHash, 'simulate');
-        const outcome = reply === timeout ? ({ status: 'TIMED_OUT' } as const) : reply;
+        const outcome = await this.request(request.requestHash, 'simulate');
         if (await this.attempts.finish(request, token, outcome)) {
-          return reply === timeout ? unverified : reply;
+          return outcome.status === 'TIMED_OUT' ? unverified : outcome;
         }
       }
       prior = await this.attempts.read(request);
@@ -176,10 +177,10 @@ export abstract class FixtureIssuanceAdapter {
     if (prior.outcome && prior.outcome.status !== 'TIMED_OUT') return prior.outcome;
     if (operation !== 'lookup') return unverified;
 
-    // Only explicit status checks may recover timeouts or a crashed writer.
+    // A missing or invalid lookup reply leaves the original claim recoverable.
     await recheckAccess(request);
     const reply = await this.request(request.requestHash, 'lookup');
-    if (reply === timeout || reply.status !== 'SIMULATED') return unverified;
+    if (reply.status !== 'SIMULATED') return unverified;
     if (await this.attempts.finish(request, prior.token, reply)) return reply;
     const winner = await this.attempts.read(request);
     return winner?.outcome?.status === 'SIMULATED' ? winner.outcome : unverified;
@@ -188,22 +189,30 @@ export abstract class FixtureIssuanceAdapter {
   private async request(
     binding: string,
     operation: Operation,
-  ): Promise<Simulation | typeof timeout> {
+  ): Promise<Simulation | typeof missingReply> {
     let timer: NodeJS.Timeout | undefined;
+    let reply: unknown;
     try {
-      const deadline = new Promise<typeof timeout>((resolve) => {
-        timer = setTimeout(() => resolve(timeout), this.timeoutMs);
+      const deadline = new Promise<typeof missingReply>((resolve) => {
+        timer = setTimeout(() => resolve(missingReply), this.timeoutMs);
       });
-      const reply = await Promise.race([this.provider[operation](binding), deadline]);
-      if (reply === timeout) return timeout;
+      reply = await Promise.race([this.provider[operation](binding), deadline]);
+    } catch {
+      // The provider may have recorded the request before disconnecting.
+      // Never retain or disclose transport error details.
+      return missingReply;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (reply === missingReply) return missingReply;
+    try {
       const { data } = replySchema.safeParse(reply);
       if (!data || data.binding !== binding) return unverified;
       return Object.freeze({ status: 'SIMULATED', reference: `SIM-${data.reference}` } as const);
     } catch {
-      // Provider exceptions may contain credentials, identifiers or money.
+      // Unreadable evidence is an invalid reply, even if validation throws.
       return unverified;
-    } finally {
-      clearTimeout(timer);
     }
   }
 }

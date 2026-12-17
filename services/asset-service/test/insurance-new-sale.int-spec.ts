@@ -174,12 +174,13 @@ describe('durable fixture issuance', () => {
     const actor = { organizationId: org.a, userId: 'USR-ITEST-MANAGER' };
     const command = { assetId: 'AST-ITEST', idempotencyKey: randomUUID(), selection };
     const provider = new FixtureNewSaleProvider();
+    const acknowledge = provider.simulate.bind(provider);
     const simulate = jest.spyOn(provider, 'simulate');
     const stores = [first, second, restarted].map((client) => new NewSaleAttemptStore(client));
     const adapters = stores.map(
       (store) => new NewSaleIssuanceAdapter(insurance, provider, timeoutMs, store),
     );
-    return { org, actor, command, provider, simulate, stores, adapters };
+    return { org, actor, command, provider, acknowledge, simulate, stores, adapters };
   }
 
   it('races two clients on the unique insert, replays after restart and isolates tenant and input', async () => {
@@ -253,6 +254,47 @@ describe('durable fixture issuance', () => {
       status: 500,
     });
     expect(dispatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('reconciles a lost acknowledgement across clients without redispatch or policy writes', async () => {
+    const { actor, command, provider, acknowledge, simulate, adapters } = setup();
+    const lookup = jest.spyOn(provider, 'lookup');
+    let reference: string | undefined;
+    simulate.mockImplementationOnce(async (binding) => {
+      reference = (await acknowledge(binding)).reference;
+      throw new Error('fixture disconnected after recording');
+    });
+
+    const uncertain = { status: 'UNVERIFIED' };
+    await expect(asActor(actor, () => adapters[0].issue(command))).resolves.toEqual(uncertain);
+    const cold = adapters[2];
+    await expect(
+      asActor({ ...actor, userId: id('USR') }, () => cold.status(command)),
+    ).rejects.toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+    await asActor(actor, async () => {
+      const where = { organizationId: actor.organizationId };
+      const attempts = () =>
+        restarted.client.idempotencyKey.findMany({
+          where,
+          select: { state: true, responseBody: true },
+        });
+      await expect(cold.issue(command)).resolves.toEqual(uncertain);
+      expect(lookup).not.toHaveBeenCalled();
+      lookup.mockResolvedValueOnce(await new FixtureNewSaleProvider().simulate('other'));
+      await expect(cold.status(command)).resolves.toEqual(uncertain);
+      await expect(attempts()).resolves.toEqual([
+        { state: 'COMPLETED', responseBody: { status: 'TIMED_OUT' } },
+      ]);
+      const receipt = { status: 'SIMULATED', reference: `SIM-${reference}` };
+      await expect(cold.status(command)).resolves.toEqual(receipt);
+      await expect(adapters[1].issue(command)).resolves.toEqual(receipt);
+      await expect(attempts()).resolves.toEqual([{ state: 'COMPLETED', responseBody: receipt }]);
+      expect(simulate).toHaveBeenCalledTimes(1);
+      expect(lookup.mock.calls).toEqual([simulate.mock.calls[0], simulate.mock.calls[0]]);
+      await expect(restarted.client.insurancePolicy.count({ where })).resolves.toBe(0);
+      await expect(restarted.client.assetTimelineEntry.count({ where })).resolves.toBe(0);
+      await expect(restarted.client.outboxMessage.count({ where })).resolves.toBe(0);
+    });
   });
 
   it('requires explicit lookup after timeout and persists verified late evidence', async () => {
