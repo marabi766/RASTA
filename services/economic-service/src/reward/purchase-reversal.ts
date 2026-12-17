@@ -7,11 +7,13 @@ import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
 type PurchaseReview =
   { status: 'PENDING' | 'APPLIED'; rewardIds: string[] } | { status: 'REJECTED'; rewardIds: [] };
 
-type Grant = { id: string; userId?: string; points?: number };
+type Grant = { id: string; userId?: string; ruleId?: string; points?: number };
+type Evaluation = { userId: string; ruleIds: string[] };
 export type PurchaseReversalStatus = 'PENDING' | 'PARTIALLY_APPLIED' | 'APPLIED' | 'REJECTED';
 type Snapshot = {
   status: PurchaseReversalStatus;
   grants: Grant[];
+  evaluation: Evaluation | null;
 };
 
 type Evidence = {
@@ -19,6 +21,7 @@ type Evidence = {
   cases: SettlementReversalStatus[];
   fullyReversed: boolean;
   grants: Grant[];
+  evaluation: Evaluation | null;
 };
 
 /**
@@ -65,7 +68,7 @@ export async function readPurchaseReversalGrants(
   return readPurchaseReversalSnapshot(db, organizationId, orderId, settlementId, true);
 }
 
-/** Keep status and immutable grant facts in one statement snapshot. */
+/** Keep status, frozen evaluation and grants in one statement snapshot. */
 async function readPurchaseReversalSnapshot(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
   organizationId: string,
@@ -84,7 +87,8 @@ async function readPurchaseReversalSnapshot(
            (
              SELECT COALESCE(jsonb_agg(
                       CASE WHEN ${includeMembers}
-                        THEN jsonb_build_object('id', g.id, 'userId', g.user_id, 'points', g.points)
+                        THEN jsonb_build_object('id', g.id, 'userId', g.user_id,
+                                                'ruleId', g.rule_id, 'points', g.points)
                         ELSE jsonb_build_object('id', g.id)
                       END ORDER BY g.id), '[]'::jsonb)
              FROM reward g
@@ -96,7 +100,21 @@ async function readPurchaseReversalSnapshot(
                AND g.trigger_event = 'ORDER_COMPLETED' AND g.source_reference = t.source_reference
                AND g.points > 0 AND NOT g.monetised AND g.credit_amount_minor = 0
                AND g.journal_id IS NULL AND g.currency = t.currency
-           ) AS grants
+           ) AS grants,
+           CASE WHEN ${includeMembers} THEN (
+             SELECT jsonb_build_object('userId', e.subject_user_id, 'ruleIds', ARRAY(
+               SELECT rule.id FROM reward_rule rule
+                WHERE rule.id = ANY(e.rule_ids)
+                  AND (rule.organization_id = ${organizationId} OR rule.organization_id IS NULL)
+                  AND rule.trigger_event = e.trigger_event
+                  AND rule.reward_type = 'POINTS' AND rule.credit_per_point_minor IS NULL
+                ORDER BY rule.id
+             ))
+             FROM reward_source_evaluation e
+             WHERE e.organization_id = ${organizationId} AND e.source_reference = t.source_reference
+               AND e.trigger_event = 'ORDER_COMPLETED' AND e.origin = 'EVENT'
+               AND e.outcome = 'EVALUATED' AND e.subject_user_id IS NOT NULL
+           ) END AS evaluation
     FROM "transaction" t
     JOIN settlement s ON s.transaction_id = t.id AND s.id = ${settlementId}
      AND s.organization_id = ${organizationId} AND s.payer_organization_id = ${organizationId}
@@ -134,12 +152,18 @@ async function readPurchaseReversalSnapshot(
   `;
   const [row] = rows;
   if (!row || rows.length !== 1) return null;
-  const { status, cases, fullyReversed } = row;
+  const { status, cases, fullyReversed, evaluation } = row;
   const byId = new Map<string, Grant>();
   for (const grant of row.grants) {
     if (!grant.id?.trim()) return null;
     const prior = byId.get(grant.id);
-    if (prior && (prior.userId !== grant.userId || prior.points !== grant.points)) return null;
+    if (
+      prior &&
+      (prior.userId !== grant.userId ||
+        prior.ruleId !== grant.ruleId ||
+        prior.points !== grant.points)
+    )
+      return null;
     byId.set(grant.id, grant);
   }
   const grants = [...byId.values()];
@@ -148,10 +172,12 @@ async function readPurchaseReversalSnapshot(
   // or while another proposal awaits approval. Never prorate or debit points.
   if (cases.includes('APPLIED')) {
     if (status !== (fullyReversed ? 'REVERSED' : 'PARTIALLY_REVERSED')) return null;
-    return { status: fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED', grants };
+    return { status: fullyReversed ? 'APPLIED' : 'PARTIALLY_APPLIED', grants, evaluation };
   }
   if (status !== 'SETTLED') return null;
-  if (cases.includes('OPEN') || cases.includes('PROPOSED')) return { status: 'PENDING', grants };
-  if (cases.length === 1 && cases[0] === 'REJECTED') return { status: 'REJECTED', grants: [] };
+  if (cases.includes('OPEN') || cases.includes('PROPOSED'))
+    return { status: 'PENDING', grants, evaluation };
+  if (cases.length === 1 && cases[0] === 'REJECTED')
+    return { status: 'REJECTED', grants: [], evaluation: null };
   return null;
 }
