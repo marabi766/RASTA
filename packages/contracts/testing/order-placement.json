@@ -1,0 +1,33 @@
+{
+  "body": {
+    "lines": [
+      {
+        "offerId": "OFR_1",
+        "offerVersion": 4,
+        "quantity": 3
+      }
+    ]
+  },
+  "key": "sub_AAAAAAAAAAAAAAAAAAAA",
+  "view": {
+    "id": "ORD_1",
+    "status": "PENDING",
+    "buyerOrganizationId": "ORG-BUYER",
+    "supplierOrganizationId": "ORG-SELLER",
+    "currency": "IRR",
+    "totalAmountMinor": "27021597764222979",
+    "lines": [
+      {
+        "offerId": "OFR_1",
+        "offerVersion": 4,
+        "quantity": 3,
+        "id": "OLN_1",
+        "productId": "PRD_1",
+        "unitPriceMinor": "9007199254740993",
+        "lineTotalMinor": "27021597764222979",
+        "currency": "IRR"
+      }
+    ]
+  },
+  "proof": "JHtf947f9eDjW0qdeot86bX5IoVoqFe_au5i2ur6h30"
+}

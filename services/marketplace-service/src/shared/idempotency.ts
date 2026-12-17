@@ -8,7 +8,7 @@ import { ENV } from '../tokens';
 import { SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import { CLAIM_WAIT_MS, WAIT_TRANSACTION_SLACK_MS } from '../config/operation-budgets';
 
-import { ReturnCompletion } from './return-receipt';
+import { WriteCompletion } from './return-receipt';
 
 export { CLAIM_WAIT_MS };
 
@@ -284,8 +284,8 @@ export class IdempotencyStore {
     }
 
     if (existing.state === 'IN_PROGRESS') throw inFlight(endpoint);
-    if (existing.responseStatus == null && ReturnCompletion.appliesTo(endpoint)) {
-      throw RastaError.internal('Missing return completion status');
+    if (existing.responseStatus == null && WriteCompletion.appliesTo(endpoint)) {
+      throw RastaError.internal('Missing write completion status');
     }
 
     return {
@@ -472,7 +472,7 @@ export class IdempotencyStore {
     work: (record: RecordResponse<T>) => Promise<T>,
     stillVisible: ReplayGuard<T>,
   ): Promise<{ result: T; executed: boolean }> {
-    const receipt = ReturnCompletion.forWrite(endpoint, key, body, successStatus);
+    const receipt = WriteCompletion.forWrite(endpoint, key, body, successStatus);
     const claim = await this.claim(endpoint, key, body);
     if (claim.kind === 'REPLAY') {
       const stored = claim.body as T;

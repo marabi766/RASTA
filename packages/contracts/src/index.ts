@@ -29,6 +29,7 @@ export {
   orderReviewReceiptSchema,
   type OrderReviewReceipt,
 } from './common/order-review-receipt';
+export { ORDER_PLACEMENT, orderPlacementMessage, orderPlacementReceiptSchema } from './common/order-placement';
 export { RETURN_WRITE, returnReceiptMessage, returnReceiptSchema } from './common/return-receipt';
 
 export {

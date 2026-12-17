@@ -402,7 +402,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
   const released = {
     where: {
       organizationId: 'ORG-UNIT',
-      endpoint: 'POST /v1/orders',
+      endpoint: 'POST /v1/products',
       key: 'K',
       claimToken: expect.any(String),
       state: 'IN_PROGRESS',
@@ -417,7 +417,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
     const before = Date.now();
     const outcome = await asTenant(() =>
       store.execute(
-        'POST /v1/orders',
+        'POST /v1/products',
         'K',
         {},
         201,
@@ -460,7 +460,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
     await expect(
       asTenant(() =>
         store.execute(
-          'POST /v1/orders',
+          'POST /v1/products',
           'K',
           {},
           201,
@@ -484,7 +484,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
 
     const error = await asTenant(() =>
       store.execute(
-        'POST /v1/orders',
+        'POST /v1/products',
         'K',
         {},
         201,
@@ -509,7 +509,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
     await expect(
       asTenant(() =>
         store.execute(
-          'POST /v1/orders',
+          'POST /v1/products',
           'K',
           {},
           201,
@@ -536,7 +536,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
     const work = jest.fn().mockRejectedValue(new Error('insufficient stock'));
 
     await expect(
-      asTenant(() => store.execute('POST /v1/orders', 'K', {}, 201, work, stillVisible)),
+      asTenant(() => store.execute('POST /v1/products', 'K', {}, 201, work, stillVisible)),
     ).rejects.toThrow('insufficient stock');
     expect(idempotencyKey.deleteMany).toHaveBeenCalledWith(released);
     expect(workTx.idempotencyKey.updateMany).not.toHaveBeenCalled();
@@ -556,7 +556,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
     try {
       const error = await asTenant(() =>
         store.execute(
-          'POST /v1/orders',
+          'POST /v1/products',
           RAW_KEY,
           { note: 'SENTINEL-body' },
           201,
@@ -569,7 +569,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
       expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(1);
       expect(logged).toHaveBeenCalledTimes(1);
       expect(logged.mock.calls[0]?.[0]).toEqual({
-        endpoint: 'POST /v1/orders',
+        endpoint: 'POST /v1/products',
         errorName: 'Error',
         errorCode: 'P1001',
       });
@@ -603,7 +603,7 @@ describe('IdempotencyStore.execute — the response is stored in the work’s tr
     const guard = jest.fn(stillVisible);
 
     await expect(
-      asTenant(() => store.execute('POST /v1/orders', 'K', {}, 201, work, guard)),
+      asTenant(() => store.execute('POST /v1/products', 'K', {}, 201, work, guard)),
     ).resolves.toEqual({ result: { id: 'ORD_STORED' }, executed: false });
     expect(guard).toHaveBeenCalledWith({ id: 'ORD_STORED' });
     expect(work).not.toHaveBeenCalled();

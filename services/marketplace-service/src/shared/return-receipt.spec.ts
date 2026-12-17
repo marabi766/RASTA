@@ -2,6 +2,10 @@ import type { ExecutionContext } from '@nestjs/common';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { firstValueFrom, from } from 'rxjs';
 import { base, key, proofs } from '../../../../packages/contracts/testing/return-receipt.json';
+import * as placement from '../../../../packages/contracts/testing/order-placement.json';
+import { OrderController } from '../order/order.controller';
+import type { OrderService } from '../order/order.service';
+import type { OrderSagaClient } from '../temporal/saga.client';
 import type { MarketplaceEnv } from '../config/env';
 import type { PrismaService } from '../prisma/prisma.service';
 import { OrderReturnsController, ReturnController } from '../returns/return.controller';
@@ -21,9 +25,13 @@ type Row = Record<string, unknown>;
 
 // Exercise the controllers, claim, transactional completion, replay and HTTP projection together.
 // Only the persistence adapter and the underlying return transition are simulated.
-function harness(op: Operation, changes: Row = {}) {
+function harness(op: Operation | 'PLACE', changes: Row = {}) {
   const org =
-    op === 'REQUEST' || op === 'CANCEL' ? base.buyerOrganizationId : base.supplierOrganizationId;
+    op === 'PLACE'
+      ? placement.view.buyerOrganizationId
+      : op === 'REQUEST' || op === 'CANCEL'
+        ? base.buyerOrganizationId
+        : base.supplierOrganizationId;
   let row: Row | undefined;
   const idempotencyKey = {
     create: jest.fn(async ({ data }: { data: Row }) => {
@@ -49,12 +57,15 @@ function harness(op: Operation, changes: Row = {}) {
     MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
   } as MarketplaceEnv);
   const guard = jest.fn().mockResolvedValue(undefined);
-  const view = {
-    ...base,
-    status: statuses[op],
-    cancelledFrom: op === 'CANCEL' ? 'REQUESTED' : null,
-    ...changes,
-  };
+  const view =
+    op === 'PLACE'
+      ? { ...placement.view, ...changes }
+      : {
+          ...base,
+          status: statuses[op],
+          cancelledFrom: op === 'CANCEL' ? 'REQUESTED' : null,
+          ...changes,
+        };
   const work = jest.fn(async (...args: unknown[]) => {
     const record = args.at(-1) as (client: typeof tx, response: Row) => Promise<void>;
     await record(tx, view);
@@ -73,17 +84,28 @@ function harness(op: Operation, changes: Row = {}) {
     lines: base.lines.map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
   };
   const controller = new ReturnController(service, store);
+  const orderController = new OrderController(
+    { place: work, assertReplayVisible: guard } as unknown as OrderService,
+    { start: jest.fn().mockResolvedValue(undefined) } as unknown as OrderSagaClient,
+    store,
+  );
   const call = () =>
-    op === 'REQUEST'
-      ? new OrderReturnsController(service, store).request(base.orderId, body, key)
-      : op === 'CANCEL'
-        ? controller.cancel(base.id, { expectedStatus: 'REQUESTED' }, key)
-        : controller.decide(base.id, { decision: op }, key);
+    op === 'PLACE'
+      ? orderController.place(placement.body, placement.key)
+      : op === 'REQUEST'
+        ? new OrderReturnsController(service, store).request(base.orderId, body, key)
+        : op === 'CANCEL'
+          ? controller.cancel(base.id, { expectedStatus: 'REQUESTED' }, key)
+          : controller.decide(base.id, { decision: op }, key);
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
   const bearer =
     encode({ alg: 'none' }) +
     '.' +
-    encode({ org_id: org, org_ids: [org], org_roles: [org + ':OPERATOR'] }) +
+    encode({
+      org_id: org,
+      org_ids: [org],
+      org_roles: [org + (op === 'PLACE' ? ':PROCUREMENT_USER' : ':OPERATOR')],
+    }) +
     '.signature';
   const invoke = (token = bearer) =>
     runWithContext(
@@ -134,7 +156,7 @@ it.each(operations)(
     });
   },
 );
-it.each(operations)(
+it.each([...operations, 'PLACE'] as const)(
   'refuses missing or crossed stored evidence for %s without repeating work',
   async (op) => {
     const { invoke, work, view, stored } = harness(op);
@@ -177,3 +199,34 @@ it.each(['REQUEST', 'CANCEL'] as const)(
     expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
   },
 );
+
+it('signs the placement on first delivery and authorized replay without storing a bearer or proof', async () => {
+  const { invoke, work, view, stored, guard, idempotencyKey } = harness('PLACE');
+  const expected = { ...view, receiptProof: placement.proof };
+  await expect(invoke()).resolves.toEqual(expected);
+  expect(stored().responseBody).toEqual({
+    ...view,
+    binding: expect.stringMatching(/^[a-f0-9]{64}$/),
+  });
+  await expect(invoke()).resolves.toEqual(expected);
+  await expect(invoke('refreshed')).resolves.toMatchObject({
+    receiptProof: expect.not.stringMatching(placement.proof),
+  });
+  guard.mockRejectedValueOnce(new Error('access revoked'));
+  await expect(invoke()).rejects.toThrow('access revoked');
+  expect(guard).toHaveBeenCalledWith(view.id, 'place');
+  expect(guard).toHaveBeenCalledTimes(3);
+  expect(work).toHaveBeenCalledTimes(1);
+  expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { buyerOrganizationId: 'ORG-OTHER' },
+  { lines: [{ ...placement.view.lines[0], offerVersion: 5 }] },
+  { lines: [{ ...placement.view.lines[0], quantity: 1 }] },
+  { lines: [...placement.view.lines, ...placement.view.lines] },
+])('refuses a placement for a different tenant or request before completion', async (changes) => {
+  const { invoke, idempotencyKey } = harness('PLACE', changes);
+  await expect(invoke()).rejects.toThrow('Invalid write result');
+  expect(idempotencyKey.updateMany).not.toHaveBeenCalled();
+});
