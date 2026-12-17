@@ -45,7 +45,7 @@ import { readFromGateway, type ReadResult } from './assets';
 import { BIDI_CONTROL, localDateToIso } from './drivers';
 import { webServerEnv } from './env';
 import { moduleEnabled } from './province';
-import { renderableDate } from './instant';
+import { renderableDate, utcInstant } from './instant';
 import { signPayload, verifyPayload } from './signed-payload';
 import { writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 import type { WebSession } from './session';
@@ -172,26 +172,44 @@ const policyAmount = z
   .nullable()
   .prefault(null);
 
-const policySchema = z.object({
-  id: z.string(),
-  policyNumber: z.string(),
-  insurerName: z.string(),
-  coverage: z.string(),
-  premiumMinor: policyAmount,
-  insuredValueMinor: policyAmount,
-  validFrom: renderableDate,
-  validTo: renderableDate,
-  status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),
-  verification: z
-    .strictObject({
-      source: z.literal('FIXTURE'),
-      result: z.enum(['MATCH', 'MISMATCH', 'UNAVAILABLE']),
-      live: z.literal('UNCONFIRMED'),
-    })
-    .optional(),
-  renewalEligible: z.boolean().optional(),
-  daysUntilExpiry: z.number().int(),
-});
+const policySchema = z
+  .object({
+    id: z.string(),
+    policyNumber: z.string(),
+    insurerName: z.string(),
+    coverage: z.string(),
+    premiumMinor: policyAmount,
+    insuredValueMinor: policyAmount,
+    validFrom: renderableDate,
+    validTo: renderableDate,
+    status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),
+    verification: z
+      .strictObject({
+        source: z.literal('FIXTURE'),
+        result: z.enum(['MATCH', 'MISMATCH', 'UNAVAILABLE']),
+        live: z.literal('UNCONFIRMED'),
+      })
+      .optional(),
+    renewalEligible: z.boolean().optional(),
+    renewalOpensAt: utcInstant.optional(),
+    renewalUnavailableReason: z
+      .enum(['NOT_STARTED', 'TOO_EARLY', 'EXPIRED', 'INACTIVE', 'UNSUPPORTED_COVERAGE', 'OVERLAP'])
+      .optional(),
+    daysUntilExpiry: z.number().int(),
+  })
+  .refine((policy) => {
+    const { renewalEligible, renewalOpensAt, renewalUnavailableReason: reason } = policy;
+    if (reason && renewalEligible !== false) return false;
+    const hasWindow = reason === 'NOT_STARTED' || reason === 'TOO_EARLY' || reason === 'OVERLAP';
+    // Older lists give only a boolean. New opening times must fall inside the policy.
+    if (!renewalOpensAt) return !hasWindow;
+    return (
+      (renewalEligible === true || hasWindow) &&
+      policy.status === 'ACTIVE' &&
+      policy.coverage === 'THIRD_PARTY' &&
+      validityWindowOf(policy.validFrom, policy.validTo, new Date(renewalOpensAt)) === 'CURRENT'
+    );
+  });
 
 export type InsurancePolicySummary = z.infer<typeof policySchema>;
 
@@ -214,6 +232,8 @@ const policyId = seedIdSchema(ID_PREFIXES.insurancePolicy);
 export function canPreviewRenewal(policy: InsurancePolicySummary, now: Date): boolean {
   return (
     policy.renewalEligible === true &&
+    policy.renewalUnavailableReason === undefined &&
+    (policy.renewalOpensAt === undefined || Date.parse(policy.renewalOpensAt) <= now.getTime()) &&
     policyId.safeParse(policy.id).success &&
     policy.status === 'ACTIVE' &&
     policy.coverage === 'THIRD_PARTY' &&

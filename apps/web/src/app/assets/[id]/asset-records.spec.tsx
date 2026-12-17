@@ -510,6 +510,85 @@ describe('fixture comparison', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
+  const renewalOpensAt = '2027-01-09T20:30:00.000Z';
+  const early = {
+    ...renewal,
+    renewalEligible: false,
+    renewalOpensAt,
+    renewalUnavailableReason: 'TOO_EARLY' as const,
+  };
+
+  it('explains a blocked direct selection and offers renewal only on fresh eligibility', () => {
+    const opening = new Date(renewalOpensAt);
+    const { rerender } = render(
+      <AssetRecords
+        {...renewalProps}
+        now={new Date(opening.getTime() - 1)}
+        policies={ok([early])}
+        renewal={early}
+        quotes={{ kind: 'NOT_FOUND' }}
+      />,
+    );
+    expect(screen.getByText('بازهٔ بررسی تمدید هنوز آغاز نشده است.')).toBeInTheDocument();
+    expect(screen.getByText(formatJalaliDateTime(renewalOpensAt)).closest('time')).toHaveAttribute(
+      'datetime',
+      renewalOpensAt,
+    );
+    expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+
+    const opened = { ...renewal, renewalOpensAt };
+    const props = { ...renewalProps, policies: ok([opened]), renewal: opened };
+    rerender(<AssetRecords {...props} now={opening} />);
+    expect(screen.getByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeInTheDocument();
+    expect(screen.queryByText(/هنوز آغاز نشده است/)).toBeNull();
+
+    rerender(<AssetRecords {...props} now={new Date(renewal.validTo)} />);
+    expect(screen.getByText('اعتبار بیمه‌نامه به پایان رسیده است.')).toBeInTheDocument();
+    expect(screen.queryByText('آغاز بازهٔ بررسی تمدید')).toBeNull();
+    expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+    expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+  });
+
+  it.each([
+    ['OVERLAP', { renewalOpensAt }, /دورهٔ پیشنهادی تمدید با بیمه‌نامهٔ فعال دیگری هم‌پوشانی دارد/],
+    ['EXPIRED', { validTo: NOW.toISOString() }, /اعتبار بیمه‌نامه به پایان رسیده است/],
+    ['INACTIVE', { status: 'CANCELLED' }, /این بیمه‌نامه فعال نیست/],
+    ['UNSUPPORTED_COVERAGE', { coverage: 'COMPREHENSIVE' }, /فقط برای بیمهٔ شخص ثالث/],
+    [
+      'NOT_STARTED',
+      { validFrom: '2027-01-10T12:00:00Z', renewalOpensAt: '2027-01-10T12:00:00Z' },
+      /دورهٔ بیمه‌نامه هنوز آغاز نشده است/,
+    ],
+  ] as const)(
+    'explains %s without a renewal action or sample price',
+    (reason, override, wording) => {
+      const selected = {
+        ...renewal,
+        ...override,
+        renewalEligible: false,
+        renewalUnavailableReason: reason,
+      };
+      render(<AssetRecords {...renewalProps} policies={ok([selected])} renewal={selected} />);
+      expect(screen.getByText(wording)).toBeInTheDocument();
+      expect(screen.queryByText(reason)).toBeNull();
+      expect(screen.queryByRole('link', { name: /بررسی پیشنهادهای تمدید/ })).toBeNull();
+      expect(screen.queryByText(/۹٬۲۲۳/)).toBeNull();
+    },
+  );
+
+  it('withholds renewal details outside comparison access', () => {
+    const props = { ...renewalProps, policies: ok([early]), renewal: early };
+    const { rerender } = render(
+      <AssetRecords {...props} quoteLinks={undefined} quotes={undefined} />,
+    );
+    expect(screen.queryByText('آغاز بازهٔ بررسی تمدید')).toBeNull();
+    expect(screen.queryByText(/بازهٔ بررسی تمدید هنوز/)).toBeNull();
+    rerender(<AssetRecords {...props} quotes={{ kind: 'FORBIDDEN' }} />);
+    expect(screen.queryByText('آغاز بازهٔ بررسی تمدید')).toBeNull();
+    expect(screen.queryByText(/بازهٔ بررسی تمدید هنوز/)).toBeNull();
+  });
+
   it.each([false, undefined])(
     'hides renewal without affirmative eligibility (%s)',
     (renewalEligible) => {
