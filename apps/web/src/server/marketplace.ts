@@ -1,3 +1,4 @@
+import { ID_PREFIXES, plainText, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 import { callGateway, GatewayRequestError } from './gateway';
 import { tenantCredential } from './session-organization';
@@ -55,6 +56,27 @@ const productPageSchema = z.object({
 
 export type ProductPage = z.infer<typeof productPageSchema>;
 
+export const MAX_CATALOGUE_QUERY = 200;
+export const catalogueQuery = plainText().min(1).max(MAX_CATALOGUE_QUERY);
+
+const DEFAULT_SEARCH_LIMIT = 25;
+const productIdentifier = seedIdSchema(ID_PREFIXES.product);
+// Only send selection fields to the seller's client form, never the comparison offers.
+const catalogueChoice = z.object({
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+  sku: plainText().min(1).max(64),
+  name: plainText().min(1).max(200),
+  category: plainText().min(1).max(100),
+  unit: plainText().min(1).max(32),
+});
+export type CatalogueChoice = z.infer<typeof catalogueChoice>;
+const catalogueChoices = z.object({
+  items: z
+    .array(catalogueChoice)
+    .max(DEFAULT_SEARCH_LIMIT)
+    .refine((items) => new Set(items.map(({ id }) => id)).size === items.length),
+});
+
 const offersPageSchema = z.object({
   items: z.array(offerSchema),
 });
@@ -96,17 +118,38 @@ export interface ProductSearchQuery {
   readonly sort?: (typeof OFFER_SORTS)[number];
 }
 
-export function searchProducts(
-  session: WebSession,
-  query: ProductSearchQuery = {},
-): Promise<ReadResult<ProductPage>> {
+function productSearchPath(query: ProductSearchQuery): string {
   const params = new URLSearchParams();
   if (query.q) params.set('q', query.q);
   if (query.category) params.set('category', query.category);
   if (query.sort) params.set('sort', query.sort);
   const search = params.toString();
 
-  return read(session, `/v1/products${search ? `?${search}` : ''}`, productPageSchema);
+  return `/v1/products${search ? `?${search}` : ''}`;
+}
+
+export function searchProducts(
+  session: WebSession,
+  query: ProductSearchQuery = {},
+): Promise<ReadResult<ProductPage>> {
+  return read(session, productSearchPath(query), productPageSchema);
+}
+
+export async function searchCatalogueChoices(
+  session: WebSession,
+  q: string,
+): Promise<ReadResult<z.infer<typeof catalogueChoices>>> {
+  const result = await read(session, productSearchPath({ q }), catalogueChoices);
+  // Name/SKU search requires a published offer. Preserve first listings by exact catalogue ID.
+  if (result.kind !== 'OK' || result.data.items.length || !productIdentifier.safeParse(q).success) {
+    return result;
+  }
+  const exact = await read(
+    session,
+    `/v1/products/${encodeURIComponent(q)}`,
+    catalogueChoice.refine(({ id }) => id === q).transform((item) => ({ items: [item] })),
+  );
+  return exact.kind === 'NOT_FOUND' ? result : exact;
 }
 
 export function fetchProduct(session: WebSession, productId: string): Promise<ReadResult<Product>> {
