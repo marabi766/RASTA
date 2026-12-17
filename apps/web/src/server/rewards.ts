@@ -42,6 +42,7 @@ const grant = z.object({
 
 interface MyRewards {
   readonly balance: number | null;
+  readonly purchaseSummary?: { grossPoints: number; orderCount: number };
   readonly rewards: z.infer<typeof grant>[];
   readonly nextCursor?: string;
 }
@@ -89,32 +90,56 @@ export async function fetchMyRewards(
     return { kind: 'INVALID_HISTORY' };
   }
   const limit = expanded ? EXPANDED_GRANT_LIMIT : RECENT_GRANT_LIMIT;
+  const purchases = history === PURCHASE_HISTORY;
   const schema = z
     .object({
       balance: z
         .object({ ...owner, totalPoints: z.number().int().nonnegative().max(maxTotalPoints) })
         .nullable(),
-      rewards: z.array(grant.extend({ ...owner, id: z.string().regex(/^\S+$/u) })).max(limit),
+      purchaseSummary: z
+        .object({
+          ...owner,
+          triggerEvent: z.literal(purchaseTrigger),
+          grossPoints: z.number().int().nonnegative().safe(),
+          orderCount: z.number().int().nonnegative().safe(),
+        })
+        .optional(),
+      rewards: z
+        .array(
+          grant.extend({
+            ...owner,
+            id: z.string().regex(/^\S+$/u),
+            sourceReference: purchases ? z.string().regex(/^\S+$/u) : z.unknown(),
+          }),
+        )
+        .max(limit),
       nextCursor: grantCursor.optional(),
     })
-    .refine(({ balance, rewards, nextCursor }) => {
-      if (
-        history === PURCHASE_HISTORY &&
-        rewards.some((row) => row.triggerEvent !== purchaseTrigger)
-      )
-        return false;
+    .refine(({ balance, rewards, nextCursor, purchaseSummary }) => {
+      if (purchases !== (purchaseSummary !== undefined)) return false;
       if (
         nextCursor !== undefined &&
         (rewards.length !== limit || rewards.at(-1)?.id !== nextCursor)
       )
         return false;
-      if (!balance) return rewards.length === 0;
+      if (!balance && rewards.length > 0) return false;
       const ids = new Set(rewards.map(({ id }) => id));
+      if (ids.size !== rewards.length || (cursor && ids.has(cursor))) return false;
       const recentPoints = rewards.reduce((sum, { points }) => sum + points, 0);
+      if (!purchaseSummary) return recentPoints <= (balance?.totalPoints ?? 0);
+      if (rewards.some((row) => row.triggerEvent !== purchaseTrigger)) return false;
+      const { grossPoints, orderCount } = purchaseSummary;
+      const orders = new Set(rewards.map((row) => row.sourceReference)).size;
+      if (!cursor && !nextCursor) return grossPoints === recentPoints && orderCount === orders;
+      // Other pages can add grants for orders already present. Each new order
+      // still needs at least one point outside this page.
+      const unseenPoints = grossPoints - recentPoints;
       return (
-        ids.size === rewards.length &&
-        (!cursor || !ids.has(cursor)) &&
-        recentPoints <= balance.totalPoints
+        !!balance &&
+        unseenPoints > 0 &&
+        orderCount > 0 &&
+        orderCount >= orders &&
+        orderCount - orders <= unseenPoints
       );
     });
 
@@ -127,11 +152,19 @@ export async function fetchMyRewards(
   if (cursor && result.kind === 'UNAVAILABLE' && result.status === 400)
     return { kind: 'INVALID_HISTORY', correlationId: result.correlationId };
   if (result.kind !== 'OK') return result;
-  const { balance, rewards, nextCursor } = result.data;
+  const { balance, rewards, nextCursor, purchaseSummary } = result.data;
   return {
     kind: 'OK',
     data: {
       balance: balance?.totalPoints ?? null,
+      ...(purchaseSummary
+        ? {
+            purchaseSummary: {
+              grossPoints: purchaseSummary.grossPoints,
+              orderCount: purchaseSummary.orderCount,
+            },
+          }
+        : {}),
       ...(nextCursor ? { nextCursor } : {}),
       rewards: rewards.map(({ points, grantedAt, triggerEvent }) => ({
         points,

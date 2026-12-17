@@ -248,7 +248,7 @@ export default async function RewardsPage({
           <>
             {result.data.balance !== null && (
               <dl className="rounded-lg border border-border bg-surface-base p-5">
-                <dt className="text-sm text-content-muted">مجموع امتیازهای من</dt>
+                <dt className="text-sm text-content-muted">موجودی فعلی امتیازهای من</dt>
                 <dd className="mt-2 text-3xl font-bold tabular-nums">
                   {points(result.data.balance)}
                 </dd>
@@ -290,6 +290,28 @@ export default async function RewardsPage({
                 </div>
               }
             >
+              {result.data.purchaseSummary && (
+                <div className="mb-4 rounded-lg border border-border bg-surface-base p-4">
+                  <dl className="grid gap-4 sm:grid-cols-2">
+                    <div>
+                      <dt className="text-sm text-content-muted">کل امتیازهای کسب‌شده از خرید</dt>
+                      <dd className="mt-1 text-xl font-bold tabular-nums">
+                        {points(result.data.purchaseSummary.grossPoints)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-sm text-content-muted">تعداد سفارش‌های امتیازدار</dt>
+                      <dd className="mt-1 text-xl font-bold tabular-nums">
+                        {points(result.data.purchaseSummary.orderCount)}
+                      </dd>
+                    </div>
+                  </dl>
+                  <p className="mt-3 text-sm text-content-muted">
+                    این آمار همهٔ خریدهای تکمیل‌شده را در بر می‌گیرد. هر سفارش با چند پاداش هم فقط
+                    یک بار شمرده می‌شود.
+                  </p>
+                </div>
+              )}
               {result.data.rewards.length === 0 ? (
                 <EmptyState title="در این فهرست امتیازی برای نمایش وجود ندارد" />
               ) : (

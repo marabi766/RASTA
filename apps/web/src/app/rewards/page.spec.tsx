@@ -458,6 +458,13 @@ const fullPage = Array.from({ length: 100 }, (_, index) => ({
   points: 1,
 }));
 
+const singlePurchase = {
+  ...owner,
+  triggerEvent: 'ORDER_COMPLETED',
+  grossPoints: 1200,
+  orderCount: 1,
+};
+
 it('resets the cursor on filter changes and keeps purchases scoped through expansion and continuation', async () => {
   const session = member();
   const ctx = pageContext(session);
@@ -472,27 +479,42 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
   expect(all).toContain('فقط خریدهای تکمیل‌شده');
   expect(all).toContain(link(filter));
 
-  const purchases = fullPage.map(({ id }) => ({
+  const purchaseSummary = { ...singlePurchase, grossPoints: 147, orderCount: 100 };
+  const purchases = fullPage.map(({ id }, index) => ({
     ...purchaseGrant,
+    sourceReference: index === 0 ? purchaseGrant.sourceReference : `private-order-${index}`,
     id,
     points: 1,
     grantedAt: olderGrant.grantedAt,
   }));
-  answer({ balance, rewards: purchases.slice(0, 25), nextCursor: purchases[24]?.id });
+  answer({
+    balance,
+    purchaseSummary,
+    rewards: purchases.slice(0, 25),
+    nextCursor: purchases[24]?.id,
+  });
   const recent = await render({ ctx, ...filter });
   expect(recent).toContain(link(expanded));
   expect(recent).toContain(olderGrant.grantedAt);
-  answer({ balance, rewards: purchases, nextCursor: continued.cursor });
+  answer({ balance, purchaseSummary, rewards: purchases, nextCursor: continued.cursor });
   const first = await render({ ctx, ...expanded });
   expect(first).toContain(link(filter));
   expect(first).toContain(link(continued));
-  answer({ balance, rewards: [{ ...purchaseGrant, id: rewardId(1), points: 47 }] });
+  answer({
+    balance,
+    purchaseSummary,
+    rewards: [{ ...purchaseGrant, id: rewardId(1), points: 47 }],
+  });
   const last = await render({ ctx, ...continued });
   expect(last).toContain('۴۷ امتیاز');
   expect(last).not.toContain('نمایش امتیازهای قدیمی‌تر');
   for (const html of [recent, first, last]) {
     expect(html).toContain('>۱٬۲۳۴</dd>');
+    expect(html).toContain('dir="rtl"');
+    expect(html).toContain('موجودی فعلی امتیازهای من');
     expect(html).toContain('امتیاز خریدهای تکمیل‌شده');
+    expect(html).toMatch(/کل امتیازهای کسب‌شده از خرید<\/dt><dd[^>]*>۱۴۷<\/dd>/);
+    expect(html).toMatch(/تعداد سفارش‌های امتیازدار<\/dt><dd[^>]*>۱۰۰<\/dd>/);
     expect(html).toContain('نمایش همهٔ امتیازها');
     expect(html).toContain(link({}));
     expectNotDisclosed(html, [
@@ -523,8 +545,13 @@ it('resets the cursor on filter changes and keeps purchases scoped through expan
 });
 
 it('keeps the overall balance and a way to clear an empty purchase history', async () => {
-  answer({ balance, rewards: [] });
+  answer({
+    balance,
+    rewards: [],
+    purchaseSummary: { ...singlePurchase, grossPoints: 0, orderCount: 0 },
+  });
   const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html.match(/>۰<\/dd>/g)).toHaveLength(2);
   expect(html).toContain('>۱٬۲۳۴</dd>');
   expect(html).toContain('در این فهرست امتیازی');
   expect(html).toContain('href="/rewards#recent-grants"');
@@ -535,10 +562,38 @@ it.each([
   { ...purchaseGrant, userId: 'USR-B' },
   { ...purchaseGrant, organizationId: 'ORG-B' },
 ])('withholds out-of-scope purchase results (case %#)', async (row) => {
-  answer({ balance, rewards: [row] });
+  answer({ balance, rewards: [row], purchaseSummary: singlePurchase });
   const html = await render({ ctx: pageContext(member()), history: 'purchases' });
   expect(html).toContain('دریافت امتیازها ممکن نشد');
   expect(html).not.toMatch(/۱٬۲۳۴|ثبت کارکرد|امتیاز خرید|private-|USR-B|ORG-B/);
+});
+
+it('shows gross earnings independently of available points and counts a twice-rewarded order once', async () => {
+  answer({
+    balance: { ...balance, totalPoints: 7 },
+    rewards: [purchaseGrant, { ...purchaseGrant, id: rewardId(1), points: 15 }],
+    purchaseSummary: { ...singlePurchase, grossPoints: 1215 },
+  });
+  const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html).toContain('>۷</dd>');
+  expect(html).toContain('>۱٬۲۱۵</dd>');
+  expect(html).toContain('>۱</dd>');
+  expectNotDisclosed(html, ['private-', 'USR-A', 'ORG-A', 'IRR', 'ORDER_COMPLETED']);
+});
+
+it.each([
+  undefined,
+  { ...singlePurchase, userId: 'USR-B' },
+  { ...singlePurchase, organizationId: 'ORG-B' },
+  { ...singlePurchase, triggerEvent: grant.triggerEvent },
+  { ...singlePurchase, grossPoints: 1199 },
+  { ...singlePurchase, orderCount: 2 },
+  { ...singlePurchase, orderCount: 0.5 },
+])('withholds the page on an invalid purchase summary (case %#)', async (purchaseSummary) => {
+  answer({ balance, rewards: [purchaseGrant], purchaseSummary });
+  const html = await render({ ctx: pageContext(member()), history: 'purchases' });
+  expect(html).toContain('دریافت امتیازها ممکن نشد');
+  expect(html).not.toMatch(/۱٬۲۳۴|۱٬۲۰۰|امتیاز خرید|private-|USR-B|ORG-B/);
 });
 
 it('follows the scoped link past 100 tied grants and stops on the last page', async () => {
@@ -702,7 +757,7 @@ it.each([
   const html = await render();
   expect(html).toContain('دریافت امتیازها ممکن نشد');
   expect(html).not.toMatch(
-    /مجموع امتیازهای من|ثبت کارکرد|امتیاز خرید|private-|در این فهرست امتیازی/,
+    /موجودی فعلی امتیازهای من|ثبت کارکرد|امتیاز خرید|private-|در این فهرست امتیازی/,
   );
 });
 
@@ -738,7 +793,7 @@ it('distinguishes no balance from a confirmed zero with empty history', async ()
   answer({ balance: null, rewards: [] });
   const empty = await render();
   expect(empty).toContain('در این فهرست امتیازی');
-  expect(empty).not.toContain('مجموع امتیازهای من');
+  expect(empty).not.toContain('موجودی فعلی امتیازهای من');
   answer({ balance: { ...balance, totalPoints: 0 }, rewards: [] });
   const zero = await render();
   expect(zero).toContain('در این فهرست امتیازی');
@@ -762,7 +817,7 @@ it('withholds the balance when the gateway cannot be reached', async () => {
   gateway.mockRejectedValue(new Error('private-network-error'));
   const html = await render();
   expect(html).toContain('دریافت امتیازها ممکن نشد');
-  expect(html).not.toMatch(/private-|مجموع امتیازهای من/);
+  expect(html).not.toMatch(/private-|موجودی فعلی امتیازهای من/);
 });
 
 it('separates the rolling score, window and weighted contributions from the reward total', async () => {
