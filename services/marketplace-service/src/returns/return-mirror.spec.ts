@@ -1,6 +1,12 @@
 import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
 import { UnprocessableEventError, type EventHandler } from '@rasta/nest-common';
-import { decideMirror, mirrorStepOf, type MirroredRequest, type MirrorStep } from './return-mirror';
+import {
+  decideMirror,
+  mirrorLineEvidence,
+  mirrorStepOf,
+  type MirroredRequest,
+  type MirrorStep,
+} from './return-mirror';
 import {
   RETURN_MIRROR_CONSUMED_TOPICS,
   RETURN_MIRROR_CONSUMER,
@@ -9,6 +15,7 @@ import {
   ReturnStepAheadError,
   returnMirrorConsumerFactory,
 } from './return-mirror.consumer';
+import { ReturnRepository } from './return.repository';
 
 /**
  * The return mirror's pure half (RUN-005 PR 3): what an inventory return event is, and whether it
@@ -195,11 +202,15 @@ describe('decideMirror — whether a step may move the request it names', () => 
 
     const [received, second] = step('RETURN_SHIPMENT_RECEIVED');
     const inTransit = request({ status: 'IN_TRANSIT', version: 3, returnShipmentId: SHIPMENT });
-    expect(decideMirror(received, second, inTransit, STRICT)).toBe('APPLY');
+    expect(decideMirror(received, second, inTransit, STRICT, mirrorLineEvidence(first))).toBe(
+      'APPLY',
+    );
 
     const [resolved, fourth] = step('RETURN_SHIPMENT_RESOLVED');
     const inspected = request({ status: 'INSPECTED', version: 5, returnShipmentId: SHIPMENT });
-    expect(decideMirror(resolved, fourth, inspected, STRICT)).toBe('APPLY');
+    expect(decideMirror(resolved, fourth, inspected, STRICT, mirrorLineEvidence(second))).toBe(
+      'APPLY',
+    );
   });
 
   it('calls a step at or below the one reached stale, and one beyond the next ahead', () => {
@@ -341,9 +352,65 @@ describe('decideMirror — whether a step may move the request it names', () => 
         ],
       });
       expect(refusal(() => decideMirror(tooMany, t, inspected, STRICT)).message).toMatch(/exceeds/);
+    });
 
-      const [nothing, n] = step('RETURN_SHIPMENT_RESOLVED', { dispositions: [] });
-      expect(decideMirror(nothing, n, inspected, STRICT)).toBe('APPLY');
+    it('requires evidence even for an empty resolution and refuses legacy event-only hashes', () => {
+      const inTransit = request({ status: 'IN_TRANSIT', version: 3, returnShipmentId: SHIPMENT });
+      const inspected = request({ status: 'INSPECTED', version: 5, returnShipmentId: SHIPMENT });
+      const receipt = step('RETURN_SHIPMENT_RECEIVED');
+      const empty = step('RETURN_SHIPMENT_RESOLVED', { dispositions: [] });
+      for (const hash of [null, 'a'.repeat(64)]) {
+        expect(() => decideMirror(...receipt, inTransit, STRICT, hash)).toThrow(
+          UnprocessableEventError,
+        );
+        expect(() => decideMirror(...empty, inspected, STRICT, hash)).toThrow(
+          UnprocessableEventError,
+        );
+      }
+    });
+
+    it('matches even zero receipts to partial dispatch and compares outcomes per line regardless of order', () => {
+      const other = { ...line, orderLineId: 'OLN_2', productId: 'PRD_2' };
+      const lines = [line, other].map(({ orderLineId, productId }) => ({
+        orderLineId,
+        productId,
+        quantity: 3,
+      }));
+      const partial = { partialDispatchAllowed: true };
+      const inTransit = request({
+        lines,
+        status: 'IN_TRANSIT',
+        version: 3,
+        returnShipmentId: SHIPMENT,
+      });
+      const dispatched = mirrorLineEvidence(
+        step('RETURN_SHIPMENT_DISPATCHED', { lines: [line, other] })[1],
+      );
+      const first = { ...line, receivedQuantity: 2 };
+      const second = { ...other, receivedQuantity: 0 };
+      const receipt = step('RETURN_SHIPMENT_RECEIVED', { lines: [second, first] });
+      expect(decideMirror(...receipt, inTransit, partial, dispatched)).toBe('APPLY');
+      for (const invalid of [[first], [first, { ...second, expectedQuantity: 3 }]]) {
+        const changed = step('RETURN_SHIPMENT_RECEIVED', { lines: invalid });
+        expect(() => decideMirror(...changed, inTransit, partial, dispatched)).toThrow(/dispatch/);
+      }
+      const onlyFirst = mirrorLineEvidence(step('RETURN_SHIPMENT_DISPATCHED')[1]);
+      expect(() => decideMirror(...receipt, inTransit, partial, onlyFirst)).toThrow(/dispatch/);
+
+      const inspected = request({
+        lines,
+        status: 'INSPECTED',
+        version: 5,
+        returnShipmentId: SHIPMENT,
+      });
+      const received = mirrorLineEvidence(receipt[1]);
+      const outcome = { orderLineId: line.orderLineId, disposition: 'RESTOCK', quantity: 2 };
+      const moved = step('RETURN_SHIPMENT_RESOLVED', {
+        dispositions: [{ ...outcome, orderLineId: other.orderLineId }],
+      });
+      expect(() => decideMirror(...moved, inspected, partial, received)).toThrow(/receipt/);
+      const exact = step('RETURN_SHIPMENT_RESOLVED', { dispositions: [outcome] });
+      expect(decideMirror(...exact, inspected, partial, received)).toBe('APPLY');
     });
   });
 });
@@ -462,7 +529,8 @@ describe('ReturnMirrorConsumer without a database', () => {
     ).rejects.toMatchObject({ reason: DLQ_REASONS.SOURCE_UNCONFIRMED });
   });
 
-  function fixture() {
+  function fixture(quantity = ownLine.quantity) {
+    let history = new Map<string, string>();
     const marked = new Set<string>();
     const processedEvent = {
       findUnique: ({ where }: { where: { eventId_consumerName: { eventId: string } } }) => {
@@ -471,19 +539,32 @@ describe('ReturnMirrorConsumer without a database', () => {
       },
       create: jest.fn(({ data }: { data: { eventId: string } }) => marked.add(data.eventId)),
     };
-    const tx = { processedEvent };
+    const tx = {
+      processedEvent,
+      returnStatusHistory: {
+        create: ({ data }: { data: { toStatus: string; commandKeyHash: string } }) =>
+          history.set(data.toStatus, data.commandKeyHash),
+        findFirst: jest.fn(({ where }: { where: { toStatus: string } }) => {
+          const commandKeyHash = history.get(where.toStatus);
+          return commandKeyHash ? { commandKeyHash } : null;
+        }),
+      },
+    };
     const prisma = {
       transaction: jest.fn(async (work: (client: typeof tx) => Promise<unknown>) => {
         const before = row;
+        const previousHistory = new Map(history);
         try {
           return await work(tx);
         } catch (error) {
           row = before;
+          history = previousHistory;
           throw error;
         }
       }),
     };
-    let row = { ...request(), lines: [ownLine], updatedAt: new Date(0) };
+    let row = { ...request(), lines: [{ ...ownLine, quantity }], updatedAt: new Date(0) };
+    const persisted = new ReturnRepository(prisma as never);
     const repository = {
       lockRequest: jest.fn(() => {
         const { lines: _lines, ...locked } = row;
@@ -494,7 +575,8 @@ describe('ReturnMirrorConsumer without a database', () => {
         row = { ...row, ...update };
         return true;
       }),
-      insertHistory: jest.fn(),
+      insertHistory: jest.fn(persisted.insertHistory.bind(persisted)),
+      mirrorLineHash: persisted.mirrorLineHash.bind(persisted),
     };
     const events = { enqueue: jest.fn() };
     const subscription = { start: jest.fn(), stop: jest.fn() };
@@ -609,6 +691,68 @@ describe('ReturnMirrorConsumer without a database', () => {
     await expect(consumer.handle(source)).resolves.toBe('SKIPPED');
     expect(f.events.enqueue).toHaveBeenCalledTimes(index + 1);
   });
+
+  it.each([0, 1, 3])(
+    'accounts for exactly %i units received out of five across restarts and redelivery',
+    async (receivedQuantity) => {
+      const f = fixture(5);
+      const consumer = f.mirror(profile(...required));
+      const shipped = { ...line, expectedQuantity: 5 };
+      await consumer.handle(envelope('RETURN_SHIPMENT_DISPATCHED', { lines: [shipped] }));
+
+      const rejectTwice = async (event: EventEnvelope, applied: number): Promise<void> => {
+        const restarted = f.mirror(profile(...required));
+        for (const attempt of [event, event]) {
+          await expect(restarted.handle(attempt)).rejects.toMatchObject({
+            reason: DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+          });
+        }
+        expect(f.marked.has(event.eventId)).toBe(false);
+        expect(f.repository.advance).toHaveBeenCalledTimes(applied);
+        expect(f.repository.insertHistory).toHaveBeenCalledTimes(applied);
+        expect(f.processedEvent.create).toHaveBeenCalledTimes(applied);
+        expect(f.events.enqueue).toHaveBeenCalledTimes(applied);
+      };
+
+      await rejectTwice(
+        envelope('RETURN_SHIPMENT_RECEIVED', {
+          lines: [{ ...shipped, expectedQuantity: 4, receivedQuantity }],
+        }),
+        1,
+      );
+      await consumer.handle(
+        envelope('RETURN_SHIPMENT_RECEIVED', { lines: [{ ...shipped, receivedQuantity }] }),
+      );
+      await consumer.handle(envelope('RETURN_SHIPMENT_INSPECTED'));
+      const restock = { orderLineId: line.orderLineId, disposition: 'RESTOCK', quantity: 1 };
+      const resolve = (dispositions: (typeof restock)[]): EventEnvelope =>
+        envelope('RETURN_SHIPMENT_RESOLVED', { dispositions });
+      await rejectTwice(resolve([{ ...restock, quantity: 5 }]), 3);
+      if (receivedQuantity > 0) await rejectTwice(resolve([]), 3);
+      if (receivedQuantity === 3) {
+        await rejectTwice(resolve([restock, { ...restock, disposition: 'SCRAP', quantity: 3 }]), 3);
+      }
+      expect(f.row.status).toBe('INSPECTED');
+      const outcomes = receivedQuantity === 0 ? [] : [restock];
+      if (receivedQuantity > 1)
+        outcomes.push({ ...restock, disposition: 'SCRAP', quantity: receivedQuantity - 1 });
+      const corrected = resolve(outcomes);
+      await expect(consumer.handle(corrected)).resolves.toBeUndefined();
+      await expect(consumer.handle(corrected)).resolves.toBe('SKIPPED');
+      expect(f.row.status).toBe('RESOLVED');
+      for (const [toStatus, version] of [
+        ['IN_TRANSIT', 3],
+        ['RECEIVED', 4],
+      ] as const) {
+        expect(f.tx.returnStatusHistory.findFirst).toHaveBeenCalledWith({
+          where: { organizationId: BUYER, returnRequestId: REQUEST, toStatus, version },
+          select: { commandKeyHash: true },
+        });
+      }
+      expect(f.events.enqueue).toHaveBeenCalledTimes(4);
+      expect(f.processedEvent.create).toHaveBeenCalledTimes(4);
+    },
+  );
 
   async function replayBacklog(provinceId: string): Promise<void> {
     const f = fixture();

@@ -5,7 +5,7 @@ import { Prisma } from '../generated/prisma';
 import type { OrderParties } from '../access/access';
 import { PARTY_SELECT, partyWhere, readOrderParties } from '../access/party-lookup';
 import type { ReturnParties } from './return-access';
-import type { ReturnStatus } from './state-machine';
+import { versionAfter, type ReturnStatus } from './state-machine';
 
 /**
  * Data access for return requests.
@@ -231,6 +231,27 @@ export class ReturnRepository {
     data: Prisma.ReturnLineUncheckedCreateInput,
   ): Promise<void> {
     await tx.returnLine.create({ data });
+  }
+
+  async mirrorLineHash(
+    tx: ExtendedPrismaClient,
+    locked: LockedReturnRow,
+    toStatus: 'IN_TRANSIT' | 'RECEIVED',
+  ): Promise<string | null> {
+    const row = await runUnscoped(
+      'the verified supplier event needs the locked buyer request’s own shipment history',
+      () =>
+        tx.returnStatusHistory.findFirst({
+          where: {
+            organizationId: locked.organizationId,
+            returnRequestId: locked.id,
+            toStatus,
+            version: versionAfter(toStatus, toStatus),
+          },
+          select: { commandKeyHash: true },
+        }),
+    );
+    return row?.commandKeyHash ?? null;
   }
 
   async insertHistory(
