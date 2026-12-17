@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { runWithContext } from '@rasta/nest-common';
+import { RastaError, runWithContext } from '@rasta/nest-common';
 import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
 import type { IdempotencyKey, Rfq } from '../generated/prisma';
@@ -10,6 +10,7 @@ import { initializeScoring, inspectEvaluation, recordScoring } from '../rfq/scor
 import { freezeEvaluation } from '../rfq/evaluation-record';
 import { EnvKekProvider } from '../rfq/key-provider';
 import { type openingBids, writeOpeningProof } from '../rfq/opening-proof';
+import { SUPPLIER_SERVICE, type StandingOfOrganization } from '../rfq/supplier-standing.client';
 import { bindSelection, type SelectionBinding, type SelectionEvidence } from './selection';
 import { withBuyerSelection } from './selection-command';
 
@@ -540,6 +541,16 @@ describe('ADR-070 selection', () => {
   });
 });
 
+function eligible(supplier: string): StandingOfOrganization {
+  return {
+    organizationId: supplier,
+    asOf: live.asOf,
+    goodsSupplyApprovedAt: openedAt.toISOString(),
+    contractingApprovedAt: null,
+    suspensions: [],
+  };
+}
+
 async function commandFixture() {
   const { writer, keys, env, access, clock, findMany, matrixDigest } = await fixture();
   const read = jest.fn(async (_userId: string): Promise<SelectionEvidence['live']> => live);
@@ -552,7 +563,33 @@ async function commandFixture() {
     },
   );
   let active = false;
+  const fetchStanding = jest.fn(async (supplier: string) => {
+    expect(active).toBe(false);
+    return eligible(supplier);
+  });
+  const lookup = jest.fn(
+    async ({ where }: { where: { id: string; organizationId: string; rfqId: string } }) =>
+      bids.find(
+        (bid) =>
+          bid.id === where.id &&
+          bid.organizationId === where.organizationId &&
+          bid.rfqId === where.rfqId &&
+          !bid.withdrawnAt,
+      ) ?? null,
+  );
+  const receipt = jest.fn(async (): Promise<{ receipt: string } | null> => ({
+    receipt: 'a'.repeat(64),
+  }));
+  const lockedReceipt = jest.fn(async (): Promise<{ receipt: string } | null> => {
+    expect(active).toBe(true);
+    return { receipt: 'a'.repeat(64) };
+  });
+  Object.assign(writer, { quotationReceipt: { findFirst: lockedReceipt } });
   const prisma = {
+    client: {
+      quotation: { findFirst: lookup },
+      quotationReceipt: { findFirst: receipt },
+    } as unknown as ExtendedPrismaClient,
     async transaction<T>(work: (tx: ExtendedPrismaClient) => Promise<T>): Promise<T> {
       active = true;
       try {
@@ -574,6 +611,7 @@ async function commandFixture() {
     access,
     clock,
     memberships: { read },
+    standing: { fetchStanding },
     repository: { findRfq, lockRfq },
   };
   function execute(
@@ -585,7 +623,21 @@ async function commandFixture() {
       withBuyerSelection(deps, id, command, consume),
     );
   }
-  return { execute, consume, read, findRfq, lockRfq, findMany, env, matrixDigest, clock };
+  return {
+    execute,
+    consume,
+    read,
+    findRfq,
+    lockRfq,
+    findMany,
+    env,
+    matrixDigest,
+    clock,
+    fetchStanding,
+    lookup,
+    receipt,
+    lockedReceipt,
+  };
 }
 
 describe('buyer selection command', () => {
@@ -605,6 +657,27 @@ describe('buyer selection command', () => {
     });
     expect(selected).not.toHaveProperty('unitPriceMinor');
     expect(selected).not.toHaveProperty('amountMinor');
+    expect(selected).not.toHaveProperty('standing');
+    expect(selected).not.toHaveProperty('receipt');
+    expect(f.lookup).toHaveBeenCalledWith({
+      where: { organizationId, rfqId, id: first.id, status: 'SUBMITTED', withdrawnAt: null },
+      select: { supplierOrganizationId: true, revision: true, contentCommitment: true },
+    });
+    for (const read of [f.receipt, f.lockedReceipt])
+      expect(read).toHaveBeenCalledWith({
+        where: {
+          organizationId,
+          rfqId,
+          quotationId: first.id,
+          revision: first.revision,
+          contentCommitment: first.contentCommitment,
+        },
+        select: { receipt: true },
+      });
+    expect(f.fetchStanding).toHaveBeenCalledWith(first.supplierOrganizationId);
+    expect(f.fetchStanding.mock.invocationCallOrder[0]).toBeLessThan(
+      f.lockRfq.mock.invocationCallOrder[0]!,
+    );
     expect(f.read).toHaveBeenCalledWith(buyer.userId);
     f.read.mockResolvedValueOnce({
       ...live,
@@ -615,8 +688,99 @@ describe('buyer selection command', () => {
     });
     await expect(f.execute()).rejects.toMatchObject(forbidden);
     expect(f.read).toHaveBeenCalledTimes(2);
+    expect(f.fetchStanding).toHaveBeenCalledTimes(1);
     expect(f.lockRfq).toHaveBeenCalledTimes(1);
     expect(f.consume).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses suspension or lost goods approval on retry without disclosing the reason', async () => {
+    const f = await commandFixture();
+    const approved = eligible(first.supplierOrganizationId);
+    f.fetchStanding
+      .mockResolvedValueOnce({
+        ...approved,
+        suspensions: [{ suspensionId: 'hold', suspendedAt: live.asOf, reinstatedAt: null }],
+      })
+      .mockResolvedValueOnce({ ...approved, goodsSupplyApprovedAt: null });
+    for (let attempt = 0; attempt < 2; attempt++)
+      await expect(f.execute()).rejects.toMatchObject({
+        status: 422,
+        code: 'BUSINESS_RULE_VIOLATION',
+        details: [
+          { path: 'purchaseOrder', code: 'WINNER_NOT_ELIGIBLE', message: 'Winner is not eligible' },
+        ],
+      });
+    expect(f.fetchStanding).toHaveBeenCalledTimes(2);
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on supplier outages, timeouts, mismatched and incoherent evidence', async () => {
+    const f = await commandFixture();
+    f.fetchStanding
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(RastaError.upstreamTimeout(SUPPLIER_SERVICE, 1000))
+      .mockResolvedValueOnce(eligible(otherOrg))
+      .mockResolvedValueOnce({ ...eligible(first.supplierOrganizationId), asOf: 'invalid' });
+    await expect(f.execute()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
+    await expect(f.execute()).rejects.toMatchObject({ status: 504, code: 'UPSTREAM_TIMEOUT' });
+    await expect(f.execute()).rejects.toMatchObject({ status: 503 });
+    await expect(f.execute()).rejects.toMatchObject({ status: 503 });
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('does not disclose a standing failure to a conflicted evaluator', async () => {
+    const f = await commandFixture();
+    f.fetchStanding.mockRejectedValueOnce(new Error('offline'));
+    await expect(f.execute(choice, scorer)).rejects.toMatchObject(conflict);
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('rejects standing that expires while waiting for the RFQ lock', async () => {
+    const f = await commandFixture();
+    const asOf = new Date(rfq.updatedAt.getTime() - f.env.PROCUREMENT_SUPPLIER_STANDING_MAX_AGE_MS);
+    f.fetchStanding.mockResolvedValueOnce({
+      ...eligible(first.supplierOrganizationId),
+      asOf: asOf.toISOString(),
+    });
+    f.lockRfq.mockImplementationOnce(async () => {
+      jest.spyOn(f.clock, 'now').mockResolvedValue(new Date(rfq.updatedAt.getTime() + 1));
+      return rfq;
+    });
+    await expect(f.execute()).rejects.toMatchObject({ status: 503, code: 'UPSTREAM_UNAVAILABLE' });
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('skips the supplier read for an unknown quotation or missing local evidence', async () => {
+    const f = await commandFixture();
+    await expect(f.execute({ ...choice, quotationId: bid('9').id })).rejects.toMatchObject({
+      status: 404,
+    });
+    f.receipt.mockResolvedValueOnce(null);
+    await expect(f.execute()).rejects.toMatchObject({
+      status: 409,
+      details: [{ code: 'PURCHASE_ORDER_INPUT_CHANGED' }],
+    });
+    expect(f.fetchStanding).not.toHaveBeenCalled();
+    expect(f.consume).not.toHaveBeenCalled();
+  });
+
+  it('never hands changed selection evidence to the consumer', async () => {
+    const f = await commandFixture();
+    const changed = { status: 409, details: [{ code: 'PURCHASE_ORDER_INPUT_CHANGED' }] };
+    f.lockRfq.mockResolvedValueOnce({ ...rfq, version: rfq.version + 1 });
+    await expect(f.execute()).rejects.toMatchObject(changed);
+    f.lookup.mockResolvedValueOnce({
+      ...first,
+      supplierOrganizationId: second.supplierOrganizationId,
+    });
+    await expect(f.execute()).rejects.toMatchObject(changed);
+    f.lookup.mockResolvedValueOnce({ ...first, revision: first.revision - 1 });
+    await expect(f.execute()).rejects.toMatchObject(changed);
+    f.lockedReceipt.mockResolvedValueOnce({ receipt: 'b'.repeat(64) }).mockResolvedValueOnce(null);
+    await expect(f.execute()).rejects.toMatchObject(changed);
+    await expect(f.execute()).rejects.toMatchObject(changed);
+    expect(f.fetchStanding).toHaveBeenCalledTimes(5);
+    expect(f.consume).not.toHaveBeenCalled();
   });
 
   it('denies a reader, mixed supplier and unverified user before resolving memberships', async () => {
@@ -628,6 +792,7 @@ describe('buyer selection command', () => {
     ])
       await expect(f.execute(choice, context)).rejects.toMatchObject(forbidden);
     expect(f.read).not.toHaveBeenCalled();
+    expect(f.fetchStanding).not.toHaveBeenCalled();
     expect(f.lockRfq).not.toHaveBeenCalled();
   });
 
@@ -637,6 +802,7 @@ describe('buyer selection command', () => {
       f.execute(choice, { organizationId: otherOrg, organizationIds: [otherOrg], roles: reader }),
     ).rejects.toMatchObject({ status: 404 });
     expect(f.read).not.toHaveBeenCalled();
+    expect(f.lookup).not.toHaveBeenCalled();
     f.lockRfq.mockResolvedValueOnce({ ...rfq, organizationId: otherOrg });
     await expect(f.execute()).rejects.toMatchObject({ status: 404 });
     expect(f.findMany).not.toHaveBeenCalled();
@@ -656,12 +822,16 @@ describe('buyer selection command', () => {
     f.read.mockRejectedValueOnce(new Error('offline'));
     await expect(f.execute()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
     expect(f.lockRfq).not.toHaveBeenCalled();
-    jest
-      .spyOn(f.clock, 'now')
-      .mockResolvedValueOnce(rfq.updatedAt)
-      .mockResolvedValueOnce(
-        new Date(rfq.updatedAt.getTime() + f.env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS + 1),
-      );
+    expect(f.fetchStanding).not.toHaveBeenCalled();
+    f.lockRfq.mockImplementationOnce(async () => {
+      jest
+        .spyOn(f.clock, 'now')
+        .mockResolvedValueOnce(rfq.updatedAt)
+        .mockResolvedValueOnce(
+          new Date(rfq.updatedAt.getTime() + f.env.PROCUREMENT_RFQ_MEMBERSHIP_MAX_AGE_MS + 1),
+        );
+      return rfq;
+    });
     await expect(f.execute()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
     expect(f.findMany).toHaveBeenCalled();
     expect(f.consume).not.toHaveBeenCalled();
@@ -695,6 +865,7 @@ describe('buyer selection command', () => {
       rank: 2,
       justification,
     });
+    expect(f.fetchStanding).toHaveBeenLastCalledWith(second.supplierOrganizationId);
   });
 
   it('blocks invalid ids and a disabled RFQ profile before any lookup', async () => {

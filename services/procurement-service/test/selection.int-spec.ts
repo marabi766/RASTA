@@ -9,7 +9,8 @@ import { OpeningMemberships } from '../src/rfq/opening-memberships.client';
 import { rfqViewSchema } from '../src/rfq/dto';
 import type { RfqKeyProvider } from '../src/rfq/key-provider';
 import { RfqRepository } from '../src/rfq/rfq.repository';
-import { ENV, RFQ_KEY_PROVIDER } from '../src/tokens';
+import type { SupplierStandingSource } from '../src/rfq/supplier-standing.client';
+import { ENV, RFQ_KEY_PROVIDER, SUPPLIER_STANDING } from '../src/tokens';
 import { actor, bearer, client, key } from './api-helpers';
 import { cleanup, databaseUrl, ownerDatabaseUrl } from './helpers';
 import { HOUR, startRfqApi } from './rfq-helpers';
@@ -148,6 +149,7 @@ it('binds only a distinct selector to complete locked evidence without issuing a
     const deps = {
       prisma: api.prisma,
       memberships: api.get(OpeningMemberships),
+      standing: api.app.get<SupplierStandingSource>(SUPPLIER_STANDING),
       env,
       clock,
       repository: api.get(RfqRepository),
@@ -156,6 +158,7 @@ it('binds only a distinct selector to complete locked evidence without issuing a
     };
     const events = () => api.prisma.client.outboxMessage.count({ where: { organizationId } });
     const before = await events();
+    const consumed = jest.fn();
     const select = (
       subject: string,
       options: {
@@ -191,6 +194,7 @@ it('binds only a distinct selector to complete locked evidence without issuing a
             },
             async (tx, binding) => {
               expect(tx).not.toBe(api.prisma.client);
+              consumed(binding.quotationId);
               return binding;
             },
           ),
@@ -215,6 +219,15 @@ it('binds only a distinct selector to complete locked evidence without issuing a
       status: 422,
       details: [{ code: 'JUSTIFICATION_REQUIRED' }],
     });
+    h.supplier.set(supplierOrganizationId, 'SUSPENDED');
+    await expect(select('selector')).rejects.toMatchObject({
+      status: 422,
+      details: [{ code: 'WINNER_NOT_ELIGIBLE' }],
+    });
+    h.supplier.set(supplierOrganizationId, 'DOWN');
+    await expect(select('selector')).rejects.toMatchObject({ status: 503 });
+    expect(consumed).not.toHaveBeenCalled();
+    h.supplier.set(supplierOrganizationId, 'ELIGIBLE');
     const justification = 'زمان تحویل کوتاه‌تر';
     await expect(select('selector', { choice: lowerId, justification })).resolves.toMatchObject({
       quotationId: lowerId,
@@ -244,6 +257,7 @@ it('binds only a distinct selector to complete locked evidence without issuing a
       rank: 1,
       revision,
     });
+    expect(consumed.mock.calls).toEqual([[lowerId], [quotationId]]);
     expect((await first.rfq(id).expect(200)).body).toMatchObject({
       status: 'EVALUATED',
       version: evaluated.version,
