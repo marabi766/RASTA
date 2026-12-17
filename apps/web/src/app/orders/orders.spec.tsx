@@ -711,7 +711,7 @@ describe('the list', () => {
     );
     expect(screen.getByRole('link', { name })).toHaveAttribute(
       'href',
-      `/orders/ORD_1%232%3F#command-${command}`,
+      withContext(TEST_CONTEXT, `/orders/ORD_1%232%3F?role=SUPPLIER#command-${command}`),
     );
     expect(document.querySelector('form')).toBeNull();
   });

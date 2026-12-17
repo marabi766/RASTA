@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { redirect } from 'next/navigation';
 import type { ReactNode } from 'react';
 
 import { formatMoney } from '@/lib/format';
@@ -11,7 +12,7 @@ import { flashHref } from '@/server/flash';
 import { callGateway } from '@/server/gateway';
 import type { Offer } from '@/server/marketplace';
 import { drawnOffer, matchesPlacementTerms } from '@/server/offer-stamp';
-import { ORDERS_PER_PAGE } from '@/server/orders';
+import { issueOrderCommand, ORDERS_PER_PAGE } from '@/server/orders';
 import { pageContext, pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
@@ -20,8 +21,23 @@ import { actingAccessToken } from '@/test/session-token';
 import ProductOffersPage from '../marketplace/[productId]/page';
 import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
 import OrdersPage from './page';
+import { submitOrderCommand } from './[id]/actions';
+import { IDLE_ORDER_COMMAND_FORM } from './[id]/form-state';
 import OrderPage from './[id]/page';
 
+let mockReferrer: string | null = null;
+jest.mock('next/headers', () => ({
+  headers: async () => ({ get: (name: string) => (name === 'referer' ? mockReferrer : null) }),
+}));
+jest.mock('next/navigation', () => ({
+  redirect: jest.fn(() => {
+    throw new Error('NEXT_REDIRECT');
+  }),
+}));
+jest.mock('@/server/orders', () => ({
+  ...jest.requireActual<typeof import('@/server/orders')>('@/server/orders'),
+  issueOrderCommand: jest.fn(),
+}));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('../marketplace/[productId]/place-order-actions', () => ({
   submitPlaceOrder: jest.fn(),
@@ -30,10 +46,17 @@ jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
     API_GATEWAY_URL: 'http://gateway.test',
+    WEB_PUBLIC_ORIGIN: 'http://portal.test',
     WEB_SESSION_SECRET: 's'.repeat(32),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
   }),
 }));
+
+afterEach(() => {
+  mockReferrer = null;
+  jest.mocked(redirect).mockClear();
+  jest.mocked(issueOrderCommand).mockReset();
+});
 
 const session: WebSession = {
   subject: 'USR_TEST',
@@ -203,6 +226,70 @@ async function followShortcut(
   return document.getElementById(target.hash.slice(1));
 }
 
+const backToQueue = (): string =>
+  href(screen.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' }));
+
+it.each([
+  ['SUPPLIER', 'CONFIRMED', 'FULFILL', 'ثبت تحویل', 'AWAITING_RECEIPT_CONFIRMATION'],
+  [
+    'BUYER',
+    'AWAITING_RECEIPT_CONFIRMATION',
+    'CONFIRM_RECEIPT',
+    'تأیید دریافت',
+    'RECEIPT_CONFIRMED',
+  ],
+] as const)(
+  'returns to page two of the %s %s queue after %s',
+  async (role, status, command, name, nextStatus) => {
+    const first = row(role, status);
+    const order = { ...first, id: 'ORD_SECOND', availableActions: [command] };
+    const filter = `role=${role}&limit=${ORDERS_PER_PAGE}&status=${status}`;
+    await visit(pageHref(session, '/orders', { role, status }), filter, [first], first.id);
+    const second = href(screen.getByRole('link', { name: 'صفحهٔ بعد' }));
+    const paged = `${filter}&cursor=${first.id}`;
+    await visit(second, paged, [order]);
+    const detail = href(screen.getByRole('link', { name: `سفارش ${order.id}` }));
+    expect(detail).toBe(
+      pageHref(session, `/orders/${order.id}`, { role, status, cursor: first.id }),
+    );
+    const shortcut = href(screen.getByRole('link', { name }));
+    expect(shortcut).toBe(`${detail}#command-${command}`);
+    const heading = await followShortcut(shortcut, order);
+    expect(backToQueue()).toBe(second);
+    const form = heading?.closest('form');
+    if (!form) throw new Error('Missing order command form');
+    if (command === 'CONFIRM_RECEIPT') {
+      fireEvent.click(within(form).getByRole('checkbox'));
+      jest
+        .mocked(callGateway)
+        .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'gate' });
+    }
+    const fields = new FormData(form);
+    jest.mocked(issueOrderCommand).mockResolvedValueOnce({
+      kind: 'CREATED',
+      data: { id: order.id },
+      correlationId: 'command-test',
+    });
+    await expect(submitOrderCommand(order.id, IDLE_ORDER_COMMAND_FORM, fields)).rejects.toThrow(
+      'NEXT_REDIRECT',
+    );
+    expect(issueOrderCommand).toHaveBeenCalledTimes(1);
+    expect(issueOrderCommand).toHaveBeenCalledWith(
+      session,
+      order.id,
+      expect.objectContaining({ command }),
+      fields.get(SUBMISSION_FIELD),
+    );
+    mockReferrer = new URL(detail, 'http://portal.test').href;
+    const [[landing]] = jest.mocked(redirect).mock.calls;
+    await followShortcut(landing, { ...order, status: nextStatus, availableActions: [] });
+    expect(screen.queryByRole('form', { name })).toBeNull();
+    expect(backToQueue()).toBe(second);
+    await visit(backToQueue(), paged, []);
+    expect(screen.getByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toBeVisible();
+  },
+);
+
 describe('order detail organization context', () => {
   const order = {
     ...row('SUPPLIER', 'CONFIRMED'),
@@ -211,6 +298,7 @@ describe('order detail organization context', () => {
   };
   const path = `/orders/${order.id}`;
   const buyer = { ...session, organizationId: 'ORG_B' };
+  const queue = { role: 'SUPPLIER', status: 'CONFIRMED', cursor: 'ORD_PREV' };
 
   afterEach(() => {
     jest.mocked(callGateway).mockReset();
@@ -237,6 +325,48 @@ describe('order detail organization context', () => {
     expect(document.querySelector('form, [id^="command-"]')).toBeNull();
     expect(document.getElementsByName(SUBMISSION_FIELD)).toHaveLength(0);
   }
+
+  it('rejects a paginated queue after switching organizations', async () => {
+    await expectRejected({ ...queue, [CONTEXT_PARAM]: pageContext(session) });
+  });
+
+  it.each([
+    { role: 'BUYER' },
+    { role: 'PLATFORM' },
+    { status: 'UNKNOWN' },
+    { cursor: '//foreign.test' },
+    { cursor: 'ORD_1&role=BUYER' },
+  ])('drops invalid queue state %j', async (invalid) => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    await followShortcut(pageHref(session, path, { ...queue, ...invalid }), order);
+    expect(backToQueue()).toBe('/orders');
+  });
+
+  it('ignores arbitrary return URLs and unsigned success flags', async () => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    const urls = { returnTo: 'https://foreign.test', next: '//foreign.test' };
+    await followShortcut(pageHref(session, path, { ...queue, ...urls }), order);
+    expect(backToQueue()).toBe(pageHref(session, '/orders', queue));
+    mockReferrer = new URL(pageHref(session, path, queue), 'http://portal.test').href;
+    await followShortcut(pageHref(session, path, { ...urls, flash: 'CONFIRM' }), order);
+    expect(backToQueue()).toBe('/orders');
+    expect(screen.queryByText('سفارش پذیرفته شد.')).toBeNull();
+  });
+
+  const source = pageHref(session, path, queue);
+  it.each([
+    'malformed',
+    `https://foreign.test${source}`,
+    `http://portal.test${source.replace(order.id, 'ORD_OTHER')}`,
+    `http://portal.test${pageHref(buyer, path, queue)}`,
+    `http://portal.test${source}&ctx=${pageContext(session)}`,
+    `http://portal.test${source}&role=SUPPLIER`,
+  ])('discards an unrelated or ambiguous command referrer %s', async (referrer) => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    mockReferrer = referrer;
+    await followShortcut(flashHref(session, path, order.id, 'CONFIRM'), order);
+    expect(backToQueue()).toBe('/orders');
+  });
 
   it('rejects a supplier link after switching to the buyer of the same order', async () => {
     jest.mocked(currentSession).mockResolvedValue(session);
@@ -491,7 +621,7 @@ it.each([
   expect(document.querySelector('form')).toBeNull();
   const links = orders.map(({ id }) => {
     const link = screen.getByRole('link', { name, description: `سفارش ${id}` });
-    expect(href(link)).toBe(`/orders/${id}#command-${command}`);
+    expect(href(link)).toBe(`${pageHref(session, `/orders/${id}`, { role })}#command-${command}`);
     return href(link);
   });
   for (const [index, order] of orders.entries()) {

@@ -24,7 +24,8 @@ import {
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
 import type { Order, OrderListQuery, OrderPage, ReadResult } from '@/server/orders';
-import { withContext, type InContext } from '@/lib/page-context';
+import type { PageParams } from '@/server/page-context';
+import { contextHref, type InContext } from '@/lib/page-context';
 
 /**
  * The order list (docs/16 § ۱۶٫۶, `/orders`).
@@ -50,11 +51,8 @@ export interface OrdersScreenProps {
 }
 
 function hrefWith(query: InContext<OrderListQuery>, changes: Partial<OrderListQuery>): string {
-  const merged = { ...query, ...changes };
-  const params = new URLSearchParams({ role: merged.role });
-  if (merged.status) params.set('status', merged.status);
-  if (merged.cursor) params.set('cursor', merged.cursor);
-  return withContext(query.context, `/orders?${params.toString()}`);
+  const { role, status, cursor } = { ...query, ...changes };
+  return contextHref(query.context, '/orders', { role, status, cursor });
 }
 
 /**
@@ -101,6 +99,23 @@ function SideTabs({ query }: { query: InContext<OrderListQuery> }) {
 
 const STATUS_FILTERS = [undefined, ...ORDER_SPINE, ...BRANCH_STATUSES] as const;
 
+// Marketplace pages by the preceding order ID. Never carry a URL, a second
+// query, or a cursor detached from the side and filter that produced it.
+const ORDER_CURSOR = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function orderQueueParams(
+  { role, status, cursor }: PageParams | OrderListQuery,
+  side: OrderListRole,
+): OrderListQuery | null {
+  if (role !== side) return null;
+  const filter = STATUS_FILTERS.find((known) => known === status);
+  if (filter !== status) return null;
+  if (cursor !== undefined && (typeof cursor !== 'string' || !ORDER_CURSOR.test(cursor))) {
+    return null;
+  }
+  return { role, status: filter, cursor };
+}
+
 function filterLabel(status: (typeof STATUS_FILTERS)[number]): string {
   switch (status) {
     case undefined:
@@ -143,15 +158,17 @@ const SHORTCUT_SIDE: Partial<Record<OrderCommand, OrderListRole>> = {
 
 function OrderRow({
   order,
-  role,
+  query,
   demoMode,
 }: {
   order: Order;
-  role: OrderListRole;
+  query: InContext<OrderListQuery>;
   demoMode: DemoMode;
 }): React.JSX.Element {
   const encodedId = encodeURIComponent(order.id);
-  const detailHref = `/orders/${encodedId}`;
+  const { role, context } = query;
+  const queue = orderQueueParams(query, role) ?? { role };
+  const detailHref = contextHref(context, `/orders/${encodedId}`, { ...queue });
   const titleId = `order-${encodedId}`;
   const offered = order.availableActions.filter((command) =>
     mayOffer(demoMode, MONEY_EFFECTS.order[command]),
@@ -279,7 +296,7 @@ function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.E
       ) : (
         <ul className="flex flex-col gap-3">
           {page.items.map((order) => (
-            <OrderRow key={order.id} order={order} role={query.role} demoMode={demoMode} />
+            <OrderRow key={order.id} order={order} query={query} demoMode={demoMode} />
           ))}
         </ul>
       )}

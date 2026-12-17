@@ -1,3 +1,4 @@
+import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
 
@@ -9,7 +10,7 @@ import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
 import { webServerEnv } from '@/server/env';
 import { fetchOrder } from '@/server/orders';
-import { pageParamsWithContext } from '@/server/page-context';
+import { handOver, pageHref, pageParamsWithContext, type PageParams } from '@/server/page-context';
 import { mintReturnSubmission } from '@/server/return-replay';
 import {
   RETURNABLE_ORDER_STATUS,
@@ -25,7 +26,34 @@ import { mintSubmissionId, submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
+import { orderQueueParams } from '../OrdersScreen';
 import { OrderDetailScreen, type OrderDetailScreenProps } from './OrderDetailScreen';
+
+// The command redirect carries only the signed confirmation and organization.
+// Recover navigation hints from the submitting detail page only. The referrer
+// is optional, untrusted, and never used as a destination or proof of a write.
+async function submittingQueue(session: WebSession, id: string): Promise<PageParams> {
+  const referrer = (await headers()).get('referer');
+  if (!referrer) return {};
+  let source: URL;
+  try {
+    source = new URL(referrer);
+  } catch {
+    return {};
+  }
+  if (
+    source.origin !== new URL(webServerEnv().WEB_PUBLIC_ORIGIN).origin ||
+    source.username ||
+    source.password ||
+    source.pathname !== `/orders/${encodeURIComponent(id)}`
+  )
+    return {};
+
+  const fields = [...new URLSearchParams(source.search)];
+  const params = Object.fromEntries(fields);
+  if (Object.keys(params).length !== fields.length) return {};
+  return handOver(session, params);
+}
 
 /**
  * The `/orders/[id]` route — جزئیات سفارش + Stepper (docs/16 § ۱۶٫۶).
@@ -65,12 +93,20 @@ export default async function OrderPage({
   // checks, from the token's roles — says the service would take one.
   let returns: OrderDetailScreenProps['returns'] = null;
   let isBuyer = false;
+  let queueHref = '/orders';
   if (result.kind === 'OK') {
     const order = result.data;
     const caller = returnCallerOf(session);
     const side = sideOf(caller, order);
     isBuyer = side === 'BUYER';
     if (side !== null) {
+      const source =
+        done && query.role === undefined && query.status === undefined && query.cursor === undefined
+          ? await submittingQueue(session, id)
+          : query;
+      const queue = orderQueueParams(source, side);
+      if (queue) queueHref = pageHref(session, '/orders', { ...queue });
+
       const requests = await fetchReturnsOfOrder(session, order.id, side);
       const mayRequest = side === 'BUYER' && canRequestReturn(caller, order);
       const available = returnableLines(order, requests.kind === 'OK' ? requests.data : null);
@@ -127,10 +163,15 @@ export default async function OrderPage({
       returns={returns}
       demoMode={demoMode}
     />,
+    queueHref,
   );
 }
 
-function renderOrderPage(session: WebSession, detail: ReactElement | null): ReactElement {
+function renderOrderPage(
+  session: WebSession,
+  detail: ReactElement | null,
+  queueHref = '/orders',
+): ReactElement {
   return (
     <AppShell
       key={actingScope(session)}
@@ -151,7 +192,7 @@ function renderOrderPage(session: WebSession, detail: ReactElement | null): Reac
         }
       />
       <div className="mt-2">
-        <ButtonLink href="/orders" tone="quiet">
+        <ButtonLink href={queueHref} tone="quiet">
           بازگشت به فهرست سفارش‌ها
         </ButtonLink>
       </div>
