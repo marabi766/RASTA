@@ -1,0 +1,174 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { formatMoney } from '@/lib/format';
+import { currentSession } from '@/server/current-session';
+import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { fetchOffers } from '@/server/marketplace';
+import { mintSellerForm, type SellerOffer } from '@/server/seller-offers';
+import type { WebSession } from '@/server/session';
+import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
+import { actingAccessToken } from '@/test/session-token';
+import { OffersScreen } from '../[productId]/OffersScreen';
+import { submitSellerOffer } from './actions';
+import SellerOffersPage from './page';
+
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test',
+    WEB_SESSION_SECRET: 's'.repeat(32),
+  }),
+}));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual('@/server/gateway'),
+  callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
+}));
+
+const seller: WebSession = {
+  subject: 'USR_1',
+  username: 'seller',
+  organizationId: 'ORG_A',
+  accessToken: actingAccessToken('ORG_A', ['SUPPLIER']),
+  accessTokenExpiresAt: 2_000_000_000,
+  refreshToken: 'test-refresh',
+  csrfToken: 'test-csrf',
+  issuedAt: 1_900_000_000,
+};
+const first = {
+  id: 'PRD_A',
+  sku: 'PAD-A',
+  name: 'لنت ترمز جلو',
+  category: 'ترمز',
+  unit: 'جفت',
+  kind: 'GOOD',
+  description: null,
+  offers: [],
+};
+const second = { ...first, id: 'PRD_B', sku: 'PAD-B', name: 'لنت ترمز جلو تقویت‌شده' };
+const response = (data: unknown) => ({ data, correlationId: 'test-request' });
+
+const price = '9007199254740993';
+
+const terms = {
+  productId: second.id,
+  unitPriceMinor: price,
+  currency: 'IRR' as const,
+  availableQuantity: 4,
+  minimumQuantity: 1,
+  leadTimeDays: 2,
+};
+const saved: SellerOffer = {
+  ...terms,
+  id: 'OFR_1',
+  version: 1,
+  revision: '2026-10-20T12:00:00.000Z',
+  status: 'PUBLISHED',
+  supplierOrganizationId: 'ORG_A',
+};
+
+async function selectSecondPart() {
+  jest.clearAllMocks();
+  jest.mocked(currentSession).mockResolvedValue(seller);
+  jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce(response({ items: [], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }))
+    .mockResolvedValueOnce(response({ items: [first, second] }));
+  const page = await SellerOffersPage({
+    searchParams: Promise.resolve(boundQuery(seller, { q: 'لنت' })),
+  });
+  const view = render(<>{(page.props as { children: ReactNode }).children}</>);
+  const submit = screen.getByRole('button', { name: 'ثبت و انتشار پیشنهاد' });
+  expect(submit).toBeDisabled();
+  const choice = screen.getByRole('radio', { name: /PAD-B/ });
+  fireEvent.click(choice);
+  expect(choice).toBeChecked();
+  expect(screen.getByRole('radio', { name: /PAD-A/ })).not.toBeChecked();
+  const form = submit.closest('form')!;
+  for (const [name, value] of Object.entries({
+    unitPriceMinor: price,
+    availableQuantity: '۴',
+    leadTimeDays: '۲',
+  })) {
+    fireEvent.change(form.querySelector(`input[name="${name}"]`)!, { target: { value } });
+  }
+  expect(submit).toBeEnabled();
+  const fields = new FormData(form);
+  expect(fields.getAll('productId')).toEqual([second.id]);
+  return { view, fields, form, submit, choice };
+}
+
+it('locks the selected product and reuses the same key after a mismatched reply', async () => {
+  const { fields, form, submit, choice } = await selectSecondPart();
+  jest.mocked(callGatewayWrite).mockResolvedValue(response({ ...saved, productId: first.id }));
+  fireEvent.click(submit);
+  const retry = await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
+  expect(choice).toBeDisabled();
+  expect(screen.getByRole('radio', { name: /PAD-A/ })).toBeDisabled();
+  expect(new FormData(form).getAll('productId')).toEqual([second.id]);
+  fireEvent.click(retry);
+  await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
+  expect(callGatewayWrite).toHaveBeenCalledTimes(2);
+  for (const [call] of jest.mocked(callGatewayWrite).mock.calls) {
+    expect(call.idempotencyKey).toBe(fields.get('submission'));
+    expect(call.body).toMatchObject({ productId: second.id, unitPriceMinor: price });
+  }
+});
+
+it('publishes the selected second part, shows its exact price to the buyer and refuses another seller’s edit', async () => {
+  const { view, fields } = await selectSecondPart();
+  jest.mocked(callGatewayWrite).mockResolvedValueOnce(response(saved));
+  await expect(submitSellerOffer({ kind: 'IDLE' }, fields)).rejects.toThrow('NEXT_REDIRECT');
+  expect(callGatewayWrite).toHaveBeenCalledWith(
+    expect.objectContaining({
+      path: '/v1/offers',
+      method: 'POST',
+      idempotencyKey: fields.get('submission'),
+      body: { ...terms, publish: true },
+    }),
+  );
+  view.unmount();
+
+  const buyer = {
+    ...seller,
+    subject: 'BUYER',
+    organizationId: 'ORG_C',
+    accessToken: actingAccessToken('ORG_C', ['PROCUREMENT_USER']),
+  };
+  jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce(response({ items: [{ ...saved, supplierQualification: 'QUALIFIED' }] }));
+  const offers = await fetchOffers(buyer, second.id);
+  expect(callGateway).toHaveBeenLastCalledWith(
+    expect.objectContaining({ path: '/v1/products/PRD_B/offers' }),
+  );
+  render(
+    <OffersScreen
+      context={TEST_CONTEXT}
+      product={{ kind: 'OK', data: second }}
+      productId={second.id}
+      offers={offers}
+      demoMode="SIMULATED"
+    />,
+  );
+  expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(second.name);
+  expect(screen.getByText(formatMoney(price))).toBeInTheDocument();
+
+  const other = {
+    ...seller,
+    organizationId: 'ORG_B',
+    accessToken: actingAccessToken('ORG_B', ['SUPPLIER']),
+  };
+  expect(() => mintSellerForm(other, saved)).toThrow('Invalid seller scope');
+  const edit = mintSellerForm(seller, saved);
+  const forged = new FormData();
+  forged.set('csrf', other.csrfToken);
+  forged.set('submission', edit.submissionId);
+  forged.set('baseline', edit.stamp);
+  forged.set('unitPriceMinor', '1');
+  forged.set('availableQuantity', '4');
+  jest.mocked(currentSession).mockResolvedValue(other);
+  await expect(submitSellerOffer({ kind: 'IDLE' }, forged)).resolves.toEqual({ kind: 'STALE' });
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
+});

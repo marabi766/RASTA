@@ -114,7 +114,7 @@ it('reads offers and disclosure afresh for each pin, including when the token is
   for (const value of [
     'OFR_PRIVATE_A',
     'OFR_PUBLIC',
-    'ثبت و انتشار پیشنهاد',
+    'جست‌وجو در فهرست',
     'انتشار پیش‌نویس برای خریداران',
     'پیش‌نویس',
     'منتشرشده',
@@ -188,7 +188,8 @@ it.each([
     );
   if (status === 200) jest.mocked(fetch).mockResolvedValueOnce(response({ simulated: true }));
   const { html } = await renderPage();
-  expect(html.includes('ثبت و انتشار پیشنهاد')).toBe(status === 200);
+  expect(html).not.toContain('ثبت و انتشار پیشنهاد');
+  expect(html.includes('جست‌وجو در فهرست')).toBe(status === 200);
   expect(html).toContain(message);
   expect(html.match(/دسترسی ندارید|هنوز پیشنهادی ثبت نشده است|دریافت پیشنهادها ممکن نشد/g)).toEqual(
     [message],
@@ -739,3 +740,85 @@ describe('seller writes', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+const product = { id: 'PRD_1', name: 'لنت', category: 'ترمز', unit: 'جفت', sku: 'A-1' };
+
+function prepareCatalogue(): void {
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [draft], nextCursor: null }))
+    .mockResolvedValueOnce(response({ simulated: true }));
+}
+
+it('scopes the encoded catalogue search to the seller and exposes only choice fields', async () => {
+  prepareCatalogue();
+  jest.mocked(fetch).mockResolvedValueOnce(
+    response({
+      items: [
+        { ...product, offers: [{ id: 'COMPARISON_ONLY' }], description: 'COMPARISON_ONLY' },
+        { ...product, id: 'PRD_2' },
+      ],
+    }),
+  );
+  const q = 'لنت & +';
+  const { html } = await renderPage(session, boundQuery(session, { q: ` ${q} ` }));
+  const [url, init] = jest.mocked(fetch).mock.calls[2]!;
+  expect(String(url)).toBe(`http://gateway.test/v1/products?${new URLSearchParams({ q })}`);
+  const headers = new Headers(init?.headers);
+  expect(headers.get('authorization')).toBe(`Bearer ${session.accessToken}`);
+  expect(headers.get('x-organization-id')).toBe('ORG_A');
+  expect(html).toContain('A-1');
+  expect(html).toContain('PRD_2');
+  expect(html).toContain('ثبت و انتشار پیشنهاد');
+  expect(html).not.toMatch(/COMPARISON_ONLY|کپی کنید/);
+});
+
+it.each([
+  [200, 'PRD-BRAKE', 'ثبت و انتشار پیشنهاد'],
+  [200, 'PRD-OTHER', 'دریافت فهرست کالا و خدمت ممکن نشد'],
+  [404, 'PRD-BRAKE', 'کالا یا خدمتی پیدا نشد'],
+  [403, 'PRD-BRAKE', 'دسترسی ندارید'],
+] as const)('checks the exact product before its first listing %#', async (status, id, message) => {
+  prepareCatalogue();
+  jest
+    .mocked(fetch)
+    .mockResolvedValueOnce(response({ items: [] }))
+    .mockResolvedValueOnce(response({ ...product, id }, status));
+  const { html } = await renderPage(session, boundQuery(session, { q: 'PRD-BRAKE' }));
+  const [url, init] = jest.mocked(fetch).mock.calls[3]!;
+  expect(String(url)).toBe('http://gateway.test/v1/products/PRD-BRAKE');
+  expect(new Headers(init?.headers).get('x-organization-id')).toBe('ORG_A');
+  expect(html).toContain(message);
+  expect(html.includes('type="radio"')).toBe(status === 200 && id === 'PRD-BRAKE');
+});
+
+it.each([
+  boundQuery(session, { q: ['one', 'two'] }),
+  boundQuery(session, { q: 'a'.repeat(201) }),
+  boundQuery(session, { q: '   ' }),
+  boundQuery({ ...session, organizationId: 'ORG_B' }, { q: 'FOREIGN' }),
+  { q: 'FOREIGN' },
+])('skips invalid or unbound seller search %#', async (params) => {
+  prepareCatalogue();
+  const { html } = await renderPage(session, params);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(html).not.toMatch(/FOREIGN|ثبت و انتشار پیشنهاد/);
+});
+
+it.each([
+  [200, [], 'کالا یا خدمتی پیدا نشد'],
+  [200, [product, product], 'دریافت فهرست کالا و خدمت ممکن نشد'],
+  [200, [{ ...product, id: '../x' }], 'دریافت فهرست کالا و خدمت ممکن نشد'],
+  [403, [product], 'دسترسی ندارید'],
+  [503, [product], 'دریافت فهرست کالا و خدمت ممکن نشد'],
+] as const)(
+  'keeps edits available without offering an unusable choice %#',
+  async (status, items, message) => {
+    prepareCatalogue();
+    jest.mocked(fetch).mockResolvedValueOnce(response({ items }, status));
+    const { html } = await renderPage(session, boundQuery(session, { q: 'لنت' }));
+    expect(html).toContain(message);
+    expect(html).toContain('انتشار پیش‌نویس برای خریداران');
+    expect(html).not.toMatch(/ثبت و انتشار پیشنهاد|PRD_1/);
+  },
+);

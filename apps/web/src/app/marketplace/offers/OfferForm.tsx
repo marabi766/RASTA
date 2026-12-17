@@ -4,8 +4,9 @@ import { useActionState, useId, useState, type ReactElement } from 'react';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { groupDigits, toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
+import type { CatalogueChoice } from '@/server/marketplace';
 import type { SellerOffer } from '@/server/seller-offers';
-import { Alert, Button, Field, controlClassName } from '@/ui';
+import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { submitSellerOffer, type OfferState } from './actions';
 
 function feedback(state: OfferState): string | null {
@@ -15,7 +16,7 @@ function feedback(state: OfferState): string | null {
     case 'UNCHANGED':
       return 'قیمت یا موجودی را تغییر دهید یا انتشار پیش‌نویس را انتخاب کنید.';
     case 'INVALID':
-      return 'شناسه کالا و مقادیر را بررسی کنید. قیمت و تعداد باید عدد صحیح و بدون جداکننده باشند.';
+      return 'کالا یا خدمت و مقادیر را بررسی کنید. قیمت و تعداد باید عدد صحیح و بدون جداکننده باشند.';
     case 'FORBIDDEN':
       return 'این پیشنهاد در دسترس نیست یا اجازهٔ تغییر آن را ندارید.';
     case 'STALE':
@@ -36,12 +37,20 @@ interface Props {
   submissionId: string;
   stamp: string;
   offer: SellerOffer | null;
+  products?: readonly CatalogueChoice[];
 }
 
-export function OfferForm({ csrfToken, submissionId, stamp, offer }: Props): ReactElement {
+export function OfferForm({
+  csrfToken,
+  submissionId,
+  stamp,
+  offer,
+  products = [],
+}: Props): ReactElement {
   const [state, action, pending] = useActionState(submitSellerOffer, { kind: 'IDLE' });
+  const choiceId = useId();
+  const [productId, setProductId] = useState('');
   const [values, setValues] = useState({
-    productId: '',
     unitPriceMinor: toPersianDigits(offer?.unitPriceMinor ?? ''),
     availableQuantity: toPersianDigits(offer ? String(offer.availableQuantity) : ''),
     minimumQuantity: '۱',
@@ -62,7 +71,7 @@ export function OfferForm({ csrfToken, submissionId, stamp, offer }: Props): Rea
             dir="ltr"
             required
             readOnly={locked}
-            inputMode={name === 'productId' ? 'text' : 'numeric'}
+            inputMode="numeric"
             className={controlClassName}
             value={values[name]}
             onChange={(event) => setValues({ ...values, [name]: event.target.value })}
@@ -76,8 +85,45 @@ export function OfferForm({ csrfToken, submissionId, stamp, offer }: Props): Rea
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
       <input type="hidden" name={BASELINE_FIELD} value={stamp} />
+      {!offer && (
+        <fieldset disabled={locked} className="grid min-w-0 gap-2">
+          <legend className="mb-2 font-medium">کالا یا خدمت را با بررسی کد آن انتخاب کنید</legend>
+          {products.map((product) => (
+            <label
+              key={product.id}
+              htmlFor={`${choiceId}-option-${product.id}`}
+              className="flex items-center gap-3 rounded-lg border border-border p-3 has-checked:bg-surface-sunken"
+            >
+              <input
+                id={`${choiceId}-option-${product.id}`}
+                type="radio"
+                aria-labelledby={`${choiceId}-text-${product.id}`}
+                name="productId"
+                value={product.id}
+                required
+                checked={productId === product.id}
+                onChange={() => setProductId(product.id)}
+              />
+              <span
+                id={`${choiceId}-text-${product.id}`}
+                className="grid min-w-0 gap-1 wrap-anywhere"
+              >
+                <span>
+                  نام <IsolatedText>{product.name}</IsolatedText>
+                </span>
+                <span className="text-sm text-content-muted">
+                  کد <Identifier>{product.sku}</Identifier> ·{' '}
+                  <IsolatedText>{product.category}</IsolatedText> · واحد{' '}
+                  <IsolatedText>{product.unit}</IsolatedText> · شناسه{' '}
+                  <Identifier>{product.id}</Identifier>
+                </span>
+              </span>
+            </label>
+          ))}
+        </fieldset>
+      )}
+      {!offer && locked && <input type="hidden" name="productId" value={productId} />}
       <div className={offer ? 'grid gap-3' : 'grid gap-3 sm:grid-cols-2 lg:grid-cols-3'}>
-        {!offer && field('productId', 'شناسه کالا یا خدمت', 'شناسه را از فهرست بازارگاه کپی کنید.')}
         {field('unitPriceMinor', 'قیمت واحد (ریال)', 'عدد صحیح بدون جداکننده')}
         {field(
           'availableQuantity',
@@ -114,7 +160,11 @@ export function OfferForm({ csrfToken, submissionId, stamp, offer }: Props): Rea
           {message}
         </Alert>
       )}
-      <Button className="justify-self-start" type="submit" disabled={pending}>
+      <Button
+        className="justify-self-start"
+        type="submit"
+        disabled={pending || (!offer && !productId)}
+      >
         {pending
           ? 'در حال ارسال…'
           : retry

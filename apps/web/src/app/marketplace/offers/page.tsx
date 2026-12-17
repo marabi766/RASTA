@@ -1,12 +1,19 @@
 import { redirect } from 'next/navigation';
 import type { ReactElement } from 'react';
+import { ContextField } from '@/app/ContextField';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { formatMoney, groupDigits, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { fetchDemoMode } from '@/server/demo-mode';
-import { pageHref, pageParams } from '@/server/page-context';
+import {
+  catalogueQuery,
+  MAX_CATALOGUE_QUERY,
+  searchCatalogueChoices,
+  type CatalogueChoice,
+} from '@/server/marketplace';
+import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
 import type { WebSession } from '@/server/session';
@@ -21,9 +28,12 @@ import { actingScope } from '@/server/session-organization';
 import {
   Alert,
   AppShell,
+  Button,
   ButtonLink,
+  controlClassName,
   EmptyState,
   ErrorState,
+  Field,
   Identifier,
   NoAccessState,
   PageHeader,
@@ -42,10 +52,80 @@ const STATUS_LABELS: Record<SellerOffer['status'], string> = {
   WITHDRAWN: 'پس‌گرفته‌شده',
 };
 
-function sellerForm(session: WebSession, offer: SellerOffer | null = null): ReactElement {
+function sellerForm(
+  session: WebSession,
+  offer: SellerOffer | null,
+  products?: readonly CatalogueChoice[],
+): ReactElement {
   const form = mintSellerForm(session, offer);
   return (
-    <OfferForm key={form.submissionId} csrfToken={session.csrfToken} offer={offer} {...form} />
+    <OfferForm
+      key={form.submissionId}
+      csrfToken={session.csrfToken}
+      offer={offer}
+      products={products}
+      {...form}
+    />
+  );
+}
+
+async function newOffer(
+  session: WebSession,
+  raw: string | string[] | undefined,
+): Promise<ReactElement> {
+  const query = catalogueQuery.safeParse(raw);
+  const result = query.success ? await searchCatalogueChoices(session, query.data) : null;
+  return (
+    <>
+      <p className="mt-2 text-sm text-content-muted">
+        جست‌وجو با نام یا کد، کالاها و خدمات دارای پیشنهاد منتشرشده را نشان می‌دهد. برای ثبت نخستین
+        پیشنهاد، می‌توانید شناسهٔ کامل کالا یا خدمت را جست‌وجو کنید.
+      </p>
+      <form
+        method="get"
+        action="/marketplace/offers"
+        aria-label="جست‌وجوی کالا و خدمت"
+        className="my-3 grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end"
+      >
+        <ContextField context={pageContext(session)} />
+        <Field label="نام یا کد کالا یا خدمت" required>
+          {(control) => (
+            <input
+              {...control}
+              key={query.data}
+              type="search"
+              dir="auto"
+              name="q"
+              required
+              maxLength={MAX_CATALOGUE_QUERY}
+              defaultValue={query.data ?? ''}
+              className={controlClassName}
+            />
+          )}
+        </Field>
+        <Button type="submit">جست‌وجو در فهرست</Button>
+      </form>
+      {raw !== undefined && !query.success && (
+        <Alert tone="warning" title="جست‌وجوی نامعتبر">
+          یک عبارت جست‌وجو تا {toPersianDigits(String(MAX_CATALOGUE_QUERY))} نویسه وارد کنید.
+        </Alert>
+      )}
+      {result?.kind === 'FORBIDDEN' && <NoAccessState />}
+      {result && result.kind !== 'OK' && result.kind !== 'FORBIDDEN' && (
+        <Alert tone="warning" title="دریافت فهرست کالا و خدمت ممکن نشد">
+          کمی بعد دوباره جست‌وجو کنید.
+        </Alert>
+      )}
+      {result?.kind === 'OK' &&
+        (result.data.items.length ? (
+          sellerForm(session, null, result.data.items)
+        ) : (
+          <EmptyState
+            title="کالا یا خدمتی پیدا نشد"
+            description="نام دیگری بنویسید یا با کد دقیق جست‌وجو کنید."
+          />
+        ))}
+    </>
   );
 }
 
@@ -157,7 +237,7 @@ export default async function SellerOffersPage({
             موجودی اعلام‌شده، توان تأمین شماست و موجودی انبار را تغییر نمی‌دهد. قیمت سفارش‌های
             ثبت‌شده با ویرایش پیشنهاد تغییر نمی‌کند.
           </p>
-          {sellerForm(session)}
+          {await newOffer(session, params.q)}
         </Section>
       )}
       <Section headingId="seller-offers" title="فهرست پیشنهادها">
