@@ -297,11 +297,25 @@ const reviewSelection = z.object({
 });
 type Sample = z.infer<typeof reviewSelection>['sample'];
 
+// Only these fields from the scoped policy list belong in the client comparison.
+function currentTerms(
+  policy: InsurancePolicySummary,
+): Pick<
+  InsurancePolicySummary,
+  'coverage' | 'validFrom' | 'validTo' | 'premiumMinor' | 'insuredValueMinor'
+> {
+  const { coverage, validFrom, validTo, premiumMinor, insuredValueMinor } = policy;
+  return { coverage, validFrom, validTo, premiumMinor, insuredValueMinor };
+}
+
 export interface InsuranceReviewForm {
   readonly assetId: string;
   readonly renewalPolicyId: string | null;
   readonly csrfToken: string;
   readonly tokens: Partial<Record<Sample, string>>;
+  readonly preview?: Pick<InsuranceComparison, 'window' | 'offers'> & {
+    current: ReturnType<typeof currentTerms>;
+  };
 }
 
 export type InsuranceQuoteRead = ReadResult<InsuranceQuoteResponse> & {
@@ -320,8 +334,8 @@ function termsDigest(
       JSON.stringify([
         data.window,
         data.offers[sample],
-        renewal?.validFrom,
-        renewal?.validTo,
+        // Keep the two empty date slots for existing new-policy selections.
+        ...(renewal ? [currentTerms(renewal)] : [null, null]),
         ...(data.coverageOverlap ? [data.coverageOverlap] : []),
       ]),
     )
@@ -353,7 +367,17 @@ export async function fetchInsuranceQuotes(
     );
   }
   if (!Object.keys(tokens).length) return result;
-  return { ...result, review: { assetId, renewalPolicyId, csrfToken: session.csrfToken, tokens } };
+  const { window, offers } = result.data;
+  return {
+    ...result,
+    review: {
+      assetId,
+      renewalPolicyId,
+      csrfToken: session.csrfToken,
+      tokens,
+      ...(renewal && { preview: { current: currentTerms(renewal), window, offers } }),
+    },
+  };
 }
 
 export type InsuranceReviewResult =
