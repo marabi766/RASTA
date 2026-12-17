@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -11,7 +12,7 @@ import {
 } from '@rasta/nest-common';
 import request from 'supertest';
 import { EventPublisher } from '../events/publisher';
-import { PrismaService } from '../prisma/prisma.service';
+import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { ENV } from '../tokens';
 import { RETURN_GOODS_OWNER } from './return-goods';
@@ -324,10 +325,37 @@ describe('direct return HTTP access', () => {
   }
 
   const createPath = '/v1/orders/' + row.orderId + '/returns';
+  const returnProof = createHmac('sha256', key)
+    .update(JSON.stringify(['POST /v1/orders/:id/returns', row.organizationId, row.orderId, id]))
+    .digest('hex');
 
-  it('replays the original request after dispatch only for the recorded creation key and parties', async () => {
+  it('adds a proof to the fresh confirmation without storing it in the receipt', async () => {
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const tx = { idempotencyKey: { updateMany } } as unknown as ExtendedPrismaClient;
+    jest.mocked(store.claim).mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-claim' });
+    const service = jest.spyOn(app.get(ReturnService), 'request');
+    service.mockImplementationOnce(async (_orderId, _dto, _key, record) => {
+      await record?.(tx, requested);
+      return requested;
+    });
+    try {
+      await retry(createPath, buyer)
+        .send(creation)
+        .expect(201, { ...requested, returnProof });
+      expect(updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({ data: expect.objectContaining({ responseBody: requested }) }),
+      );
+      expect(requested).not.toHaveProperty('returnProof');
+    } finally {
+      service.mockRestore();
+    }
+  });
+
+  it('regenerates the proof after dispatch only for the recorded creation key and parties', async () => {
     replay(requested, 201);
-    await retry(createPath, buyer).send(creation).expect(201, requested);
+    await retry(createPath, buyer)
+      .send(creation)
+      .expect(201, { ...requested, returnProof });
     expect(findUnique).toHaveBeenCalledWith(
       expect.objectContaining({
         where: {

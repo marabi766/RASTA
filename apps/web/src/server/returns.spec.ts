@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import { RETURN_REFUSAL_TEXT } from '@/lib/return-fields';
 import {
   AUTHORIZED,
@@ -281,10 +282,18 @@ describe('through the gateway', () => {
     expect(await fetchReturnShipments(SESSION, RETURN_ID)).toEqual({ kind: 'FORBIDDEN' });
   });
 
+  const submission = 'sub_KEYKEYKEYKEY';
+  function proofFor(key: string, buyerId = BUYER, orderId = ORDER_ID): string {
+    return createHmac('sha256', key)
+      .update(JSON.stringify(['POST /v1/orders/:id/returns', buyerId, orderId, RETURN_ID]))
+      .digest('hex');
+  }
+  const confirmed = { ...REQUESTED, returnProof: proofFor(submission) };
+
   it('asks with exactly the body the DTO takes, under the submission id', async () => {
-    answer = () => json(201, REQUESTED);
+    answer = () => json(201, confirmed);
     const body = { reason: REQUESTED.reason, lines: [{ orderLineId: LINE_A, quantity: 3 }] };
-    const result = await issueReturnRequest(buyer, ORDER_ID, body, 'sub_KEYKEYKEYKEY');
+    const result = await issueReturnRequest(buyer, ORDER_ID, body, submission);
     expect(result).toEqual({
       kind: 'CREATED',
       data: { id: RETURN_ID, status: 'REQUESTED' },
@@ -328,8 +337,16 @@ describe('through the gateway', () => {
       reason: REQUESTED.reason,
       lines: [a, b].map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
     };
-    const request = { ...REQUESTED, lines: [a, b] };
+    const request = { ...confirmed, lines: [a, b] };
     it.each([
+      ['proof for identical terms under another key', { returnProof: proofFor('sub_OTHEROTHER') }],
+      ['proof for another order', { returnProof: proofFor(submission, BUYER, 'ORD_OTHER') }],
+      ['proof for another buyer', { returnProof: proofFor(submission, STRANGER) }],
+      ['altered return id with original proof', { id: 'RET_OTHER' }],
+      ['missing proof', { returnProof: undefined }],
+      ['short proof', { returnProof: confirmed.returnProof.slice(2) }],
+      ['non-hex proof', { returnProof: 'x'.repeat(64) }],
+      ['uppercase proof', { returnProof: confirmed.returnProof.toUpperCase() }],
       ['unsafe redirect id', { id: '../other' }],
       ['order', { orderId: 'ORD_OTHER' }],
       ['buyer', { buyerOrganizationId: STRANGER }],
@@ -349,9 +366,9 @@ describe('through the gateway', () => {
           ],
         },
       ],
-    ] as const)('leaves a creation unconfirmed for a different %s', async (_, patch) => {
+    ] as const)('leaves a creation unconfirmed for %s', async (_, patch) => {
       answer = () => json(201, { ...request, ...patch });
-      expect(await issueReturnRequest(buyer, ORDER_ID, body, 'sub_KEYKEYKEYKEY')).toEqual(unknown);
+      expect(await issueReturnRequest(buyer, ORDER_ID, body, submission)).toEqual(unknown);
     });
 
     it('requires a buyer role in the pinned organization', async () => {

@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 
 import {
@@ -790,6 +791,8 @@ function unconfirmedUnlessDefinite(result: WriteResult<ReturnAnswer, string>): R
     : result;
 }
 
+const REQUEST_ENDPOINT = 'POST /v1/orders/:id/returns';
+
 /** `POST /v1/orders/:orderId/returns` — the body exactly as `createReturnSchema` takes it. */
 export async function issueReturnRequest(
   session: WebSession,
@@ -800,6 +803,7 @@ export async function issueReturnRequest(
 ): Promise<ReturnWriteResult> {
   const caller = returnCallerOf(session);
   const schema = confirmationSchema
+    .safeExtend({ returnProof: z.string() })
     .refine(
       (request) =>
         request.status === 'REQUESTED' &&
@@ -808,6 +812,14 @@ export async function issueReturnRequest(
         request.reason === body.reason &&
         matchesReturnLines(request, body),
     )
+    .refine(({ buyerOrganizationId, id, returnProof }) => {
+      // Separate submissions can have identical terms. Only trust the id bound to this key.
+      if (!/^[0-9a-f]{64}$/.test(returnProof)) return false;
+      const expected = createHmac('sha256', submissionId)
+        .update(JSON.stringify([REQUEST_ENDPOINT, buyerOrganizationId, orderId, id]))
+        .digest();
+      return timingSafeEqual(expected, Buffer.from(returnProof, 'hex'));
+    })
     .transform(publicAnswer);
   return unconfirmedUnlessDefinite(
     await writeThroughGateway(session, {

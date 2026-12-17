@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import { REPLAY_FIELD } from '@/lib/form-fields';
 import { REASON_FIELD, RETURN_REFUSAL_TEXT, quantityField } from '@/lib/return-fields';
 import { CSRF_FIELD } from '@/server/csrf';
@@ -21,6 +22,7 @@ import {
   SUPPLIER,
 } from '@/test/return-fixtures';
 
+import type * as ReturnActions from './return-actions';
 import { IDLE_RETURN_FORM, type UnconfirmedReturn } from './return-form-state';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -54,8 +56,7 @@ jest.mock('@/server/current-session', () => ({
 jest.mock('next/navigation', () => ({ redirect: (url: string) => redirect(url) }));
 
 const { submitReturnRequest, submitReturnCommand } =
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  require('./return-actions') as typeof import('./return-actions');
+  jest.requireActual<typeof ReturnActions>('./return-actions');
 
 const SUPPLIER_SESSION = {
   subject: 'user-1',
@@ -408,9 +409,17 @@ describe('a request', () => {
     expect(sent).toHaveLength(0);
   });
 
+  function confirmed(submissionId: string): typeof REQUESTED & { returnProof: string } {
+    const returnProof = createHmac('sha256', submissionId)
+      .update(JSON.stringify(['POST /v1/orders/:id/returns', BUYER, ORDER_ID, RETURN_ID]))
+      .digest('hex');
+    return { ...REQUESTED, returnProof };
+  }
+
   it('confirmed: to the new request, with its confirmation', async () => {
-    answer = () => json(201, REQUESTED);
-    await expect(ask(form(REQUEST_FIELDS, REQUEST))).rejects.toThrow('NEXT_REDIRECT');
+    const data = form(REQUEST_FIELDS, REQUEST);
+    answer = () => json(201, confirmed(String(data.get(SUBMISSION_FIELD))));
+    await expect(ask(data)).rejects.toThrow('NEXT_REDIRECT');
     expect(sent[0]).toMatchObject({
       url: `http://gateway.test:3000/v1/orders/${ORDER_ID}/returns`,
       body: { reason: REASON, lines: [{ orderLineId: LINE_A, quantity: 3 }] },
@@ -473,9 +482,34 @@ describe('a request', () => {
       });
     });
 
+    it.each(['another key', 'altered return id', 'missing proof'] as const)(
+      'withholds redirect for %s until a retry supplies the original proof',
+      async (fault) => {
+        const data = form(REQUEST_FIELDS, REQUEST);
+        const submissionId = String(data.get(SUBMISSION_FIELD));
+        const original = confirmed(submissionId);
+        const reply = {
+          'another key': confirmed(mintSubmissionId(session)),
+          'altered return id': { ...original, id: 'RET_OTHER' },
+          'missing proof': REQUESTED,
+        }[fault];
+        answer = () => json(201, reply);
+        const state = (await ask(data)) as UnconfirmedReturn;
+        expect(state).toMatchObject({ kind: 'UNCONFIRMED', submissionId });
+        expect(state).not.toHaveProperty('returnProof');
+        expect(await ask(retryForm(state), state)).toEqual({ ...state, retryUnknown: true });
+        expect(redirect).not.toHaveBeenCalled();
+
+        answer = () => json(201, original);
+        await expect(ask(retryForm(state), state)).rejects.toThrow('NEXT_REDIRECT');
+        expect(redirect).toHaveBeenCalledWith(expect.stringMatching(`^/returns/${RETURN_ID}\\?`));
+        expect(sent.map(({ key }) => key)).toEqual([submissionId, submissionId, submissionId]);
+      },
+    );
+
     it('a retry is the same key and the same body', async () => {
       const { state } = await unconfirmed();
-      answer = () => json(201, REQUESTED);
+      answer = () => json(201, confirmed(state.submissionId));
       await expect(ask(retryForm(state), state)).rejects.toThrow('NEXT_REDIRECT');
       expect(sent).toHaveLength(2);
       expect(sent[1]!.key).toBe(sent[0]!.key);

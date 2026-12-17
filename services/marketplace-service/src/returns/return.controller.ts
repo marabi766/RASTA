@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import {
   Body,
   Controller,
@@ -37,6 +38,8 @@ import {
 import type { ReturnCommand } from './return-access';
 import { ReturnService } from './return.service';
 
+const REQUEST_ENDPOINT = 'POST /v1/orders/:id/returns';
+
 /**
  * The return-request HTTP surface (`docs/06` § Reverse logistics; ADR-048).
  *
@@ -74,18 +77,20 @@ export class OrderReturnsController {
     description:
       'Only the buying organization, only for a COMPLETED order, and only inside the configured ' +
       'return window (none is configured by default, and then this is refused). Requires an ' +
-      '`Idempotency-Key`; the same key with the same body returns the original request.',
+      '`Idempotency-Key`. The same key with the same body returns the original request. Both ' +
+      'responses include `returnProof`, the lowercase hex HMAC-SHA256 keyed by `Idempotency-Key` ' +
+      'over UTF-8 JSON.stringify(["POST /v1/orders/:id/returns", buyerOrganizationId, orderId, id]).',
   })
   async request(
     @Param('orderId') orderId: string,
     @Body(zodPipe(createReturnSchema)) dto: CreateReturnDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ): Promise<ReturnRequestView> {
+  ): Promise<ReturnRequestView & { returnProof: string }> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     await this.returns.assertRequestAllowed(orderId);
-    return this.idempotency.run<ReturnRequestView>(
-      'POST /v1/orders/:id/returns',
+    const request = await this.idempotency.run<ReturnRequestView>(
+      REQUEST_ENDPOINT,
       key,
       // The order is part of the request's identity: reuse on another eligible order is a 409.
       targeted(orderId, dto),
@@ -95,6 +100,11 @@ export class OrderReturnsController {
         this.returns.assertRequestReplayVisible(orderId, dto, key, stored),
       ),
     );
+    // Derive only after commit or replay verification, including for older stored receipts.
+    const returnProof = createHmac('sha256', key)
+      .update(JSON.stringify([REQUEST_ENDPOINT, request.buyerOrganizationId, orderId, request.id]))
+      .digest('hex');
+    return { ...request, returnProof };
   }
 }
 
