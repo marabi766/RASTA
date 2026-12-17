@@ -1,6 +1,6 @@
 /** @jest-environment node */
 
-import type { PortalItem } from '@/app/nav';
+import { AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS, type PortalItem } from '@/app/nav';
 import { fetchAssets, type AssetPage } from '@/server/assets';
 import { callGateway, GatewayRequestError } from '@/server/gateway';
 import { fetchWarehouses } from '@/server/inventory';
@@ -9,6 +9,7 @@ import { fetchOrder, ORDERS_PER_PAGE } from '@/server/orders';
 import { pageParams } from '@/server/page-context';
 import { fetchProjects } from '@/server/projects';
 import { fetchOrganization, fetchOrganizationDirectory } from '@/server/organizations';
+import { fetchRfq } from '@/server/rfqs';
 import { listSellerOffers, type SellerOffer } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders, UnresolvedSessionOrganization } from '@/server/session-organization';
@@ -55,6 +56,8 @@ jest.mock('@/server/env', () => ({
     WEB_INVENTORY_ROLES: [],
     WEB_INVENTORY_READER_ROLES: [],
     WEB_PROCUREMENT_DEMAND_ROLES: ['PROCUREMENT_USER'],
+    WEB_PROCUREMENT_RFQ_ISSUER_ROLES: ['ORGANIZATION_ADMIN'],
+    WEB_PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'],
     WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: [],
   }),
 }));
@@ -114,22 +117,118 @@ function successfulOrganization(id: string, name: string): Awaited<ReturnType<ty
   };
 }
 
-// The province profile is cached at startup. Resolve the real navigation in a fresh module per profile.
-function useProvinceNavigation(session: WebSession, modules: string[]): void {
-  const env = jest.replaceProperty(process, 'env', {
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
+// Resolve startup navigation in a fresh module and keep the same profile for request-time readers.
+function useProvinceNavigation(session: WebSession, modules: string[], hasDiscoveryPages = true): void {
+  jest.replaceProperty(process, 'env', {
     ...process.env,
+    WEB_HAS_DISCOVERY_PAGES: String(hasDiscoveryPages),
     RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'search-test', modules }),
   });
-  try {
-    jest.isolateModules(() => {
-      const { visiblePortalNavigation } =
-        jest.requireActual<typeof import('@/app/PortalSidebar')>('@/app/PortalSidebar');
-      mockVisibleLinks = [...visiblePortalNavigation(session)];
-    });
-  } finally {
-    env.restore();
-  }
+  jest.isolateModules(() => {
+    const { visiblePortalNavigation } =
+      jest.requireActual<typeof import('@/app/PortalSidebar')>('@/app/PortalSidebar');
+    mockVisibleLinks = [...visiblePortalNavigation(session)];
+  });
 }
+
+describe('buyer RFQs in portal search', () => {
+  const buyer = makeSession('ORG-A', ['PROCUREMENT_USER']);
+  const enabled = ['procurement', 'rfq'];
+  const rfq = {
+    id: 'RFQ-1001', organizationId: 'ORG-A', aggregationId: 'AGG-1', productId: 'PRD_PRIVATE',
+    status: 'PUBLISHED', version: 1, totalQuantity: 3, closedAt: null, cancelledAt: null,
+    issuedAt: '2026-12-16T08:00:00.000Z', quotationClosingAt: '2026-12-20T08:00:00.000Z',
+    invitedSupplierOrganizationIds: ['ORG-PRIVATE'],
+    quotations: [{ unitPriceMinor: '987654321', currency: 'IRR', terms: 'sealed terms' }],
+  };
+
+  beforeEach(() => {
+    readOrganization.mockResolvedValue({ kind: 'FORBIDDEN' });
+  });
+
+  it('indexes one bounded page of IDs and opens the buyer detail only in the original context', async () => {
+    useProvinceNavigation(buyer, enabled);
+    const items = Array.from({ length: 20 }, (_, index) => ({ ...rfq, id: 'RFQ-' + (1020 - index) }));
+    gateway.mockResolvedValueOnce({ data: { items, nextCursor: rfq.id }, correlationId: 'list' });
+    const catalog = await loadSearchCatalog(buyer);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    const [request] = gateway.mock.calls[0]!;
+    expect(request.path).toBe('/v1/rfqs?side=BUYER&limit=20');
+    expect(credentialHeaders(request.credential)['x-organization-id']).toBe('ORG-A');
+    const destination = catalog.entries.find(({ id }) => id === BUYER_RFQS)!;
+    expect(catalog.recordCoverage).toContainEqual({
+      group: 'buyerRfq', label: 'استعلام‌های خرید', href: destination.href,
+      state: 'READY', count: SEARCH_RECORDS_PER_SOURCE, limited: true,
+    });
+    const matches = searchEntries(catalog.entries, 'rfq۱۰۰۱');
+    expect(matches).toEqual([{
+      id: 'buyerRfq:RFQ-1001', group: 'buyerRfq', title: 'استعلام خرید',
+      identifier: rfq.id, href: expect.any(String),
+    }]);
+    expect(searchEntries(catalog.entries, 'RFQ-1000')).toEqual([]);
+    expect(JSON.stringify(catalog)).not.toMatch(/PRIVATE|AGG-1|987654321|IRR|sealed|quotation|PUBLISHED|ORG-A/);
+    const url = new URL(matches[0]!.href, 'https://portal.test');
+    expect(url.pathname).toBe('/procurement/discovery/RFQ-1001');
+    const query = Object.fromEntries(url.searchParams);
+    expect(await pageParams(buyer, query)).toEqual({ side: 'BUYER' });
+    expect(await pageParams(makeSession('ORG-B', ['PROCUREMENT_USER']), query)).toEqual({});
+
+    gateway.mockResolvedValueOnce({
+      data: {
+        ...rfq, procurementNature: 'INQUIRY',
+        criteria: [{ code: 'QUALITY', label: 'کیفیت کالا', weightBp: 10000, scoringMethod: 'MANUAL_SCORE', maxScore: 10 }],
+      },
+      correlationId: 'detail',
+    });
+    const id = decodeURIComponent(url.pathname.slice('/procurement/discovery/'.length));
+    expect(await fetchRfq(buyer, id, 'BUYER')).toMatchObject({ kind: 'OK', data: { id: rfq.id } });
+    expect(gateway.mock.calls[1]![0].path).toBe('/v1/rfqs/RFQ-1001');
+  });
+
+  it.each([
+    ['supplier only', makeSession('ORG-A', ['SUPPLIER']), enabled, SUPPLIER_INVITATIONS],
+    ['supplier with a buyer role', makeSession('ORG-A', ['SUPPLIER', 'PROCUREMENT_USER']), enabled, SUPPLIER_INVITATIONS],
+    ['disabled RFQs', buyer, ['procurement'], AGGREGATIONS],
+    ['no active tenant', makeSession(null, ['PROCUREMENT_USER']), enabled, null],
+  ] as const)('makes no buyer read for %s', async (_reason, session, modules, visible) => {
+    useProvinceNavigation(session, [...modules]);
+    const catalog = await loadSearchCatalog(session);
+    expect(gateway).not.toHaveBeenCalled();
+    if (visible) expect(catalog.entries.some(({ id }) => id === visible)).toBe(true);
+    expect(catalog.entries.some(({ id }) => id === BUYER_RFQS)).toBe(false);
+    expect(JSON.stringify(catalog)).not.toContain('buyerRfq');
+  });
+
+  it('skips even an eligible buyer when the build has no discovery pages', async () => {
+    useProvinceNavigation(buyer, enabled, false);
+    const catalog = await loadSearchCatalog(buyer);
+    expect(catalog.entries.some(({ id }) => id === BUYER_RFQS)).toBe(false);
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('rejects the whole page when a foreign RFQ accompanies an own record', async () => {
+    useProvinceNavigation(buyer, enabled);
+    const items = [rfq, { ...rfq, id: 'RFQ-1000', organizationId: 'ORG-B' }];
+    gateway.mockResolvedValueOnce({ data: { items, nextCursor: null }, correlationId: 'mixed' });
+    const catalog = await loadSearchCatalog(buyer);
+    expect(catalog.recordCoverage).toContainEqual(expect.objectContaining({
+      group: 'buyerRfq', state: 'UNAVAILABLE', count: 0,
+    }));
+    expect(JSON.stringify(catalog)).not.toMatch(/RFQ-100|ORG-B|PRIVATE|987654321|sealed/);
+  });
+
+  it('omits records and coverage on a buyer read denial', async () => {
+    useProvinceNavigation(buyer, enabled);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(403, 'denied'));
+    const catalog = await loadSearchCatalog(buyer);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(catalog)).not.toContain('buyerRfq');
+  });
+});
 
 describe('marketplace records in portal search', () => {
   const buyer = makeSession('ORG_A', ['PROCUREMENT_USER']);

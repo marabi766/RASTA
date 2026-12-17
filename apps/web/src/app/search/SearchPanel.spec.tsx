@@ -44,6 +44,19 @@ describe('global search input', () => {
     expect(screen.getByRole('link', { name: /سفارش خرید.*ORD_1001/ })).toHaveAttribute('href', href);
   });
 
+  it('preserves the buyer discovery link for a Persian-digit RFQ ID without guessing nearby IDs', () => {
+    const href = '/procurement/discovery/RFQ-1001?side=BUYER&ctx=test-tag';
+    render(<SearchPanel entries={[{
+      id: 'buyerRfq:RFQ-1001', title: 'استعلام خرید', group: 'buyerRfq', identifier: 'RFQ-1001', href,
+    }]} organizationsAvailable />);
+    const box = screen.getByRole('searchbox');
+    fireEvent.change(box, { target: { value: 'rfq۱۰۰۱' } });
+    expect(screen.getByRole('heading', { name: 'استعلام‌های خرید' })).toBeVisible();
+    expect(screen.getByRole('link', { name: /استعلام خرید.*RFQ-1001/ })).toHaveAttribute('href', href);
+    fireEvent.change(box, { target: { value: 'RFQ-1002' } });
+    expect(screen.getByText('نتیجه‌ای پیدا نشد')).toBeVisible();
+  });
+
   it('separates incoming orders from purchases and filters by the supplier reference', () => {
     const href = '/orders/ORD_2002?role=SUPPLIER&ctx=test-tag';
     render(<SearchPanel entries={[

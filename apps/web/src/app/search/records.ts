@@ -1,12 +1,15 @@
-import { SELLER_OFFERS } from '@/app/nav';
+import { AGGREGATIONS, BUYER_RFQS, SELLER_OFFERS } from '@/app/nav';
+import { rfqHref } from '@/app/procurement/ProcurementLinks';
+import { contextHref } from '@/lib/page-context';
 import { fetchAssets, type ReadResult } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
 import { searchProducts } from '@/server/marketplace';
 import { fetchOrders } from '@/server/orders';
-import { pageHref } from '@/server/page-context';
+import { pageContext, pageHref } from '@/server/page-context';
 import { canPlaceOrder } from '@/server/place-order';
 import { hasSellerRole } from '@/server/portal-nav';
 import { fetchProjects } from '@/server/projects';
+import { fetchRfqs } from '@/server/rfqs';
 import { OVERSIGHT_ROLE } from '@/server/roles-guard';
 import { listSellerOffers } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
@@ -124,6 +127,20 @@ export function readOperationalSearchSources(
         }),
       ));
     }
+  }
+  if (visibleLinks.has(BUYER_RFQS)) {
+    const context = pageContext(session);
+    reads.push(readSource(
+      'buyerRfq',
+      'استعلام‌های خرید',
+      contextHref(context, AGGREGATIONS, { view: 'buyer' }),
+      fetchRfqs(session, 'BUYER'),
+      ({ id }) => ({
+        title: 'استعلام خرید',
+        identifier: id,
+        href: rfqHref(context, id, 'BUYER'),
+      }),
+    ));
   }
   if (visibleLinks.has(SELLER_OFFERS)) {
     reads.push(readSource(
