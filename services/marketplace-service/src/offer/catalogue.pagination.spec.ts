@@ -22,6 +22,7 @@ function offer(n: number, organizationId = 'ORG_A', status = 'DRAFT') {
 }
 
 function fixture(count: number) {
+  const fields = { minimumQuantity: Symbol('minimumQuantity') };
   const rows = Array.from({ length: count }, (_, i) => offer(i + 1));
   rows.push(offer(102, 'ORG_B'));
   const findMany = jest.fn(
@@ -30,7 +31,12 @@ function fixture(count: number) {
       orderBy,
       take,
     }: {
-      where: { organizationId: string; status?: string; id?: { lte: string } };
+      where: {
+        organizationId: string;
+        status?: string;
+        availableQuantity?: { lt: symbol };
+        id?: { lte: string };
+      };
       orderBy: { id: string };
       take: number;
     }) => {
@@ -40,6 +46,9 @@ function fixture(count: number) {
           (r) =>
             r.organizationId === where.organizationId &&
             (!where.status || r.status === where.status) &&
+            (!where.availableQuantity ||
+              (where.availableQuantity.lt === fields.minimumQuantity &&
+                r.availableQuantity < r.minimumQuantity)) &&
             (!where.id || r.id <= where.id.lte),
         )
         .sort((a, b) => b.id.localeCompare(a.id))
@@ -47,7 +56,7 @@ function fixture(count: number) {
     },
   );
   const service = new CatalogueService(
-    { client: { offer: { findMany } } } as unknown as PrismaService,
+    { client: { offer: { findMany, fields } } } as unknown as PrismaService,
     {} as EventPublisher,
     { isEligible: async () => false },
   );
@@ -74,6 +83,38 @@ function fixture(count: number) {
 }
 
 describe('supplier offer pages', () => {
+  it('compares each published offer with its own minimum before paging and checking cursors', async () => {
+    const { rows, list } = fixture(0);
+    const zero = { ...offer(2, 'ORG_A', 'PUBLISHED'), availableQuantity: 0 };
+    const low = { ...offer(1, 'ORG_A', 'PUBLISHED'), minimumQuantity: 4 };
+    const excluded = [
+      { ...offer(6, 'ORG_B', 'PUBLISHED'), availableQuantity: 0 },
+      { ...offer(5), availableQuantity: 0 },
+      { ...offer(4, 'ORG_A', 'PUBLISHED'), minimumQuantity: 3 },
+      offer(3, 'ORG_A', 'PUBLISHED'),
+    ];
+    rows.push(zero, low, ...excluded);
+    const query = { status: 'LOW_STOCK', limit: 1 };
+    await expect(list(query)).resolves.toMatchObject({
+      items: [{ id: zero.id, availableQuantity: 0, status: 'PUBLISHED' }],
+      nextCursor: zero.id,
+    });
+    await expect(list({ ...query, cursor: zero.id })).resolves.toMatchObject({
+      items: [{ id: low.id }],
+      nextCursor: null,
+    });
+    for (const { id } of excluded) {
+      await expect(list({ ...query, cursor: id })).rejects.toMatchObject({
+        code: 'VALIDATION_FAILED',
+      });
+    }
+    zero.availableQuantity = zero.minimumQuantity;
+    await expect(list({ ...query, cursor: zero.id })).rejects.toMatchObject({
+      code: 'VALIDATION_FAILED',
+    });
+    await expect(list(query)).resolves.toMatchObject({ items: [{ id: low.id }], nextCursor: null });
+  });
+
   it('applies literal product search in the tenant query including anchor and lookahead', async () => {
     const { findMany, list } = fixture(2);
     await list({ q: '  A%_\\B  ', status: 'DRAFT', cursor: offer(2).id, limit: '1' });

@@ -780,9 +780,16 @@ export class CatalogueService {
   }
 
   /** Filter a supplier's offers against the shared catalogue before pagination. */
-  async listOwnOffers({ status, q, cursor, limit }: ListOwnOffersQuery): Promise<OwnOffersPage> {
+  async listOwnOffers({
+    status: filter,
+    q,
+    cursor,
+    limit,
+  }: ListOwnOffersQuery): Promise<OwnOffersPage> {
     assertNotAuditor();
     const organizationId = getOrganizationId();
+    const lowStock = filter === 'LOW_STOCK';
+    const status = lowStock ? 'PUBLISHED' : filter;
     // Read the anchor and one extra row in the same tenant-scoped snapshot.
     // A missing or foreign ID must never act as a range boundary.
     const start = cursor ? 1 : 0;
@@ -794,6 +801,9 @@ export class CatalogueService {
       where: {
         organizationId,
         ...(status && { status }),
+        ...(lowStock && {
+          availableQuantity: { lt: this.prisma.client.offer.fields.minimumQuantity },
+        }),
         ...(match && { product: { status: 'ACTIVE', OR: [{ name: match }, { sku: match }] } }),
         ...(cursor && { id: { lte: cursor } }),
       },
@@ -804,6 +814,7 @@ export class CatalogueService {
     const matches = (row: (typeof rows)[number]): boolean =>
       row.organizationId === organizationId &&
       (status === undefined || row.status === status) &&
+      (!lowStock || row.availableQuantity < row.minimumQuantity) &&
       row.product.id === row.productId &&
       (!match || row.product.status === 'ACTIVE');
     if (cursor && (rows[0]?.id !== cursor || !matches(rows[0]))) {
