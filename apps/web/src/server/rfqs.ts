@@ -370,8 +370,12 @@ function consistentEvaluation(
 }
 
 export function canRequestEvaluation(session: WebSession, rfq: RfqDetail): boolean {
+  return rfq.status === 'EVALUATING' && canReadEvaluation(session, rfq);
+}
+
+export function canReadEvaluation(session: WebSession, rfq: RfqDetail): boolean {
   return (
-    rfq.status === 'EVALUATING' &&
+    (rfq.status === 'EVALUATING' || rfq.status === 'EVALUATED') &&
     rfqIdSchema.safeParse(rfq.id).success &&
     canRequestReview(session, rfq)
   );
@@ -381,13 +385,16 @@ export async function fetchBuyerEvaluation(
   session: WebSession,
   rfq: RfqDetail,
 ): Promise<ReadResult<BuyerEvaluation>> {
-  if (!canRequestEvaluation(session, rfq)) return { kind: 'FORBIDDEN' };
+  if (!canReadEvaluation(session, rfq)) return { kind: 'FORBIDDEN' };
   return read(
     session,
     `/v1/rfqs/${encodeURIComponent(rfq.id)}/evaluation`,
     evaluationSchema,
     'BUYER',
-    (data) => data.rfqId === rfq.id && consistentEvaluation(data, rfq.criteria),
+    (data) =>
+      data.rfqId === rfq.id &&
+      (rfq.status !== 'EVALUATED' || (data.ready && data.ownScoring.length === 0)) &&
+      consistentEvaluation(data, rfq.criteria),
     'MALFORMED',
   );
 }

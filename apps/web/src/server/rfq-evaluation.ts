@@ -18,6 +18,8 @@ import {
   canRequestReview,
   fetchBuyerEvaluation,
   fetchRfq,
+  rfqDetailSchema,
+  type BuyerEvaluation,
   type BuyerReview,
   type RfqDetail,
 } from './rfqs';
@@ -266,6 +268,93 @@ export async function evaluateQuotation(
       };
     case 'IN_PROGRESS':
     case 'UNKNOWN_OUTCOME':
+      return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
+    default:
+      return RELOAD;
+  }
+}
+
+const FINALIZE = 'rfq-finalize';
+const finalizeSchema = baselineSchema.pick({
+  organizationId: true,
+  id: true,
+  version: true,
+  submissionId: true,
+  issuedAt: true,
+  deadline: true,
+});
+
+export function mintFinalization(
+  session: WebSession,
+  rfq: RfqDetail,
+  matrix: BuyerEvaluation,
+): Pick<EvaluationFields, 'csrfToken' | 'baseline'> | null {
+  if (!canRequestEvaluation(session, rfq) || matrix.rfqId !== rfq.id || !matrix.ready) return null;
+  const now = Date.now();
+  const ttl = demandReplayWindowSeconds();
+  return {
+    csrfToken: session.csrfToken,
+    baseline: signPayload(
+      session,
+      FINALIZE,
+      {
+        organizationId: rfq.organizationId,
+        id: rfq.id,
+        version: rfq.version,
+        submissionId: mintSubmissionId(session),
+        issuedAt: now,
+        deadline: now + ttl * 1000,
+      },
+      ttl,
+      now,
+    ),
+  };
+}
+
+export async function finalizeEvaluation(
+  session: WebSession,
+  form: FormData,
+): Promise<
+  typeof RELOAD | { kind: 'EVALUATED'; id: string } | { kind: 'UNCONFIRMED'; correlationId: string }
+> {
+  if (
+    Array.from(form.keys()).length !== 3 ||
+    form.get('confirm') !== 'freeze' ||
+    !verifyCsrf(session, form).ok
+  )
+    return RELOAD;
+  const now = Date.now();
+  const stamp = verifyPayload(session, FINALIZE, form.get(BASELINE_FIELD), finalizeSchema, now);
+  if (
+    !stamp ||
+    !canRequestReview(session, stamp) ||
+    !isBoundSubmissionId(stamp.submissionId, session)
+  )
+    return RELOAD;
+  const replayDeadline = Math.min(
+    stamp.deadline,
+    stamp.issuedAt + demandReplayWindowSeconds() * 1000,
+  );
+  if (now >= replayDeadline) return RELOAD;
+  // A prior attempt may have frozen the matrix already. Let the owner authorize and replay the key.
+  const result = await writeThroughGateway(session, {
+    path: '/v1/rfqs/' + encodeURIComponent(stamp.id) + '/evaluate',
+    body: { expectedVersion: stamp.version },
+    submissionId: stamp.submissionId,
+    replayDeadline,
+    schema: rfqDetailSchema.safeExtend({
+      id: z.literal(stamp.id),
+      organizationId: z.literal(stamp.organizationId),
+      version: z.literal(stamp.version + 1),
+      status: z.literal('EVALUATED'),
+    }),
+    mapping: { paths: {}, fallback: 'وضعیت ارزیابی را دوباره بررسی کنید.' },
+  });
+  switch (result.kind) {
+    case 'CREATED':
+      return { kind: 'EVALUATED', id: stamp.id };
+    case 'UNKNOWN_OUTCOME':
+    case 'IN_PROGRESS':
       return { kind: 'UNCONFIRMED', correlationId: result.correlationId };
     default:
       return RELOAD;

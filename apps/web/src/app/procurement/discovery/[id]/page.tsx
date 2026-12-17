@@ -28,6 +28,7 @@ import { mintRfqCancelOptions, type RfqCancelOptions } from '@/server/rfq-cancel
 import { mintRfqClose, type RfqCloseFields } from '@/server/rfq-close';
 import {
   canRequestEvaluation,
+  canReadEvaluation,
   canRequestReview,
   fetchBuyerEvaluation,
   fetchBuyerQuotations,
@@ -43,7 +44,8 @@ import { AggregationLink } from '../../ProcurementLinks';
 import { discoveryHref, rfqLabel } from '../DiscoveryScreen';
 import { RfqCancelForm } from './RfqCancelForm';
 import type { WebSession } from '@/server/session';
-import { prepareEvaluations } from '@/server/rfq-evaluation';
+import { RfqFinalizeForm } from './RfqFinalizeForm';
+import { mintFinalization, prepareEvaluations } from '@/server/rfq-evaluation';
 import { RfqEvaluationForm } from './RfqEvaluationForm';
 import { mintOpening } from '@/server/rfq-opening';
 import { RfqOpeningForm } from './RfqOpeningForm';
@@ -148,16 +150,20 @@ export default async function RfqPage(props: {
                 )}
               </Section>
             )}
-            {side === 'BUYER' && canRequestEvaluation(session, result.data) && (
+            {side === 'BUYER' && canReadEvaluation(session, result.data) && (
               <Section
                 headingId="rfq-evaluation"
                 title="ارزیابی پیشنهادها"
-                description="هر بار مشاهده برای ارزیاب مجاز ثبت می‌شود. رتبه‌ها موقت‌اند و به معنی انتخاب برنده یا صدور سفارش خرید نیستند."
+                description="هر بار مشاهده برای ارزیاب مجاز ثبت می‌شود. رتبه‌ها به معنی انتخاب برنده یا صدور سفارش خرید نیستند."
               >
                 {query.side === 'BUYER' &&
                 query.evaluation === '1' &&
                 query.review === undefined ? (
-                  <Evaluation result={await fetchBuyerEvaluation(session, result.data)} />
+                  <Evaluation
+                    session={session}
+                    rfq={result.data}
+                    result={await fetchBuyerEvaluation(session, result.data)}
+                  />
                 ) : (
                   <ButtonLink
                     href={
@@ -188,8 +194,12 @@ const evaluationBlockers = {
 } satisfies Record<NonNullable<BuyerEvaluation['readinessBlockedBy']>, string>;
 
 function Evaluation({
+  session,
+  rfq,
   result,
 }: {
+  session: WebSession;
+  rfq: RfqDetail;
   result: Awaited<ReturnType<typeof fetchBuyerEvaluation>>;
 }): React.JSX.Element {
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
@@ -202,12 +212,18 @@ function Evaluation({
   if (result.kind !== 'OK')
     return <Alert tone="warning">دسترسی به ارزیابی این استعلام امکان‌پذیر نیست.</Alert>;
   const { readinessBlockedBy, rows } = result.data;
+  const frozen = rfq.status === 'EVALUATED';
+  const fields = mintFinalization(session, rfq, result.data);
   return (
     <div className="flex flex-col gap-3">
       {readinessBlockedBy ? (
         <Alert tone="warning">{evaluationBlockers[readinessBlockedBy]}</Alert>
       ) : (
-        <p>ارزیابی برای بررسی نهایی آماده است.</p>
+        <p>
+          {frozen
+            ? 'ارزیابی نهایی شده است و امکان ویرایش وجود ندارد.'
+            : 'ارزیابی برای بررسی نهایی آماده است.'}
+        </p>
       )}
       {rows.length ? (
         <>
@@ -224,7 +240,7 @@ function Evaluation({
                       {formatScaledDecimal(row.totalScaled, WEIGHTED_TOTAL_SCALE)}
                     </bdi>
                   </Fact>
-                  <Fact label="رتبه موقت">
+                  <Fact label={frozen ? 'رتبه نهایی' : 'رتبه موقت'}>
                     {formatCount(row.rank)}
                     {row.tied && ' (مشترک)'}
                   </Fact>
@@ -236,6 +252,7 @@ function Evaluation({
       ) : (
         <p>هنوز امتیاز کاملی برای نمایش وجود ندارد.</p>
       )}
+      {fields && <RfqFinalizeForm {...fields} />}
     </div>
   );
 }

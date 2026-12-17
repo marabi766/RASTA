@@ -25,7 +25,7 @@ import AggregationPage from './aggregations/[id]/page';
 import Loading from './loading';
 import DiscoveryPage from './page';
 import RfqPage from './[id]/page';
-import { submitEvaluation } from './[id]/evaluation-actions';
+import { submitEvaluation, submitFinalization } from './[id]/evaluation-actions';
 import { submitOpening } from './[id]/opening-actions';
 
 let mockDemandRoles: string | undefined;
@@ -1512,6 +1512,69 @@ describe('provisional buyer evaluation', () => {
     session.mockResolvedValue(evaluator);
   });
 
+  const frozen = { ...opened, version: 4, status: 'EVALUATED' };
+
+  async function finalizeForm(): Promise<FormData> {
+    answer(opened);
+    answer(matrix);
+    const html = await detail(query());
+    expect(html).toContain('نهایی کردن ارزیابی');
+    const form = new FormData();
+    for (const [, key, value] of html.matchAll(/<input[^>]*name="([^"]+)" value="([^"]*)"/g)) {
+      if (key === CSRF_FIELD || key === BASELINE_FIELD) form.set(key, value!);
+    }
+    form.set('confirm', 'freeze');
+    return form;
+  }
+
+  it('reads frozen shared ranks without write controls or personal history', async () => {
+    answer(frozen);
+    answer(matrix);
+    const html = await detail(query());
+    expect(html).toContain('رتبه نهایی');
+    expect(html.match(/۱ \(مشترک\)/g)).toHaveLength(2);
+    expect(html).not.toMatch(/رتبه موقت|نهایی کردن ارزیابی|\/award|\/purchase-orders/);
+    answer(frozen);
+    answer({ ...matrix, ownScoring: [{ quotationId: 'QOT-4', revisions: null }] });
+    expect(await detail(query())).toContain('مشاهده ارزیابی ممکن نشد');
+  });
+
+  it('only confirms a matching finalization and reuses the key after an uncertain reply', async () => {
+    const form = await finalizeForm();
+    answer({ ...frozen, organizationId: 'ORG-B' });
+    const state = await submitFinalization(null, form);
+    expect(state).toMatchObject({ kind: 'UNCONFIRMED' });
+    answer(frozen);
+    await expect(submitFinalization(state, form)).rejects.toThrow(/evaluation=1/);
+    expect(gateway).toHaveBeenCalledTimes(4);
+    const keys = gateway.mock.calls.slice(2).map(([url, init]) => {
+      expect(String(url)).toBe('http://gateway.test:3000/v1/rfqs/RFQ-1/evaluate');
+      expect(init).toMatchObject({ method: 'POST', body: JSON.stringify({ expectedVersion: 3 }) });
+      const headers = new Headers(init.headers);
+      expect(headers.get('x-organization-id')).toBe('ORG-A');
+      return headers.get('idempotency-key');
+    });
+    expect(keys[0]).toBeTruthy();
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it('refuses missing consent, csrf, unsigned fields, lost authority and a switch of tenant', async () => {
+    const form = await finalizeForm();
+    form.delete('confirm');
+    expect(await submitFinalization(null, form)).toEqual({ kind: 'RELOAD' });
+    form.set('confirm', 'freeze');
+    form.set('winner', 'QOT-1');
+    expect(await submitFinalization(null, form)).toEqual({ kind: 'RELOAD' });
+    form.delete('winner');
+    session.mockResolvedValueOnce(member('ORG-B', 'ORGANIZATION_ADMIN'));
+    expect(await submitFinalization(null, form)).toEqual({ kind: 'RELOAD' });
+    session.mockResolvedValueOnce(member('ORG-A', 'SUPPLIER'));
+    expect(await submitFinalization(null, form)).toEqual({ kind: 'RELOAD' });
+    form.delete(CSRF_FIELD);
+    expect(await submitFinalization(null, form)).toEqual({ kind: 'RELOAD' });
+    expect(gateway).toHaveBeenCalledTimes(2);
+  });
+
   it('only reads the audited matrix on demand and preserves exact scores and shared ranks', async () => {
     answer(opened);
     const link = await detail();
@@ -1653,6 +1716,7 @@ describe('provisional buyer evaluation', () => {
     expect(html).toContain(message);
     expect(html).toContain(rows.length ? 'QOT-1' : 'هنوز امتیاز کاملی');
     expect(html).not.toContain('برای بررسی نهایی آماده است');
+    expect(html).not.toContain('نهایی کردن ارزیابی');
   });
 
   it.each([
@@ -1696,7 +1760,6 @@ describe('provisional buyer evaluation', () => {
   it.each([
     rfq,
     { ...opened, version: 2, status: 'CLOSED' },
-    { ...opened, version: 4, status: 'EVALUATED' },
     { ...opened, version: 5, status: 'AWARDED' },
     { ...opened, organizationId: 'ORG-B' },
   ])('skips foreign or ineligible RFQ %#', async (row) => {
