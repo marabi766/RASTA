@@ -154,14 +154,15 @@ export class InsuranceService {
     const validFrom = new Date(dto.validFrom);
     const validTo = new Date(dto.validTo);
 
-    // A policy that has already lapsed is almost always a data-entry error —
-    // and accepting one would let an asset look compliant while it is not.
-    if (validTo <= new Date()) {
-      throw RastaError.businessRule(
-        'This policy has already expired. Record the current policy instead.',
-        { rule: 'POLICY_ALREADY_EXPIRED', validTo: dto.validTo },
-      );
-    }
+    const assertNotExpired = (): void => {
+      if (validTo <= new Date()) {
+        throw RastaError.businessRule(
+          'This policy has already expired. Record the current policy instead.',
+          { rule: 'POLICY_ALREADY_EXPIRED', validTo: dto.validTo },
+        );
+      }
+    };
+    assertNotExpired();
 
     // Keep the document-service call outside the transaction so it holds neither lock.
     const { documentId } = dto;
@@ -178,6 +179,8 @@ export class InsuranceService {
       if (claim) await claim.fence.hold(tx);
       const { ownershipGeneration } = await this.lockOwned(tx, assetId, asset.organizationId);
 
+      // The document lookup or either lock may have taken us past validTo.
+      assertNotExpired();
       let row;
       try {
         row = await tx.insurancePolicy.create({

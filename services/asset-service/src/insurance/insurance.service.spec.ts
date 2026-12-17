@@ -1,6 +1,6 @@
 import { RastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { InsuranceService } from './insurance.service';
-import { AssetController } from '../asset/asset.controller';
+import { AssetController, RECORD_POLICY_ENDPOINT } from '../asset/asset.controller';
 import { IdempotencyStore } from '../asset/idempotency';
 import type { AssetRepository } from '../asset/asset.repository';
 import { AssetService } from '../asset/asset.service';
@@ -40,6 +40,8 @@ function context(overrides: Partial<RequestContext> = {}): RequestContext {
 interface Harness {
   service: InsuranceService;
   findDocument: jest.MockedFunction<DocumentLookup['find']>;
+  holdClaim: jest.Mock<Promise<{ held: number }[]>, []>;
+  lockAsset: jest.MockedFunction<AssetRepository['lockAsset']>;
   createPolicy: jest.Mock<unknown, [{ data: Record<string, unknown> }]>;
   transaction: AssetRepository['transaction'];
   enqueued: Array<{ eventName: string; payload: Record<string, unknown> }>;
@@ -94,6 +96,8 @@ function harness(overrides: Record<string, unknown> = {}): Harness {
   return {
     service: new InsuranceService(repository, assets, 30),
     findDocument,
+    holdClaim: tx.$queryRaw,
+    lockAsset: jest.mocked(repository.lockAsset),
     createPolicy: tx.insurancePolicy.create,
     transaction: repository.transaction,
     enqueued,
@@ -236,26 +240,101 @@ describe('InsuranceService', () => {
       expect(release).toHaveBeenCalledTimes(1);
     });
 
-    it('checks a registered document once for a new policy and replays only the receipt', async () => {
-      const { h, send, save, claim, assertVisible } = policyReplay(withDocument);
-      h.findDocument.mockResolvedValueOnce(registered);
+    describe('policy expiry at write time', () => {
+      const expiry = Date.parse(withDocument.validTo);
+      const remainingMs = 1000;
+      const lookupMs = 1500;
 
-      const receipt = await send();
-      expect(h.findDocument).toHaveBeenCalledWith(registered.id, DEH1);
-      expect(h.createPolicy.mock.calls[0]![0].data).toMatchObject({
-        documentId: registered.id,
-        organizationId: DEH1,
-        assetId: ASSET_ID,
+      beforeEach(() => {
+        jest.useFakeTimers({ now: expiry - remainingMs });
       });
-      expect(JSON.stringify([receipt, h.enqueued, h.appended])).not.toContain(registered.id);
-      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: receipt });
-      await expect(send()).resolves.toEqual(receipt);
-      expect(assertVisible).toHaveBeenCalledWith(ASSET_ID);
-      expect(h.findDocument).toHaveBeenCalledTimes(1);
-      expect(h.createPolicy).toHaveBeenCalledTimes(1);
-      expect(h.enqueued).toHaveLength(1);
-      expect(h.appended).toHaveLength(1);
-      expect(save).toHaveBeenCalledTimes(1);
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      it.each(['document lookup', 'claim lock', 'ownership lock'])(
+        'aborts the transaction and releases the claim on expiry during %s',
+        async (wait) => {
+          const { h, send, save, release, key } = policyReplay(withDocument);
+          h.findDocument.mockImplementationOnce(async () => {
+            if (wait === 'document lookup') jest.advanceTimersByTime(lookupMs);
+            return registered;
+          });
+          h.holdClaim.mockImplementationOnce(async () => {
+            if (wait === 'claim lock') jest.advanceTimersByTime(remainingMs);
+            return [{ held: 1 }];
+          });
+          h.lockAsset.mockImplementationOnce(async () => {
+            if (wait === 'ownership lock') jest.advanceTimersByTime(remainingMs);
+            return { status: 'ACTIVE', ownershipGeneration: 2 };
+          });
+
+          const expired = {
+            code: 'BUSINESS_RULE_VIOLATION',
+            internalContext: { rule: 'POLICY_ALREADY_EXPIRED' },
+          };
+          await expect(send()).rejects.toMatchObject(expired);
+          expect(h.holdClaim).toHaveBeenCalledTimes(1);
+          expect(h.lockAsset).toHaveBeenCalledWith(expect.anything(), ASSET_ID, DEH1, 'SHARE');
+          await expect(jest.mocked(h.transaction).mock.results[0]!.value).rejects.toMatchObject(
+            expired,
+          );
+          expect(h.createPolicy).not.toHaveBeenCalled();
+          expect(h.enqueued).toHaveLength(0);
+          expect(h.appended).toHaveLength(0);
+          expect(save).not.toHaveBeenCalled();
+          expect(release).toHaveBeenCalledTimes(1);
+          expect(release).toHaveBeenCalledWith(RECORD_POLICY_ENDPOINT, key, 'test-claim');
+        },
+      );
+
+      it('refuses expiry at entry before asking for the document', async () => {
+        jest.setSystemTime(expiry);
+        const { h, send, release } = policyReplay(withDocument);
+        await expect(send()).rejects.toMatchObject({
+          internalContext: { rule: 'POLICY_ALREADY_EXPIRED' },
+        });
+        expect(h.findDocument).not.toHaveBeenCalled();
+        expect(h.transaction).not.toHaveBeenCalled();
+        expect(release).toHaveBeenCalledTimes(1);
+      });
+
+      it('also rechecks expiry for internal writes without a claim', async () => {
+        const h = harness();
+        h.lockAsset.mockImplementationOnce(async () => {
+          jest.setSystemTime(expiry);
+          return { status: 'ACTIVE', ownershipGeneration: 2 };
+        });
+        await expect(run(() => h.service.recordPolicy(ASSET_ID, POLICY))).rejects.toMatchObject({
+          internalContext: { rule: 'POLICY_ALREADY_EXPIRED' },
+        });
+        expect(h.createPolicy).not.toHaveBeenCalled();
+      });
+
+      it('checks a registered document once and replays its saved receipt after expiry', async () => {
+        const { h, send, save, claim, assertVisible } = policyReplay(withDocument);
+        h.findDocument.mockResolvedValueOnce(registered);
+
+        jest.setSystemTime(expiry - 1);
+        const receipt = await send();
+        expect(h.findDocument).toHaveBeenCalledWith(registered.id, DEH1);
+        expect(h.createPolicy.mock.calls[0]![0].data).toMatchObject({
+          documentId: registered.id,
+          organizationId: DEH1,
+          assetId: ASSET_ID,
+        });
+        expect(JSON.stringify([receipt, h.enqueued, h.appended])).not.toContain(registered.id);
+        jest.setSystemTime(expiry + 1);
+        claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: save.mock.calls[0]![5] });
+        await expect(send()).resolves.toEqual(receipt);
+        expect(assertVisible).toHaveBeenCalledWith(ASSET_ID);
+        expect(h.transaction).toHaveBeenCalledTimes(1);
+        expect(h.findDocument).toHaveBeenCalledTimes(1);
+        expect(h.createPolicy).toHaveBeenCalledTimes(1);
+        expect(h.enqueued).toHaveLength(1);
+        expect(h.appended).toHaveLength(1);
+        expect(save).toHaveBeenCalledTimes(1);
+      });
     });
 
     const terms = createPolicySchema.parse({
