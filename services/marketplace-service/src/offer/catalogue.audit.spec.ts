@@ -55,6 +55,10 @@ function offerRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function offerLock({ id, organizationId }: ReturnType<typeof offerRow>) {
+  return { id, organizationId };
+}
+
 function harness(existingOffer = offerRow()) {
   const returning = jest.fn((row: Record<string, unknown>) => row);
   const committed: Record<string, unknown>[] = [];
@@ -70,7 +74,7 @@ function harness(existingOffer = offerRow()) {
     payload: unknown;
   }> = [];
   const tx = {
-    $executeRaw: jest.fn(async () => 1),
+    $queryRaw: jest.fn().mockResolvedValue([offerLock(existingOffer)]),
     idempotencyKey: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
     product: {
       create: jest.fn(async ({ data }: { data: Record<string, unknown> }) =>
@@ -302,6 +306,55 @@ describe('offer write integrity', () => {
     expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
   });
 
+  const target = offerLock(offerRow());
+  it.each([
+    ['missing', [], 'NOT_FOUND'],
+    ['malformed', null, 'INTERNAL_ERROR'],
+    ['duplicate', [target, target], 'INTERNAL_ERROR'],
+    ['wrong offer', [{ ...target, id: 'OFR_OTHER' }], 'INTERNAL_ERROR'],
+    ['missing owner', [{ id: target.id }], 'INTERNAL_ERROR'],
+    ['foreign owner', [{ ...target, organizationId: 'ORG_OTHER' }], 'NOT_FOUND'],
+    ['blank owner', [{ ...target, organizationId: ' ' }], 'INTERNAL_ERROR'],
+  ] as const)('rejects a %s lock before rereading or recording an edit', async (_, rows, code) => {
+    const h = replayHarness();
+    h.tx.$queryRaw.mockResolvedValueOnce(rows);
+    await expect(
+      asSupplier(() => h.controller.update(target.id, patch, key)),
+    ).rejects.toMatchObject({
+      code,
+    });
+    // Only the controller's visibility check, never an unlocked transaction read.
+    expect(h.tx.offer.findUnique).toHaveBeenCalledTimes(1);
+    expect(h.tx.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(h.tx.offer.update).not.toHaveBeenCalled();
+    expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+    expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+    expect(h.enqueued).toHaveLength(0);
+    expect(h.committed).toHaveLength(0);
+  });
+
+  it.each([{ id: 'OFR_OTHER' }, { organizationId: 'ORG_OTHER' }])(
+    'rejects a platform reread that differs from the lock by %p',
+    async (change) => {
+      const h = replayHarness(offerRow(change));
+      h.tx.offer.findUnique.mockResolvedValueOnce(offerRow());
+      h.tx.$queryRaw.mockResolvedValueOnce([target]);
+      await expect(
+        asSupplier(
+          () => h.controller.update(target.id, patch, key),
+          'USR_OPERATOR',
+          'SYSTEM_ADMIN',
+        ),
+      ).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(h.tx.offer.findUnique).toHaveBeenLastCalledWith({ where: target });
+      expect(h.tx.offer.update).not.toHaveBeenCalled();
+      expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+      expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      expect(h.enqueued).toHaveLength(0);
+      expect(h.committed).toHaveLength(0);
+    },
+  );
+
   it('pins an operator correction to the verified seller', async () => {
     const owner = 'ORG-OTHER';
     const h = replayHarness(offerRow({ organizationId: owner }));
@@ -319,6 +372,15 @@ describe('offer write integrity', () => {
 
     h.idempotencyKey.create.mockResolvedValueOnce({});
     await expect(submit()).resolves.toMatchObject({ supplierOrganizationId: owner });
+    expect(h.tx.$queryRaw).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sql: expect.stringMatching(/WHERE id = \?\s+FOR UPDATE/),
+        values: ['OFR_1'],
+      }),
+    );
+    expect(h.tx.offer.findUnique).toHaveBeenCalledWith({
+      where: { id: 'OFR_1', organizationId: owner },
+    });
     expect(h.tx.offer.update).toHaveBeenCalledWith({
       where: { id: 'OFR_1', organizationId: owner },
       data: expect.objectContaining({ updatedBy: 'USR_OPERATOR' }),
@@ -815,7 +877,16 @@ describe('updateOffer — audit', () => {
       h.service.updateOffer('OFR_1', { availableQuantity: 4, expectedRevision: T0.toISOString() }),
     );
 
-    const [locked] = h.tx.$executeRaw.mock.invocationCallOrder;
+    expect(h.tx.$queryRaw).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sql: expect.stringMatching(/WHERE id = \? AND organization_id = \? FOR UPDATE/),
+        values: ['OFR_1', SUPPLIER],
+      }),
+    );
+    expect(h.tx.offer.findUnique).toHaveBeenCalledWith({
+      where: { id: 'OFR_1', organizationId: SUPPLIER },
+    });
+    const [locked] = h.tx.$queryRaw.mock.invocationCallOrder;
     const [read] = h.tx.offer.findUnique.mock.invocationCallOrder;
     expect(locked).toBeLessThan(read!);
   });
@@ -866,9 +937,9 @@ describe('reviewed seller changes', () => {
       const row = { ...draft };
       const h = harness(row);
       const record = jest.fn();
-      h.tx.$executeRaw.mockImplementationOnce(async () => {
+      h.tx.$queryRaw.mockImplementationOnce(async () => {
         Object.assign(row, { status: 'PUBLISHED', publishedAt: later, updatedAt: later });
-        return 1;
+        return [offerLock(row)];
       });
       for (const expectedRevision of [publish.expectedRevision, undefined]) {
         await expect(
@@ -907,9 +978,9 @@ describe('reviewed seller changes', () => {
   ] as const)('rejects %s under the lock without recording a success', async (_, change) => {
     const h = harness(draft);
     const record = jest.fn();
-    h.tx.$executeRaw.mockImplementationOnce(async () => {
+    h.tx.$queryRaw.mockImplementationOnce(async () => {
       h.tx.offer.findUnique.mockResolvedValue(offerRow({ ...draft, ...change }));
-      return 1;
+      return [offerLock(draft)];
     });
     await expect(
       asSupplier(() => h.service.updateOffer(draft.id, publish, record)),
@@ -973,7 +1044,7 @@ describe('reviewed seller changes', () => {
       await expect(submit()).resolves.toEqual(first);
       h.tx.offer.findUnique.mockResolvedValue(offerRow({ organizationId: 'ORG_OTHER' }));
       await expect(submit()).rejects.toMatchObject({ code: 'NOT_FOUND' });
-      expect(h.tx.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(h.tx.$queryRaw).toHaveBeenCalledTimes(1);
       expect(h.tx.offer.update).toHaveBeenCalledTimes(1);
       expect(h.tx.offerPriceHistory.create).toHaveBeenCalledTimes(version - initial.version);
       expect(h.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
@@ -1012,9 +1083,9 @@ describe('supplier catalogue edits', () => {
       const h = harness(offerRow({ unitPriceMinor: 100n }));
       const record = jest.fn();
       // Hold the timestamp constant to isolate the version precondition.
-      h.tx.$executeRaw.mockImplementationOnce(async () => {
+      h.tx.$queryRaw.mockImplementationOnce(async () => {
         h.tx.offer.findUnique.mockResolvedValue(offerRow({ unitPriceMinor, version }));
-        return 1;
+        return [offerLock(offerRow())];
       });
       await expect(
         asSupplier(() =>

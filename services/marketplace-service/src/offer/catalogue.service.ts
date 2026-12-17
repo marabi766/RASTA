@@ -455,16 +455,32 @@ export class CatalogueService {
       // transaction ends. Suppliers only lock rows within their tenant.
       const owner = hasPlatformScope() ? undefined : getOrganizationId();
       const scope = owner === undefined ? Prisma.empty : Prisma.sql`AND organization_id = ${owner}`;
-      await tx.$executeRaw`SELECT 1 FROM "offer" WHERE id = ${offerId} ${scope} FOR UPDATE`;
+      const locks = await tx.$queryRaw<Pick<OfferRow, 'id' | 'organizationId'>[]>(Prisma.sql`
+        SELECT id, organization_id AS "organizationId" FROM "offer"
+        WHERE id = ${offerId} ${scope} FOR UPDATE
+      `);
+      if (!Array.isArray(locks) || locks.length > 1) {
+        throw RastaError.internal('Invalid offer lock result');
+      }
+      if (locks.length === 0) throw RastaError.notFound('Offer', offerId);
+      const [locked] = locks;
+      if (typeof locked?.organizationId !== 'string' || !locked.organizationId.trim()) {
+        throw RastaError.internal('Invalid offer lock owner');
+      }
+      assertTargetOffer(locked, offerId);
 
+      // Platform scope permits choosing a seller, never switching sellers after the lock.
       const existing = await runUnscoped(
         'platform operators may manage offers across tenants',
         () =>
           tx.offer.findUnique({
-            where: owner === undefined ? { id: offerId } : { id: offerId, organizationId: owner },
+            where: { id: locked.id, organizationId: locked.organizationId },
           }),
       );
       assertTargetOffer(existing, offerId);
+      if (existing.organizationId !== locked.organizationId) {
+        throw RastaError.internal('Offer owner differs from lock');
+      }
 
       // Price and delivery share the buyer's quote version. Even a price that
       // has returned to its original value belongs to a different quote.
