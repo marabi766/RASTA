@@ -6,6 +6,7 @@ import {
   EmptyState,
   ErrorState,
   Identifier,
+  IsolatedText,
   NoAccessState,
   Section,
   StatusBadge,
@@ -156,6 +157,45 @@ const SHORTCUT_SIDE: Partial<Record<OrderCommand, OrderListRole>> = {
   CONFIRM_RECEIPT: 'BUYER',
 };
 
+function PickingList({
+  lines,
+  titleId,
+}: {
+  lines: Order['lines'];
+  titleId: string;
+}): React.JSX.Element {
+  return (
+    <details className="mt-3 rounded-md border border-border px-3 text-sm">
+      <summary
+        className="cursor-pointer py-3 font-medium text-accent-on-surface"
+        aria-describedby={titleId}
+      >
+        فهرست اقلام برای ارسال
+      </summary>
+      <ul>
+        {lines.map((line) => (
+          <li key={line.offerId} className="border-t border-border py-3 wrap-anywhere">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 font-medium">
+              <IsolatedText>{line.productName}</IsolatedText>
+              <span className="whitespace-nowrap">
+                تعداد: {toPersianDigits(String(line.quantity))}
+              </span>
+            </div>
+            <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-content-muted">
+              <span>
+                شناسهٔ محصول <Identifier>{line.productId}</Identifier>
+              </span>
+              <span>
+                شناسهٔ پیشنهاد <Identifier>{line.offerId}</Identifier>
+              </span>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 function OrderRow({
   order,
   query,
@@ -194,6 +234,7 @@ function OrderRow({
         {toPersianDigits(String(order.lines.length))} قلم · ثبت در{' '}
         {formatJalaliDateLong(order.createdAt)}
       </p>
+      {shortcuts.includes('FULFILL') ? <PickingList lines={order.lines} titleId={titleId} /> : null}
       {shortcuts.length > 0 ? (
         // Full navigation lets the detail route recheck actions and disclosure before rendering a form.
         <div className="mt-3 flex flex-wrap gap-2">
