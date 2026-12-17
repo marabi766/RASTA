@@ -14,7 +14,7 @@ import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
 import { PrismaService } from '../prisma/prisma.service';
 import { RuleReplay, ruleReplay } from './rule-replay';
 import { RULE_ENDPOINT } from './rule-reservation';
-import { RewardService } from './reward.service';
+import { assertOwnRewardStanding, RewardService } from './reward.service';
 import { ParticipationService } from './participation.service';
 import { toParticipationRuleApiView, toParticipationView } from './participation-views';
 import { RecognitionService } from './recognition.service';
@@ -23,13 +23,7 @@ import { assertNotAuditor } from '../access/access';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe, canonicalPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
-import {
-  toRewardBalanceView,
-  toRewardRuleView,
-  toRewardView,
-  type RewardBalanceRow,
-  type RewardRow,
-} from '../shared/views';
+import { toRewardBalanceView, toRewardRuleView, toRewardView } from '../shared/views';
 import {
   createParticipationRuleSchema,
   createRecognitionRuleSchema,
@@ -116,11 +110,10 @@ export class RewardController {
   async me(@Query(zodPipe(myRewardsQuerySchema)) query: MyRewardsQuery) {
     this.assertAccess();
     const result = await this.rewards.myRewards(query.limit);
+    assertOwnRewardStanding(result);
     return {
-      balance: result.balance
-        ? toRewardBalanceView(result.balance as unknown as RewardBalanceRow)
-        : null,
-      rewards: result.rewards.map((row) => toRewardView(row as RewardRow)),
+      balance: result.balance ? toRewardBalanceView(result.balance) : null,
+      rewards: result.rewards.map(toRewardView),
     };
   }
 

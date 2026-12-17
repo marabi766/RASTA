@@ -11,7 +11,9 @@ import {
   EXCEPTION_FILTER_LOGGER,
   RequestContextMiddleware,
   RolesGuard,
+  runWithContext,
 } from '@rasta/nest-common';
+import { expectNotDisclosed } from '@rasta/testing';
 import request from 'supertest';
 import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
 import { Prisma, type IdempotencyKey } from '../generated/prisma';
@@ -156,6 +158,7 @@ async function start(raw?: string, Service: typeof RewardService = RewardService
   const tx = {
     ...snapshot,
     rewardBalance: { findUnique: jest.fn().mockResolvedValue(null) },
+    rewardLevel: { findFirst: jest.fn().mockResolvedValue(null) },
     reward: { findMany: jest.fn().mockResolvedValue([]) },
   };
   const db = {
@@ -329,6 +332,152 @@ describe('reward module selection', () => {
         expect(response.body).toMatchObject(scope);
       }
     }
+  });
+
+  describe('private reward standing', () => {
+    const owner = { organizationId: 'ORG_A', userId: 'USR_driver' };
+    const at = new Date('2026-01-01T00:00:00Z');
+    const credit = 9007199254740993n;
+    const level = { id: 'RWL_test', name: 'سطح نمونه', rank: 1, minPoints: 2 };
+    const storedBalance = {
+      ...owner,
+      totalPoints: 3,
+      lifetimeCreditMinor: credit,
+      updatedAt: at,
+      levelId: level.id,
+    };
+    const balance = {
+      ...storedBalance,
+      level: { ...level, organizationId: owner.organizationId },
+    };
+    const grant = {
+      ...owner,
+      id: 'RWD_test',
+      ruleId: 'RUL_test',
+      triggerEvent: 'USAGE_RECORDED',
+      sourceReference: 'USG_private',
+      points: 3,
+      creditAmountMinor: credit,
+      currency: 'IRR',
+      monetised: true,
+      journalId: 'JRN_private',
+      periodKey: '2026-01',
+      occurredAt: at,
+      grantedAt: at,
+    };
+
+    const readStanding = (): ReturnType<RewardService['myRewards']> =>
+      runWithContext(
+        {
+          ...owner,
+          correlationId: 'corr-test',
+          requestId: 'req-test',
+          roles: ['DRIVER'],
+          organizationIds: [owner.organizationId],
+          authType: 'USER',
+          startedAt: Date.now(),
+        },
+        () => harness.app.get(RewardService).myRewards(25),
+      );
+
+    it('refuses a disabled read before opening a snapshot', async () => {
+      harness = await start(profile('procurement'));
+      await expect(readStanding()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(harness.storage).not.toHaveBeenCalled();
+    });
+
+    it('rejects mixed grants even for a direct service caller without a balance', async () => {
+      harness = await start(profile('rewards'));
+      harness.tx.reward.findMany.mockResolvedValueOnce([grant, { ...grant, userId: 'USR_admin' }]);
+      await expect(readStanding()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    });
+
+    it.each([
+      ['another user balance', { ...balance, userId: 'USR_admin' }, [grant]],
+      ['another tenant balance', { ...balance, organizationId: 'ORG_B' }, [grant]],
+      ['mixed users', balance, [grant, { ...grant, id: 'RWD_other', userId: 'USR_admin' }]],
+      ['mixed tenants', balance, [grant, { ...grant, id: 'RWD_other', organizationId: 'ORG_B' }]],
+      ['foreign level', { ...balance, level: { ...level, organizationId: 'ORG_B' } }, [grant]],
+      [
+        'wrong global level',
+        { ...balance, level: { ...level, id: 'RWL_other', organizationId: null } },
+        [grant],
+      ],
+      ['unlinked level', { ...balance, levelId: null }, [grant]],
+      ['missing level', { ...balance, level: null }, [grant]],
+    ] as const)('rejects the entire substituted result for %s', async (_, row, rewards) => {
+      harness = await start(profile('rewards'));
+      jest.spyOn(harness.app.get(RewardService), 'myRewards').mockResolvedValueOnce({
+        balance: row,
+        rewards: [...rewards],
+      });
+      const response = await harness
+        .api('driver')
+        .get(root + '/me')
+        .expect(403);
+      expectNotDisclosed(response.body, [
+        grant.journalId,
+        grant.sourceReference,
+        new RegExp(`\\b${credit}\\b`),
+        level.name,
+      ]);
+      expect(response.body).not.toHaveProperty('balance');
+      expect(response.body).not.toHaveProperty('rewards');
+    });
+
+    it.each([null, owner.organizationId])(
+      'accepts a scoped level from %s',
+      async (organizationId) => {
+        harness = await start(profile('rewards'));
+        const { api, tx } = harness;
+        tx.rewardBalance.findUnique.mockResolvedValueOnce(storedBalance);
+        tx.rewardLevel.findFirst.mockResolvedValueOnce({ ...level, organizationId });
+        tx.reward.findMany.mockResolvedValueOnce([grant]);
+        const response = await api('driver')
+          .get(root + '/me')
+          .expect(200);
+        expect(tx.rewardLevel.findFirst).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: {
+              id: level.id,
+              OR: [{ organizationId: null }, { organizationId: owner.organizationId }],
+            },
+          }),
+        );
+        expect(response.body.balance.level).toEqual(level);
+        expect(response.body.balance.lifetimeCreditMinor).toBe(credit.toString());
+        expect(response.body.rewards).toEqual([
+          expect.objectContaining({
+            ...owner,
+            creditAmountMinor: credit.toString(),
+            journalId: grant.journalId,
+          }),
+        ]);
+      },
+    );
+
+    it('refuses a linked level absent from the scoped lookup', async () => {
+      harness = await start(profile('rewards'));
+      harness.tx.rewardBalance.findUnique.mockResolvedValueOnce(storedBalance);
+      await harness
+        .api('driver')
+        .get(root + '/me')
+        .expect(403);
+    });
+
+    it('keeps an unranked balance without looking up a level', async () => {
+      harness = await start(profile('rewards'));
+      harness.tx.rewardBalance.findUnique.mockResolvedValueOnce({
+        ...storedBalance,
+        levelId: null,
+      });
+      const response = await harness
+        .api('driver')
+        .get(root + '/me')
+        .expect(200);
+      expect(response.body.balance).toMatchObject({ ...owner, level: null });
+      expect(harness.tx.rewardLevel.findFirst).not.toHaveBeenCalled();
+    });
   });
 
   it('lets enabled admins list rule versions and only applicable reward rules', async () => {

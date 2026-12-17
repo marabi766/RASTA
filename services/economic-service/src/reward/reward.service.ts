@@ -29,11 +29,44 @@ import type { IdempotentAnswer } from '../shared/idempotency';
 import { rewardsGrantedTotal, rewardsSkippedTotal } from '../observability/metrics';
 import { ENV } from '../tokens';
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
-import { Prisma, type Reward } from '../generated/prisma';
+import { Prisma, type Reward, type RewardBalance, type RewardLevel } from '../generated/prisma';
 import { reportAfterCommit } from '../prisma/commit-reporting';
 import { rewardChangeCause, RULE_ENDPOINT } from './rule-reservation';
 import { lockRewardConfiguration } from './configuration-lock';
 import type { CreateRewardRuleDto, UpdateRewardRuleDto } from './dto';
+
+type StandingLevel = Pick<RewardLevel, 'id' | 'organizationId' | 'name' | 'rank' | 'minPoints'>;
+interface RewardStanding {
+  balance: (RewardBalance & { level: StandingLevel | null }) | null;
+  rewards: Reward[];
+}
+
+function rewardReader(): { organizationId: string; userId: string } {
+  const organizationId = getOrganizationId();
+  const userId = getContext().userId;
+  if (!userId) throw RastaError.forbidden('This request has no user identity to read rewards for');
+  return { organizationId, userId };
+}
+
+/** Check the entire snapshot before releasing any points, journal references or level details. */
+export function assertOwnRewardStanding({ balance, rewards }: RewardStanding): void {
+  const { organizationId, userId } = rewardReader();
+  const owned = (row: Pick<Reward, 'organizationId' | 'userId'>): boolean =>
+    row?.organizationId === organizationId && row.userId === userId;
+  if (!Array.isArray(rewards) || !rewards.every(owned)) throw RastaError.forbidden();
+  if (balance === null) return;
+  if (!owned(balance)) throw RastaError.forbidden();
+
+  const { levelId, level } = balance;
+  if (levelId === null && level === null) return;
+  if (
+    !levelId ||
+    level?.id !== levelId ||
+    (level.organizationId !== null && level.organizationId !== organizationId)
+  ) {
+    throw RastaError.forbidden();
+  }
+}
 
 /**
  * Rewards (docs/10 § 10.8, ADR-033).
@@ -834,30 +867,33 @@ export class RewardService {
    * data about a person, and nothing in the product document asks for it to be
    * visible to anyone else.
    */
-  async myRewards(limit: number): Promise<{
-    balance: Prisma.RewardBalanceGetPayload<{ include: { level: true } }> | null;
-    rewards: Reward[];
-  }> {
-    const organizationId = getOrganizationId();
-    const userId = getContext().userId;
-    if (!userId) {
-      throw RastaError.forbidden('This request has no user identity to read rewards for');
-    }
-
+  async myRewards(limit: number): Promise<RewardStanding> {
+    if (!this.moduleEnabled) throw RastaError.forbidden();
+    const scope = rewardReader();
     // A grant committed between reads must never appear against an older balance.
-    const scope = { organizationId, userId };
     return this.prisma.client.$transaction(
       async (tx) => {
         const balance = await tx.rewardBalance.findUnique({
           where: { organizationId_userId: scope },
-          include: { level: true },
         });
+        // The legacy FK binds only the level ID. Never load a private ladder from another tenant.
+        const level = balance?.levelId
+          ? await tx.rewardLevel.findFirst({
+              where: {
+                id: balance.levelId,
+                OR: [{ organizationId: null }, { organizationId: scope.organizationId }],
+              },
+              select: { id: true, organizationId: true, name: true, rank: true, minPoints: true },
+            })
+          : null;
         const rewards = await tx.reward.findMany({
           where: scope,
           orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
           take: limit,
         });
-        return { balance, rewards };
+        const standing = { balance: balance === null ? null : { ...balance, level }, rewards };
+        assertOwnRewardStanding(standing);
+        return standing;
       },
       { isolationLevel: 'RepeatableRead' },
     );
