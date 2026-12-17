@@ -175,7 +175,7 @@ async function seed(
 
 async function seedMonthlyRule(
   tx: Pick<Prisma.TransactionClient, '$executeRaw'>,
-  sharedEvaluations = false,
+  { sharedEvaluations = false, points = 15, cap = 20 } = {},
 ): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE reward_evaluation_cutover ON COMMIT DROP AS TABLE public.reward_evaluation_cutover WITH NO DATA`;
   if (!sharedEvaluations)
@@ -187,7 +187,7 @@ async function seedMonthlyRule(
   await tx.$executeRaw`
     INSERT INTO pg_temp.reward_rule (id, organization_id, trigger_event, reward_type, points,
       period_cap, period_type, valid_from, status)
-    VALUES ('monthly', ${buyer}, 'ORDER_COMPLETED', 'POINTS', 15, 20, 'MONTH', ${at}, 'ACTIVE')
+    VALUES ('monthly', ${buyer}, 'ORDER_COMPLETED', 'POINTS', ${points}, ${cap}, 'MONTH', ${at}, 'ACTIVE')
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.reward_rule_status_history (id, rule_id, status, effective_at)
@@ -284,6 +284,63 @@ describe('purchase points settlement evidence (PostgreSQL)', () => {
                 candidates: [{ ruleId: 'monthly', points: 15, periodKey: '2026-03' }],
               },
         );
+      }),
+    );
+  });
+
+  it('counts a purchase once against the buyer’s monthly cap before and after grant', async () => {
+    const caller = createSystemContext({
+      organizationId: buyer,
+      callerService: 'economic-service',
+      correlationId: event.correlationId,
+    });
+    await runWithContext(caller, () =>
+      db.$transaction(async (tx) => {
+        await seed(tx, {});
+        await seedMonthlyRule(tx, { points: 7, cap: 10 });
+        const marketplace = { order: async () => ownerOrder };
+        async function expectPreview(points: number): Promise<void> {
+          const before = await writes(tx);
+          await expect(
+            previewPurchasePoints(event, { db: tx, marketplace, profile }, at),
+          ).resolves.toMatchObject({
+            eligible: true,
+            userId: ITEST_ACTOR,
+            candidates: [{ ruleId: 'monthly', points, periodKey: '2026-03' }],
+          });
+          expect(await writes(tx)).toBe(before);
+        }
+
+        async function evaluate(
+          tenant: string,
+          subject: string,
+          occurredAt: Date,
+        ): Promise<string> {
+          const source = id('ORD');
+          await tx.$executeRaw`
+            INSERT INTO pg_temp.reward_source_evaluation
+              (organization_id, trigger_event, source_reference, origin, event_id,
+               outcome, rule_ids, subject_user_id, occurred_at)
+            VALUES (${tenant}, 'ORDER_COMPLETED', ${source}, 'EVENT', ${id('EVT')},
+                    'EVALUATED', ARRAY['monthly'], ${subject}, ${occurredAt})
+          `;
+          return source;
+        }
+
+        await evaluate(foreign, ITEST_ACTOR, at);
+        await evaluate(buyer, 'USR-TEST-OTHER', at);
+        await evaluate(buyer, ITEST_ACTOR, new Date('2026-02-28T23:59:59.999Z'));
+        await evaluate(buyer, ITEST_ACTOR, new Date('2026-04-01T00:00:00.000Z'));
+        await expectPreview(7);
+
+        const reserved = await evaluate(buyer, ITEST_ACTOR, at);
+        await expectPreview(3);
+        await tx.$executeRaw`
+          INSERT INTO pg_temp.reward
+            (organization_id, user_id, rule_id, trigger_event, source_reference, points, period_key, occurred_at)
+          VALUES (${buyer}, ${ITEST_ACTOR}, 'monthly', 'ORDER_COMPLETED', ${reserved}, 7, '2026-03', ${at})
+        `;
+        await expectPreview(3);
       }),
     );
   });
@@ -409,7 +466,7 @@ describe('purchase entitlement reservation (PostgreSQL)', () => {
       transaction<T>(run: (tx: ExtendedPrismaClient) => Promise<T>): Promise<T> {
         return service.transaction(async (tx) => {
           await seed(tx, { ...change, reference: key });
-          await seedMonthlyRule(tx, true);
+          await seedMonthlyRule(tx, { sharedEvaluations: true });
           if (prior)
             await tx.$executeRaw`
             INSERT INTO pg_temp.reward (organization_id, user_id, rule_id, points, period_key)

@@ -36,7 +36,7 @@ async function lockedSnapshot(
   tx: ExtendedPrismaClient,
   ...[source, userId, at]: Subject
 ): ReturnType<PurchasePointsReader['snapshot']> {
-  const { organizationId, triggerEvent } = source;
+  const { organizationId } = source;
   await tx.$executeRaw`
     INSERT INTO reward_balance (organization_id, user_id, total_points, lifetime_credit_minor, updated_at)
     VALUES (${organizationId}, ${userId}, 0, 0, now() AT TIME ZONE 'UTC')
@@ -49,47 +49,8 @@ async function lockedSnapshot(
   `;
   if (locked.length !== 1) return null;
 
-  // Separate statements after the wait see the winning transaction at READ COMMITTED.
-  const snapshot = await purchaseSnapshotReader(tx)(source, userId, at);
-  if (!snapshot || snapshot.evaluated || !snapshot.rules.some((r) => r.periodCap !== null))
-    return snapshot;
-
-  // Grants (including legacy week keys) are already in the snapshot. Count only
-  // outstanding rules. UTC timestamp weeks start Monday, as in periodKeyFor.
-  const rows = await tx.$queryRaw<{ id: string; reservations: bigint }[]>`
-    SELECT r.id, count(*) AS reservations
-      FROM reward_source_evaluation e
-      JOIN reward_rule r ON r.id = ANY(e.rule_ids) AND r.trigger_event = e.trigger_event
-       AND (r.organization_id = ${organizationId} OR r.organization_id IS NULL)
-     WHERE e.organization_id = ${organizationId} AND e.subject_user_id = ${userId}
-       AND e.trigger_event = ${triggerEvent} AND e.outcome = 'EVALUATED'
-       AND r.period_cap IS NOT NULL
-       AND e.occurred_at >= LEAST(date_trunc('month', ${at}::timestamp), date_trunc('week', ${at}::timestamp))
-       AND e.occurred_at < GREATEST(date_trunc('month', ${at}::timestamp) + interval '1 month',
-                                    date_trunc('week', ${at}::timestamp) + interval '1 week')
-       AND date_trunc(lower(r.period_type::text), e.occurred_at)
-         = date_trunc(lower(r.period_type::text), ${at}::timestamp)
-       AND NOT EXISTS (
-         SELECT 1 FROM reward g
-          WHERE g.organization_id = ${organizationId} AND g.user_id = ${userId} AND g.rule_id = r.id
-            AND g.trigger_event = e.trigger_event AND g.source_reference = e.source_reference
-       )
-     GROUP BY r.id
-  `;
-  const reserved = new Map(rows.map(({ id, reservations }) => [id, reservations]));
-  const rules = new Map(snapshot.rules.map((rule) => [rule.id, rule]));
-  return {
-    ...snapshot,
-    pointsInPeriod(ruleId, periodKey): number {
-      const used = snapshot.pointsInPeriod(ruleId, periodKey);
-      const rule = rules.get(ruleId);
-      if (!rule || rule.periodCap === null) throw new Refusal(unavailable);
-      // A fixed-points rule can only clip its last reservation. Saturating
-      // at the cap is exact for remaining capacity, never an issuance amount.
-      const total = BigInt(used) + (reserved.get(ruleId) ?? 0n) * BigInt(rule.points);
-      return total >= BigInt(rule.periodCap) ? rule.periodCap : Number(total);
-    },
-  };
+  // A fresh statement after the wait sees the winner at READ COMMITTED.
+  return purchaseSnapshotReader(tx)(source, userId, at);
 }
 
 /**

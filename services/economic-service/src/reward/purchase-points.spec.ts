@@ -184,9 +184,16 @@ describe('purchase settlement reader and composed preview', () => {
           .mockResolvedValueOnce([row])
           .mockResolvedValueOnce([{ user_id: placedBy }])
           .mockResolvedValueOnce([
-            { ...rule, historyId: 1n, effectiveAt: at, cutoverAt: at, evaluated: false, used },
-          ])
-          .mockResolvedValueOnce([{ id: rule.id, reservations }]),
+            {
+              ...rule,
+              historyId: 1n,
+              effectiveAt: at,
+              cutoverAt: at,
+              evaluated: false,
+              used,
+              reservations,
+            },
+          ]),
         $executeRaw: jest.fn().mockResolvedValueOnce(1).mockResolvedValueOnce(inserted),
       };
       const db = {
@@ -281,6 +288,7 @@ describe('purchase settlement reader and composed preview', () => {
       cutoverAt: at,
       evaluated: false,
       used: 0n,
+      reservations: 0n,
     };
     function expectReadsOnly(count: number): void {
       expect(db.$queryRaw).toHaveBeenCalledTimes(count);
@@ -334,6 +342,28 @@ describe('purchase settlement reader and composed preview', () => {
     expect(query.mock.calls[1]).toEqual(expect.arrayContaining([buyer, orderId, placedBy, at]));
     expectReadsOnly(2);
   });
+
+  it.each([
+    [1n, 0n, 3],
+    [0n, 7n, 3],
+    [1n, 2n, 1],
+    [1n, 3n, 0],
+    [2n ** 60n, 0n, 0],
+  ] as const)(
+    'previews a cap of 10 with %s reservations and %s granted',
+    async (reservations, used, points) => {
+      const { preview, query, snapshot, expectReadsOnly } = previewFixture();
+      query
+        .mockResolvedValueOnce([row])
+        .mockResolvedValueOnce([{ ...snapshot, points: 7, periodCap: 10, reservations, used }]);
+      await expect(preview()).resolves.toMatchObject(
+        points
+          ? { eligible: true, candidates: [{ ruleId: rule.id, points, periodKey: '2026-03' }] }
+          : noRule,
+      );
+      expectReadsOnly(2);
+    },
+  );
 
   it('refuses another tenant before contacting either owner', async () => {
     const { preview, marketplace, expectReadsOnly } = previewFixture();
