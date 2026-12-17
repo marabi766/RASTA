@@ -114,12 +114,15 @@ export class MockPaymentProvider implements PaymentProvider {
       request.instrument,
     );
 
+    // The request determines the reply, but only the first authorization
+    // initializes the reference. A retry must preserve later capture/refund evidence.
+    if (!this.states.has(providerReference)) {
+      this.states.set(providerReference, failureCode ? 'FAILED' : 'AUTHORIZED');
+    }
     if (failureCode) {
-      this.states.set(providerReference, 'FAILED');
       return { outcome: 'FAILED', providerReference, failureCode, simulated: true };
     }
 
-    this.states.set(providerReference, 'AUTHORIZED');
     return { outcome: 'AUTHORIZED', providerReference, simulated: true };
   }
 
@@ -134,8 +137,13 @@ export class MockPaymentProvider implements PaymentProvider {
     // consistent is what lets a test drive a capture failure without having to
     // thread a flag through the domain.
     const failure = directive(request.providerReference, 'fail-capture');
+    // A valid reference can arrive after a restart without local history.
+    // Otherwise only an authorization can advance to a capture outcome.
+    const current = this.states.get(request.providerReference);
+    if (current === undefined || current === 'AUTHORIZED') {
+      this.states.set(request.providerReference, failure ? 'FAILED' : 'CAPTURED');
+    }
     if (failure) {
-      this.states.set(request.providerReference, 'FAILED');
       return {
         outcome: 'FAILED',
         providerReference: request.providerReference,
@@ -144,7 +152,6 @@ export class MockPaymentProvider implements PaymentProvider {
       };
     }
 
-    this.states.set(request.providerReference, 'CAPTURED');
     return { outcome: 'CAPTURED', providerReference: request.providerReference, simulated: true };
   }
 
