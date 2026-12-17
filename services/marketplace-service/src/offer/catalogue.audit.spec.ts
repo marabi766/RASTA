@@ -22,13 +22,13 @@ import { createOfferSchema, createProductSchema, updateOfferSchema } from './dto
 const SUPPLIER = 'ORG-SUPPLIER';
 const T0 = new Date('2026-09-25T10:00:00.000Z');
 
-function asSupplier<T>(fn: () => Promise<T>, userId = 'USR_SUP'): Promise<T> {
+function asSupplier<T>(fn: () => Promise<T>, userId = 'USR_SUP', role = 'SUPPLIER'): Promise<T> {
   const context = {
     correlationId: 'COR_1',
     requestId: 'REQ_1',
     organizationId: SUPPLIER,
     userId,
-    roles: ['SUPPLIER'],
+    roles: [role],
     organizationIds: [],
     authType: 'USER',
     startedAt: 0,
@@ -56,6 +56,13 @@ function offerRow(overrides: Record<string, unknown> = {}) {
 }
 
 function harness(existingOffer = offerRow()) {
+  const returning = jest.fn((row: Record<string, unknown>) => row);
+  const committed: Record<string, unknown>[] = [];
+  let staged: Record<string, unknown> | undefined;
+  function write(row: Record<string, unknown>): Record<string, unknown> {
+    staged = row;
+    return returning(row);
+  }
   const enqueued: Array<{
     tx: unknown;
     eventName: string;
@@ -75,24 +82,34 @@ function harness(existingOffer = offerRow()) {
     },
     offer: {
       findMany: jest.fn(async () => []),
-      create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
-        minimumQuantity: 1,
-        version: 1,
-        updatedAt: T0,
-        ...data,
-        createdAt: T0,
-      })),
+      create: jest.fn(async ({ data }: { data: Record<string, unknown> }) =>
+        write({
+          minimumQuantity: 1,
+          version: 1,
+          updatedBy: null,
+          updatedAt: T0,
+          ...data,
+          createdAt: T0,
+        }),
+      ),
       findUnique: jest.fn(async () => existingOffer),
-      update: jest.fn(async ({ data }: { data: Record<string, unknown> }) => ({
-        ...existingOffer,
-        ...data,
-      })),
+      update: jest.fn(async ({ data }: { data: Record<string, unknown> }) =>
+        write({
+          ...existingOffer,
+          ...data,
+        }),
+      ),
     },
     offerPriceHistory: { create: jest.fn(), findMany: jest.fn() },
   };
   const prisma = {
     client: tx,
-    transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+    transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => {
+      staged = undefined;
+      const result = await fn(tx);
+      if (staged) committed.push(staged);
+      return result;
+    }),
   } as unknown as PrismaService;
   const events = {
     enqueue: jest.fn(
@@ -108,6 +125,8 @@ function harness(existingOffer = offerRow()) {
 
   return {
     tx,
+    returning,
+    committed,
     enqueued,
     service: new CatalogueService(prisma, events, { isEligible: async () => false }),
   };
@@ -118,6 +137,7 @@ function replayHarness(initial = offerRow()) {
   const idempotencyKey = {
     create: jest.fn().mockResolvedValueOnce({}).mockRejectedValue({ code: 'P2002' }),
     findUnique: jest.fn(),
+    deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
   };
   const claimTx = { idempotencyKey, $queryRaw: jest.fn() };
   const prisma = {
@@ -139,6 +159,148 @@ function replayHarness(initial = offerRow()) {
   });
   return { ...h, controller, store, idempotencyKey, completed, env, enabled };
 }
+
+describe('offer write integrity', () => {
+  const key = 'supplier-offer-write';
+  const unitPriceMinor = '9007199254740993';
+  const create = createOfferSchema.parse({
+    productId: 'PRD_1',
+    unitPriceMinor,
+    availableQuantity: 0,
+    leadTimeDays: 0,
+    publish: true,
+  });
+  const patch = updateOfferSchema.parse({
+    unitPriceMinor,
+    expectedRevision: T0.toISOString(),
+    expectedVersion: 1,
+  });
+
+  it('refuses a substituted product before writing', async () => {
+    const h = harness();
+    h.tx.product.findUnique.mockResolvedValueOnce({ id: 'PRD_OTHER', status: 'ACTIVE' });
+    await expect(asSupplier(() => h.service.createOffer(create))).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(h.tx.offer.create).not.toHaveBeenCalled();
+  });
+
+  it.each([{ version: 2 }, { updatedAt: T0 }, { unitPriceMinor: 250001n }])(
+    'refuses a stock edit that returns incorrect quote or revision %p',
+    async (change) => {
+      const h = harness();
+      const stock = updateOfferSchema.parse({
+        availableQuantity: 0,
+        expectedRevision: T0.toISOString(),
+      });
+      h.returning.mockImplementationOnce((row) => ({ ...row, ...change }));
+      await expect(asSupplier(() => h.service.updateOffer('OFR_1', stock))).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+      expect(h.tx.offer.update).toHaveBeenCalledWith({
+        where: { id: 'OFR_1', organizationId: SUPPLIER },
+        data: expect.objectContaining({ availableQuantity: 0 }),
+      });
+      expect(h.committed).toHaveLength(0);
+      expect(h.enqueued).toHaveLength(0);
+    },
+  );
+
+  it.each(['250000', unitPriceMinor])(
+    'rejects a different locked ID even on a no-op (%s)',
+    async (price) => {
+      const h = replayHarness();
+      h.tx.offer.findUnique
+        .mockResolvedValueOnce(offerRow())
+        .mockResolvedValueOnce(offerRow({ id: 'OFR_OTHER' }));
+      const submit = () =>
+        asSupplier(() => h.controller.update('OFR_1', { ...patch, unitPriceMinor: price }, key));
+      await expect(submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(h.tx.offer.update).not.toHaveBeenCalled();
+      expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      expect(h.enqueued).toHaveLength(0);
+      h.idempotencyKey.create.mockResolvedValueOnce({});
+      await expect(submit()).resolves.toMatchObject({ id: 'OFR_1', unitPriceMinor: price });
+    },
+  );
+
+  it('pins an operator correction to the verified seller', async () => {
+    const owner = 'ORG-OTHER';
+    const h = harness(offerRow({ organizationId: owner }));
+    await asSupplier(() => h.service.updateOffer('OFR_1', patch), 'USR_OPERATOR', 'SYSTEM_ADMIN');
+    expect(h.tx.offer.update).toHaveBeenCalledWith({
+      where: { id: 'OFR_1', organizationId: owner },
+      data: expect.objectContaining({ updatedBy: 'USR_OPERATOR' }),
+    });
+    expect(h.tx.offerPriceHistory.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ organizationId: owner, offerId: 'OFR_1' }),
+    });
+    expect(h.enqueued).toMatchObject([
+      { organizationId: owner, payload: { supplierOrganizationId: owner } },
+    ]);
+  });
+
+  describe.each(['create', 'update'])('%s', (action) => {
+    it.each([
+      ['id', 'OFR_OTHER'],
+      ['organizationId', 'ORG-OTHER'],
+      ['productId', 'PRD_OTHER'],
+      ['unitPriceMinor', 9007199254740992n],
+      ['currency', 'USD'],
+      ['availableQuantity', 99],
+      ['leadTimeDays', 22],
+      ['minimumQuantity', 2],
+      ['status', 'WITHDRAWN'],
+      ['publishedAt', null],
+      ['version', 8],
+      ['createdBy', 'USR_OTHER'],
+      ['updatedBy', 'USR_OTHER'],
+      ['createdAt', new Date(NaN)],
+      ['updatedAt', new Date(NaN)],
+    ] as const)('rolls back a mismatched %s and accepts one clean retry', async (field, value) => {
+      const h = replayHarness();
+      h.returning.mockImplementationOnce((row) => ({ ...row, [field]: value }));
+      const submit = () =>
+        asSupplier(() =>
+          action === 'create'
+            ? h.controller.create(create, key)
+            : h.controller.update('OFR_1', patch, key),
+        );
+      await expect(submit()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(h.returning).toHaveBeenCalledTimes(1);
+      expect(h.committed).toHaveLength(0);
+      expect(h.tx.offerPriceHistory.create).not.toHaveBeenCalled();
+      expect(h.enqueued).toHaveLength(0);
+      expect(h.tx.idempotencyKey.updateMany).not.toHaveBeenCalled();
+      expect(h.idempotencyKey.deleteMany).toHaveBeenCalledWith({
+        where: {
+          organizationId: SUPPLIER,
+          endpoint: expect.any(String),
+          key,
+          claimToken: h.idempotencyKey.create.mock.calls[0][0].data.claimToken,
+          state: 'IN_PROGRESS',
+        },
+      });
+
+      h.idempotencyKey.create.mockResolvedValueOnce({});
+      const receipt = await submit();
+      expect(receipt).toMatchObject({
+        supplierOrganizationId: SUPPLIER,
+        productId: create.productId,
+        unitPriceMinor,
+        version: action === 'create' ? 1 : 2,
+      });
+      expect(h.committed).toMatchObject([
+        { id: receipt.id, organizationId: SUPPLIER, unitPriceMinor: BigInt(unitPriceMinor) },
+      ]);
+      expect(h.tx.offerPriceHistory.create).toHaveBeenCalledTimes(1);
+      expect(h.enqueued).toMatchObject([
+        { organizationId: SUPPLIER, payload: { offerId: receipt.id, unitPriceMinor } },
+      ]);
+      expect(h.tx.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+    });
+  });
+});
 
 describe('createProduct — audit', () => {
   it('pins the created product and terms to one key and replays without a second event', async () => {

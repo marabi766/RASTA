@@ -419,6 +419,12 @@ describe('catalogue deployment access', () => {
       expect(response.text).not.toContain('ORG_FOREIGN');
     }
 
+    it('rejects a substituted authorization row before claiming or disclosing a receipt', async () => {
+      findUnique.mockResolvedValueOnce({ ...later, id: 'OFR_SENTINEL' });
+      await rejected(retry('patch', priceEdit, edited));
+      expect(store.claim).not.toHaveBeenCalled();
+    });
+
     it('projects the original creation and repricing after further edits without rounding money', async () => {
       await retry('post', { ...offer, unitPriceMinor: '0' + offer.unitPriceMinor }, created).expect(
         201,

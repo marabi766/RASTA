@@ -37,6 +37,17 @@ function offerReceiptId(
   return hashCallerRequest({ dto, receipt });
 }
 
+function assertTargetOffer(
+  row: { id: string; organizationId: string } | null,
+  offerId: string,
+): asserts row {
+  if (!row) throw RastaError.notFound('Offer', offerId);
+  if (row.id !== offerId || !row.organizationId) {
+    throw RastaError.internal('Invalid offer identity');
+  }
+  assertOfferOwner(row);
+}
+
 /**
  * Products and the offers made against them.
  *
@@ -304,25 +315,38 @@ export class CatalogueService {
       throw RastaError.notFound('Product');
     }
 
+    if (product.id !== dto.productId) throw RastaError.internal('Invalid offer product');
+
     const offerId = newId(ID_PREFIX.offer);
     const publishedAt = dto.publish ? new Date() : null;
 
     return this.prisma.transaction(async (tx) => {
-      const created = await tx.offer.create({
-        data: {
-          id: offerId,
-          organizationId,
-          productId: dto.productId,
-          unitPriceMinor: BigInt(dto.unitPriceMinor),
-          currency: dto.currency,
-          availableQuantity: dto.availableQuantity,
-          leadTimeDays: dto.leadTimeDays,
-          minimumQuantity: dto.minimumQuantity,
-          status: dto.publish ? 'PUBLISHED' : 'DRAFT',
-          publishedAt,
-          createdBy: actor,
-        },
-      });
+      const data = {
+        id: offerId,
+        organizationId,
+        productId: dto.productId,
+        unitPriceMinor: BigInt(dto.unitPriceMinor),
+        currency: dto.currency,
+        availableQuantity: dto.availableQuantity,
+        leadTimeDays: dto.leadTimeDays,
+        minimumQuantity: dto.minimumQuantity,
+        status: dto.publish ? 'PUBLISHED' : 'DRAFT',
+        publishedAt,
+        createdBy: actor,
+      } satisfies Prisma.OfferUncheckedCreateInput;
+      // Only the generated timestamps are unknown before insertion.
+      const expected = { ...data, version: 1, updatedBy: null };
+      const created = await tx.offer.create({ data });
+      const { createdAt, updatedAt, ...saved } = created;
+      if (
+        !isDeepStrictEqual(saved, expected) ||
+        !(createdAt instanceof Date) ||
+        !Number.isFinite(createdAt.getTime()) ||
+        !(updatedAt instanceof Date) ||
+        !Number.isFinite(updatedAt.getTime())
+      ) {
+        throw RastaError.internal('Invalid created offer');
+      }
 
       await tx.offerPriceHistory.create({
         data: {
@@ -402,18 +426,19 @@ export class CatalogueService {
       // Locked before it is read (Codex #115 R1-1). Every field compared
       // below — and the `previousStatus` an audit record names — comes from
       // this snapshot, which no concurrent update can change until this
-      // transaction ends. Read unlocked, a withdrawal committed by somebody
-      // else in between was reported as this caller's change. The lock is
-      // taken by id alone, before the owner check, and holds nothing a
-      // stranger could learn from.
-      await tx.$executeRaw`SELECT 1 FROM "offer" WHERE id = ${offerId} FOR UPDATE`;
+      // transaction ends. Suppliers only lock rows within their tenant.
+      const owner = hasPlatformScope() ? undefined : getOrganizationId();
+      const scope = owner === undefined ? Prisma.empty : Prisma.sql`AND organization_id = ${owner}`;
+      await tx.$executeRaw`SELECT 1 FROM "offer" WHERE id = ${offerId} ${scope} FOR UPDATE`;
 
-      const existing = await runUnscoped('an offer is located before its owner is checked', () =>
-        tx.offer.findUnique({ where: { id: offerId } }),
+      const existing = await runUnscoped(
+        'platform operators may manage offers across tenants',
+        () =>
+          tx.offer.findUnique({
+            where: owner === undefined ? { id: offerId } : { id: offerId, organizationId: owner },
+          }),
       );
-      if (!existing) throw RastaError.notFound('Offer', offerId);
-
-      assertOfferOwner(existing);
+      assertTargetOffer(existing, offerId);
 
       // Price and delivery share the buyer's quote version. Even a price that
       // has returned to its original value belongs to a different quote.
@@ -482,33 +507,33 @@ export class CatalogueService {
             ? null
             : existing.publishedAt;
 
-      // `assertOfferOwner` above has already decided who may write this row,
-      // and for a platform operator that decision is deliberately *not* the
-      // owning organization (access.ts, `hasPlatformScope`). The tenant guard
-      // cannot see that decision, so an operator's write would be scoped to
-      // their own organization, match nothing, and surface as a 500 — the
-      // exemption would exist in the check and be unreachable in practice.
-      // The crossing is narrow: one row, located by its own id, whose owner
-      // was checked a few lines above.
+      const data = {
+        ...(changedFields.includes('unitPriceMinor') ? { unitPriceMinor: nextPrice } : {}),
+        ...(termsChanged ? { version: existing.version + 1 } : {}),
+        ...(changedFields.includes('availableQuantity')
+          ? { availableQuantity: dto.availableQuantity }
+          : {}),
+        ...(changedFields.includes('leadTimeDays') ? { leadTimeDays: dto.leadTimeDays } : {}),
+        ...(changedFields.includes('status') ? { status: nextStatus } : {}),
+        publishedAt,
+        // Like OrderRepository, advance at least one TIMESTAMP(3) tick
+        // even on same-millisecond writes or clock skew.
+        updatedAt: new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1)),
+        updatedBy: actor,
+      } satisfies Prisma.OfferUncheckedUpdateInput;
+      // Include unchanged terms from the locked row, even on a stock-only edit.
+      const expected = { ...existing, ...data };
+      // An authorized operator can edit another seller's offer. Scope the write
+      // to the verified owner in both cases, even across the tenant guard.
       const updated = await runUnscoped('the offer owner was checked before this write', () =>
         tx.offer.update({
-          where: { id: offerId },
-          data: {
-            ...(changedFields.includes('unitPriceMinor') ? { unitPriceMinor: nextPrice } : {}),
-            ...(termsChanged ? { version: existing.version + 1 } : {}),
-            ...(changedFields.includes('availableQuantity')
-              ? { availableQuantity: dto.availableQuantity }
-              : {}),
-            ...(changedFields.includes('leadTimeDays') ? { leadTimeDays: dto.leadTimeDays } : {}),
-            ...(changedFields.includes('status') ? { status: nextStatus } : {}),
-            publishedAt,
-            // Like OrderRepository, advance at least one TIMESTAMP(3) tick
-            // even on same-millisecond writes or clock skew.
-            updatedAt: new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1)),
-            updatedBy: actor,
-          },
+          where: { id: offerId, organizationId: existing.organizationId },
+          data,
         }),
       );
+      if (!isDeepStrictEqual({ ...updated }, expected)) {
+        throw RastaError.internal('Invalid updated offer');
+      }
 
       if (termsChanged) {
         // Owned by the supplier whose offer it records, never by whoever
@@ -663,9 +688,7 @@ export class CatalogueService {
           },
         }),
     );
-    if (!existing) throw RastaError.notFound('Offer', offerId);
-
-    assertOfferOwner(existing);
+    assertTargetOffer(existing, offerId);
     if (!retry) return;
     const { dto, receipt } = retry;
     const actor = getContext().userId ?? SERVICE_NAME;
