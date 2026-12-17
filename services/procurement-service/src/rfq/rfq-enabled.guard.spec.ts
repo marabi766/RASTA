@@ -957,7 +957,7 @@ it('pins each close to its fenced outcome across advancement, including an event
     idempotencyKey.create.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
     repository.findRfq.mockResolvedValue(buyerRow(issued));
     repository.lockRfq.mockResolvedValue(buyerRow(issued));
-    repository.moveRfq.mockResolvedValue(buyerRow(closed));
+    repository.moveRfq.mockResolvedValue({ ...buyerRow(closed), closedBy: testUserId });
     await send(retained).expect(200, closed);
     repository.findRfq.mockResolvedValue(buyerRow(evaluating));
     repository.lockRfq.mockResolvedValue(buyerRow(evaluating));
