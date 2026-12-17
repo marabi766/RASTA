@@ -3,7 +3,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { credentialFetch } from '@/server/credential-fetch';
 import { nonStandardSpelling } from '@/test/orthography';
 import { currentSession } from '@/server/current-session';
-import { canReadRewardRules, fetchRewardRules } from '@/server/rewards-rules';
+import {
+  canReadRewardRules,
+  fetchParticipationRules,
+  fetchRewardRules,
+} from '@/server/rewards-rules';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import RewardsPage from '../page';
@@ -33,6 +37,10 @@ jest.mock('next/navigation', () => ({
 }));
 
 const gateway = jest.mocked(credentialFetch);
+const rulesUrl = 'http://gateway.test:3000/v1/rewards/rules';
+const versionsUrl = 'http://gateway.test:3000/v1/rewards/participation-rules';
+const grants = jest.fn<Promise<Response>, []>();
+const versions = jest.fn<Promise<Response>, []>();
 const originalProfile = process.env.RASTA_PROVINCE_PROFILE;
 function member(
   roles: string[] = ['ORGANIZATION_ADMIN'],
@@ -57,7 +65,13 @@ function member(
 beforeEach(() => {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'test', modules: ['rewards'] });
   jest.mocked(currentSession).mockReset().mockResolvedValue(member());
-  gateway.mockReset();
+  for (const read of [grants, versions])
+    read.mockReset().mockImplementation(async () => Response.json({ items: [] }));
+  gateway.mockReset().mockImplementation(async (url) => {
+    if (String(url) === rulesUrl) return grants();
+    if (String(url) === versionsUrl) return versions();
+    throw new Error('Unexpected rules request');
+  });
 });
 
 afterEach(() => {
@@ -85,6 +99,19 @@ const own = {
   periodCap: 500,
 };
 const system = { realm_access: { roles: ['SYSTEM_ADMIN'] } };
+const usage = { triggerEvent: 'USAGE_RECORDED', weight: 5, maxPerWindow: null };
+const latest = {
+  version: 3,
+  createdAt: '2026-09-18T21:30:00.000Z',
+  windowDays: 30,
+  contributions: [usage, { triggerEvent: 'MAINTENANCE_COMPLETED', weight: 12, maxPerWindow: 2 }],
+};
+const previous = {
+  version: 2,
+  createdAt: platform.validFrom,
+  windowDays: 90,
+  contributions: [usage],
+};
 
 async function render(): Promise<string> {
   const html = renderToStaticMarkup(await RewardRulesPage());
@@ -103,15 +130,15 @@ it('reads only the configured rules with tenant credentials and omits financial 
       creditPerPointMinor: '980007',
     },
   ];
-  gateway.mockImplementation(async () => Response.json({ items }));
+  grants.mockImplementation(async () => Response.json({ items }));
   const html = await render();
-  expect(gateway).toHaveBeenCalledTimes(1);
-  const [url, init] = gateway.mock.calls[0]!;
-  expect(String(url)).toBe('http://gateway.test:3000/v1/rewards/rules');
-  expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
-  const headers = new Headers(init.headers);
-  expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
-  expect(headers.get('x-organization-id')).toBe('ORG-A');
+  expect(gateway.mock.calls.map(([url]) => String(url)).sort()).toEqual([versionsUrl, rulesUrl]);
+  for (const [, init] of gateway.mock.calls) {
+    expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+    const headers = new Headers(init.headers);
+    expect(headers.get('authorization')).toBe('Bearer ' + member().accessToken);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+  }
   for (const text of [
     'dir="rtl"',
     'سراسری',
@@ -134,9 +161,59 @@ it('reads only the configured rules with tenant credentials and omits financial 
   expect(JSON.stringify(result)).not.toMatch(/private-|980007|ORG-A/);
 });
 
+it('shows only scoring configuration in descending order, separately from grant points', async () => {
+  const items = [
+    {
+      ...latest,
+      id: 'private-id',
+      createdBy: 'private-person',
+      label: 'private-note',
+      recentFacts: [{ sourceReference: 'private-activity' }],
+      contributions: latest.contributions.map((term) => ({ ...term, facts: 98765 })),
+    },
+    previous,
+  ];
+  versions.mockImplementation(async () => Response.json({ items }));
+  grants.mockResolvedValueOnce(Response.json({ items: [own] }));
+  const html = await render();
+  const [grantSection, scoring] = html.split('aria-labelledby="participation-rules"');
+  expect(grantSection).toContain('۳۷ امتیاز');
+  expect(grantSection).not.toContain('نسخهٔ ۳');
+  expect(scoring).toMatch(/نسخهٔ ۳.*جاری.*بازهٔ ۳۰ روزه.*نسخهٔ ۲.*پیشین.*بازهٔ ۹۰ روزه/u);
+  expect(scoring).toContain('قابل خرج کردن نیست');
+  expect(scoring).toContain('۱۴۰۵/۰۶/۲۸ ۰۱:۰۰');
+  expect(scoring).toMatch(/ثبت کارکرد.*وزن هر رویداد ۵.*بدون سقف تعداد/u);
+  expect(scoring).toMatch(/تکمیل تعمیر و نگهداری.*وزن هر رویداد ۱۲.*حداکثر ۲ رویداد در هر بازه/u);
+  expect(scoring).not.toMatch(/۳۷ امتیاز|private-|98765|۹۸۷۶۵/u);
+  expect(await fetchParticipationRules(member(['DRIVER'], system))).toEqual({
+    kind: 'OK',
+    data: { items: [latest, previous] },
+  });
+});
+
+it.each([
+  [previous, latest],
+  [latest, latest],
+  [latest, { ...previous, version: 0 }],
+  [latest, { ...previous, createdAt: 'invalid' }],
+  [latest, { ...previous, windowDays: 367 }],
+  [latest, { ...previous, userId: 'USR-X' }],
+  [latest, { ...previous, contributions: [] }],
+  [latest, { ...previous, contributions: [usage, usage] }],
+  [latest, { ...previous, contributions: [{ ...usage, triggerEvent: 'ORDER_COMPLETED' }] }],
+  [latest, { ...previous, contributions: [{ ...usage, weight: 0 }] }],
+  [latest, { ...previous, contributions: [{ ...usage, maxPerWindow: 100001 }] }],
+  [latest, { ...previous, contributions: [{ ...usage, organizationId: 'ORG-B' }] }],
+])('rejects the entire inconsistent scoring history %#', async (first, second) => {
+  versions.mockResolvedValueOnce(Response.json({ items: [first, second] }));
+  const html = await render();
+  expect(html).toContain('دریافت قواعد مشارکت ممکن نشد');
+  expect(html).not.toMatch(/نسخهٔ|وزن هر رویداد/u);
+});
+
 it('shows daily caps and Tehran dates with UTC timestamps across midnight', async () => {
   const validFrom = '2026-09-18T21:30:00.000Z';
-  gateway.mockResolvedValue(
+  grants.mockResolvedValue(
     Response.json({ items: [{ ...platform, validFrom, periodType: 'DAY', periodCap: 90 }] }),
   );
   const html = await render();
@@ -157,22 +234,35 @@ it('switches the pinned organization and rejects an entire response containing o
     periodType: 'MONTH',
   };
   jest.mocked(currentSession).mockResolvedValue(session);
-  gateway
+  grants
     .mockResolvedValueOnce(Response.json({ items: [own] }))
     .mockResolvedValueOnce(Response.json({ items: [switched, platform, own] }))
     .mockResolvedValueOnce(Response.json({ items: [switched] }));
-  expect(await render()).toContain('هفتگی');
+  versions
+    .mockResolvedValueOnce(Response.json({ items: [previous] }))
+    .mockResolvedValueOnce(Response.json({ items: [{ ...previous, organizationId: 'ORG-A' }] }))
+    .mockResolvedValueOnce(Response.json({ items: [latest] }));
+  const first = await render();
+  expect(first).toContain('هفتگی');
+  expect(first).toContain('نسخهٔ ۲');
   jest.mocked(currentSession).mockResolvedValue({ ...session, organizationId: 'ORG-B' });
   const mixed = await render();
   expect(mixed).toContain('دریافت قواعد پاداش ممکن نشد');
+  expect(mixed).toContain('دریافت قواعد مشارکت ممکن نشد');
+  expect(mixed).not.toContain('نسخهٔ ۲');
   expect(mixed).not.toMatch(/ثبت کارکرد|تکمیل سفارش|تکمیل تعمیر|۳۷ امتیاز/);
   const current = await render();
   expect(current).toContain('تکمیل سفارش');
   expect(current).toContain('ماهانه');
   expect(current).not.toContain('هفتگی');
-  expect(
-    gateway.mock.calls.map(([, init]) => new Headers(init.headers).get('x-organization-id')),
-  ).toEqual(['ORG-A', 'ORG-B', 'ORG-B']);
+  expect(current).toContain('نسخهٔ ۳');
+  expect(current).not.toContain('نسخهٔ ۲');
+  for (const endpoint of [rulesUrl, versionsUrl])
+    expect(
+      gateway.mock.calls
+        .filter(([url]) => String(url) === endpoint)
+        .map(([, init]) => new Headers(init.headers).get('x-organization-id')),
+    ).toEqual(['ORG-A', 'ORG-B', 'ORG-B']);
 });
 
 it.each([
@@ -214,6 +304,7 @@ it.each([
 ] as const)('hides the page and sends no request for %s', async (_name, session) => {
   jest.mocked(currentSession).mockResolvedValue(session);
   expect(canReadRewardRules(session)).toBe(false);
+  expect(await fetchParticipationRules(session)).toEqual({ kind: 'FORBIDDEN' });
   await expect(render()).rejects.toThrow('not found');
   expect(gateway).not.toHaveBeenCalled();
 });
@@ -234,23 +325,39 @@ it('checks module availability before the session and before calling the gateway
     await expect(page()).rejects.toThrow('not found');
     expect(session).not.toHaveBeenCalled();
     expect(await reader.fetchRewardRules(member())).toEqual({ kind: 'FORBIDDEN' });
+    expect(await reader.fetchParticipationRules(member())).toEqual({ kind: 'FORBIDDEN' });
     expect(request).not.toHaveBeenCalled();
   });
 });
 
-it.each([403, 404])('honors service refusal %i', async (status) => {
-  gateway.mockResolvedValue(Response.json({ items: [own] }, { status }));
+it.each([403, 404])('honors service refusal %i from either endpoint', async (status) => {
+  grants.mockResolvedValueOnce(Response.json({ items: [own] }, { status }));
+  await expect(render()).rejects.toThrow('not found');
+  versions.mockResolvedValueOnce(Response.json({ items: [latest] }, { status }));
   await expect(render()).rejects.toThrow('not found');
 });
 
 it('distinguishes no configured rules from unavailable data', async () => {
-  gateway
+  grants
     .mockResolvedValueOnce(Response.json({ items: [] }))
     .mockResolvedValueOnce(Response.json({ items: [own] }, { status: 503 }));
-  expect(await render()).toContain('قاعده‌ای برای نمایش');
+  versions
+    .mockResolvedValueOnce(Response.json({ items: [] }))
+    .mockResolvedValueOnce(Response.json({ items: [latest] }))
+    .mockResolvedValueOnce(Response.json({ items: [latest] }, { status: 503 }));
+  const empty = await render();
+  expect(empty).toContain('قاعده‌ای برای نمایش');
+  expect(empty).toContain('هنوز قاعده‌ای برای محاسبهٔ شاخص مشارکت تعریف نشده است');
   const failed = await render();
   expect(failed).toContain('تلاش دوباره');
+  expect(failed).toContain('نسخهٔ ۳');
   expect(failed).not.toMatch(/قاعده‌ای برای نمایش|۳۷ امتیاز/);
+  grants.mockResolvedValueOnce(Response.json({ items: [own] }));
+  const unavailable = await render();
+  expect(unavailable).toContain('۳۷ امتیاز');
+  expect(unavailable).toContain('دریافت قواعد مشارکت ممکن نشد');
+  expect(unavailable).toContain('تلاش دوباره');
+  expect(unavailable).not.toMatch(/هنوز قاعده‌ای|نسخهٔ ۳/);
 });
 
 it('links only authorized members from their own rewards without preloading the rules', async () => {
@@ -277,5 +384,5 @@ it('links only authorized members from their own rewards without preloading the 
   expect(await page()).toContain('href="/rewards/rules"');
   jest.mocked(currentSession).mockResolvedValue(member(['DRIVER']));
   expect(await page()).not.toContain('/rewards/rules');
-  expect(gateway.mock.calls.every(([url]) => !String(url).includes('/rules'))).toBe(true);
+  expect(gateway.mock.calls.every(([url]) => !String(url).includes('rules'))).toBe(true);
 });

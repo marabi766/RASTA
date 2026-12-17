@@ -9,7 +9,7 @@ import {
 } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { rewardsEnabled } from '@/server/rewards';
-import { fetchRewardRules } from '@/server/rewards-rules';
+import { fetchParticipationRules, fetchRewardRules } from '@/server/rewards-rules';
 import { actingScope } from '@/server/session-organization';
 import {
   AppShell,
@@ -31,8 +31,12 @@ const triggers = {
 };
 const periods = { DAY: 'روزانه', WEEK: 'هفتگی', MONTH: 'ماهانه' };
 
+function digits(value: number): string {
+  return toPersianDigits(groupDigits(String(value)));
+}
+
 function points(value: number): string {
-  return `${toPersianDigits(groupDigits(String(value)))} امتیاز`;
+  return `${digits(value)} امتیاز`;
 }
 
 function instant(value: string): React.JSX.Element {
@@ -43,12 +47,33 @@ function instant(value: string): React.JSX.Element {
   );
 }
 
+function RulesError({
+  title,
+  correlationId,
+}: {
+  title: string;
+  correlationId: string;
+}): React.JSX.Element {
+  return (
+    <div className="space-y-3">
+      <ErrorState title={title} correlationId={correlationId} />
+      <ButtonLink href="/rewards/rules" tone="quiet">
+        تلاش دوباره
+      </ButtonLink>
+    </div>
+  );
+}
+
 export default async function RewardRulesPage(): Promise<React.JSX.Element> {
   if (!rewardsEnabled()) notFound();
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/rewards/rules');
-  const result = await fetchRewardRules(session);
+  const [result, participation] = await Promise.all([
+    fetchRewardRules(session),
+    fetchParticipationRules(session),
+  ]);
   if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') notFound();
+  if (participation.kind === 'FORBIDDEN' || participation.kind === 'NOT_FOUND') notFound();
 
   return (
     <AppShell
@@ -63,7 +88,7 @@ export default async function RewardRulesPage(): Promise<React.JSX.Element> {
     >
       <div dir="rtl" className="space-y-6">
         <PageHeader
-          title="قواعد پاداش"
+          title="قواعد پاداش و مشارکت"
           description="قواعد سراسری و قواعد سازمان فعال را اینجا می‌بینید. دریافت امتیاز به احراز شرایط هر قاعده بستگی دارد."
           actions={
             <ButtonLink href="/rewards" tone="quiet">
@@ -72,18 +97,13 @@ export default async function RewardRulesPage(): Promise<React.JSX.Element> {
           }
         />
         {result.kind !== 'OK' ? (
-          <div className="space-y-3">
-            <ErrorState title="دریافت قواعد پاداش ممکن نشد" correlationId={result.correlationId} />
-            <ButtonLink href="/rewards/rules" tone="quiet">
-              تلاش دوباره
-            </ButtonLink>
-          </div>
+          <RulesError title="دریافت قواعد پاداش ممکن نشد" correlationId={result.correlationId} />
         ) : result.data.items.length === 0 ? (
-          <EmptyState title="قاعده‌ای برای نمایش در این سازمان وجود ندارد" />
+          <EmptyState title="قاعده‌ای برای نمایش در بخش پاداش وجود ندارد" />
         ) : (
           <Section
             headingId="rules"
-            title="رویدادها و امتیازها"
+            title="قواعد اعطای امتیاز پاداش"
             description="زمان اعتبار به وقت تهران است. سقف هر قاعده برای هر فرد بر اساس زمان جهانی (UTC) محاسبه می‌شود."
           >
             <ul className="divide-y divide-border">
@@ -124,6 +144,51 @@ export default async function RewardRulesPage(): Promise<React.JSX.Element> {
             </ul>
           </Section>
         )}
+        <Section
+          headingId="participation-rules"
+          title="قواعد محاسبهٔ شاخص مشارکت"
+          description="این قواعد سراسری‌اند. شاخص مشارکت بر اساس رویدادهای تأییدشده در یک بازهٔ زمانی متحرک محاسبه می‌شود و برخلاف امتیاز پاداش، قابل خرج کردن نیست. زمان ثبت به وقت تهران است."
+        >
+          {participation.kind !== 'OK' ? (
+            <RulesError
+              title="دریافت قواعد مشارکت ممکن نشد"
+              correlationId={participation.correlationId}
+            />
+          ) : participation.data.items.length === 0 ? (
+            <EmptyState title="هنوز قاعده‌ای برای محاسبهٔ شاخص مشارکت تعریف نشده است" />
+          ) : (
+            <ol className="divide-y divide-border">
+              {participation.data.items.map((rule, index) => (
+                <li key={rule.version} className="space-y-3 py-4">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <h3 className="font-bold">نسخهٔ {digits(rule.version)}</h3>
+                    <StatusBadge
+                      status={index === 0 ? 'ACTIVE' : 'INACTIVE'}
+                      label={index === 0 ? 'جاری' : 'پیشین'}
+                    />
+                    <span>بازهٔ {digits(rule.windowDays)} روزه</span>
+                    <span className="text-sm text-content-muted">
+                      زمان ثبت {instant(rule.createdAt)}
+                    </span>
+                  </div>
+                  <ul className="space-y-2 tabular-nums">
+                    {rule.contributions.map(({ triggerEvent, weight, maxPerWindow }) => (
+                      <li key={triggerEvent} className="grid gap-1 sm:grid-cols-3">
+                        <span className="font-medium">{triggers[triggerEvent]}</span>
+                        <span>وزن هر رویداد {digits(weight)}</span>
+                        <span>
+                          {maxPerWindow === null
+                            ? 'بدون سقف تعداد'
+                            : `حداکثر ${digits(maxPerWindow)} رویداد در هر بازه`}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </li>
+              ))}
+            </ol>
+          )}
+        </Section>
       </div>
     </AppShell>
   );

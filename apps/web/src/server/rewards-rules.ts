@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { readFromGateway, type ReadResult } from './assets';
 import { utcInstant } from './instant';
 import { tokenPerson } from './realm-roles';
-import { rewardsEnabled } from './rewards';
+import { participationRulesSchema, rewardsEnabled } from './rewards';
 import type { WebSession } from './session';
 import { sessionAuthority } from './session-organization';
 
@@ -54,4 +54,11 @@ export async function fetchRewardRules(
   const organizationId = ruleOrganization(session);
   if (!organizationId) return { kind: 'FORBIDDEN' };
   return readFromGateway(session, '/v1/rewards/rules', rulesFor(organizationId));
+}
+
+export async function fetchParticipationRules(
+  session: WebSession,
+): Promise<ReadResult<z.infer<typeof participationRulesSchema>>> {
+  if (!canReadRewardRules(session)) return { kind: 'FORBIDDEN' };
+  return readFromGateway(session, '/v1/rewards/participation-rules', participationRulesSchema);
 }
