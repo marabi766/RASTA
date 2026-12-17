@@ -117,9 +117,8 @@ export class PreferencesRepository {
     await this.prisma.transaction(async (tx) => {
       await this.lockSettings(tx, actor);
 
-      const where = {
-        organizationId_userId: { organizationId: actor.organizationId, userId: actor.userId },
-      };
+      const owner = { organizationId: actor.organizationId, userId: actor.userId };
+      const where = { organizationId_userId: owner };
       const before = await tx.notificationQuietHours.findUnique({
         where,
         select: { startMinute: true, endMinute: true, timezone: true },
@@ -128,20 +127,29 @@ export class PreferencesRepository {
       if (sameWindow(before, window)) return;
 
       if (!window) {
-        await tx.notificationQuietHours.deleteMany({
-          where: { userId: actor.userId, organizationId: actor.organizationId },
-        });
+        const deleted = await tx.notificationQuietHours.deleteMany({ where: owner });
+        if (deleted.count !== 1) {
+          throw RastaError.internal('Unexpected quiet hours deletion count');
+        }
       } else {
-        await tx.notificationQuietHours.upsert({
+        const data = {
+          startMinute: window.startMinute,
+          endMinute: window.endMinute,
+          timezone: window.timezone,
+          updatedBy: actor.userId,
+        };
+        const saved = await tx.notificationQuietHours.upsert({
           where,
-          create: {
-            userId: actor.userId,
-            organizationId: actor.organizationId,
-            ...window,
-            updatedBy: actor.userId,
-          },
-          update: { ...window, updatedBy: actor.userId },
+          create: { ...owner, ...data },
+          update: data,
         });
+        if (
+          saved.organizationId !== actor.organizationId ||
+          saved.userId !== actor.userId ||
+          !sameWindow(saved, window)
+        ) {
+          throw RastaError.internal('Unexpected quiet hours upsert result');
+        }
       }
 
       await this.events.enqueue(tx, {
