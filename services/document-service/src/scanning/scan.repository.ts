@@ -1,15 +1,43 @@
 import { Injectable } from '@nestjs/common';
 import { runUnscoped } from '@rasta/nest-common';
+import { DOCUMENT_CLASSES } from '../content/policy';
+import type { Prisma } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+
+interface ScanWrite {
+  readonly claim: Pick<ClaimedDocument, 'id' | 'organizationId' | 'objectKey' | 'documentClass'>;
+  readonly owner: string;
+}
+
+// Bind the result to the object actually claimed, in the same statement that
+// spends the lease. Prisma omits undefined filters, so reject incomplete claims.
+function heldDocument({ claim, owner }: ScanWrite): Prisma.DocumentWhereInput | null {
+  const { id, organizationId, objectKey } = claim;
+  const documentClass = DOCUMENT_CLASSES.find((value) => value === claim.documentClass);
+  if (
+    !documentClass ||
+    ![id, organizationId, objectKey, owner].every(
+      (value) => typeof value === 'string' && value.length > 0,
+    )
+  )
+    return null;
+
+  return {
+    id,
+    organizationId,
+    objectKey,
+    documentClass,
+    scanState: 'PENDING',
+    scanLeaseOwner: owner,
+  };
+}
 
 /**
  * The scan queue's persistence.
  *
  * Separate from `DocumentRepository` because the two answer to different
- * callers: that one serves requests that carry a tenant, and this one serves a
- * background worker that has none. Keeping them apart makes the crossing
- * visible — every query here runs unscoped, with a written reason, because a
- * worker scanning only its own organization's documents would scan nothing.
+ * callers. Queue polling, shutdown and metrics span tenants. Once a document
+ * is claimed, verdicts and retries run in its tenant context.
  *
  * ## Concurrency, in two mechanisms rather than one
  *
@@ -19,11 +47,8 @@ import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.servi
  *
  * **A lease checked again on write-back.** `SKIP LOCKED` only holds for the
  * length of the claim transaction; the scan itself takes seconds, outside any
- * transaction. So the claim stamps an owner and an expiry, and every write-back
- * is conditional on still holding them. A worker that stalled past its lease
- * finds its update matches zero rows, and the verdict reached by whoever took
- * over stands. That is the property that makes a slow worker harmless rather
- * than a source of contradictory states.
+ * transaction. After a takeover the old owner can no longer write. Even
+ * while the owner matches, a result only applies to the same pending object.
  */
 @Injectable()
 export class ScanRepository {
@@ -91,9 +116,7 @@ export class ScanRepository {
    */
   async completeIfHeld(
     tx: ExtendedPrismaClient,
-    input: {
-      documentId: string;
-      owner: string;
+    input: ScanWrite & {
       scanState: 'CLEAN' | 'INFECTED' | 'FAILED';
       engine: string;
       engineVersion: string | null;
@@ -104,38 +127,31 @@ export class ScanRepository {
       scannedAt: Date;
     },
   ): Promise<boolean> {
-    const changed = await runUnscoped(
-      'a scan verdict is written to the row it was reached for',
-      () =>
-        tx.document.updateMany({
-          where: {
-            id: input.documentId,
-            scanState: 'PENDING',
-            scanLeaseOwner: input.owner,
-          },
-          data: {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            scanState: input.scanState as any,
-            scanEngine: input.engine,
-            scanVersion: input.engineVersion,
-            scanSignatureVersion: input.signatureVersion,
-            scanSignature: input.signature,
-            scanFailureReason: input.failureReason,
-            scannedAt: input.scannedAt,
-            scanAttempts: { increment: 1 },
-            // The quarantine record is written in the same statement as the
-            // INFECTED state, never afterwards. `ck_document_infected_is_quarantined`
-            // would refuse the row otherwise, which is the point: there is no
-            // window in which a document is infected and undecided.
-            quarantinedAt: input.quarantineReason ? input.scannedAt : null,
-            quarantineReason: input.quarantineReason,
-            // The claim is over either way.
-            scanLeaseOwner: null,
-            scanLeaseExpiresAt: null,
-            scanNextAttemptAt: null,
-          },
-        }),
-    );
+    const where = heldDocument(input);
+    if (!where) return false;
+    const changed = await tx.document.updateMany({
+      where,
+      data: {
+        scanState: input.scanState,
+        scanEngine: input.engine,
+        scanVersion: input.engineVersion,
+        scanSignatureVersion: input.signatureVersion,
+        scanSignature: input.signature,
+        scanFailureReason: input.failureReason,
+        scannedAt: input.scannedAt,
+        scanAttempts: { increment: 1 },
+        // The quarantine record is written in the same statement as the
+        // INFECTED state, never afterwards. `ck_document_infected_is_quarantined`
+        // would refuse the row otherwise, which is the point: there is no
+        // window in which a document is infected and undecided.
+        quarantinedAt: input.quarantineReason ? input.scannedAt : null,
+        quarantineReason: input.quarantineReason,
+        // The claim is over either way.
+        scanLeaseOwner: null,
+        scanLeaseExpiresAt: null,
+        scanNextAttemptAt: null,
+      },
+    });
 
     return changed.count === 1;
   }
@@ -155,23 +171,19 @@ export class ScanRepository {
    */
   async rescheduleIfHeld(
     tx: ExtendedPrismaClient,
-    input: { documentId: string; owner: string; nextAttemptAt: Date },
+    input: ScanWrite & { nextAttemptAt: Date },
   ): Promise<boolean> {
-    const changed = await runUnscoped('a retry is scheduled on the document it belongs to', () =>
-      tx.document.updateMany({
-        where: {
-          id: input.documentId,
-          scanState: 'PENDING',
-          scanLeaseOwner: input.owner,
-        },
-        data: {
-          scanAttempts: { increment: 1 },
-          scanNextAttemptAt: input.nextAttemptAt,
-          scanLeaseOwner: null,
-          scanLeaseExpiresAt: null,
-        },
-      }),
-    );
+    const where = heldDocument(input);
+    if (!where) return false;
+    const changed = await tx.document.updateMany({
+      where,
+      data: {
+        scanAttempts: { increment: 1 },
+        scanNextAttemptAt: input.nextAttemptAt,
+        scanLeaseOwner: null,
+        scanLeaseExpiresAt: null,
+      },
+    });
 
     return changed.count === 1;
   }
