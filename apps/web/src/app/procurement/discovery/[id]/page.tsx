@@ -215,11 +215,13 @@ function justificationGuidance({ rank, tied }: BuyerEvaluation['rows'][number]):
     : 'این پیشنهاد به‌تنهایی رتبه اول را دارد و برای انتخاب آن ثبت دلیل الزامی نیست.';
 }
 
-async function rankedDifferences(
+type RankedPrice = { total: bigint; difference: bigint };
+
+async function compareRankedPrices(
   session: WebSession,
   rfq: RfqDetail,
   rows: BuyerEvaluation['rows'],
-): Promise<ReadResult<ReadonlyMap<string, bigint>>> {
+): Promise<ReadResult<ReadonlyMap<string, RankedPrice>>> {
   const review = await fetchBuyerQuotations(session, rfq);
   if (review.kind !== 'OK') return review;
   if (!review.data.opened) return { kind: 'NOT_FOUND' };
@@ -237,7 +239,9 @@ async function rankedDifferences(
   const lowest = totals.map(({ total }) => total).reduce((a, b) => (a < b ? a : b));
   return {
     kind: 'OK',
-    data: new Map(totals.map(({ quotationId, total }) => [quotationId, total - lowest])),
+    data: new Map(
+      totals.map(({ quotationId, total }) => [quotationId, { total, difference: total - lowest }]),
+    ),
   };
 }
 
@@ -265,7 +269,7 @@ async function evaluationView({
   const frozen = rfq.status === 'EVALUATED';
   const comparable = frozen && rows.length > 1 && !quotation;
   const comparison =
-    comparable && compare ? await rankedDifferences(session, rfq, rows) : undefined;
+    comparable && compare ? await compareRankedPrices(session, rfq, rows) : undefined;
   const bid = frozen && quotation?.kind === 'OK' ? quotation.data : undefined;
   function evaluationHref(quotationId?: string): string {
     return (
@@ -343,16 +347,10 @@ async function evaluationView({
           <ul className="flex flex-col gap-3">
             {rows.map((row) => {
               const selected = bid?.quotationId === row.quotationId;
-              const difference =
+              const price =
                 comparison?.kind === 'OK' ? comparison.data.get(row.quotationId) : undefined;
               const facts = (
-                <dl
-                  className={
-                    difference === undefined
-                      ? 'grid gap-3 sm:grid-cols-3'
-                      : 'grid gap-3 sm:grid-cols-2 lg:grid-cols-4'
-                  }
-                >
+                <dl className="grid gap-3 sm:grid-cols-3">
                   <Fact label="شناسه پیشنهاد">
                     <Identifier>{row.quotationId}</Identifier>
                   </Fact>
@@ -365,11 +363,6 @@ async function evaluationView({
                     {formatCount(row.rank)}
                     {row.tied && ' (مشترک)'}
                   </Fact>
-                  {difference !== undefined && (
-                    <Fact label="اختلاف با کمترین مبلغ کل">
-                      <bdi>{formatMoney(difference)}</bdi>
-                    </Fact>
-                  )}
                 </dl>
               );
               return (
@@ -400,6 +393,16 @@ async function evaluationView({
                     </Section>
                   ) : (
                     facts
+                  )}
+                  {price && (
+                    <dl className="mt-3 grid gap-3 sm:grid-cols-2">
+                      <Fact label="مبلغ کل برای مقدار درخواستی">
+                        <bdi>{formatMoney(price.total)}</bdi>
+                      </Fact>
+                      <Fact label="اختلاف با کمترین مبلغ کل">
+                        <bdi>{formatMoney(price.difference)}</bdi>
+                      </Fact>
+                    </dl>
                   )}
                   {frozen && (
                     <ButtonLink
