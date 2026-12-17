@@ -22,6 +22,10 @@ import { prepareBundle } from './province-bundle-plan.mjs';
 
 const PRIVATE_FILE = /^(?:\.env.*|\.npmrc|\.netrc|\.pgpass|\.git|.*\.(?:pem|key|p12|pfx))$/i;
 const WORKSPACE_SCOPE = '@rasta/';
+const REQUIRED_APP_PATHS = {
+  parts: '/orders/page',
+  procurement: '/procurement/demands/page',
+};
 
 /** @param {string} root @param {string} path */
 function inside(root, path) {
@@ -41,8 +45,8 @@ function verifyVersion(staged, expected) {
   if (typeof staged !== 'string' || staged.trim() === '' || staged !== expected) throw new Error();
 }
 
-/** @param {string} server @returns {void} */
-function verifyAppPaths(server) {
+/** @param {string} server @param {readonly string[]} modules @returns {void} */
+function verifyAppPaths(server, modules) {
   const file = join(server, 'app-paths-manifest.json');
   if (!lstatSync(file).isFile()) throw new Error();
   /** @type {unknown} */
@@ -50,6 +54,9 @@ function verifyAppPaths(server) {
   if (!paths || typeof paths !== 'object' || Array.isArray(paths)) throw new Error();
   const entries = Object.entries(paths);
   if (!entries.length) throw new Error();
+  for (const [module, route] of Object.entries(REQUIRED_APP_PATHS)) {
+    if (modules.includes(module) && !Object.hasOwn(paths, route)) throw new Error();
+  }
   for (const [route, target] of entries) {
     // Next emits relative paths with forward slashes. The copy filter forbids links in .next.
     if (
@@ -65,8 +72,14 @@ function verifyAppPaths(server) {
   }
 }
 
-/** @param {string} stage @param {string} target @param {string} app */
-function copyDeployment(stage, target, app) {
+/**
+ * @param {string} stage
+ * @param {string} target
+ * @param {string} app
+ * @param {readonly string[]} modules
+ * @returns {void}
+ */
+function copyDeployment(stage, target, app, modules) {
   const source = join(stage, app);
   const web = app === 'web';
   const expected = manifest(resolve(import.meta.dirname, '..', web ? 'apps' : 'services', app));
@@ -116,7 +129,7 @@ function copyDeployment(stage, target, app) {
   }
   if (web) {
     if (!lstatSync(join(target, '.next/static')).isDirectory()) throw new Error();
-    verifyAppPaths(join(target, '.next/server'));
+    verifyAppPaths(join(target, '.next/server'), modules);
   }
   // Verify pnpm's relative links after relocation, including dangling links.
   for (const link of links) {
@@ -179,7 +192,7 @@ async function assemble(args, env) {
         : null;
       if (databaseSetting && !plan.databaseSettings.runtime.includes(databaseSetting))
         throw new Error();
-      copyDeployment(stage, target, app);
+      copyDeployment(stage, target, app, plan.modules);
       writeFileSync(join(target, 'selection.json'), JSON.stringify({ digest, databaseSetting }));
     }
     // Measure the actual relocated bytes before exposing any runtime directory.
