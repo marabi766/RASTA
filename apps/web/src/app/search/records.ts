@@ -1,15 +1,18 @@
 import { fetchAssets, type ReadResult } from '@/server/assets';
 import { fetchWarehouses } from '@/server/inventory';
 import { searchProducts } from '@/server/marketplace';
+import { fetchOrders } from '@/server/orders';
 import { pageHref } from '@/server/page-context';
+import { canPlaceOrder } from '@/server/place-order';
 import { fetchProjects } from '@/server/projects';
 import type { WebSession } from '@/server/session';
-import { actingOrganizationId } from '@/server/session-organization';
+import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
 
 import type { RecordSearchGroup, SearchEntry } from './match';
 
 export const SEARCH_RECORDS_PER_SOURCE = 20;
 const SEARCH_SOURCE_DEADLINE_MS = 1200;
+const BUYER_QUERY = { role: 'BUYER' } as const;
 
 export interface SearchRecordCoverage {
   readonly group: RecordSearchGroup;
@@ -23,6 +26,7 @@ export interface SearchRecordCoverage {
 interface SourcePage<T> {
   readonly items: readonly T[];
   readonly hasMore?: boolean;
+  readonly nextCursor?: string | null;
 }
 
 interface SourceResult {
@@ -73,7 +77,8 @@ async function readSource<T extends { readonly id: string }>(
       href,
       state: 'READY',
       count: entries.length,
-      limited: result.data.hasMore === true || result.data.items.length > SEARCH_RECORDS_PER_SOURCE,
+      limited: result.data.hasMore === true || Boolean(result.data.nextCursor) ||
+        result.data.items.length > SEARCH_RECORDS_PER_SOURCE,
     },
   };
 }
@@ -90,6 +95,14 @@ export function readOperationalSearchSources(
       title: name,
       identifier: sku,
       href: '/marketplace/' + encodeURIComponent(id),
+    })));
+  }
+  // Suppliers also have the orders link. Only request the buyer's first page for buyers.
+  if (visibleLinks.has('/orders') && canPlaceOrder(sessionRoles(session) ?? [])) {
+    reads.push(readSource('order', 'سفارش‌های خرید', '/orders', fetchOrders(session, BUYER_QUERY), ({ id }) => ({
+      title: 'سفارش خرید',
+      identifier: id,
+      href: pageHref(session, '/orders/' + encodeURIComponent(id), BUYER_QUERY),
     })));
   }
   if (visibleLinks.has('/assets')) {
