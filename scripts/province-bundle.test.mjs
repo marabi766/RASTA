@@ -42,7 +42,10 @@ function appPathsFor(modules) {
     paths['/orders/page'] = ordersPage;
     paths['/orders/[id]/page'] = 'app/orders/[id]/page.js';
   }
-  if (modules.includes('procurement')) paths['/procurement/demands/page'] = demandsPage;
+  if (modules.includes('procurement')) {
+    paths['/procurement/demands/page'] = demandsPage;
+    paths['/procurement/demands/[id]/page'] = 'app/procurement/demands/[id]/page.js';
+  }
   return paths;
 }
 
