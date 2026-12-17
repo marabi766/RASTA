@@ -1023,7 +1023,7 @@ describe('reading', () => {
         return form;
       }
 
-      it('offers only available choices to an admitted role', async () => {
+      it('offers only available choices and minimal renewal terms to an admitted role', async () => {
         const { impl } = answering(comparison);
         await withFetch(impl, async () => {
           expect((await fetchInsuranceQuotes(manager, ASSET))?.review).toEqual({
@@ -1033,12 +1033,27 @@ describe('reading', () => {
             tokens: { sampleA: expect.any(String) },
           });
           expect((await fetchInsuranceQuotes(SESSION, ASSET))?.review).toBeUndefined();
-          const adjacent = { ...renewal, validTo: comparison.window.validFrom };
+          const adjacent = {
+            ...renewal,
+            validTo: comparison.window.validFrom,
+            premiumMinor: '9223372036854775807',
+          };
           expect((await fetchInsuranceQuotes(manager, ASSET, adjacent))?.review).toEqual({
             assetId: ASSET,
             renewalPolicyId: renewal.id,
             csrfToken: manager.csrfToken,
             tokens: { sampleA: expect.any(String) },
+            preview: {
+              current: {
+                coverage: adjacent.coverage,
+                validFrom: adjacent.validFrom,
+                validTo: adjacent.validTo,
+                premiumMinor: adjacent.premiumMinor,
+                insuredValueMinor: null,
+              },
+              window: comparison.window,
+              offers: comparison.offers,
+            },
           });
           expect((await fetchInsuranceQuotes(SESSION, ASSET, adjacent))?.review).toBeUndefined();
         });
@@ -1129,6 +1144,8 @@ describe('reading', () => {
           'CHANGED',
         ],
         ['shifted dates', { ...renewal, validTo: both.window.validFrom }, both, 200, 'CHANGED'],
+        ['new policy premium', { ...renewal, premiumMinor: '1' }, renewing, 200, 'CHANGED'],
+        ['new insured value', { ...renewal, insuredValueMinor: '0' }, renewing, 200, 'CHANGED'],
         ['overlapping dates', renewal, both, 200, 'UNAVAILABLE'],
         ['new conflicting coverage', renewal, renewing, 422, 'UNAVAILABLE'],
         ['lost ownership', renewal, renewing, 404, 'UNAVAILABLE'],
@@ -1143,6 +1160,18 @@ describe('reading', () => {
           () => submit(form, ASSET, renewal.id),
         );
         expect(result).toEqual({ kind });
+      });
+
+      it('withholds the preview if ownership changes between listing and quoting', async () => {
+        const gateway = answering(renewing, 404);
+        const page = await withFetch(gateway.impl, () =>
+          fetchInsuranceQuotes(manager, ASSET, renewal),
+        );
+        expect(page?.kind).toBe('NOT_FOUND');
+        expect(page?.review).toBeUndefined();
+        expect(gateway.urls).toEqual([
+          `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?renewalPolicyId=${renewal.id}`,
+        ]);
       });
 
       it('rejects substitutions of policy, asset, organization or review mode before reading', async () => {

@@ -442,19 +442,38 @@ describe('fixture comparison', () => {
 
   it('reviews only the pinned renewal, displaying the exact rial amount and both Tehran dates', async () => {
     const action = jest.mocked(submitInsuranceReview);
-    action.mockResolvedValueOnce({
+    action.mockClear().mockResolvedValueOnce({
       kind: 'REVIEWED',
       sample: 'sampleA',
       window: comparison.window,
       offer: comparison.offers.sampleA,
     });
-    const review = { ...selectable.review, renewalPolicyId: renewal.id };
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: renewal.id,
+      preview: { current: renewal, window: comparison.window, offers: comparison.offers },
+    };
     const { container } = render(
       <AssetRecords {...renewalProps} quotes={{ ...selectable, review }} />,
     );
     const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
     expect(section.getByText('بررسی آزمایشی تمدید بیمه‌نامه')).toBeInTheDocument();
     expect(section.getByText(/صادر یا تمدید نمی‌شود و پوششی ایجاد نمی‌شود/)).toBeInTheDocument();
+    const table = within(section.getByRole('table'));
+    expect(table.getByRole('columnheader', { name: 'بیمه‌نامهٔ فعلی' })).toBeInTheDocument();
+    expect(table.getByRole('columnheader', { name: 'بیمه‌گر نمونهٔ الف' })).toBeInTheDocument();
+    for (const period of [renewal, comparison.window]) {
+      expect(table.getByText(formatJalaliDateTime(period.validFrom))).toBeInTheDocument();
+      expect(table.getByText(formatJalaliDateTime(period.validTo))).toBeInTheDocument();
+    }
+    expect(table.getByText('۱۲۰٬۰۰۰٬۰۰۰ ریال')).toBeInTheDocument();
+    expect(table.getByText('۵٬۰۰۰٬۰۰۰٬۰۰۰ ریال')).toBeInTheDocument();
+    expect(table.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(table.getByText('۰ ریال')).toBeInTheDocument();
+    expect(section.getByText(/مدت وقفه ۲۱۰ دقیقه/)).toBeInTheDocument();
+    expect(section.queryByRole('radio')).toBeNull();
+    expect(section.getAllByRole('button')).toHaveLength(1);
+    expect(action).not.toHaveBeenCalled();
     fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
     const heading = await section.findByText('شرایط آزمایشی بیمه‌گر نمونهٔ الف');
     const terms = within(heading.parentElement!);
@@ -466,6 +485,59 @@ describe('fixture comparison', () => {
     expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
     expect(form.getAll(BASELINE_FIELD)).toEqual(['selection']);
     expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('compares contiguous offers without inventing missing terms and drops an unavailable review', async () => {
+    const action = jest.mocked(submitInsuranceReview);
+    action.mockClear().mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    const current = {
+      ...renewal,
+      validTo: comparison.window.validFrom,
+      premiumMinor: null,
+      insuredValueMinor: null,
+    };
+    const offers = {
+      ...comparison.offers,
+      sampleB: { ...comparison.offers.sampleA, premiumMinor: '500001', deductibleMinor: '35000' },
+    };
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: current.id,
+      tokens: { ...selectable.review.tokens, sampleB: 'second-selection' },
+      preview: { current, window: comparison.window, offers },
+    };
+    const { container } = render(
+      <AssetRecords
+        {...renewalProps}
+        policies={ok([current])}
+        renewal={current}
+        quotes={{ ...ok({ ...comparison, offers }), review }}
+      />,
+    );
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    expect(section.getByText(/پایان بیمه‌نامهٔ فعلی هم‌زمان است/)).toBeInTheDocument();
+    expect(section.queryByText(/وقفهٔ پوشش/)).toBeNull();
+    expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).toBeChecked();
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+    const table = within(section.getByRole('table'));
+    expect(table.getByRole('columnheader', { name: 'بیمه‌گر نمونهٔ ب' })).toBeInTheDocument();
+    expect(table.getAllByText('ثبت نشده')).toHaveLength(2);
+    expect(table.getByText('در دسترس نیست')).toBeInTheDocument();
+    expect(table.getByText('در پیشنهاد نیامده')).toBeInTheDocument();
+    expect(table.getByText('۵۰۰٬۰۰۱ ریال')).toBeInTheDocument();
+    expect(table.getByText('۳۵٬۰۰۰ ریال')).toBeInTheDocument();
+    expect(section.getAllByRole('button')).toHaveLength(1);
+    expect(action).not.toHaveBeenCalled();
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' }));
+    expect(await section.findByText(/بررسی این پیشنهاد در دسترس نیست/)).toBeInTheDocument();
+    expect(section.queryByRole('table')).toBeNull();
+    expect(section.queryByRole('button')).toBeNull();
+    const [, , , form] = action.mock.calls[0]!;
+    expect(Array.from(form.entries())).toEqual([
+      [CSRF_FIELD, 'csrf'],
+      [BASELINE_FIELD, 'second-selection'],
+    ]);
   });
 
   it('hides review controls on a mismatched review mode, policy or asset', () => {
