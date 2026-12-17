@@ -136,7 +136,8 @@ describe('migration-gated policy reads', () => {
         rastaUserId: 'USR_TEST',
         organizationId: selected,
         organizationIds: [selected],
-        organizationRoles: [selected + ':' + role],
+        // SYSTEM_ADMIN is a realm role. Its tenant membership still needs a local grant.
+        organizationRoles: [selected + ':' + (role === PLATFORM ? 'DRIVER' : role)],
         roles: [role],
         username: 'test',
         expiresAt: Date.now() + 60_000,

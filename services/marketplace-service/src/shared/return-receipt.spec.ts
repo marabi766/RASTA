@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto';
+import { ORDER_PLACEMENT, RETURN_WRITE } from '@rasta/contracts';
 import type { ExecutionContext } from '@nestjs/common';
 import { createSystemContext, runWithContext } from '@rasta/nest-common';
 import { firstValueFrom, from } from 'rxjs';
@@ -25,6 +27,41 @@ const statuses = {
   AUTHORIZE: 'AUTHORIZED',
   REJECT: 'REJECTED',
 };
+const env = { RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId: 'test', modules: ['parts'] }) };
+const actor = 'test-buyer';
+function controllerProof(op: Operation): string {
+  const request = op === 'REQUEST';
+  const cancel = op === 'CANCEL';
+  const endpoint = request
+    ? RETURN_WRITE.request
+    : cancel
+      ? RETURN_WRITE.cancel
+      : RETURN_WRITE.decision;
+  const organizationId = request || cancel ? base.buyerOrganizationId : base.supplierOrganizationId;
+  const fields = request
+    ? [
+        base.orderId,
+        base.id,
+        base.supplierOrganizationId,
+        base.reason,
+        base.lines.map(({ orderLineId, quantity }) => [orderLineId, quantity]),
+      ]
+    : [
+        base.id,
+        op,
+        'REQUESTED',
+        statuses[op],
+        base.orderId,
+        base.buyerOrganizationId,
+        base.supplierOrganizationId,
+      ];
+  return createHmac('sha256', key)
+    .update(JSON.stringify([endpoint, organizationId, 'USER', actor, null, ...fields]))
+    .digest('hex');
+}
+const directPlacementProof = createHmac('sha256', placement.key)
+  .update(JSON.stringify([ORDER_PLACEMENT, placement.view.buyerOrganizationId, placement.view.id]))
+  .digest('hex');
 const operations = Object.keys(proofs) as Operation[];
 type Row = Record<string, unknown>;
 
@@ -62,12 +99,29 @@ function harness(op: Operation | 'PLACE', changes: Row = {}) {
     MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
   } as MarketplaceEnv);
   const guard = jest.fn().mockResolvedValue(undefined);
+  const decidedAt = '2026-01-02T00:00:00.000Z';
   const view =
     op === 'PLACE'
       ? { ...placement.view, ...changes }
       : {
           ...base,
           status: statuses[op],
+          version: op === 'REQUEST' ? 1 : 2,
+          requestedAt: '2026-01-01T00:00:00.000Z',
+          requestedBy: actor,
+          authorizedAt: op === 'AUTHORIZE' ? decidedAt : null,
+          authorizedBy: op === 'AUTHORIZE' ? actor : null,
+          rejectedAt: op === 'REJECT' ? decidedAt : null,
+          rejectedBy: op === 'REJECT' ? actor : null,
+          cancelledAt: op === 'CANCEL' ? decidedAt : null,
+          cancelledBy: op === 'CANCEL' ? actor : null,
+          returnShipmentId: null,
+          inTransitAt: null,
+          receivedAt: null,
+          inspectedAt: null,
+          inspectionReportDocumentId: null,
+          resolvedAt: null,
+          dispatchReservedAt: null,
           cancelledFrom: op === 'CANCEL' ? 'REQUESTED' : null,
           ...changes,
         };
@@ -76,29 +130,34 @@ function harness(op: Operation | 'PLACE', changes: Row = {}) {
     await record(tx, view);
     return view;
   });
+  const preflight = jest.fn().mockResolvedValue(undefined);
   const service = {
+    assertRequestAllowed: preflight,
     request: work,
     cancel: work,
     authorize: work,
     reject: work,
     assertRequestReplayVisible: guard,
-    assertReplayVisible: guard,
+    assertReplayVisible: (id: string, command: string, retry?: unknown) =>
+      retry ? guard(id, command, retry) : preflight(id, command),
   } as unknown as ReturnService;
+  if (op === 'PLACE') guard.mockImplementation(async (_key: string, stored: Row) => stored);
   const body = {
     reason: base.reason,
     lines: base.lines.map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
   };
-  const controller = new ReturnController(service, store);
+  const controller = new ReturnController(service, store, env);
   const orderController = new OrderController(
-    { place: work, assertReplayVisible: guard } as unknown as OrderService,
+    { place: work, replayPlacement: guard } as unknown as OrderService,
     { start: jest.fn().mockResolvedValue(undefined) } as unknown as OrderSagaClient,
     store,
+    env,
   );
   const call = () =>
     op === 'PLACE'
       ? orderController.place(placement.body, placement.key)
       : op === 'REQUEST'
-        ? new OrderReturnsController(service, store).request(base.orderId, body, key)
+        ? new OrderReturnsController(service, store, env).request(base.orderId, body, key)
         : op === 'CANCEL'
           ? controller.cancel(base.id, { expectedStatus: 'REQUESTED' }, key)
           : controller.decide(base.id, { decision: op }, key);
@@ -116,7 +175,7 @@ function harness(op: Operation | 'PLACE', changes: Row = {}) {
   const invoke = (
     token = bearer,
     project: (value: object) => object = (value) => value,
-    userId = 'test-buyer',
+    userId = actor,
     organizationId = org,
   ) =>
     runWithContext(
@@ -134,7 +193,7 @@ function harness(op: Operation | 'PLACE', changes: Row = {}) {
         );
       },
     );
-  return { invoke, refreshed, guard, work, view, stored: () => row!, idempotencyKey };
+  return { invoke, refreshed, guard, preflight, work, view, stored: () => row!, idempotencyKey };
 }
 
 // Model the parts controller's spread. Its own proof is opaque to the core signer.
@@ -168,6 +227,17 @@ it.each(operations)(
   },
 );
 
+it.each(operations)('checks current %s access before claiming even a retained key', async (op) => {
+  const { invoke, preflight, idempotencyKey, work, guard } = harness(op);
+  await invoke();
+  preflight.mockRejectedValueOnce(new Error('access revoked'));
+  await expect(invoke()).rejects.toThrow('access revoked');
+  expect(idempotencyKey.create).toHaveBeenCalledTimes(1);
+  expect(idempotencyKey.findUnique).not.toHaveBeenCalled();
+  expect(work).toHaveBeenCalledTimes(1);
+  expect(guard).not.toHaveBeenCalled();
+});
+
 it.each(operations)('filters retired fields from a visibility-only %s replay', async (op) => {
   const { invoke, refreshed, view, stored, work } = harness(op, {
     version: 1,
@@ -184,6 +254,7 @@ it.each(operations)('filters retired fields from a visibility-only %s replay', a
   stored().responseBody = { ...recorded };
   await expect(invoke(refreshed)).resolves.toStrictEqual({
     ...view,
+    returnProof: controllerProof(op),
     receiptProof: refreshedProofs[op],
   });
   expect(stored().responseBody).toStrictEqual(recorded);
@@ -204,30 +275,37 @@ it.each(operations)(
       ...view,
       lines: base.lines.map((line) => ({ ...line, productId: 'different-product' })),
     };
+    // projectReplay returns the parsed object passed to the service, which authorizes by throwing.
+    const authorizeAs = (projection: Row): void => {
+      guard.mockImplementationOnce(async (...args: unknown[]) => {
+        const input = args.at(-1) as Row;
+        Object.assign(op === 'REQUEST' ? input : (input.receipt as Row), projection);
+      });
+    };
     stored().responseBody = view;
     guard.mockRejectedValueOnce(new Error('access revoked'));
     await expect(invoke(refreshed, decorate)).rejects.toThrow('access revoked');
-    guard.mockResolvedValueOnce({ ...view });
+    authorizeAs({ ...view });
     await expect(invoke(refreshed, decorate)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     stored().responseBody = recorded;
-    guard.mockResolvedValueOnce(changed);
+    authorizeAs(changed);
     await expect(invoke(refreshed, decorate)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     for (const invalid of [
       { ...recorded, binding: '0'.repeat(64) },
       { ...recorded, ...changed },
     ]) {
       stored().responseBody = invalid;
-      guard.mockResolvedValueOnce({ ...view });
+      authorizeAs({ ...view });
       await expect(invoke(refreshed, decorate)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     }
     stored().responseBody = recorded;
-    guard.mockResolvedValueOnce({ ...view });
+    authorizeAs({ ...view });
     await expect(invoke(undefined, decorate)).resolves.toStrictEqual({
       ...view,
       returnProof,
       receiptProof: proofs[op],
     });
-    guard.mockResolvedValueOnce({ ...view, retiredPrivateNote: 'synthetic' });
+    authorizeAs({ ...view, retiredPrivateNote: 'synthetic' });
     await expect(invoke(refreshed, decorate)).resolves.toStrictEqual({
       ...view,
       returnProof,
@@ -266,7 +344,7 @@ it.each(operations)(
   'binds %s once and rechecks access before signing a genuine replay',
   async (op) => {
     const { invoke, guard, work, view, stored, idempotencyKey } = harness(op);
-    const receipt = { ...view, receiptProof: proofs[op] };
+    const receipt = { ...view, returnProof: controllerProof(op), receiptProof: proofs[op] };
     await expect(invoke()).resolves.toEqual(receipt);
     expect(stored().responseBody).toEqual({
       ...view,
@@ -342,6 +420,7 @@ it('signs the direct placement and refuses replay under a different organization
   const { invoke, work } = harness('PLACE');
   await expect(invoke()).resolves.toStrictEqual({
     ...placement.view,
+    placementProof: directPlacementProof,
     receiptProof: placement.proof,
   });
   await expect(invoke(undefined, copyPlacement, undefined, 'ORG-OTHER')).rejects.toThrow();
@@ -366,7 +445,7 @@ it('signs the copied placement on first delivery and authorized replay without s
   });
   guard.mockRejectedValueOnce(new Error('access revoked'));
   await expect(invoke(refreshed, copyPlacement)).rejects.toThrow('access revoked');
-  expect(guard).toHaveBeenCalledWith(view.id, 'place');
+  expect(guard).toHaveBeenCalledWith(placement.key, view);
   expect(guard).toHaveBeenCalledTimes(3);
   expect(work).toHaveBeenCalledTimes(1);
   expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
@@ -404,6 +483,7 @@ it('refuses repriced copies and recovers the original placement on same-key retr
   ).rejects.toThrow('Invalid write completion');
   await expect(invoke()).resolves.toStrictEqual({
     ...placement.view,
+    placementProof: directPlacementProof,
     receiptProof: placement.proof,
   });
   expect(work).toHaveBeenCalledTimes(1);

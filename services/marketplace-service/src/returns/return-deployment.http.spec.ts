@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { VersioningType, type INestApplication } from '@nestjs/common';
-import { APP_FILTER, APP_GUARD } from '@nestjs/core';
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import {
   AllExceptionsFilter,
@@ -13,7 +13,9 @@ import {
 import request from 'supertest';
 import { EventPublisher } from '../events/publisher';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import { returnBinding, receiptProof } from '../../test/fixtures/return-write';
 import { IdempotencyStore } from '../shared/idempotency';
+import { ReturnReceiptInterceptor } from '../shared/return-receipt';
 import { ENV } from '../tokens';
 import { RETURN_GOODS_OWNER } from './return-goods';
 import { OrderReturnsController, ReturnController } from './return.controller';
@@ -25,16 +27,16 @@ const buyer = 'PROCUREMENT_USER';
 const otherBuyer = 'ORGANIZATION_ADMIN';
 const supplier = 'SUPPLIER';
 const base = '/v1/returns';
-const id = 'RET_TEST';
+const id = 'RET_' + '2'.repeat(26);
 const item = base + '/' + id;
 const key = 'return-test-key';
 const cancel = { expectedStatus: 'REQUESTED' };
 const decision = { decision: 'AUTHORIZE' };
 const row = {
   id,
-  orderId: 'ORD_TEST',
-  organizationId: 'ORG_BUYER',
-  supplierOrganizationId: 'ORG_SELLER',
+  orderId: 'ORD_' + '1'.repeat(26),
+  organizationId: 'ORG-BUYER',
+  supplierOrganizationId: 'ORG-SELLER',
   status: 'REQUESTED',
   requestedAt: new Date('2026-01-01T00:00:00Z'),
   lines: [
@@ -115,7 +117,11 @@ const current = {
 // Use the real guards, service and replay path. A prior response is available if a
 // command gets as far as claiming its key, even when the deployment has changed.
 describe('direct return HTTP access', () => {
-  const env = { RASTA_PROVINCE_PROFILE: parts as string | undefined };
+  const env = {
+    MARKETPLACE_IDEMPOTENCY_TTL_HOURS: 24,
+    MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60,
+    RASTA_PROVINCE_PROFILE: parts as string | undefined,
+  };
   const findUnique = jest.fn().mockResolvedValue(current);
   const repository = new ReturnRepository({
     client: { returnRequest: { findUnique } },
@@ -131,6 +137,14 @@ describe('direct return HTTP access', () => {
     insertHistory: jest.fn(),
   };
   const transaction = jest.fn();
+  const reserve = jest.fn();
+  const lookup = jest.fn();
+  const idempotencyKey = { create: reserve, findUnique: lookup };
+  const keyTx = { idempotencyKey, $queryRaw: jest.fn().mockResolvedValue([]) };
+  const client = {
+    idempotencyKey,
+    $transaction: (fn: (tx: typeof keyTx) => Promise<unknown>) => fn(keyTx),
+  };
   const enqueue = jest.fn();
   const goods = { shipmentOf: jest.fn(), withdraw: jest.fn() };
   let app: INestApplication;
@@ -143,7 +157,7 @@ describe('direct return HTTP access', () => {
         ReturnService,
         IdempotencyStore,
         { provide: ENV, useValue: env },
-        { provide: PrismaService, useValue: { transaction } },
+        { provide: PrismaService, useValue: { transaction, client } },
         { provide: ReturnRepository, useValue: repo },
         { provide: EventPublisher, useValue: { enqueue } },
         { provide: RETURN_GOODS_OWNER, useValue: goods },
@@ -152,14 +166,16 @@ describe('direct return HTTP access', () => {
           useValue: {
             serviceName: 'marketplace-service',
             tokenVerifier: {
-              verifyUserToken: async (role: string) => {
+              verifyUserToken: async (token: string) => {
+                const role = token === 'global-only' ? 'SYSTEM_ADMIN' : token;
+                const tenantRole = token === 'SYSTEM_ADMIN' ? 'OPERATOR' : role;
                 const org = role === supplier ? row.supplierOrganizationId : row.organizationId;
                 return {
                   sub: 'test-user',
                   rastaUserId: role === otherBuyer ? 'USR_OTHER' : 'USR_TEST',
                   organizationId: org,
                   organizationIds: [org],
-                  organizationRoles: [org + ':' + role],
+                  organizationRoles: [org + ':' + tenantRole],
                   roles: [role],
                   expiresAt: Date.now() + 60_000,
                 };
@@ -169,6 +185,7 @@ describe('direct return HTTP access', () => {
         },
         { provide: APP_GUARD, useClass: AuthGuard },
         { provide: APP_GUARD, useClass: RolesGuard },
+        { provide: APP_INTERCEPTOR, useClass: ReturnReceiptInterceptor },
         { provide: APP_FILTER, useClass: AllExceptionsFilter },
         {
           provide: EXCEPTION_FILTER_LOGGER,
@@ -178,15 +195,7 @@ describe('direct return HTTP access', () => {
     }).compile();
     store = moduleRef.get(IdempotencyStore);
     jest.spyOn(store, 'execute');
-    jest.spyOn(store, 'claim').mockResolvedValue({
-      kind: 'REPLAY',
-      status: 200,
-      body: {
-        ...receipt,
-        privateNote: 'SENTINEL',
-        lines: receipt.lines.map((line) => ({ ...line, unitPrice: 'SENTINEL' })),
-      },
-    });
+    jest.spyOn(store, 'claim');
     app = moduleRef.createNestApplication();
     app.enableVersioning({ type: VersioningType.URI });
     const context = new RequestContextMiddleware();
@@ -198,12 +207,21 @@ describe('direct return HTTP access', () => {
 
   beforeEach(() => {
     env.RASTA_PROVINCE_PROFILE = parts;
+    reserve.mockReset();
+    lookup.mockReset();
+    retained({
+      ...receipt,
+      binding: returnBinding(key, receipt, creation),
+      privateNote: 'SENTINEL',
+    });
   });
 
   function expectNoEffects(): void {
     for (const effect of [
       store.execute,
       store.claim,
+      reserve,
+      lookup,
       transaction,
       ...Object.values(repo),
       ...Object.values(goods),
@@ -266,6 +284,15 @@ describe('direct return HTTP access', () => {
       .set('Authorization', 'Bearer ' + buyer)
       .set('Idempotency-Key', key)
       .expect(403);
+    expectNoEffects();
+  });
+
+  it('requires tenant membership even with a global administrator role', async () => {
+    const response = await request(app.getHttpServer())
+      .get(base)
+      .set('Authorization', 'Bearer global-only')
+      .expect(403);
+    expect(response.body).toMatchObject({ code: 'TENANT_MISMATCH' });
     expectNoEffects();
   });
 
@@ -416,6 +443,8 @@ describe('direct return HTTP access', () => {
         .expect(404);
       expect(response.text).not.toMatch(/RET_PRIVATE|stored-private-reason/);
       expect(store.claim).not.toHaveBeenCalled();
+      expect(reserve).not.toHaveBeenCalled();
+      expect(lookup).not.toHaveBeenCalled();
     });
   });
 
@@ -434,11 +463,16 @@ describe('direct return HTTP access', () => {
       .set('Authorization', 'Bearer ' + supplier)
       .set('Idempotency-Key', key)
       .send(decision)
-      .expect(200, { ...receipt, returnProof: commandProof('AUTHORIZE', 'AUTHORIZED') });
+      .expect(200, {
+        ...receipt,
+        receiptProof: proof(supplier, receipt),
+        returnProof: commandProof('AUTHORIZE', 'AUTHORIZED'),
+      });
     expect(repo.list).toHaveBeenCalledTimes(1);
     expect(repo.findWithLines).toHaveBeenCalledTimes(1);
     expect(repo.findReturnParties).toHaveBeenCalledTimes(2);
-    expect(store.claim).toHaveBeenCalledTimes(1);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledTimes(1);
     expect(transaction).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   });
@@ -452,6 +486,7 @@ describe('direct return HTTP access', () => {
     { orderId: 'OTHER' },
     { version: 3 },
     { lines: [] },
+    { lines: receipt.lines.map((line) => ({ ...line, unitPrice: 'SENTINEL' })) },
     { lines: [row.lines[0], row.lines[0]] },
     { lines: row.lines.map((line) => ({ ...line, productId: 'OTHER' })) },
     { reason: 'SENTINEL' },
@@ -463,9 +498,7 @@ describe('direct return HTTP access', () => {
     { returnShipmentId: current.returnShipmentId },
     { dispatchReservedAt: receipt.authorizedAt },
   ])('withholds a mismatched decision %p', async (change) => {
-    jest
-      .mocked(store.claim)
-      .mockResolvedValueOnce({ kind: 'REPLAY', status: 200, body: { ...receipt, ...change } });
+    retained({ ...receipt, binding: returnBinding(key, receipt, creation), ...change });
     const response = await request(app.getHttpServer())
       .post(item + '/decisions')
       .set('Authorization', 'Bearer ' + supplier)
@@ -474,6 +507,8 @@ describe('direct return HTTP access', () => {
       .expect(500);
     expect(response.text).not.toContain(receipt.reason);
     expect(response.text).not.toContain('SENTINEL');
+    expect(response.text).not.toMatch(/receiptProof|returnProof/);
+    expect(lookup).toHaveBeenCalledTimes(1);
     expect(transaction).not.toHaveBeenCalled();
   });
 
@@ -484,9 +519,35 @@ describe('direct return HTTP access', () => {
       .set('Idempotency-Key', key);
   }
 
-  function replay(body: object, status = 200): void {
-    jest.mocked(store.claim).mockResolvedValueOnce({ kind: 'REPLAY', status, body });
+  function retained(responseBody: object, responseStatus = 200): void {
+    reserve.mockImplementation(async ({ data }: { data: object }) => {
+      lookup.mockResolvedValue({ ...data, state: 'COMPLETED', responseBody, responseStatus });
+      throw Object.assign(new Error('duplicate key'), { code: 'P2002' });
+    });
   }
+
+  type Snapshot = Parameters<typeof returnBinding>[1];
+  function replay(view: Snapshot, status = 200): void {
+    retained({ ...view, binding: returnBinding(key, view, creation) }, status);
+  }
+
+  function proof(role: string, view: Snapshot, submission = creation): string {
+    return receiptProof(role, returnBinding(key, view, submission));
+  }
+
+  it.each([{}, { binding: '0'.repeat(64) }])(
+    'withholds a decision without a matching binding %#',
+    async (change) => {
+      retained({ ...receipt, ...change });
+      const response = await retry(item + '/decisions', supplier)
+        .send(decision)
+        .expect(500);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(response.text).not.toMatch(/stored-private-reason|receiptProof|returnProof/);
+      expect(transaction).not.toHaveBeenCalled();
+      expect(enqueue).not.toHaveBeenCalled();
+    },
+  );
 
   const createPath = '/v1/orders/' + row.orderId + '/returns';
   const returnProof = createHmac('sha256', key)
@@ -512,18 +573,27 @@ describe('direct return HTTP access', () => {
   it('canonicalizes reversed input lines without storing the proof in the receipt', async () => {
     const updateMany = jest.fn().mockResolvedValue({ count: 1 });
     const tx = { idempotencyKey: { updateMany } } as unknown as ExtendedPrismaClient;
-    jest.mocked(store.claim).mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-claim' });
+    reserve.mockResolvedValueOnce(undefined);
     const service = jest.spyOn(app.get(ReturnService), 'request');
     service.mockImplementationOnce(async (_orderId, _dto, _key, record) => {
       await record?.(tx, requested);
       return requested;
     });
+    const reversed = { ...creation, lines: [...creation.lines].reverse() };
     try {
       await retry(createPath, buyer)
-        .send({ ...creation, lines: [...creation.lines].reverse() })
-        .expect(201, { ...requested, returnProof });
+        .send(reversed)
+        .expect(201, {
+          ...requested,
+          returnProof,
+          receiptProof: proof(buyer, requested, reversed),
+        });
       expect(updateMany).toHaveBeenCalledWith(
-        expect.objectContaining({ data: expect.objectContaining({ responseBody: requested }) }),
+        expect.objectContaining({
+          data: expect.objectContaining({
+            responseBody: { ...requested, binding: returnBinding(key, requested, reversed) },
+          }),
+        }),
       );
       expect(requested).not.toHaveProperty('returnProof');
     } finally {
@@ -535,7 +605,7 @@ describe('direct return HTTP access', () => {
     replay(requested, 201);
     await retry(createPath, buyer)
       .send(creation)
-      .expect(201, { ...requested, returnProof });
+      .expect(201, { ...requested, returnProof, receiptProof: proof(buyer, requested) });
     expect(findUnique).toHaveBeenCalledWith(
       expect.objectContaining({
         where: {
@@ -593,7 +663,7 @@ describe('direct return HTTP access', () => {
   });
 
   it('withholds another request on the same order without matching command history', async () => {
-    replay({ ...requested, id: 'RET_OTHER' }, 201);
+    replay({ ...requested, id: 'RET_' + '4'.repeat(26) }, 201);
     findUnique.mockResolvedValueOnce(null);
     const response = await retry(createPath, buyer).send(creation).expect(500);
     expect(response.text).not.toContain(receipt.reason);
@@ -642,7 +712,7 @@ describe('direct return HTTP access', () => {
     async ({ command, role, route, body, snapshot }) => {
       const updateMany = jest.fn().mockResolvedValue({ count: 1 });
       const tx = { idempotencyKey: { updateMany } } as unknown as ExtendedPrismaClient;
-      jest.mocked(store.claim).mockResolvedValueOnce({ kind: 'PROCEED', token: 'test-claim' });
+      reserve.mockResolvedValueOnce(undefined);
       const service = app.get(ReturnService);
       const fresh =
         command === 'AUTHORIZE'
@@ -657,12 +727,20 @@ describe('direct return HTTP access', () => {
                 return withdrawn;
               });
       try {
-        const expected = { ...snapshot, returnProof: commandProof(command, snapshot.status) };
+        const expected = {
+          ...snapshot,
+          receiptProof: proof(role, snapshot),
+          returnProof: commandProof(command, snapshot.status),
+        };
         await retry(item + route, role)
           .send(body)
           .expect(200, expected);
         expect(updateMany).toHaveBeenCalledWith(
-          expect.objectContaining({ data: expect.objectContaining({ responseBody: snapshot }) }),
+          expect.objectContaining({
+            data: expect.objectContaining({
+              responseBody: { ...snapshot, binding: returnBinding(key, snapshot, creation) },
+            }),
+          }),
         );
         expect(snapshot).not.toHaveProperty('returnProof');
         if (command === 'CANCEL') {
@@ -701,7 +779,11 @@ describe('direct return HTTP access', () => {
     replay(rejected);
     await retry(item + '/decisions', supplier)
       .send({ decision: 'REJECT' })
-      .expect(200, { ...rejected, returnProof: commandProof('REJECT', 'REJECTED') });
+      .expect(200, {
+        ...rejected,
+        receiptProof: proof(supplier, rejected),
+        returnProof: commandProof('REJECT', 'REJECTED'),
+      });
     expect(transaction).not.toHaveBeenCalled();
   });
 
@@ -731,6 +813,7 @@ describe('direct return HTTP access', () => {
       .send({ expectedStatus: 'AUTHORIZED' })
       .expect(200, {
         ...cancelled,
+        receiptProof: proof(buyer, cancelled),
         returnProof: commandProof('CANCEL', 'CANCELLED', 'AUTHORIZED'),
       });
     expect(goods.shipmentOf).not.toHaveBeenCalled();
@@ -741,6 +824,11 @@ describe('direct return HTTP access', () => {
     env.RASTA_PROVINCE_PROFILE = JSON.stringify({
       provinceId: 'test',
       modules: ['parts', 'inventory', 'return-shipments'],
+    });
+    retained({
+      ...receipt,
+      privateNote: 'SENTINEL',
+      lines: receipt.lines.map((line) => ({ ...line, unitPrice: 'SENTINEL' })),
     });
     await retry(item + '/dispatch-reconciliation', buyer).expect(200, receipt);
     expect(findUnique).toHaveBeenCalledWith(
@@ -768,6 +856,7 @@ describe('direct return HTTP access', () => {
   });
 
   it('withholds a stored cancellation if the return no longer belongs to the buyer', async () => {
+    replay(withdrawn);
     repo.findReturnParties
       .mockResolvedValueOnce(row)
       .mockResolvedValueOnce({ ...row, organizationId: 'ORG_OTHER' });
@@ -778,7 +867,8 @@ describe('direct return HTTP access', () => {
       .send(cancel)
       .expect(404);
     expect(response.text).not.toContain('stored-private-reason');
-    expect(store.claim).toHaveBeenCalledTimes(1);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledTimes(1);
     expect(transaction).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   });

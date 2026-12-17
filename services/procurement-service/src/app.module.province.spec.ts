@@ -422,7 +422,8 @@ it('keeps API fixture overrides local even when profile validation fails', () =>
   expect(disabled.profile.modules).toEqual(['parts']);
   expect(() => apiEnvironment({ RASTA_PROVINCE_PROFILE: '{}' })).toThrow();
   expect(apiEnvironment({ RASTA_PROVINCE_PROFILE: profile }).profile.modules).toEqual(['parts']);
-  expect(apiEnvironment({}).profile.modules).toEqual(['procurement']);
+  // Explicit overrides must leave the inherited test environment intact.
+  expect(apiEnvironment({}).profile.modules).toEqual(['parts']);
   expect(process.env).toEqual({
     NODE_ENV: 'test',
     DATABASE_URL_PROCUREMENT: database,

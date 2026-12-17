@@ -1,4 +1,8 @@
 import { createHmac, randomUUID } from 'node:crypto';
+import type { ExecutionContext } from '@nestjs/common';
+import { firstValueFrom, from } from 'rxjs';
+import { ReturnReceiptInterceptor } from './return-receipt';
+import { ReviewReceipt } from '../order/review-receipt';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
 import type { Prisma } from '../generated/prisma';
@@ -14,14 +18,17 @@ import { ReturnRepository, type ReturnRequestRow } from '../returns/return.repos
 import { commandKeyHash, ReturnService } from '../returns/return.service';
 import { versionAfter } from '../returns/state-machine';
 import { toReturnView } from '../returns/views';
+import { returnBinding, receiptProof } from '../../test/fixtures/return-write';
 import { IdempotencyStore } from './idempotency';
 
-const buyer = 'ORG_BUYER';
-const seller = 'ORG_SELLER';
+const subject = 'test-subject';
+const bearer = 'test-session';
+const buyer = 'ORG-BUYER';
+const seller = 'ORG-SELLER';
 const outsider = 'ORG_OTHER';
-const orderId = 'ORD_TEST';
+const orderId = 'ORD_' + '1'.repeat(26);
 const offerId = 'OFR_TEST';
-const returnId = 'RET_TEST';
+const returnId = 'RET_' + '2'.repeat(26);
 const parties = { organizationId: buyer, supplierOrganizationId: seller };
 const offerRow = {
   id: offerId,
@@ -79,7 +86,7 @@ const cases = [
 
 type Command = (typeof cases)[number]['command'];
 const userId = 'USR_TEST';
-const review = { id: 'REV_TEST', rating: 5 };
+const review = { id: 'REV_' + '3'.repeat(26), rating: 5 };
 const line = { orderLineId: 'LINE_TEST', quantity: 1 };
 const creation = { reason: 'Incorrect quantity', lines: [line] };
 const createdAt = new Date('2026-01-02T00:00:00Z');
@@ -219,6 +226,7 @@ function context(organizationId: string, role = 'ORGANIZATION_ADMIN'): RequestCo
     correlationId: 'test',
     userId,
     authType: 'USER',
+    subject,
     roles: [role],
     organizationId,
     organizationIds: [organizationId],
@@ -247,9 +255,12 @@ function setup(
   state: KeyState,
   command: Command,
   visibility: 'visible' | 'missing' | 'revoked' = 'visible',
+  headers: { authorization?: string } = { authorization: 'Bearer ' + bearer },
 ) {
   const key = randomUUID();
   const { stored, row } = receiptFor(command, key);
+  const binding =
+    row && command !== 'reconcile' ? returnBinding(key, toReturnView(row), creation) : undefined;
   const missing = visibility === 'missing';
   const idempotencyKey = { create: jest.fn(), findUnique: jest.fn() };
   if (state !== 'fresh') {
@@ -265,8 +276,13 @@ function setup(
             key,
             data.claimToken,
             command === 'review' || command === 'request' ? 201 : 200,
-            stored,
+            command === 'review'
+              ? new ReviewReceipt(buyer, orderId, key, { rating: review.rating }).bind(review)
+              : binding
+                ? { ...stored, binding }
+                : stored,
             command === 'update' ? store.hash({ dto: edit, receipt: stored }) : undefined,
+            data.requestHash,
           );
           completion = updateMany.mock.calls[0][0].data;
         }
@@ -340,9 +356,12 @@ function setup(
   );
   const filing = new OrderReturnsController(returns, store, env);
   const decisions = new ReturnController(returns, store, env);
+  const http = {
+    switchToHttp: () => ({ getRequest: () => ({ headers }) }),
+  } as unknown as ExecutionContext;
   const commands = {
     confirm: () => sales.confirm(orderId, key),
-    review: () => sales.review(orderId, { rating: review.rating }, key),
+    review: () => sales.review(orderId, { rating: review.rating }, key, headers),
     update: () => catalogue.update(offerId, edit, key),
     request: () => filing.request(orderId, creation, key),
     authorize: () => decisions.decide(returnId, { decision: 'AUTHORIZE' }, key),
@@ -352,14 +371,18 @@ function setup(
   };
 
   function submit(organizationId: string, role?: string): Promise<unknown> {
-    return runWithContext(
-      context(organizationId, role),
-      commands[command] as () => Promise<unknown>,
+    return runWithContext(context(organizationId, role), () =>
+      firstValueFrom(
+        new ReturnReceiptInterceptor().intercept(http, {
+          handle: () => from((commands[command] as () => Promise<unknown>)()),
+        }),
+      ),
     );
   }
   const target = command === 'update' ? offer : !row || command === 'request' ? order : request;
   return {
     submit,
+    binding,
     stored,
     keyAccess,
     idempotencyKey,
@@ -374,6 +397,20 @@ function setup(
     key,
   };
 }
+
+it('refuses review issuance without a bearer before looking up an existing key', async () => {
+  const h = setup('retained', 'review', 'visible', {});
+  await expect(h.submit(buyer)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+  for (const effect of [
+    ...h.keyAccess,
+    h.order,
+    h.idempotencyKey.create,
+    h.idempotencyKey.findUnique,
+    h.transaction,
+  ]) {
+    expect(effect).not.toHaveBeenCalled();
+  }
+});
 
 describe.each(cases)('$command target authorization', ({ command, party }) => {
   const denied = [
@@ -446,7 +483,7 @@ describe.each(cases)('$command target authorization', ({ command, party }) => {
       createHmac('sha256', h.key).update(JSON.stringify(fields)).digest('hex');
     const expected: typeof h.stored & {
       commandProof?: string;
-      reviewProof?: string;
+      receiptProof?: string;
       returnProof?: string;
     } = { ...h.stored };
     if (command === 'confirm') {
@@ -463,7 +500,24 @@ describe.each(cases)('$command target authorization', ({ command, party }) => {
       ]);
     }
     if (command === 'review') {
-      expected.reviewProof = proofFor(['POST /v1/orders/:id/reviews', buyer, orderId, review.id]);
+      expected.receiptProof = createHmac('sha256', bearer)
+        .update(
+          JSON.stringify([
+            'rasta:order-review:v2',
+            subject,
+            buyer,
+            orderId,
+            h.key,
+            review.id,
+            review.rating,
+            null,
+            null,
+          ]),
+        )
+        .digest('base64url');
+    }
+    if (h.binding) {
+      expected.receiptProof = receiptProof(bearer, h.binding);
     }
     if (command === 'request') {
       expected.returnProof = proofFor([

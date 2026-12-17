@@ -2,7 +2,7 @@ import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
-import { IdempotencyStore } from '../shared/idempotency';
+import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { DISPATCH_SOURCE_CALLER, ReturnDispatchSourceService } from './dispatch-source';
 import { ReturnController } from './return.controller';
 import { ReturnRepository, type ReturnRequestRow } from './return.repository';
@@ -551,11 +551,14 @@ describe('return dispatch deployment selection', () => {
       true,
     );
     goods.withdraw.mockResolvedValue({ outcome: 'WITHDRAWN', withdrawnAt: now });
-    const store = new IdempotencyStore({} as PrismaService, {} as MarketplaceEnv);
-    jest
-      .spyOn(store, 'claim')
-      .mockResolvedValueOnce({ kind: 'PROCEED', token: 'first' })
-      .mockResolvedValueOnce({ kind: 'PROCEED', token: 'second' });
+    const create = jest.fn().mockResolvedValue(undefined);
+    const tx = { idempotencyKey: { create }, $queryRaw: jest.fn() };
+    const store = new IdempotencyStore(
+      {
+        client: { $transaction: (work: (client: typeof tx) => Promise<unknown>) => work(tx) },
+      } as unknown as PrismaService,
+      { MARKETPLACE_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 60 } as MarketplaceEnv,
+    );
     const release = jest.spyOn(store, 'release').mockResolvedValue(undefined);
     const complete = jest.spyOn(store, 'complete').mockResolvedValue(undefined);
     const controller = new ReturnController(returns, store, { RASTA_PROVINCE_PROFILE: selected });
@@ -576,7 +579,16 @@ describe('return dispatch deployment selection', () => {
     expect(enqueue).not.toHaveBeenCalled();
     expect(complete).not.toHaveBeenCalled();
     const endpoint = 'POST /v1/returns/:id/dispatch-reconciliation';
-    expect(release).toHaveBeenCalledWith(endpoint, key, 'first');
+    const first = create.mock.calls[0][0].data;
+    const requestHash = as({}, () => store.hash(targeted(id)));
+    expect(first).toMatchObject({
+      organizationId: buyer,
+      endpoint,
+      key,
+      requestHash,
+      state: 'IN_PROGRESS',
+    });
+    expect(release).toHaveBeenCalledWith(endpoint, key, first.claimToken);
 
     const view = await attempt();
     expect(goods.withdraw.mock.calls).toEqual([
@@ -591,14 +603,25 @@ describe('return dispatch deployment selection', () => {
     expect(repo.findWithLines).toHaveBeenLastCalledWith(id, expect.anything(), buyer);
     expect(commit).toHaveBeenCalledTimes(1);
     expect(complete).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(2);
+    const second = create.mock.calls[1][0].data;
+    expect(second).toMatchObject({
+      organizationId: buyer,
+      endpoint,
+      key,
+      requestHash,
+      state: 'IN_PROGRESS',
+    });
+    expect(second.claimToken).not.toBe(first.claimToken);
     expect(complete).toHaveBeenCalledWith(
       expect.anything(),
       endpoint,
       key,
-      'second',
+      second.claimToken,
       200,
       view,
       undefined,
+      requestHash,
     );
     expect(enqueue).toHaveBeenCalledTimes(1);
     const event = enqueue.mock.calls[0]![1];
