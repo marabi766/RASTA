@@ -2571,6 +2571,100 @@ export const CONSTRUCTION_DATA_ROLLBACK = {
   ],
 };
 
+// Exercise the migrated tables on each deploy. The points are already clipped
+// by the caller. A retry must retain the original split, even if it proposes
+// more points. No fixture DDL or committed rows may outlive this probe.
+const PURCHASE_RESERVATION_PROBE = `
+DECLARE
+  tenant CONSTANT text := 'ORG-MIGCHECK';
+  other_tenant CONSTANT text := 'ORG-MIGCHECK-OTHER';
+  event_kind CONSTANT text := 'ORDER_COMPLETED';
+  monthly CONSTANT text := 'RULE-MIGCHECK';
+  period CONSTANT text := '2026-03';
+  invalid record;
+  failed_table text;
+BEGIN
+  INSERT INTO reward_source_evaluation
+    (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids)
+  VALUES
+    (tenant, event_kind, 'ORDER-1', 'EVENT', 'EVT-1', 'EVALUATED', ARRAY[monthly, 'RULE-2']),
+    (tenant, event_kind, 'ORDER-2', 'EVENT', 'EVT-2', 'EVALUATED', ARRAY[monthly]),
+    (other_tenant, event_kind, 'ORDER-1', 'EVENT', 'EVT-3', 'EVALUATED', ARRAY[monthly]);
+
+  INSERT INTO reward_purchase_reservation_detail
+    (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+  VALUES
+    (tenant, event_kind, 'ORDER-1', monthly, 15, period),
+    (tenant, event_kind, 'ORDER-2', monthly, 5, period),
+    (tenant, event_kind, 'ORDER-1', 'RULE-2', 1, period),
+    (other_tenant, event_kind, 'ORDER-1', monthly, 1, period);
+
+  INSERT INTO reward_source_evaluation
+    (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids)
+  VALUES (tenant, event_kind, 'ORDER-2', 'EVENT', 'EVT-2', 'EVALUATED', ARRAY[monthly])
+  ON CONFLICT (organization_id, trigger_event, source_reference) DO NOTHING;
+  IF FOUND THEN RAISE EXCEPTION 'purchase replay created another evaluation'; END IF;
+
+  INSERT INTO reward_purchase_reservation_detail
+    (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+  VALUES (tenant, event_kind, 'ORDER-2', monthly, 15, period)
+  ON CONFLICT (organization_id, trigger_event, source_reference, rule_id) DO NOTHING;
+  IF FOUND THEN RAISE EXCEPTION 'purchase replay created another detail'; END IF;
+
+  BEGIN
+    INSERT INTO reward_purchase_reservation_detail
+      (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+    VALUES (other_tenant, event_kind, 'ORDER-2', monthly, 5, period);
+    RAISE EXCEPTION 'purchase detail accepted a cross-tenant evaluation';
+  EXCEPTION WHEN foreign_key_violation THEN NULL;
+  END;
+
+  -- Each refused detail must undo the evaluation written in its subtransaction.
+  FOR invalid IN SELECT * FROM (VALUES
+    (0, period), (-1, period), (NULL, period), (5, ''), (5, NULL)
+  ) AS bad(amount, bucket)
+  LOOP
+    BEGIN
+      INSERT INTO reward_source_evaluation
+        (organization_id, trigger_event, source_reference, origin, event_id, outcome, rule_ids)
+      VALUES (tenant, event_kind, 'ORDER-BAD', 'EVENT', 'EVT-BAD', 'EVALUATED', ARRAY[monthly]);
+      INSERT INTO reward_purchase_reservation_detail
+        (organization_id, trigger_event, source_reference, rule_id, points, period_key)
+      VALUES (tenant, event_kind, 'ORDER-BAD', monthly, invalid.amount, invalid.bucket);
+      RAISE EXCEPTION 'purchase detail accepted invalid points or period';
+    EXCEPTION WHEN check_violation OR not_null_violation THEN
+      GET STACKED DIAGNOSTICS failed_table = TABLE_NAME;
+      IF failed_table IS DISTINCT FROM 'reward_purchase_reservation_detail' THEN RAISE; END IF;
+    END;
+    IF EXISTS (SELECT FROM reward_source_evaluation WHERE organization_id = tenant
+               AND trigger_event = event_kind AND source_reference = 'ORDER-BAD') THEN
+      RAISE EXCEPTION 'failed purchase left an evaluation';
+    END IF;
+  END LOOP;
+
+  BEGIN
+    UPDATE reward_purchase_reservation_detail SET points = 10
+      WHERE organization_id = tenant AND trigger_event = event_kind
+        AND source_reference = 'ORDER-2' AND rule_id = monthly;
+    RAISE assert_failure USING MESSAGE = 'purchase detail allowed update';
+  EXCEPTION WHEN restrict_violation OR check_violation OR raise_exception THEN NULL;
+  END;
+  BEGIN
+    DELETE FROM reward_purchase_reservation_detail
+      WHERE organization_id = tenant AND trigger_event = event_kind
+        AND source_reference = 'ORDER-2' AND rule_id = monthly;
+    RAISE assert_failure USING MESSAGE = 'purchase detail allowed delete';
+  EXCEPTION WHEN restrict_violation OR check_violation OR raise_exception THEN NULL;
+  END;
+
+  IF (SELECT array_agg(points ORDER BY source_reference)
+      FROM reward_purchase_reservation_detail
+      WHERE organization_id = tenant AND trigger_event = event_kind
+        AND rule_id = monthly AND period_key = period) IS DISTINCT FROM ARRAY[15, 5] THEN
+    RAISE EXCEPTION 'purchase reservation split changed';
+  END IF;
+END`;
+
 /**
  * What each service's schema must contain after `up`, and must not contain
  * after `down`.
@@ -2580,6 +2674,8 @@ export const CONSTRUCTION_DATA_ROLLBACK = {
  * the down script drops but the forward migration forgets to recreate would
  * leave a ledger that is append-only in name only.
  *
+ * `upProbe` is an optional PL/pgSQL block run inside a rolled-back transaction
+ * after both forward deployments.
  * `dataRollback` is optional and describes a rollback that has to be tested
  * against **rows**, not just against an empty schema.
  */
@@ -2909,6 +3005,7 @@ export const EXPECTED = {
     ],
   },
   economic: {
+    upProbe: PURCHASE_RESERVATION_PROBE,
     // D-045: the runtime role owns nothing and cannot create the scratch schema
     // or database; the migrator owns rasta_economic.
     connectAs: 'migrator',
@@ -2929,6 +3026,8 @@ export const EXPECTED = {
       'payment_reconciliation_resolution',
       'payment_reconciliation_requeue',
       'payment_refund_decline',
+      'reward_source_evaluation',
+      'reward_purchase_reservation_detail',
       // What the provider answered, and how each task was decided (#1017 r3).
       'payment_provider_outcome',
       'payment_reconciliation_decision',
@@ -4825,7 +4924,18 @@ export function assertionScript(expected, present, schema) {
     ),
   ].join('\n');
 
-  return `DO $$\nBEGIN\n${checks}\nEND\n$$;`;
+  const catalog = `DO $$\nBEGIN\n${checks}\nEND\n$$;`;
+  if (!present || !expected.upProbe) return catalog;
+  if (!/^[a-z_][a-z0-9_]*$/.test(schema) || schema === 'public') {
+    throw new Error('A forward data probe requires a scratch schema');
+  }
+  return `${catalog}
+BEGIN;
+SET LOCAL search_path TO pg_catalog, "${schema}", pg_temp;
+DO $probe$
+${expected.upProbe}
+$probe$;
+ROLLBACK;`;
 }
 
 // -----------------------------------------------------------------------------
