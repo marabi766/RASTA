@@ -8,6 +8,7 @@ import {
   runWithContext,
   type RequestContext,
 } from '@rasta/nest-common';
+import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import * as vector from '../../../../packages/contracts/testing/order-review.json';
 import { OrderController } from './order.controller';
 import { reminderBinding } from './order-replay';
@@ -19,7 +20,7 @@ import {
   type RecordResponse,
 } from '../shared/idempotency';
 import { OrderSupplierStanding } from './order-supplier-standing';
-import type { OrderView, SubmitReviewDto } from './dto';
+import { MAX_ORDER_LINE_QUANTITY, type OrderView, type SubmitReviewDto } from './dto';
 import { OrderService, toView } from './order.service';
 import type { EconomicClient, TransactionView } from '../economic/economic.client';
 import { createActivities } from '../temporal/activities';
@@ -586,6 +587,8 @@ describe('POST /orders — supplier standing at placement', () => {
       lines: [
         {
           id: 'LINE_1',
+          orderId: OWN_ORDER,
+          organizationId: BUYER_ORG,
           offerId: 'OFR_1',
           productId: 'PRD_1',
           productName: 'واشر',
@@ -738,6 +741,130 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(h.assertSimulated).not.toHaveBeenCalled();
     expect(h.request).not.toHaveBeenCalled();
     h.expectNoEffects();
+  });
+
+  async function expectInvalidSnapshot(h: ReturnType<typeof placement>): Promise<void> {
+    await expect(as(BUYER_ORG, () => h.orders.get(OWN_ORDER))).rejects.toMatchObject({
+      code: 'NOT_FOUND',
+    });
+    await expect(h.orders.describe(OWN_ORDER)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    const hold = holdActivity(h, OWN_ORDER, h.row.totalAmountMinor);
+    await expect(hold.send()).rejects.toMatchObject({ type: 'INTERNAL_ERROR' });
+    expect(hold.findSagaStep).not.toHaveBeenCalled();
+    expect(hold.createObligation).not.toHaveBeenCalled();
+    expect(hold.readObligation).not.toHaveBeenCalled();
+    h.expectNoEffects();
+  }
+
+  it.each<[string, object, object]>([
+    ['inflated header', { totalAmountMinor: 900n }, {}],
+    ['inflated line and header', { totalAmountMinor: 900n }, { lineTotalMinor: 900n }],
+    ['wrong parent', {}, { orderId: 'ORD_OTHER' }],
+    ['wrong tenant', {}, { organizationId: VICTIM_ORG }],
+    ['empty line ID', {}, { id: ' ' }],
+    ['missing offer', {}, { offerId: '' }],
+    ['missing product', {}, { productId: '' }],
+    ['different currency', {}, { currency: 'USD' }],
+    ['unsupported currency', { currency: 'USD' }, { currency: 'USD' }],
+    ['fractional quantity', {}, { quantity: 0.5, unitPriceMinor: 200n }],
+    ['string quantity', {}, { quantity: '2' }],
+    ['negative quantity and price', {}, { quantity: -2, unitPriceMinor: -50n }],
+    ['number price', {}, { unitPriceMinor: 50 }],
+    ['string line total', {}, { lineTotalMinor: '100' }],
+    [
+      'oversized quantity',
+      { totalAmountMinor: BigInt(MAX_ORDER_LINE_QUANTITY + 1) },
+      {
+        quantity: MAX_ORDER_LINE_QUANTITY + 1,
+        unitPriceMinor: 1n,
+        lineTotalMinor: BigInt(MAX_ORDER_LINE_QUANTITY + 1),
+      },
+    ],
+    [
+      'overflow',
+      { totalAmountMinor: MAX_AMOUNT_MINOR * 2n },
+      { unitPriceMinor: MAX_AMOUNT_MINOR, lineTotalMinor: MAX_AMOUNT_MINOR * 2n },
+    ],
+  ])('blocks %s before disclosure or a hold', async (_, header, line) => {
+    const h = placement();
+    Object.assign(h.row, { totalAmountMinor: 100n }, header);
+    Object.assign(h.row.lines[0]!, { unitPriceMinor: 50n, lineTotalMinor: 100n }, line);
+    await expectInvalidSnapshot(h);
+  });
+
+  it.each([
+    ['duplicate line ID', { id: 'LINE_1' }],
+    ['duplicate offer ID', { offerId: 'OFR_1' }],
+    ['zero price', { unitPriceMinor: 0n, lineTotalMinor: 0n }],
+    ['zero quantity', { quantity: 0, lineTotalMinor: 0n }],
+    ['negative price', { unitPriceMinor: -1n, lineTotalMinor: -2n }],
+    ['negative quantity', { quantity: -1, lineTotalMinor: -200n }],
+  ] as const)('rejects a balanced order with %s', async (_, change) => {
+    const h = placement();
+    const second = { ...h.row.lines[0]!, id: 'LINE_2', offerId: 'OFR_2', ...change };
+    h.row.lines.push(second);
+    h.row.totalAmountMinor += second.lineTotalMinor;
+    await expectInvalidSnapshot(h);
+  });
+
+  it('checks the fresh snapshot again after the saga bootstraps the tenant', async () => {
+    const h = placement();
+    h.repository.findForSaga.mockResolvedValueOnce(h.row).mockResolvedValueOnce({
+      ...h.row,
+      totalAmountMinor: 900n,
+    });
+    const hold = holdActivity(h, OWN_ORDER, 400n);
+    await expect(hold.send()).rejects.toMatchObject({ type: 'INTERNAL_ERROR' });
+    expect(hold.createObligation).not.toHaveBeenCalled();
+    expect(hold.readObligation).not.toHaveBeenCalled();
+    expect(hold.recordSagaStep).not.toHaveBeenCalled();
+  });
+
+  it('discloses and holds the exact multi-line amount once across redelivery', async () => {
+    const h = placement();
+    const price = 9_007_199_254_740_993n;
+    h.row.lines.push({
+      ...h.row.lines[0]!,
+      id: 'LINE_2',
+      offerId: 'OFR_2',
+      quantity: 1,
+      unitPriceMinor: price,
+      lineTotalMinor: price,
+    });
+    const total = price + 400n;
+    h.row.totalAmountMinor = total;
+    h.row.correlationId = `corr-${BUYER_ORG}`;
+    await expect(as(BUYER_ORG, () => h.orders.get(OWN_ORDER))).resolves.toMatchObject({
+      totalAmountMinor: total.toString(),
+    });
+    await expectSingleHoldRequest(h, OWN_ORDER, total);
+  });
+
+  it('blocks a one-rial mismatch before reusing a recorded hold', async () => {
+    const h = placement();
+    // These adjacent totals would be equal after conversion to Number.
+    const total = 2n ** 53n;
+    Object.assign(h.row.lines[0]!, { unitPriceMinor: total / 2n, lineTotalMinor: total });
+    h.row.totalAmountMinor = total;
+    const hold = holdActivity(h, OWN_ORDER, total);
+    const result = await hold.send();
+    hold.findSagaStep.mockResolvedValue({ result });
+    h.row.totalAmountMinor += 1n;
+    await expect(hold.retry()).rejects.toMatchObject({ type: 'INTERNAL_ERROR' });
+    expect(hold.findSagaStep).toHaveBeenCalledTimes(1);
+    expect(hold.createObligation).toHaveBeenCalledTimes(1);
+    expect(hold.readObligation).toHaveBeenCalledTimes(1);
+    expect(hold.recordSagaStep).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses placement replay when a line now belongs to another buyer', async () => {
+    const h = placement();
+    h.request.mockResolvedValueOnce(Response.json(approved));
+    await h.place();
+    h.row.lines[0]!.organizationId = VICTIM_ORG;
+    await expect(h.place()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.create).toHaveBeenCalledTimes(1);
+    expect(h.saga.start).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a substituted order before the saga reads its financial details', async () => {
@@ -2135,11 +2262,7 @@ describe('POST /orders — supplier standing at placement', () => {
     await expectSingleHoldRequest(h, replay.id);
   });
 
-  async function expectSingleHoldRequest(
-    h: ReturnType<typeof placement>,
-    orderId: string,
-  ): Promise<void> {
-    // Redelivery of the same scheduled activity after its completion response is lost.
+  function holdActivity(h: ReturnType<typeof placement>, orderId: string, amount: bigint) {
     const findSagaStep = jest.fn().mockResolvedValue(null);
     const recordSagaStep = jest.fn();
     Object.assign(h.repository, {
@@ -2160,9 +2283,9 @@ describe('POST /orders — supplier standing at placement', () => {
       transactionType: 'MARKETPLACE_ORDER',
       sourceType: 'ORDER',
       sourceReference: orderId,
-      grossAmountMinor: '400',
+      grossAmountMinor: amount.toString(),
       commissionAmountMinor: '0',
-      netAmountMinor: '400',
+      netAmountMinor: amount.toString(),
       currency: 'IRR',
       status: 'HELD',
       heldProven: true,
@@ -2179,13 +2302,41 @@ describe('POST /orders — supplier standing at placement', () => {
       currentAttempt: () => attempt,
     });
     const deadline = '2026-01-02T00:00:00.000Z';
-    await activities.createObligation(orderId, deadline);
+    return {
+      createObligation,
+      readObligation,
+      recordSagaStep,
+      findSagaStep,
+      deadline,
+      send: () => activities.createObligation(orderId, deadline),
+      retry: () => {
+        attempt++;
+        return activities.createObligation(orderId, deadline);
+      },
+    };
+  }
+
+  async function expectSingleHoldRequest(
+    h: ReturnType<typeof placement>,
+    orderId: string,
+    amount = 400n,
+  ): Promise<void> {
+    // Redelivery of the same scheduled activity after its completion response is lost.
+    const {
+      send,
+      retry,
+      createObligation,
+      readObligation,
+      recordSagaStep,
+      findSagaStep,
+      deadline,
+    } = holdActivity(h, orderId, amount);
+    await send();
     expect(recordSagaStep).toHaveBeenCalledTimes(1);
     const [db, owner, step, activity, result] = recordSagaStep.mock.calls[0]!;
     expect(owner).toEqual({ id: orderId, organizationId: BUYER_ORG });
     findSagaStep.mockResolvedValue({ result });
-    attempt++;
-    await expect(activities.createObligation(orderId, deadline)).resolves.toEqual({
+    await expect(retry()).resolves.toEqual({
       transactionId: 'TXN_SIMULATED',
     });
     expect(findSagaStep).toHaveBeenLastCalledWith(db, owner, step, activity);
@@ -2194,7 +2345,7 @@ describe('POST /orders — supplier standing at placement', () => {
       orderId,
       buyerOrganizationId: BUYER_ORG,
       supplierOrganizationId: seller,
-      totalAmountMinor: 400n,
+      totalAmountMinor: amount,
       currency: 'IRR',
       correlationId: `corr-${BUYER_ORG}`,
       holdNotAfter: deadline,
