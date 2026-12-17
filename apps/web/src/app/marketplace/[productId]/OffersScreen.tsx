@@ -30,6 +30,7 @@ import {
   OfferEstimate,
   OfferSelection,
   PlaceOrderForm,
+  SortQuantity,
 } from './PlaceOrderForm';
 import { hasPermittedQuantity, minimumAmountIssue, validOfferSnapshot } from '../offer-snapshot';
 import type { Binding } from '@/lib/unresolved-tenancy';
@@ -112,6 +113,7 @@ function SortControl({
       aria-label="ترتیب پیشنهادها"
     >
       <ContextField context={context} />
+      <SortQuantity />
       <label htmlFor="filter-sort" className="flex flex-col gap-1 text-sm text-content-muted">
         ترتیب
         <select id="filter-sort" name="sort" defaultValue={sort ?? ''} className={CONTROL}>
