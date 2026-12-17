@@ -130,10 +130,12 @@ function PolicyList({
   policies,
   now,
   quoteLinks,
+  rejectedRenewalId,
 }: {
   policies: readonly InsurancePolicySummary[];
   now: Date;
   quoteLinks: AssetRecordsProps['quoteLinks'];
+  rejectedRenewalId: string | undefined;
 }) {
   if (policies.length === 0) {
     return (
@@ -181,7 +183,7 @@ function PolicyList({
                 <Pair term="سرمایهٔ بیمه">{formatMoney(policy.insuredValueMinor)}</Pair>
               ) : null}
             </dl>
-            {quoteLinks && canPreviewRenewal(policy, now) ? (
+            {quoteLinks && policy.id !== rejectedRenewalId && canPreviewRenewal(policy, now) ? (
               <a
                 className="self-start text-sm font-medium underline underline-offset-4"
                 href={contextHref(quoteLinks.context, comparisonPath(quoteLinks.assetId), {
@@ -303,6 +305,9 @@ export function AssetRecords({
   policyForm,
   inspectionForm,
 }: AssetRecordsProps) {
+  // Coverage may have changed between the policy list and the comparison request.
+  const rejectedRenewalId =
+    quotes?.kind === 'UNAVAILABLE' && quotes.status === 422 ? renewal?.id : undefined;
   const showComparison = quotes
     ? quotes.kind !== 'FORBIDDEN' && quotes.kind !== 'NOT_FOUND'
     : renewal === null && !!quoteLinks;
@@ -319,6 +324,7 @@ export function AssetRecords({
               policies={policies.data}
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
+              rejectedRenewalId={rejectedRenewalId}
             />
           ) : (
             <Failure result={policies} what="بیمه‌نامه‌های" />
@@ -361,7 +367,7 @@ export function AssetRecords({
                 />
               ) : null}
             </>
-          ) : renewal && quotes?.kind === 'UNAVAILABLE' && quotes.status === 422 ? (
+          ) : rejectedRenewalId ? (
             <Alert tone="info">
               مقایسهٔ تمدید فقط برای بیمهٔ شخص ثالث معتبر در بازهٔ هشدار انقضا و بدون هم‌پوشانی با
               بیمه‌نامهٔ دیگر امکان‌پذیر است.

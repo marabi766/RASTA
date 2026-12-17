@@ -369,7 +369,8 @@ describe('what the service says, pinned to where it says it', () => {
       "'This policy has already expired. Record the current policy instead.'",
     );
     expect(insuranceSource).toContain("rule: 'POLICY_ALREADY_EXPIRED'");
-    expect(insuranceSource).toMatch(/if \(validTo <= new Date\(\)\)/);
+    expect(insuranceSource).toContain('if (validTo <= at)');
+    expect(insuranceSource).toContain('assertNotExpired(new Date())');
     expect(POLICY_EXPIRED_MESSAGE).toMatch(/گذشته/);
   });
 
@@ -397,9 +398,16 @@ describe('what the service says, pinned to where it says it', () => {
       expect(body.indexOf(hold)).toBeLessThan(body.indexOf('this.lockOwned('));
       expect(body).toContain('return fence ? fence.complete(tx, view) : view');
       if (method === 'recordPolicy') {
-        const verify = body.indexOf('this.verifiedPolicy(dto, toPolicyView(row))');
-        expect(verify).toBeGreaterThan(body.indexOf('tx.insurancePolicy.create('));
+        const recheck = body.indexOf('assertNotExpired(recordedAt)');
+        const insert = body.indexOf('tx.insurancePolicy.create(');
+        const verify = body.indexOf('this.verifiedPolicy(dto, {');
+        expect(recheck).toBeGreaterThan(body.indexOf('this.lockOwned('));
+        expect(insert).toBeGreaterThan(recheck);
+        expect(verify).toBeGreaterThan(insert);
         expect(verify).toBeLessThan(body.indexOf('enqueueEvent'));
+        const verifiedView = body.slice(verify, body.indexOf('enqueueEvent'));
+        expect(verifiedView).toContain('...toPolicyView(row, recordedAt.getTime())');
+        expect(verifiedView).toContain('recordedAt: recordedAt.toISOString()');
         expect(body).not.toContain('receiptProof');
       }
       expect(body.indexOf('fence.complete')).toBeGreaterThan(body.indexOf('appendTimeline'));
