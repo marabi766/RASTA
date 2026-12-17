@@ -3,7 +3,12 @@ import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { insurancePolicyReceiptMessage } from '@rasta/contracts';
-import { AllExceptionsFilter, RolesGuard, createTenantGuardExtension } from '@rasta/nest-common';
+import {
+  AllExceptionsFilter,
+  RastaError,
+  RolesGuard,
+  createTenantGuardExtension,
+} from '@rasta/nest-common';
 import * as policyWire from '../../../../packages/contracts/testing/insurance-policy.json';
 import { recordTestContext } from '../../test/record-context';
 import request from 'supertest';
@@ -317,7 +322,7 @@ describe('insurance-enabled asset HTTP surface', () => {
             args,
             query: async ({ where }) =>
               (where as { organizationId: string }).organizationId === 'org-a'
-                ? { id: 'AST_1', organizationId: 'org-a' }
+                ? { id: 'AST_1', organizationId: 'org-a', deletedAt: null }
                 : null,
           }),
       },
@@ -335,7 +340,7 @@ describe('insurance-enabled asset HTTP surface', () => {
       provinceId: 'example',
       modules: ['insurance'],
     });
-    const claims = new ClaimService(repository, assets, {
+    const claims = new ClaimService(repository, assets, insurance, {
       decisionRoles: [],
       approvalCeilingMinor: null,
     });
@@ -420,7 +425,7 @@ describe.each([
   const { path, endpoint, version, otherId, terms, snapshot, columns, mismatches, corruptRows } =
     fixture;
   let app: INestApplication;
-  const asset = { id: 'AST_1', organizationId: 'org-a' };
+  const asset = { id: 'AST_1', organizationId: 'org-a', deletedAt: null };
   const dto = { ...terms, documentId: DOCUMENT.documentId };
   const view = { ...snapshot, daysUntilExpiry: 7 };
   const scope = {
@@ -1233,5 +1238,190 @@ describe('asset registration replay', () => {
     await post().expect(503);
     row = { ...row, createdBy: 'user-sample', createdAt: new Date('2026-02-01T00:00:00.000Z') };
     await post().expect(503);
+  });
+});
+
+describe('insurance claim submission receipts', () => {
+  const path = ASSET + '/insurance-claims';
+  const dto = { ...CLAIM, claimedAmountMinor: '9007199254740993', claimNumber: 'CASE-1' };
+  const asset = { id: 'AST_1', organizationId: 'org-a', deletedAt: null };
+  let app: INestApplication;
+  let receipt: Record<string, unknown> | undefined;
+  let row: Record<string, unknown>;
+  const idempotencyKey = {
+    create: jest.fn(({ data }: { data: object }) => {
+      if (receipt) throw Object.assign(new Error('duplicate'), { code: 'P2002' });
+      receipt = { ...data };
+    }),
+    updateMany: jest.fn(({ data }: { data: object }) => {
+      receipt = { ...receipt, ...data };
+      return { count: 1 };
+    }),
+    findFirst: jest.fn(() => receipt),
+  };
+  const insuranceClaim = {
+    create: jest.fn(({ data }: { data: object }) => {
+      row = { ...data, createdAt: new Date(), updatedAt: new Date() };
+      return row;
+    }),
+    findFirst: jest.fn(() => row),
+  };
+  const tx = {
+    idempotencyKey,
+    insuranceClaim,
+    insurancePolicy: {
+      findFirst: jest.fn().mockResolvedValue({
+        ...asset,
+        id: CLAIM.policyId,
+        assetId: asset.id,
+        status: 'ACTIVE',
+        coverage: POLICY.coverage,
+        ownershipGeneration: 0,
+        validFrom: new Date(POLICY.validFrom),
+        validTo: new Date(POLICY.validTo),
+      }),
+    },
+    $queryRaw: jest.fn().mockResolvedValue([{ held: 1 }]),
+  };
+  const transaction = (work: (client: typeof tx) => Promise<unknown>): Promise<unknown> => work(tx);
+  const findById = jest.fn();
+  const enqueueEvent = jest.fn();
+  const repository = {
+    client: tx,
+    transaction,
+    findById,
+    enqueueEvent,
+    lockAsset: jest.fn().mockResolvedValue({ ownershipGeneration: 0 }),
+  } as unknown as AssetRepository;
+  const assets = new AssetService(repository);
+  const append = jest.spyOn(assets, 'appendTimeline').mockResolvedValue(undefined);
+  const insurance = new InsuranceService(repository, assets, 30, {
+    provinceId: 'example',
+    modules: ['insurance'],
+  });
+  const claims = new ClaimService(repository, assets, insurance, {
+    decisionRoles: [],
+    approvalCeilingMinor: null,
+  });
+  const store = new IdempotencyStore({ transaction, client: tx } as never, {
+    ASSET_IDEMPOTENCY_TTL_HOURS: 24,
+    ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
+  });
+  const submit = (body: object = dto, url = path) =>
+    request(app.getHttpServer()).post(url).set('Idempotency-Key', KEY).send(body);
+
+  beforeAll(async () => {
+    app = await start(['insurance'], assets, insurance, claims, store.execute.bind(store));
+  });
+  afterAll(async () => app.close());
+  beforeEach(() => {
+    receipt = undefined;
+    findById.mockReset().mockResolvedValue(asset);
+    jest.clearAllMocks();
+  });
+
+  it.each([undefined, 'short', 'x'.repeat(256)])(
+    'rejects invalid key %# before reservation',
+    async (key) => {
+      const req = request(app.getHttpServer()).post(path);
+      if (key) req.set('Idempotency-Key', key);
+      const response = await req.send(dto).expect(400);
+      expect(response.body.code).toBe('VALIDATION_FAILED');
+      expect(idempotencyKey.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it('coalesces overlapping filings and recovers a lost response after review', async () => {
+    // Hold the writer until its contender has read the in-progress reservation.
+    let resume!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    tx.insurancePolicy.findFirst.mockImplementationOnce(async () => {
+      await pending;
+      return tx.insurancePolicy.findFirst();
+    });
+    idempotencyKey.findFirst.mockImplementationOnce(() => {
+      resume();
+      return receipt;
+    });
+    const [first, concurrent] = await Promise.all([submit().expect(201), submit().expect(201)]);
+    expect(concurrent.body).toEqual(first.body);
+    expect(first.body).toMatchObject({ ...dto, status: 'SUBMITTED', submittedBy: 'user-sample' });
+    expect(receipt?.responseBody).toEqual({
+      id: first.body.id,
+      createdAt: first.body.createdAt,
+      updatedAt: first.body.updatedAt,
+    });
+    row = {
+      ...row,
+      status: 'APPROVED',
+      decisionNotes: 'محرمانه',
+      approvedAmountMinor: 123n,
+      updatedAt: new Date(),
+    };
+    await submit().expect(201, first.body);
+    expect(insuranceClaim.create).toHaveBeenCalledTimes(1);
+    expect(enqueueEvent).toHaveBeenCalledTimes(1);
+    expect(append).toHaveBeenCalledTimes(1);
+    expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects changes to the caller, request or asset without reading the claim', async () => {
+    await submit().expect(201);
+    await submit().set('test-user', 'another-user').expect(409);
+    await submit({ ...dto, claimedAmountMinor: '9007199254740992' }).expect(409);
+    await submit({ ...dto, description: 'شرح متفاوت خسارت' }).expect(409);
+    findById.mockResolvedValueOnce({ ...asset, id: 'AST_2' });
+    await submit(dto, '/v1/assets/AST_2/insurance-claims').expect(409);
+    expect(insuranceClaim.findFirst).not.toHaveBeenCalled();
+    expect(insuranceClaim.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks roles, tenant, insurance and asset access before returning a stored filing', async () => {
+    await submit().expect(201);
+    await submit().set('test-role', 'DRIVER').expect(403);
+    await submit().set('test-org', 'org-b').expect(404);
+    findById.mockResolvedValueOnce(asset).mockResolvedValueOnce(null);
+    await submit().expect(404);
+    const enabled = jest.spyOn(insurance, 'assertInsuranceEnabled');
+    try {
+      enabled
+        .mockImplementationOnce(() => undefined)
+        .mockImplementationOnce(() => {
+          throw RastaError.forbidden('Insurance unavailable');
+        });
+      await submit().expect(403);
+    } finally {
+      enabled.mockRestore();
+    }
+    expect(insuranceClaim.findFirst).not.toHaveBeenCalled();
+    expect(insuranceClaim.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed on a substituted receipt before any claim lookup', async () => {
+    const first = await submit().expect(201);
+    receipt = {
+      ...receipt,
+      responseBody: {
+        id: 'CLM_other',
+        createdAt: first.body.createdAt,
+        updatedAt: first.body.updatedAt,
+      },
+    };
+    await submit().expect(503);
+    expect(insuranceClaim.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('refuses a replay if the scoped filing no longer matches the original', async () => {
+    await submit().expect(201);
+    const original = row;
+    row = { ...original, organizationId: 'org-b' };
+    await submit().expect(404);
+    row = { ...original, createdBy: 'another-user' };
+    await submit().expect(503);
+    row = { ...original, claimedAmountMinor: 9007199254740992n };
+    await submit().expect(503);
+    expect(insuranceClaim.create).toHaveBeenCalledTimes(1);
   });
 });

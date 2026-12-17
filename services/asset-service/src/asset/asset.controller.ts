@@ -27,10 +27,11 @@ import {
   IdempotencyStore,
   RECORD_INSPECTION_ENDPOINT,
   RECORD_POLICY_ENDPOINT,
+  SUBMIT_CLAIM_ENDPOINT,
   requiredIdempotencyKey,
 } from './idempotency';
 import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
-import { ClaimService } from '../insurance/claim.service';
+import { ClaimService, type ClaimReceipt } from '../insurance/claim.service';
 import {
   activateAssetSchema,
   assetIdSchema,
@@ -58,6 +59,7 @@ import {
   type AssetView,
   type AttachedDocumentView,
   type InspectionView,
+  type InsuranceClaimView,
   type CreateAssetDto,
   type CreateInspectionDto,
   type CreatePolicyDto,
@@ -80,6 +82,7 @@ export {
   CREATE_ASSET_ENDPOINT,
   RECORD_INSPECTION_ENDPOINT,
   RECORD_POLICY_ENDPOINT,
+  SUBMIT_CLAIM_ENDPOINT,
 };
 
 const IDEMPOTENCY_KEY_HEADER = {
@@ -440,9 +443,27 @@ export class AssetController {
 
   @Post(':id/insurance-claims')
   @Roles('ORGANIZATION_ADMIN', 'FLEET_MANAGER', 'UNION_ADMIN')
-  @ApiOperation({ summary: 'File a claim against one of this asset’s policies' })
-  submitClaim(@Param('id') id: string, @ValidatedBody(submitClaimSchema) dto: SubmitClaimDto) {
-    return this.claims.submitClaim(id, dto);
+  @ApiOperation({
+    summary: 'File a claim against one of this asset’s policies',
+    description: `${IDEMPOTENT_RECORD_DESCRIPTION} Creation and replay require insurance to be enabled (403). Replay returns the original SUBMITTED view.`,
+  })
+  @ApiHeader(IDEMPOTENCY_KEY_HEADER)
+  async submitClaim(
+    @Param('id') id: string,
+    @ValidatedBody(submitClaimSchema) dto: SubmitClaimDto,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ): Promise<InsuranceClaimView> {
+    await this.claims.checkSubmissionAccess(id);
+    const key = requiredIdempotencyKey(idempotencyKey);
+    const { result } = await this.idempotency.execute<ClaimReceipt>(
+      SUBMIT_CLAIM_ENDPOINT,
+      key,
+      { assetId: id, ...dto },
+      CREATED_STATUS,
+      (fence) => this.claims.submitClaim(id, dto, fence),
+      (stored, binding) => this.claims.replaySubmission(id, dto, stored, key, binding),
+    );
+    return this.claims.submissionView(id, dto, result);
   }
 
   @Post(':id/insurance-claims/:claimId/documents')

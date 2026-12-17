@@ -29,7 +29,7 @@ describe('a negative insurance amount (HTTP)', () => {
     recordPolicy: jest.fn(),
     recordInspection: jest.fn(),
   };
-  const claims = { submitClaim: jest.fn(), decide: jest.fn() };
+  const claims = { checkSubmissionAccess: jest.fn(), submitClaim: jest.fn(), decide: jest.fn() };
   const idempotency = { execute: jest.fn() };
   let app: INestApplication;
 

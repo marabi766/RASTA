@@ -238,6 +238,7 @@ it('requires a scoped receipt on insurance policy writes without exposing raw id
 
 describe.each([
   ['/v1/assets/{id}/insurance-policies', 'insurance policy'],
+  ['/v1/assets/{id}/insurance-claims', 'insurance claim'],
   ['/v1/assets/{id}/inspections', 'technical inspection'],
   ['/v1/assets/{id}/documents', 'document reference'],
 ])('POST %s in the served document (EXP-002 slices 6 and 7)', (path, _what) => {

@@ -1,4 +1,6 @@
 import { runUnscoped } from '@rasta/nest-common';
+import { AssetController } from '../src/asset/asset.controller';
+import { IdempotencyStore } from '../src/asset/idempotency';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
 import { InsuranceService } from '../src/insurance/insurance.service';
@@ -128,6 +130,7 @@ describe('insurance claims', () => {
       [...claimIds.map((c) => c.id), policyA, policyA2, policyB, ...assetIds],
     );
     for (const table of [
+      'idempotency_key',
       'asset_timeline_entry',
       'insurance_claim',
       'insurance_policy',
@@ -140,6 +143,66 @@ describe('insurance claims', () => {
       );
     }
     await prisma.stop();
+  });
+
+  describe('filing receipts', () => {
+    const userId = 'USR-CLAIM-TEST';
+    const controllerFor = () => {
+      const store = new IdempotencyStore(prisma, {
+        ASSET_IDEMPOTENCY_TTL_HOURS: 24,
+        ASSET_IDEMPOTENCY_CLAIM_LEASE_SECONDS: 120,
+      });
+      return { store, controller: new AssetController(assets, insurance, claims, store) };
+    };
+
+    it('commits one filing per tenant across overlapping requests and a lost response', async () => {
+      const { controller } = controllerFor();
+      const key = id('claim-retry');
+      const file = (organizationId: string, assetId: string, policyId: string) =>
+        asActor({ ...fleetManager(organizationId), userId }, () =>
+          controller.submitClaim(
+            assetId,
+            {
+              policyId,
+              incidentAt,
+              description: 'خسارت بدنه در حین کار',
+              claimedAmountMinor: '9007199254740993',
+            },
+            key,
+          ),
+        );
+      const retry = () => file(org.a, assetA, policyA);
+      const [first, second] = await Promise.all([retry(), retry()]);
+      expect(second).toEqual(first);
+      expect(await retry()).toEqual(first);
+      expect((await file(org.b, assetB, policyB)).id).not.toBe(first.id);
+      const detail = await asActor({ ...fleetManager(org.a), userId }, () =>
+        claims.getClaim(assetA, first.id),
+      );
+      expect(detail.history.map((entry) => entry.status)).toEqual(['SUBMITTED']);
+      expect((await outboxFor(first.id)).map((event) => event.eventName)).toEqual([
+        INSURANCE_EVENTS.INSURANCE_CLAIM_OPENED,
+      ]);
+    });
+
+    it('rolls back the filing when receipt completion fails and releases the key', async () => {
+      const { controller, store } = controllerFor();
+      const key = id('claim-rollback');
+      const actor = { ...fleetManager(org.a), userId };
+      const dto = { policyId: policyA, incidentAt, description: 'شکستگی شیشه در محل کار' };
+      const file = () => asActor(actor, () => controller.submitClaim(assetA, dto, key));
+      const count = () =>
+        asActor(actor, () =>
+          prisma.client.insuranceClaim.count({
+            where: { organizationId: org.a, assetId: assetA, description: dto.description },
+          }),
+        );
+      jest.spyOn(store, 'storeResponse').mockRejectedValueOnce(new Error('receipt failed'));
+      await expect(file()).rejects.toThrow('receipt failed');
+      expect(await count()).toBe(0);
+      await expect(file()).resolves.toMatchObject({ status: 'SUBMITTED' });
+      expect(await count()).toBe(1);
+    });
   });
 
   it('walks a claim from filed to settled, writing one row, four events and four dossier lines', async () => {
