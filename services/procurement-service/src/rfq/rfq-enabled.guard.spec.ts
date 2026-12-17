@@ -1382,6 +1382,170 @@ describe.each(['read', 'list', 'issueReplay'] as const)('unlocked RFQ %s', (acti
   });
 });
 
+describe('supplier invitation scope', () => {
+  const first = buyerRow(issued);
+  const secondCriteria = issued.criteria.map((criterion) => ({ ...criterion, label: 'قیمت' }));
+  const second = buyerRow({
+    ...issued,
+    criteria: secondCriteria,
+    criteriaDigest: criteriaDigest(secondCriteria),
+    organizationId: 'ORG_SECOND_BUYER',
+    id: 'RFQ_01H00000000000000000000001',
+  });
+  const [invitation] = invitationRows(first);
+  const [other] = invitationRows(second);
+  const list = '/v1/rfqs?side=SUPPLIER';
+
+  // Exercise the real cross-tenant queries and projection. The synthetic database can
+  // return unrelated rows even for a correct predicate.
+  async function setup() {
+    const { app, repository, tx } = await start(profile('procurement', 'rfq'));
+    const db = {
+      $queryRaw: jest.fn().mockResolvedValue([other, invitation]),
+      rfqInvitation: { findFirst: jest.fn().mockResolvedValue(invitation) },
+      rfq: {
+        findFirst: jest.fn().mockResolvedValue(first),
+        findMany: jest.fn().mockResolvedValue([first, second]),
+      },
+      rfqCriterion: { findMany: jest.fn().mockResolvedValue(criterionRows(first)) },
+    };
+    Object.assign(tx, db);
+    const reads = new RfqRepository(app.get(PrismaService));
+    repository.findRfq.mockResolvedValue(null);
+    Object.assign(repository, {
+      invitedRecord: reads.invitedRecord.bind(reads),
+      listInvited: reads.listInvited.bind(reads),
+      criteriaOf: reads.criteriaOf.bind(reads),
+    });
+    return { app, db, client: api(app, supplier) };
+  }
+
+  it.each([
+    { change: 'supplier', row: { ...invitation, supplierOrganizationId: otherSupplier } },
+    { change: 'requested RFQ', row: { ...invitation, rfqId: second.id } },
+  ])('refuses a substituted $change on the detail invitation', async ({ row }) => {
+    const { app, db, client } = await setup();
+    try {
+      db.rfqInvitation.findFirst.mockResolvedValue(row);
+      await client.get(detail).expect(404);
+      expect(db.rfq.findFirst).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    { change: 'buyer', row: { ...first, organizationId: second.organizationId } },
+    { change: 'RFQ', row: { ...first, id: second.id } },
+    { change: 'buyer and RFQ', row: second },
+  ])('refuses a substituted $change before loading detail criteria', async ({ row }) => {
+    const { app, db, client } = await setup();
+    try {
+      db.rfq.findFirst.mockResolvedValue(row);
+      db.rfqCriterion.findMany.mockResolvedValue(criterionRows(row));
+      await client.get(detail).expect(404);
+      expect(db.rfqCriterion.findMany).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    { change: 'uninvited RFQ', rows: [second, { ...first, id: 'RFQ_OTHER' }] },
+    { change: 'wrong buyer', rows: [second, { ...first, organizationId: second.organizationId }] },
+    {
+      change: 'crossed buyers',
+      rows: [
+        { ...second, organizationId: first.organizationId },
+        { ...first, organizationId: second.organizationId },
+      ],
+    },
+    { change: 'duplicate RFQ', rows: [second, second] },
+    { change: 'missing RFQ', rows: [second] },
+  ])('rejects the whole page including lookahead for $change', async ({ rows }) => {
+    const { app, db, client } = await setup();
+    try {
+      db.rfq.findMany.mockResolvedValue(rows);
+      db.rfqCriterion.findMany.mockResolvedValue(criterionRows(rows[0]));
+      const response = await client.get(list + '&limit=1').expect(500);
+      expect(response.body.code).toBe('INTERNAL_ERROR');
+      expect(response.body).not.toHaveProperty('items');
+      expect(db.rfqCriterion.findMany).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    { change: 'mixed suppliers', row: { ...invitation, supplierOrganizationId: otherSupplier } },
+    { change: 'duplicate RFQ IDs', row: { ...invitation, rfqId: second.id } },
+  ])('rejects $change in the invitation join before loading RFQs', async ({ row }) => {
+    const { app, db, client } = await setup();
+    try {
+      db.$queryRaw.mockResolvedValue([other, row]);
+      await client.get(list).expect(500);
+      expect(db.rfq.findMany).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects a matching criterion under another buyer before returning the record', async () => {
+    const { app, db } = await setup();
+    try {
+      db.rfqCriterion.findMany.mockResolvedValue(
+        criterionRows({ ...first, organizationId: second.organizationId }),
+      );
+      await expect(app.get(RfqRepository).invitedRecord(supplier, rfqId)).rejects.toBeInstanceOf(
+        RastaError,
+      );
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects criteria outside the shown invitation even alongside complete criteria', async () => {
+    const { app, db, client } = await setup();
+    try {
+      db.rfqCriterion.findMany.mockResolvedValue([
+        ...criterionRows(second),
+        ...criterionRows(first),
+      ]);
+      await client.get(list + '&limit=1').expect(500);
+      await client.get(detail).expect(500);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('loads exact buyer/RFQ pairs across buyers and preserves order, cursor and redaction', async () => {
+    const { app, db, client } = await setup();
+    try {
+      const pairs = [second, first].map(({ organizationId, id }) => ({ organizationId, id }));
+      db.rfqCriterion.findMany.mockResolvedValueOnce([
+        ...criterionRows(first),
+        ...criterionRows(second),
+      ]);
+      const page = await client.get(list).expect(200);
+      expect(db.rfq.findMany).toHaveBeenCalledWith({ where: { OR: pairs } });
+      expect(page.body.items).toMatchObject(pairs);
+      expect(page.body.items[0].criteria).toEqual(secondCriteria);
+      expect(page.body.items[1].criteria).toEqual(issued.criteria);
+      db.rfqCriterion.findMany.mockResolvedValueOnce(criterionRows(second));
+      const limited = await client.get(list + '&limit=1').expect(200);
+      expect(limited.body).toEqual({ items: [page.body.items[0]], nextCursor: second.id });
+      const read = await client.get(detail).expect(200);
+      expect(read.body).toEqual(page.body.items[1]);
+      for (const item of page.body.items) {
+        expect(item).not.toHaveProperty('invitedSupplierOrganizationIds');
+        expect(item).not.toHaveProperty('cancelReason');
+      }
+    } finally {
+      await app.close();
+    }
+  });
+});
+
 it('keeps invited supplier views redacted and independent of buyer membership checks', async () => {
   const { app, repository, memberships } = await start(profile('procurement', 'rfq'));
   try {
