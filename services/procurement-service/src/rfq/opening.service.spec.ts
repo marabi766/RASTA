@@ -1755,8 +1755,56 @@ describe('buyer quotation review', () => {
       action: 'READ_BUYER_QUOTATIONS',
       outcome: 'READ',
     });
+    expect(f.proofs.at(-1)).toMatchObject({
+      organizationId,
+      endpoint: 'internal:quotation_access_log:v1:' + id,
+      state: 'COMPLETED',
+      responseStatus: 200,
+      expiresAt: new Date('9999-12-31T23:59:59.999Z'),
+      responseBody: {
+        rfqId: id,
+        organizationId,
+        accessorOrganizationId: organizationId,
+        accessorType: 'USER',
+        accessorId: first,
+        action: 'READ_BUYER_QUOTATIONS',
+        outcome: 'READ',
+        refusalCode: null,
+      },
+    });
     expectNotDisclosed([f.proofs, f.events], [price, supplier, quotationId, 'پاسخ']);
   });
+  it.each([
+    ['missing row', null],
+    ['RFQ', { rfqId: 'other-rfq' }],
+    ['owner', { organizationId: supplier }],
+    ['accessor tenant', { accessorOrganizationId: supplier }],
+    ['accessor type', { accessorType: 'SERVICE' }],
+    ['accessor', { accessorId: second }],
+    ['correlation', { correlationId: 'other-correlation' }],
+    ['action', { action: 'READ_OWN_RECEIPT' }],
+    ['outcome', { outcome: 'DENIED' }],
+    ['refusal', { refusalCode: 'FORBIDDEN' }],
+    ['time', { accessedAt: receivedAt.toISOString() }],
+    ['unexpected content', { unitPriceMinor: price }],
+  ] as const)(
+    'withholds buyer quotations and the event on invalid access evidence (%s)',
+    async (_field, change) => {
+      const f = await opened();
+      f.enqueue.mockClear();
+      f.tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) => {
+        if (!change) return null;
+        Object.assign(data.responseBody as object, change);
+        return data;
+      });
+      await expect(f.review()).rejects.toMatchObject({
+        status: 500,
+        code: 'INTERNAL_ERROR',
+        message: 'Persisted quotation access record is inconsistent',
+      });
+      expect(f.enqueue).not.toHaveBeenCalled();
+    },
+  );
   it('omits withdrawals but keeps them in the conflict check', async () => {
     const f = fixture();
     await f.withdraw();

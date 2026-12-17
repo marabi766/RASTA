@@ -20,7 +20,7 @@ import { ProcurementAccess } from '../access/access';
 import { loadProcurementEnv } from '../config/env';
 import { DemandRepository } from '../demand/demand.repository';
 import { EventPublisher } from '../events/publisher';
-import type { RfqCriterion, RfqInvitation } from '../generated/prisma';
+import type { IdempotencyKey, RfqCriterion, RfqInvitation } from '../generated/prisma';
 import { PrismaService } from '../prisma/prisma.service';
 import { QuotationController } from '../quotation/quotation.controller';
 import { withdrawalProof } from '../../test/withdrawal-proof';
@@ -328,7 +328,11 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     },
   );
   const enqueue = jest.fn();
-  const tx = { idempotencyKey: { create: jest.fn() } };
+  const tx = {
+    idempotencyKey: {
+      create: jest.fn(async ({ data }: { data: IdempotencyKey }) => data),
+    },
+  };
   const transaction = async (work: (tx: object) => Promise<unknown>) => work(tx);
   const keys = new EnvKekProvider(`test:${randomBytes(32).toString('base64')}`, 'test');
   const review = jest.fn();
@@ -733,6 +737,25 @@ it.each(['missing withdrawal proof', 'corrupt submission digest'])(
     }
   },
 );
+
+it('withholds the receipt and actor when the inserted access record names another tenant', async () => {
+  const { app, keys, receiptSnapshot, enqueue, tx } = await start(profile('procurement', 'rfq'));
+  try {
+    const { snapshot } = quotationReplay(mine, {}, keys);
+    receiptSnapshot.mockResolvedValueOnce(snapshot);
+    tx.idempotencyKey.create.mockImplementationOnce(async ({ data }) => ({
+      ...data,
+      organizationId: otherSupplier,
+    }));
+    const response = await api(app, supplier).get(mine).expect(500);
+    expect(response.body.code).toBe('INTERNAL_ERROR');
+    for (const value of [quotationId, snapshot.receipt, testUserId, otherSupplier])
+      expect(response.text).not.toContain(value);
+    expect(enqueue).not.toHaveBeenCalled();
+  } finally {
+    await app.close();
+  }
+});
 
 it('returns only receipt metadata to the invited supplier and conceals a revoked invitation', async () => {
   const { app, keys, receiptSnapshot, enqueue, tx } = await start(profile('procurement', 'rfq'));
