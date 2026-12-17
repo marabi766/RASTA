@@ -108,6 +108,11 @@ export function admin(
   roles = ['ORGANIZATION_ADMIN'],
   person = 'admin',
 ): string {
+  // A system administrator acting in this tenant also needs a real tenant
+  // role (ADR-060). DRIVER grants no financial administration authority.
+  // Keep raw bearer claims untouched for tests of missing membership.
+  const actorRoles =
+    roles.length === 1 && roles[0] === 'SYSTEM_ADMIN' ? [...roles, 'DRIVER'] : roles;
   const identity = createHash('sha256')
     .update(JSON.stringify([organizationId, [...roles].sort(), person]))
     .digest('hex')
@@ -118,7 +123,7 @@ export function admin(
     rastaUserId: `USR-APITEST-${identity}`,
     organizationId,
     organizationIds: [organizationId],
-    roles,
+    roles: actorRoles,
     username: `api-test-${organizationId}`,
   });
 }
@@ -179,7 +184,7 @@ export function apiEnvironment(overrides: NodeJS.ProcessEnv = {}): EconomicEnv {
   source.OIDC_AUDIENCE ??= 'rasta-api';
   source.INTERNAL_TOKEN_SECRET = INTERNAL_SECRET;
   source.KAFKA_BROKERS ??= 'localhost:9092';
-  // The relay is inert and no inbound consumers are registered,
+  // The relay is inert and the provincial consumer factories return null,
   // so the app may be built without this service's broker
   // credential: the explicit opt-out, honoured only under NODE_ENV test
   // (RUN-006). A suite that does reach the broker authenticates.
@@ -362,9 +367,7 @@ export function apiTenant(label: string): string {
 /**
  * What the realm issues for a test actor since ADR-060: the active
  * organization among the memberships (the projector never writes one outside
- * them), and every role the actor holds, in each membership, as
- * `organization_roles` — the claim the guard reads roles from. As for the
- * seeded `system.admin`, `SYSTEM_ADMIN` is both a pair and a realm role.
+ * them), and tenant roles as `org_roles`. SYSTEM_ADMIN is realm-only.
  */
 function projectedClaims(claims: {
   organizationId?: string;
@@ -378,8 +381,9 @@ function projectedClaims(claims: {
       ),
     ),
   ];
+  const tenantRoles = claims.roles.filter((role) => role !== 'SYSTEM_ADMIN');
   const organizationRoles = organizationIds.flatMap((organizationId) =>
-    claims.roles.map((role) => `${organizationId}:${role}`),
+    tenantRoles.map((role) => `${organizationId}:${role}`),
   );
   return { organizationIds, organizationRoles };
 }

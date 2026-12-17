@@ -1,6 +1,12 @@
 import 'reflect-metadata';
 import { Test } from '@nestjs/testing';
-import { EventConsumer, OutboxPurgeScheduler, OutboxRelay } from '@rasta/nest-common';
+import {
+  EventConsumer,
+  OutboxPurgeScheduler,
+  OutboxRelay,
+  parseOrganizationRoles,
+  rolesForRequest,
+} from '@rasta/nest-common';
 import { ORDER_OBLIGATION_TYPE } from './access/access';
 import { AppModule } from './app.module';
 import { loadEconomicEnv } from './config/env';
@@ -15,7 +21,9 @@ import { PrismaService } from './prisma/prisma.service';
 import { SourceFactsClient } from './provenance/source-facts.client';
 import { RewardService } from './reward/reward.service';
 import { EnvValidationError } from '@rasta/config';
+import { apiTokenVerifier, bearer, platformAdmin } from '../test/api-helpers';
 import { ECONOMIC_TEST_SOURCE, provinceJson } from '../test/province';
+import { SOURCE_FACTS } from './tokens';
 import { TransactionService } from './transaction/transaction.service';
 import { LedgerBalanceAudit } from './wallet/balance-audit';
 
@@ -55,6 +63,7 @@ describe('provincial economic startup', () => {
       urls: legacyUrls,
       orders: false,
     },
+    { profile: provinceJson('rewards'), urls: legacyUrls, orders: false },
     { profile: parts, urls: {}, orders: true },
     { profile: parts, urls: legacyUrls, orders: true },
   ])('excludes inbound workers for $profile with $urls', async ({ profile, urls, orders }) => {
@@ -100,16 +109,27 @@ describe('provincial economic startup', () => {
     const app = moduleRef.createNestApplication();
     try {
       await app.init();
+      expect(app.get(SOURCE_FACTS)).toBeNull();
       for (const token of [
         SettlementAuthorityConsumer,
         StatementSettlementConsumer,
         RewardTriggerConsumer,
       ]) {
-        expect(() => app.get(token)).toThrow(/could not find/i);
+        // An excluded factory resolves to null, so Nest has no worker to initialize.
+        expect(app.get(token)).toBeNull();
       }
       expect(relayStart).toHaveBeenCalledTimes(1);
       const transactions = app.get(TransactionService);
       expect(transactions.isSimulated()).toBe(true);
+      expect(() => transactions.assertCreationEnabled('PROCUREMENT_ORDER', null)).toThrow(
+        expect.objectContaining({ code: 'FORBIDDEN' }),
+      );
+      const rewards = app.get(RewardService);
+      expect(rewards.moduleEnabled).toBe(env.RASTA_PROVINCE_PROFILE.modules.includes('rewards'));
+      expect(rewards.grantsEnabled).toBe(false);
+      expect(() => rewards.assertAwardsAvailable()).toThrow(
+        expect.objectContaining({ code: 'FORBIDDEN' }),
+      );
       const createOrder = (): void =>
         transactions.assertCreationEnabled(ORDER_OBLIGATION_TYPE, null);
       if (orders) expect(createOrder).not.toThrow();
@@ -122,5 +142,26 @@ describe('provincial economic startup', () => {
     expect(obligation).not.toHaveBeenCalled();
     expect(grant).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
+  });
+});
+
+describe('economic API membership fixtures', () => {
+  const tenant = 'ORG-ADMIN';
+  const verifier = apiTokenVerifier(loadEconomicEnv(ECONOMIC_TEST_SOURCE));
+
+  it('gives the platform actor a separate membership without financial tenant roles', async () => {
+    const claims = await verifier.verifyUserToken(platformAdmin(tenant));
+    const parsed = parseOrganizationRoles(claims.organizationRoles);
+    expect(parsed.dropped).toBe(0);
+    expect(parsed.byOrganization.get(tenant)).toEqual(['DRIVER']);
+    expect(parsed.byOrganization.has('ORG-OTHER')).toBe(false);
+    expect(rolesForRequest(tenant, parsed, claims.roles)).toEqual(['DRIVER', 'SYSTEM_ADMIN']);
+  });
+
+  it('leaves a realm-only bearer without any tenant role', async () => {
+    const token = bearer({ sub: 'global', organizationId: tenant, roles: ['SYSTEM_ADMIN'] });
+    const claims = await verifier.verifyUserToken(token);
+    expect(claims.organizationRoles).toEqual([]);
+    expect(parseOrganizationRoles(claims.organizationRoles).byOrganization.has(tenant)).toBe(false);
   });
 });

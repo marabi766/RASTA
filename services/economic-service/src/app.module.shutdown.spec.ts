@@ -30,6 +30,7 @@ import { SettlementAuthorityConsumer } from './consumers/settlement-authority.co
 import { StatementSettlementConsumer } from './consumers/statement-settlement.consumer';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from './payment/payment-reconciliation.sweeper';
+import { SourceFactsClient } from './provenance/source-facts.client';
 import { RewardService } from './reward/reward.service';
 import type { TransactionRowLike } from './shared/views';
 import { ENV, LOGGER, SOURCE_FACTS } from './tokens';
@@ -329,7 +330,21 @@ describe('province order access and worker lifecycle', () => {
           );
         }
         expect(module.get(RewardTriggerConsumer)).toBeNull();
-        if (!Object.keys(owners).length) expect(module.get(SOURCE_FACTS)).toBeNull();
+        if (Object.keys(owners).length) {
+          expect(module.get(SOURCE_FACTS)).toBeInstanceOf(SourceFactsClient);
+        } else {
+          expect(module.get(SOURCE_FACTS)).toBeNull();
+        }
+        for (const [token, group] of [
+          [SettlementAuthorityConsumer, approval],
+          [StatementSettlementConsumer, statement],
+        ] as const) {
+          if (groups.some((selected) => selected.groupId === group.groupId)) {
+            expect(module.get(token)).toBeInstanceOf(token);
+          } else {
+            expect(module.get(token)).toBeNull();
+          }
+        }
         const parts = [provinceJson('parts'), PURCHASING_PROVINCE, TEST_PROVINCE].includes(profile);
         await checkOrderAccess(app, env, reads, parts);
       } finally {
@@ -359,6 +374,9 @@ describe('AppModule shutdown wiring (D-052)', () => {
       OutboxRelay,
       OutboxPurgeScheduler,
       PaymentReconciliationSweeper,
+      SettlementAuthorityConsumer,
+      StatementSettlementConsumer,
+      RewardTriggerConsumer,
       LedgerBalanceAudit,
       EconomicGaugeSampler,
       // Closed last, after the drain, by the same deadline (D-052 phase 4b):
@@ -392,6 +410,9 @@ describe('Worker deadlines (D-052)', () => {
 
     expect(stops.size).toBe(inject.length - 1);
     expect(stops.get(PaymentReconciliationSweeper)).toHaveLength(1);
+    expect(stops.get(SettlementAuthorityConsumer)).toHaveLength(1);
+    expect(stops.get(StatementSettlementConsumer)).toHaveLength(1);
+    expect(stops.get(RewardTriggerConsumer)).toHaveLength(1);
     const deadlines = new Set([...stops.values()].map((calls) => calls[0]?.deadlineAt));
     expect(deadlines.size).toBe(1);
     const [deadlineAt] = [...deadlines];
