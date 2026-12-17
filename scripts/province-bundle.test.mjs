@@ -29,7 +29,11 @@ const routeCode = 'throw Error("must not load route");';
 /** @param {string[]} modules @returns {Record<string, string>} */
 function appPathsFor(modules) {
   /** @type {Record<string, string>} */
-  const paths = {};
+  const paths = {
+    '/login/page': 'app/login/page.js',
+    '/auth/login/route': 'app/auth/login/route.js',
+    '/auth/callback/route': 'app/auth/callback/route.js',
+  };
   if (modules.includes('parts')) paths['/orders/page'] = ordersPage;
   if (modules.includes('procurement')) paths['/procurement/demands/page'] = demandsPage;
   return paths;
@@ -532,14 +536,11 @@ for (const [app, dependency] of [
   }
 }
 
-for (const { module, route } of [
-  { module: 'parts', route: '/orders/page' },
-  { module: 'procurement', route: '/procurement/demands/page' },
-]) {
-  for (const modules of [[module], ['parts', 'procurement', 'rfq']]) {
+for (const modules of [['parts'], ['procurement'], ['parts', 'procurement', 'rfq']]) {
+  for (const route of Object.keys(appPathsFor(modules))) {
     test(`${modules.join('+')} rejects a pinned manifest missing ${route}`, (t) => {
       const { pack, output } = fixture(t, modules, (build) => {
-        // Keep the compiled page and a valid nonempty manifest before measuring the pin.
+        // Keep the compiled file and remove only its manifest entry before measuring the pin.
         const paths = appPathsFor(modules);
         delete paths[route];
         const discovery = 'app/procurement/discovery/page.js';
@@ -557,8 +558,11 @@ for (const { module, route } of [
 }
 
 /** @param {unknown} target @returns {string} */
-function withSecondRoute(target) {
-  return JSON.stringify({ '/orders/page': ordersPage, '/procurement/demands/page': target });
+function withDemandsTarget(target) {
+  return JSON.stringify({
+    ...appPathsFor(['parts', 'procurement']),
+    '/procurement/demands/page': target,
+  });
 }
 
 /** @type {[string, string | ((manifest: string) => void)][]} */
@@ -575,20 +579,23 @@ const invalidAppPaths = [
     'linked parent outside server',
     (path) => {
       symlinkSync('../static', join(dirname(path), 'linked'));
-      put(path, withSecondRoute('linked/fixture.js'));
+      put(path, withDemandsTarget('linked/fixture.js'));
     },
   ],
   ['malformed JSON', '{'],
   ['null', 'null'],
   ['array', JSON.stringify([ordersPage])],
   ['empty object', '{}'],
-  ['invalid route key', JSON.stringify({ '': ordersPage })],
-  ['non-string target', withSecondRoute([ordersPage])],
-  ['blank target', withSecondRoute(' ')],
-  ['missing target', withSecondRoute('app/procurement/demands/missing.js')],
-  ['directory target', withSecondRoute('app/orders')],
-  ['absolute target', withSecondRoute('/' + ordersPage)],
-  ['escaping target', withSecondRoute('../static/fixture.js')],
+  [
+    'invalid route key',
+    JSON.stringify({ ...appPathsFor(['parts', 'procurement']), '': ordersPage }),
+  ],
+  ['non-string target', withDemandsTarget([ordersPage])],
+  ['blank target', withDemandsTarget(' ')],
+  ['missing target', withDemandsTarget('app/procurement/demands/missing.js')],
+  ['directory target', withDemandsTarget('app/orders')],
+  ['absolute target', withDemandsTarget('/' + ordersPage)],
+  ['escaping target', withDemandsTarget('../static/fixture.js')],
 ];
 
 for (const [problem, change] of invalidAppPaths) {
