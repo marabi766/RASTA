@@ -115,7 +115,7 @@ describe('supplier offer pages', () => {
     await expect(list(query)).resolves.toMatchObject({ items: [{ id: low.id }], nextCursor: null });
   });
 
-  it('applies literal product search in the tenant query including anchor and lookahead', async () => {
+  it('scopes exact offer ID and literal product search together including anchor and lookahead', async () => {
     const { findMany, list } = fixture(2);
     await list({ q: '  A%_\\B  ', status: 'DRAFT', cursor: offer(2).id, limit: '1' });
     const match = { contains: 'A\\%\\_\\\\B', mode: 'insensitive' };
@@ -123,7 +123,8 @@ describe('supplier offer pages', () => {
       where: {
         organizationId: 'ORG_A',
         status: 'DRAFT',
-        product: { status: 'ACTIVE', OR: [{ name: match }, { sku: match }] },
+        product: { status: 'ACTIVE' },
+        OR: [{ id: 'A%_\\B' }, { product: { OR: [{ name: match }, { sku: match }] } }],
         id: { lte: offer(2).id },
       },
       include: { product: { select: { id: true, status: true, name: true, sku: true } } },

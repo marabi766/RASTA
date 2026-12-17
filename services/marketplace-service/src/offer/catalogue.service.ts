@@ -803,7 +803,11 @@ export class CatalogueService {
         ...(lowStock && {
           availableQuantity: { lt: this.prisma.client.offer.fields.minimumQuantity },
         }),
-        ...(match && { product: { status: 'ACTIVE', OR: [{ name: match }, { sku: match }] } }),
+        ...(q &&
+          match && {
+            product: { status: 'ACTIVE' },
+            OR: [{ id: q }, { product: { OR: [{ name: match }, { sku: match }] } }],
+          }),
         ...(cursor && { id: { lte: cursor } }),
       },
       include: { product: { select: { id: true, status: true, name: true, sku: true } } },

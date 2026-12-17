@@ -172,7 +172,8 @@ export class OfferController {
       'Offers in the calling organization, descending by ID. Omit status for all states. ' +
       'LOW_STOCK selects published offers with available quantity below their minimum, including zero, before pagination. ' +
       'Optional products lists active catalogue entries referenced on this page, keyed by productId. ' +
-      'Optional q (1–200 trimmed characters) matches a literal substring of active product name or SKU, ignoring case. ' +
+      'Optional q (1–200 trimmed characters) searches offers for active products by exact, case-sensitive offer ID ' +
+      'or a case-insensitive literal substring of the product name or SKU. ' +
       'Pass nextCursor as cursor with the same status and q. Restart when either filter changes. ' +
       'A null nextCursor ends the list.',
   })
