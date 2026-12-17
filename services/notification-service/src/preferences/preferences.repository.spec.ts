@@ -71,7 +71,9 @@ function harness(
     $executeRaw: jest.fn(async () => 1),
     notificationPreference: {
       findMany: jest.fn(async (query: Selection) =>
-        preferences.filter((row) => selected(row, query)),
+        preferences
+          .filter((row) => selected(row, query))
+          .map((row): Stored => ({ ...ACTOR, ...row })),
       ),
       deleteMany: jest.fn(async (query: Selection) => {
         const matches = preferences.filter((row) => selected(row, query));
@@ -157,6 +159,66 @@ const input = (overrides: Partial<PreferenceInput>): PreferenceInput =>
     enabled: false,
     ...overrides,
   }) as PreferenceInput;
+
+describe('editable preference rows', () => {
+  const global = { scope: 'GLOBAL', scopeKey: null, channel: 'EMAIL', enabled: false } as const;
+  const category = { ...global, scope: 'CATEGORY', scopeKey: 'EXPIRY' } as const;
+  const rule = { ...global, scope: 'RULE', scopeKey: 'inspection.expiring' } as const;
+
+  it('selects both owner fields for both reads and exposes only the preference fields', async () => {
+    const preferences = [category, global, rule];
+    const h = harness({ preferences });
+    await expect(h.repository.listOwn(ACTOR, ACTIVE_KEYS)).resolves.toStrictEqual(preferences);
+    await h.repository.replaceOwn(ACTOR, preferences, ACTIVE_KEYS, NOW);
+
+    const { findMany, deleteMany, createMany } = h.tx.notificationPreference;
+    expect(findMany).toHaveBeenCalledTimes(2);
+    for (const [query] of findMany.mock.calls) {
+      expect(query).toMatchObject({
+        where: ACTOR,
+        select: { organizationId: true, userId: true },
+      });
+    }
+    expect(deleteMany).not.toHaveBeenCalled();
+    expect(createMany).not.toHaveBeenCalled();
+    expect(h.enqueued).toEqual([]);
+  });
+
+  describe.each([
+    ['another organization', { ...ACTOR, ...rule, organizationId: 'ORG_B' }],
+    ['another user', { ...ACTOR, ...rule, userId: 'USR_2' }],
+    ['missing organization', { ...rule, userId: ACTOR.userId }],
+    ['missing user', { ...rule, organizationId: ACTOR.organizationId }],
+    ['unknown scope', { ...ACTOR, ...rule, scope: 'UNKNOWN' }],
+    ['keyed global', { ...ACTOR, ...rule, scope: 'GLOBAL' }],
+    ['unknown category', { ...ACTOR, ...category, scopeKey: 'UNKNOWN' }],
+    ['missing rule key', { ...ACTOR, ...rule, scopeKey: null }],
+    ['paused rule', { ...ACTOR, ...rule, scopeKey: 'insurance.expiring' }],
+  ] as const)('rejects a mixed result with %s', (_label, unexpected) => {
+    it.each([
+      ['list', undefined],
+      ['replace', [category]],
+      ['clear', []],
+      ['replay of the visible fields', [global, rule]],
+    ] as const)('fails before disclosure, writes or audit on %s', async (_operation, next) => {
+      const h = harness({ preferences: [global, rule] });
+      const { findMany, deleteMany, createMany } = h.tx.notificationPreference;
+      findMany.mockResolvedValueOnce([{ ...ACTOR, ...global }, unexpected]);
+      const result =
+        next === undefined
+          ? h.repository.listOwn(ACTOR, ACTIVE_KEYS)
+          : h.repository.replaceOwn(ACTOR, next, ACTIVE_KEYS, NOW);
+
+      await expect(result).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Unexpected preference row',
+      });
+      expect(deleteMany).not.toHaveBeenCalled();
+      expect(createMany).not.toHaveBeenCalled();
+      expect(h.enqueued).toEqual([]);
+    });
+  });
+});
 
 describe('replaceOwn — audit', () => {
   it.each(['delete', 'insert'] as const)(
