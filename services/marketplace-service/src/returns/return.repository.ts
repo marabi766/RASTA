@@ -161,18 +161,18 @@ export class ReturnRepository {
   }
 
   /**
-   * Lock the buyer's request, pinning its tenant when already known from a party read.
+   * Pin the known buyer, or the signed supplier when inventory reserves a dispatch.
    * The caller checks visibility and the acting party before writing.
    */
   async lockRequest(
     tx: ExtendedPrismaClient,
     id: string,
-    organizationId?: string,
+    tenant?: string | Pick<LockedReturnRow, 'supplierOrganizationId'>,
   ): Promise<LockedReturnRow | null> {
-    const scope =
-      organizationId === undefined
-        ? Prisma.empty
-        : Prisma.sql`AND organization_id = ${organizationId}`;
+    let scope = Prisma.empty;
+    if (typeof tenant === 'string') scope = Prisma.sql`AND organization_id = ${tenant}`;
+    else if (tenant)
+      scope = Prisma.sql`AND supplier_organization_id = ${tenant.supplierOrganizationId}`;
     const rows = await runUnscoped(
       'a return request names two organizations and its supplier decides it; the party check follows in access',
       () => tx.$queryRaw<RawLockedReturn[]>`
@@ -203,7 +203,7 @@ export class ReturnRepository {
     };
   }
 
-  /** Capture the original filing under the request lock before a decision or release. */
+  /** Capture the original filing under the request lock before a decision, reservation or release. */
   async snapshotForDecision(
     tx: ExtendedPrismaClient,
     locked: LockedReturnRow,
@@ -280,7 +280,16 @@ export class ReturnRepository {
       'the supplier’s inventory reserves the dispatch of a request locked above under its version',
       () =>
         tx.returnRequest.updateMany({
-          where: { id: locked.id, version: locked.version, dispatchReservedAt: null },
+          where: {
+            id: locked.id,
+            organizationId: locked.organizationId,
+            supplierOrganizationId: locked.supplierOrganizationId,
+            orderId: locked.orderId,
+            status: locked.status,
+            version: locked.version,
+            dispatchReservationId: null,
+            dispatchReservedAt: null,
+          },
           data: {
             dispatchReservationId: data.reservationId,
             dispatchReservedAt: data.at,

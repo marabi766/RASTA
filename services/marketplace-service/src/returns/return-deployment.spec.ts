@@ -1,11 +1,11 @@
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
 import type { MarketplaceEnv } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
-import type { PrismaService } from '../prisma/prisma.service';
+import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { DISPATCH_SOURCE_CALLER, ReturnDispatchSourceService } from './dispatch-source';
 import { ReturnController } from './return.controller';
-import type { ReturnRepository, ReturnRequestRow } from './return.repository';
+import { ReturnRepository, type ReturnRequestRow } from './return.repository';
 import { ReturnService } from './return.service';
 
 const id = 'return';
@@ -87,9 +87,12 @@ function fixture(
     dispatchReservedBy: reserved ? DISPATCH_SOURCE_CALLER : null,
     dispatchReservedCorrelationId: reserved ? 'correlation' : null,
   };
+  let pendingReservation: ReturnRequestRow | undefined;
   const commit = jest.fn();
   const transaction = jest.fn(async (work: (tx: object) => Promise<unknown>) => {
+    pendingReservation = undefined;
     const result = await work({});
+    if (pendingReservation) Object.assign(row, pendingReservation);
     commit();
     return result;
   });
@@ -101,7 +104,24 @@ function fixture(
     snapshotForDecision: jest.fn().mockResolvedValue(row),
     findReturnParties: jest.fn().mockResolvedValue(row),
     lockRequest: jest.fn().mockResolvedValue(row),
-    reserveDispatch: jest.fn().mockResolvedValue(true),
+    reserveDispatch: jest.fn(
+      (
+        _tx: unknown,
+        _locked: unknown,
+        data: Parameters<ReturnRepository['reserveDispatch']>[2],
+      ) => {
+        pendingReservation = {
+          ...row,
+          dispatchReservationId: data.reservationId,
+          dispatchReservedAt: data.at,
+          dispatchReservedBy: data.by,
+          dispatchReservedCorrelationId: data.correlationId,
+          updatedAt: data.at,
+        };
+        findWithLines.mockResolvedValueOnce(reread(pendingReservation));
+        return true;
+      },
+    ),
     releaseDispatch: jest.fn(async (_tx: unknown, _locked: unknown, { at }: { at: Date }) => {
       findWithLines.mockResolvedValueOnce(
         reread({
@@ -263,6 +283,163 @@ describe('return decision verification', () => {
   });
 });
 
+describe('return dispatch source verification', () => {
+  it('pins the supplier in the lock and both parties in the conditional write', async () => {
+    const { row } = fixture(selected);
+    const $queryRaw = jest.fn().mockResolvedValue([]);
+    const updateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const tx = { $queryRaw, returnRequest: { updateMany } } as unknown as ExtendedPrismaClient;
+    const repository = new ReturnRepository({} as PrismaService);
+    await as(inventory, async () => {
+      await repository.lockRequest(tx, id, { supplierOrganizationId: supplier });
+      expect($queryRaw).toHaveBeenCalledWith(
+        expect.anything(),
+        id,
+        expect.objectContaining({ sql: 'AND supplier_organization_id = ?', values: [supplier] }),
+      );
+      await repository.reserveDispatch(
+        tx,
+        { ...row, status: 'AUTHORIZED' },
+        {
+          reservationId: 'reservation',
+          at: now,
+          by: DISPATCH_SOURCE_CALLER,
+          correlationId: 'correlation',
+        },
+      );
+      expect(updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            id,
+            organizationId: buyer,
+            supplierOrganizationId: supplier,
+            orderId: row.orderId,
+            status: 'AUTHORIZED',
+            version: row.version,
+            dispatchReservedAt: null,
+            dispatchReservationId: null,
+          },
+        }),
+      );
+    });
+  });
+
+  it.each([
+    { dispatchReservedBy: 'other' },
+    { dispatchReservationId: null },
+    { dispatchReservedAt: null },
+    { dispatchReservedCorrelationId: null },
+  ])('refuses inconsistent reservation metadata %j before writing', async (patch) => {
+    const { source, repo, row, commit } = fixture(selected, 'AUTHORIZED', true);
+    Object.assign(row, patch);
+    await as(inventory, async () => {
+      await expect(source.read(id)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      await expect(source.reserve(id)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    });
+    expect(repo.reserveDispatch).not.toHaveBeenCalled();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it.each([{ id: 'other' }, { supplierOrganizationId: 'other' }])(
+    'hides a substituted read or lock %j before reserving',
+    async (patch) => {
+      const { source, repo, row, commit } = fixture(selected);
+      repo.findWithLines.mockResolvedValueOnce({ ...row, ...patch });
+      repo.lockRequest.mockResolvedValueOnce({ ...row, ...patch });
+      await as(inventory, async () => {
+        await expect(source.read(id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        await expect(source.reserve(id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      });
+      expect(repo.snapshotForDecision).not.toHaveBeenCalled();
+      expect(repo.reserveDispatch).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([null, { organizationId: 'other' }, { returnRequestId: 'other' }])(
+    'refuses a read and a locked filing with missing or crossed lines %#',
+    async (patch) => {
+      const { source, repo, row } = fixture(selected);
+      row.lines = patch ? row.lines.map((line) => ({ ...line, ...patch })) : [];
+      await as(inventory, async () => {
+        await expect(source.read(id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        await expect(source.reserve(id)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      });
+      expect(repo.reserveDispatch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses a filing outside the locked order before writing', async () => {
+    const { source, repo, row } = fixture(selected);
+    repo.snapshotForDecision.mockResolvedValueOnce({ ...row, orderId: 'other' });
+    await expect(as(inventory, () => source.reserve(id))).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(repo.reserveDispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null,
+    { id: 'other' },
+    { supplierOrganizationId: 'other' },
+    { organizationId: 'other' },
+    { orderId: 'other' },
+    { status: 'CANCELLED' },
+    { version: 3 },
+    { reason: 'foreign private reason' },
+    { dispatchReservationId: 'other' },
+    { dispatchReservedAt: new Date(0) },
+    { dispatchReservedBy: 'other' },
+    { dispatchReservedCorrelationId: 'other' },
+    { updatedAt: new Date(0) },
+  ])('aborts a new reservation on a missing or substituted reread %j', async (patch) => {
+    const { source, repo, row, reread, commit } = fixture(selected);
+    reread.mockImplementationOnce((after) => patch && { ...after, ...patch });
+    const attempt = () => as(inventory, () => source.reserve(id));
+    await expect(attempt()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Return dispatch reservation could not be verified',
+    });
+    expect(repo.reserveDispatch).toHaveBeenCalledTimes(1);
+    expect(repo.findWithLines).toHaveBeenCalledWith(id, expect.anything(), buyer);
+    expect(commit).not.toHaveBeenCalled();
+    expect(row.dispatchReservationId).toBeNull();
+    const retry = await attempt();
+    expect(retry.dispatchReservationId).toEqual(expect.any(String));
+    expect(retry).not.toHaveProperty('reason');
+    expect(commit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { dispatchReservationId: 'other' },
+    { dispatchReservedAt: null },
+    { supplierOrganizationId: 'other' },
+    { status: 'IN_TRANSIT' },
+  ])('rejects a substituted existing reservation %j without rewriting it', async (patch) => {
+    const { source, repo, row, commit } = fixture(selected, 'AUTHORIZED', true);
+    repo.findWithLines.mockResolvedValueOnce({ ...row, ...patch });
+    const attempt = () => as(inventory, () => source.reserve(id));
+    await expect(attempt()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(commit).not.toHaveBeenCalled();
+    await expect(attempt()).resolves.toMatchObject({ dispatchReservationId: 'reservation' });
+    expect(repo.reserveDispatch).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('rejects replaced goods on reread (reserved=%s)', async (reserved) => {
+    const { source, repo, row, reread, commit } = fixture(selected, 'AUTHORIZED', reserved);
+    const changed = (after: ReturnRequestRow) => ({
+      ...after,
+      lines: after.lines.map((line) => ({ ...line, quantity: line.quantity + 1 })),
+    });
+    if (reserved) repo.findWithLines.mockResolvedValueOnce(changed(row));
+    else reread.mockImplementationOnce(changed);
+    await expect(as(inventory, () => source.reserve(id))).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
+    expect(commit).not.toHaveBeenCalled();
+  });
+});
+
 describe('return dispatch deployment selection', () => {
   it.each([undefined, '{', parts])(
     'blocks source reads, reservations and reconciliation including replay for %p',
@@ -327,24 +504,22 @@ describe('return dispatch deployment selection', () => {
   });
 
   it('requires the inventory caller and supplier scope and reuses the same reservation on retry', async () => {
-    const { source, repo, row } = fixture(selected);
+    const { source, repo } = fixture(selected);
     await expect(as({}, () => source.reserve(id))).rejects.toMatchObject({ code: 'FORBIDDEN' });
     await as({ ...inventory, organizationId: buyer }, async () => {
       await expect(source.read(id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
       await expect(source.reserve(id)).rejects.toMatchObject({ code: 'NOT_FOUND' });
     });
-    repo.reserveDispatch.mockImplementation(
-      (_tx, _locked, reservation: { reservationId: string; at: Date }) => {
-        row.dispatchReservedAt = reservation.at;
-        row.dispatchReservationId = reservation.reservationId;
-        return true;
-      },
-    );
     await as(inventory, async () => {
       await expect(source.read(id)).resolves.toMatchObject({ dispatchReservationId: null });
       const first = await source.reserve(id);
       expect(first.dispatchReservationId).toBeTruthy();
-      await expect(source.reserve(id)).resolves.toEqual(first);
+      await expect(
+        as({ ...inventory, correlationId: 'retry' }, () => source.reserve(id)),
+      ).resolves.toEqual(first);
+      expect(repo.lockRequest).toHaveBeenCalledWith(expect.anything(), id, {
+        supplierOrganizationId: supplier,
+      });
     });
     expect(repo.reserveDispatch).toHaveBeenCalledTimes(1);
   });
