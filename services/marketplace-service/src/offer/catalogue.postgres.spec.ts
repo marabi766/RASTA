@@ -13,19 +13,21 @@ postgresTest(
       await prisma.onModuleInit();
       const { catalogue } = wire(prisma);
       const seller = { organizationId: supplier, roles: ['SUPPLIER'] };
-      const product = await asActor(seller, () =>
-        catalogue.createProduct({
-          sku: id('OIL'),
-          name: 'فیلتر روغن',
-          category: 'PARTS',
-          kind: 'GOOD',
-          unit: 'عدد',
-        }),
-      );
-      const publish = (organizationId: string, availableQuantity: number) =>
+      const createProduct = (sku: string) =>
+        asActor(seller, () =>
+          catalogue.createProduct({
+            sku,
+            name: 'فیلتر روغن',
+            category: 'PARTS',
+            kind: 'GOOD',
+            unit: 'عدد',
+          }),
+        );
+      const product = await createProduct(id('OIL'));
+      const publish = (organizationId: string, availableQuantity: number, productId = product.id) =>
         asActor({ ...seller, organizationId }, () =>
           catalogue.createOffer({
-            productId: product.id,
+            productId,
             unitPriceMinor: '250000',
             currency: 'IRR',
             availableQuantity,
@@ -72,6 +74,32 @@ postgresTest(
           nextCursor: null,
         });
         await expect(read(q, lowStock)).resolves.toMatchObject({ items: [low], nextCursor: null });
+      }
+
+      const published = await publish(supplier, 3);
+      const otherProduct = await createProduct(id('FILTER'));
+      const differentSku = await publish(supplier, 3, otherProduct.id);
+      for (const offer of [first, last, foreign, differentSku]) {
+        await asActor({ ...seller, organizationId: offer.supplierOrganizationId }, () =>
+          catalogue.updateOffer(offer.id, { status: 'SUSPENDED' }),
+        );
+      }
+      const suspended = { status: 'SUSPENDED' };
+      const sku = product.sku.toLowerCase();
+      await expect(read(sku, suspended)).resolves.toMatchObject({
+        items: [{ id: first.id, ...suspended, supplierOrganizationId: supplier }],
+        products: [{ sku: product.sku }],
+        nextCursor: first.id,
+      });
+      await expect(read(sku, { ...suspended, cursor: first.id })).resolves.toMatchObject({
+        items: [{ id: last.id, ...suspended, supplierOrganizationId: supplier }],
+        nextCursor: null,
+      });
+      await expect(read(sku + '-other', suspended)).resolves.toEqual(empty);
+      for (const cursor of [foreign.id, published.id, differentSku.id]) {
+        await expect(read(sku, { ...suspended, cursor })).rejects.toMatchObject({
+          code: 'VALIDATION_FAILED',
+        });
       }
     } finally {
       try {

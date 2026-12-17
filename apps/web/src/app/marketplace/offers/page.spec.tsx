@@ -50,6 +50,7 @@ const published: SellerOffer = {
   status: 'PUBLISHED',
   availableQuantity: 0,
 };
+const suspended: SellerOffer = { ...draft, id: 'OFR_2', status: 'SUSPENDED' };
 
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -365,6 +366,56 @@ it.each([
   expect(html).toContain('عبارت جست‌وجوی پیشنهادها معتبر نیست');
   expect(fetch).not.toHaveBeenCalled();
 });
+
+it('pages suspended offers by SKU without exposing write controls', async () => {
+  const query = { status: 'SUSPENDED', offerQ: 'PAD' };
+  const next = { ...suspended, id: 'OFR_1' };
+  const products = [{ id: suspended.productId, status: 'ACTIVE', sku: 'PAD-1', name: 'لنت' }];
+  const calls = jest.mocked(fetch);
+  for (const page of [
+    { items: [suspended], products, nextCursor: suspended.id },
+    { items: [next], products, nextCursor: null },
+  ]) {
+    calls
+      .mockResolvedValueOnce(response(page))
+      .mockResolvedValueOnce(response({ simulated: true }));
+  }
+  const first = await renderPage(session, boundQuery(session, query));
+  const last = await renderPage(session, linkParams(first.html, 'صفحهٔ بعد'));
+  expect(first.html).toContain(suspended.id);
+  expect(last.html).toContain(next.id);
+  expect(last.html).not.toContain(suspended.id);
+  for (const { html } of [first, last]) {
+    expect(html).toContain('PAD-1');
+    expect(html).toContain('فقط برای مشاهده');
+    expect(html).toContain('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳');
+    expect(html).not.toMatch(/پیشنهاد جدید|ویرایش پیشنهاد|انتشار پیش‌نویس|name="baseline"/);
+    expect(linkParams(html, 'تعلیق‌شده')).toEqual(boundQuery(session, query));
+  }
+  expect(linkParams(last.html, 'صفحهٔ نخست')).toEqual(boundQuery(session, query));
+  expect(linkParams(last.html, 'پاک کردن جست‌وجو')).toEqual(
+    boundQuery(session, { status: query.status }),
+  );
+  expect(calls.mock.calls.map(([url]) => String(url))).toEqual([
+    'http://gateway.test/v1/offers?status=SUSPENDED&q=PAD',
+    'http://gateway.test/v1/wallets/provider/disclosure',
+    'http://gateway.test/v1/offers?status=SUSPENDED&q=PAD&cursor=OFR_2',
+    'http://gateway.test/v1/wallets/provider/disclosure',
+  ]);
+});
+
+it.each([draft, published, { ...suspended, id: 'OFR_FOREIGN', supplierOrganizationId: 'ORG_B' }])(
+  'refuses a suspended page contaminated by $id',
+  async (row) => {
+    jest
+      .mocked(fetch)
+      .mockResolvedValueOnce(response({ items: [suspended, row], nextCursor: null }));
+    const { html } = await renderPage(session, boundQuery(session, { status: 'SUSPENDED' }));
+    expect(html).toContain('CONTRACT_MISMATCH');
+    expect(html).not.toMatch(/OFR_|PRD_|<table/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  },
+);
 
 it('keeps the published low-stock worklist and product search across pages', async () => {
   const query = { status: 'LOW_STOCK', offerQ: 'OIL' };
@@ -708,6 +759,17 @@ function formFor(offer: SellerOffer | null = null): FormData {
 describe('seller writes', () => {
   beforeEach(() => {
     jest.mocked(currentSession).mockResolvedValue(session);
+  });
+
+  it('refuses edits and publication even with a signed suspended offer', async () => {
+    const edit = formFor(suspended);
+    edit.set('availableQuantity', '1');
+    const publish = signedForm(suspended);
+    publish.set('publish', 'yes');
+    for (const form of [edit, publish, withdrawalFor(suspended)]) {
+      await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'FORBIDDEN' });
+    }
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('refuses withdrawal after a supplier switch or a failed CSRF check', async () => {

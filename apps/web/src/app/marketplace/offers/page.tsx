@@ -258,6 +258,9 @@ function OffersTable({
                 )}
               </td>
               <td className="p-3 align-top">
+                {offer.status === 'SUSPENDED' && (
+                  <span className="text-sm text-content-muted">فقط برای مشاهده</span>
+                )}
                 {(offer.status === 'DRAFT' || offer.status === 'PUBLISHED') && (
                   <details>
                     <summary className="cursor-pointer text-accent-on-surface">
@@ -324,7 +327,7 @@ export default async function SellerOffersPage({
           وضعیت فعلی پیشنهاد را در فهرست بررسی کنید.
         </Alert>
       )}
-      {result.kind === 'OK' && (
+      {result.kind === 'OK' && status !== 'SUSPENDED' && (
         <Section headingId="seller-offer-create" title="پیشنهاد جدید">
           <p className="text-sm">
             پیش‌نویس برای خریداران نمایش داده نمی‌شود. می‌توانید بعداً آن را از فهرست پیشنهادها
