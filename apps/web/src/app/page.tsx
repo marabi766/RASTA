@@ -46,8 +46,10 @@ const HOME_SHORTCUT_LIMIT = 6;
 const BUYER_RECEIPTS = 'buyer-receipts';
 const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
 const SUPPLIER_DISPATCHES = 'supplier-dispatches';
+const SELLER_LOW_STOCK = 'seller-low-stock';
 const ORGANIZATION_WORK = [
-  '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES, SELLER_OFFERS,
+  '/marketplace', '/orders', BUYER_RECEIPTS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
+  SELLER_OFFERS, SELLER_LOW_STOCK,
   '/procurement/demands', AGGREGATIONS, BUYER_RFQS, SUPPLIER_INVITATIONS,
   '/suppliers', '/inventory', INCOMING_SHIPMENTS, '/returns',
   '/assets', '/usage', '/organizations', '/projects', '/maintenance', '/drivers', '/help',
@@ -69,6 +71,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   [SUPPLIER_CONFIRMATIONS]: 'بررسی سفارش‌های دریافتی قطعات پیش از تأیید یا رد',
   [SUPPLIER_DISPATCHES]: 'پیگیری سفارش‌های پذیرفته‌شده و ثبت ارسال قطعات',
   [SELLER_OFFERS]: 'ثبت پیشنهاد فروش و ویرایش قیمت و موجودی قطعات',
+  [SELLER_LOW_STOCK]: 'پیشنهادهای منتشرشده با موجودی کمتر از حداقل سفارش',
   '/procurement/demands': 'ثبت و پیگیری نیازهای خرید تجمیعی',
   [AGGREGATIONS]: 'پیگیری وضعیت و مهلت تجمیع نیازها',
   [BUYER_RFQS]: 'مشاهدهٔ استعلام‌های محرمانهٔ سازمان خریدار',
@@ -147,6 +150,12 @@ export default async function HomePage() {
         label: 'سفارش‌های آمادهٔ ارسال',
       });
     }
+  }
+  if (actingOrganization && seller) {
+    queues.set(SELLER_LOW_STOCK, {
+      href: pageHref(session, SELLER_OFFERS, { status: 'LOW_STOCK' }),
+      label: 'کمبود موجودی قطعات',
+    });
   }
   // Keep both confidential RFQ shortcuts reachable alongside order queues and seller tools.
   const shortcutLimit = HOME_SHORTCUT_LIMIT + (seller ? 1 : 0) + queues.size;

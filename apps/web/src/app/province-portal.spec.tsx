@@ -73,6 +73,7 @@ const purchase = ['/marketplace', '/orders'];
 const offers = '/marketplace/offers';
 const registration = '/marketplace/products/new';
 const selling = [...purchase, offers, registration];
+const lowStockQueue = '[aria-labelledby="home-shortcuts"] a[href^="/marketplace/offers?status=LOW_STOCK"]';
 const supplierQueues = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=SUPPLIER&"]';
 const confirmationQueue = `${supplierQueues}[href*="&status=FUNDS_HELD&"]`;
 const dispatchQueue = `${supplierQueues}[href*="&status=CONFIRMED&"]`;
@@ -98,6 +99,7 @@ async function portal(
   );
   const home = document.createElement('div');
   home.innerHTML = renderToStaticMarkup(await HomePage());
+  expect(home.querySelectorAll(lowStockQueue)).toHaveLength(expected.includes(offers) ? 1 : 0);
   const links = (selector: string): string[] =>
     Array.from(home.querySelectorAll(selector), (a) => a.getAttribute('href') ?? '').filter(
       journey,
@@ -297,6 +299,48 @@ it.each([
   expect(other.textContent).not.toContain('۵۰٬۰۰۰');
   const switchedHome = (await portal(switched, isBuyer ? selling : purchase)).home;
   expect(switchedHome.querySelector(selector)).toBeNull();
+});
+
+it('opens low stock only for the seller organization that issued the shortcut', async () => {
+  process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules: ['parts'] });
+  const actor = {
+    ...session(['SUPPLIER']),
+    accessToken: actingAccessToken('ORG-B', [], {
+      org_ids: ['ORG-A', 'ORG-B'],
+      org_roles: ['ORG-A:SUPPLIER', 'ORG-B:SUPPLIER'],
+    }),
+  };
+  const { home } = await portal(actor, selling);
+  const link = home.querySelector(lowStockQueue);
+  expect(link?.getAttribute('aria-label')).toBe('کمبود موجودی قطعات');
+  const href = link?.getAttribute('href') ?? '';
+  expect(href).toMatch(/^\/marketplace\/offers\?status=LOW_STOCK&ctx=[A-Za-z0-9_-]+$/);
+  expect(href).not.toContain(actor.organizationId);
+  const { searchParams } = new URL(href, 'http://portal.test');
+  const { callGateway } = await import('@/server/gateway');
+  const { default: SellerOffersPage } = await import('./marketplace/offers/page');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const gateway = jest.mocked(callGateway);
+  expect(gateway).not.toHaveBeenCalled();
+
+  async function follow(active: WebSession, path: string): Promise<string | null | undefined> {
+    mockSession = active;
+    gateway.mockClear()
+      .mockResolvedValueOnce({ data: { items: [], nextCursor: null }, correlationId: 'list' })
+      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
+    const page = await SellerOffersPage({ searchParams: Promise.resolve(Object.fromEntries(searchParams)) });
+    expect(gateway.mock.calls.map(([request]) => [request.path, request.credential.organizationId])).toEqual([
+      [path, active.organizationId],
+      ['/v1/wallets/provider/disclosure', active.organizationId],
+    ]);
+    const { children } = page.props as { children: React.ReactNode };
+    const queue = document.createElement('div');
+    queue.innerHTML = renderToStaticMarkup(children);
+    return queue.querySelector('nav[aria-label="فیلتر وضعیت پیشنهادها"] [aria-current="page"]')?.textContent;
+  }
+
+  expect(await follow(actor, '/v1/offers?status=LOW_STOCK')).toBe('کمبود موجودی');
+  expect(await follow({ ...actor, organizationId: 'ORG-B' }, '/v1/offers')).toBe('همهٔ وضعیت‌ها');
 });
 
 it('takes a supplier to its own offer editor with the provider disclosure', async () => {
@@ -508,7 +552,7 @@ it.each([
   },
   { reason: 'parts disabled', actor: session(['SUPPLIER']), modules: ['procurement'], links: [] },
 ])(
-  'hides seller tools and both home supplier queues for $reason',
+  'hides seller tools and seller queues for $reason',
   async ({ actor, modules, links }) => {
     process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId: 'sample', modules });
     const { home } = await portal(actor, links);
@@ -636,6 +680,18 @@ describe('discovery with configured procurement roles', () => {
     process.env.WEB_PROCUREMENT_DEMAND_ROLES = 'OPERATOR';
     process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES = 'FLEET_MANAGER';
     process.env.WEB_PROCUREMENT_SUPPLIER_ROLES = 'WORKSHOP';
+  });
+
+  it('keeps direct orders, grouped demands and both RFQ shortcuts alongside seller queues', async () => {
+    process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
+      provinceId: 'sample', modules: ['parts', 'procurement', 'rfq'],
+    });
+    const { home } = await portal(
+      session(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER', 'OPERATOR', 'WORKSHOP']),
+      [...selling, ...grouped, buyer, supplier],
+    );
+    expect(home.querySelectorAll(receiptQueue)).toHaveLength(1);
+    expect(home.querySelectorAll(supplierQueues)).toHaveLength(2);
   });
 
   it.each([
