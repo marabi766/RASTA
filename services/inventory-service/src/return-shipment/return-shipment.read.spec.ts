@@ -1,0 +1,176 @@
+import { runWithContext, type RequestContext } from '@rasta/nest-common';
+import { InventoryAccess } from '../access/access';
+import type { InventoryEnv } from '../config/env';
+import type { ReturnShipmentRepository, ReturnShipmentRow } from './return-shipment.repository';
+import { ReturnShipmentService } from './return-shipment.service';
+
+const id = 'RSP_00000000000000000000000001';
+const otherId = 'RSP_00000000000000000000000002';
+const destination = 'ORG-supplier';
+const sender = 'ORG-buyer';
+const destinationRole = 'SUPPLIER';
+const senderRole = 'PROCUREMENT_USER';
+const bothRoles = [destinationRole, senderRole];
+const at = new Date('2026-01-01T00:00:00Z');
+const shipment: ReturnShipmentRow = {
+  id,
+  organizationId: destination,
+  buyerOrganizationId: sender,
+  destinationWarehouseId: 'warehouse',
+  returnRequestId: 'request',
+  orderId: 'order',
+  carrierName: null,
+  carrierReference: null,
+  lineCount: 1,
+  status: 'IN_TRANSIT',
+  createdAt: at,
+  createdBy: 'dispatcher',
+  receivedAt: null,
+  inspectedAt: null,
+  inspectionNote: null,
+  inspectionReportDocumentId: null,
+  resolvedAt: null,
+  updatedAt: at,
+  version: 1,
+};
+
+function fixture(organizationId: string, roles: string[], row: ReturnShipmentRow | null) {
+  const config: Partial<InventoryEnv> = {
+    RASTA_PROVINCE_PROFILE: JSON.stringify({
+      provinceId: 'test',
+      modules: ['parts', 'inventory', 'return-shipments'],
+    }),
+    INVENTORY_OPERATOR_ROLES: [],
+    INVENTORY_READER_ROLES: [destinationRole],
+    INVENTORY_CONSIGNEE_READER_ROLES: [senderRole],
+  };
+  const env = config as InventoryEnv;
+  const context = {
+    organizationId,
+    organizationIds: [organizationId, destination, sender],
+    roles,
+    authType: 'USER',
+    userId: 'USR_1',
+    platformUserId: true,
+    requestId: 'req-test',
+    correlationId: 'corr-test',
+    startedAt: 0,
+  } as RequestContext;
+  const tx = {};
+  const readEvents = jest.fn(() => [
+    {
+      id: 'dispatch',
+      returnShipmentId: id,
+      type: 'IN_TRANSIT',
+      shipmentVersion: 1,
+      occurredAt: at,
+      recordedAt: at,
+    },
+  ]);
+  const line = {
+    id: 'item',
+    orderLineId: 'line',
+    productId: 'part',
+    expectedQuantity: 1,
+    receivedQuantity: null,
+  };
+  const repo = {
+    inSnapshot: (read: (client: typeof tx) => Promise<unknown>) => read(tx),
+    findVisible: jest.fn().mockResolvedValue(row),
+    findTracked: jest.fn().mockResolvedValue(
+      row && {
+        shipment: row,
+        get events() {
+          return readEvents();
+        },
+      },
+    ),
+    linesOf: jest.fn().mockResolvedValue(new Map([[id, [line]]])),
+    dispositionsOf: jest.fn().mockResolvedValue(new Map()),
+  };
+  const service = new ReturnShipmentService(
+    repo as unknown as ReturnShipmentRepository,
+    {} as never,
+    new InventoryAccess(env),
+    {} as never,
+    {} as never,
+    env,
+    {} as never,
+  );
+  return {
+    repo,
+    tx,
+    readEvents,
+    invoke: (method: 'get' | 'tracking') => runWithContext(context, () => service[method](id)),
+  };
+}
+
+describe.each(['get', 'tracking'] as const)('return shipment %s', (method) => {
+  it.each([
+    { reason: 'missing shipment', org: destination, roles: bothRoles, row: null },
+    {
+      reason: 'substituted shipment ID for destination',
+      org: destination,
+      roles: [destinationRole],
+      row: { ...shipment, id: otherId },
+    },
+    {
+      reason: 'substituted shipment ID for sender',
+      org: sender,
+      roles: [senderRole],
+      row: { ...shipment, id: otherId },
+    },
+    { reason: 'foreign active organization', org: 'ORG-other', roles: bothRoles, row: shipment },
+    {
+      reason: 'destination with sender grant',
+      org: destination,
+      roles: [senderRole],
+      row: shipment,
+    },
+    {
+      reason: 'sender with destination grant',
+      org: sender,
+      roles: [destinationRole],
+      row: shipment,
+    },
+  ])('hides $reason before reading details', async ({ org, roles, row }) => {
+    const readStatus = jest.fn(() => shipment.status);
+    const guarded = row && Object.defineProperty({ ...row }, 'status', { get: readStatus });
+    const { invoke, repo, readEvents } = fixture(org, roles, guarded);
+    await expect(invoke(method)).rejects.toMatchObject({
+      status: 404,
+      code: 'NOT_FOUND',
+      message: 'ReturnShipment not found',
+      details: undefined,
+      internalContext: { resourceType: 'ReturnShipment', id },
+    });
+    expect(repo.linesOf).not.toHaveBeenCalled();
+    expect(repo.dispositionsOf).not.toHaveBeenCalled();
+    expect(readStatus).not.toHaveBeenCalled();
+    expect(readEvents).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { org: destination, roles: [destinationRole] },
+    { org: sender, roles: [senderRole] },
+    { org: destination, roles: bothRoles },
+    { org: sender, roles: bothRoles },
+  ])('allows $org with $roles', async ({ org, roles }) => {
+    const { invoke, repo, tx } = fixture(org, roles, shipment);
+    const view = await invoke(method);
+    const reader = {
+      organizationId: org,
+      asDestination: roles.includes(destinationRole),
+      asSender: roles.includes(senderRole),
+    };
+    if (method === 'get') {
+      expect(repo.findVisible).toHaveBeenCalledWith(reader, id, tx);
+      expect(repo.linesOf).toHaveBeenCalledWith([shipment], tx);
+      expect(repo.dispositionsOf).toHaveBeenCalledWith([shipment], tx);
+      expect(view).toMatchObject({ id, lines: [{ productId: 'part' }], dispositions: [] });
+    } else {
+      expect(repo.findTracked).toHaveBeenCalledWith(reader, id);
+      expect(view).toMatchObject({ returnShipmentId: id, events: [{ id: 'dispatch' }] });
+    }
+  });
+});
