@@ -14,6 +14,7 @@ import {
   mintDemandStamp,
 } from '@/server/demand-replay';
 import { readFlash } from '@/server/flash';
+import { provinceProfile } from '@/server/province';
 
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import type { WebSession } from '@/server/session';
@@ -77,6 +78,7 @@ jest.mock('@/server/demand-commands', () => {
 });
 
 Object.assign(process.env, {
+  RASTA_PROVINCE_PROFILE: procurementProfile,
   WEB_PROCUREMENT_DEMAND_ROLES: 'PROCUREMENT_USER',
   API_GATEWAY_URL: 'http://gateway.test:3000',
   OIDC_ISSUER_URL: 'http://keycloak.test/realms/rasta',
@@ -105,7 +107,9 @@ const SESSION = {
 
 const PRODUCT = 'PRD_01J00000000000000000000000';
 const VALID = { productId: PRODUCT, quantity: '۱۲', note: '' };
-const CREATED = { kind: 'CREATED', data: { id: 'DMR_1' }, correlationId: 'c' };
+const DEMAND_ID = 'DMD_01J00000000000000000000001';
+const partsOnlyProfile = JSON.stringify({ provinceId: 'test', modules: ['parts'] });
+const CREATED = { kind: 'CREATED', data: { id: DEMAND_ID }, correlationId: 'c' };
 const LOST = { kind: 'UNKNOWN_OUTCOME', correlationId: 'lost' };
 
 function formData(
@@ -145,6 +149,12 @@ async function sendAndLose(fields = VALID) {
   return form;
 }
 
+// Mirror instrumentation.register before a signed form loses its live discovery grant.
+// The deployment profile used by the unresolved store is fixed at startup.
+beforeAll(() => {
+  expect(provinceProfile().modules).toContain('procurement');
+});
+
 beforeEach(() => {
   process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
   currentSession.mockResolvedValue(SESSION);
@@ -155,13 +165,43 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
+it('cannot enable a disabled deployment by changing the live discovery profile', async () => {
+  const form = formData();
+  await jest.isolateModulesAsync(async () => {
+    process.env.RASTA_PROVINCE_PROFILE = partsOnlyProfile;
+    const deployment = await import('@/server/province');
+    expect(deployment.provinceProfile().modules).not.toContain('procurement');
+    const pending = await import('@/server/unresolved-request');
+    const store = memoryUnresolvedStore();
+    const reserve = jest.spyOn(store, 'reserve');
+    pending.useUnresolvedStore(store);
+    const actions = await import('./demand-actions');
+
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    expect(await actions.submitDemandRequest(IDLE_DEMAND_FORM, form)).toMatchObject({
+      kind: 'NOT_CHECKED',
+    });
+    expect(await pending.readUnresolved(SESSION, DEMAND_SUBMIT_UNRESOLVED)).toEqual({
+      kind: 'UNAVAILABLE',
+    });
+    expect(reserve).not.toHaveBeenCalled();
+    expect(submitDemand).not.toHaveBeenCalled();
+  });
+});
+
 describe.each([
   {
     change: 'procurement is disabled',
     revoke: () => {
+      process.env.RASTA_PROVINCE_PROFILE = partsOnlyProfile;
+    },
+  },
+  {
+    change: 'the province profile becomes malformed',
+    revoke: () => {
       process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
         provinceId: 'test',
-        modules: ['parts'],
+        modules: ['procurement', true],
       });
     },
   },
@@ -278,8 +318,8 @@ describe('what is sent', () => {
       expect.any(Number),
     );
     const url = new URL(redirect.mock.calls[0]![0], 'http://portal.test');
-    expect(url.pathname).toBe('/procurement/demands/DMR_1');
-    expect(readFlash(SESSION, url.searchParams.get('flash'), 'DMR_1', ['submitted'])).toBe(
+    expect(url.pathname).toBe(`/procurement/demands/${DEMAND_ID}`);
+    expect(readFlash(SESSION, url.searchParams.get('flash'), DEMAND_ID, ['submitted'])).toBe(
       'submitted',
     );
     expect(await held()).toEqual({ kind: 'NONE' });
@@ -287,7 +327,7 @@ describe('what is sent', () => {
 
   it('holds the same key through mismatched fresh and replay answers until the creation matches', async () => {
     const created = {
-      id: 'DMD_01J00000000000000000000001',
+      id: DEMAND_ID,
       organizationId: SESSION.organizationId,
       productId: PRODUCT,
       quantity: 12,

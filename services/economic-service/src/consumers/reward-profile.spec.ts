@@ -1,21 +1,21 @@
 import { randomBytes } from 'node:crypto';
-import type { Provider } from '@nestjs/common';
+import type { FactoryProvider, OnModuleInit } from '@nestjs/common';
 import { MODULE_METADATA } from '@nestjs/common/constants';
 import { DLQ_REASONS, type EventEnvelope } from '@rasta/contracts';
 import { EnvValidationError } from '@rasta/config';
 import profiles from '@rasta/contracts/src/common/__tests__/procurement-profiles.json';
-import type { EventConsumer, HandlerOutcome } from '@rasta/nest-common';
+import { EventConsumer, type HandlerOutcome } from '@rasta/nest-common';
 import { LegacyRewardService } from '../../test/legacy-rewards.fixture';
 import { DUPLICATE_PROFILE_KEYS } from '../../test/province';
 import { FakeSourceFacts } from '../../test/source-facts.fake';
 import { AppModule } from '../app.module';
-import { loadEconomicEnv } from '../config/env';
+import { type EconomicEnv, loadEconomicEnv } from '../config/env';
 import { CONSUMED_EVENTS } from '../events/consumed';
 import type { LedgerService } from '../ledger/ledger.service';
 import { withCommitReporting } from '../prisma/commit-reporting';
 import type { PrismaService } from '../prisma/prisma.service';
-import { SourceFactsClient } from '../provenance/source-facts.client';
 import { RewardService } from '../reward/reward.service';
+import { SOURCE_FACTS } from '../tokens';
 import type { WalletService } from '../wallet/wallet.service';
 import { RewardTriggerConsumer } from './reward-trigger.consumer';
 import { SettlementAuthorityConsumer } from './settlement-authority.consumer';
@@ -40,7 +40,13 @@ function profile(...modules: string[]): string {
   return JSON.stringify({ provinceId: 'test', modules });
 }
 
-function environment(raw?: string) {
+const legacyUrls = {
+  MAINTENANCE_SERVICE_URL: 'http://localhost:3105',
+  FLEET_SERVICE_URL: 'http://localhost:3104',
+  CONTRACT_SERVICE_URL: 'http://localhost:3111',
+};
+
+function environment(raw?: string, urls: Partial<typeof legacyUrls> = legacyUrls): EconomicEnv {
   return loadEconomicEnv({
     DATABASE_URL: 'postgresql://localhost:5432/test',
     KAFKA_BROKERS: 'localhost:9092',
@@ -50,9 +56,7 @@ function environment(raw?: string) {
     OIDC_JWKS_URI: 'http://localhost:8080/certs',
     OIDC_AUDIENCE: 'test-api',
     INTERNAL_TOKEN_SECRET: randomBytes(32).toString('hex'),
-    MAINTENANCE_SERVICE_URL: 'http://localhost:3105',
-    FLEET_SERVICE_URL: 'http://localhost:3104',
-    CONTRACT_SERVICE_URL: 'http://localhost:3111',
+    ...urls,
     RASTA_PROVINCE_PROFILE: raw,
   });
 }
@@ -113,8 +117,12 @@ function storage() {
   return { client, prisma, enqueue, marked };
 }
 
-function fixture(raw?: string, state = storage(), Service: typeof RewardService = RewardService) {
-  const env = environment(raw);
+function fixture(
+  raw?: string | EconomicEnv,
+  state = storage(),
+  Service: typeof RewardService = RewardService,
+) {
+  const env = typeof raw === 'object' ? raw : environment(raw);
   const { client, prisma, enqueue, marked } = state;
   const rewards = new Service(
     prisma,
@@ -224,30 +232,73 @@ describe('provincial reward grants', () => {
     expect(stop).not.toHaveBeenCalled();
   });
 
-  const legacyUrls = {
-    MAINTENANCE_SERVICE_URL: 'http://maintenance.invalid',
-    FLEET_SERVICE_URL: 'http://fleet.invalid',
-    CONTRACT_SERVICE_URL: 'http://contract.invalid',
-  };
   it.each([
     [profile('parts'), {}],
     [profile('rewards'), {}],
     [profile('parts'), legacyUrls],
     [profile('rewards'), legacyUrls],
-  ] as const)('omits inbound workers and their source client (%#)', (raw, urls) => {
-    const env = { ...environment(raw), ...urls };
-    const registered: Provider[] = Reflect.getMetadata(MODULE_METADATA.PROVIDERS, AppModule);
-    const providers = [...registered, ...(AppModule.forRoot(env).providers ?? [])];
-    const tokens = providers.map((p) => (typeof p === 'function' ? p : p.provide));
-    for (const token of [
-      RewardTriggerConsumer,
-      SettlementAuthorityConsumer,
-      StatementSettlementConsumer,
-      SourceFactsClient,
-    ]) {
-      expect(tokens).not.toContain(token);
+  ] as const)('leaves inbound workers and their source client inactive (%#)', async (raw, urls) => {
+    const { env, prisma, rewards, sources } = fixture(environment(raw, urls));
+    const providers: FactoryProvider<unknown>[] = Reflect.getMetadata(
+      MODULE_METADATA.PROVIDERS,
+      AppModule,
+    );
+    const source = providers.find((entry) => entry.provide === SOURCE_FACTS);
+    expect(await source?.useFactory(env)).toBeNull();
+    const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
+    try {
+      // Even an injected source must not activate a worker without a selected owner.
+      for (const token of [
+        RewardTriggerConsumer,
+        SettlementAuthorityConsumer,
+        StatementSettlementConsumer,
+      ]) {
+        const provider = providers.find((entry) => entry.provide === token);
+        const service = token === RewardTriggerConsumer ? rewards : {};
+        expect(await provider?.useFactory(env, {}, prisma, service, sources)).toBeNull();
+      }
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      start.mockRestore();
     }
   });
+
+  it.each([profile('parts'), profile('rewards')])(
+    'starts only configured settlement providers (%#)',
+    async (raw) => {
+      const { env, prisma, rewards, sources } = fixture(raw);
+      const owners = {
+        ...env,
+        MAINTENANCE_SERVICE_URL: 'http://127.0.0.1:9',
+        FLEET_SERVICE_URL: 'http://127.0.0.1:9',
+        CONTRACT_SERVICE_URL: 'http://127.0.0.1:9',
+      };
+      const providers: FactoryProvider<OnModuleInit | null>[] = Reflect.getMetadata(
+        MODULE_METADATA.PROVIDERS,
+        AppModule,
+      );
+      const start = jest.spyOn(EventConsumer.prototype, 'start').mockResolvedValue(undefined);
+      try {
+        for (const token of [
+          RewardTriggerConsumer,
+          SettlementAuthorityConsumer,
+          StatementSettlementConsumer,
+        ]) {
+          const provider = providers.find((entry) => entry.provide === token);
+          if (!provider) throw new Error(`Missing consumer factory for ${token.name}`);
+          const service = token === RewardTriggerConsumer ? rewards : {};
+          const instance = await provider.useFactory(owners, {}, prisma, service, sources);
+          if (token === RewardTriggerConsumer) expect(instance).toBeNull();
+          else expect(instance).not.toBeNull();
+          await instance?.onModuleInit();
+          expect(start).toHaveBeenCalledTimes(token === RewardTriggerConsumer ? 0 : 1);
+          start.mockClear();
+        }
+      } finally {
+        start.mockRestore();
+      }
+    },
+  );
 
   it.each([
     event,

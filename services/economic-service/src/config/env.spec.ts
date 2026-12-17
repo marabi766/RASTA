@@ -67,6 +67,15 @@ describe('loadEconomicEnv', () => {
     expect(loadEconomicEnv(base).ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS).toBe(3000);
   });
 
+  it.each(['99', '30001', '100.5'])(
+    'rejects invalid source timeout %s even with no owners',
+    (ms) => {
+      expect(() => loadEconomicEnv({ ...base, ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS: ms })).toThrow(
+        EnvValidationError,
+      );
+    },
+  );
+
   it('boots without excluded sources and ignores legacy URLs while retaining auth checks', () => {
     const legacy = {
       MAINTENANCE_SERVICE_URL: 'https://maintenance.invalid',

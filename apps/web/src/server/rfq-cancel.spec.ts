@@ -5,8 +5,15 @@ import { actingAccessToken } from '@/test/session-token';
 
 import type * as transport from './credential-fetch';
 import { demandReplayWindowSeconds } from './demand-replay';
+import type * as serverEnv from './env';
+import { loadWebServerEnv, webServerEnv } from './env';
 import { cancelRfq, mintRfqCancel } from './rfq-cancel';
 import type { WebSession } from './session';
+
+jest.mock('./env', () => {
+  const env = jest.requireActual<typeof serverEnv>('./env');
+  return { ...env, webServerEnv: jest.fn() };
+});
 
 jest.mock('./credential-fetch', () => {
   const actual = jest.requireActual<typeof transport>('./credential-fetch');
@@ -31,6 +38,7 @@ beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_RFQ_CANCELLATION_CODES;
   delete process.env.PROCUREMENT_RFQ_CANCELLATION_CODES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
+  jest.mocked(webServerEnv).mockReturnValue(loadWebServerEnv());
 });
 afterEach(() => {
   gateway.mockReset();
@@ -88,7 +96,12 @@ it.each([
   member('ORG-A', 'SUPPLIER'),
   member('ORG-A', 'PROCUREMENT_USER'),
   member('ORG-A', 'ORGANIZATION_ADMIN', 'AUDITOR'),
-  member('ORG-A', 'ORGANIZATION_ADMIN', 'SYSTEM_ADMIN'),
+  {
+    ...buyer,
+    accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  },
   member('ORG-B', 'ORGANIZATION_ADMIN'),
   { ...buyer, organizationId: 'ORG-B' },
 ])('requires current buyer issuer authority at mint and submit (case %#)', async (viewer) => {
@@ -96,6 +109,32 @@ it.each([
   expect(await cancelRfq(viewer, cancelForm())).toMatchObject({ kind: 'RELOAD' });
   expect(gateway).not.toHaveBeenCalled();
 });
+
+it('rechecks the issuer after a deployment replaces the grant', async () => {
+  const form = cancelForm();
+  jest
+    .mocked(webServerEnv)
+    .mockReturnValue(
+      loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_RFQ_ISSUER_ROLES: 'OPERATOR' }),
+    );
+  expect(mintRfqCancel(buyer, rfq, reasonCode)).toBeNull();
+  expect(await cancelRfq(buyer, form)).toMatchObject({ kind: 'RELOAD' });
+  expect(gateway).not.toHaveBeenCalled();
+  expect(mintRfqCancel(member('ORG-A', 'OPERATOR'), rfq, reasonCode)).not.toBeNull();
+});
+
+it.each(['WEB_PROCUREMENT_RFQ_ISSUER_ROLES', 'WEB_PROCUREMENT_SUPPLIER_ROLES'])(
+  'refuses mint and submit when the server snapshot lacks %s',
+  async (key) => {
+    const form = cancelForm();
+    const grants = loadWebServerEnv();
+    Reflect.deleteProperty(grants, key);
+    jest.mocked(webServerEnv).mockReturnValue(grants);
+    expect(mintRfqCancel(buyer, rfq, reasonCode)).toBeNull();
+    expect(await cancelRfq(buyer, form)).toMatchObject({ kind: 'RELOAD' });
+    expect(gateway).not.toHaveBeenCalled();
+  },
+);
 
 it('rejects a different subject, disabled RFQs and an expired replay before dispatch', async () => {
   jest.useFakeTimers({ now: Date.now() });

@@ -10,6 +10,7 @@ import {
   kafkaEnvSchema,
   loadEnv,
   loadProvinceProfile,
+  provinceServices,
   type ProvinceModule,
   type ProvinceProfile,
   outboxPurgeEnvSchema,
@@ -197,9 +198,6 @@ export const economicEnvSchema = baseEnvSchema
      */
     ECONOMIC_REWARD_CASHBACK_ENABLED: booleanEnv(false),
 
-    // Selects provincial domains for financial commands and linked history.
-    RASTA_PROVINCE_PROFILE: z.string().optional(),
-
     /**
      * Whether the payee's financial administrator may return escrowed funds
      * to the payer (docs/24 Q-62).
@@ -238,8 +236,10 @@ export const economicEnvSchema = baseEnvSchema
       z.union([z.undefined(), booleanEnv(false)]),
     ),
 
-    /** One source read, body included. A timeout is retried, never acted on. */
-    ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).prefault(3000),
+    // Only selected owners must be reachable for confirmation (ADR-061 § 4).
+    MAINTENANCE_SERVICE_URL: serviceUrlSchema.optional(),
+    FLEET_SERVICE_URL: serviceUrlSchema.optional(),
+    CONTRACT_SERVICE_URL: serviceUrlSchema.optional(),
 
     /**
      * The business line a contract statement's obligation is recorded under
@@ -258,6 +258,9 @@ export const economicEnvSchema = baseEnvSchema
       (value) => (value === '' ? undefined : value),
       businessLineSchema.optional(),
     ),
+
+    /** One source read, body included. A timeout is retried, never acted on. */
+    ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).prefault(3000),
 
     /**
      * Where a union administrator's subtree is confirmed (docs/24 Q-136):
@@ -363,7 +366,7 @@ export const ECONOMIC_ENV_MESSAGES = seal();
 /** The settings as the schema parses them, before `loadEconomicEnv` resolves the defaults it alone can. */
 export type EconomicEnvInput = z.infer<typeof economicEnvSchema>;
 
-/** Resolved fields replace their raw schema inputs, including any optional profile string. */
+/** The profile is validated once by loadProvinceProfile, outside the scalar settings schema. */
 type ResolvedEconomicSettings = {
   readonly RASTA_PROVINCE_PROFILE: ProvinceProfile;
   /** Resolved: never unset once loaded (`settlementRequiresCommissionRule`). */
@@ -380,10 +383,22 @@ export function moduleSelected(profile: ProvinceProfile, module: ProvinceModule)
 
 export function loadEconomicEnv(source: NodeJS.ProcessEnv = process.env): EconomicEnv {
   const profile = loadProvinceProfile(source);
+  const services = provinceServices(profile);
+  // Excluded owners leave no key in the deployment snapshot. A selected
+  // owner must supply a valid URL before any consumer can start (ADR-061).
+  const settings = { ...source };
+  for (const [owner, key] of [
+    ['maintenance', 'MAINTENANCE_SERVICE_URL'],
+    ['fleet', 'FLEET_SERVICE_URL'],
+    ['contract', 'CONTRACT_SERVICE_URL'],
+  ] as const) {
+    if (services.has(owner)) settings[key] ??= '';
+    else delete settings[key];
+  }
   const env = loadEnv(
     economicEnvSchema,
     {
-      ...source,
+      ...settings,
       SERVICE_NAME: source.SERVICE_NAME ?? 'economic-service',
       PORT: source.PORT ?? source.PORT_ECONOMIC ?? '3112',
       DATABASE_URL: source.DATABASE_URL ?? source.DATABASE_URL_ECONOMIC,

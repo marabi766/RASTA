@@ -1,6 +1,10 @@
 import { PrismaService } from './prisma/prisma.service';
 import 'reflect-metadata';
-import { VersioningType, type INestApplication } from '@nestjs/common';
+import {
+  VersioningType,
+  type FactoryProvider as NestFactoryProvider,
+  type INestApplication,
+} from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import {
   OutboxPurgeScheduler,
@@ -26,14 +30,15 @@ import { SettlementAuthorityConsumer } from './consumers/settlement-authority.co
 import { StatementSettlementConsumer } from './consumers/statement-settlement.consumer';
 import { KafkaEventPublisher } from './outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from './payment/payment-reconciliation.sweeper';
+import { SourceFactsClient } from './provenance/source-facts.client';
 import { RewardService } from './reward/reward.service';
 import type { TransactionRowLike } from './shared/views';
-import { ENV, LOGGER } from './tokens';
+import { ENV, LOGGER, SOURCE_FACTS } from './tokens';
 import { TransactionService } from './transaction/transaction.service';
 import { LedgerBalanceAudit } from './wallet/balance-audit';
 
 // Check production shutdown wiring separately from the standalone consumer
-// lifecycle tests below. The provincial service has no inbound Kafka workers.
+// lifecycle tests below. Excluded owners must leave no active Kafka workers.
 interface FactoryProvider {
   provide: unknown;
   inject?: unknown[];
@@ -227,38 +232,73 @@ describe('province order access and worker lifecycle', () => {
   const maintenance = { MAINTENANCE_SERVICE_URL: 'http://maintenance.invalid' };
   const contract = { CONTRACT_SERVICE_URL: 'http://contract.invalid' };
   const fleet = { FLEET_SERVICE_URL: 'http://fleet.invalid' };
+  const approval = {
+    groupId: 'economic-service.settlement-authority',
+    topics: ['rasta.maintenance.v1'],
+  };
+  const statement = {
+    groupId: 'economic-service.statement-settlement',
+    topics: ['rasta.contract.v1'],
+  };
 
   it.each([
-    { profile: provinceJson('parts'), owners: {} },
-    { profile: provinceJson('procurement'), owners: {} },
-    { profile: provinceJson('procurement', 'rfq'), owners: {} },
-    { profile: provinceJson('inventory'), owners: {} },
-    { profile: provinceJson('rewards'), owners: {} },
-    { profile: PURCHASING_PROVINCE, owners: {} },
-    { profile: TEST_PROVINCE, owners: {} },
-    { profile: PURCHASING_PROVINCE, owners: { ...maintenance, ...fleet } },
-    { profile: TEST_PROVINCE, owners: contract },
-    { profile: TEST_PROVINCE, owners: fleet },
+    { profile: provinceJson('parts'), owners: {}, groups: [] },
+    { profile: provinceJson('procurement'), owners: {}, groups: [] },
+    { profile: provinceJson('procurement', 'rfq'), owners: {}, groups: [] },
+    { profile: provinceJson('inventory'), owners: {}, groups: [] },
+    { profile: provinceJson('rewards'), owners: {}, groups: [] },
+    { profile: PURCHASING_PROVINCE, owners: {}, groups: [] },
+    { profile: TEST_PROVINCE, owners: {}, groups: [] },
+    { profile: PURCHASING_PROVINCE, legacy: { ...maintenance, ...fleet }, owners: {}, groups: [] },
+    { profile: TEST_PROVINCE, legacy: contract, owners: {}, groups: [] },
+    { profile: TEST_PROVINCE, legacy: fleet, owners: {}, groups: [] },
+    { profile: TEST_PROVINCE, legacy: maintenance, owners: {}, groups: [] },
+    {
+      profile: TEST_PROVINCE,
+      legacy: { ...maintenance, ...contract, ...fleet },
+      owners: {},
+      groups: [],
+    },
+    // Exercise partial and full worker sets with synthetic owners after validation.
+    { profile: PURCHASING_PROVINCE, owners: { ...maintenance, ...fleet }, groups: [approval] },
+    { profile: TEST_PROVINCE, owners: contract, groups: [statement] },
+    { profile: TEST_PROVINCE, owners: fleet, groups: [] },
     {
       profile: TEST_PROVINCE,
       owners: maintenance,
+      groups: [approval],
     },
     {
       profile: TEST_PROVINCE,
       owners: { ...maintenance, ...contract, ...fleet },
+      groups: [approval, statement],
     },
   ])(
-    'checks order access without inbound workers for $profile with $owners',
-    async ({ profile, owners }) => {
+    'checks order access and drains selected groups for $profile with $owners ($#)',
+    async ({ profile, legacy, owners, groups }) => {
       const env = {
         ...loadEconomicEnv({
           ...ECONOMIC_TEST_SOURCE,
+          MAINTENANCE_SERVICE_URL: undefined,
+          CONTRACT_SERVICE_URL: undefined,
+          FLEET_SERVICE_URL: undefined,
+          ...legacy,
           NODE_ENV: 'test',
           KAFKA_ALLOW_PLAINTEXT: 'true',
           RASTA_PROVINCE_PROFILE: profile,
         }),
         ...owners,
       };
+      const providers: NestFactoryProvider[] = Reflect.getMetadata('providers', AppModule);
+      const tokens = new Set<unknown>([
+        SOURCE_FACTS,
+        SettlementAuthorityConsumer,
+        StatementSettlementConsumer,
+        RewardTriggerConsumer,
+        OutboxShutdown,
+      ]);
+      const factories = providers.filter((p) => tokens.has(p.provide));
+      expect(factories).toHaveLength(tokens.size);
       const reads = { findMany: jest.fn(), findUnique: jest.fn() };
       const peers = [
         OutboxRelay,
@@ -296,13 +336,27 @@ describe('province order access and worker lifecycle', () => {
         await app.init();
         expect(ensureAccounts).toHaveBeenCalledTimes(1);
         expect(ensureAccounts.mock.contexts[0]).toBe(module.get(LedgerService));
-        expect(start).not.toHaveBeenCalled();
-        for (const token of [
-          RewardTriggerConsumer,
-          SettlementAuthorityConsumer,
-          StatementSettlementConsumer,
-        ]) {
-          expect(() => module.get(token)).toThrow(/could not find/i);
+        expect(start).toHaveBeenCalledTimes(groups.length);
+        for (const group of groups) {
+          expect(start.mock.contexts).toContainEqual(
+            expect.objectContaining({ options: expect.objectContaining(group) }),
+          );
+        }
+        expect(module.get(RewardTriggerConsumer)).toBeNull();
+        if (Object.keys(owners).length) {
+          expect(module.get(SOURCE_FACTS)).toBeInstanceOf(SourceFactsClient);
+        } else {
+          expect(module.get(SOURCE_FACTS)).toBeNull();
+        }
+        for (const [token, group] of [
+          [SettlementAuthorityConsumer, approval],
+          [StatementSettlementConsumer, statement],
+        ] as const) {
+          if (groups.some((selected) => selected.groupId === group.groupId)) {
+            expect(module.get(token)).toBeInstanceOf(token);
+          } else {
+            expect(module.get(token)).toBeNull();
+          }
         }
         const parts = [provinceJson('parts'), PURCHASING_PROVINCE, TEST_PROVINCE].includes(profile);
         await checkOrderAccess(app, env, reads, parts);
@@ -312,7 +366,11 @@ describe('province order access and worker lifecycle', () => {
       const deadline = peers[0]?.useValue.stop.mock.calls[0]?.[0] as OutboxStopOptions;
       expect(deadline.deadlineAt).toEqual(expect.any(Number));
       for (const peer of peers) expect(peer.useValue.stop.mock.calls).toEqual([[deadline]]);
-      expect(stop).not.toHaveBeenCalled();
+      expect(stop).toHaveBeenCalledTimes(groups.length);
+      for (const started of start.mock.contexts) {
+        expect(stop.mock.contexts.filter((worker) => worker === started)).toHaveLength(1);
+      }
+      for (const call of stop.mock.calls) expect(call).toEqual([deadline]);
     },
   );
 });
@@ -329,6 +387,9 @@ describe('AppModule shutdown wiring (D-052)', () => {
       OutboxRelay,
       OutboxPurgeScheduler,
       PaymentReconciliationSweeper,
+      SettlementAuthorityConsumer,
+      StatementSettlementConsumer,
+      RewardTriggerConsumer,
       LedgerBalanceAudit,
       EconomicGaugeSampler,
       // Closed last, after the drain, by the same deadline (D-052 phase 4b):
@@ -362,6 +423,9 @@ describe('Worker deadlines (D-052)', () => {
 
     expect(stops.size).toBe(inject.length - 1);
     expect(stops.get(PaymentReconciliationSweeper)).toHaveLength(1);
+    expect(stops.get(SettlementAuthorityConsumer)).toHaveLength(1);
+    expect(stops.get(StatementSettlementConsumer)).toHaveLength(1);
+    expect(stops.get(RewardTriggerConsumer)).toHaveLength(1);
     const deadlines = new Set([...stops.values()].map((calls) => calls[0]?.deadlineAt));
     expect(deadlines.size).toBe(1);
     const [deadlineAt] = [...deadlines];

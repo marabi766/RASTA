@@ -119,8 +119,16 @@ describe('searching the catalogue', () => {
 describe('one product', () => {
   it('encodes the id into the path rather than interpolating it', async () => {
     const { impl, urls } = answering(PRODUCT);
-    await withFetch(impl, () => fetchProduct(SESSION, 'PRD/../secret'));
-    expect(new URL(urls[0]!).pathname).toBe('/v1/products/PRD%2F..%2Fsecret');
+    const result = await withFetch(impl, () => fetchProduct(SESSION, 'PRD/a?b#c'));
+    expect(result.kind).toBe('OK');
+    expect(urls).toEqual(['http://gateway.test:3000/v1/products/PRD%2Fa%3Fb%23c']);
+  });
+
+  it('refuses decoded traversal before sending credentials to the gateway', async () => {
+    const { impl, urls } = answering(PRODUCT);
+    const result = await withFetch(impl, () => fetchProduct(SESSION, 'PRD/../secret'));
+    expect(result).toEqual({ kind: 'FORBIDDEN' });
+    expect(urls).toEqual([]);
   });
 
   it('answers 404 for a product that does not exist', async () => {

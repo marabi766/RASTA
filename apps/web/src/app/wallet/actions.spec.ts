@@ -218,26 +218,29 @@ describe('top-up gateway responses', () => {
       scenario: 'a bare 422 with a validation-like message',
       body: { code: 'BUSINESS_RULE_VIOLATION', message: 'A top-up must be positive' },
     },
-  ])('holds $scenario across reloads and blocks another charge under a new key', async ({ body }) => {
-    const keys = gateway(Response.json(body, { status: 422 }));
-    const form = formData({ amountMinor: '۱٬۰۰۰٬۰۰۰' });
-    const submissionId = form.get(SUBMISSION_FIELD);
-    const saved = { submissionId, values: { amountMinor: CAPTURED.amountMinor } };
-    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
-      kind: 'UNCONFIRMED',
-      correlationId: expect.any(String),
-      ...saved,
-    });
-    expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'HELD', ...saved });
-    const other = formData({ amountMinor: '2000' });
-    expect(other.get(SUBMISSION_FIELD)).not.toBe(submissionId);
-    expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, other)).toMatchObject({
-      kind: 'HELD',
-      ...saved,
-    });
-    expect(keys).toEqual([submissionId]);
-    expect(redirect).not.toHaveBeenCalled();
-  });
+  ])(
+    'holds $scenario across reloads and blocks another charge under a new key',
+    async ({ body }) => {
+      const keys = gateway(Response.json(body, { status: 422 }));
+      const form = formData({ amountMinor: '۱٬۰۰۰٬۰۰۰' });
+      const submissionId = form.get(SUBMISSION_FIELD);
+      const saved = { submissionId, values: { amountMinor: CAPTURED.amountMinor } };
+      expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, form)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: expect.any(String),
+        ...saved,
+      });
+      expect(await restoreTopUp(SESSION, WALLET_ID)).toMatchObject({ kind: 'HELD', ...saved });
+      const other = formData({ amountMinor: '2000' });
+      expect(other.get(SUBMISSION_FIELD)).not.toBe(submissionId);
+      expect(await submitTopUp(WALLET_ID, IDLE_TOP_UP_FORM, other)).toMatchObject({
+        kind: 'HELD',
+        ...saved,
+      });
+      expect(keys).toEqual([submissionId]);
+      expect(redirect).not.toHaveBeenCalled();
+    },
+  );
 
   it('keeps a proven 400 validation refusal editable with the same submission id', async () => {
     gateway(

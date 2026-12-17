@@ -19,13 +19,17 @@ import { sessionRoles, UnresolvedSessionOrganization } from './session-organizat
 
 jest.mock('./env', () => {
   const env = jest.requireActual<typeof serverEnv>('./env');
-  return { ...env, webServerEnv: jest.fn(env.webServerEnv) };
+  return { ...env, webServerEnv: jest.fn() };
 });
 
 beforeEach(() => {
   delete process.env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES;
   delete process.env.WEB_PROCUREMENT_SUPPLIER_ROLES;
+  delete process.env.WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES;
+  delete process.env.WEB_PROCUREMENT_DEMAND_ROLES;
   process.env.RASTA_PROVINCE_PROFILE = rfqProfile;
+  // Each test represents a separate deployment with one validated startup snapshot.
+  jest.mocked(webServerEnv).mockReturnValue(loadWebServerEnv());
 });
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -100,23 +104,19 @@ function reply(body: unknown, status = 200): jest.Mock {
   return mock;
 }
 describe('server grant snapshot', () => {
-  function configuredGrants() {
-    return {
-      ...loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_DEMAND_ROLES: 'OPERATOR' }),
-      WEB_PROCUREMENT_RFQ_ISSUER_ROLES: ['FLEET_MANAGER'],
-      WEB_PROCUREMENT_SUPPLIER_ROLES: ['WORKSHOP', 'UNION_ADMIN'],
-      WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: ['CONTRACTOR'],
-    };
+  function configuredGrants(): serverEnv.WebServerEnv {
+    return loadWebServerEnv({
+      ...process.env,
+      WEB_PROCUREMENT_DEMAND_ROLES: 'OPERATOR',
+      WEB_PROCUREMENT_RFQ_ISSUER_ROLES: 'FLEET_MANAGER',
+      WEB_PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP,UNION_ADMIN',
+      WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES: 'CONTRACTOR',
+    });
   }
 
   function member(...roles: string[]): WebSession {
     return { ...session, accessToken: actingAccessToken('ORG-A', roles) };
   }
-
-  afterEach(() => {
-    const env = jest.requireActual<typeof serverEnv>('./env');
-    jest.mocked(webServerEnv).mockImplementation(env.webServerEnv);
-  });
 
   it('uses the server grants even when the process values disagree', () => {
     jest.mocked(webServerEnv).mockReturnValue(configuredGrants());
@@ -155,10 +155,14 @@ describe('server grant snapshot', () => {
   );
 
   it('never restores a missing issuer or settings grant from a default', () => {
-    const grants = { ...loadWebServerEnv(), WEB_PROCUREMENT_SUPPLIER_ROLES: ['SUPPLIER'] };
+    // Remove the fields after startup parsing, which would otherwise supply defaults.
+    const grants = loadWebServerEnv();
+    Reflect.deleteProperty(grants, 'WEB_PROCUREMENT_RFQ_ISSUER_ROLES');
+    Reflect.deleteProperty(grants, 'WEB_PROCUREMENT_AGGREGATION_SETTING_ROLES');
     jest.mocked(webServerEnv).mockReturnValue(grants);
     const admin = { organizationId: 'ORG-A', roles: ['ORGANIZATION_ADMIN'] };
     expect(provinceDiscoveryEnabled()).toEqual({ procurement: true, rfq: false });
+    expect(canIssueRfq(member('ORGANIZATION_ADMIN'))).toBe(false);
     expect(canCancelAggregation(admin)).toBe(false);
     expect(aggregationSettingAccess(admin)).toBeNull();
   });
@@ -181,8 +185,14 @@ it('rechecks the acting tenant and conflicts before a direct evaluation read', a
     accessToken: actingAccessToken('ORG-B', ['ORGANIZATION_ADMIN']),
   };
   expect((await fetchBuyerEvaluation(switched, opened)).kind).toBe('FORBIDDEN');
-  for (const role of ['SUPPLIER', 'UNION_ADMIN', 'AUDITOR', 'SYSTEM_ADMIN']) {
-    const accessToken = actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', role]);
+  for (const accessToken of [
+    actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER']),
+    actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'UNION_ADMIN']),
+    actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'AUDITOR']),
+    actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN'], {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  ]) {
     expect((await fetchBuyerEvaluation({ ...session, accessToken }, opened)).kind).toBe(
       'FORBIDDEN',
     );
@@ -211,21 +221,42 @@ it('refuses unauthorized list, detail and linked reads before the gateway', asyn
   expect(gateway).not.toHaveBeenCalled();
 });
 it('refuses a replaced supplier grant before either read, including a bare detail URL', async () => {
-  process.env.WEB_PROCUREMENT_SUPPLIER_ROLES = 'WORKSHOP';
+  jest
+    .mocked(webServerEnv)
+    .mockReturnValue(
+      loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_SUPPLIER_ROLES: 'WORKSHOP' }),
+    );
   const supplier = { ...session, accessToken: actingAccessToken('ORG-A', ['SUPPLIER']) };
   const gateway = reply(rfq);
   expect((await fetchRfqs(supplier, 'SUPPLIER')).kind).toBe('FORBIDDEN');
   expect((await fetchRfq(supplier, rfq.id, 'SUPPLIER')).kind).toBe('FORBIDDEN');
   expect((await fetchRfq(supplier, rfq.id)).kind).toBe('FORBIDDEN');
   expect(gateway).not.toHaveBeenCalled();
+  const workshop = { ...session, accessToken: actingAccessToken('ORG-A', ['WORKSHOP']) };
+  const request = reply({ items: [{ ...rfq, organizationId: 'ORG-B' }], nextCursor: null });
+  expect((await fetchRfqs(workshop, 'SUPPLIER')).kind).toBe('OK');
+  expect(String(request.mock.calls[0]?.[0])).toContain('side=SUPPLIER');
 });
+it.each(['SUPPLIER,AUDITOR', 'SUPPLIER,SYSTEM_ADMIN'])(
+  'rejects forbidden supplier roles at startup (%s)',
+  (roles) => {
+    expect(() =>
+      loadWebServerEnv({ ...process.env, WEB_PROCUREMENT_SUPPLIER_ROLES: roles }),
+    ).toThrow('WEB_PROCUREMENT_SUPPLIER_ROLES');
+  },
+);
 it.each([
   ['WEB_PROCUREMENT_RFQ_ISSUER_ROLES', ' , '],
   ['WEB_PROCUREMENT_RFQ_ISSUER_ROLES', 'ORGANIZATION_ADMIN,UNKNOWN'],
   ['WEB_PROCUREMENT_SUPPLIER_ROLES', 'SUPPLIER,AUDITOR'],
   ['WEB_PROCUREMENT_SUPPLIER_ROLES', 'SUPPLIER,SYSTEM_ADMIN'],
 ])('disables RFQ reads for invalid %s (%s) but keeps windows available', async (key, value) => {
-  process.env[key] = value;
+  // Exercise the runtime guard even for supplier roles rejected at startup.
+  const grants =
+    key === 'WEB_PROCUREMENT_SUPPLIER_ROLES'
+      ? { ...loadWebServerEnv(), WEB_PROCUREMENT_SUPPLIER_ROLES: value.split(',') }
+      : loadWebServerEnv({ ...process.env, [key]: value });
+  jest.mocked(webServerEnv).mockReturnValue(grants);
   const both = {
     ...session,
     accessToken: actingAccessToken('ORG-A', ['ORGANIZATION_ADMIN', 'SUPPLIER']),
@@ -235,6 +266,8 @@ it.each([
     expect((await fetchRfqs(both, side)).kind).toBe('FORBIDDEN');
     expect((await fetchRfq(both, rfq.id, side)).kind).toBe('FORBIDDEN');
   }
+  expect((await fetchRfqs(session, 'BUYER')).kind).toBe('FORBIDDEN');
+  expect((await fetchRfq(session, rfq.id)).kind).toBe('FORBIDDEN');
   expect(gateway).not.toHaveBeenCalled();
   expect((await fetchAggregation(both, aggregation.id)).kind).toBe('OK');
   expect(gateway).toHaveBeenCalledTimes(1);

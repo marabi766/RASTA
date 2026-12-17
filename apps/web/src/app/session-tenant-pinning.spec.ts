@@ -57,7 +57,7 @@ jest.mock('next/navigation', () => ({
 }));
 
 /* eslint-disable @typescript-eslint/no-require-imports */
-const { TopBar } = require('@/ui') as typeof import('@/ui');
+const { ErrorState, TopBar } = require('@/ui') as typeof import('@/ui');
 const { PortalTenantName } = require('./PortalTenantName') as typeof import('./PortalTenantName');
 const { WalletScreen } = require('./wallet/WalletScreen') as typeof import('./wallet/WalletScreen');
 const WalletPage = (require('./wallet/page') as { default: WalletPageFn }).default;
@@ -401,14 +401,17 @@ describe('a refresh after the account was switched to B elsewhere', () => {
   it('withholds B’s wallet, its holds and the top-up form on a mismatched reply for A', async () => {
     await refreshWith(signedInForA(), switched);
     responseFault = 'FOREIGN_WALLET';
-    const screen = propsOf(await wallet(), WalletScreen);
-    expect(screen).toMatchObject({
-      wallet: { kind: 'MALFORMED' },
-      holds: { kind: 'MALFORMED' },
-      submissionId: '',
-    });
-    expect(screen.wallet).not.toHaveProperty('data');
-    expect(sent.some(({ path }) => path.endsWith('/holds'))).toBe(false);
+    const start = sent.length;
+    const tree = await wallet();
+    const error = propsOf(tree, ErrorState);
+    expect(error).toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    expect(error).not.toHaveProperty('data');
+    expect(JSON.stringify(error)).not.toContain(WALLET_B);
+    expect(elements(tree).some((element) => element.type === WalletScreen)).toBe(false);
+    // Stop before any holds, transaction, provider or payment recovery request.
+    expect(sent.slice(start)).toEqual([
+      expect.objectContaining({ path: '/v1/wallets/me', method: 'GET', header: A, actedFor: A }),
+    ]);
     expect([...opened]).toEqual([A]);
   });
 
