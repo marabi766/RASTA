@@ -143,6 +143,7 @@ async function fixture(
   const now = jest.fn(async () => at);
   const enqueue = jest.fn();
   const hold = jest.fn();
+  const complete = jest.fn();
   const tx = {
     quotation: { findMany: jest.fn(async () => [inTx ? current : bid, ...siblings]) },
 
@@ -356,6 +357,7 @@ async function fixture(
       const result = await work({
         hold,
         complete: async (db, value, target) => {
+          complete(target);
           expect(db).toBe(tx);
           expect(target).toBe(_endpoint === EVALUATE_ENDPOINT ? id : value.quotationId);
           return value;
@@ -442,6 +444,7 @@ async function fixture(
     execute,
     enqueue,
     hold,
+    complete,
     outside,
     saved,
   };
@@ -1912,6 +1915,8 @@ describe('buyer evaluation matrix', () => {
 });
 
 describe('freeze evaluation', () => {
+  const evaluatedAt = new Date(at.getTime() + 1000);
+
   async function ready(
     keys?: EnvKekProvider,
     two = false,
@@ -1926,18 +1931,67 @@ describe('freeze evaluation', () => {
         await f.call({ ...command, quotationId: target }, {}, key + target);
     }
     f.enqueue.mockClear();
-    f.now.mockResolvedValue(new Date(at.getTime() + 1000));
+    f.complete.mockClear();
+    f.tx.idempotencyKey.create.mockClear();
+    f.now.mockResolvedValue(evaluatedAt);
     return f;
   }
+
+  it.each([
+    ['RFQ', { id: 'RFQ_OTHER' }],
+    ['tenant', { organizationId: supplier }],
+    ['issuer', { issuedBy: 'USR_OTHER' }],
+    ['criteria count', { criteriaCount: 1 }],
+    ['criteria digest', { criteriaDigest: '0'.repeat(64) }],
+    ['sealing key', { kekId: 'v2' }],
+    ['closing time', { closedAt: null }],
+    ['state', { status: 'EVALUATING' }],
+    ['stale version', { version: 3 }],
+    ['skipped version', { version: 5 }],
+    ['opening time reused', { updatedAt: at }],
+    ['clock drift', { updatedAt: new Date(evaluatedAt.getTime() + 1) }],
+    ['invalid timestamp', { updatedAt: new Date(NaN) }],
+  ])('rejects a mismatched evaluation reload before freezing: %s', async (_field, change) => {
+    const f = await ready();
+    f.repository.moveRfq.mockResolvedValueOnce({
+      ...f.locked,
+      status: 'EVALUATED',
+      version: f.locked.version + 1,
+      updatedAt: new Date(evaluatedAt),
+      ...change,
+    });
+    await expect(f.evaluate()).rejects.toMatchObject({
+      status: 500,
+      code: 'INTERNAL_ERROR',
+      message: 'Persisted RFQ evaluation is inconsistent',
+    });
+    expect(f.repository.moveRfq).toHaveBeenCalledTimes(1);
+    expect(f.tx.idempotencyKey.create).not.toHaveBeenCalled();
+    expect(f.enqueue).not.toHaveBeenCalled();
+    expect(f.complete).not.toHaveBeenCalled();
+    expect(f.saved.has('freeze-key')).toBe(false);
+  });
 
   it('freezes equal ranks once, independent of finalizer, without publishing scores or a winner', async () => {
     const keys = new EnvKekProvider('v1:' + randomBytes(32).toString('base64'), 'v1');
     const f = await ready(keys, true);
     const other = { userId: 'USR_TWO', subject: 'sub2' };
+    // Exercise a move that updates the locked object in place.
+    f.repository.lockRfq.mockResolvedValueOnce(f.locked);
     const view = await f.evaluate();
     expect(view).toMatchObject({ status: 'EVALUATED', version: 4 });
     await expect(f.evaluate()).resolves.toEqual(view);
     expect(f.repository.moveRfq).toHaveBeenCalledTimes(1);
+    expect(f.tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
+    expect(f.tx.idempotencyKey.create.mock.calls[0]![0].data).toMatchObject({
+      endpoint: 'internal:rfq-evaluation:v1',
+      organizationId,
+      key: id,
+      createdAt: evaluatedAt,
+      responseBody: { openedAt: asOf },
+    });
+    expect(f.complete).toHaveBeenCalledTimes(1);
+    expect(f.complete).toHaveBeenCalledWith(id);
     expect(f.enqueue).toHaveBeenCalledTimes(1);
     const event = f.enqueue.mock.calls[0]![1];
     expect(event.eventName).toBe('QUOTATIONS_EVALUATED');
