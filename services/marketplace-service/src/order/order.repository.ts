@@ -38,6 +38,23 @@ const PARTY_READ_INCLUDE = {
 
 export type PartyOrderRow = Prisma.OrderGetPayload<{ include: typeof PARTY_READ_INCLUDE }>;
 
+const DETAIL_INCLUDE = {
+  ...PARTY_READ_INCLUDE,
+  fulfillments: {
+    select: {
+      organizationId: true,
+      orderId: true,
+      fulfilledByOrganizationId: true,
+      fulfilledAt: true,
+      trackingReference: true,
+    },
+    // Whole-order fulfilment. A second row makes the reference ambiguous.
+    take: 2,
+  },
+} as const satisfies Prisma.OrderInclude;
+
+type OrderDetailRow = Prisma.OrderGetPayload<{ include: typeof DETAIL_INCLUDE }>;
+
 const REVIEW_REPLAY_SELECT = {
   ...PARTY_READ_INCLUDE.review.select,
   rating: true,
@@ -209,10 +226,10 @@ export class OrderRepository {
     });
   }
 
-  async findForParty(orderId: string): Promise<PartyOrderRow | null> {
+  async findForParty(orderId: string): Promise<OrderDetailRow | null> {
     const where = partyWhere(orderId);
     return runUnscoped('either named organization or a platform operator may read the order', () =>
-      this.prisma.client.order.findUnique({ where, include: PARTY_READ_INCLUDE }),
+      this.prisma.client.order.findUnique({ where, include: DETAIL_INCLUDE }),
     );
   }
 

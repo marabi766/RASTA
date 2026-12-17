@@ -139,6 +139,7 @@ describe('direct order HTTP access', () => {
       lines: [line],
       review: null,
       disputes: [],
+      fulfillments: [],
       status: 'CANCELLED',
       cancellationReason: 'علت خصوصی لغو سفارش',
       placedBy: 'USR_TEST',
@@ -201,6 +202,58 @@ describe('direct order HTTP access', () => {
           take: 2,
         }),
       );
+    });
+
+    const fulfilledAt = new Date('2026-09-21T08:00:00Z');
+    const shipment = {
+      orderId: row.id,
+      organizationId,
+      fulfilledByOrganizationId: supplierOrganizationId,
+      fulfilledAt,
+      trackingReference: 'WAYBILL-1',
+    };
+    const shipped = {
+      ...row,
+      status: 'AWAITING_RECEIPT_CONFIRMATION',
+      cancellationReason: null,
+      confirmedAt: new Date(1),
+      fulfilledAt,
+      fulfillments: [shipment],
+    };
+
+    it('selects only the shipment binding and reference on detail, never on the list', async () => {
+      order.findUnique.mockResolvedValueOnce(shipped);
+      const detail = await read('/ORD_2').expect(200);
+      expect(detail.body.trackingReference).toBe(shipment.trackingReference);
+      expect(detail.body).not.toHaveProperty('fulfillments');
+      expect(order.findUnique.mock.calls.at(-1)?.[0].include.fulfillments).toEqual({
+        select: {
+          orderId: true,
+          organizationId: true,
+          fulfilledByOrganizationId: true,
+          fulfilledAt: true,
+          trackingReference: true,
+        },
+        take: 2,
+      });
+      order.findMany.mockResolvedValueOnce([shipped]);
+      const list = await read('?role=' + side).expect(200);
+      expect(list.body.items[0].id).toBe(row.id);
+      expect(list.text).not.toContain(shipment.trackingReference);
+      expect(order.findMany.mock.calls.at(-1)?.[0].include).not.toHaveProperty('fulfillments');
+    });
+
+    it.each([
+      [{ ...shipment, orderId: 'ORD_OTHER' }],
+      [{ ...shipment, organizationId: 'ORG_OTHER' }],
+      [{ ...shipment, fulfilledByOrganizationId: 'ORG_OTHER' }],
+      [{ ...shipment, fulfilledAt: new Date(0) }],
+      [{ ...shipment, trackingReference: 'x'.repeat(129) }],
+      [shipment, shipment],
+    ])('refuses an unverified shipment on detail %#', async (...fulfillments) => {
+      order.findUnique.mockResolvedValueOnce({ ...shipped, fulfillments });
+      const response = await read('/ORD_2').expect(404);
+      expect(response.text).not.toContain(shipment.trackingReference);
     });
 
     it('resumes at the extra order and ends on an exactly full second page', async () => {
