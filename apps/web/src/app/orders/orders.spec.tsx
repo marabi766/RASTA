@@ -1,9 +1,17 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import type { ReactNode } from 'react';
 
 import type { DemoMode } from '@/lib/demo-mode';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { EMPTY_ORDER_COMMAND_FORM } from '@/lib/order-fields';
+import { currentSession } from '@/server/current-session';
+import { callGateway, GatewayRequestError } from '@/server/gateway';
+import { pageContext, pageHref } from '@/server/page-context';
+import type { WebSession } from '@/server/session';
+import { credentialHeaders } from '@/server/session-organization';
+import { isBoundSubmissionId } from '@/server/submission';
+import { actingAccessToken } from '@/test/session-token';
 import {
   ORDER_COMMAND_FIELD_MAPPING,
   RECEIPT_NOTE_REFUSAL,
@@ -14,6 +22,7 @@ import {
 
 import { OrdersScreen, formatOrderAmount } from './OrdersScreen';
 import { OrderDetailScreen } from './[id]/OrderDetailScreen';
+import OrderDetailPage from './[id]/page';
 import type { OrderCommandFormState } from './[id]/form-state';
 import { TEST_CONTEXT } from '@/test/page-context';
 import { withContext } from '@/lib/page-context';
@@ -34,8 +43,17 @@ import { withContext } from '@/lib/page-context';
 
 let currentState: OrderCommandFormState = { kind: 'IDLE' };
 
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/gateway', () => ({
+  ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
+  callGateway: jest.fn(),
+}));
 jest.mock('@/server/env', () => ({
-  webServerEnv: () => ({ WEB_SESSION_SECRET: 's'.repeat(32) }),
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test',
+    WEB_SESSION_SECRET: 's'.repeat(32),
+    WEB_SESSION_MAX_AGE_SECONDS: 3600,
+  }),
 }));
 
 jest.mock('react', () => {
@@ -659,6 +677,176 @@ describe('the list', () => {
   const page = (items: Order[]): ReadResult<OrderPage> => ({
     kind: 'OK',
     data: { items, nextCursor: null },
+  });
+
+  describe('exact order lookup', () => {
+    const id = 'ORD_01K0123456789ABCDEFGHJKMNP';
+    const buyer: WebSession = {
+      subject: 'USR_TEST',
+      username: 'test',
+      organizationId: ORDER.buyerOrganizationId,
+      accessToken: actingAccessToken(ORDER.buyerOrganizationId, ['PROCUREMENT_USER']),
+      accessTokenExpiresAt: 2_000_000_000,
+      refreshToken: 'test-refresh',
+      csrfToken: CSRF,
+      issuedAt: 1_900_000_000,
+    };
+    const supplier = {
+      ...buyer,
+      organizationId: ORDER.supplierOrganizationId,
+      accessToken: actingAccessToken(ORDER.supplierOrganizationId, ['SUPPLIER']),
+    };
+    const gateway = jest.mocked(callGateway);
+    const disclosure = { data: { simulated: true }, correlationId: 'disclosure-test' };
+    const lookup = () => screen.getByRole('textbox', { name: 'شناسهٔ سفارش' });
+    const open = { name: 'مشاهدهٔ سفارش' };
+
+    beforeEach(() => {
+      gateway.mockReset();
+      jest.mocked(currentSession).mockReset();
+    });
+
+    async function followLookup(session: WebSession, role: 'BUYER' | 'SUPPLIER'): Promise<void> {
+      const filters = { role, status: 'CONFIRMED', cursor: 'ORD_PREV' };
+      const query = { ...filters, context: pageContext(session) };
+      const { rerender } = render(
+        <OrdersScreen result={page([])} query={query} demoMode="SIMULATED" />,
+      );
+      fireEvent.change(lookup(), { target: { value: ` ${id} ` } });
+      const link = screen.getByRole('link', open);
+      expect(link).toHaveAttribute('href', pageHref(session, `/orders/${id}`, filters));
+      expect(gateway).not.toHaveBeenCalled();
+
+      jest.mocked(currentSession).mockResolvedValueOnce(session);
+      const target = new URL(link.getAttribute('href') ?? '', 'http://portal.test');
+      const detailPage = await OrderDetailPage({
+        params: Promise.resolve({ id: target.pathname.slice('/orders/'.length) }),
+        searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+      });
+      const [[request]] = gateway.mock.calls;
+      expect(request.path).toBe(`/v1/orders/${id}`);
+      for (const [read] of gateway.mock.calls) {
+        expect(read.method ?? 'GET').toBe('GET');
+        expect(credentialHeaders(read.credential)).toEqual({
+          authorization: `Bearer ${session.accessToken}`,
+          'x-organization-id': session.organizationId,
+        });
+      }
+      const { children } = detailPage.props as { children: ReactNode };
+      rerender(<>{children}</>);
+    }
+
+    it.each(['BUYER', 'SUPPLIER'] as const)(
+      'opens an off-page dispatched order from the %s queue with only authorized controls',
+      async (role) => {
+        const session = role === 'BUYER' ? buyer : supplier;
+        const availableActions = role === 'BUYER' ? ['CONFIRM_RECEIPT', 'RAISE_DISPUTE'] : [];
+        gateway
+          .mockResolvedValueOnce({
+            data: { ...ORDER, id, availableActions },
+            correlationId: 'order-test',
+          })
+          .mockResolvedValueOnce({
+            data: { items: [], nextCursor: null },
+            correlationId: 'returns-test',
+          })
+          .mockResolvedValueOnce(disclosure);
+        await followLookup(session, role);
+        expect(screen.getByText(id)).toBeVisible();
+        expect(screen.getByRole('link', { name: 'بازگشت به فهرست سفارش‌ها' })).toHaveAttribute(
+          'href',
+          pageHref(session, '/orders', { role, status: 'CONFIRMED', cursor: 'ORD_PREV' }),
+        );
+        if (role === 'SUPPLIER') {
+          expect(formsOffered()).toEqual([]);
+          return;
+        }
+        const receipt = screen.getByRole<HTMLFormElement>('form', { name: 'تأیید دریافت' });
+        const acknowledgment = within(receipt).getByRole('checkbox');
+        expect(acknowledgment).toBeRequired();
+        expect(acknowledgment).not.toBeChecked();
+        const form = new FormData(receipt);
+        expect(form.get(CSRF_FIELD)).toBe(CSRF);
+        expect(isBoundSubmissionId(form.get(SUBMISSION_FIELD), buyer)).toBe(true);
+        expect(isBoundSubmissionId(form.get(SUBMISSION_FIELD), supplier)).toBe(false);
+        expect(form.get('orderQueue')).toBeTruthy();
+        expect(form.get('command')).toBe('CONFIRM_RECEIPT');
+      },
+    );
+
+    it('clears the lookup before rendering another organization’s queue', () => {
+      const queue = (session: WebSession) => (
+        <OrdersScreen
+          result={page([])}
+          query={{ role: 'BUYER', context: pageContext(session) }}
+          demoMode="REAL"
+        />
+      );
+      const { rerender } = render(queue(buyer));
+      fireEvent.change(lookup(), { target: { value: id } });
+      expect(screen.getByRole('link', open)).toBeVisible();
+      rerender(queue(supplier));
+      expect(lookup()).toHaveValue('');
+      expect(screen.queryByRole('link', open)).toBeNull();
+      fireEvent.click(screen.getByRole('button', open));
+      expect(lookup()).toHaveAttribute('aria-invalid', 'true');
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      '',
+      'ORD_1',
+      id.replace('ORD_', 'OFR_'),
+      id.replace('K', 'I'),
+      `${id}0`,
+      `${id}/..`,
+      `${id}?ctx=other`,
+    ])('rejects malformed input %j without leaving the previous link active', (value) => {
+      render(
+        <OrdersScreen
+          result={page([ORDER])}
+          query={{ role: 'BUYER', context: TEST_CONTEXT }}
+          demoMode="REAL"
+        />,
+      );
+      fireEvent.change(lookup(), { target: { value: id } });
+      expect(screen.getByRole('link', open)).toBeVisible();
+      fireEvent.change(lookup(), { target: { value } });
+      fireEvent.keyDown(lookup(), { key: 'Enter' });
+      expect(lookup()).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.queryByRole('link', open)).toBeNull();
+      expect(gateway).not.toHaveBeenCalled();
+    });
+
+    it.each(['absent', 'misrouted'])('conceals a foreign order when %s', async (response) => {
+      if (response === 'absent') {
+        gateway.mockRejectedValueOnce(new GatewayRequestError(404, 'missing-test'));
+      } else {
+        gateway.mockResolvedValueOnce({
+          data: {
+            ...ORDER,
+            id,
+            buyerOrganizationId: 'ORG_OTHER',
+            availableActions: ['CONFIRM_RECEIPT'],
+          },
+          correlationId: 'misrouted-test',
+        });
+      }
+      gateway.mockResolvedValueOnce(disclosure);
+      await followLookup(buyer, 'BUYER');
+      expect(gateway.mock.calls.map(([read]) => read.path)).toEqual([
+        `/v1/orders/${id}`,
+        '/v1/wallets/provider/disclosure',
+      ]);
+      if (response === 'absent')
+        expect(screen.getByText('سفارشی با این شناسه یافت نشد')).toBeVisible();
+      expect(document.body).not.toHaveTextContent(id);
+      expect(document.body).not.toHaveTextContent('فیلتر روغن');
+      expect(document.body).not.toHaveTextContent(
+        formatOrderAmount(ORDER.totalAmountMinor, ORDER.currency),
+      );
+      expect(formsOffered()).toEqual([]);
+    });
   });
 
   it('keeps each supplier picking list and delivery shortcut with its own order', () => {

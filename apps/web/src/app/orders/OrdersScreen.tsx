@@ -27,6 +27,7 @@ import { MONEY_EFFECTS, mayOffer, type DemoMode } from '@/lib/demo-mode';
 import type { Order, OrderListQuery, OrderPage, ReadResult } from '@/server/orders';
 import type { PageParams } from '@/server/page-context';
 import { contextHref, type InContext } from '@/lib/page-context';
+import { OrderLookup } from './OrderLookup';
 
 /**
  * The order list (docs/16 § ۱۶٫۶, `/orders`).
@@ -206,9 +207,9 @@ function OrderRow({
   demoMode: DemoMode;
 }): React.JSX.Element {
   const encodedId = encodeURIComponent(order.id);
-  const { role, context } = query;
-  const queue = orderQueueParams(query, role) ?? { role };
-  const detailHref = contextHref(context, `/orders/${encodedId}`, { ...queue });
+  const { context, ...queue } = query;
+  const { role } = queue;
+  const detailHref = contextHref(context, `/orders/${encodedId}`, queue);
   const titleId = `order-${encodedId}`;
   const offered = order.availableActions.filter((command) =>
     mayOffer(demoMode, MONEY_EFFECTS.order[command]),
@@ -327,17 +328,22 @@ function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.E
   }
 
   const page = result.data;
+  const detailQuery = {
+    ...(orderQueueParams(query, query.role) ?? { role: query.role }),
+    context: query.context,
+  };
 
   return (
     <Section headingId="orders" title={ORDER_LIST_ROLE_LABELS[query.role]}>
       <StatusFilters query={query} />
+      <OrderLookup key={query.context} query={detailQuery} />
       {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
       {page.items.length === 0 ? (
         <EmptyOrders query={query} />
       ) : (
         <ul className="flex flex-col gap-3">
           {page.items.map((order) => (
-            <OrderRow key={order.id} order={order} query={query} demoMode={demoMode} />
+            <OrderRow key={order.id} order={order} query={detailQuery} demoMode={demoMode} />
           ))}
         </ul>
       )}
