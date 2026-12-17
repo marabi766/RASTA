@@ -53,7 +53,10 @@ function selected(row: Stored, { where }: Selection): boolean {
   );
 }
 
-function harness(initial: { preferences?: Stored[]; quietHours?: QuietHoursRow | null } = {}) {
+function harness(
+  initial: { preferences?: Stored[]; quietHours?: QuietHoursRow | null } = {},
+  shortWrite?: 'delete' | 'insert',
+) {
   let preferences: Stored[] = [...(initial.preferences ?? [])];
   let quietHours: QuietHoursRow | null = initial.quietHours ?? null;
 
@@ -64,13 +67,15 @@ function harness(initial: { preferences?: Stored[]; quietHours?: QuietHoursRow |
         preferences.filter((row) => selected(row, query)),
       ),
       deleteMany: jest.fn(async (query: Selection) => {
-        const before = preferences.length;
-        preferences = preferences.filter((row) => !selected(row, query));
-        return { count: before - preferences.length };
+        const matches = preferences.filter((row) => selected(row, query));
+        if (shortWrite === 'delete') matches.pop();
+        preferences = preferences.filter((row) => !matches.includes(row));
+        return { count: matches.length };
       }),
       createMany: jest.fn(async ({ data }: { data: Stored[] }) => {
-        preferences.push(...data);
-        return { count: data.length };
+        const inserted = shortWrite === 'insert' ? data.slice(1) : data;
+        preferences.push(...inserted);
+        return { count: inserted.length };
       }),
     },
     notificationQuietHours: {
@@ -93,7 +98,17 @@ function harness(initial: { preferences?: Stored[]; quietHours?: QuietHoursRow |
 
   const prisma = {
     client: tx,
-    transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+    transaction: jest.fn(async (fn: (client: typeof tx) => Promise<unknown>) => {
+      const saved = { preferences: [...preferences], quietHours };
+      try {
+        return await fn(tx);
+      } catch (error) {
+        // Restore rows but keep every enqueue attempt observable, even on rollback.
+        preferences = saved.preferences;
+        quietHours = saved.quietHours;
+        throw error;
+      }
+    }),
   } as unknown as PrismaService;
 
   const enqueued: Array<{
@@ -131,6 +146,44 @@ const input = (overrides: Partial<PreferenceInput>): PreferenceInput =>
   }) as PreferenceInput;
 
 describe('replaceOwn — audit', () => {
+  it.each(['delete', 'insert'] as const)(
+    'rolls back a short %s before enqueueing an audit event',
+    async (operation) => {
+      const rule = {
+        scope: 'RULE',
+        scopeKey: 'inspection.expiring',
+        channel: 'EMAIL',
+        enabled: false,
+      };
+      const original = [
+        rule,
+        { ...rule, scope: 'GLOBAL', scopeKey: null },
+        { ...rule, scopeKey: 'insurance.expiring' },
+        { ...rule, userId: 'USR_2' },
+        { ...rule, organizationId: 'ORG_B' },
+      ];
+      const h = harness({ preferences: original }, operation);
+      const replacement = [
+        input({ enabled: true }),
+        input({ channel: 'IN_APP' }),
+        input({ scope: 'GLOBAL', scopeKey: null, channel: 'IN_APP' }),
+      ];
+
+      await expect(
+        h.repository.replaceOwn(ACTOR, replacement, ACTIVE_KEYS, NOW),
+      ).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+      });
+
+      expect(h.tx.notificationPreference.deleteMany).toHaveBeenCalledTimes(1);
+      expect(h.tx.notificationPreference.createMany).toHaveBeenCalledTimes(
+        operation === 'delete' ? 0 : 1,
+      );
+      expect(h.stored().preferences).toEqual(original);
+      expect(h.enqueued).toEqual([]);
+    },
+  );
+
   it('records exactly one NOTIFICATION_PREFERENCES_REPLACED, in the write transaction, under the actor’s tenant', async () => {
     const h = harness();
 
@@ -256,7 +309,11 @@ it('edits only active rows for this user and tenant, retaining paused choices th
     async () => {
       expect(await parts.listOwn()).toEqual({ preferences: [inspection] });
       expect(await parts.replaceOwn(edited)).toEqual({ preferences: edited });
+      expect(h.enqueued).toHaveLength(1);
       await parts.replaceOwn([...edited].reverse());
+      expect(h.enqueued).toHaveLength(1);
+      expect(h.tx.notificationPreference.createMany).toHaveBeenCalledTimes(1);
+      expect(h.stored().preferences).toEqual(expect.arrayContaining(untouched));
       expect(
         await parts.effective({ ruleKey: inspection.scopeKey, channel: 'EMAIL' }),
       ).toMatchObject({
