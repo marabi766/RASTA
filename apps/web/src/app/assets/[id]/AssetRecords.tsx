@@ -373,9 +373,9 @@ export function AssetRecords({
                 </Alert>
               ) : null}
               <InsuranceQuotes data={quotes.data} />
-              {renewal === undefined &&
-              quoteLinks &&
-              quotes.review?.assetId === quoteLinks.assetId ? (
+              {quoteLinks &&
+              quotes.review?.assetId === quoteLinks.assetId &&
+              quotes.review.renewalPolicyId === (renewal?.id ?? null) ? (
                 <InsuranceReview
                   key={JSON.stringify([quoteLinks.context, quotes.review.tokens])}
                   review={quotes.review}

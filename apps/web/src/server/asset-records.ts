@@ -261,9 +261,10 @@ async function readInsuranceQuotes(
   );
 }
 
-const REVIEW_PURPOSE = 'new-policy-fixture-review';
+const REVIEW_PURPOSE = 'insurance-fixture-review';
 const reviewSelection = z.object({
   assetId: assetIdSchema,
+  renewalPolicyId: policyId.nullable(),
   sample: z.enum(['sampleA', 'sampleB']),
   terms: z.string(),
 });
@@ -271,6 +272,7 @@ type Sample = z.infer<typeof reviewSelection>['sample'];
 
 export interface InsuranceReviewForm {
   readonly assetId: string;
+  readonly renewalPolicyId: string | null;
   readonly csrfToken: string;
   readonly tokens: Partial<Record<Sample, string>>;
 }
@@ -279,11 +281,17 @@ export type InsuranceQuoteRead = ReadResult<InsuranceComparison> & {
   readonly review?: InsuranceReviewForm;
 };
 
-// Both inputs are parsed by the same strict contract. Bind only the chosen offer
-// and its window, keeping raw amounts out of the signed form value.
-function termsDigest(data: InsuranceComparison, sample: Sample): string {
+// A changed expiry can change the disclosed gap even if the quote starts
+// at the same UTC midnight. Keep amounts and policy details out of the token.
+function termsDigest(
+  data: InsuranceComparison,
+  sample: Sample,
+  renewal?: InsurancePolicySummary,
+): string {
   return createHash('sha256')
-    .update(JSON.stringify([data.window, data.offers[sample]]))
+    .update(
+      JSON.stringify([data.window, data.offers[sample], renewal?.validFrom, renewal?.validTo]),
+    )
     .digest('base64url');
 }
 
@@ -294,25 +302,25 @@ export async function fetchInsuranceQuotes(
 ): Promise<InsuranceQuoteRead | undefined> {
   const result = await readInsuranceQuotes(session, assetId, renewal);
   if (
-    renewal ||
     result?.kind !== 'OK' ||
     !assetIdSchema.safeParse(assetId).success ||
     !canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
   )
     return result;
 
+  const renewalPolicyId = renewal?.id ?? null;
   const tokens: InsuranceReviewForm['tokens'] = {};
   for (const sample of reviewSelection.shape.sample.options) {
     if (result.data.offers[sample].status !== 'AVAILABLE') continue;
     tokens[sample] = signPayload(
       session,
       REVIEW_PURPOSE,
-      { assetId, sample, terms: termsDigest(result.data, sample) },
+      { assetId, renewalPolicyId, sample, terms: termsDigest(result.data, sample, renewal) },
       webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
     );
   }
   if (!Object.keys(tokens).length) return result;
-  return { ...result, review: { assetId, csrfToken: session.csrfToken, tokens } };
+  return { ...result, review: { assetId, renewalPolicyId, csrfToken: session.csrfToken, tokens } };
 }
 
 export type InsuranceReviewResult =
@@ -327,23 +335,34 @@ export type InsuranceReviewResult =
 export async function reviewInsuranceQuote(
   session: WebSession,
   assetId: string,
+  renewalPolicyId: string | null,
   token: unknown,
 ): Promise<InsuranceReviewResult> {
   const selection = verifyPayload(session, REVIEW_PURPOSE, token, reviewSelection);
   if (
     !selection ||
     selection.assetId !== assetId ||
+    selection.renewalPolicyId !== renewalPolicyId ||
     !canRecordAssetCompliance(sessionWriteRoles(session) ?? [])
   ) {
     return { kind: 'UNAVAILABLE' };
   }
-  // Only the fresh, tenant-scoped GET can authorize disclosure. No issuance or purchase.
-  const result = await readInsuranceQuotes(session, selection.assetId);
+  // Never downgrade a missing or ambiguous renewal to a new-policy quote.
+  let renewal: InsurancePolicySummary | undefined;
+  if (selection.renewalPolicyId !== null) {
+    const policies = await fetchInsurancePolicies(session, selection.assetId);
+    if (policies?.kind !== 'OK') return { kind: 'UNAVAILABLE' };
+    const matches = policies.data.filter((policy) => policy.id === selection.renewalPolicyId);
+    if (matches.length !== 1 || !matches[0]) return { kind: 'UNAVAILABLE' };
+    renewal = matches[0];
+  }
+  // The scoped quote GET checks current ownership and overlaps again after the list read.
+  const result = await readInsuranceQuotes(session, selection.assetId, renewal);
   if (result?.kind !== 'OK') return { kind: 'UNAVAILABLE' };
   const { sample } = selection;
   const offer = result.data.offers[sample];
   if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
-  if (termsDigest(result.data, sample) !== selection.terms) return { kind: 'CHANGED' };
+  if (termsDigest(result.data, sample, renewal) !== selection.terms) return { kind: 'CHANGED' };
   return { kind: 'REVIEWED', sample, window: result.data.window, offer };
 }
 

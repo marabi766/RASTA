@@ -379,7 +379,12 @@ describe('fixture comparison', () => {
 
   const selectable = {
     ...ok(comparison),
-    review: { assetId: quoteLinks.assetId, csrfToken: 'csrf', tokens: { sampleA: 'selection' } },
+    review: {
+      assetId: quoteLinks.assetId,
+      renewalPolicyId: null,
+      csrfToken: 'csrf',
+      tokens: { sampleA: 'selection' },
+    },
   };
 
   it('submits only an available selection, shows exact simulated terms and clears a stale review', async () => {
@@ -402,8 +407,9 @@ describe('fixture comparison', () => {
     expect(section.getAllByRole('button')).toHaveLength(1);
     fireEvent.click(button);
     expect(await section.findByText('شرایط آزمایشی بیمه‌گر نمونهٔ الف')).toBeInTheDocument();
-    const [assetId, , form] = action.mock.calls[0]!;
+    const [assetId, renewalPolicyId, , form] = action.mock.calls.at(-1)!;
     expect(assetId).toBe(quoteLinks.assetId);
+    expect(renewalPolicyId).toBeNull();
     expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
     expect(form.getAll(BASELINE_FIELD)).toEqual(['selection']);
     expect(section.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
@@ -418,8 +424,39 @@ describe('fixture comparison', () => {
     expect(section.queryByText(/حق بیمهٔ نمونه/)).toBeNull();
   });
 
-  it('never draws review controls for renewals or a different asset', () => {
+  it('reviews only the pinned renewal, displaying the exact rial amount and both Tehran dates', async () => {
+    const action = jest.mocked(submitInsuranceReview);
+    action.mockResolvedValueOnce({
+      kind: 'REVIEWED',
+      sample: 'sampleA',
+      window: comparison.window,
+      offer: comparison.offers.sampleA,
+    });
+    const review = { ...selectable.review, renewalPolicyId: renewal.id };
+    const { container } = render(
+      <AssetRecords {...renewalProps} quotes={{ ...selectable, review }} />,
+    );
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    expect(section.getByText('بررسی آزمایشی تمدید بیمه‌نامه')).toBeInTheDocument();
+    expect(section.getByText(/صادر یا تمدید نمی‌شود و پوششی ایجاد نمی‌شود/)).toBeInTheDocument();
+    fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+    const heading = await section.findByText('شرایط آزمایشی بیمه‌گر نمونهٔ الف');
+    const terms = within(heading.parentElement!);
+    expect(terms.getByText('حق بیمهٔ نمونه ۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال')).toBeInTheDocument();
+    expect(terms.getByText(formatJalaliDateTime(comparison.window.validFrom))).toBeInTheDocument();
+    expect(terms.getByText(formatJalaliDateTime(comparison.window.validTo))).toBeInTheDocument();
+    const [assetId, policyId, , form] = action.mock.calls.at(-1)!;
+    expect([assetId, policyId]).toEqual([quoteLinks.assetId, renewal.id]);
+    expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
+    expect(form.getAll(BASELINE_FIELD)).toEqual(['selection']);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('hides review controls on a mismatched review mode, policy or asset', () => {
     const { rerender } = render(<AssetRecords {...renewalProps} quotes={selectable} />);
+    expect(screen.queryByRole('button')).toBeNull();
+    const review = { ...selectable.review, renewalPolicyId: 'INS_01J00000000000000000000001' };
+    rerender(<AssetRecords {...renewalProps} quotes={{ ...selectable, review }} />);
     expect(screen.queryByRole('button')).toBeNull();
     rerender(
       <AssetRecords
