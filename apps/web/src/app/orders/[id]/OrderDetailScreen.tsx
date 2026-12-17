@@ -51,6 +51,7 @@ export interface OrderDetailScreenProps {
   readonly result: ReadResult<OrderDetail>;
   /** The active organization is the buyer. Selects guidance and links only. */
   readonly isBuyer?: boolean;
+  readonly offerLinks?: ReadonlyMap<string, string>;
   readonly csrfToken: string;
   readonly queueToken?: string;
   /** One fresh id per form — `submission.ts`: one per form, never shared. */
@@ -102,7 +103,18 @@ function Stepper({ order }: { order: Order }) {
 // A historical line is readable even when its id cannot name a catalogue route.
 const PRODUCT_SEGMENT = /^PRD[_-][A-Za-z0-9_-]{1,60}$/;
 
-function Lines({ order, comparisonContext }: { order: Order; comparisonContext: string | null }) {
+const LINE_LINK_CLASS =
+  'mt-1 inline-block text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus';
+
+function Lines({
+  order,
+  comparisonContext,
+  offerLinks,
+}: {
+  order: Order;
+  comparisonContext: string | null;
+  offerLinks?: ReadonlyMap<string, string>;
+}) {
   return (
     <TableScroll label="اقلام سفارش">
       <table className="w-full text-sm [&_td]:whitespace-nowrap [&_td]:p-2 [&_th]:px-2">
@@ -134,9 +146,22 @@ function Lines({ order, comparisonContext }: { order: Order; comparisonContext: 
                 <span className="block text-xs text-content-muted">
                   شناسهٔ پیشنهاد <Identifier>{line.offerId}</Identifier>
                 </span>
+                {offerLinks?.has(line.offerId) ? (
+                  <a
+                    className={LINE_LINK_CLASS}
+                    href={offerLinks.get(line.offerId)}
+                    referrerPolicy="no-referrer"
+                  >
+                    جست‌وجو در پیشنهادهای من
+                    <span className="sr-only">
+                      {' '}
+                      با شناسهٔ <Identifier>{line.offerId}</Identifier>
+                    </span>
+                  </a>
+                ) : null}
                 {comparisonContext && PRODUCT_SEGMENT.test(line.productId) ? (
                   <a
-                    className="mt-1 inline-block text-accent-on-surface underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                    className={LINE_LINK_CLASS}
                     href={contextHref(
                       comparisonContext,
                       `/marketplace/${encodeURIComponent(line.productId)}`,
@@ -294,6 +319,7 @@ const DONE_MESSAGES: Readonly<Record<OrderCommand, string>> = {
 export function OrderDetailScreen({
   result,
   isBuyer = false,
+  offerLinks,
   csrfToken,
   queueToken,
   mintSubmissionId,
@@ -412,7 +438,7 @@ export function OrderDetailScreen({
               : 'پیش از ثبت سفارش تازه می‌توانید تعداد را تغییر دهید.'}
           </p>
         ) : null}
-        <Lines order={order} comparisonContext={comparisonContext} />
+        <Lines order={order} comparisonContext={comparisonContext} offerLinks={offerLinks} />
       </Section>
 
       {returns ? (

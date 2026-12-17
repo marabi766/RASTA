@@ -9,6 +9,8 @@ import type { ReadResult } from './assets';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { catalogueQuery } from './marketplace';
+import type { Order } from './orders';
+import { pageHref } from './page-context';
 import type { WebSession } from './session';
 import { sessionAuthority, tenantCredential } from './session-organization';
 
@@ -88,6 +90,28 @@ function sellerOrganization(session: WebSession): string | null {
     return null;
   }
   return authority.organizationId;
+}
+
+export function sellerOfferLinks(
+  session: WebSession,
+  order: Pick<Order, 'supplierOrganizationId' | 'buyerOrganizationId' | 'lines'>,
+): ReadonlyMap<string, string> {
+  const links = new Map<string, string>();
+  const organizationId = sellerOrganization(session);
+  if (
+    !organizationId ||
+    organizationId !== order.supplierOrganizationId ||
+    organizationId === order.buyerOrganizationId
+  )
+    return links;
+
+  // Keep historical identifiers readable without sending arbitrary text to search.
+  for (const { offerId } of order.lines) {
+    if (catalogueId.safeParse(offerId).success) {
+      links.set(offerId, pageHref(session, '/marketplace/offers', { offerQ: offerId }));
+    }
+  }
+  return links;
 }
 
 export async function listSellerOffers(
