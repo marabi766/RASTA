@@ -1,3 +1,4 @@
+import { isUint8Array } from 'node:util/types';
 import { Inject, Injectable } from '@nestjs/common';
 import { ERROR_CODES, prefixedIdSchema } from '@rasta/contracts';
 import { RastaError, currentActor, getContext } from '@rasta/nest-common';
@@ -51,6 +52,27 @@ const INCONSISTENT_RFQ_IDENTITY = 'RFQ identity is inconsistent';
 type ReplayCommand =
   | { command: 'PUT'; expectedRevision: number | undefined }
   | { command: 'WITHDRAW'; expectedRevision: number };
+
+function sameInstant(value: Date, expected: Date): boolean {
+  return value instanceof Date && value.getTime() === expected.getTime();
+}
+
+function matchesSeal(row: Quotation, sealed: SealedEnvelope): boolean {
+  return (
+    row.sealVersion === sealed.version &&
+    row.keyId === sealed.keyId &&
+    row.contentCommitment === sealed.contentCommitment &&
+    row.ciphertextSha256 === sealed.ciphertextSha256 &&
+    isUint8Array(row.nonce) &&
+    sealed.nonce.equals(row.nonce) &&
+    isUint8Array(row.ciphertext) &&
+    sealed.ciphertext.equals(row.ciphertext) &&
+    isUint8Array(row.tag) &&
+    sealed.tag.equals(row.tag) &&
+    isUint8Array(row.wrappedContentKey) &&
+    sealed.wrappedContentKey.equals(row.wrappedContentKey)
+  );
+}
 
 function inReceiptWindow(row: ReceiptSnapshot, at: Date | null): at is Date {
   return (
@@ -327,6 +349,27 @@ export class QuotationService {
         throw RastaError.optimisticLockFailed('Quotation', own.id);
       }
 
+      // Revisions preserve the first submission. Confirm the new seal before extending the chain.
+      const saved = await this.repository.findOwn(tx, rfq, supplier.organizationId);
+      if (
+        !saved ||
+        saved.id !== quotationId ||
+        saved.organizationId !== rfq.organizationId ||
+        saved.rfqId !== rfq.id ||
+        saved.supplierOrganizationId !== supplier.organizationId ||
+        saved.revision !== revision ||
+        saved.status !== 'SUBMITTED' ||
+        saved.withdrawnAt !== null ||
+        saved.submittedBy !== (own ? own.submittedBy : actor) ||
+        !sameInstant(saved.submittedAt, own ? own.submittedAt : at) ||
+        saved.updatedBy !== actor ||
+        !sameInstant(saved.updatedAt, at) ||
+        !sameInstant(saved.receivedAt, at) ||
+        !matchesSeal(saved, sealed)
+      ) {
+        throw RastaError.internal(INCONSISTENT_RECEIPT);
+      }
+
       const link = await this.appendReceipt(tx, rfq, {
         quotationId,
         revision,
@@ -334,6 +377,8 @@ export class QuotationService {
         at,
         eligibleAsOf,
       });
+      const receipt = await this.ownView(tx, saved);
+      if (receipt.receipt !== link.receipt) throw RastaError.internal(INCONSISTENT_RECEIPT);
       await this.publisher.enqueue(tx, {
         eventName: revision === 1 ? 'QUOTATION_SUBMITTED' : 'QUOTATION_REVISED',
         aggregateId: rfq.id,
@@ -353,9 +398,7 @@ export class QuotationService {
           submittedBy: actor,
         },
       });
-      const saved = await this.repository.findOwn(tx, rfq, supplier.organizationId);
-      if (!saved) throw RastaError.internal(INCONSISTENT_RECEIPT);
-      return this.ownView(tx, saved);
+      return receipt;
     });
   }
 
