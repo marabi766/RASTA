@@ -167,6 +167,13 @@ describe('demand read access', () => {
 });
 
 describe('the list', () => {
+  const withdrawn = demand({
+    id: OTHER_DEMAND_ID,
+    status: 'WITHDRAWN',
+    withdrawnAt: '2026-11-01T09:00:00.000Z',
+    version: 2,
+  });
+
   it('asks for this organization’s demands, a page at a time, filtered by status', async () => {
     const { seen } = gateway(ok({ items: [demand()], nextCursor: 'C2' }));
     const result = await fetchDemands(S, { status: 'SUBMITTED', cursor: 'C1' });
@@ -179,6 +186,38 @@ describe('the list', () => {
       cursor: 'C1',
     });
     expect(seen[0]!.headers.get('x-organization-id')).toBe('ORG-BUYER');
+  });
+
+  it.each([
+    { page: 'initial', before: [] },
+    { page: 'follow-up', before: [ok({ items: [], nextCursor: 'C2' })] },
+  ])(
+    'rejects the whole $page page if a same-organization row contradicts the status',
+    async ({ before }) => {
+      const { seen } = gateway(...before, ok({ items: [demand(), withdrawn], nextCursor: 'MORE' }));
+      const result = await fetchDemands(S, { status: 'SUBMITTED' });
+      expect(seen).toHaveLength(before.length + 1);
+      expect(result).toEqual({
+        kind: 'MALFORMED',
+        correlationId: seen[before.length]!.headers.get('x-correlation-id'),
+      });
+    },
+  );
+
+  it('keeps the requested status across empty pages and returns matching rows', async () => {
+    const data = { items: [withdrawn], nextCursor: 'MORE' };
+    const { seen } = gateway(ok({ items: [], nextCursor: 'C2' }), ok(data));
+    expect(await fetchDemands(S, { status: 'WITHDRAWN' })).toEqual({ kind: 'OK', data });
+    expect(seen.map((call) => new URL(call.url).searchParams.get('status'))).toEqual([
+      'WITHDRAWN',
+      'WITHDRAWN',
+    ]);
+  });
+
+  it('returns mixed statuses intact when no filter was requested', async () => {
+    const data = { items: [demand(), withdrawn], nextCursor: 'MORE' };
+    gateway(ok(data));
+    expect(await fetchDemands(S)).toEqual({ kind: 'OK', data });
   });
 
   it('follows the cursor past empty pages and stops at the first page with demands', async () => {

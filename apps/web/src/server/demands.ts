@@ -190,15 +190,18 @@ export async function fetchDemands(
   session: WebSession,
   query: DemandListQuery = {},
 ): Promise<ReadResult<DemandPage>> {
+  const { status } = query;
   let cursor = query.cursor ?? null;
   const requested = new Set<string>();
-  // Validate progress before exposing rows or a continuation, including on the last page.
+  // Validate the filter and cursor on every page before exposing any rows or continuation.
   const pageSchema = demandPageSchema.refine(
-    ({ nextCursor }) => nextCursor === null || !requested.has(nextCursor),
+    ({ items, nextCursor }) =>
+      (nextCursor === null || !requested.has(nextCursor)) &&
+      (!status || items.every((item) => item.status === status)),
   );
   for (let page = 1; ; page += 1) {
     const search = new URLSearchParams({ limit: String(DEMANDS_PER_PAGE) });
-    if (query.status) search.set('status', query.status);
+    if (status) search.set('status', status);
     if (cursor) {
       requested.add(cursor);
       search.set('cursor', cursor);
