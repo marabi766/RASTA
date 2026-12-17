@@ -485,9 +485,41 @@ test.describe('direct parts order through receipt', () => {
   } as const;
   const detailPath = `/orders/${id}`;
 
+  async function openIncomingOrder(page: Page, context: string): Promise<void> {
+    await page.goto('/search');
+    const main = page.getByRole('main');
+    await main.getByRole('searchbox').fill(id);
+    await expect(main.getByText('۱ نتیجه', { exact: true })).toBeVisible();
+    await expect(main.getByRole('heading', { name: 'سفارش‌های دریافتی' })).toBeVisible();
+    const result = main.locator('a[href^="/orders/"]');
+    await expect(result).toHaveCount(1);
+    await expect(result).toContainText('سفارش دریافتی');
+    await expect(result).toContainText(id);
+    const target = `${detailPath}?role=SUPPLIER&ctx=${context}`;
+    await expect(result).toHaveAttribute('href', target);
+    await result.click();
+    await expect(page).toHaveURL(target);
+  }
+
+  async function openByReference(page: Page, target: string): Promise<void> {
+    const main = page.getByRole('main');
+    const input = main.getByRole('textbox', { name: 'شناسهٔ سفارش' });
+    const label = { name: 'مشاهدهٔ سفارش', exact: true };
+    const link = main.getByRole('link', label);
+    await input.fill(id.slice(0, -1));
+    await main.getByRole('button', label).click();
+    await expect(main.getByText('شناسهٔ سفارش معتبر نیست.', { exact: true })).toBeVisible();
+    await expect(link).toHaveCount(0);
+    await input.fill(id);
+    await expect(link).toHaveAttribute('href', target);
+    await link.click();
+    await expect(page).toHaveURL(target);
+  }
+
   async function visitHomeQueue(
     page: Page,
     role: keyof typeof queues,
+    context: string,
     action: 'open-order' | 'verify-empty',
   ): Promise<void> {
     const queue = queues[role];
@@ -496,6 +528,7 @@ test.describe('direct parts order through receipt', () => {
     const shortcut = main.getByRole('link', { name: queue.shortcut, exact: true });
     await expect(shortcut).toHaveAttribute('href', queue.href);
     await shortcut.click();
+    await expect(page).toHaveURL((url) => url.searchParams.get('ctx') === context);
     await expect(
       main.getByRole('navigation', { name: 'سمت سفارش' })
         .getByRole('link', { name: queue.side, exact: true }),
@@ -513,6 +546,7 @@ test.describe('direct parts order through receipt', () => {
     const target = detailPath + new URL(page.url()).search;
     await expect(order).toContainText(id);
     await expect(order).toHaveAttribute('href', target);
+    if (role === 'BUYER') return openByReference(page, target);
     await order.click();
     await expect(page).toHaveURL(target);
   }
@@ -523,6 +557,7 @@ test.describe('direct parts order through receipt', () => {
     allowed: readonly OrderCommand[],
   ): Promise<void> {
     const main = page.getByRole('main');
+    await expect(main.getByText(id, { exact: true })).toBeVisible();
     await expect(main.getByText(/پلتفرم به هیچ بانک یا درگاه واقعی متصل نیست/)).toBeVisible();
     await expect(
       main.getByRole('list', { name: 'مراحل سفارش' }).locator('[aria-current="step"]'),
@@ -540,6 +575,34 @@ test.describe('direct parts order through receipt', () => {
     }
   }
 
+  test.beforeEach(() => {
+    expect(loadProvinceProfile().provinceId).toBe('ci-live-fixture');
+    expect(gatewayUrl('')).toBe('http://localhost:3000');
+  });
+
+  test('portal search excludes the order from both lists of an unrelated organization', async ({
+    context,
+    page,
+  }) => {
+    // Platform roles may read details directly, but lists belong to the acting organization.
+    const outsider = await installLiveSession(context, 'unionAdmin');
+    expect(outsider.organizationId).toBe('ORG-UNION-YAZD');
+    await page.goto('/search');
+    const main = page.getByRole('main');
+    const input = main.getByRole('searchbox');
+    await expect(input).toBeVisible();
+    // Check the serialized search entries before typing the reference into the page.
+    expect((await page.content()).includes(id)).toBe(false);
+    await input.fill(id);
+    await expect(main.getByText('نتیجه‌ای پیدا نشد', { exact: true })).toBeVisible();
+    // Only successfully loaded sources have coverage links.
+    await expect(main.getByRole('link', { name: 'سفارش‌های خرید', exact: true }))
+      .toHaveAttribute('href', '/orders');
+    await expect(main.getByRole('link', { name: 'سفارش‌های دریافتی', exact: true }))
+      .toHaveAttribute('href', `/orders?role=SUPPLIER&ctx=${outsider.context}`);
+    await expect(main.locator('a[href^="/orders/"]')).toHaveCount(0);
+  });
+
   test('supplier accepts and dispatches once, buyer confirms receipt once without settlement', async ({
     browser,
     context,
@@ -547,8 +610,6 @@ test.describe('direct parts order through receipt', () => {
     request,
   }) => {
     test.setTimeout(90_000);
-    expect(loadProvinceProfile().provinceId).toBe('ci-live-fixture');
-    expect(gatewayUrl('')).toBe('http://localhost:3000');
     // CI sets this on marketplace-service itself, not on the browser runner.
     if (!process.env.CI || process.env.MARKETPLACE_TEMPORAL_ENABLED !== undefined) {
       expect(process.env.MARKETPLACE_TEMPORAL_ENABLED).toBe('false');
@@ -590,15 +651,25 @@ test.describe('direct parts order through receipt', () => {
       for (const { from, command, path, success, to, milestone } of steps) {
         const receipt = command === 'CONFIRM_RECEIPT';
         if (command === 'FULFILL') {
-          await visitHomeQueue(supplierPage, 'SUPPLIER', 'open-order');
+          await visitHomeQueue(supplierPage, 'SUPPLIER', supplier.context, 'open-order');
         } else {
-          await supplierPage.goto(detailPath);
+          await openIncomingOrder(supplierPage, supplier.context);
         }
         await checkControls(supplierPage, from, receipt ? [] : [command]);
+        if (command === 'CONFIRM') {
+          // Both are parties, but the supplier's search link belongs to its tenant alone.
+          await buyerPage.goto(supplierPage.url());
+          const main = buyerPage.getByRole('main');
+          await expect(main.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+          await expect(main.getByText(id, { exact: true })).toHaveCount(0);
+          await expect(main.getByRole('list', { name: 'مراحل سفارش' })).toHaveCount(0);
+          await expect(main.getByRole('form')).toHaveCount(0);
+        }
         if (receipt) {
-          await visitHomeQueue(buyerPage, 'BUYER', 'open-order');
+          await visitHomeQueue(buyerPage, 'BUYER', buyer.context, 'open-order');
         } else {
-          await buyerPage.goto(detailPath);
+          await buyerPage.goto('/orders');
+          await openByReference(buyerPage, `${detailPath}?role=BUYER&ctx=${buyer.context}`);
         }
         await checkControls(
           buyerPage,
@@ -646,17 +717,18 @@ test.describe('direct parts order through receipt', () => {
         expect(replay.status()).toBe(200);
         expect(snapshot.parse(await replay.json())).toEqual(snapshot.parse(persisted));
         if (command === 'FULFILL') {
-          await visitHomeQueue(supplierPage, 'SUPPLIER', 'verify-empty');
+          await visitHomeQueue(supplierPage, 'SUPPLIER', supplier.context, 'verify-empty');
         }
         expect(await readOrder()).toEqual(persisted);
         before = persisted;
       }
 
-      await buyerPage.goto(detailPath);
+      await buyerPage.goto('/orders');
+      await openByReference(buyerPage, `${detailPath}?role=BUYER&ctx=${buyer.context}`);
       await checkControls(buyerPage, 'RECEIPT_CONFIRMED', ['RAISE_DISPUTE']);
-      await supplierPage.goto(detailPath);
+      await openIncomingOrder(supplierPage, supplier.context);
       await checkControls(supplierPage, 'RECEIPT_CONFIRMED', []);
-      await visitHomeQueue(buyerPage, 'BUYER', 'verify-empty');
+      await visitHomeQueue(buyerPage, 'BUYER', buyer.context, 'verify-empty');
     } finally {
       await supplierContext.close();
     }
