@@ -1463,12 +1463,53 @@ describe('fixture comparison', () => {
     }
   });
 
+  it('shows a renewal fixture receipt only after explicit confirmation with CSRF', async () => {
+    const terms = {
+      sample: 'sampleA',
+      window: bothAvailable.window,
+      offer: bothAvailable.offers.sampleA,
+    } as const;
+    const action = jest
+      .mocked(submitInsuranceReview)
+      .mockClear()
+      .mockResolvedValueOnce({ kind: 'REVIEWED', ...terms, confirmation: 'signed-renewal' })
+      .mockResolvedValueOnce({ kind: 'SIMULATED', ...terms });
+    const review = {
+      ...selectable.review,
+      renewalPolicyId: renewal.id,
+      tokens: { sampleA: 'first-selection', sampleB: 'second-selection' },
+      preview: { current: renewal, window: bothAvailable.window, offers: bothAvailable.offers },
+    };
+    render(<AssetRecords {...renewalProps} quotes={{ ...ok(bothAvailable), review }} />);
+    const section = within(screen.getByRole('region', { name: 'مقایسهٔ آزمایشی تمدید' }));
+    fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ الف' }));
+    const confirm = await section.findByRole('button', { name: 'تأیید شبیه‌سازی تمدید' });
+    expect(section.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+    fireEvent.click(confirm);
+    expect(
+      await section.findByRole('heading', { name: 'رسید شبیه‌سازی بیمه‌گر نمونهٔ الف' }),
+    ).toBeInTheDocument();
+    expect(section.getByText(/بیمه‌نامهٔ فعلی تمدید نشد/)).toBeInTheDocument();
+    expect(section.queryByRole('button')).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+    const confirmationCall = action.mock.calls[1];
+    if (!confirmationCall) throw new Error('Missing renewal confirmation');
+    const [assetId, policyId, , form] = confirmationCall;
+    expect([assetId, policyId]).toEqual([quoteLinks.assetId, renewal.id]);
+    expect(Array.from(form.entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [SUBMISSION_FIELD, 'signed-renewal'],
+    ]);
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+    expect(section.queryByText(/رسید شبیه‌سازی/)).toBeNull();
+  });
+
   it('requires a fresh review after switching renewal offers and a new comparison on changed terms', async () => {
     const comparisonHref = `/assets/AST-TEST?renewalPolicyId=${renewal.id}&recompare=fresh&ctx=pinned#insurance-quotes`;
     const action = jest.mocked(submitInsuranceReview);
     const reviewedA = {
       kind: 'REVIEWED',
-      confirmation: 'unexpected-on-renewal',
+      confirmation: 'signed-renewal',
       sample: 'sampleA',
       window: bothAvailable.window,
       offer: bothAvailable.offers.sampleA,
@@ -1491,7 +1532,7 @@ describe('fixture comparison', () => {
     expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ الف' })).not.toHaveFocus();
     fireEvent.click(submitA());
     expect(await section.findByText(reviewed)).toBeInTheDocument();
-    expect(section.queryByRole('button', { name: 'تأیید شبیه‌سازی پیشنهاد' })).toBeNull();
+    expect(section.getByRole('button', { name: 'تأیید شبیه‌سازی تمدید' })).toBeEnabled();
 
     fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
     expect(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' })).toHaveFocus();

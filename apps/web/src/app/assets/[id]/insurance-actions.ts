@@ -38,9 +38,8 @@ export async function submitInsuranceReview(
   const selections = form.getAll(BASELINE_FIELD);
   const confirmations = form.getAll(SUBMISSION_FIELD);
   if (selections.length + confirmations.length !== 1) return { kind: 'UNAVAILABLE' };
-  if (confirmations.length && renewalPolicyId !== null) return { kind: 'UNAVAILABLE' };
   const result = confirmations.length
-    ? await confirmInsuranceSimulation(session, assetId, confirmations[0])
+    ? await confirmInsuranceSimulation(session, assetId, renewalPolicyId, confirmations[0])
     : await reviewInsuranceQuote(session, assetId, renewalPolicyId, selections[0]);
   if (!result) return { kind: 'UNAVAILABLE' };
   if (result.kind !== 'CHANGED' && result.kind !== 'UNAVAILABLE') return result;
