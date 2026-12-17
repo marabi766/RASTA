@@ -67,6 +67,8 @@ const cancelled = rfqViewSchema.parse({
 function fixture(cancelledBy: Rfq['cancelledBy'] = canceller) {
   const row = {
     ...cancelled,
+    criteriaCount: issue.criteria.length,
+    invitationCount: issue.invitedSupplierOrganizationIds.length,
     issuedAt: new Date(published.issuedAt),
     issuedBy: issuer,
     quotationClosingAt: new Date(issue.quotationClosingAt),
@@ -75,6 +77,7 @@ function fixture(cancelledBy: Rfq['cancelledBy'] = canceller) {
     cancelledAt: new Date(cancelledAt),
     cancelledBy: canceller,
   };
+  const scope = { organizationId: buyer, rfqId: row.id };
   const locked = { ...row, cancelledBy };
   const write = jest.fn();
   const enqueue = jest.fn();
@@ -94,9 +97,15 @@ function fixture(cancelledBy: Rfq['cancelledBy'] = canceller) {
     bidderIds: jest.fn(async () => new Set<string>()),
     buyerRecord: async (rfq: Rfq) => ({
       rfq,
-      criteria: issue.criteria,
+      criteria: issue.criteria.map((criterion, index) => ({
+        ...scope,
+        position: index + 1,
+        ...criterion,
+      })),
       invitations: issue.invitedSupplierOrganizationIds.map((supplierOrganizationId) => ({
+        ...scope,
         supplierOrganizationId,
+        invitedAt: row.issuedAt,
       })),
     }),
     insertRfq: write,

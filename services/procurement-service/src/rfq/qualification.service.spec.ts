@@ -69,6 +69,7 @@ const reject: Qualification = {
 };
 
 const secondSupplier = 'ORG_' + '7'.repeat(26);
+const withdrawnSupplier = 'ORG_WITHDRAWN';
 const pass: Scoring = { kind: 'SCORE', quotationId, criterionCode: 'pass', scoreScaled: 100 };
 
 async function fixture(
@@ -91,8 +92,13 @@ async function fixture(
     { code: 'fit', label: 'تناسب', scoringMethod: 'MANUAL_SCORE', weightBp: 8000, maxScore: 10 },
     { code: 'pass', label: 'پذیرش', scoringMethod: 'PASS_FAIL', weightBp: 2000, maxScore: 1 },
   ];
+  const scope = { organizationId, rfqId: id };
+  const invitees = two
+    ? [supplier, secondSupplier, withdrawnSupplier]
+    : [supplier, withdrawnSupplier];
   const rfq = {
     quotationClosingAt: at,
+    invitationCount: invitees.length,
     criteriaCount: criteria.length,
     criteriaDigest: criteriaDigest(criteria),
     id,
@@ -119,7 +125,7 @@ async function fixture(
   const withdrawn = {
     ...bid,
     id: withdrawnId,
-    supplierOrganizationId: 'ORG_WITHDRAWN',
+    supplierOrganizationId: withdrawnSupplier,
     status: 'WITHDRAWN' as const,
     withdrawnAt: at,
   };
@@ -241,7 +247,19 @@ async function fixture(
         return { ...locked };
       },
     ),
-    buyerRecord: async (row: typeof rfq) => ({ rfq: row, criteria, invitations: [] }),
+    buyerRecord: async (row: typeof rfq) => ({
+      rfq: row,
+      criteria: criteria.map((criterion, index) => ({
+        ...scope,
+        position: index + 1,
+        ...criterion,
+      })),
+      invitations: invitees.map((supplierOrganizationId) => ({
+        ...scope,
+        supplierOrganizationId,
+        invitedAt: rfq.issuedAt,
+      })),
+    }),
     bidderIds: jest.fn(),
   };
   const live = { asOf, memberships: [{ organizationId, roles }] };
