@@ -274,6 +274,12 @@ export async function fetchBuyerQuotations(
       const opened = ['EVALUATING', 'EVALUATED', 'AWARDED'].includes(rfq.status);
       if (data.rfqId !== rfq.id || data.opened !== opened || data.count !== data.items.length)
         return false;
+      const validReceipts = data.items.every(
+        ({ receivedAt }) =>
+          compareRfqInstants(receivedAt, rfq.issuedAt) >= 0 &&
+          compareRfqInstants(receivedAt, rfq.quotationClosingAt) < 0,
+      );
+      if (!validReceipts) return false;
       if (!data.opened) return true;
       return (
         new Set(data.items.map((item) => item.quotationId)).size === data.count &&
