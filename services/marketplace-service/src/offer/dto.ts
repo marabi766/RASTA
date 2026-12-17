@@ -173,8 +173,17 @@ export const sellerOfferReceiptSchema = sellerOfferSchema.extend({
   version: z.number().int().positive(),
 });
 
+const sellerProductSchema = z.object({
+  id: offerId,
+  name: createProductSchema.shape.name,
+  sku: createProductSchema.shape.sku,
+  status: z.literal('ACTIVE'),
+});
+export type SellerProduct = z.infer<typeof sellerProductSchema>;
+
 export const ownOffersPageSchema = z.object({
   items: z.array(sellerOfferSchema).max(MAX_OWN_OFFERS),
+  products: z.array(sellerProductSchema).max(MAX_OWN_OFFERS).optional(),
   nextCursor: offerId.nullable(),
 });
 export type OwnOffersPage = z.infer<typeof ownOffersPageSchema>;

@@ -1,4 +1,4 @@
-import { amountMinorSchema, currencySchema, money } from '@rasta/contracts';
+import { amountMinorSchema, currencySchema, money, plainText } from '@rasta/contracts';
 import { z } from 'zod';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toLatinDigits } from '@/lib/format';
@@ -48,10 +48,26 @@ export function parseSellerOfferQuery(value: unknown): z.ZodSafeParseResult<stri
 }
 
 const MAX_PAGE_SIZE = 100;
+const sellerProduct = z.object({
+  id: catalogueId,
+  name: catalogueQuery,
+  sku: plainText().min(1).max(MAX_ID_LENGTH),
+  status: z.literal('ACTIVE'),
+});
 const sellerPage = z
-  .object({ items: z.array(sellerOffer).max(MAX_PAGE_SIZE), nextCursor: catalogueId.nullable() })
-  .refine(({ items, nextCursor }) => nextCursor === null || nextCursor === items.at(-1)?.id);
+  .object({
+    items: z.array(sellerOffer).max(MAX_PAGE_SIZE),
+    products: z.array(sellerProduct).max(MAX_PAGE_SIZE).optional(),
+    nextCursor: catalogueId.nullable(),
+  })
+  .refine(({ items, nextCursor }) => nextCursor === null || nextCursor === items.at(-1)?.id)
+  .refine(({ items, products }) => {
+    // Each product must belong to this page and have exactly one unambiguous label.
+    const remaining = new Set(items.map(({ productId }) => productId));
+    return !products || products.every(({ id }) => remaining.delete(id));
+  });
 export type SellerOffer = z.infer<typeof sellerOffer>;
+export type SellerProduct = z.infer<typeof sellerProduct>;
 type SellerOffersResult =
   | Exclude<ReadResult<z.infer<typeof sellerPage>>, { kind: 'NOT_FOUND' }>
   | { kind: 'INVALID_CURSOR' }

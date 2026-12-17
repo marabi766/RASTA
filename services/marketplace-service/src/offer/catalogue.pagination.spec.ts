@@ -8,7 +8,8 @@ function offer(n: number, organizationId = 'ORG_A', status = 'DRAFT') {
   return {
     organizationId,
     id: 'OFR_' + String(n).padStart(4, '0'),
-    productId: 'PRD_1',
+    productId: 'PRD_' + n,
+    product: { id: 'PRD_' + n, status: 'ACTIVE', name: 'فیلتر روغن ' + n, sku: 'OIL-' + n },
     unitPriceMinor: 9007199254740993n,
     currency: 'IRR',
     availableQuantity: 3,
@@ -81,12 +82,44 @@ describe('supplier offer pages', () => {
       where: {
         organizationId: 'ORG_A',
         status: 'DRAFT',
-        product: { OR: [{ name: match }, { sku: match }] },
+        product: { status: 'ACTIVE', OR: [{ name: match }, { sku: match }] },
         id: { lte: offer(2).id },
       },
+      include: { product: { select: { id: true, status: true, name: true, sku: true } } },
       orderBy: { id: 'desc' },
       take: 3,
     });
+  });
+
+  it('only projects the visible seller products across filtered pages', async () => {
+    const { rows, list } = fixture(2);
+    rows.push(offer(3, 'ORG_A', 'WITHDRAWN'));
+    const query = { q: 'فیلتر روغن', status: 'DRAFT', limit: '1' };
+    const first = ownOffersPageSchema.parse(await list(query));
+    expect(first.products).toEqual([offer(2).product]);
+    expect(first.items[0]?.productId).toBe(offer(2).product.id);
+    expect(first.items[0]).not.toHaveProperty('product');
+    const last = await list({ ...query, cursor: first.nextCursor });
+    expect(last.products).toEqual([offer(1).product]);
+    expect(last.items[0]?.productId).toBe(offer(1).product.id);
+    expect(last.nextCursor).toBeNull();
+  });
+
+  it('keeps historical offers but never discloses archived names or SKUs', async () => {
+    const { rows, list } = fixture(1);
+    rows[0]!.product.status = 'ARCHIVED';
+    const page = await list({});
+    expect(page.items[0]?.id).toBe(offer(1).id);
+    expect(page.products).toBeUndefined();
+    expect(JSON.stringify(page)).not.toMatch(/فیلتر|OIL-/);
+    // Even an inconsistent search result must not confirm an archived match.
+    await expect(list({ q: 'OIL-1' })).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  });
+
+  it('rejects a catalogue entry unrelated to the offer', async () => {
+    const { rows, list } = fixture(1);
+    rows[0]!.product.id = 'PRD_OTHER';
+    await expect(list({})).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
   });
 
   it.each(['DRAFT', 'PUBLISHED', 'WITHDRAWN'])(

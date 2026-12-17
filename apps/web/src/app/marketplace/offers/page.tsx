@@ -25,6 +25,7 @@ import {
   sellerOfferFilter,
   parseSellerOfferQuery,
   type SellerOffer,
+  type SellerProduct,
 } from '@/server/seller-offers';
 import { actingScope } from '@/server/session-organization';
 import {
@@ -37,6 +38,7 @@ import {
   ErrorState,
   Field,
   Identifier,
+  IsolatedText,
   NoAccessState,
   PageHeader,
   Section,
@@ -135,13 +137,42 @@ async function newOffer(
   );
 }
 
+function ProductLabel({
+  id,
+  product,
+}: {
+  id: string;
+  product: SellerProduct | undefined;
+}): ReactElement {
+  return (
+    <div className="grid gap-1 wrap-anywhere">
+      {product ? (
+        <>
+          <IsolatedText>{product.name}</IsolatedText>
+          <span>
+            کد (SKU) <Identifier>{product.sku}</Identifier>
+          </span>
+        </>
+      ) : (
+        <span>اطلاعات کالا یا خدمت در دسترس نیست</span>
+      )}
+      <span className="text-sm text-content-muted">
+        شناسه <Identifier>{id}</Identifier>
+      </span>
+    </div>
+  );
+}
+
 function OffersTable({
   session,
   offers,
+  products,
 }: {
   session: WebSession;
   offers: readonly SellerOffer[];
+  products: readonly SellerProduct[] | undefined;
 }): ReactElement {
+  const productsById = new Map(products?.map((product) => [product.id, product]));
   return (
     <TableScroll label="پیشنهادهای فروش سازمان">
       <table className="w-full border-collapse text-sm">
@@ -150,7 +181,7 @@ function OffersTable({
           <tr className="border-b border-border text-content-muted">
             {[
               'شناسه پیشنهاد',
-              'شناسه کالا یا خدمت',
+              'کالا یا خدمت',
               'وضعیت',
               'قیمت واحد',
               'موجودی اعلام‌شده',
@@ -169,7 +200,7 @@ function OffersTable({
                 <Identifier>{offer.id}</Identifier>
               </th>
               <td className="p-3">
-                <Identifier>{offer.productId}</Identifier>
+                <ProductLabel id={offer.productId} product={productsById.get(offer.productId)} />
               </td>
               <td className="p-3">
                 <StatusBadge status={offer.status} label={STATUS_LABELS[offer.status]} />
@@ -358,7 +389,11 @@ export default async function SellerOffersPage({
                 پیشنهادها به ترتیب نزولی شناسه نمایش داده می‌شوند. موجودی را فروشنده اعلام کرده است
                 و ممکن است با موجودی انبار متفاوت باشد.
               </p>
-              <OffersTable session={session} offers={result.data.items} />
+              <OffersTable
+                session={session}
+                offers={result.data.items}
+                products={result.data.products}
+              />
             </>
           ))}
         {(showFirst || nextCursor) && (
