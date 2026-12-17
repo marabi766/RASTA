@@ -468,6 +468,7 @@ describe('POST /orders — supplier standing at placement', () => {
       ...table.tx,
       order: { create: jest.fn(), update: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
       fulfillment: { create: jest.fn() },
+      review: { create: jest.fn() },
       orderDispute: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
     };
     const disputes = { findFirst: jest.fn() };
@@ -971,6 +972,33 @@ describe('POST /orders — supplier standing at placement', () => {
     await expect(call()).rejects.toMatchObject({ code: 'NOT_FOUND' });
     expect(h.saga.signal).toHaveBeenCalledTimes(1);
     expect(work).toHaveBeenCalledTimes(1);
+  });
+
+  it('binds fresh and replayed review receipts without storing the proof or repeating effects', async () => {
+    const h = placement();
+    h.row.status = 'COMPLETED';
+    const rating = 4;
+    const dto = { rating, comment: 'تحویل به‌موقع' };
+    const send = (org = BUYER_ORG) => as(org, () => h.controller.review(OWN_ORDER, dto, KEY));
+    const first = await send();
+    const { id } = first;
+    expect(id).toMatch(/^REV_/);
+    expect(first).toStrictEqual({
+      id,
+      rating,
+      reviewProof: createHmac('sha256', KEY)
+        .update(JSON.stringify(['POST /v1/orders/:id/reviews', BUYER_ORG, OWN_ORDER, id]))
+        .digest('hex'),
+    });
+    expect(h.receipt().responseBody).toStrictEqual({ id, rating });
+
+    Object.assign(h.row, { review: { id, rating, submittedBy: `USR-${BUYER_ORG}` } });
+    await expect(send()).resolves.toStrictEqual(first);
+    await expect(send(VICTIM_ORG)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    h.receipt().responseBody = { id: 'REV_OTHER', rating };
+    await expect(send()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(h.tx.review.create).toHaveBeenCalledTimes(1);
+    expect(h.events.enqueue).toHaveBeenCalledTimes(1);
   });
 
   it('returns only the review recorded against this order and submitted rating', async () => {

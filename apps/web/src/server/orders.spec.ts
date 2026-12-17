@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { createHmac } from 'node:crypto';
 import { GENERIC_FIELD_MESSAGE } from '@/lib/form-issues';
 import { EMPTY_ORDER_COMMAND_FORM, type OrderCommandFormValues } from '@/lib/order-fields';
 
@@ -704,7 +705,27 @@ describe('issuing a command', () => {
     accessToken: actingAccessToken('ORG_UNION', ['UNION_ADMIN']),
   };
   const disputeId = 'DSP_01JC0000000000000000000000';
-  const review = { id: 'REV_01JC0000000000000000000000', rating: 4 };
+  const reviewId = 'REV_01JC0000000000000000000000';
+  function reviewReceipt(
+    submission = key,
+    order = ORDER.id,
+    id = reviewId,
+  ): {
+    id: string;
+    rating: number;
+    reviewProof: string;
+  } {
+    return {
+      id,
+      rating: 4,
+      reviewProof: createHmac('sha256', submission)
+        .update(
+          JSON.stringify(['POST /v1/orders/:id/reviews', ORDER.buyerOrganizationId, order, id]),
+        )
+        .digest('hex'),
+    };
+  }
+  const review = reviewReceipt();
   const reason = 'قطعه با سفارش مطابق نیست';
   const decision = { disputeId, resolution: reason, responsibility: 'SUPPLIER' };
   const fulfilled = { ...ORDER, openDisputeId: null };
@@ -793,11 +814,18 @@ describe('issuing a command', () => {
     ['settle without receipt', operator, settle, { ...received, receiptConfirmedAt: null }],
     ['settled immediately', operator, settle, { ...received, status: 'SETTLING' }],
     ['order as review', SESSION, rate, { ...received, rating: review.rating }],
-    ['empty review id', SESSION, rate, { ...review, id: '' }],
-    ['malformed review id', SESSION, rate, { ...review, id: 'REV_wrong' }],
-    ['missing rating', SESSION, rate, { id: review.id }],
+    ['empty review id', SESSION, rate, reviewReceipt(key, ORDER.id, '')],
+    ['malformed review id', SESSION, rate, reviewReceipt(key, ORDER.id, 'REV_wrong')],
+    ['missing rating', SESSION, rate, { ...review, rating: undefined }],
     ['coerced rating', SESSION, rate, { ...review, rating: '4' }],
     ['different rating', SESSION, rate, { ...review, rating: 5 }],
+    ['missing review proof', SESSION, rate, { id: review.id, rating: review.rating }],
+    ['short review proof', SESSION, rate, { ...review, reviewProof: review.reviewProof.slice(2) }],
+    ['non-hex review proof', SESSION, rate, { ...review, reviewProof: 'x'.repeat(64) }],
+    ['same rating, another submission', SESSION, rate, reviewReceipt('sub_bbbbbbbbbbbbbbbbbbbb')],
+    ['same rating, another order', SESSION, rate, reviewReceipt(key, 'ORD_2')],
+    ['same rating, another buyer', supplier, rate, review],
+    ['swapped review id', SESSION, rate, { ...review, id: 'REV_01JC0000000000000000000001' }],
   ])('leaves %s unconfirmed on first send and replay', async (_, session, request, response) => {
     const { impl, seen } = answering(response, request.command === 'REVIEW' ? 201 : 200);
     const send = () => issueOrderCommand(session, ORDER.id, request, key, impl);

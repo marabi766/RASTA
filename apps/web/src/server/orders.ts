@@ -1,3 +1,4 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import {
   amountMinorSchema,
@@ -422,6 +423,7 @@ const COMMAND_PATHS: Readonly<Record<OrderCommand, string>> = {
   CANCEL: 'cancel',
   REVIEW: 'reviews',
 };
+const REVIEW_ENDPOINT = `POST /v1/orders/:id/${COMMAND_PATHS.REVIEW}`;
 
 export interface OrderCommandRequest {
   readonly command: OrderCommand;
@@ -566,19 +568,28 @@ function commandResponse(
   session: WebSession,
   orderId: string,
   { command, body }: OrderCommandRequest,
+  submissionId: string,
 ): z.ZodType<{ id: string }> {
+  const authority = sessionAuthority(session);
   if (command === 'REVIEW') {
-    // The review receipt carries its own id and the recorded rating, no OrderView.
+    // A matching rating alone can belong to a different submission or order.
     return z
       .object({
         id: z.string().regex(/^REV_[0-9A-HJKMNP-TV-Z]{26}$/),
         rating: z.number().int().min(1).max(5),
+        reviewProof: z.string(),
       })
-      .refine(({ rating }) => rating === body.rating)
+      .refine(({ id, rating, reviewProof }) => {
+        if (!authority?.organizationId || authority.roles.includes(OVERSIGHT_ROLE)) return false;
+        if (rating !== body.rating || !/^[0-9a-f]{64}$/.test(reviewProof)) return false;
+        const expected = createHmac('sha256', submissionId)
+          .update(JSON.stringify([REVIEW_ENDPOINT, authority.organizationId, orderId, id]))
+          .digest();
+        return timingSafeEqual(expected, Buffer.from(reviewProof, 'hex'));
+      })
       .transform(({ id }) => ({ id }));
   }
 
-  const authority = sessionAuthority(session);
   return commandOrderSchema
     .refine((order): boolean => {
       if (!authority?.organizationId || authority.roles.includes(OVERSIGHT_ROLE)) return false;
@@ -624,7 +635,7 @@ export function issueOrderCommand(
     path: `/v1/orders/${encodeURIComponent(orderId)}/${COMMAND_PATHS[request.command]}`,
     body: request.body,
     submissionId,
-    schema: commandResponse(session, orderId, request),
+    schema: commandResponse(session, orderId, request, submissionId),
     mapping: ORDER_COMMAND_FIELD_MAPPING,
     fetchImpl,
   });

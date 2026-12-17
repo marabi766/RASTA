@@ -45,6 +45,8 @@ import {
 } from './dto';
 
 const PLACEMENT_ENDPOINT = 'POST /v1/orders';
+const REVIEW_ENDPOINT = 'POST /v1/orders/:id/reviews';
+type ReviewReceipt = { id: string; rating: number };
 
 /**
  * The order HTTP surface (`docs/06` § Marketplace).
@@ -304,18 +306,23 @@ export class OrderController {
     @Param('id') id: string,
     @Body(zodPipe(submitReviewSchema)) dto: SubmitReviewDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-  ) {
+  ): Promise<ReviewReceipt & { reviewProof: string }> {
     assertPartsEnabled(this.env.RASTA_PROVINCE_PROFILE);
     const key = requireIdempotencyKey(idempotencyKey);
     const buyer = await this.orders.assertReplayVisible(id, 'review');
-    return this.idempotency.run(
-      'POST /v1/orders/:id/reviews',
+    const review = await this.idempotency.run<ReviewReceipt>(
+      REVIEW_ENDPOINT,
       key,
       targeted(id, dto),
       201,
       (record) => this.orders.submitReview(id, dto, record),
       (stored) => this.orders.replayReview(id, dto, stored, buyer),
     );
+    // Keep stored receipts unchanged. Only a committed or revalidated review gets a proof.
+    const reviewProof = createHmac('sha256', key)
+      .update(JSON.stringify([REVIEW_ENDPOINT, buyer, id, review.id]))
+      .digest('hex');
+    return { id: review.id, rating: review.rating, reviewProof };
   }
 
   /**
