@@ -59,6 +59,7 @@ function harness(
   initial: { preferences?: Stored[]; quietHours?: QuietHoursRow | null } = {},
   fault: {
     shortWrite?: 'delete' | 'insert';
+    readOwner?: Partial<NotificationActor>;
     returnedWindow?: Partial<StoredWindow>;
     quietHoursDeleteCount?: number;
   } = {},
@@ -85,7 +86,9 @@ function harness(
       }),
     },
     notificationQuietHours: {
-      findUnique: jest.fn(async () => (quietHours ? { ...quietHours } : null)),
+      findUnique: jest.fn(async () =>
+        quietHours ? { ...quietHours, ...(fault.readOwner ?? ACTOR) } : null,
+      ),
       deleteMany: jest.fn(async () => {
         const count = quietHours ? 1 : 0;
         quietHours = null;
@@ -374,7 +377,7 @@ describe('serialisation (Codex #114 R1-4)', () => {
   });
 });
 
-describe('replaceQuietHours — audit', () => {
+describe('quiet hours — ownership and audit', () => {
   const WINDOW: QuietHoursRow = {
     startMinute: 22 * 60,
     endMinute: 7 * 60,
@@ -382,6 +385,54 @@ describe('replaceQuietHours — audit', () => {
   };
 
   const MOVED = { ...WINDOW, endMinute: 6 * 60 };
+
+  it('selects both owner fields but returns only the caller’s window', async () => {
+    const h = harness({ quietHours: WINDOW });
+
+    await expect(h.repository.quietHours(ACTOR)).resolves.toStrictEqual(WINDOW);
+    expect(h.tx.notificationQuietHours.findUnique).toHaveBeenCalledWith({
+      where: { organizationId_userId: ACTOR },
+      select: {
+        organizationId: true,
+        userId: true,
+        startMinute: true,
+        endMinute: true,
+        timezone: true,
+      },
+    });
+  });
+
+  it('returns null when no window exists', async () => {
+    await expect(harness().repository.quietHours(ACTOR)).resolves.toBeNull();
+  });
+
+  describe.each([
+    ['another organization', { ...ACTOR, organizationId: 'ORG_B' }],
+    ['another user', { ...ACTOR, userId: 'USR_2' }],
+    ['missing organization', { userId: ACTOR.userId }],
+    ['missing user', { organizationId: ACTOR.organizationId }],
+  ] as const)('rejects a stored window with %s', (_label, readOwner) => {
+    it.each([
+      ['read', undefined],
+      ['unchanged replacement', WINDOW],
+      ['move', MOVED],
+      ['clear', null],
+    ] as const)('fails before disclosure, writes or audit on %s', async (_operation, next) => {
+      const h = harness({ quietHours: WINDOW }, { readOwner });
+      const result =
+        next === undefined
+          ? h.repository.quietHours(ACTOR)
+          : h.repository.replaceQuietHours(ACTOR, next, NOW);
+
+      await expect(result).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Unexpected quiet hours owner',
+      });
+      expect(h.tx.notificationQuietHours.upsert).not.toHaveBeenCalled();
+      expect(h.tx.notificationQuietHours.deleteMany).not.toHaveBeenCalled();
+      expect(h.enqueued).toEqual([]);
+    });
+  });
 
   it.each([
     { organizationId: 'ORG_B' },
