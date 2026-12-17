@@ -301,7 +301,10 @@ describe('GET insurance-quotes', () => {
     });
     afterAll(() => lookup.mockRestore());
 
-    async function readVerification(result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE'): Promise<void> {
+    async function readVerification(
+      result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE',
+      mismatchedFields?: string[],
+    ): Promise<void> {
       const response = await request(app.getHttpServer())
         .get(url)
         .expect(200)
@@ -315,6 +318,7 @@ describe('GET insurance-quotes', () => {
         source: 'FIXTURE',
         result,
         live: 'UNCONFIRMED',
+        ...(mismatchedFields ? { mismatchedFields } : {}),
       });
       expect(response.text).not.toMatch(/organizationId|ownershipGeneration|private-marker|ORG_B/);
     }
@@ -334,9 +338,19 @@ describe('GET insurance-quotes', () => {
       'reports a disagreement in recorded terms %#',
       async (change) => {
         findMany.mockResolvedValue([{ ...sample, ...change }]);
-        await readVerification('MISMATCH');
+        await readVerification('MISMATCH', Object.keys(change));
       },
     );
+
+    it('reports all differences without disclosing any reference values', async () => {
+      lookup.mockReturnValueOnce({
+        ...scope,
+        policyNumber: 'private-marker-number',
+        insurerName: 'private-marker-insurer',
+        coverage: 'COMPREHENSIVE',
+      });
+      await readVerification('MISMATCH', ['policyNumber', 'insurerName', 'coverage']);
+    });
 
     it.each([
       { organizationId: 'ORG_B' },
@@ -347,9 +361,9 @@ describe('GET insurance-quotes', () => {
     ])('discards unrelated or malformed evidence %#', async (change) => {
       lookup.mockReturnValueOnce({
         ...scope,
-        policyNumber: sample.policyNumber,
-        insurerName: sample.insurerName,
-        coverage: sample.coverage,
+        policyNumber: 'private-marker-number',
+        insurerName: 'private-marker-insurer',
+        coverage: 'COMPREHENSIVE',
         ...change,
       });
       await readVerification('UNAVAILABLE');

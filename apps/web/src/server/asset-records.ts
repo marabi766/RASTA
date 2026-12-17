@@ -173,6 +173,23 @@ const policyAmount = z
   .nullable()
   .prefault(null);
 
+export const POLICY_COMPARISON_FIELDS = ['policyNumber', 'insurerName', 'coverage'] as const;
+
+const verificationSchema = z
+  .strictObject({
+    source: z.literal('FIXTURE'),
+    result: z.enum(['MATCH', 'MISMATCH', 'UNAVAILABLE']),
+    live: z.literal('UNCONFIRMED'),
+    // Older services report a mismatch without naming the affected fields.
+    mismatchedFields: z
+      .array(z.enum(POLICY_COMPARISON_FIELDS))
+      .min(1)
+      .max(POLICY_COMPARISON_FIELDS.length)
+      .refine((fields) => new Set(fields).size === fields.length)
+      .optional(),
+  })
+  .refine(({ result, mismatchedFields }) => result === 'MISMATCH' || !mismatchedFields);
+
 const policySchema = z
   .object({
     id: z.string(),
@@ -184,13 +201,7 @@ const policySchema = z
     validFrom: renderableDate,
     validTo: renderableDate,
     status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED']),
-    verification: z
-      .strictObject({
-        source: z.literal('FIXTURE'),
-        result: z.enum(['MATCH', 'MISMATCH', 'UNAVAILABLE']),
-        live: z.literal('UNCONFIRMED'),
-      })
-      .optional(),
+    verification: verificationSchema.optional(),
     renewalEligible: z.boolean().optional(),
     renewalOpensAt: utcInstant.optional(),
     renewalUnavailableReason: z

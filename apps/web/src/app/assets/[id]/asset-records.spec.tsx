@@ -89,6 +89,33 @@ describe('the policies', () => {
     },
   );
 
+  it('names only differing recorded fields and keeps foreign evidence out of the dossier', () => {
+    const reference = { organizationId: 'ORG_B', policyNumber: 'private-test-number' };
+    const comparison = {
+      source: 'FIXTURE',
+      result: 'MISMATCH',
+      live: 'UNCONFIRMED',
+      mismatchedFields: ['coverage', 'policyNumber'],
+    } satisfies NonNullable<InsurancePolicySummary['verification']>;
+    const unavailable = { ...comparison, result: 'UNAVAILABLE' as const, reference };
+    const withExtraData = { ...comparison, reference: { insurerName: 'private-test-insurer' } };
+    const rows = [
+      policy({ verification: withExtraData }),
+      policy({ id: 'INS_2', policyNumber: 'POL-2', verification: unavailable }),
+    ];
+    render(<AssetRecords policies={ok(rows)} inspections={ok([])} now={NOW} />);
+    const list = screen.getByTestId('policy-list');
+    const [first, second] = within(list).getAllByRole('listitem');
+    expect(first).toHaveTextContent('POL-1405-77');
+    expect(first).toContainElement(
+      within(list).getByText('مغایرت با نمونه در شمارهٔ بیمه‌نامه و نوع پوشش'),
+    );
+    expect(second).toHaveTextContent('اطلاعات نمونه در دسترس نیست.');
+    expect(second).not.toHaveTextContent('مغایرت');
+    expect(within(list).getAllByText('تأیید نشده است')).toHaveLength(2);
+    expect(list.innerHTML).not.toMatch(/ORG_B|private-test|policyNumber|insurerName|coverage/);
+  });
+
   it.each([
     ['current', '2027-01-10T08:00:00.000Z', 'CURRENT', 'معتبر'],
     ['at start', policy().validFrom, 'CURRENT', 'معتبر'],

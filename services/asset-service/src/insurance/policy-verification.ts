@@ -20,11 +20,16 @@ export interface PolicyVerificationAdapter {
   lookup(scope: Scope): unknown;
 }
 
-export interface PolicyVerification {
+const comparedFields = ['policyNumber', 'insurerName', 'coverage'] as const;
+type ComparedField = (typeof comparedFields)[number];
+
+export type PolicyVerification = {
   readonly source: 'FIXTURE';
-  readonly result: 'MATCH' | 'MISMATCH' | 'UNAVAILABLE';
   readonly live: 'UNCONFIRMED';
-}
+} & (
+  | { readonly result: 'MATCH' | 'UNAVAILABLE' }
+  | { readonly result: 'MISMATCH'; readonly mismatchedFields: readonly ComparedField[] }
+);
 
 function sameScope(a: Scope, b: Scope): boolean {
   return (
@@ -77,11 +82,10 @@ export function verifyPolicy(
   try {
     const { data } = evidenceSchema.safeParse(adapter.lookup(scope));
     if (!data || !sameScope(scope, data)) return unavailable;
-    const matches =
-      data.policyNumber === row.policyNumber &&
-      data.insurerName === row.insurerName &&
-      data.coverage === row.coverage;
-    return { ...unavailable, result: matches ? 'MATCH' : 'MISMATCH' };
+    const mismatchedFields = comparedFields.filter((field) => data[field] !== row[field]);
+    return mismatchedFields.length
+      ? { ...unavailable, result: 'MISMATCH', mismatchedFields }
+      : { ...unavailable, result: 'MATCH' };
   } catch {
     // Neither provider failures nor raw evidence belong in the dossier or logs.
     return unavailable;

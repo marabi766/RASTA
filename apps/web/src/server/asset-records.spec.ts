@@ -1608,11 +1608,32 @@ describe('reading', () => {
     expect(JSON.stringify(result.data)).not.toMatch(/DOC_SECRET|organizationId|assetId/);
   });
 
+  it('preserves only allowed comparison fields on a fixture mismatch', async () => {
+    const verification = {
+      source: 'FIXTURE',
+      result: 'MISMATCH',
+      live: 'UNCONFIRMED',
+      mismatchedFields: ['policyNumber', 'insurerName', 'coverage'],
+    };
+    const { impl } = answering([{ ...POLICY, verification }]);
+    expect(await withFetch(impl, () => fetchInsurancePolicies(SESSION, ASSET))).toMatchObject({
+      kind: 'OK',
+      data: [{ verification }],
+    });
+  });
+
   it.each([
     { source: 'LIVE' },
     { live: 'CONFIRMED' },
     { result: 'VALID' },
     { raw: 'private-test-marker' },
+    { mismatchedFields: ['coverage'] },
+    { result: 'UNAVAILABLE', mismatchedFields: ['policyNumber'] },
+    { result: 'MISMATCH', mismatchedFields: [] },
+    { result: 'MISMATCH', mismatchedFields: ['coverage', 'coverage'] },
+    { result: 'MISMATCH', mismatchedFields: ['policyNumber', 'premiumMinor'] },
+    { result: 'MISMATCH', mismatchedFields: ['private-test-marker'] },
+    { result: 'MISMATCH', mismatchedFields: ['coverage'], reference: { organizationId: 'ORG_B' } },
   ])('rejects unsupported or over-disclosing verification #%#', async (override) => {
     const verification = { source: 'FIXTURE', result: 'MATCH', live: 'UNCONFIRMED', ...override };
     const { impl } = answering([{ ...POLICY, verification }]);
