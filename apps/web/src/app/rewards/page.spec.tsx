@@ -774,7 +774,9 @@ it('keeps Tehran grant dates and totals across pages and full purchase detail, r
     expectNotDisclosed(html, ['private-', 'IRR']);
     const form =
       html.match(/<form[^>]*action="\/rewards#recent-grants"[\s\S]*?<\/form>/)?.[0] ?? '';
-    expect(form).toContain(ctx);
+    expect(form).toContain('method="get"');
+    expect(form.match(/name="ctx"/g)).toHaveLength(1);
+    expect(form).toContain(`type="hidden" name="ctx" value="${ctx}"`);
     for (const name of Object.keys(expanded)) expect(form).toContain(`name="${name}"`);
     expect(form).not.toMatch(/name="(cursor|detail)"/);
   }
@@ -1305,23 +1307,22 @@ it('resets missing, stale, repeated or unsupported history choices in the active
   const switched = { ...session, organizationId: 'ORG-B' };
   jest.mocked(currentSession).mockResolvedValue(switched);
   const ctx = pageContext(switched);
+  const selection = { history: 'purchases', limit: '100', cursor: rewardId(2), ...grantDates };
   answer({ balance: { ...balance, organizationId: 'ORG-B', totalPoints: 12 }, rewards: [] });
   for (const query of [
-    { limit: '100' },
-    {
-      ctx: pageContext(session),
-      limit: '100',
-      cursor: rewardId(2),
-      history: 'purchases',
-      ...grantDates,
-    },
+    selection,
+    { ...selection, ctx: pageContext(session) },
+    { ...selection, ctx: 'invalid!' },
+    { ...selection, ctx: [ctx, ctx] },
     { ctx, limit: ['100', '100'] },
     { ctx, limit: '101' },
   ]) {
     const html = await render(query);
     expect(html).toContain('>۱۲</dd>');
     expect(html).not.toContain('۱٬۲۳۴');
-    expect(html).not.toContain('RWD_');
+    expect(html).not.toMatch(/RWD_|grantedFrom|grantedThrough|cursor=/);
+    expect(html).not.toContain(pageContext(session));
+    expect(html).toContain(`href="/rewards?history=purchases&amp;ctx=${ctx}#recent-grants"`);
     expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
       rewardsUrl,
       rewardsUrl + '/participation',

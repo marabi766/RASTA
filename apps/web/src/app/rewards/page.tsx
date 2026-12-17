@@ -1,10 +1,10 @@
 import { Label } from '@radix-ui/react-label';
 import { notFound, redirect } from 'next/navigation';
+import { ContextField } from '@/app/ContextField';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime, groupDigits, toPersianDigits } from '@/lib/format';
-import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import {
@@ -407,7 +407,7 @@ export default async function RewardsPage({
             >
               {purchases && !detail && (
                 <form method="get" action="/rewards#recent-grants" className="mb-4 space-y-3">
-                  <input type="hidden" name={CONTEXT_PARAM} value={pageContext(session)} />
+                  <ContextField context={pageContext(session)} />
                   <input type="hidden" name="history" value={PURCHASE_HISTORY} />
                   {expanded && <input type="hidden" name="limit" value={pageLimit} />}
                   <fieldset className="space-y-2">

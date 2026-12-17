@@ -1,6 +1,7 @@
 import { TZDate } from '@date-fns/tz';
 import { Label } from '@radix-ui/react-label';
 import { notFound, redirect } from 'next/navigation';
+import { ContextField } from '@/app/ContextField';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import {
@@ -10,7 +11,6 @@ import {
   groupDigits,
   toPersianDigits,
 } from '@/lib/format';
-import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import { rewardsEnabled } from '@/server/rewards';
@@ -86,7 +86,7 @@ function OrderPreviewForm({
 }): React.JSX.Element {
   return (
     <form method="get" action={rulesPath} className="mb-4 space-y-3">
-      <input type="hidden" name={CONTEXT_PARAM} value={context} />
+      <ContextField context={context} />
       <input type="hidden" name="trigger" value={orderTrigger} />
       <input type="hidden" name="validity" value="EFFECTIVE" />
       <div className="max-w-sm space-y-1">

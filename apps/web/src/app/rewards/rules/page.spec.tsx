@@ -173,7 +173,8 @@ describe('completed-order reward terms', () => {
     const html = await render({ ...effective(), asOf });
     const form = html.match(/<form[^>]*action="\/rewards\/rules"[^>]*>.*?<\/form>/su)?.[0];
     expect(form).toContain('method="get"');
-    expect(form).toContain(`name="ctx" value="${filter().ctx}"`);
+    expect(form?.match(/name="ctx"/g)).toHaveLength(1);
+    expect(form).toContain(`type="hidden" name="ctx" value="${filter().ctx}"`);
     expect(form).toContain('name="trigger" value="ORDER_COMPLETED"');
     expect(form).toContain('name="validity" value="EFFECTIVE"');
     expect(form).toContain('name="asOf"');
@@ -361,7 +362,7 @@ describe('completed-order reward terms', () => {
     expect(rejected).not.toMatch(/۳۷ امتیاز|هفتگی|قاعده‌ای برای تکمیل سفارش وجود ندارد/);
   });
 
-  it('drops the previous organization’s preview on switch and reads only the new scope', async () => {
+  it('drops the preview for missing, stale, malformed or repeated context in the new scope', async () => {
     const switched = {
       ...member([], {
         org_ids: ['ORG-A', 'ORG-B'],
@@ -370,15 +371,26 @@ describe('completed-order reward terms', () => {
       organizationId: 'ORG-B',
     };
     jest.mocked(currentSession).mockResolvedValue(switched);
-    grants.mockResolvedValueOnce(Response.json({ items: [{ ...own, organizationId: 'ORG-B' }] }));
-    const html = await render({ ...effective(), asOf });
-    expect(html).toContain('تکمیل تعمیر و نگهداری');
-    expect(html).not.toContain(filter().ctx);
-    expect(html).not.toMatch(/validity=|asOf|پیش‌نمایش اعتبار/);
-    expect(html).toContain(`وضعیت اعتبار در <time dir="ltr" dateTime="${now}"`);
-    expect(gateway).toHaveBeenCalledTimes(ruleUrls.length);
-    for (const [, init] of gateway.mock.calls)
-      expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-B');
+    const ctx = pageContext(switched);
+    const selection = { trigger: order.triggerEvent, validity: 'EFFECTIVE', asOf };
+    for (const query of [
+      selection,
+      { ...effective(), asOf },
+      { ...selection, ctx: 'invalid!' },
+      { ...selection, ctx: [ctx, ctx] },
+    ]) {
+      grants.mockResolvedValueOnce(Response.json({ items: [{ ...own, organizationId: 'ORG-B' }] }));
+      const html = await render(query);
+      expect(html).toContain('تکمیل تعمیر و نگهداری');
+      expect(html).not.toContain(filter().ctx);
+      expect(html).not.toMatch(/validity=|asOf|پیش‌نمایش اعتبار/);
+      expect(html).toContain(`href="/rewards/rules?trigger=ORDER_COMPLETED&amp;ctx=${ctx}"`);
+      expect(html).toContain(`وضعیت اعتبار در <time dir="ltr" dateTime="${now}"`);
+      expect(gateway).toHaveBeenCalledTimes(ruleUrls.length);
+      for (const [, init] of gateway.mock.calls)
+        expect(new Headers(init.headers).get('x-organization-id')).toBe('ORG-B');
+      gateway.mockClear();
+    }
   });
 });
 
