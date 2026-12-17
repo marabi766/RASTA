@@ -164,6 +164,7 @@ describe('the runtime role cannot lift an integrity guard (D-045)', () => {
       'idempotency_key',
       'outbox_message',
       'outbox_stream_sequence',
+      'purchase_order_approval_request',
       'quotation',
       'quotation_receipt',
       'rfq',

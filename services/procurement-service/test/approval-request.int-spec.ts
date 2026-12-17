@@ -1,64 +1,57 @@
 import { randomUUID } from 'node:crypto';
+import { quotationSubmittedPayloadSchema } from '@rasta/contracts';
 import { runWithContext } from '@rasta/nest-common';
-import { Prisma } from '../src/generated/prisma';
+import request from 'supertest';
 import { WORKFLOW } from '../src/policy/policy.state-machine';
-import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import {
   recordApprovalRequest,
   type ApprovalReceipt,
+  type ApprovalRequestAudit,
   type ApprovalRequestPreview,
 } from '../src/purchase-order/approval-request';
-import { DatabaseClock } from '../src/shared/clock';
-import { databaseUrl, newOrganizationId } from './helpers';
+import { rfqViewSchema } from '../src/rfq/dto';
+import { actor as token, key } from './api-helpers';
+import { newOrganizationId } from './helpers';
+import { barrier, startRfqApi, waitForLockWaiter, type RfqHarness } from './rfq-helpers';
 
-// Exercise PostgreSQL row locking and transaction rollback in a private fixture.
-// This is a writer contract test. It does not certify deployment SQL.
+// Disposable migrated PostgreSQL. Give each case fresh tenants and retain guarded history.
+// This exercises the internal writer. Selection and policy evaluation supply the preview in production.
 describe('opening a purchase order approval under the RFQ lock', () => {
-  const namespace = 'request_test_' + randomUUID().replaceAll('-', '');
-  const identifier = Prisma.raw(namespace);
-  const clock = new DatabaseClock();
-  let service: PrismaService;
-  let db: ExtendedPrismaClient;
-  let created = false;
+  let h: RfqHarness;
 
   beforeAll(async () => {
-    const disposable = process.env.PROCUREMENT_REQUEST_TEST_DATABASE_URL;
-    if (!disposable) throw new Error('Provide a disposable PostgreSQL database for request tests');
-    const url = new URL(databaseUrl({ DATABASE_URL: disposable }));
-    url.searchParams.set('schema', namespace);
-    service = new PrismaService(url.toString());
-    db = service.client;
-    await db.$executeRaw`CREATE SCHEMA ${identifier}`;
-    created = true;
-    await db.$executeRaw`CREATE TABLE rfq (
-      organization_id text, id text, PRIMARY KEY (organization_id, id))`;
-    await db.$executeRaw`CREATE TABLE purchase_order_approval_request (
-      organization_id text, id text, rfq_id text NOT NULL, quotation_id text NOT NULL,
-      status text NOT NULL, current_step_order integer NOT NULL,
-      requester jsonb NOT NULL, terms jsonb NOT NULL, policy_snapshot jsonb NOT NULL, steps jsonb NOT NULL,
-      requested_at timestamptz NOT NULL, request_id text NOT NULL, correlation_id text NOT NULL,
-      PRIMARY KEY (organization_id, id),
-      FOREIGN KEY (organization_id, rfq_id) REFERENCES rfq (organization_id,id))`;
-    await db.$executeRaw`CREATE UNIQUE INDEX one_live_request
-      ON purchase_order_approval_request (organization_id, rfq_id)
-      WHERE status IN ('PENDING','APPROVED','CONSUMED')`;
-    await db.$executeRaw`CREATE TABLE request_audit (
-      organization_id text, approval_id text, evidence jsonb NOT NULL,
-      PRIMARY KEY (organization_id,approval_id),
-      FOREIGN KEY (organization_id,approval_id) REFERENCES purchase_order_approval_request (organization_id,id))`;
-    await db.$executeRaw`CREATE TABLE purchase_order (organization_id text, rfq_id text)`;
+    h = await startRfqApi();
   });
 
   afterAll(async () => {
-    try {
-      if (created) await db.$executeRaw`DROP SCHEMA ${identifier} CASCADE`;
-    } finally {
-      await service?.stop();
-    }
+    await h?.close();
   });
 
-  async function fixture(rfqId: string = randomUUID()) {
-    const organizationId = newOrganizationId();
+  async function fixture() {
+    const { organizationId, aggregation } = await h.readyAggregation(newOrganizationId());
+    const body = h.issueBody(aggregation);
+    const { id: rfqId, totalQuantity } = rfqViewSchema.parse(
+      (await h.admin(organizationId).issueRfq(aggregation.id, body).expect(201)).body,
+    );
+    const unitPriceMinor = '9007199254740993';
+    const supplierOrganizationId = body.invitedSupplierOrganizationIds[0]!;
+    await request(h.api.app.getHttpServer())
+      .put('/v1/rfqs/' + rfqId + '/quotations/mine')
+      .set('authorization', 'Bearer ' + token(supplierOrganizationId, ['SUPPLIER']))
+      .set('idempotency-key', key())
+      .send({
+        content: {
+          unitPriceMinor,
+          answers: [
+            { criterionCode: 'PRICE', answer: 'تحویل در محل' },
+            { criterionCode: 'ISO', answer: 'بله' },
+          ],
+        },
+      })
+      .expect(200);
+    const { quotationId, revision } = quotationSubmittedPayloadSchema.parse(
+      (await h.events(organizationId, 'QUOTATION_SUBMITTED'))[0],
+    );
     const actor = {
       authType: 'USER' as const,
       organizationId,
@@ -87,15 +80,15 @@ describe('opening a purchase order approval under the RFQ lock', () => {
         rfqId,
         rfqVersion: 6,
         matrixDigest: 'a'.repeat(64),
-        quotationId: randomUUID(),
-        revision: 1,
-        supplierOrganizationId: newOrganizationId(),
-        quantity: 37,
+        quotationId,
+        revision,
+        supplierOrganizationId,
+        quantity: totalQuantity,
         rank: 1,
         tied: false,
         justification: null,
-        unitPriceMinor: '9007199254740993',
-        amountMinor: '333266372425416741',
+        unitPriceMinor,
+        amountMinor: (BigInt(unitPriceMinor) * BigInt(totalQuantity)).toString(),
       },
       policy: {
         organizationId,
@@ -107,95 +100,123 @@ describe('opening a purchase order approval under the RFQ lock', () => {
       },
       steps,
     };
-    await db.$executeRaw`INSERT INTO rfq (organization_id,id) VALUES (${organizationId},${rfqId})`;
-
-    function submit(input = preview, failAudit = false): Promise<ApprovalReceipt> {
+    const audit = jest.fn<Promise<void>, [ApprovalRequestAudit]>().mockResolvedValue(undefined);
+    function submit(
+      input = preview,
+      replay?: Parameters<typeof recordApprovalRequest>[3],
+    ): Promise<ApprovalReceipt> {
       return runWithContext(actor, () =>
-        service.transaction(async (tx) => {
+        h.api.prisma.transaction(async (tx) => {
           const locked = await tx.$queryRaw<{ id: string }[]>`
-          SELECT id FROM rfq WHERE organization_id=${organizationId} AND id=${rfqId} FOR UPDATE`;
+            SELECT id FROM rfq WHERE organization_id=${organizationId} AND id=${rfqId} FOR UPDATE`;
           expect(locked).toEqual([{ id: rfqId }]);
-          return recordApprovalRequest(tx, input, {
-            clock,
-            async enqueueAudit(writer, audit): Promise<void> {
-              expect(writer).toBe(tx);
-              await writer.$executeRaw`INSERT INTO request_audit (organization_id,approval_id,evidence)
-              VALUES (${organizationId},${audit.approvalId},${JSON.stringify(audit)}::jsonb)`;
-              if (failAudit) throw new Error('audit failed');
+          return recordApprovalRequest(
+            tx,
+            input,
+            {
+              clock: h.clock,
+              async enqueueAudit(writer, event): Promise<void> {
+                expect(writer).toBe(tx);
+                const pending = await writer.$queryRaw`
+                  SELECT id FROM purchase_order_approval_request
+                  WHERE organization_id=${organizationId} AND rfq_id=${rfqId} AND status='PENDING'`;
+                expect(pending).toEqual([{ id: event.approvalId }]);
+                await audit(event);
+              },
             },
-          });
+            replay,
+          );
         }),
       );
     }
 
     async function state() {
-      const requests = await db.$queryRaw`
+      return h.api.prisma.client.$queryRaw`
         SELECT id,status,current_step_order,terms,policy_snapshot,steps FROM purchase_order_approval_request
         WHERE organization_id=${organizationId} AND rfq_id=${rfqId}`;
-      const audits = await db.$queryRaw`
-        SELECT evidence FROM request_audit WHERE organization_id=${organizationId} AND evidence->>'rfqId'=${rfqId}`;
-      const orders = await db.$queryRaw`
-        SELECT rfq_id FROM purchase_order WHERE organization_id=${organizationId} AND rfq_id=${rfqId}`;
-      return { requests, audits, orders };
     }
-    return { submit, state, preview, actor };
+    return { submit, state, preview, actor, audit };
   }
 
-  it('serializes competing submissions into one frozen pending round and one price-free audit', async () => {
-    const { submit, state, preview, actor } = await fixture();
-    const [receipt, ...retries] = await Promise.all([submit(), submit(), submit()]);
+  it('serializes competing submissions and replays one price-free receipt', async () => {
+    const { submit, state, preview, actor, audit } = await fixture();
+    const inserted = barrier();
+    audit.mockImplementationOnce(async () => {
+      inserted.arrive();
+      await waitForLockWaiter(h.api, /SELECT id FROM rfq WHERE organization_id=.*FOR UPDATE/i);
+    });
+    const retry = () => inserted.reached.then(() => submit());
+    const [receipt, ...retries] = await Promise.all([submit(), retry(), retry()]);
+    expect(receipt).toEqual({ approvalId: expect.stringMatching(/^POA_[0-9A-HJKMNP-TV-Z]{26}$/) });
     expect(retries).toEqual([receipt, receipt]);
-    expect(await state()).toEqual({
-      requests: [
-        {
-          id: receipt.approvalId,
-          status: 'PENDING',
-          current_step_order: 2,
-          terms: preview.terms,
-          policy_snapshot: preview.policy,
-          steps: preview.steps,
-        },
-      ],
-      audits: [
-        {
-          evidence: {
-            ...receipt,
-            action: 'REQUESTED',
-            organizationId: actor.organizationId,
-            rfqId: preview.terms.rfqId,
-            actorId: actor.userId,
-            requestId: actor.requestId,
-            correlationId: actor.correlationId,
-            requestedAt: expect.any(String),
-          },
-        },
-      ],
-      orders: [],
+    await expect(
+      submit(preview, { stored: receipt, targetId: receipt.approvalId }),
+    ).resolves.toEqual(receipt);
+    expect(await state()).toEqual([
+      {
+        id: receipt.approvalId,
+        status: 'PENDING',
+        current_step_order: 2,
+        terms: preview.terms,
+        policy_snapshot: preview.policy,
+        steps: preview.steps,
+      },
+    ]);
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect(audit).toHaveBeenCalledWith({
+      ...receipt,
+      action: 'REQUESTED',
+      organizationId: actor.organizationId,
+      rfqId: preview.terms.rfqId,
+      actorId: actor.userId,
+      requestId: actor.requestId,
+      correlationId: actor.correlationId,
+      requestedAt: expect.any(String),
     });
   });
 
-  it('rolls back both inserts on audit failure, allowing a clean retry', async () => {
+  it('rolls back the pending insert on audit failure, allowing a clean retry', async () => {
     const f = await fixture();
-    await expect(f.submit(f.preview, true)).rejects.toThrow('audit failed');
-    expect(await f.state()).toEqual({ requests: [], audits: [], orders: [] });
-    await f.submit();
-    const state = await f.state();
-    expect(state.requests).toHaveLength(1);
-    expect(state.audits).toHaveLength(1);
-    expect(state.orders).toEqual([]);
+    f.audit.mockRejectedValueOnce(new Error('audit failed'));
+    await expect(f.submit()).rejects.toThrow('audit failed');
+    expect(await f.state()).toEqual([]);
+    const receipt = await f.submit();
+    expect(await f.state()).toEqual([
+      expect.objectContaining({ id: receipt.approvalId, status: 'PENDING' }),
+    ]);
+    expect(f.audit).toHaveBeenCalledTimes(2);
   });
 
-  it('isolates identical RFQ ids and refuses foreign terms or a changed policy', async () => {
+  it('refuses foreign previews, foreign replays and a changed policy without another audit', async () => {
     const a = await fixture();
-    const b = await fixture(a.preview.terms.rfqId);
+    const b = await fixture();
     const first = await a.submit();
     const original = await a.state();
     await expect(b.submit(a.preview)).rejects.toMatchObject({ status: 404 });
-    expect(await b.state()).toEqual({ requests: [], audits: [], orders: [] });
-    await expect(b.submit()).resolves.not.toEqual(first);
+    await expect(b.submit({ ...b.preview, policy: a.preview.policy })).rejects.toMatchObject({
+      status: 404,
+    });
+    // Both tenant fields now agree with the caller. The database must still refuse
+    // a quotation belonging to another buyer, without disclosing the foreign key.
+    await expect(
+      b.submit({
+        ...b.preview,
+        terms: { ...b.preview.terms, quotationId: a.preview.terms.quotationId },
+      }),
+    ).rejects.toMatchObject({ status: 500, message: 'Could not store purchase order approval' });
+    const replay = { stored: first, targetId: first.approvalId };
+    await expect(b.submit(b.preview, replay)).rejects.toMatchObject({ status: 409 });
+    expect(await b.state()).toEqual([]);
+    expect(b.audit).not.toHaveBeenCalled();
+    const second = await b.submit();
+    expect(second).not.toEqual(first);
+    await expect(b.submit(b.preview, replay)).rejects.toMatchObject({ status: 409 });
     await expect(
       a.submit({ ...a.preview, policy: { ...a.preview.policy, policyVersion: 3 } }),
     ).rejects.toMatchObject({ status: 409 });
     expect(await a.state()).toEqual(original);
+    expect(await b.state()).toEqual([expect.objectContaining({ id: second.approvalId })]);
+    expect(a.audit).toHaveBeenCalledTimes(1);
+    expect(b.audit).toHaveBeenCalledTimes(1);
   });
 });
