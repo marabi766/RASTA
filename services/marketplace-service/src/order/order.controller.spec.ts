@@ -524,6 +524,7 @@ describe('POST /orders — supplier standing at placement', () => {
       recordHistory: jest.fn(),
       consumeAvailability: jest.fn(),
       findForParty: jest.fn().mockResolvedValue(row),
+      findForSaga: jest.fn().mockResolvedValue(row),
       findForReplay: jest.fn().mockResolvedValue(row),
       countRemindersBefore: jest.fn(),
       findPlacement: jest.fn().mockResolvedValue(row),
@@ -599,6 +600,13 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(run).not.toHaveBeenCalled();
     expect(h.assertSimulated).not.toHaveBeenCalled();
     expect(h.request).not.toHaveBeenCalled();
+    h.expectNoEffects();
+  });
+
+  it('refuses a substituted order before the saga reads its financial details', async () => {
+    const h = placement();
+    h.repository.findForSaga.mockResolvedValueOnce({ id: 'ORD_OTHER' });
+    await expect(h.orders.describe('ORD_REQUESTED')).rejects.toMatchObject({ code: 'NOT_FOUND' });
     h.expectNoEffects();
   });
 

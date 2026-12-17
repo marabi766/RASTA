@@ -13,6 +13,7 @@ import { MARKETPLACE_EVENTS } from '../events/events';
 import {
   assertBuyer,
   assertDisputeResolver,
+  assertNotAuditor,
   assertOrderVisible,
   viewerParties,
   assertSupplier,
@@ -54,6 +55,7 @@ import {
   type HeldOrderRow,
   type LockedOrderRow,
   ORDER_VIEW_INCLUDE,
+  type PartyOrderRow,
   type SagaActivity,
   type SagaStep,
 } from './order.repository';
@@ -353,7 +355,9 @@ export class OrderService {
 
   async get(orderId: string): Promise<OrderView> {
     const row = await this.repository.findForParty(orderId);
-    if (!row) throw RastaError.notFound('Order', orderId);
+    if (!row || row.id !== orderId || !hasBoundChildren(row)) {
+      throw RastaError.notFound('Order', orderId);
+    }
 
     assertOrderVisible(row);
     return toView(row);
@@ -590,7 +594,20 @@ export class OrderService {
   }
 
   async list(query: ListOrdersQuery): Promise<{ items: OrderView[]; nextCursor: string | null }> {
+    assertNotAuditor();
+    const organizationId = getOrganizationId();
+    const side = query.role === 'BUYER' ? 'organizationId' : 'supplierOrganizationId';
     const rows = await this.repository.listForCaller(query);
+    // Verify the whole page before projecting even the first item or deriving a cursor.
+    for (const row of rows) {
+      if (
+        row[side] !== organizationId ||
+        (query.status !== undefined && row.status !== query.status) ||
+        !hasBoundChildren(row)
+      ) {
+        throw new RastaError(ERROR_CODES.INTERNAL_ERROR, 'Order page could not be verified');
+      }
+    }
     return {
       items: rows.map(toView),
       nextCursor: rows.length === query.limit ? (rows[rows.length - 1]?.id ?? null) : null,
@@ -1643,8 +1660,8 @@ export class OrderService {
     /** The buyer's receipt is recorded: who confirmed it, and when. */
     receiptConfirmed: boolean;
   }> {
-    const row = await this.repository.findForParty(orderId);
-    if (!row) throw RastaError.notFound('Order', orderId);
+    const row = await this.repository.findForSaga(orderId);
+    if (!row || row.id !== orderId) throw RastaError.notFound('Order', orderId);
     return {
       id: row.id,
       status: row.status,
@@ -1698,8 +1715,8 @@ export class OrderService {
     // only; it locks nothing and waits for nothing.
     const { row, dispute, mirroredDispute } = await this.prisma.client.$transaction(
       async (tx) => {
-        const row = await this.repository.findForParty(orderId, tx as ExtendedPrismaClient);
-        if (!row) throw RastaError.notFound('Order', orderId);
+        const row = await this.repository.findForSaga(orderId, tx as ExtendedPrismaClient);
+        if (!row || row.id !== orderId) throw RastaError.notFound('Order', orderId);
         const dispute = await runUnscoped('the saga reads the dispute on the order it drives', () =>
           tx.orderDispute.findFirst({
             where: { orderId: row.id, status: 'OPEN' },
@@ -2212,6 +2229,24 @@ type OrderRow = {
   /** The open dispute, at most one ({@link ORDER_VIEW_INCLUDE}); required for the same reason. */
   disputes: { id: string }[];
 };
+
+function hasBoundChildren(row: PartyOrderRow): boolean {
+  const belongs = (child: { orderId: string; organizationId: string }): boolean =>
+    child?.orderId === row.id && child.organizationId === row.organizationId;
+  return (
+    !!row.id &&
+    !!row.organizationId &&
+    !!row.supplierOrganizationId &&
+    Array.isArray(row.lines) &&
+    row.lines.length > 0 &&
+    row.lines.every(belongs) &&
+    Array.isArray(row.disputes) &&
+    row.disputes.length <= 1 &&
+    row.disputes.every((dispute) => belongs(dispute) && dispute.status === 'OPEN') &&
+    (row.review === null ||
+      (belongs(row.review) && row.review.supplierOrganizationId === row.supplierOrganizationId))
+  );
+}
 
 function priorStage(row: OrderRow): OrderStatus {
   if (row.receiptConfirmedAt) return 'RECEIPT_CONFIRMED';

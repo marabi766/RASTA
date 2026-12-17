@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { RastaError, getContext, getOrganizationId, runUnscoped } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import type { OrderParties } from '../access/access';
-import { readOrderParties } from '../access/party-lookup';
+import { partyWhere, readOrderParties } from '../access/party-lookup';
 import { newId, ID_PREFIX } from '../events/publisher';
 import { type OrderStatus, Prisma } from '../generated/prisma';
 
@@ -22,6 +22,20 @@ export const ORDER_VIEW_INCLUDE = {
     take: 1,
   },
 } as const satisfies Prisma.OrderInclude;
+
+// Party reads verify the owning order and buyer even when viewed by the supplier.
+const PARTY_READ_INCLUDE = {
+  ...ORDER_VIEW_INCLUDE,
+  review: {
+    select: { id: true, orderId: true, organizationId: true, supplierOrganizationId: true },
+  },
+  disputes: {
+    ...ORDER_VIEW_INCLUDE.disputes,
+    select: { id: true, orderId: true, organizationId: true, status: true },
+  },
+} as const satisfies Prisma.OrderInclude;
+
+export type PartyOrderRow = Prisma.OrderGetPayload<{ include: typeof PARTY_READ_INCLUDE }>;
 
 const REPLAY_INCLUDE = {
   ...ORDER_VIEW_INCLUDE,
@@ -170,16 +184,19 @@ export class OrderRepository {
     });
   }
 
-  /**
-   * Reads an order either party may see.
-   *
-   * Crosses the guard because the supplier is not the scoped owner, and
-   * narrows to the two named organizations immediately. The caller then runs
-   * `assertOrderVisible`, which is where a stranger gets a 404.
-   */
-  /** `client` is the caller's transaction when the read belongs to its snapshot. */
-  async findForParty(orderId: string, client: ExtendedPrismaClient = this.prisma.client) {
-    return runUnscoped('an order names two organizations and the seller is one of them', () =>
+  async findForParty(orderId: string): Promise<PartyOrderRow | null> {
+    const where = partyWhere(orderId);
+    return runUnscoped('either named organization or a platform operator may read the order', () =>
+      this.prisma.client.order.findUnique({ where, include: PARTY_READ_INCLUDE }),
+    );
+  }
+
+  /** The internal saga bootstraps its tenant from the order it drives. */
+  async findForSaga(
+    orderId: string,
+    client: ExtendedPrismaClient = this.prisma.client,
+  ): Promise<Prisma.OrderGetPayload<{ include: typeof ORDER_VIEW_INCLUDE }> | null> {
+    return runUnscoped('the saga needs the parties to the order it drives', () =>
       client.order.findUnique({
         where: { id: orderId },
         include: ORDER_VIEW_INCLUDE,
@@ -617,7 +634,7 @@ export class OrderRepository {
     role: 'BUYER' | 'SUPPLIER';
     cursor?: string;
     limit: number;
-  }) {
+  }): Promise<PartyOrderRow[]> {
     const organizationId = getOrganizationId();
     const where: Prisma.OrderWhereInput =
       query.role === 'BUYER' ? { organizationId } : { supplierOrganizationId: organizationId };
@@ -630,7 +647,7 @@ export class OrderRepository {
       () =>
         this.prisma.client.order.findMany({
           where,
-          include: ORDER_VIEW_INCLUDE,
+          include: PARTY_READ_INCLUDE,
           orderBy: { id: 'desc' },
           take: query.limit,
         }),

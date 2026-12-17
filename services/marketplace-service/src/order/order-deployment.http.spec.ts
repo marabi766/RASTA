@@ -10,12 +10,15 @@ import {
   RolesGuard,
 } from '@rasta/nest-common';
 import request from 'supertest';
+import type { MarketplaceEnv } from '../config/env';
+import type { PrismaService } from '../prisma/prisma.service';
 import { OrderReturnsController } from '../returns/return.controller';
 import { ReturnService } from '../returns/return.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { OrderSagaClient } from '../temporal/saga.client';
 import { ENV } from '../tokens';
 import { OrderController } from './order.controller';
+import { OrderRepository } from './order.repository';
 import { OrderService } from './order.service';
 
 const buyer = 'PROCUREMENT_USER';
@@ -82,6 +85,186 @@ describe('direct order HTTP access', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     env.RASTA_PROVINCE_PROFILE = disabled;
+  });
+
+  describe.each([
+    { side: 'BUYER', role: buyer, field: 'organizationId' },
+    { side: 'SUPPLIER', role: supplier, field: 'supplierOrganizationId' },
+  ])('$side order isolation', ({ side, role, field }) => {
+    const order = { findUnique: jest.fn(), findMany: jest.fn() };
+    const prisma = { client: { order } } as unknown as PrismaService;
+    const reads = new OrderService(
+      prisma,
+      new OrderRepository(prisma),
+      {} as never,
+      env as MarketplaceEnv,
+      { withinVersion: jest.fn() },
+      { assertEligible: jest.fn() },
+      { assertSimulated: jest.fn() },
+    );
+    const organizationId = side === 'BUYER' ? 'ORG_TEST' : 'ORG_BUYER';
+    const supplierOrganizationId = side === 'SUPPLIER' ? 'ORG_TEST' : 'ORG_SUPPLIER';
+    const line = {
+      id: 'LINE_1',
+      orderId: 'ORD_2',
+      organizationId,
+      productName: 'واشر',
+      offerId: 'OFR_1',
+      productId: 'PRD_1',
+      quantity: 1,
+      offerVersion: 1,
+      unitPriceMinor: 200n,
+      lineTotalMinor: 200n,
+      currency: 'IRR',
+    };
+    const row = {
+      id: line.orderId,
+      organizationId,
+      supplierOrganizationId,
+      lines: [line],
+      review: null,
+      disputes: [],
+      status: 'CANCELLED',
+      cancellationReason: 'علت خصوصی لغو سفارش',
+      placedBy: 'USR_TEST',
+      totalAmountMinor: 200n,
+      currency: 'IRR',
+      createdAt: new Date(0),
+    };
+    const read = (suffix: string): request.Test =>
+      request(app.getHttpServer())
+        .get('/v1/orders' + suffix)
+        .set('Authorization', 'Bearer ' + role);
+    const page = '?role=' + side + '&limit=2&status=CANCELLED';
+
+    beforeEach(() => {
+      env.RASTA_PROVINCE_PROFILE = enabled;
+      orders.get.mockImplementation(reads.get.bind(reads));
+      orders.list.mockImplementation(reads.list.bind(reads));
+    });
+
+    afterEach(() => {
+      orders.get.mockReset();
+      orders.list.mockReset();
+    });
+
+    it('reads the bound order and buyer-owned lines with the same disclosure on both routes', async () => {
+      order.findUnique.mockResolvedValueOnce(row);
+      order.findMany.mockResolvedValueOnce([row]);
+      const detail = await read('/ORD_2').expect(200);
+      expect(detail.body).toMatchObject({
+        id: row.id,
+        buyerOrganizationId: organizationId,
+        supplierOrganizationId,
+        cancellationReason: row.cancellationReason,
+        totalAmountMinor: '200',
+        lines: [{ productName: line.productName, unitPriceMinor: '200', lineTotalMinor: '200' }],
+      });
+      expect(detail.body.lines[0]).not.toHaveProperty('organizationId');
+      expect(detail.body.lines[0]).not.toHaveProperty('orderId');
+      await read('?role=' + side + '&limit=1').expect(200, {
+        items: [detail.body],
+        nextCursor: row.id,
+      });
+      expect(order.findUnique).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            id: row.id,
+            OR: [{ organizationId: 'ORG_TEST' }, { supplierOrganizationId: 'ORG_TEST' }],
+          },
+        }),
+      );
+      expect(order.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { [field]: 'ORG_TEST' },
+          take: 1,
+        }),
+      );
+    });
+
+    it.each([
+      ['outsider', 'ORG_FOREIGN', 'ORG_OTHER', row.status],
+      ['opposite side', supplierOrganizationId, organizationId, row.status],
+      ['wrong status', organizationId, supplierOrganizationId, 'PENDING'],
+    ])('rejects a mixed page (%s)', async (_, otherBuyer, otherSupplier, status) => {
+      const projected = jest.fn(() => row.cancellationReason);
+      const first = Object.defineProperty({ ...row }, 'cancellationReason', { get: projected });
+      order.findMany.mockResolvedValueOnce([
+        first,
+        {
+          ...row,
+          id: 'ORD_1',
+          organizationId: otherBuyer,
+          supplierOrganizationId: otherSupplier,
+          status,
+          lines: [{ ...line, orderId: 'ORD_1', organizationId: otherBuyer }],
+        },
+      ]);
+      const response = await read(page).expect(500);
+      expect(projected).not.toHaveBeenCalled();
+      expect(response.body).not.toHaveProperty('nextCursor');
+      expect(response.text).not.toContain('ORD_1');
+      expect(response.text).not.toContain(row.cancellationReason);
+    });
+
+    it.each([
+      ['different ID', { ...row, id: 'ORD_1', lines: [{ ...line, orderId: 'ORD_1' }] }],
+      [
+        'foreign party',
+        {
+          ...row,
+          [field]: 'ORG_FOREIGN',
+          lines: [{ ...line, organizationId: side === 'BUYER' ? 'ORG_FOREIGN' : organizationId }],
+        },
+      ],
+    ] as const)('conceals a detail with a %s', async (_, result) => {
+      order.findUnique.mockResolvedValueOnce(result);
+      const response = await read('/ORD_2').expect(404);
+      expect(response.text).not.toContain('ORD_1');
+      expect(response.text).not.toContain(row.cancellationReason);
+    });
+
+    const child = { id: 'PRIVATE', orderId: row.id, organizationId };
+    it('accepts a bound review or open dispute without disclosing the review ID', async () => {
+      order.findUnique.mockResolvedValueOnce({
+        ...row,
+        status: 'COMPLETED',
+        review: { ...child, supplierOrganizationId },
+      });
+      const reviewed = await read('/ORD_2').expect(200);
+      expect(reviewed.text).not.toContain(child.id);
+      expect(reviewed.body.availableActions).not.toContain('REVIEW');
+      order.findUnique.mockResolvedValueOnce({
+        ...row,
+        status: 'DISPUTED',
+        disputes: [{ ...child, status: 'OPEN' }],
+      });
+      const disputed = await read('/ORD_2').expect(200);
+      expect(disputed.body.openDisputeId).toBe(child.id);
+    });
+
+    it.each([
+      ['line order', { lines: [line, { ...line, ...child, orderId: 'ORD_X' }] }],
+      [
+        'line tenant',
+        { lines: [line, { ...line, ...child, organizationId: supplierOrganizationId }] },
+      ],
+      ['missing lines', { lines: [] }],
+      ['review order', { review: { ...child, supplierOrganizationId, orderId: 'ORD_X' } }],
+      ['review supplier', { review: { ...child, supplierOrganizationId: 'ORG_X' } }],
+      ['review tenant', { review: { ...child, supplierOrganizationId, organizationId: 'ORG_X' } }],
+      ['dispute order', { disputes: [{ ...child, status: 'OPEN', orderId: 'ORD_X' }] }],
+      ['dispute tenant', { disputes: [{ ...child, status: 'OPEN', organizationId: 'ORG_X' }] }],
+      ['closed dispute', { disputes: [{ ...child, status: 'RESOLVED' }] }],
+    ] as const)('rejects invalid %s on both routes', async (_, change) => {
+      const invalid = { ...row, ...change };
+      order.findUnique.mockResolvedValueOnce(invalid);
+      order.findMany.mockResolvedValueOnce([invalid]);
+      for (const response of [await read('/ORD_2').expect(404), await read(page).expect(500)]) {
+        expect(response.text).not.toContain(child.id);
+        expect(response.text).not.toContain(row.cancellationReason);
+      }
+    });
   });
 
   it.each([
