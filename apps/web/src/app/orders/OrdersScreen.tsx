@@ -12,8 +12,10 @@ import {
 } from '@/ui';
 import { IRR, formatJalaliDateLong, formatMoney, toPersianDigits } from '@/lib/format';
 import {
+  BRANCH_STATUSES,
   ORDER_LIST_ROLES,
   ORDER_LIST_ROLE_LABELS,
+  ORDER_SPINE,
   orderStatusLabel,
   type OrderListRole,
 } from '@/lib/order-fields';
@@ -95,6 +97,42 @@ function SideTabs({ query }: { query: InContext<OrderListQuery> }) {
   );
 }
 
+const STATUS_FILTERS = [undefined, ...ORDER_SPINE, ...BRANCH_STATUSES] as const;
+
+function filterLabel(status: (typeof STATUS_FILTERS)[number]): string {
+  switch (status) {
+    case undefined:
+      return 'همهٔ وضعیت‌ها';
+    case 'FUNDS_HELD':
+      return 'در انتظار تأیید فروشنده';
+    case 'AWAITING_RECEIPT_CONFIRMATION':
+      return 'در انتظار تأیید دریافت از سوی خریدار';
+    default:
+      return orderStatusLabel(status);
+  }
+}
+
+function StatusFilters({ query }: Pick<OrdersScreenProps, 'query'>): React.JSX.Element {
+  return (
+    <nav aria-label="فیلتر وضعیت سفارش" className="flex flex-wrap gap-2">
+      {STATUS_FILTERS.map((status) => {
+        const selected = query.status === status;
+        return (
+          <ButtonLink
+            key={status ?? 'all'}
+            href={hrefWith(query, { status, cursor: undefined })}
+            aria-current={selected ? true : undefined}
+            tone={selected ? 'primary' : 'secondary'}
+            className="px-3"
+          >
+            {filterLabel(status)}
+          </ButtonLink>
+        );
+      })}
+    </nav>
+  );
+}
+
 function OrderRow({ order, demoMode }: { order: Order; demoMode: DemoMode }): React.JSX.Element {
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
@@ -125,7 +163,7 @@ function OrderRow({ order, demoMode }: { order: Order; demoMode: DemoMode }): Re
   );
 }
 
-export function OrdersScreen({ result, query, demoMode }: OrdersScreenProps) {
+export function OrdersScreen({ result, query, demoMode }: OrdersScreenProps): React.JSX.Element {
   return (
     <div className="flex flex-col gap-4">
       <DemoModeNotice mode={demoMode} />
@@ -196,6 +234,7 @@ function OrdersBody({ result, query, demoMode }: OrdersScreenProps): React.JSX.E
 
   return (
     <Section headingId="orders" title={ORDER_LIST_ROLE_LABELS[query.role]}>
+      <StatusFilters query={query} />
       {page.items.length > 0 ? <OrderAmountNotice mode={demoMode} /> : null}
       {page.items.length === 0 ? (
         <EmptyOrders query={query} />
