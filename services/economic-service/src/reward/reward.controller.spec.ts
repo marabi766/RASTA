@@ -956,6 +956,57 @@ describe('reward module selection', () => {
     expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(2);
   });
 
+  it('accepts a PATCH audit at the reservation start and scopes the outbox lookup to the same window', async () => {
+    const { patch, receipt, db } = await editable();
+    const first = await patch().send(deactivate).expect(200);
+    const record = receipt();
+    record.createdAt = new Date(first.body.updatedAt);
+    await patch().send(deactivate).expect(200, first.body);
+    expect(db.outboxMessage.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId: tenantA,
+          createdAt: { gte: record.createdAt, lt: record.expiresAt },
+        }),
+      }),
+    );
+    expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['before reservation', 'at expiry', 'wrong actor'] as const)(
+    'refuses a PATCH audit even when the stored response agrees (%s)',
+    async (scenario) => {
+      const { patch, receipt, enqueue, db, row } = await editable();
+      const first = await patch().send(deactivate).expect(200);
+      const record = receipt();
+      const audit = enqueue.mock.calls[0][1].payload;
+      // The outbox row can be in-window while the event itself is stale.
+      if (scenario === 'before reservation') {
+        audit.changedAt = new Date(record.createdAt.getTime() - 1).toISOString();
+      } else if (scenario === 'at expiry') {
+        audit.changedAt = record.expiresAt.toISOString();
+      } else {
+        audit.changedBy = 'USR_second';
+      }
+      record.responseBody = {
+        ...first.body,
+        updatedAt: audit.changedAt,
+        updatedBy: audit.changedBy,
+      };
+
+      const refused = await patch().send(deactivate).expect(409);
+      expect(refused.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+      expectNotDisclosed(refused.body, [
+        'creditPerPointMinor',
+        new RegExp(`\\b${row.creditPerPointMinor}\\b`),
+      ]);
+      expect(db.rewardRule.update).toHaveBeenCalledTimes(1);
+      expect(db.rewardRuleStatusHistory.create).toHaveBeenCalledTimes(1);
+      expect(db.idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each<[string, UpdateRewardRuleDto, object, object]>([
     ['unrequested label', deactivate, {}, { label: 'hidden' }],
     ['unrequested end', deactivate, {}, { validTo: '2099-01-01T00:00:00.000Z' }],
