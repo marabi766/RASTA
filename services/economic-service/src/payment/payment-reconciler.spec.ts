@@ -95,6 +95,8 @@ function fixture(kind: ClaimedTask['kind']) {
     }
   };
   const attempt = {
+    amountMinor: intent.amountMinor,
+    currency: intent.currency,
     paymentIntentId: intent.id,
     providerReference: intent.providerReference,
     idempotencyKey: held ? 'sample-key:refund' : 'sample-key:uncredited',
@@ -117,12 +119,8 @@ function fixture(kind: ClaimedTask['kind']) {
 describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s reconciliation', (kind) => {
   it('applies the mock provider’s stored refund for this exact attempt', async () => {
     const f = fixture(kind);
-    await f.provider.refund({
-      ...f.attempt,
-      amountMinor: f.intent.amountMinor,
-      currency: f.intent.currency,
-      reason: 'sample refund',
-    });
+    await f.provider.capture({ ...f.attempt, idempotencyKey: f.intent.idempotencyKey });
+    await f.provider.refund({ ...f.attempt, reason: 'sample refund' });
     const held = kind === 'REFUND';
     await expect(f.reconcile()).resolves.toBe(held ? 'resolved_refunded' : 'resolved_uncredited');
     expect(f.payments.recordRefund).toHaveBeenCalledTimes(Number(held));
@@ -137,6 +135,8 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s reconciliation', (ki
   });
 
   it.each([
+    { amountMinor: 2301n },
+    { currency: 'USD' },
     { organizationId: 'other-organization' },
     { providerReference: 'new' },
     { idempotencyKey: 'new' },
@@ -172,6 +172,10 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s reconciliation', (ki
   );
 
   it.each([
+    { refund: 'REFUNDED', authoritative: true, simulated: true, amountMinor: 2301n },
+    { refund: 'REFUNDED', authoritative: true, simulated: true, currency: 'USD' },
+    { refund: 'DECLINED', authoritative: true, simulated: true, amountMinor: 2301n },
+    { refund: 'DECLINED', authoritative: true, simulated: true, currency: 'USD' },
     { refund: 'REFUNDED', authoritative: true, simulated: true, paymentIntentId: 'other' },
     { refund: 'DECLINED', authoritative: true, simulated: true, providerReference: 'other' },
     {
@@ -200,6 +204,8 @@ describe.each(['REFUND', 'UNCREDITED_REFUND'] as const)('%s reconciliation', (ki
     await expect(f.reconcile()).resolves.toBe(held ? 'resolved_declined' : 'resolved_uncredited');
     for (const [query] of f.ask.mock.calls) {
       expect(query).toEqual({
+        amountMinor: f.intent.amountMinor,
+        currency: f.intent.currency,
         paymentIntentId: f.intent.id,
         providerReference: f.intent.providerReference,
         idempotencyKey: attemptKey,

@@ -624,6 +624,8 @@ function refundRetry(outcome: 'REFUNDED' | 'FAILED') {
   f.provider.refund.mockResolvedValue({
     outcome,
     paymentIntentId: f.intent.id,
+    amountMinor: f.intent.amountMinor,
+    currency: f.intent.currency,
     idempotencyKey: key + ':refund',
     providerReference: f.intent.providerReference,
     simulated: true,
@@ -679,6 +681,8 @@ describe('immediate refund evidence', () => {
   const identity = (suffix: 'refund' | 'uncredited') => ({
     paymentIntentId: 'sample-intent',
     idempotencyKey: key + ':' + suffix,
+    amountMinor: 2500n,
+    currency: 'IRR',
   });
   const declined = {
     outcome: 'FAILED',
@@ -689,6 +693,11 @@ describe('immediate refund evidence', () => {
   const refunded = { outcome: 'REFUNDED', providerReference: 'sample-reference', simulated: true };
   it.each([
     null,
+    ...[declined, refunded].flatMap((reply) => [
+      { ...reply, amountMinor: undefined, currency: undefined },
+      { ...reply, amountMinor: 2501n },
+      { ...reply, currency: 'USD' },
+    ]),
     { ...declined, paymentIntentId: undefined },
     { ...declined, idempotencyKey: 'other' },
     { ...declined, simulated: undefined },
@@ -759,6 +768,12 @@ describe('immediate refund evidence', () => {
   it('accepts genuine mock refunds only for the requested path', async () => {
     const f = refundRetry('REFUNDED');
     const provider = new MockPaymentProvider();
+    const capture = {
+      ...identity('refund'),
+      providerReference: 'sample-reference',
+      idempotencyKey: key,
+    };
+    await provider.capture(capture);
     f.provider.refund.mockImplementation(provider.refund.bind(provider));
     await expect(f.request()).resolves.toMatchObject({
       reversalJournalId: 'sample-reversal',
@@ -769,6 +784,7 @@ describe('immediate refund evidence', () => {
 
     const g = strandedCapture(null);
     const other = new MockPaymentProvider();
+    await other.capture(capture);
     g.provider.refund.mockImplementation(other.refund.bind(other));
     await expect(g.compensate()).resolves.toMatchObject({
       status: 'FAILED',

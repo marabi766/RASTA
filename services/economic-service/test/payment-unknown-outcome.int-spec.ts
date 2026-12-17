@@ -199,11 +199,9 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       const { walletId, result } = await topUp(organizationId, 500n, `R2DECL-${ulid()}`);
       jest
         .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
           outcome: 'FAILED' as const,
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
+          ...attempt,
           failureCode: 'NOT_PERMITTED',
           simulated: true,
         }));
@@ -355,11 +353,9 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       const { walletId, result } = await topUp(organizationId, 600n, `R2DS-${ulid()}`);
       jest
         .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
           outcome: 'FAILED' as const,
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
+          ...attempt,
           failureCode: 'NOT_PERMITTED',
           simulated: true,
         }));
@@ -423,11 +419,9 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       const { walletId, result } = await topUp(organizationId, 350n, `R2DL-${ulid()}`);
       jest
         .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
           outcome: 'FAILED' as const,
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
+          ...attempt,
           failureCode: 'NOT_PERMITTED',
           simulated: true,
         }));
@@ -778,11 +772,9 @@ describe('payment outcomes that must not be guessed (real database)', () => {
       const { result } = await topUp(organizationId, 230n, `R2NE-${ulid()}`);
       jest
         .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
           outcome: 'FAILED' as const,
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
+          ...attempt,
           failureCode: 'NOT_PERMITTED',
           simulated: true,
         }));
@@ -880,11 +872,9 @@ describe('payment outcomes that must not be guessed (real database)', () => {
         .mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
       jest
         .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
           outcome: 'FAILED' as const,
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
+          ...attempt,
           failureCode: 'NOT_PERMITTED',
           simulated: true,
         }));

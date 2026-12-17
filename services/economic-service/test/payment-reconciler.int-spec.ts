@@ -594,11 +594,9 @@ describe('the payment reconciler (real database)', () => {
       const made = await topUp(organizationId, 650n);
       jest
         .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
           outcome: 'FAILED' as const,
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
+          ...attempt,
           failureCode: 'NOT_PERMITTED',
           simulated: true,
         }));

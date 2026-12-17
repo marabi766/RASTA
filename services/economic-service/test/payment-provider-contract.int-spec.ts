@@ -75,6 +75,8 @@ class SilentlyRefusingProvider implements PaymentProvider {
   async refund({
     paymentIntentId,
     providerReference,
+    amountMinor,
+    currency,
     idempotencyKey,
   }: RefundRequest): Promise<RefundResult> {
     if (this.refuse === 'refund') {
@@ -82,6 +84,8 @@ class SilentlyRefusingProvider implements PaymentProvider {
         outcome: 'FAILED',
         paymentIntentId,
         providerReference,
+        amountMinor,
+        currency,
         idempotencyKey,
         simulated: true,
       };
@@ -90,6 +94,8 @@ class SilentlyRefusingProvider implements PaymentProvider {
       outcome: 'REFUNDED',
       paymentIntentId,
       providerReference,
+      amountMinor,
+      currency,
       idempotencyKey,
       simulated: true,
     };
@@ -123,12 +129,16 @@ class LiveProvider implements PaymentProvider {
   async refund({
     paymentIntentId,
     providerReference,
+    amountMinor,
+    currency,
     idempotencyKey,
   }: RefundRequest): Promise<RefundResult> {
     return {
       outcome: 'REFUNDED',
       paymentIntentId,
       providerReference,
+      amountMinor,
+      currency,
       idempotencyKey,
       simulated: false,
     };

@@ -218,11 +218,9 @@ describe('payment authorisation atomicity (real database)', () => {
     jest.spyOn(wiring.wallets, 'credit').mockRejectedValueOnce(new Error('connection reset'));
     jest
       .spyOn(provider, 'refund')
-      .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+      .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
         outcome: 'FAILED' as const,
-        paymentIntentId,
-        providerReference,
-        idempotencyKey,
+        ...attempt,
         failureCode: 'NOT_PERMITTED',
         simulated: true,
       }));
@@ -326,11 +324,9 @@ describe('payment authorisation atomicity (real database)', () => {
     jest.spyOn(wiring.wallets, 'credit').mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
     jest
       .spyOn(provider, 'refund')
-      .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+      .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
         outcome: 'FAILED' as const,
-        paymentIntentId,
-        providerReference,
-        idempotencyKey,
+        ...attempt,
         failureCode: 'NOT_PERMITTED',
         simulated: true,
       }));
@@ -530,11 +526,9 @@ describe('payment authorisation atomicity (real database)', () => {
     // Declined, so the intent is creditable and only the hash stops the retry.
     jest
       .spyOn(provider, 'refund')
-      .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+      .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
         outcome: 'FAILED' as const,
-        paymentIntentId,
-        providerReference,
-        idempotencyKey,
+        ...attempt,
         failureCode: 'NOT_PERMITTED',
         simulated: true,
       }));

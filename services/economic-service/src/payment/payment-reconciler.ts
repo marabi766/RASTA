@@ -231,6 +231,8 @@ export class PaymentReconciler {
       const said = await workerOperation(() =>
         this.provider.getRefundStatus({
           paymentIntentId: expected.paymentIntentId,
+          amountMinor: expected.amountMinor,
+          currency: expected.currency,
           providerReference,
           idempotencyKey: expected.idempotencyKey,
         }),
@@ -532,6 +534,8 @@ function refundAttempt(
     paymentIntentId: intent.id,
     providerReference,
     idempotencyKey: attemptKeyOf(intent, kind),
+    amountMinor: intent.amountMinor,
+    currency: intent.currency,
     simulated: intent.simulated,
   };
 }

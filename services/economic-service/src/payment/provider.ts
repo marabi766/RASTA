@@ -69,12 +69,7 @@ export interface CaptureResult {
   simulated: boolean;
 }
 
-export interface RefundRequest {
-  paymentIntentId: string;
-  providerReference: string;
-  amountMinor: bigint;
-  currency: string;
-  idempotencyKey: string;
+export interface RefundRequest extends RefundStatusQuery {
   reason: string;
 }
 
@@ -91,12 +86,14 @@ export type ProviderPaymentStatus =
  * Which refund attempt the reconciler is asking about (ADR-064 step B2).
  *
  * Both refund and status evidence must identify the original payment intent,
- * capture reference and exact attempt key, with the same simulated flag.
+ * capture reference, full amount, currency and exact attempt key, with the same simulated flag.
  * The key is `<key>:refund` for an
  * operator refund, `<key>:uncredited` for the refund of a capture the ledger
  * could not credit. Two keys of one reference are two attempts.
  */
 export interface RefundStatusQuery {
+  amountMinor: bigint;
+  currency: string;
   paymentIntentId: string;
   providerReference: string;
   idempotencyKey: string;

@@ -291,11 +291,9 @@ describe('the refund outcome events (real database)', () => {
       const made = await topUp(organizationId, 1_100n);
       jest
         .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
           outcome: 'FAILED' as const,
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
+          ...attempt,
           failureCode: 'NOT_PERMITTED',
           simulated: true,
         }));

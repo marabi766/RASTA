@@ -18,6 +18,8 @@ import {
  */
 describe('decideReconciliation', () => {
   const expected = {
+    amountMinor: 2500n,
+    currency: 'IRR',
     paymentIntentId: 'sample-intent',
     providerReference: 'sample-reference',
     idempotencyKey: 'first',
@@ -53,6 +55,8 @@ describe('decideReconciliation', () => {
     { ...said('REFUNDED'), paymentIntentId: 'other' },
     { ...said('DECLINED'), providerReference: 'other' },
     { ...said('NOT_FOUND'), idempotencyKey: 'other' },
+    { ...said('NOT_FOUND'), amountMinor: 2501n },
+    { ...said('NOT_FOUND'), currency: 'USD' },
     { ...said('DECLINED'), simulated: false },
     said('REFUNDED', false),
     said('DECLINED', false),
@@ -93,6 +97,7 @@ describe('decideReconciliation', () => {
       idempotencyKey: 'first',
     };
     const duplicate = { ...original, idempotencyKey: 'second' };
+    await provider.capture({ ...original, idempotencyKey: 'capture' });
     await provider.refund(original);
     await provider.refund(duplicate);
     const answer = await provider.getRefundStatus(duplicate);

@@ -1,10 +1,16 @@
+import { currencySchema, MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import { z } from 'zod';
 import type { RefundStatusQuery } from './provider';
 
 export type RefundAttempt = RefundStatusQuery & { simulated: boolean };
 
 const identifier = z.string().refine(hasRefundReference);
+export const refundTermsSchema = z.object({
+  amountMinor: z.bigint().positive().max(MAX_AMOUNT_MINOR),
+  currency: currencySchema,
+});
 const attempt = {
+  ...refundTermsSchema.shape,
   paymentIntentId: identifier,
   providerReference: identifier,
   idempotencyKey: identifier,
@@ -14,7 +20,9 @@ const attempt = {
 // A provider can attest only to the same intent, capture, attempt and money mode.
 export function matchesRefundAttempt(reply: RefundAttempt, expected: RefundAttempt): boolean {
   return (
-    !!expected &&
+    refundTermsSchema.safeParse(expected).success &&
+    reply.amountMinor === expected.amountMinor &&
+    reply.currency === expected.currency &&
     reply.paymentIntentId === expected.paymentIntentId &&
     reply.providerReference === expected.providerReference &&
     reply.idempotencyKey === expected.idempotencyKey &&

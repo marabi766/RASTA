@@ -246,11 +246,9 @@ describe('payment reconciliation tasks (real database)', () => {
         .mockRejectedValueOnce(walletBalanceLimit('WLT_STAND_IN'));
       jest
         .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
           outcome: 'FAILED' as const,
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
+          ...attempt,
           failureCode: 'REFUND_DECLINED',
           simulated: true,
         }));
@@ -333,11 +331,9 @@ describe('payment reconciliation tasks (real database)', () => {
       const { intentId } = await topUp(organizationId, 650n);
       jest
         .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
           outcome: 'FAILED' as const,
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
+          ...attempt,
           failureCode: 'REFUND_DECLINED',
           simulated: true,
         }));
@@ -392,11 +388,9 @@ describe('payment reconciliation tasks (real database)', () => {
       const { intentId } = await topUp(organizationId, 550n);
       jest
         .spyOn(provider, 'refund')
-        .mockImplementationOnce(async ({ paymentIntentId, providerReference, idempotencyKey }) => ({
+        .mockImplementationOnce(async ({ reason: _reason, ...attempt }) => ({
           outcome: 'FAILED' as const,
-          paymentIntentId,
-          providerReference,
-          idempotencyKey,
+          ...attempt,
           failureCode: 'REFUND_DECLINED',
           simulated: true,
         }));

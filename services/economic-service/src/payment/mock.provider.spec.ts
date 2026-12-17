@@ -5,6 +5,7 @@ import {
   UNSUPPORTED,
   mockReferenceWithDirective,
 } from './mock.provider';
+import { matchesRefundAttempt, refundResultSchema, refundStatusSchema } from './refund-evidence';
 import { failureCodeFrom } from './payment.service';
 
 describe('failureCodeFrom — what a provider code may become in storage, events and logs', () => {
@@ -142,13 +143,16 @@ describe('refund', () => {
   };
 
   it('refunds a captured payment', async () => {
-    const result = await provider.refund(refundRequest);
+    const fresh = new MockPaymentProvider();
+    await fresh.capture({ ...refundRequest, idempotencyKey: authorizeRequest.idempotencyKey });
+    const result = await fresh.refund(refundRequest);
     expect(result.outcome).toBe('REFUNDED');
   });
 
   it('answers a repeated refund with the same key as the first time, and moves nothing again', async () => {
     const fresh = new MockPaymentProvider();
     const request = { ...refundRequest, providerReference: 'mock_PAY_DEDUPE' };
+    await fresh.capture({ ...request, idempotencyKey: authorizeRequest.idempotencyKey });
     expect(await fresh.refund(request)).toMatchObject({ outcome: 'REFUNDED' });
     expect(await fresh.refund(request)).toMatchObject({ outcome: 'REFUNDED' });
     expect(await fresh.getStatus('mock_PAY_DEDUPE')).toBe('REFUNDED');
@@ -157,6 +161,7 @@ describe('refund', () => {
   it('refuses a second refund of one reference under another key', async () => {
     const fresh = new MockPaymentProvider();
     const request = { ...refundRequest, providerReference: 'mock_PAY_TWICE' };
+    await fresh.capture({ ...request, idempotencyKey: authorizeRequest.idempotencyKey });
     expect((await fresh.refund(request)).outcome).toBe('REFUNDED');
     expect(await fresh.refund({ ...request, idempotencyKey: 'another-key:refund' })).toMatchObject({
       outcome: 'FAILED',
@@ -167,6 +172,7 @@ describe('refund', () => {
   it('replays a refused refund as refused', async () => {
     const fresh = new MockPaymentProvider();
     const request = { ...refundRequest, providerReference: 'mock_PAY_2_fail-refund:NOT_PERMITTED' };
+    await fresh.capture({ ...request, idempotencyKey: authorizeRequest.idempotencyKey });
     expect((await fresh.refund(request)).outcome).toBe('FAILED');
     expect(await fresh.refund(request)).toMatchObject({
       outcome: 'FAILED',
@@ -175,10 +181,10 @@ describe('refund', () => {
   });
 
   it('fails when the reference carries a refund directive', async () => {
-    const result = await provider.refund({
-      ...refundRequest,
-      providerReference: 'mock_PAY_1_fail-refund:NOT_PERMITTED',
-    });
+    const fresh = new MockPaymentProvider();
+    const request = { ...refundRequest, providerReference: 'mock_PAY_1_fail-refund:NOT_PERMITTED' };
+    await fresh.capture({ ...request, idempotencyKey: authorizeRequest.idempotencyKey });
+    const result = await fresh.refund(request);
     expect(result).toMatchObject({ outcome: 'FAILED', failureCode: 'NOT_PERMITTED' });
   });
 });
@@ -230,10 +236,8 @@ describe('the reference carries the directives that act after authorisation (L7-
       outcome: 'FAILED',
       failureCode: 'ISSUER_TIMEOUT',
     });
-    expect(await refund(authorized.providerReference)).toMatchObject({
-      outcome: 'FAILED',
-      failureCode: 'NOT_PERMITTED',
-    });
+    expect(authorized.providerReference).toContain('fail-refund:NOT_PERMITTED');
+    await expect(refund(authorized.providerReference)).rejects.toThrow('Refund attempt mismatch');
   });
 
   it.each(['fail:4111111111111111', 'fail-capture:4111111111111111', 'fail-refund:DROP TABLE'])(
@@ -312,15 +316,20 @@ describe('simulated latency', () => {
  * `UNKNOWN` — never `NOT_FOUND`.
  */
 describe('getRefundStatus', () => {
+  const terms = { amountMinor: 100n, currency: 'IRR' };
   const refundKey = (id: string) => `KEY-${id}:refund`;
 
   async function captured(mock: MockPaymentProvider, id: string, instrument?: string) {
-    const auth = await mock.authorize({ ...authorizeRequest, paymentIntentId: id, instrument });
+    const auth = await mock.authorize({
+      ...authorizeRequest,
+      ...terms,
+      paymentIntentId: id,
+      instrument,
+    });
     await mock.capture({
       paymentIntentId: id,
       providerReference: auth.providerReference,
-      amountMinor: 1000n,
-      currency: 'IRR',
+      ...terms,
       idempotencyKey: `KEY-${id}`,
     });
     return auth.providerReference;
@@ -329,8 +338,7 @@ describe('getRefundStatus', () => {
   const refundOf = (id: string, providerReference: string) => ({
     paymentIntentId: id,
     providerReference,
-    amountMinor: 1000n,
-    currency: 'IRR',
+    ...terms,
     idempotencyKey: refundKey(id),
     reason: 'the suite refunds',
   });
@@ -338,6 +346,7 @@ describe('getRefundStatus', () => {
   const query = (id: string, providerReference: string, idempotencyKey = refundKey(id)) => ({
     paymentIntentId: id,
     providerReference,
+    ...terms,
     idempotencyKey,
   });
 
@@ -348,15 +357,79 @@ describe('getRefundStatus', () => {
   it('answers REFUNDED for an attempt it refunded', async () => {
     const mock = new MockPaymentProvider();
     const reference = await captured(mock, 'PAY_RS_DONE');
-    await mock.refund(refundOf('PAY_RS_DONE', reference));
+    const request = refundOf('PAY_RS_DONE', reference);
+    const immediate = refundResultSchema.parse(await mock.refund(request));
+    const status = refundStatusSchema.parse(
+      await mock.getRefundStatus(query('PAY_RS_DONE', reference)),
+    );
+    const expected = { ...query('PAY_RS_DONE', reference), simulated: true };
+    expect(immediate).toEqual({ ...expected, outcome: 'REFUNDED' });
+    for (const reply of [immediate, status]) {
+      expect(matchesRefundAttempt(reply, expected)).toBe(true);
+      expect(matchesRefundAttempt(reply, { ...expected, amountMinor: 101n })).toBe(false);
+      expect(matchesRefundAttempt(reply, { ...expected, currency: 'USD' })).toBe(false);
+    }
+    const { amountMinor: _amount, currency: _currency, ...stripped } = expected;
+    expect(refundResultSchema.safeParse({ ...stripped, outcome: 'REFUNDED' }).success).toBe(false);
+    expect(
+      refundStatusSchema.safeParse({ ...stripped, refund: 'REFUNDED', authoritative: true })
+        .success,
+    ).toBe(false);
 
-    expect(await mock.getRefundStatus(query('PAY_RS_DONE', reference))).toEqual({
+    expect(status).toEqual({
       ...query('PAY_RS_DONE', reference),
       refund: 'REFUNDED',
       authoritative: true,
       simulated: true,
     });
   });
+
+  it('does not reopen a refunded capture on authorization or capture replay', async () => {
+    const mock = new MockPaymentProvider();
+    const id = 'PAY_RS_REPLAY';
+    const reference = await captured(mock, id);
+    const original = refundOf(id, reference);
+    await mock.refund(original);
+    await captured(mock, id);
+    expect(await mock.getStatus(reference)).toBe('REFUNDED');
+    await expect(mock.refund({ ...original, idempotencyKey: 'other' })).resolves.toMatchObject({
+      outcome: 'FAILED',
+      failureCode: ALREADY_REFUNDED,
+    });
+  });
+
+  it.each([{ amountMinor: 101n }, { currency: 'USD' }])(
+    'preserves captured terms before refund and through replay %#',
+    async (change) => {
+      const mock = new MockPaymentProvider();
+      const id = 'PAY_RS_TERMS';
+      const reference = await captured(mock, id);
+      const original = refundOf(id, reference);
+      const changed = { ...original, ...change };
+      await expect(mock.capture(changed)).rejects.toThrow('Capture terms mismatch');
+      await expect(mock.refund(changed)).rejects.toThrow('Refund attempt mismatch');
+      expect(await mock.getStatus(reference)).toBe('CAPTURED');
+      const result = await mock.refund(original);
+      Object.assign(result, change);
+      await expect(mock.refund(changed)).rejects.toThrow('Refund attempt mismatch');
+      expect(await mock.getRefundStatus(changed)).toEqual({
+        refund: 'UNKNOWN',
+        authoritative: false,
+        simulated: true,
+      });
+      expect(await mock.refund(original)).toEqual({
+        ...query(id, reference),
+        outcome: 'REFUNDED',
+        simulated: true,
+      });
+      expect(await mock.getRefundStatus(query(id, reference))).toEqual({
+        ...query(id, reference),
+        refund: 'REFUNDED',
+        authoritative: true,
+        simulated: true,
+      });
+    },
+  );
 
   it('does not rebind stored evidence to another intent on replay or status lookup', async () => {
     const mock = new MockPaymentProvider();
