@@ -280,7 +280,20 @@ export class ClaimService {
         throw negativeAmountRefusal(error) ?? error;
       }
       assertClaim(row, assetId, claimId);
-      if (row.status !== 'SUBMITTED' || !matchesSubmission(row, dto, actor)) {
+      // Only a fresh filing must be pristine. A replay may follow a valid decision or settlement.
+      if (
+        !matchesSubmission(row, dto, actor) ||
+        row.updatedBy !== actor ||
+        row.status !== 'SUBMITTED' ||
+        row.approvedAmountMinor !== null ||
+        row.decidedAt !== null ||
+        row.decidedBy !== null ||
+        row.decisionNotes !== null ||
+        row.settledAt !== null ||
+        row.settlementReference !== null ||
+        !isValidInstant(row.createdAt) ||
+        !isValidInstant(row.updatedAt)
+      ) {
         throw RastaError.internal('Insurance claim submission could not be verified');
       }
 
@@ -850,6 +863,10 @@ type ClaimTransitionData = Pick<ClaimRow, 'updatedBy'> &
     >
   >;
 
+function isValidInstant(value: Date): boolean {
+  return value instanceof Date && Number.isFinite(value.getTime());
+}
+
 function sameInstant(actual: Date | null, expected: Date | null): boolean {
   if (expected === null) return actual === null;
   return actual instanceof Date && actual.getTime() === expected.getTime();
@@ -874,8 +891,7 @@ function assertPersistedTransition(row: ClaimRow, expected: ClaimRow): void {
     row.createdBy !== expected.createdBy ||
     !sameInstant(row.createdAt, expected.createdAt) ||
     row.updatedBy !== expected.updatedBy ||
-    !(row.updatedAt instanceof Date) ||
-    !Number.isFinite(row.updatedAt.getTime())
+    !isValidInstant(row.updatedAt)
   ) {
     throw RastaError.internal('Insurance claim transition could not be verified');
   }

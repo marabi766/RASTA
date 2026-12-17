@@ -119,6 +119,8 @@ function harness(
     loseRace?: boolean;
     /** Substitute only the first post-update read, leaving the write untouched. */
     substitutedRead?: Partial<ClaimRow>;
+    /** Substitute the first insert result without changing the staged row. */
+    substitutedCreate?: Partial<ClaimRow>;
     lockedGeneration?: number | null;
     transferRule?: TransferInsurancePolicy;
     /** document-service does not vouch for the document (docs/24 Q-128). */
@@ -154,6 +156,7 @@ function harness(
   );
 
   let substitute: Partial<ClaimRow> | undefined;
+  let substitutedCreate = options.substitutedCreate;
   const insuranceClaim = {
     // Return the supplied rows even when the query would exclude them.
     findFirst: jest.fn(async () => {
@@ -169,7 +172,9 @@ function harness(
         createdAt: now,
         updatedAt: now,
       });
-      return stored;
+      const result = { ...stored, ...substitutedCreate };
+      substitutedCreate = undefined;
+      return result;
     }),
     updateMany: jest.fn(
       async (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
@@ -353,6 +358,69 @@ describe('ClaimService', () => {
         sourceEventId: `${claim.id}:SUBMITTED`,
       });
     });
+
+    it.each([{ id: 'CLM_OTHER' }, { assetId: 'AST_OTHER' }, { organizationId: 'ORG_OTHER' }])(
+      'conceals an out-of-scope insert result %#',
+      async (substitutedCreate) => {
+        const h = harness({ claim: null, substitutedCreate });
+        await expect(run(() => h.service.submitClaim(ASSET_ID, SUBMISSION))).rejects.toMatchObject({
+          code: 'NOT_FOUND',
+        });
+        expect(h.row()).toBeNull();
+        expect(h.enqueued).toEqual([]);
+        expect(h.appended).toEqual([]);
+      },
+    );
+
+    it.each([
+      { policyId: 'INS_OTHER' },
+      { createdBy: 'USR_OTHER' },
+      { updatedBy: 'USR_OTHER' },
+      { incidentAt: new Date(Date.parse(SUBMISSION.incidentAt) + 1) },
+      { description: 'شرح دیگر' },
+      { claimNumber: null },
+      { claimedAmountMinor: 999n },
+      { status: 'UNDER_REVIEW' },
+      { approvedAmountMinor: 0n },
+      { decidedAt: new Date() },
+      { decidedBy: 'USR_OTHER' },
+      { decisionNotes: '' },
+      { settledAt: new Date() },
+      { settlementReference: 'REF-OTHER' },
+      { createdAt: new Date(NaN) },
+      { updatedAt: new Date(NaN) },
+    ])(
+      'rolls back a substituted filing before publication and accepts a clean retry %#',
+      async (substitutedCreate) => {
+        const h = harness({ claim: null, substitutedCreate });
+        const dto = { ...SUBMISSION, claimNumber: 'CASE-1', claimedAmountMinor: '100' };
+        const file = () => run(() => h.service.submitClaim(ASSET_ID, dto));
+        await expect(file()).rejects.toMatchObject({
+          code: 'INTERNAL_ERROR',
+          message: 'Insurance claim submission could not be verified',
+        });
+        expect(h.row()).toBeNull();
+        expect(h.enqueued).toEqual([]);
+        expect(h.appended).toEqual([]);
+
+        const claim = await file();
+        expect(claim).toMatchObject({ ...dto, status: 'SUBMITTED', settlementReference: null });
+        expect(h.row()).toMatchObject({ id: claim.id, claimedAmountMinor: 100n });
+        expect(h.enqueued).toMatchObject([
+          {
+            eventName: INSURANCE_EVENTS.INSURANCE_CLAIM_OPENED,
+            aggregateId: claim.id,
+            payload: { policyId: POLICY_ID, claimedAmountMinor: '100' },
+          },
+        ]);
+        expect(h.appended).toMatchObject([
+          {
+            sourceEventId: `${claim.id}:SUBMITTED`,
+            amountMinor: 100n,
+          },
+        ]);
+      },
+    );
 
     it('puts the claimed amount on the wire and on the event as a string', async () => {
       const h = harness({ claim: null });
