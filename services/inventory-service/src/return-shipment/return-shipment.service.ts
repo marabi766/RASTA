@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { Inject, Injectable } from '@nestjs/common';
 import { RastaError, getContext } from '@rasta/nest-common';
-import { InventoryAccess } from '../access/access';
+import { InventoryAccess, type ReturnShipmentReader } from '../access/access';
 import { assertReturnShipmentsEnabled } from '../config/return-shipments';
 import type { InventoryEnv } from '../config/env';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
@@ -740,7 +740,9 @@ export class ReturnShipmentService {
     const reader = this.access.assertReturnShipmentReader();
     return this.shipments.inSnapshot(async (tx) => {
       const row = await this.shipments.findVisible(reader, id, tx);
-      if (!row) throw RastaError.notFound('ReturnShipment', id);
+      if (!row || !canReadShipment(reader, id, row)) {
+        throw RastaError.notFound('ReturnShipment', id);
+      }
       const lines = await this.shipments.linesOf([row], tx);
       const dispositions = await this.shipments.dispositionsOf([row], tx);
       return toReturnShipmentView(row, lines.get(row.id) ?? [], dispositions.get(row.id) ?? []);
@@ -751,7 +753,9 @@ export class ReturnShipmentService {
   async tracking(id: string): Promise<ReturnTrackingView> {
     const reader = this.access.assertReturnShipmentReader();
     const tracked = await this.shipments.findTracked(reader, id);
-    if (!tracked) throw RastaError.notFound('ReturnShipment', id);
+    if (!tracked || !canReadShipment(reader, id, tracked.shipment)) {
+      throw RastaError.notFound('ReturnShipment', id);
+    }
     return toReturnTrackingView(tracked.shipment, tracked.events);
   }
 
@@ -780,6 +784,19 @@ export class ReturnShipmentService {
       );
     });
   }
+}
+
+/** Bind the returned row to the requested shipment and a granted side before reading details. */
+function canReadShipment(
+  reader: ReturnShipmentReader,
+  id: string,
+  row: ReturnShipmentRow,
+): boolean {
+  if (row.id !== id) return false;
+  return (
+    (reader.asDestination && row.organizationId === reader.organizationId) ||
+    (reader.asSender && row.buyerOrganizationId === reader.organizationId)
+  );
 }
 
 type ReturnMove =
