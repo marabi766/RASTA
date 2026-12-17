@@ -315,6 +315,36 @@ test('retargeting a workspace link to another internal copy invalidates the pin'
   assert.equal(existsSync(output), false);
 });
 
+test('parts marketplace requires a supplier origin without disclosing invalid settings', (t) => {
+  const modules = ['parts'];
+  const { pack, start } = fixture(t, modules);
+  assert.equal(pack().status, 0);
+  const env = {
+    RASTA_PROVINCE_PROFILE: profile(modules),
+    DATABASE_URL_MARKETPLACE: url.replaceAll('rasta_asset', 'rasta_marketplace'),
+  };
+  for (const supplier of [
+    undefined,
+    marker,
+    'ftp://supplier.invalid',
+    'https://user:' + marker + '@supplier.invalid',
+    'https://supplier.invalid/v1',
+    'https://supplier.invalid/?' + marker,
+    'https://supplier.invalid/#' + marker,
+  ]) {
+    const result = start('marketplace-service', { ...env, SUPPLIER_SERVICE_URL: supplier });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.equal(result.stderr, 'Invalid province runtime configuration.\n');
+  }
+  const result = start('marketplace-service', {
+    ...env,
+    SUPPLIER_SERVICE_URL: 'https://supplier.invalid/',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'production');
+});
+
 test('launch guard binds the province and accepts only its own runtime role', (t) => {
   const { pack, start } = fixture(t);
   assert.equal(pack(['parts', 'procurement', 'rfq']).status, 0);
@@ -325,6 +355,9 @@ test('launch guard binds the province and accepts only its own runtime role', (t
   }
   for (const service of combined) {
     const result = start(service + '-service', {
+      ...(service === 'marketplace'
+        ? { SUPPLIER_SERVICE_URL: 'http://supplier.invalid:3108' }
+        : {}),
       ['DATABASE_URL_' + service.toUpperCase()]: url.replaceAll('rasta_asset', 'rasta_' + service),
     });
     assert.equal(result.status, 0, result.stderr);

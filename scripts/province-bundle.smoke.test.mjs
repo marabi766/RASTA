@@ -96,6 +96,7 @@ function settings(app, port, dbPort) {
       TEMPORAL_ADDRESS: address,
       ECONOMIC_SERVICE_URL: url,
       ORGANIZATION_SERVICE_URL: url,
+      SUPPLIER_SERVICE_URL: url,
     },
     notification: { IDENTITY_SERVICE_URL: url },
     procurement: { SUPPLIER_SERVICE_URL: url },

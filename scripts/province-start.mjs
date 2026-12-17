@@ -57,6 +57,13 @@ function checkRuntime(config, packageName, selection, env) {
   // Selection metadata must agree with the package, never grant it database access.
   const own = runtimeDatabaseSetting(packageName, config.provinceServices(profile));
   if (selection.databaseSetting !== own) throw new Error('Unexpected database setting.');
+  if (packageName === '@rasta/marketplace-service') {
+    // The internal client supplies the path. Do not let a query or fragment swallow it.
+    const supplier = config.serviceUrlSchema.parse(env.SUPPLIER_SERVICE_URL);
+    if (!/^https?:\/\/[^\s/?#@\\]+\/?$/i.test(supplier)) {
+      throw new Error('Expected supplier service origin.');
+    }
+  }
   for (const [name, value] of Object.entries(env)) {
     if (name === own) continue;
     if (
