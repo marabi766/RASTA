@@ -345,7 +345,7 @@ describe('sending', () => {
   const POLICY_VIEW = {
     ...POLICY_BODY,
     id: 'INS_01J',
-    status: 'ACTIVE',
+    status: 'ACTIVE' as const,
     premiumMinor: null,
     insuredValueMinor: null,
     daysUntilExpiry: 362,
@@ -356,7 +356,8 @@ describe('sending', () => {
       SESSION.organizationId,
       ASSET,
       'sub_abcd',
-      POLICY_VIEW.id,
+      POLICY_VIEW,
+      SESSION.accessToken,
     ),
   };
   const INSPECTION_RECEIPT = { id: 'INSP_01J' };
@@ -459,6 +460,46 @@ describe('sending', () => {
     },
   );
 
+  it('requires the refreshed credential and the exact submitted premium on a retry', async () => {
+    const refreshed = {
+      ...SESSION,
+      accessToken: actingAccessToken(SESSION.organizationId, ['OPERATOR'], { jti: 'rotated' }),
+    };
+    const body = { ...POLICY_BODY, premiumMinor: '9007199254740993' };
+    const view = { ...POLICY_VIEW, ...body };
+    const changed = { ...view, premiumMinor: '9007199254740992' };
+    const sign = (policy: typeof view, token: string) => ({
+      ...policy,
+      receiptProof: insurancePolicyReceiptProof(
+        SESSION.organizationId,
+        ASSET,
+        'sub_abcd',
+        policy,
+        token,
+      ),
+    });
+    const receipt = sign(view, refreshed.accessToken);
+    for (const response of [
+      sign(view, SESSION.accessToken),
+      sign(changed, refreshed.accessToken),
+      { ...view, receiptProof: sign(changed, refreshed.accessToken).receiptProof },
+      { ...receipt, daysUntilExpiry: view.daysUntilExpiry + 1 },
+    ]) {
+      const { impl } = recording(201, response);
+      expect(await recordInsurancePolicy(refreshed, ASSET, body, 'sub_abcd', impl)).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId: expect.any(String),
+      });
+    }
+    const { impl, calls } = recording(201, receipt);
+    expect(await recordInsurancePolicy(refreshed, ASSET, body, 'sub_abcd', impl)).toEqual({
+      kind: 'CREATED',
+      data: { id: view.id },
+      correlationId: expect.any(String),
+    });
+    expect(calls[0]!.headers.authorization).toBe(`Bearer ${refreshed.accessToken}`);
+  });
+
   it('confirms only the matching canonical receipt on a same-key retry of the original body', async () => {
     const body = {
       ...POLICY_BODY,
@@ -467,16 +508,20 @@ describe('sending', () => {
       premiumMinor: '0',
       insuredValueMinor: '9007199254740993',
     };
-    const receipt = {
-      ...POLICY_RECEIPT,
+    const view = {
+      ...POLICY_VIEW,
       ...body,
       policyNumber: 'P-کی 12',
       insurerName: 'بیمه 3',
+    };
+    const receipt = {
+      ...view,
       receiptProof: insurancePolicyReceiptProof(
         SESSION.organizationId,
         ASSET,
         'sub_same',
-        POLICY_VIEW.id,
+        view,
+        SESSION.accessToken,
       ),
     };
     const first = recording(201, { ...receipt, insuredValueMinor: '9007199254740992' });

@@ -8,6 +8,7 @@ import {
 } from '@nestjs/swagger';
 import {
   insurancePolicyReceiptSchema,
+  type InsurancePolicyCompletion,
   type InsurancePolicyReceipt,
 } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { INSURANCE_QUOTE_ROLES } from '../insurance/insurance-quotes';
@@ -16,7 +17,7 @@ import {
   insuranceComparisonSchema,
   type InsuranceComparison,
 } from '@rasta/contracts/dist/common/insurance-quotes';
-import { Roles, toJsonSchema, zodPipe } from '@rasta/nest-common';
+import { RastaError, Roles, toJsonSchema, zodPipe } from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetService } from './asset.service';
 import { IdempotencyStore, requiredIdempotencyKey } from './idempotency';
@@ -365,7 +366,7 @@ export class AssetController {
   })
   @ApiCreatedResponse({
     description:
-      'The original receipt binds the policy to the tenant, asset and Idempotency-Key on both creation and replay.',
+      'Creation and replay authenticate the original policy terms, tenant, asset and Idempotency-Key with the current bearer credential.',
     schema: toJsonSchema(insurancePolicyReceiptSchema) as SchemaObject,
   })
   @ApiHeader(IDEMPOTENCY_KEY_HEADER)
@@ -373,25 +374,28 @@ export class AssetController {
     @Param('id') id: string,
     @ValidatedBody(createPolicySchema) dto: CreatePolicyDto,
     @Headers('idempotency-key') idempotencyKey?: string,
+    @Headers('authorization') authorization?: string,
   ): Promise<InsurancePolicyReceipt> {
-    // A replay can return a stored receipt without calling recordPolicy.
+    // AuthGuard already verified the bearer. Keep it outside the claim and transaction.
     this.insurance.assertInsuranceEnabled();
     const key = requiredIdempotencyKey(idempotencyKey);
-    const { result } = await this.idempotency.execute<InsurancePolicyReceipt>(
+    const token = /^Bearer ([^\s]+)$/i.exec(authorization ?? '')?.[1];
+    if (!token) throw RastaError.unauthenticated('Missing bearer token');
+    const { result } = await this.idempotency.execute<InsurancePolicyCompletion>(
       RECORD_POLICY_ENDPOINT,
       key,
       // The asset is part of the request: the same key and body on another
       // asset must be refused, not answered with the first asset's policy.
       { assetId: id, ...dto },
       201,
-      (fence) => this.insurance.recordPolicy(id, dto, { fence, key }),
+      (fence) => this.insurance.recordPolicy(id, dto, fence),
       // The asset may have been transferred to another organization since.
       async (stored) => {
         await this.assets.assertVisible(id);
-        this.insurance.verifyPolicyReceipt(id, key, dto, stored);
+        await this.insurance.verifyPolicyReplay(id, dto, stored);
       },
     );
-    return result;
+    return this.insurance.signPolicyReceipt(id, key, dto, result, token);
   }
 
   @Post(':id/inspections')

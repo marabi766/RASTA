@@ -389,14 +389,17 @@ describe('what the service says, pinned to where it says it', () => {
       const start = insuranceSource.indexOf(`async ${method}(`);
       expect(start).toBeGreaterThan(-1);
       const body = insuranceSource.slice(start, insuranceSource.indexOf('\n  }\n', start));
+      const hold =
+        method === 'recordPolicy' ? 'await fence?.hold(tx)' : 'if (fence) await fence.hold(tx)';
+      expect(body).toContain(hold);
+      expect(body.indexOf(hold)).toBeLessThan(body.indexOf('this.lockOwned('));
+      expect(body).toContain('return fence ? fence.complete(tx, view) : view');
       if (method === 'recordPolicy') {
-        expect(body).toContain('if (claim) await claim.fence.hold(tx)');
-        expect(body).toContain('return claim.fence.complete(tx, receipt)');
-      } else {
-        expect(body).toContain('if (fence) await fence.hold(tx)');
-        expect(body).toContain('return fence ? fence.complete(tx, view) : view');
+        const verify = body.indexOf('this.verifiedPolicy(dto, toPolicyView(row))');
+        expect(verify).toBeGreaterThan(body.indexOf('tx.insurancePolicy.create('));
+        expect(verify).toBeLessThan(body.indexOf('enqueueEvent'));
+        expect(body).not.toContain('receiptProof');
       }
-      expect(body.indexOf('fence.hold')).toBeLessThan(body.indexOf('enqueueEvent'));
       expect(body.indexOf('fence.complete')).toBeGreaterThan(body.indexOf('appendTimeline'));
     }
   });

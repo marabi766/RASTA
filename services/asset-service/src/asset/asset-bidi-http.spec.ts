@@ -33,6 +33,7 @@ describe('an asset write carrying a bidi control (HTTP)', () => {
   const insurance = {
     assertInsuranceEnabled: jest.fn(),
     recordPolicy: jest.fn(),
+    signPolicyReceipt: jest.fn(),
     recordInspection: jest.fn(),
   };
   const idempotency = { execute: jest.fn() };
@@ -174,6 +175,7 @@ describe('an asset write carrying a bidi control (HTTP)', () => {
       it('still accepts a clean documentId', async () => {
         const response = await request(app.getHttpServer())
           .post(path)
+          .set('Authorization', 'Bearer synthetic-policy')
           .set('Idempotency-Key', 'record-key-0001')
           .send({ ...body, documentId: 'DOC_01J9ZK7Q' });
 

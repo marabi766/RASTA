@@ -4,7 +4,8 @@ import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance
 import { INSURANCE_QUOTE_ROLES, FixtureInsuranceComparison } from './insurance-quotes';
 import {
   insurancePolicyReceiptProof,
-  scopedPolicyReceiptSchema,
+  insurancePolicyCompletionSchema,
+  type InsurancePolicyCompletion,
   type InsurancePolicyReceipt,
 } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import {
@@ -58,17 +59,12 @@ interface WarningCandidate {
   organizationId: string;
 }
 
-interface PolicyClaim {
-  key: string;
-  fence: ClaimFence<InsurancePolicyReceipt>;
-}
-
 // Match the database representation of validated amounts, including leading zeros.
 function policyAmount(value: string | undefined): bigint | null {
   return value === undefined ? null : BigInt(value);
 }
 
-function matchesPolicyTerms(receipt: InsurancePolicyReceipt, dto: CreatePolicyDto): boolean {
+function matchesPolicyTerms(receipt: InsurancePolicyCompletion, dto: CreatePolicyDto): boolean {
   const from = new Date(dto.validFrom);
   const to = new Date(dto.validTo);
   return (
@@ -153,39 +149,65 @@ export class InsuranceService {
     return rows.map(toPolicyView);
   }
 
-  /** The proof binds IDs only. Check terms against the validated, request-hashed DTO. */
-  verifyPolicyReceipt(
+  private verifiedPolicy(dto: CreatePolicyDto, stored: unknown): InsurancePolicyCompletion {
+    const view = insurancePolicyCompletionSchema.safeParse(stored);
+    if (!view.success || !matchesPolicyTerms(view.data, dto))
+      throw RastaError.internal('Insurance policy receipt could not be verified');
+    return view.data;
+  }
+
+  /** The claim binds caller, key and DTO. Check the stored ID still belongs to this policy. */
+  async verifyPolicyReplay(assetId: string, dto: CreatePolicyDto, stored: unknown): Promise<void> {
+    this.assertInsuranceEnabled();
+    const view = this.verifiedPolicy(dto, stored);
+    const policy = await this.repository.client.insurancePolicy.findFirst({
+      where: {
+        organizationId: getOrganizationId(),
+        assetId,
+        id: view.id,
+        deletedAt: null,
+        policyNumber: dto.policyNumber,
+        insurerName: dto.insurerName,
+        coverage: dto.coverage,
+        premiumMinor: policyAmount(dto.premiumMinor),
+        insuredValueMinor: policyAmount(dto.insuredValueMinor),
+        validFrom: new Date(dto.validFrom),
+        validTo: new Date(dto.validTo),
+        documentId: dto.documentId ?? null,
+      },
+      select: { id: true },
+    });
+    if (policy?.id !== view.id)
+      throw RastaError.internal('Insurance policy receipt could not be verified');
+  }
+
+  signPolicyReceipt(
     assetId: string,
     key: string,
     dto: CreatePolicyDto,
     stored: unknown,
+    accessToken: string,
   ): InsurancePolicyReceipt {
     this.assertInsuranceEnabled();
-    const receipt = scopedPolicyReceiptSchema(getOrganizationId(), assetId, key).safeParse(stored);
-    if (!receipt.success || !matchesPolicyTerms(receipt.data, dto))
-      throw RastaError.internal('Insurance policy receipt could not be verified');
-    return receipt.data;
+    const view = this.verifiedPolicy(dto, stored);
+    return {
+      ...view,
+      receiptProof: insurancePolicyReceiptProof(
+        getOrganizationId(),
+        assetId,
+        key,
+        view,
+        accessToken,
+      ),
+    };
   }
 
-  /**
-   * Records a policy. Under an Idempotency-Key, `claim.fence` is the caller's claim on
-   * it (#169, as for `POST /v1/assets`): locked as the transaction's first
-   * statement, completed with this policy's receipt as its last — so the claim, the
-   * policy, its outbox row, its timeline entry and the response to replay commit
-   * together, or none of them does. `POST …/insurance-policies` always passes
-   * one; the parameter is optional only for in-process callers.
-   */
-  recordPolicy(
-    assetId: string,
-    dto: CreatePolicyDto,
-    claim: PolicyClaim,
-  ): Promise<InsurancePolicyReceipt>;
-  recordPolicy(assetId: string, dto: CreatePolicyDto): Promise<InsurancePolicyView>;
+  /** Commit the verified view with the policy, outbox and timeline. Sign only after commit. */
   async recordPolicy(
     assetId: string,
     dto: CreatePolicyDto,
-    claim?: PolicyClaim,
-  ): Promise<InsurancePolicyView> {
+    fence?: ClaimFence<InsurancePolicyCompletion>,
+  ): Promise<InsurancePolicyCompletion> {
     this.assertInsuranceEnabled();
     const asset = await this.assertAssetExists(assetId);
     if (asset.organizationId !== getOrganizationId()) throw RastaError.notFound('Asset', assetId);
@@ -222,7 +244,7 @@ export class InsuranceService {
     return this.repository.transaction(async (tx) => {
       // The claim is locked by its token before anything else, so a recording
       // whose claim lapsed and was re-taken by a retry commits nothing.
-      if (claim) await claim.fence.hold(tx);
+      await fence?.hold(tx);
       const { ownershipGeneration } = await this.lockOwned(tx, assetId, asset.organizationId);
 
       // The document lookup or either lock may have taken us past validTo.
@@ -280,7 +302,7 @@ export class InsuranceService {
       ) {
         throw RastaError.internal('Insurance policy insert could not be verified');
       }
-      const view = toPolicyView(row);
+      const view = this.verifiedPolicy(dto, toPolicyView(row));
 
       await this.repository.enqueueEvent(tx, {
         aggregateType: 'InsurancePolicy',
@@ -313,17 +335,7 @@ export class InsuranceService {
         occurredAt: validFrom,
       });
 
-      if (!claim) return view;
-      const receipt = this.verifyPolicyReceipt(assetId, claim.key, dto, {
-        ...view,
-        receiptProof: insurancePolicyReceiptProof(
-          asset.organizationId,
-          assetId,
-          claim.key,
-          policyId,
-        ),
-      });
-      return claim.fence.complete(tx, receipt);
+      return fence ? fence.complete(tx, view) : view;
     });
   }
 

@@ -94,7 +94,11 @@ describe('a negative insurance amount (HTTP)', () => {
   ] as const;
 
   const post = (path: string, body: object) =>
-    request(app.getHttpServer()).post(path).set('Idempotency-Key', 'record-key-0001').send(body);
+    request(app.getHttpServer())
+      .post(path)
+      .set('Authorization', 'Bearer synthetic-policy')
+      .set('Idempotency-Key', 'record-key-0001')
+      .send(body);
 
   const ISSUE = (path: string) => ({
     path,

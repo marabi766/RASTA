@@ -229,7 +229,7 @@ it('requires a scoped receipt on insurance policy writes without exposing raw id
     response && 'content' in response ? response.content?.['application/json']?.schema : undefined;
   expect(schema).toMatchObject({
     required: expect.arrayContaining(['receiptProof', 'premiumMinor', 'insuredValueMinor']),
-    properties: { receiptProof: { type: 'string', pattern: '^[a-f0-9]{64}$' } },
+    properties: { receiptProof: { type: 'string', pattern: '^[A-Za-z0-9_-]{43}$' } },
   });
   for (const field of ['organizationId', 'assetId', 'submissionId']) {
     expect(schema).not.toHaveProperty(`properties.${field}`);

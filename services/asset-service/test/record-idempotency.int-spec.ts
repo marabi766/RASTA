@@ -9,6 +9,7 @@ import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { ulid } from 'ulid';
+import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { AllExceptionsFilter, RolesGuard, runWithContext } from '@rasta/nest-common';
 import { AssetRepository } from '../src/asset/asset.repository';
 import { AssetService } from '../src/asset/asset.service';
@@ -256,10 +257,13 @@ describe('recording an insurance policy, an inspection or a document reference u
     org?: string;
     user?: string;
     roles?: string;
+    credential?: string;
   }
 
   const post = (path: string, body: object, key: string | undefined, caller: Caller = {}) => {
     let req = request(http.getHttpServer()).post(path).send(body);
+    if (path.endsWith('/insurance-policies'))
+      req = req.set('Authorization', `Bearer ${caller.credential ?? 'synthetic-policy'}`);
     if (key !== undefined) req = req.set('Idempotency-Key', key);
     if (caller.org) req = req.set('x-test-org', caller.org);
     if (caller.user) req = req.set('x-test-user', caller.user);
@@ -341,6 +345,40 @@ describe('recording an insurance policy, an inspection or a document reference u
     message: body.message,
     details: body.details,
     fields: Object.keys(body).sort(),
+  });
+
+  it('refreshes only the proof on retry and refuses a one-rial change under the same key', async () => {
+    const route = ROUTES.find((entry) => entry.aggregateType === 'InsurancePolicy')!;
+    const assetId = await machine();
+    const path = route.path(assetId);
+    const k = key();
+    const body = POLICY({ premiumMinor: '9007199254740993' });
+    const original = { credential: 'synthetic-original' };
+    const renewed = { credential: 'synthetic-renewed' };
+    const first = await post(path, body, k, original).expect(201);
+    const retry = await post(path, body, k, renewed).expect(201);
+    const { receiptProof, ...view } = scopedPolicyReceiptSchema(
+      org.a,
+      assetId,
+      k,
+      original.credential,
+    ).parse(first.body);
+    const schema = scopedPolicyReceiptSchema(org.a, assetId, k, renewed.credential);
+    expect(schema.safeParse(first.body).success).toBe(false);
+    const replay = schema.parse(retry.body);
+    expect(replay.receiptProof).not.toBe(receiptProof);
+    expect(replay).toMatchObject(view);
+    const changed = await post(
+      path,
+      { ...body, premiumMinor: '9007199254740992' },
+      k,
+      renewed,
+    ).expect(409);
+    expect(changed.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(changed.text).not.toMatch(/900719925474099|synthetic|receiptProof/);
+    expect(await rows(route, assetId)).toEqual([view.id]);
+    expect(await events(route, assetId)).toEqual({ [route.recordedEvent]: 1 });
+    expect(await timeline(assetId, route.recordedEvent)).toBe(1);
   });
 
   describe.each(ROUTES)('$name', (route) => {

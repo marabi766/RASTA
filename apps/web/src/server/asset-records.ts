@@ -595,7 +595,12 @@ function policyReceiptSchema(
   // Compare the stored values without changing the original, replayable request.
   // Unlike the read view, a receipt must explicitly account for both amounts.
   if (session.organizationId === null) return z.never();
-  return scopedPolicyReceiptSchema(session.organizationId, assetId, submissionId)
+  return scopedPolicyReceiptSchema(
+    session.organizationId,
+    assetId,
+    submissionId,
+    session.accessToken,
+  )
     .refine(
       (receipt) =>
         receipt.policyNumber === canonicalPolicyText(body.policyNumber) &&

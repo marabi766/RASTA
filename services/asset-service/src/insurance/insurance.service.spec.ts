@@ -2,6 +2,7 @@ import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
+import { scopedPolicyReceiptSchema } from '@rasta/contracts/dist/common/insurance-policy-receipt';
 import { assetEnvSchema } from '../config/env';
 import { ClaimService } from './claim.service';
 import {
@@ -31,6 +32,7 @@ import { createPolicySchema, type CreateInspectionDto, type CreatePolicyDto } fr
  * has already expired must not be accepted as if the asset were covered.
  */
 
+const BEARER = 'synthetic-current';
 const DEH1 = 'ORG-DEH-0001';
 const ASSET_ID = 'AST_01J00000000000000000000000';
 const day = 86_400_000;
@@ -85,7 +87,15 @@ function harness(
 
   const repository = {
     client: {
-      insurancePolicy: { findMany: jest.fn(async () => []) },
+      insurancePolicy: {
+        findMany: jest.fn(async () => []),
+        findFirst: jest.fn(async ({ where }: { where: Record<string, unknown> }) => {
+          const row = tx.insurancePolicy.create.mock.calls.at(-1)?.[0].data;
+          if (!row || where.organizationId !== row.organizationId || where.assetId !== row.assetId)
+            return null;
+          return { id: row.id };
+        }),
+      },
       technicalInspection: { findMany: jest.fn(async () => []) },
     },
     transaction: jest.fn(async (fn: (t: unknown) => Promise<unknown>) => fn(tx)),
@@ -158,11 +168,7 @@ describe('InsuranceService', () => {
     }
 
     it.each<[string, (h: Harness, f: never) => Promise<unknown>]>([
-      [
-        'a policy',
-        (h: Harness, f: never) =>
-          h.service.recordPolicy(ASSET_ID, POLICY, { fence: f, key: 'policy-key' }),
-      ],
+      ['a policy', (h: Harness, f: never) => h.service.recordPolicy(ASSET_ID, POLICY, f)],
       [
         'an inspection',
         (h: Harness, f: never) => h.service.recordInspection(ASSET_ID, INSPECTION, f),
@@ -220,7 +226,7 @@ describe('InsuranceService', () => {
       );
       const send = (asset = ASSET_ID, submission = key, organizationId = DEH1) =>
         runWithContext(context({ organizationId }), () =>
-          controller.recordPolicy(asset, dto, submission),
+          controller.recordPolicy(asset, dto, submission, 'Bearer ' + BEARER),
         );
       return { h, key, claim, save, release, assertVisible, send, store };
     }
@@ -259,7 +265,18 @@ describe('InsuranceService', () => {
         const findById = jest.fn(async () => ({ ...asset, organizationId }));
         const findMany = jest.fn(async () => [policy]);
         const h = harness(
-          { findById, client: { asset: { findFirst }, insurancePolicy: { findMany } } },
+          {
+            findById,
+            client: {
+              asset: { findFirst },
+              insurancePolicy: {
+                findMany,
+                findFirst: jest.fn(async ({ where }: { where: { id: string } }) => ({
+                  id: where.id,
+                })),
+              },
+            },
+          },
           { profile },
         );
         const replay = policyReplay(dto, h);
@@ -288,7 +305,12 @@ describe('InsuranceService', () => {
         );
         await app.init();
         const http = request(app.getHttpServer());
-        const post = () => http.post(path).set('Idempotency-Key', replay.key).send(dto);
+        const post = (token = BEARER) =>
+          http
+            .post(path)
+            .set('Authorization', 'Bearer ' + token)
+            .set('Idempotency-Key', replay.key)
+            .send(dto);
         return { ...replay, findFirst, findById, findMany, http, post };
       }
 
@@ -313,7 +335,7 @@ describe('InsuranceService', () => {
           await expect(run(() => h.service.recordPolicy(ASSET_ID, dto))).rejects.toMatchObject({
             code: 'FORBIDDEN',
           });
-          expect(() => h.service.verifyPolicyReceipt(ASSET_ID, key, dto, dto)).toThrow(
+          expect(() => h.service.signPolicyReceipt(ASSET_ID, key, dto, dto, BEARER)).toThrow(
             RastaError.forbidden('Insurance unavailable'),
           );
           for (const lookup of [findFirst, findById, findMany, claim, assertVisible, h.transaction])
@@ -324,7 +346,7 @@ describe('InsuranceService', () => {
       );
 
       it('lists scoped premiums and records only once across a replay when enabled', async () => {
-        const { http, post, h, claim, save, assertVisible, findMany } = await start(enabled);
+        const { http, post, h, key, claim, save, assertVisible, findMany } = await start(enabled);
         await http.get(quotePath).expect(200);
         const list = await http.get(path).expect(200);
         expect(list.body).toMatchObject([{ premiumMinor: dto.premiumMinor }]);
@@ -333,9 +355,26 @@ describe('InsuranceService', () => {
             where: { assetId: ASSET_ID, organizationId: DEH1, deletedAt: null },
           }),
         );
+        await http.post(path).set('Idempotency-Key', key).send(dto).expect(401);
+        expect(claim).not.toHaveBeenCalled();
         const first = await post().expect(201);
-        claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: save.mock.calls[0]![5] });
-        expect((await post().expect(201)).body).toEqual(first.body);
+        const initial = scopedPolicyReceiptSchema(DEH1, ASSET_ID, key, BEARER).parse(first.body);
+        const { receiptProof, ...view } = initial;
+        expect(save.mock.calls[0]![5]).toEqual(view);
+        claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: view });
+        const refreshed = 'synthetic-refreshed';
+        const retry = await post(refreshed).expect(201);
+        const schema = scopedPolicyReceiptSchema(DEH1, ASSET_ID, key, refreshed);
+        expect(schema.safeParse(first.body).success).toBe(false);
+        const replay = schema.parse(retry.body);
+        expect(replay.receiptProof).not.toBe(receiptProof);
+        expect(replay).toMatchObject(view);
+        const altered = { ...view, premiumMinor: '9007199254740992' };
+        expect(schema.safeParse({ ...replay, ...altered }).success).toBe(false);
+        claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: altered });
+        const refused = await post(refreshed).expect(500);
+        expect(refused.text).not.toMatch(/900719925474099|synthetic|receiptProof/);
+        expect(save).toHaveBeenCalledTimes(1);
         expect(assertVisible).toHaveBeenCalledWith(ASSET_ID);
         expect(h.createPolicy).toHaveBeenCalledTimes(1);
         expect(h.enqueued).toHaveLength(1);
@@ -622,10 +661,11 @@ describe('InsuranceService', () => {
       ['expiry', { validTo: '2099-11-30T00:00:00.000Z' }],
       ['expiry at inception', { validTo: '2099-01-01T00:00:00.000Z' }],
       ['expiry before inception', { validTo: '2098-12-31T00:00:00.000Z' }],
-    ] as const)('rejects altered %s under the original proof', async (_label, change) => {
+    ] as const)('refuses to sign a stored view with altered %s', async (_label, change) => {
       const { h, claim, save, send } = policyReplay(terms);
-      const first = await send();
-      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: { ...first, ...change } });
+      await send();
+      const stored = save.mock.calls[0]![5] as object;
+      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: { ...stored, ...change } });
       await expect(send()).rejects.toThrow('Insurance policy receipt could not be verified');
       expect(save).toHaveBeenCalledTimes(1);
       expect(h.enqueued).toHaveLength(1);
@@ -672,16 +712,17 @@ describe('InsuranceService', () => {
       expect(release).toHaveBeenCalledTimes(1);
     });
 
-    it('stores the proof once and rechecks visibility and scope on every replay', async () => {
+    it('stores only the verified policy and rechecks visibility and scope on replay', async () => {
       const { h, key, claim, save, assertVisible, send } = policyReplay(POLICY);
 
       const first = await send();
       const stored = save.mock.calls[0]![5];
       expect(h.findDocument).not.toHaveBeenCalled();
       expect(h.createPolicy.mock.calls[0]![0].data.documentId).toBeNull();
-      expect(stored).toEqual(first);
-      const { receiptProof, ...legacy } = first;
-      expect(receiptProof).toMatch(/^[a-f0-9]{64}$/);
+      const { receiptProof, ...view } = first;
+      expect(stored).toEqual(view);
+      expect(receiptProof).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(JSON.stringify([stored, h.enqueued, h.appended])).not.toContain(BEARER);
       expect(JSON.stringify(first)).not.toMatch(/ORG-DEH|AST_|policy-submission/);
       expect(JSON.stringify([h.enqueued, h.appended])).not.toMatch(
         /receiptProof|policy-submission/,
@@ -691,15 +732,22 @@ describe('InsuranceService', () => {
       await expect(send()).resolves.toEqual(first);
       expect(assertVisible).toHaveBeenCalledWith(ASSET_ID);
       await expect(send('AST_OTHER')).rejects.toThrow(RastaError);
-      await expect(send(ASSET_ID, 'policy-submission-2')).rejects.toThrow(RastaError);
+      expect(
+        scopedPolicyReceiptSchema(DEH1, ASSET_ID, 'policy-submission-2', BEARER).safeParse(first)
+          .success,
+      ).toBe(false);
       await expect(send(ASSET_ID, key, 'ORG_OTHER')).rejects.toThrow(RastaError);
 
       for (const field of ['premiumMinor', 'insuredValueMinor']) {
-        claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: { ...first, [field]: '0' } });
+        claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: { ...view, [field]: '0' } });
         await expect(send()).rejects.toThrow('Insurance policy receipt could not be verified');
       }
 
-      claim.mockResolvedValue({ kind: 'REPLAY', status: 201, body: legacy });
+      claim.mockResolvedValue({
+        kind: 'REPLAY',
+        status: 201,
+        body: { ...view, receiptProof: '0'.repeat(64) },
+      });
       await expect(send()).rejects.toThrow('Insurance policy receipt could not be verified');
       const hidden = RastaError.notFound('Asset', ASSET_ID);
       assertVisible.mockRejectedValueOnce(hidden);
