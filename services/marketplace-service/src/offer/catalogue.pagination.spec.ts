@@ -111,6 +111,31 @@ describe('supplier offer pages', () => {
     expect(last.nextCursor).toBeNull();
   });
 
+  it('uses the last visible offer as the next anchor on a middle page', async () => {
+    const { list } = fixture(5);
+    const page = await list({ cursor: offer(4).id, limit: '2' });
+    expect(page.items.map((row) => row.id)).toEqual([offer(3).id, offer(2).id]);
+    expect(page.nextCursor).toBe(offer(2).id);
+  });
+
+  it.each([
+    { fault: 'repeated anchor', cursor: offer(4).id, ids: [4, 4, 3] },
+    { fault: 'row above anchor', cursor: offer(4).id, ids: [4, 5, 3] },
+    { fault: 'duplicate visible rows', ids: [3, 3] },
+    { fault: 'reversed visible rows', ids: [2, 3] },
+    { fault: 'duplicate lookahead', ids: [3, 2, 2] },
+    { fault: 'reversed lookahead', cursor: offer(5).id, ids: [5, 4, 2, 3] },
+    { fault: 'excess first page', ids: [4, 3, 2, 1] },
+    { fault: 'excess continuation', cursor: offer(5).id, ids: [5, 4, 3, 2, 1] },
+  ])('rejects the entire seller page for $fault', async ({ cursor, ids }) => {
+    const { list, findMany } = fixture(5);
+    findMany.mockReturnValueOnce(ids.map((id) => offer(id)));
+    await expect(list({ cursor, limit: '2' })).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      message: 'Invalid seller offer page',
+    });
+  });
+
   it('rejects missing and foreign anchors identically after switching organizations', async () => {
     const { list } = fixture(3);
     const b = await list({}, 'ORG_B');
