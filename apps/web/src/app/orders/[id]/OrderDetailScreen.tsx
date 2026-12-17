@@ -332,7 +332,7 @@ export function OrderDetailScreen({
   // The page checks the active organization against this buyer before setting isBuyer.
   const comparisonContext =
     isBuyer &&
-    order.status === 'COMPLETED' &&
+    (order.status === 'COMPLETED' || order.status === 'CANCELLED') &&
     order.lines.some((line) => PRODUCT_SEGMENT.test(line.productId))
       ? contextTagFor(webServerEnv().WEB_SESSION_SECRET, order.buyerOrganizationId)
       : null;
@@ -406,7 +406,10 @@ export function OrderDetailScreen({
         {comparisonContext ? (
           <p className="my-2 text-sm text-content-muted">
             قیمت و موجودی ممکن است تغییر کرده باشد. پیشنهادهای فعلی را با تعداد همین ردیف مقایسه
-            کنید. پیش از ثبت سفارش تازه می‌توانید تعداد را تغییر دهید.
+            کنید.{' '}
+            {order.status === 'CANCELLED'
+              ? 'برای خرید دوباره باید پیشنهاد را انتخاب و سفارش تازه‌ای ثبت کنید.'
+              : 'پیش از ثبت سفارش تازه می‌توانید تعداد را تغییر دهید.'}
           </p>
         ) : null}
         <Lines order={order} comparisonContext={comparisonContext} />
