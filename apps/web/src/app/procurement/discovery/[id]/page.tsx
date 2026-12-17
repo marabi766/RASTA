@@ -419,15 +419,17 @@ function RfqDetails({
 }
 
 function QuotationComparison({
-  criteria,
+  rfq,
   items,
 }: {
-  criteria: RfqDetail['criteria'];
+  rfq: Pick<RfqDetail, 'criteria' | 'totalQuantity'>;
   items: Extract<BuyerReview, { opened: true }>['items'];
 }): React.JSX.Element {
+  const quantity = BigInt(rfq.totalQuantity);
   const columns = items.map(({ quotationId, content }) => ({
     quotationId,
     price: formatMoney(content.unitPriceMinor),
+    total: formatMoney(BigInt(content.unitPriceMinor) * quantity),
     answers: new Map(content.answers.map(({ criterionCode, answer }) => [criterionCode, answer])),
   }));
   const title = 'مقایسه پیشنهادهای گشوده‌شده';
@@ -459,7 +461,17 @@ function QuotationComparison({
               </td>
             ))}
           </tr>
-          {criteria.map(({ code, label }) => (
+          <tr className="border-t border-border">
+            <th scope="row" className={rowHeader}>
+              قیمت کل
+            </th>
+            {columns.map(({ quotationId, total }) => (
+              <td key={quotationId} className="p-3 whitespace-nowrap">
+                <bdi>{total}</bdi>
+              </td>
+            ))}
+          </tr>
+          {rfq.criteria.map(({ code, label }) => (
             <tr key={code} className="border-t border-border align-top">
               <th scope="row" className={rowHeader}>
                 <IsolatedText>{label}</IsolatedText>
@@ -533,9 +545,7 @@ async function buyerQuotations({
         <Alert tone="warning">دسترسی به ثبت ارزیابی تأیید نشد.</Alert>
       )}
       <p>تعداد پیشنهادهای فعال: {formatCount(data.count)}</p>
-      {data.opened && data.items.length > 1 && (
-        <QuotationComparison criteria={rfq.criteria} items={data.items} />
-      )}
+      {data.opened && data.items.length > 1 && <QuotationComparison rfq={rfq} items={data.items} />}
       <ol className="flex flex-col gap-3">
         {data.opened
           ? data.items.map((item) => {
