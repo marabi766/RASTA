@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { ulid } from 'ulid';
 import { RastaError, getContext, getOrganizationId } from '@rasta/nest-common';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
-import { RewardService } from './reward.service';
+import { assertOwnRewardRows, type RewardOwner, RewardService } from './reward.service';
 import { LedgerService } from '../ledger/ledger.service';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { SERVICE_NAME } from '../config/env';
@@ -62,18 +62,14 @@ export class ParticipationService {
     userId: string;
     breakdown: ParticipationBreakdown;
   }> {
-    const organizationId = getOrganizationId();
-    const userId = getContext().userId;
-    if (!userId) {
-      throw RastaError.forbidden('This request has no user identity to read participation for');
-    }
+    const { organizationId, userId } = this.rewards.standingReader();
 
     // One snapshot, so the counts and the recent facts describe the same
     // window under the same rule.
     const breakdown = await this.prisma.client.$transaction(
       async (client) => {
         const tx = client as ExtendedPrismaClient;
-        return this.breakdownIn(tx, organizationId, userId, await databaseNow(tx), limit);
+        return this.breakdownIn(tx, await databaseNow(tx), limit);
       },
       { isolationLevel: 'RepeatableRead' },
     );
@@ -82,33 +78,34 @@ export class ParticipationService {
   }
 
   /**
-   * One person's score in one organization at `asOf`, read in the caller's
+   * The authenticated reader's score at `asOf`, read in the caller's
    * transaction — so a reader that needs the score with something else (the
    * levels and badges read on it) sees both in one snapshot. `limit` recent
    * facts are explained; 0 explains none and skips that read.
    */
   async breakdownIn(
     tx: ExtendedPrismaClient,
-    organizationId: string,
-    userId: string,
     asOf: Date,
     limit: number,
   ): Promise<ParticipationBreakdown> {
+    const { organizationId, userId } = this.rewards.standingReader();
     const rule = await this.ruleInForce(tx);
     if (!rule) return scoreParticipation({ rule, asOf, factCounts: new Map(), recentFacts: [] });
 
     const { from, to } = participationWindow(rule, asOf);
     const events = rule.contributions.map((contribution) => contribution.triggerEvent);
 
-    const counts = await tx.$queryRaw<{ triggerEvent: string; facts: number }[]>`
-      SELECT trigger_event AS "triggerEvent", count(*)::int AS "facts"
+    const counts = await tx.$queryRaw<(RewardOwner & { triggerEvent: string; facts: number })[]>`
+      SELECT organization_id AS "organizationId", subject_user_id AS "userId",
+             trigger_event AS "triggerEvent", count(*)::int AS "facts"
         FROM reward_source_evaluation
        WHERE organization_id = ${organizationId}
          AND subject_user_id = ${userId}
          AND occurred_at > ${from} AND occurred_at <= ${to}
          AND trigger_event = ANY(${events}::text[])
-       GROUP BY trigger_event
+       GROUP BY organization_id, subject_user_id, trigger_event
     `;
+    assertOwnRewardRows(counts);
 
     // Each fact's place among its kind in the window decides whether it
     // counted, so the ordinal is taken over the whole window before the
@@ -116,10 +113,11 @@ export class ParticipationService {
     const recentFacts =
       limit === 0
         ? []
-        : await tx.$queryRaw<ParticipationFactRow[]>`
-      SELECT "triggerEvent", "sourceReference", "occurredAt", "ordinal"::int AS "ordinal"
+        : await tx.$queryRaw<(RewardOwner & ParticipationFactRow)[]>`
+      SELECT "organizationId", "userId", "triggerEvent", "sourceReference", "occurredAt", "ordinal"::int AS "ordinal"
         FROM (
-          SELECT trigger_event AS "triggerEvent", source_reference AS "sourceReference",
+          SELECT organization_id AS "organizationId", subject_user_id AS "userId",
+                 trigger_event AS "triggerEvent", source_reference AS "sourceReference",
                  occurred_at AS "occurredAt",
                  row_number() OVER (PARTITION BY trigger_event
                                     ORDER BY occurred_at, source_reference) AS "ordinal"
@@ -132,6 +130,7 @@ export class ParticipationService {
        ORDER BY "occurredAt" DESC, "sourceReference" DESC
        LIMIT ${limit}
     `;
+    assertOwnRewardRows(recentFacts);
 
     return scoreParticipation({
       rule,

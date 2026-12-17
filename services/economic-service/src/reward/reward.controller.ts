@@ -14,7 +14,12 @@ import { RastaError, Roles, zodPipe } from '@rasta/nest-common';
 import { PrismaService } from '../prisma/prisma.service';
 import { RuleReplay, ruleReplay } from './rule-replay';
 import { RULE_ENDPOINT } from './rule-reservation';
-import { assertOwnRewardStanding, assertVisibleRewardRules, RewardService } from './reward.service';
+import {
+  assertOwnRewardRows,
+  assertOwnRewardStanding,
+  assertVisibleRewardRules,
+  RewardService,
+} from './reward.service';
 import { ParticipationService } from './participation.service';
 import { toParticipationRuleApiView, toParticipationView } from './participation-views';
 import { RecognitionService } from './recognition.service';
@@ -134,7 +139,9 @@ export class RewardController {
   })
   async myParticipation(@Query(zodPipe(myParticipationQuerySchema)) query: MyParticipationQuery) {
     this.assertAccess();
-    return toParticipationView(await this.participation.myParticipation(query.limit));
+    const result = await this.participation.myParticipation(query.limit);
+    assertOwnRewardRows([result]);
+    return toParticipationView(result);
   }
 
   @Get('me/recognition')
@@ -156,7 +163,9 @@ export class RewardController {
   })
   async myRecognition(@Query(zodPipe(myRecognitionQuerySchema)) _query: MyRecognitionQuery) {
     this.assertAccess();
-    return toRecognitionView(await this.recognition.myRecognition());
+    const result = await this.recognition.myRecognition();
+    assertOwnRewardRows([result]);
+    return toRecognitionView(result);
   }
 
   // ---- Levels-and-badges versions ------------------------------------------
