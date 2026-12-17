@@ -23,6 +23,7 @@ const rfq = Object.freeze({
   organizationId: 'ORG_' + '2'.repeat(26),
   version: 3,
   status: 'EVALUATING',
+  kekId: 'v1',
   updatedAt: at,
   criteriaCount: criteria.length,
   criteriaDigest: criteriaDigest(criteria),
@@ -123,14 +124,30 @@ async function matrixFixture() {
     const command: Qualification = qualified
       ? { kind: 'QUALIFICATION', quotationId, qualified }
       : { kind: 'QUALIFICATION', quotationId, qualified, reasonCode: 'NOT_ELIGIBLE' };
-    await recordQualification(
-      writer,
-      keys,
-      rfq,
-      quotation,
-      { actorId, command, eligibleAsOf: qualified ? at.toISOString() : null },
-      at,
-      state.pendingHash,
+    await runWithContext(
+      {
+        requestId: 'req',
+        correlationId: 'corr',
+        startedAt: 0,
+        authType: 'USER',
+        organizationId: rfq.organizationId,
+        organizationIds: [rfq.organizationId],
+        userId: actorId,
+        platformUserId: true,
+        roles: ['ORGANIZATION_ADMIN'],
+        issuer: 'issuer',
+        subject: 'qualifier',
+      },
+      () =>
+        recordQualification(
+          writer,
+          keys,
+          rfq,
+          quotation,
+          { actorId, command, eligibleAsOf: qualified ? at.toISOString() : null },
+          at,
+          state.pendingHash,
+        ),
     );
     if (qualified) await initializeScoring(writer, keys, rfq, quotation, { actorId, at });
   }

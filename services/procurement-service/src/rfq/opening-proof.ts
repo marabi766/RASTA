@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { RastaError } from '@rasta/nest-common';
 import { canonicalize, SealingError } from '@rasta/sealing';
+import { MAX_INVITEES_LIMIT } from '../config/env';
 import type { IdempotencyKey, Quotation, Rfq } from '../generated/prisma';
 import type { ProcurementEventPayload } from '../events/events';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
@@ -339,4 +340,25 @@ export async function readOpeningProof(
   )
     ? fact
     : undefined;
+}
+
+export async function openingBids(
+  db: ExtendedPrismaClient,
+  rfq: Rfq,
+): Promise<(EvaluationBid & Pick<Quotation, 'organizationId' | 'rfqId'>)[]> {
+  return db.quotation.findMany({
+    where: { organizationId: rfq.organizationId, rfqId: rfq.id },
+    orderBy: { id: 'asc' },
+    take: MAX_INVITEES_LIMIT + 1,
+    select: {
+      id: true,
+      organizationId: true,
+      rfqId: true,
+      supplierOrganizationId: true,
+      revision: true,
+      contentCommitment: true,
+      status: true,
+      withdrawnAt: true,
+    },
+  });
 }

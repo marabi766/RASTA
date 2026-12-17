@@ -17,7 +17,7 @@ import type { RfqView } from './dto';
 import { freezeEvaluation, frozenEvaluation } from './evaluation-record';
 import { rfqTransition, type RfqStateName } from './rfq.state-machine';
 import { toRfqView } from './views';
-import { confirmsEvaluation } from './opening-proof';
+import { confirmsEvaluation, openingBids } from './opening-proof';
 import { compareRfqIssuer } from './issuer-proof';
 import type { RfqKeyProvider } from './key-provider';
 import { assertFreshMemberships, OpeningMemberships } from './opening-memberships.client';
@@ -32,6 +32,7 @@ import {
 } from './qualification.dto';
 import {
   evaluationMatrix,
+  inspectEvaluation,
   initializeScoring,
   recordScoring,
   replayScoring,
@@ -167,7 +168,7 @@ export class RfqQualificationService {
               throw RastaError.optimisticLockFailed('Rfq', id);
             if (rfqTransition(locked.status as RfqStateName, 'evaluate') !== 'EVALUATED')
               throw RastaError.invalidStateTransition('Rfq', locked.status, 'EVALUATED');
-            const matrix = await evaluationMatrix(
+            const { matrix, evidenceDigest } = await inspectEvaluation(
               tx,
               this.keys,
               locked,
@@ -200,6 +201,7 @@ export class RfqQualificationService {
               openedAt,
               actorId,
               matrix.rows,
+              evidenceDigest,
             );
             await this.publisher.enqueue(tx, {
               eventName: 'QUOTATIONS_EVALUATED',
@@ -505,21 +507,7 @@ export class RfqQualificationService {
     // Opening advances only the RFQ. Reject before resolving any quotation ID, also under lock.
     if (rfq.status !== 'EVALUATING' || !rfq.closedAt || rfq.cancelledAt) evaluationUnavailable();
 
-    const rows = await db.quotation.findMany({
-      where: { organizationId: rfq.organizationId, rfqId: rfq.id },
-      orderBy: { id: 'asc' },
-      take: MAX_INVITEES_LIMIT + 1,
-      select: {
-        id: true,
-        organizationId: true,
-        rfqId: true,
-        supplierOrganizationId: true,
-        revision: true,
-        contentCommitment: true,
-        status: true,
-        withdrawnAt: true,
-      },
-    });
+    const rows = await openingBids(db, rfq);
     if (rows.some((item) => item.rfqId !== rfq.id || item.organizationId !== rfq.organizationId))
       throw RastaError.notFound('Rfq', rfq.id);
     // EVALUATING alone cannot authorize disclosing even the existence of a bid.

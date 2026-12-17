@@ -1096,6 +1096,10 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
     expect(f.records).toHaveLength(1);
     expect(f.records[0]?.responseBody).toEqual({
       actorId: 'USR_TWO',
+      identity: {
+        issuer: expect.stringMatching(/^[0-9a-f]{64}$/),
+        subject: expect.stringMatching(/^[0-9a-f]{64}$/),
+      },
       command: reject,
       eligibleAsOf: null,
     });
@@ -1112,7 +1116,15 @@ describe('RFQ qualification (ADR-070 §§5,7)', () => {
       status: 409,
     });
     expect(f.records).toHaveLength(1);
-    expect(f.records[0]?.responseBody).toEqual({ actorId, command: reject, eligibleAsOf: null });
+    expect(f.records[0]?.responseBody).toEqual({
+      actorId,
+      identity: {
+        issuer: expect.stringMatching(/^[0-9a-f]{64}$/),
+        subject: expect.stringMatching(/^[0-9a-f]{64}$/),
+      },
+      command: reject,
+      eligibleAsOf: null,
+    });
     expect(f.fetchStanding).not.toHaveBeenCalled();
   });
   it.each(['buyer', 'quotation', 'other RFQ', 'service'])(
