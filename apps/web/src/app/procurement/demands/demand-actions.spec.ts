@@ -71,7 +71,12 @@ jest.mock('@/server/current-session', () => ({
   currentSession: () => currentSession(),
   missingSessionReason: async () => 'NO_SESSION',
 }));
-jest.mock('next/navigation', () => ({ redirect: (url: string) => redirect(url) }));
+jest.mock('next/navigation', () => ({
+  redirect: (url: string) => redirect(url),
+  notFound: () => {
+    throw new Error('NEXT_NOT_FOUND');
+  },
+}));
 jest.mock('@/server/demand-commands', () => {
   const actual = jest.requireActual('@/server/demand-commands');
   return { ...actual, submitDemand: (...args: unknown[]) => submitDemand(...args) };
@@ -103,6 +108,12 @@ const SESSION = {
   refreshToken: 'refresh-token-value',
   csrfToken: 'csrf-token-for-this-session',
   issuedAt: 1_900_000_000,
+} satisfies WebSession;
+
+const SECOND_SESSION = {
+  ...SESSION,
+  organizationId: 'ORG-SECOND',
+  accessToken: actingAccessToken('ORG-SECOND', ['PROCUREMENT_USER']),
 } satisfies WebSession;
 
 const PRODUCT = 'PRD_01J00000000000000000000000';
@@ -137,8 +148,8 @@ function formData(
 
 const submit = (form: FormData) => submitDemandRequest(IDLE_DEMAND_FORM, form);
 const held = (): Promise<UnresolvedRead> => readUnresolved(SESSION, DEMAND_SUBMIT_UNRESOLVED);
-async function heldRequest() {
-  const read = await held();
+async function heldRequest(session: WebSession = SESSION) {
+  const read = await readUnresolved(session, DEMAND_SUBMIT_UNRESOLVED);
   if (read.kind !== 'PENDING') throw new Error(`expected a held request, got ${read.kind}`);
   return read.request;
 }
@@ -146,6 +157,14 @@ async function sendAndLose(fields = VALID) {
   submitDemand.mockResolvedValue(LOST);
   const form = formData(fields);
   expect(await submit(form)).toMatchObject({ kind: 'UNCONFIRMED' });
+  return form;
+}
+
+function releaseForm(token: string | null, confirm = true): FormData {
+  const form = new FormData();
+  form.set(CSRF_FIELD, SESSION.csrfToken);
+  if (confirm) form.set(CONFIRM_DUPLICATE_FIELD, CONFIRM_DUPLICATE_VALUE);
+  if (token) form.set(RELEASE_FIELD, token);
   return form;
 }
 
@@ -206,6 +225,15 @@ describe.each([
     },
   },
   {
+    change: 'the pinned organization loses the demand role',
+    revoke: () => {
+      currentSession.mockResolvedValue({
+        ...SESSION,
+        accessToken: actingAccessToken(SESSION.organizationId, ['DRIVER']),
+      });
+    },
+  },
+  {
     change: 'only another organization retains the demand role',
     revoke: () => {
       currentSession.mockResolvedValue({
@@ -218,6 +246,27 @@ describe.each([
     },
   },
 ])('signed submissions after $change', ({ revoke }) => {
+  it('keeps the hold despite valid release consent and token until access returns', async () => {
+    const store = memoryUnresolvedStore();
+    useUnresolvedStore(store);
+    await sendAndLose();
+    const pending = await heldRequest();
+    const form = releaseForm(releaseToken(SESSION, DEMAND_SUBMIT_UNRESOLVED, pending));
+    const release = jest.spyOn(store, 'release');
+    revoke();
+
+    await expect(releaseUnresolvedDemand(form)).rejects.toThrow('NEXT_NOT_FOUND');
+    expect(release).not.toHaveBeenCalled();
+    expect(await heldRequest()).toEqual(pending);
+
+    process.env.RASTA_PROVINCE_PROFILE = procurementProfile;
+    currentSession.mockResolvedValue(SESSION);
+    await expect(releaseUnresolvedDemand(form)).rejects.toThrow('NEXT_REDIRECT:');
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(await held()).toEqual({ kind: 'NONE' });
+    expect(submitDemand).toHaveBeenCalledTimes(1);
+  });
+
   it('refuses a fresh form before reservation or dispatch', async () => {
     const store = memoryUnresolvedStore();
     useUnresolvedStore(store);
@@ -625,12 +674,9 @@ describe('an unresolved submission outlives the form that sent it (checklist A 2
 
   it('is held per organization: another organization of the same login is not blocked by it, nor sees it', async () => {
     await sendAndLose();
-    const other = {
-      ...SESSION,
-      organizationId: 'ORG-SECOND',
-      accessToken: actingAccessToken('ORG-SECOND', ['PROCUREMENT_USER']),
-    };
-    expect(await readUnresolved(other, DEMAND_SUBMIT_UNRESOLVED)).toEqual({ kind: 'NONE' });
+    expect(await readUnresolved(SECOND_SESSION, DEMAND_SUBMIT_UNRESOLVED)).toEqual({
+      kind: 'NONE',
+    });
   });
 });
 
@@ -648,18 +694,42 @@ function outcomeOf(landing: string): string | undefined {
 
 describe('send as new', () => {
   async function release(fields: { confirm?: boolean; token?: string | null }) {
-    const form = new FormData();
-    form.set(CSRF_FIELD, SESSION.csrfToken);
-    if (fields.confirm !== false) form.set(CONFIRM_DUPLICATE_FIELD, CONFIRM_DUPLICATE_VALUE);
-    const request = (await held()).kind === 'PENDING' ? await heldRequest() : null;
     const token =
-      fields.token === undefined && request
-        ? releaseToken(SESSION, DEMAND_SUBMIT_UNRESOLVED, request)
+      fields.token === undefined
+        ? releaseToken(SESSION, DEMAND_SUBMIT_UNRESOLVED, await heldRequest())
         : fields.token;
-    if (token) form.set(RELEASE_FIELD, token);
+    const form = releaseForm(token, fields.confirm);
     await expect(releaseUnresolvedDemand(form)).rejects.toThrow('NEXT_REDIRECT:');
     return String(redirect.mock.calls.at(-1)![0]);
   }
+
+  it('clears only the matching organization’s hold for the same login', async () => {
+    await sendAndLose();
+    currentSession.mockResolvedValue(SECOND_SESSION);
+    const submission = mintSubmissionId(SECOND_SESSION);
+    const form = formData(VALID, {
+      submission,
+      replay: mintDemandStamp(SECOND_SESSION, submission),
+    });
+    expect(await submit(form)).toMatchObject({ kind: 'UNCONFIRMED' });
+    const second = await heldRequest(SECOND_SESSION);
+
+    currentSession.mockResolvedValue(SESSION);
+    await release({});
+    expect(await held()).toEqual({ kind: 'NONE' });
+    expect(await heldRequest(SECOND_SESSION)).toEqual(second);
+    expect(submitDemand).toHaveBeenCalledTimes(2);
+  });
+
+  it('still requires CSRF with the grant, consent and matching release token', async () => {
+    await sendAndLose();
+    const pending = await heldRequest();
+    const form = releaseForm(releaseToken(SESSION, DEMAND_SUBMIT_UNRESOLVED, pending));
+    form.set(CSRF_FIELD, 'forged');
+    await expect(releaseUnresolvedDemand(form)).rejects.toThrow('NEXT_REDIRECT:');
+    expect(outcomeOf(redirect.mock.calls.at(-1)![0])).toBe('CSRF_REFUSED');
+    expect(await heldRequest()).toEqual(pending);
+  });
 
   it('lets go of the held request only with the confirmation and the token drawn for it', async () => {
     await sendAndLose();
