@@ -55,10 +55,6 @@ export function LoginScreen({ reason, returnTo }: { reason?: string; returnTo?: 
   return (
     <main className={styles.login}>
       <div className={styles.loginPanel}>
-        <div className={styles.loginHeader}>
-          <PortalBrand />
-          <ThemeSwitch iconOnly />
-        </div>
         <div className={styles.loginContent}>
           <span className={styles.iconTile} aria-hidden="true">
             <KeyRound />
@@ -80,6 +76,10 @@ export function LoginScreen({ reason, returnTo }: { reason?: string; returnTo?: 
             گذرواژهٔ شما هرگز به این پورتال وارد نمی‌شود؛ احراز هویت در سامانهٔ مرکزی سازمان انجام
             می‌گیرد.
           </p>
+        </div>
+        <div className={styles.loginHeader}>
+          <PortalBrand />
+          <ThemeSwitch iconOnly />
         </div>
       </div>
       <aside className={styles.editorial} aria-label="پورتال رستا">
