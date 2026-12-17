@@ -23,6 +23,7 @@ import {
   assertOwnRewardRows,
   assertOwnRewardStanding,
   assertVisibleRewardRules,
+  type PurchaseSummary,
   RewardService,
 } from './reward.service';
 import { ParticipationService } from './participation.service';
@@ -112,7 +113,10 @@ export class RewardController {
     description:
       'Grants are newest first, ordered by grantedAt then id descending. Pass the optional ' +
       'nextCursor as cursor for the next page. Use triggerEvent=ORDER_COMPLETED for purchase ' +
-      'grants only. Reset the cursor when changing filters. The balance remains cumulative. ' +
+      'grants only. This filter includes purchaseSummary.grossPoints (all grants) and ' +
+      'purchaseSummary.orderCount (distinct rewarded orders) across every page, including ' +
+      'zero totals for empty histories. Reset the cursor when changing filters. The balance ' +
+      'remains independent of the filter. ' +
       'Scoped to the authenticated user within the active organization. There is no endpoint ' +
       'that reads another user standing: it is behavioural data about a person, and nothing ' +
       'in the product document asks for it to be visible to anyone else. ' +
@@ -125,6 +129,7 @@ export class RewardController {
   @ApiBadRequestResponse({ description: 'Invalid filter, limit or cursor outside this history.' })
   async me(@Query(zodPipe(myRewardsQuerySchema)) query: MyRewardsQuery): Promise<{
     balance: RewardBalanceView | null;
+    purchaseSummary?: PurchaseSummary;
     rewards: RewardView[];
     nextCursor?: string;
   }> {
@@ -133,6 +138,7 @@ export class RewardController {
     assertOwnRewardStanding(result, query.triggerEvent);
     return {
       balance: result.balance ? toRewardBalanceView(result.balance) : null,
+      ...(result.purchaseSummary ? { purchaseSummary: result.purchaseSummary } : {}),
       rewards: result.rewards.map(toRewardView),
       ...(result.hasMore ? { nextCursor: result.rewards.at(-1)?.id } : {}),
     };

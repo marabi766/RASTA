@@ -687,6 +687,8 @@ describe('reward module selection', () => {
         grantedAt: new Date(at.getTime() - 1),
       }));
       const rows = [...unrelated, ...purchases];
+      const purchaseSummary = { ...owner, triggerEvent, grossPoints: 6, orderCount: 1 };
+      tx.$queryRaw.mockResolvedValue([{ ...purchaseSummary, grossPoints: 6n, orderCount: 1n }]);
       const totalPoints = rows.length * grant.points;
       tx.rewardBalance.findUnique.mockResolvedValue({
         ...storedBalance,
@@ -700,6 +702,11 @@ describe('reward module selection', () => {
       );
       const read = () => api('driver').get(root + '/me');
       const first = await read().query({ triggerEvent, limit: 1 }).expect(200);
+      expect(tx.$queryRaw.mock.calls.at(-1)?.slice(1)).toEqual([
+        owner.organizationId,
+        owner.userId,
+        triggerEvent,
+      ]);
       expect(tx.reward.findMany).toHaveBeenLastCalledWith({
         where: { ...owner, triggerEvent },
         orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
@@ -707,6 +714,7 @@ describe('reward module selection', () => {
       });
       expect(first.body).toMatchObject({
         balance: { ...owner, totalPoints },
+        purchaseSummary,
         rewards: [{ id: rewardId(2), triggerEvent }],
         nextCursor: rewardId(2),
       });
@@ -728,11 +736,45 @@ describe('reward module selection', () => {
         take: 2,
       });
       expect(tail.body).toMatchObject({ balance: { totalPoints }, rewards: [{ id: rewardId(1) }] });
+      expect(tail.body.purchaseSummary).toEqual(purchaseSummary);
       expect(tail.body).not.toHaveProperty('nextCursor');
       const all = await read().query({ limit: 100 }).expect(200);
       expect(all.body.rewards).toHaveLength(100);
       expect(all.body.nextCursor).toBe(rewardId(4));
       expect(all.body.balance.totalPoints).toBe(totalPoints);
+      expect(all.body).not.toHaveProperty('purchaseSummary');
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+    });
+
+    it('returns zero for no purchases and rejects mismatched aggregate groups before disclosure', async () => {
+      harness = await start(profile('rewards'));
+      const { api, tx } = harness;
+      const triggerEvent = 'ORDER_COMPLETED';
+      const read = () =>
+        api('driver')
+          .get(root + '/me')
+          .query({ triggerEvent });
+      tx.rewardBalance.findUnique.mockResolvedValue(null);
+      tx.reward.findMany.mockResolvedValue([]);
+      tx.$queryRaw.mockResolvedValueOnce([]);
+      const empty = await read().expect(200);
+      expect(empty.body.purchaseSummary).toEqual({
+        ...owner,
+        triggerEvent,
+        grossPoints: 0,
+        orderCount: 0,
+      });
+      const summary = { ...owner, triggerEvent, grossPoints: 87123n, orderCount: 1n };
+      for (const groups of [
+        [{ ...summary, organizationId: tenantB }],
+        [{ ...summary, userId: 'USR_admin' }],
+        [{ ...summary, triggerEvent: grant.triggerEvent }],
+        [summary, { ...summary, organizationId: tenantB }],
+      ]) {
+        tx.$queryRaw.mockResolvedValueOnce(groups);
+        const response = await read().expect(403);
+        expectNotDisclosed(response.body, [tenantB, 'USR_admin', '87123', grant.triggerEvent]);
+      }
     });
 
     it('rejects invalid filters and anchors outside the caller’s purchase history', async () => {
