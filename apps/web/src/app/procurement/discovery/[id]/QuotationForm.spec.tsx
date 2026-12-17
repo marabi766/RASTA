@@ -1,11 +1,11 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { BASELINE_FIELD } from '@/lib/form-fields';
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { QuotationForm } from './QuotationForm';
 import { submitQuotation } from './quotation-actions';
 
 jest.mock('./quotation-actions', () => ({ submitQuotation: jest.fn() }));
 const submit = jest.mocked(submitQuotation);
-const fields = { csrfToken: 'csrf', baseline: 'initial-token' };
+const fields = { csrfToken: 'csrf', baseline: 'initial-token', totalQuantity: 3 };
 const receipt = {
   quotationId: 'QOT-1',
   rfqId: 'RFQ-1',
@@ -22,6 +22,75 @@ function show(): void {
 }
 afterEach(() => {
   submit.mockReset();
+});
+
+it.each(['NEW', 'REVISE'])(
+  'previews the exact %s total without adding it to the post',
+  async (operation) => {
+    submit.mockResolvedValueOnce({ kind: 'REJECTED' });
+    show();
+    if (operation === 'REVISE') {
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: operation } });
+      fireEvent.change(screen.getByLabelText(/شماره نسخه/), { target: { value: '1' } });
+    }
+    const price = screen.getByLabelText(/قیمت واحد/);
+    fireEvent.change(screen.getByLabelText(/کیفیت/), { target: { value: 'synthetic' } });
+    fireEvent.change(price, { target: { value: '3002399751580331' } });
+    const preview = screen.getByRole('status');
+    expect(preview).toHaveTextContent('مبلغ کل پیشنهاد برای ۳ واحد');
+    expect(preview).toHaveTextContent('۹٬۰۰۷٬۱۹۹٬۲۵۴٬۷۴۰٬۹۹۳ ریال');
+    expect(submit).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button'));
+    await screen.findByText(/درخواست پذیرفته نشد/);
+    expect(Object.fromEntries(submit.mock.calls[0][1])).toEqual({
+      [CSRF_FIELD]: fields.csrfToken,
+      [BASELINE_FIELD]: fields.baseline,
+      operation,
+      ...(operation === 'REVISE' ? { expectedRevision: '1' } : {}),
+      unitPriceMinor: '3002399751580331',
+      'answer.QUALITY': 'synthetic',
+      note: '',
+    });
+  },
+);
+
+it('refreshes a stale preview before allowing submission', () => {
+  show();
+  const price = screen.getByLabelText<HTMLInputElement>(/قیمت واحد/);
+  fireEvent.change(price, { target: { value: '۱۲' } });
+  expect(screen.getByText('۳۶ ریال')).toBeInTheDocument();
+  price.value = '۱۳';
+  fireEvent.submit(price.closest('form')!);
+  expect(submit).not.toHaveBeenCalled();
+  expect(screen.getByText('۳۹ ریال')).toBeInTheDocument();
+});
+
+it('blocks overflow on click and direct submit, and drops the preview on withdrawal', () => {
+  show();
+  const price = screen.getByLabelText(/قیمت واحد/);
+  const form = price.closest('form')!;
+  fireEvent.change(screen.getByLabelText(/کیفیت/), { target: { value: 'synthetic' } });
+  fireEvent.change(price, { target: { value: '3074457345618258602' } });
+  expect(screen.getByText('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال')).toBeInTheDocument();
+  const button = screen.getByRole('button');
+  expect(button).toBeEnabled();
+  fireEvent.change(price, { target: { value: '3074457345618258603' } });
+  expect(screen.getByRole('alert')).toHaveTextContent('از سقف مجاز بیشتر است');
+  expect(screen.queryByText(/مبلغ کل پیشنهاد برای/)).toBeNull();
+  expect(button).toBeDisabled();
+  fireEvent.click(button);
+  fireEvent.submit(form);
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.change(price, { target: { value: '١٢' } });
+  expect(screen.getByText('۳۶ ریال')).toBeInTheDocument();
+  expect(button).toBeEnabled();
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'WITHDRAW' } });
+  expect(screen.queryByText('۳۶ ریال')).toBeNull();
+  expect(screen.queryByLabelText(/قیمت واحد/)).toBeNull();
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'REVISE' } });
+  expect(screen.getByLabelText(/قیمت واحد/)).toHaveValue('');
+  expect(screen.queryByText('۳۶ ریال')).toBeNull();
+  expect(screen.getByRole('button')).toBeDisabled();
 });
 
 it('holds the original request in memory after transport loss, then clears the draft and withdraws by receipt', async () => {
@@ -43,6 +112,7 @@ it('holds the original request in memory after transport loss, then clears the d
   expect(form.method).toBe('post');
   expect(form.getAttribute('autocomplete')).toBe('off');
   fireEvent.change(price, { target: { value: '۱۳۷' } });
+  expect(screen.getByText('۴۱۱ ریال')).toBeInTheDocument();
   fireEvent.change(screen.getByLabelText(/کیفیت/), { target: { value: 'sealed-sentinel' } });
   fireEvent.submit(form);
   fireEvent.submit(form);
@@ -52,13 +122,16 @@ it('holds the original request in memory after transport loss, then clears the d
     screen.getByRole('button', { name: 'بررسی آخرین رسید بدون ارسال دوباره' }).getAttribute('type'),
   ).toBe('button');
   expect(document.body.innerHTML).not.toContain('sealed-sentinel');
+  expect(screen.queryByText('۴۱۱ ریال')).toBeNull();
   expect(screen.queryByLabelText(/قیمت واحد/)).toBeNull();
   fireEvent.click(retry);
   await screen.findByText(receipt.receipt);
   expect(submit.mock.calls[1][1]).toBe(submit.mock.calls[0][1]);
+  expect(submit.mock.calls[1][1].get('unitPriceMinor')).toBe('۱۳۷');
   expect(submit.mock.calls[1][1].get('answer.QUALITY')).toBe('sealed-sentinel');
   expect(screen.queryByDisplayValue('sealed-sentinel')).toBeNull();
   expect(screen.queryByDisplayValue('۱۳۷')).toBeNull();
+  expect(screen.queryByText('۴۱۱ ریال')).toBeNull();
   expect(screen.getByLabelText(/شماره نسخه/).getAttribute('readonly')).not.toBeNull();
   fireEvent.change(screen.getByRole('combobox'), { target: { value: 'WITHDRAW' } });
   fireEvent.click(screen.getByRole('button', { name: 'انصراف قطعی' }));

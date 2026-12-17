@@ -124,6 +124,7 @@ it('does not authorize a quotation on an impossible published version', () => {
 function formFor(operation: 'NEW' | 'REVISE' | 'WITHDRAW', actor = supplier): FormData {
   const fields = mintQuotation(actor, detail, operation === 'NEW' ? null : submitted);
   if (!fields) throw new Error('Expected quotation fields');
+  expect(fields.totalQuantity).toBe(rfq.totalQuantity);
   const form = new FormData();
   form.set(CSRF_FIELD, fields.csrfToken);
   form.set(BASELINE_FIELD, fields.baseline);
@@ -136,6 +137,25 @@ function formFor(operation: 'NEW' | 'REVISE' | 'WITHDRAW', actor = supplier): Fo
   }
   return form;
 }
+
+it.each(['NEW', 'REVISE'] as const)(
+  'rejects %s overflow using the published quantity',
+  async (operation) => {
+    const form = formFor(operation);
+    form.set('unitPriceMinor', '3074457345618258603');
+    gateway.mockResolvedValueOnce(Response.json(rfq));
+    expect(await writeQuotation(supplier, form)).toEqual({ kind: 'INVALID' });
+    expect(gateway).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('rejects a client-supplied quantity before writing a sealed quotation', async () => {
+  const form = formFor('NEW');
+  form.set('totalQuantity', '1');
+  gateway.mockResolvedValueOnce(Response.json(rfq));
+  expect(await writeQuotation(supplier, form)).toEqual({ kind: 'INVALID' });
+  expect(gateway).toHaveBeenCalledTimes(1);
+});
 
 it.each([
   ['NEW', { ...submitted, receivedAt: beforeIssue }, false],
@@ -167,7 +187,10 @@ it.each([
         expect(result).toEqual({
           kind: 'CONFIRMED',
           receipt,
-          next: operation === 'WITHDRAW' ? null : expect.any(Object),
+          next:
+            operation === 'WITHDRAW'
+              ? null
+              : expect.objectContaining({ totalQuantity: rfq.totalQuantity }),
         });
       } else expect(result).toEqual({ kind: 'UNCONFIRMED', correlationId: expect.any(String) });
     }

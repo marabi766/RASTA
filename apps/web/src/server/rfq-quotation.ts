@@ -1,5 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { ID_PREFIXES, plainText, seedIdSchema } from '@rasta/contracts';
+import { ID_PREFIXES, MAX_AMOUNT_MINOR, plainText, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
 import { toLatinDigits } from '@/lib/format';
@@ -23,7 +23,6 @@ import { writeThroughGateway } from './write';
 const PURPOSE = 'rfq-quotation';
 // procurement-service quotation/dto.ts, ADR-070 §4. Count canonical JSON, not UTF-16.
 const MAX_BODY_BYTES = Math.floor((256 * 1024) / 3);
-const MAX_TOTAL_MINOR = 9_223_372_036_854_775_807n;
 const MAX_TEXT = 2000;
 const revision = z.number().int().positive().max(2_147_483_647);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
@@ -50,6 +49,7 @@ const baselineSchema = z.object({
 export interface QuotationFields {
   csrfToken: string;
   baseline: string;
+  totalQuantity: number;
 }
 export type QuotationResult =
   | { kind: 'CONFIRMED'; receipt: QuotationReceipt; next: QuotationFields | null }
@@ -103,7 +103,7 @@ export function mintQuotation(
     ttl,
     issuedAt,
   );
-  return { csrfToken: session.csrfToken, baseline };
+  return { csrfToken: session.csrfToken, baseline, totalQuantity: rfq.totalQuantity };
 }
 
 const digits = z.string().transform(toLatinDigits);
@@ -140,7 +140,8 @@ function command(form: FormData, rfq: RfqDetail, previous: QuotationReceipt | nu
     return form.get('confirm') === 'yes' ? { withdraw: true, body: { expectedRevision } } : null;
   }
   const unit = price.safeParse(form.get('unitPriceMinor'));
-  if (!unit.success || BigInt(unit.data) * BigInt(rfq.totalQuantity) > MAX_TOTAL_MINOR) return null;
+  if (!unit.success || BigInt(unit.data) * BigInt(rfq.totalQuantity) > MAX_AMOUNT_MINOR)
+    return null;
   const answers = [];
   for (const { code } of rfq.criteria) {
     const answer = text.safeParse(form.get('answer.' + code));
