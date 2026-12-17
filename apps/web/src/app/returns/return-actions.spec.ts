@@ -1,7 +1,6 @@
 /**
  * @jest-environment node
  */
-import { createHmac } from 'node:crypto';
 import { REPLAY_FIELD } from '@/lib/form-fields';
 import { REASON_FIELD, RETURN_REFUSAL_TEXT, quantityField } from '@/lib/return-fields';
 import { CSRF_FIELD } from '@/server/csrf';
@@ -22,6 +21,7 @@ import {
   SUPPLIER,
   commandProof,
 } from '@/test/return-fixtures';
+import { receiptProof, requestProof } from '@/test/return-receipt';
 
 import type * as ReturnActions from './return-actions';
 import { IDLE_RETURN_FORM, type UnconfirmedReturn } from './return-form-state';
@@ -114,6 +114,7 @@ function commandAnswer(command: keyof typeof COMMAND_SNAPSHOTS, key = sent.at(-1
   const snapshot = COMMAND_SNAPSHOTS[command];
   return json(200, {
     ...snapshot,
+    receiptProof: receiptProof(session, key, command, snapshot),
     returnProof: commandProof(key, session.subject, command, snapshot.status),
   });
 }
@@ -456,24 +457,13 @@ describe('a request', () => {
     submissionId: string,
     actorId = BUYER_SESSION.subject,
     quantity = 3,
-  ): typeof REQUESTED & { returnProof: string } {
-    const returnProof = createHmac('sha256', submissionId)
-      .update(
-        JSON.stringify([
-          'POST /v1/orders/:id/returns',
-          BUYER,
-          'USER',
-          actorId,
-          null,
-          ORDER_ID,
-          RETURN_ID,
-          SUPPLIER,
-          REASON,
-          [[LINE_A, quantity]],
-        ]),
-      )
-      .digest('hex');
-    return { ...REQUESTED, returnProof };
+  ): typeof REQUESTED & { returnProof: string; receiptProof: string } {
+    const returnProof = requestProof(submissionId, actorId, quantity);
+    return {
+      ...REQUESTED,
+      returnProof,
+      receiptProof: receiptProof(BUYER_SESSION, submissionId, 'REQUEST', REQUESTED),
+    };
   }
 
   it('confirmed: to the new request, with its confirmation', async () => {
@@ -559,12 +549,13 @@ describe('a request', () => {
           'another actor': confirmed(submissionId, 'user-2'),
           'another quantity': confirmed(submissionId, BUYER_SESSION.subject, 5),
           'altered return id': { ...original, id: 'RET_OTHER' },
-          'missing proof': REQUESTED,
+          'missing proof': { ...original, returnProof: undefined },
         }[fault];
         answer = () => json(201, reply);
         const state = (await ask(data)) as UnconfirmedReturn;
         expect(state).toMatchObject({ kind: 'UNCONFIRMED', submissionId });
         expect(state).not.toHaveProperty('returnProof');
+        expect(state).not.toHaveProperty('receiptProof');
         expect(await ask(retryForm(state), state)).toEqual({ ...state, retryUnknown: true });
         expect(redirect).not.toHaveBeenCalled();
 

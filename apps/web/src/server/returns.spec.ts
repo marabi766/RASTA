@@ -20,6 +20,7 @@ import {
   accessToken,
   commandProof,
 } from '@/test/return-fixtures';
+import { receiptProof } from '@/test/return-receipt';
 
 import {
   assessShipments,
@@ -314,6 +315,7 @@ describe('through the gateway', () => {
   }
   const confirmed = {
     ...REQUESTED,
+    receiptProof: receiptProof(buyer, submission, 'REQUEST', REQUESTED),
     returnProof: proofFor(submission, BUYER, ORDER_ID, [[LINE_A, 3]]),
   };
 
@@ -333,7 +335,7 @@ describe('through the gateway', () => {
 
   it('keeps the original request key until the gateway supplies the bound return proof', async () => {
     const body = { reason: REQUESTED.reason, lines: [{ orderLineId: LINE_A, quantity: 3 }] };
-    answer = () => json(201, { ...REQUESTED, receiptProof: confirmed.returnProof });
+    answer = () => json(201, { ...REQUESTED, returnProof: confirmed.returnProof });
     expect(await issueReturnRequest(buyer, ORDER_ID, body, submission)).toMatchObject({
       kind: 'UNKNOWN_OUTCOME',
     });
@@ -358,7 +360,11 @@ describe('through the gateway', () => {
       'only confirms %s for the original key, actor, parties and command',
       async (command, actor, snapshot) => {
         const returnProof = commandProof(submission, 'USR_TEST', command, snapshot.status);
-        const receipt = { ...snapshot, returnProof };
+        const receipt = {
+          ...snapshot,
+          returnProof,
+          receiptProof: receiptProof(actor, submission, command, snapshot),
+        };
         answer = () => json(200, receipt);
         const confirmed = {
           kind: 'CREATED',
@@ -376,16 +382,29 @@ describe('through the gateway', () => {
             rasta_uid: 'USR_OTHER',
           }),
         };
+        const otherProof = receiptProof(other, submission, command, snapshot);
+        answer = () => json(200, { ...receipt, receiptProof: otherProof });
         expect(await issueReturnCommand(other, RETURN_ID, command, submission)).toEqual(unknown);
+        answer = () => json(200, receipt);
         expect(await issueReturnCommand(actor, RETURN_ID, command, submission)).toEqual(confirmed);
 
         const party = command === 'CANCEL' ? 'buyerOrganizationId' : 'supplierOrganizationId';
-        answer = () => json(200, { ...receipt, [party]: STRANGER });
+        const changedParty = { ...receipt, [party]: STRANGER };
+        changedParty.receiptProof = receiptProof(switched, submission, command, changedParty);
+        answer = () => json(200, changedParty);
         expect(await issueReturnCommand(switched, RETURN_ID, command, submission)).toEqual(unknown);
-        answer = () => json(200, { ...receipt, id: 'RET_OTHER' });
-        expect(await issueReturnCommand(actor, 'RET_OTHER', command, submission)).toEqual(unknown);
+        const changedId = { ...receipt, id: 'RET_01J0000000000000000000000C' };
+        changedId.receiptProof = receiptProof(actor, submission, command, changedId);
+        answer = () => json(200, changedId);
+        expect(await issueReturnCommand(actor, changedId.id, command, submission)).toEqual(unknown);
         for (const reply of [
           snapshot,
+          { ...receipt, receiptProof: undefined },
+          { ...receipt, returnProof: undefined },
+          {
+            ...receipt,
+            returnProof: commandProof('sub_OTHEROTHER', 'USR_TEST', command, snapshot.status),
+          },
           { ...receipt, returnProof: 'malformed' },
           { ...receipt, orderId: 'ORD_OTHER' },
           {
@@ -424,7 +443,13 @@ describe('through the gateway', () => {
       ['AUTHORIZE', supplier, REJECTED],
       [
         'AUTHORIZE',
-        { ...supplier, accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER', 'AUDITOR']) },
+        {
+          ...supplier,
+          accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER', 'AUDITOR'], {
+            sub: SESSION.subject,
+            rasta_uid: 'USR_TEST',
+          }),
+        },
         AUTHORIZED,
       ],
       ['AUTHORIZE', buyer, AUTHORIZED],
@@ -432,14 +457,17 @@ describe('through the gateway', () => {
       ['REJECT', switched, REJECTED],
       ['REJECT', supplier, { id: RETURN_ID, status: 'REJECTED' }],
     ] as const)('leaves %s unconfirmed (case %#)', async (command, actor, reply) => {
+      // Start with a signed, valid result before changing the reply or the caller.
+      const original = { CANCEL: withdrawn, AUTHORIZE: AUTHORIZED, REJECT: REJECTED }[command];
+      const organizationId = command === 'CANCEL' ? BUYER : SUPPLIER;
+      const proof = receiptProof({ ...actor, organizationId }, submission, command, original);
       answer = () =>
         json(200, {
           ...reply,
+          receiptProof: proof,
           returnProof: commandProof(submission, 'USR_TEST', command, reply.status),
         });
-      expect(await issueReturnCommand(actor, RETURN_ID, command, 'sub_KEYKEYKEYKEY')).toEqual(
-        unknown,
-      );
+      expect(await issueReturnCommand(actor, RETURN_ID, command, submission)).toEqual(unknown);
     });
 
     const a = REQUESTED.lines[0]!;
@@ -448,7 +476,12 @@ describe('through the gateway', () => {
       reason: REQUESTED.reason,
       lines: [a, b].map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
     };
-    const request = { ...REQUESTED, lines: [a, b], returnProof: proofFor(submission) };
+    const snapshot = { ...REQUESTED, lines: [a, b] };
+    const request = {
+      ...snapshot,
+      returnProof: proofFor(submission),
+      receiptProof: receiptProof(buyer, submission, 'REQUEST', snapshot, body),
+    };
     it.each([
       ['proof for identical terms under another key', { returnProof: proofFor('sub_OTHEROTHER') }],
       ['proof for another order', { returnProof: proofFor(submission, BUYER, 'ORD_OTHER') }],
@@ -463,6 +496,11 @@ describe('through the gateway', () => {
       ],
       ['altered return id with original proof', { id: 'RET_OTHER' }],
       ['missing proof', { returnProof: undefined }],
+      ['actor proof substituted for gateway proof', { receiptProof: request.returnProof }],
+      [
+        'gateway proof for another key',
+        { receiptProof: receiptProof(buyer, 'sub_OTHEROTHER', 'REQUEST', snapshot, body) },
+      ],
       ['short proof', { returnProof: request.returnProof.slice(2) }],
       ['non-hex proof', { returnProof: 'x'.repeat(64) }],
       ['uppercase proof', { returnProof: request.returnProof.toUpperCase() }],
@@ -510,11 +548,12 @@ describe('through the gateway', () => {
       'rejects the original proof when both submission and reply change %s',
       async (_, patch) => {
         const altered = { ...request, ...patch };
-        answer = () => json(201, altered);
         const terms = {
           reason: altered.reason,
           lines: altered.lines.map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
         };
+        const proof = receiptProof(buyer, submission, 'REQUEST', altered, terms);
+        answer = () => json(201, { ...altered, receiptProof: proof });
         expect(await issueReturnRequest(buyer, ORDER_ID, terms, submission)).toEqual(unknown);
       },
     );
@@ -525,10 +564,10 @@ describe('through the gateway', () => {
       ['no actor', {}],
     ] as const)('withholds the same buyer proof for %s', async (_, claims) => {
       const accessToken = actingAccessToken(BUYER, ['ORGANIZATION_ADMIN'], claims);
-      answer = () => json(201, request);
-      expect(
-        await issueReturnRequest({ ...buyer, accessToken }, ORDER_ID, body, submission),
-      ).toEqual(unknown);
+      const actor = { ...buyer, accessToken };
+      const proof = receiptProof(actor, submission, 'REQUEST', snapshot, body);
+      answer = () => json(201, { ...request, receiptProof: proof });
+      expect(await issueReturnRequest(actor, ORDER_ID, body, submission)).toEqual(unknown);
     });
 
     it('requires a buyer role in the pinned organization', async () => {
@@ -536,19 +575,28 @@ describe('through the gateway', () => {
         sub: SESSION.subject,
         rasta_uid: 'USR_TEST',
       });
-      answer = () => json(201, request);
-      expect(
-        await issueReturnRequest({ ...buyer, accessToken }, ORDER_ID, body, submission),
-      ).toEqual(unknown);
+      const actor = { ...buyer, accessToken };
+      const proof = receiptProof(actor, submission, 'REQUEST', snapshot, body);
+      answer = () => json(201, { ...request, receiptProof: proof });
+      expect(await issueReturnRequest(actor, ORDER_ID, body, submission)).toEqual(unknown);
     });
 
     it('accepts each requested line exactly once in any order', async () => {
-      answer = () => json(201, { ...request, lines: [b, a] });
+      const reordered = { ...request, lines: [b, a] };
+      answer = () =>
+        json(201, {
+          ...reordered,
+          receiptProof: receiptProof(buyer, submission, 'REQUEST', reordered, body),
+        });
       expect(await issueReturnRequest(buyer, ORDER_ID, body, 'sub_KEYKEYKEYKEY')).toMatchObject({
         kind: 'CREATED',
       });
       const reversed = { ...body, lines: [...body.lines].reverse() };
-      answer = () => json(201, request);
+      answer = () =>
+        json(201, {
+          ...request,
+          receiptProof: receiptProof(buyer, submission, 'REQUEST', snapshot, reversed),
+        });
       expect(await issueReturnRequest(buyer, ORDER_ID, reversed, submission)).toMatchObject({
         kind: 'CREATED',
       });
@@ -560,6 +608,7 @@ describe('through the gateway', () => {
     answer = () =>
       json(200, {
         ...REJECTED,
+        receiptProof: receiptProof(supplier, submission, 'REJECT', REJECTED),
         returnProof: commandProof(submission, 'USR_TEST', 'REJECT', 'REJECTED'),
       });
     expect(await issueReturnCommand(supplier, RETURN_ID, 'REJECT', 'sub_KEYKEYKEYKEY')).toEqual({
@@ -570,6 +619,7 @@ describe('through the gateway', () => {
     answer = () =>
       json(200, {
         ...withdrawn,
+        receiptProof: receiptProof(buyer, submission, 'CANCEL', withdrawn),
         returnProof: commandProof(submission, 'USR_TEST', 'CANCEL', 'CANCELLED'),
       });
     expect(await issueReturnCommand(buyer, RETURN_ID, 'CANCEL', 'sub_KEYKEYKEYKEY')).toEqual({

@@ -2,6 +2,8 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import type { WebSession } from '@/server/session';
+import { AUTHORIZED, CANCELLED, REJECTED, REQUESTED, commandProof } from '@/test/return-fixtures';
+import { receiptProof, requestProof } from '@/test/return-receipt';
 import { actingAccessToken } from '@/test/session-token';
 import {
   base,
@@ -30,12 +32,26 @@ beforeAll(() => {
   });
 });
 
+const actor = 'test-buyer';
+const requestBody = {
+  reason: base.reason,
+  lines: base.lines.map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
+};
+const snapshots = {
+  REQUEST: REQUESTED,
+  AUTHORIZE: AUTHORIZED,
+  REJECT: REJECTED,
+  CANCEL: { ...CANCELLED, version: 2, authorizedAt: null, cancelledFrom: 'REQUESTED' },
+};
 function receipt(op: Operation) {
   return {
+    ...snapshots[op],
     ...base,
     status: statuses[op],
-    cancelledFrom: op === 'CANCEL' ? 'REQUESTED' : null,
-    receiptProof: proofs[op],
+    returnProof:
+      op === 'REQUEST'
+        ? requestProof(key, actor, base.lines[0]!.quantity)
+        : commandProof(key, actor, op, statuses[op]),
   };
 }
 function submit(
@@ -47,73 +63,94 @@ function submit(
 ) {
   const org =
     op === 'REQUEST' || op === 'CANCEL' ? base.buyerOrganizationId : base.supplierOrganizationId;
-  const token = actingAccessToken(org);
+  const role = org === base.buyerOrganizationId ? 'PROCUREMENT_USER' : 'SUPPLIER';
+  const token = actingAccessToken(org, [role], { sub: actor });
   const session = {
-    subject: 'test-buyer',
+    subject: actor,
     csrfToken: 'test-login',
     organizationId: org,
     accessToken: refreshed ? token.replace(/signature$/, 'refreshed') : token,
   } as WebSession;
+  const view = receipt(op);
+  const proof = receiptProof(session, key, op, view);
   const send = jest.fn<ReturnType<typeof fetch>, Parameters<typeof fetch>>(async () =>
     status === 204
       ? new Response(null, { status })
-      : Response.json({ ...receipt(op), ...change }, { status }),
+      : Response.json({ ...view, receiptProof: proof, ...change }, { status }),
   );
   const run = async () => {
     const { issueReturnRequest, issueReturnCommand } = await import('@/server/returns');
-    const body = {
-      reason: base.reason,
-      lines: base.lines.map(({ orderLineId, quantity }) => ({ orderLineId, quantity })),
-    };
     return op === 'REQUEST'
-      ? issueReturnRequest(session, base.orderId, body, submission, send)
+      ? issueReturnRequest(session, base.orderId, requestBody, submission, send)
       : issueReturnCommand(session, base.id, op, submission, send);
   };
-  return { run, send, session };
+  return { run, send, session, proof };
 }
 const unknownOutcome = { kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) };
-it.each(['CANCEL', 'AUTHORIZE', 'REJECT'] as const)(
-  'delivers both %s proofs to the response schema without stripping the parts field',
+// Shared gateway vectors deliberately use an organization-only token. Exercise them
+// at the wire boundary, then test actor and role checks with a complete session below.
+it.each(operations)(
+  'delivers both %s proofs to the response schema for the original and refreshed token',
   async (op) => {
     const { RETURN_COMMAND_REQUESTS } = await import('@/server/returns');
     const { writeThroughGateway } = await import('@/server/write');
-    const { path, body } = RETURN_COMMAND_REQUESTS[op];
-    const returnProof = 'b'.repeat(64);
-    const { session, send } = submit(op, { returnProof });
-    const result = await writeThroughGateway(session, {
-      path: `/v1/returns/${base.id}/${path}`,
-      body,
-      submissionId: key,
-      schema: z.object({
-        returnProof: z.literal(returnProof),
-        receiptProof: z.literal(proofs[op]),
-      }),
-      mapping: { paths: {} },
-      fetchImpl: send,
-    });
-    expect(result).toMatchObject({
-      kind: 'CREATED',
-      data: { returnProof, receiptProof: proofs[op] },
-    });
+    const { session } = submit(op);
+    const token = actingAccessToken(session.organizationId);
+    const view = receipt(op);
+    const request =
+      op === 'REQUEST'
+        ? { path: `/v1/orders/${base.orderId}/returns`, body: requestBody }
+        : {
+            path: `/v1/returns/${base.id}/${RETURN_COMMAND_REQUESTS[op].path}`,
+            body: RETURN_COMMAND_REQUESTS[op].body,
+          };
+    for (const [accessToken, proof] of [
+      [token, proofs[op]],
+      [token.replace(/signature$/, 'refreshed'), refreshedProofs[op]],
+    ] as const) {
+      const result = await writeThroughGateway(
+        { ...session, accessToken },
+        {
+          ...request,
+          submissionId: key,
+          schema: z.object({
+            returnProof: z.literal(view.returnProof),
+            receiptProof: z.literal(proof),
+          }),
+          mapping: { paths: {} },
+          fetchImpl: async () =>
+            Response.json(
+              { ...view, receiptProof: proof },
+              { status: op === 'REQUEST' ? 201 : 200 },
+            ),
+        },
+      );
+      expect(result).toMatchObject({
+        kind: 'CREATED',
+        data: { returnProof: view.returnProof, receiptProof: proof },
+      });
+    }
   },
 );
 
 it.each(operations)(
   'requires the current gateway proof alongside the parts proof for %s',
   async (op) => {
-    const returnProof = 'a'.repeat(64);
+    const original = submit(op);
     const expected = {
       kind: 'CREATED',
       data: { id: base.id, status: statuses[op] },
       correlationId: expect.any(String),
     };
-    await expect(submit(op, { returnProof }).run()).resolves.toEqual(expected);
-    const retry = (receiptProof: string | undefined) =>
-      submit(op, { returnProof, receiptProof }, key, undefined, true).run();
-    await expect(retry(refreshedProofs[op])).resolves.toEqual(expected);
-    await expect(retry(proofs[op])).resolves.toEqual(unknownOutcome);
-    await expect(retry(undefined)).resolves.toEqual(unknownOutcome);
-    await expect(retry(returnProof)).resolves.toEqual(unknownOutcome);
+    await expect(original.run()).resolves.toEqual(expected);
+    const retry = (change: Record<string, unknown>) =>
+      submit(op, change, key, undefined, true).run();
+    await expect(retry({})).resolves.toEqual(expected);
+    await expect(retry({ receiptProof: original.proof })).resolves.toEqual(unknownOutcome);
+    await expect(retry({ receiptProof: undefined })).resolves.toEqual(unknownOutcome);
+    await expect(retry({ receiptProof: receipt(op).returnProof })).resolves.toEqual(unknownOutcome);
+    await expect(retry({ returnProof: undefined })).resolves.toEqual(unknownOutcome);
+    await expect(retry({ returnProof: 'a'.repeat(64) })).resolves.toEqual(unknownOutcome);
   },
 );
 
