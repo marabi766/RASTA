@@ -6,6 +6,7 @@ export type RecordSearchGroup =
   | 'warehouse'
   | 'product'
   | 'order'
+  | 'buyerRfq'
   | 'supplierOrder'
   | 'sellerOffer';
 
@@ -22,8 +23,9 @@ export interface SearchEntry {
 export const MAX_SEARCH_LENGTH = 100;
 const MIN_FUZZY_LENGTH = 4;
 
-export function isMarketplaceRecord(group: SearchEntry['group']): boolean {
-  return group === 'product' || group === 'order' || group === 'supplierOrder' || group === 'sellerOffer';
+export function isCommercialRecord(group: SearchEntry['group']): boolean {
+  return group === 'product' || group === 'order' || group === 'buyerRfq'
+    || group === 'supplierOrder' || group === 'sellerOffer';
 }
 
 function normalize(value: string): string {
@@ -83,8 +85,8 @@ export function searchEntries(entries: readonly SearchEntry[], input: string): S
     const identifier = normalize(entry.identifier ?? '');
     const fields = [identifier, ...[entry.description ?? '', ...(entry.aliases ?? [])].map(normalize)];
     const words = [title, ...fields].join(' ');
-    // A single edit can identify a different SKU, order or offer. Only tolerate typos in their titles.
-    const fuzzyField = isMarketplaceRecord(entry.group) ? title : words;
+    // A single edit can identify a different SKU, order, RFQ or offer. Only tolerate typos in their titles.
+    const fuzzyField = isCommercialRecord(entry.group) ? title : words;
     let score = matchWords(parts, words, fuzzyField);
     if (identifier && identifier.replaceAll(' ', '') === compactQuery) score += 120;
     else if (title === query) score += 100;
