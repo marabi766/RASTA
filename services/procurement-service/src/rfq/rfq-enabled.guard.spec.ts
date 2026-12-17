@@ -14,6 +14,7 @@ import {
   RequestContextMiddleware,
   RolesGuard,
 } from '@rasta/nest-common';
+import { expectNotDisclosed } from '@rasta/testing';
 import { canonicalize } from '@rasta/sealing';
 import request from 'supertest';
 import { ProcurementAccess } from '../access/access';
@@ -35,6 +36,7 @@ import {
   type ClaimFence,
   type IdempotentRequest,
 } from '../shared/idempotency';
+import { ruleRefusal } from '../shared/refusal';
 import { ENV, RFQ_KEY_PROVIDER } from '../tokens';
 import { criteriaDigest, type IssueRfqDto, type RfqView } from './dto';
 import { EnvKekProvider, type RequestDigestContext } from './key-provider';
@@ -340,6 +342,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
   const qualify = jest.fn();
   const evaluate = jest.fn();
   const matrix = jest.fn();
+  const previewApproval = jest.fn();
   const module = await Test.createTestingModule({
     controllers: [
       AggregationRfqController,
@@ -350,7 +353,10 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     ],
     providers: [
       { provide: RfqOpeningService, useValue: { open, review } },
-      { provide: RfqQualificationService, useValue: { qualify, matrix, evaluate } },
+      {
+        provide: RfqQualificationService,
+        useValue: { qualify, matrix, evaluate, previewApproval },
+      },
       {
         provide: OpeningMemberships,
         useValue: {
@@ -413,6 +419,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
     qualify,
     evaluate,
     matrix,
+    previewApproval,
     calls: [
       memberships,
       open,
@@ -420,6 +427,7 @@ async function start(raw?: string, supplierRoles = ['SUPPLIER'], issuerRoles?: s
       qualify,
       evaluate,
       matrix,
+      previewApproval,
       execute,
       findAggregation,
       receipt,
@@ -464,6 +472,59 @@ it('requires authentication and a valid RFQ id for the uncached matrix without a
       .expect('Cache-Control', 'private, no-store')
       .expect(200, view);
     expect(matrix).toHaveBeenCalledWith(rfqId);
+  } finally {
+    await app.close();
+  }
+});
+
+it('only forwards a signed-in, strict selection and never replays a price preview', async () => {
+  const { app, previewApproval, execute } = await start(profile('procurement', 'rfq'));
+  const server = app.getHttpServer();
+  const path = detail + '/purchase-order/approval-preview';
+  const selection = { expectedVersion: 4, quotationId };
+  const post = () =>
+    request(server)
+      .post(path)
+      .set('Authorization', 'Bearer ' + buyer);
+  const view = {
+    rfqId,
+    rfqVersion: 4,
+    quotationId,
+    revision: 2,
+    supplierOrganizationId: supplier,
+    quantity: 2,
+    unitPriceMinor: '9007199254740993',
+    amountMinor: '18014398509481986',
+    steps: [
+      {
+        stepOrder: 2,
+        authorityOrganizationId: buyer,
+        role: 'ORGANIZATION_ADMIN',
+        label: 'بررسی سفارش',
+      },
+    ],
+  };
+  try {
+    await request(server).post(path).send(selection).expect(401);
+    await post()
+      .send({ ...selection, unitPriceMinor: '1' })
+      .expect(400);
+    expect(previewApproval).not.toHaveBeenCalled();
+    previewApproval.mockResolvedValueOnce(view);
+    await post().send(selection).expect('Cache-Control', 'private, no-store').expect(200, view);
+    expect(previewApproval).toHaveBeenCalledWith(rfqId, selection);
+    for (const error of [
+      RastaError.optimisticLockFailed('Rfq', rfqId),
+      RastaError.notFound('Rfq'),
+      RastaError.forbidden(),
+      ruleRefusal('An active policy is required', 'purchaseOrder', ['APPROVAL_POLICY_REQUIRED']),
+    ]) {
+      previewApproval.mockRejectedValueOnce(error);
+      const response = await post().send(selection).expect(error.status);
+      expectNotDisclosed(response.body, [view.unitPriceMinor, view.amountMinor, supplier]);
+      expect(response.body).not.toHaveProperty('steps');
+    }
+    expect(execute).not.toHaveBeenCalled();
   } finally {
     await app.close();
   }
@@ -2129,6 +2190,10 @@ it.each([
 ])('blocks every RFQ route without storage or replay for profile %#', async (raw) => {
   const { app, calls } = await start(raw);
   try {
+    await api(app, buyer)
+      .post(detail + '/purchase-order/approval-preview')
+      .send({ expectedVersion: 4, quotationId })
+      .expect(403);
     await api(app, buyer)
       .get(detail + '/evaluation')
       .expect(403);

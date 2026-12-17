@@ -19,7 +19,7 @@ import type { DatabaseClock } from '../shared/clock';
 import { ruleRefusal } from '../shared/refusal';
 
 const MAX_JUSTIFICATION_LENGTH = 2000;
-const selectionSchema = evaluateSchema.extend({
+export const selectionSchema = evaluateSchema.extend({
   quotationId: qualificationResultSchema.shape.quotationId,
   justification: codePointLength(
     plainText().overwrite(canonicalText),
