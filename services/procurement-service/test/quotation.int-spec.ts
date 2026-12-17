@@ -15,7 +15,7 @@ import type { RfqKeyProvider } from '../src/rfq/key-provider';
 import { confirmsWithdrawal, withdrawalScope } from '../src/quotation/withdrawal-evidence';
 import { QUOTATION_SEALING } from '../src/quotation/sealing';
 import { QuotationRepository, QuotationWindowClosed } from '../src/quotation/quotation.repository';
-import { QUOTATION_BODY_MAX_BYTES } from '../src/quotation/dto';
+import { QUOTATION_BODY_MAX_BYTES, type AuthenticatedQuotationReceipt } from '../src/quotation/dto';
 import { JSON_BODY_LIMIT_BYTES } from '../src/shared/body-parser';
 import { actor, internalToken, key } from './api-helpers';
 import { cleanup } from './helpers';
@@ -55,6 +55,13 @@ describe('sealed quotations', () => {
     jest.restoreAllMocks();
     h.clock.set(null);
   });
+
+  function expectRead(write: AuthenticatedQuotationReceipt): (response: request.Response) => void {
+    return ({ body }: request.Response): void => {
+      expect(body).toEqual({ ...write, receiptTag: expect.stringMatching(/^[0-9a-f]{64}$/) });
+      expect(body.receiptTag).not.toBe(write.receiptTag);
+    };
+  }
 
   /** The RFQ's two criteria answered, and a price. */
   const content = (unitPriceMinor = '1250000', extra: Record<string, unknown> = {}) => ({
@@ -186,6 +193,7 @@ describe('sealed quotations', () => {
         revision: 1,
         receivedAt: new Date(AFTER_READY.getTime() + HOUR).toISOString(),
         contentCommitment: expect.stringMatching(/^[0-9a-f]{64}$/),
+        receiptTag: expect.stringMatching(/^[0-9a-f]{64}$/),
         receipt: expect.stringMatching(/^[0-9a-f]{64}$/),
         withdrawnAt: null,
       });
@@ -236,8 +244,8 @@ describe('sealed quotations', () => {
       ]);
       expect(chain[1]!.previous_receipt).toBe(first.receipt);
       expect(chain[2]!.previous_receipt).toBe(other.receipt);
-      await a.read(rfq.id).expect(200, second.body);
-      await b.read(rfq.id).expect(200, other);
+      await a.read(rfq.id).expect(200).expect(expectRead(second.body));
+      await b.read(rfq.id).expect(200).expect(expectRead(other));
       const [revised] = await h.events(buyer, 'QUOTATION_REVISED');
       expect(quotationRevisedPayloadSchema.parse(revised)).toMatchObject({
         revision: 2,
@@ -303,7 +311,7 @@ describe('sealed quotations', () => {
         expect.objectContaining({ entryId: first.body.quotationId }),
       );
       mismatch.mockRestore();
-      await a.read(rfq.id).expect(200, first.body);
+      await a.read(rfq.id).expect(200).expect(expectRead(first.body));
       const stored = await h.api.prisma.client.$queryRaw<{ id: string; seq: number }[]>`
         SELECT q.id, r.seq FROM quotation q
         LEFT JOIN quotation_receipt r ON r.organization_id = q.organization_id
@@ -327,7 +335,7 @@ describe('sealed quotations', () => {
       jest.spyOn(h.api.get(QuotationRepository), 'receiptOf').mockResolvedValueOnce(null);
 
       await a.withdraw(rfq.id, 1, withdrawalKey).expect(500);
-      await a.read(rfq.id).expect(200, first.body);
+      await a.read(rfq.id).expect(200).expect(expectRead(first.body));
       expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toHaveLength(0);
 
       await a.withdraw(rfq.id, 1, withdrawalKey).expect(200);
@@ -412,7 +420,7 @@ describe('sealed quotations', () => {
       maxWaitMs: 2000,
     });
     expect(await h.events(buyer, 'QUOTATION_WITHDRAWN')).toEqual([]);
-    await supplier.read(rfq.id).expect(200, withdrawn.body);
+    await supplier.read(rfq.id).expect(200).expect(expectRead(withdrawn.body));
     const replay = await supplier.withdraw(rfq.id, 1, k);
     expect(replay.status).toBe(200);
     expect(replay.body).toEqual(withdrawn.body);
@@ -446,7 +454,7 @@ describe('sealed quotations', () => {
     expect(await records()).toEqual([]);
     expect(await h.events(buyer, 'QUOTATION_ACCESSED')).toEqual([]);
 
-    await supplier.read(rfq.id).expect(200, submitted.body);
+    await supplier.read(rfq.id).expect(200).expect(expectRead(submitted.body));
     await supplierAs(buyer, ['AUDITOR']).read(rfq.id).expect(404);
     const committed = await records();
     expect(committed).toHaveLength(2);

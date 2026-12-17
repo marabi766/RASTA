@@ -4724,6 +4724,11 @@
                       "type": "string",
                       "nullable": true,
                       "description": "When it was withdrawn (UTC, ISO 8601 with Z), or null."
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "Response-only HMAC-SHA256 binding the bearer, buyer, supplier, RFQ, operation, submission, canonical terms and receipt. Recomputed for each authorized read or replay. Never store or log it."
                     }
                   },
                   "required": [
@@ -4734,7 +4739,8 @@
                     "receivedAt",
                     "contentCommitment",
                     "receipt",
-                    "withdrawnAt"
+                    "withdrawnAt",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }
@@ -4864,6 +4870,11 @@
                       "type": "string",
                       "nullable": true,
                       "description": "When it was withdrawn (UTC, ISO 8601 with Z), or null."
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "Response-only HMAC-SHA256 binding the bearer, buyer, supplier, RFQ, operation, submission, canonical terms and receipt. Recomputed for each authorized read or replay. Never store or log it."
                     }
                   },
                   "required": [
@@ -4874,7 +4885,8 @@
                     "receivedAt",
                     "contentCommitment",
                     "receipt",
-                    "withdrawnAt"
+                    "withdrawnAt",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }
@@ -5180,6 +5192,11 @@
                       "type": "string",
                       "nullable": true,
                       "description": "When it was withdrawn (UTC, ISO 8601 with Z), or null."
+                    },
+                    "receiptTag": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "Response-only HMAC-SHA256 binding the bearer, buyer, supplier, RFQ, operation, submission, canonical terms and receipt. Recomputed for each authorized read or replay. Never store or log it."
                     }
                   },
                   "required": [
@@ -5190,7 +5207,8 @@
                     "receivedAt",
                     "contentCommitment",
                     "receipt",
-                    "withdrawnAt"
+                    "withdrawnAt",
+                    "receiptTag"
                   ],
                   "additionalProperties": false
                 }

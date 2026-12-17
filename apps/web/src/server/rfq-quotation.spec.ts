@@ -1,6 +1,7 @@
 /** @jest-environment node */
 import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { rfqProfile } from '@/test/procurement/profiles';
+import { taggedReceipt } from '@/test/procurement/quotation-receipt';
 import { actingAccessToken } from '@/test/session-token';
 import type * as transport from './credential-fetch';
 import {
@@ -100,7 +101,7 @@ it.each([
   { ...withdrawn, withdrawnAt: beforeReceipt },
   { ...withdrawn, withdrawnAt: atClose },
 ])('withholds invalid receipt and form on read (case %#)', async (receipt) => {
-  gateway.mockResolvedValueOnce(Response.json(receipt));
+  gateway.mockImplementationOnce(async (_, init) => Response.json(taggedReceipt(receipt, init)));
   expect(await readQuotation(supplier, detail)).toBeNull();
 });
 
@@ -110,7 +111,7 @@ it.each([
   { ...withdrawn, withdrawnAt: atReceipt },
   withdrawn,
 ])('reads precise instants without rounding (case %#)', async (receipt) => {
-  gateway.mockResolvedValueOnce(Response.json(receipt));
+  gateway.mockImplementationOnce(async (_, init) => Response.json(taggedReceipt(receipt, init)));
   const snapshot = await readQuotation(supplier, detail);
   expect(snapshot?.receipt).toEqual(receipt);
   expect(snapshot?.fields === null).toBe(receipt.status === 'WITHDRAWN');
@@ -120,8 +121,8 @@ it('does not authorize a quotation on an impossible published version', () => {
   expect(mintQuotation(supplier, { ...detail, version: 999 })).toBeNull();
 });
 
-function formFor(operation: 'NEW' | 'REVISE' | 'WITHDRAW'): FormData {
-  const fields = mintQuotation(supplier, detail, operation === 'NEW' ? null : submitted);
+function formFor(operation: 'NEW' | 'REVISE' | 'WITHDRAW', actor = supplier): FormData {
+  const fields = mintQuotation(actor, detail, operation === 'NEW' ? null : submitted);
   if (!fields) throw new Error('Expected quotation fields');
   const form = new FormData();
   form.set(CSRF_FIELD, fields.csrfToken);
@@ -158,7 +159,9 @@ it.each([
     const form = formFor(operation);
     for (let attempt = 0; attempt < 2; attempt++) {
       gateway.mockResolvedValueOnce(Response.json(rfq));
-      gateway.mockResolvedValueOnce(Response.json(receipt));
+      gateway.mockImplementationOnce(async (_, init) =>
+        Response.json(taggedReceipt(receipt, init)),
+      );
       const result = await writeQuotation(supplier, form);
       if (valid) {
         expect(result).toEqual({
@@ -196,3 +199,94 @@ it.each([
   expect(await writeQuotation(supplier, form)).toEqual({ kind: 'UNAVAILABLE' });
   expect(gateway).toHaveBeenCalledTimes(1);
 });
+
+it('confirms the original 100 submission and its retry only, even when another supplier submits 200', async () => {
+  const form = formFor('NEW');
+  form.set('unitPriceMinor', '۱۰۰');
+  let captured: ReturnType<typeof taggedReceipt> | undefined;
+  async function submit(actor: WebSession, attempt: FormData): Promise<string> {
+    gateway.mockResolvedValueOnce(Response.json(rfq));
+    gateway.mockImplementationOnce(async (_, init) => {
+      captured ??= taggedReceipt(submitted, init);
+      return Response.json(captured);
+    });
+    const result = await writeQuotation(actor, attempt);
+    expect(JSON.stringify(result)).not.toContain('receiptTag');
+    return result.kind;
+  }
+  expect(await submit(supplier, form)).toBe('CONFIRMED');
+  form.set('unitPriceMinor', '100');
+  expect(await submit(supplier, form)).toBe('CONFIRMED');
+  for (const [field, changed] of [
+    ['unitPriceMinor', '200'],
+    ['answer.Q', 'خیر'],
+    ['note', 'آزمایشی'],
+  ] as const) {
+    const original = form.get(field);
+    form.set(field, changed);
+    expect(await submit(supplier, form)).toBe('UNCONFIRMED');
+    if (original === null) form.delete(field);
+    else form.set(field, original);
+  }
+  const fresh = formFor('NEW');
+  fresh.set('unitPriceMinor', '100');
+  expect(await submit(supplier, fresh)).toBe('UNCONFIRMED');
+  const other = {
+    ...supplier,
+    organizationId: 'ORG-C',
+    accessToken: actingAccessToken('ORG-C', ['SUPPLIER']),
+  };
+  const crossed = formFor('NEW', other);
+  crossed.set('unitPriceMinor', '200');
+  expect(await submit(other, crossed)).toBe('UNCONFIRMED');
+});
+
+it.each(['buyer', 'supplier', 'credential', 'untagged', 'tampered', 'malformed', 'write'])(
+  'withholds the receipt and baseline on a mismatched %s read',
+  async (change) => {
+    gateway.mockImplementationOnce(async (_, init) => {
+      const headers = new Headers(init?.headers);
+      if (change === 'supplier') headers.set('x-organization-id', 'ORG-C');
+      if (change === 'credential') headers.set('authorization', 'Bearer synthetic');
+      const signed = taggedReceipt(
+        submitted,
+        { ...init, headers, method: change === 'write' ? 'PUT' : 'GET' },
+        change === 'buyer' ? 'ORG-Z' : rfq.organizationId,
+      );
+      if (change === 'tampered') signed.receipt = 'e'.repeat(64);
+      if (change === 'malformed') signed.receiptTag = 'bad';
+      return Response.json(change === 'untagged' ? submitted : signed);
+    });
+    expect(await readQuotation(supplier, detail)).toBeNull();
+  },
+);
+
+it.each(['REVISE', 'WITHDRAW'] as const)(
+  'rejects crossed %s responses with plausible receipt metadata',
+  async (operation) => {
+    const form = formFor(operation);
+    const receipt = operation === 'REVISE' ? revised : withdrawn;
+    for (const mismatch of ['revision', 'operation', 'supplier', 'buyer', 'receipt', 'missing']) {
+      gateway.mockResolvedValueOnce(Response.json(rfq));
+      gateway.mockImplementationOnce(async (_, init) => {
+        const headers = new Headers(init?.headers);
+        if (mismatch === 'supplier') headers.set('x-organization-id', 'ORG-C');
+        const request = { ...init, headers };
+        if (mismatch === 'operation') request.method = operation === 'REVISE' ? 'POST' : 'PUT';
+        if (mismatch === 'revision')
+          request.body = JSON.stringify({ ...JSON.parse(String(init?.body)), expectedRevision: 2 });
+        const signed = taggedReceipt(
+          receipt,
+          request,
+          mismatch === 'buyer' ? 'ORG-Z' : rfq.organizationId,
+        );
+        if (mismatch === 'receipt') signed.receipt = 'e'.repeat(64);
+        return Response.json(mismatch === 'missing' ? receipt : signed);
+      });
+      expect(await writeQuotation(supplier, form)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: expect.any(String),
+      });
+    }
+  },
+);

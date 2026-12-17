@@ -1,5 +1,6 @@
 import { receiptLink } from '../../test/receipt-link';
-import { randomBytes } from 'node:crypto';
+import type { Response } from 'express';
+import { createHmac, randomBytes } from 'node:crypto';
 import { withdrawalProof } from '../../test/withdrawal-proof';
 import { EnvKekProvider } from '../rfq/key-provider';
 import { runWithContext, type RequestContext } from '@rasta/nest-common';
@@ -41,7 +42,9 @@ const snapshot = {
 function setup() {
   const tx = { idempotencyKey: { create: jest.fn() } };
   const receiptSnapshot = jest.fn().mockResolvedValue(snapshot);
-  const invitedRecord = jest.fn().mockResolvedValue({ rfq: { id: rfqId } });
+  const invitedRecord = jest
+    .fn()
+    .mockResolvedValue({ rfq: { id: rfqId, organizationId: snapshot.organizationId } });
   const historicalReceipt = jest.fn().mockResolvedValue(null);
   const quotationReceipt = { findFirst: jest.fn() };
   const enqueue = jest.fn();
@@ -80,7 +83,7 @@ function setup() {
       work,
     );
   const read = (overrides: Partial<RequestContext> = {}, id = rfqId) =>
-    asCaller(overrides, () => service.readOwnReceipt(id));
+    asCaller(overrides, async () => (await service.readOwnReceipt(id))?.receipt ?? null);
   return {
     tx,
     read,
@@ -189,22 +192,26 @@ function replaySetup(responseBody: unknown, responseStatus: number | null = 200)
     { now: async () => now },
   );
   const controller = new QuotationController(fixture.service, store);
-  const headers = { 'idempotency-key': 'key-abcdefgh' };
+  const headers = { authorization: 'Bearer fixture', 'idempotency-key': 'key-abcdefgh' };
   const content = {
     unitPriceMinor: '123456789',
     answers: [{ criterionCode: 'PRICE', answer: 'sealed' }],
   };
-  const put = (expectedRevision?: number) =>
+  const put = (expectedRevision?: number, token = 'fixture') =>
     fixture.asCaller({}, () =>
       controller.put(
         rfqId,
         expectedRevision === undefined ? { content } : { content, expectedRevision },
-        headers,
+        { ...headers, authorization: 'Bearer ' + token },
       ),
     );
   const withdraw = (expectedRevision: number) =>
     fixture.asCaller({}, () => controller.withdraw(rfqId, { expectedRevision }, headers));
-  return { ...fixture, put, withdraw };
+  const get = (token = 'fixture') =>
+    fixture.asCaller({}, () =>
+      controller.readOwnReceipt(rfqId, {} as Response, { authorization: 'Bearer ' + token }),
+    );
+  return { ...fixture, put, withdraw, get };
 }
 
 const withdrawal = {
@@ -348,7 +355,10 @@ describe('confidential quotation command replays after closing', () => {
       ...expected,
     });
     receiptSnapshot.mockResolvedValue(finalRow);
-    await expect(put(1)).resolves.toStrictEqual(expected);
+    await expect(put(1)).resolves.toStrictEqual({
+      ...expected,
+      receiptTag: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
     expect(historicalReceipt).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
   });
@@ -356,7 +366,10 @@ describe('confidential quotation command replays after closing', () => {
   it('replays a withdrawal only for the exact command and final revision', async () => {
     const { put, withdraw, receiptSnapshot } = replaySetup({ ...withdrawn, private: 'sealed' });
     receiptSnapshot.mockResolvedValue(finalRow);
-    await expect(withdraw(2)).resolves.toStrictEqual(withdrawn);
+    await expect(withdraw(2)).resolves.toStrictEqual({
+      ...withdrawn,
+      receiptTag: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
     await expect(withdraw(1)).rejects.toMatchObject(invalid);
     await expect(put(1)).rejects.toMatchObject(invalid);
     receiptSnapshot.mockResolvedValue({ ...finalRow, withdrawnAt: receivedAt });
@@ -383,7 +396,10 @@ describe('confidential quotation command replays after closing', () => {
       .mockResolvedValueOnce(link)
       .mockResolvedValueOnce({ ...link, seq: 37 })
       .mockResolvedValue(null);
-    await expect(put()).resolves.toStrictEqual(original);
+    await expect(put()).resolves.toStrictEqual({
+      ...original,
+      receiptTag: expect.stringMatching(/^[0-9a-f]{64}$/),
+    });
     await expect(put()).rejects.toMatchObject(invalid);
     expect(enqueue).not.toHaveBeenCalled();
   });
@@ -420,7 +436,10 @@ describe('confidential quotation command replays after closing', () => {
         .mockResolvedValueOnce(link)
         .mockResolvedValueOnce({ ...link, receipt: '0'.repeat(64) });
       const replay = () => put(revision === 1 ? undefined : revision - 1);
-      await expect(replay()).resolves.toStrictEqual(original);
+      await expect(replay()).resolves.toStrictEqual({
+        ...original,
+        receiptTag: expect.stringMatching(/^[0-9a-f]{64}$/),
+      });
       expect(historicalReceipt).toHaveBeenCalledWith(expect.anything(), {
         organizationId: snapshot.organizationId,
         rfqId,
@@ -715,4 +734,55 @@ describe('supplier receipt recovery after closing', () => {
     await expect(read()).rejects.toThrow('outbox unavailable');
     expect(tx.idempotencyKey.create).toHaveBeenCalledTimes(1);
   });
+});
+
+it('binds authorized reads and replay to their own wire context without changing the saved projection', async () => {
+  const saved = { ...expected };
+  const { get, put } = replaySetup(saved);
+  const mac = (token: string, command: unknown[]) => {
+    const key = createHmac('sha256', token).update('rfq-quotation-receipt:v1').digest();
+    return createHmac('sha256', key)
+      .update(
+        JSON.stringify([
+          'ORG_BUYER',
+          'ORG_INVITED',
+          rfqId,
+          ...command,
+          quotationId,
+          'SUBMITTED',
+          2,
+          expected.receivedAt,
+          expected.contentCommitment,
+          expected.receipt,
+          null,
+        ]),
+      )
+      .digest('hex');
+  };
+  for (const token of ['fixture', 'refreshed']) {
+    await expect(get(token)).resolves.toStrictEqual({
+      ...expected,
+      receiptTag: mac(token, ['READ', null, null, null, null, null]),
+    });
+    await expect(put(1, token)).resolves.toStrictEqual({
+      ...expected,
+      receiptTag: mac(token, [
+        'REVISE',
+        'key-abcdefgh',
+        1,
+        '123456789',
+        [['PRICE', 'sealed']],
+        null,
+      ]),
+    });
+  }
+  expect(saved).toStrictEqual(expected);
+});
+
+it('refuses an empty binding credential before reading or replaying a receipt', async () => {
+  const { get, put, receiptSnapshot, invitedRecord } = replaySetup(expected);
+  await expect(get('')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  await expect(put(1, '')).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  expect(receiptSnapshot).not.toHaveBeenCalled();
+  expect(invitedRecord).not.toHaveBeenCalled();
 });

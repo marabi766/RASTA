@@ -7,6 +7,7 @@ import { ProcurementAccess, type Acting } from '../access/access';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
 import { DatabaseClock } from '../shared/clock';
+import type { ReceiptScope } from './receipt-tag';
 import type { ClaimFence, RequestHasher } from '../shared/idempotency';
 import { isGuardRefusal, isUniqueViolationOf, type UniqueIndex } from '../shared/prisma-errors';
 import { ruleRefusal, type ReasonOf } from '../shared/refusal';
@@ -165,7 +166,9 @@ export class QuotationService {
 
   /** Only the recorded actions must fall within the RFQ window. Re-authorize the person and invitation
    * on every read. Commit both access records before returning data or raising a refusal. */
-  async readOwnReceipt(rfqId: string): Promise<QuotationReceiptView | null> {
+  async readOwnReceipt(
+    rfqId: string,
+  ): Promise<(ReceiptScope & { receipt: QuotationReceiptView }) | null> {
     const { organizationId } = getContext();
     if (!organizationId) throw RastaError.forbidden('An organization is required');
     if (!receiptRfqId.safeParse(rfqId).success) throw RastaError.notFound('Rfq');
@@ -201,7 +204,7 @@ export class QuotationService {
         outcome: projection.outcome,
         missingRole: refusal?.code === ERROR_CODES.INSUFFICIENT_ROLE,
       });
-      return { ...projection, isBuyer };
+      return { ...projection, isBuyer, organizationId: row.organizationId };
     });
     // Only the buyer may learn about a missing grant on its own RFQ. A foreign
     // invitation can justify a denial audit, but must never change the response.
@@ -209,7 +212,11 @@ export class QuotationService {
     if (!result || result.outcome === 'DENIED') throw RastaError.notFound('Rfq', rfqId);
     if (result.outcome === 'EMPTY') return null;
     if (result.outcome !== 'READ') throw RastaError.internal(INCONSISTENT_RECEIPT);
-    return result.receipt;
+    return {
+      receipt: result.receipt,
+      organizationId: result.organizationId,
+      supplierOrganizationId: organizationId,
+    };
   }
 
   /**
@@ -218,14 +225,16 @@ export class QuotationService {
    * price. Check the role and invitation before even a key conflict can be observed.
    * The write and replay still recheck access after any wait for a claim.
    */
-  async requestHasher(rfqId: string): Promise<RequestHasher> {
+  async requestHasher(rfqId: string): Promise<RequestHasher & ReceiptScope> {
     const acting = this.access.assertQuotationSupplier();
     const requester = {
       organizationId: acting.organizationId,
       userId: currentActor({ requirePlatformUserId: true }).userId,
     };
-    await this.findInvited(acting, rfqId);
+    const { rfq } = await this.findInvited(acting, rfqId);
     return {
+      organizationId: rfq.organizationId,
+      supplierOrganizationId: acting.organizationId,
       hash: (body) => {
         try {
           return this.keys.requestDigest(requester, canonicalize(body));

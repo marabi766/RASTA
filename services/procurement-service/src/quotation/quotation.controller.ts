@@ -25,11 +25,13 @@ import {
   QUOTATION_BODY_MAX_BYTES,
   putQuotationSchema,
   withdrawQuotationSchema,
+  type AuthenticatedQuotationReceipt,
   type PutQuotationDto,
   type QuotationReceiptView,
   type WithdrawQuotationDto,
 } from './dto';
 import { RfqEnabledGuard } from '../rfq/rfq-enabled.guard';
+import { authenticateReceipt, receiptKey } from './receipt-tag';
 import { QuotationService } from './quotation.service';
 
 /** The route templates the idempotency store keys on: a closed set, never an id. */
@@ -86,9 +88,11 @@ export class QuotationController {
   async readOwnReceipt(
     @Param('id') id: string,
     @Res({ passthrough: true }) response: Response,
-  ): Promise<QuotationReceiptView | void> {
-    const receipt = await this.quotations.readOwnReceipt(id);
-    if (receipt) return receipt;
+    @Headers() headers: IdempotencyHeaders,
+  ): Promise<AuthenticatedQuotationReceipt | void> {
+    const bindingKey = receiptKey(headers.authorization);
+    const snapshot = await this.quotations.readOwnReceipt(id);
+    if (snapshot) return authenticateReceipt(bindingKey, snapshot, snapshot.receipt);
     response.status(HttpStatus.NO_CONTENT);
   }
 
@@ -121,7 +125,8 @@ export class QuotationController {
     @Param('id') id: string,
     @Body(zodPipe(putQuotationSchema)) dto: PutQuotationDto,
     @Headers() headers: IdempotencyHeaders,
-  ): Promise<QuotationReceiptView> {
+  ): Promise<AuthenticatedQuotationReceipt> {
+    const bindingKey = receiptKey(headers.authorization);
     const key = idempotentRequest(headers);
     const hasher = await this.quotations.requestHasher(id);
     const { result } = await this.idempotency.execute<QuotationReceiptView>(
@@ -140,7 +145,7 @@ export class QuotationController {
       },
       hasher,
     );
-    return result;
+    return authenticateReceipt(bindingKey, hasher, result, { id: key.key, body: dto });
   }
 
   @RequirePlatformUserId()
@@ -159,7 +164,8 @@ export class QuotationController {
     @Param('id') id: string,
     @Body(zodPipe(withdrawQuotationSchema)) dto: WithdrawQuotationDto,
     @Headers() headers: IdempotencyHeaders,
-  ): Promise<QuotationReceiptView> {
+  ): Promise<AuthenticatedQuotationReceipt> {
+    const bindingKey = receiptKey(headers.authorization);
     const key = idempotentRequest(headers);
     const hasher = await this.quotations.requestHasher(id);
     const { result } = await this.idempotency.execute<QuotationReceiptView>(
@@ -178,6 +184,6 @@ export class QuotationController {
       },
       hasher,
     );
-    return result;
+    return authenticateReceipt(bindingKey, hasher, result, { id: key.key, body: dto });
   }
 }

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { ID_PREFIXES, plainText, seedIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
@@ -163,6 +163,60 @@ function command(form: FormData, rfq: RfqDetail, previous: QuotationReceipt | nu
     : null;
 }
 
+// Mirror procurement's response-only receipt-tag.ts protocol. Validate before
+// projecting to UI state or minting a signed baseline. Never forward the tag.
+function authenticatedReceipt(
+  session: WebSession,
+  rfq: RfqDetail,
+  submission?: { id: string; body: NonNullable<ReturnType<typeof command>>['body'] },
+): z.ZodType<QuotationReceipt> {
+  const key = createHmac('sha256', session.accessToken).update('rfq-quotation-receipt:v1').digest();
+  const body = submission?.body;
+  const content = body && 'content' in body ? body.content : undefined;
+  const operation = !body
+    ? 'READ'
+    : !content
+      ? 'WITHDRAW'
+      : body.expectedRevision === undefined
+        ? 'NEW'
+        : 'REVISE';
+  return receiptSchema
+    .extend({ receiptTag: digest })
+    .refine(({ receiptTag, ...receipt }) => {
+      const tuple = [
+        rfq.organizationId,
+        actingOrganizationId(session),
+        rfq.id,
+        operation,
+        submission?.id,
+        body?.expectedRevision,
+        content?.unitPriceMinor,
+        content?.answers.map(({ criterionCode, answer }) => [criterionCode, answer]),
+        content?.note,
+        receipt.quotationId,
+        receipt.status,
+        receipt.revision,
+        receipt.receivedAt,
+        receipt.contentCommitment,
+        receipt.receipt,
+        receipt.withdrawnAt,
+      ];
+      const expected = createHmac('sha256', key).update(JSON.stringify(tuple)).digest();
+      const actual = Buffer.from(receiptTag, 'hex');
+      return actual.length === expected.length && timingSafeEqual(actual, expected);
+    }, 'Unverified quotation receipt')
+    .transform((value) => ({
+      quotationId: value.quotationId,
+      rfqId: value.rfqId,
+      status: value.status,
+      revision: value.revision,
+      receivedAt: value.receivedAt,
+      contentCommitment: value.contentCommitment,
+      receipt: value.receipt,
+      withdrawnAt: value.withdrawnAt,
+    }));
+}
+
 export interface QuotationSnapshot {
   receipt: QuotationReceipt | null;
   fields: QuotationFields | null;
@@ -181,7 +235,7 @@ export async function readQuotation(
       credential: tenantCredential(session),
     });
     if (data === undefined) return { receipt: null, fields: mintQuotation(session, rfq) };
-    const parsed = receiptSchema.safeParse(data);
+    const parsed = authenticatedReceipt(session, rfq).safeParse(data);
     if (!parsed.success || !validSnapshot(parsed.data, rfq)) return null;
     return { receipt: parsed.data, fields: mintQuotation(session, rfq, parsed.data) };
   } catch (error) {
@@ -274,7 +328,10 @@ export async function writeQuotation(
     body: request.body,
     submissionId: stamp.submissionId,
     replayDeadline,
-    schema: receiptSchema.refine((value) =>
+    schema: authenticatedReceipt(session, read.data, {
+      id: stamp.submissionId,
+      body: request.body,
+    }).refine((value) =>
       matches(value, read.data, stamp.previous, request.withdraw, request.body.expectedRevision),
     ),
     mapping: { paths: {}, fallback: 'درخواست پذیرفته نشد.' },

@@ -32,7 +32,7 @@ import { QuotationController } from '../quotation/quotation.controller';
 import { QuotationService } from '../quotation/quotation.service';
 import {
   putQuotationSchema,
-  quotationReceiptViewSchema,
+  authenticatedQuotationReceiptSchema,
   quotationListSchema,
   withdrawQuotationSchema,
 } from '../quotation/dto';
@@ -127,11 +127,17 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
   [OPEN_ENDPOINT]: { status: '200', schema: openedSchema },
   'POST /v1/rfqs/{id}/cancel': { status: '200', schema: rfqViewSchema },
   [REVIEW_ENDPOINT]: { status: '200', schema: quotationListSchema },
-  'GET /v1/rfqs/{id}/quotations/mine': { status: '200', schema: quotationReceiptViewSchema },
-  'PUT /v1/rfqs/{id}/quotations/mine': { status: '200', schema: quotationReceiptViewSchema },
+  'GET /v1/rfqs/{id}/quotations/mine': {
+    status: '200',
+    schema: authenticatedQuotationReceiptSchema,
+  },
+  'PUT /v1/rfqs/{id}/quotations/mine': {
+    status: '200',
+    schema: authenticatedQuotationReceiptSchema,
+  },
   'POST /v1/rfqs/{id}/quotations/mine/withdraw': {
     status: '200',
-    schema: quotationReceiptViewSchema,
+    schema: authenticatedQuotationReceiptSchema,
   },
 };
 

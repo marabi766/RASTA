@@ -12,6 +12,7 @@ import { mintQuotation, readQuotation } from '@/server/rfq-quotation';
 import { fetchRfq } from '@/server/rfqs';
 import type { WebSession } from '@/server/session';
 import { procurementProfile, rfqProfile } from '@/test/procurement/profiles';
+import { taggedReceipt } from '@/test/procurement/quotation-receipt';
 import { actingAccessToken } from '@/test/session-token';
 import AggregationPage from '../aggregations/[id]/page';
 import { submitRfqIssue } from '../aggregations/[id]/issue-actions';
@@ -114,7 +115,14 @@ afterEach(() => {
   gateway.mockReset();
 });
 function answer(data: unknown, status = 200): void {
-  gateway.mockResolvedValueOnce(Response.json(data, { status }));
+  gateway.mockImplementationOnce(async (_, init) =>
+    Response.json(
+      status === 200 && data && typeof data === 'object' && 'quotationId' in data
+        ? taggedReceipt(data, init)
+        : data,
+      { status },
+    ),
+  );
 }
 type Query = Record<string, string | string[] | undefined>;
 const detail = (query: Query = {}): Promise<string> =>
@@ -676,6 +684,7 @@ describe('invited supplier quotation', () => {
       expect(result).toMatchObject({ kind: 'CONFIRMED', receipt: response });
       if (result.kind !== 'CONFIRMED') throw new Error('receipt missing');
       expect(JSON.stringify(result)).not.toContain(privateText);
+      expect(JSON.stringify(result)).not.toContain('receiptTag');
       const [url, init] = gateway.mock.calls.at(-1)!;
       const withdrawal = response.status === 'WITHDRAWN';
       expect(String(url)).toBe(path + (withdrawal ? '/withdraw' : ''));
