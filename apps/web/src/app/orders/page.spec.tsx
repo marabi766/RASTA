@@ -1,18 +1,29 @@
-import { cleanup, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type { ReactNode } from 'react';
 
+import { formatMoney } from '@/lib/format';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { OrderCommand, OrderListRole } from '@/lib/order-fields';
+import { offerStampField } from '@/lib/place-order-fields';
 import { currentSession } from '@/server/current-session';
 import { callGateway } from '@/server/gateway';
+import type { Offer } from '@/server/marketplace';
+import { drawnOffer, matchesPlacementTerms } from '@/server/offer-stamp';
 import { ORDERS_PER_PAGE } from '@/server/orders';
 import { pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { credentialHeaders } from '@/server/session-organization';
+import { isBoundSubmissionId } from '@/server/submission';
 import { actingAccessToken } from '@/test/session-token';
+import ProductOffersPage from '../marketplace/[productId]/page';
+import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
 import OrdersPage from './page';
 import OrderPage from './[id]/page';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('../marketplace/[productId]/place-order-actions', () => ({
+  submitPlaceOrder: jest.fn(),
+}));
 jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
@@ -180,6 +191,137 @@ async function followShortcut(
   expect(screen.getByText(current.id)).toBeVisible();
   return document.getElementById(target.hash.slice(1));
 }
+
+describe('comparing again from a completed purchase', () => {
+  const purchase = row('BUYER', 'COMPLETED');
+  const first = { ...purchase.lines[0], quantity: 3, lineTotalMinor: '150000' };
+  const second = { ...purchase.lines[0], productId: 'PRD_SECOND', offerId: 'OFR_SECOND' };
+  const order = {
+    ...purchase,
+    supplierOrganizationId: 'ORG-SELLER',
+    lines: [first, second],
+    totalAmountMinor: '200000',
+  };
+  const repriced: Offer = {
+    id: first.offerId,
+    productId: first.productId,
+    supplierOrganizationId: order.supplierOrganizationId,
+    unitPriceMinor: '73000',
+    currency: 'IRR',
+    availableQuantity: 2,
+    leadTimeDays: 5,
+    minimumQuantity: 1,
+    version: 7,
+    supplierQualification: 'QUALIFIED',
+  };
+
+  async function compare(url: string, items: Offer[], active = session): Promise<void> {
+    const target = new URL(url, 'http://portal.test');
+    const productId = target.pathname.slice('/marketplace/'.length);
+    jest.mocked(currentSession).mockResolvedValue(active);
+    const gateway = jest.mocked(callGateway).mockClear();
+    const product = {
+      id: productId,
+      sku: 'SKU-1',
+      name: first.productName,
+      category: 'PARTS',
+      kind: 'GOOD',
+      unit: 'عدد',
+    };
+    gateway
+      .mockResolvedValueOnce({ data: product, correlationId: 'product' })
+      .mockResolvedValueOnce({ data: { items }, correlationId: 'offers' })
+      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure' });
+    if (items.length) {
+      const seller = {
+        id: 'SUP_TEST',
+        organizationId: order.supplierOrganizationId,
+        displayName: 'بازرگانی البرز',
+        status: 'ACTIVE',
+        capabilities: ['GOODS_SUPPLY'],
+        qualifiedFor: ['GOODS_SUPPLY'],
+        registeredAt: '2026-08-01T08:00:00.000Z',
+      };
+      gateway.mockResolvedValueOnce({
+        data: { items: [seller], nextCursor: null, hasMore: false },
+        correlationId: 'directory',
+      });
+    }
+    const page = await ProductOffersPage({
+      params: Promise.resolve({ productId }),
+      searchParams: Promise.resolve(Object.fromEntries(target.searchParams)),
+    });
+    cleanup();
+    render(<>{(page.props as { children: ReactNode }).children}</>);
+    const path = `/v1/products/${productId}`;
+    const sort = active.organizationId === session.organizationId ? '?sort=PRICE_ASC' : '';
+    expect(gateway.mock.calls.slice(0, 2).map(([request]) => request.path)).toEqual([
+      path,
+      `${path}/offers${sort}`,
+    ]);
+    for (const [request] of gateway.mock.calls) {
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(request.credential)).toEqual({
+        authorization: `Bearer ${active.accessToken}`,
+        'x-organization-id': active.organizationId,
+      });
+    }
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+  }
+
+  beforeEach(async () => {
+    jest.mocked(currentSession).mockResolvedValue(session);
+    await followShortcut(`/orders/${order.id}`, { ...order, availableActions: ['REVIEW'] });
+  });
+
+  it('uses only each product and the bound sort, then requires a new selection at the current price', async () => {
+    const links = order.lines.map(({ productId, offerId }) => {
+      const row = within(screen.getByRole('row', { name: (name) => name.includes(offerId) }));
+      const link = row.getByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ });
+      expect(link).toHaveAccessibleName(expect.stringContaining(productId));
+      expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+      expect(href(link)).toBe(
+        pageHref(session, `/marketplace/${productId}`, { sort: 'PRICE_ASC' }),
+      );
+      return href(link);
+    });
+    const review = screen.getByRole<HTMLFormElement>('form', { name: 'ثبت نظر' });
+    const previous = new FormData(review).get(SUBMISSION_FIELD);
+    expect(isBoundSubmissionId(previous, session)).toBe(true);
+    await compare(links[0], [repriced]);
+    const form = screen.getByRole<HTMLFormElement>('form', { name: 'ثبت سفارش' });
+    const fields = new FormData(form);
+    expect(fields.get(CSRF_FIELD)).toBe(session.csrfToken);
+    expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), session)).toBe(true);
+    expect(fields.get(SUBMISSION_FIELD)).not.toBe(previous);
+    const stamp = drawnOffer(session, fields.get(offerStampField(first.offerId)), first.offerId);
+    expect(stamp?.version).toBe(repriced.version);
+    expect(matchesPlacementTerms(session, stamp!, repriced)).toBe(true);
+    expect(
+      matchesPlacementTerms(session, stamp!, { ...repriced, unitPriceMinor: first.unitPriceMinor }),
+    ).toBe(false);
+    expect(within(form).getByRole('combobox')).toHaveValue('');
+    expect(within(form).getByRole('textbox')).toHaveValue('');
+    const submit = within(form).getByRole('button', { name: 'ثبت سفارش' });
+    expect(submit).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: /انتخاب پیشنهاد/ }));
+    expect(form).toHaveTextContent(formatMoney(repriced.unitPriceMinor));
+    expect(form).not.toHaveTextContent(formatMoney(first.unitPriceMinor));
+    expect(submit).toBeDisabled();
+    expect(submitPlaceOrder).not.toHaveBeenCalled();
+  });
+
+  it.each(['ORG_A', 'ORG_B'])(
+    'offers no checkout for a withdrawn line under %s',
+    async (organizationId) => {
+      const link = screen.getByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی.*PRD_SECOND/ });
+      await compare(href(link), [], { ...session, organizationId });
+      expect(screen.getByText('هیچ پیشنهادی منتشر نشده')).toBeVisible();
+      expect(screen.queryByRole('form', { name: 'ثبت سفارش' })).toBeNull();
+      expect(document.getElementsByName(SUBMISSION_FIELD)).toHaveLength(0);
+    },
+  );
+});
 
 it.each([
   ['SUPPLIER', 'FUNDS_HELD', 'CONFIRM', 'پذیرش سفارش'],

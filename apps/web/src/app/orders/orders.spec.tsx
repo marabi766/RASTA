@@ -34,6 +34,10 @@ import { withContext } from '@/lib/page-context';
 
 let currentState: OrderCommandFormState = { kind: 'IDLE' };
 
+jest.mock('@/server/env', () => ({
+  webServerEnv: () => ({ WEB_SESSION_SECRET: 's'.repeat(32) }),
+}));
+
 jest.mock('react', () => {
   const actual = jest.requireActual('react');
   return {
@@ -216,8 +220,30 @@ describe('buyer follow-up', () => {
       next().queryByText(/تأیید کنید|اختلاف ثبت کنید|نظر بدهید|پرداخت شد|تسویه شد/),
     ).toBeNull();
     expect(next().queryByRole('link')).toBeNull();
+    expect(screen.queryAllByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toHaveLength(
+      status === 'COMPLETED' ? 1 : 0,
+    );
     expect(formsOffered()).toEqual([]);
     expect(minted).toBe(0);
+  });
+
+  it('only links safe product paths for the buyer, leaving the historical rows intact', async () => {
+    const line = ORDER.lines[0];
+    const order = {
+      ...ORDER,
+      status: 'COMPLETED',
+      lines: [line, { ...line, offerId: 'OFR_2', id: 'OLN_2', productId: '../offers?quantity=2' }],
+      totalAmountMinor: '180000000',
+    };
+    const { container, rerender } = renderDetail(order);
+    expect(screen.queryByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toBeNull();
+    rerender(detail(order, true));
+    expect(screen.getAllByRole('link', { name: /مقایسهٔ پیشنهادهای فعلی/ })).toHaveLength(1);
+    const malformed = screen.getByRole('row', { name: /OFR_2/ });
+    expect(within(malformed).queryByRole('link')).toBeNull();
+    expect(malformed).toHaveTextContent('۹۰٬۰۰۰٬۰۰۰ ریال');
+    expect(screen.getByText(/قیمت و موجودی ممکن است تغییر کرده باشد/)).toBeVisible();
+    expect(await axe(container)).toHaveNoViolations();
   });
 
   it('links only to the actual forms and leaves the financial acknowledgement in place', async () => {
