@@ -157,7 +157,7 @@ const completed: ReplayOrderRow = {
   completedAt,
   updatedAt: completedAt,
   economicSettlementId: 'SETTLEMENT_TEST',
-  review: { ...review, submittedBy: userId },
+  review: { id: review.id },
 };
 
 const requestRoute = 'POST /v1/orders/:id/returns';
@@ -303,7 +303,20 @@ function setup(
   const tx = { idempotencyKey, $queryRaw: jest.fn() };
   const order = jest.fn().mockImplementation(async (args: Prisma.OrderFindUniqueArgs) => {
     if (missing) return null;
-    return args.include ? completed : { id: orderId, ...parties };
+    if (args.include) return completed;
+    const target = { id: orderId, ...parties };
+    if (!args.select?.review) return target;
+    return {
+      ...target,
+      review: {
+        ...review,
+        ...parties,
+        orderId,
+        submittedBy: userId,
+        qualityRating: null,
+        comment: null,
+      },
+    };
   });
   const offer = jest.fn().mockResolvedValue(missing ? null : offerRow);
   const prices = jest.fn().mockResolvedValue([offerRow]);

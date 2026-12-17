@@ -12,7 +12,7 @@ import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
 import * as vector from '../../../../packages/contracts/testing/order-review.json';
 import { OrderController } from './order.controller';
 import { reminderBinding } from './order-replay';
-import { OrderRepository } from './order.repository';
+import { OrderRepository, type ReviewSnapshot } from './order.repository';
 import {
   IdempotencyStore,
   hashRequestBody,
@@ -456,7 +456,13 @@ describe('review completion', () => {
   it('requires a verified subject before claiming a key', async () => {
     const { controller, ran, table } = setup();
     await expect(
-      as(BUYER_ORG, () => controller.review(OWN_ORDER, body, KEY, bearer), undefined, undefined, ''),
+      as(
+        BUYER_ORG,
+        () => controller.review(OWN_ORDER, body, KEY, bearer),
+        undefined,
+        undefined,
+        '',
+      ),
     ).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
     expect(ran).toHaveLength(0);
     expect(table.rows.size).toBe(0);
@@ -605,9 +611,8 @@ describe('POST /orders — supplier standing at placement', () => {
       order: { create: jest.fn(), update: jest.fn(), findUnique: jest.fn().mockResolvedValue(row) },
       fulfillment: { create: jest.fn() },
       review: {
-        create: jest.fn().mockImplementation(({ data }: { data: object }) => ({
+        create: jest.fn(({ data }: { data: ReviewSnapshot }): ReviewSnapshot | null => ({
           ...data,
-          submittedAt: new Date(instant),
         })),
       },
       orderDispute: { create: jest.fn(), findFirst: jest.fn(), update: jest.fn() },
@@ -640,7 +645,7 @@ describe('POST /orders — supplier standing at placement', () => {
     const disputes = { findFirst: jest.fn() };
     const transaction = jest.fn((fn: (client: typeof tx) => Promise<unknown>) => fn(tx));
     const prisma = {
-      client: { orderDispute: disputes },
+      client: { orderDispute: disputes, order: tx.order },
       transaction,
     } as unknown as PrismaService;
     const offer = {
@@ -658,6 +663,7 @@ describe('POST /orders — supplier standing at placement', () => {
       status: 'PUBLISHED',
       lead_time_days: 1,
     };
+    const orderRepository = new OrderRepository(prisma);
     const repository = {
       lockOffers: jest.fn().mockResolvedValue([offer]),
       lockOrder: jest.fn().mockImplementation(() => ({ ...row })),
@@ -666,6 +672,7 @@ describe('POST /orders — supplier standing at placement', () => {
       findForParty: jest.fn().mockResolvedValue(row),
       findForSaga: jest.fn().mockResolvedValue(row),
       findForReplay: jest.fn().mockResolvedValue(row),
+      findForReviewReplay: orderRepository.findForReviewReplay.bind(orderRepository),
       countRemindersBefore: jest.fn(),
       findPlacement: jest.fn().mockResolvedValue(row),
       findOrderParties: jest.fn().mockResolvedValue(row),
@@ -1428,9 +1435,7 @@ describe('POST /orders — supplier standing at placement', () => {
     expect(work).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    ['locked order', 'lock'],
-    ['missing insert result', null],
+  const reviewSubstitutions = [
     ['review ID', { id: 'REV_OTHER' }],
     ['order ID', { orderId: 'ORD_OTHER' }],
     ['buyer', { organizationId: VICTIM_ORG }],
@@ -1441,6 +1446,12 @@ describe('POST /orders — supplier standing at placement', () => {
     ['missing quality rating', { qualityRating: null }],
     ['comment', { comment: 'تغییر یافته' }],
     ['missing comment', { comment: null }],
+  ] as const;
+
+  it.each([
+    ['locked order', 'lock'],
+    ['missing insert result', null],
+    ...reviewSubstitutions,
   ] as const)(
     'rejects a substituted %s before publication and allows a clean same-key retry',
     async (_label, change) => {
@@ -1452,7 +1463,7 @@ describe('POST /orders — supplier standing at placement', () => {
       if (change === 'lock') {
         h.repository.lockOrder.mockResolvedValueOnce({ ...h.row, id: 'ORD_OTHER' });
       } else {
-        h.tx.review.create.mockImplementationOnce(({ data }: { data: object }) =>
+        h.tx.review.create.mockImplementationOnce(({ data }) =>
           change === null ? null : Object.assign(data, change, { submittedAt: new Date(instant) }),
         );
       }
@@ -1492,12 +1503,35 @@ describe('POST /orders — supplier standing at placement', () => {
     },
   );
 
+  it.each([['missing review', null], ...reviewSubstitutions] as const)(
+    'refuses a substituted %s on replay and signs only the original review',
+    async (_label, change) => {
+      const h = placement();
+      h.row.status = 'COMPLETED';
+      const dto = { rating: 5, qualityRating: 2, comment: 'تحویل به‌موقع' };
+      const send = () => as(BUYER_ORG, () => h.controller.review(OWN_ORDER, dto, KEY, bearer));
+      const first = await send();
+      const original = h.tx.review.create.mock.calls[0][0].data;
+      Object.assign(h.row, { review: change === null ? null : { ...original, ...change } });
+      await expect(send()).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Stored response could not be verified',
+      });
+
+      Object.assign(h.row, { review: original });
+      await expect(send()).resolves.toStrictEqual(first);
+      expect(h.tx.review.create).toHaveBeenCalledTimes(1);
+      expect(h.events.enqueue).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it('binds fresh and replayed review receipts without storing the proof or repeating effects', async () => {
     const h = placement();
     h.row.status = 'COMPLETED';
     const rating = 4;
     const dto = { rating, comment: 'تحویل به‌موقع' };
-    const send = (org = BUYER_ORG) => as(org, () => h.controller.review(OWN_ORDER, dto, KEY, bearer));
+    const send = (org = BUYER_ORG) =>
+      as(org, () => h.controller.review(OWN_ORDER, dto, KEY, bearer));
     const first = await send();
     const { id } = first;
     expect(id).toMatch(/^REV_/);
@@ -1512,11 +1546,33 @@ describe('POST /orders — supplier standing at placement', () => {
       binding: expect.stringMatching(/^[a-f0-9]{64}$/),
     });
 
-    const originalReview = { id, rating, submittedBy: `USR-${BUYER_ORG}` };
+    const originalReview = h.tx.review.create.mock.calls[0][0].data;
     Object.assign(h.row, { review: originalReview });
     await expect(send()).resolves.toStrictEqual(first);
+    expect(h.tx.order.findUnique).toHaveBeenCalledWith({
+      where: { id: OWN_ORDER, organizationId: BUYER_ORG },
+      select: {
+        id: true,
+        organizationId: true,
+        supplierOrganizationId: true,
+        review: {
+          select: {
+            id: true,
+            orderId: true,
+            organizationId: true,
+            supplierOrganizationId: true,
+            submittedBy: true,
+            rating: true,
+            qualityRating: true,
+            comment: true,
+          },
+        },
+      },
+    });
     await expect(send(VICTIM_ORG)).rejects.toMatchObject({ code: 'NOT_FOUND' });
-    Object.assign(h.row, { review: { id, rating, submittedBy: 'USR_OTHER' } });
+    h.tx.order.findUnique.mockResolvedValueOnce({ ...h.row, organizationId: VICTIM_ORG });
+    await expect(send()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    Object.assign(h.row, { review: { ...originalReview, qualityRating: 3 } });
     await expect(send()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     Object.assign(h.row, { review: originalReview });
     h.receipt().responseBody = { ...(h.receipt().responseBody as object), id: 'REV_OTHER' };
@@ -1528,7 +1584,16 @@ describe('POST /orders — supplier standing at placement', () => {
   it('returns only the review recorded against this order and submitted rating', async () => {
     const h = placement();
     Object.assign(h.row, {
-      review: { id: 'REV_1', rating: 5, submittedBy: `USR-${BUYER_ORG}` },
+      review: {
+        id: 'REV_1',
+        orderId: OWN_ORDER,
+        organizationId: BUYER_ORG,
+        supplierOrganizationId: seller,
+        submittedBy: `USR-${BUYER_ORG}`,
+        rating: 5,
+        qualityRating: null,
+        comment: null,
+      },
       status: 'COMPLETED',
     });
     const replay = (stored: unknown) =>

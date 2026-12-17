@@ -57,7 +57,7 @@ import {
 import { invalidReplay, type RecordResponse } from '../shared/idempotency';
 import {
   OrderRepository,
-  type ReplayOrderRow,
+  type ReviewSnapshot,
   type HeldOrderRow,
   type LockedOrderRow,
   ORDER_VIEW_INCLUDE,
@@ -115,6 +115,30 @@ const COMMAND_AUTHORISATION = {
 >;
 
 export type OrderCommand = keyof typeof COMMAND_AUTHORISATION;
+
+function expectedReview(
+  id: string,
+  order: OrderParties,
+  dto: SubmitReviewDto,
+  submittedBy: string,
+): ReviewSnapshot {
+  return {
+    id,
+    organizationId: order.organizationId,
+    orderId: order.id,
+    supplierOrganizationId: order.supplierOrganizationId,
+    rating: dto.rating,
+    qualityRating: dto.qualityRating ?? null,
+    comment: dto.comment ?? null,
+    submittedBy,
+  };
+}
+
+function assertPersistedReview(persisted: ReviewSnapshot | null, expected: ReviewSnapshot): void {
+  for (const field of Object.keys(expected) as (keyof ReviewSnapshot)[]) {
+    if (persisted?.[field] !== expected[field]) throw invalidReplay();
+  }
+}
 
 /**
  * Whether a unique violation's target is that index. The driver names either
@@ -400,12 +424,12 @@ export class OrderService {
     return projectOrder(stored, toView({ ...row, status: 'PENDING' }), { status: 'PENDING' });
   }
 
-  private async replayOrder(
+  private async authorizeReplay<T extends OrderParties>(
+    row: T | null,
     id: string,
     command: OrderCommand,
     buyer: string,
-  ): Promise<ReplayOrderRow> {
-    const row = await this.repository.findForReplay(id, buyer);
+  ): Promise<T> {
     if (!row || row.id !== id || row.organizationId !== buyer)
       throw RastaError.notFound('Order', id);
     assertOrderVisible(row);
@@ -419,18 +443,20 @@ export class OrderService {
     stored: unknown,
     buyer: string,
   ): Promise<{ id: string; rating: number }> {
-    const row = await this.replayOrder(id, 'review', buyer);
+    const row = await this.authorizeReplay(
+      await this.repository.findForReviewReplay(id, buyer),
+      id,
+      'review',
+      buyer,
+    );
     const review = z
       .object({ id: z.string().min(1), rating: z.number().int().min(1).max(5) })
       .safeParse(stored);
-    if (
-      !review.success ||
-      review.data.id !== row.review?.id ||
-      review.data.rating !== dto.rating ||
-      row.review.rating !== dto.rating ||
-      row.review.submittedBy !== (getContext().userId ?? SERVICE_NAME)
-    )
-      throw invalidReplay();
+    if (!review.success || review.data.rating !== dto.rating) throw invalidReplay();
+    assertPersistedReview(
+      row.review,
+      expectedReview(review.data.id, row, dto, getContext().userId ?? SERVICE_NAME),
+    );
     return review.data;
   }
 
@@ -442,7 +468,12 @@ export class OrderService {
     buyer: string,
     resultId?: string,
   ): Promise<OrderView> {
-    const row = await this.replayOrder(id, command, buyer);
+    const row = await this.authorizeReplay(
+      await this.repository.findForReplay(id, buyer),
+      id,
+      command,
+      buyer,
+    );
     const stage = await this.receiptStage(row, command, body, resultId);
     return projectOrder(stored, toView({ ...row, status: stage.status }), stage);
   }
@@ -1028,23 +1059,17 @@ export class OrderService {
         });
       }
 
-      const expected = {
-        id: newId(ID_PREFIX.review),
-        organizationId: order.organizationId,
-        orderId,
-        supplierOrganizationId: order.supplierOrganizationId,
-        rating: dto.rating,
-        qualityRating: dto.qualityRating ?? null,
-        comment: dto.comment ?? null,
-        submittedBy: context.userId ?? SERVICE_NAME,
-      };
+      const expected = expectedReview(
+        newId(ID_PREFIX.review),
+        order,
+        dto,
+        context.userId ?? SERVICE_NAME,
+      );
       // Keep the intended values independent of any mutation of the insert arguments.
       const persisted = await runUnscoped('a review is filed under the order it belongs to', () =>
         tx.review.create({ data: { ...expected } }),
       );
-      for (const field of Object.keys(expected) as (keyof typeof expected)[]) {
-        if (persisted?.[field] !== expected[field]) throw invalidReplay();
-      }
+      assertPersistedReview(persisted, expected);
 
       const {
         id: reviewId,

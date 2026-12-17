@@ -37,12 +37,16 @@ const PARTY_READ_INCLUDE = {
 
 export type PartyOrderRow = Prisma.OrderGetPayload<{ include: typeof PARTY_READ_INCLUDE }>;
 
-const REPLAY_INCLUDE = {
-  ...ORDER_VIEW_INCLUDE,
-  review: { select: { id: true, rating: true, submittedBy: true } },
-} as const satisfies Prisma.OrderInclude;
+const REVIEW_REPLAY_SELECT = {
+  ...PARTY_READ_INCLUDE.review.select,
+  rating: true,
+  qualityRating: true,
+  comment: true,
+  submittedBy: true,
+} as const satisfies Prisma.ReviewSelect;
 
-export type ReplayOrderRow = Prisma.OrderGetPayload<{ include: typeof REPLAY_INCLUDE }>;
+export type ReviewSnapshot = Prisma.ReviewGetPayload<{ select: typeof REVIEW_REPLAY_SELECT }>;
+export type ReplayOrderRow = Prisma.OrderGetPayload<{ include: typeof ORDER_VIEW_INCLUDE }>;
 
 /**
  * Data access for orders and offers.
@@ -151,9 +155,25 @@ export class OrderRepository {
     return runUnscoped('the authorized supplier or resolver reads the named buyer order', () =>
       this.prisma.client.order.findUnique({
         where: { id, organizationId },
-        include: REPLAY_INCLUDE,
+        include: ORDER_VIEW_INCLUDE,
       }),
     );
+  }
+
+  /** Only a buyer replaying a review needs its private content. */
+  findForReviewReplay(
+    id: string,
+    organizationId: string,
+  ): Promise<(OrderParties & { review: ReviewSnapshot | null }) | null> {
+    return this.prisma.client.order.findUnique({
+      where: { id, organizationId },
+      select: {
+        id: true,
+        organizationId: true,
+        supplierOrganizationId: true,
+        review: { select: REVIEW_REPLAY_SELECT },
+      },
+    });
   }
 
   /** Only needed for supplier receipts written before reminder snapshots were bound. */
