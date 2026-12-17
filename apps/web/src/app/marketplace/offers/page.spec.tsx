@@ -322,6 +322,7 @@ function formFor(offer: SellerOffer | null = null): FormData {
   form.set('availableQuantity', '۱۲۳۴');
   form.set('leadTimeDays', offer ? String(offer.leadTimeDays) : '۳');
   if (!offer) {
+    form.set('publish', 'yes');
     form.set('productId', draft.productId);
     form.set('minimumQuantity', '۱');
   }
@@ -374,6 +375,49 @@ describe('seller writes', () => {
         submissionId: form.get('submission'),
         values: calls.mock.calls[0]![1]?.body,
       });
+    },
+  );
+
+  it.each([{ choices: [] }, { choices: ['true'] }, { choices: ['no', 'yes'] }])(
+    'rejects ambiguous creation intent ($choices)',
+    async ({ choices }) => {
+      const form = formFor();
+      form.delete('publish');
+      for (const choice of choices) form.append('publish', choice);
+      await expect(submitSellerOffer(idle, form)).resolves.toEqual({ kind: 'INVALID' });
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['no', 'DRAFT', 'PUBLISHED'],
+    ['yes', 'PUBLISHED', 'DRAFT'],
+  ])(
+    'holds a lost creation (publish=%s) until the matching status returns',
+    async (intent, status, wrong) => {
+      const form = formFor();
+      form.set('publish', intent);
+      const calls = jest
+        .mocked(fetch)
+        .mockRejectedValueOnce(new Error('response lost'))
+        .mockResolvedValueOnce(response({ ...saved, status: wrong }, 201))
+        .mockResolvedValueOnce(response({ ...saved, status }, 201));
+      const held = await submitSellerOffer(idle, form);
+      expect(held).toMatchObject({ kind: 'UNCONFIRMED', publish: intent === 'yes' });
+      form.set('publish', intent === 'yes' ? 'no' : 'yes');
+      const blocked = await submitSellerOffer(held, form);
+      expect(blocked).toEqual(held);
+      expect(calls).toHaveBeenCalledTimes(1);
+      form.set('publish', intent);
+      const mismatched = await submitSellerOffer(blocked, form);
+      expect(mismatched).toEqual(held);
+      await expect(submitSellerOffer(mismatched, form)).rejects.toThrow('NEXT_REDIRECT');
+      expect(calls).toHaveBeenCalledTimes(3);
+      for (const [, init] of calls.mock.calls) {
+        expect(init?.body).toBe(calls.mock.calls[0]![1]?.body);
+        expect(JSON.parse(String(init?.body))).toMatchObject({ publish: intent === 'yes' });
+        expect(new Headers(init?.headers).get('idempotency-key')).toBe(form.get('submission'));
+      }
     },
   );
 

@@ -59,6 +59,7 @@ export function OfferForm({
   const publishId = useId();
   const [publish, setPublish] = useState(false);
   const retry = state.kind === 'UNCONFIRMED';
+  const retryPublish = retry && typeof state.publish === 'boolean' ? state.publish : undefined;
   const locked = pending || retry;
   const message = feedback(state);
   function field(name: keyof typeof values, label: string, hint?: string): ReactElement {
@@ -153,26 +154,48 @@ export function OfferForm({
           {publish && <input type="hidden" name="publish" value="yes" />}
         </label>
       )}
+      {!offer && retryPublish !== undefined && (
+        <>
+          <input type="hidden" name="publish" value={retryPublish ? 'yes' : 'no'} />
+          <p>{retryPublish ? 'درخواست انتشار پیشنهاد' : 'درخواست ذخیرهٔ پیش‌نویس'}</p>
+        </>
+      )}
       {message && (
         <Alert tone="warning" title={retry ? 'در انتظار تأیید' : 'بررسی پیشنهاد'}>
           {message}
         </Alert>
       )}
-      <Button
-        className="justify-self-start"
-        type="submit"
-        disabled={pending || (!offer && !productId)}
-      >
-        {pending
-          ? 'در حال ارسال…'
-          : retry
-            ? 'تلاش دوباره با همین مقادیر'
-            : !offer
-              ? 'ثبت و انتشار پیشنهاد'
+      {!offer && !retry ? (
+        <div className="flex flex-wrap gap-2">
+          {/* Implicit submission with Enter must never publish an offer. */}
+          <Button
+            type="submit"
+            tone="secondary"
+            name="publish"
+            value="no"
+            disabled={pending || !productId}
+          >
+            ذخیره پیش‌نویس
+          </Button>
+          <Button type="submit" name="publish" value="yes" disabled={pending || !productId}>
+            ثبت و انتشار پیشنهاد
+          </Button>
+        </div>
+      ) : (
+        <Button
+          className="justify-self-start"
+          type="submit"
+          disabled={pending || (!offer && (!productId || retryPublish === undefined))}
+        >
+          {pending
+            ? 'در حال ارسال…'
+            : retry
+              ? 'تلاش دوباره با همین مقادیر'
               : publish
                 ? 'ذخیره و انتشار'
                 : 'ذخیره تغییرات'}
-      </Button>
+        </Button>
+      )}
     </form>
   );
 }
